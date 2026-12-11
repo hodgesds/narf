@@ -352,9 +352,16 @@ fn smoke_perf_records_use_linux_thread_ids() -> TestResult {
                 | PERF_ATTR_FLAG_TASK,
             ..PerfEventAttr::default()
         };
+        // Bound to this CPU: `perf_mmap` refuses the ring of a per-task
+        // event its children inherit.
         let fd = match call(
             Syscall::PerfEventOpen.raw(),
-            a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+            a3(
+                &attr as *const _ as u64,
+                0,
+                narf_lib::percpu::current_cpu() as u64,
+                -1i32 as u64,
+            ),
         ) {
             Some(fd) if fd >= 0 => fd as u32,
             _ => return Err("perf identity event open failed"),

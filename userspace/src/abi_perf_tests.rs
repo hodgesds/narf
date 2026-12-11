@@ -18,6 +18,9 @@ mod sched_tests;
 #[path = "abi_perf_mmap_tests.rs"]
 mod mmap_accounting_tests;
 
+#[path = "abi_perf_output_tests.rs"]
+mod output_tests;
+
 use crate::abi_test_support::*;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_BPF_EVENT, PERF_ATTR_FLAG_EXCLUDE_KERNEL,
@@ -842,7 +845,10 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         let _ = call(Syscall::Close.raw(), a0(mmap_fd as u64));
 
         // Test 18: a due sample becomes a Linux PERF_RECORD_SAMPLE in the
-        // mmap data ring and makes the fd POLLIN-readable.
+        // mmap data ring and makes the fd POLLIN-readable. `perf_mmap`
+        // refuses the ring of a per-task event its children inherit, so the
+        // inherited event is bound to this CPU, as perf record binds one per
+        // CPU.
         let sample_attr = PerfEventAttr {
             type_: 1, // PERF_TYPE_SOFTWARE
             size: core::mem::size_of::<PerfEventAttr>() as u32,
@@ -863,7 +869,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             wakeup_events_or_watermark: 104,
             ..PerfEventAttr::default()
         };
-        let sample_fd = match call(
+        let per_task_fd = match call(
             Syscall::PerfEventOpen.raw(),
             a3(
                 &sample_attr as *const _ as u64,
@@ -871,6 +877,27 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 -1i32 as u64,
                 -1i32 as u64,
             ),
+        ) {
+            Some(f) if f >= 0 => f as u32,
+            _ => return Err("perf_event_open(inherited per-task event) failed"),
+        };
+        let per_task_ops = crate::fd::with_table(FAKE_TASK, |t| {
+            t.get(per_task_fd).map(|entry| entry.ops.clone())
+        })
+        .flatten()
+        .ok_or("inherited per-task fd was absent from the fd table")?;
+        if !matches!(
+            per_task_ops.mmap_backing(0, 3 * 4096),
+            Err(narf_filesystem::FsError::InvalidData)
+        ) {
+            return Err("an inherited per-task event's ring was not EINVAL");
+        }
+        drop(per_task_ops);
+        let _ = call(Syscall::Close.raw(), a0(per_task_fd as u64));
+        let sample_cpu = narf_lib::percpu::current_cpu() as u64;
+        let sample_fd = match call(
+            Syscall::PerfEventOpen.raw(),
+            a3(&sample_attr as *const _ as u64, 0, sample_cpu, -1i32 as u64),
         ) {
             Some(f) if f >= 0 => f as u32,
             _ => return Err("perf_event_open(sample event) failed"),
@@ -934,16 +961,27 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         if data_head == 0 {
             return Err("inherited perf event did not sample its child task");
         }
-        if data_head != 104 {
-            return Err("perf sample record has the wrong wire size");
+        // The sample lost while paused is reported first: a 56-byte
+        // PERF_RECORD_LOST (with its sample_id_all trailer), then the
+        // 104-byte sample.
+        if data_head != 56 + 104 {
+            return Err("perf LOST and sample records have the wrong wire size");
         }
-        // SAFETY: the first 104-byte record starts at the beginning of data page 0.
-        let record = unsafe {
+        // SAFETY: both records start at the beginning of data page 0.
+        let records = unsafe {
             core::slice::from_raw_parts(
                 narf_memory::PhysAddr::new(sample_frames[1]).kernel_ptr::<u8>(),
                 data_head as usize,
             )
         };
+        let (lost, record) = records.split_at(56);
+        if u32::from_ne_bytes(lost[0..4].try_into().unwrap()) != 2 // PERF_RECORD_LOST
+            || u16::from_ne_bytes(lost[6..8].try_into().unwrap()) != 56
+            || lost[8..16] != record[40..48] // its id is the sample's ID
+            || u64::from_ne_bytes(lost[16..24].try_into().unwrap()) != 1
+        {
+            return Err("a sample lost to a paused ring was not reported as Linux does");
+        }
         if u32::from_ne_bytes(record[0..4].try_into().unwrap()) != 9
             || u16::from_ne_bytes(record[6..8].try_into().unwrap()) != 104
             || u64::from_ne_bytes(record[8..16].try_into().unwrap()) != 0x1234_5678
@@ -953,7 +991,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 != narf_lib::percpu::current_cpu() as u64 // CPU + reserved
             || u64::from_ne_bytes(record[56..64].try_into().unwrap()) != 0 // PERIOD
             || u64::from_ne_bytes(record[64..72].try_into().unwrap()) != 0 // READ value
-            || u64::from_ne_bytes(record[72..80].try_into().unwrap()) != 0 // READ lost
+            || u64::from_ne_bytes(record[72..80].try_into().unwrap()) != 1 // READ lost
             || u64::from_ne_bytes(record[80..88].try_into().unwrap()) != 1 // CALLCHAIN nr
             || u64::from_ne_bytes(record[88..96].try_into().unwrap()) != 0x1234_5678
             || u64::from_ne_bytes(record[96..104].try_into().unwrap()) != 0
@@ -967,12 +1005,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         }
         let redirect_fd = match call(
             Syscall::PerfEventOpen.raw(),
-            a3(
-                &sample_attr as *const _ as u64,
-                0,
-                -1i32 as u64,
-                -1i32 as u64,
-            ),
+            a3(&sample_attr as *const _ as u64, 0, sample_cpu, -1i32 as u64),
         ) {
             Some(f) if f >= 0 => f as u32,
             _ => return Err("perf_event_open(redirect event) failed"),

@@ -36,22 +36,22 @@ use narf_linux_perf_uapi::{
     PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_KSYMBOL, PERF_ATTR_FLAG_MMAP, PERF_ATTR_FLAG_MMAP2,
     PERF_ATTR_FLAG_MMAP_DATA, PERF_ATTR_FLAG_PINNED, PERF_ATTR_FLAG_REMOVE_ON_EXEC,
     PERF_ATTR_FLAG_SAMPLE_ID_ALL, PERF_ATTR_FLAG_SIGTRAP, PERF_ATTR_FLAG_TASK,
-    PERF_ATTR_FLAG_WATERMARK, PERF_ATTR_SIZE_VER0, PERF_COUNT_SW_ALIGNMENT_FAULTS,
-    PERF_COUNT_SW_BPF_OUTPUT, PERF_COUNT_SW_CGROUP_SWITCHES, PERF_COUNT_SW_CONTEXT_SWITCHES,
-    PERF_COUNT_SW_CPU_CLOCK, PERF_COUNT_SW_CPU_MIGRATIONS, PERF_COUNT_SW_DUMMY,
-    PERF_COUNT_SW_EMULATION_FAULTS, PERF_COUNT_SW_PAGE_FAULTS, PERF_COUNT_SW_PAGE_FAULTS_MAJ,
-    PERF_COUNT_SW_PAGE_FAULTS_MIN, PERF_COUNT_SW_TASK_CLOCK, PERF_FORMAT_GROUP, PERF_FORMAT_ID,
-    PERF_FORMAT_LOST, PERF_FORMAT_TOTAL_TIME_ENABLED, PERF_FORMAT_TOTAL_TIME_RUNNING,
-    PERF_RECORD_COMM, PERF_RECORD_EXIT, PERF_RECORD_FORK, PERF_RECORD_LOST,
-    PERF_RECORD_MISC_COMM_EXEC, PERF_RECORD_MISC_KERNEL, PERF_RECORD_MISC_MMAP_DATA,
-    PERF_RECORD_MISC_USER, PERF_RECORD_MMAP, PERF_RECORD_MMAP2, PERF_RECORD_SAMPLE,
-    PERF_SAMPLE_ADDR, PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_CODE_PAGE_SIZE, PERF_SAMPLE_CPU,
-    PERF_SAMPLE_DATA_PAGE_SIZE, PERF_SAMPLE_DATA_SRC, PERF_SAMPLE_ID, PERF_SAMPLE_IDENTIFIER,
-    PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD, PERF_SAMPLE_PHYS_ADDR, PERF_SAMPLE_RAW, PERF_SAMPLE_READ,
-    PERF_SAMPLE_REGS_ABI_64, PERF_SAMPLE_REGS_ABI_NONE, PERF_SAMPLE_REGS_USER,
-    PERF_SAMPLE_STACK_USER, PERF_SAMPLE_STREAM_ID, PERF_SAMPLE_TID, PERF_SAMPLE_TIME,
-    PERF_SAMPLE_TRANSACTION, PERF_SAMPLE_WEIGHT, PERF_SAMPLE_WEIGHT_STRUCT, PERF_TYPE_HARDWARE,
-    PERF_TYPE_RAW, PERF_TYPE_SOFTWARE, PERF_TYPE_TRACEPOINT,
+    PERF_ATTR_FLAG_WATERMARK, PERF_ATTR_FLAG_WRITE_BACKWARD, PERF_ATTR_SIZE_VER0,
+    PERF_COUNT_SW_ALIGNMENT_FAULTS, PERF_COUNT_SW_BPF_OUTPUT, PERF_COUNT_SW_CGROUP_SWITCHES,
+    PERF_COUNT_SW_CONTEXT_SWITCHES, PERF_COUNT_SW_CPU_CLOCK, PERF_COUNT_SW_CPU_MIGRATIONS,
+    PERF_COUNT_SW_DUMMY, PERF_COUNT_SW_EMULATION_FAULTS, PERF_COUNT_SW_PAGE_FAULTS,
+    PERF_COUNT_SW_PAGE_FAULTS_MAJ, PERF_COUNT_SW_PAGE_FAULTS_MIN, PERF_COUNT_SW_TASK_CLOCK,
+    PERF_FORMAT_GROUP, PERF_FORMAT_ID, PERF_FORMAT_LOST, PERF_FORMAT_TOTAL_TIME_ENABLED,
+    PERF_FORMAT_TOTAL_TIME_RUNNING, PERF_RECORD_COMM, PERF_RECORD_EXIT, PERF_RECORD_FORK,
+    PERF_RECORD_LOST, PERF_RECORD_MISC_COMM_EXEC, PERF_RECORD_MISC_KERNEL,
+    PERF_RECORD_MISC_MMAP_DATA, PERF_RECORD_MISC_USER, PERF_RECORD_MMAP, PERF_RECORD_MMAP2,
+    PERF_RECORD_SAMPLE, PERF_SAMPLE_ADDR, PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_CODE_PAGE_SIZE,
+    PERF_SAMPLE_CPU, PERF_SAMPLE_DATA_PAGE_SIZE, PERF_SAMPLE_DATA_SRC, PERF_SAMPLE_ID,
+    PERF_SAMPLE_IDENTIFIER, PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD, PERF_SAMPLE_PHYS_ADDR,
+    PERF_SAMPLE_RAW, PERF_SAMPLE_READ, PERF_SAMPLE_REGS_ABI_64, PERF_SAMPLE_REGS_ABI_NONE,
+    PERF_SAMPLE_REGS_USER, PERF_SAMPLE_STACK_USER, PERF_SAMPLE_STREAM_ID, PERF_SAMPLE_TID,
+    PERF_SAMPLE_TIME, PERF_SAMPLE_TRANSACTION, PERF_SAMPLE_WEIGHT, PERF_SAMPLE_WEIGHT_STRUCT,
+    PERF_TYPE_HARDWARE, PERF_TYPE_RAW, PERF_TYPE_SOFTWARE, PERF_TYPE_TRACEPOINT,
 };
 #[cfg(target_arch = "aarch64")]
 use narf_linux_perf_uapi::{
@@ -1387,8 +1387,8 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         sched: IrqSafeSpinLock::new(SchedState::new(narf_lib::smp::cpu_id_bound())),
         multiplex_cursor: AtomicUsize::new(0),
         registered: AtomicBool::new(false),
-        sample_lost: AtomicU64::new(0),
-        output_paused: AtomicBool::new(false),
+        lost_samples: AtomicU64::new(0),
+        mmap_mutex: narf_lib::mutex::Mutex::new(()),
         refresh_hup: AtomicBool::new(false),
         refresh_limit: AtomicU32::new(0),
         wakeup_pending: AtomicU32::new(0),
@@ -1929,6 +1929,7 @@ const PERF_ATTR_IMPLEMENTED: u64 = PERF_ATTR_FLAG_DISABLED
     | PERF_ATTR_FLAG_FREQ
     | PERF_ATTR_FLAG_WATERMARK
     | PERF_ATTR_FLAG_INHERIT
+    | PERF_ATTR_FLAG_WRITE_BACKWARD
     | PERF_ATTR_FLAG_EXCLUDE_USER
     | PERF_ATTR_FLAG_EXCLUDE_KERNEL
     | PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL
@@ -1970,6 +1971,10 @@ const PERF_MMAP_DATA_HEAD_OFFSET: usize = 1024;
 const PERF_MMAP_DATA_TAIL_OFFSET: usize = 1032;
 const PERF_MMAP_DATA_OFFSET_OFFSET: usize = 1040;
 const PERF_MMAP_DATA_SIZE_OFFSET: usize = 1048;
+const PERF_MMAP_AUX_OFFSET_OFFSET: usize = 1072;
+const PERF_MMAP_AUX_SIZE_OFFSET: usize = 1080;
+const PROT_READ: u32 = 1;
+const PROT_WRITE: u32 = 2;
 const PERF_SAMPLE_SUPPORTED: u64 = PERF_SAMPLE_IP
     | PERF_SAMPLE_TID
     | PERF_SAMPLE_TIME
@@ -2033,8 +2038,14 @@ struct PerfEventFile {
     sched: IrqSafeSpinLock<SchedState<ArchCounter>>,
     multiplex_cursor: AtomicUsize,
     registered: AtomicBool,
-    sample_lost: AtomicU64,
-    output_paused: AtomicBool,
+    /// Linux `event->lost_samples`: every record this event could not put in
+    /// its ring, for `PERF_FORMAT_LOST`. The ring's own count of those not yet
+    /// reported by a `PERF_RECORD_LOST` is [`PerfRing::lost`].
+    lost_samples: AtomicU64,
+    /// Linux `event->mmap_mutex`: serializes this event's `mmap` with another
+    /// `mmap` of it and with `PERF_EVENT_IOC_SET_OUTPUT` naming it on either
+    /// side. A sleeping lock; the last unmap does not take it ([`perf_mmap`]).
+    mmap_mutex: narf_lib::mutex::Mutex<()>,
     refresh_hup: AtomicBool,
     refresh_limit: AtomicU32,
     wakeup_pending: AtomicU32,
@@ -2100,6 +2111,23 @@ struct PerfEventFile {
 struct PerfRing {
     frames: Vec<narf_memory::PhysFrame>,
     len: usize,
+    /// `rb->head`: where the next record goes. The kernel's own copy, which
+    /// it publishes as `data_head`; what userspace writes to the metadata page
+    /// does not move it. It falls with each record of a `write_backward`
+    /// event.
+    head: AtomicU64,
+    /// `rb->overwrite`: the first `mmap` was not `PROT_WRITE`, so the ring is
+    /// not `RING_BUFFER_WRITABLE`. Records then overwrite the oldest ones and
+    /// `data_tail` is not consulted (`__perf_output_begin`).
+    overwrite: bool,
+    /// `rb->paused`: `PERF_EVENT_IOC_PAUSE_OUTPUT`, and from the start for a
+    /// ring with no data pages (`ring_buffer_init`). A paused ring takes no
+    /// records; with data pages it counts them lost.
+    paused: AtomicBool,
+    /// `rb->lost`: records that found no room, or a paused ring, since the
+    /// last `PERF_RECORD_LOST` written here. The next record to go in carries
+    /// one ahead of it.
+    lost: AtomicU64,
 }
 
 /// Where `PERF_EVENT_IOC_SET_OUTPUT` sends an event's records: the event that
@@ -2120,13 +2148,42 @@ enum RecordPush {
     Unmapped,
 }
 
+/// The task and time a record is about: what its `sample_id_all` trailer
+/// names, and a `PERF_RECORD_LOST` written ahead of it too.
+#[derive(Clone, Copy)]
+struct RecordIdentity {
+    pid: u32,
+    tid: u32,
+    now: u64,
+}
+
+/// A `sample_id_all` trailer (`perf_event__output_id_sample`): at most the
+/// TID, TIME, ID, STREAM_ID, CPU and IDENTIFIER words.
+struct SampleIdTrailer {
+    buf: [u8; SampleIdTrailer::MAX],
+    len: usize,
+}
+
+impl SampleIdTrailer {
+    const MAX: usize = 6 * 8;
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
 impl PerfRing {
     /// Linux `rb_alloc`: zeroed frames for the metadata page and a data area
     /// of `len` bytes less a page, whose shape `PerfEventFile::mmap_rb` has
-    /// checked. `ENOMEM` past Linux's largest ring
-    /// ([`perf_mmap::PERF_MMAP_MAX_DATA_PAGES`]) or when the memory is not
-    /// there.
-    fn allocate(len: usize) -> Result<Self, FsError> {
+    /// checked; `writable` is `RING_BUFFER_WRITABLE`. `ENOMEM` past Linux's
+    /// largest ring ([`perf_mmap::PERF_MMAP_MAX_DATA_PAGES`]) or when the
+    /// memory is not there.
+    fn allocate(len: usize, writable: bool) -> Result<Self, FsError> {
         let pages = len / PERF_MMAP_PAGE_BYTES;
         if pages == 0 || pages - 1 > perf_mmap::PERF_MMAP_MAX_DATA_PAGES {
             return Err(FsError::OutOfMemory);
@@ -2156,7 +2213,15 @@ impl PerfRing {
             }
             frames.push(frame);
         }
-        let mapping = Self { frames, len };
+        // ring_buffer_init
+        let mapping = Self {
+            frames,
+            len,
+            head: AtomicU64::new(0),
+            overwrite: !writable,
+            paused: AtomicBool::new(pages == 1),
+            lost: AtomicU64::new(0),
+        };
         mapping.write_u64(PERF_MMAP_DATA_OFFSET_OFFSET, PERF_MMAP_PAGE_BYTES as u64);
         mapping.write_u64(
             PERF_MMAP_DATA_SIZE_OFFSET,
@@ -2207,10 +2272,15 @@ impl PerfRing {
         atomic.store(value, Ordering::Release);
     }
 
+    /// `perf_data_size(rb)`: the bytes of the data area.
+    fn data_size(&self) -> u64 {
+        (self.len - PERF_MMAP_PAGE_BYTES) as u64
+    }
+
     fn write_ring(&self, head: u64, bytes: &[u8]) {
         let data_len = self.len - PERF_MMAP_PAGE_BYTES;
         // A ring may have no data area at all (Linux maps the metadata page
-        // alone for counting); `push_record_here` finds no room in it.
+        // alone for counting); it is paused, and nothing is written to it.
         if data_len == 0 {
             return;
         }
@@ -3297,52 +3367,11 @@ impl PerfEventFile {
         self.readiness.set(add, clear);
     }
 
-    /// Commit `record` to this event's ring; with `ring`, only if that is
-    /// still the ring attached here (a `PERF_EVENT_IOC_SET_OUTPUT` source).
-    fn push_record_here(&self, record: &[u8], ring: Option<&Weak<PerfRing>>) -> RecordPush {
-        if self.output_paused.load(Ordering::Acquire) {
-            return RecordPush::Suppressed;
-        }
-        let mapping = self.mmap.lock();
-        let Some(mapping) = mapping.as_ref() else {
-            return RecordPush::Unmapped;
-        };
-        if ring.is_some_and(|ring| !core::ptr::eq(Arc::as_ptr(&mapping.ring), ring.as_ptr())) {
-            return RecordPush::Unmapped;
-        }
-        let data_size = (mapping.len - PERF_MMAP_PAGE_BYTES) as u64;
-        let head = mapping.read_u64_acquire(PERF_MMAP_DATA_HEAD_OFFSET);
-        let tail = mapping.read_u64_acquire(PERF_MMAP_DATA_TAIL_OFFSET);
-        if head.wrapping_sub(tail) > data_size
-            || record.len() as u64 > data_size.saturating_sub(head.wrapping_sub(tail))
-        {
-            return RecordPush::Full;
-        }
-        mapping.write_ring(head, record);
-        let new_head = head.wrapping_add(record.len() as u64);
-        mapping.write_u64_release(PERF_MMAP_DATA_HEAD_OFFSET, new_head);
-        let threshold = self.attr.wakeup_events_or_watermark;
-        if threshold != 0 {
-            if self.attr.flags & PERF_ATTR_FLAG_WATERMARK != 0 {
-                // In watermark mode the union member is a byte threshold over
-                // unread ring data, not a record count.
-                if new_head.wrapping_sub(tail) >= u64::from(threshold) {
-                    narf_net::readiness::notify(0);
-                }
-            } else if self
-                .wakeup_pending
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1)
-                >= threshold
-            {
-                self.wakeup_pending.store(0, Ordering::Release);
-                narf_net::readiness::notify(0);
-            }
-        }
-        RecordPush::Committed
-    }
-
-    fn push_record(&self, record: &[u8]) -> bool {
+    /// `perf_output_begin` for this event's `record`: into the ring it was
+    /// sent to with `PERF_EVENT_IOC_SET_OUTPUT`, or its own. `identity` is the
+    /// task and time the record is about, for the `sample_id_all` trailer of
+    /// a `PERF_RECORD_LOST` that has to go in first.
+    fn push_record(&self, record: &[u8], identity: RecordIdentity) -> bool {
         let target = (self.output_target.lock().as_ref())
             .map(|target| (Arc::clone(&target.file), target.ring.clone()));
         let result = if let Some((target, ring)) = target {
@@ -3351,7 +3380,7 @@ impl PerfEventFile {
                 .and_then(|any| any.downcast_ref::<PerfEventFile>())
             {
                 Some(event) => {
-                    let pushed = event.push_record_here(record, Some(&ring));
+                    let pushed = event.push_record_here(self, record, Some(&ring), identity);
                     if pushed == RecordPush::Committed {
                         // Ring head advanced on the REDIRECTED target (its mmap,
                         // not ours); republish that event's POLL_IN cell so a
@@ -3365,7 +3394,7 @@ impl PerfEventFile {
                 None => RecordPush::Unmapped,
             }
         } else {
-            let pushed = self.push_record_here(record, None);
+            let pushed = self.push_record_here(self, record, None, identity);
             if pushed == RecordPush::Committed {
                 // Ring head advanced; republish POLL_IN so a poll/epoll parked on
                 // this fd's durable cell wakes on the transition (belt-and-
@@ -3374,9 +3403,6 @@ impl PerfEventFile {
             }
             pushed
         };
-        if result == RecordPush::Full {
-            self.sample_lost.fetch_add(1, Ordering::Relaxed);
-        }
         result == RecordPush::Committed
     }
 
@@ -3526,23 +3552,6 @@ impl PerfEventFile {
         if sample_type & PERF_SAMPLE_WEIGHT_STRUCT != 0 {
             push_u64(&mut payload, 0);
         }
-        let lost = self.sample_lost.swap(0, Ordering::AcqRel);
-        if lost != 0 {
-            let mut record = Vec::with_capacity(64);
-            push_u32(&mut record, PERF_RECORD_LOST);
-            record.extend_from_slice(&0u16.to_ne_bytes());
-            record.extend_from_slice(&0u16.to_ne_bytes());
-            push_u64(&mut record, self.id);
-            push_u64(&mut record, lost);
-            // PERF_RECORD_LOST is a non-sample record. When sample_id_all is
-            // requested, Linux appends the selected sample identity fields;
-            // perf uses that trailer to associate the loss with an evsel.
-            self.append_sample_id(&mut record, pid, tid, now);
-            if !Self::finish_record(&mut record, 0) || !self.push_record(&record) {
-                self.sample_lost.fetch_add(lost, Ordering::Relaxed);
-            }
-        }
-
         let size = 8usize.saturating_add(payload.len());
         let Ok(size) = u16::try_from(size) else {
             return false;
@@ -3557,7 +3566,7 @@ impl PerfEventFile {
         record.extend_from_slice(&misc.to_ne_bytes());
         record.extend_from_slice(&size.to_ne_bytes());
         record.extend_from_slice(&payload);
-        self.push_record(&record)
+        self.push_record(&record, RecordIdentity { pid, tid, now })
     }
 
     fn append_sample_read(&self, payload: &mut Vec<u8>) {
@@ -3580,7 +3589,7 @@ impl PerfEventFile {
                 push(payload, self.id);
             }
             if format & PERF_FORMAT_LOST != 0 {
-                push(payload, self.sample_lost.load(Ordering::Acquire));
+                push(payload, self.lost_samples.load(Ordering::Acquire));
             }
             for file in members {
                 let event = file
@@ -3593,7 +3602,7 @@ impl PerfEventFile {
                     push(payload, event.id);
                 }
                 if format & PERF_FORMAT_LOST != 0 {
-                    push(payload, event.sample_lost.load(Ordering::Acquire));
+                    push(payload, event.lost_samples.load(Ordering::Acquire));
                 }
             }
         } else {
@@ -3608,7 +3617,7 @@ impl PerfEventFile {
                 push(payload, self.id);
             }
             if format & PERF_FORMAT_LOST != 0 {
-                push(payload, self.sample_lost.load(Ordering::Acquire));
+                push(payload, self.lost_samples.load(Ordering::Acquire));
             }
         }
     }
@@ -3759,29 +3768,38 @@ impl PerfEventFile {
     }
 
     fn append_sample_id(&self, record: &mut Vec<u8>, pid: u32, tid: u32, now: u64) {
+        record.extend_from_slice(self.sample_id_trailer(pid, tid, now).bytes());
+    }
+
+    fn sample_id_trailer(&self, pid: u32, tid: u32, now: u64) -> SampleIdTrailer {
+        let mut trailer = SampleIdTrailer {
+            buf: [0; SampleIdTrailer::MAX],
+            len: 0,
+        };
         if self.attr.flags & PERF_ATTR_FLAG_SAMPLE_ID_ALL == 0 {
-            return;
+            return trailer;
         }
         if self.attr.sample_type & PERF_SAMPLE_TID != 0 {
-            record.extend_from_slice(&pid.to_ne_bytes());
-            record.extend_from_slice(&tid.to_ne_bytes());
+            trailer.push(&pid.to_ne_bytes());
+            trailer.push(&tid.to_ne_bytes());
         }
         if self.attr.sample_type & PERF_SAMPLE_TIME != 0 {
-            record.extend_from_slice(&now.to_ne_bytes());
+            trailer.push(&now.to_ne_bytes());
         }
         if self.attr.sample_type & PERF_SAMPLE_ID != 0 {
-            record.extend_from_slice(&self.id.to_ne_bytes());
+            trailer.push(&self.id.to_ne_bytes());
         }
         if self.attr.sample_type & PERF_SAMPLE_STREAM_ID != 0 {
-            record.extend_from_slice(&self.id.to_ne_bytes());
+            trailer.push(&self.id.to_ne_bytes());
         }
         if self.attr.sample_type & PERF_SAMPLE_CPU != 0 {
-            record.extend_from_slice(&(narf_lib::percpu::current_cpu() as u32).to_ne_bytes());
-            record.extend_from_slice(&0u32.to_ne_bytes());
+            trailer.push(&(narf_lib::percpu::current_cpu() as u32).to_ne_bytes());
+            trailer.push(&0u32.to_ne_bytes());
         }
         if self.attr.sample_type & PERF_SAMPLE_IDENTIFIER != 0 {
-            record.extend_from_slice(&self.id.to_ne_bytes());
+            trailer.push(&self.id.to_ne_bytes());
         }
+        trailer
     }
 
     fn finish_record(record: &mut [u8], misc: u16) -> bool {
@@ -3805,13 +3823,15 @@ impl PerfEventFile {
         while record.len() & 7 != 0 {
             record.push(0);
         }
-        self.append_sample_id(&mut record, pid, tid, narf_time::local_clock());
+        let now = narf_time::local_clock();
+        self.append_sample_id(&mut record, pid, tid, now);
         let misc = if exec && self.attr.flags & PERF_ATTR_FLAG_COMM_EXEC != 0 {
             PERF_RECORD_MISC_COMM_EXEC
         } else {
             0
         };
-        Self::finish_record(&mut record, misc) && self.push_record(&record)
+        Self::finish_record(&mut record, misc)
+            && self.push_record(&record, RecordIdentity { pid, tid, now })
     }
 
     fn task_record(&self, record_type: u32, pid: u32, ppid: u32, tid: u32, ptid: u32) -> bool {
@@ -3826,7 +3846,8 @@ impl PerfEventFile {
         record.extend_from_slice(&ptid.to_ne_bytes());
         record.extend_from_slice(&now.to_ne_bytes());
         self.append_sample_id(&mut record, pid, tid, now);
-        Self::finish_record(&mut record, 0) && self.push_record(&record)
+        Self::finish_record(&mut record, 0)
+            && self.push_record(&record, RecordIdentity { pid, tid, now })
     }
 
     fn mmap_record(&self, mapping: &PerfMapping<'_>) -> bool {
@@ -3875,7 +3896,12 @@ impl PerfEventFile {
         } else {
             PERF_RECORD_MISC_MMAP_DATA
         };
-        Self::finish_record(&mut record, misc) && self.push_record(&record)
+        let identity = RecordIdentity {
+            pid: mapping.pid,
+            tid: mapping.tid,
+            now,
+        };
+        Self::finish_record(&mut record, misc) && self.push_record(&record, identity)
     }
 
     fn member_files(&self) -> Vec<Arc<dyn FileOps>> {
@@ -4725,7 +4751,7 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
                     let events = snapshot.events();
                     for event in events {
                         if event.id == event_id {
-                            event.sample_lost.fetch_add(lost, Ordering::Relaxed);
+                            event.count_lost(lost);
                             break;
                         }
                     }
@@ -4822,7 +4848,7 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
             let events = snapshot.events();
             for event in events {
                 if event.attr.type_ == PERF_TYPE_TRACEPOINT && event.attr.config == type_id {
-                    event.sample_lost.fetch_add(lost, Ordering::Relaxed);
+                    event.count_lost(lost);
                 }
             }
             bucket.event_id.store(0, Ordering::Relaxed);
@@ -5029,6 +5055,12 @@ fn event_group_id(event: &PerfEventFile) -> u64 {
 fn as_perf_event(file: &Arc<dyn FileOps>) -> Option<&PerfEventFile> {
     file.as_any()
         .and_then(|any| any.downcast_ref::<PerfEventFile>())
+}
+
+/// `cmd` is `PERF_EVENT_IOC_SET_OUTPUT` on a perf event's descriptor, whose
+/// `EBADF` the ioctl layer passes on as such.
+pub(crate) fn is_set_output(file: &Arc<dyn FileOps>, cmd: u32) -> bool {
+    cmd == PERF_EVENT_IOC_SET_OUTPUT && as_perf_event(file).is_some()
 }
 
 fn event_active_on_cpu(event: &PerfEventFile, cpu: usize) -> bool {
@@ -5563,7 +5595,7 @@ impl FileOps for PerfEventFile {
                     Self::push_word(buf, &mut cursor, self.id)?;
                 }
                 if format & PERF_FORMAT_LOST != 0 {
-                    Self::push_word(buf, &mut cursor, self.sample_lost.load(Ordering::Acquire))?;
+                    Self::push_word(buf, &mut cursor, self.lost_samples.load(Ordering::Acquire))?;
                 }
                 for file in members {
                     let event = file
@@ -5579,7 +5611,7 @@ impl FileOps for PerfEventFile {
                         Self::push_word(
                             buf,
                             &mut cursor,
-                            event.sample_lost.load(Ordering::Acquire),
+                            event.lost_samples.load(Ordering::Acquire),
                         )?;
                     }
                 }
@@ -5595,7 +5627,7 @@ impl FileOps for PerfEventFile {
                     Self::push_word(buf, &mut cursor, self.id)?;
                 }
                 if format & PERF_FORMAT_LOST != 0 {
-                    Self::push_word(buf, &mut cursor, self.sample_lost.load(Ordering::Acquire))?;
+                    Self::push_word(buf, &mut cursor, self.lost_samples.load(Ordering::Acquire))?;
                 }
             }
             Ok(cursor)
@@ -5672,35 +5704,19 @@ impl FileOps for PerfEventFile {
                 }
             }
             PERF_EVENT_IOC_SET_OUTPUT => {
-                if arg == usize::MAX || arg == u32::MAX as usize {
-                    *self.output_target.lock() = None;
-                    return Ok(0);
+                // `CLASS(fd, output)(arg)`: -1 alone is "no output"; anything
+                // else must be a perf event's fd (`is_perf_file`), or EBADF.
+                if arg == usize::MAX {
+                    return self.set_output(None);
                 }
-                let target = fd::with_table(current_task_id(), |table| {
+                // The descriptor is `arg` cut to an int, as `fdget` takes it.
+                let output = fd::with_table(current_task_id(), |table| {
                     table.get(arg as u32).map(|entry| Arc::clone(&entry.ops))
                 })
                 .flatten()
-                .ok_or(FsError::InvalidData)?;
-                let target_event = target
-                    .as_any()
-                    .and_then(|any| any.downcast_ref::<PerfEventFile>())
-                    .ok_or(FsError::InvalidData)?;
-                // `perf_event_set_output` redirects into the ring the target
-                // has now, and fails if it has none.
-                let ring = (target_event.mmap.lock().as_ref())
-                    .map(|attached| Arc::downgrade(&attached.ring));
-                let Some(ring) = ring else {
-                    return Err(FsError::InvalidData);
-                };
-                if target_event.id == self.id
-                    || target_event.target_task() != self.target_task()
-                    || target_event.target_cpu != self.target_cpu
-                    || target_event.output_target.lock().is_some()
-                {
-                    return Err(FsError::InvalidData);
-                }
-                *self.output_target.lock() = Some(OutputTarget { file: target, ring });
-                Ok(0)
+                .filter(|file| as_perf_event(file).is_some())
+                .ok_or(FsError::BadFd)?;
+                self.set_output(Some(output))
             }
             PERF_EVENT_IOC_ID => {
                 // SAFETY: ioctl's user pointer is validated and SMAP-bracketed by
@@ -5711,13 +5727,14 @@ impl FileOps for PerfEventFile {
             }
             PERF_EVENT_IOC_PAUSE_OUTPUT => {
                 // `if (!rb || !rb->nr_pages) return -EINVAL;`: a ring with
-                // no data area has nothing to pause.
-                if (self.mmap.lock().as_ref())
-                    .is_none_or(|attached| attached.len == PERF_MMAP_PAGE_BYTES)
-                {
-                    return Err(FsError::InvalidData);
-                }
-                self.output_paused.store(arg != 0, Ordering::Release);
+                // no data area has nothing to pause. The ring is `event->rb`,
+                // which after PERF_EVENT_IOC_SET_OUTPUT is the target's, and
+                // pausing it pauses every event writing there
+                // (`rb_toggle_paused`).
+                let ring = (self.event_rb())
+                    .filter(|ring| ring.data_size() != 0)
+                    .ok_or(FsError::InvalidData)?;
+                ring.paused.store(arg != 0, Ordering::Release);
                 Ok(0)
             }
             PERF_EVENT_IOC_SET_BPF => {
@@ -5772,7 +5789,9 @@ impl FileOps for PerfEventFile {
         }
     }
 
-    /// `perf_mmap`: `if (!(vma->vm_flags & VM_SHARED)) return -EINVAL;`.
+    /// The first checks of `perf_mmap`: no `mmap` of a per-task event that
+    /// children inherit ("all children writing to the same rb"), and only a
+    /// shared one, `if (!(vma->vm_flags & VM_SHARED)) return -EINVAL;`.
     fn validate_mmap(
         &self,
         _offset: u64,
@@ -5781,20 +5800,30 @@ impl FileOps for PerfEventFile {
         flags: u32,
     ) -> Result<u32, FsError> {
         const MAP_SHARED: u32 = 0x01;
-        if flags & MAP_SHARED == 0 {
+        if self.inherits_per_task() || flags & MAP_SHARED == 0 {
             return Err(FsError::InvalidData);
         }
         Ok(prot)
     }
 
-    /// The ring and its mappings' owner, charged to the caller
-    /// ([`perf_mmap`]).
+    /// [`Self::mmap_shared_backing`] of a writable mapping.
     fn mmap_backing(
         &self,
         offset: u64,
         len: usize,
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
-        self.mmap_rb(offset, len)
+        self.mmap_rb(offset, len, PROT_READ | PROT_WRITE)
+    }
+
+    /// The ring and its mappings' owner, charged to the caller
+    /// ([`perf_mmap`]). Without `PROT_WRITE` a new ring overwrites.
+    fn mmap_shared_backing(
+        &self,
+        offset: u64,
+        len: usize,
+        prot: u32,
+    ) -> Result<narf_filesystem::MmapBacking, FsError> {
+        self.mmap_rb(offset, len, prot)
     }
 
     /// `perf_mmap` sets `VM_DONTCOPY`: "Since pinned accounting is per vm we
@@ -6413,8 +6442,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             sched: IrqSafeSpinLock::new(SchedState::new(narf_lib::smp::cpu_id_bound())),
             multiplex_cursor: AtomicUsize::new(0),
             registered: AtomicBool::new(false),
-            sample_lost: AtomicU64::new(0),
-            output_paused: AtomicBool::new(false),
+            lost_samples: AtomicU64::new(0),
+            mmap_mutex: narf_lib::mutex::Mutex::new(()),
             refresh_hup: AtomicBool::new(false),
             refresh_limit: AtomicU32::new(0),
             wakeup_pending: AtomicU32::new(0),

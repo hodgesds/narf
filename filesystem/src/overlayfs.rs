@@ -1582,6 +1582,14 @@ impl FileOps for OverlayFile {
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<crate::MmapBacking, FsError> {
         self.active().mmap_backing(offset, len)
     }
+    fn mmap_shared_backing(
+        &self,
+        offset: u64,
+        len: usize,
+        prot: u32,
+    ) -> Result<crate::MmapBacking, FsError> {
+        self.active().mmap_shared_backing(offset, len, prot)
+    }
     fn mmap_max_prot(&self, offset: u64) -> u32 {
         self.active().mmap_max_prot(offset)
     }

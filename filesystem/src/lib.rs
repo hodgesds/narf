@@ -2253,6 +2253,20 @@ pub trait FileOps: Send + Sync {
         })
     }
 
+    /// [`Self::mmap_backing`] for a `MAP_SHARED` `mmap` whose `PROT_*` bits
+    /// (as [`Self::validate_mmap`] left them) are `prot`: what a driver's
+    /// `f_op->mmap` reads from `vma->vm_flags`. Linux `perf_mmap` makes a
+    /// ring without `VM_WRITE` an overwrite ring. The syscall layer calls
+    /// this; the default ignores `prot`.
+    fn mmap_shared_backing(
+        &self,
+        offset: u64,
+        len: usize,
+        _prot: u32,
+    ) -> Result<MmapBacking, FsError> {
+        self.mmap_backing(offset, len)
+    }
+
     /// `Some` selects a read-only private PFN mapping for a `MAP_PRIVATE`
     /// request that passed [`Self::validate_mmap`]: the frames and lifetime
     /// of [`Self::mmap_backing`] are aliased read-only (never copied through

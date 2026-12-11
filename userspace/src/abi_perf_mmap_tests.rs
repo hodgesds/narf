@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux sources (v7.1-rc5, ecd997b0189a):
-// - kernel/events/core.c (`perf_mmap`, `perf_mmap_rb`,
+// - kernel/events/core.c (`perf_mmap`, `perf_mmap_rb`, `perf_mmap_aux`,
 //   `perf_mmap_calc_limits`, `perf_mmap_account`, `perf_mmap_close`)
 //   https://github.com/torvalds/linux/blob/v7.1-rc5/kernel/events/core.c
+// - kernel/events/ring_buffer.c (`rb_alloc_aux`)
+//   https://github.com/torvalds/linux/blob/v7.1-rc5/kernel/events/ring_buffer.c
 // Linux kernel credits: see LICENSES.md.
 
 //! Who pays for a perf ring buffer, through the real `mmap(2)` and
@@ -11,13 +13,17 @@
 //! per CPU, the mapping address space's `pinned_vm` (`VmPin:`) past it, and
 //! `EPERM` past `RLIMIT_MEMLOCK` for an unprivileged caller while perf is
 //! paranoid. The charge is made once per ring and given back after its last
-//! mapping, which also takes the ring off the event.
+//! mapping, which also takes the ring off the event. Which events and areas
+//! may be mapped at all: not an inherited per-task event's, and an AUX area
+//! only with the errors Linux gives for a PMU without one.
 
 use super::*;
 use narf_filesystem::procfs::sys_kernel::{
     perf_event_mlock_kb, perf_event_paranoid, set_perf_event_mlock_kb, set_perf_event_paranoid,
 };
-use narf_linux_perf_uapi::{PerfEventAttr, PERF_COUNT_SW_DUMMY, PERF_TYPE_SOFTWARE};
+use narf_linux_perf_uapi::{
+    PerfEventAttr, PERF_ATTR_FLAG_INHERIT, PERF_COUNT_SW_DUMMY, PERF_TYPE_SOFTWARE,
+};
 
 /// A uid no other case runs as, so its `locked_vm` is this file's alone.
 const PERF_MMAP_UID: u32 = 61_237;
@@ -29,16 +35,21 @@ const RLIMIT_MEMLOCK: usize = 8;
 const CAP_IPC_LOCK_BIT: u64 = 1 << crate::handlers::CAP_IPC_LOCK;
 
 fn open_ring_event() -> Result<u64, &'static str> {
+    open_event_on(1, -1) // disabled
+}
+
+/// A dummy software event of this task on `cpu` (-1: any) with `flags`.
+fn open_event_on(flags: u64, cpu: i32) -> Result<u64, &'static str> {
     let attr = PerfEventAttr {
         type_: PERF_TYPE_SOFTWARE,
         size: core::mem::size_of::<PerfEventAttr>() as u32,
         config: PERF_COUNT_SW_DUMMY,
-        flags: 1, // disabled
+        flags,
         ..PerfEventAttr::default()
     };
     match call(
         Syscall::PerfEventOpen.raw(),
-        a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+        a3(&attr as *const _ as u64, 0, cpu as u64, -1i32 as u64),
     ) {
         Some(fd) if fd >= 0 => Ok(fd as u64),
         _ => Err("perf_event_open(dummy) failed"),
@@ -47,6 +58,11 @@ fn open_ring_event() -> Result<u64, &'static str> {
 
 /// `mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, flags, fd, 0)`.
 fn map_ring(fd: u64, pages: u64, flags: u64) -> Option<i64> {
+    map_at(fd, pages, flags, 0)
+}
+
+/// `mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, flags, fd, offset)`.
+fn map_at(fd: u64, pages: u64, flags: u64, offset: u64) -> Option<i64> {
     call(
         Syscall::Mmap.raw(),
         SyscallArgs {
@@ -55,7 +71,7 @@ fn map_ring(fd: u64, pages: u64, flags: u64) -> Option<i64> {
             arg2: PROT_READ_WRITE,
             arg3: flags,
             arg4: fd,
-            arg5: 0,
+            arg5: offset,
         },
     )
 }
@@ -260,3 +276,133 @@ fn smoke_abi_perf_mmap_dontcopy_fork() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_dontcopy_fork);
+
+/// `perf_mmap` refuses the ring of a per-task event (`cpu == -1`) that its
+/// children inherit, whatever the mapping; bound to a CPU it maps.
+fn smoke_abi_perf_mmap_inherited_per_task() -> TestResult {
+    with_perf_mmap_fixture(8, || {
+        let per_task = open_event_on(1 | PERF_ATTR_FLAG_INHERIT, -1)?;
+        if map_ring(per_task, 3, MAP_SHARED) != Some(EINVAL)
+            || map_ring(per_task, 3, MAP_PRIVATE) != Some(EINVAL)
+        {
+            return Err("an inherited per-task event's ring was mapped");
+        }
+        expect_charge(0, 0, "a refused ring was charged")?;
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let per_cpu = open_event_on(1 | PERF_ATTR_FLAG_INHERIT, cpu)?;
+        let base = mapped(
+            map_ring(per_cpu, 3, MAP_SHARED),
+            "an inherited event bound to a CPU could not be mapped",
+        )?;
+        unmap_ring(base, 3)?;
+        let _ = call(Syscall::Close.raw(), a0(per_task));
+        let _ = call(Syscall::Close.raw(), a0(per_cpu));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_inherited_per_task);
+
+/// `perf_mmap_aux` with no AUX PMU: `EINVAL` without a ring or for any shape
+/// the user page's `aux_offset`/`aux_size` do not describe (below the data
+/// area, another offset or size, not a power of two), `EPERM` past the
+/// limits, and otherwise `rb_alloc_aux`'s `EOPNOTSUPP`. None of it charges
+/// anything.
+fn smoke_abi_perf_mmap_aux_errors() -> TestResult {
+    with_perf_mmap_fixture(0, || {
+        let fd = open_ring_event()?;
+        if map_at(fd, 2, MAP_SHARED, 3 * PAGE) != Some(EINVAL) {
+            return Err("an AUX mmap without a ring was not EINVAL");
+        }
+        let base = mapped(map_ring(fd, 3, MAP_SHARED), "perf ring mmap failed")?;
+        let ops = crate::fd::with_table(FAKE_TASK, |t| t.get(fd as u32).map(|e| e.ops.clone()))
+            .flatten()
+            .ok_or("perf fd was absent from the fd table")?;
+        // A second mapping of the same ring, for its user page.
+        let ring = ops
+            .mmap_backing(0, 3 * PAGE as usize)
+            .map_err(|_| "perf remap failed")?;
+        let set_aux = |offset: u64, size: u64| {
+            for (field, value) in [(1072, offset), (1080, size)] {
+                // SAFETY: `ring` holds the user page; aux_offset and aux_size
+                // are aligned fields that userspace writes.
+                unsafe {
+                    core::ptr::write_volatile(
+                        narf_memory::PhysAddr::new(ring.frames[0] + field).kernel_mut_ptr::<u64>(),
+                        value,
+                    );
+                }
+            }
+        };
+        let cases: [(u64, u64, u64, u64, &str); 5] = [
+            (
+                0,
+                0,
+                2,
+                3 * PAGE,
+                "an AUX area the user page does not describe",
+            ),
+            (
+                3 * PAGE,
+                2 * PAGE,
+                2,
+                4 * PAGE,
+                "an AUX mmap at another offset",
+            ),
+            (
+                3 * PAGE,
+                2 * PAGE,
+                1,
+                3 * PAGE,
+                "an AUX mmap of another size",
+            ),
+            (
+                3 * PAGE,
+                3 * PAGE,
+                3,
+                3 * PAGE,
+                "an AUX area not a power of two",
+            ),
+            (
+                2 * PAGE,
+                2 * PAGE,
+                2,
+                2 * PAGE,
+                "an AUX area over the data area",
+            ),
+        ];
+        for (aux_offset, aux_size, pages, offset, what) in cases {
+            set_aux(aux_offset, aux_size);
+            if map_at(fd, pages, MAP_SHARED, offset) != Some(EINVAL) {
+                return Err(what);
+            }
+        }
+        set_aux(3 * PAGE, 2 * PAGE);
+        let (effective, permitted) =
+            crate::cred::read(FAKE_TASK, |cred| (cred.caps.effective, cred.caps.permitted));
+        crate::handlers::__test_set_caps(
+            FAKE_TASK,
+            effective & !CAP_IPC_LOCK_BIT,
+            permitted & !CAP_IPC_LOCK_BIT,
+        );
+        if !crate::handlers::__test_set_rlimit(FAKE_TASK, RLIMIT_MEMLOCK, 4 * PAGE, 4 * PAGE) {
+            return Err("RLIMIT_MEMLOCK could not be set");
+        }
+        set_perf_event_paranoid(2).map_err(|_| "perf_event_paranoid refused 2")?;
+        // Three pages pinned for the ring, two more for the area: past four.
+        if map_at(fd, 2, MAP_SHARED, 3 * PAGE) != Some(EPERM) {
+            return Err("an AUX area past RLIMIT_MEMLOCK was not EPERM");
+        }
+        set_perf_event_paranoid(-1).map_err(|_| "perf_event_paranoid refused -1")?;
+        let unsupported = map_at(fd, 2, MAP_SHARED, 3 * PAGE);
+        crate::handlers::__test_set_caps(FAKE_TASK, effective, permitted);
+        if unsupported != Some(EOPNOTSUPP) {
+            return Err("an AUX area of a PMU without one was not EOPNOTSUPP");
+        }
+        expect_charge(0, 3, "an AUX attempt was charged")?;
+        drop(ring);
+        unmap_ring(base, 3)?;
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_aux_errors);

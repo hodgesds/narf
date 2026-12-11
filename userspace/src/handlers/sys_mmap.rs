@@ -916,7 +916,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 crate::mapped_file::revoke_device_frames,
             );
             crate::mapped_file::install_device_refault_wait();
-            let backing = match ops.mmap_backing(offset, len as usize) {
+            let backing = match ops.mmap_shared_backing(offset, len as usize, prot) {
                 Ok(backing) => Some(backing),
                 Err(narf_filesystem::FsError::Unsupported) => None,
                 Err(error) => {

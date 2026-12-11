@@ -2358,8 +2358,14 @@ shared writable mapping that consumers use to advance `data_tail`.
 A shared mapping of a perf fd exposes one Linux-shaped
 `perf_event_mmap_page` metadata page followed by a data area of zero or a
 power-of-two number of pages, up to Linux's own `rb_alloc` limit of 2^18
-(`ENOMEM` past it). Offset 0 only (`EINVAL`: no AUX area); `MAP_PRIVATE` is
-`EINVAL`.
+(`ENOMEM` past it). `MAP_PRIVATE` is `EINVAL`, and so is any mapping of a
+per-task event (`cpu == -1`) that children inherit (`perf_mmap`: "all
+children writing to the same rb"). Past offset 0 is the AUX area
+(`perf_mmap_aux`): no NARF PMU has one, so such a mapping fails with Linux's
+errors for that request, `EINVAL` without a ring or for a shape the user
+page's `aux_offset`/`aux_size` do not describe (below the data area, another
+offset or size, not a power of two, a ring with no mapping left), `EPERM` past
+the limits below, and `rb_alloc_aux`'s `EOPNOTSUPP` otherwise.
 The metadata seqlock publishes the count and enabled/running times; `index`
 remains zero because direct userspace PMU reads are unavailable.
 
@@ -2371,10 +2377,16 @@ kernel uid in every namespace, `locked_vm.rs`) takes pages up to
 space's `pinned_vm` the rest, shown as `/proc/<pid>/status` `VmPin:`. While
 `kernel.perf_event_paranoid > -1`, a caller without `CAP_IPC_LOCK` whose
 `pinned_vm` would pass `RLIMIT_MEMLOCK` gets `EPERM` and nothing is charged.
-Admission and charge are one step under one lock. A later `mmap` of the event
-maps the same ring: the same size or `EINVAL`, and no charge (Linux since
-v6.14 charges every repeat again but gives back once; NARF keeps the pre-v6.14
-behaviour). Every mapping of the ring holds one shared owner as its §3.2
+Admission and charge are one step under one lock. `mmap` of an event, and
+`PERF_EVENT_IOC_SET_OUTPUT` on both of its events, hold the event's
+`mmap_mutex` (a sleeping lock, Linux `event->mmap_mutex`). A later `mmap` of
+the event maps the same ring: the same size or `EINVAL`, and no charge (Linux
+since v6.14 charges every repeat again but gives back once; NARF keeps the
+pre-v6.14 behaviour). An event sent to another's ring with
+`PERF_EVENT_IOC_SET_OUTPUT` may not map it: `EBUSY` at its size, `EINVAL` at
+another. The first mapping's protection decides the ring for good: without
+`PROT_WRITE` it is an overwrite ring (no `RING_BUFFER_WRITABLE`), which
+overwrites the oldest records and never reads `data_tail`. Every mapping of the ring holds one shared owner as its §3.2
 lifetime (`event->mmap_count`); after the last mapping goes, that owner's
 drop is `perf_mmap_close`: the ring comes off the event (a new size may then
 be mapped), events redirected into it by `PERF_EVENT_IOC_SET_OUTPUT` stop
@@ -2382,8 +2394,7 @@ writing, and the charge goes back to the user and the address space recorded
 when it was made (Linux takes the pinned part from the closing VMA's mm). The
 mapping is `VM_DONTCOPY` (`FileOps::mmap_dont_copy`), so a fork child neither
 maps nor holds the ring, and an address space's `pinned_vm` dies with it.
-Not modelled: `may_split` refusal and `VM_DONTDUMP`, read-only (overwrite)
-rings, AUX areas, and the `inherit` with `cpu == -1` mmap refusal.
+Not modelled: `may_split` refusal and `VM_DONTDUMP`.
 
 On x86_64, sampled hardware events arm the owned GP counter for
 interrupt-on-overflow and route LVT-PC through the normal IRQ dispatcher. The
@@ -2416,17 +2427,30 @@ attribute bits are selected. Variable records are eight-byte aligned;
 identity fields in Linux order. `wakeup_events` counts committed records and
 wakes readers at the requested threshold. With the `watermark` attribute,
 the same union member is instead compared against the exact unread byte count
-after each committed record. `PERF_EVENT_IOC_PAUSE_OUTPUT`
-atomically suppresses record commits while leaving the event enabled, and
-resuming makes subsequent records visible again. Ring-capacity failures
-increment the event's loss counter; reads selecting `PERF_FORMAT_LOST` return
-that real counter for each standalone or grouped event rather than a constant.
-`PERF_EVENT_IOC_SET_OUTPUT` redirects records to another compatible perf
-event's mapped ring while retaining loss accounting on the source event; the
-target must describe the same task and CPU context and have a ring, the
-redirect lasts while that ring stays attached, and `-1` detaches it.
-`PERF_EVENT_IOC_PAUSE_OUTPUT` on an event with no ring, or one with no data
-pages, is `EINVAL`.
+after each committed record. Records go in as Linux's `__perf_output_begin`
+puts them (`perf_mmap.rs`): the kernel keeps its own head (`rb->head`) and
+publishes it as `data_head`; a writable ring never fills its last byte
+(`CIRC_SPACE`); an overwrite ring is never full; a `write_backward` event
+(`attr.write_backward`) moves the head down and writes each record at it.
+A record that finds no room, or a paused ring with data pages, is lost: the
+ring's `rb->lost` and the writing event's `lost_samples` count it, and the
+next record into the ring carries a `PERF_RECORD_LOST` (with that record's
+`sample_id_all` trailer) ahead of it in the same space. Reads selecting
+`PERF_FORMAT_LOST` return the event's `lost_samples`, which only grows.
+Samples a full per-CPU staging queue dropped before the ring are counted the
+same way. `PERF_EVENT_IOC_PAUSE_OUTPUT` pauses or resumes the event's ring
+(`event->rb`, shared by every event sent to it), leaving the events enabled;
+a ring with no data pages is paused from the start, takes nothing and counts
+nothing, and pausing it, or an event with no ring, is `EINVAL`.
+`PERF_EVENT_IOC_SET_OUTPUT` is Linux `perf_event_set_output`: an argument of
+-1 sends the event's records back to its own ring, anything else that is not
+a perf event's descriptor is `EBADF`, and `EINVAL` refuses the event itself,
+another CPU, another task when the target is per-task (`cpu == -1`),
+opposite `write_backward`, a source with an active mapping of its own (for
+-1 too), and a target with no ring or whose ring has no mapping left. A target
+that was itself sent elsewhere passes its ring on. The redirect lasts while
+that ring stays attached to the event it belongs to; after its last mapping
+records go nowhere and the event may map a ring of its own.
 `PERF_EVENT_IOC_REFRESH` is accepted only for non-inherited sampling events.
 Its argument adds real-overflow credits and enables the event; each hardware
 overflow or admitted timer sample consumes one credit, and consuming the last

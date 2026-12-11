@@ -923,6 +923,7 @@ pub trait FileOps {
     fn acknowledge_poll_readiness(&self, readiness: u32);
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError>;
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<MmapBacking, FsError>;
+    fn mmap_shared_backing(&self, offset: u64, len: usize, prot: u32) -> Result<MmapBacking, FsError>; // default mmap_backing
     fn validate_mmap(&self, offset: u64, len: usize, prot: u32, flags: u32) -> Result<u32, FsError>;
     fn mmap_max_prot(&self, offset: u64) -> u32;
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
@@ -1292,7 +1293,10 @@ narf_memory::MemoryType` is the device's typed request for its user leaves
 `WriteBack` keeps today's mapping. `sys_mmap` records it in the VMA and the
 address space applies it per frame, refusing it on System RAM (`memory/` §4). `validate_mmap` runs before VMA mutation and returns effective protections
 or a device error; only Unsupported from mmap_backing selects generic file
-fallback. `mmap_max_prot` defaults to RWX and constrains later mprotect calls,
+fallback. A `MAP_SHARED` `mmap` asks `mmap_shared_backing`, which adds the
+mapping's `PROT_*` bits (as `validate_mmap` left them) for a provider whose
+`f_op->mmap` reads `vm_flags`, as Linux `perf_mmap` does to make a ring
+without `VM_WRITE` overwrite; the default calls `mmap_backing`. `mmap_max_prot` defaults to RWX and constrains later mprotect calls,
 including after fd close, fork and mapping splits. Overlay forwards these hooks.
 `mmap_private_pfn` returning `Some(PrivatePfnMap { dont_copy })` makes a
 `MAP_PRIVATE` request that passed `validate_mmap` a read-only alias of the

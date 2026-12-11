@@ -2438,6 +2438,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(62)); // ETIME
         }
         Err(narf_filesystem::FsError::WouldBlock) => ctx.set_return(errno_ret(EAGAIN)),
+        // PERF_EVENT_IOC_SET_OUTPUT naming a descriptor that is not a perf
+        // event's: `perf_ioctl`'s `if (!is_perf_file(output)) return -EBADF;`.
+        Err(narf_filesystem::FsError::BadFd) if crate::perf_event::is_set_output(&ops, cmd) => {
+            ctx.set_return(errno_ret(EBADF));
+        }
         Err(_) => {
             ctx.set_return(errno_ret(EINVAL));
         }
