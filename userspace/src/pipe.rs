@@ -358,7 +358,10 @@ pub(crate) fn vmsplice_into(
             // return EFAULT after a concurrent protection/mapping change.
             unsafe { crate::handlers::copy_from_user(&mut probe, address) }?;
             let pin = address_space
-                .pin_user_page(narf_memory::VirtAddr::new(address))
+                .pin_user_page(
+                    narf_memory::VirtAddr::new(address),
+                    narf_memory::PageAccess::Read,
+                )
                 .ok_or(EFAULT as u64)?;
             q.push_pinned(pin, offset, count)
         })();

@@ -384,19 +384,12 @@ pub unsafe fn revoke_device_frames(
         }
         for alias in found.iter().filter(|alias| alias.present) {
             let root = spaces[alias.space].root;
-            // SAFETY: an exact validated base leaf of this live root; the
-            // unmap keeps its table path and releases no backing.
-            let removed = unsafe {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    crate::x86_64::paging::unmap_4kb_local(root, alias.va).ok()
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    crate::aarch64::paging::unmap_4kb(root, alias.va).ok()
-                }
-            };
-            assert_eq!(removed, Some(alias.phys), "validated device leaf changed");
+            // SAFETY: an exact validated base leaf of this live root, whose
+            // region lock is held; taking it keeps its table path and releases
+            // no backing. The state that it had goes with it, as in
+            // `unmap_mapping_range`: device memory is never written back.
+            let removed = unsafe { crate::address_space::take_leaf(root, alias.va, alias.phys) };
+            assert!(removed.is_some(), "validated device leaf changed");
             // The owner follows the leaf: the refault's repair adds it back.
             crate::rmap::remove_without_shrink(alias.phys, root, alias.va);
             let span = &mut spans[alias.space];

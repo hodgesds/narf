@@ -45,19 +45,6 @@ impl PtFlags {
     /// PS=1 PD entry maps 2 MiB. Never set in a PML4 entry.
     pub const HUGE_PAGE: Self = Self(1 << 7);
     pub const GLOBAL: Self = Self(1 << 8);
-    /// Software MADV_FREE marker in AVL bit 9 (hardware-ignored, SDM Vol. 3
-    /// §4.5). Set with DIRTY + ACCESSED cleared while the leaf stays present
-    /// and writable: a later store re-dirties the page entirely via the
-    /// hardware D-bit assist (no fault), and a leaf still clean at reclaim
-    /// time is discardable without IO. See `lazyfree_mark_4kb_local_range`
-    /// and `lazyfree_take_clean_4kb_range`.
-    pub const LAZYFREE: Self = Self(1 << 9);
-    /// Software mark in AVL bit 10: not written since the last soft-dirty
-    /// clear (`crate::address_space`'s page monitor), the opposite of Linux
-    /// `_PAGE_SOFT_DIRTY`. Set together with clearing WRITABLE, so the next
-    /// store faults and gets a leaf without it. Never set on a leaf that is
-    /// WRITABLE, nor by any code that installs a leaf for a page that had none.
-    pub const SOFT_CLEAN: Self = Self(1 << 10);
     /// Execute-disable bit (IA32_EFER.NXE must be set for this to be
     /// interpreted; without NXE the bit is reserved-zero).
     pub const NO_EXEC: Self = Self(1 << 63);
@@ -98,6 +85,47 @@ impl PtFlags {
     #[inline]
     pub const fn without(self, other: Self) -> Self {
         Self(self.0 & !other.0)
+    }
+
+    /// `pte_young`.
+    #[inline]
+    pub const fn young(self) -> bool {
+        self.contains(Self::ACCESSED)
+    }
+    /// `pte_dirty`.
+    #[inline]
+    pub const fn dirty(self) -> bool {
+        self.contains(Self::DIRTY)
+    }
+    /// `pte_write`.
+    #[inline]
+    pub const fn writable(self) -> bool {
+        self.contains(Self::WRITABLE)
+    }
+    /// `pte_mkold`.
+    #[inline]
+    #[must_use]
+    pub const fn old(self) -> Self {
+        self.without(Self::ACCESSED)
+    }
+    /// `pte_mkclean`.
+    #[inline]
+    #[must_use]
+    pub const fn clean(self) -> Self {
+        self.without(Self::DIRTY)
+    }
+    /// `pte_wrprotect`. A leaf that was dirty stays dirty.
+    #[inline]
+    #[must_use]
+    pub const fn write_protected(self) -> Self {
+        self.without(Self::WRITABLE)
+    }
+    /// `pte_modify`: these flags for a leaf that had `old`, with the accessed
+    /// and the dirty state it had.
+    #[inline]
+    #[must_use]
+    pub const fn with_state_of(self, old: Self) -> Self {
+        Self(self.0 | old.0 & (Self::ACCESSED.0 | Self::DIRTY.0))
     }
 
     /// Linux `protval_4k_2_large`: convert flags composed for a 4 KiB PTE
@@ -1320,6 +1348,70 @@ unsafe fn map_4kb_locked(
     flags: PtFlags,
     invalidate_local: bool,
 ) -> Result<(), MapError> {
+    // SAFETY: forwarded.
+    let leaf = unsafe { &mut *ensure_leaf_locked(pml4_phys, virt, flags)? };
+    if leaf.is_present() {
+        return Err(MapError::AlreadyMapped);
+    }
+    *leaf = PageTableEntry::new(phys, flags | PtFlags::PRESENT);
+
+    // Diagnostic readback: if the leaf entry we just wrote doesn't
+    // decode back to `phys`, the buddy allocator is handing out
+    // the SAME frame for both `phys` and an intermediate page-table
+    // page in the walk above (so the write to the leaf
+    // is actually writing into `phys` from the allocator's POV).
+    // Trip a debug_assert so the failure is loud rather than
+    // surfacing later as "translate returned wrong phys".
+    debug_assert_eq!(
+        leaf.addr().raw(),
+        phys.raw(),
+        "map_4kb leaf-write self-check failed — buddy duplicate alloc?",
+    );
+
+    // Local INVLPG is sufficient for a fresh mapping — peer CPUs have
+    // no entry to invalidate. Remap/unmap call sites broadcast via
+    // `invlpg_global`.
+    if invalidate_local {
+        // SAFETY: INVLPG is always safe.
+        unsafe {
+            invlpg(virt);
+        }
+    }
+
+    Ok(())
+}
+
+/// Store a swap entry, which is not a present one, in the empty leaf of `virt`:
+/// the `set_pte_at` at the end of Linux `copy_nonpresent_pte` and `move_ptes`.
+/// Fails without a change but for tables that are empty if the leaf is not.
+///
+/// # Safety
+/// As [`map_4kb`], with the per-root page-table lock held. Nothing may hold a
+/// translation of `virt`.
+pub(crate) unsafe fn store_swap_leaf_locked(
+    pml4_phys: PhysAddr,
+    virt: VirtAddr,
+    raw: u64,
+) -> Result<(), MapError> {
+    // SAFETY: forwarded.
+    let leaf = unsafe { &mut *ensure_leaf_locked(pml4_phys, virt, PtFlags::USER)? };
+    if leaf.raw() != 0 {
+        return Err(MapError::AlreadyMapped);
+    }
+    *leaf = PageTableEntry::from_raw(raw);
+    Ok(())
+}
+
+/// The 4 KiB leaf of `virt`, under tables that are made where there are none
+/// and that let through what a leaf with `flags` allows.
+///
+/// # Safety
+/// As [`map_4kb`], with the per-root page-table lock held.
+unsafe fn ensure_leaf_locked(
+    pml4_phys: PhysAddr,
+    virt: VirtAddr,
+    flags: PtFlags,
+) -> Result<*mut PageTableEntry, MapError> {
     let idx = WalkIndices::from_virt(virt);
     // Intermediate tables need `USER` whenever the leaf does — the
     // CPU AND's the USER bits across every level of the walk, so a
@@ -1356,38 +1448,10 @@ unsafe fn map_4kb_locked(
 
     // SAFETY: the pointer is non-null, aligned, and points to a live value for this access.
     let pt = unsafe { &mut *pt_phys.kernel_mut_ptr::<PageTable>() };
-    if pt.entries[idx.pt].is_present() {
-        return Err(MapError::AlreadyMapped);
-    }
     promote_intermediate_flags(&mut pml4.entries[idx.pml4], base_flags);
     promote_intermediate_flags(&mut pdpt.entries[idx.pdpt], base_flags);
     promote_intermediate_flags(&mut pd.entries[idx.pd], base_flags);
-    pt.entries[idx.pt] = PageTableEntry::new(phys, flags | PtFlags::PRESENT);
-
-    // Diagnostic readback: if the leaf entry we just wrote doesn't
-    // decode back to `phys`, the buddy allocator is handing out
-    // the SAME frame for both `phys` and an intermediate page-table
-    // page in the walk above (so the write to pt.entries[idx.pt]
-    // is actually writing into `phys` from the allocator's POV).
-    // Trip a debug_assert so the failure is loud rather than
-    // surfacing later as "translate returned wrong phys".
-    debug_assert_eq!(
-        pt.entries[idx.pt].addr().raw(),
-        phys.raw(),
-        "map_4kb leaf-write self-check failed — buddy duplicate alloc?",
-    );
-
-    // Local INVLPG is sufficient for a fresh mapping — peer CPUs have
-    // no entry to invalidate. Remap/unmap call sites broadcast via
-    // `invlpg_global`.
-    if invalidate_local {
-        // SAFETY: INVLPG is always safe.
-        unsafe {
-            invlpg(virt);
-        }
-    }
-
-    Ok(())
+    Ok(&raw mut pt.entries[idx.pt])
 }
 
 /// Map a contiguous virtual run from scatter-list backing while acquiring the
@@ -1537,25 +1601,176 @@ pub unsafe fn map_4kb_scatter_range(
     result
 }
 
-/// What a leaf that is rewritten for the frame it already maps carries over.
-/// An access bit the hardware sets between this look and the store is lost,
-/// which makes a page look idle or clean in `/proc/<pid>/smaps` once.
+/// What [`update_4kb_range_existing`] makes of one present leaf.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LeafUpdate {
+    Keep,
+    /// The same frame with other flags.
+    Flags(PtFlags),
+    Remove,
+}
+
+/// Replace `leaf` by what `new` makes of it and return what was there. The
+/// CPU sets the accessed and dirty bits with a locked access of its own and
+/// does not know the root lock, so the store is a compare-exchange: an update
+/// that lands after `new` looked is seen by another look, and one that comes
+/// after the store meets the new leaf (Linux `ptep_modify_prot_start`).
 #[inline]
-fn kept_by_rewrite(old: PageTableEntry, phys: PhysAddr) -> PtFlags {
-    if !old.is_present() || old.addr() != phys {
-        return PtFlags::EMPTY;
+fn replace_leaf(
+    leaf: &mut PageTableEntry,
+    mut new: impl FnMut(PageTableEntry) -> PageTableEntry,
+) -> PageTableEntry {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    // `PageTableEntry` is a `repr(transparent)` u64.
+    // SAFETY: the exclusive borrow is an aligned, live u64; every other access
+    // to it while it lasts is the hardware walker's.
+    let slot = unsafe { AtomicU64::from_ptr(core::ptr::from_mut(leaf).cast::<u64>()) };
+    let mut old = slot.load(Ordering::Relaxed);
+    loop {
+        let wanted = new(PageTableEntry::from_raw(old)).raw();
+        if wanted == old {
+            return PageTableEntry::from_raw(old);
+        }
+        match slot.compare_exchange_weak(old, wanted, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return PageTableEntry::from_raw(old),
+            Err(now) => old = now,
+        }
     }
-    let keep = PtFlags::ACCESSED | PtFlags::DIRTY | PtFlags::SOFT_CLEAN;
-    PtFlags::from_bits(old.flags().bits() & keep.bits())
+}
+
+/// Change the present 4 KiB leaves of a contiguous user range in place.
+///
+/// `update(page, frame, flags)` decides on the leaf at `page` pages from
+/// `base`, and can be asked again for the same page if the hardware changes
+/// the leaf meanwhile; `done(page, frame, flags)` gets the leaf that a change
+/// replaced, with every access and store the hardware recorded in it. Missing
+/// leaves are passed over and nothing is ever allocated. Both run under the
+/// root lock, so they must take no lock.
+///
+/// With `invalidate` the changed translations of this CPU are retired before
+/// the return, page by page or, in a long run, all at once. Without it, or if
+/// the root can be active on a peer CPU, that is for the caller to do, except
+/// for a change that only clears the accessed bit, which needs none.
+///
+/// Returns the number of leaves changed. A huge mapping in the span is an
+/// error; what was changed before it is invalidated.
+///
+/// # Safety
+/// `pml4_phys` must be a live, identity-reachable root for the whole call, the
+/// range must belong to the caller's address-space transaction, and no update
+/// may give a page a right that its mapping does not have.
+pub unsafe fn update_4kb_range_existing(
+    pml4_phys: PhysAddr,
+    base: VirtAddr,
+    pages: u64,
+    invalidate: bool,
+    mut update: impl FnMut(u64, PhysAddr, PtFlags) -> LeafUpdate,
+    mut done: impl FnMut(u64, PhysAddr, PtFlags),
+) -> Result<u64, MapError> {
+    if !is_canonical(base) {
+        return Err(MapError::NonCanonical);
+    }
+    if base.raw() & 0xFFF != 0 {
+        return Err(MapError::UnalignedVirt);
+    }
+    let span = pages.checked_mul(4096).ok_or(MapError::NonCanonical)?;
+    let end = base.raw().checked_add(span).ok_or(MapError::NonCanonical)?;
+    if pages != 0 {
+        let last = VirtAddr::new(end - 1);
+        if !is_canonical(last) || ((base.raw() ^ last.raw()) & (1 << 47)) != 0 {
+            return Err(MapError::NonCanonical);
+        }
+    }
+
+    let _pt_guard = pt_lock_for(pml4_phys).lock();
+    // SAFETY: the root is identity-reachable and mutation-locked.
+    let pml4 = unsafe { &*pml4_phys.kernel_ptr::<PageTable>() };
+    let mut cached_key = usize::MAX;
+    let mut cached_pt: *mut PageTable = core::ptr::null_mut();
+    let mut changed = 0u64;
+    let mut result = Ok(());
+    const FULL_FLUSH_PAGE_CEILING: u64 = 512;
+    let per_page_invalidate = invalidate && pages <= FULL_FLUSH_PAGE_CEILING;
+
+    for page in 0..pages {
+        let virt = VirtAddr::new(base.raw() + page * 4096);
+        let idx = WalkIndices::from_virt(virt);
+        let key = (idx.pml4 << 18) | (idx.pdpt << 9) | idx.pd;
+        if key != cached_key {
+            cached_key = key;
+            cached_pt = core::ptr::null_mut();
+            let pml4e = pml4.entries[idx.pml4];
+            if !pml4e.is_present() {
+                continue;
+            }
+            // SAFETY: verified present table descriptor under the root lock.
+            let pdpt = unsafe { &*pml4e.addr().kernel_ptr::<PageTable>() };
+            let pdpte = pdpt.entries[idx.pdpt];
+            if !pdpte.is_present() {
+                continue;
+            }
+            if pdpte.flags().contains(PtFlags::HUGE_PAGE) {
+                result = Err(MapError::EncounteredHugePage);
+                break;
+            }
+            // SAFETY: verified present, non-huge descriptor.
+            let pd = unsafe { &*pdpte.addr().kernel_ptr::<PageTable>() };
+            let pde = pd.entries[idx.pd];
+            if !pde.is_present() {
+                continue;
+            }
+            if pde.flags().contains(PtFlags::HUGE_PAGE) {
+                result = Err(MapError::EncounteredHugePage);
+                break;
+            }
+            cached_pt = pde.addr().kernel_mut_ptr::<PageTable>();
+        }
+        if cached_pt.is_null() {
+            continue;
+        }
+        // SAFETY: cached_pt came from this key's verified PDE and the root
+        // mutation lock prevents its replacement.
+        let pt = unsafe { &mut *cached_pt };
+        let leaf = &mut pt.entries[idx.pt];
+        if !leaf.is_present() {
+            continue;
+        }
+        let mut stored = 0;
+        let old = replace_leaf(leaf, |old| {
+            let new = match update(page, old.addr(), old.flags()) {
+                LeafUpdate::Keep => old,
+                LeafUpdate::Flags(flags) => {
+                    PageTableEntry::new(old.addr(), flags | PtFlags::PRESENT)
+                }
+                LeafUpdate::Remove => PageTableEntry::EMPTY,
+            };
+            stored = new.raw();
+            new
+        });
+        if stored == old.raw() {
+            continue;
+        }
+        done(page, old.addr(), old.flags());
+        changed += 1;
+        if per_page_invalidate {
+            // SAFETY: the validated range is canonical and page-aligned.
+            unsafe { invlpg(virt) };
+        }
+    }
+
+    if changed != 0 && invalidate && !per_page_invalidate {
+        // SAFETY: user leaves are non-global.
+        unsafe { flush_user_tlb_local() };
+    }
+    result.map(|()| changed)
 }
 
 /// Rewrite a scatter-backed run under one root-lock transaction and one local
 /// invalidation phase. Zero physical entries stay lazy and unmapped.
 ///
 /// Existing leaves are replaced in place while the root mutation lock is held.
-/// A leaf that keeps its frame keeps what `pte_modify` keeps on Linux: the
-/// accessed and dirty bits and the soft-dirty state, and with
-/// [`PtFlags::SOFT_CLEAN`] it stays read-only (`can_change_pte_writable`).
+/// A leaf that keeps its frame keeps its accessed and dirty bits, as
+/// `pte_modify` does on Linux, and `kept(index, flags)` gets the flags it had.
 /// The helper performs per-page INVLPG for runs up to 512 pages and one local
 /// non-global flush for larger runs. A caller whose address space can be active
 /// on peer CPUs must follow with [`invlpg_remote_range`] or a full remote flush.
@@ -1571,6 +1786,7 @@ pub unsafe fn rewrite_4kb_scatter_range(
     base: VirtAddr,
     backing: &[PhysAddr],
     mut flags_for: impl FnMut(usize, PhysAddr) -> PtFlags,
+    mut kept: impl FnMut(usize, PtFlags),
 ) -> Result<(), MapError> {
     if !is_canonical(base) || base.raw() & 0xFFF != 0 {
         return Err(if is_canonical(base) {
@@ -1675,13 +1891,17 @@ pub unsafe fn rewrite_4kb_scatter_range(
             // remains stable under the root mutation guard.
             let pt = unsafe { &mut *cached_pt };
             let leaf = &mut pt.entries[idx.pt];
-            let kept = kept_by_rewrite(*leaf, phys);
-            let mut flags = flags | PtFlags::PRESENT | kept;
-            if kept.contains(PtFlags::SOFT_CLEAN) {
-                flags = flags.without(PtFlags::WRITABLE);
+            let flags = flags | PtFlags::PRESENT;
+            let old = replace_leaf(leaf, |old| {
+                if old.is_present() && old.addr() == phys {
+                    PageTableEntry::new(phys, flags.with_state_of(old.flags()))
+                } else {
+                    PageTableEntry::new(phys, flags)
+                }
+            });
+            if old.is_present() && old.addr() == phys {
+                kept(index, old.flags());
             }
-            *leaf = PageTableEntry::new(phys, flags);
-            debug_assert_eq!(leaf.addr(), phys);
         }
     }
     if changed {
@@ -1701,17 +1921,14 @@ pub unsafe fn rewrite_4kb_scatter_range(
     result
 }
 
-/// Clear WRITE on the present 4 KiB leaves in a contiguous user range.
+/// Clear WRITE on the present 4 KiB leaves in a contiguous user range, for
+/// fork. `found(page, flags)` gets the flags of every present leaf, read-only
+/// ones as well, and once more if the hardware changes them before the leaf is
+/// protected: what the last call saw is what the leaf had. The local
+/// translations are retired; address-space code broadcasts separately when the
+/// root can be active on peer CPUs.
 ///
-/// Missing upper levels and leaves remain absent: unlike
-/// [`rewrite_4kb_scatter_range`], this helper never allocates a page table or
-/// materializes lazy backing. The walk caches each 2 MiB leaf table and
-/// invalidates locally once after all descriptor stores. Address-space code
-/// broadcasts separately when the root can be active on peer CPUs.
-///
-/// Returns the number of leaves whose writable bit changed. A huge mapping in
-/// the requested span is a structural error; ordinary fork backing must be
-/// represented by 4 KiB leaves.
+/// Returns the number of leaves whose writable bit changed.
 ///
 /// # Safety
 /// `pml4_phys` must be a live, identity-reachable root for the whole call.
@@ -1719,90 +1936,23 @@ pub unsafe fn write_protect_4kb_range_existing(
     pml4_phys: PhysAddr,
     base: VirtAddr,
     pages: u64,
+    mut found: impl FnMut(u64, PtFlags),
 ) -> Result<u64, MapError> {
-    if !is_canonical(base) || base.raw() & 0xFFF != 0 {
-        return Err(if is_canonical(base) {
-            MapError::UnalignedVirt
-        } else {
-            MapError::NonCanonical
-        });
+    // SAFETY: the root is the caller's, and write protection only takes a
+    // right away.
+    unsafe {
+        update_4kb_range_existing(
+            pml4_phys,
+            base,
+            pages,
+            true,
+            |page, _, flags| {
+                found(page, flags);
+                LeafUpdate::Flags(flags.write_protected())
+            },
+            |_, _, _| {},
+        )
     }
-    let span = pages.checked_mul(4096).ok_or(MapError::NonCanonical)?;
-    let end = base.raw().checked_add(span).ok_or(MapError::NonCanonical)?;
-    if pages != 0 {
-        let last = VirtAddr::new(end - 1);
-        if !is_canonical(last) || ((base.raw() ^ last.raw()) & (1 << 47)) != 0 {
-            return Err(MapError::NonCanonical);
-        }
-    }
-
-    let _pt_guard = pt_lock_for(pml4_phys).lock();
-    // SAFETY: the root is identity-reachable and mutation-locked.
-    let pml4 = unsafe { &*pml4_phys.kernel_mut_ptr::<PageTable>() };
-    let mut cached_key = usize::MAX;
-    let mut cached_pt: *mut PageTable = core::ptr::null_mut();
-    let mut changed = 0u64;
-    let mut result = Ok(());
-
-    for page in 0..pages {
-        let virt = VirtAddr::new(base.raw() + page * 4096);
-        let idx = WalkIndices::from_virt(virt);
-        let key = (idx.pml4 << 18) | (idx.pdpt << 9) | idx.pd;
-        if key != cached_key {
-            cached_key = key;
-            cached_pt = core::ptr::null_mut();
-            let pml4e = pml4.entries[idx.pml4];
-            if !pml4e.is_present() {
-                continue;
-            }
-            // SAFETY: verified present table descriptor under the root lock.
-            let pdpt = unsafe { &*pml4e.addr().kernel_ptr::<PageTable>() };
-            let pdpte = pdpt.entries[idx.pdpt];
-            if !pdpte.is_present() {
-                continue;
-            }
-            if pdpte.flags().contains(PtFlags::HUGE_PAGE) {
-                result = Err(MapError::EncounteredHugePage);
-                break;
-            }
-            // SAFETY: verified present, non-huge descriptor.
-            let pd = unsafe { &*pdpte.addr().kernel_ptr::<PageTable>() };
-            let pde = pd.entries[idx.pd];
-            if !pde.is_present() {
-                continue;
-            }
-            if pde.flags().contains(PtFlags::HUGE_PAGE) {
-                result = Err(MapError::EncounteredHugePage);
-                break;
-            }
-            cached_pt = pde.addr().kernel_mut_ptr::<PageTable>();
-        }
-        if cached_pt.is_null() {
-            continue;
-        }
-        // SAFETY: cached_pt came from this key's verified PDE and the root
-        // mutation lock prevents its replacement.
-        let pt = unsafe { &mut *cached_pt };
-        let leaf = pt.entries[idx.pt];
-        if leaf.is_present() && leaf.flags().contains(PtFlags::WRITABLE) {
-            pt.entries[idx.pt] = PageTableEntry::from_raw(leaf.raw() & !PtFlags::WRITABLE.bits());
-            changed += 1;
-        }
-    }
-
-    if changed != 0 {
-        const FULL_FLUSH_PAGE_CEILING: u64 = 512;
-        if pages <= FULL_FLUSH_PAGE_CEILING {
-            for page in 0..pages {
-                // SAFETY: the validated range is canonical and page-aligned.
-                unsafe { invlpg(VirtAddr::new(base.raw() + page * 4096)) };
-            }
-        } else {
-            // SAFETY: user leaves are non-global.
-            unsafe { flush_user_tlb_local() };
-        }
-    }
-    result.map(|()| changed)
 }
 
 /// Tear down a 4 KiB mapping. Intermediate tables are left intact —
@@ -2048,7 +2198,9 @@ pub(crate) unsafe fn detach_empty_pt(
     }
     // SAFETY: a present, non-huge PD entry names an identity-reachable PT.
     let pt = unsafe { &*pt_phys.kernel_ptr::<PageTable>() };
-    if pt.entries.iter().any(|e| e.is_present()) {
+    // A swap entry is not present, and is all that is left of its page: the
+    // table of a neighbour whose pages are in swap has to stay.
+    if pt.entries.iter().any(|e| e.raw() != 0) {
         return false;
     }
     pd.entries[idx.pd] = PageTableEntry::EMPTY;
@@ -2314,300 +2466,6 @@ unsafe fn unmap_4kb_range_impl(
         Some(error) => Err(error),
         None => Ok(removed),
     }
-}
-
-/// Mark every present 4 KiB leaf in the run as MADV_FREE'd: set the software
-/// [`PtFlags::LAZYFREE`] bit and clear DIRTY + ACCESSED while keeping the
-/// leaf present and writable. A later store re-dirties the page entirely in
-/// hardware (the locked D-bit assist walk), so a freed-then-reused page
-/// costs no fault; a page still clean when reclaim looks is discardable
-/// without IO (`lazyfree_take_clean_4kb_range`). LOCAL invalidation only —
-/// the caller MUST broadcast an invalidation covering the run before relying
-/// on the cleared D bits: a remote CPU whose TLB cached the leaf with D
-/// already set skips the assist and its stores would go unrecorded.
-///
-/// A leaf at a page index (from `base`) that `markable` rejects is left
-/// exactly as it is: the address-space caller rejects frames pinned for
-/// device access, whose device writes never set this leaf's DIRTY bit (see
-/// [`lazyfree_cancel_4kb`]). `markable` runs under the root lock, so it must
-/// take no lock; callers decide from state they gathered beforehand.
-///
-/// Returns the number of leaves marked.
-///
-/// # Safety
-/// Same contract as [`unmap_4kb_local_range`]: identity-reachable root, the
-/// run lies inside a bookkept region of this address space.
-pub unsafe fn lazyfree_mark_4kb_local_range(
-    pml4_phys: PhysAddr,
-    base: VirtAddr,
-    pages: u64,
-    mut markable: impl FnMut(u64) -> bool,
-) -> Result<u64, MapError> {
-    if !is_canonical(base) {
-        return Err(MapError::NonCanonical);
-    }
-    if base.raw() & 0xFFF != 0 {
-        return Err(MapError::UnalignedVirt);
-    }
-    let span = pages.checked_mul(4096).ok_or(MapError::NonCanonical)?;
-    let end = base.raw().checked_add(span).ok_or(MapError::NonCanonical)?;
-    if pages > 0 {
-        let last = VirtAddr::new(end - 1);
-        if !is_canonical(last) || ((base.raw() ^ last.raw()) & (1 << 47)) != 0 {
-            return Err(MapError::NonCanonical);
-        }
-    }
-
-    let _pt_guard = pt_lock_for(pml4_phys).lock();
-    let mut marked = 0;
-    const FULL_FLUSH_PAGE_CEILING: u64 = 512;
-    let per_page_invalidate = pages <= FULL_FLUSH_PAGE_CEILING;
-    // SAFETY: root is identity-reachable per the caller's contract and the
-    // per-root mutation lock remains held for the complete walk.
-    let pml4 = unsafe { &mut *pml4_phys.kernel_mut_ptr::<PageTable>() };
-    let mut cached_key = usize::MAX;
-    let mut cached_pt: *mut PageTable = core::ptr::null_mut();
-    for page in 0..pages {
-        let virt = VirtAddr::new(base.raw() + page * 4096);
-        let idx = WalkIndices::from_virt(virt);
-        let key = (idx.pml4 << 18) | (idx.pdpt << 9) | idx.pd;
-        if key != cached_key {
-            cached_key = key;
-            cached_pt = core::ptr::null_mut();
-            let pml4e = pml4.entries[idx.pml4];
-            if pml4e.is_present() {
-                // SAFETY: present non-leaf entry points at an identity-mapped
-                // page table under this root.
-                let pdpt = unsafe { &mut *pml4e.addr().kernel_mut_ptr::<PageTable>() };
-                let pdpte = pdpt.entries[idx.pdpt];
-                if pdpte.is_present() && !pdpte.flags().contains(PtFlags::HUGE_PAGE) {
-                    // SAFETY: same, one level lower.
-                    let pd = unsafe { &mut *pdpte.addr().kernel_mut_ptr::<PageTable>() };
-                    let pde = pd.entries[idx.pd];
-                    if pde.is_present() && !pde.flags().contains(PtFlags::HUGE_PAGE) {
-                        cached_pt = pde.addr().kernel_mut_ptr::<PageTable>();
-                    }
-                }
-            }
-        }
-        if cached_pt.is_null() {
-            continue;
-        }
-        // SAFETY: cached_pt came from the present PDE for this key; the root
-        // lock prevents replacement during the batch.
-        let pt = unsafe { &mut *cached_pt };
-        let leaf = pt.entries[idx.pt];
-        if !leaf.is_present() || !markable(page) {
-            continue;
-        }
-        let flags = PtFlags(
-            (leaf.flags().bits() | PtFlags::LAZYFREE.bits())
-                & !(PtFlags::DIRTY.bits() | PtFlags::ACCESSED.bits()),
-        );
-        pt.entries[idx.pt] = PageTableEntry::new(leaf.addr(), flags);
-        marked += 1;
-        if per_page_invalidate {
-            // SAFETY: the just-rewritten leaf owns this page-aligned VA.
-            unsafe { invlpg(virt) };
-        }
-    }
-    if marked != 0 && !per_page_invalidate {
-        // SAFETY: all rewrites are published under the root lock; one
-        // non-global flush retires stale-D local translations.
-        unsafe { flush_user_tlb_local() };
-    }
-    Ok(marked)
-}
-
-/// Drop the [`PtFlags::LAZYFREE`] and [`PtFlags::SOFT_CLEAN`] marks of the
-/// present 4 KiB leaf mapping `virt`, returning whether it had the first.
-/// Called when a page is pinned or written through the kernel alias: that
-/// write never sets this leaf's DIRTY bit, which is what Linux covers by
-/// taking a writable, dirty PTE for a `FOLL_WRITE` pin (`follow_page_pte`,
-/// `FOLL_TOUCH`). Only the software bits change, atomically, so a concurrent
-/// hardware A/D update is kept and no TLB invalidation is needed (bits 9 and
-/// 10 are ignored by the MMU).
-///
-/// # Safety
-/// `pml4_phys` must be identity-reachable (same as `map_4kb`).
-pub unsafe fn lazyfree_cancel_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    // SAFETY: forwarded to the caller's identity-reachability guarantee.
-    unsafe {
-        with_leaf_mut(pml4_phys, virt, |leaf| {
-            // `PageTableEntry` is a `repr(transparent)` u64 in a 4 KiB-aligned
-            // table kept live by the walk lock (as in test_and_clear_accessed).
-            let atomic = &*(leaf as *mut PageTableEntry as *const AtomicU64);
-            let marks = PtFlags::LAZYFREE.bits() | PtFlags::SOFT_CLEAN.bits();
-            atomic.fetch_and(!marks, Ordering::AcqRel) & PtFlags::LAZYFREE.bits() != 0
-        })
-    }
-    .unwrap_or(false)
-}
-
-/// Linux `clear_soft_dirty`: write-protect the present 4 KiB leaf mapping
-/// `virt` and mark it [`PtFlags::SOFT_CLEAN`]. The caller invalidates the
-/// translation on every CPU before it reports the page as tracked; a store
-/// through a stale writable one until then is as if it came before the clear.
-///
-/// # Safety
-/// `pml4_phys` must be identity-reachable (same as `map_4kb`), and a write
-/// fault on the page must be able to make it writable again.
-pub unsafe fn mark_soft_clean_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    // SAFETY: forwarded to the caller's identity-reachability guarantee.
-    unsafe {
-        with_leaf_mut(pml4_phys, virt, |leaf| {
-            // As in lazyfree_cancel_4kb. The two updates need not be one: no
-            // software looks at the leaf under this root lock in between, and
-            // the hardware ignores the mark.
-            let atomic = &*(leaf as *mut PageTableEntry as *const AtomicU64);
-            atomic.fetch_and(!PtFlags::WRITABLE.bits(), Ordering::AcqRel);
-            atomic.fetch_or(PtFlags::SOFT_CLEAN.bits(), Ordering::AcqRel);
-        })
-    }
-    .is_some()
-}
-
-/// Retire the still-clean [`PtFlags::LAZYFREE`] leaves in the run: each such
-/// leaf is atomically swapped to EMPTY and reported through `take(phys, va)`;
-/// a leaf whose DIRTY bit came back (the page was stored to after MADV_FREE)
-/// instead has its LAZYFREE bit cleared and stays mapped. The atomic swap
-/// orders against the page walker's locked D-bit assist: an assist that
-/// lands first is visible in the swapped-out entry (the page is kept), one
-/// that starts after the swap finds the leaf empty and takes the ordinary
-/// demand-fault path instead of writing. Non-LAZYFREE leaves are untouched.
-///
-/// A clean leaf at a page index (from `base`) that `discardable` rejects is
-/// never retired: its LAZYFREE bit is cleared and it stays mapped, as for a
-/// dirty leaf. The address-space caller rejects frames pinned for device
-/// access; like `markable` above, the predicate runs under the root lock and
-/// must take no lock. Linux backs off such a page in `try_to_unmap_one`
-/// (`ref_count != 1 + map_count`) and relies on the pinner marking the folio
-/// dirty; a device write never sets this leaf's DIRTY bit and NARF pins
-/// carry no dirty mark, so the mark is dropped instead.
-///
-/// LOCAL invalidation only. The caller MUST broadcast an invalidation
-/// covering the run before freeing any reported frame — a remote CPU may
-/// still hold a read translation for it.
-///
-/// Returns the number of leaves retired.
-///
-/// # Safety
-/// Same contract as [`unmap_4kb_local_range`].
-pub unsafe fn lazyfree_take_clean_4kb_range(
-    pml4_phys: PhysAddr,
-    base: VirtAddr,
-    pages: u64,
-    mut discardable: impl FnMut(u64) -> bool,
-    mut take: impl FnMut(PhysAddr, VirtAddr),
-) -> Result<u64, MapError> {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    if !is_canonical(base) {
-        return Err(MapError::NonCanonical);
-    }
-    if base.raw() & 0xFFF != 0 {
-        return Err(MapError::UnalignedVirt);
-    }
-    let span = pages.checked_mul(4096).ok_or(MapError::NonCanonical)?;
-    let end = base.raw().checked_add(span).ok_or(MapError::NonCanonical)?;
-    if pages > 0 {
-        let last = VirtAddr::new(end - 1);
-        if !is_canonical(last) || ((base.raw() ^ last.raw()) & (1 << 47)) != 0 {
-            return Err(MapError::NonCanonical);
-        }
-    }
-
-    let _pt_guard = pt_lock_for(pml4_phys).lock();
-    let mut taken = 0;
-    const FULL_FLUSH_PAGE_CEILING: u64 = 512;
-    let per_page_invalidate = pages <= FULL_FLUSH_PAGE_CEILING;
-    // SAFETY: root is identity-reachable per the caller's contract and the
-    // per-root mutation lock remains held for the complete walk.
-    let pml4 = unsafe { &mut *pml4_phys.kernel_mut_ptr::<PageTable>() };
-    let mut cached_key = usize::MAX;
-    let mut cached_pt: *mut PageTable = core::ptr::null_mut();
-    for page in 0..pages {
-        let virt = VirtAddr::new(base.raw() + page * 4096);
-        let idx = WalkIndices::from_virt(virt);
-        let key = (idx.pml4 << 18) | (idx.pdpt << 9) | idx.pd;
-        if key != cached_key {
-            cached_key = key;
-            cached_pt = core::ptr::null_mut();
-            let pml4e = pml4.entries[idx.pml4];
-            if pml4e.is_present() {
-                // SAFETY: present non-leaf entry points at an identity-mapped
-                // page table under this root.
-                let pdpt = unsafe { &mut *pml4e.addr().kernel_mut_ptr::<PageTable>() };
-                let pdpte = pdpt.entries[idx.pdpt];
-                if pdpte.is_present() && !pdpte.flags().contains(PtFlags::HUGE_PAGE) {
-                    // SAFETY: same, one level lower.
-                    let pd = unsafe { &mut *pdpte.addr().kernel_mut_ptr::<PageTable>() };
-                    let pde = pd.entries[idx.pd];
-                    if pde.is_present() && !pde.flags().contains(PtFlags::HUGE_PAGE) {
-                        cached_pt = pde.addr().kernel_mut_ptr::<PageTable>();
-                    }
-                }
-            }
-        }
-        if cached_pt.is_null() {
-            continue;
-        }
-        // SAFETY: cached_pt came from the present PDE for this key; the root
-        // lock prevents replacement during the batch.
-        let pt = unsafe { &mut *cached_pt };
-        let leaf = pt.entries[idx.pt];
-        if !leaf.is_present() || !leaf.flags().contains(PtFlags::LAZYFREE) {
-            continue;
-        }
-        if leaf.flags().contains(PtFlags::DIRTY) {
-            // Rewritten since MADV_FREE — the page is live again. Clearing
-            // LAZYFREE with a plain store is fine: a concurrent D-assist
-            // can only re-set a bit we are keeping set.
-            pt.entries[idx.pt] = PageTableEntry::new(
-                leaf.addr(),
-                PtFlags(leaf.flags().bits() & !PtFlags::LAZYFREE.bits()),
-            );
-            continue;
-        }
-        // SAFETY: a PageTableEntry is a repr-compatible u64 slot; the atomic
-        // swap serializes against the hardware walker's locked D-bit assist
-        // on other CPUs (software mutation is excluded by the root lock).
-        let slot = unsafe {
-            &*(core::ptr::addr_of_mut!(pt.entries[idx.pt]) as *mut u64 as *const AtomicU64)
-        };
-        if !discardable(page) {
-            // Possibly written by a device since MADV_FREE: keep it. Clear
-            // only the software bit atomically, so a concurrent D-assist on
-            // this clean leaf is not lost. Bit 9 is ignored by the MMU, so
-            // no cached translation needs invalidating.
-            slot.fetch_and(!PtFlags::LAZYFREE.bits(), Ordering::AcqRel);
-            continue;
-        }
-        let old = PageTableEntry::from_raw(slot.swap(0, Ordering::AcqRel));
-        if old.flags().contains(PtFlags::DIRTY) {
-            // A store's D-assist landed between the read above and the swap:
-            // the page is live. Reinstall it (root lock still held, so no
-            // software mutator raced) with LAZYFREE dropped.
-            pt.entries[idx.pt] = PageTableEntry::new(
-                old.addr(),
-                PtFlags(old.flags().bits() & !PtFlags::LAZYFREE.bits()),
-            );
-            continue;
-        }
-        take(old.addr(), virt);
-        taken += 1;
-        if per_page_invalidate {
-            // SAFETY: the just-cleared leaf owned this page-aligned VA.
-            unsafe { invlpg(virt) };
-        }
-    }
-    if taken != 0 && !per_page_invalidate {
-        // SAFETY: all affected leaves are already clear under the root lock;
-        // one non-global flush retires their local translations.
-        unsafe { flush_user_tlb_local() };
-    }
-    Ok(taken)
 }
 
 unsafe fn unmap_4kb_impl(

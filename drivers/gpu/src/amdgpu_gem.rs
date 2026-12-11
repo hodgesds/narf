@@ -2984,7 +2984,8 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
         if flags & READONLY == 0 && !unsafe { space.user_page_writable_or_resolve(at) } {
             return Err(FsError::BadAddress);
         }
-        let pin = space.pin_user_page(at).ok_or(FsError::BadAddress)?;
+        let access = narf_memory::PageAccess::from_write(flags & READONLY == 0);
+        let pin = space.pin_user_page(at, access).ok_or(FsError::BadAddress)?;
         crate::amdgpu_vm::make_pte(pin.phys().raw(), 0)?;
         pins.push(pin);
     }

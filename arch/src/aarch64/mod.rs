@@ -17,6 +17,7 @@ pub mod ecv;
 pub mod ete;
 pub mod gcs;
 pub mod gits;
+pub mod hafdbs;
 pub mod ident;
 pub mod kernel_ctx;
 pub mod lse;

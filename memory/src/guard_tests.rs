@@ -103,7 +103,9 @@ fn smoke_memory_guard_install_faults_and_remove_restores() -> TestResult {
         if a.copy_user_bytes_nofault(va(BASE, 2), &mut byte) != 0 {
             return Err("a nofault kernel read crossed a guard page");
         }
-        if a.pin_user_page(va(BASE, 1)).is_some() {
+        if a.pin_user_page(va(BASE, 1), crate::PageAccess::Write)
+            .is_some()
+        {
             return Err("pin_user_page pinned a guard page");
         }
         // Idempotent: installing over an installed guard is a success.
@@ -470,7 +472,9 @@ fn smoke_memory_guard_shared_page_keeps_frame_without_leaf() -> TestResult {
         if a.copy_user_bytes_nofault(va(BASE, 0), &mut byte) != 0 {
             return Err("a nofault kernel read went through a shared guard");
         }
-        if a.pin_user_page(va(BASE, 0)).is_some() {
+        if a.pin_user_page(va(BASE, 0), crate::PageAccess::Write)
+            .is_some()
+        {
             return Err("pin_user_page pinned a shared guard page");
         }
         // SAFETY: BASE lies in a live region of `a`.

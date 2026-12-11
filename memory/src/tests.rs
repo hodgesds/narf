@@ -1440,9 +1440,13 @@ fn smoke_paging_scatter_range_maps_present_and_skips_lazy() -> TestResult {
     let walks_before = __range_pt_walks_for_test();
     // SAFETY: permission-only rewrite of the same isolated-root backing.
     if unsafe {
-        rewrite_4kb_scatter_range(pml4, base, &backing, |_, _| {
-            PtFlags::USER | PtFlags::NO_EXEC
-        })
+        rewrite_4kb_scatter_range(
+            pml4,
+            base,
+            &backing,
+            |_, _| PtFlags::USER | PtFlags::NO_EXEC,
+            |_, _| {},
+        )
     }
     .is_err()
     {
@@ -1631,12 +1635,16 @@ fn smoke_aarch64_paging_scatter_and_range_unmap() -> TestResult {
     let barriers_before_rewrite = __batch_barrier_counts_for_test();
     let walks_before_rewrite = __range_l3_walks_for_test();
     // SAFETY: this is a permission-only replacement of the same live backing
-    // in the isolated root. The helper must perform one break-before-make
-    // transaction for both present leaves while preserving the lazy hole.
+    // in the isolated root. The helper must change both present leaves in one
+    // transaction while preserving the lazy hole.
     if unsafe {
-        crate::aarch64::paging::rewrite_4kb_scatter_range(root, base, &backing, |_, _| {
-            PtFlags::AP_RO_EL0 | PtFlags::UXN | PtFlags::PXN
-        })
+        crate::aarch64::paging::rewrite_4kb_scatter_range(
+            root,
+            base,
+            &backing,
+            |_, _| PtFlags::AP_RO_EL0 | PtFlags::UXN | PtFlags::PXN,
+            |_, _| {},
+        )
     }
     .is_err()
     {
@@ -1647,21 +1655,21 @@ fn smoke_aarch64_paging_scatter_and_range_unmap() -> TestResult {
         return TestResult::Fail("aarch64 scatter permission rewrite failed");
     }
     let barriers_after_rewrite = __batch_barrier_counts_for_test();
-    if barriers_after_rewrite.0 != barriers_before_rewrite.0 + 1
+    if barriers_after_rewrite.0 != barriers_before_rewrite.0
         || barriers_after_rewrite.1 != barriers_before_rewrite.1 + 1
     {
         // SAFETY: cleanup of a root never installed in TTBR0.
         let _ = unsafe { unmap_4kb_range(root, base, 3) };
         // SAFETY: no CPU has ever installed this isolated root.
         unsafe { free_user_ttbr0_tree(root) };
-        return TestResult::Fail("aarch64 rewrite did not batch break-before-make barriers");
+        return TestResult::Fail("aarch64 rewrite did not batch its invalidation");
     }
-    if __range_l3_walks_for_test() != walks_before_rewrite + 2 {
+    if __range_l3_walks_for_test() != walks_before_rewrite + 1 {
         // SAFETY: cleanup of a root never installed in TTBR0.
         let _ = unsafe { unmap_4kb_range(root, base, 3) };
         // SAFETY: no CPU has ever installed this isolated root.
         unsafe { free_user_ttbr0_tree(root) };
-        return TestResult::Fail("aarch64 rewrite did not batch both upper-level walks");
+        return TestResult::Fail("aarch64 rewrite repeated its upper-level walk");
     }
     for page in [0_u64, 2] {
         let va = VirtAddr::new(base.as_u64() + page * 4096);
@@ -5818,7 +5826,7 @@ fn smoke_memory_fork_copies_pinned_pages_for_child() -> TestResult {
             return TestResult::Fail("fork pin VMA setup failed");
         }
     }
-    let Some(pin) = parent.pin_user_page(pinned_base) else {
+    let Some(pin) = parent.pin_user_page(pinned_base, crate::PageAccess::Write) else {
         return TestResult::Fail("ordinary RAM pin refused");
     };
 
@@ -5920,7 +5928,7 @@ fn smoke_memory_fork_copies_pinned_read_only_page() -> TestResult {
     {
         return TestResult::Fail("fork pin VMA setup failed");
     }
-    let Some(pin) = parent.pin_user_page(base) else {
+    let Some(pin) = parent.pin_user_page(base, crate::PageAccess::Write) else {
         return TestResult::Fail("ordinary RAM pin refused");
     };
     if parent
@@ -6249,7 +6257,7 @@ fn smoke_memory_clone_for_fork_shares_frames_then_splits() -> TestResult {
     // Splitting without it leaves the PTE pointing at the OLD (now
     // dec_ref'd) frame.
     // SAFETY: same identity-map contract as cow_split_on_write.
-    if unsafe { child.remap_page(VirtAddr::new(VADDR)) }.is_err() {
+    if unsafe { child.remap_page(VirtAddr::new(VADDR), crate::PageAccess::Write) }.is_err() {
         return TestResult::Fail("remap_page");
     }
     let c_split = child
@@ -6371,7 +6379,7 @@ fn smoke_memory_fork_child_demand_faults_lazily() -> TestResult {
             return TestResult::Fail("cow_split_on_write");
         }
         // SAFETY: pairs with the split to install the new leaf (production #PF flow).
-        if unsafe { child.remap_page(va) }.is_err() {
+        if unsafe { child.remap_page(va, crate::PageAccess::Write) }.is_err() {
             return TestResult::Fail("remap_page");
         }
         let c = child.lookup(va).expect("child post-split");
@@ -6464,7 +6472,9 @@ fn smoke_memory_cow_split_survives_reserve_watermark() -> TestResult {
             // SAFETY: same address-space and direct-map prerequisites, and the
             // split above has just installed a private frame at VADDR, so the
             // PTE this re-walks is present.
-            } else if unsafe { child.remap_page(VirtAddr::new(VADDR)) }.is_err() {
+            } else if unsafe { child.remap_page(VirtAddr::new(VADDR), crate::PageAccess::Write) }
+                .is_err()
+            {
                 TestResult::Fail("remap_page after reserve-watermark split")
             } else {
                 let c = child
@@ -6682,7 +6692,7 @@ fn smoke_memory_vdso_shaped_cow_region_splits_on_write() -> TestResult {
     // Mirror the production #PF flow: cow_split only repoints region.phys;
     // remap_page rewrites the live leaf.
     // SAFETY: same identity-map contract as cow_split_on_write.
-    if unsafe { as_.remap_page(VirtAddr::new(VADDR)) }.is_err() {
+    if unsafe { as_.remap_page(VirtAddr::new(VADDR), crate::PageAccess::Write) }.is_err() {
         return TestResult::Fail("remap_page");
     }
 
@@ -6808,7 +6818,7 @@ fn smoke_memory_remap_page_picks_up_perms_and_phys() -> TestResult {
 
     // remap_page picks up the new phys + flags.
     // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    if unsafe { a.remap_page(VirtAddr::new(VADDR)) }.is_err() {
+    if unsafe { a.remap_page(VirtAddr::new(VADDR), crate::PageAccess::Write) }.is_err() {
         return TestResult::Fail("remap_page");
     }
     // SAFETY: the operation upholds its documented invariant (see surrounding context).
@@ -8584,6 +8594,8 @@ fn smoke_memory_collect_anon_reclaim_candidates() -> TestResult {
     }
 
     let result = (|| {
+        // Nobody has touched the pages since: `mk_pte` maps them young.
+        aspace.clear_refs(crate::ClearRefs::All);
         let mut out = alloc::vec::Vec::new();
         aspace.collect_anon_reclaim_candidates(&mut out, 64);
         if out.len() != 2 {
@@ -8664,6 +8676,8 @@ fn smoke_memory_anon_reclaim_cursor_rotates() -> TestResult {
     }
 
     let result = (|| {
+        // Nobody has touched the pages since: `mk_pte` maps them young.
+        aspace.clear_refs(crate::ClearRefs::All);
         for batch in 0..3usize {
             let mut out = alloc::vec::Vec::new();
             aspace.collect_anon_reclaim_candidates(&mut out, BATCH);
@@ -8739,6 +8753,8 @@ fn smoke_memory_anon_reclaim_scan_drives_swap() -> TestResult {
     }
 
     let result = (|| {
+        // Nobody has touched the pages since: `mk_pte` maps them young.
+        aspace.clear_refs(crate::ClearRefs::All);
         let mut candidates = alloc::vec::Vec::new();
         aspace.collect_anon_reclaim_candidates(&mut candidates, N);
         if candidates.iter().map(|c| c.pages).sum::<usize>() != N {
@@ -8808,8 +8824,9 @@ fn smoke_memory_anon_reclaim_clock_second_chance() -> TestResult {
     }
 
     let result = (|| {
-        // Freshly-mapped leaves have A=0 (no access happened). Mark page 1 as
-        // recently accessed, as hardware would on a real touch.
+        // A page is young when it is mapped. Let all of them cool, and mark
+        // page 1 as recently accessed, as hardware would on a real touch.
+        aspace.clear_refs(crate::ClearRefs::All);
         let hot = VirtAddr::new(base.as_u64() + 4096);
         // SAFETY: aspace owns a live root; `hot` is a materialized 4 KiB leaf.
         if !unsafe { crate::x86_64::paging::__set_accessed_for_test(aspace.root, hot) } {
@@ -9225,7 +9242,7 @@ fn smoke_memory_rmap_fork_and_cow_split() -> TestResult {
             return TestResult::Fail("cow_split_on_write failed");
         }
         // SAFETY: pairs with the split to rewrite the leaf PTE.
-        if unsafe { child.remap_page(va) }.is_err() {
+        if unsafe { child.remap_page(va, crate::PageAccess::Write) }.is_err() {
             return TestResult::Fail("remap_page failed");
         }
         let c_new = child.lookup(va).expect("child region").phys[0];
@@ -10023,10 +10040,14 @@ fn smoke_memory_stack_limit_provider_is_lazy_and_revalidated() -> TestResult {
         let queried = Cell::new(0);
         // SAFETY: no growth can occur in this empty address space.
         let absent = unsafe {
-            address_space.try_grow_stack_with_limits(VirtAddr::new(guard), || {
-                queried.set(queried.get() + 1);
-                StackGrowthLimits::UNLIMITED
-            })
+            address_space.try_grow_stack_with_limits(
+                VirtAddr::new(guard),
+                crate::PageAccess::Write,
+                || {
+                    queried.set(queried.get() + 1);
+                    StackGrowthLimits::UNLIMITED
+                },
+            )
         };
         if absent != Err(AddressSpaceError::Unmapped) || queried.get() != 0 {
             return TestResult::Fail("non-stack fault resolved task limits");
@@ -10044,13 +10065,17 @@ fn smoke_memory_stack_limit_provider_is_lazy_and_revalidated() -> TestResult {
         }
         // SAFETY: the returned zero stack limit rejects before PTE access.
         let limited = unsafe {
-            address_space.try_grow_stack_with_limits(VirtAddr::new(guard), || {
-                queried.set(queried.get() + 1);
-                StackGrowthLimits {
-                    stack_bytes: 0,
-                    ..StackGrowthLimits::UNLIMITED
-                }
-            })
+            address_space.try_grow_stack_with_limits(
+                VirtAddr::new(guard),
+                crate::PageAccess::Write,
+                || {
+                    queried.set(queried.get() + 1);
+                    StackGrowthLimits {
+                        stack_bytes: 0,
+                        ..StackGrowthLimits::UNLIMITED
+                    }
+                },
+            )
         };
         if limited != Err(AddressSpaceError::StackLimit) || queried.get() != 1 {
             return TestResult::Fail("candidate bypassed limits or queried more than once");
@@ -10059,17 +10084,21 @@ fn smoke_memory_stack_limit_provider_is_lazy_and_revalidated() -> TestResult {
         // the VMA locks and that the candidate cannot authorize stale topology.
         // SAFETY: the injected neighbour makes final growth impossible.
         let raced = unsafe {
-            address_space.try_grow_stack_with_limits(VirtAddr::new(guard), || {
-                address_space
-                    .map_region(Region {
-                        base: VirtAddr::new(guard - 0x1000),
-                        len: 0x1000,
-                        perms: RegionPerms::READ,
-                        phys: alloc::vec![PhysAddr::new(0)].into(),
-                    })
-                    .expect("provider must run outside VMA locks");
-                StackGrowthLimits::UNLIMITED
-            })
+            address_space.try_grow_stack_with_limits(
+                VirtAddr::new(guard),
+                crate::PageAccess::Write,
+                || {
+                    address_space
+                        .map_region(Region {
+                            base: VirtAddr::new(guard - 0x1000),
+                            len: 0x1000,
+                            perms: RegionPerms::READ,
+                            phys: alloc::vec![PhysAddr::new(0)].into(),
+                        })
+                        .expect("provider must run outside VMA locks");
+                    StackGrowthLimits::UNLIMITED
+                },
+            )
         };
         if raced != Err(AddressSpaceError::Overlap) {
             return TestResult::Fail("stale candidate ignored a topology change");
@@ -12187,19 +12216,12 @@ fn smoke_memory_cow_fault_path_child_diverges() -> TestResult {
     }
     // clone_for_fork itself must restrict the live parent leaf before it
     // returns; syscall callers no longer perform a whole-AS rematerialize.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let parent_read_only = {
         // SAFETY: the parent owns this live root and the region lock is not
         // concurrently mutated by the isolated test.
-        unsafe { crate::x86_64::paging::flags_at(parent.root, VirtAddr::new(VADDR)) }
-            .is_some_and(|flags| !flags.contains(crate::x86_64::paging::PtFlags::WRITABLE))
-    };
-    #[cfg(target_arch = "aarch64")]
-    let parent_read_only = {
-        // SAFETY: same isolated live-root contract as the x86_64 check.
-        unsafe { crate::aarch64::paging::flags_at(parent.root, VirtAddr::new(VADDR)) }.is_some_and(
-            |flags| flags.bits() & (0b11 << 6) == crate::aarch64::paging::PtFlags::AP_RO_EL0.bits(),
-        )
+        unsafe { crate::paging::flags_at(parent.root, VirtAddr::new(VADDR)) }
+            .is_some_and(|flags| !flags.writable())
     };
     if !parent_read_only {
         return TestResult::Fail("clone_for_fork left the parent COW leaf writable");
@@ -12211,7 +12233,7 @@ fn smoke_memory_cow_fault_path_child_diverges() -> TestResult {
         return TestResult::Fail("cow_split_on_write child");
     }
     // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    if unsafe { child.remap_page(VirtAddr::new(VADDR)) }.is_err() {
+    if unsafe { child.remap_page(VirtAddr::new(VADDR), crate::PageAccess::Write) }.is_err() {
         return TestResult::Fail("remap_page child");
     }
 
@@ -12320,7 +12342,7 @@ fn smoke_memory_cow_fault_path_parent_diverges() -> TestResult {
         return TestResult::Fail("cow_split_on_write parent");
     }
     // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    if unsafe { parent.remap_page(VirtAddr::new(VADDR)) }.is_err() {
+    if unsafe { parent.remap_page(VirtAddr::new(VADDR), crate::PageAccess::Write) }.is_err() {
         return TestResult::Fail("remap_page parent");
     }
 
@@ -12688,16 +12710,10 @@ fn smoke_memory_mprotect_splits_region() -> TestResult {
     };
     // Bookkeeping alone is insufficient: stress-ng caught a real regression
     // where mprotect returned success but the live leaf remained writable.
-    // SAFETY: `a.root` is the live test-owned PML4 and `mid` is mapped above.
-    #[cfg(target_arch = "x86_64")]
-    let leaf_read_only = unsafe { crate::x86_64::paging::flags_at(a.root, mid) }
-        .is_some_and(|flags| !flags.contains(crate::x86_64::paging::PtFlags::WRITABLE));
-    // SAFETY: `a.root` is the live test-owned L0 and `mid` is mapped above.
-    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `a.root` is the live test-owned root and `mid` is mapped above.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let leaf_read_only =
-        unsafe { crate::aarch64::paging::flags_at(a.root, mid) }.is_some_and(|flags| {
-            flags.bits() & (0b11 << 6) == crate::aarch64::paging::PtFlags::AP_RO_EL0.bits()
-        });
+        unsafe { crate::paging::flags_at(a.root, mid) }.is_some_and(|flags| !flags.writable());
     core::mem::forget(a);
     if ok && leaf_read_only {
         TestResult::Pass
@@ -14064,7 +14080,7 @@ fn smoke_numa_hint_fault_round_trip() -> TestResult {
         return TestResult::Fail("sampled address was not recorded");
     }
     // SAFETY: the sampled backing remains owned by a's region.
-    if unsafe { a.remap_page(va) }.is_err() {
+    if unsafe { a.remap_page(va, crate::PageAccess::Write) }.is_err() {
         return TestResult::Fail("hint fault could not restore the leaf");
     }
     // SAFETY: read-only walk of the live root.
@@ -18887,7 +18903,8 @@ fn smoke_memory_sparse_backing_fork_split_move_discard() -> TestResult {
         // SAFETY: this is a writable COW mapping owned by the child.
         unsafe { child.cow_split_on_write(far_va) }.map_err(|_| "sparse COW split failed")?;
         // SAFETY: publish the child's newly private frame into its live leaf.
-        unsafe { child.remap_page(far_va) }.map_err(|_| "sparse COW remap failed")?;
+        unsafe { child.remap_page(far_va, crate::PageAccess::Write) }
+            .map_err(|_| "sparse COW remap failed")?;
         let private = child
             .lookup(far_va)
             .ok_or("COW VMA missing")?
