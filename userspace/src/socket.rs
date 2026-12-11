@@ -668,6 +668,13 @@ struct UnixPathKey {
     name: String,
 }
 
+/// Building a key walks the path, and a walk that misses the dcache sleeps on
+/// the filesystem. Build it before taking any spinlock (a registry's or a
+/// socket's `state`): a task that sleeps holding one leaves every other CPU
+/// spinning on it with interrupts off, and nothing is left to wake the sleeper.
+/// Linux orders it the same way: `unix_find_bsd` and `unix_bind_bsd`
+/// (net/unix/af_unix.c) finish `kern_path` / `kern_path_create` before
+/// `unix_table_lock`.
 impl UnixPathKey {
     /// Bind/listen identity: name the LITERAL path (do not follow a final
     /// symlink) — `bind(2)` on an AF_UNIX path names the path itself.
@@ -3759,11 +3766,14 @@ impl SocketFile {
                     local_addr: Some(addr),
                     ..
                 } => match addr {
-                    UnixAddr::Path(p) => Reg::Unix(
-                        bound_path
-                            .clone()
-                            .unwrap_or_else(|| UnixPathKey::for_current_path(p)),
-                    ),
+                    // Registered only under the key `bind` or `listen` kept. An
+                    // accepted socket carries the listener's address but owns
+                    // no name (Linux `unix_release_sock` drops `u->path`, it
+                    // never looks the name up again).
+                    UnixAddr::Path(_) => match &bound_path {
+                        Some(key) => Reg::Unix(key.clone()),
+                        None => Reg::None,
+                    },
                     UnixAddr::Abstract(n) => Reg::AbstractStream((self.net_ns_id(), n.clone())),
                     UnixAddr::Unnamed => Reg::None,
                 },
@@ -3797,11 +3807,10 @@ impl SocketFile {
                     Reg::Inet6(*addr, *port)
                 }
                 SocketState::UnixDgram { addr: Some(a), .. } => match a {
-                    UnixAddr::Path(p) => Reg::UnixDgram(
-                        bound_path
-                            .clone()
-                            .unwrap_or_else(|| UnixPathKey::for_current_path(p)),
-                    ),
+                    UnixAddr::Path(_) => match &bound_path {
+                        Some(key) => Reg::UnixDgram(key.clone()),
+                        None => Reg::None,
+                    },
                     UnixAddr::Abstract(n) => Reg::AbstractDgram((self.net_ns_id(), n.clone())),
                     UnixAddr::Unnamed => Reg::None,
                 },
@@ -9786,23 +9795,26 @@ impl SocketFile {
                     Some(a) => a,
                     None => return SocketOpResult::Err(SockError::InvalidArg),
                 };
+                // The path walk can sleep, so it comes before any lock.
+                let key = match &uaddr {
+                    UnixAddr::Path(p) => Some(UnixPathKey::for_current_path(p)),
+                    _ => None,
+                };
                 let mut state = self.state.lock();
                 if !matches!(&*state, SocketState::Fresh) {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
                 // Address-in-use check up front against the right registry.
-                let in_use = match &uaddr {
-                    UnixAddr::Path(p) => LISTENERS
+                let in_use = match (&uaddr, &key) {
+                    (UnixAddr::Path(_), Some(key)) => LISTENERS
                         .lock()
                         .as_ref()
-                        .map(|m| m.contains_key(&UnixPathKey::for_current_path(p)))
-                        .unwrap_or(false),
-                    UnixAddr::Abstract(n) => ABSTRACT_STREAM
+                        .is_some_and(|m| m.contains_key(key)),
+                    (UnixAddr::Abstract(n), _) => ABSTRACT_STREAM
                         .lock()
                         .as_ref()
-                        .map(|m| m.contains_key(&(self.net_ns_id(), n.clone())))
-                        .unwrap_or(false),
-                    UnixAddr::Unnamed => false,
+                        .is_some_and(|m| m.contains_key(&(self.net_ns_id(), n.clone()))),
+                    _ => false,
                 };
                 if in_use {
                     return SocketOpResult::Err(SockError::AddrInUse);
@@ -9815,8 +9827,8 @@ impl SocketFile {
                     reg.get_or_insert_with(BTreeMap::new)
                         .insert((self.net_ns_id(), n.clone()), self.clone());
                 }
-                if let UnixAddr::Path(p) = &uaddr {
-                    *self.bound_unix_path.lock() = Some(UnixPathKey::for_current_path(p));
+                if key.is_some() {
+                    *self.bound_unix_path.lock() = key;
                 }
                 *state = SocketState::UnixBound { addr: uaddr };
                 SocketOpResult::Ok(0)
@@ -9848,11 +9860,13 @@ impl SocketFile {
                 // addresses were reserved in bind(), so this is a no-op.
                 if let UnixAddr::Path(p) = addr {
                     drop(state);
-                    let key = self
-                        .bound_unix_path
-                        .lock()
-                        .clone()
-                        .unwrap_or_else(|| UnixPathKey::for_current_path(&p));
+                    let bound = self.bound_unix_path.lock().clone();
+                    let key = bound.unwrap_or_else(|| {
+                        let key = UnixPathKey::for_current_path(&p);
+                        // Close unpublishes by this key.
+                        *self.bound_unix_path.lock() = Some(key.clone());
+                        key
+                    });
                     // Socket-activation accept-queue handoff. A pathname AF_UNIX
                     // socket is keyed by its resolved inode, so when a daemon
                     // takes over a socket-activation listener by unlink()+bind()+
@@ -9949,10 +9963,10 @@ impl SocketFile {
                     _ => return SocketOpResult::Err(SockError::InvalidArg),
                 };
                 let listener = match &uaddr {
-                    UnixAddr::Path(p) => LISTENERS
-                        .lock()
-                        .as_ref()
-                        .and_then(|m| m.get(&UnixPathKey::for_connect_path(p)).cloned()),
+                    UnixAddr::Path(p) => {
+                        let key = UnixPathKey::for_connect_path(p);
+                        LISTENERS.lock().as_ref().and_then(|m| m.get(&key).cloned())
+                    }
                     UnixAddr::Abstract(n) => ABSTRACT_STREAM
                         .lock()
                         .as_ref()
@@ -11241,13 +11255,17 @@ impl SocketFile {
                     Some(a) => a,
                     None => return SocketOpResult::Err(SockError::InvalidArg),
                 };
+                // The path walk can sleep, so it comes before any lock.
+                let key = match &uaddr {
+                    UnixAddr::Path(p) => Some(UnixPathKey::for_current_path(p)),
+                    _ => None,
+                };
                 let mut state = self.state.lock();
                 if !matches!(&*state, SocketState::Fresh) {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
-                match &uaddr {
-                    UnixAddr::Path(p) => {
-                        let key = UnixPathKey::for_current_path(p);
+                match (&uaddr, key) {
+                    (UnixAddr::Path(_), Some(key)) => {
                         let mut bound = UNIX_DGRAM_BOUND.lock();
                         let map = bound.get_or_insert_with(BTreeMap::new);
                         if map.contains_key(&key) {
@@ -11256,7 +11274,7 @@ impl SocketFile {
                         *self.bound_unix_path.lock() = Some(key.clone());
                         map.insert(key, self.clone());
                     }
-                    UnixAddr::Abstract(n) => {
+                    (UnixAddr::Abstract(n), _) => {
                         let mut bound = ABSTRACT_DGRAM.lock();
                         let map = bound.get_or_insert_with(BTreeMap::new);
                         let key = (self.net_ns_id(), n.clone());
@@ -11265,7 +11283,7 @@ impl SocketFile {
                         }
                         map.insert(key, self.clone());
                     }
-                    UnixAddr::Unnamed => return SocketOpResult::Err(SockError::InvalidArg),
+                    _ => return SocketOpResult::Err(SockError::InvalidArg),
                 }
                 *state = SocketState::UnixDgram {
                     addr: Some(uaddr),
@@ -13765,19 +13783,21 @@ static UNIX_DGRAM_BOUND: IrqSafeSpinLock<Option<BTreeMap<UnixPathKey, Arc<Socket
 /// registry but a datagram of the wrong type occupies the path (Linux
 /// `unix_find_bsd`: `sk->sk_type != type`).
 fn unix_dgram_bound_at_path(p: &str) -> bool {
+    let key = UnixPathKey::for_connect_path(p);
     UNIX_DGRAM_BOUND
         .lock()
         .as_ref()
-        .is_some_and(|m| m.contains_key(&UnixPathKey::for_connect_path(p)))
+        .is_some_and(|m| m.contains_key(&key))
 }
 
 /// Whether a STREAM listener is bound at pathname `p` (connect-key resolution).
 /// The datagram-send mirror of [`unix_dgram_bound_at_path`].
 fn unix_stream_listener_at_path(p: &str) -> bool {
+    let key = UnixPathKey::for_connect_path(p);
     LISTENERS
         .lock()
         .as_ref()
-        .is_some_and(|m| m.contains_key(&UnixPathKey::for_connect_path(p)))
+        .is_some_and(|m| m.contains_key(&key))
 }
 
 // ── Abstract-namespace registries (sun_path[0] == '\0') ─────────
@@ -13910,6 +13930,213 @@ fn _force_pin() -> Pin<Box<dyn core::future::Future<Output = ()> + Send>> {
 // serialises to user memory) directly so no user pointer is needed.
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+
+/// Directory lookups seen by [`smoke_unix_path_walk_holds_no_socket_lock`]'s
+/// filesystem, and how many of them ran under an AF_UNIX spinlock.
+static WALKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static WALKS_LOCKED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// The sockets whose `state` that filesystem checks.
+static WALK_SOCKETS: IrqSafeSpinLock<Vec<Arc<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
+
+/// A pathname socket's path is walked with no AF_UNIX spinlock held. The walk
+/// sleeps when the dcache misses; asleep under `LISTENERS` it left every CPU
+/// that then touched an AF_UNIX socket spinning with interrupts off, and the
+/// machine was dead (seen under `stress-ng --epoll` on a btrfs root).
+///
+/// The filesystem mounted here is asked for the socket's parent directory on
+/// every walk, and checks from inside that lookup that the registries and
+/// each socket's `state` can be locked. Its lookups never pend, so a
+/// regression fails the test rather than hanging it.
+fn smoke_unix_path_walk_holds_no_socket_lock() -> TestResult {
+    use alloc::boxed::Box;
+    use narf_filesystem::{
+        bootstrap_mount_authority, registry, DirEntry, DirOps, FileOps, FsError, FsFuture,
+        FsInstance,
+    };
+
+    /// Free within a bounded number of tries: another CPU may hold it briefly.
+    fn free<T>(lock: &IrqSafeSpinLock<T>) -> bool {
+        (0..100_000).any(|_| {
+            core::hint::spin_loop();
+            lock.try_lock().is_some()
+        })
+    }
+
+    struct Sub;
+    impl DirOps for Sub {
+        fn ino(&self) -> u64 {
+            2
+        }
+        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+            None
+        }
+        fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+            Box::new(core::iter::empty())
+        }
+    }
+
+    struct Root {
+        sub: Arc<Sub>,
+    }
+    impl DirOps for Root {
+        fn ino(&self) -> u64 {
+            1
+        }
+        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+            None
+        }
+        // Async only, like an on-disk filesystem's directories.
+        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+            let found = (name == "sub").then(|| self.sub.clone() as Arc<dyn DirOps>);
+            Box::pin(async move {
+                let sockets = WALK_SOCKETS.lock().clone();
+                WALKS.fetch_add(1, Ordering::Relaxed);
+                if !free(&LISTENERS)
+                    || !free(&UNIX_DGRAM_BOUND)
+                    || !sockets.iter().all(|s| free(&s.state))
+                {
+                    WALKS_LOCKED.fetch_add(1, Ordering::Relaxed);
+                }
+                found.ok_or(FsError::NotFound)
+            })
+        }
+        fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+            Box::new(core::iter::empty())
+        }
+    }
+
+    struct Fs(Arc<Root>);
+    impl FsInstance for Fs {
+        fn root(&self) -> Arc<dyn DirOps> {
+            self.0.clone()
+        }
+        fn name(&self) -> &str {
+            "unix-walk"
+        }
+    }
+
+    const MOUNT: &str = "/unix-walk";
+    let addr = |leaf: &str| {
+        let mut body = Vec::from(MOUNT.as_bytes());
+        body.extend_from_slice(b"/sub/");
+        body.extend_from_slice(leaf.as_bytes());
+        body.push(0);
+        SockAddr {
+            family: AF_UNIX,
+            body,
+        }
+    };
+    let socket = |kind| {
+        let socket = SocketFile::new(AF_UNIX, kind);
+        WALK_SOCKETS.lock().push(socket.clone());
+        socket
+    };
+    // Run one operation; it must walk the path and hold nothing while it does.
+    let walked = |what: &'static str, run: &dyn Fn() -> bool| -> Result<(), &'static str> {
+        WALKS.store(0, Ordering::Relaxed);
+        WALKS_LOCKED.store(0, Ordering::Relaxed);
+        if !run() {
+            return Err(what);
+        }
+        if WALKS.load(Ordering::Relaxed) == 0 {
+            return Err("an AF_UNIX operation never walked its path; the test proves nothing");
+        }
+        if WALKS_LOCKED.load(Ordering::Relaxed) != 0 {
+            return Err("an AF_UNIX path was walked with a socket spinlock held");
+        }
+        Ok(())
+    };
+
+    let auth = bootstrap_mount_authority();
+    let Ok(handle) = registry().mount(&auth, MOUNT, Fs(Arc::new(Root { sub: Arc::new(Sub) })))
+    else {
+        return TestResult::Fail("mounting the test filesystem failed");
+    };
+    let outcome = (|| {
+        let ok = |r: SocketOpResult| matches!(r, SocketOpResult::Ok(_));
+        let server = socket(SOCK_STREAM);
+        walked("stream bind failed", &|| {
+            ok(server.dispatch_op(SocketOp::Bind { addr: addr("s") }))
+        })?;
+        if !ok(server.dispatch_op(SocketOp::Listen { backlog: 8 })) {
+            return Err("listen failed");
+        }
+        walked("a second bind of a live name succeeded", &|| {
+            let other = socket(SOCK_STREAM);
+            matches!(
+                other.dispatch_op(SocketOp::Bind { addr: addr("s") }),
+                SocketOpResult::Err(SockError::AddrInUse)
+            )
+        })?;
+        let client = socket(SOCK_STREAM);
+        walked("stream connect failed", &|| {
+            ok(client.dispatch_op(SocketOp::Connect { addr: addr("s") }))
+        })?;
+        let SocketOpResult::Accepted { socket: child, .. } = server.dispatch_op(SocketOp::Accept)
+        else {
+            return Err("accept returned no connection");
+        };
+        WALK_SOCKETS.lock().push(child.clone());
+        // An accepted socket owns no name: closing it walks nothing and
+        // leaves the listener published.
+        WALKS.store(0, Ordering::Relaxed);
+        child.unregister();
+        client.unregister();
+        if WALKS.load(Ordering::Relaxed) != 0 {
+            return Err("closing a connected socket walked the listener's path");
+        }
+        walked("the listener's name went with an accepted socket", &|| {
+            let again = socket(SOCK_STREAM);
+            ok(again.dispatch_op(SocketOp::Connect { addr: addr("s") }))
+        })?;
+        server.unregister();
+        walked("the closed listener's name was still published", &|| {
+            let late = socket(SOCK_STREAM);
+            matches!(
+                late.dispatch_op(SocketOp::Connect { addr: addr("s") }),
+                SocketOpResult::Err(_)
+            )
+        })?;
+
+        let receiver = socket(SOCK_DGRAM);
+        walked("datagram bind failed", &|| {
+            ok(receiver.dispatch_op(SocketOp::Bind { addr: addr("d") }))
+        })?;
+        let sender = socket(SOCK_DGRAM);
+        walked("datagram send failed", &|| {
+            ok(sender.dispatch_op(SocketOp::Send {
+                buf: b"x",
+                flags: 0,
+                addr: Some(addr("d")),
+            }))
+        })?;
+        receiver.unregister();
+        walked("the closed receiver's name was still published", &|| {
+            matches!(
+                sender.dispatch_op(SocketOp::Send {
+                    buf: b"x",
+                    flags: 0,
+                    addr: Some(addr("d")),
+                }),
+                SocketOpResult::Err(_)
+            )
+        })
+    })();
+    let sockets = core::mem::take(&mut *WALK_SOCKETS.lock());
+    for socket in &sockets {
+        socket.unregister();
+    }
+    drop(sockets);
+    let _ = registry().unmount(&handle, MOUNT);
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_path_walk_holds_no_socket_lock
+);
 
 /// An empty AF_UNIX datagram queue reports 0 bytes with success — never
 /// an error. This is the case systemd hits at steady state (no pending
