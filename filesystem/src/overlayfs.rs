@@ -1528,6 +1528,10 @@ impl FileOps for OverlayFile {
         self.active().mmap_is_ram()
     }
 
+    fn is_shmem(&self) -> bool {
+        self.active().is_shmem()
+    }
+
     fn supports_mmap_fault(&self) -> bool {
         self.active().supports_mmap_fault()
     }

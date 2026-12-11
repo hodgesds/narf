@@ -12,7 +12,7 @@ mod tests;
 use alloc::{
     collections::BTreeMap,
     string::{String, ToString},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_arch::x86_64::rdt::L3Allocation;
@@ -24,6 +24,8 @@ type Masks = BTreeMap<u32, u32>;
 static MOUNTED: AtomicBool = AtomicBool::new(false);
 static TAINTED: AtomicBool = AtomicBool::new(false);
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+/// The mounted one, for `/proc/<pid>/cpu_resctrl_groups`.
+static CURRENT: IrqSafeSpinLock<Weak<Policy>> = IrqSafeSpinLock::new(Weak::new());
 
 fn taint() {
     TAINTED.store(true, Ordering::Release);
@@ -81,8 +83,34 @@ pub(crate) fn mount(request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, F
         programmed: AtomicBool::new(false),
         groups: IrqSafeSpinLock::new(BTreeMap::new()),
     });
+    *CURRENT.lock() = Arc::downgrade(&policy);
     core::mem::forget(reservation); // Policy::drop releases the machine's lease.
     Ok(Arc::new(nodes::Mount(policy)))
+}
+
+/// `proc_resctrl_show`. NARF's groups are control groups; it has no monitoring
+/// groups to name after `mon:`.
+pub(crate) fn groups_of(task: u64) -> Result<String, FsError> {
+    let mounted = CURRENT.lock().upgrade();
+    let Some(policy) = mounted else {
+        return Ok(String::from("res:\nmon:\n"));
+    };
+    let token = crate::task::with_task_ref(task, |task| {
+        task.cputime.cache_allocation.load(Ordering::Acquire)
+    })
+    .ok_or(FsError::NoSuchProcess)?;
+    let class = cache::effective_class(token);
+    let name = if class == 0 {
+        Some(String::from("/"))
+    } else {
+        let groups = policy.groups.lock();
+        groups
+            .iter()
+            .find(|(_, group)| group.token as u8 as u16 == class)
+            .map(|(name, _)| name.clone())
+    };
+    let name = name.ok_or(FsError::NotFound)?;
+    Ok(alloc::format!("res:{name}\nmon:\n"))
 }
 
 impl Drop for Policy {

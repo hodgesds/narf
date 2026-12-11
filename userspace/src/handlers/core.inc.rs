@@ -1120,7 +1120,7 @@ pub fn restore_address_space_lookup(lookup: Option<AsLookupFn>) {
     AS_LOOKUP.store(lookup.map(|f| f as usize).unwrap_or(0), Ordering::Release);
 }
 
-fn current_address_space() -> Option<Arc<AddressSpace>> {
+pub(crate) fn current_address_space() -> Option<Arc<AddressSpace>> {
     address_space_lookup().and_then(|lookup| lookup())
 }
 
@@ -16003,6 +16003,18 @@ pub fn __test_parent_of_set_with_signal(child: u64, parent: u64, exit_signal: u8
 /// orphan being auto-released). Lets `has_living_child` correctly report
 /// ECHILD after the last child is reaped — without this, stale entries make
 /// `wait4` think children still exist and block forever.
+/// `task->children`: the processes that `task` itself created and that were not
+/// waited for yet, in the order of their pids.
+pub(crate) fn children_of(task: u64) -> alloc::vec::Vec<u64> {
+    let links = PARENT_OF.lock();
+    links.as_ref().map_or_else(alloc::vec::Vec::new, |map| {
+        map.iter()
+            .filter(|(_, link)| link.parent == task)
+            .map(|(&child, _)| child)
+            .collect()
+    })
+}
+
 fn parent_of_remove(child: u64) {
     let removed = {
         let mut links = PARENT_OF.lock();
@@ -16251,12 +16263,6 @@ fn release_process_tables(tid: u64) {
         m.remove(&tid);
     }
     if let Some(m) = TASK_START_NS.lock().as_mut() {
-        m.remove(&tid);
-    }
-    if let Some(m) = PROC_OOM_ADJ.lock().as_mut() {
-        m.remove(&tid);
-    }
-    if let Some(m) = PROC_COREDUMP_FILTER.lock().as_mut() {
         m.remove(&tid);
     }
 }
@@ -17468,13 +17474,15 @@ pub(crate) fn accept_pid_from(caller_task: u64, inner: u64) -> Option<u64> {
 /// Resolve an outer ProcessId — the identity `ProcPidDir` and every per-pid
 /// `/proc` hook are handed — to the scheduler TaskId that TaskId-keyed per-task
 /// state (fd table, comm, argv, exe, cwd, root, environ/auxv) is stored under.
-/// Identity when `pid` is not a registered process id (already a TaskId, a
-/// thread tid, or a bare number). ProcessId-keyed tables (PARENT_OF,
+/// A thread's tid is as good (`/proc/<tid>`, `/proc/<pid>/task/<tid>`).
+/// Identity when nothing has the number (already a TaskId, or a bare number). ProcessId-keyed tables (PARENT_OF,
 /// thread-group counts, brk) use the ProcessId directly and must NOT go through
 /// this. Mirrors the `tid = pid_to_task_raw(pid)` step in `proc_task_info`.
 #[inline]
 pub(crate) fn proc_pid_to_tid(pid: u64) -> u64 {
-    pid_to_task_raw(pid).unwrap_or(pid)
+    pid_to_task_raw(pid)
+        .or_else(|| linux_tid_to_task_raw(pid))
+        .unwrap_or(pid)
 }
 
 /// PROCESS-scoped exit observer: per-`pid` reap that runs EXACTLY ONCE,
@@ -18186,7 +18194,20 @@ fn chown_ids_from_user(task: u64, uid: u32, gid: u32) -> Option<(u32, u32)> {
     Some((uid, gid))
 }
 
-fn uid_from_user(task: u64, uid: u32) -> Option<u32> {
+/// `from_kuid`: the host's `uid` as the namespace of `task` numbers it.
+pub(crate) fn uid_from_host(task: u64, uid: u32) -> Option<u32> {
+    #[cfg(feature = "container")]
+    {
+        crate::namespaces::current_user_ns(task).translate_uid_from_host(uid)
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        let _ = task;
+        Some(uid)
+    }
+}
+
+pub(crate) fn uid_from_user(task: u64, uid: u32) -> Option<u32> {
     #[cfg(feature = "container")]
     {
         crate::namespaces::current_user_ns(task).translate_uid_range_to_host(uid, 1)
@@ -19434,6 +19455,7 @@ const RLIMIT_CPU: usize = 0;
 const RLIMIT_NPROC: usize = 6;
 const RLIMIT_FSIZE: usize = 1;
 const RLIMIT_CORE: usize = 4;
+const RLIMIT_SIGPENDING: usize = 11;
 
 /// `SIGXFSZ` — raised when a write or resize is refused by RLIMIT_FSIZE.
 /// Its default action is a core dump, so a shell reports the process as

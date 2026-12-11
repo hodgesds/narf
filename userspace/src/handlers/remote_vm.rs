@@ -413,7 +413,7 @@ impl ProcMemAccess for ProcMemMm {
 /// ```
 pub fn proc_mem_open(pid: u64) -> Result<Arc<dyn ProcMemAccess>, FsError> {
     let caller = current_task_id();
-    let task = pid_to_task_raw(pid).ok_or(FsError::NoSuchProcess)?;
+    let task = proc_pid_to_tid(pid);
     let mm = task_mm(task).ok_or(FsError::NoSuchProcess)?;
     let own_mm = current_address_space().is_some_and(|own| Arc::ptr_eq(&own, mm.arc()));
     if !own_mm && !ptrace_may_access_mode(caller, task, PtraceCreds::Fs) {

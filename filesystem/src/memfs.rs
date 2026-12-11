@@ -2658,6 +2658,10 @@ impl FileOps for MemFile {
         true
     }
 
+    fn is_shmem(&self) -> bool {
+        true
+    }
+
     fn supports_mmap_fault(&self) -> bool {
         true
     }

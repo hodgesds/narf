@@ -10,6 +10,9 @@ use narf_filesystem::{FsFuture, Mode, Stat};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
+/// `MMF_DUMP_FILTER_DEFAULT`.
+const DEFAULT_FILTER: u32 = 0x33;
+
 struct Capture {
     bytes: IrqSafeSpinLock<Vec<u8>>,
     calls: AtomicUsize,
@@ -165,10 +168,10 @@ fn smoke_coredump_skips_device_mappings() -> TestResult {
         perms: RegionPerms(RegionPerms::READ.0 | RegionPerms::WRITE.0),
         ..device.clone()
     };
-    if dump_len(&device) != 0 {
+    if dump_len(&device, DEFAULT_FILTER) != 0 {
         return TestResult::Fail("device (VRAM BAR) mapping would be read into the core");
     }
-    if dump_len(&write_back) != 4096 || dump_len(&anon) != 4096 {
+    if dump_len(&write_back, DEFAULT_FILTER) != 4096 || dump_len(&anon, DEFAULT_FILTER) != 4096 {
         return TestResult::Fail("write-back mappings must still be dumped");
     }
     // The per-page guard: a non-RAM frame is never dereferenced.
@@ -179,6 +182,58 @@ fn smoke_coredump_skips_device_mappings() -> TestResult {
 }
 kernel_test_in!("userspace/coredump", smoke_coredump_skips_device_mappings);
 
+/// `vma_dump_size`: which kinds of mappings each bit of coredump_filter stands
+/// for.
+fn smoke_coredump_filter_selects_mappings() -> TestResult {
+    use narf_memory::address_space::{Region, RegionPerms as P};
+    let Ok(frame) = narf_memory::alloc_frame() else {
+        return TestResult::Skip("out of frames");
+    };
+    let owned = frame;
+    let frame = owned.start_address();
+    let page = frame.kernel_mut_ptr::<[u8; 4]>();
+    // SAFETY: a fresh frame, mapped by the direct map and nobody else's.
+    unsafe { page.write(*b"\x7fELF") };
+    let region = |perms: u32| Region {
+        base: narf_memory::VirtAddr::new(0x7000_0000),
+        len: 2 * 4096,
+        perms: P(perms),
+        phys: alloc::vec![frame; 2].into(),
+    };
+    let rw = P::READ.0 | P::WRITE.0;
+    let anonymous = region(rw);
+    let shmem = region(rw | P::SHARED.0 | P::EXTERNAL_REFS.0 | P::SHMEM.0);
+    let file = region(rw | P::SHARED.0 | P::EXTERNAL_REFS.0 | P::FILE_DEMAND.0);
+    let text = region(P::READ.0 | P::EXEC.0 | P::FILE_DEMAND.0);
+    let data = region(rw | P::FILE_DEMAND.0);
+    const WHOLE: u64 = 2 * 4096;
+    // For each filter: anonymous, shared memory, shared file, text, data.
+    let table: [(u32, [u64; 5]); 7] = [
+        (DEFAULT_FILTER, [WHOLE, WHOLE, 0, 4096, WHOLE]),
+        (0, [0, 0, 0, 0, 0]),
+        (1 << 0, [WHOLE, 0, 0, 0, WHOLE]),
+        (1 << 1, [0, WHOLE, 0, 0, 0]),
+        (1 << 2, [0, 0, 0, WHOLE, WHOLE]),
+        (1 << 3, [0, 0, WHOLE, 0, 0]),
+        (1 << 4, [0, 0, 0, 4096, 4096]),
+    ];
+    let right = table.iter().all(|(filter, want)| {
+        [&anonymous, &shmem, &file, &text, &data].map(|region| dump_len(region, *filter)) == *want
+    });
+    // SAFETY: as above.
+    unsafe { page.write([0; 4]) };
+    let plain = dump_len(&text, DEFAULT_FILTER);
+    narf_memory::free_frame(owned);
+    if !right {
+        return TestResult::Fail("a filter bit selected the wrong mappings");
+    }
+    if plain != 0 {
+        return TestResult::Fail("only a page that starts an ELF file is dumped for its headers");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/coredump", smoke_coredump_filter_selects_mappings);
+
 fn smoke_coredump_sparse_anonymous_trimmed() -> TestResult {
     use narf_memory::address_space::{Region, RegionPerms};
     let anon_perms = RegionPerms(RegionPerms::READ.0 | RegionPerms::WRITE.0);
@@ -188,7 +243,7 @@ fn smoke_coredump_sparse_anonymous_trimmed() -> TestResult {
         perms: anon_perms,
         phys: narf_memory::region_backing::RegionBacking::new(),
     };
-    if dump_len(&empty_region) != 0 {
+    if dump_len(&empty_region, DEFAULT_FILTER) != 0 {
         return TestResult::Fail("unbacked sparse region must dump 0 bytes");
     }
 
@@ -207,7 +262,7 @@ fn smoke_coredump_sparse_anonymous_trimmed() -> TestResult {
         perms: anon_perms,
         phys: sparse_backing,
     };
-    if dump_len(&sparse_region) != 3 * 4096 {
+    if dump_len(&sparse_region, DEFAULT_FILTER) != 3 * 4096 {
         return TestResult::Fail("sparse region must only dump up to highest resident page");
     }
     TestResult::Pass

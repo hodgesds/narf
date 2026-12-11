@@ -2672,7 +2672,7 @@ fn smoke_abi_sched_fork_inherits_and_resets() -> TestResult {
         if crate::handlers::__test_sched_policy_of(CHILD_A) != SCHED_FIFO as i32 {
             return Err("a forked child must inherit SCHED_FIFO");
         }
-        if crate::handlers::nice_of(CHILD_A) != 5 {
+        if crate::handlers::nice_of_task(CHILD_A) != 5 {
             return Err("a forked child must inherit its parent's nice");
         }
         // reset_on_fork on an RT parent: child is SCHED_NORMAL at nice 0,
@@ -2682,7 +2682,7 @@ fn smoke_abi_sched_fork_inherits_and_resets() -> TestResult {
         }
         crate::handlers::__test_sched_fork(FAKE_TASK, CHILD_B);
         if crate::handlers::__test_sched_policy_of(CHILD_B) != SCHED_OTHER as i32
-            || crate::handlers::nice_of(CHILD_B) != 0
+            || crate::handlers::nice_of_task(CHILD_B) != 0
         {
             return Err("reset_on_fork must restart an RT parent's child as SCHED_NORMAL nice 0");
         }
@@ -2693,7 +2693,7 @@ fn smoke_abi_sched_fork_inherits_and_resets() -> TestResult {
         }
         crate::handlers::__test_sched_fork(FAKE_TASK, CHILD_C);
         if crate::handlers::__test_sched_policy_of(CHILD_C) != SCHED_OTHER as i32
-            || crate::handlers::nice_of(CHILD_C) != 5
+            || crate::handlers::nice_of_task(CHILD_C) != 5
         {
             return Err("reset_on_fork must leave a fair parent's non-negative nice alone");
         }
@@ -2856,7 +2856,7 @@ fn smoke_abi_sched_setpriority_success_never_clears_a_failure() -> TestResult {
                 _ => return Err("setpriority over a partly-foreign group must be -EPERM"),
             }
             // Every permitted member was still reniced.
-            if crate::handlers::nice_of(B) != 5 {
+            if crate::handlers::nice_of_task(B) != 5 {
                 return Err("the permitted member after the refusal was not reniced");
             }
             if call(Syscall::Getpriority.raw(), a1(0, 0)) != Some(15) {

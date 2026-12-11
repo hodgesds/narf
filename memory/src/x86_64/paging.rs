@@ -52,6 +52,12 @@ impl PtFlags {
     /// time is discardable without IO. See `lazyfree_mark_4kb_local_range`
     /// and `lazyfree_take_clean_4kb_range`.
     pub const LAZYFREE: Self = Self(1 << 9);
+    /// Software mark in AVL bit 10: not written since the last soft-dirty
+    /// clear (`crate::address_space`'s page monitor), the opposite of Linux
+    /// `_PAGE_SOFT_DIRTY`. Set together with clearing WRITABLE, so the next
+    /// store faults and gets a leaf without it. Never set on a leaf that is
+    /// WRITABLE, nor by any code that installs a leaf for a page that had none.
+    pub const SOFT_CLEAN: Self = Self(1 << 10);
     /// Execute-disable bit (IA32_EFER.NXE must be set for this to be
     /// interpreted; without NXE the bit is reserved-zero).
     pub const NO_EXEC: Self = Self(1 << 63);
@@ -1531,10 +1537,25 @@ pub unsafe fn map_4kb_scatter_range(
     result
 }
 
+/// What a leaf that is rewritten for the frame it already maps carries over.
+/// An access bit the hardware sets between this look and the store is lost,
+/// which makes a page look idle or clean in `/proc/<pid>/smaps` once.
+#[inline]
+fn kept_by_rewrite(old: PageTableEntry, phys: PhysAddr) -> PtFlags {
+    if !old.is_present() || old.addr() != phys {
+        return PtFlags::EMPTY;
+    }
+    let keep = PtFlags::ACCESSED | PtFlags::DIRTY | PtFlags::SOFT_CLEAN;
+    PtFlags::from_bits(old.flags().bits() & keep.bits())
+}
+
 /// Rewrite a scatter-backed run under one root-lock transaction and one local
 /// invalidation phase. Zero physical entries stay lazy and unmapped.
 ///
 /// Existing leaves are replaced in place while the root mutation lock is held.
+/// A leaf that keeps its frame keeps what `pte_modify` keeps on Linux: the
+/// accessed and dirty bits and the soft-dirty state, and with
+/// [`PtFlags::SOFT_CLEAN`] it stays read-only (`can_change_pte_writable`).
 /// The helper performs per-page INVLPG for runs up to 512 pages and one local
 /// non-global flush for larger runs. A caller whose address space can be active
 /// on peer CPUs must follow with [`invlpg_remote_range`] or a full remote flush.
@@ -1653,8 +1674,14 @@ pub unsafe fn rewrite_4kb_scatter_range(
             // SAFETY: cached_pt came from the verified PDE for this key and
             // remains stable under the root mutation guard.
             let pt = unsafe { &mut *cached_pt };
-            pt.entries[idx.pt] = PageTableEntry::new(phys, flags | PtFlags::PRESENT);
-            debug_assert_eq!(pt.entries[idx.pt].addr(), phys);
+            let leaf = &mut pt.entries[idx.pt];
+            let kept = kept_by_rewrite(*leaf, phys);
+            let mut flags = flags | PtFlags::PRESENT | kept;
+            if kept.contains(PtFlags::SOFT_CLEAN) {
+                flags = flags.without(PtFlags::WRITABLE);
+            }
+            *leaf = PageTableEntry::new(phys, flags);
+            debug_assert_eq!(leaf.addr(), phys);
         }
     }
     if changed {
@@ -2392,13 +2419,14 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
     Ok(marked)
 }
 
-/// Drop the [`PtFlags::LAZYFREE`] mark of the present 4 KiB leaf mapping
-/// `virt`, if it has one, returning whether it did. Called when a page is
-/// pinned: a device may write it through the pin without ever setting this
-/// leaf's DIRTY bit, which is what Linux covers by marking the folio dirty
-/// at a `FOLL_WRITE` pin (`follow_page_pte`, `FOLL_TOUCH`). Only the software
-/// bit changes, atomically, so a concurrent hardware A/D update is kept and
-/// no TLB invalidation is needed (bit 9 is ignored by the MMU).
+/// Drop the [`PtFlags::LAZYFREE`] and [`PtFlags::SOFT_CLEAN`] marks of the
+/// present 4 KiB leaf mapping `virt`, returning whether it had the first.
+/// Called when a page is pinned or written through the kernel alias: that
+/// write never sets this leaf's DIRTY bit, which is what Linux covers by
+/// taking a writable, dirty PTE for a `FOLL_WRITE` pin (`follow_page_pte`,
+/// `FOLL_TOUCH`). Only the software bits change, atomically, so a concurrent
+/// hardware A/D update is kept and no TLB invalidation is needed (bits 9 and
+/// 10 are ignored by the MMU).
 ///
 /// # Safety
 /// `pml4_phys` must be identity-reachable (same as `map_4kb`).
@@ -2410,11 +2438,35 @@ pub unsafe fn lazyfree_cancel_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
             // `PageTableEntry` is a `repr(transparent)` u64 in a 4 KiB-aligned
             // table kept live by the walk lock (as in test_and_clear_accessed).
             let atomic = &*(leaf as *mut PageTableEntry as *const AtomicU64);
-            atomic.fetch_and(!PtFlags::LAZYFREE.bits(), Ordering::AcqRel) & PtFlags::LAZYFREE.bits()
-                != 0
+            let marks = PtFlags::LAZYFREE.bits() | PtFlags::SOFT_CLEAN.bits();
+            atomic.fetch_and(!marks, Ordering::AcqRel) & PtFlags::LAZYFREE.bits() != 0
         })
     }
     .unwrap_or(false)
+}
+
+/// Linux `clear_soft_dirty`: write-protect the present 4 KiB leaf mapping
+/// `virt` and mark it [`PtFlags::SOFT_CLEAN`]. The caller invalidates the
+/// translation on every CPU before it reports the page as tracked; a store
+/// through a stale writable one until then is as if it came before the clear.
+///
+/// # Safety
+/// `pml4_phys` must be identity-reachable (same as `map_4kb`), and a write
+/// fault on the page must be able to make it writable again.
+pub unsafe fn mark_soft_clean_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    // SAFETY: forwarded to the caller's identity-reachability guarantee.
+    unsafe {
+        with_leaf_mut(pml4_phys, virt, |leaf| {
+            // As in lazyfree_cancel_4kb. The two updates need not be one: no
+            // software looks at the leaf under this root lock in between, and
+            // the hardware ignores the mark.
+            let atomic = &*(leaf as *mut PageTableEntry as *const AtomicU64);
+            atomic.fetch_and(!PtFlags::WRITABLE.bits(), Ordering::AcqRel);
+            atomic.fetch_or(PtFlags::SOFT_CLEAN.bits(), Ordering::AcqRel);
+        })
+    }
+    .is_some()
 }
 
 /// Retire the still-clean [`PtFlags::LAZYFREE`] leaves in the run: each such

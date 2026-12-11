@@ -62,7 +62,7 @@ include!("sched_policy.inc.rs");
 pub(crate) mod mount_types;
 pub(crate) mod remote_vm;
 pub use remote_vm::proc_mem_open;
-pub(crate) use remote_vm::{process_vm_transfer, ptrace_access_vm};
+pub(crate) use remote_vm::{process_vm_transfer, ptrace_access_vm, task_mm};
 
 pub(crate) mod phc;
 

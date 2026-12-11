@@ -80,6 +80,9 @@ pub(crate) struct Snapshot {
     pub auxv: Option<Arc<Vec<u8>>>,
     pub mappings: Option<Arc<Vec<ImageMapping>>>,
     pub text_pages: u64,
+    /// `(loginuid, sessionid)`, the first a host id, once somebody logged in
+    /// (`audit_set_loginuid`).
+    pub audit: Option<(u32, u32)>,
 }
 
 pub(crate) struct Identity {

@@ -90,6 +90,7 @@ mod hugetlb_tests;
 mod ksm_tests;
 mod memtype_tests;
 mod mmu_notifier_tests;
+mod page_monitor_tests;
 mod pageattr_tests;
 mod remote_access_tests;
 // Drives the swap-out kernel-test seam, which exists only with this feature.
@@ -100,11 +101,12 @@ mod tests;
 pub use address_space::{
     install_address_space_drop_hook, install_address_space_fork_hook,
     install_file_batch_fault_hook, install_file_fault_hook, install_shared_frame_hooks,
-    install_shared_page_write_hooks, with_address_space_shared_mapping_transaction,
-    with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult,
-    FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt, MmUser,
-    MmapPlacement, MremapLimits, NumaRegionSnapshot, Region, RegionMetadata, RegionPerms,
-    RemoteAccess, RemoteBuf, SharedMremapMode, StackGrowthLimits, ZapOutcome,
+    install_shared_page_write_hooks, pagemap, with_address_space_shared_mapping_transaction,
+    with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult, ClearRefs,
+    FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
+    MemSizeStats, MmUser, MmapPlacement, MremapLimits, NumaRegionSnapshot, PageView, Region,
+    RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode, StackGrowthLimits,
+    ZapOutcome,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 

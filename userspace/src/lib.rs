@@ -94,6 +94,8 @@ pub mod poll;
 pub mod posix_timer;
 mod proc_cpu_time;
 mod proc_identity;
+pub mod proc_task;
+mod proc_task_tests;
 pub mod process;
 pub mod ptrace;
 #[cfg(target_arch = "x86_64")]

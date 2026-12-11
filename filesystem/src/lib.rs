@@ -2276,6 +2276,12 @@ pub trait FileOps: Send + Sync {
         false
     }
 
+    /// `shmem_mapping`: the file lives in memory only (tmpfs, a memfd, shared
+    /// anonymous memory), and its mapped pages are counted as shmem.
+    fn is_shmem(&self) -> bool {
+        false
+    }
+
     /// Whether [`FileOps::mmap_fault_async`] is a supported backing path.
     ///
     /// This is an explicit capability rather than a speculative call to

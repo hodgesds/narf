@@ -6530,7 +6530,7 @@ pub fn caller_in_group_or_capable(uid: u32, gid: u32) -> bool {
 }
 
 pub fn proc_ns_mountinfo(pid: u64) -> Option<alloc::string::String> {
-    let task = pid_to_task_raw(pid).unwrap_or(pid);
+    let task = proc_pid_to_tid(pid);
     let mut s = alloc::string::String::new();
     use core::fmt::Write as _;
     for (id, parent, visible, name, mnt_opts, sb_opts, super_flags, source, root) in
@@ -6584,7 +6584,7 @@ pub(crate) fn mountinfo_rows_seen_by(task: u64) -> alloc::vec::Vec<narf_filesyst
 /// uses this to expose Linux's `POLLPRI` edge on an open mountinfo file after
 /// attach, detach, or move operations.
 pub fn proc_ns_mountinfo_generation(pid: u64) -> u64 {
-    let task = pid_to_task_raw(pid).unwrap_or(pid);
+    let task = proc_pid_to_tid(pid);
     mount_namespace_of(task)
         .map(|ns| ns.mountinfo_generation())
         .unwrap_or_else(|| narf_filesystem::registry().mountinfo_generation())
@@ -6622,8 +6622,11 @@ pub fn proc_ns_idmap_open(
     pid: u64,
     file: narf_filesystem::procfs::NsIdMapFile,
     write: bool,
+    ino: u64,
 ) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
-    let task = pid_to_task_raw(pid).ok_or(narf_filesystem::FsError::NotFound)?;
+    let task = pid_to_task_raw(pid)
+        .or_else(|| linux_tid_to_task_raw(pid))
+        .ok_or(narf_filesystem::FsError::NotFound)?;
     let opener = current_task_id();
     let target = crate::namespaces::current_user_ns(task);
     if write
@@ -6640,7 +6643,7 @@ pub fn proc_ns_idmap_open(
         opener_caps: read_caps(opener).effective,
         owners: (ids.euid, ids.egid),
         file,
-        ino: narf_filesystem::procfs::idmap_file_ino(pid, file),
+        ino,
     }))
 }
 
@@ -6661,6 +6664,7 @@ impl narf_filesystem::FileOps for ProcNsIdMap {
             let text = match self.file {
                 NsIdMapFile::UidMap => self.target.render_map(true, &self.opener_ns),
                 NsIdMapFile::GidMap => self.target.render_map(false, &self.opener_ns),
+                NsIdMapFile::ProjidMap => self.target.render_projid_map(&self.opener_ns),
                 NsIdMapFile::Setgroups => {
                     alloc::string::String::from(self.target.render_setgroups())
                 }
@@ -6697,7 +6701,7 @@ impl narf_filesystem::FileOps for ProcNsIdMap {
     }
 }
 
-/// `/proc/<pid>/{uid,gid}_map` and `setgroups` writes.
+/// `/proc/<pid>/{uid,gid,projid}_map` and `setgroups` writes.
 #[cfg(feature = "container")]
 fn proc_ns_idmap_write(
     opened: &ProcNsIdMap,
@@ -6733,11 +6737,6 @@ fn proc_ns_idmap_write(
             .map(|_| bytes.len())
             .map_err(|_| narf_filesystem::FsError::OperationNotPermitted);
     }
-    let is_uid = match file {
-        narf_filesystem::procfs::NsIdMapFile::UidMap => true,
-        narf_filesystem::procfs::NsIdMapFile::GidMap => false,
-        narf_filesystem::procfs::NsIdMapFile::Setgroups => unreachable!(),
-    };
     let text = core::str::from_utf8(bytes).map_err(|_| narf_filesystem::FsError::InvalidData)?;
     if bytes.len() >= 4096 {
         return Err(narf_filesystem::FsError::InvalidData);
@@ -6771,13 +6770,25 @@ fn proc_ns_idmap_write(
         });
     }
     let writer_ns = &opened.opener_ns;
+    let failed = |error| match error {
+        crate::namespaces::IdMapWriteError::Invalid => narf_filesystem::FsError::InvalidData,
+        crate::namespaces::IdMapWriteError::Permission => {
+            narf_filesystem::FsError::OperationNotPermitted
+        }
+    };
+    if file == narf_filesystem::procfs::NsIdMapFile::ProjidMap {
+        return target_ns
+            .write_projid_map(entries, writer_ns)
+            .map(|()| bytes.len())
+            .map_err(failed);
+    }
     let parent = target_ns
         .parent()
         .ok_or(narf_filesystem::FsError::OperationNotPermitted)?;
     let map_admin = opened.opener_capable(target_ns, CAP_SYS_ADMIN);
     let writer_uid_host = opened.opener_ids.euid;
     let writer_gid_host = opened.opener_ids.egid;
-    let r = if is_uid {
+    let r = if file == narf_filesystem::procfs::NsIdMapFile::UidMap {
         target_ns.write_uid_map_authorized(
             entries,
             writer_ns,
@@ -6797,12 +6808,7 @@ fn proc_ns_idmap_write(
                 && opened.opener_capable(parent, CAP_SETGID),
         )
     };
-    r.map(|_| bytes.len()).map_err(|error| match error {
-        crate::namespaces::IdMapWriteError::Invalid => narf_filesystem::FsError::InvalidData,
-        crate::namespaces::IdMapWriteError::Permission => {
-            narf_filesystem::FsError::OperationNotPermitted
-        }
-    })
+    r.map(|_| bytes.len()).map_err(failed)
 }
 
 /// Host-absolute inode ownership for `/proc/<pid>/{uid_map,gid_map,setgroups}`.
@@ -6811,7 +6817,7 @@ fn proc_ns_idmap_write(
 /// checks on a procfs mount owned by the parent namespace.
 #[cfg(feature = "container")]
 pub fn proc_ns_idmap_owners(pid: u64) -> Option<(u32, u32)> {
-    let task = pid_to_task_raw(pid).unwrap_or(pid);
+    let task = proc_pid_to_tid(pid);
     let ids = read_uidgid(task);
     Some((ids.euid, ids.egid))
 }
@@ -8219,6 +8225,15 @@ impl PendingQueue {
     pub(crate) fn oldest(&self, signum: u32) -> Option<u64> {
         let queue = self.infos.as_ref()?.get(&(self.key, signum))?;
         queue.front().map(|&(place, _)| place)
+    }
+
+    /// How many siginfos wait in the set.
+    pub(crate) fn len(&self) -> usize {
+        self.infos.as_ref().map_or(0, |map| {
+            map.range((self.key, 0)..=(self.key, 64))
+                .map(|(_, queue)| queue.len())
+                .sum()
+        })
     }
 
     pub(crate) fn is_pending(&self, signum: u32) -> bool {
@@ -9667,6 +9682,7 @@ fn proc_image_mapping_for_range(
 
 pub(crate) fn proc_identity_fork(parent_task: u64, child_task: u64) {
     crate::proc_identity::inherit(parent_task, child_task);
+    crate::proc_task::fork(parent_task, child_task);
 }
 
 /// Record the exec'd binary path for `/proc/[pid]/exe`. A relative
@@ -9943,6 +9959,7 @@ pub fn proc_thread_stat(tid: u64) -> Option<narf_filesystem::procfs::ThreadStat>
         state: task_state(task),
         tgid: task_to_pid_raw(task),
         processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(task)).unwrap_or(0),
+        priority: crate::proc_task::priority_of(task),
     })
 }
 
@@ -9987,14 +10004,32 @@ fn proc_sched_snapshot_for_task(task: u64) -> narf_filesystem::procfs::ProcSched
     let yield_site = running_in
         .as_ref()
         .and_then(|_| crate::handlers::yielded_site(task));
+    let sched = read_sched_state(task);
+    let (exec_start_ns, vruntime_ns, migrations) = crate::task::with_task_ref(task, |t| {
+        let cputime = &t.cputime;
+        (cputime.exec_start_ns(), cputime.vruntime_ns(), cputime.migrations())
+    })
+    .unwrap_or_default();
+    let cpu = narf_scheduler::task_last_cpu(narf_scheduler::TaskId(task)).unwrap_or(0);
     narf_filesystem::procfs::ProcSchedSnapshot {
+        comm: proc_comm_of_task(task).unwrap_or_else(|| alloc::format!("task-{task}")),
         run_ns: thread_cpu_times(task).total_ns(),
+        exec_start_ns,
+        vruntime_ns,
+        migrations,
+        slice_ns: match sched.custom_slice {
+            0 => narf_scheduler::tunables::base_slice_ns(),
+            slice => slice,
+        },
+        dl_runtime_ns: sched.dl_runtime,
+        dl_deadline_ns: sched.dl_deadline,
+        node: numa_node_for_cpu(cpu) as usize,
+        nodes: narf_memory::online_node_count() as usize,
         wait_ns: crate::task::run_delay_ns(task),
         timeslices,
         voluntary_switches,
         involuntary_switches,
-        policy: read_sched_state(task).policy as u32,
-        nice: nice_of_task(task),
+        priority: crate::proc_task::priority_of(task),
         syscall,
         wchan,
         wait_site,
@@ -10036,9 +10071,8 @@ fn proc_task_syscall_frame(task: u64) -> Option<[u64; 9]> {
 /// `/proc/<pid>/task/<tid>/comm` write hook — what `pthread_setname_np` uses.
 /// The name is already clamped to TASK_COMM_LEN-1 by procfs.
 pub fn proc_set_thread_comm(tid: u64, name: &str) -> Result<(), narf_filesystem::FsError> {
-    let task = task_of_visible_tid(tid).ok_or(narf_filesystem::FsError::NotFound)?;
-    set_proc_comm(task, name);
-    Ok(())
+    let task = task_of_visible_tid(tid).ok_or(narf_filesystem::FsError::NoSuchProcess)?;
+    set_comm_of_own_thread(task, name)
 }
 
 /// Read the comm table by scheduler task id. Diagnostic filters run before
@@ -10118,80 +10152,27 @@ pub fn proc_comm_of_task_matches(tid: u64, prefixes: &str) -> bool {
 // ── /proc/[pid]/comm writable hook ─────────────────────────────
 
 /// Update comm from a procfs write. Linux ref: `comm_write` in
-/// `fs/proc/base.c`. Truncates to 15 chars; returns `Ok(())`.
+/// `fs/proc/base.c`. Truncates to 15 chars.
 pub fn proc_set_comm(pid: u64, name: &str) -> Result<(), narf_filesystem::FsError> {
     // Identity is TaskId-keyed (see proc_comm_of); write under the TaskId so a
     // subsequent /proc/<pid>/comm read matches.
-    set_proc_comm(proc_pid_to_tid(pid), name);
+    set_comm_of_own_thread(proc_pid_to_tid(pid), name)
+}
+
+/// "if (same_thread_group(current, p)) set_task_comm(p, buffer); else count =
+/// -EINVAL": a process names its own threads and nobody else's.
+fn set_comm_of_own_thread(task: u64, name: &str) -> Result<(), narf_filesystem::FsError> {
+    if !same_thread_group(current_task_id(), task) {
+        return Err(narf_filesystem::FsError::InvalidData);
+    }
+    set_proc_comm(task, name);
     Ok(())
 }
 
-// ── /proc/[pid]/oom_score_adj ───────────────────────────────────
-
-static PROC_OOM_ADJ: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, i16>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Return the oom_score_adj for `pid`. Default 0.
-pub fn proc_oom_adj_of(pid: u64) -> i16 {
-    let g = PROC_OOM_ADJ.lock();
-    g.as_ref().and_then(|m| m.get(&pid).copied()).unwrap_or(0)
-}
-
-/// Set the oom_score_adj for `pid`. Range is validated by the caller.
-pub fn proc_set_oom_adj(pid: u64, val: i16) -> Result<(), narf_filesystem::FsError> {
-    let mut g = PROC_OOM_ADJ.lock();
-    let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
-    map.insert(pid, val);
-    Ok(())
-}
-
-/// Compute a 0..1000 oom_score for `pid`.
-///
-/// Stub formula: `clamp(rss_pages * 1000 / total_pages + adj, 0, 1000)`.
-/// Linux ref: `oom_badness` in `mm/oom_kill.c`.
-pub fn proc_oom_score_of(pid: u64) -> i32 {
-    let stats = narf_memory::frame::stats();
-    // RSS is approximated as the task's VMA pages. NARF tracks
-    // VMAs but not resident pages yet — use vma_count as a proxy.
-    let rss_pages = {
-        // Address spaces are keyed by TaskId; resolve the outer ProcessId first.
-        let task =
-            narf_scheduler::address_space_of_live(narf_scheduler::TaskId(proc_pid_to_tid(pid)));
-        task.map(|as_arc| as_arc.mapped_bytes().saturating_add(4095) / 4096)
-            .unwrap_or(0)
-    };
-    let total = stats.total.max(1);
-    let base = (rss_pages as i64 * 1000 / total as i64) as i32;
-    let adj = proc_oom_adj_of(pid) as i32;
-    (base + adj).clamp(0, 1000)
-}
-
-// ── /proc/[pid]/coredump_filter ────────────────────────────────
-
-/// Default coredump_filter: anonymous + anonymous-huge + ELF headers.
-/// Linux ref: `DEFAULT_MAP_WINDOW` macros + `PR_SET_DUMPABLE` handler.
-const DEFAULT_COREDUMP_FILTER: u32 = 0x33;
-
-static PROC_COREDUMP_FILTER: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, u32>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Return the coredump_filter bitmap for `pid`. Default 0x33.
-pub fn proc_coredump_filter_of(pid: u64) -> u32 {
-    let g = PROC_COREDUMP_FILTER.lock();
-    g.as_ref()
-        .and_then(|m| m.get(&pid).copied())
-        .unwrap_or(DEFAULT_COREDUMP_FILTER)
-}
-
-/// Set the coredump_filter bitmap for `pid`.
-pub fn proc_set_coredump_filter(pid: u64, bits: u32) -> Result<(), narf_filesystem::FsError> {
-    let mut g = PROC_COREDUMP_FILTER.lock();
-    let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
-    map.insert(pid, bits);
-    Ok(())
-}
+pub use crate::proc_task::{
+    proc_coredump_filter_of, proc_oom_adj_of, proc_oom_score_of, proc_set_coredump_filter,
+    proc_set_oom_adj,
+};
 
 /// /proc/self readlink hook — the calling process's pid in ITS OWN namespace
 /// view (== `getpid()`), so `readlink(/proc/self)` yields a number the caller
@@ -10820,6 +10801,7 @@ pub fn proc_task_info(
             vm_size_bytes: stats.mapped_bytes,
             resident_pages: stats.resident_pages,
             processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(tid)).unwrap_or(0),
+            priority: crate::proc_task::priority_of(tid),
             ..Default::default()
         });
     }
@@ -10864,22 +10846,15 @@ pub fn proc_task_info(
     } else {
         None
     };
-    let stack_bytes = as_arc
-        .as_ref()
-        .and_then(|as_arc| {
-            as_arc.region_len_at_base(narf_memory::VirtAddr::new(
-                crate::process::DEFAULT_USER_STACK_BASE,
-            ))
-        })
-        .unwrap_or(0);
     // VMAs — walk the task's AS regions table. Linux's
-    // /proc/[pid]/maps tags certain ranges with brackets ([heap],
-    // [stack]); we apply the same labels by matching base address.
+    // /proc/[pid]/maps tags certain ranges with brackets ([heap], [stack]).
     use narf_filesystem::procfs::ProcVma;
     use narf_memory::RegionPerms;
     let mut vmas = alloc::vec::Vec::new();
     if with_vmas {
-        if let Some(as_arc) = as_arc {
+        if let Some(as_arc) = &as_arc {
+            let start_brk = handler_sys_brk::brk_arena(as_arc).0;
+            let stack_top = as_arc.stack_top();
             // Per-mmap file identity, carried by the file-owner rows so it
             // follows munmap splits, mremap and fork exactly as the mapping
             // does. Consulted before the exec image table: an owner row is
@@ -10910,14 +10885,11 @@ pub fn proc_task_info(
                 } else {
                     (0, 0)
                 };
-                let label: &'static str = if base == crate::process::DEFAULT_USER_STACK_BASE {
-                    "[stack]"
-                } else if base == 0x8000_0000_0000_u64
-                    || (base & 0xffff_ff00_0000_0000) == 0x8000_0000_0000
-                {
-                    "[text]"
-                } else if brk_top != 0 && base <= brk_top && brk_top <= end {
+                // `vma_is_initial_heap` and `vma_is_initial_stack`.
+                let label: &'static str = if base < brk_top && start_brk < end {
                     "[heap]"
+                } else if stack_top != 0 && base <= stack_top && stack_top <= end {
+                    "[stack]"
                 } else {
                     ""
                 };
@@ -10968,10 +10940,7 @@ pub fn proc_task_info(
                     numa_node_pages: detail
                         .map_or([0; narf_memory::frame::MAX_NUMA_NODES], |d| d.node_pages),
                     resident_pages: detail.map_or(0, |d| d.resident_pages),
-                    kernel_page_kb: detail.map_or(0, |d| d.kernel_page_kb),
-                    pss_bytes: detail.map_or(0, |d| d.pss_bytes),
-                    shared_pages: detail.map_or(0, |d| d.shared_pages),
-                    private_pages: detail.map_or(0, |d| d.private_pages),
+                    kernel_page_kb: r.kernel_page_kb,
                 });
             };
             // Keep maps on a metadata-only API. Neither NUMA policy nor any
@@ -10987,6 +10956,7 @@ pub fn proc_task_info(
                             base: r.base,
                             len: r.len,
                             perms: r.perms,
+                            kernel_page_kb: r.kernel_page_kb,
                         },
                         Some(&r),
                     );
@@ -11001,6 +10971,8 @@ pub fn proc_task_info(
     const NS_PER_TICK: u64 = 10_000_000;
     // One pass over the disposition table; it is behind a lock.
     let dispositions = sig_disposition_masks(thread);
+    let ids = read_uidgid(thread);
+    let (_, voluntary_switches, involuntary_switches) = crate::task::switch_counts(thread);
     let (utime_ticks, stime_ticks, cutime_ticks, cstime_ticks) = proc_stat_cpu_ticks(tid, true);
     Some(ProcTaskInfo {
         // Report the pid the reader asked for (its namespace view), not the
@@ -11020,16 +10992,26 @@ pub fn proc_task_info(
         vmas,
         vm_size_bytes: memory_stats.mapped_bytes,
         resident_pages: memory_stats.resident_pages,
+        peak_vm_bytes: memory_stats.peak_mapped_bytes,
+        peak_resident_pages: memory_stats.peak_resident_pages,
+        // Counting them walks the tables, so only `status` pays for it.
+        page_table_pages: as_arc
+            .as_ref()
+            .filter(|_| matches!(query, TaskInfoQuery::Basic | TaskInfoQuery::Thread(_)))
+            .map_or(0, |space| space.page_table_frames() as u64),
+        shmem_resident_pages: memory_stats.shmem_resident_pages,
+        exec_bytes: memory_stats.exec_bytes,
+        swapped_pages: memory_stats.swapped_pages,
+        hugetlb_bytes: memory_stats.hugetlb_bytes,
         shared_resident_pages: memory_stats.shared_resident_pages,
         text_pages: crate::proc_identity::read(tid, |state| state.text_pages).unwrap_or(0),
         data_stack_bytes: memory_stats.data_stack_bytes,
-        // Only the statm query reports the mm (the KSM files use it).
-        mm_identity: 0,
+        mm_identity: as_arc.as_ref().map_or(0, |space| space.identity()),
         locked_bytes: memory_stats.locked_bytes,
         data_bytes: memory_stats
-            .writable_nonexec_bytes
-            .saturating_sub(stack_bytes),
-        stack_bytes,
+            .data_stack_bytes
+            .saturating_sub(memory_stats.stack_bytes),
+        stack_bytes: memory_stats.stack_bytes,
         // PARENT_OF values are parent TaskIds — translate to the parent's
         // outer ProcessId, then into the READER's namespace view. This is the
         // field systemd's `pidref_is_my_child` compares against its own
@@ -11052,18 +11034,30 @@ pub fn proc_task_info(
         // Effective uid/gid from the task's credential — surfaced as
         // the status Uid:/Gid: lines. Defaults to 0/0 (root) for tasks that
         // never called setuid/setgid, matching NARF's default identity.
-        uid: {
-            let c = read_uidgid(thread);
-            c.euid
-        },
-        gid: {
-            let c = read_uidgid(thread);
-            c.egid
-        },
+        uid: ids.euid,
+        gid: ids.egid,
+        uids: [ids.uid, ids.euid, ids.suid, ids.fsuid].map(|uid| uid_to_user(current, uid)),
+        gids: [ids.gid, ids.egid, ids.sgid, ids.fsgid].map(|gid| gid_to_user(current, gid)),
+        groups: read_groups(thread)
+            .into_iter()
+            .map(|gid| gid_to_user(current, gid))
+            .collect(),
+        voluntary_switches,
+        involuntary_switches,
+        mems_allowed: narf_scheduler::task_mems_allowed(thread)
+            & u64::MAX
+                .checked_shr(64 - narf_memory::online_node_count())
+                .unwrap_or(0),
         // Live thread count of this thread-group (visible pid keys the table).
         num_threads: thread_group_live_count(pid),
         umask: umask_of(thread),
-        sig_pending: signal_pending_of(thread),
+        sig_pending: signal_pending_private(thread),
+        sig_shared_pending: signal_pending_shared(thread),
+        // LINUX-GAP: Linux counts what is queued for all processes of the real
+        // user. NARF limits each set on its own, so this is the thread's own
+        // and its process's.
+        sig_queued: crate::proc_task::queued_signals(thread),
+        sig_queue_limit: rlimit_owner(tid).snapshot()[RLIMIT_SIGPENDING].cur,
         sig_blocked: signal_mask_of(thread),
         sig_ignored: dispositions.0,
         sig_caught: dispositions.1,
@@ -11096,6 +11090,7 @@ pub fn proc_task_info(
             crate::speculation::PR_SPEC_INDIRECT_BRANCH,
         ),
         processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(thread)).unwrap_or(0),
+        priority: crate::proc_task::priority_of(thread),
         // `get_task_tracer` is pid-keyed and returns the tracer's pid, so
         // it goes back out through the reader's namespace like every other
         // pid in this file. A tracer the reader cannot see reports 0 —
@@ -11205,7 +11200,7 @@ fn task_cpus_allowed(task: u64) -> narf_lib::cpumask::CpuMask {
 pub fn rlimits_of(pid: u64) -> [(u64, u64); 16] {
     // /proc hands this accessor an outer ProcessId. Snapshot the complete
     // process-owned object under its lock, not independent READ_ONCE words.
-    let key = pid_to_task_raw(pid).unwrap_or(pid);
+    let key = proc_pid_to_tid(pid);
     let row = rlimit_owner(key).snapshot();
     let mut out = [(0u64, 0u64); 16];
     for (i, p) in row.iter().enumerate() {
@@ -11217,12 +11212,6 @@ pub fn rlimits_of(pid: u64) -> [(u64, u64); 16] {
 /// The nice value of scheduler task `task` (`task_nice(current)`).
 pub(crate) fn nice_of_task(task: u64) -> i32 {
     read_nice(task)
-}
-
-/// Return the nice value for `pid`. Default 0.
-pub fn nice_of(pid: u64) -> i32 {
-    // NICE_TABLE is keyed by TaskId (read_nice's param is a task id).
-    read_nice(proc_pid_to_tid(pid))
 }
 
 /// Return the environ block for `pid` (NUL-separated key=value bytes).

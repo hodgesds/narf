@@ -62,6 +62,8 @@ pub fn install_test_address_space() -> Result<(), &'static str> {
     // an inactive user root inheriting only the kernel half.
     let address_space =
         unsafe { AddressSpace::new_for_user() }.map_err(|_| "AddressSpace::new_for_user failed")?;
+    // The harness task runs in it (`mm_users`): mmget finds it alive.
+    address_space.scheduler_attach_user_task();
     *TEST_AS.lock() = Some(Arc::new(address_space));
     crate::handlers::install_address_space_lookup(test_as_lookup);
     Ok(())
@@ -187,6 +189,7 @@ pub fn setup() {
         crate::handlers::proc_list_pids,
         crate::handlers::proc_task_info,
     );
+    narf_filesystem::procfs::install_proc_task_ops(Some(crate::proc_task::PROC_TASK_OPS));
     // The no-AS baseline this harness promises is established above, by the
     // save-clear-restore of `address_space_lookup()`. An earlier version of this
     // file also installed a `None`-returning lookup here; upstream arrived at

@@ -4031,6 +4031,49 @@ read-only. `notify_change` sends `KOBJ_CHANGE`. The BIOS drivers are specified
 in `drivers/platform/specification/firmware-attributes.md`.
 `FsError::OperationNotSupported` is `EOPNOTSUPP` on every path.
 
+### 3.17 Files about one task (`/proc/<pid>/`, `/proc/<pid>/task/<tid>/`)
+
+Both directories are made from one table (`procfs::pid_ext`), which says for each
+file whether Linux has it for a process (`tgid_base_stuff`), for a thread
+(`tid_base_stuff`) or for both. A file of a thread's directory describes the
+thread; what the threads of a process share is the same in both.
+
+```rust
+// procfs::task_ops: what the files ask the process layer. `task` is an outer
+// number, the pid of a process or the tid of any thread.
+pub trait ProcTaskOps: Sync {
+    fn exists(&self, task: u64) -> bool;
+    fn may_access(&self, task: u64) -> bool;     // PTRACE_MODE_READ_FSCREDS
+    fn sys_admin(&self) -> bool;
+    fn mm(&self, task: u64, check: bool) -> Result<MmUser, FsError>; // mm_access
+    fn children(&self, task: u64) -> Vec<u64>;
+    fn audit(&self, task: u64) -> Result<(u32, u32), FsError>;
+    fn may_set_loginuid(&self, task: u64) -> Result<(), FsError>;
+    fn set_loginuid(&self, task: u64, uid: u32) -> Result<(), FsError>;
+    fn set_oom_adj_legacy(&self, task: u64, value: i16) -> Result<(), FsError>;
+    fn resctrl_groups(&self, task: u64) -> Result<String, FsError>;
+    fn arch_status(&self, task: u64) -> String;
+}
+pub fn install_proc_task_ops(ops: Option<&'static dyn ProcTaskOps>)
+    -> Option<&'static dyn ProcTaskOps>;
+```
+
+Who may look is Linux's: `maps`, `smaps`, `smaps_rollup`, `numa_maps`,
+`pagemap`, `environ` and `auxv` need `mm_access` at `open(2)` (`EACCES`), and the
+file stays with that mm: after an exec it is empty. A task without an mm, such as
+a kernel thread or a zombie, has empty `maps`, `smaps` and `numa_maps`, and the
+others do not open (`ESRCH`). `syscall`, `stack` and
+`personality` ask at the read (`EPERM`). `stat` and `wchan` leave out addresses
+for who may not trace the task. `pagemap` shows frame numbers, and `stack`
+anything at all, to `CAP_SYS_ADMIN` only. Without an installed `ProcTaskOps`
+there are no tasks (`ESRCH`).
+
+`pagemap`, `clear_refs` and `smaps` are `memory/`'s `page_views`, `clear_refs` and
+`mem_size_stats` (`procfs::task_mmu`). `smaps` has no `ProtectionKey:` line: NARF
+keeps no key per mapping. In `sched` the load averages (`se.avg.*`) and the NUMA
+fault counts are 0; NARF tracks neither. `FileOps::is_shmem()` says that a file's
+pages are shared memory, for `RssShmem`.
+
 ## 4. Invariants & safety properties
 
 - **No ambient root.** A task that holds no `Cap<FileNode, _>` can

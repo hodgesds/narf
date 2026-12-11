@@ -255,6 +255,13 @@ pub(crate) fn rt_priority_of(task: u64) -> u8 {
     (read_sched_state(task).rt_priority as u8).max(crate::futex_pi::boost_of(task))
 }
 
+/// `task->policy` and `task->rt_priority`: what it asked for, not what a PI
+/// futex lends it.
+pub(crate) fn sched_policy_of(task: u64) -> (u32, u32) {
+    let state = read_sched_state(task);
+    (state.policy as u32, state.rt_priority)
+}
+
 /// `rt_mutex_setprio`: let `task` run at the priority of the first waiter for its
 /// PI futexes, if that is higher than its own. True if that changed anything.
 pub(crate) fn rt_mutex_setprio(task: u64) -> bool {

@@ -6,8 +6,7 @@
 //!
 //! `memory` defines the [`OomKiller`](narf_memory::oom::OomKiller) trait but
 //! cannot enumerate tasks or deliver signals. This module supplies a
-//! Linux-shaped policy (highest badness = resident pages plus an
-//! `oom_score_adj` bias) and installs it at boot with
+//! Linux-shaped policy (highest [`oom_badness`]) and installs it at boot with
 //! [`install`]. An out-of-tree crate could register a different policy the same
 //! way.
 
@@ -23,6 +22,19 @@ const OOM_SCORE_ADJ_MIN: i16 = -1000;
 
 /// Uncatchable kill signal.
 const SIGKILL: u32 = 9;
+
+/// `oom_badness`: the memory that killing `task` frees, in pages, with its
+/// `oom_score_adj` in thousandths of all memory. `None` for one that is not to
+/// be killed: it opted out, or is in the middle of vfork. Never allocates.
+pub(crate) fn oom_badness(task: u64, space: &AddressSpace, total_pages: i64) -> Option<i64> {
+    let adj = crate::proc_task::oom_score_adj(task);
+    if adj == OOM_SCORE_ADJ_MIN || crate::proc_task::vfork_pending(task) {
+        return None;
+    }
+    let stats = space.memory_stats();
+    let freed = stats.resident_pages + stats.swapped_pages + space.page_table_frames() as u64;
+    Some(freed as i64 + i64::from(adj) * (total_pages / 1000))
+}
 
 /// The default NARF OOM policy: pick the resident user process with the
 /// greatest badness and SIGKILL it.
@@ -80,13 +92,10 @@ impl ProcessOomKiller {
             if rss_pages == 0 {
                 return true;
             }
-            let adj = crate::handlers::proc_oom_adj_of(pid);
-            if adj <= OOM_SCORE_ADJ_MIN {
-                return true; // opted out of the OOM killer
-            }
-            // Linux-shaped badness: resident pages, biased by oom_score_adj
-            // scaled against total RAM. Higher wins.
-            let badness = rss_pages as i64 + total_pages * adj as i64 / 1000;
+            // `None` for a task that opted out of the OOM killer.
+            let Some(badness) = oom_badness(tid, &address_space, total_pages) else {
+                return true;
+            };
             if best.as_ref().is_none_or(|b| badness > b.3) {
                 best = Some((tid, pid, rss_pages, badness, address_space));
             }
@@ -143,7 +152,7 @@ fn report_kill(tid: u64, pid: u64, rss_pages: usize) {
         narf_console::Writer,
         "  oom: Out of memory: Killed process {pid} ({comm}) anon-rss:{}kB oom_score_adj:{} free:{}kB total:{}kB",
         rss_pages * 4,
-        crate::handlers::proc_oom_adj_of(pid),
+        crate::proc_task::oom_score_adj(tid),
         stats.free * 4,
         stats.total * 4,
     );

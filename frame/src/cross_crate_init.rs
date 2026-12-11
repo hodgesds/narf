@@ -138,6 +138,9 @@ fn install_proc_hooks() {
     // `/proc/<pid>/mem` and `/proc/<pid>/task/<tid>/mem`: open binds the
     // task's address space after `mm_access` (fs/proc/base.c::proc_mem_open).
     narf_filesystem::procfs::install_proc_mem_hook(narf_userspace::handlers::proc_mem_open);
+    // Everything else that the files of a task ask about it, with the access
+    // checks of fs/proc/base.c.
+    narf_filesystem::procfs::install_proc_task_ops(Some(narf_userspace::proc_task::PROC_TASK_OPS));
     // PID-namespace translation for /proc: resolve reader-namespace path
     // numbers to outer ProcessIds, the caller's outer pid for /proc/self, and
     // the calling thread's tid for /proc/thread-self. Identity in the root
@@ -168,11 +171,10 @@ fn install_proc_hooks() {
 }
 
 fn install_proc_ext_hooks() {
-    // Extended /proc/[pid]/* read hooks: fd, rlimits, nice, environ, auxv.
+    // Extended /proc/[pid]/* read hooks: fd, rlimits, environ, auxv.
     narf_filesystem::procfs::install_proc_ext_hooks(
         narf_userspace::handlers::fd_path_of,
         narf_userspace::handlers::rlimits_of,
-        narf_userspace::handlers::nice_of,
         narf_userspace::handlers::proc_environ_of,
         narf_userspace::handlers::proc_auxv_of,
     );

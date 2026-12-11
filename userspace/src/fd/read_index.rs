@@ -622,10 +622,7 @@ mod tests {
             Ok(())
         })
     }
-    kernel_test_in!(
-        "syscall_abi/fd_rcu",
-        smoke_fd_rcu_last_exit_releases_socket
-    );
+    kernel_test_in!("syscall_abi/fd_rcu", smoke_fd_rcu_last_exit_releases_socket);
 
     fn smoke_fd_rcu_fork_share_and_unshare() -> TestResult {
         with_setup(|| {

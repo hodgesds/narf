@@ -912,6 +912,7 @@ impl x86_64::paging::PtFlags {
     pub const PAT_LARGE: PtFlags;       // bit 12 of a 2 MiB / 1 GiB leaf
     pub const CACHE_MASK_4K: PtFlags;   // PWT | PCD | PAT(7)
     pub const CACHE_MASK_LARGE: PtFlags; // PWT | PCD | PAT(12)
+    pub const SOFT_CLEAN: PtFlags;      // bit 10: not written since clear_refs 4
     pub const fn from_bits(bits: u64) -> PtFlags;
     pub const fn without(self, other: PtFlags) -> PtFlags;
     /// Linux `protval_4k_2_large`: PAT bit 7 -> 12, all else unchanged.
@@ -1199,7 +1200,21 @@ impl AddressSpace {
     /// plus data+stack bytes and resident external RAM (file/shmem) pages.
     /// Private file copies and fork COW pages are anonymous RSS; device PFNs
     /// and special non-pinnable mappings do not count as file/shmem RSS.
+    /// Also stack, code and hugetlb bytes, swapped pages, the shmem part of
+    /// the resident pages (`RegionPerms::{SHMEM, SYSV_SHM}`), and the most
+    /// that `mapped_bytes` and `resident_pages` have been (VmPeak, VmHWM).
     pub fn memory_stats(&self) -> AddressSpaceMemoryStats;
+    /// `/proc/<pid>/pagemap` and `smaps`, page by page: present, swapped,
+    /// file, special, guard, young, dirty, soft-dirty, lazyfree, hugetlb, with
+    /// the frame and how many address spaces map it. Holds the region lock for
+    /// at most one leaf table's worth of pages. `pagemap::entry` makes the
+    /// file's 64-bit entry of one.
+    pub fn page_views(&self, start: VirtAddr, out: &mut [PageView]);
+    /// `struct mem_size_stats` of one mapping.
+    pub fn mem_size_stats(&self, region: &RegionMetadata) -> MemSizeStats;
+    /// `/proc/<pid>/clear_refs`: forget which pages were touched (all,
+    /// anonymous, file), which were written (soft-dirty), or the peak RSS.
+    pub fn clear_refs(&self, what: ClearRefs);
     /// Non-owning (base, len, perms) records for maps. Copies no backing
     /// vectors and performs no page, refcount, or NUMA walk. Allocation and
     /// sorting happen outside the region locks. Each table's metadata copy
@@ -2648,6 +2663,17 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   commit. Teardown atomically clears all stable swap leaves and discards their
   slots as one backend batch. Shared, COW, file-backed, and locked pages are
   ineligible until reverse-map/slot-sharing semantics are defined.
+
+- **Soft-dirty tracking takes write access and nothing else.**
+  `clear_refs(SoftDirty)` (x86_64 only, Linux `CONFIG_MEM_SOFT_DIRTY`) first
+  sets the address space's `soft_dirty` flag, then write-protects each present
+  leaf of a writable page and marks it `PtFlags::SOFT_CLEAN`, and flushes the
+  translations on every CPU before it returns. The store that faults then is
+  resolved only if the region is logically writable, and gets a leaf without the
+  mark; the region's `WRITE`, `COW` and write-notify rules come first and decide
+  as they do without tracking. Nothing that installs a leaf sets the mark, so a
+  page that was swapped, migrated or copied for a fork child reads as written:
+  an error only on that side.
 
 ## 5. Architecture notes
 

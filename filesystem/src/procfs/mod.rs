@@ -97,6 +97,9 @@ pub mod sys_fs;
 pub mod sys_kernel;
 pub mod sys_net;
 pub mod sys_vm;
+mod task_mmu;
+mod task_ops;
+pub use task_ops::{install_proc_task_ops, ProcPriority, ProcTaskOps};
 pub mod timer_list;
 
 // ── Inode identity ───────────────────────────────────────────────
@@ -187,18 +190,6 @@ fn registry_ino(components: &[&str]) -> u64 {
         .fold(PROC_ROOT_INO, |parent, name| proc_static_ino(parent, name))
 }
 
-/// Inode of a `/proc/<pid>/{uid_map,gid_map,setgroups}` node — shared with
-/// the open instance the id-map open hook mints, so `fstat` of the open
-/// file matches `stat` of the path.
-pub fn idmap_file_ino(pid: u64, file: NsIdMapFile) -> u64 {
-    let name = match file {
-        NsIdMapFile::UidMap => "uid_map",
-        NsIdMapFile::GidMap => "gid_map",
-        NsIdMapFile::Setgroups => "setgroups",
-    };
-    pid_entry_ino(pid, name)
-}
-
 // ── Hook plumbing ───────────────────────────────────────────────
 
 /// Per-task metadata snapshot returned by the kernel when /proc
@@ -223,14 +214,26 @@ pub struct ProcTaskInfo {
     /// remain populated even when `vmas` was not requested.
     pub vm_size_bytes: u64,
     pub resident_pages: u64,
+    /// The most that these two have been.
+    pub peak_vm_bytes: u64,
+    pub peak_resident_pages: u64,
+    /// What its page tables take.
+    pub page_table_pages: u64,
+    /// Of `shared_resident_pages`, those of tmpfs, memfds, SysV and shared
+    /// anonymous memory.
+    pub shmem_resident_pages: u64,
+    /// `mm->exec_vm`: the program's code and that of its libraries.
+    pub exec_bytes: u64,
+    pub swapped_pages: u64,
+    pub hugetlb_bytes: u64,
     /// Linux statm shared: resident file/shmem pages, not MAP_SHARED length.
     pub shared_resident_pages: u64,
     /// Exec-time main program code extent, in base pages (excludes libraries).
     pub text_pages: u64,
     /// Linux statm data: data_vm + stack_vm, independent of the VMA query.
     pub data_stack_bytes: u64,
-    /// `AddressSpace::identity` of the task's mm (0: none), for the KSM
-    /// files. Filled for the statm query.
+    /// `AddressSpace::identity` of the task's mm, 0 without one. Filled for the
+    /// statm query and the full ones.
     pub mm_identity: u64,
     /// Linux `mm->locked_vm` — the status `VmLck:` line. stress-ng's mlock
     /// stressor parses it after every mlock (`stress_mlock_pages`), and
@@ -265,12 +268,19 @@ pub struct ProcTaskInfo {
     /// Creation time in USER_HZ ticks since boot — stat field 22; `ps`
     /// composes it with /proc/stat's btime for wall start times.
     pub starttime_ticks: u64,
-    /// Effective uid/gid — surfaced as the `Uid:`/`Gid:` lines of
-    /// /proc/[pid]/status (glibc + systemd parse these to identify a
-    /// process owner). NARF tracks a single id, so the real/effective/
-    /// saved/fs columns all mirror this value.
+    /// Effective uid/gid: who owns the files of the process.
     pub uid: u32,
     pub gid: u32,
+    /// The status `Uid:`, `Gid:` and `Groups:` lines as the reader's user
+    /// namespace has them: real, effective, saved and filesystem id.
+    pub uids: [u32; 4],
+    pub gids: [u32; 4],
+    pub groups: Vec<u32>,
+    /// `nvcsw` and `nivcsw` of the thread.
+    pub voluntary_switches: u64,
+    pub involuntary_switches: u64,
+    /// `Mems_allowed:`, one bit for each node.
+    pub mems_allowed: u64,
     /// Thread count — stat field 20 (`num_threads`) and the status
     /// `Threads:` line. 0 is normalised to 1 by the renderers so a task
     /// that predates per-thread accounting still reports one thread.
@@ -286,6 +296,10 @@ pub struct ProcTaskInfo {
     /// different bugs; `ps s` and anyone chasing a handler that never ran
     /// read these columns to tell them apart.
     pub sig_pending: u64,
+    pub sig_shared_pending: u64,
+    /// `SigQ:`: signals queued for the real user, and `RLIMIT_SIGPENDING`.
+    pub sig_queued: u64,
+    pub sig_queue_limit: u64,
     pub sig_blocked: u64,
     pub sig_ignored: u64,
     pub sig_caught: u64,
@@ -338,6 +352,8 @@ pub struct ProcTaskInfo {
     pub spec_indirect_branch: i64,
     /// Field 39 of `/proc/[pid]/stat` — CPU number last executed on.
     pub processor: u32,
+    /// Fields 18, 19, 40 and 41 of `/proc/[pid]/stat`.
+    pub priority: ProcPriority,
 }
 
 /// A key-value pair from the ELF auxiliary vector.  Used by
@@ -431,13 +447,6 @@ pub struct ProcVma {
     pub resident_pages: u64,
     /// Hardware translation leaf size.
     pub kernel_page_kb: u64,
-    /// Proportional set size in bytes — see `NumaRegionSnapshot::pss_bytes`.
-    /// Exact, derived from real COW sharer counts.
-    pub pss_bytes: u64,
-    /// Resident pages mapped by more than one address space, and by
-    /// exactly one.
-    pub shared_pages: u64,
-    pub private_pages: u64,
 }
 
 type CurrentPidFn = fn() -> u64;
@@ -672,7 +681,6 @@ type FdListFn = fn(u64) -> Vec<u32>;
 /// its process.
 type FdPidfdPidFn = fn(u64, u32) -> Option<u64>;
 type RlimitsFn = fn(u64) -> [(u64, u64); 16];
-type NiceFn = fn(u64) -> i32;
 type PersonalityFn = fn(u64) -> u32;
 
 /// What `/proc/<pid>/{sched,schedstat,wchan,syscall}` report, from the
@@ -684,8 +692,24 @@ type PersonalityFn = fn(u64) -> u32;
 /// procfs side takes one snapshot per read.
 #[derive(Clone, Debug, Default)]
 pub struct ProcSchedSnapshot {
+    /// The task's own name.
+    pub comm: String,
     /// `se.sum_exec_runtime` — on-CPU time, ns (user + in-syscall).
     pub run_ns: u64,
+    /// `se.exec_start` — when it last came to a CPU, ns since boot.
+    pub exec_start_ns: u64,
+    /// `se.vruntime`, as of then.
+    pub vruntime_ns: u64,
+    /// `se.nr_migrations` — how often it came to another CPU than before.
+    pub migrations: u64,
+    /// `se.slice` — the time slice of a fair task.
+    pub slice_ns: u64,
+    /// `dl.runtime` and `dl.deadline` of a deadline task.
+    pub dl_runtime_ns: u64,
+    pub dl_deadline_ns: u64,
+    /// `task_node()`, and how many nodes there are.
+    pub node: usize,
+    pub nodes: usize,
     /// `sched_info.run_delay` — time runnable but waiting for a CPU, ns
     /// (`/proc/<pid>/schedstat`'s second field).
     pub wait_ns: u64,
@@ -696,10 +720,7 @@ pub struct ProcSchedSnapshot {
     pub voluntary_switches: u64,
     /// `nr_involuntary_switches` — slices that ended any other way.
     pub involuntary_switches: u64,
-    /// Scheduling policy (SCHED_OTHER = 0).
-    pub policy: u32,
-    /// `task_nice()`.
-    pub nice: i32,
+    pub priority: ProcPriority,
     /// The syscall frame of a task parked inside a syscall:
     /// `[nr, arg0..arg5, sp, pc]`. `None` means "running", which is what
     /// `/proc/<pid>/syscall` then prints.
@@ -764,6 +785,8 @@ pub struct ThreadStat {
     pub wchan: Option<String>,
     /// CPU number last executed on (`processor`, `/proc/[pid]/stat` field 39).
     pub processor: u32,
+    /// The thread's own (`/proc/[pid]/stat` fields 18, 19, 40 and 41).
+    pub priority: ProcPriority,
 }
 type ThreadStatFn = fn(u64) -> Option<ThreadStat>;
 
@@ -845,7 +868,6 @@ static FD_PATH_HOOK: AtomicUsize = AtomicUsize::new(0);
 static FD_LIST_HOOK: AtomicUsize = AtomicUsize::new(0);
 static FD_PIDFD_PID_HOOK: AtomicUsize = AtomicUsize::new(0);
 static RLIMITS_HOOK: AtomicUsize = AtomicUsize::new(0);
-static NICE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static PERSONALITY_HOOK: AtomicUsize = AtomicUsize::new(0);
 static SCHED_SNAPSHOT_HOOK: AtomicUsize = AtomicUsize::new(0);
 static SYSVIPC_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -940,13 +962,11 @@ pub(crate) fn hook_set_thread_comm(tid: u64, name: &str) -> Result<(), FsError> 
 pub fn install_proc_ext_hooks(
     fd_snapshot: FdSnapshotFn,
     rlimits: RlimitsFn,
-    nice: NiceFn,
     environ: EnvironFn,
     auxv: AuxvFn,
 ) {
     FD_PATH_HOOK.store(fd_snapshot as usize, Ordering::Release);
     RLIMITS_HOOK.store(rlimits as usize, Ordering::Release);
-    NICE_HOOK.store(nice as usize, Ordering::Release);
     ENVIRON_HOOK.store(environ as usize, Ordering::Release);
     AUXV_HOOK.store(auxv as usize, Ordering::Release);
 }
@@ -1009,6 +1029,58 @@ pub fn __test_thread_sched_snapshot_hook_swap(f: Option<ThreadSchedSnapshotFn>) 
 #[doc(hidden)]
 pub fn __test_thread_sched_snapshot_hook_restore(prev: usize) {
     THREAD_SCHED_SNAPSHOT_HOOK.store(prev, Ordering::Release);
+}
+
+/// The hooks which answer for one task.
+static TASK_HOOKS: [&AtomicUsize; 28] = [
+    &FD_PATH_HOOK,
+    &FD_LIST_HOOK,
+    &RLIMITS_HOOK,
+    &PERSONALITY_HOOK,
+    &SCHED_SNAPSHOT_HOOK,
+    &ENVIRON_HOOK,
+    &AUXV_HOOK,
+    &SET_COMM_HOOK,
+    &OOM_ADJ_GET_HOOK,
+    &OOM_ADJ_SET_HOOK,
+    &COREDUMP_GET_HOOK,
+    &COREDUMP_SET_HOOK,
+    &OOM_SCORE_HOOK,
+    &THREAD_COMM_GET_HOOK,
+    &THREAD_COMM_SET_HOOK,
+    &THREAD_STAT_HOOK,
+    &THREAD_SCHED_SNAPSHOT_HOOK,
+    &EXE_PATH_HOOK,
+    &CWD_PATH_HOOK,
+    &ROOT_PATH_HOOK,
+    &NS_READLINK_HOOK,
+    &NS_MOUNTINFO_HOOK,
+    &NS_MOUNTINFO_GENERATION_HOOK,
+    &NS_IDMAP_OPEN_HOOK,
+    &NS_IDMAP_OWNERS_HOOK,
+    &TIMERSLACK_GET_HOOK,
+    &TIMERSLACK_SET_HOOK,
+    &mem::PROC_MEM_OPEN_HOOK,
+];
+
+/// Test-only: all of [`TASK_HOOKS`] as they were. A test saves them, installs
+/// what the boot installs, and they come back with the drop.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct __TestTaskHooks([usize; TASK_HOOKS.len()]);
+
+impl __TestTaskHooks {
+    pub fn save() -> Self {
+        Self(TASK_HOOKS.map(|hook| hook.load(Ordering::Acquire)))
+    }
+}
+
+impl Drop for __TestTaskHooks {
+    fn drop(&mut self) {
+        for (hook, before) in TASK_HOOKS.iter().zip(self.0) {
+            hook.store(before, Ordering::Release);
+        }
+    }
 }
 
 /// Wire the writable per-pid procfs hooks. Called once at boot after
@@ -1122,10 +1194,25 @@ type MountinfoGenerationFn = fn(u64) -> u64;
 pub enum NsIdMapFile {
     UidMap,
     GidMap,
+    ProjidMap,
     Setgroups,
 }
-/// Capture the target namespace and opener credentials for this open file.
-type IdMapOpenFn = fn(u64, NsIdMapFile, bool) -> Result<Arc<dyn FileOps>, FsError>;
+
+impl NsIdMapFile {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "uid_map" => Self::UidMap,
+            "gid_map" => Self::GidMap,
+            "projid_map" => Self::ProjidMap,
+            "setgroups" => Self::Setgroups,
+            _ => return None,
+        })
+    }
+}
+
+/// Capture the target namespace and opener credentials for this open file:
+/// `(task, file, write, inode)`.
+type IdMapOpenFn = fn(u64, NsIdMapFile, bool, u64) -> Result<Arc<dyn FileOps>, FsError>;
 /// `pid -> host-absolute owner uid/gid` for user-namespace proc files.
 type IdMapOwnersFn = fn(u64) -> Option<(u32, u32)>;
 
@@ -1279,6 +1366,7 @@ fn hook_ns_idmap_open(
     pid: u64,
     file: NsIdMapFile,
     write: bool,
+    ino: u64,
 ) -> Result<Arc<dyn FileOps>, FsError> {
     let v = NS_IDMAP_OPEN_HOOK.load(Ordering::Acquire);
     if v == 0 {
@@ -1286,7 +1374,7 @@ fn hook_ns_idmap_open(
     }
     // SAFETY: installed by install_ns_proc_hooks as exactly IdMapOpenFn.
     let f: IdMapOpenFn = unsafe { core::mem::transmute(v) };
-    f(pid, file, write)
+    f(pid, file, write, ino)
 }
 
 pub(crate) fn hook_ns_idmap_owners(pid: u64) -> Option<(u32, u32)> {
@@ -1365,16 +1453,6 @@ pub(crate) fn hook_sysvipc(kind: u8) -> String {
 /// Wire `/proc/sysvipc/{sem,msg,shm}` to the SysV IPC registries.
 pub fn set_sysvipc_hook(f: SysvipcFn) {
     SYSVIPC_HOOK.store(f as usize, Ordering::Release);
-}
-
-pub(crate) fn hook_nice(pid: u64) -> i32 {
-    let v = NICE_HOOK.load(Ordering::Acquire);
-    if v == 0 {
-        return 0;
-    }
-    // SAFETY: v was stored by install_proc_ext_hooks as a NiceFn fn-pointer; non-zero confirms it.
-    let f: NiceFn = unsafe { core::mem::transmute(v) };
-    f(pid)
 }
 
 pub(crate) fn hook_environ(pid: u64) -> Vec<u8> {
@@ -1972,6 +2050,9 @@ pub(crate) fn task_file_owners(pid: u64) -> (u32, u32) {
 
 struct ProcPidFile {
     pid: u64,
+    /// The thread that the directory names, by its outer number: `pid` for the
+    /// main thread.
+    task: u64,
     /// `Some(tid)` for `/proc/<tid>` opened by a non-leader thread's id: the
     /// thread group's file, but stat/status describe that thread, as
     /// `proc_pid_lookup` hands Linux's `/proc/<tid>` the thread's own task.
@@ -1990,9 +2071,11 @@ struct ProcPidFile {
     /// every MADV_FREE advice roll (~500 reads per bogo-op), turned procfs
     /// rendering into the entire benchmark.
     rendered: narf_lib::sync::IrqSafeSpinLock<Option<String>>,
+    /// For the files that show memory.
+    mm: task_ops::BoundMm,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum PidField {
     Stat,
     Status,
@@ -2005,26 +2088,78 @@ enum PidField {
 }
 
 impl ProcPidFile {
-    /// `task/<tid>/<name>` for the files that describe the thread or that all
-    /// threads share, with inode `ino`.
-    fn for_thread(pid: u64, tid: u64, name: &str, ino: u64) -> Option<Self> {
-        let field = match name {
-            "status" => PidField::Status,
-            "cmdline" => PidField::Cmdline,
-            "maps" => PidField::Maps,
-            "numa_maps" => PidField::NumaMaps,
-            "smaps" => PidField::Smaps,
-            "smaps_rollup" => PidField::SmapsRollup,
-            _ => return None,
-        };
-        Some(Self {
+    fn new(pid: u64, task: u64, thread: Option<u64>, field: PidField, ino: u64) -> Self {
+        Self {
             pid,
-            thread: Some(tid),
+            task,
+            thread,
             field,
             ino,
             rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
-        })
+            mm: task_ops::BoundMm::new(),
+        }
     }
+
+    /// `proc_maps_open` and its siblings in `fs/proc/task_mmu.c`.
+    fn shows_memory(&self) -> bool {
+        matches!(
+            self.field,
+            PidField::Maps | PidField::NumaMaps | PidField::Smaps | PidField::SmapsRollup
+        )
+    }
+}
+
+/// A file that a process has and each of its threads: `name` in the directory
+/// of thread `task` (outer number) of `pid`. `thread` is that thread as the
+/// reader numbers it, unless the directory is a process's own.
+fn shared_file(
+    pid: u64,
+    task: u64,
+    thread: Option<u64>,
+    name: &str,
+    ino: u64,
+) -> Result<Arc<dyn FileOps>, FsError> {
+    if let Some(file) = NsIdMapFile::named(name) {
+        return try_proc_file_node(ProcIdMapFile {
+            pid,
+            task,
+            file,
+            ino,
+        });
+    }
+    let field = match name {
+        "mem" => return try_proc_file_node(mem::ProcMemNode { pid, ino }),
+        "pagemap" => return try_proc_file_node(task_mmu::PagemapNode { pid, task, ino }),
+        "stat" => PidField::Stat,
+        "status" => PidField::Status,
+        "cmdline" => PidField::Cmdline,
+        "maps" => PidField::Maps,
+        "numa_maps" => PidField::NumaMaps,
+        "smaps" => PidField::Smaps,
+        "smaps_rollup" => PidField::SmapsRollup,
+        "comm" => PidField::Comm,
+        _ => return Err(FsError::NotFound),
+    };
+    try_proc_file_node(ProcPidFile::new(pid, task, thread, field, ino))
+}
+
+/// A subdirectory that both have.
+fn shared_dir(pid: u64, task: u64, name: &str, ino: u64) -> Result<Arc<dyn DirOps>, FsError> {
+    Ok(match name {
+        "fd" => Arc::new(pid_ext::ProcFdDir { pid, task, ino }),
+        "fdinfo" => {
+            // `proc_fdinfo_permission`.
+            task_ops::may_access(task)?;
+            Arc::new(pid_ext::ProcFdInfoDir { pid, task, ino })
+        }
+        "net" => Arc::new(ProcPidNetDir {
+            outer_id: task,
+            ino,
+        }),
+        "ns" => Arc::new(ProcNsDir { pid, task, ino }),
+        "attr" => Arc::new(ProcAttrDir { pid, ino }),
+        _ => return Err(FsError::NotFound),
+    })
 }
 
 impl core::fmt::Debug for ProcPidFile {
@@ -2043,6 +2178,18 @@ impl FileOps for ProcPidFile {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        if !self.shows_memory() {
+            return Ok(None);
+        }
+        let file = Self::new(self.pid, self.task, self.thread, self.field, self.ino);
+        if self.field == PidField::SmapsRollup {
+            file.mm.open(self.task)?;
+        } else {
+            file.mm.open_maps(self.task)?;
+        }
+        Ok(Some(Arc::new(file)))
+    }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         let pid = self.pid;
         let field = self.field;
@@ -2059,8 +2206,8 @@ impl FileOps for ProcPidFile {
                 PidField::Comm => TaskInfoQuery::Identity,
                 PidField::Stat => TaskInfoQuery::Stat,
                 PidField::Cmdline => TaskInfoQuery::Cmdline,
-                PidField::Maps => TaskInfoQuery::Maps,
-                PidField::NumaMaps | PidField::Smaps | PidField::SmapsRollup => TaskInfoQuery::Vmas,
+                PidField::Maps | PidField::Smaps | PidField::SmapsRollup => TaskInfoQuery::Maps,
+                PidField::NumaMaps => TaskInfoQuery::Vmas,
                 PidField::Status => self
                     .thread
                     .map_or(TaskInfoQuery::Basic, TaskInfoQuery::Thread),
@@ -2080,15 +2227,17 @@ impl FileOps for ProcPidFile {
                 }
             };
             let body = match field {
-                // `/proc/<tid>`: the thread's own pid field and state.
+                // `/proc/<tid>`: `do_task_stat(.., whole = 1)` of the thread.
+                // What the process has is the group's, the rest its own.
                 PidField::Stat => match self.thread {
                     Some(tid) => {
-                        let thread = hook_thread_stat(tid).map(|t| (t.state, t.processor));
-                        let (state, processor) = thread.unwrap_or((info.state, info.processor));
+                        let own = hook_thread_stat(tid).ok_or(FsError::NoSuchProcess)?;
                         render_stat(&ProcTaskInfo {
                             pid: tid,
-                            state,
-                            processor,
+                            comm: own.comm,
+                            state: own.state,
+                            processor: own.processor,
+                            priority: own.priority,
                             ..info
                         })
                     }
@@ -2099,21 +2248,42 @@ impl FileOps for ProcPidFile {
                 PidField::Cmdline => return slice_read(&info.cmdline, offset, buf),
                 PidField::Maps => render_maps(&info),
                 PidField::NumaMaps => render_numa_maps(&info),
-                PidField::Smaps => render_smaps(&info),
-                PidField::SmapsRollup => render_smaps_rollup(&info),
-                PidField::Comm => format!("{}\n", info.comm),
+                PidField::Smaps | PidField::SmapsRollup => {
+                    let Some(mm) = self.mm.get(self.task) else {
+                        // `show_smaps_rollup`, and `m_start` for the other.
+                        return if field == PidField::SmapsRollup {
+                            Err(FsError::NoSuchProcess)
+                        } else {
+                            Ok(0)
+                        };
+                    };
+                    let smaps = task_mmu::smaps_of(&mm, &info.vmas);
+                    if field == PidField::Smaps {
+                        task_mmu::render_smaps(&smaps)
+                    } else {
+                        task_mmu::render_smaps_rollup(&smaps)
+                    }
+                }
+                PidField::Comm => {
+                    let own = self.thread.and_then(hook_thread_comm);
+                    format!("{}\n", own.unwrap_or(info.comm))
+                }
             };
+            // Asked after the state was read: what another mm showed, the one
+            // of a program it has executed since, is not passed on.
+            if self.shows_memory() && !self.mm.still(self.task) {
+                return Ok(0);
+            }
             let read = slice_read(body.as_bytes(), offset, buf);
             *self.rendered.lock() = Some(body);
             read
         })
     }
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let pid = self.pid;
-        let field = self.field;
         Box::pin(async move {
-            if !matches!(field, PidField::Comm) {
-                return Err(FsError::ReadOnly);
+            if self.field != PidField::Comm {
+                // `vfs_write` of a file without a write.
+                return Err(FsError::InvalidData);
             }
             // Strip trailing newline / NUL (Linux write(2) shape).
             let trimmed = buf.trim_ascii_end();
@@ -2126,11 +2296,11 @@ impl FileOps for ProcPidFile {
                 end -= 1;
             }
             let name = core::str::from_utf8(&trimmed[..end]).map_err(|_| FsError::InvalidData)?;
-            // Hook unavailability is non-fatal: procfs write contract
-            // is "always returns buf.len()" regardless of install
-            // order.
-            let _ = hook_set_comm(pid, name);
-            Ok(buf.len())
+            let stored = match self.thread {
+                Some(tid) => hook_set_thread_comm(tid, name),
+                None => hook_set_comm(self.pid, name),
+            };
+            comm_written(stored, buf.len())
         })
     }
     fn stat(&self) -> Stat {
@@ -2156,6 +2326,15 @@ impl FileOps for ProcPidFile {
 
     fn owners(&self) -> (u32, u32) {
         task_file_owners(self.pid)
+    }
+}
+
+/// What `comm_write` returns. A hook that is not installed is no error: the
+/// name has nowhere to go, as a truncated one has not.
+pub(crate) fn comm_written(stored: Result<(), FsError>, len: usize) -> Result<usize, FsError> {
+    match stored {
+        Ok(()) | Err(FsError::Unsupported) => Ok(len),
+        Err(error) => Err(error),
     }
 }
 
@@ -2193,6 +2372,7 @@ pub(crate) struct ProcDirMarker {
     pub(crate) attrs: crate::InodeAttrs,
     /// Resolve task credentials at stat time, including after setuid/setgid.
     pub(crate) owner_pid: Option<u64>,
+    pub(crate) perms: u16,
 }
 
 impl ProcDirMarker {
@@ -2201,7 +2381,12 @@ impl ProcDirMarker {
             ino,
             attrs: proc_attrs(),
             owner_pid: None,
+            perms: Mode::DIR_RO.perms,
         }
+    }
+
+    pub(crate) fn mode(self, perms: u16) -> Self {
+        Self { perms, ..self }
     }
 
     pub(crate) fn for_task(ino: u64, pid: u64) -> Self {
@@ -2232,7 +2417,10 @@ impl FileOps for ProcDirMarker {
         Stat {
             size: 0,
             blocks: 0,
-            mode: Mode::DIR_RO,
+            mode: Mode {
+                perms: self.perms,
+                ..Mode::DIR_RO
+            },
             mtime_cycles: 0,
         }
     }
@@ -2243,6 +2431,8 @@ impl FileOps for ProcDirMarker {
 #[derive(Debug)]
 struct ProcPidDir {
     pid: u64,
+    /// See [`ProcPidFile::task`].
+    task: u64,
     /// See [`ProcPidFile::thread`].
     thread: Option<u64>,
 }
@@ -2257,6 +2447,31 @@ where
 }
 
 impl ProcPidDir {
+    fn of_process(pid: u64) -> Self {
+        Self {
+            pid,
+            task: pid,
+            thread: None,
+        }
+    }
+}
+
+impl DirOps for ProcPidDir {
+    fn dir_owners(&self) -> (u32, u32) {
+        task_file_owners(self.pid)
+    }
+    fn dir_mode(&self) -> u16 {
+        Mode::DIR_RO.perms
+    }
+    fn ino(&self) -> u64 {
+        pid_dir_ino(self.task)
+    }
+    fn inode_attrs(&self) -> crate::InodeAttrs {
+        proc_attrs()
+    }
+    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        self.try_lookup(name).ok()
+    }
     /// Allocate the synthetic node for a single per-pid entry.
     ///
     /// Procfs lookups run in ordinary syscall context, including while the
@@ -2265,311 +2480,35 @@ impl ProcPidDir {
     /// recoverable lookup failure into a kernel abort.  Keep the allocation
     /// fallible and preserve ENOMEM through the async VFS lookup surface.
     fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+        let ino = pid_entry_ino(self.task, name);
         // Subdirectory markers — resolve_async calls lookup_dir next.
-        match name {
-            "task" => {
-                let dir = pid_ext::ProcTaskDir { pid: self.pid };
-                return try_proc_file_node(ProcDirMarker {
-                    ino: pid_entry_ino(self.pid, name),
-                    attrs: crate::DirOps::inode_attrs(&dir),
-                    owner_pid: Some(self.pid),
-                });
-            }
-            "fd" | "fdinfo" | "ns" | "attr" | "net" => {
-                return try_proc_file_node(ProcDirMarker::for_task(
-                    pid_entry_ino(self.pid, name),
-                    self.pid,
-                ));
-            }
-            _ => {}
-        }
-        // user-ns id-map files (read + one-shot write).
-        match name {
-            "uid_map" => {
-                return try_proc_file_node(ProcIdMapFile {
-                    pid: self.pid,
-                    file: NsIdMapFile::UidMap,
-                });
-            }
-            "gid_map" => {
-                return try_proc_file_node(ProcIdMapFile {
-                    pid: self.pid,
-                    file: NsIdMapFile::GidMap,
-                });
-            }
-            "setgroups" => {
-                return try_proc_file_node(ProcIdMapFile {
-                    pid: self.pid,
-                    file: NsIdMapFile::Setgroups,
-                });
-            }
-            _ => {}
-        }
-        // `REG("mem", S_IRUSR|S_IWUSR, proc_mem_operations)`.
-        if name == "mem" {
-            return try_proc_file_node(mem::ProcMemNode {
-                pid: self.pid,
-                ino: pid_entry_ino(self.pid, name),
+        if name == "task" {
+            let dir = pid_ext::ProcTaskDir { pid: self.pid };
+            return try_proc_file_node(ProcDirMarker {
+                attrs: crate::DirOps::inode_attrs(&dir),
+                ..ProcDirMarker::for_task(dir.ino(), self.pid)
             });
         }
-        if let ("io", Some(tid)) = (name, self.thread) {
-            let outer = pid_resolve(tid).ok_or(FsError::NotFound)?;
-            return try_proc_file_node(pid_ext::PidExtFile::thread_io(
-                self.pid,
-                outer,
-                pid_entry_ino(outer, name),
-            ));
+        if pid_ext::DIRS.contains(&name) {
+            let marker = ProcDirMarker::for_task(ino, self.pid);
+            return try_proc_file_node(marker.mode(pid_ext::dir_perms(name)));
         }
-        // Core flat files.
-        let field = match name {
-            "stat" => PidField::Stat,
-            "status" => PidField::Status,
-            "cmdline" => PidField::Cmdline,
-            "maps" => PidField::Maps,
-            "numa_maps" => PidField::NumaMaps,
-            "smaps" => PidField::Smaps,
-            "smaps_rollup" => PidField::SmapsRollup,
-            "comm" => PidField::Comm,
-            "ksm_merging_pages" | "ksm_stat" if self.thread.is_some() => {
-                return Err(FsError::NotFound);
-            }
-            _ => {
-                let file = pid_ext::lookup_pid_ext(self.pid, name).ok_or(FsError::NotFound)?;
-                return try_proc_file_node(file);
-            }
-        };
-        try_proc_file_node(ProcPidFile {
-            pid: self.pid,
-            field,
-            ino: pid_entry_ino(self.pid, name),
-            thread: self.thread,
-            rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
-        })
-    }
-}
-
-impl DirOps for ProcPidDir {
-    fn dir_owners(&self) -> (u32, u32) {
-        task_file_owners(self.pid)
-    }
-    fn ino(&self) -> u64 {
-        pid_dir_ino(self.pid)
-    }
-    fn inode_attrs(&self) -> crate::InodeAttrs {
-        proc_attrs()
-    }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        self.try_lookup(name).ok()
-    }
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        let result = self.try_lookup(name);
-        Box::pin(async move { result })
+        match pid_ext::PidExtFile::lookup(self.pid, self.task, name, ino, false) {
+            Some(file) => try_proc_file_node(file),
+            None => shared_file(self.pid, self.task, self.thread, name, ino),
+        }
     }
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        match name {
-            "net" => Some(Arc::new(ProcPidNetDir {
-                outer_id: match self.thread {
-                    Some(tid) => pid_resolve(tid)?,
-                    None => self.pid,
-                },
-            })),
-            "fd" => Some(Arc::new(pid_ext::ProcFdDir { pid: self.pid })),
-            "fdinfo" => Some(Arc::new(pid_ext::ProcFdInfoDir { pid: self.pid })),
-            "task" => Some(Arc::new(pid_ext::ProcTaskDir { pid: self.pid })),
-            "ns" => Some(Arc::new(ProcNsDir { pid: self.pid })),
-            "attr" => Some(Arc::new(ProcAttrDir { pid: self.pid })),
-            _ => None,
+        self.try_lookup_dir(name).ok()
+    }
+    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+        if name == "task" {
+            return Ok(Arc::new(pid_ext::ProcTaskDir { pid: self.pid }));
         }
+        shared_dir(self.pid, self.task, name, pid_entry_ino(self.task, name))
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
-        Box::new(
-            [
-                // Core five (original Stage-1).
-                DirEntry {
-                    name: "stat".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "status".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "cmdline".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "maps".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "mem".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "smaps".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "smaps_rollup".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "numa_maps".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "comm".into(),
-                    file_type: FileType::File,
-                },
-                // Extended flat files.
-                DirEntry {
-                    name: "io".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "sched".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "schedstat".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "stack".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "wchan".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "syscall".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "environ".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "auxv".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "limits".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "oom_score".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "oom_score_adj".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "timerslack_ns".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "coredump_filter".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "mountinfo".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "mounts".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "mountstats".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "loginuid".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "sessionid".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "setgroups".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "ksm_merging_pages".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "ksm_stat".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "personality".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "cgroup".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "statm".into(),
-                    file_type: FileType::File,
-                },
-                // Magic symlinks [[proc-magic-links]].
-                DirEntry {
-                    name: "exe".into(),
-                    file_type: FileType::Symlink,
-                },
-                DirEntry {
-                    name: "cwd".into(),
-                    file_type: FileType::Symlink,
-                },
-                DirEntry {
-                    name: "root".into(),
-                    file_type: FileType::Symlink,
-                },
-                // user-ns id maps.
-                DirEntry {
-                    name: "uid_map".into(),
-                    file_type: FileType::File,
-                },
-                DirEntry {
-                    name: "gid_map".into(),
-                    file_type: FileType::File,
-                },
-                // Subdirectories.
-                DirEntry {
-                    name: "net".into(),
-                    file_type: FileType::Dir,
-                },
-                DirEntry {
-                    name: "fd".into(),
-                    file_type: FileType::Dir,
-                },
-                DirEntry {
-                    name: "fdinfo".into(),
-                    file_type: FileType::Dir,
-                },
-                DirEntry {
-                    name: "task".into(),
-                    file_type: FileType::Dir,
-                },
-                DirEntry {
-                    name: "ns".into(),
-                    file_type: FileType::Dir,
-                },
-                DirEntry {
-                    name: "attr".into(),
-                    file_type: FileType::Dir,
-                },
-            ]
-            .into_iter()
-            // `tgid_base_stuff` only: no KSM files under `task/<tid>/`.
-            .filter(move |e| self.thread.is_none() || !e.name.starts_with("ksm_")),
-        )
+        Box::new(pid_ext::list_dir(false))
     }
 }
 
@@ -2581,7 +2520,11 @@ impl DirOps for ProcPidDir {
 /// mint an ns-fd for setns) that also render that text via readlink.
 #[derive(Debug)]
 struct ProcNsDir {
+    /// The process, whose credentials own the directory.
     pid: u64,
+    /// The thread, whose namespaces these are.
+    task: u64,
+    ino: u64,
 }
 
 /// One namespace magic node, e.g. `/proc/<pid>/ns/uts`. `read()`
@@ -2590,9 +2533,10 @@ struct ProcNsDir {
 /// which recognises the path and mints an [`NsFd`].
 #[derive(Debug)]
 struct ProcNsLink {
-    pid: u64,
+    task: u64,
     /// `ns_tag::*` discriminant.
     tag: u8,
+    ino: u64,
 }
 
 const NS_NAMES: &[(&str, u8)] = &[
@@ -2609,15 +2553,22 @@ impl DirOps for ProcNsDir {
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.pid)
     }
+    fn dir_mode(&self) -> u16 {
+        pid_ext::dir_perms("ns")
+    }
     fn ino(&self) -> u64 {
-        pid_entry_ino(self.pid, "ns")
+        self.ino
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         let tag = NS_NAMES.iter().find(|(n, _)| *n == name)?.1;
-        Some(Arc::new(ProcNsLink { pid: self.pid, tag }))
+        Some(Arc::new(ProcNsLink {
+            task: self.task,
+            tag,
+            ino: proc_pid_ino(self.ino, name),
+        }))
     }
     fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
         None
@@ -2632,20 +2583,16 @@ impl DirOps for ProcNsDir {
 
 impl FileOps for ProcNsLink {
     fn ino(&self) -> u64 {
-        let name = NS_NAMES
-            .iter()
-            .find(|(_, t)| *t == self.tag)
-            .map_or("", |(n, _)| *n);
-        proc_pid_ino(pid_entry_ino(self.pid, "ns"), name)
+        self.ino
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let pid = self.pid;
-        let tag = self.tag;
         Box::pin(async move {
-            let s = hook_ns_readlink(pid, tag).unwrap_or_default();
+            // `proc_ns_readlink` and `proc_ns_get_link`.
+            task_ops::may_access(self.task)?;
+            let s = hook_ns_readlink(self.task, self.tag).unwrap_or_default();
             slice_read(s.as_bytes(), offset, buf)
         })
     }
@@ -2686,14 +2633,18 @@ const ATTR_NAMES: &[&str] = &[
 #[derive(Debug)]
 struct ProcAttrDir {
     pid: u64,
+    ino: u64,
 }
 
 impl DirOps for ProcAttrDir {
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.pid)
     }
+    fn dir_mode(&self) -> u16 {
+        pid_ext::dir_perms("attr")
+    }
     fn ino(&self) -> u64 {
-        pid_entry_ino(self.pid, "attr")
+        self.ino
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
@@ -2701,7 +2652,7 @@ impl DirOps for ProcAttrDir {
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         if ATTR_NAMES.contains(&name) {
             Some(Arc::new(ProcAttrFile {
-                ino: proc_pid_ino(self.ino(), name),
+                ino: proc_pid_ino(self.ino, name),
             }))
         } else {
             None
@@ -2752,23 +2703,25 @@ impl FileOps for ProcAttrFile {
     }
 }
 
-/// `/proc/<pid>/uid_map` or `/proc/<pid>/gid_map`. Readable (renders
-/// the active user-ns map) and writable once (Linux one-shot rule).
+/// `uid_map`, `gid_map`, `projid_map` and `setgroups`. A map is readable
+/// (renders the active user-ns map) and writable once (Linux one-shot rule).
 #[derive(Debug)]
 struct ProcIdMapFile {
     pid: u64,
+    task: u64,
     file: NsIdMapFile,
+    ino: u64,
 }
 
 impl FileOps for ProcIdMapFile {
     fn ino(&self) -> u64 {
-        idmap_file_ino(self.pid, self.file)
+        self.ino
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
     }
     fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        hook_ns_idmap_open(self.pid, self.file, write).map(Some)
+        hook_ns_idmap_open(self.task, self.file, write, self.ino).map(Some)
     }
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async { Err(FsError::Unsupported) })
@@ -2794,7 +2747,7 @@ impl FileOps for ProcIdMapFile {
     }
 
     fn owners(&self) -> (u32, u32) {
-        hook_ns_idmap_owners(self.pid).unwrap_or_else(|| task_file_owners(self.pid))
+        hook_ns_idmap_owners(self.task).unwrap_or_else(|| task_file_owners(self.pid))
     }
 }
 
@@ -2899,7 +2852,8 @@ impl DirOps for ProcRoot {
                     // First: the process lookup's raw-task fallback would
                     // otherwise answer for it as a one-thread process.
                     if let Some(tgid) = thread_group_of_visible_tid(n) {
-                        return Some(Arc::new(ProcDirMarker::for_task(pid_dir_ino(n), tgid)));
+                        let ino = pid_dir_ino(pid_resolve(n)?);
+                        return Some(Arc::new(ProcDirMarker::for_task(ino, tgid)));
                     }
                     if let Some(pid) = pid_resolve(n) {
                         if task_info(pid, TaskInfoQuery::Identity).is_some() {
@@ -2918,10 +2872,7 @@ impl DirOps for ProcRoot {
         }
         if name == "self" {
             // /proc/self resolves to the calling task's in-namespace pid translated to outer pid.
-            return Some(Arc::new(ProcPidDir {
-                pid: self_outer_pid(),
-                thread: None,
-            }));
+            return Some(Arc::new(ProcPidDir::of_process(self_outer_pid())));
         }
         if name == "thread-self" {
             // /proc/thread-self → <tgid>/task/<tid> of the CALLING thread
@@ -2947,12 +2898,13 @@ impl DirOps for ProcRoot {
             if let Some(tgid) = thread_group_of_visible_tid(n) {
                 return Some(Arc::new(ProcPidDir {
                     pid: tgid,
+                    task: pid_resolve(n)?,
                     thread: Some(n),
                 }));
             }
             if let Some(pid) = pid_resolve(n) {
                 if task_info(pid, TaskInfoQuery::Identity).is_some() {
-                    return Some(Arc::new(ProcPidDir { pid, thread: None }));
+                    return Some(Arc::new(ProcPidDir::of_process(pid)));
                 }
             }
         }
@@ -3228,14 +3180,18 @@ impl DirOps for ProcDynamicDir {
 #[derive(Debug)]
 struct ProcPidNetDir {
     outer_id: u64,
+    ino: u64,
 }
 
 impl DirOps for ProcPidNetDir {
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.outer_id)
     }
+    fn dir_mode(&self) -> u16 {
+        pid_ext::dir_perms("net")
+    }
     fn ino(&self) -> u64 {
-        pid_entry_ino(self.outer_id, "net")
+        self.ino
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
@@ -4045,8 +4001,8 @@ pub(crate) fn put_decimal_signed(out: &mut String, value: i64) {
     put_decimal(out, value.unsigned_abs());
 }
 
-/// Fields 40..=52 of `/proc/<pid>/stat`, all zero.
-const STAT_TAIL: &str = " 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+/// Fields 42..=52 of `/proc/<pid>/stat`, all zero.
+const STAT_TAIL: &str = " 0 0 0 0 0 0 0 0 0 0 0\n";
 /// Fields 25..=38, all zero.
 const STAT_MIDDLE: &str = " 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ";
 
@@ -4077,8 +4033,11 @@ fn render_stat(info: &ProcTaskInfo) -> String {
         s.push(' ');
         put_decimal(&mut s, value);
     }
-    // priority nice
-    s.push_str(" 20 0 ");
+    for value in [info.priority.user_prio(), info.priority.nice] {
+        s.push(' ');
+        put_decimal_signed(&mut s, i64::from(value));
+    }
+    s.push(' ');
     put_decimal(&mut s, info.num_threads.max(1));
     // itrealvalue
     s.push_str(" 0 ");
@@ -4089,6 +4048,10 @@ fn render_stat(info: &ProcTaskInfo) -> String {
     put_decimal(&mut s, info.resident_pages);
     s.push_str(STAT_MIDDLE);
     put_decimal(&mut s, u64::from(info.processor));
+    for value in [info.priority.rt_priority, info.priority.policy] {
+        s.push(' ');
+        put_decimal(&mut s, u64::from(value));
+    }
     s.push_str(STAT_TAIL);
     s
 }
@@ -4108,7 +4071,7 @@ fn render_stat_reference(info: &ProcTaskInfo) -> String {
     let rss_pages = info.resident_pages;
     let num_threads = info.num_threads.max(1); // field 20; 0 → 1
     format!(
-        "{} ({}) {} {} {} {} {} {} 0 0 0 0 0 {} {} {} {} 20 0 {} 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+        "{} ({}) {} {} {} {} {} {} 0 0 0 0 0 {} {} {} {} {} {} {} 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0\n",
         info.pid,
         info.comm,
         info.state,
@@ -4121,11 +4084,15 @@ fn render_stat_reference(info: &ProcTaskInfo) -> String {
         info.stime_ticks,
         info.cutime_ticks,
         info.cstime_ticks,
+        info.priority.prio - 100, // field 18
+        info.priority.nice,
         num_threads,
         info.starttime_ticks,
         vsize,
         rss_pages,
         info.processor, // field 39 (0-based 38)
+        info.priority.rt_priority,
+        info.priority.policy,
     )
 }
 
@@ -4170,83 +4137,115 @@ fn proc_status_write(s: &mut FallibleString, args: fmt::Arguments<'_>) -> Result
     fmt::Write::write_fmt(s, args).map_err(|_| FsError::OutOfMemory)
 }
 
+/// `proc_pid_status`.
 fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<String, FsError> {
     let mut s = FallibleString::new();
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("Name:\t{}\n", info.comm));
-    // Linux prints Umask immediately after Name, always four octal digits.
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("Umask:\t{:04o}\n", info.umask));
-    let _ = core::fmt::Write::write_fmt(
+    // `fs/proc/array.c::task_state_array` spells each one out, and
+    // `/proc/<pid>/status` is where a human looks first.
+    let state = match info.state {
+        'R' => "running",
+        'S' => "sleeping",
+        'D' => "disk sleep",
+        'T' => "stopped",
+        't' => "tracing stop",
+        'Z' => "zombie",
+        _ => "unknown",
+    };
+    let pid = thread_pid.unwrap_or(info.pid);
+    // NStgid/NSpid/NSpgid/NSsid: the id as seen from each nested pid
+    // namespace, outermost first; NARF prints the reader's. systemd-nspawn and
+    // nsenter read NSpid to map a container pid back to the host.
+    proc_status_write(
         &mut s,
         format_args!(
-            "State:\t{} ({})\n",
+            "Name:\t{}\nUmask:\t{:04o}\nState:\t{} ({state})\nTgid:\t{tgid}\nNgid:\t0\n\
+             Pid:\t{pid}\nPPid:\t{}\nTracerPid:\t{}\n",
+            info.comm,
+            info.umask,
             info.state,
-            // `fs/proc/array.c::task_state_array` spells each one out, and
-            // `/proc/<pid>/status` is where a human looks first.
-            match info.state {
-                'R' => "running",
-                'S' => "sleeping",
-                'D' => "disk sleep",
-                'T' => "stopped",
-                't' => "tracing stop",
-                'Z' => "zombie",
-                _ => "unknown",
-            },
+            info.ppid,
+            info.tracer_pid,
+            tgid = info.pid,
         ),
-    );
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("Tgid:\t{}\n", info.pid));
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("Ngid:\t0\n"));
-    let reported_pid = thread_pid.unwrap_or(info.pid);
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("Pid:\t{}\n", reported_pid));
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("PPid:\t{}\n", info.ppid));
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("TracerPid:\t{}\n", info.tracer_pid));
-    // Uid/Gid: real, effective, saved, fs — NARF tracks one id, so all
-    // four columns mirror it. glibc's __libc_setup_tls and systemd's
-    // uid/gid probes parse these tab-separated quads.
-    let _ =
-        core::fmt::Write::write_fmt(&mut s, format_args!("Uid:\t{0}\t{0}\t{0}\t{0}\n", info.uid));
-    let _ =
-        core::fmt::Write::write_fmt(&mut s, format_args!("Gid:\t{0}\t{0}\t{0}\t{0}\n", info.gid));
-    // FDSize/Groups: systemd reads FDSize when sizing its fd copy loop;
-    // an empty supplementary-group set is well-formed.
-    let _ = core::fmt::Write::write_fmt(
+    )?;
+    // Real, effective, saved and filesystem id.
+    for (label, ids) in [("Uid", info.uids), ("Gid", info.gids)] {
+        let [real, effective, saved, filesystem] = ids;
+        proc_status_write(
+            &mut s,
+            format_args!("{label}:\t{real}\t{effective}\t{saved}\t{filesystem}\n"),
+        )?;
+    }
+    // FDSize: systemd reads it when sizing its fd copy loop.
+    proc_status_write(
         &mut s,
-        format_args!("FDSize:\t{}\n", info.fd_table_size.max(64)),
-    );
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("Groups:\t\n"));
-    // NStgid/NSpid/NSpgid/NSsid: the id as seen from each nested pid
-    // namespace, outermost first. NARF has a single pid namespace, so
-    // each is just the one visible id. systemd-nspawn + nsenter read
-    // NSpid to map a container pid back to the host.
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("NStgid:\t{}\n", info.pid));
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("NSpid:\t{}\n", reported_pid));
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("NSpgid:\t{}\n", info.pgrp));
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("NSsid:\t{}\n", info.session));
-    // Total mapped and resident sizes come from allocation-free address-space
-    // counters. VmPeak/VmHWM still mirror current values until NARF retains
-    // high-water marks.
-    let vm_kb = info.vm_size_bytes / 1024;
-    let rss_kb = info.resident_pages.saturating_mul(4);
-    let data_kb = info.data_bytes / 1024;
-    let stack_kb = info.stack_bytes / 1024;
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("VmPeak:\t{} kB\n", vm_kb));
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("VmSize:\t{} kB\n", vm_kb));
-    // VmLck between VmSize and VmHWM — Linux field order (fs/proc/task_mmu.c).
-    let _ = core::fmt::Write::write_fmt(
+        format_args!("FDSize:\t{}\nGroups:\t", info.fd_table_size.max(64)),
+    )?;
+    for group in &info.groups {
+        proc_status_write(&mut s, format_args!("{group} "))?;
+    }
+    proc_status_write(
         &mut s,
-        format_args!("VmLck:\t{} kB\n", info.locked_bytes / 1024),
-    );
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("VmHWM:\t{} kB\n", rss_kb));
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("VmRSS:\t{} kB\n", rss_kb));
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("VmData:\t{} kB\n", data_kb));
-    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("VmStk:\t{} kB\n", stack_kb));
-    let _ = core::fmt::Write::write_fmt(
+        format_args!(
+            "\nNStgid:\t{tgid}\nNSpid:\t{pid}\nNSpgid:\t{}\nNSsid:\t{}\nKthread:\t0\n",
+            info.pgrp,
+            info.session,
+            tgid = info.pid,
+        ),
+    )?;
+    // `task_mem`, for a task that has an mm: zombies have none.
+    //
+    // LINUX-GAP: `VmPin` is 0. io_uring's registered buffers are what Linux
+    // charges to `mm->pinned_vm`, and NARF charges them to nobody.
+    if info.mm_identity != 0 {
+        let anon = info
+            .resident_pages
+            .saturating_sub(info.shared_resident_pages);
+        let shmem = info.shmem_resident_pages;
+        // "split executable areas between text and lib"
+        let text = (info.text_pages * 4096).min(info.exec_bytes);
+        for (label, kilobytes) in [
+            ("VmPeak", info.peak_vm_bytes.max(info.vm_size_bytes) / 1024),
+            ("VmSize", info.vm_size_bytes / 1024),
+            ("VmLck", info.locked_bytes / 1024),
+            ("VmPin", 0),
+            (
+                "VmHWM",
+                info.peak_resident_pages.max(info.resident_pages) * 4,
+            ),
+            ("VmRSS", info.resident_pages * 4),
+            ("RssAnon", anon * 4),
+            (
+                "RssFile",
+                info.shared_resident_pages.saturating_sub(shmem) * 4,
+            ),
+            ("RssShmem", shmem * 4),
+            ("VmData", info.data_bytes / 1024),
+            ("VmStk", info.stack_bytes / 1024),
+            ("VmExe", text / 1024),
+            ("VmLib", (info.exec_bytes - text) / 1024),
+            ("VmPTE", info.page_table_pages * 4),
+            ("VmSwap", info.swapped_pages * 4),
+            ("HugetlbPages", info.hugetlb_bytes / 1024),
+        ] {
+            proc_status_write(&mut s, format_args!("{label}:\t{kilobytes:>8} kB\n"))?;
+        }
+        // A dump stops the threads before it starts, and runs in one of them;
+        // there are no transparent huge pages, and no tags in an address.
+        proc_status_write(
+            &mut s,
+            format_args!(
+                "CoreDumping:\t0\nTHP_enabled:\t0\nuntag_mask:\t{:#x}\n",
+                u64::MAX
+            ),
+        )?;
+    }
+    proc_status_write(
         &mut s,
         format_args!("Threads:\t{}\n", info.num_threads.max(1)),
-    );
+    )?;
     // `task_sig`: the queued count, then five 16-hex-digit masks.
-    // ShdPnd is the thread GROUP's shared pending set and SigPnd the
-    // thread's own. NARF keeps one pending set per task, so both report
-    // it rather than inventing a split it does not track.
+    // SigPnd is the thread's own pending set and ShdPnd the thread group's.
     let _ = core::fmt::Write::write_fmt(
         &mut s,
         format_args!(
@@ -4256,10 +4255,10 @@ fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<Str
              SigBlk:\t{:016x}\n\
              SigIgn:\t{:016x}\n\
              SigCgt:\t{:016x}\n",
-            info.sig_pending.count_ones(),
-            64,
+            info.sig_queued,
+            info.sig_queue_limit,
             info.sig_pending,
-            info.sig_pending,
+            info.sig_shared_pending,
             info.sig_blocked,
             info.sig_ignored,
             info.sig_caught,
@@ -4306,7 +4305,25 @@ fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<Str
     write_cpumask_pb(&mut s, &info.cpus_allowed, info.nr_cpus.max(1))?;
     proc_status_write(&mut s, format_args!("\nCpus_allowed_list:\t"))?;
     write_cpu_list(&mut s, &info.cpus_allowed)?;
-    proc_status_write(&mut s, format_args!("\n"))?;
+    // `cpuset_task_status_allowed` over the nodes, then `task_context_switch_counts`.
+    proc_status_write(
+        &mut s,
+        format_args!(
+            "\nMems_allowed:\t{:x}\nMems_allowed_list:\t{}\n\
+             voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
+            info.mems_allowed,
+            format_node_list(info.mems_allowed),
+            info.voluntary_switches,
+            info.involuntary_switches,
+        ),
+    )?;
+    // `arch_proc_pid_thread_features`: no shadow stacks.
+    if cfg!(target_arch = "x86_64") {
+        proc_status_write(
+            &mut s,
+            format_args!("x86_Thread_features:\t\nx86_Thread_features_locked:\t\n"),
+        )?;
+    }
     s.finish()
 }
 
@@ -4367,14 +4384,25 @@ fn write_maps_line(s: &mut String, v: &ProcVma) {
     // `/proc/<pid>/maps` displays the decoded pair, not the packed `dev_t`.
     let device_major = (v.device >> 8) & 0x0fff;
     let device_minor = (v.device & 0x00ff) | ((v.device >> 12) & !0x00ff);
+    // `seq_setwidth(m, 25 + sizeof(void *) * 6 - 1)`: `seq_pad` fills up to
+    // there before a name, with at least one space.
+    const NAME_COLUMN: usize = 25 + 8 * 6 - 1;
+    let line = s.len();
+    let pad = |s: &mut String| {
+        while s.len() < line + NAME_COLUMN {
+            s.push(' ');
+        }
+        s.push(' ');
+    };
     let _ = core::fmt::Write::write_fmt(
         s,
         format_args!(
-            "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {} ",
+            "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {}",
             v.start, v.end, r, w, x, p, v.file_offset, device_major, device_minor, v.inode,
         ),
     );
     if let Some(pathname) = &v.pathname {
+        pad(s);
         // `seq_path(m, path, "\n")` (`mangle_path`): a newline in the path
         // becomes the octal escape `\012`, so one VMA stays one line.
         for (i, part) in pathname.split('\n').enumerate() {
@@ -4384,7 +4412,10 @@ fn write_maps_line(s: &mut String, v: &ProcVma) {
             s.push_str(part);
         }
     } else if !v.label.is_empty() {
-        let _ = core::fmt::Write::write_str(s, v.label);
+        pad(s);
+        s.push_str(v.label);
+    } else {
+        s.push(' ');
     }
     s.push('\n');
 }
@@ -4449,7 +4480,12 @@ fn smoke_maps_file_backing_preserves_identity_offset_and_pathname() -> TestResul
         ..sample_task_info()
     };
     let maps = render_maps(&info);
-    if maps == "00400000-00401000 r-xp 00001000 08:13 42 /usr/bin/chromium\n" {
+    if maps
+        == alloc::format!(
+            "{:<72} /usr/bin/chromium\n",
+            "00400000-00401000 r-xp 00001000 08:13 42"
+        )
+    {
         TestResult::Pass
     } else {
         TestResult::Fail("file-backed maps entry lost its identity, ELF offset, or pathname")
@@ -4475,7 +4511,7 @@ fn smoke_maps_pathname_newline_is_octal_escaped() -> TestResult {
         }],
         ..sample_task_info()
     };
-    if render_maps(&info) == "00400000-00401000 r--p 00000000 08:13 42 /tmp/a\\012b\n" {
+    if render_maps(&info).ends_with(&format!("42{:33}/tmp/a\\012b\n", "")) {
         TestResult::Pass
     } else {
         TestResult::Fail("a newline in a mapped file's path was not rendered as \\012")
@@ -4485,86 +4521,6 @@ kernel_test_in!(
     "filesystem/procfs",
     smoke_maps_pathname_newline_is_octal_escaped
 );
-
-/// One `/proc/<pid>/smaps` VMA block, and the `smaps_rollup` summary, share
-/// this field list.
-///
-/// Linux emits ~20 fields per VMA. NARF emits the ones it can PROVE and
-/// omits the rest — `Shared_Clean`/`Private_Dirty` and friends need
-/// per-page dirty state this kernel does not track, and a parser skipping
-/// an absent field is strictly better off than one reading a fabricated
-/// number. `Pss` in particular is exact rather than approximated by `Rss`:
-/// the COW refcounts are the real sharer counts, and `Pss = Rss` would
-/// overstate shared memory, which is the one thing `ps_mem` and systemd's
-/// memory accounting read this file for.
-fn write_smaps_fields(
-    s: &mut String,
-    size_bytes: u64,
-    rss_pages: u64,
-    pss_bytes: u64,
-    shared_pages: u64,
-    private_pages: u64,
-) {
-    let kb = |bytes: u64| bytes / 1024;
-    let _ = core::fmt::Write::write_fmt(
-        s,
-        format_args!(
-            "Size:           {:8} kB\n\
-             Rss:            {:8} kB\n\
-             Pss:            {:8} kB\n\
-             Shared:         {:8} kB\n\
-             Private:        {:8} kB\n",
-            kb(size_bytes),
-            rss_pages * 4,
-            kb(pss_bytes),
-            shared_pages * 4,
-            private_pages * 4,
-        ),
-    );
-}
-
-/// `/proc/<pid>/smaps` — every VMA, each with its `maps` header line
-/// followed by the accounting fields.
-fn render_smaps(info: &ProcTaskInfo) -> String {
-    let mut s = String::new();
-    for v in info.vmas.iter() {
-        write_maps_line(&mut s, v);
-        write_smaps_fields(
-            &mut s,
-            v.end.saturating_sub(v.start),
-            v.resident_pages,
-            v.pss_bytes,
-            v.shared_pages,
-            v.private_pages,
-        );
-    }
-    s
-}
-
-/// `/proc/<pid>/smaps_rollup` — the same totals across every VMA, under a
-/// single header line spanning the whole address space.
-///
-/// systemd reads this rather than `smaps` precisely because it is one
-/// block instead of one per mapping.
-fn render_smaps_rollup(info: &ProcTaskInfo) -> String {
-    let mut s = String::new();
-    let start = info.vmas.iter().map(|v| v.start).min().unwrap_or(0);
-    let end = info.vmas.iter().map(|v| v.end).max().unwrap_or(0);
-    let _ = core::fmt::Write::write_fmt(
-        &mut s,
-        format_args!("{start:016x}-{end:016x} ---p 00000000 00:00 0                  [rollup]\n"),
-    );
-    let fold = |f: fn(&ProcVma) -> u64| info.vmas.iter().map(f).fold(0u64, u64::saturating_add);
-    write_smaps_fields(
-        &mut s,
-        fold(|v| v.end.saturating_sub(v.start)),
-        fold(|v| v.resident_pages),
-        fold(|v| v.pss_bytes),
-        fold(|v| v.shared_pages),
-        fold(|v| v.private_pages),
-    );
-    s
-}
 
 fn render_numa_maps(info: &ProcTaskInfo) -> String {
     let mut s = String::new();
@@ -4849,13 +4805,8 @@ kernel_test_in!("filesystem/procfs", smoke_procfs_name_is_proc);
 /// stamps the inode with the task's own credentials (`task_dump_owner`), so
 /// the owning task renames itself and nobody else does.
 fn smoke_comm_file_is_owner_write_only() -> TestResult {
-    let f = ProcPidFile {
-        pid: 1,
-        field: PidField::Comm,
-        ino: 0,
-        thread: None,
-        rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
-    };
+    let _allow = task_ops::AllowAll::install();
+    let f = ProcPidFile::new(1, 1, None, PidField::Comm, 0);
     let perms = f.stat().mode.perms;
     if perms != 0o644 {
         return TestResult::Fail("/proc/<pid>/comm stat mode should be 0644");
@@ -4865,13 +4816,7 @@ fn smoke_comm_file_is_owner_write_only() -> TestResult {
         return TestResult::Fail("/proc/<pid>/comm is group- or world-writable");
     }
     // Read-only per-pid files are unaffected.
-    let ro = ProcPidFile {
-        pid: 1,
-        field: PidField::Stat,
-        ino: 0,
-        thread: None,
-        rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
-    };
+    let ro = ProcPidFile::new(1, 1, None, PidField::Stat, 0);
     if ro.stat().mode.perms != 0o444 {
         return TestResult::Fail("a read-only per-pid file is no longer 0444");
     }
@@ -4881,15 +4826,10 @@ kernel_test_in!("filesystem/procfs", smoke_comm_file_is_owner_write_only);
 
 /// Smoke: write "newname\n" to comm succeeds and hook is exercised.
 fn smoke_comm_write_updates_read() -> TestResult {
+    let _allow = task_ops::AllowAll::install();
     // Use a stable per-test pid to avoid colliding with live tasks.
     const PID: u64 = 0x000f_0ca1_0001;
-    let f = ProcPidFile {
-        pid: PID,
-        field: PidField::Comm,
-        ino: 0,
-        thread: None,
-        rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
-    };
+    let f = ProcPidFile::new(PID, PID, None, PidField::Comm, 0);
     // Write with a trailing newline (Linux userspace shape).
     match poll_once(f.write(0, b"newname\n")) {
         Some(Ok(n)) if n > 0 => TestResult::Pass,
@@ -4902,14 +4842,9 @@ kernel_test_in!("filesystem/procfs", smoke_comm_write_updates_read);
 
 /// Smoke: write 30-char name → truncated to 15 (TASK_COMM_LEN - 1).
 fn smoke_comm_write_truncates_to_15() -> TestResult {
+    let _allow = task_ops::AllowAll::install();
     const PID: u64 = 0x000f_0ca1_0002;
-    let f = ProcPidFile {
-        pid: PID,
-        field: PidField::Comm,
-        ino: 0,
-        thread: None,
-        rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
-    };
+    let f = ProcPidFile::new(PID, PID, None, PidField::Comm, 0);
     // 30 ASCII 'a' chars + newline — handler must accept and truncate.
     let long_name = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
     match poll_once(f.write(0, long_name)) {
@@ -4922,23 +4857,18 @@ fn smoke_comm_write_truncates_to_15() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs", smoke_comm_write_truncates_to_15);
 
-/// Smoke: write to a non-comm pid file returns ReadOnly.
-fn smoke_non_comm_write_returns_readonly() -> TestResult {
-    let f = ProcPidFile {
-        pid: 1,
-        field: PidField::Stat,
-        ino: 0,
-        thread: None,
-        rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
-    };
+/// A pid file without a write method is EINVAL to write (`vfs_write`).
+fn smoke_non_comm_write_is_einval() -> TestResult {
+    let _allow = task_ops::AllowAll::install();
+    let f = ProcPidFile::new(1, 1, None, PidField::Stat, 0);
     let wr = poll_once(f.write(0, b"ignored\n"));
-    if matches!(wr, Some(Err(FsError::ReadOnly))) {
+    if matches!(wr, Some(Err(FsError::InvalidData))) {
         TestResult::Pass
     } else {
-        TestResult::Fail("stat write should return ReadOnly")
+        TestResult::Fail("stat write should be EINVAL")
     }
 }
-kernel_test_in!("filesystem/procfs", smoke_non_comm_write_returns_readonly);
+kernel_test_in!("filesystem/procfs", smoke_non_comm_write_is_einval);
 
 /// /proc/thread-self readlink returns "<pid>/task/<pid>" shape (digit/task/digit).
 fn smoke_thread_self_readlink_shape() -> TestResult {
@@ -5234,10 +5164,12 @@ fn sample_task_info() -> ProcTaskInfo {
         spec_store_bypass: 0,
         spec_indirect_branch: 0,
         processor: 0,
+        ..ProcTaskInfo::default()
     }
 }
 
 fn smoke_proc_maps_query_skips_residency() -> TestResult {
+    let _allow = task_ops::AllowAll::install();
     static LAST: AtomicUsize = AtomicUsize::new(0);
     fn snapshot(_pid: u64, query: TaskInfoQuery) -> Option<ProcTaskInfo> {
         LAST.store(
@@ -5263,27 +5195,28 @@ fn smoke_proc_maps_query_skips_residency() -> TestResult {
     let _restore = Restore(TASK_INFO_HOOK.swap(snapshot as TaskInfoFn as usize, Ordering::AcqRel));
     for (field, expected) in [
         (PidField::Maps, 2),
-        (PidField::Smaps, 3),
-        (PidField::SmapsRollup, 3),
+        (PidField::Smaps, 2),
         (PidField::NumaMaps, 3),
         (PidField::Stat, 6),
         (PidField::Cmdline, 7),
         (PidField::Status, 1),
         (PidField::Comm, 4),
     ] {
-        let file = ProcPidFile {
-            pid: 7,
-            thread: None,
-            field,
-            ino: 0,
-            rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
-        };
+        let file = ProcPidFile::new(7, 7, None, field, 0);
         let mut buf = [0; 256];
         if !matches!(poll_once(file.read(0, &mut buf)), Some(Ok(_)))
             || LAST.load(Ordering::Relaxed) != expected
         {
             return TestResult::Fail("proc file selected the wrong metadata/residency query");
         }
+    }
+    // `show_smaps_rollup`: ESRCH without an mm, where the other three are empty.
+    let rollup = ProcPidFile::new(7, 7, None, PidField::SmapsRollup, 0);
+    if !matches!(
+        poll_once(rollup.read(0, &mut [0; 256])),
+        Some(Err(FsError::NoSuchProcess))
+    ) {
+        return TestResult::Fail("smaps_rollup of a task without an mm is ESRCH");
     }
     task_file_owners(7);
     if LAST.load(Ordering::Relaxed) != 4 {
@@ -5476,6 +5409,7 @@ kernel_test_in!(
 /// `prctl(PR_SET_SPECULATION_CTRL)` is per thread, so `task/<tid>/status`
 /// reports the thread's own state and `/proc/<pid>/status` the leader's.
 fn smoke_thread_status_reports_its_own_speculation_control() -> TestResult {
+    let _allow = task_ops::AllowAll::install();
     // The leader left Speculative Store Bypass enabled; thread 8 was
     // force-disabled (it entered seccomp, say).
     fn snapshot(_pid: u64, query: TaskInfoQuery) -> Option<ProcTaskInfo> {
@@ -5497,14 +5431,8 @@ fn smoke_thread_status_reports_its_own_speculation_control() -> TestResult {
         }
     }
     let _restore = Restore(TASK_INFO_HOOK.swap(snapshot as TaskInfoFn as usize, Ordering::AcqRel));
-    let read = |thread| {
-        let file = ProcPidFile {
-            pid: 7,
-            thread,
-            field: PidField::Status,
-            ino: 0,
-            rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
-        };
+    let read = |thread: Option<u64>| {
+        let file = ProcPidFile::new(7, thread.unwrap_or(7), thread, PidField::Status, 0);
         let mut buf = alloc::vec![0u8; 8192];
         match poll_once(file.read(0, &mut buf)) {
             Some(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
@@ -5541,7 +5469,10 @@ kernel_test_in!(
 /// be worse than useless.
 fn smoke_status_signal_masks_are_distinct() -> TestResult {
     let info = ProcTaskInfo {
-        sig_pending: 1 << 1,  // SIGINT (2)
+        sig_pending: 1 << 1,        // SIGINT (2)
+        sig_shared_pending: 1 << 9, // SIGUSR1 (10)
+        sig_queued: 2,
+        sig_queue_limit: 127_000,
         sig_blocked: 1 << 16, // SIGCHLD (17)
         sig_ignored: 1 << 12, // SIGPIPE (13)
         sig_caught: 1 << 10,  // SIGSEGV (11)
@@ -5551,11 +5482,11 @@ fn smoke_status_signal_masks_are_distinct() -> TestResult {
     let body = render_status(&info);
     for want in [
         "SigPnd:\t0000000000000002",
-        "ShdPnd:\t0000000000000002",
+        "ShdPnd:\t0000000000000200",
         "SigBlk:\t0000000000010000",
         "SigIgn:\t0000000000001000",
         "SigCgt:\t0000000000000400",
-        "SigQ:\t1/64",
+        "SigQ:\t2/127000",
         // Four octal digits, immediately after Name, as Linux orders it.
         "Umask:\t0027",
     ] {
@@ -5616,82 +5547,77 @@ kernel_test_in!(
     smoke_status_cpus_allowed_list_collapses_ranges
 );
 
-/// `smaps` reports a PSS that is sharer-weighted, not a copy of RSS.
-///
-/// This is the field the file exists for: `ps_mem` and systemd's memory
-/// accounting read `Pss` specifically so shared memory is counted once
-/// across the processes sharing it. Reporting `Pss = Rss` — the obvious
-/// shortcut when per-page sharer counts are unavailable — overstates
-/// every shared mapping, and looks entirely plausible while doing it.
-///
-/// NARF can do it exactly because the COW refcounts are the real sharer
-/// counts. Here a mapping of four resident pages, two of them shared with
-/// one other address space, must report Rss 16 kB and Pss 12 kB:
-/// 2 private pages at 4 kB, plus 2 shared pages at 4 kB / 2.
+/// `show_smap`: what `ps_mem` and systemd read of it, in the columns they
+/// expect. Four resident pages, two of them shared with one other process, are
+/// Rss 16 kB and Pss 12 kB. How the numbers come about is
+/// `narf_memory::page_monitor`'s test.
 fn smoke_smaps_pss_is_sharer_weighted() -> TestResult {
+    use narf_memory::{MemSizeStats, RegionPerms};
+    const PSS: u32 = MemSizeStats::PSS_SHIFT;
     let vma = ProcVma {
         start: 0x1000,
         end: 0x5000, // 4 pages
         readable: true,
         writable: true,
-        executable: false,
-        shared: false,
-        file_offset: 0,
-        device: 0,
-        inode: 0,
-        pathname: None,
-        label: "",
-        numa_policy: 0,
-        numa_nodemask: 0,
-        numa_node_pages: [0; 16],
-        resident_pages: 4,
         kernel_page_kb: 4,
-        // 2 private (4096 each) + 2 shared with one peer (2048 each).
-        pss_bytes: 2 * 4096 + 2 * 2048,
-        shared_pages: 2,
-        private_pages: 2,
+        ..ProcVma::default()
     };
-    let info = ProcTaskInfo {
-        vmas: alloc::vec![vma.clone()],
-        ..sample_task_info()
+    let smap = || task_mmu::Smap {
+        vma: &vma,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        stats: MemSizeStats {
+            resident: 4 * 4096,
+            shared_dirty: 2 * 4096,
+            private_dirty: 2 * 4096,
+            anonymous: 4 * 4096,
+            pss: (3 * 4096) << PSS,
+            pss_anon: (3 * 4096) << PSS,
+            ..MemSizeStats::default()
+        },
     };
-
-    let body = render_smaps(&info);
-    if !body.contains("Rss:                  16 kB") {
-        return TestResult::Fail("smaps Rss is wrong");
-    }
-    if !body.contains("Pss:                  12 kB") {
-        return TestResult::Fail("smaps Pss is not sharer-weighted");
-    }
-    if body.contains("Pss:                  16 kB") {
-        return TestResult::Fail("smaps Pss was reported as Rss");
-    }
+    let body = task_mmu::render_smaps(&[smap()]);
     // The block opens with the same header line `maps` emits, which is
     // what lets a consumer correlate the two files.
     if !body.starts_with("00001000-00005000 rw-p") {
         return TestResult::Fail("smaps block does not open with the maps header line");
     }
-    if !body.contains("Shared:                8 kB")
-        || !body.contains("Private:               8 kB")
+    for line in [
+        "Size:                 16 kB",
+        "KernelPageSize:        4 kB",
+        "Rss:                  16 kB",
+        "Pss:                  12 kB",
+        "Shared_Clean:          0 kB",
+        "Shared_Dirty:          8 kB",
+        "Private_Dirty:         8 kB",
+        "Anonymous:            16 kB",
+        "THPeligible:           0",
+    ] {
+        if !body.lines().any(|have| have == line) {
+            return TestResult::Fail("smaps lacks one of Linux's lines");
+        }
+    }
+    if !body
+        .lines()
+        .last()
+        .is_some_and(|last| last.starts_with("VmFlags: rd wr mr mw me ac"))
     {
-        return TestResult::Fail("smaps shared/private split is wrong");
+        return TestResult::Fail("smaps does not end with the mapping's flags");
     }
 
     // The rollup sums the same numbers under one header, which is why
     // systemd reads it instead of walking every mapping.
-    let two = ProcTaskInfo {
-        vmas: alloc::vec![vma.clone(), vma],
-        ..sample_task_info()
-    };
-    let rollup = render_smaps_rollup(&two);
-    if !rollup.contains("[rollup]") {
+    let rollup = task_mmu::render_smaps_rollup(&[smap(), smap()]);
+    if !rollup
+        .lines()
+        .next()
+        .is_some_and(|line| line.ends_with("[rollup]"))
+    {
         return TestResult::Fail("smaps_rollup is missing its header line");
     }
-    if !rollup.contains("Pss:                  24 kB") {
-        return TestResult::Fail("smaps_rollup did not sum Pss across mappings");
-    }
-    if rollup.matches("Pss:").count() != 1 {
-        return TestResult::Fail("smaps_rollup emitted more than one block");
+    for line in ["Pss:                  24 kB", "Pss_Anon:             24 kB"] {
+        if rollup.lines().filter(|have| *have == line).count() != 1 {
+            return TestResult::Fail("smaps_rollup did not sum Pss across mappings");
+        }
     }
     TestResult::Pass
 }
@@ -5727,9 +5653,6 @@ fn smoke_pid_stat_real_fields() -> TestResult {
             numa_node_pages: [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             resident_pages: 2,
             kernel_page_kb: 4,
-            pss_bytes: 0,
-            shared_pages: 0,
-            private_pages: 0,
         }],
         vm_size_bytes: 8192,
         locked_bytes: 0,
@@ -5769,11 +5692,22 @@ fn smoke_pid_stat_real_fields() -> TestResult {
         spec_store_bypass: 0,
         spec_indirect_branch: 0,
         processor: 0,
+        priority: ProcPriority {
+            prio: 49,
+            nice: -5,
+            rt_priority: 50,
+            policy: 1,
+        },
+        ..ProcTaskInfo::default()
     };
     let line = render_stat(&info);
     let f: Vec<&str> = line.split_whitespace().collect();
     if f.len() != 52 {
         return TestResult::Fail("stat must have exactly 52 fields");
+    }
+    // `task_prio`, `task_nice`, `rt_priority` and `policy`.
+    if (f[17], f[18], f[39], f[40]) != ("-51", "-5", "50", "1") {
+        return TestResult::Fail("the priorities must land in fields 18, 19, 40 and 41");
     }
     // 0-based: ppid=3, pgrp=4, session=5, tty_nr=6, tpgid=7, utime=13,
     // starttime=21, vsize=22, rss=23.
@@ -5898,6 +5832,8 @@ kernel_test_in!("filesystem/procfs", smoke_stat_counter_lines_are_live);
 fn sample_info() -> ProcTaskInfo {
     ProcTaskInfo {
         pid: 42,
+        uids: [1000; 4],
+        gids: [1001; 4],
         comm: String::from("worker"),
         state: 'S',
         brk_top: 0x4000,
@@ -5942,6 +5878,7 @@ fn sample_info() -> ProcTaskInfo {
         spec_store_bypass: 0,
         spec_indirect_branch: 0,
         processor: 0,
+        ..ProcTaskInfo::default()
     }
 }
 
@@ -6087,18 +6024,38 @@ fn smoke_pid_status_memory_fields_use_vma_sizes() -> TestResult {
             ..ProcVma::default()
         },
     ];
+    info.mm_identity = 1;
     info.vm_size_bytes = 32 * 1024;
     info.resident_pages = 3;
     info.locked_bytes = 8 * 1024;
     info.data_bytes = 16 * 1024;
     info.stack_bytes = 16 * 1024;
+    info.shared_resident_pages = 2;
+    info.shmem_resident_pages = 1;
+    info.exec_bytes = 40 * 1024;
+    info.swapped_pages = 7;
+    info.hugetlb_bytes = 2 << 20;
+    info.peak_vm_bytes = 40 * 1024;
+    info.peak_resident_pages = 4;
+    info.page_table_pages = 5;
+    info.text_pages = 6;
     let status = render_status(&info);
     for expected in [
-        "VmSize:\t32 kB",
-        "VmLck:\t8 kB",
-        "VmRSS:\t12 kB",
-        "VmData:\t16 kB",
-        "VmStk:\t16 kB",
+        "VmPeak:\t      40 kB",
+        "VmSize:\t      32 kB",
+        "VmLck:\t       8 kB",
+        "VmHWM:\t      16 kB",
+        "VmRSS:\t      12 kB",
+        "RssAnon:\t       4 kB",
+        "RssFile:\t       4 kB",
+        "RssShmem:\t       4 kB",
+        "VmData:\t      16 kB",
+        "VmStk:\t      16 kB",
+        "VmExe:\t      24 kB",
+        "VmLib:\t      16 kB",
+        "VmSwap:\t      28 kB",
+        "HugetlbPages:\t    2048 kB",
+        "VmPTE:\t      20 kB",
     ] {
         if !status.lines().any(|line| line == expected) {
             return TestResult::Fail("status memory field does not reflect VMA accounting");
@@ -6114,7 +6071,8 @@ kernel_test_in!(
 /// /proc/<pid>/attr/current stat() is a regular RW file that reads
 /// empty (no active LSM) — the "unconfined" answer systemd expects.
 fn smoke_attr_current_empty_and_rw() -> TestResult {
-    let dir = ProcAttrDir { pid: 1 };
+    let _allow = task_ops::AllowAll::install();
+    let dir = ProcAttrDir { pid: 1, ino: 9 };
     let Some(node) = dir.lookup("current") else {
         return TestResult::Fail("attr/current must exist");
     };
@@ -6292,10 +6250,7 @@ fn smoke_procfs_inode_identity_is_stable_and_distinct() -> TestResult {
     if a.inode_attrs().dev != root.inode_attrs().dev {
         return TestResult::Fail("a procfs file is not on the procfs st_dev");
     }
-    let pid = ProcPidDir {
-        pid: 7,
-        thread: None,
-    };
+    let pid = ProcPidDir::of_process(7);
     let (Some(stat), Some(status), Some(marker), Some(fd_dir)) = (
         pid.lookup("stat"),
         pid.lookup("status"),
@@ -6310,10 +6265,7 @@ fn smoke_procfs_inode_identity_is_stable_and_distinct() -> TestResult {
     if marker.ino() != fd_dir.ino() || marker.ino() == 0 {
         return TestResult::Fail("/proc/<pid>/fd: stat marker and DirOps inodes differ");
     }
-    let other = ProcPidDir {
-        pid: 8,
-        thread: None,
-    };
+    let other = ProcPidDir::of_process(8);
     if pid.ino() == 0 || pid.ino() == other.ino() || pid.ino() == root.ino() {
         return TestResult::Fail("/proc/<pid> inode is not keyed on the pid");
     }
@@ -6330,6 +6282,7 @@ kernel_test_in!(
 /// lsof gets a process's UID from its proc directory. Directory markers
 /// (path stat) and DirOps (open/fstat) must both follow live credentials.
 fn smoke_procfs_directory_ownership_tracks_task() -> TestResult {
+    let _allow = task_ops::AllowAll::install();
     const PID: u64 = 0x5354_4541;
     static OWNER: AtomicUsize = AtomicUsize::new(1000);
     fn snapshot(pid: u64, _query: TaskInfoQuery) -> Option<ProcTaskInfo> {

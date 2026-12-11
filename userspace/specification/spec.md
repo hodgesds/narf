@@ -3787,8 +3787,31 @@ process (process group, session, terminal, start time, OOM adjustment, core
 dump filter, prctl state) stay until the last thread is gone.
 
 `/proc/<pid>/task/<tid>` lists it, with state `Z`, until then. In `status` there
-the name, state, ids, capabilities, signal sets, tracer, seccomp state and CPUs
-are those of the thread, and the rest is the process's.
+the name, state, ids, capabilities, signal sets, tracer, seccomp state,
+context switches and CPUs are those of the thread, and the rest is the
+process's.
+
+`proc_task::PROC_TASK_OPS` answers what else these files ask about a task
+(`filesystem/` §3.17). What a process is given through them is part of the object
+that its threads share, and a fork copies it:
+
+- `oom_score_adj`, with the lowest value that it may take without
+  `CAP_SYS_RESOURCE`: the last one that somebody with it wrote (`__set_oom_adj`).
+  The old `oom_adj` file allows no lower value at all without it. A write
+  reaches the other processes in the same address space too, except one in the
+  middle of `vfork`.
+- `coredump_filter`, which Linux keeps in the mm; a write reaches everyone in it.
+  The core dump follows bits 0 to 4. NARF dumps no hugetlb mapping and has no DAX.
+
+`oom_score` is the number by which the OOM killer picks (`oom::oom_badness`):
+resident, swapped and page-table pages, plus `oom_score_adj` thousandths of all
+memory, shown in Linux's range of 0 to 2000.
+
+A login (`loginuid`, `sessionid`) belongs to the task and is inherited. The
+first write is free, and to change it needs `CAP_AUDIT_CONTROL`; each login gets
+the next session number (`audit_set_loginuid`). `projid_map` of a user namespace
+is written once, from the namespace or its parent, with no capability. A process
+sets the `comm` of its own threads and of nobody else's (`EINVAL`).
 
 A thread that exits, or replaces its program, first goes through the robust
 futexes it registered (`set_robust_list`), while its address space is still
