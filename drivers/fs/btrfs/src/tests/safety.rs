@@ -16,8 +16,8 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{
     mount_recording, mount_writable, poll_once, read_all, read_super_at, recording,
-    writable_sparse, DevOp, WritableSparseDevice, FIXTURE_BGT_SPARSE, FIXTURE_MANYFILES_SPARSE,
-    FIXTURE_MIRROR_SPARSE,
+    writable_sparse, DevOp, WritableSparseDevice, FIXTURE_BGT_SPARSE, FIXTURE_FST_SPARSE,
+    FIXTURE_MANYFILES_SPARSE, FIXTURE_MIRROR_SPARSE,
 };
 use crate::btree::{self, internal_blockptr, internal_child_slot, level, nritems};
 use crate::format::{self, le64, BtrfsKey};
@@ -1504,3 +1504,66 @@ kernel_test_in!(
     "drivers/fs/btrfs",
     smoke_btrfs_keyed_data_ref_scans_past_holes
 );
+
+/// A second core over one device (a bare mount bypassing the shared-instance
+/// registry) grows the filesystem; the first core's next commit must refuse
+/// rather than publish its pre-grow root tree over the grown one. That
+/// clobber kept the grown chunks' chunk items (the commit's superblock image
+/// is read fresh from disk) while reverting the extent/device trees holding
+/// their block-group and dev-extent companions — the write-smoke corruption
+/// of #3267, where `btrfs check` found grown chunks with neither companion.
+/// The refused commit aborts the stale core read-only, writes no superblock,
+/// and the grown filesystem remounts and goes on writing.
+fn smoke_btrfs_stale_core_commit_refused() -> TestResult {
+    let dev = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = match mount_writable(dev.clone()) {
+        Ok(v) if v.supports_writes() => v,
+        _ => return TestResult::Fail("fst fixture did not mount writable"),
+    };
+    // Stage (do not commit) a create in the first core: its batch is built
+    // from the pre-grow trees, exactly as the write-smoke's was.
+    if !matches!(poll_once(vol.root().create("stale.txt")), Some(Ok(_))) {
+        return TestResult::Fail("create in the first core failed");
+    }
+    // A second, independent core over the same device grows it.
+    let grower = match mount_writable(dev.clone()) {
+        Ok(v) if v.supports_writes() => v,
+        _ => return TestResult::Fail("second core did not mount writable"),
+    };
+    if !matches!(
+        poll_once(crate::write::grow_add_chunk(&grower)),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("grow from the second core failed");
+    }
+    let gen_grown = super_generation(&dev);
+    drop(grower);
+    // The stale core's commit must now refuse, not clobber.
+    if matches!(poll_once(vol.sync_to_disk()), Some(Ok(()))) {
+        return TestResult::Fail("a stale core committed over a newer writer");
+    }
+    if !vol.transaction_aborted() {
+        return TestResult::Fail("the refused stale commit did not abort read-only");
+    }
+    if super_generation(&dev) != gen_grown {
+        return TestResult::Fail("the refused stale commit still wrote a superblock");
+    }
+    drop(vol);
+    // The grown filesystem is intact: it remounts, its pre-existing content
+    // reads back, and it goes on writing.
+    let vol = match mount_writable(dev) {
+        Ok(v) if v.supports_writes() => v,
+        _ => return TestResult::Fail("grown filesystem did not remount writable"),
+    };
+    match poll_once(vol.root().lookup_async("hello.txt")) {
+        Some(Ok(file)) if read_all(&file, 16).as_deref() == Some(b"narf\n") => {}
+        _ => return TestResult::Fail("hello.txt lost after the refused stale commit"),
+    }
+    if !matches!(poll_once(vol.root().create("after.txt")), Some(Ok(_)))
+        || !matches!(poll_once(vol.sync_to_disk()), Some(Ok(())))
+    {
+        return TestResult::Fail("grown filesystem stopped writing");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_stale_core_commit_refused);

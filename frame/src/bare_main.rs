@@ -4684,9 +4684,18 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         // without needing a further grow (validated by host `btrfs
                         // check`).
                         {
-                            let gvol = narf_drivers_fs_btrfs::volume::BtrfsVolume::mount(
-                                narf_block::SyncBlock::new(dev.clone()),
-                                narf_lib::id::DomainId::DRIVER_0,
+                            // Through the registry, never a bare
+                            // `BtrfsVolume::mount`: the registry hands out
+                            // views over one shared core per fsid (Linux's
+                            // one `btrfs_fs_info` per filesystem), while a
+                            // bare mount is a second independent writer
+                            // whose commits clobber the first mount's trees
+                            // (#3267).
+                            let gvol = narf_drivers_fs_btrfs::registry::mount(
+                                &dev,
+                                alloc::vec![narf_block::SyncBlock::new(dev.clone())],
+                                None,
+                                false,
                             )
                             .await
                             .map_err(|_| ())?;
@@ -4790,17 +4799,26 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         // more to exercise chunk growth on a multi-leaf filesystem
                         // (validated on-disk by the post-boot host `btrfs check`).
                         //
-                        // Sync FIRST. The block below mounts a SECOND volume over
-                        // the same device, and a second mount reads the on-disk
-                        // superblock — it cannot see writes this handle has
-                        // accumulated but not committed. Growing from that stale
-                        // image and then committing this handle's batch on top of
-                        // it leaves two transactions built from the same parent.
+                        // Grow through the registry: it returns another view
+                        // over this mount's shared core, so the grow syncs
+                        // this handle's batch first (`grow_add_chunk` flushes
+                        // before rewriting the trees) and this handle's later
+                        // commits build on the grown trees. A bare second
+                        // mount here was a second independent writer: it grew
+                        // from the on-disk image, and this handle's next
+                        // commit then published a root tree built from the
+                        // pre-grow parent over it — the grown chunks kept
+                        // their chunk items but lost their block-group and
+                        // dev-extent companions (#3267). Note `fsync` alone
+                        // would not have ordered this either: it may only
+                        // write the tree log and leave the batch uncommitted.
                         file.fsync(false).await.map_err(|_| ())?;
                         {
-                            let gvol = narf_drivers_fs_btrfs::volume::BtrfsVolume::mount(
-                                narf_block::SyncBlock::new(dev.clone()),
-                                narf_lib::id::DomainId::DRIVER_0,
+                            let gvol = narf_drivers_fs_btrfs::registry::mount(
+                                &dev,
+                                alloc::vec![narf_block::SyncBlock::new(dev.clone())],
+                                None,
+                                false,
                             )
                             .await
                             .map_err(|_| ())?;
