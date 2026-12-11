@@ -464,6 +464,10 @@ impl PreparedPidClone {
     pub fn install(&self, child_task: u64) {
         if let Some(active) = &self.active {
             set_ns(child_task, active.clone());
+            if self.child_inner == crate::handlers::INIT_PID {
+                // The `is_child_reaper` case of `copy_process`.
+                crate::handlers::set_signal_unkillable(child_task, true);
+            }
         }
     }
 

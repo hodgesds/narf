@@ -1609,6 +1609,12 @@ may go to any process of the caller's session. Without it the call fails with
 `kill(-1)` passes over the processes that the caller may not signal. A parent
 that exits needs the permission for the `PR_SET_PDEATHSIG` of its children, whose
 `siginfo` names it. Signals from the kernel itself are not checked.
+The init process, pid 1 of the system or of a pid namespace, gets no signal that
+it has no handler for (`SIGNAL_UNKILLABLE`); the sender sees success. SIGKILL and
+SIGSTOP reach the init of a namespace only from the kernel or from a process that
+the namespace does not have, and the init of the system never. Debugging init
+makes an exception for all but SIGKILL, as far as the tracer. A fault that init does
+not handle still ends it, and `CLONE_PARENT` in init is `EINVAL`.
 A queued signal is charged to the real user of the task it is sent to
 (`sigqueue_alloc`), and so is each POSIX timer for as long as it exists.
 `RLIMIT_SIGPENDING` of the target limits the charges of the whole user, whose

@@ -62,6 +62,9 @@ pub(crate) struct GroupExec {
     /// The leader left process-wide table rows behind when it exited before
     /// the group (`crate::handlers::release_process_tables`).
     pub(crate) rows_kept: AtomicBool,
+    /// `SIGNAL_UNKILLABLE`: the init process of the system or of a pid
+    /// namespace. It gets no signal that it has no handler for.
+    pub(crate) unkillable: AtomicBool,
 }
 
 impl Default for GroupExec {
@@ -75,6 +78,7 @@ impl Default for GroupExec {
             leader_waker: IrqSafeSpinLock::new(None),
             settings: crate::proc_task::ProcessSettings::default(),
             rows_kept: AtomicBool::new(false),
+            unkillable: AtomicBool::new(false),
         }
     }
 }

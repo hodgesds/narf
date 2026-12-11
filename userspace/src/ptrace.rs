@@ -399,7 +399,8 @@ pub(crate) fn release_process(pid: u64) {
     for (tracee, kill) in detached {
         let tid = pid_to_tid(tracee);
         if kill {
-            raise_signal_pending(tid, 9);
+            let info = crate::handlers::GroupSigInfo::Kernel;
+            let _ = crate::handlers::raise_thread_signal(tid, 9, info);
         }
         crate::user_task::with_user_task_ctx(tid, |uc| {
             uc.sleep_deadline_ns.store(0, Ordering::Release);

@@ -8717,12 +8717,12 @@ pub(crate) fn has_interrupting_signal(task_id: u64) -> bool {
         let signum = sig_from_bit(deliverable);
         deliverable &= !sig_bit(signum);
         let ignored = match sigaction_lookup_full(task_id, signum as usize) {
+            Some(action) if action.handler > 1 => false,
             Some(action) if action.handler == 1 => true, // SIG_IGN
-            Some(action) if action.handler == 0 => {
+            _ => {
                 default_signal_action(signum) == DefaultAction::Ignore
+                    || default_action_is_not_for(task_id, signum)
             }
-            Some(_) => false,
-            None => default_signal_action(signum) == DefaultAction::Ignore,
         };
         if !ignored {
             return true;
@@ -11702,35 +11702,69 @@ fn strip_chroot_prefix(task: u64, path: &str) -> alloc::string::String {
     alloc::string::String::from(path)
 }
 
+/// The pid of the init process, of the system and of every pid namespace.
+pub(crate) const INIT_PID: u64 = 1;
+
+/// `sig_kernel_only`: no program can block, catch or ignore these.
+const fn kernel_only_signal(signum: u32) -> bool {
+    matches!(signum, 9 | 19)
+}
+
+/// `is_global_init`. A namespace's init has another pid outside.
+fn is_global_init(task: u64) -> bool {
+    task_to_pid_raw(task) == Some(INIT_PID)
+}
+
+/// Whether `task` is of a process with `SIGNAL_UNKILLABLE`.
+pub(crate) fn signal_unkillable(task: u64) -> bool {
+    crate::task::with_task_ref(task, |t| t.group_exec.unkillable.load(Ordering::Acquire))
+        .unwrap_or(false)
+}
+
+pub(crate) fn set_signal_unkillable(task: u64, unkillable: bool) {
+    crate::task::with_task_ref(task, |t| {
+        t.group_exec.unkillable.store(unkillable, Ordering::Release)
+    });
+}
+
+/// Init has no handler for `signum`, so it does not want it, and the default
+/// action is not for it. SIGKILL and SIGSTOP do not count: if one of them got
+/// as far as being pending, it is from the kernel or an ancestor namespace.
+fn default_action_is_not_for(task: u64, signum: u32) -> bool {
+    !kernel_only_signal(signum) && signal_unkillable(task)
+}
+
 /// Linux `sig_ignored()`: an unblocked signal with SIG_IGN or an implicit
-/// ignore/continue default is discarded at generation time. Blocked signals
-/// remain pending because the disposition can change before unblocking, and a
-/// tracer gets to observe otherwise-ignored signals.
-pub(crate) fn signal_ignored_at_generation(task: u64, signum: u32) -> bool {
-    // These forced-default signals cannot be blocked, caught, or ignored.
-    // Linux's masks and rt_sigaction path enforce those invariants at write
-    // time, so prepare_signal does not need any disposition lookup here.
-    if matches!(signum, 9 | 19) {
-        return false;
+/// ignore/continue default is discarded at generation time, and for init one
+/// that it has no handler for. Blocked signals remain pending because the
+/// disposition can change before unblocking, and a tracer gets to observe
+/// otherwise-ignored signals.
+///
+/// `force` says that SIGKILL and SIGSTOP are for the init of a pid namespace
+/// as well ([`GroupSigInfo::forces`]). The system's takes neither.
+pub(crate) fn signal_ignored_at_generation(task: u64, signum: u32, force: bool) -> bool {
+    if kernel_only_signal(signum) {
+        // A tracer may stop init, but not kill it.
+        return (is_global_init(task) || !force && signal_unkillable(task))
+            && (signum == 9
+                || !crate::ptrace::is_task_traced(task_to_pid_raw(task).unwrap_or(task)));
     }
     if signal_mask_of(task) & sig_bit(signum) != 0 {
         return false;
     }
     let pid = task_to_pid_raw(task).unwrap_or(task);
-    if signum != 9 && crate::ptrace::is_task_traced(pid) {
+    if crate::ptrace::is_task_traced(pid) {
         return false;
     }
     match sigaction_lookup_full(task, signum as usize) {
+        Some(action) if action.handler > 1 => false,
         Some(action) if action.handler == 1 => true,
-        Some(action) if action.handler == 0 => matches!(
-            default_signal_action(signum),
-            DefaultAction::Ignore | DefaultAction::Continue
-        ),
-        Some(_) => false,
-        None => matches!(
-            default_signal_action(signum),
-            DefaultAction::Ignore | DefaultAction::Continue
-        ),
+        _ => {
+            matches!(
+                default_signal_action(signum),
+                DefaultAction::Ignore | DefaultAction::Continue
+            ) || signal_unkillable(task)
+        }
     }
 }
 
@@ -11780,7 +11814,7 @@ pub(crate) fn raise_thread_signal(task: u64, signum: u32, info: GroupSigInfo) ->
     // Job-control stop/continue bookkeeping (SIGCONT resume + stop/cont
     // mutual cancellation) runs before the pending bit is set.
     let resumed_stopped_task = signal_stopcont_interaction(task, signum);
-    if signal_ignored_at_generation(task, signum) {
+    if signal_ignored_at_generation(task, signum, info.forces(task)) {
         // prepare_signal(SIGCONT) resumes stopped threads even when the signal
         // itself is then discarded. The ordinary notify path would have fired
         // this wake after setting the pending bit; preserve just the wake.
@@ -11793,6 +11827,24 @@ pub(crate) fn raise_thread_signal(task: u64, signum: u32, info: GroupSigInfo) ->
         }
         return Some(0);
     }
+    post_thread_signal(task, signum, info, resumed_stopped_task)
+}
+
+/// End the thread `task` because its process exits or execs, or got a SIGKILL:
+/// `sigaddset(&t->pending.signal, SIGKILL)`. Whether the process would ignore a
+/// SIGKILL is not asked, for init may exit and exec like any other.
+pub(crate) fn zap_thread(task: u64) {
+    let resumed = signal_stopcont_interaction(task, 9);
+    let _ = post_thread_signal(task, 9, GroupSigInfo::Sender(SI_USER), resumed);
+}
+
+/// The part of [`raise_thread_signal`] for a signal that is not ignored.
+fn post_thread_signal(
+    task: u64,
+    signum: u32,
+    info: GroupSigInfo,
+    resumed_stopped_task: bool,
+) -> Option<usize> {
     let depth = match send_signal(task, task, signum, info) {
         Sent::Pending => return Some(0),
         Sent::Full => return None,
@@ -11832,6 +11884,23 @@ pub(crate) enum GroupSigInfo {
     Queued(QueuedSiginfo),
 }
 
+impl GroupSigInfo {
+    /// The `force` of `send_signal_locked`: the init process of a pid namespace
+    /// gets a SIGKILL or SIGSTOP only from the kernel, or from a process that
+    /// its namespace does not have, which is one of an ancestor's.
+    fn forces(&self, target: u64) -> bool {
+        match self {
+            GroupSigInfo::Kernel => true,
+            GroupSigInfo::Queued(info) if info.code == SI_KERNEL => true,
+            GroupSigInfo::Sender(_) | GroupSigInfo::Queued(_) => {
+                let sender = current_task_id();
+                let pid = task_to_pid_raw(sender).unwrap_or(sender);
+                report_pid_to(target, pid) == 0
+            }
+        }
+    }
+}
+
 /// Send `signum` to the THREAD GROUP of `target` — Linux
 /// `send_signal_locked(sig, info, p, PIDTYPE_TGID)`:
 ///
@@ -11851,6 +11920,9 @@ pub(crate) fn raise_group_signal(target: u64, signum: u32, info: GroupSigInfo) -
         return Some(0);
     }
     if signum == 9 {
+        if signal_ignored_at_generation(target, 9, info.forces(target)) {
+            return Some(0);
+        }
         let pid = task_to_pid_raw(target).unwrap_or(target);
         let mut saw_target = false;
         for_each_group_member(pid, |t| {
@@ -11860,7 +11932,7 @@ pub(crate) fn raise_group_signal(target: u64, signum: u32, info: GroupSigInfo) -
                     task.state.load(Ordering::Acquire) == crate::task::TASK_RUNNING
                 })
             {
-                raise_signal_pending(t, 9);
+                zap_thread(t);
             }
             true
         });
@@ -11868,12 +11940,12 @@ pub(crate) fn raise_group_signal(target: u64, signum: u32, info: GroupSigInfo) -
         // the explicit target. Preserve the old guarantee without allocating a
         // temporary Vec on this OOM-critical SIGKILL path.
         if !saw_target {
-            raise_signal_pending(target, 9);
+            zap_thread(target);
         }
         return Some(0);
     }
     let resumed = signal_stopcont_interaction(target, signum);
-    if signal_ignored_at_generation(target, signum) {
+    if signal_ignored_at_generation(target, signum, info.forces(target)) {
         let _ = resumed; // the continue already woke every stopped thread
         return Some(0);
     }
@@ -15465,6 +15537,11 @@ fn default_signal_delivery_restricted_active(
 
     let action = match sigaction_lookup_full(task, signum as usize) {
         Some(a) => a,
+        None if default_action_is_not_for(task, signum) => {
+            // It was blocked when it was sent, or a tracer let it through.
+            purge_sigqueue(src, signum);
+            return true;
+        }
         None => {
             // No user handler installed → POSIX default action.
             // The instance was already dequeued with its payload above.
@@ -15954,8 +16031,9 @@ fn sync_fault_task() -> u64 {
 /// forced signal is delivered to, or `None` for the default action. A
 /// blocked or ignored signal — or any, with `handler_exit` (Linux
 /// `HANDLER_EXIT`) — has its disposition reset to SIG_DFL and is
-/// unblocked, so the task cannot mask or ignore its way past it.
-fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Option<SigAction> {
+/// unblocked, so the task cannot mask or ignore its way past it. If nothing
+/// handles the signal, init has no protection left, unless it is debugged.
+pub(crate) fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Option<SigAction> {
     let bit = sig_bit(signum);
     let action = sigaction_lookup_full(task, signum as usize);
     let blocked = signal_mask_of(task) & bit != 0;
@@ -15969,6 +16047,10 @@ fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Option<SigAct
     }
     if blocked {
         let _ = set_signal_mask_for_task(task, signal_mask_of(task) & !bit);
+    }
+    let pid = task_to_pid_raw(task).unwrap_or(task);
+    if handler_exit || !crate::ptrace::is_task_traced(pid) {
+        set_signal_unkillable(task, false);
     }
     None
 }

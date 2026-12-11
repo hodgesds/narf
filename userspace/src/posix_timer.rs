@@ -191,7 +191,7 @@ impl Destination {
     /// Whether the signal would be dropped as ignored right now
     /// (`prepare_signal`). Reads the signal tables, so no lock may be held.
     fn ignored(&self) -> bool {
-        crate::handlers::signal_ignored_at_generation(self.thread(), self.signum)
+        crate::handlers::signal_ignored_at_generation(self.thread(), self.signum, false)
     }
 
     /// The signal was queued, in a set that was empty before or not: wake

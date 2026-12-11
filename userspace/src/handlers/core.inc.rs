@@ -12174,7 +12174,7 @@ pub(crate) fn zap_thread_group(tid: u64, pid: u64) {
             .store(true, core::sync::atomic::Ordering::Release);
     }
     for s in live_siblings(tid, pid) {
-        raise_signal_pending(s, 9); // SIGKILL
+        zap_thread(s);
         signal_wake_up(s, true);
     }
 }
@@ -12198,7 +12198,7 @@ fn live_siblings(tid: u64, pid: u64) -> alloc::vec::Vec<u64> {
 pub(crate) fn zap_other_threads(tid: u64, pid: u64) {
     for s in live_siblings(tid, pid) {
         if signal_pending_private(s) & sig_bit(9) == 0 {
-            raise_signal_pending(s, 9);
+            zap_thread(s);
             signal_wake_up(s, true);
         }
     }
@@ -13026,6 +13026,9 @@ fn clone_parent_link(parent_task: u64, flags: u64, requested_signal: u8) -> Resu
     // Linux copy_process reuses current->real_parent and inherits the
     // caller's group-leader exit_signal. A namespace init has no reusable
     // parent and Linux rejects CLONE_PARENT with EINVAL.
+    if signal_unkillable(parent_task) {
+        return Err(EINVAL as u64);
+    }
     let parent_pid = task_to_pid_raw(parent_task).unwrap_or(parent_task);
     child_link_get(parent_pid).ok_or(EINVAL as u64)
 }
@@ -15311,8 +15314,9 @@ fn cgroup_exit_observer(pid: u64, _tid: u64) {
 #[cfg(feature = "cgroup")]
 fn cgroup_kill_hook(pid: u64) {
     if let Some(task) = pid_to_task_raw(pid) {
-        // cgroup v2 `cgroup.kill` kills whole processes.
-        let _ = raise_group_signal(task, 9, GroupSigInfo::Kernel);
+        // cgroup v2 `cgroup.kill` kills whole processes. It is the writer who
+        // does (`send_sig(SIGKILL, task, 0)`), not the kernel.
+        let _ = raise_group_signal(task, 9, GroupSigInfo::Sender(SI_USER));
     }
 }
 

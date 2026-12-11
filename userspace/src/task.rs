@@ -274,6 +274,9 @@ impl Task {
                 )
             })
             .unwrap_or_default();
+        if pid == crate::handlers::INIT_PID {
+            group_exec.unkillable.store(true, Ordering::Release);
+        }
         process_cputime.join(&cputime);
         let (cred, effective_ids) = crate::cred::CredSlot::new(tid);
         #[cfg(feature = "native-ring")]
