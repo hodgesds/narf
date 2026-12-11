@@ -3059,13 +3059,16 @@ fn qemu_virt_dtb_path_with_cmdline(cmdline: &str, initrd: Option<&Path>) -> Path
 /// `NARF_QEMU_IOMMU=intel|amd`: boot the x86_64 guest behind an emulated
 /// VT-d or AMD-Vi with interrupt remapping and x2APIC destinations, which
 /// the kernel turns on (and devices interrupt through). Both need the
-/// split irqchip (IOAPIC in QEMU, LAPIC in KVM). Unset or empty: no IOMMU.
-/// Any other value is rejected loudly rather than silently ignored.
+/// split irqchip (IOAPIC in QEMU, LAPIC in KVM). AMD-Vi also needs
+/// `dma-remap=on`: without it QEMU 10.2 does not translate emulated devices'
+/// DMA through the page tables, so a DMA fault can never be provoked. Unset
+/// or empty: no IOMMU. Any other value is rejected loudly rather than
+/// silently ignored.
 fn x86_qemu_iommu() -> Option<&'static str> {
     match std::env::var("NARF_QEMU_IOMMU").ok()?.trim() {
         "" => None,
         "intel" => Some("intel-iommu,intremap=on,eim=on"),
-        "amd" => Some("amd-iommu,intremap=on,xtsup=on"),
+        "amd" => Some("amd-iommu,intremap=on,xtsup=on,dma-remap=on"),
         other => panic!("NARF_QEMU_IOMMU={other}: expected `intel` or `amd`"),
     }
 }
