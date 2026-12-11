@@ -1,45 +1,76 @@
 # spdm — SPDM Device Attestation Protocol
 
-`spdm` implements SPDM — the DMTF Security Protocol and Data Model
-(DSP0274) — at version 1.2, giving NARF a way to authenticate peripheral
-devices and collect their firmware measurements. Like `tpm`, this is a
-*protocol* crate rather than a hardware driver: it drives the SPDM
-message exchange over a transport the bus drivers supply, and does not
-own the transport itself. Physical delivery — PCIe DOE, MCTP, and the
-like — is the responsibility of the bus layer; this crate assumes the
-transport provides reliable delivery of SPDM messages. The implementation
-is clean-room from public DMTF references, with no GPL Linux source
-consulted.
+`spdm` is the SPDM (DMTF DSP0274) requester for NARF: the
+protocol crate that will authenticate peripheral devices and
+collect their firmware measurements over a transport the bus
+drivers supply (PCIe DOE, MCTP — not yet implemented). The
+implementation is clean-room from public DMTF references, with
+no GPL Linux source consulted.
 
-The heart of the crate is a session driver that walks the SPDM
-attestation handshake against an attestation device: GET_VERSION to
-negotiate the protocol version (SPDM sends GET_VERSION pinned to 1.0 per
-the spec, then settles on 1.2), GET_CAPABILITIES to discover which
-features — measurements, certificates — the device supports,
-NEGOTIATE_ALGORITHMS to agree on cryptographic algorithms such as
-ECDSA-P384 and SHA-384, GET_CERTIFICATE to retrieve the device
-certificate chain, CHALLENGE to prove freshness with a nonce, and
-GET_MEASUREMENTS to collect the device's measurement blocks. A device
-abstraction expresses the raw send/receive primitive each backend
-provides, and a registry tracks the attestation-capable devices present
-on the system.
+## What exists today (programme phase P1, #1864)
 
-Internally the crate splits into a message module (the 4-byte SPDM header
-and the request/response/error code enums, encoded with little-endian
-payload fields) and a handshake module (the per-message builders and
-response parsers). The purpose of attestation is to fold peripheral
-firmware state into the platform's trust chain: measurements gathered
-over SPDM are meant to be extended into the system TPM — typically PCR 17
-or 18 — so the boot chain accounts for device firmware as well as host
-firmware. Access is gated through NARF's capability model via a dedicated
-SPDM capability kind.
+The session foundation, and nothing beyond it:
 
-The crate is `no_std` with `alloc`. It depends on `narf-capabilities`
-for the SPDM cap kind, `narf-tpm` for measurement extension and for its
-shared error type, and `narf-scheduler` for async execution. The
-`kernel-test` feature compiles the in-kernel smoke tests, which exercise
-the full session flow against a mock device and round-trip every
-handshake and message codec.
+- **GET_VERSION** with real negotiation: the VERSION entry list
+  is parsed (Table 10 nibble packing — SPDM 1.2 is `0x1200`),
+  the highest common version wins, and responders offering
+  only < 1.2 are refused by name.
+- **GET_CAPABILITIES** in the 20-byte 1.2+ form, advertising
+  honest requester flags (CERT_CAP | CHAL_CAP; the requester
+  table has no MEAS_CAP) and requiring responder CERT_CAP +
+  CHAL_CAP + MEAS_CAP=10b (signed measurements).
+- **NEGOTIATE_ALGORITHMS** offering only what in-tree crypto
+  can verify today — ECDSA P-256, RSA-PSS 2048/3072/4096,
+  Ed25519, SHA-256 — with the ALGORITHMS selection parsed and
+  anything unoffered rejected. P-384/SHA-384, a common device
+  profile, is phase P5.
+- **Transcript recording** of every request/response byte
+  string in wire order (bounded), for the later M1/L1 hashes.
+- **GET_DIGESTS** and **GET_CERTIFICATE** portion assembly:
+  the chain blob is split into DER certificates and both hash
+  bindings are checked (`SHA-256(blob)` vs the DIGESTS digest,
+  `SHA-256(first DER)` vs the blob RootHash). The result is
+  `UnverifiedCertChain` — the name is the point. No signature
+  has been checked.
+
+## What does not exist yet
+
+- P2: certificate-chain signature verification (X.509 verifier
+  relocated into `narf-crypto`), root-hash pinning, and
+  trust-anchor provisioning (operator-provisioned, empty
+  default = fail closed; no baked vendor roots initially).
+- P3: CHALLENGE / CHALLENGE_AUTH transcript signature
+  verification with a fresh kernel-RNG nonce.
+- P4: signed GET_MEASUREMENTS and verified-only PCR
+  extension. `VerifiedMeasurements` — the only type PCR
+  extension accepts — has no constructor until then, so no
+  SPDM byte can reach a PCR. `measure_device` in `frame`
+  reports devices as unattested and surfaces failures as
+  errors; it extends nothing.
+- P5: P-384/SHA-384 profile.
+- P6: DOE/MCTP transport and device registration. The
+  attestation-device registry is empty on every boot today,
+  and the whole programme is silicon-untested until hardware
+  exists on the bench.
+
+## Open question: PCR index
+
+Older text here claimed measurements extend into PCR 17 or 18.
+No in-tree caller passes a PCR for SPDM today, and
+`measure_device` takes the index as a parameter it currently
+does not use. Which PCR SPDM measurements belong in is a
+maintainer decision for P4, not something this crate picks
+silently.
+
+The crate is `no_std` with `alloc`. It depends on
+`narf-capabilities` for the SPDM cap kind, `narf-crypto` for
+SHA-256, `narf-tpm` for the shared error type, and
+`narf-scheduler` for async execution. The `kernel-test`
+feature compiles the in-kernel smokes, which drive the session
+against a spec-derived fake responder (including negative
+cases: sub-1.2 responder, missing capabilities, unoffered
+algorithm selection, digest/root-hash mismatch, truncated
+certificate portion, ERROR mid-flow).
 
 - Spec: [`specification/spec.md`](./specification/spec.md)
-- Stage: Initial implementation (v0.1)
+- Stage: P1 session foundation (attestation not yet proven)
