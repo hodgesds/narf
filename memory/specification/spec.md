@@ -1093,9 +1093,10 @@ impl AddressSpace {
     /// entries, the TLBs are flushed, the mappings' references dropped, and
     /// the pages written and freed. Returns the frames freed. A KSM page goes
     /// from every mapping and then from the stable tree. Pinned and
-    /// copy-in-progress pages stay, and so does the zero page. A page whose
-    /// write fails stays in the swap cache, with its
-    /// swap entries.
+    /// copy-in-progress pages stay, and so do the zero page and a file's page
+    /// that a private file mapping maps; that mapping's copies go like any
+    /// anonymous page. A page whose write fails stays in the swap cache, with
+    /// its swap entries.
     pub unsafe fn swap_out_private_batch(
         &self,
         base: VirtAddr,
@@ -2954,7 +2955,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   way, each address space under its own lock with its own flush. Last, with no
   lock held, every page that only the swap cache still has is written and
   freed (`pageout`, `__remove_mapping`). A store that raced the unmap through a
-  stale translation is therefore in the written copy.
+  stale translation is therefore in the written copy. A fault that found no
+  swap entry and then finds the page gone to swap when it claims the page
+  takes it from swap, never fills it (`do_swap_page`). A truncate takes the
+  swapped copies of a private file mapping in its window with the mapped ones,
+  giving up their slots, and keeps the mapping (`zap_pte_range` with
+  `even_cows`).
 - **The swap cache is where every leaf of a page meets.** A fault on a swap
   entry whose page is in the cache maps that frame without a read; one whose
   page is being read waits for the read (`folio_lock_or_retry`); one whose

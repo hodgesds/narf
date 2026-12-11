@@ -1544,7 +1544,7 @@ fn zap_owner_rows_locked(owners: &mut [MappingOwner], base: u64, len: u64) {
 /// The memory zap reports which of its two shapes ran, because the owner
 /// mirror differs: [`ZapOutcome::Retained`] keeps every row and drops only
 /// the window's writeback entries ([`zap_owner_rows_locked`]);
-/// [`ZapOutcome::RangeRemoved`] (the swap/huge fallback to the full punch)
+/// [`ZapOutcome::RangeRemoved`] (the huge-leaf fallback to the full punch)
 /// retires rows exactly like [`publish_current_punch`]. The removal shape
 /// needs its split suffixes prepared before memory becomes destructive —
 /// the retention shape needs no allocation at all — so, like the punch,
@@ -5011,7 +5011,7 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
 /// page-aligned suffix of every VMA whose file offsets are wholly beyond
 /// the new EOF — frames retired, VMAs kept, so a later grow lets the same
 /// mapping fault the range back in (#691). Windows the memory zap cannot
-/// retain (swap-backed, huge) fall back to full removal inside the zap
+/// retain (a huge leaf) fall back to full removal inside the zap
 /// itself and are mirrored as punches in the owner rows. This runs before
 /// the filesystem removes cache folios, balancing their external mapping
 /// holds while the frames are still owned.
