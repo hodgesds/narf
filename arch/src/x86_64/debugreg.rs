@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! User hardware breakpoints and block stepping: DR0..DR3, DR6, DR7 and
+//! `IA32_DEBUGCTL.BTF`.
+//!
+//! A task's ptrace breakpoints are its own: Linux installs them when it runs
+//! (`arch_install_hw_breakpoint`, from the perf context switch) and takes them
+//! out when it stops, and switches `DEBUGCTL.BTF` with `TIF_BLOCKSTEP`
+//! (`__switch_to_xtra`). [`TaskDebug::switch_in`] and [`switch_out`] are that
+//! for the scheduler. A #DB reads DR6 and resets it
+//! (`debug_read_reset_dr6`). While a CPU has breakpoints armed, an NMI runs
+//! with DR7 clear ([`NmiGuard`], `local_db_save`/`local_db_restore`): a data
+//! breakpoint the NMI hit would raise a #DB whose IRET unmasks NMIs on the
+//! NMI stack.
+//!
+//! Breakpoints only cover user addresses (ptrace's are `exclude_kernel`), so
+//! the kernel takes a #DB only when it touches a watched user address itself
+//! ([`kernel_trap`]), which Linux records in the task's virtual DR6 and
+//! otherwise ignores. Every DR and MSR access is bracketed by
+//! `compiler_fence(SeqCst)`.
+
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+
+use narf_lib::percpu::MAX_CPUS;
+
+/// DR6's bits that read as 1 when nothing is reported (`DR6_RESERVED`): its
+/// value at reset, and the XOR that turns DR6 into "a set bit is a reason".
+pub const DR6_RESERVED: u64 = 0xFFFF_0FF0;
+/// `DR_TRAP0..DR_TRAP3`: breakpoint n's condition was met.
+pub const DR_TRAP_BITS: u64 = 0xF;
+/// `DR_STEP`: a single step (TF) trapped.
+pub const DR_STEP: u64 = 0x4000;
+/// DR7 bit 10, which reads as 1.
+const DR7_FIXED_1: u64 = 0x400;
+const MSR_IA32_DEBUGCTL: u32 = 0x1D9;
+/// `DEBUGCTLMSR_BTF`: TF traps on branches, not on every instruction.
+const DEBUGCTL_BTF: u64 = 1 << 1;
+
+/// The DR7 armed on each CPU for the user task it runs; 0 when none is.
+static ARMED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Whether each CPU has `DEBUGCTL.BTF` set for the user task it runs.
+static BLOCKSTEP: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// A task's user debug state: the breakpoints its ptrace breakpoints arm
+/// (`thread.ptrace_bps` as `arch_install_hw_breakpoint` loads them), its
+/// virtual DR6 and `TIF_BLOCKSTEP`. Its owner changes it from the task's own
+/// context and calls [`TaskDebug::switch_in`] to make it live.
+#[derive(Debug, Default)]
+pub struct TaskDebug {
+    addr: [AtomicU64; 4],
+    dr7: AtomicU64,
+    virtual_dr6: AtomicU64,
+    blockstep: AtomicBool,
+}
+
+impl TaskDebug {
+    pub const fn new() -> Self {
+        Self {
+            addr: [const { AtomicU64::new(0) }; 4],
+            dr7: AtomicU64::new(0),
+            virtual_dr6: AtomicU64::new(0),
+            blockstep: AtomicBool::new(false),
+        }
+    }
+
+    /// Make DR0..DR3 `addr` and DR7 `dr7` the task's; DR7 0 arms none.
+    pub fn set_breakpoints(&self, addr: [u64; 4], dr7: u64) {
+        for (cell, a) in self.addr.iter().zip(addr) {
+            cell.store(a, Ordering::Relaxed);
+        }
+        self.dr7.store(dr7 & !DR7_FIXED_1, Ordering::Relaxed);
+    }
+
+    /// The DR7 the task's breakpoints arm.
+    pub fn dr7(&self) -> u64 {
+        self.dr7.load(Ordering::Relaxed)
+    }
+
+    /// `thread.virtual_dr6`, positive polarity.
+    pub fn virtual_dr6(&self) -> u64 {
+        self.virtual_dr6.load(Ordering::Relaxed)
+    }
+
+    pub fn set_virtual_dr6(&self, dr6: u64) {
+        self.virtual_dr6.store(dr6, Ordering::Relaxed);
+    }
+
+    /// `ptrace_triggered`: breakpoints the kernel hit for the task.
+    pub fn note_triggered(&self, bits: u64) {
+        self.virtual_dr6
+            .fetch_or(bits & DR_TRAP_BITS, Ordering::Relaxed);
+    }
+
+    /// `TIF_BLOCKSTEP`.
+    pub fn blockstep(&self) -> bool {
+        self.blockstep.load(Ordering::Relaxed)
+    }
+
+    pub fn set_blockstep(&self, on: bool) {
+        self.blockstep.store(on, Ordering::Relaxed);
+    }
+
+    /// Make the task's breakpoints and block stepping the ones of CPU `cpu`,
+    /// which is about to run it, or runs it. One check of four words when
+    /// neither has any.
+    ///
+    /// # Safety
+    /// CPL0, on CPU `cpu`, which the caller does not leave meanwhile.
+    pub unsafe fn switch_in(&self, cpu: usize) {
+        let dr7 = self.dr7();
+        let block = self.blockstep();
+        if dr7 == 0
+            && !block
+            && ARMED[cpu].load(Ordering::Relaxed) == 0
+            && !BLOCKSTEP[cpu].load(Ordering::Relaxed)
+        {
+            return;
+        }
+        // SAFETY: the caller's contract; masked, so no interrupt handler
+        // sees the per-CPU words and the registers apart.
+        narf_lib::sync::without_interrupts(|| unsafe { self.load(cpu, dr7, block) });
+    }
+
+    /// # Safety
+    /// As [`TaskDebug::switch_in`], with interrupts masked.
+    unsafe fn load(&self, cpu: usize, dr7: u64, block: bool) {
+        if dr7 != 0 {
+            // DR7 last, and the per-CPU word before it: an NMI between the
+            // two finds DR7 still clear.
+            for (n, cell) in self.addr.iter().enumerate() {
+                // SAFETY: CPL0 (the caller's contract).
+                unsafe { write_dr(n, cell.load(Ordering::Relaxed)) };
+            }
+            ARMED[cpu].store(dr7, Ordering::Relaxed);
+            // SAFETY: as above.
+            unsafe { write_dr(7, dr7) };
+        } else {
+            // SAFETY: as above.
+            unsafe { disarm(cpu) };
+        }
+        if BLOCKSTEP[cpu].load(Ordering::Relaxed) != block {
+            // SAFETY: as above.
+            unsafe { set_btf(cpu, block) };
+        }
+    }
+}
+
+/// Take the breakpoints and block stepping of the user task CPU `cpu` stops
+/// running off it. One check of two words when it has none.
+///
+/// # Safety
+/// CPL0, on CPU `cpu`, which the caller does not leave meanwhile.
+pub unsafe fn switch_out(cpu: usize) {
+    if ARMED[cpu].load(Ordering::Relaxed) == 0 && !BLOCKSTEP[cpu].load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the caller's contract, with interrupts masked.
+    narf_lib::sync::without_interrupts(|| unsafe {
+        disarm(cpu);
+        if BLOCKSTEP[cpu].load(Ordering::Relaxed) {
+            set_btf(cpu, false);
+        }
+    });
+}
+
+/// The DR7 this CPU has armed for its user task.
+pub fn armed() -> u64 {
+    ARMED[narf_lib::percpu::current_cpu()].load(Ordering::Relaxed)
+}
+
+/// The processor cleared `DEBUGCTL.BTF` for a #DB from user mode (SDM:
+/// "The processor clears the BTF flag when it generates a debug
+/// exception"); make sure, and record it.
+///
+/// # Safety
+/// CPL0, with interrupts masked.
+pub unsafe fn user_trap_cleared_btf() {
+    let cpu = narf_lib::percpu::current_cpu();
+    if BLOCKSTEP[cpu].load(Ordering::Relaxed) {
+        // SAFETY: the caller's contract.
+        unsafe { set_btf(cpu, false) };
+    }
+}
+
+/// DR7 0 on CPU `cpu`, if it had breakpoints armed. DR7 before the per-CPU
+/// word: an NMI between the two finds DR7 clear already.
+///
+/// # Safety
+/// CPL0, on CPU `cpu`.
+unsafe fn disarm(cpu: usize) {
+    if ARMED[cpu].load(Ordering::Relaxed) != 0 {
+        // SAFETY: the caller's contract.
+        unsafe { write_dr(7, 0) };
+        ARMED[cpu].store(0, Ordering::Relaxed);
+    }
+}
+
+/// Set or clear `DEBUGCTL.BTF` on CPU `cpu` (`update_debugctlmsr`), keeping
+/// its other bits (LBR, bus-lock detection).
+///
+/// # Safety
+/// CPL0, with interrupts masked, on CPU `cpu`.
+unsafe fn set_btf(cpu: usize, on: bool) {
+    // SAFETY: IA32_DEBUGCTL is architectural on every x86_64 processor; the
+    // caller's contract.
+    unsafe {
+        let ctl = super::msr::rdmsr(MSR_IA32_DEBUGCTL);
+        let new = if on {
+            ctl | DEBUGCTL_BTF
+        } else {
+            ctl & !DEBUGCTL_BTF
+        };
+        if new != ctl {
+            super::msr::wrmsr(MSR_IA32_DEBUGCTL, new);
+        }
+    }
+    BLOCKSTEP[cpu].store(on, Ordering::Relaxed);
+}
+
+/// DR6 as reasons (positive polarity), reset to its value at rest
+/// (`debug_read_reset_dr6`). The SDM asks a #DB handler to leave DR6 so,
+/// since some conditions only ever set its bits.
+///
+/// # Safety
+/// CPL0.
+pub unsafe fn read_reset_dr6() -> u64 {
+    let dr6: u64;
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: MOV from and to DR6 is defined at CPL0 (the caller's contract).
+    unsafe {
+        core::arch::asm!(
+            "mov {v}, dr6",
+            "mov dr6, {r}",
+            v = out(reg) dr6,
+            r = in(reg) DR6_RESERVED,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    compiler_fence(Ordering::SeqCst);
+    dr6 ^ DR6_RESERVED
+}
+
+/// A #DB the kernel took: the `DR_TRAPn` bits of the user breakpoints armed
+/// on this CPU that it reports, or None when it is not theirs, and nothing is
+/// done. A data breakpoint traps after the access, so the kernel carries on
+/// (`exc_debug_kernel` → `hw_breakpoint_handler`).
+///
+/// # Safety
+/// CPL0, from the #DB handler of a kernel-mode trap.
+pub unsafe fn kernel_trap() -> Option<u64> {
+    let dr7 = armed();
+    if dr7 == 0 {
+        return None;
+    }
+    // SAFETY: the caller's contract.
+    let dr6 = unsafe { read_reset_dr6() };
+    let bits = dr6 & enabled(dr7);
+    (bits != 0).then_some(bits)
+}
+
+/// The `DR_TRAPn` bits of the breakpoints `dr7` enables.
+pub const fn enabled(dr7: u64) -> u64 {
+    let mut bits = 0;
+    let mut n = 0;
+    while n < 4 {
+        if (dr7 >> (2 * n)) & 3 != 0 {
+            bits |= 1 << n;
+        }
+        n += 1;
+    }
+    bits
+}
+
+/// DR7 clear for an NMI while this CPU has user breakpoints armed, and put
+/// back when it drops (`local_db_save` / `local_db_restore`). Costs one
+/// per-CPU load when none are.
+#[derive(Debug)]
+pub struct NmiGuard(u64);
+
+impl NmiGuard {
+    #[inline]
+    pub fn enter() -> Self {
+        if armed() == 0 {
+            return Self(0);
+        }
+        let dr7: u64;
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: NMI context runs at CPL0.
+        unsafe {
+            core::arch::asm!("mov {v}, dr7", v = out(reg) dr7,
+                options(nomem, nostack, preserves_flags));
+        }
+        compiler_fence(Ordering::SeqCst);
+        let dr7 = dr7 & !DR7_FIXED_1;
+        if dr7 != 0 {
+            // SAFETY: as above.
+            unsafe { write_dr(7, 0) };
+        }
+        Self(dr7)
+    }
+}
+
+impl Drop for NmiGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: the NMI handler that made the guard, at CPL0.
+            unsafe { write_dr(7, self.0) };
+        }
+    }
+}
+
+/// Write DR0..DR3 or DR7.
+///
+/// # Safety
+/// CPL0. A DR7 that enables a breakpoint on an address the kernel uses
+/// makes the kernel trap there.
+unsafe fn write_dr(n: usize, v: u64) {
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: MOV to a debug register is defined at CPL0 (the caller's
+    // contract); DR4 and DR5 are never named.
+    unsafe {
+        match n {
+            0 => {
+                core::arch::asm!("mov dr0, {v}", v = in(reg) v, options(nomem, nostack, preserves_flags))
+            }
+            1 => {
+                core::arch::asm!("mov dr1, {v}", v = in(reg) v, options(nomem, nostack, preserves_flags))
+            }
+            2 => {
+                core::arch::asm!("mov dr2, {v}", v = in(reg) v, options(nomem, nostack, preserves_flags))
+            }
+            3 => {
+                core::arch::asm!("mov dr3, {v}", v = in(reg) v, options(nomem, nostack, preserves_flags))
+            }
+            _ => {
+                core::arch::asm!("mov dr7, {v}", v = in(reg) v, options(nomem, nostack, preserves_flags))
+            }
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Read DR0..DR3 or DR7, for tests.
+#[doc(hidden)]
+pub fn __test_read_dr(n: usize) -> u64 {
+    let v: u64;
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: MOV from a debug register is defined at CPL0, where kernel
+    // tests run.
+    unsafe {
+        match n {
+            0 => {
+                core::arch::asm!("mov {v}, dr0", v = out(reg) v, options(nomem, nostack, preserves_flags))
+            }
+            1 => {
+                core::arch::asm!("mov {v}, dr1", v = out(reg) v, options(nomem, nostack, preserves_flags))
+            }
+            2 => {
+                core::arch::asm!("mov {v}, dr2", v = out(reg) v, options(nomem, nostack, preserves_flags))
+            }
+            3 => {
+                core::arch::asm!("mov {v}, dr3", v = out(reg) v, options(nomem, nostack, preserves_flags))
+            }
+            _ => {
+                core::arch::asm!("mov {v}, dr7", v = out(reg) v, options(nomem, nostack, preserves_flags))
+            }
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    v
+}

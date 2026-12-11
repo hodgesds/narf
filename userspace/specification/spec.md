@@ -1609,6 +1609,21 @@ may go to any process of the caller's session. Without it the call fails with
 `kill(-1)` passes over the processes that the caller may not signal. A parent
 that exits needs the permission for the `PR_SET_PDEATHSIG` of its children, whose
 `siginfo` names it. Signals from the kernel itself are not checked.
+The init process, pid 1 of the system or of a pid namespace, gets no signal that
+it has no handler for (`SIGNAL_UNKILLABLE`); the sender sees success. SIGKILL and
+SIGSTOP reach the init of a namespace only from the kernel or from a process that
+the namespace does not have, and the init of the system never. Debugging init
+makes an exception for all but SIGKILL, as far as the tracer. A fault that init does
+not handle still ends it, and `CLONE_PARENT` in init is `EINVAL`. The kernel panics
+(`Attempted to kill init!`) when the last thread of the system's init exits.
+The children of a process that exits go to its nearest ancestor in the same pid
+namespace that is a child subreaper, or else to the namespace's init. When that init
+exits, every process of the namespace is killed, and init is not a zombie before they
+are gone. No process can be created there any more (`ENOMEM`). After a `reboot` in
+the namespace, init dies of SIGHUP (restart) or SIGINT (halt and power-off).
+A child whose parent ignores SIGCHLD, or handles it with `SA_NOCLDWAIT`, is reaped as
+it exits, and a wait that has no child left to wait for ends with `ECHILD`. A zombie
+whose tracer exits without waiting for it goes to its parent.
 A queued signal is charged to the real user of the task it is sent to
 (`sigqueue_alloc`), and so is each POSIX timer for as long as it exists.
 `RLIMIT_SIGPENDING` of the target limits the charges of the whole user, whose
@@ -1629,6 +1644,194 @@ they do not suppress the child-state publication or wake a blocked waiter less
 promptly. Taking a default stop preserves the interrupted user register file
 verbatim, including when delivery occurs on an interrupt return rather than at
 a syscall boundary.
+Stops and traps follow Linux's `task->jobctl` (`jobctl.rs`). A stop of the
+process makes it pending in every thread; the last thread to stop makes the
+process stopped and tells the parent. SIGCONT takes back pending stop signals and
+ends the stop whether the process blocks, ignores or handles it, and the next
+thread of the process to look at its signals tells the parent
+(`SIGNAL_CLD_MASK`). A stopped thread takes no signal but SIGKILL, which ends
+any stop or trap. A stop signal other than SIGSTOP does not stop a process of an
+orphaned process group. A thread that exits while its process stops counts as
+stopped, a thread created then stops too, and an exec ends the stop.
+Tracing is per thread: `ptrace(2)` takes any thread id, a thread's tracer waits
+for it by that id (`__WALL` for a thread that is not the leader), and the other
+threads of its process are not traced. `PTRACE_SEIZE` attaches without stopping
+the thread; `addr` must be 0 and `data` hold only option bits, or it fails with
+`EIO`, and `PTRACE_O_SUSPEND_SECCOMP` needs `CAP_SYS_ADMIN` (`EPERM`).
+`PTRACE_SETOPTIONS`, on x86_64 also by its old number `PTRACE_OLDSETOPTIONS`,
+is `EINVAL` with an unknown bit. `PTRACE_ATTACH` sends
+SIGSTOP. A traced thread does not stop with its process: it traps. A thread of
+`PTRACE_SEIZE` reports that trap as `PTRACE_EVENT_STOP` with the stop signal, or
+with SIGTRAP when the process is not stopped (any more); one of `PTRACE_ATTACH`
+reports the stop signal alone, without siginfo (`PTRACE_GETSIGINFO` is
+`EINVAL`). The tracer's `wait4` reports a trap as `(code << 8) | 0x7f`; `waitid`
+reports `CLD_TRAPPED` with the whole code in `si_status`. When the tracer is a
+thread of the parent's process, the parent gets one SIGCHLD, but its wait still
+finds the process stopped, unless it traces the leader as well.
+`PTRACE_INTERRUPT` (only for `PTRACE_SEIZE`, else `EIO`) makes the thread trap
+wherever it is: on its way back to user mode, or out of a system call it sleeps
+in, which is then restarted as after a signal. A thread already in a trap stays
+there and traps once more after it. `PTRACE_LISTEN` in a `PTRACE_EVENT_STOP`
+keeps the thread stopped but not in a trap the tracer can use, until the group
+stop changes, which traps it again. A child that a thread of `PTRACE_SEIZE`
+creates while its tracer asked for the event (`PTRACE_O_TRACEFORK`, `VFORK`,
+`CLONE`) is seized too and traps with `PTRACE_EVENT_STOP` before it runs; with
+`PTRACE_ATTACH` it gets SIGSTOP instead. A signal that the tracer resumes a
+thread with which is blocked by then, or while SIGKILL is pending, goes back to
+the pending set it came from, with its siginfo. When the tracer exits, or
+detaches, the thread leaves its trap, takes part in a stop of its process, and is
+killed if the tracer had set `PTRACE_O_EXITKILL`. The continue of a stopped
+process is the process's: its parent, or the tracer of any of its threads under
+that thread's id, takes it once with `WCONTINUED`; SIGCHLD tells only the parent
+and the leader's tracer, as on Linux. `PTRACE_DETACH` resumes it
+with the signal in `data`, which must be 0 to 64 (`EIO`).
+`PTRACE_GETSIGMASK` and `PTRACE_SETSIGMASK` take the size of a sigset, 8, in
+`addr` (`EINVAL`). A thread in sigsuspend, ppoll and the like shows the mask that
+it goes back to, and a new mask, without SIGKILL and SIGSTOP, replaces that one.
+`PTRACE_SETSIGINFO` replaces the siginfo of a trap that has one (`EINVAL`). The
+kernel keeps 48 bytes of it, and a code it does not know may not use more
+(`E2BIG`). Those 48 bytes are what the handler, a sigwait or the next trap
+gets, whatever the layout, and a signal that goes back to the pending set keeps
+them all (a fault's `si_addr_lsb`, bounds and `si_pkey`, `si_errno`). `PTRACE_PEEKSIGINFO` copies the siginfo of queued signals, the
+thread's or with `PTRACE_PEEKSIGINFO_SHARED` the process's, in the order they
+were queued, without taking them. `PTRACE_GET_SYSCALL_INFO` describes the system
+call of a syscall-entry, syscall-exit or seccomp stop, copies what fits in `addr`
+bytes, and returns the size of the whole description; like Linux it knows a
+syscall stop only by `PTRACE_O_TRACESYSGOOD`'s code.
+Syscall stops come on every way into the kernel: the x86_64 `syscall`
+instruction, `int 0x80` of an i386 program (`AUDIT_ARCH_I386`, with the
+arguments in ebx, ecx, edx, esi, edi and ebp), and the arm64 `svc`. Each call
+has one entry and one exit stop: a call that sleeps and runs again inside the
+kernel shows neither twice, while one that a signal interrupts shows at its
+exit stop the restart errno (`-ERESTARTSYS` and the like) with the instruction
+pointer past the call, and its restart is a new call. `PTRACE_SYSEMU` (and
+`PTRACE_SYSEMU_SINGLESTEP`) stops each call at its entry and does not make it,
+with no exit stop; `PTRACE_SET_SYSCALL_INFO` changes the call and its arguments
+at an entry or seccomp stop, or the return value at an exit stop, for a
+`struct ptrace_syscall_info` of the stop's op with `flags` and `reserved` 0
+(`EINVAL`) and a number that is an int (`ERANGE`). A step over a system call
+traps at its exit, as the hardware's trap is lost in the kernel: SIGTRAP
+`TRAP_BRKPT` at the next instruction on x86_64 (not under `PTRACE_SYSEMU`), a
+kernel SIGTRAP (`SI_USER`) on arm64. `PTRACE_SECCOMP_GET_FILTER` returns a
+filter's program as it was given (filters counted from the oldest, `ENOENT`
+past the newest, `EINVAL` without filter mode) and `PTRACE_SECCOMP_GET_METADATA`
+its `filter_off` and `SECCOMP_FILTER_FLAG_LOG`, in at least 8 bytes; both need
+`CAP_SYS_ADMIN` and a tracer with no seccomp of its own (`EACCES`).
+`PTRACE_GET_RSEQ_CONFIGURATION` is `EIO`, as on a kernel without rseq, which
+NARF's `rseq(2)` (`ENOSYS`) is.
+
+Syscall user dispatch (`prctl(PR_SET_SYSCALL_USER_DISPATCH)`, x86_64 only, as
+Linux has it only with the generic entry that arm64 does not use: `EINVAL`
+there) is per thread and ends at exec and in a new thread. With it on, a call
+made from outside the allowed range while the selector byte is BLOCK (or with
+no selector) is rolled back and becomes SIGSYS `SYS_USER_DISPATCH` (address,
+number, arch), before ptrace and seccomp see it and with no exit stop; an
+unreadable selector kills with SIGSEGV, a value other than ALLOW or BLOCK with
+SIGSYS. `PTRACE_{GET,SET}_SYSCALL_USER_DISPATCH_CONFIG` read and set it through
+`struct ptrace_sud_config` of exactly 32 bytes (`EINVAL`).
+
+PTRACE_GETREGSET and PTRACE_SETREGSET use the regsets of the view of the mode
+the thread trapped in (`task_user_regset_view`): a regset not in the view, or a
+length that is not a whole number of its elements, is `EINVAL`; a longer one is
+cut to the regset, and the length used goes back to `iov_len`. The x86_64 view
+has `NT_PRSTATUS`, `NT_PRFPREG` (the 512-byte legacy region),
+`NT_X86_XSTATE` (the standard-format XSAVE image of the enabled components,
+XCR0 at byte 464, components not in use at their init state; a write must be
+the whole image, `EFAULT`, with a standard header naming only enabled user
+components, `EINVAL`) and `NT_386_IOPERM` (`ENXIO`, no `set`:
+`EOPNOTSUPP`). An i386 thread's view has `user_regs_struct32` for
+`NT_PRSTATUS`, the i387 `NT_PRFPREG` (108 bytes, written whole),
+`NT_PRXFPREG`, `NT_X86_XSTATE`, `NT_386_TLS` and `NT_386_IOPERM`. A legacy
+region written must have an MXCSR the CPU has (`EINVAL`). PTRACE_GETFPREGS and
+PTRACE_SETFPREGS are the 64-bit legacy region; PTRACE_GET_THREAD_AREA and
+PTRACE_SET_THREAD_AREA a TLS descriptor (`EIO` for a negative slot, `EINVAL`
+out of 12..14), which also sets the FS or GS base a selector names;
+PTRACE_ARCH_PRCTL the FS and GS bases (a set makes the selector 0, `EPERM`
+past user space, other options `EINVAL`). There is no `NT_X86_SHSTK`: NARF has
+no user shadow stacks. The thread loads its TLS descriptors, PKRU and FP/SIMD
+image as the tracer left them when it leaves the stop.
+
+The arm64 view has `NT_PRSTATUS`, `NT_PRFPREG` (`user_fpsimd_state` of the
+FP/SIMD state the trap frame holds, written back into the frame when the
+thread leaves the stop), `NT_ARM_TLS` (TPIDR_EL0 and a zero TPIDR2_EL0),
+`NT_ARM_SYSTEM_CALL` (the system call the thread makes, an int),
+`NT_ARM_PAC_MASK` (bits 48..54, no `set`) and `NT_ARM_PAC_ENABLED_KEYS` (no
+key: NARF enables none for EL0, and refuses to enable one, `EINVAL`), both
+`EINVAL` on a CPU without address authentication. `NT_ARM_SVE`, `SSVE`, `ZA`,
+`ZT`, `FPMR`, `POE` and `GCS` are `EINVAL`, as on a CPU without them; NARF has
+no tagged-address ABI and no per-task PAC keys, so `NT_ARM_TAGGED_ADDR_CTRL`
+and the key regsets are `EINVAL` as in a kernel built without them.
+`PTRACE_PEEKMTETAGS`/`POKEMTETAGS` are `EIO` without MTE; with it, the iovec
+is read (`EFAULT`), a range of no bytes or past user space is `EFAULT`, and
+any other is `EIO`, as NARF makes no `PROT_MTE` mapping.
+
+A core dump has the dying thread's regset notes after the process notes, as
+`fill_thread_core_info` and `write_note_info` write them: on x86_64
+`NT_PRFPREG` ("CORE") and `NT_X86_XSTATE` ("LINUX"); on arm64 `NT_PRFPREG`,
+`NT_ARM_TLS`, `NT_ARM_HW_BREAK`, `NT_ARM_HW_WATCH`, `NT_ARM_SYSTEM_CALL`
+(`NO_SYSCALL`, as `do_signal` leaves it) and, with address authentication,
+`NT_ARM_PAC_MASK` and `NT_ARM_PAC_ENABLED_KEYS`.
+
+x86_64 `PTRACE_PEEKUSER`/`POKEUSER` reach `u_debugreg` (offsets 848..=904):
+DR0..DR3 are the thread's ptrace breakpoint addresses, DR6 its virtual DR6 in
+the CPU's polarity (`0xffff0ff0` at rest), DR7 what its tracer last wrote; DR4
+and DR5 read 0 and are `EIO` to write. A breakpoint is checked as
+`hw_breakpoint_arch_parse` checks a ptrace one: a user address, aligned to its
+length, one byte for an instruction breakpoint, no I/O type (`EINVAL`); a DR7
+write that fails is undone. The breakpoints are the thread's until exec or
+exit, tracer or no, and the scheduler arms them on the CPU that runs it and
+takes them off when it stops; an NMI runs with DR7 clear. A #DB from user mode
+reads and resets DR6 and raises SIGTRAP as `exc_debug_user` does: `TRAP_TRACE`
+for a step, `TRAP_HWBKPT` for a breakpoint (its bit in the virtual DR6, RF set
+for an instruction breakpoint), `TRAP_BRKPT` for an icebp, `si_addr` the
+instruction pointer. A data breakpoint the kernel hits on a user address is
+recorded in the virtual DR6 and the kernel carries on. `PTRACE_SINGLEBLOCK`
+steps to the next branch (`DEBUGCTL.BTF`, switched with the thread); any other
+resume and `PTRACE_DETACH` end it, and `PTRACE_DETACH` ends single stepping. A
+thread its tracer detaches from, or whose tracer exits, at a stop takes the
+registers the tracer wrote there.
+
+arm64 `NT_ARM_HW_BREAK` and `NT_ARM_HW_WATCH` are `user_hwdebug_state`
+(`hw_break_get`, `hw_break_set`): `dbg_info` is the debug architecture
+(`ID_AA64DFR0_EL1.DebugVer`) over the CPU's slot count, then 16 slots of
+address and control as the hardware takes them. A set gives each slot its
+address and then its control, as `ptrace_hbp_set_addr` and
+`ptrace_hbp_set_ctrl` do: a slot the thread has not becomes a disabled 4-byte
+one, `ENOSPC` past the CPU's slots; a control of the other regset's type or of
+no length, a kernel address, or a slot cut in its address is `EINVAL`, and the
+slots before keep what they were given. An A64 breakpoint is 4 bytes whatever
+its length; a watchpoint's address is aligned to 8 with its byte select moved
+up. The thread's enabled ones, all EL0-only, are its until exec or exit; the
+scheduler arms them on the CPU that runs it (`MDSCR_EL1.MDE`, the OS Lock
+cleared) and takes them off when it stops, and arms `MDSCR_EL1.SS` the same way
+for a thread PTRACE_SINGLESTEP resumed. A breakpoint or watchpoint exception
+from EL0 raises SIGTRAP `TRAP_HWBKPT` at the PC or the address the access was
+to, a software step SIGTRAP `TRAP_TRACE` at the PC. The kernel does not step
+over a ptrace breakpoint or watchpoint (Linux does not either): the debugger
+disables it to step past.
+
+Registers that a tracer writes in a trap (`PTRACE_SETREGS`, `PTRACE_POKEUSER`,
+`PTRACE_SETREGSET`) are the ones the thread goes on with: it loads them into
+the frame it returns through as it leaves the trap, on its own kernel stack or
+through the saved user state alike. At a syscall-entry stop the number the stop
+shows (`orig_rax`; arm64 `x8`) is the call that is made, and -1 makes none, the
+call returning what the tracer left in `rax` (`x0`); at a syscall-exit stop
+`rax` (`x0`) is what the call returns. On x86_64 a write is checked as Linux's
+`putreg` checks it: a data selector must be null or a user one, `cs` and `ss`
+may not be null nor change the thread's mode, `fs_base` and `gs_base` stay
+below `TASK_SIZE_MAX`, and only the flags of `FLAG_MASK` change (a trap flag
+that `PTRACE_SINGLESTEP` set is hidden from reads and kept by writes). The
+first word refused ends `PTRACE_SETREGS` or `PTRACE_POKEUSER` with `EIO`, the
+words before it kept. `fs_base`, `gs_base` and `ds`, `es`, `fs`, `gs` read the
+thread's own, and what a tracer writes there the thread loads as it leaves the
+trap. On arm64 a `pstate` that is not EL0t with D, A, I and F clear is
+`EINVAL`, RES0 bits are cleared, SS follows `PTRACE_SINGLESTEP`, and x7, which
+a syscall stop shows as 0 at the entry and 1 at the exit, keeps its value.
+`PTRACE_SETREGSET` takes whole registers (`EINVAL`), no more than the regset
+has, and writes back the length it used. `PTRACE_EVENT_EXEC` shows the new
+program's registers (on x86_64 with execve in `orig_rax` and -ENOSYS in `rax`,
+as Linux's `elf_common_init` leaves them), and the program starts with what the
+tracer leaves there.
 Explicit stream shutdown publishes the same readiness notification as final
 descriptor close; a peer parked in an infinite poll/epoll wait wakes to
 `POLL_IN|POLL_HUP` and can consume EOF.

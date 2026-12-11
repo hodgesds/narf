@@ -1957,6 +1957,11 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // panic path — unhandled NMIs should be diagnostic, not fatal.
     // The NMI hardware contract is: edge-only, IF=0 throughout.
     if frame.vector == 2 {
+        // DR7 clear while this NMI runs, if this CPU has a user task's
+        // breakpoints armed (`local_db_save`): a watched user address an NMI
+        // handler reads (a perf sample's user stack) would raise a #DB whose
+        // IRET unmasks NMIs on this NMI's stack. Put back when it drops.
+        let _db = narf_arch::x86_64::debugreg::NmiGuard::enter();
         #[cfg(feature = "instruction-quantum")]
         let _nmi_account =
             narf_scheduler::interrupt_account_enter(narf_scheduler::InterruptKind::Nmi);
@@ -2159,6 +2164,20 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     if frame.vector == 18 {
         super::mce::machine_check(frame);
         return;
+    }
+
+    // #DB in kernel mode from a user task's data breakpoint, which the
+    // kernel's own access to the watched user address hit (copy to or from
+    // user memory). A data breakpoint traps after the access completes: note
+    // it in the task's virtual DR6 for its tracer and carry on
+    // (`exc_debug_kernel` → `hw_breakpoint_handler` → `ptrace_triggered`).
+    // Any other kernel #DB goes on to the fatal path as before.
+    if frame.vector == 1 && (frame.cs & 3) == 0 {
+        // SAFETY: CPL0, in the #DB handler of a kernel-mode trap.
+        if let Some(bits) = unsafe { narf_arch::x86_64::debugreg::kernel_trap() } {
+            let _ = narf_scheduler::stackful::with_current_user_debug(|d| d.note_triggered(bits));
+            return;
+        }
     }
 
     // Deferred FP/SIMD restore. The scheduler saves every live image before a
@@ -3036,6 +3055,62 @@ impl<'a> TrapContext for X86TrapContext<'a> {
         true
     }
 
+    unsafe fn load_user_state(&mut self, src: *const u8) -> bool {
+        use super::user::UserState;
+        // Linux's `FLAG_MASK` (x86_64 `ptrace.c`): CF PF AF ZF SF TF DF OF RF
+        // AC NT. IF, IOPL and the rest stay as the trap left them.
+        const USER_FLAGS: u64 = 0x0005_4DD5;
+        // A user frame only: a kernel one is not a thread's to change.
+        if (self.frame.cs & 3) != 3 {
+            return false;
+        }
+        // SAFETY: the caller guarantees `src` is a whole, initialised
+        // `UserState` (the trait's contract).
+        let s = unsafe { &*(src as *const UserState) };
+        let f = &mut *self.frame;
+        f.r15 = s.r15;
+        f.r14 = s.r14;
+        f.r13 = s.r13;
+        f.r12 = s.r12;
+        f.r11 = s.r11;
+        f.r10 = s.r10;
+        f.r9 = s.r9;
+        f.r8 = s.r8;
+        f.rbp = s.rbp;
+        f.rdi = s.rdi;
+        f.rsi = s.rsi;
+        f.rdx = s.rdx;
+        f.rcx = s.rcx;
+        f.rbx = s.rbx;
+        f.rax = s.rax;
+        // `iretq` to a non-canonical rip faults at CPL 0, and NARF has no
+        // bad-IRET fixup: such a rip becomes 0, which faults in user mode, as
+        // the `syscall` path does with `sysret_safe_rip`.
+        f.rip = super::syscall::sysret_safe_rip(s.rip);
+        f.rflags = (s.rflags & USER_FLAGS) | (f.rflags & !USER_FLAGS);
+        f.rsp = s.rsp;
+        self.args = if self.ia32 {
+            SyscallArgs {
+                arg0: u64::from(f.rbx as u32),
+                arg1: u64::from(f.rcx as u32),
+                arg2: u64::from(f.rdx as u32),
+                arg3: u64::from(f.rsi as u32),
+                arg4: u64::from(f.rdi as u32),
+                arg5: u64::from(f.rbp as u32),
+            }
+        } else {
+            SyscallArgs {
+                arg0: f.rdi,
+                arg1: f.rsi,
+                arg2: f.rdx,
+                arg3: f.r10,
+                arg4: f.r8,
+                arg5: f.r9,
+            }
+        };
+        true
+    }
+
     fn returning_to_user(&self) -> bool {
         // CS RPL = bits[1:0]. RPL=3 ⇒ user mode. A
         // `redirect_to_kernel`'d frame has CS=KCODE_SEL (RPL=0)
@@ -3774,6 +3849,7 @@ fn smoke_x86_64_sa_restart_rewinds_saved_rip() -> TestResult {
         altstack_size: 0,
         restartable_syscall: true,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
@@ -3839,6 +3915,7 @@ fn smoke_x86_64_int80_restart_pending_frame_reloads_eax_or_is_eintr() -> TestRes
             altstack_size: 0,
             restartable_syscall: true,
             prerewound_syscall: true,
+            si_raw: None,
             si_code: 0,
             si_addr: 0,
             si_value: 0,
@@ -3918,6 +3995,7 @@ fn smoke_x86_64_deliver_signal_refuses_unbacked_user_stack() -> TestResult {
         altstack_size: 0,
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
@@ -3996,6 +4074,7 @@ fn smoke_x86_64_sa_restart_clear_does_not_rewind() -> TestResult {
         altstack_size: 0,
         restartable_syscall: true,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
@@ -4037,6 +4116,7 @@ fn smoke_x86_64_sa_restart_non_restartable_syscall() -> TestResult {
         altstack_size: 0,
         restartable_syscall: false, // e.g. nanosleep — never restarts
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
@@ -4079,6 +4159,7 @@ fn smoke_x86_64_sa_onstack_uses_altstack_top() -> TestResult {
         altstack_size: altstack.bytes.len() as u64,
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
@@ -4143,6 +4224,7 @@ fn smoke_x86_64_rt_sigframe_linux_layout() -> TestResult {
         altstack_size: altstack.bytes.len() as u64,
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 2,
         si_addr: 0x1234_5000,
         si_value: 0,
@@ -4199,6 +4281,7 @@ fn smoke_x86_64_sa_onstack_no_altstack_falls_back() -> TestResult {
         altstack_size: 0,
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
@@ -4241,6 +4324,7 @@ fn smoke_x86_64_sa_siginfo_sets_three_args() -> TestResult {
         altstack_size: 0,
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 2, // SEGV_ACCERR
         si_addr: 0xBAD_AAAA,
         si_value: 0,
@@ -4344,6 +4428,7 @@ fn smoke_x86_64_rt_fpstate_saved_and_restored() -> TestResult {
         altstack_size: 0,
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
@@ -4444,6 +4529,7 @@ fn smoke_x86_64_rt_frame_preserves_ymm_upper() -> TestResult {
         altstack_size: 0,
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
@@ -4498,6 +4584,7 @@ fn smoke_x86_64_sigreturn_rejects_bad_xstate_header() -> TestResult {
         altstack_size: 0,
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
@@ -4551,6 +4638,7 @@ fn smoke_x86_64_sigreturn_restores_arithmetic_rflags() -> TestResult {
         altstack_size: 0,
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,

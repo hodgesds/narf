@@ -775,6 +775,42 @@ pub mod cr {
     pub unsafe fn clear_task_switched();
 }
 
+/// User hardware breakpoints and block stepping (Linux `hw_breakpoint`,
+/// `arch_install_hw_breakpoint`, `exc_debug_user`, `local_db_save`): a task's
+/// DR0..DR3/DR7 and `DEBUGCTL.BTF`, armed by the scheduler while it runs.
+/// Every DR and MSR access is fenced on both sides.
+#[cfg(target_arch = "x86_64")]
+pub mod debugreg {
+    pub const DR6_RESERVED: u64; pub const DR_TRAP_BITS: u64; pub const DR_STEP: u64;
+    pub struct TaskDebug; // new, set_breakpoints, dr7, virtual_dr6,
+                          // set_virtual_dr6, note_triggered, blockstep,
+                          // set_blockstep, unsafe switch_in(cpu)
+    pub unsafe fn switch_out(cpu: usize);
+    pub fn armed() -> u64;
+    pub unsafe fn user_trap_cleared_btf();
+    pub unsafe fn read_reset_dr6() -> u64;
+    /// A kernel-mode #DB of an armed user breakpoint: its trap bits.
+    pub unsafe fn kernel_trap() -> Option<u64>;
+    pub const fn enabled(dr7: u64) -> u64;
+    /// DR7 clear for an NMI's duration when armed.
+    pub struct NmiGuard; // enter(), Drop
+}
+
+/// User software step, breakpoints and watchpoints (Linux
+/// `hw_breakpoint_control`, `enable_step_tsk`, `clear_os_lock`): a task's
+/// EL0-only DBGB/DBGW slots and `MDSCR_EL1.MDE`/`SS`, armed by the scheduler
+/// while it runs; `MDSCR_EL1.KDE` stays clear. Every system-register access is
+/// fenced on both sides.
+#[cfg(target_arch = "aarch64")]
+pub mod aarch64::debug {
+    pub const MAX_SLOTS: usize = 16;
+    /// (breakpoint slots, watchpoint slots, DebugVer) of ID_AA64DFR0_EL1.
+    pub fn slots() -> (usize, usize, u8);
+    pub struct TaskDebug; // new, set_step, step, set_slots(bps, wps),
+                          // unsafe switch_in(cpu)
+    pub unsafe fn switch_out(cpu: usize);
+}
+
 /// Page Attribute Table, mirroring Linux `pat_bp_init` / `pat_cpu_init` /
 /// `init_cache_modes` and the `cache_disable` / `cache_enable` sequence.
 #[cfg(target_arch = "x86_64")]

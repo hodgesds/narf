@@ -219,6 +219,13 @@ pub fn stackful::materialize_current_user_fpu() -> bool;
 pub fn stackful::reset_current_user_fpu() -> bool;
 #[cfg(target_arch = "x86_64")]
 pub fn stackful::handle_user_fpu_unavailable() -> bool;
+/// The per-task user hardware-debug state (`narf_arch` x86_64 `debugreg` /
+/// aarch64 `debug::TaskDebug`): `f` runs on the current task's, which is then
+/// made live on this CPU. None without a current task. Switch-out takes a
+/// task's off the CPU; switch-in puts the next one's on.
+pub type stackful::UserDebug;
+pub fn stackful::with_current_user_debug<R>(f: impl FnOnce(&UserDebug) -> R)
+    -> Option<R>;
 /// Guarded kernel stacks: every stackful task runs on a `narf_memory::kstack::
 /// KernelStack` (≤ 128 KiB; `StackfulOptions::stack_bytes` above that panics).
 pub fn stackful::KernelTask::stack_bounds(&self) -> (u64, u64);

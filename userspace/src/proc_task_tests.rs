@@ -59,6 +59,22 @@ fn with_threads(
     with_thread_group(namespaced, body)
 }
 
+/// The fixture's second thread, counted as clone counts one.
+struct Counted;
+
+impl Counted {
+    fn new() -> Self {
+        crate::handlers::thread_group_live_inc(TG_GROUP);
+        Self
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        crate::handlers::thread_group_live_dec(TG_GROUP);
+    }
+}
+
 fn unprivileged(task: u64, uid: u32) {
     crate::handlers::__test_set_fsids(task, uid, uid);
     crate::handlers::__test_set_caps(task, 0, 0);
@@ -214,6 +230,7 @@ kernel_test_in!(
 #[cfg(feature = "container")]
 fn smoke_proc_task_files_use_the_readers_numbers() -> TestResult {
     with_threads(true, |view| {
+        let _counted = Counted::new();
         set_task(TG_THREAD_TASK);
         let (leader, thread) = thread_dirs(view);
         let sched = cat(&alloc::format!("{thread}/sched")).map_err(|_| "sched")?;
@@ -605,16 +622,8 @@ kernel_test_in!("syscall_abi", smoke_proc_task_projid_map);
 /// `task_mem`, `task_sig` and `task_context_switch_counts` in status, for the
 /// thread that the directory names.
 fn smoke_proc_task_status_is_the_threads() -> TestResult {
-    /// The fixture's second thread, counted as clone counts one.
-    struct Counted;
-    impl Drop for Counted {
-        fn drop(&mut self) {
-            crate::handlers::thread_group_live_dec(TG_GROUP);
-        }
-    }
     with_threads(false, |view| {
-        crate::handlers::thread_group_live_inc(TG_GROUP);
-        let _counted = Counted;
+        let _counted = Counted::new();
         set_task(TG_LEADER_TASK);
         let (leader, thread) = thread_dirs(view);
         let value = |dir: &str, name: &str| -> Option<String> {

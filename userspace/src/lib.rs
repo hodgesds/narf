@@ -71,6 +71,7 @@ pub mod init;
 pub mod interp;
 mod io_accounting;
 pub mod io_mux;
+pub mod jobctl;
 pub mod keyring;
 mod killable_wait;
 pub mod landlock;
@@ -109,6 +110,7 @@ pub mod seccomp;
 pub mod select;
 pub mod socket;
 pub mod speculation;
+pub mod sud;
 pub mod syscall;
 pub mod sysvipc;
 pub mod task;
@@ -190,6 +192,7 @@ mod abi_futex_tests;
 // The FIDO authenticator behind the fake transport is a test fixture.
 #[cfg(feature = "kernel-test")]
 mod abi_hidraw_tests;
+mod abi_init_signal_tests;
 mod abi_inode_identity_tests;
 mod abi_ioerrno_tests;
 mod abi_ipc_tests;
@@ -204,6 +207,7 @@ mod abi_misc_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_netns_lo_tests;
+mod abi_orphan_tests;
 mod abi_packet_tests;
 mod abi_pacman_tests;
 mod abi_path_tests;
@@ -217,6 +221,7 @@ mod abi_populate_tests;
 mod abi_proc2_tests;
 mod abi_proc_tests;
 mod abi_procfd_tests;
+mod abi_ptrace_seize_tests;
 mod abi_pty_tests;
 mod abi_readahead_tests;
 mod abi_readdir_tests;
@@ -320,7 +325,7 @@ pub use handlers::{
     retain_external_shared_frame, rlimit_init, sched_param_init, set_exit_landing, sid_init,
     sigaction_init, sigaction_lookup, signal_delivery_hook, signal_init, signal_mask_for_delivery,
     signal_mask_of, signal_pending_of, sync_signal_hook, umask_init, vector_to_signum,
-    SyncFaultInfo,
+    SyncFaultInfo, SYNC_HW_BREAKPOINT,
 };
 pub use loader::{
     apply_relocations, load_elf_bytes, load_elf_into_at, load_into, EntryPoint, LoadBytesError,

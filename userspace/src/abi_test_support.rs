@@ -236,6 +236,12 @@ pub fn teardown() {
     // other and turn a latent dependency into a deterministic aarch64
     // failure. Resetting here fixes the class, not the one case.
     crate::handlers::__test_signal_reset();
+    // A case that made the task the init of a pid namespace protected it from
+    // signals. The task itself stays for the next case.
+    crate::handlers::set_signal_unkillable(FAKE_TASK, false);
+    // Neither traced nor stopped: the task is shared by every case.
+    crate::ptrace::release_process(FAKE_TASK);
+    crate::jobctl::__test_reset(FAKE_TASK);
     // So do timers: they would go on raising signals in the next case, and one
     // whose signal was pending still counts as its sender. The interval timers
     // on the CPU clocks are in the harness task, which every case shares.

@@ -191,7 +191,7 @@ impl Destination {
     /// Whether the signal would be dropped as ignored right now
     /// (`prepare_signal`). Reads the signal tables, so no lock may be held.
     fn ignored(&self) -> bool {
-        crate::handlers::signal_ignored_at_generation(self.thread(), self.signum)
+        crate::handlers::signal_ignored_at_generation(self.thread(), self.signum, false)
     }
 
     /// The signal was queued, in a set that was empty before or not: wake
@@ -578,6 +578,24 @@ impl Timers {
         }
     }
 
+    /// [`queued_siginfos`]. A queued signal shows the overrun that its timer's
+    /// last one was taken with, which is what its siginfo holds until it is
+    /// taken in turn.
+    fn queued_siginfos(&self, key: u64) -> Vec<(u64, u32, QueuedSiginfo)> {
+        let mut queued = Vec::new();
+        for (&(_, signum), timers) in self.by_signal.range((key, 0)..=(key, u32::MAX)) {
+            for &(place, (owner, id)) in &timers.queue {
+                let table = self.tables.get(&owner);
+                if let Some(timer) = table.and_then(|table| table.by_id.get(&id)) {
+                    let overrun = overrun_to_int(timer.overrun_last);
+                    let info = QueuedSiginfo::timer(timer.id, timer.value, overrun);
+                    queued.push((place, signum, info));
+                }
+            }
+        }
+        queued
+    }
+
     /// [`discard_signal`].
     fn discard(&mut self, key: u64, signum: u32) {
         let Self { tables, by_signal } = self;
@@ -843,6 +861,16 @@ pub(crate) fn sigalrm_dequeued(key: u64, signum: u32, now: Option<u64>) {
     if signum == SIGALRM && IT_REAL_RAISED.load(Ordering::Acquire) != 0 {
         restart_it_real(key, now);
     }
+}
+
+/// The signals that timers have queued in `queue`'s pending set, with their
+/// places and the siginfo that each would be taken with, for
+/// PTRACE_PEEKSIGINFO. Nothing is taken.
+pub(crate) fn queued_siginfos(queue: &PendingQueue) -> Vec<(u64, u32, QueuedSiginfo)> {
+    if QUEUED.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    with_timers(|timers| timers.queued_siginfos(queue.key()))
 }
 
 /// Pending instances of `signum` are being discarded because the process
