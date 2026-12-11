@@ -3036,6 +3036,62 @@ impl<'a> TrapContext for X86TrapContext<'a> {
         true
     }
 
+    unsafe fn load_user_state(&mut self, src: *const u8) -> bool {
+        use super::user::UserState;
+        // Linux's `FLAG_MASK` (x86_64 `ptrace.c`): CF PF AF ZF SF TF DF OF RF
+        // AC NT. IF, IOPL and the rest stay as the trap left them.
+        const USER_FLAGS: u64 = 0x0005_4DD5;
+        // A user frame only: a kernel one is not a thread's to change.
+        if (self.frame.cs & 3) != 3 {
+            return false;
+        }
+        // SAFETY: the caller guarantees `src` is a whole, initialised
+        // `UserState` (the trait's contract).
+        let s = unsafe { &*(src as *const UserState) };
+        let f = &mut *self.frame;
+        f.r15 = s.r15;
+        f.r14 = s.r14;
+        f.r13 = s.r13;
+        f.r12 = s.r12;
+        f.r11 = s.r11;
+        f.r10 = s.r10;
+        f.r9 = s.r9;
+        f.r8 = s.r8;
+        f.rbp = s.rbp;
+        f.rdi = s.rdi;
+        f.rsi = s.rsi;
+        f.rdx = s.rdx;
+        f.rcx = s.rcx;
+        f.rbx = s.rbx;
+        f.rax = s.rax;
+        // `iretq` to a non-canonical rip faults at CPL 0, and NARF has no
+        // bad-IRET fixup: such a rip becomes 0, which faults in user mode, as
+        // the `syscall` path does with `sysret_safe_rip`.
+        f.rip = super::syscall::sysret_safe_rip(s.rip);
+        f.rflags = (s.rflags & USER_FLAGS) | (f.rflags & !USER_FLAGS);
+        f.rsp = s.rsp;
+        self.args = if self.ia32 {
+            SyscallArgs {
+                arg0: u64::from(f.rbx as u32),
+                arg1: u64::from(f.rcx as u32),
+                arg2: u64::from(f.rdx as u32),
+                arg3: u64::from(f.rsi as u32),
+                arg4: u64::from(f.rdi as u32),
+                arg5: u64::from(f.rbp as u32),
+            }
+        } else {
+            SyscallArgs {
+                arg0: f.rdi,
+                arg1: f.rsi,
+                arg2: f.rdx,
+                arg3: f.r10,
+                arg4: f.r8,
+                arg5: f.r9,
+            }
+        };
+        true
+    }
+
     fn returning_to_user(&self) -> bool {
         // CS RPL = bits[1:0]. RPL=3 ⇒ user mode. A
         // `redirect_to_kernel`'d frame has CS=KCODE_SEL (RPL=0)

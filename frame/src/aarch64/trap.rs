@@ -967,6 +967,32 @@ impl<'a> TrapContext for Aarch64TrapContext<'a> {
         true
     }
 
+    unsafe fn load_user_state(&mut self, src: *const u8) -> bool {
+        // The PSTATE bits a user frame may carry (Linux `valid_native_regs`
+        // past `SPSR_EL1_AARCH64_RES0_BITS`): NZCV, TCO, DIT, SS, SSBS and
+        // BTYPE. EL0t, AArch64 and D, A, I, F clear are kept whatever the
+        // state says.
+        const USER_PSTATE: u64 = 0xF320_1C00;
+        // A user frame only: a kernel one is not a thread's to change.
+        if (self.frame.spsr & 0xF) != 0 {
+            return false;
+        }
+        // SAFETY: the caller guarantees `src` is a whole, initialised
+        // `UserState` (the trait's contract).
+        let mut state = unsafe { *(src as *const narf_arch::aarch64::user_mode::UserState) };
+        state.spsr &= USER_PSTATE;
+        self.restore_user_state(&state);
+        self.args = SyscallArgs {
+            arg0: state.x[0],
+            arg1: state.x[1],
+            arg2: state.x[2],
+            arg3: state.x[3],
+            arg4: state.x[4],
+            arg5: state.x[5],
+        };
+        true
+    }
+
     fn returning_to_user(&self) -> bool {
         // SPSR_EL1 M[3:0] encodes the exception level + stack-pointer
         // selection on eret. EL0t (AArch64 EL0 with SP_EL0) = 0b0000.

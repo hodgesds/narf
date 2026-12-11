@@ -234,6 +234,12 @@ pub enum At {
     InCall(u64),
     /// System call `nr` has returned, and the context holds its result.
     Returned(u64),
+    /// Execve, `nr`, has put the new program in place (`start_thread`): the
+    /// context holds its registers. On x86_64 `orig_ax` stays the call and `ax`
+    /// the -ENOSYS of its entry (`elf_common_init` leaves it for the return
+    /// value); arm64's `start_thread_common` clears the registers and forgets
+    /// the call.
+    Exec(u64),
     /// System call `nr` was interrupted and its state rewound to run it again;
     /// x86_64 Linux has it past the instruction with `ax` = the restart errno,
     /// of the kind `crate::user_task::SYSCALL_RESTART_*`. AArch64 Linux has it
@@ -315,6 +321,14 @@ impl RegView {
                 ret: IN_CALL_RET,
                 ..RegView::default()
             },
+            #[cfg(target_arch = "x86_64")]
+            At::Exec(nr) => RegView {
+                orig: nr,
+                ret: IN_CALL_RET,
+                ..RegView::default()
+            },
+            #[cfg(not(target_arch = "x86_64"))]
+            At::Exec(_) => RegView::USER,
             At::Returned(nr) => RegView {
                 orig: nr,
                 ret: result(),
@@ -361,8 +375,92 @@ pub struct Tracee {
     pub siginfo: Option<[u8; 128]>,
     /// `ptrace_message`: what PTRACE_GETEVENTMSG reads.
     pub message: u64,
-    /// The registers of its trap.
+    /// The registers of its trap, as the tracer left them.
     view: RegView,
+    /// The same, as the trap showed them.
+    at_stop: RegView,
+    /// The tracer wrote the saved state: it goes back into the frame the
+    /// thread returns through.
+    written: bool,
+    /// The segment state of its trap (x86_64).
+    #[cfg(target_arch = "x86_64")]
+    segs: Segs,
+    /// `TIF_SINGLESTEP`: PTRACE_SINGLESTEP resumed it.
+    stepping: bool,
+    /// `TIF_FORCED_TF`: the TF in its flags is the one PTRACE_SINGLESTEP set
+    /// (x86_64).
+    forced_tf: bool,
+}
+
+/// What a thread's segment registers and bases are at its trap, which are not
+/// in its saved state: `thread_struct`'s `fsbase`, `gsbase`, `fsindex`,
+/// `gsindex`, `ds` and `es`. The thread reads them when it traps and loads what
+/// a tracer wrote when it leaves the trap, as Linux loads them when it switches
+/// to the task.
+#[cfg(target_arch = "x86_64")]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Segs {
+    pub(crate) fs_base: u64,
+    pub(crate) gs_base: u64,
+    pub(crate) ds: u16,
+    pub(crate) es: u16,
+    pub(crate) fs: u16,
+    pub(crate) gs: u16,
+    /// The thread runs in compatibility mode: `cs` is `__USER32_CS`.
+    pub(crate) compat: bool,
+    /// A tracer changed them.
+    pub(crate) written: bool,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Segs {
+    /// The running thread's, which trapped through `ctx`.
+    fn current(ctx: &dyn TrapContext) -> Self {
+        let sel = narf_arch::x86_64::segments::read_user_selectors();
+        Segs {
+            // SAFETY: CPL0, in the thread's own system call or trap; the user
+            // bases are its own.
+            fs_base: unsafe { narf_arch::x86_64::user_mode::user_fs_base() },
+            // SAFETY: as above, with the kernel GS base live.
+            gs_base: unsafe { narf_arch::x86_64::user_mode::user_gs_base() },
+            ds: sel.ds,
+            es: sel.es,
+            fs: sel.fs,
+            gs: sel.gs,
+            compat: ctx.in_compat_mode(),
+            written: false,
+        }
+    }
+
+    /// Load them into the running thread, which leaves its trap: the
+    /// selectors first, then the bases, as `x86_fsgsbase_load` does.
+    fn load(self) {
+        let (tls, _) = narf_scheduler::stackful::current_user_segments();
+        narf_scheduler::stackful::set_current_user_segments(
+            tls,
+            narf_arch::x86_64::segments::UserSelectors {
+                ds: self.ds,
+                es: self.es,
+                fs: self.fs,
+                gs: self.gs,
+            },
+        );
+        // SAFETY: CPL0 in the thread's own trap; the bases were checked to be
+        // user addresses when they were written.
+        unsafe { narf_scheduler::set_user_fs_base(self.fs_base) };
+        narf_scheduler::stackful::set_current_user_fs_base(self.fs_base);
+        if let Some(uctx) = crate::user_task::current_user_task() {
+            // SAFETY: the running thread's own context; an atomic store.
+            unsafe {
+                (*uctx)
+                    .pending_fs_base
+                    .store(self.fs_base, Ordering::Release)
+            };
+        }
+        // SAFETY: CPL0 with the kernel GS base live.
+        unsafe { narf_arch::x86_64::user_mode::set_user_gs_base(self.gs_base) };
+        narf_scheduler::stackful::set_current_user_gs_base(self.gs_base);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -681,6 +779,8 @@ pub(crate) struct Resumed {
     pub(crate) signum: u32,
     /// `last_siginfo` as the tracer left it.
     pub(crate) info: Option<[u8; 128]>,
+    /// The registers of the trap, as the tracer left them.
+    pub(crate) regs: TrapRegs,
 }
 
 /// Is the tracer of `task`, `tracer_task`, in another process than its real
@@ -692,14 +792,79 @@ fn reparented(task: u64, tracer_task: u64) -> bool {
         .is_none_or(|parent| !crate::handlers::same_thread_group(parent, tracer_task))
 }
 
-/// Keep the registers of the running thread where its tracer reads them.
-fn save_user_state(ctx: &dyn TrapContext) {
-    if let Some(uctx) = crate::user_task::current_user_task() {
+/// Keep the registers of the running thread `task` where its tracer reads
+/// them.
+fn save_user_state(ctx: &dyn TrapContext, task: u64) {
+    crate::user_task::with_user_task_ctx(task, |uctx| {
         // SAFETY: the running thread's own context, which nobody else writes
         // while it runs; `state` is a whole `UserState`.
-        unsafe {
-            ctx.save_user_state((*uctx).state.get() as *mut u8);
+        unsafe { ctx.save_user_state(uctx.state.get() as *mut u8) }
+    });
+}
+
+/// The registers of a trap the running thread `task` leaves, as its tracer
+/// left them: what it wrote of the saved state goes into the frame the thread
+/// returns through, and the segment state into the CPU. Returns the trap's
+/// view, before and after the tracer.
+fn take_trap_regs(ctx: &mut dyn TrapContext, task: u64, key: u64) -> TrapRegs {
+    let Some((regs, written)) = with_row(key, |row| {
+        let regs = TrapRegs {
+            at_stop: row.at_stop,
+            view: row.view,
+            #[cfg(target_arch = "x86_64")]
+            segs: row.segs,
+        };
+        let written = core::mem::take(&mut row.written);
+        #[cfg(target_arch = "x86_64")]
+        {
+            row.segs.written = false;
         }
+        row.view = RegView::USER;
+        row.at_stop = RegView::USER;
+        (regs, written)
+    }) else {
+        return TrapRegs::default();
+    };
+    if written {
+        crate::user_task::with_user_task_ctx(task, |uctx| {
+            // SAFETY: the thread's own context; its tracer let it go, so
+            // nothing writes the state any more.
+            unsafe { ctx.load_user_state(uctx.state.get() as *const u8) }
+        });
+    }
+    // At the return of a system call, `ax` is what it returns.
+    if regs.at_stop.syscall == Some(SyscallStop::Exit) {
+        if let Some(ret) = regs.changed_ret() {
+            ctx.set_return(SyscallReturn::ok(ret));
+        }
+    }
+    // Only a thread in user mode has its own: the test harness runs none.
+    #[cfg(target_arch = "x86_64")]
+    if regs.segs.written && crate::user_task::current_user_task().is_some() {
+        regs.segs.load();
+    }
+    regs
+}
+
+/// The registers of a trap, as it showed them and as its tracer left them.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct TrapRegs {
+    pub(crate) at_stop: RegView,
+    pub(crate) view: RegView,
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) segs: Segs,
+}
+
+impl TrapRegs {
+    /// `ax` (`x0`) where the tracer changed it from what the trap showed.
+    pub(crate) fn changed_ret(&self) -> Option<u64> {
+        self.view.ret.filter(|_| self.view.ret != self.at_stop.ret)
+    }
+
+    /// The system call the thread is to make: `orig_ax`, or the system-call
+    /// regset on AArch64, as the tracer left it.
+    pub(crate) fn syscall_nr(&self) -> u64 {
+        self.view.orig
     }
 }
 
@@ -726,14 +891,17 @@ pub(crate) fn ptrace_stop(
         stays: false,
         signum: code,
         info,
+        regs: TrapRegs::default(),
     };
     if !is_traced(task) {
         return not_taken;
     }
     let key = tid_to_pid(task);
     // The registers, before the tracer can see the trap and read them.
-    save_user_state(ctx);
+    save_user_state(ctx, task);
     let view = RegView::of(ctx, at);
+    #[cfg(target_arch = "x86_64")]
+    let segs = Segs::current(ctx);
     let event_stop = code >> 8 == PTRACE_EVENT_STOP;
     let entered = {
         let mut g = PTRACE_STATE.lock();
@@ -747,6 +915,12 @@ pub(crate) fn ptrace_stop(
         row.siginfo = info;
         row.message = message;
         row.view = view;
+        row.at_stop = view;
+        row.written = false;
+        #[cfg(target_arch = "x86_64")]
+        {
+            row.segs = segs;
+        }
         (row.tracer, last, wakes)
     };
     let (tracer, last, wakes) = entered;
@@ -768,12 +942,19 @@ pub(crate) fn ptrace_stop(
             stays: true,
             signum: 0,
             info: None,
+            regs: TrapRegs::default(),
         };
     }
+    leave_trap(ctx, task, key)
+}
+
+/// The end of a trap the running thread `task` was let go from: the signal
+/// and siginfo its tracer left it, and its registers as the tracer left them.
+fn leave_trap(ctx: &mut dyn TrapContext, task: u64, key: u64) -> Resumed {
     let signum = jobctl::leave_trap(task);
+    let regs = take_trap_regs(ctx, task, key);
     let info = with_row(key, |row| {
         row.message = 0;
-        row.view = RegView::USER;
         row.siginfo.take()
     })
     .flatten();
@@ -782,7 +963,16 @@ pub(crate) fn ptrace_stop(
         stays: false,
         signum,
         info,
+        regs,
     }
+}
+
+/// Test-only: the running thread, whose trap stayed for want of a stack to
+/// sleep on, goes on as it would after the sleep once its tracer let it go.
+#[doc(hidden)]
+pub(crate) fn __test_leave_trap(ctx: &mut dyn TrapContext) -> Resumed {
+    let task = current_task_id();
+    leave_trap(ctx, task, tid_to_pid(task))
 }
 
 /// `ptrace_do_notify` + `ptrace_notify`: a trap that is not for a signal, with
@@ -801,9 +991,9 @@ fn ptrace_notify(
 }
 
 /// `ptrace_event`: the tracer asked to hear of `event`.
-fn ptrace_event(ctx: &mut dyn TrapContext, event: u32, message: u64, at: At) {
+fn ptrace_event(ctx: &mut dyn TrapContext, event: u32, message: u64, at: At) -> Resumed {
     let code = SIGTRAP | (event << 8);
-    let _ = ptrace_notify(ctx, SIGTRAP, code, CLD_TRAPPED, message, at);
+    ptrace_notify(ctx, SIGTRAP, code, CLD_TRAPPED, message, at)
 }
 
 /// `do_jobctl_trap`: take the trap that the running thread has pending
@@ -889,37 +1079,50 @@ pub(crate) fn ptrace_signal(
 
 /// `ptrace_report_syscall`: a system-call stop, after which a signal the
 /// tracer resumed with is sent as by the kernel (`send_sig(signr, current, 1)`).
-fn report_syscall(ctx: &mut dyn TrapContext, key: u64, message: u64, at: At) {
+fn report_syscall(ctx: &mut dyn TrapContext, key: u64, message: u64, at: At) -> Resumed {
     let sysgood = ptrace_options(key) & PTRACE_O_TRACESYSGOOD != 0;
     let code = SIGTRAP | if sysgood { 0x80 } else { 0 };
     let resumed = ptrace_notify(ctx, SIGTRAP, code, CLD_TRAPPED, message, at);
     let signr = resumed.signum;
-    if resumed.trapped && signr != 0 {
+    if resumed.trapped && !resumed.stays && signr != 0 {
         let _ = crate::handlers::raise_thread_signal(
             current_task_id(),
             signr,
             crate::handlers::GroupSigInfo::Kernel,
         );
     }
+    resumed
+}
+
+/// What the entry of a system call comes to once its tracer has seen it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// Make system call `nr` (`orig_ax`, which the tracer may have changed),
+    /// with the arguments the context holds now.
+    Run(u64),
+    /// Make none (`syscall_trace_enter` returned -1): what the call returns
+    /// is in the context already, as the tracer left it.
+    Skip,
 }
 
 /// `syscall_trace_enter`, its ptrace half: the running thread enters system
 /// call `nr`. `reissued` says that the call parked and runs again, which is
-/// not a new call. True if it is to be skipped, because SIGKILL came while the
-/// thread was stopped at the entry.
+/// not a new call. A thread stopped at the entry makes the call its tracer
+/// left in `orig_ax` (on AArch64 the system-call regset), none if that is -1
+/// or SIGKILL came during the stop.
 #[inline]
-pub fn syscall_entry(ctx: &mut dyn TrapContext, nr: u64, reissued: bool) -> bool {
+pub fn syscall_entry(ctx: &mut dyn TrapContext, nr: u64, reissued: bool) -> Entry {
     if !any_tracees() {
-        return false;
+        return Entry::Run(nr);
     }
     syscall_entry_traced(ctx, nr, reissued)
 }
 
 #[inline(never)]
-fn syscall_entry_traced(ctx: &mut dyn TrapContext, nr: u64, reissued: bool) -> bool {
+fn syscall_entry_traced(ctx: &mut dyn TrapContext, nr: u64, reissued: bool) -> Entry {
     let task = current_task_id();
     if !is_traced(task) {
-        return false;
+        return Entry::Run(nr);
     }
     let key = tid_to_pid(task);
     let report = with_row(key, |row| {
@@ -930,40 +1133,80 @@ fn syscall_entry_traced(ctx: &mut dyn TrapContext, nr: u64, reissued: bool) -> b
         row.trace_syscalls
     });
     if report != Some(true) {
-        return false;
+        return Entry::Run(nr);
     }
-    report_syscall(ctx, key, PTRACE_EVENTMSG_SYSCALL_ENTRY, At::Entry(nr));
-    crate::handlers::task_fatal_signal_pending(task)
+    let resumed = report_syscall(ctx, key, PTRACE_EVENTMSG_SYSCALL_ENTRY, At::Entry(nr));
+    entry_after_stop(ctx, task, key, nr, &resumed)
 }
 
-/// `syscall_exit_work`, its ptrace half: system call `nr` of the running
-/// thread returns, or with `restart`, of that kind, waits to be run again.
+/// The rest of `syscall_trace_enter` once the entry stop of `nr` is over.
+fn entry_after_stop(
+    ctx: &mut dyn TrapContext,
+    task: u64,
+    key: u64,
+    nr: u64,
+    resumed: &Resumed,
+) -> Entry {
+    let left = resumed.trapped && !resumed.stays;
+    let nr = if left { resumed.regs.syscall_nr() } else { nr };
+    let _ = with_row(key, |row| row.in_syscall = Some(nr));
+    if crate::handlers::task_fatal_signal_pending(task) || nr == u64::MAX {
+        // `ax` as the stop showed it or the tracer left it: -ENOSYS unless
+        // it wrote another. AArch64 returns x0 as it is.
+        if let Some(ret) = resumed.regs.view.ret.filter(|_| left) {
+            ctx.set_return(SyscallReturn::ok(ret));
+        } else if !left || IN_CALL_RET.is_some() {
+            ctx.set_return(SyscallReturn::not_implemented());
+        }
+        return Entry::Skip;
+    }
+    Entry::Run(nr)
+}
+
+/// Test-only: the running thread, whose entry stop of `nr` stayed for want of
+/// a stack to sleep on, goes on with its system call as it would after the
+/// sleep once its tracer let it go.
+#[doc(hidden)]
+pub(crate) fn __test_entry_after_trap(ctx: &mut dyn TrapContext, nr: u64) -> Entry {
+    let task = current_task_id();
+    let key = tid_to_pid(task);
+    let resumed = leave_trap(ctx, task, key);
+    entry_after_stop(ctx, task, key, nr, &resumed)
+}
+
+/// `syscall_exit_work`, its ptrace half: system call `_nr` of the running
+/// thread returns, or with `restart`, of that kind, waits to be run again. The
+/// stop shows the call as its entry left it (`orig_ax`, which a tracer may have
+/// changed there). What the call returns is what the tracer left in `ax`
+/// (`x0`).
 #[inline]
-pub fn syscall_exit(ctx: &mut dyn TrapContext, nr: u64, restart: Option<u32>) {
+pub fn syscall_exit(ctx: &mut dyn TrapContext, _nr: u64, restart: Option<u32>) {
     if !any_tracees() {
         return;
     }
-    syscall_exit_traced(ctx, nr, restart);
+    syscall_exit_traced(ctx, restart);
 }
 
 #[inline(never)]
-fn syscall_exit_traced(ctx: &mut dyn TrapContext, nr: u64, restart: Option<u32>) {
+fn syscall_exit_traced(ctx: &mut dyn TrapContext, restart: Option<u32>) {
     let task = current_task_id();
     if !is_traced(task) {
         return;
     }
     let key = tid_to_pid(task);
+    // The call as its entry left it: the tracer may have changed it there.
     let report = with_row(key, |row| {
-        row.in_syscall.take().is_some() && row.trace_syscalls
+        let entered = row.in_syscall.take();
+        entered.filter(|_| row.trace_syscalls)
     });
-    if report != Some(true) {
+    let Some(Some(nr)) = report else {
         return;
-    }
+    };
     let at = match restart {
         Some(kind) => At::Restart(nr, kind),
         None => At::Returned(nr),
     };
-    report_syscall(ctx, key, PTRACE_EVENTMSG_SYSCALL_EXIT, at);
+    let _ = report_syscall(ctx, key, PTRACE_EVENTMSG_SYSCALL_EXIT, at);
 }
 
 /// Report a successful `execve` to the tracer, in the order Linux reports it.
@@ -1002,7 +1245,7 @@ pub fn ptrace_report_exec(ctx: &mut dyn TrapContext, old_tid: u64) {
     let nr = u64::from(crate::syscall::Syscall::Execve.raw());
     if ptrace_options(key) & PTRACE_O_TRACEEXEC != 0 {
         let message = crate::handlers::report_pid_to(pid_to_tid(tracer), old_tid);
-        ptrace_event(ctx, PTRACE_EVENT_EXEC, message, At::InCall(nr));
+        let _ = ptrace_event(ctx, PTRACE_EVENT_EXEC, message, At::Exec(nr));
     } else if jobctl::flags(task) & jobctl::SEIZED == 0 {
         crate::handlers::raise_signal_pending(task, SIGTRAP);
     }
@@ -1033,34 +1276,22 @@ pub fn seccomp_event_enabled(task: u64) -> bool {
 /// stopped. The resumed seccomp path rechecks that replacement once, just as
 /// Linux's `__seccomp_filter(..., true)` does.
 pub fn ptrace_report_seccomp(ctx: &mut dyn TrapContext, nr: u32, data: u64) -> Option<i64> {
-    ptrace_event(ctx, PTRACE_EVENT_SECCOMP, data, At::Seccomp(u64::from(nr)));
+    let resumed = ptrace_event(ctx, PTRACE_EVENT_SECCOMP, data, At::Seccomp(u64::from(nr)));
     if crate::handlers::current_task_fatal_signal_pending() {
         return None;
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        crate::user_task::current_user_task()
-            .map(|uctx| {
-                // SAFETY: this is the in-flight, poller-pinned task. The
-                // ptrace stop has ended, so PTRACE_SETREGS' replacement is
-                // now the authoritative syscall number in its saved frame.
-                unsafe { (*(*uctx).state.get()).rax as i64 }
-            })
-            .or(Some(i64::from(nr)))
+    if !resumed.trapped || resumed.stays {
+        return Some(i64::from(nr));
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::user_task::current_user_task()
-            .map(|uctx| {
-                // SAFETY: as above. AArch64 carries the syscall number in x8.
-                unsafe { (*(*uctx).state.get()).x[8] as i64 }
-            })
-            .or(Some(i64::from(nr)))
+    // `syscall_get_nr`: `orig_ax`, or the system-call regset on AArch64.
+    let new_nr = resumed.regs.syscall_nr() as i64;
+    if new_nr < 0 {
+        // Skipped: it returns what the tracer left in `ax`.
+        if let Some(ret) = resumed.regs.view.ret {
+            ctx.set_return(SyscallReturn::ok(ret));
+        }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        Some(i64::from(nr))
-    }
+    Some(new_nr)
 }
 
 /// What `kernel_clone` decided for a new child of a traced task.
@@ -1178,7 +1409,7 @@ fn report_child_event(ctx: &mut dyn TrapContext, event: u32, child_task: u64, re
         return;
     };
     let message = crate::handlers::report_pid_to(tracer, tid_to_pid(child_task));
-    ptrace_event(ctx, event, message, At::InCall(nr));
+    let _ = ptrace_event(ctx, event, message, At::InCall(nr));
     ctx.set_return(SyscallReturn::ok(ret));
 }
 
@@ -1192,7 +1423,7 @@ pub fn ptrace_report_exit(ctx: &mut dyn TrapContext, wstatus: i32) {
     if ptrace_options(tid_to_pid(current_task_id())) & PTRACE_O_TRACEEXIT == 0 {
         return;
     }
-    ptrace_event(ctx, PTRACE_EVENT_EXIT, wstatus as u32 as u64, At::User);
+    let _ = ptrace_event(ctx, PTRACE_EVENT_EXIT, wstatus as u32 as u64, At::User);
 }
 
 // ── Registers ───────────────────────────────────────────────────────────
@@ -1204,20 +1435,36 @@ const USER_CS: u64 = 0x33;
 #[cfg(target_arch = "x86_64")]
 const USER_DS: u64 = 0x2b;
 
-fn view_of(pid: u64) -> RegView {
-    with_row(pid, |row| row.view).unwrap_or(RegView::USER)
-}
+/// `TASK_SIZE_MAX` with 4-level paging: where user space ends, less a page.
+#[cfg(target_arch = "x86_64")]
+const TASK_SIZE_MAX: u64 = (1 << 47) - 4096;
+/// `__USER32_CS`: a thread in compatibility mode shows it in `cs`.
+#[cfg(target_arch = "x86_64")]
+const USER32_CS: u64 = 0x23;
+/// `X86_EFLAGS_TF`, which PTRACE_SINGLESTEP sets.
+#[cfg(target_arch = "x86_64")]
+const EFLAGS_TF: u64 = 1 << 8;
+/// x86_64 `FLAG_MASK`: the flags a tracer may change (CF PF AF ZF SF TF DF OF
+/// RF AC NT).
+#[cfg(target_arch = "x86_64")]
+const FLAG_MASK: u64 = 0x0005_4DD5;
+/// `DBG_SPSR_SS`, which PTRACE_SINGLESTEP sets.
+#[cfg(target_arch = "aarch64")]
+const SPSR_SS: u64 = 1 << 21;
 
+/// The registers of `pid`'s trap, as `user_regs_struct`, and whether it has
+/// one: `getreg` for every word on x86_64, `gpr_get` on AArch64.
 fn get_tracee_regs(pid: u64) -> Option<user_regs_struct> {
     let tid = pid_to_tid(pid);
-    let view = view_of(pid);
+    let (view, _forced_tf) = with_row(pid, |row| (row.view, row.forced_tf))?;
+    #[cfg(target_arch = "x86_64")]
+    let segs = with_row(pid, |row| row.segs)?;
     crate::user_task::with_user_task_ctx(tid, |uctx| {
         // SAFETY: the tracee is in a trap, so its saved state is stable.
         let state = unsafe { *uctx.state.get() };
 
         #[cfg(target_arch = "x86_64")]
         {
-            let fs_base = uctx.pending_fs_base.load(Ordering::Acquire);
             user_regs_struct {
                 r15: state.r15,
                 r14: state.r14,
@@ -1236,16 +1483,21 @@ fn get_tracee_regs(pid: u64) -> Option<user_regs_struct> {
                 rdi: state.rdi,
                 orig_rax: view.orig,
                 rip: state.rip.wrapping_add(view.rewound),
-                cs: USER_CS,
-                eflags: state.rflags,
+                cs: if segs.compat { USER32_CS } else { USER_CS },
+                // `get_flags`: the TF that PTRACE_SINGLESTEP set is not shown.
+                eflags: if _forced_tf {
+                    state.rflags & !EFLAGS_TF
+                } else {
+                    state.rflags
+                },
                 rsp: state.rsp,
                 ss: USER_DS,
-                fs_base,
-                gs_base: 0,
-                ds: 0,
-                es: 0,
-                fs: 0,
-                gs: 0,
+                fs_base: segs.fs_base,
+                gs_base: segs.gs_base,
+                ds: u64::from(segs.ds),
+                es: u64::from(segs.es),
+                fs: u64::from(segs.fs),
+                gs: u64::from(segs.gs),
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -1271,81 +1523,263 @@ fn get_tracee_regs(pid: u64) -> Option<user_regs_struct> {
     })
 }
 
-fn set_tracee_regs(pid: u64, regs: user_regs_struct) -> bool {
+/// x86_64 `putreg`: check `value` for the word at byte `offset` of
+/// `user_regs_struct` and put it in `regs`, a copy of the tracee's. EIO for a
+/// selector that is not a user one, a null `cs` or `ss`, or a base past user
+/// space; the flags take only what `FLAG_MASK` lets through.
+#[cfg(target_arch = "x86_64")]
+fn putreg(
+    regs: &mut user_regs_struct,
+    forced_tf: &mut bool,
+    offset: usize,
+    value: u64,
+) -> Result<(), i64> {
+    use core::mem::offset_of;
+    let invalid_selector = |v: u64| v as u16 != 0 && (v as u16) & 3 != 3;
+    match offset {
+        o if o == offset_of!(user_regs_struct, cs) || o == offset_of!(user_regs_struct, ss) => {
+            let value = u64::from(value as u16);
+            if invalid_selector(value) || value == 0 {
+                return Err(EIO);
+            }
+            let cur = if o == offset_of!(user_regs_struct, cs) {
+                regs.cs
+            } else {
+                regs.ss
+            };
+            // NARF returns a thread to user mode in the mode it trapped in:
+            // a tracer cannot move it to the other one.
+            if value != cur {
+                return Err(EIO);
+            }
+        }
+        o if o == offset_of!(user_regs_struct, ds)
+            || o == offset_of!(user_regs_struct, es)
+            || o == offset_of!(user_regs_struct, fs)
+            || o == offset_of!(user_regs_struct, gs) =>
+        {
+            let value = u64::from(value as u16);
+            if invalid_selector(value) {
+                return Err(EIO);
+            }
+            let slot = match o {
+                o if o == offset_of!(user_regs_struct, ds) => &mut regs.ds,
+                o if o == offset_of!(user_regs_struct, es) => &mut regs.es,
+                o if o == offset_of!(user_regs_struct, fs) => &mut regs.fs,
+                _ => &mut regs.gs,
+            };
+            *slot = value;
+        }
+        o if o == offset_of!(user_regs_struct, eflags) => {
+            // `set_flags`: a TF the tracer sets is the thread's own from now
+            // on; one PTRACE_SINGLESTEP set stays while it steps.
+            let mut value = value;
+            if value & EFLAGS_TF != 0 {
+                *forced_tf = false;
+            } else if *forced_tf {
+                value |= EFLAGS_TF;
+            }
+            regs.eflags = (regs.eflags & !FLAG_MASK) | (value & FLAG_MASK);
+        }
+        o if o == offset_of!(user_regs_struct, fs_base)
+            || o == offset_of!(user_regs_struct, gs_base) =>
+        {
+            if value >= TASK_SIZE_MAX {
+                return Err(EIO);
+            }
+            if o == offset_of!(user_regs_struct, fs_base) {
+                regs.fs_base = value;
+            } else {
+                regs.gs_base = value;
+            }
+        }
+        o => bytes_of_mut(regs)[o..o + 8].copy_from_slice(&value.to_ne_bytes()),
+    }
+    Ok(())
+}
+
+/// Write `words` over the registers of `pid`'s trap from byte `pos` of
+/// `user_regs_struct` on: `genregs_set`, one `putreg` per word, which stops at
+/// the first that fails and keeps those before it. The rest of the regset is
+/// the thread's as it is.
+#[cfg(target_arch = "x86_64")]
+fn put_tracee_regs(pid: u64, pos: usize, words: &[u64]) -> Result<(), i64> {
+    let Some(mut regs) = get_tracee_regs(pid) else {
+        return Err(ESRCH);
+    };
+    let Some(mut forced_tf) = with_row(pid, |row| row.forced_tf) else {
+        return Err(ESRCH);
+    };
+    // `getreg` hid a forced TF; the state keeps it.
+    if forced_tf {
+        regs.eflags |= EFLAGS_TF;
+    }
+    let mut result = Ok(());
+    for (i, word) in words.iter().enumerate() {
+        result = putreg(&mut regs, &mut forced_tf, pos + i * 8, *word);
+        if result.is_err() {
+            break;
+        }
+    }
+    if !commit_tracee_regs(pid, regs, forced_tf) {
+        return Err(ESRCH);
+    }
+    result
+}
+
+/// Make `regs` the registers of `pid`'s trap: the saved state, the parts of
+/// the view the state does not hold, and the segment state.
+#[cfg(target_arch = "x86_64")]
+fn commit_tracee_regs(pid: u64, regs: user_regs_struct, forced_tf: bool) -> bool {
     let tid = pid_to_tid(pid);
-    let mut view = view_of(pid);
+    let Some((mut view, mut segs)) = with_row(pid, |row| (row.view, row.segs)) else {
+        return false;
+    };
     let written = crate::user_task::with_user_task_ctx(tid, |uctx| {
         // SAFETY: the tracee is in a trap, so nothing else writes its state.
         let state = unsafe { &mut *uctx.state.get() };
-        #[cfg(target_arch = "x86_64")]
-        {
-            state.r15 = regs.r15;
-            state.r14 = regs.r14;
-            state.r13 = regs.r13;
-            state.r12 = regs.r12;
-            state.rbp = regs.rbp;
-            state.rbx = regs.rbx;
-            state.r11 = regs.r11;
-            state.r10 = regs.r10;
-            state.r9 = regs.r9;
-            state.r8 = regs.r8;
-            match view.ret {
-                Some(_) => view.ret = Some(regs.rax),
-                None => state.rax = regs.rax,
-            }
-            // At a seccomp event stop Linux lets the tracer replace the
-            // pending syscall through orig_rax, which the resumed filter
-            // check reads back from the saved rax.
-            if view.syscall == Some(SyscallStop::Seccomp) {
-                state.rax = regs.orig_rax;
-            }
-            view.orig = regs.orig_rax;
-            state.rcx = regs.rcx;
-            state.rdx = regs.rdx;
-            state.rsi = regs.rsi;
-            state.rdi = regs.rdi;
-            state.rip = regs.rip.wrapping_sub(view.rewound);
-            state.rflags = regs.eflags;
-            state.rsp = regs.rsp;
-            uctx.pending_fs_base.store(regs.fs_base, Ordering::Release);
+        state.r15 = regs.r15;
+        state.r14 = regs.r14;
+        state.r13 = regs.r13;
+        state.r12 = regs.r12;
+        state.rbp = regs.rbp;
+        state.rbx = regs.rbx;
+        state.r11 = regs.r11;
+        state.r10 = regs.r10;
+        state.r9 = regs.r9;
+        state.r8 = regs.r8;
+        match view.ret {
+            Some(_) => view.ret = Some(regs.rax),
+            None => state.rax = regs.rax,
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            state.x = regs.regs;
-            if view.ret.is_some() {
-                view.ret = Some(regs.regs[0]);
-            }
-            state.sp = regs.sp;
-            state.pc = regs.pc.wrapping_sub(view.rewound);
-            state.spsr = regs.pstate;
-        }
+        view.orig = regs.orig_rax;
+        state.rcx = regs.rcx;
+        state.rdx = regs.rdx;
+        state.rsi = regs.rsi;
+        state.rdi = regs.rdi;
+        state.rip = regs.rip.wrapping_sub(view.rewound);
+        state.rflags = regs.eflags;
+        state.rsp = regs.rsp;
     })
     .is_some();
-    if written {
-        let _ = with_row(pid, |row| row.view = view);
+    if !written {
+        return false;
     }
-    written
+    let new_segs = Segs {
+        fs_base: regs.fs_base,
+        gs_base: regs.gs_base,
+        ds: regs.ds as u16,
+        es: regs.es as u16,
+        fs: regs.fs as u16,
+        gs: regs.gs as u16,
+        compat: segs.compat,
+        written: segs.written,
+    };
+    if new_segs != segs {
+        segs = Segs {
+            written: true,
+            ..new_segs
+        };
+    }
+    with_row(pid, |row| {
+        row.view = view;
+        row.segs = segs;
+        row.forced_tf = forced_tf;
+        row.written = true;
+    })
+    .is_some()
+}
+
+/// `gpr_set`: write `bytes` over the registers of `pid`'s trap from byte `pos`
+/// of `user_pt_regs` on. EINVAL, and nothing written, for a `pstate` that is
+/// not one of EL0 (`valid_native_regs`). A write of `x7` at a system-call stop
+/// is lost, as the stop restores it (`report_syscall`).
+#[cfg(not(target_arch = "x86_64"))]
+fn put_tracee_regs(pid: u64, pos: usize, bytes: &[u8]) -> Result<(), i64> {
+    /// `SPSR_EL1_AARCH64_RES0_BITS`.
+    const RES0: u64 = 0xFFFF_FFFF_0000_0000 | (0b11 << 26) | (0b11 << 22) | (0xFF << 13) | (1 << 5);
+    /// `PSR_MODE_MASK | PSR_MODE32_BIT | PSR_{D,A,I,F}_BIT`.
+    const NOT_EL0: u64 = 0xF | 0x10 | 0x3C0;
+    let Some(mut regs) = get_tracee_regs(pid) else {
+        return Err(ESRCH);
+    };
+    let Some((mut view, step)) = with_row(pid, |row| (row.view, row.stepping)) else {
+        return Err(ESRCH);
+    };
+    let end = core::cmp::min(pos + bytes.len(), core::mem::size_of::<user_regs_struct>());
+    if pos < end {
+        bytes_of_mut(&mut regs)[pos..end].copy_from_slice(&bytes[..end - pos]);
+    }
+    // `user_regs_reset_single_step`: SS follows PTRACE_SINGLESTEP.
+    if step {
+        regs.pstate |= SPSR_SS;
+    } else {
+        regs.pstate &= !SPSR_SS;
+    }
+    regs.pstate &= !RES0;
+    if regs.pstate & NOT_EL0 != 0 {
+        return Err(EINVAL);
+    }
+    let tid = pid_to_tid(pid);
+    let written = crate::user_task::with_user_task_ctx(tid, |uctx| {
+        // SAFETY: the tracee is in a trap, so nothing else writes its state.
+        let state = unsafe { &mut *uctx.state.get() };
+        let mut x = regs.regs;
+        if matches!(view.syscall, Some(SyscallStop::Entry | SyscallStop::Exit)) {
+            x[7] = state.x[7];
+        }
+        if view.ret.is_some() {
+            view.ret = Some(x[0]);
+            x[0] = state.x[0];
+        }
+        state.x = x;
+        state.sp = regs.sp;
+        state.pc = regs.pc.wrapping_sub(view.rewound);
+        state.spsr = regs.pstate;
+    })
+    .is_some();
+    if !written {
+        return Err(ESRCH);
+    }
+    with_row(pid, |row| {
+        row.view = view;
+        row.written = true;
+    });
+    Ok(())
 }
 
 /// `user_enable_single_step` / `user_disable_single_step`: the trap flag
-/// (`TF`, `PSTATE.SS`) in the saved state.
+/// (`TF`, `PSTATE.SS`) in the saved state. On x86_64 a TF the thread had set
+/// itself stays when the stepping ends (`TIF_FORCED_TF`).
 fn set_tracee_singlestep(pid: u64, on: bool) {
-    #[cfg(target_arch = "x86_64")]
-    const STEP: u64 = 1 << 8;
-    #[cfg(not(target_arch = "x86_64"))]
-    const STEP: u64 = 1 << 21;
-    crate::user_task::with_user_task_ctx(pid_to_tid(pid), |uctx| {
+    let Some(forced) = with_row(pid, |row| row.forced_tf) else {
+        return;
+    };
+    let mut forced_now = forced;
+    let changed = crate::user_task::with_user_task_ctx(pid_to_tid(pid), |uctx| {
         // SAFETY: the tracee is in a trap, so nothing else writes its state.
         let state = unsafe { &mut *uctx.state.get() };
         #[cfg(target_arch = "x86_64")]
-        let flags = &mut state.rflags;
+        let (flags, step) = (&mut state.rflags, EFLAGS_TF);
         #[cfg(not(target_arch = "x86_64"))]
-        let flags = &mut state.spsr;
+        let (flags, step) = (&mut state.spsr, SPSR_SS);
+        let before = *flags;
         if on {
-            *flags |= STEP;
-        } else {
-            *flags &= !STEP;
+            if cfg!(target_arch = "x86_64") && *flags & step == 0 {
+                forced_now = true;
+            }
+            *flags |= step;
+        } else if !cfg!(target_arch = "x86_64") || forced {
+            forced_now = false;
+            *flags &= !step;
         }
+        before != *flags
+    })
+    .unwrap_or(false);
+    with_row(pid, |row| {
+        row.stepping = on;
+        row.forced_tf = forced_now;
+        row.written |= changed;
     });
 }
 
@@ -1614,6 +2048,8 @@ fn ptrace_request(
             }
         }
         #[cfg(target_arch = "x86_64")]
+        // `arch_ptrace` on x86_64; arm64 has GETREGSET only.
+        #[cfg(target_arch = "x86_64")]
         PTRACE_GETREGS => {
             let Some(regs) = get_tracee_regs(pid) else {
                 return errno_ret(ESRCH);
@@ -1631,17 +2067,19 @@ fn ptrace_request(
             if unsafe { copy_from_user(bytes_of_mut(&mut regs), data) }.is_err() {
                 return errno_ret(EFAULT);
             }
-            if set_tracee_regs(pid, regs) {
-                ok(0)
-            } else {
-                errno_ret(ESRCH)
+            let words: Vec<u64> = bytes_of(&regs)
+                .chunks_exact(8)
+                .map(|w| u64::from_ne_bytes(w.try_into().unwrap_or([0; 8])))
+                .collect();
+            match put_tracee_regs(pid, 0, &words) {
+                Ok(()) => ok(0),
+                Err(e) => errno_ret(e),
             }
         }
         #[cfg(target_arch = "x86_64")]
         PTRACE_PEEKUSER => {
-            // x86 `arch_ptrace`: an aligned offset into `struct user`, whose
-            // `regs` come first; the rest reads 0 here (no FPU image there, no
-            // debug registers set). The word goes to `*data`.
+            // x86 `arch_ptrace`: an aligned offset into `struct user`: `regs`
+            // through `getreg`, and 0 for the rest. The word goes to `*data`.
             if addr % 8 != 0 || addr >= SIZEOF_STRUCT_USER {
                 return errno_ret(EIO);
             }
@@ -1658,19 +2096,18 @@ fn ptrace_request(
         }
         #[cfg(target_arch = "x86_64")]
         PTRACE_POKEUSER => {
-            // Only `regs` is writable; the debug registers are not supported.
-            if addr % 8 != 0 || addr as usize >= core::mem::size_of::<user_regs_struct>() {
+            // `regs` through `putreg`; the rest of `struct user` is EIO.
+            if addr % 8 != 0 || addr >= SIZEOF_STRUCT_USER {
                 return errno_ret(EIO);
             }
-            let Some(mut regs) = get_tracee_regs(pid) else {
-                return errno_ret(ESRCH);
-            };
-            let at = addr as usize;
-            bytes_of_mut(&mut regs)[at..at + 8].copy_from_slice(&data.to_ne_bytes());
-            if set_tracee_regs(pid, regs) {
-                ok(0)
+            let result = if (addr as usize) < core::mem::size_of::<user_regs_struct>() {
+                put_tracee_regs(pid, addr as usize, &[data])
             } else {
-                errno_ret(ESRCH)
+                Err(EIO)
+            };
+            match result {
+                Ok(()) => ok(0),
+                Err(e) => errno_ret(e),
             }
         }
         PTRACE_CONT | PTRACE_SINGLESTEP | PTRACE_SYSCALL => {
@@ -2024,27 +2461,42 @@ fn ptrace_getregset(pid: u64, addr: u64, data: u64) -> SyscallReturn {
     }
 }
 
-/// `ptrace_regset` for PTRACE_SETREGSET: NT_PRSTATUS, whole.
+/// `ptrace_regset` for PTRACE_SETREGSET of NT_PRSTATUS: a length that is not
+/// a whole number of words is EINVAL; past the regset it is cut to it; the
+/// registers it covers are written (`genregs_set`, `gpr_set`), and the length
+/// used goes back to the caller's iovec.
 fn ptrace_setregset(pid: u64, addr: u64, data: u64) -> SyscallReturn {
     let mut iov = [0u64; 2];
     // SAFETY: `data` is a user pointer, range-checked by copy_from_user.
     if unsafe { copy_from_user(bytes_of_mut(&mut iov), data) }.is_err() {
         return errno_ret(EFAULT);
     }
-    if addr as u32 as u64 != NT_PRSTATUS {
+    if addr as u32 as u64 != NT_PRSTATUS || iov[1] % 8 != 0 {
         return errno_ret(EINVAL);
     }
-    if (iov[1] as usize) < core::mem::size_of::<user_regs_struct>() {
-        return errno_ret(EINVAL);
-    }
-    let mut regs = user_regs_struct::default();
+    let len = core::cmp::min(iov[1] as usize, core::mem::size_of::<user_regs_struct>());
+    let mut buf = [0u8; core::mem::size_of::<user_regs_struct>()];
     // SAFETY: iov[0] is a user pointer, range-checked by copy_from_user.
-    if unsafe { copy_from_user(bytes_of_mut(&mut regs), iov[0]) }.is_err() {
+    if unsafe { copy_from_user(&mut buf[..len], iov[0]) }.is_err() {
         return errno_ret(EFAULT);
     }
-    if set_tracee_regs(pid, regs) {
-        ok(0)
-    } else {
-        errno_ret(ESRCH)
+    #[cfg(target_arch = "x86_64")]
+    let result = {
+        let words: Vec<u64> = buf[..len]
+            .chunks_exact(8)
+            .map(|w| u64::from_ne_bytes(w.try_into().unwrap_or([0; 8])))
+            .collect();
+        put_tracee_regs(pid, 0, &words)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let result = put_tracee_regs(pid, 0, &buf[..len]);
+    if let Err(e) = result {
+        return errno_ret(e);
+    }
+    iov[1] = len as u64;
+    // SAFETY: as above; the length goes back to the caller's iovec.
+    match unsafe { copy_to_user(data, bytes_of(&iov)) } {
+        Ok(_) => ok(0),
+        Err(_) => errno_ret(EFAULT),
     }
 }

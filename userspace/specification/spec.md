@@ -1693,6 +1693,28 @@ were queued, without taking them. `PTRACE_GET_SYSCALL_INFO` describes the system
 call of a syscall-entry, syscall-exit or seccomp stop, copies what fits in `addr`
 bytes, and returns the size of the whole description; like Linux it knows a
 syscall stop only by `PTRACE_O_TRACESYSGOOD`'s code.
+Registers that a tracer writes in a trap (`PTRACE_SETREGS`, `PTRACE_POKEUSER`,
+`PTRACE_SETREGSET`) are the ones the thread goes on with: it loads them into
+the frame it returns through as it leaves the trap, on its own kernel stack or
+through the saved user state alike. At a syscall-entry stop the number the stop
+shows (`orig_rax`; arm64 `x8`) is the call that is made, and -1 makes none, the
+call returning what the tracer left in `rax` (`x0`); at a syscall-exit stop
+`rax` (`x0`) is what the call returns. On x86_64 a write is checked as Linux's
+`putreg` checks it: a data selector must be null or a user one, `cs` and `ss`
+may not be null nor change the thread's mode, `fs_base` and `gs_base` stay
+below `TASK_SIZE_MAX`, and only the flags of `FLAG_MASK` change (a trap flag
+that `PTRACE_SINGLESTEP` set is hidden from reads and kept by writes). The
+first word refused ends `PTRACE_SETREGS` or `PTRACE_POKEUSER` with `EIO`, the
+words before it kept. `fs_base`, `gs_base` and `ds`, `es`, `fs`, `gs` read the
+thread's own, and what a tracer writes there the thread loads as it leaves the
+trap. On arm64 a `pstate` that is not EL0t with D, A, I and F clear is
+`EINVAL`, RES0 bits are cleared, SS follows `PTRACE_SINGLESTEP`, and x7, which
+a syscall stop shows as 0 at the entry and 1 at the exit, keeps its value.
+`PTRACE_SETREGSET` takes whole registers (`EINVAL`), no more than the regset
+has, and writes back the length it used. `PTRACE_EVENT_EXEC` shows the new
+program's registers (on x86_64 with execve in `orig_rax` and -ENOSYS in `rax`,
+as Linux's `elf_common_init` leaves them), and the program starts with what the
+tracer leaves there.
 Explicit stream shutdown publishes the same readiness notification as final
 descriptor close; a peer parked in an infinite poll/epoll wait wakes to
 `POLL_IN|POLL_HUP` and can consume EOF.

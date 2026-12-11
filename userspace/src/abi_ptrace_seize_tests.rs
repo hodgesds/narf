@@ -19,7 +19,7 @@ use crate::abi_tid_lookup_tests::{
 use crate::handlers::{sig_bit, signal_pending_of, task_fatal_signal_pending, SYSCALL_NUM_NONE};
 use crate::jobctl;
 use crate::ptrace::{
-    PTRACE_ATTACH, PTRACE_GETEVENTMSG, PTRACE_GETSIGINFO, PTRACE_GETSIGMASK,
+    PTRACE_ATTACH, PTRACE_CONT, PTRACE_GETEVENTMSG, PTRACE_GETSIGINFO, PTRACE_GETSIGMASK,
     PTRACE_GET_SYSCALL_INFO, PTRACE_INTERRUPT, PTRACE_LISTEN, PTRACE_O_EXITKILL,
     PTRACE_O_TRACESYSGOOD, PTRACE_PEEKSIGINFO, PTRACE_PEEKSIGINFO_SHARED, PTRACE_SEIZE,
     PTRACE_SETSIGINFO, PTRACE_SETSIGMASK, PTRACE_SYSCALL,
@@ -646,9 +646,11 @@ fn smoke_abi_ptrace_get_syscall_info() -> TestResult {
         }
         resume(PTRACE_SYSCALL)?;
         set_task(SIB_TASK);
-        let skipped = crate::ptrace::syscall_entry(&mut Frame::default(), NR, false);
+        let entry = crate::ptrace::syscall_entry(&mut Frame::default(), NR, false);
         set_task(FAKE_TASK);
-        if skipped || !crate::ptrace::is_task_ptrace_stopped(SIB_TASK) {
+        if entry != crate::ptrace::Entry::Run(NR)
+            || !crate::ptrace::is_task_ptrace_stopped(SIB_TASK)
+        {
             return Err("the thread did not stop at the entry of its system call");
         }
         info = [0xff; 88];
@@ -703,3 +705,437 @@ fn smoke_abi_ptrace_setoptions() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_setoptions);
+
+/// A system call of [`SIB_TASK`] with a whole register file: the context of a
+/// frame that the thread returns through, which takes what its tracer wrote.
+#[derive(Default)]
+struct RegFrame {
+    state: crate::user_task::UserState,
+    args: SyscallArgs,
+    ret: Option<SyscallReturn>,
+}
+
+impl RegFrame {
+    fn read_args(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        let a = [
+            self.state.rdi,
+            self.state.rsi,
+            self.state.rdx,
+            self.state.r10,
+            self.state.r8,
+            self.state.r9,
+        ];
+        #[cfg(not(target_arch = "x86_64"))]
+        let a = [
+            self.state.x[0],
+            self.state.x[1],
+            self.state.x[2],
+            self.state.x[3],
+            self.state.x[4],
+            self.state.x[5],
+        ];
+        self.args = SyscallArgs {
+            arg0: a[0],
+            arg1: a[1],
+            arg2: a[2],
+            arg3: a[3],
+            arg4: a[4],
+            arg5: a[5],
+        };
+    }
+
+    /// System call `nr` with `first` as its first argument.
+    fn syscall(nr: u64, first: u64) -> Self {
+        let mut frame = RegFrame::default();
+        #[cfg(target_arch = "x86_64")]
+        {
+            frame.state.rax = nr;
+            frame.state.rdi = first;
+            frame.state.rip = 0x40_1000;
+            frame.state.rflags = 0x202;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            frame.state.x[8] = nr;
+            frame.state.x[0] = first;
+            frame.state.x[7] = 0x77;
+            frame.state.pc = 0x40_1000;
+        }
+        frame.read_args();
+        frame
+    }
+}
+
+impl TrapContext for RegFrame {
+    fn args(&self) -> &SyscallArgs {
+        &self.args
+    }
+    fn set_return(&mut self, ret: SyscallReturn) {
+        self.ret = Some(ret);
+    }
+    fn pending_return(&self) -> Option<SyscallReturn> {
+        self.ret
+    }
+    fn user_rsp(&self) -> u64 {
+        0
+    }
+    fn rip(&self) -> u64 {
+        0x40_1000
+    }
+    fn set_rip(&mut self, _rip: u64) {}
+    fn redirect_to_kernel(&mut self, _rip: u64, _rsp: u64) -> bool {
+        false
+    }
+    unsafe fn save_user_state(&self, out: *mut u8) -> bool {
+        // SAFETY: the trait's contract: `out` holds a whole `UserState`.
+        unsafe { *(out as *mut crate::user_task::UserState) = self.state };
+        true
+    }
+    unsafe fn load_user_state(&mut self, src: *const u8) -> bool {
+        // SAFETY: the trait's contract: `src` is a whole `UserState`.
+        self.state = unsafe { *(src as *const crate::user_task::UserState) };
+        self.read_args();
+        true
+    }
+    fn returning_to_user(&self) -> bool {
+        true
+    }
+}
+
+/// The traced thread stops at the entry of system call `nr` of `frame`.
+fn enter(frame: &mut RegFrame, nr: u64) -> Result<(), &'static str> {
+    set_task(SIB_TASK);
+    let entry = crate::ptrace::syscall_entry(frame, nr, false);
+    set_task(FAKE_TASK);
+    if entry != crate::ptrace::Entry::Run(nr) || !crate::ptrace::is_task_ptrace_stopped(SIB_TASK) {
+        return Err("the thread did not stop at the entry of its system call");
+    }
+    Ok(())
+}
+
+/// The tracer lets the thread go with `request`, and it leaves the entry stop
+/// of `nr` in `frame`: what its system call comes to.
+fn leave_entry(
+    frame: &mut RegFrame,
+    nr: u64,
+    request: u64,
+) -> Result<crate::ptrace::Entry, &'static str> {
+    if ptrace(request, SIB_TID, 0, 0) != Some(0) {
+        return Err("the tracer could not resume the tracee");
+    }
+    set_task(SIB_TASK);
+    let entry = crate::ptrace::__test_entry_after_trap(frame, nr);
+    set_task(FAKE_TASK);
+    Ok(entry)
+}
+
+/// The tracer lets the thread go with `request`, and it leaves its trap in
+/// `frame`.
+fn leave(frame: &mut RegFrame, request: u64) -> Result<(), &'static str> {
+    if ptrace(request, SIB_TID, 0, 0) != Some(0) {
+        return Err("the tracer could not resume the tracee");
+    }
+    set_task(SIB_TASK);
+    let _ = crate::ptrace::__test_leave_trap(frame);
+    set_task(FAKE_TASK);
+    Ok(())
+}
+
+/// What the tracer writes in a trap is what the thread goes on with, through
+/// the frame it returns by: at the entry of a system call the call, its
+/// arguments, or none (`orig_ax` -1, with the `ax` the tracer left); at its
+/// exit what it returns (x86_64 `putreg`, `syscall_trace_enter`,
+/// `do_syscall_64`).
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ptrace_regs_reach_the_tracee() -> TestResult {
+    use crate::ptrace::{
+        user_regs_struct, Entry, PTRACE_GETREGS, PTRACE_PEEKUSER, PTRACE_POKEUSER, PTRACE_SETREGS,
+    };
+    use core::mem::offset_of;
+    const NR: u64 = 39; // getpid
+    const OTHER: u64 = 102; // getuid
+    let peek = |field: usize| {
+        let mut word = 0u64;
+        (ptrace(
+            PTRACE_PEEKUSER,
+            SIB_TID,
+            field as u64,
+            &mut word as *mut u64 as u64,
+        ) == Some(0))
+        .then_some(word)
+    };
+    let poke = |field: usize, value: u64| ptrace(PTRACE_POKEUSER, SIB_TID, field as u64, value);
+    with_tracee(|| {
+        trap_seized(0)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(NR, 1);
+        enter(&mut frame, NR)?;
+        let mut regs = user_regs_struct::default();
+        let at = &mut regs as *mut user_regs_struct as u64;
+        if ptrace(PTRACE_GETREGS, SIB_TID, 0, at) != Some(0)
+            || regs.orig_rax != NR
+            || regs.rax != ENOSYS as u64
+            || regs.rdi != 1
+            || regs.cs != 0x33
+        {
+            return Err("the entry stop does not show orig_rax, -ENOSYS and the arguments");
+        }
+        regs.orig_rax = OTHER;
+        regs.rdi = 7;
+        if ptrace(PTRACE_SETREGS, SIB_TID, 0, at) != Some(0) {
+            return Err("PTRACE_SETREGS failed at the entry stop");
+        }
+        if leave_entry(&mut frame, NR, PTRACE_SYSCALL)? != Entry::Run(OTHER)
+            || frame.args().arg0 != 7
+            || frame.state.rdi != 7
+        {
+            return Err("the thread did not make the call with the arguments its tracer left");
+        }
+        // orig_rax -1: no call, and what the tracer left in rax.
+        enter(&mut frame, OTHER)?;
+        if poke(offset_of!(user_regs_struct, orig_rax), u64::MAX) != Some(0)
+            || poke(offset_of!(user_regs_struct, rax), 1234) != Some(0)
+        {
+            return Err("PTRACE_POKEUSER failed at the entry stop");
+        }
+        if leave_entry(&mut frame, OTHER, PTRACE_SYSCALL)? != Entry::Skip
+            || frame.ret.map(|r| r.value) != Some(1234)
+        {
+            return Err("orig_rax -1 did not skip the call with the tracer's rax");
+        }
+        // Its exit stop shows -1 and the result; what the tracer leaves in
+        // rax is what it returns.
+        set_task(SIB_TASK);
+        crate::ptrace::syscall_exit(&mut frame, OTHER, None);
+        set_task(FAKE_TASK);
+        if peek(offset_of!(user_regs_struct, orig_rax)) != Some(u64::MAX)
+            || peek(offset_of!(user_regs_struct, rax)) != Some(1234)
+        {
+            return Err("the exit stop of a skipped call does not show -1 and its rax");
+        }
+        if poke(offset_of!(user_regs_struct, rax), 9) != Some(0)
+            || poke(offset_of!(user_regs_struct, rip), 0x40_2000) != Some(0)
+        {
+            return Err("PTRACE_POKEUSER failed at the exit stop");
+        }
+        leave(&mut frame, PTRACE_SYSCALL)?;
+        if frame.ret.map(|r| r.value) != Some(9) || frame.state.rip != 0x40_2000 {
+            return Err("the thread did not return what its tracer left at the exit stop");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_regs_reach_the_tracee);
+
+/// x86_64 `putreg` checks what it is given: a selector must be a user one,
+/// `cs` and `ss` not null, a base below `TASK_SIZE_MAX`; the flags take only
+/// `FLAG_MASK`. `fs_base` and `gs_base` read back what was written, and the
+/// thread loads them when it leaves its trap.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ptrace_putreg_checks_segments_and_flags() -> TestResult {
+    use crate::ptrace::{user_regs_struct, PTRACE_PEEKUSER, PTRACE_POKEUSER};
+    use core::mem::offset_of;
+    let peek = |field: usize| {
+        let mut word = 0u64;
+        (ptrace(
+            PTRACE_PEEKUSER,
+            SIB_TID,
+            field as u64,
+            &mut word as *mut u64 as u64,
+        ) == Some(0))
+        .then_some(word)
+    };
+    let poke = |field: usize, value: u64| ptrace(PTRACE_POKEUSER, SIB_TID, field as u64, value);
+    with_tracee(|| {
+        trap_seized(0)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(39, 0);
+        enter(&mut frame, 39)?;
+        if poke(offset_of!(user_regs_struct, fs_base), 0x7f00_0000_1000) != Some(0)
+            || poke(offset_of!(user_regs_struct, gs_base), 0x5000) != Some(0)
+            || peek(offset_of!(user_regs_struct, fs_base)) != Some(0x7f00_0000_1000)
+            || peek(offset_of!(user_regs_struct, gs_base)) != Some(0x5000)
+        {
+            return Err("fs_base and gs_base do not read back what was written");
+        }
+        if poke(offset_of!(user_regs_struct, fs_base), 1 << 47) != Some(EIO)
+            || poke(offset_of!(user_regs_struct, gs_base), u64::MAX) != Some(EIO)
+        {
+            return Err("a base past user space is not EIO");
+        }
+        if poke(offset_of!(user_regs_struct, ds), 0x10) != Some(EIO)
+            || poke(offset_of!(user_regs_struct, cs), 0) != Some(EIO)
+            || poke(offset_of!(user_regs_struct, ss), 0) != Some(EIO)
+            || poke(offset_of!(user_regs_struct, fs), 0x2b) != Some(0)
+            || peek(offset_of!(user_regs_struct, fs)) != Some(0x2b)
+        {
+            return Err("putreg did not check the selectors");
+        }
+        // IOPL 3 and IF clear are not the tracer's to set.
+        if poke(offset_of!(user_regs_struct, eflags), 0x3001) != Some(0)
+            || peek(offset_of!(user_regs_struct, eflags)) != Some(0x203)
+        {
+            return Err("the flags took more than FLAG_MASK");
+        }
+        if poke(SIZEOF_USER_REGS as usize + 8, 1) != Some(EIO) {
+            return Err("a write past the registers of struct user is not EIO");
+        }
+        leave(&mut frame, PTRACE_CONT)?;
+        if frame.state.rflags != 0x203 {
+            return Err("the thread did not go on with the flags its tracer left");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ptrace_putreg_checks_segments_and_flags
+);
+
+#[cfg(target_arch = "x86_64")]
+const SIZEOF_USER_REGS: u64 = core::mem::size_of::<crate::ptrace::user_regs_struct>() as u64;
+
+/// arm64 `gpr_set`: a `pstate` that is not EL0's is EINVAL and changes
+/// nothing; x7, which a system-call stop shows as 0 at the entry, keeps its
+/// value whatever the tracer writes there (`report_syscall`); the other
+/// registers are what the thread goes on with.
+#[cfg(target_arch = "aarch64")]
+fn smoke_abi_ptrace_regs_reach_the_tracee() -> TestResult {
+    use crate::ptrace::{user_regs_struct, Entry, NT_PRSTATUS, PTRACE_GETREGSET, PTRACE_SETREGSET};
+    const NR: u64 = 172; // getpid
+    with_tracee(|| {
+        trap_seized(0)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(NR, 1);
+        enter(&mut frame, NR)?;
+        let mut regs = user_regs_struct::default();
+        let mut iov = [&mut regs as *mut user_regs_struct as u64, 34 * 8];
+        let at = iov.as_mut_ptr() as u64;
+        if ptrace(PTRACE_GETREGSET, SIB_TID, NT_PRSTATUS, at) != Some(0)
+            || regs.regs[7] != 0
+            || regs.regs[0] != 1
+            || regs.pc != 0x40_1000
+        {
+            return Err("the entry stop does not show x0 and x7 = 0");
+        }
+        regs.pstate = 0x5; // EL1h
+        if ptrace(PTRACE_SETREGSET, SIB_TID, NT_PRSTATUS, at) != Some(EINVAL) {
+            return Err("a pstate that is not EL0's is not EINVAL");
+        }
+        regs.pstate = 0;
+        regs.regs[7] = 55;
+        regs.regs[1] = 3;
+        iov[1] = 34 * 8 + 4;
+        if ptrace(PTRACE_SETREGSET, SIB_TID, NT_PRSTATUS, at) != Some(EINVAL) {
+            return Err("a length that is not whole words is not EINVAL");
+        }
+        iov[1] = 64 * 8;
+        if ptrace(PTRACE_SETREGSET, SIB_TID, NT_PRSTATUS, at) != Some(0) || iov[1] != 34 * 8 {
+            return Err("PTRACE_SETREGSET did not cut the length to the regset");
+        }
+        if leave_entry(&mut frame, NR, PTRACE_SYSCALL)? != Entry::Run(NR)
+            || frame.state.x[7] != 0x77
+            || frame.args().arg1 != 3
+        {
+            return Err("the thread did not go on with what its tracer left, x7 aside");
+        }
+        // The exit stop shows the result in x0 and 1 in x7; what the tracer
+        // leaves in x0 is what the call returns.
+        frame.ret = Some(SyscallReturn::ok(5));
+        set_task(SIB_TASK);
+        crate::ptrace::syscall_exit(&mut frame, NR, None);
+        set_task(FAKE_TASK);
+        iov[1] = 34 * 8;
+        if ptrace(PTRACE_GETREGSET, SIB_TID, NT_PRSTATUS, at) != Some(0)
+            || regs.regs[0] != 5
+            || regs.regs[7] != 1
+        {
+            return Err("the exit stop does not show the result and x7 = 1");
+        }
+        regs.regs[0] = 9;
+        if ptrace(PTRACE_SETREGSET, SIB_TID, NT_PRSTATUS, at) != Some(0) {
+            return Err("PTRACE_SETREGSET failed at the exit stop");
+        }
+        leave(&mut frame, PTRACE_CONT)?;
+        if frame.ret.map(|r| r.value) != Some(9) || frame.state.x[7] != 0x77 {
+            return Err("the call did not return what its tracer left in x0");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_regs_reach_the_tracee);
+
+/// PTRACE_EVENT_EXEC shows the registers `start_thread` gives the new program
+/// (x86_64 keeps execve in `orig_rax` and the -ENOSYS of its entry in `rax`;
+/// arm64 clears them all), and the program starts with what the tracer leaves
+/// in them.
+fn smoke_abi_ptrace_exec_event_shows_the_new_image() -> TestResult {
+    use crate::ptrace::{user_regs_struct, NT_PRSTATUS, PTRACE_GETREGSET, PTRACE_O_TRACEEXEC};
+    const ENTRY: u64 = 0x40_5000;
+    const SP: u64 = 0x7ff0_0000;
+    with_tracee(|| {
+        trap_seized(PTRACE_O_TRACEEXEC)?;
+        resume(PTRACE_CONT)?;
+        #[cfg(target_arch = "x86_64")]
+        let mut frame = {
+            let mut frame = RegFrame::syscall(59, 0x1234);
+            frame.state.rbx = 7;
+            frame.state.r12 = 9;
+            frame
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let mut frame = RegFrame::syscall(221, 0x1234);
+        set_task(SIB_TASK);
+        let _ = crate::handlers::__test_report_exec_with_image(&mut frame, ENTRY, SP, SIB_TID);
+        set_task(FAKE_TASK);
+        if !crate::ptrace::is_task_ptrace_stopped(SIB_TASK) {
+            return Err("the exec did not stop with PTRACE_EVENT_EXEC");
+        }
+        let mut regs = user_regs_struct::default();
+        let mut iov = [
+            &mut regs as *mut user_regs_struct as u64,
+            core::mem::size_of::<user_regs_struct>() as u64,
+        ];
+        if ptrace(
+            PTRACE_GETREGSET,
+            SIB_TID,
+            NT_PRSTATUS,
+            iov.as_mut_ptr() as u64,
+        ) != Some(0)
+        {
+            return Err("PTRACE_GETREGSET failed at the exec event");
+        }
+        #[cfg(target_arch = "x86_64")]
+        if regs.rip != ENTRY
+            || regs.rsp != SP
+            || regs.rax != ENOSYS as u64
+            || regs.orig_rax != 59
+            || regs.rbx != 0
+            || regs.r12 != 0
+            || regs.rdi != 0
+            || regs.eflags != 0x202
+            || regs.cs != 0x33
+        {
+            return Err("the exec event does not show the new program's registers");
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        if regs.pc != ENTRY
+            || regs.sp != SP
+            || regs.regs[0] != 0
+            || regs.regs[7] != 0
+            || regs.regs[8] != 0
+            || regs.pstate != 0
+        {
+            return Err("the exec event does not show the new program's registers");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ptrace_exec_event_shows_the_new_image
+);

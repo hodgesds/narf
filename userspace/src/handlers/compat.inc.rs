@@ -4168,6 +4168,56 @@ impl ExecImage {
     }
 }
 
+/// The tracer's reports of an exec (`ptrace_report_exec`) for the running
+/// thread, which is about to start the new image at `entry` on the stack
+/// `sp`: the context it trapped through takes the registers `start_thread`
+/// gives the image, the reports show them, and what the tracer leaves in them
+/// is kept in the thread's saved state for the jump into the image. False if
+/// the context has no user frame to take them, and nothing was reported.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn report_exec_with_image(ctx: &mut dyn TrapContext, entry: u64, sp: u64, old_tid: u64) -> bool {
+    let mut state = narf_scheduler::UserState::default();
+    #[cfg(target_arch = "x86_64")]
+    {
+        // `start_thread_common`: the flags are X86_EFLAGS_IF, every other
+        // register 0.
+        state.rip = entry;
+        state.rsp = sp;
+        state.rflags = 0x202;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        state.pc = entry;
+        state.sp = sp;
+        state.spsr = narf_arch::aarch64::user_mode::USER_SPSR;
+    }
+    state.valid = 1;
+    // SAFETY: a whole, initialised `UserState` of this arch.
+    if !unsafe { ctx.load_user_state(core::ptr::addr_of!(state).cast()) } {
+        return false;
+    }
+    crate::ptrace::ptrace_report_exec(ctx, old_tid);
+    let task = current_task_id();
+    crate::user_task::with_user_task_ctx(task, |uctx| {
+        // SAFETY: the running thread's own context; `state` is a whole
+        // `UserState`.
+        unsafe { ctx.save_user_state(uctx.state.get() as *mut u8) }
+    })
+    .unwrap_or(false)
+}
+
+/// Test-only: [`report_exec_with_image`] for the running thread.
+#[doc(hidden)]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn __test_report_exec_with_image(
+    ctx: &mut dyn TrapContext,
+    entry: u64,
+    sp: u64,
+    old_tid: u64,
+) -> bool {
+    report_exec_with_image(ctx, entry, sp, old_tid)
+}
+
 /// The second half of execve, from `begin_new_exec` on: replace the program of
 /// the process whose only thread is `task`, the current task. With per-task
 /// kernel stacks this ends in the new image and does not return.
@@ -4254,12 +4304,6 @@ pub(crate) fn exec_commit(
     // the binary actually being mapped (the interpreter for scripts).
     set_proc_exe_image(task, &cur_path, exe);
     set_proc_image_mappings(task, &new_proc.loaded_mappings, &cur_path);
-
-    // Tell the tracer the exec happened — the exec report AND the execve
-    // syscall-exit stop, in whichever order this tracer's options ask for.
-    // Placed after the point of no return and before the jump into the new
-    // image, matching where Linux's own reports sit. See `ptrace_report_exec`.
-    crate::ptrace::ptrace_report_exec(ctx, old_tid);
 
 
     // Step 5: swap the scheduler slot's AS Arc. Without this the
@@ -4404,9 +4448,32 @@ pub(crate) fn exec_commit(
         // (`/proc/narf/mm_orphans`).
         #[cfg(target_arch = "x86_64")]
         narf_scheduler::stackful::note_abandoned_stack();
+        // Tell the tracer the exec happened — the exec report AND the execve
+        // syscall-exit stop, in whichever order this tracer's options ask
+        // for — once the new image is in place, with its registers
+        // (`start_thread` comes before both on Linux), and start it with what
+        // the tracer left in them.
+        let traced = crate::ptrace::is_traced(task) && report_exec_with_image(ctx, entry, rsp, old_tid);
         let top = narf_scheduler::stackful::current_stackful_stack_top();
         // This jump skips the syscall return path and its CPU-time hook.
         narf_scheduler::cputime::user_enter();
+        if traced {
+            if let Some(uctx) = crate::user_task::current_user_task() {
+                // SAFETY: the task's own context, which holds the registers
+                // its tracer left; not on the stack the jump resets.
+                let state = unsafe { (*uctx).state.get() as *const narf_scheduler::UserState };
+                #[cfg(target_arch = "x86_64")]
+                if ia32 {
+                    // SAFETY: as below, in compatibility mode.
+                    unsafe {
+                        narf_arch::x86_64::user_mode::enter_user_mode_compat_resume_at_top(state, top)
+                    };
+                }
+                // SAFETY: new AS active; the state is the new image's, as the
+                // tracer left it; resets the kernel stack to this task's top.
+                unsafe { narf_scheduler::enter_user_mode_resume_at_top(state, top) };
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         if ia32 {
             // SAFETY: as below; the loader mapped entry/rsp below 4 GiB. CS =
@@ -4420,6 +4487,9 @@ pub(crate) fn exec_commit(
         // exception stack to this task's top and enters the new image.
         unsafe { narf_scheduler::enter_user_mode_at_top(entry, rsp, top) };
     }
+
+    // Tell the tracer the exec happened (see the own-stack path above).
+    crate::ptrace::ptrace_report_exec(ctx, old_tid);
 
     // Step 6: package the new image into an ExecRequest and
     // publish via the calling task's UserTaskCtx so the polling

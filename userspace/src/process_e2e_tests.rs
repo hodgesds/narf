@@ -5321,7 +5321,7 @@ fn smoke_process_ptrace_syscall_stop() -> TestResult {
         args: SyscallArgs::default(),
         ret: None,
     };
-    if syscall_entry(&mut cctx, SYS_GETPID, false) {
+    if syscall_entry(&mut cctx, SYS_GETPID, false) != crate::ptrace::Entry::Run(SYS_GETPID) {
         cleanup();
         return TestResult::Fail("the entry stop skipped the call");
     }

@@ -109,6 +109,25 @@ pub trait TrapContext {
         false
     }
 
+    /// The reverse of [`Self::save_user_state`]: make the `UserState` at
+    /// `src` the user registers this context returns with (GPRs, the
+    /// instruction and stack pointers, the flags), and read the system-call
+    /// arguments from them again. A tracer changes a stopped thread's
+    /// registers in its saved state; this is how the change reaches the frame
+    /// the thread returns through, as Linux's tracer writes `pt_regs`.
+    /// Returns `false` where the context has no such frame, and then changes
+    /// nothing.
+    ///
+    /// The caller has checked what the registers may be: user-mode flags and
+    /// a user-mode `PSTATE`.
+    ///
+    /// # Safety
+    /// `src` must point at a readable, initialised `UserState` of the
+    /// calling arch.
+    unsafe fn load_user_state(&mut self, _src: *const u8) -> bool {
+        false
+    }
+
     /// True if the context is returning to user mode (CPL=3).
     fn returning_to_user(&self) -> bool {
         false
@@ -203,6 +222,11 @@ macro_rules! forward_trap_context {
             // SAFETY: forwarded unchanged; the caller upholds the trait's
             // contract for `out`.
             unsafe { self.$inner.save_user_state(out) }
+        }
+        unsafe fn load_user_state(&mut self, src: *const u8) -> bool {
+            // SAFETY: forwarded unchanged; the caller upholds the trait's
+            // contract for `src`.
+            unsafe { self.$inner.load_user_state(src) }
         }
         fn returning_to_user(&self) -> bool {
             self.$inner.returning_to_user()
@@ -4816,15 +4840,28 @@ pub fn kernel_syscall_entry_plain_with_state(
         crate::user_task::current_user_task()
     };
     // `syscall_trace_enter`: the PTRACE_SYSCALL entry stop comes before
-    // seccomp and before the call, unknown numbers included. A SIGKILL that
-    // came during it skips the call, which then returns -ENOSYS.
-    if !user_state.is_null()
-        && crate::ptrace::syscall_entry(&mut ctx, u64::from(num), reissued_after_park())
-    {
-        ctx.set_return(SyscallReturn::not_implemented());
-        syscall_exit_work(&mut ctx, num, entry_rip, in_syscall);
-        return ctx.ret;
-    }
+    // seccomp and before the call, unknown numbers included. The call made is
+    // the one the tracer left in `orig_ax`, with the arguments it left; -1,
+    // or a SIGKILL that came during the stop, makes none.
+    let num = if user_state.is_null() {
+        num
+    } else {
+        match crate::ptrace::syscall_entry(&mut ctx, u64::from(num), reissued_after_park()) {
+            crate::ptrace::Entry::Skip => {
+                syscall_exit_work(&mut ctx, num, entry_rip, in_syscall);
+                return ctx.ret;
+            }
+            crate::ptrace::Entry::Run(nr) => match u32::try_from(nr) {
+                Ok(nr) => nr,
+                // Not a number any table has: -ENOSYS (`do_syscall_64`).
+                Err(_) => {
+                    ctx.set_return(SyscallReturn::not_implemented());
+                    syscall_exit_work(&mut ctx, num, entry_rip, in_syscall);
+                    return ctx.ret;
+                }
+            },
+        }
+    };
     let effective_num = if !user_state.is_null() {
         let Some(nr) = crate::seccomp::secure_computing(&mut ctx, num) else {
             syscall_exit_work(&mut ctx, num, entry_rip, in_syscall);
@@ -5089,10 +5126,8 @@ fn syscall_exit_work(
         }
         crate::handlers::default_signal_delivery_restart_pending(ctx, nr);
     } else {
-        // The stop does not change what the call returns.
-        let ret = ctx.ret;
+        // What the call returns is what the tracer leaves in `ax`.
         crate::ptrace::syscall_exit(ctx, u64::from(nr), None);
-        ctx.set_return(ret);
         crate::handlers::default_signal_delivery_after_syscall(ctx, nr);
     }
     if ctx.rip() != entry_rip.wrapping_sub(2) {
@@ -5254,6 +5289,45 @@ impl TrapContext for ArgsOnlyCtx {
             // RIP re-dispatches the same syscall).
             core::ptr::copy_nonoverlapping(self.user_state, out, 152);
         }
+        true
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn load_user_state(&mut self, src: *const u8) -> bool {
+        if self.user_state.is_null() || src.is_null() {
+            return false;
+        }
+        // SAFETY: `user_state` is the live kernel-stack snapshot the exit asm
+        // returns through; the caller guarantees `src` is a whole `UserState`.
+        let (state, src) = unsafe {
+            (
+                &mut *(self.user_state as *mut narf_scheduler::UserState),
+                &*(src as *const narf_scheduler::UserState),
+            )
+        };
+        // Linux's `FLAG_MASK`: the flags a tracer may change. IF, IOPL and
+        // the rest stay as the system call entered.
+        const USER_FLAGS: u64 = 0x0005_4DD5;
+        let valid = state.valid;
+        let flags = state.rflags;
+        *state = *src;
+        state.rflags = (src.rflags & USER_FLAGS) | (flags & !USER_FLAGS);
+        // `sysretq` loads rip from rcx and the flags from r11: a tracer that
+        // left them apart needs the full-register `iretq` exit, as Linux's
+        // `do_syscall_64` takes IRET when `cx != ip || r11 != flags`.
+        state.valid = if state.rcx != state.rip || state.r11 != state.rflags {
+            2
+        } else {
+            valid
+        };
+        self.args = SyscallArgs {
+            arg0: state.rdi,
+            arg1: state.rsi,
+            arg2: state.rdx,
+            arg3: state.r10,
+            arg4: state.r8,
+            arg5: state.r9,
+        };
         true
     }
 
