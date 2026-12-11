@@ -842,7 +842,6 @@ fn restore_none_cpu_provider() {
         ac_adapter: None,
         lid: None,
         battery: None,
-        extra_batteries: None,
         cpu_temp_mc: Some(Arc::new(|| None)),
         gpu_temp_mc: None,
     };

@@ -421,7 +421,7 @@ mod tests {
         let providers = crate::service::StateProviders {
             battery: Some(Arc::new(move || {
                 let (info, state) = bat.lock().clone();
-                Some((info, state))
+                alloc::vec![(info, state)]
             })),
             ac_adapter: Some(Arc::new(move || Some(*acr.lock()))),
             ..Default::default()

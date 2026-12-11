@@ -4544,9 +4544,8 @@ fn smoke_power_service_snapshot_fusion_and_drain() -> TestResult {
     let providers = StateProviders {
         ac_adapter: Some(Arc::new(|| Some(AcAdapterState::Online))),
         lid: Some(Arc::new(|| Some(LidState::Open))),
-        battery: Some(Arc::new(|| Some(service_test_battery(false)))),
+        battery: Some(Arc::new(|| alloc::vec![service_test_battery(false)])),
         cpu_temp_mc: Some(Arc::new(|| Some(55_000))),
-        extra_batteries: None,
         gpu_temp_mc: None,
     };
     if service::register_state_providers(&cap, providers).is_err() {
@@ -4601,7 +4600,7 @@ fn smoke_power_service_critical_battery_warning_edge() -> TestResult {
     let providers = StateProviders {
         ac_adapter: Some(Arc::new(|| Some(AcAdapterState::Offline))),
         battery: Some(Arc::new(move || {
-            Some(service_test_battery(crit.load(Ordering::Acquire)))
+            alloc::vec![service_test_battery(crit.load(Ordering::Acquire))]
         })),
         ..Default::default()
     };
@@ -4659,9 +4658,9 @@ fn smoke_power_service_transient_battery_failure_keeps_latch() -> TestResult {
         ac_adapter: Some(Arc::new(|| Some(AcAdapterState::Offline))),
         battery: Some(Arc::new(move || {
             if fail.load(Ordering::Acquire) {
-                None
+                alloc::vec![]
             } else {
-                Some(service_test_battery(true))
+                alloc::vec![service_test_battery(true)]
             }
         })),
         ..Default::default()
@@ -4720,8 +4719,9 @@ fn smoke_power_service_reads_extra_batteries() -> TestResult {
     let cap = bootstrap_power_authority();
     let providers = StateProviders {
         ac_adapter: Some(Arc::new(|| Some(AcAdapterState::Offline))),
-        battery: Some(Arc::new(|| Some(service_test_battery(false)))),
-        extra_batteries: Some(Arc::new(|| alloc::vec![service_test_battery(true)])),
+        battery: Some(Arc::new(|| {
+            alloc::vec![service_test_battery(false), service_test_battery(true)]
+        })),
         ..Default::default()
     };
     if service::register_state_providers(&cap, providers).is_err() {
@@ -4791,7 +4791,7 @@ fn smoke_power_monitor_poll_feeds_lid_close_to_policy() -> TestResult {
                 LidState::Open
             })
         })),
-        battery: Some(Arc::new(|| Some(service_test_battery(false)))),
+        battery: Some(Arc::new(|| alloc::vec![service_test_battery(false)])),
         ..Default::default()
     };
     if service::register_state_providers(&cap, providers).is_err() {
@@ -4945,7 +4945,7 @@ fn smoke_power_monitor_poll_fires_critical_warning_and_caches_latest() -> TestRe
     let providers = StateProviders {
         ac_adapter: Some(Arc::new(|| Some(AcAdapterState::Offline))),
         battery: Some(Arc::new(move || {
-            Some(service_test_battery(crit.load(Ordering::Acquire)))
+            alloc::vec![service_test_battery(crit.load(Ordering::Acquire))]
         })),
         ..Default::default()
     };
@@ -5011,7 +5011,7 @@ fn smoke_power_monitor_first_poll_seeds_baseline() -> TestResult {
     let providers = StateProviders {
         ac_adapter: Some(Arc::new(|| Some(AcAdapterState::Online))),
         lid: Some(Arc::new(|| Some(LidState::Closed))),
-        battery: Some(Arc::new(|| Some(service_test_battery(false)))),
+        battery: Some(Arc::new(|| alloc::vec![service_test_battery(false)])),
         ..Default::default()
     };
     if service::register_state_providers(&cap, providers).is_err() {

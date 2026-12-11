@@ -2864,9 +2864,15 @@ unknown, never a stale or fabricated value. A system on which
 nothing reads GPU sensors therefore has no `gpu_temp_mc`. Navi31's SMU throttling-interrupt counter is likewise not live counting: it will count (`amdgpu_navi31_thermal::Status::throttling`) once the platform run loop lands and drives `Monitor::handle`, but today no production caller of it exists and the counter stays zero — wired code awaiting its activator. Throttler start/stop transitions are not logged: Linux logs nothing on throttle interrupts for Navi22/31/48 and never logs a stop anywhere, so the gap stands as Linux parity — no transition logging and no periodic diffing.
 
 The platform battery provider behind `StateProviders.battery`
-is itself multi-source. The composition root
-(`drivers/platform` power-service wiring) evaluates the ACPI
-control-method battery (`PNP0C0A`) through the shared info
+returns a list of readable packs from one inventory. Its first entry
+supplies the primary info and state; subsequent entries populate
+`extra_batteries` and also participate in the critical-low warning.
+The composition root (`drivers/platform` power-service wiring)
+checks each ACPI control-method battery (`PNP0C0A`) for presence,
+preferring `BAT0` and otherwise ordering by full namespace path.
+A missing or unreadable pack does not hide any other pack, and a
+failed read is not grounds to switch transports. Each present pack
+is evaluated through the shared info
 path (`narf_power::battery::BatteryDevice::info`: `_BIX` first,
 `_BIF` fallback, `_BST` for live state) — the same path the
 sysfs bridge reads, so the snapshot and sysfs cannot disagree
