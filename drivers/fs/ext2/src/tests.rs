@@ -1398,11 +1398,175 @@ fn smoke_ext2_mmap_store_updates_times() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_mmap_store_updates_times);
 
+/// Writeback data I/O does not hold the volume update lock: while one
+/// folio's device write is held at the gate, a metadata operation on
+/// the volume (chmod, which takes `inode_update_lock`) still
+/// completes. Linux holds no filesystem lock across `->writepages`
+/// data I/O; the lock is only for resolving the folio's blocks.
+fn smoke_ext2_writeback_data_io_releases_volume_lock() -> TestResult {
+    use alloc::boxed::Box;
+    use core::future::Future;
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Poll};
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = GatedCountingBlock::new(build_ext2_image(b"page cache"));
+    let volume = match poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let file = match poll_once(volume.root().lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    // Dirty one mapped page; the write itself is not gated.
+    if !matches!(poll_once(file.write(0, b"X")), Some(Ok(1))) {
+        return TestResult::Fail("the dirtying write failed");
+    }
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    // Hold the writeback data write at the device.
+    device.write_held.store(true, Ordering::Release);
+    device.hold_next_write.store(true, Ordering::Release);
+    let mut sync = Box::pin(file.fsync(false));
+    if !matches!(sync.as_mut().poll(&mut cx), Poll::Pending) {
+        return TestResult::Fail("fsync completed while its data write was held");
+    }
+    // A metadata operation takes the volume update lock: it must not
+    // wait for the held data write.
+    let mut chmod = Box::pin(file.set_perms(0o600));
+    if !matches!(chmod.as_mut().poll(&mut cx), Poll::Ready(Ok(()))) {
+        return TestResult::Fail("chmod waited on writeback data I/O");
+    }
+    drop(chmod);
+    device.write_held.store(false, Ordering::Release);
+    let mut finished = false;
+    for _ in 0..32 {
+        if let Poll::Ready(r) = sync.as_mut().poll(&mut cx) {
+            if r.is_err() {
+                return TestResult::Fail("fsync failed after the gate opened");
+            }
+            finished = true;
+            break;
+        }
+    }
+    if !finished {
+        return TestResult::Fail("fsync never finished after the gate opened");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_writeback_data_io_releases_volume_lock
+);
+
+/// A truncate racing writeback waits for the folio under writeback
+/// before freeing its blocks, and moves mtime and ctime (Linux
+/// `do_truncate` sets ATTR_MTIME | ATTR_CTIME, even at the same size).
+fn smoke_ext2_truncate_waits_writeback_and_moves_times() -> TestResult {
+    use alloc::boxed::Box;
+    use core::future::Future;
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Poll};
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const OLD: u32 = 1_700_000_000;
+    let device = GatedCountingBlock::new(build_ext2_image(b"page cache"));
+    let volume = match poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let file = match poll_once(volume.root().lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    let mut inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not read the file inode"),
+    };
+    inode.ctime = OLD;
+    inode.mtime = OLD;
+    if !matches!(poll_once(volume.write_inode(12, &inode)), Some(Ok(()))) {
+        return TestResult::Fail("could not backdate the file inode");
+    }
+    if !matches!(poll_once(file.write(0, b"X")), Some(Ok(1))) {
+        return TestResult::Fail("the dirtying write failed");
+    }
+    // The write moved the times; backdate again so the truncate has
+    // stale times to move. The cached inode follows the write funnel.
+    let mut inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not re-read the file inode"),
+    };
+    inode.ctime = OLD;
+    inode.mtime = OLD;
+    if !matches!(poll_once(volume.write_inode(12, &inode)), Some(Ok(()))) {
+        return TestResult::Fail("could not re-backdate the file inode");
+    }
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    device.write_held.store(true, Ordering::Release);
+    device.hold_next_write.store(true, Ordering::Release);
+    let mut sync = Box::pin(file.fsync(false));
+    if !matches!(sync.as_mut().poll(&mut cx), Poll::Pending) {
+        return TestResult::Fail("fsync completed while its data write was held");
+    }
+    // Truncate to zero must wait for the held folio, not free its
+    // block under the in-flight write.
+    let t0 = Ext2Volume::<GatedCountingBlock>::now_secs();
+    let mut truncate = Box::pin(file.truncate(0));
+    if !matches!(truncate.as_mut().poll(&mut cx), Poll::Pending) {
+        return TestResult::Fail("truncate freed blocks under in-flight writeback");
+    }
+    device.write_held.store(false, Ordering::Release);
+    let mut finished = false;
+    for _ in 0..32 {
+        let sync_done = matches!(sync.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        if let Poll::Ready(r) = truncate.as_mut().poll(&mut cx) {
+            if r.is_err() {
+                return TestResult::Fail("truncate failed after the gate opened");
+            }
+            finished = sync_done;
+            break;
+        }
+    }
+    if !finished {
+        return TestResult::Fail("truncate or fsync never finished after the gate opened");
+    }
+    let t1 = Ext2Volume::<GatedCountingBlock>::now_secs();
+    let inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not re-read the file inode"),
+    };
+    if inode.size != 0 {
+        return TestResult::Fail("truncate did not shrink the file");
+    }
+    let in_window = |secs: u32| secs >= t0.saturating_sub(1) && secs <= t1 + 1;
+    if !in_window(inode.mtime) || !in_window(inode.ctime) {
+        return TestResult::Fail("truncate did not move mtime and ctime");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_truncate_waits_writeback_and_moves_times
+);
+
 /// A block device that counts reads and can hold every read at the device
 /// (`held`). Shared by the page-cache concurrency smokes below.
 pub(crate) struct GatedCountingBlock {
     pub(crate) inner: alloc::sync::Arc<narf_block::ram::RamBlockDevice>,
     pub(crate) held: core::sync::atomic::AtomicBool,
+    /// Hold the next device write at the gate until `write_held`
+    /// clears; consumed by that one write, so later writes pass.
+    pub(crate) hold_next_write: core::sync::atomic::AtomicBool,
+    pub(crate) write_held: core::sync::atomic::AtomicBool,
     pub(crate) reads: core::sync::atomic::AtomicUsize,
     writes: core::sync::atomic::AtomicUsize,
     flushes: core::sync::atomic::AtomicUsize,
@@ -1414,6 +1578,8 @@ impl GatedCountingBlock {
         alloc::sync::Arc::new(Self {
             inner: narf_block::ram::RamBlockDevice::from_image(512, image),
             held: core::sync::atomic::AtomicBool::new(false),
+            hold_next_write: core::sync::atomic::AtomicBool::new(false),
+            write_held: core::sync::atomic::AtomicBool::new(false),
             reads: core::sync::atomic::AtomicUsize::new(0),
             writes: core::sync::atomic::AtomicUsize::new(0),
             flushes: core::sync::atomic::AtomicUsize::new(0),
@@ -1440,7 +1606,10 @@ impl narf_block::BlockDevice for GatedCountingBlock {
         request: narf_block::BlockRequest,
     ) -> impl core::future::Future<Output = narf_block::BlockCompletion> + Send {
         use core::sync::atomic::Ordering;
-        let gated = matches!(request.op, narf_block::BlockOp::Read);
+        let gated_read = matches!(request.op, narf_block::BlockOp::Read);
+        let gated_write = matches!(request.op, narf_block::BlockOp::Write { .. })
+            && self.hold_next_write.swap(false, Ordering::AcqRel);
+        let gated = gated_read || gated_write;
         if matches!(request.op, narf_block::BlockOp::Write { .. }) {
             self.writes.fetch_add(1, Ordering::Relaxed);
         }
@@ -1450,7 +1619,12 @@ impl narf_block::BlockDevice for GatedCountingBlock {
         async move {
             if gated {
                 core::future::poll_fn(|_| {
-                    if self.held.load(Ordering::Acquire) {
+                    let held = if gated_write {
+                        self.write_held.load(Ordering::Acquire)
+                    } else {
+                        self.held.load(Ordering::Acquire)
+                    };
+                    if held {
                         core::task::Poll::Pending
                     } else {
                         core::task::Poll::Ready(())

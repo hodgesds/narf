@@ -1507,6 +1507,36 @@ impl PageCache {
         self.inner.lock().writeback.range(lo..=hi).next().is_some()
     }
 
+    /// Whether any folio of pages `[first_page, end_page)` is under
+    /// writeback now. For a caller that waited with
+    /// [`Self::wait_writeback_range`] and must re-check under a lock
+    /// writeback itself takes before starting a folio, so the wait
+    /// cannot be raced by a folio that started after it.
+    pub(crate) fn writeback_in_range(
+        &self,
+        fs_id: u32,
+        inode: u64,
+        first_page: u64,
+        end_page: u64,
+    ) -> bool {
+        if first_page >= end_page {
+            return false;
+        }
+        let lo = PageKey {
+            fs_id,
+            inode,
+            page_off: first_page,
+        };
+        let hi = PageKey {
+            fs_id,
+            inode,
+            page_off: end_page - 1,
+        };
+        let g = self.inner.lock();
+        let lo = Self::containing_key(&g, lo).unwrap_or(lo);
+        g.writeback.range(lo..=hi).next().is_some()
+    }
+
     /// `tag_pages_for_writeback`: tag the folios of pages `first_page..=
     /// last_page` that are dirty now as the ones a pass will write, so that
     /// folios dirtied while it runs cannot keep it going.
@@ -2328,6 +2358,13 @@ impl FileMapping {
         self.cache
             .wait_writeback_range(self.fs_id, self.inode, first_page, end_page)
             .await;
+    }
+
+    /// Whether any page in `[first_page, end_page)` is under writeback
+    /// now; see [`PageCache::writeback_in_range`].
+    pub fn writeback_in_range(&self, first_page: u64, end_page: u64) -> bool {
+        self.cache
+            .writeback_in_range(self.fs_id, self.inode, first_page, end_page)
     }
 
     /// Hand the dirty pages in `[first_page, end_page)` to writeback,
