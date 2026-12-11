@@ -47,10 +47,7 @@ use super::*;
 ///     reinterpreting the sign bit as an enormous positive delay — a timer
 ///     that silently never fires instead of an EINVAL at the call.
 pub(crate) fn sys_timerfd_settime(ctx: &mut dyn TrapContext) {
-    /// `include/uapi/linux/timerfd.h`: TFD_TIMER_ABSTIME (1<<0) |
-    /// TFD_TIMER_CANCEL_ON_SET (1<<1) — `TFD_SETTIME_FLAGS` in fs/timerfd.c.
-    const TFD_SETTIME_FLAGS: u32 = 0x3;
-    const TFD_TIMER_ABSTIME: u32 = 1 << 0;
+    use crate::io_mux::TFD_SETTIME_FLAGS;
     const NSEC_PER_SEC: i64 = 1_000_000_000;
 
     /// `include/linux/time64.h::timespec64_valid`:
@@ -100,10 +97,6 @@ pub(crate) fn sys_timerfd_settime(ctx: &mut dyn TrapContext) {
     }
 
     // 3. EBADF (no such descriptor) / EINVAL (not a timerfd).
-    //
-    // LINUX-GAP: the `isalarm(ctx) && !capable(CAP_WAKE_ALARM)` -EPERM arm
-    // has no counterpart — NARF has no CLOCK_REALTIME_ALARM/BOOTTIME_ALARM
-    // timerfd, so no descriptor can reach it.
     let tfd = match timerfd_arc_from_fd_checked(task, fd) {
         Ok(t) => t,
         Err(errno) => {
@@ -111,6 +104,13 @@ pub(crate) fn sys_timerfd_settime(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+
+    // 4. `if (isalarm(ctx) && !capable(CAP_WAKE_ALARM)) return -EPERM;`: the
+    //    descriptor may come from someone who had the capability.
+    if tfd.is_alarm() && !capable(CAP_WAKE_ALARM) {
+        ctx.set_return(errno_ret(EPERM));
+        return;
+    }
 
     // Both fields are now known non-negative and nsec-normalised, so the
     // widening to u64 cannot reinterpret a sign bit.
@@ -120,16 +120,6 @@ pub(crate) fn sys_timerfd_settime(ctx: &mut dyn TrapContext) {
     let value_total = (value_sec as u64)
         .saturating_mul(1_000_000_000)
         .saturating_add(value_ns as u64);
-    // Absolute values are in the fd's clock (`TFD_TIMER_ABSTIME`).
-    let now = tfd.now();
-    let next_fire = if value_total == 0 {
-        0
-    } else if (flags & TFD_TIMER_ABSTIME) != 0 {
-        value_total
-    } else {
-        now.saturating_add(value_total)
-    };
-
     // `old` is snapshotted inside do_timerfd_settime BEFORE timerfd_setup
     // re-arms, but the `otmr` copy-out happens in the SYSCALL wrapper AFTER
     // do_timerfd_settime has already returned — so a faulting `otmr` reports
@@ -137,8 +127,13 @@ pub(crate) fn sys_timerfd_settime(ctx: &mut dyn TrapContext) {
     // arming would have made that EFAULT mean "nothing changed", and a caller
     // that retries after fixing its pointer would then re-arm a timer that was
     // in fact already running.
-    let (rem_ns, int_ns) = tfd.current();
-    tfd.arm(next_fire, interval_total);
+    let (rem_ns, int_ns) = match tfd.settime(flags, value_total, interval_total) {
+        Ok(old) => old,
+        Err(error) => {
+            ctx.set_return(errno_ret(copy_fs_errno(error)));
+            return;
+        }
+    };
     if old_value_ptr != 0 {
         let mut buf = [0u8; 32];
         let interval_sec = (int_ns / 1_000_000_000) as i64;

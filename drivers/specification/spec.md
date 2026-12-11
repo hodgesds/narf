@@ -762,9 +762,14 @@ CMOS time read with the FADT `CENTURY` index (`narf_acpi::FadtPm` carries
 `day_alarm`, `month_alarm`, `century`, `fixed_rtc`, `no_cmos_rtc`). IRQ 8
 is not routed, so the alarm always uses Linux's `use_acpi_alarm` path:
 arming sets `RTC_EN` (after clearing `RTC_STS`), disarming clears it, and
-`PlatformEvent::RtcAlarm` from the SCI drain runs `rtc_handler` →
-`cmos_interrupt` → the class core's timer work. `RTC_EN` is also what
-wakes s2idle and S3 (`rtcwake`). The class core keeps its own REALTIME
+the SCI's handler runs `rtc_handler` → `cmos_interrupt` → the class core's
+timer work. `RTC_EN` is also what wakes s2idle and S3 (`rtcwake`). The
+platform device `rtc_cmos` is a wakeup device: `rtc_handler` reports a hard
+wakeup event, which ends a suspend that has begun, in the handler itself
+because the CPU that waits in s2idle runs no task. `cmos_suspend` turns the
+alarm interrupt off if `rtc0/device/power/wakeup` is `disabled`, and
+`cmos_resume` puts back the alarm and its interrupt if the firmware changed
+them. The class core keeps its own REALTIME
 hrtimer for the same instant, so an alarm is delivered at runtime even
 where `FIXED_RTC` keeps the RTC out of PM1. `name` reads
 `rtc_cmos rtc_cmos` (the platform-device name; NARF has no PNP bus).

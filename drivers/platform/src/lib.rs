@@ -297,6 +297,7 @@ pub fn register_initcalls() {
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "rtc-cmos", || {
         if rtc_cmos::init() {
+            narf_power::alarmtimer::rtc_add_device();
             InitResult::Ok
         } else {
             InitResult::NotPresent
@@ -307,6 +308,7 @@ pub fn register_initcalls() {
     #[cfg(target_arch = "aarch64")]
     narf_init::register(Stage::Subsys, "rtc-pl031", || {
         if rtc_pl031::init() {
+            narf_power::alarmtimer::rtc_add_device();
             InitResult::Ok
         } else {
             InitResult::NotPresent

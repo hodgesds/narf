@@ -168,3 +168,103 @@ kernel_test_in!(
     "drivers/platform/rtc_cmos",
     smoke_rtc_cmos_registered_with_class
 );
+
+/// `cmos_suspend` and `cmos_resume` on QEMU's MC146818: a suspended system keeps
+/// the alarm interrupt, unless the device may not wake it, and gets back the
+/// alarm it had if the firmware changed it.
+fn smoke_rtc_cmos_suspend_resume() -> TestResult {
+    let Some(fadt) = narf_acpi::fadt_pm() else {
+        return TestResult::Skip("no FADT");
+    };
+    let device = WakeupDevice::Platform(DEVICE);
+    if fadt.no_cmos_rtc || !wakeup::device_may_wakeup(device) {
+        return TestResult::Skip("no CMOS RTC that may wake the system");
+    }
+    let rtc = CmosRtc {
+        acpi_alarm: false,
+        ..CmosRtc::from_fadt(fadt.day_alarm, fadt.month_alarm, fadt.century)
+    };
+    let Ok(now) = rtc.read_time() else {
+        return TestResult::Skip("CMOS RTC does not answer");
+    };
+    let alarm = || {
+        let _g = CMOS_LOCK.lock();
+        // SAFETY: CMOS_LOCK serialises the index/data ports.
+        unsafe { cmos::read_alarm(rtc.day_alrm, rtc.mon_alrm) }
+    };
+    let enabled = || {
+        let _g = CMOS_LOCK.lock();
+        // SAFETY: as above.
+        unsafe { cmos::irq_enables() & RTC_AIE != 0 }
+    };
+    let r = (|| {
+        rtc.set_alarm(now + 3600, now, true)
+            .map_err(|_| "set_alarm an hour out")?;
+        let set = alarm();
+        if rtc.suspend().is_err() || !enabled() {
+            return Err("suspend turned off the alarm that wakes the system");
+        }
+        {
+            let _g = CMOS_LOCK.lock();
+            // The firmware sets an alarm of its own.
+            // SAFETY: as above.
+            let _ = unsafe {
+                cmos::write_alarm(&alarm_regs(now + 60), rtc.day_alrm, rtc.mon_alrm, false)
+            };
+        }
+        if alarm() == set || rtc.resume().is_err() || alarm() != set || !enabled() {
+            return Err("resume did not put the alarm back");
+        }
+        wakeup::wakeup_store(device, b"disabled").map_err(|_| "power/wakeup")?;
+        if rtc.suspend().is_err() || enabled() {
+            return Err("suspend left on the alarm of a device that may not wake");
+        }
+        if rtc.resume().is_err() || !enabled() || alarm() != set {
+            return Err("resume did not turn the alarm back on");
+        }
+        Ok(())
+    })();
+    let _ = wakeup::wakeup_store(device, b"enabled");
+    CMOS_LOCK.lock().suspend_ctrl = None;
+    let _ = rtc.alarm_irq_enable(false);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("drivers/platform/rtc_cmos", smoke_rtc_cmos_suspend_resume);
+
+/// The ACPI RTC event ends a suspend in progress from the interrupt handler
+/// itself, unless the device may not wake the system.
+fn smoke_rtc_cmos_event_ends_a_suspend() -> TestResult {
+    use narf_bus::wakeup_count::{pm_wakeup_clear, pm_wakeup_pending};
+    let device = WakeupDevice::Platform(DEVICE);
+    if !BOUND.load(Ordering::Acquire) || !wakeup::device_may_wakeup(device) {
+        return TestResult::Skip("no CMOS RTC that may wake the system");
+    }
+    if wakeup::events_check_enabled() {
+        return TestResult::Skip("a suspend is being prepared");
+    }
+    let saved = wakeup::__test_swap_class_hook(None);
+    pm_wakeup_clear();
+    let before = pm_wakeup_pending();
+    rtc_handler();
+    let ended = pm_wakeup_pending() && s2idle::last_wake_source() == Some(WakeSource::RtcAlarm);
+    pm_wakeup_clear();
+    let off = wakeup::wakeup_store(device, b"disabled").is_ok();
+    rtc_handler();
+    let ignored = !pm_wakeup_pending();
+    let _ = wakeup::wakeup_store(device, b"enabled");
+    wakeup::__test_swap_class_hook(saved);
+    if before || !ended {
+        return TestResult::Fail("the alarm did not end the suspend");
+    }
+    if !off || !ignored {
+        return TestResult::Fail("the alarm of a device that may not wake ended the suspend");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/rtc_cmos",
+    smoke_rtc_cmos_event_ends_a_suspend
+);

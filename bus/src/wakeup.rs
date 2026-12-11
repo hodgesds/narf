@@ -8,7 +8,8 @@
 //! `include/linux/pm_wakeup.h` (`device_can_wakeup`, `device_may_wakeup`,
 //! `device_init_wakeup`).
 //!
-//! Per bus device (keyed by [`BusAddr`]) this keeps Linux's
+//! Per device ([`WakeupDevice`]: one of the bus registry, by [`BusAddr`], or a
+//! platform device on no bus, by name) this keeps Linux's
 //! `dev->power.can_wakeup` and the attached wakeup source
 //! (`dev->power.wakeup`) with its statistics ([`WakeupStats`],
 //! [`pm_wakeup_event`]), and serves the device's `power/wakeup*` sysfs
@@ -26,7 +27,10 @@
 //!
 //! Changing a flag needs the device's current `Cap<BusDeviceCap, Write>`
 //! (the same caller-ownership contract as config space, `bus/` §3.4);
-//! reading one needs nothing.
+//! reading one needs nothing. A platform device has no entry in the registry
+//! and so no such capability: whoever creates it makes it a wakeup device
+//! ([`platform_device_init_wakeup`]), and only its `power/wakeup` file can
+//! change that.
 
 extern crate alloc;
 
@@ -59,6 +63,21 @@ impl WakeupError {
             WakeupError::Exists => 17,
             WakeupError::AuthorityRevoked => 1,
         }
+    }
+}
+
+/// A device that may wake the system.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WakeupDevice {
+    /// A device of the bus registry.
+    Bus(BusAddr),
+    /// A platform device that is on no bus, by its `dev_name`.
+    Platform(&'static str),
+}
+
+impl From<&BusDevice> for WakeupDevice {
+    fn from(device: &BusDevice) -> Self {
+        Self::Bus(device.addr)
     }
 }
 
@@ -110,13 +129,13 @@ fn record_deleted(ws: &WakeupStats) {
     d.wakeup_count += ws.wakeup_count;
 }
 
-static TABLE: IrqSafeSpinLock<Vec<(BusAddr, Flags)>> = IrqSafeSpinLock::new(Vec::new());
+static TABLE: IrqSafeSpinLock<Vec<(WakeupDevice, Flags)>> = IrqSafeSpinLock::new(Vec::new());
 
-fn flags(device: &BusDevice) -> Flags {
+fn flags(device: WakeupDevice) -> Flags {
     TABLE
         .lock()
         .iter()
-        .find(|(addr, _)| *addr == device.addr)
+        .find(|(d, _)| *d == device)
         .map(|(_, f)| *f)
         .unwrap_or_default()
 }
@@ -130,11 +149,16 @@ fn update<R>(
 ) -> Result<R, WakeupError> {
     cap.check_live()
         .map_err(|_| WakeupError::AuthorityRevoked)?;
+    Ok(update_flags(device.into(), f))
+}
+
+/// [`update`] for a caller that may change `device`'s flags.
+fn update_flags<R>(device: WakeupDevice, f: impl FnOnce(&mut Flags) -> R) -> R {
     let mut table = TABLE.lock();
-    let index = match table.iter().position(|(addr, _)| *addr == device.addr) {
+    let index = match table.iter().position(|(d, _)| *d == device) {
         Some(i) => i,
         None => {
-            table.push((device.addr, Flags::default()));
+            table.push((device, Flags::default()));
             table.len() - 1
         }
     };
@@ -142,7 +166,7 @@ fn update<R>(
     if table[index].1 == Flags::default() {
         table.swap_remove(index);
     }
-    Ok(result)
+    result
 }
 
 /// `device_set_wakeup_capable(dev, capable)`. Clearing the capability
@@ -174,22 +198,48 @@ pub fn device_wakeup_enable(
     cap: &Cap<BusDeviceCap, Write>,
     device: &BusDevice,
 ) -> Result<(), WakeupError> {
-    update(cap, device, |f| {
-        if !f.can_wakeup {
-            return Err(WakeupError::NotCapable);
-        }
-        if f.wakeup {
-            return Err(WakeupError::Exists);
-        }
-        // wakeup_source_register + device_wakeup_attach: a fresh source.
-        f.wakeup = true;
-        f.stats = WakeupStats::default();
-        f.ws_id = Some(ws_id_alloc());
-        f.attach_seq = ATTACH_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    })??;
-    wakeup_source_sysfs(device, true);
+    update(cap, device, attach_source)??;
+    wakeup_source_sysfs(device.into(), true);
     Ok(())
+}
+
+/// `wakeup_source_register` and `device_wakeup_attach`: a fresh source.
+fn attach_source(f: &mut Flags) -> Result<(), WakeupError> {
+    if !f.can_wakeup {
+        return Err(WakeupError::NotCapable);
+    }
+    if f.wakeup {
+        return Err(WakeupError::Exists);
+    }
+    f.wakeup = true;
+    f.stats = WakeupStats::default();
+    f.ws_id = Some(ws_id_alloc());
+    f.attach_seq = ATTACH_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// `platform_device_register` and `device_init_wakeup(&pdev->dev, true)` for a
+/// device on no bus. `name` is its `dev_name`.
+pub fn platform_device_init_wakeup(name: &'static str) -> Result<WakeupDevice, WakeupError> {
+    let device = WakeupDevice::Platform(name);
+    update_flags(device, |f| {
+        f.can_wakeup = true;
+        attach_source(f)
+    })?;
+    wakeup_source_sysfs(device, true);
+    Ok(device)
+}
+
+/// `device_set_wakeup_enable` for a platform device.
+fn platform_device_set_wakeup_enable(device: WakeupDevice, enable: bool) {
+    if enable {
+        if update_flags(device, attach_source).is_ok() {
+            wakeup_source_sysfs(device, true);
+        }
+    } else if flags(device).wakeup {
+        wakeup_source_sysfs(device, false);
+        update_flags(device, detach_source);
+    }
 }
 
 /// `wakeup_ida`: the ids attached sources hold.
@@ -210,22 +260,24 @@ fn ws_id_free(id: u32) {
 
 /// The attached wakeup source of `device`: its `ws->id` and `ws->name`
 /// (`dev_name(dev)`: `ssss:bb:dd.f` for a PCI function).
-pub fn wakeup_source(device: &BusDevice) -> Option<(u32, alloc::string::String)> {
+pub fn wakeup_source(device: impl Into<WakeupDevice>) -> Option<(u32, alloc::string::String)> {
+    let device = device.into();
     let id = flags(device).ws_id?;
-    Some((id, ws_name(device.addr)))
+    Some((id, ws_name(device)))
 }
 
 /// `ws->name` of a device's source: `dev_name(dev)`.
-fn ws_name(addr: BusAddr) -> alloc::string::String {
-    match addr {
-        BusAddr::Pcie(a) => alloc::format!(
+fn ws_name(device: WakeupDevice) -> alloc::string::String {
+    match device {
+        WakeupDevice::Bus(BusAddr::Pcie(a)) => alloc::format!(
             "{:04x}:{:02x}:{:02x}.{}",
             a.segment,
             a.bus,
             a.device,
             a.function
         ),
-        other => alloc::format!("{other:?}"),
+        WakeupDevice::Bus(other) => alloc::format!("{other:?}"),
+        WakeupDevice::Platform(name) => name.into(),
     }
 }
 
@@ -261,13 +313,13 @@ fn wakeup_stats_line(out: &mut alloc::string::String, name: &str, ws: &WakeupSta
 /// Linux prints only after a non-empty list.
 pub fn wakeup_sources_stats_text() -> alloc::string::String {
     let now = now_ns();
-    let mut sources: Vec<(u64, BusAddr, WakeupStats)> = TABLE
+    let mut sources: Vec<(u64, WakeupDevice, WakeupStats)> = TABLE
         .lock()
         .iter_mut()
         .filter(|(_, f)| f.ws_id.is_some() && f.wakeup)
-        .map(|(addr, f)| {
+        .map(|(device, f)| {
             f.stats.expire(now);
-            (f.attach_seq, *addr, f.stats)
+            (f.attach_seq, *device, f.stats)
         })
         .collect();
     sources.sort_by(|a, b| b.0.cmp(&a.0));
@@ -279,8 +331,8 @@ pub fn wakeup_sources_stats_text() -> alloc::string::String {
     if sources.is_empty() {
         return out;
     }
-    for (_, addr, ws) in &sources {
-        wakeup_stats_line(&mut out, &ws_name(*addr), ws, now);
+    for (_, device, ws) in &sources {
+        wakeup_stats_line(&mut out, &ws_name(*device), ws, now);
     }
     let deleted = *DELETED.lock();
     wakeup_stats_line(&mut out, "deleted", &deleted, now);
@@ -289,7 +341,7 @@ pub fn wakeup_sources_stats_text() -> alloc::string::String {
 
 /// `wakeup_source_sysfs_add` / `wakeup_source_sysfs_remove` through the
 /// installed [`ClassHook`].
-fn wakeup_source_sysfs(device: &BusDevice, add: bool) {
+fn wakeup_source_sysfs(device: WakeupDevice, add: bool) {
     let hook = *CLASS_HOOK.lock();
     if let (Some(hook), Some((id, _))) = (hook, wakeup_source(device)) {
         hook(device, id, add);
@@ -304,29 +356,33 @@ pub fn device_wakeup_disable(
 ) -> Result<(), WakeupError> {
     cap.check_live()
         .map_err(|_| WakeupError::AuthorityRevoked)?;
-    let f = flags(device);
+    let f = flags(device.into());
     if f.can_wakeup && f.ws_id.is_some() {
         // wakeup_source_unregister → wakeup_source_sysfs_remove.
-        wakeup_source_sysfs(device, false);
+        wakeup_source_sysfs(device.into(), false);
     }
     update(cap, device, |f| {
         if f.can_wakeup {
-            // device_wakeup_detach + wakeup_source_unregister, whose
-            // wakeup_source_destroy relaxes an active source first.
-            if f.stats.active {
-                f.stats.deactivate(now_ns());
-            }
-            if f.wakeup {
-                record_deleted(&f.stats);
-            }
-            f.wakeup = false;
-            f.stats = WakeupStats::default();
-            f.attach_seq = 0;
-            if let Some(id) = f.ws_id.take() {
-                ws_id_free(id);
-            }
+            detach_source(f);
         }
     })
+}
+
+/// `device_wakeup_detach` and `wakeup_source_unregister`, whose
+/// `wakeup_source_destroy` relaxes an active source first.
+fn detach_source(f: &mut Flags) {
+    if f.stats.active {
+        f.stats.deactivate(now_ns());
+    }
+    if f.wakeup {
+        record_deleted(&f.stats);
+    }
+    f.wakeup = false;
+    f.stats = WakeupStats::default();
+    f.attach_seq = 0;
+    if let Some(id) = f.ws_id.take() {
+        ws_id_free(id);
+    }
 }
 
 /// `device_set_wakeup_enable(dev, enable)`: [`device_wakeup_enable`] or
@@ -359,12 +415,12 @@ pub fn device_init_wakeup(
 
 /// `device_can_wakeup(dev)`: `dev->power.can_wakeup`.
 pub fn device_can_wakeup(device: &BusDevice) -> bool {
-    flags(device).can_wakeup
+    flags(device.into()).can_wakeup
 }
 
 /// `device_may_wakeup(dev)`: wakeup-capable and a source attached.
-pub fn device_may_wakeup(device: &BusDevice) -> bool {
-    let f = flags(device);
+pub fn device_may_wakeup(device: impl Into<WakeupDevice>) -> bool {
+    let f = flags(device.into());
     f.can_wakeup && f.wakeup
 }
 
@@ -497,10 +553,22 @@ fn arm_expiry_timer(expires_ns: u64) {
 /// `pm_wakeup_ws_event`): an event on the device's wakeup source, which
 /// stays active for `msec` (0: deactivated at once). Nothing without a
 /// source (the device may not wake).
-pub fn pm_wakeup_event(device: &BusDevice, msec: u32) {
+pub fn pm_wakeup_event(device: impl Into<WakeupDevice>, msec: u32) {
+    pm_wakeup_dev_event(device.into(), msec, false);
+}
+
+/// `pm_wakeup_hard_event(dev)`: an event that also ends the suspend in progress,
+/// or the sleep (`pm_system_wakeup`), which an ordinary one does only if
+/// userspace saved the event count before. Nothing without a source.
+pub fn pm_wakeup_hard_event(device: impl Into<WakeupDevice>) {
+    pm_wakeup_dev_event(device.into(), 0, true);
+}
+
+/// `pm_wakeup_dev_event(dev, msec, hard)`.
+fn pm_wakeup_dev_event(device: WakeupDevice, msec: u32, hard: bool) {
     let now = now_ns();
     let mut table = TABLE.lock();
-    let Some((_, flags)) = table.iter_mut().find(|(addr, _)| *addr == device.addr) else {
+    let Some((_, flags)) = table.iter_mut().find(|(d, _)| *d == device) else {
         return;
     };
     if !flags.wakeup {
@@ -515,6 +583,9 @@ pub fn pm_wakeup_event(device: &BusDevice, msec: u32) {
     }
     if !ws.active {
         ws.activate(now);
+    }
+    if hard {
+        crate::wakeup_count::pm_system_wakeup();
     }
     if msec == 0 {
         ws.deactivate(now);
@@ -531,10 +602,11 @@ pub fn pm_wakeup_event(device: &BusDevice, msec: u32) {
 
 /// The device's wakeup source statistics (`dev->power.wakeup`), `None`
 /// without one.
-pub fn wakeup_stats(device: &BusDevice) -> Option<WakeupStats> {
+pub fn wakeup_stats(device: impl Into<WakeupDevice>) -> Option<WakeupStats> {
+    let device = device.into();
     let now = now_ns();
     let mut table = TABLE.lock();
-    let (_, flags) = table.iter_mut().find(|(addr, _)| *addr == device.addr)?;
+    let (_, flags) = table.iter_mut().find(|(d, _)| *d == device)?;
     if !flags.wakeup {
         return None;
     }
@@ -544,8 +616,8 @@ pub fn wakeup_stats(device: &BusDevice) -> Option<WakeupStats> {
 
 /// `power/wakeup` (`wakeup_show`): `enabled` / `disabled` for a
 /// wakeup-capable device, an empty line otherwise.
-pub fn wakeup_show(device: &BusDevice) -> alloc::string::String {
-    let f = flags(device);
+pub fn wakeup_show(device: impl Into<WakeupDevice>) -> alloc::string::String {
+    let f = flags(device.into());
     let s = if !f.can_wakeup {
         ""
     } else if f.wakeup {
@@ -561,8 +633,9 @@ pub fn wakeup_show(device: &BusDevice) -> alloc::string::String {
 /// trailing newline allowed); then `device_set_wakeup_enable`, whose
 /// result Linux ignores. The bus registry's own authority stands in for
 /// the file's root-only mode.
-pub fn wakeup_store(device: &BusDevice, buf: &[u8]) -> Result<(), WakeupError> {
-    if !device_can_wakeup(device) {
+pub fn wakeup_store(device: impl Into<WakeupDevice>, buf: &[u8]) -> Result<(), WakeupError> {
+    let device = device.into();
+    if !flags(device).can_wakeup {
         return Err(WakeupError::NotCapable);
     }
     let text = buf.strip_suffix(b"\n").unwrap_or(buf);
@@ -571,10 +644,14 @@ pub fn wakeup_store(device: &BusDevice, buf: &[u8]) -> Result<(), WakeupError> {
         b"disabled" => false,
         _ => return Err(WakeupError::NotCapable),
     };
+    let WakeupDevice::Bus(addr) = device else {
+        platform_device_set_wakeup_enable(device, enable);
+        return Ok(());
+    };
     let authority = crate::registry::bootstrap_registry_authority();
-    let (_, cap) = crate::registry::claim_device_cap(&authority, device.addr)
+    let (handle, cap) = crate::registry::claim_device_cap(&authority, addr)
         .map_err(|_| WakeupError::AuthorityRevoked)?;
-    let _ = device_set_wakeup_enable(&cap, device, enable);
+    let _ = device_set_wakeup_enable(&cap, &handle.device, enable);
     Ok(())
 }
 
@@ -608,7 +685,7 @@ pub fn dev_pm_clear_wake_irq(
 
 /// `dev->power.wakeirq`'s vector.
 pub fn device_wake_irq(device: &BusDevice) -> Option<u8> {
-    flags(device).wakeirq
+    flags(device.into()).wakeirq
 }
 
 /// The wake IRQs `dev_pm_arm_wake_irq` acts on: those of devices that may
@@ -653,7 +730,7 @@ pub fn device_wakeup_disarm_wake_irqs() {
 /// `wakeup_source_sysfs_add(dev, ws)` (`add`) / `wakeup_source_sysfs_remove`
 /// for the source with id `ws_id` attached to the device: sysfs adds or
 /// removes `/sys/class/wakeup/wakeup<ws_id>`.
-pub type ClassHook = fn(&BusDevice, u32, bool);
+pub type ClassHook = fn(WakeupDevice, u32, bool);
 
 static CLASS_HOOK: IrqSafeSpinLock<Option<ClassHook>> = IrqSafeSpinLock::new(None);
 
@@ -669,15 +746,11 @@ pub fn __test_swap_class_hook(hook: Option<ClassHook>) -> Option<ClassHook> {
 }
 
 /// Every attached wakeup source: `(device, ws->id)`.
-pub fn wakeup_sources() -> Vec<(BusDevice, u32)> {
-    let ids: Vec<(BusAddr, u32)> = TABLE
+pub fn wakeup_sources() -> Vec<(WakeupDevice, u32)> {
+    TABLE
         .lock()
         .iter()
-        .filter_map(|(a, f)| f.ws_id.map(|id| (*a, id)))
-        .collect();
-    let devices = crate::registry::devices();
-    ids.into_iter()
-        .filter_map(|(a, id)| devices.iter().find(|d| d.addr == a).map(|d| (*d, id)))
+        .filter_map(|(device, f)| f.ws_id.map(|id| (*device, id)))
         .collect()
 }
 

@@ -308,8 +308,14 @@ static NEXT_EVENTFD_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::Atom
 #[repr(C)]
 pub struct TimerFd {
     /// First field: the callback recovers the fd from it (`container_of`).
+    ///
+    /// An alarm timer for an alarm clock. For CLOCK_REALTIME its clock is
+    /// CLOCK_MONOTONIC while the value is a relative one: setting the former
+    /// does not move that (`hrtimer_setup` with `HRTIMER_MODE_REL`).
     timer: narf_scheduler::narf_time::hrtimer::HrTimer,
-    clock: narf_scheduler::narf_time::hrtimer::ClockId,
+    /// `clockid`: CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME, or one of
+    /// the alarm clocks.
+    clockid: i32,
     state: IrqSafeSpinLock<TimerState>,
     readiness: narf_lib::readiness::Readiness,
 }
@@ -317,7 +323,7 @@ pub struct TimerFd {
 impl core::fmt::Debug for TimerFd {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TimerFd")
-            .field("clock", &self.clock)
+            .field("clockid", &self.clockid)
             .field("state", &self.state)
             .finish_non_exhaustive()
     }
@@ -325,7 +331,7 @@ impl core::fmt::Debug for TimerFd {
 
 #[derive(Debug)]
 struct TimerState {
-    /// Absolute deadline in the fd's clock (ns); 0 = disarmed. While
+    /// Absolute deadline in the timer's clock (ns); 0 = disarmed. While
     /// `expired` is set it is the deadline that expired.
     next_fire_ns: u64,
     /// Re-arm interval in ns; 0 = one-shot.
@@ -336,9 +342,68 @@ struct TimerState {
     /// it is not running (`timerfd_ctx::expired`). [`Self::restart`] counts
     /// the periods that pass meanwhile.
     expired: bool,
+    /// The flags of the last `timerfd_settime` that succeeded, for fdinfo.
+    settime_flags: u32,
+    /// The fd is on [`CANCEL_LIST`].
+    might_cancel: bool,
+    /// `moffs`: CLOCK_REALTIME's lead over CLOCK_MONOTONIC when the fd was
+    /// made or a cancellation last reported, `None` (`KTIME_MAX`) for one that
+    /// is yet to be.
+    moffs: Option<i64>,
+}
+
+/// `ktime_mono_to_real(0)`.
+fn mono_to_real() -> i64 {
+    use narf_scheduler::narf_time::hrtimer::{clock_base_offset, ClockId};
+    clock_base_offset(ClockId::Realtime as usize)
+}
+
+/// A timerfd on [`CANCEL_LIST`].
+#[derive(Debug)]
+struct Cancelable(*const TimerFd);
+
+// SAFETY: the pointer is followed only under the list's lock, and `TimerFd`,
+// which is `Sync`, leaves the list before it goes.
+unsafe impl Send for Cancelable {}
+
+/// `cancel_list`: the timerfds set with TFD_TIMER_CANCEL_ON_SET. Lock order:
+/// the list, then an fd's state.
+static CANCEL_LIST: IrqSafeSpinLock<alloc::vec::Vec<Cancelable>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// `timerfd_clock_was_set`: CLOCK_REALTIME may have been set. Cancel the timers
+/// that asked for it and wake whoever waits for them, which needs `expirations`
+/// to be nonzero. From any context, a resume with interrupts off included.
+fn timerfd_clock_was_set() {
+    let moffs = Some(mono_to_real());
+    for fd in CANCEL_LIST.lock().iter() {
+        // SAFETY: on the list, so live while its lock is held.
+        let tfd = unsafe { &*fd.0 };
+        let mut s = tfd.state.lock();
+        if s.moffs != moffs {
+            s.moffs = None;
+            s.expirations = s.expirations.saturating_add(1);
+            tfd.readiness.set_event(POLL_IN, 0, POLL_IN);
+        }
+    }
+}
+
+/// Have every step of CLOCK_REALTIME reach the timerfds.
+pub(crate) fn install_clock_was_set_hook() {
+    narf_scheduler::narf_time::hrtimer::set_clock_was_set_notifier(timerfd_clock_was_set);
 }
 
 impl TimerState {
+    /// `timerfd_canceled`: whether the clock was set since the timer was. Says
+    /// so once.
+    fn canceled(&mut self) -> bool {
+        if !self.might_cancel || self.moffs.is_some() {
+            return false;
+        }
+        self.moffs = Some(mono_to_real());
+        true
+    }
+
     /// Whether the running timer's deadline has passed.
     fn due(&self, now: u64) -> bool {
         self.next_fire_ns != 0 && !self.expired && now >= self.next_fire_ns
@@ -409,25 +474,56 @@ fn timerfd_tmrproc(
     HrtimerRestart::NoRestart
 }
 
+/// `include/uapi/linux/timerfd.h`.
+const TFD_TIMER_ABSTIME: u32 = 1 << 0;
+const TFD_TIMER_CANCEL_ON_SET: u32 = 1 << 1;
+/// What `timerfd_settime` takes (`fs/timerfd.c`).
+pub(crate) const TFD_SETTIME_FLAGS: u32 = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET;
+
 impl TimerFd {
+    /// A timerfd on CLOCK_REALTIME, CLOCK_MONOTONIC or CLOCK_BOOTTIME.
     pub fn new(clock: narf_scheduler::narf_time::hrtimer::ClockId) -> Arc<Self> {
+        use crate::posix_timer::{CLOCKID_BOOTTIME, CLOCKID_MONOTONIC, CLOCKID_REALTIME};
+        use narf_scheduler::narf_time::hrtimer::ClockId;
+        Self::with_clockid(match clock {
+            ClockId::Realtime => CLOCKID_REALTIME,
+            ClockId::Boottime => CLOCKID_BOOTTIME,
+            _ => CLOCKID_MONOTONIC,
+        })
+    }
+
+    /// `timerfd_create`, for a clock that it has checked.
+    pub(crate) fn with_clockid(clockid: i32) -> Arc<Self> {
+        use crate::posix_timer::{clock_base_of, is_alarm_clock};
         use narf_scheduler::narf_time::hrtimer::{HrTimer, HrtimerMode};
+        let mode = match is_alarm_clock(clockid) {
+            true => HrtimerMode::ABS_HARD.union(HrtimerMode::ALARM),
+            false => HrtimerMode::ABS_HARD,
+        };
         Arc::new(Self {
-            timer: HrTimer::new(timerfd_tmrproc, clock, HrtimerMode::ABS_HARD),
-            clock,
+            timer: HrTimer::new(timerfd_tmrproc, clock_base_of(clockid), mode),
+            clockid,
             state: IrqSafeSpinLock::new(TimerState {
                 next_fire_ns: 0,
                 interval_ns: 0,
                 expirations: 0,
                 expired: false,
+                settime_flags: 0,
+                might_cancel: false,
+                moffs: Some(mono_to_real()),
             }),
             readiness: narf_lib::readiness::Readiness::new(0),
         })
     }
 
-    /// Current time of this fd's clock.
+    /// `isalarm`.
+    pub(crate) fn is_alarm(&self) -> bool {
+        self.timer.is_alarm()
+    }
+
+    /// Current time of the timer's clock.
     pub fn now(&self) -> u64 {
-        narf_scheduler::narf_time::hrtimer::clock_now(self.clock)
+        narf_scheduler::narf_time::hrtimer::clock_now(self.timer.clock())
     }
 
     /// Start the hrtimer for `deadline`. Called with the state lock held
@@ -439,24 +535,80 @@ impl TimerFd {
         unsafe { hrtimer::hrtimer_start_range_ns(&self.timer, deadline, 0, HrtimerMode::ABS) };
     }
 
-    /// Set the timer (`do_timerfd_settime`). `value_ns` is the absolute
-    /// deadline in the fd's clock for the first fire (0 = disarm);
-    /// `interval_ns` is the rearm period (0 = one-shot).
+    /// Set the timer for `value_ns` on the fd's clock (0 = disarm), then every
+    /// `interval_ns` (0 = one-shot).
     pub fn arm(&self, value_ns: u64, interval_ns: u64) {
-        use narf_scheduler::narf_time::hrtimer;
-        // Cancel first (waits out a running callback), then publish the new
-        // state, then start: an expiry of the old setting can no longer count.
-        hrtimer::hrtimer_cancel(&self.timer);
-        let mut s = self.state.lock();
-        *s = TimerState {
-            next_fire_ns: value_ns,
-            interval_ns,
-            expirations: 0,
-            expired: false,
+        // Cannot fail without TFD_TIMER_CANCEL_ON_SET.
+        let _ = self.settime(TFD_TIMER_ABSTIME, value_ns, interval_ns);
+    }
+
+    /// `do_timerfd_settime`, after its checks: the old setting, as
+    /// [`Self::current`] has it. `Canceled` if CLOCK_REALTIME was set since it
+    /// was made with TFD_TIMER_CANCEL_ON_SET: the timer runs with the new one
+    /// all the same.
+    pub(crate) fn settime(
+        &self,
+        flags: u32,
+        value_ns: u64,
+        interval_ns: u64,
+    ) -> Result<(u64, u64), FsError> {
+        use crate::posix_timer::{clock_base_of, CLOCKID_REALTIME, CLOCKID_REALTIME_ALARM};
+        use narf_scheduler::narf_time::hrtimer::{self, ClockId};
+        let absolute = flags & TFD_TIMER_ABSTIME != 0;
+        self.set_might_cancel(
+            matches!(self.clockid, CLOCKID_REALTIME | CLOCKID_REALTIME_ALARM)
+                && absolute
+                && flags & TFD_TIMER_CANCEL_ON_SET != 0,
+        );
+        // Stop the timer and wait out its callback, which takes the state lock:
+        // an expiry of the old setting can no longer count.
+        let mut s = loop {
+            let s = self.state.lock();
+            if hrtimer::hrtimer_try_to_cancel(&self.timer) >= 0 {
+                break s;
+            }
+            drop(s);
+            core::hint::spin_loop();
         };
+        let now = self.now();
+        let _ = s.restart(now);
+        let old = (s.next_fire_ns.saturating_sub(now), s.interval_ns);
+
+        self.timer.set_clock(match self.clockid {
+            CLOCKID_REALTIME if !absolute => ClockId::Monotonic,
+            clockid => clock_base_of(clockid),
+        });
+        s.next_fire_ns = match value_ns {
+            0 => 0,
+            _ if absolute => value_ns,
+            _ => self.now().saturating_add(value_ns),
+        };
+        s.interval_ns = interval_ns;
+        s.expirations = 0;
+        s.expired = false;
         self.readiness.set(0, POLL_IN);
-        if value_ns != 0 {
-            self.start(value_ns);
+        if s.next_fire_ns != 0 {
+            self.start(s.next_fire_ns);
+            if s.canceled() {
+                return Err(FsError::Canceled);
+            }
+        }
+        s.settime_flags = flags;
+        Ok(old)
+    }
+
+    /// `timerfd_setup_cancel`: put the fd on [`CANCEL_LIST`], or take it off.
+    fn set_might_cancel(&self, might_cancel: bool) {
+        let mut list = CANCEL_LIST.lock();
+        let mut s = self.state.lock();
+        if s.might_cancel == might_cancel {
+            return;
+        }
+        s.might_cancel = might_cancel;
+        if might_cancel {
+            list.push(Cancelable(self));
+        } else if let Some(at) = list.iter().position(|fd| core::ptr::eq(fd.0, self)) {
+            list.swap_remove(at);
         }
     }
 
@@ -509,6 +661,9 @@ impl TimerFd {
 
 impl Drop for TimerFd {
     fn drop(&mut self) {
+        if self.state.lock().might_cancel {
+            self.set_might_cancel(false);
+        }
         narf_scheduler::narf_time::hrtimer::hrtimer_cancel(&self.timer);
     }
 }
@@ -544,32 +699,50 @@ impl FileOps for TimerFd {
     }
 
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            self.tick();
-            let mut s = self.state.lock();
-            if s.expirations == 0 {
-                // Linux fs/timerfd.c::timerfd_read — an unexpired timer is
-                // -EAGAIN, never 0.
-                return Err(FsError::WouldBlock);
-            }
-            if buf.len() < 8 {
-                return Err(FsError::InvalidPath);
-            }
-            // The reader restarts a periodic timer, not its expiry (see
-            // `timerfd_tmrproc`), and gets the periods it missed meanwhile.
-            let restart = s.restart(self.now());
-            buf[..8].copy_from_slice(&s.expirations.to_le_bytes());
-            s.expirations = 0;
-            // Clear under the same hold the expiry publishes under, so the
-            // last writer of the cell is the last change to `expirations`.
-            self.readiness.set(0, POLL_IN);
-            if let Some(next) = restart {
-                self.start(next);
-            }
-            Ok(8)
-        })
+        Box::pin(async move { self.read_now(buf) })
     }
 
+    /// `timerfd_read_iter` takes the fd's lock and copies eight bytes out.
+    fn sync_io(&self) -> bool {
+        true
+    }
+
+    /// `timerfd_read_iter`.
+    fn read_now(&self, buf: &mut [u8]) -> Result<usize, FsError> {
+        let Some(out) = buf.first_chunk_mut::<8>() else {
+            return Err(FsError::InvalidPath); // EINVAL
+        };
+        self.tick();
+        let mut s = self.state.lock();
+        // "If clock has changed, we do not care about the ticks and we do not
+        // rearm the timer. Userspace must reevaluate anyway."
+        if s.canceled() {
+            s.expirations = 0;
+            if core::mem::take(&mut s.expired) {
+                s.next_fire_ns = 0;
+            }
+            self.readiness.set(0, POLL_IN);
+            return Err(FsError::Canceled);
+        }
+        if s.expirations == 0 {
+            // An unexpired timer is -EAGAIN, never 0.
+            return Err(FsError::WouldBlock);
+        }
+        // The reader restarts a periodic timer, not its expiry (see
+        // `timerfd_tmrproc`), and gets the periods it missed meanwhile.
+        let restart = s.restart(self.now());
+        *out = s.expirations.to_le_bytes();
+        s.expirations = 0;
+        // Clear under the same hold the expiry publishes under, so the
+        // last writer of the cell is the last change to `expirations`.
+        self.readiness.set(0, POLL_IN);
+        if let Some(next) = restart {
+            self.start(next);
+        }
+        Ok(8)
+    }
+
+    /// `timerfd_fops` has no write (`vfs_write`: -EINVAL).
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
@@ -605,8 +778,10 @@ impl FileOps for TimerFd {
         Some(&self.readiness)
     }
 
-    /// The armed deadline, for waiters that clamp a park to it (a `poll` on
-    /// an epoll fd forwards its nested timerfds' deadlines). Ticks first, so
+    /// The armed deadline in CLOCK_MONOTONIC, for waiters that clamp a park to
+    /// it (a `poll` on an epoll fd forwards its nested timerfds' deadlines). A
+    /// clock step that moves it expires or cancels the timer on its own, which
+    /// wakes them. Ticks first, so
     /// an already-elapsed timer folds into `expirations` and reports `None`
     /// ("ready now") rather than a past deadline, which would make such a
     /// waiter re-park on the same past instant in a 100%-CPU loop.
@@ -614,38 +789,61 @@ impl FileOps for TimerFd {
         self.tick();
         let s = self.state.lock();
         if s.next_fire_ns == 0 || s.expirations > 0 {
-            None
-        } else {
-            Some(s.next_fire_ns)
+            return None;
         }
+        use narf_scheduler::narf_time::hrtimer::clock_base_offset;
+        let lead = clock_base_offset(self.timer.clock() as usize);
+        let deadline = i128::from(s.next_fire_ns) - i128::from(lead);
+        Some(deadline.clamp(1, i128::from(u64::MAX - 1)) as u64)
     }
 
-    /// `timerfd_show`: clock, pending expirations, and the
-    /// `timerfd_gettime` view of the timer. NARF keeps the clock base, not
-    /// the `_ALARM` variant or the settime flags, so those print as their
-    /// base clock and 0.
+    /// `timerfd_ioctl` (CONFIG_CHECKPOINT_RESTORE): TFD_IOC_SET_TICKS gives a
+    /// restored fd the expirations that were pending when it was saved.
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn narf_filesystem::IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        /// `_IOW('T', 0, __u64)`.
+        const TFD_IOC_SET_TICKS: u32 = 0x4008_5400;
+        Box::pin(async move {
+            if cmd != TFD_IOC_SET_TICKS {
+                return Err(FsError::Unsupported); // ENOTTY
+            }
+            let mut ticks = [0u8; 8];
+            context.read(arg, &mut ticks)?;
+            let ticks = u64::from_ne_bytes(ticks);
+            if ticks == 0 {
+                return Err(FsError::InvalidData);
+            }
+            let mut s = self.state.lock();
+            if s.canceled() {
+                return Err(FsError::Canceled);
+            }
+            s.expirations = ticks;
+            self.readiness.set_event(POLL_IN, 0, POLL_IN);
+            Ok(0)
+        })
+    }
+
+    /// `timerfd_show`: clock, pending expirations, the flags it was set with,
+    /// and the `timerfd_gettime` view of the timer.
     fn show_fdinfo(&self, out: &mut alloc::string::String) {
         use core::fmt::Write as _;
-        use narf_scheduler::narf_time::hrtimer::ClockId;
-        let clockid = match self.clock {
-            ClockId::Realtime => 0,
-            ClockId::Monotonic => 1,
-            ClockId::Boottime => 7,
-            ClockId::Tai => 11,
-        };
-        let now = self.now();
         // A look at the timer, which unlike `timerfd_gettime` does not
         // restart it.
-        let (ticks, value, interval) = {
+        let (ticks, flags, value, interval) = {
             let s = self.state.lock();
-            let left = s.next_fire_ns.saturating_sub(now);
-            (s.expirations, left, s.interval_ns)
+            let left = s.next_fire_ns.saturating_sub(self.now());
+            (s.expirations, s.settime_flags, left, s.interval_ns)
         };
         const NS: u64 = 1_000_000_000;
         let _ = write!(
             out,
-            "clockid: {clockid}\nticks: {ticks}\nsettime flags: 00\n\
+            "clockid: {}\nticks: {ticks}\nsettime flags: 0{flags:o}\n\
              it_value: ({}, {})\nit_interval: ({}, {})\n",
+            self.clockid,
             value / NS,
             value % NS,
             interval / NS,
@@ -1090,7 +1288,7 @@ mod tests {
         // `arm` takes an absolute deadline in the fd's clock.
         tfd.arm(tfd.now() + 60_000_000_000, 1_500_000_000);
         tfd.show_fdinfo(&mut out);
-        if !out.starts_with("clockid: 1\nticks: 0\nsettime flags: 00\nit_value: (")
+        if !out.starts_with("clockid: 1\nticks: 0\nsettime flags: 01\nit_value: (")
             || !out.contains("it_interval: (1, 500000000)\n")
         {
             return TestResult::Fail("timerfd fdinfo does not match timerfd_show");

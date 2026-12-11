@@ -104,7 +104,9 @@ pub(crate) fn claim_suspend_transition() -> Result<(), SuspendError> {
             Ordering::AcqRel,
             Ordering::Acquire,
         )
-        .map(|_| ())
+        // Linux clears it where it freezes the tasks, which the synchronous
+        // entries do not.
+        .map(|_| narf_bus::wakeup_count::pm_wakeup_clear())
         .map_err(|_| SuspendError::AlreadySuspending)
 }
 
@@ -168,24 +170,55 @@ async fn suspend_async_entry(
         return Err(SuspendError::Aborted);
     }
 
-    let transition =
-        crate::system_pm::prepare_async_system_pm_for(crate::system_pm::SystemSleepState::S3).await;
-    if !transition.succeeded() {
-        crate::suspend_stats::prepare_failed(&transition);
-        // The failing hook owns its own rollback; unwind every preceding
-        // successful hook in forward-registration order before allowing a
-        // retry.  No synchronous driver has been quiesced at this point.
-        let _ = transition.resume().await;
-        PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
-        PHASE.store(SuspendPhase::ThawingUserspace as u8, Ordering::Release);
-        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
+    // `suspend_after_claim` re-checks the epoch after the asynchronous waits,
+    // and returns the phase to Idle on every error edge.
+    suspend_frozen(crate::system_pm::SystemSleepState::S3, || {
+        suspend_after_claim(cap)
+    })
+    .await
+}
+
+/// `suspend_prepare` to `suspend_finish` around `enter`, the part that takes the
+/// devices and the platform down: freeze the tasks, prepare the firmware that
+/// needs interrupts, and undo both. The caller has claimed the transition, and
+/// `enter` leaves the phase at `Idle` on every edge, as this does.
+///
+/// The order is hibernation's: the freezable workqueues freeze only once the
+/// preparation, which may queue work, is done.
+pub(crate) async fn suspend_frozen(
+    state: crate::system_pm::SystemSleepState,
+    enter: impl FnOnce() -> Result<(), SuspendError>,
+) -> Result<(), SuspendError> {
+    use crate::suspend_stats::{self, SuspendStep};
+    // A failed freeze has thawed what it froze.
+    if crate::freezer::freeze_processes().await.is_err() {
+        suspend_stats::dpm_save_failed_step(SuspendStep::Freeze);
+        set_phase(SuspendPhase::Idle);
         return Err(SuspendError::Aborted);
     }
-
-    // Re-check the epoch after the asynchronous wait.  `suspend_after_claim`
-    // always returns the phase to Idle on every error edge.
-    let result = suspend_after_claim(cap);
+    let transition = crate::system_pm::prepare_async_system_pm_for(state).await;
+    let result = if !transition.succeeded() {
+        suspend_stats::prepare_failed(&transition);
+        Err(SuspendError::Aborted)
+    } else if crate::freezer::freeze_kernel_threads().await.is_err() {
+        suspend_stats::dpm_save_failed_step(SuspendStep::Freeze);
+        Err(SuspendError::Aborted)
+    } else {
+        let result = enter();
+        crate::freezer::thaw_kernel_threads();
+        // `enter` has released the claim.
+        let _ = transition.resume().await;
+        crate::freezer::thaw_processes();
+        return result;
+    };
+    // A failing hook owns its own rollback; unwind every preceding successful
+    // one in forward-registration order before allowing a retry. No synchronous
+    // driver has been quiesced at this point.
     let _ = transition.resume().await;
+    set_phase(SuspendPhase::ResumingDrivers);
+    set_phase(SuspendPhase::ThawingUserspace);
+    crate::freezer::thaw_processes();
+    set_phase(SuspendPhase::Idle);
     result
 }
 
@@ -685,12 +718,11 @@ fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), 
     // Stamp the pre-suspend TSC so the resume hook can detect a
     // backwards jump and propagate to the timekeeping subsystem.
     snapshot_tsc_pre_suspend();
-    // Snapshot every IRQ vector's pre-suspend mask state and
-    // mask everything except the wake-source allowlist. Today
-    // the allowlist is empty (we don't yet know which vectors
-    // PMC.WAKE_STS routes wake events to); when the platform
-    // driver decodes WAKE_STS we pass them in here.
-    let _ = snapshot_and_mask_irqs(&[]);
+    // Snapshot every IRQ vector's pre-suspend mask state and mask all but
+    // the wake sources (`suspend_device_irqs`, which leaves the SCI on): the
+    // firmware wakes the machine once it sleeps, but an event before that,
+    // such as the RTC's alarm, must still end the suspend.
+    let _ = snapshot_and_mask_irqs(&crate::s2idle::wake_irq_allowlist());
     // setjmp the caller. On wake we'll re-enter via longjmp with
     // S3_RESUMED_SENTINEL.
     let mut jmp_snapshot = narf_arch::x86_64::setjmp::JmpBuf::default();
@@ -805,11 +837,23 @@ fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), 
     let pm = crate::acpi_device_pm::AcpiPm::firmware();
     pm.acpi_enable_wakeup_devices(crate::acpi_device_pm::ACPI_STATE_S3);
     let _ = narf_aml::eval::evaluate_method("\\_SST", &[narf_aml::Value::Integer(3)]);
+    // suspend_enter's last `pm_wakeup_pending`: entering the state clears the
+    // event that would wake the machine.
+    if narf_bus::wakeup_count::pm_wakeup_pending() {
+        acpi_leave_sleep_state_s3();
+        return Err(SuspendError::Aborted);
+    }
+    // `timekeeping_suspend`. Linux has it in the syscore suspend, before
+    // acpi_suspend_enter; the AML above may sleep, which needs the clock.
+    // The wake continuation (`s3_resume_hook_entry`) resumes it.
+    crate::sleep_clock::timekeeping_suspend();
     // SAFETY: acpi_hw_legacy_sleep doesn't return on success — the CPU
     // stops fetching when SLP_EN latches; the wake path longjmps above.
     unsafe {
         narf_acpi::acpi_hw_legacy_sleep(slp.slp_typ_a, slp.slp_typ_b);
     }
+    // The platform did not sleep, so the counter measures the time.
+    let _ = narf_time::timekeeping_resume();
     // Reached only when the platform did not sleep: back to the runtime
     // GPE set (acpi_leave_sleep_state's restore) and no wake masks.
     acpi_leave_sleep_state_s3();

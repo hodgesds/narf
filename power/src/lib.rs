@@ -27,6 +27,7 @@ pub mod ac;
 pub mod acpi_device_pm;
 mod acpi_supply_glue;
 pub mod acpi_thermal;
+pub mod alarmtimer;
 #[cfg(target_arch = "x86_64")]
 pub mod amd_pstate;
 pub mod battery;
@@ -66,6 +67,7 @@ pub mod runtime_pm_pci;
 pub mod runtime_pm_sysfs;
 pub mod s2idle;
 pub mod service;
+mod sleep_clock;
 pub mod sleep_request;
 pub mod suspend;
 pub mod suspend_service;
@@ -172,7 +174,8 @@ pub fn cpu_status_line() -> Option<alloc::string::String> {
 /// need a power dependency.
 ///
 /// Order matters: LAPIC LVTs restored first (so the timer / IPIs
-/// can dispatch when interrupts come back), then device_pm fan-
+/// can dispatch when interrupts come back), then the clock, which stopped
+/// before the sleep and which drivers wait on, then device_pm fan-
 /// out (drivers re-program their controllers, MSI-X tables, etc.),
 /// then IRQ mask restore (re-apply pre-suspend masks for each
 /// vector), then the FB resume hook (repaint the framebuffer).
@@ -206,6 +209,8 @@ extern "C" fn s3_resume_hook_entry() {
     if narf_interrupts::x86_64::remap::resume().is_err() {
         narf_console::write_str("  s3: interrupt remapping did not come back\n");
     }
+    // `timekeeping_resume`, a syscore resume too.
+    sleep_clock::timekeeping_resume_after_reset();
     let _ = device_pm::resume_all_devices();
     suspend::restore_irq_masks();
     suspend::invoke_fb_resume();

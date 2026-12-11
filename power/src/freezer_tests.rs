@@ -145,3 +145,95 @@ fn freeze_processes_waits_then_times_out() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/freezer", freeze_processes_waits_then_times_out);
+
+/// The system suspends with its tasks frozen, so that a program sees nothing
+/// between the devices going down and coming back; afterwards they run again. A
+/// task that does not freeze aborts the suspend before any device hears of it.
+fn suspend_freezes_the_tasks_first() -> TestResult {
+    use crate::suspend::{suspend_frozen, SuspendError};
+    use crate::suspend_stats::{self, SuspendStep};
+    use crate::system_pm::SystemSleepState::S0Idle;
+    let saved = __test_reset();
+    let stats = suspend_stats::snapshot();
+    let timeout = freeze_timeout_msecs();
+    // SAFETY: kernel tests run one at a time, and no suspend is under way.
+    let registry = unsafe { crate::system_pm::__test_registry_scope() };
+    install(Hooks {
+        live: two_live,
+        kick: freeze_on_kick,
+    });
+    let mut entered = None;
+    let ok = drive(core::pin::pin!(suspend_frozen(S0Idle, || {
+        entered = Some(freezing() && frozen(101) && frozen(102));
+        Ok(())
+    })));
+    let thawed = !freezing() && !frozen(101) && !frozen(102);
+    // What the suspend itself returns is the caller's to have.
+    let failed = drive(core::pin::pin!(suspend_frozen(S0Idle, || {
+        Err(SuspendError::NotImplemented)
+    })));
+    let thawed = thawed && !freezing() && !frozen(101);
+
+    install(Hooks {
+        live: two_live,
+        kick: freeze_101_on_kick,
+    });
+    set_freeze_timeout_msecs(5);
+    let before = suspend_stats::snapshot().failures(SuspendStep::Freeze);
+    let mut went_on = false;
+    let refused = drive(core::pin::pin!(suspend_frozen(S0Idle, || {
+        went_on = true;
+        Ok(())
+    })));
+    let after = suspend_stats::snapshot().failures(SuspendStep::Freeze);
+    let thawed = thawed && !freezing() && !frozen(101);
+
+    set_freeze_timeout_msecs(timeout);
+    drop(registry);
+    suspend_stats::__restore_for_test(stats);
+    __test_restore(saved);
+    if ok != Some(Ok(())) || entered != Some(true) {
+        return TestResult::Fail("the suspend did not have every task frozen");
+    }
+    if failed != Some(Err(SuspendError::NotImplemented)) || !thawed {
+        return TestResult::Fail("the tasks are not thawed whatever the suspend returns");
+    }
+    if refused != Some(Err(SuspendError::Aborted)) || went_on || after != before + 1 {
+        return TestResult::Fail("a task that does not freeze must abort the suspend");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/freezer", suspend_freezes_the_tasks_first);
+
+/// A wakeup event while the tasks freeze ends the freeze, which thaws them. One
+/// from before the freeze does not.
+fn a_wakeup_ends_the_freeze() -> TestResult {
+    use narf_bus::wakeup_count::{pm_system_wakeup, pm_wakeup_clear};
+    fn wake_on_kick(_: u64) {
+        pm_system_wakeup();
+    }
+    let saved = __test_reset();
+    install(Hooks {
+        live: two_live,
+        kick: freeze_on_kick,
+    });
+    pm_system_wakeup();
+    let before = drive(core::pin::pin!(freeze_processes_within(1_000_000_000)));
+    thaw_processes();
+    install(Hooks {
+        live: two_live,
+        kick: wake_on_kick,
+    });
+    let during = drive(core::pin::pin!(freeze_processes_within(1_000_000_000)));
+    let thawed = !freezing();
+    pm_wakeup_clear();
+    __test_restore(saved);
+    if before != Some(Ok(())) {
+        return TestResult::Fail("an event from before the freeze ended it");
+    }
+    if during != Some(Err(FreezeError::Wakeup)) || !thawed {
+        return TestResult::Fail("an event during the freeze did not end it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/freezer", a_wakeup_ends_the_freeze);

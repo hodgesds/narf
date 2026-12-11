@@ -27,7 +27,8 @@ use super::*;
 /// clock-id EINVAL, the copy EFAULT, and the timespec-validity EINVAL.
 pub(crate) fn sys_clock_settime(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
-    let id = args.arg0;
+    // `clockid_t` is an `int`.
+    let id = u64::from(args.arg0 as u32);
     let ts = args.arg1;
     if let Some(result) = super::phc::settime(id as i32, ts) {
         ctx.set_return(SyscallReturn::ok(result as u64));

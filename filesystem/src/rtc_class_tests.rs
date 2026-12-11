@@ -56,6 +56,9 @@ impl RtcHardware for FakeRtc {
         self.irq.store(enabled, Ordering::Release);
         Ok(())
     }
+    fn alarm_offset_max(&self) -> Option<i64> {
+        Some(self.max_ahead)
+    }
     fn default_irq_freq(&self) -> u32 {
         1024
     }
@@ -481,3 +484,60 @@ fn smoke_rtc_without_alarm_hardware() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/rtc_class", smoke_rtc_without_alarm_hardware);
+
+/// The RTC timer of the alarm timers (`rtctimer` in `kernel/time/alarmtimer.c`)
+/// shares the one alarm with the others: the earliest is programmed, starting
+/// it again moves it, and its expiry raises no event. It goes no further ahead
+/// than the alarm reaches (`rtc_bound_alarmtime`).
+fn smoke_rtc_alarmtimer_shares_the_alarm() -> TestResult {
+    const SEC: u64 = 1_000_000_000;
+    let fx = Fixture::new();
+    if !alarmtimer_rtcdev() {
+        return TestResult::Fail("an RTC that can wake the machine is the alarm timers'");
+    }
+    let mut set = wkalrm(true, T0 + 100);
+    if ioctl_on(&DevRtc, RTC_WKALM_SET, ptr(&mut set), &USER) != 0 {
+        return TestResult::Fail("RTC_WKALM_SET +100 s");
+    }
+    // A part of a second is a whole one: the alarm must not be early.
+    for (min, at) in [(50 * SEC, 50), (39 * SEC + 1, 40)] {
+        if alarmtimer_start(min) != Ok(()) || fx.last_programmed() != Some((T0 + at, true)) {
+            return TestResult::Fail("the alarm timer did not program the earlier alarm");
+        }
+    }
+    alarmtimer_cancel();
+    if fx.last_programmed() != Some((T0 + 100, true)) || !fx.fake.irq.load(Ordering::Acquire) {
+        return TestResult::Fail("cancelling it did not bring the other alarm back");
+    }
+    if alarmtimer_start(10 * SEC) != Ok(()) {
+        return TestResult::Fail("starting it once more");
+    }
+    NOW.store(T0 + 10, Ordering::Release);
+    timer_work();
+    if __irq_data_for_test() != 0 || READY.mask() != 0 {
+        return TestResult::Fail("its expiry raised an event for /dev/rtc0");
+    }
+    if fx.last_programmed() != Some((T0 + 100, true)) {
+        return TestResult::Fail("its expiry did not program the next alarm");
+    }
+    if set_alarm_tm(&rtc_time_from_unix(T0 + 100), false).is_err()
+        || alarmtimer_start(400 * 86_400 * SEC) != Ok(())
+        || fx.last_programmed() != Some((T0 + 10 + 86_399, true))
+    {
+        return TestResult::Fail("an alarm beyond the RTC's reach is not cut to it");
+    }
+    alarmtimer_cancel();
+    if fx.fake.irq.load(Ordering::Acquire) {
+        return TestResult::Fail("the alarm is still on with no timer left");
+    }
+    drop(fx);
+    let _fx = Fixture::with(None);
+    if alarmtimer_rtcdev() || alarmtimer_start(SEC) != Err(EINVAL) {
+        return TestResult::Fail("without alarm hardware there is no alarm timer");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/rtc_class",
+    smoke_rtc_alarmtimer_shares_the_alarm
+);

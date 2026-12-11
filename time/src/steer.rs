@@ -309,7 +309,9 @@ pub fn set_vsyscall_notifier(f: fn()) {
     VSYSCALL_NOTIFIER.store(f as usize, Ordering::Release);
 }
 
-fn notify_vsyscall() {
+/// `update_vsyscall`, for the offsets between the clocks too: a step of one
+/// ([`crate::hrtimer::clock_was_set`]) runs it as every re-anchor does.
+pub(crate) fn notify_vsyscall() {
     let raw = VSYSCALL_NOTIFIER.load(Ordering::Acquire);
     if raw != 0 {
         // SAFETY: only `fn()` values are stored by the setter.

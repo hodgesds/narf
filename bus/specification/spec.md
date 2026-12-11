@@ -979,18 +979,25 @@ pub fn wakeup::device_set_wakeup_enable(cap: &Cap<BusDeviceCap, Write>, device: 
 pub fn wakeup::device_init_wakeup(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice,
                                   enable: bool) -> Result<(), WakeupError>;
 pub fn wakeup::device_can_wakeup(device: &BusDevice) -> bool;
-pub fn wakeup::device_may_wakeup(device: &BusDevice) -> bool;
+pub fn wakeup::device_may_wakeup(device: impl Into<WakeupDevice>) -> bool;
 // wakeup sources and the power/wakeup* sysfs group:
 pub struct wakeup::WakeupStats { event_count, active_count, relax_count, expire_count,
     wakeup_count, active, total_time_ns, max_time_ns, last_time_ns, timer_expires_ns }
-pub fn wakeup::pm_wakeup_event(device: &BusDevice, msec: u32);
-pub fn wakeup::wakeup_stats(device: &BusDevice) -> Option<WakeupStats>;
+pub enum wakeup::WakeupDevice { Bus(BusAddr), Platform(&'static str /* dev_name */) } // From<&BusDevice>
+pub fn wakeup::platform_device_init_wakeup(name: &'static str) -> Result<WakeupDevice, WakeupError>;
+pub fn wakeup::pm_wakeup_event(device: impl Into<WakeupDevice>, msec: u32);
+pub fn wakeup::pm_wakeup_hard_event(device: impl Into<WakeupDevice>);
+pub fn wakeup::wakeup_stats(device: impl Into<WakeupDevice>) -> Option<WakeupStats>;
+pub fn wakeup::wakeup_source(device: impl Into<WakeupDevice>) -> Option<(u32, String)>; // ws->id, ws->name
+pub fn wakeup::wakeup_sources() -> Vec<(WakeupDevice, u32)>;
+pub type wakeup::ClassHook = fn(WakeupDevice, u32 /* ws->id */, bool);                  // /sys/class/wakeup
+pub fn wakeup::set_class_hook(hook: ClassHook);
 // /sys/kernel/debug/wakeup_sources: header, sources newest first, then
 // `deleted` (destroyed sources' sums, wakeup_source_record).
 pub fn wakeup::wakeup_sources_stats_text() -> String;
 pub fn wakeup::set_events_check_enabled(enabled: bool);
-pub fn wakeup::wakeup_show(device: &BusDevice) -> String;
-pub fn wakeup::wakeup_store(device: &BusDevice, buf: &[u8]) -> Result<(), WakeupError>;
+pub fn wakeup::wakeup_show(device: impl Into<WakeupDevice>) -> String;
+pub fn wakeup::wakeup_store(device: impl Into<WakeupDevice>, buf: &[u8]) -> Result<(), WakeupError>;
 pub type wakeup::SysfsHook = fn(&BusDevice, bool);
 pub fn wakeup::set_sysfs_hook(hook: SysfsHook);
 // wake IRQs (drivers/base/power/wakeirq.c):
@@ -1018,6 +1025,12 @@ for a PME-capable function; drivers enable it from ethtool WoL; the PCI PM
 layer (`power/` §3.5a) reads `device_may_wakeup`. Mutations check the
 device capability's epoch; queries need none.
 
+A platform device (`WakeupDevice::Platform`) is on no bus, so the registry has
+no capability for it. The code that creates it calls
+`platform_device_init_wakeup`, which is `device_init_wakeup(dev, true)`, and
+after that only its `power/wakeup` file changes it. There are two:
+`alarmtimer.0.auto` (`power/` §3.3) and `rtc_cmos` (`drivers/` §3.13).
+
 An attached source carries `struct wakeup_source`'s statistics, reset with
 the source. `pm_wakeup_event(dev, msec)` is `pm_wakeup_ws_event`: the event
 is counted (`wakeup_count` too while `events_check_enabled`), an inactive
@@ -1026,7 +1039,16 @@ timer expires (`pm_wakeup_timer_fn`: `expire_count`), evaluated at the next
 event or read and by one shared timer armed for the earliest active
 source's expiry. Every deactivation wakes `wakeup_count_wait_queue`
 (`wakeup_count::arm_wait` / `disarm_wait`), on which a blocking
-`/sys/power/wakeup_count` read waits for no event in progress. `wakeup_show` / `wakeup_store` are `power/wakeup`
+`/sys/power/wakeup_count` read waits for no event in progress.
+
+Such an event ends a suspend only if userspace saved the event count before
+(`pm_save_wakeup_count`). `pm_wakeup_hard_event(dev)` ends it in any case
+(`wakeup_count::pm_system_wakeup`): it counts in `pm_abort_suspend`, which
+`pm_wakeup_pending()` reads and `pm_wakeup_clear()` resets when a suspend begins,
+and calls the hook of `set_s2idle_wake`, which wakes the CPU that waits in
+suspend-to-idle.
+
+`wakeup_show` / `wakeup_store` are `power/wakeup`
 (`enabled` / `disabled`, an empty line or `-EINVAL` without the
 capability; the store claims the device through the bus registry's own
 authority). A capability change calls the installed `SysfsHook`

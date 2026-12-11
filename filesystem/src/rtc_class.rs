@@ -18,7 +18,9 @@
 //!   `rtc_irq_set_freq`, `rtc_handle_legacy_irq`, `rtc_pie_update_irq`;
 //! - drivers/rtc/dev.c: exclusive open, the blocking event `read`, `poll`,
 //!   the `RTC_*` ioctls and the release that stops UIE/PIE;
-//! - drivers/rtc/sysfs.c: `name`, `wakealarm`, `max_user_freq`.
+//! - drivers/rtc/sysfs.c: `name`, `wakealarm`, `max_user_freq`;
+//! - kernel/time/alarmtimer.c: the RTC timer that wakes the machine for the
+//!   alarm timers (`rtctimer`) and `alarmtimer_get_rtcdev`.
 //!
 //! **Time base.** The RTC time is NARF's wall clock — what `RTC_RD_TIME`
 //! already reports — so alarms are wall-clock seconds; the hardware driver
@@ -131,9 +133,15 @@ pub trait RtcHardware: Send + Sync {
     fn set_alarm(&self, at: i64, now: i64, enabled: bool) -> Result<(), i32>;
     /// `ops->alarm_irq_enable`.
     fn alarm_irq_enable(&self, enabled: bool) -> Result<(), i32>;
-    /// `device_can_wakeup(rtc->dev.parent)`: whether `wakealarm` is shown.
+    /// `device_can_wakeup(rtc->dev.parent)`: whether `wakealarm` is shown and
+    /// the alarm timers can wake the machine.
     fn can_wake(&self) -> bool {
         true
+    }
+    /// `alarm_offset_max`: how many seconds ahead the alarm can be set, `None`
+    /// for no such limit.
+    fn alarm_offset_max(&self) -> Option<i64> {
+        None
     }
     /// The periodic rate the driver resets the RTC to (`irq_freq`).
     fn default_irq_freq(&self) -> u32 {
@@ -151,16 +159,29 @@ struct Timer {
     period: i64,
 }
 
+impl Timer {
+    const fn new() -> Self {
+        Self {
+            enabled: false,
+            expires: 0,
+            period: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Which {
     Aie,
     Uie,
+    /// `rtctimer` of kernel/time/alarmtimer.c: wakes a suspended machine.
+    Alarmtimer,
 }
 
 struct Core {
     hw: Option<Arc<dyn RtcHardware>>,
     aie: Timer,
     uie: Timer,
+    alarmtimer: Timer,
     pie_enabled: bool,
     irq_freq: u32,
     max_user_freq: u32,
@@ -172,16 +193,9 @@ impl Core {
     const fn new() -> Self {
         Self {
             hw: None,
-            aie: Timer {
-                enabled: false,
-                expires: 0,
-                period: 0,
-            },
-            uie: Timer {
-                enabled: false,
-                expires: 0,
-                period: 0,
-            },
+            aie: Timer::new(),
+            uie: Timer::new(),
+            alarmtimer: Timer::new(),
             pie_enabled: false,
             irq_freq: 1,
             max_user_freq: 64,
@@ -193,25 +207,33 @@ impl Core {
         match which {
             Which::Aie => &mut self.aie,
             Which::Uie => &mut self.uie,
+            Which::Alarmtimer => &mut self.alarmtimer,
         }
+    }
+
+    /// The enabled timers (`rtc->timerqueue`).
+    fn queued(&self) -> impl Iterator<Item = (Which, i64)> {
+        [
+            (Which::Aie, self.aie),
+            (Which::Uie, self.uie),
+            (Which::Alarmtimer, self.alarmtimer),
+        ]
+        .into_iter()
+        .filter(|(_, t)| t.enabled)
+        .map(|(w, t)| (w, t.expires))
     }
 
     /// `timerqueue_getnext`: the earliest enabled timer.
     fn first(&self) -> Option<(Which, i64)> {
-        [(Which::Aie, self.aie), (Which::Uie, self.uie)]
-            .into_iter()
-            .filter(|(_, t)| t.enabled)
-            .min_by_key(|(_, t)| t.expires)
-            .map(|(w, t)| (w, t.expires))
+        self.queued().min_by_key(|&(_, expires)| expires)
     }
 
     /// The earliest enabled timer at or after `now` (`rtc_timer_enqueue`'s
     /// "skip over expired timers").
     fn first_unexpired(&self, now: i64) -> Option<i64> {
-        [self.aie, self.uie]
-            .into_iter()
-            .filter(|t| t.enabled && t.expires >= now)
-            .map(|t| t.expires)
+        self.queued()
+            .map(|(_, expires)| expires)
+            .filter(|&expires| expires >= now)
             .min()
     }
 
@@ -414,6 +436,25 @@ fn timer_remove(core: &mut Core, which: Which) {
     arm_soft(core);
 }
 
+/// `rtc_timer_start`: run `which` until wall-clock second `expires`, whatever it
+/// does now.
+fn timer_start(core: &mut Core, which: Which, expires: i64, period: i64) -> Result<(), i32> {
+    if core.timer(which).enabled {
+        timer_remove(core, which);
+    }
+    let timer = core.timer(which);
+    timer.expires = expires;
+    timer.period = period;
+    timer_enqueue(core, which)
+}
+
+/// `rtc_timer_cancel`.
+fn timer_cancel(core: &mut Core, which: Which) {
+    if core.timer(which).enabled {
+        timer_remove(core, which);
+    }
+}
+
 /// `rtc_timer_do_work`: fire every expired timer (`rtc_aie_update_irq`,
 /// `rtc_uie_update_irq`), re-add periodic ones, then program the hardware
 /// for the next or disable it.
@@ -427,13 +468,13 @@ pub fn timer_work() {
             }
             let timer = core.timer(which);
             timer.enabled = false;
-            handle_legacy_irq(
-                1,
-                match which {
-                    Which::Aie => RTC_AF,
-                    Which::Uie => RTC_UF,
-                },
-            );
+            match which {
+                Which::Aie => handle_legacy_irq(1, RTC_AF),
+                Which::Uie => handle_legacy_irq(1, RTC_UF),
+                // `rtc_timer_init(&rtctimer, NULL, NULL)`: the interrupt has
+                // woken the machine, and the alarm's own hrtimer does the rest.
+                Which::Alarmtimer => {}
+            }
             if timer.period != 0 {
                 timer.expires += timer.period;
                 timer.enabled = true;
@@ -516,6 +557,7 @@ pub fn unregister_hardware() {
     let mut core = CORE.lock();
     timer_remove(&mut core, Which::Aie);
     timer_remove(&mut core, Which::Uie);
+    timer_cancel(&mut core, Which::Alarmtimer);
     core.hw = None;
     core.irq_freq = 1;
     drop(core);
@@ -528,6 +570,31 @@ pub fn unregister_hardware() {
 /// Whether an alarm-capable RTC is registered (`RTC_FEATURE_ALARM`).
 pub fn has_alarm() -> bool {
     CORE.lock().hw.is_some()
+}
+
+/// `alarmtimer_get_rtcdev`: whether rtc0 can wake the machine for an alarm
+/// timer. Without such an RTC the alarm clocks do not exist
+/// (`alarmtimer_rtc_add_device` takes one with `RTC_FEATURE_ALARM` whose device
+/// may wake the system).
+pub fn alarmtimer_rtcdev() -> bool {
+    CORE.lock().hw.as_ref().is_some_and(|hw| hw.can_wake())
+}
+
+/// The end of `alarmtimer_suspend`: have the RTC wake the machine `min_ns` from
+/// now, or as far ahead as its alarm reaches (`rtc_bound_alarmtime`), which the
+/// next suspend continues from.
+pub fn alarmtimer_start(min_ns: u64) -> Result<(), i32> {
+    let mut core = CORE.lock();
+    let hw = core.hw.as_ref().ok_or(EINVAL)?;
+    // `rtc_ktime_to_tm` rounds up.
+    let ahead = min_ns.div_ceil(1_000_000_000) as i64;
+    let ahead = hw.alarm_offset_max().map_or(ahead, |max| ahead.min(max));
+    timer_start(&mut core, Which::Alarmtimer, now_s() + ahead, 0)
+}
+
+/// `alarmtimer_resume`: `rtc_timer_cancel(rtcdev, &rtctimer)`.
+pub fn alarmtimer_cancel() {
+    timer_cancel(&mut CORE.lock(), Which::Alarmtimer);
 }
 
 /// `struct rtc_wkalrm` in core terms.
@@ -1130,6 +1197,7 @@ pub fn __swap_hardware_for_test(hw: Option<Arc<dyn RtcHardware>>) -> Option<Arc<
     let mut core = CORE.lock();
     core.aie = Timer::default();
     core.uie = Timer::default();
+    core.alarmtimer = Timer::default();
     core.irq_freq = hw.as_ref().map_or(1, |h| h.default_irq_freq());
     core.max_user_freq = 64;
     let _ = hrtimer::hrtimer_try_to_cancel(&SOFT_TIMER);

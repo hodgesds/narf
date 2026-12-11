@@ -16,8 +16,11 @@
 //! without a driver; that is Linux's `read_persistent_clock64` in
 //! `timekeeping_init`, and in Linux too it does not set `hctosys`.
 //!
-//! LINUX-GAP: the class core's `rtc_suspend` / `rtc_resume` sleep-time
-//! injection is not ported, so the value is the boot's.
+//! The class core's `rtc_suspend` / `rtc_resume`, which add a sleep's length to
+//! the system clock, have no counterpart because nothing would use them
+//! (`timekeeping_rtc_skipsuspend`): x86_64 has a persistent clock, which
+//! `narf_power::sleep_clock` reads, and the aarch64 counter runs on in the one
+//! sleep state there is.
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicI32, Ordering};

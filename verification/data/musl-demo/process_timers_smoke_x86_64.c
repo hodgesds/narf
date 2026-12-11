@@ -3,8 +3,10 @@
 /* Linux kernel credits: see LICENSES.md. */
 
 // The timers of setitimer(2) and alarm(2) belong to the process (Linux
-// kernel/time/itimer.c), and clock_nanosleep(2) sleeps on CPU-time clocks and
-// CLOCK_TAI (kernel/time/posix-cpu-timers.c). Every case also holds on Linux.
+// kernel/time/itimer.c), clock_nanosleep(2) sleeps on CPU-time clocks and
+// CLOCK_TAI (kernel/time/posix-cpu-timers.c), and the alarm clocks exist where
+// an RTC can wake the machine (kernel/time/alarmtimer.c). Every case also holds
+// on Linux, with and without privileges.
 // Success token: "process-timers-ok".
 #define _GNU_SOURCE
 #include <errno.h>
@@ -14,8 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -346,6 +350,166 @@ static int errors(void) {
     return 0;
 }
 
+// The kernel's own answers; a C library may have the clock's id wrong or an
+// answer of its own.
+static int clock_call(long nr, clockid_t clock, long long *ns) {
+    struct timespec t = {-1, -1};
+    if (syscall(nr, clock, &t) != 0)
+        return errno;
+    *ns = t.tv_sec * SEC + t.tv_nsec;
+    return 0;
+}
+
+static int create_timer(clockid_t clock, int *id) {
+    struct sigevent event;
+    memset(&event, 0, sizeof(event));
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = SIGALRM;
+    return syscall(SYS_timer_create, clock, &event, id) == 0 ? 0 : errno;
+}
+
+static int set_timer(int id, int flags, long long value) {
+    struct itimerspec new = {.it_value = {value / SEC, value % SEC}};
+    return syscall(SYS_timer_settime, id, flags, &new, NULL) == 0 ? 0 : errno;
+}
+
+static int set_fd(int fd, int flags, long long value, long long interval) {
+    struct itimerspec new = {
+        .it_value = {value / SEC, value % SEC},
+        .it_interval = {interval / SEC, interval % SEC},
+    };
+    return timerfd_settime(fd, flags, &new, NULL) == 0 ? 0 : errno;
+}
+
+// A clock without an RTC that can wake the machine, without CAP_WAKE_ALARM, or
+// with both.
+static int alarm_clock(clockid_t clock, clockid_t base, int rtc, int privileged) {
+    long long time = -1, resolution = -1, base_resolution = -2;
+    int refused = !rtc ? EOPNOTSUPP : privileged ? 0 : EPERM;
+    int id = -1;
+    long long before = now(base);
+    int got = clock_call(SYS_clock_gettime, clock, &time);
+    long long after = now(base);
+    CHECK(got == (rtc ? 0 : EINVAL));
+    CHECK(!rtc || (time >= before && time <= after));
+    CHECK(clock_call(SYS_clock_getres, clock, &resolution) == got);
+    CHECK(clock_call(SYS_clock_getres, base, &base_resolution) == 0);
+    CHECK(!rtc || resolution == base_resolution);
+    CHECK(create_timer(clock, &id) == refused);
+    CHECK(sleep_ns(clock, 0, 0) == refused);
+    // Other clocks ignore a flag that they do not know.
+    CHECK(sleep_ns(clock, 4, 0) == (rtc ? EINVAL : EOPNOTSUPP));
+    CHECK(sleep_ns(base, 4, 0) == 0);
+    if (refused != 0)
+        return 0;
+    for (int absolute = 0; absolute <= 1; absolute++) {
+        long long until = now(base) + 30 * MS;
+        long long value = absolute ? until : 30 * MS;
+        CHECK(set_timer(id, absolute ? TIMER_ABSTIME : 0, value) == 0);
+        CHECK(wait_for(SIGALRM));
+        CHECK(now(base) >= until);
+        until = now(base) + 30 * MS;
+        value = absolute ? until : 30 * MS;
+        CHECK(sleep_ns(clock, absolute ? TIMER_ABSTIME : 0, value) == 0);
+        CHECK(now(base) >= until);
+    }
+    CHECK(syscall(SYS_timer_delete, id) == 0);
+    return 0;
+}
+
+static int drop_capabilities(void) {
+    // struct __user_cap_header_struct with _LINUX_CAPABILITY_VERSION_3, and two
+    // struct __user_cap_data_struct.
+    struct {
+        unsigned version;
+        int pid;
+    } header = {0x20080522, 0};
+    const unsigned none[6] = {0};
+    return syscall(SYS_capset, &header, none) == 0;
+}
+
+static int alarm_clocks(void) {
+    const struct {
+        clockid_t clock, base;
+    } clocks[] = {{8, CLOCK_REALTIME}, {9, CLOCK_BOOTTIME}};
+    long long time;
+    int rtc = clock_call(SYS_clock_gettime, 8, &time) == 0;
+    for (int i = 0; i < 2; i++) {
+        clockid_t clock = clocks[i].clock;
+        // This takes the capability, but no RTC.
+        int fd = timerfd_create(clock, TFD_NONBLOCK | TFD_CLOEXEC);
+        CHECK(fd >= 0 || errno == EPERM);
+        if (alarm_clock(clock, clocks[i].base, rtc, fd >= 0))
+            return 1;
+        if (fd >= 0) {
+            unsigned long long ticks = 0;
+            CHECK(set_fd(fd, 0, 30 * MS, 30 * MS) == 0);
+            CHECK(read(fd, &ticks, 8) == -1 && errno == EAGAIN);
+            CHECK(sleep_ns(CLOCK_MONOTONIC, 0, 100 * MS) == 0);
+            CHECK(read(fd, &ticks, 8) == 8 && ticks >= 3);
+        }
+        fflush(stdout);
+        pid_t child = fork();
+        if (child == 0) {
+            if (!drop_capabilities() || alarm_clock(clock, clocks[i].base, rtc, 0))
+                _exit(1);
+            if (timerfd_create(clock, 0) != -1 || errno != EPERM)
+                _exit(2);
+            // Even if someone else had the capability to make it.
+            if (fd >= 0 && set_fd(fd, 0, SEC, 0) != EPERM)
+                _exit(3);
+            _exit(0);
+        }
+        int status = -1;
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(status == 0);
+        if (fd >= 0)
+            close(fd);
+    }
+    return 0;
+}
+
+static int fdinfo_has(int fd, const char *line) {
+    char path[64], info[512];
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+    int file = open(path, O_RDONLY);
+    if (file < 0)
+        return 0;
+    ssize_t n = read(file, info, sizeof(info) - 1);
+    close(file);
+    info[n > 0 ? n : 0] = 0;
+    return strstr(info, line) != NULL;
+}
+
+static int timerfds(void) {
+#ifndef TFD_IOC_SET_TICKS
+#define TFD_IOC_SET_TICKS _IOW('T', 0, unsigned long long)
+#endif
+    unsigned long long ticks = 0, five = 5, none = 0;
+    int cancel = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET;
+    int fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+    CHECK(fd >= 0);
+    // Too short a read is an error whatever the timer does.
+    CHECK(read(fd, &ticks, 7) == -1 && errno == EINVAL);
+    CHECK(read(fd, &ticks, 8) == -1 && errno == EAGAIN);
+    CHECK(set_fd(fd, 4, SEC, 0) == EINVAL);
+    CHECK(set_fd(fd, cancel, now(CLOCK_REALTIME) + 3600 * SEC, 30 * SEC) == 0);
+    CHECK(fdinfo_has(fd, "clockid: 0\n"));
+    CHECK(fdinfo_has(fd, "\nsettime flags: 03\n"));
+    CHECK(fdinfo_has(fd, "\nit_interval: (30, 0)\n"));
+    // CONFIG_CHECKPOINT_RESTORE.
+    if (ioctl(fd, TFD_IOC_SET_TICKS, &five) == 0) {
+        CHECK(read(fd, &ticks, 8) == 8 && ticks == 5);
+        CHECK(ioctl(fd, TFD_IOC_SET_TICKS, &none) == -1 && errno == EINVAL);
+        CHECK(ioctl(fd, TFD_IOC_SET_TICKS, NULL) == -1 && errno == EFAULT);
+    } else {
+        CHECK(errno == ENOTTY);
+    }
+    CHECK(ioctl(fd, TFD_IOC_SET_TICKS + 1, &five) == -1 && errno == ENOTTY);
+    close(fd);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--image") == 0)
         return image_main();
@@ -364,7 +528,7 @@ int main(int argc, char **argv) {
     if (timers_belong_to_the_process() || timers_outlive_their_thread() ||
         cpu_timers_count_all_threads() || sleep_on_cpu_clocks() ||
         sleep_on_other_clocks() || interrupted_sleep() || ignored_alarm() ||
-        errors())
+        errors() || alarm_clocks() || timerfds())
         return 1;
     puts("process-timers-ok");
     return 0;

@@ -57,7 +57,8 @@ pub(crate) fn sys_clock_gettime(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
-    let (sec, nsec) = match id {
+    let clock = clock_to_read(id);
+    let (sec, nsec) = match clock {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => {
             let w = narf_scheduler::narf_time::now_wall();
             (w.secs, w.nanos as i64)
@@ -87,7 +88,7 @@ pub(crate) fn sys_clock_gettime(ctx: &mut dyn TrapContext) {
             // `posix_cpu_clock_get` on CPUCLOCK_SCHED: the thread's, or the
             // whole thread group's, on-CPU time including the open span.
             let task = current_task_id();
-            let ns = if id == CLOCK_THREAD_CPUTIME_ID {
+            let ns = if clock == CLOCK_THREAD_CPUTIME_ID {
                 thread_cpu_times(task)
             } else {
                 process_cpu_times(task)

@@ -7,6 +7,7 @@
 //!
 //! The threads are synthetic and never run, so their clocks show just what a
 //! case charges to them, and only the tick that a case makes expires a timer.
+use crate::abi_alarm_clock_tests::with_rtc;
 use crate::abi_test_support::*;
 use crate::abi_tid_lookup_tests::{
     process_cpuclock, thread_cpuclock, with_groups, ABSENT, GROUP_PID, LEADER_TASK, OTHER_PID,
@@ -472,11 +473,9 @@ fn smoke_abi_sleep_clock_ids() -> TestResult {
             if sleep(clock, 0, bad_time, 0) != Some(EINVAL) {
                 return Err("an invalid request on a clock to sleep on must be EINVAL");
             }
-            // No RTC to wake the machine.
-            let alarm = matches!(clock, 8 | 9);
-            let slept = if alarm { EOPNOTSUPP } else { 0 };
-            if sleep(clock, 0, no_time, 0) != Some(slept) {
-                return Err("a sleep of no time failed, or one on an alarm clock did not");
+            let slept = with_rtc(true, || sleep(clock, 0, no_time, 0));
+            if slept != Some(0) {
+                return Err("a sleep of no time failed");
             }
         }
         // THREAD_CPUTIME_ID, MONOTONIC_RAW, REALTIME_COARSE, MONOTONIC_COARSE,

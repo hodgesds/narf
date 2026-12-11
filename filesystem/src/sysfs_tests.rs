@@ -3418,3 +3418,125 @@ fn smoke_sysfs_net_rx_queue_store_errno() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem", smoke_sysfs_net_rx_queue_store_errno);
+
+/// The platform device that `alarmtimer_rtc_add_device` makes: below its RTC,
+/// on the platform bus, bound to its driver, with the files of a device that
+/// may wake the system.
+fn smoke_sysfs_alarmtimer_device() -> TestResult {
+    const NAME: &str = "alarmtimer.99.auto";
+    let device = narf_bus::wakeup::WakeupDevice::Platform(NAME);
+    let saved = narf_bus::wakeup::__test_swap_class_hook(None);
+    let made = narf_bus::wakeup::platform_device_init_wakeup(NAME).is_ok();
+    crate::sysfs::add_alarmtimer_device(NAME);
+    let at = |path: &str| {
+        path.split('/')
+            .try_fold(crate::sysfs::get_root(), |dir, name| dir.get_child(name))
+    };
+    let rtc0 = at("class/rtc/rtc0");
+    let devices = at("bus/platform/devices");
+    let driver = at("bus/platform/drivers/alarmtimer");
+    let node = rtc0.as_ref().and_then(|rtc0| rtc0.get_child(NAME));
+    let r = (|| {
+        let node = node.as_ref().ok_or("no device below rtc0")?;
+        if node.attr_show("uevent").as_deref()
+            != Some("DRIVER=alarmtimer\nMODALIAS=platform:alarmtimer\n")
+            || node.attr_show("modalias").as_deref() != Some("platform:alarmtimer\n")
+        {
+            return Err("uevent or modalias");
+        }
+        let link = |dir: &Option<Arc<crate::sysfs::Kobject>>| {
+            dir.as_ref().and_then(|dir| dir.get_symlink(NAME))
+        };
+        if link(&devices).as_deref() != Some("../../../class/rtc/rtc0/alarmtimer.99.auto")
+            || link(&driver).as_deref() != Some("../../../../class/rtc/rtc0/alarmtimer.99.auto")
+        {
+            return Err("the bus and the driver do not link to the device");
+        }
+        if node.get_symlink("subsystem").as_deref() != Some("../../../../bus/platform")
+            || node.get_symlink("driver").as_deref()
+                != Some("../../../../bus/platform/drivers/alarmtimer")
+        {
+            return Err("the device does not link to the bus and the driver");
+        }
+        let power = node.get_child("power").ok_or("no power directory")?;
+        if !made || power.attr_show("wakeup").as_deref() != Some("enabled\n") {
+            return Err("power/wakeup does not show a device that may wake the system");
+        }
+        if power.attr_store("wakeup", b"disabled\n") != Some(Ok(()))
+            || power.attr_show("wakeup").as_deref() != Some("disabled\n")
+        {
+            return Err("power/wakeup does not turn it off");
+        }
+        Ok(())
+    })();
+    if let Some(rtc0) = rtc0 {
+        rtc0.remove_child(NAME);
+    }
+    for dir in [devices, driver].into_iter().flatten() {
+        dir.remove_symlink(NAME);
+    }
+    let _ = narf_bus::wakeup::wakeup_store(device, b"disabled");
+    narf_bus::wakeup::__test_swap_class_hook(saved);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_alarmtimer_device);
+
+/// The device behind rtc0: on the platform bus, bound to its driver, and behind
+/// `rtc0/device`, where rtcwake looks whether it may wake the system.
+fn smoke_sysfs_rtc_device() -> TestResult {
+    const NAME: &str = "rtc_narf_test";
+    let saved = narf_bus::wakeup::__test_swap_class_hook(None);
+    let at = |path: &str| {
+        path.split('/')
+            .try_fold(crate::sysfs::get_root(), |dir, name| dir.get_child(name))
+    };
+    let bound = at("class/rtc/rtc0").and_then(|rtc0| rtc0.get_symlink("device"));
+    let made = narf_bus::wakeup::platform_device_init_wakeup(NAME).is_ok();
+    crate::sysfs::add_rtc_device(NAME);
+    let r = (|| {
+        let rtc0 = at("class/rtc/rtc0").ok_or("no rtc0")?;
+        if rtc0.get_symlink("device").as_deref() != Some("../../../devices/platform/rtc_narf_test")
+        {
+            return Err("rtc0/device");
+        }
+        let node = at("devices/platform/rtc_narf_test").ok_or("no platform device")?;
+        if node.attr_show("uevent").as_deref()
+            != Some("DRIVER=rtc_narf_test\nMODALIAS=platform:rtc_narf_test\n")
+            || node.get_symlink("subsystem").as_deref() != Some("../../../bus/platform")
+            || node.get_symlink("driver").as_deref()
+                != Some("../../../bus/platform/drivers/rtc_narf_test")
+        {
+            return Err("the device is not bound to its driver");
+        }
+        let power = node.get_child("power").ok_or("no power directory")?;
+        if !made || power.attr_show("wakeup").as_deref() != Some("enabled\n") {
+            return Err("power/wakeup does not show a device that may wake the system");
+        }
+        Ok(())
+    })();
+    if let Some(rtc0) = at("class/rtc/rtc0") {
+        rtc0.remove_symlink("device");
+        if let Some(device) = bound {
+            rtc0.add_symlink("device", device);
+        }
+    }
+    for (dir, name) in [("devices/platform", NAME), ("bus/platform/drivers", NAME)] {
+        if let Some(dir) = at(dir) {
+            dir.remove_child(name);
+        }
+    }
+    if let Some(devices) = at("bus/platform/devices") {
+        devices.remove_symlink(NAME);
+    }
+    let device = narf_bus::wakeup::WakeupDevice::Platform(NAME);
+    let _ = narf_bus::wakeup::wakeup_store(device, b"disabled");
+    narf_bus::wakeup::__test_swap_class_hook(saved);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_rtc_device);

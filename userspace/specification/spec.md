@@ -1668,7 +1668,8 @@ publishes the steered timekeeper — `mult`/`shift` (16/20), `cycle_last`
 (40), `base_ns` (48), `base_frac` (64, the sub-nanosecond rest of `base_ns`
 in `2^-shift` ns, Linux's shifted `xtime_nsec`) — and the counter's
 `raw_mult`/`raw_shift` (56/60),
-republished on every NTP re-anchor (`steer::set_vsyscall_notifier`), and the
+republished on every NTP re-anchor and clock step
+(`steer::set_vsyscall_notifier`), and the
 vDSO reads the counter inside its seqlock section.
 A periodic timer's expiry does not restart it, so that a program asking for a
 period shorter than the interrupt takes cannot hold a CPU there. A timerfd
@@ -1706,8 +1707,23 @@ the timer tick of a thread that advances the clock takes what is due, at most 20
 timers a queue and tick (`posix_timer::cpu_timer_tick`). Nothing but the tick
 does, except that `timer_settime` expires a timer whose time has passed. Once
 the thread or process is gone, `timer_settime` is `ESRCH` and `timer_gettime`
-reports zeroes. The alarm clocks are `EOPNOTSUPP`, as in Linux without an RTC
-that can wake the machine.
+reports zeroes.
+CLOCK_REALTIME_ALARM and CLOCK_BOOTTIME_ALARM are CLOCK_REALTIME and
+CLOCK_BOOTTIME, whose time and resolution they show, except that a suspended
+machine wakes for their timers, timerfds and sleeps (`HrtimerMode::ALARM`;
+`power/` §3.3). Unless an RTC can wake the machine
+(`rtc_class::alarmtimer_rtcdev`), `clock_gettime` and `clock_getres` are `EINVAL`
+on them and `timer_create` and `clock_nanosleep` `EOPNOTSUPP`. With one,
+`timer_create` and `clock_nanosleep` need CAP_WAKE_ALARM (`EPERM`), which is the
+last check of `timer_create`. `timerfd_create` and `timerfd_settime` need the
+capability and no RTC. A task that is frozen during such a sleep counts for the
+suspend as well (`user_task::note_frozen_park`).
+A relative value on CLOCK_REALTIME puts a timer or a timerfd on CLOCK_MONOTONIC,
+so that setting the clock does not move it; on an alarm clock it stays on that
+clock. TFD_TIMER_CANCEL_ON_SET puts an absolute timerfd on CLOCK_REALTIME or its
+alarm clock on a list that each step of the clock walks
+(`io_mux::timerfd_clock_was_set`): its waiters wake, and the next read,
+`timerfd_settime` or TFD_IOC_SET_TICKS is `ECANCELED`, once.
 `clock_nanosleep` takes the same clocks (`posix_timer::sleep_clock_of`), except
 the calling thread's own CPU-time clock, which stands still while it sleeps:
 CLOCK_THREAD_CPUTIME_ID is `EOPNOTSUPP` and the same clock by id `EINVAL`.

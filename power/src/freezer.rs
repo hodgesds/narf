@@ -78,6 +78,15 @@ pub enum FreezeError {
     /// A freezable workqueue's running work did not finish in time
     /// (`wq_busy`).
     WorkqueuesBusy,
+    /// A wakeup event came first (`pm_wakeup_pending`).
+    Wakeup,
+}
+
+/// Why [`wait_for`] gave up.
+enum Refusal<T> {
+    /// What was left at the timeout.
+    Timeout(T),
+    Wakeup,
 }
 
 static HOOKS: IrqSafeSpinLock<Option<Hooks>> = IrqSafeSpinLock::new(None);
@@ -151,13 +160,17 @@ pub async fn freeze_processes_within(timeout_ns: u64) -> Result<(), FreezeError>
     if FREEZING.swap(true, Ordering::AcqRel) {
         return Err(FreezeError::InProgress);
     }
+    narf_bus::wakeup_count::pm_wakeup_clear();
     let todo = || {
         let todo = pass();
         (!todo.is_empty()).then_some(todo)
     };
-    wait_for(timeout_ns, todo).await.map_err(|refusing| {
+    wait_for(timeout_ns, todo).await.map_err(|refusal| {
         thaw_processes();
-        FreezeError::Timeout { refusing }
+        match refusal {
+            Refusal::Timeout(refusing) => FreezeError::Timeout { refusing },
+            Refusal::Wakeup => FreezeError::Wakeup,
+        }
     })
 }
 
@@ -174,9 +187,12 @@ pub async fn freeze_kernel_threads_within(timeout_ns: u64) -> Result<(), FreezeE
     use narf_scheduler::workqueue;
     workqueue::freeze_workqueues_begin();
     let busy = || workqueue::freeze_workqueues_busy().then_some(());
-    wait_for(timeout_ns, busy).await.map_err(|()| {
+    wait_for(timeout_ns, busy).await.map_err(|refusal| {
         thaw_kernel_threads();
-        FreezeError::WorkqueuesBusy
+        match refusal {
+            Refusal::Timeout(()) => FreezeError::WorkqueuesBusy,
+            Refusal::Wakeup => FreezeError::Wakeup,
+        }
     })
 }
 
@@ -187,8 +203,12 @@ pub fn thaw_kernel_threads() {
 
 /// `try_to_freeze_tasks`' loop: run `pass` until it reports nothing left
 /// (`None`), sleeping 1 ms doubling to 8 ms between passes. After
-/// `timeout_ns`, the last pass's remainder is the error.
-async fn wait_for<T>(timeout_ns: u64, mut pass: impl FnMut() -> Option<T>) -> Result<(), T> {
+/// `timeout_ns`, the last pass's remainder is the error. A wakeup event ends
+/// the wait early.
+async fn wait_for<T>(
+    timeout_ns: u64,
+    mut pass: impl FnMut() -> Option<T>,
+) -> Result<(), Refusal<T>> {
     let start = narf_time::monotonic_ns();
     let mut sleep_us = 1_000;
     loop {
@@ -196,7 +216,10 @@ async fn wait_for<T>(timeout_ns: u64, mut pass: impl FnMut() -> Option<T>) -> Re
             return Ok(());
         };
         if narf_time::monotonic_ns().saturating_sub(start) >= timeout_ns {
-            return Err(left);
+            return Err(Refusal::Timeout(left));
+        }
+        if narf_bus::wakeup_count::pm_wakeup_pending() {
+            return Err(Refusal::Wakeup);
         }
         narf_time::usleep_range(sleep_us / 2, sleep_us).await;
         if sleep_us < 8_000 {

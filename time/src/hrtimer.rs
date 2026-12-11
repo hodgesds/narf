@@ -108,6 +108,10 @@ impl HrtimerMode {
     pub const SOFT: Self = Self(0x04);
     /// Expire in hard IRQ even where soft would be the default.
     pub const HARD: Self = Self(0x08);
+    /// An alarm timer: the machine has to be awake for it ([`alarmtimer`]).
+    ///
+    /// [`alarmtimer`]: crate::alarmtimer
+    pub const ALARM: Self = Self(0x10);
     pub const ABS_PINNED: Self = Self(0x02);
     pub const REL_PINNED: Self = Self(0x03);
     pub const ABS_SOFT: Self = Self(0x04);
@@ -156,6 +160,8 @@ pub struct HrTimer {
     node: UnsafeCell<TimerQueueNode>,
     softexpires: UnsafeCell<Ktime>,
     function: HrTimerFn,
+    /// [`HrtimerMode::ALARM`].
+    alarm: bool,
     /// Clock base index (`clock + 4` for soft). Written only while the
     /// caller holds the timer's base or its migration claim.
     base_index: AtomicU8,
@@ -186,13 +192,15 @@ impl core::fmt::Debug for HrTimer {
 
 impl HrTimer {
     /// `hrtimer_setup(timer, function, clock_id, mode)`. `mode` selects the
-    /// soft or hard base; the absolute/relative bit is given at start.
+    /// soft or hard base and makes an alarm timer (`alarm_init`); the
+    /// absolute/relative bit is given at start.
     pub const fn new(function: HrTimerFn, clock: ClockId, mode: HrtimerMode) -> Self {
         let soft = mode.contains(HrtimerMode::SOFT) && !mode.contains(HrtimerMode::HARD);
         Self {
             node: UnsafeCell::new(TimerQueueNode::new()),
             softexpires: UnsafeCell::new(0),
             function,
+            alarm: mode.contains(HrtimerMode::ALARM),
             base_index: AtomicU8::new(clock as u8 + if soft { HRTIMER_BASE_SOFT as u8 } else { 0 }),
             cpu: AtomicU32::new(CPU_UNBOUND),
             state: AtomicU8::new(STATE_INACTIVE),
@@ -220,6 +228,27 @@ impl HrTimer {
             2 => ClockId::Boottime,
             _ => ClockId::Tai,
         }
+    }
+
+    /// `hrtimer_setup` once more, for another clock. The timer must not be
+    /// queued; its callback may still be running, if it does not restart the
+    /// timer.
+    pub fn set_clock(&self, clock: ClockId) {
+        narf_lib::sync::without_interrupts(|| {
+            let base = lock_hrtimer_base(self);
+            debug_assert!(!self.is_queued());
+            let index = self.base_index.load(Ordering::Relaxed);
+            let soft = index - index % HRTIMER_BASE_SOFT as u8;
+            self.base_index.store(soft + clock as u8, Ordering::Relaxed);
+            if matches!(base, Locked::Unbound) {
+                self.cpu.store(CPU_UNBOUND, Ordering::Release);
+            }
+        });
+    }
+
+    /// Whether this is an alarm timer ([`HrtimerMode::ALARM`]).
+    pub fn is_alarm(&self) -> bool {
+        self.alarm
     }
 
     /// Hard expiry (`hrtimer_get_expires`). Racy unless the caller owns the
@@ -1070,15 +1099,15 @@ pub fn retrigger_next_event() {
 
 static CLOCK_WAS_SET_NOTIFIER: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the hook `clock_was_set` runs after the bases are re-evaluated
-/// (the vDSO republishes its clock data from it).
+/// Install the hook `clock_was_set` runs last (`timerfd_clock_was_set`).
 pub fn set_clock_was_set_notifier(f: fn()) {
     CLOCK_WAS_SET_NOTIFIER.store(f as usize, Ordering::Release);
 }
 
-/// `clock_was_set`: REALTIME/TAI/BOOTTIME offsets changed; every CPU
-/// re-evaluates its bases.
+/// `clock_was_set`: REALTIME/TAI/BOOTTIME offsets changed; the vDSO publishes
+/// them and every CPU re-evaluates its bases.
 pub fn clock_was_set() {
+    crate::steer::notify_vsyscall();
     clock_was_set_bases();
     let raw = CLOCK_WAS_SET_NOTIFIER.load(Ordering::Acquire);
     if raw != 0 {
@@ -1258,6 +1287,35 @@ pub fn snapshot_base(cpu: usize, index: usize, out: &mut Vec<TimerSnapshot>) -> 
     })
 }
 
+/// The expiry of the first alarm timer queued on `clock`, on any CPU
+/// (`timerqueue_getnext(&alarm_bases[type].timerqueue)`).
+pub(crate) fn next_alarm(clock: ClockId) -> Option<Ktime> {
+    let index = clock as usize;
+    let first = |base: &HrTimerCpuBase, index: usize| {
+        narf_lib::sync::without_interrupts(|| {
+            let g = base.inner.lock();
+            let head = &g.clock_base[index];
+            let mut n = head.first();
+            while !n.is_null() {
+                // SAFETY: linked ⇒ the owning timer is live while the base
+                // lock is held (start contract).
+                let timer = unsafe { &*HrTimer::from_node(n) };
+                if timer.alarm {
+                    return Some(timer.expires());
+                }
+                // SAFETY: `n` is linked into `head`; the base lock is held.
+                n = unsafe { head.next_of(n) };
+            }
+            None
+        })
+    };
+    let bases = (0..MAX_CPUS).filter_map(cpu_base);
+    bases
+        .flat_map(|base| [(base, index), (base, index + HRTIMER_BASE_SOFT)])
+        .filter_map(|(base, index)| first(base, index))
+        .min()
+}
+
 /// `hrtimers_cpu_dying`: move every timer queued on `dying` to the calling
 /// CPU's base (the CPU must be on its way offline, its interrupts no longer
 /// expiring timers). Returns the timers moved.
@@ -1393,8 +1451,18 @@ impl SleepHandle {
     /// `hrtimer_setup_sleeper_on_stack`: an inactive sleeper on `clock`.
     /// Allocates; call from task context.
     pub fn new(clock: ClockId) -> Self {
+        Self::with_mode(clock, HrtimerMode::ABS)
+    }
+
+    /// `alarm_init_on_stack` with `alarmtimer_nsleep_wakeup`: [`Self::new`] for
+    /// a sleeper that the machine must be awake for.
+    pub fn new_alarm(clock: ClockId) -> Self {
+        Self::with_mode(clock, HrtimerMode::ALARM)
+    }
+
+    fn with_mode(clock: ClockId, mode: HrtimerMode) -> Self {
         Self(Box::new(HrTimerSleeper {
-            timer: HrTimer::new(hrtimer_wakeup, clock, HrtimerMode::ABS),
+            timer: HrTimer::new(hrtimer_wakeup, clock, mode),
             waker: IrqSafeSpinLock::new(None),
             fired: AtomicBool::new(false),
             owner_task: AtomicU64::new(0),

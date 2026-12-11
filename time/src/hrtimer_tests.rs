@@ -385,3 +385,119 @@ fn smoke_timekeeping_suspend_injects_boottime() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("time/hrtimer", smoke_timekeeping_suspend_injects_boottime);
+
+/// `alarm_bases[]` by another name: [`hrtimer::next_alarm`] finds the first
+/// alarm timer of a clock on any of its bases, soft or hard, and only while it
+/// is queued. No earlier timer that is not an alarm counts, and
+/// `alarmtimer::take_soonest` picks over both clocks and the frozen sleepers.
+fn smoke_alarm_timers_are_found_while_queued() -> TestResult {
+    use crate::alarmtimer::{freezerset, take_soonest};
+    const SEC: u64 = 1_000_000_000;
+    let on = |clock, mode: HrtimerMode| {
+        Box::new(Counted {
+            timer: HrTimer::new(counted_fn, clock, mode),
+            ..*counted(mode)
+        })
+    };
+    let alarm = HrtimerMode::ABS_HARD.union(HrtimerMode::ALARM);
+    let soft_alarm = HrtimerMode::ABS_SOFT.union(HrtimerMode::ALARM);
+    let plain = on(ClockId::Realtime, HrtimerMode::ABS_HARD);
+    let hard = on(ClockId::Realtime, alarm);
+    let soft = on(ClockId::Realtime, soft_alarm);
+    let boot = on(ClockId::Boottime, alarm);
+    let start = |c: &Counted, ahead: u64| {
+        let at = hrtimer::clock_now(c.timer.clock()) + ahead;
+        // SAFETY: the Boxes stay put; cancelled below.
+        unsafe { hrtimer_start_range_ns(&c.timer, at, 0, HrtimerMode::ABS) };
+        at
+    };
+    // Whatever an earlier freeze left.
+    let _ = take_soonest();
+    let body = || -> Result<(), &'static str> {
+        if plain.timer.is_alarm() || !hard.timer.is_alarm() || !soft.timer.is_alarm() {
+            return Err("only HrtimerMode::ALARM makes an alarm timer");
+        }
+        start(&plain, 100 * SEC);
+        if hrtimer::next_alarm(ClockId::Realtime).is_some() || take_soonest().is_some() {
+            return Err("a timer that is no alarm was taken for one");
+        }
+        let at = start(&hard, 300 * SEC);
+        if hrtimer::next_alarm(ClockId::Realtime) != Some(at) {
+            return Err("the alarm behind another timer was not found");
+        }
+        let at = start(&soft, 200 * SEC);
+        if hrtimer::next_alarm(ClockId::Realtime) != Some(at) {
+            return Err("the earlier alarm on the soft base was not found");
+        }
+        if hrtimer::next_alarm(ClockId::Boottime).is_some() {
+            return Err("an alarm was found on another clock");
+        }
+        // A tenth of a second for the calls in between.
+        let near = |left: Option<i64>, ahead: u64| {
+            left.is_some_and(|left| {
+                let ahead = ahead as i64;
+                left <= ahead && left > ahead - 100_000_000
+            })
+        };
+        start(&boot, 150 * SEC);
+        if !near(take_soonest(), 150 * SEC) {
+            return Err("the soonest alarm is not the one of the other clock");
+        }
+        freezerset(
+            ClockId::Boottime,
+            hrtimer::clock_now(ClockId::Boottime) + 60 * SEC,
+        );
+        freezerset(
+            ClockId::Realtime,
+            hrtimer::clock_now(ClockId::Realtime) + 90 * SEC,
+        );
+        if !near(take_soonest(), 60 * SEC) {
+            return Err("the soonest frozen sleeper was not reported");
+        }
+        if !near(take_soonest(), 150 * SEC) {
+            return Err("a frozen sleeper was reported twice");
+        }
+        for c in [&hard, &soft, &boot] {
+            hrtimer_cancel(&c.timer);
+        }
+        if take_soonest().is_some() {
+            return Err("a cancelled alarm was reported");
+        }
+        Ok(())
+    };
+    let outcome = body();
+    for c in [&plain, &hard, &soft, &boot] {
+        hrtimer_cancel(&c.timer);
+    }
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("time/hrtimer", smoke_alarm_timers_are_found_while_queued);
+
+/// [`HrTimer::set_clock`] (`hrtimer_setup` again): the timer's next start is on
+/// the new clock, on the half of the bases it was set up for.
+fn smoke_hrtimer_set_clock_changes_the_base() -> TestResult {
+    for mode in [HrtimerMode::ABS_HARD, HrtimerMode::ABS_SOFT] {
+        let c = counted(mode);
+        for clock in [ClockId::Realtime, ClockId::Monotonic, ClockId::Boottime] {
+            c.timer.set_clock(clock);
+            if c.timer.clock() != clock {
+                return TestResult::Fail("set_clock did not change the clock");
+            }
+            let before = c.fired.load(Ordering::Acquire);
+            let at = hrtimer::clock_now(clock) + 1_000_000;
+            // SAFETY: the Box stays put; cancelled below.
+            unsafe { hrtimer_start_range_ns(&c.timer, at, 0, HrtimerMode::ABS) };
+            let fired = expire_until(|| c.fired.load(Ordering::Acquire) > before);
+            let late = hrtimer::clock_now(clock) >= at;
+            hrtimer_cancel(&c.timer);
+            if !fired || !late {
+                return TestResult::Fail("the timer did not expire on its new clock");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("time/hrtimer", smoke_hrtimer_set_clock_changes_the_base);

@@ -815,7 +815,6 @@ kernel_test_in!("syscall_abi", smoke_abi_time_nanosleep_neg);
 const CLOCK_MONOTONIC_RAW: u64 = 4;
 const CLOCK_BOOTTIME: u64 = 7;
 const CLOCK_REALTIME_ALARM: u64 = 8;
-const CLOCK_BOOTTIME_ALARM: u64 = 9;
 const CLOCK_TABLE_HOLE: u64 = 10;
 
 // `sigev_notify` values. THREAD_ID is a modifier ORed onto SIGEV_SIGNAL,
@@ -1043,9 +1042,8 @@ kernel_test_in!(
 /// `do_timer_create`: `if (!kc->timer_create) return -EOPNOTSUPP;`.
 /// CLOCK_MONOTONIC_RAW and the _COARSE clocks are real clocks with no
 /// timer support — NARF used to *accept* MONOTONIC_RAW and hand back a
-/// timer Linux would have refused. The alarm clocks have timers only where an
-/// RTC can wake the machine (`alarm_timer_create`), and a clock named by a file
-/// descriptor has none (`clock_posix_dynamic`).
+/// timer Linux would have refused. A clock named by a file descriptor has none
+/// either (`clock_posix_dynamic`).
 fn smoke_abi_time_timer_create_no_timer_clock_eopnotsupp() -> TestResult {
     with_setup(|| {
         let mut id = [0u64; 1];
@@ -1054,8 +1052,6 @@ fn smoke_abi_time_timer_create_no_timer_clock_eopnotsupp() -> TestResult {
             CLOCK_MONOTONIC_RAW,
             CLOCK_REALTIME_COARSE,
             CLOCK_MONOTONIC_COARSE,
-            CLOCK_REALTIME_ALARM,
-            CLOCK_BOOTTIME_ALARM,
             (!3i64 << 3 | 3) as u64, // FD_TO_CLOCKID(3)
         ] {
             if call(Syscall::TimerCreate.raw(), a2(clk, 0, out)) != Some(EOPNOTSUPP) {
@@ -1709,8 +1705,6 @@ fn smoke_abi_time_timerfd_create_neg() -> TestResult {
         const CLOCK_REALTIME: u64 = 0;
         const CLOCK_MONOTONIC: u64 = 1;
         const CLOCK_BOOTTIME: u64 = 7;
-        const CLOCK_REALTIME_ALARM: u64 = 8;
-        const CLOCK_BOOTTIME_ALARM: u64 = 9;
         const TFD_CLOEXEC: u64 = 0x80000;
         const TFD_NONBLOCK: u64 = 0o4000;
 
@@ -1746,22 +1740,7 @@ fn smoke_abi_time_timerfd_create_neg() -> TestResult {
             let _ = call(Syscall::Close.raw(), a0(fd as u64));
         }
 
-        // 4. Alarm clocks without CAP_WAKE_ALARM return -EPERM.
-        for alarm_clock in [CLOCK_REALTIME_ALARM, CLOCK_BOOTTIME_ALARM] {
-            let r = call(Syscall::TimerfdCreate.raw(), a1(alarm_clock, 0));
-            if r != Some(EPERM) {
-                if let Some(fd) = r {
-                    if fd >= 0 {
-                        let _ = call(Syscall::Close.raw(), a0(fd as u64));
-                        continue;
-                    }
-                }
-                return Err(
-                    "timerfd_create with alarm clock without CAP_WAKE_ALARM must return -EPERM",
-                );
-            }
-        }
-
+        // The alarm clocks are in `abi_alarm_clock_tests`.
         Ok(())
     })
 }
@@ -2321,14 +2300,17 @@ kernel_test_in!("syscall_abi", smoke_abi_time_ioprio_default);
 /// pins is not "the errno is wrong" but "the caller was told to read a
 /// timespec that was never written", so the case has to prove the bytes did
 /// not change. CLOCK_REALTIME_ALARM is the realistic instance: a real clock,
-/// which Linux serves only where an RTC can wake the machine. 99 covers the
-/// plainly-unknown id.
+/// which Linux serves only where an RTC can wake the machine, as the one of
+/// this case cannot. 99 covers the plainly-unknown id.
 fn smoke_abi_time_gettime_unknown_clock_is_einval() -> TestResult {
     const SENTINEL: u64 = 0xDEAD_BEEF_F00D_1234;
     with_setup(|| {
         for id in [CLOCK_REALTIME_ALARM, 99, CLOCK_TABLE_HOLE] {
             let mut ts = [SENTINEL; 2];
-            let r = call_raw(Syscall::ClockGetTime.raw(), a1(id, ts.as_mut_ptr() as u64));
+            let args = a1(id, ts.as_mut_ptr() as u64);
+            let r = crate::abi_alarm_clock_tests::with_rtc(false, || {
+                call_raw(Syscall::ClockGetTime.raw(), args)
+            });
             match r.value as i64 {
                 v if v == EINVAL => {}
                 0 => return Err("clock_gettime on an unsupported clock reported success"),

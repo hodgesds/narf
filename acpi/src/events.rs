@@ -231,6 +231,10 @@ pub fn pm1_enable_read() -> u16 {
 /// set or clear `bit`, write the result to PM1a and PM1b.
 #[cfg(target_arch = "x86_64")]
 fn pm1_enable_write_bit(bit: u16, set: bool) {
+    /// `acpi_gbl_hardware_lock`: the SCI handler writes the register too.
+    static HARDWARE_LOCK: narf_lib::sync::IrqSafeSpinLock<()> =
+        narf_lib::sync::IrqSafeSpinLock::new(());
+    let _guard = HARDWARE_LOCK.lock();
     let cur = pm1_enable_read();
     let value = if set { cur | bit } else { cur & !bit };
     for port in pm1_enable_ports().into_iter().flatten() {
@@ -339,7 +343,7 @@ pub fn fixed_event_detect_irq() -> FixedEventPass {
         fixed_event_count(event);
         super::pm1_status_clear(sts);
         match event {
-            // The platform SCI drain is their handler.
+            // The platform's SCI handler has theirs.
             ACPI_EVENT_POWER_BUTTON | ACPI_EVENT_SLEEP_BUTTON | ACPI_EVENT_RTC => {
                 pass.notify |= sts;
                 pass.handled = true;

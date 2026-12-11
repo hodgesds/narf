@@ -145,14 +145,13 @@ pub fn register_vdso_image(bytes: &[u8], cycles_per_ns: u32) {
         vvar_frame: vvar,
         vdso_frames: frames,
     });
-    // Every clock step or resume (`clock_was_set`) republishes the clock
-    // data: the wall offset, the suspend offset and `offs_boot`; every NTP
-    // re-anchor of the steered timekeeper does too (`update_vsyscall`).
-    narf_scheduler::narf_time::hrtimer::set_clock_was_set_notifier(republish);
+    // Every NTP re-anchor of the steered timekeeper republishes the clock data
+    // (`update_vsyscall`), and so does every clock step or resume: the wall
+    // offset, the suspend offset and `offs_boot`.
     narf_scheduler::narf_time::steer::set_vsyscall_notifier(republish);
 }
 
-/// `clock_was_set` notifier: republish the current clock data.
+/// `update_vsyscall` notifier: republish the current clock data.
 fn republish() {
     update_wall_offset(narf_scheduler::narf_time::wall_offset_ns());
 }

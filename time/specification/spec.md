@@ -268,7 +268,9 @@ pub fn next_deadline() -> Option<Instant>;
 | `hrtimer_get_next_event` (nohz) | `next_event_cycles_local()` (lock-free, IRQ-safe) |
 | `hrtimers_cpu_dying` | `hrtimers_cpu_dying(cpu)`: moves every queued timer to the calling CPU |
 | `struct hrtimer_sleeper`, `hrtimer_wakeup`, `schedule_hrtimeout_range` | `SleepHandle` (`arm`, `start`, `refresh_waker`, drop = cancel); expiry wakes by reference |
-| `clock_was_set` | `clock_was_set()` re-evaluates every base; called by every wall-clock step (`clock_settime`, `settimeofday`, `ADJ_SETOFFSET`, an NTP step), not by slews |
+| `clock_was_set` | `clock_was_set()` republishes the vvar page, re-evaluates every base and calls the hook of `set_clock_was_set_notifier` (`timerfd_clock_was_set`); called by every wall-clock step (`clock_settime`, `settimeofday`, `ADJ_SETOFFSET`, an NTP step) and by a resume, not by slews |
+| `hrtimer_setup` on a timer in use | `HrTimer::set_clock(clock)`, for a timer that is not queued |
+| `struct alarm`, `alarm_bases[]` (`kernel/time/alarmtimer.c`) | a timer set up with `HrtimerMode::ALARM`, which is an alarm exactly while it is queued: no second queue. `alarmtimer::take_soonest()` walks the bases for the first one of CLOCK_REALTIME and CLOCK_BOOTTIME, for `alarmtimer_suspend` (`power/` §3.3). It also takes what `alarmtimer::freezerset(clock, expires)` left for a sleeper that the freezer got first |
 | `current->timer_slack_ns`, `PR_SET_TIMERSLACK`, `/proc/<pid>/timerslack_ns` | `UserTaskCtx::timer_slack_ns` (`userspace/`), the range of nanosleep and futex park timers; 0 for SCHED_FIFO/RR (`__setscheduler_params`) |
 | `select_estimate_accuracy` (fs/select.c) | `userspace::timer_slack::select_estimate_accuracy`: poll/select/epoll timeouts park with 0.1 % of the time left (0.5 % niced), ≤ 100 ms, ≥ the task slack |
 | `timer_list.c` `print_timer` / `print_active_timers` | `snapshot_base(cpu, index, &mut Vec<TimerSnapshot>)` (one lock hold into pre-reserved space), `cpu_base_stats`, `clock_base_offset`; sleepers carry `owner_task` and `site` (Linux's former `CONFIG_TIMER_STATS` `start_pid` / `start_site`) |

@@ -116,11 +116,8 @@ pub async fn ksys_sync_helper() {
 /// `pm_sleep_fs_sync`: sync every filesystem before a sleep transition;
 /// `Err` (`-EBUSY`) when a wakeup event is pending before the sync is
 /// done, which leaves the sync running.
-///
-/// LINUX-GAP: Linux first clears `pm_abort_suspend` (`pm_wakeup_clear(0)`);
-/// NARF keeps no such count — the pending check is the wakeup-count one
-/// ([`narf_bus::wakeup_count::pm_wakeup_pending`]).
 pub async fn pm_sleep_fs_sync() -> Result<(), ()> {
+    narf_bus::wakeup_count::pm_wakeup_clear();
     queue_sync();
     loop {
         if SYNC_COUNT.load(Ordering::Acquire) == 0 {
