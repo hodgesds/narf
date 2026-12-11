@@ -6610,6 +6610,10 @@ fn boot_userspace_init() {
                     "exec_threads_smoke",
                     narf_verification::NARF_EXEC_THREADS_SMOKE_ELF,
                 ),
+                (
+                    "process_timers_smoke",
+                    narf_verification::NARF_PROCESS_TIMERS_SMOKE_ELF,
+                ),
                 ("sched_smoke", narf_verification::NARF_SCHED_SMOKE_ELF),
                 ("mcore_smoke", narf_verification::NARF_MCORE_SMOKE_ELF),
                 ("sync_smoke", narf_verification::NARF_SYNC_SMOKE_ELF),

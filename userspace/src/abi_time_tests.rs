@@ -1421,21 +1421,18 @@ fn smoke_abi_time_setitimer_pos() -> TestResult {
 kernel_test_in!("syscall_abi", smoke_abi_time_setitimer_pos);
 
 /// Run `body` with a 1 µs ITIMER_PROF armed for the harness task and its CPU
-/// clock already past it.
+/// clock already past it. A first expiry comes a tick (1 ms) later than asked.
 fn with_expired_itimer_prof(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     with_setup(|| {
         let period: [i64; 4] = [0, 1, 0, 1];
         if call(Syscall::Setitimer.raw(), a2(2, period.as_ptr() as u64, 0)) != Some(0) {
             return Err("setitimer(ITIMER_PROF) should return 0");
         }
-        let outcome = if crate::task::__test_add_cpu_ns(FAKE_TASK, 1_000_000, 0) {
+        if crate::task::__test_add_cpu_ns(FAKE_TASK, 2_000_000, 0) {
             body()
         } else {
             Err("the harness task has no CPU-time account")
-        };
-        // Later tests run as the same task.
-        let _ = call(Syscall::Setitimer.raw(), a2(2, 0, 0));
-        outcome
+        }
     })
 }
 
@@ -1499,18 +1496,31 @@ kernel_test_in!(
 fn smoke_abi_time_itimer_prof_sampled_by_kernel_mode_tick() -> TestResult {
     with_expired_itimer_prof(|| {
         let masked = !narf_arch::interrupts_enabled();
-        if masked {
-            // SAFETY: process context of the kernel-test harness, which holds
-            // no lock here; masked again below.
-            unsafe { narf_arch::enable_interrupts() };
+        // SAFETY: process context of the kernel-test harness, which holds no
+        // lock here. The kernel tests run before this CPU's tick is started;
+        // stopped, and masked again, below.
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            narf_interrupts::x86_64::start_timer(narf_interrupts::VECTOR_TIMER, 10_000);
+            #[cfg(target_arch = "aarch64")]
+            narf_interrupts::aarch64::start_timer(20_000);
+            narf_arch::enable_interrupts();
         }
         let deadline = narf_scheduler::narf_time::monotonic_ns() + 2_000_000_000;
         while !sigprof_pending() && narf_scheduler::narf_time::monotonic_ns() < deadline {
             core::hint::spin_loop();
         }
-        if masked {
-            // SAFETY: restores the harness's masked state.
-            unsafe { narf_arch::disable_interrupts() };
+        // SAFETY: stops what was started above and restores the harness's
+        // masked state.
+        unsafe {
+            narf_arch::disable_interrupts();
+            #[cfg(target_arch = "x86_64")]
+            narf_interrupts::x86_64::stop_timer();
+            #[cfg(target_arch = "aarch64")]
+            narf_interrupts::aarch64::stop_timer();
+            if !masked {
+                narf_arch::enable_interrupts();
+            }
         }
         if sigprof_pending() {
             Ok(())

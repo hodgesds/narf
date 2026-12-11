@@ -116,57 +116,76 @@ fn arm_park_timer_on(
     h.start(expires_ns, slack_ns, HrtimerMode::ABS, waker);
 }
 
-/// Record that the park deadline `mono_deadline_ns` stands for the absolute
-/// CLOCK_REALTIME expiry `realtime_ns` (absolute `clock_nanosleep`,
-/// `FUTEX_CLOCK_REALTIME` waits). The park then runs its timer on the
-/// REALTIME base, so a clock step (`clock_was_set`) moves it, as in Linux.
-pub(crate) fn note_realtime_park(uc: &UserTaskCtx, mono_deadline_ns: u64, realtime_ns: u64) {
-    uc.sleep_realtime_ns.store(realtime_ns, Ordering::Release);
-    uc.sleep_realtime_mono_ns
+/// Record that the park deadline `mono_deadline_ns` stands for the expiry
+/// `expires_ns` on `clock` (`clock_nanosleep`, `FUTEX_CLOCK_REALTIME` waits).
+/// The park then runs its timer on that clock's base, so a step of the clock
+/// (`clock_was_set`) moves it, as in Linux. [`ClockId::Monotonic`] is the
+/// clock of every park deadline, and nothing moves it.
+///
+/// [`ClockId::Monotonic`]: narf_scheduler::narf_time::hrtimer::ClockId::Monotonic
+pub(crate) fn note_clock_park(
+    uc: &UserTaskCtx,
+    clock: narf_scheduler::narf_time::hrtimer::ClockId,
+    mono_deadline_ns: u64,
+    expires_ns: u64,
+) {
+    uc.sleep_clock.store(clock as u32, Ordering::Release);
+    uc.sleep_clock_expires_ns
+        .store(expires_ns, Ordering::Release);
+    uc.sleep_clock_mono_ns
         .store(mono_deadline_ns, Ordering::Release);
 }
 
 /// The clock and expiry a park with deadline `deadline` (monotonic ns) runs
-/// its timer on. A deadline recorded by [`note_realtime_park`] is
-/// re-derived from its wall-clock expiry against the current wall offset —
-/// and `sleep_deadline_ns` updated — so every reader sees the moved
-/// deadline after a clock step. Any other deadline is monotonic.
+/// its timer on. A deadline recorded by [`note_clock_park`] is re-derived from
+/// its expiry against the clock's current offset — and `sleep_deadline_ns`
+/// updated — so every reader sees the moved deadline after a clock step. Any
+/// other deadline is monotonic.
 fn park_timer_target(
     uc: &UserTaskCtx,
     deadline: u64,
 ) -> (narf_scheduler::narf_time::hrtimer::ClockId, u64, u64) {
-    // Wall time is the NTP-steered clock plus the wall offset.
-    let lead = i128::from(narf_scheduler::narf_time::wall_offset_ns())
-        + i128::from(narf_scheduler::narf_time::steer::offset_ns());
-    park_timer_target_at(uc, deadline, lead)
+    use narf_scheduler::narf_time::hrtimer::clock_base_offset;
+    park_timer_target_at(uc, deadline, |clock| clock_base_offset(clock as usize))
 }
 
-/// [`park_timer_target`] with the wall clock's lead over the kernel's
-/// counter clock given: `lead` ns, so the expiry's counter-clock deadline is
-/// `realtime - lead`.
+/// [`park_timer_target`] with each clock's lead over the kernel's counter
+/// clock given in ns, so that an expiry's counter-clock deadline is `expiry -
+/// lead`.
 fn park_timer_target_at(
     uc: &UserTaskCtx,
     deadline: u64,
-    lead: i128,
+    lead: impl Fn(narf_scheduler::narf_time::hrtimer::ClockId) -> i64,
 ) -> (narf_scheduler::narf_time::hrtimer::ClockId, u64, u64) {
     use narf_scheduler::narf_time::hrtimer::ClockId;
-    let realtime = uc.sleep_realtime_ns.load(Ordering::Acquire);
-    if realtime == 0
-        || deadline == u64::MAX
-        || uc.sleep_realtime_mono_ns.load(Ordering::Acquire) != deadline
-    {
+    const CLOCKS: [ClockId; 4] = [
+        ClockId::Realtime,
+        ClockId::Boottime,
+        ClockId::Tai,
+        ClockId::MonotonicSteered,
+    ];
+    let stored = uc.sleep_clock.load(Ordering::Acquire);
+    let clock = CLOCKS.into_iter().find(|&clock| clock as u32 == stored);
+    let expires = uc.sleep_clock_expires_ns.load(Ordering::Acquire);
+    let (Some(clock), false) = (
+        clock,
+        expires == 0
+            || deadline == u64::MAX
+            || uc.sleep_clock_mono_ns.load(Ordering::Acquire) != deadline,
+    ) else {
         return (ClockId::Monotonic, deadline, deadline);
-    }
-    let mono = (realtime as i128 - lead).clamp(1, (u64::MAX - 1) as i128) as u64;
+    };
+    let mono = i128::from(expires) - i128::from(lead(clock));
+    let mono = mono.clamp(1, i128::from(u64::MAX - 1)) as u64;
     if mono != deadline
         && uc
             .sleep_deadline_ns
             .compare_exchange(deadline, mono, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     {
-        uc.sleep_realtime_mono_ns.store(mono, Ordering::Release);
+        uc.sleep_clock_mono_ns.store(mono, Ordering::Release);
     }
-    (ClockId::Realtime, realtime, mono)
+    (clock, expires, mono)
 }
 
 /// Per-task context the polling routine installs in
@@ -211,12 +230,14 @@ pub struct UserTaskCtx {
     /// `timer_slack_ns`, as `nanosleep` and futex waits do in Linux.
     pub select_slack_ns: AtomicU64,
     pub select_slack_deadline_ns: AtomicU64,
-    /// Absolute CLOCK_REALTIME expiry of the current park, valid while
-    /// `sleep_realtime_mono_ns == sleep_deadline_ns` (see
-    /// `note_realtime_park`); 0 = none.
-    pub sleep_realtime_ns: AtomicU64,
-    /// The monotonic park deadline `sleep_realtime_ns` was converted to.
-    pub sleep_realtime_mono_ns: AtomicU64,
+    /// The expiry of the current park on the clock `sleep_clock`, valid while
+    /// `sleep_clock_mono_ns == sleep_deadline_ns` (see `note_clock_park`); 0 =
+    /// none.
+    pub sleep_clock_expires_ns: AtomicU64,
+    /// The monotonic park deadline `sleep_clock_expires_ns` was converted to.
+    pub sleep_clock_mono_ns: AtomicU64,
+    /// The `hrtimer::ClockId` of `sleep_clock_expires_ns`.
+    pub sleep_clock: AtomicU32,
     /// Set true by `sys_epoll_wait`/`sys_poll` while parked so the
     /// poll routine registers this task's waker in the net-readiness
     /// table (`crate::handlers::register_io_waiter`). When inbound TCP
@@ -1006,8 +1027,8 @@ impl UserTaskCtx {
             &self.sleep_deadline_ns,
             &self.select_slack_ns,
             &self.select_slack_deadline_ns,
-            &self.sleep_realtime_ns,
-            &self.sleep_realtime_mono_ns,
+            &self.sleep_clock_expires_ns,
+            &self.sleep_clock_mono_ns,
             &self.vfork_wait_child,
             &self.sem_wait_ipc_ns,
             &self.sem_wait_id,
@@ -1127,8 +1148,9 @@ impl UserTaskCtx {
             default_timer_slack_ns: AtomicU64::new(DEFAULT_TIMER_SLACK_NS),
             select_slack_ns: AtomicU64::new(0),
             select_slack_deadline_ns: AtomicU64::new(0),
-            sleep_realtime_ns: AtomicU64::new(0),
-            sleep_realtime_mono_ns: AtomicU64::new(0),
+            sleep_clock_expires_ns: AtomicU64::new(0),
+            sleep_clock_mono_ns: AtomicU64::new(0),
+            sleep_clock: AtomicU32::new(0),
             net_io_wait: AtomicBool::new(false),
             durable_io_wait: AtomicBool::new(false),
             sem_wait_pending: AtomicBool::new(false),
@@ -1543,55 +1565,74 @@ mod current_user_task_source_tests {
 
 #[cfg(feature = "kernel-test")]
 mod realtime_park_tests {
-    use super::{note_realtime_park, park_timer_target, park_timer_target_at, UserTaskCtx};
+    use super::{note_clock_park, park_timer_target, park_timer_target_at, UserTaskCtx};
     use core::sync::atomic::Ordering;
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_scheduler::narf_time::hrtimer::ClockId;
+    use narf_scheduler::narf_time::hrtimer::{clock_base_offset, ClockId};
 
-    /// An absolute CLOCK_REALTIME park (`clock_nanosleep(TIMER_ABSTIME)`,
-    /// `FUTEX_CLOCK_REALTIME`) runs its timer on the REALTIME base at the
-    /// wall-clock expiry, and its monotonic deadline follows a clock step,
-    /// as Linux's REALTIME hrtimer sleeper does. A monotonic park is
-    /// untouched by the step.
+    /// An absolute park on a clock that programs read
+    /// (`clock_nanosleep(TIMER_ABSTIME)`, `FUTEX_CLOCK_REALTIME`) runs its
+    /// timer on that clock's base at the expiry the program gave, and its
+    /// monotonic deadline follows a step of that clock and of no other, as
+    /// Linux's hrtimer sleeper on that base does. A monotonic park is untouched
+    /// by any.
     ///
-    /// The exact checks give the wall clock's lead explicitly. The live
-    /// lead includes the NTP-steered clock's offset from the counter, which
-    /// is not constant between two reads: the steered clock is re-anchored
-    /// every second and rounds to whole nanoseconds, and a slew moves it.
-    /// The test used to compare two live reads for equality and failed
-    /// whenever they differed by a nanosecond.
+    /// The exact checks give each clock's lead explicitly. The live lead
+    /// includes the NTP-steered clock's offset from the counter, which is not
+    /// constant between two reads: the steered clock is re-anchored every
+    /// second and rounds to whole nanoseconds, and a slew moves it. The test
+    /// used to compare two live reads for equality and failed whenever they
+    /// differed by a nanosecond.
     fn smoke_realtime_park_follows_clock_step() -> TestResult {
         const STEP: i64 = 5_000_000_000;
         let uc = UserTaskCtx::new();
         let now = narf_scheduler::narf_time::monotonic_ns();
-        let lead = i128::from(narf_scheduler::narf_time::wall_offset_ns())
-            + i128::from(narf_scheduler::narf_time::steer::offset_ns());
-        let realtime = (i128::from(now) + lead + 60_000_000_000) as u64;
-        let mono = (i128::from(realtime) - lead) as u64;
-        note_realtime_park(&uc, mono, realtime);
-        uc.sleep_deadline_ns.store(mono, Ordering::Release);
-        if park_timer_target_at(&uc, mono, lead) != (ClockId::Realtime, realtime, mono) {
-            return TestResult::Fail("a REALTIME park did not run on the REALTIME base");
-        }
-        // settimeofday +5 s: the wall-clock expiry is 5 s of monotonic time
-        // nearer. Callers pass the stored deadline, as the park loop does.
-        let stepped = mono - STEP as u64;
-        let deadline = uc.sleep_deadline_ns.load(Ordering::Acquire);
-        if park_timer_target_at(&uc, deadline, lead + i128::from(STEP))
-            != (ClockId::Realtime, realtime, stepped)
-            || uc.sleep_deadline_ns.load(Ordering::Acquire) != stepped
-        {
-            return TestResult::Fail("a clock step did not move a REALTIME park's deadline");
-        }
-        if park_timer_target_at(&uc, now + 1_000, lead)
-            != (ClockId::Monotonic, now + 1_000, now + 1_000)
-        {
-            return TestResult::Fail("a monotonic park was treated as a REALTIME one");
+        let lead = |clock: ClockId| 1_000_000_000_000 * (clock as i64);
+        for clock in [
+            ClockId::Realtime,
+            ClockId::Boottime,
+            ClockId::Tai,
+            ClockId::MonotonicSteered,
+        ] {
+            let mono = now + 60_000_000_000;
+            let expires = mono + lead(clock) as u64;
+            note_clock_park(&uc, clock, mono, expires);
+            uc.sleep_deadline_ns.store(mono, Ordering::Release);
+            if park_timer_target_at(&uc, mono, lead) != (clock, expires, mono) {
+                return TestResult::Fail("a park did not run on its own clock's base");
+            }
+            let others = |other: ClockId| lead(other) + if other == clock { 0 } else { STEP };
+            if park_timer_target_at(&uc, mono, others) != (clock, expires, mono) {
+                return TestResult::Fail("a step of another clock moved the park");
+            }
+            // A step of +5 s: the expiry is 5 s of monotonic time nearer.
+            // Callers pass the stored deadline, as the park loop does.
+            let stepped = mono - STEP as u64;
+            let deadline = uc.sleep_deadline_ns.load(Ordering::Acquire);
+            let target = park_timer_target_at(&uc, deadline, |clock| lead(clock) + STEP);
+            if target != (clock, expires, stepped)
+                || uc.sleep_deadline_ns.load(Ordering::Acquire) != stepped
+            {
+                return TestResult::Fail("a clock step did not move the park's deadline");
+            }
+            if park_timer_target_at(&uc, now + 1_000, lead)
+                != (ClockId::Monotonic, now + 1_000, now + 1_000)
+            {
+                return TestResult::Fail("a monotonic park was treated as another clock's");
+            }
+            note_clock_park(&uc, ClockId::Monotonic, mono, mono);
+            if park_timer_target_at(&uc, mono, lead) != (ClockId::Monotonic, mono, mono) {
+                return TestResult::Fail("a monotonic park was moved");
+            }
         }
 
         // The live path reads the wall offset a settimeofday sets: a +5 s
         // step moves the park 5 s nearer (give or take what the steered
         // clock moved between the reads — well under a millisecond).
+        let mono = now + 60_000_000_000;
+        let realtime = mono.saturating_add_signed(clock_base_offset(ClockId::Realtime as usize));
+        note_clock_park(&uc, ClockId::Realtime, mono, realtime);
+        uc.sleep_deadline_ns.store(mono, Ordering::Release);
         let saved = narf_scheduler::narf_time::wall_offset_ns();
         let before = park_timer_target(&uc, uc.sleep_deadline_ns.load(Ordering::Acquire));
         narf_scheduler::narf_time::set_wall_offset_uncapped(saved + STEP);
@@ -1738,8 +1779,8 @@ fn park_should_block(
     }
 
     // Deadline-based park (sleep / nanosleep / pause / blocking poll·epoll·futex).
-    // A wall-clock (REALTIME) deadline is re-derived against the current
-    // wall offset first, so a clock step since the last evaluation counts.
+    // A deadline on another clock is re-derived against that clock's current
+    // offset first, so a clock step since the last evaluation counts.
     let (park_clock, park_expiry, deadline) =
         park_timer_target(uc, uc.sleep_deadline_ns.load(Ordering::Acquire));
     // Infinite SysV semaphore waits have a durable queue-local waker and no
@@ -3275,7 +3316,7 @@ impl core::future::Future for UserTaskFuture {
         // then return Pending. The scale is tuned for ~1 ms per
         // park iteration: short enough not to perturb other tasks,
         // long enough to keep heap pressure flat.
-        // A wall-clock (REALTIME) park deadline is re-derived first.
+        // A park deadline on another clock is re-derived first.
         let (park_clock, park_expiry, deadline) = park_timer_target(
             &this.task.uctx,
             this.task.uctx.sleep_deadline_ns.load(Ordering::Acquire),

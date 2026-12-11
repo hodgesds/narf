@@ -15336,6 +15336,13 @@ fn own_stack_block_futex(ctx: &mut dyn TrapContext, wait: &FutexQ) {
     own_stack_block_routed(ctx, true, || wait.has_woken());
 }
 
+/// [`own_stack_block`] that also ends once `completed` is true, which whoever
+/// makes it so follows with a wake.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn own_stack_block_until(ctx: &mut dyn TrapContext, completed: impl Fn() -> bool) {
+    own_stack_block_routed(ctx, true, completed);
+}
+
 /// [`own_stack_block`] for a ptrace stop. A stop is not a child-wait: it ends
 /// when the tracer resumes it (`PTRACE_CONT`/`SYSCALL` zero the park deadline
 /// and wake the task), which the wait-child loop never looks at. A
@@ -15380,6 +15387,11 @@ fn own_stack_block_routed(ctx: &mut dyn TrapContext, allow_wait: bool, completed
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn own_stack_block(_ctx: &mut dyn TrapContext) {
+    unreachable!("own-stack is not supported on this architecture");
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn own_stack_block_until(_ctx: &mut dyn TrapContext, _completed: impl Fn() -> bool) {
     unreachable!("own-stack is not supported on this architecture");
 }
 
@@ -16120,10 +16132,6 @@ fn release_task_tables(tid: u64) {
     // The owner-died walk already ran in the task's own exit context
     // (`robust_list::exit`); this is for a task that ended without one.
     crate::robust_list::forget(tid);
-
-    // Interval timers: a post-mortem expiry must not raise a phantom signal.
-    // POSIX timers are the process's and go with its last thread.
-    crate::posix_timer::release_task_timers(tid);
 
     // Linux kernel-AIO contexts: drop any io_setup'd contexts the task
     // never io_destroy'd, so a forgetful process doesn't leak them.

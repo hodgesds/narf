@@ -450,15 +450,15 @@ kernel_test_in!(
 
 // Preemptive-signals wave: the alloc-free IRQ raise path. A signal
 // raised from the timer ISR (e.g. SIGALRM for a CPU-bound task) must
-// never allocate, so `raise_signal_pending_irq` only ORs the bit into a
+// never allocate, so `raise_group_signal_irq` only ORs the bit into a
 // PRE-EXISTING pending + readability-generation entries and reports false
 // otherwise — the arming syscall pre-creates both via
 // `ensure_signal_pending_slot`.
 #[cfg(not(feature = "user-mode-e2e"))]
-fn smoke_userspace_raise_signal_pending_irq_is_allocfree_and_gated() -> TestResult {
+fn smoke_userspace_raise_group_signal_irq_is_allocfree_and_gated() -> TestResult {
     use crate::handlers::{
-        __test_signal_bucket_index, __test_signal_reset, clear_signal_pending,
-        ensure_signal_pending_slot, raise_signal_pending_irq, signal_readable_generation,
+        __test_signal_bucket_index, __test_signal_reset, ensure_signal_pending_slot,
+        raise_group_signal_irq, sig_bit, signal_readable_generation, sigwait_take,
     };
     use crate::{signal_init, signal_pending_of};
 
@@ -472,9 +472,9 @@ fn smoke_userspace_raise_signal_pending_irq_is_allocfree_and_gated() -> TestResu
 
     // No entry yet → raise refuses (allocating an entry is forbidden in
     // IRQ context), sets nothing.
-    if raise_signal_pending_irq(task, 14) {
+    if raise_group_signal_irq(task, 14) {
         __test_signal_reset();
-        return TestResult::Fail("raise_signal_pending_irq set a bit with no pre-created slot");
+        return TestResult::Fail("raise_group_signal_irq set a bit with no pre-created slot");
     }
     if signal_pending_of(task) != 0 {
         __test_signal_reset();
@@ -484,11 +484,11 @@ fn smoke_userspace_raise_signal_pending_irq_is_allocfree_and_gated() -> TestResu
     // Pre-create the slot (what setitimer/alarm do at arm time), then the
     // alloc-free raise succeeds and ORs the SIGALRM (14) bit.
     ensure_signal_pending_slot(task);
-    if !raise_signal_pending_irq(task, 14) {
+    if !raise_group_signal_irq(task, 14) {
         __test_signal_reset();
-        return TestResult::Fail("raise_signal_pending_irq returned false after slot pre-created");
+        return TestResult::Fail("raise_group_signal_irq returned false after slot pre-created");
     }
-    if signal_pending_of(task) & crate::handlers::sig_bit(14) == 0 {
+    if signal_pending_of(task) & sig_bit(14) == 0 {
         __test_signal_reset();
         return TestResult::Fail("SIGALRM pending bit not set");
     }
@@ -499,23 +499,26 @@ fn smoke_userspace_raise_signal_pending_irq_is_allocfree_and_gated() -> TestResu
 
     // A second bit while already readable does not create a new readiness
     // transition. Clearing the set and raising again does.
-    if !raise_signal_pending_irq(task, 10) || signal_readable_generation(task) != 1 {
+    if !raise_group_signal_irq(task, 10) || signal_readable_generation(task) != 1 {
         __test_signal_reset();
         return TestResult::Fail("non-empty IRQ raise advanced readability generation");
     }
-    clear_signal_pending(task, 14);
-    clear_signal_pending(task, 10);
-    if !raise_signal_pending_irq(task, 12) || signal_readable_generation(task) != 2 {
+    let taken = [14, 10].map(|signum| sigwait_take(task, sig_bit(signum)).is_some());
+    if taken != [true; 2] || signal_pending_of(task) != 0 {
+        __test_signal_reset();
+        return TestResult::Fail("the raised signals could not be taken");
+    }
+    if !raise_group_signal_irq(task, 12) || signal_readable_generation(task) != 2 {
         __test_signal_reset();
         return TestResult::Fail("second empty-to-readable transition was not counted");
     }
 
     // A different task bucket remains independent.
     ensure_signal_pending_slot(other);
-    if !raise_signal_pending_irq(other, 10)
-        || signal_pending_of(other) & crate::handlers::sig_bit(10) == 0
+    if !raise_group_signal_irq(other, 10)
+        || signal_pending_of(other) & sig_bit(10) == 0
         || signal_readable_generation(other) != 1
-        || signal_pending_of(task) & crate::handlers::sig_bit(10) != 0
+        || signal_pending_of(task) & sig_bit(10) != 0
     {
         __test_signal_reset();
         return TestResult::Fail("signal state leaked across task shards");
@@ -527,7 +530,7 @@ fn smoke_userspace_raise_signal_pending_irq_is_allocfree_and_gated() -> TestResu
 #[cfg(not(feature = "user-mode-e2e"))]
 kernel_test_in!(
     "userspace",
-    smoke_userspace_raise_signal_pending_irq_is_allocfree_and_gated
+    smoke_userspace_raise_group_signal_irq_is_allocfree_and_gated
 );
 
 #[cfg(not(feature = "user-mode-e2e"))]
@@ -883,8 +886,9 @@ kernel_test_in!("userspace", smoke_userspace_signal_hook_slots_round_trip);
 
 // Preemptive-signals wave: the ITIMER_REAL IRQ fast path. A one-shot
 // past its deadline reports due once then disarms; a periodic one reports
-// due once and waits for its SIGALRM to be taken before it runs again. This is what makes a CPU-bound task's `setitimer(ITIMER_REAL)`
-// fire without the task ever parking.
+// due once and waits for its SIGALRM to be taken before it runs again. This
+// is what makes a CPU-bound task's `setitimer(ITIMER_REAL)` fire without the
+// task ever parking.
 #[cfg(not(feature = "user-mode-e2e"))]
 fn smoke_userspace_itimer_real_check_due_irq_fires_and_rearms() -> TestResult {
     use crate::posix_timer::{
@@ -941,71 +945,73 @@ kernel_test_in!(
     smoke_userspace_itimer_real_check_due_irq_fires_and_rearms
 );
 
-// CPU itimers (ITIMER_VIRTUAL/ITIMER_PROF): deadlines live on the task's
-// CPU clock and are advanced by the per-tick check. A one-shot past its
-// clock fires once then disarms (and drops the armed-count fast gate); a
-// periodic re-arms strictly ahead of the supplied clock; the two `which`
-// slots are independent (a due PROF must not fire VIRTUAL). This is what
-// makes `setitimer(ITIMER_PROF)` deliver SIGPROF at all — before this
-// wave the slots round-tripped but never fired.
+// CPU itimers (ITIMER_VIRTUAL/ITIMER_PROF): deadlines live on the process's
+// CPU clocks and are advanced by the per-tick check. A one-shot past its
+// clock fires once then disarms; a periodic one goes on for one interval at
+// a check, so a late check's periods come one after the other
+// (`check_cpu_itimer`); the two clocks are independent (a due PROF must not
+// fire VIRTUAL). The first expiry is a tick later than asked
+// (`set_cpu_itimer`).
 #[cfg(not(feature = "user-mode-e2e"))]
 fn smoke_userspace_itimer_cpu_check_due_fires_and_rearms() -> TestResult {
-    use crate::posix_timer::{
-        __test_arm_itimer_cpu, __test_cpu_itimers_armed, __test_itimer_cpu_check_due,
-        __test_itimer_cpu_next_fire, __test_reset,
-    };
-    const ITIMER_VIRTUAL: usize = 1;
-    const ITIMER_PROF: usize = 2;
-    __test_reset();
-    let task = 0x1773_1773_u64;
-    let cpu_now = 5_000_000_u64; // 5 ms of CPU time consumed
+    use crate::cpu_timer::{CpuTimers, Which};
+    use narf_scheduler::narf_time::TICK_NSEC;
+    const START: u64 = 5_000_000; // 5 ms of CPU time consumed
+    const MS: u64 = 1_000_000;
+    let timers = CpuTimers::default();
+    if !timers.is_idle() || timers.itimer(Which::Total, START) != (0, 0) {
+        return TestResult::Fail("a new process has a CPU interval timer");
+    }
 
-    // One-shot PROF already past the CPU clock → fires once, disarms, and
-    // the armed gate drops back to zero. VIRTUAL (disarmed) must not fire.
-    __test_arm_itimer_cpu(task, ITIMER_PROF, cpu_now - 1, 0);
-    if __test_cpu_itimers_armed() != 1 {
-        __test_reset();
-        return TestResult::Fail("arming PROF did not raise the armed gate");
+    // One-shot PROF.
+    if timers.set_itimer(Which::Total, MS, 0, START) != (0, 0) {
+        return TestResult::Fail("the old value of a disarmed timer is not 0");
     }
-    let (virt, prof) = __test_itimer_cpu_check_due(task, cpu_now, cpu_now);
-    if virt || !prof {
-        __test_reset();
-        return TestResult::Fail("one-shot PROF past its CPU deadline: want (false, true)");
+    let due = START + MS + TICK_NSEC;
+    if timers.is_idle() || !crate::cpu_timer::any() {
+        return TestResult::Fail("arming PROF did not raise the armed gates");
     }
-    if __test_itimer_cpu_next_fire(task, ITIMER_PROF) != 0 {
-        __test_reset();
+    if timers.itimer(Which::Total, due - 1) != (1, 0)
+        || timers.itimer(Which::Total, due) != (TICK_NSEC, 0)
+    {
+        return TestResult::Fail("the time left of a one-shot PROF is wrong");
+    }
+    if timers.itimer_due(Which::Total, due - 1) || timers.itimer_due(Which::User, due) {
+        return TestResult::Fail("PROF fired early, or VIRTUAL fired for it");
+    }
+    if !timers.itimer_due(Which::Total, due) {
+        return TestResult::Fail("one-shot PROF past its CPU deadline did not fire");
+    }
+    if timers.itimer_due(Which::Total, u64::MAX) || !timers.is_idle() {
         return TestResult::Fail("one-shot PROF not disarmed after firing");
     }
-    if __test_cpu_itimers_armed() != 0 {
-        __test_reset();
-        return TestResult::Fail("armed gate did not drop after the one-shot disarm");
+
+    // Periodic VIRTUAL, looked at two and a half periods late.
+    let _ = timers.set_itimer(Which::User, MS, MS, START);
+    let late = due + 2 * MS + MS / 2;
+    for _ in 0..3 {
+        if !timers.itimer_due(Which::User, late) {
+            return TestResult::Fail("a late check lost a period of VIRTUAL");
+        }
     }
-    let (virt, prof) = __test_itimer_cpu_check_due(task, cpu_now, cpu_now);
-    if virt || prof {
-        __test_reset();
-        return TestResult::Fail("disarmed PROF reported due again");
+    if timers.itimer_due(Which::User, late) {
+        return TestResult::Fail("re-armed periodic VIRTUAL fired before its deadline");
+    }
+    if timers.set_itimer(Which::User, 0, MS, late) != (MS / 2, MS) {
+        return TestResult::Fail("the old value of a periodic VIRTUAL is wrong");
+    }
+    // `it->incr = ninterval` whatever the value.
+    if timers.itimer(Which::User, late) != (0, MS) || !timers.is_idle() {
+        return TestResult::Fail("a value of 0 did not disarm VIRTUAL and keep the interval");
     }
 
-    // Periodic VIRTUAL (1 ms): past deadline fires once and re-arms
-    // strictly ahead of the supplied clock; not due again before it.
-    let interval = 1_000_000_u64;
-    __test_arm_itimer_cpu(task, ITIMER_VIRTUAL, cpu_now - 1, interval);
-    let (virt, prof) = __test_itimer_cpu_check_due(task, cpu_now, cpu_now);
-    if !virt || prof {
-        __test_reset();
-        return TestResult::Fail("periodic VIRTUAL past its CPU deadline: want (true, false)");
+    // The process is gone: nothing can be armed any more.
+    let _ = timers.set_itimer(Which::User, MS, MS, START);
+    timers.close();
+    let _ = timers.set_itimer(Which::Total, MS, MS, START);
+    if !timers.is_idle() {
+        return TestResult::Fail("a CPU interval timer outlived its process");
     }
-    if __test_itimer_cpu_next_fire(task, ITIMER_VIRTUAL) <= cpu_now {
-        __test_reset();
-        return TestResult::Fail("periodic VIRTUAL did not re-arm past the supplied clock");
-    }
-    let (virt, _) = __test_itimer_cpu_check_due(task, cpu_now, cpu_now);
-    if virt {
-        __test_reset();
-        return TestResult::Fail("re-armed periodic VIRTUAL reported due before its deadline");
-    }
-
-    __test_reset();
     TestResult::Pass
 }
 #[cfg(not(feature = "user-mode-e2e"))]

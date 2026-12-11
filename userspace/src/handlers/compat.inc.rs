@@ -8439,9 +8439,9 @@ pub(crate) fn take_signal_at(key: u64, set: u64, now: Option<u64>) -> Option<Sig
         queue.clear(signum);
     }
     drop(queue);
-    // An interval timer sets the bit without the lock. Restarted before the
-    // bit was cleared, it could expire and have its new SIGALRM cleared with
-    // the old one, and then nothing would restart it again.
+    // After the bit was cleared: restarted before, ITIMER_REAL could expire and
+    // have its new SIGALRM taken for the old one, and then nothing would restart
+    // it again.
     crate::posix_timer::sigalrm_dequeued(key, signum, now);
     Some((signum, info))
 }
@@ -8924,6 +8924,13 @@ const SHARED_PENDING_KEY_BIT: u64 = 1 << 62;
 #[inline]
 pub(crate) fn shared_pending_key(task: u64) -> u64 {
     SHARED_PENDING_KEY_BIT | process_state_key(task)
+}
+
+/// The process whose shared pending set `key` names, by its leader's task
+/// ([`process_state_key`]); `None` for a thread's private set.
+#[inline]
+pub(crate) fn shared_pending_owner(key: u64) -> Option<u64> {
+    (key & SHARED_PENDING_KEY_BIT != 0).then_some(key & !SHARED_PENDING_KEY_BIT)
 }
 
 /// The thread's private pending set (`task->pending`).
@@ -12036,23 +12043,11 @@ pub fn ensure_signal_pending_slot(task: u64) {
     let _ = signal_bits_update(&SIGNAL_RAISE_GEN, task, |_| {});
 }
 
-/// Alloc-free, IRQ-safe variant of `raise_signal_pending`: OR the
-/// `signum` bit into an *existing* `SIGNAL_PENDING` entry. Returns false
-/// (signal dropped) if `task` has no entry yet — callers that need this
-/// path must have pre-created the slot via `ensure_signal_pending_slot`.
-///
-/// Unlike `raise_signal_pending` it deliberately does NOT run
-/// `signal_stopcont_interaction` or `wake_signal` — both can allocate /
-/// take further locks, neither is needed for the timer-IRQ case (the
-/// interrupted task is running, not parked, and SIGALRM is not a
-/// stop/cont signal). The signal is taken on the same trap's
-/// return-to-user via the preemptive delivery hook.
 /// Alloc-free, IRQ-safe process-directed raise: `send_signal_locked(sig,
-/// SEND_SIG_PRIV, p, PIDTYPE_TGID)` from a timer interrupt (ITIMER_REAL's
-/// SIGALRM, ITIMER_VIRTUAL/PROF's SIGVTALRM/SIGPROF). Sets the bit in the
-/// group's pre-seeded shared set (see `ensure_signal_pending_slot`) and wakes
-/// one thread that wants it (`complete_signal`). Returns false if the shared
-/// row was never seeded.
+/// SEND_SIG_PRIV, p, PIDTYPE_TGID)` from a timer interrupt (ITIMER_VIRTUAL's
+/// SIGVTALRM and ITIMER_PROF's SIGPROF). Sets the bit in the group's pre-seeded
+/// shared set (see `ensure_signal_pending_slot`) and wakes one thread that wants
+/// it (`complete_signal`). Returns false if the shared row was never seeded.
 pub fn raise_group_signal_irq(task: u64, signum: u32) -> bool {
     if signum == 0 || signum > 64 {
         return false;
@@ -12127,43 +12122,12 @@ pub(crate) fn posixtimer_get_target(leader: u64) -> u64 {
     thread
 }
 
-pub fn raise_signal_pending_irq(task: u64, signum: u32) -> bool {
-    // Signal 0 is the null signal — never deliverable (see raise_signal_pending).
-    if signum == 0 || signum > 64 {
-        return false;
-    }
-    if let Some(was_empty) = pending_signal_bits_update_existing(task, |slot| {
-        let was_empty = *slot == 0;
-        *slot |= sig_bit(signum);
-        was_empty
-    }) {
-        if was_empty
-            && signal_bits_update_existing(&SIGNAL_READABLE_GEN, task, |generation| {
-                *generation = generation.wrapping_add(1);
-            })
-            .is_none()
-        {
-            let _ = pending_signal_bits_update_existing(task, |slot| {
-                *slot &= !sig_bit(signum);
-            });
-            return false;
-        }
-        // Raise generation, every raise (alloc-free existing-only; the row is
-        // pre-seeded by `ensure_signal_pending_slot`). See [`SIGNAL_RAISE_GEN`].
-        let _ = signal_bits_update_existing(&SIGNAL_RAISE_GEN, task, |generation| {
-            *generation = generation.wrapping_add(1);
-        });
-        return true;
-    }
-    false
-}
-
 /// Timer-tick hook, called from the arch timer ISR whichever mode it
-/// interrupted. Runs the CPU-clock interval timers (ITIMER_VIRTUAL →
-/// SIGVTALRM, ITIMER_PROF → SIGPROF) and the POSIX timers on CPU-time clocks
-/// for the current task. Alloc-free; one atomic load for each kind that
-/// nobody uses. ITIMER_REAL and the other POSIX timers are hrtimers and raise
-/// their own signals from their expiry callbacks.
+/// interrupted. Runs what waits for the CPU-time clocks of the current task
+/// and its process: ITIMER_VIRTUAL (SIGVTALRM), ITIMER_PROF (SIGPROF), POSIX
+/// timers and `clock_nanosleep`. Alloc-free; one atomic load while nobody uses
+/// any. ITIMER_REAL and the other POSIX timers are hrtimers and raise their
+/// own signals from their expiry callbacks.
 ///
 /// Nothing else may sample them, as in Linux (`run_posix_cpu_timers`): one
 /// signal a tick is what bounds a timer with a period shorter than the work
@@ -12171,7 +12135,6 @@ pub fn raise_signal_pending_irq(task: u64, signum: u32) -> bool {
 /// timer expired again on return from its own handler, and the interrupted
 /// program never ran.
 pub fn timer_tick_raise_due_signals() {
-    crate::posix_timer::itimer_cpu_tick();
     crate::posix_timer::cpu_timer_tick();
 }
 
@@ -12607,7 +12570,12 @@ fn futex_timeout_deadline(
     // (`futex_setup_timer` with `CLOCK_REALTIME`).
     if let Some(uc) = crate::user_task::current_user_task() {
         // SAFETY: the running task's live ctx; atomics only.
-        crate::user_task::note_realtime_park(unsafe { &*uc }, deadline, requested.max(1));
+        crate::user_task::note_clock_park(
+            unsafe { &*uc },
+            narf_scheduler::narf_time::hrtimer::ClockId::Realtime,
+            deadline,
+            requested.max(1),
+        );
     }
     Ok(Some(deadline))
 }
