@@ -33,7 +33,7 @@ pub(crate) fn sys_close_range(ctx: &mut dyn TrapContext) {
         crate::fd::unshare_table(task);
     }
     if let Some(closed) = fd::with_table(task, |t| t.close_range(first, last, cloexec)) {
-        fd::release_closed(task, closed);
+        fd::close_files(task, closed);
     }
     ctx.set_return(SyscallReturn::ok(0));
 }

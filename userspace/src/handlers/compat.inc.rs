@@ -3326,8 +3326,8 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         self.inner.ioctl_async(cmd, arg, input, out_size)
     }
 
-    fn flush<'a>(&'a self) -> narf_filesystem::FsFuture<'a, ()> {
-        self.inner.flush()
+    fn flush<'a>(&'a self, lock_owner: u64) -> narf_filesystem::FsFuture<'a, ()> {
+        self.inner.flush(lock_owner)
     }
 
     fn has_flush(&self) -> bool {
@@ -17468,35 +17468,10 @@ impl FlockEntry {
     }
 }
 
-/// What a `flock(2)` lock is attached to.
-///
-/// Linux attaches it to the INODE (`locks_inode(file)->i_flctx`): every
-/// open of one file shares one lock list, so independent `open()`s conflict.
-/// Keying by the `FileOps` object instead was wrong twice over: a filesystem
-/// that builds a fresh `FileOps` per open (directories) never conflicted,
-/// and a freed object's address could be reused by an unrelated file, which
-/// then inherited a phantom holder and blocked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum FlockKey {
-    /// `(st_dev, st_ino)` of a file whose filesystem reports an inode.
-    Inode(u64, u64),
-    // LINUX-GAP: synthetic files that report no inode (ino == 0) cannot be
-    // identified across opens, so their locks are per object.
-    Object(usize),
-}
-
-impl FlockKey {
-    fn of(file_ptr: usize, dev: u64, ino: u64) -> Self {
-        if ino != 0 {
-            FlockKey::Inode(dev, ino)
-        } else {
-            FlockKey::Object(file_ptr)
-        }
-    }
-}
+use crate::fd::locks::FileKey;
 
 static FLOCK_TABLE: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<FlockKey, FlockEntry>>,
+    Option<alloc::collections::BTreeMap<FileKey, FlockEntry>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// `fs/locks.c::flock_lock_inode`, reduced to what NARF models.
@@ -17506,7 +17481,7 @@ static FLOCK_TABLE: narf_lib::sync::IrqSafeSpinLock<
 /// one it already holds rather than adding another, which is why every arm
 /// tests `other_*` rather than "is the table empty".
 fn flock_try(file_ptr: usize, op: u32, owner: u64, dev: u64, ino: u64) -> Result<(), ()> {
-    let key = FlockKey::of(file_ptr, dev, ino);
+    let key = FileKey::new(file_ptr, dev, ino);
     let mut g = FLOCK_TABLE.lock();
     let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
     let e = map.entry(key).or_default();
@@ -17602,8 +17577,17 @@ pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::
     let reader = current_task_id();
     let mut rows = alloc::vec::Vec::new();
 
-    for l in crate::fd::locks::snapshot() {
+    for (file, l) in crate::fd::locks::snapshot() {
         let ofd = l.kind == crate::fd::locks::LockKind::Ofd;
+        let pid = if ofd {
+            -1
+        } else {
+            report_pid_to(reader, l.pid) as i32
+        };
+        // `locks_show`: a process outside the reader's pid namespace.
+        if pid == 0 {
+            continue;
+        }
         rows.push(LockRow {
             flavour: if ofd {
                 LockFlavour::Ofd
@@ -17611,21 +17595,12 @@ pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::
                 LockFlavour::Posix
             },
             exclusive: l.ty == crate::fd::locks::F_WRLCK,
-            pid: if ofd {
-                -1
-            } else {
-                report_pid_to(reader, task_to_pid_raw(l.owner).unwrap_or(l.owner)) as i32
-            },
-            dev: l.dev,
-            ino: l.ino,
-            start: l.start.max(0) as u64,
-            // `len == 0` is "to end of file", Linux's `fl_end ==
-            // OFFSET_MAX`, which renders as EOF.
-            end: if l.len == 0 {
-                None
-            } else {
-                Some((l.start + l.len - 1).max(0) as u64)
-            },
+            pid,
+            dev: file.dev,
+            ino: file.ino,
+            start: l.start as u64,
+            // Linux's `fl_end == OFFSET_MAX`, which renders as EOF.
+            end: (l.end != crate::fd::locks::OFFSET_MAX).then_some(l.end as u64),
         });
     }
 

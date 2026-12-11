@@ -3712,6 +3712,17 @@ counts as one of its user's processes (`RLIMIT_NPROC`) until it is waited for.
 The umask is part of the filesystem context: a child starts with a copy of
 its parent's, and tasks cloned with `CLONE_FS` share one.
 
+A POSIX record lock (`fcntl` `F_SETLK`, `F_SETLKW`) belongs to the descriptor
+table it was taken through (Linux `fl_owner = current->files`), so the threads
+of a process own its locks together and a forked child owns none of them. It is
+attached to the file's device and inode, whichever open it came from. Closing
+any descriptor of that file through the table drops the table's locks on it,
+and the rest go with the table. An `F_OFD_*` lock belongs to the open file
+description. Owner ids are never reused and are not kernel addresses: a
+filesystem that implements locking (FUSE) sends them to its server, with each
+lock and with the flush of each close. `F_GETLK` reports the process that took
+the lock, as the caller's pid namespace sees it.
+
 `execve` replaces the program of the whole process (Linux `de_thread`). Once
 the new image is loaded the other threads are killed, and the calling thread
 waits until each has finished its exit; a failed `execve` kills nothing. The
@@ -3726,7 +3737,7 @@ the TaskId of the group leader, so the new image always runs on the leader's
 task. When another thread calls, the leader takes over what belongs to that
 thread: credentials, capabilities, signal mask, private pending signals,
 scheduling policy, nice, affinity, I/O priority, namespaces, filesystem
-context, descriptors, record locks, seccomp and prctl state, children, and
+context, descriptors, seccomp and prctl state, children, and
 tracer. The calling thread's task then ends and tells nobody.
 
 For this a leader that exits before its other threads stays on its kernel

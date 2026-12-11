@@ -878,31 +878,29 @@ fn smoke_userspace_fcntl_setlk_conflict() -> TestResult {
     use crate::fd::locks;
     locks::__test_reset();
     // Same key, two owners, overlapping write requests.
-    let key: usize = 0xDEAD_BEEF;
+    let key = locks::FileKey::new(0xDEAD_BEEF, 0, 0);
     let a = locks::Lock {
         kind: locks::LockKind::Posix,
-        dev: 0,
-        ino: 0,
         owner: 1,
+        pid: 1,
         ty: locks::F_WRLCK,
         start: 0,
-        len: 100,
+        end: 99,
     };
     let b = locks::Lock {
         kind: locks::LockKind::Posix,
-        dev: 0,
-        ino: 0,
         owner: 2,
+        pid: 2,
         ty: locks::F_WRLCK,
         start: 50,
-        len: 100,
+        end: 149,
     };
-    if locks::try_set(key, a).is_err() {
+    if locks::set(key, a).is_err() {
         return TestResult::Fail("first lock install must succeed");
     }
-    match locks::try_set(key, b) {
+    match locks::set(key, b) {
         Err(blocker) if blocker.owner == 1 => {}
-        Ok(()) => return TestResult::Fail("overlapping write lock must conflict"),
+        Ok(_) => return TestResult::Fail("overlapping write lock must conflict"),
         Err(_) => return TestResult::Fail("blocker should be owner 1"),
     }
     // Probe must surface the same blocker.
@@ -914,30 +912,28 @@ fn smoke_userspace_fcntl_setlk_conflict() -> TestResult {
     locks::__test_reset();
     let r1 = locks::Lock {
         kind: locks::LockKind::Posix,
-        dev: 0,
-        ino: 0,
         owner: 1,
+        pid: 1,
         ty: locks::F_RDLCK,
         start: 0,
-        len: 100,
+        end: 99,
     };
     let r2 = locks::Lock {
         kind: locks::LockKind::Posix,
-        dev: 0,
-        ino: 0,
         owner: 2,
+        pid: 2,
         ty: locks::F_RDLCK,
         start: 50,
-        len: 100,
+        end: 149,
     };
-    if locks::try_set(key, r1).is_err() || locks::try_set(key, r2).is_err() {
+    if locks::set(key, r1).is_err() || locks::set(key, r2).is_err() {
         return TestResult::Fail("overlapping read locks must coexist");
     }
     // Release on owner-exit clears the bucket.
-    locks::release_owner(1);
-    locks::release_owner(2);
+    locks::release_posix_owner(1);
+    locks::release_posix_owner(2);
     if locks::probe(key, r1).is_some() {
-        return TestResult::Fail("release_owner did not drain locks");
+        return TestResult::Fail("release_posix_owner did not drain locks");
     }
     locks::__test_reset();
     TestResult::Pass

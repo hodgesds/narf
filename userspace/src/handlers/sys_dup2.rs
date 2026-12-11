@@ -44,7 +44,7 @@ pub(crate) fn sys_dup2(ctx: &mut dyn TrapContext) {
     match outcome {
         Some(Some(replaced)) => {
             // `do_dup2` closes the file the slot held (`filp_close`).
-            fd::release_closed(task, replaced);
+            fd::close_files(task, replaced);
             ctx.set_return(SyscallReturn::ok(newfd as u64));
         }
         // oldfd not open → -EBADF (was InvalidOp).

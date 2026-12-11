@@ -4302,7 +4302,7 @@ kernel_test_in!(
 // executor) it degrades to the EAGAIN answer, which is also what this
 // smoke pins — plus the two liveness edges around the block: a pending
 // signal must break the wait (-EINTR), and a dead holder's locks must
-// vanish (locks::release_owner in the exit sweep) so a retry succeeds.
+// vanish with its descriptor table so a retry succeeds.
 
 fn smoke_abi_fdio_setlkw_conflict_paths() -> TestResult {
     with_memfs("/p", "p", &[("f", b"hi")], || {
@@ -4329,21 +4329,20 @@ fn smoke_abi_fdio_setlkw_conflict_paths() -> TestResult {
         // path can't create a second owner).
         let key = crate::fd::with_table(crate::handlers::current_task_id(), |t| {
             t.get(fd as u32)
-                .map(|e| alloc::sync::Arc::as_ptr(&e.ops) as *const () as usize)
+                .map(|e| crate::fd::locks::FileKey::of(&e.ops))
         })
         .flatten()
-        .ok_or("fd should resolve to an ops key")?;
+        .ok_or("fd should resolve to a file")?;
         crate::fd::locks::__test_reset();
         let foreign = crate::fd::locks::Lock {
             kind: crate::fd::locks::LockKind::Posix,
-            dev: 0,
-            ino: 0,
             owner: 0xF0E1,
+            pid: 0xF0E1,
             ty: crate::fd::locks::F_WRLCK,
             start: 0,
-            len: 0,
+            end: crate::fd::locks::OFFSET_MAX,
         };
-        if crate::fd::locks::try_set(key, foreign).is_err() {
+        if crate::fd::locks::set(key, foreign).is_err() {
             return Err("installing the foreign holder should succeed");
         }
         // F_SETLKW against the foreign holder: no executor in the
@@ -4365,9 +4364,9 @@ fn smoke_abi_fdio_setlkw_conflict_paths() -> TestResult {
         if r != Some(-4) {
             return Err("blocked F_SETLKW with a pending signal must return -EINTR");
         }
-        // Holder "exits": the exit sweep's release_owner clears its
-        // locks, and the same F_SETLKW now succeeds.
-        crate::fd::locks::release_owner(0xF0E1);
+        // Holder "exits": its descriptor table goes, and the locks with it.
+        // The same F_SETLKW now succeeds.
+        crate::fd::locks::release_posix_owner(0xF0E1);
         if call(
             Syscall::Fcntl.raw(),
             a2(fd, F_SETLKW, fl_wr.as_ptr() as u64),
@@ -4413,10 +4412,10 @@ fn smoke_abi_fdio_setlkw_unlock_wakes_waiters() -> TestResult {
         };
         let key = crate::fd::with_table(crate::handlers::current_task_id(), |t| {
             t.get(fd as u32)
-                .map(|e| alloc::sync::Arc::as_ptr(&e.ops) as *const () as usize)
+                .map(|e| crate::fd::locks::FileKey::of(&e.ops))
         })
         .flatten()
-        .ok_or("fd should resolve to an ops key")?;
+        .ok_or("fd should resolve to a file")?;
         // Hold a write lock, park a fake waiter on the key with a live
         // finite deadline (what a real SETLKW park leaves behind).
         let wr: [i64; 4] = [1, 0, 0, 0];
@@ -4434,7 +4433,7 @@ fn smoke_abi_fdio_setlkw_unlock_wakes_waiters() -> TestResult {
                 .sleep_deadline_ns
                 .store(55, core::sync::atomic::Ordering::Release);
         }
-        crate::fd::locks::register_waiter(key, WAITER, noop_waker());
+        crate::fd::locks::register_waiter(key.wait_queue(), WAITER, noop_waker());
         // Unlock through the real syscall: the Ok arm must drain + wake.
         let un: [i64; 4] = [2, 0, 0, 0]; // F_UNLCK
         if call(Syscall::Fcntl.raw(), a2(fd, F_SETLK, un.as_ptr() as u64)) != Some(0) {
@@ -4447,7 +4446,7 @@ fn smoke_abi_fdio_setlkw_unlock_wakes_waiters() -> TestResult {
                     .load(core::sync::atomic::Ordering::Acquire)
             })
             .unwrap_or(u64::MAX);
-        let leftover = crate::fd::locks::drain_waiters(key).len();
+        let leftover = crate::fd::locks::drain_waiters(key.wait_queue()).len();
         crate::handlers::release_reaped_task(WAITER); // registry hygiene
         if deadline != 0 {
             return Err("unlock must clear the parked waiter's sleep deadline");
@@ -4461,13 +4460,13 @@ fn smoke_abi_fdio_setlkw_unlock_wakes_waiters() -> TestResult {
 kernel_test_in!("syscall_abi", smoke_abi_fdio_setlkw_unlock_wakes_waiters);
 
 // F_GETLK must report the conflicting lock owner's pid in the CALLER's
-// namespace (Linux locks_translate_pid), not the raw scheduler TaskId the
-// lock table stores. lslocks/sqlite/dpkg read l_pid.
+// namespace (Linux locks_translate_pid), not who owns the lock.
+// lslocks/sqlite/dpkg read l_pid.
 fn smoke_abi_fdio_getlk_reports_owner_visible_pid() -> TestResult {
     const F_GETLK: u64 = 5;
     const F_WRLCK: i16 = 1;
-    const FOREIGN_TASK: u64 = 0xF0E1;
-    const FOREIGN_PID: u64 = 0xBEEF; // distinct from the TaskId
+    const FOREIGN_OWNER: u64 = 0xF0E1;
+    const FOREIGN_PID: u64 = 0xBEEF;
     with_memfs("/lk", "lk", &[("f", b"hi")], || {
         const AT_FDCWD: u64 = (-100i64) as u64;
         let path = b"/lk/f\0";
@@ -4480,26 +4479,22 @@ fn smoke_abi_fdio_getlk_reports_owner_visible_pid() -> TestResult {
         };
         let key = crate::fd::with_table(crate::handlers::current_task_id(), |t| {
             t.get(fd as u32)
-                .map(|e| alloc::sync::Arc::as_ptr(&e.ops) as *const () as usize)
+                .map(|e| crate::fd::locks::FileKey::of(&e.ops))
         })
         .flatten()
-        .ok_or("fd should resolve to an ops key")?;
+        .ok_or("fd should resolve to a file")?;
 
-        // A foreign owner (a TaskId) holds a whole-file write lock; that
-        // TaskId maps to a distinct visible pid.
+        // Another process's descriptor table holds a whole-file write lock.
         crate::fd::locks::__test_reset();
-        crate::handlers::register_task_to_pid(FOREIGN_TASK, FOREIGN_PID);
-        crate::handlers::register_pid_task_mapping(FOREIGN_PID, FOREIGN_TASK);
         let foreign = crate::fd::locks::Lock {
             kind: crate::fd::locks::LockKind::Posix,
-            dev: 0,
-            ino: 0,
-            owner: FOREIGN_TASK,
+            owner: FOREIGN_OWNER,
+            pid: FOREIGN_PID,
             ty: F_WRLCK,
             start: 0,
-            len: 0,
+            end: crate::fd::locks::OFFSET_MAX,
         };
-        if crate::fd::locks::try_set(key, foreign).is_err() {
+        if crate::fd::locks::set(key, foreign).is_err() {
             return Err("installing the foreign holder should succeed");
         }
 
@@ -4519,9 +4514,7 @@ fn smoke_abi_fdio_getlk_reports_owner_visible_pid() -> TestResult {
         let l_pid = i32::from_le_bytes(fl[24..28].try_into().unwrap()) as u64;
         match l_pid {
             FOREIGN_PID => Ok(()),
-            FOREIGN_TASK => {
-                Err("F_GETLK reported the raw scheduler TaskId as l_pid instead of the visible pid")
-            }
+            FOREIGN_OWNER => Err("F_GETLK reported the lock's owner as l_pid"),
             _ => Err("F_GETLK reported an unexpected l_pid"),
         }
     })
@@ -5786,9 +5779,7 @@ fn smoke_abi_fdio_proc_locks_lists_record_locks() -> TestResult {
         if !body.contains("POSIX") || !body.contains("WRITE") {
             return Err("/proc/locks did not list the POSIX write lock");
         }
-        // The inode must be the file's, not a zero placeholder — the lock
-        // table keys by FileOps POINTER, so the identity has to be
-        // captured at acquisition or this column is unrenderable.
+        // The inode must be the file's, not a zero placeholder.
         if body.contains(":0\n") {
             return Err("/proc/locks reported inode 0 — the identity was not captured");
         }

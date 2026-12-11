@@ -255,7 +255,7 @@ test!(sound_namespace_removal_preserves_open_lease, {
         return Err("removed card left a procfs entry");
     }
     poll_once(file.write(0, &[0; 16])).map_err(|_| "removal invalidated an open PCM lease")?;
-    poll_once(file.flush()).map_err(|_| "PCM close flush did not drain")?;
+    poll_once(file.flush(0)).map_err(|_| "PCM close flush did not drain")?;
     if fixture.backend.written.load(Ordering::Acquire) != 32
         || fixture.backend.drains.load(Ordering::Acquire) != 1
     {

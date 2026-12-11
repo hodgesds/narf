@@ -3630,19 +3630,6 @@ fn flock_size() -> usize {
     core::mem::size_of::<UFlock>()
 }
 
-/// Clear the current task's F_SETLKW park routing (uctx.flock_key).
-/// Every fcntl lock-path exit calls this so a stale key can't make a
-/// later unrelated park register on the flock waiter queue.
-fn clear_flock_routing() {
-    if let Some(u) = crate::user_task::current_user_task() {
-        // SAFETY: in-flight task's poller-pinned UserTaskCtx.
-        unsafe {
-            (*u).flock_key
-                .store(0, core::sync::atomic::Ordering::Release);
-        }
-    }
-}
-
 // ── ioctl(2) ───────────────────────────────────────────────────────
 //
 // Generic ioctl dispatcher. `cmd` is the Linux-shaped `_IOC` encoded
@@ -16263,19 +16250,9 @@ fn release_task_tables(tid: u64) {
     // Task-owned /proc snapshots; release shared bytes after the owner lock.
     crate::proc_identity::clear(tid);
     ioprio_release(tid);
-    // POSIX record locks: normally already drained (fd::detach runs
-    // first in exit-observer order and wakes the waiters); this second
-    // pass is the backstop for any path that tears down tables without
-    // detaching fds. Also retire this task's own waiter entries (it
-    // may die while parked on someone else's lock).
-    {
-        for key in crate::fd::locks::release_owner(tid) {
-            for (waiter, w) in crate::fd::locks::drain_waiters(key) {
-                wake_one(waiter, w);
-            }
-        }
-        crate::fd::locks::drop_waiter_owner(tid);
-    }
+    // A task that dies while parked on a record lock leaves its queue. The
+    // locks themselves belong to its descriptor table.
+    crate::fd::locks::drop_waiter_owner(tid);
 
     // Terminal + locks + misc.
     if let Some(m) = TASK_TERMIOS.lock().as_mut() {
@@ -16613,7 +16590,6 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     cred_fork(task, leader);
     ioprio_fork(task, leader, true);
     crate::fd::share(task, leader);
-    crate::fd::locks::change_owner(task, leader);
     fs_fork(task, leader, true);
     personality_fork(task, leader);
     let thread = read_prctl(task);

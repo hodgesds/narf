@@ -4801,8 +4801,14 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
             FUSE_SYNCFS_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             Some(fuse_reply(unique, 0, &[]))
         }
+        // The only flush here closes with record-lock owner 7.
+        25 => {
+            let input: crate::fuse::FuseFlushIn = pod_from_bytes(body)?;
+            let error = if input.lock_owner == 7 { 0 } else { -22 };
+            Some(fuse_reply(unique, error, &[]))
+        }
         // Namespace mutations, durability, and handle releases acknowledge empty.
-        10 | 11 | 12 | 18 | 20 | 25 | 29 | 45 => Some(fuse_reply(unique, 0, &[])),
+        10 | 11 | 12 | 18 | 20 | 29 | 45 => Some(fuse_reply(unique, 0, &[])),
         // FUSE_FORGET (2): has no reply; drop it.
         2 => None,
         // Anything else → -ENOSYS.
@@ -5374,7 +5380,7 @@ fn smoke_fs_fuse_mutations() -> TestResult {
             || file.truncate(3).await.is_err()
             || file.set_perms(0o600).await.is_err()
             || file.set_owners(1000, 1000).await.is_err()
-            || file.flush().await.is_err()
+            || file.flush(7).await.is_err()
             || file.fsync(false).await.is_err()
             || file.fsync(true).await.is_err()
             || file.set_xattr("user.foo", b"bar", 0).await.is_err()

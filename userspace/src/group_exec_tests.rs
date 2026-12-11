@@ -462,48 +462,6 @@ fn smoke_exec_adopts_children() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_exec_adopts_children);
 
-/// POSIX record locks belong to the process and pass through the exec; locks
-/// of an open file description have another owner and stay as they are.
-fn smoke_exec_keeps_record_locks() -> TestResult {
-    use crate::fd::locks::{self, Lock, LockKind};
-    const FILE: usize = 0xE000_E000;
-    with_group(|| {
-        let lock = |owner, kind, start| Lock {
-            owner,
-            kind,
-            ty: locks::F_WRLCK,
-            start,
-            len: 1,
-            dev: 1,
-            ino: 1,
-        };
-        for l in [
-            lock(THREAD, LockKind::Posix, 0),
-            lock(THREAD, LockKind::Ofd, 1),
-            lock(OTHER, LockKind::Posix, 2),
-        ] {
-            locks::try_set(FILE, l).map_err(|_| "could not lock")?;
-        }
-        locks::change_owner(THREAD, LEADER);
-        let owner = |start| {
-            locks::snapshot()
-                .iter()
-                .find(|l| l.dev == 1 && l.ino == 1 && l.start == start)
-                .map(|l| l.owner)
-        };
-        let owners = [owner(0), owner(1), owner(2)];
-        for who in [THREAD, LEADER, OTHER] {
-            let _ = locks::release_owner(who);
-        }
-        let _ = locks::release_ofd_owner(THREAD);
-        check(
-            owners == [Some(LEADER), Some(THREAD), Some(OTHER)],
-            "wrong lock owners after the exec",
-        )
-    })
-}
-kernel_test_in!("syscall_abi", smoke_exec_keeps_record_locks);
-
 /// The thread's tracer follows it to the process's id, what it traces stays
 /// traced, and the old leader's rows are gone.
 fn smoke_exec_moves_ptrace_rows() -> TestResult {

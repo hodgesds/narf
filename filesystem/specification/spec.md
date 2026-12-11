@@ -896,6 +896,7 @@ pub trait FileOps {
     fn arm_write_now(&self, id: u64, buf: &[u8], waker: &Waker) -> Option<Poll<u32>>; // default None
     fn ioctl_user(&self, cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> FsFuture<'_, u64>;
     fn has_flush(&self) -> bool;
+    fn flush(&self, lock_owner: u64) -> FsFuture<'_, ()>;         // each close; default no-op
     fn anon_name(&self) -> Option<&'static str>; // anon_inodefs name, e.g. "[eventfd]"
     fn internal_name(&self) -> Option<String>;   // unlinked internal-mount name, e.g. "memfd:x"
     fn poll_readiness(&self) -> u32;

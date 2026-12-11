@@ -407,6 +407,215 @@ fn rw_hint_set(ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>, hint: u64) 
     }
 }
 
+/// `fcntl_getlk`, `fcntl_setlk` (fs/locks.c): advisory record locking.
+///
+/// The OFD trio shares this entire path, as in Linux, and differs in three
+/// places: `l_pid` must be zero on input, the owner is the open file
+/// description instead of the caller's descriptor table, and a reported OFD
+/// lock has `l_pid = -1` because `locks_translate_pid` refuses to invent a
+/// process for an owner that is not one.
+///
+/// `Ok(None)` is success and `Err` the errno. `Ok(Some(queue))` is an F_SETLKW
+/// that has to wait there for the lock and then try again.
+fn record_lock(
+    task: u64,
+    fd: u32,
+    cmd: u64,
+    arg: u64,
+    layout: Ia32Flock,
+) -> Result<Option<usize>, i64> {
+    use crate::fd::locks::{self, Lock, LockKind, F_RDLCK, F_UNLCK, F_WRLCK, OFFSET_MAX};
+    const SEEK_SET: i16 = 0;
+    const SEEK_CUR: i16 = 1;
+    const SEEK_END: i16 = 2;
+
+    let is_ofd = matches!(cmd, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
+    let is_getlk = matches!(cmd, F_GETLK | F_OFD_GETLK);
+    let is_wait = matches!(cmd, F_SETLKW | F_OFD_SETLKW);
+    let (ops, description, table_owner) = fd::with_table(task, |t| {
+        let ops = t.get(fd)?.ops.clone();
+        let description = t.description(fd)?;
+        let owner = t.record_lock_owner(!is_ofd && !is_getlk);
+        Some((ops, description, owner))
+    })
+    .flatten()
+    .ok_or(EBADF)?;
+    // Pull the `struct flock` from user memory, in the layout of the
+    // entry point that was called (`get_compat_flock{,64}` for i386).
+    let mut uf = read_flock_from_user(layout, arg).map_err(|()| EFAULT)?;
+
+    // `fcntl_getlk` opens with `if (cmd != F_OFD_GETLK &&
+    // flock->l_type != F_RDLCK && flock->l_type != F_WRLCK) goto
+    // out;` (-EINVAL) — before `flock_to_posix_lock` even looks at
+    // l_whence. A plain F_GETLK asking about F_UNLCK is meaningless.
+    if cmd == F_GETLK && uf.l_type != F_RDLCK && uf.l_type != F_WRLCK {
+        return Err(EINVAL);
+    }
+    // `flock64_to_posix_lock`, in its order: l_start is relative to l_whence,
+    // a negative l_len is the range that ends before l_start, and 0 reaches to
+    // the end of the file. The type comes last (`assign_type`).
+    let origin: i64 = match uf.l_whence {
+        SEEK_SET => 0,
+        SEEK_CUR => description.offset() as i64,
+        SEEK_END => ops.stat().size as i64,
+        _ => return Err(EINVAL),
+    };
+    let start = origin.checked_add(uf.l_start).ok_or(EOVERFLOW)?;
+    if start < 0 {
+        return Err(EINVAL);
+    }
+    let (start, end) = match uf.l_len {
+        0 => (start, OFFSET_MAX),
+        len if len > 0 => (start, start.checked_add(len - 1).ok_or(EOVERFLOW)?),
+        len if start + len < 0 => return Err(EINVAL),
+        len => (start + len, start - 1),
+    };
+    if !matches!(uf.l_type, F_RDLCK | F_WRLCK | F_UNLCK) {
+        return Err(EINVAL);
+    }
+    // `check_fmode_for_setlk`: a read lock needs FMODE_READ and a
+    // write lock FMODE_WRITE, else -EBADF — checked before the OFD
+    // l_pid test. (F_GETLK only asks; it needs neither.)
+    if !is_getlk {
+        let access = description.status_flags() & crate::fd::O_ACCMODE;
+        let readable = access == crate::fd::O_RDONLY || access == crate::fd::O_RDWR;
+        let writable = access == crate::fd::O_WRONLY || access == crate::fd::O_RDWR;
+        if (uf.l_type == F_RDLCK && !readable) || (uf.l_type == F_WRLCK && !writable) {
+            return Err(EBADF);
+        }
+    }
+    // `if (flock->l_pid != 0) goto out;` — the OFD commands reject a
+    // non-zero l_pid outright rather than ignoring it, so a caller
+    // that filled the field in (as it would for F_GETLK) learns the
+    // struct means something different here.
+    if is_ofd && uf.l_pid != 0 {
+        return Err(EINVAL);
+    }
+
+    let request = Lock {
+        owner: if is_ofd {
+            description.lock_owner()
+        } else {
+            table_owner
+        },
+        kind: if is_ofd { LockKind::Ofd } else { LockKind::Posix },
+        pid: task_to_pid_raw(task).unwrap_or(task),
+        ty: uf.l_type,
+        start,
+        end,
+    };
+    // A filesystem that implements locking itself (FUSE forwards it to its
+    // server) is asked first and told Linux's `fl_owner`, `fl_pid` (none for
+    // an unlock, `fuse_setlk`) and `OFFSET_MAX` for the end of the file.
+    let native = narf_filesystem::FileLock {
+        start: start as u64,
+        end: end as u64,
+        type_: uf.l_type as u32,
+        pid: if !is_getlk && uf.l_type == F_UNLCK {
+            0
+        } else {
+            request.pid as u32
+        },
+    };
+
+    if is_getlk {
+        // `convert_fuse_file_lock`: -EIO for a range that is not one.
+        let blocker = match poll_blocking(ops.get_lock(request.owner, native)) {
+            Some(Ok(lock)) if lock.type_ == F_UNLCK as u32 => None,
+            Some(Ok(lock)) if lock.start > OFFSET_MAX as u64 || lock.end < lock.start => {
+                return Err(EIO);
+            }
+            Some(Ok(lock)) => Some(Lock {
+                owner: 0,
+                kind: LockKind::Posix,
+                pid: u64::from(lock.pid),
+                ty: lock.type_ as i16,
+                start: lock.start as i64,
+                end: lock.end.min(OFFSET_MAX as u64) as i64,
+            }),
+            Some(Err(narf_filesystem::FsError::Unsupported)) | None => {
+                locks::probe(locks::FileKey::of(&ops), request)
+            }
+            _ => return Err(EIO),
+        };
+        match blocker {
+            // Only the type is written back when nothing is in the way.
+            None => uf.l_type = F_UNLCK,
+            // `posix_lock_to_flock`: an absolute range.
+            Some(lock) => {
+                uf.l_type = lock.ty;
+                uf.l_whence = SEEK_SET;
+                uf.l_start = lock.start;
+                uf.l_len = if lock.end == OFFSET_MAX {
+                    0
+                } else {
+                    lock.end - lock.start + 1
+                };
+                // `locks_translate_pid`: the process as the caller's pid
+                // namespace sees it. An OFD lock reports -1, whatever asked:
+                // its owner is an open file description, which may well
+                // outlive the process that created it, or be shared by
+                // several. Reporting the creator's pid would send `lslocks`
+                // (and anything else acting on l_pid) after the wrong process.
+                uf.l_pid = if lock.kind == LockKind::Ofd {
+                    -1
+                } else {
+                    report_pid_to(task, lock.pid) as i32
+                };
+            }
+        }
+        write_flock_to_user(layout, arg, &uf)?;
+        return Ok(None);
+    }
+
+    let file = locks::FileKey::of(&ops);
+    match poll_blocking(ops.set_lock(request.owner, native, is_wait)) {
+        Some(Ok(())) => {}
+        Some(Err(narf_filesystem::FsError::Unsupported)) | None => match locks::set(file, request) {
+            // A range was released, or may be read now: every waiter on this
+            // file retries NOW instead of riding out its 1 ms backstop.
+            Ok(true) => locks::wake_waiters(file),
+            Ok(false) => {}
+            Err(_) if is_wait => return Ok(Some(file.wait_queue())),
+            Err(_) => return Err(EAGAIN),
+        },
+        Some(Err(narf_filesystem::FsError::Busy)) => return Err(EAGAIN),
+        _ => return Err(EIO),
+    }
+    // "Detect close/fcntl races and recover by zapping all POSIX locks
+    // associated with this file and our files_struct": another thread closed
+    // the descriptor meanwhile, and its close found no lock to drop yet.
+    if !is_ofd && uf.l_type != F_UNLCK {
+        let still_open = fd::with_table(task, |t| {
+            t.description(fd)
+                .is_some_and(|now| alloc::sync::Arc::ptr_eq(&now, &description))
+        });
+        if still_open != Some(true) {
+            locks::remove_posix(file, request.owner);
+            return Err(EBADF);
+        }
+    }
+    Ok(None)
+}
+
+/// The task's F_SETLKW is over, one way or another: take it out of the queue
+/// its parks registered it on, and clear the routing so that a later unrelated
+/// park can't register there.
+fn end_record_lock_wait(task: u64) {
+    let Some(uctx) = crate::user_task::current_user_task() else {
+        return;
+    };
+    // SAFETY: in-flight task's poller-pinned UserTaskCtx.
+    let queue = unsafe {
+        (*uctx)
+            .flock_key
+            .swap(0, core::sync::atomic::Ordering::AcqRel)
+    };
+    if queue != 0 {
+        crate::fd::locks::drop_waiter(queue, task);
+    }
+}
+
 pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     let fd = args.arg0 as u32;
@@ -866,358 +1075,76 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    // F_GETLK / F_SETLK / F_SETLKW and their F_OFD_* counterparts:
-    // advisory record locking. Always compiled in (the Linux ABI surface is
-    // unconditional); the wire `struct flock` layout + BTreeMap lock table
-    // serve Linux ABI consumers.
-    //
-    // The OFD trio shares this entire path. `fcntl_setlk`/`fcntl_getlk`
-    // reuse the POSIX implementation and differ in three places, all of
-    // them below: `l_pid` must be zero on input, the owner is the open file
-    // description instead of the process, and a reported OFD lock has
-    // `l_pid = -1` because `locks_translate_pid` refuses to invent a
-    // process for an owner that is not one.
-    {
-        let is_ofd = cmd == F_OFD_GETLK || cmd == F_OFD_SETLK || cmd == F_OFD_SETLKW;
-        let is_getlk = cmd == F_GETLK || cmd == F_OFD_GETLK;
-        let is_wait = cmd == F_SETLKW || cmd == F_OFD_SETLKW;
-        if cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW || is_ofd {
-            // Resolve the open-file identity from the fd table. `key` is the
-            // FileOps identity (per inode — locks are a property of the file,
-            // whoever opened it); `owner_desc` is the description identity,
-            // which is what an OFD lock is owned BY.
-            let ops_key = fd::with_table(task, |t| {
-                t.get(fd).map(|e| {
-                    (
-                        e.ops.clone(),
-                        alloc::sync::Arc::as_ptr(&e.ops) as *const () as usize,
-                    )
-                })
-            });
-            let (ops, key) = match ops_key {
-                Some(Some(v)) => v,
-                _ => {
-                    ctx.set_return(errno_ret(EBADF));
-                    return;
-                }
-            };
-            let owner_desc = fd::with_table(task, |t| t.description_lock_owner(fd)).flatten();
-            let (lock_owner, lock_kind) = if is_ofd {
-                match owner_desc {
-                    Some(d) => (d, crate::fd::locks::LockKind::Ofd),
-                    None => {
-                        ctx.set_return(errno_ret(EBADF));
-                        return;
-                    }
-                }
-            } else {
-                (task, crate::fd::locks::LockKind::Posix)
-            };
-            // Access mode of the description, for `check_fmode_for_setlk`.
-            let access = fd::with_table(task, |t| t.status_flags(fd))
-                .flatten()
-                .unwrap_or(0)
-                & crate::fd::O_ACCMODE;
-            // Pull the `struct flock` from user memory, in the layout of the
-            // entry point that was called (`get_compat_flock{,64}` for i386).
-            let uf: UFlock = match read_flock_from_user(flock_layout, arg) {
-                Ok(uf) => uf,
-                Err(()) => {
-                    ctx.set_return(errno_ret(EFAULT));
-                    return;
-                }
-            };
-            // `flock_to_posix_lock`: l_start is relative to l_whence, and
-            // all three origins are legal. This used to accept only
-            // SEEK_SET and call the rest "OFD-tier work" — both inputs it
-            // needs are right here, the description's offset and the file
-            // size, so the restriction went away with the OFD commands that
-            // prompted it. `sqlite` locks at SEEK_SET offsets, but plenty of
-            // code locks the tail of a file with SEEK_END.
-            const SEEK_SET: i16 = 0;
-            const SEEK_CUR: i16 = 1;
-            const SEEK_END: i16 = 2;
-            use crate::fd::locks::{F_RDLCK, F_UNLCK, F_WRLCK};
-            // `fcntl_getlk` opens with `if (cmd != F_OFD_GETLK &&
-            // flock->l_type != F_RDLCK && flock->l_type != F_WRLCK) goto
-            // out;` (-EINVAL) — before `flock_to_posix_lock` even looks at
-            // l_whence. A plain F_GETLK asking about F_UNLCK is meaningless.
-            if cmd == F_GETLK && uf.l_type != F_RDLCK && uf.l_type != F_WRLCK {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            }
-            let origin: i64 = match uf.l_whence {
-                SEEK_SET => 0,
-                SEEK_CUR => fd::with_table(task, |t| t.offset(fd))
-                    .flatten()
-                    .unwrap_or(0) as i64,
-                SEEK_END => ops.stat().size as i64,
-                _ => {
-                    ctx.set_return(errno_ret(EINVAL));
-                    return;
-                }
-            };
-            // `if (l->l_start > OFFSET_MAX - start) return -EOVERFLOW;`
-            let Some(abs_start) = origin.checked_add(uf.l_start) else {
-                ctx.set_return(errno_ret(EOVERFLOW));
-                return;
-            };
-            let mut uf = uf;
-            uf.l_start = abs_start;
-            // The rest of `flock64_to_posix_lock`, in its order:
-            //
-            //   if (fl->fl_start < 0) return -EINVAL;
-            //   if (l->l_len > 0) {
-            //           if (l->l_len - 1 > OFFSET_MAX - fl->fl_start)
-            //                   return -EOVERFLOW;
-            //   } else if (l->l_len < 0) {
-            //           if (fl->fl_start + l->l_len < 0) return -EINVAL;
-            //   }
-            //   return assign_type(&fl->c, l->l_type);   /* -EINVAL */
-            //
-            // The range end used to saturate instead of overflowing, and an
-            // unknown l_type reached the lock table as if it were a lock.
-            if abs_start < 0 {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            }
-            if uf.l_len > 0 && uf.l_len - 1 > i64::MAX - abs_start {
-                ctx.set_return(errno_ret(EOVERFLOW));
-                return;
-            }
-            if uf.l_len < 0 && abs_start + uf.l_len < 0 {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            }
-            if !matches!(uf.l_type, F_RDLCK | F_WRLCK | F_UNLCK) {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            }
-            // `check_fmode_for_setlk`: a read lock needs FMODE_READ and a
-            // write lock FMODE_WRITE, else -EBADF — checked before the OFD
-            // l_pid test. (F_GETLK only asks; it needs neither.)
-            if !is_getlk {
-                let readable = access == crate::fd::O_RDONLY || access == crate::fd::O_RDWR;
-                let writable = access == crate::fd::O_WRONLY || access == crate::fd::O_RDWR;
-                if (uf.l_type == F_RDLCK && !readable) || (uf.l_type == F_WRLCK && !writable) {
-                    ctx.set_return(errno_ret(EBADF));
-                    return;
-                }
-            }
-            // `if (flock->l_pid != 0) goto out;` — the OFD commands reject a
-            // non-zero l_pid outright rather than ignoring it, so a caller
-            // that filled the field in (as it would for F_GETLK) learns the
-            // struct means something different here.
-            if is_ofd && uf.l_pid != 0 {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            }
-            let req = crate::fd::locks::Lock {
-                owner: lock_owner,
-                kind: lock_kind,
-                // Captured here because the lock table keys by FileOps
-                // pointer and cannot resolve one later — see `Lock::dev`.
-                dev: ops.inode_attrs().dev,
-                ino: ops.ino(),
-                ty: uf.l_type,
-                start: uf.l_start,
-                len: uf.l_len,
-            };
-            let (lock_start, end) = if uf.l_len == 0 {
-                (uf.l_start, u64::MAX)
-            } else if uf.l_len > 0 {
-                (
-                    uf.l_start,
-                    (uf.l_start as u64).saturating_add(uf.l_len as u64 - 1),
-                )
-            } else {
-                (
-                    uf.l_start.saturating_add(uf.l_len),
-                    (uf.l_start as u64).saturating_sub(1),
-                )
-            };
-            if lock_start < 0 {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            }
-            let native = narf_filesystem::FileLock {
-                start: lock_start as u64,
-                end,
-                type_: uf.l_type as u32,
-                pid: task as u32,
-            };
-            if is_getlk {
-                // `lock_owner`, not `task`: a filesystem that implements
-                // locking itself (FUSE forwards them to its server) is
-                // handed Linux's `fl_owner`, which is the description for an
-                // OFD lock and the process for a POSIX one. Passing `task`
-                // for both would make a server see two distinct OFD locks
-                // from one process as the same owner, and stop them
-                // conflicting.
-                match poll_blocking(ops.get_lock(lock_owner, native)) {
-                    Some(Ok(lock)) => {
-                        let mut out = uf;
-                        out.l_type = lock.type_ as i16;
-                        out.l_start = lock.start as i64;
-                        out.l_len = if lock.end == u64::MAX {
-                            0
-                        } else {
-                            lock.end.saturating_sub(lock.start).saturating_add(1) as i64
-                        };
-                        // l_pid is the CALLER's-namespace pid of the lock
-                        // owner (Linux locks_translate_pid). The lock table
-                        // stamps owners in TaskId space, so translate TaskId
-                        // -> outer -> caller's ns view rather than leaking a
-                        // raw scheduler id to lslocks/sqlite.
-                        out.l_pid = report_pid_to(
-                            task,
-                            task_to_pid_raw(lock.pid as u64).unwrap_or(lock.pid as u64),
-                        ) as i32;
-                        match write_flock_to_user(flock_layout, arg, &out) {
-                            Err(errno) => ctx.set_return(errno_ret(errno)),
-                            Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
-                        }
-                        return;
-                    }
-                    Some(Err(narf_filesystem::FsError::Unsupported)) | None => {}
-                    _ => {
-                        ctx.set_return(errno_ret(EIO));
-                        return;
-                    }
-                }
-                let blocker = crate::fd::locks::probe(key, req);
-                let mut out = uf;
-                match blocker {
-                    None => out.l_type = crate::fd::locks::F_UNLCK,
-                    Some(b) => {
-                        out.l_type = b.ty;
-                        out.l_start = b.start;
-                        out.l_len = b.len;
-                        // `locks_translate_pid`: an OFD lock reports -1,
-                        // whatever asked. Its owner is an open file
-                        // description, so there is no process to name — and
-                        // the description may well outlive the task that
-                        // created it, or be shared by several. Reporting the
-                        // creator's pid would send `lslocks` (and anything
-                        // else acting on l_pid) after the wrong process.
-                        out.l_pid = if b.kind == crate::fd::locks::LockKind::Ofd {
-                            -1
-                        } else {
-                            report_pid_to(task, task_to_pid_raw(b.owner).unwrap_or(b.owner)) as i32
-                        };
-                    }
-                }
-                if let Err(errno) = write_flock_to_user(flock_layout, arg, &out) {
-                    ctx.set_return(errno_ret(errno));
-                    return;
-                }
+    // F_GETLK / F_SETLK / F_SETLKW and their F_OFD_* counterparts.
+    if matches!(
+        cmd,
+        F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW
+    ) {
+        let queue = match record_lock(task, fd, cmd, arg, flock_layout) {
+            Ok(None) => {
+                end_record_lock_wait(task);
                 ctx.set_return(SyscallReturn::ok(0));
                 return;
             }
-            // F_SETLK / F_SETLKW.
-            match poll_blocking(ops.set_lock(lock_owner, native, is_wait)) {
-                Some(Ok(())) => {
-                    ctx.set_return(SyscallReturn::ok(0));
-                    return;
-                }
-                Some(Err(narf_filesystem::FsError::Unsupported)) | None => {}
-                Some(Err(narf_filesystem::FsError::Busy)) => {
-                    ctx.set_return(errno_ret(EAGAIN));
-                    return;
-                }
-                _ => {
-                    ctx.set_return(errno_ret(EIO));
-                    return;
-                }
+            // Linux F_SETLKW is signal-interruptible (EINTR) — check before
+            // parking so a pending signal breaks the wait instead of being
+            // starved by the retry loop.
+            Ok(Some(_)) if is_signal_pending(task) => {
+                end_record_lock_wait(task);
+                ctx.set_return(errno_ret(EINTR));
+                return;
             }
-            match crate::fd::locks::try_set(key, req) {
-                Ok(()) => {
-                    // A re-executed SETLKW arrives here with the uctx
-                    // routing still set — clear it so a later unrelated
-                    // park can't spuriously register on the flock queue.
-                    clear_flock_routing();
-                    if uf.l_type == crate::fd::locks::F_UNLCK {
-                        // A range was released — wake every parked
-                        // F_SETLKW waiter on this file so it retries NOW
-                        // instead of riding out its 1 ms backstop. Fired
-                        // after the waiter lock drops (drain collects).
-                        for (tid, w) in crate::fd::locks::drain_waiters(key) {
-                            wake_one(tid, w);
-                        }
-                    } else {
-                        // Acquire (possibly a re-executed SETLKW that just
-                        // won): retire any waiter entry left from the park.
-                        crate::fd::locks::drop_waiter(key, task);
-                    }
-                    ctx.set_return(SyscallReturn::ok(0));
-                }
-                Err(_) if is_wait => {
-                    // Blocking acquire. Linux F_SETLKW is signal-
-                    // interruptible (EINTR) — check before parking so a
-                    // pending signal breaks the wait instead of being
-                    // starved by the retry loop.
-                    if is_signal_pending(task) {
-                        crate::fd::locks::drop_waiter(key, task);
-                        clear_flock_routing();
-                        ctx.set_return(errno_ret(EINTR));
-                        return;
-                    }
-                    // Park ~1ms with RIP rewound so the WHOLE fcntl
-                    // re-executes on resume and retries try_set — the
-                    // same re-execute shape as the blocking console
-                    // read; the holder's unlock (or exit — see
-                    // `locks::release_owner` in the exit sweep) makes a
-                    // later retry succeed. No executor wired (the
-                    // kernel-test harness) → degrade to the
-                    // non-blocking EAGAIN answer, like flock's
-                    // no-executor tail.
-                    if let (Some(uctx), Some(hook)) = (
-                        crate::user_task::current_user_task(),
-                        crate::user_task::yield_hook(),
-                    ) {
-                        let resume_rip = ctx.rip().wrapping_sub(2);
-                        ctx.set_rip(resume_rip);
-                        let dl =
-                            narf_scheduler::narf_time::monotonic_ns().saturating_add(1_000_000);
-                        // SAFETY: `uctx` is the live per-task UserTaskCtx from
-                        // current_user_task(); we hold the only reference while
-                        // setting the deadline and saving the RIP-rewound CPU
-                        // state before the yield hook hands the task over.
-                        // SAFETY: Valid memory or trusted environment
-                        unsafe {
-                            let uc = &*uctx;
-                            // Clear a stale futex_uaddr so the park can't
-                            // mis-route into the futex branch (same guard
-                            // as the blocking pipe-read park).
-                            uc.futex_uaddr
-                                .store(0, core::sync::atomic::Ordering::Release);
-                            // Route the park to the lock key's waiter queue
-                            // (park_should_block registers the waker there),
-                            // so the holder's unlock wakes us immediately.
-                            uc.flock_key
-                                .store(key, core::sync::atomic::Ordering::Release);
-                            uc.sleep_deadline_ns
-                                .store(dl, core::sync::atomic::Ordering::Release);
-                            ctx.save_user_state(uc.state.get() as *mut u8);
-                            *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
-                            if narf_scheduler::stackful::user_own_stack_enabled() {
-                                own_stack_block(ctx);
-                                return;
-                            }
-                            hook(uctx);
-                        }
-                        // unreachable when parked
-                    }
-                    crate::fd::locks::drop_waiter(key, task);
-                    clear_flock_routing();
-                    ctx.set_return(errno_ret(EAGAIN));
-                }
-                Err(_) => {
-                    ctx.set_return(errno_ret(EAGAIN));
-                }
+            Ok(Some(queue)) => queue,
+            Err(errno) => {
+                end_record_lock_wait(task);
+                ctx.set_return(errno_ret(errno));
+                return;
             }
-            return;
+        };
+        // Park ~1ms with RIP rewound so the WHOLE fcntl re-executes on
+        // resume and retries the lock — the same re-execute shape as the
+        // blocking console read; the holder's unlock, close or exit makes a
+        // later retry succeed. No executor wired (the kernel-test harness) →
+        // degrade to the non-blocking EAGAIN answer, like flock's
+        // no-executor tail.
+        if let (Some(uctx), Some(hook)) = (
+            crate::user_task::current_user_task(),
+            crate::user_task::yield_hook(),
+        ) {
+            let resume_rip = ctx.rip().wrapping_sub(2);
+            ctx.set_rip(resume_rip);
+            let dl = narf_scheduler::narf_time::monotonic_ns().saturating_add(1_000_000);
+            // SAFETY: `uctx` is the live per-task UserTaskCtx from
+            // current_user_task(); we hold the only reference while
+            // setting the deadline and saving the RIP-rewound CPU
+            // state before the yield hook hands the task over.
+            unsafe {
+                let uc = &*uctx;
+                // Clear a stale futex_uaddr so the park can't
+                // mis-route into the futex branch (same guard
+                // as the blocking pipe-read park).
+                uc.futex_uaddr
+                    .store(0, core::sync::atomic::Ordering::Release);
+                // Route the park to the file's waiter queue
+                // (park_should_block registers the waker there),
+                // so the holder's unlock wakes us immediately.
+                uc.flock_key
+                    .store(queue, core::sync::atomic::Ordering::Release);
+                uc.sleep_deadline_ns
+                    .store(dl, core::sync::atomic::Ordering::Release);
+                ctx.save_user_state(uc.state.get() as *mut u8);
+                *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
+                if narf_scheduler::stackful::user_own_stack_enabled() {
+                    own_stack_block(ctx);
+                    return;
+                }
+                hook(uctx);
+            }
+            // unreachable when parked
         }
+        end_record_lock_wait(task);
+        ctx.set_return(errno_ret(EAGAIN));
+        return;
     }
 
     // Wave-70: memfd seals. Route F_ADD_SEALS / F_GET_SEALS before
