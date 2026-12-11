@@ -412,4 +412,18 @@ Agent signing keys per `crypto/spec` §9.7.
 
 ## 15. Open questions
 
-(none — all v0.1 questions resolved in §14)
+Section 14 records the resolved process decisions. The developer-docs
+audit also raised the following questions, tracked in
+[#2935](https://github.com/hodgesds/narf/issues/2935). The roles below
+identify who should decide, not reviewers who have already signed off.
+
+| Audit ID | Decision still needed | Decision owner |
+|---|---|---|
+| D1 | Which driver should the first-driver tutorial walk through: virtio-blk-pci, rtl8139, or e1000? | Driver and documentation maintainers |
+| D3 | What support, if any, does the first release promise for distributing third-party `.ko` files? The ability to build modules is not a distribution policy. | Module and release maintainers |
+| D4 | How much TCB review guidance belongs in the driver-author guide, and who reviews the draft? The review requirements in §§4 and 6 still apply. | Security reviewer and driver maintainers |
+| D5 | What makes an issue suitable for a first contribution, and who routes a newcomer's first PR to a reviewer? | Maintainer responsible for triage |
+| D6 | Should `STATUS.md` remain a dated log, or should current status be a separate page? | Documentation and release maintainers |
+
+D2 (documentation versions) is settled: release and documentation
+versions start at 7.0.0 and move together.
