@@ -9,6 +9,28 @@ const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
 const MREMAP_DONTUNMAP: u64 = 4;
 
+/// `mm/mremap.c`: `if (vma_is_sealed(vma)) return -EPERM;`. Moving,
+/// shrinking or expanding a sealed range all leave an address whose contents
+/// can be replaced, which is what sealing forbids. With an old length of 0 the
+/// VMA is the one at `old_addr`, and a seal covers whole VMAs.
+fn source_sealed(address_space_id: u64, old_addr: u64, old_len: u64) -> bool {
+    handler_sys_mseal::range_is_sealed(address_space_id, old_addr, old_len.max(0x1000))
+}
+
+/// `check_prep_vma` for a duplicate (an old length of 0 grows nothing in
+/// place): a `VM_DONTEXPAND | VM_PFNMAP` VMA cannot have a new one made of it
+/// (-EFAULT). NARF's form of those is a shared LOCK_EXEMPT region that is not
+/// file-demand.
+fn duplicate_refusal(old_len: u64, source_perms: RegionPerms) -> Result<(), i64> {
+    if old_len == 0
+        && source_perms.contains(RegionPerms::LOCK_EXEMPT)
+        && !source_perms.contains(RegionPerms::FILE_DEMAND)
+    {
+        return Err(EFAULT);
+    }
+    Ok(())
+}
+
 fn round_len(requested: u64) -> Result<u64, i64> {
     requested
         .checked_add(0xFFF)
@@ -370,6 +392,7 @@ fn mremap_core_limited(
             if old_len == 0 && !source_shared {
                 return Err(EINVAL);
             }
+            duplicate_refusal(old_len, source_perms)?;
             if source_perms.contains(RegionPerms::LOCK_EXEMPT) && !source_shared {
                 return Err(if flags & MREMAP_DONTUNMAP != 0 {
                     EINVAL
@@ -519,6 +542,7 @@ fn mremap_core_limited(
         if old_len == 0 && !source_shared {
             return Err(EINVAL);
         }
+        duplicate_refusal(old_len, covering_perms)?;
         let source_perms = if old_len == 0 || source_shared || flags & MREMAP_DONTUNMAP == 0 {
             covering_perms
         } else {
@@ -651,7 +675,20 @@ fn mremap_core_limited(
                     .map_err(|failure| mremap_memory_errno(failure.error));
             }
             if old_len == 0 && flags & MREMAP_MAYMOVE == 0 {
-                return Err(ENOMEM);
+                // check_prep_vma's RLIMIT_MEMLOCK check (-EAGAIN) comes before
+                // expand_vma, which cannot grow a VMA by an old length of 0 in
+                // place and so needs MREMAP_MAYMOVE (-ENOMEM).
+                return Err(
+                    match as_ref.check_shared_mremap_limits_locked(
+                        VirtAddr::new(old_addr),
+                        new_len,
+                        narf_memory::SharedMremapMode::Duplicate,
+                        limits,
+                    ) {
+                        Err(narf_memory::AddressSpaceError::LockLimit) => EAGAIN,
+                        _ => ENOMEM,
+                    },
+                );
             }
             let mode = if old_len == 0 {
                 narf_memory::SharedMremapMode::Duplicate
@@ -837,10 +874,7 @@ pub(crate) fn sys_mremap(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    // `mm/mremap.c`: `if (vma_is_sealed(vma)) return -EPERM;`. Moving,
-    // shrinking or expanding a sealed range all leave an address whose
-    // contents can be replaced, which is what sealing forbids.
-    if handler_sys_mseal::range_is_sealed(as_ref.identity(), args.arg0, old_len) {
+    if source_sealed(as_ref.identity(), args.arg0, old_len) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
@@ -1301,6 +1335,58 @@ mod tests {
     kernel_test_in!(
         "userspace",
         smoke_mremap_zero_old_len_duplicates_shared_only
+    );
+
+    /// `check_prep_vma` on a duplicate (an old length of 0): a sealed VMA is
+    /// -EPERM though the range named is empty, a `VM_PFNMAP` VMA is -EFAULT,
+    /// and RLIMIT_MEMLOCK (-EAGAIN) is checked before the missing
+    /// MREMAP_MAYMOVE (-ENOMEM).
+    fn smoke_mremap_zero_old_len_follows_check_prep_vma() -> TestResult {
+        const SOURCE: u64 = AddressSpace::USER_FIXED_FLOOR;
+        // An identity no live address space has.
+        const SEALED_AS: u64 = u64::MAX - 0x6d72;
+        handler_sys_mseal::add_sealed(SEALED_AS, SOURCE, SOURCE + 0x2000);
+        let sealed = source_sealed(SEALED_AS, SOURCE + 0x1000, 0)
+            && !source_sealed(SEALED_AS, SOURCE + 0x2000, 0);
+        handler_sys_mseal::drop_address_space_seals(SEALED_AS);
+        if !sealed {
+            return TestResult::Fail("a sealed VMA was not found from an old length of 0");
+        }
+
+        let pfn = AddressSpace::empty();
+        let mut device = lazy_region(SOURCE, 1);
+        device.perms = device.perms | RegionPerms::SHARED | RegionPerms::LOCK_EXEMPT;
+        if pfn.map_region(device).is_err() {
+            return TestResult::Fail("PFN source setup failed");
+        }
+        if mremap_core(&pfn, SOURCE, 0, 0x1000, MREMAP_MAYMOVE, 0) != Err(EFAULT) {
+            return TestResult::Fail("a VM_PFNMAP VMA was duplicated");
+        }
+
+        let locked = AddressSpace::empty();
+        let mut source = lazy_region(SOURCE, 1);
+        source.perms = source.perms | RegionPerms::SHARED | RegionPerms::LOCKED;
+        if locked.map_region(source).is_err() {
+            return TestResult::Fail("locked source setup failed");
+        }
+        let limits = |memlock_bytes| narf_memory::MremapLimits {
+            memlock_bytes,
+            address_space_bytes: u64::MAX,
+            data_bytes: u64::MAX,
+            data_max_bytes: u64::MAX,
+            bypass_memlock: false,
+        };
+        if mremap_core_limited(&locked, SOURCE, 0, 0x1000, 0, 0, limits(0x1000)) != Err(EAGAIN) {
+            return TestResult::Fail("RLIMIT_MEMLOCK was not checked before MREMAP_MAYMOVE");
+        }
+        if mremap_core_limited(&locked, SOURCE, 0, 0x1000, 0, 0, limits(0x2000)) != Err(ENOMEM) {
+            return TestResult::Fail("a duplicate without MREMAP_MAYMOVE was not -ENOMEM");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace",
+        smoke_mremap_zero_old_len_follows_check_prep_vma
     );
 
     fn smoke_mremap_dontunmap_failure_does_not_consume_mmap_cursor() -> TestResult {

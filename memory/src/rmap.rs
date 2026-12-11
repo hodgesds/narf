@@ -707,9 +707,7 @@ pub(crate) fn add_reserved(phys: PhysAddr, root: PhysAddr, va: VirtAddr) {
 /// owners with one shard-lock acquisition per touched shard instead of one
 /// per entry.
 ///
-/// Shared-alias duplication reserves one slot per duplicated leaf and then
-/// committed them one by one; the batch keeps `add_reserved`'s exact
-/// per-entry semantics — the caller must have reserved one slot per entry,
+/// The batch keeps `add_reserved`'s exact per-entry semantics — the caller must have reserved one slot per entry,
 /// and a duplicate owner in the batch panics exactly as a duplicate single
 /// commit would. The null frame is skipped.
 pub(crate) fn add_reserved_multi(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {

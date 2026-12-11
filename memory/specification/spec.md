@@ -1606,9 +1606,11 @@ impl AddressSpace {
     /// a fixed punch; DontUnmap skips MEMLOCK, admits AS/DATA after a fixed
     /// punch, clears LOCKED|LOCK_ONFAULT on the source Region, and moves each
     /// resident source leaf/rmap owner to the destination so the retained
-    /// source refaults its shared backing. Duplicate instead clones resident
-    /// leaves/rmap owners. Both preserve source backing and commit one external
-    /// destination retain per non-zero backing slot atomically.
+    /// source refaults its shared backing. Duplicate installs no leaf; its
+    /// faults map the shared backing, and a VM_LOCKED source has the new VMA
+    /// populated after the transaction (Linux `populate_expand`). Both
+    /// preserve source backing and commit one external destination retain per
+    /// non-zero backing slot atomically.
     pub enum SharedMremapMode { Duplicate, DontUnmap }
     pub unsafe fn alias_shared_region_limited(/* ... */)
         -> Result<(), AddressSpaceError>;

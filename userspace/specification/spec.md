@@ -638,8 +638,16 @@ DONTUNMAP, plus the historical `old_len == 0` duplication form. Ordinary
 relocation transfers kept backing and resident leaves, leaves a grown tail
 lazy, and releases a truncated tail only after source invalidation. DONTUNMAP
 and legacy duplication instead
-keep the backing owned by both VMAs; resident leaves move for DONTUNMAP and
-clone for duplication. File-demand slices and SysV attachment/nattch state are
+keep the backing owned by both VMAs; resident leaves move for DONTUNMAP, and a
+duplicate gets no leaf at all, so its faults map the shared backing (Linux
+`copy_vma` with nothing for `move_page_tables` to move; a `VM_LOCKED` source
+has the duplicate populated afterwards). As in `check_prep_vma`, a duplicate
+of a sealed VMA is EPERM, of a private one EINVAL, of a `VM_PFNMAP` one
+(`SHARED | LOCK_EXEMPT`, not file-demand) EFAULT, and RLIMIT_MEMLOCK
+(`EAGAIN`) is checked before a missing `MREMAP_MAYMOVE` (`ENOMEM`). A
+duplicate longer than what is left of the source VMA, and a fixed target that
+overlaps the source VMA past `old_addr`, are refused, where Linux maps the
+further pages of the object. File-demand slices and SysV attachment/nattch state are
 fallibly prepared and published atomically with every memory outcome,
 including fixed target retirement and a later source-tail shrink on failure.
 Huge, swapped, and cross-Region shared moves still fail explicitly.

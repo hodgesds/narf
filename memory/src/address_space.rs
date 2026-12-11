@@ -398,49 +398,6 @@ pub fn with_shared_mapping_transaction<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn release_rmap_alias_reservations(sorted_phys: &[PhysAddr]) {
-    let mut first = 0;
-    while first < sorted_phys.len() {
-        let phys = sorted_phys[first];
-        let mut end = first + 1;
-        while end < sorted_phys.len() && sorted_phys[end] == phys {
-            end += 1;
-        }
-        crate::rmap::release_reserved_owner_slots(phys, end - first);
-        first = end;
-    }
-}
-
-/// Reserve rmap owner slots for a shared-mremap Duplicate alias, one
-/// reservation per distinct frame with a count for its duplicates.
-///
-/// No shard-grouped batch counterpart is warranted here: the sort +
-/// distinct-frame grouping already collapses the per-leaf factor, so this
-/// takes one shard lock per distinct frame rather than one per alias leaf,
-/// and the per-frame reservation carries the duplicate count in a single
-/// call. A batched reserve would only collapse distinct frames that happen
-/// to share one of the 64 shards, and it would need cross-shard failure
-/// rollback (the prefix release below) duplicated in the rmap layer for a
-/// single one-shot setup caller. The per-leaf commit that follows already
-/// uses `add_reserved_multi`.
-fn reserve_rmap_alias_slots(sorted_phys: &mut [PhysAddr]) -> Result<(), ()> {
-    sorted_phys.sort_unstable_by_key(|phys| phys.raw());
-    let mut first = 0;
-    while first < sorted_phys.len() {
-        let phys = sorted_phys[first];
-        let mut end = first + 1;
-        while end < sorted_phys.len() && sorted_phys[end] == phys {
-            end += 1;
-        }
-        if crate::rmap::try_reserve_owner_slots(phys, end - first).is_err() {
-            release_rmap_alias_reservations(&sorted_phys[..first]);
-            return Err(());
-        }
-        first = end;
-    }
-    Ok(())
-}
-
 /// Resolves a fault on an unbacked page of a `RegionPerms::FILE_DEMAND`
 /// mapping to the frame the backing file wants there. Takes the stable
 /// address-space identity plus the faulting (page-aligned) user VA, and
@@ -3112,9 +3069,10 @@ pub struct MremapLimits {
 
 /// Linux operation which creates a second VMA over shared base-page backing.
 ///
-/// Both modes preserve the source backing. `Duplicate` clones resident
-/// translations; `DontUnmap` moves them to the destination so the retained
-/// source VMA faults its shared backing back in. The other distinction is
+/// Both modes preserve the source backing. `Duplicate` copies no
+/// translation, so the new VMA faults the shared backing in (Linux moves no
+/// page table for an old length of 0); `DontUnmap` moves them to the
+/// destination so the retained source VMA faults its shared backing back in. The other distinction is
 /// resource accounting and the source VMA's lock state:
 /// `Duplicate` is the historical `old_len == 0` shared-map duplication and
 /// therefore admits locked growth before a fixed target is retired;
@@ -7606,9 +7564,10 @@ impl AddressSpace {
     /// Create a second base-page VMA over one interval of an existing SHARED
     /// region. Source backing remains installed and every non-zero backing slot
     /// receives exactly one additional external-owner retain for the new VMA.
-    /// `Duplicate` clones each resident source leaf/rmap owner; `DontUnmap`
-    /// moves each resident leaf/rmap owner to the destination and leaves the
-    /// source translation absent until its normal shared-backing refault.
+    /// `Duplicate` installs no leaf: the new VMA's faults map the shared
+    /// backing (Linux `copy_vma` with nothing to move). `DontUnmap` moves each
+    /// resident leaf/rmap owner to the destination and leaves the source
+    /// translation absent until its normal shared-backing refault.
     ///
     /// The interval may begin inside a Region but must remain wholly within
     /// that one Region. File/SysV ownership above the memory crate must be
@@ -7738,15 +7697,13 @@ impl AddressSpace {
             ),
         }
 
-        let tracks_resident_leaves = self.root.as_u64() != 0 && source_perms.prot_only().0 != 0;
+        // A duplicate copies no page table (Linux `copy_vma` with an old
+        // length of 0 moves nothing): its faults map the shared backing.
+        let tracks_resident_leaves = mode == SharedMremapMode::DontUnmap
+            && self.root.as_u64() != 0
+            && source_perms.prot_only().0 != 0;
         let mut leaf_phys = RegionBacking::new();
-        let mut reserved_phys = Vec::new();
         if tracks_resident_leaves {
-            if mode == SharedMremapMode::Duplicate {
-                reserved_phys
-                    .try_reserve_exact(alias.phys.allocated_slots())
-                    .map_err(|_| AddressSpaceError::AllocationFailed)?;
-            }
             for (index, &phys) in alias.phys.indexed() {
                 if phys.raw() == 0 {
                     continue;
@@ -7769,14 +7726,7 @@ impl AddressSpace {
                         .reserve_slot(index)
                         .map_err(|_| AddressSpaceError::AllocationFailed)?;
                     leaf_phys.publish(index, phys, alias.phys.marks(index));
-                    if mode == SharedMremapMode::Duplicate {
-                        reserved_phys.push(phys);
-                    }
                 }
-            }
-            if mode == SharedMremapMode::Duplicate {
-                reserve_rmap_alias_slots(&mut reserved_phys)
-                    .map_err(|_| AddressSpaceError::AllocationFailed)?;
             }
         }
 
@@ -7809,7 +7759,6 @@ impl AddressSpace {
                 // SAFETY: removes only leaves installed into the validated
                 // destination by the failed operation above.
                 unsafe { self.unmap_region_leaves_local(&leaf_view) };
-                release_rmap_alias_reservations(&reserved_phys);
                 drop(regions);
                 drop(huge);
                 self.flush_region_broadcast(destination, len >> 12);
@@ -7824,73 +7773,36 @@ impl AddressSpace {
                 // SAFETY: the injection runs immediately after successful
                 // installation and before any rmap/retain/source mutation.
                 unsafe { self.unmap_region_leaves_local(&leaf_view) };
-                release_rmap_alias_reservations(&reserved_phys);
                 drop(regions);
                 drop(huge);
                 self.flush_region_broadcast(destination, len >> 12);
                 return Err(AddressSpaceError::AllocationFailed);
             }
 
+            // Only a DONTUNMAP alias has leaves: the source's.
             if tracks_resident_leaves {
-                match mode {
-                    SharedMremapMode::Duplicate => {
-                        // Commit the reserved alias owners as one batch —
-                        // one lock hold per touched shard instead of one
-                        // per duplicated leaf. The entries vector is
-                        // best-effort: if it cannot be allocated, fall
-                        // back to the per-leaf commit.
-                        let mut entries = Vec::new();
-                        if entries
-                            .try_reserve_exact(leaf_view.phys.allocated_slots())
-                            .is_ok()
-                        {
-                            for (index, &phys) in leaf_view.phys.indexed() {
-                                if phys.raw() != 0 {
-                                    entries.push((
-                                        phys,
-                                        self.root,
-                                        VirtAddr::new(destination_lo + index as u64 * 4096),
-                                    ));
-                                }
-                            }
-                            crate::rmap::add_reserved_multi(&entries);
-                        } else {
-                            for (index, &phys) in leaf_view.phys.indexed() {
-                                if phys.raw() != 0 {
-                                    crate::rmap::add_reserved(
-                                        phys,
-                                        self.root,
-                                        VirtAddr::new(destination_lo + index as u64 * 4096),
-                                    );
-                                }
-                            }
-                        }
+                // SAFETY: the validated interval names exactly the
+                // source leaves. Their backing remains owned by the
+                // source Region and the newly retained alias.
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                unsafe {
+                    self.detach_region_leaves_local(&source_view)
+                };
+                regions
+                    .get(destination_lo)
+                    .expect("shared alias disappeared under region lock")
+                    .phys
+                    .add_marks_of(&source_view.phys, pages);
+                for (index, &phys) in leaf_view.phys.indexed() {
+                    if phys.raw() == 0 {
+                        continue;
                     }
-                    SharedMremapMode::DontUnmap => {
-                        // SAFETY: the validated interval names exactly the
-                        // source leaves. Their backing remains owned by the
-                        // source Region and the newly retained alias.
-                        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                        unsafe {
-                            self.detach_region_leaves_local(&source_view)
-                        };
-                        regions
-                            .get(destination_lo)
-                            .expect("shared alias disappeared under region lock")
-                            .phys
-                            .add_marks_of(&source_view.phys, pages);
-                        for (index, &phys) in leaf_view.phys.indexed() {
-                            if phys.raw() == 0 {
-                                continue;
-                            }
-                            let old_va = VirtAddr::new(source_lo + index as u64 * 4096);
-                            let new_va = VirtAddr::new(destination_lo + index as u64 * 4096);
-                            assert!(
-                                crate::rmap::move_owner(phys, self.root, old_va, new_va),
-                                "resident shared DONTUNMAP source missing rmap owner"
-                            );
-                        }
-                    }
+                    let old_va = VirtAddr::new(source_lo + index as u64 * 4096);
+                    let new_va = VirtAddr::new(destination_lo + index as u64 * 4096);
+                    assert!(
+                        crate::rmap::move_owner(phys, self.root, old_va, new_va),
+                        "resident shared DONTUNMAP source missing rmap owner"
+                    );
                 }
             }
         }
@@ -8137,7 +8049,11 @@ impl AddressSpace {
         Ok(source.perms)
     }
 
-    fn check_shared_mremap_limits_locked(
+    /// The RLIMIT_MEMLOCK, RLIMIT_AS and RLIMIT_DATA admission of a shared
+    /// alias of `len` bytes at `source` (Linux `check_prep_vma`'s
+    /// `mlock_future_ok` and `may_expand_vm`), without making it. The caller
+    /// holds [`Self::with_vma_transaction`] for the answer to stay true.
+    pub fn check_shared_mremap_limits_locked(
         &self,
         source: VirtAddr,
         len: u64,

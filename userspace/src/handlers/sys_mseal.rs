@@ -64,7 +64,7 @@ pub(crate) fn first_sealed_in(address_space_id: u64, start: u64, end: u64) -> Op
 }
 
 /// Add `[start, end)` to the sealed set, coalescing with anything it touches.
-fn add_sealed(address_space_id: u64, start: u64, end: u64) {
+pub(crate) fn add_sealed(address_space_id: u64, start: u64, end: u64) {
     let mut g = SEALED.lock();
     let m = g.get_or_insert_with(SealedByAs::new);
     let v = m.entry(address_space_id).or_default();
