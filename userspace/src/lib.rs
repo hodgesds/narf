@@ -75,6 +75,7 @@ pub mod keyring;
 mod killable_wait;
 pub mod landlock;
 pub mod loader;
+mod locked_vm;
 pub mod lsm;
 mod mapped_file;
 pub mod migrate;
@@ -279,6 +280,10 @@ pub fn drop_mapped_file_address_space(address_space_id: u64) {
     // An IA-32 image's `start_brk` and exec personality are mm state too.
     #[cfg(target_arch = "x86_64")]
     compat32::mm::drop_mm(address_space_id);
+    // `mm->pinned_vm` dies with the mm. The perf rings that charged it were
+    // mapped here, so their owners, retired above, gave it back already;
+    // this drops the count itself.
+    locked_vm::drop_mm(address_space_id);
 }
 
 /// Clone file/device VMA ownership while memory still holds the parent's fork

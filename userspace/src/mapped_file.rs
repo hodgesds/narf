@@ -569,9 +569,14 @@ struct MappingOwner {
     /// splits, moves and fork copy it without allocating.
     provenance: Option<Arc<MappingProvenance>>,
     /// A read-only private PFN mapping (`FileOps::mmap_private_pfn`): the
-    /// VMA is `VM_PFNMAP | VM_DONTEXPAND` without `VM_MAYSHARE`, and with
-    /// `dont_copy` also `VM_DONTCOPY`. Splits and moves keep it.
+    /// VMA is `VM_PFNMAP | VM_DONTEXPAND` without `VM_MAYSHARE`. Splits and
+    /// moves keep it.
     pfn: Option<narf_filesystem::PrivatePfnMap>,
+    /// `VM_DONTCOPY`: fork leaves the mapping out of the child
+    /// ([`fork_address_space`]). A private PFN mapping's `dont_copy`, or
+    /// `FileOps::mmap_dont_copy` of a shared device mapping (a perf ring).
+    /// Splits and moves keep it.
+    dont_copy: bool,
 }
 
 /// The file identity Linux's `show_map_vma` prints for a VMA with a
@@ -896,6 +901,8 @@ pub(crate) struct MappingOwnerRegistration {
     pub(crate) zero_from: Option<u64>,
     /// See [`MappingOwner::provenance`]. Set by `mmap(2)`.
     pub(crate) provenance: Option<Arc<MappingProvenance>>,
+    /// See [`MappingOwner::dont_copy`].
+    pub(crate) dont_copy: bool,
 }
 
 pub(crate) fn publish_current_mapping(
@@ -908,7 +915,8 @@ pub(crate) fn publish_current_mapping(
 }
 
 /// [`publish_current_mapping`] for a read-only private PFN VMA. The owner row
-/// carries `pfn` through splits and moves; fork honours its `dont_copy`.
+/// carries `pfn` through splits and moves; fork honours the registration's
+/// `dont_copy`, which the caller takes from `pfn`.
 pub(crate) fn publish_current_pfn_mapping(
     address_space_id: u64,
     registration: MappingOwnerRegistration,
@@ -938,6 +946,7 @@ fn publish_mapping_owner(
         replace,
         zero_from,
         provenance,
+        dont_copy,
     } = registration;
     // Enrolled before the VMA is published: a truncate of this file that
     // runs from here on finds this address space and waits for the
@@ -970,6 +979,7 @@ fn publish_mapping_owner(
             zero_from,
             provenance,
             pfn,
+            dont_copy,
         },
     );
     // Publication and owner registration are now atomic with respect to
@@ -4087,6 +4097,7 @@ fn register(
             zero_from: None,
             provenance: None,
             pfn: None,
+            dont_copy: false,
         },
     );
 }
@@ -4202,6 +4213,7 @@ fn prepare_aliases_locked(
             zero_from: mapping.zero_from,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
+            dont_copy: mapping.dont_copy,
             writeback,
         });
     }
@@ -4338,6 +4350,7 @@ fn prepare_relocated_owners_locked(
             zero_from: mapping.zero_from,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
+            dont_copy: mapping.dont_copy,
             writeback,
         });
     }
@@ -4436,6 +4449,7 @@ fn prepare_punch_suffixes_locked(
             zero_from: mapping.zero_from,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
+            dont_copy: mapping.dont_copy,
             writeback,
         });
     }
@@ -4561,6 +4575,7 @@ fn punch_locked(owners: &mut Vec<MappingOwner>, base: u64, len: u64) {
                     zero_from: mapping.zero_from,
                     provenance: mapping.provenance.clone(),
                     pfn: mapping.pfn,
+                    dont_copy: mapping.dont_copy,
                     writeback: mapping.writeback.clone(),
                 };
                 if let Some(wb) = suffix.writeback.as_mut() {
@@ -4610,7 +4625,7 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             // mm/mmap.c::dup_mmap: a VM_DONTCOPY VMA is cleared from the
             // child's tree and never duplicated. Its range is removed from
             // the child's region copy by `finish_fork_address_space`.
-            let dont_copy = mapping.pfn.is_some_and(|pfn| pfn.dont_copy);
+            let dont_copy = mapping.dont_copy;
             if dont_copy {
                 skipped.push((mapping.base, mapping.len));
             }
@@ -4628,6 +4643,7 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             zero_from: mapping.zero_from,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
+            dont_copy: mapping.dont_copy,
             writeback: mapping.writeback.clone(),
         })
         .collect();

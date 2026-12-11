@@ -58,6 +58,8 @@ static PANIC_ON_OOPS: AtomicU32 = AtomicU32::new(0);
 static SCHED_RT_RUNTIME_US: AtomicI32 = AtomicI32::new(950000);
 static SCHED_RT_PERIOD_US: AtomicU32 = AtomicU32::new(1000000);
 static PERF_EVENT_PARANOID: AtomicI32 = AtomicI32::new(2);
+/// `kernel.perf_event_mlock_kb` (`kernel/events/core.c::sysctl_perf_event_mlock`).
+static PERF_EVENT_MLOCK_KB: AtomicI32 = AtomicI32::new(PERF_EVENT_MLOCK_KB_DEFAULT);
 
 // ── boot_id — generated once, then fixed ────────────────────────
 
@@ -619,6 +621,36 @@ pub fn perf_event_paranoid() -> i32 {
     PERF_EVENT_PARANOID.load(Ordering::Acquire)
 }
 
+/// Set `kernel.perf_event_paranoid`: -1 (no restriction) through 3, else
+/// `EINVAL`.
+pub fn set_perf_event_paranoid(n: i32) -> Result<(), FsError> {
+    if !(-1..=3).contains(&n) {
+        return Err(FsError::InvalidData);
+    }
+    PERF_EVENT_PARANOID.store(n, Ordering::Release);
+    Ok(())
+}
+
+/// Boot value of `kernel.perf_event_mlock_kb`: Linux's
+/// `sysctl_perf_event_mlock = 512 + (PAGE_SIZE / 1024)`, "minimum for 512 kiB
+/// + 1 user control page" (`kernel/events/core.c`).
+pub const PERF_EVENT_MLOCK_KB_DEFAULT: i32 = 512 + 4096 / 1024;
+
+/// The live `kernel.perf_event_mlock_kb`: how many KiB of perf ring buffer
+/// each user may have, for each online CPU, before the rest is charged to the
+/// mapping process's pinned memory (`perf_mmap_calc_limits`). An int, as in
+/// Linux: a negative value is accepted and, shifted and widened to an
+/// unsigned long there, means no limit.
+pub fn perf_event_mlock_kb() -> i32 {
+    PERF_EVENT_MLOCK_KB.load(Ordering::Acquire)
+}
+
+/// Set `kernel.perf_event_mlock_kb`. Every int is accepted
+/// (`proc_dointvec`).
+pub fn set_perf_event_mlock_kb(kb: i32) {
+    PERF_EVENT_MLOCK_KB.store(kb, Ordering::Release);
+}
+
 fn read_kptr_restrict() -> String {
     format!("{}\n", kptr_restrict())
 }
@@ -646,10 +678,16 @@ fn read_perf_event_paranoid() -> String {
 fn write_perf_event_paranoid(v: &str) -> Result<(), FsError> {
     let n: i32 = v.parse().map_err(|_| FsError::InvalidData)?;
     // Linux accepts -1 (no restriction) through 3; NARF accepts same range.
-    if !(-1..=3).contains(&n) {
-        return Err(FsError::InvalidData);
-    }
-    PERF_EVENT_PARANOID.store(n, Ordering::Relaxed);
+    set_perf_event_paranoid(n)
+}
+
+fn read_perf_event_mlock_kb() -> String {
+    format!("{}\n", perf_event_mlock_kb())
+}
+/// `proc_dointvec` over the int: anything that parses as one is stored.
+fn write_perf_event_mlock_kb(v: &str) -> Result<(), FsError> {
+    let kb = parse_dointvec_minmax(v, i64::from(i32::MIN), i64::from(i32::MAX))?;
+    set_perf_event_mlock_kb(kb as i32);
     Ok(())
 }
 
@@ -1032,6 +1070,13 @@ pub fn register_all() {
         write: Some(write_perf_event_paranoid),
         perms: 0o644,
     });
+    // `kernel/events/core.c::events_core_sysctl_table`: 0644 `proc_dointvec`.
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_event_mlock_kb",
+        read: read_perf_event_mlock_kb,
+        write: Some(write_perf_event_mlock_kb),
+        perms: 0o644,
+    });
     register_sysctl(SysctlEntry {
         path: "kernel/modprobe",
         read: read_modprobe,
@@ -1408,6 +1453,48 @@ fn smoke_kernel_perf_event_paranoid_validation() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_perf_event_paranoid_validation
+);
+
+/// perf_event_mlock_kb boots at Linux's 512 + PAGE_SIZE / 1024, is a 0644
+/// `proc_dointvec` (any int, negative included, round-trips; text that is not
+/// an int is EINVAL and changes nothing).
+fn smoke_kernel_perf_event_mlock_kb() -> TestResult {
+    register_all();
+    let before = perf_event_mlock_kb();
+    set_perf_event_mlock_kb(PERF_EVENT_MLOCK_KB_DEFAULT);
+    let verdict = (|| {
+        let f = lookup_sys("kernel/perf_event_mlock_kb").ok_or("perf_event_mlock_kb not found")?;
+        if f.perms() != 0o644 || !f.writable() {
+            return Err("perf_event_mlock_kb is not a writable 0644 file");
+        }
+        if read_sys("kernel/perf_event_mlock_kb").as_deref() != Some("516\n") {
+            return Err("perf_event_mlock_kb does not read 516");
+        }
+        if f.write(b"2048\n").is_err() || perf_event_mlock_kb() != 2048 {
+            return Err("perf_event_mlock_kb did not take 2048");
+        }
+        if f.write(b"-1\n").is_err()
+            || read_sys("kernel/perf_event_mlock_kb").as_deref() != Some("-1\n")
+        {
+            return Err("perf_event_mlock_kb did not take -1");
+        }
+        if !matches!(f.write(b"lots\n"), Err(FsError::InvalidData)) || perf_event_mlock_kb() != -1 {
+            return Err("perf_event_mlock_kb took text that is not an int");
+        }
+        if !matches!(f.write(b"2147483648\n"), Err(FsError::InvalidData)) {
+            return Err("perf_event_mlock_kb took a value past INT_MAX");
+        }
+        Ok(())
+    })();
+    set_perf_event_mlock_kb(before);
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_perf_event_mlock_kb
 );
 
 /// domainname reads back the boot default, "(none)\n".

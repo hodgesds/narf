@@ -2356,11 +2356,34 @@ while no hardware event outside that group owns a counter on the CPU.
 Perf event descriptors have read/write access (`O_RDWR`), allowing the
 shared writable mapping that consumers use to advance `data_tail`.
 A shared mapping of a perf fd exposes one Linux-shaped
-`perf_event_mmap_page` metadata page followed by a power-of-two data area.
+`perf_event_mmap_page` metadata page followed by a data area of zero or a
+power-of-two number of pages, up to Linux's own `rb_alloc` limit of 2^18
+(`ENOMEM` past it). Offset 0 only (`EINVAL`: no AUX area); `MAP_PRIVATE` is
+`EINVAL`.
 The metadata seqlock publishes the count and enabled/running times; `index`
-remains zero because direct userspace PMU reads are unavailable. The file
-owns all mapped frames, whose lifetime is retained by §3.2 even after fd
-close.
+remains zero because direct userspace PMU reads are unavailable.
+
+The first `mmap` of an event allocates its ring and charges it to the caller
+(`perf_mmap.rs`, Linux `perf_mmap_rb`/`perf_mmap_calc_limits`/
+`perf_mmap_account`): the user's `locked_vm` (Linux `user_struct`, one per
+kernel uid in every namespace, `locked_vm.rs`) takes pages up to
+`kernel.perf_event_mlock_kb` KiB for each online CPU, and the mapping address
+space's `pinned_vm` the rest, shown as `/proc/<pid>/status` `VmPin:`. While
+`kernel.perf_event_paranoid > -1`, a caller without `CAP_IPC_LOCK` whose
+`pinned_vm` would pass `RLIMIT_MEMLOCK` gets `EPERM` and nothing is charged.
+Admission and charge are one step under one lock. A later `mmap` of the event
+maps the same ring: the same size or `EINVAL`, and no charge (Linux since
+v6.14 charges every repeat again but gives back once; NARF keeps the pre-v6.14
+behaviour). Every mapping of the ring holds one shared owner as its §3.2
+lifetime (`event->mmap_count`); after the last mapping goes, that owner's
+drop is `perf_mmap_close`: the ring comes off the event (a new size may then
+be mapped), events redirected into it by `PERF_EVENT_IOC_SET_OUTPUT` stop
+writing, and the charge goes back to the user and the address space recorded
+when it was made (Linux takes the pinned part from the closing VMA's mm). The
+mapping is `VM_DONTCOPY` (`FileOps::mmap_dont_copy`), so a fork child neither
+maps nor holds the ring, and an address space's `pinned_vm` dies with it.
+Not modelled: `may_split` refusal and `VM_DONTDUMP`, read-only (overwrite)
+rings, AUX areas, and the `inherit` with `cpu == -1` mmap refusal.
 
 On x86_64, sampled hardware events arm the owned GP counter for
 interrupt-on-overflow and route LVT-PC through the normal IRQ dispatcher. The
@@ -2400,7 +2423,10 @@ increment the event's loss counter; reads selecting `PERF_FORMAT_LOST` return
 that real counter for each standalone or grouped event rather than a constant.
 `PERF_EVENT_IOC_SET_OUTPUT` redirects records to another compatible perf
 event's mapped ring while retaining loss accounting on the source event; the
-target must describe the same task and CPU context, and `-1` detaches it.
+target must describe the same task and CPU context and have a ring, the
+redirect lasts while that ring stays attached, and `-1` detaches it.
+`PERF_EVENT_IOC_PAUSE_OUTPUT` on an event with no ring, or one with no data
+pages, is `EINVAL`.
 `PERF_EVENT_IOC_REFRESH` is accepted only for non-inherited sampling events.
 Its argument adds real-overflow credits and enables the event; each hardware
 overflow or admitted timer sample consumes one credit, and consuming the last
@@ -2661,15 +2687,22 @@ owner row records the flags and keeps them across splits and moves:
 - `mremap` returns EINVAL for `MREMAP_DONTUNMAP` and for an `old_len` of 0 (a
   private duplicate). Growth returns EFAULT (`VM_DONTEXPAND`). Shrinking and
   same-size moves proceed, as in `check_prep_vma`.
-- With `dont_copy` (`VM_DONTCOPY`), memory's fork hook withholds the owner row
-  from the child and records the range. Every `clone_for_fork` caller that
-  publishes a child (`sys_fork`, non-`CLONE_VM` clone) calls
-  `mapped_file::finish_fork_address_space` before the child can run. It
-  punches those ranges from the child's region copy, as `dup_mmap` clears the
-  VMA; the punch frees no borrowed frame. A failure refuses the fork with
-  ENOMEM, and a child dropped first discards its record.
+- With `dont_copy` the mapping is `VM_DONTCOPY` (see below).
 - mprotect stays bounded by `mmap_max_prot` (EACCES). Shared futex keying
   treats the range as private.
+
+`VM_DONTCOPY` is an owner-row flag (`MappingOwner::dont_copy`), recorded at
+`mmap` and kept across splits and moves: a private PFN mapping takes it from
+`PrivatePfnMap::dont_copy`, a shared device mapping from
+`FileOps::mmap_dont_copy(offset)` (perf rings, as Linux `perf_mmap` sets it),
+and every other mapping leaves it clear. Memory's fork hook withholds a
+`dont_copy` owner row, and with it the mapping's lifetime owner, from the child
+and records the range. Every `clone_for_fork` caller that publishes a child
+(`sys_fork`, non-`CLONE_VM` clone) calls
+`mapped_file::finish_fork_address_space` before the child can run. It punches
+those ranges from the child's region copy, as `dup_mmap` clears the VMA; the
+punch frees no borrowed frame. A failure refuses the fork with ENOMEM, and a
+child dropped first discards its record.
 
 Generic filesystem mappings that cannot expose page-cache frames retain one
 canonical fallback page per filesystem device, anchored file identity and offset, plus an

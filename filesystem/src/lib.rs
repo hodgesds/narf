@@ -2265,6 +2265,18 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// `VM_DONTCOPY` for a `MAP_SHARED` mapping of [`Self::mmap_backing`]: a
+    /// fork child does not inherit it (`mm/mmap.c::dup_mmap`), as when a
+    /// driver's `f_op->mmap` sets the flag on its VMA. Linux `perf_mmap` does,
+    /// because a perf ring's pinned-memory charge belongs to one mm. The
+    /// syscall layer asks once, at `mmap`, and the mapping keeps the answer
+    /// across splits and moves. A private PFN mapping takes it from
+    /// [`PrivatePfnMap::dont_copy`] instead. The default `false` lets a fork
+    /// child share the mapping.
+    fn mmap_dont_copy(&self, _offset: u64) -> bool {
+        false
+    }
+
     /// Called after shared device PTEs and their lifetime owner are published,
     /// while the address-space shared-mapping transaction remains held.
     fn mmap_published(&self, _lifetime: Option<&Arc<dyn MmapLifetime>>) {}

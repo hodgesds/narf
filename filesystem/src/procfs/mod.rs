@@ -239,6 +239,11 @@ pub struct ProcTaskInfo {
     /// stressor parses it after every mlock (`stress_mlock_pages`), and
     /// real allocators read it to verify a lock took effect.
     pub locked_bytes: u64,
+    /// Linux `mm->pinned_vm` — the status `VmPin:` line: memory pinned for
+    /// the mm past what its user may lock. Perf ring buffers beyond
+    /// `kernel.perf_event_mlock_kb` are charged here
+    /// (`kernel/events/core.c::perf_mmap_account`).
+    pub pinned_bytes: u64,
     pub data_bytes: u64,
     pub stack_bytes: u64,
     /// Parent visible pid (0 = unknown/orphan).
@@ -4245,11 +4250,9 @@ fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<Str
     )?;
     // `task_mem`, for a task that has an mm: zombies have none.
     //
-    // `VmPin` is 0: NARF has no io_uring, whose registered buffers are what
-    // Linux charges to `mm->pinned_vm`.
-    //
-    // LINUX-GAP: perf ring buffers past `perf_event_mlock_kb` count there too,
-    // and NARF has no such limit.
+    // `VmPin` is `mm->pinned_vm`: the perf ring buffers mapped past the user's
+    // `perf_event_mlock_kb` allowance. Linux charges io_uring's registered
+    // buffers there too; NARF has no io_uring.
     if info.mm_identity != 0 {
         let anon = info
             .resident_pages
@@ -4261,7 +4264,7 @@ fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<Str
             ("VmPeak", info.peak_vm_bytes.max(info.vm_size_bytes) / 1024),
             ("VmSize", info.vm_size_bytes / 1024),
             ("VmLck", info.locked_bytes / 1024),
-            ("VmPin", 0),
+            ("VmPin", info.pinned_bytes / 1024),
             (
                 "VmHWM",
                 info.peak_resident_pages.max(info.resident_pages) * 4,
@@ -6070,7 +6073,8 @@ fn smoke_pid_status_has_uid_gid_ppid_lines() -> TestResult {
 kernel_test_in!("filesystem/procfs", smoke_pid_status_has_uid_gid_ppid_lines);
 
 /// Status memory fields use VMA extents/residency, never absolute virtual
-/// addresses such as brk_top or stack_top.
+/// addresses such as brk_top or stack_top. `VmPin` is the mm's pinned memory
+/// (`mm->pinned_vm`), not a constant.
 fn smoke_pid_status_memory_fields_use_vma_sizes() -> TestResult {
     let mut info = sample_info();
     info.brk_top = 0x7fff_ffff_0000;
@@ -6096,6 +6100,7 @@ fn smoke_pid_status_memory_fields_use_vma_sizes() -> TestResult {
     info.vm_size_bytes = 32 * 1024;
     info.resident_pages = 3;
     info.locked_bytes = 8 * 1024;
+    info.pinned_bytes = 12 * 1024;
     info.data_bytes = 16 * 1024;
     info.stack_bytes = 16 * 1024;
     info.shared_resident_pages = 2;
@@ -6112,6 +6117,7 @@ fn smoke_pid_status_memory_fields_use_vma_sizes() -> TestResult {
         "VmPeak:\t      40 kB",
         "VmSize:\t      32 kB",
         "VmLck:\t       8 kB",
+        "VmPin:\t      12 kB",
         "VmHWM:\t      16 kB",
         "VmRSS:\t      12 kB",
         "RssAnon:\t       4 kB",

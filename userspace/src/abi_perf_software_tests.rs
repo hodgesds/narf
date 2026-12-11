@@ -43,9 +43,10 @@ fn smoke_perf_software_clock_lapic_trap_context() -> TestResult {
         })
         .flatten()
         .ok_or("local timer perf fd missing")?;
-        let frames = ops
-            .mmap_frames(0, 2 * 4096)
+        let ring = ops
+            .mmap_backing(0, 2 * 4096)
             .map_err(|_| "local timer mmap failed")?;
+        let frames = ring.frames.clone();
         if call(
             Syscall::Ioctl.raw(),
             a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
@@ -174,9 +175,10 @@ fn smoke_perf_software_clock_irq_records_and_lifecycle() -> TestResult {
             })
             .flatten()
             .ok_or("software clock fd missing")?;
-            let frames = ops
-                .mmap_frames(0, 2 * 4096)
+            let ring = ops
+                .mmap_backing(0, 2 * 4096)
                 .map_err(|_| "software clock mmap failed")?;
+            let frames = ring.frames.clone();
             if call(
                 Syscall::Ioctl.raw(),
                 a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
@@ -288,9 +290,10 @@ fn smoke_perf_software_clock_irq_queue_reports_loss() -> TestResult {
         })
         .flatten()
         .ok_or("software clock loss fd missing")?;
-        let frames = ops
-            .mmap_frames(0, 2 * 4096)
+        let ring = ops
+            .mmap_backing(0, 2 * 4096)
             .map_err(|_| "software loss mmap failed")?;
+        let frames = ring.frames.clone();
         let _ = call(
             Syscall::Ioctl.raw(),
             a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
@@ -361,9 +364,10 @@ fn smoke_perf_records_use_linux_thread_ids() -> TestResult {
         })
         .flatten()
         .ok_or("perf identity fd missing")?;
-        let frames = ops
-            .mmap_frames(0, 2 * 4096)
+        let ring = ops
+            .mmap_backing(0, 2 * 4096)
             .map_err(|_| "perf identity mmap failed")?;
+        let frames = ring.frames.clone();
         crate::perf_event::on_fork(FAKE_TASK, CHILD_PID, FAKE_TASK, CHILD_TASK);
         crate::perf_event::on_comm(CHILD_TASK, "perf-thread");
         crate::perf_event::on_mmap(CHILD_TASK, -1, 0x4000, 4096, 0, 5, 2);
@@ -513,7 +517,8 @@ fn smoke_perf_deferred_drain_liveness() -> TestResult {
         })
         .flatten()
         .ok_or("deferred clock fd missing")?;
-        let frames = ops.mmap_frames(0, 8192).map_err(|_| "clock mmap failed")?;
+        let ring = ops.mmap_backing(0, 8192).map_err(|_| "clock mmap failed")?;
+        let frames = ring.frames.clone();
         let probe = Arc::new(WakeProbe {
             irq: irq.clone(),
             fd,
@@ -625,7 +630,8 @@ fn smoke_perf_x86_dwarf_register_record() -> TestResult {
         let ops = crate::fd::with_table(FAKE_TASK, |table| table.get(fd).map(|e| e.ops.clone()))
             .flatten()
             .ok_or("DWARF event fd missing")?;
-        let frames = ops.mmap_frames(0, 8192).map_err(|_| "DWARF mmap failed")?;
+        let ring = ops.mmap_backing(0, 8192).map_err(|_| "DWARF mmap failed")?;
+        let frames = ring.frames.clone();
         if call(
             Syscall::Ioctl.raw(),
             a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
@@ -720,9 +726,10 @@ fn smoke_perf_x86_dwarf_register_record() -> TestResult {
         let ops = crate::fd::with_table(FAKE_TASK, |table| table.get(fd).map(|e| e.ops.clone()))
             .flatten()
             .ok_or("callchain event fd missing")?;
-        let frames = ops
-            .mmap_frames(0, 8192)
+        let ring = ops
+            .mmap_backing(0, 8192)
             .map_err(|_| "callchain mmap failed")?;
+        let frames = ring.frames.clone();
         let mut event_id = 0u64;
         if call(
             Syscall::Ioctl.raw(),

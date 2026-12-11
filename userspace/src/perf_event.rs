@@ -17,6 +17,8 @@ use core::sync::atomic::{
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::sync::IrqSafeSpinLock;
+#[path = "perf_mmap.rs"]
+mod perf_mmap;
 #[path = "perf_event_sched.rs"]
 pub(crate) mod sched;
 #[path = "perf_software_clock.rs"]
@@ -1401,7 +1403,7 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         topdown_group: AtomicBool::new(false),
         topdown_saved: IrqSafeSpinLock::new((0, 0)),
         mmap_seq: AtomicU32::new(0),
-        mmap: IrqSafeSpinLock::new(None),
+        mmap: perf_mmap::new_slot(),
         output_target: IrqSafeSpinLock::new(None),
         bpf_prog: IrqSafeSpinLock::new(None),
         group_members: IrqSafeSpinLock::new(Vec::new()),
@@ -1960,7 +1962,6 @@ const PERF_EVENT_IOC_SET_BPF: u32 = 0x4004_2408;
 const PERF_EVENT_IOC_PAUSE_OUTPUT: u32 = 0x4004_2409;
 const PERF_IOC_FLAG_GROUP: usize = 1;
 const PERF_MMAP_PAGE_BYTES: usize = 4096;
-const PERF_MMAP_MAX_DATA_PAGES: usize = 256;
 const PERF_MMAP_LOCK_OFFSET: usize = 8;
 const PERF_MMAP_OFFSET_OFFSET: usize = 16;
 const PERF_MMAP_TIME_ENABLED_OFFSET: usize = 24;
@@ -2069,8 +2070,10 @@ struct PerfEventFile {
     #[cfg(target_arch = "x86_64")]
     topdown_saved: IrqSafeSpinLock<(u64, u64)>,
     mmap_seq: AtomicU32,
-    mmap: IrqSafeSpinLock<Option<PerfMmap>>,
-    output_target: IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
+    /// The attached ring (`event->rb`), shared with its mappings
+    /// ([`perf_mmap::Mapped`]) so the last of them can take it off.
+    mmap: perf_mmap::MmapSlot,
+    output_target: IrqSafeSpinLock<Option<OutputTarget>>,
     /// A BPF program attached with `PERF_EVENT_IOC_SET_BPF`.
     ///
     /// Consulted in the tracepoint *drain*, not in the sample producer. The
@@ -2091,9 +2094,22 @@ struct PerfEventFile {
     pmu_event: Option<AarchPmuEvent>,
 }
 
-struct PerfMmap {
+/// A ring buffer: Linux `struct perf_buffer`, the metadata page and then the
+/// data area. Its frames go when the last reference does: the event's, while
+/// it is attached, or a mapping's.
+struct PerfRing {
     frames: Vec<narf_memory::PhysFrame>,
     len: usize,
+}
+
+/// Where `PERF_EVENT_IOC_SET_OUTPUT` sends an event's records: the event that
+/// was given, and the ring it had then. Linux attaches that ring to this
+/// event (`ring_buffer_attach`), and `perf_mmap_close` detaches every event
+/// sent to a ring when its last mapping goes; so records go nowhere once the
+/// target's ring is not that one.
+struct OutputTarget {
+    file: Arc<dyn FileOps>,
+    ring: Weak<PerfRing>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2104,18 +2120,21 @@ enum RecordPush {
     Unmapped,
 }
 
-impl PerfMmap {
+impl PerfRing {
+    /// Linux `rb_alloc`: zeroed frames for the metadata page and a data area
+    /// of `len` bytes less a page, whose shape `PerfEventFile::mmap_rb` has
+    /// checked. `ENOMEM` past Linux's largest ring
+    /// ([`perf_mmap::PERF_MMAP_MAX_DATA_PAGES`]) or when the memory is not
+    /// there.
     fn allocate(len: usize) -> Result<Self, FsError> {
         let pages = len / PERF_MMAP_PAGE_BYTES;
-        let data_pages = pages.saturating_sub(1);
-        if len < PERF_MMAP_PAGE_BYTES * 2
-            || len % PERF_MMAP_PAGE_BYTES != 0
-            || !data_pages.is_power_of_two()
-            || data_pages > PERF_MMAP_MAX_DATA_PAGES
-        {
-            return Err(FsError::InvalidData);
+        if pages == 0 || pages - 1 > perf_mmap::PERF_MMAP_MAX_DATA_PAGES {
+            return Err(FsError::OutOfMemory);
         }
-        let mut frames = Vec::with_capacity(pages);
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(pages)
+            .map_err(|_| FsError::OutOfMemory)?;
         while frames.len() < pages {
             let frame = match narf_memory::alloc_frame() {
                 Ok(frame) => frame,
@@ -2123,7 +2142,7 @@ impl PerfMmap {
                     for frame in frames.drain(..) {
                         narf_memory::free_frame(frame);
                     }
-                    return Err(FsError::NoSpace);
+                    return Err(FsError::OutOfMemory);
                 }
             };
             // SAFETY: `frame` is freshly allocated, owned here, and identity
@@ -2169,13 +2188,6 @@ impl PerfMmap {
         }
     }
 
-    fn raw_frames(&self) -> Vec<u64> {
-        self.frames
-            .iter()
-            .map(|frame| frame.start_address().raw())
-            .collect()
-    }
-
     fn read_u64_acquire(&self, offset: usize) -> u64 {
         // SAFETY: Linux perf metadata indices are naturally aligned u64
         // locations shared atomically between kernel and userspace.
@@ -2197,6 +2209,11 @@ impl PerfMmap {
 
     fn write_ring(&self, head: u64, bytes: &[u8]) {
         let data_len = self.len - PERF_MMAP_PAGE_BYTES;
+        // A ring may have no data area at all (Linux maps the metadata page
+        // alone for counting); `push_record_here` finds no room in it.
+        if data_len == 0 {
+            return;
+        }
         for (i, byte) in bytes.iter().copied().enumerate() {
             let ring_offset = (head as usize + i) & (data_len - 1);
             let page = 1 + ring_offset / PERF_MMAP_PAGE_BYTES;
@@ -2216,7 +2233,7 @@ impl PerfMmap {
     }
 }
 
-impl Drop for PerfMmap {
+impl Drop for PerfRing {
     fn drop(&mut self) {
         for frame in self.frames.drain(..) {
             narf_memory::free_frame(frame);
@@ -3280,7 +3297,9 @@ impl PerfEventFile {
         self.readiness.set(add, clear);
     }
 
-    fn push_record_here(&self, record: &[u8]) -> RecordPush {
+    /// Commit `record` to this event's ring; with `ring`, only if that is
+    /// still the ring attached here (a `PERF_EVENT_IOC_SET_OUTPUT` source).
+    fn push_record_here(&self, record: &[u8], ring: Option<&Weak<PerfRing>>) -> RecordPush {
         if self.output_paused.load(Ordering::Acquire) {
             return RecordPush::Suppressed;
         }
@@ -3288,6 +3307,9 @@ impl PerfEventFile {
         let Some(mapping) = mapping.as_ref() else {
             return RecordPush::Unmapped;
         };
+        if ring.is_some_and(|ring| !core::ptr::eq(Arc::as_ptr(&mapping.ring), ring.as_ptr())) {
+            return RecordPush::Unmapped;
+        }
         let data_size = (mapping.len - PERF_MMAP_PAGE_BYTES) as u64;
         let head = mapping.read_u64_acquire(PERF_MMAP_DATA_HEAD_OFFSET);
         let tail = mapping.read_u64_acquire(PERF_MMAP_DATA_TAIL_OFFSET);
@@ -3321,14 +3343,15 @@ impl PerfEventFile {
     }
 
     fn push_record(&self, record: &[u8]) -> bool {
-        let target = self.output_target.lock().clone();
-        let result = if let Some(target) = target {
+        let target = (self.output_target.lock().as_ref())
+            .map(|target| (Arc::clone(&target.file), target.ring.clone()));
+        let result = if let Some((target, ring)) = target {
             match target
                 .as_any()
                 .and_then(|any| any.downcast_ref::<PerfEventFile>())
             {
                 Some(event) => {
-                    let pushed = event.push_record_here(record);
+                    let pushed = event.push_record_here(record, Some(&ring));
                     if pushed == RecordPush::Committed {
                         // Ring head advanced on the REDIRECTED target (its mmap,
                         // not ours); republish that event's POLL_IN cell so a
@@ -3342,7 +3365,7 @@ impl PerfEventFile {
                 None => RecordPush::Unmapped,
             }
         } else {
-            let pushed = self.push_record_here(record);
+            let pushed = self.push_record_here(record, None);
             if pushed == RecordPush::Committed {
                 // Ring head advanced; republish POLL_IN so a poll/epoll parked on
                 // this fd's durable cell wakes on the transition (belt-and-
@@ -5662,15 +5685,21 @@ impl FileOps for PerfEventFile {
                     .as_any()
                     .and_then(|any| any.downcast_ref::<PerfEventFile>())
                     .ok_or(FsError::InvalidData)?;
+                // `perf_event_set_output` redirects into the ring the target
+                // has now, and fails if it has none.
+                let ring = (target_event.mmap.lock().as_ref())
+                    .map(|attached| Arc::downgrade(&attached.ring));
+                let Some(ring) = ring else {
+                    return Err(FsError::InvalidData);
+                };
                 if target_event.id == self.id
                     || target_event.target_task() != self.target_task()
                     || target_event.target_cpu != self.target_cpu
-                    || target_event.mmap.lock().is_none()
                     || target_event.output_target.lock().is_some()
                 {
                     return Err(FsError::InvalidData);
                 }
-                *self.output_target.lock() = Some(target);
+                *self.output_target.lock() = Some(OutputTarget { file: target, ring });
                 Ok(0)
             }
             PERF_EVENT_IOC_ID => {
@@ -5681,7 +5710,11 @@ impl FileOps for PerfEventFile {
                 Ok(0)
             }
             PERF_EVENT_IOC_PAUSE_OUTPUT => {
-                if self.mmap.lock().is_none() {
+                // `if (!rb || !rb->nr_pages) return -EINVAL;`: a ring with
+                // no data area has nothing to pause.
+                if (self.mmap.lock().as_ref())
+                    .is_none_or(|attached| attached.len == PERF_MMAP_PAGE_BYTES)
+                {
                     return Err(FsError::InvalidData);
                 }
                 self.output_paused.store(arg != 0, Ordering::Release);
@@ -5739,27 +5772,35 @@ impl FileOps for PerfEventFile {
         }
     }
 
-    fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
-        if offset != 0 {
+    /// `perf_mmap`: `if (!(vma->vm_flags & VM_SHARED)) return -EINVAL;`.
+    fn validate_mmap(
+        &self,
+        _offset: u64,
+        _len: usize,
+        prot: u32,
+        flags: u32,
+    ) -> Result<u32, FsError> {
+        const MAP_SHARED: u32 = 0x01;
+        if flags & MAP_SHARED == 0 {
             return Err(FsError::InvalidData);
         }
+        Ok(prot)
+    }
 
-        let frames = {
-            let mut slot = self.mmap.lock();
-            if let Some(mapping) = slot.as_ref() {
-                if mapping.len != len {
-                    return Err(FsError::InvalidData);
-                }
-                mapping.raw_frames()
-            } else {
-                let mapping = PerfMmap::allocate(len)?;
-                let frames = mapping.raw_frames();
-                *slot = Some(mapping);
-                frames
-            }
-        };
-        self.publish_mmap_state();
-        Ok(frames)
+    /// The ring and its mappings' owner, charged to the caller
+    /// ([`perf_mmap`]).
+    fn mmap_backing(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Result<narf_filesystem::MmapBacking, FsError> {
+        self.mmap_rb(offset, len)
+    }
+
+    /// `perf_mmap` sets `VM_DONTCOPY`: "Since pinned accounting is per vm we
+    /// cannot allow fork() to copy our vma."
+    fn mmap_dont_copy(&self, _offset: u64) -> bool {
+        true
     }
 
     fn poll_readiness(&self) -> u32 {
@@ -6397,7 +6438,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             topdown_saved: IrqSafeSpinLock::new((0, 0)),
             bpf_prog: IrqSafeSpinLock::new(None),
             mmap_seq: AtomicU32::new(0),
-            mmap: IrqSafeSpinLock::new(None),
+            mmap: perf_mmap::new_slot(),
             output_target: IrqSafeSpinLock::new(None),
             group_members: IrqSafeSpinLock::new(Vec::new()),
             _group_leader: group_leader.clone(),

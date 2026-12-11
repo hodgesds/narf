@@ -825,6 +825,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     replace: destructive_fixed,
                                     zero_from: None,
                                     provenance: provenance.clone(),
+                                    // `vm_flags_set(vma, VM_DONTCOPY)` of the PFN provider.
+                                    dont_copy: pfn.dont_copy,
                                 },
                                 pfn,
                                 || {
@@ -939,6 +941,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         return;
                     }
                 };
+                // The driver `f_op->mmap` setting `VM_DONTCOPY` (perf), asked
+                // here, outside the VMA transaction, like `futex_identity`.
+                let dont_copy = ops.mmap_dont_copy(offset);
                 let region = Region {
                     base: VirtAddr::new(base),
                     len,
@@ -972,6 +977,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     replace: destructive_fixed,
                                     zero_from: None,
                                     provenance: provenance.clone(),
+                                    dont_copy,
                                 },
                                 || {
                                     // SAFETY: VMA -> shared transactions are held;
@@ -1096,6 +1102,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     replace: destructive_fixed,
                                     zero_from: None,
                                     provenance: provenance.clone(),
+                                    dont_copy: false,
                                 },
                                 || {
                                     // SAFETY: VMA -> shared transactions are held
@@ -1437,6 +1444,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         replace: destructive_fixed,
                         zero_from: None,
                         provenance: provenance.clone(),
+                        dont_copy: false,
                     },
                     || {
                         // SAFETY: VMA -> shared transactions are held and the
@@ -1506,6 +1514,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         replace: destructive_fixed,
                         zero_from: None,
                         provenance: provenance.clone(),
+                        dont_copy: false,
                     },
                     || {
                         // SAFETY: the VMA transaction and owner bucket remain

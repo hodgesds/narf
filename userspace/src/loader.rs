@@ -554,6 +554,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                                 // carry theirs, with its mount, as any
                                 // `vm_file` mapping does.
                                 provenance: provenance.cloned(),
+                                dont_copy: false,
                             },
                             || {
                                 // SAFETY: the VMA transaction and the owner

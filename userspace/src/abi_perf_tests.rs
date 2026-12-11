@@ -15,6 +15,9 @@ mod software_clock_tests;
 #[cfg(feature = "kernel-test")]
 mod sched_tests;
 
+#[path = "abi_perf_mmap_tests.rs"]
+mod mmap_accounting_tests;
+
 use crate::abi_test_support::*;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_BPF_EVENT, PERF_ATTR_FLAG_EXCLUDE_KERNEL,
@@ -804,14 +807,15 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             crate::fd::with_table(FAKE_TASK, |t| t.get(mmap_fd).map(|entry| entry.ops.clone()))
                 .flatten()
                 .ok_or("perf mmap fd was absent from the fd table")?;
-        let frames = mmap_ops
-            .mmap_frames(0, 3 * 4096)
+        let ring = mmap_ops
+            .mmap_backing(0, 3 * 4096)
             .map_err(|_| "valid perf mmap layout was rejected")?;
+        let frames = ring.frames.clone();
         if frames.len() != 3 {
             return Err("perf mmap returned the wrong number of frames");
         }
-        // SAFETY: the perf file owns these live, identity-mapped physical
-        // frames until mmap_ops is dropped. Linux's u64 metadata fields are
+        // SAFETY: `ring`, the mapping's owner, keeps these identity-mapped
+        // physical frames live until it is dropped. Linux's u64 metadata fields are
         // naturally aligned within the first page.
         let read_meta = |offset: usize| unsafe {
             core::ptr::read_volatile(
@@ -825,12 +829,13 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             return Err("new perf mmap ring did not start empty");
         }
         let repeated = mmap_ops
-            .mmap_frames(0, 3 * 4096)
+            .mmap_backing(0, 3 * 4096)
             .map_err(|_| "repeated perf mmap was rejected")?;
-        if repeated != frames {
+        if repeated.frames != frames {
             return Err("repeated perf mmap returned different backing frames");
         }
-        if mmap_ops.mmap_frames(0, 4 * 4096).is_ok() || mmap_ops.mmap_frames(4096, 3 * 4096).is_ok()
+        if mmap_ops.mmap_backing(0, 4 * 4096).is_ok()
+            || mmap_ops.mmap_backing(4096, 3 * 4096).is_ok()
         {
             return Err("perf mmap accepted an invalid layout or offset");
         }
@@ -875,9 +880,10 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         })
         .flatten()
         .ok_or("perf sample fd was absent from the fd table")?;
-        let sample_frames = sample_ops
-            .mmap_frames(0, 3 * 4096)
+        let sample_ring = sample_ops
+            .mmap_backing(0, 3 * 4096)
             .map_err(|_| "perf sample mmap failed")?;
+        let sample_frames = sample_ring.frames.clone();
         if call(
             Syscall::Ioctl.raw(),
             a2(sample_fd as u64, PERF_EVENT_IOC_ENABLE, 0),
@@ -1115,9 +1121,10 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         })
         .flatten()
         .ok_or("perf metadata fd was absent from the fd table")?;
-        let metadata_frames = metadata_ops
-            .mmap_frames(0, 3 * 4096)
+        let metadata_ring = metadata_ops
+            .mmap_backing(0, 3 * 4096)
             .map_err(|_| "perf metadata mmap failed")?;
+        let metadata_frames = metadata_ring.frames.clone();
         let task = crate::handlers::current_task_id();
         let pid = crate::handlers::task_to_pid_raw(task).unwrap_or(task);
         crate::perf_event::on_mmap(task, -1, 0x4000_0000, 0x2000, 0, 5, 0x22);
@@ -1125,7 +1132,8 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         crate::perf_event::on_comm(task, "worker");
         crate::perf_event::on_fork(pid, 77, task, 88);
         crate::perf_event::on_process_exit(pid, task);
-        // SAFETY: metadata_ops owns these identity-mapped frames.
+        // SAFETY: metadata_ring, the mapping owner, keeps these
+        // identity-mapped frames live.
         let metadata_head = unsafe {
             core::ptr::read_volatile(
                 narf_memory::PhysAddr::new(metadata_frames[0] + 1024).kernel_ptr::<u64>(),
@@ -1336,9 +1344,10 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         })
         .flatten()
         .ok_or("tracepoint fd missing")?;
-        let trace_frames = trace_ops
-            .mmap_frames(0, 3 * 4096)
+        let trace_ring = trace_ops
+            .mmap_backing(0, 3 * 4096)
             .map_err(|_| "tracepoint mmap failed")?;
+        let trace_frames = trace_ring.frames.clone();
         if call(
             Syscall::Ioctl.raw(),
             a2(trace_fd as u64, PERF_EVENT_IOC_ENABLE, 0),
@@ -2066,9 +2075,10 @@ fn smoke_abi_perf_pmuv3_overflow_record() -> TestResult {
         })
         .flatten()
         .ok_or("PMUv3 fd missing")?;
-        let frames = ops
-            .mmap_frames(0, 3 * 4096)
+        let ring = ops
+            .mmap_backing(0, 3 * 4096)
             .map_err(|_| "PMUv3 mmap failed")?;
+        let frames = ring.frames.clone();
         if call(
             Syscall::Ioctl.raw(),
             a2(fd as u64, PERF_EVENT_IOC_REFRESH, 1),
@@ -2187,9 +2197,10 @@ fn smoke_abi_perf_pmuv3_programmable_overflow_record() -> TestResult {
         })
         .flatten()
         .ok_or("PMUv3 programmable fd missing")?;
-        let frames = ops
-            .mmap_frames(0, 3 * 4096)
+        let ring = ops
+            .mmap_backing(0, 3 * 4096)
             .map_err(|_| "PMUv3 programmable mmap failed")?;
+        let frames = ring.frames.clone();
         if call(
             Syscall::Ioctl.raw(),
             a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
@@ -2262,9 +2273,10 @@ fn smoke_abi_perf_pmuv3_frequency_record() -> TestResult {
         })
         .flatten()
         .ok_or("PMUv3 frequency fd missing")?;
-        let frames = ops
-            .mmap_frames(0, 3 * 4096)
+        let ring = ops
+            .mmap_backing(0, 3 * 4096)
             .map_err(|_| "PMUv3 frequency mmap failed")?;
+        let frames = ring.frames.clone();
         if call(
             Syscall::Ioctl.raw(),
             a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),

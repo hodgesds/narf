@@ -927,6 +927,7 @@ pub trait FileOps {
     fn mmap_max_prot(&self, offset: u64) -> u32;
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
+    fn mmap_dont_copy(&self, offset: u64) -> bool; // default false
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
@@ -1165,6 +1166,9 @@ process-local numeric fd.
 `/proc/<pid>/status` renders through a fallible formatter and returns
 `FsError::OutOfMemory` if its snapshot cannot grow under memory pressure;
 diagnostic reads must not invoke the kernel allocation-failure handler.
+`VmPin:` is `ProcTaskInfo::pinned_bytes`, Linux's `mm->pinned_vm`: the perf
+ring-buffer pages charged to the task's address space past its user's
+`kernel.perf_event_mlock_kb` allowance (`userspace/` §3.1).
 After `Seccomp_filters:` it carries the rest of Linux's `task_seccomp`
 (`fs/proc/array.c`): `Speculation_Store_Bypass:` and
 `SpeculationIndirectBranch:`. `ProcTaskInfo::spec_store_bypass` and
@@ -1297,6 +1301,12 @@ VMA without `VM_MAYWRITE`/`VM_MAYEXEC` does (`VM_PFNMAP | VM_DONTEXPAND`,
 plus `VM_DONTCOPY` when `dont_copy`). The provider must refuse write and
 exec and exclude them from `mmap_max_prot`; the syscall layer returns ENODEV
 otherwise. The default `None` keeps the generic private-file path.
+`mmap_dont_copy` is `VM_DONTCOPY` for a `MAP_SHARED` mapping of
+`mmap_backing`, as a driver `f_op->mmap` that sets the flag on its VMA (perf
+does, because a ring's pinned-memory charge belongs to one mm): the syscall
+layer asks once, at `mmap`, the mapping keeps the answer across splits and
+moves, and a fork child does not inherit the mapping or its lifetime owner.
+The default `false` lets the child share it.
 `mmap_published` runs once per successful device mapping, after its PTEs and
 owner are materialized and while that address space's shared-mapping
 transaction is held; a provider may treat its lifetime token as revocable only
@@ -3954,7 +3964,18 @@ pub fn register_all();
 // procfs::sys_kernel
 pub fn kptr_restrict() -> u32;           // live kernel.kptr_restrict, 0..=2
 pub fn perf_event_paranoid() -> i32;     // live kernel.perf_event_paranoid
+pub fn set_perf_event_paranoid(n: i32) -> Result<(), FsError>; // -1..=3, else InvalidData
+pub const PERF_EVENT_MLOCK_KB_DEFAULT: i32;                     // 512 + PAGE_SIZE / 1024 = 516
+pub fn perf_event_mlock_kb() -> i32;     // live kernel.perf_event_mlock_kb
+pub fn set_perf_event_mlock_kb(kb: i32);
 ```
+
+`kernel.perf_event_mlock_kb` is Linux's `sysctl_perf_event_mlock`: a 0644
+`proc_dointvec` int that boots at 516 KiB (512 KiB of data plus the metadata
+page). Any int is accepted, a negative one included (Linux shifts and widens
+it to an unsigned long, an effectively unlimited allowance); text that is not
+an int is `EINVAL`. Perf charges each user up to that many KiB of ring buffer
+per online CPU before charging the mapping address space (`userspace/` §3.1).
 
 `kallsyms_show_value` is `kernel/ksyms_common.c`'s: `kptr_restrict` 0 shows
 values when `perf_event_paranoid <= 1`, else falls through to 1; 1 shows them

@@ -11248,6 +11248,10 @@ pub fn proc_task_info(
         data_stack_bytes: memory_stats.data_stack_bytes,
         mm_identity: as_arc.as_ref().map_or(0, |space| space.identity()),
         locked_bytes: memory_stats.locked_bytes,
+        // `mm->pinned_vm << (PAGE_SHIFT - 10)` in `task_mem`.
+        pinned_bytes: as_arc.as_ref().map_or(0, |space| {
+            crate::locked_vm::pinned_vm(space.identity()).saturating_mul(4096)
+        }),
         data_bytes: memory_stats
             .data_stack_bytes
             .saturating_sub(memory_stats.stack_bytes),

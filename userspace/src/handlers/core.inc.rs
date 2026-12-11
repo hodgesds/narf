@@ -19954,11 +19954,17 @@ struct PrlimitTarget {
     owner: Option<alloc::sync::Arc<crate::task::Task>>,
 }
 
-fn current_mlock_authority() -> MlockAuthority {
-    let task = current_task_id();
-    let limit_bytes = read_rlimit(task, RLIMIT_MEMLOCK)
+/// `rlimit(RLIMIT_MEMLOCK)` of the calling task, in bytes: the soft limit the
+/// mlock paths and perf's ring-buffer accounting (`perf_mmap_calc_limits`)
+/// compare with.
+pub(crate) fn current_memlock_limit_bytes() -> u64 {
+    read_rlimit(current_task_id(), RLIMIT_MEMLOCK)
         .map(|limit| limit.cur)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn current_mlock_authority() -> MlockAuthority {
+    let limit_bytes = current_memlock_limit_bytes();
     // `capable(CAP_IPC_LOCK)` is exactly Linux `mm/mlock.c::can_do_mlock`'s
     // authority test and the bypass that lets a privileged task lock past
     // `RLIMIT_MEMLOCK`. The cap table is now trustworthy for this: `cap_capset`
