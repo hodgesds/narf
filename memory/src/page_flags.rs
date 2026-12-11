@@ -29,7 +29,11 @@ const TYPE_MASK: u64 = 0x7F;
 /// (`PG_dirty`). NARF sets it only on pages that are not anonymous memory: an
 /// anonymous page's state is in the marks of the mappings that have it.
 const DIRTY: u64 = 1 << 55;
-const OFFSET_MASK: u64 = DIRTY - 1;
+/// The page is a KSM page: ksmd merged it, and it is in the stable tree
+/// (`folio_test_ksm`, `PAGE_MAPPING_KSM`). Readable with no lock, so a path
+/// that holds a region lock can ask; ksmd takes region locks with its own held.
+const KSM: u64 = 1 << 54;
+const OFFSET_MASK: u64 = KSM - 1;
 /// The bits that say where the page is in swap.
 const SWAP_BITS: u64 = SWAPCACHE | TYPE_MASK << TYPE_SHIFT | OFFSET_MASK;
 
@@ -129,6 +133,19 @@ pub(crate) fn mark_dirty(frame: PhysAddr) -> bool {
 /// Whether `frame` is dirty (`folio_test_dirty`).
 pub(crate) fn is_dirty(frame: PhysAddr) -> bool {
     frame.raw() != 0 && load(frame) & DIRTY != 0
+}
+
+/// Make `frame` a KSM page or an ordinary one again. Only KSM calls this, with
+/// its state locked.
+pub(crate) fn set_ksm(frame: PhysAddr, ksm: bool) {
+    if frame.raw() != 0 {
+        update(frame, KSM, if ksm { KSM } else { 0 });
+    }
+}
+
+/// Whether `frame` is a KSM page (`folio_test_ksm`).
+pub(crate) fn is_ksm(frame: PhysAddr) -> bool {
+    frame.raw() != 0 && load(frame) & KSM != 0
 }
 
 /// `folio_migrate_flags`: the page now in `new` is dirty if the one in `old`

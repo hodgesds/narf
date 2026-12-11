@@ -555,7 +555,15 @@ pub fn install_policy_nodes_hook(f: fn() -> Option<u64>); // nr_hugepages_mempol
 
 // `ksm` module: kernel samepage merging (`mm/ksm.c`). A merged page is a
 // COW-shared frame write-protected in every mapping, plus one reference
-// held by the stable tree, so a write always splits it.
+// held by the stable tree, so a write always splits it. The frame's
+// `page_flags` word says it is a KSM page (`folio_test_ksm`), readable
+// with no lock, since ksmd takes region locks with its state held. A KSM
+// page goes to swap like any other: swap_out_private_batch unmaps every
+// mapping (they are in the reverse map, as `rmap_walk_ksm` finds them),
+// and once none is left the stable tree forgets the page
+// (`remove_node_from_stable_tree` for a stale node) and lets it go, so
+// it is freed when written; the mappings fault it back in as one
+// ordinary page, read-only until a store copies it.
 /// `ksm_madvise`: set or clear `RegionPerms::MERGEABLE` (`VM_MERGEABLE`)
 /// on the compatible regions of the range; clearing unshares their KSM
 /// pages (`break_ksm`). Holes are the caller's `-ENOMEM`.
@@ -1070,9 +1078,11 @@ impl AddressSpace {
     /// `shrink_folio_list` for folios mapped here): each page's leaves in this
     /// and, through the reverse map, every other address space become swap
     /// entries, the TLBs are flushed, the mappings' references dropped, and
-    /// the pages written and freed. Returns the frames freed. Pinned, KSM and
-    /// copy-in-progress pages stay. A page whose write fails stays in the swap
-    /// cache, with its swap entries.
+    /// the pages written and freed. Returns the frames freed. A KSM page goes
+    /// from every mapping and then from the stable tree. Pinned and
+    /// copy-in-progress pages stay, and so does the page KSM merges zero
+    /// pages into. A page whose write fails stays in the swap cache, with its
+    /// swap entries.
     pub unsafe fn swap_out_private_batch(
         &self,
         base: VirtAddr,
@@ -1248,7 +1258,8 @@ impl AddressSpace {
     /// the translations, so reclaim's next pass takes them first; PAGEOUT
     /// reclaims the anonymous ones now, ignoring references: a clean lazily
     /// freed page is freed, the others go to swap through the swap cache.
-    /// Shared pages, pinned ones and KSM pages stay, and so do file pages
+    /// Pages that other mappings have too (a KSM page that others map
+    /// included) and pinned ones stay, and so do file pages
     /// (`pageout_anon_only_filter`). A LOCKED, device or hugetlb VMA stops the
     /// walk with `OutOfRange` (EINVAL, `can_madv_lru_vma`).
     pub fn madvise_cold(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;

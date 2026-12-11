@@ -121,8 +121,9 @@ impl AddressSpace {
     /// that are in memory, in one batch: Linux `shrink_folio_list` for a list
     /// of folios that are all mapped here. A page that another address space
     /// maps too goes from there as well, as far as the reverse map knows that
-    /// mapping. A page that is pinned (`folio_maybe_dma_pinned`), a KSM page,
-    /// and one that a write fault is about to copy stay.
+    /// mapping; so does a KSM page, from every mapping of it, and then from
+    /// the stable tree. A page that is pinned (`folio_maybe_dma_pinned`) and
+    /// one that a write fault is about to copy stay.
     ///
     /// Returns how many frames were freed. A page whose leaves are all swap
     /// entries but which could not be written, or which a mapping that is not
@@ -250,14 +251,22 @@ impl AddressSpace {
             }
         }
         crate::swap::free_slots(&mut unused);
-        // Mappings of the pages in other address spaces go too.
+        // Mappings of the pages in other address spaces go too. A KSM page
+        // that no mapping has any more leaves the stable tree, whose reference
+        // would keep it in memory.
         for victim in victims.iter().filter(|victim| victim.gone) {
             Self::unmap_other_owners(victim.frame);
+            if crate::ksm::is_merged(victim.frame) {
+                crate::ksm::swapped_out(victim.frame);
+            }
         }
 
         #[cfg(feature = "kernel-test")]
         crate::swap::__run_after_swap_commit();
 
+        // Two pages of the batch that were one KSM page went to one slot.
+        entries.sort_unstable_by_key(|entry| (entry.swap_type, entry.offset));
+        entries.dedup();
         match (crate::swap::reclaim_pages(&mut entries), refused) {
             // No slot, and no page that had one already.
             (Ok(0), Some(error)) if entries.is_empty() => Err(error),
@@ -266,19 +275,26 @@ impl AddressSpace {
     }
 
     /// Whether the page at `va`, which maps `frame`, may go to swap now: it is
-    /// not pinned (`folio_maybe_dma_pinned`), not a KSM page, no write fault is
-    /// copying it, and every reference to it is a mapping that the reverse map
-    /// knows, or the swap cache's. A fork child that has not touched the page
-    /// yet maps it with no reverse map entry; `try_to_unmap` could not take
-    /// that mapping, and the page would stay mapped (`folio_mapped` after it in
-    /// `shrink_folio_list`), so it is left as it is.
+    /// not pinned (`folio_maybe_dma_pinned`), no write fault is copying it, and
+    /// every reference to it is a mapping that the reverse map knows, the swap
+    /// cache's, or the stable tree's for a KSM page. A fork child that has not
+    /// touched the page yet maps it with no reverse map entry; `try_to_unmap`
+    /// could not take that mapping, and the page would stay mapped
+    /// (`folio_mapped` after it in `shrink_folio_list`), so it is left as it
+    /// is.
+    ///
+    /// A KSM page goes like any other: `try_to_unmap` reaches its mappings
+    /// through the stable tree (`rmap_walk_ksm`), which here are in the
+    /// reverse map. The page KSM merges zero pages into is the zero page in
+    /// Linux, no page of memory, and stays.
     pub(super) fn may_swap_frame(table: &RegionTable, va: u64, frame: PhysAddr) -> bool {
         let mapped = crate::rmap::owner_count(frame).max(1) as u64;
         let cached = u64::from(crate::swap::in_swap_cache(frame));
+        let stable = u64::from(crate::ksm::is_merged(frame));
         !crate::frame::cow::is_pinned(frame)
-            && !crate::ksm::is_merged(frame)
+            && !crate::ksm::is_zero_page(frame)
             && !table.cow_pages.contains_key(&va)
-            && u64::from(crate::frame::cow::count(frame)) <= mapped + cached
+            && u64::from(crate::frame::cow::count(frame)) <= mapped + cached + stable
     }
 
     /// The rest of `try_to_unmap` for a page that went from one address space:
