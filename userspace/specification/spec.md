@@ -771,8 +771,12 @@ executed has a key of its own, to which the thread that makes it has no access,
 so it cannot be read. `pkey_mprotect` takes the arguments of `mprotect`, checks
 them in the same order and then wants an allocated key or -1 (`EINVAL`). A load
 or store that the thread's PKRU forbids is SIGSEGV with `SEGV_PKUERR` and
-`si_pkey`, and `EFAULT` where a system call does it. `mmap(PROT_NONE)` makes a
-mapping that nothing can access.
+`si_pkey`, and `EFAULT` where a system call does it. Where the kernel populates a
+mapping, no fault asks for the key, so the call does (`PageAccess::permitted`):
+`madvise(MADV_POPULATE_*)` fails with `EINVAL` at the first mapping that the
+thread may not access, and `mlock` with `ENOMEM`, also if its pages are there.
+`mmap` and `mlockall` pass over such a mapping. `mmap(PROT_NONE)` makes a mapping
+that nothing can access, and counts as one of these.
 
 `msync(2)` validates its complete rounded VMA coverage without allocating a
 residency bitmap or consulting page tables. It rejects unknown flags and the

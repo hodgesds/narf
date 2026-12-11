@@ -903,6 +903,10 @@ impl PageMarks {
 /// fault was for (old where the hardware sets the access flag, Linux
 /// `arch_wants_old_prefaulted_pte`).
 pub enum PageAccess { Read, Write, Populate, Around }
+impl PageAccess {
+    /// Not `PROT_NONE`, and the running thread's protection keys allow it.
+    pub fn permitted(self, perms: RegionPerms) -> bool;
+}
 
 /// Memory type of a user mapping (Linux `vm_page_prot` cache bits; module
 /// `memtype`, re-exported at the crate root). Encodings:
@@ -1373,7 +1377,8 @@ impl AddressSpace {
     ) -> Result<(), AddressSpaceError>;
     /// Publish LOCKED on the mapped prefix, then eagerly populate it. Boundary
     /// split metadata is preflighted and returns `AllocationFailed` without
-    /// changing VMA flags or accounting. A later coverage hole returns
+    /// changing VMA flags or accounting. A later coverage hole, or a mapping
+    /// that the caller may not access (`PageAccess::permitted`), returns
     /// `Unmapped` without rolling back the earlier mapped-prefix flags;
     /// malformed arithmetic returns `OutOfRange`; data-page allocation or
     /// installation failure returns `LockFailed` and retains LOCKED.

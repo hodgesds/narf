@@ -3279,12 +3279,6 @@ pub(crate) enum PopulateError {
     NoMemory,
 }
 
-fn note_populate_error(slot: &mut Option<PopulateError>, error: PopulateError) {
-    if slot.is_none() {
-        *slot = Some(error);
-    }
-}
-
 /// The owner-table class of one page, for the strict populate walk.
 /// Only three shapes can appear behind a `FILE_DEMAND` region: a
 /// generic-fallback or private-copy file (a fault fills it from the
@@ -3337,9 +3331,10 @@ fn classify_owner(address_space_id: u64, page: u64) -> OwnerClass {
 /// The man page's permission rule for one segment: `POPULATE_READ`
 /// cannot be applied to a mapping without read permission,
 /// `POPULATE_WRITE` not to one without write permission, and a
-/// `PROT_NONE` segment has neither.
+/// `PROT_NONE` segment has neither. A protection key that the caller has closed
+/// counts as missing permission.
 fn populate_perm_error(perms: RegionPerms, write: bool) -> Option<PopulateError> {
-    if perms.prot_only().0 == 0 {
+    if !narf_memory::PageAccess::from_write(write).permitted(perms) {
         return Some(PopulateError::Invalid);
     }
     if write {
@@ -3385,10 +3380,8 @@ fn make_page_written(_aspace: &AddressSpace, _va: u64) -> bool {
 /// must leave the pages *installed*: the successful return is the
 /// caller's guarantee that the whole range can be touched without a
 /// major fault. The walk is Linux-shaped (`mm/madvise.c::
-/// madvise_populate` over `madvise_walk_vmas`): segments are
-/// processed per VMA in address order, the first error in that order
-/// is the one returned, and processing continues past a failed
-/// segment — pages populated before (or after) a failure stay
+/// madvise_populate`): segments are processed per VMA in address
+/// order, and the first error ends it — pages populated before stay
 /// populated, which the man page states outright ("if population
 /// fails, some page tables might have been populated").
 ///
@@ -3443,7 +3436,6 @@ pub(crate) fn populate_range(
     // not the cache, is this walk's guarantee.
     populate_mapped_range(address_space_id, base, len);
     let end = base.saturating_add(len);
-    let mut first_error: Option<PopulateError> = None;
     let mut cur = base;
     while cur < end {
         let Some(region) = aspace.lookup(VirtAddr::new(cur)) else {
@@ -3454,10 +3446,10 @@ pub(crate) fn populate_range(
             match aspace.page_backing(VirtAddr::new(cur)) {
                 Some((perms, phys)) if phys.raw() != 0 => {
                     if let Some(error) = populate_perm_error(perms, write) {
-                        note_populate_error(&mut first_error, error);
+                        return Err(error);
                     }
                 }
-                _ => note_populate_error(&mut first_error, PopulateError::NoMemory),
+                _ => return Err(PopulateError::NoMemory),
             }
             cur = cur.saturating_add(4096);
             continue;
@@ -3465,16 +3457,12 @@ pub(crate) fn populate_range(
         let seg_end = end.min(region.base.as_u64().saturating_add(region.len));
         let perms = region.perms;
         if let Some(error) = populate_perm_error(perms, write) {
-            note_populate_error(&mut first_error, error);
-            cur = seg_end;
-            continue;
+            return Err(error);
         }
         if perms.contains(RegionPerms::FILE_DEMAND)
             && matches!(classify_owner(address_space_id, cur), OwnerClass::Device)
         {
-            note_populate_error(&mut first_error, PopulateError::Invalid);
-            cur = seg_end;
-            continue;
+            return Err(PopulateError::Invalid);
         }
         // Install the segment's missing pages as one batch (#737):
         // claim set taken atomically, fills outside the lock, each
@@ -3503,7 +3491,7 @@ pub(crate) fn populate_range(
                         .is_some_and(|(_, phys)| phys.raw() != 0)
                     && !make_page_written(aspace, va)
                 {
-                    note_populate_error(&mut first_error, PopulateError::NoMemory);
+                    return Err(PopulateError::NoMemory);
                 }
                 va = va.saturating_add(4096);
             }
@@ -3511,22 +3499,17 @@ pub(crate) fn populate_range(
         let mut va = cur;
         while va < seg_end {
             if aspace.is_guard_page(VirtAddr::new(va)) {
-                note_populate_error(&mut first_error, PopulateError::NoMemory);
-                va = va.saturating_add(4096);
-                continue;
+                return Err(PopulateError::NoMemory);
             }
             match aspace.page_backing(VirtAddr::new(va)) {
                 Some((_, phys)) if phys.raw() != 0 => {}
-                _ => note_populate_error(&mut first_error, PopulateError::NoMemory),
+                _ => return Err(PopulateError::NoMemory),
             }
             va = va.saturating_add(4096);
         }
         cur = seg_end;
     }
-    match first_error {
-        None => Ok(()),
-        Some(error) => Err(error),
-    }
+    Ok(())
 }
 
 /// Idle pages a fault replaced with a fresh read that differed from them

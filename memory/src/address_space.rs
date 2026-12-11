@@ -902,6 +902,25 @@ impl PageAccess {
             }
     }
 
+    /// Whether the running thread may make this access in a mapping with `perms`
+    /// at all: not under `PROT_NONE`, and not if its protection keys forbid it
+    /// (Linux `check_vma_flags`). Whoever populates a mapping has to ask, for no
+    /// fault does it then.
+    pub fn permitted(self, perms: RegionPerms) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use narf_arch::x86_64::pku;
+            if pku::enabled() {
+                // SAFETY: CPL0, and CR4.PKE is set.
+                let pkru = unsafe { pku::read() };
+                if !pku::allows(pkru, perms.pkey(), self.stores(perms)) {
+                    return false;
+                }
+            }
+        }
+        perms.prot_only().0 != 0
+    }
+
     /// What the access leaves on its page: `mk_pte`, which is young, and for a
     /// store `pte_mkdirty`. A page that was only mapped along is old where the
     /// hardware says by itself that it was touched after all, so that reclaim
@@ -2083,7 +2102,7 @@ impl RegionTable {
                 || region.perms.contains(RegionPerms::LOCK_ONFAULT)
                 || region.perms.contains(RegionPerms::STACK_GUARD)
                 || region.perms.contains(RegionPerms::LOCK_EXEMPT)
-                || region.perms.prot_only().0 == 0
+                || !PageAccess::Populate.permitted(region.perms)
             {
                 continue;
             }
@@ -13151,9 +13170,10 @@ impl AddressSpace {
 
     /// `mlock(base, len)` — force-back every lazy page in the rounded
     /// `[base, base + len)` range and set LOCKED on exactly that range.
-    /// Returns Unmapped if any page in the request is unmapped. As on Linux,
-    /// LOCKED is published before eager population and is not rolled back if
-    /// a later page cannot be populated.
+    /// Returns Unmapped if any page in the request is unmapped, or is in a
+    /// mapping that the caller may not access ([`PageAccess::permitted`]). As on
+    /// Linux, LOCKED is published before eager population and is not rolled back
+    /// if a later page cannot be populated.
     pub fn mlock_range(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError> {
         self.mlock_range_limited(base, len, u64::MAX, true)
     }
@@ -13190,7 +13210,7 @@ impl AddressSpace {
         if lo == hi {
             return Ok(());
         }
-        let transitioning = {
+        let (transitioning, populate_hi) = {
             let _vma_guard = self.vma_transaction.lock();
             let huge = self.huge_regions.lock();
             let mut g = self.regions.lock();
@@ -13217,7 +13237,27 @@ impl AddressSpace {
             if covered_hi < hi {
                 return Err(AddressSpaceError::Unmapped);
             }
-            transitioning
+            // `__mm_populate` stops at the first mapping that it may not access,
+            // also if every page of it is there. It skips device mappings.
+            let refused = |perms: RegionPerms| {
+                let device = perms.contains(RegionPerms::LOCK_EXEMPT)
+                    && !perms.contains(RegionPerms::FILE_DEMAND);
+                !device
+                    && !perms.contains(RegionPerms::STACK_GUARD)
+                    && !PageAccess::Populate.permitted(perms)
+            };
+            let first_huge = huge
+                .iter()
+                .filter(|r| r.base.as_u64() < hi && lo < r.base.as_u64().saturating_add(r.len))
+                .filter(|r| refused(r.perms))
+                .map(|r| r.base.as_u64().max(lo))
+                .min();
+            let first = g
+                .overlapping(lo, hi)
+                .find(|r| refused(r.perms))
+                .map(|r| r.base.as_u64().max(lo));
+            let populate_hi = first.into_iter().chain(first_huge).fold(hi, u64::min);
+            (transitioning, populate_hi)
         };
         if transitioning {
             return Err(AddressSpaceError::LockFailed);
@@ -13239,7 +13279,7 @@ impl AddressSpace {
             }
             let candidate = {
                 let regions = self.regions.lock();
-                regions.next_eager_unbacked(cursor, hi)
+                regions.next_eager_unbacked(cursor, populate_hi)
             };
             let Some(va) = candidate else {
                 break;
@@ -13263,6 +13303,9 @@ impl AddressSpace {
                 return Err(AddressSpaceError::LockFailed);
             }
             cursor = va.saturating_add(4096);
+        }
+        if populate_hi < hi {
+            return Err(AddressSpaceError::Unmapped);
         }
         Ok(())
     }

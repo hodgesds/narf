@@ -370,6 +370,83 @@ fn smoke_abi_pkey_fault_finds_refusing_key() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("syscall_abi", smoke_abi_pkey_fault_finds_refusing_key);
 
+/// `mlock` and `MADV_POPULATE_*` ask for the key themselves (`check_vma_flags`),
+/// for no fault does when the kernel populates a mapping. What Linux returned is
+/// from running these cases there; `pkey_smoke` has them too.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_pkey_populate_asks_for_the_key() -> TestResult {
+    use narf_arch::x86_64::pku;
+
+    const POPULATE_READ: u64 = 22;
+    const POPULATE_WRITE: u64 = 23;
+    const NO_ACCESS: u64 = 1;
+    const NO_WRITE: u64 = 2;
+    let mlock = |base| call(Syscall::MLock.raw(), a1(base, 3 * PAGE));
+    let populate = |base, how| call(Syscall::Madvise.raw(), a2(base, 3 * PAGE, how));
+    let resident = |base: u64| -> Result<usize, &'static str> {
+        let space = space()?;
+        let there = |page: &u64| {
+            let at = VirtAddr::new(base + page * PAGE);
+            space
+                .page_backing(at)
+                .is_some_and(|(_, phys)| phys.raw() != 0)
+        };
+        Ok((0..3).filter(there).count())
+    };
+    with_keys(|| {
+        let key = alloc(0).filter(|key| *key > 0).ok_or("pkey_alloc")? as u64;
+        // Three pages, of which `pages` have the key, for a thread with `rights`.
+        let keyed = |pages: core::ops::Range<u64>, prot, rights: u64| {
+            let base = map(3, prot)?;
+            let (at, count) = (base + pages.start * PAGE, pages.end - pages.start);
+            if protect(at, count, prot, key) != Some(0) {
+                return Err("pkey_mprotect failed");
+            }
+            // SAFETY: as in `with_program`, which undoes it.
+            unsafe { pku::write(pku::with_rights(pku::INIT, key as u8, rights as u32)) };
+            Ok(base)
+        };
+        let base = keyed(1..2, READ_WRITE, NO_ACCESS)?;
+        if mlock(base) != Some(ENOMEM) || resident(base)? != 1 {
+            return Err("mlock did not stop at the page with the closed key");
+        }
+        let base = keyed(1..2, READ_WRITE, NO_ACCESS)?;
+        if populate(base, POPULATE_READ) != Some(EINVAL) || resident(base)? != 1 {
+            return Err("MADV_POPULATE_READ did not stop at the page with the closed key");
+        }
+        let base = map(3, READ_WRITE)?;
+        if populate(base, POPULATE_WRITE) != Some(0)
+            || protect(base, 3, READ_WRITE, key) != Some(0)
+            || mlock(base) != Some(ENOMEM)
+            || resident(base)? != 3
+        {
+            return Err("mlock did not ask for the key of pages that are there");
+        }
+        // Private writable mappings are populated by stores, others by loads.
+        let base = keyed(0..3, READ_WRITE, NO_WRITE)?;
+        if mlock(base) != Some(ENOMEM) || resident(base)? != 0 {
+            return Err("mlock stored through a key that allows loads only");
+        }
+        if populate(base, POPULATE_WRITE) != Some(EINVAL) || resident(base)? != 0 {
+            return Err("MADV_POPULATE_WRITE stored through a key that allows loads only");
+        }
+        if populate(base, POPULATE_READ) != Some(0) || resident(base)? != 3 {
+            return Err("MADV_POPULATE_READ needs more than loads");
+        }
+        let base = keyed(0..3, READ, NO_WRITE)?;
+        if mlock(base) != Some(0) || resident(base)? != 3 {
+            return Err("mlock of a read-only mapping needs more than loads");
+        }
+        let base = map(3, EXEC)?;
+        if mlock(base) != Some(ENOMEM) || resident(base)? != 0 {
+            return Err("mlock populated an execute-only mapping");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_pkey_populate_asks_for_the_key);
+
 /// `force_sig_pkuerr`: si_addr, and si_pkey after its padding.
 fn smoke_abi_pkey_fault_siginfo() -> TestResult {
     let info = crate::handlers::ptrace_fault_siginfo(11, 4, 0x1234_5000, 9);

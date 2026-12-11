@@ -142,6 +142,70 @@ static int faults(long k) {
     return 0;
 }
 
+// ── Populating ───────────────────────────────────────────────────────
+
+// How many of three pages are there.
+static int resident(void *p) {
+    unsigned char v[3] = {0, 0, 0};
+    (void)!mincore(p, 3 * PAGE, v);
+    return (v[0] & 1) + (v[1] & 1) + (v[2] & 1);
+}
+
+// Three pages, of which those from `first` to before `end` have the key.
+static char *keyed(int first, int end, int prot, long k) {
+    char *p = mmap(NULL, 3 * PAGE, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED || protect(p + first * PAGE, (end - first) * PAGE, prot, k))
+        return NULL;
+    return p;
+}
+
+// No fault asks for the key when the kernel populates a mapping, so the call
+// does. mlock stops at the first mapping that is closed, and fails even if every
+// page is there already.
+static int populates(long k) {
+    const int RW = PROT_READ | PROT_WRITE;
+    char *p;
+#define TRY(what, p, call, err, pages)                                         \
+    do {                                                                       \
+        errno = 0;                                                             \
+        CHECK("map " what, p != NULL);                                         \
+        int r = call;                                                          \
+        CHECK(what, r == (err ? -1 : 0) && errno == err);                      \
+        CHECK("pages " what, resident(p) == pages);                            \
+        munmap(p, 3 * PAGE);                                                   \
+    } while (0)
+
+    wrpkru(rights(k, NO_ACCESS));
+    p = keyed(1, 2, RW, k);
+    TRY("mlock", p, mlock(p, 3 * PAGE), ENOMEM, 1);
+    p = keyed(1, 2, RW, k);
+    TRY("populate-read", p, madvise(p, 3 * PAGE, 22), EINVAL, 1);
+    p = mmap(NULL, 3 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK("fill", p != MAP_FAILED && memset(p, 1, 3 * PAGE) == p);
+    CHECK("fill-key", protect(p, 3 * PAGE, RW, k) == 0);
+    TRY("mlock-there", p, mlock(p, 3 * PAGE), ENOMEM, 3);
+
+    // A private writable mapping is populated by stores, another by loads.
+    wrpkru(rights(k, NO_WRITE));
+    p = keyed(0, 3, RW, k);
+    TRY("mlock-store", p, mlock(p, 3 * PAGE), ENOMEM, 0);
+    p = keyed(0, 3, PROT_READ, k);
+    TRY("mlock-load", p, mlock(p, 3 * PAGE), 0, 3);
+    p = keyed(0, 3, RW, k);
+    TRY("populate-load", p, madvise(p, 3 * PAGE, 22), 0, 3);
+    p = keyed(0, 3, RW, k);
+    TRY("populate-write", p, madvise(p, 3 * PAGE, 23), EINVAL, 0);
+
+    // Execute-only memory is closed to its own program too.
+    p = mmap(NULL, 3 * PAGE, PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+    TRY("mlock-x", p, mlock(p, 3 * PAGE), ENOMEM, 0);
+    p = mmap(NULL, 3 * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TRY("mlock-none", p, mlock(p, 3 * PAGE), ENOMEM, 0);
+#undef TRY
+    wrpkru(rights(k, 0));
+    return 0;
+}
+
 // ── Execute-only ─────────────────────────────────────────────────────
 
 static int execute_only(void) {
@@ -275,7 +339,7 @@ int main(void) {
     sa.sa_sigaction = on_segv;
     sa.sa_flags = SA_SIGINFO;
     CHECK("sigaction", sigaction(SIGSEGV, &sa, NULL) == 0);
-    if (faults(k) || execute_only() || registers(k))
+    if (faults(k) || populates(k) || execute_only() || registers(k))
         return 1;
 
     CHECK("free", key_free(other) == 0 && key_free(k) == 0);
