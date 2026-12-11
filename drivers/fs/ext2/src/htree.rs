@@ -494,25 +494,22 @@ pub fn collect_sorted_leaf_entries(
 ) -> Result<Vec<LeafEntry>, SplitError> {
     let mut out = Vec::new();
     let mut off = 0usize;
-    while off + 8 <= block.len() {
-        let inode =
-            u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-        let rec_len = u16::from_le_bytes([block[off + 4], block[off + 5]]) as usize;
-        let name_len = block[off + 6] as usize;
-        let file_type = block[off + 7];
-        if rec_len < 8 || off + rec_len > block.len() {
-            return Err(SplitError::Corrupt);
-        }
-        if inode != 0 && name_len > 0 {
-            let name = &block[off + 8..off + 8 + name_len];
-            let h = ext4fs_dirhash(name, hash_version, seed).ok_or(SplitError::Corrupt)?;
-            let bytes = pack_dirent(inode, name, file_type);
+    while off < block.len() {
+        // Structural read-side checks before the name is sliced or
+        // hashed: a `name_len` past the record (or the block) is
+        // corruption, not a slice bound. The `s_inodes_count` half
+        // needs the superblock this helper does not have; the split
+        // paths that own one check it in `dx::make_map`.
+        let entry = super::dir::check_dir_entry(block, off, u32::MAX).ok_or(SplitError::Corrupt)?;
+        if entry.inode != 0 {
+            let h = ext4fs_dirhash(entry.name, hash_version, seed).ok_or(SplitError::Corrupt)?;
+            let bytes = pack_dirent(entry.inode, entry.name, entry.file_type);
             out.push(LeafEntry {
                 hash: h.hash,
                 bytes,
             });
         }
-        off += rec_len;
+        off += entry.rec_len as usize;
     }
     // Stable sort by hash — entries with equal hashes keep
     // their relative order (matches Linux `dx_sort_map`'s intent).
@@ -701,7 +698,7 @@ use alloc::string::String;
 use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 
-use super::dir::parse_entry;
+use super::dir::check_dir_entry;
 use super::inode::Inode;
 use super::volume::Ext2Volume;
 
@@ -736,8 +733,8 @@ pub struct DxName {
 }
 
 /// `htree_dirblock_to_tree`: the live names of a directory block whose
-/// hash is at least `start`, appended to `out`. A malformed record ends
-/// the block, the rest silently ignored as Linux ignores it. `.` and `..`
+/// hash is at least `start`, appended to `out`. A malformed record is
+/// `Corrupted`. `.` and `..`
 /// (which the VFS lists itself) and names that are not UTF-8 (which the
 /// linear walk passes over too) are left out.
 fn dx_block_names(
@@ -745,16 +742,21 @@ fn dx_block_names(
     start: DirHash,
     version: u8,
     seed: &[u32; 4],
+    inodes_count: u32,
     out: &mut Vec<DxName>,
-) {
+) -> Result<(), FsError> {
     let mut off = 0usize;
-    while let Some(entry) = parse_entry(block, off) {
+    while off < block.len() {
+        // The shared `__ext4_check_dir_entry` checks, inode bound
+        // included: a malformed record is corruption, not the end
+        // of the listing.
+        let entry = check_dir_entry(block, off, inodes_count).ok_or(FsError::Corrupted)?;
         off += usize::from(entry.rec_len);
-        if entry.inode == 0 || entry.name.is_empty() || entry.name == b"." || entry.name == b".." {
+        if entry.inode == 0 || entry.name == b"." || entry.name == b".." {
             continue;
         }
         let Some(hash) = ext4fs_dirhash(entry.name, version, seed) else {
-            return;
+            return Err(FsError::Corrupted);
         };
         if (hash.hash, hash.minor) < (start.hash, start.minor) {
             continue;
@@ -769,6 +771,7 @@ fn dx_block_names(
             file_type: entry.file_type,
         });
     }
+    Ok(())
 }
 
 /// One index block on the way from the root to a leaf (`struct dx_frame`).
@@ -833,6 +836,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// falls back.
     pub(crate) async fn dx_readdir(
         &self,
+        dir_no: u32,
         dir: &Inode,
         pos: u64,
         max: usize,
@@ -854,6 +858,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let Some(info) = DxRoot::parse(&root) else {
             return Ok(None);
         };
+        // A root that parses as an index but fails its `dx_tail`
+        // checksum is damage, not `ERR_BAD_DX_DIR`: no linear
+        // fallback over untrusted entries.
+        self.verify_dir_block_for_read(dir_no, dir, 0, &root)?;
         if DX_ROOT_ENTRIES_OFF + 8 * usize::from(info.count) > root.len() {
             return Ok(None);
         }
@@ -872,7 +880,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         levels.push(root);
         for _ in 0..info.indirect_levels {
             let child = levels.last().map_or(0, DxLevel::block);
-            let Some(mut node) = self.dx_read_node(dir, child, dir_blocks).await? else {
+            let Some(mut node) = self.dx_read_node(dir_no, dir, child, dir_blocks).await? else {
                 return Ok(None);
             };
             node.find(start.hash);
@@ -895,8 +903,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 return Err(FsError::Corrupted);
             }
             let block = self.read_block_view(phys).await?;
-            dx_block_names(&block, start, version, &seed, &mut names);
-            match self.dx_next_leaf(dir, &mut levels, dir_blocks).await? {
+            self.verify_dir_block_for_read(dir_no, dir, leaf, &block)?;
+            dx_block_names(
+                &block,
+                start,
+                version,
+                &seed,
+                self.superblock.inodes_count,
+                &mut names,
+            )?;
+            match self
+                .dx_next_leaf(dir_no, dir, &mut levels, dir_blocks)
+                .await?
+            {
                 None => break,
                 Some(hash) if names.len() > max && hash & 1 == 0 => break,
                 Some(_) => {}
@@ -922,6 +941,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// one.
     async fn dx_read_node(
         &self,
+        dir_no: u32,
         dir: &Inode,
         logical: u64,
         dir_blocks: u64,
@@ -942,6 +962,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let Some((count, _)) = dx_node_head(&block) else {
             return Ok(None);
         };
+        self.verify_dir_block_for_read(dir_no, dir, logical, &block)?;
         if DX_NODE_ENTRIES_OFF + 8 * usize::from(count) > bs {
             return Ok(None);
         }
@@ -959,6 +980,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// last leaf.
     async fn dx_next_leaf(
         &self,
+        dir_no: u32,
         dir: &Inode,
         levels: &mut [DxLevel],
         dir_blocks: u64,
@@ -979,7 +1001,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         for below in depth + 1..levels.len() {
             let child = levels[below - 1].block();
             levels[below] = self
-                .dx_read_node(dir, child, dir_blocks)
+                .dx_read_node(dir_no, dir, child, dir_blocks)
                 .await?
                 .ok_or(FsError::Corrupted)?;
         }

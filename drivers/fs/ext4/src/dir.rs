@@ -19,4 +19,6 @@
 //! - Linux `include/uapi/linux/ext4_fs.h::EXT4_FT_*` — the
 //!   file-type discriminator.
 
-pub use narf_drivers_fs_ext2::dir::{ftype, parse_entry, DirEntry};
+pub use narf_drivers_fs_ext2::dir::{
+    check_dir_entry, for_each_entry_checked, ftype, parse_entry, DirEntry,
+};
