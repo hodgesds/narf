@@ -90,6 +90,7 @@ mod hugetlb_tests;
 mod ksm_tests;
 mod memtype_tests;
 mod mmu_notifier_tests;
+mod page_dirty_tests;
 mod page_monitor_tests;
 mod pageattr_tests;
 mod remote_access_tests;
