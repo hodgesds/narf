@@ -632,3 +632,243 @@ fn smoke_abi_perf_mmap_shm_remap() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_shm_remap);
+
+/// What [`Racer`] does from inside the `mmap(2)` or `mprotect(2)` it backs:
+/// the perf fd and address to map a ring at, as a CLONE_VM sibling would
+/// between the call's split check and its change, and what it saw.
+static RACE_RING: narf_lib::sync::IrqSafeSpinLock<Option<(u64, u64)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+static RACED: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+static RACER_FRAMES: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<u64>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static RACER_NO_SPLIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Whether the address space's unsplittable lock was held when the racer's
+/// `mmap_published` (bit 0) and `mmap_max_prot` (bit 1) ran.
+static LOCK_SEEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// A device whose `f_op->mmap` stands in for a sibling thread.
+struct Racer;
+
+fn racer_space() -> u64 {
+    crate::handlers::current_address_space().map_or(0, |space| space.identity())
+}
+
+impl narf_filesystem::FileOps for Racer {
+    fn read<'a>(
+        &'a self,
+        _offset: u64,
+        _buf: &'a mut [u8],
+    ) -> narf_filesystem::FsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async { Ok(0) })
+    }
+    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> narf_filesystem::FsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async move { Ok(buf.len()) })
+    }
+    fn stat(&self) -> narf_filesystem::Stat {
+        narf_filesystem::Stat {
+            size: 0,
+            blocks: 0,
+            mode: narf_filesystem::Mode::FILE_RW,
+            mtime_cycles: 0,
+        }
+    }
+    fn mmap_backing(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Result<narf_filesystem::MmapBacking, narf_filesystem::FsError> {
+        const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+        let race = RACE_RING.lock().take();
+        if let Some((fd, at)) = race {
+            let ring = call(
+                Syscall::Mmap.raw(),
+                SyscallArgs {
+                    arg0: at,
+                    arg1: 3 * PAGE,
+                    arg2: PROT_READ_WRITE,
+                    arg3: MAP_SHARED | MAP_FIXED_NOREPLACE,
+                    arg4: fd,
+                    arg5: 0,
+                },
+            );
+            RACED.store(ring.unwrap_or(0), core::sync::atomic::Ordering::Release);
+        }
+        let first = (offset / PAGE) as usize;
+        let frames = RACER_FRAMES
+            .lock()
+            .get(first..first + len / PAGE as usize)
+            .ok_or(narf_filesystem::FsError::InvalidData)?
+            .to_vec();
+        Ok(narf_filesystem::MmapBacking {
+            frames,
+            lifetime: None,
+            memory_type: narf_memory::MemoryType::WriteBack,
+        })
+    }
+    fn mmap_vm_flags(&self, _offset: u64) -> narf_filesystem::MmapVmFlags {
+        narf_filesystem::MmapVmFlags {
+            no_split: RACER_NO_SPLIT.load(core::sync::atomic::Ordering::Acquire),
+            ..narf_filesystem::MmapVmFlags::default()
+        }
+    }
+    fn mmap_published(
+        &self,
+        _lifetime: Option<&alloc::sync::Arc<dyn narf_filesystem::MmapLifetime>>,
+    ) {
+        if crate::mapped_file::unsplittable_lock_held_for_test(racer_space()) {
+            LOCK_SEEN.fetch_or(1, core::sync::atomic::Ordering::AcqRel);
+        }
+    }
+    fn mmap_max_prot(&self, _offset: u64) -> u32 {
+        if crate::mapped_file::unsplittable_lock_held_for_test(racer_space()) {
+            LOCK_SEEN.fetch_or(2, core::sync::atomic::Ordering::AcqRel);
+        }
+        7
+    }
+}
+
+/// Run `body` with a [`Racer`] fd and two device pages behind it.
+fn with_racer(body: impl FnOnce(u64) -> Result<(), &'static str>) -> TestResult {
+    let mut frames = alloc::vec::Vec::new();
+    for _ in 0..2 {
+        match narf_memory::alloc_frame() {
+            Ok(frame) => frames.push(frame.start_address().raw()),
+            Err(_) => {
+                for &phys in &frames {
+                    narf_memory::free_frame(narf_memory::PhysFrame::new(
+                        narf_memory::PhysAddr::new(phys),
+                    ));
+                }
+                return TestResult::Skip("device frame allocation failed");
+            }
+        }
+    }
+    *RACER_FRAMES.lock() = frames.clone();
+    *RACE_RING.lock() = None;
+    RACED.store(0, core::sync::atomic::Ordering::Release);
+    RACER_NO_SPLIT.store(false, core::sync::atomic::Ordering::Release);
+    LOCK_SEEN.store(0, core::sync::atomic::Ordering::Release);
+    let result = with_perf_mmap_fixture(0, || {
+        let racer = crate::fd::install(
+            FAKE_TASK,
+            crate::fd::FdEntry {
+                ops: alloc::sync::Arc::new(Racer),
+                offset: 0,
+                flags: 0,
+                status_flags: 2, // O_RDWR
+            },
+        )
+        .ok_or("fd install failed")? as u64;
+        let result = body(racer);
+        let _ = call(Syscall::Close.raw(), a0(racer));
+        result
+    });
+    RACER_FRAMES.lock().clear();
+    for phys in frames {
+        narf_memory::free_frame(narf_memory::PhysFrame::new(narf_memory::PhysAddr::new(
+            phys,
+        )));
+    }
+    result
+}
+
+/// `mmap_region` asks `vm_ops->may_split` of what a MAP_FIXED mapping
+/// replaces and inserts the new VMA under one `mmap_write_lock`. NARF
+/// prepares the new mapping's backing between the two, so the publication
+/// asks again under its VMA transaction: a ring a sibling maps into the
+/// range's end in that window is refused, not cut, and stays whole.
+fn smoke_abi_perf_mmap_fixed_split_window() -> TestResult {
+    const MAP_FIXED: u64 = 0x10;
+    const MAP_ANONYMOUS: u64 = 0x20;
+    const PROT_READ: u64 = 1;
+    with_racer(|racer| {
+        let perf = open_ring_event()?;
+        let hole = mapped(
+            call(
+                Syscall::Mmap.raw(),
+                SyscallArgs {
+                    arg0: 0,
+                    arg1: 5 * PAGE,
+                    arg2: PROT_READ_WRITE,
+                    arg3: MAP_PRIVATE | MAP_ANONYMOUS,
+                    arg4: u64::MAX,
+                    arg5: 0,
+                },
+            ),
+            "anonymous mmap failed",
+        )? as u64;
+        if call(Syscall::Munmap.raw(), a1(hole, 5 * PAGE)) != Some(0) {
+            return Err("munmap of the hole failed");
+        }
+        *RACE_RING.lock() = Some((perf, hole + PAGE));
+        let fixed = call(
+            Syscall::Mmap.raw(),
+            SyscallArgs {
+                arg0: hole,
+                arg1: 2 * PAGE,
+                arg2: PROT_READ_WRITE,
+                arg3: MAP_SHARED | MAP_FIXED,
+                arg4: racer,
+                arg5: 0,
+            },
+        );
+        if RACED.load(core::sync::atomic::Ordering::Acquire) != (hole + PAGE) as i64 {
+            return Err("the sibling's ring was not mapped in the window");
+        }
+        if fixed != Some(EINVAL) {
+            return Err("a MAP_FIXED mapping cut a ring mapped after its first split check");
+        }
+        if call(Syscall::MProtect.raw(), a2(hole, PAGE, PROT_READ)) != Some(ENOMEM) {
+            return Err("the refused MAP_FIXED mapping left something mapped");
+        }
+        if call(Syscall::Munmap.raw(), a1(hole + PAGE, PAGE)) != Some(EINVAL) {
+            return Err("the ring was not left whole");
+        }
+        unmap_ring((hole + PAGE) as i64, 3)?;
+        let _ = call(Syscall::Close.raw(), a0(perf));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_fixed_split_window);
+
+/// `mprotect` checks for unsplittable mappings and changes protections with
+/// the address space's unsplittable lock held throughout, and a mapping
+/// that refuses splits is published under it, so neither can come between
+/// the other's check and change. A mapping that may be split takes no lock.
+fn smoke_abi_perf_mmap_unsplittable_lock() -> TestResult {
+    const PROT_READ: u64 = 1;
+    with_racer(|racer| {
+        let map = || {
+            call(
+                Syscall::Mmap.raw(),
+                SyscallArgs {
+                    arg0: 0,
+                    arg1: 2 * PAGE,
+                    arg2: PROT_READ_WRITE,
+                    arg3: MAP_SHARED,
+                    arg4: racer,
+                    arg5: 0,
+                },
+            )
+        };
+        let plain = mapped(map(), "a device mmap failed")?;
+        if LOCK_SEEN.swap(0, core::sync::atomic::Ordering::AcqRel) & 1 != 0 {
+            return Err("a mapping that may be split was published under the lock");
+        }
+        RACER_NO_SPLIT.store(true, core::sync::atomic::Ordering::Release);
+        let whole = mapped(map(), "an unsplittable device mmap failed")?;
+        if LOCK_SEEN.swap(0, core::sync::atomic::Ordering::AcqRel) & 1 == 0 {
+            return Err("a mapping that refuses splits was published without the lock");
+        }
+        if call(Syscall::MProtect.raw(), a2(plain as u64, PAGE, PROT_READ)) != Some(0) {
+            return Err("mprotect of a device page failed");
+        }
+        if LOCK_SEEN.swap(0, core::sync::atomic::Ordering::AcqRel) & 2 == 0 {
+            return Err("mprotect changed protections without the lock");
+        }
+        unmap_ring(whole, 2)?;
+        unmap_ring(plain, 2)?;
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_unsplittable_lock);

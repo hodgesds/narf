@@ -2793,9 +2793,18 @@ on; `madvise`'s flag-changing advice (`MADV_NORMAL`, `MADV_SEQUENTIAL`,
 (`MappingOwner::madvise`) so that only a change to part of one is refused,
 ahead of any hole's `ENOMEM`; `mbind` binds the range up to a row whose policy
 would change (a strict `EIO` still wins); `mseal` seals the range up to an
-unsealed one. The `MAP_FIXED` and `mprotect` checks run before their VMA
-transaction, so a cut of a mapping a `CLONE_VM` peer maps between the check
-and the replacement is not refused.
+unsealed one. Linux asks and splits under one `mmap_write_lock`; here each
+check runs where nothing can put a `no_split` row in the range between it
+and the change. `munmap`, `shmat(SHM_REMAP)`, `mremap`, `mbind` and `mseal`
+check under the VMA transaction they change in, and a destructive `MAP_FIXED`
+`mmap` checks again under the transaction it publishes in, since it prepares
+the new backing between the two. `mprotect` cannot hold the transaction,
+which the address space takes inside each change, so it holds
+`mapped_file::with_unsplittable_lock` (a per-address-space lock ordered after
+a SysV mapping transaction and before the VMA transaction) from its check to
+its last change; every publication of a `no_split` row (an `mmap` of a file
+whose `mmap_vm_flags` set it) and every `mremap` that may move one take that
+lock around their VMA transaction.
 
 Memory's fork hook withholds a `dont_copy` owner row, and with it the
 mapping's lifetime owner, from the child and records the range. Every `clone_for_fork` caller that publishes a child

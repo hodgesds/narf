@@ -650,6 +650,8 @@ type MappingOwners = Arc<MappingOwnerTable>;
 struct MappingOwnerTable {
     rows: IrqSafeSpinLock<Vec<MappingOwner>>,
     futex_view: futex_index::View,
+    /// See [`with_unsplittable_lock`]. Taken before the VMA transaction.
+    unsplittable: IrqSafeSpinLock<()>,
 }
 
 impl MappingOwnerTable {
@@ -657,6 +659,7 @@ impl MappingOwnerTable {
         Self {
             rows: IrqSafeSpinLock::new(Vec::new()),
             futex_view: futex_index::View::new(),
+            unsplittable: IrqSafeSpinLock::new(()),
         }
     }
 
@@ -4775,6 +4778,32 @@ pub(crate) fn unsplittable_cuts(
         Some(_) => [first, second],
         None => [second, None],
     }
+}
+
+/// Run `body` with the address space's `no_split` rows held in place.
+///
+/// Linux asks `vm_ops->may_split` and makes the split under one
+/// `mmap_write_lock`, so no VMA a refusal protects can arrive between the
+/// two. Most NARF operations ask under the VMA transaction they then make
+/// their change in (`munmap`, `MAP_FIXED`, `shmat(SHM_REMAP)`, `mremap`,
+/// `mbind`, `mseal`), and every `no_split` row is published or moved under
+/// one too. `mprotect` cannot: the address space takes that transaction
+/// itself, after the check. So `mprotect` holds this lock from its check to
+/// its last change, and `mmap` of a mapping that refuses splits and an
+/// `mremap` that may move one take it around their VMA transaction.
+///
+/// Order: a SysV mapping transaction, then this lock, then the VMA
+/// transaction.
+pub(crate) fn with_unsplittable_lock<R>(address_space_id: u64, body: impl FnOnce() -> R) -> R {
+    let owners = mapping_owners(address_space_id);
+    let _held = owners.unsplittable.lock();
+    body()
+}
+
+/// Whether another holds the address space's [`with_unsplittable_lock`].
+pub(crate) fn unsplittable_lock_held_for_test(address_space_id: u64) -> bool {
+    existing_mapping_owners(address_space_id)
+        .is_some_and(|owners| owners.unsplittable.try_lock().is_none())
 }
 
 /// Whether an operation on `[start, end)` would cut a `no_split` row:

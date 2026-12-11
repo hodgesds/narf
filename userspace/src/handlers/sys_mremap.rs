@@ -349,6 +349,20 @@ fn split_refusal(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The VMA transaction an `mremap` runs in. One that may move a mapping
+/// that refuses splits also holds the lock `mprotect` checks for such
+/// mappings under ([`crate::mapped_file::with_unsplittable_lock`]), so a ring
+/// cannot move into the ends of a range `mprotect` has cleared.
+fn mremap_transaction<R>(as_ref: &AddressSpace, flags: u64, body: impl FnOnce() -> R) -> R {
+    if flags & (MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
+        crate::mapped_file::with_unsplittable_lock(as_ref.identity(), || {
+            as_ref.with_vma_transaction(body)
+        })
+    } else {
+        as_ref.with_vma_transaction(body)
+    }
+}
+
 fn mremap_core_limited(
     as_ref: &AddressSpace,
     old_addr: u64,
@@ -381,7 +395,7 @@ fn mremap_core_limited(
         // admission, target replacement, and relocation share one VMA
         // transaction, so EAGAIN leaves the target untouched.
         let mut shared_owner_managed = false;
-        let moved = as_ref.with_vma_transaction(|| {
+        let moved = mremap_transaction(as_ref, flags, || {
             // Keep source lookup and every mutation under one Linux-style
             // mmap-write transaction. A CLONE_VM peer cannot replace the VMA
             // between validation and the fixed punch.
@@ -548,7 +562,7 @@ fn mremap_core_limited(
     let shm_transaction = shm_mapping_transaction(as_key);
     let _shm_guard = shm_transaction.lock();
 
-    let moved = as_ref.with_vma_transaction(|| {
+    let moved = mremap_transaction(as_ref, flags, || {
         // NARF's region table is the VMA authority. Keep source validation and
         // every accepted operation atomic with CLONE_VM peers.
         let old_end = old_addr.checked_add(old_len).ok_or(EFAULT)?;

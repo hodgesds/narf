@@ -11631,7 +11631,27 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 /// (`perf_mmap_may_split`): `mprotect_fixup` leaves such a VMA alone when its
 /// flags would not change, and otherwise its split is EINVAL after that VMA's
 /// own `VM_MAYWRITE` and MDWE checks and the change of the VMAs before it.
+///
+/// Linux makes those checks and changes under one `mmap_write_lock`. The
+/// address space takes its VMA transaction inside each change here, so the
+/// whole call holds [`crate::mapped_file::with_unsplittable_lock`] instead:
+/// a CLONE_VM sibling cannot map or move a perf ring into the range's ends
+/// between the check and the change that would cut it.
 fn mprotect_core(
+    as_ref: &Arc<AddressSpace>,
+    base: VirtAddr,
+    len: u64,
+    prot: u32,
+    key: Option<u8>,
+) -> Result<(), i64> {
+    crate::mapped_file::with_unsplittable_lock(as_ref.identity(), || {
+        mprotect_unsplit(as_ref, base, len, prot, key)
+    })
+}
+
+/// [`mprotect_core`] with the address space's unsplittable mappings held in
+/// place.
+fn mprotect_unsplit(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
     len: u64,
