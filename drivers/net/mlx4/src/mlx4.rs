@@ -287,9 +287,18 @@ struct DatapathState {
     db_rec: DmaBuffer,
     /// RX staging pool (one slot per RQ WQE).
     rx_pool: DmaBuffer,
-    /// TX staging pool (one slot per SQ WQE).
+    /// TX staging pool (one slot per SQ WQE) — only the copy path
+    /// (module KABI + control frames) stages here; zero-copy TX DMAs
+    /// straight from the frame's own pages.
     tx_pool: DmaBuffer,
     tx_slots: TxSlotPool,
+    /// Owned frames posted zero-copy, held by SQ WQE index until the
+    /// completion retires the WQE. The HCA DMAs from the frame's pages
+    /// (the physical MR covers all memory), so it must outlive the send;
+    /// dropping it on completion frees the buffer and returns its byte
+    /// charge. `None` for a copy-path slot.
+    #[cfg(feature = "builtin")]
+    tx_frames: Vec<Option<Frame>>,
     /// SQ producer index (WQE count) and RX producer index.
     sq_prod: u32,
     rx_prod: u32,
@@ -1214,6 +1223,8 @@ impl Mlx4Eth {
             rx_pool,
             tx_pool,
             tx_slots: TxSlotPool::new(depth),
+            #[cfg(feature = "builtin")]
+            tx_frames: (0..depth).map(|_| None).collect(),
             sq_prod: 0,
             rx_prod: depth as u32,
             cq_cons: 0,
@@ -1456,6 +1467,11 @@ impl Mlx4Eth {
                         {
                             tx_done.0 += 1;
                             tx_done.1 += u64::from(bytes);
+                            // Drop the zero-copy frame this WQE sent (None for
+                            // a copy-path slot): frees its buffer and returns
+                            // the sending connection's byte charge.
+                            let slot = usize::from(cqe.wqe_index) & (self.queue_depth() - 1);
+                            dp.tx_frames[slot] = None;
                         }
                         #[cfg(feature = "module")]
                         {
@@ -1615,6 +1631,58 @@ impl Mlx4Eth {
         dp.as_ref().map_or(0, |dp| dp.tx_slots.free() as u32)
     }
 
+    /// Zero-copy post: point the WQE's data segment at the frame's own DMA
+    /// pages (the physical MR covers all memory) instead of copying into a
+    /// staging slot, and hold the frame by WQE index until its completion.
+    /// Returns the frame on failure so the caller can requeue it.
+    /// Serialized by `tx_busy`.
+    // The frame is handed back by value on refusal (for `dev_requeue_skb`),
+    // as the trait's `try_xmit_requeue` is; boxing it would allocate on the
+    // hot path.
+    #[allow(clippy::result_large_err)]
+    fn post_tx_zc(&self, frame: Frame, csum: bool) -> Result<u32, (Mlx4Error, Frame)> {
+        let _busy = match Busy::enter(&self.tx_busy) {
+            Some(b) => b,
+            None => return Err((Mlx4Error::TxSlotsExhausted, frame)),
+        };
+        let len = frame.len();
+        let depth = self.queue_depth();
+        let data_addr = frame.buf().dma_addr_at(u64::from(frame.offset())).raw();
+        let (own, qpn, dst, data_lkey) = {
+            let mut dp = self.datapath.lock();
+            let dp = match dp.as_mut() {
+                Some(dp) => dp,
+                None => return Err((Mlx4Error::NoDatapath, frame)),
+            };
+            let wqe_idx = dp.sq_prod;
+            if dp.tx_slots.claim(wqe_idx, len as u16).is_none() {
+                return Err((Mlx4Error::TxSlotsExhausted, frame));
+            }
+            let own = (wqe_idx & depth as u32) != 0;
+            let dst = dp.sq_slot_cpu(wqe_idx);
+            let data_lkey = dp.data_lkey;
+            let qpn = dp.qp_number;
+            dp.sq_prod = dp.sq_prod.wrapping_add(1);
+            dp.tx_frames[wqe_idx as usize & (depth - 1)] = Some(frame);
+            (own, qpn, dst, data_lkey)
+        };
+        let wqe = wqe::build_tx_wqe(own, csum, data_addr, data_lkey, len);
+        // Publish address/key/count before the control ownership word, as the
+        // copy path does. SAFETY: TX holds exclusive publication rights to
+        // this coherent TXBB; the claimed slot cannot be reused until its CQE.
+        unsafe {
+            core::ptr::copy_nonoverlapping(wqe.as_ptr().add(20), dst.add(20), wqe.len() - 20);
+            core::sync::atomic::fence(Ordering::Release);
+            core::ptr::copy_nonoverlapping(wqe.as_ptr().add(4), dst.add(4), 16);
+            core::sync::atomic::fence(Ordering::Release);
+            core::ptr::write_volatile(
+                dst.cast::<u32>(),
+                core::ptr::read_unaligned(wqe.as_ptr().cast::<u32>()),
+            );
+        }
+        Ok(qpn)
+    }
+
     /// Post one frame, ring the doorbell, and report its bytes to BQL. A
     /// full SQ is reported busy so the caller back-pressures (requeues or
     /// stops) rather than dropping; a real error is a hard drop.
@@ -1655,29 +1723,42 @@ impl narf_net::txq::TxBackpressure for Mlx4Eth {
         frame: Frame,
         meta: narf_net::TxMeta,
     ) -> Result<(), narf_net::txq::TxRefusal> {
-        self.xmit_one(frame.payload(), meta.csum_l4.is_some())
+        let len = frame.len();
+        match self.post_tx_zc(frame, meta.csum_l4.is_some()) {
+            Ok(qpn) => {
+                self.ring_tx_doorbell(qpn);
+                self.tx_queue.sent(len, || self.tx_free_descs());
+                Ok(())
+            }
+            Err((Mlx4Error::TxSlotsExhausted, _)) => {
+                self.tx_queue.refused();
+                Err(narf_net::txq::TxRefusal::Busy)
+            }
+            Err(_) => Err(narf_net::txq::TxRefusal::Dropped),
+        }
     }
     /// The qdisc's direct path: a busy frame is handed back so it is
-    /// requeued (`dev_requeue_skb`) rather than lost. `post_tx` fails at the
-    /// slot claim before touching the frame, so the returned frame is intact.
+    /// requeued (`dev_requeue_skb`) rather than lost. `post_tx_zc` fails at
+    /// the slot claim before taking the frame, so the returned frame is
+    /// intact.
     fn try_xmit_requeue(
         &self,
         _q: u16,
         frame: Frame,
         meta: narf_net::TxMeta,
     ) -> Result<(), (narf_net::txq::TxRefusal, Option<Frame>)> {
-        match self.post_tx(frame.payload(), meta.csum_l4.is_some()) {
+        let len = frame.len();
+        match self.post_tx_zc(frame, meta.csum_l4.is_some()) {
             Ok(qpn) => {
                 self.ring_tx_doorbell(qpn);
-                self.tx_queue
-                    .sent(frame.len(), || self.tx_free_descs());
+                self.tx_queue.sent(len, || self.tx_free_descs());
                 Ok(())
             }
-            Err(Mlx4Error::TxSlotsExhausted) => {
+            Err((Mlx4Error::TxSlotsExhausted, frame)) => {
                 self.tx_queue.refused();
                 Err((narf_net::txq::TxRefusal::Busy, Some(frame)))
             }
-            Err(_) => Err((narf_net::txq::TxRefusal::Dropped, None)),
+            Err((_, _)) => Err((narf_net::txq::TxRefusal::Dropped, None)),
         }
     }
     fn try_xmit_copy(
