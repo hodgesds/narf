@@ -42,6 +42,7 @@ pub mod databuf;
 pub mod decompress_cache;
 pub(crate) mod device_opts;
 pub mod dir;
+pub(crate) mod discard;
 pub mod extent;
 pub mod format;
 pub mod harness;

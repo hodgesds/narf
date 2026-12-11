@@ -1133,6 +1133,77 @@ impl crate::BlockQueue for PolicyQueue {
     fn supports_sg(&self) -> bool {
         self.inner.supports_sg()
     }
+    /// The sync [`PolicyGuard`] `trim`, queued: the same write gate, the
+    /// same `discard_max_bytes` pieces, each accounted as its own request.
+    /// The pieces go out one after another, so one large discard never has
+    /// the whole device queue to itself.
+    fn discard(&self, range: crate::LbaRange) -> crate::BoxedResult {
+        if !permits_write(self.disk, self.dev, self.write_parent) {
+            refuse_write(
+                self.name,
+                &self.warned,
+                range.start,
+                u32::try_from(range.blocks).unwrap_or(u32::MAX),
+            );
+            return crate::queue::ready_result(Err(crate::BlockError::PermissionDenied));
+        }
+        if self.discard_disabled(crate::BlockOp::Trim) {
+            return crate::queue::ready_result(Err(crate::BlockError::IOError));
+        }
+        let knobs = self
+            .knobs
+            .as_ref()
+            .filter(|k| self.staged && k.ready())
+            .cloned();
+        let pieces = match &knobs {
+            Some(k) => discard_pieces(k, self.start_sector, range),
+            None => alloc::vec![range.blocks],
+        };
+        let inner = self.inner.clone();
+        let accounting = self.accounting.clone();
+        let bytes_per_block = self.bytes_per_block;
+        Box::pin(async move {
+            let mut at = range.start;
+            for blocks in pieces {
+                let io = accounting.start(Operation::Discard, blocks * bytes_per_block);
+                let piece = crate::LbaRange { start: at, blocks };
+                let result = io.finish(inner.discard(piece).await);
+                if let Some(k) = &knobs {
+                    k.note_completion();
+                }
+                result?;
+                at += blocks;
+            }
+            Ok(())
+        })
+    }
+    fn supports_discard(&self) -> bool {
+        self.inner.supports_discard()
+    }
+}
+
+/// The block counts `range` is discarded in: `discard_max_bytes` pieces cut
+/// on discard-granule boundaries (`__bio_split_discard`), or the whole range
+/// when a cut would fall inside a logical block. `start_sector` is the
+/// submitting window's first 512-byte sector on the disk.
+fn discard_pieces(
+    k: &crate::knobs::QueueKnobs,
+    start_sector: u64,
+    range: crate::LbaRange,
+) -> Vec<u64> {
+    let lbs = u64::from(k.logical_block_sectors());
+    let lengths = crate::knobs::split_discard(
+        start_sector + range.start * lbs,
+        range.blocks * lbs,
+        k.max_discard_sectors(),
+        k.discard_granularity_sectors(),
+        k.logical_block_sectors() * 512,
+    );
+    if lengths.iter().all(|n| n % lbs == 0) {
+        lengths.into_iter().map(|n| n / lbs).collect()
+    } else {
+        alloc::vec![range.blocks]
+    }
 }
 
 impl BlockDeviceSync for PolicyGuard {
@@ -1253,21 +1324,12 @@ impl BlockDeviceSync for PolicyGuard {
                 // `discard_max_bytes` = 0: `submit_bio_noacct` refuses.
                 return Err(BlockIoError::DriverError);
             }
-            let lbs = u64::from(k.logical_block_sectors());
-            let lengths = crate::knobs::split_discard(
-                self.start_sector() + lba * lbs,
-                n_blocks * lbs,
-                k.max_discard_sectors(),
-                k.discard_granularity_sectors(),
-                k.logical_block_sectors() * 512,
-            );
-            let blocks: Vec<u64> = if lengths.iter().all(|n| n % lbs == 0) {
-                lengths.into_iter().map(|n| n / lbs).collect()
-            } else {
-                alloc::vec![n_blocks]
+            let range = crate::LbaRange {
+                start: lba,
+                blocks: n_blocks,
             };
             let mut at = lba;
-            for n in blocks {
+            for n in discard_pieces(k, self.start_sector(), range) {
                 let result = self
                     .transfer(Operation::Discard, n)
                     .finish(self.inner.trim(at, n));

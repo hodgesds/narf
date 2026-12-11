@@ -1006,7 +1006,7 @@ pub struct IdentifyController {
     /// Volatile Write Cache (byte 525): bit 0 = a volatile write cache is
     /// present, so completed writes are durable only after a Flush.
     pub vwc: u8,
-    /// Optional NVM Command Support (bytes 256..258). Bit 2 = the
+    /// Optional NVM Command Support (bytes 520..522). Bit 2 = the
     /// Dataset Management command, bit 3 = the Write Zeroes command
     /// (see [`ONCS_DATASET_MGMT`] / [`ONCS_WRITE_ZEROES`]).
     pub oncs: u16,
@@ -1020,6 +1020,36 @@ pub const ONCS_DATASET_MGMT: u16 = 1 << 2;
 /// (NVM Command Set Specification, Write Zeroes command; the WZSL
 /// field's semantics key off this bit).
 pub const ONCS_WRITE_ZEROES: u16 = 1 << 3;
+
+/// Controllers, by PCI vendor and device, that advertise Write Zeroes but
+/// must not be sent it. From Linux `drivers/nvme/host/pci.c`,
+/// `nvme_id_table` entries with `NVME_QUIRK_DISABLE_WRITE_ZEROES`
+/// (v7.1-rc5, ecd997b0189a).
+const BROKEN_WRITE_ZEROES: [(u16, u16); 19] = [
+    (0x8086, 0xf1a5), // Intel 600P/P3100
+    (0x8086, 0x5845), // QEMU's older emulated controller
+    (0x144d, 0xa822), // Samsung PM1725a
+    (0x144d, 0xa80b), // Samsung PM9B1
+    (0x144d, 0xa809), // Samsung MZALQ256HBJD
+    (0x1987, 0x5019), // Phison E19
+    (0x1987, 0x5021), // Phison E21
+    (0x1c5c, 0x1504), // SK Hynix PC400
+    (0x1c5c, 0x1d59), // SK Hynix BC901
+    (0x15b7, 0x2001), // SanDisk Skyhawk
+    (0x1d97, 0x2263), // SPCC
+    (0x1cc4, 0x6303), // UMIS RPJTJ512MGE1QDY
+    (0x1cc4, 0x6302), // UMIS RPJTJ256MGE1QDY
+    (0x2646, 0x5018), // Kingston OM8SFP4xxxxP
+    (0x2646, 0x5016), // Kingston OM3PGP4xxxxP
+    (0x2646, 0x501a), // Kingston OM8PGP4xxxxP
+    (0x2646, 0x501b), // Kingston OM8PGP4xxxxQ
+    (0x2646, 0x501e), // Kingston OM3PGP4xxxxQ
+    (0x2646, 0x502f), // Kingston OM3SGP4xxxxK
+];
+
+fn write_zeroes_is_broken(vendor: u16, device: u16) -> bool {
+    BROKEN_WRITE_ZEROES.contains(&(vendor, device))
+}
 
 /// What [`Controller::reset_recover`] found after re-identification.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1248,6 +1278,8 @@ impl Controller {
             primary_nsid: self.primary_nsid,
             max_transfer: self.max_transfer,
             vwc: self.has_volatile_write_cache(),
+            dataset_mgmt: self.supports_dataset_mgmt(),
+            write_zeroes: self.supports_write_zeroes(),
             bar: self.bar0_region.map_or(0, |b| b.phys.raw()),
         }));
     }
@@ -1267,10 +1299,13 @@ impl Controller {
     }
 
     /// Identify Controller ONCS bit 3: the controller supports the
-    /// Write Zeroes command.
+    /// Write Zeroes command, and is not one known to get it wrong.
     pub fn supports_write_zeroes(&self) -> bool {
         self.identify
             .is_some_and(|i| i.oncs & ONCS_WRITE_ZEROES != 0)
+            && !self
+                .device
+                .is_some_and(|d| write_zeroes_is_broken(d.id.vendor, d.id.device))
     }
 
     /// NVMe Dataset Management (I/O opcode 0x09) with the Deallocate
@@ -1364,14 +1399,7 @@ impl Controller {
             // Publish the list before the SQE + doorbell that let
             // the controller fetch it.
             compiler_fence(Ordering::Release);
-            let mut sqe = Sqe::zero();
-            sqe.cdw0 = IoOpcode::DatasetMgmt as u32;
-            sqe.nsid = ns.nsid;
-            sqe.prp1 = page_dma;
-            // CDW10 bits[7:0] = number of ranges, 0-based (Figure 39).
-            sqe.cdw10 = (chunk.len() - 1) as u32;
-            // CDW11 bit 2 = Attribute – Deallocate (Figure 40).
-            sqe.cdw11 = DSM_CDW11_DEALLOCATE;
+            let sqe = req::dsm_sqe(ns.nsid, page_dma, chunk.len());
             // The range-list page is persistent DMA memory that
             // outlives the command.
             self.submit_io_sync(sqe, CmdResources::default())?;
@@ -1420,15 +1448,7 @@ impl Controller {
         let mut left = n_blocks;
         while left > 0 {
             let n = core::cmp::min(left, MAX_WRITE_ZEROES_BLOCKS);
-            let mut sqe = Sqe::zero();
-            sqe.cdw0 = IoOpcode::WriteZeroes as u32;
-            sqe.nsid = ns.nsid;
-            // CDW10/11 = SLBA (64-bit, little-endian split).
-            sqe.cdw10 = (at & 0xFFFF_FFFF) as u32;
-            sqe.cdw11 = (at >> 32) as u32;
-            // CDW12 bits[15:0] = NLB, 0-based (Figure 73).
-            sqe.cdw12 = (n - 1) as u32;
-            // Write Zeroes carries no data pointer.
+            let sqe = req::write_zeroes_sqe(ns.nsid, at, n as u32);
             self.submit_io_sync(sqe, CmdResources::default())?;
             at += n;
             left -= n;
@@ -4210,8 +4230,8 @@ unsafe fn parse_identify(buf: &DmaBuffer) -> IdentifyController {
         rtd3e: unsafe { core::ptr::read_volatile(base.add(88) as *const u32) },
         // SAFETY: byte 525 of the same page.
         vwc: unsafe { core::ptr::read_volatile(base.add(525)) },
-        // SAFETY: bytes 256..258 of the same page, 2-aligned.
-        oncs: read_u16(256),
+        // Not bytes 256..258: those are OACS, the optional ADMIN commands.
+        oncs: read_u16(520),
     }
 }
 
@@ -4443,13 +4463,13 @@ impl BlockDevice for NvmeBlockDevice {
     }
     async fn discard(&self, r: LbaRange) {
         // Fire-and-forget at the trait, but the Dataset Management
-        // command (AD=1) is really issued whenever the controller
-        // supports it; an error is dropped here and surfaces on the
-        // `submit` path (`BlockOp::Trim`), as with `SyncBlock`. A
-        // controller without ONCS Dataset Management never has
-        // Discard advertised, so no caller can be misled into
+        // command (AD=1) is really issued, on the submitting CPU's I/O
+        // queue, whenever the controller supports it; an error is dropped
+        // here and surfaces on the `submit` path (`BlockOp::Trim`), as
+        // with `SyncBlock`. A controller without ONCS Dataset Management
+        // never has Discard advertised, so no caller can be misled into
         // believing a range was deallocated when it was not (#927).
-        let _ = nvme_discard_primary(&[r]);
+        let _ = primary_queue().discard(r).await;
     }
     fn cancel(&self, tag: u64) -> impl Future<Output = CancelResult> + Send {
         primary_queue().cancel(tag)
@@ -4462,52 +4482,6 @@ fn primary_queue() -> req::NvmeQueue {
     req::NvmeQueue { instance: 0, nsid }
 }
 
-/// Dataset Management (Deallocate) of `blocks` LBAs at `lba` of namespace
-/// `nsid` on controller `instance` — the queue's `BlockOp::Trim`. A
-/// controller without ONCS Dataset Management fails it
-/// (`NvmeError::NotImplemented` → `IOError`), never a silent success.
-fn nvme_discard_ns(instance: u32, nsid: u32, lba: u64, blocks: u32) -> Result<(), BlockError> {
-    let slot = slot_of(instance).ok_or(BlockError::DeviceRemoved)?;
-    let ctrl = acquire_live(slot)?;
-    run_with_replay(slot, ctrl, "discard", |ctrl| {
-        let ns = ctrl.ns_geom(nsid).ok_or(NvmeError::NamespaceUnusable)?;
-        ctrl.dataset_mgmt_ns(
-            ns,
-            &[LbaRange {
-                start: lba,
-                blocks: blocks as u64,
-            }],
-        )
-    })
-    .map_err(map_nvme_err)
-}
-
-/// Write Zeroes of `blocks` LBAs at `lba` of namespace `nsid` on controller
-/// `instance` — the queue's `BlockOp::WriteZeroes`.
-fn nvme_write_zeroes_ns(instance: u32, nsid: u32, lba: u64, blocks: u32) -> Result<(), BlockError> {
-    let slot = slot_of(instance).ok_or(BlockError::DeviceRemoved)?;
-    let ctrl = acquire_live(slot)?;
-    run_with_replay(slot, ctrl, "write-zeroes", |ctrl| {
-        let ns = ctrl.ns_geom(nsid).ok_or(NvmeError::NamespaceUnusable)?;
-        ctrl.write_zeroes_ns(ns, lba, blocks as u64)
-    })
-    .map_err(map_nvme_err)
-}
-
-/// Take `slot`'s gate on a live controller: one left dead by an earlier
-/// request (its replays ran out, or the reset at the timeout failed) is
-/// reset again first (see `recover_slot`), the guard dropped and retaken
-/// around the recovery, which takes the gate itself.
-fn acquire_live(slot: &'static InstalledController) -> Result<ControllerGuard, BlockError> {
-    let ctrl = acquire(slot).map_err(map_nvme_err)?;
-    if !ctrl.is_dead() {
-        return Ok(ctrl);
-    }
-    drop(ctrl);
-    recover_slot(slot.instance).map_err(map_nvme_err)?;
-    acquire(slot).map_err(map_nvme_err)
-}
-
 /// Request buffers kept alive forever because a timed-out command might
 /// still DMA into them (see [`retain_buffer_while_device_live`]).
 static RETAINED_IO_BUFFERS: AtomicU64 = AtomicU64::new(0);
@@ -4516,24 +4490,6 @@ static RETAINED_IO_BUFFERS: AtomicU64 = AtomicU64::new(0);
 /// from being recycled.
 pub fn retained_io_buffers() -> u64 {
     RETAINED_IO_BUFFERS.load(Ordering::Relaxed)
-}
-
-/// Dataset Management (Deallocate) over `ranges` of the primary
-/// namespace of controller instance 0 — the async `discard` path.
-fn nvme_discard_primary(ranges: &[LbaRange]) -> Result<(), BlockError> {
-    let slot = slot_of(0).ok_or(BlockError::DeviceRemoved)?;
-    let mut ctrl = acquire(slot).map_err(map_nvme_err)?;
-    if ctrl.is_dead() {
-        // Same dead-controller recovery as the submit path.
-        drop(ctrl);
-        recover_slot(0).map_err(map_nvme_err)?;
-        ctrl = probed_controller().ok_or(BlockError::DeviceRemoved)?;
-    }
-    run_with_replay(slot, ctrl, "discard", |ctrl| {
-        let ns = ctrl.primary_geom();
-        ctrl.dataset_mgmt_ns(ns, ranges)
-    })
-    .map_err(map_nvme_err)
 }
 
 fn map_nvme_err(e: NvmeError) -> BlockError {
@@ -5078,11 +5034,6 @@ fn controller_at(instance: u32) -> Option<ControllerGuard> {
     // stall was logged by `acquire`, and every caller already treats
     // `None` as "cannot be served".
     slot_of(instance).and_then(|slot| acquire(slot).ok())
-}
-
-/// Exclusive access to the first controller (`nvme0`).
-fn probed_controller() -> Option<ControllerGuard> {
-    controller_at(0)
 }
 
 /// Instance 0's slot address, or `None` before probe. Test hook for the

@@ -75,6 +75,7 @@ n_blocks)` override issues the hardware deallocation command (NVMe
 Dataset Management, ATA DATA SET MANAGEMENT/TRIM, SCSI UNMAP). The
 trait default `trim` errors, `submit` with `BlockOp::Trim` forwards to
 `trim` and surfaces that error, and the fire-and-forget `discard()`
+goes to the device's queue when that carries discards (§3.4) and else
 forwards only on trim-capable devices. A device must never advertise
 Discard for a no-op trim: filesystems would record blocks as freed
 while the device still holds them. Wrappers forward `supports_trim`
@@ -199,6 +200,8 @@ pub trait BlockQueue: Send + Sync {
     fn flush(&self) -> BoxedResult;
     fn cancel(&self, tag: u64) -> BoxedCancel;
     fn in_flight(&self) -> usize;                     // requests at the device (diagnostic)
+    fn discard(&self, range: LbaRange) -> BoxedResult;        // no buffer; the default refuses
+    fn supports_discard(&self) -> bool { false }              // whether `discard` carries requests
 }
 
 pub struct QueueLimits {                              // Linux `struct queue_limits`
@@ -212,7 +215,15 @@ pub struct QueueLimits {                              // Linux `struct queue_lim
 `flush_result` / `cancel` go through it and return pending futures, so
 N tasks have N requests at the device at once. Without a queue the
 request is performed synchronously inside `submit`, one per device at a
-time, as before. Wrappers forward the queue with their own contract
+time, as before. `SyncBlock::discard` uses `BlockQueue::discard` when the
+queue carries discards (`supports_discard`) and waits in I/O wait, its CPU
+free (Linux `blkdev_issue_discard` → `submit_bio_wait`); otherwise it calls
+the synchronous `trim`, which holds the CPU until the device answers. A
+discard names a range, not a buffer, and has no transfer limit: the
+driver's queue issues as many commands as it takes. `PolicyQueue::discard`
+applies the write gate and `discard_max_bytes` and puts the pieces out one
+at a time, each accounted as a request; it does not pass through the
+software stage (§3.8). Wrappers forward the queue with their own contract
 kept: `PartitionBlockDevice` windows it (`OffsetQueue`: range-checked,
 LBA-shifted), `PolicyGuard` gates writes, write-zeroes and trims on it
 exactly as it gates the sync calls (`PolicyQueue`); encrypted / LUKS

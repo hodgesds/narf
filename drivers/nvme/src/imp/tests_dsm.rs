@@ -429,6 +429,88 @@ fn smoke_nvme_write_zeroes_sqe_split() -> TestResult {
 }
 kernel_test_in!("drivers/nvme", smoke_nvme_write_zeroes_sqe_split);
 
+/// The queued path's command (`req::build_discard_sqe`): the same wire
+/// encoding as the sync path's, its range list in a page of its own — all
+/// of it cleared past the one entry — and out-of-range requests refused
+/// before anything is built.
+fn smoke_nvme_queued_discard_sqe() -> TestResult {
+    let Some(fake) = fake_controller(ONCS_DATASET_MGMT, 1_000_000, 1) else {
+        return TestResult::Fail("fake controller allocation failed");
+    };
+    let ns = fake.ctrl.primary_geom();
+    let q = fake.ctrl.io_queues()[0].clone();
+    let Ok((sqe, res)) = super::req::build_discard_sqe(&q, ns, 0x1000, 0x20) else {
+        return TestResult::Fail("a valid discard was refused");
+    };
+    let Some(page) = res.prp_list.as_ref() else {
+        return TestResult::Fail("the command does not own its range list");
+    };
+    if page.dma_addr().raw() == fake.dsm_dma {
+        return TestResult::Fail("a queued discard used the controller's shared range page");
+    }
+    if sqe.cdw0 & 0xFF != 0x09
+        || sqe.nsid != 1
+        || sqe.prp1 != page.dma_addr().raw()
+        || sqe.prp2 != 0
+        || sqe.cdw10 != 0
+        || sqe.cdw11 != 0x4
+        || sqe.cdw12 != 0
+    {
+        return TestResult::Fail("the SQE is not a one-range Deallocate");
+    }
+    let mut expected = vec![0u8; 4096];
+    expected[4] = 0x20;
+    expected[9] = 0x10;
+    // SAFETY: the command's own live 4 KiB coherent page.
+    let list = unsafe { core::slice::from_raw_parts(page.cpu_ptr::<u8>(), 4096) };
+    if list != expected {
+        return TestResult::Fail("the range list is not one entry in a cleared page");
+    }
+    let refused = |lba, n| super::req::build_discard_sqe(&q, ns, lba, n).err();
+    if !matches!(refused(999_990, 11), Some(NvmeError::OutOfRange))
+        || !matches!(refused(u64::MAX, 1), Some(NvmeError::OutOfRange))
+        || !matches!(refused(0, 0), Some(NvmeError::BadTransfer))
+    {
+        return TestResult::Fail("a discard outside the namespace was not refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme", smoke_nvme_queued_discard_sqe);
+
+/// ONCS is bytes 520..522 of Identify Controller. The driver read 256..258,
+/// which is OACS: firmware update (bit 2) passed for Dataset Management and
+/// namespace management (bit 3) for Write Zeroes.
+fn smoke_nvme_oncs_is_not_oacs() -> TestResult {
+    let Ok(page) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+        return TestResult::Skip("coherent alloc unavailable");
+    };
+    let parse = |oacs: u16, oncs: u16| {
+        let p = page.cpu_mut_ptr::<u8>();
+        // SAFETY: a live 4 KiB page only this test uses; both offsets are
+        // 2-aligned and inside it.
+        unsafe {
+            core::ptr::write_bytes(p, 0, 4096);
+            core::ptr::write_volatile(p.add(256) as *mut u16, oacs);
+            core::ptr::write_volatile(p.add(520) as *mut u16, oncs);
+            super::parse_identify(&page).oncs
+        }
+    };
+    if parse(0xFFFF, 0) != 0 {
+        return TestResult::Fail("OACS was taken for ONCS");
+    }
+    if parse(0, ONCS_DATASET_MGMT | ONCS_WRITE_ZEROES) != ONCS_DATASET_MGMT | ONCS_WRITE_ZEROES {
+        return TestResult::Fail("ONCS was not read from byte 520");
+    }
+    // A Phison E19 and a WD SN770.
+    if !super::write_zeroes_is_broken(0x1987, 0x5019)
+        || super::write_zeroes_is_broken(0x15b7, 0x5017)
+    {
+        return TestResult::Fail("the list of broken Write Zeroes controllers is wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme", smoke_nvme_oncs_is_not_oacs);
+
 /// End-to-end on QEMU's second controller (the flush smokes'
 /// scratch disk): the registry's trim advertisement must agree
 /// with the controller's ONCS, a real trim must complete, and the
@@ -459,7 +541,7 @@ fn smoke_nvme_trim_qemu() -> TestResult {
         return TestResult::Fail("async supports() disagrees with the controller's ONCS");
     }
     if !dsm1 {
-        return TestResult::Skip("QEMU controller does not advertise Dataset Management");
+        return TestResult::Fail("QEMU's controller supports Dataset Management");
     }
     let lba = 60u64;
     let mut saved = [0u8; 512];
