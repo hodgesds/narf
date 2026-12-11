@@ -3077,6 +3077,80 @@ fn smoke_ext4_xattr_rejects_like_linux() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_xattr_rejects_like_linux);
 
+/// `check_xattrs` on read: a stored entry whose value overlaps the names
+/// area, whose padded value runs past the block, that carries an
+/// `e_value_inum` on a volume without `ea_inode`, whose name holds a NUL,
+/// or whose `e_value_size` exceeds `EXT4_XATTR_SIZE_MAX` is corruption
+/// (-EFSCORRUPTED), never a value, a skipped entry or a silent miss.
+fn smoke_ext4_xattr_corrupt_entries_rejected_like_linux() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsError;
+    const BS: usize = 1024;
+    // The block's first entry: header, then `e_name_len`, `e_name_index`,
+    // `e_value_offs` (le16), `e_value_inum` (le32), `e_value_size` (le32),
+    // `e_hash`, name.
+    const ENTRY: usize = 32;
+    let device = RamBlockDevice::from_image(512, build_ext4_extent_image(b"xattr"));
+    let (volume, file) = match mount_ext4_data(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    // 128-byte inodes have no in-inode region: this lands in a block.
+    if !matches!(
+        poll_once(file.set_xattr("user.v", b"payload", 0)),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("setting a user xattr failed");
+    }
+    drop(file);
+    drop(volume);
+    let image = device.snapshot();
+    let Some(at) = (0..image.len() / BS)
+        .map(|b| b * BS)
+        .find(|&o| image[o..o + 4] == 0xEA02_0000u32.to_le_bytes())
+    else {
+        return TestResult::Fail("fixture: no xattr block on disk");
+    };
+    let get = |edit: &dyn Fn(&mut [u8])| -> Option<Result<Vec<u8>, FsError>> {
+        let mut img = image.clone();
+        edit(&mut img[at..at + BS]);
+        let (_volume, file) = mount_ext4_data(RamBlockDevice::from_image(512, img)).ok()?;
+        poll_once(file.get_xattr("user.v"))
+    };
+    let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    match get(&|_| {}) {
+        Some(Ok(v)) if v == b"payload" => {}
+        _ => return TestResult::Fail("the intact xattr block did not read back"),
+    }
+    type Corruption<'a> = (&'static str, &'a dyn Fn(&mut [u8]));
+    let cases: [Corruption; 5] = [
+        ("e_value_offs into the names area", &|b| {
+            put16(b, ENTRY + 2, ENTRY as u16)
+        }),
+        ("padded value past the block", &|b| {
+            put16(b, ENTRY + 2, (BS - 7) as u16)
+        }),
+        ("e_value_inum without ea_inode", &|b| {
+            put32(b, ENTRY + 4, 12)
+        }),
+        ("NUL in e_name", &|b| b[ENTRY + 16] = 0),
+        ("e_value_size over EXT4_XATTR_SIZE_MAX", &|b| {
+            put32(b, ENTRY + 8, (1 << 24) + 1)
+        }),
+    ];
+    for (_, edit) in cases {
+        if !matches!(get(edit), Some(Err(FsError::InvalidData))) {
+            return TestResult::Fail("a corrupt xattr entry must be InvalidData (EFSCORRUPTED)");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_xattr_corrupt_entries_rejected_like_linux
+);
+
 fn smoke_ext2_read_partial_offset() -> TestResult {
     // Read from a non-zero offset in the middle of the data block to
     // exercise the (logical block, in-block byte) split inside
