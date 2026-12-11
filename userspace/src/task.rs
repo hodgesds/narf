@@ -123,8 +123,8 @@ pub struct Task {
     /// avoids bouncing a sharded B-tree lock between the signalling and target
     /// CPUs on every stress-ng `wait` iteration.
     pub(crate) job_stop_signal: AtomicU32,
-    /// Raw wstatus staged at exit (also mirrored in the pending-
-    /// termination table until the reap plumbing migrates here).
+    /// `task_struct::exit_code`: what this thread passed to exit(2). The status
+    /// that a wait reports is the process's (`PENDING_TERMINATION`).
     pub exit_code: AtomicI32,
     /// This thread's utime/stime (`task_struct::{utime, stime}`), maintained
     /// by the scheduler's exact CPU-time accounting; lock-free to read.

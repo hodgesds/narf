@@ -2513,6 +2513,15 @@ pub fn notify_task_exited(pid: u64, tid: u64) {
         // address space and before the parent is told.
         narf_scheduler::exit_mm(narf_scheduler::TaskId(tid));
     }
+    if let Some(code) = crate::handlers::exit_code_of_system_init(pid, tid, group_dead) {
+        // There is nobody left to adopt orphans, to start anything or to shut
+        // the system down. The address space is still there for a dump. The
+        // kernel-test image has no init: pid 1 is the first process that a test
+        // happens to start.
+        if !cfg!(feature = "kernel-test") {
+            panic!("Attempted to kill init! exitcode={code:#010x}");
+        }
+    }
     if group_dead {
         // `do_exit`, while the address space is still there.
         crate::handlers::note_peak_memory(tid);

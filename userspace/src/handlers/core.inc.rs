@@ -15392,9 +15392,28 @@ pub(crate) fn stage_thread_exit_termination(pid: u64, tid: u64, status: i32) {
     }
 }
 
-fn take_pending_termination(task: u64) -> Option<i32> {
+pub(crate) fn take_pending_termination(task: u64) -> Option<i32> {
     let mut g = PENDING_TERMINATION.lock();
     g.as_mut().and_then(|m| m.remove(&task)).map(|t| t.status)
+}
+
+/// `is_global_init` in `do_exit`: the code that the system's init has exited
+/// with, if `tid` was the last thread of it (`group_dead`). That is the status of
+/// the process (`signal->group_exit_code`) or else what the thread passed to
+/// exit(2). The init of a pid namespace has another pid outside, and its exit is
+/// for [`zap_pid_ns_processes`].
+pub(crate) fn exit_code_of_system_init(pid: u64, tid: u64, group_dead: bool) -> Option<i32> {
+    if pid != INIT_PID || !group_dead {
+        return None;
+    }
+    let group = PENDING_TERMINATION
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&pid))
+        .filter(|t| t.group && t.status != 0)
+        .map(|t| t.status);
+    group.or_else(|| crate::task::with_task_ref(tid, |t| t.exit_code.load(Ordering::Acquire)))
+        .or(Some(0))
 }
 
 /// Stage a SIGKILL wstatus for a task the SCHEDULER destroyed without

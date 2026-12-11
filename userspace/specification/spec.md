@@ -1614,7 +1614,8 @@ it has no handler for (`SIGNAL_UNKILLABLE`); the sender sees success. SIGKILL an
 SIGSTOP reach the init of a namespace only from the kernel or from a process that
 the namespace does not have, and the init of the system never. Debugging init
 makes an exception for all but SIGKILL, as far as the tracer. A fault that init does
-not handle still ends it, and `CLONE_PARENT` in init is `EINVAL`.
+not handle still ends it, and `CLONE_PARENT` in init is `EINVAL`. The kernel panics
+(`Attempted to kill init!`) when the last thread of the system's init exits.
 The children of a process that exits go to its nearest ancestor in the same pid
 namespace that is a child subreaper, or else to the namespace's init. When that init
 exits, every process of the namespace is killed, and init is not a zombie before they

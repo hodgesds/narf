@@ -19,6 +19,7 @@ use crate::handlers::{
     SI_USER,
 };
 use crate::syscall::{SyscallArgs, SyscallReturn, TrapContext};
+use core::sync::atomic::Ordering;
 
 const SIGKILL: u32 = 9;
 const SIGUSR1: u32 = 10;
@@ -144,6 +145,42 @@ fn smoke_abi_init_of_the_system_is_never_killed() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_init_of_the_system_is_never_killed);
+
+/// `do_exit`: the kernel panics with the status of the system's init when the
+/// last thread of it has exited, and not for any other process.
+fn smoke_abi_init_of_the_system_must_not_exit() -> TestResult {
+    use crate::handlers::{
+        exit_code_of_system_init as code, stage_pending_termination, take_pending_termination,
+    };
+    with_groups(|| {
+        let _ = take_pending_termination(INIT_PID);
+        let exit_code = |task: u64, status: i32| {
+            let _ =
+                crate::task::with_task_ref(task, |t| t.exit_code.store(status, Ordering::Release));
+        };
+        exit_code(LEADER_TASK, 1 << 8);
+        exit_code(SIB_TASK, 2 << 8);
+        let result = (|| {
+            if code(INIT_PID, LEADER_TASK, false).is_some() {
+                return Err("another thread of init is still there");
+            }
+            if code(INIT_PID, SIB_TASK, true) != Some(2 << 8) {
+                return Err("the last thread's exit(2) code is the one to report");
+            }
+            stage_pending_termination(INIT_PID, 3 << 8);
+            if code(INIT_PID, SIB_TASK, true) != Some(3 << 8) {
+                return Err("exit_group(2) has a code for the process");
+            }
+            if code(OTHER_PID, OTHER_TASK, true).is_some() {
+                return Err("that is another process, or the init of a namespace");
+            }
+            Ok(())
+        })();
+        let _ = take_pending_termination(INIT_PID);
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_init_of_the_system_must_not_exit);
 
 #[derive(Default)]
 struct ToUser(SyscallArgs);
