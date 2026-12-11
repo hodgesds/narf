@@ -447,6 +447,50 @@ fn smoke_abi_pkey_populate_asks_for_the_key() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("syscall_abi", smoke_abi_pkey_populate_asks_for_the_key);
 
+/// A thread pins its own memory only as its keys permit (`check_vma_flags`),
+/// also pages that are there. With `FOLL_REMOTE` they do not count.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_pkey_pins_ask_for_the_key() -> TestResult {
+    use narf_arch::x86_64::pku;
+    use narf_memory::PageAccess::{Read, Write};
+
+    const NO_ACCESS: u32 = 1;
+    const NO_WRITE: u32 = 2;
+    with_keys(|| {
+        let key = alloc(0).filter(|key| *key > 0).ok_or("pkey_alloc")? as u64;
+        let space = space()?;
+        let base = map(2, READ_WRITE)?;
+        if protect(base, 2, READ_WRITE, key) != Some(0) {
+            return Err("pkey_mprotect failed");
+        }
+        // The first page is there, the second is not.
+        // SAFETY: the harness runs with the identity map and the allocator up.
+        unsafe { space.demand_alloc_page(VirtAddr::new(base)) }.map_err(|_| "fault")?;
+        for (rights, read, write) in [
+            (NO_ACCESS, false, false),
+            (NO_WRITE, true, false),
+            (0, true, true),
+        ] {
+            // SAFETY: as in `with_program`, which undoes it.
+            unsafe { pku::write(pku::with_rights(pku::INIT, key as u8, rights)) };
+            for page in [base, base + PAGE] {
+                let at = VirtAddr::new(page);
+                for (access, allowed) in [(Read, read), (Write, write)] {
+                    if space.pin_user_page(at, access).is_some() != allowed {
+                        return Err("the key of the page did not decide about the pin");
+                    }
+                    if space.pin_user_page_remote(at, access).is_none() {
+                        return Err("the key of the page applied to a remote pin");
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_pkey_pins_ask_for_the_key);
+
 /// `force_sig_pkuerr`: si_addr, and si_pkey after its padding.
 fn smoke_abi_pkey_fault_siginfo() -> TestResult {
     let info = crate::handlers::ptrace_fault_siginfo(11, 4, 0x1234_5000, 9);

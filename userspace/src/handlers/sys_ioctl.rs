@@ -17,9 +17,8 @@ struct GrabbedMm(Arc<narf_memory::AddressSpace>);
 
 impl narf_filesystem::RemoteMm for GrabbedMm {
     /// `get_user_pages_remote` under the contract of the syscall-context
-    /// [`narf_filesystem::IoctlContext::pin_user_pages`]: each page is faulted
-    /// in through the remote demand path (`access_remote`, a one-byte read
-    /// that never forces), its COW copy resolved for a write pin, then
+    /// [`narf_filesystem::IoctlContext::pin_user_pages`], with `FOLL_REMOTE`:
+    /// each page is faulted in, its COW copy resolved for a write pin, then
     /// pinned. All-or-nothing.
     fn pin_user_pages(
         &self,
@@ -28,7 +27,7 @@ impl narf_filesystem::RemoteMm for GrabbedMm {
         writable: bool,
     ) -> Result<Vec<narf_memory::address_space::UserPagePin>, narf_filesystem::FsError> {
         use narf_filesystem::FsError;
-        use narf_memory::{address_space::RegionPerms, RemoteAccess, RemoteBuf};
+        use narf_memory::address_space::RegionPerms;
         let len = pages.checked_mul(4096).ok_or(FsError::BadAddress)?;
         if address % 4096 != 0 {
             return Err(FsError::InvalidData);
@@ -42,32 +41,18 @@ impl narf_filesystem::RemoteMm for GrabbedMm {
             let va = address + page * 4096;
             validate_user_range(va, 4096).map_err(|_| FsError::BadAddress)?;
             let at = narf_memory::VirtAddr::new(va);
-            let (perms, phys) = mm.page_backing(at).ok_or(FsError::BadAddress)?;
+            let (perms, _) = mm.page_backing(at).ok_or(FsError::BadAddress)?;
             if !perms.contains(RegionPerms::READ) {
                 return Err(FsError::BadAddress);
             }
             if writable && !perms.contains(RegionPerms::WRITE) {
                 return Err(FsError::OperationNotPermitted);
             }
-            if phys.raw() == 0 {
-                let access = RemoteAccess {
-                    write: false,
-                    force: false,
-                    expand_stack: None,
-                };
-                // SAFETY: `mm` is a user reference, so the address space and
-                // its root stay live and `exit_mmap` cannot start; the demand
-                // path is safe against the owner running on another CPU.
-                if unsafe { mm.access_remote(va, RemoteBuf::Read(&mut [0]), access) } != 1 {
-                    return Err(FsError::BadAddress);
-                }
-            }
-            // SAFETY: as above; the identity map and COW tables are live.
-            if writable && !unsafe { mm.user_page_writable_or_resolve(at) } {
-                return Err(FsError::BadAddress);
-            }
             let access = narf_memory::PageAccess::from_write(writable);
-            pins.push(mm.pin_user_page(at, access).ok_or(FsError::BadAddress)?);
+            pins.push(
+                mm.pin_user_page_remote(at, access)
+                    .ok_or(FsError::BadAddress)?,
+            );
         }
         Ok(pins)
     }
@@ -165,20 +150,21 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
             if writable && !region.perms.contains(RegionPerms::WRITE) {
                 return Err(FsError::OperationNotPermitted);
             }
-            // Fault a lazy page in through a guarded user access first.
-            let index = ((va - region.base.as_u64()) / 4096) as usize;
-            if region.phys.get(index).is_none_or(|phys| phys.raw() == 0) {
-                self.read(va, &mut [0])?;
-            }
-            // SAFETY: the calling task's live address space; the kernel
-            // identity map and COW tables are live during this syscall.
-            if writable && !unsafe { space.user_page_writable_or_resolve(at) } {
-                return Err(FsError::BadAddress);
-            }
             let access = narf_memory::PageAccess::from_write(writable);
             pins.push(space.pin_user_page(at, access).ok_or(FsError::BadAddress)?);
         }
         Ok(pins)
+    }
+
+    fn mirror_user_pages(
+        &self,
+        address: u64,
+        pages: u64,
+        writable: bool,
+    ) -> Result<Vec<narf_memory::address_space::UserPagePin>, narf_filesystem::FsError> {
+        self.remote_mm()
+            .ok_or(narf_filesystem::FsError::BadAddress)?
+            .pin_user_pages(address, pages, writable)
     }
 
     fn mmu_interval_notifier(
@@ -2506,6 +2492,23 @@ mod pin_tests {
                 for (i, pin) in pins.iter().enumerate() {
                     if Some(pin.phys().raw()) != frame(&space, rw + i as u64 * 4096) {
                         return Err("pin is not the current resident frame");
+                    }
+                }
+                // Nobody touched this page: the pin faults it in.
+                let lazy = map(3, 4096)?;
+                for mirror in [false, true] {
+                    let pinned = if mirror {
+                        context.mirror_user_pages(lazy, 1, true)
+                    } else {
+                        context.pin_user_pages(lazy, 1, true)
+                    }
+                    .map_err(|_| "pin of a page that is not there refused")?;
+                    if Some(pinned[0].phys().raw()) != frame(&space, lazy) {
+                        return Err("pin did not fault the page in");
+                    }
+                    drop(pinned);
+                    if call(Syscall::Madvise.raw(), a2(lazy, 4096, 4)) != Some(0) {
+                        return Err("MADV_DONTNEED failed");
                     }
                 }
                 if !matches!(

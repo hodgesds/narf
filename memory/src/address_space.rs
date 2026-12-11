@@ -2601,6 +2601,8 @@ pub struct HugeRegion {
 /// Why [`AddressSpace::pin_user_page`] did not get its page.
 enum PinRefusal {
     Unpinnable,
+    /// Nothing backs it yet, or it is in swap.
+    Absent,
     /// Its leaf does not let a store through, though the mapping does.
     WriteProtected,
 }
@@ -17236,32 +17238,57 @@ impl AddressSpace {
         Some((region.perms, phys.unwrap_or(PhysAddr::new(0))))
     }
 
-    /// Retain the resident RAM page covering `vaddr` while its authoritative
-    /// mapping lock still excludes unmap, replacement, COW and reclaim.
-    /// Lazy pages must first be faulted in by the caller's guarded user access.
-    /// Device/PFN and other special mappings cannot become pipe-owned RAM.
+    /// Retain the RAM page covering `vaddr` (`pin_user_pages`) while its
+    /// authoritative mapping lock still excludes unmap, replacement, COW and
+    /// reclaim. A page that is not there is faulted in. Device/PFN and other
+    /// special mappings cannot become pipe-owned RAM.
     ///
     /// `access` is what the holder may do through the pin. If it may write, the
     /// mapping has to allow that, and the page counts as written from now on,
     /// since no leaf will say so (Linux `follow_page_pte` with
     /// `FOLL_WRITE | FOLL_TOUCH`).
+    ///
+    /// The access is the running thread's, whose address space this is, so its
+    /// protection keys have to permit it (`check_vma_flags`:
+    /// `arch_vma_access_permitted`). See [`Self::pin_user_page_remote`].
     pub fn pin_user_page(&self, vaddr: VirtAddr, access: PageAccess) -> Option<UserPagePin> {
+        self.pin_page(vaddr, access, false)
+    }
+
+    /// [`Self::pin_user_page`] with `FOLL_REMOTE`: for somebody else than a
+    /// thread of this address space, or for a device that mirrors it
+    /// (`hmm_range_fault` with `FAULT_FLAG_REMOTE`). Protection keys are a
+    /// thread's rights to its own memory, and say nothing about this access.
+    pub fn pin_user_page_remote(&self, vaddr: VirtAddr, access: PageAccess) -> Option<UserPagePin> {
+        self.pin_page(vaddr, access, true)
+    }
+
+    /// `__get_user_pages` for one page.
+    fn pin_page(&self, vaddr: VirtAddr, access: PageAccess, remote: bool) -> Option<UserPagePin> {
         loop {
-            match self.try_pin_user_page(vaddr, access) {
+            // `faultin_page`, and look again: whatever took the page (reclaim)
+            // or the write access to it away (fork, clear_refs, writeback) can
+            // do so again until the page is pinned.
+            match self.try_pin_user_page(vaddr, access, remote) {
                 Ok(pin) => return Some(pin),
                 Err(PinRefusal::Unpinnable) => return None,
-                // `faultin_page`, and look again: whatever took the write
-                // access away (fork, clear_refs, writeback) can do so again
-                // until the page is pinned.
-                Err(PinRefusal::WriteProtected) => {
-                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                Err(_) if self.root.raw() == 0 => return None,
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                Err(PinRefusal::Absent) => {
+                    let page = VirtAddr::new(vaddr.raw() & !0xFFF);
                     // SAFETY: `self` keeps its root alive, and whoever has user
                     // pages to pin has the frame allocator and its counts up.
-                    if unsafe { self.user_page_writable_or_resolve(vaddr) } {
-                        continue;
-                    }
-                    return None;
+                    unsafe { self.demand_page_in(page, access, false, 0) }.ok()?;
                 }
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                Err(PinRefusal::WriteProtected) => {
+                    // SAFETY: as above.
+                    if !unsafe { self.user_page_writable_or_resolve(vaddr) } {
+                        return None;
+                    }
+                }
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                Err(_) => return None,
             }
         }
     }
@@ -17273,15 +17300,20 @@ impl AddressSpace {
         &self,
         vaddr: VirtAddr,
         access: PageAccess,
+        remote: bool,
     ) -> Result<UserPagePin, PinRefusal> {
+        let permitted = |perms: RegionPerms| {
+            perms.contains(RegionPerms::READ)
+                && (access != PageAccess::Write || perms.contains(RegionPerms::WRITE))
+                && (remote || access.permitted(perms))
+        };
         // A shared-page migration locks all transaction shards. Exclude pin
         // acquisition until its complete cross-address-space move commits.
         let _shared = lock_address_space_shared_mapping_transaction(self.identity());
         let address = vaddr.raw();
         let mut regions = self.regions.lock();
         if let Some(region) = regions.containing(address) {
-            if !region.perms.contains(RegionPerms::READ)
-                || access == PageAccess::Write && !region.perms.contains(RegionPerms::WRITE)
+            if !permitted(region.perms)
                 || (region.perms.contains(RegionPerms::LOCK_EXEMPT)
                     && !region.perms.contains(RegionPerms::PINNABLE_RAM))
             {
@@ -17293,9 +17325,9 @@ impl AddressSpace {
                 return Err(PinRefusal::Unpinnable);
             }
             let index = ((address - region.base.raw()) / 4096) as usize;
-            let phys = *region.phys.get(index).ok_or(PinRefusal::Unpinnable)?;
+            let phys = region.backing_at(index);
             if phys.raw() == 0 {
-                return Err(PinRefusal::Unpinnable);
+                return Err(PinRefusal::Absent);
             }
             // A page that swap is about to take has no leaf, and was nobody
             // else's (`swap_out_private_batch`).
@@ -17338,10 +17370,7 @@ impl AddressSpace {
             address >= region.base.raw() && address - region.base.raw() < region.len
         });
         let region = region.ok_or(PinRefusal::Unpinnable)?;
-        if !region.perms.contains(RegionPerms::READ)
-            || access == PageAccess::Write && !region.perms.contains(RegionPerms::WRITE)
-            || region.perms.contains(RegionPerms::LOCK_EXEMPT)
-        {
+        if !permitted(region.perms) || region.perms.contains(RegionPerms::LOCK_EXEMPT) {
             return Err(PinRefusal::Unpinnable);
         }
         let offset = address - region.base.raw();

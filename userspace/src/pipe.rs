@@ -350,13 +350,8 @@ pub(crate) fn vmsplice_into(
         let offset = (address & 4095) as usize;
         let count = (len - total).min(4096 - offset);
         let result = (|| {
-            // Fault in the page before looking up and retaining its current
-            // backing under the memory subsystem's ownership lock. A racing
-            // unmap is revalidated by pin_user_page, never by stale metadata.
-            let mut probe = [0u8];
-            // SAFETY: the complete iovec passed access_ok; guarded touch may
-            // return EFAULT after a concurrent protection/mapping change.
-            unsafe { crate::handlers::copy_from_user(&mut probe, address) }?;
+            // `iov_iter_get_pages2`: faults the page in and retains its
+            // current backing under the memory subsystem's ownership lock.
             let pin = address_space
                 .pin_user_page(
                     narf_memory::VirtAddr::new(address),

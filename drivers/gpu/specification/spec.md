@@ -1598,7 +1598,7 @@ MAP_USERPTR follows vm_bind_ioctl_check_args: no object, not NULL, an admitted
 (coherent, uncompressed) PAT and page-aligned address/range, all checked for
 every op before any page is faulted. `IoctlContext::mmu_interval_notifier`
 then registers a memory/ interval notifier over the CPU range
-(`xe_userptr_setup`), and `IoctlContext::pin_user_pages` faults and pins the
+(`xe_userptr_setup`), and `IoctlContext::mirror_user_pages` faults and pins the
 range inside the interval's `read_begin`/`read_retry`, resolving private COW
 copies unless READONLY (unmapped EFAULT, write over a read-only mapping EPERM),
 into a VM-private handle-less `GemObject` charged like owned storage. A
@@ -14327,9 +14327,9 @@ paths; only the tables differ.
 - `GEM_USERPTR` (`amdgpu_gem_userptr_ioctl`): page-aligned non-empty
   ranges and known flags (else EINVAL); a writable range needs REGISTER
   (EACCES); ANONONLY refuses file-backed, shared and SysV ranges (EPERM).
-  Every page is faulted in with a guarded user read, COW-resolved when
-  writable (`AddressSpace::user_page_writable_or_resolve`) and pinned
-  (`pin_user_page`) at creation, VALIDATE or not. The buffer is GTT-only,
+  Every page is faulted in, COW-resolved when writable and pinned
+  (`AddressSpace::pin_user_page_remote`, as `hmm_range_fault` ignores the
+  thread's protection keys) at creation, VALIDATE or not. The buffer is GTT-only,
   its entries follow each pin, READONLY maps without WRITEABLE (internal
   `BO_GPU_READONLY`, masked from GEM_OP), and GEM_MMAP, PRIME export and
   placement moves refuse it, as Linux does. LINUX-GAP: no MMU interval

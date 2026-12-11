@@ -304,7 +304,7 @@ impl Collector<'_> {
     }
     fn pin(&self, address: u64, pages: u64, writable: bool) -> Result<Vec<UserPagePin>, FsError> {
         match self {
-            Self::Syscall(user) => user.pin_user_pages(address, pages, writable),
+            Self::Syscall(user) => user.mirror_user_pages(address, pages, writable),
             Self::Remote(mm) => mm.pin_user_pages(address, pages, writable),
         }
     }

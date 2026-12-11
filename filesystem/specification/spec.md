@@ -982,6 +982,10 @@ fn install_sync_file(
 fn restart_after(&self, repoll_ns: u64) -> bool; // default false
 fn pin_user_pages(&self, address: u64, pages: u64, writable: bool)
     -> Result<Vec<narf_memory::address_space::UserPagePin>, FsError>; // default Unsupported
+/// pin_user_pages for a device that mirrors the process (hmm_range_fault): the
+/// calling thread's protection keys do not apply. Default: pin_user_pages.
+fn mirror_user_pages(&self, address: u64, pages: u64, writable: bool)
+    -> Result<Vec<narf_memory::address_space::UserPagePin>, FsError>;
 fn remote_mm(&self) -> Option<Arc<dyn RemoteMm>>; // default None (Linux mmgrab)
 
 /// A driver's hold on the caller's address space, usable from any context
@@ -3203,9 +3207,12 @@ guarded qword primitive while the caller's address space is active.
 caller's resident pages without exposing its address space. The syscall
 boundary checks each page's range and region permissions (unreadable or
 unmapped `BadAddress`, a write pin of a read-only mapping
-`OperationNotPermitted`). It faults lazy pages through a guarded read, resolves
-private COW copies for write pins and pins through `AddressSpace::pin_user_page`,
-which refuses device/PFN mappings. Failure releases every pin. Pins never move
+`OperationNotPermitted`) and pins through `AddressSpace::pin_user_page`, which
+faults pages in, resolves private COW copies for write pins and refuses
+device/PFN mappings and pages that the calling thread's protection keys close to
+it. `mirror_user_pages` is the same for drivers that Linux has use
+`hmm_range_fault`: the accesses are the device's, so no protection keys apply
+(`pin_user_page_remote`). Failure releases every pin. Pins never move
 on a later remap or COW split.
 
 `dma_buf` is the generic dma-buf core, mirroring Linux `drivers/dma-buf/`.

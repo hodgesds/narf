@@ -1091,7 +1091,8 @@ pub struct FsIoctlReply {
 /// user left (`mmget_not_zero` fails) every pin is `BadAddress`.
 pub trait RemoteMm: Send + Sync + core::fmt::Debug {
     /// [`IoctlContext::pin_user_pages`] in the held address space, faulting
-    /// pages in and resolving COW there (`get_user_pages_remote`).
+    /// pages in and resolving COW there (`get_user_pages_remote`). Nobody's
+    /// protection keys apply.
     fn pin_user_pages(
         &self,
         address: u64,
@@ -1142,7 +1143,9 @@ pub trait IoctlContext: Sync {
     /// splits do not move them, and nothing is freed under them. Unmapped or
     /// unreadable pages are `BadAddress`; a write pin over a read-only mapping
     /// is `OperationNotPermitted` (hmm_range_fault's -EPERM). Device/PFN
-    /// mappings are refused. All-or-nothing: an error releases every pin.
+    /// mappings are refused, and so are pages that the calling thread's
+    /// protection keys close to it (`check_vma_flags`). All-or-nothing: an
+    /// error releases every pin.
     fn pin_user_pages(
         &self,
         _address: u64,
@@ -1150,6 +1153,18 @@ pub trait IoctlContext: Sync {
         _writable: bool,
     ) -> Result<Vec<narf_memory::address_space::UserPagePin>, FsError> {
         Err(FsError::Unsupported)
+    }
+    /// [`Self::pin_user_pages`] for a driver that mirrors the calling process's
+    /// memory into a device with `hmm_range_fault`. The accesses are the
+    /// device's (`FAULT_FLAG_REMOTE`), so protection keys do not apply. The
+    /// default is for contexts without them.
+    fn mirror_user_pages(
+        &self,
+        address: u64,
+        pages: u64,
+        writable: bool,
+    ) -> Result<Vec<narf_memory::address_space::UserPagePin>, FsError> {
+        self.pin_user_pages(address, pages, writable)
     }
     /// Linux `mmu_interval_notifier_insert(current->mm, ...)`: watch
     /// `[address, address + length)` of the calling process's address space.
