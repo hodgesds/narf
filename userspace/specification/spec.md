@@ -2452,8 +2452,10 @@ drop is `perf_mmap_close`: the ring comes off the event (a new size may then
 be mapped), events redirected into it by `PERF_EVENT_IOC_SET_OUTPUT` stop
 writing, and the charge goes back to the user and the address space recorded
 when it was made (Linux takes the pinned part from the closing VMA's mm). The
-mapping is `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP` and refuses every split
-(`FileOps::mmap_vm_flags`, Linux `perf_mmap` and `perf_mmap_may_split`): a
+mapping is `VM_IO | VM_PFNMAP | VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP` and
+refuses every split (`FileOps::mmap_vm_flags`, Linux `perf_mmap`, its
+`remap_pfn_range` and `perf_mmap_may_split`; `VM_IO | VM_PFNMAP` is described
+with the private PFN mappings of §3.2): a
 fork child neither maps nor holds the ring, so an address space's `pinned_vm`
 dies with it; a core dump leaves its contents out whatever `coredump_filter`
 says; `mremap` growth is `EFAULT` and `MREMAP_DONTUNMAP` `EINVAL`; and any
@@ -2792,20 +2794,39 @@ owner row records the flags and keeps them across splits and moves:
 - `mremap` returns EINVAL for `MREMAP_DONTUNMAP` and for an `old_len` of 0 (a
   private duplicate). Growth returns EFAULT (`VM_DONTEXPAND`). Shrinking and
   same-size moves proceed, as in `check_prep_vma`.
-- The mapping is `VM_DONTDUMP`, as `remap_pfn_range` makes it, and with
-  `dont_copy` `VM_DONTCOPY` (see below).
-- mprotect stays bounded by `mmap_max_prot` (EACCES). Shared futex keying
-  treats the range as private.
+- The mapping is `VM_IO | VM_PFNMAP | VM_DONTDUMP`, as `remap_pfn_range`
+  makes it, and with `dont_copy` `VM_DONTCOPY` (see below).
+- mprotect stays bounded by `mmap_max_prot` (EACCES). A shared futex on it
+  is EFAULT (`get_futex_key`'s `get_user_pages_fast` fails on `VM_PFNMAP`).
 
 The driver's VMA flags are an owner-row field (`MappingOwner::vm_flags`, a
 `narf_filesystem::MmapVmFlags`), recorded at `mmap` and kept across splits and
-moves: a private PFN mapping is `VM_DONTEXPAND | VM_DONTDUMP` and takes
-`VM_DONTCOPY` from `PrivatePfnMap::dont_copy`, a shared device mapping takes
-all four from `FileOps::mmap_vm_flags(offset)` (perf rings set them all, as
-Linux `perf_mmap` does), and every other mapping leaves them clear.
-`VM_DONTEXPAND` gives a shared mapping the same `mremap` refusals as a private
-PFN one. `VM_DONTDUMP` makes the core dump's PT_LOAD for the mapping carry no
-bytes, whatever `coredump_filter` says (`vma_dump_size`).
+moves: a private PFN mapping is `VM_IO | VM_PFNMAP | VM_DONTEXPAND |
+VM_DONTDUMP` and takes `VM_DONTCOPY` from `PrivatePfnMap::dont_copy`, a shared
+device mapping takes them all from `FileOps::mmap_vm_flags(offset)` (perf
+rings set them all, as Linux `perf_mmap` and its `remap_pfn_range` do), and
+every other mapping leaves them clear. `VM_DONTEXPAND` and `VM_PFNMAP` give a
+shared mapping the same `mremap` refusals as a private PFN one. `VM_DONTDUMP`
+and `VM_IO` make the core dump's PT_LOAD for the mapping carry no bytes,
+whatever `coredump_filter` says (`vma_dump_size`). `/proc/<pid>/smaps` prints
+the flags (`pf io dc de dd`, and `sr rr hg nh` from the `madvise` bits an
+unsplittable row keeps), and keeps `sd` on a `VM_PFNMAP` mapping that
+`clear_refs` skipped.
+
+`VM_IO | VM_PFNMAP` rows refuse `get_user_pages`, as `check_vma_flags` does.
+Remote access stops at their first page: ptrace's PEEK/POKE and
+`/proc/<pid>/mem` give `EIO` when nothing moved and `process_vm_readv`/`writev`
+`EFAULT` (the memory crate's `access_remote` refuses every `SHARED |
+LOCK_EXEMPT` region whose frames are not RAM, which these are); `vmsplice`
+cannot pin their pages (`EFAULT`); a shared futex is `EFAULT` while a private
+one needs no page; `MADV_POPULATE_READ`/`WRITE` is `EINVAL` there. A
+`VM_PFNMAP` row also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD` and
+`MADV_PAGEOUT` `EINVAL` (`madvise_dontneed_free_valid_vma`,
+`can_madv_lru_vma`) after the VMAs before it were acted on. `mlock` succeeds
+and leaves them unlocked and uncharged (`VM_SPECIAL`: `LOCK_EXEMPT`).
+`move_pages` reports `-ENOENT` for their pages and refuses to move them with
+`-EFAULT`, not counted as a failed migration (`do_pages_stat_array`,
+`vma_migratable`).
 
 Unsplittable mappings. A row with `no_split` (a driver `vm_ops->may_split`
 that refuses every address, Linux `perf_mmap_may_split`) is never cut in two.

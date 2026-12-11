@@ -6018,15 +6018,19 @@ impl FileOps for PerfEventFile {
 
     /// `perf_mmap`: `vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND |
     /// VM_DONTDUMP)` ("Since pinned accounting is per vm we cannot allow
-    /// fork() to copy our vma"), and `perf_mmap_may_split` refusing every
-    /// split ("Forbid splitting perf mappings to prevent refcount leaks due
-    /// to the resulting non-matching offsets and sizes").
+    /// fork() to copy our vma"), `map_range`'s `remap_pfn_range`, which sets
+    /// `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP` ("We map this as a
+    /// VM_PFNMAP VMA"), and `perf_mmap_may_split` refusing every split
+    /// ("Forbid splitting perf mappings to prevent refcount leaks due to the
+    /// resulting non-matching offsets and sizes").
     fn mmap_vm_flags(&self, _offset: u64) -> narf_filesystem::MmapVmFlags {
         narf_filesystem::MmapVmFlags {
             dont_copy: true,
             dont_dump: true,
             dont_expand: true,
             no_split: true,
+            io: true,
+            pfn_map: true,
         }
     }
 

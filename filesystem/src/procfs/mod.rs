@@ -453,6 +453,13 @@ pub struct ProcVma {
     pub resident_pages: u64,
     /// Hardware translation leaf size.
     pub kernel_page_kb: u64,
+    /// The driver's `vm_flags` for the VMA (`FileOps::mmap_vm_flags`, a
+    /// private PFN mapping's): smaps' `pf`, `io`, `dc`, `de` and `dd`.
+    pub vm_flags: crate::MmapVmFlags,
+    /// The `madvise` flags NARF keeps for the VMA: `VM_SEQ_READ` (bit 0),
+    /// `VM_RAND_READ` (1), `VM_HUGEPAGE` (2), `VM_NOHUGEPAGE` (3); smaps'
+    /// `sr`, `rr`, `hg` and `nh`.
+    pub advice: u8,
 }
 
 type CurrentPidFn = fn() -> u64;
@@ -5679,6 +5686,52 @@ fn smoke_smaps_pss_is_sharer_weighted() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs", smoke_smaps_pss_is_sharer_weighted);
 
+/// `show_smap_vma_flags` for a perf ring, a `VM_IO | VM_PFNMAP` mapping that
+/// `perf_mmap` makes `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP`: the flags
+/// print in the order of their bits, with `madvise`'s among them, and
+/// `clear_refs` (which skips a `VM_PFNMAP` VMA) leaves it soft-dirty.
+fn smoke_smaps_vm_flags_of_a_pfn_mapping() -> TestResult {
+    use narf_memory::RegionPerms;
+    let vma = ProcVma {
+        start: 0x1000,
+        end: 0x3000,
+        readable: true,
+        writable: true,
+        shared: true,
+        kernel_page_kb: 4,
+        vm_flags: crate::MmapVmFlags {
+            dont_copy: true,
+            dont_dump: true,
+            dont_expand: true,
+            no_split: true,
+            io: true,
+            pfn_map: true,
+        },
+        advice: 0b0101, // VM_SEQ_READ | VM_HUGEPAGE
+        ..ProcVma::default()
+    };
+    let smap = task_mmu::Smap {
+        vma: &vma,
+        perms: RegionPerms::READ
+            | RegionPerms::WRITE
+            | RegionPerms::SHARED
+            | RegionPerms::LOCK_EXEMPT
+            | RegionPerms::SOFT_CLEAN,
+        stats: narf_memory::MemSizeStats::default(),
+    };
+    let body = task_mmu::render_smaps(&[smap]);
+    let expected = if cfg!(target_arch = "x86_64") {
+        "VmFlags: rd wr sh mr mw me ms pf io sr dc de dd sd hg "
+    } else {
+        "VmFlags: rd wr sh mr mw me ms pf io sr dc de dd hg "
+    };
+    if body.lines().last() != Some(expected) {
+        return TestResult::Fail("smaps does not show a PFN mapping's flags as Linux does");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs", smoke_smaps_vm_flags_of_a_pfn_mapping);
+
 /// /proc/[pid]/stat now renders 52 real fields — ppid/pgrp/session
 /// (4-6), utime (14), starttime (22), vsize/rss (23-24) — instead of
 /// the pid/comm/state-plus-zeros stub. `ps`/`top` compose starttime
@@ -5709,6 +5762,7 @@ fn smoke_pid_stat_real_fields() -> TestResult {
             numa_node_pages: [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             resident_pages: 2,
             kernel_page_kb: 4,
+            ..ProcVma::default()
         }],
         vm_size_bytes: 8192,
         locked_bytes: 0,

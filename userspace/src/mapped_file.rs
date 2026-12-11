@@ -578,8 +578,11 @@ struct MappingOwner {
     /// out of a core dump ([`dont_dump_ranges`]), `VM_DONTEXPAND` refuses
     /// `mremap` growth and `MREMAP_DONTUNMAP` ([`dont_expand_at`]), and
     /// `no_split` refuses every operation that would cut the row
-    /// ([`split_refused`]). A private PFN mapping is `VM_DONTEXPAND |
-    /// VM_DONTDUMP`, with its own `dont_copy`. Splits and moves keep them.
+    /// ([`split_refused`]). `VM_IO | VM_PFNMAP` refuse `get_user_pages`
+    /// ([`gup_refused_at`], [`first_pfn_map`]). A private PFN mapping is
+    /// `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP`, with its own
+    /// `dont_copy`. Splits and moves keep them; `/proc/<pid>/smaps` shows
+    /// them ([`vma_flags_snapshot`]).
     vm_flags: narf_filesystem::MmapVmFlags,
     /// The `madvise` bits of a `no_split` row's VMA (`VM_SEQ_READ`,
     /// `VM_RAND_READ`, `VM_HUGEPAGE`, `VM_NOHUGEPAGE`): whether advice for
@@ -643,6 +646,74 @@ pub(crate) fn file_provenance_snapshot(address_space_id: u64) -> Vec<FileMapping
         })
     }));
     snapshot
+}
+
+/// The `vm_flags` and `madvise` bits of one owner row, for `show_smap_vma_flags`.
+pub(crate) struct VmaFlags {
+    pub(crate) base: u64,
+    pub(crate) len: u64,
+    pub(crate) vm_flags: narf_filesystem::MmapVmFlags,
+    /// `VM_SEQ_READ` (bit 0), `VM_RAND_READ` (1), `VM_HUGEPAGE` (2),
+    /// `VM_NOHUGEPAGE` (3); see [`MappingOwner::madvise`].
+    pub(crate) madvise: u8,
+}
+
+/// Snapshot the owner rows of an address space that carry driver
+/// `vm_flags` or `madvise` bits, in address order. Fallible like
+/// [`file_provenance_snapshot`]: an allocation failure yields no rows.
+pub(crate) fn vma_flags_snapshot(address_space_id: u64) -> Vec<VmaFlags> {
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return Vec::new();
+    };
+    let owners = bucket.lock();
+    let flagged = |mapping: &&MappingOwner| {
+        mapping.vm_flags != narf_filesystem::MmapVmFlags::default() || mapping.madvise != 0
+    };
+    let mut snapshot = Vec::new();
+    if snapshot
+        .try_reserve_exact(owners.iter().filter(flagged).count())
+        .is_err()
+    {
+        return Vec::new();
+    }
+    snapshot.extend(owners.iter().filter(flagged).map(|mapping| VmaFlags {
+        base: mapping.base,
+        len: mapping.len,
+        vm_flags: mapping.vm_flags,
+        madvise: mapping.madvise,
+    }));
+    snapshot
+}
+
+/// The driver `vm_flags` of the owner row covering `va`; none without one.
+pub(crate) fn vm_flags_at(address_space_id: u64, va: u64) -> narf_filesystem::MmapVmFlags {
+    existing_mapping_owners(address_space_id)
+        .and_then(|bucket| find_owner(&bucket.lock(), va).map(|mapping| mapping.vm_flags))
+        .unwrap_or_default()
+}
+
+/// Whether `get_user_pages` refuses the page at `va`: an owner row with
+/// `VM_IO | VM_PFNMAP` (`mm/gup.c::check_vma_flags`, `-EFAULT`).
+pub(crate) fn gup_refused_at(address_space_id: u64, va: u64) -> bool {
+    vm_flags_at(address_space_id, va).refuses_gup()
+}
+
+/// The first address of `[start, end)` an owner row covers whose VMA
+/// `select` picks by its `vm_flags`: where a VMA walk (`madvise_walk_vmas`,
+/// `__get_user_pages`) meets the first VMA that refuses it.
+pub(crate) fn first_pfn_map(
+    address_space_id: u64,
+    start: u64,
+    end: u64,
+    select: impl Fn(&narf_filesystem::MmapVmFlags) -> bool,
+) -> Option<u64> {
+    let bucket = existing_mapping_owners(address_space_id)?;
+    let owners = bucket.lock();
+    owners
+        .iter()
+        .filter(|mapping| mapping.base < end && start < mapping.base.saturating_add(mapping.len))
+        .find(|mapping| select(&mapping.vm_flags))
+        .map(|mapping| mapping.base.max(start))
 }
 
 type MappingOwners = Arc<MappingOwnerTable>;
@@ -930,7 +1001,8 @@ pub(crate) fn publish_current_mapping(
 
 /// [`publish_current_mapping`] for a read-only private PFN VMA. The owner row
 /// carries `pfn` through splits and moves, with `remap_pfn_range`'s
-/// `VM_DONTEXPAND | VM_DONTDUMP` and `pfn`'s `VM_DONTCOPY`.
+/// `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP` and `pfn`'s
+/// `VM_DONTCOPY`.
 pub(crate) fn publish_current_pfn_mapping(
     address_space_id: u64,
     registration: MappingOwnerRegistration,
@@ -967,6 +1039,8 @@ fn publish_mapping_owner(
         vm_flags.dont_copy |= pfn.dont_copy;
         vm_flags.dont_dump = true;
         vm_flags.dont_expand = true;
+        vm_flags.io = true;
+        vm_flags.pfn_map = true;
     }
     // Enrolled before the VMA is published: a truncate of this file that
     // runs from here on finds this address space and waits for the
@@ -3485,6 +3559,14 @@ pub(crate) fn populate_range(
         };
         let seg_end = end.min(region.base.as_u64().saturating_add(region.len));
         let perms = region.perms;
+        // `__get_user_pages` under `FOLL_MADV_POPULATE`: a VMA
+        // `check_vma_flags` refuses, `VM_IO | VM_PFNMAP` (a perf ring)
+        // among them, is `EINVAL`.
+        if gup_refused_at(address_space_id, cur) {
+            note_populate_error(&mut first_error, PopulateError::Invalid);
+            cur = seg_end;
+            continue;
+        }
         if let Some(error) = populate_perm_error(perms, write) {
             note_populate_error(&mut first_error, error);
             cur = seg_end;
@@ -4734,23 +4816,23 @@ pub(crate) fn private_pfn_at(address_space_id: u64, va: u64) -> bool {
     })
 }
 
-/// Whether the owner row covering `va` is `VM_DONTEXPAND` (a private PFN
-/// mapping, or a driver's through `FileOps::mmap_vm_flags`): `mremap`'s
-/// `check_prep_vma` refuses it `MREMAP_DONTUNMAP` and any growth.
+/// Whether the owner row covering `va` is `VM_DONTEXPAND` or `VM_PFNMAP` (a
+/// private PFN mapping, or a driver's through `FileOps::mmap_vm_flags`):
+/// `mremap`'s `check_prep_vma` refuses it `MREMAP_DONTUNMAP` and any growth.
 pub(crate) fn dont_expand_at(address_space_id: u64, va: u64) -> bool {
     existing_mapping_owners(address_space_id).is_some_and(|bucket| {
-        find_owner(&bucket.lock(), va).is_some_and(|m| m.vm_flags.dont_expand)
+        find_owner(&bucket.lock(), va).is_some_and(|m| m.vm_flags.dont_expand || m.vm_flags.pfn_map)
     })
 }
 
-/// The `VM_DONTDUMP` rows of an address space, as `(base, len)` in address
-/// order: `vma_dump_size` writes none of their contents.
+/// The `VM_DONTDUMP` and `VM_IO` rows of an address space, as `(base, len)`
+/// in address order: `vma_dump_size` writes none of their contents.
 pub(crate) fn dont_dump_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
     existing_mapping_owners(address_space_id).map_or_else(Vec::new, |bucket| {
         bucket
             .lock()
             .iter()
-            .filter(|m| m.vm_flags.dont_dump)
+            .filter(|m| m.vm_flags.dont_dump || m.vm_flags.io)
             .map(|m| (m.base, m.len))
             .collect()
     })

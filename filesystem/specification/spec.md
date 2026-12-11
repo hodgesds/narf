@@ -1307,17 +1307,28 @@ exec and exclude them from `mmap_max_prot`; the syscall layer returns ENODEV
 otherwise. The default `None` keeps the generic private-file path.
 `mmap_vm_flags` returns the `vm_flags` a driver `f_op->mmap` sets on a
 `MAP_SHARED` mapping of `mmap_backing`, as `MmapVmFlags { dont_copy,
-dont_dump, dont_expand, no_split }`: `VM_DONTCOPY` (a fork child inherits
-neither the mapping nor its lifetime owner), `VM_DONTDUMP` (a core dump
-leaves its contents out whatever `coredump_filter` says), `VM_DONTEXPAND`
-(`mremap` growth is `EFAULT`, `MREMAP_DONTUNMAP` `EINVAL`) and a
+dont_dump, dont_expand, no_split, io, pfn_map }`: `VM_DONTCOPY` (a fork child
+inherits neither the mapping nor its lifetime owner), `VM_DONTDUMP` (a core
+dump leaves its contents out whatever `coredump_filter` says),
+`VM_DONTEXPAND` (`mremap` growth is `EFAULT`, `MREMAP_DONTUNMAP` `EINVAL`), a
 `vm_ops->may_split` that refuses every split (`EINVAL` from any `munmap`,
 `mprotect`, `mremap`, `madvise`, `mbind`, `mseal`, `shmat(SHM_REMAP)` or
-`MAP_FIXED` `mmap` that would cut it). Linux `perf_mmap` sets all four. The
-syscall layer asks once, at `mmap`, and the mapping keeps the answer across
-moves; the default sets nothing. Overlay forwards it. A private PFN mapping
-is always `VM_DONTEXPAND | VM_DONTDUMP` and takes `VM_DONTCOPY` from
-`PrivatePfnMap::dont_copy`.
+`MAP_FIXED` `mmap` that would cut it), and `VM_IO` / `VM_PFNMAP`, which
+`remap_pfn_range` sets: `MmapVmFlags::refuses_gup` (either one) makes
+`get_user_pages` refuse the mapping (`check_vma_flags`), so remote access
+stops there, a shared futex on it is `EFAULT` and `MADV_POPULATE_*` is
+`EINVAL`; `VM_PFNMAP` also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD`
+and `MADV_PAGEOUT` `EINVAL` and refuses `mremap` growth like
+`VM_DONTEXPAND`; `VM_IO` leaves the contents out of a core dump. Linux
+`perf_mmap` sets all six. The syscall layer asks once, at `mmap`, and the
+mapping keeps the answer across moves; `/proc/<pid>/smaps` shows them
+(`dc de dd pf io`). The default sets nothing. Overlay forwards it. A private
+PFN mapping is always `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP` and
+takes `VM_DONTCOPY` from `PrivatePfnMap::dont_copy`. `procfs::ProcVma`
+carries a VMA's `MmapVmFlags` as `vm_flags` and the `madvise` flags the
+syscall layer keeps for it as `advice` (`VM_SEQ_READ`, `VM_RAND_READ`,
+`VM_HUGEPAGE`, `VM_NOHUGEPAGE`, bits 0 to 3), which smaps prints among the
+other `VmFlags` in the order of their Linux bits.
 `mmap_published` runs once per successful device mapping, after its PTEs and
 owner are materialized and while that address space's shared-mapping
 transaction is held; a provider may treat its lifetime token as revocable only

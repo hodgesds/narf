@@ -1072,6 +1072,25 @@ pub struct MmapVmFlags {
     /// would cut the mapping in two fails with `EINVAL` (`mm/vma.c::__split_vma`,
     /// `mm/mremap.c::prep_move_vma`).
     pub no_split: bool,
+    /// `VM_IO`: no `get_user_pages` (`mm/gup.c::check_vma_flags`, `-EFAULT`),
+    /// so no shared futex key, no `MADV_POPULATE_*` (`EINVAL`), and no remote
+    /// access past it (`mm/memory.c::__access_remote_vm`); never mlocked
+    /// (`VM_SPECIAL`); left out of a core dump (`fs/coredump.c::vma_dump_size`).
+    pub io: bool,
+    /// `VM_PFNMAP`: what [`Self::io`] does for `get_user_pages`, and also no
+    /// `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD` or `MADV_PAGEOUT`
+    /// (`mm/madvise.c::madvise_dontneed_free_valid_vma`,
+    /// `can_madv_lru_vma`, `EINVAL`), and no growth by `mremap`
+    /// (`mm/mremap.c::check_prep_vma`, as [`Self::dont_expand`]).
+    pub pfn_map: bool,
+}
+
+impl MmapVmFlags {
+    /// `check_vma_flags`'s `VM_IO | VM_PFNMAP`: whether `get_user_pages`
+    /// refuses the mapping.
+    pub fn refuses_gup(&self) -> bool {
+        self.io || self.pfn_map
+    }
 }
 
 impl From<CapError> for FsError {

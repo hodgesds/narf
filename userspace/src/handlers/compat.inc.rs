@@ -11101,6 +11101,8 @@ pub fn proc_task_info(
             // authoritative for its range, while the exec table is never
             // retired by a later munmap.
             let file_mappings = crate::mapped_file::file_provenance_snapshot(as_arc.identity());
+            // The driver `vm_flags` and kept `madvise` bits smaps shows.
+            let flagged_mappings = crate::mapped_file::vma_flags_snapshot(as_arc.identity());
             // `d_path` renders relative to the READER's root
             // (`current->fs->root`); a path outside it stays absolute.
             // LINUX-GAP: `d_path` appends " (deleted)" once the dentry is
@@ -11161,9 +11163,14 @@ pub fn proc_task_info(
                         })
                         .unwrap_or((0, 0, 0, None))
                 });
+                let flags = flagged_mappings
+                    .iter()
+                    .find(|m| m.base <= base && base - m.base < m.len);
                 vmas.push(ProcVma {
                     start: base,
                     end,
+                    vm_flags: flags.map_or_else(Default::default, |m| m.vm_flags),
+                    advice: flags.map_or(0, |m| m.madvise),
                     readable: prot.contains(RegionPerms::READ),
                     writable: prot.contains(RegionPerms::WRITE),
                     executable: prot.contains(RegionPerms::EXEC),
@@ -13309,8 +13316,14 @@ pub(crate) fn futex_shared_key_in(
         if !perms.contains(narf_memory::RegionPerms::SHARED) {
             return Ok(mm_key());
         }
-        // `get_user_pages_fast` fails on an MADV_GUARD_INSTALL marker.
-        if space.is_guard_page(VirtAddr::new(uaddr)) {
+        // `get_user_pages_fast` fails on an MADV_GUARD_INSTALL marker, and
+        // on a `VM_IO | VM_PFNMAP` VMA (a perf ring): `check_vma_flags`.
+        // Only a device mapping's region can be one.
+        if space.is_guard_page(VirtAddr::new(uaddr))
+            || (perms.contains(narf_memory::RegionPerms::LOCK_EXEMPT)
+                && !perms.contains(narf_memory::RegionPerms::PINNABLE_RAM)
+                && crate::mapped_file::gup_refused_at(space.identity(), uaddr))
+        {
             return Err(EFAULT);
         }
         if let Some(key) = crate::mapped_file::shared_futex_key_at(space.identity(), uaddr) {

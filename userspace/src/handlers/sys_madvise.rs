@@ -139,7 +139,20 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
     // to alter the contents — a discard is effectively a memset(0). A
     // writable mapping can be overwritten directly, so refusing the discard
     // would protect nothing, and file-backed pages come back from the file.
+    // `madvise_dontneed_free_valid_vma` and `can_madv_lru_vma` refuse a
+    // `VM_PFNMAP` VMA (a perf ring): `madvise_walk_vmas` acts on the VMAs
+    // before the first one and returns `EINVAL` there, whatever holes it met.
+    let refused = matches!(advice, MADV_DONTNEED | MADV_FREE | MADV_COLD | MADV_PAGEOUT)
+        .then(|| {
+            let start = base.as_u64();
+            crate::mapped_file::first_pfn_map(as_ref.identity(), start, start + len, |flags| {
+                flags.pfn_map
+            })
+        })
+        .flatten();
+    let len = refused.map_or(len, |at| at - base.as_u64());
     if matches!(advice, MADV_DONTNEED | MADV_FREE | MADV_GUARD_INSTALL)
+        && len != 0
         && handler_sys_mseal::range_is_sealed(as_ref.identity(), base.as_u64(), len)
     {
         let writable = as_ref
@@ -154,6 +167,17 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
         }
     }
 
+    if refused.is_some() {
+        if len != 0 {
+            let _ = match advice {
+                MADV_DONTNEED => as_ref.madvise_dontneed(base, len),
+                MADV_FREE => as_ref.madvise_free(base, len),
+                _ => Ok(()),
+            };
+        }
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
     match advice {
         // MADV_FREE is LAZY: resident pages are marked discardable (clean +
         // LAZYFREE leaf) but stay mapped and writable, so a freed-then-reused
