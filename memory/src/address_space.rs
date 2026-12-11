@@ -825,6 +825,11 @@ impl core::ops::BitOr for RegionPerms {
 /// therefore needs no split.
 #[inline]
 fn user_page_writable(perms: RegionPerms, phys: PhysAddr) -> bool {
+    // `can_change_pte_writable`: a leaf of the zero page never lets a store
+    // through, whatever the mapping allows; the store copies it.
+    if crate::frame::is_zero_page(phys) {
+        return false;
+    }
     let cow_count = if perms.contains(RegionPerms::COW) && phys.raw() != 0 {
         crate::frame::cow::count(phys)
     } else {
@@ -837,7 +842,8 @@ fn user_page_writable(perms: RegionPerms, phys: PhysAddr) -> bool {
 /// count snapshot for the region.
 #[inline]
 fn user_page_writable_at_count(perms: RegionPerms, phys: PhysAddr, cow_count: u32) -> bool {
-    perms.contains(RegionPerms::WRITE)
+    !crate::frame::is_zero_page(phys)
+        && perms.contains(RegionPerms::WRITE)
         && (!perms.contains(RegionPerms::COW) || phys.raw() == 0 || cow_count <= 1)
         // A shared file-cache page is writable only once its owner has
         // recorded it dirty (see `install_shared_page_write_hooks`).
@@ -889,6 +895,17 @@ fn needs_soft_dirty_wp(perms: RegionPerms, marks: PageMarks, phys: PhysAddr) -> 
     perms.contains(RegionPerms::SOFT_CLEAN)
         && !marks.contains(PageMarks::SOFT_DIRTY)
         && !is_device_page(perms, phys)
+}
+
+/// Whether a demand fill may map the zero page ([`crate::frame::zero_page`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ZeroPage {
+    /// For a load from private anonymous memory, as `do_anonymous_page` does:
+    /// what faults, populates and `get_user_pages` take.
+    ForLoads,
+    /// Never: the page is backed with memory of its own, as the kernel's own
+    /// [`AddressSpace::demand_alloc_page`] promises.
+    Never,
 }
 
 /// Why a page is mapped.
@@ -1656,9 +1673,12 @@ struct RegionAcct {
 }
 
 /// Nonzero backing slots in a phys list — a region's resident-page count.
+/// The zero page is in no RSS (`do_anonymous_page` counts no page for it).
 #[inline]
 fn resident_count(phys: &RegionBacking) -> u64 {
-    phys.indexed().filter(|(_, phys)| phys.raw() != 0).count() as u64
+    phys.indexed()
+        .filter(|(_, phys)| phys.raw() != 0 && !crate::frame::is_zero_page(**phys))
+        .count() as u64
 }
 
 /// A fresh private copy of a pinned page for a fork child. The copy is a
@@ -2035,10 +2055,16 @@ impl RegionTable {
             } else {
                 0
             };
+            // `change_pte_range` for `MM_CP_PROT_NUMA` leaves the zero page and
+            // KSM pages alone.
             let Some((index, _)) = region
                 .phys
                 .indexed_range(first_index, region.phys.len())
-                .find(|(_, phys)| phys.raw() != 0)
+                .find(|(_, phys)| {
+                    phys.raw() != 0
+                        && !crate::frame::is_zero_page(**phys)
+                        && !crate::ksm::is_merged(**phys)
+                })
             else {
                 continue;
             };
@@ -2085,8 +2111,14 @@ impl RegionTable {
             // A guard page is never populated: Linux's populate walk faults it
             // (VM_FAULT_SIGSEGV) and ignores the error, so mlock/MAP_POPULATE
             // step over it.
+            // So is the zero page where population stores
+            // (`populate_vma_page_range` breaks COW in advance).
+            let stores = PageAccess::Populate.stores(region.perms);
             if let Some(i) = (first..first + count).find(|&i| {
-                region.phys.get(i).is_none_or(|p| p.raw() == 0)
+                region
+                    .phys
+                    .get(i)
+                    .is_none_or(|p| p.raw() == 0 || stores && crate::frame::is_zero_page(*p))
                     && !self.guard_pages.contains(&(rb + (i as u64) * 4096))
             }) {
                 return Some(page + ((i - first) as u64) * 4096);
@@ -2906,6 +2938,9 @@ fn user_leaf_flags(
 ) -> crate::x86_64::paging::PtFlags {
     use crate::x86_64::paging::PtFlags;
     let mut flags = PtFlags::USER;
+    // No leaf of the zero page lets a store through (on aarch64 not even by
+    // way of DBM): every mapping shares it.
+    let writable = writable && !crate::frame::is_zero_page(phys);
     if writable && !needs_soft_dirty_wp(perms, marks, phys) {
         flags |= PtFlags::WRITABLE;
     }
@@ -2959,6 +2994,9 @@ fn user_leaf_flags(
 ) -> crate::aarch64::paging::PtFlags {
     use crate::aarch64::paging::PtFlags;
     let mut flags = PtFlags::AP_RO_EL0;
+    // No leaf of the zero page lets a store through (on aarch64 not even by
+    // way of DBM): every mapping shares it.
+    let writable = writable && !crate::frame::is_zero_page(phys);
     if writable && !needs_soft_dirty_wp(perms, marks, phys) {
         flags = flags | PtFlags::DBM;
     }
@@ -3098,6 +3136,9 @@ pub enum AddressSpaceError {
     Pinned,
     /// No online, allowed node exists in a strictly slower memory tier.
     NoDemotionTarget,
+    /// The page is the zero page, which no migration moves (`is_zero_folio`
+    /// in `__add_folio_for_migration`; move_pages reports it -EFAULT).
+    ZeroPage,
 }
 
 /// Failure from a fixed-target relocation after Linux-style destructive
@@ -3810,7 +3851,11 @@ impl AddressSpace {
             return Ok(false);
         }
         let index = ((page.as_u64() - region.base.as_u64()) >> 12) as usize;
-        if region.phys.get(index).is_none_or(|phys| phys.raw() == 0) {
+        // `change_pte_range` for `MM_CP_PROT_NUMA`: not the zero page, and no
+        // KSM page.
+        if region.phys.get(index).is_none_or(|&phys| {
+            phys.raw() == 0 || crate::frame::is_zero_page(phys) || crate::ksm::is_merged(phys)
+        }) {
             return Ok(false);
         }
         let mut hints = self.numa_hints.lock();
@@ -6723,8 +6768,10 @@ impl AddressSpace {
                 let present = unsafe { crate::aarch64::paging::translate(self.root, old_va) };
                 if let Some(mapped) = present {
                     assert_eq!(mapped, phys, "relocation source leaf/backing mismatch");
+                    // The zero page has no reverse map entries.
                     assert!(
-                        crate::rmap::contains_owner(phys, self.root, old_va),
+                        crate::frame::is_zero_page(phys)
+                            || crate::rmap::contains_owner(phys, self.root, old_va),
                         "mapped relocation source missing from reverse map"
                     );
                 }
@@ -8857,7 +8904,7 @@ impl AddressSpace {
                     old.phys
                         .indexed_range(p_first, p_last)
                         .map(|(_, p)| *p)
-                        .filter(|phys| phys.raw() != 0)
+                        .filter(|phys| phys.raw() != 0 && !crate::frame::is_zero_page(*phys))
                         .map(crate::frame::PhysFrame::new),
                 );
             }
@@ -9209,13 +9256,17 @@ impl AddressSpace {
                         // released, exactly as the punch and
                         // `free_region_frames` do: a stale (root, va) owner
                         // on a released frame breaks the mapcount invariant.
+                        *slot = PhysAddr::new(0);
+                        // The zero page is nobody's to release, and in no RSS.
+                        if crate::frame::is_zero_page(phys) {
+                            continue;
+                        }
                         crate::rmap::remove(phys, self.root, va);
                         if shared_region {
                             shared_to_release.push(phys);
                         } else {
                             to_free.push(crate::frame::PhysFrame::new(phys));
                         }
-                        *slot = PhysAddr::new(0);
                         retired += 1;
                         shared_retired += u64::from(shared_rss);
                     }
@@ -9763,7 +9814,8 @@ impl AddressSpace {
                     crate::frame::free_phys_batch(slots);
                     for p in slots {
                         if p.raw() != 0 {
-                            freed += 1;
+                            // The zero page is no page the reaper frees.
+                            freed += usize::from(!crate::frame::is_zero_page(*p));
                             *p = PhysAddr::new(0);
                         }
                     }
@@ -10699,7 +10751,8 @@ impl AddressSpace {
                 let mut resident_pages = 0u64;
                 for (_, slots) in region.phys.chunks(0, region.phys.len()) {
                     for phys in slots {
-                        if phys.raw() == 0 {
+                        // `can_gather_numa_stats`: not the zero page.
+                        if phys.raw() == 0 || crate::frame::is_zero_page(*phys) {
                             continue;
                         }
                         // SAFETY: a non-zero Region backing slot denotes a live
@@ -10816,6 +10869,28 @@ impl AddressSpace {
         })
     }
 
+    /// The zero page, for a fault at `v` that does not store to private
+    /// anonymous memory: `do_anonymous_page` maps it read-only unless the
+    /// fault is a write (`FAULT_FLAG_WRITE`, also a forced one), and the
+    /// first store copies it. Not for shared, file, SysV or special mappings,
+    /// nor one that is not write-back memory.
+    fn zero_page_for(&self, v: u64, access: PageAccess, zero: ZeroPage) -> Option<PhysAddr> {
+        if zero == ZeroPage::Never || matches!(access, PageAccess::Write) {
+            return None;
+        }
+        let perms = self.regions.lock().containing(v)?.perms;
+        let anonymous = !perms.contains(RegionPerms::SHARED)
+            && !perms.contains(RegionPerms::FILE_DEMAND)
+            && !perms.contains(RegionPerms::SYSV_SHM)
+            && !perms.contains(RegionPerms::LOCK_EXEMPT)
+            && !perms.contains(RegionPerms::EXTERNAL_REFS)
+            && perms.memory_type() == crate::memtype::MemoryType::WriteBack;
+        if !anonymous || access.stores(perms) {
+            return None;
+        }
+        crate::frame::zero_page()
+    }
+
     /// Publish a claimed frame and install its leaf as one region-lock
     /// transaction.  `false` means a concurrent VMA removal cancelled the
     /// ticket; the caller still owns anonymous backing and must free it.
@@ -10866,7 +10941,10 @@ impl AddressSpace {
         }
         // Demand fill: one more resident page (the slot was verified zero
         // above; in-place backing writes bypass the insert/remove accounting).
-        regions.acct.add_resident(perms, 1);
+        // The zero page is no page of this mapping's.
+        if !crate::frame::is_zero_page(phys) {
+            regions.acct.add_resident(perms, 1);
+        }
         // Publication, reverse-map ownership, and ticket retirement are one
         // region-lock transaction. An overlapping unmap cannot free `phys`
         // between the leaf install and rmap registration.
@@ -11172,12 +11250,12 @@ impl AddressSpace {
         report
     }
 
-    /// Demand-paging entry point — called from the user-mode #PF
-    /// handler when CR2 (x86_64) / FAR_EL1 (aarch64) lands inside
-    /// a known region whose `phys[i]` is the zero sentinel
-    /// (lazy-allocated). Allocates a fresh zeroed frame, records
-    /// it in the region's `phys` slot, and installs the leaf PTE
-    /// with the region's perms.
+    /// Back the page at `vaddr` whose `phys[i]` is the zero sentinel
+    /// (lazy-allocated), as a load would but with a page of its own: a fresh
+    /// zeroed frame, never the zero page, recorded in the region's `phys`
+    /// slot, with the leaf PTE installed with the region's perms. A fault
+    /// takes [`Self::demand_alloc_page_for_fault`], which maps the zero page
+    /// for a load from private anonymous memory as Linux does.
     ///
     /// In a [`RegionPerms::FILE_DEMAND`] region the frame comes from the
     /// backing file instead — see [`install_file_fault_hook`] — and the
@@ -11204,7 +11282,7 @@ impl AddressSpace {
     #[cfg(target_arch = "x86_64")]
     pub unsafe fn demand_alloc_page(&self, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.demand_page_in(vaddr, PageAccess::Read, false, 0) }
+        unsafe { self.demand_page_in(vaddr, PageAccess::Read, false, 0, ZeroPage::Never) }
     }
 
     /// The fault-serving twin of [`Self::demand_alloc_page`], which reads: it
@@ -11224,7 +11302,7 @@ impl AddressSpace {
         fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.demand_page_in(vaddr, access, false, fault_task) }
+        unsafe { self.demand_page_in(vaddr, access, false, fault_task, ZeroPage::ForLoads) }
     }
 
     /// Count a fault that was resolved. `task` is 0 if the kernel fills the
@@ -11261,6 +11339,7 @@ impl AddressSpace {
         access: PageAccess,
         force: bool,
         fault_task: u64,
+        zero: ZeroPage,
     ) -> Result<(), AddressSpaceError> {
         use crate::x86_64::paging::{map_4kb_demand, MapError};
         let v = vaddr.as_u64() & !0xFFFu64;
@@ -11390,6 +11469,8 @@ impl AddressSpace {
                     return Err(file_fault_error(error));
                 }
             }
+        } else if let Some(zero) = self.zero_page_for(v, access, zero) {
+            zero
         } else {
             let frame = match crate::mempolicy::alloc_frame_policied(crate::frame::local_node()) {
                 Ok(frame) => frame,
@@ -11581,10 +11662,14 @@ impl AddressSpace {
         let mut index = 0;
         while index < claimed.len() {
             if !claimed[index].file_backed {
-                // Demand-zero fill source: a fresh frame, zeroed while
-                // this batch owns it exclusively — the anonymous half
-                // of demand_page_in, per page.
-                if let Ok(frame) =
+                // Demand-zero fill source: the zero page where the access
+                // does not store, else a fresh frame, zeroed while this
+                // batch owns it exclusively — the anonymous half of
+                // demand_page_in, per page.
+                if let Some(zero) = self.zero_page_for(claimed[index].v, access, ZeroPage::ForLoads)
+                {
+                    frames[index] = Some(zero);
+                } else if let Ok(frame) =
                     crate::mempolicy::alloc_frame_policied(crate::frame::local_node())
                 {
                     let phys = frame.start_address();
@@ -11771,7 +11856,9 @@ impl AddressSpace {
                                     let index = ((va - region.base.as_u64()) >> 12) as usize;
                                     region.publish_backing(index, phys, marks);
                                     let perms = region.perms;
-                                    regions.acct.add_resident(perms, 1);
+                                    if !crate::frame::is_zero_page(phys) {
+                                        regions.acct.add_resident(perms, 1);
+                                    }
                                     crate::rmap::add_reserved(phys, self.root, VirtAddr::new(va));
                                     regions.demand_pages.remove(va);
                                     installed += 1;
@@ -11845,7 +11932,7 @@ impl AddressSpace {
     #[cfg(target_arch = "aarch64")]
     pub unsafe fn demand_alloc_page(&self, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.demand_page_in(vaddr, PageAccess::Read, false, 0) }
+        unsafe { self.demand_page_in(vaddr, PageAccess::Read, false, 0, ZeroPage::Never) }
     }
 
     /// aarch64 twin of [`Self::demand_alloc_page_for_fault`]; see its
@@ -11861,7 +11948,7 @@ impl AddressSpace {
         fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.demand_page_in(vaddr, access, false, fault_task) }
+        unsafe { self.demand_page_in(vaddr, access, false, fault_task, ZeroPage::ForLoads) }
     }
 
     /// aarch64 twin of the x86_64 `demand_page_in`; see its documentation.
@@ -11875,6 +11962,7 @@ impl AddressSpace {
         access: PageAccess,
         force: bool,
         fault_task: u64,
+        zero: ZeroPage,
     ) -> Result<(), AddressSpaceError> {
         use crate::aarch64::paging::{map_4kb, MapError};
         let v = vaddr.as_u64() & !0xFFFu64;
@@ -11958,6 +12046,8 @@ impl AddressSpace {
                     return Err(file_fault_error(error));
                 }
             }
+        } else if let Some(zero) = self.zero_page_for(v, access, zero) {
+            zero
         } else {
             let frame = match crate::mempolicy::alloc_frame_policied(crate::frame::local_node()) {
                 Ok(frame) => frame,
@@ -12083,6 +12173,7 @@ impl AddressSpace {
         _access: PageAccess,
         _force: bool,
         _fault_task: u64,
+        _zero: ZeroPage,
     ) -> Result<(), AddressSpaceError> {
         Err(AddressSpaceError::NotImplemented)
     }
@@ -12356,7 +12447,15 @@ impl AddressSpace {
         }
         // SAFETY: the lazy stack VMA now owns this address and the caller
         // supplied the live root/kernel alias/allocator contract.
-        unsafe { self.demand_page_in(VirtAddr::new(plan.v_page), access, false, 0) }
+        unsafe {
+            self.demand_page_in(
+                VirtAddr::new(plan.v_page),
+                access,
+                false,
+                0,
+                ZeroPage::ForLoads,
+            )
+        }
     }
 
     /// Is every byte of `[base, base + len)` backed by a mapping — ordinary
@@ -12679,6 +12778,34 @@ impl AddressSpace {
         let _ = self.populate_locked_range_until(lo, hi, &mut || false);
     }
 
+    /// `populate_vma_page_range` stores to a private writable mapping, "to break
+    /// COW in advance": a page there that is still the zero page gets a page of
+    /// its own (`wp_page_copy`), as the store would give it.
+    ///
+    /// # Safety
+    /// As [`Self::cow_split_on_write`] and [`Self::remap_page`].
+    unsafe fn populate_break_zero_page(&self, va: u64) -> Result<(), AddressSpaceError> {
+        let zero = {
+            let regions = self.regions.lock();
+            regions.containing(va).is_some_and(|region| {
+                let index = ((va - region.base.as_u64()) >> 12) as usize;
+                PageAccess::Populate.stores(region.perms)
+                    && region
+                        .phys
+                        .get(index)
+                        .is_some_and(|&phys| crate::frame::is_zero_page(phys))
+            })
+        };
+        if !zero {
+            return Ok(());
+        }
+        // SAFETY: forwarded.
+        unsafe { self.cow_split_mode(VirtAddr::new(va), false) }?;
+        // SAFETY: forwarded; the split repointed the page.
+        let _ = unsafe { self.remap_page(VirtAddr::new(va), PageAccess::Populate) };
+        Ok(())
+    }
+
     /// Populate eager locked pages until the range is exhausted or the caller's
     /// fatal-signal probe asks us to stop. Returns `false` only for cancellation;
     /// ordinary population failures retain this helper's best-effort contract.
@@ -12707,8 +12834,17 @@ impl AddressSpace {
             };
             // SAFETY: this is the same live-root population operation as an
             // ordinary user page fault. Failure is deliberately ignored.
-            let _ =
-                unsafe { self.demand_page_in(VirtAddr::new(page), PageAccess::Populate, false, 0) };
+            let _ = unsafe {
+                self.demand_page_in(
+                    VirtAddr::new(page),
+                    PageAccess::Populate,
+                    false,
+                    0,
+                    ZeroPage::ForLoads,
+                )
+            };
+            // SAFETY: as above.
+            let _ = unsafe { self.populate_break_zero_page(page) };
             va = page.saturating_add(4096);
         }
         true
@@ -12822,8 +12958,18 @@ impl AddressSpace {
             };
             // SAFETY: mlock operates on this live address-space root and the
             // same allocator/MMU prerequisites as a user page fault.
-            unsafe { self.demand_page_in(VirtAddr::new(va), PageAccess::Populate, false, 0) }
-                .map_err(mlock_population_error)?;
+            unsafe {
+                self.demand_page_in(
+                    VirtAddr::new(va),
+                    PageAccess::Populate,
+                    false,
+                    0,
+                    ZeroPage::ForLoads,
+                )
+            }
+            .map_err(mlock_population_error)?;
+            // SAFETY: as above.
+            unsafe { self.populate_break_zero_page(va) }.map_err(mlock_population_error)?;
             // `demand_page_in` returns Ok when a peer owns this page's
             // ticket. mlock cannot claim eager population completed until
             // backing is visible. A page in swap whose swap entry changed under
@@ -13580,10 +13726,15 @@ impl AddressSpace {
                             // place to drop its rmap owner; omitting it leaked a stale
                             // (root, va) onto every reclaimed frame (Linux
                             // free_pages_prepare's "nonzero mapcount" invariant).
+                            *slot = PhysAddr::new(0);
+                            // The zero page leaves with its leaf; it is in no
+                            // RSS and nobody's to release.
+                            if crate::frame::is_zero_page(p) {
+                                continue;
+                            }
                             let va = VirtAddr::new(rb + (i as u64) * 4096);
                             crate::rmap::remove(p, self.root, va);
                             to_release.push(crate::frame::PhysFrame::new(p));
-                            *slot = PhysAddr::new(0);
                         }
                     });
             });
@@ -13969,7 +14120,11 @@ impl AddressSpace {
                         // A pinned page is not marked: a device may write it
                         // after this call without any leaf saying so. Pins are
                         // taken under the region lock held here.
-                        let free = backed_slots_mask(slots) & !pinned_slots_mask(slots);
+                        // Nor is the zero page (`vm_normal_folio` in
+                        // `madvise_free_pte_range`): it has nothing to free.
+                        let free = backed_slots_mask(slots)
+                            & !pinned_slots_mask(slots)
+                            & !slots_mask(slots, crate::frame::is_zero_page);
                         if free == 0 {
                             continue;
                         }
@@ -15749,9 +15904,14 @@ impl AddressSpace {
         vaddr: VirtAddr,
         force: bool,
     ) -> Result<(), AddressSpaceError> {
-        let splittable = |perms: RegionPerms| {
+        // A page shared since fork is copied in a COW mapping. The zero page
+        // is copied in any private mapping that may be written
+        // (`wp_page_copy` for `is_zero_pfn`): it is nobody's to reuse.
+        let splittable = |perms: RegionPerms, phys: PhysAddr| {
             if force {
                 !perms.contains(RegionPerms::SHARED)
+            } else if crate::frame::is_zero_page(phys) {
+                perms.contains(RegionPerms::WRITE) && !perms.contains(RegionPerms::SHARED)
             } else {
                 perms.contains(RegionPerms::WRITE) && perms.contains(RegionPerms::COW)
             }
@@ -15789,23 +15949,25 @@ impl AddressSpace {
             // (`needs_soft_dirty_wp`), or this CPU still has such a
             // translation. Nothing is copied, and the trap path's `remap_page`
             // records the store and makes the leaf writable (`wp_page_reuse`).
-            if !force
-                && region.perms.contains(RegionPerms::WRITE)
-                && !region.perms.contains(RegionPerms::COW)
-            {
-                return Ok(());
-            }
-            // A present write fault is otherwise recoverable only when fork
-            // made this logically-writable private mapping COW. In particular,
-            // mprotect(PROT_READ) must fall through to SIGSEGV.
-            if !splittable(region.perms) {
-                return Err(AddressSpaceError::Unmapped);
-            }
             let page_idx = ((v - region.base.as_u64()) >> 12) as usize;
             let old_phys = *region
                 .phys
                 .get(page_idx)
                 .ok_or(AddressSpaceError::OutOfRange)?;
+            if !force
+                && region.perms.contains(RegionPerms::WRITE)
+                && !region.perms.contains(RegionPerms::COW)
+                && !crate::frame::is_zero_page(old_phys)
+            {
+                return Ok(());
+            }
+            // A present write fault is otherwise recoverable only when fork
+            // made this logically-writable private mapping COW, or the page is
+            // the zero page. In particular, mprotect(PROT_READ) must fall
+            // through to SIGSEGV.
+            if !splittable(region.perms, old_phys) {
+                return Err(AddressSpaceError::Unmapped);
+            }
             if crate::frame::cow::count(old_phys) <= 1 {
                 return Ok(());
             }
@@ -15860,7 +16022,8 @@ impl AddressSpace {
             let owns_ticket = regions.cow_pages.get(&v).copied() == Some(ticket);
             let current_matches = regions.containing(v).is_some_and(|region| {
                 let page_idx = ((v - region.base.as_u64()) >> 12) as usize;
-                splittable(region.perms) && region.phys.get(page_idx).copied() == Some(old_phys)
+                splittable(region.perms, old_phys)
+                    && region.phys.get(page_idx).copied() == Some(old_phys)
             });
             if owns_ticket && current_matches {
                 // Linux wp_page_copy's MMU_NOTIFY_CLEAR: the page is about to
@@ -15896,6 +16059,14 @@ impl AddressSpace {
                 crate::rmap::remove(old_phys, self.root, VirtAddr::new(v));
                 crate::rmap::add(new_phys, self.root, VirtAddr::new(v));
                 regions.cow_pages.remove(&v);
+                // The zero page was in no RSS; its copy is a page of this
+                // mapping's (`wp_page_copy`: `inc_mm_counter` for it).
+                if crate::frame::is_zero_page(old_phys) {
+                    let perms = regions.containing(v).map(|region| region.perms);
+                    if let Some(perms) = perms {
+                        regions.acct.add_resident(perms, 1);
+                    }
+                }
                 true
             } else {
                 if owns_ticket {
@@ -15965,6 +16136,9 @@ impl AddressSpace {
             .ok_or(AddressSpaceError::Unmapped)?;
         if old_phys.raw() == 0 {
             return Err(AddressSpaceError::Unmapped);
+        }
+        if crate::frame::is_zero_page(old_phys) {
+            return Err(AddressSpaceError::ZeroPage);
         }
         // SAFETY: narf-frame supplies the topology hook in kernel binaries.
         let old_node = unsafe { crate::frame::narf_phys_node(old_phys.raw()) };
@@ -16211,6 +16385,9 @@ impl AddressSpace {
             .ok_or(AddressSpaceError::Unmapped)?;
         if old_phys.raw() == 0 {
             return Err(AddressSpaceError::Unmapped);
+        }
+        if crate::frame::is_zero_page(old_phys) {
+            return Err(AddressSpaceError::ZeroPage);
         }
         // Migration of a SPECIFIC frame (compaction) bails if the page moved out
         // from under us since rmap named it (a concurrent fault/unmap/COW), so it
@@ -16460,7 +16637,7 @@ impl AddressSpace {
                     continue;
                 }
                 for (idx, phys) in region.phys.indexed() {
-                    if phys.raw() == 0 {
+                    if phys.raw() == 0 || crate::frame::is_zero_page(*phys) {
                         continue;
                     }
                     // SAFETY: narf-frame supplies the topology hook.
@@ -16572,7 +16749,8 @@ impl AddressSpace {
                 let first = ((lo - rbase) >> 12) as usize;
                 let last = ((hi - rbase + 4095) >> 12) as usize;
                 for (idx, &phys) in region.phys.indexed_range(first, last) {
-                    if phys.raw() == 0 {
+                    // `vm_normal_folio`: the zero page is passed over.
+                    if phys.raw() == 0 || crate::frame::is_zero_page(phys) {
                         continue;
                     }
                     // SAFETY: narf-frame supplies the topology hook.
@@ -17096,7 +17274,8 @@ impl AddressSpace {
                     let page = VirtAddr::new(vaddr.raw() & !0xFFF);
                     // SAFETY: `self` keeps its root alive, and whoever has user
                     // pages to pin has the frame allocator and its counts up.
-                    unsafe { self.demand_page_in(page, access, false, 0) }.ok()?;
+                    unsafe { self.demand_page_in(page, access, false, 0, ZeroPage::ForLoads) }
+                        .ok()?;
                 }
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 Err(PinRefusal::WriteProtected) => {

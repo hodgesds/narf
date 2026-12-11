@@ -51,7 +51,8 @@ impl PageView {
     pub const SWAPPED: u16 = 1 << 1;
     /// The page belongs to a file or to shared memory (`!PageAnon`).
     pub const FILE: u16 = 1 << 2;
-    /// A frame that is no page of memory: a device's, `vm_normal_page` NULL.
+    /// A frame that is no page of the mapping: a device's, or the zero page
+    /// (`vm_normal_page` NULL).
     pub const SPECIAL: u16 = 1 << 3;
     /// `MADV_GUARD_INSTALL` marker.
     pub const GUARD: u16 = 1 << 4;
@@ -338,7 +339,16 @@ impl AddressSpace {
                     view.flags |= PageView::SPECIAL;
                     continue;
                 }
-                view.sharers = crate::frame::cow::count(phys).max(1);
+                // The zero page: present, with its frame, but no page of the
+                // mapping's (`vm_normal_page` NULL): in no RSS, never
+                // exclusive, shared by nobody it counts. Its leaf says what
+                // any leaf says (`pte_young`, `pte_soft_dirty`).
+                let zero = crate::frame::is_zero_page(phys);
+                if zero {
+                    view.flags |= PageView::SPECIAL;
+                } else {
+                    view.sharers = crate::frame::cow::count(phys).max(1);
+                }
                 let marks = marks.with(leaf.unwrap_or(PageMarks::NONE));
                 let dirty = marks.contains(PageMarks::DIRTY);
                 for (mark, flag) in [
@@ -355,7 +365,7 @@ impl AddressSpace {
                 if shared || perms.contains(RegionPerms::FILE_DEMAND) && !dirty {
                     view.flags |= PageView::FILE;
                 }
-                if marks.contains(PageMarks::LAZY_FREE) && !dirty {
+                if marks.contains(PageMarks::LAZY_FREE) && !dirty && !zero {
                     view.flags |= PageView::LAZY_FREE;
                 }
             }

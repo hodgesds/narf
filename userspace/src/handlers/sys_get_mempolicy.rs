@@ -86,8 +86,17 @@ pub(crate) fn sys_get_mempolicy(ctx: &mut dyn TrapContext) {
                 publish_mempolicy_for_fault(addr);
                 // SAFETY: `addr` belongs to a mapped region in the current
                 // live address space; this mirrors Linux lookup_node's GUP
-                // fault-in behavior.
-                let populated = unsafe { as_ref.demand_alloc_page(VirtAddr::new(addr)).is_ok() };
+                // fault-in behavior, a load, which maps the zero page in
+                // private anonymous memory.
+                let populated = unsafe {
+                    as_ref
+                        .demand_alloc_page_for_fault(
+                            VirtAddr::new(addr),
+                            narf_memory::PageAccess::Read,
+                            0,
+                        )
+                        .is_ok()
+                };
                 clear_mempolicy_for_fault();
                 if populated {
                     mapped_phys(&as_ref, addr)

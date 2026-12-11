@@ -96,7 +96,7 @@ enum ItemState {
     Unstable,
     /// Mapped to the KSM page at this frame.
     Stable(u64),
-    /// Mapped to the KSM zero page (`use_zero_pages`).
+    /// Mapped to the zero page (`use_zero_pages`).
     Zero,
 }
 
@@ -146,7 +146,6 @@ struct State {
     stable: BTreeMap<u64, Node>,
     by_hash: BTreeMap<u64, Vec<u64>>,
     unstable: BTreeMap<u64, Vec<(u64, u64)>>,
-    zero_frame: u64,
     rmap_items: u64,
     pages_shared: u64,
     pages_sharing: u64,
@@ -159,8 +158,6 @@ struct State {
 }
 
 static STATE: IrqSafeSpinLock<Option<State>> = IrqSafeSpinLock::new(None);
-/// `State::zero_frame`, readable with no lock.
-static ZERO_FRAME: AtomicU64 = AtomicU64::new(0);
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock();
@@ -272,7 +269,7 @@ enum Step {
 
 impl State {
     fn is_ksm_frame(&self, p: PhysAddr) -> bool {
-        self.stable.contains_key(&p.raw()) || (self.zero_frame != 0 && self.zero_frame == p.raw())
+        self.stable.contains_key(&p.raw())
     }
 
     fn drop_node(&mut self, k: u64) {
@@ -444,18 +441,6 @@ impl State {
         })
     }
 
-    fn zero_frame(&mut self) -> Option<PhysAddr> {
-        if self.zero_frame == 0 {
-            let frame = crate::frame::alloc_frame().ok()?.start_address();
-            // SAFETY: a fresh frame no one else maps yet.
-            unsafe { core::ptr::write_bytes(frame.kernel_mut_ptr::<u8>(), 0, 4096) };
-            crate::page_flags::set_ksm(frame, true);
-            ZERO_FRAME.store(frame.raw(), Ordering::Relaxed);
-            self.zero_frame = frame.raw();
-        }
-        Some(PhysAddr::new(self.zero_frame))
-    }
-
     /// `cmp_and_merge_page` for the page `phys` at `va` of slot `sid`.
     fn cmp_and_merge_page(
         &mut self,
@@ -468,19 +453,11 @@ impl State {
     ) {
         match item.state {
             ItemState::Stable(k) if k == phys.raw() => return self.put_item(sid, va, item),
-            ItemState::Zero if self.zero_frame == phys.raw() => {
-                return self.put_item(sid, va, item);
-            }
             _ => self.untree(sid, va, &mut item),
         }
         // Already a KSM page: another mapping of it, through fork.
         if self.stable.contains_key(&phys.raw()) {
             self.append(sid, va, &mut item, phys.raw());
-            return self.put_item(sid, va, item);
-        }
-        if self.zero_frame != 0 && phys.raw() == self.zero_frame {
-            item.state = ItemState::Zero;
-            self.zero_pages += 1;
             return self.put_item(sid, va, item);
         }
         let hash = page_hash(phys);
@@ -496,9 +473,10 @@ impl State {
             item.checksum = hash;
             return self.put_item(sid, va, item);
         }
-        // `try_to_merge_with_zero_page`.
+        // `try_to_merge_with_zero_page`: the zero page in place of a page of
+        // zeros, marked as KSM's by its dirty state (`is_ksm_zero_pte`).
         if USE_ZERO_PAGES.load(Ordering::Relaxed) && page_is_zero(phys) {
-            if let Some(z) = self.zero_frame() {
+            if let Some(z) = crate::frame::zero_page() {
                 if merge_with_ksm_page(aspace, va, phys, z) {
                     item.state = ItemState::Zero;
                     self.zero_pages += 1;
@@ -605,6 +583,28 @@ impl State {
                 continue;
             };
             match aspace.ksm_next_page(from) {
+                KsmCursor::Page(va, phys) if crate::frame::is_zero_page(phys) => {
+                    // The zero page where KSM put it: no page to merge, but
+                    // counted (`ksm_zero_pages`), also when it came by fork
+                    // (`ksm_fork`).
+                    self.trim(sid, from, va);
+                    self.cursor = Some((sid, va + 4096));
+                    let mut item = match self.take_item(sid, va) {
+                        Some(item) => item,
+                        None => {
+                            self.rmap_items += 1;
+                            NEW_ITEM
+                        }
+                    };
+                    if item.state != ItemState::Zero {
+                        self.untree(sid, va, &mut item);
+                        item.state = ItemState::Zero;
+                        self.zero_pages += 1;
+                    }
+                    self.put_item(sid, va, item);
+                    keep.push(aspace);
+                    return Step::Busy;
+                }
                 KsmCursor::Page(va, phys) => {
                     self.trim(sid, from, va);
                     self.cursor = Some((sid, va + 4096));
@@ -676,23 +676,23 @@ impl State {
 
     /// The KSM frames, for unsharing.
     fn ksm_frames(&self) -> BTreeSet<u64> {
-        let mut set: BTreeSet<u64> = self.stable.keys().copied().collect();
-        if self.zero_frame != 0 {
-            set.insert(self.zero_frame);
-        }
-        set
+        self.stable.keys().copied().collect()
     }
 }
 
 /// Unshare every KSM page `[lo, hi)` of `aspace` maps (`break_ksm`).
 fn unshare(aspace: &AddressSpace, lo: u64, hi: u64) -> Result<(), KsmError> {
     let frames = with_state(|st| st.ksm_frames());
-    if frames.is_empty() {
-        return Ok(());
-    }
+    // A KSM page, or the zero page where KSM put it, which its dirty state
+    // tells from one that a load faulted in (`is_ksm_zero_pte`).
     // SAFETY: `aspace` is live and the direct map is up.
-    unsafe { aspace.ksm_break_range(lo, hi, |p| frames.contains(&p.raw())) }
-        .map_err(|_| KsmError::NoMemory)
+    unsafe {
+        aspace.ksm_break_range(lo, hi, |p, marks| {
+            frames.contains(&p.raw())
+                || crate::frame::is_zero_page(p) && marks.contains(crate::PageMarks::DIRTY)
+        })
+    }
+    .map_err(|_| KsmError::NoMemory)
 }
 
 fn page_range(base: u64, len: u64) -> Result<(u64, u64), KsmError> {
@@ -992,12 +992,6 @@ pub struct KsmStats {
 /// with its state locked.
 pub(crate) fn is_merged(phys: PhysAddr) -> bool {
     crate::page_flags::is_ksm(phys)
-}
-
-/// Whether `phys` is the page that `use_zero_pages` merges zero pages into.
-/// Linux maps the zero page there, which is no page of memory to reclaim.
-pub(crate) fn is_zero_page(phys: PhysAddr) -> bool {
-    phys.raw() != 0 && ZERO_FRAME.load(Ordering::Relaxed) == phys.raw()
 }
 
 /// The KSM page `phys` went to swap from every mapping of it: the stable

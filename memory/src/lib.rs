@@ -96,6 +96,7 @@ mod page_dirty_tests;
 mod page_monitor_tests;
 mod pageattr_tests;
 mod remote_access_tests;
+mod zero_page_tests;
 // Drives the swap-out kernel-test seam, which exists only with this feature.
 #[cfg(feature = "kernel-test")]
 mod swap_order_tests;
