@@ -132,6 +132,13 @@ fn smoke_anonymous_shmem_page_refs_survive_creator_and_migration() -> TestResult
     if !(vtable.owns_frame)(first) || !(vtable.owns_frame)(second) {
         return TestResult::Fail("anonymous creator pages were not indexed");
     }
+    // A move has to find as many mappings as there are references.
+    (vtable.retain_frame)(first);
+    let refs = [first, second].map(vtable.frame_refs);
+    (vtable.release_frame)(first);
+    if refs != [2, 1] {
+        return TestResult::Fail("anonymous page references were miscounted");
+    }
 
     // Model VMA publication for the first page, then release both creator
     // references. Only the mapped page may remain owned.
@@ -158,6 +165,10 @@ fn smoke_anonymous_shmem_page_refs_survive_creator_and_migration() -> TestResult
     // `replace_frame` transfers registry ownership but, like move_pages(2),
     // leaves release of the replaced allocation to the migration caller.
     narf_memory::free_frame(PhysFrame::new(PhysAddr::new(first)));
+    if (vtable.frame_refs)(first) != 0 || (vtable.frame_refs)(replacement_phys) != 1 {
+        let _ = (vtable.release_frame)(replacement_phys);
+        return TestResult::Fail("the references did not move with the page");
+    }
     if (vtable.owns_frame)(first) || !(vtable.owns_frame)(replacement_phys) {
         let _ = (vtable.release_frame)(replacement_phys);
         return TestResult::Fail("anonymous page migration lost ownership");
