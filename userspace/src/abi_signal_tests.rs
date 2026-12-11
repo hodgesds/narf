@@ -1321,6 +1321,9 @@ fn smoke_abi_signal_pidfd_send_signal_delivers_siginfo() -> TestResult {
         if u32::from_le_bytes(rec[12..16].try_into().unwrap()) != SENDER_PID {
             return Err("pidfd_send_signal dropped si_pid (ssi_pid != sender)");
         }
+        if rec[16..20] != si[20..24] {
+            return Err("pidfd_send_signal dropped si_uid (ssi_uid != sender's)");
+        }
         // ssi_int@44 / ssi_ptr@48 carry sigqueue's sival payload.
         if u64::from_le_bytes(rec[48..56].try_into().unwrap()) != SIVAL {
             return Err("pidfd_send_signal dropped si_value (ssi_ptr)");
@@ -2375,4 +2378,52 @@ fn smoke_abi_signal_pending_standard_signal_keeps_its_siginfo() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_signal_pending_standard_signal_keeps_its_siginfo
+);
+
+/// `si_uid` is the sender's real user id: of `kill`'s caller, what `sigqueue`'s
+/// caller put there, and a child's in SIGCHLD and `waitid`.
+fn smoke_abi_signal_siginfo_names_the_senders_user() -> TestResult {
+    use crate::abi_timer_signal_tests::{int, take};
+    use crate::handlers::{
+        encode_waitid_siginfo, sigchld_exit_info, QueuedSiginfo, __test_set_fsids,
+    };
+    const USER: u32 = 4331;
+    const CHILD_USER: u32 = 4332;
+    const CHILD: u64 = 0x7100_0022;
+    const SIGUSR1: u32 = 10;
+    const SIGCHLD: u32 = 17;
+    with_setup(|| {
+        __test_set_fsids(FAKE_TASK, USER, USER);
+        __test_set_fsids(CHILD, CHILD_USER, CHILD_USER);
+        let uid = |info: &[u8]| int(info, 20) as u32;
+        if call(Syscall::Kill.raw(), a1(FAKE_TASK, u64::from(SIGUSR1))) != Some(0) {
+            return Err("kill failed");
+        }
+        if take(SIGUSR1).map(|info| uid(&info)) != Some(USER) {
+            return Err("a signal from kill does not name the caller's user");
+        }
+        let info = sigqueue_siginfo(SIGUSR1, -1, FAKE_TASK as u32, 0);
+        let args = a2(FAKE_TASK, u64::from(SIGUSR1), info.as_ptr() as u64);
+        if call(Syscall::RtSigqueueinfo.raw(), args) != Some(0) {
+            return Err("rt_sigqueueinfo failed");
+        }
+        if take(SIGUSR1).map(|info| uid(&info)) != Some(uid(&info)) {
+            return Err("sigqueue's si_uid was lost");
+        }
+        let exit = sigchld_exit_info(FAKE_TASK, CHILD, 0);
+        let exit = QueuedSiginfo::delivery(SIGCHLD, Some(exit));
+        if uid(&exit.siginfo_bytes()) != CHILD_USER
+            || int(&exit.signalfd_siginfo_bytes(), 16) as u32 != CHILD_USER
+        {
+            return Err("SIGCHLD does not name the child's user");
+        }
+        if uid(&encode_waitid_siginfo(FAKE_TASK, CHILD, 0)) != CHILD_USER {
+            return Err("waitid does not name the child's user");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_signal_siginfo_names_the_senders_user
 );

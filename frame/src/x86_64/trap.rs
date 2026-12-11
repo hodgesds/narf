@@ -3761,6 +3761,7 @@ fn smoke_x86_64_sa_restart_rewinds_saved_rip() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -3825,6 +3826,7 @@ fn smoke_x86_64_int80_restart_pending_frame_reloads_eax_or_is_eintr() -> TestRes
             si_addr: 0,
             si_value: 0,
             si_pid: 0,
+            si_uid: 0,
         };
         let mut ctx = X86TrapContext::from_int80_ia32(&mut frame);
         // What a handler may leave behind before it parks.
@@ -3903,6 +3905,7 @@ fn smoke_x86_64_deliver_signal_refuses_unbacked_user_stack() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
     let mut ctx = X86TrapContext::from_int80(&mut frame);
     let refused = !ctx.deliver_signal(&params);
@@ -3980,6 +3983,7 @@ fn smoke_x86_64_sa_restart_clear_does_not_rewind() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -4020,6 +4024,7 @@ fn smoke_x86_64_sa_restart_non_restartable_syscall() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -4061,6 +4066,7 @@ fn smoke_x86_64_sa_onstack_uses_altstack_top() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -4124,6 +4130,7 @@ fn smoke_x86_64_rt_sigframe_linux_layout() -> TestResult {
         si_addr: 0x1234_5000,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
     let mut ctx = X86TrapContext::from_int80(&mut frame);
     if !ctx.deliver_signal(&params) {
@@ -4179,6 +4186,7 @@ fn smoke_x86_64_sa_onstack_no_altstack_falls_back() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -4220,6 +4228,7 @@ fn smoke_x86_64_sa_siginfo_sets_three_args() -> TestResult {
         si_addr: 0xBAD_AAAA,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -4322,6 +4331,7 @@ fn smoke_x86_64_rt_fpstate_saved_and_restored() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
     let mut ctx = X86TrapContext::from_int80(&mut frame);
     if !ctx.deliver_signal(&params) {
@@ -4421,6 +4431,7 @@ fn smoke_x86_64_rt_frame_preserves_ymm_upper() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
     let mut ctx = X86TrapContext::from_int80(&mut frame);
     if !ctx.deliver_signal(&params) {
@@ -4474,6 +4485,7 @@ fn smoke_x86_64_sigreturn_rejects_bad_xstate_header() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
     let mut ctx = X86TrapContext::from_int80(&mut frame);
     if !ctx.deliver_signal(&params) {
@@ -4526,6 +4538,7 @@ fn smoke_x86_64_sigreturn_restores_arithmetic_rflags() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
     let mut ctx = X86TrapContext::from_int80(&mut frame);
     if !ctx.deliver_signal(&params) {

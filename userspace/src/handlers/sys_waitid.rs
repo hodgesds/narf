@@ -174,7 +174,7 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
             // Report the child in the CALLER's namespace view, exactly like
             // the exit-reap arm below; the raw child_pid leaked an outer pid
             // to a containerized waiter (Linux pid_vnr on wo_stat).
-            let si = encode_waitid_siginfo(report_pid_to(parent, child_pid) as i64, status);
+            let si = encode_waitid_siginfo(parent, child_pid, status);
             // SAFETY: `infop` non-zero; copy_to_user range-validates the write.
             if unsafe { copy_to_user(infop, &si) }.is_err() {
                 ctx.set_return(errno_ret(EFAULT));
@@ -209,7 +209,7 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
         }
         if copy_errno.is_none() && infop != 0 {
             // Report the child in the caller's namespace view (si_pid).
-            let si = encode_waitid_siginfo(report_pid_to(parent, child_pid) as i64, status);
+            let si = encode_waitid_siginfo(parent, child_pid, status);
             // SAFETY: `infop` is the user `siginfo_t*` (non-zero); copy_to_user
             // range-validates the 128-byte write.
             if let Err(errno) = unsafe { copy_to_user(infop, &si) } {

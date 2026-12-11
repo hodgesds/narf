@@ -14073,7 +14073,7 @@ pub(crate) fn clear_pending_signal_bits(task: u64, mask: u64) {
 /// from the wait status: CLD_DUMPED / CLD_KILLED carry the terminating
 /// signal in `si_status`, CLD_EXITED the exit code; `si_pid` is the child in
 /// the parent's pid namespace. `si_status` rides in the payload value.
-fn sigchld_exit_info(parent: u64, child_pid: u64, status: i32) -> QueuedSiginfo {
+pub(crate) fn sigchld_exit_info(parent: u64, child_pid: u64, status: i32) -> QueuedSiginfo {
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
     const CLD_DUMPED: i32 = 3;
@@ -14085,7 +14085,16 @@ fn sigchld_exit_info(parent: u64, child_pid: u64, status: i32) -> QueuedSiginfo 
         (CLD_EXITED, (status >> 8) & 0xff)
     };
     let pid = report_pid_to(parent, child_pid) as u32;
-    QueuedSiginfo::generic(code, si_status as u32 as u64, pid)
+    let info = QueuedSiginfo::generic(code, si_status as u32 as u64, pid);
+    info.with_user_of(task_of_child(child_pid), parent)
+}
+
+/// The task of a child, or of a traced thread, that wait reports as `pid`. A
+/// zombie has one until it is released.
+fn task_of_child(pid: u64) -> u64 {
+    linux_tid_to_task_raw(pid)
+        .or_else(|| pid_to_task_raw(pid))
+        .unwrap_or(pid)
 }
 
 /// SIGCHLD siginfo for a stop/continue report, as Linux
@@ -14110,7 +14119,8 @@ fn sigchld_stopcont_info(
         (CLD_STOPPED, (wstatus >> 8) & 0x7f)
     };
     let pid = report_pid_to(parent, child_pid) as u32;
-    QueuedSiginfo::generic(code, si_status as u32 as u64, pid)
+    let info = QueuedSiginfo::generic(code, si_status as u32 as u64, pid);
+    info.with_user_of(task_of_child(child_pid), parent)
 }
 
 /// WIFSTOPPED-shaped wstatus carrying `sig` as WSTOPSIG.
@@ -15210,7 +15220,7 @@ pub(crate) fn finish_wait_child(
         if rusage_ptr != 0 && write_rusage(rusage_ptr, &rusage).is_err() {
             errno_ret(EFAULT).value
         } else if status_ptr != 0 {
-            let si = encode_waitid_siginfo(reaped_visible, status);
+            let si = encode_waitid_siginfo(parent, child_pid, status);
             // SAFETY: `status_ptr` is the user `siginfo_t*` (non-zero);
             // copy_to_user range-validates the 128-byte write.
             if unsafe { copy_to_user(status_ptr, &si) }.is_err() {
@@ -15745,10 +15755,10 @@ pub(crate) fn resume_parked_syscall_in_place(ctx: &mut dyn TrapContext) {
 }
 
 /// Encode a `siginfo_t` (128 bytes, x86_64/aarch64 layout) describing a
-/// child state change for `waitid(2)`. Fills si_signo = SIGCHLD,
-/// si_code (CLD_EXITED / CLD_KILLED / CLD_DUMPED), si_pid, si_uid (0),
-/// and si_status decoded from the POSIX wstatus.
-fn encode_waitid_siginfo(child_pid: i64, wstatus: i32) -> [u8; 128] {
+/// child state change for `waitid(2)` by `parent`. Fills si_signo = SIGCHLD,
+/// si_code (CLD_EXITED / CLD_KILLED / CLD_DUMPED), si_pid, si_uid,
+/// and si_status decoded from the POSIX wstatus. The child is not released yet.
+pub(crate) fn encode_waitid_siginfo(parent: u64, child_pid: u64, wstatus: i32) -> [u8; 128] {
     const SIGCHLD: i32 = 17;
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
@@ -15779,7 +15789,9 @@ fn encode_waitid_siginfo(child_pid: i64, wstatus: i32) -> [u8; 128] {
     // @16, si_uid @20, si_status @24 on the LP64 siginfo layout.
     si[0..4].copy_from_slice(&SIGCHLD.to_ne_bytes());
     si[8..12].copy_from_slice(&code.to_ne_bytes());
-    si[16..20].copy_from_slice(&(child_pid as i32).to_ne_bytes());
+    si[16..20].copy_from_slice(&(report_pid_to(parent, child_pid) as i32).to_ne_bytes());
+    let uid = uid_to_user(parent, read_uidgid(task_of_child(child_pid)).uid);
+    si[20..24].copy_from_slice(&uid.to_ne_bytes());
     si[24..28].copy_from_slice(&code_status.to_ne_bytes());
     si
 }
