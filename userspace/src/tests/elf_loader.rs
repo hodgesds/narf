@@ -4008,10 +4008,9 @@ fn smoke_userspace_execve_divergence_frees_address_space() -> TestResult {
         // SAFETY: non-null pending_exec is always a Box::into_raw'd ExecRequest.
         drop(unsafe { alloc::boxed::Box::from_raw(req_ptr) });
         // Undo the scheduler-side publication too. `replace_address_space`
-        // stores a clone of the new AS in this CPU's ACTIVE_USER_AS cell and in
-        // PENDING_SLOT_AS whenever it targets the current task; production
-        // releases both when the polling routine applies the exec, but this
-        // test longjmped past that poll. Without this the new AS stays live and
+        // stores a clone of the new AS in this CPU's ACTIVE_USER_AS cell
+        // whenever it targets the current task; production moves it back to
+        // the task when the task stops, but this test longjmped past that. Without this the new AS stays live and
         // the count below measures the fixture — and because the publication
         // only happens when CURRENT_TASK held this test's id, the assertion was
         // nondeterministic: it ambushed three unrelated changes before anyone

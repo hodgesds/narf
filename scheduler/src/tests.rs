@@ -2338,12 +2338,14 @@ fn smoke_scheduler_address_space_handoff_reconciles_in_poll_replace() -> TestRes
     extern crate alloc;
     use crate::{spawn, spawn_user, TaskSpec};
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use narf_memory::AddressSpace;
 
     static REPLACEMENT: AtomicU64 = AtomicU64::new(0);
     static OLD_MM_SUCCESSOR: AtomicU64 = AtomicU64::new(0);
     static KERNEL: AtomicU64 = AtomicU64::new(0);
+    static PREVIOUS_RETURNED: AtomicBool = AtomicBool::new(false);
+    PREVIOUS_RETURNED.store(false, Ordering::Relaxed);
     REPLACEMENT.store(0, Ordering::Relaxed);
     OLD_MM_SUCCESSOR.store(0, Ordering::Relaxed);
     KERNEL.store(0, Ordering::Relaxed);
@@ -2373,8 +2375,12 @@ fn smoke_scheduler_address_space_handoff_reconciles_in_poll_replace() -> TestRes
             // Exercise execve's real current-task replacement path. The task
             // completes in this same poll, so no later dispatch exists to
             // consume the deferred slot update.
-            let _ =
+            let previous =
                 crate::replace_address_space(replacement_task, Arc::clone(&replacement_for_poll));
+            PREVIOUS_RETURNED.store(
+                previous.is_some_and(|previous| previous.root.as_u64() == old_root),
+                Ordering::Release,
+            );
             let _ = replacement_for_poll.activate();
             // SAFETY: user futures are polled by the executor at CPL0/EL1.
             REPLACEMENT.store(
@@ -2413,6 +2419,9 @@ fn smoke_scheduler_address_space_handoff_reconciles_in_poll_replace() -> TestRes
     drop(old_mm);
     drop(replacement);
 
+    if !PREVIOUS_RETURNED.load(Ordering::Acquire) {
+        return TestResult::Fail("in-poll replacement did not return the displaced address space");
+    }
     if replacement_seen & ROOT_MASK != replacement_root & ROOT_MASK {
         return TestResult::Fail("in-poll replacement root was not activated");
     }
@@ -2436,7 +2445,7 @@ kernel_test_in!(
 /// Regression for #721: the current-task fast path of
 /// `replace_address_space` panicked with "current user task missing
 /// active address space" when the current task had no published
-/// address space. The poll prelude moves `slot.addr_space` into
+/// address space. The poll prelude moves the task's `TaskMm` into
 /// ACTIVE_USER_AS verbatim, so a kernel task polls with an empty cell
 /// while `current_task_slot()` names it — and the execve
 /// loads-then-bails-without-a-user-ctx path reaches the swap in
