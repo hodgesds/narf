@@ -10992,6 +10992,13 @@ pub fn run_forever() -> ! {
         if park_for_cpu_lifecycle(cpu) {
             continue;
         }
+        // `run_until_empty` returns as soon as the queue is empty. A timer
+        // interrupt taken during the last task has only raised its softirq,
+        // and a raised timer is no longer the clockevent's next event: run it
+        // now (Linux runs it at `irq_exit`), or this CPU halts over it.
+        if narf_time::hrtimer::hrtimer_run_softirq() > 0 {
+            continue;
+        }
         // RCU maintenance before idling: open the next grace-period epoch
         // if this CPU still holds deferred reclamations, so peers' reports
         // can release them while we halt.
@@ -11069,6 +11076,8 @@ pub fn run_forever() -> ! {
             need || nonempty
                 || narf_lib::deferred_wake::has_pending_local()
                 || wake_list_pending(cpu)
+                // Raised since the softirq run above, as in run_until_empty.
+                || narf_time::softirq_pending_local()
         };
         if work_arrived {
             CPU_HALTED[cpu].store(false, Ordering::SeqCst);

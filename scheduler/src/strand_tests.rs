@@ -33,6 +33,7 @@ use alloc::sync::Arc;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_time::hrtimer::{ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
 use crate::affinity::{Affinity, CpuId, CpuSet};
 use crate::policy::{CpuState, TaskEnqueueReason};
@@ -2870,4 +2871,77 @@ fn smoke_scheduler_wake_is_stamped_before_it_is_seen() -> TestResult {
 kernel_test_in!(
     "scheduler/strand",
     smoke_scheduler_wake_is_stamped_before_it_is_seen
+);
+
+static SOFT_RAISED: AtomicBool = AtomicBool::new(false);
+static SOFT_TASK_DONE: AtomicBool = AtomicBool::new(false);
+static SOFT_RAN: AtomicBool = AtomicBool::new(false);
+static SOFT_TIMER: HrTimer = HrTimer::new(soft_fired, ClockId::Monotonic, HrtimerMode::REL_SOFT);
+
+fn soft_fired(_: &HrTimer) -> HrtimerRestart {
+    SOFT_RAN.store(true, Ordering::Release);
+    HrtimerRestart::NoRestart
+}
+
+/// A timer interrupt that comes while a CPU runs its last task only raises the
+/// timer softirq. The CPU runs it before it goes idle with an empty queue
+/// (Linux `irq_exit`), and does not halt over it until its next interrupt.
+fn smoke_scheduler_empty_cpu_runs_raised_timer_softirq() -> TestResult {
+    reset_probes();
+    let aps = live_aps();
+    let Some(ap) = aps.first() else {
+        return TestResult::Skip("needs a second CPU that really came up");
+    };
+    if !enter_tickless_idle(aps)
+        || !wait_for(1_000_000_000, || !narf_time::periodic_tick_wanted(ap))
+    {
+        leave_tickless_idle(aps);
+        return TestResult::Skip("the AP did not stop its tick: no tickless clockevent");
+    }
+    SOFT_RAISED.store(false, Ordering::Release);
+    SOFT_TASK_DONE.store(false, Ordering::Release);
+    SOFT_RAN.store(false, Ordering::Release);
+    // A plain future is not preempted, so the softirq raised under it is still
+    // pending when it ends and leaves the CPU with nothing to run.
+    crate::spawn_with_spec(
+        async {
+            // SAFETY: the timer is a static, and cancelled before this test ends.
+            unsafe {
+                narf_time::hrtimer::hrtimer_start_range_ns(
+                    &SOFT_TIMER,
+                    200_000,
+                    0,
+                    HrtimerMode::REL_SOFT,
+                );
+            }
+            SOFT_RAISED.store(
+                wait_for(100_000_000, narf_time::softirq_pending_local),
+                Ordering::Release,
+            );
+            SOFT_TASK_DONE.store(true, Ordering::Release);
+        },
+        TaskSpec {
+            affinity: Affinity::pinned(CpuId(ap as u32)),
+            ..TaskSpec::kernel_any()
+        },
+    );
+    let ended = wait_for(1_000_000_000, || SOFT_TASK_DONE.load(Ordering::Acquire));
+    let ran = wait_for(WAKE_BOUND_NS, || SOFT_RAN.load(Ordering::Acquire));
+    narf_time::hrtimer::hrtimer_cancel(&SOFT_TIMER);
+    leave_tickless_idle(aps);
+    reset_probes();
+    if !ended {
+        return TestResult::Fail("the task pinned to the AP did not finish");
+    }
+    if !SOFT_RAISED.load(Ordering::Acquire) {
+        return TestResult::Skip("the AP took no timer interrupt while it ran the task");
+    }
+    if !ran {
+        return TestResult::Fail("a CPU went idle over a raised timer softirq");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/strand",
+    smoke_scheduler_empty_cpu_runs_raised_timer_softirq
 );
