@@ -16493,11 +16493,18 @@ impl AddressSpace {
     /// backing lies in `target_nodes`.
     ///
     /// When `do_move` is false this is a placement audit and the return value
-    /// is the number of resident pages outside the mask. When true, private
-    /// pages are migrated round-robin across the target nodes and the return
-    /// value is the number that remain misplaced, not counting pages shared
-    /// since fork, which stay without `move_all` (`migrate_folio_add`). A hole in the requested
-    /// virtual range returns [`AddressSpaceError::Unmapped`].
+    /// is the number of resident pages outside the mask. When true, pages are
+    /// migrated round-robin across the target nodes and the return value is
+    /// the number that remain misplaced, not counting pages that others map
+    /// too, which stay without `move_all` (`migrate_folio_add`). A hole in the
+    /// requested virtual range returns [`AddressSpaceError::Unmapped`].
+    ///
+    /// Private pages move here. A page of a shared mapping belongs to its
+    /// owner, whose record and every other mapping of it change with it, so
+    /// `move_shared(va, node)` moves it (Linux migrates shmem folios through
+    /// their mapping the same way). It is called with no lock of this address
+    /// space held and answers [`AddressSpaceError::CowShared`] for a page it
+    /// leaves because others map it.
     ///
     /// # Safety
     /// Same address-space and direct-map prerequisites as
@@ -16509,6 +16516,7 @@ impl AddressSpace {
         target_nodes: u64,
         do_move: bool,
         move_all: bool,
+        move_shared: &mut dyn FnMut(VirtAddr, usize) -> Result<(), AddressSpaceError>,
     ) -> Result<usize, AddressSpaceError> {
         if len == 0 || target_nodes == 0 {
             return Err(AddressSpaceError::InvalidNode);
@@ -16524,7 +16532,7 @@ impl AddressSpace {
             return Err(AddressSpaceError::InvalidNode);
         }
 
-        let (mut candidates, mut shared_misplaced, mut coverage) = {
+        let (mut candidates, shared_pages, mut coverage) = {
             let regions = self.regions.lock();
             let coverage: Vec<(u64, u64)> = regions
                 .iter()
@@ -16535,7 +16543,7 @@ impl AddressSpace {
                 })
                 .collect();
             let mut pages = Vec::new();
-            let mut shared = 0usize;
+            let mut shared = Vec::new();
             for region in regions.iter() {
                 let rbase = region.base.as_u64();
                 let rlimit = rbase.saturating_add(region.len);
@@ -16555,15 +16563,17 @@ impl AddressSpace {
                     if (target_nodes >> node) & 1 != 0 {
                         continue;
                     }
+                    let va = VirtAddr::new(rbase + (idx as u64) * 4096);
                     if region.perms.contains(RegionPerms::SHARED) {
-                        shared += 1;
+                        shared.push(va);
                     } else {
-                        pages.push((VirtAddr::new(rbase + (idx as u64) * 4096), 1));
+                        pages.push((va, 1));
                     }
                 }
             }
             (pages, shared, coverage)
         };
+        let mut shared_misplaced = 0usize;
         let huge_coverage = {
             let huge = self.huge_regions.lock();
             let mut coverage = Vec::new();
@@ -16614,17 +16624,28 @@ impl AddressSpace {
         }
 
         if !do_move {
-            return Ok(candidates.iter().map(|(_, pages)| *pages).sum::<usize>() + shared_misplaced);
+            return Ok(candidates.iter().map(|(_, pages)| *pages).sum::<usize>()
+                + shared_pages.len()
+                + shared_misplaced);
         }
         let mut failed = shared_misplaced;
-        for (idx, (va, pages)) in candidates.into_iter().enumerate() {
+        let mut turn = 0usize;
+        for (va, pages) in candidates {
             // SAFETY: each VA came from this AS's locked backing snapshot and
             // migrate_page_to_node revalidates it under the same region lock.
             let moved = unsafe {
-                self.migrate_page_to_node(va, destinations[idx % destinations.len()], move_all)
+                self.migrate_page_to_node(va, destinations[turn % destinations.len()], move_all)
             };
+            turn += 1;
             if !matches!(moved, Ok(_) | Err(AddressSpaceError::CowShared)) {
                 failed += pages;
+            }
+        }
+        for va in shared_pages {
+            let moved = move_shared(va, destinations[turn % destinations.len()]);
+            turn += 1;
+            if !matches!(moved, Ok(()) | Err(AddressSpaceError::CowShared)) {
+                failed += 1;
             }
         }
         Ok(failed)

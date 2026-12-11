@@ -143,6 +143,12 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             ctx.set_return(no_address_space());
             return;
         };
+        let move_all = flags & MPOL_MF_MOVE_ALL != 0;
+        // A page of shared memory moves for every mapping of it, as
+        // move_pages(2) moves one.
+        let mut move_shared = |va: VirtAddr, node: usize| {
+            migrate_registry_shared_page(&as_ref, va.as_u64(), node, move_all)
+        };
         // SAFETY: the current task owns/uses this live address space.
         match unsafe {
             as_ref.conform_range_to_nodes(
@@ -150,7 +156,8 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
                 len,
                 policy_nodes,
                 flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0,
-                flags & MPOL_MF_MOVE_ALL != 0,
+                move_all,
+                &mut move_shared,
             )
         } {
             Ok(failed) => strict_failed = failed != 0 && flags & MPOL_MF_STRICT != 0,

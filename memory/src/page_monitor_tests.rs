@@ -658,3 +658,99 @@ fn smoke_memory_dontneed_zaps_shared_mappings() -> TestResult {
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_dontneed_zaps_shared_mappings);
+
+/// mbind(MPOL_MF_MOVE) moves the pages of shared memory in its range too, as
+/// Linux moves shmem folios: each misplaced page goes to the owner's mover,
+/// with no lock of the address space held. One left because others map it is
+/// no failure (`migrate_folio_add`); one that could not move is.
+fn smoke_memory_conform_range_moves_shared_pages() -> TestResult {
+    const BASE: u64 = 0x0000_0080_03A0_0000;
+    const SHMEM: RegionPerms = RegionPerms(RW.0 | RegionPerms::SHARED.0 | RegionPerms::SHMEM.0);
+    let mut frames = [PhysAddr::new(0); 2];
+    for index in 0..frames.len() {
+        match crate::alloc_frame() {
+            Ok(frame) => frames[index] = frame.start_address(),
+            Err(_) => {
+                for frame in &frames[..index] {
+                    crate::free_frame(crate::PhysFrame::new(*frame));
+                }
+                return TestResult::Skip("no frames");
+            }
+        }
+    }
+    // SAFETY: narf-frame supplies the topology hook.
+    let node = unsafe { crate::frame::narf_phys_node(frames[0].raw()) };
+    // SAFETY: as above.
+    let other = unsafe { crate::frame::narf_phys_node(frames[1].raw()) };
+    let elsewhere = (0..crate::frame::MAX_NUMA_NODES).find(|n| *n != node && *n != other);
+    let result = with_space(|space| {
+        let Some(elsewhere) = elsewhere else {
+            return Ok(());
+        };
+        space
+            .with_vma_transaction(|| {
+                crate::with_shared_mapping_transaction(|| {
+                    // SAFETY: both transactions are held; the frames stay live
+                    // for the mapping, which owns none of them.
+                    unsafe {
+                        space.map_shared_region_locked(Region {
+                            base: VirtAddr::new(BASE),
+                            len: 2 * PAGE,
+                            perms: SHMEM,
+                            phys: frames.to_vec().into(),
+                        })
+                    }
+                })
+            })
+            .map_err(|_| "map")?;
+        let asked = core::cell::RefCell::new(alloc::vec::Vec::new());
+        let mut mover = |at: VirtAddr, to: usize| {
+            // The mover takes the region lock of the address space, as the
+            // registry's does.
+            let _ = space.page_backing(at);
+            let mut asked = asked.borrow_mut();
+            asked.push((at.as_u64(), to));
+            if asked.len() == 1 {
+                Ok(())
+            } else {
+                Err(crate::AddressSpaceError::CowShared)
+            }
+        };
+        let target = 1u64 << elsewhere;
+        // SAFETY: the live fixture; nothing else changes it.
+        let audit = unsafe {
+            space.conform_range_to_nodes(va(BASE, 0), 2 * PAGE, target, false, false, &mut mover)
+        };
+        if audit != Ok(2) {
+            return Err("the audit did not count both misplaced shared pages");
+        }
+        if !asked.borrow().is_empty() {
+            return Err("an audit moved a page");
+        }
+        // SAFETY: as above.
+        let moved = unsafe {
+            space.conform_range_to_nodes(va(BASE, 0), 2 * PAGE, target, true, false, &mut mover)
+        };
+        if moved != Ok(0) {
+            return Err("a shared page left to its other mappings counted as a failure");
+        }
+        if *asked.borrow() != [(BASE, elsewhere), (BASE + PAGE, elsewhere)] {
+            return Err("the shared pages did not go to the mover");
+        }
+        let mut refuse = |_: VirtAddr, _: usize| Err(crate::AddressSpaceError::Pinned);
+        // SAFETY: as above.
+        let failed = unsafe {
+            space.conform_range_to_nodes(va(BASE, 0), 2 * PAGE, target, true, false, &mut refuse)
+        };
+        if failed != Ok(2) {
+            return Err("shared pages that could not move were not counted");
+        }
+        Ok(())
+    });
+    for frame in frames {
+        crate::free_frame(crate::PhysFrame::new(frame));
+    }
+    result
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_conform_range_moves_shared_pages);

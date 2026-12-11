@@ -9744,6 +9744,58 @@ fn numa_node_for_phys(phys: u64) -> u32 {
     unsafe { narf_phys_to_node(phys) }
 }
 
+/// Move the page of shared memory at `va` to node `target`, for every mapping of
+/// it. One that others map as well needs `move_all`. move_pages(2) and
+/// mbind(MPOL_MF_MOVE) use it.
+pub(crate) fn migrate_registry_shared_page(
+    current: &Arc<AddressSpace>,
+    va: u64,
+    target: usize,
+    move_all: bool,
+) -> Result<(), narf_memory::AddressSpaceError> {
+    use narf_memory::AddressSpaceError;
+    fn aliases(phys: u64) -> usize {
+        shmem_vtable().map_or(0, |vtable| (vtable.frame_refs)(phys))
+    }
+
+    let vtable = shmem_vtable().ok_or(AddressSpaceError::SharedMapping)?;
+    let old = mapped_phys(current, va).ok_or(AddressSpaceError::Unmapped)?;
+    if !(vtable.owns_frame)(old) {
+        // Device/DMA frames require their owner's quiesce/remap protocol.
+        return Err(AddressSpaceError::SharedMapping);
+    }
+    if numa_node_for_phys(old) as usize == target {
+        return Ok(());
+    }
+    if !move_all && aliases(old) > 1 {
+        return Err(AddressSpaceError::CowShared);
+    }
+    let frame = narf_memory::alloc_frame_on_strict(target)
+        .map_err(|_| AddressSpaceError::AllocationFailed)?;
+    let mut spaces = all_address_spaces();
+    if !spaces.iter().any(|space| Arc::ptr_eq(space, current)) {
+        spaces.push(current.clone());
+    }
+    let old = narf_memory::PhysAddr::new(old);
+    // SAFETY: `frame` is new, the `Arc`s hold live roots, and the registry's
+    // functions take its own locks only. It counts a mapping until that is
+    // gone from its region table.
+    let moved = unsafe {
+        narf_memory::address_space::migrate_shared_frame(
+            &spaces,
+            old,
+            frame.start_address(),
+            aliases,
+            vtable.replace_frame,
+        )
+    };
+    narf_memory::free_frame(match moved {
+        Ok(()) => narf_memory::PhysFrame::new(old),
+        Err(_) => frame,
+    });
+    moved
+}
+
 fn mapped_phys(as_ref: &AddressSpace, va: u64) -> Option<u64> {
     let page = VirtAddr::new(va & !0xFFF);
     #[cfg(target_arch = "x86_64")]
