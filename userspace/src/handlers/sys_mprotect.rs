@@ -84,29 +84,39 @@ pub(crate) fn do_mprotect_pkey(ctx: &mut dyn TrapContext, key: i32) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    // `do_mprotect_pkey`, right after the same validation:
-    //
-    // ```text
-    // if ((prot & PROT_READ) && (current->personality & READ_IMPLIES_EXEC))
-    //         prot |= PROT_EXEC;
-    // ```
-    //
-    // No noexec exception here — unlike mmap, mprotect has no file in hand,
-    // and Linux applies the flag unconditionally. The personality bit was
-    // stored nowhere before, so this never fired.
-    const PROT_READ: u32 = 0x1;
-    const PROT_EXEC: u32 = 0x4;
-    let prot = if prot & PROT_READ != 0 && current_personality() & READ_IMPLIES_EXEC != 0 {
-        prot | PROT_EXEC
-    } else {
-        prot
-    };
     let as_ref = match current_address_space() {
         Some(a) => a,
         None => {
             ctx.set_return(no_address_space());
             return;
         }
+    };
+    // `do_mprotect_pkey`:
+    //
+    // ```text
+    // const bool rier = (current->personality & READ_IMPLIES_EXEC) &&
+    //                   (prot & PROT_READ);
+    // ...
+    // /* Does the application expect PROT_READ to imply PROT_EXEC */
+    // if (rier && (vma->vm_flags & VM_MAYEXEC))
+    //         prot |= PROT_EXEC;
+    // ```
+    //
+    // A mapping whose `VM_MAYEXEC` is clear (a file on a noexec path, or a
+    // driver's that never admits `PROT_EXEC`) gets no implied `PROT_EXEC`,
+    // where an explicit one is `EACCES`. NARF applies one protection to the
+    // whole range, so the implied bit is added only when every mapping in it
+    // may execute.
+    const PROT_READ: u32 = 0x1;
+    const PROT_EXEC: u32 = 0x4;
+    let prot = if prot & PROT_READ != 0
+        && prot & PROT_EXEC == 0
+        && current_personality() & READ_IMPLIES_EXEC != 0
+        && crate::mapped_file::protection_allowed(as_ref.identity(), args.arg0, len, PROT_EXEC)
+    {
+        prot | PROT_EXEC
+    } else {
+        prot
     };
     // "If userspace did not allocate the pkey, do not let them use it here."
     let key = match key {

@@ -603,6 +603,27 @@ requires a writable one (`EACCES` otherwise). Once admitted, the VMA retains
 that exact `FileOps` reference across descriptor close/reuse; lazy demand
 faults load its pages without re-running path DAC or substituting a reused fd.
 
+The checks follow `ksys_mmap_pgoff` and `do_mmap`: the offset, the
+descriptor and `MAP_HUGETLB`; the zero length; `READ_IMPLIES_EXEC`; the
+length's rounding; `get_unmapped_area` (the fixed address's range,
+alignment, floor and `MAP_FIXED_NOREPLACE`, or a free gap); `MAP_LOCKED`'s
+privilege and the lock limit (`mlock_future_ok`, `EAGAIN`); the mapping
+type (`EINVAL`; an anonymous mapping has no `MAP_SHARED_VALIDATE`); for a
+file, `MAP_SHARED_VALIDATE` with a flag outside `LEGACY_MAP_MASK`
+(`EOPNOTSUPP`; `MAP_SHARED` drops such flags), the access mode (`EACCES`),
+`path_noexec` with `PROT_EXEC` (`EPERM`), and `MAP_GROWSDOWN` (`EINVAL`,
+also for a shared anonymous mapping); then what the file refuses
+(`FileOps::validate_mmap`: memfd seals, a driver's own checks), a sealed
+range under a destructive `MAP_FIXED` (`EPERM`), and a cut of an
+unsplittable mapping (`EINVAL`). `path_noexec` holds for an `anon_inodefs`
+file (`FileOps::anon_name`, perf events among them), a `memfd_secret`
+file, a file on a superblock Linux marks `SB_I_NOEXEC` (procfs, sysfs,
+cgroupfs, mqueue: `SuperActive::sb_noexec`), and a file opened through a
+`noexec` mount. It also clears the mapping's `VM_MAYEXEC`
+(`MappingProvenance::noexec`): `mprotect` refuses `PROT_EXEC` on it with
+`EACCES`, and `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to a range holding
+such a mapping.
+
 File/device mapping publication holds the address-space transaction and that
 address space's owner bucket while it atomically retires overlapping owners
 and registers the new external owner. A `FILE_DEMAND` fault that observes

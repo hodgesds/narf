@@ -117,6 +117,12 @@ pub(crate) fn active_filesystems() -> Vec<Arc<dyn FsInstance>> {
 }
 
 impl SuperActive {
+    /// Linux `sb->s_iflags & SB_I_NOEXEC` of this superblock
+    /// ([`crate::super_magic::sb_noexec`]); false once it is shut down.
+    pub fn sb_noexec(&self) -> bool {
+        (self.inner.as_ref()).is_some_and(|inner| crate::super_magic::sb_noexec(inner.fs.magic()))
+    }
+
     /// Forget this superblock in [`ACTIVE`]. Its slot holds this reference
     /// unless a newer one replaced it after the last strong reference went;
     /// a slot nothing can upgrade any more is stale whichever it was.
