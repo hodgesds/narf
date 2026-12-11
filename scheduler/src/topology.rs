@@ -1581,7 +1581,7 @@ mod tests {
         // A scan that finds no idle core in the LLC clears the hint and
         // falls through to the node: CPUs 0-3 busy, only 4 and 6 idle.
         TOPOLOGY.set_idle_cores(0, true);
-        let busy = 0b1011_1111u64;
+        let busy = 0b1010_1111u64;
         let idle = |cpu: CpuId| busy & (1 << cpu.0) == 0;
         match TOPOLOGY.select_idle_sibling(CpuId(0), CpuId(0), &online, &idle, &allow_all) {
             Some(t) if t.0 == 4 => {}
