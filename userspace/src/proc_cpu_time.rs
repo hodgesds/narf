@@ -28,16 +28,22 @@ use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::{TaskCputime, TaskTimes};
 
+use crate::cpu_timer::CpuTimers;
+
 /// One thread group's CPU-time state (`signal_struct`'s cputime fields).
 #[derive(Debug)]
 pub(crate) struct ProcessCputime {
     inner: IrqSafeSpinLock<Inner>,
+    /// POSIX timers on the process's CPU clocks
+    /// (`signal_struct::posix_cputimers`).
+    pub(crate) timers: CpuTimers,
 }
 
 impl Default for ProcessCputime {
     fn default() -> Self {
         Self {
             inner: IrqSafeSpinLock::new(Inner::default()),
+            timers: CpuTimers::default(),
         }
     }
 }
@@ -74,12 +80,19 @@ impl ProcessCputime {
     }
 
     /// A thread left the group (released): its times move to the dead
-    /// total under the same lock that readers take.
+    /// total under the same lock that readers take. No timer waits for the
+    /// clocks after the last one (`posix_cpu_timers_exit_group`).
     pub(crate) fn leave(&self, thread: &Arc<TaskCputime>) {
-        let mut inner = self.inner.lock();
-        if let Some(index) = inner.members.iter().position(|m| Arc::ptr_eq(m, thread)) {
-            let gone = inner.members.swap_remove(index);
-            inner.dead = add(inner.dead, gone.sample());
+        let last = {
+            let mut inner = self.inner.lock();
+            if let Some(index) = inner.members.iter().position(|m| Arc::ptr_eq(m, thread)) {
+                let gone = inner.members.swap_remove(index);
+                inner.dead = add(inner.dead, gone.sample());
+            }
+            inner.members.is_empty()
+        };
+        if last {
+            self.timers.close();
         }
     }
 

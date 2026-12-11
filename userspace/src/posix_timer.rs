@@ -33,10 +33,15 @@
 //! timer does not run at all; the periods that pass are counted as overrun
 //! when it restarts.
 //!
+//! A timer on a CPU-time clock has no hrtimer: it waits in the queue of the
+//! thread or process whose time it measures ([`crate::cpu_timer`]), and the
+//! tick of a thread that advances the clock expires it ([`cpu_timer_tick`]).
+//! All else is the same.
+//!
 //! Lock order: [`PendingQueue`] → `TIMERS` → the pending bits;
 //! `IT_REAL_NODES` → `ITIMERS`; and `TIMERS` / `ITIMERS` / `IT_REAL_NODES` →
-//! hrtimer base lock. No other signal-table lock is taken with one of them
-//! held.
+//! hrtimer base lock, CPU-clock queue lock and thread-group CPU-time lock. No
+//! other signal-table lock is taken with one of them held.
 //! No hrtimer is cancelled-and-waited (`hrtimer_cancel`, also run by
 //! [`KTimer`]'s `Drop`) with one of those locks held: a callback may be
 //! waiting for it.
@@ -50,7 +55,8 @@ use narf_scheduler::narf_time::hrtimer::{
     self, ClockId, HrTimer, HrTimerFn, HrtimerMode, HrtimerRestart,
 };
 
-use crate::handlers::{current_task_id, PendingQueue, QueuedSiginfo};
+use crate::cpu_timer::{self, CpuTimer};
+use crate::handlers::{current_task_id, is_cpu_clock, PendingQueue, QueuedSiginfo};
 use crate::syscall::{SyscallReturn, TrapContext};
 
 // ── clockids accepted by `timer_create` / `clock_nanosleep` ──────────
@@ -145,7 +151,7 @@ fn timer_id_arg(raw: u64) -> Option<u32> {
 enum Status {
     /// Not running. A SIGEV_NONE timer is never anything else.
     Disarmed,
-    /// Its hrtimer runs.
+    /// It runs.
     Armed,
     /// Periodic and expired. Not running until its signal is taken.
     RequeuePending,
@@ -174,8 +180,8 @@ struct Destination {
     /// The pending set that makes it: `target`'s own or its process's shared
     /// one.
     key: u64,
-    /// 0 for SIGEV_NONE, whose hrtimer never runs: only `timer_gettime` looks
-    /// at its time.
+    /// 0 for SIGEV_NONE, which never runs: only `timer_gettime` looks at its
+    /// time.
     signum: u32,
 }
 
@@ -220,23 +226,67 @@ pub(crate) fn forward(deadline: u64, interval: u64, now: u64) -> (u64, u64) {
     (periods, next)
 }
 
+/// A timer's clock, and what expires the timer there (`k_itimer::it`).
+#[derive(Debug)]
+enum Clock {
+    /// An hrtimer base, and the hrtimer (`it.real.timer`).
+    Hrtimer(ClockId, Box<KTimer>),
+    /// A CPU-time clock, and the timer's place on it (`it.cpu`).
+    Cpu(CpuTimer),
+}
+
+impl Clock {
+    /// `None` is a thread or process that is gone, for a CPU-time clock.
+    fn now(&self) -> Option<u64> {
+        match self {
+            Self::Hrtimer(base, _) => Some(hrtimer::clock_now(*base)),
+            Self::Cpu(timer) => timer.now(),
+        }
+    }
+
+    /// Run until `next_fire_ns`, or stop for 0, whatever the timer does now.
+    fn program(&self, next_fire_ns: u64) {
+        match self {
+            Self::Hrtimer(_, node) => node.program(next_fire_ns),
+            Self::Cpu(timer) => {
+                timer.disarm();
+                if next_fire_ns != 0 {
+                    timer.arm(next_fire_ns);
+                }
+            }
+        }
+    }
+
+    /// Run an expired timer until `next_fire_ns`.
+    fn restart(&self, next_fire_ns: u64) {
+        match self {
+            Self::Hrtimer(_, node) => node.program(next_fire_ns),
+            Self::Cpu(timer) => timer.arm(next_fire_ns),
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        match self {
+            Self::Hrtimer(_, node) => node.timer.is_queued(),
+            Self::Cpu(timer) => timer.is_armed(),
+        }
+    }
+}
+
 /// One POSIX timer.
 #[derive(Debug)]
 struct PosixTimer {
-    /// The 32-bit `clockid_t` the timer was created on.
-    #[allow(dead_code)] // reported by /proc/<pid>/timers once that exists
-    clockid: i32,
-    /// The hrtimer clock base `clockid` runs on. `next_fire_ns` is in this
-    /// clock (a CLOCK_REALTIME `TIMER_ABSTIME` value is wall time).
-    clock: ClockId,
-    /// The timer's hrtimer (`k_itimer::it.real.timer`).
-    node: Box<KTimer>,
+    id: u32,
+    signal: Destination,
+    /// `next_fire_ns` is in this clock (a CLOCK_REALTIME `TIMER_ABSTIME` value
+    /// is wall time).
+    clock: Clock,
     /// `sigev_value`, which the signal carries as `si_value`.
     value: u64,
     status: Status,
     /// The timer's signal is pending: it is in [`SignalTimers::queue`].
     queued: bool,
-    /// Absolute deadline in `clock` (ns) for the next fire; 0 = disarmed. The
+    /// Absolute deadline on `clock` (ns) for the next fire; 0 = disarmed. The
     /// deadline that expired while the timer waits to restart.
     next_fire_ns: u64,
     /// Re-arm interval in ns; 0 = one-shot.
@@ -264,10 +314,6 @@ struct PosixTimer {
 }
 
 impl PosixTimer {
-    fn signal(&self) -> Destination {
-        self.node.signal
-    }
-
     fn set_status(&mut self, status: Status) {
         match (self.status == Status::Ignored, status == Status::Ignored) {
             (false, true) => _ = IGNORED.fetch_add(1, Ordering::Release),
@@ -286,9 +332,12 @@ impl PosixTimer {
         self.queued = queued;
     }
 
-    /// `common_timer_set`: the new value replaces whatever the timer was
-    /// doing. [`Timers::withdraw`] the old one's signal first.
-    fn set(&mut self, next_fire_ns: u64, interval_ns: u64) {
+    /// `common_timer_set`, `posix_cpu_timer_set`: the new value replaces
+    /// whatever the timer was doing. [`Timers::withdraw`] the old one's signal
+    /// first. Returns whether the caller must expire it now
+    /// ([`expire_timer`]): a CPU-time clock that has passed `next_fire_ns`
+    /// may never run again.
+    fn set(&mut self, next_fire_ns: u64, interval_ns: u64, now: u64) -> bool {
         self.next_fire_ns = next_fire_ns;
         self.interval_ns = if next_fire_ns == 0 { 0 } else { interval_ns };
         // `timr->it_overrun_last = 0; timr->it_overrun = -1LL;` — a
@@ -296,13 +345,16 @@ impl PosixTimer {
         self.overrun = 0;
         self.overrun_last = 0;
         // `common_hrtimer_arm` starts no timer for SIGEV_NONE.
-        let runs = next_fire_ns != 0 && self.signal().signum != 0;
+        let runs = next_fire_ns != 0 && self.signal.signum != 0;
         self.set_status(if runs {
             Status::Armed
         } else {
             Status::Disarmed
         });
-        self.node.program(if runs { next_fire_ns } else { 0 });
+        let expired = runs && matches!(self.clock, Clock::Cpu(_)) && next_fire_ns <= now;
+        let program = runs && !expired;
+        self.clock.program(if program { next_fire_ns } else { 0 });
+        expired
     }
 
     /// Move a periodic deadline that has passed after `now`.
@@ -318,16 +370,19 @@ impl PosixTimer {
     fn deliver(&mut self, now: Option<u64>) -> QueuedSiginfo {
         self.set_queued(false);
         if self.status == Status::RequeuePending {
-            self.forward(now.unwrap_or_else(|| hrtimer::clock_now(self.clock)));
+            if let Some(now) = now.or_else(|| self.clock.now()) {
+                self.forward(now);
+            }
             self.overrun_last = self.overrun.saturating_sub(1);
             self.overrun = 0;
             self.set_status(Status::Armed);
-            self.node.program(self.next_fire_ns);
+            self.clock.restart(self.next_fire_ns);
         }
-        QueuedSiginfo::timer(self.node.id, self.value, overrun_to_int(self.overrun_last))
+        QueuedSiginfo::timer(self.id, self.value, overrun_to_int(self.overrun_last))
     }
 
-    /// `common_timer_get`: `(remaining, interval)` at `now`.
+    /// `common_timer_get`, `posix_cpu_timer_get`: `(remaining, interval)` at
+    /// `now`.
     fn remaining(&mut self, now: u64) -> (u64, u64) {
         if self.next_fire_ns == 0 {
             return (0, 0);
@@ -338,7 +393,7 @@ impl PosixTimer {
         let left = self.next_fire_ns.saturating_sub(now);
         // An expired one-shot SIGEV_NONE timer reports 0. One that is yet to
         // raise its signal must not: 0 means disarmed.
-        let least = u64::from(self.signal().signum != 0);
+        let least = u64::from(self.signal.signum != 0);
         (left.max(least), self.interval_ns)
     }
 }
@@ -405,7 +460,7 @@ impl Timers {
     }
 
     fn insert(&mut self, owner: u64, id: u32, timer: PosixTimer) {
-        let Destination { key, signum, .. } = timer.signal();
+        let Destination { key, signum, .. } = timer.signal;
         if signum != 0 {
             let timers = self.by_signal.entry((key, signum)).or_default();
             timers.ids.insert((owner, id));
@@ -417,11 +472,11 @@ impl Timers {
     }
 
     /// Unhash a timer whose signal is [withdrawn](Self::withdraw). Drop it
-    /// after the lock: its hrtimer is cancelled then, which may wait for the
+    /// after the lock: an hrtimer is cancelled then, which may wait for the
     /// callback.
     fn remove(&mut self, owner: u64, id: u32) -> Option<PosixTimer> {
         let timer = self.tables.get_mut(&owner)?.by_id.remove(&id)?;
-        let Destination { key, signum, .. } = timer.signal();
+        let Destination { key, signum, .. } = timer.signal;
         if let Some(timers) = self.by_signal.get_mut(&(key, signum)) {
             timers.ids.remove(&(owner, id));
             if timers.ids.is_empty() {
@@ -454,7 +509,7 @@ impl Timers {
     /// `posixtimer_queue_sigqueue`, `queue` being the timer's pending set.
     fn queue_signal(&mut self, queue: &PendingQueue, owner: u64, id: u32) -> Option<bool> {
         let timer = self.tables.get_mut(&owner)?.by_id.get_mut(&id)?;
-        let Destination { key, signum, .. } = timer.signal();
+        let Destination { key, signum, .. } = timer.signal;
         let timers = self.by_signal.get_mut(&(key, signum))?;
         if timers.queue.is_empty() {
             timers.bare = queue.is_pending(signum) && queue.oldest(signum).is_none();
@@ -472,7 +527,7 @@ impl Timers {
             return false;
         };
         timer.set_queued(false);
-        let Destination { key, signum, .. } = timer.signal();
+        let Destination { key, signum, .. } = timer.signal;
         let Some(timers) = self.by_signal.get_mut(&(key, signum)) else {
             return false;
         };
@@ -605,7 +660,7 @@ impl Drop for KTimer {
 
 /// `clockid_t` → the hrtimer clock base it runs on. The ALARM clocks run on
 /// their base clock (NARF has no RTC wake alarm); CPU-time clocks never
-/// reach here (`timer_create_clock_ok`).
+/// reach here ([`cpu_clock_of`]).
 fn clock_base_of(clockid: i32) -> ClockId {
     match clockid {
         CLOCKID_REALTIME | CLOCKID_REALTIME_ALARM => ClockId::Realtime,
@@ -663,6 +718,64 @@ fn expire_timer(owner: u64, id: u32, signal: Destination, due: impl Fn(&PosixTim
     }
 }
 
+/// `MAX_COLLECTED`: timers that one tick takes from one queue. The rest wait
+/// for the next tick.
+const CPU_TIMERS_PER_TICK: usize = 20;
+
+/// `run_posix_cpu_timers`: expire the POSIX timers that wait for the CPU-time
+/// clocks which the running task advances, its own and its process's. For the
+/// timer tick only: every other check would fire a timer with a short interval
+/// again before the program got to run.
+pub(crate) fn cpu_timer_tick() {
+    if !cpu_timer::any() {
+        return;
+    }
+    let task = current_task_id();
+    if task == 0 {
+        return;
+    }
+    let samples = crate::task::with_task_ref(task, |task| {
+        if task.state.load(Ordering::Acquire) != crate::task::TASK_RUNNING {
+            return [None; 2];
+        }
+        let process = &task.process_cputime;
+        [
+            (!task.cpu_timers.is_idle()).then(|| task.cputime.sample()),
+            // Another thread that holds the lock is doing the same.
+            (!process.timers.is_idle())
+                .then(|| process.group_try())
+                .flatten(),
+        ]
+    });
+    let [thread, process] = samples.unwrap_or_default();
+    for (times, of_thread) in [(thread, true), (process, false)] {
+        let Some(times) = times else {
+            continue;
+        };
+        for which in cpu_timer::Which::ALL {
+            let now = which.of(times);
+            for _ in 0..CPU_TIMERS_PER_TICK {
+                let due = crate::task::with_task_ref(task, |task| {
+                    let timers = if of_thread {
+                        &*task.cpu_timers
+                    } else {
+                        &task.process_cputime.timers
+                    };
+                    timers.take_due(which, now)
+                });
+                let Some((owner, id)) = due.flatten() else {
+                    break;
+                };
+                let signal = with_timers(|timers| Some(timers.get_mut(owner, id)?.signal));
+                // Deleted or set anew meanwhile, if it is not due.
+                if let Some(signal) = signal {
+                    expire_timer(owner, id, signal, |timer| timer.next_fire_ns <= now);
+                }
+            }
+        }
+    }
+}
+
 /// One instance of `signum` is being taken from a pending set, by whatever
 /// means (a handler, `sigtimedwait`, a signalfd, the default action). Linux
 /// `__dequeue_signal` with `posixtimer_deliver_signal`: whose turn it is, and
@@ -709,8 +822,8 @@ pub(crate) fn signal_unignored(task: u64, signum: u32) {
         let table = timers.tables.get(&owner_of(task));
         let timers = table.into_iter().flat_map(|table| table.by_id.values());
         timers
-            .filter(|timer| timer.status == Status::Ignored && timer.signal().signum == signum)
-            .map(|timer| timer.signal().key)
+            .filter(|timer| timer.status == Status::Ignored && timer.signal.signum == signum)
+            .map(|timer| timer.signal.key)
             .collect()
     });
     for key in keys {
@@ -735,7 +848,7 @@ fn raise_ignored(key: u64, signum: u32) {
                 return;
             };
             timer.set_status(Status::RequeuePending);
-            let signal = timer.signal();
+            let signal = timer.signal;
             (signal, timers.queue_signal(&queue, owner, id))
         };
         if let Some(was_empty) = pending {
@@ -784,8 +897,8 @@ fn owner_of(task: u64) -> u64 {
 /// Delete `owner`'s timer `id` and take back its signal. `None` if there is no
 /// such timer.
 fn delete_timer(owner: u64, id: u32) -> Option<()> {
-    // Dropped after the locks: the node's Drop cancels the hrtimer, waiting
-    // out a running callback.
+    // Dropped after the locks: that cancels an hrtimer, waiting out a running
+    // callback.
     let timer = with_signal_withdrawn(owner, id, |timers| timers.remove(owner, id))?;
     drop(timer);
     Some(())
@@ -800,7 +913,7 @@ fn with_signal_withdrawn<R>(
     f: impl FnOnce(&mut Timers) -> Option<R>,
 ) -> Option<R> {
     // It never changes.
-    let signal = with_timers(|timers| Some(timers.get_mut(owner, id)?.signal()))?;
+    let signal = with_timers(|timers| Some(timers.get_mut(owner, id)?.signal))?;
     let (result, cleared) = {
         let queue = PendingQueue::lock(signal.key);
         with_timers(|timers| {
@@ -940,6 +1053,21 @@ fn parse_sigevent(buf: &[u8; 64]) -> SigEvent {
     }
 }
 
+/// `PROCESS_CLOCK` and `THREAD_CLOCK` of `posix-cpu-timers.c`: `CPUCLOCK_SCHED`
+/// of the calling process and of the calling thread.
+const PROCESS_CLOCK: i32 = -6;
+const THREAD_CLOCK: i32 = -2;
+
+/// The CPU-time clock that `clockid` names, in the form that names any of them
+/// ([`is_cpu_clock`]). `None` for another clock.
+fn cpu_clock_of(clockid: i32) -> Option<i32> {
+    match clockid {
+        CLOCKID_PROCESS_CPUTIME_ID => Some(PROCESS_CLOCK),
+        CLOCKID_THREAD_CPUTIME_ID => Some(THREAD_CLOCK),
+        _ => is_cpu_clock(clockid).then_some(clockid),
+    }
+}
+
 /// Classify a `clockid_t` the way `clockid_to_kclock()` +
 /// `do_timer_create()` do:
 ///
@@ -956,31 +1084,23 @@ fn parse_sigevent(buf: &[u8; 64]) -> SigEvent {
 /// a timer Linux would have refused to create.
 fn timer_create_clock_ok(clockid: i32) -> Result<(), i64> {
     match clockid {
-        // Backed by the monotonic source; these actually arm.
-        CLOCKID_REALTIME | CLOCKID_MONOTONIC | CLOCKID_BOOTTIME => Ok(()),
+        CLOCKID_REALTIME | CLOCKID_MONOTONIC | CLOCKID_BOOTTIME | CLOCKID_TAI => Ok(()),
+        // `posix_cpu_timer_create` looks at the thread or process that the
+        // clock names, last of all.
+        _ if cpu_clock_of(clockid).is_some() => Ok(()),
         // In `posix_clocks[]`, no `.timer_create` — exactly Linux's
         // EOPNOTSUPP arm.
         CLOCKID_MONOTONIC_RAW | CLOCKID_REALTIME_COARSE | CLOCKID_MONOTONIC_COARSE => {
             Err(EOPNOTSUPP)
         }
-        // LINUX-GAP: Linux *can* create timers on these (CPU-time clocks
-        // via posix-cpu-timers.c, the alarm clocks via alarmtimer.c, TAI
-        // via clock_tai). NARF has no CPU-time accounting, no RTC wakeup
-        // source and no TAI offset, so there is nothing to arm. They are
-        // reported as EOPNOTSUPP — "this clock exists, this operation is
-        // unavailable" — which is the answer a feature probe is written
-        // to handle, rather than EINVAL (which claims the clockid itself
-        // is malformed) or the old EPERM.
-        CLOCKID_PROCESS_CPUTIME_ID
-        | CLOCKID_THREAD_CPUTIME_ID
-        | CLOCKID_REALTIME_ALARM
-        | CLOCKID_BOOTTIME_ALARM
-        | CLOCKID_TAI => Err(EOPNOTSUPP),
+        // `alarm_timer_create`: no RTC that can wake the machine.
+        // LINUX-GAP: NARF drives none, also where the machine has one.
+        CLOCKID_REALTIME_ALARM | CLOCKID_BOOTTIME_ALARM => Err(EOPNOTSUPP),
+        // The other negative ids are file descriptors (`CLOCKFD`):
+        // `clock_posix_dynamic` has no `.timer_create`.
+        _ if clockid < 0 => Err(EOPNOTSUPP),
         // Not in `posix_clocks[]` at all (index 10 is a hole, >= 12 is
-        // past the end). Negative ids are the pid-encoded CPU-clock and
-        // `CLOCKFD` dynamic-clock forms, which NARF cannot resolve —
-        // `posix_cpu_timer_create()` answers EINVAL for every one it
-        // cannot map to a task, so EINVAL is the right shape here too.
+        // past the end).
         _ => Err(EINVAL),
     }
 }
@@ -1177,27 +1297,7 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
         if t.next_id == 0 || t.next_id > TIMER_ID_MAX {
             t.next_id = 1;
         }
-        let id = t.next_id;
-        let clock = clock_base_of(clockid);
-        timers.insert(
-            owner,
-            id,
-            PosixTimer {
-                clockid,
-                clock,
-                node: KTimer::new(owner, id, signal, clock, posix_timer_fn),
-                // With no sigevent: `event.sigev_value.sival_int =
-                // new_timer->it_id`.
-                value: parsed.map_or(u64::from(id), |event| event.value),
-                status: Status::Disarmed,
-                queued: false,
-                next_fire_ns: 0,
-                interval_ns: 0,
-                overrun: 0,
-                overrun_last: 0,
-            },
-        );
-        id
+        t.next_id
     });
     // Step 4 — publish the id. Linux writes `sizeof(new_timer_id)` where
     // `new_timer_id` is an `int`: FOUR bytes, not eight. musl and glibc
@@ -1211,12 +1311,37 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
     // task's address space from the syscall path (not IRQ context).
     // SAFETY: Valid memory or trusted environment
     if unsafe { crate::handlers::copy_to_user(out_ptr, &id_bytes) }.is_err() {
-        // Linux takes the `goto out` cleanup path here too — the timer is
-        // unhashed and freed, so the failed id is not left live.
-        delete_timer(owner, id);
         ctx.set_return(err(EFAULT));
         return;
     }
+    // Step 5 — `kc->timer_create()`, which may still refuse a CPU-time clock.
+    // Only then does the id name a timer (`it_signal` is set last).
+    let clock = match cpu_clock_of(clockid) {
+        Some(clock) => CpuTimer::new(task, clock, (owner, id)).map(Clock::Cpu),
+        None => {
+            let base = clock_base_of(clockid);
+            let node = KTimer::new(owner, id, signal, base, posix_timer_fn);
+            Some(Clock::Hrtimer(base, node))
+        }
+    };
+    let Some(clock) = clock else {
+        ctx.set_return(err(EINVAL));
+        return;
+    };
+    let timer = PosixTimer {
+        id,
+        signal,
+        clock,
+        // With no sigevent: `event.sigev_value.sival_int = new_timer->it_id`.
+        value: parsed.map_or(u64::from(id), |event| event.value),
+        status: Status::Disarmed,
+        queued: false,
+        next_fire_ns: 0,
+        interval_ns: 0,
+        overrun: 0,
+        overrun_last: 0,
+    };
+    with_timers(|timers| timers.insert(owner, id, timer));
     ctx.set_return(SyscallReturn::ok(0));
 }
 
@@ -1318,10 +1443,13 @@ pub fn sys_timer_settime(ctx: &mut dyn TrapContext) {
     // `flags & TIMER_ABSTIME`, every other bit is accepted and ignored.
     // Matching that (rather than rejecting unknown bits) is deliberate —
     // a caller passing a bit from a newer ABI must not start failing.
-    let prev = with_signal_withdrawn(owner, id, |timers| {
+    let set = with_signal_withdrawn(owner, id, |timers| {
         let entry = timers.get_mut(owner, id)?;
         // The value is in the timer's own clock (`common_timer_set`).
-        let now = hrtimer::clock_now(entry.clock);
+        let Some(now) = entry.clock.now() else {
+            // `posix_cpu_timer_set`: the clock's thread or process is gone.
+            return Some(Err(ESRCH));
+        };
         let next_fire = if value_ns == 0 {
             0 // disarm
         } else if flags & (TIMER_ABSTIME as i32) != 0 {
@@ -1330,16 +1458,19 @@ pub fn sys_timer_settime(ctx: &mut dyn TrapContext) {
             now.saturating_add(value_ns)
         };
         let prev = entry.remaining(now);
-        entry.set(next_fire, interval_ns);
-        Some(prev)
+        let expired = entry.set(next_fire, interval_ns, now).then_some(now);
+        Some(Ok((prev, expired, entry.signal)))
     });
-    let (remaining, prev_interval) = match prev {
-        Some(p) => p,
-        None => {
-            ctx.set_return(err(EINVAL));
+    let ((remaining, prev_interval), expired, signal) = match set.unwrap_or(Err(EINVAL)) {
+        Ok(set) => set,
+        Err(errno) => {
+            ctx.set_return(err(errno));
             return;
         }
     };
+    if let Some(now) = expired {
+        expire_timer(owner, id, signal, |timer| timer.next_fire_ns <= now);
+    }
 
     if old_ptr != 0 {
         let mut out = [0u8; 32];
@@ -1398,7 +1529,8 @@ pub fn sys_timer_gettime(ctx: &mut dyn TrapContext) {
     let owner = owner_of(current_task_id());
     let snap = with_timers(|timers| {
         let timer = timers.get_mut(owner, id)?;
-        Some(timer.remaining(hrtimer::clock_now(timer.clock)))
+        let now = timer.clock.now();
+        Some(now.map_or((0, 0), |now| timer.remaining(now)))
     });
     let (remaining, interval) = match snap {
         Some(s) => s,
@@ -1799,7 +1931,7 @@ fn nanosleep_block(
 // ITIMER_REAL is a per-task hrtimer (`it_real_fn`). VIRTUAL/PROF are CPU-clock
 // timers: their `next_fire_ns` is a deadline on the owning task's CPU
 // time (user for VIRTUAL, user+sys for PROF), not the monotonic clock,
-// and they are checked from the timer tick / syscall-exit hook for the
+// and they are checked from the timer tick for the
 // CURRENTLY RUNNING task only ([`itimer_cpu_tick`]) — a parked task's
 // CPU clock does not advance, so there is nothing to pump for it. That
 // is Linux's shape too: `run_posix_cpu_timers` samples from the tick in
@@ -2435,15 +2567,15 @@ pub fn __test_sigalrm_dequeued_at(task: u64, now: u64) {
     );
 }
 
-/// Test hook — whether a timer's hrtimer is queued: `task`'s process's timer
-/// `id`, or its ITIMER_REAL for `None`.
+/// Test hook — whether a timer waits to expire: `task`'s process's timer `id`,
+/// or its ITIMER_REAL for `None`.
 #[doc(hidden)]
 pub fn __test_timer_queued(task: u64, id: Option<u32>) -> bool {
     match id {
         Some(id) => with_timers(|timers| {
             timers
                 .get_mut(owner_of(task), id)
-                .is_some_and(|timer| timer.node.timer.is_queued())
+                .is_some_and(|timer| timer.clock.is_running())
         }),
         None => IT_REAL_NODES
             .lock()
@@ -2461,12 +2593,9 @@ pub fn __test_itimer_cpu_next_fire(task: u64, which: usize) -> u64 {
 /// Sleep-pump: walks every per-task timer table and fires expired
 /// signals via the existing `raise_signal_pending` path.
 fn posix_timer_pump() {
-    // Each POSIX timer's own clock (`clock_now`), as its callback reads it;
-    // ITIMER_REAL runs on the kernel's counter clock.
-    pump_timers(
-        hrtimer::clock_now,
-        narf_scheduler::narf_time::monotonic_ns(),
-    );
+    // Each POSIX timer's own clock, as its expiry reads it; ITIMER_REAL runs on
+    // the kernel's counter clock.
+    pump_timers(Clock::now, narf_scheduler::narf_time::monotonic_ns());
 }
 
 /// Test-only: run every POSIX timer's and ITIMER_REAL's expiry step at a
@@ -2477,18 +2606,18 @@ fn posix_timer_pump() {
 /// so a case that waited for wall time would assert on however many
 /// intervals happened to elapse. Production expiry is the callbacks.
 fn posix_timer_pump_at(now: u64) {
-    pump_timers(|_| now, now);
+    pump_timers(|_| Some(now), now);
 }
 
 /// The expiry step of every POSIX timer at `timer_now(its clock)` and of
 /// every ITIMER_REAL at `itimer_now`.
-fn pump_timers(timer_now: impl Fn(ClockId) -> u64, itimer_now: u64) {
-    let due = |timer: &PosixTimer| timer_now(timer.clock) >= timer.next_fire_ns;
+fn pump_timers(timer_now: impl Fn(&Clock) -> Option<u64>, itimer_now: u64) {
+    let due = |timer: &PosixTimer| timer_now(&timer.clock) >= Some(timer.next_fire_ns);
     let expired: Vec<(u64, u32, Destination)> = with_timers(|timers| {
         let all = timers.tables.iter();
         all.flat_map(|(&owner, table)| table.by_id.iter().map(move |(&id, t)| (owner, id, t)))
             .filter(|(_, _, timer)| timer.status == Status::Armed && due(timer))
-            .map(|(owner, id, timer)| (owner, id, timer.signal()))
+            .map(|(owner, id, timer)| (owner, id, timer.signal))
             .collect()
     });
     for (owner, id, signal) in expired {

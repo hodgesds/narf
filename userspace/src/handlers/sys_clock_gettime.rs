@@ -62,6 +62,12 @@ pub(crate) fn sys_clock_gettime(ctx: &mut dyn TrapContext) {
             let w = narf_scheduler::narf_time::now_wall();
             (w.secs, w.nanos as i64)
         }
+        // `ktime_get_clocktai_ts64`.
+        CLOCK_TAI => {
+            let w = narf_scheduler::narf_time::now_wall();
+            let tai = narf_scheduler::narf_time::hrtimer::tai_offset_secs();
+            (w.secs.saturating_add(i64::from(tai)), w.nanos as i64)
+        }
         // `tk->tkr_mono`: the NTP-steered clock.
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE => {
             let ns: u64 = narf_scheduler::narf_time::steer::monotonic_ns();
@@ -97,9 +103,9 @@ pub(crate) fn sys_clock_gettime(ctx: &mut dyn TrapContext) {
         //
         // This arm was `invalid_op()`, whose `value` is 0 and so reads as
         // success on the Linux ABI — while the timespec below is never
-        // written. `clock_gettime(CLOCK_TAI, &ts)` therefore returned "fine"
-        // and left `ts` holding stack garbage, which the caller then used as
-        // a wall-clock reading. An error the caller can see is the whole
+        // written. An unknown clock therefore returned "fine" and left `ts`
+        // holding stack garbage, which the caller then used as a clock
+        // reading. An error the caller can see is the whole
         // point: on -EINVAL it falls back to a clock this kernel does have.
         _ => {
             ctx.set_return(errno_ret(EINVAL));

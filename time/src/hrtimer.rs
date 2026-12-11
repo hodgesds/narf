@@ -60,7 +60,7 @@ use core::cell::UnsafeCell;
 use core::panic::Location;
 use core::ptr;
 use core::sync::atomic::{
-    fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    fence, AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use core::task::Waker;
 
@@ -518,12 +518,18 @@ fn waker_is_hardirq_safe(w: &Waker) -> bool {
 
 // ── clocks ──────────────────────────────────────────────────────────────
 
-static TAI_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
+/// `timekeeper::tai_offset`: CLOCK_TAI minus CLOCK_REALTIME, whole seconds.
+static TAI_OFFSET_SECS: AtomicI32 = AtomicI32::new(0);
 
-/// Set the TAI−UTC offset (`timekeeping_set_tai_offset`).
-pub fn set_tai_offset_ns(off: u64) {
-    TAI_OFFSET_NS.store(off, Ordering::Release);
-    clock_was_set();
+/// Set the TAI−UTC offset (`__timekeeping_set_tai_offset`). The caller, which
+/// holds the NTP lock, reports [`clock_was_set`] once it has dropped it.
+pub(crate) fn set_tai_offset_secs(secs: i32) {
+    TAI_OFFSET_SECS.store(secs, Ordering::Release);
+}
+
+/// CLOCK_TAI minus CLOCK_REALTIME, in seconds.
+pub fn tai_offset_secs() -> i32 {
+    TAI_OFFSET_SECS.load(Ordering::Acquire)
 }
 
 /// `base->offset`: base clock minus monotonic, in ns. MONOTONIC is the
@@ -540,7 +546,7 @@ fn base_offset(index: usize) -> i64 {
         2 => steered().saturating_add(crate::boot_offset_ns() as i64),
         3 => steered()
             .saturating_add(crate::wall_offset_ns())
-            .saturating_add(TAI_OFFSET_NS.load(Ordering::Relaxed) as i64),
+            .saturating_add(i64::from(tai_offset_secs()) * 1_000_000_000),
         4 => steered(),
         _ => 0,
     }

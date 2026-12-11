@@ -133,6 +133,9 @@ pub struct Task {
     /// The thread group's CPU time (`signal_struct`): live members, released
     /// threads and reaped children. Shared by every `CLONE_THREAD` sibling.
     pub(crate) process_cputime: Arc<crate::proc_cpu_time::ProcessCputime>,
+    /// POSIX timers on this thread's CPU clocks
+    /// (`task_struct::posix_cputimers`).
+    pub(crate) cpu_timers: Arc<crate::cpu_timer::CpuTimers>,
     pub(crate) storage_io: Arc<narf_block::stats::ProcessStorageIo>,
     pub(crate) io_group: Arc<crate::io_accounting::ProcessIoGroup>,
     /// This task's read/write bytes and syscall attempts. Current-task
@@ -296,6 +299,7 @@ impl Task {
             #[cfg(target_arch = "x86_64")]
             resctrl_inherit: AtomicU64::new(0),
             process_cputime,
+            cpu_timers: Arc::default(),
             storage_io: Arc::new(narf_block::stats::ProcessStorageIo::for_thread(
                 io_group.storage.clone(),
             )),
@@ -1922,6 +1926,7 @@ pub fn release_task(tid: u64) -> Option<Arc<Task>> {
     // `__exit_signal`: the released thread's times stay in its group's total.
     if removed.is_some() {
         owner.process_cputime.leave(&owner.cputime);
+        owner.cpu_timers.close();
         owner.io_group.leave(&owner.io_accounting);
     }
     // Every retained-target transaction takes this task's binding gate before

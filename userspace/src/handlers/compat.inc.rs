@@ -7154,6 +7154,8 @@ const CLOCK_MONOTONIC_RAW: u64 = 4;
 const CLOCK_REALTIME_COARSE: u64 = 5;
 const CLOCK_MONOTONIC_COARSE: u64 = 6;
 const CLOCK_BOOTTIME: u64 = 7;
+// CLOCK_REALTIME plus the offset that `ADJ_TAI` sets.
+const CLOCK_TAI: u64 = 11;
 
 /// The clock ids this kernel can actually answer — the single list behind
 /// both `clock_gettime` and `clock_getres`.
@@ -7165,10 +7167,9 @@ const CLOCK_BOOTTIME: u64 = 7;
 /// `invalid_op()` — value 0, i.e. success on the Linux ABI — with the
 /// caller's `struct timespec` left untouched.
 ///
-/// Ids outside this set (CLOCK_TAI, the ALARM clocks, and the negative
-/// dynamic-clock ids that address a PTP device) are -EINVAL, which is what
-/// `clockid_to_kclock` returning NULL produces in
-/// `kernel/time/posix-timers.c`.
+/// Ids outside this set (the ALARM clocks, and the negative dynamic-clock ids
+/// that address a PTP device) are -EINVAL, which is what `clockid_to_kclock`
+/// returning NULL produces in `kernel/time/posix-timers.c`.
 fn clock_id_supported(id: u64) -> bool {
     matches!(
         id,
@@ -7178,6 +7179,7 @@ fn clock_id_supported(id: u64) -> bool {
             | CLOCK_MONOTONIC_RAW
             | CLOCK_MONOTONIC_COARSE
             | CLOCK_BOOTTIME
+            | CLOCK_TAI
             | CLOCK_PROCESS_CPUTIME_ID
             | CLOCK_THREAD_CPUTIME_ID
     )
@@ -7192,8 +7194,8 @@ fn clock_id_supported(id: u64) -> bool {
 // (`clockid_to_kclock`). glibc's `clock_getcpuclockid` /
 // `pthread_getcpuclockid` hand these to clock_gettime.
 const CPUCLOCK_PERTHREAD_MASK: i32 = 4;
-const CPUCLOCK_CLOCK_MASK: i32 = 3;
-const CPUCLOCK_VIRT: i32 = 1;
+pub(crate) const CPUCLOCK_CLOCK_MASK: i32 = 3;
+pub(crate) const CPUCLOCK_VIRT: i32 = 1;
 const CPUCLOCK_SCHED: i32 = 2;
 const CPUCLOCK_MAX: i32 = 3;
 const CLOCKFD: i32 = 3;
@@ -12054,9 +12056,10 @@ pub fn raise_signal_pending_irq(task: u64, signum: u32) -> bool {
 
 /// Timer-tick hook, called from the arch timer ISR whichever mode it
 /// interrupted. Runs the CPU-clock interval timers (ITIMER_VIRTUAL →
-/// SIGVTALRM, ITIMER_PROF → SIGPROF) for the current task. Alloc-free; one
-/// atomic load when no CPU itimer is armed. ITIMER_REAL and POSIX timers are
-/// hrtimers and raise their own signals from their expiry callbacks.
+/// SIGVTALRM, ITIMER_PROF → SIGPROF) and the POSIX timers on CPU-time clocks
+/// for the current task. Alloc-free; one atomic load for each kind that
+/// nobody uses. ITIMER_REAL and the other POSIX timers are hrtimers and raise
+/// their own signals from their expiry callbacks.
 ///
 /// Nothing else may sample them, as in Linux (`run_posix_cpu_timers`): one
 /// signal a tick is what bounds a timer with a period shorter than the work
@@ -12065,6 +12068,7 @@ pub fn raise_signal_pending_irq(task: u64, signum: u32) -> bool {
 /// program never ran.
 pub fn timer_tick_raise_due_signals() {
     crate::posix_timer::itimer_cpu_tick();
+    crate::posix_timer::cpu_timer_tick();
 }
 
 /// The freezer's freeze point for a task interrupted in user mode: Linux's

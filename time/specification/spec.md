@@ -434,7 +434,9 @@ pub mod ntp {
     /// `ntp_adjtimex()` — apply the request's modes, fill in every
     /// reported field, return the clock state (TIME_OK / TIME_ERROR).
     pub fn adjtimex(txc: &mut Timex, now_sec: i64, now_nsec: i64) -> i64;
-    /// Current TAI offset, seconds (`ADJ_TAI`).
+    /// Current TAI offset, seconds (`ADJ_TAI`). A change moves CLOCK_TAI,
+    /// which `hrtimer::tai_offset_secs()` reads without a lock, and its
+    /// hrtimers (`clock_was_set`).
     pub fn tai_offset() -> i32;
 
     /// Apply one SNTP sample: step the wall clock over the 128 ms

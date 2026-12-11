@@ -54,6 +54,7 @@ pub(crate) mod bpf_iter;
 #[cfg(target_arch = "x86_64")]
 pub mod compat32;
 pub mod coredump;
+mod cpu_timer;
 pub mod elf;
 pub mod ephemeral_port;
 pub mod epoll;
@@ -159,6 +160,7 @@ mod abi_coherence_btrfs_tests;
 mod abi_coherence_exfat_tests;
 mod abi_coherence_minix_tests;
 mod abi_compat32_tests;
+mod abi_cpu_timer_tests;
 mod abi_creds_tests;
 mod abi_device_mmap_tests;
 mod abi_drm_prime_tests;
