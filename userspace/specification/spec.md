@@ -2921,7 +2921,11 @@ which the address space takes inside each change, so it holds
 a SysV mapping transaction and before the VMA transaction) from its check to
 its last change; every publication of a `no_split` row (an `mmap` of a file
 whose `mmap_vm_flags` set it) and every `mremap` that may move one take that
-lock around their VMA transaction.
+lock around their VMA transaction. A destructive `MAP_FIXED` holds the
+address space's SysV mapping transaction, a spinlock, only around its
+publication and the SysV attachment punch it commits, never while its backing
+is prepared (`mmap_shared_backing` may sleep: perf's takes the event's
+`mmap_mutex`; a huge backing is allocated and zeroed).
 
 Memory's fork hook withholds a `dont_copy` owner row, and with it the
 mapping's lifetime owner, from the child and records the range. Every `clone_for_fork` caller that publishes a child

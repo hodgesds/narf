@@ -202,11 +202,21 @@ pub(crate) fn load_file_demand_page(
 
 /// Read `len` bytes of an fd starting at `offset` into a fresh buffer,
 /// zero-padding past EOF (the BSS tail of a file-backed segment).
+/// The SysV side of a destructive `MAP_FIXED`: the address space's SysV
+/// mapping transaction, and whose attachments a replacement punches.
+struct FixedShm {
+    as_key: u64,
+    lpid: u64,
+    transaction: Arc<narf_lib::sync::IrqSafeSpinLock<()>>,
+}
+
 /// Whether a destructive `MAP_FIXED` publication must ask `may_split` again
-/// under its VMA transaction, and where a refusal is recorded.
+/// under its VMA transaction, and where a refusal is recorded; and, for one,
+/// the SysV attachment index its publication changes.
 struct SplitCheck<'a> {
     destructive_fixed: bool,
     refused: &'a core::cell::Cell<bool>,
+    fixed_shm: Option<&'a FixedShm>,
 }
 
 /// Publish the mapping of `[base, base + len)` with `publish` under the VMA
@@ -215,23 +225,52 @@ struct SplitCheck<'a> {
 /// `EINVAL` (`check.refused`) if a CLONE_VM sibling mapped or moved one into
 /// the range's ends since the first check. On success the range's policies
 /// go, as the replaced VMAs' policies went with them and a new VMA has none.
+///
+/// The locks go in their documented order (`with_unsplittable_lock`): a
+/// destructive `MAP_FIXED`'s SysV mapping transaction, then, for a mapping
+/// that refuses splits (`no_split`), the unsplittable lock, then the VMA
+/// transaction. The SysV transaction is a spinlock, so it is taken here,
+/// around the publication and the SysV punch it commits, and never across
+/// the backing's preparation: a driver's `mmap_shared_backing` may sleep
+/// (perf's takes its `mmap_mutex`), and a huge backing is allocated and
+/// zeroed.
 fn publish_in_transaction<T>(
     as_ref: &AddressSpace,
     base: u64,
     len: u64,
     check: &SplitCheck<'_>,
+    no_split: bool,
     publish: impl FnOnce() -> Result<T, narf_memory::AddressSpaceError>,
 ) -> Result<T, narf_memory::AddressSpaceError> {
     let id = as_ref.identity();
-    as_ref.with_vma_transaction(|| {
-        if check.destructive_fixed && crate::mapped_file::split_refused(id, base, base + len) {
-            check.refused.set(true);
-            return Err(narf_memory::AddressSpaceError::Overlap);
+    let held = check.fixed_shm.map(|shm| shm.transaction.lock());
+    let transaction = || {
+        as_ref.with_vma_transaction(|| {
+            if check.destructive_fixed && crate::mapped_file::split_refused(id, base, base + len)
+            {
+                check.refused.set(true);
+                return Err(narf_memory::AddressSpaceError::Overlap);
+            }
+            let published = publish()?;
+            drop_mbind_range(id, base, len);
+            Ok(published)
+        })
+    };
+    let published = if no_split {
+        crate::mapped_file::with_unsplittable_lock(id, transaction)
+    } else {
+        transaction()
+    };
+    // `mapped_file::publish_current_mapping` (or the unowned helper) updated
+    // the file owner table under the VMA transaction; the independent SysV
+    // attachment index follows before the SysV transaction is let go.
+    if published.is_ok() {
+        if let Some(shm) = check.fixed_shm {
+            shm_record_fixed_punch(shm.as_key, base, base + len, shm.lpid);
         }
-        let published = publish()?;
-        drop_mbind_range(id, base, len);
-        Ok(published)
-    })
+    }
+    drop(held);
+    published
 }
 
 pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
@@ -627,11 +666,12 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         let lpid = task_to_pid_raw(task).unwrap_or(task);
         let as_key = shm_as_key(&as_ref);
         shm_register_as_owner(as_key, lpid);
-        (as_key, lpid, shm_mapping_transaction(as_key))
+        FixedShm {
+            as_key,
+            lpid,
+            transaction: shm_mapping_transaction(as_key),
+        }
     });
-    let _shm_guard = fixed_shm
-        .as_ref()
-        .map(|(_, _, transaction)| transaction.lock());
 
     // Base selection. Destructive MAP_FIXED replacement is deferred until the
     // requested mapping's semantic, backing, and lock-limit checks pass.
@@ -667,19 +707,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         None => 0,
     };
 
-    macro_rules! record_fixed_replacement_owner_committed {
-        () => {
-            if let Some((as_key, lpid, _)) = fixed_shm.as_ref() {
-                // `mapped_file::publish_current_mapping` updated the file
-                // owner table under the VMA transaction. Only the independent
-                // SysV attachment index remains to mirror here.
-                {
-                    shm_record_fixed_punch(*as_key, hint, hint + len, *lpid);
-                }
-            }
-        };
-    }
-
     // `__mmap_region` → `vms_gather_munmap_vmas`: the mappings a destructive
     // MAP_FIXED replaces are split at its ends before the new mapping's
     // `f_op->mmap` runs, and a driver's `vm_ops->may_split` may refuse.
@@ -700,6 +727,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     let split_check = SplitCheck {
         destructive_fixed,
         refused: &refused_split,
+        fixed_shm: fixed_shm.as_ref(),
     };
     let publication_errno = |error: narf_memory::AddressSpaceError| {
         if refused_split.get() {
@@ -777,7 +805,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             }
         }
         let mut unpublished = Some(frames);
-        let mapped = publish_in_transaction(&as_ref, base, len, &split_check, || {
+        let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
             let frames = unpublished.take().unwrap_or_default();
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
@@ -812,10 +840,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             narf_memory::hugepage::free_hugepage(frame);
         }
         match mapped {
-            Ok(()) => {
-                record_fixed_replacement_owner_committed!();
-                ctx.set_return(SyscallReturn::ok(base));
-            }
+            Ok(()) => ctx.set_return(SyscallReturn::ok(base)),
             Err(error) => ctx.set_return(errno_ret(publication_errno(error))),
         }
         return;
@@ -872,7 +897,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         .with_memory_type(memory_type),
                     phys,
                 };
-                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, || {
+                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
                     narf_memory::with_address_space_shared_mapping_transaction(
                         as_ref.identity(),
                         || {
@@ -943,7 +968,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     ctx.set_return(errno_ret(publication_errno(error)));
                     return;
                 }
-                record_fixed_replacement_owner_committed!();
                 crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
                 ctx.set_return(SyscallReturn::ok(base));
                 return;
@@ -1022,7 +1046,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         .with_memory_type(memory_type),
                     phys,
                 };
-                let publish = || publish_in_transaction(&as_ref, base, len, &split_check, || {
+                // A mapping that refuses splits holds the lock `mprotect`
+                // checks for them under (`with_unsplittable_lock`).
+                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, vm_flags.no_split, || {
                     narf_memory::with_address_space_shared_mapping_transaction(
                         as_ref.identity(),
                         || {
@@ -1087,18 +1113,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         },
                     )
                 });
-                // A mapping that refuses splits holds the lock `mprotect`
-                // checks for them under (`with_unsplittable_lock`).
-                let mapped = if vm_flags.no_split {
-                    crate::mapped_file::with_unsplittable_lock(as_ref.identity(), publish)
-                } else {
-                    publish()
-                };
                 if let Err(error) = mapped {
                     ctx.set_return(errno_ret(publication_errno(error)));
                     return;
                 }
-                record_fixed_replacement_owner_committed!();
                 crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
                 ctx.set_return(SyscallReturn::ok(base));
                 return;
@@ -1149,7 +1167,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         backing
                     },
                 };
-                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, || {
+                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
                     narf_memory::with_address_space_shared_mapping_transaction(
                         as_ref.identity(),
                         || {
@@ -1200,7 +1218,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     ctx.set_return(errno_ret(publication_errno(error)));
                     return;
                 }
-                record_fixed_replacement_owner_committed!();
                 // No `materialize` call: every slot is unbacked, so it would
                 // install nothing. The PTEs arrive one demand fault at a time.
                 //
@@ -1488,7 +1505,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         let futex_identity = Some(futex_identity.unwrap_or_else(|| {
             crate::mapped_file::SharedFutexIdentity::of(ops.as_ref())
         }));
-        publish_in_transaction(&as_ref, base, len, &split_check, || {
+        publish_in_transaction(&as_ref, base, len, &split_check, false, || {
             narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {
                 crate::mapped_file::publish_current_mapping(
                     as_ref.identity(),
@@ -1558,7 +1575,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         })
         .map(|_| ())
     } else if let Some(ops) = private_file_ops.as_ref() {
-        publish_in_transaction(&as_ref, base, len, &split_check, || {
+        publish_in_transaction(&as_ref, base, len, &split_check, false, || {
                 crate::mapped_file::publish_current_mapping(
                     as_ref.identity(),
                     crate::mapped_file::MappingOwnerRegistration {
@@ -1625,7 +1642,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             })
             .map(|_| ())
     } else if fixed {
-        publish_in_transaction(&as_ref, base, len, &split_check, || {
+        publish_in_transaction(&as_ref, base, len, &split_check, false, || {
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
                 base,
@@ -1769,14 +1786,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // page-aligned range remains registered.
         let _ = unsafe { as_ref.materialize_range(VirtAddr::new(base), len) };
     }
-    if shared_file_ops.is_some() || private_file_ops.is_some() {
-        record_fixed_replacement_owner_committed!();
-    } else if fixed {
-        // The unowned publication helper already retired overlapping mapped
-        // file owners under the VMA transaction.
-        record_fixed_replacement_owner_committed!();
-    }
-
     crate::perf_event::on_mmap(
         current_task_id(),
         if anonymous { -1 } else { fd },
@@ -2078,6 +2087,120 @@ mod tests {
     kernel_test_in!(
         "userspace",
         smoke_mmap_enforces_file_description_access_mode
+    );
+
+    /// A shared mapping's backing as a driver's `f_op->mmap` prepares it,
+    /// noting whether the address space's SysV mapping transaction was free
+    /// while it ran.
+    struct SharedBackingProbe {
+        as_key: u64,
+        calls: AtomicUsize,
+        transaction_free: AtomicUsize,
+    }
+
+    impl FileOps for SharedBackingProbe {
+        fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::ReadOnly) })
+        }
+
+        fn stat(&self) -> Stat {
+            Stat {
+                size: 4096,
+                blocks: 8,
+                mode: Mode::FILE_RW,
+                mtime_cycles: 0,
+            }
+        }
+
+        fn mmap_shared_backing(
+            &self,
+            _offset: u64,
+            _len: usize,
+            _prot: u32,
+        ) -> Result<narf_filesystem::MmapBacking, FsError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if shm_mapping_transaction(self.as_key).try_lock().is_some() {
+                self.transaction_free.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(FsError::InvalidData)
+        }
+    }
+
+    /// `mmap_shared_backing` may sleep (perf's takes the event's
+    /// `mmap_mutex`), so a destructive `MAP_FIXED` does not hold the address
+    /// space's SysV mapping transaction, a spinlock, across it: that
+    /// transaction covers only the publication and the SysV punch.
+    fn smoke_mmap_fixed_shared_backing_outside_sysv_transaction() -> TestResult {
+        const BASE: u64 = 0x0000_3780_0000_0000;
+        const MAP_SHARED: u64 = 0x01;
+        const MAP_FIXED: u64 = 0x10;
+
+        // SAFETY: the test owns this user root and maps nothing it keeps.
+        let aspace = match unsafe { AddressSpace::new_for_user() } {
+            Ok(aspace) => Arc::new(aspace),
+            Err(_) => return TestResult::Fail("new_for_user failed"),
+        };
+        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        install_address_space_lookup(address_space);
+        install_task_id_lookup(task);
+        CURRENT_TASK.store(TASK, Ordering::Relaxed);
+        crate::fd::__test_reset();
+
+        let probe = Arc::new(SharedBackingProbe {
+            as_key: shm_as_key(&aspace),
+            calls: AtomicUsize::new(0),
+            transaction_free: AtomicUsize::new(0),
+        });
+        let Some(fd) = crate::fd::install(
+            TASK,
+            crate::fd::FdEntry {
+                ops: Arc::clone(&probe) as Arc<dyn FileOps>,
+                offset: 0,
+                flags: 0,
+                status_flags: crate::fd::O_RDWR,
+            },
+        ) else {
+            *USER_AS.lock() = None;
+            return TestResult::Fail("could not install the probe descriptor");
+        };
+        let mut ctx = TestCtx {
+            args: SyscallArgs {
+                arg0: BASE,
+                arg1: 4096,
+                arg2: 3,
+                arg3: MAP_SHARED | MAP_FIXED,
+                arg4: u64::from(fd),
+                ..SyscallArgs::default()
+            },
+            ret: None,
+        };
+        sys_mmap(&mut ctx);
+        let _ = aspace.unmap_region(VirtAddr::new(BASE));
+        crate::mapped_file::unmap_current(BASE);
+        crate::fd::__test_reset();
+        *USER_AS.lock() = None;
+
+        if probe.calls.load(Ordering::Relaxed) != 1 {
+            return TestResult::Fail("MAP_FIXED did not prepare the shared backing once");
+        }
+        if probe.transaction_free.load(Ordering::Relaxed) != 1 {
+            return TestResult::Fail("the SysV mapping transaction was held across the backing");
+        }
+        if !ctx
+            .ret
+            .is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value as i64 == -EINVAL)
+        {
+            return TestResult::Fail("the backing's refusal was not the mmap's EINVAL");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace",
+        smoke_mmap_fixed_shared_backing_outside_sysv_transaction
     );
 
     fn smoke_mmap_fixed_noreplace_is_non_destructive() -> TestResult {
