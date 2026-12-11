@@ -33,9 +33,13 @@
 //! block otherwise (`ext4_xattr_set_handle`: ibody first, then block).
 //!
 //! LINUX-GAP: values stored in an EA inode (`e_value_inum != 0`,
-//! `ea_inode` feature) are not read (such entries are skipped) and never
-//! written — a value too large for the inode body or one block is -ENOSPC,
-//! which is Linux's answer without `ea_inode`. Shared blocks are
+//! `ea_inode` feature) are not read and never written — a value too large
+//! for the inode body or one block is -ENOSPC, which is Linux's answer
+//! without `ea_inode`. An `e_value_inum` entry on a volume without the
+//! feature is corruption and rejected (`check_xattrs`); with the feature
+//! such entries are skipped, but that arm is unreachable today because
+//! `EA_INODE` is not in `incompat::SUPPORTED`, so those volumes refuse to
+//! mount. Shared blocks are
 //! copied-on-write when changed but new blocks are never deduplicated
 //! (no mbcache).
 
@@ -62,6 +66,9 @@ const INDEX_SYSTEM: u8 = 7;
 /// `EXT4_FEATURE_COMPAT_EXT_ATTR`, set by `ext4_xattr_update_super_block`
 /// when the first attribute is written.
 const COMPAT_EXT_ATTR: u32 = 0x0008;
+/// `EXT4_XATTR_SIZE_MAX`: the largest `e_value_size` `check_xattrs`
+/// accepts, EA-inode values included.
+const XATTR_SIZE_MAX: usize = 1 << 24;
 /// `EXT4_ACL_VERSION`.
 const EXT4_ACL_VERSION: u32 = 0x0001;
 
@@ -150,43 +157,97 @@ fn entry_hash(name: &[u8], value: &[u8]) -> u32 {
 }
 
 /// Parse entries starting at `start` in `buf`; value offsets are relative
-/// to `base`.
-fn parse_entries(buf: &[u8], start: usize, base: usize) -> Result<Vec<XEntry>, FsError> {
-    let mut out = Vec::new();
+/// to `base`. `ea_inode` is the volume's `EXT4_FEATURE_INCOMPAT_EA_INODE`
+/// bit. Validation mirrors Linux `check_xattrs` (`fs/ext4/xattr.c`): first
+/// the names list (each entry plus the 4-byte terminator must fit, and no
+/// name may contain a NUL), then the values (no `e_value_inum` without
+/// the feature, no zero-size EA value, no size over `EXT4_XATTR_SIZE_MAX`,
+/// and a stored value may neither overlap the names area nor extend —
+/// padding included — past the end of `buf`).
+fn parse_entries(
+    buf: &[u8],
+    start: usize,
+    base: usize,
+    ea_inode: bool,
+) -> Result<Vec<XEntry>, FsError> {
+    struct Raw {
+        index: u8,
+        name: Vec<u8>,
+        voffs: usize,
+        vinum: u32,
+        vsize: usize,
+    }
+    if start > buf.len() || base > buf.len() {
+        return Err(corrupt());
+    }
+    let mut raw = Vec::new();
     let mut off = start;
-    loop {
+    // Find the end of the names list.
+    let names_end = loop {
         if off + 4 > buf.len() {
             return Err(corrupt());
         }
         if le32(buf, off) == 0 {
-            return Ok(out);
+            break off + 4;
         }
         if off + ENTRY_HEAD > buf.len() {
             return Err(corrupt());
         }
         let name_len = buf[off] as usize;
-        let index = buf[off + 1];
-        let voffs = le16(buf, off + 2) as usize;
-        let vinum = le32(buf, off + 4);
-        let vsize = le32(buf, off + 8) as usize;
-        let name_end = off + ENTRY_HEAD + name_len;
-        if name_end > buf.len() {
+        let next = off + ((name_len + ENTRY_HEAD + 3) & !3);
+        if next + 4 > buf.len() {
             return Err(corrupt());
         }
-        let name = buf[off + ENTRY_HEAD..name_end].to_vec();
-        if vinum == 0 {
-            let vstart = base + voffs;
-            if vstart + vsize > buf.len() {
-                return Err(corrupt());
-            }
-            out.push(XEntry {
-                index,
-                name,
-                value: buf[vstart..vstart + vsize].to_vec(),
-            });
+        let name = &buf[off + ENTRY_HEAD..off + ENTRY_HEAD + name_len];
+        if name.contains(&0) {
+            return Err(corrupt());
         }
-        off += (name_len + ENTRY_HEAD + 3) & !3;
+        raw.push(Raw {
+            index: buf[off + 1],
+            name: name.to_vec(),
+            voffs: le16(buf, off + 2) as usize,
+            vinum: le32(buf, off + 4),
+            vsize: le32(buf, off + 8) as usize,
+        });
+        off = next;
+    };
+    // Check the values.
+    let mut out = Vec::new();
+    for e in raw {
+        if e.vinum != 0 && (!ea_inode || e.vsize == 0) {
+            return Err(corrupt());
+        }
+        if e.vsize > XATTR_SIZE_MAX {
+            return Err(corrupt());
+        }
+        if e.vinum != 0 {
+            // EA-inode value: not read (see the module LINUX-GAP note).
+            continue;
+        }
+        if e.vsize == 0 {
+            // Linux does not look at `e_value_offs` for an empty value.
+            out.push(XEntry {
+                index: e.index,
+                name: e.name,
+                value: Vec::new(),
+            });
+            continue;
+        }
+        if e.voffs > buf.len().saturating_sub(base) {
+            return Err(corrupt());
+        }
+        let vstart = base + e.voffs;
+        let padded = (e.vsize + 3) & !3;
+        if vstart < names_end || padded > buf.len() - vstart {
+            return Err(corrupt());
+        }
+        out.push(XEntry {
+            index: e.index,
+            name: e.name,
+            value: buf[vstart..vstart + e.vsize].to_vec(),
+        });
     }
+    Ok(out)
 }
 
 /// Lay `entries` out in `buf[start..]` (value offsets relative to `base`).
@@ -302,6 +363,11 @@ impl XattrState {
 }
 
 impl<B: BlockDevice + 'static> Ext2Volume<B> {
+    /// `ext4_has_feature_ea_inode`.
+    fn has_ea_inode(&self) -> bool {
+        self.superblock.feature_incompat & crate::superblock::incompat::EA_INODE != 0
+    }
+
     fn inode_slot_offset(&self, inode_no: u32) -> Result<u64, FsError> {
         let (group, index) = self
             .inode_group_and_index(inode_no)
@@ -333,7 +399,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         let ibody = match self.ibody_region(&raw) {
             Some(magic_at) if le32(&raw, magic_at) == XATTR_MAGIC => {
-                parse_entries(&raw, magic_at + 4, magic_at + 4)?
+                parse_entries(&raw, magic_at + 4, magic_at + 4, self.has_ea_inode())?
             }
             _ => Vec::new(),
         };
@@ -349,7 +415,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             {
                 return Err(corrupt());
             }
-            (parse_entries(&buf, BLOCK_HEADER_LEN, 0)?, le32(&buf, 4))
+            (
+                parse_entries(&buf, BLOCK_HEADER_LEN, 0, self.has_ea_inode())?,
+                le32(&buf, 4),
+            )
         } else {
             (Vec::new(), 0)
         };
@@ -404,7 +473,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.read_block(block_no, &mut buf).await?;
         let refcount = le32(&buf, 4);
         if le32(&buf, 0) == XATTR_MAGIC && refcount > 1 {
-            let entries = parse_entries(&buf, BLOCK_HEADER_LEN, 0)?;
+            let entries = parse_entries(&buf, BLOCK_HEADER_LEN, 0, self.has_ea_inode())?;
             self.write_xattr_block(block_no, &entries, refcount - 1)
                 .await
         } else {
