@@ -972,7 +972,8 @@ fn smoke_userspace_itimer_cpu_check_due_fires_and_rearms() -> TestResult {
         return TestResult::Fail("arming PROF did not raise the armed gates");
     }
     if timers.itimer(Which::Total, due - 1) != (1, 0)
-        || timers.itimer(Which::Total, due) != (TICK_NSEC, 0)
+        || timers.itimer(Which::Total, due) != (0, 0)
+        || timers.itimer(Which::Total, due + 1) != (TICK_NSEC, 0)
     {
         return TestResult::Fail("the time left of a one-shot PROF is wrong");
     }
@@ -1003,6 +1004,12 @@ fn smoke_userspace_itimer_cpu_check_due_fires_and_rearms() -> TestResult {
     // `it->incr = ninterval` whatever the value.
     if timers.itimer(Which::User, late) != (0, MS) || !timers.is_idle() {
         return TestResult::Fail("a value of 0 did not disarm VIRTUAL and keep the interval");
+    }
+    // `setitimer` gives a timer at its expiry a tick, where `getitimer` gives
+    // it nothing.
+    let _ = timers.set_itimer(Which::User, MS, 0, START);
+    if timers.set_itimer(Which::User, 0, 0, due) != (TICK_NSEC, 0) {
+        return TestResult::Fail("the old value of a timer at its expiry is wrong");
     }
 
     // The process is gone: nothing can be armed any more.

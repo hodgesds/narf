@@ -279,10 +279,14 @@ fn smoke_abi_itimer_cpu_counts_all_threads() -> TestResult {
             return Err("a timer signalled before its time");
         }
 
+        // Due, with no tick yet. `get_cpu_itimer` tests `val < t`.
         charge(SIB_TASK, 0, TICK);
-        // Due, with no tick yet.
+        if get(ITIMER_PROF)? != (0, 0) {
+            return Err("a timer at its expiry must have nothing left");
+        }
+        charge(SIB_TASK, 0, 1);
         if get(ITIMER_PROF)? != (TICK, 0) {
-            return Err("a timer that is due must have a tick left");
+            return Err("a timer past its expiry must have a tick left");
         }
         set_task(OTHER_TASK);
         tick();
