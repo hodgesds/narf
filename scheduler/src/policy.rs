@@ -184,7 +184,7 @@ impl TaskMeta {
             budget_state: crate::user_policy::budget_view(slot, now),
             runnable: slot.awake.executor_runnable(),
             affinity: slot.spec.affinity,
-            addr_space: slot.addr_space.is_some(),
+            addr_space: slot.awake.mm.is_user(),
             vruntime: slot.sched_vruntime(),
         }
     }
@@ -546,7 +546,7 @@ impl<'a> RunQueue<'a> {
                 priority: slot.spec.priority,
                 eligibility: crate::user_policy::budget_view(slot, now).eligibility,
                 runnable: slot.awake.executor_runnable(),
-                addr_space: slot.addr_space.is_some(),
+                addr_space: slot.awake.mm.is_user(),
                 vruntime: slot.sched_vruntime(),
             })
             .chain(self.waiting)

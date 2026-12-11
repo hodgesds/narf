@@ -317,9 +317,13 @@ its task stops running: a later user task sharing the same
 idle periods, runs without a root load; a different user address space
 switches directly; a kernel task restores the executor root before its poll.
 A block between two threads of one process therefore costs no root load and
-a block between two processes one. The slot moves its strong `Arc` owner into the CPU-local
-active handoff before polling and moves the observed owner back afterward;
-the hot switch does not clone or drop a shared reference. The installed root
+a block between two processes one. A task's address space has one record, the
+`TaskMm` in its wake cell (Linux `task_struct::mm`). Every switch to the task,
+an executor dispatch or a direct transfer, moves the strong `Arc` from there
+into the CPU-local active publication, and the end of the run moves back
+whatever the publication then holds. An `execve` replaces the publication, so
+the next switch by either path enters the new address space;
+neither path clones or drops a shared reference. The installed root
 remains strongly owned until after the
 hardware transition. The executor restores its incoming root before a kernel
 task, before return to its caller, and at the first round end that finds the
@@ -338,10 +342,8 @@ supervisor access to user leaves; on aarch64 the kernel remains in TTBR1. If a
 poll body replaces and activates its address space (notably inline `execve`),
 the post-poll publication mismatch forces an executor-root restore while both
 old and replacement roots remain strongly owned; a stale outer Arc can never
-authorize a same-MM switch elision. The deferred slot owner is consumed on the
-next dispatch of a pending task and is retired immediately if the task instead
-completes or is abnormally reaped, so a task id that never polls again cannot
-retain an address space.
+authorize a same-MM switch elision. The final slot drop empties the `TaskMm`,
+so a waker that outlives the task cannot retain an address space.
 Each user slot also owns exactly one execution-liveness count in its address
 space. Spawn increments before registry/run-queue publication; exec increments
 the replacement before publishing it and decrements the displaced root only
@@ -1905,7 +1907,14 @@ existing `userspace` LINUX-GAP); RT mutex inheritance is a separate contract.
   memory subsystem completes a system-wide invalidation. A poll-time address-space
   replacement is reconciled before either root owner is dropped and forces a
   restore rather than carrying stale same-MM identity into the next dispatch.
-  Its deferred slot owner is removed on completion and every abnormal reap.
+- **A task resumes on the address space it last ran on, whatever path switches
+  to it.** The task's `TaskMm` is the only record of it while the task is
+  off-CPU, and is empty while it runs. Only a switch that has the task to itself
+  takes from it: the executor after popping the slot, a direct transfer while
+  it holds the slot's claim. The claim is released only after the return has
+  put the address space back. A transfer that fails after taking it puts it
+  back before releasing the claim. Other readers look under the lock of the
+  collection that holds the slot and skip a claimed one.
   The same spawn/exec/final-drop boundaries maintain one live-task count per
   slot. A zero count is published only after no task can execute through that
   root; replacement publication never exposes a runnable root at zero.

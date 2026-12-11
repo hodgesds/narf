@@ -1844,7 +1844,7 @@ unsafe fn try_direct_handoff(
         // Set: a preemption or a yield, which leaves the source runnable.
         // Clear: a block, and any wake from here on is a wake of the root.
         let source_runnable = source_cell.flag.load(Ordering::Acquire);
-        let mut target = if let Some(cell) = urgent {
+        let target = if let Some(cell) = urgent {
             let Some(target) = crate::claim_direct_handoff_target(cpu, &cell) else {
                 // Restore the ordinary home wake after an exact direct claim
                 // declines (remote target, policy, budget, or first run).
@@ -1904,9 +1904,14 @@ unsafe fn try_direct_handoff(
             decline(&target);
             return false;
         }
-        let root_as = match crate::activate_direct_task(target.id, target.addr_space.take()) {
+        // The claim gives this transfer the target to itself, so it takes
+        // the target's address space as a dispatch would; the return puts
+        // back the one the target stops on.
+        let target_mm = target.cell.mm.take();
+        let root_as = match crate::activate_direct_task(target.id, target_mm) {
             Ok(root_as) => root_as,
-            Err(()) => {
+            Err(target_mm) => {
+                target.cell.mm.put(target_mm);
                 decline(&target);
                 return false;
             }
@@ -2099,9 +2104,13 @@ unsafe fn finish_direct_handoff(cpu: usize, current: *mut KernelTask, preempted:
     // SAFETY: every caller restores the root on this owning CPU with
     // interrupts masked before another direct chain may start.
     let root_as = unsafe { direct_state.root_as.take() };
-    let displaced = crate::activate_direct_task(root_cell.task, root_as)
+    let stopped_on = crate::activate_direct_task(root_cell.task, root_as)
         .expect("direct handoff could not restore root address space");
-    drop(displaced);
+    // What the target stopped on, which an execve during the run replaced,
+    // is what the next switch to it must load. The claim is still held, so
+    // no other switch can look for it before it is here.
+    // SAFETY: same owned target-cell reference established above.
+    unsafe { (*target).mm.put(stopped_on) };
     narf_arch::set_current_domain_byte(root_ref.domain_byte.load(Ordering::Relaxed));
     // SAFETY: same owned target-cell reference established above.
     user_perf_switch(unsafe { (*target).task }, false, current_ref);
@@ -10693,6 +10702,205 @@ pub mod tests {
     kernel_test_in!(
         "scheduler/stackful",
         smoke_block_folds_staged_wake_before_pick
+    );
+
+    /// `execve` in a task that runs as a direct target. The task's slot stays
+    /// in its run queue for the whole direct run, so nothing about that run
+    /// passes through the executor: the next direct switch to the task must
+    /// still enter the address space the exec installed, as Linux
+    /// `context_switch` loads `next->mm` whatever path chose `next`.
+    ///
+    /// Run 1 of the target is direct and replaces its address space; run 2 is
+    /// direct again and must be on the replacement, in the software record
+    /// and in hardware.
+    fn smoke_exec_in_direct_target_keeps_new_address_space() -> TestResult {
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+        use narf_capabilities::{Cap, Grant};
+        use narf_lib::sync::IrqSafeSpinLock;
+        use narf_memory::AddressSpace;
+
+        #[cfg(target_arch = "x86_64")]
+        const ROOT_MASK: u64 = 0x000f_ffff_ffff_f000;
+        #[cfg(target_arch = "aarch64")]
+        const ROOT_MASK: u64 = 0x0000_ffff_ffff_f000;
+
+        struct State {
+            target_waker: IrqSafeSpinLock<Option<Waker>>,
+            root_waker: IrqSafeSpinLock<Option<Waker>>,
+            target_runs: AtomicU32,
+            failure: AtomicU32,
+            finished: AtomicBool,
+        }
+        impl State {
+            fn fail(&self, code: u32) {
+                let _ = self
+                    .failure
+                    .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+        /// Whether `space` is this CPU's running address space, both as the
+        /// fault path reads it and as the hardware has it loaded.
+        fn runs_on(space: &Arc<AddressSpace>) -> bool {
+            // SAFETY: the kernel-test executor runs at CPL0/EL1.
+            let loaded = unsafe { crate::read_active_address_space_root() };
+            loaded & ROOT_MASK == space.root.as_u64() & ROOT_MASK
+                && crate::current_address_space().is_some_and(|active| Arc::ptr_eq(&active, space))
+        }
+
+        crate::__reset_queues_for_test();
+        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
+            return TestResult::Fail("install_scheduler(Class) failed");
+        }
+        // A reschedule request sends a block through the executor.
+        crate::__test_clear_need_resched(this_cpu());
+        // The displaced address space is torn down inline: its reclaimer
+        // work would queue a worker ahead of the target.
+        crate::__set_deferred_as_teardowns_for_test(crate::MAX_DEFERRED_AS_TEARDOWNS);
+
+        // SAFETY: paging is live in the kernel-test environment.
+        let alloc_as =
+            || Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc fixture AS"));
+        let (root_mm, old_mm, new_mm) = (alloc_as(), alloc_as(), alloc_as());
+        let old_weak = Arc::downgrade(&old_mm);
+        let new_weak = Arc::downgrade(&new_mm);
+        let spec = || crate::TaskSpec {
+            affinity: crate::affinity::Affinity::pinned(crate::affinity::CpuId(this_cpu() as u32)),
+            ..crate::TaskSpec::unthrottled()
+        };
+        let state = Arc::new(State {
+            target_waker: IrqSafeSpinLock::new(None),
+            root_waker: IrqSafeSpinLock::new(None),
+            target_runs: AtomicU32::new(0),
+            failure: AtomicU32::new(0),
+            finished: AtomicBool::new(false),
+        });
+
+        let target = crate::alloc_task_id();
+        let child = state.clone();
+        let (before_exec, after_exec) = (old_mm.clone(), new_mm.clone());
+        crate::spawn_user(
+            target,
+            core::future::poll_fn(move |cx| {
+                let run = child.target_runs.fetch_add(1, Ordering::AcqRel);
+                let direct = direct_handoff_active(this_cpu());
+                match run {
+                    0 => {
+                        *child.target_waker.lock() = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                    1 => {
+                        if !direct {
+                            child.fail(1);
+                        }
+                        if !runs_on(&before_exec) {
+                            child.fail(2);
+                        }
+                        // `exec_mmap`: the old address space stays referenced
+                        // until the new root is loaded.
+                        let previous = crate::replace_address_space(target, after_exec.clone());
+                        if after_exec.activate().is_err() || !runs_on(&after_exec) {
+                            child.fail(3);
+                        }
+                        drop(previous);
+                    }
+                    2 => {
+                        if !runs_on(&after_exec) {
+                            child.fail(4);
+                        }
+                        if !direct {
+                            child.fail(5);
+                        }
+                    }
+                    _ => {
+                        *child.target_waker.lock() = None;
+                        return Poll::Ready(());
+                    }
+                }
+                let wake = child.root_waker.lock().take();
+                match wake {
+                    Some(wake) => wake.wake(),
+                    None => child.fail(6),
+                }
+                Poll::Pending
+            }),
+            spec(),
+            old_mm.clone(),
+        );
+        let parent = state.clone();
+        let root_space = root_mm.clone();
+        crate::spawn_user(
+            crate::alloc_task_id(),
+            core::future::poll_fn(move |cx| {
+                let wake_target = || {
+                    let wake = parent.target_waker.lock().clone();
+                    match wake {
+                        Some(wake) => wake.wake(),
+                        None => parent.fail(7),
+                    }
+                };
+                for run in 1..=2 {
+                    if parent.target_runs.load(Ordering::Acquire) != run {
+                        parent.fail(8);
+                        return Poll::Ready(());
+                    }
+                    wake_target();
+                    *parent.root_waker.lock() = Some(cx.waker().clone());
+                    // SAFETY: this is the current task on its own stack, with
+                    // its executor continuation pinned across the switch. Its
+                    // runnable flag is clear, so this is a genuine block.
+                    unsafe { yield_current_stackful() };
+                    if !runs_on(&root_space) {
+                        parent.fail(9);
+                    }
+                }
+                wake_target();
+                parent.finished.store(true, Ordering::Release);
+                Poll::Ready(())
+            }),
+            spec(),
+            root_mm.clone(),
+        );
+
+        let saved = USE_OWN_STACK.swap(true, Ordering::AcqRel);
+        crate::run_until_empty();
+        USE_OWN_STACK.store(saved, Ordering::Release);
+        let failure = state.failure.load(Ordering::Acquire);
+        let finished = state.finished.load(Ordering::Acquire);
+        let runs = state.target_runs.load(Ordering::Acquire);
+        crate::__reset_queues_for_test();
+        crate::__set_deferred_as_teardowns_for_test(0);
+        drop((root_mm, old_mm, new_mm));
+        match failure {
+            0 => {}
+            1 => return TestResult::Fail("the block did not switch directly to the target"),
+            2 => return TestResult::Fail("the target did not start on its own address space"),
+            3 => return TestResult::Fail("the exec did not install the new address space"),
+            4 => {
+                return TestResult::Fail("a direct switch after exec entered the old address space")
+            }
+            5 => return TestResult::Fail("the target was not switched to directly after its exec"),
+            6 => return TestResult::Fail("the root did not publish its waker"),
+            7 => return TestResult::Fail("the target did not publish its waker"),
+            8 => return TestResult::Fail("the target did not run once per wake"),
+            9 => return TestResult::Fail("the root lost its address space across a direct switch"),
+            _ => return TestResult::Fail("unexpected direct exec failure"),
+        }
+        if !finished || runs != 4 {
+            return TestResult::Fail("direct exec fixture did not run to completion");
+        }
+        if old_weak.upgrade().is_some() {
+            return TestResult::Fail("the pre-exec address space outlived the task");
+        }
+        if new_weak.upgrade().is_some() {
+            return TestResult::Fail("the replacement address space outlived the task");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_exec_in_direct_target_keeps_new_address_space
     );
 
     /// A block switches straight to a queued task that carries a

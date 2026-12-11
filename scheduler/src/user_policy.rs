@@ -777,7 +777,6 @@ mod tests {
                 narf_lib::id::DomainId::FRAME,
             )),
             affinity_generation,
-            addr_space: None,
             account: crate::BudgetAccount::new(),
             donation: None,
             #[cfg(not(feature = "native-ring"))]

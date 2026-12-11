@@ -4213,9 +4213,9 @@ fn do_execve_resolved(
         // An ELF32 image enters in compatibility mode (`start_thread_ia32`).
         #[cfg(target_arch = "x86_64")]
         let ia32 = new_proc.ia32;
-        // The scheduler slot (PENDING_SLOT_AS entry from Step 5) holds the
-        // persistent reference that keeps the new AS alive while the task
-        // runs; this local clone only bridges the activate() below.
+        // The persistent reference is the CPU's active publication (Step 5)
+        // while the task runs and the task's own `TaskMm` while it does not;
+        // this local clone only bridges the activate() below.
         let new_as = new_proc.address_space.clone();
         // Borrow-holders first, then owners.
         drop(argv_refs);

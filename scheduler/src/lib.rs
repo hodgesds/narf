@@ -104,6 +104,7 @@ pub mod priority;
 pub mod schedstat;
 pub mod stackful;
 pub mod steal;
+mod task_mm;
 mod topology;
 pub mod tunables;
 mod user_policy;
@@ -960,6 +961,9 @@ impl Drop for TaskSlot {
             // (`exit_mm`); this covers every other end of a user slot.
             mmput(address_space);
         }
+        // A stored waker can keep the wake cell for longer than the task
+        // lives; it must not keep the address space.
+        drop(self.awake.mm.take());
         unregister_task_affinity(self.id);
         if self.user_scheduling.is_some() {
             user_policy::release_user_scheduling(self.id);
@@ -1620,6 +1624,10 @@ pub(crate) struct WakeCell {
     /// Runtime accumulated while this resident slot ran through a direct
     /// handoff. Queue projections include it until dispatch or migration folds it.
     direct_runtime_cycles: AtomicU64,
+    /// The address space the task runs on next (Linux `task_struct::mm`):
+    /// the only record of it, whichever path switches to the task. Empty
+    /// while the task runs and for a kernel task.
+    mm: task_mm::TaskMm,
     /// Most recent cycle at which this task returned from execution. Idle
     /// balancing uses it as Linux's `se.exec_start`-shaped cache-hot signal;
     /// zero means the task has never run and remains freely placeable.
@@ -1669,7 +1677,6 @@ pub(crate) struct DirectHandoffTarget {
     pub task: *mut stackful::KernelTask,
     pub id: u64,
     pub cell: Arc<WakeCell>,
-    pub addr_space: Option<Arc<AddressSpace>>,
     pub sched: policy::CurrentTask,
     /// Why the pick chose this slot. A wake dispatch is charged to the policy
     /// when the run ends, as the executor charges the one it grants.
@@ -1801,7 +1808,6 @@ fn claim_direct_handoff_slot(cpu: usize, slot: &TaskSlot) -> Option<DirectHandof
         task,
         id: slot.awake.task,
         cell: slot.awake.clone(),
-        addr_space: slot.addr_space.clone(),
         sched: policy::CurrentTask {
             id: slot.id,
             class: slot.spec.class,
@@ -2030,12 +2036,13 @@ pub(crate) fn fallback_urgent_wake(cell: &Arc<WakeCell>) {
 /// entered, returning ownership of the displaced active address space. The
 /// active slot stays locked and the old Arc stays locally owned across the
 /// hardware transition, so no live page-table root can be freed or observed
-/// half-published.
+/// half-published. On failure nothing changed and `next` comes back to the
+/// caller, which still owns it for the task.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn activate_direct_task(
     id: u64,
     next: Option<Arc<AddressSpace>>,
-) -> Result<Option<Arc<AddressSpace>>, ()> {
+) -> Result<Option<Arc<AddressSpace>>, Option<Arc<AddressSpace>>> {
     let mut active = active_user_as_slot().lock();
     let same = match (active.as_ref(), next.as_ref()) {
         (Some(active), Some(next)) => Arc::ptr_eq(active, next),
@@ -2043,10 +2050,10 @@ pub(crate) fn activate_direct_task(
         _ => false,
     };
     if !same {
-        let Some(ref next_as) = next else {
-            return Err(());
-        };
-        next_as.activate().map_err(|_| ())?;
+        let activated = next.as_ref().is_some_and(|next| next.activate().is_ok());
+        if !activated {
+            return Err(next);
+        }
         note_root_load();
     }
     let previous = core::mem::replace(&mut *active, next);
@@ -2095,6 +2102,7 @@ fn new_wake_cell_with_cputime(
         direct_eligible: AtomicBool::new(direct_eligible),
         direct_claimed: AtomicBool::new(false),
         direct_runtime_cycles: AtomicU64::new(0),
+        mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
         sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
         wake_cpu: AtomicU32::new(NO_WAKE_CPU),
@@ -2971,7 +2979,7 @@ pub fn migrate_task(handle: policy::TaskHandle, to: CpuId) {
 /// (mirroring the steal floor), and — like the pull side (`try_steal_from`) — a
 /// just-run, cache-hot task is left in place rather than bounced.
 fn push_migratable(slot: &TaskSlot, to: CpuId, now: u64) -> bool {
-    if slot.addr_space.is_some() && !user_task_smp_enabled() {
+    if slot.awake.mm.is_user() && !user_task_smp_enabled() {
         return false;
     }
     if !slot.spec.affinity.allowed.contains(to) {
@@ -3696,19 +3704,21 @@ pub fn dbg_resched_counts() -> (u64, u64) {
 
 /// Test-only: undo the scheduler-side publication that
 /// [`replace_address_space`] performs when it targets the *current* task — the
-/// per-CPU `ACTIVE_USER_AS` cell and this task's `PENDING_SLOT_AS` entry.
+/// per-CPU `ACTIVE_USER_AS` cell.
 ///
-/// In production both are correct and load-bearing: after an `execve` the task
-/// really does run on the new address space, and the polling routine that
-/// applies the staged `ExecRequest` owns them until the task retires. A test
-/// that longjmps past that poll has no such owner, so the two clones keep the
-/// new address space alive — and any "did this exec leak?" assertion then
-/// measures the fixture rather than the code under test. Worse, whether they
-/// exist at all depends on whether `CURRENT_TASK` for this CPU happened to hold
+/// In production it is correct and load-bearing: after an `execve` the task
+/// really does run on the new address space, and the reference returns to the
+/// task's `TaskMm` when it stops. A test that longjmps past that poll never
+/// stops, so the publication keeps the new address space alive — and any "did
+/// this exec leak?" assertion then measures the fixture rather than the code
+/// under test. Worse, whether it exists at all depends on whether `CURRENT_TASK` for this CPU happened to hold
 /// the test's task id, which makes such an assertion silently nondeterministic:
 /// it passed or failed with unrelated changes to the crate.
 #[doc(hidden)]
 pub fn __test_clear_published_address_space(id: TaskId) {
+    if current_task_id() != id {
+        return;
+    }
     let active = active_user_as_slot().lock().take();
     if let Some(address_space) = active.as_ref() {
         // `replace_address_space` transferred the synthetic current task's
@@ -3716,10 +3726,6 @@ pub fn __test_clear_published_address_space(id: TaskId) {
         // poll reconciliation must retire that count as well as the Arc.
         address_space.scheduler_detach_user_task();
     }
-    let shard = task_affinity_shard(id);
-    let mut pending = PENDING_SLOT_AS[shard].lock();
-    pending.retain(|(k, _)| *k != id.raw());
-    PENDING_SLOT_AS_LEN[shard].store(pending.len(), Ordering::Release);
 }
 
 /// Test-only: force a CPU's published halted flag, so the kernel-test
@@ -4011,7 +4017,7 @@ fn ready_pull_mask(cpu: usize) -> CpuMask {
     if let Some(ready) = READY.get(cpu).and_then(|ready| ready.try_lock()) {
         if let Some(queue) = ready.as_ref() {
             for slot in queue.iter().take(STAGED_STEAL_SCAN) {
-                if slot.awake.executor_runnable() && (user_smp || slot.addr_space.is_none()) {
+                if slot.awake.executor_runnable() && (user_smp || !slot.awake.mm.is_user()) {
                     mask |= slot.spec.affinity.allowed.mask();
                 }
             }
@@ -4059,7 +4065,7 @@ fn staged_pull_mask(cpu: usize) -> CpuMask {
     let user_smp = user_task_smp_enabled();
     let mut mask = CpuMask::EMPTY;
     let mut consider = |slot: &TaskSlot| {
-        if slot.awake.executor_runnable() && (user_smp || slot.addr_space.is_none()) {
+        if slot.awake.executor_runnable() && (user_smp || !slot.awake.mm.is_user()) {
             mask |= slot.spec.affinity.allowed.mask();
         }
     };
@@ -4193,11 +4199,6 @@ pub(crate) struct TaskSlot {
     /// registry lock is taken only after an actual affinity update.
     affinity_generation: u64,
     account: BudgetAccount,
-    /// Optional per-process address space (Stage 4). `None` for
-    /// kernel-only tasks; `Some` for a user-mode task that shares
-    /// the AS with its process peers. Held as `Arc` so tasks within
-    /// one process share one AS without copying.
-    addr_space: Option<Arc<AddressSpace>>,
     /// Pending time-slice donation (§3.3). Set by `donate_to` so the
     /// next pop either consumes the credit (cap live) or refunds
     /// the donor (cap revoked). `None` outside an active donation.
@@ -4631,13 +4632,6 @@ pub fn __reset_queues_for_test() {
     // replacement) must not leak its table into the next test.
     #[cfg(feature = "native-ring")]
     authority::reset();
-    // A task can queue an in-poll exec replacement and then remain pending.
-    // Tests that discard its slot must also discard that deferred owner or the
-    // replacement address space leaks into the next test.
-    for (shard, pending) in PENDING_SLOT_AS.iter().enumerate() {
-        pending.lock().clear();
-        PENDING_SLOT_AS_LEN[shard].store(0, Ordering::Release);
-    }
     // Reset the per-CPU virtual-time floors too. `bump_vfloor` advances them
     // monotonically at every dispatch, so without this they accumulate across
     // the whole suite — and since a newly admitted task is initialised to the
@@ -5998,7 +5992,7 @@ fn take_wake_cpu(slot: &TaskSlot, cpu: usize, reason: &mut policy::TaskEnqueueRe
             policy::CpuState::Active | policy::CpuState::Idle
         )
         && slot.spec.affinity.allowed.contains(to)
-        && (slot.addr_space.is_none() || user_task_smp_enabled());
+        && (!slot.awake.mm.is_user() || user_task_smp_enabled());
     if !movable {
         return cpu;
     }
@@ -6143,7 +6137,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         policy::CpuState::Active | policy::CpuState::Idle
     );
     let allowed = slot.spec.affinity.allowed.mask();
-    let pullable = user_task_smp_enabled() || slot.addr_space.is_none();
+    let pullable = user_task_smp_enabled() || !slot.awake.mm.is_user();
     if cpu != me && cpu < narf_lib::percpu::MAX_CPUS && target_drains {
         // A target that is awake but not rescheduling drains its inbox only
         // when it gets back to its executor, and an IPI does not bring that
@@ -6338,7 +6332,6 @@ where
         #[cfg(not(feature = "native-ring"))]
         domain,
         affinity_generation,
-        addr_space: None,
         account: BudgetAccount::new(),
         donation: None,
         domain_saved: None,
@@ -6411,7 +6404,6 @@ where
         #[cfg(not(feature = "native-ring"))]
         domain: opts.domain,
         affinity_generation,
-        addr_space: None,
         account: BudgetAccount::new(),
         donation: None,
         domain_saved: None,
@@ -6584,10 +6576,6 @@ pub fn set_slot_reap_hook(f: fn(TaskId)) {
 }
 
 fn notify_slot_reaped(id: TaskId) {
-    // An exec replacement queued during the task's final poll is normally
-    // consumed on the next dispatch. An abnormal reap has no next dispatch,
-    // so release that duplicate address-space owner before userspace teardown.
-    let _ = take_pending_slot_as(id);
     let p = SLOT_REAP_HOOK.load(Ordering::Acquire);
     if p != 0 {
         // SAFETY: `p` was stored by `set_slot_reap_hook` from a real
@@ -6691,6 +6679,7 @@ where
     // expose the task to the OOM selector/reaper.
     addr_space.scheduler_attach_user_task();
     register_live_user_address_space(id, &addr_space);
+    awake.mm.put(Some(addr_space));
     #[cfg(feature = "native-ring")]
     let authority = prepare_user_authority(id);
     #[cfg(feature = "native-ring")]
@@ -6709,7 +6698,6 @@ where
         #[cfg(not(feature = "native-ring"))]
         domain: DomainId::USERSPACE_K,
         affinity_generation,
-        addr_space: Some(addr_space),
         account: BudgetAccount::new(),
         donation: None,
         domain_saved: None,
@@ -6725,18 +6713,31 @@ where
     id
 }
 
+/// The address space of a slot found in a run queue or parked map. The
+/// caller holds that collection's lock, which keeps the executor and a new
+/// direct claim away from the slot. A slot already claimed is running on some
+/// CPU: its address space is in that CPU's active publication, not here.
+fn queued_address_space(slot: &TaskSlot) -> Option<Arc<AddressSpace>> {
+    if slot.awake.direct_claimed.load(Ordering::Acquire) {
+        return None;
+    }
+    slot.awake.mm.snapshot()
+}
+
 /// Look up the address space attached to `id`, if any. The returned
 /// `Arc` keeps the AS alive even if the task drops immediately —
 /// callers holding it observe a consistent snapshot.
 ///
 /// Searches every per-CPU runnable queue and parked map. Each lock is held only
-/// for its own scan; no two CPUs' ownership collections are held at once.
+/// for its own scan; no two CPUs' ownership collections are held at once. A
+/// task that is running, polled by the executor or switched to directly, is
+/// not found here: see [`address_space_of_live`].
 pub fn address_space_of(id: TaskId) -> Option<Arc<AddressSpace>> {
     for q in READY.iter() {
         let g = q.lock();
         if let Some(ref dq) = *g {
             if let Some(slot) = dq.iter().find(|s| s.id == id) {
-                return slot.addr_space.clone();
+                return queued_address_space(slot);
             }
         }
     }
@@ -6744,7 +6745,7 @@ pub fn address_space_of(id: TaskId) -> Option<Arc<AddressSpace>> {
         let g = q.lock();
         if let Some(ref parked) = *g {
             if let Some(entry) = parked.get(&id) {
-                return entry.slot.addr_space.clone();
+                return queued_address_space(&entry.slot);
             }
         }
     }
@@ -6940,8 +6941,8 @@ pub fn all_address_spaces() -> alloc::vec::Vec<Arc<AddressSpace>> {
         let g = q.lock();
         if let Some(ref dq) = *g {
             for slot in dq.iter() {
-                if let Some(ref addr_space) = slot.addr_space {
-                    push_unique(addr_space.clone());
+                if let Some(addr_space) = queued_address_space(slot) {
+                    push_unique(addr_space);
                 }
             }
         }
@@ -6950,8 +6951,8 @@ pub fn all_address_spaces() -> alloc::vec::Vec<Arc<AddressSpace>> {
         let g = q.lock();
         if let Some(ref parked) = *g {
             for entry in parked.values() {
-                if let Some(ref addr_space) = entry.slot.addr_space {
-                    push_unique(addr_space.clone());
+                if let Some(addr_space) = queued_address_space(&entry.slot) {
+                    push_unique(addr_space);
                 }
             }
         }
@@ -6976,24 +6977,20 @@ pub fn all_address_spaces() -> alloc::vec::Vec<Arc<AddressSpace>> {
 /// bookkeeping (fd table, brk, sigaction handlers) all stay
 /// keyed to the same id.
 ///
-/// Returns None if no queued or parked slot has that id.
+/// When the caller replaces its own address space, its CPU still runs on the
+/// old root until the new one is activated. The caller must keep the returned
+/// reference until then: it may be the last one (Linux `exec_mmap` switches
+/// with `activate_mm` before it drops `old_mm`).
+///
+/// Returns None if the task had no address space, or if `id` is neither the
+/// running task nor in a queue or parked map.
 pub fn replace_address_space(id: TaskId, new_arc: Arc<AddressSpace>) -> Option<Arc<AddressSpace>> {
-    // Wave-49fu: when execve fires from inside a user task's poll
-    // body (the normal case), the slot has been popped from the
-    // ready queue and lives on the executor's stack — the queue
-    // scan below won't find it. Two updates are needed for the
-    // mismatch-free outcome:
-    //
-    //   1. ACTIVE_USER_AS — the trap path / sys_* handlers read
-    //      this immediately for any further #PF / mmap / brk in the
-    //      same poll round (e.g. demand-paging the new image's
-    //      stack writes during the bytes-walk of init_sysv_stack).
-    //   2. PENDING_SLOT_AS map — the slot will be pushed back to
-    //      the queue on Poll::Pending; on the NEXT round the
-    //      scheduler must publish the NEW AS, not the slot's stale
-    //      addr_space field. The map is checked after the slot is
-    //      popped; the override takes precedence over the slot's
-    //      own field.
+    // The normal case: execve in the running task. The task's wake cell is
+    // empty while it runs; its address space is the CPU's active publication,
+    // which the trap path and the syscall handlers read. Replacing that is
+    // the whole exchange (Linux `exec_mmap`): when the task stops, the
+    // executor or the direct-transfer return moves what the publication
+    // holds back into the cell, and the next switch takes it from there.
     let id_now = current_task_slot().load(Ordering::Acquire);
     if id_now == id.raw() {
         // Transfer execution liveness before publishing the replacement in
@@ -7004,12 +7001,12 @@ pub fn replace_address_space(id: TaskId, new_arc: Arc<AddressSpace>) -> Option<A
         let previous_active = {
             let mut g = active_user_as_slot().lock();
             let previous = g.take();
-            *g = Some(new_arc.clone());
+            *g = Some(new_arc);
             previous
         };
         // Detach the displaced publication's liveness reference — but
         // only when one was actually published. The poll prelude moves
-        // `slot.addr_space` into the cell verbatim, so a slot with no
+        // the task's `TaskMm` into the cell verbatim, so a slot with no
         // address space (kernel tasks; synthetic test tasks) polls with
         // the cell empty while `current_task_slot()` names it, and a
         // task contributes a live-task count only through a user slot's
@@ -7033,26 +7030,14 @@ pub fn replace_address_space(id: TaskId, new_arc: Arc<AddressSpace>) -> Option<A
         if let Some(previous) = previous_active.as_ref() {
             mmput_deferred(previous);
         }
-        let mut p = PENDING_SLOT_AS[task_affinity_shard(id)].lock();
-        let prev = p
-            .iter()
-            .find(|(k, _)| *k == id.raw())
-            .map(|(_, v)| v.clone());
-        p.retain(|(k, _)| *k != id.raw());
-        p.push((id.raw(), new_arc));
-        PENDING_SLOT_AS_LEN[task_affinity_shard(id)].store(p.len(), Ordering::Release);
-        return prev;
+        return previous_active;
     }
     for q in READY.iter() {
         let replaced = {
-            let mut g = q.lock();
-            g.as_mut().and_then(|dq| {
-                let slot = dq.iter_mut().find(|s| s.id == id)?;
-                new_arc.scheduler_attach_user_task();
-                replace_live_user_address_space(id, &new_arc);
-                let prev = slot.addr_space.take();
-                slot.addr_space = Some(new_arc.clone());
-                Some(prev)
+            let g = q.lock();
+            g.as_ref().and_then(|dq| {
+                let slot = dq.iter().find(|s| s.id == id)?;
+                replace_queued_address_space(slot, &new_arc)
             })
         };
         if let Some(prev) = replaced {
@@ -7067,15 +7052,9 @@ pub fn replace_address_space(id: TaskId, new_arc: Arc<AddressSpace>) -> Option<A
     }
     for q in PARKED.iter() {
         let replaced = {
-            let mut g = q.lock();
-            g.as_mut().and_then(|parked| {
-                let slot = &mut parked.get_mut(&id)?.slot;
-                new_arc.scheduler_attach_user_task();
-                replace_live_user_address_space(id, &new_arc);
-                let prev = slot.addr_space.take();
-                slot.addr_space = Some(new_arc.clone());
-                Some(prev)
-            })
+            let g = q.lock();
+            g.as_ref()
+                .and_then(|parked| replace_queued_address_space(&parked.get(&id)?.slot, &new_arc))
         };
         if let Some(prev) = replaced {
             if let Some(previous) = prev.as_ref() {
@@ -7087,36 +7066,20 @@ pub fn replace_address_space(id: TaskId, new_arc: Arc<AddressSpace>) -> Option<A
     None
 }
 
-/// Wave-49fu: pending slot AS updates queued by `replace_address_
-/// space` when the target slot is the currently-polling task. The
-/// scheduler's per-poll prelude drains this on pop and applies the
-/// override to the slot's `addr_space` before activate. Vec instead
-/// of BTreeMap to avoid an alloc-only dependency on `alloc::collections`
-/// for one-or-two-entry workloads. Wave-49+ may swap this to a
-/// `BTreeMap` if the post-fork burst pattern needs it.
-type PendingAddressSpaces = alloc::vec::Vec<(u64, Arc<AddressSpace>)>;
-type PendingAddressSpaceShard = IrqSafeSpinLock<PendingAddressSpaces>;
-const NEW_PENDING_SLOT_AS_SHARD: PendingAddressSpaceShard =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
-static PENDING_SLOT_AS: [PendingAddressSpaceShard; narf_lib::percpu::MAX_CPUS] =
-    [NEW_PENDING_SLOT_AS_SHARD; narf_lib::percpu::MAX_CPUS];
-static PENDING_SLOT_AS_LEN: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
-    [const { AtomicUsize::new(0) }; narf_lib::percpu::MAX_CPUS];
-
-/// Drain `PENDING_SLOT_AS` for the given task id, returning the
-/// pending AS if any. Called by `poll_one_round` after popping a
-/// slot — the caller assigns the override into `slot.addr_space`
-/// so the activate + ACTIVE_USER_AS publication see the new AS.
-fn take_pending_slot_as(id: TaskId) -> Option<Arc<AddressSpace>> {
-    let shard = task_affinity_shard(id);
-    if PENDING_SLOT_AS_LEN[shard].load(Ordering::Acquire) == 0 {
+/// [`replace_address_space`] for a task found off-CPU, under the lock of the
+/// collection that holds its slot. `None` when the task is running through a
+/// direct transfer: like one the executor is polling, only it can replace
+/// the address space it runs on.
+fn replace_queued_address_space(
+    slot: &TaskSlot,
+    new_arc: &Arc<AddressSpace>,
+) -> Option<Option<Arc<AddressSpace>>> {
+    if slot.awake.direct_claimed.load(Ordering::Acquire) {
         return None;
     }
-    let mut p = PENDING_SLOT_AS[shard].lock();
-    let pos = p.iter().position(|(k, _)| *k == id.raw())?;
-    let (_, v) = p.swap_remove(pos);
-    PENDING_SLOT_AS_LEN[shard].store(p.len(), Ordering::Release);
-    Some(v)
+    new_arc.scheduler_attach_user_task();
+    replace_live_user_address_space(slot.id, new_arc);
+    Some(slot.awake.mm.replace(new_arc.clone()))
 }
 
 /// Errors `donate_to` can return.
@@ -7326,7 +7289,7 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                             budget_state: user_policy::budget_view(d, narf_time::now_cycles()),
                             runnable: d.awake.executor_runnable(),
                             affinity: d.spec.affinity,
-                            addr_space: d.addr_space.is_some(),
+                            addr_space: d.awake.mm.is_user(),
                             vruntime: d.sched_vruntime(),
                         },
                         true,
@@ -8338,7 +8301,7 @@ pub fn poll_one_round() -> usize {
         }
         // Skip user-mode tasks — see fn-level comment. Re-push so
         // the outer run loop still sees them when this returns.
-        if slot.addr_space.is_some() {
+        if slot.awake.mm.is_user() {
             enqueue_after_poll(cpu, slot);
             continue;
         }
@@ -8990,20 +8953,6 @@ pub fn run_until_empty() {
                 break;
             };
 
-            // Wave-49fu: apply any deferred AS update that
-            // `replace_address_space` queued while this slot was
-            // off-queue (currently polling). Without this, an
-            // execve-driven AS swap that fired during the prior
-            // poll body only updated ACTIVE_USER_AS for the rest of
-            // that round — the slot's own `addr_space` stayed at the
-            // pre-execve value, and the next round's activate() +
-            // ACTIVE_USER_AS publication would resurrect the stale
-            // AS, mis-routing demand-paging into the wrong PML4 and
-            // looping the user task on its first write to any
-            // post-execve heap page.
-            if let Some(new_as) = take_pending_slot_as(slot.id) {
-                slot.addr_space = Some(new_as);
-            }
             refresh_slot_affinity(&mut slot);
             if !slot.spec.affinity.allowed.contains(CpuId(cpu as u32)) {
                 enqueue_after_poll(cpu, slot);
@@ -9061,8 +9010,12 @@ pub fn run_until_empty() {
             // different user MM switches directly; and a kernel task restores
             // the executor root before its poll. The guard retains every
             // installed root through the hardware transition.
+            //
+            // The task's reference leaves its wake cell here for the whole
+            // run; what the run ends on goes back below.
+            let mm = slot.awake.mm.take();
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            address_space_handoff.prepare(slot.addr_space.as_ref(), cpu);
+            address_space_handoff.prepare(mm.as_ref(), cpu);
 
             let waker = make_waker(slot.awake.clone());
             let mut ctx = Context::from_waker(&waker);
@@ -9094,12 +9047,12 @@ pub fn run_until_empty() {
                     active.is_none(),
                     "top-level executor entered a poll with an active AS publication"
                 );
-                // Move, rather than clone, the slot's Arc into the active
+                // Move, rather than clone, the task's Arc into the active
                 // publication. The slot is exclusively owned by this executor
                 // frame until poll returns, and the Arc is moved back below.
                 // This retains the page tables for concurrent introspection
                 // without two refcount operations per dispatch.
-                *active = slot.addr_space.take();
+                *active = mm;
             }
             let poll_result = poll_with_domain(&mut slot, &mut ctx);
             // The polled task returned to the executor: a scheduling point.
@@ -9120,11 +9073,13 @@ pub fn run_until_empty() {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 let observed = active_user_as_slot().lock().take();
-                slot.addr_space = address_space_handoff.finish_poll(observed, cpu);
+                slot.awake
+                    .mm
+                    .put(address_space_handoff.finish_poll(observed, cpu));
             }
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
-                slot.addr_space = active_user_as_slot().lock().take();
+                slot.awake.mm.put(active_user_as_slot().lock().take());
             }
             let interrupt_elapsed =
                 accounting::interrupt_cycles(cpu).saturating_sub(interrupt_start);
@@ -9176,13 +9131,7 @@ pub fn run_until_empty() {
             }
 
             match poll_result {
-                Poll::Ready(()) => {
-                    // `replace_address_space` records a duplicate owner so a
-                    // pending task can update its slot on the next dispatch.
-                    // A task that exits from the same poll has no next
-                    // dispatch; retire the deferred owner with the slot.
-                    let _ = take_pending_slot_as(slot.id);
-                }
+                Poll::Ready(()) => {}
                 Poll::Pending => {
                     // Stage-5 fair-share enforcement (§3.4): act on
                     // the `BudgetAccount::charge` outcome before
@@ -11576,6 +11525,7 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         direct_eligible: AtomicBool::new(false),
         direct_claimed: AtomicBool::new(false),
         direct_runtime_cycles: AtomicU64::new(0),
+        mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
         sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
         wake_cpu: AtomicU32::new(NO_WAKE_CPU),
