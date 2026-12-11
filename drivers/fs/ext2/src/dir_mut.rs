@@ -162,6 +162,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// file_type)`. Returns `NotFound` if the name is absent.
     pub(crate) async fn dir_lookup(
         &self,
+        dir_no: u32,
         parent_inode: &Inode,
         name: &[u8],
     ) -> Result<(u32, u8), FsError> {
@@ -177,6 +178,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 continue;
             }
             let block = self.read_block_view(physical).await?;
+            // `__ext4_find_entry`: a leaf that fails its checksum fails the
+            // lookup (EFSBADCRC).
+            if !self.dir_block_csum_ok(dir_no, parent_inode, logical, &block) {
+                self.fs_error(super::volume::sb_state::ErrorSite {
+                    func: "dir_lookup",
+                    ino: dir_no,
+                    block: physical,
+                    errno: narf_lib::errno::EFSBADCRC,
+                })
+                .await;
+                return Err(FsError::BadChecksum);
+            }
             let buf = &block[..valid];
 
             let mut off = 0usize;
@@ -188,6 +201,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     return Err(FsError::Io(narf_block::BlockError::IOError));
                 };
                 if entry.inode != 0 && entry.name == name {
+                    // `ext4_search_dir` runs the full `ext4_check_dir_entry`
+                    // on a match, whose last check is the inode number.
+                    if !self.dirent_inode_ok(entry.inode) {
+                        return Err(FsError::Corrupted);
+                    }
                     return Ok((entry.inode, entry.file_type));
                 }
                 off += entry.rec_len as usize;
@@ -195,6 +213,49 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             base += valid;
         }
         Err(FsError::NotFound)
+    }
+
+    /// `__ext4_check_dir_entry`'s "inode out of bounds": a record naming
+    /// an inode past `s_inodes_count` is a bad record.
+    pub(crate) fn dirent_inode_ok(&self, ino: u32) -> bool {
+        ino <= self.superblock.inodes_count
+    }
+
+    /// The check `ext4_readdir` and `__ext4_find_entry` make before
+    /// trusting a directory block read from disk:
+    /// `ext4_dirblock_csum_verify`, true without metadata_csum. Blocks
+    /// `is_dx_internal_node` names are passed over: the index root and
+    /// nodes carry a `dx_tail`, which `dx_probe` checks, not a dirent tail.
+    pub(crate) fn dir_block_csum_ok(
+        &self,
+        dir_no: u32,
+        dir: &Inode,
+        logical: u64,
+        block: &[u8],
+    ) -> bool {
+        if !self.superblock.has_metadata_csum() {
+            return true;
+        }
+        let bs = block.len();
+        let indexed = self.superblock.feature_compat & compat::DIR_INDEX != 0 && dir.is_htree();
+        if indexed && bs >= 8 {
+            let rec_len = usize::from(u16::from_le_bytes([block[4], block[5]]));
+            // `ext4_rec_len_from_disk`: 0 and 65535 both mean 65536.
+            let rec_len = if bs == 65536 && (rec_len == 0 || rec_len == 65535) {
+                65536
+            } else {
+                rec_len
+            };
+            if logical == 0 || (block[0..4] == [0; 4] && rec_len == bs) {
+                return true;
+            }
+        }
+        metadata_csum::verify_directory_block_checksum(
+            &self.superblock,
+            dir_no,
+            dir.generation,
+            block,
+        )
     }
 
     /// `dx_root_limit`: index entries that fit in the root block after
@@ -850,7 +911,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         // Check the whole directory under the mutation lock. A block with
         // space for this entry may precede the one already holding its name.
-        match self.dir_lookup(&parent_inode, name).await {
+        match self.dir_lookup(parent_inode_no, &parent_inode, name).await {
             Ok(_) => return Err(FsError::Busy),
             Err(FsError::NotFound) => {}
             Err(error) => return Err(error),
@@ -1033,7 +1094,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return Err(FsError::InvalidPath);
         }
         // Look up the target without deleting yet.
-        let (target_ino, _ft) = self.dir_lookup(&parent_inode, name).await?;
+        let (target_ino, _ft) = self
+            .dir_lookup(parent_inode_no, &parent_inode, name)
+            .await?;
         if target_ino == 0 || name == b"." || name == b".." {
             return Err(FsError::InvalidPath);
         }
@@ -1085,7 +1148,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         // `link(2)` onto an existing name is EEXIST (`filename_create`);
         // `dir_insert` itself would add a duplicate dirent.
-        match self.dir_lookup(&parent_inode, name).await {
+        match self.dir_lookup(parent_inode_no, &parent_inode, name).await {
             Ok(_) => return Err(FsError::Busy),
             Err(FsError::NotFound) => {}
             Err(error) => return Err(error),
@@ -1144,7 +1207,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !old_parent.is_dir() {
             return Err(FsError::InvalidPath);
         }
-        let (target_ino, _ft) = self.dir_lookup(&old_parent, old_name).await?;
+        let (target_ino, _ft) = self
+            .dir_lookup(old_parent_inode_no, &old_parent, old_name)
+            .await?;
         let mut target = self.read_inode(target_ino).await?;
         let is_dir = target.is_dir();
 
@@ -1165,7 +1230,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // This is Qt QSaveFile's every-write path: write a temp beside the
         // target, then rename it ONTO the existing target. Refusing broke
         // every KConfig/KSycoca write on the ext2 rootfs.
-        let victim = match self.dir_lookup(&new_parent_probe, new_name).await {
+        let victim = match self
+            .dir_lookup(new_parent_inode_no, &new_parent_probe, new_name)
+            .await
+        {
             Ok((victim_ino, _)) => {
                 // Renaming a name onto ITSELF is a documented no-op that
                 // must leave the file intact.

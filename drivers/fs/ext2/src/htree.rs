@@ -833,6 +833,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// falls back.
     pub(crate) async fn dx_readdir(
         &self,
+        dir_no: u32,
         dir: &Inode,
         pos: u64,
         max: usize,
@@ -895,6 +896,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 return Err(FsError::Corrupted);
             }
             let block = self.read_block_view(phys).await?;
+            // `htree_dirblock_to_tree` reads each leaf with
+            // `ext4_read_dirblock(DIRENT_HTREE)`, which fails the listing
+            // on a bad leaf checksum (EFSBADCRC).
+            if !self.dir_block_csum_ok(dir_no, dir, leaf, &block) {
+                self.fs_error(super::volume::sb_state::ErrorSite {
+                    func: "htree_dirblock_to_tree",
+                    ino: dir_no,
+                    block: phys,
+                    errno: narf_lib::errno::EFSBADCRC,
+                })
+                .await;
+                return Err(FsError::BadChecksum);
+            }
             dx_block_names(&block, start, version, &seed, &mut names);
             match self.dx_next_leaf(dir, &mut levels, dir_blocks).await? {
                 None => break,

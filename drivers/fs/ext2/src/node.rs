@@ -226,7 +226,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let parent_inode = self.volume.read_inode(old_parent).await?;
         let (target, _) = self
             .volume
-            .dir_lookup(&parent_inode, old_name.as_bytes())
+            .dir_lookup(old_parent, &parent_inode, old_name.as_bytes())
             .await?;
         if target == 0 {
             return Err(FsError::NotFound);
@@ -926,6 +926,31 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         result
     }
 
+    /// `ext4_readdir`'s checksum check: a directory block that fails it
+    /// is reported (`EXT4_ERROR_FILE`, "directory fails checksum") and
+    /// skipped, and the walk goes on with the next block.
+    async fn dir_block_readable(
+        &self,
+        dir_no: u32,
+        inode: &Inode,
+        logical: u64,
+        physical: u64,
+        block: &[u8],
+    ) -> bool {
+        if self.volume.dir_block_csum_ok(dir_no, inode, logical, block) {
+            return true;
+        }
+        self.volume
+            .fs_error(super::volume::sb_state::ErrorSite {
+                func: "ext4_readdir",
+                ino: dir_no,
+                block: physical,
+                errno: narf_lib::errno::EFSBADCRC,
+            })
+            .await;
+        false
+    }
+
     /// Walk `inode`'s directory records from byte offset `from`, calling
     /// `f(name, ino, file_type, next)` for each live entry, `next` being the
     /// byte offset of the record after it. Stops when `f` returns `false`.
@@ -943,6 +968,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     ) -> Result<(), FsError> {
         let size = inode.size;
         let block_size = self.volume.block_size() as u64;
+        let dir_no = self.state.lock().inode_no;
         let mut block_start = from - from % block_size;
         while block_start < size {
             let logical = block_start / block_size;
@@ -950,9 +976,19 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             let physical = self.volume.map_block(inode, logical).await?;
             if physical != 0 {
                 let block = self.volume.read_block_view(physical).await?;
+                if !self
+                    .dir_block_readable(dir_no, inode, logical, physical, &block)
+                    .await
+                {
+                    block_start += block_size;
+                    continue;
+                }
                 let buf = &block[..valid];
                 let mut off = 0usize;
                 while let Some(entry) = parse_entry(buf, off) {
+                    if !self.volume.dirent_inode_ok(entry.inode) {
+                        break;
+                    }
                     let here = block_start + off as u64;
                     let next = here + entry.rec_len as u64;
                     if here >= from && entry.inode != 0 && entry.name_len > 0 {
@@ -982,16 +1018,27 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             return Ok(());
         }
         let block_size = self.volume.block_size();
+        let dir_no = self.state.lock().inode_no;
         let mut continue_walk = true;
         let mut offset = 0usize;
         while offset < size && continue_walk {
             let logical = (offset / block_size) as u64;
             let valid = core::cmp::min(block_size, size - offset);
             let physical = self.volume.map_block(inode, logical).await?;
-            if physical != 0 {
+            let block = if physical != 0 {
                 let block = self.volume.read_block_view(physical).await?;
+                self.dir_block_readable(dir_no, inode, logical, physical, &block)
+                    .await
+                    .then_some(block)
+            } else {
+                None
+            };
+            if let Some(block) = block {
                 for_each_entry(&block[..valid], |entry| {
                     if !continue_walk {
+                        return false;
+                    }
+                    if !self.volume.dirent_inode_ok(entry.inode) {
                         return false;
                     }
                     let name = match core::str::from_utf8(entry.name) {
@@ -1613,7 +1660,11 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let inode = self.load_inode().await?;
-            let (found_ino, _) = self.volume.dir_lookup(&inode, name.as_bytes()).await?;
+            let dir_no = self.state.lock().inode_no;
+            let (found_ino, _) = self
+                .volume
+                .dir_lookup(dir_no, &inode, name.as_bytes())
+                .await?;
             Ok(self.volume.iget(found_ino).await? as Arc<dyn FileOps>)
         })
     }
@@ -1627,7 +1678,11 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
             let inode = self.load_inode().await?;
-            let (found_ino, found_type) = self.volume.dir_lookup(&inode, name.as_bytes()).await?;
+            let dir_no = self.state.lock().inode_no;
+            let (found_ino, found_type) = self
+                .volume
+                .dir_lookup(dir_no, &inode, name.as_bytes())
+                .await?;
             let node = self.volume.iget(found_ino).await?;
             // Honour the on-disk inode mode rather than the rev-0
             // dirent type byte, which is unreliable on rev-0 volumes
@@ -1736,8 +1791,9 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             };
             let indexed =
                 self.volume.superblock.feature_compat & compat::DIR_INDEX != 0 && inode.is_htree();
+            let dir_no = self.state.lock().inode_no;
             let hashed = if indexed {
-                self.volume.dx_readdir(&inode, pos, max).await?
+                self.volume.dx_readdir(dir_no, &inode, pos, max).await?
             } else {
                 None
             };
@@ -1923,7 +1979,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 let new_parent_inode = self.volume.read_inode(new_parent).await?;
                 if self
                     .volume
-                    .dir_lookup(&new_parent_inode, new_name.as_bytes())
+                    .dir_lookup(new_parent, &new_parent_inode, new_name.as_bytes())
                     .await
                     .is_ok()
                 {

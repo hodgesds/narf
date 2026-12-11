@@ -1698,14 +1698,14 @@ fn smoke_ext2_directory_lookup_stops_at_matching_folio() -> TestResult {
         _ => return TestResult::Fail("root inode read failed"),
     };
     if !matches!(
-        poll_once(volume.dir_lookup(&root_inode, b"data")),
+        poll_once(volume.dir_lookup(crate::EXT2_ROOT_INO, &root_inode, b"data")),
         Some(Ok((12, _)))
     ) {
         return TestResult::Fail("first-folio directory lookup failed");
     }
     let reads_after_early = device.reads.load(Ordering::Relaxed);
     if !matches!(
-        poll_once(volume.dir_lookup(&root_inode, b"late")),
+        poll_once(volume.dir_lookup(crate::EXT2_ROOT_INO, &root_inode, b"late")),
         Some(Ok((12, _)))
     ) {
         return TestResult::Fail("later-folio directory lookup failed");
@@ -1715,7 +1715,7 @@ fn smoke_ext2_directory_lookup_stops_at_matching_folio() -> TestResult {
         return TestResult::Fail("early lookup had already read the later directory folio");
     }
     if !matches!(
-        poll_once(volume.dir_lookup(&root_inode, b"data")),
+        poll_once(volume.dir_lookup(crate::EXT2_ROOT_INO, &root_inode, b"data")),
         Some(Ok((12, _)))
     ) || device.reads.load(Ordering::Relaxed) != reads_after_late
     {
@@ -3937,6 +3937,7 @@ fn smoke_ext2_rename_across_dirs() -> TestResult {
     // The data file should move from root to destdir.
     let root_ino = crate::EXT2_ROOT_INO;
     let dest_ino = match poll_once(volume.dir_lookup(
+        root_ino,
         &poll_once(volume.read_inode(root_ino)).unwrap().unwrap(),
         b"destdir",
     )) {
@@ -4026,7 +4027,7 @@ fn smoke_ext2_rename_to_moves_directories_across_dirs() -> TestResult {
     }
     let ino = |parent: u32, name: &[u8]| -> Option<u32> {
         let dir = poll_once(volume.read_inode(parent))?.ok()?;
-        poll_once(volume.dir_lookup(&dir, name))?
+        poll_once(volume.dir_lookup(parent, &dir, name))?
             .ok()
             .map(|(i, _)| i)
     };
@@ -4326,7 +4327,7 @@ fn smoke_ext2_unlink_fast_symlink_skips_block_walk() -> TestResult {
         _ => return TestResult::Fail("root inode read failed"),
     };
     if !matches!(
-        poll_once(volume.dir_lookup(&root_inode, b"lock")),
+        poll_once(volume.dir_lookup(crate::EXT2_ROOT_INO, &root_inode, b"lock")),
         Some(Err(_))
     ) {
         return TestResult::Fail("unlinked fast symlink still resolves");
@@ -5009,6 +5010,64 @@ kernel_test_in!(
     smoke_ext2_dirent_checks_refuse_what_linux_refuses
 );
 
+/// Issue #2552 rows D2 and D3 on a mounted volume. A directory block that
+/// fails its metadata_csum checksum fails a lookup (`__ext4_find_entry`,
+/// EFSBADCRC) and is skipped by readdir (`ext4_readdir`); a record naming
+/// an inode past `s_inodes_count` is a bad record to both.
+fn smoke_ext4_dir_reads_check_block_checksum_and_inode_bound() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance, DIR_POS_FIRST};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const ROOT_DIR: usize = 9 * 1024;
+    // (lookup of "data" is Ok, readdir lists "data")
+    let probe = |image: Vec<u8>| -> Option<(Result<(), FsError>, bool)> {
+        let volume = poll_once(Ext2Volume::mount(
+            RamBlockDevice::from_image(512, image),
+            DomainId::DRIVER_0,
+        ))?
+        .ok()?;
+        let dir = volume.root();
+        let lookup = poll_once(dir.lookup_async("data"))?.map(|_| ());
+        let listed = poll_once(dir.readdir_async(DIR_POS_FIRST, 64))?
+            .ok()?
+            .iter()
+            .any(|entry| entry.name == "data");
+        Some((lookup, listed))
+    };
+
+    let mut signed = build_ext4_extent_image(b"checksummed extent data");
+    if sign_ext4_metadata_csum_fixture(&mut signed).is_err() {
+        return TestResult::Fail("could not sign metadata-csum fixture");
+    }
+    if probe(signed.clone()) != Some((Ok(()), true)) {
+        return TestResult::Fail("a good checksummed directory must look up and list");
+    }
+    // A byte of the last record's slack: the records still parse, only
+    // the checksum is wrong.
+    let mut flipped = signed;
+    flipped[ROOT_DIR + 100] ^= 0x5a;
+    if probe(flipped) != Some((Err(FsError::BadChecksum), false)) {
+        return TestResult::Fail(
+            "a bad directory block checksum must fail lookup and be skipped by readdir",
+        );
+    }
+
+    let mut past = build_ext2_image(b"hello");
+    let inodes_count = u32::from_le_bytes([past[1024], past[1025], past[1026], past[1027]]);
+    past[ROOT_DIR + 24..ROOT_DIR + 28].copy_from_slice(&(inodes_count + 1).to_le_bytes());
+    if probe(past) != Some((Err(FsError::Corrupted), false)) {
+        return TestResult::Fail("a record past s_inodes_count must be a bad record");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_dir_reads_check_block_checksum_and_inode_bound
+);
+
 /// A 1 KiB block whose records leave no slack, ending in a 12-byte
 /// record that claims a 200-byte name (issue #2552 row D4).
 fn dir_block_with_name_past_its_record() -> Vec<u8> {
@@ -5571,7 +5630,7 @@ kernel_test_in!("drivers/fs/ext2", smoke_ext2_sync_deep_walk);
 /// `dir_rename` unconditionally applied RENAME_NOREPLACE semantics:
 ///
 ///     // RENAME_NOREPLACE: fail if the destination already exists.
-///     if self.dir_lookup(&new_parent_probe, new_name).await.is_ok() {
+///     if self.dir_lookup(new_parent_inode_no, &new_parent_probe, new_name).await.is_ok() {
 ///         return Err(FsError::InvalidPath);
 ///     }
 ///
