@@ -302,7 +302,7 @@ fn try_remap_user_umem(
                             replace: true,
                             zero_from: None,
                             provenance: None,
-                            dont_copy: false,
+                            vm_flags: narf_filesystem::MmapVmFlags::default(),
                         },
                         || {
                             // SAFETY: `region` is backed by pinned UMEM physical pages and

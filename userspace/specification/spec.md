@@ -2392,9 +2392,14 @@ drop is `perf_mmap_close`: the ring comes off the event (a new size may then
 be mapped), events redirected into it by `PERF_EVENT_IOC_SET_OUTPUT` stop
 writing, and the charge goes back to the user and the address space recorded
 when it was made (Linux takes the pinned part from the closing VMA's mm). The
-mapping is `VM_DONTCOPY` (`FileOps::mmap_dont_copy`), so a fork child neither
-maps nor holds the ring, and an address space's `pinned_vm` dies with it.
-Not modelled: `may_split` refusal and `VM_DONTDUMP`.
+mapping is `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP` and refuses every split
+(`FileOps::mmap_vm_flags`, Linux `perf_mmap` and `perf_mmap_may_split`): a
+fork child neither maps nor holds the ring, so an address space's `pinned_vm`
+dies with it; a core dump leaves its contents out whatever `coredump_filter`
+says; `mremap` growth is `EFAULT` and `MREMAP_DONTUNMAP` `EINVAL`; and any
+`munmap`, `mprotect`, `mremap`, `madvise`, `mbind`, `mseal`,
+`shmat(SHM_REMAP)` or `MAP_FIXED` `mmap` that would cut it in two is `EINVAL`
+and leaves it whole (see "Unsplittable mappings" in §3.2).
 
 On x86_64, sampled hardware events arm the owned GP counter for
 interrupt-on-overflow and route LVT-PC through the normal IRQ dispatcher. The
@@ -2711,17 +2716,43 @@ owner row records the flags and keeps them across splits and moves:
 - `mremap` returns EINVAL for `MREMAP_DONTUNMAP` and for an `old_len` of 0 (a
   private duplicate). Growth returns EFAULT (`VM_DONTEXPAND`). Shrinking and
   same-size moves proceed, as in `check_prep_vma`.
-- With `dont_copy` the mapping is `VM_DONTCOPY` (see below).
+- The mapping is `VM_DONTDUMP`, as `remap_pfn_range` makes it, and with
+  `dont_copy` `VM_DONTCOPY` (see below).
 - mprotect stays bounded by `mmap_max_prot` (EACCES). Shared futex keying
   treats the range as private.
 
-`VM_DONTCOPY` is an owner-row flag (`MappingOwner::dont_copy`), recorded at
-`mmap` and kept across splits and moves: a private PFN mapping takes it from
-`PrivatePfnMap::dont_copy`, a shared device mapping from
-`FileOps::mmap_dont_copy(offset)` (perf rings, as Linux `perf_mmap` sets it),
-and every other mapping leaves it clear. Memory's fork hook withholds a
-`dont_copy` owner row, and with it the mapping's lifetime owner, from the child
-and records the range. Every `clone_for_fork` caller that publishes a child
+The driver's VMA flags are an owner-row field (`MappingOwner::vm_flags`, a
+`narf_filesystem::MmapVmFlags`), recorded at `mmap` and kept across splits and
+moves: a private PFN mapping is `VM_DONTEXPAND | VM_DONTDUMP` and takes
+`VM_DONTCOPY` from `PrivatePfnMap::dont_copy`, a shared device mapping takes
+all four from `FileOps::mmap_vm_flags(offset)` (perf rings set them all, as
+Linux `perf_mmap` does), and every other mapping leaves them clear.
+`VM_DONTEXPAND` gives a shared mapping the same `mremap` refusals as a private
+PFN one. `VM_DONTDUMP` makes the core dump's PT_LOAD for the mapping carry no
+bytes, whatever `coredump_filter` says (`vma_dump_size`).
+
+Unsplittable mappings. A row with `no_split` (a driver `vm_ops->may_split`
+that refuses every address, Linux `perf_mmap_may_split`) is never cut in two.
+`mapped_file::unsplittable_cuts` names the rows an operation on a range would
+cut (the one its start falls strictly inside, then its end's), and each
+operation refuses as Linux's VMA walk does, with `EINVAL` and nothing changed
+past the refusal: `munmap`, a destructive `MAP_FIXED` `mmap` (before the new
+mapping's driver is asked for anything) and `shmat(SHM_REMAP)` refuse any cut;
+`mremap` refuses a `MREMAP_FIXED` target that cuts one, a shrink whose freed
+tail does, and a move of part of one; `mprotect` and `pkey_mprotect` change
+the range up to such a row, then refuse it if its protection or key would
+change (after its own `EACCES` checks) and otherwise leave it whole and go
+on; `madvise`'s flag-changing advice (`MADV_NORMAL`, `MADV_SEQUENTIAL`,
+`MADV_RANDOM`, `MADV_HUGEPAGE`, `MADV_NOHUGEPAGE`) is kept on the row
+(`MappingOwner::madvise`) so that only a change to part of one is refused,
+ahead of any hole's `ENOMEM`; `mbind` binds the range up to a row whose policy
+would change (a strict `EIO` still wins); `mseal` seals the range up to an
+unsealed one. The `MAP_FIXED` and `mprotect` checks run before their VMA
+transaction, so a cut of a mapping a `CLONE_VM` peer maps between the check
+and the replacement is not refused.
+
+Memory's fork hook withholds a `dont_copy` owner row, and with it the
+mapping's lifetime owner, from the child and records the range. Every `clone_for_fork` caller that publishes a child
 (`sys_fork`, non-`CLONE_VM` clone) calls
 `mapped_file::finish_fork_address_space` before the child can run. It punches
 those ranges from the child's region copy, as `dup_mmap` clears the VMA; the

@@ -809,6 +809,27 @@ fn dump_len(r: &narf_memory::address_space::Region, filters: u32) -> u64 {
     }
 }
 
+/// [`dump_len`] after `vma_dump_size`'s `if (vma->vm_flags & VM_DONTDUMP)
+/// return 0;`, which no `coredump_filter` bit overrides: `dont_dump` are the
+/// address space's `VM_DONTDUMP` mappings (`mapped_file::dont_dump_ranges`;
+/// perf rings, private PFN mappings), in address order. Such a mapping is
+/// one region (splits refused or not merged), so overlap is enough.
+fn vma_dump_size(
+    r: &narf_memory::address_space::Region,
+    filters: u32,
+    dont_dump: &[(u64, u64)],
+) -> u64 {
+    let base = r.base.as_u64();
+    let end = base.saturating_add(r.len);
+    if dont_dump
+        .iter()
+        .any(|&(start, len)| start < end && base < start.saturating_add(len))
+    {
+        return 0;
+    }
+    dump_len(r, filters)
+}
+
 /// `dump_vma_snapshot`'s look for `ELFMAG` at the start of a mapping.
 fn starts_with_elf_magic(page: PhysAddr) -> bool {
     if page.raw() == 0 || !narf_memory::frame::is_system_ram(page) {
@@ -1145,6 +1166,7 @@ fn dump_to_file(
         None => return,
     };
     let regions = as_ref.regions_snapshot();
+    let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
     let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
     let path = resolve_from_pin(task, name);
@@ -1180,7 +1202,9 @@ fn dump_to_file(
     };
 
     let sink = DumpSink::File(file);
-    match emit_dump(task, signum, state, pid, &regions, filters, &sink, limit) {
+    match emit_dump(
+        task, signum, state, pid, &regions, &dont_dump, filters, &sink, limit,
+    ) {
         Ok(()) => {}
         Err(failure) => {
             if failure.metadata {
@@ -1238,6 +1262,7 @@ fn dump_to_pipe(
         None => return,
     };
     let regions = as_ref.regions_snapshot();
+    let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
     let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
     let (rd, wr) = crate::pipe::pipe_pair();
@@ -1260,7 +1285,17 @@ fn dump_to_pipe(
         }
     }
     let sink = DumpSink::Pipe(wr.clone());
-    let emit = emit_dump(task, signum, state, pid, &regions, filters, &sink, u64::MAX);
+    let emit = emit_dump(
+        task,
+        signum,
+        state,
+        pid,
+        &regions,
+        &dont_dump,
+        filters,
+        &sink,
+        u64::MAX,
+    );
     // Drop the sink's write end so the helper sees EOF on the last write
     // end's drop below.
     drop(sink);
@@ -1300,6 +1335,7 @@ fn emit_dump(
     state: &UserState,
     pid: u64,
     regions: &[narf_memory::address_space::Region],
+    dont_dump: &[(u64, u64)],
     filters: u32,
     sink: &DumpSink,
     limit: u64,
@@ -1456,7 +1492,7 @@ fn emit_dump(
             flags |= 1;
         }
 
-        let filesz = dump_len(r, filters);
+        let filesz = vma_dump_size(r, filters, dont_dump);
         phdrs.push(Elf64_Phdr {
             p_type: 1, // PT_LOAD
             p_flags: flags,

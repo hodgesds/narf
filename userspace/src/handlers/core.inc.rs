@@ -11623,7 +11623,14 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 ///   - **EACCES (13)** — an MDWE refusal, or a JIT-gated transition (the
 ///     RW→RX flip or a W|X end state) the caller has no JIT capability for.
 ///   - **EINVAL (22)** — a split off a huge-page boundary
-///     (`mprotect_errno`).
+///     (`mprotect_errno`), or of a mapping whose driver refuses splits.
+///
+/// `do_mprotect_pkey` walks the range's VMAs in address order and stops at
+/// the first error, leaving the VMAs before it changed. That only shows here
+/// for a mapping whose driver's `vm_ops->may_split` refuses every split
+/// (`perf_mmap_may_split`): `mprotect_fixup` leaves such a VMA alone when its
+/// flags would not change, and otherwise its split is EINVAL after that VMA's
+/// own `VM_MAYWRITE` and MDWE checks and the change of the VMAs before it.
 fn mprotect_core(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
@@ -11631,9 +11638,61 @@ fn mprotect_core(
     prot: u32,
     key: Option<u8>,
 ) -> Result<(), i64> {
-    if !crate::mapped_file::protection_allowed(as_ref.identity(), base.as_u64(), len, prot) {
-        return Err(EACCES);
+    let start = base.as_u64();
+    let end = start + len;
+    let cuts = crate::mapped_file::unsplittable_cuts(as_ref.identity(), start, end);
+    if cuts[0].is_none() {
+        return mprotect_apply(as_ref, base, len, prot, key);
     }
+    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
+    let task = current_task_id();
+    let mut next = start;
+    for cut in cuts.into_iter().flatten() {
+        let lo = cut.base.max(start);
+        let hi = cut.base.saturating_add(cut.len).min(end);
+        if next < lo {
+            mprotect_apply(as_ref, VirtAddr::new(next), lo - next, prot, key)?;
+        }
+        if !crate::mapped_file::protection_allowed(as_ref.identity(), lo, hi - lo, prot) {
+            return Err(EACCES);
+        }
+        let Some(old) = as_ref.perms_intersecting(VirtAddr::new(lo), hi - lo).first().copied()
+        else {
+            return Err(ENOMEM);
+        };
+        if mdwe_denies(task, old, perms.prot_only()) {
+            return Err(EACCES);
+        }
+        // `if (newflags == oldflags)`: the protection bits and, as
+        // `__arch_override_mprotect_pkey` picks it, the key.
+        let new_key = match key {
+            Some(key) => key,
+            None => {
+                let execute_only = execute_only.filter(|&key| key != 0);
+                if perms == RegionPerms::EXEC {
+                    execute_only.unwrap_or(old.pkey())
+                } else if old.prot_only() == RegionPerms::EXEC && execute_only == Some(old.pkey()) {
+                    0
+                } else {
+                    old.pkey()
+                }
+            }
+        };
+        if old.prot_only() != perms.prot_only() || new_key != old.pkey() {
+            return Err(EINVAL);
+        }
+        next = hi;
+    }
+    if next < end {
+        mprotect_apply(as_ref, VirtAddr::new(next), end - next, prot, key)?;
+    }
+    Ok(())
+}
+
+/// The `RegionPerms` of `mprotect`'s `prot` and the address space's
+/// execute-only key (allocated for a `PROT_EXEC`-only request without one,
+/// as `execute_only_pkey` does).
+fn mprotect_perms(as_ref: &Arc<AddressSpace>, prot: u32, key: Option<u8>) -> (RegionPerms, Option<u8>) {
     let mut perms = RegionPerms(0);
     if prot & 0b001 != 0 {
         perms = perms | RegionPerms::READ;
@@ -11649,6 +11708,21 @@ fn mprotect_core(
     } else {
         as_ref.protection_keys().execute_only()
     };
+    (perms, execute_only)
+}
+
+/// [`mprotect_core`] for a range no unsplittable mapping is cut by.
+fn mprotect_apply(
+    as_ref: &Arc<AddressSpace>,
+    base: VirtAddr,
+    len: u64,
+    prot: u32,
+    key: Option<u8>,
+) -> Result<(), i64> {
+    if !crate::mapped_file::protection_allowed(as_ref.identity(), base.as_u64(), len, prot) {
+        return Err(EACCES);
+    }
+    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
     let protection = narf_memory::pkeys::Protection::from(perms).with_keys(key, execute_only);
     // Wave-66: the linux-compat `mprotect_range` rejects W|X and splits a
     // region cleanly when the request covers only a slice; the legacy

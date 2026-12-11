@@ -572,11 +572,21 @@ struct MappingOwner {
     /// VMA is `VM_PFNMAP | VM_DONTEXPAND` without `VM_MAYSHARE`. Splits and
     /// moves keep it.
     pfn: Option<narf_filesystem::PrivatePfnMap>,
-    /// `VM_DONTCOPY`: fork leaves the mapping out of the child
-    /// ([`fork_address_space`]). A private PFN mapping's `dont_copy`, or
-    /// `FileOps::mmap_dont_copy` of a shared device mapping (a perf ring).
-    /// Splits and moves keep it.
-    dont_copy: bool,
+    /// The driver's `vm_flags` and `may_split` refusal
+    /// (`FileOps::mmap_vm_flags`, perf rings): `VM_DONTCOPY` leaves the
+    /// mapping out of a fork child ([`fork_address_space`]), `VM_DONTDUMP`
+    /// out of a core dump ([`dont_dump_ranges`]), `VM_DONTEXPAND` refuses
+    /// `mremap` growth and `MREMAP_DONTUNMAP` ([`dont_expand_at`]), and
+    /// `no_split` refuses every operation that would cut the row
+    /// ([`split_refused`]). A private PFN mapping is `VM_DONTEXPAND |
+    /// VM_DONTDUMP`, with its own `dont_copy`. Splits and moves keep them.
+    vm_flags: narf_filesystem::MmapVmFlags,
+    /// The `madvise` bits of a `no_split` row's VMA (`VM_SEQ_READ`,
+    /// `VM_RAND_READ`, `VM_HUGEPAGE`, `VM_NOHUGEPAGE`): whether advice for
+    /// part of it would change its flags, and so split it
+    /// ([`madvise_unsplittable`]). Kept only for `no_split` rows, which are
+    /// only ever advised whole.
+    madvise: u8,
 }
 
 /// The file identity Linux's `show_map_vma` prints for a VMA with a
@@ -901,8 +911,9 @@ pub(crate) struct MappingOwnerRegistration {
     pub(crate) zero_from: Option<u64>,
     /// See [`MappingOwner::provenance`]. Set by `mmap(2)`.
     pub(crate) provenance: Option<Arc<MappingProvenance>>,
-    /// See [`MappingOwner::dont_copy`].
-    pub(crate) dont_copy: bool,
+    /// See [`MappingOwner::vm_flags`]. A private PFN mapping's are set from
+    /// its `PrivatePfnMap` here.
+    pub(crate) vm_flags: narf_filesystem::MmapVmFlags,
 }
 
 pub(crate) fn publish_current_mapping(
@@ -915,8 +926,8 @@ pub(crate) fn publish_current_mapping(
 }
 
 /// [`publish_current_mapping`] for a read-only private PFN VMA. The owner row
-/// carries `pfn` through splits and moves; fork honours the registration's
-/// `dont_copy`, which the caller takes from `pfn`.
+/// carries `pfn` through splits and moves, with `remap_pfn_range`'s
+/// `VM_DONTEXPAND | VM_DONTDUMP` and `pfn`'s `VM_DONTCOPY`.
 pub(crate) fn publish_current_pfn_mapping(
     address_space_id: u64,
     registration: MappingOwnerRegistration,
@@ -946,8 +957,14 @@ fn publish_mapping_owner(
         replace,
         zero_from,
         provenance,
-        dont_copy,
+        mut vm_flags,
     } = registration;
+    if let Some(pfn) = pfn {
+        // remap_pfn_range: `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP`.
+        vm_flags.dont_copy |= pfn.dont_copy;
+        vm_flags.dont_dump = true;
+        vm_flags.dont_expand = true;
+    }
     // Enrolled before the VMA is published: a truncate of this file that
     // runs from here on finds this address space and waits for the
     // publication instead of missing the mapping. Dropped again if the
@@ -979,7 +996,8 @@ fn publish_mapping_owner(
             zero_from,
             provenance,
             pfn,
-            dont_copy,
+            vm_flags,
+            madvise: 0,
         },
     );
     // Publication and owner registration are now atomic with respect to
@@ -4097,7 +4115,8 @@ fn register(
             zero_from: None,
             provenance: None,
             pfn: None,
-            dont_copy: false,
+            vm_flags: narf_filesystem::MmapVmFlags::default(),
+            madvise: 0,
         },
     );
 }
@@ -4213,7 +4232,8 @@ fn prepare_aliases_locked(
             zero_from: mapping.zero_from,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
-            dont_copy: mapping.dont_copy,
+            vm_flags: mapping.vm_flags,
+            madvise: mapping.madvise,
             writeback,
         });
     }
@@ -4350,7 +4370,8 @@ fn prepare_relocated_owners_locked(
             zero_from: mapping.zero_from,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
-            dont_copy: mapping.dont_copy,
+            vm_flags: mapping.vm_flags,
+            madvise: mapping.madvise,
             writeback,
         });
     }
@@ -4449,7 +4470,8 @@ fn prepare_punch_suffixes_locked(
             zero_from: mapping.zero_from,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
-            dont_copy: mapping.dont_copy,
+            vm_flags: mapping.vm_flags,
+            madvise: mapping.madvise,
             writeback,
         });
     }
@@ -4575,7 +4597,8 @@ fn punch_locked(owners: &mut Vec<MappingOwner>, base: u64, len: u64) {
                     zero_from: mapping.zero_from,
                     provenance: mapping.provenance.clone(),
                     pfn: mapping.pfn,
-                    dont_copy: mapping.dont_copy,
+                    vm_flags: mapping.vm_flags,
+                    madvise: mapping.madvise,
                     writeback: mapping.writeback.clone(),
                 };
                 if let Some(wb) = suffix.writeback.as_mut() {
@@ -4625,7 +4648,7 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             // mm/mmap.c::dup_mmap: a VM_DONTCOPY VMA is cleared from the
             // child's tree and never duplicated. Its range is removed from
             // the child's region copy by `finish_fork_address_space`.
-            let dont_copy = mapping.dont_copy;
+            let dont_copy = mapping.vm_flags.dont_copy;
             if dont_copy {
                 skipped.push((mapping.base, mapping.len));
             }
@@ -4643,7 +4666,8 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             zero_from: mapping.zero_from,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
-            dont_copy: mapping.dont_copy,
+            vm_flags: mapping.vm_flags,
+            madvise: mapping.madvise,
             writeback: mapping.writeback.clone(),
         })
         .collect();
@@ -4683,7 +4707,7 @@ pub(crate) fn finish_fork_address_space(
 }
 
 /// Whether the owner row covering `va` is a private PFN mapping. `mremap`
-/// applies `check_prep_vma`'s private-VMA and `VM_DONTEXPAND` refusals to it.
+/// applies `check_prep_vma`'s private-VMA refusal to it.
 pub(crate) fn private_pfn_at(address_space_id: u64, va: u64) -> bool {
     existing_mapping_owners(address_space_id).is_some_and(|bucket| {
         bucket
@@ -4691,6 +4715,107 @@ pub(crate) fn private_pfn_at(address_space_id: u64, va: u64) -> bool {
             .iter()
             .any(|m| m.pfn.is_some() && m.base <= va && va - m.base < m.len)
     })
+}
+
+/// Whether the owner row covering `va` is `VM_DONTEXPAND` (a private PFN
+/// mapping, or a driver's through `FileOps::mmap_vm_flags`): `mremap`'s
+/// `check_prep_vma` refuses it `MREMAP_DONTUNMAP` and any growth.
+pub(crate) fn dont_expand_at(address_space_id: u64, va: u64) -> bool {
+    existing_mapping_owners(address_space_id).is_some_and(|bucket| {
+        find_owner(&bucket.lock(), va).is_some_and(|m| m.vm_flags.dont_expand)
+    })
+}
+
+/// The `VM_DONTDUMP` rows of an address space, as `(base, len)` in address
+/// order: `vma_dump_size` writes none of their contents.
+pub(crate) fn dont_dump_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
+    existing_mapping_owners(address_space_id).map_or_else(Vec::new, |bucket| {
+        bucket
+            .lock()
+            .iter()
+            .filter(|m| m.vm_flags.dont_dump)
+            .map(|m| (m.base, m.len))
+            .collect()
+    })
+}
+
+/// A `no_split` row an operation on `[start, end)` would cut in two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnsplittableCut {
+    pub(crate) base: u64,
+    pub(crate) len: u64,
+}
+
+/// The `no_split` rows (a driver `vm_ops->may_split` that refuses every
+/// address, as `perf_mmap_may_split` does) that `[start, end)` cuts: the row
+/// with `start` strictly inside it, then the one with `end`, in address
+/// order, the same row once. Linux meets them in that order walking the
+/// range's VMAs (`__split_vma` from `vms_gather_munmap_vmas` and
+/// `vma_modify`, `prep_move_vma`).
+pub(crate) fn unsplittable_cuts(
+    address_space_id: u64,
+    start: u64,
+    end: u64,
+) -> [Option<UnsplittableCut>; 2] {
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return [None, None];
+    };
+    let owners = bucket.lock();
+    let cut_at = |addr: u64| {
+        find_owner(&owners, addr)
+            .filter(|m| m.vm_flags.no_split && m.base < addr)
+            .map(|m| UnsplittableCut {
+                base: m.base,
+                len: m.len,
+            })
+    };
+    let first = cut_at(start);
+    let second = cut_at(end).filter(|cut| Some(*cut) != first);
+    match first {
+        Some(_) => [first, second],
+        None => [second, None],
+    }
+}
+
+/// Whether an operation on `[start, end)` would cut a `no_split` row:
+/// `EINVAL` from `munmap`, `MAP_FIXED`, `shmat(SHM_REMAP)` and `mremap`.
+pub(crate) fn split_refused(address_space_id: u64, start: u64, end: u64) -> bool {
+    unsplittable_cuts(address_space_id, start, end)[0].is_some()
+}
+
+/// `madvise` behaviours that change a VMA's flags (`MADV_NORMAL`,
+/// `MADV_SEQUENTIAL`, `MADV_RANDOM`, `MADV_HUGEPAGE`, `MADV_NOHUGEPAGE`),
+/// applied as Linux's `madvise_walk_vmas` does to the `no_split` rows of
+/// `[start, end)`: in address order, each whole row takes `advise(flags)`,
+/// and the first row whose flags would change but that the range cuts
+/// refuses the split, leaving the rows before it changed. `Err` is that
+/// `EINVAL`.
+pub(crate) fn madvise_unsplittable(
+    address_space_id: u64,
+    start: u64,
+    end: u64,
+    advise: impl Fn(u8) -> u8,
+) -> Result<(), ()> {
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return Ok(());
+    };
+    let mut owners = bucket.lock();
+    // A row's madvise bits are no part of the futex view: no invalidation.
+    for mapping in owners.rows.iter_mut() {
+        let mapping_end = mapping.base.saturating_add(mapping.len);
+        if !mapping.vm_flags.no_split || mapping_end <= start || end <= mapping.base {
+            continue;
+        }
+        let advised = advise(mapping.madvise);
+        if advised == mapping.madvise {
+            continue;
+        }
+        if mapping.base < start || end < mapping_end {
+            return Err(());
+        }
+        mapping.madvise = advised;
+    }
+    Ok(())
 }
 
 fn owner_count(address_space_id: u64) -> usize {

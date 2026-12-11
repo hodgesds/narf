@@ -6,6 +6,10 @@
 //   https://github.com/torvalds/linux/blob/v7.1-rc5/kernel/events/core.c
 // - kernel/events/ring_buffer.c (`rb_alloc_aux`)
 //   https://github.com/torvalds/linux/blob/v7.1-rc5/kernel/events/ring_buffer.c
+// - mm/vma.c (`__split_vma`), mm/mremap.c (`check_prep_vma`, `prep_move_vma`),
+//   mm/mprotect.c (`mprotect_fixup`), mm/madvise.c (`madvise_vma_behavior`),
+//   mm/mempolicy.c (`mbind_range`), mm/mseal.c (`mseal_apply`)
+//   https://github.com/torvalds/linux/blob/v7.1-rc5/mm/vma.c
 // Linux kernel credits: see LICENSES.md.
 
 //! Who pays for a perf ring buffer, through the real `mmap(2)` and
@@ -15,7 +19,9 @@
 //! paranoid. The charge is made once per ring and given back after its last
 //! mapping, which also takes the ring off the event. Which events and areas
 //! may be mapped at all: not an inherited per-task event's, and an AUX area
-//! only with the errors Linux gives for a PMU without one.
+//! only with the errors Linux gives for a PMU without one. A ring is mapped
+//! whole: nothing may cut it in two (`perf_mmap_may_split`) or grow it
+//! (`VM_DONTEXPAND`).
 
 use super::*;
 use narf_filesystem::procfs::sys_kernel::{
@@ -406,3 +412,191 @@ fn smoke_abi_perf_mmap_aux_errors() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_aux_errors);
+
+/// `perf_mmap_may_split` refuses every split and `perf_mmap` sets
+/// `VM_DONTEXPAND`: whatever would cut a ring in two is `EINVAL` and leaves
+/// it mapped whole, growth is `EFAULT`, and the whole ring can still be
+/// protected, advised, moved and unmapped. A change that would leave a piece
+/// as it is (no new flags) is no split.
+fn smoke_abi_perf_mmap_refuses_splits() -> TestResult {
+    const PROT_READ: u64 = 1;
+    const MAP_FIXED: u64 = 0x10;
+    const MAP_ANONYMOUS: u64 = 0x20;
+    const MREMAP_MAYMOVE: u64 = 1;
+    const MREMAP_FIXED: u64 = 2;
+    const MREMAP_DONTUNMAP: u64 = 4;
+    const MADV_NORMAL: u64 = 0;
+    const MADV_SEQUENTIAL: u64 = 2;
+    const MPOL_DEFAULT: u64 = 0;
+    const MPOL_BIND: u64 = 2;
+    fn expect(result: Option<i64>, want: i64, what: &'static str) -> Result<(), &'static str> {
+        if result == Some(want) {
+            Ok(())
+        } else {
+            Err(what)
+        }
+    }
+    let mmap = |addr: u64, pages: u64, flags: u64, fd: u64| {
+        call(
+            Syscall::Mmap.raw(),
+            SyscallArgs {
+                arg0: addr,
+                arg1: pages * PAGE,
+                arg2: PROT_READ_WRITE,
+                arg3: flags,
+                arg4: fd,
+                arg5: 0,
+            },
+        )
+    };
+    let mremap = |old: u64, old_pages: u64, new_pages: u64, flags: u64, new: u64| {
+        call(
+            Syscall::Mremap.raw(),
+            a4(old, old_pages * PAGE, new_pages * PAGE, flags, new),
+        )
+    };
+    with_perf_mmap_fixture(0, || {
+        let fd = open_ring_event()?;
+        let ring = mapped(map_ring(fd, 3, MAP_SHARED), "perf ring mmap failed")? as u64;
+        for (start, pages) in [
+            (ring, 1),
+            (ring + PAGE, 1),
+            (ring + 2 * PAGE, 1),
+            (ring + PAGE, 2),
+        ] {
+            expect(
+                call(Syscall::Munmap.raw(), a1(start, pages * PAGE)),
+                EINVAL,
+                "munmap cut a perf ring",
+            )?;
+        }
+        expect(
+            mmap(
+                ring + PAGE,
+                1,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                u64::MAX,
+            ),
+            EINVAL,
+            "MAP_FIXED cut a perf ring",
+        )?;
+        expect(
+            call(Syscall::MProtect.raw(), a2(ring, PAGE, PROT_READ)),
+            EINVAL,
+            "mprotect cut a perf ring",
+        )?;
+        expect(
+            call(
+                Syscall::MProtect.raw(),
+                a2(ring + PAGE, PAGE, PROT_READ_WRITE),
+            ),
+            0,
+            "an mprotect of part of a ring that changes nothing failed",
+        )?;
+        expect(
+            call(Syscall::MProtect.raw(), a2(ring, 3 * PAGE, PROT_READ)),
+            0,
+            "mprotect of a whole ring failed",
+        )?;
+        expect(
+            call(Syscall::MProtect.raw(), a2(ring, 3 * PAGE, PROT_READ_WRITE)),
+            0,
+            "mprotect of a whole ring back failed",
+        )?;
+        let madvise = |start: u64, pages: u64, advice: u64| {
+            call(Syscall::Madvise.raw(), a2(start, pages * PAGE, advice))
+        };
+        expect(
+            madvise(ring, 1, MADV_SEQUENTIAL),
+            EINVAL,
+            "madvise cut a perf ring",
+        )?;
+        expect(
+            madvise(ring, 3, MADV_SEQUENTIAL),
+            0,
+            "madvise of a whole ring failed",
+        )?;
+        expect(
+            madvise(ring + PAGE, 1, MADV_SEQUENTIAL),
+            0,
+            "advice a ring already has was refused for part of it",
+        )?;
+        expect(
+            madvise(ring + PAGE, 1, MADV_NORMAL),
+            EINVAL,
+            "madvise cut an advised ring",
+        )?;
+        expect(
+            madvise(ring, 3, MADV_NORMAL),
+            0,
+            "MADV_NORMAL of a whole ring failed",
+        )?;
+        let nodes: u64 = 1;
+        expect(
+            call(
+                Syscall::Mbind.raw(),
+                a4(
+                    ring + PAGE,
+                    PAGE,
+                    MPOL_BIND,
+                    &nodes as *const u64 as u64,
+                    64,
+                ),
+            ),
+            EINVAL,
+            "mbind cut a perf ring",
+        )?;
+        expect(
+            call(
+                Syscall::Mbind.raw(),
+                a4(ring + PAGE, PAGE, MPOL_DEFAULT, 0, 0),
+            ),
+            0,
+            "an mbind of part of a ring that changes nothing failed",
+        )?;
+        expect(
+            call(Syscall::Mseal.raw(), a2(ring + PAGE, PAGE, 0)),
+            EINVAL,
+            "mseal cut a perf ring",
+        )?;
+        expect(
+            mremap(ring, 3, 2, 0, 0),
+            EINVAL,
+            "mremap shrank a perf ring",
+        )?;
+        expect(
+            mremap(ring, 3, 4, MREMAP_MAYMOVE, 0),
+            EFAULT,
+            "mremap grew a perf ring",
+        )?;
+        expect(
+            mremap(ring, 3, 3, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, 0),
+            EINVAL,
+            "MREMAP_DONTUNMAP kept a perf ring",
+        )?;
+        let target = mapped(
+            mmap(0, 3, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX),
+            "anonymous mmap for an mremap target failed",
+        )? as u64;
+        expect(
+            mremap(ring + PAGE, 1, 1, MREMAP_MAYMOVE | MREMAP_FIXED, target),
+            EINVAL,
+            "mremap moved part of a perf ring",
+        )?;
+        expect(
+            mremap(target, 1, 1, MREMAP_MAYMOVE | MREMAP_FIXED, ring + PAGE),
+            EINVAL,
+            "an mremap target cut a perf ring",
+        )?;
+        expect_charge(0, 3, "a refused split changed the ring's charge")?;
+        let moved = mremap(ring, 3, 3, MREMAP_MAYMOVE | MREMAP_FIXED, target);
+        if moved != Some(target as i64) {
+            return Err("mremap of a whole perf ring failed");
+        }
+        unmap_ring(target as i64, 3)?;
+        expect_charge(0, 0, "the moved ring's charge was not given back")?;
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_refuses_splits);

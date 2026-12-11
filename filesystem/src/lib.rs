@@ -1053,6 +1053,27 @@ pub struct PrivatePfnMap {
     pub dont_copy: bool,
 }
 
+/// The `vm_flags` a driver's `f_op->mmap` sets on a `MAP_SHARED` VMA of
+/// [`FileOps::mmap_backing`], and whether its `vm_ops->may_split` refuses
+/// every split. See [`FileOps::mmap_vm_flags`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MmapVmFlags {
+    /// `VM_DONTCOPY`: a fork child does not inherit the mapping
+    /// (`mm/mmap.c::dup_mmap`).
+    pub dont_copy: bool,
+    /// `VM_DONTDUMP`: a core dump leaves the mapping's contents out, whatever
+    /// `coredump_filter` says (`fs/coredump.c::vma_dump_size`).
+    pub dont_dump: bool,
+    /// `VM_DONTEXPAND`: `mremap` may not grow the mapping (`EFAULT`) nor
+    /// keep it with `MREMAP_DONTUNMAP` (`EINVAL`) (`mm/mremap.c::check_prep_vma`).
+    pub dont_expand: bool,
+    /// `vm_ops->may_split` refusing every address: `munmap`, `mprotect`,
+    /// `mremap`, `madvise`, `mbind`, `mseal` or a `MAP_FIXED` mapping that
+    /// would cut the mapping in two fails with `EINVAL` (`mm/vma.c::__split_vma`,
+    /// `mm/mremap.c::prep_move_vma`).
+    pub no_split: bool,
+}
+
 impl From<CapError> for FsError {
     /// Cap-side errors collapse to `PermissionDenied` at the FS layer.
     /// Spec §4: a revoked mount cap should refuse further access via
@@ -2279,16 +2300,17 @@ pub trait FileOps: Send + Sync {
         None
     }
 
-    /// `VM_DONTCOPY` for a `MAP_SHARED` mapping of [`Self::mmap_backing`]: a
-    /// fork child does not inherit it (`mm/mmap.c::dup_mmap`), as when a
-    /// driver's `f_op->mmap` sets the flag on its VMA. Linux `perf_mmap` does,
-    /// because a perf ring's pinned-memory charge belongs to one mm. The
-    /// syscall layer asks once, at `mmap`, and the mapping keeps the answer
-    /// across splits and moves. A private PFN mapping takes it from
-    /// [`PrivatePfnMap::dont_copy`] instead. The default `false` lets a fork
-    /// child share the mapping.
-    fn mmap_dont_copy(&self, _offset: u64) -> bool {
-        false
+    /// The `vm_flags` (and `may_split` refusal) a driver's `f_op->mmap` sets
+    /// on a `MAP_SHARED` mapping of [`Self::mmap_backing`]. Linux `perf_mmap`
+    /// sets `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP` and refuses splits:
+    /// a ring's pinned-memory charge belongs to one mm, and a piece of a ring
+    /// would leave its counts unmatched. The syscall layer asks once, at
+    /// `mmap`, and the mapping keeps the answer across moves. A private PFN
+    /// mapping takes `dont_copy` from [`PrivatePfnMap::dont_copy`] and is
+    /// always `VM_DONTEXPAND | VM_DONTDUMP`, as `remap_pfn_range` makes it.
+    /// The default sets nothing.
+    fn mmap_vm_flags(&self, _offset: u64) -> MmapVmFlags {
+        MmapVmFlags::default()
     }
 
     /// Called after shared device PTEs and their lifetime owner are published,

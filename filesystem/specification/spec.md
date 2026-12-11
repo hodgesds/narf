@@ -928,7 +928,7 @@ pub trait FileOps {
     fn mmap_max_prot(&self, offset: u64) -> u32;
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
-    fn mmap_dont_copy(&self, offset: u64) -> bool; // default false
+    fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags; // default: none set
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
@@ -1305,12 +1305,19 @@ VMA without `VM_MAYWRITE`/`VM_MAYEXEC` does (`VM_PFNMAP | VM_DONTEXPAND`,
 plus `VM_DONTCOPY` when `dont_copy`). The provider must refuse write and
 exec and exclude them from `mmap_max_prot`; the syscall layer returns ENODEV
 otherwise. The default `None` keeps the generic private-file path.
-`mmap_dont_copy` is `VM_DONTCOPY` for a `MAP_SHARED` mapping of
-`mmap_backing`, as a driver `f_op->mmap` that sets the flag on its VMA (perf
-does, because a ring's pinned-memory charge belongs to one mm): the syscall
-layer asks once, at `mmap`, the mapping keeps the answer across splits and
-moves, and a fork child does not inherit the mapping or its lifetime owner.
-The default `false` lets the child share it.
+`mmap_vm_flags` returns the `vm_flags` a driver `f_op->mmap` sets on a
+`MAP_SHARED` mapping of `mmap_backing`, as `MmapVmFlags { dont_copy,
+dont_dump, dont_expand, no_split }`: `VM_DONTCOPY` (a fork child inherits
+neither the mapping nor its lifetime owner), `VM_DONTDUMP` (a core dump
+leaves its contents out whatever `coredump_filter` says), `VM_DONTEXPAND`
+(`mremap` growth is `EFAULT`, `MREMAP_DONTUNMAP` `EINVAL`) and a
+`vm_ops->may_split` that refuses every split (`EINVAL` from any `munmap`,
+`mprotect`, `mremap`, `madvise`, `mbind`, `mseal`, `shmat(SHM_REMAP)` or
+`MAP_FIXED` `mmap` that would cut it). Linux `perf_mmap` sets all four. The
+syscall layer asks once, at `mmap`, and the mapping keeps the answer across
+moves; the default sets nothing. Overlay forwards it. A private PFN mapping
+is always `VM_DONTEXPAND | VM_DONTDUMP` and takes `VM_DONTCOPY` from
+`PrivatePfnMap::dont_copy`.
 `mmap_published` runs once per successful device mapping, after its PTEs and
 owner are materialized and while that address space's shared-mapping
 transaction is held; a provider may treat its lifetime token as revocable only

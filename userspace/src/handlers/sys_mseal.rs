@@ -138,6 +138,21 @@ pub(crate) fn sys_mseal(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ENOMEM));
         return;
     }
-    add_sealed(as_ref.identity(), start, end);
-    ctx.set_return(SyscallReturn::ok(0));
+    // `mseal_apply` seals the range's VMAs in address order, splitting the
+    // first and last unless already sealed. A driver's `vm_ops->may_split`
+    // can refuse (`perf_mmap_may_split` always does): that is EINVAL, with
+    // the VMAs before it sealed. Such a mapping is only ever sealed whole.
+    let address_space_id = as_ref.identity();
+    let refused = crate::mapped_file::unsplittable_cuts(address_space_id, start, end)
+        .into_iter()
+        .flatten()
+        .find(|cut| !range_is_sealed(address_space_id, cut.base, cut.len));
+    let sealed_end = refused.map_or(end, |cut| cut.base.max(start));
+    if start < sealed_end {
+        add_sealed(address_space_id, start, sealed_end);
+    }
+    ctx.set_return(match refused {
+        Some(_) => errno_ret(EINVAL),
+        None => SyscallReturn::ok(0),
+    });
 }

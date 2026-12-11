@@ -166,11 +166,46 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
     // Range policies live in the address space (Linux: `vma->vm_policy`),
     // so a CLONE_VM sibling sees this binding and it survives this thread.
     let scope = mbind_scope();
-    {
+    let new_policy = ((mode & !MPOL_MODE_FLAGS) != 0).then_some(StoredPolicy {
+        mode,
+        nodemask,
+        home_node: u32::MAX,
+    });
+    // `mbind_range`, VMA by VMA in address order: one whose policy differs
+    // (`mpol_equal`) takes the new one, split at the range's ends. A driver's
+    // `vm_ops->may_split` can refuse (`perf_mmap_may_split` always does):
+    // `do_mbind` stops there with EINVAL, the VMAs before it bound.
+    let refused = crate::mapped_file::unsplittable_cuts(scope, addr, end)
+        .into_iter()
+        .flatten()
+        .find(|cut| {
+            let at = cut.base.max(addr);
+            let current = MBIND_TABLE
+                .lock()
+                .as_ref()
+                .and_then(|m| m.get(&scope))
+                .and_then(|ranges| {
+                    ranges
+                        .iter()
+                        .find(|&&(start, len, _)| at >= start && at - start < len)
+                        .map(|&(_, _, policy)| policy)
+                });
+            let equal = match (current, new_policy) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.mode == b.mode && a.nodemask == b.nodemask && a.home_node == b.home_node
+                }
+                _ => false,
+            };
+            !equal
+        });
+    let end = refused.map_or(end, |cut| cut.base.max(addr));
+    if addr < end {
         // Publish possibility before the table mutation. Readers may take the
         // slow path before this binding is visible, but cannot skip it after
         // mbind completes. The flag is intentionally never cleared.
         CUSTOM_MEMPOLICY_POSSIBLE.store(true, core::sync::atomic::Ordering::Release);
+        let len = end - addr;
         let mut g = MBIND_TABLE.lock();
         let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
         let ranges = map.entry(scope).or_default();
@@ -188,19 +223,17 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
                 ranges.push((end, old_end - end, policy));
             }
         }
-        if (mode & !MPOL_MODE_FLAGS) != 0 {
+        if let Some(policy) = new_policy {
             // MPOL_DEFAULT removes the range binding (Linux semantics).
-            ranges.push((
-                addr,
-                len,
-                StoredPolicy {
-                    mode,
-                    nodemask,
-                    home_node: u32::MAX,
-                },
-            ));
+            ranges.push((addr, len, policy));
         }
         ranges.sort_by_key(|&(start, _, _)| start);
+    }
+    // `if (nr_failed && (flags & MPOL_MF_STRICT)) err = -EIO;` comes last
+    // and wins over the split's EINVAL.
+    if refused.is_some() && !strict_failed {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
     }
     if strict_failed {
         ctx.set_return(errno_ret(EIO));

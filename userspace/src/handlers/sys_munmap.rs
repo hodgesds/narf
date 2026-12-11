@@ -56,11 +56,19 @@ fn validate_munmap_range(base: u64, requested_len: u64) -> Result<(VirtAddr, u64
 /// Transaction-held teardown for the Linux syscall path. File mapping owners
 /// are prepared before the destructive address-space update and retired before
 /// the VMA transaction is released, matching Linux's VMA close ordering.
+///
+/// `vms_gather_munmap_vmas` splits the first and last VMA of the range before
+/// anything is unmapped, and a driver's `vm_ops->may_split` can refuse:
+/// `perf_mmap_may_split` always does, so a range that cuts a perf ring is
+/// `EINVAL` and unmaps nothing.
 fn munmap_current_locked(
     as_ref: &AddressSpace,
     base: VirtAddr,
     len: u64,
 ) -> Result<(), i64> {
+    if crate::mapped_file::split_refused(as_ref.identity(), base.as_u64(), base.as_u64() + len) {
+        return Err(EINVAL);
+    }
     crate::mapped_file::publish_current_punch(as_ref.identity(), base.as_u64(), len, || {
         // SAFETY: every caller holds `as_ref.with_vma_transaction()`.
         unsafe { as_ref.punch_fixed_locked_for_syscall(base, len) }

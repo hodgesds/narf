@@ -648,6 +648,17 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         };
     }
 
+    // `__mmap_region` → `vms_gather_munmap_vmas`: the mappings a destructive
+    // MAP_FIXED replaces are split at its ends before the new mapping's
+    // `f_op->mmap` runs, and a driver's `vm_ops->may_split` may refuse.
+    // `perf_mmap_may_split` always does, so cutting a perf ring is EINVAL
+    // and leaves it mapped.
+    if destructive_fixed && crate::mapped_file::split_refused(as_ref.identity(), base, base + len)
+    {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+
     if let Some(size) = huge_size {
         // `MAP_SHARED | MAP_HUGETLB` is served from hugetlbfs on Linux, and
         // MAP_SHARED on an anonymous mapping means one object mapped twice:
@@ -825,8 +836,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     replace: destructive_fixed,
                                     zero_from: None,
                                     provenance: provenance.clone(),
-                                    // `vm_flags_set(vma, VM_DONTCOPY)` of the PFN provider.
-                                    dont_copy: pfn.dont_copy,
+                                    // remap_pfn_range's flags, and the PFN
+                                    // provider's `VM_DONTCOPY` (from `pfn`).
+                                    vm_flags: narf_filesystem::MmapVmFlags::default(),
                                 },
                                 pfn,
                                 || {
@@ -941,9 +953,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         return;
                     }
                 };
-                // The driver `f_op->mmap` setting `VM_DONTCOPY` (perf), asked
-                // here, outside the VMA transaction, like `futex_identity`.
-                let dont_copy = ops.mmap_dont_copy(offset);
+                // The `vm_flags` the driver's `f_op->mmap` sets (perf:
+                // `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP`, and no split),
+                // asked here, outside the VMA transaction, like
+                // `futex_identity`.
+                let vm_flags = ops.mmap_vm_flags(offset);
                 let region = Region {
                     base: VirtAddr::new(base),
                     len,
@@ -977,7 +991,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     replace: destructive_fixed,
                                     zero_from: None,
                                     provenance: provenance.clone(),
-                                    dont_copy,
+                                    vm_flags,
                                 },
                                 || {
                                     // SAFETY: VMA -> shared transactions are held;
@@ -1102,7 +1116,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     replace: destructive_fixed,
                                     zero_from: None,
                                     provenance: provenance.clone(),
-                                    dont_copy: false,
+                                    vm_flags: narf_filesystem::MmapVmFlags::default(),
                                 },
                                 || {
                                     // SAFETY: VMA -> shared transactions are held
@@ -1444,7 +1458,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         replace: destructive_fixed,
                         zero_from: None,
                         provenance: provenance.clone(),
-                        dont_copy: false,
+                        vm_flags: narf_filesystem::MmapVmFlags::default(),
                     },
                     || {
                         // SAFETY: VMA -> shared transactions are held and the
@@ -1514,7 +1528,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         replace: destructive_fixed,
                         zero_from: None,
                         provenance: provenance.clone(),
-                        dont_copy: false,
+                        vm_flags: narf_filesystem::MmapVmFlags::default(),
                     },
                     || {
                         // SAFETY: the VMA transaction and owner bucket remain
