@@ -2557,6 +2557,21 @@ enum PinRefusal {
     Absent,
     /// Its leaf does not let a store through, though the mapping does.
     WriteProtected,
+    /// A pin to read a private page that others map too: the pin would not
+    /// see this process's next store (`gup_must_unshare`).
+    Shared,
+}
+
+/// Whether a private page is this mapping's alone (`PageAnonExclusive`): no
+/// reference to it but the mapping's, its pins and the swap cache's.
+fn anon_exclusive(phys: PhysAddr) -> bool {
+    let count = crate::frame::cow::count(phys);
+    let pins = crate::frame::cow::pin_count(phys);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let cached = crate::swap::cache_refs(phys).unwrap_or(0);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let cached = 0;
+    count.saturating_sub(pins).saturating_sub(cached) <= 1
 }
 
 /// A retained base-page view of resident user RAM. This is a lifetime hold,
@@ -16999,8 +17014,19 @@ impl AddressSpace {
     /// The access is the running thread's, whose address space this is, so its
     /// protection keys have to permit it (`check_vma_flags`:
     /// `arch_vma_access_permitted`). See [`Self::pin_user_page_remote`].
+    ///
+    /// A pin to read a private page that a fork child maps too first gives this
+    /// process its own copy (`gup_must_unshare`, `FAULT_FLAG_UNSHARE`), so that
+    /// what the holder reads is what this process writes from then on.
     pub fn pin_user_page(&self, vaddr: VirtAddr, access: PageAccess) -> Option<UserPagePin> {
-        self.pin_page(vaddr, access, false)
+        self.pin_page(vaddr, access, false, true)
+    }
+
+    /// [`Self::pin_user_page`] as `get_user_pages` does it (`FOLL_GET`): a
+    /// reference for a short while, as `iov_iter_get_pages2` takes for a pipe.
+    /// A page shared with a fork child stays shared.
+    pub fn get_user_page(&self, vaddr: VirtAddr, access: PageAccess) -> Option<UserPagePin> {
+        self.pin_page(vaddr, access, false, false)
     }
 
     /// [`Self::pin_user_page`] with `FOLL_REMOTE`: for somebody else than a
@@ -17008,16 +17034,22 @@ impl AddressSpace {
     /// (`hmm_range_fault` with `FAULT_FLAG_REMOTE`). Protection keys are a
     /// thread's rights to its own memory, and say nothing about this access.
     pub fn pin_user_page_remote(&self, vaddr: VirtAddr, access: PageAccess) -> Option<UserPagePin> {
-        self.pin_page(vaddr, access, true)
+        self.pin_page(vaddr, access, true, true)
     }
 
-    /// `__get_user_pages` for one page.
-    fn pin_page(&self, vaddr: VirtAddr, access: PageAccess, remote: bool) -> Option<UserPagePin> {
+    /// `__get_user_pages` for one page; `pin` is `FOLL_PIN`.
+    fn pin_page(
+        &self,
+        vaddr: VirtAddr,
+        access: PageAccess,
+        remote: bool,
+        pin: bool,
+    ) -> Option<UserPagePin> {
         loop {
             // `faultin_page`, and look again: whatever took the page (reclaim)
             // or the write access to it away (fork, clear_refs, writeback) can
             // do so again until the page is pinned.
-            match self.try_pin_user_page(vaddr, access, remote) {
+            match self.try_pin_user_page(vaddr, access, remote, pin) {
                 Ok(pin) => return Some(pin),
                 Err(PinRefusal::Unpinnable) => return None,
                 Err(_) if self.root.raw() == 0 => return None,
@@ -17035,6 +17067,14 @@ impl AddressSpace {
                         return None;
                     }
                 }
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                Err(PinRefusal::Shared) => {
+                    let page = VirtAddr::new(vaddr.raw() & !0xFFF);
+                    // `FAULT_FLAG_UNSHARE`: a copy that keeps the leaf's rights
+                    // and the page's state, as `wp_page_copy` makes it for an
+                    // unshare. SAFETY: as above.
+                    unsafe { self.cow_split_mode(page, true) }.ok()?;
+                }
                 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 Err(_) => return None,
             }
@@ -17049,6 +17089,7 @@ impl AddressSpace {
         vaddr: VirtAddr,
         access: PageAccess,
         remote: bool,
+        pin: bool,
     ) -> Result<UserPagePin, PinRefusal> {
         let permitted = |perms: RegionPerms| {
             perms.contains(RegionPerms::READ)
@@ -17076,6 +17117,15 @@ impl AddressSpace {
             let phys = region.backing_at(index);
             if phys.raw() == 0 {
                 return Err(PinRefusal::Absent);
+            }
+            // `gup_must_unshare`: `FOLL_PIN` without `FOLL_WRITE` on an
+            // anonymous page that is not exclusive.
+            if pin
+                && !access.stores(region.perms)
+                && !region.perms.contains(RegionPerms::SHARED)
+                && !anon_exclusive(phys)
+            {
+                return Err(PinRefusal::Shared);
             }
             // A page that swap is about to take has no leaf, and was nobody
             // else's (`swap_out_private_batch`).

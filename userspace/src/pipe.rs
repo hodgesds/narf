@@ -353,7 +353,7 @@ pub(crate) fn vmsplice_into(
             // `iov_iter_get_pages2`: faults the page in and retains its
             // current backing under the memory subsystem's ownership lock.
             let pin = address_space
-                .pin_user_page(
+                .get_user_page(
                     narf_memory::VirtAddr::new(address),
                     narf_memory::PageAccess::Read,
                 )
