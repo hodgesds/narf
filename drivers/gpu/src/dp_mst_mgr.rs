@@ -643,6 +643,6 @@ pub async fn write_payload<A: MstAux>(
     Err(MstError::PayloadTable)
 }
 
-#[cfg(feature = "kernel-test")]
+#[cfg(any(test, feature = "kernel-test"))]
 #[path = "dp_mst_mgr_tests.rs"]
 pub(crate) mod tests;

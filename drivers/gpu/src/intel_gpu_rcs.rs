@@ -2316,7 +2316,7 @@ impl SharedArena {
     }
 
     /// The PTE `free` writes over a cleared range (see `GgttArena::cleared_pte`).
-    #[cfg(feature = "kernel-test")]
+    #[cfg(any(test, feature = "kernel-test"))]
     pub(crate) fn cleared_pte(&self) -> u64 {
         self.inner.lock().cleared_pte()
     }
