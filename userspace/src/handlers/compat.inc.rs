@@ -8275,6 +8275,11 @@ const SIGQUEUE_BUCKETS: usize = 64;
 #[repr(align(64))]
 struct SigqueueBucket {
     values: narf_lib::sync::IrqSafeSpinLock<Option<SigqueueMap>>,
+    /// What a signal raised without a siginfo from a timer interrupt costs its
+    /// user, while it is pending (`sigqueue_alloc` of a `SEND_SIG_PRIV` signal),
+    /// by pending set and signal. A row is made when a timer is set, so that the
+    /// interrupt allocates nothing. Taken with `values` held.
+    bare: narf_lib::sync::IrqSafeSpinLock<BTreeMap<(u64, u32), Option<crate::ucounts::Charge>>>,
     /// Changes under the lock.
     next_place: AtomicU64,
 }
@@ -8283,6 +8288,7 @@ impl SigqueueBucket {
     const fn new() -> Self {
         Self {
             values: narf_lib::sync::IrqSafeSpinLock::new(None),
+            bare: narf_lib::sync::IrqSafeSpinLock::new(BTreeMap::new()),
             // 0 is the front: `requeue_siginfo`.
             next_place: AtomicU64::new(1),
         }
@@ -8300,6 +8306,8 @@ fn sigqueue_bucket(task: u64) -> usize {
 fn sigqueue_clear() {
     for bucket in &SIGQUEUE_INFO {
         *bucket.values.lock() = Some(BTreeMap::new());
+        let bare = core::mem::take(&mut *bucket.bare.lock());
+        drop(bare);
     }
 }
 
@@ -8370,6 +8378,47 @@ impl PendingQueue {
 
     pub(crate) fn clear(&self, signum: u32) {
         let _ = pending_signal_bits_update_existing(self.key, |slot| *slot &= !sig_bit(signum));
+        drop(self.take_bare(signum));
+    }
+
+    /// Make room for the charge of `signum` raised from a timer interrupt
+    /// ([`Self::raise_bare`]).
+    pub(crate) fn reserve_bare(&self, signum: u32) {
+        let bucket = &SIGQUEUE_INFO[sigqueue_bucket(self.key)];
+        bucket.bare.lock().entry((self.key, signum)).or_insert(None);
+    }
+
+    /// [`Self::raise`] from a timer interrupt for a thread of `user`: unless it
+    /// is pending already, the signal counts for that user (`SigQ`) until it is
+    /// taken or discarded. Never allocates and never drops a reference.
+    pub(crate) fn raise_bare(
+        &self,
+        signum: u32,
+        user: impl FnOnce() -> Option<crate::ucounts::Ucounts>,
+    ) -> Option<bool> {
+        let (was_empty, was_set) = pending_signal_bits_update_existing(self.key, |slot| {
+            let was = *slot;
+            *slot |= sig_bit(signum);
+            (was == 0, was & sig_bit(signum) != 0)
+        })?;
+        if !was_set {
+            let bucket = &SIGQUEUE_INFO[sigqueue_bucket(self.key)];
+            let mut bare = bucket.bare.lock();
+            if let Some(slot @ None) = bare.get_mut(&(self.key, signum)) {
+                // The limit does not hold for the kernel's own signals.
+                *slot = user().and_then(|user| user.charge(crate::ucounts::Counted::Signals, None));
+            }
+        }
+        Some(was_empty)
+    }
+
+    /// The charge of a pending `signum` that was raised bare, which is taken now
+    /// or discarded.
+    #[must_use]
+    fn take_bare(&self, signum: u32) -> Option<crate::ucounts::Charge> {
+        let bucket = &SIGQUEUE_INFO[sigqueue_bucket(self.key)];
+        let mut bare = bucket.bare.lock();
+        bare.get_mut(&(self.key, signum)).and_then(Option::take)
     }
 
     /// `__send_signal_locked` from `legacy_queue` on: queue `info`, unless
@@ -8574,6 +8623,10 @@ pub(crate) fn take_signal_at(key: u64, set: u64, now: Option<u64>) -> Option<Sig
         Turn::Bare => None,
         Turn::Sender => queue.pop(signum),
     };
+    let bare = match info {
+        None => queue.take_bare(signum),
+        Some(_) => None,
+    };
     // Still queued → keep the bit, so that the next wait gets the next one.
     // Under the lock, so a concurrent sender's store+set is fully ordered
     // against this.
@@ -8581,6 +8634,7 @@ pub(crate) fn take_signal_at(key: u64, set: u64, now: Option<u64>) -> Option<Sig
         queue.clear(signum);
     }
     drop(queue);
+    drop(bare);
     // After the bit was cleared: restarted before, ITIMER_REAL could expire and
     // have its new SIGALRM taken for the old one, and then nothing would restart
     // it again.
@@ -9449,9 +9503,21 @@ pub(crate) fn release_shared_pending(task: u64) {
     pending_signal_bits_remove(key);
     signal_bits_remove(&SIGNAL_READABLE_GEN, key);
     signal_bits_remove(&SIGNAL_RAISE_GEN, key);
-    if let Some(m) = SIGQUEUE_INFO[sigqueue_bucket(key)].values.lock().as_mut() {
+    let bucket = &SIGQUEUE_INFO[sigqueue_bucket(key)];
+    let mut values = bucket.values.lock();
+    if let Some(m) = values.as_mut() {
         m.retain(|&(k, _), _| k != key);
     }
+    let mut bare = alloc::vec::Vec::new();
+    bucket.bare.lock().retain(|&(k, _), charge| match k == key {
+        true => {
+            bare.push(charge.take());
+            false
+        }
+        false => true,
+    });
+    drop(values);
+    drop(bare);
 }
 
 /// Discard every pending instance of `signum` for `task`'s whole thread
@@ -12126,6 +12192,12 @@ pub fn ensure_signal_pending_slot(task: u64) {
     // Process-directed timer signals (ITIMER_*, SIGEV_SIGNAL) are raised on the
     // group's shared set from IRQ context: seed those rows too.
     let shared = shared_pending_key(task);
+    let queue = PendingQueue::lock(shared);
+    // SIGALRM, SIGVTALRM and SIGPROF of the interval timers.
+    for signum in [14, 26, 27] {
+        queue.reserve_bare(signum);
+    }
+    drop(queue);
     let _ = pending_signal_bits_update(shared, |_| {});
     let _ = signal_bits_update(&SIGNAL_READABLE_GEN, shared, |_| {});
     let _ = signal_bits_update(&SIGNAL_RAISE_GEN, shared, |_| {});
@@ -12146,11 +12218,8 @@ pub fn raise_group_signal_irq(task: u64, signum: u32) -> bool {
         return false;
     }
     let key = shared_pending_key(task);
-    let Some(was_empty) = pending_signal_bits_update_existing(key, |slot| {
-        let was_empty = *slot == 0;
-        *slot |= sig_bit(signum);
-        was_empty
-    }) else {
+    let raised = PendingQueue::lock(key).raise_bare(signum, || crate::cred::ucounts_irq(task));
+    let Some(was_empty) = raised else {
         return false;
     };
     irq_signal_notify(task, key, false, signum, was_empty);

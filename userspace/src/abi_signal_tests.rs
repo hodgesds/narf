@@ -2353,6 +2353,63 @@ kernel_test_in!(
     smoke_abi_signal_rlimit_sigpending_is_per_user
 );
 
+/// A signal that an interval timer raises in its interrupt counts for the user
+/// while it is pending, as Linux's `sigqueue_alloc` of a `SEND_SIG_PRIV` signal
+/// does, beyond RLIMIT_SIGPENDING too (`SigQ`).
+fn smoke_abi_signal_itimer_signal_counts_for_the_user() -> TestResult {
+    use crate::abi_timer_signal_tests::{int, take};
+    use crate::handlers::{
+        __test_set_fsids, __test_set_rlimit, __test_signal_reset, ensure_signal_pending_slot,
+        flush_group_pending_signal, raise_group_signal_irq, release_shared_pending,
+    };
+    use crate::ucounts::{Counted, Ucounts};
+    const USER: u32 = 4331;
+    const RLIMIT_SIGPENDING: usize = 11;
+    const SIGVTALRM: u32 = 26;
+    const SIGPROF: u32 = 27;
+    const SI_KERNEL: i32 = 0x80;
+    with_setup(|| {
+        __test_set_fsids(FAKE_TASK, USER, USER);
+        let user = Ucounts::of(0, USER, None);
+        let queued = || user.get(Counted::Signals);
+        if !__test_set_rlimit(FAKE_TASK, RLIMIT_SIGPENDING, 0, 0) {
+            return Err("could not set RLIMIT_SIGPENDING");
+        }
+        ensure_signal_pending_slot(FAKE_TASK);
+        if !raise_group_signal_irq(FAKE_TASK, SIGPROF) || queued() != 1 {
+            return Err("a pending SIGPROF of a timer does not count");
+        }
+        // Pending already, it is not sent again.
+        if !raise_group_signal_irq(FAKE_TASK, SIGPROF) || queued() != 1 {
+            return Err("a signal that was pending already counted twice");
+        }
+        let taken = take(SIGPROF).ok_or("SIGPROF was lost")?;
+        if int(&taken, 8) != SI_KERNEL || queued() != 0 {
+            return Err("a signal that was taken still counts");
+        }
+        if !raise_group_signal_irq(FAKE_TASK, SIGVTALRM) || queued() != 1 {
+            return Err("a pending SIGVTALRM of a timer does not count");
+        }
+        flush_group_pending_signal(FAKE_TASK, SIGVTALRM);
+        if queued() != 0 {
+            return Err("a signal that was discarded still counts");
+        }
+        if !raise_group_signal_irq(FAKE_TASK, SIGPROF) || queued() != 1 {
+            return Err("SIGPROF does not count again");
+        }
+        release_shared_pending(FAKE_TASK);
+        if queued() != 0 {
+            return Err("the signals of a process that is gone still count");
+        }
+        __test_signal_reset();
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_signal_itimer_signal_counts_for_the_user
+);
+
 /// A standard signal that is pending already is not sent again: the first
 /// siginfo stays (`legacy_queue`).
 fn smoke_abi_signal_pending_standard_signal_keeps_its_siginfo() -> TestResult {

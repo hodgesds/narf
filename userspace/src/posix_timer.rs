@@ -700,7 +700,9 @@ fn raise_sigalrm(signal: Destination) {
     if signal.ignored() {
         return;
     }
-    let pending = PendingQueue::lock(signal.key).raise(signal.signum);
+    // `kill_pid_info` sends to the leader, whose user it counts for.
+    let user = || crate::cred::ucounts_irq(signal.target);
+    let pending = PendingQueue::lock(signal.key).raise_bare(signal.signum, user);
     if let Some(was_empty) = pending {
         signal.notify(was_empty);
     }

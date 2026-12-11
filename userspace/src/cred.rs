@@ -199,6 +199,16 @@ pub(crate) fn read<R>(task: u64, read: impl Fn(&Cred) -> R) -> R {
     .unwrap_or_else(|| read(&INIT_CRED))
 }
 
+/// The user that `task` counts for (`task_ucounts`), from an interrupt: no
+/// reference to the task or its credential is taken. `None` if it is gone.
+pub(crate) fn ucounts_irq(task: u64) -> Option<Ucounts> {
+    crate::task::with_task_ref(task, |t| {
+        let slot = t.cred.0.lock();
+        slot.cred.as_deref().unwrap_or(&INIT_CRED).ucounts.clone()
+    })
+    .or_else(|| with_unbound(|unbound| Some(unbound.get(&task)?.ucounts.clone())).flatten())
+}
+
 /// The supplementary groups of `task`.
 pub(crate) fn groups(task: u64) -> Option<Arc<[u32]>> {
     get(task)?.groups.clone()
