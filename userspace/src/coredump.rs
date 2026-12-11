@@ -545,7 +545,7 @@ fn dump_len(r: &narf_memory::address_space::Region, filters: u32) -> u64 {
         return r
             .phys
             .indexed()
-            .rfind(|(_, phys)| phys.raw() != 0)
+            .rfind(|(_, phys)| phys.raw() != 0 && !narf_memory::frame::is_zero_page(**phys))
             .map_or(0, |(idx, _)| {
                 ((idx as u64) + 1).saturating_mul(4096).min(r.len)
             });
@@ -1056,8 +1056,12 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
 
             // Only System RAM is covered by the kernel direct map; any other
             // frame (device memory that slipped past `dump_len`) is written
-            // as zeros instead of dereferenced.
-            if phys != PhysAddr::new(0) && narf_memory::frame::is_system_ram(phys) {
+            // as zeros instead of dereferenced. The zero page is a hole, as
+            // `FOLL_DUMP` makes it one (`get_dump_page`).
+            if phys != PhysAddr::new(0)
+                && !narf_memory::frame::is_zero_page(phys)
+                && narf_memory::frame::is_system_ram(phys)
+            {
                 // SAFETY: phys is a System RAM frame, covered by the direct map.
                 let ptr = phys.kernel_ptr::<u8>();
                 // SAFETY: reading chunk_len <= 4096 from page is safe.

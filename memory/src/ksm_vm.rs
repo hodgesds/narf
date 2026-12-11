@@ -106,7 +106,10 @@ impl AddressSpace {
             .collect()
     }
 
-    /// The first resident page at or after `from` in a mergeable region.
+    /// The first resident page at or after `from` in a mergeable region. The
+    /// zero page is no page to merge (`vm_normal_page`); it is reported only
+    /// where KSM put it, which its dirty state tells (`is_ksm_zero_pte`), so
+    /// that the scan can count it (`ksm_zero_pages`).
     pub(crate) fn ksm_next_page(&self, from: u64) -> KsmCursor {
         let g = self.regions.lock();
         let mut budget = SLOT_BUDGET;
@@ -126,6 +129,9 @@ impl AddressSpace {
                 if phys.raw() == 0 || g.swap_pages.contains(&va) || g.guard_pages.contains(&va) {
                     continue;
                 }
+                if crate::frame::is_zero_page(*phys) && !r.marks_at(i).contains(PageMarks::DIRTY) {
+                    continue;
+                }
                 return KsmCursor::Page(va, *phys);
             }
         }
@@ -140,7 +146,7 @@ impl AddressSpace {
             return None;
         }
         let phys = *r.phys.get(((va - r.base.as_u64()) >> 12) as usize)?;
-        (phys.raw() != 0).then_some(phys)
+        (phys.raw() != 0 && !crate::frame::is_zero_page(phys)).then_some(phys)
     }
 
     /// `write_protect_page`: take a frame reference on `expected`, the page
@@ -253,11 +259,24 @@ impl AddressSpace {
             return false;
         };
         // The merged page is dirty from `try_to_merge_one_page` on, and the
-        // pte that `replace_page` makes for it has no soft-dirty bit.
-        let marks = PageMarks::YOUNG.with(PageMarks::DIRTY);
+        // pte that `replace_page` makes for it has no soft-dirty bit. That of
+        // the zero page is made dirty, which marks it KSM's, and with it
+        // soft-dirty (`pte_mkdirty`).
+        let marks = if crate::frame::is_zero_page(kpage) {
+            PageMarks::YOUNG
+                .with(PageMarks::DIRTY)
+                .with(PageMarks::SOFT_DIRTY)
+        } else {
+            PageMarks::YOUNG.with(PageMarks::DIRTY)
+        };
         r.publish_backing(idx, kpage, marks);
         crate::rmap::remove(old, self.root, VirtAddr::new(va));
         crate::rmap::add(kpage, self.root, VirtAddr::new(va));
+        // `replace_page` with the zero page: `dec_mm_counter`, it is no page
+        // of the mapping's.
+        if crate::frame::is_zero_page(kpage) {
+            g.acct.sub_resident(perms, 1);
+        }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let page = VirtAddr::new(va);
@@ -283,8 +302,8 @@ impl AddressSpace {
     }
 
     /// `break_ksm` over `[lo, hi)`: give every page that maps a frame
-    /// `is_ksm` names a private copy (an unsharing COW split), whatever the
-    /// mapping's write permission.
+    /// `is_ksm` names, with its marks, a private copy (an unsharing COW
+    /// split), whatever the mapping's write permission.
     ///
     /// # Safety
     /// As [`Self::cow_split_mode`] and [`Self::remap_page`].
@@ -292,7 +311,7 @@ impl AddressSpace {
         &self,
         lo: u64,
         hi: u64,
-        is_ksm: impl Fn(PhysAddr) -> bool,
+        is_ksm: impl Fn(PhysAddr, PageMarks) -> bool,
     ) -> Result<(), AddressSpaceError> {
         let mut pages = Vec::new();
         {
@@ -305,7 +324,7 @@ impl AddressSpace {
                 let first = (lo.saturating_sub(base) >> 12) as usize;
                 let end = ((hi.min(base.saturating_add(r.len)) - base) >> 12) as usize;
                 for (i, phys) in r.phys.indexed_range(first, end) {
-                    if phys.raw() != 0 && is_ksm(*phys) {
+                    if phys.raw() != 0 && is_ksm(*phys, r.marks_at(i)) {
                         pages.push(base + ((i as u64) << 12));
                     }
                 }

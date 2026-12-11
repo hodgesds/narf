@@ -31,7 +31,8 @@ pub(super) fn mlock_errno(error: narf_memory::AddressSpaceError) -> i64 {
         | narf_memory::AddressSpaceError::Pinned
         | narf_memory::AddressSpaceError::SharedMapping
         | narf_memory::AddressSpaceError::CowShared
-        | narf_memory::AddressSpaceError::NoDemotionTarget => EAGAIN,
+        | narf_memory::AddressSpaceError::NoDemotionTarget
+        | narf_memory::AddressSpaceError::ZeroPage => EAGAIN,
     }
 }
 

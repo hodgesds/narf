@@ -15,6 +15,8 @@ fn move_status(error: narf_memory::AddressSpaceError) -> i32 {
         AddressSpaceError::CowShared | AddressSpaceError::SharedMapping => EACCES,
         AddressSpaceError::InvalidNode => EINVAL,
         AddressSpaceError::Pinned => EBUSY,
+        // `__add_folio_for_migration`: `is_zero_folio` is -EFAULT.
+        AddressSpaceError::ZeroPage => EFAULT,
         _ => ENOMEM,
     };
     -errno as i32
@@ -192,6 +194,8 @@ fn page_status(as_ref: &AddressSpace, va: u64) -> i32 {
     match as_ref.page_backing(VirtAddr::new(va & !0xFFF)) {
         None => -EFAULT as i32,
         Some((_, phys)) if phys.raw() == 0 => -ENOENT as i32,
+        // `do_pages_stat_array`: the zero page is no page of the mapping's.
+        Some((_, phys)) if narf_memory::frame::is_zero_page(phys) => -EFAULT as i32,
         Some((_, phys)) => numa_node_for_phys(phys.raw()) as i32,
     }
 }

@@ -292,7 +292,7 @@ impl AddressSpace {
         let cached = u64::from(crate::swap::in_swap_cache(frame));
         let stable = u64::from(crate::ksm::is_merged(frame));
         !crate::frame::cow::is_pinned(frame)
-            && !crate::ksm::is_zero_page(frame)
+            && !crate::frame::is_zero_page(frame)
             && !table.cow_pages.contains_key(&va)
             && u64::from(crate::frame::cow::count(frame)) <= mapped + cached + stable
     }

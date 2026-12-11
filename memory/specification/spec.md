@@ -203,6 +203,11 @@ pub fn lowmem_reserve_pages() -> u64;
 /// bounded no-allocation cache/zone publication, while alternative allocators
 /// retain the scalar default.
 pub fn free_frame_batch(frames: &[PhysFrame]);
+/// The zero page (`ZERO_PAGE()`): one zeroed frame taken on first use and
+/// never freed; `None` only if that first allocation fails. `free_frame` and
+/// every batch free pass it over; see `demand_alloc_page_for_fault`.
+pub fn zero_page() -> Option<PhysAddr>;
+pub fn is_zero_page(phys: PhysAddr) -> bool;                // is_zero_pfn
 /// Internal final-owner path: caller proves every frame is uniquely owned and
 /// absent from COW/page-table registries, allowing allocator implementations
 /// to bypass shared-owner lookups.
@@ -557,7 +562,13 @@ pub fn install_policy_nodes_hook(f: fn() -> Option<u64>); // nr_hugepages_mempol
 // COW-shared frame write-protected in every mapping, plus one reference
 // held by the stable tree, so a write always splits it. The frame's
 // `page_flags` word says it is a KSM page (`folio_test_ksm`), readable
-// with no lock, since ksmd takes region locks with its state held. A KSM
+// with no lock, since ksmd takes region locks with its state held. With
+// `use_zero_pages` a page of zeros is merged into the zero page
+// (`try_to_merge_with_zero_page`), whose leaf is then marked dirty
+// (`is_ksm_zero_pte`) and soft-dirty, and the page leaves the mapping's RSS
+// (`replace_page`); ksmd counts such leaves (`ksm_zero_pages`, also the
+// ones fork copied, at its next scan of them) and unmerging copies only
+// them, never a zero page that a load mapped. A KSM
 // page goes to swap like any other: swap_out_private_batch unmaps every
 // mapping (they are in the reverse map, as `rmap_walk_ksm` finds them),
 // and once none is left the stable tree forgets the page
@@ -648,7 +659,8 @@ impl UserPagePin {
 /// keeps aliasing the parent's memory and never a frame shared with the child
 /// (the CVE-2020-29374 class), even across a later mprotect(PROT_WRITE).
 /// Physical migration to another node rejects pinned backing with
-/// AddressSpaceError::Pinned (move_pages reports per-page EBUSY).
+/// AddressSpaceError::Pinned (move_pages reports per-page EBUSY), and the
+/// zero page with AddressSpaceError::ZeroPage (EFAULT).
 /// Reclaim and compaction never move or drop a pinned base page (Linux
 /// folio_maybe_dma_pinned; NARF's pin count is exact, `cow::is_pinned`):
 ///   - swap_out_private_batch skips it and swaps the rest of the batch; the
@@ -1080,8 +1092,8 @@ impl AddressSpace {
     /// entries, the TLBs are flushed, the mappings' references dropped, and
     /// the pages written and freed. Returns the frames freed. A KSM page goes
     /// from every mapping and then from the stable tree. Pinned and
-    /// copy-in-progress pages stay, and so does the page KSM merges zero
-    /// pages into. A page whose write fails stays in the swap cache, with its
+    /// copy-in-progress pages stay, and so does the zero page. A page whose
+    /// write fails stays in the swap cache, with its
     /// swap entries.
     pub unsafe fn swap_out_private_batch(
         &self,
@@ -1142,6 +1154,11 @@ impl AddressSpace {
     /// `AddressSpaceError::GuardPage` (`VM_FAULT_SIGSEGV`, delivered as
     /// SIGSEGV/SEGV_MAPERR; a kernel user copy over it is EFAULT) and is never
     /// backed, swapped in, or remapped while the marker stands.
+    ///
+    /// `demand_alloc_page` is the kernel's own backing of a page: always a
+    /// page of its own, never the zero page. A fault, populate, GUP and a
+    /// remote access go through `demand_alloc_page_for_fault` and the
+    /// population paths, which follow Linux's zero-page rule (below).
     pub unsafe fn demand_alloc_page(
         &self,
         vaddr: VirtAddr,
@@ -1159,6 +1176,42 @@ impl AddressSpace {
     /// `access` says whether the fault was a load or a store: a store to a
     /// writable page gets a writable, dirty leaf at once and does not fault
     /// again; `demand_alloc_page` is a load.
+    ///
+    /// **The zero page** (`do_anonymous_page`). A load (`PageAccess::Read`,
+    /// `Around`, and `Populate` where population does not store) from
+    /// private anonymous write-back memory (not `SHARED`, `FILE_DEMAND`,
+    /// `SYSV_SHM`, `LOCK_EXEMPT` or `EXTERNAL_REFS`) maps
+    /// `frame::zero_page()` read-only instead of a page of its own; a store,
+    /// forced or not, never does. Region.phys names the zero page like any
+    /// other frame, so the leaf↔backing invariant and every path keyed on
+    /// it (munmap, mprotect, mremap, fork, teardown) handle it unchanged,
+    /// while `frame::is_zero_page` (`is_zero_pfn`) makes every consumer of
+    /// the frame treat it as `vm_normal_page` NULL: `free_frame` and the
+    /// batch frees never free it; `cow::count` reports it shared
+    /// (`ZERO_PAGE_REFS`) and its increments, decrements, pins and fork
+    /// retains keep no count (`try_grab_folio` does not pin it); `rmap`
+    /// keeps no owner for it; it is in no RSS (`resident_count`, the fault,
+    /// batch, munmap and DONTNEED paths); no leaf of it is ever writable
+    /// (`user_page_writable`, `user_leaf_flags`), so the first store copies
+    /// it (`cow_split_mode`, `wp_page_copy`, adding the copy to RSS), and a
+    /// forced remote write copies it first (`write_needs_private_copy`).
+    /// MADV_FREE, MADV_COLD/PAGEOUT, swap, NUMA hinting, numa_maps,
+    /// migration (`AddressSpaceError::ZeroPage`: move_pages `-EFAULT`,
+    /// mbind/migrate_pages skip it), compaction (no owner: unmovable) and
+    /// KSM's scan pass it by; pagemap reports it present with its frame and
+    /// `PageView::SPECIAL` (never exclusive, not in smaps Rss); a coredump
+    /// writes it as a hole (`FOLL_DUMP`). mlock and `MAP_POPULATE` of a
+    /// private writable mapping break it (`populate_vma_page_range` with
+    /// `FOLL_WRITE`); `pin_user_page` pins are long-term
+    /// (`FOLL_LONGTERM`, DRM userptr), so a read pin unshares it as
+    /// `gup_must_unshare` does in a COW mapping.
+    ///
+    /// It is one frame of RAM taken from the allocator the first time it is
+    /// asked for and never returned, rather than `empty_zero_page` in the
+    /// kernel image, so that the user leaf maps ordinary user RAM with no
+    /// kernel-image domain tag or attribute; the special leaf Linux makes
+    /// with `pte_mkspecial` is the region's backing plus `is_zero_page`.
+    /// NARF has no anonymous THP, so there is no huge zero folio.
     ///
     /// pub unsafe fn demand_alloc_page_for_fault(
     ///     &self,

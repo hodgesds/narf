@@ -2063,7 +2063,8 @@ the mm of the task `pid` names (`find_mm_struct`, `kernel_migrate_pages`): the
 caller's for 0 or a thread of its own process, another process's when
 `ptrace_may_access(PTRACE_MODE_READ_REALCREDS)` allows it, `EINVAL` for a task
 without one. `move_pages(2)` reports the node of each page (`-EFAULT` where no
-mapping is, `-ENOENT` where no page is) and can move resident private pages to
+mapping is or the zero page is mapped, `-ENOENT` where no page is) and can
+move resident private pages (not the zero page: `-EFAULT`) to
 another node; a node that is no node ends the call with `ENODEV` and one the
 target's cpuset does not allow with `EACCES`, after the pages before it, and
 the statuses after it are left as they were. Only pages that were found and
@@ -3212,7 +3213,9 @@ Userspace core dumps honor `RLIMIT_CORE` and, like Linux `vma_dump_size` for
 `VM_IO`/`VM_PFNMAP`, write no bytes for device mappings (regions carrying a
 non-write-back memory type, such as DRM VRAM BAR mappings): their `PT_LOAD`
 keeps `p_memsz` with `p_filesz = 0`. A page whose frame is not System RAM is
-written as zeros, never read through the direct map. Core dumps emit ELF64
+written as zeros, never read through the direct map, and the zero page is a
+hole (`get_dump_page` with `FOLL_DUMP`), also when trimming a dump to its
+last backed page. Core dumps emit ELF64
 metadata with
 `PT_NOTE` data immediately after the ELF header, before the VMA program-header
 table. Metadata is prepared as one sequential buffer and emitted in at most 64-KiB

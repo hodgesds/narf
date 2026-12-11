@@ -103,6 +103,10 @@ fn write_needs_private_copy(perms: RegionPerms, phys: PhysAddr) -> bool {
     if perms.contains(RegionPerms::SHARED) {
         return false;
     }
+    // The zero page is never written: the store copies it (`wp_page_copy`).
+    if crate::frame::is_zero_page(phys) {
+        return true;
+    }
     if perms.contains(RegionPerms::WRITE) && !perms.contains(RegionPerms::COW) {
         return false;
     }
@@ -285,7 +289,13 @@ impl AddressSpace {
                     // SAFETY: forwarded caller contract; the demand path is
                     // the one a hardware fault on this page would take.
                     let filled = unsafe {
-                        self.demand_page_in(VirtAddr::new(page), wanted, access.force, 0)
+                        self.demand_page_in(
+                            VirtAddr::new(page),
+                            wanted,
+                            access.force,
+                            0,
+                            super::ZeroPage::ForLoads,
+                        )
                     };
                     if filled.is_err() {
                         return false;

@@ -170,3 +170,102 @@ fn smoke_ksm_merge_cow_unmerge() -> TestResult {
     }
 }
 kernel_test_in!("memory/ksm", smoke_ksm_merge_cow_unmerge);
+
+/// `use_zero_pages`: KSM maps the zero page in place of a page of zeros and
+/// counts it (`ksm_zero_pages`), takes it out of RSS (`replace_page`), and
+/// unmerging gives back pages of their own; a zero page that a load mapped
+/// is no KSM page and stays.
+fn ksm_zero_page_checks(aspace: &Arc<AddressSpace>) -> Result<(), &'static str> {
+    let (a, b, c) = (BASE, BASE + 4096, BASE + 8192);
+    let zero = crate::frame::zero_page().ok_or("no zero page")?;
+    // SAFETY: a live root; `c` lies in its lazy region.
+    unsafe { aspace.demand_alloc_page_for_fault(VirtAddr::new(c), crate::PageAccess::Read, 0) }
+        .map_err(|_| "load fault failed")?;
+    if mapped(aspace, c) != Some(zero) {
+        return Err("a load did not map the zero page");
+    }
+    if ksm::madvise(aspace, BASE, 3 * 4096, true).is_err() {
+        return Err("MADV_MERGEABLE failed");
+    }
+    let merged = || mapped(aspace, a) == Some(zero) && mapped(aspace, b) == Some(zero);
+    if !scan_until(4, merged) {
+        return Err("pages of zeros were not merged into the zero page");
+    }
+    if !scan_until(2, || ksm::stats().ksm_zero_pages == 2) {
+        return Err("ksm_zero_pages does not count the two merged pages alone");
+    }
+    if ksm::mm_stat(aspace.identity()).zero_pages != 2 {
+        return Err("ksm_stat does not count the two merged pages alone");
+    }
+    if aspace.memory_stats().resident_pages != 0 {
+        return Err("the merged zero pages still count in RSS");
+    }
+    if ksm::madvise(aspace, BASE, 3 * 4096, false).is_err() {
+        return Err("MADV_UNMERGEABLE failed");
+    }
+    let own = |va| mapped(aspace, va).is_some_and(|phys| phys != zero);
+    if !own(a) || !own(b) || mapped(aspace, c) != Some(zero) {
+        return Err("unmerging did not break exactly the KSM zero pages");
+    }
+    if aspace.memory_stats().resident_pages != 2 {
+        return Err("the unmerged pages are not counted again");
+    }
+    if !scan_until(2, || ksm::stats().ksm_zero_pages == 0) {
+        return Err("ksm_zero_pages outlived the unmerge");
+    }
+    Ok(())
+}
+
+fn smoke_ksm_use_zero_pages() -> TestResult {
+    // SAFETY: paging and the frame allocator are up in kernel tests.
+    let aspace = match unsafe { AddressSpace::new_for_user() } {
+        Ok(a) => Arc::new(a),
+        Err(_) => return TestResult::Skip("AddressSpace::new_for_user not available"),
+    };
+    let mut frames = [PhysAddr::new(0); 2];
+    for f in frames.iter_mut() {
+        let Ok(frame) = crate::frame::alloc_user_frame() else {
+            return TestResult::Fail("alloc_user_frame");
+        };
+        *f = frame.start_address();
+        fill(*f, 0);
+    }
+    let perms = RegionPerms::READ | RegionPerms::WRITE | RegionPerms::ANON_MERGEABLE;
+    if aspace
+        .map_region(Region {
+            base: VirtAddr::new(BASE),
+            len: 2 * 4096,
+            perms,
+            phys: alloc::vec![frames[0], frames[1]].into(),
+        })
+        .is_err()
+    {
+        return TestResult::Fail("map_region");
+    }
+    // SAFETY: the test owns this address space.
+    if unsafe { aspace.materialize() }.is_err() {
+        return TestResult::Fail("materialize");
+    }
+    if aspace
+        .map_region(Region {
+            base: VirtAddr::new(BASE + 2 * 4096),
+            len: 4096,
+            perms,
+            phys: alloc::vec![PhysAddr::new(0)].into(),
+        })
+        .is_err()
+    {
+        return TestResult::Fail("map_region lazy");
+    }
+    let before = ksm::USE_ZERO_PAGES.swap(true, core::sync::atomic::Ordering::Relaxed);
+    let result = ksm_zero_page_checks(&aspace);
+    let _ = ksm::set_run(KSM_RUN_UNMERGE);
+    let _ = ksm::set_run(KSM_RUN_STOP);
+    ksm::USE_ZERO_PAGES.store(before, core::sync::atomic::Ordering::Relaxed);
+    drop(aspace);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("memory/ksm", smoke_ksm_use_zero_pages);
