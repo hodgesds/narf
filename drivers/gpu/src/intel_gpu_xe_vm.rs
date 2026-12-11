@@ -364,7 +364,7 @@ fn pin_userptr(
     let notifier = user.mmu_interval_notifier(address, length, vm.userptr_ops.clone())?;
     for _ in 0..USERPTR_PIN_ROUNDS {
         let seq = notifier.read_begin();
-        let pins = user.pin_user_pages(address, length / 4096, writable)?;
+        let pins = user.mirror_user_pages(address, length / 4096, writable)?;
         if notifier.read_retry(seq) {
             continue;
         }

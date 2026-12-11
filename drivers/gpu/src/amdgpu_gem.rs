@@ -2976,16 +2976,12 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
                 return Err(FsError::OperationNotPermitted);
             }
         }
-        // Fault the page in through a guarded user access first.
-        // SAFETY: copy_in range-checks and guards the one-byte read.
-        unsafe { copy_in(va as usize, 1)? };
-        // SAFETY: the kernel identity map and COW tables are live; the
-        // address space belongs to the calling task.
-        if flags & READONLY == 0 && !unsafe { space.user_page_writable_or_resolve(at) } {
-            return Err(FsError::BadAddress);
-        }
+        // The GPU's access and not this thread's, as `hmm_range_fault` makes
+        // it: protection keys do not apply.
         let access = narf_memory::PageAccess::from_write(flags & READONLY == 0);
-        let pin = space.pin_user_page(at, access).ok_or(FsError::BadAddress)?;
+        let pin = space
+            .pin_user_page_remote(at, access)
+            .ok_or(FsError::BadAddress)?;
         crate::amdgpu_vm::make_pte(pin.phys().raw(), 0)?;
         pins.push(pin);
     }

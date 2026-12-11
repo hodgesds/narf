@@ -1354,13 +1354,20 @@ impl AddressSpace {
     /// Copy resident bytes through owned physical backing without user faults.
     pub fn copy_user_bytes_nofault(&self, vaddr: VirtAddr, dst: &mut [u8])
         -> usize;
-    /// Retain resident readable RAM under its mapping lock. Returns None for
-    /// holes, lazy pages, unreadable mappings and special/device mappings.
-    /// The caller faults lazy pages through guarded user access first.
-    /// `access` says what the pin is for; one for writing counts as a store,
-    /// and takes a page that a store would reach: it breaks COW sharing, and
-    /// is refused where the mapping is read-only (`can_follow_write_pte`).
+    /// Retain readable RAM under its mapping lock (`pin_user_pages`), faulting
+    /// it in if it is not there. Returns None for holes, unreadable mappings and
+    /// special/device mappings. `access` says what the pin is for; one for
+    /// writing counts as a store, and takes a page that a store would reach: it
+    /// breaks COW sharing, and is refused where the mapping is read-only
+    /// (`can_follow_write_pte`). The address space is the running thread's, and
+    /// its protection keys have to permit the access
+    /// (`arch_vma_access_permitted`).
     pub fn pin_user_page(&self, vaddr: VirtAddr, access: PageAccess) -> Option<UserPagePin>;
+    /// The same for an access that is not the running thread's: another address
+    /// space, or a device that mirrors this one (`FOLL_REMOTE`,
+    /// `FAULT_FLAG_REMOTE`). No protection keys apply.
+    pub fn pin_user_page_remote(&self, vaddr: VirtAddr, access: PageAccess)
+        -> Option<UserPagePin>;
     /// Linux `access_remote_vm` / GUP-for-another-mm over the region table
     /// (never the target's leaves): copies between `buf` (`RemoteBuf::Read`
     /// or `Write`) and this AS, returning the bytes moved before the first
