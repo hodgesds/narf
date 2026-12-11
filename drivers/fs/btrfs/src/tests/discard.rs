@@ -315,3 +315,197 @@ kernel_test_in!(
     "drivers/fs/btrfs/discard",
     smoke_btrfs_discard_mode_survives_a_remount_without_the_option
 );
+
+/// The queue itself: neighbours merge and wait for the latest reader of any
+/// part, one TRIM stops at a 64 MiB boundary, a pass never goes back, and
+/// only a completed TRIM or a release lets go of a range.
+fn discard_queue_merges_cuts_and_withholds() -> Result<(), &'static str> {
+    use crate::discard::{DiscardQueue, MAX_PIECE_BYTES};
+    let all = |q: &DiscardQueue| q.withheld().collect::<Vec<_>>();
+
+    let mut q = DiscardQueue::default();
+    q.insert(0x1000, 0x1000, 1);
+    q.insert(0x3000, 0x1000, 2);
+    q.insert(0x9000, 0x1000, 1);
+    q.insert(0x2000, 0x1000, 1);
+    if all(&q) != [(0x1000, 0x3000), (0x9000, 0x1000)] {
+        return Err("a range did not merge with both its neighbours");
+    }
+    if q.take(0, |epoch| epoch <= 1) != Some((0x9000, 0x1000)) {
+        return Err("a merged range did not wait for its latest reader");
+    }
+    if q.take(0, |_| true) != Some((0x1000, 0x3000)) || q.take(0, |_| true).is_some() {
+        return Err("the merged range was not one TRIM");
+    }
+    if all(&q).len() != 2 {
+        return Err("a range with a TRIM at the device was not withheld");
+    }
+    q.complete(0x9000);
+    if all(&q) != [(0x1000, 0x3000)] {
+        return Err("a completed TRIM did not release exactly its range");
+    }
+    q.insert(0x20000, 0x1000, 1);
+    q.release_waiting();
+    if all(&q) != [(0x1000, 0x3000)] {
+        return Err("a release must free what waits and keep what is at the device");
+    }
+    q.complete(0x1000);
+    if !all(&q).is_empty() {
+        return Err("the queue still withholds a range it has finished with");
+    }
+
+    q.insert(MAX_PIECE_BYTES - 0x1000, 2 * MAX_PIECE_BYTES, 1);
+    let mut at = 0;
+    let mut pieces = Vec::new();
+    while let Some((start, len)) = q.take(at, |_| true) {
+        pieces.push((start, len));
+        at = start + len;
+    }
+    if pieces
+        != [
+            (MAX_PIECE_BYTES - 0x1000, 0x1000),
+            (MAX_PIECE_BYTES, MAX_PIECE_BYTES),
+            (2 * MAX_PIECE_BYTES, MAX_PIECE_BYTES - 0x1000),
+        ]
+    {
+        return Err("a large range was not cut at 64 MiB boundaries");
+    }
+    q.insert(0x1000, 0x1000, 1);
+    if q.take(at, |_| true).is_some() {
+        return Err("a pass went back to a range behind it");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_discard_queue_merges_cuts_and_withholds() -> TestResult {
+    match discard_queue_merges_cuts_and_withholds() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/discard",
+    smoke_btrfs_discard_queue_merges_cuts_and_withholds
+);
+
+/// A range whose TRIM is at the device stays out of the allocator until the
+/// device answers, `nodiscard` in between or not: written again before that,
+/// the TRIM would erase the new data. `nodiscard` used to release it at once.
+fn a_trim_at_the_device_keeps_its_range() -> Result<(), &'static str> {
+    use core::future::Future as _;
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Waker};
+    let _trim = TrimGuard::arm();
+    let device = super::sg_io::LatencyDevice::new(narf_block::SyncBlock::new(writable_sparse(
+        FIXTURE_FST_SPARSE,
+    )
+        as Arc<dyn narf_block::BlockDeviceSync>));
+    let vol = poll_once(BtrfsVolume::mount(device.clone(), DomainId::DRIVER_0))
+        .and_then(|r| r.ok())
+        .ok_or("the image did not mount")?;
+    vol.core().set_discard_mode(Discard::Async);
+    let synced = || matches!(poll_once(vol.sync_to_disk()), Some(Ok(())));
+    let file = create(&vol.root(), "doomed.bin")?;
+    put(&file, &pattern(9000, 34))?;
+    if !synced() || !matches!(poll_once(vol.root().unlink("doomed.bin")), Some(Ok(()))) {
+        return Err("creating and unlinking the file failed");
+    }
+    if !synced() {
+        return Err("sync failed");
+    }
+    let queued = vol.pinned_ranges();
+    if queued.len() < 2 {
+        return Err("the commits queued too little to TRIM for this test");
+    }
+
+    device.hold_discards.store(true, Ordering::Release);
+    let core = vol.core().clone();
+    let mut pass = alloc::boxed::Box::pin(core.drain_discards());
+    let mut cx = Context::from_waker(Waker::noop());
+    if pass.as_mut().poll(&mut cx).is_ready() {
+        return Err("a pass finished with its TRIM still at the device");
+    }
+    if device.discards.load(Ordering::Acquire) != 1 {
+        return Err("a pass issued its TRIMs all at once");
+    }
+    let total = |ranges: &[(u64, u64)]| ranges.iter().map(|r| r.1).sum::<u64>();
+    if total(&vol.pinned_ranges()) != total(&queued) {
+        return Err("a range left the queue before its TRIM completed");
+    }
+    vol.core().set_discard_mode(Discard::Off);
+    let held = vol.pinned_ranges();
+    if held.is_empty() {
+        return Err("nodiscard released a range whose TRIM is at the device");
+    }
+    if held.len() != 1 {
+        return Err("nodiscard kept ranges that were only waiting");
+    }
+    device.hold_discards.store(false, Ordering::Release);
+    if pass.as_mut().poll(&mut cx).is_pending() {
+        return Err("the pass did not finish once the device answered");
+    }
+    if !vol.pinned_ranges().is_empty() {
+        return Err("a range stayed withheld after its TRIM completed");
+    }
+    if device.discards.load(Ordering::Acquire) != 1 {
+        return Err("a pass went on after nodiscard");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_trim_at_the_device_keeps_its_range() -> TestResult {
+    match a_trim_at_the_device_keeps_its_range() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/discard",
+    smoke_btrfs_trim_at_the_device_keeps_its_range
+);
+
+/// An operation that runs out of space commits and retries. What that commit
+/// freed must be allocatable for the retry, not parked behind a TRIM: Linux's
+/// untrimmed free space is allocatable all along.
+fn out_of_space_takes_back_waiting_ranges() -> Result<(), &'static str> {
+    use core::cell::Cell;
+    let _trim = TrimGuard::arm();
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    apply_mount_default(&vol);
+    let file = create(&vol.root(), "doomed.bin")?;
+    put(&file, &pattern(9000, 35))?;
+    sync(&vol)?;
+    if !matches!(poll_once(vol.root().unlink("doomed.bin")), Some(Ok(()))) {
+        return Err("unlink failed");
+    }
+    let tries = Cell::new(0);
+    let retried = poll_once(crate::write::with_space_retry(&vol, || {
+        tries.set(tries.get() + 1);
+        let result = match tries.get() {
+            1 => Err(FsError::NoSpace),
+            _ => Ok(vol.pinned_ranges().len()),
+        };
+        async move { result }
+    }));
+    match retried {
+        Some(Ok(0)) => {}
+        Some(Ok(_)) => return Err("the retry still found freed space withheld for a TRIM"),
+        _ => return Err("the operation was not retried"),
+    }
+    if !recorded_trims().is_empty() {
+        return Err("the retry waited for TRIMs");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_out_of_space_takes_back_waiting_ranges() -> TestResult {
+    match out_of_space_takes_back_waiting_ranges() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/discard",
+    smoke_btrfs_out_of_space_takes_back_waiting_ranges
+);

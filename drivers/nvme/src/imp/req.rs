@@ -31,7 +31,7 @@ use core::task::{Context, Poll};
 
 use narf_block::{
     BlockCompletion, BlockError, BlockOp, BlockQueue, BlockRequest, BoxedCancel, BoxedCompletion,
-    BoxedResult, CancelResult, QueueLimits,
+    BoxedResult, CancelResult, LbaRange, QueueLimits,
 };
 use narf_io::DmaBuffer;
 
@@ -47,6 +47,10 @@ pub struct IoPath {
     pub max_transfer: u32,
     /// Identify Controller VWC: a Flush is a real command.
     pub vwc: bool,
+    /// Identify Controller ONCS bit 2: Dataset Management is implemented.
+    pub dataset_mgmt: bool,
+    /// Identify Controller ONCS bit 3: Write Zeroes is implemented.
+    pub write_zeroes: bool,
     /// BAR0 physical address, for log lines.
     pub bar: u64,
 }
@@ -261,14 +265,101 @@ fn rw_sqe(
     sqe
 }
 
+/// The namespace and range checks of a command that moves no data.
+fn check_range(ns: NamespaceInfo, lba: u64, n_blocks: u32) -> Result<(), NvmeError> {
+    if !ns.usable {
+        return Err(NvmeError::NamespaceUnusable);
+    }
+    if n_blocks == 0 {
+        return Err(NvmeError::BadTransfer);
+    }
+    if lba
+        .checked_add(n_blocks as u64)
+        .is_none_or(|end| end > ns.nsze)
+    {
+        return Err(NvmeError::OutOfRange);
+    }
+    Ok(())
+}
+
+/// Dataset Management (Deallocate) of `n_blocks` at `lba`: one range
+/// definition in a page of the command's own (Linux `nvme_setup_discard`,
+/// which allocates the range list per request), held with it until its
+/// terminal completion. Encodings: [`super::Controller::dataset_mgmt_ns`].
+pub(crate) fn build_discard_sqe(
+    q: &IoQueue,
+    ns: NamespaceInfo,
+    lba: u64,
+    n_blocks: u32,
+) -> Result<(Sqe, CmdResources), NvmeError> {
+    check_range(ns, lba, n_blocks)?;
+    let page = q.prp_page().ok_or(NvmeError::OutOfDmaMemory)?;
+    // The whole list is cleared, not only the one entry used: Linux found
+    // devices that fetch all 256 entries whatever Number of Ranges says,
+    // and a pooled page still holds the last command's PRP entries.
+    // SAFETY: `page` is a 4 KiB coherent page (`NVME_CTRL_PAGE_SIZE`) owned
+    // by this command until its terminal completion; entry 0 is 16 bytes at
+    // its start, every write naturally aligned.
+    unsafe {
+        let at = page.cpu_mut_ptr::<u8>();
+        core::ptr::write_bytes(at, 0, prp::NVME_CTRL_PAGE_SIZE);
+        core::ptr::write_volatile(at.add(4) as *mut u32, n_blocks);
+        core::ptr::write_volatile(at.add(8) as *mut u64, lba);
+    }
+    // Publish the list before the SQE + doorbell that let the controller
+    // fetch it.
+    compiler_fence(Ordering::Release);
+    Ok((
+        dsm_sqe(ns.nsid, page.dma_addr().raw(), 1),
+        CmdResources {
+            prp_list: Some(page),
+            ..CmdResources::default()
+        },
+    ))
+}
+
+/// Dataset Management with the Deallocate attribute over the `ranges`
+/// (1..=256) range definitions at device address `list`.
+pub(super) fn dsm_sqe(nsid: u32, list: u64, ranges: usize) -> Sqe {
+    let mut sqe = Sqe::zero();
+    sqe.cdw0 = IoOpcode::DatasetMgmt as u32;
+    sqe.nsid = nsid;
+    sqe.prp1 = list;
+    // CDW10 bits[7:0] = number of ranges, 0-based (NVM Command Set
+    // §3.2.3 Figure 39).
+    sqe.cdw10 = (ranges - 1) as u32;
+    // CDW11 bit 2 = Attribute – Deallocate (Figure 40).
+    sqe.cdw11 = super::DSM_CDW11_DEALLOCATE;
+    sqe
+}
+
+/// Write Zeroes of `n_blocks` (1..=65536) at `lba`. No data pointer: the
+/// command transfers nothing.
+pub(super) fn write_zeroes_sqe(nsid: u32, lba: u64, n_blocks: u32) -> Sqe {
+    let mut sqe = Sqe::zero();
+    sqe.cdw0 = IoOpcode::WriteZeroes as u32;
+    sqe.nsid = nsid;
+    // CDW10/11 = SLBA (64-bit, little-endian split).
+    sqe.cdw10 = (lba & 0xFFFF_FFFF) as u32;
+    sqe.cdw11 = (lba >> 32) as u32;
+    // CDW12 bits[15:0] = NLB, 0-based (NVM Command Set Figure 73).
+    sqe.cdw12 = n_blocks - 1;
+    sqe
+}
+
 // ── the request future ────────────────────────────────────────────
 
 /// What a request asks of the namespace.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ReqOp {
     Read,
-    Write { fua: bool },
+    Write {
+        fua: bool,
+    },
     Flush,
+    /// Dataset Management, Deallocate.
+    Discard,
+    WriteZeroes,
 }
 
 impl ReqOp {
@@ -277,6 +368,8 @@ impl ReqOp {
             ReqOp::Read => IoOpcode::Read as u8,
             ReqOp::Write { .. } => IoOpcode::Write as u8,
             ReqOp::Flush => IoOpcode::Flush as u8,
+            ReqOp::Discard => IoOpcode::DatasetMgmt as u8,
+            ReqOp::WriteZeroes => IoOpcode::WriteZeroes as u8,
         }
     }
     fn name(self) -> &'static str {
@@ -284,6 +377,8 @@ impl ReqOp {
             ReqOp::Read => "read",
             ReqOp::Write { .. } => "write",
             ReqOp::Flush => "flush",
+            ReqOp::Discard => "discard",
+            ReqOp::WriteZeroes => "write-zeroes",
         }
     }
 }
@@ -302,15 +397,16 @@ pub struct NvmeRequest {
     nsid: u32,
     op: ReqOp,
     lba: u64,
-    blocks: u32,
+    /// Wider than a data request needs: a discard names any range.
+    blocks: u64,
     payload: Option<Arc<DmaBuffer>>,
     /// Scatter-gather payload: the page list and the byte offset into it.
     pages: Option<(Arc<narf_io::sg::PageList>, usize)>,
     user_tag: u64,
     /// Blocks completed by earlier commands of this request.
-    done: u32,
+    done: u64,
     /// Blocks the command in flight covers.
-    cur_blocks: u32,
+    cur_blocks: u64,
     /// The command in flight, if any.
     cmd: Option<Cmd>,
     /// Kernel tag of the last posted command (echoed in the completion).
@@ -354,15 +450,15 @@ fn split_kernel_tag(tag: u64) -> (u32, u16, u16, u32) {
 }
 
 impl NvmeRequest {
-    /// A Read / Write / Flush request. `payload` is the resolved buffer
-    /// (`None` only for Flush); the request pins it until its last
-    /// command's terminal completion.
+    /// A request. `payload` is the resolved buffer of a Read or Write
+    /// (`None` for the others, which move no data); the request pins it
+    /// until its last command's terminal completion.
     fn new(
         instance: u32,
         nsid: u32,
         op: ReqOp,
         lba: u64,
-        blocks: u32,
+        blocks: u64,
         payload: Option<Arc<DmaBuffer>>,
         user_tag: u64,
     ) -> Self {
@@ -412,12 +508,36 @@ impl NvmeRequest {
                 sqe.nsid = ns.nsid;
                 Ok((sqe, CmdResources::default()))
             }
+            // A controller without the command fails it, never a silent
+            // success (#927).
+            ReqOp::Discard if !path.dataset_mgmt => Err(BlockError::IOError),
+            ReqOp::WriteZeroes if !path.write_zeroes => Err(BlockError::IOError),
+            ReqOp::Discard => {
+                // A range definition's length is 32 bits, 1-based.
+                let n = (self.blocks - self.done).min(u32::MAX.into());
+                self.cur_blocks = n;
+                build_discard_sqe(q, ns, self.lba + self.done, n as u32)
+                    .map_err(super::map_nvme_err)
+            }
+            ReqOp::WriteZeroes => {
+                let n = (self.blocks - self.done).min(super::MAX_WRITE_ZEROES_BLOCKS);
+                self.cur_blocks = n;
+                let lba = self.lba + self.done;
+                check_range(ns, lba, n as u32)
+                    .map(|()| {
+                        (
+                            write_zeroes_sqe(ns.nsid, lba, n as u32),
+                            CmdResources::default(),
+                        )
+                    })
+                    .map_err(super::map_nvme_err)
+            }
             ReqOp::Read | ReqOp::Write { .. } if self.pages.is_some() => {
                 let (list, base) = self.pages.clone().expect("pages");
                 let lba_bytes = ns.lba_bytes as usize;
                 let per_cmd = (path.max_transfer as usize / lba_bytes).max(1) as u32;
-                let n = per_cmd.min(self.blocks - self.done);
-                self.cur_blocks = n;
+                let n = u64::from(per_cmd).min(self.blocks - self.done) as u32;
+                self.cur_blocks = n.into();
                 let offset = base + self.done as usize * lba_bytes;
                 let fua = matches!(self.op, ReqOp::Write { fua: true });
                 match list.segments_in(offset, n as usize * lba_bytes) {
@@ -430,7 +550,7 @@ impl NvmeRequest {
                             path.max_transfer,
                             fua,
                             self.op.opcode(),
-                            self.lba + self.done as u64,
+                            self.lba + self.done,
                             n,
                             &segs,
                             Some(list),
@@ -444,9 +564,9 @@ impl NvmeRequest {
                 payload.and_then(|payload| {
                     let lba_bytes = ns.lba_bytes as u64;
                     let per_cmd = (path.max_transfer as u64 / lba_bytes).max(1) as u32;
-                    let n = per_cmd.min(self.blocks - self.done);
-                    self.cur_blocks = n;
-                    let offset = self.done as u64 * lba_bytes;
+                    let n = u64::from(per_cmd).min(self.blocks - self.done) as u32;
+                    self.cur_blocks = n.into();
+                    let offset = self.done * lba_bytes;
                     let fua = matches!(self.op, ReqOp::Write { fua: true });
                     build_rw_sqe(
                         q,
@@ -454,7 +574,7 @@ impl NvmeRequest {
                         path.max_transfer,
                         fua,
                         self.op.opcode(),
-                        self.lba + self.done as u64,
+                        self.lba + self.done,
                         n,
                         payload.dma_addr_at(offset).raw(),
                         payload.len().saturating_sub(offset as usize),
@@ -672,6 +792,21 @@ impl NvmeQueue {
     fn ready(user_tag: u64, result: Result<(), BlockError>) -> BoxedCompletion {
         narf_block::queue::ready_completion(user_tag, result)
     }
+
+    /// A Discard or Write Zeroes. No data moves, so the buffer a
+    /// [`BlockRequest`] carries is not even resolved, let alone written to
+    /// the device (#927).
+    fn no_data(&self, op: ReqOp, lba: u64, blocks: u32, user_tag: u64) -> BoxedCompletion {
+        Box::pin(NvmeRequest::new(
+            self.instance,
+            self.nsid,
+            op,
+            lba,
+            blocks.into(),
+            None,
+            user_tag,
+        ))
+    }
 }
 
 impl BlockQueue for NvmeQueue {
@@ -703,15 +838,11 @@ impl BlockQueue for NvmeQueue {
         let op = match req.op {
             BlockOp::Read => ReqOp::Read,
             BlockOp::Write { fua } => ReqOp::Write { fua },
-            // No data moves: these take the controller's gate-held paths,
-            // which never touch the request's buffer (#927).
             BlockOp::Trim => {
-                let r = super::nvme_discard_ns(self.instance, self.nsid, req.lba, req.blocks);
-                return Self::ready(req.user_tag, r);
+                return self.no_data(ReqOp::Discard, req.lba, req.blocks, req.user_tag)
             }
             BlockOp::WriteZeroes => {
-                let r = super::nvme_write_zeroes_ns(self.instance, self.nsid, req.lba, req.blocks);
-                return Self::ready(req.user_tag, r);
+                return self.no_data(ReqOp::WriteZeroes, req.lba, req.blocks, req.user_tag);
             }
         };
         // Resolve the cap up front: a revoked or stale cap fails
@@ -726,7 +857,7 @@ impl BlockQueue for NvmeQueue {
                 self.nsid,
                 op,
                 req.lba,
-                req.blocks,
+                req.blocks.into(),
                 Some(buffer),
                 req.user_tag,
             ));
@@ -750,7 +881,7 @@ impl BlockQueue for NvmeQueue {
             self.nsid,
             op,
             req.lba,
-            req.blocks,
+            req.blocks.into(),
             Some(buffer),
             req.user_tag,
         ))
@@ -759,6 +890,25 @@ impl BlockQueue for NvmeQueue {
     fn flush(&self) -> BoxedResult {
         let fut = NvmeRequest::new(self.instance, self.nsid, ReqOp::Flush, 0, 0, None, 0);
         Box::pin(async move { fut.await.result })
+    }
+
+    /// Queued beside every other request, with no hold on the controller's
+    /// request gate.
+    fn discard(&self, range: LbaRange) -> BoxedResult {
+        let fut = NvmeRequest::new(
+            self.instance,
+            self.nsid,
+            ReqOp::Discard,
+            range.start,
+            range.blocks,
+            None,
+            0,
+        );
+        Box::pin(async move { fut.await.result })
+    }
+
+    fn supports_discard(&self) -> bool {
+        true
     }
 
     /// Cancel the command carrying `tag`: an NVMe Abort (admin opcode
@@ -824,12 +974,10 @@ impl BlockQueue for NvmeQueue {
             BlockOp::Read => ReqOp::Read,
             BlockOp::Write { fua } => ReqOp::Write { fua },
             BlockOp::Trim => {
-                let r = super::nvme_discard_ns(self.instance, self.nsid, req.lba, req.blocks);
-                return Self::ready(req.user_tag, r);
+                return self.no_data(ReqOp::Discard, req.lba, req.blocks, req.user_tag)
             }
             BlockOp::WriteZeroes => {
-                let r = super::nvme_write_zeroes_ns(self.instance, self.nsid, req.lba, req.blocks);
-                return Self::ready(req.user_tag, r);
+                return self.no_data(ReqOp::WriteZeroes, req.lba, req.blocks, req.user_tag);
             }
         };
         let Some(list) = req.resolve() else {
@@ -840,7 +988,7 @@ impl BlockQueue for NvmeQueue {
             self.nsid,
             op,
             req.lba,
-            req.blocks,
+            req.blocks.into(),
             None,
             req.user_tag,
         );

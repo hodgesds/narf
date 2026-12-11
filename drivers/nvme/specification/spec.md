@@ -98,7 +98,15 @@ multipath / fabrics (defer).
   the request gate is taken only on the slow paths (timeout → reset +
   replay, controller found dead or mid-reset at submission). Requests
   longer than MDTS are issued as a sequence of commands. Flush is queued
-  too; Dataset Management / Write Zeroes stay gate-held (no data moves).
+  too, and so are Dataset Management (`NvmeQueue::discard`,
+  `BlockOp::Trim`) and Write Zeroes: each is posted like a read, takes no
+  gate, and resolves from its completion interrupt. A queued discard builds
+  its one-range list in a page of its own from the queue's PRP-list pool
+  (Linux `nvme_setup_discard` allocates one per request), cleared first and
+  held until the command's terminal completion; a range longer than the
+  32-bit length field is a sequence of commands. The gate-held
+  `dataset_mgmt_ns` / `write_zeroes_ns` and the controller's shared DSM page
+  serve only the synchronous `BlockDeviceSync::trim`.
   Scatter-gather (`narf_block::SgRequest` over a `Cap<PageList, Read>`,
   `req::NvmeQueue::submit_sg`): the block layer splits to this queue's
   `QueueLimits` (MDTS, 513 pages per command, dword alignment) and the
@@ -252,8 +260,9 @@ multipath / fabrics (defer).
   still gets CC.SHN written straight to the register (`SlotShutdown::Forced`,
   logged as an error). Never waits from interrupt context.
 - **Dataset Management / Write Zeroes** (#927). `IdentifyController::oncs`
-  (bytes 256..258); `Controller::supports_dataset_mgmt()` (ONCS bit 2),
-  `supports_write_zeroes()` (ONCS bit 3), `dataset_mgmt_ns(ns, ranges)`
+  (bytes 520..522); `Controller::supports_dataset_mgmt()` (ONCS bit 2),
+  `supports_write_zeroes()` (ONCS bit 3, and not a controller Linux gives
+  `NVME_QUIRK_DISABLE_WRITE_ZEROES`), `dataset_mgmt_ns(ns, ranges)`
   (I/O opcode 0x09 with CDW11 AD=1; at most 256 ranges per command; the
   range-definition length is the 1-based block count, NVM Command Set
   §3.2.3 Figures 39–41; the range list is staged in the controller's
@@ -683,9 +692,9 @@ names above are history, not the current API.
   batch faster than serial) and
   `smoke_nvme_mq_concurrent_integrity_qemu` (`tests_mq.rs`).
   The request-gate → async-Mutex migration was bypassed, not
-  completed: the gate is still taken on the slow paths, and the
-  no-data paths (Trim / WriteZeroes) still take the gate-held
-  paths (#927) — that is the remaining serialisation, not the
-  data path. The one-at-a-time limit now applies only to the
+  completed: the gate is still taken on the slow paths and by the
+  synchronous entry points. Trim and Write Zeroes are queued like
+  the data path (`smoke_nvme_mq_discard_needs_no_gate_qemu`).
+  The one-at-a-time limit now applies only to the
   `&mut Controller` helper `submit_io_irq_async` (smokes), by
   its borrow — not to production I/O.

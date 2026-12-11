@@ -12,7 +12,8 @@ use alloc::string::String;
 use alloc::vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::task::Poll;
 use narf_block::{
     BlockCompletion, BlockDevice, BlockFeature, BlockRequest, CancelResult, LbaRange, SgRequest,
 };
@@ -22,8 +23,13 @@ use narf_filesystem::FsInstance;
 /// and counts how many it has in flight: a slow disk whose queue depth is
 /// what the submitter makes of it.
 #[derive(Debug)]
-struct LatencyDevice {
+pub(super) struct LatencyDevice {
     inner: Arc<narf_block::SyncBlock>,
+    /// While set, a discard stays at the device (its future pending; the
+    /// tests poll by hand, so nothing is woken when it clears).
+    pub(super) hold_discards: AtomicBool,
+    /// Discards submitted.
+    pub(super) discards: AtomicUsize,
     latency_ms: AtomicU64,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
@@ -31,9 +37,11 @@ struct LatencyDevice {
 }
 
 impl LatencyDevice {
-    fn new(inner: Arc<narf_block::SyncBlock>) -> Arc<Self> {
+    pub(super) fn new(inner: Arc<narf_block::SyncBlock>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            hold_discards: AtomicBool::new(false),
+            discards: AtomicUsize::new(0),
             latency_ms: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
@@ -69,7 +77,15 @@ impl BlockDevice for LatencyDevice {
         self.inner.flush_result()
     }
     fn discard(&self, range: LbaRange) -> impl Future<Output = ()> + Send {
-        self.inner.discard(range)
+        self.discards.fetch_add(1, Ordering::AcqRel);
+        async move {
+            core::future::poll_fn(|_| match self.hold_discards.load(Ordering::Acquire) {
+                true => Poll::Pending,
+                false => Poll::Ready(()),
+            })
+            .await;
+            self.inner.discard(range).await
+        }
     }
     fn cancel(&self, tag: u64) -> impl Future<Output = CancelResult> + Send {
         self.inner.cancel(tag)

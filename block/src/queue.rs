@@ -28,7 +28,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use crate::sg::SgRequest;
-use crate::{BlockCompletion, BlockError, BlockOp, BlockRequest, CancelResult};
+use crate::{BlockCompletion, BlockError, BlockOp, BlockRequest, CancelResult, LbaRange};
 
 /// Boxed completion future of one request.
 pub type BoxedCompletion = Pin<Box<dyn Future<Output = BlockCompletion> + Send + 'static>>;
@@ -97,6 +97,21 @@ pub trait BlockQueue: Send + Sync {
     fn supports_sg(&self) -> bool {
         false
     }
+    /// Deallocate `range` (Linux `REQ_OP_DISCARD`). No data moves, so there
+    /// is no buffer and no transfer limit: the queue issues as many commands
+    /// as the range takes. Like every other request it waits in the returned
+    /// future, not on the submitting CPU. The default refuses.
+    fn discard(&self, range: LbaRange) -> BoxedResult {
+        let _ = range;
+        ready_result(Err(BlockError::InvalidRange))
+    }
+    /// Whether [`Self::discard`] carries requests (the default refuses
+    /// them). It describes the queue, not the device: a device that cannot
+    /// deallocate fails the request, and says so beforehand through
+    /// [`crate::BlockDeviceSync::supports_trim`].
+    fn supports_discard(&self) -> bool {
+        false
+    }
 }
 
 /// [`BlockQueue::submit_sg`] through the block layer's splitter: the entry
@@ -139,6 +154,11 @@ pub fn ready_completion(user_tag: u64, result: Result<(), BlockError>) -> BoxedC
     }))
 }
 
+/// [`ready_completion`] for a queue-wide operation or a discard.
+pub fn ready_result(result: Result<(), BlockError>) -> BoxedResult {
+    Box::pin(core::future::ready(result))
+}
+
 impl BlockQueue for OffsetQueue {
     fn limits(&self) -> QueueLimits {
         self.inner.limits()
@@ -170,6 +190,19 @@ impl BlockQueue for OffsetQueue {
     }
     fn supports_sg(&self) -> bool {
         self.inner.supports_sg()
+    }
+    fn discard(&self, range: LbaRange) -> BoxedResult {
+        let end = range.start.checked_add(range.blocks);
+        if end.is_none_or(|end| end > self.len) {
+            return ready_result(Err(BlockError::InvalidRange));
+        }
+        self.inner.discard(LbaRange {
+            start: self.start + range.start,
+            blocks: range.blocks,
+        })
+    }
+    fn supports_discard(&self) -> bool {
+        self.inner.supports_discard()
     }
 }
 

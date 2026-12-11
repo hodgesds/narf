@@ -2518,7 +2518,7 @@ kernel_test_in!("drivers/nvme", smoke_security_send_receive_round_trip_qemu);
 /// The installed controller slot must never move, be replaced by a
 /// re-probe, or be dropped.
 ///
-/// `probed_controller` copies the slot's `&'static` reference out
+/// `controller_at` copies the slot's `&'static` reference out
 /// under the CONTROLLERS lock, releases the lock, and then uses that
 /// reference for the whole transfer — which is what lets an NVMe
 /// round-trip (up to a 5 s CQ poll) run with interrupts enabled
@@ -2940,7 +2940,7 @@ fn smoke_nvme_multipage_io_qemu() -> TestResult {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc 16 KiB"),
     };
-    let r = super::probed_controller()
+    let r = super::controller_at(0)
         .map(|mut c| c.nvm_io_at(IoOpcode::Read as u8, LBA, 24, &buf, 0x200));
     if r != Some(Ok(())) {
         return TestResult::Fail("offset read failed");

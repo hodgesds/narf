@@ -862,15 +862,21 @@ impl BlockDevice for SyncBlock {
         }
         crate::queue::SyncFlush::Ready(Some(self.0.flush().map_err(map_io_err)))
     }
-    /// Forwards to [`BlockDeviceSync::trim`] when the device
-    /// supports it; an error is dropped here (the trait returns
-    /// `()`) — errors surface on the `submit` path (`BlockOp::Trim`).
-    /// A device without trim support silently drops the range,
-    /// matching the trait's fire-and-forget contract, but such a
-    /// device never advertises `BlockFeature::Discard`, so no caller
-    /// can be misled into believing the range was deallocated (#841).
+    /// Through the device's queue when it carries discards — the caller
+    /// waits in I/O wait (Linux `blkdev_issue_discard` →
+    /// `submit_bio_wait`) and its CPU is free meanwhile — else
+    /// [`BlockDeviceSync::trim`], performed synchronously here.
+    ///
+    /// An error is dropped (the trait returns `()`) — errors surface on
+    /// the `submit` path (`BlockOp::Trim`). A device without trim support
+    /// silently drops the range, matching the trait's fire-and-forget
+    /// contract, but such a device never advertises
+    /// `BlockFeature::Discard`, so no caller can be misled into believing
+    /// the range was deallocated (#841).
     async fn discard(&self, r: LbaRange) {
-        if self.0.supports_trim() {
+        if let Some(q) = self.1.as_ref().filter(|q| q.supports_discard()) {
+            let _ = narf_lib::kstat::IoWaitFuture::new(q.discard(r)).await;
+        } else if self.0.supports_trim() {
             let _ = self.0.trim(r.start, r.blocks);
         }
     }

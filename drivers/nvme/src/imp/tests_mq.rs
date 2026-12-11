@@ -16,7 +16,9 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
-use narf_block::{BlockDevice, BlockDeviceSync, BlockOp, BlockRequest, QosHint};
+use narf_block::{
+    BlockDevice, BlockDeviceSync, BlockOp, BlockQueue, BlockRequest, LbaRange, QosHint,
+};
 use narf_io::{alloc_coherent, register_with_cap, DmaBuffer};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
@@ -415,6 +417,23 @@ fn drive_all(
         core::hint::spin_loop();
     }
     true
+}
+
+/// [`drive_all`] with interrupts on: the harness runs with them masked, and
+/// an interrupt-driven queue's completions would never be taken.
+fn drive_all_by_interrupt(
+    futs: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    deadline: narf_time::Deadline,
+) -> bool {
+    let masked = !narf_arch::interrupts_enabled();
+    // SAFETY: the APIC is up and the controller's MSIs land in live vectors.
+    unsafe { narf_arch::enable_interrupts() };
+    let drove = drive_all(futs, deadline);
+    if masked {
+        // SAFETY: back to the state the harness runs in.
+        unsafe { narf_arch::disable_interrupts() };
+    }
+    drove
 }
 
 /// The bytes of `nvme0n<nsid>` at `lba`, saved so a writing smoke can put
@@ -1222,3 +1241,135 @@ kernel_test_in!(
     "drivers/nvme/mq",
     smoke_nvme_mq_bridged_waits_complete_by_interrupt_qemu
 );
+
+/// Discards and Write Zeroes are ordinary queued commands: several are at
+/// the device together, and they complete while somebody else holds the
+/// controller's request gate. They used to take that gate and spin on the
+/// completion, one at a time. On the scratch disk (`nvme1`).
+fn smoke_nvme_mq_discard_needs_no_gate_qemu() -> TestResult {
+    const LBA: u64 = 64;
+    const N: u64 = 8;
+    if super::controller_count() < 2 {
+        return TestResult::Skip("needs the kernel-test NVMe controllers");
+    }
+    let (dsm, wz, lba_bytes) = super::with_controller_at(1, |c| {
+        (
+            c.supports_dataset_mgmt(),
+            c.supports_write_zeroes(),
+            c.lba_bytes as usize,
+        )
+    })
+    .unwrap_or((false, false, 512));
+    if !dsm || !wz {
+        return TestResult::Fail("QEMU's controller supports Dataset Management and Write Zeroes");
+    }
+    let dev = super::NvmeNamespaceBlock::new(1, 1);
+    // The range under test and one block on either side of it.
+    let span = N as u16 + 2;
+    let mut saved = alloc::vec![0u8; span as usize * lba_bytes];
+    if dev.read(LBA - 1, span, &mut saved).is_err() {
+        return TestResult::Fail("read failed");
+    }
+    let pattern: Vec<u8> = (0..saved.len()).map(|i| (i as u8) ^ 0x5A).collect();
+
+    let result = (|| {
+        let queue = super::req::NvmeQueue {
+            instance: 1,
+            nsid: 1,
+        };
+        let slot = super::slot_of(1).ok_or("no controller 1")?;
+        dev.write(LBA - 1, span, &pattern)
+            .map_err(|_| "pattern write failed")?;
+        FAILURES.store(0, Ordering::Release);
+
+        let gate = super::acquire(slot).map_err(|_| "the request gate is stuck")?;
+        let discards = (0..N)
+            .map(|i| {
+                let f = queue.discard(LbaRange {
+                    start: LBA + i,
+                    blocks: 1,
+                });
+                Box::pin(async move {
+                    if f.await.is_err() {
+                        FAILURES.fetch_add(1, Ordering::AcqRel);
+                    }
+                }) as Pin<Box<dyn Future<Output = ()> + Send>>
+            })
+            .collect();
+        let drove = drive_all_by_interrupt(discards, narf_time::Deadline::after_ms(10_000));
+        drop(gate);
+        if !drove {
+            return Err("discards did not complete while the request gate was held");
+        }
+        if FAILURES.load(Ordering::Acquire) != 0 {
+            return Err("a discard failed");
+        }
+        let mut back = alloc::vec![0u8; pattern.len()];
+        dev.read(LBA - 1, span, &mut back)
+            .map_err(|_| "read after the discards failed")?;
+        let last = back.len() - lba_bytes;
+        if back[..lba_bytes] != pattern[..lba_bytes] || back[last..] != pattern[last..] {
+            return Err("a discard changed a block outside its range");
+        }
+        // §3.2.3.2.1: zeroes, ones, or the last data written.
+        for at in (lba_bytes..last).step_by(lba_bytes) {
+            let block = &back[at..at + lba_bytes];
+            if !(block.iter().all(|&b| b == 0)
+                || block.iter().all(|&b| b == 0xFF)
+                || block == &pattern[at..at + lba_bytes])
+            {
+                return Err("a discarded block reads back as none of the permitted values");
+            }
+        }
+
+        // Write Zeroes ignores the buffer its request carries (#927).
+        dev.write(LBA - 1, span, &pattern)
+            .map_err(|_| "pattern write failed")?;
+        let buf = alloc_coherent(N as usize * lba_bytes, DomainId::DRIVER_0)
+            .map_err(|_| "buffer allocation failed")?;
+        // SAFETY: a fresh buffer of exactly this length.
+        unsafe { core::ptr::write_bytes(buf.cpu_mut_ptr::<u8>(), 0xA5, buf.len()) };
+        let cap = register_with_cap(buf);
+        let zero = queue.submit(BlockRequest {
+            op: BlockOp::WriteZeroes,
+            lba: LBA,
+            blocks: N as u32,
+            buffer: cap.derive().map_err(|_| "derive failed")?,
+            qos: QosHint::Latency,
+            user_tag: 7,
+        });
+        let gate = super::acquire(slot).map_err(|_| "the request gate is stuck")?;
+        let zero = Box::pin(async move {
+            let c = zero.await;
+            if c.result.is_err() || c.user_tag != 7 {
+                FAILURES.fetch_add(1, Ordering::AcqRel);
+            }
+        }) as Pin<Box<dyn Future<Output = ()> + Send>>;
+        let drove =
+            drive_all_by_interrupt(alloc::vec![zero], narf_time::Deadline::after_ms(10_000));
+        drop(gate);
+        narf_io::unregister(cap);
+        if !drove {
+            return Err("Write Zeroes did not complete while the request gate was held");
+        }
+        if FAILURES.load(Ordering::Acquire) != 0 {
+            return Err("Write Zeroes failed");
+        }
+        dev.read(LBA - 1, span, &mut back)
+            .map_err(|_| "read after Write Zeroes failed")?;
+        if back[lba_bytes..last].iter().any(|&b| b != 0) {
+            return Err("Write Zeroes left something other than zeroes");
+        }
+        if back[..lba_bytes] != pattern[..lba_bytes] || back[last..] != pattern[last..] {
+            return Err("Write Zeroes changed a block outside its range");
+        }
+        Ok(())
+    })();
+    let restored = dev.write(LBA - 1, span, &saved).is_ok();
+    match result {
+        Ok(()) if !restored => TestResult::Fail("could not restore the scratch blocks"),
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("drivers/nvme/mq", smoke_nvme_mq_discard_needs_no_gate_qemu);

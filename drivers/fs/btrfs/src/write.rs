@@ -1626,7 +1626,10 @@ async fn batch_gen<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Result<u64
 /// simply whether anything is staged, since a committed transaction has
 /// already had its recount applied and flushing again would recount the same
 /// numbers.
-async fn with_space_retry<B, F, Fut, T>(vol: &BtrfsVolume<B>, mut op: F) -> Result<T, FsError>
+pub(crate) async fn with_space_retry<B, F, Fut, T>(
+    vol: &BtrfsVolume<B>,
+    mut op: F,
+) -> Result<T, FsError>
 where
     B: BlockDevice + 'static,
     F: FnMut() -> Fut,
@@ -1637,6 +1640,9 @@ where
             // Commit and grow with every other operation out, then retry.
             vol.exclusive(async {
                 vol.sync_to_disk().await?;
+                // What the commit freed waits for its TRIM, withheld: an
+                // operation that is out of space needs it now.
+                vol.core().release_waiting_discards();
                 alloc_metadata_ahead(vol).await
             })
             .await?;
@@ -1918,12 +1924,22 @@ pub(crate) fn spawn_commit_timer<B: BlockDevice + 'static>(
 ///
 /// It holds a `Weak`, not an `Arc`, like the commit timer: failing to
 /// upgrade is how the task learns the volume is gone, and it ends there.
-/// One pass a second over the queue; a pass TRIMs only entries no running
-/// reader can still reference. Off in kernel-test builds (see
-/// `discard_worker_on`): tests drive [`VolCore::drain_discards`] directly
-/// instead of racing a background pass.
+/// A pass over the queue starts every second and TRIMs only what no running
+/// reader can still reference, one piece at a time, with
+/// [`PIECE_DELAY_NS`] between two (Linux's `iops_limit`). Between pieces the
+/// task holds nothing: an unmount, a read-only remount or `nodiscard` ends
+/// the pass there.
+///
+/// For the duration of a TRIM it holds a *view*, as the orphan reaper does.
+/// A filesystem mounted again meanwhile then finds this core, which withholds
+/// the range, and if the last mount goes away meanwhile the view's drop runs
+/// the commit that mount's drop left to the last holder.
+///
+/// Off in kernel-test builds (see `discard_worker_on`): tests drive
+/// [`VolCore::drain_discards`] directly instead of racing a background pass.
 ///
 /// [`VolCore::drain_discards`]: crate::volume::VolCore::drain_discards
+/// [`PIECE_DELAY_NS`]: crate::discard::PIECE_DELAY_NS
 pub(crate) fn spawn_discard_worker<B: BlockDevice + 'static>(
     core: &alloc::sync::Arc<crate::volume::VolCore<B>>,
 ) {
@@ -1932,15 +1948,27 @@ pub(crate) fn spawn_discard_worker<B: BlockDevice + 'static>(
     narf_scheduler::spawn_with_spec(
         alloc::boxed::Box::pin(async move {
             let second = narf_time::wall::ns_to_cycles(1_000_000_000);
+            let gap = narf_time::wall::ns_to_cycles(crate::discard::PIECE_DELAY_NS);
             loop {
                 narf_time::sleep_cycles(second).await;
-                let Some(core) = weak.upgrade() else {
-                    return;
-                };
-                if !core.discard_worker_on() || core.is_core_read_only() {
-                    continue;
+                let mut at = 0;
+                loop {
+                    let Some(core) = weak.upgrade() else {
+                        return;
+                    };
+                    if !core.discard_worker_on() || core.is_core_read_only() {
+                        break;
+                    }
+                    let view = BtrfsVolume::view_for_tree(&core, format::FS_TREE_OBJECTID);
+                    drop(core);
+                    let next = view.core().discard_next(at).await;
+                    drop(view);
+                    let Some(next) = next else {
+                        break;
+                    };
+                    at = next;
+                    narf_time::sleep_cycles(gap).await;
                 }
-                core.drain_discards().await;
             }
         }),
         background_task_spec(),

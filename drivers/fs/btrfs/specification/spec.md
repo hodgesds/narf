@@ -111,28 +111,41 @@ subset); an explicit `discard`, `discard=sync`, `discard=async` or
 `nodiscard` always wins. The mode is the filesystem's (`VolCore`): a remount
 that does not name it keeps the mode, and `show_options` keeps listing it.
 
-What a durable commit freed is TRIMmed, never before: `unpin_through`
-enqueues the ranges it releases and re-pins them with `DISCARD_PIN_GEN`
-(`u64::MAX`, which no real transaction has) in the same critical section as
-the release, so the allocator can never hand a range out before its TRIM
-completes. The entry carries the reader epoch the ranges were retired at;
-a TRIM issues only once no running reader started in that epoch or earlier
-(`ReaderEpochs::epoch_clear`) — a TRIM while an older-epoch reader is active
-would return device garbage to it. The worker (`spawn_discard_worker`, one
-pass a second, off in kernel-test builds where tests drive `drain_discards`
-directly) pops entries without holding the queue lock, maps each logical
-range to its physical copies (`map_logical_stripes` bounded by
-`max_contiguous` — every copy for mirrored profiles, the data stripe only
-for RAID5/6), aligns and splits each copy by the member's discard
-granularity and maximum discard size (captured from the device topology at
-mount; 0 is "not reported" and reads as unbounded / the sector size), issues
-`BlockDevice::discard`, and only then releases the worker pin. Under
-`discard=sync` the same drain runs at the end of `write_staged_now`, so the
-commit that freed a range TRIMs it before the sync returns, bounded the same
-way (no reader is ever waited for). Turning discard off drops the queue and
-its pins, so the ranges become allocatable at once. TRIM is advisory
-throughout: a mapping failure or a TRIM error drops the piece, and the
-range stays allocated on the device either way.
+What a durable commit freed is TRIMmed, never before, and never after the
+range could have been written again. `unpin_through` moves the ranges it
+releases into the core's `DiscardQueue` (`src/discard.rs`) under the
+`pinned` lock, which the allocator takes first, and the queue itself
+withholds a range from allocation from then until its TRIM has completed.
+Neighbouring ranges merge. Each carries the reader epoch it was retired at
+(a merged one the latest of its parts'); a TRIM issues only once no running
+reader started in that epoch or earlier (`ReaderEpochs::epoch_clear`) — a
+TRIM while an older-epoch reader is active would return device garbage to it.
+
+`VolCore::discard_next` takes one piece, at most up to the next 64 MiB
+boundary (`BTRFS_ASYNC_DISCARD_DEFAULT_MAX_SIZE`), maps it to its physical
+copies (`map_logical_stripes` bounded by `max_contiguous` — every copy for
+mirrored profiles, the data stripe only for RAID5/6), aligns and splits each
+copy by the member's discard granularity and maximum discard size (captured
+from the device topology at mount; 0 is "not reported" and reads as unbounded
+/ the sector size), issues `BlockDevice::discard`, and only then lets the
+allocator have the range. No lock is held across the round trip, and on a
+device whose queue carries discards no CPU is either (`block/` §3.4). The
+worker (`spawn_discard_worker`; off in kernel-test builds, where tests drive
+`drain_discards` directly) starts a pass every second and waits 1 ms between
+two pieces (Linux's `iops_limit`, 1000), holding nothing meanwhile: an
+unmount, a read-only remount or `nodiscard` ends the pass there. During a
+TRIM it holds a view of the core, so a filesystem mounted again meanwhile
+shares the core that withholds the range. Under `discard=sync` one unpaced
+pass runs at the end of `write_staged_now`, so the commit that freed a range
+TRIMs it before the sync returns (no reader is ever waited for).
+
+Linux keeps untrimmed free space allocatable (`BTRFS_TRIM_STATE_UNTRIMMED`)
+and so can delay a pass by two minutes; here the wait costs free space. Two
+things give the waiting ranges back untrimmed: turning discard off, and an
+operation that ran out of space, after the commit and before its retry
+(`with_space_retry`). Neither releases a range whose TRIM is at the device.
+TRIM is advisory throughout: a mapping failure or a TRIM error drops the
+piece, and the range stays allocated on the device either way.
 
 Every node for one `(filesystem core, fs-tree id, inode)` retains shared inode
 metadata, size, and mapping identity. Creation acquires that reference before

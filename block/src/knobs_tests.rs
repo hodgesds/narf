@@ -22,7 +22,9 @@ use crate::knobs::{split_discard, split_rw, Feature, QueueKnobs};
 use crate::queue::{BlockQueue, BoxedCancel, BoxedCompletion, BoxedResult, QueueLimits};
 use crate::registry::{BlockCaps, BlockDeviceSync, BlockIoError, RegisteredBlockDevice};
 use crate::topology::BlockTopology;
-use crate::{BlockCompletion, BlockError, BlockOp, BlockRequest, CancelResult, QosHint, SgRequest};
+use crate::{
+    BlockCompletion, BlockError, BlockOp, BlockRequest, CancelResult, LbaRange, QosHint, SgRequest,
+};
 
 /// What the fake device was asked to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +36,8 @@ enum Seen {
     Flush,
     /// A queued request: op, LBA, blocks, scatter-gather.
     Queued(BlockOp, u64, u32, bool),
+    /// A queued discard: LBA, blocks.
+    Discard(u64, u64),
 }
 
 /// One queued request the fake holds until the test completes it.
@@ -179,6 +183,13 @@ impl BlockQueue for FakeQueue {
         )
     }
     fn supports_sg(&self) -> bool {
+        true
+    }
+    fn discard(&self, range: LbaRange) -> BoxedResult {
+        let f = self.record(Seen::Discard(range.start, range.blocks), 0);
+        alloc::boxed::Box::pin(async move { f.await.result })
+    }
+    fn supports_discard(&self) -> bool {
         true
     }
 }
@@ -486,6 +497,102 @@ fn smoke_block_knobs_queued_split() -> TestResult {
     })
 }
 kernel_test_in!("block/queue-knobs", smoke_block_knobs_queued_split);
+
+/// A filesystem's discard goes to the device's queue and the caller waits
+/// for it in the future: `SyncBlock::discard` used to call the synchronous
+/// `trim`, which holds the CPU for the device round trip. The pieces are the
+/// sync path's, one at the device at a time, each counted as a discard.
+fn smoke_block_discard_waits_in_the_queue() -> TestResult {
+    use crate::disk_policy::{DiskPolicy, __set_policy_for_test};
+    use crate::queue::OffsetQueue;
+    use crate::BlockDevice as _;
+    with_disk("kq-discard0", 8, topo(), |rig| {
+        rig.knobs
+            .set_discard_max_bytes(8192)
+            .map_err(|_| "8192 refused")?;
+        let (wakes, w) = waker();
+        let mut cx = Context::from_waker(&w);
+        let dev = crate::SyncBlock::new(rig.guard().clone());
+        let pieces = [(3, 13), (16, 16), (32, 11)];
+        rig.q.hold.store(true, Ordering::Relaxed);
+        let mut discard = alloc::boxed::Box::pin(dev.discard(LbaRange {
+            start: 3,
+            blocks: 40,
+        }));
+        for (i, _) in pieces.iter().enumerate() {
+            if discard.as_mut().poll(&mut cx).is_ready() {
+                return Err("a discard finished before the device completed it");
+            }
+            let want: Vec<Seen> = pieces[..=i]
+                .iter()
+                .map(|&(lba, n)| Seen::Discard(lba, n))
+                .collect();
+            if rig.q.seen() != want {
+                return Err("a discard must go out in discard_max_bytes pieces, one at a time");
+            }
+            rig.q.complete(i);
+            if wakes.0.load(Ordering::Relaxed) != i + 1 {
+                return Err("the device's completion did not wake the discard");
+            }
+        }
+        if discard.as_mut().poll(&mut cx).is_pending() {
+            return Err("the discard did not finish with its last piece");
+        }
+        drop(discard);
+        if rig.stat(11) != 3 || rig.stat(13) != 40 {
+            return Err("every piece must count as a discard request");
+        }
+
+        // A partition's window is checked and shifted, as for a write.
+        rig.q.hold.store(false, Ordering::Relaxed);
+        rig.q.seen.lock().clear();
+        let window = OffsetQueue::new(rig.q.clone(), 100, 50);
+        let mut result = |start, blocks| {
+            let mut f = window.discard(LbaRange { start, blocks });
+            match f.as_mut().poll(&mut cx) {
+                Poll::Ready(r) => Some(r),
+                Poll::Pending => None,
+            }
+        };
+        if result(10, 5) != Some(Ok(())) || rig.q.seen() != [Seen::Discard(110, 5)] {
+            return Err("a window must shift a discard");
+        }
+        if result(48, 3) != Some(Err(BlockError::InvalidRange))
+            || result(u64::MAX, 2) != Some(Err(BlockError::InvalidRange))
+            || rig.q.seen().len() != 1
+        {
+            return Err("a discard outside the window must not reach the device");
+        }
+
+        // Refused where a write is, and when `discard_max_bytes` is 0.
+        let q = rig.queue().ok_or("no queue")?;
+        let mut refused = |q: &Arc<dyn BlockQueue>| {
+            let mut f = q.discard(LbaRange {
+                start: 0,
+                blocks: 8,
+            });
+            match f.as_mut().poll(&mut cx) {
+                Poll::Ready(r) => r.err(),
+                Poll::Pending => None,
+            }
+        };
+        __set_policy_for_test(Some(DiskPolicy::RootRo));
+        let read_only = refused(&q);
+        __set_policy_for_test(Some(DiskPolicy::All));
+        rig.knobs
+            .set_discard_max_bytes(0)
+            .map_err(|_| "0 refused")?;
+        let turned_off = refused(&q);
+        if read_only != Some(BlockError::PermissionDenied)
+            || turned_off != Some(BlockError::IOError)
+            || rig.q.seen().len() != 1
+        {
+            return Err("a refused discard must not reach the device");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("block/queue-knobs", smoke_block_discard_waits_in_the_queue);
 
 // ── write_cache, iostats, add_random, rotational ──────────────────
 
