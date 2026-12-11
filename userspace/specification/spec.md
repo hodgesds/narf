@@ -2470,11 +2470,17 @@ space's `pinned_vm` the rest, shown as `/proc/<pid>/status` `VmPin:`. While
 `kernel.perf_event_paranoid > -1`, a caller without `CAP_IPC_LOCK` whose
 `pinned_vm` would pass `RLIMIT_MEMLOCK` gets `EPERM` and nothing is charged.
 Admission and charge are one step under one lock. `mmap` of an event,
-`PERF_EVENT_IOC_SET_OUTPUT` on both of its events, and the close of the
+`PERF_EVENT_IOC_SET_OUTPUT` on both of its events, `poll` (`perf_poll`
+reads `event->rb` and takes `rb->poll` under it) and the close of the
 ring's last mapping hold the event's `mmap_mutex` (a sleeping lock, Linux
 `event->mmap_mutex`). That close runs under the VMA transaction's spinlock,
-where nothing may sleep, so it only tries the mutex; when it is held, the
-holder takes the ring off before it lets go. A later `mmap` of
+or wherever an address space's last reference drops, where nothing may
+sleep, so it only tries the mutex; when it is held, the holder takes the
+ring off before it lets go, as Linux's close waits for the mutex and then
+takes it off. Until then the ring is still the event's: a `poll` that
+holds the mutex finds it, as Linux's does while that close waits. The
+readiness level that wakeups publish without the mutex counts such a ring
+as gone. A later `mmap` of
 the event maps the same ring: the same size or `EINVAL`, and no charge (Linux
 since v6.14 charges every repeat again but gives back once; NARF keeps the
 pre-v6.14 behaviour). An event sent to another's ring with

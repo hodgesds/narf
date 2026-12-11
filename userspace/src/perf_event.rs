@@ -3920,20 +3920,30 @@ impl PerfEventFile {
         self.exited.load(Ordering::Acquire) && self.inherited_tasks.lock().live.is_empty()
     }
 
-    /// `perf_poll`, either taking `rb->poll` (`take`) or only looking at it.
-    fn poll_mask(&self, take: bool) -> u32 {
+    /// What `perf_poll` answers before it looks at the ring: `EPOLLHUP` for
+    /// an event whose task has gone with nothing inheriting it, `EPOLLERR`
+    /// for a pinned event that could not go on.
+    fn poll_state(&self) -> Option<u32> {
         if self.is_event_hup() {
-            return narf_filesystem::POLL_HUP;
+            return Some(narf_filesystem::POLL_HUP);
         }
         // "if (unlikely(READ_ONCE(event->state) == PERF_EVENT_STATE_ERROR &&
         //      event->attr.pinned)) return EPOLLERR;"
         if self.is_pinned() && self.scheduling_error.load(Ordering::Acquire) {
-            return narf_filesystem::POLL_ERR;
+            return Some(narf_filesystem::POLL_ERR);
         }
-        // `event->rb`; Linux reads it under `event->mmap_mutex`, after any
-        // `perf_mmap_close` of its last mapping has taken it off.
+        None
+    }
+
+    /// What `perf_poll` would report now, without taking `rb->poll` or
+    /// `event->mmap_mutex`: the level the readiness cell keeps, set from
+    /// wakeups that may not sleep. A ring whose last mapping is gone counts
+    /// as taken off, as it is once its `perf_mmap_close` has the mutex.
+    fn poll_mask(&self) -> u32 {
+        if let Some(state) = self.poll_state() {
+            return state;
+        }
         match self.poll_rb() {
-            Some(ring) if take => ring.poll.swap(0, Ordering::AcqRel),
             Some(ring) => ring.poll.load(Ordering::Acquire),
             None => narf_filesystem::POLL_HUP,
         }
@@ -3945,7 +3955,7 @@ impl PerfEventFile {
     fn sync_poll(&self, wake: bool) {
         const MASK: u32 =
             narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP | narf_filesystem::POLL_ERR;
-        let level = self.poll_mask(false);
+        let level = self.poll_mask();
         self.readiness.set(level, MASK & !level);
         if wake {
             self.readiness.notify(MASK);
@@ -5394,7 +5404,8 @@ pub(crate) fn event_tracks_task_for_test(fd_num: u32, task: u64) -> bool {
 }
 
 pub(crate) use perf_mmap::{
-    own_ring_attached_for_test, user_page_for_test, with_mmap_mutex_for_test,
+    own_ring_attached_for_test, user_page_for_test, with_bare_mmap_mutex_for_test,
+    with_mmap_mutex_for_test,
 };
 
 /// `perf_event_set_clock` for `attr`, as `perf_event_open` applies it.
@@ -6260,10 +6271,24 @@ impl FileOps for PerfEventFile {
     /// event that could not go on; otherwise what `rb->poll` holds, which
     /// this takes (`atomic_xchg(&rb->poll, 0)`): one `EPOLLIN` per wakeup of
     /// the ring, not a level.
+    ///
+    /// The ring is read under `event->mmap_mutex`, as Linux does ("Pin the
+    /// event->rb by taking event->mmap_mutex; otherwise
+    /// perf_event_set_output() can swizzle our rb and make us miss
+    /// wakeups."). A last unmap that finds the mutex held leaves the close
+    /// to the holder: until then the ring is still `event->rb`, as it is in
+    /// Linux while that close waits for the mutex, and the poll's unlock
+    /// takes it off.
     fn poll_readiness(&self) -> u32 {
-        let events = self.poll_mask(true);
+        let events = self.poll_state().unwrap_or_else(|| {
+            let _mmap_mutex = self.lock_mmap();
+            self.event_rb().map_or(narf_filesystem::POLL_HUP, |ring| {
+                ring.poll.swap(0, Ordering::AcqRel)
+            })
+        });
         // The cell keeps what the next poll would see, which taking
-        // `rb->poll` may just have changed.
+        // `rb->poll`, or a close finished as the mutex went, may just have
+        // changed.
         self.sync_poll(false);
         events
     }

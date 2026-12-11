@@ -432,7 +432,7 @@ impl PerfEventFile {
     }
 
     /// `mutex_lock(&event->mmap_mutex)`: a wait no signal ends, as Linux's.
-    fn lock_mmap(&self) -> MmapMutexGuard<'_> {
+    pub(super) fn lock_mmap(&self) -> MmapMutexGuard<'_> {
         let state: &MmapState = &self.mmap;
         loop {
             if let Some(guard) = crate::handlers::poll_blocking(state.mutex.lock()) {
@@ -444,9 +444,9 @@ impl PerfEventFile {
         }
     }
 
-    /// `event->rb` as `perf_poll` finds it under `event->mmap_mutex`: not a
-    /// ring whose last mapping is gone, which `perf_mmap_close` is taking
-    /// off.
+    /// `event->rb` as `perf_poll` would find it once a pending
+    /// `perf_mmap_close` had the mutex: not a ring whose last mapping is
+    /// gone. For the readiness cell, which may not take the mutex.
     pub(super) fn poll_rb(&self) -> Option<Arc<PerfRing>> {
         match self.redirect() {
             Some((file, ring)) => (as_perf_event(&file)
@@ -1004,6 +1004,22 @@ pub(crate) fn with_mmap_mutex_for_test<R>(fd: u32, body: impl FnOnce() -> R) -> 
     .flatten()?;
     let event = as_perf_event(&file)?;
     let guard = event.lock_mmap();
+    let result = body();
+    drop(guard);
+    Some(result)
+}
+
+/// Run `body` holding the bare `mmap_mutex` of the perf event at `fd`, and
+/// let it go without finishing a close that came meanwhile: the moment
+/// between a holder's unlock and its look for a waiting close, when another
+/// locker may come first.
+pub(crate) fn with_bare_mmap_mutex_for_test<R>(fd: u32, body: impl FnOnce() -> R) -> Option<R> {
+    let file = crate::fd::with_table(crate::handlers::current_task_id(), |table| {
+        table.get(fd).map(|entry| Arc::clone(&entry.ops))
+    })
+    .flatten()?;
+    let event = as_perf_event(&file)?;
+    let guard = crate::handlers::poll_blocking(event.mmap.mutex.lock())?;
     let result = body();
     drop(guard);
     Some(result)

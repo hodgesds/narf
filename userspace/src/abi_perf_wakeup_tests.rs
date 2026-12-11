@@ -630,3 +630,31 @@ kernel_test_in!(
     "syscall_abi/perf",
     smoke_abi_perf_last_unmap_under_mmap_mutex
 );
+
+/// `perf_poll` reads `event->rb` under `event->mmap_mutex`. A last unmap
+/// that is waiting for the mutex has not taken the ring off yet, so a poll
+/// that gets the mutex first still finds the ring; the close is done as
+/// that poll lets the mutex go.
+fn smoke_abi_perf_poll_under_mmap_mutex() -> TestResult {
+    with_setup(|| {
+        let fd = open_fd(&dummy(|_| {}), -1, -1, 0)?;
+        let ring = map(fd)?;
+        crate::perf_event::with_bare_mmap_mutex_for_test(fd, || drop(ring))
+            .ok_or("the event's mmap_mutex could not be taken")?;
+        if !crate::perf_event::own_ring_attached_for_test(fd) {
+            return Err("a last unmap took the ring off while another held mmap_mutex");
+        }
+        if poll(fd)? != 0 {
+            return Err("poll did not find the ring a waiting close had not taken off");
+        }
+        if crate::perf_event::own_ring_attached_for_test(fd) {
+            return Err("poll's unlock of mmap_mutex did not finish the waiting close");
+        }
+        if poll(fd)? != POLL_HUP {
+            return Err("an event whose ring was closed did not poll EPOLLHUP");
+        }
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_poll_under_mmap_mutex);
