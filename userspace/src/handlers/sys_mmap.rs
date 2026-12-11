@@ -1264,6 +1264,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 // page-table slots.
                 narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
                 narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
+                narf_memory::install_file_page_dirty_hook(crate::mapped_file::private_file_page_dirty);
                 narf_filesystem::install_mmap_truncate_hook(
                     crate::mapped_file::truncate_file_mappings,
                 );
@@ -1371,6 +1372,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             Ok(ops) => {
                 narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
                 narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
+                narf_memory::install_file_page_dirty_hook(crate::mapped_file::private_file_page_dirty);
                 // Truncate hook: paired with the fault hooks (see
                 // the deferred-shared branch for why).
                 narf_filesystem::install_mmap_truncate_hook(
@@ -1472,6 +1474,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 lazy_shared_file = true;
                 narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
                 narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
+                narf_memory::install_file_page_dirty_hook(crate::mapped_file::private_file_page_dirty);
                 // The truncate hook is installed beside the fault
                 // hooks at every site that installs them. It used to
                 // be installed only on the `supports_mmap_fault`
@@ -1513,6 +1516,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             private_file_ops = Some(Arc::clone(&ops));
             narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
+            narf_memory::install_file_page_dirty_hook(crate::mapped_file::private_file_page_dirty);
             // Truncate hook: paired with the fault hooks (see the
             // deferred-shared branch for why).
             narf_filesystem::install_mmap_truncate_hook(
@@ -1530,6 +1534,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             private_file_ops = Some(Arc::clone(&ops));
             narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
+            narf_memory::install_file_page_dirty_hook(crate::mapped_file::private_file_page_dirty);
             match load_file_mapping_pages(&ops, offset, len_bytes, pages) {
                 Ok(frames) => frames,
                 Err(()) => {

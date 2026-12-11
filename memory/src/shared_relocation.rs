@@ -119,6 +119,8 @@ pub unsafe fn migrate_shared_frame(
         // released, and no CPU can store to it. `new` is the caller's.
         unsafe { copy_frame(old, new) };
         if replace(old.raw(), new.raw()) {
+            // `folio_migrate_flags`; the leaves keep their own dirty bits.
+            crate::page_flags::migrate(old, new);
             Ok(())
         } else {
             Err(AddressSpaceError::SharedMapping)
