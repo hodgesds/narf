@@ -1656,6 +1656,17 @@ pub fn install_shared_frame_hooks(retain: fn(u64), release: fn(u64));
 /// must not re-enter this crate. Uninstalled, such PTEs are writable as before.
 pub fn install_shared_page_write_hooks(write_enabled: fn(u64) -> bool,
     write_notify: fn(u64) -> bool, dirty: fn(u64) -> bool);
+/// `folio_test_dirty` of the page of its file that a private file mapping
+/// shows at `vaddr` and has not written (Linux maps the file's page there;
+/// NARF a copy of it). Called by smaps with no address-space lock held.
+pub type FilePageDirtyHook = fn(address_space_id: u64, vaddr: u64) -> bool;
+pub fn install_file_page_dirty_hook(hook: FilePageDirtyHook) -> Option<FilePageDirtyHook>;
+/// The dirty bit of a page that is not anonymous memory (`PG_dirty`), kept
+/// with its frame: tmpfs sets it when it writes a page.
+pub mod frame {
+    pub fn mark_frame_dirty(frame: PhysFrame);   // folio_mark_dirty
+    pub fn frame_dirty(frame: PhysFrame) -> bool; // folio_test_dirty
+}
 impl AddressSpace {
     /// Re-install `vaddr`'s PTE from the region's current state if it still
     /// maps `expected` in a SHARED|EXTERNAL_REFS region (Linux `folio_mkclean`
@@ -2836,6 +2847,17 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   mremap, mlock, fork and the OOM reaper take swap entries as they find them
   and wait for no batch; a slot that loses its last owner while its page is
   being read or written is freed when that is over.
+- **A page that is not anonymous memory is dirty as a page.** Its frame
+  carries `PG_dirty` (`page_flags`), set by tmpfs when it writes the page, by a
+  store fault in a shmem mapping (`fault_dirty_shared_page`), and from the
+  dirty bit of each leaf of a shmem mapping that goes: munmap, `MAP_FIXED`,
+  mremap's shrink and exit take the leaf with an exchange that returns it
+  (`zap_present_folio_ptes`). Migration copies it (`folio_migrate_flags`); the
+  frame's free clears it (`free_pages_prepare`). A page of a file's cache keeps
+  its state with the cache. smaps counts a page dirty if its leaf, its marks or
+  its page say so, and asks the file of a page that a private file mapping
+  has not written (`smaps_account`). An anonymous page's state stays in its
+  mappings' marks.
 - **A page that comes back is charged to its slot's memory cgroup.** A slot is
   charged to the nearest online cgroup at or above its page's, against
   `memory.swap.max`, and records it; a page read from it is charged to that

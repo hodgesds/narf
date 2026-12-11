@@ -2609,7 +2609,7 @@ unsafe fn unmap_4kb_locked(
 /// be retired and no CPU may be using `pml4_phys` as its active CR3.
 pub unsafe fn free_user_pml4_tree(pml4_phys: PhysAddr) {
     // SAFETY: forwarded from the caller; no leaf state is consumed.
-    unsafe { free_user_pml4_tree_with_4kb_leaves(pml4_phys, |_, _| {}) };
+    unsafe { free_user_pml4_tree_with_4kb_leaves(pml4_phys, |_, _, _| {}) };
 }
 
 /// Tear down every user-half subtree of `pml4_phys` and return the
@@ -2621,8 +2621,9 @@ pub unsafe fn free_user_pml4_tree(pml4_phys: PhysAddr) {
 /// full-copy of the kernel PML4 and MUST stay live for other
 /// processes). For each present user-half entry: descend into the
 /// PDPT, then PD, then PT, freeing each intermediate page-table
-/// frame on the way back up. Leaf PT entries are reported to `visit_leaf` but
-/// their mapped data frames are never dereferenced or freed here.
+/// frame on the way back up. Leaf PT entries are reported to `visit_leaf`, with
+/// whether the leaf was written (its dirty bit), but their mapped data frames
+/// are never dereferenced or freed here.
 ///
 /// Intel SDM Vol. 3 §4.5 paging-structure layout: each table is
 /// 4 KiB / 512 entries. Bit 0 = present, bit 7 = HUGE_PAGE on
@@ -2646,7 +2647,7 @@ pub unsafe fn free_user_pml4_tree(pml4_phys: PhysAddr) {
 ///   time of the call.
 pub(crate) unsafe fn free_user_pml4_tree_with_4kb_leaves(
     pml4_phys: PhysAddr,
-    visit_leaf: impl FnMut(PhysAddr, VirtAddr),
+    visit_leaf: impl FnMut(PhysAddr, VirtAddr, bool),
 ) {
     if pml4_phys.raw() == 0 {
         return;
@@ -2683,7 +2684,7 @@ pub(crate) unsafe fn free_user_pml4_tree_with_4kb_leaves(
 pub(crate) unsafe fn free_user_subtrees_keep_root(
     pml4_phys: PhysAddr,
     invalidate: impl FnOnce(),
-    visit_leaf: impl FnMut(PhysAddr, VirtAddr),
+    visit_leaf: impl FnMut(PhysAddr, VirtAddr, bool),
 ) -> usize {
     if pml4_phys.raw() == 0 {
         return 0;
@@ -2799,7 +2800,7 @@ unsafe fn detach_user_subtrees(pml4_phys: PhysAddr) -> Vec<(usize, PhysAddr)> {
 /// The subtrees must be detached and unreachable by any CPU's walk.
 unsafe fn free_detached_user_subtrees(
     detached_pdpts: Vec<(usize, PhysAddr)>,
-    mut visit_leaf: impl FnMut(PhysAddr, VirtAddr),
+    mut visit_leaf: impl FnMut(PhysAddr, VirtAddr, bool),
     reclaimed: &mut Vec<crate::frame::PhysFrame>,
 ) -> usize {
     // All allocator work is deliberately outside the page-table shard. Walk
@@ -2850,7 +2851,7 @@ unsafe fn free_detached_user_subtrees(
                             | ((pd_idx as u64) << 21)
                             | ((pt_idx as u64) << 12),
                     );
-                    visit_leaf(pte.addr(), va);
+                    visit_leaf(pte.addr(), va, pte.flags().dirty());
                 }
                 crate::frame::__pagetable_unregister(pt_pa.raw());
                 queue_teardown_reclaimed(reclaimed, pt_pa);

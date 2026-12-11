@@ -2315,6 +2315,17 @@ pub fn user_charged_bytes() -> u64 {
     }
 }
 
+/// Mark the page in `frame` dirty (`folio_mark_dirty`), as a filesystem whose
+/// pages are memory (tmpfs, `shmem_write_end`) does when it writes to one.
+pub fn mark_frame_dirty(frame: PhysFrame) {
+    crate::page_flags::mark_dirty(frame.start_address());
+}
+
+/// Whether the page in `frame` is dirty (`folio_test_dirty`).
+pub fn frame_dirty(frame: PhysFrame) -> bool {
+    crate::page_flags::is_dirty(frame.start_address())
+}
+
 /// Move the memory-cgroup charge of a migrating page from `old` to `new`.
 /// Call once the destination exists; the old frame's final free then
 /// uncharges nothing, and the new frame's uncharges the original cgroup.
@@ -4320,6 +4331,7 @@ fn buddy_return_unreferenced_frame(f: PhysFrame) {
 
 /// Complete work that must precede publication of a final-owner frame.
 fn buddy_prepare_unreferenced_frame(phys: PhysAddr) {
+    crate::page_flags::clear_at_free(phys);
     // DEBUG_VM analogue of Linux `free_pages_prepare`'s "nonzero mapcount"
     // `bad_page` check (mm/page_alloc.c): a frame genuinely returning to the
     // buddy (COW refcount just reached 0) must have no reverse-map owners. A

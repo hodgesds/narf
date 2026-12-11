@@ -2424,3 +2424,42 @@ kernel_test_in!(
     "filesystem/memfs/readdir",
     smoke_memfs_readdir_offsets_follow_simple_offset
 );
+
+/// A tmpfs page is dirty as a page (`PG_dirty`), which its frame records: a
+/// page a fault makes for a load is clean (`shmem_get_folio` with
+/// `SGP_CACHE`), one `write(2)` puts data in is dirty (`shmem_write_end`), and
+/// so is one `fallocate` makes (`shmem_fallocate`). A private mapping of the
+/// file and `smaps` ask for it through `FileOps::page_dirty`.
+fn smoke_memfs_pages_are_dirty_as_pages() -> TestResult {
+    let fs = MemFs::new("memfs-page-dirty");
+    let file = match poll_once(fs.root().create("dirty")) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("create failed"),
+    };
+    if poll_once(file.truncate(2 * 4096)).map(|r| r.is_ok()) != Some(true) {
+        return TestResult::Fail("ftruncate failed");
+    }
+    if file.page_dirty(0).is_some() {
+        return TestResult::Fail("a hole has a page");
+    }
+    if file.mmap_fault(0).is_err() {
+        return TestResult::Fail("mmap_fault failed");
+    }
+    if file.page_dirty(0) != Some(false) {
+        return TestResult::Fail("a page faulted in for a load is dirty");
+    }
+    if poll_once(file.write(0, b"data")).map(|r| r.is_ok()) != Some(true) {
+        return TestResult::Fail("write failed");
+    }
+    if file.page_dirty(0) != Some(true) {
+        return TestResult::Fail("a page write(2) put data in is clean");
+    }
+    if poll_once(file.fallocate(0, 4096, 4096)).map(|r| r.is_ok()) != Some(true) {
+        return TestResult::Fail("fallocate failed");
+    }
+    if file.page_dirty(4096) != Some(true) {
+        return TestResult::Fail("a page fallocate made is clean");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/memfs", smoke_memfs_pages_are_dirty_as_pages);
