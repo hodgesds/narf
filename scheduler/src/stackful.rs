@@ -9900,11 +9900,12 @@ pub mod tests {
         impl Future for RunnableWhileRunning {
             type Output = ();
             fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
-                self.cell.flag.store(true, Ordering::Release);
                 if self.woken {
-                    // The stamp alone: the rest of a wake marks a runnable
-                    // peer on this CPU, which would outlive the test.
-                    crate::wake_race_stamp(&self.cell, this_cpu() as u32);
+                    // The stamp and the bit alone: the rest of a wake marks a
+                    // runnable peer on this CPU, which would outlive the test.
+                    self.cell.publish_wake(Ordering::Release);
+                } else {
+                    self.cell.flag.store(true, Ordering::Release);
                 }
                 narf_time::busy_wait_cycles(narf_time::ns_to_cycles(5_000_000));
                 self.stopped

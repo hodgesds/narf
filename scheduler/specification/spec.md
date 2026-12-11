@@ -1592,6 +1592,8 @@ impl TaskCputime { pub fn run_delay_ns(&self) -> u64; }      // /proc/<pid>/sche
 wakeup. `run_delay` and `pcount` are charged at dispatch, from the wake or, for
 a task that was still runnable when it last stopped running, from that stop
 (Linux `sched_info_depart`): a wake that finds the task running starts no wait.
+A wake writes the start of the wait before it marks the task runnable, so that
+a dispatch on another CPU cannot overtake it.
 The load-balancer columns of the domain lines are zero: NARF has no periodic
 balancer with Linux's per-idle-type accounting.
 

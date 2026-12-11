@@ -2785,3 +2785,89 @@ kernel_test_in!(
     "scheduler/strand",
     smoke_scheduler_active_push_moves_queued_task_without_poll_return
 );
+
+/// Wakes whose wait started after another CPU had already dispatched them.
+static LATE_STAMPS: AtomicUsize = AtomicUsize::new(0);
+static STAMP_ROUNDS: AtomicUsize = AtomicUsize::new(0);
+static STAMP_READY: AtomicBool = AtomicBool::new(false);
+static STAMP_DONE: AtomicBool = AtomicBool::new(false);
+
+/// A dispatch on another CPU can follow the runnable bit at once, so the start
+/// of the wait is in place by then. Written after the bit, it stayed behind a
+/// dispatch that was quicker, and the task's next wait, or its whole sleep
+/// until then, was charged from it: "ran 1020 ms after its wake" for tasks
+/// that had waited microseconds.
+fn smoke_scheduler_wake_is_stamped_before_it_is_seen() -> TestResult {
+    const ROUNDS: usize = 200_000;
+    reset_probes();
+    let cell = Arc::new(crate::new_wake_cell(TaskId(24_110), 0, false));
+    cell.flag.store(false, Ordering::SeqCst);
+    let _ = cell.take_wake_stamp();
+
+    // On one CPU: the wake that sets the bit starts the wait, and a second
+    // wake of a task that is runnable already does not move it.
+    let first = cell.publish_wake(Ordering::SeqCst);
+    let started = cell.wake_cyc.load(Ordering::SeqCst);
+    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(10_000));
+    let second = cell.publish_wake(Ordering::SeqCst);
+    let still = cell.wake_cyc.load(Ordering::SeqCst);
+    if first || !second || started == 0 || still != started {
+        return TestResult::Fail("a wait does not start with the wake that set the bit");
+    }
+    cell.flag.store(false, Ordering::SeqCst);
+    let _ = cell.take_wake_stamp();
+
+    let Some(ap) = live_aps().first() else {
+        return TestResult::Skip("needs a second CPU that really came up");
+    };
+    LATE_STAMPS.store(0, Ordering::Release);
+    STAMP_ROUNDS.store(0, Ordering::Release);
+    STAMP_READY.store(false, Ordering::Release);
+    STAMP_DONE.store(false, Ordering::Release);
+    let seen = Arc::clone(&cell);
+    // The dispatch side: take the bit, then the stamp, as the executor does.
+    crate::spawn_with_spec(
+        async move {
+            STAMP_READY.store(true, Ordering::Release);
+            for _ in 0..ROUNDS {
+                if !wait_for(HOLD_LIMIT_NS, || seen.flag.swap(false, Ordering::Acquire)) {
+                    break;
+                }
+                if seen.take_wake_stamp() == 0 {
+                    LATE_STAMPS.fetch_add(1, Ordering::Relaxed);
+                }
+                STAMP_ROUNDS.fetch_add(1, Ordering::Release);
+            }
+            STAMP_DONE.store(true, Ordering::Release);
+        },
+        TaskSpec {
+            affinity: Affinity::pinned(CpuId(ap as u32)),
+            ..TaskSpec::kernel_any()
+        },
+    );
+    let mut rounds = 0;
+    if wait_for(1_000_000_000, || STAMP_READY.load(Ordering::Acquire)) {
+        while rounds < ROUNDS {
+            cell.publish_wake(Ordering::SeqCst);
+            rounds += 1;
+            if !wait_for(1_000_000_000, || {
+                STAMP_ROUNDS.load(Ordering::Acquire) == rounds
+            }) {
+                break;
+            }
+        }
+    }
+    let done = wait_for(2 * HOLD_LIMIT_NS, || STAMP_DONE.load(Ordering::Acquire));
+    reset_probes();
+    if !done || STAMP_ROUNDS.load(Ordering::Acquire) != ROUNDS {
+        return TestResult::Fail("the AP did not take every wake");
+    }
+    if LATE_STAMPS.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("a CPU saw a wake before the start of its wait was written");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/strand",
+    smoke_scheduler_wake_is_stamped_before_it_is_seen
+);

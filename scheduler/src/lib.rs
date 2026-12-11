@@ -1673,6 +1673,25 @@ impl WakeCell {
         self.wake_cyc.swap(0, Ordering::Relaxed)
     }
 
+    /// Publish a wake: set the runnable bit, and return whether it was set
+    /// already. A dispatch takes the stamp as soon as it has seen the bit, and
+    /// on another CPU that can be before this returns, so the start of the
+    /// wait is written first (Linux stamps in `enqueue_task`, under the
+    /// run-queue lock the pick needs). A stamp written after the bit could
+    /// land after that dispatch: the wait it starts is over, and the task's
+    /// next one, however long after, would be charged from it.
+    ///
+    /// Wakers that race may both stamp; one of them sets the bit, and it
+    /// stamped before it did. A stamp can be lost only to a dispatch between
+    /// the two steps, and then the wait counts as none.
+    #[inline]
+    pub(crate) fn publish_wake(&self, order: Ordering) -> bool {
+        if !self.flag.load(Ordering::Relaxed) {
+            wake_race_stamp(self);
+        }
+        self.flag.swap(true, order)
+    }
+
     /// The task stops running here. If it is still runnable its wait for a
     /// CPU starts now (Linux `sched_info_depart`), whatever an earlier wake
     /// stamped: a wake that found it running, such as a signal raised by its
@@ -3169,21 +3188,20 @@ pub fn wake_race_track(task_id: u64) {
     }
 }
 
-/// Wake side: stamp the false→true transition with the wake cycle (the
-/// start of Linux's `sched_info` run delay) and, for the wake-race
-/// instrument, the home CPU's current HALT_GEN. `home` is the wake's target CPU.
+/// Wake side, before the runnable bit is set ([`WakeCell::publish_wake`]):
+/// stamp the wake cycle (the start of Linux's `sched_info` run delay) and, for
+/// the wake-race instrument, the home CPU's current HALT_GEN.
 #[inline]
-fn wake_race_stamp(cell: &WakeCell, home: u32) {
+fn wake_race_stamp(cell: &WakeCell) {
     cell.wake_cyc
         .store(narf_time::now_cycles(), Ordering::Relaxed);
     if !WAKE_RACE_ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    let g = if (home as usize) < HALT_GEN.len() {
-        HALT_GEN[home as usize].load(Ordering::Relaxed)
-    } else {
-        0
-    };
+    let home = cell.cpu.load(Ordering::Relaxed) as usize;
+    let g = HALT_GEN
+        .get(home)
+        .map_or(0, |halts| halts.load(Ordering::Relaxed));
     cell.wake_halt_gen.store(g, Ordering::Relaxed);
 }
 
@@ -7453,12 +7471,9 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                     stage_donor_debit(donor_id, donor_remaining);
                 }
             }
-            let was_awake = slot.awake.flag.swap(true, Ordering::AcqRel);
+            // A donation makes the donee runnable like a wake does.
+            let was_awake = slot.awake.publish_wake(Ordering::AcqRel);
             if !was_awake {
-                // A donation makes the donee runnable like a wake does.
-                slot.awake
-                    .wake_cyc
-                    .store(narf_time::now_cycles(), Ordering::Relaxed);
                 note_runnable_peer(cpu as u32, slot.id.raw());
             }
             if activated_reason.is_some() {
@@ -7565,7 +7580,6 @@ unsafe fn clone_raw(data: *const ()) -> RawWaker {
 /// Account one false-to-true wake transition, regardless of Waker ownership.
 #[inline]
 fn note_fresh_wake(cell: &WakeCell, home: u32) {
-    wake_race_stamp(cell, home);
     // Linux `ttwu_stat` on the waker's run queue. A task re-arming its own
     // waker to stay runnable is not a `try_to_wake_up`.
     if cell.task != current_task_id().raw() {
@@ -7583,7 +7597,7 @@ fn note_fresh_wake(cell: &WakeCell, home: u32) {
 /// exact local handoff can claim the indexed parked owner before that drain.
 #[inline]
 fn publish_owned_wake(cell: &WakeCell) -> (u32, Option<u32>) {
-    let prev_awake = cell.flag.swap(true, Ordering::SeqCst);
+    let prev_awake = cell.publish_wake(Ordering::SeqCst);
     let notified = if prev_awake {
         None
     } else {
@@ -7617,7 +7631,7 @@ unsafe fn wake_by_ref_impl(data: *const (), urgent_task: Option<u64>) -> bool {
     // SAFETY: caller still holds a live Waker (hence a live Arc), so
     // the WakeCell behind `data` is valid for the duration of this call.
     let prev_awake = unsafe {
-        let prev = (*ptr).flag.swap(true, Ordering::SeqCst);
+        let prev = (*ptr).publish_wake(Ordering::SeqCst);
         if !prev {
             let cell = &*ptr;
             if urgent_task != Some(cell.task) || !try_activate_parked_local(cell) {
