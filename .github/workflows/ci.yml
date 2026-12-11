@@ -46,12 +46,15 @@ jobs:
   # downstream jobs gate on. On nightly / manual (and on a
   # hub-crate / build-infra / unknown-path change), `full` is true and every
   # job runs exactly as it did before this gate existed — the safety net.
-  # A `ci-full` PR label forces a full run.
+  # A `ci-full` PR label forces a full run. A docs-only PR diff (every
+  # changed path documentation/metadata) sets `docs_only` and runs no
+  # test job at all — only `changes`, `fmt`, and the lint aggregator.
   changes:
     name: compute affected
     runs-on: ubuntu-latest
     outputs:
       full: ${{ steps.affected.outputs.full }}
+      docs_only: ${{ steps.affected.outputs.docs_only }}
       run_clippy: ${{ steps.affected.outputs.run_clippy }}
       clippy_arches: ${{ steps.affected.outputs.clippy_arches }}
       clippy_crates: ${{ steps.affected.outputs.clippy_crates }}
@@ -114,7 +117,8 @@ jobs:
 
   host-tests:
     name: host unit tests
-    needs: changes
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -127,6 +131,8 @@ jobs:
 
   packaging:
     name: native package and UEFI layout tests
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -153,12 +159,15 @@ jobs:
   # datapaths outside wifi (e1000, igc, FTDI, USB mass storage, NVMe),
   # built by the second step below (issue #2860).
   #
-  # Ungated (like `fmt` / `packaging`): gating on the affected plan
-  # would need a new `cargo narf ci affected` output, which is a follow-up,
-  # not part of this config-only change. The job builds `.ko` outputs
+  # Gated on the lint gate like every other test job, and skipped on a
+  # docs-only diff (`docs_only`): thirteen `.ko` builds per arch is the
+  # most expensive unconditional work in the workflow, and a
+  # documentation change cannot break it. The job builds `.ko` outputs
   # only; it uploads no artifacts.
   build-module:
     name: build-module / .ko / ${{ matrix.arch }}
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -256,9 +265,9 @@ jobs:
         run: cargo narf ci clippy-changed --arch=host --packages "$CI_CLIPPY_CRATES"
 
   # ── Fail-fast lint gate ──────────────────────────────────────────
-  # The heavy test jobs below (boot-smoke, kernel-test,
-  # kernel-test-gpu, net-smoke, musl-build) `need` this job, so a fmt
-  # or clippy failure skips them instead of burning 40–80 min of TCG
+  # fmt/clippy are the root of the workflow: every test job `needs`
+  # this aggregator (musl-demo via musl-build), so a fmt or clippy
+  # failure skips them all instead of burning 40–80 min of TCG
   # runner time per leg. Measured on the main oracles (runs 46334319006,
   # 46263492971): fmt ~1 min, clippy-kernel ~7–10 min/arch, test legs
   # ~40–80 min each — a lint-failing full run skips ~350–450
@@ -311,8 +320,8 @@ jobs:
 
   uefi-loader:
     name: UEFI loader unit tests and aarch64 lint
-    needs: changes
-    if: needs.changes.outputs.run_uefi == 'true'
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_uefi == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -654,7 +663,10 @@ jobs:
     name: task-#87 SMP migration repro (non-blocking)
     # Nightly + manual only — this runs several slow MTTCG boots purely to try
     # to catch the rare crash; skip it on push/PR so it never delays a merge.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Gated on the lint gate like every test job: a fmt/clippy failure on
+    # main skips the nightly legs too.
+    needs: lint-gate
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     continue-on-error: true
     # Generous: a kernel build + several slow MTTCG boots must finish
@@ -715,7 +727,8 @@ jobs:
     # asserts its own result: a guest that dies before STRESS-DONE, a KASAN
     # catch, or a failed stressor fails the step, so the job page goes red
     # instead of the failure hiding in a ::warning:: annotation.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: lint-gate
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 90
@@ -1153,8 +1166,8 @@ jobs:
 
   feature-matrix:
     name: feature-check / ${{ matrix.features }}
-    needs: changes
-    if: needs.changes.outputs.run_feature_matrix == 'true'
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_feature_matrix == 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

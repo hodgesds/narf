@@ -205,6 +205,12 @@ pub struct AffectedArgs {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub full: bool,
+    /// Every changed file is documentation/metadata (`is_ignorable_path`)
+    /// and the run is not forced full: no test job needs to run, only
+    /// `changes` / `fmt` / the lint aggregator. Never true on
+    /// nightly/manual/push runs (those force `full`), so the safety net
+    /// and the main oracle always run the whole matrix.
+    pub docs_only: bool,
     pub reasons: Vec<String>,
     pub crates: BTreeSet<String>,
     pub changed_crates: BTreeSet<String>,
@@ -231,7 +237,10 @@ impl Plan {
     /// The set of gate job names to run, always including the cheap
     /// always-on ones.
     pub fn jobs(&self) -> Vec<String> {
-        let mut jobs = vec!["fmt".to_string(), "host-tests".to_string()];
+        let mut jobs = vec!["fmt".to_string()];
+        if !self.docs_only {
+            jobs.push("host-tests".to_string());
+        }
         let mut push = |cond: bool, name: &str| {
             if cond {
                 jobs.push(name.to_string());
@@ -681,6 +690,20 @@ pub fn plan(
     p.run_gpu_tests =
         p.full || has_any(GPU_CRATES) || seeds.contains(KERNEL_BIN) || seeds.contains(VERIFICATION);
 
+    // Docs-only: every changed file is documentation/metadata and nothing
+    // forced a full run. The run_* outputs above are already all false
+    // for such a diff (no crate seeds, empty closure); this flag exists
+    // for the jobs with no run_* condition of their own (host-tests,
+    // packaging, build-module) so they can skip too. `!p.full` is what
+    // keeps nightly/manual/push runs and infra paths (a `.github/` or
+    // `build/cargo-narf/` markdown file is infra first) out of the
+    // short-circuit: those set `full` above.
+    p.docs_only =
+        !p.full && !changed_files.is_empty() && changed_files.iter().all(|f| is_ignorable_path(f));
+    if p.docs_only {
+        p.reasons.push("docs-only change — no test jobs run".into());
+    }
+
     if p.full {
         p.crates = crates.iter().map(|c| c.name.clone()).collect();
         p.run_boot_smoke = true;
@@ -1055,7 +1078,8 @@ fn extract_tags(text: &str, out: &mut BTreeSet<String>) -> Result<()> {
 /// One schema for human-readable JSON and Actions outputs.
 fn plan_value(p: &Plan) -> serde_json::Value {
     serde_json::json!({
-        "full": p.full, "reasons": p.reasons, "jobs": p.jobs(),
+        "full": p.full, "docs_only": p.docs_only,
+        "reasons": p.reasons, "jobs": p.jobs(),
         "crates": p.crates, "changed_crates": p.changed_crates,
         "clippy_crates": p.clippy_crates, "host_clippy_crates": p.host_clippy_crates,
         "subsystems": p.subsystems, "clippy_arches": p.clippy_arches,
@@ -1459,6 +1483,83 @@ mod tests {
         assert!(!docs.full, "doc-only change is not full");
         assert!(!docs.run_boot_smoke && !docs.run_musl_demo && !docs.run_net_smoke);
         assert!(!docs.run_clippy, "doc-only change skips clippy");
+    }
+
+    #[test]
+    fn docs_only_short_circuits_every_test_job() {
+        let cr = fixture();
+        let plan_for = |files: &[&str], event: &str| {
+            plan(
+                &files.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+                &cr,
+                &tags(),
+                &BTreeMap::new(),
+                &LeafDriverMap::default(),
+                event,
+                false,
+            )
+        };
+
+        // Pure documentation, including a crate specification file and a
+        // top-level license: docs_only, and every run_* gate off.
+        let docs = plan_for(
+            &[
+                "docs/design.md",
+                "README.md",
+                "userspace/specification/spec.md",
+                "LICENSE",
+            ],
+            "pull_request",
+        );
+        assert!(docs.docs_only, "pure-docs diff is docs_only");
+        assert!(!docs.full);
+        assert!(
+            !docs.run_clippy
+                && docs.host_clippy_crates.is_empty()
+                && !docs.run_uefi
+                && !docs.run_boot_smoke
+                && !docs.run_kernel_test
+                && !docs.run_gpu_tests
+                && !docs.run_musl_demo
+                && !docs.run_net_smoke
+                && !docs.run_feature_matrix,
+            "docs-only diff turns every run_* gate off"
+        );
+        assert_eq!(
+            docs.jobs(),
+            vec!["fmt".to_string()],
+            "only the always-on fmt job remains"
+        );
+
+        // Specification markdown alone is docs-only.
+        let spec = plan_for(&["scheduler/specification/spec.md"], "pull_request");
+        assert!(spec.docs_only, "spec-markdown-only diff is docs_only");
+
+        // Mixed docs + code: the normal plan, not the short-circuit.
+        let mixed = plan_for(
+            &["README.md", "filesystem/src/page_cache.rs"],
+            "pull_request",
+        );
+        assert!(!mixed.docs_only, "mixed diff is not docs_only");
+        assert!(mixed.run_kernel_test);
+
+        // A CI workflow change must run CI, never the short-circuit.
+        let ci = plan_for(&[".github/workflows/ci.yml"], "pull_request");
+        assert!(!ci.docs_only, "ci.yml-only diff is not docs_only");
+        assert!(ci.full, "ci.yml is an infra path");
+
+        // Markdown under an infra prefix is infra first (conservative).
+        let infra_md = plan_for(&[".github/README.md"], "pull_request");
+        assert!(!infra_md.docs_only, "infra markdown is not docs_only");
+        assert!(infra_md.full);
+
+        // The safety net: nightly/manual/push runs stay full even when
+        // the diff itself is pure documentation.
+        for event in ["schedule", "workflow_dispatch", "push"] {
+            let p = plan_for(&["README.md"], event);
+            assert!(p.full, "{event} always runs the full matrix");
+            assert!(!p.docs_only, "{event} is never docs_only");
+        }
     }
 
     #[test]
