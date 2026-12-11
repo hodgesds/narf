@@ -197,13 +197,88 @@ pub const MAX_EXTENT_DEPTH: u16 = 5;
 /// `eh_max` of the root node held in the inode's 60-byte `i_block`.
 pub const ROOT_MAX_ENTRIES: u16 = 4;
 
-/// What [`check_node`] measures a node against: where blocks may lie
-/// (`[first_data, total)`) and how many entries a non-root node holds.
-#[derive(Copy, Clone, Debug)]
+/// One run of the system zone `ext4_setup_system_zone` builds: blocks
+/// `[start, start + count)` hold filesystem metadata (`ino` 0) or the
+/// journal inode's data (`ino` its number).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ZoneRange {
+    pub start: u64,
+    pub count: u64,
+    pub ino: u32,
+}
+
+/// What [`check_node`] measures a node against: where blocks may lie and
+/// how many entries a non-root node holds.
+#[derive(Clone, Debug)]
 pub struct NodeLimits {
     pub first_data: u64,
     pub total: u64,
     pub block_max: u16,
+    /// The system zone, sorted and disjoint (empty when not built).
+    pub zone: alloc::sync::Arc<[ZoneRange]>,
+    /// The inode whose tree is checked: its own system-zone blocks (the
+    /// journal's) are valid for it.
+    pub ino: u32,
+}
+
+impl NodeLimits {
+    /// `ext4_sb_block_valid`: `[start, start + count)` lies past
+    /// `s_first_data_block`, inside `s_blocks_count`, and outside the
+    /// system zone except for runs that belong to this inode.
+    pub fn block_valid(&self, start: u64, count: u64) -> bool {
+        let Some(end) = start.checked_add(count) else {
+            return false;
+        };
+        if start <= self.first_data || end > self.total {
+            return false;
+        }
+        let first = self.zone.partition_point(|r| r.start + r.count <= start);
+        self.zone[first..]
+            .iter()
+            .take_while(|r| r.start < end)
+            .all(|r| self.ino != 0 && r.ino == self.ino)
+    }
+}
+
+/// Add `[start, start + count)` for `ino` to a system zone being built
+/// (`add_system_zone`): runs of the same owner that touch or overlap are
+/// merged; a run that overlaps another owner's is EFSCORRUPTED (`None`).
+pub fn zone_add(zone: &mut Vec<ZoneRange>, start: u64, count: u64, ino: u32) -> Option<()> {
+    if count == 0 {
+        return Some(());
+    }
+    let mut new = ZoneRange { start, count, ino };
+    let end = start.checked_add(count)?;
+    // Runs that touch or overlap the new one.
+    let lo = zone.partition_point(|r| r.start + r.count < start);
+    let mut hi = lo;
+    while hi < zone.len() && zone[hi].start <= end {
+        let r = zone[hi];
+        let overlaps = r.start < end && start < r.start + r.count;
+        if r.ino != ino {
+            if overlaps {
+                return None;
+            }
+            hi += 1;
+            continue;
+        }
+        let new_end = (new.start + new.count).max(r.start + r.count);
+        new.start = new.start.min(r.start);
+        new.count = new_end - new.start;
+        hi += 1;
+    }
+    // Keep runs of other owners that only touch the new run.
+    let kept: Vec<ZoneRange> = zone[lo..hi]
+        .iter()
+        .copied()
+        .filter(|r| r.ino != ino)
+        .collect();
+    zone.splice(lo..hi, core::iter::empty());
+    for r in kept.into_iter().chain(core::iter::once(new)) {
+        let at = zone.partition_point(|x| x.start < r.start);
+        zone.insert(at, r);
+    }
+    Some(())
 }
 
 /// `__ext4_ext_check` for one node, without the tail checksum: magic,
@@ -216,7 +291,7 @@ pub fn check_node(
     bytes: &[u8],
     depth: u16,
     parent_key: Option<u32>,
-    limits: NodeLimits,
+    limits: &NodeLimits,
 ) -> Option<ExtentHeader> {
     let hdr = ExtentHeader::parse(bytes)?;
     let cap = if parent_key.is_none() {
@@ -234,12 +309,8 @@ pub fn check_node(
     {
         return None;
     }
-    let inside = |start: u64, len: u64| {
-        start >= limits.first_data
-            && start
-                .checked_add(len)
-                .is_some_and(|end| end <= limits.total)
-    };
+    // `ext4_valid_extent` / `ext4_valid_extent_idx`: `ext4_inode_block_valid`.
+    let inside = |start: u64, len: u64| limits.block_valid(start, len);
     let mut next = 0u64;
     let mut first = None;
     for i in 0..usize::from(hdr.entries) {
@@ -296,7 +367,7 @@ impl ExtentWalk {
                 None => return LookupOutcome::Corrupt,
             },
         };
-        let Some(hdr) = check_node(buf, depth, key, self.limits) else {
+        let Some(hdr) = check_node(buf, depth, key, &self.limits) else {
             return LookupOutcome::Corrupt;
         };
         let outcome = lookup_in_node(buf, logical_block);

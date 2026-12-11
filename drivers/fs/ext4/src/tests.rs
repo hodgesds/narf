@@ -35,8 +35,9 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::extent::{
-    empty_iblock_leaf, find_physical_for_logical, insert_into_leaf, lookup_in_node, ExtentHeader,
-    ExtentIndex, ExtentLeaf, InsertOutcome, LookupOutcome, EXT4_EXTENT_MAGIC,
+    empty_iblock_leaf, find_physical_for_logical, insert_into_leaf, lookup_in_node, CorruptTree,
+    ExtentHeader, ExtentIndex, ExtentLeaf, InsertOutcome, LookupOutcome, NodeLimits,
+    EXT4_EXTENT_MAGIC,
 };
 use super::htree::{ext4fs_dirhash, hash_version, DxRoot, DX_ROOT_ENTRIES_OFF, DX_ROOT_HEAD_OFF};
 use super::inode::{Ext4Inode, EXT4_EXTENTS_FL, EXT4_INDEX_FL};
@@ -219,10 +220,11 @@ kernel_test_in!("drivers/fs/ext4", smoke_ext4_extent_walk_leaf_only);
 // ── 5: Extent-tree walk — 2-level (index → leaf) ───────────────────
 
 fn smoke_ext4_extent_walk_index_to_leaf() -> TestResult {
-    // Root: depth=1, one index pointing at child block 555.
+    // Root: depth=1, one index (key 5, the child's first logical block)
+    // pointing at child block 555.
     let mut root = vec![0u8; 12 + 12];
     put_extent_header(&mut root, 1, 4, 1);
-    put_extent_index(&mut root, 12, 0, 555);
+    put_extent_index(&mut root, 12, 5, 555);
 
     // Child leaf: one extent [logical 5, 5+10) → phys 9000.
     let mut child = vec![0u8; 12 + 12];
@@ -237,33 +239,30 @@ fn smoke_ext4_extent_walk_index_to_leaf() -> TestResult {
         _ => return TestResult::Fail("root must dispatch to child block 555"),
     }
     // Drive find_physical_for_logical via a closure that returns the child.
-    let phys = find_physical_for_logical(&root, 7, |blk| {
-        if blk == 555 {
-            Some(child.clone())
-        } else {
-            None
-        }
-    });
-    if phys != Some(9002) {
+    let limits = || NodeLimits {
+        first_data: 1,
+        total: 1 << 20,
+        block_max: 340,
+        zone: alloc::sync::Arc::from(alloc::vec::Vec::new()),
+        ino: 12,
+    };
+    let fetch = |blk: u64| (blk == 555).then(|| child.clone());
+    if find_physical_for_logical(&root, 7, limits(), fetch) != Ok(Some(9002)) {
         return TestResult::Fail("two-level walk must land at phys 9002");
     }
-    // Below the index range (logical 1) — root walker has no entry
-    // covering it; it returns Hole.
-    let phys = find_physical_for_logical(&root, 1, |blk| {
-        if blk == 555 {
-            Some(child.clone())
-        } else {
-            None
-        }
-    });
-    if phys != Some(0) && phys.is_some() {
-        // The walk descends because the root's first index logical
-        // is 0; the child reports Hole for logical 1 because its
-        // first leaf starts at logical 5. find_physical_for_logical
-        // converts Hole → None.
-        if phys.is_some() {
-            return TestResult::Fail("logical 1 should be a hole (None)");
-        }
+    // Logical 1 is below the root's first index key: a hole.
+    if find_physical_for_logical(&root, 1, limits(), fetch) != Ok(None) {
+        return TestResult::Fail("logical 1 should be a hole (None)");
+    }
+    // A child that cannot be fetched, or that fails the node check, is a
+    // corrupt tree, not a hole (#2551).
+    if find_physical_for_logical(&root, 7, limits(), |_| None) != Err(CorruptTree) {
+        return TestResult::Fail("an unreadable child must be a corrupt tree");
+    }
+    let mut short = limits();
+    short.total = 9000;
+    if find_physical_for_logical(&root, 7, short, fetch) != Err(CorruptTree) {
+        return TestResult::Fail("a leaf past the filesystem must be a corrupt tree");
     }
     TestResult::Pass
 }

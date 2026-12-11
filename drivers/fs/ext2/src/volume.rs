@@ -303,6 +303,9 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     pub device: Arc<B>,
     pub superblock: Superblock,
     pub group_descs: Vec<GroupDesc>,
+    /// `s_system_blks`: the blocks only metadata and the journal may use
+    /// ([`Self::setup_system_zone`]), sorted and disjoint.
+    system_zone: IrqSafeSpinLock<Arc<[super::extent::ZoneRange]>>,
     pub domain: DomainId,
     pub self_weak: Weak<Ext2Volume<B>>,
     /// Per-volume scratch buffer pool + free list. Wrapped in a spinlock
@@ -906,6 +909,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             device,
             superblock,
             group_descs,
+            system_zone: IrqSafeSpinLock::new(Arc::from(Vec::new())),
             domain,
             self_weak: self_weak.clone(),
             io: IrqSafeSpinLock::new(io),
@@ -932,6 +936,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             jbd: jbd_state.map(|(journal, inode)| jbd::Jbd::new(journal, inode, block_size)),
             dev,
         });
+        // `ext4_setup_system_zone`, before the root inode is read.
+        volume.setup_system_zone().await?;
         let root_inode = volume.read_inode(super::EXT2_ROOT_INO).await?;
         *volume.root_inode.lock() = Some(root_inode);
         // `ext4_init_orphan_info`: a bad orphan block fails the mount (EIO).
@@ -1022,7 +1028,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !metadata_csum::verify_inode_checksum(sb, inode_no, &inode_bytes) {
             return Err(FsError::BadChecksum);
         }
-        let inode = Inode::parse(&inode_bytes).ok_or(FsError::Corrupted)?;
+        let mut inode = Inode::parse(&inode_bytes).ok_or(FsError::Corrupted)?;
+        inode.ino = inode_no;
         if inode.links_count == 0 || inode.mode & 0xF000 != 0x8000 {
             return Err(FsError::Corrupted);
         }
@@ -1150,10 +1157,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 logical as u32
             };
             let mut depth = 8u32;
+            // Before the system zone exists (`ext4_setup_system_zone` runs
+            // after the journal is loaded), as Linux maps the journal.
             let mut walk = ExtentWalk::new(NodeLimits {
                 first_data: u64::from(sb.first_data_block),
                 total: sb.total_blocks(),
                 block_max: ((sb.block_size() as usize - 12) / 12) as u16,
+                zone: Arc::from(Vec::new()),
+                ino: 0,
             });
             loop {
                 match walk.step(&node_buf, logical32) {
@@ -1700,7 +1711,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// [`Self::iget`] when the caller has just read or written `inode`. A
     /// node that became live meanwhile wins (its cached inode was refreshed
     /// by the write funnel), so two racing lookups still share one node.
-    pub(crate) fn iget_with(&self, inode_no: u32, inode: Inode) -> Arc<super::node::Ext2Node<B>> {
+    pub(crate) fn iget_with(
+        &self,
+        inode_no: u32,
+        mut inode: Inode,
+    ) -> Arc<super::node::Ext2Node<B>> {
+        inode.ino = inode_no;
         let volume = self
             .self_weak
             .upgrade()
@@ -3034,7 +3050,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !metadata_csum::verify_inode_checksum(&self.superblock, inode_no, &buf) {
             return Err(FsError::InvalidData);
         }
-        Inode::parse(&buf).ok_or(FsError::Io(narf_block::BlockError::IOError))
+        let mut inode = Inode::parse(&buf).ok_or(FsError::Io(narf_block::BlockError::IOError))?;
+        inode.ino = inode_no;
+        Ok(inode)
     }
 
     /// Resolve the `i`th logical block of `inode` to its physical
@@ -3045,6 +3063,96 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// tree root; ext2/3 walks the legacy 12-direct + 3-indirect
     /// pointer chain.
     pub async fn map_block(&self, inode: &Inode, logical: u64) -> Result<u64, FsError> {
+        let physical = self.map_block_unchecked(inode, logical).await?;
+        self.check_block_validity(inode, physical).await
+    }
+
+    /// `check_block_validity`, run on every block `ext4_map_blocks`
+    /// maps: outside the journal inode, a mapped block must be one
+    /// `ext4_inode_block_valid` accepts (past `s_first_data_block`, inside
+    /// the filesystem, outside the system zone), or the mapping is
+    /// EFSCORRUPTED. A hole (0) passes.
+    async fn check_block_validity(&self, inode: &Inode, physical: u64) -> Result<u64, FsError> {
+        if physical == 0 || self.is_journal_inode(inode) {
+            return Ok(physical);
+        }
+        if self.extent_limits(inode.ino).block_valid(physical, 1) {
+            return Ok(physical);
+        }
+        self.fs_error(sb_state::ErrorSite {
+            func: "check_block_validity",
+            ino: inode.ino,
+            block: physical,
+            errno: 0,
+        })
+        .await;
+        Err(FsError::Corrupted)
+    }
+
+    /// Whether `inode` is this volume's internal journal.
+    fn is_journal_inode(&self, inode: &Inode) -> bool {
+        inode.ino != 0 && self.superblock.has_journal() && inode.ino == self.superblock.journal_inum
+    }
+
+    /// `ext4_setup_system_zone`: every group's superblock copy and
+    /// descriptor table (`ext4_num_base_meta_blocks`), bitmaps and inode
+    /// table, and the internal journal's blocks under its own inode
+    /// number (`ext4_protect_reserved_inode`). Journal blocks that overlap
+    /// metadata are EFSCORRUPTED, which fails the mount as it fails
+    /// Linux's.
+    async fn setup_system_zone(&self) -> Result<(), FsError> {
+        use super::extent::zone_add;
+        let sb = &self.superblock;
+        let itb = u64::from(uninit::inode_table_blocks(sb));
+        let mut zone = Vec::new();
+        for (group, gd) in self.group_descs.iter().enumerate() {
+            let group = group as u32;
+            let meta = u64::from(uninit::base_meta_blocks(sb, group));
+            let ok = zone_add(&mut zone, uninit::group_first_block(sb, group), meta, 0)
+                .and_then(|()| zone_add(&mut zone, gd.block_bitmap, 1, 0))
+                .and_then(|()| zone_add(&mut zone, gd.inode_bitmap, 1, 0))
+                .and_then(|()| zone_add(&mut zone, gd.inode_table, itb, 0));
+            if ok.is_none() {
+                return Err(FsError::Corrupted);
+            }
+        }
+        if sb.has_journal() {
+            let ino = sb.journal_inum;
+            if ino < super::EXT2_ROOT_INO || ino > sb.inodes_count {
+                return Err(FsError::InvalidData);
+            }
+            let journal = self.read_inode(ino).await?;
+            let bs = self.block_size() as u64;
+            let blocks = journal.size.div_ceil(bs);
+            let mut run: Option<(u64, u64)> = None;
+            let flush = |zone: &mut Vec<_>, run: Option<(u64, u64)>| match run {
+                Some((start, len)) => zone_add(zone, start, len, ino),
+                None => Some(()),
+            };
+            for logical in 0..blocks {
+                let physical = self.map_block_unchecked(&journal, logical).await?;
+                run = match run {
+                    Some((start, len)) if physical != 0 && physical == start + len => {
+                        Some((start, len + 1))
+                    }
+                    _ => {
+                        if flush(&mut zone, run).is_none() {
+                            return Err(FsError::Corrupted);
+                        }
+                        (physical != 0).then_some((physical, 1))
+                    }
+                };
+            }
+            if flush(&mut zone, run).is_none() {
+                return Err(FsError::Corrupted);
+            }
+        }
+        *self.system_zone.lock() = Arc::from(zone);
+        Ok(())
+    }
+
+    /// [`Self::map_block`] without the block-validity check.
+    async fn map_block_unchecked(&self, inode: &Inode, logical: u64) -> Result<u64, FsError> {
         if self.superblock.uses_extents() && inode.uses_extents() {
             return self.map_block_extents(inode, logical).await;
         }
@@ -3061,15 +3169,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if logical < single_max {
             let idx = logical - direct_max;
             let l1 = inode.block[super::inode::SINGLE_IND_IDX];
-            return Ok(self.read_indirect(l1, idx).await? as u64);
+            return Ok(self.read_indirect(inode, l1, idx).await? as u64);
         }
         if logical < double_max {
             let l = logical - single_max;
             let l1 = l / p;
             let l0 = l % p;
             let l2_block = inode.block[super::inode::DOUBLE_IND_IDX];
-            let middle = self.read_indirect(l2_block, l1).await?;
-            return Ok(self.read_indirect(middle, l0).await? as u64);
+            let middle = self.read_indirect(inode, l2_block, l1).await?;
+            return Ok(self.read_indirect(inode, middle, l0).await? as u64);
         }
         if logical < triple_max {
             let l = logical - double_max;
@@ -3077,9 +3185,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let l1 = (l / p) % p;
             let l0 = l % p;
             let l3_block = inode.block[super::inode::TRIPLE_IND_IDX];
-            let middle = self.read_indirect(l3_block, l2).await?;
-            let leaf = self.read_indirect(middle, l1).await?;
-            return Ok(self.read_indirect(leaf, l0).await? as u64);
+            let middle = self.read_indirect(inode, l3_block, l2).await?;
+            let leaf = self.read_indirect(inode, middle, l1).await?;
+            return Ok(self.read_indirect(inode, leaf, l0).await? as u64);
         }
         Err(FsError::Io(narf_block::BlockError::InvalidRange))
     }
@@ -3099,7 +3207,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// unwritten extents.
     pub async fn map_block_allocated(&self, inode: &Inode, logical: u64) -> Result<u64, FsError> {
         if self.superblock.uses_extents() && inode.uses_extents() {
-            return self.map_block_extents_as(inode, logical, true).await;
+            let physical = self.map_block_extents_as(inode, logical, true).await?;
+            return self.check_block_validity(inode, physical).await;
         }
         self.map_block(inode, logical).await
     }
@@ -3128,7 +3237,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // Every node is checked the way `__ext4_ext_check` checks it before
         // it is used (issue #2551): a corrupt tree must not map a read, or
         // a write through the mapping, onto a block it doesn't own.
-        let mut walk = ExtentWalk::new(self.extent_limits());
+        let mut walk = ExtentWalk::new(self.extent_limits(inode.ino));
         loop {
             match walk.step(&node_buf, logical32) {
                 LookupOutcome::Mapped {
@@ -3153,6 +3262,26 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     let bs = self.block_size();
                     let mut child = alloc::vec![0u8; bs];
                     self.read_block(child_block, &mut child).await?;
+                    // `__ext4_ext_check` below the root: the tail checksum
+                    // (EFSBADCRC). The seed needs the inode number, which
+                    // an inode not yet given one (0) does not have.
+                    if inode.ino != 0
+                        && !metadata_csum::verify_extent_block_checksum(
+                            &self.superblock,
+                            inode.ino,
+                            inode.generation,
+                            &child,
+                        )
+                    {
+                        self.fs_error(sb_state::ErrorSite {
+                            func: "__ext4_ext_check",
+                            ino: inode.ino,
+                            block: child_block,
+                            errno: narf_lib::errno::EFSBADCRC,
+                        })
+                        .await;
+                        return Err(FsError::BadChecksum);
+                    }
                     node_buf = child;
                 }
             }
@@ -3161,17 +3290,46 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// Read pointer `index` from the indirect block `block_no`.
     /// `block_no == 0` is a hole — returns 0.
-    async fn read_indirect(&self, block_no: u32, index: u64) -> Result<u32, FsError> {
+    ///
+    /// `ext4_get_branch`: an indirect block past `s_blocks_count` is
+    /// EFSCORRUPTED, and every pointer the block holds must be valid
+    /// (`ext4_check_indirect_blockref`) unless it is the journal's.
+    async fn read_indirect(
+        &self,
+        inode: &Inode,
+        block_no: u32,
+        index: u64,
+    ) -> Result<u32, FsError> {
         if block_no == 0 {
             return Ok(0);
         }
         if index >= self.pointers_per_block() as u64 {
             return Err(FsError::Io(narf_block::BlockError::InvalidRange));
         }
+        if u64::from(block_no) > self.superblock.total_blocks() {
+            return Err(FsError::Corrupted);
+        }
         let off = (index as usize) * 4;
         // Indirect blocks are ordinary bdev-mapping pages: a sequential walk
         // of a large file hits the same cached page for every data block.
         let block = self.read_block_view(u64::from(block_no)).await?;
+        if !self.is_journal_inode(inode) {
+            let limits = self.extent_limits(inode.ino);
+            let bad = block.chunks_exact(4).find_map(|word| {
+                let blk = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                (blk != 0 && !limits.block_valid(u64::from(blk), 1)).then_some(blk)
+            });
+            if let Some(blk) = bad {
+                self.fs_error(sb_state::ErrorSite {
+                    func: "ext4_get_branch",
+                    ino: inode.ino,
+                    block: u64::from(blk),
+                    errno: 0,
+                })
+                .await;
+                return Err(FsError::Corrupted);
+            }
+        }
         Ok(u32::from_le_bytes([
             block[off],
             block[off + 1],

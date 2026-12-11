@@ -235,11 +235,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// The bounds [`check_node`] holds
     /// every extent node of this volume to.
-    pub(super) fn extent_limits(&self) -> NodeLimits {
+    /// What `__ext4_ext_check` measures inode `ino`'s extent nodes against,
+    /// with the system zone as built at mount.
+    pub(super) fn extent_limits(&self, ino: u32) -> NodeLimits {
         NodeLimits {
             first_data: u64::from(self.superblock.first_data_block),
             total: self.superblock.total_blocks(),
             block_max: self.extent_block_max(),
+            zone: self.system_zone.lock().clone(),
+            ino,
         }
     }
 
@@ -288,8 +292,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         parent_key: Option<u32>,
     ) -> Result<ExtentHeader, FsError> {
         let is_root = parent_key.is_none();
-        let hdr =
-            check_node(bytes, depth, parent_key, self.extent_limits()).ok_or(FsError::Corrupted)?;
+        let hdr = check_node(bytes, depth, parent_key, &self.extent_limits(inode_no))
+            .ok_or(FsError::Corrupted)?;
         if !is_root
             && !metadata_csum::verify_extent_block_checksum(
                 &self.superblock,
