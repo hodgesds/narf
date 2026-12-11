@@ -12,7 +12,7 @@
 //! to the executor (no user mode, no scheduler).
 #![allow(dead_code)] // errno/flag reference table + harness helpers
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use alloc::sync::Arc;
 use narf_memory::AddressSpace;
@@ -41,6 +41,8 @@ pub use crate::errno::wire::*;
 /// helpers use offsets through `FAKE_TASK + 42`, hence the 68-slot margin.
 pub const FAKE_TASK: u64 = crate::PID_MAX - 68;
 static TASK_SLOT: AtomicU64 = AtomicU64::new(FAKE_TASK);
+/// The CPU that runs the test.
+static TASK_CPU: AtomicUsize = AtomicUsize::new(0);
 type TestAsLookupFn = fn() -> Option<Arc<AddressSpace>>;
 static SAVED_AS_LOOKUP: narf_lib::sync::IrqSafeSpinLock<Option<TestAsLookupFn>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -65,8 +67,15 @@ pub fn install_test_address_space() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The test's task runs on the test's CPU and on no other. Were it current on
+/// every CPU, each timer tick of another one would act for it too, and could
+/// take an expired timer or a signal that the test was about to look at.
 fn task_lookup() -> u64 {
-    TASK_SLOT.load(Ordering::Relaxed)
+    if narf_lib::percpu::current_cpu() == TASK_CPU.load(Ordering::Relaxed) {
+        TASK_SLOT.load(Ordering::Relaxed)
+    } else {
+        narf_scheduler::current_task_id().raw()
+    }
 }
 
 /// Override the current-task id the harness reports. Resets to
@@ -108,6 +117,7 @@ impl TrapContext for AbiCtx {
 /// test; pair with [`teardown`].
 pub fn setup() {
     TASK_SLOT.store(FAKE_TASK, Ordering::Relaxed);
+    TASK_CPU.store(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
     *TEST_AS.lock() = None;
     // The kernel-test registry shares one image, and process/VM tests install
     // a global scheduler bridge. ABI smokes promise a no-AS baseline unless
