@@ -77,6 +77,7 @@ impl ProtectionKeys {
     }
 
     /// Whether a mapping can have another key than 0.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn in_use(&self) -> bool {
         self.0.load(Ordering::Relaxed) & USED != 0
     }
