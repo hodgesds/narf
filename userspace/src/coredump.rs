@@ -12,6 +12,7 @@ use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     future::Future,
     pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll},
 };
 use narf_filesystem::{FileOps, FsError};
@@ -218,50 +219,59 @@ impl Drop for DumpWrite {
 /// which is the whole reason to set a non-zero limit instead of zero. This
 /// writer addresses the file by absolute offset rather than sequentially,
 /// so the equivalent test is on the end of the range.
+///
+/// A pipe sink ignores `offset` and `limit`: for pipes Linux sets
+/// `cprm.limit = RLIM_INFINITY` and `RLIMIT_CORE` does not truncate, and
+/// the bytes go to the helper's stdin as a sequential stream.
 fn write_at(
     task: u64,
-    file: Arc<dyn FileOps>,
+    sink: &DumpSink,
     limit: u64,
     offset: u64,
     buf: &[u8],
 ) -> Result<(), DumpWriteError> {
-    if offset >= limit {
-        return Ok(());
-    }
-    let room = (limit - offset) as usize;
-    let buf = if buf.len() > room { &buf[..room] } else { buf };
-    let mut written = 0;
-    while written < buf.len() {
-        if dump_interrupted(task) {
-            return Err(DumpWriteError::Killed);
+    match sink {
+        DumpSink::Pipe(pipe) => write_pipe(task, pipe, buf),
+        DumpSink::File(file) => {
+            if offset >= limit {
+                return Ok(());
+            }
+            let room = (limit - offset) as usize;
+            let buf = if buf.len() > room { &buf[..room] } else { buf };
+            let mut written = 0;
+            while written < buf.len() {
+                if dump_interrupted(task) {
+                    return Err(DumpWriteError::Killed);
+                }
+                // Bound even the metadata operation. Payload is copied before the
+                // async write so cancellation can release the process's RAM safely.
+                let chunk = &buf[written..buf.len().min(written + 64 * 1024)];
+                let bytes = chunk.to_vec();
+                let target = file.clone();
+                let at = offset + written as u64;
+                let write = DumpWrite {
+                    task,
+                    write: Some(Box::pin(async move { target.write(at, &bytes).await })),
+                    started: false,
+                    drain: drain_dump_write,
+                };
+                let n = match poll_blocking(write) {
+                    Some(result) => result?,
+                    None => return Err(DumpWriteError::Unavailable),
+                };
+                if n == 0 || n > chunk.len() {
+                    return Err(DumpWriteError::Filesystem(FsError::InvalidData));
+                }
+                written += n;
+            }
+            Ok(())
         }
-        // Bound even the metadata operation. Payload is copied before the
-        // async write so cancellation can release the process's RAM safely.
-        let chunk = &buf[written..buf.len().min(written + 64 * 1024)];
-        let bytes = chunk.to_vec();
-        let target = file.clone();
-        let at = offset + written as u64;
-        let write = DumpWrite {
-            task,
-            write: Some(Box::pin(async move { target.write(at, &bytes).await })),
-            started: false,
-            drain: drain_dump_write,
-        };
-        let n = match poll_blocking(write) {
-            Some(result) => result?,
-            None => return Err(DumpWriteError::Unavailable),
-        };
-        if n == 0 || n > chunk.len() {
-            return Err(DumpWriteError::Filesystem(FsError::InvalidData));
-        }
-        written += n;
     }
-    Ok(())
 }
 
 fn write_metadata(
     task: u64,
-    file: Arc<dyn FileOps>,
+    sink: &DumpSink,
     limit: u64,
     ehdr: &Elf64_Ehdr,
     phdrs: &[Elf64_Phdr],
@@ -282,7 +292,240 @@ fn write_metadata(
     }
     // Sequential bounded writes rather than a small write per VMA.
     // A short/interrupted write retains the notes before the large table.
-    write_at(task, file, limit, 0, &bytes)
+    write_at(task, sink, limit, 0, &bytes)
+}
+
+/// Where core bytes go: a file at absolute offsets, or a helper's stdin as a
+/// sequential stream. Linux `cprm->file` is the same `struct file *` either
+/// way; the pipe write end is just a file that ignores the offset.
+pub(crate) enum DumpSink {
+    File(Arc<dyn FileOps>),
+    Pipe(Arc<crate::pipe::PipeWrite>),
+}
+
+/// What `emit_dump` reports: the write error, and whether it happened while
+/// writing the ELF header + notes (the file path logs that stage; a segment
+/// failure stays silent, as today).
+struct EmitFailure {
+    error: DumpWriteError,
+    metadata: bool,
+}
+
+/// Concurrent pipe-dump count (Linux `core_pipe_count`), incremented on
+/// entry to a pipe dump and decremented on every exit by `PipeLimitGuard`.
+static CORE_PIPE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Linux's `core_pipe_count` guard: `core_pipe_limit` (default 0 =
+/// unlimited) caps concurrent pipe dumps; a dump over the limit is skipped.
+/// The count is decremented in `Drop`, so every exit path — spawn failure,
+/// `BrokenPipe`, SIGKILL — releases it.
+struct PipeLimitGuard;
+
+impl PipeLimitGuard {
+    fn acquire() -> Option<Self> {
+        let limit = narf_filesystem::procfs::sys_kernel::core_pipe_limit();
+        loop {
+            let count = CORE_PIPE_COUNT.load(Ordering::Acquire);
+            if limit != 0 && count >= u64::from(limit) {
+                return None;
+            }
+            if CORE_PIPE_COUNT
+                .compare_exchange(count, count + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(Self);
+            }
+        }
+    }
+}
+
+impl Drop for PipeLimitGuard {
+    fn drop(&mut self) {
+        CORE_PIPE_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Ids for pipe-dump readiness waiters: one per `PipeDumpWrite` /
+/// `PipeReaderClosed` instance. `arm`/`disarm` pair by id, so each future's
+/// park is its own.
+static NEXT_PIPE_DUMP_WAITER: AtomicU64 = AtomicU64::new(1);
+
+/// One blocking pipe write for the core dumper: `PipeWrite::write` answers
+/// `Ok(0)` when the 64 KiB ring is full instead of pending (the `write(2)`
+/// syscall layer parks and re-executes on that answer), so a plain
+/// `poll_blocking` loop over it would spin. This future turns the 0 into a
+/// park on the pipe's readiness cell (`POLL_OUT`, armed with the task's own
+/// waker), exactly as the syscall layer does, and reports a closed reader
+/// as `BrokenPipe`. The signal waker + `dump_interrupted` arm is copied
+/// from `DumpWrite`: SIGKILL ends the dump even mid-park.
+///
+/// No drain is needed on drop: the inner write owns only its pipe Arc and
+/// the caller's buffer, and bytes already copied into the ring are
+/// published — the only drop duty is disarming the readiness waiter.
+struct PipeDumpWrite<'a> {
+    task: u64,
+    pipe: &'a crate::pipe::PipeWrite,
+    buf: &'a [u8],
+    write: Option<narf_filesystem::FsFuture<'a, usize>>,
+    waiter_id: u64,
+}
+
+impl<'a> PipeDumpWrite<'a> {
+    fn new(task: u64, pipe: &'a crate::pipe::PipeWrite, buf: &'a [u8]) -> Self {
+        Self {
+            task,
+            pipe,
+            buf,
+            write: None,
+            waiter_id: NEXT_PIPE_DUMP_WAITER.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+impl Future for PipeDumpWrite<'_> {
+    type Output = Result<usize, DumpWriteError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        use narf_filesystem::{POLL_ERR, POLL_OUT};
+        let this = self.get_mut();
+        // Register before checking SIGKILL or polling I/O, as `DumpWrite` does.
+        crate::handlers::register_signal_waker(this.task, cx.waker().clone());
+        if dump_interrupted(this.task) {
+            return Poll::Ready(Err(DumpWriteError::Killed));
+        }
+        loop {
+            if let Some(write) = this.write.as_mut() {
+                match write.as_mut().poll(cx) {
+                    Poll::Ready(Ok(n)) => {
+                        this.write = None;
+                        if n > 0 {
+                            return Poll::Ready(Ok(n));
+                        }
+                        // `n == 0`: the ring was full when the write ran.
+                        // Fall through and arm on room below.
+                    }
+                    Poll::Ready(Err(error)) => {
+                        this.write = None;
+                        return Poll::Ready(Err(DumpWriteError::Filesystem(error)));
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            // A closed reader is `BrokenPipe` even on a full pipe: the
+            // `PipeRead` drop latches `POLL_ERR` into the cell, so this
+            // check and the arm below cannot miss the close.
+            if this.pipe.poll_readiness() & POLL_ERR != 0 {
+                return Poll::Ready(Err(DumpWriteError::Filesystem(FsError::BrokenPipe)));
+            }
+            // Arm on room (or a close racing us): `Ready` means room freed
+            // or the reader closed since the write ran — retry the write.
+            // `Pending` means park until a drain or a close wakes us. The
+            // cell's level is maintained on every transfer (`POLL_OUT`
+            // clears when the ring fills), so a full pipe arms `Pending`
+            // and this loop cannot spin.
+            match this
+                .pipe
+                .readiness()
+                .map(|cell| cell.arm(this.waiter_id, POLL_OUT | POLL_ERR, cx.waker()))
+            {
+                Some(Poll::Ready(_)) => {}
+                Some(Poll::Pending) => return Poll::Pending,
+                None => return Poll::Ready(Err(DumpWriteError::Unavailable)),
+            }
+            this.write = Some(this.pipe.write(0, this.buf));
+        }
+    }
+}
+
+impl Drop for PipeDumpWrite<'_> {
+    fn drop(&mut self) {
+        crate::handlers::drop_signal_waker(self.task);
+        if let Some(cell) = self.pipe.readiness() {
+            cell.disarm(self.waiter_id);
+        }
+    }
+}
+
+/// Stream `buf` to the helper's stdin, parking when the ring is full and
+/// stopping on `BrokenPipe` or SIGKILL. The file path's `write_at` loop,
+/// with the pipe's 0-means-full answered by parking instead of erroring.
+fn write_pipe(
+    task: u64,
+    pipe: &Arc<crate::pipe::PipeWrite>,
+    buf: &[u8],
+) -> Result<(), DumpWriteError> {
+    let mut written = 0;
+    while written < buf.len() {
+        if dump_interrupted(task) {
+            return Err(DumpWriteError::Killed);
+        }
+        let chunk = &buf[written..buf.len().min(written + 64 * 1024)];
+        let n = match poll_blocking(PipeDumpWrite::new(task, pipe, chunk)) {
+            Some(result) => result?,
+            None => return Err(DumpWriteError::Unavailable),
+        };
+        if n == 0 || n > chunk.len() {
+            return Err(DumpWriteError::Filesystem(FsError::InvalidData));
+        }
+        written += n;
+    }
+    Ok(())
+}
+
+/// Wait for the helper to finish reading (Linux `wait_for_dump_helpers`):
+/// park until the read end closes (`POLL_ERR` latched into the shared cell
+/// by the `PipeRead` drop), or SIGKILL ends the wait. Only used when
+/// `core_pipe_limit` is nonzero — the default 0 means the dumper does not
+/// wait. The caller must already have signalled EOF
+/// (`PipeWrite::shutdown_write`) so the helper can finish reading at all.
+struct PipeReaderClosed<'a> {
+    task: u64,
+    pipe: &'a crate::pipe::PipeWrite,
+    waiter_id: u64,
+}
+
+impl<'a> PipeReaderClosed<'a> {
+    fn new(task: u64, pipe: &'a crate::pipe::PipeWrite) -> Self {
+        Self {
+            task,
+            pipe,
+            waiter_id: NEXT_PIPE_DUMP_WAITER.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+impl Future for PipeReaderClosed<'_> {
+    type Output = Result<(), DumpWriteError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        use narf_filesystem::POLL_ERR;
+        let this = self.get_mut();
+        crate::handlers::register_signal_waker(this.task, cx.waker().clone());
+        if dump_interrupted(this.task) {
+            return Poll::Ready(Err(DumpWriteError::Killed));
+        }
+        if this.pipe.poll_readiness() & POLL_ERR != 0 {
+            return Poll::Ready(Ok(()));
+        }
+        match this
+            .pipe
+            .readiness()
+            .map(|cell| cell.arm(this.waiter_id, POLL_ERR, cx.waker()))
+        {
+            Some(Poll::Ready(_)) => Poll::Ready(Ok(())),
+            Some(Poll::Pending) => Poll::Pending,
+            None => Poll::Ready(Err(DumpWriteError::Unavailable)),
+        }
+    }
+}
+
+impl Drop for PipeReaderClosed<'_> {
+    fn drop(&mut self) {
+        crate::handlers::drop_signal_waker(self.task);
+        if let Some(cell) = self.pipe.readiness() {
+            cell.disarm(self.waiter_id);
+        }
+    }
 }
 
 /// `struct elf_prpsinfo` — the note that tells a debugger *which* process this
@@ -584,8 +827,15 @@ pub(crate) enum CoreTarget {
     /// task's working directory unless it starts with `/`.
     File(String),
     /// `COREDUMP_PIPE`: `|program args` — the dump goes to a helper's stdin
-    /// and nothing is written to any directory.
-    Pipe,
+    /// and nothing is written to any directory. `argv` is the pattern split
+    /// on spaces *before* `%` expansion (Linux `coredump_parse`), so a
+    /// specifier expanding to a space does not split. `needs_pidfd` is set
+    /// when a `%F` was expanded: the crashing tgid's pidfd is installed at
+    /// fd 3 in the helper and `3` is the substituted value.
+    Pipe {
+        argv: Vec<String>,
+        needs_pidfd: bool,
+    },
     /// `COREDUMP_SOCK`: `@path` — the dump goes to an `AF_UNIX` socket.
     Socket,
 }
@@ -618,24 +868,23 @@ fn push_escaped(name: &mut String, text: &str) {
     name.extend(text.chars().map(|c| if c == '/' { '!' } else { c }));
 }
 
-/// `fs/coredump.c::coredump_parse` for the pattern `pattern`.
-///
-/// A pattern starting with `|` or `@` names a helper or a socket; its
-/// arguments are not expanded here because nothing consumes them. Anything
-/// else is a file name template: `%%` is a percent sign, an unknown
-/// specifier and a lone trailing `%` are dropped, `%e`/`%h`/`%E` have every
-/// `/` replaced by `!`, and with `core_uses_pid` set a name whose pattern
-/// had no `%p` gets `.<tgid>` appended.
-pub(crate) fn core_target(pattern: &str, uses_pid: bool, args: &CoreNameArgs<'_>) -> CoreTarget {
+/// Expand one `%`-template token (one argv element, or a whole file name).
+/// Returns the expansion and whether a `%p` was used (the file path appends
+/// `.<tgid>` when `core_uses_pid` is set and no `%p` appeared; a pipe never
+/// does). `pipe` selects the pipe-mode `%F`: in pipe mode it substitutes
+/// `COREDUMP_PIDFD_NUMBER` (3) and sets `pidfd`, in file mode it means
+/// nothing and is dropped — in both modes an unknown specifier and a lone
+/// trailing `%` are dropped.
+fn expand_core_token(
+    token: &str,
+    args: &CoreNameArgs<'_>,
+    pipe: bool,
+    pidfd: &mut bool,
+) -> (String, bool) {
     use core::fmt::Write;
-    match pattern.as_bytes().first() {
-        Some(b'|') => return CoreTarget::Pipe,
-        Some(b'@') => return CoreTarget::Socket,
-        _ => {}
-    }
     let mut name = String::new();
-    let mut pid_in_pattern = false;
-    let mut chars = pattern.chars();
+    let mut pid_in_token = false;
+    let mut chars = token.chars();
     while let Some(c) = chars.next() {
         if c != '%' {
             name.push(c);
@@ -651,7 +900,7 @@ pub(crate) fn core_target(pattern: &str, uses_pid: bool, args: &CoreNameArgs<'_>
                 Ok(())
             }
             'p' => {
-                pid_in_pattern = true;
+                pid_in_token = true;
                 write!(name, "{}", args.tgid)
             }
             'P' => write!(name, "{}", args.tgid),
@@ -693,11 +942,53 @@ pub(crate) fn core_target(pattern: &str, uses_pid: bool, args: &CoreNameArgs<'_>
             }
             'c' => write!(name, "{}", args.limit),
             'C' => write!(name, "{}", args.cpu),
-            // `%F` (a pidfd for the helper) means nothing for a file, and an
-            // unknown specifier is dropped.
+            // `%F` (a pidfd for the helper) substitutes
+            // `COREDUMP_PIDFD_NUMBER` (3) in pipe mode and means nothing
+            // for a file; an unknown specifier is dropped.
+            'F' => {
+                if pipe {
+                    *pidfd = true;
+                    write!(name, "3")
+                } else {
+                    Ok(())
+                }
+            }
             _ => Ok(()),
         };
     }
+    (name, pid_in_token)
+}
+
+/// `fs/coredump.c::coredump_parse` for the pattern `pattern`.
+///
+/// A pattern starting with `|` is a helper: it is split on spaces *before*
+/// `%` expansion, then each token is expanded the same way a file name is
+/// (so `%e`/`%E` expanding to a space does not split an argument); a bare
+/// `|` is an empty argv, which is a parse failure at spawn time. A pattern
+/// starting with `@` is a socket. Anything else is a file name template:
+/// `%%` is a percent sign, an unknown specifier and a lone trailing `%`
+/// are dropped, `%e`/`%h`/`%E` have every `/` replaced by `!`, and with
+/// `core_uses_pid` set a name whose pattern had no `%p` gets `.<tgid>`
+/// appended.
+pub(crate) fn core_target(pattern: &str, uses_pid: bool, args: &CoreNameArgs<'_>) -> CoreTarget {
+    use core::fmt::Write;
+    match pattern.as_bytes().first() {
+        Some(b'|') => {
+            let mut pidfd = false;
+            let argv = pattern[1..]
+                .split_ascii_whitespace()
+                .map(|token| expand_core_token(token, args, true, &mut pidfd).0)
+                .collect();
+            return CoreTarget::Pipe {
+                argv,
+                needs_pidfd: pidfd,
+            };
+        }
+        Some(b'@') => return CoreTarget::Socket,
+        _ => {}
+    }
+    let mut pidfd = false;
+    let (mut name, pid_in_pattern) = expand_core_token(pattern, args, false, &mut pidfd);
     if uses_pid && !pid_in_pattern {
         let _ = write!(name, ".{}", args.tgid);
     }
@@ -759,18 +1050,6 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
         exe.as_deref().unwrap_or("?"), state.pc, state.sp, state.x[30],
         state.x[0], state.x[1]
     );
-    // `fs/coredump.c`: `cprm.limit = rlimit(RLIMIT_CORE)`, then
-    // `if (cprm->limit < binfmt->min_coredump) return false;` — and
-    // binfmt_elf sets `min_coredump = ELF_EXEC_PAGESIZE`. So a limit under
-    // one page produces NO core file at all, which is the case that matters
-    // here: NARF's default RLIMIT_CORE soft limit is already 0, deliberately
-    // matching Linux, and nothing consulted it — so this kernel wrote a core
-    // dump on every fatal signal where a stock Linux writes none.
-    //
-    // The check comes before the file is touched. Linux never opens the core
-    // file in this case, and the unlink below would otherwise delete a core
-    // from an earlier crash on its way to writing nothing.
-    const ELF_MIN_COREDUMP: u64 = 4096;
     let limit = crate::handlers::coredump_limit(task);
     let identity = crate::handlers::coredump_identity(task);
     // `vfs_coredump`: `if (!coredump_parse(..)) return; if (!__get_dumpable(
@@ -804,23 +1083,53 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
             cpu: narf_lib::percpu::current_cpu() as u32,
         },
     );
-    let name = match target {
-        CoreTarget::File(name) => name,
-        CoreTarget::Pipe | CoreTarget::Socket => {
-            // `coredump_pipe` runs the helper with `call_usermodehelper_exec`
-            // and `coredump_sock` connects to a coredump server. NARF can do
-            // neither yet, which is Linux's "helper could not be started"
-            // case: report it and write no core. `cprm.limit == 1` is the
-            // recursion guard there and stays silent here too.
+    match target {
+        CoreTarget::File(name) => {
+            dump_to_file(task, signum, state, pid, identity, limit, &name);
+        }
+        CoreTarget::Pipe { argv, needs_pidfd } => {
+            dump_to_pipe(task, signum, state, pid, argv, needs_pidfd);
+        }
+        CoreTarget::Socket => {
+            // `coredump_sock` connects to a coredump server. NARF cannot
+            // serve that yet, which is Linux's "helper could not be
+            // started" case: report it and write no core.
+            // `cprm.limit == 1` is the recursion guard there and stays
+            // silent here too.
             if limit != 1 {
                 let _ = writeln!(
                     narf_console::Writer,
-                    "coredump: pid={pid} core_pattern names a helper or socket, which this kernel cannot run; skipping core dump"
+                    "coredump: pid={pid} core_pattern names a socket, which this kernel cannot serve; skipping core dump"
                 );
             }
-            return;
         }
-    };
+    }
+}
+
+/// The file arm of `write_coredump`: create the core file, then stream the
+/// ELF image into it.
+fn dump_to_file(
+    task: u64,
+    signum: u32,
+    state: &UserState,
+    pid: u64,
+    identity: crate::handlers::CoredumpIdentity,
+    limit: u64,
+    name: &str,
+) {
+    use core::fmt::Write;
+    // `fs/coredump.c`: `cprm.limit = rlimit(RLIMIT_CORE)`, then
+    // `if (cprm->limit < binfmt->min_coredump) return false;` — and
+    // binfmt_elf sets `min_coredump = ELF_EXEC_PAGESIZE`. So a limit under
+    // one page produces NO core file at all, which is the case that matters
+    // here: NARF's default RLIMIT_CORE soft limit is already 0, deliberately
+    // matching Linux, and nothing consulted it — so this kernel wrote a core
+    // dump on every fatal signal where a stock Linux writes none.
+    //
+    // The check comes before the file is touched. Linux never opens the core
+    // file in this case, and the unlink below would otherwise delete a core
+    // from an earlier crash on its way to writing nothing.
+    const ELF_MIN_COREDUMP: u64 = 4096;
     // `coredump_file`: `if (cprm->limit < binfmt->min_coredump) return false;`
     // An empty name has nothing to create.
     if limit < ELF_MIN_COREDUMP || name.is_empty() {
@@ -838,7 +1147,7 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
     let regions = as_ref.regions_snapshot();
     let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
-    let path = resolve_from_pin(task, &name);
+    let path = resolve_from_pin(task, name);
 
     // Open/Create core file
     let (parent, leaf) = match resolve_parent_dir_async(&path) {
@@ -869,6 +1178,138 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
     let Some(file) = dump_create(&parent, &leaf, identity.fsuid, identity.fsgid) else {
         return;
     };
+
+    let sink = DumpSink::File(file);
+    match emit_dump(task, signum, state, pid, &regions, filters, &sink, limit) {
+        Ok(()) => {}
+        Err(failure) => {
+            if failure.metadata {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "coredump: pid={pid} metadata write failed: {:?}",
+                    failure.error
+                );
+            }
+        }
+    }
+}
+
+/// The pipe arm of `write_coredump` (Linux `coredump_pipe`): spawn the
+/// helper with the ELF core bytes on its stdin. Nothing is written to any
+/// directory, and `RLIMIT_CORE` does not truncate the stream — for pipes
+/// Linux sets `cprm.limit = RLIM_INFINITY`.
+fn dump_to_pipe(
+    task: u64,
+    signum: u32,
+    state: &UserState,
+    pid: u64,
+    argv: Vec<String>,
+    needs_pidfd: bool,
+) {
+    use core::fmt::Write;
+    // `coredump_pipe`: `cprm.limit == 1` is the recursion guard — a helper
+    // that crashes while dumping is skipped instead of recursing.
+    if crate::handlers::coredump_limit(task) == 1 {
+        return;
+    }
+    // A bare `|` names no program: there is nothing to run.
+    if argv.is_empty() {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} core_pattern names a helper but gives no program; skipping core dump"
+        );
+        return;
+    }
+    // `core_pipe_limit` caps concurrent pipe dumps (default 0 = unlimited).
+    // The guard's drop decrements the count on every exit path.
+    let Some(_pipe_guard) = PipeLimitGuard::acquire() else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} core_pipe_limit reached; skipping core dump"
+        );
+        return;
+    };
+    if dump_interrupted(task) {
+        return;
+    }
+
+    let as_ref = match narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task)) {
+        Some(a) => a,
+        None => return,
+    };
+    let regions = as_ref.regions_snapshot();
+    let filters = crate::proc_task::proc_coredump_filter_of(pid);
+
+    let (rd, wr) = crate::pipe::pipe_pair();
+    // `%F`: the crashing tgid's pidfd at fd 3 (`COREDUMP_PIDFD_NUMBER`).
+    let pidfd = needs_pidfd.then(|| {
+        let leader = crate::handlers::pid_to_task_raw(pid).unwrap_or(0);
+        let state = crate::pidfd::mint_for(pid, leader, true);
+        Arc::new(crate::pidfd::PidFdFile::new(state)) as Arc<dyn FileOps>
+    });
+    let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    match crate::umh::spawn_helper_with_stdio(&argv_refs, &[], Some(rd as Arc<dyn FileOps>), pidfd)
+    {
+        Ok(()) => {}
+        Err(errno) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} core helper could not be started (errno {errno}); skipping core dump"
+            );
+            return;
+        }
+    }
+    let sink = DumpSink::Pipe(wr.clone());
+    let emit = emit_dump(task, signum, state, pid, &regions, filters, &sink, u64::MAX);
+    // Drop the sink's write end so the helper sees EOF on the last write
+    // end's drop below.
+    drop(sink);
+    match emit {
+        Ok(()) => {}
+        Err(failure) => {
+            if matches!(
+                failure.error,
+                DumpWriteError::Filesystem(FsError::BrokenPipe)
+            ) {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "coredump: pid={pid} pipe to core helper broke; dump truncated"
+                );
+            }
+        }
+    }
+    // `wait_for_dump_helpers`, only when `core_pipe_limit` is nonzero: the
+    // helper has EOF now, so it finishes reading and closes its end.
+    // `shutdown_write` delivers that EOF while this write end stays open
+    // for the wait itself (Linux's `pipe->writers--`).
+    if narf_filesystem::procfs::sys_kernel::core_pipe_limit() != 0 {
+        wr.shutdown_write();
+        let _ = poll_blocking(PipeReaderClosed::new(task, &wr));
+    }
+}
+
+/// Build the ELF header + notes + segments for the crashing task and stream
+/// them to `sink`, shared by the file and pipe arms. The file path clips to
+/// `limit` (`__dump_emit` truncation); the pipe path passes `u64::MAX`.
+/// `filters` is the task's `/proc/<pid>/coredump_filter`, which Linux
+/// applies to pipe dumps as well as file dumps.
+#[allow(clippy::too_many_arguments)]
+fn emit_dump(
+    task: u64,
+    signum: u32,
+    state: &UserState,
+    pid: u64,
+    regions: &[narf_memory::address_space::Region],
+    filters: u32,
+    sink: &DumpSink,
+    limit: u64,
+) -> Result<(), EmitFailure> {
+    if dump_interrupted(task) {
+        return Err(EmitFailure {
+            error: DumpWriteError::Killed,
+            metadata: false,
+        });
+    }
 
     // Get register state
     #[cfg(target_arch = "x86_64")]
@@ -1003,7 +1444,7 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
 
     let mut current_offset = data_offset;
 
-    for r in &regions {
+    for r in regions {
         let mut flags = 0;
         if (r.perms.0 & narf_memory::address_space::RegionPerms::READ.0) != 0 {
             flags |= 4;
@@ -1029,12 +1470,11 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
         current_offset = align_up(current_offset + filesz);
     }
 
-    if let Err(error) = write_metadata(task, file.clone(), limit, &ehdr, &phdrs, &note_buf) {
-        let _ = writeln!(
-            narf_console::Writer,
-            "coredump: pid={pid} metadata write failed: {error:?}"
-        );
-        return;
+    if let Err(error) = write_metadata(task, sink, limit, &ehdr, &phdrs, &note_buf) {
+        return Err(EmitFailure {
+            error,
+            metadata: true,
+        });
     }
 
     // Write segment data
@@ -1049,7 +1489,9 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
 
         while bytes_left > 0 {
             if offset >= limit {
-                return;
+                // `__dump_emit` truncation: reaching the limit is a
+                // successful (if truncated) completion.
+                return Ok(());
             }
             let chunk_len = core::cmp::min(bytes_left, 4096);
             let phys = r.phys.get(page_idx).copied().unwrap_or(PhysAddr::new(0));
@@ -1062,21 +1504,21 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
                 let ptr = phys.kernel_ptr::<u8>();
                 // SAFETY: reading chunk_len <= 4096 from page is safe.
                 let slice = unsafe { core::slice::from_raw_parts(ptr, chunk_len as usize) };
-                if write_at(task, file.clone(), limit, offset, slice).is_err() {
-                    return;
+                if let Err(error) = write_at(task, sink, limit, offset, slice) {
+                    return Err(EmitFailure {
+                        error,
+                        metadata: false,
+                    });
                 }
             } else {
                 let zeros = [0u8; 4096];
-                if write_at(
-                    task,
-                    file.clone(),
-                    limit,
-                    offset,
-                    &zeros[..chunk_len as usize],
-                )
-                .is_err()
+                if let Err(error) =
+                    write_at(task, sink, limit, offset, &zeros[..chunk_len as usize])
                 {
-                    return;
+                    return Err(EmitFailure {
+                        error,
+                        metadata: false,
+                    });
                 }
             }
 
@@ -1085,6 +1527,7 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
             page_idx += 1;
         }
     }
+    Ok(())
 }
 
 #[cfg(feature = "kernel-test")]
