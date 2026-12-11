@@ -81,7 +81,6 @@ pub fn register_gpu_temp_provider() {
         ac_adapter: None,
         lid: None,
         battery: None,
-        extra_batteries: None,
         cpu_temp_mc: None,
         gpu_temp_mc: Some(Arc::new(gpu_temp_mc)),
     };

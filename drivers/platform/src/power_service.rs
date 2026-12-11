@@ -97,30 +97,33 @@ fn forward_sleep_request(state: SleepState) -> Result<(), SleepRequestError> {
     Ok(())
 }
 
-/// Battery provider for the power service: one battery
-/// abstraction over two transports. The ACPI control-method
-/// battery (`PNP0C0A`) wins where one exists; machines whose
-/// battery subsystem is an ACPI Smart Battery Subsystem
-/// (`ACPI0002`) have no control-method battery at all, so the
-/// provider falls back to the SBS driver's snapshot, which
-/// returns the same `(BatteryInfo, BatteryState)` pair.
-fn battery_snapshot() -> Option<(BatteryInfo, BatteryState)> {
-    match control_method_battery_snapshot() {
-        Some(pair) => Some(pair),
-        None => crate::sbs::snapshot_first(),
-    }
+/// Take one inventory per snapshot. Only use SBS when the platform has
+/// no control-method battery nodes, not when a known pack failed a read.
+fn battery_snapshot() -> alloc::vec::Vec<(BatteryInfo, BatteryState)> {
+    let paths = find_all_devices_by_hid("PNP0C0A")
+        .into_iter()
+        .map(|dev| dev.path)
+        .collect();
+    read_battery_inventory(
+        paths,
+        control_method_battery_snapshot,
+        crate::sbs::snapshots,
+    )
 }
 
-/// Batteries after the primary. Only the SBS transport has them
-/// here: when a control-method battery exists, SBS batteries are not
-/// the reporting transport (see [`battery_snapshot`]), so nothing is
-/// added. Reads every remaining SBS slot, as Linux registers one
-/// `power_supply` per battery.
-fn extra_battery_snapshots() -> alloc::vec::Vec<(BatteryInfo, BatteryState)> {
-    if !find_all_devices_by_hid("PNP0C0A").is_empty() {
-        return alloc::vec::Vec::new();
+fn read_battery_inventory<T>(
+    mut paths: alloc::vec::Vec<alloc::string::String>,
+    read: impl FnMut(alloc::string::String) -> Option<T>,
+    sbs: impl FnOnce() -> alloc::vec::Vec<T>,
+) -> alloc::vec::Vec<T> {
+    if paths.is_empty() {
+        return sbs();
     }
-    crate::sbs::snapshot_rest()
+    // ThinkPad BAT0 is the conventional primary. Use the full AML path
+    // to give all remaining packs a stable order across enumerations.
+    let is_primary = |s: &str| s.rsplit(['.', '\\']).next() == Some("BAT0");
+    paths.sort_unstable_by(|a, b| is_primary(b).cmp(&is_primary(a)).then_with(|| a.cmp(b)));
+    paths.into_iter().filter_map(read).collect()
 }
 
 /// Saturating `u64` → `u32` for the snapshot conversion. Real
@@ -166,7 +169,7 @@ pub(crate) fn power_info_to_acpi_info(info: &narf_power::battery::BatteryInfo) -
     }
 }
 
-/// First control-method battery's fused info + state, via the
+/// One present control-method battery's fused info + state, via the
 /// shared info path (`narf_power::battery::BatteryDevice::info`:
 /// `_BIX` first, `_BIF` fallback) and the live `_BST` read — the
 /// same path the sysfs bridge reads, so the snapshot and sysfs
@@ -183,9 +186,13 @@ pub(crate) fn power_info_to_acpi_info(info: &narf_power::battery::BatteryInfo) -
 /// consumers only read DISCHARGING / CHARGING / CRITICAL, so no
 /// consumer-visible field changes; the CHARGE_LIMIT mapping is
 /// #2727's scope.
-fn control_method_battery_snapshot() -> Option<(BatteryInfo, BatteryState)> {
-    let dev = find_all_devices_by_hid("PNP0C0A").into_iter().next()?;
-    let bat = BatteryDevice { path: dev.path };
+fn control_method_battery_snapshot(
+    path: alloc::string::String,
+) -> Option<(BatteryInfo, BatteryState)> {
+    let bat = BatteryDevice { path };
+    if !bat.present().ok()? {
+        return None;
+    }
     let info = bat.info().ok()?;
     let status = bat.status().ok()?;
     Some((
@@ -222,7 +229,6 @@ fn providers() -> StateProviders {
         ac_adapter: Some(Arc::new(ac_snapshot)),
         lid: Some(Arc::new(lid_snapshot)),
         battery: Some(Arc::new(battery_snapshot)),
-        extra_batteries: Some(Arc::new(extra_battery_snapshots)),
         cpu_temp_mc: None,
         gpu_temp_mc: None,
     }
@@ -266,4 +272,40 @@ pub fn init() {
         narf_console::Writer,
         "  power-service: event/policy wiring installed"
     );
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod inventory_tests {
+    use super::read_battery_inventory;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_control_method_battery_inventory() -> TestResult {
+        let paths = || alloc::vec!["EC.BAT1".into(), "EC.BAT0".into()];
+        let all = read_battery_inventory(paths(), Some, alloc::vec::Vec::new);
+        if all != ["EC.BAT0", "EC.BAT1"] {
+            return TestResult::Fail("BAT0 not preferred or secondary lost");
+        }
+        // BAT0 has been removed or its status read failed. BAT1's
+        // critical reading must survive, with no duplicate or SBS pack.
+        let mut reads = 0;
+        let packs = read_battery_inventory(
+            paths(),
+            |path| {
+                reads += 1;
+                (path == "EC.BAT1").then_some(true)
+            },
+            || alloc::vec![false],
+        );
+        if reads != 2 || packs != [true] {
+            return TestResult::Fail("unreadable BAT0 hid or duplicated critical BAT1");
+        }
+        if !read_battery_inventory(paths(), |_| None, || alloc::vec![1]).is_empty() {
+            return TestResult::Fail("failed control-method reads fell through to SBS");
+        }
+        if read_battery_inventory(alloc::vec![], |_| None, || alloc::vec![1, 2]) != [1, 2] {
+            return TestResult::Fail("SBS-only inventory did not preserve both slots");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers-platform", smoke_control_method_battery_inventory);
 }

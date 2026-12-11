@@ -176,12 +176,8 @@ pub trait ActionExecutor: Send + Sync {
     fn execute(&self, action: PowerAction);
 }
 
-/// Battery provider (`_BIF` + `_BST`): the static info and the
-/// dynamic state, polled as a pair.
-pub type BatteryProvider = Arc<dyn Fn() -> Option<(BatteryInfo, BatteryState)> + Send + Sync>;
-
-/// Provider for the batteries beyond the primary one (slot order).
-pub type ExtraBatteriesProvider =
+/// All readable packs from one enumeration, preferred primary first.
+pub type BatteryProvider =
     Arc<dyn Fn() -> alloc::vec::Vec<(BatteryInfo, BatteryState)> + Send + Sync>;
 
 /// Providers for the fused [`LaptopStateSnapshot`]. Each is polled by
@@ -199,8 +195,6 @@ pub struct StateProviders {
     pub lid: Option<Arc<dyn Fn() -> Option<LidState> + Send + Sync>>,
     /// Battery static info + dynamic state (`_BIF` + `_BST`).
     pub battery: Option<BatteryProvider>,
-    /// Additional batteries after the primary (e.g. SBS slots 1..).
-    pub extra_batteries: Option<ExtraBatteriesProvider>,
     /// CPU package temperature, milli-degrees Celsius.
     pub cpu_temp_mc: Option<Arc<dyn Fn() -> Option<i32> + Send + Sync>>,
     /// GPU package temperature, milli-degrees Celsius.
@@ -213,7 +207,6 @@ impl core::fmt::Debug for StateProviders {
             .field("ac_adapter", &self.ac_adapter.is_some())
             .field("lid", &self.lid.is_some())
             .field("battery", &self.battery.is_some())
-            .field("extra_batteries", &self.extra_batteries.is_some())
             .field("cpu_temp_mc", &self.cpu_temp_mc.is_some())
             .field("gpu_temp_mc", &self.gpu_temp_mc.is_some())
             .finish()
@@ -276,7 +269,6 @@ static STATE: IrqSafeSpinLock<ServiceState> = IrqSafeSpinLock::new(ServiceState 
         ac_adapter: None,
         lid: None,
         battery: None,
-        extra_batteries: None,
         cpu_temp_mc: None,
         gpu_temp_mc: None,
     },
@@ -371,9 +363,6 @@ pub fn register_state_providers(
     }
     if providers.battery.is_some() {
         state.providers.battery = providers.battery;
-    }
-    if providers.extra_batteries.is_some() {
-        state.providers.extra_batteries = providers.extra_batteries;
     }
     if providers.cpu_temp_mc.is_some() {
         state.providers.cpu_temp_mc = providers.cpu_temp_mc;
@@ -589,17 +578,19 @@ pub fn snapshot() -> LaptopStateSnapshot {
         .and_then(|p| p())
         .or(cached_ac);
     let lid = providers.lid.as_ref().and_then(|p| p()).or(cached_lid);
-    let battery_read = providers.battery.as_ref().and_then(|p| p());
+    let mut batteries = providers
+        .battery
+        .as_ref()
+        .map(|p| p())
+        .unwrap_or_default()
+        .into_iter();
+    let battery_read = batteries.next();
     let battery_provider_failed = providers.battery.is_some() && battery_read.is_none();
     let (battery_info, battery_state) = match battery_read {
         Some((info, state)) => (Some(info), Some(state)),
         None => (None, None),
     };
-    let extra_batteries = providers
-        .extra_batteries
-        .as_ref()
-        .map(|p| p())
-        .unwrap_or_default();
+    let extra_batteries = batteries.collect();
     let cpu_tdie_mc = providers.cpu_temp_mc.as_ref().and_then(|p| p());
     let gpu_temp_mc = providers.gpu_temp_mc.as_ref().and_then(|p| p());
     let mut snap = LaptopStateSnapshot {

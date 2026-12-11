@@ -37,7 +37,7 @@
 //! * `narf_power::register_source` — one `PowerSource` per slot;
 //! * the power service's battery provider (see
 //!   `power_service::battery_snapshot`) falls back to
-//!   [`snapshot_first`] when no `PNP0C0A` device exists, yielding
+//!   [`snapshots`] when no `PNP0C0A` device exists, yielding
 //!   the same `(BatteryInfo, BatteryState)` pair in the same
 //!   units — consumers of `narf_power::service::snapshot()` see
 //!   one battery abstraction regardless of transport.
@@ -998,36 +998,14 @@ impl PowerSource for SbsPowerSource {
     }
 }
 
-/// Snapshot of the first SBS battery in the shared
-/// `(BatteryInfo, BatteryState)` surface, or `None` when no SBS
-/// subsystem was discovered (or its battery fails validation).
-/// Polls the battery first, so the notify fan-out observes
-/// status transitions at snapshot cadence. Called by the power
-/// service's battery provider as the fallback when no
-/// control-method battery exists.
-pub fn snapshot_first() -> Option<(BatteryInfo, BatteryState)> {
-    let mut guard = SUBSYSTEM.lock();
-    let sub = guard.as_mut()?;
-    let bat = sub.batteries.first_mut()?;
-    let outcome = bat.poll().ok()?;
-    Some((
-        bat.info().to_battery_info(),
-        outcome.status.to_battery_state(bat.info()),
-    ))
-}
-
-/// Snapshots of every SBS battery after the first, in slot order,
-/// for the power service's extra-battery provider. A battery whose
-/// poll fails validation is skipped, never padded with stale data.
-/// The first battery is [`snapshot_first`]'s.
-pub fn snapshot_rest() -> Vec<(BatteryInfo, BatteryState)> {
+/// Poll every SBS pack once in slot order, omitting failed reads.
+pub fn snapshots() -> Vec<(BatteryInfo, BatteryState)> {
     let mut guard = SUBSYSTEM.lock();
     let Some(sub) = guard.as_mut() else {
         return Vec::new();
     };
     sub.batteries
         .iter_mut()
-        .skip(1)
         .filter_map(|bat| {
             let outcome = bat.poll().ok()?;
             Some((
@@ -1059,7 +1037,7 @@ pub fn poll_all() -> usize {
 /// needs the probed SMBus host controller (PCI probes land at
 /// Stage::Device, after this crate's Stage::Subsys initcalls)
 /// and must precede the power-service wiring that consumes
-/// [`snapshot_first`]. No-op on machines without an SBS
+/// [`snapshots`]. No-op on machines without an SBS
 /// subsystem or without a probed SMBus host.
 pub fn init() {
     let Some(dev) = find_all_devices_by_hid("ACPI0002").into_iter().next() else {
