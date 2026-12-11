@@ -385,6 +385,10 @@ fn publish_with_control(
             order,
         };
         control.cputime.set_fair(!config.policy.is_realtime());
+        control.cputime.set_weight(match config.policy {
+            UserPolicy::Idle => crate::pelt::IDLE_POLICY_WEIGHT,
+            _ => crate::pelt::nice_weight(config.nice),
+        });
         control.cputime.set_nice(if config.policy.is_realtime() {
             0
         } else {

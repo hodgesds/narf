@@ -42,6 +42,8 @@ pub mod devfreq;
 pub mod device_pm;
 pub mod driver_pm;
 pub mod freezer;
+#[cfg(target_arch = "x86_64")]
+pub mod freq_invariance;
 pub mod hibernate;
 pub mod laptop_state;
 pub mod lps0;
@@ -568,6 +570,16 @@ pub fn register_initcalls() {
         Err(cpufreq::CpuFreqError::NoBackend) => InitResult::NotPresent,
         Err(_) => InitResult::Ok,
     });
+    // After `cpufreq-init`, which reads the CPPC capabilities of AMD's CPUs.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(
+        Stage::Late,
+        "freq-invariance",
+        || match freq_invariance::install() {
+            true => InitResult::Ok,
+            false => InitResult::NotPresent,
+        },
+    );
     // Watchdog VFS bridge: sp5100_tco (AMD) + iTCO (Intel) exposed as
     // /dev/watchdog0, /dev/watchdog (compat alias), and
     // /sys/class/watchdog/watchdog<N>/ served by WatchdogSysFs.

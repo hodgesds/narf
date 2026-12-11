@@ -425,6 +425,7 @@ pub fn store_no_turbo(data: &[u8]) -> Result<(), FsError> {
     if NO_TURBO.swap(no_turbo, Ordering::AcqRel) == no_turbo {
         return Ok(());
     }
+    crate::freq_invariance::set_turbo_disabled(no_turbo);
     // intel_pstate_update_limits_for_all.
     for (cpu, online) in ONLINE.iter().enumerate() {
         if online.load(Ordering::Acquire) {

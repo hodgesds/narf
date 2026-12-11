@@ -1372,7 +1372,7 @@ pub struct TaskSpec {
   mean utilisation of its CPUs, and from 85% the LLC is searched neither for
   an idle CPU nor for an idle core. One CPU of the LLC refreshes the bound
   once per balance interval (one millisecond per CPU of the LLC), from its
-  tick or on its way to idle. NARF has no PELT: `u` is the busy share of the
+  tick or on its way to idle. `u` is not from `pelt`: it is the busy share of the
   CPUs' `cputime` since the last refresh, without steal time. An LLC not yet
   measured has no bound, and neither do the searches outside the LLC.
   A cross-CPU enqueue onto a CPU that is not rescheduling stages the slot in
@@ -1645,6 +1645,7 @@ impl TaskCputime {
     pub fn faults(&self) -> (u64, u64);     // min_flt, maj_flt
     pub fn load(&self) -> pelt::Load;       // se.avg, as of now if it runs
     pub fn set_fair(&self, fair: bool);     // a real-time task's load stays as it is
+    pub fn set_weight(&self, weight: u32);  // load_weight of a fair task
     pub fn migrations(&self) -> u64;        // se.nr_migrations
     pub fn exec_start_ns(&self) -> u64;     // last time it came to a CPU
     pub fn vruntime_ns(&self) -> u64;       // as of its last pick
@@ -1700,12 +1701,27 @@ pub fn cputime::cputime_adjust(stime: u64, utime: u64, rtime: u64,
   task: how much it has been runnable, and has run, in periods of 1024 us that
   halve every 32. The run, the sleep and the wait since the task last came to a
   CPU are added where it comes to one, by that CPU, in `transition`; a switch-out
-  only notes the time and whether the task went to sleep. The tick does nothing
-  for it. A reader adds the run that is still on to a copy, and divides. The time
-  of a run is the CPU time of the task, without interrupts and stolen time, and
-  is not scaled by the CPU's frequency. A new task starts with its full load and
-  with its parent's use of a CPU, but at most half of what that leaves.
-  `/proc/<pid>/sched` shows it, and no scheduling decision reads it.
+  only notes the time and whether the task went to sleep. A reader adds the run
+  that is still on to a copy, and divides. The time of a run is the CPU time of
+  the task, without interrupts and stolen time.
+- Each CPU has a `pelt::Queue` (`cfs_rq->avg` with `rq->clock_pelt`): the sums of
+  the fair tasks that it has, by their use and their weight (`nice_weight`, or 3
+  for SCHED_IDLE), and the time that the others used. The CPU brings it up to date
+  when what it runs changes (a task, a real-time task, idle) and in its tick. A task
+  takes its averages along when it comes to another CPU or changes its weight, and
+  gives them up when it becomes real-time or is dropped. The CPU that it left
+  removes them at its next update (`cfs_rq->removed`).
+- With `pelt::set_frequency_hook` the tick asks how fast the CPU ran since the last
+  one (`power`'s `freq_invariance`, from APERF and MPERF), and busy time at less
+  than the highest frequency counts for less (`update_rq_clock_pelt`). What the
+  clock falls behind by is made up when the CPU becomes idle, unless it was fully
+  used (`lost_idle_time`). A task's run loses its share of that, its wait is
+  scaled by the current frequency, and its sleep gets back what the CPU made up.
+  Without a hook, and on aarch64, nothing is scaled.
+- A new task starts with its full load and, once it comes to a CPU, with the use
+  that the tasks there have for its weight, but at most half of what they leave
+  (`post_init_entity_util_avg`). `/proc/<pid>/sched` shows a task's averages, and
+  no scheduling decision reads them.
 - Writers are the owning CPU only, with interrupts masked, inside a
   sequence-count section; a transition costs one TSC read and stores to the
   CPU's own cache lines — no lock, allocation or I/O. Readers on other CPUs

@@ -1410,13 +1410,13 @@ const PSS_CANDIDATE_PATHS: &[&str] = &[
     "\\_SB.PR00._PSS",
 ];
 
-fn vendor_intel() -> bool {
+pub(crate) fn vendor_intel() -> bool {
     // SAFETY: leaf 0 always defined.
     let (_, ebx, ecx, edx) = unsafe { cpuid(0, 0) };
     ebx == 0x756E_6547 && edx == 0x4965_6E69 && ecx == 0x6C65_746E
 }
 
-fn vendor_amd() -> bool {
+pub(crate) fn vendor_amd() -> bool {
     // SAFETY: leaf 0 always defined.
     let (_, ebx, ecx, edx) = unsafe { cpuid(0, 0) };
     ebx == 0x6874_7541 && edx == 0x6974_6E65 && ecx == 0x444D_4163

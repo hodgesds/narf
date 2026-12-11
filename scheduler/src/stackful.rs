@@ -4490,6 +4490,7 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
     // reaching its executor are offered to an idle CPU (Linux
     // `sched_balance_trigger`). None of the early returns below changes that.
     crate::kick_idle_balance_from_tick();
+    crate::cputime::load_tick();
     if !cpl_zero(frame.cs) {
         return false; // trapped from user mode; not our path
     }
@@ -4728,6 +4729,7 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
         // See `try_preempt`: the tick-side idle-balance kick is independent
         // of whether this CPU can be preempted right now.
         crate::kick_idle_balance_from_tick();
+        crate::cputime::load_tick();
     }
     if !preempt_enabled() {
         return false;

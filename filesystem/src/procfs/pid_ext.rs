@@ -688,13 +688,6 @@ fn format_io(io: super::ProcessIo) -> String {
     s
 }
 
-/// `kernel/sched/core.c::sched_prio_to_weight`, from nice -20 to 19.
-const PRIO_TO_WEIGHT: [u64; 40] = [
-    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916, 9548, 7620, 6100, 4904,
-    3906, 3121, 2501, 1991, 1586, 1277, 1024, 820, 655, 526, 423, 335, 272, 215, 172, 137, 110, 87,
-    70, 56, 45, 36, 29, 23, 18, 15,
-];
-
 const SCHED_BATCH: u32 = 3;
 const SCHED_IDLE: u32 = 5;
 const SCHED_DEADLINE: u32 = 6;
@@ -702,11 +695,12 @@ const SCHED_DEADLINE: u32 = 6;
 /// `set_load_weight`: `scale_load` of the table's entry, or of
 /// `WEIGHT_IDLEPRIO`.
 fn load_weight(priority: &super::ProcPriority) -> u64 {
-    if priority.policy == SCHED_IDLE {
-        return 3 << 10;
-    }
-    let row = (priority.nice.clamp(-20, 19) + 20) as usize;
-    PRIO_TO_WEIGHT[row] << 10
+    use narf_scheduler::pelt::{nice_weight, IDLE_POLICY_WEIGHT};
+    let weight = match priority.policy {
+        SCHED_IDLE => IDLE_POLICY_WEIGHT,
+        _ => nice_weight(priority.nice.clamp(-20, 19) as i8),
+    };
+    u64::from(weight) << 10
 }
 
 /// `/proc/<pid>/sched`: `kernel/sched/debug.c::proc_sched_show_task`.
