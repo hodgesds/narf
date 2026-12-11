@@ -259,6 +259,12 @@ impl TxSlotPool {
         self.outstanding -= 1;
         Some(len)
     }
+
+    /// Free staging slots — the TxQueue BQL stop/wake threshold input.
+    #[cfg(feature = "builtin")]
+    fn free(&self) -> usize {
+        self.bytes.len() - self.outstanding
+    }
 }
 
 // ── Live datapath state ─────────────────────────────────────────────
@@ -345,6 +351,13 @@ pub struct Mlx4Eth {
     pub rx_ipc_ring: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     #[cfg(feature = "builtin")]
     pub tx_ipc_ring: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
+    /// Stack-facing TX backpressure queue (BQL). Once `set_tx_backpressure`
+    /// registers this controller, the stack sends through `try_xmit` and a
+    /// full SQ requeues the frame instead of the tx ring silently dropping
+    /// it (which capped upload with retransmits). Supersedes the
+    /// `tx_ipc_ring` + pump path.
+    #[cfg(feature = "builtin")]
+    tx_queue: Arc<narf_net::txq::TxQueue>,
     #[cfg(feature = "builtin")]
     rx_ipc_prod: IrqSafeSpinLock<Option<Producer<Frame, RX_RING_N>>>,
     #[cfg(feature = "builtin")]
@@ -689,6 +702,14 @@ impl Mlx4Eth {
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             #[cfg(feature = "builtin")]
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+            // One SQ → one TX queue. `with_bql` paces the stack to the drain
+            // rate; the descriptor threshold (TX_HEADROOM) backstops it so
+            // the queue stops before the staging pool refuses a claim.
+            #[cfg(feature = "builtin")]
+            tx_queue: narf_net::txq::TxQueue::with_bql(narf_net::txq::TxQueueGeometry {
+                ring_len: 1 << TARGET_LOG_DEPTH,
+                max_frame_descs: TX_HEADROOM as u32,
+            }),
             #[cfg(feature = "builtin")]
             rx_ipc_prod: IrqSafeSpinLock::new(Some(rx_prod)),
             #[cfg(feature = "builtin")]
@@ -1393,6 +1414,10 @@ impl Mlx4Eth {
         let mut handled = 0usize;
         #[cfg(feature = "module")]
         let mut retired = (0u32, 0u64);
+        // Builtin: reclaimed (packets, bytes) to report to the TxQueue so BQL
+        // reopens and any stopped senders wake.
+        #[cfg(feature = "builtin")]
+        let mut tx_done = (0u32, 0u64);
         while handled < budget {
             let idx = (cons % cq_cap) as usize;
             let cqe_ptr = (cq_base_cpu + idx * cq::CQE_SIZE) as *const u8;
@@ -1426,11 +1451,16 @@ impl Mlx4Eth {
             if cqe.is_send {
                 let mut dp = self.datapath.lock();
                 if let Some(dp) = dp.as_mut() {
-                    if let Some(_bytes) = dp.tx_slots.release(cqe.wqe_index) {
+                    if let Some(bytes) = dp.tx_slots.release(cqe.wqe_index) {
+                        #[cfg(feature = "builtin")]
+                        {
+                            tx_done.0 += 1;
+                            tx_done.1 += u64::from(bytes);
+                        }
                         #[cfg(feature = "module")]
                         {
                             retired.0 += 1;
-                            retired.1 += u64::from(_bytes);
+                            retired.1 += u64::from(bytes);
                         }
                         // mlx4_en_process_tx_cq stamps the preceding TXBB
                         // after the next WQE completes. Keep its old phase:
@@ -1479,6 +1509,15 @@ impl Mlx4Eth {
                     }
                 }
             }
+        }
+        // Report the reclaimed batch to the TxQueue (BQL + the wake pass) so
+        // a sender the full SQ stopped resumes. Outside the datapath lock —
+        // `tx_free_descs` takes it, and a woken sender posts immediately.
+        #[cfg(feature = "builtin")]
+        if tx_done.0 != 0 {
+            let free = self.tx_free_descs();
+            self.tx_queue.completed(tx_done.0, tx_done.1, free);
+            self.tx_queue.run_wakeups();
         }
         // Both success and error CQEs retire a submitted frame. Keep the CQ
         // consumer exclusive until the kernel sees the batch, outside the
@@ -1565,6 +1604,93 @@ impl narf_net::Interface for Mlx4Eth {
     }
     fn tx_ring(&self) -> &IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>> {
         &self.tx_ipc_ring
+    }
+}
+
+#[cfg(feature = "builtin")]
+impl Mlx4Eth {
+    /// Free SQ staging slots — the BQL stop/wake threshold input.
+    fn tx_free_descs(&self) -> u32 {
+        let dp = self.datapath.lock();
+        dp.as_ref().map_or(0, |dp| dp.tx_slots.free() as u32)
+    }
+
+    /// Post one frame, ring the doorbell, and report its bytes to BQL. A
+    /// full SQ is reported busy so the caller back-pressures (requeues or
+    /// stops) rather than dropping; a real error is a hard drop.
+    fn xmit_one(&self, frame: &[u8], csum: bool) -> Result<(), narf_net::txq::TxRefusal> {
+        match self.post_tx(frame, csum) {
+            Ok(qpn) => {
+                self.ring_tx_doorbell(qpn);
+                self.tx_queue
+                    .sent(frame.len() as u32, || self.tx_free_descs());
+                Ok(())
+            }
+            Err(Mlx4Error::TxSlotsExhausted) => {
+                self.tx_queue.refused();
+                Err(narf_net::txq::TxRefusal::Busy)
+            }
+            Err(_) => Err(narf_net::txq::TxRefusal::Dropped),
+        }
+    }
+}
+
+#[cfg(feature = "builtin")]
+impl narf_net::txq::TxBackpressure for Mlx4Eth {
+    fn tx_queue_count(&self) -> u16 {
+        1
+    }
+    fn tx_queue(&self, q: u16) -> Option<Arc<narf_net::txq::TxQueue>> {
+        (q == 0).then(|| self.tx_queue.clone())
+    }
+    fn tx_select_queue(&self, _frame: &[u8]) -> u16 {
+        0
+    }
+    fn tx_link_speed_mbps(&self) -> u32 {
+        self.nic_state().speed_mbps.unwrap_or(0)
+    }
+    fn try_xmit(
+        &self,
+        _q: u16,
+        frame: Frame,
+        meta: narf_net::TxMeta,
+    ) -> Result<(), narf_net::txq::TxRefusal> {
+        self.xmit_one(frame.payload(), meta.csum_l4.is_some())
+    }
+    /// The qdisc's direct path: a busy frame is handed back so it is
+    /// requeued (`dev_requeue_skb`) rather than lost. `post_tx` fails at the
+    /// slot claim before touching the frame, so the returned frame is intact.
+    fn try_xmit_requeue(
+        &self,
+        _q: u16,
+        frame: Frame,
+        meta: narf_net::TxMeta,
+    ) -> Result<(), (narf_net::txq::TxRefusal, Option<Frame>)> {
+        match self.post_tx(frame.payload(), meta.csum_l4.is_some()) {
+            Ok(qpn) => {
+                self.ring_tx_doorbell(qpn);
+                self.tx_queue
+                    .sent(frame.len(), || self.tx_free_descs());
+                Ok(())
+            }
+            Err(Mlx4Error::TxSlotsExhausted) => {
+                self.tx_queue.refused();
+                Err((narf_net::txq::TxRefusal::Busy, Some(frame)))
+            }
+            Err(_) => Err((narf_net::txq::TxRefusal::Dropped, None)),
+        }
+    }
+    fn try_xmit_copy(
+        &self,
+        _q: u16,
+        frame: &[u8],
+        meta: narf_net::TxMeta,
+        _charge: Option<narf_net::txq::TxCharge>,
+    ) -> Result<(), narf_net::txq::TxRefusal> {
+        // mlx4 copies every frame into its staging slot regardless, so the
+        // owned and copy paths are identical. The connection's byte charge
+        // is released when `_charge` drops here, as the tx-ring path did.
+        self.xmit_one(frame, meta.csum_l4.is_some())
     }
 }
 
@@ -1678,6 +1804,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // frames for the HCA to complete, instead of computing full checksums in
     // software (whose TX path cost retransmits and capped upload throughput).
     narf_net::iface::set_offloads(&name, MLX4_OFFLOADS);
+    // Route TX through the stack's qdisc + BQL backpressure: a full SQ
+    // requeues the frame instead of the tx ring silently dropping it (which
+    // showed up as retransmits that capped upload throughput). This
+    // supersedes the tx_ipc_ring + pump path for all ethernet TX.
+    let _ = narf_net::iface::set_tx_backpressure(&name, dev.clone());
     dev.ifname.set(name.clone());
     narf_net::iface::install_rx_drain(mlx4_rx_pump_step);
     let _ = narf_net::iface::set_software_gro(&name, true);
