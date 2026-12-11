@@ -1285,3 +1285,82 @@ fn smoke_pin_to_read_unshares_a_page_shared_by_fork() -> TestResult {
     }
 }
 kernel_test_in!("memory", smoke_pin_to_read_unshares_a_page_shared_by_fork);
+
+/// A KSM page goes to swap like any other (`shrink_folio_list` has no
+/// `folio_test_ksm` exception; `try_to_unmap` walks the stable tree's
+/// mappings). Every mapping becomes a swap entry of one slot, the stable tree
+/// lets the page go so that it is freed once written, and the mappings fault
+/// it back in as one ordinary page, read-only until a store copies it.
+fn smoke_swap_takes_a_ksm_page() -> TestResult {
+    use crate::ksm;
+    const BASE: u64 = 0x0000_0080_31e0_0000;
+    if let Err(result) = swap_ready() {
+        return result;
+    }
+    let (space, _) = match filled_space(BASE, &[0xc1, 0xc1]) {
+        Ok(fixture) => fixture,
+        Err(result) => return result,
+    };
+    let before = ksm::stats();
+    resolve_spaces(&[&space]);
+    let result = (|| {
+        ksm::madvise(&space, BASE, 2 * PAGE, true).map_err(|_| "MADV_MERGEABLE failed")?;
+        let merged = || {
+            mapped(&space, va(BASE, 0)).is_some()
+                && mapped(&space, va(BASE, 0)) == mapped(&space, va(BASE, 1))
+        };
+        for _ in 0..4 {
+            if merged() {
+                break;
+            }
+            ksm::ksmd_scan(&|| 0);
+        }
+        if !merged() {
+            return Err("the identical pages were not merged");
+        }
+        let kpage = mapped(&space, va(BASE, 0)).ok_or("the KSM page is not mapped")?;
+        if !ksm::is_merged(kpage) || ksm::stats().pages_shared != before.pages_shared + 1 {
+            return Err("the merged page is not a KSM page");
+        }
+        if swap_out(&space, BASE, 2) != Ok(1) {
+            return Err("the KSM page was not written and freed");
+        }
+        if (0..2).any(|page| !unmapped(&space, va(BASE, page))) || resident() != 1 {
+            return Err("a mapping of the KSM page stayed, or it took two slots");
+        }
+        let after = ksm::stats();
+        if after.pages_shared != before.pages_shared || after.pages_sharing != before.pages_sharing
+        {
+            return Err("the stable tree kept the page that went to swap");
+        }
+        let reads = pages_in();
+        if !fault_all(&space, BASE, 2) || pages_in() != reads + 1 {
+            return Err("the two mappings did not share one read of the page");
+        }
+        let back = backing(&space, BASE);
+        if back[0] != back[1] || writable(&space, va(BASE, 0)) != Some(false) {
+            return Err("the page that came back is not shared read-only");
+        }
+        // SAFETY: the fixture's live root; the write fault path.
+        if !unsafe { space.resolve_write_fault(va(BASE, 1)) } {
+            return Err("a store to the page failed");
+        }
+        let copy = backing(&space, BASE)[1];
+        if copy == back[0] {
+            return Err("a store to the shared page did not copy it");
+        }
+        fill(copy, 0x5c);
+        if !shows(&space, va(BASE, 0), 0xc1) || !shows(&space, va(BASE, 1), 0x5c) {
+            return Err("a store reached the other mapping");
+        }
+        Ok(())
+    })();
+    forget_spaces();
+    let _ = ksm::set_run(ksm::KSM_RUN_UNMERGE);
+    let _ = ksm::set_run(ksm::KSM_RUN_STOP);
+    match result {
+        Ok(()) => cleanup(&space, BASE),
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("memory/swap", smoke_swap_takes_a_ksm_page);
