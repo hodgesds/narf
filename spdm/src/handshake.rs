@@ -443,6 +443,10 @@ pub fn parse_algorithms_response(buf: &[u8]) -> Result<AlgorithmsSelection, Hand
     })
 }
 
+/// Decoded DIGESTS response: `(slot_mask, digests)`, where each
+/// digest is a `(slot_id, digest)` pair in increasing slot order.
+pub type DigestsResponse = (u8, Vec<(u8, Vec<u8>)>);
+
 /// Decode a DIGESTS response (Table 30) → `(slot_mask, digests)`.
 /// Param2 is the slot mask; one `hash_len`-byte digest follows
 /// per set bit, in increasing slot order. The buffer must hold
@@ -450,7 +454,7 @@ pub fn parse_algorithms_response(buf: &[u8]) -> Result<AlgorithmsSelection, Hand
 pub fn parse_digests_response(
     buf: &[u8],
     hash_len: usize,
-) -> Result<(u8, Vec<(u8, Vec<u8>)>), HandshakeError> {
+) -> Result<DigestsResponse, HandshakeError> {
     if buf.len() < 4 {
         return Err(HandshakeError::Short);
     }
