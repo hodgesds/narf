@@ -1695,7 +1695,8 @@ The timers of `setitimer` and `alarm` belong to the process as well. Any thread
 reads, replaces or stops what another one set, they outlive that thread, a child
 of `fork` has none, and they end with the process's last thread
 (`posix_timer::release_process_timers`). ITIMER_REAL is one hrtimer a process;
-while its SIGALRM waits to be taken a periodic one does not run and reads 0.
+while its SIGALRM waits to be taken a periodic one does not run and reads 0, and
+one that expires while SIGALRM is ignored stays so until another is taken.
 ITIMER_VIRTUAL and ITIMER_PROF are in `ProcessCputime::timers` and count the CPU
 time of all threads (§3.5).
 `timer_create` takes CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME, CLOCK_TAI

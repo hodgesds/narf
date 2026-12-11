@@ -283,6 +283,33 @@ static int interrupted_sleep(void) {
     return 0;
 }
 
+// An expiry that finds SIGALRM ignored does not restart the timer, and neither
+// does a handler after that. Taking some other SIGALRM does.
+static int ignored_alarm(void) {
+    struct sigaction act = {.sa_handler = SIG_IGN};
+    const struct timespec none = {0, 0};
+    long long interval;
+    sigset_t alarms;
+    sigemptyset(&alarms);
+    sigaddset(&alarms, SIGALRM);
+    CHECK(sigaction(SIGALRM, &act, NULL) == 0);
+    CHECK(pthread_sigmask(SIG_UNBLOCK, &alarms, NULL) == 0);
+    CHECK(set(ITIMER_REAL, 30 * MS, 30 * MS) == 0);
+    CHECK(sleep_ns(CLOCK_MONOTONIC, 0, 100 * MS) == 0);
+    CHECK(left(ITIMER_REAL, &interval) == 0 && interval == 30 * MS);
+    CHECK(pthread_sigmask(SIG_BLOCK, &alarms, NULL) == 0);
+    act.sa_handler = on_signal;
+    CHECK(sigaction(SIGALRM, &act, NULL) == 0);
+    CHECK(sleep_ns(CLOCK_MONOTONIC, 0, 100 * MS) == 0);
+    CHECK(sigtimedwait(&alarms, NULL, &none) == -1 && errno == EAGAIN);
+    CHECK(kill(getpid(), SIGALRM) == 0);
+    CHECK(wait_for(SIGALRM));
+    CHECK(wait_for(SIGALRM));
+    CHECK(set(ITIMER_REAL, 0, 0) == 0);
+    (void)sigtimedwait(&alarms, NULL, &none);
+    return 0;
+}
+
 static int errors(void) {
     const struct timespec zero = {0, 0}, bad = {0, SEC};
     const clockid_t known[] = {0, 1, 2, 7, 8, 9, 11};
@@ -336,7 +363,8 @@ int main(int argc, char **argv) {
     sigprocmask(SIG_BLOCK, &timers, NULL);
     if (timers_belong_to_the_process() || timers_outlive_their_thread() ||
         cpu_timers_count_all_threads() || sleep_on_cpu_clocks() ||
-        sleep_on_other_clocks() || interrupted_sleep() || errors())
+        sleep_on_other_clocks() || interrupted_sleep() || ignored_alarm() ||
+        errors())
         return 1;
     puts("process-timers-ok");
     return 0;

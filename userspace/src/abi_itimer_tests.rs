@@ -215,6 +215,48 @@ fn smoke_abi_itimer_value_of_a_stopped_timer() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_itimer_value_of_a_stopped_timer);
 
+/// An expiry that finds SIGALRM ignored raises none, so nothing restarts the
+/// timer (`posixtimer_rearm_itimer`): not a handler either, unlike for a POSIX
+/// timer, but the next SIGALRM from elsewhere.
+fn smoke_abi_itimer_real_stops_while_ignored() -> TestResult {
+    const PERIOD: u64 = 5 * MS;
+    let install = |handler: u64| {
+        let act = [handler, 0, 0, 0];
+        let args = a3(SIGALRM.into(), act.as_ptr() as u64, 0, 8);
+        call(Syscall::RtSigaction.raw(), args) == Some(0)
+    };
+    with_groups(|| {
+        set_task(LEADER_TASK);
+        if !install(1) {
+            return Err("cannot install SIG_IGN");
+        }
+        let _ = set(ITIMER_REAL, PERIOD, PERIOD)?;
+        if !let_timers_run(500 * MS, || get(ITIMER_REAL) == Ok((0, PERIOD))) {
+            return Err("ITIMER_REAL did not expire");
+        }
+        let raised = || pending(LEADER_TASK, SIGALRM) || queued(LEADER_TASK, None);
+        if let_timers_run(4 * PERIOD, raised) {
+            return Err("an ignored SIGALRM was raised or the timer restarted");
+        }
+        if !install(0x40_0000) {
+            return Err("cannot install a handler");
+        }
+        if let_timers_run(4 * PERIOD, raised) {
+            return Err("a handler restarted the timer");
+        }
+        let info = crate::handlers::GroupSigInfo::None;
+        let _ = crate::handlers::raise_group_signal(LEADER_TASK, SIGALRM, info);
+        if take(SIGALRM).is_none() {
+            return Err("the SIGALRM of a kill was not there");
+        }
+        if !let_timers_run(500 * MS, || pending(LEADER_TASK, SIGALRM)) {
+            return Err("taking a SIGALRM did not restart the timer");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_itimer_real_stops_while_ignored);
+
 /// ITIMER_PROF counts the CPU time of all threads of the process, ITIMER_VIRTUAL
 /// their user time, and the tick of any of them sends the signal to the process.
 fn smoke_abi_itimer_cpu_counts_all_threads() -> TestResult {

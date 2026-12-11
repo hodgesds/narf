@@ -664,8 +664,13 @@ fn clock_base_of(clockid: i32) -> ClockId {
 }
 
 /// `kill_pid_info(SIGALRM, SEND_SIG_PRIV, leader_pid)` for an ITIMER_REAL, from
-/// any context, hard IRQ included: the rows were seeded when it was set.
+/// any context, hard IRQ included: the rows were seeded when it was set. An
+/// ignored one is dropped, and a periodic timer then stays stopped until some
+/// other SIGALRM is taken.
 fn raise_sigalrm(signal: Destination) {
+    if signal.ignored() {
+        return;
+    }
     let pending = PendingQueue::lock(signal.key).raise(signal.signum);
     if let Some(was_empty) = pending {
         signal.notify(was_empty);
