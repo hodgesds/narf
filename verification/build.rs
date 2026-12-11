@@ -640,6 +640,8 @@ fn main() {
         "proc_task_smoke",
         // A condition variable whose mutex is a PI futex.
         "requeue_pi_smoke",
+        // The order in which futex waiters are woken.
+        "futex_order_smoke",
         "sched_smoke",
         "mcore_smoke",
         "sync_smoke",

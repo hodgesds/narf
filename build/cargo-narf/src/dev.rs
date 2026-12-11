@@ -9193,6 +9193,8 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         ("proc_task_smoke", "proc-task-ok"),
         // A condition variable whose mutex is a PI futex.
         ("requeue_pi_smoke", "requeue-pi-ok"),
+        // The order in which futex waiters are woken.
+        ("futex_order_smoke", "futex-order-ok"),
         ("sched_smoke", "sched-ok"),
         ("mcore_smoke", "mcore-ok"),
         ("sync_smoke", "sync-ok"),
