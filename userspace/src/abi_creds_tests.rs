@@ -1262,6 +1262,41 @@ fn smoke_abi_creds_umask_pos() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_creds_umask_pos);
 
+/// The umask is in the `fs_struct`: a child starts with its parent's and then
+/// has its own, and tasks that share the fs_struct (CLONE_FS) share it.
+fn smoke_abi_creds_umask_follows_fs_struct() -> TestResult {
+    const CHILD: u64 = 0xE500;
+    const THREAD: u64 = 0xE501;
+    with_setup(|| {
+        let umask = |task: u64, mask: u64| {
+            set_task(task);
+            call(Syscall::Umask.raw(), a0(mask))
+        };
+        umask(FAKE_TASK, 0o077);
+        crate::handlers::fs_fork(FAKE_TASK, CHILD, false);
+        crate::handlers::fs_fork(FAKE_TASK, THREAD, true);
+        let child = umask(CHILD, 0o002);
+        let thread = umask(THREAD, 0o027);
+        let parent = umask(FAKE_TASK, 0o022);
+        crate::handlers::__test_fs_release(CHILD);
+        crate::handlers::__test_fs_release(THREAD);
+        let reused = umask(CHILD, 0o022);
+        crate::handlers::__test_fs_release(CHILD);
+        set_task(FAKE_TASK);
+        if child != Some(0o077) {
+            return Err("a child did not inherit the umask");
+        }
+        if thread != Some(0o077) || parent != Some(0o027) {
+            return Err("two threads do not share the umask");
+        }
+        if reused != Some(0o022) {
+            return Err("a umask outlived its fs_struct");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_creds_umask_follows_fs_struct);
+
 fn smoke_abi_creds_umask_neg() -> TestResult {
     with_setup(|| {
         // umask has no error path: high bits beyond 0o777 are masked off

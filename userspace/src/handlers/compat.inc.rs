@@ -351,13 +351,10 @@ pub fn __test_cwd_reset() {
 // `/proc/self/fdinfo/` so the PARENT's root moves, then CHECKs that
 // "/proc" no longer resolves.
 //
-// `CWD_TABLE` and `ROOT_DIR_TABLE` are keyed by an fs key rather than by
-// task. A task's key is its own id until it shares another task's
-// fs_struct (CLONE_FS) or re-keys a private copy (unshare). Ids allocated
-// for re-keyed copies live above every scheduler task id.
-//
-// LINUX-GAP: `fs->umask` is part of the same struct but `UMASK_TABLE` is
-// still per task.
+// `CWD_TABLE`, `ROOT_DIR_TABLE` and `UMASK_TABLE` are keyed by an fs key
+// rather than by task. A task's key is its own id until it shares another
+// task's fs_struct (CLONE_FS) or re-keys a private copy (unshare). Ids
+// allocated for re-keyed copies live above every scheduler task id.
 
 /// Task → fs key, for tasks whose key is not their own id.
 static FS_KEY_TABLE: TaskMapTable<u64> = [const { TaskMapShard::new() }; TASK_MAP_SHARDS];
@@ -382,10 +379,15 @@ fn fs_users(users: &BTreeMap<u64, u64>, key: u64) -> u64 {
     users.get(&key).copied().unwrap_or(1)
 }
 
-/// Copy the root and cwd behind `from` into the fs_struct keyed `to`,
+/// Copy the root, cwd and umask behind `from` into the fs_struct keyed `to`,
 /// with a reference on each of their mounts and on each of their dentries
 /// (`copy_fs_struct`'s `path_get`s).
 fn fs_copy_entries(from: u64, to: u64) {
+    if let Some(m) = UMASK_TABLE.lock().as_mut() {
+        if let Some(umask) = m.get(&from).copied() {
+            m.insert(to, umask);
+        }
+    }
     task_map_fork(&CWD_TABLE, from, to);
     if let Some(root) = root_dir_key_prefix(from) {
         set_root_dir_key(to, root);
@@ -394,10 +396,13 @@ fn fs_copy_entries(from: u64, to: u64) {
     task_map_fork(&FS_PATH_TABLE, from, to);
 }
 
-/// Drop the root and cwd of an fs_struct nobody uses any more, and the
+/// Drop the root, cwd and umask of an fs_struct nobody uses any more, and the
 /// references they hold on their mounts and dentries (`free_fs_struct`'s
 /// `path_put`s).
 fn fs_drop_entries(key: u64) {
+    if let Some(m) = UMASK_TABLE.lock().as_mut() {
+        m.remove(&key);
+    }
     task_map_remove(&CWD_TABLE, key);
     remove_root_dir_key(key);
     drop(task_map_take(&FS_MOUNTS_TABLE, key));
@@ -11062,13 +11067,14 @@ fn sig_disposition_masks(task: u64) -> (u64, u64) {
     (ignored, caught)
 }
 
-/// This task's file-creation mask.
+/// This task's file-creation mask (`current->fs->umask`), with Linux's
+/// default of 0022.
 fn umask_of(task: u64) -> u32 {
     UMASK_TABLE
         .lock()
         .as_ref()
-        .and_then(|m| m.get(&task).copied())
-        .unwrap_or(0o022)
+        .and_then(|m| m.get(&key).copied())
+        .unwrap_or(UMASK_DEFAULT)
 }
 
 /// The task's CPU affinity as a plain bitmask.
@@ -11155,6 +11161,7 @@ pub fn set_proc_auxv_pairs(task: u64, aux: &[(u64, u64)]) {
     }
     packed.extend_from_slice(&0u64.to_le_bytes());
     packed.extend_from_slice(&0u64.to_le_bytes());
+    let key = fs_key(task);
     let packed = Arc::new(packed);
     drop(crate::proc_identity::update(task, |state| state.auxv.replace(packed)));
 }

@@ -16279,9 +16279,6 @@ fn release_task_tables(tid: u64) {
         }
     }
     sched_state_release(tid);
-    if let Some(m) = UMASK_TABLE.lock().as_mut() {
-        m.remove(&tid);
-    }
 
     // Filesystem view.
     fs_release(tid);
@@ -20360,7 +20357,7 @@ fn modify_prctl<F: FnOnce(&mut PrctlState)>(task: u64, f: F) -> bool {
 // returning the BSP unconditionally breaks placement decisions after
 // a task migrates.
 
-// ── Per-task umask ──────────────────────────────────────────────────
+// ── umask ───────────────────────────────────────────────────────────
 //
 // POSIX umask(2) sets the file-creation mask: bits set in the
 // mask are *cleared* in the mode passed to open(O_CREAT) /
@@ -20383,11 +20380,7 @@ pub fn __test_umask_reset() {
 
 /// Current task's file-creation mask, including Linux's default 0022.
 pub(crate) fn current_umask() -> u32 {
-    UMASK_TABLE
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&current_task_id()).copied())
-        .unwrap_or(UMASK_DEFAULT)
+    umask_of(current_task_id())
 }
 
 const UMASK_DEFAULT: u32 = 0o022;
@@ -20551,6 +20544,9 @@ fn read_nice(task: u64) -> i32 {
 fn read_current_nice() -> i32 {
     // Match Linux's `p = current; task_nice(p)` fast branch. When the sparse
     // store is empty no task has a custom nice, so skip NICE_TABLE itself.
+//
+// Part of the fs_struct, and keyed like the rest of it (`fs_key`): a child
+// starts with its parent's, and the threads of a process have one.
     if NICE_CUSTOM_ROWS.load(Ordering::Acquire) == 0 {
         return 0;
     }

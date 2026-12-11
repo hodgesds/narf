@@ -3699,6 +3699,9 @@ handlers, thread groups, credentials, namespaces, and SysV semaphore undo
 state. Capability and domain objects remain governed by their explicit NARF
 derivation rules; compatibility cloning does not manufacture authority.
 
+The umask is part of the filesystem context: a child starts with a copy of
+its parent's, and tasks cloned with `CLONE_FS` share one.
+
 The child becomes runnable only after fallible validation, PID/TID allocation,
 namespace binding, pidfd installation, cgroup placement, and user-memory
 writes complete. Failure rolls those preparations back without publishing a
