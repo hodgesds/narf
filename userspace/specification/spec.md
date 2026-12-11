@@ -3737,8 +3737,9 @@ the TaskId of the group leader, so the new image always runs on the leader's
 task. When another thread calls, the leader takes over what belongs to that
 thread: credentials, capabilities, signal mask, private pending signals,
 scheduling policy, nice, affinity, I/O priority, namespaces, filesystem
-context, descriptors, seccomp and prctl state, children, and
-tracer. The calling thread's task then ends and tells nobody.
+context, descriptors, seccomp and prctl state, perf events, children, and
+tracer. The calling thread's task then ends and tells nobody. Perf events on
+the old main thread ended with it and do not count the new program.
 
 For this a leader that exits before its other threads stays on its kernel
 stack. It is a zombie and has no user address space; it runs again when an

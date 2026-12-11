@@ -400,9 +400,9 @@ fn publish_perf_event(registry: &mut Vec<Weak<PerfEventFile>>, file: &Arc<PerfEv
     // Under the registry lock, like the snapshot that records it: a cached
     // drain snapshot either holds this event or sees a newer generation.
     PERF_REGISTRY_GENERATION.fetch_add(1, Ordering::Release);
-    if file.target_task != u64::MAX {
+    if file.target_task() != u64::MAX {
         // The task enters the filter before the event can be scheduled for it.
-        perf_task_filter_add(file.target_task);
+        perf_task_filter_add(file.target_task());
         TASK_BOUND_PERF_EVENTS.fetch_add(1, Ordering::Release);
         if file.attr.type_ == PERF_TYPE_SOFTWARE {
             if let Some(slot) = sw_event_live_slot(file.attr.config) {
@@ -436,11 +436,11 @@ fn unpublish_perf_event(file: &PerfEventFile) {
     if file.is_exclusive() {
         EXCLUSIVE_PERF_EVENTS.fetch_sub(1, Ordering::AcqRel);
     }
-    if file.target_task != u64::MAX {
+    if file.target_task() != u64::MAX {
         for &task in &inherited.live {
             perf_task_filter_remove(task);
         }
-        perf_task_filter_remove(file.target_task);
+        perf_task_filter_remove(file.target_task());
         TASK_BOUND_PERF_EVENTS.fetch_sub(1, Ordering::AcqRel);
         if file.attr.type_ == PERF_TYPE_SOFTWARE {
             if let Some(slot) = sw_event_live_slot(file.attr.config) {
@@ -1369,7 +1369,7 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
     let mut event = PerfEventFile {
         attr: PerfEventAttr::default(),
         id: 0,
-        target_task: u64::MAX,
+        target_task: AtomicU64::new(u64::MAX),
         target_pid: 0,
         target_cpu: cpu as i32,
         inherited_tasks: IrqSafeSpinLock::new(InheritedTaskState {
@@ -1991,11 +1991,18 @@ const PERF_SAMPLE_SUPPORTED: u64 = PERF_SAMPLE_IP
     | PERF_SAMPLE_CODE_PAGE_SIZE
     | PERF_SAMPLE_WEIGHT_STRUCT;
 
+/// [`PerfEventFile::target_task`] of an event whose task is gone while another
+/// has its id: the main thread of a process that another thread's exec
+/// replaced. No task has this id.
+const DEAD_TASK: u64 = u64::MAX - 1;
+
 struct InheritedTaskState {
     live: Vec<u64>,
     /// Software-clock time captured before an inherited task's per-task
     /// ledgers are swept at exit. Keeping it here makes the event's raw count
-    /// monotonic after the task disappears.
+    /// monotonic after the task disappears. After [`exec_transfer`] it makes
+    /// up for another task's ledger and may stand for a negative number, so
+    /// sums with it wrap.
     retired_software_ns: u64,
     /// The target task is retired through the same thread-exit path before
     /// its kernel-time row is removed. Once set, its final contribution lives
@@ -2006,7 +2013,10 @@ struct InheritedTaskState {
 struct PerfEventFile {
     attr: PerfEventAttr,
     id: u64,
-    target_task: u64,
+    /// The TaskId of the thread that a task event was opened for, `u64::MAX`
+    /// for a CPU event. [`exec_transfer`] changes it, with the registry and
+    /// `inherited_tasks` locked.
+    target_task: AtomicU64,
     target_pid: u64,
     target_cpu: i32,
     inherited_tasks: IrqSafeSpinLock<InheritedTaskState>,
@@ -2218,7 +2228,7 @@ impl core::fmt::Debug for PerfEventFile {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PerfEventFile")
             .field("id", &self.id)
-            .field("target_task", &self.target_task)
+            .field("target_task", &self.target_task())
             .field("target_pid", &self.target_pid)
             .field("target_cpu", &self.target_cpu)
             .field("enabled", &self.enabled.load(Ordering::Relaxed))
@@ -2252,7 +2262,7 @@ impl PerfEventFile {
     fn reads_cpu_user_time(&self) -> bool {
         self.attr.type_ == PERF_TYPE_SOFTWARE
             && self.attr.config == PERF_COUNT_SW_CPU_CLOCK
-            && self.target_task == u64::MAX
+            && self.target_task() == u64::MAX
             && (!self.counts_kernel() || !self.counts_user())
     }
 
@@ -2262,7 +2272,7 @@ impl PerfEventFile {
     /// CPU event) owns `pmu_counter` from open to close instead.
     fn is_slot_event(&self) -> bool {
         !matches!(self.attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT)
-            && (self.target_task != u64::MAX || self.pmu_counter.is_none())
+            && (self.target_task() != u64::MAX || self.pmu_counter.is_none())
     }
 
     /// The CPUs this event's PMU counts on (`hybrid_pmu->supported_cpus`).
@@ -2354,7 +2364,7 @@ impl PerfEventFile {
     /// which opens the enabled and running intervals together.
     fn enable_contexts(&self, now: u64) {
         let cpu = narf_lib::percpu::current_cpu();
-        if self.target_task == u64::MAX {
+        if self.target_task() == u64::MAX {
             let target = self.target_cpu as usize;
             if !self.is_slot_event() {
                 self.sched.lock().times.start_running(target, now);
@@ -2435,12 +2445,16 @@ impl PerfEventFile {
         }
     }
 
+    fn target_task(&self) -> u64 {
+        self.target_task.load(Ordering::Acquire)
+    }
+
     fn tracks_task(&self, task: u64) -> bool {
-        self.target_task == task || self.inherited_tasks.lock().live.contains(&task)
+        self.target_task() == task || self.inherited_tasks.lock().live.contains(&task)
     }
 
     fn accepts_sample_from(&self, source_cpu: usize, task: u64) -> bool {
-        if self.target_task == u64::MAX {
+        if self.target_task() == u64::MAX {
             return self.target_cpu >= 0 && self.target_cpu as usize == source_cpu;
         }
         self.tracks_task(task)
@@ -2450,7 +2464,7 @@ impl PerfEventFile {
         if self.attr.type_ == PERF_TYPE_SOFTWARE {
             return match self.attr.config {
                 PERF_COUNT_SW_CPU_CLOCK => {
-                    if self.target_task != u64::MAX {
+                    if self.target_task() != u64::MAX {
                         self.task_software_count()
                     } else {
                         let cpu = self.target_cpu as usize;
@@ -2480,7 +2494,7 @@ impl PerfEventFile {
                 | PERF_COUNT_SW_PAGE_FAULTS_MAJ
                 | PERF_COUNT_SW_ALIGNMENT_FAULTS
                 | PERF_COUNT_SW_CGROUP_SWITCHES => {
-                    if self.target_task != u64::MAX {
+                    if self.target_task() != u64::MAX {
                         0
                     } else {
                         narf_lib::perf::snapshot_cpu_config(
@@ -2945,7 +2959,7 @@ impl PerfEventFile {
             self.last_sample_ns.store(0, Ordering::Release);
             if let Some(clock) = &self.software_clock {
                 clock.enable();
-                if self.target_task == u64::MAX {
+                if self.target_task() == u64::MAX {
                     clock.start(self.target_cpu as usize, u64::MAX);
                 } else {
                     let cpu = narf_lib::percpu::current_cpu();
@@ -3586,7 +3600,7 @@ impl PerfEventFile {
 
     fn is_task_software_clock(&self) -> bool {
         self.attr.type_ == PERF_TYPE_SOFTWARE
-            && self.target_task != u64::MAX
+            && self.target_task() != u64::MAX
             && matches!(
                 self.attr.config,
                 PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK
@@ -3600,10 +3614,10 @@ impl PerfEventFile {
         let state = self.inherited_tasks.lock();
         let mut total = state.retired_software_ns;
         if !state.target_software_retired {
-            total = total.saturating_add(self.selected_task_time(self.target_task));
+            total = total.wrapping_add(self.selected_task_time(self.target_task()));
         }
         for task in &state.live {
-            total = total.saturating_add(self.selected_task_time(*task));
+            total = total.wrapping_add(self.selected_task_time(*task));
         }
         total
     }
@@ -4084,7 +4098,7 @@ pub(crate) fn on_fork(parent_pid: u64, child_pid: u64, parent_tid: u64, child_ti
                 inherited.live.push(child_tid);
                 // Under the inherited lock, so unpublish's removal of `live`
                 // pairs with exactly these additions.
-                if event.target_task != u64::MAX && event.registered.load(Ordering::Acquire) {
+                if event.target_task() != u64::MAX && event.registered.load(Ordering::Acquire) {
                     perf_task_filter_add(child_tid);
                 }
                 if let Some(clock) = &event.software_clock {
@@ -4134,6 +4148,71 @@ pub(crate) fn on_process_exit(pid: u64, tid: u64) {
     });
 }
 
+/// The current task `task` execs and goes on as the task `leader`, the main
+/// thread of its process, which has exited (`crate::group_exec`). In Linux the
+/// thread takes over the main thread's ids only and keeps its perf context, so
+/// the events on `task` follow it. Those on the old main thread ended with it
+/// and must not count the new one.
+pub(crate) fn exec_transfer(task: u64, leader: u64) {
+    if ACTIVE_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let registry = PERF_EVENT_REGISTRY.lock();
+    // `task` runs here, and what is left of its run is not counted: the
+    // counters are folded now, and start again when `leader` is switched in.
+    switch_task_events(&registry, task, false, narf_lib::percpu::current_cpu());
+    for event in registry.iter().filter_map(Weak::upgrade) {
+        let target = event.target_task();
+        if target == u64::MAX {
+            continue;
+        }
+        // A reader of the software clocks sees all of this or nothing.
+        let mut inherited = event.inherited_tasks.lock();
+        let registered = event.registered.load(Ordering::Acquire);
+        let rename = |from: u64, to: u64| {
+            if registered {
+                perf_task_filter_add(to);
+                perf_task_filter_remove(from);
+            }
+            to
+        };
+        let mut follows = false;
+        if target == leader {
+            if event.is_task_software_clock() && !inherited.target_software_retired {
+                inherited.retired_software_ns = inherited
+                    .retired_software_ns
+                    .wrapping_add(event.selected_task_time(leader));
+                inherited.target_software_retired = true;
+            }
+            event
+                .target_task
+                .store(rename(leader, DEAD_TASK), Ordering::Release);
+        } else if target == task {
+            event
+                .target_task
+                .store(rename(task, leader), Ordering::Release);
+            follows = true;
+        }
+        if let Some(entry) = inherited.live.iter_mut().find(|entry| **entry == task) {
+            *entry = rename(task, leader);
+            follows = true;
+        }
+        if !follows {
+            continue;
+        }
+        if event.is_task_software_clock() {
+            // The count goes on from here, with `leader`'s ledger.
+            inherited.retired_software_ns = inherited
+                .retired_software_ns
+                .wrapping_add(event.selected_task_time(task))
+                .wrapping_sub(event.selected_task_time(leader));
+        }
+        if let Some(clock) = &event.software_clock {
+            clock.transfer(task, leader);
+        }
+    }
+}
+
 pub(crate) fn on_thread_exit(_pid: u64, tid: u64) {
     // A dead task's migration slot must not survive it: a recycled task id
     // would otherwise inherit its CPU and count a spurious migration on its
@@ -4152,7 +4231,7 @@ pub(crate) fn on_thread_exit(_pid: u64, tid: u64) {
         }
         // perf_event_exit_task: an exiting task's context leaves its CPU even
         // if no switch-out hook follows the exit.
-        if event.target_task != u64::MAX && event.tracks_task(tid) {
+        if event.target_task() != u64::MAX && event.tracks_task(tid) {
             let now = narf_time::monotonic_ns();
             let mut state = event.sched.lock();
             let cpus = state.ctx_cpus();
@@ -4175,22 +4254,22 @@ pub(crate) fn on_thread_exit(_pid: u64, tid: u64) {
         }
         let mut inherited = event.inherited_tasks.lock();
         if event.is_task_software_clock()
-            && event.target_task == tid
+            && event.target_task() == tid
             && !inherited.target_software_retired
         {
             inherited.retired_software_ns = inherited
                 .retired_software_ns
-                .saturating_add(event.selected_task_time(tid));
+                .wrapping_add(event.selected_task_time(tid));
             inherited.target_software_retired = true;
         }
         if let Some(index) = inherited.live.iter().position(|task| *task == tid) {
             if event.is_task_software_clock() {
                 inherited.retired_software_ns = inherited
                     .retired_software_ns
-                    .saturating_add(event.selected_task_time(tid));
+                    .wrapping_add(event.selected_task_time(tid));
             }
             inherited.live.swap_remove(index);
-            if event.target_task != u64::MAX && event.registered.load(Ordering::Acquire) {
+            if event.target_task() != u64::MAX && event.registered.load(Ordering::Acquire) {
                 perf_task_filter_remove(tid);
             }
         }
@@ -5035,11 +5114,11 @@ impl PassCtx {
     fn contains(self, event: &PerfEventFile, cpu: usize) -> bool {
         match self {
             Self::Cpu => {
-                event.target_task == u64::MAX
+                event.target_task() == u64::MAX
                     && event.target_cpu >= 0
                     && event.target_cpu as usize == cpu
             }
-            Self::Task(task) => event.target_task != u64::MAX && event.tracks_task(task),
+            Self::Task(task) => event.target_task() != u64::MAX && event.tracks_task(task),
         }
     }
 }
@@ -5228,9 +5307,13 @@ pub(crate) fn on_task_switch(task: u64, running: bool) {
 fn on_task_switch_tracked(task: u64, running: bool, cpu: usize) {
     let mut registry = PERF_EVENT_REGISTRY.lock();
     registry.retain(|weak| weak.strong_count() != 0);
-    if registry.is_empty() {
-        return;
+    if !registry.is_empty() {
+        switch_task_events(&registry, task, running, cpu);
     }
+}
+
+/// Switch the context of `task` in or out on the current CPU `cpu`.
+fn switch_task_events(registry: &[Weak<PerfEventFile>], task: u64, running: bool, cpu: usize) {
     let now = narf_time::monotonic_ns();
 
     for weak in registry.iter() {
@@ -5240,7 +5323,7 @@ fn on_task_switch_tracked(task: u64, running: bool, cpu: usize) {
         let Some(clock) = &event.software_clock else {
             continue;
         };
-        if event.target_task != u64::MAX && event.tracks_task(task) {
+        if event.target_task() != u64::MAX && event.tracks_task(task) {
             if running
                 && event.enabled.load(Ordering::Acquire)
                 && (event.target_cpu < 0 || event.target_cpu as usize == cpu)
@@ -5258,14 +5341,14 @@ fn on_task_switch_tracked(task: u64, running: bool, cpu: usize) {
         #[cfg(target_arch = "x86_64")]
         for weak in registry.iter() {
             if let Some(event) = weak.upgrade() {
-                if event.target_task != u64::MAX && event.tracks_task(task) {
+                if event.target_task() != u64::MAX && event.tracks_task(task) {
                     event.topdown_fold(cpu, false);
                 }
             }
         }
         for weak in registry.iter() {
             if let Some(event) = weak.upgrade() {
-                if event.target_task != u64::MAX && event.tracks_task(task) {
+                if event.target_task() != u64::MAX && event.tracks_task(task) {
                     event.task_ctx_out(cpu, task, now);
                 }
             }
@@ -5279,7 +5362,7 @@ fn on_task_switch_tracked(task: u64, running: bool, cpu: usize) {
     CPU_CTX_TASK[cpu].store(task, Ordering::Release);
     for weak in registry.iter() {
         if let Some(event) = weak.upgrade() {
-            if event.target_task != u64::MAX && event.tracks_task(task) {
+            if event.target_task() != u64::MAX && event.tracks_task(task) {
                 event.task_ctx_in(cpu, task, now);
             }
         }
@@ -5287,7 +5370,7 @@ fn on_task_switch_tracked(task: u64, running: bool, cpu: usize) {
     // perf_event_context_sched_in -> ctx_sched_in in the context's current
     // (rotated) order. Only the mux timer rotates (perf_rotate_context);
     // a context switch does not.
-    if ctx_sched_pass(cpu, Some(task), &registry, false, false) {
+    if ctx_sched_pass(cpu, Some(task), registry, false, false) {
         perf_mux_hrtimer_restart(cpu);
     }
 }
@@ -5580,7 +5663,7 @@ impl FileOps for PerfEventFile {
                     .and_then(|any| any.downcast_ref::<PerfEventFile>())
                     .ok_or(FsError::InvalidData)?;
                 if target_event.id == self.id
-                    || target_event.target_task != self.target_task
+                    || target_event.target_task() != self.target_task()
                     || target_event.target_cpu != self.target_cpu
                     || target_event.mmap.lock().is_none()
                     || target_event.output_target.lock().is_some()
@@ -5980,7 +6063,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EBADF));
             return;
         };
-        if leader_event.target_task != target_task || leader_event.target_cpu != cpu {
+        if leader_event.target_task() != target_task || leader_event.target_cpu != cpu {
             ctx.set_return(errno_ret(EINVAL));
             return;
         }
@@ -6010,7 +6093,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|event| {
-                event.target_task == u64::MAX
+                event.target_task() == u64::MAX
                     && event.target_cpu == cpu
                     && event.attr.type_ != PERF_TYPE_SOFTWARE
                     && Some(event_group_id(event)) != requested_group
@@ -6273,7 +6356,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         let file = Arc::new(PerfEventFile {
             attr,
             id,
-            target_task,
+            target_task: AtomicU64::new(target_task),
             target_pid,
             target_cpu: cpu,
             inherited_tasks: IrqSafeSpinLock::new(InheritedTaskState {

@@ -16452,6 +16452,7 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     signal_mask_fork(task, leader);
     exec_move_private_pending(task, leader);
     crate::ptrace::exec_transfer(task_to_linux_tid_raw(task).unwrap_or(task), pid);
+    crate::perf_event::exec_transfer(task, leader);
     TRACED_THREAD_EXIT.lock().remove(&leader);
     // The leader's own exit(2) status is not the process's any more.
     if let Some(m) = PENDING_TERMINATION.lock().as_mut() {

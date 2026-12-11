@@ -10,6 +10,10 @@
 
 use super::*;
 use crate::abi_test_support::*;
+use narf_linux_perf_uapi::{
+    PerfEventAttr, PERF_ATTR_FLAG_DISABLED, PERF_ATTR_FLAG_ENABLE_ON_EXEC, PERF_ATTR_FLAG_INHERIT,
+    PERF_COUNT_SW_CONTEXT_SWITCHES, PERF_COUNT_SW_TASK_CLOCK, PERF_TYPE_SOFTWARE,
+};
 
 /// A leader and a second thread, registered as `clone(CLONE_THREAD)` does.
 const PID: u64 = 0xE180;
@@ -488,3 +492,142 @@ fn smoke_exec_moves_ptrace_rows() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_exec_moves_ptrace_rows);
+
+/// A software event of `pid`, a thread's or a main thread's id, on any CPU.
+fn open_perf(pid: u64, config: u64, flags: u64) -> Result<u64, &'static str> {
+    let attr = PerfEventAttr {
+        type_: PERF_TYPE_SOFTWARE,
+        size: core::mem::size_of::<PerfEventAttr>() as u32,
+        config,
+        flags,
+        ..PerfEventAttr::default()
+    };
+    match call(
+        Syscall::PerfEventOpen.raw(),
+        a3(&attr as *const _ as u64, pid, -1i64 as u64, -1i64 as u64),
+    ) {
+        Some(fd) if fd >= 0 => Ok(fd as u64),
+        _ => Err("perf_event_open failed"),
+    }
+}
+
+fn read_perf(fd: u64) -> Result<u64, &'static str> {
+    let mut count = [0u64; 1];
+    set_task(FAKE_TASK);
+    match call(Syscall::Read.raw(), a2(fd, count.as_mut_ptr() as u64, 8)) {
+        Some(8) => Ok(count[0]),
+        _ => Err("could not read a perf event"),
+    }
+}
+
+/// Every task-bound event with a task in this group, as the switch hook's
+/// filter counts them.
+fn perf_gates() -> [u32; 2] {
+    [THREAD, LEADER].map(|task| crate::perf_event::__test_perf_switch_gates(task).2)
+}
+
+/// What `task` ran for, on its own clock.
+fn runs(task: u64, ns: u64) -> Result<(), &'static str> {
+    check(
+        crate::handlers::__test_account_cpu_ns(task, ns),
+        "the task has no CPU clock",
+    )
+}
+
+/// The thread execs, as far as perf events go: the main thread has exited, and
+/// the thread switches out and exits once its task's part is done.
+fn thread_execs_with_perf() -> Result<(), &'static str> {
+    crate::perf_event::on_thread_exit(PID, LEADER);
+    leader_exits()?;
+    set_task(THREAD);
+    crate::handlers::exec_adopt_thread(THREAD, LEADER);
+    crate::perf_event::on_task_switch(THREAD, false);
+    crate::perf_event::on_thread_exit(PID, THREAD);
+    set_task(FAKE_TASK);
+    Ok(())
+}
+
+/// A task clock of the thread goes on with the new program and loses nothing.
+/// One of the old main thread ended with it, though the new one has its task,
+/// and one that the thread inherited counts both.
+fn smoke_exec_keeps_perf_task_clocks() -> TestResult {
+    with_group(|| {
+        let before = perf_gates();
+        let thread = open_perf(TID, PERF_COUNT_SW_TASK_CLOCK, 0)?;
+        let leader = open_perf(PID, PERF_COUNT_SW_TASK_CLOCK, 0)?;
+        let both = open_perf(PID, PERF_COUNT_SW_TASK_CLOCK, PERF_ATTR_FLAG_INHERIT)?;
+        crate::perf_event::on_fork(PID, PID, LEADER, THREAD);
+        // The main thread ran for longer than the one that takes its place.
+        runs(LEADER, 50_000)?;
+        runs(THREAD, 7_000)?;
+        let counts = || -> Result<[u64; 3], &'static str> {
+            Ok([read_perf(thread)?, read_perf(leader)?, read_perf(both)?])
+        };
+        check(
+            counts()? == [7_000, 50_000, 57_000],
+            "wrong task clocks before the exec",
+        )?;
+        thread_execs_with_perf()?;
+        check(
+            counts()? == [7_000, 50_000, 57_000],
+            "the exec changed a task clock",
+        )?;
+        runs(LEADER, 300)?;
+        check(
+            counts()? == [7_300, 50_000, 57_300],
+            "wrong task clocks in the new program",
+        )?;
+        for fd in [thread, leader, both] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        check(
+            perf_gates() == before,
+            "an event that is closed is still looked for",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_exec_keeps_perf_task_clocks);
+
+/// The events of the thread are found when the main thread's task runs, and not
+/// those of the old main thread. `enable_on_exec` is for the thread's.
+fn smoke_exec_moves_perf_contexts() -> TestResult {
+    with_group(|| {
+        narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+        let before = perf_gates();
+        let switches = PERF_COUNT_SW_CONTEXT_SWITCHES;
+        let on_exec = PERF_ATTR_FLAG_DISABLED | PERF_ATTR_FLAG_ENABLE_ON_EXEC;
+        let running = open_perf(TID, switches, 0)?;
+        let waiting = open_perf(TID, switches, on_exec)?;
+        let old = open_perf(PID, switches, on_exec)?;
+        let counts = || -> Result<[u64; 3], &'static str> {
+            Ok([read_perf(running)?, read_perf(waiting)?, read_perf(old)?])
+        };
+        let switched = |task| {
+            crate::perf_event::on_task_switch(task, true);
+            crate::perf_event::on_task_switch(task, false);
+        };
+        switched(THREAD);
+        check(counts()? == [1, 0, 0], "wrong counts before the exec")?;
+        thread_execs_with_perf()?;
+        crate::perf_event::on_exec(LEADER, &[], "/bin/true");
+        check(counts()? == [1, 0, 0], "the exec counted as a switch")?;
+        switched(LEADER);
+        check(
+            counts()? == [2, 1, 0],
+            "the events did not follow the thread",
+        )?;
+        switched(THREAD);
+        check(
+            counts()? == [2, 1, 0],
+            "the events are still on the thread's old task",
+        )?;
+        for fd in [running, waiting, old] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        check(
+            perf_gates() == before,
+            "an event that is closed is still looked for",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_exec_moves_perf_contexts);
