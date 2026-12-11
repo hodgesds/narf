@@ -1698,14 +1698,14 @@ fn smoke_ext2_directory_lookup_stops_at_matching_folio() -> TestResult {
         _ => return TestResult::Fail("root inode read failed"),
     };
     if !matches!(
-        poll_once(volume.dir_lookup(&root_inode, b"data")),
+        poll_once(volume.dir_lookup(super::EXT2_ROOT_INO, &root_inode, b"data")),
         Some(Ok((12, _)))
     ) {
         return TestResult::Fail("first-folio directory lookup failed");
     }
     let reads_after_early = device.reads.load(Ordering::Relaxed);
     if !matches!(
-        poll_once(volume.dir_lookup(&root_inode, b"late")),
+        poll_once(volume.dir_lookup(super::EXT2_ROOT_INO, &root_inode, b"late")),
         Some(Ok((12, _)))
     ) {
         return TestResult::Fail("later-folio directory lookup failed");
@@ -1715,7 +1715,7 @@ fn smoke_ext2_directory_lookup_stops_at_matching_folio() -> TestResult {
         return TestResult::Fail("early lookup had already read the later directory folio");
     }
     if !matches!(
-        poll_once(volume.dir_lookup(&root_inode, b"data")),
+        poll_once(volume.dir_lookup(super::EXT2_ROOT_INO, &root_inode, b"data")),
         Some(Ok((12, _)))
     ) || device.reads.load(Ordering::Relaxed) != reads_after_late
     {
@@ -1968,6 +1968,92 @@ fn smoke_ext4_metadata_csum_mount_and_corruption_rejection() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_metadata_csum_mount_and_corruption_rejection
+);
+
+/// A directory block that fails its metadata checksum, or whose
+/// records fail the entry checks, errors on the read paths
+/// (lookup and enumeration) instead of being silently trusted.
+fn smoke_ext4_corrupt_directory_block_reads_error_cleanly() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const BS: usize = 1024;
+    // Root directory data is block 9 in the extent fixture; "data"
+    // is its third record, at offset 24. s_inodes_count is 32.
+    let root_dir = 9 * BS;
+
+    // Bad block checksum: flip a padding byte inside the "data"
+    // record's slack. The structure still parses; only the
+    // checksum catches it.
+    let mut image = build_ext4_extent_image(b"checksummed extent data");
+    if sign_ext4_metadata_csum_fixture(&mut image).is_err() {
+        return TestResult::Fail("could not sign metadata-csum fixture");
+    }
+    image[root_dir + 100] ^= 1;
+    let volume = match poll_once(Ext2Volume::mount(
+        RamBlockDevice::from_image(512, image),
+        DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("bad-dir-checksum fixture did not mount"),
+    };
+    if !matches!(
+        poll_once(volume.root().lookup_async("data")),
+        Some(Err(FsError::BadChecksum))
+    ) {
+        return TestResult::Fail("lookup must refuse a directory block with a bad checksum");
+    }
+    if !matches!(
+        poll_once(volume.root().enumerate_async(0, 16)),
+        Some(Err(FsError::BadChecksum))
+    ) {
+        return TestResult::Fail("enumeration must refuse a directory block with a bad checksum");
+    }
+    drop(volume);
+
+    // Misaligned rec_len on ".." (no checksum feature): the walk
+    // to "data" is corruption, not a landing mid-record.
+    let mut image = build_ext4_extent_image(b"extent data");
+    put_u16(&mut image, root_dir + 12 + 4, 13);
+    let volume = match poll_once(Ext2Volume::mount(
+        RamBlockDevice::from_image(512, image),
+        DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("misaligned-dirent fixture did not mount"),
+    };
+    if !matches!(
+        poll_once(volume.root().lookup_async("data")),
+        Some(Err(FsError::Corrupted))
+    ) {
+        return TestResult::Fail("lookup must refuse a misaligned rec_len");
+    }
+    drop(volume);
+
+    // "data" pointing past s_inodes_count.
+    let mut image = build_ext4_extent_image(b"extent data");
+    put_u32(&mut image, root_dir + 24, 999);
+    let volume = match poll_once(Ext2Volume::mount(
+        RamBlockDevice::from_image(512, image),
+        DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("inode-out-of-bounds fixture did not mount"),
+    };
+    if !matches!(
+        poll_once(volume.root().lookup_async("data")),
+        Some(Err(FsError::Corrupted))
+    ) {
+        return TestResult::Fail("lookup must refuse an inode past s_inodes_count");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_corrupt_directory_block_reads_error_cleanly
 );
 
 fn smoke_ext4_metadata_csum_allocator_quarantines_bad_bitmap() -> TestResult {
@@ -3975,6 +4061,7 @@ fn smoke_ext2_rename_across_dirs() -> TestResult {
     // The data file should move from root to destdir.
     let root_ino = crate::EXT2_ROOT_INO;
     let dest_ino = match poll_once(volume.dir_lookup(
+        root_ino,
         &poll_once(volume.read_inode(root_ino)).unwrap().unwrap(),
         b"destdir",
     )) {
@@ -4064,7 +4151,7 @@ fn smoke_ext2_rename_to_moves_directories_across_dirs() -> TestResult {
     }
     let ino = |parent: u32, name: &[u8]| -> Option<u32> {
         let dir = poll_once(volume.read_inode(parent))?.ok()?;
-        poll_once(volume.dir_lookup(&dir, name))?
+        poll_once(volume.dir_lookup(parent, &dir, name))?
             .ok()
             .map(|(i, _)| i)
     };
@@ -4364,7 +4451,7 @@ fn smoke_ext2_unlink_fast_symlink_skips_block_walk() -> TestResult {
         _ => return TestResult::Fail("root inode read failed"),
     };
     if !matches!(
-        poll_once(volume.dir_lookup(&root_inode, b"lock")),
+        poll_once(volume.dir_lookup(crate::EXT2_ROOT_INO, &root_inode, b"lock")),
         Some(Err(_))
     ) {
         return TestResult::Fail("unlinked fast symlink still resolves");
@@ -4975,12 +5062,12 @@ fn smoke_ext2_dir_empty_check_recognises_dot_dotdot_only() -> TestResult {
     let mut block = alloc::vec![0u8; 1024];
     // Seed with "." and ".." per make_empty_dir.
     splice::make_empty_dir(&mut block, 5, 2);
-    if !splice::is_dir_empty(&block) {
+    if splice::is_dir_empty(&block, u32::MAX) != Ok(true) {
         return TestResult::Fail(". + .. only must be is_dir_empty");
     }
     // Splice an "extra" entry — no longer empty.
     let _ = splice::insert_entry(&mut block, 7, b"extra", ftype::REGULAR);
-    if splice::is_dir_empty(&block) {
+    if splice::is_dir_empty(&block, u32::MAX) != Ok(false) {
         return TestResult::Fail("non-trivial entry must break is_dir_empty");
     }
     // Sanity — the "." rec_len in a fresh empty-dir should be exactly
@@ -4996,6 +5083,146 @@ fn smoke_ext2_dir_empty_check_recognises_dot_dotdot_only() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext2_dir_empty_check_recognises_dot_dotdot_only
+);
+
+/// Corrupt dirents, hand-built from the on-disk format, must fail the
+/// shared read-side checks (`__ext4_check_dir_entry`) cleanly: no
+/// panic in the splice or emptiness paths, no mis-walk in the
+/// readers. Each fixture is one row of the directory-hardening audit.
+fn smoke_ext4_corrupt_dirent_fixtures_reject_cleanly() -> TestResult {
+    use crate::dir::{check_dir_entry, for_each_entry_checked, ftype, splice};
+
+    fn put(buf: &mut [u8], off: usize, inode: u32, rec_len: u16, name: &[u8]) {
+        buf[off..off + 4].copy_from_slice(&inode.to_le_bytes());
+        buf[off + 4..off + 6].copy_from_slice(&rec_len.to_le_bytes());
+        buf[off + 6] = name.len() as u8;
+        buf[off + 7] = ftype::REGULAR;
+        let end = core::cmp::min(off + 8 + name.len(), buf.len());
+        buf[off + 8..end].copy_from_slice(&name[..end - (off + 8)]);
+    }
+
+    // rec_len % 4 != 0: accepted by the old readers, which then
+    // landed mid-record. The walker reports the valid "." first and
+    // then errors instead of inventing the next entry.
+    let mut buf = vec![0u8; 64];
+    put(&mut buf, 0, 2, 12, b".");
+    put(&mut buf, 12, 5, 13, b"abcde");
+    if check_dir_entry(&buf, 12, 32).is_some() {
+        return TestResult::Fail("rec_len % 4 != 0 must reject");
+    }
+    let mut seen = 0usize;
+    let walked = for_each_entry_checked(&buf, 32, |_| {
+        seen += 1;
+        true
+    });
+    if walked.is_ok() || seen != 1 {
+        return TestResult::Fail("walker must error on a misaligned rec_len after the valid entry");
+    }
+
+    // rec_len = 8 (below EXT4_DIR_REC_LEN(1)) and a live entry with
+    // no name: both nameless-live shapes Linux rejects.
+    let mut buf = vec![0u8; 64];
+    put(&mut buf, 0, 5, 8, b"");
+    if check_dir_entry(&buf, 0, 32).is_some() {
+        return TestResult::Fail("rec_len = 8 with a live inode must reject");
+    }
+    put(&mut buf, 0, 5, 12, b"");
+    if check_dir_entry(&buf, 0, 32).is_some() {
+        return TestResult::Fail("live entry with name_len = 0 must reject");
+    }
+
+    // Inode past s_inodes_count: the boundary itself is valid.
+    let mut buf = vec![0u8; 64];
+    put(&mut buf, 0, 32, 12, b"x");
+    if check_dir_entry(&buf, 0, 32).is_none() {
+        return TestResult::Fail("inode == s_inodes_count must accept");
+    }
+    put(&mut buf, 0, 33, 12, b"x");
+    if check_dir_entry(&buf, 0, 32).is_some() {
+        return TestResult::Fail("inode past s_inodes_count must reject");
+    }
+
+    // The metadata_csum checksum tail is a valid deleted slot.
+    let mut buf = vec![0u8; 64];
+    put(&mut buf, 0, 2, 52, b".");
+    put(&mut buf, 52, 0, 12, b"");
+    buf[52 + 7] = 0xde;
+    let mut seen = 0usize;
+    if for_each_entry_checked(&buf, 32, |_| {
+        seen += 1;
+        true
+    })
+    .is_err()
+        || seen != 1
+    {
+        return TestResult::Fail("checksum tail must walk as a deleted slot");
+    }
+
+    // Splice insert on rec_len = 12, name_len = 110 in a 128-byte
+    // block: the duplicate check used to slice 110 name bytes past
+    // the block end, and the slack arithmetic underflowed
+    // (12 - rec_len_for(110)).
+    let mut block = vec![0u8; 128];
+    put(&mut block, 0, 2, 12, b".");
+    put(&mut block, 12, 5, 12, b"");
+    block[12 + 6] = 110;
+    let long_name = [b'x'; 110];
+    if splice::insert_entry(&mut block, 6, &long_name, ftype::REGULAR)
+        != splice::InsertResult::Corrupt
+    {
+        return TestResult::Fail("splice must report Corrupt for name_len past rec_len");
+    }
+    let mut block = vec![0u8; 1024];
+    put(&mut block, 0, 5, 12, b"");
+    block[6] = 200;
+    if splice::insert_entry(&mut block, 6, b"new", ftype::REGULAR) != splice::InsertResult::Corrupt
+    {
+        return TestResult::Fail("splice slack must not underflow on a corrupt record");
+    }
+
+    // Delete on a misaligned record is corruption, block untouched.
+    let mut block = vec![0u8; 64];
+    put(&mut block, 0, 2, 12, b".");
+    put(&mut block, 12, 5, 13, b"abcde");
+    if splice::delete_entry(&mut block, 12).is_ok()
+        || u16::from_le_bytes([block[4], block[5]]) != 12
+    {
+        return TestResult::Fail("delete must refuse a corrupt record without coalescing");
+    }
+
+    // is_dir_empty: a trailing header exactly at the end of the
+    // region used to read the name byte past the buffer; an
+    // over-long rec_len used to report a non-empty directory empty.
+    let mut buf = vec![0u8; 32];
+    put(&mut buf, 0, 5, 12, b".");
+    put(&mut buf, 12, 2, 12, b"..");
+    put(&mut buf, 24, 7, 8, b"x");
+    if splice::is_dir_empty(&buf, 32).is_ok() {
+        return TestResult::Fail("trailing entry header at the region end must error");
+    }
+    let mut buf = vec![0u8; 64];
+    put(&mut buf, 0, 5, 12, b".");
+    put(&mut buf, 12, 7, 1024, b"foo");
+    if splice::is_dir_empty(&buf, 32).is_ok() {
+        return TestResult::Fail("rec_len overrunning the block must error, not read empty");
+    }
+    // A live non-dot entry is simply non-empty, and "." / ".." with
+    // an inode past the count is damage.
+    let mut buf = vec![0u8; 64];
+    put(&mut buf, 0, 5, 12, b".");
+    put(&mut buf, 12, 7, 52, b"foo");
+    if splice::is_dir_empty(&buf, 32) != Ok(false) {
+        return TestResult::Fail("a live entry must make the directory non-empty");
+    }
+    put(&mut buf, 12, 99, 52, b"..");
+    if splice::is_dir_empty(&buf, 32).is_ok() {
+        return TestResult::Fail(".. with an inode past s_inodes_count must error");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_corrupt_dirent_fixtures_reject_cleanly
 );
 
 // ── Item 3: timestamp fields ──────────────────────────────────────
@@ -5491,7 +5718,7 @@ kernel_test_in!("drivers/fs/ext2", smoke_ext2_sync_deep_walk);
 /// `dir_rename` unconditionally applied RENAME_NOREPLACE semantics:
 ///
 ///     // RENAME_NOREPLACE: fail if the destination already exists.
-///     if self.dir_lookup(&new_parent_probe, new_name).await.is_ok() {
+///     if self.dir_lookup(new_parent_inode_no, &new_parent_probe, new_name).await.is_ok() {
 ///         return Err(FsError::InvalidPath);
 ///     }
 ///

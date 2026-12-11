@@ -14,6 +14,8 @@
 //! - Linux `fs/ext2/dir.c` — `ext2_add_link` / `ext2_delete_entry` /
 //!   `ext2_make_empty` consulted post-relicense (NARF is GPL-2.0+
 //!   as of 2026-05-20) for the splice + coalesce algorithms.
+//! - Linux `fs/ext4/dir.c` — `__ext4_check_dir_entry`, the read-side
+//!   validation every directory walker here shares (`check_dir_entry`).
 
 /// Variable-length on-disk directory entry. Each record begins on a
 /// 4-byte boundary; `rec_len` is what advances the cursor.
@@ -87,19 +89,23 @@ pub mod splice {
         }
 
         let mut off = 0usize;
-        while off + 8 <= blocksize {
-            let cur_inode =
-                u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-            let cur_rec_len = u16::from_le_bytes([block[off + 4], block[off + 5]]);
-            let cur_name_len = block[off + 6];
-            let cur_file_type = block[off + 7];
-
-            if cur_rec_len < 8 || (cur_rec_len & 3) != 0 {
-                return InsertResult::Corrupt;
-            }
-            if off + cur_rec_len as usize > blocksize {
-                return InsertResult::Corrupt;
-            }
+        while off < blocksize {
+            // Validate the record before trusting any of its fields:
+            // a corrupt `name_len` must not size the duplicate-check
+            // slice, and a `rec_len` below the name's minimal record
+            // must not underflow the slack arithmetic below. This is
+            // the write-side half of Linux's `__ext4_check_dir_entry`
+            // (the inode bound needs the superblock, which the splice
+            // layer does not have, so it is checked by the callers
+            // that walk for reading).
+            let cur = match super::check_dir_entry(block, off, u32::MAX) {
+                Some(entry) => entry,
+                None => return InsertResult::Corrupt,
+            };
+            let cur_inode = cur.inode;
+            let cur_rec_len = cur.rec_len;
+            let cur_name_len = cur.name_len;
+            let cur_file_type = cur.file_type;
 
             // ext4 metadata_csum reserves the final 12-byte fake dirent as a
             // checksum carrier. It looks like a reusable inode-zero slot to
@@ -116,16 +122,16 @@ pub mod splice {
             }
 
             // Duplicate-name check — only against live (inode != 0) entries.
-            if cur_inode != 0 && cur_name_len as usize == name.len() {
-                let n_off = off + 8;
-                if &block[n_off..n_off + name.len()] == name {
-                    return InsertResult::Exists;
-                }
+            // `check_dir_entry` has already bounded the name inside the
+            // record, so the slice cannot run past the block.
+            if cur_inode != 0 && cur.name == name {
+                return InsertResult::Exists;
             }
 
             // Compute slack: how many bytes can this record give up?
             // - Zombie (inode == 0): the whole rec_len is reclaimable.
-            // - Live: rec_len - rec_len_for(name_len) is the tail slack.
+            // - Live: rec_len - rec_len_for(name_len) is the tail slack,
+            //   which validation guarantees is non-negative.
             let minimal = if cur_inode == 0 {
                 0
             } else {
@@ -166,22 +172,17 @@ pub mod splice {
     /// the preceding entry's rec_len so iteration skips the now-empty
     /// slot. Mirrors Linux `fs/ext2/dir.c::ext2_delete_entry`.
     pub fn delete_entry(block: &mut [u8], target_off: usize) -> Result<(), ()> {
-        let blocksize = block.len();
-        if target_off + 8 > blocksize {
-            return Err(());
-        }
-        let target_rec_len = u16::from_le_bytes([block[target_off + 4], block[target_off + 5]]);
-        if target_rec_len < 8 {
-            return Err(());
-        }
+        // The target and every record before it must pass the same
+        // checks a reader applies; a corrupt `rec_len` on the way
+        // there is damage, not a stride to follow.
+        let target = super::check_dir_entry(block, target_off, u32::MAX).ok_or(())?;
+        let target_rec_len = target.rec_len;
         // Walk to find the preceding entry whose tail abuts `target_off`.
         let mut prev: Option<usize> = None;
         let mut off = 0usize;
         while off < target_off {
-            let rl = u16::from_le_bytes([block[off + 4], block[off + 5]]) as usize;
-            if rl < 8 {
-                return Err(());
-            }
+            let entry = super::check_dir_entry(block, off, u32::MAX).ok_or(())?;
+            let rl = entry.rec_len as usize;
             if off + rl == target_off {
                 prev = Some(off);
                 break;
@@ -195,7 +196,7 @@ pub mod splice {
             Some(p) => {
                 // Coalesce by extending the previous entry's rec_len.
                 let prev_rec = u16::from_le_bytes([block[p + 4], block[p + 5]]);
-                let merged = prev_rec + target_rec_len;
+                let merged = prev_rec.checked_add(target_rec_len).ok_or(())?;
                 block[p + 4..p + 6].copy_from_slice(&merged.to_le_bytes());
                 // Zero the deleted record's inode/name area for hygiene.
                 for b in &mut block[target_off..target_off + 8] {
@@ -238,57 +239,62 @@ pub mod splice {
         block[off + 9] = b'.';
     }
 
-    /// Returns true iff the directory body contains only "." and ".." —
-    /// the precondition for rmdir. Mirrors
-    /// `fs/ext2/dir.c::ext2_empty_dir`.
-    pub fn is_dir_empty(buf: &[u8]) -> bool {
+    /// `Ok(true)` iff the directory body contains only "." and ".." —
+    /// the precondition for rmdir. Mirrors Linux
+    /// `fs/ext4/namei.c::ext4_empty_dir`, which walks validated
+    /// entries: a record that fails `check_dir_entry` (a trailing
+    /// header at the exact end of the region, a `rec_len` overrunning
+    /// the block, a live entry with no name or an inode past
+    /// `inodes_count`) is `Err(())` — damage the caller reports as
+    /// corruption — never "empty" and never an out-of-bounds read of
+    /// the name bytes.
+    pub fn is_dir_empty(buf: &[u8], inodes_count: u32) -> Result<bool, ()> {
         let mut off = 0usize;
-        while off + 8 <= buf.len() {
-            let inode = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-            let rec_len = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
-            let name_len = buf[off + 6];
-            if rec_len < 8 {
-                return false;
+        while off < buf.len() {
+            let entry = super::check_dir_entry(buf, off, inodes_count).ok_or(())?;
+            if entry.inode != 0 && entry.name != b"." && entry.name != b".." {
+                return Ok(false);
             }
-            if inode != 0 && name_len > 0 {
-                if buf[off + 8] != b'.' {
-                    return false;
-                }
-                if name_len > 2 {
-                    return false;
-                }
-                if name_len == 2 && buf[off + 9] != b'.' {
-                    return false;
-                }
-                // name_len == 1 => ".", name_len == 2 => "..". Both allowed.
-            }
-            off += rec_len as usize;
+            off += entry.rec_len as usize;
         }
-        true
+        Ok(true)
     }
 }
 
-/// Parse the directory entry starting at `buf[off..]`. Returns
-/// `None` if `off` falls outside the buffer or the record extends
-/// past the end of the buffer.
-pub fn parse_entry(buf: &[u8], off: usize) -> Option<DirEntry<'_>> {
-    if off + 8 > buf.len() {
+/// Validate and decode the directory entry at `buf[off..]`, the way
+/// Linux `fs/ext4/dir.c::__ext4_check_dir_entry` does before any
+/// reader trusts a record:
+///
+/// - the 8-byte header lies inside `buf`;
+/// - `rec_len` is at least `EXT4_DIR_REC_LEN(1)` (12), a multiple of
+///   4, at least the minimal record for `name_len`, and the whole
+///   record lies inside `buf`;
+/// - a live entry (`inode != 0`) has a non-empty name and an inode
+///   number no greater than `inodes_count` (`s_inodes_count`).
+///
+/// `None` is a bad entry: the caller stops or reports corruption; it
+/// never advances by an unchecked `rec_len` into the middle of a
+/// record. Deleted slots (`inode == 0`) and the metadata_csum
+/// checksum tail (inode 0, `rec_len` 12, `name_len` 0, type `0xde`)
+/// pass, as they do in Linux. The `file_type` byte is deliberately
+/// not validated — Linux does not validate it on read either.
+pub fn check_dir_entry(buf: &[u8], off: usize, inodes_count: u32) -> Option<DirEntry<'_>> {
+    let rest = buf.get(off..)?;
+    if rest.len() < 8 {
         return None;
     }
-    let inode = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-    let rec_len = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
-    let name_len = buf[off + 6];
-    let file_type = buf[off + 7];
+    let inode = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+    let rec_len = u16::from_le_bytes([rest[4], rest[5]]);
+    let name_len = rest[6];
+    let file_type = rest[7];
 
-    if rec_len < 8 {
+    if rec_len < rec_len_for(1) || rec_len % 4 != 0 || rec_len < rec_len_for(name_len) {
         return None;
     }
-    let name_end = off + 8 + name_len as usize;
-    let rec_end = off + rec_len as usize;
-    if name_end > buf.len() || rec_end > buf.len() {
+    if rec_len as usize > rest.len() {
         return None;
     }
-    if name_end > rec_end {
+    if inode != 0 && (name_len == 0 || inode > inodes_count) {
         return None;
     }
     Some(DirEntry {
@@ -296,27 +302,42 @@ pub fn parse_entry(buf: &[u8], off: usize) -> Option<DirEntry<'_>> {
         rec_len,
         name_len,
         file_type,
-        name: &buf[off + 8..name_end],
+        name: &rest[8..8 + name_len as usize],
     })
 }
 
-/// Walk every entry in a directory's data buffer, calling `f` for
-/// each. Stops when `f` returns `false` or the buffer is exhausted.
-/// Skips entries whose `inode` field is 0 (a "deleted" slot).
-pub fn for_each_entry<F: FnMut(&DirEntry<'_>) -> bool>(buf: &[u8], mut f: F) {
+/// Parse the directory entry starting at `buf[off..]` with the
+/// structural half of [`check_dir_entry`] (everything but the
+/// `s_inodes_count` bound, which needs the superblock). Readers that
+/// have the volume must use `check_dir_entry` with the real count.
+pub fn parse_entry(buf: &[u8], off: usize) -> Option<DirEntry<'_>> {
+    check_dir_entry(buf, off, u32::MAX)
+}
+
+/// Walk every entry in a directory block, calling `f` for each live
+/// entry. Stops early when `f` returns `false`. A record that fails
+/// [`check_dir_entry`] — including a trailing partial header where
+/// the records do not tile the block — is `Err(())`, so a corrupt
+/// block is reported rather than silently truncated or mis-walked.
+pub fn for_each_entry_checked<F: FnMut(&DirEntry<'_>) -> bool>(
+    buf: &[u8],
+    inodes_count: u32,
+    mut f: F,
+) -> Result<(), ()> {
     let mut off = 0usize;
-    while off + 8 <= buf.len() {
-        let entry = match parse_entry(buf, off) {
-            Some(e) => e,
-            None => return,
-        };
-        if entry.rec_len < 8 {
-            return;
-        }
+    while off < buf.len() {
+        let entry = check_dir_entry(buf, off, inodes_count).ok_or(())?;
         let advance = entry.rec_len as usize;
-        if entry.inode != 0 && entry.name_len > 0 && !f(&entry) {
-            return;
+        if entry.inode != 0 && !f(&entry) {
+            return Ok(());
         }
         off += advance;
     }
+    Ok(())
+}
+
+/// [`for_each_entry_checked`] without the inode bound, for callers
+/// with no superblock; a bad entry simply ends the walk.
+pub fn for_each_entry<F: FnMut(&DirEntry<'_>) -> bool>(buf: &[u8], mut f: F) {
+    let _ = for_each_entry_checked(buf, u32::MAX, &mut f);
 }
