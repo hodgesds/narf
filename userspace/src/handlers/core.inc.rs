@@ -8653,7 +8653,7 @@ fn xattr_errno(error: narf_filesystem::FsError) -> Option<i64> {
         FsError::Unsupported => return None,
         // `simple_xattr_set`: XATTR_CREATE on an existing attribute.
         FsError::Busy => XE_EXIST,
-        FsError::NotFound => XE_NODATA,
+        FsError::NotFound | FsError::NoData => XE_NODATA,
         // `xattr_permission`: `user.*` on an inode that is neither a
         // regular file nor a directory.
         FsError::OperationNotPermitted => XE_PERM,
@@ -8666,6 +8666,13 @@ fn xattr_errno(error: narf_filesystem::FsError) -> Option<i64> {
         FsError::ArgumentListTooLong => XE_2BIG,
         FsError::Corrupted => -EUCLEAN,
         FsError::BadChecksum => -EBADMSG,
+        // A FUSE server's own: a buffer that is too small, and the like.
+        FsError::OutOfRange
+        | FsError::NameTooLong
+        | FsError::OperationNotSupported
+        | FsError::NotConnected
+        | FsError::Interrupted
+        | FsError::OutOfMemory => -copy_fs_errno(error),
         _ => XE_IO,
     })
 }

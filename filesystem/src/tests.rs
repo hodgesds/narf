@@ -4039,7 +4039,7 @@ fn smoke_fs_fuse_reply_errno_e2big_round_trips() -> TestResult {
         };
         if conn
             .complete_reply(&fuse_reply(header.unique, errno, &[]))
-            .is_none()
+            .is_err()
         {
             return TestResult::Fail("FUSE error reply was not accepted");
         }
@@ -4097,7 +4097,7 @@ fn smoke_fs_fuse_reply_wakes_exact_waiter() -> TestResult {
         Some(reply) => reply,
         None => return TestResult::Fail("test daemon did not answer FUSE_INIT"),
     };
-    if conn.complete_reply(&reply) != Some(reply.len()) {
+    if conn.complete_reply(&reply) != Ok(reply.len()) {
         return TestResult::Fail("FUSE_INIT reply was not accepted");
     }
     if WAKES.load(Ordering::Relaxed) != 1 {
@@ -4174,7 +4174,7 @@ fn smoke_fs_fuse_background_delivery_is_bounded() -> TestResult {
             return TestResult::Fail("FUSE background request header malformed");
         };
         let reply = fuse_reply(header.unique, 0, &[]);
-        if conn.complete_reply(&reply).is_none() || conn.background_requests() != remaining {
+        if conn.complete_reply(&reply).is_err() || conn.background_requests() != remaining {
             return TestResult::Fail("FUSE background completion accounting was wrong");
         }
     }
@@ -4186,6 +4186,112 @@ fn smoke_fs_fuse_background_delivery_is_bounded() -> TestResult {
     }
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_background_delivery_is_bounded);
+
+/// `fuse_dev_do_write`: what the daemon gets for an answer that fits no request,
+/// and for a malformed one.
+fn smoke_fs_fuse_rejects_stray_answers() -> TestResult {
+    use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
+    use crate::fuse_conn::FuseConnection;
+    use crate::FsError;
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    const EIO: i32 = 5;
+    const INTERRUPT: u64 = 1;
+
+    let conn = alloc::sync::Arc::new(FuseConnection::new());
+    let mut cx = Context::from_waker(Waker::noop());
+    // A request that the daemon has, and its id.
+    let read = |conn: &FuseConnection| {
+        let request = conn.dequeue_request()?;
+        pod_from_bytes::<FuseInHeader>(&request).map(|header| header.unique)
+    };
+    let answer = |unique: u64, error: i32, body: &[u8]| {
+        conn.complete_reply(&fuse_reply(unique, error, body))
+            .map(|_| ())
+    };
+    let unknown = Err(FsError::NotFound);
+    let malformed = Err(FsError::InvalidData);
+
+    let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
+    if wait.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("a request was done before its answer");
+    }
+    if answer(0x1000, 0, &[]) != unknown || answer(0x1000 | INTERRUPT, 0, &[]) != unknown {
+        return TestResult::Fail("an answer to no request must be ENOENT");
+    }
+    let Some(unique) = read(&conn) else {
+        return TestResult::Fail("no request");
+    };
+    let mut long = fuse_reply(unique, 0, &[]);
+    long.push(0);
+    if answer(unique, 1, &[]) != malformed
+        || answer(unique, -512, &[]) != malformed
+        || conn.complete_reply(&long) != Err(FsError::InvalidData)
+        || conn.complete_reply(&long[..8]) != Err(FsError::InvalidData)
+        || wait.as_mut().poll(&mut cx).is_ready()
+    {
+        return TestResult::Fail("a malformed header must be EINVAL and answer nothing");
+    }
+    if answer(unique, 0, &[]) != Ok(())
+        || wait.as_mut().poll(&mut cx) != Poll::Ready(Ok(()))
+        || answer(unique, 0, &[]) != unknown
+    {
+        return TestResult::Fail("a second answer must be ENOENT");
+    }
+
+    // An error with something after it.
+    let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
+    let _ = wait.as_mut().poll(&mut cx);
+    let Some(unique) = read(&conn) else {
+        return TestResult::Fail("no second request");
+    };
+    if answer(unique, -1, b"more") != malformed
+        || wait.as_mut().poll(&mut cx)
+            != Poll::Ready(Err(FsError::Io(narf_block::BlockError::IOError)))
+    {
+        return TestResult::Fail("an error with a body must be EINVAL, and EIO to the caller");
+    }
+
+    // The server's own errors reach the caller as they are.
+    for (errno, expected) in [
+        (34, FsError::OutOfRange),
+        (36, FsError::NameTooLong),
+        (61, FsError::NoData),
+    ] {
+        let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
+        let _ = wait.as_mut().poll(&mut cx);
+        let Some(unique) = read(&conn) else {
+            return TestResult::Fail("no request to fail");
+        };
+        if answer(unique, -errno, &[]) != Ok(())
+            || wait.as_mut().poll(&mut cx) != Poll::Ready(Err(expected))
+        {
+            return TestResult::Fail("a server's error became another");
+        }
+    }
+
+    // One that nobody waits for is known all the same, once.
+    conn.submit_noreply(FuseOpcode::Destroy, 0, &[]);
+    let Some(unique) = read(&conn) else {
+        return TestResult::Fail("no third request");
+    };
+    if answer(unique, -EIO, &[]) != Ok(()) || answer(unique, 0, &[]) != unknown {
+        return TestResult::Fail("the answer to a FUSE_DESTROY was refused");
+    }
+
+    // After the connection is gone there are no requests.
+    let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
+    let _ = wait.as_mut().poll(&mut cx);
+    let Some(unique) = read(&conn) else {
+        return TestResult::Fail("no fourth request");
+    };
+    conn.disconnect();
+    if answer(unique, 0, &[]) != unknown {
+        return TestResult::Fail("an answer to an aborted connection must be ENOENT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_rejects_stray_answers);
 
 fn smoke_fs_fuse_request_context() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
@@ -4268,11 +4374,11 @@ fn smoke_fs_fuse_cache_notifications() -> TestResult {
         }),
     );
 
-    if conn.complete_reply(&inode) != Some(inode.len())
-        || conn.complete_reply(&entry) != Some(entry.len())
-        || conn.complete_reply(&delete) != Some(delete.len())
-        || conn.complete_reply(&store) != Some(store.len())
-        || conn.complete_reply(&retrieve) != Some(retrieve.len())
+    if conn.complete_reply(&inode) != Ok(inode.len())
+        || conn.complete_reply(&entry) != Ok(entry.len())
+        || conn.complete_reply(&delete) != Ok(delete.len())
+        || conn.complete_reply(&store) != Ok(store.len())
+        || conn.complete_reply(&retrieve) != Ok(retrieve.len())
     {
         return TestResult::Fail("valid FUSE cache notification rejected");
     }
@@ -4298,7 +4404,7 @@ fn smoke_fs_fuse_cache_notifications() -> TestResult {
     }
     entry_body.pop();
     let malformed = fuse_reply(0, FUSE_NOTIFY_INVAL_ENTRY, &entry_body);
-    if conn.complete_reply(&malformed).is_some() {
+    if conn.complete_reply(&malformed) != Err(crate::FsError::InvalidData) {
         TestResult::Fail("short FUSE cache notification accepted")
     } else {
         TestResult::Pass
@@ -5771,7 +5877,7 @@ fn smoke_fs_fuse_signals_interrupt_requests() -> TestResult {
             error: -error,
             unique,
         };
-        conn.complete_reply(&pod_as_bytes(&header)) == Some(len)
+        conn.complete_reply(&pod_as_bytes(&header)) == Ok(len)
     }
 
     let interrupt = FuseOpcode::Interrupt as u32;
