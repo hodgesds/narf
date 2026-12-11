@@ -136,6 +136,13 @@ const TX_SLOT_LEN: usize = 2048;
 /// RX poll interval when no completions are pending.
 #[cfg(feature = "builtin")]
 const RX_POLL_INTERVAL_NS: u64 = 1_000_000;
+/// Completion poll interval while TX WQEs are still outstanding: short, so
+/// the SQ recycles and BQL-stopped senders wake promptly instead of
+/// waiting a full idle tick (the measured upload cap was this reap
+/// latency, with CPU otherwise idle). Idle TX backs off to
+/// `RX_POLL_INTERVAL_NS`.
+#[cfg(feature = "builtin")]
+const TX_COMPLETION_POLL_NS: u64 = 20_000;
 /// CQEs drained per RX pump pass.
 #[cfg(feature = "builtin")]
 const RX_DRAIN_BUDGET: usize = 64;
@@ -1631,6 +1638,13 @@ impl Mlx4Eth {
         dp.as_ref().map_or(0, |dp| dp.tx_slots.free() as u32)
     }
 
+    /// WQEs posted to the SQ but not yet completed. Non-zero means a TX
+    /// completion is imminent, so the pump polls tightly instead of idling.
+    fn tx_outstanding(&self) -> usize {
+        let dp = self.datapath.lock();
+        dp.as_ref().map_or(0, |dp| dp.tx_slots.outstanding)
+    }
+
     /// Zero-copy post: point the WQE's data segment at the frame's own DMA
     /// pages (the physical MR covers all memory) instead of copying into a
     /// staging slot, and hold the frame by WQE index until its completion.
@@ -1949,8 +1963,23 @@ fn spawn_pumps(device: Arc<Mlx4Eth>, tx_cons: Consumer<Frame, TX_RING_N>) {
 
 #[cfg(feature = "builtin")]
 async fn mlx4_rx_pump(device: Arc<Mlx4Eth>) {
-    let poll_cycles = narf_time::ns_to_cycles(RX_POLL_INTERVAL_NS);
+    let idle_cycles = narf_time::ns_to_cycles(RX_POLL_INTERVAL_NS);
+    let busy_cycles = narf_time::ns_to_cycles(TX_COMPLETION_POLL_NS);
     loop {
+        if device.drain_datapath(RX_DRAIN_BUDGET) != 0 {
+            // More completions (RX or TX) were ready; reap again at once.
+            continue;
+        }
+        if device.tx_outstanding() != 0 {
+            // TX WQEs are still in flight; their completions are imminent.
+            // Poll at a short interval so the SQ recycles and BQL-stopped
+            // senders wake promptly, instead of idling a full tick. Link
+            // housekeeping waits for a quiet moment.
+            narf_time::sleep_cycles(busy_cycles).await;
+            continue;
+        }
+        // Fully idle: refresh link state (poll_link is rate-limited to 1 s
+        // internally) and back off to the idle tick.
         device.poll_link();
         let st = device.nic_state();
         let _ = narf_net::iface::set_link_metadata(
@@ -1959,10 +1988,7 @@ async fn mlx4_rx_pump(device: Arc<Mlx4Eth>) {
             st.speed_mbps,
             st.speed_mbps.map(|_| narf_net::iface::LinkDuplex::Full),
         );
-        if device.drain_datapath(RX_DRAIN_BUDGET) != 0 {
-            continue;
-        }
-        narf_time::sleep_cycles(poll_cycles).await;
+        narf_time::sleep_cycles(idle_cycles).await;
     }
 }
 
