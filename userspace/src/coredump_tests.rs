@@ -90,7 +90,16 @@ fn smoke_coredump_interrupted_metadata_preserves_notes() -> TestResult {
     // any registers or identity were saved. Simulate an even earlier stop.
     let (ehdr, phdrs, notes) = fixture(853);
     let file = Arc::new(Capture::new(4096, usize::MAX));
-    if write_metadata(0, file.clone(), u64::MAX, &ehdr, &phdrs, &notes).is_ok() {
+    if write_metadata(
+        0,
+        &DumpSink::File(file.clone()),
+        u64::MAX,
+        &ehdr,
+        &phdrs,
+        &notes,
+    )
+    .is_ok()
+    {
         return TestResult::Fail("injected metadata write interruption was hidden");
     }
     let bytes = file.bytes.lock();
@@ -108,13 +117,29 @@ kernel_test_in!(
 fn smoke_coredump_metadata_batches_writes_and_retries_short_writes() -> TestResult {
     let (ehdr, phdrs, notes) = fixture(853);
     let full = Arc::new(Capture::new(usize::MAX, usize::MAX));
-    if write_metadata(0, full.clone(), u64::MAX, &ehdr, &phdrs, &notes).is_err()
+    if write_metadata(
+        0,
+        &DumpSink::File(full.clone()),
+        u64::MAX,
+        &ehdr,
+        &phdrs,
+        &notes,
+    )
+    .is_err()
         || full.calls.load(Ordering::Relaxed) != 1
     {
         return TestResult::Fail("core metadata still needs a write per mapping");
     }
     let short = Arc::new(Capture::new(usize::MAX, 317));
-    if write_metadata(0, short.clone(), u64::MAX, &ehdr, &phdrs, &notes).is_err()
+    if write_metadata(
+        0,
+        &DumpSink::File(short.clone()),
+        u64::MAX,
+        &ehdr,
+        &phdrs,
+        &notes,
+    )
+    .is_err()
         || *full.bytes.lock() != *short.bytes.lock()
     {
         return TestResult::Fail("short metadata writes did not preserve every byte");
@@ -128,7 +153,7 @@ kernel_test_in!(
 
 fn smoke_coredump_zero_write_is_an_error() -> TestResult {
     let file = Arc::new(Capture::new(4096, 0));
-    if write_at(0, file.clone(), u64::MAX, 0, b"core").is_ok() {
+    if write_at(0, &DumpSink::File(file.clone()), u64::MAX, 0, b"core").is_ok() {
         return TestResult::Fail("a zero-length write reported a completed core");
     }
     TestResult::Pass
@@ -365,7 +390,15 @@ kernel_test_in!(
 fn smoke_coredump_large_metadata_uses_bounded_writes() -> TestResult {
     let (ehdr, phdrs, notes) = fixture(3000);
     let file = Arc::new(Capture::new(usize::MAX, usize::MAX));
-    if write_metadata(0, file.clone(), u64::MAX, &ehdr, &phdrs, &notes).is_err()
+    if write_metadata(
+        0,
+        &DumpSink::File(file.clone()),
+        u64::MAX,
+        &ehdr,
+        &phdrs,
+        &notes,
+    )
+    .is_err()
         || file.calls.load(Ordering::Relaxed) != 3
     {
         return TestResult::Fail("large core metadata was not split into bounded writes");
@@ -400,10 +433,30 @@ fn name_args<'a>(comm: &'a str, exe: Option<&'a str>) -> CoreNameArgs<'a> {
 fn smoke_coredump_pipe_and_socket_patterns_name_no_file() -> TestResult {
     let args = name_args("systemd-localed", Some("/usr/lib/systemd/systemd-localed"));
     let pipe = "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t %c %h %d %F";
-    if core_target(pipe, false, &args) != CoreTarget::Pipe
-        || core_target(pipe, true, &args) != CoreTarget::Pipe
-    {
-        return TestResult::Fail("a pipe core_pattern was treated as a file name");
+    let expected: [&str; 10] = [
+        "/usr/lib/systemd/systemd-coredump",
+        "454",
+        "1000",
+        "100",
+        "6",
+        "1700000000",
+        "18446744073709551615",
+        "host!name",
+        "1",
+        "3",
+    ];
+    for uses_pid in [false, true] {
+        match core_target(pipe, uses_pid, &args) {
+            CoreTarget::Pipe {
+                argv,
+                needs_pidfd: true,
+            } if argv_matches(&argv, &expected) => {}
+            _ => {
+                return TestResult::Fail(
+                    "a pipe core_pattern was not split and expanded as Linux splits it",
+                );
+            }
+        }
     }
     if core_target("@/run/coredump.sock", false, &args) != CoreTarget::Socket {
         return TestResult::Fail("a socket core_pattern was treated as a file name");
@@ -413,6 +466,216 @@ fn smoke_coredump_pipe_and_socket_patterns_name_no_file() -> TestResult {
 kernel_test_in!(
     "userspace/coredump",
     smoke_coredump_pipe_and_socket_patterns_name_no_file
+);
+
+fn argv_matches(argv: &[String], expected: &[&str]) -> bool {
+    argv.len() == expected.len() && argv.iter().zip(expected.iter()).all(|(a, b)| a == b)
+}
+
+/// `coredump_parse` for a pipe pattern: split on spaces *before* `%`
+/// expansion, so a specifier expanding to a space does not split an
+/// argument, and `%F` asks for the crashing tgid's pidfd at fd 3.
+fn smoke_coredump_pipe_argv_expands_like_linux() -> TestResult {
+    let args = name_args("my comm", Some("/usr/bin/tool"));
+    // A comm with a space stays one argument.
+    match core_target("|/bin/echo %e", false, &args) {
+        CoreTarget::Pipe {
+            argv,
+            needs_pidfd: false,
+        } if argv_matches(&argv, &["/bin/echo", "my comm"]) => {}
+        _ => return TestResult::Fail("a pipe argument with a space was split"),
+    }
+    match core_target("|helper %F", false, &args) {
+        CoreTarget::Pipe {
+            argv,
+            needs_pidfd: true,
+        } if argv_matches(&argv, &["helper", "3"]) => {}
+        _ => return TestResult::Fail("%F did not ask for a pidfd at fd 3"),
+    }
+    // A bare `|` names no program.
+    match core_target("|", false, &args) {
+        CoreTarget::Pipe {
+            argv,
+            needs_pidfd: false,
+        } if argv.is_empty() => {}
+        _ => return TestResult::Fail("a bare pipe pattern was not an empty argv"),
+    }
+    // Runs of spaces are one separator, as in `argv_split`.
+    match core_target("|/bin/true  %p", false, &args) {
+        CoreTarget::Pipe {
+            argv,
+            needs_pidfd: false,
+        } if argv_matches(&argv, &["/bin/true", "454"]) => {}
+        _ => return TestResult::Fail("a pipe pattern with doubled spaces mis-split"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/coredump",
+    smoke_coredump_pipe_argv_expands_like_linux
+);
+
+/// A small pipe dump roundtrips byte-for-byte through a real `pipe_pair`.
+fn smoke_pipe_dump_write_small_payload_roundtrips() -> TestResult {
+    let (rd, wr) = crate::pipe::pipe_pair();
+    let payload = b"ELF core bytes";
+    if write_pipe(0, &wr, payload).is_err() {
+        return TestResult::Fail("a small pipe dump write failed with a live reader");
+    }
+    let waker = fixture_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut buf = [0u8; 64];
+    let mut read = rd.read(0, &mut buf);
+    match read.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(n)) if &buf[..n] == payload => TestResult::Pass,
+        _ => TestResult::Fail("pipe dump bytes did not roundtrip"),
+    }
+}
+kernel_test_in!(
+    "userspace/coredump",
+    smoke_pipe_dump_write_small_payload_roundtrips
+);
+
+/// A dump larger than the 64 KiB ring streams through it: the writer parks
+/// on full and resumes as the reader drains, with every byte intact.
+fn smoke_pipe_dump_write_parks_on_full_pipe_and_streams() -> TestResult {
+    let (rd, wr) = crate::pipe::pipe_pair();
+    let payload: Vec<u8> = (0..200 * 1024).map(|i| (i % 251) as u8).collect();
+    let mut received: Vec<u8> = Vec::new();
+    let waker = fixture_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut written = 0usize;
+    while written < payload.len() {
+        let mut write = PipeDumpWrite::new(0, &wr, &payload[written..]);
+        match Pin::new(&mut write).poll(&mut cx) {
+            Poll::Ready(Ok(n)) => {
+                if n == 0 || n > payload.len() - written {
+                    return TestResult::Fail("pipe dump write reported an impossible count");
+                }
+                written += n;
+            }
+            Poll::Ready(Err(_)) => {
+                return TestResult::Fail("pipe dump write failed with a live reader");
+            }
+            Poll::Pending => {
+                // The ring is full: drop the parked write (it disarms) and
+                // drain, then drive the remainder.
+                drop(write);
+                if let Err(fail) = drain_pipe(&rd, &mut received, &mut cx) {
+                    return fail;
+                }
+            }
+        }
+    }
+    if let Err(fail) = drain_pipe(&rd, &mut received, &mut cx) {
+        return fail;
+    }
+    if received != payload {
+        return TestResult::Fail("a pipe dump larger than the ring lost or reordered bytes");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/coredump",
+    smoke_pipe_dump_write_parks_on_full_pipe_and_streams
+);
+
+/// Read everything currently in the pipe into `received`, stopping when the
+/// ring is empty (`WouldBlock` with a live writer) — not at EOF.
+fn drain_pipe(
+    rd: &crate::pipe::PipeRead,
+    received: &mut Vec<u8>,
+    cx: &mut Context<'_>,
+) -> Result<(), TestResult> {
+    loop {
+        let mut buf = [0u8; 8192];
+        let mut read = rd.read(0, &mut buf);
+        match read.as_mut().poll(cx) {
+            Poll::Ready(Ok(0)) => {
+                return Err(TestResult::Fail(
+                    "pipe read returned EOF with a live writer",
+                ));
+            }
+            Poll::Ready(Ok(n)) => received.extend_from_slice(&buf[..n]),
+            Poll::Ready(Err(FsError::WouldBlock)) => return Ok(()),
+            Poll::Ready(Err(_)) => {
+                return Err(TestResult::Fail("pipe read failed while draining"));
+            }
+            Poll::Pending => {
+                return Err(TestResult::Fail("pipe read parked with data available"));
+            }
+        }
+    }
+}
+
+/// A helper that exits (or never starts reading) turns the dump into a
+/// truncated one: the writer gets `BrokenPipe`, not a spin or a hang.
+fn smoke_pipe_dump_write_broken_pipe() -> TestResult {
+    let (rd, wr) = crate::pipe::pipe_pair();
+    drop(rd);
+    match write_pipe(0, &wr, b"core") {
+        Err(DumpWriteError::Filesystem(FsError::BrokenPipe)) => TestResult::Pass,
+        _ => TestResult::Fail("writing a core to a closed helper was not BrokenPipe"),
+    }
+}
+kernel_test_in!("userspace/coredump", smoke_pipe_dump_write_broken_pipe);
+
+/// `shutdown_write` delivers EOF to the reader while the write end stays
+/// open for the `core_pipe_limit` wait, and the reader closing latches
+/// `POLL_ERR` for that wait to observe.
+fn smoke_pipe_shutdown_write_delivers_eof() -> TestResult {
+    let (rd, wr) = crate::pipe::pipe_pair();
+    wr.shutdown_write();
+    let waker = fixture_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut buf = [0u8; 16];
+    let mut read = rd.read(0, &mut buf);
+    match read.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(0)) => {}
+        _ => return TestResult::Fail("a shut-down write end did not deliver EOF"),
+    }
+    drop(rd);
+    if wr.poll_readiness() & narf_filesystem::POLL_ERR == 0 {
+        return TestResult::Fail("a reader close did not latch POLL_ERR on the write end");
+    }
+    let mut closed = PipeReaderClosed::new(0, &wr);
+    match Pin::new(&mut closed).poll(&mut cx) {
+        Poll::Ready(Ok(())) => TestResult::Pass,
+        _ => TestResult::Fail("the reader-close wait did not complete after the reader closed"),
+    }
+}
+kernel_test_in!("userspace/coredump", smoke_pipe_shutdown_write_delivers_eof);
+
+/// The `core_pipe_limit` sysctl is restored to 0 (unlimited) on every exit
+/// from the guard test, so no other test inherits a limit.
+struct RestorePipeLimit;
+impl Drop for RestorePipeLimit {
+    fn drop(&mut self) {
+        let _ = narf_filesystem::procfs::sys_kernel::set_core_pipe_limit(0);
+    }
+}
+
+fn smoke_pipe_limit_guard_caps_concurrent_dumps() -> TestResult {
+    let _restore = RestorePipeLimit;
+    if narf_filesystem::procfs::sys_kernel::set_core_pipe_limit(1).is_err() {
+        return TestResult::Fail("could not set core_pipe_limit");
+    }
+    let first = PipeLimitGuard::acquire();
+    if first.is_none() {
+        return TestResult::Fail("the first pipe dump was refused with room for one");
+    }
+    if PipeLimitGuard::acquire().is_some() {
+        return TestResult::Fail("a second pipe dump was admitted over core_pipe_limit");
+    }
+    drop(first);
+    if PipeLimitGuard::acquire().is_none() {
+        return TestResult::Fail("a pipe dump was refused after the first guard dropped");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/coredump",
+    smoke_pipe_limit_guard_caps_concurrent_dumps
 );
 
 /// `coredump_parse`'s template expansion, specifier by specifier.

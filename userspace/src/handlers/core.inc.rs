@@ -19452,6 +19452,23 @@ pub(crate) fn coredump_limit(task: u64) -> u64 {
     read_rlimit(task, RLIMIT_CORE).map_or(RLIM_INFINITY, |p| p.cur)
 }
 
+/// Linux `umh_coredump_setup`: a coredump helper runs with `RLIMIT_CORE`
+/// `{1, 1}`, so if the helper itself crashes its dump is skipped by the
+/// `cprm.limit == 1` recursion guard instead of spawning another helper.
+/// Returns whether the set took: false when the task's hard limit is
+/// already 0 (raising it needs `CAP_SYS_RESOURCE`), in which case the
+/// helper runs with whatever limit it has.
+pub(crate) fn set_core_limit_one(task: u64) -> bool {
+    update_rlimit_atomic(
+        task,
+        None,
+        RLIMIT_CORE,
+        Some(RLimitPair { cur: 1, max: 1 }),
+        false,
+    )
+    .is_ok()
+}
+
 /// What `fs/coredump.c` takes from the dying task's credentials and mm.
 pub(crate) struct CoredumpIdentity {
     /// `cred->uid` / `cred->gid`, the `%u` / `%g` of a core file name.

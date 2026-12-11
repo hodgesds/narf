@@ -29,6 +29,7 @@ use alloc::string::String;
 use crate::process::{load_user_process_from_path, resolve_exec_file};
 
 const ENOENT: i32 = 2;
+const EINVAL: i32 = 22;
 const EAGAIN: i32 = 11;
 const ENOEXEC: i32 = 8;
 
@@ -81,7 +82,60 @@ pub(crate) fn load_helper(
 /// `call_usermodehelper(argv[0], argv, envp, UMH_WAIT_EXEC)`: start the
 /// helper and return once it runs. The [`narf_power::orderly::UsermodeHelper`]
 /// installed into the power crate.
-pub fn call_usermodehelper_exec(argv: &[&str], envp: &[&str]) -> Result<(), i32> {
+/// A helper loaded and prepared but not yet spawned: the caller may still
+/// install file descriptors before `spawn` publishes the task. Dropping
+/// it without spawning releases the pid, as the old error paths did.
+pub(crate) struct PreparedHelper {
+    pending: Option<crate::user_task::PendingUserProcess>,
+    pid: Option<crate::ProcessId>,
+}
+
+impl PreparedHelper {
+    pub(crate) fn pid(&self) -> crate::ProcessId {
+        self.pid.expect("prepared helper")
+    }
+
+    pub(crate) fn task_id(&self) -> narf_scheduler::TaskId {
+        self.pending.as_ref().expect("prepared helper").task_id()
+    }
+
+    /// Publish the helper and start it running.
+    pub(crate) fn spawn(mut self) -> narf_scheduler::TaskId {
+        let pending = self.pending.take().expect("prepared helper");
+        let pid = self.pid.take().expect("prepared helper");
+        let tid = pending.task_id();
+        pending.spawn();
+        tid
+    }
+}
+
+impl Drop for PreparedHelper {
+    fn drop(&mut self) {
+        // Abandoned before spawn (a setup step failed): the pending task was
+        // never published, so release its pid. `spawn` takes both fields,
+        // so a spawned helper never runs this.
+        if let Some(pid) = self.pid.take() {
+            crate::release_pid(pid);
+        }
+    }
+}
+
+/// Load `argv[0]` and prepare it as a usermode helper without spawning it,
+/// so the caller can install file descriptors before the task runs.
+/// `stdin` becomes fd 0 and `pidfd` fd 3 (`COREDUMP_PIDFD_NUMBER`) when
+/// present; both are installed before the task is published, so the helper
+/// can never observe a half-built table. Fds 1/2 stay closed, as for the
+/// power-off helper today. When `limit_core` is set, the helper's
+/// `RLIMIT_CORE` is set to `{1, 1}` before spawn (Linux `umh_coredump_setup`):
+/// a helper that crashes while dumping is skipped by the `cprm.limit == 1`
+/// recursion guard instead of recursing.
+pub(crate) fn prepare_helper(
+    argv: &[&str],
+    envp: &[&str],
+    stdin: Option<Arc<dyn narf_filesystem::FileOps>>,
+    pidfd: Option<Arc<dyn narf_filesystem::FileOps>>,
+    limit_core: bool,
+) -> Result<PreparedHelper, i32> {
     use core::fmt::Write as _;
     let root = init_root();
     let process = match load_helper(argv, envp, root.as_deref()) {
@@ -114,7 +168,66 @@ pub fn call_usermodehelper_exec(argv: &[&str], envp: &[&str]) -> Result<(), i32>
     crate::handlers::set_proc_argv(tid.raw(), argv);
     let comm = argv[0].rsplit('/').next().unwrap_or(argv[0]);
     crate::handlers::set_proc_comm(tid.raw(), comm);
-    pending.spawn();
+    if let Some(stdin) = stdin {
+        let _ = crate::fd::with_table(tid.raw(), |t| {
+            t.set(
+                0,
+                crate::fd::FdEntry {
+                    ops: stdin,
+                    offset: 0,
+                    flags: 0,
+                    status_flags: crate::fd::O_RDONLY,
+                },
+            );
+        });
+    }
+    if let Some(pidfd) = pidfd {
+        let _ = crate::fd::with_table(tid.raw(), |t| {
+            t.set(
+                3,
+                crate::fd::FdEntry {
+                    ops: pidfd,
+                    offset: 0,
+                    flags: 0,
+                    status_flags: crate::fd::O_RDONLY,
+                },
+            );
+        });
+    }
+    if limit_core {
+        crate::handlers::set_core_limit_one(tid.raw());
+    }
+    Ok(PreparedHelper {
+        pending: Some(pending),
+        pid: Some(pid),
+    })
+}
+
+/// Spawn a usermode helper with a pipe read end as its stdin and, when
+/// present, a pidfd at fd 3 (Linux `coredump_pipe`): the caller is the core
+/// dumper, the helper is the `core_pattern` program, and the dump is its
+/// stdin. The helper runs with `RLIMIT_CORE` `{1, 1}` (the recursion
+/// guard). Returns `Ok(())` once the helper is spawned; the dump itself is
+/// the caller's job.
+pub(crate) fn spawn_helper_with_stdio(
+    argv: &[&str],
+    envp: &[&str],
+    stdin: Option<Arc<dyn narf_filesystem::FileOps>>,
+    pidfd: Option<Arc<dyn narf_filesystem::FileOps>>,
+) -> Result<(), i32> {
+    if argv.is_empty() {
+        return Err(EINVAL);
+    }
+    let helper = prepare_helper(argv, envp, stdin, pidfd, true)?;
+    helper.spawn();
+    Ok(())
+}
+
+pub fn call_usermodehelper_exec(argv: &[&str], envp: &[&str]) -> Result<(), i32> {
+    use core::fmt::Write as _;
+    let helper = prepare_helper(argv, envp, None, None, false)?;
+    let pid = helper.pid();
+    helper.spawn();
     let _ = writeln!(
         narf_console::Writer,
         "umh: started {} pid={}",
@@ -127,6 +240,7 @@ pub fn call_usermodehelper_exec(argv: &[&str], envp: &[&str]) -> Result<(), i32>
 #[cfg(feature = "kernel-test")]
 mod tests {
     use crate::abi_test_support::with_memfs;
+    use alloc::sync::Arc;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// A minimal static executable: `exit_group(0)`.
@@ -237,4 +351,56 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/umh", smoke_umh_installed_by_wait_init);
+
+    /// `prepare_helper` installs the pipe read end as fd 0 and the pidfd as
+    /// fd 3 before the task is published, leaves fds 1/2 closed, and sets
+    /// the helper's `RLIMIT_CORE` to {1, 1} (the recursion guard) — all
+    /// without spawning. Dropping it releases the pid.
+    fn smoke_prepare_helper_installs_stdio_pidfd_and_limit() -> TestResult {
+        let elf = exit_elf();
+        with_memfs(
+            "/umh-root",
+            "umh-root",
+            &[("coredump-helper", &elf)],
+            || {
+                let (rd, _wr) = crate::pipe::pipe_pair();
+                let pidfd = Arc::new(crate::pidfd::PidFdFile::new(crate::pidfd::mint_for(
+                    4242, 0, true,
+                )));
+                let rd_dyn: Arc<dyn narf_filesystem::FileOps> = rd.clone();
+                let pidfd_dyn: Arc<dyn narf_filesystem::FileOps> = pidfd.clone();
+                let helper = match super::prepare_helper(
+                    &["/umh-root/coredump-helper"],
+                    &[],
+                    Some(rd_dyn.clone()),
+                    Some(pidfd_dyn.clone()),
+                    true,
+                ) {
+                    Ok(h) => h,
+                    Err(_) => return Err("a helper under the init root did not prepare"),
+                };
+                let tid = helper.task_id().raw();
+                let fd0 = crate::fd::lookup(tid, 0).ok_or("fd 0 was not installed")?;
+                if !Arc::ptr_eq(&fd0.ops, &rd_dyn) {
+                    return Err("fd 0 is not the pipe read end");
+                }
+                let fd3 = crate::fd::lookup(tid, 3).ok_or("fd 3 was not installed")?;
+                if !Arc::ptr_eq(&fd3.ops, &pidfd_dyn) {
+                    return Err("fd 3 is not the pidfd");
+                }
+                if crate::fd::lookup(tid, 1).is_some() || crate::fd::lookup(tid, 2).is_some() {
+                    return Err("helper fds 1/2 must stay closed");
+                }
+                if crate::handlers::coredump_limit(tid) != 1 {
+                    return Err("helper RLIMIT_CORE was not set to 1");
+                }
+                drop(helper);
+                Ok(())
+            },
+        )
+    }
+    kernel_test_in!(
+        "userspace/umh",
+        smoke_prepare_helper_installs_stdio_pidfd_and_limit
+    );
 }
