@@ -2528,6 +2528,18 @@ pub mod locks {
         release_owner_of_kind(owner, LockKind::Posix)
     }
 
+    /// The POSIX record locks of `from` belong to `to` now. An exec keeps
+    /// the process's locks, also when it ends the thread they are kept under.
+    pub fn change_owner(from: u64, to: u64) {
+        if let Some(map) = TABLE.lock().as_mut() {
+            for lock in map.values_mut().flatten() {
+                if lock.kind == LockKind::Posix && lock.owner == from {
+                    lock.owner = to;
+                }
+            }
+        }
+    }
+
     /// Drop every OFD lock held by one open file description. Called from
     /// that description's `Drop`, which is precisely "the last descriptor
     /// referring to it was closed" — the release rule an OFD lock has

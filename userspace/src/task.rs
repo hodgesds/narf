@@ -185,6 +185,9 @@ pub struct Task {
     /// thread group is terminating. Consulted so a sibling that races
     /// the group exit reports the group's status.
     pub group_exiting: core::sync::atomic::AtomicBool,
+
+    /// An exec or exit of the whole group, shared by its threads.
+    pub(crate) group_exec: Arc<crate::group_exec::GroupExec>,
     /// Per-task user context: saved `UserState`, park/wait flags,
     /// futex/epoll generations. Owned HERE (not by the future) so its
     /// address is valid for as long as ANY `Arc<Task>` lives.
@@ -267,10 +270,16 @@ impl Task {
         // first image) starts a group.
         let cputime = narf_scheduler::user_task_cputime(narf_scheduler::TaskId(tid))
             .unwrap_or_else(|| Arc::new(narf_scheduler::TaskCputime::new()));
-        let (process_cputime, io_group) = crate::handlers::pid_to_task_raw(pid)
+        let (process_cputime, io_group, group_exec) = crate::handlers::pid_to_task_raw(pid)
             .filter(|&leader| leader != tid)
             .and_then(task_get)
-            .map(|leader| (leader.process_cputime.clone(), leader.io_group.clone()))
+            .map(|leader| {
+                (
+                    leader.process_cputime.clone(),
+                    leader.io_group.clone(),
+                    leader.group_exec.clone(),
+                )
+            })
             .unwrap_or_default();
         process_cputime.join(&cputime);
         #[cfg(feature = "native-ring")]
@@ -316,6 +325,7 @@ impl Task {
             rlimit_override: IrqSafeSpinLock::new(None),
             rlimits_rebound: AtomicBool::new(false),
             group_exiting: core::sync::atomic::AtomicBool::new(false),
+            group_exec,
             seccomp_work: AtomicU8::new(crate::seccomp::SECCOMP_WORK_UNKNOWN),
             spec_flags: AtomicU8::new(0),
             uctx: UserTaskCtx::new(),
@@ -1871,10 +1881,28 @@ pub(crate) fn current_next_fork_sequence(current_cpu: u32) -> Option<(u32, u64)>
 /// Flip a task to ZOMBIE at the top of its exit path. Idempotent;
 /// returns `false` if the task was unknown (kernel-test contexts).
 pub fn mark_zombie(tid: u64) -> bool {
+    mark_zombie_inner(tid, false)
+}
+
+/// [`mark_zombie`] for a thread-group leader whose group lives on. An exec by
+/// another thread may bring its task back (`crate::group_exec`), so its
+/// native authority is only invalidated, as by an exec, and not retired for
+/// good. The scheduler retires it when the task's slot goes.
+pub(crate) fn mark_leader_zombie(tid: u64) -> bool {
+    mark_zombie_inner(tid, true)
+}
+
+fn mark_zombie_inner(tid: u64, may_return: bool) -> bool {
     match task_get_local(tid) {
         Some(t) => {
             #[cfg(feature = "native-ring")]
-            t.authority_control.retire();
+            if may_return {
+                t.authority_control.replace_image();
+            } else {
+                t.authority_control.retire();
+            }
+            #[cfg(not(feature = "native-ring"))]
+            let _ = may_return;
             // A task that parked in the syscall it exits from (a killable
             // wait SIGKILL ended, a fault taken by `exit_group`'s robust-list
             // walk) never returns through the dispatcher that clears this. A

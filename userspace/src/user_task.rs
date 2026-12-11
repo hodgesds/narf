@@ -990,6 +990,90 @@ impl UserTaskCtx {
         ))
     }
 
+    /// Forget every wait the task was in. An exec by another thread runs its
+    /// image on the leader's task, which was killed in whatever call it was
+    /// in; a deadline or restart left over from that must not be taken up by
+    /// the new program's first call of the same kind.
+    ///
+    /// The timer slack is the calling thread's (`exec_adopt_thread`).
+    ///
+    /// # Safety
+    /// Only the task itself may call this, on its own stack, with no wait in
+    /// progress.
+    pub(crate) unsafe fn reset_waits_for_exec(&self) {
+        // Zeroed atomics first, in the order of the struct.
+        for field in [
+            &self.sleep_deadline_ns,
+            &self.select_slack_ns,
+            &self.select_slack_deadline_ns,
+            &self.sleep_realtime_ns,
+            &self.sleep_realtime_mono_ns,
+            &self.vfork_wait_child,
+            &self.sem_wait_ipc_ns,
+            &self.sem_wait_id,
+            &self.epoll_park_gen,
+            &self.signal_park_gen,
+            &self.epoll_wait_fd,
+            &self.futex_uaddr,
+            &self.futex_namespace,
+            &self.futex_park_gen,
+            &self.futex_pi_granted_uaddr,
+            &self.wait_child_want_pgid,
+            &self.wait_child_status_ptr,
+            &self.wait_child_rusage_ptr,
+            &self.sigwait_set,
+            &self.sigwait_reserve,
+            &self.blocking_deadline_ns,
+            &self.sock_timeo_deadline_ns,
+            &self.sock_timeo_key,
+            &self.sock_progress_done,
+            &self.sock_progress_key,
+            &self.fifo_open_pending_fd,
+            &self.futex_restart_uaddr,
+            &self.futex_restart_deadline_ns,
+            &self.nanosleep_restart_req,
+            &self.nanosleep_restart_deadline_ns,
+            &self.ppoll_timeout_ptr,
+        ] {
+            field.store(0, Ordering::Release);
+        }
+        for field in [
+            &self.net_io_wait,
+            &self.durable_io_wait,
+            &self.sem_wait_pending,
+            &self.sem_wait_record,
+            &self.msg_wait_pending,
+            &self.futex_park_pi,
+            &self.wait_child_pending,
+            &self.sigwait_interrupted,
+            &self.wait_child_is_waitid,
+            &self.console_read_pending,
+            &self.syscall_parked_restarting,
+            &self.futex_block_active,
+        ] {
+            field.store(false, Ordering::Release);
+        }
+        self.wait_child_want_pid.store(0, Ordering::Release);
+        self.wait_child_options.store(0, Ordering::Release);
+        self.console_read_tty.store(0, Ordering::Release);
+        self.flock_key.store(0, Ordering::Release);
+        self.syscall_restart_kind
+            .store(SYSCALL_RESTART_SYS, Ordering::Release);
+        self.pending_fs_base.store(u64::MAX, Ordering::Release);
+        self.poll_wait_nfds.store(0, Ordering::Release);
+        for fd in &self.poll_wait_fds {
+            fd.store(0, Ordering::Release);
+        }
+        crate::epoll::detach_task_wait_node(&self.epoll_wait_node);
+        // SAFETY: caller contract — only signal delivery and sigreturn of this
+        // same task touch the stack.
+        unsafe { (*self.sigreturn_stack.get()).clear() };
+        // The signals it adopted are looked at on the first return to user
+        // mode.
+        self.signal_delivery_notified.store(true, Ordering::Release);
+        self.sigpending.store(true, Ordering::Release);
+    }
+
     /// Record this task's kernel stack top the first time its future runs on
     /// it (the stack never moves for the task's lifetime). 0 = no own stack.
     fn record_kernel_stack_top(&self) {
@@ -2147,6 +2231,56 @@ pub(crate) fn own_stack_park_until(completed: impl Fn() -> bool) {
     }
 }
 
+/// Sleep on this task's own kernel stack until `done`. `arm` stores the waker
+/// where whoever makes `done` true will fire it; it runs before each check, so
+/// a wake between the check and the sleep is not lost. No signal ends the
+/// sleep by itself, and the freezer does not stop it. `in_syscall` says
+/// whether the task is to be seen as parked in its system call.
+///
+/// False if there is no stack to sleep on and `done` does not hold.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[track_caller]
+pub(crate) fn own_stack_wait(
+    in_syscall: bool,
+    done: impl Fn() -> bool,
+    arm: impl Fn(&core::task::Waker),
+) -> bool {
+    loop {
+        if done() {
+            return true;
+        }
+        let (Some(waker), Some(uctx)) = (
+            narf_scheduler::stackful::current_stackful_waker(),
+            current_user_task(),
+        ) else {
+            return false;
+        };
+        arm(&waker);
+        if done() {
+            return true;
+        }
+        // SAFETY: the in-flight task's poller-pinned context; atomics only.
+        let uc = unsafe { &*uctx };
+        if in_syscall {
+            crate::task::note_park(narf_scheduler::current_task_id().raw());
+            uc.park_site.store(
+                core::panic::Location::caller() as *const _ as usize,
+                Ordering::Relaxed,
+            );
+            uc.parked_in_syscall.store(true, Ordering::Release);
+        }
+        // SAFETY: in kernel mode on this task's own stack, as `current_stackful_waker`
+        // showed.
+        unsafe { narf_scheduler::stackful::yield_current_stackful() };
+        // A resume by kernel_switch does not publish the task's context.
+        install_current(uctx);
+        if in_syscall {
+            uc.parked_in_syscall.store(false, Ordering::Release);
+            uc.park_site.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 /// `__refrigerator`: park the current own-stack task in place while the
 /// freezer runs. Only [`narf_power::freezer::thaw_processes`] ends it; any
 /// other wake finds the task still frozen. A no-op outside a freeze or
@@ -2319,6 +2453,10 @@ pub fn notify_task_exited(pid: u64, tid: u64) {
         o(pid, tid);
     }
     let (group_dead, was_multithreaded) = crate::handlers::thread_group_live_dec_state(pid);
+    // Taken now: the parent may reap the process from `on_child_exit` on.
+    let group = was_multithreaded
+        .then(|| crate::group_exec::of(tid))
+        .flatten();
     if !group_dead {
         // Linux `exit_mm` for a thread whose group lives on: its user
         // reference goes in its own context, after the thread observers'
@@ -2349,6 +2487,9 @@ pub fn notify_task_exited(pid: u64, tid: u64) {
     // contain a non-leader task that needs this early release.
     if was_multithreaded {
         crate::handlers::release_exited_thread_task(pid, tid);
+    }
+    if let Some(group) = group {
+        group.thread_gone(group_dead);
     }
 }
 

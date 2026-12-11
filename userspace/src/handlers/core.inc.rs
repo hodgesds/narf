@@ -11913,6 +11913,12 @@ pub(crate) fn terminate_current_task(
     signum: u32,
     core_dumped: bool,
 ) {
+    // `do_group_exit`: the process does not exit if another thread's exec got
+    // here first. That only ends this thread.
+    if !crate::group_exec::begin_group_exit(task) {
+        exit_condemned_thread(ctx);
+        return;
+    }
     // A fatal signal is `do_group_exit(signum)` → `do_exit`: the tracer's
     // PTRACE_EVENT_EXIT stop comes first (skipped for SIGKILL, see
     // `ptrace_report_exit`).
@@ -11996,9 +12002,7 @@ pub(crate) fn terminate_current_task(
                 // wstatus and WAKES a wait4-parked parent. Without this the
                 // parent never wakes (the lost-wakeup idle-halt). Then mark
                 // complete + kernel_switch out.
-                crate::task::mark_zombie(task);
-                crate::user_task::notify_task_exited(pid, task);
-                narf_scheduler::stackful::exit_current_stackful();
+                crate::group_exec::finish_exit(ctx, pid, task);
             }
             hook(uctx);
         }
@@ -12040,21 +12044,42 @@ pub(crate) fn zap_thread_group(tid: u64, pid: u64) {
         t.group_exiting
             .store(true, core::sync::atomic::Ordering::Release);
     }
-    // Find live CLONE_THREAD siblings sharing this visible pid.
-    let siblings: alloc::vec::Vec<u64> = thread_group_members(pid)
-        .into_iter()
-        .filter(|&task| task != tid)
-        .filter(|&task| {
-            crate::task::task_get(task).is_some_and(|task| {
-                task.state.load(core::sync::atomic::Ordering::Acquire)
-                    == crate::task::TASK_RUNNING
-            })
-        })
-        .collect();
-    for s in siblings {
+    for s in live_siblings(tid, pid) {
         raise_signal_pending(s, 9); // SIGKILL
         signal_wake_up(s, true);
     }
+}
+
+/// The threads of process `pid` other than `tid` that have not exited.
+fn live_siblings(tid: u64, pid: u64) -> alloc::vec::Vec<u64> {
+    thread_group_members(pid)
+        .into_iter()
+        .filter(|&task| {
+            task != tid
+                && crate::task::with_task_ref(task, |t| {
+                    t.state.load(Ordering::Acquire) == crate::task::TASK_RUNNING
+                })
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Linux `zap_other_threads`, for an exec by `tid`: SIGKILL every other thread
+/// that has none pending yet. The group itself is not exiting.
+pub(crate) fn zap_other_threads(tid: u64, pid: u64) {
+    for s in live_siblings(tid, pid) {
+        if signal_pending_private(s) & sig_bit(9) == 0 {
+            raise_signal_pending(s, 9);
+            signal_wake_up(s, true);
+        }
+    }
+}
+
+/// Whether [`zap_other_threads`] has a thread left to kill.
+pub(crate) fn has_unzapped_thread(tid: u64, pid: u64) -> bool {
+    live_siblings(tid, pid)
+        .into_iter()
+        .any(|s| signal_pending_private(s) & sig_bit(9) == 0)
 }
 
 fn maybe_deliver_signal_before_yield(ctx: &mut dyn TrapContext, syscall_no: u32) -> bool {
@@ -14784,7 +14809,7 @@ pub(crate) fn group_stop_forget(task: u64) {
     group_stop_participate(task);
 }
 
-fn group_stop_cancel(task: u64) {
+pub(crate) fn group_stop_cancel(task: u64) {
     if !group_stops_active() {
         return;
     }
@@ -15027,6 +15052,7 @@ pub fn wait_init() {
     // orphaned. Gated on `group_dead` so a multi-threaded exit_group
     // reaps the pid exactly once (was per-thread → double `release_pid`,
     // the OCI teardown #UD).
+    crate::user_task::register_process_exit_observer(process_tables_exit_observer);
     crate::user_task::register_process_exit_observer(crate::perf_event::on_process_exit);
     crate::user_task::register_process_exit_observer(shm_process_exit);
     crate::user_task::register_process_exit_observer(shared_pending_process_exit);
@@ -16260,17 +16286,21 @@ fn release_task_tables(tid: u64) {
     if let Some(m) = CAP_TABLE.lock().as_mut() {
         m.remove(&tid);
     }
-    if let Some(m) = PGID_TABLE.lock().as_mut() {
-        m.remove(&tid);
-    }
-    if let Some(m) = SID_TABLE.lock().as_mut() {
-        m.remove(&tid);
-    }
-    if let Some(m) = CTTY_TABLE.lock().as_mut() {
-        m.remove(&tid);
-    }
-    if let Some(m) = PRCTL_TABLE.lock().as_mut() {
-        m.remove(&tid);
+    let living_group = leader_of_living_group(tid);
+    match &living_group {
+        Some(group) => {
+            if let Some(m) = PRCTL_TABLE.lock().as_mut() {
+                let subreaper = m.get(&tid).is_some_and(|s| s.child_subreaper);
+                if subreaper {
+                    let kept = PrctlState { child_subreaper: true, ..PrctlState::default() };
+                    m.insert(tid, kept);
+                } else {
+                    m.remove(&tid);
+                }
+            }
+            group.rows_kept.store(true, Ordering::Release);
+        }
+        None => release_process_tables(tid),
     }
     crate::seccomp::release_task(tid);
     if let Some(m) = NICE_TABLE.lock().as_mut() {
@@ -16278,7 +16308,7 @@ fn release_task_tables(tid: u64) {
             NICE_CUSTOM_ROWS.fetch_sub(1, Ordering::Release);
         }
     }
-    sched_state_release(tid);
+    sched_state_release(tid, living_group.is_some());
 
     // Filesystem view.
     fs_release(tid);
@@ -16311,9 +16341,6 @@ fn release_task_tables(tid: u64) {
 
     // Task-owned /proc snapshots; release shared bytes after the owner lock.
     crate::proc_identity::clear(tid);
-    if let Some(m) = TASK_START_NS.lock().as_mut() {
-        m.remove(&tid);
-    }
     ioprio_release(tid);
     // POSIX record locks: normally already drained (fd::detach runs
     // first in exit-observer order and wakes the waiters); this second
@@ -16327,12 +16354,6 @@ fn release_task_tables(tid: u64) {
             }
         }
         crate::fd::locks::drop_waiter_owner(tid);
-    }
-    if let Some(m) = PROC_OOM_ADJ.lock().as_mut() {
-        m.remove(&tid);
-    }
-    if let Some(m) = PROC_COREDUMP_FILTER.lock().as_mut() {
-        m.remove(&tid);
     }
 
     // Terminal + locks + misc.
@@ -16372,6 +16393,47 @@ fn release_task_tables(tid: u64) {
         core::sync::atomic::Ordering::AcqRel,
         core::sync::atomic::Ordering::Relaxed,
     );
+}
+
+/// The group of `tid`, if `tid` is a leader that exits while other threads of
+/// its process live on.
+fn leader_of_living_group(tid: u64) -> Option<Arc<crate::group_exec::GroupExec>> {
+    let pid = task_to_pid_raw(tid)?;
+    // Counted until its observers have run, `tid` included.
+    if thread_group_live_count(pid) < 2 || pid_to_task_raw(pid) != Some(tid) {
+        return None;
+    }
+    crate::group_exec::of(tid)
+}
+
+/// The part of [`release_task_tables`] that belongs to the process: rows that
+/// Linux keeps in `signal_struct` or the `mm`, or reads from the leader for as
+/// long as the process lives, zombie or not. They are keyed by the leader, so
+/// when it exits before its other threads they stay until the last of those is
+/// gone (`process_tables_exit_observer`). Other threads hold copies that go
+/// with them.
+fn release_process_tables(tid: u64) {
+    if let Some(m) = PGID_TABLE.lock().as_mut() {
+        m.remove(&tid);
+    }
+    if let Some(m) = SID_TABLE.lock().as_mut() {
+        m.remove(&tid);
+    }
+    if let Some(m) = CTTY_TABLE.lock().as_mut() {
+        m.remove(&tid);
+    }
+    if let Some(m) = PRCTL_TABLE.lock().as_mut() {
+        m.remove(&tid);
+    }
+    if let Some(m) = TASK_START_NS.lock().as_mut() {
+        m.remove(&tid);
+    }
+    if let Some(m) = PROC_OOM_ADJ.lock().as_mut() {
+        m.remove(&tid);
+    }
+    if let Some(m) = PROC_COREDUMP_FILTER.lock().as_mut() {
+        m.remove(&tid);
+    }
 }
 
 /// Orphan-handling half of exit: the dying task's children lose their
@@ -16446,13 +16508,32 @@ fn orphanize_children_of(parent_tid: u64) {
     }
     // Releases of auto-reaped zombies run after the lock is dropped: dropping
     // a Task can re-enter the exit observers, which take this lock.
-    let mut release_after: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let release_after;
     {
     let _tasklist = TASKLIST.lock();
     let thread_reaper = find_thread_group_reaper(parent_tid);
     let reaper = thread_reaper.or_else(|| find_child_subreaper(parent_tid));
-    let reset_exit_signal = thread_reaper.is_none();
+    release_after = move_children(parent_tid, reaper, thread_reaper.is_none(), true);
+    }
+    for child_pid in release_after {
+        release_reaped_task(child_pid);
+        crate::release_pid(crate::ProcessId(child_pid));
+    }
+}
 
+/// Make `reaper` the parent of every child of `parent_tid`, living or not yet
+/// reaped. The caller holds `TASKLIST`. `reset_exit_signal` says the reaper is
+/// another process. `dying` says `parent_tid` is exiting, so that its children
+/// get their PR_SET_PDEATHSIG; it is false for a thread whose exec goes on as
+/// the group leader's task. Returns the pids to release when there is no
+/// reaper.
+fn move_children(
+    parent_tid: u64,
+    reaper: Option<u64>,
+    reset_exit_signal: bool,
+    dying: bool,
+) -> alloc::vec::Vec<u64> {
+    let mut release_after: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     // Already-exited, never-reaped children move to the selected reaper. A
     // same-thread-group transfer preserves the clone exit signal; an external
     // reparent resets it to SIGCHLD, exactly like Linux reparent_leader.
@@ -16468,7 +16549,10 @@ fn orphanize_children_of(parent_tid: u64) {
                 if reset_exit_signal {
                     entry.exit_signal = SIGCHLD;
                 }
-                entry.ptraced = false;
+                // A dying tracer's tracees are detached; an exec keeps them.
+                if dying {
+                    entry.ptraced = false;
+                }
                 parent_of_set_with_signal(entry.child_pid, r, entry.exit_signal);
             }
             if let Some(m) = PENDING_EXITS[pending_exit_shard(r)].map.lock().as_mut() {
@@ -16530,7 +16614,7 @@ fn orphanize_children_of(parent_tid: u64) {
     for child_pid in &children {
         let child_tid = pid_to_task_raw(*child_pid).unwrap_or(*child_pid);
         let sig = read_prctl(child_tid).pdeathsig;
-        if sig != 0 {
+        if dying && sig != 0 {
             // `group_send_sig_info(t->pdeath_signal, SEND_SIG_NOINFO, t,
             // PIDTYPE_TGID)`.
             let _ = raise_group_signal(child_tid, sig, GroupSigInfo::None);
@@ -16558,11 +16642,90 @@ fn orphanize_children_of(parent_tid: u64) {
             }
         }
     }
+    release_after
+}
+
+/// `de_thread`: "we have changed execution domain", so the process tells its
+/// parent of its exit with SIGCHLD, whatever clone(2) asked for.
+pub(crate) fn exec_reset_exit_signal(pid: u64) {
+    if child_link_get(pid).is_none_or(|link| link.exit_signal == SIGCHLD) {
+        return;
     }
-    for child_pid in release_after {
-        release_reaped_task(child_pid);
-        crate::release_pid(crate::ProcessId(child_pid));
+    let _tasklist = TASKLIST.lock();
+    if let Some(link) = child_link_get(pid) {
+        parent_of_set_with_signal(pid, link.parent, SIGCHLD);
     }
+}
+
+/// `task`, which is not its group's leader, execs: everything that belongs to
+/// the thread passes to the leader's task, which goes on as this thread
+/// (`crate::group_exec`). The leader has exited, so it has no thread state of
+/// its own and starts like a new clone — but it is the same thread, so what
+/// `copy_process` resets for a child is kept: the parent-death signal, the
+/// policy under `reset_on_fork`, and pending signals. What belongs to the
+/// process has stayed with the leader.
+pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
+    let pid = task_to_pid_raw(task).unwrap_or(task);
+    let (Some(from), Some(to)) = (crate::task::task_get(task), crate::task::task_get(leader)) else {
+        return;
+    };
+    sched_exec_adopt(task, leader);
+    let ids = [task, leader].map(narf_scheduler::TaskId);
+    if ids.iter().any(|&id| narf_scheduler::inheritable_task_affinity(id).is_some()) {
+        if let Some(allowed) = narf_scheduler::task_affinity(ids[0]) {
+            let _ = narf_scheduler::set_task_affinity(ids[1], allowed);
+        }
+    }
+    narf_scheduler::set_task_mems_allowed(leader, narf_scheduler::task_mems_allowed(task));
+    for (from, to) in [
+        (&from.uctx.timer_slack_ns, &to.uctx.timer_slack_ns),
+        (&from.uctx.default_timer_slack_ns, &to.uctx.default_timer_slack_ns),
+    ] {
+        to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    crate::speculation::inherit(&to, from.spec_flags.load(Ordering::Acquire));
+    crate::network_daemon::inherit(task, leader);
+    // What the leader was doing when it was killed.
+    let polled = core::mem::take(&mut *to.poll_files.lock());
+    let selected = to.select_park.lock().take();
+    drop((polled, selected));
+    to.job_stop_signal.store(0, Ordering::Release);
+    cap_fork(task, leader);
+    uidgid_fork(task, leader);
+    ioprio_fork(task, leader, true);
+    crate::fd::share(task, leader);
+    crate::fd::locks::change_owner(task, leader);
+    fs_fork(task, leader, true);
+    personality_fork(task, leader);
+    let thread = read_prctl(task);
+    modify_prctl(leader, |s| {
+        *s = PrctlState { child_subreaper: s.child_subreaper, ..thread };
+    });
+    crate::seccomp::fork(task, leader);
+    numa_fork(task, leader);
+    mount_ns_inherit(task, leader);
+    #[cfg(feature = "container")]
+    crate::namespaces::inherit_into_child(task, leader);
+    proc_identity_fork(task, leader);
+    sigaction_share(task, leader);
+    signal_mask_fork(task, leader);
+    exec_move_private_pending(task, leader);
+    crate::ptrace::exec_transfer(task_to_linux_tid_raw(task).unwrap_or(task), pid);
+    TRACED_THREAD_EXIT.lock().remove(&leader);
+    // The leader's own exit(2) status is not the process's any more.
+    if let Some(m) = PENDING_TERMINATION.lock().as_mut() {
+        if m.get(&pid).is_some_and(|staged| !staged.group) {
+            m.remove(&pid);
+        }
+    }
+    // From here on the leader is a thread of the group again. Counted before
+    // this thread leaves it, or the group would be dead in between; running
+    // before the children arrive, or a child's exit would find no parent.
+    thread_group_live_inc(pid);
+    to.state.store(crate::task::TASK_RUNNING, Ordering::Release);
+    let _tasklist = TASKLIST.lock();
+    let release = move_children(task, Some(leader), false, false);
+    debug_assert!(release.is_empty());
 }
 
 /// Run a pending Magic SysRq command (`narf_input::evdev::take_sysrq_request`)
@@ -16624,6 +16787,16 @@ fn task_tables_exit_observer(_pid: u64, tid: u64) {
     // discard and never reached the surviving threads.
     orphanize_children_of(tid);
     release_task_tables(tid);
+}
+
+/// Exit observer for the LAST thread of a group: drop the process-wide rows a
+/// leader left behind when it exited first.
+pub(crate) fn process_tables_exit_observer(pid: u64, tid: u64) {
+    let kept = crate::task::with_task_ref(tid, |t| t.group_exec.rows_kept.swap(false, Ordering::AcqRel))
+        .unwrap_or(false);
+    if kept {
+        release_process_tables(pid_to_task_raw(pid).unwrap_or(tid));
+    }
 }
 
 /// Exit observer for a thread: release its writeback throttle slot, so the
@@ -20246,6 +20419,12 @@ pub fn prctl_init() {
 }
 
 #[doc(hidden)]
+pub(crate) fn __test_prctl_subreaper_and_pdeathsig(task: u64) -> Option<(bool, u32)> {
+    let g = PRCTL_TABLE.lock();
+    g.as_ref()?.get(&task).map(|s| (s.child_subreaper, s.pdeathsig))
+}
+
+#[doc(hidden)]
 pub fn __test_prctl_reset() {
     *PRCTL_TABLE.lock() = Some(BTreeMap::new());
 }
@@ -20365,6 +20544,9 @@ fn modify_prctl<F: FnOnce(&mut PrctlState)>(task: u64, f: F) -> bool {
 // mask is structural state only. The round-trip is what
 // consumers care about — `umask(0o077)` followed by `umask(0o022)`
 // expects the second call to return the prior 0o077.
+//
+// Part of the fs_struct, and keyed like the rest of it (`fs_key`): a child
+// starts with its parent's, and the threads of a process have one.
 
 static UMASK_TABLE: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u32>>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -20544,9 +20726,6 @@ fn read_nice(task: u64) -> i32 {
 fn read_current_nice() -> i32 {
     // Match Linux's `p = current; task_nice(p)` fast branch. When the sparse
     // store is empty no task has a custom nice, so skip NICE_TABLE itself.
-//
-// Part of the fs_struct, and keyed like the rest of it (`fs_key`): a child
-// starts with its parent's, and the threads of a process have one.
     if NICE_CUSTOM_ROWS.load(Ordering::Acquire) == 0 {
         return 0;
     }

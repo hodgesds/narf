@@ -26,6 +26,20 @@ pub(crate) fn exit_current_thread(ctx: &mut dyn TrapContext, signum: u32) {
     exit_current_thread_status(ctx, signum, encode_signaled_status(signum, false), true);
 }
 
+/// `do_exit(0)` for a thread that another thread's exec has condemned
+/// (`do_group_exit` with `group_exec_task` set): no status for the process.
+pub(crate) fn exit_condemned_thread(ctx: &mut dyn TrapContext) {
+    exit_current_thread_status(ctx, 0, 0, true);
+}
+
+/// The end of the thread that called execve, once the group leader's task has
+/// taken over from it (`crate::group_exec::hand_over`). It exits as far as its
+/// task goes, but nothing has ended for the tracer.
+pub(crate) fn exit_thread_for_exec(ctx: &mut dyn TrapContext) -> ! {
+    exit_current_thread_status(ctx, 0, 0, false);
+    unreachable!("the exit of a thread returned")
+}
+
 fn exit_current_thread_status(
     ctx: &mut dyn TrapContext,
     exit_code: u32,
@@ -101,9 +115,7 @@ fn exit_current_thread_status(
                 // fan out exit observers (`on_child_exit` drains wstatus +
                 // WAKES a wait4-parked parent — without it the parent hangs
                 // forever).
-                crate::task::mark_zombie(tid);
-                crate::user_task::notify_task_exited(pid, tid);
-                narf_scheduler::stackful::exit_current_stackful();
+                crate::group_exec::finish_exit(ctx, pid, tid);
             }
             hook(uctx);
         }

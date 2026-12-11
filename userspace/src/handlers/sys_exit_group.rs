@@ -6,6 +6,11 @@
 use super::*;
 
 pub(crate) fn sys_exit_group(ctx: &mut dyn TrapContext) {
+    // Another thread's exec got here first: this only ends the thread.
+    if !crate::group_exec::begin_group_exit(current_task_id()) {
+        exit_condemned_thread(ctx);
+        return;
+    }
     // `do_group_exit((error_code & 0xff) << 8)` → `do_exit` →
     // `ptrace_event(PTRACE_EVENT_EXIT, code)` before anything is torn down.
     let exit_status = ((ctx.args().arg0 as u32 & 0xff) << 8) as i32;

@@ -4110,11 +4110,95 @@ fn do_execve_resolved(
         }
     };
 
+    // The image is loaded: from here on the exec cannot fail, except by the
+    // death of the process. What follows may run on another task's stack and
+    // may never return, so no heap-owning local may be left in this frame.
+    drop(argv_refs);
+    drop(envp_refs);
+    drop(exec_src);
+    drop(cur_name);
+    drop(argv_strs);
+    drop(envp_strs);
+    drop(path_owned);
+    // The binary's `FileOps`: the mappings the new image needs, and
+    // `/proc/<pid>/exe`, hold references of their own.
+    drop(exec_file);
+    let pid = task_to_pid_raw(task).unwrap_or(task);
+    let image = alloc::boxed::Box::new(ExecImage {
+        process: new_proc,
+        cred: exec_cred,
+        argv: cur_argv,
+        path: cur_path,
+        exe: exe_identity,
+        old_tid: task_to_linux_tid_raw(task).unwrap_or(pid),
+        new_task: false,
+    });
+    match crate::group_exec::de_thread(task, pid) {
+        Ok(crate::group_exec::Survivor::Caller) => exec_commit(ctx, task, image),
+        Ok(crate::group_exec::Survivor::Leader(group, leader)) => {
+            crate::group_exec::hand_over(ctx, task, group, leader, image)
+        }
+        // The process is being killed, or is another thread's exec's now: a
+        // SIGKILL ends this thread before it can look at the result.
+        Err(()) => ctx.set_return(errno_ret(EAGAIN)),
+    }
+}
+
+/// A loaded program, ready to replace the one the process runs: what
+/// [`exec_commit`] needs from the lookup and loading half of execve.
+pub(crate) struct ExecImage {
+    process: crate::UserProcess,
+    cred: ExecCred,
+    argv: alloc::vec::Vec<alloc::string::String>,
+    /// The binary that is mapped (the interpreter, for a script).
+    path: alloc::string::String,
+    exe: Option<crate::proc_identity::ExecutableFile>,
+    /// The thread id the calling thread had, for the tracer.
+    old_tid: u64,
+    /// The image runs on the group leader's task, which had already exited,
+    /// and not on the one that called execve.
+    pub(crate) new_task: bool,
+}
+
+impl ExecImage {
+    /// Frees the box here, and not at the end of [`exec_commit`], which is
+    /// never reached.
+    fn unbox(self: alloc::boxed::Box<Self>) -> Self {
+        *self
+    }
+}
+
+/// The second half of execve, from `begin_new_exec` on: replace the program of
+/// the process whose only thread is `task`, the current task. With per-task
+/// kernel stacks this ends in the new image and does not return.
+pub(crate) fn exec_commit(
+    ctx: &mut dyn TrapContext,
+    task: u64,
+    image: alloc::boxed::Box<ExecImage>,
+) {
+    let ExecImage {
+        process: new_proc,
+        cred: exec_cred,
+        argv: cur_argv,
+        path: cur_path,
+        exe,
+        old_tid,
+        new_task,
+    } = image.unbox();
+    let argv_refs: alloc::vec::Vec<&str> = cur_argv.iter().map(|s| s.as_str()).collect();
+    if new_task {
+        if let Some(uctx) = crate::user_task::current_user_task() {
+            // SAFETY: the leader's own task, past the end of its exit.
+            unsafe { (*uctx).reset_waits_for_exec() };
+        }
+    }
+
     // CLONE_VFORK release: this child is now replacing its image, so it no
     // longer needs the shared address space — wake a parent suspended in
     // do_clone3's vfork park. (Load succeeded above, so the exec is committed.)
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     vfork_child_release(task_to_pid_raw(task).unwrap_or(task));
+    exec_reset_exit_signal(task_to_pid_raw(task).unwrap_or(task));
 
     // POSIX execve: reset caught signal handlers to SIG_DFL — their code
     // addresses belong to the old image. (Inherited e.g. via fork from a shell
@@ -4171,23 +4255,30 @@ fn do_execve_resolved(
     crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &cur_path);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
-    set_proc_exe_image(task, &cur_path, exe_identity.take());
+    set_proc_exe_image(task, &cur_path, exe);
     set_proc_image_mappings(task, &new_proc.loaded_mappings, &cur_path);
 
     // Tell the tracer the exec happened — the exec report AND the execve
     // syscall-exit stop, in whichever order this tracer's options ask for.
     // Placed after the point of no return and before the jump into the new
     // image, matching where Linux's own reports sit. See `ptrace_report_exec`.
-    crate::ptrace::ptrace_report_exec(ctx);
+    crate::ptrace::ptrace_report_exec(ctx, old_tid);
 
 
     // Step 5: swap the scheduler slot's AS Arc. Without this the
     // poll path's later activate() would still target the old AS
     // until the future's process.address_space update lands.
-    let prev_slot_as = narf_scheduler::replace_address_space(
-        narf_scheduler::TaskId(task),
-        new_proc.address_space.clone(),
-    );
+    let prev_slot_as = if new_task {
+        narf_scheduler::adopt_address_space(
+            narf_scheduler::TaskId(task),
+            new_proc.address_space.clone(),
+        )
+    } else {
+        narf_scheduler::replace_address_space(
+            narf_scheduler::TaskId(task),
+            new_proc.address_space.clone(),
+        )
+    };
     // `ksm_execve`: PR_SET_MEMORY_MERGE survives execve.
     if let Some(old) = prev_slot_as.as_ref() {
         narf_memory::ksm::execve(old, &new_proc.address_space);
@@ -4225,15 +4316,9 @@ fn do_execve_resolved(
         let new_as = new_proc.address_space.clone();
         // Borrow-holders first, then owners.
         drop(argv_refs);
-        drop(envp_refs);
         drop(new_proc);
-        drop(exec_src);
         drop(cur_argv);
         drop(cur_path);
-        drop(cur_name);
-        drop(argv_strs);
-        drop(envp_strs);
-        drop(path_owned);
         narf_lib::sync::without_interrupts(|| {
             let _ = new_as.activate();
         // Publish the new CR3 so a later preempt/park resume re-activates the
@@ -4315,14 +4400,6 @@ fn do_execve_resolved(
         drop(future_as);
         drop(new_as);
         drop(prev_slot_as);
-        // The resolved binary's `FileOps`. Added with demand-paged exec and
-        // missed by both divergence drop lists: because this jump abandons the
-        // frame, a missing hand-drop leaks the Arc for the life of the kernel,
-        // and with demand paging that Arc is what the mapping-owner registry
-        // holds the file alive by — so every diverging exec pinned a file and
-        // its cached pages. The mapping the new image needs keeps its own
-        // reference, so dropping this one here is safe.
-        drop(exec_file);
         // Diagnostic: record any address-space `Arc` this jump abandons
         // (`/proc/narf/mm_orphans`).
         #[cfg(target_arch = "x86_64")]
@@ -4408,24 +4485,10 @@ fn do_execve_resolved(
         // applies it.)
         shm_process_exit(task_to_pid_raw(task).unwrap_or(task), task);
         drop(argv_refs);
-        drop(envp_refs);
         drop(new_proc);
-        drop(exec_src);
         drop(cur_argv);
         drop(cur_path);
-        drop(cur_name);
-        drop(argv_strs);
-        drop(envp_strs);
-        drop(path_owned);
         drop(prev_slot_as);
-        // The resolved binary's `FileOps`. Added with demand-paged exec and
-        // missed by both divergence drop lists: because this jump abandons the
-        // frame, a missing hand-drop leaks the Arc for the life of the kernel,
-        // and with demand paging that Arc is what the mapping-owner registry
-        // holds the file alive by — so every diverging exec pinned a file and
-        // its cached pages. The mapping the new image needs keeps its own
-        // reference, so dropping this one here is safe.
-        drop(exec_file);
         // SAFETY: hook is a fn ptr installed at boot; uctx is live.
         unsafe { h(uctx_ptr) };
         // longjmp doesn't return; if it does (no jmp buf installed),
@@ -8209,6 +8272,34 @@ impl PendingQueue {
     }
 }
 
+/// Move `from`'s private pending signals to `to`, which has none: they are the
+/// same thread on either side of an exec.
+pub(crate) fn exec_move_private_pending(from: u64, to: u64) {
+    let (bits, infos) = {
+        let mut queue = PendingQueue::lock(from);
+        let bits = signal_bits_get(&SIGNAL_PENDING, from);
+        let mut infos = alloc::vec::Vec::new();
+        for signum in 1..=64 {
+            while let Some(info) = queue.pop(signum) {
+                infos.push((signum, info));
+            }
+            queue.clear(signum);
+        }
+        (bits, infos)
+    };
+    if bits == 0 {
+        return;
+    }
+    // The two sets may share a bucket, so one is unlocked before the other is
+    // locked. Nobody else takes from either: `from` does not return to user
+    // mode, and `to` waits for it to be gone.
+    let mut queue = PendingQueue::lock(to);
+    for (signum, info) in infos {
+        let _ = queue.push(signum, info);
+    }
+    pending_signal_bits_update_or_init(to, |slot| *slot |= bits);
+}
+
 /// First realtime signal at the KERNEL level (libc reserves the first few
 /// for its own use, but queueing is a property of the kernel range).
 const SIGRT_QUEUE_MIN: u32 = 32;
@@ -11070,6 +11161,7 @@ fn sig_disposition_masks(task: u64) -> (u64, u64) {
 /// This task's file-creation mask (`current->fs->umask`), with Linux's
 /// default of 0022.
 fn umask_of(task: u64) -> u32 {
+    let key = fs_key(task);
     UMASK_TABLE
         .lock()
         .as_ref()
@@ -11161,7 +11253,6 @@ pub fn set_proc_auxv_pairs(task: u64, aux: &[(u64, u64)]) {
     }
     packed.extend_from_slice(&0u64.to_le_bytes());
     packed.extend_from_slice(&0u64.to_le_bytes());
-    let key = fs_key(task);
     let packed = Arc::new(packed);
     drop(crate::proc_identity::update(task, |state| state.auxv.replace(packed)));
 }
@@ -14992,6 +15083,14 @@ fn default_signal_delivery_restricted_active(
     prerewound: bool,
 ) -> bool {
     let task = current_task_id();
+
+    // `get_signal`: "Has this task already been marked for death?" — before
+    // anything is dequeued, so that no signal meant for the process is lost
+    // with a thread that an exec ends.
+    if crate::group_exec::condemned(task) {
+        exit_condemned_thread(ctx);
+        return true;
+    }
 
     // A group stop (`do_signal_stop`) marked this thread stopped while it was
     // running: stop here, at its exit to user mode, and count it toward the
@@ -20634,7 +20733,10 @@ pub(crate) use {
     handler_sys_execve::sys_execve,
     handler_sys_execveat::sys_execveat,
     handler_sys_exit_group::sys_exit_group,
-    handler_sys_exit_task::{exit_current_thread, exit_group_current_thread, sys_exit_task},
+    handler_sys_exit_task::{
+        exit_condemned_thread, exit_current_thread, exit_group_current_thread,
+        exit_thread_for_exec, sys_exit_task,
+    },
     handler_sys_fadvise64::sys_fadvise64,
     handler_sys_fallocate::sys_fallocate,
     handler_sys_fb_connect::sys_fb_connect,
