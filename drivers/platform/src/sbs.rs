@@ -247,12 +247,39 @@ pub trait SbsTransport {
 #[derive(Debug)]
 pub struct IchSmbusTransport;
 
+/// Linux drivers/power/supply/sbs-battery.c budgets one attempt plus
+/// i2c_retry_count; sbs-manager.c budgets three attempts total. NARF
+/// uses one retry for battery reads until firmware config is available.
+/// Each attempt independently borrows the controller. Writes are never
+/// replayed: a failed acknowledgement does not prove a write failed.
+fn retry_read<T>(addr: u8, mut read: impl FnMut() -> Result<T, SbsError>) -> Result<T, SbsError> {
+    let attempts = if addr == ADDR_BATTERY { 2 } else { 3 };
+    for _ in 1..attempts {
+        match read() {
+            Err(
+                SbsError::NotPresent
+                | SbsError::Transport(
+                    SmbusError::Busy
+                    | SmbusError::DeviceError
+                    | SmbusError::BusError
+                    | SmbusError::Failed
+                    | SmbusError::Timeout,
+                ),
+            ) => (),
+            result => return result,
+        }
+    }
+    read()
+}
+
 impl SbsTransport for IchSmbusTransport {
     fn read_word(&self, addr: u8, cmd: u8) -> Result<u16, SbsError> {
-        match crate::smbus::with_controller(|c| c.read_word_data(addr, cmd)) {
-            Some(r) => r.map_err(SbsError::from),
-            None => Err(SbsError::NoController),
-        }
+        retry_read(addr, || {
+            match crate::smbus::with_controller(|c| c.read_word_data(addr, cmd)) {
+                Some(r) => r.map_err(SbsError::from),
+                None => Err(SbsError::NoController),
+            }
+        })
     }
 
     fn write_word(&self, addr: u8, cmd: u8, value: u16) -> Result<(), SbsError> {
@@ -264,11 +291,13 @@ impl SbsTransport for IchSmbusTransport {
 
     fn read_block(&self, addr: u8, cmd: u8) -> Result<Vec<u8>, SbsError> {
         let mut buf = [0u8; 32];
-        match crate::smbus::with_controller(|c| c.read_block_data(addr, cmd, &mut buf)) {
-            Some(Ok(n)) => Ok(buf[..n].to_vec()),
-            Some(Err(e)) => Err(SbsError::from(e)),
-            None => Err(SbsError::NoController),
-        }
+        retry_read(addr, || {
+            match crate::smbus::with_controller(|c| c.read_block_data(addr, cmd, &mut buf)) {
+                Some(Ok(n)) => Ok(buf[..n].to_vec()),
+                Some(Err(e)) => Err(SbsError::from(e)),
+                None => Err(SbsError::NoController),
+            }
+        })
     }
 }
 
@@ -1076,6 +1105,41 @@ mod tests {
     use alloc::vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
+
+    fn smoke_sbs_bounded_read_retries() -> TestResult {
+        let mut calls = 0;
+        let result = retry_read(ADDR_BATTERY, || {
+            calls += 1;
+            if calls == 1 {
+                Err(SbsError::NotPresent)
+            } else {
+                Ok(42)
+            }
+        });
+        if result != Ok(42) || calls != 2 {
+            return TestResult::Fail("transient battery NAK did not recover");
+        }
+        for (addr, limit) in [(ADDR_BATTERY, 2), (ADDR_MANAGER_OR_SELECTOR, 3)] {
+            let mut calls = 0;
+            let result = retry_read(addr, || {
+                calls += 1;
+                Err::<(), _>(SbsError::NotPresent)
+            });
+            if result != Err(SbsError::NotPresent) || calls != limit {
+                return TestResult::Fail("absent device did not exhaust its exact read budget");
+            }
+        }
+        let mut calls = 0;
+        let result = retry_read(ADDR_BATTERY, || {
+            calls += 1;
+            Err::<(), _>(SbsError::NoController)
+        });
+        if result != Err(SbsError::NoController) || calls != 1 {
+            return TestResult::Fail("missing host controller was retried");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers-platform-sbs", smoke_sbs_bounded_read_retries);
 
     macro_rules! check {
         ($cond:expr, $msg:expr) => {
