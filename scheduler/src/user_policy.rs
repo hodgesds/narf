@@ -157,7 +157,7 @@ impl UserControl {
                 order: None,
             }),
             cell: IrqSafeSpinLock::new(Weak::new()),
-            cputime: Arc::new(crate::cputime::TaskCputime::new()),
+            cputime: Arc::new(crate::cputime::TaskCputime::new_child()),
             generation: AtomicU64::new(1),
             home: AtomicU32::new(u32::MAX),
             last_cpu: AtomicU32::new(u32::MAX),
@@ -384,6 +384,7 @@ fn publish_with_control(
             authority,
             order,
         };
+        control.cputime.set_fair(!config.policy.is_realtime());
         control.cputime.set_nice(if config.policy.is_realtime() {
             0
         } else {

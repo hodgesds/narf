@@ -1640,6 +1640,8 @@ impl TaskCputime {
     pub fn switches(&self) -> (u64, u64);   // nvcsw, nivcsw
     pub fn count_faults(&self, major: bool, count: u64); // called by the task layer
     pub fn faults(&self) -> (u64, u64);     // min_flt, maj_flt
+    pub fn load(&self) -> pelt::Load;       // se.avg, as of now if it runs
+    pub fn set_fair(&self, fair: bool);     // a real-time task's load stays as it is
     pub fn migrations(&self) -> u64;        // se.nr_migrations
     pub fn exec_start_ns(&self) -> u64;     // last time it came to a CPU
     pub fn vruntime_ns(&self) -> u64;       // as of its last pick
@@ -1691,6 +1693,16 @@ pub fn cputime::cputime_adjust(stime: u64, utime: u64, rtime: u64,
   start of the slice, the vruntime where `CURRENT_SCHED` is published, a
   migration only when the CPU changed, and the AVX-512 time only when a
   switch-out saved such state. No scheduling decision reads them.
+- `pelt` is Linux's per-entity load tracking (`kernel/sched/pelt.c`) of each
+  task: how much it has been runnable, and has run, in periods of 1024 us that
+  halve every 32. The run, the sleep and the wait since the task last came to a
+  CPU are added where it comes to one, by that CPU, in `transition`; a switch-out
+  only notes the time and whether the task went to sleep. The tick does nothing
+  for it. A reader adds the run that is still on to a copy, and divides. The time
+  of a run is the CPU time of the task, without interrupts and stolen time, and
+  is not scaled by the CPU's frequency. A new task starts with its full load and
+  with its parent's use of a CPU, but at most half of what that leaves.
+  `/proc/<pid>/sched` shows it, and no scheduling decision reads it.
 - Writers are the owning CPU only, with interrupts masked, inside a
   sequence-count section; a transition costs one TSC read and stores to the
   CPU's own cache lines — no lock, allocation or I/O. Readers on other CPUs
