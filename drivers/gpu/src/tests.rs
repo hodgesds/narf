@@ -13432,10 +13432,23 @@ fn gem_create_on(
     bytes: u64,
     domains: u32,
 ) -> Result<u32, narf_filesystem::FsError> {
+    gem_create_flags_on(gem, bytes, domains, 0)
+}
+
+/// GEM_CREATE on an amdgpu open with `flags`, returning the handle or the
+/// error.
+#[cfg(feature = "amdgpu")]
+fn gem_create_flags_on(
+    gem: &crate::amdgpu_gem::GemState,
+    bytes: u64,
+    domains: u32,
+    flags: u32,
+) -> Result<u32, narf_filesystem::FsError> {
     use crate::amdgpu_uapi as u;
     let mut create = [0u8; 32];
     create[0..8].copy_from_slice(&bytes.to_le_bytes());
     create[16..24].copy_from_slice(&(domains as u64).to_le_bytes());
+    create[24..32].copy_from_slice(&(flags as u64).to_le_bytes());
     crate::amdgpu_gem::dispatch(
         crate::drm_uapi::DRM_COMMAND_BASE + u::DRM_AMDGPU_GEM_CREATE,
         create.as_mut_ptr() as usize,
@@ -13546,11 +13559,14 @@ kernel_test_in!(
 );
 
 /// On a card with a registered VRAM heap, a buffer allowed in VRAM is a
-/// zeroed pool reservation: the CPU maps its BAR window, and its entries
-/// carry the physical VRAM address (`address - fb_base + fb_offset`)
-/// without SYSTEM or SNOOPED. GTT-only buffers, and VRAM|GTT ones once the
-/// heap is full, are system pages; ordinary VRAM-preferred buffers also
-/// allow GTT fallback, as amdgpu_bo_create sets allowed_domains.
+/// pool reservation: the CPU maps its BAR window, and its entries carry
+/// the physical VRAM address (`address - fb_base + fb_offset`) without
+/// SYSTEM or SNOOPED. Created with `AMDGPU_GEM_CREATE_VRAM_CLEARED` the
+/// reservation is zeroed before it is handed out (Linux zeroes only for
+/// that flag, as an async SDMA fill, never a CPU zero on every
+/// placement). GTT-only buffers, and VRAM|GTT ones once the heap is
+/// full, are system pages; ordinary VRAM-preferred buffers also allow
+/// GTT fallback, as amdgpu_bo_create sets allowed_domains.
 #[cfg(feature = "amdgpu")]
 fn smoke_amdgpu_gem_places_buffers_in_card_vram() -> TestResult {
     use crate::amdgpu_gem::{register_vram_heap, unregister_vram_heap, GemState, VramHeap};
@@ -13588,7 +13604,15 @@ fn smoke_amdgpu_gem_places_buffers_in_card_vram() -> TestResult {
     let gem = GemState::for_card(card);
     let vm = VmState::new();
     let result = (|| {
-        let vram = gem_create_on(&gem, 2 * P, u::AMDGPU_GEM_DOMAIN_VRAM).ok()?;
+        // VRAM_CLEARED: the zeroing this test asserts is flag-gated, not
+        // unconditional — without the flag the 0xaa bytes above survive.
+        let vram = gem_create_flags_on(
+            &gem,
+            2 * P,
+            u::AMDGPU_GEM_DOMAIN_VRAM,
+            u::AMDGPU_GEM_CREATE_VRAM_CLEARED,
+        )
+        .ok()?;
         let o = gem.object(vram)?;
         // SAFETY: the window's first two pages back this buffer.
         let zeroed = unsafe { core::slice::from_raw_parts(virt, 2 * P as usize) }
