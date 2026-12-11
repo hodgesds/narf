@@ -11743,8 +11743,6 @@ pub(crate) fn terminate_current_task(
     // own trap context (its user AS is still active for the user-memory
     // reads/writes), before any teardown.
     futex_exit_release(task);
-    // wait4 rusage snapshot — same in-context requirement (EXIT_RUSAGE).
-    record_exit_rusage(task, pid);
     // A fatal (default Terminate/CoreDump) signal kills the ENTIRE thread
     // group in Linux (get_signal -> do_group_exit), not just the faulting
     // thread. Zap every live sibling so a fault in ONE worker thread of a
@@ -14381,6 +14379,12 @@ pub(crate) fn take_handed_back(child_pid: u64) -> bool {
     HANDED_BACK.lock().remove(&child_pid).is_some()
 }
 
+/// Test hook: as if a tracer had reaped `child_pid`.
+#[doc(hidden)]
+pub(crate) fn __test_mark_handed_back(child_pid: u64) {
+    HANDED_BACK.lock().insert(child_pid, ());
+}
+
 fn reap_stopcont(
     parents: &WaitParentIds,
     want: i64,
@@ -15131,36 +15135,16 @@ pub(crate) fn finish_wait_child(
     let child_pid = reaped as u64;
     let is_terminal = status != CONTINUED_WSTATUS && status & 0xff != 0x7f;
     let peek = options & WNOWAIT != 0;
-    // The child's CPU time is read from its still-registered zombie group
-    // (release is deferred to the caller); the exit snapshot holds its RSS.
-    let snap = if is_terminal && peek {
-        let child_tid = pid_to_task_raw(child_pid).unwrap_or(child_pid);
-        Some((
-            rusage_both_of_pid(child_pid),
-            peek_exit_rusage(child_pid).unwrap_or_else(|| task_rss_bytes(child_tid) / 1024),
-        ))
-    } else if is_terminal {
-        // A terminal reap must always consume the saved snapshot, even when
-        // this particular wait did not request rusage.
-        let kb = take_exit_rusage(child_pid).unwrap_or(0);
-        (rusage_ptr != 0).then(|| (rusage_both_of_pid(child_pid), kb))
-    } else if rusage_ptr != 0 {
-        let child_tid = pid_to_task_raw(child_pid).unwrap_or(child_pid);
-        Some((
-            rusage_both_of_pid(child_pid),
-            task_rss_bytes(child_tid) / 1024,
-        ))
-    } else {
-        // Stop/continue is not a reap and has no snapshot to clean up. Most
-        // waitpid calls pass no rusage pointer, so avoid cold accounting
-        // lookups on this job-control hot path.
-        None
+    // The child is still registered: its release is deferred to the caller.
+    // Most waitpid calls pass no rusage pointer.
+    let rusage = match rusage_ptr {
+        0 => Rusage::default(),
+        _ => rusage_both_of_pid(child_pid),
     };
     let reaped_visible = report_pid_to(parent, reaped as u64) as i64;
-    let (times, kb) = snap.unwrap_or_default();
     let result = if is_waitid {
         // Linux waitid copies rusage before siginfo.
-        if rusage_ptr != 0 && write_rusage(rusage_ptr, times, kb).is_err() {
+        if rusage_ptr != 0 && write_rusage(rusage_ptr, &rusage).is_err() {
             errno_ret(EFAULT).value
         } else if status_ptr != 0 {
             let si = encode_waitid_siginfo(reaped_visible, status);
@@ -15185,7 +15169,7 @@ pub(crate) fn finish_wait_child(
         };
         let rusage_fault = !status_fault
             && rusage_ptr != 0
-            && write_rusage(rusage_ptr, times, kb).is_err();
+            && write_rusage(rusage_ptr, &rusage).is_err();
         if status_fault || rusage_fault {
             errno_ret(EFAULT).value
         } else {
@@ -20487,9 +20471,8 @@ pub(crate) const CLK_TCK_HZ: u64 = 100;
 //
 // Linux's `struct rusage` is 16 fields after the leading two
 // timevals (each timeval is two i64s on x86_64), totaling 18 i64s
-// = 144 bytes. `write_rusage` fills ru_utime/ru_stime from the exact
-// CPU-time accounting and ru_maxrss, and zeroes the rest. The two-field
-// timeval layout matches what glibc's <sys/time.h> exposes.
+// = 144 bytes (`write_rusage`). The two-field timeval layout matches what
+// glibc's <sys/time.h> exposes.
 
 const RUSAGE_TIMEVAL_FIELDS: usize = 4; // ru_utime + ru_stime
 const RUSAGE_TAIL_FIELDS: usize = 14; // ru_maxrss .. ru_nivcsw

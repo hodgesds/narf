@@ -2337,10 +2337,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         if p_clear && (from_user || cr2_in_user_half) {
             if from_user && narf_userspace::handlers::handle_numa_hint_fault(cr2) {
                 // A NUMA hinting fault heals without I/O: a minor fault.
-                narf_lib::perf::note_sw_event(
-                    narf_userspace::handlers::current_task_id(),
-                    narf_lib::perf::SW_PAGE_FAULTS_MIN,
-                );
+                narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
                 return;
             }
             if let Some(as_arc) = narf_userspace::active_user_as() {
@@ -2427,9 +2424,9 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     .is_ok()
                     {
                         // Stack growth heals without I/O: a minor fault.
-                        narf_lib::perf::note_sw_event(
+                        narf_lib::kstat::account_fault(
                             narf_userspace::handlers::current_task_id(),
-                            narf_lib::perf::SW_PAGE_FAULTS_MIN,
+                            false,
                         );
                         return;
                     }
@@ -2464,9 +2461,9 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
                     if remap_ok {
                         // A COW split heals without I/O: a minor fault.
-                        narf_lib::perf::note_sw_event(
+                        narf_lib::kstat::account_fault(
                             narf_userspace::handlers::current_task_id(),
-                            narf_lib::perf::SW_PAGE_FAULTS_MIN,
+                            false,
                         );
                         return;
                     }

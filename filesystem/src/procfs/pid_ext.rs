@@ -1578,6 +1578,7 @@ impl FileOps for ProcTaskTidStat {
                 info.comm = thread.comm;
                 info.utime_ticks = thread.utime_ticks;
                 info.stime_ticks = thread.stime_ticks;
+                info.faults = thread.faults;
                 info.state = thread.state;
                 info.processor = thread.processor;
                 info.priority = thread.priority;
@@ -2157,6 +2158,7 @@ fn test_thread_stat(tid: u64) -> Option<super::ThreadStat> {
         comm: alloc::string::String::from("worker"),
         utime_ticks: 0,
         stime_ticks: 0,
+        faults: super::ProcFaults::default(),
         state: 'S',
         tgid: Some(1),
         syscall,

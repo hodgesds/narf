@@ -1638,6 +1638,8 @@ impl TaskCputime {
     #[cfg(target_arch = "x86_64")]
     pub fn ssbd(&self) -> bool;
     pub fn switches(&self) -> (u64, u64);   // nvcsw, nivcsw
+    pub fn count_faults(&self, major: bool, count: u64); // called by the task layer
+    pub fn faults(&self) -> (u64, u64);     // min_flt, maj_flt
     pub fn migrations(&self) -> u64;        // se.nr_migrations
     pub fn exec_start_ns(&self) -> u64;     // last time it came to a CPU
     pub fn vruntime_ns(&self) -> u64;       // as of its last pick

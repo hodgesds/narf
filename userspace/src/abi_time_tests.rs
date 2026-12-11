@@ -573,6 +573,7 @@ fn smoke_abi_time_cpu_accounting() -> TestResult {
         let folded = crate::handlers::account_reaped_child(FAKE_TASK, 99_001);
         crate::task::release_task(99_001);
         drop(child);
+        let folded = folded.usage.times;
         if !charged || folded.utime_ns < 350_000_000 || folded.stime_ns != 50_000_000 {
             return Err("account_reaped_child should return the child's accumulated CPU time");
         }
@@ -584,6 +585,142 @@ fn smoke_abi_time_cpu_accounting() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_time_cpu_accounting);
+
+/// What `struct rusage` holds after the two CPU times.
+#[derive(Debug, PartialEq, Eq)]
+struct RusageTail {
+    maxrss_kib: u64,
+    /// `minflt`, `majflt`.
+    faults: (u64, u64),
+    /// `inblock`, `oublock`.
+    blocks: (u64, u64),
+    switches: (u64, u64),
+    /// The fields that Linux leaves zero.
+    unused: [u64; 7],
+}
+
+fn read_rusage_tail(who: i64) -> Result<RusageTail, &'static str> {
+    let mut words = [u64::MAX; 18];
+    if call(
+        Syscall::Getrusage.raw(),
+        a1(who as u64, words.as_mut_ptr() as u64),
+    ) != Some(0)
+    {
+        return Err("getrusage failed");
+    }
+    let w = &words;
+    Ok(RusageTail {
+        maxrss_kib: w[4],
+        faults: (w[8], w[9]),
+        blocks: (w[11], w[12]),
+        switches: (w[16], w[17]),
+        unused: [w[5], w[6], w[7], w[10], w[13], w[14], w[15]],
+    })
+}
+
+/// `getrusage` counts faults, block I/O and peak memory of the thread, of the
+/// process and of the children that were waited for. What a child used goes to
+/// its parent once, not to a tracer that saw the exit first.
+fn smoke_abi_time_rusage_counters() -> TestResult {
+    const SIBLING: u64 = 99_011;
+    const CHILD: u64 = 99_012;
+    // More than any address space of the test has, so that these decide.
+    const PEAK_PAGES: u64 = 1 << 30;
+    with_setup(|| {
+        let leader = crate::task::task_get(FAKE_TASK).ok_or("missing fixture task")?;
+        let sibling = crate::task::Task::new_registered(SIBLING, FAKE_TASK);
+        let child = crate::task::Task::new_registered(CHILD, CHILD);
+        let result = (|| {
+            let before = [1, 0, -1].map(read_rusage_tail);
+            let [Ok(thread), Ok(process), Ok(children)] = before else {
+                return Err("getrusage failed");
+            };
+            let transfer = |task: u64, read: u64, written: u64| {
+                set_task(task);
+                narf_block::stats::account_read(read);
+                narf_block::stats::account_write(written);
+                set_task(FAKE_TASK);
+            };
+            // As the trap handler and the block layer do.
+            crate::task::count_current_faults(false, 5);
+            crate::task::count_current_faults(true, 2);
+            transfer(FAKE_TASK, 8192, 4096);
+            sibling.cputime.count_faults(false, 100);
+            transfer(SIBLING, 1024, 512);
+            leader.process_cputime.leave_address_space(PEAK_PAGES);
+            let plus = |a: (u64, u64), b: (u64, u64)| (a.0 + b.0, a.1 + b.1);
+            let want = RusageTail {
+                maxrss_kib: PEAK_PAGES * 4,
+                faults: plus(thread.faults, (5, 2)),
+                blocks: plus(thread.blocks, (16, 8)),
+                switches: thread.switches,
+                unused: [0; 7],
+            };
+            if read_rusage_tail(1)? != want {
+                return Err("RUSAGE_THREAD is not what the calling thread did");
+            }
+            let want = RusageTail {
+                maxrss_kib: PEAK_PAGES * 4,
+                faults: plus(process.faults, (105, 2)),
+                blocks: plus(process.blocks, (18, 9)),
+                switches: process.switches,
+                unused: [0; 7],
+            };
+            if read_rusage_tail(0)? != want {
+                return Err("RUSAGE_SELF is not what the threads of the process did");
+            }
+            if read_rusage_tail(-1)? != children {
+                return Err("RUSAGE_CHILDREN changed without a child");
+            }
+            // A thread that has gone still counts.
+            crate::task::release_task(SIBLING);
+            if read_rusage_tail(0)? != want {
+                return Err("RUSAGE_SELF forgot a thread that ended");
+            }
+            child.cputime.count_faults(false, 7);
+            child.cputime.count_faults(true, 3);
+            transfer(CHILD, 512, 2048);
+            child.process_cputime.leave_address_space(PEAK_PAGES + 1);
+            // What the child's own children did is part of it.
+            child.process_cputime.add_children((
+                crate::proc_cpu_time::Usage {
+                    voluntary_switches: 11,
+                    involuntary_switches: 13,
+                    ..Default::default()
+                },
+                PEAK_PAGES + 2,
+            ));
+            crate::handlers::__test_mark_handed_back(CHILD);
+            let seen = crate::handlers::account_reaped_child(FAKE_TASK, CHILD);
+            if seen.peak_pages != PEAK_PAGES + 2 || seen.usage.minor_faults != 7 {
+                return Err("a tracer is not told what the process used");
+            }
+            if read_rusage_tail(-1)? != children {
+                return Err("a tracer's wait added a child that its parent still waits for");
+            }
+            if !crate::handlers::take_handed_back(CHILD) {
+                return Err("the traced child was not handed back");
+            }
+            crate::handlers::account_reaped_child(FAKE_TASK, CHILD);
+            let want = RusageTail {
+                maxrss_kib: (PEAK_PAGES + 2) * 4,
+                faults: plus(children.faults, (7, 3)),
+                blocks: plus(children.blocks, (1, 4)),
+                switches: plus(children.switches, (11, 13)),
+                unused: [0; 7],
+            };
+            if read_rusage_tail(-1)? != want {
+                return Err("RUSAGE_CHILDREN is not what the child and its children did");
+            }
+            Ok(())
+        })();
+        crate::handlers::take_handed_back(CHILD);
+        crate::task::release_task(SIBLING);
+        crate::task::release_task(CHILD);
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_time_rusage_counters);
 
 // ── sleep(ns) — NARF-native raw-nanosecond sleep ──────────────────────
 // ns==0 returns immediately with 0. A non-zero ns busy-waits, so the

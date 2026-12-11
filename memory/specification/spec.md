@@ -1055,12 +1055,13 @@ impl AddressSpace {
     ) -> Result<(), AddressSpaceError>;
     /// The fault-serving twin of `demand_alloc_page`: identical, except the
     /// faulting task's id rides along as `fault_task` so the resolution can
-    /// be counted as a minor or major fault for that task (swap-in: major;
-    /// already-backed repair, device-revoke refault, anonymous zero fill,
-    /// and page-cache hit: minor; file read: major, counted at the fill
-    /// decision inside `demand_frame_inner`). `fault_task == 0` means a
-    /// non-fault caller and counts nothing; every other caller (mlock, GUP,
-    /// remote access, tests) keeps the unattributed entry point.
+    /// be counted as a minor or major fault for that task (swap-in, and a
+    /// wait for the peer that reads the file page: major; already-backed
+    /// repair, device-revoke refault and anonymous zero fill: minor; a file
+    /// page: by whether it had to be read, counted inside
+    /// `demand_frame_inner`). `fault_task == 0` means that no instruction
+    /// faulted (mlock, GUP, remote access): a page that is brought in counts
+    /// for the calling task, as on Linux, but not for perf.
     ///
     /// pub unsafe fn demand_alloc_page_for_fault(
     ///     &self,

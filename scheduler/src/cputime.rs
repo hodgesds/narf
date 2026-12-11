@@ -135,6 +135,10 @@ pub struct TaskCputime {
     /// the CPU while it could have gone on (`nivcsw`).
     voluntary_switches: AtomicU64,
     involuntary_switches: AtomicU64,
+    /// Page faults that were resolved for it without reading a page
+    /// (`min_flt`), and with (`maj_flt`).
+    minor_faults: AtomicU64,
+    major_faults: AtomicU64,
     /// It left its CPU while it could have gone on, and has not run since.
     left_runnable: AtomicBool,
     /// Dispatches on another CPU than the one before (`se.nr_migrations`).
@@ -187,6 +191,8 @@ impl TaskCputime {
             dispatches: AtomicU64::new(0),
             voluntary_switches: AtomicU64::new(0),
             involuntary_switches: AtomicU64::new(0),
+            minor_faults: AtomicU64::new(0),
+            major_faults: AtomicU64::new(0),
             left_runnable: AtomicBool::new(false),
             migrations: AtomicU64::new(0),
             exec_start_cycles: AtomicU64::new(0),
@@ -246,6 +252,25 @@ impl TaskCputime {
         (
             self.voluntary_switches.load(Ordering::Relaxed),
             self.involuntary_switches.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Page faults of the task were resolved.
+    #[inline]
+    pub fn count_faults(&self, major: bool, count: u64) {
+        let faults = if major {
+            &self.major_faults
+        } else {
+            &self.minor_faults
+        };
+        faults.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// `(min_flt, maj_flt)`.
+    pub fn faults(&self) -> (u64, u64) {
+        (
+            self.minor_faults.load(Ordering::Relaxed),
+            self.major_faults.load(Ordering::Relaxed),
         )
     }
 

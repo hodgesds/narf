@@ -12,11 +12,9 @@ pub(crate) fn sys_getrusage(ctx: &mut dyn TrapContext) {
     // RUSAGE_CHILDREN whatever the upper half holds.
     let who = i64::from(args.arg0 as u32 as i32);
     let out = args.arg1;
-    // kernel/sys.c getrusage(): RUSAGE_SELF is the whole thread group
-    // (`thread_group_cputime_adjusted`), RUSAGE_THREAD the calling thread
-    // (`task_cputime_adjusted(current)`), RUSAGE_CHILDREN the group's reaped
-    // children (`sig->cutime/cstime`). The times are the scheduler's exact
-    // user/kernel accounting.
+    // kernel/sys.c getrusage(): RUSAGE_SELF is the whole thread group,
+    // RUSAGE_THREAD the calling thread, RUSAGE_CHILDREN the group's reaped
+    // children. The times are the scheduler's exact user/kernel accounting.
     const RUSAGE_SELF: i64 = 0;
     const RUSAGE_CHILDREN: i64 = -1;
     const RUSAGE_THREAD: i64 = 1;
@@ -32,20 +30,12 @@ pub(crate) fn sys_getrusage(ctx: &mut dyn TrapContext) {
         return;
     }
     let task = current_task_id();
-    let times = match who {
-        RUSAGE_CHILDREN => children_cpu_times(task),
-        RUSAGE_THREAD => thread_cpu_times(task),
-        _ => process_cpu_times(task),
+    let rusage = match who {
+        RUSAGE_CHILDREN => rusage_of_children(task),
+        RUSAGE_THREAD => rusage_of_thread(task),
+        _ => rusage_of_process(task),
     };
-    // ru_maxrss: the caller's own VM footprint for RUSAGE_SELF/THREAD; 0 for
-    // RUSAGE_CHILDREN (no accumulated per-child peak — wait4 reports each
-    // child's footprint at reap instead).
-    let maxrss_kb = if who == RUSAGE_CHILDREN {
-        0
-    } else {
-        task_rss_bytes(task) / 1024
-    };
-    if write_rusage(out, times, maxrss_kb).is_err() {
+    if write_rusage(out, &rusage).is_err() {
         ctx.set_return(errno_ret(EFAULT));
         return;
     }
