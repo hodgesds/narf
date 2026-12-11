@@ -2358,7 +2358,11 @@ fn smoke_abi_time_timer_getoverrun_reports_delivered_count() -> TestResult {
             return Err("timer_getoverrun counted for a signal nobody has taken");
         }
         let task = crate::handlers::current_task_id();
-        crate::posix_timer::__test_signal_dequeued_at(task, SIGALRM, now);
+        let shared = crate::handlers::shared_pending_key(task);
+        let sigalrm = crate::handlers::sig_bit(SIGALRM);
+        if crate::handlers::take_signal_at(shared, sigalrm, Some(now)).is_none() {
+            return Err("the expiry queued no signal");
+        }
         if call(Syscall::TimerGetoverrun.raw(), a0(id)) != Some(2) {
             return Err("timer_getoverrun did not report the two expiries the signal stood for");
         }
@@ -2397,7 +2401,7 @@ kernel_test_in!(
 // doing so fails the test instead of hanging it.
 
 const TIMER_SIGNAL: u32 = 14; // SIGALRM
-const PERIOD_NS: u64 = 1_000_000;
+pub(crate) const PERIOD_NS: u64 = 1_000_000;
 
 fn timer_signal_pending() -> bool {
     crate::signal_pending_of(FAKE_TASK) & crate::handlers::sig_bit(TIMER_SIGNAL) != 0
@@ -2405,7 +2409,7 @@ fn timer_signal_pending() -> bool {
 
 /// Let `ns` pass, expiring this CPU's timers: the harness may run with
 /// interrupts masked. Returns early once `until` holds, and whether it does.
-fn let_timers_run(ns: u64, until: impl Fn() -> bool) -> bool {
+pub(crate) fn let_timers_run(ns: u64, until: impl Fn() -> bool) -> bool {
     use narf_scheduler::narf_time::{hrtimer, monotonic_ns};
     let end = monotonic_ns().saturating_add(ns);
     while !until() && monotonic_ns() < end {
@@ -2431,7 +2435,7 @@ fn timer_left(id: u64) -> Result<(u64, u64), &'static str> {
     ))
 }
 
-fn arm_periodic(id: u64) -> Result<(), &'static str> {
+pub(crate) fn arm_periodic(id: u64) -> Result<(), &'static str> {
     let new = [0u64, PERIOD_NS, 0, PERIOD_NS];
     match call(
         Syscall::TimerSettime.raw(),
@@ -2500,15 +2504,20 @@ fn smoke_abi_time_periodic_timer_waits_for_its_signal() -> TestResult {
             return Err("the timer did not run again after SIG_IGN was lifted");
         }
 
-        // The same through signal delivery, which finds the signal ignored
-        // only when it takes it.
+        // An expiry that finds the signal ignored raises none, and the timer
+        // waits for a handler from then on.
         if !install(1) {
             return Err("cannot go back to SIG_IGN");
         }
         arm_periodic(id)?;
-        if !let_timers_run(500_000_000, timer_signal_pending) {
-            return Err("the timer did not expire under SIG_IGN");
+        if !let_timers_run(500_000_000, || !running()) || timer_signal_pending() {
+            return Err("an ignored expiry raised its signal or restarted the timer");
         }
+        if !install(0x40_0000) || !timer_signal_pending() || running() {
+            return Err("a handler did not get the signal of an ignored expiry");
+        }
+
+        // Delivery takes the signal like any other consumer.
         struct NoFrame(SyscallArgs);
         impl crate::TrapContext for NoFrame {
             fn args(&self) -> &SyscallArgs {
@@ -2531,8 +2540,8 @@ fn smoke_abi_time_periodic_timer_waits_for_its_signal() -> TestResult {
         }
         let mut ctx = NoFrame(SyscallArgs::default());
         crate::default_signal_delivery(&mut ctx, crate::handlers::SYSCALL_NUM_NONE);
-        if timer_signal_pending() || running() {
-            return Err("delivery of an ignored signal restarted the timer");
+        if !running() && !let_timers_run(0, timer_signal_pending) {
+            return Err("delivery did not restart the timer");
         }
         match call(Syscall::TimerDelete.raw(), a0(id)) {
             Some(0) => Ok(()),
@@ -2655,15 +2664,17 @@ fn smoke_abi_time_exec_deletes_posix_timers() -> TestResult {
             {
                 return Err("timer_create(SIGUSR1) failed");
             }
-            arm_periodic(alarm)?;
-            arm_periodic(usr1[0] as u64)?;
-            if !let_timers_run(500_000_000, || pending(TIMER_SIGNAL) && pending(SIGUSR1)) {
-                return Err("the timers never raised their signals");
-            }
             // Another process sends SIGUSR1 as well.
             let shared = crate::handlers::shared_pending_key(FAKE_TASK);
             if crate::handlers::sigqueue_store_and_raise_bit(shared, SIGUSR1, -1, 7, 1).is_none() {
                 return Err("cannot queue SIGUSR1");
+            }
+            let usr1 = usr1[0] as u64;
+            arm_periodic(alarm)?;
+            arm_periodic(usr1)?;
+            let expired = || pending(TIMER_SIGNAL) && !queued(FAKE_TASK, Some(usr1 as u32));
+            if !let_timers_run(500_000_000, expired) {
+                return Err("the timers never raised their signals");
             }
             let minute = [0u64, 0, 60, 0];
             if call(Syscall::Setitimer.raw(), a2(0, minute.as_ptr() as u64, 0)) != Some(0) {
@@ -2684,14 +2695,19 @@ fn smoke_abi_time_exec_deletes_posix_timers() -> TestResult {
             if exec(prog) != Some(ENOSYS) {
                 return Err("the exec did not reach the new image");
             }
-            if timer_left(alarm).is_ok() || timer_left(usr1[0] as u64).is_ok() {
+            if timer_left(alarm).is_ok() || timer_left(usr1).is_ok() {
                 return Err("a POSIX timer survived exec");
             }
             if pending(TIMER_SIGNAL) {
                 return Err("a deleted timer's signal reached the new program");
             }
-            if !pending(SIGUSR1) {
+            let usr1 = crate::handlers::sig_bit(SIGUSR1);
+            let sent = crate::handlers::sigwait_take_locked(shared, usr1);
+            if sent.and_then(|(_, info)| info).map(|info| info.value) != Some(7) {
                 return Err("exec dropped a signal another process had queued");
+            }
+            if pending(SIGUSR1) {
+                return Err("exec kept a deleted timer's signal behind a queued one");
             }
             if !queued(FAKE_TASK, None) {
                 return Err("exec stopped ITIMER_REAL");

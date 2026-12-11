@@ -412,17 +412,20 @@ pub struct SigDeliveryParams {
     /// without further interpretation.
     pub si_code: i32,
     /// `si_addr` (faulting address) for synchronous signals.
-    /// 0 for async signals where it has no meaning. The arch
-    /// only writes this when `SA_SIGINFO` is set.
+    /// `si_band` of a SIGPOLL and `si_overrun` of a timer's signal
+    /// also travel here. 0 for other async signals, where it has no
+    /// meaning. The arch only writes this when `SA_SIGINFO` is set.
     pub si_addr: u64,
     /// `si_pid` (sender pid) for user/queue-origin signals
     /// (`kill`/`tgkill`/`sigqueue`, i.e. `si_code <= 0`). The
     /// `si_addr` and `si_pid` unions OVERLAP at siginfo offset 16:
     /// the arch writes `si_pid` there for `si_code <= 0` and
     /// `si_addr` for fault codes (`si_code > 0`). 0 when unknown.
+    /// For a timer's signal it is the timer id (`si_timerid`).
     pub si_pid: u32,
     /// `si_value` (the `sigval` union) for queued signals
-    /// (`rt_sigqueueinfo` / `sigqueue`). 0 for everything else. The arch
+    /// (`rt_sigqueueinfo` / `sigqueue`) and a timer's (`sigev_value`).
+    /// 0 for everything else. The arch
     /// writes it at the `_sifields._rt.si_sigval` offset (24) of the
     /// user `siginfo_t` when `SA_SIGINFO` is set; harmless for other
     /// signals since that union slot is unused by them.
@@ -478,10 +481,16 @@ impl SigDeliveryParams {
             SiginfoLayout::Kill => {
                 info[16..20].copy_from_slice(&self.si_pid.to_ne_bytes());
             }
-            // SIL_RT / SIL_TIMER: an int pair @16 (si_pid+si_uid, or
-            // si_tid+si_overrun) then si_value @24.
-            SiginfoLayout::Rt | SiginfoLayout::Timer => {
+            // SIL_RT: si_pid @16, si_uid @20, si_value @24.
+            SiginfoLayout::Rt => {
                 info[16..20].copy_from_slice(&self.si_pid.to_ne_bytes());
+                info[24..32].copy_from_slice(&self.si_value.to_ne_bytes());
+            }
+            // SIL_TIMER: si_tid @16, si_overrun @20, si_value @24. The overrun
+            // comes in `si_addr`.
+            SiginfoLayout::Timer => {
+                info[16..20].copy_from_slice(&self.si_pid.to_ne_bytes());
+                info[20..24].copy_from_slice(&(self.si_addr as u32).to_ne_bytes());
                 info[24..32].copy_from_slice(&self.si_value.to_ne_bytes());
             }
         }
@@ -496,6 +505,7 @@ impl SigDeliveryParams {
         const FD: usize = 20;
         const TID: usize = 24;
         const BAND: usize = 28;
+        const OVERRUN: usize = 32;
         const STATUS: usize = 40;
         const INT: usize = 44;
         const PTR: usize = 48;
@@ -515,6 +525,7 @@ impl SigDeliveryParams {
             }
             SiginfoLayout::Timer => {
                 ssi[TID..TID + 4].copy_from_slice(&self.si_pid.to_ne_bytes());
+                ssi[OVERRUN..OVERRUN + 4].copy_from_slice(&(self.si_addr as u32).to_ne_bytes());
                 ssi[INT..INT + 4].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
                 ssi[PTR..PTR + 8].copy_from_slice(&self.si_value.to_ne_bytes());
             }

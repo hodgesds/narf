@@ -215,6 +215,7 @@ mod abi_tests;
 mod abi_thp_tests;
 mod abi_tid_lookup_tests;
 mod abi_time_tests;
+mod abi_timer_signal_tests;
 mod abi_truncate_unmap_tests;
 mod abi_tstamp_tests;
 mod abi_uaccess_tests;

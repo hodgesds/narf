@@ -77,14 +77,7 @@ pub(super) fn deliver(
             args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5,
         ]);
     }
-    put32(&mut bytes, 0, params.signum);
-    put32(&mut bytes, 8, params.si_code as u32);
-    if params.si_code <= 0 {
-        put32(&mut bytes, 16, params.si_pid);
-    } else {
-        put64(&mut bytes, 16, params.si_addr);
-    }
-    put64(&mut bytes, 24, params.si_value);
+    bytes[..UC].copy_from_slice(&params.siginfo_bytes());
     put64(&mut bytes, UC + 16, params.altstack_sp);
     put32(&mut bytes, UC + 24, if alternate { 1 } else { 0 });
     put64(&mut bytes, UC + 32, params.altstack_size);

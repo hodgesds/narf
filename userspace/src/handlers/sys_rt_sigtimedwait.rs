@@ -113,23 +113,9 @@ pub(crate) fn sys_rt_sigtimedwait(ctx: &mut dyn TrapContext) {
         clear_routing(uctx_opt);
         if info_out != 0 {
             // Build the 128-byte siginfo_t in kernel memory with the same
-            // union encoder the handler frames use (the SIGPOLL band rides in
-            // `si_addr`, as on the delivery path), then copy it out through
+            // union encoder the handler frames use, then copy it out through
             // the SMAP bracket.
-            let (si_code, si_value, si_pid, si_addr) =
-                queued.map_or((0, 0, 0, 0), |info| match info.poll_band {
-                    Some(band) => (info.code, info.value, band, u64::from(band)),
-                    None => (info.code, info.value, info.pid, 0),
-                });
-            let si = crate::SigDeliveryParams {
-                signum,
-                si_code,
-                si_value,
-                si_pid,
-                si_addr,
-                ..Default::default()
-            }
-            .siginfo_bytes();
+            let si = QueuedSiginfo::delivery(signum, queued).siginfo_bytes();
             // SAFETY: info_out != 0; copy_to_user range-validates + SMAP-brackets.
             let _ = unsafe { copy_to_user(info_out, &si) };
         }

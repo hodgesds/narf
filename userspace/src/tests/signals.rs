@@ -889,9 +889,8 @@ kernel_test_in!("userspace", smoke_userspace_signal_hook_slots_round_trip);
 fn smoke_userspace_itimer_real_check_due_irq_fires_and_rearms() -> TestResult {
     use crate::posix_timer::{
         __test_arm_itimer_real, __test_itimer_real_next_fire, __test_reset,
-        __test_signal_dequeued_at, itimer_real_check_due_irq,
+        __test_sigalrm_dequeued_at, itimer_real_check_due_irq,
     };
-    const SIGALRM: u32 = 14;
     __test_reset();
     let task = 0x1772_1772_u64;
     let now = 1_000_000_000_u64; // arbitrary monotonic point (1 s)
@@ -923,7 +922,7 @@ fn smoke_userspace_itimer_real_check_due_irq_fires_and_rearms() -> TestResult {
         __test_reset();
         return TestResult::Fail("a periodic timer ran on with its SIGALRM still pending");
     }
-    __test_signal_dequeued_at(task, SIGALRM, now);
+    __test_sigalrm_dequeued_at(task, now);
     if __test_itimer_real_next_fire(task) <= now {
         __test_reset();
         return TestResult::Fail("periodic timer did not re-arm to a future deadline");

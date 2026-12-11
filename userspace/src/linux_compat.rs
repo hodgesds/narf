@@ -137,22 +137,8 @@ impl FileOps for SignalFdFile {
             // Selection, payload ownership and the pending-bit update share
             // one queue transaction. Another consumer winning the race must
             // produce WouldBlock, never a fabricated payload-less SI_USER.
-            let (si_code, si_value, si_pid, si_addr) = match queued {
-                Some(info) => match info.poll_band {
-                    Some(band) => (info.code, info.value, band, u64::from(band)),
-                    None => (info.code, info.value, info.pid, 0),
-                },
-                None => (0, 0, 0, 0),
-            };
-            let ssi = crate::SigDeliveryParams {
-                signum,
-                si_code,
-                si_value,
-                si_pid,
-                si_addr,
-                ..Default::default()
-            }
-            .signalfd_siginfo_bytes();
+            let ssi =
+                crate::handlers::QueuedSiginfo::delivery(signum, queued).signalfd_siginfo_bytes();
             buf[..SIGNALFD_SIGINFO_LEN].copy_from_slice(&ssi);
             Ok(SIGNALFD_SIGINFO_LEN)
         })

@@ -225,8 +225,8 @@ pub struct user_regs_struct {
     pub pstate: u64,
 }
 
-/// A dequeued signal's queued payload: `(si_code, si_value, si_pid)`.
-pub type StopPayload = (i32, u64, u32);
+/// A dequeued signal's siginfo.
+pub type StopPayload = crate::handlers::QueuedSiginfo;
 
 #[derive(Debug, Default)]
 pub struct PtraceRegistry {
@@ -238,9 +238,9 @@ pub struct PtraceRegistry {
     pub stop_signal: BTreeMap<u64, u32>,
     /// Maps tracee Process ID -> signal bypass mask (signal number -> bypass)
     pub signal_bypass: BTreeMap<u64, u64>,
-    /// Maps tracee Process ID -> the queued payload `(si_code, si_value,
-    /// si_pid)` of the signal its current signal-delivery stop dequeued,
-    /// redelivered with it if the tracer resumes with the same signal.
+    /// Maps tracee Process ID -> the siginfo of the signal its current
+    /// signal-delivery stop dequeued, redelivered with it if the tracer
+    /// resumes with the same signal.
     pub stop_payload: BTreeMap<u64, StopPayload>,
     /// Maps tracee Process ID -> next syscall-stop phase (PTRACE_SYSCALL).
     pub syscall_stop: BTreeMap<u64, SyscallStopPhase>,
@@ -782,11 +782,9 @@ pub fn ptrace_intercept_signal_info(
                 else {
                     return false;
                 };
-                let payload =
-                    queued.map(|info| (info.code, info.value, info.poll_band.unwrap_or(info.pid)));
                 (
                     crate::handlers::ptrace_signal_siginfo(signum, queued),
-                    payload,
+                    queued,
                 )
             }
         };
@@ -1717,9 +1715,9 @@ pub fn sys_ptrace(ctx: &mut dyn TrapContext) {
                 // `ptrace_signal`: resuming with the stop's own signal delivers
                 // it with its original siginfo (a sigqueue value, SIGCHLD's
                 // status); any other signal is a new one from the tracer.
-                if let Some((sig, Some((code, value, sender)))) = stopped_with {
+                if let Some((sig, Some(info))) = stopped_with {
                     if sig == data as u32 {
-                        let _ = crate::handlers::store_sigqueue_info(tid, sig, code, value, sender);
+                        crate::handlers::requeue_siginfo(tid, sig, info);
                     }
                 }
                 set_ptrace_signal_bypass(pid, data as u32);
