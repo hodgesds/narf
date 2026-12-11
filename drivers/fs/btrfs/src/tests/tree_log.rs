@@ -1006,15 +1006,14 @@ kernel_test_in!(
 fn replays_logs_in_two_subvolumes() -> Result<(), &'static str> {
     let device = writable_sparse(FIXTURE_LAPTOP_SPARSE);
     let vol = mount(&device)?;
-    // `mount_subvol` takes the async `BlockDevice`; the sync test device
-    // goes through the `SyncBlock` adapter, as `mount` does above.
-    let async_dev =
-        narf_block::SyncBlock::new(device.clone() as Arc<dyn narf_block::BlockDeviceSync>);
-    let home = match poll_once(BtrfsVolume::mount_subvol(
-        async_dev.clone(),
-        DomainId::DRIVER_0,
-        true,
+    // Both views over the one core, as production mounts of one filesystem
+    // are (the registry hands out views; a second `BtrfsVolume::mount` of
+    // the same device would be a second writer with its own batch, log
+    // state and allocator, and its log sync would clobber the first's).
+    let home = match poll_once(BtrfsVolume::mount_view(
+        vol.core(),
         Some(crate::volume::Subvol::Name("home".into())),
+        false,
     )) {
         Some(Ok(v)) => v,
         _ => return Err("home subvolume did not mount"),
@@ -1033,11 +1032,10 @@ fn replays_logs_in_two_subvolumes() -> Result<(), &'static str> {
     }
     let crashed = after_crash(&device)?;
     holds(&crashed, &lookup(&crashed, "in-root.bin")?, &model_a)?;
-    let home_again = match poll_once(BtrfsVolume::mount_subvol(
-        async_dev,
-        DomainId::DRIVER_0,
-        true,
+    let home_again = match poll_once(BtrfsVolume::mount_view(
+        crashed.core(),
         Some(crate::volume::Subvol::Name("home".into())),
+        false,
     )) {
         Some(Ok(v)) => v,
         _ => return Err("home subvolume did not remount after replay"),
@@ -1081,12 +1079,19 @@ fn replays_a_log_naming_a_snapshot_shared_extent() -> Result<(), &'static str> {
     ) {
         return Err("snapshot failed");
     }
-    let snap_dir = poll_once(root.lookup_dir_async("snap"))
-        .and_then(|r| r.ok())
-        .ok_or("snapshot directory missing")?;
-    let snap_file = poll_once(snap_dir.lookup_async("shared.bin"))
-        .and_then(|r| r.ok())
-        .ok_or("snapshot file missing")?;
+    // A view over the same core rooted at the snapshot: a directory node
+    // reached by descending into a nested subvolume is read-only in this
+    // driver (only a mounted subvolume is writable), so the snapshot's
+    // file is written through its mount, as production does.
+    let snap = match poll_once(BtrfsVolume::mount_view(
+        vol.core(),
+        Some(crate::volume::Subvol::Name("snap".into())),
+        false,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return Err("snapshot subvolume did not mount"),
+    };
+    let snap_file = lookup(&snap, "shared.bin")?;
     if !matches!(
         poll_once(file.set_xattr("user.origin", b"root", 0)),
         Some(Ok(()))
@@ -1107,13 +1112,15 @@ fn replays_a_log_naming_a_snapshot_shared_extent() -> Result<(), &'static str> {
     }
     let crashed = after_crash(&device)?;
     holds(&crashed, &lookup(&crashed, "shared.bin")?, &model)?;
-    let snap_dir = poll_once(crashed.root().lookup_dir_async("snap"))
-        .and_then(|r| r.ok())
-        .ok_or("snapshot directory missing after replay")?;
-    let snap_file = poll_once(snap_dir.lookup_async("shared.bin"))
-        .and_then(|r| r.ok())
-        .ok_or("snapshot file missing after replay")?;
-    holds(&crashed, &snap_file, &model)
+    let snap_again = match poll_once(BtrfsVolume::mount_view(
+        crashed.core(),
+        Some(crate::volume::Subvol::Name("snap".into())),
+        false,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return Err("snapshot subvolume did not remount after replay"),
+    };
+    holds(&snap_again, &lookup(&snap_again, "shared.bin")?, &model)
 }
 
 fn smoke_btrfs_fsync_log_replays_a_snapshot_shared_extent() -> TestResult {
@@ -1206,10 +1213,18 @@ fn falls_back_for_a_subvolume_created_in_this_transaction() -> Result<(), &'stat
     ) {
         return Err("subvolume creation failed");
     }
-    let child_dir = poll_once(vol.root().lookup_dir_async("child"))
-        .and_then(|r| r.ok())
-        .ok_or("new subvolume directory missing")?;
-    let file = create(&child_dir, "inner.bin")?;
+    // Through a mounted view of the child, as production writes it: a
+    // directory node reached by descending into a nested subvolume is
+    // read-only in this driver.
+    let child = match poll_once(BtrfsVolume::mount_view(
+        vol.core(),
+        Some(crate::volume::Subvol::Name("child".into())),
+        false,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return Err("new subvolume did not mount"),
+    };
+    let file = create(&child.root(), "inner.bin")?;
     put(&file, 0, b"born in this transaction")?;
     let (commits, syncs) = counters(&vol);
     fsync(&file)?;
@@ -1249,7 +1264,9 @@ fn falls_back_when_a_name_is_displaced() -> Result<(), &'static str> {
     if counters(&vol) != (commits + 1, syncs) || log_root(&device) != 0 {
         return Err("fsync of a file under a displaced name did not commit");
     }
-    let crashed = after_crash(&device)?;
+    // The fallback committed, so there is no log to replay: the crash
+    // image mounts on the committed trees alone.
+    let crashed = mount(&crash_image(&device))?;
     holds(&crashed, &lookup(&crashed, "x")?, model)?;
     holds(&crashed, &lookup(&crashed, "y")?, b"first")
 }
