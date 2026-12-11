@@ -1892,8 +1892,9 @@ Explicit affinity requests and their descendants inherit the requested mask.
 Native boot-init/getty/shell placement pins stay per-task and do not restrict
 their workload descendants to the BSP.
 `SCHED_DEADLINE` requires separate EDF/CBS implementation and is unsupported.
-Linux PI-futex ownership/wakeup support still lacks priority boosting (the
-existing `userspace` LINUX-GAP); RT mutex inheritance is a separate contract.
+The priority that a waiter for a PI futex lends the owner comes in through the
+same setter (`userspace` `rt_mutex_setprio`); RT mutex inheritance is a separate
+contract.
 
 ## 4. Invariants & safety properties
 

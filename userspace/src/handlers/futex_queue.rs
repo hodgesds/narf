@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! FIFO bucket queue with reusable, generation-checked waiter slots.
+//! Bucket queue with reusable, generation-checked waiter slots. Whoever inserts
+//! a waiter says where: at the end, or before another one.
 //!
 //! Links are slot indexes, so growing the arena cannot invalidate them.
 //! The owning futex bucket lock serializes every operation. A saved handle
@@ -97,23 +98,23 @@ impl<T> Queue<T> {
     }
 
     pub(super) fn push_back(&mut self, value: T) -> Handle {
-        self.push_behind(value, |_| true)
+        self.insert(value, self.tail, None)
     }
 
-    /// Insert before those at the end that do not go `first`.
-    pub(super) fn push_behind(&mut self, value: T, first: impl Fn(&T) -> bool) -> Handle {
-        let mut prev = self.tail;
-        while let Some(index) = prev {
+    /// Insert before the first one that is `later`, or at the end.
+    pub(super) fn push_before(&mut self, value: T, later: impl Fn(&T) -> bool) -> Handle {
+        let (mut prev, mut next) = (None, self.head);
+        while let Some(index) = next {
             let slot = &self.slots[index];
-            if first(slot.value.as_ref().expect("futex queue link")) {
+            if later(slot.value.as_ref().expect("futex queue link")) {
                 break;
             }
-            prev = slot.prev;
+            (prev, next) = (next, slot.next);
         }
-        let next = match prev {
-            Some(prev) => self.slots[prev].next,
-            None => self.head,
-        };
+        self.insert(value, prev, next)
+    }
+
+    fn insert(&mut self, value: T, prev: Option<usize>, next: Option<usize>) -> Handle {
         self.arrivals += 1;
         let arrival = self.arrivals;
         let index = if let Some(index) = self.free {

@@ -216,8 +216,11 @@ static SCHED_STATE_TABLE: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, S
 static SCHED_STATE_ROWS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn sched_param_init() {
-    *SCHED_STATE_TABLE.lock() = Some(BTreeMap::new());
+    let rows = SCHED_STATE_TABLE.lock().replace(BTreeMap::new());
     SCHED_STATE_ROWS.store(0, Ordering::Release);
+    for task in rows.unwrap_or_default().into_keys() {
+        crate::futex_pi::set_normal_priority(task, 0);
+    }
 }
 
 #[doc(hidden)]
@@ -247,6 +250,8 @@ fn write_sched_state(task: u64, state: SchedState) {
         // Publish the row before lock-free readers may consult the map.
         SCHED_STATE_ROWS.fetch_add(1, Ordering::Release);
     }
+    drop(g);
+    crate::futex_pi::set_normal_priority(task, state.rt_priority as u8);
 }
 
 /// The real-time priority that `task` runs at, its own or the one it inherited
@@ -285,13 +290,8 @@ fn sched_state_release(task: u64, parks: bool) {
     if !parks {
         narf_scheduler::release_user_scheduling(narf_scheduler::TaskId(task));
     }
-    if SCHED_STATE_ROWS.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    if let Some(m) = SCHED_STATE_TABLE.lock().as_mut() {
-        if m.remove(&task).is_some() {
-            SCHED_STATE_ROWS.fetch_sub(1, Ordering::Release);
-        }
+    if SCHED_STATE_ROWS.load(Ordering::Acquire) != 0 {
+        write_sched_state(task, SchedState::DEFAULT);
     }
 }
 

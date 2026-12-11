@@ -1895,27 +1895,34 @@ signed and, like Linux's dequeue-before-limit check, wake at most one matching
 waiter when that count is zero or negative. The separate futex2 `futex_wake`
 syscall keeps its strict zero-count no-op after address and mask validation;
 a negative count still selects at most one matching waiter.
-By default, matching waiters are selected in FIFO registration order, independent of task
-IDs. Refreshing a queued waker keeps its position; cancellation unlinks that
-registration, and a new registration joins the tail. Bitset filtering preserves
-the order of skipped waiters. Each hash bucket owns a FIFO list in a reusable
+By default, matching waiters are selected in queue order, independent of task
+IDs. As in Linux (`__futex_queue`), tasks with a real-time policy wait in front,
+by priority, all others behind them, and equals in the order in which they came.
+What counts is the task's own priority when it goes to sleep, without what a PI
+futex lends it; a change after that does not move the waiter. This holds for
+every wait: `FUTEX_WAIT`, `FUTEX_WAIT_BITSET`, `futex_wait`, `futex_waitv`, the
+PI operations, and the i386 entry points. The priority is read from the task
+itself, without a lock (`futex_pi::normal_priority`).
+Refreshing a queued waker keeps its position; cancellation unlinks that
+registration. Bitset filtering preserves
+the order of skipped waiters. Each hash bucket owns one list in a reusable
 slot arena, without per-key or per-task waiter trees. Links are direct slot
-indexes. Enqueue is amortized O(1), and removing a known handler-driven waiter
-is O(1); wake selection scans matching keys and bitsets within one bucket.
+indexes. Enqueue is amortized O(1) for a task without a real-time policy, and
+for others a walk over the real-time waiters in front of it. Removing a known
+handler-driven waiter is O(1); wake selection scans matching keys and bitsets
+within one bucket.
 Legacy park-loop registration/refresh searches that bucket by task identity.
 Requeue merges a duplicate legacy registration for the same task/key in place.
 Generation-checked handles prevent stale cancellation from removing a reused
 slot. A requeue updates the saved key and handle under both bucket locks;
-unqueue revalidates that location after locking. Cross-bucket movers append in
-source order; same-bucket movers keep their positions, matching Linux. The
+unqueue revalidates that location after locking. A cross-bucket mover goes where
+its priority belongs, behind its equals; same-bucket movers keep their
+positions, matching Linux. The
 single-word wait stores its location inline; vector waits allocate a location
-array. Bucket arenas retain their high-water capacity for reuse. A
-`FUTEX_WAIT_REQUEUE_PI` joins the queue by its own real-time priority and then by
-arrival, as every waiter does in Linux (`__futex_queue`). All others count as
-priority 0 here, so RT-priority ordering of plain waiters remains a Linux
-compatibility gap. Each bucket counts the arrivals, and each entry has its
-number, so a requeue that has to sleep between two waiters moves only those that
-were there when it compared the word.
+array. Bucket arenas retain their high-water capacity for reuse. Each bucket
+counts the arrivals, and each entry has its number, so a requeue that has to
+sleep between two waiters moves only those that were there when it compared the
+word.
 
 An absolute timeout of any futex wait belongs to its clock: when
 `CLOCK_REALTIME` is set, the deadline moves with it (Linux `futex_setup_timer`).
@@ -1925,14 +1932,15 @@ same expiry on the same clock (`futex_wait_restart`).
 `narf_userspace::futex_policy::FutexWakePolicy` supplies an optional ordinary
 wake ordering: `name() -> &'static str` and
 `rank(FutexWaiterInfo { task_id, wait_index }) -> i64`. Higher ranks are selected
-first, with FIFO ties. IDs are kernel task IDs; `wait_index` is `None` for a
+first, with ties in queue order. IDs are kernel task IDs; `wait_index` is `None` for a
 legacy park registration and the zero-based wait-vector index otherwise.
 Ranking runs only on exact-key, bitset-eligible registrations under the bucket
 lock, with IRQs disabled. Implementations must be bounded, allocation-free and
 nonblocking; they must not enter scheduler, futex, or configuration operations.
 Policies may read their own immutable/atomic metadata. Cross-CPU raw virtual
 runtime is not a comparable rank; a lag policy needs normalized scheduler
-metadata. This interface does not implement PI or RT-priority parity.
+metadata. A selected policy takes precedence over the real-time priorities, and
+the PI operations do not ask it.
 
 `register_policy(&Cap<SchedPolicy, Grant>, impl FutexWakePolicy)` registers a
 kernel implementation; `select_policy(&Cap<SchedPolicy, Grant>, name)` selects
@@ -3849,7 +3857,14 @@ before a vfork parent resumes.
 A contended PI futex has a state in the kernel (`futex_pi`, Linux
 `kernel/futex/pi.c`): its owner, and its waiters by priority and then by
 arrival. The owner runs at least at the real-time priority of its first waiter
-(`futex_pi::boost_of`), and so does whoever that owner waits for. A lock request
+(`futex_pi::boost_of`), and so does whoever that owner waits for.
+`SCHED_DEADLINE` has no part in this, because no task can have that policy:
+`sched_setattr` refuses it (`EOPNOTSUPP`). Linux ranks such waiters in front of
+all real-time ones, by absolute deadline, and lends the owner the waiter's
+deadline entity (`dl.pi_se` in `rt_mutex_setprio`). For that the scheduler would
+need a deadline class for user tasks, runtime, period and current absolute
+deadline per task, their replenishment and throttling (CBS), and a pick by
+earliest deadline. A lock request
 that would close a circle of owners and waiters is `EDEADLK`. The word names the
 owner whenever the state does: both change under a mutex of this one futex,
 because a user access may sleep here, where Linux holds spinlocks with page

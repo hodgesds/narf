@@ -13317,6 +13317,10 @@ enum FutexPi {
 
 struct FutexWaiter {
     key: FutexKey,
+    /// The `prio` of `futex_q::list`, the other way round: the real-time
+    /// priority of the task when it began to wait, 0 for none
+    /// ([`crate::futex_pi::normal_priority`]).
+    priority: u8,
     tid: u64,
     slot: u32,
     waker: core::task::Waker,
@@ -13328,15 +13332,6 @@ struct FutexWaiter {
 impl FutexWaiter {
     fn is_pi(&self) -> bool {
         !matches!(self.pi, FutexPi::None)
-    }
-
-    /// Its place in the queue goes by this, then by arrival. Only a
-    /// FUTEX_WAIT_REQUEUE_PI has one.
-    fn priority(&self) -> u8 {
-        match &self.pi {
-            FutexPi::Requeue(waiter) => waiter.priority(),
-            _ => 0,
-        }
     }
 
     fn mark_woken(&self) {
@@ -13400,6 +13395,17 @@ impl FutexWaitQueue {
     const fn new() -> Self {
         Self { entries: futex_queue::Queue::new(), policy: None }
     }
+
+    /// `__futex_queue`: real-time tasks wait in front, by priority, and all
+    /// others behind them. Equals keep the order in which they came. What takes
+    /// waiters off the queue starts at the front and need not know. A change of
+    /// the task's priority does not move it.
+    fn queue(&mut self, waiter: FutexWaiter) -> futex_queue::Handle {
+        match waiter.priority {
+            0 => self.entries.push_back(waiter),
+            priority => self.entries.push_before(waiter, |other| other.priority < priority),
+        }
+    }
 }
 
 impl core::ops::Deref for FutexWaitQueue {
@@ -13445,7 +13451,7 @@ fn futex_waiter_info(waiter: &FutexWaiter) -> crate::futex_policy::FutexWaiterIn
     }
 }
 
-// Keep the FIFO scan in its caller; custom ranking must not add its call
+// Keep the plain scan in its caller; custom ranking must not add its call
 // frame and register spills to every ordinary single wake.
 #[inline(always)]
 fn futex_select_waiter(
@@ -13481,8 +13487,8 @@ fn futex_select_ranked_waiter(
 }
 
 /// Custom multi-wakes rank each eligible waiter once, then sort by rank and
-/// arrival position. This avoids repeated O(n) selection for each wake. The
-/// default FIFO path retains its one-pass scan and existing allocation shape.
+/// queue position. This avoids repeated O(n) selection for each wake. The
+/// default path retains its one-pass scan and existing allocation shape.
 #[inline(always)]
 fn futex_take_wake_waiters(
     queue: &mut FutexWaitQueue,
@@ -13615,9 +13621,10 @@ pub(crate) fn futex_register_waiter_key_bitset_gen(
     waker: core::task::Waker,
     bitset: u32,
 ) -> u64 {
+    let priority = crate::futex_pi::normal_priority(task_id);
     let mut queue = futex_wait_bucket(key).values.lock();
     // The legacy re-execute park identifies its registration by task rather
-    // than a saved handle. Refresh it in place, preserving arrival order.
+    // than a saved handle. Refresh it in place, preserving its position.
     let existing = queue.iter().find(|(_, w)| {
         w.key == key && w.tid == task_id && w.slot == FUTEX_PARK_SLOT
     }).map(|(handle, _)| handle);
@@ -13626,8 +13633,9 @@ pub(crate) fn futex_register_waiter_key_bitset_gen(
         waiter.waker = waker;
         waiter.bitset = bitset;
     } else {
-        queue.push_back(FutexWaiter {
-            key, tid: task_id, slot: FUTEX_PARK_SLOT, waker, bitset, pi: FutexPi::None, q: None,
+        queue.queue(FutexWaiter {
+            key, priority, tid: task_id, slot: FUTEX_PARK_SLOT, waker, bitset,
+            pi: FutexPi::None, q: None,
         });
     }
     // Still under the bucket lock: the generation as of the moment this
@@ -13690,6 +13698,7 @@ pub(crate) fn futex_top_waiter(key: FutexKey) -> FutexTopWaiter {
 fn futex_queue_pi_as(key: FutexKey, task: u64, pi: FutexPi) {
     let waiter = FutexWaiter {
         key,
+        priority: crate::futex_pi::normal_priority(task),
         tid: task,
         slot: FUTEX_PI_SLOT,
         waker: core::task::Waker::noop().clone(),
@@ -13697,9 +13706,7 @@ fn futex_queue_pi_as(key: FutexKey, task: u64, pi: FutexPi) {
         pi,
         q: None,
     };
-    let priority = waiter.priority();
-    let mut queue = futex_wait_bucket(key).values.lock();
-    queue.push_behind(waiter, |other| other.priority() >= priority);
+    futex_wait_bucket(key).values.lock().queue(waiter);
 }
 
 /// [`futex_queue_pi_as`] for a `task` that waits for the PI futex `key`.
@@ -13716,14 +13723,49 @@ pub(crate) fn futex_queue_requeue_pi(
     futex_queue_pi_as(key, task, FutexPi::Requeue(waiter));
 }
 
+fn futex_find_pi(queue: &FutexWaitQueue, key: FutexKey, task: u64) -> Option<futex_queue::Handle> {
+    let mut waiters = queue.iter();
+    let entry = waiters.find(|(_, w)| w.is_pi() && w.key == key && w.tid == task);
+    entry.map(|(handle, _)| handle)
+}
+
 /// `futex_unqueue_pi`: undo [`futex_queue_pi`] or [`futex_queue_requeue_pi`].
 pub(crate) fn futex_unqueue_pi(key: FutexKey, task: u64) {
     let mut queue = futex_wait_bucket(key).values.lock();
-    let entry = queue.iter().find(|(_, w)| w.is_pi() && w.key == key && w.tid == task);
-    let handle = entry.map(|(handle, _)| handle);
+    let handle = futex_find_pi(&queue, key, task);
     let waiter = handle.and_then(|handle| queue.remove(handle));
     drop(queue);
     drop(waiter);
+}
+
+/// `requeue_futex`: the FUTEX_WAIT_REQUEUE_PI of `task` on `key` waits for the PI
+/// futex `key2` from now on. Nothing happens if the executor dropped it.
+pub(crate) fn futex_requeue_pi(key: FutexKey, key2: FutexKey, task: u64) {
+    let mut queue = futex_wait_bucket(key).values.lock();
+    let Some(handle) = futex_find_pi(&queue, key, task) else {
+        return;
+    };
+    let same_bucket = futex_bucket_index(key) == futex_bucket_index(key2);
+    let before = if same_bucket {
+        // As in [`futex_requeue_same_bucket`].
+        let waiter = queue.get_mut(handle).expect("futex queue link");
+        waiter.key = key2;
+        let before = core::mem::replace(&mut waiter.pi, FutexPi::Locker);
+        queue.renew_arrival(handle);
+        drop(queue);
+        before
+    } else {
+        let mut waiter = queue.remove(handle).expect("futex queue link");
+        drop(queue);
+        waiter.key = key2;
+        let before = core::mem::replace(&mut waiter.pi, FutexPi::Locker);
+        futex_wait_bucket(key2).values.lock().queue(waiter);
+        before
+    };
+    // Perhaps the last use of the [`RequeueWaiter`], so not under the lock.
+    //
+    // [`RequeueWaiter`]: crate::futex_pi::RequeueWaiter
+    drop(before);
 }
 
 /// How many waiters have arrived at `key`'s bucket so far.
@@ -13905,10 +13947,10 @@ fn futex_insert_waiters(
         waiter.key = key;
         let duplicate = futex_legacy_duplicate(queue, &waiter);
         let handle = if let Some(handle) = duplicate {
-            *queue.get_mut(handle).expect("legacy futex registration") = waiter;
+            futex_replace_duplicate(queue, handle, waiter);
             handle
         } else {
-            queue.push_back(waiter)
+            queue.queue(waiter)
         };
         futex_retarget_waiter(queue.get(handle).expect("futex queue link"), handle, &mut retarget);
     }
@@ -13930,8 +13972,19 @@ fn futex_legacy_duplicate(
     }).map(|(handle, _)| handle)
 }
 
+/// `waiter` takes the place of its task's other registration. That goes with the
+/// priority which it was queued by.
+fn futex_replace_duplicate(
+    queue: &mut FutexWaitQueue,
+    handle: futex_queue::Handle,
+    waiter: FutexWaiter,
+) {
+    let other = queue.get_mut(handle).expect("legacy futex registration");
+    *other = FutexWaiter { priority: other.priority, ..waiter };
+}
+
 /// Linux keeps a node in place when both keys hash to the same bucket.
-/// This also prevents requeue-to-self from rotating the FIFO.
+/// This also prevents requeue-to-self from rotating the queue.
 fn futex_requeue_same_bucket(
     queue: &mut FutexWaitQueue,
     key: FutexKey,
@@ -13964,7 +14017,7 @@ fn futex_requeue_same_bucket(
         let target = if let Some(target) = duplicate {
             let mut waiter = queue.remove(handle).expect("futex queue link");
             waiter.key = key2;
-            *queue.get_mut(target).expect("legacy futex registration") = waiter;
+            futex_replace_duplicate(queue, target, waiter);
             target
         } else {
             queue.get_mut(handle).expect("futex queue link").key = key2;
@@ -14328,6 +14381,7 @@ fn futex_queue(
     bitset: u32,
     q: &alloc::sync::Arc<FutexQ>,
 ) {
+    let priority = crate::futex_pi::normal_priority(tid);
     let mut queue = futex_wait_bucket(key).values.lock();
     let mut location = q.location(idx).lock();
     assert_eq!(location.key, key);
@@ -14339,8 +14393,9 @@ fn futex_queue(
         return;
     }
     q.entry(idx).woken.store(false, Ordering::Relaxed);
-    location.handle = Some(queue.push_back(FutexWaiter {
-        key, tid, slot: idx as u32 + 1, waker, bitset, pi: FutexPi::None, q: Some(q.clone()),
+    location.handle = Some(queue.queue(FutexWaiter {
+        key, priority, tid, slot: idx as u32 + 1, waker, bitset, pi: FutexPi::None,
+        q: Some(q.clone()),
     }));
 }
 
