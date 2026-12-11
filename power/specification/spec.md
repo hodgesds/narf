@@ -2852,6 +2852,18 @@ is_running_low_on_battery()` when policy enables it. The §3.3
 production-S3 arm/validated gates are unchanged: the service
 requests suspend, the core still decides.
 
+Each discovered SBS pack also exposes a read-only
+`/sys/class/power_supply/SBS<slot>/` interface (Refs #2747).
+The serial is four lowercase hex digits; manufacture year/month/day are
+decimal. Live properties report temperature in tenths of a degree Celsius,
+time-to-empty (now/average) and average time-to-full in seconds, signed
+average current and charge-current limit in µA, charge-voltage limit in µV,
+and capacity error margin in percent. Like Linux's SBS sysfs ABI, the time
+attributes convert the entire unsigned word (including 0xffff); this does
+not change the internal snapshot's unavailable-time convention. Optional
+registers are read on demand: a failed read returns EIO for that attribute
+and omits the corresponding uevent field, without rejecting the pack.
+
 The temperature providers are registered by the hwmon crate,
 not the platform composition: `narf-drivers-hwmon`'s
 `hwmon-power-providers` initcall (Stage::Late) fills

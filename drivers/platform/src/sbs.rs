@@ -432,7 +432,7 @@ impl SbsInfo {
             design_capacity_warning: self.capacity_alarm,
             design_capacity_low: self.capacity_alarm,
             model_number: self.device_name.clone(),
-            serial_number: alloc::format!("{}", self.serial_number),
+            serial_number: alloc::format!("{:04x}", self.serial_number),
             battery_type: String::from(canonical_technology_name(&self.device_chemistry)),
             oem_info: self.manufacturer_name.clone(),
         }
@@ -938,6 +938,9 @@ pub fn discover<T: SbsTransport>(transport: Arc<T>, sbs_count: u8) -> SbsSubsyst
 
 // ── Production wiring ───────────────────────────────────────────
 
+#[path = "sbs_pack_supply.rs"]
+mod pack_supply;
+
 static SUBSYSTEM: IrqSafeSpinLock<Option<SbsSubsystem<IchSmbusTransport>>> =
     IrqSafeSpinLock::new(None);
 
@@ -1056,6 +1059,7 @@ pub fn init() {
     const NAMES: &[&str] = &["SBS0", "SBS1", "SBS2", "SBS3"];
     for bat in sub.batteries() {
         let name = NAMES.get(bat.slot() as usize).copied().unwrap_or("SBSX");
+        pack_supply::publish(&dev.path, name, bat.slot(), bat.info());
         register_source(Arc::new(SbsPowerSource {
             slot: bat.slot(),
             name,
@@ -1505,7 +1509,7 @@ mod tests {
             "mapped capacities"
         );
         check!(binfo.model_number == "NARFBOOK-1", "mapped model");
-        check!(binfo.serial_number == "4660", "mapped serial");
+        check!(binfo.serial_number == "1234", "mapped hexadecimal serial");
         check!(binfo.battery_type == "Li-ion", "mapped chemistry");
         check!(binfo.oem_info == "SBS-IF", "mapped oem");
         check!(
