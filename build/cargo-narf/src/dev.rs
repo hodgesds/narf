@@ -9191,6 +9191,8 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         ("process_timers_smoke", "process-timers-ok"),
         // A thread's /proc files, soft-dirty, PI owner death, lock deadlocks.
         ("proc_task_smoke", "proc-task-ok"),
+        // A condition variable whose mutex is a PI futex.
+        ("requeue_pi_smoke", "requeue-pi-ok"),
         ("sched_smoke", "sched-ok"),
         ("mcore_smoke", "mcore-ok"),
         ("sync_smoke", "sync-ok"),
