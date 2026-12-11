@@ -147,9 +147,8 @@ fn dispatch_irq(frame: &mut TrapFrame) {
     let tick = intid == narf_interrupts::aarch64::TIMER_PPI;
     if tick {
         narf_userspace::handlers::realtime_watchdog_tick();
-        if frame.spsr & 0xF == 0 {
-            narf_userspace::handlers::timer_tick_raise_due_signals();
-        }
+        // In EL1 too: nothing else samples the CPU-clock itimers.
+        narf_userspace::handlers::timer_tick_raise_due_signals();
     }
     // An EL0 CPU-bound RT thread must receive its watchdog signal even without
     // making another syscall. EOI and interrupt accounting completed above.

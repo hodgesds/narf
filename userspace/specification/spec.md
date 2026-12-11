@@ -3204,6 +3204,10 @@ stime), CPU itimers, RLIMIT_CPU (thread-group total) and the perf task clock
 all read these. Off-CPU time of a parked or preempted task, interrupt time and
 idle are never charged.
 
+The CPU itimers (`ITIMER_VIRTUAL`, `ITIMER_PROF`) are sampled by the timer tick
+and nowhere else, in user and kernel mode alike (Linux `run_posix_cpu_timers`),
+so each raises at most one signal per tick however short its period.
+
 `handlers::proc_thread_sched_snapshot(visible_tid)` resolves a thread in the
 reader's PID namespace and returns the same `ProcSchedSnapshot` used by the
 process scheduler files, using the thread's own TaskId. The cold

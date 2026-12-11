@@ -2327,11 +2327,11 @@ fn itimer_now_for(task: u64, which: usize) -> u64 {
     }
 }
 
-/// Timer-tick / syscall-exit check of the CURRENT task's CPU itimers —
-/// what makes `setitimer(ITIMER_VIRTUAL/PROF)` actually fire. Mirrors
-/// Linux's `run_posix_cpu_timers`: sampled from the tick in the running
-/// task's own context, because a CPU clock only advances while its task
-/// runs (a parked owner needs no pump — its deadline cannot come due).
+/// Timer-tick check of the CURRENT task's CPU itimers — what makes
+/// `setitimer(ITIMER_VIRTUAL/PROF)` actually fire. Mirrors Linux's
+/// `run_posix_cpu_timers`: sampled from the tick, in user or kernel mode, in
+/// the running task's own context, because a CPU clock only advances while its
+/// task runs (a parked owner needs no pump — its deadline cannot come due).
 ///
 /// Alloc-free and IRQ-safe: one acquire load when nobody profiles, then a
 /// try-read of the CPU counters and an `IrqSafeSpinLock`ed slot advance;

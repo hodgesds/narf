@@ -1409,6 +1409,110 @@ fn smoke_abi_time_setitimer_pos() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_time_setitimer_pos);
 
+/// Run `body` with a 1 µs ITIMER_PROF armed for the harness task and its CPU
+/// clock already past it.
+fn with_expired_itimer_prof(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+    with_setup(|| {
+        let period: [i64; 4] = [0, 1, 0, 1];
+        if call(Syscall::Setitimer.raw(), a2(2, period.as_ptr() as u64, 0)) != Some(0) {
+            return Err("setitimer(ITIMER_PROF) should return 0");
+        }
+        let outcome = if crate::task::__test_add_cpu_ns(FAKE_TASK, 1_000_000, 0) {
+            body()
+        } else {
+            Err("the harness task has no CPU-time account")
+        };
+        // Later tests run as the same task.
+        let _ = call(Syscall::Setitimer.raw(), a2(2, 0, 0));
+        outcome
+    })
+}
+
+fn sigprof_pending() -> bool {
+    crate::handlers::signal_pending_of(FAKE_TASK) & crate::handlers::sig_bit(27) != 0
+}
+
+/// Only the tick samples the CPU-clock itimers (`run_posix_cpu_timers`).
+/// Sampled on the way out of a syscall, a period shorter than the handler's
+/// own work was due again at its `rt_sigreturn`, so the handler ran back to
+/// back and the interrupted program never did.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_time_itimer_prof_not_sampled_at_syscall_exit() -> TestResult {
+    const HANDLER: u64 = 0xDEAD_BEEF;
+    with_expired_itimer_prof(|| {
+        crate::handlers::__test_set_sigaction_flags(
+            FAKE_TASK,
+            27,
+            HANDLER,
+            crate::handlers::SA_RESTART | crate::handlers::SA_NODEFER,
+        );
+        let mut user_stack = [0u8; 2048];
+        let mut state = narf_scheduler::UserState {
+            rax: Syscall::Yield.raw() as u64,
+            rip: 0x4000,
+            rflags: 0x202,
+            rsp: user_stack.as_mut_ptr() as u64 + user_stack.len() as u64,
+            valid: 1,
+            ..Default::default()
+        };
+        let mut syscall = || {
+            crate::kernel_syscall_entry_plain_with_state(
+                Syscall::Yield.raw(),
+                &SyscallArgs::default(),
+                &mut state as *mut _ as *mut u8,
+            );
+            state.rip
+        };
+        if syscall() != 0x4000 || sigprof_pending() {
+            return Err("a syscall exit raised SIGPROF without a tick");
+        }
+        crate::handlers::timer_tick_raise_due_signals();
+        if !sigprof_pending() {
+            return Err("the tick did not raise SIGPROF for an expired ITIMER_PROF");
+        }
+        if syscall() != HANDLER {
+            return Err("the tick's SIGPROF was not delivered at the next syscall exit");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_time_itimer_prof_not_sampled_at_syscall_exit
+);
+
+/// A tick that interrupts the kernel samples the CPU-clock itimers too, as
+/// `update_process_times` does: for a task that stays in syscalls there may be
+/// no other.
+fn smoke_abi_time_itimer_prof_sampled_by_kernel_mode_tick() -> TestResult {
+    with_expired_itimer_prof(|| {
+        let masked = !narf_arch::interrupts_enabled();
+        if masked {
+            // SAFETY: process context of the kernel-test harness, which holds
+            // no lock here; masked again below.
+            unsafe { narf_arch::enable_interrupts() };
+        }
+        let deadline = narf_scheduler::narf_time::monotonic_ns() + 2_000_000_000;
+        while !sigprof_pending() && narf_scheduler::narf_time::monotonic_ns() < deadline {
+            core::hint::spin_loop();
+        }
+        if masked {
+            // SAFETY: restores the harness's masked state.
+            unsafe { narf_arch::disable_interrupts() };
+        }
+        if sigprof_pending() {
+            Ok(())
+        } else {
+            Err("two seconds of ticks in kernel mode raised no SIGPROF")
+        }
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_time_itimer_prof_sampled_by_kernel_mode_tick
+);
+
 /// `do_setitimer`'s `switch (which) { ... default: return -EINVAL; }`,
 /// and `get_itimerval`'s EFAULT/EINVAL — which run FIRST, so a faulting
 /// value beats a bad `which`.

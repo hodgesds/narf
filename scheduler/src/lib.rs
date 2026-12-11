@@ -1605,7 +1605,8 @@ pub(crate) struct WakeCell {
     /// Zero when never externally woken. The halt-generation half is off-path
     /// unless `wake_race` is set; the cycle half is the wake-arrival stamp
     /// that feeds `sched_info` run delay — every false→true transition
-    /// stamps it, and a dispatch consumes it exactly once via
+    /// stamps it, a task that stops running while runnable restamps it
+    /// (`stamp_depart`), and a dispatch consumes it exactly once via
     /// `take_wake_stamp` (`wake_race_dispatch` on the executor path,
     /// `stackful::stamp_slice_start` on the stackful paths).
     wake_cyc: AtomicU64,
@@ -1670,6 +1671,30 @@ impl WakeCell {
     #[inline]
     pub(crate) fn take_wake_stamp(&self) -> u64 {
         self.wake_cyc.swap(0, Ordering::Relaxed)
+    }
+
+    /// The task stops running here. If it is still runnable its wait for a
+    /// CPU starts now (Linux `sched_info_depart`), whatever an earlier wake
+    /// stamped: a wake that found it running, such as a signal raised by its
+    /// own timer, started no wait. A wake after this stamps for itself.
+    #[inline]
+    pub(crate) fn stamp_depart(&self) {
+        if self.flag.load(Ordering::Acquire) {
+            self.wake_cyc
+                .store(narf_time::now_cycles(), Ordering::Relaxed);
+        }
+    }
+
+    /// An executor poll of the task returned at cycle `end`. A stackful task
+    /// stamped its own departure where it switched out, which for the root of
+    /// a direct handoff was before the target ran; a stackless one ran on the
+    /// executor's stack until now.
+    #[inline]
+    fn note_poll_end(&self, end: u64) {
+        self.last_run_cycles.store(end, Ordering::Release);
+        if self.stackful.load(Ordering::Acquire).is_null() {
+            self.stamp_depart();
+        }
     }
 }
 
@@ -8373,9 +8398,7 @@ pub fn poll_one_round() -> usize {
         *active_user_as_slot().lock() = outer_as;
         let interrupt_elapsed = accounting::interrupt_cycles(cpu).saturating_sub(interrupt_start);
         let end = Instant::now();
-        slot.awake
-            .last_run_cycles
-            .store(end.as_cycles(), Ordering::Release);
+        slot.awake.note_poll_end(end.as_cycles());
         let elapsed = end
             .cycles_since(start)
             .saturating_sub(interrupt_elapsed)
@@ -9084,9 +9107,7 @@ pub fn run_until_empty() {
             let interrupt_elapsed =
                 accounting::interrupt_cycles(cpu).saturating_sub(interrupt_start);
             let end = Instant::now();
-            slot.awake
-                .last_run_cycles
-                .store(end.as_cycles(), Ordering::Release);
+            slot.awake.note_poll_end(end.as_cycles());
             let elapsed = end
                 .cycles_since(start)
                 .saturating_sub(interrupt_elapsed)

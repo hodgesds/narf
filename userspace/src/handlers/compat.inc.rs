@@ -12052,12 +12052,17 @@ pub fn raise_signal_pending_irq(task: u64, signum: u32) -> bool {
     false
 }
 
-/// Timer-tick hook (called from the arch timer ISR and at syscall exit).
-/// Runs the CPU-clock interval timers (ITIMER_VIRTUAL → SIGVTALRM,
-/// ITIMER_PROF → SIGPROF) for the current task, which Linux also samples from
-/// the tick in the task's own context. Alloc-free; one atomic load when no
-/// CPU itimer is armed. ITIMER_REAL and POSIX timers are hrtimers and raise
-/// their own signals from their expiry callbacks.
+/// Timer-tick hook, called from the arch timer ISR whichever mode it
+/// interrupted. Runs the CPU-clock interval timers (ITIMER_VIRTUAL →
+/// SIGVTALRM, ITIMER_PROF → SIGPROF) for the current task. Alloc-free; one
+/// atomic load when no CPU itimer is armed. ITIMER_REAL and POSIX timers are
+/// hrtimers and raise their own signals from their expiry callbacks.
+///
+/// Nothing else may sample them, as in Linux (`run_posix_cpu_timers`): one
+/// signal a tick is what bounds a timer with a period shorter than the work
+/// its signal makes. A check on the way out of every syscall found such a
+/// timer expired again on return from its own handler, and the interrupted
+/// program never ran.
 pub fn timer_tick_raise_due_signals() {
     crate::posix_timer::itimer_cpu_tick();
 }

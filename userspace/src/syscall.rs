@@ -4970,10 +4970,6 @@ pub fn kernel_syscall_entry_plain_with_state(
     //    read / wait could ever observe EINTR from a handled signal
     //    (stress-ng --dup ran at 0.003x Linux on exactly this).
     if !user_state.is_null() {
-        // CPU-clock itimers sampled at the kernel→user transition (one atomic
-        // load when none is armed). ITIMER_REAL is an hrtimer and raises
-        // SIGALRM from its own expiry.
-        crate::handlers::timer_tick_raise_due_signals();
         let restart_pending = syscall_frame_is_restart_pending(
             entry_rip,
             ctx.rip(),
