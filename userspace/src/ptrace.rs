@@ -70,6 +70,9 @@ pub const PTRACE_POKEUSER: u64 = 6;
 pub const PTRACE_CONT: u64 = 7;
 pub const PTRACE_KILL: u64 = 8;
 pub const PTRACE_SINGLESTEP: u64 = 9;
+/// x86: step to the next branch (`user_enable_block_step`, `DEBUGCTL.BTF`).
+#[cfg(target_arch = "x86_64")]
+pub const PTRACE_SINGLEBLOCK: u64 = 33;
 pub const PTRACE_GETREGS: u64 = 12;
 pub const PTRACE_SETREGS: u64 = 13;
 pub const PTRACE_ATTACH: u64 = 16;
@@ -443,6 +446,22 @@ pub struct Tracee {
     /// `TIF_FORCED_TF`: the TF in its flags is the one PTRACE_SINGLESTEP set
     /// (x86_64).
     forced_tf: bool,
+    /// Its debug state at the stop: virtual DR6, a changed breakpoint, block
+    /// stepping (x86_64).
+    #[cfg(target_arch = "x86_64")]
+    debug: debugreg::TrapDebug,
+}
+
+impl Tracee {
+    /// Whether the thread has something of its tracer's to take when it
+    /// leaves its stop: registers, segment or FP/SIMD state, debug state.
+    fn has_writes(&self) -> bool {
+        #[cfg(not(target_arch = "x86_64"))]
+        let other = self.fp_written;
+        #[cfg(target_arch = "x86_64")]
+        let other = self.debug.pending();
+        self.written || self.segs.written || other
+    }
 }
 
 /// What a thread's segment registers and bases are at its trap, which are not
@@ -542,6 +561,8 @@ impl Segs {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod debugreg;
 pub(crate) mod regset;
 
 /// The thread state of an arm64 trap that its saved state has not:
@@ -590,6 +611,11 @@ impl Segs {
 pub struct PtraceRegistry {
     /// Tracee thread id -> its state.
     pub tracees: BTreeMap<u64, Tracee>,
+    /// Threads let go from a stop by PTRACE_DETACH or their tracer's exit,
+    /// with what their tracer wrote that they still have to take: the
+    /// registers it set are the thread's, tracer or no (Linux writes them to
+    /// `pt_regs`).
+    pub released: BTreeMap<u64, Tracee>,
 }
 
 /// The registry. Lock order: after `TASKLIST`, before the stop lock of a
@@ -641,6 +667,7 @@ fn row_of(key: u64) -> Option<Tracee> {
 }
 
 fn link(r: &mut PtraceRegistry, key: u64, row: Tracee) {
+    r.released.remove(&key);
     if r.tracees.insert(key, row).is_none() {
         PTRACE_TRACEES.fetch_add(1, Ordering::Release);
     }
@@ -649,6 +676,16 @@ fn link(r: &mut PtraceRegistry, key: u64, row: Tracee) {
 fn unlink(r: &mut PtraceRegistry, key: u64) -> Option<Tracee> {
     let row = r.tracees.remove(&key)?;
     PTRACE_TRACEES.fetch_sub(1, Ordering::Release);
+    Some(row)
+}
+
+/// Unlink the stopped thread `key` its tracer lets go: it keeps what the
+/// tracer wrote for when it leaves the stop.
+fn release_from_stop(r: &mut PtraceRegistry, key: u64) -> Option<Tracee> {
+    let row = unlink(r, key)?;
+    if row.has_writes() {
+        r.released.insert(key, row.clone());
+    }
     Some(row)
 }
 
@@ -695,6 +732,7 @@ pub(crate) fn release_process(pid: u64) {
     }
     if let Some(r) = PTRACE_STATE.lock().as_mut() {
         let _ = unlink(r, pid);
+        r.released.remove(&pid);
     }
     detach_all(pid);
 }
@@ -720,7 +758,7 @@ fn detach_all(tracer: u64) {
             .map(|(&key, _)| key)
             .collect();
         for key in keys {
-            let Some(row) = unlink(r, key) else {
+            let Some(row) = release_from_stop(r, key) else {
                 continue;
             };
             let task = pid_to_tid(key);
@@ -948,7 +986,7 @@ fn save_user_state(ctx: &dyn TrapContext, task: u64) {
 /// returns through, and the segment state into the CPU. Returns the trap's
 /// view, before and after the tracer.
 fn take_trap_regs(ctx: &mut dyn TrapContext, task: u64, key: u64) -> TrapRegs {
-    let Some((regs, (written, fp))) = with_row(key, |row| {
+    let take = |row: &mut Tracee| {
         let regs = TrapRegs {
             at_stop: row.at_stop,
             view: row.view,
@@ -957,10 +995,28 @@ fn take_trap_regs(ctx: &mut dyn TrapContext, task: u64, key: u64) -> TrapRegs {
         let written = core::mem::take(&mut row.written);
         row.segs.written = false;
         let fp = take_trap_fp(row);
+        #[cfg(target_arch = "x86_64")]
+        let debug = core::mem::take(&mut row.debug);
+        #[cfg(not(target_arch = "x86_64"))]
+        let debug = ();
         row.view = RegView::USER;
         row.at_stop = RegView::USER;
-        (regs, (written, fp))
-    }) else {
+        (regs, (written, fp, debug))
+    };
+    // A thread its tracer let go takes what the tracer wrote all the same.
+    let taken = {
+        let mut g = PTRACE_STATE.lock();
+        g.as_mut().and_then(|r| match r.tracees.get_mut(&key) {
+            Some(row) => Some(take(row)),
+            None => r.released.remove(&key).map(|mut row| take(&mut row)),
+        })
+    };
+    let Some((regs, (written, fp, debug))) = taken else {
+        // `user_disable_single_step` of PTRACE_DETACH: no block stepping.
+        #[cfg(target_arch = "x86_64")]
+        if crate::user_task::current_user_task().is_some() {
+            debugreg::leave(task, debugreg::TrapDebug::default());
+        }
         return TrapRegs::default();
     };
     if written {
@@ -987,6 +1043,12 @@ fn take_trap_regs(ctx: &mut dyn TrapContext, task: u64, key: u64) -> TrapRegs {
         #[cfg(target_arch = "x86_64")]
         match fp {}
     }
+    #[cfg(target_arch = "x86_64")]
+    if crate::user_task::current_user_task().is_some() {
+        debugreg::leave(task, debug);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let () = debug;
     regs
 }
 
@@ -1060,6 +1122,8 @@ pub(crate) fn ptrace_stop(
     save_user_state(ctx, task);
     let view = RegView::of(ctx, at);
     let segs = Segs::current(ctx);
+    #[cfg(target_arch = "x86_64")]
+    let debug = debugreg::TrapDebug::current();
     // The FP/SIMD state, where the trap frame holds it.
     #[cfg(not(target_arch = "x86_64"))]
     let fp = {
@@ -1086,6 +1150,10 @@ pub(crate) fn ptrace_stop(
         {
             row.fp = fp;
             row.fp_written = false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            row.debug = debug;
         }
         (row.tracer, last, wakes)
     };
@@ -1339,6 +1407,13 @@ fn entry_after_stop(
 /// Test-only: the running thread, whose entry stop of `nr` stayed for want of
 /// a stack to sleep on, goes on with its system call as it would after the
 /// sleep once its tracer let it go.
+/// Test-only: the debug state the stop of tracee `pid` holds.
+#[cfg(target_arch = "x86_64")]
+#[doc(hidden)]
+pub(crate) fn __test_trap_debug(pid: u64) -> Option<debugreg::TrapDebug> {
+    with_row(pid, |row| row.debug)
+}
+
 #[doc(hidden)]
 pub(crate) fn __test_entry_after_trap(ctx: &mut dyn TrapContext, nr: u64) -> Entry {
     let task = current_task_id();
@@ -1950,6 +2025,36 @@ fn put_tracee_regs(pid: u64, pos: usize, bytes: &[u8]) -> Result<(), i64> {
     Ok(())
 }
 
+/// `ptrace_resume` of PTRACE_CONT, PTRACE_SYSCALL, PTRACE_SYSEMU and the
+/// stepping requests.
+fn ptrace_resume(pid: u64, task: u64, request: u64, data: u64) -> SyscallReturn {
+    // `valid_signal(data)` first, so a bad signal leaves the tracee in its
+    // trap.
+    if data > 64 {
+        return errno_ret(EIO);
+    }
+    #[cfg(target_arch = "x86_64")]
+    let block = request == PTRACE_SINGLEBLOCK;
+    #[cfg(not(target_arch = "x86_64"))]
+    let block = false;
+    let _ = with_row(pid, |row| {
+        row.trace_syscalls = request == PTRACE_SYSCALL;
+        row.sysemu = matches!(request, PTRACE_SYSEMU | PTRACE_SYSEMU_SINGLESTEP);
+        // `user_enable_block_step`: TF traps on the next branch
+        // (`DEBUGCTL.BTF`); every other request ends block stepping.
+        #[cfg(target_arch = "x86_64")]
+        {
+            row.debug.blockstep = block;
+        }
+    });
+    set_tracee_singlestep(
+        pid,
+        block || matches!(request, PTRACE_SINGLESTEP | PTRACE_SYSEMU_SINGLESTEP),
+    );
+    jobctl::resume(task, data as u32);
+    ok(0)
+}
+
 /// `user_enable_single_step` / `user_disable_single_step`: the trap flag
 /// (`TF`, `PSTATE.SS`) in the saved state. On x86_64 a TF the thread had set
 /// itself stays when the stepping ends (`TIF_FORCED_TF`).
@@ -2209,12 +2314,14 @@ fn ptrace_request(
             if signum > 64 {
                 return errno_ret(EIO);
             }
+            // `ptrace_disable`: `user_disable_single_step`.
+            set_tracee_singlestep(pid, false);
             let wakes = {
                 let mut g = PTRACE_STATE.lock();
                 let Some(r) = g.as_mut() else {
                     return errno_ret(ESRCH);
                 };
-                let _ = unlink(r, pid);
+                let _ = release_from_stop(r, pid);
                 jobctl::detach(task, Some(signum))
             };
             wakes.fire();
@@ -2291,6 +2398,10 @@ fn ptrace_request(
                 };
                 let at = addr as usize;
                 u64::from_ne_bytes(bytes_of(&regs)[at..at + 8].try_into().unwrap_or([0; 8]))
+            } else if (debugreg::USER_DEBUGREG..debugreg::USER_DEBUGREG + 64).contains(&addr) {
+                // `ptrace_get_debugreg`.
+                let dr6 = with_row(pid, |row| row.debug.dr6).unwrap_or(0);
+                debugreg::peek(pid_to_tid(pid), (addr - debugreg::USER_DEBUGREG) / 8, dr6)
             } else {
                 0
             };
@@ -2304,6 +2415,23 @@ fn ptrace_request(
             }
             let result = if (addr as usize) < core::mem::size_of::<user_regs_struct>() {
                 put_tracee_regs(pid, addr as usize, &[data])
+            } else if (debugreg::USER_DEBUGREG..debugreg::USER_DEBUGREG + 64).contains(&addr) {
+                // `ptrace_set_debugreg`: DR6 is the stop's virtual DR6, the
+                // others the thread's breakpoints.
+                let n = (addr - debugreg::USER_DEBUGREG) / 8;
+                let done = if n == 6 {
+                    Ok(())
+                } else {
+                    debugreg::poke(pid_to_tid(pid), n, data)
+                };
+                // What changed, the thread loads when it leaves the stop.
+                with_row(pid, |row| {
+                    if n == 6 {
+                        row.debug.dr6 = data ^ narf_arch::x86_64::debugreg::DR6_RESERVED;
+                    }
+                    row.debug.written |= done.is_ok() || n == 7;
+                });
+                done
             } else {
                 Err(EIO)
             };
@@ -2316,23 +2444,9 @@ fn ptrace_request(
         | PTRACE_SINGLESTEP
         | PTRACE_SYSCALL
         | PTRACE_SYSEMU
-        | PTRACE_SYSEMU_SINGLESTEP => {
-            // `ptrace_resume`: `valid_signal(data)` first, so a bad signal
-            // leaves the tracee in its trap.
-            if data > 64 {
-                return errno_ret(EIO);
-            }
-            let _ = with_row(pid, |row| {
-                row.trace_syscalls = request == PTRACE_SYSCALL;
-                row.sysemu = matches!(request, PTRACE_SYSEMU | PTRACE_SYSEMU_SINGLESTEP);
-            });
-            set_tracee_singlestep(
-                pid,
-                matches!(request, PTRACE_SINGLESTEP | PTRACE_SYSEMU_SINGLESTEP),
-            );
-            jobctl::resume(task, data as u32);
-            ok(0)
-        }
+        | PTRACE_SYSEMU_SINGLESTEP => ptrace_resume(pid, task, request, data),
+        #[cfg(target_arch = "x86_64")]
+        PTRACE_SINGLEBLOCK => ptrace_resume(pid, task, request, data),
         PTRACE_KILL => {
             // `send_sig_info(SIGKILL, SEND_SIG_NOINFO, child)`, trap or not.
             let _ = crate::handlers::raise_thread_signal(

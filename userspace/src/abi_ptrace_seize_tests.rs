@@ -2049,3 +2049,210 @@ fn smoke_abi_ptrace_arm64_regsets() -> TestResult {
 }
 #[cfg(not(target_arch = "x86_64"))]
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_arm64_regsets);
+
+/// x86 `u_debugreg` (`ptrace_get_debugreg` / `ptrace_set_debugreg`): DR0..DR3
+/// are the thread's breakpoint addresses, DR6 its virtual DR6 in the CPU's
+/// polarity, DR7 what the tracer last wrote; DR4 and DR5 read 0 and are EIO to
+/// write. A breakpoint must be on user addresses and aligned to its length,
+/// an instruction one is one byte, and I/O breakpoints are not ptrace's: each
+/// is EINVAL, and a DR7 write that fails changes nothing that is enabled.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ptrace_debug_registers() -> TestResult {
+    use crate::ptrace::{PTRACE_PEEKUSER, PTRACE_POKEUSER};
+    const DR: u64 = 848;
+    let peek = |n: u64| {
+        let mut word = 0u64;
+        (ptrace(
+            PTRACE_PEEKUSER,
+            SIB_TID,
+            DR + 8 * n,
+            &mut word as *mut u64 as u64,
+        ) == Some(0))
+        .then_some(word)
+    };
+    let poke = |n: u64, value: u64| ptrace(PTRACE_POKEUSER, SIB_TID, DR + 8 * n, value);
+    // Breakpoint 0: a 4-byte write watchpoint (L0, R/W 01, LEN 11).
+    const WATCH0: u64 = 1 | (0xd << 16);
+    let (nr, _) = CALLS;
+    with_tracee(|| {
+        crate::ptrace::debugreg::__test_reset(SIB_TASK);
+        trap_seized(0)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(nr, 0);
+        enter(&mut frame, nr)?;
+        let all: alloc::vec::Vec<Option<u64>> = (0..8).map(peek).collect();
+        if all
+            != [
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0xFFFF_0FF0),
+                Some(0),
+            ]
+        {
+            return Err("a thread's debug registers do not start as Linux's");
+        }
+        if poke(4, 1) != Some(EIO) || poke(5, 1) != Some(EIO) {
+            return Err("DR4 or DR5 could be written");
+        }
+        if poke(0, 0xffff_8000_0000_0000) != Some(EINVAL)
+            || poke(0, 0x7fff_ffff_f000) != Some(EINVAL)
+        {
+            return Err("a breakpoint on a kernel address was taken");
+        }
+        if poke(0, 0x40_1003) != Some(0) || poke(7, WATCH0) != Some(EINVAL) || peek(7) != Some(0) {
+            return Err("a 4-byte watchpoint on an unaligned address was taken");
+        }
+        if poke(0, 0x40_1000) != Some(0)
+            || poke(7, WATCH0) != Some(0)
+            || peek(7) != Some(WATCH0)
+            || peek(0) != Some(0x40_1000)
+        {
+            return Err("a 4-byte write watchpoint could not be set");
+        }
+        if poke(0, 0x40_1002) != Some(EINVAL) || peek(0) != Some(0x40_1000) {
+            return Err("an enabled watchpoint moved to an unaligned address");
+        }
+        // Breakpoint 1, an instruction breakpoint: LEN 01 is refused.
+        if poke(7, WATCH0 | (1 << 2) | (0x4 << 20)) != Some(EINVAL) {
+            return Err("an instruction breakpoint longer than a byte was taken");
+        }
+        // Breakpoint 2 as an I/O breakpoint (R/W 10).
+        if poke(7, WATCH0 | (1 << 4) | (0x2 << 24)) != Some(EINVAL) {
+            return Err("an I/O breakpoint was taken");
+        }
+        if poke(1, 0x40_2001) != Some(0) || poke(7, WATCH0 | (1 << 2)) != Some(0) {
+            return Err("an instruction breakpoint could not be set");
+        }
+        // The CPU runs the thread with the enabled ones, globally enabled,
+        // with GE (`encode_dr7`).
+        let want = ([0x40_1000, 0x40_2001, 0, 0], 0xd_0000 | 2 | 8 | 0x200);
+        if crate::ptrace::debugreg::__test_hw(SIB_TASK) != want {
+            return Err("the thread's DR7 is not encode_dr7 of its breakpoints");
+        }
+        if poke(6, 0xFFFF_0FF1) != Some(0) || peek(6) != Some(0xFFFF_0FF1) {
+            return Err("DR6 did not read back what was written");
+        }
+        if !crate::ptrace::__test_trap_debug(SIB_TID).is_some_and(|d| d.written && d.dr6 == 1) {
+            return Err("the stop does not hold the written debug state for the thread");
+        }
+        // Exec leaves none (`flush_ptrace_hw_breakpoint`).
+        crate::ptrace::debugreg::flush_current(SIB_TASK);
+        if peek(0) != Some(0) || peek(7) != Some(0) {
+            return Err("exec kept the thread's breakpoints");
+        }
+        leave_entry(&mut frame, nr, PTRACE_CONT)?;
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_debug_registers);
+
+/// `exc_debug_user`: a step is TRAP_TRACE, a breakpoint the thread has
+/// enabled TRAP_HWBKPT and its bit in the virtual DR6, an instruction one
+/// resumes with RF set, and is put off by a step that came with it; an icebp
+/// (no reason) is TRAP_BRKPT; a #DB with no reason a signal is for raises
+/// none.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ptrace_debug_trap_reasons() -> TestResult {
+    use crate::ptrace::debugreg::{user_trap, UserTrap};
+    const STEP: u64 = 0x4000;
+    // Breakpoint 0 a write watchpoint, 1 an instruction breakpoint.
+    const DR7: u64 = 2 | (0xd << 16) | 8 | 0x200;
+    let t = |virtual_dr6, code, resume| UserTrap {
+        virtual_dr6,
+        code,
+        resume,
+    };
+    let cases = [
+        ((STEP, 0), t(STEP, Some(2), false)),
+        ((1, DR7), t(1, Some(4), false)),
+        ((2, DR7), t(2, Some(4), true)),
+        ((2 | STEP, DR7), t(STEP, Some(2), false)),
+        ((1 | STEP, DR7), t(1 | STEP, Some(2), false)),
+        ((0, DR7), t(0, Some(1), false)),
+        ((4, DR7), t(0, Some(4), false)),
+        ((0x800, DR7), t(0, None, false)),
+    ];
+    for ((dr6, dr7), want) in cases {
+        if user_trap(dr6, dr7) != want {
+            return TestResult::Fail("a #DB was not read as exc_debug_user reads it");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_debug_trap_reasons);
+
+/// PTRACE_SINGLEBLOCK sets TF and asks for block stepping
+/// (`user_enable_block_step`), which the next request ends; PTRACE_DETACH
+/// clears stepping (`ptrace_disable`), and a thread let go keeps the registers
+/// its tracer wrote, as Linux's `pt_regs` do.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ptrace_singleblock_and_detach() -> TestResult {
+    use crate::ptrace::{
+        user_regs_struct, Entry, PTRACE_DETACH, PTRACE_GETREGS, PTRACE_SETREGS, PTRACE_SINGLEBLOCK,
+        PTRACE_SYSEMU_SINGLESTEP,
+    };
+    const TF: u64 = 0x100;
+    let (nr, other) = CALLS;
+    with_tracee(|| {
+        trap_seized(0)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(nr, 0);
+        enter(&mut frame, nr)?;
+        if ptrace(PTRACE_SINGLEBLOCK, SIB_TID, 0, 0) != Some(0)
+            || !crate::ptrace::__test_trap_debug(SIB_TID).is_some_and(|d| d.blockstep)
+        {
+            return Err("PTRACE_SINGLEBLOCK did not ask for block stepping");
+        }
+        set_task(SIB_TASK);
+        let _ = crate::ptrace::__test_entry_after_trap(&mut frame, nr);
+        set_task(FAKE_TASK);
+        if frame.state.rflags & TF == 0 {
+            return Err("PTRACE_SINGLEBLOCK did not set TF");
+        }
+        // It traps again, and goes on stepping into the entry stop of a
+        // PTRACE_SYSEMU_SINGLESTEP, with the TF of the step.
+        if ptrace(PTRACE_INTERRUPT, SIB_TID, 0, 0) != Some(0) || !run(SIB_TASK) {
+            return Err("the tracee did not trap again");
+        }
+        resume(PTRACE_SYSEMU_SINGLESTEP)?;
+        set_task(SIB_TASK);
+        let entry = crate::ptrace::syscall_entry(&mut frame, nr, false);
+        set_task(FAKE_TASK);
+        if entry != Entry::Skip || !crate::ptrace::is_task_ptrace_stopped(SIB_TASK) {
+            return Err("PTRACE_SYSEMU_SINGLESTEP did not stop at the entry");
+        }
+        if crate::ptrace::__test_trap_debug(SIB_TID).is_none_or(|d| d.blockstep) {
+            return Err("block stepping outlived PTRACE_SINGLEBLOCK");
+        }
+        let mut regs = user_regs_struct::default();
+        let at = &mut regs as *mut user_regs_struct as u64;
+        if ptrace(PTRACE_GETREGS, SIB_TID, 0, at) != Some(0) {
+            return Err("PTRACE_GETREGS failed");
+        }
+        regs.orig_rax = other;
+        regs.rdi = 7;
+        if ptrace(PTRACE_SETREGS, SIB_TID, 0, at) != Some(0)
+            || ptrace(PTRACE_DETACH, SIB_TID, 0, 0) != Some(0)
+        {
+            return Err("the tracer could not write the registers and detach");
+        }
+        set_task(SIB_TASK);
+        let entry = crate::ptrace::__test_entry_after_trap(&mut frame, nr);
+        set_task(FAKE_TASK);
+        if entry != Entry::Run(other) || frame.state.rdi != 7 {
+            return Err("a thread let go lost the registers its tracer wrote");
+        }
+        if frame.state.rflags & TF != 0 {
+            return Err("PTRACE_DETACH left the thread stepping");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_singleblock_and_detach);

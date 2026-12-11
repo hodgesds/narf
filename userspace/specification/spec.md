@@ -1770,6 +1770,25 @@ A core dump has the dying thread's regset notes after the process notes, as
 `NT_PRFPREG` ("CORE") and `NT_X86_XSTATE` ("LINUX"); on arm64 `NT_PRFPREG`,
 `NT_ARM_TLS` and, with address authentication, `NT_ARM_PAC_MASK` and
 `NT_ARM_PAC_ENABLED_KEYS`.
+
+x86_64 `PTRACE_PEEKUSER`/`POKEUSER` reach `u_debugreg` (offsets 848..=904):
+DR0..DR3 are the thread's ptrace breakpoint addresses, DR6 its virtual DR6 in
+the CPU's polarity (`0xffff0ff0` at rest), DR7 what its tracer last wrote; DR4
+and DR5 read 0 and are `EIO` to write. A breakpoint is checked as
+`hw_breakpoint_arch_parse` checks a ptrace one: a user address, aligned to its
+length, one byte for an instruction breakpoint, no I/O type (`EINVAL`); a DR7
+write that fails is undone. The breakpoints are the thread's until exec or
+exit, tracer or no, and the scheduler arms them on the CPU that runs it and
+takes them off when it stops; an NMI runs with DR7 clear. A #DB from user mode
+reads and resets DR6 and raises SIGTRAP as `exc_debug_user` does: `TRAP_TRACE`
+for a step, `TRAP_HWBKPT` for a breakpoint (its bit in the virtual DR6, RF set
+for an instruction breakpoint), `TRAP_BRKPT` for an icebp, `si_addr` the
+instruction pointer. A data breakpoint the kernel hits on a user address is
+recorded in the virtual DR6 and the kernel carries on. `PTRACE_SINGLEBLOCK`
+steps to the next branch (`DEBUGCTL.BTF`, switched with the thread); any other
+resume and `PTRACE_DETACH` end it, and `PTRACE_DETACH` ends single stepping. A
+thread its tracer detaches from, or whose tracer exits, at a stop takes the
+registers the tracer wrote there.
 Registers that a tracer writes in a trap (`PTRACE_SETREGS`, `PTRACE_POKEUSER`,
 `PTRACE_SETREGSET`) are the ones the thread goes on with: it loads them into
 the frame it returns through as it leaves the trap, on its own kernel stack or

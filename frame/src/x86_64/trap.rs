@@ -1957,6 +1957,11 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // panic path — unhandled NMIs should be diagnostic, not fatal.
     // The NMI hardware contract is: edge-only, IF=0 throughout.
     if frame.vector == 2 {
+        // DR7 clear while this NMI runs, if this CPU has a user task's
+        // breakpoints armed (`local_db_save`): a watched user address an NMI
+        // handler reads (a perf sample's user stack) would raise a #DB whose
+        // IRET unmasks NMIs on this NMI's stack. Put back when it drops.
+        let _db = narf_arch::x86_64::debugreg::NmiGuard::enter();
         #[cfg(feature = "instruction-quantum")]
         let _nmi_account =
             narf_scheduler::interrupt_account_enter(narf_scheduler::InterruptKind::Nmi);
@@ -2159,6 +2164,20 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     if frame.vector == 18 {
         super::mce::machine_check(frame);
         return;
+    }
+
+    // #DB in kernel mode from a user task's data breakpoint, which the
+    // kernel's own access to the watched user address hit (copy to or from
+    // user memory). A data breakpoint traps after the access completes: note
+    // it in the task's virtual DR6 for its tracer and carry on
+    // (`exc_debug_kernel` → `hw_breakpoint_handler` → `ptrace_triggered`).
+    // Any other kernel #DB goes on to the fatal path as before.
+    if frame.vector == 1 && (frame.cs & 3) == 0 {
+        // SAFETY: CPL0, in the #DB handler of a kernel-mode trap.
+        if let Some(bits) = unsafe { narf_arch::x86_64::debugreg::kernel_trap() } {
+            let _ = narf_scheduler::stackful::with_current_user_debug(|d| d.note_triggered(bits));
+            return;
+        }
     }
 
     // Deferred FP/SIMD restore. The scheduler saves every live image before a

@@ -4237,6 +4237,10 @@ pub(crate) fn exec_commit(
     } = image.unbox();
     // `begin_new_exec`: syscall user dispatch does not outlive the program.
     crate::sud::release_task(task);
+    // `flush_thread` → `flush_ptrace_hw_breakpoint`: nor do its hardware
+    // breakpoints.
+    #[cfg(target_arch = "x86_64")]
+    crate::ptrace::debugreg::flush_current(task);
     let argv_refs: alloc::vec::Vec<&str> = cur_argv.iter().map(|s| s.as_str()).collect();
     if new_task {
         if let Some(uctx) = crate::user_task::current_user_task() {
@@ -16242,6 +16246,8 @@ impl Drop for FatalDiagnosticGuard {
 /// table above `dump_fatal_x86_address_space`).
 fn sync_fault_si(vector: u64, info: &SyncFaultInfo) -> (i32, u64) {
     match vector {
+        // The si_code of an x86 #DB is DR6's reason (`get_si_code`), which
+        // `default_sync_signal_delivery` puts in its place.
         1 => (2 /* TRAP_TRACE */, info.addr),
         // BUS_ADRERR (2): "nonexistent physical address" — the page is
         // mapped, but the file behind it could not supply it.
@@ -16310,6 +16316,23 @@ pub fn default_sync_signal_delivery(
     vector: u64,
     info: SyncFaultInfo,
 ) -> bool {
+    // An x86 #DB says why it trapped in DR6, read first (`exc_debug_user`):
+    // a step, a hardware breakpoint, an icebp, or nothing that raises a
+    // signal.
+    #[cfg(target_arch = "x86_64")]
+    let db_code = if vector == 1 {
+        match crate::ptrace::debugreg::user_trap_now(ctx) {
+            Some(code) => Some(code),
+            None => return true,
+        }
+    } else {
+        None
+    };
+    #[cfg(target_arch = "x86_64")]
+    let sync_fault_si = |vector: u64, info: &SyncFaultInfo| {
+        let (code, addr) = sync_fault_si(vector, info);
+        (db_code.unwrap_or(code), addr)
+    };
     let signum = if vector == 14 && info.bus {
         SIGBUS
     } else {
