@@ -336,6 +336,76 @@ fn smoke_abi_record_lock_race_with_close() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_record_lock_race_with_close);
 
+/// A file whose server grants locks, and ends every wait for one because of a
+/// signal.
+struct InterruptedServer(Arc<dyn FileOps>);
+
+impl FileOps for InterruptedServer {
+    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        self.0.read(offset, buf)
+    }
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        self.0.write(offset, buf)
+    }
+    fn stat(&self) -> Stat {
+        self.0.stat()
+    }
+    fn ino(&self) -> u64 {
+        self.0.ino()
+    }
+    fn set_lock<'a>(
+        &'a self,
+        _: u64,
+        _: narf_filesystem::FileLock,
+        wait: bool,
+    ) -> FsFuture<'a, ()> {
+        let interrupted = Err(narf_filesystem::FsError::Interrupted);
+        alloc::boxed::Box::pin(async move {
+            if wait {
+                interrupted
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// `fuse_setlk`: "locking is restartable", so the call has no result when a
+/// signal ends the server's wait. It runs again, or the signal's handler turns
+/// it into -EINTR.
+fn smoke_abi_record_lock_server_wait_restarts() -> TestResult {
+    const F_SETLKW: u64 = 7;
+    with_files(|| {
+        let file = open(b"/rl/f\0", fd::O_RDWR)?;
+        fd::with_table(FAKE_TASK, |t| {
+            let inner = t.get(file as u32)?.ops.clone();
+            let entry = fd::FdEntry {
+                ops: Arc::new(InterruptedServer(inner)),
+                offset: 0,
+                flags: 0,
+                status_flags: fd::O_RDWR,
+            };
+            t.set(file as u32, entry);
+            Some(())
+        })
+        .flatten()
+        .ok_or("no file")?;
+        check(
+            setlk(file, WRITE, 0, 0) == Some(0),
+            "the server's lock failed",
+        )?;
+        let range = flock(WRITE, 0, 0);
+        check(
+            call(
+                Syscall::Fcntl.raw(),
+                a2(file, F_SETLKW, range.as_ptr() as u64),
+            ) == Some(0xDEAD),
+            "a signal in the server's wait did not restart F_SETLKW",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_record_lock_server_wait_restarts);
+
 fn key(fd: u64) -> Result<locks::FileKey, &'static str> {
     fd::with_table(FAKE_TASK, |t| {
         t.get(fd as u32).map(|e| locks::FileKey::of(&e.ops))
