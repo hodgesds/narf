@@ -11585,6 +11585,16 @@ impl AddressSpace {
             }
             index = run_end;
         }
+        // A page without a frame was refused and is nobody's to finish. Give
+        // its claim back, or every later fault on it waits for this one.
+        if frames.iter().any(Option::is_none) {
+            let mut regions = self.regions.lock();
+            for (claim, frame) in claimed.iter().zip(&frames) {
+                if frame.is_none() && regions.demand_pages.get(claim.v) == Some(claim.ticket) {
+                    regions.demand_pages.remove(claim.v);
+                }
+            }
+        }
         // Publish phase, chunked: validate + install + publish one
         // 64-page chunk per region-lock hold, instead of one
         // `finish_demand_page` (one region-lock hold, one pt-lock hold,
