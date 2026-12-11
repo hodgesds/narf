@@ -1636,6 +1636,16 @@ fn task_wake_cell(task: &KernelTask) -> Option<&crate::WakeCell> {
     Some(unsafe { &*ptr })
 }
 
+/// `task` is about to switch out on its own stack: see
+/// [`crate::WakeCell::stamp_depart`]. Every switch-out that can be resumed
+/// calls this, after the wake that keeps a preempted task runnable.
+#[inline]
+fn stamp_depart(task: &KernelTask) {
+    if let Some(cell) = task_wake_cell(task) {
+        cell.stamp_depart();
+    }
+}
+
 /// Switch CPU-time accounting to `next`'s continuation, charging `next`'s
 /// own accumulator unless it stopped inside a nested poll of another task.
 /// Returns the outgoing continuation's context word, for it to keep.
@@ -4223,6 +4233,7 @@ extern "C" fn task_body_rust(task: *mut KernelTask) -> ! {
                 core::hint::spin_loop();
             }
         }
+        stamp_depart(task);
         // SAFETY: exec_ctx outlives this call (executor's stack
         // is alive in its `poll_to_yield`).
         // SAFETY: exec_ctx non-null (checked above).
@@ -4579,6 +4590,8 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
     // `ctx` field does not dereference beyond the live allocation.
     // SAFETY: Valid memory or trusted environment
     let task_ctx_ptr = unsafe { &raw mut (*task_ptr).ctx };
+    // SAFETY: same live task.
+    stamp_depart(unsafe { &*task_ptr });
     if direct_handoff_active(cpu) {
         // SAFETY: timer entry already masks interrupts and task_ptr is current.
         unsafe { finish_direct_handoff(cpu, task_ptr, true) };
@@ -4742,6 +4755,7 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
     // SAFETY: CURRENT_STACKFUL_TASK names the task whose in-flight
     // poll_to_yield call exclusively owns this context save slot.
     let task_ctx = unsafe { &raw mut (*task_ptr).ctx };
+    stamp_depart(task);
     if direct_handoff_active(cpu) {
         // SAFETY: exception entry masks interrupts and task_ptr is current.
         unsafe { finish_direct_handoff(cpu, task_ptr, true) };
@@ -4885,6 +4899,8 @@ unsafe fn try_preempt_user_inner(frame: &mut TrapFrame, tick: bool) -> bool {
     // SAFETY: `task.ctx` is the save slot, `exec_ctx` the live executor ctx;
     // kernel_switch saves the trap-handler continuation and resumes the executor.
     let task_ctx_ptr = unsafe { &raw mut (*task_ptr).ctx };
+    // SAFETY: same live task.
+    stamp_depart(unsafe { &*task_ptr });
     if direct_handoff_active(cpu) {
         // SAFETY: timer entry masks interrupts and task_ptr is current.
         unsafe { finish_direct_handoff(cpu, task_ptr, true) };
@@ -4994,6 +5010,8 @@ unsafe fn yield_current_stackful_from(cpu: usize, p: *mut KernelTask, select_yie
     CURRENT_STACKFUL_TASK.inner[cpu].store(core::ptr::null_mut(), Ordering::Release);
     // SAFETY: p is a valid non-null pointer to the active user task.
     let ctx = unsafe { &raw mut (*p).ctx };
+    // SAFETY: same live task.
+    stamp_depart(unsafe { &*p });
     // First try the bounded exact-wake transfer. An ordinary source may enter
     // one resident target; that target may return directly only to its exact
     // off-queue root. Every other case visits the executor.
@@ -9866,6 +9884,111 @@ pub mod tests {
         TestResult::Pass
     }
 
+    /// The wait for a CPU starts where the task stops running (Linux
+    /// `sched_info_depart`). A wake while it ran started none — a task woken
+    /// by its own timer was charged its whole run as a wait — and a runnable
+    /// task that stops waits even when no wake stamped it, as after
+    /// `rearm_wake_after_preempt`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_wait_time_starts_at_switch_out() -> TestResult {
+        use alloc::sync::Arc;
+        struct RunnableWhileRunning {
+            cell: Arc<crate::WakeCell>,
+            woken: bool,
+            stopped: Arc<AtomicU64>,
+        }
+        impl Future for RunnableWhileRunning {
+            type Output = ();
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                self.cell.flag.store(true, Ordering::Release);
+                if self.woken {
+                    // The stamp alone: the rest of a wake marks a runnable
+                    // peer on this CPU, which would outlive the test.
+                    crate::wake_race_stamp(&self.cell, this_cpu() as u32);
+                }
+                narf_time::busy_wait_cycles(narf_time::ns_to_cycles(5_000_000));
+                self.stopped
+                    .store(narf_time::now_cycles(), Ordering::Release);
+                Poll::Pending
+            }
+        }
+        const WAIT_NS: u64 = 2_000_000;
+        let cpu = this_cpu();
+        for woken in [true, false] {
+            let cputime = Arc::new(crate::cputime::TaskCputime::new());
+            let cell = crate::new_wake_cell_with_cputime(
+                crate::TaskId(24004),
+                cpu as u32,
+                false,
+                cputime.clone(),
+            );
+            let stopped = Arc::new(AtomicU64::new(0));
+            let mut task = KernelTask::new(RunnableWhileRunning {
+                cell: cell.clone(),
+                woken,
+                stopped: stopped.clone(),
+            });
+            task.bind_wake_cell(cell.clone());
+            let mut exec_ctx = KernelContext::default();
+            let waker = KernelTask::no_op_waker();
+            // SAFETY: same as smoke_current_task_cleared_after_poll.
+            let _ = unsafe { task.poll_to_yield(&mut exec_ctx, &waker) };
+            let before = cputime.run_delay_ns();
+            narf_time::busy_wait_cycles(narf_time::ns_to_cycles(WAIT_NS));
+            crate::wake_race_dispatch(&cell, cpu);
+            let waited = cputime.run_delay_ns() - before;
+            let off_cpu = narf_time::cycles_to_ns(
+                narf_time::now_cycles().saturating_sub(stopped.load(Ordering::Acquire)),
+            );
+            task.unbind_wake_cell();
+            // Two conversions from cycles round separately.
+            if waited > off_cpu + 1 {
+                return TestResult::Fail("time a task spent running was charged as a wait");
+            }
+            if waited + 1 < WAIT_NS {
+                return TestResult::Fail("a runnable task's wait after its switch-out was lost");
+            }
+        }
+        TestResult::Pass
+    }
+
+    /// The executor's poll end stamps the departure of a stackless task only.
+    /// A stackful one stamped its own; the root of a direct handoff did so
+    /// before its target ran, and a wake since then started a real wait.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_poll_end_keeps_stackful_wait_start() -> TestResult {
+        let cell = crate::new_wake_cell_with_cputime(
+            crate::TaskId(24005),
+            this_cpu() as u32,
+            false,
+            alloc::sync::Arc::new(crate::cputime::TaskCputime::new()),
+        );
+        cell.flag.store(true, Ordering::Release);
+        let task = KernelTask::new(core::future::pending());
+        task.bind_wake_cell(cell.clone());
+        cell.wake_cyc.store(1, Ordering::Relaxed);
+        cell.note_poll_end(narf_time::now_cycles());
+        let stackful = cell.take_wake_stamp();
+        task.unbind_wake_cell();
+        cell.wake_cyc.store(1, Ordering::Relaxed);
+        cell.note_poll_end(narf_time::now_cycles());
+        let stackless = cell.take_wake_stamp();
+        cell.flag.store(false, Ordering::Release);
+        cell.note_poll_end(narf_time::now_cycles());
+        if stackful != 1 {
+            return TestResult::Fail("the poll end moved a stackful task's wait start");
+        }
+        if stackless <= 1 {
+            return TestResult::Fail(
+                "a runnable stackless task's wait began before its poll ended",
+            );
+        }
+        if cell.take_wake_stamp() != 0 {
+            return TestResult::Fail("a task that is not runnable started a wait");
+        }
+        TestResult::Pass
+    }
+
     /// Owner context follows `CURRENT_STACKFUL_TASK`, not the CPU that first
     /// polled a task. This is the property syscall task-local lookup relies on
     /// across work stealing and direct `kernel_switch` resume.
@@ -12055,6 +12178,13 @@ pub mod tests {
     kernel_test_in!(
         "scheduler/stackful",
         smoke_slice_start_does_not_double_count_executor_dispatch
+    );
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!("scheduler/stackful", smoke_wait_time_starts_at_switch_out);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_poll_end_keeps_stackful_wait_start
     );
     kernel_test_in!(
         "scheduler/stackful",

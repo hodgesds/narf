@@ -2081,21 +2081,15 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             // RT CPU limits also count ticks in a user syscall. Signal
             // delivery remains at the safe return-to-user boundary.
             narf_userspace::handlers::realtime_watchdog_tick();
-            // (a) Raise any timer-driven signal whose deadline has passed
-            // for the currently-running task (e.g. SIGALRM from
-            // alarm()/setitimer(ITIMER_REAL)). A CPU-bound task never
-            // parks, so the sleep-pump that normally fires interval timers
-            // never runs for it — this alloc-free ISR check is what makes
-            // its alarm fire. Done before the delivery hook below so the
-            // freshly-raised signal lands on this same return-to-user.
-            //
-            // Gated on CPL=3 (returning to a running user task): a PARKED
-            // itimer owner must be left to the sleep-pump, which both
-            // raises AND wakes it. Firing here (the alloc-free raise
-            // deliberately skips the wake) would advance the deadline and
-            // starve the pump's wake, hanging the sleeper.
+            // (a) Raise the signals of the running task's ITIMER_VIRTUAL and
+            // ITIMER_PROF, in whichever mode the tick found it: Linux
+            // `update_process_times` -> `run_posix_cpu_timers`. The tick is
+            // the only place that samples them, so a task that lives in
+            // syscalls depends on the ones that land in CPL0. Done before the
+            // delivery hook below so that a tick in user mode delivers on
+            // this same return.
+            narf_userspace::handlers::timer_tick_raise_due_signals();
             if (frame.cs & 3) == 3 {
-                narf_userspace::handlers::timer_tick_raise_due_signals();
                 narf_userspace::handlers::numa_balance_tick();
             }
         }

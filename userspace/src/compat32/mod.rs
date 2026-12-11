@@ -104,9 +104,6 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) {
     if !ctx.returning_to_user() {
         return;
     }
-    // CPU-clock itimers sampled at the kernel→user transition, as on the
-    // `syscall` path.
-    crate::handlers::timer_tick_raise_due_signals();
     let rewound = ctx.rip() == entry_rip.wrapping_sub(INT80_LEN);
     let marked = uctx.is_some_and(|u| {
         // SAFETY: the in-flight task's poller-pinned context; atomic load.
