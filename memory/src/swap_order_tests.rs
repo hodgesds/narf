@@ -1122,3 +1122,109 @@ fn smoke_swap_in_charges_the_slots_memcg() -> TestResult {
 }
 #[cfg(feature = "cgroup")]
 kernel_test_in!("memory/swap", smoke_swap_in_charges_the_slots_memcg);
+
+/// The OOM reaper gives up the swap entries of a victim's private mappings as
+/// it takes their leaves (`__oom_reap_task_mm` → `zap_pte_range` →
+/// `swap_put_entries_direct`): a slot that only the victim had is free before
+/// the victim's own exit, which then has nothing left to give up.
+fn smoke_swap_oom_reap_frees_the_victims_slots() -> TestResult {
+    const BASE: u64 = 0x0000_0080_1400_0000;
+    if let Err(skip) = swap_ready() {
+        return skip;
+    }
+    let (space, _frames) = match filled_space(BASE, &[0x51, 0x52, 0x53]) {
+        Ok(fixture) => fixture,
+        Err(result) => return result,
+    };
+    if swap_out(&space, BASE, 2) != Ok(2) || resident() != 2 {
+        return cleanup(&space, BASE);
+    }
+    // The swap cache lets the written pages go once nobody maps them.
+    crate::swap::shrink_swap_cache(usize::MAX);
+    if space.reap_anonymous_owned() != crate::oom::ReapOutcome::Reaped(1) {
+        return TestResult::Fail("the reaper did not free the resident page");
+    }
+    if resident() != 0 || cached() != 0 {
+        return TestResult::Fail("the reaper left the victim's swap slots");
+    }
+    if !unmapped(&space, va(BASE, 0)) || !unmapped(&space, va(BASE, 2)) {
+        return TestResult::Fail("a reaped page still translates");
+    }
+    if space.reap_anonymous_owned() != crate::oom::ReapOutcome::Reaped(0) {
+        return TestResult::Fail("a second reap found something");
+    }
+    cleanup(&space, BASE)
+}
+kernel_test_in!("memory", smoke_swap_oom_reap_frees_the_victims_slots);
+
+/// `madvise_cold_or_pageout_pte_range`: MADV_COLD makes the pages that only
+/// this process maps old, and MADV_PAGEOUT reclaims them now, whatever their
+/// age, freeing a clean lazily freed page and writing the others to swap. A
+/// page that a fork child shares is left alone by both.
+fn smoke_swap_madvise_cold_and_pageout() -> TestResult {
+    use crate::paging::test_and_clear_accessed;
+    const SHARED: u64 = 0x0000_0080_1480_0000;
+    const OWN: u64 = 0x0000_0080_1490_0000;
+    if let Err(skip) = swap_ready() {
+        return skip;
+    }
+    let (parent, frames) = match filled_space(SHARED, &[0x61]) {
+        Ok(fixture) => fixture,
+        Err(result) => return result,
+    };
+    let (space, _) = match filled_space(OWN, &[0x71, 0x72, 0x73]) {
+        Ok(fixture) => fixture,
+        Err(result) => return result,
+    };
+    let result = (|| {
+        space
+            .madvise_cold(va(OWN, 0), 3 * PAGE)
+            .map_err(|_| "MADV_COLD failed")?;
+        for page in 0..3 {
+            // SAFETY: the fixture's live root; this reads the bit again.
+            if unsafe { test_and_clear_accessed(space.root, va(OWN, page)) } == Some(true) {
+                return Err("MADV_COLD left a page young");
+            }
+        }
+        // Page 1 is lazily freed and still clean.
+        space
+            .madvise_free(va(OWN, 1), PAGE)
+            .map_err(|_| "MADV_FREE")?;
+        let before = resident();
+        space
+            .madvise_pageout(va(OWN, 0), 3 * PAGE)
+            .map_err(|_| "MADV_PAGEOUT failed")?;
+        if !(0..3).all(|page| unmapped(&space, va(OWN, page))) {
+            return Err("MADV_PAGEOUT left a page in memory");
+        }
+        if resident() != before + 2 {
+            return Err("MADV_PAGEOUT did not write the two dirty pages, and only them");
+        }
+        if !load(&space, va(OWN, 0)) || !shows(&space, va(OWN, 0), 0x71) {
+            return Err("a paged-out page did not come back");
+        }
+        if !load(&space, va(OWN, 1)) || !shows(&space, va(OWN, 1), 0) {
+            return Err("the lazily freed page was not freed");
+        }
+        // A page a fork child shares stays where it is.
+        let child = fork(&parent).map_err(|_| "fork")?;
+        // SAFETY: `child` owns its fresh root.
+        unsafe { child.materialize() }.map_err(|_| "materialize the child")?;
+        parent
+            .madvise_pageout(va(SHARED, 0), PAGE)
+            .map_err(|_| "MADV_PAGEOUT of the shared page failed")?;
+        if mapped(&parent, va(SHARED, 0)) != Some(frames[0]) {
+            return Err("MADV_PAGEOUT took a page another process maps");
+        }
+        drop(child);
+        Ok(())
+    })();
+    let own = cleanup(&space, OWN);
+    let shared = cleanup(&parent, SHARED);
+    match (result, own, shared) {
+        (Err(why), _, _) => TestResult::Fail(why),
+        (Ok(()), TestResult::Pass, shared) => shared,
+        (Ok(()), own, _) => own,
+    }
+}
+kernel_test_in!("memory", smoke_swap_madvise_cold_and_pageout);

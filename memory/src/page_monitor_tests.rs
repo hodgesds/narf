@@ -546,3 +546,115 @@ fn smoke_memory_private_file_pages_ask_the_file() -> TestResult {
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_private_file_pages_ask_the_file);
+
+/// `madvise(MADV_DONTNEED)` of a shared mapping takes its leaves
+/// (`zap_page_range_single`) and leaves the pages with their object: a written
+/// shmem leaf leaves its page dirty, nothing is freed, and the next access maps
+/// the same page. A mapping that faults its pages in from its file gives them
+/// up from its RSS too.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_dontneed_zaps_shared_mappings() -> TestResult {
+    use crate::paging::{translate, update_4kb_range_existing, LeafUpdate, PtFlags};
+    const SHMEM_BASE: u64 = 0x0000_0080_0380_0000;
+    const FILE_BASE: u64 = 0x0000_0080_0390_0000;
+    const SHMEM: RegionPerms = RegionPerms(RW.0 | RegionPerms::SHARED.0 | RegionPerms::SHMEM.0);
+    const FILE: RegionPerms =
+        RegionPerms(RW.0 | RegionPerms::SHARED.0 | RegionPerms::FILE_DEMAND.0);
+    let mut frames = [PhysAddr::new(0); 4];
+    for index in 0..frames.len() {
+        match crate::alloc_frame() {
+            Ok(frame) => frames[index] = frame.start_address(),
+            Err(_) => {
+                for frame in &frames[..index] {
+                    crate::free_frame(crate::PhysFrame::new(*frame));
+                }
+                return TestResult::Skip("no frames");
+            }
+        }
+    }
+    let result = with_space(|space| {
+        for (base, perms, pages) in [
+            (SHMEM_BASE, SHMEM, &frames[..2]),
+            (FILE_BASE, FILE, &frames[2..]),
+        ] {
+            space
+                .with_vma_transaction(|| {
+                    crate::with_shared_mapping_transaction(|| {
+                        // SAFETY: both transactions are held; the frames stay
+                        // live for the mapping, which owns none of them.
+                        unsafe {
+                            space.map_shared_region_locked(Region {
+                                base: VirtAddr::new(base),
+                                len: 2 * PAGE,
+                                perms,
+                                phys: pages.to_vec().into(),
+                            })
+                        }
+                    })
+                })
+                .map_err(|_| "map")?;
+            fault_in(space, base, 2)?;
+        }
+        // SAFETY: the live root; the dirty bit gives no right.
+        let written = unsafe {
+            update_4kb_range_existing(
+                space.root,
+                va(SHMEM_BASE, 1),
+                1,
+                true,
+                |_, _, old| LeafUpdate::Flags(old | PtFlags::DIRTY),
+                |_, _, _| {},
+            )
+        };
+        if written != Ok(1) {
+            return Err("could not write the leaf");
+        }
+        let before = space.memory_stats().resident_pages;
+        space
+            .madvise_dontneed(va(SHMEM_BASE, 0), 2 * PAGE)
+            .map_err(|_| "MADV_DONTNEED of a shmem mapping failed")?;
+        space
+            .madvise_dontneed(va(FILE_BASE, 0), 2 * PAGE)
+            .map_err(|_| "MADV_DONTNEED of a file mapping failed")?;
+        for base in [SHMEM_BASE, FILE_BASE] {
+            for page in 0..2 {
+                // SAFETY: the live root of the fixture.
+                if unsafe { translate(space.root, va(base, page)) }.is_some() {
+                    return Err("a shared leaf stayed");
+                }
+            }
+        }
+        if !crate::page_flags::is_dirty(frames[1]) {
+            return Err("the written shmem leaf did not leave its page dirty");
+        }
+        let backing = |base: u64| {
+            space
+                .regions_snapshot()
+                .into_iter()
+                .find(|region| region.base.as_u64() == base)
+                .map(|region| region.phys.iter().copied().collect::<alloc::vec::Vec<_>>())
+        };
+        if backing(SHMEM_BASE).as_deref() != Some(&frames[..2]) {
+            return Err("the shmem mapping lost the pages it was given");
+        }
+        if backing(FILE_BASE).is_some_and(|phys| phys.iter().any(|p| p.raw() != 0)) {
+            return Err("the file mapping kept its pages");
+        }
+        if space.memory_stats().resident_pages != before - 2 {
+            return Err("the file mapping's pages stayed in its RSS");
+        }
+        // The shmem mapping maps the same page again.
+        fault_in(space, SHMEM_BASE, 1)?;
+        // SAFETY: as above.
+        if unsafe { translate(space.root, va(SHMEM_BASE, 0)) } != Some(frames[0]) {
+            return Err("the next access did not map the same page");
+        }
+        Ok(())
+    });
+    for frame in frames {
+        crate::free_frame(crate::PhysFrame::new(frame));
+    }
+    result
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_dontneed_zaps_shared_mappings);

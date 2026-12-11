@@ -586,7 +586,7 @@ struct MappingOwner {
     /// `mremap` growth and `MREMAP_DONTUNMAP` ([`dont_expand_at`]), and
     /// `no_split` refuses every operation that would cut the row
     /// ([`split_refused`]). `VM_IO | VM_PFNMAP` refuse `get_user_pages`
-    /// ([`gup_refused_at`], [`first_pfn_map`]). A private PFN mapping is
+    /// ([`gup_refused_at`]). A private PFN mapping is
     /// `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP`, with its own
     /// `dont_copy`. Splits and moves keep them; `/proc/<pid>/smaps` shows
     /// them ([`vma_flags_snapshot`]).
@@ -703,24 +703,6 @@ pub(crate) fn vm_flags_at(address_space_id: u64, va: u64) -> narf_filesystem::Mm
 /// `VM_IO | VM_PFNMAP` (`mm/gup.c::check_vma_flags`, `-EFAULT`).
 pub(crate) fn gup_refused_at(address_space_id: u64, va: u64) -> bool {
     vm_flags_at(address_space_id, va).refuses_gup()
-}
-
-/// The first address of `[start, end)` an owner row covers whose VMA
-/// `select` picks by its `vm_flags`: where a VMA walk (`madvise_walk_vmas`,
-/// `__get_user_pages`) meets the first VMA that refuses it.
-pub(crate) fn first_pfn_map(
-    address_space_id: u64,
-    start: u64,
-    end: u64,
-    select: impl Fn(&narf_filesystem::MmapVmFlags) -> bool,
-) -> Option<u64> {
-    let bucket = existing_mapping_owners(address_space_id)?;
-    let owners = bucket.lock();
-    owners
-        .iter()
-        .filter(|mapping| mapping.base < end && start < mapping.base.saturating_add(mapping.len))
-        .find(|mapping| select(&mapping.vm_flags))
-        .map(|mapping| mapping.base.max(start))
 }
 
 type MappingOwners = Arc<MappingOwnerTable>;
