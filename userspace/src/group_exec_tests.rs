@@ -631,3 +631,45 @@ fn smoke_exec_moves_perf_contexts() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_exec_moves_perf_contexts);
+
+/// `task/<tid>/status` and `stat` describe the thread. A main thread that has
+/// exited stays there as a zombie until its process ends.
+fn smoke_proc_shows_each_thread_and_an_exited_leader() -> TestResult {
+    use narf_filesystem::procfs::TaskInfoQuery;
+    with_group(|| {
+        set_task(THREAD);
+        drop_privileges()?;
+        leader_exits()?;
+        let thread = |tid| crate::handlers::proc_task_info(PID, TaskInfoQuery::Thread(tid));
+        let (leader, worker) = (
+            thread(PID).ok_or("the exited main thread has no status")?,
+            thread(TID).ok_or("a thread has no status")?,
+        );
+        check(
+            crate::handlers::proc_thread_list(PID).contains(&PID),
+            "the exited main thread is not listed",
+        )?;
+        check(
+            leader.state == 'Z'
+                && crate::handlers::proc_thread_stat(PID).is_some_and(|t| t.state == 'Z'),
+            "the exited main thread is not a zombie",
+        )?;
+        check(worker.state != 'Z', "a running thread is a zombie")?;
+        check(
+            leader.uid == 0 && worker.uid == UID as u32,
+            "a thread's status has another thread's ids",
+        )?;
+        check(
+            leader.pid == worker.pid,
+            "the threads are not in one process",
+        )?;
+        check(
+            thread(OTHER).is_none(),
+            "another process's thread has a status here",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_proc_shows_each_thread_and_an_exited_leader
+);

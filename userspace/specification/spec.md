@@ -3747,6 +3747,10 @@ exec needs it, or leaves when the group is dead. The rows that belong to the
 process (process group, session, terminal, start time, OOM adjustment, core
 dump filter, prctl state) stay until the last thread is gone.
 
+`/proc/<pid>/task/<tid>` lists it, with state `Z`, until then. In `status` there
+the name, state, ids, capabilities, signal sets, tracer, seccomp state and CPUs
+are those of the thread, and the rest is the process's.
+
 A thread that exits, or replaces its program, first goes through the robust
 futexes it registered (`set_robust_list`), while its address space is still
 there (Linux `futex_exit_release`, `futex_exec_release`). A word that names the

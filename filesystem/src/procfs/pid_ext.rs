@@ -1657,7 +1657,16 @@ impl DirOps for ProcTaskTidDir {
                 proc_pid_ino(self.ino, name),
                 self.pid,
             ))),
-            _ => None,
+            "environ" | "auxv" | "statm" | "limits" | "oom_score" | "oom_score_adj" => {
+                let mut file = lookup_pid_ext(self.pid, name)?;
+                file.ino = proc_pid_ino(self.ino, name);
+                Some(Arc::new(file))
+            }
+            _ => {
+                let ino = proc_pid_ino(self.ino, name);
+                let file = super::ProcPidFile::for_thread(self.pid, self.tid, name, ino)?;
+                Some(Arc::new(file))
+            }
         }
     }
     /// `tid_base_stuff`: `DIR("fd", …)` and `DIR("fdinfo", …)`. A thread's
@@ -1680,9 +1689,29 @@ impl DirOps for ProcTaskTidDir {
         }
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
-        let files = ["comm", "io", "mem", "stat", "stack", "syscall", "wchan"]
-            .into_iter()
-            .map(|name| (name, FileType::File));
+        let files = [
+            "auxv",
+            "cmdline",
+            "comm",
+            "environ",
+            "io",
+            "limits",
+            "maps",
+            "mem",
+            "numa_maps",
+            "oom_score",
+            "oom_score_adj",
+            "smaps",
+            "smaps_rollup",
+            "stack",
+            "stat",
+            "statm",
+            "status",
+            "syscall",
+            "wchan",
+        ]
+        .into_iter()
+        .map(|name| (name, FileType::File));
         let dirs = ["fd", "fdinfo", "ns", "net"]
             .into_iter()
             .map(|name| (name, FileType::Dir));
@@ -2052,8 +2081,6 @@ fn test_thread_stat(tid: u64) -> Option<super::ThreadStat> {
         syscall,
         wchan: parked.then(|| alloc::string::String::from("futex")),
         processor: 0,
-        spec_store_bypass: 0,
-        spec_indirect_branch: 0,
     })
 }
 
@@ -2121,6 +2148,38 @@ fn smoke_task_tid_syscall_and_wchan_describe_the_thread() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/pid_ext",
     smoke_task_tid_syscall_and_wchan_describe_the_thread
+);
+
+/// Whatever `task/<tid>/` lists can be opened, `status` among it, and what only
+/// a process has (`tgid_base_stuff`) is not there.
+fn smoke_task_tid_lists_what_it_has() -> TestResult {
+    let dir = ProcTaskTidDir {
+        pid: 1,
+        tid: 8,
+        ino: 99,
+    };
+    let names: Vec<_> = dir.iter().map(|entry| entry.name.to_string()).collect();
+    for name in &names {
+        let Some(file) = dir.lookup(name) else {
+            return TestResult::Fail("task/<tid>/ lists a name that it does not have");
+        };
+        if file.ino() != proc_pid_ino(99, name) {
+            return TestResult::Fail("a file in task/<tid>/ has the inode of another one");
+        }
+    }
+    if !names.iter().any(|name| name == "status") {
+        return TestResult::Fail("task/<tid>/ has no status");
+    }
+    for name in ["task", "timerslack_ns", "coredump_filter", "mountstats"] {
+        if dir.lookup(name).is_some() {
+            return TestResult::Fail("task/<tid>/ has a file that only a process has");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/pid_ext",
+    smoke_task_tid_lists_what_it_has
 );
 
 fn test_thread_sched_snapshot(tid: u64) -> Option<super::ProcSchedSnapshot> {

@@ -9889,6 +9889,18 @@ fn live_task_state(task: u64) -> char {
     }
 }
 
+/// [`live_task_state`], or 'Z' for a task that has exited and is not released:
+/// a process that was not waited for, or a main thread whose process lives on.
+fn task_state(task: u64) -> char {
+    let zombie = crate::task::with_task_ref(task, |t| {
+        t.state.load(Ordering::Acquire) == crate::task::TASK_ZOMBIE
+    });
+    match zombie {
+        Some(true) => 'Z',
+        _ => live_task_state(task),
+    }
+}
+
 /// `/proc` stat fields 14-17 (`utime stime cutime cstime`) in USER_HZ
 /// ticks, as `fs/proc/array.c::do_task_stat` builds them: `whole` (the
 /// `/proc/<pid>/stat` view) sums the thread group, otherwise the one thread
@@ -9921,19 +9933,9 @@ pub fn proc_thread_stat(tid: u64) -> Option<narf_filesystem::procfs::ThreadStat>
         comm: proc_comm_of_task(task).unwrap_or_else(|| alloc::format!("task-{tid}")),
         utime_ticks,
         stime_ticks,
-        // Same precedence as the process-level report, minus 'Z': a zombie
-        // thread has no row in `/proc/<pid>/task` to read.
-        state: live_task_state(task),
+        state: task_state(task),
         tgid: task_to_pid_raw(task),
         processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(task)).unwrap_or(0),
-        spec_store_bypass: crate::speculation::status_value(
-            task,
-            crate::speculation::PR_SPEC_STORE_BYPASS,
-        ),
-        spec_indirect_branch: crate::speculation::status_value(
-            task,
-            crate::speculation::PR_SPEC_INDIRECT_BRANCH,
-        ),
     })
 }
 
@@ -10679,6 +10681,12 @@ pub fn proc_task_info(
     if !live {
         return None;
     }
+    // The thread whose own state is asked for.
+    let thread = match query {
+        TaskInfoQuery::Thread(visible) => task_of_visible_tid(visible)
+            .filter(|&thread| thread == tid || task_to_pid_raw(thread) == Some(pid))?,
+        _ => tid,
+    };
     // lookup/stat ownership checks do not need an mm, argv, descriptors,
     // thread census or signal table. htop performs these for every proc file
     // it opens, often several times per PID during one refresh.
@@ -10825,7 +10833,7 @@ pub fn proc_task_info(
     // Comm name — from the task identity (written at exec time
     // or via prctl(PR_SET_NAME)). Falls back to a "task-N"
     // default when no name has been set.
-    let comm = proc_comm_of(pid).unwrap_or_else(|| {
+    let comm = proc_comm_of_task(thread).unwrap_or_else(|| {
         if pid == 0 {
             alloc::string::String::from("kernel")
         } else {
@@ -10843,7 +10851,8 @@ pub fn proc_task_info(
     // regions (the latter has no VFS-path dependency). Snapshot it once so
     // maps rendering neither locks on every VMA nor exposes a half-updated
     // exec image.
-    let image_mappings = if query != TaskInfoQuery::Basic {
+    let with_vmas = matches!(query, TaskInfoQuery::Maps | TaskInfoQuery::Vmas);
+    let image_mappings = if with_vmas {
         proc_image_mappings_snapshot(tid)
     } else {
         None
@@ -10862,7 +10871,7 @@ pub fn proc_task_info(
     use narf_filesystem::procfs::ProcVma;
     use narf_memory::RegionPerms;
     let mut vmas = alloc::vec::Vec::new();
-    if query != TaskInfoQuery::Basic {
+    if with_vmas {
         if let Some(as_arc) = as_arc {
             // Per-mmap file identity, carried by the file-owner rows so it
             // follows munmap splits, mremap and fork exactly as the mapping
@@ -10984,7 +10993,7 @@ pub fn proc_task_info(
     // keys on the visible pid. USER_HZ = 100 → 10ms per tick.
     const NS_PER_TICK: u64 = 10_000_000;
     // One pass over the disposition table; it is behind a lock.
-    let dispositions = sig_disposition_masks(tid);
+    let dispositions = sig_disposition_masks(thread);
     let (utime_ticks, stime_ticks, cutime_ticks, cstime_ticks) = proc_stat_cpu_ticks(tid, true);
     Some(ProcTaskInfo {
         // Report the pid the reader asked for (its namespace view), not the
@@ -10997,7 +11006,7 @@ pub fn proc_task_info(
         // Reporting 'R' for a stopped task made `ps` and every monitor show a
         // ptrace-stopped or job-control-stopped process as running, and left a
         // tracer with no way to confirm from /proc that its tracee had stopped.
-        state: if zombie { 'Z' } else { live_task_state(tid) },
+        state: task_state(thread),
         brk_top,
         stack_top,
         cmdline,
@@ -11037,21 +11046,21 @@ pub fn proc_task_info(
         // the status Uid:/Gid: lines. Defaults to 0/0 (root) for tasks that
         // never called setuid/setgid, matching NARF's default identity.
         uid: {
-            let c = read_uidgid(tid);
+            let c = read_uidgid(thread);
             c.euid
         },
         gid: {
-            let c = read_uidgid(tid);
+            let c = read_uidgid(thread);
             c.egid
         },
         // Live thread count of this thread-group (visible pid keys the table).
         num_threads: thread_group_live_count(pid),
-        umask: umask_of(tid),
-        sig_pending: signal_pending_of(tid),
-        sig_blocked: signal_mask_of(tid),
+        umask: umask_of(thread),
+        sig_pending: signal_pending_of(thread),
+        sig_blocked: signal_mask_of(thread),
         sig_ignored: dispositions.0,
         sig_caught: dispositions.1,
-        cpus_allowed: task_cpus_allowed(tid),
+        cpus_allowed: task_cpus_allowed(thread),
         nr_cpus: narf_lib::smp::cpu_count(),
         caps: {
             // A task without a credential of its own has the FULL set by design
@@ -11059,7 +11068,7 @@ pub fn proc_task_info(
             // what systemd's unit-capability check expects of PID 1, and
             // the reason the renderer hardcoded it. Everything that has
             // actually narrowed its credential now reports what it holds.
-            let c = read_caps(tid);
+            let c = read_caps(thread);
             [
                 c.inheritable,
                 c.permitted,
@@ -11068,24 +11077,24 @@ pub fn proc_task_info(
                 c.ambient,
             ]
         },
-        no_new_privs: read_prctl(tid).no_new_privs,
-        seccomp_mode: crate::seccomp::mode_of(tid),
-        seccomp_filters: crate::seccomp::filter_count_of(tid) as u32,
+        no_new_privs: read_prctl(thread).no_new_privs,
+        seccomp_mode: crate::seccomp::mode_of(thread),
+        seccomp_filters: crate::seccomp::filter_count_of(thread) as u32,
         spec_store_bypass: crate::speculation::status_value(
-            tid,
+            thread,
             crate::speculation::PR_SPEC_STORE_BYPASS,
         ),
         spec_indirect_branch: crate::speculation::status_value(
-            tid,
+            thread,
             crate::speculation::PR_SPEC_INDIRECT_BRANCH,
         ),
-        processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(tid)).unwrap_or(0),
+        processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(thread)).unwrap_or(0),
         // `get_task_tracer` is pid-keyed and returns the tracer's pid, so
         // it goes back out through the reader's namespace like every other
         // pid in this file. A tracer the reader cannot see reports 0 —
         // Linux does the same, rather than leaking a pid from a namespace
         // the reader has no business observing.
-        tracer_pid: crate::ptrace::get_task_tracer(pid)
+        tracer_pid: crate::ptrace::get_task_tracer(task_to_linux_tid_raw(thread).unwrap_or(pid))
             .map(|tracer| report_pid_to(tid, tracer))
             .unwrap_or(0),
         // `try_with_table`, never `with_table`: a stat-family syscall on a
@@ -11097,7 +11106,7 @@ pub fn proc_task_info(
         // stat-path callers also clone their FileOps out of the lock first, so
         // this guard is defence-in-depth (it also protects the fatal-fault
         // VMA dump, which calls proc_task_info from any faulting context).
-        fd_table_size: fd::try_with_table(tid, |t| t.fd_table_size())
+        fd_table_size: fd::try_with_table(thread, |t| t.fd_table_size())
             // Floored at NR_OPEN_DEFAULT (64), Linux's initial table size.
             // This is BEST-EFFORT: `try_with_table` returns None when the
             // shard or table lock is momentarily contended (a sibling thread

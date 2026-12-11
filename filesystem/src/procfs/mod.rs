@@ -455,6 +455,10 @@ pub enum TaskInfoQuery {
     /// Saved exec arguments only; no mm or status metadata.
     Cmdline,
     Basic,
+    /// [`Self::Basic`] for `task/<tid>/status`: what is a thread's own comes
+    /// from the thread that the reader names so, and not from the main thread.
+    /// `None` if the process has no such thread.
+    Thread(u64),
     /// VMA metadata only: no backing-page, NUMA, or PSS accounting.
     Maps,
     /// VMA metadata plus residency accounting for smaps/numa_maps.
@@ -760,11 +764,6 @@ pub struct ThreadStat {
     pub wchan: Option<String>,
     /// CPU number last executed on (`processor`, `/proc/[pid]/stat` field 39).
     pub processor: u32,
-    /// This thread's speculation-control state, as in [`ProcTaskInfo`]:
-    /// `prctl(PR_SET_SPECULATION_CTRL)` is per thread, and so are the two
-    /// lines of `task/<tid>/status`.
-    pub spec_store_bypass: i64,
-    pub spec_indirect_branch: i64,
 }
 type ThreadStatFn = fn(u64) -> Option<ThreadStat>;
 
@@ -1974,9 +1973,9 @@ pub(crate) fn task_file_owners(pid: u64) -> (u32, u32) {
 struct ProcPidFile {
     pid: u64,
     /// `Some(tid)` for `/proc/<tid>` opened by a non-leader thread's id: the
-    /// thread group's file, but stat/status describe that thread (its pid
-    /// field and state), as `proc_pid_lookup` hands Linux's `/proc/<tid>`
-    /// the thread's own task. The tid is the one the reader named.
+    /// thread group's file, but stat/status describe that thread, as
+    /// `proc_pid_lookup` hands Linux's `/proc/<tid>` the thread's own task.
+    /// The tid is the one the reader named. Also for `task/<tid>/status`.
     thread: Option<u64>,
     field: PidField,
     /// `/proc/<pid>/<name>`'s inode (see `pid_entry_ino`).
@@ -2003,6 +2002,29 @@ enum PidField {
     Smaps,
     SmapsRollup,
     Comm,
+}
+
+impl ProcPidFile {
+    /// `task/<tid>/<name>` for the files that describe the thread or that all
+    /// threads share, with inode `ino`.
+    fn for_thread(pid: u64, tid: u64, name: &str, ino: u64) -> Option<Self> {
+        let field = match name {
+            "status" => PidField::Status,
+            "cmdline" => PidField::Cmdline,
+            "maps" => PidField::Maps,
+            "numa_maps" => PidField::NumaMaps,
+            "smaps" => PidField::Smaps,
+            "smaps_rollup" => PidField::SmapsRollup,
+            _ => return None,
+        };
+        Some(Self {
+            pid,
+            thread: Some(tid),
+            field,
+            ino,
+            rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
+        })
+    }
 }
 
 impl core::fmt::Debug for ProcPidFile {
@@ -2039,7 +2061,9 @@ impl FileOps for ProcPidFile {
                 PidField::Cmdline => TaskInfoQuery::Cmdline,
                 PidField::Maps => TaskInfoQuery::Maps,
                 PidField::NumaMaps | PidField::Smaps | PidField::SmapsRollup => TaskInfoQuery::Vmas,
-                _ => TaskInfoQuery::Basic,
+                PidField::Status => self
+                    .thread
+                    .map_or(TaskInfoQuery::Basic, TaskInfoQuery::Thread),
             };
             let info = match task_info(pid, query) {
                 Some(i) => i,
@@ -2055,41 +2079,23 @@ impl FileOps for ProcPidFile {
                     return Err(FsError::NoSuchProcess);
                 }
             };
-            // `/proc/<tid>`: the thread's own pid field and state.
-            let thread_view = self.thread.map(|tid| {
-                let stat = hook_thread_stat(tid);
-                let speculation = stat
-                    .as_ref()
-                    .map(|t| (t.spec_store_bypass, t.spec_indirect_branch));
-                (tid, stat.map(|t| (t.state, t.processor)), speculation)
-            });
             let body = match field {
-                PidField::Stat => match thread_view {
-                    Some((tid, thread_stat, _)) => render_stat(&ProcTaskInfo {
-                        pid: tid,
-                        state: thread_stat.map_or(info.state, |(state, _)| state),
-                        processor: thread_stat.map_or(info.processor, |(_, cpu)| cpu),
-                        ..info
-                    }),
+                // `/proc/<tid>`: the thread's own pid field and state.
+                PidField::Stat => match self.thread {
+                    Some(tid) => {
+                        let thread = hook_thread_stat(tid).map(|t| (t.state, t.processor));
+                        let (state, processor) = thread.unwrap_or((info.state, info.processor));
+                        render_stat(&ProcTaskInfo {
+                            pid: tid,
+                            state,
+                            processor,
+                            ..info
+                        })
+                    }
                     None => render_stat(&info),
                 },
-                PidField::Status => match thread_view {
-                    // Tgid stays the group's; Pid/NSpid, State and the
-                    // speculation-control state are the thread's
-                    // (`proc_pid_status`).
-                    Some((tid, thread_stat, speculation)) => try_render_status(
-                        &ProcTaskInfo {
-                            state: thread_stat.map_or(info.state, |(state, _)| state),
-                            spec_store_bypass: speculation
-                                .map_or(info.spec_store_bypass, |(ssb, _)| ssb),
-                            spec_indirect_branch: speculation
-                                .map_or(info.spec_indirect_branch, |(_, ib)| ib),
-                            ..info
-                        },
-                        Some(tid),
-                    )?,
-                    None => try_render_status(&info, None)?,
-                },
+                // Tgid stays the group's; Pid/NSpid are the thread's.
+                PidField::Status => try_render_status(&info, self.thread)?,
                 PidField::Cmdline => return slice_read(&info.cmdline, offset, buf),
                 PidField::Maps => render_maps(&info),
                 PidField::NumaMaps => render_numa_maps(&info),
@@ -5240,7 +5246,7 @@ fn smoke_proc_maps_query_skips_residency() -> TestResult {
                 TaskInfoQuery::Statm => 5,
                 TaskInfoQuery::Stat => 6,
                 TaskInfoQuery::Cmdline => 7,
-                TaskInfoQuery::Basic => 1,
+                TaskInfoQuery::Basic | TaskInfoQuery::Thread(_) => 1,
                 TaskInfoQuery::Maps => 2,
                 TaskInfoQuery::Vmas => 3,
             },
@@ -5472,38 +5478,25 @@ kernel_test_in!(
 fn smoke_thread_status_reports_its_own_speculation_control() -> TestResult {
     // The leader left Speculative Store Bypass enabled; thread 8 was
     // force-disabled (it entered seccomp, say).
-    fn leader(_pid: u64, _query: TaskInfoQuery) -> Option<ProcTaskInfo> {
+    fn snapshot(_pid: u64, query: TaskInfoQuery) -> Option<ProcTaskInfo> {
+        let (spec_store_bypass, spec_indirect_branch) = match query {
+            TaskInfoQuery::Thread(8) => (1 | 8, 2),
+            TaskInfoQuery::Thread(_) => return None,
+            _ => (1 | 2, 4),
+        };
         Some(ProcTaskInfo {
-            spec_store_bypass: 1 | 2,
-            spec_indirect_branch: 4,
+            spec_store_bypass,
+            spec_indirect_branch,
             ..sample_task_info()
         })
     }
-    fn thread(tid: u64) -> Option<ThreadStat> {
-        (tid == 8).then(|| ThreadStat {
-            comm: String::from("worker"),
-            utime_ticks: 0,
-            stime_ticks: 0,
-            state: 'S',
-            tgid: Some(7),
-            syscall: None,
-            wchan: None,
-            processor: 0,
-            spec_store_bypass: 1 | 8,
-            spec_indirect_branch: 2,
-        })
-    }
-    struct Restore(usize, usize);
+    struct Restore(usize);
     impl Drop for Restore {
         fn drop(&mut self) {
             TASK_INFO_HOOK.store(self.0, Ordering::Release);
-            __test_thread_stat_hook_restore(self.1);
         }
     }
-    let _restore = Restore(
-        TASK_INFO_HOOK.swap(leader as TaskInfoFn as usize, Ordering::AcqRel),
-        __test_thread_stat_hook_swap(Some(thread)),
-    );
+    let _restore = Restore(TASK_INFO_HOOK.swap(snapshot as TaskInfoFn as usize, Ordering::AcqRel));
     let read = |thread| {
         let file = ProcPidFile {
             pid: 7,
