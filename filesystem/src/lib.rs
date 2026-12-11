@@ -9846,7 +9846,7 @@ impl VfsRegistry {
             if !path_is_proper_descendant(&mount.path, &child_host) {
                 return false;
             }
-            if !covering_mount(&q, &mount.path).is_some_and(|top| top.id == mount.id) {
+            if covering_mount(&q, &mount.path).is_none_or(|top| top.id != mount.id) {
                 return false;
             }
             // Walk the recorded parent chain to `covering`.
