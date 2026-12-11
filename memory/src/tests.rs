@@ -8390,34 +8390,38 @@ fn smoke_memory_address_space_batched_swap_lifecycle() -> TestResult {
         return TestResult::Fail("batch page-out did not charge every slot");
     }
 
-    // Fault the middle page: the first-class batch-in path restores it and
-    // the consecutive page ahead, leaving page zero swapped for teardown.
+    // Fault the middle page: it is mapped, the consecutive page ahead is read
+    // into the swap cache with it (`swap_vma_readahead`) and stays unmapped
+    // there, and page zero, behind the fault, stays in its slot.
     // SAFETY: same live-root/fault-path contract as a real user #PF.
     if unsafe { aspace.demand_alloc_page(VirtAddr::new(base.as_u64() + 4096)) }.is_err() {
         return TestResult::Fail("swap fault-in failed");
     }
     let after_fault = aspace.regions_snapshot();
-    if after_fault[0].phys[0].raw() != 0 {
-        return TestResult::Fail("batch-in unexpectedly pulled a page behind the fault");
+    let backed: alloc::vec::Vec<bool> = after_fault[0].phys.iter().map(|p| p.raw() != 0).collect();
+    if backed != [false, true, false] {
+        return TestResult::Fail("the fault mapped another page than its own");
     }
-    for index in 1..N {
-        let restored = after_fault[0].phys[index];
-        if restored.raw() == 0 {
-            return TestResult::Fail("fault-in did not republish Region backing");
-        }
-        // SAFETY: restored is resident and region-owned until teardown.
-        if unsafe { core::ptr::read_volatile(restored.kernel_ptr::<u8>()) } != 0x91 + index as u8 {
-            return TestResult::Fail("fault-in content mismatch");
-        }
+    // SAFETY: the mapped page is region-owned until teardown.
+    if unsafe { core::ptr::read_volatile(after_fault[0].phys[1].kernel_ptr::<u8>()) } != 0x92 {
+        return TestResult::Fail("fault-in content mismatch");
     }
-    if crate::swap_stats().resident != 1 {
-        return TestResult::Fail("batched page-in slot accounting is wrong");
+    let stats = crate::swap_stats();
+    if stats.resident != 2 || stats.cached != 1 {
+        return TestResult::Fail("the page read ahead is not in the swap cache");
+    }
+    // SAFETY: as above.
+    if unsafe { aspace.demand_alloc_page(VirtAddr::new(base.as_u64() + 2 * 4096)) }.is_err()
+        || crate::swap_stats().pages_in != stats.pages_in
+        || crate::swap_stats().resident != 1
+    {
+        return TestResult::Fail("the page read ahead was not mapped from the swap cache");
     }
 
     if aspace.unmap_region(base).is_err() {
         return TestResult::Fail("mixed resident/swapped teardown failed");
     }
-    if crate::swap_stats().resident != 0 {
+    if crate::swap_stats().resident != 0 || crate::swap_stats().cached != 0 {
         return TestResult::Fail("teardown leaked the unfaulted swap slot");
     }
 

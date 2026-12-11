@@ -3,8 +3,9 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Reclaim never moves or drops a page pinned for device access
-//! (`UserPagePin`): swap-out skips it, including a pin that lands between the
-//! swap commit and its publication, and lazy-free discard keeps it, whether
+//! (`UserPagePin`): swap-out skips it, a pin that lands after the page went
+//! into the swap cache takes it back from there, and lazy-free discard keeps
+//! it, whether
 //! the pin predates `MADV_FREE`, follows it, or holds at discard time. Each
 //! test writes through the pin as a device would and proves the mapping
 //! still shows those bytes. Multi-owner migration is covered beside its
@@ -211,12 +212,14 @@ mod x86_64 {
         }
     }
 
-    /// A pin that lands after the swap batch committed its swap entries but
-    /// before it published them refuses that page: its leaf comes back, dirty,
-    /// its slot is released, no invalidation fires for it, and the device's
-    /// writes stay visible. The other page of the batch is swapped.
+    /// A pin that lands after the batch put the page into the swap cache, before
+    /// it is written, faults the page back from there (`do_swap_page`): the
+    /// same frame, mapped writable, with its slot given up, and the batch
+    /// leaves it. Its mapping was invalidated once, when its leaf went
+    /// (`try_to_unmap_one`). The device's writes stay visible. The other page
+    /// of the batch is swapped.
     #[cfg(feature = "kernel-test")]
-    fn smoke_dma_pin_swap_commit_refuses_racing_pin() -> TestResult {
+    fn smoke_dma_pin_swap_commit_racing_pin_takes_the_cached_page() -> TestResult {
         const BASE: u64 = 0x0000_0080_2f20_0000;
         if let Err(result) = swap_ready() {
             return result;
@@ -231,9 +234,6 @@ mod x86_64 {
                 Ok(interval) => interval,
                 Err(_) => return TestResult::Fail("interval insert"),
             };
-        // SAFETY: the test's live root.
-        let leaf_before = unsafe { flags_at(space.root, va(BASE, 1)) }
-            .map(|flags| flags | crate::paging::PtFlags::DIRTY);
         *RACE_TARGET.lock() = Some((space.clone(), va(BASE, 1).as_u64()));
         crate::swap::__test_after_swap_commit(Some(pin_after_swap_commit));
         // SAFETY: the test's live root and private resident run.
@@ -244,7 +244,7 @@ mod x86_64 {
             return TestResult::Fail("the racing pin was not taken");
         };
         if swapped != Ok(1) {
-            return TestResult::Fail("the racing pin did not refuse exactly its page");
+            return TestResult::Fail("the batch did not leave exactly the pinned page");
         }
         let after = backing(&space, BASE);
         if after.len() != 2
@@ -253,15 +253,15 @@ mod x86_64 {
             // SAFETY: the test's live root.
             || unsafe { translate(space.root, va(BASE, 1)) } != Some(frames[1])
             // SAFETY: as above.
-            || unsafe { flags_at(space.root, va(BASE, 1)) } != leaf_before
+            || !unsafe { flags_at(space.root, va(BASE, 1)) }.is_some_and(|flags| flags.writable())
         {
-            return TestResult::Fail("the refused page's leaf or backing was not restored");
+            return TestResult::Fail("the pinned page did not come back writable in its frame");
         }
-        if crate::swap_stats().resident != 1 {
-            return TestResult::Fail("the refused page kept its swap slot");
+        if crate::swap_stats().resident != 1 || crate::swap_stats().cached != 0 {
+            return TestResult::Fail("the pinned page kept its swap slot");
         }
-        if count.0.load(Ordering::SeqCst) != 0 || interval.read_retry(0) {
-            return TestResult::Fail("the refused page was invalidated");
+        if count.0.load(Ordering::SeqCst) != 1 {
+            return TestResult::Fail("the pinned page's leaf went without one invalidation");
         }
         device_write(&pin, 0x88);
         if !shows(&space, va(BASE, 1), 0x88) {
@@ -281,7 +281,10 @@ mod x86_64 {
         TestResult::Pass
     }
     #[cfg(feature = "kernel-test")]
-    kernel_test_in!("memory", smoke_dma_pin_swap_commit_refuses_racing_pin);
+    kernel_test_in!(
+        "memory",
+        smoke_dma_pin_swap_commit_racing_pin_takes_the_cached_page
+    );
 
     /// Lazy-free never discards a page a device may have written through a
     /// pin. A: pinned before MADV_FREE, which does not mark it. B: marked,

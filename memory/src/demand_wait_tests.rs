@@ -190,17 +190,20 @@ kernel_test_in!(
 fn smoke_demand_wait_real_fault_enters_unlocked_wait() -> TestResult {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     fn complete_owner(wait: DemandPageWait<'_>) -> Result<(), AddressSpaceError> {
+        let WaitSource::Claim(space) = wait.source else {
+            panic!("a demand fault waited for a swap read");
+        };
         let mut wait = core::pin::pin!(wait);
         CALLS.fetch_add(1, Ordering::Relaxed);
         assert!(
-            wait.space.regions.try_lock().is_some(),
+            space.regions.try_lock().is_some(),
             "fault held region lock across wait"
         );
         let count = Arc::new(Count::default());
         let waker = Waker::from(count.clone());
         let mut cx = Context::from_waker(&waker);
         assert!(wait.as_mut().poll(&mut cx).is_pending());
-        wait.space.cancel_demand_page(wait.page, wait.ticket);
+        space.cancel_demand_page(wait.page, wait.ticket);
         assert_eq!(count.0.load(Ordering::Relaxed), 1);
         assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
         Ok(())

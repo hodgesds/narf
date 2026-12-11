@@ -2111,10 +2111,10 @@ pub enum ReclaimOutcome {
     /// `page_in` discovery) is a Wave C+1 follow-up.
     ///
     /// The **live**, batched swap path now lives in `crate::swap` plus
-    /// `AddressSpace::swap_out_reclaim_plan`: it writes a selected run in one
-    /// backend call, transfers Region/PTE ownership, invalidates once, and
-    /// faults consecutive leaves back through `swap_in_batch`. This per-phys
-    /// seam still lacks reverse mappings; callers with rmap/VMA context feed
+    /// `AddressSpace::swap_out_reclaim_plan`: it unmaps a selected run into
+    /// the swap cache, invalidates once, writes it in one backend call, and
+    /// faults it back through the swap cache. This per-phys seam still lacks
+    /// reverse mappings; callers with rmap/VMA context feed
     /// `plan_reclaim_ranges` and the AddressSpace executor.
     DeferToPager,
 }

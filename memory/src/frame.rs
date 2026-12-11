@@ -2221,12 +2221,74 @@ pub fn alloc_frame_on_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, F
 
 /// Reserve-respecting variant of [`alloc_frame_anywhere`].
 pub fn alloc_frame_anywhere_ctx(ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
+    alloc_frame_anywhere_charging(ctx, true)
+}
+
+fn alloc_frame_anywhere_charging(
+    ctx: AllocContext,
+    charge: bool,
+) -> Result<PhysFrame, FrameAllocError> {
     let node = current_cpu_node();
     reserve_permits(ctx, node)?;
-    let charge = charge_user_alloc(ctx, node, PAGE_SIZE)?;
+    let charge = charge_user_alloc(
+        if charge { ctx } else { AllocContext::Kernel },
+        node,
+        PAGE_SIZE,
+    )?;
     let r = with_installed(|a| a.alloc_frame_anywhere());
     commit_user_charge(charge, &r, PAGE_SIZE);
     r
+}
+
+/// `User`-context allocation on `node` (falling back as
+/// [`alloc_frame_on_ctx`] does), `anywhere` for the allocator's choice, or
+/// strictly on `node` preferring `preferred`'s distance order, without a
+/// memory-cgroup charge: for a page that is charged to a cgroup other than the
+/// current task's ([`charge_frame_to_memcg`]).
+pub(crate) fn alloc_user_frame_uncharged(
+    node: usize,
+    strict: Option<usize>,
+    anywhere: bool,
+) -> Result<PhysFrame, FrameAllocError> {
+    match strict {
+        Some(preferred) => alloc_frame_on_strict_inner(node, preferred, AllocContext::User, false),
+        None if anywhere => alloc_frame_anywhere_charging(AllocContext::User, false),
+        None => alloc_frame_on_charging(node, AllocContext::User, false),
+    }
+}
+
+/// Charge `frame`, a user page allocated without a charge, to memory cgroup
+/// `id`, or to the current task's if `id` is gone (Linux
+/// `mem_cgroup_swapin_charge_folio`). On `Err` nothing was charged, the caller
+/// frees the frame, and the cgroup at its limit has a memcg OOM queued, as for
+/// a refused charge of the current task's.
+pub(crate) fn charge_frame_to_memcg(frame: PhysFrame, id: u32) -> Result<(), FrameAllocError> {
+    #[cfg(feature = "cgroup")]
+    match crate::cgroup_charge::charge_memcg(id, PAGE_SIZE, false) {
+        Ok((charged, _)) => cow::set_frame_memcg(frame.start_address(), charged),
+        Err((refused, pid)) => {
+            crate::cgroup_charge::request_memcg_oom(refused, pid);
+            let node = current_cpu_node().min(MAX_NUMA_NODES - 1);
+            return Err(crate::reclaim::request_reclaim_ticket(node, 1, false)
+                .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure));
+        }
+    }
+    #[cfg(not(feature = "cgroup"))]
+    let _ = (frame, id);
+    Ok(())
+}
+
+/// The memory cgroup that the user page `phys` is charged to; 0 for none.
+pub(crate) fn page_memcg(phys: PhysAddr) -> u32 {
+    #[cfg(feature = "cgroup")]
+    {
+        cow::frame_memcg(phys)
+    }
+    #[cfg(not(feature = "cgroup"))]
+    {
+        let _ = phys;
+        0
+    }
 }
 
 /// `User`-context strict per-node allocation of a page-migration destination.
@@ -3288,12 +3350,27 @@ const SLAB_DIRECT_RECLAIM_PAGES: usize = 512;
 /// are refused (and the reclaimer woken) once they would breach the `min`
 /// watermark reserve; `Kernel` allocations may consume it.
 fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
+    alloc_frame_on_charging(node, ctx, true)
+}
+
+/// [`alloc_frame_on_inner_ctx`], with the memory-cgroup charge of a user
+/// allocation made only when `charge` is set (a page read back from swap is
+/// charged to the cgroup its slot names instead).
+fn alloc_frame_on_charging(
+    node: usize,
+    ctx: AllocContext,
+    charge: bool,
+) -> Result<PhysFrame, FrameAllocError> {
     reserve_permits(ctx, node)?;
     // Memory-cgroup accounting: a user page is charged to the current task's
     // cgroup before the allocation commits, and the charge is recorded on
     // the frame so its final free uncharges the same cgroup. Kernel
     // allocations (`alloc_frame`, the heap) are not charged.
-    let charge = charge_user_alloc(ctx, node, PAGE_SIZE)?;
+    let charge = charge_user_alloc(
+        if charge { ctx } else { AllocContext::Kernel },
+        node,
+        PAGE_SIZE,
+    )?;
     let mut r = with_installed(|a| a.alloc_frame_on(node));
     if r.is_err() {
         // The slab grows one size-class at a time and parks emptied frames in
@@ -5598,6 +5675,7 @@ pub mod cow {
         }
         #[cfg(feature = "cgroup")]
         init_memcg_words(frames);
+        crate::page_flags::init(frames);
         FLAT_FRAMES.store(frames, Ordering::Relaxed);
         FLAT.store(base, Ordering::Release);
         // Page tables registered before the table existed (kernel tables

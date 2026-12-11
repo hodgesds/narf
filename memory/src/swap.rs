@@ -2,36 +2,34 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Batched swap / page-out subsystem.
+//! Swap: anonymous pages that leave memory for a backing store and come back.
 //!
-//! # Why this exists (and what makes it NARF-shaped)
+//! # Shape
 //!
-//! Wave C landed the `Pager` *seam* (`crate::pager`): a trait that can
-//! say "stash these 4 KiB somewhere and hand me a token back", plus a
-//! `ReclaimOutcome::DeferToPager` variant. What it did *not* ship was a
-//! live swap: the reclaim loop logged the page-out result and left the
-//! frame in place (see the Wave-C scope notes in `reclaim.rs` /
-//! `pager.rs`). This module is that live swap — and it is built around
-//! a deliberate departure from the classic Linux design.
+//! This follows Linux (`mm/swapfile.c`, `mm/swap_state.c`, `mm/vmscan.c`,
+//! `do_swap_page` in `mm/memory.c`, v7.1-rc5):
 //!
-//! Linux's historical reclaim/writeback unit is essentially per-folio:
-//! `shrink_folio_list` walks the LRU one folio at a time and each
-//! victim is written to its own swap slot with its own submission.
-//! Large-folio support widened the folio, but the *scheduling* unit is
-//! still one folio per pageout call. NARF instead reclaims a **run of N
-//! victim pages in a single batched operation**: the pageout entry
-//! point (`swap_out_batch`) selects up to `swap_batch_pages()` cold
-//! victims, allocates a **contiguous run of swap slots** for them, and
-//! writes the whole run to the backing store in one `write_batch` call
-//! (one submission for the batch, not N). Fault-in is symmetric:
-//! `swap_in_batch` restores a same-address-space run with one backend read
-//! and one page-table transaction; `swap_in_pte` is only its compatibility
-//! wrapper for a single fault.
+//!   * A page that goes gets a **slot**. Its leaves become swap entries that
+//!     name the slot, which counts them (`swap_map`). Fork copies an entry
+//!     and counts one more (`swap_dup_entry_direct`); unmap gives one up
+//!     (`swap_put_entries_direct`); the last one frees the slot.
+//!   * While a page has a slot and is in memory too it is in the **swap
+//!     cache**, which holds a reference to its frame (`folio->swap`, kept in
+//!     `crate::page_flags`). Reclaim unmaps every leaf of a page through the
+//!     reverse map, flushes, writes the page and frees the frame once nobody
+//!     else has it. A fault finds the page in the cache, also while it is
+//!     being written; two processes that shared it since fork get one frame
+//!     back. Nothing that unmaps, protects or locks a range has to wait for
+//!     swap or fail because of it.
+//!   * The memory cgroup that a page is charged to is charged for its slot
+//!     (`memory.swap.current`, limited by `memory.swap.max`), and the page
+//!     is charged to that cgroup again when it comes back
+//!     (`mem_cgroup_swapin_charge_folio`).
 //!
-//! Designing around the batch from the start is the point: the slot
-//! allocator hands out contiguous runs, the backend's primary write
-//! path is `write_batch`, and the swap-entry PTE encoding records
-//! enough to find the neighbouring slots for readahead.
+//! Where NARF differs is the unit of work: reclaim hands a **run** of pages
+//! to one `write_batch` of the backend, in a contiguous run of slots, so a
+//! batch costs one submission and not one per page.
+//!
 //!
 //! # Backend choice: compressed-RAM
 //!
@@ -54,30 +52,13 @@
 //! The `SwapBackend` trait is the seam; `ZramBackend` is the concrete
 //! v1. A future `SwapFileBackend` implements the same trait.
 //!
-//! # PTE swap-entry encoding
+//! # Provenance
 //!
-//! A swapped-out page's PTE is **non-present** (bit 0 = 0, so the MMU
-//! faults on touch) but carries a `SWAP_MARKER` bit plus a packed
-//! `(swap_type, offset)` in the software-available bits. The
-//! page-fault handler distinguishes "swapped out" (marker set) from
-//! "never mapped" (all-zero PTE). The AddressSpace fault path gathers the
-//! fault plus consecutive swapped leaves and routes the vector through
-//! `swap_in_batch`; `swap_in_pte` remains the one-page compatibility wrapper.
-//! See `SwapPte` for the exact bit layout and its round-trip unit test.
-//!
-//! # cgroup swap accounting
-//!
-//! Every successful batched page-out calls `cgroup_charge` for the run
-//! (positive `memory.swap.*` delta); every page-in / discard uncharges.
-//! Under the `cgroup` feature this drives the real hook; without it the
-//! calls compile to a no-op counter so the seam stays clean.
-//!
-//! # Clean-room provenance
-//!
-//! The owner counts of the slots, and what fork and mremap do to a swap entry,
-//! follow Linux (`mm/swapfile.c`, `copy_nonpresent_pte` in `mm/memory.c` and
-//! `move_ptes` in `mm/mremap.c`, v7.1-rc5). The rest has these references (cited;
-//! no Linux/BSD source consulted):
+//! The slots and their owner counts, the swap cache, and what fork, mremap,
+//! unmap, reclaim and the fault do with a swap entry follow Linux
+//! (`mm/swapfile.c`, `mm/swap_state.c`, `shrink_folio_list` in `mm/vmscan.c`,
+//! `do_swap_page` and `copy_nonpresent_pte` in `mm/memory.c`, `move_ptes` in
+//! `mm/mremap.c`, v7.1-rc5). The batched backend has these references:
 //!
 //!   - Tanenbaum, A. S. & Bos, H. (2014). *Modern Operating Systems*
 //!     (4th ed.), §3.6 — paging to a backing store, the page-fault
@@ -95,6 +76,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+#[cfg(feature = "cgroup")]
+pub(crate) use crate::cgroup_charge::MemcgId;
+/// A memory cgroup's id; 0 for none, the only one without memory cgroups.
+#[cfg(not(feature = "cgroup"))]
+pub(crate) type MemcgId = u32;
 use crate::zpool::{Zpool, ZpoolError, ZpoolHandle, ZPAGE_COMPRESSED_MAX, ZPAGE_SIZE};
 use crate::PhysAddr;
 
@@ -186,87 +172,106 @@ pub fn set_swap_batch_pages(n: usize) -> usize {
 
 // ── Swap-entry PTE encoding ────────────────────────────────────────
 
-/// A swapped-out page's PTE, decoded.
+/// A swapped-out page's leaf, decoded: which area, and which slot in it.
 ///
-/// # Bit layout (x86_64 non-present PTE, software-available bits)
+/// # Bit layout
 ///
-/// When bit 0 (PRESENT) is clear the CPU ignores every other bit —
-/// the whole 63-bit remainder is software-defined. We use:
+/// The valid / present bit 0 is clear, so the MMU faults on a touch, and the
+/// rest is the kernel's. Neither layout ever encodes as 0, the empty leaf: the
+/// x86_64 one has a marker bit, and on aarch64 slot 0 of an area is never
+/// handed out, as Linux keeps it for the swap header.
 ///
 /// ```text
-///   bit  0        : PRESENT = 0            (always — non-present)
-///   bit  1        : SWAP_MARKER = 1        (distinguishes swap from a
-///                                           genuinely-empty PTE=0)
-///   bits 2..=6    : swap_type (5 bits)     (which swap area, 0..=31)
-///   bits 7..=57   : offset   (51 bits)     (slot index within the area)
-///   bits 58..=63  : reserved (0)
+///   x86_64                              aarch64 (Linux arch/arm64 pgtable.h)
+///   bit  0      PRESENT = 0             bits 0-1    valid, table = 0
+///   bit  1      SWAP_MARKER = 1         bits 6-10   swap type (5 bits)
+///   bits 2-6    swap type (5 bits)      bit  11     PTE_PRESENT_INVALID = 0
+///   bits 7-57   offset (51 bits)        bits 12-61  offset (50 bits)
 /// ```
 ///
-/// A PTE of all zeroes has `SWAP_MARKER = 0`, so `decode` returns
-/// `None` and the fault handler treats it as a normal not-present
-/// fault (demand-zero / SIGSEGV), exactly as before. The 51-bit offset
-/// dwarfs any plausible swap-area size; 5 type bits leaves room for 32
-/// swap areas, mirroring Linux's classic `MAX_SWAPFILES`-class budget.
+/// Five type bits give 32 areas, Linux's `MAX_SWAPFILES` budget.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SwapPte {
-    /// Which swap area (0..=31). v1 uses a single area (type 0), but the
-    /// field is carried so a multi-area allocator drops in unchanged.
+    /// Which swap area (0..=31).
     pub swap_type: u8,
     /// Slot index within the area.
     pub offset: u64,
 }
 
-/// PRESENT bit — clear in a swap PTE (the CPU faults on touch).
-const PTE_PRESENT: u64 = 1 << 0;
-/// SWAP_MARKER — set in a swap PTE, clear in an empty PTE.
-const SWAP_MARKER: u64 = 1 << 1;
-const SWAP_TYPE_SHIFT: u64 = 2;
+#[cfg(not(target_arch = "aarch64"))]
+mod layout {
+    /// PRESENT; the low two bits are also never 0b10 in a present leaf.
+    pub(super) const MUST_BE_CLEAR: u64 = 1 << 0;
+    /// Set in a swap entry, clear in an empty leaf.
+    pub(super) const MARKER: u64 = 1 << 1;
+    pub(super) const TYPE_SHIFT: u64 = 2;
+    pub(super) const OFFSET_SHIFT: u64 = 7;
+    pub(super) const OFFSET_BITS: u64 = 51;
+
+    /// Whether the leaf `raw` is a swap entry.
+    pub(super) const fn is_entry(raw: u64) -> bool {
+        raw & MUST_BE_CLEAR == 0 && raw & MARKER != 0
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod layout {
+    /// Valid and table bits, and `PTE_PRESENT_INVALID`, which Linux uses for
+    /// a `PROT_NONE` leaf.
+    pub(super) const MUST_BE_CLEAR: u64 = 0b11 | 1 << 11;
+    /// No marker: the offset is never 0.
+    pub(super) const MARKER: u64 = 0;
+    pub(super) const TYPE_SHIFT: u64 = 6;
+    pub(super) const OFFSET_SHIFT: u64 = 12;
+    pub(super) const OFFSET_BITS: u64 = 50;
+
+    /// Whether the leaf `raw` is a swap entry: neither valid nor `PROT_NONE`,
+    /// and not empty.
+    pub(super) const fn is_entry(raw: u64) -> bool {
+        raw != 0 && raw & MUST_BE_CLEAR == 0
+    }
+}
+
 const SWAP_TYPE_BITS: u64 = 5;
 const SWAP_TYPE_MASK: u64 = (1 << SWAP_TYPE_BITS) - 1;
-const SWAP_OFFSET_SHIFT: u64 = 7;
-const SWAP_OFFSET_BITS: u64 = 51;
-const SWAP_OFFSET_MASK: u64 = (1 << SWAP_OFFSET_BITS) - 1;
+const SWAP_OFFSET_MASK: u64 = (1 << layout::OFFSET_BITS) - 1;
 
 impl SwapPte {
     /// Largest offset representable in the PTE encoding.
     pub const MAX_OFFSET: u64 = SWAP_OFFSET_MASK;
     /// Largest swap-type representable in the PTE encoding.
     pub const MAX_TYPE: u8 = SWAP_TYPE_MASK as u8;
+    /// Slot 0 of area 0, which no page has: a filler for arrays.
+    pub(crate) const ZERO: Self = Self {
+        swap_type: 0,
+        offset: 0,
+    };
 
-    /// Encode into a raw non-present PTE value. Bits outside the
-    /// documented fields are zero; PRESENT is guaranteed clear.
-    ///
-    /// `swap_type` above `MAX_TYPE` and `offset` above `MAX_OFFSET` are
-    /// masked to their field width — callers that could overflow must
-    /// check `MAX_OFFSET` first (the slot allocator does).
+    /// Encode into a raw non-present leaf. A field wider than the layout is
+    /// cut to it: the slot allocator stays below [`Self::MAX_OFFSET`].
     #[inline]
     pub const fn encode(self) -> u64 {
-        let ty = (self.swap_type as u64 & SWAP_TYPE_MASK) << SWAP_TYPE_SHIFT;
-        let off = (self.offset & SWAP_OFFSET_MASK) << SWAP_OFFSET_SHIFT;
-        SWAP_MARKER | ty | off
+        let ty = (self.swap_type as u64 & SWAP_TYPE_MASK) << layout::TYPE_SHIFT;
+        let off = (self.offset & SWAP_OFFSET_MASK) << layout::OFFSET_SHIFT;
+        layout::MARKER | ty | off
     }
 
-    /// Decode a raw PTE. Returns `Some` iff the PTE is a swap entry
-    /// (non-present with `SWAP_MARKER` set); `None` for a present PTE
-    /// or an empty (all-zero-ish) non-present PTE.
+    /// Decode a raw leaf: `Some` if it is a swap entry, `None` for a present
+    /// one or an empty one.
     #[inline]
     pub const fn decode(raw: u64) -> Option<SwapPte> {
-        if raw & PTE_PRESENT != 0 {
-            return None; // present — a normal mapping, not swapped out
+        if !Self::is_swap_pte(raw) {
+            return None;
         }
-        if raw & SWAP_MARKER == 0 {
-            return None; // empty PTE — never-mapped / demand-zero
-        }
-        let swap_type = ((raw >> SWAP_TYPE_SHIFT) & SWAP_TYPE_MASK) as u8;
-        let offset = (raw >> SWAP_OFFSET_SHIFT) & SWAP_OFFSET_MASK;
+        let swap_type = ((raw >> layout::TYPE_SHIFT) & SWAP_TYPE_MASK) as u8;
+        let offset = (raw >> layout::OFFSET_SHIFT) & SWAP_OFFSET_MASK;
         Some(SwapPte { swap_type, offset })
     }
 
-    /// True iff `raw` decodes as a swap entry. Cheap predicate for the
-    /// fault dispatcher's hot path.
+    /// True iff `raw` decodes as a swap entry.
     #[inline]
     pub const fn is_swap_pte(raw: u64) -> bool {
-        (raw & PTE_PRESENT == 0) && (raw & SWAP_MARKER != 0)
+        layout::is_entry(raw)
     }
 }
 
@@ -552,220 +557,230 @@ impl SwapBackend for ZramBackend {
     }
 }
 
-// ── Swap slot allocator (contiguous runs) ──────────────────────────
+// ── Swap slots ─────────────────────────────────────────────────────
 
-/// Allocates **contiguous runs** of swap slots for batched write-out.
+/// What is known of one slot: the count of the swap map, the folio of the swap
+/// table and the id of `swap_cgroup` in Linux.
 ///
-/// Slots are a linear index space `[0, high_water)`. A run of `n`
-/// slots is `[base, base+n)` with all `n` free. Freed slots return to
-/// a free set and are re-coalesced into runs by a first-fit scan, so a
-/// later batch can reuse them. This is deliberately simple (first-fit
-/// over a sorted free list) — the batch sizes are small (tens of
-/// slots) and swap traffic is a cold path; a buddy-style run allocator
-/// is the follow-up if fragmentation ever bites.
-///
-/// A slot has as many owners as leaves that name it, one when it is allocated
-/// and one more for each address space that fork copied the leaf to (Linux
-/// `swap_dup_entry_direct`). It is given up with the last.
-#[derive(Debug)]
-struct SlotAllocator {
-    /// Next never-yet-allocated slot index. Slots `>= high_water` are
-    /// implicitly free.
-    high_water: u64,
-    /// Freed slots below `high_water`, kept sorted ascending so the
-    /// first-fit run scan can coalesce adjacent runs.
-    free: Vec<u64>,
-    /// Owners of each slot, 0 for a free one. Chunks as in [`ZramInner`]: each
-    /// is one page, and they are there before a slot in them is handed out, so
-    /// that fork and teardown allocate nothing.
-    owners: Vec<Vec<u32>>,
+/// A slot is taken up for a page that is about to leave memory and given up
+/// when no leaf names it any more. While the page is in memory too, the record
+/// has its frame and a reference to it: the swap cache. A slot that nothing
+/// names has a page only while that is being read or written.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct SlotRecord {
+    /// Leaves that name the slot, one when the page goes and one more for each
+    /// address space that fork copies the leaf to (`swap_dup_entry_direct`).
+    owners: u32,
+    /// The memory cgroup that is charged for the slot (`lookup_swap_cgroup_id`).
+    memcg: MemcgId,
+    /// The frame of the page in memory, 0 without, and the bits below.
+    page: u64,
 }
 
-/// Slots in one chunk of [`SlotAllocator::owners`].
-const OWNERS_PER_CHUNK: usize = ZPAGE_SIZE / core::mem::size_of::<u32>();
+impl SlotRecord {
+    const FREE: Self = Self {
+        owners: 0,
+        memcg: 0,
+        page: 0,
+    };
+    /// The slot is somebody's.
+    const IN_USE: u64 = 1 << 0;
+    /// The page is being read. Who set this has the page to itself: Linux has
+    /// the folio locked and not up to date.
+    const READING: u64 = 1 << 1;
+    /// The page is being written (`folio_test_writeback`).
+    const WRITING: u64 = 1 << 2;
+    /// The slot does not have the page's contents yet (`folio_test_dirty`).
+    const DIRTY: u64 = 1 << 3;
+    const STATE: u64 = ZPAGE_SIZE as u64 - 1;
+
+    const fn is(self, state: u64) -> bool {
+        self.page & state != 0
+    }
+
+    const fn frame(self) -> Option<PhysAddr> {
+        match self.page & !Self::STATE {
+            0 => None,
+            frame => Some(PhysAddr::new(frame)),
+        }
+    }
+
+    /// The page is in memory and neither read nor written, so it can go.
+    const fn idle_frame(self) -> Option<PhysAddr> {
+        if self.is(Self::READING | Self::WRITING) {
+            None
+        } else {
+            self.frame()
+        }
+    }
+}
+
+/// The first slot of an area that a page can have. Linux keeps slot 0 for the
+/// swap header, and the aarch64 layout of a swap entry needs it never to be
+/// used.
+const FIRST_SLOT: u64 = 1;
+
+/// Slots in one [`SlotChunk`], whose records take up one page.
+const SLOTS_PER_CHUNK: usize = ZPAGE_SIZE / core::mem::size_of::<SlotRecord>();
+const _: () = assert!(core::mem::size_of::<SlotRecord>() == 16);
+
+/// The records of neighbouring slots (Linux `swap_cluster_info`).
+#[derive(Debug)]
+struct SlotChunk {
+    records: Vec<SlotRecord>,
+    /// Slots in use.
+    used: usize,
+    /// Slots whose page is in memory.
+    cached: usize,
+}
+
+/// Hands out **contiguous runs** of slots and keeps their records.
+///
+/// Slots are a linear index space `[FIRST_SLOT, high_water)`; those above are
+/// free and have no record yet. A run is found by a first-fit scan that passes over full
+/// chunks. The records are there before a slot is handed out, so that fork and
+/// teardown allocate nothing.
+#[derive(Debug)]
+struct SlotAllocator {
+    high_water: u64,
+    /// No slot below is free.
+    hint: u64,
+    used: u64,
+    cached: u64,
+    chunks: Vec<SlotChunk>,
+}
 
 impl SlotAllocator {
     const fn new() -> Self {
         Self {
-            high_water: 0,
-            free: Vec::new(),
-            owners: Vec::new(),
+            high_water: FIRST_SLOT,
+            hint: FIRST_SLOT,
+            used: 0,
+            cached: 0,
+            chunks: Vec::new(),
         }
     }
 
-    fn owners_mut(&mut self, slot: u64) -> Option<&mut u32> {
+    fn chunk_mut(&mut self, slot: u64) -> Option<(&mut SlotChunk, usize)> {
         let slot = usize::try_from(slot).ok()?;
-        self.owners
-            .get_mut(slot / OWNERS_PER_CHUNK)?
-            .get_mut(slot % OWNERS_PER_CHUNK)
+        self.chunks
+            .get_mut(slot / SLOTS_PER_CHUNK)
+            .map(|chunk| (chunk, slot % SLOTS_PER_CHUNK))
     }
 
-    /// How many leaves name `slot`.
-    #[cfg(target_arch = "x86_64")]
-    fn owners(&self, slot: u64) -> u32 {
-        usize::try_from(slot)
-            .ok()
-            .and_then(|slot| {
-                self.owners
-                    .get(slot / OWNERS_PER_CHUNK)?
-                    .get(slot % OWNERS_PER_CHUNK)
-                    .copied()
-            })
-            .unwrap_or(0)
+    /// The record of `slot`, if it is in use.
+    fn record(&self, slot: u64) -> Option<SlotRecord> {
+        let slot = usize::try_from(slot).ok()?;
+        self.chunks
+            .get(slot / SLOTS_PER_CHUNK)
+            .map(|chunk| chunk.records[slot % SLOTS_PER_CHUNK])
+            .filter(|record| record.is(SlotRecord::IN_USE))
     }
 
-    /// Make room for the owners of the slots below `top`.
-    fn reserve_owners(&mut self, top: u64) -> Result<(), SwapError> {
+    /// Change the record of `slot`, which is in use before and after.
+    fn set_record(&mut self, slot: u64, record: SlotRecord) {
+        debug_assert!(record.is(SlotRecord::IN_USE));
+        let Some((chunk, index)) = self.chunk_mut(slot) else {
+            return;
+        };
+        let was = chunk.records[index].frame().is_some();
+        let is = record.frame().is_some();
+        chunk.records[index] = record;
+        if is && !was {
+            chunk.cached += 1;
+            self.cached += 1;
+        } else if was && !is {
+            chunk.cached -= 1;
+            self.cached -= 1;
+        }
+    }
+
+    /// Have records for the slots below `top`.
+    fn reserve(&mut self, top: u64) -> Result<(), SwapError> {
         let needed = usize::try_from(top)
             .map_err(|_| SwapError::NoSlots)?
-            .div_ceil(OWNERS_PER_CHUNK);
-        if needed <= self.owners.len() {
+            .div_ceil(SLOTS_PER_CHUNK);
+        if needed <= self.chunks.len() {
             return Ok(());
         }
-        self.owners
-            .try_reserve(needed - self.owners.len())
+        self.chunks
+            .try_reserve(needed - self.chunks.len())
             .map_err(|_| SwapError::NoSlots)?;
-        while self.owners.len() < needed {
-            let mut chunk = Vec::new();
-            chunk
-                .try_reserve_exact(OWNERS_PER_CHUNK)
+        while self.chunks.len() < needed {
+            let mut records = Vec::new();
+            records
+                .try_reserve_exact(SLOTS_PER_CHUNK)
                 .map_err(|_| SwapError::NoSlots)?;
-            chunk.resize(OWNERS_PER_CHUNK, 0);
-            self.owners.push(chunk);
+            records.resize(SLOTS_PER_CHUNK, SlotRecord::FREE);
+            self.chunks.push(SlotChunk {
+                records,
+                used: 0,
+                cached: 0,
+            });
         }
         Ok(())
     }
 
-    /// The run `[base, base + n)` was handed out.
-    fn own_run(&mut self, base: u64, n: usize) {
-        for slot in base..base + n as u64 {
-            if let Some(owners) = self.owners_mut(slot) {
-                *owners = 1;
-            }
-        }
-    }
-
-    /// Take one owner away for each of `slots`. The slots that have none any
-    /// more are moved to the front, in their order; returns how many. They are
-    /// not reused before [`Self::free_slots`], so the caller can discard what
-    /// they hold first.
-    fn disown(&mut self, slots: &mut [SwapSlot]) -> usize {
-        let mut last = 0;
-        for index in 0..slots.len() {
-            let slot = slots[index];
-            match self.owners_mut(slot.raw()) {
-                Some(owners) if *owners > 1 => *owners -= 1,
-                Some(owners) if *owners == 1 => {
-                    *owners = 0;
-                    slots[last] = slot;
-                    last += 1;
-                }
-                // Free already.
-                _ => {}
-            }
-        }
-        last
-    }
-
-    /// Allocate a contiguous run of `n` slots. Prefers reusing a
-    /// coalescible run from the free list; else bumps `high_water`.
-    /// Returns the run's base slot index.
+    /// Take a contiguous run of `n` free slots up and return the first.
     fn alloc_run(&mut self, n: usize) -> Result<u64, SwapError> {
-        if n == 0 {
-            return Ok(self.high_water); // empty run — degenerate but valid
-        }
-        // First-fit over the sorted free list: find `n` consecutive
-        // indices `base, base+1, …, base+n-1` all present in `free`.
-        if !self.free.is_empty() {
-            self.free.sort_unstable();
-            let mut i = 0;
-            while i + n <= self.free.len() {
-                let base = self.free[i];
-                let mut run = 1;
-                while run < n && self.free[i + run] == base + run as u64 {
-                    run += 1;
-                }
-                if run == n {
-                    // Remove the run from the free list.
-                    self.free.drain(i..i + n);
-                    self.own_run(base, n);
-                    return Ok(base);
-                }
-                // Skip past the (shorter-than-n) run we just scanned.
-                i += run;
+        let mut run = 0u64;
+        let mut slot = self.hint;
+        while slot < self.high_water && run < n as u64 {
+            let chunk = &self.chunks[slot as usize / SLOTS_PER_CHUNK];
+            let index = slot as usize % SLOTS_PER_CHUNK;
+            if index == 0 && chunk.used == SLOTS_PER_CHUNK {
+                run = 0;
+                slot += SLOTS_PER_CHUNK as u64;
+                continue;
             }
+            run = if chunk.records[index].is(SlotRecord::IN_USE) {
+                0
+            } else {
+                run + 1
+            };
+            slot += 1;
         }
-        // No reusable run — bump the high-water mark. Guard the PTE
-        // offset budget so every slot in the run is encodable.
-        let base = self.high_water;
+        // A run at the end goes on into the slots without a record.
+        let slot = slot.min(self.high_water);
+        let base = slot - run;
         let top = base.checked_add(n as u64).ok_or(SwapError::NoSlots)?;
         if top > SwapPte::MAX_OFFSET {
             return Err(SwapError::NoSlots);
         }
-        self.reserve_owners(top)?;
-        self.high_water = top;
-        self.own_run(base, n);
+        self.reserve(top)?;
+        self.high_water = self.high_water.max(top);
+        if base == self.hint {
+            self.hint = top;
+        }
+        for slot in base..top {
+            if let Some((chunk, index)) = self.chunk_mut(slot) {
+                chunk.records[index].page = SlotRecord::IN_USE;
+                chunk.used += 1;
+            }
+        }
+        self.used += n as u64;
         Ok(base)
     }
 
-    /// Return a single slot to the free set. Idempotent-ish: a
-    /// double-free just re-inserts a duplicate, which the run scan
-    /// tolerates (it never allocates the same index twice because a
-    /// successful `alloc_run` drains the matched indices).
-    fn free_slot(&mut self, slot: u64) {
-        if let Some(owners) = self.owners_mut(slot) {
-            *owners = 0;
-        }
-        if slot < self.high_water && !self.free.contains(&slot) {
-            self.free.push(slot);
-        }
+    /// Give a slot up that nothing names and whose page is not in memory.
+    /// Returns the memory cgroup charged for it. Nothing happens to a free one.
+    fn free_slot(&mut self, slot: u64) -> Option<MemcgId> {
+        let record = self.record(slot)?;
+        debug_assert!(record.owners == 0 && record.frame().is_none());
+        let (chunk, index) = self.chunk_mut(slot)?;
+        chunk.records[index] = SlotRecord::FREE;
+        chunk.used -= 1;
+        self.used -= 1;
+        self.hint = self.hint.min(slot);
+        Some(record.memcg)
     }
 
-    /// Return a sorted, deduplicated batch. A descending teardown feeds the
-    /// current high-water suffix here, so the common pressure path contracts
-    /// the implicit-free tail without allocating or growing `free` at all.
-    fn free_slots(&mut self, slots: &[SwapSlot]) {
-        if slots.is_empty() {
-            return;
-        }
-        for slot in slots {
-            if let Some(owners) = self.owners_mut(slot.raw()) {
-                *owners = 0;
-            }
-        }
-        let mut suffix_start = slots.len();
-        let mut expected = self.high_water;
-        for (index, slot) in slots.iter().enumerate().rev() {
-            let raw = slot.raw();
-            if raw.checked_add(1) != Some(expected) {
-                break;
-            }
-            suffix_start = index;
-            expected = raw;
-        }
-        if suffix_start < slots.len() {
-            self.high_water = expected;
-            if !self.free.is_empty() {
-                self.free.sort_unstable();
-                self.free.dedup();
-                while self
-                    .free
-                    .last()
-                    .is_some_and(|slot| slot.checked_add(1) == Some(self.high_water))
-                {
-                    self.high_water = self.free.pop().unwrap_or(self.high_water);
-                }
-            }
-        }
-        // Non-tail frees retain the existing sparse representation. The input
-        // has already been sorted and deduplicated (see `disown`).
-        for slot in &slots[..suffix_start] {
-            self.free_slot(slot.raw());
-        }
-    }
-
+    /// The slots ever handed out, and how many of them are free.
     fn stats(&self) -> (u64, usize) {
-        (self.high_water, self.free.len())
+        (
+            self.high_water - FIRST_SLOT,
+            (self.high_water - FIRST_SLOT - self.used) as usize,
+        )
     }
 }
 
@@ -782,14 +797,10 @@ pub const MAX_SWAP_AREAS: usize = SwapPte::MAX_TYPE as usize + 1;
 struct SwapArea {
     backend: Arc<dyn SwapBackend>,
     slots: SlotAllocator,
-    /// Read only by the x86_64 swap-out allocator; aarch64 paging is a stub.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     priority: i32,
-    /// Live paged-out page count, for `swap_stats`.
-    resident: u64,
-    /// Total pages ever paged out, for `swap_stats`.
+    /// Total pages ever written, for `swap_stats`.
     pages_out: u64,
-    /// Total pages ever faulted back in, for `swap_stats`.
+    /// Total pages ever read back, for `swap_stats`.
     pages_in: u64,
 }
 
@@ -799,7 +810,6 @@ impl SwapArea {
             backend,
             slots: SlotAllocator::new(),
             priority,
-            resident: 0,
             pages_out: 0,
             pages_in: 0,
         }
@@ -810,12 +820,18 @@ impl SwapArea {
 /// areas indexed by `swap_type`.
 struct SwapAreas {
     areas: [Option<SwapArea>; MAX_SWAP_AREAS],
+    /// Where [`shrink_swap_cache`] goes on.
+    shrink_at: SwapPte,
 }
 
 impl SwapAreas {
     const fn new() -> Self {
         Self {
             areas: [const { None }; MAX_SWAP_AREAS],
+            shrink_at: SwapPte {
+                swap_type: 0,
+                offset: 0,
+            },
         }
     }
 
@@ -826,40 +842,33 @@ impl SwapAreas {
 
     /// Allocate a run of `n` slots from the highest-priority area that can
     /// satisfy it (ties broken by lowest index — Linux fills equal-priority
-    /// areas low-index first). Returns `(swap_type, base_slot, backend)`.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    fn alloc_run_by_priority(
-        &mut self,
-        n: usize,
-    ) -> Result<(u8, u64, Arc<dyn SwapBackend>), SwapError> {
+    /// areas low-index first), and return the first.
+    fn alloc_run_by_priority(&mut self, n: usize) -> Result<SwapPte, SwapError> {
         let mut tried = [false; MAX_SWAP_AREAS];
         loop {
             // Pick the highest-priority not-yet-tried installed area.
-            let mut best: Option<usize> = None;
+            let mut best: Option<(usize, i32)> = None;
             for (i, slot) in self.areas.iter().enumerate() {
-                if tried[i] {
+                let Some(area) = slot.as_ref().filter(|_| !tried[i]) else {
                     continue;
-                }
-                let Some(area) = slot.as_ref() else { continue };
-                match best {
-                    None => best = Some(i),
-                    Some(b) => {
-                        // Lower index already wins ties, so only a strictly
-                        // higher priority replaces the incumbent.
-                        if area.priority > self.areas[b].as_ref().unwrap().priority {
-                            best = Some(i);
-                        }
-                    }
+                };
+                // Lower index already wins ties, so only a strictly higher
+                // priority replaces the incumbent.
+                if best.is_none_or(|(_, priority)| area.priority > priority) {
+                    best = Some((i, area.priority));
                 }
             }
-            let Some(i) = best else {
+            let Some((i, _)) = best else {
                 // No installed area (or every one is full).
                 return Err(SwapError::NoSlots);
             };
             tried[i] = true;
-            let area = self.areas[i].as_mut().unwrap();
-            if let Ok(base) = area.slots.alloc_run(n) {
-                return Ok((i as u8, base, area.backend.clone()));
+            let area = self.areas[i].as_mut();
+            if let Some(Ok(base)) = area.map(|area| area.slots.alloc_run(n)) {
+                return Ok(SwapPte {
+                    swap_type: i as u8,
+                    offset: base,
+                });
             }
         }
     }
@@ -868,20 +877,28 @@ impl SwapAreas {
         self.areas.get_mut(ty as usize).and_then(|a| a.as_mut())
     }
 
-    #[cfg(target_arch = "x86_64")]
-    fn backend_of(&self, ty: u8) -> Option<Arc<dyn SwapBackend>> {
+    fn record(&self, entry: SwapPte) -> Option<SlotRecord> {
         self.areas
-            .get(ty as usize)
-            .and_then(|a| a.as_ref())
-            .map(|a| a.backend.clone())
+            .get(entry.swap_type as usize)?
+            .as_ref()?
+            .slots
+            .record(entry.offset)
     }
 
-    /// Return a single slot to its area's free set.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    fn free_slot(&mut self, ty: u8, slot: u64) {
-        if let Some(area) = self.area_mut(ty) {
-            area.slots.free_slot(slot);
+    fn set_record(&mut self, entry: SwapPte, record: SlotRecord) {
+        if let Some(area) = self.area_mut(entry.swap_type) {
+            area.slots.set_record(entry.offset, record);
         }
+    }
+
+    /// Take the page out of the swap cache, with the cache's reference to it
+    /// (`swap_cache_del_folio`). `record` is the slot's without the page.
+    fn forget_page(&mut self, entry: SwapPte, mut record: SlotRecord) -> Option<PhysAddr> {
+        let frame = record.frame()?;
+        crate::page_flags::set_swap_entry(frame, None);
+        record.page = SlotRecord::IN_USE;
+        self.set_record(entry, record);
+        Some(frame)
     }
 }
 
@@ -890,15 +907,17 @@ static SWAP: IrqSafeSpinLock<SwapAreas> = IrqSafeSpinLock::new(SwapAreas::new())
 /// Snapshot of swap counters for `/proc`-style diagnostics + tests.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SwapStats {
-    /// Pages currently resident in swap (paged out, not yet faulted in).
+    /// Slots in use, whether their page is in memory too or not.
     pub resident: u64,
+    /// Pages that are in memory and have a slot (`SwapCached`).
+    pub cached: u64,
     /// Slots ever handed out (high-water mark of the allocator).
     pub slots_high_water: u64,
-    /// Slots currently on the free list (reusable).
+    /// Slots below that mark that are free.
     pub slots_free: usize,
-    /// Total page-out events since boot.
+    /// Total pages written since boot.
     pub pages_out: u64,
-    /// Total page-in events since boot.
+    /// Total pages read back since boot.
     pub pages_in: u64,
     /// Configured batch size at snapshot time.
     pub batch_pages: usize,
@@ -909,8 +928,9 @@ pub struct SwapStats {
 /// well-defined boundaries — boot / test setup). Additional prioritized areas
 /// are added with [`add_swap_area`].
 pub fn install_backend<B: SwapBackend>(backend: B) {
-    let mut swap = SWAP.lock();
-    swap.areas[0] = Some(SwapArea::new(Arc::new(backend), 0));
+    let area = SwapArea::new(Arc::new(backend), 0);
+    let old = SWAP.lock().areas[0].replace(area);
+    drop(old);
 }
 
 /// Register an additional prioritized swap area, returning its `swap_type` id,
@@ -918,14 +938,11 @@ pub fn install_backend<B: SwapBackend>(backend: B) {
 /// preferred by the swap-out allocator (Linux `swapon -p`), so a fast area fills
 /// before a slower one.
 pub fn add_swap_area<B: SwapBackend>(backend: B, priority: i32) -> Option<u8> {
+    let area = SwapArea::new(Arc::new(backend), priority);
     let mut swap = SWAP.lock();
-    for i in 0..MAX_SWAP_AREAS {
-        if swap.areas[i].is_none() {
-            swap.areas[i] = Some(SwapArea::new(Arc::new(backend), priority));
-            return Some(i as u8);
-        }
-    }
-    None
+    let free = swap.areas.iter().position(|area| area.is_none())?;
+    swap.areas[free] = Some(area);
+    Some(free as u8)
 }
 
 /// Explicitly install the default compressed-RAM backend as the primary area
@@ -933,9 +950,10 @@ pub fn add_swap_area<B: SwapBackend>(backend: B, priority: i32) -> Option<u8> {
 /// matching Linux, a boot with no configured swap area remains swapless and
 /// sustained pressure proceeds to the OOM policy. Idempotent.
 pub fn install_default_if_unset() {
+    let area = SwapArea::new(Arc::new(ZramBackend::new()), 0);
     let mut swap = SWAP.lock();
     if !swap.any_installed() {
-        swap.areas[0] = Some(SwapArea::new(Arc::new(ZramBackend::new()), 0));
+        swap.areas[0] = Some(area);
     }
 }
 
@@ -958,9 +976,10 @@ pub fn swap_stats() -> SwapStats {
         ..SwapStats::default()
     };
     for area in swap.areas.iter().flatten() {
-        let (hw, free) = area.slots.stats();
-        stats.resident += area.resident;
-        stats.slots_high_water += hw;
+        let (high_water, free) = area.slots.stats();
+        stats.resident += area.slots.used;
+        stats.cached += area.slots.cached;
+        stats.slots_high_water += high_water;
         stats.slots_free += free;
         stats.pages_out += area.pages_out;
         stats.pages_in += area.pages_in;
@@ -968,1015 +987,731 @@ pub fn swap_stats() -> SwapStats {
     stats
 }
 
-// ── cgroup swap accounting seam ────────────────────────────────────
-//
-// Charge `memory.swap.*` for a run of pages on page-out; uncharge on
-// page-in / discard. Under the `cgroup` feature this drives the real
-// installed hook; without it the calls vanish. A denied charge fails
-// the whole batch (the caller keeps the frames resident).
+// ── Slots and their owners ─────────────────────────────────────────
 
-// These are consumed by the x86_64 batched-pageout path (`swap_out_batch`
-// / `swap_in_batch` / `swap_discard_batch`). aarch64 swap-PTE integration is
-// not implemented, so only discard accounting is architecture-independent.
-#[cfg(feature = "cgroup")]
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-#[must_use]
-fn swap_charge(pages: u64) -> bool {
-    crate::cgroup_charge::try_charge(pages * ZPAGE_SIZE as u64)
+/// Entries that one step of the loops below handles. They need no more memory
+/// than this much stack, for they run when there is none left.
+const ENTRY_WINDOW: usize = 64;
+
+/// Take a slot up for each of as many pages as there are `memcgs`, which are
+/// the memory cgroups that the pages are charged to and the slots will be
+/// (`folio_alloc_swap`, `__mem_cgroup_try_charge_swap`). A page whose cgroup is
+/// at its `memory.swap.max` gets none. The slots are one run.
+pub(crate) fn alloc_slots(memcgs: &[MemcgId]) -> Result<Vec<Option<SwapPte>>, SwapError> {
+    let mut charged: Vec<Option<MemcgId>> = Vec::new();
+    let mut entries = Vec::new();
+    if charged.try_reserve_exact(memcgs.len()).is_err()
+        || entries.try_reserve_exact(memcgs.len()).is_err()
+    {
+        return Err(SwapError::NoSlots);
+    }
+    charged.extend(memcgs.iter().map(|&memcg| charge_swap(memcg)));
+    let wanted = charged.iter().flatten().count();
+    if wanted == 0 {
+        return Err(SwapError::SwapLimit);
+    }
+    let mut swap = SWAP.lock();
+    let mut next = match swap.alloc_run_by_priority(wanted) {
+        Ok(first) => first,
+        Err(error) => {
+            drop(swap);
+            for &memcg in charged.iter().flatten() {
+                uncharge_swap(memcg);
+            }
+            return Err(error);
+        }
+    };
+    for memcg in charged {
+        entries.push(memcg.map(|memcg| {
+            let entry = next;
+            next.offset += 1;
+            swap.set_record(
+                entry,
+                SlotRecord {
+                    memcg,
+                    page: SlotRecord::IN_USE,
+                    ..SlotRecord::FREE
+                },
+            );
+            entry
+        }));
+    }
+    Ok(entries)
 }
-#[cfg(not(feature = "cgroup"))]
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-#[must_use]
-fn swap_charge(_pages: u64) -> bool {
+
+/// Charge a slot for a page charged to `memcg`: `Some` with the cgroup that the
+/// slot records, or `None` if a `memory.swap.max` refuses.
+fn charge_swap(memcg: MemcgId) -> Option<MemcgId> {
+    #[cfg(feature = "cgroup")]
+    {
+        crate::cgroup_charge::charge_swap(memcg, ZPAGE_SIZE as u64)
+    }
+    #[cfg(not(feature = "cgroup"))]
+    {
+        let _ = memcg;
+        Some(0)
+    }
+}
+
+/// Return the charge of a slot that is given up.
+fn uncharge_swap(memcg: MemcgId) {
+    #[cfg(feature = "cgroup")]
+    crate::cgroup_charge::uncharge_swap(memcg, ZPAGE_SIZE as u64);
+    #[cfg(not(feature = "cgroup"))]
+    let _ = memcg;
+}
+
+/// Give slots up that no leaf names and whose page is not in memory, with what
+/// the backend has for them. Sorts `entries` and allocates nothing.
+pub(crate) fn free_slots(entries: &mut [SwapPte]) {
+    entries.sort_unstable_by_key(|entry| (entry.swap_type, entry.offset));
+    for area in entries.chunk_by(|a, b| a.swap_type == b.swap_type) {
+        let ty = area[0].swap_type;
+        for window in area.chunks(ENTRY_WINDOW) {
+            let mut slots = [SwapSlot::NONE; ENTRY_WINDOW];
+            let slots = &mut slots[..window.len()];
+            for (slot, entry) in slots.iter_mut().zip(window) {
+                *slot = SwapSlot(entry.offset);
+            }
+            let Some(backend) = backend_of(ty) else {
+                continue;
+            };
+            // Nobody can take a slot up before it is free below, so the
+            // backend needs no lock.
+            backend.discard_batch(slots);
+            let mut memcgs = [0; ENTRY_WINDOW];
+            {
+                let mut swap = SWAP.lock();
+                let Some(area) = swap.area_mut(ty) else {
+                    continue;
+                };
+                for (memcg, slot) in memcgs.iter_mut().zip(slots.iter()) {
+                    *memcg = area.slots.free_slot(slot.raw()).unwrap_or(0);
+                }
+            }
+            for memcg in &memcgs[..window.len()] {
+                uncharge_swap(*memcg);
+            }
+        }
+    }
+}
+
+fn backend_of(ty: u8) -> Option<Arc<dyn SwapBackend>> {
+    SWAP.lock().area_mut(ty).map(|area| area.backend.clone())
+}
+
+/// How many leaves name the slot of `entry` (Linux `swp_swapcount`).
+pub(crate) fn swap_owners(entry: SwapPte) -> u32 {
+    SWAP.lock().record(entry).map_or(0, |record| record.owners)
+}
+
+/// Give the slot of each entry one more owner, for a copy of the leaf in
+/// another address space (Linux `swap_dup_entry_direct`). All or none.
+pub(crate) fn swap_duplicate(entries: &[SwapPte]) -> Result<(), SwapError> {
+    let mut swap = SWAP.lock();
+    for (index, &entry) in entries.iter().enumerate() {
+        let more = swap
+            .record(entry)
+            .filter(|record| record.owners != 0 && record.owners != u32::MAX);
+        let Some(mut record) = more else {
+            for &entry in &entries[..index] {
+                if let Some(mut record) = swap.record(entry) {
+                    record.owners -= 1;
+                    swap.set_record(entry, record);
+                }
+            }
+            return Err(SwapError::SlotNotFound);
+        };
+        record.owners += 1;
+        swap.set_record(entry, record);
+    }
+    Ok(())
+}
+
+/// The leaves that held `entries` are gone (`swap_put_entries_direct`). A slot
+/// without any left is given up, and so is its page in memory, as far as the
+/// swap cache has it. One that is being read or written goes when that is over.
+///
+/// Changes the order of `entries` and allocates nothing. No lock may be held
+/// that is not above the frame allocator's.
+pub(crate) fn swap_put_entries(entries: &mut [SwapPte]) {
+    for window in entries.chunks_mut(ENTRY_WINDOW) {
+        let mut pages = [None; ENTRY_WINDOW];
+        let mut unused = 0;
+        {
+            let mut swap = SWAP.lock();
+            for index in 0..window.len() {
+                let entry = window[index];
+                let Some(mut record) = swap.record(entry).filter(|record| record.owners != 0)
+                else {
+                    continue;
+                };
+                record.owners -= 1;
+                swap.set_record(entry, record);
+                if record.owners != 0 {
+                    continue;
+                }
+                if record.frame().is_some() {
+                    if record.idle_frame().is_none() {
+                        continue;
+                    }
+                    pages[unused] = swap.forget_page(entry, record);
+                }
+                window[unused] = entry;
+                unused += 1;
+            }
+        }
+        free_slots(&mut window[..unused]);
+        for page in pages.into_iter().flatten() {
+            crate::frame::free_frame(crate::frame::PhysFrame::new(page));
+        }
+    }
+}
+
+// ── The swap cache ─────────────────────────────────────────────────
+//
+// A page is in the swap cache while it has a slot and a frame: from the moment
+// its first leaf becomes a swap entry until it is written and nobody maps it,
+// and again from the read that brings it back until no swap entry is left. All
+// leaves of the page meet here. A fault finds the page while it is on its way
+// out, two processes that share it since fork get the same frame back, and
+// reclaim can take the leaves of a shared page one after the other.
+
+/// The slot of `frame`, whose leaf is about to become a swap entry, with one
+/// more owner for that entry (`try_to_unmap_one`). A frame that is in the swap
+/// cache already has its slot there. Else it goes into the cache with `fresh`,
+/// a slot of [`alloc_slots`], and with a reference of the cache's own
+/// (`swap_cache_add_folio`); the second value says so. `None` if neither.
+///
+/// The mapping drops its own reference once no CPU has a translation of its
+/// leaf any more, so the page cannot go before that. `dirty` says that the leaf
+/// let a store through which the slot may not have (`folio_mark_dirty`); a
+/// fresh slot has nothing yet. Called with the region lock of the mapping held.
+pub(crate) fn add_to_swap_cache(
+    frame: PhysAddr,
+    fresh: Option<SwapPte>,
+    dirty: bool,
+) -> Option<(SwapPte, bool)> {
+    let mut swap = SWAP.lock();
+    if let Some(entry) = crate::page_flags::swap_entry(frame) {
+        let mut record = swap
+            .record(entry)
+            .filter(|record| record.frame() == Some(frame) && record.owners != u32::MAX)?;
+        record.owners += 1;
+        if dirty {
+            record.page |= SlotRecord::DIRTY;
+        }
+        swap.set_record(entry, record);
+        return Some((entry, false));
+    }
+    let entry = fresh?;
+    let mut record = swap.record(entry)?;
+    debug_assert!(record.owners == 0 && record.frame().is_none());
+    record.owners = 1;
+    // `folio_alloc_swap` is followed by `folio_mark_dirty`.
+    record.page = frame.raw() | SlotRecord::IN_USE | SlotRecord::DIRTY;
+    swap.set_record(entry, record);
+    crate::page_flags::set_swap_entry(frame, Some(entry));
+    crate::frame::cow::inc_ref(frame);
+    Some((entry, true))
+}
+
+/// Take back an [`add_to_swap_cache`] whose leaf could not be stored. With
+/// `fresh` the frame leaves the cache again, and the slot is the caller's to
+/// free; else the slot has the owner fewer that it got.
+pub(crate) fn undo_add_to_swap_cache(entry: SwapPte, fresh: bool) {
+    if !fresh {
+        swap_put_entries(&mut [entry]);
+        return;
+    }
+    let page = {
+        let mut swap = SWAP.lock();
+        let Some(mut record) = swap.record(entry) else {
+            return;
+        };
+        record.owners = 0;
+        swap.forget_page(entry, record)
+    };
+    if let Some(page) = page {
+        crate::frame::free_frame(crate::frame::PhysFrame::new(page));
+    }
+}
+
+/// Whether `frame` has a slot, and with it a reference that is no mapping's.
+pub(crate) fn in_swap_cache(frame: PhysAddr) -> bool {
+    crate::page_flags::swap_entry(frame).is_some()
+}
+
+/// What a fault on a swap entry finds (`swap_cache_get_folio`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SwapLookup {
+    /// The page is in memory, in this frame.
+    Cached(PhysAddr),
+    /// The page is being read. [`wait_for_read`] waits for it.
+    Reading,
+    /// The page is in its slot only. It is charged to this memory cgroup when it
+    /// comes back.
+    Absent(MemcgId),
+    /// The slot is not in use: the leaf has changed.
+    Gone,
+}
+
+pub(crate) fn lookup(entry: SwapPte) -> SwapLookup {
+    let Some(record) = SWAP.lock().record(entry) else {
+        return SwapLookup::Gone;
+    };
+    match record.frame() {
+        _ if record.owners == 0 => SwapLookup::Gone,
+        Some(_) if record.is(SlotRecord::READING) => SwapLookup::Reading,
+        Some(frame) => SwapLookup::Cached(frame),
+        None => SwapLookup::Absent(record.memcg),
+    }
+}
+
+/// Make `frame` the page of `entry`, to be read into by the caller, unless it
+/// has one by now (`swap_cache_alloc_folio`). The reference to it is the
+/// cache's then, and the caller owes an [`end_read`].
+pub(crate) fn begin_read(entry: SwapPte, frame: PhysAddr) -> bool {
+    let mut swap = SWAP.lock();
+    let Some(mut record) = swap
+        .record(entry)
+        .filter(|record| record.owners != 0 && record.frame().is_none())
+    else {
+        return false;
+    };
+    record.page = frame.raw() | SlotRecord::IN_USE | SlotRecord::READING;
+    swap.set_record(entry, record);
+    crate::page_flags::set_swap_entry(frame, Some(entry));
     true
 }
 
-#[cfg(feature = "cgroup")]
-fn swap_uncharge(pages: u64) {
-    crate::cgroup_charge::uncharge(pages * ZPAGE_SIZE as u64);
-}
-#[cfg(not(feature = "cgroup"))]
-fn swap_uncharge(_pages: u64) {}
-
-// ── Batched page-out entry point ───────────────────────────────────
-
-/// One victim page selected for batched page-out: the address space it
-/// lives in (its PML4 root) and the virtual address to unmap.
-///
-/// The pageout path resolves each victim's physical frame itself (via
-/// `translate`) so the caller only has to name *which* mappings are
-/// cold — it does not have to pre-walk the page tables.
-#[cfg(target_arch = "x86_64")]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct SwapVictim {
-    /// Physical base of the owning address space's PML4.
-    pub pml4_phys: PhysAddr,
-    /// Virtual address of the page to swap out (4 KiB-aligned).
-    pub virt: crate::VirtAddr,
+/// Read the pages of `reads`, for which [`begin_read`] was true, in one request
+/// for each area. All or none.
+pub(crate) fn read_pages(reads: &[(SwapPte, PhysAddr)]) -> Result<(), SwapError> {
+    let mut handled = [false; MAX_SWAP_AREAS];
+    for (first, _) in reads {
+        let ty = first.swap_type;
+        if core::mem::replace(&mut handled[ty as usize], true) {
+            continue;
+        }
+        let of_area = || reads.iter().filter(|(entry, _)| entry.swap_type == ty);
+        let slots: Vec<SwapSlot> = of_area().map(|(entry, _)| SwapSlot(entry.offset)).collect();
+        let pages: Vec<PhysAddr> = of_area().map(|(_, page)| *page).collect();
+        backend_of(ty)
+            .ok_or(SwapError::SlotNotFound)?
+            .read_batch_into(&slots, &pages)?;
+        if let Some(area) = SWAP.lock().area_mut(ty) {
+            area.pages_in += slots.len() as u64;
+        }
+    }
+    Ok(())
 }
 
-/// One requested page in a first-class batched page-in operation.
+/// The read of `reads` is over, and the caller has mapped what it wanted to
+/// (`folio_unlock`). A page that could not be read, or whose slot nothing names
+/// any more, leaves the cache.
+pub(crate) fn end_read(reads: &[(SwapPte, PhysAddr)], read: bool) {
+    for window in reads.chunks(ENTRY_WINDOW) {
+        let mut pages = [None; ENTRY_WINDOW];
+        let mut unused = [SwapPte::ZERO; ENTRY_WINDOW];
+        let mut count = 0;
+        {
+            let mut swap = SWAP.lock();
+            for (index, &(entry, frame)) in window.iter().enumerate() {
+                // Whoever mapped the page as the last one took it along.
+                let Some(mut record) = swap
+                    .record(entry)
+                    .filter(|record| record.frame() == Some(frame))
+                else {
+                    continue;
+                };
+                record.page &= !SlotRecord::READING;
+                swap.set_record(entry, record);
+                if !read || record.owners == 0 {
+                    pages[index] = swap.forget_page(entry, record);
+                }
+                if record.owners == 0 {
+                    unused[count] = entry;
+                    count += 1;
+                }
+            }
+        }
+        for &(entry, _) in window {
+            crate::address_space::notify_swap_read(entry);
+        }
+        free_slots(&mut unused[..count]);
+        for page in pages.into_iter().flatten() {
+            crate::frame::free_frame(crate::frame::PhysFrame::new(page));
+        }
+    }
+}
+
+/// Whether the page of `entry` is being read. The answer holds while `register`
+/// runs, so [`end_read`] comes after it.
+pub(crate) fn while_reading(entry: SwapPte, register: impl FnOnce()) -> bool {
+    let swap = SWAP.lock();
+    let reading = swap
+        .record(entry)
+        .is_some_and(|record| record.is(SlotRecord::READING));
+    if reading {
+        register();
+    }
+    reading
+}
+
+/// A page that a leaf takes from the swap cache.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct TakenPage {
+    /// The frame, with a reference for the leaf.
+    pub(crate) frame: PhysAddr,
+    /// No swap entry is left: the slot is to go, and the page is dirty for the
+    /// mapping that has it now (`folio_free_swap` sets it dirty).
+    pub(crate) last: bool,
+    /// The page left the cache, and the slot is the caller's to give up
+    /// ([`free_slots`]) once the region lock is dropped. Not so while the page
+    /// is written: the write gives the slot up when it ends.
+    pub(crate) free_slot: bool,
+}
+
+/// Map the page of `entry`: the leaf that names the slot becomes one that maps
+/// the returned frame (`do_swap_page`, after it has the folio). `reading` says
+/// that it is the caller who reads the page ([`begin_read`]). Called with the
+/// region lock of the mapping held.
 ///
-/// Every entry in a call to [`swap_in_batch`] must name the same page-table
-/// root. Virtual addresses may be non-contiguous, but must be unique. The
-/// returned physical-frame vector preserves request order.
-#[cfg(target_arch = "x86_64")]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct SwapInRequest {
-    /// Physical base of the owning address space's PML4.
-    pub pml4_phys: PhysAddr,
-    /// Virtual address whose non-present leaf contains a [`SwapPte`].
-    pub virt: crate::VirtAddr,
-    /// Permissions to install on the restored present leaf.
-    pub flags: crate::paging::PtFlags,
+/// The last one has the page to itself, unless others map it: then the cache
+/// lets go of it at once, as `folio_free_swap` does when it can. While the page
+/// is being written it cannot.
+pub(crate) fn take_page(entry: SwapPte, reading: bool) -> Option<TakenPage> {
+    let mut swap = SWAP.lock();
+    let mut record = swap.record(entry).filter(|record| record.owners != 0)?;
+    let frame = record.frame()?;
+    if record.is(SlotRecord::READING) && !reading {
+        return None;
+    }
+    record.owners -= 1;
+    let last = record.owners == 0;
+    if last && !record.is(SlotRecord::WRITING) {
+        swap.forget_page(entry, record);
+        return Some(TakenPage {
+            frame,
+            last,
+            free_slot: true,
+        });
+    }
+    swap.set_record(entry, record);
+    crate::frame::cow::inc_ref(frame);
+    Some(TakenPage {
+        frame,
+        last,
+        free_slot: false,
+    })
+}
+
+/// Let go of every page of `entries` that is in the swap cache and that nobody
+/// maps: write it to its slot first if the slot does not have it yet
+/// (`pageout`, `__remove_mapping`). Sorts `entries` and returns how many frames
+/// were freed, or the error of a write, after which its pages stay in the
+/// cache. A later call writes them again.
+///
+/// The caller has retired every translation that a leaf of these pages had, so
+/// nothing stores to one that is being written. A fault that maps one meanwhile
+/// gets it write-protected, as [`take_page`] does not let go of it.
+pub(crate) fn reclaim_pages(entries: &mut [SwapPte]) -> Result<usize, SwapError> {
+    let mut freed = 0;
+    let mut result = Ok(());
+    entries.sort_unstable_by_key(|entry| (entry.swap_type, entry.offset));
+    for window in entries.chunks(ENTRY_WINDOW) {
+        let mut clean = [None; ENTRY_WINDOW];
+        let mut dirty = [(SwapPte::ZERO, PhysAddr::new(0)); ENTRY_WINDOW];
+        let mut count = 0;
+        {
+            let mut swap = SWAP.lock();
+            for (index, &entry) in window.iter().enumerate() {
+                let Some(mut record) = swap.record(entry) else {
+                    continue;
+                };
+                // Only the cache has it: nobody else can get at it but by way
+                // of this lock.
+                let Some(frame) = record
+                    .idle_frame()
+                    .filter(|&frame| crate::frame::cow::count(frame) <= 1)
+                else {
+                    continue;
+                };
+                if record.is(SlotRecord::DIRTY) {
+                    record.page = (record.page & !SlotRecord::DIRTY) | SlotRecord::WRITING;
+                    swap.set_record(entry, record);
+                    dirty[count] = (entry, frame);
+                    count += 1;
+                } else {
+                    clean[index] = swap.forget_page(entry, record);
+                }
+            }
+        }
+        for page in clean.into_iter().flatten() {
+            crate::frame::free_frame(crate::frame::PhysFrame::new(page));
+            freed += 1;
+        }
+        for run in dirty[..count]
+            .chunk_by(|(a, _), (b, _)| a.swap_type == b.swap_type && a.offset + 1 == b.offset)
+        {
+            match write_run(run) {
+                Ok(pages) => freed += pages,
+                Err(error) => result = Err(error),
+            }
+        }
+    }
+    if freed == 0 {
+        result?;
+    }
+    Ok(freed)
+}
+
+/// Write one contiguous run of pages that are marked [`SlotRecord::WRITING`],
+/// and end that (`folio_end_writeback`).
+fn write_run(run: &[(SwapPte, PhysAddr)]) -> Result<usize, SwapError> {
+    let ty = run[0].0.swap_type;
+    let mut slots = [SwapSlot::NONE; ENTRY_WINDOW];
+    let mut frames = [PhysAddr::new(0); ENTRY_WINDOW];
+    for (index, (entry, frame)) in run.iter().enumerate() {
+        slots[index] = SwapSlot(entry.offset);
+        frames[index] = *frame;
+    }
+    let written = match backend_of(ty) {
+        Some(backend) => backend.write_batch(&slots[..run.len()], &frames[..run.len()]),
+        None => Err(SwapError::SlotNotFound),
+    };
+    let mut pages = [None; ENTRY_WINDOW];
+    let mut unused = [SwapPte::ZERO; ENTRY_WINDOW];
+    let mut count = 0;
+    let mut freed = 0;
+    {
+        let mut swap = SWAP.lock();
+        if let Some(area) = swap.area_mut(ty).filter(|_| written.is_ok()) {
+            area.pages_out += run.len() as u64;
+        }
+        for (index, &(entry, frame)) in run.iter().enumerate() {
+            let Some(mut record) = swap.record(entry) else {
+                continue;
+            };
+            record.page &= !SlotRecord::WRITING;
+            if written.is_err() {
+                record.page |= SlotRecord::DIRTY;
+            }
+            swap.set_record(entry, record);
+            let alone = crate::frame::cow::count(frame) <= 1;
+            if record.owners == 0 {
+                unused[count] = entry;
+                count += 1;
+            } else if written.is_err() || !alone {
+                continue;
+            }
+            pages[index] = swap.forget_page(entry, record);
+            freed += usize::from(alone);
+        }
+    }
+    free_slots(&mut unused[..count]);
+    for page in pages.into_iter().flatten() {
+        crate::frame::free_frame(crate::frame::PhysFrame::new(page));
+    }
+    written.map(|()| freed)
+}
+
+/// Free up to `target` pages that are in the swap cache and that nobody maps,
+/// writing those that are not in their slot yet. This is what the anonymous LRU
+/// lists do for them in Linux: the page of a process that went before its
+/// sibling read it, one whose write failed, or one that the last process that
+/// had it mapped gave up. Returns how many it freed.
+pub fn shrink_swap_cache(target: usize) -> usize {
+    let mut freed = 0;
+    let mut passed = 0;
+    while freed < target {
+        let mut window = [SwapPte::ZERO; ENTRY_WINDOW];
+        let mut count = 0;
+        {
+            let mut swap = SWAP.lock();
+            let SwapPte {
+                swap_type: mut ty,
+                offset: mut chunk,
+            } = swap.shrink_at;
+            let total: usize = swap
+                .areas
+                .iter()
+                .flatten()
+                .map(|area| area.slots.chunks.len() + 1)
+                .sum();
+            while count == 0 && passed <= total + MAX_SWAP_AREAS {
+                passed += 1;
+                let chunks = swap
+                    .areas
+                    .get(ty as usize)
+                    .and_then(|area| area.as_ref())
+                    .map_or(&[][..], |area| &area.slots.chunks[..]);
+                let Some(records) = chunks.get(chunk as usize) else {
+                    ty = (ty + 1) % MAX_SWAP_AREAS as u8;
+                    chunk = 0;
+                    continue;
+                };
+                if records.cached != 0 {
+                    let first = chunk * SLOTS_PER_CHUNK as u64;
+                    for (index, record) in records.records.iter().enumerate() {
+                        if count == ENTRY_WINDOW {
+                            break;
+                        }
+                        let alone = record
+                            .idle_frame()
+                            .is_some_and(|frame| crate::frame::cow::count(frame) <= 1);
+                        if alone {
+                            window[count] = SwapPte {
+                                swap_type: ty,
+                                offset: first + index as u64,
+                            };
+                            count += 1;
+                        }
+                    }
+                }
+                // A chunk with more than fit is looked at again.
+                if count != ENTRY_WINDOW {
+                    chunk += 1;
+                }
+            }
+            swap.shrink_at = SwapPte {
+                swap_type: ty,
+                offset: chunk,
+            };
+        }
+        if count == 0 {
+            break;
+        }
+        match reclaim_pages(&mut window[..count]) {
+            Ok(pages) if pages != 0 => freed += pages,
+            // The area is full or broken, or the pages were taken.
+            _ => break,
+        }
+    }
+    freed
+}
+
+/// The page that moves from `old` to `new` is in the swap cache: `new` takes its
+/// place there, and the cache's reference goes from `old` to `new`
+/// (`__folio_migrate_mapping` for a folio with `folio_test_swapcache`). False,
+/// with nothing changed, if `old` is not in the cache or is being read or
+/// written. The caller has a reference to `old` besides.
+pub(crate) fn replace_cached_page(old: PhysAddr, new: PhysAddr) -> bool {
+    {
+        let Some(entry) = crate::page_flags::swap_entry(old) else {
+            return false;
+        };
+        let mut swap = SWAP.lock();
+        let Some(mut record) = swap
+            .record(entry)
+            .filter(|record| record.idle_frame() == Some(old))
+        else {
+            return false;
+        };
+        record.page = new.raw() | record.page & SlotRecord::STATE;
+        swap.set_record(entry, record);
+        crate::page_flags::set_swap_entry(old, None);
+        crate::page_flags::set_swap_entry(new, Some(entry));
+        crate::frame::cow::inc_ref(new);
+    }
+    crate::frame::free_frame(crate::frame::PhysFrame::new(old));
+    true
+}
+
+/// The references to `frame` that are no mapping's or pin's: the swap
+/// cache's, if it has the page. `None` while the page is being written, when it
+/// cannot move (`folio_test_writeback` makes `migrate_folio` busy). A page that
+/// somebody maps cannot start to be written or read, so the answer holds while
+/// the caller keeps a mapping of it.
+pub(crate) fn cache_refs(frame: PhysAddr) -> Option<u32> {
+    let Some(entry) = crate::page_flags::swap_entry(frame) else {
+        return Some(0);
+    };
+    let swap = SWAP.lock();
+    match swap.record(entry) {
+        Some(record) if record.frame() == Some(frame) => record.idle_frame().map(|_| 1),
+        // It left the cache meanwhile.
+        _ => Some(0),
+    }
+}
+
+/// Give area `ty` another backend and keep its slots, for a test whose backend
+/// failed and that wants the pages it kept written now.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __replace_backend_for_test(ty: u8, backend: Arc<dyn SwapBackend>) {
+    let old = SWAP
+        .lock()
+        .area_mut(ty)
+        .map(|area| core::mem::replace(&mut area.backend, backend));
+    drop(old);
+}
+
+/// One-shot callback between the unmap of a batch, whose TLB shootdown is over,
+/// and its write, with no lock held, so that a test can land a pin, a store or a
+/// fault in that window.
+#[cfg(feature = "kernel-test")]
+static AFTER_SWAP_COMMIT: IrqSafeSpinLock<Option<fn()>> = IrqSafeSpinLock::new(None);
+
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __test_after_swap_commit(hook: Option<fn()>) {
+    *AFTER_SWAP_COMMIT.lock() = hook;
+}
+
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __run_after_swap_commit() {
+    let hook = AFTER_SWAP_COMMIT.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// Progress from executing a PSS-sized reclaim plan.
 ///
-/// A plan may span address spaces, so it is split into same-root submissions
-/// while retaining range-level batching inside each submission. If a later
-/// submission fails, earlier ones remain validly swapped out and `error`
+/// If a submission fails, earlier ones remain validly swapped out and `error`
 /// reports why execution stopped; callers never lose partial-progress data.
-#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SwapBatchReport {
     /// Pages present in the policy plan.
     pub planned_pages: usize,
-    /// Pages handed to the low-level swap transaction before it stopped.
+    /// Pages handed to the swap layer before it stopped.
     pub attempted_pages: usize,
-    /// Pages whose PTE/backing transition completed.
+    /// Frames that were freed.
     pub swapped_pages: usize,
-    /// Backend/PTE batch submissions issued.
+    /// Batches submitted.
     pub submissions: usize,
     /// First terminal error, if execution stopped early.
     pub error: Option<SwapError>,
 }
 
-#[cfg(target_arch = "x86_64")]
-#[derive(Copy, Clone)]
-struct SwapOutCommit {
-    virt: crate::VirtAddr,
-    expected_phys: PhysAddr,
-    raw: u64,
-    /// The present leaf the commit replaced, as its atomic exchange returned
-    /// it (with every hardware A/D update up to the exchange), for a victim
-    /// whose write fails or whose owner refuses it.
-    previous: u64,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[derive(Copy, Clone)]
-struct SwapInCommit {
-    virt: crate::VirtAddr,
-    expected_raw: u64,
-    phys: PhysAddr,
-}
-
-/// Atomically replace a same-root set of present 4 KiB leaves with
-/// non-present swap entries under one page-table lock acquisition — the
-/// unmap step of Linux `try_to_unmap_one`.
-///
-/// The first pass validates every expected physical frame; only then does the
-/// second pass publish any swap entry. Each leaf is replaced with an atomic
-/// exchange, which orders against the page walker's locked A/D assist on
-/// other CPUs: an assist that lands first is in the returned `previous`
-/// (Linux `ptep_get_and_clear` handing the dirty bit to the folio), and one
-/// that starts after it finds a non-present leaf and faults instead of
-/// writing. A CPU that cached the old translation can still store to the
-/// frame until the caller's TLB shootdown completes, so the caller must not
-/// read any victim for the backend before that.
-#[cfg(target_arch = "x86_64")]
-unsafe fn commit_swap_out_batch(
-    pml4_phys: PhysAddr,
-    entries: &mut [SwapOutCommit],
-) -> Result<(), SwapError> {
-    use crate::paging::PageTableEntry;
-    use core::sync::atomic::AtomicU64;
-
-    let _guard = crate::paging::pt_lock_for(pml4_phys).lock();
-    for entry in entries.iter() {
-        let leaf = walk_to_leaf(pml4_phys, entry.virt).ok_or(SwapError::MapFailed)?;
-        // SAFETY: the root lock is held and walk_to_leaf returned a live slot.
-        let current = PageTableEntry::from_raw(unsafe { core::ptr::read_volatile(leaf) });
-        if !current.is_present() || current.addr() != entry.expected_phys {
-            return Err(SwapError::MapFailed);
-        }
-    }
-    for entry in entries.iter_mut() {
-        let leaf = walk_to_leaf(pml4_phys, entry.virt).ok_or(SwapError::MapFailed)?;
-        // SAFETY: the validation pass proved the leaf exists and the root lock
-        // excludes every software mutator between that pass and this one. A
-        // leaf is an 8-byte-aligned u64 slot in a live table, so it can be
-        // accessed as an AtomicU64 (as the lazy-free walkers do).
-        let slot = unsafe { &*(leaf as *const AtomicU64) };
-        // Under the root lock only the hardware A/D assist can have changed
-        // the validated leaf, so the frame and permissions are unchanged.
-        entry.previous = slot.swap(entry.raw, Ordering::AcqRel);
-    }
-    Ok(())
-}
-
-/// Put back the present leaf of every committed victim marked in `keep`: one
-/// the owner refused after the commit, as Linux `try_to_unmap_one` restores
-/// `pteval` when `folio_try_share_anon_rmap_pte` finds a DMA pin, or every
-/// victim of a batch whose backend write failed. Only a leaf still holding
-/// this batch's swap entry is restored. The leaf has the frame, the attributes
-/// and the A/D bits that the commit exchanged out, and its frame was never
-/// freed, so no shootdown is needed for it. The owner's transition records make
-/// mprotect, MADV_DONTNEED, migration and `remap_page` refuse these pages until
-/// the batch returns. Fork, `clear_refs`, mremap and munmap do not wait for it:
-/// `flags` says what the leaf may allow now, or that its page is not there any
-/// more, whose leaf is emptied.
-///
-/// # Safety
-/// Same root contract as [`commit_swap_out_batch`]; `keep` is index-aligned
-/// with `entries`, which that call committed. `flags` runs under the lock of
-/// the address space's regions, knows the frame as the page's, and grants what
-/// the region does.
-#[cfg(target_arch = "x86_64")]
-unsafe fn restore_swap_out_leaves(
-    pml4_phys: PhysAddr,
-    entries: &[SwapOutCommit],
-    keep: &[bool],
-    flags: &RestoredFlagsFn<'_>,
-) {
-    use crate::paging::{PageTableEntry, PtFlags};
-    let _guard = crate::paging::pt_lock_for(pml4_phys).lock();
-    for (entry, _) in entries.iter().zip(keep).filter(|(_, keep)| **keep) {
-        let Some(leaf) = walk_to_leaf(pml4_phys, entry.virt) else {
-            continue;
-        };
-        // SAFETY: the root lock is held and walk_to_leaf returned a live slot.
-        if unsafe { core::ptr::read_volatile(leaf) } != entry.raw {
-            continue;
-        }
-        let previous = PageTableEntry::from_raw(entry.previous);
-        let restore = flags(entry.virt, entry.expected_phys, previous.flags())
-            .map_or(PageTableEntry::EMPTY, |flags| {
-                PageTableEntry::new(entry.expected_phys, flags | PtFlags::PRESENT)
-            });
-        // SAFETY: as above; the slot still holds this batch's swap entry.
-        unsafe { core::ptr::write_volatile(leaf, restore.raw()) };
-    }
-}
-
-/// Atomically replace a same-root set of expected swap leaves with restored
-/// present mappings under one page-table lock acquisition.
-#[cfg(target_arch = "x86_64")]
-unsafe fn commit_swap_in_batch(
-    pml4_phys: PhysAddr,
-    entries: &[SwapInCommit],
-    flags: &dyn Fn(usize) -> crate::paging::PtFlags,
-) -> Result<(), SwapError> {
-    use crate::paging::{PageTableEntry, PtFlags};
-
-    let _guard = crate::paging::pt_lock_for(pml4_phys).lock();
-    for entry in entries {
-        let leaf = walk_to_leaf(pml4_phys, entry.virt).ok_or(SwapError::MapFailed)?;
-        // SAFETY: the root lock is held and walk_to_leaf returned a live slot.
-        let current = unsafe { core::ptr::read_volatile(leaf) };
-        if current != entry.expected_raw || SwapPte::decode(current).is_none() {
-            return Err(SwapError::MapFailed);
-        }
-    }
-    for (index, entry) in entries.iter().enumerate() {
-        let leaf = walk_to_leaf(pml4_phys, entry.virt).ok_or(SwapError::MapFailed)?;
-        let present = PageTableEntry::new(entry.phys, flags(index) | PtFlags::PRESENT).raw();
-        // SAFETY: validation proved the expected swap entry is still present
-        // and the root lock prevents a concurrent fault from winning midway.
-        unsafe { core::ptr::write_volatile(leaf, present) };
-    }
-    // A not-present -> present transition needs no remote shootdown, but this
-    // CPU may retain negative paging-structure-cache state. Retire the batch
-    // locally with one full non-global flush for a large run, or INVLPG each
-    // requested VA for a small one.
-    const LOCAL_FULL_FLUSH_THRESHOLD: usize = 32;
-    if entries.len() >= LOCAL_FULL_FLUSH_THRESHOLD {
-        // SAFETY: CPL=0 and every leaf above is already committed.
-        unsafe { crate::paging::flush_user_tlb_local() };
-    } else {
-        for entry in entries {
-            // SAFETY: every request VA was validated by walk_to_leaf.
-            unsafe { crate::paging::invlpg(entry.virt) };
-        }
-    }
-    Ok(())
-}
-
-/// Swap out a **batch** of victim pages in a single backend operation.
-///
-/// This is the headline entry point. Given up to `swap_batch_pages()`
-/// cold victims (the caller — typically `reclaim.rs` — selects them),
-/// it:
-///
-///   1. Resolves each victim's live physical frame (`translate`).
-///   2. Allocates a **contiguous run** of swap slots for the batch.
-///   3. Charges the cgroup swap counter for the whole run (roll back
-///      + bail if over `memory.swap.max`).
-///   4. Replaces every victim PTE with a non-present swap entry in one
-///      same-root page-table transaction.
-///   5. Issues one TLB invalidation for the complete batch. From here on no
-///      CPU can store to a victim through its user mapping.
-///   6. Writes every frame to its slot in **one** `write_batch` call.
-///   7. Frees the now-evicted physical frames back to the buddy.
-///
-/// This is Linux's reclaim order (`shrink_folio_list`: `try_to_unmap`, then
-/// `try_to_unmap_flush_dirty`, then `pageout`, then the free): the backend
-/// snapshot is taken only once no stale translation can still write the
-/// frame, so a store that raced the unmap is in the swapped copy instead of
-/// being freed with the frame.
-///
-/// Returns the number of pages actually paged out (0 if the batch was
-/// empty or every victim was already unmapped). On a backend failure every
-/// victim's exact leaf is restored, the whole run is released and `Err` is
-/// returned with no frame freed.
-///
-/// The caller keeps the returned `SwapSlot` run out of band only if it
-/// wants explicit readahead; the swap entries themselves live in the
-/// PTEs, so a plain fault-in needs no side-table.
-///
-/// # Safety
-///
-/// The caller must atomically remove each resolved frame from its owning
-/// metadata before it can be reclaimed again. In particular, calling this
-/// directly on an [`crate::AddressSpace`] region without clearing its
-/// `Region::phys` slots would make address-space teardown free the frames a
-/// second time. Live reclaim must use the ownership-integrated AddressSpace
-/// path; this primitive exists for that transaction and isolated page-table
-/// tests.
-#[cfg(target_arch = "x86_64")]
-pub unsafe fn swap_out_batch(victims: &[SwapVictim]) -> Result<usize, SwapError> {
-    // SAFETY: forwarded from the public primitive's ownership contract. The
-    // no-op publisher is correct only because that contract requires the
-    // caller to have detached ownership metadata itself.
-    unsafe {
-        swap_out_batch_owned(
-            victims,
-            None,
-            |_, _| {},
-            |put_back| put_back(&|_, _, old| Some(old)),
-        )
-    }
-}
-
-/// One-shot callback run by the next [`swap_out_batch_owned`] after its PTE
-/// commit and TLB shootdown and before its backend write (so also before its
-/// publication), with no lock held, so a test can land a pin, a store or a
-/// fault in that window deterministically.
-#[cfg(all(target_arch = "x86_64", feature = "kernel-test"))]
-static AFTER_SWAP_COMMIT: IrqSafeSpinLock<Option<fn()>> = IrqSafeSpinLock::new(None);
-
-#[cfg(all(target_arch = "x86_64", feature = "kernel-test"))]
-pub(crate) fn __test_after_swap_commit(hook: Option<fn()>) {
-    *AFTER_SWAP_COMMIT.lock() = hook;
-}
-
-/// The flags of the leaf that maps a page to a frame again, from those it had.
-/// `None`: the page is not there any more.
-#[cfg(target_arch = "x86_64")]
-pub(crate) type RestoredFlagsFn<'a> = dyn Fn(crate::VirtAddr, PhysAddr, crate::paging::PtFlags) -> Option<crate::paging::PtFlags>
-    + 'a;
-
-/// Puts the leaves of refused victims back, with the flags that the argument
-/// has for each.
-#[cfg(target_arch = "x86_64")]
-pub(crate) type SwapOutRestoreFn<'a> = dyn Fn(&RestoredFlagsFn<'_>) + 'a;
-
-/// Ownership-integrated implementation used by `AddressSpace` reclaim.
-///
-/// The order is Linux's (`shrink_folio_list` -> `try_to_unmap` ->
-/// `try_to_unmap_flush_dirty` -> `pageout` -> free): every swap PTE is
-/// committed, then one TLB shootdown retires every cached translation of the
-/// batch, and only then is any victim read for the backend. A CPU store that
-/// raced the unmap through a stale translation has therefore landed in the
-/// frame before the snapshot, and no later CPU store can reach the frame
-/// through the mapping. A fault in the window finds the owner's in-flight
-/// transition record and waits for it (see `AddressSpace::demand_page_in`).
-///
-/// `publish` runs after the backend write succeeded and before any victim
-/// frame is freed, under the owner's lock: it transfers ownership to the swap
-/// entry, or refuses a victim by setting its `keep` entry. A frame pinned for
-/// device or kernel access (`frame::cow::is_pinned`) is never swapped: it is
-/// skipped when the batch resolves its victims (Linux `shrink_folio_list`'s
-/// `folio_maybe_dma_pinned` -> `keep_locked`), and `publish` refuses a
-/// committed victim that a pin, a fork, or a kernel write through the owner's
-/// metadata, reached after resolution (Linux `try_to_unmap_one` backing off
-/// after `folio_try_share_anon_rmap_pte`; a GUP that refaults a swap-cache
-/// folio keeps it mapped). A refused victim gets its leaf back, its slot
-/// is discarded and uncharged, its frame is not freed, and it is not counted.
-/// `publish` must leave a refused victim's ownership exactly as it was.
-///
-/// A failed backend write restores every victim's leaf and releases
-/// the whole run without calling `publish`; no frame is freed.
-///
-/// `restore` puts leaves back. It takes the owner's lock and calls its argument
-/// with what decides the flags of each ([`restore_swap_out_leaves`]).
-#[cfg(target_arch = "x86_64")]
-pub(crate) unsafe fn swap_out_batch_owned(
-    victims: &[SwapVictim],
-    context_tag: Option<u16>,
-    publish: impl FnOnce(&[(SwapVictim, PhysAddr)], &mut [bool]),
-    restore: impl FnOnce(&SwapOutRestoreFn<'_>),
-) -> Result<usize, SwapError> {
-    use crate::paging::translate;
-
-    if victims.is_empty() {
-        return Ok(0);
-    }
-    // Cap the batch at the knob so an oversized caller list still
-    // writes in bounded chunks. (We take the first `batch` here; the
-    // caller loops if it has more.)
-    let batch = victims.len().min(swap_batch_pages());
-    let victims = &victims[..batch];
-    let root = victims[0].pml4_phys;
-    if victims.iter().any(|victim| {
-        victim.pml4_phys != root || victim.virt.as_u64() & (ZPAGE_SIZE as u64 - 1) != 0
-    }) {
-        return Err(SwapError::InvalidBatch);
-    }
-
-    // ── 1. Resolve live frames. Skip victims that aren't currently
-    //       mapped to a 4 KiB page (already unmapped / huge), and frames a
-    //       device or the kernel holds a pin on: swapping one would let the
-    //       pinned frame's later writes diverge from the swapped copy. ──
-    let mut resolved: Vec<(SwapVictim, PhysAddr)> = Vec::with_capacity(batch);
-    for v in victims {
-        // SAFETY: `pml4_phys` is a live, identity-reachable AS root
-        // (the caller owns it); `translate` only reads the tables.
-        if let Some(phys) = unsafe { translate(v.pml4_phys, v.virt) } {
-            if !crate::frame::cow::is_pinned(phys) {
-                resolved.push((*v, phys));
-            }
-        }
-    }
-    if resolved.is_empty() {
-        return Ok(0);
-    }
-    resolved.sort_unstable_by_key(|(victim, _)| victim.virt.as_u64());
-    if resolved
-        .windows(2)
-        .any(|pair| pair[0].0.virt == pair[1].0.virt)
-    {
-        return Err(SwapError::InvalidBatch);
-    }
-    let n = resolved.len();
-
-    // ── 2. Allocate a contiguous slot run from the highest-priority area
-    //       that can hold it, and carry its backend + type. ──
-    let (base, swap_type, backend, slot_run) = {
-        let mut swap = SWAP.lock();
-        let (ty, base, backend) = swap.alloc_run_by_priority(n)?;
-        let run: Vec<SwapSlot> = (0..n as u64).map(|k| SwapSlot(base + k)).collect();
-        (base, ty, backend, run)
-    };
-
-    // ── 3. cgroup swap charge for the whole run. ──
-    if !swap_charge(n as u64) {
-        // Return the slots we reserved and bail — frames stay resident.
-        let mut swap = SWAP.lock();
-        for k in 0..n as u64 {
-            swap.free_slot(swap_type, base + k);
-        }
-        return Err(SwapError::SwapLimit);
-    }
-
-    // Everything the post-commit paths need is allocated here: from the
-    // commit on, the owner's transition records hold the victims, and the
-    // write-failure and refusal paths below allocate nothing.
-    let frames: Vec<PhysAddr> = resolved.iter().map(|(_, p)| *p).collect();
-    let mut commits: Vec<SwapOutCommit> = resolved
-        .iter()
-        .enumerate()
-        .map(|(index, (victim, phys))| SwapOutCommit {
-            virt: victim.virt,
-            expected_phys: *phys,
-            raw: SwapPte {
-                swap_type,
-                offset: base + index as u64,
-            }
-            .encode(),
-            previous: 0,
-        })
-        .collect();
-    let mut keep = alloc_crate::vec![false; n];
-    let mut kept_slots: Vec<SwapSlot> = Vec::with_capacity(n);
-
-    // ── 4. Unmap: atomically stamp the complete same-root PTE batch. ──
-    // SAFETY: every commit names the one validated root, unique aligned VAs,
-    // and the expected frames resolved immediately above.
-    if unsafe { commit_swap_out_batch(root, &mut commits) }.is_err() {
-        // Nothing was written or unmapped: no slot holds data.
-        let mut swap = SWAP.lock();
-        for slot in &slot_run {
-            swap.free_slot(swap_type, slot.raw());
-        }
-        drop(swap);
-        swap_uncharge(n as u64);
-        return Err(SwapError::MapFailed);
-    }
-
-    // ── 5. ONE local + residency-filtered peer invalidation for the entire
-    //       batch, BEFORE any victim is read for the backend: once it
-    //       returns, no CPU holds a translation through which it could store
-    //       to a victim, so the snapshot below cannot miss a store (Linux
-    //       `try_to_unmap_flush_dirty` before `pageout`). AddressSpace-owned
-    //       callers supply its lifetime PCID; the raw compatibility entry
-    //       point has no root→tag ownership proof and therefore takes the
-    //       safe all-context fallback. ──
-    crate::tlb_shootdown::shootdown(context_tag.map_or_else(
-        crate::tlb_shootdown::ShootdownRequest::full,
-        crate::tlb_shootdown::ShootdownRequest::for_tag,
-    ));
-
-    // Test seam: a pin, store or fault that arrives after the unmap, while
-    // the backend write is still pending.
-    #[cfg(feature = "kernel-test")]
-    {
-        let hook = AFTER_SWAP_COMMIT.lock().take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    // ── 6. One batched write of the now-unreachable frames to the chosen
-    //       area's backend. The frames stay allocated: only the owner's
-    //       metadata still names them, and it keeps them Evicting. ──
-    if let Err(e) = backend.write_batch(&slot_run, &frames) {
-        // The backend left no slot populated (its all-or-nothing contract).
-        // Put every victim's leaf back: the frames were never freed
-        // and still hold the data, so no CPU loses a store and no further
-        // shootdown is needed.
-        keep.fill(true);
-        // SAFETY: `commits` were committed under this root above and the
-        // owner still holds every victim's transition record.
-        restore(&|flags| unsafe {
-            restore_swap_out_leaves(root, &commits, &keep, flags);
-        });
-        let mut swap = SWAP.lock();
-        for slot in &slot_run {
-            swap.free_slot(swap_type, slot.raw());
-        }
-        drop(swap);
-        swap_uncharge(n as u64);
-        return Err(e);
-    }
-
-    // ── 7. Publish VMA/backing ownership while every old frame is still
-    //       allocated. The owner's transition records keep faults waiting
-    //       and structural operations out until this callback changes
-    //       Evicting -> Swapped (a fault then reads the slot just written),
-    //       or refuses a victim a pin or a kernel write reached after
-    //       resolution. ──
-    publish(&resolved, &mut keep);
-
-    let kept = keep.iter().filter(|keep| **keep).count();
-    if kept != 0 {
-        // SAFETY: `commits` were committed under this root above and the
-        // owner still holds every refused victim's transition record.
-        restore(&|flags| unsafe {
-            restore_swap_out_leaves(root, &commits, &keep, flags);
-        });
-        kept_slots.extend(
-            slot_run
-                .iter()
-                .zip(&keep)
-                .filter(|(_, keep)| **keep)
-                .map(|(slot, _)| *slot),
-        );
-        backend.discard_batch(&kept_slots);
-        let mut swap = SWAP.lock();
-        for slot in &kept_slots {
-            swap.free_slot(swap_type, slot.raw());
-        }
-        drop(swap);
-        swap_uncharge(kept as u64);
-    }
-
-    // ── 8. Free the evicted frames. The batch shootdown above already
-    //       retired every translation of them. A refused victim's frame
-    //       stays with its owner (and its pin). ──
-    for ((_, phys), _) in resolved.iter().zip(&keep).filter(|(_, keep)| !**keep) {
-        crate::frame::free_frame(crate::frame::PhysFrame::new(*phys));
-    }
-    let done = n - kept;
-
-    {
-        let mut swap = SWAP.lock();
-        if let Some(area) = swap.area_mut(swap_type) {
-            area.resident += done as u64;
-            area.pages_out += done as u64;
-        }
-    }
-    Ok(done)
-}
-
-/// Execute the selected virtual runs of a reclaim plan as bounded swap
-/// submissions, preserving explicit partial progress.
-///
-/// Each contiguous plan range is chunked by [`swap_batch_pages`], so slot
-/// allocation, backend I/O, page-table replacement, and TLB retirement stay
-/// first-class batch operations even when the watermark target is large.
-///
-/// # Safety
-///
-/// This has the same backing-ownership precondition as [`swap_out_batch`] for
-/// every selected page. It is a low-level bridge for the AddressSpace reclaim
-/// transaction, not a safe way to evict arbitrary live VMAs.
-#[cfg(target_arch = "x86_64")]
-pub unsafe fn swap_out_plan(plan: &crate::reclaim::ReclaimBatchPlan) -> SwapBatchReport {
-    let mut report = SwapBatchReport {
-        planned_pages: plan
-            .ranges
-            .iter()
-            .fold(0usize, |sum, range| sum.saturating_add(range.pages)),
-        ..SwapBatchReport::default()
-    };
-    let batch_pages = swap_batch_pages();
-    for range in &plan.ranges {
-        let mut offset = 0usize;
-        while offset < range.pages {
-            let pages = (range.pages - offset).min(batch_pages);
-            let mut victims = Vec::with_capacity(pages);
-            for page in 0..pages {
-                let page_index = match offset.checked_add(page) {
-                    Some(index) => index,
-                    None => {
-                        report.error = Some(SwapError::InvalidBatch);
-                        return report;
-                    }
-                };
-                let byte_offset = match (page_index as u64).checked_mul(ZPAGE_SIZE as u64) {
-                    Some(offset) => offset,
-                    None => {
-                        report.error = Some(SwapError::InvalidBatch);
-                        return report;
-                    }
-                };
-                let virt = match range.base.as_u64().checked_add(byte_offset) {
-                    Some(virt) => crate::VirtAddr::new(virt),
-                    None => {
-                        report.error = Some(SwapError::InvalidBatch);
-                        return report;
-                    }
-                };
-                victims.push(SwapVictim {
-                    pml4_phys: range.address_space_root,
-                    virt,
-                });
-            }
-            report.attempted_pages = report.attempted_pages.saturating_add(pages);
-            report.submissions = report.submissions.saturating_add(1);
-            // SAFETY: inherited from this function's caller for the plan's
-            // complete selected backing set.
-            match unsafe { swap_out_batch(&victims) } {
-                Ok(done) => report.swapped_pages = report.swapped_pages.saturating_add(done),
-                Err(error) => {
-                    report.error = Some(error);
-                    return report;
-                }
-            }
-            offset += pages;
-        }
-    }
-    report
-}
-
-/// Fault a batch of swapped-out pages back in with one backend operation and
-/// one page-table critical section.
-///
-/// Requests must name one address-space root and unique, page-aligned virtual
-/// addresses. The function validates every swap PTE, allocates all destination
-/// frames, performs one [`SwapBackend::read_batch_into`], and only then
-/// publishes every present PTE atomically with respect to same-root mutation.
-/// If validation, allocation, or I/O fails, no PTE or swap slot is changed.
-/// Returned physical addresses preserve request order.
-#[cfg(target_arch = "x86_64")]
-pub fn swap_in_batch(requests: &[SwapInRequest]) -> Result<Vec<PhysAddr>, SwapError> {
-    let Some(first) = requests.first() else {
-        return Ok(Vec::new());
-    };
-    let root = first.pml4_phys;
-    if requests.iter().any(|request| request.pml4_phys != root) {
-        return Err(SwapError::InvalidBatch);
-    }
-    let pages: Vec<crate::VirtAddr> = requests.iter().map(|request| request.virt).collect();
-    swap_in_batch_owned(root, &pages, |_, commit| {
-        commit(&|index| requests[index].flags)
-    })
-}
-
-/// Maps the pages of a batch, each with the flags that the argument has for its
-/// index: the last step of [`swap_in_batch_owned`], for its owner to take.
-#[cfg(target_arch = "x86_64")]
-pub(crate) type SwapInCommitFn<'a> =
-    dyn Fn(&dyn Fn(usize) -> crate::paging::PtFlags) -> Result<(), SwapError> + 'a;
-
-/// Ownership-integrated implementation used by the AddressSpace fault path.
-///
-/// `publish` gets the frames when they have the pages' contents. It takes the
-/// lock of whoever owns the mappings, calls `commit` to put the leaves in place
-/// of the swap entries, and records the new backing, all before it drops the
-/// lock: the leaves have the rights of that moment, and nobody sees one whose
-/// page is still said to be in swap. If it fails, nothing has changed. The slots
-/// lose their owner after it.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn swap_in_batch_owned(
-    root: PhysAddr,
-    pages: &[crate::VirtAddr],
-    publish: impl FnOnce(&[PhysAddr], &SwapInCommitFn<'_>) -> Result<(), SwapError>,
-) -> Result<Vec<PhysAddr>, SwapError> {
-    if pages.is_empty() {
-        return Ok(Vec::new());
-    }
-    if pages.len() > swap_batch_pages() {
-        return Err(SwapError::InvalidBatch);
-    }
-    for (index, page) in pages.iter().enumerate() {
-        if page.as_u64() & (ZPAGE_SIZE as u64 - 1) != 0 || pages[..index].contains(page) {
-            return Err(SwapError::InvalidBatch);
-        }
-    }
-
-    // Snapshot all expected swap entries under the same root mutation lock.
-    // A later commit pass revalidates the raw values, so a competing fault can
-    // win safely while backend I/O runs without any page-table lock held.
-    let expected: Vec<(u64, SwapPte)> = {
-        let _guard = crate::paging::pt_lock_for(root).lock();
-        let mut entries = Vec::with_capacity(pages.len());
-        for page in pages {
-            let raw = read_leaf_pte(root, *page).ok_or(SwapError::SlotNotFound)?;
-            let entry = SwapPte::decode(raw).ok_or(SwapError::SlotNotFound)?;
-            entries.push((raw, entry));
-        }
-        entries
-    };
-
-    // Duplicate (area, slot) aliases would let a malformed batch discard the
-    // same backing twice. Legitimate swap PTEs are one-slot-per-leaf; the SAME
-    // offset in two DIFFERENT areas is distinct backing, so key on the pair.
-    for (index, (_, entry)) in expected.iter().enumerate() {
-        if expected[..index]
-            .iter()
-            .any(|(_, prior)| prior.swap_type == entry.swap_type && prior.offset == entry.offset)
-        {
-            return Err(SwapError::InvalidBatch);
-        }
-    }
-
-    let mut frames = Vec::with_capacity(pages.len());
-    for _ in pages {
-        match crate::mempolicy::alloc_frame_policied(crate::frame::local_node()) {
-            Ok(frame) => frames.push(frame),
-            Err(error) => {
-                for frame in frames {
-                    crate::frame::free_frame(frame);
-                }
-                return match error {
-                    crate::FrameAllocError::ReservePressure(ticket) => {
-                        Err(SwapError::ReclaimPressure(ticket))
-                    }
-                    _ => Err(SwapError::MapFailed),
-                };
-            }
-        }
-    }
-    let phys: Vec<PhysAddr> = frames.iter().map(|frame| frame.start_address()).collect();
-    // Read each page from ITS OWN area's backend — a consecutive fault run can
-    // span areas if the pages were paged out in separate batches. Grouped by
-    // swap_type so each backend still does one coalesced read.
-    if let Err(error) = read_pages_by_area(&expected, &phys) {
-        for frame in frames {
-            crate::frame::free_frame(frame);
-        }
-        return Err(error);
-    }
-
-    let commits: Vec<SwapInCommit> = pages
-        .iter()
-        .zip(expected.iter())
-        .zip(phys.iter())
-        .map(|((page, (raw, _)), phys)| SwapInCommit {
-            virt: *page,
-            expected_raw: *raw,
-            phys: *phys,
-        })
-        .collect();
-    // SAFETY: all pages are unique aligned leaves of the one root; fresh frames
-    // remain exclusively owned until this all-or-nothing commit.
-    let commit = |flags: &dyn Fn(usize) -> crate::paging::PtFlags| unsafe {
-        commit_swap_in_batch(root, &commits, flags)
-    };
-    if publish(&phys, &commit).is_err() {
-        for frame in frames {
-            crate::frame::free_frame(frame);
-        }
-        return Err(SwapError::MapFailed);
-    }
-
-    // The leaves no longer own the slots; one without any owner is given up.
-    let entries: Vec<SwapPte> = expected.iter().map(|(_, e)| *e).collect();
-    let retired = retire_slots_by_area(&entries, /* count_in */ true);
-    swap_uncharge(retired as u64);
-    Ok(phys)
-}
-
-/// Read pages back from their areas, grouped by `swap_type` so each backend
-/// does one coalesced read. `phys[i]` receives `expected[i]`'s page.
-#[cfg(target_arch = "x86_64")]
-fn read_pages_by_area(expected: &[(u64, SwapPte)], phys: &[PhysAddr]) -> Result<(), SwapError> {
-    let mut handled = [false; MAX_SWAP_AREAS];
-    for (_, entry) in expected {
-        let ty = entry.swap_type;
-        if handled[ty as usize] {
-            continue;
-        }
-        handled[ty as usize] = true;
-        let mut gslots: Vec<SwapSlot> = Vec::new();
-        let mut gphys: Vec<PhysAddr> = Vec::new();
-        for (i, (_, e)) in expected.iter().enumerate() {
-            if e.swap_type == ty {
-                gslots.push(SwapSlot(e.offset));
-                gphys.push(phys[i]);
-            }
-        }
-        let backend = SWAP.lock().backend_of(ty).ok_or(SwapError::SlotNotFound)?;
-        backend.read_batch_into(&gslots, &gphys)?;
-    }
-    Ok(())
-}
-
-/// Take one owner away from the slot of every entry, and for the last one
-/// discard the backing and return the slot to its area, grouped by `swap_type`.
-/// When `count_in` is set the pages count as fault-ins (`pages_in`). Returns how
-/// many slots were given up, for which the caller owes the cgroup uncharge.
-fn retire_slots_by_area(entries: &[SwapPte], count_in: bool) -> usize {
-    let mut handled = [false; MAX_SWAP_AREAS];
-    let mut retired = 0usize;
-    for entry in entries {
-        let ty = entry.swap_type;
-        if handled[ty as usize] {
-            continue;
-        }
-        handled[ty as usize] = true;
-        let mut gslots: Vec<SwapSlot> = entries
-            .iter()
-            .filter(|e| e.swap_type == ty)
-            .map(|e| SwapSlot(e.offset))
-            .collect();
-        gslots.sort_unstable_by_key(|slot| slot.raw());
-        retired += retire_slots(ty, &mut gslots, count_in);
-    }
-    retired
-}
-
-/// Take one owner away for each of `slots` of area `ty`, which are sorted, and
-/// give up those that have none any more. Returns how many that were. Allocates
-/// nothing.
-fn retire_slots(ty: u8, slots: &mut [SwapSlot], count_in: bool) -> usize {
-    // Bind the backend out first so the registry lock is NOT held across the
-    // (potentially blocking) backend I/O.
-    let (backend, last) = {
-        let mut swap = SWAP.lock();
-        let Some(area) = swap.area_mut(ty) else {
-            return 0;
-        };
-        if count_in {
-            area.pages_in += slots.len() as u64;
-        }
-        (area.backend.clone(), area.slots.disown(slots))
-    };
-    let slots = &slots[..last];
-    if slots.is_empty() {
-        return 0;
-    }
-    backend.discard_batch(slots);
-    let mut swap = SWAP.lock();
-    if let Some(area) = swap.area_mut(ty) {
-        area.slots.free_slots(slots);
-        area.resident = area.resident.saturating_sub(last as u64);
-    }
-    last
-}
-
-/// How many leaves name the slot of `entry` (Linux `swp_swapcount`).
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn swap_owners(entry: SwapPte) -> u32 {
-    SWAP.lock()
-        .areas
-        .get(entry.swap_type as usize)
-        .and_then(|area| area.as_ref())
-        .map_or(0, |area| area.slots.owners(entry.offset))
-}
-
-/// Give the slot of each entry one more owner, for a copy of the leaf in
-/// another address space (Linux `swap_dup_entry_direct`). All or none.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn swap_duplicate(entries: &[SwapPte]) -> Result<(), SwapError> {
-    let mut swap = SWAP.lock();
-    for (index, entry) in entries.iter().enumerate() {
-        let more = swap
-            .area_mut(entry.swap_type)
-            .and_then(|area| area.slots.owners_mut(entry.offset))
-            .filter(|owners| **owners != 0 && **owners != u32::MAX);
-        let Some(owners) = more else {
-            for entry in &entries[..index] {
-                if let Some(owners) = swap
-                    .area_mut(entry.swap_type)
-                    .and_then(|area| area.slots.owners_mut(entry.offset))
-                {
-                    *owners -= 1;
-                }
-            }
-            return Err(SwapError::SlotNotFound);
-        };
-        *owners += 1;
-    }
-    Ok(())
-}
-
-/// Fault a single swapped-out page back in.
-///
-/// Called by the page-fault handler when it decodes a `SwapPte` at the
-/// faulting address. Allocates a fresh frame, reads the page back from
-/// the backend, installs a present PTE pointing at the new frame,
-/// frees the swap slot, and uncharges the cgroup swap counter.
-///
-/// `flags` are the PT flags to (re)install (WRITABLE / USER / NO_EXEC
-/// as the region demands); the caller reconstructs them from the VMA.
-/// On success the faulting instruction can be resumed — the byte
-/// contents match what was paged out.
-///
-/// AddressSpace faults normally use [`swap_in_batch`] directly to restore the
-/// touched leaf plus consecutive swapped leaves. This wrapper intentionally
-/// restores exactly one page for compatibility and isolated callers.
-#[cfg(target_arch = "x86_64")]
-pub fn swap_in_pte(
-    pml4_phys: PhysAddr,
-    virt: crate::VirtAddr,
-    flags: crate::paging::PtFlags,
-) -> Result<PhysAddr, SwapError> {
-    let restored = swap_in_batch(&[SwapInRequest {
-        pml4_phys,
-        virt,
-        flags,
-    }])?;
-    restored.first().copied().ok_or(SwapError::MapFailed)
-}
-
-/// Drop a swapped-out page without faulting it in. Called when a mapping
-/// carrying a swap PTE is torn down (munmap / process exit): the owner has
-/// already cleared/abandoned the PTE. With the last owner the slot, its backend
-/// copy and the cgroup charge go.
-pub fn swap_discard(entry: SwapPte) {
-    swap_discard_batch(&[entry]);
-}
-
-/// Release a vector of swapped-out pages without faulting them in.
-///
-/// Teardown paths use this after clearing a VMA's swap PTEs. The backend is
-/// called once and without the global swap-device lock held; slot/accounting
-/// retirement is then committed under one lock acquisition.
-pub fn swap_discard_batch(entries: &[SwapPte]) {
-    if entries.is_empty() {
-        return;
-    }
-    // Route each entry to its own area (a teardown can span areas), discarding
-    // the backend copy and freeing the slot. Teardown does not count as a
-    // fault-in.
-    let retired = retire_slots_by_area(entries, /* count_in */ false);
-    swap_uncharge(retired as u64);
-}
-
-/// Allocation-free teardown form. The caller supplies one scratch slot per
-/// entry; this routine sorts the bounded entry window in place and groups it by
-/// area.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn swap_discard_batch_noalloc(entries: &mut [SwapPte], scratch: &mut [SwapSlot]) {
-    if entries.is_empty() {
-        return;
-    }
-    assert!(
-        scratch.len() >= entries.len(),
-        "swap teardown scratch must cover every entry"
-    );
-    entries.sort_unstable_by_key(|entry| (entry.swap_type, entry.offset));
-    let mut retired = 0usize;
-    let mut start = 0usize;
-    while start < entries.len() {
-        let ty = entries[start].swap_type;
-        let mut end = start;
-        while end < entries.len() && entries[end].swap_type == ty {
-            scratch[end - start] = SwapSlot(entries[end].offset);
-            end += 1;
-        }
-        retired += retire_slots(ty, &mut scratch[..end - start], false);
-        start = end;
-    }
-    swap_uncharge(retired as u64);
-}
-
-// ── Leaf-PTE helpers (x86_64) ──────────────────────────────────────
+// ── Swap entries in the page tables ────────────────────────────────
 //
-// The paging module's `map_4kb`/`unmap_4kb`/`translate` operate on
-// *present* mappings. Swap needs to read and write the *non-present*
-// leaf PTE directly (to install/clear a swap entry without the CPU
-// interpreting it as a mapping). These helpers walk to the existing
-// leaf slot and read/write its raw u64. They never allocate
-// intermediate tables — a swap PTE only ever replaces a leaf that was
-// present (so its whole table chain already exists) or is read back on
-// fault (same chain).
-
-#[cfg(target_arch = "x86_64")]
-fn walk_to_leaf(pml4_phys: PhysAddr, virt: crate::VirtAddr) -> Option<*mut u64> {
-    use crate::paging::{PtFlags, WalkIndices};
-    let idx = WalkIndices::from_virt(virt);
-    // SAFETY: `pml4_phys` is an identity-reachable AS root (caller
-    // contract); each level pointer is derived from a present entry's
-    // frame address, which is likewise identity-mapped.
-    unsafe {
-        let pml4 = &*pml4_phys.kernel_ptr::<crate::paging::PageTable>();
-        let e = pml4.entries[idx.pml4];
-        if !e.is_present() {
-            return None;
-        }
-        let pdpt = &*e.addr().kernel_ptr::<crate::paging::PageTable>();
-        let e = pdpt.entries[idx.pdpt];
-        if !e.is_present() || e.flags().contains(PtFlags::HUGE_PAGE) {
-            return None;
-        }
-        let pd = &*e.addr().kernel_ptr::<crate::paging::PageTable>();
-        let e = pd.entries[idx.pd];
-        if !e.is_present() || e.flags().contains(PtFlags::HUGE_PAGE) {
-            return None;
-        }
-        let pt_phys = e.addr();
-        // The leaf slot's address within the PT page.
-        let leaf =
-            crate::PhysAddr::new(pt_phys.raw() + (idx.pt as u64) * 8).kernel_mut_ptr::<u64>();
-        Some(leaf)
-    }
-}
+// `map_4kb`, `unmap_4kb` and `translate` know leaves that map a page. These
+// read and write the ones that do not.
 
 /// The swap entry in the leaf at `virt`, if it holds one. The caller keeps the
-/// tables under `pml4_phys` in place.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn swap_entry_at(pml4_phys: PhysAddr, virt: crate::VirtAddr) -> Option<SwapPte> {
-    SwapPte::decode(read_leaf_pte(pml4_phys, virt)?)
+/// tables under `root` in place.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn swap_entry_at(root: PhysAddr, virt: crate::VirtAddr) -> Option<SwapPte> {
+    // SAFETY: forwarded; the slot is read while its table is there.
+    let leaf = unsafe { crate::paging::leaf_slot(root, virt) }?;
+    // SAFETY: a leaf slot is an aligned u64 in a live table.
+    SwapPte::decode(unsafe { core::ptr::read_volatile(leaf) })
 }
 
 /// The entries in the leaves of `pages`, each of which has one.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn read_swap_entries(
-    pml4_phys: PhysAddr,
+    root: PhysAddr,
     pages: &[crate::VirtAddr],
 ) -> Result<Vec<SwapPte>, SwapError> {
     let mut entries = Vec::new();
     entries
         .try_reserve_exact(pages.len())
         .map_err(|_| SwapError::MapFailed)?;
-    let _guard = crate::paging::pt_lock_for(pml4_phys).lock();
+    let _guard = crate::paging::pt_lock_for(root).lock();
     for page in pages {
-        entries.push(swap_entry_at(pml4_phys, *page).ok_or(SwapError::SlotNotFound)?);
+        entries.push(swap_entry_at(root, *page).ok_or(SwapError::SlotNotFound)?);
     }
     Ok(entries)
 }
@@ -1985,25 +1720,24 @@ pub(crate) fn read_swap_entries(
 /// there are none. All or none.
 ///
 /// # Safety
-/// `pml4_phys` is the live root of an address space whose region lock is held,
-/// and `pages` are user pages that no CPU has a translation of. The entries'
-/// slots have an owner for these leaves.
-#[cfg(target_arch = "x86_64")]
+/// `root` is the live root of an address space whose region lock is held, and
+/// `pages` are user pages that no CPU has a translation of. The entries' slots
+/// have an owner for these leaves.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) unsafe fn store_swap_entries(
-    pml4_phys: PhysAddr,
+    root: PhysAddr,
     pages: &[crate::VirtAddr],
     entries: &[SwapPte],
 ) -> Result<(), SwapError> {
     debug_assert_eq!(pages.len(), entries.len());
-    let guard = crate::paging::pt_lock_for(pml4_phys).lock();
+    let guard = crate::paging::pt_lock_for(root).lock();
     for (index, (page, entry)) in pages.iter().zip(entries).enumerate() {
         // SAFETY: forwarded, and the root lock is held.
-        let stored =
-            unsafe { crate::paging::store_swap_leaf_locked(pml4_phys, *page, entry.encode()) };
+        let stored = unsafe { crate::paging::store_swap_leaf_locked(root, *page, entry.encode()) };
         if stored.is_err() {
             drop(guard);
             // SAFETY: the leaves stored above.
-            unsafe { clear_swap_entries(pml4_phys, &pages[..index]) };
+            unsafe { clear_swap_entries(root, &pages[..index]) };
             return Err(SwapError::MapFailed);
         }
     }
@@ -2014,58 +1748,34 @@ pub(crate) unsafe fn store_swap_entries(
 /// owners: the caller has another leaf for them, or gives them up.
 ///
 /// # Safety
-/// `pml4_phys` is the live root of an address space whose region lock is held.
-#[cfg(target_arch = "x86_64")]
-pub(crate) unsafe fn clear_swap_entries(pml4_phys: PhysAddr, pages: &[crate::VirtAddr]) {
-    let _guard = crate::paging::pt_lock_for(pml4_phys).lock();
+/// `root` is the live root of an address space whose region lock is held.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) unsafe fn clear_swap_entries(root: PhysAddr, pages: &[crate::VirtAddr]) {
+    let _guard = crate::paging::pt_lock_for(root).lock();
     for page in pages {
-        if swap_entry_at(pml4_phys, *page).is_none() {
+        // SAFETY: forwarded.
+        let Some(leaf) = (unsafe { crate::paging::leaf_slot(root, *page) }) else {
             continue;
-        }
-        if let Some(leaf) = walk_to_leaf(pml4_phys, *page) {
-            // SAFETY: a leaf of the live root, under its lock. No CPU caches a
-            // translation from an entry that is not present.
-            unsafe { core::ptr::write_volatile(leaf, 0) };
+        };
+        // SAFETY: a leaf of the live root, under its lock. No CPU caches a
+        // translation from an entry that maps nothing.
+        unsafe {
+            if SwapPte::is_swap_pte(core::ptr::read_volatile(leaf)) {
+                core::ptr::write_volatile(leaf, 0);
+            }
         }
     }
 }
 
-/// Read the raw leaf PTE value at `virt`, or `None` if any intermediate
-/// level is missing (so there is no leaf slot).
-#[cfg(target_arch = "x86_64")]
-fn read_leaf_pte(pml4_phys: PhysAddr, virt: crate::VirtAddr) -> Option<u64> {
-    let leaf = walk_to_leaf(pml4_phys, virt)?;
-    // SAFETY: `walk_to_leaf` returns a pointer into a live, identity-
-    // mapped PT page, aligned for a `u64` read.
-    Some(unsafe { core::ptr::read_volatile(leaf) })
-}
-
-/// Atomically validate and clear a same-root vector of swap leaves for VMA
-/// teardown, returning the entries whose backend slots must be discarded.
-#[cfg(target_arch = "x86_64")]
-pub(crate) unsafe fn take_swap_entries(
-    pml4_phys: PhysAddr,
-    pages: &[crate::VirtAddr],
-) -> Result<Vec<SwapPte>, SwapError> {
-    let mut entries = alloc_crate::vec![
-        SwapPte {
-            swap_type: 0,
-            offset: 0,
-        };
-        pages.len()
-    ];
-    // SAFETY: this function has the same live-root/stable-page contract as
-    // the allocation-free primitive; the fresh output covers every input.
-    unsafe { take_swap_entries_into(pml4_phys, pages, &mut entries)? };
-    Ok(entries)
-}
-
-/// Allocation-free form of [`take_swap_entries`] for memory-pressure teardown.
-/// `entries` must cover `pages`, which must ascend or descend; decoded entries
-/// are written in input order.
-#[cfg(target_arch = "x86_64")]
+/// Take the swap entries out of the leaves of `pages`, and write them to
+/// `entries`, which has room for them, in the same order. Every page has one, or
+/// nothing is changed. Allocates nothing.
+///
+/// # Safety
+/// `root` is the live root of an address space whose region lock is held.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) unsafe fn take_swap_entries_into(
-    pml4_phys: PhysAddr,
+    root: PhysAddr,
     pages: &[crate::VirtAddr],
     entries: &mut [SwapPte],
 ) -> Result<(), SwapError> {
@@ -2077,30 +1787,34 @@ pub(crate) unsafe fn take_swap_entries_into(
     if !pages.is_sorted_by(|a, b| a < b) && !pages.is_sorted_by(|a, b| a > b) {
         return Err(SwapError::InvalidBatch);
     }
-    let _guard = crate::paging::pt_lock_for(pml4_phys).lock();
-    for (index, virt) in pages.iter().enumerate() {
-        if virt.as_u64() & (ZPAGE_SIZE as u64 - 1) != 0 {
-            return Err(SwapError::InvalidBatch);
-        }
-        let raw = read_leaf_pte(pml4_phys, *virt).ok_or(SwapError::SlotNotFound)?;
-        entries[index] = SwapPte::decode(raw).ok_or(SwapError::SlotNotFound)?;
-    }
-    for virt in pages {
-        let leaf = walk_to_leaf(pml4_phys, *virt).ok_or(SwapError::SlotNotFound)?;
-        // SAFETY: every leaf was validated under this still-held root lock.
-        unsafe { core::ptr::write_volatile(leaf, 0) };
-    }
-    const LOCAL_FULL_FLUSH_THRESHOLD: usize = 32;
-    if pages.len() >= LOCAL_FULL_FLUSH_THRESHOLD {
-        // SAFETY: all swap leaves are clear and user PTEs are non-global.
-        unsafe { crate::paging::flush_user_tlb_local() };
-    } else {
-        for virt in pages {
-            // SAFETY: aligned validated user leaf.
-            unsafe { crate::paging::invlpg(*virt) };
+    {
+        let _guard = crate::paging::pt_lock_for(root).lock();
+        for (entry, page) in entries.iter_mut().zip(pages) {
+            *entry = swap_entry_at(root, *page).ok_or(SwapError::SlotNotFound)?;
         }
     }
+    // SAFETY: forwarded; the region lock kept the entries where they are.
+    unsafe { clear_swap_entries(root, pages) };
     Ok(())
+}
+
+/// [`take_swap_entries_into`], into a new vector.
+///
+/// # Safety
+/// As there.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) unsafe fn take_swap_entries(
+    root: PhysAddr,
+    pages: &[crate::VirtAddr],
+) -> Result<Vec<SwapPte>, SwapError> {
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(pages.len())
+        .map_err(|_| SwapError::MapFailed)?;
+    entries.resize(pages.len(), SwapPte::ZERO);
+    // SAFETY: forwarded.
+    unsafe { take_swap_entries_into(root, pages, &mut entries)? };
+    Ok(entries)
 }
 
 // Test-only: reset all global swap state so each test starts clean.
@@ -2110,9 +1824,8 @@ pub(crate) unsafe fn take_swap_entries_into(
 // Prefixed `__` + `#[doc(hidden)]` to signal "internal / test-only".
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let mut swap = SWAP.lock();
-    *swap = SwapAreas::new();
-    drop(swap);
+    let old = core::mem::replace(&mut *SWAP.lock(), SwapAreas::new());
+    drop(old);
     set_swap_batch_pages(SWAP_BATCH_PAGES_DEFAULT);
 }
 
@@ -2144,13 +1857,14 @@ mod tests {
 
     fn smoke_swap_pte_roundtrip() -> TestResult {
         // A spread of (type, offset) pairs including the field edges.
+        // Slot 0 is never handed out (FIRST_SLOT), so (0, 0) is no case.
         let cases = [
-            (0u8, 0u64),
+            (0u8, FIRST_SLOT),
             (1, 1),
             (7, 0x1234),
             (31, SwapPte::MAX_OFFSET),
             (0, SwapPte::MAX_OFFSET),
-            (31, 0),
+            (31, FIRST_SLOT),
         ];
         for (ty, off) in cases {
             let e = SwapPte {
@@ -2180,9 +1894,25 @@ mod tests {
             return TestResult::Fail("is_swap_pte true on empty PTE");
         }
         // A present PTE is NOT a swap entry, even with marker bits set.
-        let present = 0x1234_0000u64 | 1 /*PRESENT*/ | SWAP_MARKER;
+        let present = 0x1234_0000u64 | 0b11 /* valid / present */ | layout::MARKER;
         if SwapPte::decode(present).is_some() {
             return TestResult::Fail("present PTE decoded as swap entry");
+        }
+        // arm64 `pte_present`: an invalid leaf with PTE_PRESENT_INVALID is a
+        // PROT_NONE page, never a swap entry; the fields sit where
+        // `__SWP_TYPE_SHIFT` and `__SWP_OFFSET_SHIFT` put them.
+        #[cfg(target_arch = "aarch64")]
+        {
+            if SwapPte::is_swap_pte(1 << 11 | 1 << 12) {
+                return TestResult::Fail("a PROT_NONE leaf decoded as a swap entry");
+            }
+            let entry = SwapPte {
+                swap_type: 3,
+                offset: 5,
+            };
+            if entry.encode() != (3 << 6 | 5 << 12) {
+                return TestResult::Fail("the arm64 swap entry layout moved");
+            }
         }
         TestResult::Pass
     }
@@ -2192,75 +1922,47 @@ mod tests {
 
     fn smoke_swap_slot_run_alloc_free() -> TestResult {
         let mut a = SlotAllocator::new();
-        // First run of 4 → [0,4).
-        let b0 = match a.alloc_run(4) {
-            Ok(b) => b,
-            Err(_) => return TestResult::Fail("alloc_run(4) failed"),
-        };
-        if b0 != 0 {
-            return TestResult::Fail("first run didn't start at 0");
+        let take = |a: &mut SlotAllocator, n| a.alloc_run(n).ok();
+        // Slot 0 is the header's: the first run starts after it.
+        if take(&mut a, 4) != Some(FIRST_SLOT) {
+            return TestResult::Fail("first run didn't start at the first slot");
         }
-        // Second run of 3 → [4,7).
-        let b1 = match a.alloc_run(3) {
-            Ok(b) => b,
-            Err(_) => return TestResult::Fail("alloc_run(3) failed"),
-        };
-        if b1 != 4 {
-            return TestResult::Fail("second run didn't start at high-water");
+        if take(&mut a, 3) != Some(FIRST_SLOT + 4) {
+            return TestResult::Fail("second run didn't start at the high-water mark");
         }
-        let (hw, free) = a.stats();
-        if hw != 7 || free != 0 {
+        if a.stats() != (7, 0) {
             return TestResult::Fail("high-water/free wrong after two runs");
         }
-        // Free the whole first run → 4 free slots [0,4).
-        for s in 0..4 {
-            a.free_slot(s);
+        for slot in FIRST_SLOT..FIRST_SLOT + 4 {
+            a.free_slot(slot);
         }
         if a.stats().1 != 4 {
-            return TestResult::Fail("free list didn't gain 4 slots");
+            return TestResult::Fail("freeing a run did not free its slots");
         }
-        // A run of 4 must reuse the freed contiguous run, not bump HW.
-        let b2 = match a.alloc_run(4) {
-            Ok(b) => b,
-            Err(_) => return TestResult::Fail("reuse alloc_run(4) failed"),
+        // A run of 4 reuses the freed run, not the high-water mark.
+        if take(&mut a, 4) != Some(FIRST_SLOT) || a.stats() != (7, 0) {
+            return TestResult::Fail("a freed run was not reused");
+        }
+        for slot in FIRST_SLOT..FIRST_SLOT + 4 {
+            a.free_slot(slot);
+        }
+        // Five do not fit in the hole of four.
+        if take(&mut a, 5) != Some(FIRST_SLOT + 7) {
+            return TestResult::Fail("an oversized run did not go past the hole");
+        }
+        // A run across a whole chunk of records, and one that fills the hole.
+        let big = SLOTS_PER_CHUNK + 3;
+        let Some(base) = take(&mut a, big) else {
+            return TestResult::Fail("a run longer than a chunk failed");
         };
-        if b2 != 0 {
-            return TestResult::Fail("reused run didn't start at freed base 0");
+        if take(&mut a, 4) != Some(FIRST_SLOT) {
+            return TestResult::Fail("the hole was not filled first");
         }
-        if a.stats().0 != 7 {
-            return TestResult::Fail("high-water grew despite a reusable run");
-        }
-        if a.stats().1 != 0 {
-            return TestResult::Fail("freed run not consumed by reuse");
-        }
-        // A run larger than any contiguous free block bumps HW.
-        for s in 0..4 {
-            a.free_slot(s);
-        }
-        let b3 = match a.alloc_run(5) {
-            Ok(b) => b,
-            Err(_) => return TestResult::Fail("alloc_run(5) failed"),
-        };
-        // Only 4 contiguous free (0..4); 5 doesn't fit → bump to HW=7.
-        if b3 != 7 {
-            return TestResult::Fail("oversized run didn't bump past free block");
-        }
-        // Pressure teardown retires the newest slots first. Returning the
-        // high-water suffix must contract implicit space without growing the
-        // explicit free vector; bridging the older free run then collapses it.
-        a.free_slots(&[
-            SwapSlot(7),
-            SwapSlot(8),
-            SwapSlot(9),
-            SwapSlot(10),
-            SwapSlot(11),
-        ]);
-        if a.stats() != (7, 4) {
-            return TestResult::Fail("tail batch did not contract slot high-water");
-        }
-        a.free_slots(&[SwapSlot(4), SwapSlot(5), SwapSlot(6)]);
-        if a.stats() != (0, 0) {
-            return TestResult::Fail("tail batch did not absorb adjacent free slots");
+        // Freeing a slot twice frees it once.
+        a.free_slot(base);
+        a.free_slot(base);
+        if a.stats().1 != 1 {
+            return TestResult::Fail("a slot freed twice counted twice");
         }
         TestResult::Pass
     }
@@ -2360,281 +2062,6 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/swap", smoke_zram_handle_index_crosses_page_chunks);
-
-    // ── 4. End-to-end: map → write → batched swap-out → fault-in ──
-
-    #[cfg(target_arch = "x86_64")]
-    fn smoke_swap_end_to_end_batch() -> TestResult {
-        use crate::paging::{map_4kb, translate, PageTable, PtFlags};
-        use crate::reclaim::{PlannedReclaimRange, ReclaimBatchPlan, PSS_UNITS_PER_PAGE};
-        use crate::{alloc_frame, free_frame, VirtAddr};
-
-        __reset_for_test();
-        install_backend(ZramBackend::new());
-
-        // Build an isolated PML4 for the test (as the paging smokes do).
-        let pml4 = match alloc_frame() {
-            Ok(f) => f.start_address(),
-            Err(_) => return TestResult::Skip("frame allocator not initialised"),
-        };
-        PageTable::zero_at(pml4.kernel_mut_ptr::<PageTable>());
-
-        // Map N pages at distinct VAs, each frame filled with a known
-        // byte pattern derived from its index. Use VAs in the empty
-        // user-reserved range (PML4[2], 1 TiB) so map_4kb builds real
-        // 4 KiB leaves.
-        const N: usize = 5;
-        let base_va = 0x0000_0100_0000_0000u64; // 1 TiB
-        let flags = PtFlags::WRITABLE | PtFlags::USER;
-
-        let mut victims = alloc_crate::vec::Vec::with_capacity(N);
-        let mut patterns = [0u8; N];
-        for (i, pat_slot) in patterns.iter_mut().enumerate() {
-            let frame = match alloc_frame() {
-                Ok(f) => f,
-                Err(_) => return TestResult::Fail("alloc_frame (page) failed"),
-            };
-            let phys = frame.start_address();
-            let va = VirtAddr::new(base_va + (i as u64) * 0x1000);
-            // SAFETY: isolated PML4 owned by this test.
-            if unsafe { map_4kb(pml4, va, phys, flags) }.is_err() {
-                free_frame(frame);
-                return TestResult::Fail("map_4kb failed");
-            }
-            // Write a distinguishable pattern into the mapped page via
-            // the kernel window (the test AS isn't the active CR3).
-            let pat = 0x40u8 + i as u8;
-            *pat_slot = pat;
-            let p = phys.kernel_mut_ptr::<u8>();
-            // SAFETY: fresh exclusive frame, 4 KiB writable.
-            unsafe {
-                core::ptr::write_bytes(p, pat, ZPAGE_SIZE);
-            }
-            victims.push(SwapVictim {
-                pml4_phys: pml4,
-                virt: va,
-            });
-        }
-
-        // ── Execute the planner's whole contiguous run. ──
-        let plan = ReclaimBatchPlan {
-            ranges: alloc_crate::vec![PlannedReclaimRange {
-                address_space_root: pml4,
-                base: VirtAddr::new(base_va),
-                pages: N,
-                mapcount: 1,
-                estimated_pss_units: N as u64 * PSS_UNITS_PER_PAGE,
-                expected_free_pages: N,
-            }],
-            target_free_pages: N,
-            target_pss_units: N as u64 * PSS_UNITS_PER_PAGE,
-            selected_pss_units: N as u64 * PSS_UNITS_PER_PAGE,
-            expected_free_pages: N,
-            scanned_pages: N,
-        };
-        // SAFETY: this isolated test page table is the sole owner of every
-        // frame and has no Region metadata that could free them again.
-        let report = unsafe { swap_out_plan(&plan) };
-        if report.error.is_some()
-            || report.swapped_pages != N
-            || report.attempted_pages != N
-            || report.submissions != 1
-        {
-            return TestResult::Fail("swap_out_plan did not complete in one batch");
-        }
-
-        // Assert every PTE is now a non-present swap entry and the
-        // frames are gone (translate returns None).
-        for v in &victims {
-            // SAFETY: test-owned root.
-            if unsafe { translate(pml4, v.virt) }.is_some() {
-                return TestResult::Fail("PTE still present after swap-out");
-            }
-            let raw = match read_leaf_pte(pml4, v.virt) {
-                Some(r) => r,
-                None => return TestResult::Fail("leaf PTE vanished after swap-out"),
-            };
-            if !SwapPte::is_swap_pte(raw) {
-                return TestResult::Fail("leaf PTE is not a swap entry after swap-out");
-            }
-        }
-
-        // Stats should reflect N resident.
-        if swap_stats().resident != N as u64 {
-            return TestResult::Fail("swap_stats.resident wrong after swap-out");
-        }
-
-        // ── Fault the whole run back in with one backend/page-table batch. ──
-        let requests: Vec<SwapInRequest> = victims
-            .iter()
-            .map(|victim| SwapInRequest {
-                pml4_phys: pml4,
-                virt: victim.virt,
-                flags,
-            })
-            .collect();
-        let restored = match swap_in_batch(&requests) {
-            Ok(pages) if pages.len() == N => pages,
-            Ok(_) => return TestResult::Fail("swap_in_batch restored the wrong page count"),
-            Err(_) => return TestResult::Fail("swap_in_batch returned Err"),
-        };
-        for (i, (v, phys)) in victims.iter().zip(restored.iter().copied()).enumerate() {
-            // PTE must be present again and translate to the new frame.
-            // SAFETY: test-owned root.
-            match unsafe { translate(pml4, v.virt) } {
-                Some(t) if t == phys => {}
-                _ => return TestResult::Fail("translate wrong after swap-in"),
-            }
-            // Every byte must equal the original pattern.
-            let p = phys.kernel_ptr::<u8>();
-            // SAFETY: freshly restored, exclusively-owned frame.
-            let ok = unsafe {
-                (0..ZPAGE_SIZE).all(|k| core::ptr::read_volatile(p.add(k)) == patterns[i])
-            };
-            if !ok {
-                return TestResult::Fail("faulted-in page bytes don't match original");
-            }
-            // Release the restored frame (test cleanup).
-            free_frame(crate::frame::PhysFrame::new(phys));
-        }
-
-        if swap_stats().resident != 0 {
-            return TestResult::Fail("swap_stats.resident not drained after swap-in");
-        }
-        if swap_stats().pages_in != N as u64 || swap_stats().pages_out != N as u64 {
-            return TestResult::Fail("pages_in / pages_out counters wrong");
-        }
-
-        __reset_for_test();
-        TestResult::Pass
-    }
-    #[cfg(target_arch = "x86_64")]
-    kernel_test_in!("memory/swap", smoke_swap_end_to_end_batch);
-
-    // ── 4b. Multiple prioritized swap areas ──────────────────────
-
-    /// Swap-out must pick the HIGHEST-priority area, stamp its `swap_type` into
-    /// the PTEs, and fault-in must route back to that same area's backend
-    /// (proved by contents surviving the round-trip when a second, distinct
-    /// lower-priority backend also exists).
-    #[cfg(target_arch = "x86_64")]
-    fn smoke_swap_multi_area_priority() -> TestResult {
-        use crate::paging::{map_4kb, PageTable, PtFlags};
-        use crate::reclaim::{PlannedReclaimRange, ReclaimBatchPlan, PSS_UNITS_PER_PAGE};
-        use crate::{alloc_frame, free_frame, VirtAddr};
-
-        __reset_for_test();
-        // Area 0 (priority 0) is the default; area 1 (priority 100) is preferred.
-        install_backend(ZramBackend::new());
-        let high = match add_swap_area(ZramBackend::new(), 100) {
-            Some(ty) => ty,
-            None => return TestResult::Fail("add_swap_area failed"),
-        };
-        if high != 1 {
-            return TestResult::Fail("second area should take swap_type 1");
-        }
-
-        let pml4 = match alloc_frame() {
-            Ok(f) => f.start_address(),
-            Err(_) => return TestResult::Skip("frame allocator not initialised"),
-        };
-        PageTable::zero_at(pml4.kernel_mut_ptr::<PageTable>());
-
-        const N: usize = 3;
-        let base_va = 0x0000_0100_0000_0000u64;
-        let flags = PtFlags::WRITABLE | PtFlags::USER;
-        let mut victims = alloc_crate::vec::Vec::with_capacity(N);
-        let mut patterns = [0u8; N];
-        for (i, pat_slot) in patterns.iter_mut().enumerate() {
-            let frame = match alloc_frame() {
-                Ok(f) => f,
-                Err(_) => return TestResult::Fail("alloc_frame (page) failed"),
-            };
-            let phys = frame.start_address();
-            let va = VirtAddr::new(base_va + (i as u64) * 0x1000);
-            // SAFETY: isolated PML4 owned by this test.
-            if unsafe { map_4kb(pml4, va, phys, flags) }.is_err() {
-                free_frame(frame);
-                return TestResult::Fail("map_4kb failed");
-            }
-            let pat = 0x40u8 + i as u8;
-            *pat_slot = pat;
-            // SAFETY: fresh exclusive frame, 4 KiB writable.
-            unsafe { core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), pat, ZPAGE_SIZE) };
-            victims.push(SwapVictim {
-                pml4_phys: pml4,
-                virt: va,
-            });
-        }
-
-        let plan = ReclaimBatchPlan {
-            ranges: alloc_crate::vec![PlannedReclaimRange {
-                address_space_root: pml4,
-                base: VirtAddr::new(base_va),
-                pages: N,
-                mapcount: 1,
-                estimated_pss_units: N as u64 * PSS_UNITS_PER_PAGE,
-                expected_free_pages: N,
-            }],
-            target_free_pages: N,
-            target_pss_units: N as u64 * PSS_UNITS_PER_PAGE,
-            selected_pss_units: N as u64 * PSS_UNITS_PER_PAGE,
-            expected_free_pages: N,
-            scanned_pages: N,
-        };
-        // SAFETY: isolated test page table solely owns every frame.
-        let report = unsafe { swap_out_plan(&plan) };
-        if report.error.is_some() || report.swapped_pages != N {
-            return TestResult::Fail("swap_out_plan did not complete");
-        }
-
-        // Every page must have gone to the HIGH-priority area (swap_type 1).
-        for v in &victims {
-            let raw = match read_leaf_pte(pml4, v.virt) {
-                Some(r) => r,
-                None => return TestResult::Fail("leaf PTE vanished after swap-out"),
-            };
-            match SwapPte::decode(raw) {
-                Some(entry) if entry.swap_type == high => {}
-                Some(_) => return TestResult::Fail("swap-out did not pick the high-priority area"),
-                None => return TestResult::Fail("leaf is not a swap entry"),
-            }
-        }
-
-        // Fault back in: contents must survive, proving fault-in routed to the
-        // SAME (high-priority) area's backend and not the empty default area.
-        let requests: Vec<SwapInRequest> = victims
-            .iter()
-            .map(|victim| SwapInRequest {
-                pml4_phys: pml4,
-                virt: victim.virt,
-                flags,
-            })
-            .collect();
-        let restored = match swap_in_batch(&requests) {
-            Ok(pages) if pages.len() == N => pages,
-            _ => return TestResult::Fail("swap_in_batch did not restore N pages"),
-        };
-        for (i, phys) in restored.iter().copied().enumerate() {
-            let p = phys.kernel_ptr::<u8>();
-            // SAFETY: freshly restored, exclusively-owned frame.
-            let ok = unsafe {
-                (0..ZPAGE_SIZE).all(|k| core::ptr::read_volatile(p.add(k)) == patterns[i])
-            };
-            if !ok {
-                return TestResult::Fail("faulted-in bytes wrong (mis-routed area)");
-            }
-            free_frame(crate::frame::PhysFrame::new(phys));
-        }
-        if swap_stats().resident != 0 {
-            return TestResult::Fail("resident not drained after swap-in");
-        }
-
-        __reset_for_test();
-        TestResult::Pass
-    }
-    #[cfg(target_arch = "x86_64")]
-    kernel_test_in!("memory/swap", smoke_swap_multi_area_priority);
 
     // ── 5. Batch knob clamps + round-trips ───────────────────────
 

@@ -236,6 +236,102 @@ pub(crate) fn uncharge_memcg(id: MemcgId, bytes: u64) {
     USER_CHARGED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// `fn(MemcgId, bytes) -> Option<MemcgId>`: charge `bytes` of swap to the
+/// nearest online cgroup at or above `id` and every cgroup above it
+/// (`memory.swap.current`). Returns the cgroup charged, which the slot
+/// records, or `None` if one of them is at its `memory.swap.max`.
+static SWAP_CHARGE_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// `fn(MemcgId, bytes)`: return swap charged by the hook above.
+static SWAP_UNCHARGE_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// `fn(MemcgId, bytes, force) -> Option<Result<MemcgId, MemcgId>>`: charge
+/// `bytes` of memory to cgroup `id` and its ancestors, as the page-charge hook
+/// does for a task's cgroup; `None` if `id` is not online any more.
+static PAGE_CHARGE_TO_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the hooks that charge swap, and that charge a page to the cgroup a
+/// slot names. Called once by the cgroupfs memory controller.
+pub fn install_swap_charge_hooks(
+    charge_swap: fn(MemcgId, u64) -> Option<MemcgId>,
+    uncharge_swap: fn(MemcgId, u64),
+    charge_page_to: fn(MemcgId, u64, bool) -> Option<Result<MemcgId, MemcgId>>,
+) {
+    SWAP_UNCHARGE_HOOK.store(uncharge_swap as usize, Ordering::Release);
+    PAGE_CHARGE_TO_HOOK.store(charge_page_to as usize, Ordering::Release);
+    SWAP_CHARGE_HOOK.store(charge_swap as usize, Ordering::Release);
+}
+
+/// Install other swap charge hooks for a test, as their raw words, and return
+/// the ones there were, which the test puts back the same way.
+#[cfg(feature = "kernel-test")]
+#[doc(hidden)]
+pub(crate) fn __swap_charge_hooks_for_test(hooks: [usize; 3]) -> [usize; 3] {
+    [
+        SWAP_CHARGE_HOOK.swap(hooks[0], Ordering::AcqRel),
+        SWAP_UNCHARGE_HOOK.swap(hooks[1], Ordering::AcqRel),
+        PAGE_CHARGE_TO_HOOK.swap(hooks[2], Ordering::AcqRel),
+    ]
+}
+
+/// Charge a slot for a page charged to `id` (`__mem_cgroup_try_charge_swap`):
+/// `Some` with the cgroup to record, 0 for none, or `None` if the swap limit
+/// of the cgroup or of one above it refuses.
+pub(crate) fn charge_swap(id: MemcgId, bytes: u64) -> Option<MemcgId> {
+    let ptr = SWAP_CHARGE_HOOK.load(Ordering::Acquire);
+    if id == 0 || ptr == 0 {
+        return Some(0);
+    }
+    // SAFETY: stored only by `install_swap_charge_hooks` from a
+    // `fn(MemcgId, u64) -> Option<MemcgId>`.
+    let f: fn(MemcgId, u64) -> Option<MemcgId> = unsafe { core::mem::transmute(ptr) };
+    f(id, bytes)
+}
+
+/// Return a slot's swap charge (`__mem_cgroup_uncharge_swap`). Allocation-free.
+pub(crate) fn uncharge_swap(id: MemcgId, bytes: u64) {
+    let ptr = SWAP_UNCHARGE_HOOK.load(Ordering::Acquire);
+    if id == 0 || ptr == 0 {
+        return;
+    }
+    // SAFETY: stored only by `install_swap_charge_hooks` from a
+    // `fn(MemcgId, u64)`.
+    let f: fn(MemcgId, u64) = unsafe { core::mem::transmute(ptr) };
+    f(id, bytes);
+}
+
+/// Charge `bytes` of user memory to cgroup `id`, which a swap slot recorded,
+/// or to the current task's cgroup if `id` is gone or offline
+/// (`mem_cgroup_swapin_charge_folio`). As [`charge_current`] otherwise; the
+/// pid is the current task's.
+pub(crate) fn charge_memcg(
+    id: MemcgId,
+    bytes: u64,
+    force: bool,
+) -> Result<(MemcgId, u64), (MemcgId, u64)> {
+    let ptr = PAGE_CHARGE_TO_HOOK.load(Ordering::Acquire);
+    if id == 0 || ptr == 0 {
+        return charge_current(bytes, force);
+    }
+    // SAFETY: stored only by `install_swap_charge_hooks` from a
+    // `fn(MemcgId, u64, bool) -> Option<Result<MemcgId, MemcgId>>`.
+    let f: fn(MemcgId, u64, bool) -> Option<Result<MemcgId, MemcgId>> =
+        unsafe { core::mem::transmute(ptr) };
+    let pid = current_charge_pid().unwrap_or(0);
+    match f(id, bytes, force) {
+        None => charge_current(bytes, force),
+        Some(Ok(id)) => {
+            if id != 0 {
+                USER_CHARGED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
+            Ok((id, pid))
+        }
+        Some(Err(id)) => {
+            DENIALS.fetch_add(1, Ordering::Relaxed);
+            LAST_DENIED_PID.store(pid as usize, Ordering::Relaxed);
+            Err((id, pid))
+        }
+    }
+}
+
 /// User memory (anonymous and file pages) currently charged to some memory
 /// cgroup, through the page-charge hooks. The memory-cgroup view of
 /// `AnonPages + Cached`; 0 without memory cgroups.

@@ -420,7 +420,7 @@ pub(crate) unsafe fn migrate_cow_frame(
             if region.perms.contains(RegionPerms::SHARED) {
                 return Err(AddressSpaceError::SharedMapping);
             }
-            if tables[s].swap_pages.contains_key(&va.raw()) {
+            if tables[s].swap_pages.contains(&va.raw()) {
                 return Err(AddressSpaceError::Pinned);
             }
             found.push(Alias {
@@ -436,8 +436,10 @@ pub(crate) unsafe fn migrate_cow_frame(
             spans[s].lo = spans[s].lo.min(va.raw());
             spans[s].hi = spans[s].hi.max(va.raw() + 4096);
         }
-        // Pins are taken under the region lock of an owner.
-        if crate::frame::cow::is_pinned(src) {
+        // Pins are taken under the region lock of an owner. A page that the
+        // swap cache is writing is as busy, and none that the owners map can
+        // start to be.
+        if crate::frame::cow::is_pinned(src) || crate::swap::cache_refs(src).is_none() {
             return Err(AddressSpaceError::Pinned);
         }
         crate::rmap::try_prepare_owner_slots(dst, found.len())
@@ -453,6 +455,8 @@ pub(crate) unsafe fn migrate_cow_frame(
         unsafe { copy_frame(src, dst) };
         // `mem_cgroup_migrate`: the charge goes with the page.
         crate::frame::transfer_frame_memcg(src, dst);
+        // The swap cache has the page too: `dst` takes its place there.
+        crate::swap::replace_cached_page(src, dst);
         for alias in &found {
             let space = spaces[alias.space];
             let region = tables[alias.space]
