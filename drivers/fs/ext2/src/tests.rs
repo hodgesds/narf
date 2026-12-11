@@ -8926,8 +8926,21 @@ fn smoke_ext4_iget_refuses_an_unlinked_inode() -> TestResult {
     ) {
         return TestResult::Fail("iget of an inode with no links must be Corrupted");
     }
-    if read_inode_from(img, 12).is_err() {
+    if read_inode_from(img.clone(), 12).is_err() {
         return TestResult::Fail("read_inode (orphan recovery's path) must still read it");
+    }
+    // Linked, but `i_mode` 0: "bogus i_mode".
+    put_u16(&mut img, ITAB + 11 * 128 + 26, 1);
+    put_u16(&mut img, ITAB + 11 * 128, 0);
+    let volume = match mount_2553(img) {
+        Ok(v) => v,
+        Err(why) => return TestResult::Fail(why),
+    };
+    if !matches!(
+        poll_once(volume.iget(12)),
+        Some(Err(narf_filesystem::FsError::Corrupted))
+    ) {
+        return TestResult::Fail("iget of a linked inode with i_mode 0 must be Corrupted");
     }
     TestResult::Pass
 }

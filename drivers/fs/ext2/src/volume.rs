@@ -1705,6 +1705,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .await;
             return Err(FsError::Corrupted);
         }
+        // `__ext4_iget`'s "bogus i_mode": a linked inode must be one of
+        // the seven file types (an `i_mode` of 0 is an unallocated slot).
+        if !matches!(
+            inode.mode & 0xF000,
+            0x1000 | 0x2000 | 0x4000 | 0x6000 | 0x8000 | 0xA000 | 0xC000
+        ) {
+            self.fs_error(sb_state::ErrorSite {
+                func: "iget",
+                ino: inode_no,
+                block: 0,
+                errno: 0,
+            })
+            .await;
+            return Err(FsError::Corrupted);
+        }
         // `__ext4_iget` on a fast symlink outside orphan recovery: the
         // target lives in `i_block`, so `i_size` must be 1..=59 with no NUL
         // before it and a NUL at it.
