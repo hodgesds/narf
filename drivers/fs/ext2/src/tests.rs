@@ -2376,6 +2376,12 @@ fn smoke_ext4_metadata_csum_htree_insert_delete_survives_remount() -> TestResult
     if !matches!(poll_once(fresh.write(0, b"journal-header")), Some(Ok(14))) {
         return TestResult::Fail("checksummed HTREE fresh-file write failed");
     }
+    // Unmount syncs: an allocating write defers its inode and data to
+    // writeback, so dropping the volume without a sync is a crash, not
+    // a remount.
+    if !matches!(poll_once(fresh.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync before remount failed");
+    }
     drop(fresh);
     drop(root);
     drop(volume);
@@ -2398,6 +2404,9 @@ fn smoke_ext4_metadata_csum_htree_insert_delete_survives_remount() -> TestResult
     drop(fresh);
     if !matches!(poll_once(root.unlink("fresh")), Some(Ok(()))) {
         return TestResult::Fail("checksummed HTREE deletion failed");
+    }
+    if !matches!(poll_once(root.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync before remount failed");
     }
     drop(root);
     drop(remounted);
@@ -2657,6 +2666,11 @@ fn smoke_ext4_extent_file_grows_and_survives_remount() -> TestResult {
         }
         expected.truncate(off as usize);
         expected.extend_from_slice(b"hole");
+    }
+    // Unmount syncs (see the HTREE remount test): without it the
+    // deferred inode and dirty pages are simply dropped.
+    if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync before remount failed");
     }
     drop(file);
     drop(volume);
@@ -5600,10 +5614,10 @@ fn smoke_ext2_icache_one_node_per_inode() -> TestResult {
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_icache_one_node_per_inode);
 
 /// `write(2)` updates the cached page in place (Linux
-/// `generic_perform_write` copies into the page-cache folio) and writes it
-/// through to the blocks: a read after the write is served from the same
-/// page with no device read, and the disk holds the new bytes. ext2 used to
-/// write the device and then drop the cached copy, so every write forced the
+/// `generic_perform_write` copies into the page-cache folio) and dirties
+/// it for writeback: a read after the write is served from the same
+/// page with no device read, and a sync puts the new bytes on disk.
+/// ext2 used to write the device and then drop the cached copy, so every write forced the
 /// next read of that page back to the disk — and a mapping of the page could
 /// never have seen the write.
 fn smoke_ext2_write_updates_the_cached_page_in_place() -> TestResult {
@@ -5641,13 +5655,16 @@ fn smoke_ext2_write_updates_the_cached_page_in_place() -> TestResult {
     if &buf[4..8] != b"NEW!" || buf[..4] != content[4096..4100] || buf[8..] != content[4104..4112] {
         return TestResult::Fail("the cached page does not hold the written bytes");
     }
+    if !matches!(poll_once(file.fsync(false)), Some(Ok(()))) {
+        return TestResult::Fail("fsync after write failed");
+    }
     // File offset 4100 is block FILE_FIRST_BLOCK + 4, byte 4.
     let mut disk = [0u8; testing::BLOCK_SIZE];
     let block = u64::from(testing::FILE_FIRST_BLOCK) + 4;
     if !matches!(poll_once(volume.read_block(block, &mut disk)), Some(Ok(())))
         || &disk[4..8] != b"NEW!"
     {
-        return TestResult::Fail("write(2) did not reach the disk");
+        return TestResult::Fail("write(2) did not reach the disk after fsync");
     }
     TestResult::Pass
 }
@@ -5858,7 +5875,14 @@ fn smoke_ext2_syncfs_writes_other_inode_dirty_pages() -> TestResult {
             Some(Ok(f)) => f,
             _ => return TestResult::Fail("lookup failed"),
         };
-        if !matches!(poll_once(file.mmap_fault_async(0)), Some(Ok(_))) {
+        // Faulting the page in does not dirty it (Linux `filemap_fault`);
+        // the first store through the mapping does (`page_mkwrite`).
+        let phys = match poll_once(file.mmap_fault_async(0)) {
+            Some(Ok(p)) => p,
+            _ => return TestResult::Fail("could not fault a mapped page"),
+        };
+        if !narf_filesystem::page_cache::mapped_folio_write_fault(phys) {
+            narf_filesystem::page_cache::release_mapped_folio(phys);
             return TestResult::Fail("could not dirty a mapped page");
         }
         let before = device.writes.load(Ordering::Relaxed);
@@ -5878,8 +5902,10 @@ fn smoke_ext2_syncfs_writes_other_inode_dirty_pages() -> TestResult {
         if !matches!(poll_once(sync()), Some(Ok(())))
             || device.writes.load(Ordering::Relaxed) != after
         {
+            narf_filesystem::page_cache::release_mapped_folio(phys);
             return TestResult::Fail("successful writeback left the page dirty");
         }
+        narf_filesystem::page_cache::release_mapped_folio(phys);
     }
     TestResult::Pass
 }
@@ -6914,6 +6940,10 @@ fn smoke_ext4_file_size_is_64_bit() -> TestResult {
         Some(Err(FsError::FileTooLarge))
     ) {
         return TestResult::Fail("a write at s_maxbytes must be EFBIG");
+    }
+    // Unmount syncs: the allocating write at 5 GiB deferred its inode.
+    if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync before remount failed");
     }
     drop(file);
     drop(volume);
@@ -8138,6 +8168,10 @@ fn smoke_ext4_extent_write_checks_the_tree_first() -> TestResult {
                 return TestResult::Fail("writing extents into holes failed");
             }
         }
+        // Unmount syncs: the grown tree's root is in the deferred inode.
+        if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+            return TestResult::Fail("sync before remount failed");
+        }
         drop(file);
         drop(volume);
         let mut img = device.snapshot();
@@ -8221,10 +8255,18 @@ fn smoke_ext4_extent_grow_enospc_frees_the_data_block() -> TestResult {
             return TestResult::Fail("writing extents into holes failed");
         }
     }
+    // Persist the seeded tree first: allocating writes defer the inode,
+    // and the snapshots below compare on-disk state.
+    if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync after seeding failed");
+    }
     let before = device.snapshot();
     let blocks_before = file.stat().blocks;
     if poll_once(file.write(8 * 1024, b"f")) != Some(Err(FsError::NoSpace)) {
         return TestResult::Fail("an extent insert that cannot grow the tree must be ENOSPC");
+    }
+    if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync before remount failed");
     }
     drop(file);
     drop(volume);
