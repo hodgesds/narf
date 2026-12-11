@@ -844,6 +844,35 @@ impl RegionPerms {
     /// mprotect, VMA splits, mremap and fork preserve it. Zero = WriteBack.
     pub const fn memory_type(self) -> MemoryType;
     pub const fn with_memory_type(self, memory_type: MemoryType) -> RegionPerms;
+    /// The protection key of the mapping (`vma_pkey`), 0 by default. On x86_64
+    /// it is in the entries of the mapping's pages.
+    pub const fn pkey(self) -> u8;
+    pub const fn with_pkey(self, key: u8) -> RegionPerms;
+}
+
+/// User protection keys (`mm->context.pkey_allocation_map`,
+/// `execute_only_pkey`). A key is allocated per address space, and what it
+/// allows is in each thread's PKRU (`narf_arch::x86_64::pku`).
+pub mod pkeys {
+    /// 16 where PKU is enabled, else 1: key 0, which allows everything.
+    pub fn max_keys() -> u32;
+    pub struct ProtectionKeys;
+    impl ProtectionKeys {
+        pub fn is_allocated(&self, key: i32) -> bool;
+        pub fn alloc(&self) -> Option<u8>;
+        pub fn free(&self, key: i32) -> bool;
+        /// The key of the mappings that can only be executed. Programs cannot
+        /// name it.
+        pub fn execute_only(&self) -> Option<u8>;
+        pub fn execute_only_or_alloc(&self) -> Option<u8>;
+    }
+    /// What `mprotect` gives each mapping of its range: permissions, and the
+    /// key that `__arch_override_mprotect_pkey` selects.
+    pub struct Protection;
+    impl From<RegionPerms> for Protection {}
+    impl Protection {
+        pub fn with_keys(self, key: Option<u8>, execute_only: Option<u8>) -> Self;
+    }
 }
 
 /// Memory type of a user mapping (Linux `vm_page_prot` cache bits; module
@@ -1163,10 +1192,18 @@ impl AddressSpace {
     /// and internal VMA flags survive a successful split. A page in the range
     /// that a swap-in or swap-out batch holds (`Loading`/`Evicting`) refuses
     /// the call with `NotImplemented` (as `change_perms_range` does): the
-    /// batch has captured leaf flags it may republish.
+    /// batch has captured leaf flags it may republish. Given permissions
+    /// alone it leaves every mapping its protection key (`pkeys::Protection`).
     pub fn mprotect_range(
-        &self, base: VirtAddr, len: u64, new_perms: RegionPerms,
+        &self, base: VirtAddr, len: u64, new_perms: impl Into<pkeys::Protection>,
     ) -> Result<(), AddressSpaceError>;
+    /// The protection keys that the program has allocated. `clone_for_fork`
+    /// copies them to the child.
+    pub fn protection_keys(&self) -> &pkeys::ProtectionKeys;
+    /// The key that forbids a thread with `pkru` a load or store at `vaddr`
+    /// (`arch_vma_access_permitted`).
+    #[cfg(target_arch = "x86_64")]
+    pub fn refusing_key(&self, vaddr: VirtAddr, write: bool, pkru: u32) -> Option<u8>;
     /// Install real architecture huge/block leaves and take frame ownership.
     pub unsafe fn map_huge_region(
         &self,

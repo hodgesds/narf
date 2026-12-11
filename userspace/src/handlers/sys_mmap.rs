@@ -581,7 +581,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     }
 
     let pages = (len >> 12) as usize;
-    let perms = perms_of_prot(prot);
+    let mut perms = perms_of_prot(prot);
+    if perms == RegionPerms::EXEC {
+        perms = perms.with_pkey(execute_only_pkey(&as_ref));
+    }
     // Only a destructive fixed mapping can close a displaced SysV VMA.
     // Ordinary mmap therefore has no reason to translate task->pid, derive
     // the mm key, materialize an owner row, or allocate/lock a SysV mapping

@@ -867,6 +867,7 @@ fn smoke_userspace_signal_hook_slots_round_trip() -> TestResult {
             crate::SyncFaultInfo {
                 addr: 0xBAD0,
                 bus: false,
+                pkey: None,
             },
         )
     });
@@ -1657,6 +1658,7 @@ fn smoke_userspace_sync_signal_si_addr_from_payload() -> TestResult {
         SyncFaultInfo {
             addr: fake_cr2,
             bus: false,
+            pkey: None,
         },
     );
     let si_addr = ctx.last_si_addr;
@@ -1790,6 +1792,7 @@ fn smoke_userspace_file_fault_bus_delivers_sigbus() -> TestResult {
         SyncFaultInfo {
             addr: fake_cr2,
             bus: true,
+            pkey: None,
         },
     );
     let si_addr = ctx.last_si_addr;

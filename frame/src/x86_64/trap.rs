@@ -2225,6 +2225,8 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // address IS mapped, so this is SIGBUS/BUS_ADRERR for the user, not
     // SIGSEGV, and never a stack-growth candidate.
     let mut file_fault_bus = false;
+    // The protection key that the access violated.
+    let mut refusing_key = None;
     if frame.vector == 14 {
         // Count the fault for the faulting task: the per-CPU total moves
         // here (every #PF, kernel or user — the existing shape), and any
@@ -2319,6 +2321,18 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             }
         }
 
+        // Linux `access_error`: a protection key is looked at before
+        // anything is mapped for the access. The register is still the
+        // interrupted program's.
+        const PF_I: u64 = 1 << 4;
+        if cr2_in_user_half && ec & PF_I == 0 && narf_arch::x86_64::pku::enabled() {
+            // SAFETY: CPL0, and CR4.PKE is set.
+            let pkru = unsafe { narf_arch::x86_64::pku::read() };
+            refusing_key = narf_userspace::active_user_as().and_then(|aspace| {
+                aspace.refusing_key(narf_memory::VirtAddr::new(cr2), ec & PF_W != 0, pkru)
+            });
+        }
+
         // Demand paging: P=0 means the page wasn't mapped at fault
         // time. Two cases get serviced through the active user AS's
         // lazy region table:
@@ -2334,7 +2348,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         // Falls through to stack-grow / COW / panic on any error so
         // the existing diagnostic still fires for genuine bugs.
         let p_clear = (ec & PF_P) == 0;
-        if p_clear && (from_user || cr2_in_user_half) {
+        if refusing_key.is_none() && p_clear && (from_user || cr2_in_user_half) {
             if from_user && narf_userspace::handlers::handle_numa_hint_fault(cr2) {
                 // A NUMA hinting fault heals without I/O: a minor fault.
                 narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
@@ -2444,7 +2458,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         // accidentally COW-resolve a fault on its own pages.
         const USER_CANONICAL_END: u64 = 0x0000_8000_0000_0000;
         let cr2_is_user = cr2 < USER_CANONICAL_END;
-        if (ec & (PF_P | PF_W)) == (PF_P | PF_W) && cr2_is_user {
+        if refusing_key.is_none() && (ec & (PF_P | PF_W)) == (PF_P | PF_W) && cr2_is_user {
             if let Some(as_arc) = narf_userspace::active_user_as() {
                 let v = narf_memory::VirtAddr::new(cr2);
                 // SAFETY: low-4-GiB identity map is live, frame
@@ -2566,6 +2580,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             let info = narf_userspace::SyncFaultInfo {
                 addr,
                 bus: vector == 14 && file_fault_bus,
+                pkey: refusing_key,
             };
             let mut ctx = X86TrapContext::from_int80(frame);
             if hook(&mut ctx, vector, info) {

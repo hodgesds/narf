@@ -763,6 +763,15 @@ address-space metadata snapshot, reports lazy pages as nonresident and
 hardware-huge pages as resident base-page equivalents, and returns `ENOMEM`
 for any hole without quadratically cloning a VMA's complete backing list once
 per queried page.
+`pkey_alloc`, `pkey_free` and `pkey_mprotect` are the x86_64 protection keys,
+and a CPU without them has only key 0 (`ENOSPC`). A mapping that can only be
+executed has a key of its own, to which the thread that makes it has no access,
+so it cannot be read. `pkey_mprotect` takes the arguments of `mprotect`, checks
+them in the same order and then wants an allocated key or -1 (`EINVAL`). A load
+or store that the thread's PKRU forbids is SIGSEGV with `SEGV_PKUERR` and
+`si_pkey`, and `EFAULT` where a system call does it. `mmap(PROT_NONE)` makes a
+mapping that nothing can access.
+
 `msync(2)` validates its complete rounded VMA coverage without allocating a
 residency bitmap or consulting page tables. It rejects unknown flags and the
 mutually exclusive `MS_ASYNC|MS_SYNC` combination. Only `MS_SYNC` initiates

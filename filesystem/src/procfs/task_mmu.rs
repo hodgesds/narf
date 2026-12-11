@@ -289,6 +289,9 @@ pub(super) fn render_smaps(smaps: &[Smap<'_>]) -> String {
         kb(&mut out, "MMUPageSize:", page_kb);
         show_smap(&mut out, &smap.stats, None);
         out.push_str("THPeligible:           0\n");
+        if narf_memory::pkeys::max_keys() > 1 {
+            let _ = writeln!(out, "ProtectionKey:  {:>8}", smap.perms.pkey());
+        }
         show_vma_flags(&mut out, smap);
     }
     out

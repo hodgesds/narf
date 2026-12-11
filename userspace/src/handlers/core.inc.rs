@@ -1632,7 +1632,6 @@ pub fn init_per_task_state() {
     sid_init();
     ioprio_init();
     wait_init();
-    pkey_init();
     narf_filesystem::fuse_conn::install_request_context_provider(fuse_request_context);
     {
         ctty_init();
@@ -5727,6 +5726,22 @@ fn perms_of_prot(prot: u32) -> RegionPerms {
     p
 }
 
+/// `execute_only_pkey`: the protection key for a mapping of the current address
+/// space that can only be executed, or 0 where there is none. The calling
+/// thread cannot read through it; the others of the process may have it open
+/// until they make such a mapping themselves, as on Linux.
+fn execute_only_pkey(aspace: &AddressSpace) -> u8 {
+    let Some(key) = aspace.protection_keys().execute_only_or_alloc() else {
+        return 0;
+    };
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::pku;
+        pku::set_current_rights(key, pku::DISABLE_ACCESS);
+    }
+    key
+}
+
 /// `sendfile(out_fd, in_fd, off*, count)` — copy up to `count` bytes
 /// from `in_fd` to `out_fd` entirely in the kernel (no user buffer).
 /// If `off` is non-NULL it is a pread-style start offset that is
@@ -9621,79 +9636,6 @@ pub(crate) fn utimes_read_timeval(tv_ptr: u64) -> Result<UtimesSpec, i64> {
     Ok(Some([(s0, u0 * 1_000), (s1, u1 * 1_000)]))
 }
 
-// ── pkey_alloc / pkey_free / pkey_mprotect ───────────────────────────
-//
-// Memory-protection keys. The allocation bitmap (keys 1..=15; key 0 is the
-// always-present default) belongs to the address space, as Linux's
-// `mm->context.pkey_allocation_map` does: every thread of a process sees the
-// keys any of them allocated, fork copies the map (`arch_dup_pkeys`), and
-// exec starts a new address space with only key 0. Keyed per thread, a key
-// allocated on one thread was EINVAL to `pkey_mprotect` on another, which
-// aborted every Chromium child process (PartitionAlloc / V8 thread
-// isolation allocate on one thread and tag pages on another).
-//
-// LINUX-GAP: the PKRU instruction state is saved/restored by the scheduler,
-// but these syscalls do not yet encode the selected key into user PTEs;
-// pkey_mprotect therefore applies the requested prot exactly like mprotect,
-// and an allocated key restricts nothing.
-
-/// Allocated-pkey bitmap per address space (bit k set ⇒ key k allocated).
-/// Keys are `AddressSpace::identity()`, or `PKEY_NO_MM | task` for a task
-/// with no address space installed (kernel-test fixtures only).
-static PKEY_TABLE: narf_lib::sync::IrqSafeSpinLock<Option<alloc::collections::BTreeMap<u64, u16>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Reset the per-task pkey bitmaps. Called from `init_per_task_state`
-/// (i.e. on every ABI-test `setup()`) so the table starts clean — without
-/// it, the `pkey_alloc_exhaust` test leaves FAKE_TASK's 15-key bitmap full
-/// and the positive alloc/free tests that run later in the same boot see
-/// -ENOSPC. Matches the per-subsystem reset discipline of every other
-/// per-task global.
-pub fn pkey_init() {
-    *PKEY_TABLE.lock() = None;
-}
-
-/// Disjoint key space for a task with no address space installed.
-const PKEY_NO_MM: u64 = 1 << 63;
-
-/// The `PKEY_TABLE` key the calling task's pkey syscalls use: its mm.
-pub(crate) fn pkey_mm_key() -> u64 {
-    current_address_space().map_or(PKEY_NO_MM | current_task_id(), |a| a.identity())
-}
-
-/// `arch_dup_pkeys`: a forked address space inherits its parent's allocated
-/// keys.
-pub fn fork_address_space_pkeys(parent_id: u64, child_id: u64) {
-    let mut g = PKEY_TABLE.lock();
-    if let Some(m) = g.as_mut() {
-        if let Some(bits) = m.get(&parent_id).copied() {
-            m.insert(child_id, bits);
-        }
-    }
-}
-
-/// Kernel-test seam: set the pkey bitmap of an address-space key.
-#[doc(hidden)]
-pub fn __test_pkey_set(mm: u64, bits: u16) {
-    PKEY_TABLE
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(mm, bits);
-}
-
-/// Kernel-test seam: read the pkey bitmap of an address-space key.
-#[doc(hidden)]
-pub fn __test_pkey_get(mm: u64) -> Option<u16> {
-    PKEY_TABLE.lock().as_ref().and_then(|m| m.get(&mm).copied())
-}
-
-/// The allocation map dies with its address space.
-pub fn drop_address_space_pkeys(address_space_id: u64) {
-    if let Some(m) = PKEY_TABLE.lock().as_mut() {
-        m.remove(&address_space_id);
-    }
-}
-
 // ── iovec / mm helpers shared by process_madvise and migrate_pages ───
 //
 // process_vm_readv / process_vm_writev live in `remote_vm.rs`.
@@ -11593,6 +11535,7 @@ fn mprotect_core(
     base: VirtAddr,
     len: u64,
     prot: u32,
+    key: Option<u8>,
 ) -> Result<(), i64> {
     if !crate::mapped_file::protection_allowed(as_ref.identity(), base.as_u64(), len, prot) {
         return Err(EACCES);
@@ -11607,6 +11550,12 @@ fn mprotect_core(
     if prot & 0b100 != 0 {
         perms = perms | RegionPerms::EXEC;
     }
+    let execute_only = if key.is_none() && perms == RegionPerms::EXEC {
+        Some(execute_only_pkey(as_ref))
+    } else {
+        as_ref.protection_keys().execute_only()
+    };
+    let protection = narf_memory::pkeys::Protection::from(perms).with_keys(key, execute_only);
     // Wave-66: the linux-compat `mprotect_range` rejects W|X and splits a
     // region cleanly when the request covers only a slice; the legacy
     // `change_perms_range` is whole-region only.
@@ -11673,7 +11622,7 @@ fn mprotect_core(
                     // No JIT capability for the RW→RX flip → EACCES.
                     return Err(EACCES);
                 };
-                narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, perms).map_err(|e| match e {
+                narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| match e {
                     // W^X / revoked capability: a policy denial, as MDWE's
                     // `error = -EACCES` (mm/mprotect.c).
                     narf_memory::wx::WxError::DenyWX
@@ -11684,7 +11633,7 @@ fn mprotect_core(
                 })
             }
             narf_memory::wx::WxTransition::Allow => {
-                as_ref.mprotect_range(base, len, perms).map_err(mprotect_errno)
+                as_ref.mprotect_range(base, len, protection).map_err(mprotect_errno)
             }
         }
     }
@@ -13258,7 +13207,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // becomes runnable. File/device VMA owners were already cloned atomically
     // by memory's fork hook while the parent VMA transaction was held.
     if !share_vm {
-        fork_address_space_pkeys(parent_as.identity(), child_as.identity());
         // A child with its OWN mm carries copies of the parent's mbind range
         // policies (`dup_mmap` -> `vma_dup_policy`). A CLONE_VM child shares
         // the address space, and therefore the ranges, already.
@@ -16241,9 +16189,6 @@ fn release_task_tables(tid: u64) {
     }
     // I/O counters are owned by Task and retire with its final reference.
     narf_scheduler::clear_task_mems_allowed(tid);
-    if let Some(m) = PKEY_TABLE.lock().as_mut() {
-        m.remove(&(PKEY_NO_MM | tid));
-    }
 
     // Task-owned /proc snapshots; release shared bytes after the owner lock.
     crate::proc_identity::clear(tid);

@@ -464,6 +464,7 @@ fn dispatch_sync(frame: &mut TrapFrame) {
                 let info = narf_userspace::SyncFaultInfo {
                     addr,
                     bus: vector == 14 && el0_bus,
+                    pkey: None,
                 };
                 let mut ctx = Aarch64TrapContext::from_svc(frame);
                 if hook(&mut ctx, vector, info) {

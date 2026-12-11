@@ -39,6 +39,11 @@ use super::*;
 /// `prot` is declared `unsigned long` here but `int` in the syscall ABI, so
 /// only the low 32 bits are the caller's request.
 pub(crate) fn sys_mprotect(ctx: &mut dyn TrapContext) {
+    do_mprotect_pkey(ctx, -1);
+}
+
+/// `mprotect`, and `pkey_mprotect` where `key` is not -1.
+pub(crate) fn do_mprotect_pkey(ctx: &mut dyn TrapContext, key: i32) {
     let args = *ctx.args();
     // PROT_GROWSDOWN/PROT_GROWSUP extend the change to the ends of a growable
     // VMA. NARF has no growsdown VMA to extend, so they are stripped and the
@@ -103,6 +108,12 @@ pub(crate) fn sys_mprotect(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    // "If userspace did not allocate the pkey, do not let them use it here."
+    let key = match key {
+        -1 => None,
+        key if as_ref.protection_keys().is_allocated(key) => Some(key as u8),
+        _ => return ctx.set_return(errno_ret(EINVAL)),
+    };
     // `mm/mprotect.c::mprotect_fixup`: a sealed range refuses this outright. Sealing exists to
     // guarantee that what is mapped at an address cannot be replaced, and
     // mprotect is one of the operations that could replace it.
@@ -111,7 +122,7 @@ pub(crate) fn sys_mprotect(ctx: &mut dyn TrapContext) {
         return;
     }
     let base = VirtAddr::new(args.arg0);
-    match mprotect_core(&as_ref, base, len, prot) {
+    match mprotect_core(&as_ref, base, len, prot, key) {
         Ok(()) => {
             // Protections changed under any recorded batch (#737
             // step 2): the record must not restore pages under a
