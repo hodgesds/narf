@@ -240,6 +240,10 @@ impl SeccompData {
 /// was attached (Linux `seccomp_filter.prev`).
 pub struct SeccompFilter {
     prog: Vec<SockFilter>,
+    /// The program as the task gave it, before `seccomp_check_filter`
+    /// rewrote its loads (`prog->orig_prog`): what PTRACE_SECCOMP_GET_FILTER
+    /// returns. Empty for a filter the kernel made itself.
+    orig: Vec<SockFilter>,
     prev: Option<Arc<SeccompFilter>>,
     /// Linux `seccomp_filter.cache.allow_native`: bit `nr` set iff this
     /// filter AND every filter below it return `SECCOMP_RET_ALLOW` for `nr`
@@ -291,6 +295,7 @@ impl SeccompFilter {
         let allow_cache = cache_prepare(&prog, prev.as_deref());
         Self {
             prog,
+            orig: Vec::new(),
             prev,
             allow_cache,
             log,
@@ -1096,6 +1101,103 @@ fn set(task: u64, st: TaskSeccomp) {
     }
 }
 
+/// `get_nth_filter`: filter `off` of `task`'s chain, counted from the oldest.
+/// `EINVAL` if the task is not in filter mode, `ENOENT` past the newest.
+fn nth_filter(task: u64, off: u64) -> Result<Arc<SeccompFilter>, i64> {
+    let st = get(task);
+    let top = match (st.mode, st.filter) {
+        (SECCOMP_MODE_FILTER, Some(top)) => top,
+        _ => return Err(EINVAL),
+    };
+    let count = top.chain_len() as u64;
+    if off >= count {
+        return Err(ENOENT);
+    }
+    let mut filter = top;
+    for _ in 0..count - off - 1 {
+        let Some(prev) = filter.prev.clone() else {
+            return Err(ENOENT);
+        };
+        filter = prev;
+    }
+    Ok(filter)
+}
+
+/// The checks of `seccomp_get_filter` and `seccomp_get_metadata` on the
+/// tracer `tracer`: `CAP_SYS_ADMIN`, and no seccomp of its own, which could
+/// otherwise learn its way past its filters (`EACCES`).
+fn may_read_filters(tracer: u64) -> bool {
+    const CAP_SYS_ADMIN: u32 = 21;
+    crate::handlers::capable(CAP_SYS_ADMIN) && mode_of(tracer) == SECCOMP_MODE_DISABLED
+}
+
+/// PTRACE_SECCOMP_GET_FILTER (`seccomp_get_filter`): the program of filter
+/// `off` of `task` as it was given, copied to `data` unless that is null.
+/// Returns its length in instructions.
+pub fn get_filter(tracer: u64, task: u64, off: u64, data: u64) -> SyscallReturn {
+    if !may_read_filters(tracer) {
+        return err(EACCES);
+    }
+    let filter = match nth_filter(task, off) {
+        Ok(f) => f,
+        Err(e) => return err(e),
+    };
+    if filter.orig.is_empty() {
+        return err(EMEDIUMTYPE);
+    }
+    if data != 0 {
+        let mut bytes = Vec::with_capacity(filter.orig.len() * 8);
+        for ins in &filter.orig {
+            bytes.extend_from_slice(&ins.code.to_ne_bytes());
+            bytes.push(ins.jt);
+            bytes.push(ins.jf);
+            bytes.extend_from_slice(&ins.k.to_ne_bytes());
+        }
+        // SAFETY: the tracer's user pointer, range-checked by the copy.
+        if unsafe { crate::handlers::copy_to_user(data, &bytes) }.is_err() {
+            return err(EFAULT);
+        }
+    }
+    SyscallReturn::ok(filter.orig.len() as u64)
+}
+
+/// PTRACE_SECCOMP_GET_METADATA (`seccomp_get_metadata`): `struct
+/// seccomp_metadata { filter_off; flags }` of the filter whose `filter_off`
+/// the tracer put at `data`, in at most `size` bytes, no fewer than the
+/// offset's 8 (`EINVAL`). Returns the bytes written.
+pub fn get_metadata(tracer: u64, task: u64, size: u64, data: u64) -> SyscallReturn {
+    if !may_read_filters(tracer) {
+        return err(EACCES);
+    }
+    let size = size.min(16) as usize;
+    if size < 8 {
+        return err(EINVAL);
+    }
+    let mut off = [0u8; 8];
+    // SAFETY: as above.
+    if unsafe { crate::handlers::copy_from_user(&mut off, data) }.is_err() {
+        return err(EFAULT);
+    }
+    let off = u64::from_ne_bytes(off);
+    let filter = match nth_filter(task, off) {
+        Ok(f) => f,
+        Err(e) => return err(e),
+    };
+    let flags = if filter.log {
+        u64::from(SECCOMP_FILTER_FLAG_LOG)
+    } else {
+        0
+    };
+    let mut md = [0u8; 16];
+    md[..8].copy_from_slice(&off.to_ne_bytes());
+    md[8..].copy_from_slice(&flags.to_ne_bytes());
+    // SAFETY: as above.
+    if unsafe { crate::handlers::copy_to_user(data, &md[..size]) }.is_err() {
+        return err(EFAULT);
+    }
+    SyscallReturn::ok(size as u64)
+}
+
 /// `PR_GET_SECCOMP` / `/proc/<pid>/status` `Seccomp:` — `seccomp.mode`
 /// verbatim, so a task a `RET_KILL` condemned reads `SECCOMP_MODE_DEAD` (3)
 /// while it dies, as on Linux.
@@ -1480,7 +1582,7 @@ fn set_mode_strict() -> SyscallReturn {
 
 /// `seccomp_prepare_user_filter` + `seccomp_prepare_filter` +
 /// `bpf_prog_create_from_user`, in their errno order.
-fn prepare_user_filter(task: u64, uargs: u64) -> Result<Vec<SockFilter>, i64> {
+fn prepare_user_filter(task: u64, uargs: u64) -> Result<(Vec<SockFilter>, Vec<SockFilter>), i64> {
     // struct sock_fprog { unsigned short len; struct sock_filter *filter; }
     let mut fprog = [0u8; 16];
     // SAFETY: copy_from_user range-checks and fault-contains the user source.
@@ -1509,7 +1611,8 @@ fn prepare_user_filter(task: u64, uargs: u64) -> Result<Vec<SockFilter>, i64> {
         return Err(EFAULT);
     }
     let prog: Vec<SockFilter> = raw.chunks_exact(8).map(SockFilter::from_bytes).collect();
-    validate(prog).ok_or(EINVAL)
+    let orig = prog.clone();
+    validate(prog).map(|prog| (prog, orig)).ok_or(EINVAL)
 }
 
 /// `seccomp_set_mode_filter`.
@@ -1529,7 +1632,7 @@ fn set_mode_filter(flags: u32, uargs: u64) -> SyscallReturn {
     {
         return err(EINVAL);
     }
-    let prog = match prepare_user_filter(task, uargs) {
+    let (prog, orig) = match prepare_user_filter(task, uargs) {
         Ok(p) => p,
         Err(e) => return err(e),
     };
@@ -1582,12 +1685,14 @@ fn set_mode_filter(flags: u32, uargs: u64) -> SyscallReturn {
     }
     let listener =
         (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER != 0).then(|| Arc::new(UserNotifListener::new()));
-    let filter = Arc::new(SeccompFilter::new(
+    let mut filter = SeccompFilter::new(
         prog,
         st.filter.clone(),
         flags & SECCOMP_FILTER_FLAG_LOG != 0,
         listener.clone(),
-    ));
+    );
+    filter.orig = orig;
+    let filter = Arc::new(filter);
     // Reserve the descriptor before publishing the filter: an EMFILE must not
     // leave a task permanently subject to RET_USER_NOTIF with no monitor able
     // to receive the request.  `fd::install` honours RLIMIT_NOFILE.

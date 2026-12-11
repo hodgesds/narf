@@ -4931,6 +4931,12 @@ pub fn kernel_syscall_entry_plain_with_state(
     } else {
         crate::user_task::current_user_task()
     };
+    // `syscall_trace_enter` begins with syscall user dispatch, which turns
+    // the call into a SIGSYS before ptrace or seccomp sees it.
+    if !user_state.is_null() && crate::sud::dispatch(&mut ctx, u64::from(num), AUDIT_ARCH_X86_64) {
+        syscall_exit_work(&mut ctx, num, entry_rip, in_syscall);
+        return ctx.ret;
+    }
     // `syscall_trace_enter`: the PTRACE_SYSCALL entry stop comes before
     // seccomp and before the call, unknown numbers included. The call made is
     // the one the tracer left in `orig_ax`, with the arguments it left; -1,
@@ -5185,25 +5191,34 @@ pub fn kernel_syscall_entry_plain_with_state(
 /// and is to run again (rewound to its instruction) has not returned, unless a
 /// signal or a stop interrupts it: its tracer then sees it return the restart
 /// errno, and its next run is a new call.
+/// `AUDIT_ARCH_X86_64`: `syscall_get_arch` of a call by the `syscall`
+/// instruction.
+const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+
 fn syscall_exit_work(
     ctx: &mut ArgsOnlyCtx,
     nr: u32,
     entry_rip: u64,
     in_syscall: Option<*mut crate::user_task::UserTaskCtx>,
 ) {
-    let restart_pending = syscall_frame_is_restart_pending(
-        entry_rip,
-        ctx.rip(),
-        in_syscall.is_some_and(|u| {
-            // SAFETY: the in-flight task's poller-pinned context; atomic load.
-            unsafe {
-                (*u).syscall_parked_restarting
-                    .load(core::sync::atomic::Ordering::Acquire)
-            }
-        }),
-        2,
-    );
-    if restart_pending {
+    // A dispatched call's ABI is the dispatcher's: no ptrace exit work.
+    let dispatched = crate::sud::take_on_dispatch();
+    let restart_pending = !dispatched
+        && syscall_frame_is_restart_pending(
+            entry_rip,
+            ctx.rip(),
+            in_syscall.is_some_and(|u| {
+                // SAFETY: the in-flight task's poller-pinned context; atomic load.
+                unsafe {
+                    (*u).syscall_parked_restarting
+                        .load(core::sync::atomic::Ordering::Acquire)
+                }
+            }),
+            2,
+        );
+    if dispatched {
+        crate::handlers::default_signal_delivery_after_syscall(ctx, nr);
+    } else if restart_pending {
         if crate::ptrace::any_tracees()
             && crate::handlers::has_interrupting_signal(crate::handlers::current_task_id())
         {

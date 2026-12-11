@@ -61,13 +61,20 @@ const INT80_LEN: u64 = 2;
 pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) {
     let entry_rip = ctx.rip();
     let uctx = crate::user_task::current_user_task();
-    // `syscall_trace_enter`'s ptrace half: the entry stop, after which the
-    // call is the one the tracer left in `orig_eax` (-1: none).
-    let entry = crate::ptrace::syscall_entry(
-        ctx,
-        u64::from(nr),
-        crate::ptrace::any_tracees() && crate::syscall::reissued_after_park(),
-    );
+    // `syscall_trace_enter`: syscall user dispatch first, then the ptrace
+    // entry stop, after which the call is the one the tracer left in
+    // `orig_eax` (-1: none).
+    const AUDIT_ARCH_I386: u32 = 0x4000_0003;
+    let dispatched = crate::sud::dispatch(ctx, u64::from(nr), AUDIT_ARCH_I386);
+    let entry = if dispatched {
+        crate::ptrace::Entry::Skip
+    } else {
+        crate::ptrace::syscall_entry(
+            ctx,
+            u64::from(nr),
+            crate::ptrace::any_tracees() && crate::syscall::reissued_after_park(),
+        )
+    };
     let nr = match entry {
         crate::ptrace::Entry::Run(traced) => {
             let nr = u32::try_from(traced).ok();
@@ -130,7 +137,9 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) {
     // leaves in `eax` is what the call returns. A call that parked and runs
     // again has not returned unless a signal interrupts it.
     let traced_nr = u64::from(nr.unwrap_or(u32::MAX));
-    if !(marked && rewound) {
+    if crate::sud::take_on_dispatch() {
+        // A dispatched call has no ptrace exit work.
+    } else if !(marked && rewound) {
         crate::ptrace::syscall_exit(ctx, traced_nr, None);
     } else if crate::ptrace::any_tracees()
         && crate::handlers::has_interrupting_signal(crate::handlers::current_task_id())

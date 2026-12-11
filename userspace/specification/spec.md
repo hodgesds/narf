@@ -1712,7 +1712,23 @@ at an entry or seccomp stop, or the return value at an exit stop, for a
 (`EINVAL`) and a number that is an int (`ERANGE`). A step over a system call
 traps at its exit, as the hardware's trap is lost in the kernel: SIGTRAP
 `TRAP_BRKPT` at the next instruction on x86_64 (not under `PTRACE_SYSEMU`), a
-kernel SIGTRAP (`SI_USER`) on arm64.
+kernel SIGTRAP (`SI_USER`) on arm64. `PTRACE_SECCOMP_GET_FILTER` returns a
+filter's program as it was given (filters counted from the oldest, `ENOENT`
+past the newest, `EINVAL` without filter mode) and `PTRACE_SECCOMP_GET_METADATA`
+its `filter_off` and `SECCOMP_FILTER_FLAG_LOG`, in at least 8 bytes; both need
+`CAP_SYS_ADMIN` and a tracer with no seccomp of its own (`EACCES`).
+`PTRACE_GET_RSEQ_CONFIGURATION` is `EIO`, as on a kernel without rseq, which
+NARF's `rseq(2)` (`ENOSYS`) is.
+
+Syscall user dispatch (`prctl(PR_SET_SYSCALL_USER_DISPATCH)`, x86_64 only, as
+Linux has it only with the generic entry that arm64 does not use: `EINVAL`
+there) is per thread and ends at exec and in a new thread. With it on, a call
+made from outside the allowed range while the selector byte is BLOCK (or with
+no selector) is rolled back and becomes SIGSYS `SYS_USER_DISPATCH` (address,
+number, arch), before ptrace and seccomp see it and with no exit stop; an
+unreadable selector kills with SIGSEGV, a value other than ALLOW or BLOCK with
+SIGSYS. `PTRACE_{GET,SET}_SYSCALL_USER_DISPATCH_CONFIG` read and set it through
+`struct ptrace_sud_config` of exactly 32 bytes (`EINVAL`).
 Registers that a tracer writes in a trap (`PTRACE_SETREGS`, `PTRACE_POKEUSER`,
 `PTRACE_SETREGSET`) are the ones the thread goes on with: it loads them into
 the frame it returns through as it leaves the trap, on its own kernel stack or

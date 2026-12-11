@@ -487,6 +487,15 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             // no-op and GET reports 0 (not disabled / not applicable).
             ctx.set_return(SyscallReturn::ok(0));
         }
+        59 /* PR_SET_SYSCALL_USER_DISPATCH */ => {
+            ctx.set_return(crate::sud::prctl(
+                current_task_id(),
+                arg_a,
+                arg_b,
+                args.arg3,
+                args.arg4,
+            ));
+        }
         65 /* PR_SET_MDWE */ => {
             // `kernel/sys.c::prctl_set_mdwe`:
             //

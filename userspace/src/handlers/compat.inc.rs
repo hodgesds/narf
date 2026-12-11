@@ -4235,6 +4235,8 @@ pub(crate) fn exec_commit(
         old_tid,
         new_task,
     } = image.unbox();
+    // `begin_new_exec`: syscall user dispatch does not outlive the program.
+    crate::sud::release_task(task);
     let argv_refs: alloc::vec::Vec<&str> = cur_argv.iter().map(|s| s.as_str()).collect();
     if new_task {
         if let Some(uctx) = crate::user_task::current_user_task() {
@@ -16752,7 +16754,6 @@ pub(crate) fn task_is_exiting(task: u64) -> bool {
 /// to its default first. A `code` of 0 (`SI_USER`) has no address.
 pub(crate) fn force_sigtrap(task: u64, code: i32, errno: i32, addr: u64) {
     const SIGTRAP: u32 = 5;
-    let _ = force_sig_action(task, SIGTRAP, false);
     let mut raw = [0u8; 48];
     raw[0..4].copy_from_slice(&(SIGTRAP as i32).to_ne_bytes());
     raw[4..8].copy_from_slice(&errno.to_ne_bytes());
@@ -16760,14 +16761,24 @@ pub(crate) fn force_sigtrap(task: u64, code: i32, errno: i32, addr: u64) {
     if code > 0 {
         raw[16..24].copy_from_slice(&addr.to_ne_bytes());
     }
+    force_sig_raw(task, SIGTRAP, &raw, false);
+}
+
+/// `force_sig_info_to_task(info, task, handler)` for the running thread
+/// `task`: queue `signum` with the whole `kernel_siginfo` `raw`, unblocked
+/// and not ignored; with `handler_exit` (`force_exit_sig`) its default action,
+/// whatever handler the thread has.
+pub(crate) fn force_sig_raw(task: u64, signum: u32, raw: &[u8; 48], handler_exit: bool) {
+    let _ = force_sig_action(task, signum, handler_exit);
+    let code = i32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
     let info = QueuedSiginfo {
         code,
         value: 0,
         pid: 0,
         uid: 0,
-        extra: SiginfoExtra::Raw(raw),
+        extra: SiginfoExtra::Raw(*raw),
     };
-    let _ = raise_thread_signal(task, SIGTRAP, GroupSigInfo::Queued(info));
+    let _ = raise_thread_signal(task, signum, GroupSigInfo::Queued(info));
 }
 
 pub(crate) fn force_sigsys_seccomp(

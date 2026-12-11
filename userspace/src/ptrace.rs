@@ -92,6 +92,16 @@ pub const PTRACE_GET_SYSCALL_INFO: u64 = 0x420e;
 /// Change the system call of a syscall or seccomp stop
 /// (`ptrace_set_syscall_info`).
 pub const PTRACE_SET_SYSCALL_INFO: u64 = 0x4212;
+/// A seccomp filter's program (`seccomp_get_filter`).
+pub const PTRACE_SECCOMP_GET_FILTER: u64 = 0x420c;
+/// A seccomp filter's flags (`seccomp_get_metadata`).
+pub const PTRACE_SECCOMP_GET_METADATA: u64 = 0x420d;
+/// The rseq registration (`ptrace_get_rseq_configuration`).
+pub const PTRACE_GET_RSEQ_CONFIGURATION: u64 = 0x420f;
+/// Set syscall user dispatch (`syscall_user_dispatch_set_config`).
+pub const PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG: u64 = 0x4210;
+/// Read syscall user dispatch (`syscall_user_dispatch_get_config`).
+pub const PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG: u64 = 0x4211;
 /// Resume to the next system call, which is not made (`TIF_SYSCALL_EMU`).
 pub const PTRACE_SYSEMU: u64 = 31;
 /// PTRACE_SYSEMU, stepping one instruction too.
@@ -2287,6 +2297,37 @@ fn ptrace_request(
         }
         PTRACE_GET_SYSCALL_INFO => ptrace_get_syscall_info(pid, addr, data),
         PTRACE_SET_SYSCALL_INFO => ptrace_set_syscall_info(pid, addr, data),
+        PTRACE_SECCOMP_GET_FILTER => crate::seccomp::get_filter(caller, task, addr, data),
+        PTRACE_SECCOMP_GET_METADATA => crate::seccomp::get_metadata(caller, task, addr, data),
+        // NARF has no rseq (`rseq(2)` is ENOSYS, as with CONFIG_RSEQ=n), and
+        // such a kernel has no PTRACE_GET_RSEQ_CONFIGURATION either: EIO.
+        PTRACE_GET_RSEQ_CONFIGURATION => errno_ret(EIO),
+        PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG => {
+            // `struct ptrace_sud_config` is all of `addr` bytes (`EINVAL`).
+            if addr != crate::sud::SUD_CONFIG_SIZE || cfg!(not(target_arch = "x86_64")) {
+                return errno_ret(EINVAL);
+            }
+            let mut cfg = [0u64; 4];
+            // SAFETY: the tracer's user pointer, range-checked by the copy.
+            if unsafe { copy_from_user(bytes_of_mut(&mut cfg), data) }.is_err() {
+                return errno_ret(EFAULT);
+            }
+            match crate::sud::set(task, cfg[0], cfg[1], cfg[2], cfg[3]) {
+                Ok(()) => ok(0),
+                Err(e) => errno_ret(e),
+            }
+        }
+        PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG => {
+            if addr != crate::sud::SUD_CONFIG_SIZE || cfg!(not(target_arch = "x86_64")) {
+                return errno_ret(EINVAL);
+            }
+            let cfg = crate::sud::config(task);
+            // SAFETY: as above.
+            if unsafe { copy_to_user(data, bytes_of(&cfg)) }.is_err() {
+                return errno_ret(EFAULT);
+            }
+            ok(0)
+        }
         _ => errno_ret(EIO),
     }
 }

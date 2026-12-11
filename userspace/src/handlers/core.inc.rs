@@ -16386,6 +16386,7 @@ fn release_task_tables(tid: u64) {
         None => release_process_tables(tid),
     }
     crate::seccomp::release_task(tid);
+    crate::sud::release_task(tid);
     if let Some(m) = NICE_TABLE.lock().as_mut() {
         if m.remove(&tid).is_some() {
             NICE_CUSTOM_ROWS.fetch_sub(1, Ordering::Release);

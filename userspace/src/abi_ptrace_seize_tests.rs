@@ -1492,3 +1492,169 @@ fn smoke_abi_ptrace_step_over_a_syscall_traps() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_step_over_a_syscall_traps);
+
+/// PTRACE_SECCOMP_GET_FILTER returns a filter's program as the thread gave it,
+/// counted from the oldest (`ENOENT` past the newest), and its length;
+/// PTRACE_SECCOMP_GET_METADATA its flags, in no fewer than 8 bytes
+/// (`EINVAL`). PTRACE_GET_RSEQ_CONFIGURATION is EIO, as on a kernel without
+/// rseq.
+fn smoke_abi_ptrace_seccomp_filters_and_rseq() -> TestResult {
+    use crate::ptrace::{
+        PTRACE_GET_RSEQ_CONFIGURATION, PTRACE_SECCOMP_GET_FILTER, PTRACE_SECCOMP_GET_METADATA,
+    };
+    // ld [0] (nr); ret ALLOW
+    let prog: [u64; 2] = [
+        0x20,
+        0x06 | (u64::from(crate::seccomp::SECCOMP_RET_ALLOW) << 32),
+    ];
+    let result = with_tracee(|| {
+        set_task(SIB_TASK);
+        let fprog: [u64; 2] = [2, prog.as_ptr() as u64];
+        // seccomp(SECCOMP_SET_MODE_FILTER), as a thread with CAP_SYS_ADMIN.
+        let attached = call(Syscall::Seccomp.raw(), a2(1, 0, fprog.as_ptr() as u64));
+        set_task(FAKE_TASK);
+        if attached != Some(0) {
+            return Err("the thread could not attach a filter");
+        }
+        trap_seized(0)?;
+        let mut got = [0u64; 2];
+        if ptrace(PTRACE_SECCOMP_GET_FILTER, SIB_TID, 0, 0) != Some(2)
+            || ptrace(
+                PTRACE_SECCOMP_GET_FILTER,
+                SIB_TID,
+                0,
+                got.as_mut_ptr() as u64,
+            ) != Some(2)
+            || got != prog
+        {
+            return Err("PTRACE_SECCOMP_GET_FILTER did not return the program as given");
+        }
+        if ptrace(PTRACE_SECCOMP_GET_FILTER, SIB_TID, 1, 0) != Some(ENOENT) {
+            return Err("a filter past the newest is not ENOENT");
+        }
+        let mut md = [0u64, 7];
+        if ptrace(
+            PTRACE_SECCOMP_GET_METADATA,
+            SIB_TID,
+            4,
+            md.as_mut_ptr() as u64,
+        ) != Some(EINVAL)
+        {
+            return Err("metadata in fewer than 8 bytes is not EINVAL");
+        }
+        if ptrace(
+            PTRACE_SECCOMP_GET_METADATA,
+            SIB_TID,
+            64,
+            md.as_mut_ptr() as u64,
+        ) != Some(16)
+            || md != [0, 0]
+        {
+            return Err("PTRACE_SECCOMP_GET_METADATA did not give the filter's flags");
+        }
+        let mut conf = [0u8; 24];
+        if ptrace(
+            PTRACE_GET_RSEQ_CONFIGURATION,
+            SIB_TID,
+            24,
+            conf.as_mut_ptr() as u64,
+        ) != Some(EIO)
+        {
+            return Err("PTRACE_GET_RSEQ_CONFIGURATION is not EIO without rseq");
+        }
+        Ok(())
+    });
+    crate::seccomp::release_task(SIB_TASK);
+    result
+}
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_seccomp_filters_and_rseq);
+
+/// Syscall user dispatch (x86_64; arm64 has no generic entry, so EINVAL): the
+/// prctl's checks, a call from outside the allowed range turned into SIGSYS
+/// `SYS_USER_DISPATCH` with the call rolled back, and the tracer's view and
+/// change of the setting with PTRACE_{GET,SET}_SYSCALL_USER_DISPATCH_CONFIG.
+fn smoke_abi_ptrace_syscall_user_dispatch() -> TestResult {
+    let prctl = |mode: u64, offset: u64, len: u64, selector: u64| {
+        set_task(SIB_TASK);
+        let r = call(Syscall::Prctl.raw(), a4(59, mode, offset, len, selector));
+        set_task(FAKE_TASK);
+        r
+    };
+    let result = with_tracee(|| {
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            use crate::ptrace::PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG;
+            let mut cfg = [0u64; 4];
+            let at = cfg.as_mut_ptr() as u64;
+            trap_seized(0)?;
+            if prctl(1, 0x40_0000, 0x1000, 0) != Some(EINVAL)
+                || ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, SIB_TID, 32, at) != Some(EINVAL)
+            {
+                return Err("syscall user dispatch is not EINVAL without generic entry");
+            }
+            Ok(())
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::ptrace::{
+                PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG,
+            };
+            const SIGSYS: u32 = 31;
+            const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+            let checks = [
+                prctl(0, 1, 0, 0),
+                prctl(2, 0x1000, 0, 0),
+                prctl(3, 0, 0, 0),
+                prctl(1, 0x40_0000, 0x1000, 1 << 47),
+            ];
+            if checks != [Some(EINVAL), Some(EINVAL), Some(EINVAL), Some(EFAULT)] {
+                return Err("PR_SET_SYSCALL_USER_DISPATCH did not check its arguments");
+            }
+            let (nr, _) = CALLS;
+            // The frame's call is made from 0x40_1000.
+            let mut frame = RegFrame::syscall(nr, 0);
+            if prctl(1, 0x40_0000, 0x2000, 0) != Some(0) {
+                return Err("PR_SET_SYSCALL_USER_DISPATCH failed");
+            }
+            set_task(SIB_TASK);
+            let inside = crate::sud::dispatch(&mut frame, nr, AUDIT_ARCH_X86_64);
+            set_task(FAKE_TASK);
+            if prctl(1, 0x50_0000, 0x1000, 0) != Some(0) {
+                return Err("PR_SET_SYSCALL_USER_DISPATCH failed");
+            }
+            set_task(SIB_TASK);
+            let outside = crate::sud::dispatch(&mut frame, nr, AUDIT_ARCH_X86_64);
+            let marked = crate::sud::take_on_dispatch();
+            set_task(FAKE_TASK);
+            if inside || !outside || !marked || frame.ret.map(|r| r.value) != Some(nr) {
+                return Err("dispatch did not turn the call from outside its range into SIGSYS");
+            }
+            if signal_pending_of(SIB_TASK) & sig_bit(SIGSYS) == 0 {
+                return Err("a dispatched call queued no SIGSYS");
+            }
+            crate::handlers::clear_pending_signal_bits(SIB_TASK, sig_bit(SIGSYS));
+            trap_seized(0)?;
+            let mut cfg = [0u64; 4];
+            let at = cfg.as_mut_ptr() as u64;
+            if ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, SIB_TID, 16, at) != Some(EINVAL) {
+                return Err("a config size other than 32 is not EINVAL");
+            }
+            if ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, SIB_TID, 32, at) != Some(0)
+                || cfg != [1, 0x50_0000, 0x1000, 0]
+            {
+                return Err("PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG did not read the setting");
+            }
+            let off = [0u64; 4];
+            let off_at = off.as_ptr() as u64;
+            if ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, SIB_TID, 32, off_at) != Some(0)
+                || crate::sud::config(SIB_TASK) != [0; 4]
+            {
+                return Err("PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG did not turn dispatch off");
+            }
+            Ok(())
+        }
+    });
+    crate::sud::release_task(SIB_TASK);
+    result
+}
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_syscall_user_dispatch);
