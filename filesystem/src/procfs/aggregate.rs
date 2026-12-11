@@ -1196,6 +1196,10 @@ pub enum LockFlavour {
 /// One `/proc/locks` line's worth of data.
 #[derive(Clone, Copy, Debug)]
 pub struct LockRow {
+    /// The held lock's number, which the requests waiting for it share.
+    pub number: usize,
+    /// 0 for a held lock; a request is one deeper than what it waits for.
+    pub depth: usize,
     pub flavour: LockFlavour,
     /// `true` for a write/exclusive lock.
     pub exclusive: bool,
@@ -1242,8 +1246,12 @@ fn locks_snapshot() -> Vec<LockRow> {
 /// ```text
 /// 1: POSIX  ADVISORY  WRITE 1234 00:0e:42 0 EOF
 /// 2: FLOCK  ADVISORY  WRITE 1235 00:0e:42 0 EOF
-/// 3: OFDLCK ADVISORY  READ  -1   00:0e:42 0 EOF
+/// 2: -> FLOCK  ADVISORY  WRITE 1236 00:0e:42 0 EOF
+/// 3: OFDLCK ADVISORY  READ -1 00:0e:42 0 EOF
 /// ```
+///
+/// A request that waits carries the number of the lock it waits for, behind an
+/// arrow that goes one column further right with each level.
 ///
 /// The spacing is not cosmetic. Linux emits `"POSIX "` and `"OFDLCK"` —
 /// six characters either way — then `" ADVISORY  "`, so the columns line
@@ -1253,28 +1261,26 @@ fn locks_snapshot() -> Vec<LockRow> {
 fn gen_locks() -> Vec<u8> {
     let rows = locks_snapshot();
     let mut s = String::new();
-    for (i, row) in rows.iter().enumerate() {
+    for row in &rows {
         let flavour = match row.flavour {
             LockFlavour::Posix => "POSIX ",
             LockFlavour::Ofd => "OFDLCK",
             LockFlavour::Flock => "FLOCK ",
         };
-        let access = if row.exclusive { "WRITE" } else { "READ " };
+        let access = if row.exclusive { "WRITE" } else { "READ" };
+        // `seq_printf(f, "%*s", repeat - 1 + strlen(pfx), pfx)`.
+        let (arrow, width) = match row.depth {
+            0 => ("", 0),
+            depth => ("-> ", depth + 2),
+        };
         // Linux prints `%02x:%02x:%lu` from MAJOR()/MINOR() of s_dev, in
         // the `(major << 8) | minor` encoding statx already decodes.
         let major = (row.dev >> 8) & 0xfff;
         let minor = row.dev & 0xff;
         let _ = write!(
             s,
-            "{}: {} ADVISORY  {} {} {:02x}:{:02x}:{} {} ",
-            i + 1,
-            flavour,
-            access,
-            row.pid,
-            major,
-            minor,
-            row.ino,
-            row.start
+            "{}: {arrow:>width$}{} ADVISORY  {} {} {:02x}:{:02x}:{} {} ",
+            row.number, flavour, access, row.pid, major, minor, row.ino, row.start
         );
         match row.end {
             // A whole-file lock and a to-EOF range both read as `EOF`;
@@ -1833,7 +1839,10 @@ kernel_test_in!("filesystem/procfs/aggregate", smoke_slabinfo_version_header);
 /// to the heap's frame accounting so a large allocation is not reported as one
 /// page merely because it is one allocation object.
 fn smoke_vmstat_slab_unreclaimable_uses_page_units() -> TestResult {
+    // Other tasks, and the rendering itself, take and return slab frames.
+    let before = narf_memory::slab::frames_held();
     let bytes = gen_vmstat();
+    let after = narf_memory::slab::frames_held();
     let Ok(text) = core::str::from_utf8(&bytes) else {
         return TestResult::Fail("vmstat is not valid UTF-8");
     };
@@ -1841,7 +1850,8 @@ fn smoke_vmstat_slab_unreclaimable_uses_page_units() -> TestResult {
         line.strip_prefix("nr_slab_unreclaimable ")
             .and_then(|value| value.parse::<usize>().ok())
     });
-    if reported == Some(narf_memory::slab::frames_held()) {
+    let held = before.min(after)..=before.max(after);
+    if reported.is_some_and(|frames| held.contains(&frames)) {
         TestResult::Pass
     } else {
         TestResult::Fail("vmstat nr_slab_unreclaimable is not a base-page count")

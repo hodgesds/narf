@@ -5005,6 +5005,88 @@ fn smoke_fs_fuse_caches_no_open_support() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_caches_no_open_support);
 
+static FUSE_FLUSH_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// A server that has no FLUSH (`-ENOSYS`), and counts how often it is asked.
+fn fuse_daemon_without_flush(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    use crate::fuse::pod_from_bytes;
+    let hdr: crate::fuse::FuseInHeader = pod_from_bytes(req)?;
+    if hdr.opcode != crate::fuse::FuseOpcode::Flush as u32 {
+        return fuse_daemon_answer(req);
+    }
+    FUSE_FLUSH_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Some(fuse_reply(hdr.unique, -38, &[]))
+}
+
+/// A server that opens files with `FOPEN_NOFLUSH`, and counts FLUSH requests.
+fn fuse_daemon_open_noflush(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    use crate::fuse::{pod_as_bytes, pod_from_bytes, FuseOpcode, FuseOpenOut, FOPEN_NOFLUSH};
+    let hdr: crate::fuse::FuseInHeader = pod_from_bytes(req)?;
+    if hdr.opcode == FuseOpcode::Flush as u32 {
+        FUSE_FLUSH_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    if hdr.opcode != FuseOpcode::Open as u32 {
+        return fuse_daemon_answer(req);
+    }
+    let out = FuseOpenOut {
+        fh: 0x44,
+        open_flags: FOPEN_NOFLUSH,
+        ..Default::default()
+    };
+    Some(fuse_reply(hdr.unique, 0, &pod_as_bytes(&out)))
+}
+
+/// Flush two files twice each through `answer`; how many requests that took, or
+/// None if a flush failed.
+fn fuse_flush_requests(answer: fn(&[u8]) -> Option<alloc::vec::Vec<u8>>) -> Option<usize> {
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::FsInstance;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+    OUTCOME.store(0, Ordering::Relaxed);
+    FUSE_FLUSH_COUNT.store(0, Ordering::Relaxed);
+    let conn = Arc::new(FuseConnection::new());
+    let fs = Arc::new(FuseFs::new("fuse-flush", Arc::clone(&conn)));
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    narf_scheduler::spawn(async move {
+        let mut ok = fs.init().await.is_ok();
+        for _ in 0..2 {
+            let Ok(file) = fs.root().lookup_async("hello").await else {
+                ok = false;
+                break;
+            };
+            let mut buf = [0u8; 5];
+            ok &= matches!(file.read(0, &mut buf).await, Ok(5));
+            for _ in 0..2 {
+                ok &= file.flush(7).await.is_ok();
+            }
+            ok &= !file.has_flush();
+        }
+        OUTCOME.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    (OUTCOME.load(Ordering::Relaxed) == 1).then(|| FUSE_FLUSH_COUNT.load(Ordering::Relaxed))
+}
+
+/// `fuse_flush`: "if (err == -ENOSYS) { fm->fc->no_flush = 1; err = 0; }", and
+/// no request at all for a file opened with FOPEN_NOFLUSH.
+fn smoke_fs_fuse_flush_is_optional() -> TestResult {
+    match fuse_flush_requests(fuse_daemon_without_flush) {
+        Some(1) => {}
+        Some(_) => return TestResult::Fail("FUSE did not cache ENOSYS for FLUSH"),
+        None => return TestResult::Fail("a server without FLUSH made close fail"),
+    }
+    match fuse_flush_requests(fuse_daemon_open_noflush) {
+        Some(0) => TestResult::Pass,
+        Some(_) => TestResult::Fail("FOPEN_NOFLUSH did not suppress FLUSH"),
+        None => TestResult::Fail("flushing a FOPEN_NOFLUSH file failed"),
+    }
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_flush_is_optional);
+
 /// Readdir + getattr through the FUSE bridge.
 fn smoke_fs_fuse_readdir_getattr() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};

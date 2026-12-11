@@ -7,6 +7,15 @@ use super::*;
 
 /// Build sparse VMA backing without routing allocation failure through
 /// `FromIterator`'s infallible `RegionBacking::push` path.
+/// `vma_is_shmem` of a shared mapping of `ops`.
+fn shmem_flag(ops: &dyn narf_filesystem::FileOps) -> RegionPerms {
+    if ops.is_shmem() {
+        RegionPerms::SHMEM
+    } else {
+        RegionPerms(0)
+    }
+}
+
 fn try_raw_region_backing(
     frames: &[u64],
 ) -> Result<narf_memory::region_backing::RegionBacking, ()> {
@@ -937,7 +946,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         | RegionPerms::SHARED
                         | RegionPerms::EXTERNAL_REFS
                         | RegionPerms::LOCK_EXEMPT
-                        | if ops.mmap_is_ram() { RegionPerms::PINNABLE_RAM } else { RegionPerms(0) })
+                        | if ops.mmap_is_ram() { RegionPerms::PINNABLE_RAM } else { RegionPerms(0) }
+                        | shmem_flag(&**ops))
                         .with_memory_type(memory_type),
                     phys,
                 };
@@ -1057,7 +1067,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         | RegionPerms::EXTERNAL_REFS
                         | RegionPerms::FILE_DEMAND
                         | RegionPerms::LOCK_EXEMPT
-                        | if ops.mmap_is_ram() { RegionPerms::PINNABLE_RAM } else { RegionPerms(0) },
+                        | if ops.mmap_is_ram() { RegionPerms::PINNABLE_RAM } else { RegionPerms(0) }
+                        | shmem_flag(&**ops),
                     phys: {
                         let mut backing = narf_memory::region_backing::RegionBacking::new();
                         backing.resize(pages, narf_memory::PhysAddr::new(0));
@@ -1378,9 +1389,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // file-page cache. SHARED lets multiple VMAs alias one page;
         // EXTERNAL_REFS delegates per-frame lifetime to that cache. Anonymous
         // shared backing is instead pinned by the VMA's file Arc.
-        perms: if shared_file_ops.is_some() {
+        perms: if let Some(ops) = shared_file_ops.as_ref() {
             perms
                 | RegionPerms::SHARED
+                | shmem_flag(&**ops)
                 | if direct_shared_file {
                     RegionPerms(0)
                 } else {

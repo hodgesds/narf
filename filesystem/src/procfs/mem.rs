@@ -43,7 +43,7 @@ pub trait ProcMemAccess: Send + Sync {
 /// for a task with no mm, `Err(PermissionDenied)` when `mm_access` refuses.
 pub type ProcMemOpenFn = fn(u64) -> Result<Arc<dyn ProcMemAccess>, FsError>;
 
-static PROC_MEM_OPEN_HOOK: AtomicUsize = AtomicUsize::new(0);
+pub(super) static PROC_MEM_OPEN_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Wire the `/proc/<pid>/mem` open hook (userspace owns tasks and mms).
 pub fn install_proc_mem_hook(open: ProcMemOpenFn) {

@@ -372,15 +372,54 @@ fn smoke_cputime_dispatches_count() -> TestResult {
     if task.dispatches() != 0 {
         return TestResult::Fail("a fresh task reports dispatches before running");
     }
-    task.note_dispatch();
-    task.note_dispatch();
-    task.note_dispatch();
+    let now = narf_time::now_cycles();
+    for at in [1, 2, now] {
+        task.note_dispatch(at);
+    }
     if task.dispatches() != 3 {
         return TestResult::Fail("note_dispatch did not count each dispatch");
+    }
+    if task.exec_start_ns() != narf_time::cycles_to_ns(now) {
+        return TestResult::Fail("exec_start is the time of the last dispatch");
     }
     TestResult::Pass
 }
 kernel_test_in!("scheduler/cputime", smoke_cputime_dispatches_count);
+
+/// `__schedule`: a task that sleeps counts a voluntary switch. One that could
+/// have gone on counts an involuntary one, unless it was picked again.
+fn smoke_cputime_switches_by_kind() -> TestResult {
+    let (task, other) = (TaskCputime::new(), TaskCputime::new());
+    // The executor runs between two tasks and is none itself.
+    let run = |next: &TaskCputime| cputime::dispatch_exit(cputime::dispatch_enter(next, false));
+    let seen = narf_lib::sync::without_interrupts(|| {
+        let executor = cputime::context_restore(cputime::FRESH_CONTEXT);
+        let mut seen = [(0, 0); 5];
+        run(&task);
+        seen[0] = task.switches();
+        task.note_depart(false);
+        seen[1] = task.switches();
+        run(&other);
+        run(&task);
+        seen[2] = task.switches();
+        task.note_depart(true);
+        run(&task);
+        seen[3] = task.switches();
+        task.note_depart(true);
+        run(&other);
+        run(&task);
+        seen[4] = task.switches();
+        cputime::context_restore(executor);
+        seen
+    });
+    match seen {
+        [(0, 0), (1, 0), (1, 0), (1, 0), (1, 1)] => TestResult::Pass,
+        [_, (0, _), ..] => TestResult::Fail("going to sleep is a voluntary switch"),
+        [_, _, _, (_, 1), _] => TestResult::Fail("a task picked again was not switched out"),
+        _ => TestResult::Fail("losing the CPU while runnable is an involuntary switch"),
+    }
+}
+kernel_test_in!("scheduler/cputime", smoke_cputime_switches_by_kind);
 
 /// Speculative Store Bypass follows the task whose identity the CPU has
 /// installed, through every way a task comes to run: executor dispatch, a

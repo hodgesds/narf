@@ -114,7 +114,7 @@ fn smoke_futex_completion_requeue_and_cancel_are_not_wakes() -> TestResult {
             .ok_or("no distinct bucket")?;
         let (wait, seen) = queue(key, 0x7e_7301);
         let moved = futex_requeue_waiters_keyed(key, destination, destination.uaddr, 0, 1, 0);
-        let pending = moved == (0, 1) && !wait.has_woken() && !seen.load(Ordering::Acquire);
+        let pending = moved == Ok((0, 1)) && !wait.has_woken() && !seen.load(Ordering::Acquire);
         let cancelled = futex_unqueue(&wait, 0, 0x7e_7301);
         if !pending || !cancelled || wait.has_woken() || futex_wake_waiters_key(destination, 1) != 0
         {

@@ -11034,7 +11034,13 @@ fn smoke_memory_exit_reclaim_retires_unshared_mappings_only() -> TestResult {
     if reclaimed != pages {
         return TestResult::Fail("exit reclaim did not retire every mapped page");
     }
-    if as_arc.region_count() != 0 || as_arc.memory_stats() != AddressSpaceMemoryStats::default() {
+    // What it had at most stays (`mm->hiwater_rss`, `hiwater_vm`).
+    let gone = AddressSpaceMemoryStats {
+        peak_resident_pages: pages as u64,
+        peak_mapped_bytes: pages as u64 * 4096,
+        ..AddressSpaceMemoryStats::default()
+    };
+    if as_arc.region_count() != 0 || as_arc.memory_stats() != gone {
         return TestResult::Fail("exit reclaim retained VMA metadata");
     }
     // SAFETY: the root remains live through final AddressSpace::drop.

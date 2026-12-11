@@ -10,9 +10,7 @@
 //! the correct Linux shape with that field zeroed and carries a
 //! `LINUX-GAP:` note naming what Linux reads and why NARF cannot —
 //! tooling parses structure, not non-zero values. A zero that merely has
-//! not been wired up yet is a bug, not a gap: `sched`, `schedstat`,
-//! `wchan` and `syscall` all reported constants until the per-task
-//! accounting and park state behind them were plumbed in.
+//! not been wired up yet is a bug, not a gap.
 //!
 //! Linux refs:
 //!   `fs/proc/base.c`    — per-pid file dispatch table
@@ -32,17 +30,18 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
+use super::task_ops::{may_access, may_trace, ops, BoundMm};
 use super::{
     hook_auxv, hook_coredump_get, hook_coredump_set, hook_cwd_path, hook_environ, hook_exe_path,
-    hook_fd_file, hook_fd_info, hook_fd_list, hook_fd_path, hook_fd_pidfd_pid, hook_nice,
+    hook_fd_file, hook_fd_info, hook_fd_list, hook_fd_path, hook_fd_pidfd_pid,
     hook_ns_mountinfo_generation, hook_oom_adj_get, hook_oom_adj_set, hook_oom_score, hook_rlimits,
     hook_root_path, pid_entry_ino, proc_pid_ino, slice_read, task_info, ProcDirMarker,
 };
 
 // ── Extended flat-file enum ─────────────────────────────────────────
 
-/// Extended per-pid file variants (beyond the core five).
-#[derive(Copy, Clone, Debug)]
+/// Extended per-pid file variants (beyond the core ones in `ProcPidFile`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PidExtField {
     Io,
     ThreadIo(u64),
@@ -56,9 +55,11 @@ pub enum PidExtField {
     Limits,
     OomScore,
     OomScoreAdj,
-    /// `/proc/<pid>/timerslack_ns` — the task's `timer_slack_ns`, mode
-    /// 0666; reading or writing another task's needs `CAP_SYS_NICE` over
-    /// it. Linux ref: `fs/proc/base.c:timerslack_ns_{show,write}`.
+    /// The scale that `oom_score_adj` replaced, -17 to 15.
+    OomAdj,
+    /// `/proc/<pid>/timerslack_ns` — the task's `timer_slack_ns`; reading or
+    /// writing another task's needs `CAP_SYS_NICE` over it.
+    /// Linux ref: `fs/proc/base.c:timerslack_ns_{show,write}`.
     TimerslackNs,
     CoredumpFilter,
     Mountinfo,
@@ -68,70 +69,418 @@ pub enum PidExtField {
     Mounts,
     Personality,
     Cgroup,
-    /// `/proc/<pid>/loginuid` — the audit login uid. Writable:
-    /// systemd-logind stamps it on session setup.
-    /// Linux ref: `kernel/audit.c:audit_set_loginuid` via `fs/proc/base.c`.
+    /// `/proc/<pid>/loginuid` — the audit login uid, which systemd-logind
+    /// stamps on session setup. Linux ref: `fs/proc/base.c:proc_loginuid_write`.
     Loginuid,
-    /// `/proc/<pid>/sessionid` — the audit session id (read-only).
+    /// `/proc/<pid>/sessionid` — the audit session id.
     Sessionid,
-    /// `/proc/<pid>/setgroups` — user-ns "allow"/"deny" for setgroups(2)
-    /// inside the namespace. Writable one-shot; defaults to "allow".
-    Setgroups,
     /// `/proc/<pid>/statm` — 7-field page-count memory summary.
     /// Linux ref: `fs/proc/array.c:proc_pid_statm`.
     Statm,
-    /// `/proc/<pid>/ksm_merging_pages` and `/proc/<pid>/ksm_stat` (0400).
     /// Linux ref: `fs/proc/base.c:proc_pid_ksm_merging_pages`,
     /// `proc_pid_ksm_stat`.
     KsmMergingPages,
     KsmStat,
-    /// `/proc/<pid>/exe` — magic symlink to the task's executable image.
+    /// `task/<tid>/children`. Linux ref: `fs/proc/array.c:children_seq_show`.
+    Children,
+    /// Write-only. Linux ref: `fs/proc/task_mmu.c:clear_refs_write`.
+    ClearRefs,
+    /// Linux ref: `arch/x86/kernel/fpu/xstate.c:proc_pid_arch_status`.
+    ArchStatus,
+    /// Linux ref: `fs/resctrl/rdtgroup.c:proc_resctrl_show`.
+    CpuResctrlGroups,
+    /// Magic symlink to the task's executable image.
     /// Linux ref: `fs/proc/base.c:proc_exe_link`.
     Exe,
-    /// `/proc/<pid>/cwd` — magic symlink to the task's current working dir.
+    /// Magic symlink to the task's current working dir.
     /// Linux ref: `fs/proc/base.c:proc_cwd_link`.
     Cwd,
-    /// `/proc/<pid>/root` — magic symlink to the task's root (chroot/ns root).
+    /// Magic symlink to the task's root (chroot/ns root).
     /// Linux ref: `fs/proc/base.c:proc_root_link`.
     Root,
 }
 
-/// A single extended per-pid file with bound `pid`.
+impl PidExtField {
+    const fn mode(self) -> Mode {
+        let perms = match self {
+            Self::Exe | Self::Cwd | Self::Root => {
+                return Mode {
+                    file_type: FileType::Symlink,
+                    perms: 0o777,
+                }
+            }
+            Self::Io
+            | Self::ThreadIo(_)
+            | Self::Environ
+            | Self::Auxv
+            | Self::Personality
+            | Self::Syscall
+            | Self::Stack
+            | Self::Mountstats
+            | Self::KsmMergingPages
+            | Self::KsmStat => 0o400,
+            Self::ClearRefs => 0o200,
+            Self::Sched
+            | Self::OomAdj
+            | Self::OomScoreAdj
+            | Self::CoredumpFilter
+            | Self::Loginuid => 0o644,
+            // Open to all: the read and the write check `CAP_SYS_NICE`.
+            Self::TimerslackNs => 0o666,
+            _ => 0o444,
+        };
+        Mode {
+            file_type: FileType::File,
+            perms,
+        }
+    }
+
+    /// `proc_mounts_operations` and its two siblings: `.poll = mounts_poll`.
+    const fn polls_mounts(self) -> bool {
+        matches!(self, Self::Mountinfo | Self::Mounts | Self::Mountstats)
+    }
+}
+
+/// Where a file is: in `/proc/<pid>/`, in `/proc/<pid>/task/<tid>/`, or both.
+const PROCESS: u8 = 1;
+const THREAD: u8 = 2;
+const BOTH: u8 = PROCESS | THREAD;
+
+/// `tgid_base_stuff` and `tid_base_stuff` (`fs/proc/base.c`) as far as they are
+/// [`PidExtFile`]s.
+const EXT_FILES: &[(&str, PidExtField, u8)] = &[
+    ("environ", PidExtField::Environ, BOTH),
+    ("auxv", PidExtField::Auxv, BOTH),
+    ("personality", PidExtField::Personality, BOTH),
+    ("limits", PidExtField::Limits, BOTH),
+    ("sched", PidExtField::Sched, BOTH),
+    ("syscall", PidExtField::Syscall, BOTH),
+    ("statm", PidExtField::Statm, BOTH),
+    ("children", PidExtField::Children, THREAD),
+    ("cwd", PidExtField::Cwd, BOTH),
+    ("root", PidExtField::Root, BOTH),
+    ("exe", PidExtField::Exe, BOTH),
+    ("mounts", PidExtField::Mounts, BOTH),
+    ("mountinfo", PidExtField::Mountinfo, BOTH),
+    ("mountstats", PidExtField::Mountstats, PROCESS),
+    ("clear_refs", PidExtField::ClearRefs, BOTH),
+    ("wchan", PidExtField::Wchan, BOTH),
+    ("stack", PidExtField::Stack, BOTH),
+    ("schedstat", PidExtField::Schedstat, BOTH),
+    ("cgroup", PidExtField::Cgroup, BOTH),
+    ("cpu_resctrl_groups", PidExtField::CpuResctrlGroups, BOTH),
+    ("oom_score", PidExtField::OomScore, BOTH),
+    ("oom_adj", PidExtField::OomAdj, BOTH),
+    ("oom_score_adj", PidExtField::OomScoreAdj, BOTH),
+    ("loginuid", PidExtField::Loginuid, BOTH),
+    ("sessionid", PidExtField::Sessionid, BOTH),
+    ("coredump_filter", PidExtField::CoredumpFilter, PROCESS),
+    ("io", PidExtField::Io, BOTH),
+    ("timerslack_ns", PidExtField::TimerslackNs, PROCESS),
+    ("arch_status", PidExtField::ArchStatus, BOTH),
+    ("ksm_merging_pages", PidExtField::KsmMergingPages, BOTH),
+    ("ksm_stat", PidExtField::KsmStat, BOTH),
+];
+
+/// Names of the files in both directories that other nodes serve.
+const OTHER_FILES: &[&str] = &[
+    "status",
+    "comm",
+    "cmdline",
+    "stat",
+    "maps",
+    "numa_maps",
+    "mem",
+    "smaps",
+    "smaps_rollup",
+    "pagemap",
+    "uid_map",
+    "gid_map",
+    "projid_map",
+    "setgroups",
+];
+
+/// Subdirectories of both.
+pub(super) const DIRS: &[&str] = &["fd", "fdinfo", "ns", "net", "attr"];
+
+/// The mode of the subdirectory `name` of a process or a thread.
+pub(super) fn dir_perms(name: &str) -> u16 {
+    match name {
+        "fd" => 0o500,
+        "ns" => 0o511,
+        _ => 0o555,
+    }
+}
+
+/// What the directory of a process, or of a thread, lists.
+pub(super) fn list_dir(thread: bool) -> impl Iterator<Item = DirEntry> {
+    let place = if thread { THREAD } else { PROCESS };
+    let ext = EXT_FILES
+        .iter()
+        .filter(move |(_, _, places)| places & place != 0)
+        .map(|&(name, field, _)| (name, field.mode().file_type));
+    let others = OTHER_FILES.iter().map(|&name| (name, FileType::File));
+    let dirs = DIRS.iter().map(|&name| (name, FileType::Dir));
+    let task = (!thread).then_some(("task", FileType::Dir));
+    others
+        .chain(ext)
+        .chain(dirs)
+        .chain(task)
+        .map(|(name, file_type)| DirEntry {
+            name: name.into(),
+            file_type,
+        })
+}
+
+/// A single extended per-pid file.
 #[derive(Debug)]
 pub struct PidExtFile {
+    /// The process, by its outer pid: what its threads share.
     pub pid: u64,
+    /// The thread that the directory names, by its outer tid. The pid for the
+    /// main thread.
+    task: u64,
     pub field: PidExtField,
-    /// `/proc/<pid>/<name>`'s inode, set by `lookup_pid_ext` (0 for a node
-    /// built directly, which only tests do).
+    /// The inode, set by [`Self::lookup`] (0 for a node built directly, which
+    /// only tests do).
     ino: u64,
     mountinfo_generation: AtomicU64,
     io_source: Option<Arc<dyn super::IoSource>>,
+    mm: BoundMm,
+    /// `file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN)`. `None` before
+    /// open(2), when it is the caller that counts.
+    opened_by_admin: Option<bool>,
 }
 
 impl PidExtFile {
-    pub(super) fn thread_io(pid: u64, outer_tid: u64, ino: u64) -> Self {
-        let mut file = Self::new(pid, PidExtField::ThreadIo(outer_tid));
-        file.ino = ino;
-        file
+    pub fn new(pid: u64, field: PidExtField) -> Self {
+        Self::of_task(pid, pid, field, 0)
     }
 
-    pub fn new(pid: u64, field: PidExtField) -> Self {
+    fn of_task(pid: u64, task: u64, field: PidExtField, ino: u64) -> Self {
+        let bind_io = |thread| {
+            super::IO_ACCOUNTING_HOOK
+                .get()
+                .and_then(|bind| bind(pid, thread))
+        };
         Self {
             pid,
+            task,
             field,
-            ino: 0,
+            ino,
             io_source: match field {
-                PidExtField::Io => super::IO_ACCOUNTING_HOOK
-                    .get()
-                    .and_then(|bind| bind(pid, None)),
-                PidExtField::ThreadIo(tid) => super::IO_ACCOUNTING_HOOK
-                    .get()
-                    .and_then(|bind| bind(pid, Some(tid))),
+                PidExtField::Io => bind_io(None),
+                PidExtField::ThreadIo(tid) => bind_io(Some(tid)),
                 _ => None,
             },
-            mountinfo_generation: AtomicU64::new(hook_ns_mountinfo_generation(pid)),
+            mountinfo_generation: AtomicU64::new(if field.polls_mounts() {
+                hook_ns_mountinfo_generation(task)
+            } else {
+                0
+            }),
+            mm: BoundMm::new(),
+            opened_by_admin: None,
         }
     }
+
+    /// The file `name` of thread `task` of process `pid` with inode `ino`.
+    /// `thread`: in `task/<tid>/`, not in `/proc/<pid>/`.
+    pub(super) fn lookup(pid: u64, task: u64, name: &str, ino: u64, thread: bool) -> Option<Self> {
+        let place = if thread { THREAD } else { PROCESS };
+        let &(_, mut field, _) = EXT_FILES
+            .iter()
+            .find(|(known, _, places)| *known == name && places & place != 0)?;
+        if field == PidExtField::Io && (thread || task != pid) {
+            field = PidExtField::ThreadIo(task);
+        }
+        Some(Self::of_task(pid, task, field, ino))
+    }
+
+    /// The bytes of a read. The file positions of all these are into the text.
+    fn render(&self) -> Result<Vec<u8>, FsError> {
+        let (pid, task) = (self.pid, self.task);
+        // `proc_single_show`: "task = get_pid_task(pid, PIDTYPE_PID); if
+        // (!task) return -ESRCH", and the same at the start of the others.
+        if !ops()?.exists(task) {
+            return Err(FsError::NoSuchProcess);
+        }
+        let text = match self.field {
+            PidExtField::Io | PidExtField::ThreadIo(_) => format_io(
+                self.io_source
+                    .as_ref()
+                    .ok_or(FsError::NoSuchProcess)?
+                    .snapshot()?,
+            ),
+            PidExtField::Sched => render_sched(pid, task),
+            PidExtField::Schedstat => render_schedstat(task),
+            PidExtField::Stack => {
+                let admin = match self.opened_by_admin {
+                    Some(admin) => admin,
+                    None => ops()?.sys_admin(),
+                };
+                if !admin {
+                    return Err(FsError::PermissionDenied);
+                }
+                may_trace(task)?;
+                render_stack(task)
+            }
+            PidExtField::Wchan => {
+                if !ops()?.may_access(task) {
+                    return Ok(b"0".to_vec());
+                }
+                render_wchan(task)
+            }
+            PidExtField::Syscall => {
+                may_trace(task)?;
+                render_syscall(task)
+            }
+            PidExtField::Environ => return Ok(hook_environ(pid)),
+            PidExtField::Auxv => return Ok(hook_auxv(pid)),
+            PidExtField::Limits => render_limits(pid),
+            PidExtField::OomScore => format!("{}\n", hook_oom_score(task)),
+            PidExtField::OomScoreAdj => format!("{}\n", hook_oom_adj_get(task)),
+            PidExtField::OomAdj => format!("{}\n", oom_adj_of(hook_oom_adj_get(task))),
+            // `timerslack_ns_show` fails the read itself (EPERM), not with an
+            // empty body.
+            PidExtField::TimerslackNs => format!("{}\n", super::hook_timerslack_get(pid)?),
+            PidExtField::CoredumpFilter => format!("{:08x}\n", hook_coredump_get(task)),
+            PidExtField::Mountinfo => render_mountinfo(task),
+            PidExtField::Mountstats => render_mountstats(task),
+            PidExtField::Mounts => render_mounts(task),
+            PidExtField::Personality => {
+                may_trace(task)?;
+                format!("{:08x}\n", super::hook_personality(task))
+            }
+            PidExtField::Cgroup => return Ok(render_cgroup(pid)),
+            // `proc_loginuid_read` and `proc_sessionid_read`: "%u", no newline.
+            PidExtField::Loginuid => ops()?.audit(task)?.0.to_string(),
+            PidExtField::Sessionid => ops()?.audit(task)?.1.to_string(),
+            PidExtField::Statm => render_statm(pid),
+            PidExtField::KsmMergingPages | PidExtField::KsmStat => render_ksm(pid, self.field),
+            PidExtField::Children => {
+                // `children_seq_show`: "%d ", and no newline.
+                let mut text = String::new();
+                for child in ops()?.children(task) {
+                    super::put_decimal(&mut text, child);
+                    text.push(' ');
+                }
+                text
+            }
+            // `proc_clear_refs_operations` has no read.
+            PidExtField::ClearRefs => return Err(FsError::InvalidData),
+            PidExtField::ArchStatus => ops()?.arch_status(task),
+            PidExtField::CpuResctrlGroups => ops()?.resctrl_groups(task)?,
+            // read() returns the target, which is what sys_readlink asks for.
+            // `proc_pid_readlink` and `proc_pid_get_link`:
+            // `proc_fd_access_allowed(inode)` first, else -EACCES.
+            PidExtField::Exe | PidExtField::Cwd | PidExtField::Root => {
+                may_access(task)?;
+                match self.field {
+                    PidExtField::Exe => hook_exe_path(pid).unwrap_or_default(),
+                    PidExtField::Cwd => hook_cwd_path(task).unwrap_or_default(),
+                    _ => hook_root_path(task).unwrap_or_else(|| "/".to_string()),
+                }
+            }
+        };
+        Ok(text.into_bytes())
+    }
+
+    fn store(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        match self.field {
+            PidExtField::OomScoreAdj => {
+                let (value, taken) = parse_numbuf(buf, 0)?;
+                if !(-1000..=1000).contains(&value) {
+                    return Err(FsError::InvalidData);
+                }
+                hook_oom_adj_set(self.task, value as i16)?;
+                Ok(taken)
+            }
+            PidExtField::OomAdj => {
+                let (value, taken) = parse_numbuf(buf, 0)?;
+                if !(-17..=15).contains(&value) {
+                    return Err(FsError::InvalidData);
+                }
+                // "Scale /proc/pid/oom_score_adj appropriately ensuring that a
+                // maximum value is always attainable."
+                let score = if value == 15 { 1000 } else { value * 1000 / 17 };
+                ops()?.set_oom_adj_legacy(self.task, score as i16)?;
+                Ok(taken)
+            }
+            PidExtField::TimerslackNs => {
+                super::hook_timerslack_set(self.pid, parse_unsigned(buf, 10)?)?;
+                Ok(buf.len())
+            }
+            PidExtField::CoredumpFilter => {
+                let bits =
+                    u32::try_from(parse_unsigned(buf, 0)?).map_err(|_| FsError::InvalidData)?;
+                hook_coredump_set(self.task, bits)?;
+                Ok(buf.len())
+            }
+            PidExtField::Loginuid => {
+                // Whose the file is comes before what is written to it.
+                ops()?.may_set_loginuid(self.task)?;
+                if offset != 0 {
+                    return Err(FsError::InvalidData);
+                }
+                let uid =
+                    u32::try_from(parse_unsigned(buf, 10)?).map_err(|_| FsError::InvalidData)?;
+                ops()?.set_loginuid(self.task, uid)?;
+                Ok(buf.len())
+            }
+            PidExtField::ClearRefs => super::task_mmu::write_clear_refs(self.task, buf),
+            // `sched_write`: "proc_sched_set_task(p)", which clears the
+            // schedstat counters. NARF keeps none of them.
+            PidExtField::Sched if ops()?.exists(self.task) => Ok(buf.len()),
+            PidExtField::Sched => Err(FsError::NoSuchProcess),
+            // `vfs_write` of a file without a write.
+            _ => Err(FsError::InvalidData),
+        }
+    }
+}
+
+/// `oom_adj_read`'s conversion.
+fn oom_adj_of(score: i16) -> i32 {
+    if score == 1000 {
+        return 15;
+    }
+    (i32::from(score) * 17 / 1000).min(15)
+}
+
+/// `simple_strtoull` and its signed callers: the digits of `text` in `base`,
+/// or in the base that their prefix names for 0.
+fn parse_digits(text: &str, base: u32) -> Result<u64, FsError> {
+    let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
+    let (digits, base) = match (base, hex) {
+        (0 | 16, Some(hex)) => (hex, 16),
+        (0, None) if text.len() > 1 && text.starts_with('0') => (&text[1..], 8),
+        (0, None) => (text, 10),
+        (base, _) => (text, base),
+    };
+    if digits.starts_with(['+', '-']) {
+        return Err(FsError::InvalidData);
+    }
+    u64::from_str_radix(digits, base).map_err(|_| FsError::InvalidData)
+}
+
+/// `kstrtoull_from_user(buf, count, base)`: one newline may end it.
+fn parse_unsigned(buf: &[u8], base: u32) -> Result<u64, FsError> {
+    let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    parse_digits(text.strip_prefix('+').unwrap_or(text), base)
+}
+
+/// `kstrtoint(strstrip(buffer), base)` after a copy of at most `PROC_NUMBUF - 1`
+/// bytes, and how many bytes that were: what the write returns.
+pub(super) fn parse_numbuf(buf: &[u8], base: u32) -> Result<(i32, usize), FsError> {
+    let taken = &buf[..buf.len().min(12)];
+    let text = taken.split(|&byte| byte == 0).next().unwrap_or(&[]);
+    let text = core::str::from_utf8(text.trim_ascii()).map_err(|_| FsError::InvalidData)?;
+    let value = match text.strip_prefix('-') {
+        Some(digits) => parse_digits(digits, base).map(|value| -i128::from(value)),
+        None => parse_digits(text.strip_prefix('+').unwrap_or(text), base).map(i128::from),
+    }?;
+    let value = i32::try_from(value).map_err(|_| FsError::InvalidData)?;
+    Ok((value, taken.len()))
 }
 
 impl FileOps for PidExtFile {
@@ -149,11 +498,26 @@ impl FileOps for PidExtFile {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::proc_attrs()
     }
+
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        let mut file = Self::of_task(self.pid, self.task, self.field, self.ino);
+        match self.field {
+            // `environ_open` and `auxv_open`: `__mem_open(.., PTRACE_MODE_READ)`.
+            PidExtField::Environ | PidExtField::Auxv => file.mm.open(self.task)?,
+            PidExtField::Stack => file.opened_by_admin = Some(ops()?.sys_admin()),
+            // `proc_mounts_operations`: the cursor of the poll is the open
+            // file's.
+            field if field.polls_mounts() => {}
+            _ => return Ok(None),
+        }
+        Ok(Some(Arc::new(file)))
+    }
+
     fn poll_readiness(&self) -> u32 {
-        if !matches!(self.field, PidExtField::Mountinfo) {
+        if !self.field.polls_mounts() {
             return crate::POLL_IN | crate::POLL_OUT;
         }
-        let current = hook_ns_mountinfo_generation(self.pid);
+        let current = hook_ns_mountinfo_generation(self.task);
         let observed = self.mountinfo_generation.load(Ordering::Acquire);
         // mountinfo remains an ordinary readable proc file. Linux's
         // mounts_poll() reports EPOLLIN|EPOLLRDNORM, but not EPOLLOUT: a
@@ -181,7 +545,7 @@ impl FileOps for PidExtFile {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<core::task::Poll<u32>> {
-        if matches!(self.field, PidExtField::Mountinfo) {
+        if self.field.polls_mounts() {
             return Some(crate::MOUNTINFO_WAIT.arm(id, interest, waker, || self.poll_readiness()));
         }
         Some(match self.poll_readiness() & interest {
@@ -196,7 +560,7 @@ impl FileOps for PidExtFile {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<u32> {
-        if matches!(self.field, PidExtField::Mountinfo) {
+        if self.field.polls_mounts() {
             return Some(
                 crate::MOUNTINFO_WAIT.arm_persistent(id, interest, waker, || self.poll_readiness()),
             );
@@ -205,109 +569,37 @@ impl FileOps for PidExtFile {
     }
 
     fn disarm_readiness(&self, id: u64) -> bool {
-        if matches!(self.field, PidExtField::Mountinfo) {
+        if self.field.polls_mounts() {
             crate::MOUNTINFO_WAIT.disarm(id);
         }
         true
     }
 
     fn acknowledge_poll_readiness(&self, readiness: u32) -> u32 {
-        if matches!(self.field, PidExtField::Mountinfo)
-            && readiness & (crate::POLL_PRI | crate::POLL_ERR) != 0
-        {
+        if self.field.polls_mounts() && readiness & (crate::POLL_PRI | crate::POLL_ERR) != 0 {
             // `proc_mounts_poll()`'s namespace sequence is per open file.
             // The poll or epoll instance that returns this event advances its
             // cursor; a parent epoll merely querying a nested monitor must
             // leave the edge available for the monitor to drain.
             self.mountinfo_generation
-                .store(hook_ns_mountinfo_generation(self.pid), Ordering::Release);
+                .store(hook_ns_mountinfo_generation(self.task), Ordering::Release);
             return crate::POLL_PRI | crate::POLL_ERR;
         }
         0
     }
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let pid = self.pid;
-        let field = self.field;
         Box::pin(async move {
-            if matches!(field, PidExtField::Io | PidExtField::ThreadIo(_)) {
-                let io = self
-                    .io_source
-                    .as_ref()
-                    .ok_or(FsError::NoSuchProcess)?
-                    .snapshot()?;
-                return slice_read(format_io(io).as_bytes(), offset, buf);
+            let bytes = self.render()?;
+            // Rendered first: what another mm showed is not passed on.
+            if !self.mm.still(self.task) {
+                return Ok(0);
             }
-            if let PidExtField::TimerslackNs = field {
-                // `timerslack_ns_show` fails the read itself (EPERM), not
-                // with an empty body.
-                let ns = super::hook_timerslack_get(pid)?;
-                return slice_read(format!("{}\n", ns).as_bytes(), offset, buf);
-            }
-            let bytes = render_ext(pid, field);
             slice_read(&bytes, offset, buf)
         })
     }
-    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let pid = self.pid;
-        let field = self.field;
-        Box::pin(async move {
-            match field {
-                PidExtField::OomScoreAdj => {
-                    let s = core::str::from_utf8(buf.trim_ascii_end())
-                        .map_err(|_| FsError::InvalidData)?;
-                    let val: i32 = s.parse().map_err(|_| FsError::InvalidData)?;
-                    // Linux: range -1000..=1000; reject out-of-range.
-                    if !(-1000..=1000).contains(&val) {
-                        return Err(FsError::InvalidData);
-                    }
-                    hook_oom_adj_set(pid, val as i16).map_err(|_| FsError::InvalidData)?;
-                    Ok(buf.len())
-                }
-                PidExtField::TimerslackNs => {
-                    // `kstrtoull_from_user(buf, count, 10, &slack_ns)`.
-                    let s = core::str::from_utf8(buf.trim_ascii_end())
-                        .map_err(|_| FsError::InvalidData)?;
-                    let ns: u64 = s.parse().map_err(|_| FsError::InvalidData)?;
-                    super::hook_timerslack_set(pid, ns)?;
-                    Ok(buf.len())
-                }
-                PidExtField::CoredumpFilter => {
-                    let s = core::str::from_utf8(buf.trim_ascii_end())
-                        .map_err(|_| FsError::InvalidData)?;
-                    let stripped = s
-                        .strip_prefix("0x")
-                        .or_else(|| s.strip_prefix("0X"))
-                        .unwrap_or(s);
-                    let bits =
-                        u32::from_str_radix(stripped, 16).map_err(|_| FsError::InvalidData)?;
-                    hook_coredump_set(pid, bits).map_err(|_| FsError::InvalidData)?;
-                    Ok(buf.len())
-                }
-                PidExtField::Loginuid => {
-                    // systemd-logind writes the session's login uid. Accept and
-                    // record it; u32::MAX clears it back to "unset".
-                    let s = core::str::from_utf8(buf.trim_ascii_end())
-                        .map_err(|_| FsError::InvalidData)?;
-                    let uid: u32 = s.parse().map_err(|_| FsError::InvalidData)?;
-                    loginuid_set(pid, uid);
-                    Ok(buf.len())
-                }
-                PidExtField::Setgroups => {
-                    // user-ns "allow"/"deny". NARF has no per-ns setgroups gate
-                    // yet, so accept a well-formed value as a no-op rather than
-                    // failing the write (systemd/newuidmap expect success).
-                    let s = core::str::from_utf8(buf.trim_ascii_end())
-                        .map_err(|_| FsError::InvalidData)?;
-                    if s == "allow" || s == "deny" {
-                        Ok(buf.len())
-                    } else {
-                        Err(FsError::InvalidData)
-                    }
-                }
-                _ => Err(FsError::ReadOnly),
-            }
-        })
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move { self.store(offset, buf) })
     }
     fn truncate<'a>(&'a self, _len: u64) -> FsFuture<'a, ()> {
         // These procfs pseudo-files hold a single small value, not sized
@@ -323,91 +615,12 @@ impl FileOps for PidExtFile {
         Box::pin(async move { Ok(()) })
     }
     fn stat(&self) -> Stat {
-        // Magic symlinks [[proc-magic-links]] must report S_IFLNK so that
-        // sys_readlink and the VFS walker treat them correctly. Linux reports
-        // st_size == 0 for procfs magic links; readlink uses the caller's
-        // buffer length and does not depend on this hint.
-        match self.field {
-            PidExtField::Exe => {
-                return Stat {
-                    size: 0,
-                    blocks: 0,
-                    mode: Mode {
-                        file_type: FileType::Symlink,
-                        perms: 0o777,
-                    },
-                    mtime_cycles: 0,
-                };
-            }
-            PidExtField::Cwd => {
-                return Stat {
-                    size: 0,
-                    blocks: 0,
-                    mode: Mode {
-                        file_type: FileType::Symlink,
-                        perms: 0o777,
-                    },
-                    mtime_cycles: 0,
-                };
-            }
-            PidExtField::Root => {
-                return Stat {
-                    size: 0,
-                    blocks: 0,
-                    mode: Mode {
-                        file_type: FileType::Symlink,
-                        perms: 0o777,
-                    },
-                    mtime_cycles: 0,
-                };
-            }
-            _ => {}
-        }
-        if let PidExtField::TimerslackNs = self.field {
-            // `REG("timerslack_ns", S_IRUGO|S_IWUGO, ...)`: open to all; the
-            // read and write check `CAP_SYS_NICE` for another task.
-            return Stat {
-                size: 0,
-                blocks: 0,
-                mode: Mode {
-                    file_type: FileType::File,
-                    perms: 0o666,
-                },
-                mtime_cycles: 0,
-            };
-        }
-        if matches!(
-            self.field,
-            PidExtField::Io
-                | PidExtField::ThreadIo(_)
-                | PidExtField::KsmMergingPages
-                | PidExtField::KsmStat
-        ) {
-            return Stat {
-                size: 0,
-                blocks: 0,
-                mode: Mode {
-                    file_type: FileType::File,
-                    perms: 0o400,
-                },
-                mtime_cycles: 0,
-            };
-        }
-        let writable = matches!(
-            self.field,
-            PidExtField::OomScoreAdj
-                | PidExtField::CoredumpFilter
-                | PidExtField::Loginuid
-                | PidExtField::Setgroups
-        );
+        // Linux reports st_size == 0 for procfs magic links too; readlink uses
+        // the caller's buffer length and does not depend on this hint.
         Stat {
             size: 0,
             blocks: 0,
-            mode: if writable {
-                Mode::FILE_RW
-            } else {
-                Mode::FILE_RO
-            },
+            mode: self.field.mode(),
             mtime_cycles: 0,
         }
     }
@@ -424,128 +637,25 @@ impl FileOps for PidExtFile {
     }
 }
 
-/// Look up an extended per-pid file by `name` for `pid`.  Returns
-/// `None` when the name is unknown — the caller falls through or
-/// returns an error.
+/// `/proc/<pid>/<name>` of a process.
 pub fn lookup_pid_ext(pid: u64, name: &str) -> Option<PidExtFile> {
-    let field = match name {
-        "io" => PidExtField::Io,
-        "sched" => PidExtField::Sched,
-        "schedstat" => PidExtField::Schedstat,
-        "stack" => PidExtField::Stack,
-        "wchan" => PidExtField::Wchan,
-        "syscall" => PidExtField::Syscall,
-        "environ" => PidExtField::Environ,
-        "auxv" => PidExtField::Auxv,
-        "limits" => PidExtField::Limits,
-        "oom_score" => PidExtField::OomScore,
-        "oom_score_adj" => PidExtField::OomScoreAdj,
-        "timerslack_ns" => PidExtField::TimerslackNs,
-        "coredump_filter" => PidExtField::CoredumpFilter,
-        "mountinfo" => PidExtField::Mountinfo,
-        "mountstats" => PidExtField::Mountstats,
-        "mounts" => PidExtField::Mounts,
-        "personality" => PidExtField::Personality,
-        "cgroup" => PidExtField::Cgroup,
-        "statm" => PidExtField::Statm,
-        "ksm_merging_pages" => PidExtField::KsmMergingPages,
-        "ksm_stat" => PidExtField::KsmStat,
-        "loginuid" => PidExtField::Loginuid,
-        "sessionid" => PidExtField::Sessionid,
-        "setgroups" => PidExtField::Setgroups,
-        // Magic symlinks [[proc-magic-links]].
-        "exe" => PidExtField::Exe,
-        "cwd" => PidExtField::Cwd,
-        "root" => PidExtField::Root,
-        _ => return None,
-    };
-    let mut file = PidExtFile::new(pid, field);
-    file.ino = pid_entry_ino(pid, name);
-    Some(file)
+    PidExtFile::lookup(pid, pid, name, pid_entry_ino(pid, name), false)
 }
 
 // ── Renderers ───────────────────────────────────────────────────────
 
-fn render_ext(pid: u64, field: PidExtField) -> Vec<u8> {
-    match field {
-        PidExtField::Io | PidExtField::ThreadIo(_) => unreachable!("I/O uses a fallible read"),
-        PidExtField::Sched => render_sched(pid).into_bytes(),
-        PidExtField::Schedstat => render_schedstat(pid).into_bytes(),
-        PidExtField::Stack => render_stack(pid).into_bytes(),
-        PidExtField::Wchan => render_wchan(pid).into_bytes(),
-        PidExtField::Syscall => render_syscall(pid).into_bytes(),
-        PidExtField::Environ => hook_environ(pid),
-        PidExtField::Auxv => hook_auxv(pid),
-        PidExtField::Limits => render_limits(pid).into_bytes(),
-        PidExtField::OomScore => {
-            let score = hook_oom_score(pid);
-            format!("{}\n", score).into_bytes()
-        }
-        PidExtField::OomScoreAdj => {
-            let adj = hook_oom_adj_get(pid);
-            format!("{}\n", adj).into_bytes()
-        }
-        PidExtField::TimerslackNs => match super::hook_timerslack_get(pid) {
-            Ok(ns) => format!("{}\n", ns).into_bytes(),
-            Err(_) => Vec::new(),
-        },
-        PidExtField::CoredumpFilter => {
-            let bits = hook_coredump_get(pid);
-            format!("{:x}\n", bits).into_bytes()
-        }
-        PidExtField::Mountinfo => render_mountinfo(pid).into_bytes(),
-        PidExtField::Mountstats => render_mountstats(pid).into_bytes(),
-        PidExtField::Mounts => render_mounts(pid).into_bytes(),
-        // `fs/proc/base.c::proc_pid_personality` — `seq_printf("%08x\n",
-        // task->personality)`. The constant zero here reported PER_LINUX with
-        // no flags for every task, including one that had just set
-        // ADDR_NO_RANDOMIZE, so `setarch -R` and anything reading this file
-        // back (debuggers, reproducer harnesses) could not see the request.
-        PidExtField::Personality => format!("{:08x}\n", super::hook_personality(pid)).into_bytes(),
-        PidExtField::Loginuid => {
-            // Linux emits the raw uid, or the u32 sentinel (4294967295) when
-            // unset. NARF stores per-pid; default = unset.
-            let v = loginuid_get(pid);
-            match v {
-                Some(uid) => format!("{}\n", uid).into_bytes(),
-                None => b"4294967295\n".to_vec(),
-            }
-        }
-        PidExtField::Sessionid => {
-            // Audit session id: the u32 sentinel means "no session", which is
-            // the correct answer until systemd-logind assigns one.
-            b"4294967295\n".to_vec()
-        }
-        PidExtField::Setgroups => {
-            // user-ns setgroups policy. Default "allow" (matches a fresh ns
-            // before anyone writes "deny").
-            b"allow\n".to_vec()
-        }
-        PidExtField::Statm => render_statm(pid).into_bytes(),
-        PidExtField::KsmMergingPages | PidExtField::KsmStat => render_ksm(pid, field).into_bytes(),
-        // Magic symlinks — read() returns the target path verbatim so
-        // that sys_readlink (which calls file.read()) gets the string.
-        // [[proc-magic-links]] stat() reports S_IFLNK (see PidExtFile::stat).
-        PidExtField::Exe => hook_exe_path(pid).unwrap_or_default().into_bytes(),
-        PidExtField::Cwd => hook_cwd_path(pid).unwrap_or_default().into_bytes(),
-        PidExtField::Root => hook_root_path(pid)
-            .unwrap_or_else(|| "/".to_string())
-            .into_bytes(),
-        PidExtField::Cgroup => {
-            // Linux v2 shape: "0::<path>\n". With the cgroup feature
-            // this reports the process's real cgroup; otherwise the
-            // single default hierarchy (no cgroups present).
-            #[cfg(feature = "cgroup")]
-            {
-                // Render relative to the READER's cgroup namespace (Linux
-                // semantics), not the target's — see proc_pid_cgroup.
-                crate::cgroupfs::proc_pid_cgroup(pid, crate::procfs::current_outer_pid())
-            }
-            #[cfg(not(feature = "cgroup"))]
-            {
-                b"0::/\n".to_vec()
-            }
-        }
+/// Linux v2 shape: "0::<path>\n". With the cgroup feature this reports the
+/// process's real cgroup, relative to the READER's cgroup namespace; otherwise
+/// the single default hierarchy (no cgroups present).
+fn render_cgroup(pid: u64) -> Vec<u8> {
+    #[cfg(feature = "cgroup")]
+    {
+        crate::cgroupfs::proc_pid_cgroup(pid, crate::procfs::current_outer_pid())
+    }
+    #[cfg(not(feature = "cgroup"))]
+    {
+        let _ = pid;
+        b"0::/\n".to_vec()
     }
 }
 
@@ -578,98 +688,100 @@ fn format_io(io: super::ProcessIo) -> String {
     s
 }
 
-/// `/proc/<pid>/sched` — scheduler statistics for a task.
-///
-/// Linux ref: `fs/proc/array.c:sched_show_task` → `kernel/sched/debug.c:
-/// proc_sched_show_task`. The numbers NARF keeps per task are real:
-/// `se.sum_exec_runtime` is its on-CPU time and the two switch counters are
-/// the slices it completed, split by whether the slice ended in a park.
-///
-/// LINUX-GAP: the PLL of the fair scheduler's own bookkeeping —
-/// `se.statistics.wait_*` / `sleep_*` / `block_*`, `se.avg.*` (PELT),
-/// `se.nr_migrations`, `clock-delta` — has no NARF equivalent to read.
-/// NARF's executor does not timestamp a task's time on the ready queue and
-/// keeps no per-entity load average, so those lines report zero rather than
-/// a number no code computed. They are reported at all because the file's
-/// shape is what `sched_show_task` consumers parse.
-fn render_sched(pid: u64) -> String {
-    let comm = task_info(pid, super::TaskInfoQuery::Basic)
-        .map(|i| i.comm)
-        .unwrap_or_else(|| format!("task-{}", pid));
-    let sched = super::hook_sched_snapshot(pid);
-    let nice = hook_nice(pid);
-    let run_ms = sched.run_ns as f64 / 1_000_000.0;
-    let mut s = String::new();
-    let _ = writeln!(s, "{} ({}, #threads: 1)", comm, pid);
-    let _ = writeln!(
-        s,
-        "-------------------------------------------------------------------"
-    );
-    let _ = writeln!(s, "se.exec_start                      : {:18.6}", run_ms);
-    let _ = writeln!(s, "se.sum_exec_runtime                : {:18.6}", run_ms);
-    for field in [
-        "se.statistics.wait_start",
-        "se.statistics.sleep_start",
-        "se.statistics.block_start",
-        "se.statistics.sleep_max",
-        "se.statistics.block_max",
-        "se.statistics.exec_max",
-        "se.statistics.slice_max",
-        "se.statistics.wait_max",
-        "se.statistics.wait_sum",
-    ] {
-        let _ = writeln!(s, "{:35}:          0.000000", field);
+/// `kernel/sched/core.c::sched_prio_to_weight`, from nice -20 to 19.
+const PRIO_TO_WEIGHT: [u64; 40] = [
+    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916, 9548, 7620, 6100, 4904,
+    3906, 3121, 2501, 1991, 1586, 1277, 1024, 820, 655, 526, 423, 335, 272, 215, 172, 137, 110, 87,
+    70, 56, 45, 36, 29, 23, 18, 15,
+];
+
+const SCHED_BATCH: u32 = 3;
+const SCHED_IDLE: u32 = 5;
+const SCHED_DEADLINE: u32 = 6;
+
+/// `set_load_weight`: `scale_load` of the table's entry, or of
+/// `WEIGHT_IDLEPRIO`.
+fn load_weight(priority: &super::ProcPriority) -> u64 {
+    if priority.policy == SCHED_IDLE {
+        return 3 << 10;
     }
-    let _ = writeln!(s, "se.statistics.wait_count           : {:17}", 0);
-    let _ = writeln!(s, "se.statistics.iowait_sum           :          0.000000");
-    let _ = writeln!(s, "se.statistics.iowait_count         : {:17}", 0);
-    let _ = writeln!(s, "se.nr_migrations                   : {:17}", 0);
-    let _ = writeln!(
-        s,
-        "nr_voluntary_switches              : {:17}",
-        sched.voluntary_switches
-    );
-    let _ = writeln!(
-        s,
-        "nr_involuntary_switches            : {:17}",
-        sched.involuntary_switches
-    );
-    // `se.load.weight` for nice 0 is 1024; Linux scales it by the nice level
-    // through `sched_prio_to_weight[]`, which this approximates with the
-    // standard 1.25-per-level ratio the table is built from.
-    let _ = writeln!(
-        s,
-        "se.load.weight                     : {:17}",
-        nice_to_weight(nice)
-    );
-    let _ = writeln!(s, "se.avg.load_sum                    : {:17}", 0);
-    let _ = writeln!(s, "se.avg.util_sum                    : {:17}", 0);
-    let _ = writeln!(s, "se.avg.load_avg                    : {:17}", 0);
-    let _ = writeln!(s, "se.avg.util_avg                    : {:17}", 0);
-    let _ = writeln!(s, "se.avg.last_update_time            : {:17}", 0);
-    let _ = writeln!(
-        s,
-        "policy                             : {:17}",
-        sched.policy
-    );
-    let _ = writeln!(s, "prio                               : {:17}", 20 + nice);
-    let _ = writeln!(s, "clock-delta                        : {:17}", 0);
-    s
+    let row = (priority.nice.clamp(-20, 19) + 20) as usize;
+    PRIO_TO_WEIGHT[row] << 10
 }
 
-/// `kernel/sched/core.c::sched_prio_to_weight[]` — nice 0 is 1024 and each
-/// level is ~1.25x the next, which is how that table is generated.
-fn nice_to_weight(nice: i32) -> u64 {
-    let mut weight = 1024f64;
-    let steps = nice.clamp(-20, 19);
-    for _ in 0..steps.abs() {
-        if steps > 0 {
-            weight /= 1.25;
-        } else {
-            weight *= 1.25;
-        }
+/// `/proc/<pid>/sched`: `kernel/sched/debug.c::proc_sched_show_task`.
+///
+/// The block that `kernel.sched_schedstats` adds is absent, as it is on a Linux
+/// kernel where that is off, and so are the lines of `CONFIG_UCLAMP_TASK` and
+/// `CONFIG_SCHED_CLASS_EXT`, which NARF is without (`sched_setattr` refuses
+/// them too).
+///
+/// LINUX-GAP: `se.avg.*` and the NUMA fault counts read 0. NARF's scheduler
+/// balances by queue length and wake history, and has neither per-entity load
+/// tracking nor fault counts per node to read.
+fn render_sched(pid: u64, task: u64) -> String {
+    let sched = super::hook_sched_snapshot(task);
+    let threads = task_info(pid, super::TaskInfoQuery::Stat).map_or(1, |info| info.num_threads);
+    let visible = super::pid_report(task).unwrap_or(0);
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "{} ({visible}, #threads: {})\n{:-<67}",
+        sched.comm,
+        threads.max(1),
+        ""
+    );
+    let time = |s: &mut String, name: &str, ns: u64| {
+        let _ = writeln!(s, "{name:<45}:{:>14}.{:06}", ns / 1_000_000, ns % 1_000_000);
+    };
+    let count = |s: &mut String, name: &str, value: i64| {
+        let _ = writeln!(s, "{name:<45}:{value:>21}");
+    };
+    let priority = &sched.priority;
+    time(&mut s, "se.exec_start", sched.exec_start_ns);
+    time(&mut s, "se.vruntime", sched.vruntime_ns);
+    time(&mut s, "se.sum_exec_runtime", sched.run_ns);
+    let switches = sched.voluntary_switches + sched.involuntary_switches;
+    for (name, value) in [
+        ("se.nr_migrations", sched.migrations),
+        ("nr_switches", switches),
+        ("nr_voluntary_switches", sched.voluntary_switches),
+        ("nr_involuntary_switches", sched.involuntary_switches),
+        ("se.load.weight", load_weight(priority)),
+        ("se.avg.load_sum", 0),
+        ("se.avg.runnable_sum", 0),
+        ("se.avg.util_sum", 0),
+        ("se.avg.load_avg", 0),
+        ("se.avg.runnable_avg", 0),
+        ("se.avg.util_avg", 0),
+        ("se.avg.last_update_time", 0),
+        ("se.avg.util_est", 0),
+    ] {
+        count(&mut s, name, value as i64);
     }
-    weight as u64
+    count(&mut s, "policy", i64::from(priority.policy));
+    count(&mut s, "prio", i64::from(priority.prio));
+    if priority.policy == SCHED_DEADLINE {
+        count(&mut s, "dl.runtime", sched.dl_runtime_ns as i64);
+        count(&mut s, "dl.deadline", sched.dl_deadline_ns as i64);
+    } else if matches!(priority.policy, 0 | SCHED_BATCH) {
+        count(&mut s, "se.slice", sched.slice_ns as i64);
+    }
+    let start = narf_time::monotonic_ns();
+    let delta = narf_time::monotonic_ns().saturating_sub(start);
+    count(&mut s, "clock-delta", delta as i64);
+    count(&mut s, "mm->numa_scan_seq", 0);
+    count(&mut s, "numa_pages_migrated", 0);
+    count(&mut s, "numa_preferred_nid", -1);
+    count(&mut s, "total_numa_faults", 0);
+    let _ = writeln!(s, "current_node={}, numa_group_id=0", sched.node);
+    for node in 0..sched.nodes {
+        let _ = writeln!(
+            s,
+            "numa_faults node={node} task_private=0 task_shared=0 group_private=0 group_shared=0"
+        );
+    }
+    s
 }
 
 /// `/proc/<pid>/schedstat` — three integers on one line.
@@ -987,23 +1099,19 @@ fn push_mountinfo_row(s: &mut String, row: MountinfoRow<'_>) {
     let _ = writeln!(s, " {}{}", row.super_flags, row.sb_opts);
 }
 
-/// `/proc/<pid>/mountstats` — per-task mount stats.
-///
-/// Linux ref: `fs/proc_namespace.c:show_mountstats`.
-/// NARF doesn't track per-mount I/O stats yet; render the mounts
-/// with zero counters so `mount -v` parsers see valid structure.
-fn render_mountstats(_pid: u64) -> String {
+/// `/proc/<pid>/mountstats`: `fs/proc_namespace.c::show_vfsstat`, without the
+/// statistics that only a filesystem with `show_stats` (NFS) adds.
+fn render_mountstats(task: u64) -> String {
+    use super::{mangle_into, MANGLE_NAME, MANGLE_PATH};
     let mut s = String::new();
-    // `show_vfsstat`: the same device field `show_vfsmnt` prints.
-    for (_, _, path, fs_name, _, _, _, source, _) in crate::registry().list_mountinfo_from("/") {
-        let _ = writeln!(
-            s,
-            "device {} mounted on {} with fstype {}",
-            source, path, fs_name
-        );
-    }
-    if s.is_empty() {
-        let _ = writeln!(s, "device rootfs mounted on / with fstype rootfs");
+    for (path, fs_name, _, source) in super::ns_vfsmnt_rows(task) {
+        s.push_str("device ");
+        mangle_into(&mut s, &source, MANGLE_NAME);
+        s.push_str(" mounted on ");
+        mangle_into(&mut s, &path, MANGLE_PATH);
+        s.push_str(" with fstype ");
+        mangle_into(&mut s, &fs_name, MANGLE_NAME);
+        s.push('\n');
     }
     s
 }
@@ -1021,29 +1129,6 @@ fn render_mounts(pid: u64) -> String {
         let _ = writeln!(s, "rootfs / rootfs rw,relatime 0 0");
     }
     s
-}
-
-/// Per-pid audit login uid store. `None` (absent) ⇒ the unset sentinel.
-/// systemd-logind writes this on session setup; NARF records it so a
-/// subsequent read round-trips.
-static LOGINUID_TABLE: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, u32>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
-
-fn loginuid_get(pid: u64) -> Option<u32> {
-    let g = LOGINUID_TABLE.lock();
-    g.as_ref().and_then(|m| m.get(&pid).copied())
-}
-
-fn loginuid_set(pid: u64, uid: u32) {
-    let mut g = LOGINUID_TABLE.lock();
-    let m = g.get_or_insert_with(alloc::collections::BTreeMap::new);
-    // The u32 sentinel clears the stored value (Linux treats it as "unset").
-    if uid == u32::MAX {
-        m.remove(&pid);
-    } else {
-        m.insert(pid, uid);
-    }
 }
 
 /// `/proc/<pid>/statm` — seven space-separated page-count fields.
@@ -1117,7 +1202,11 @@ fn render_statm_info(info: &super::ProcTaskInfo) -> String {
 /// Linux ref: `fs/proc/fd.c:proc_fd_instantiate`.
 #[derive(Debug)]
 pub struct ProcFdDir {
-    pub pid: u64,
+    /// The process, whose credentials own the directory.
+    pub(super) pid: u64,
+    /// The thread, whose descriptors these are.
+    pub(super) task: u64,
+    pub(super) ino: u64,
 }
 
 /// Single fd pseudo-symlink file — returns the fd backing path as
@@ -1130,31 +1219,27 @@ pub struct ProcFdDir {
 /// descriptor names nothing.
 #[derive(Debug)]
 pub(crate) struct ProcFdFile {
-    pid: u64,
+    task: u64,
     fd: u32,
-}
-
-impl ProcFdDir {
-    fn dir_ino(pid: u64) -> u64 {
-        pid_entry_ino(pid, "fd")
-    }
+    /// `proc_fd_instantiate` → `proc_pid_make_inode`: one inode per
+    /// `/proc/<pid>/fd/<n>` link (the target's identity is what `stat`
+    /// reports once it follows the link).
+    ino: u64,
 }
 
 impl FileOps for ProcFdFile {
     fn ino(&self) -> u64 {
-        // `proc_fd_instantiate` → `proc_pid_make_inode`: one inode per
-        // `/proc/<pid>/fd/<n>` link (the target's identity is what `stat`
-        // reports once it follows the link).
-        proc_pid_ino(ProcFdDir::dir_ino(self.pid), &self.fd.to_string())
+        self.ino
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::proc_attrs()
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let pid = self.pid;
-        let fd = self.fd;
         Box::pin(async move {
-            let path = hook_fd_path(pid, fd).unwrap_or_else(|| "anon_inode:[unknown]".to_string());
+            // `proc_pid_readlink` and `proc_pid_get_link`.
+            may_access(self.task)?;
+            let path = hook_fd_path(self.task, self.fd)
+                .unwrap_or_else(|| "anon_inode:[unknown]".to_string());
             let bytes = path.into_bytes();
             slice_read(&bytes, offset, buf)
         })
@@ -1201,8 +1286,11 @@ impl DirOps for ProcFdDir {
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }
+    fn dir_mode(&self) -> u16 {
+        dir_perms("fd")
+    }
     fn ino(&self) -> u64 {
-        Self::dir_ino(self.pid)
+        self.ino
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::proc_attrs()
@@ -1210,8 +1298,12 @@ impl DirOps for ProcFdDir {
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         let fd: u32 = name.parse().ok()?;
         // Validate the fd exists before returning a file node.
-        hook_fd_path(self.pid, fd)?;
-        Some(Arc::new(ProcFdFile { pid: self.pid, fd }))
+        hook_fd_path(self.task, fd)?;
+        Some(Arc::new(ProcFdFile {
+            task: self.task,
+            fd,
+            ino: proc_pid_ino(self.ino, name),
+        }))
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
         // Enumerate the exact open fd set from the fd-table snapshot hook, so
@@ -1219,7 +1311,7 @@ impl DirOps for ProcFdDir {
         // closed slots. The hook returns fd numbers ascending; each becomes a
         // symlink entry whose target is resolved on lookup via the fd-path
         // hook.
-        let fds = hook_fd_list(self.pid).unwrap_or_default();
+        let fds = hook_fd_list(self.task).unwrap_or_default();
         let mut entries: Vec<DirEntry> = Vec::with_capacity(fds.len());
         for n in fds {
             entries.push(DirEntry {
@@ -1230,7 +1322,7 @@ impl DirOps for ProcFdDir {
         Box::new(entries.into_iter())
     }
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
-        let entries = readdir_fds(self.pid, FileType::Symlink, pos, max);
+        let entries = readdir_fds(self.task, FileType::Symlink, pos, max);
         Box::pin(async move { Ok(entries) })
     }
 }
@@ -1242,7 +1334,9 @@ impl DirOps for ProcFdDir {
 /// Linux ref: `fs/proc/fd.c:proc_fdinfo_instantiate`.
 #[derive(Debug)]
 pub struct ProcFdInfoDir {
-    pub pid: u64,
+    pub(super) pid: u64,
+    pub(super) task: u64,
+    pub(super) ino: u64,
 }
 
 /// Single fdinfo file. Renders Linux's baseline `pos`, `flags`, `mnt_id`,
@@ -1251,19 +1345,20 @@ pub struct ProcFdInfoDir {
 /// Linux ref: `fs/proc/fd.c:seq_show_fdinfo`.
 #[derive(Debug)]
 struct ProcFdInfoFile {
-    pid: u64,
+    task: u64,
     fd: u32,
+    ino: u64,
 }
 
 impl FileOps for ProcFdInfoFile {
     fn ino(&self) -> u64 {
-        proc_pid_ino(pid_entry_ino(self.pid, "fdinfo"), &self.fd.to_string())
+        self.ino
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::proc_attrs()
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let pid = self.pid;
+        let pid = self.task;
         let fd = self.fd;
         Box::pin(async move {
             let mut s = String::new();
@@ -1289,9 +1384,6 @@ impl FileOps for ProcFdInfoFile {
             if let Some(file) = hook_fd_file(pid, fd) {
                 file.show_fdinfo(&mut s);
             }
-            if let Some(path) = hook_fd_path(pid, fd) {
-                let _ = writeln!(s, "# backing: {}", path);
-            }
             slice_read(s.as_bytes(), offset, buf)
         })
     }
@@ -1312,20 +1404,33 @@ impl DirOps for ProcFdInfoDir {
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }
+    fn dir_mode(&self) -> u16 {
+        dir_perms("fdinfo")
+    }
     fn ino(&self) -> u64 {
-        pid_entry_ino(self.pid, "fdinfo")
+        self.ino
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::proc_attrs()
     }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         let fd: u32 = name.parse().ok()?;
-        hook_fd_path(self.pid, fd)?; // validate fd exists
-        Some(Arc::new(ProcFdInfoFile { pid: self.pid, fd }))
+        hook_fd_path(self.task, fd)?; // validate fd exists
+        Some(Arc::new(ProcFdInfoFile {
+            task: self.task,
+            fd,
+            ino: proc_pid_ino(self.ino, name),
+        }))
+    }
+    /// `proc_fdinfo_permission`: nothing here without read access to the task,
+    /// whatever the mode says.
+    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+        may_access(self.task)?;
+        self.lookup(name).ok_or(FsError::NotFound)
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
         // Exact open fd set from the snapshot hook (mirrors ProcFdDir::iter).
-        let fds = hook_fd_list(self.pid).unwrap_or_default();
+        let fds = hook_fd_list(self.task).unwrap_or_default();
         let mut entries: Vec<DirEntry> = Vec::with_capacity(fds.len());
         for n in fds {
             entries.push(DirEntry {
@@ -1336,15 +1441,15 @@ impl DirOps for ProcFdInfoDir {
         Box::new(entries.into_iter())
     }
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
-        let entries = readdir_fds(self.pid, FileType::File, pos, max);
-        Box::pin(async move { Ok(entries) })
+        let entries =
+            may_access(self.task).map(|()| readdir_fds(self.task, FileType::File, pos, max));
+        Box::pin(async move { entries })
     }
 }
 
 // ── /proc/<pid>/task/<tid> directory ────────────────────────────────
 
-/// `/proc/<pid>/task/` directory.  NARF has no separate thread IDs
-/// yet — each task is its own thread group.  One entry: tid == pid.
+/// `/proc/<pid>/task/` directory.
 ///
 /// Linux ref: `fs/proc/base.c:proc_task_readdir`.
 #[derive(Debug)]
@@ -1352,7 +1457,7 @@ pub struct ProcTaskDir {
     pub pid: u64,
 }
 
-/// `/proc/<pid>/task/<tid>/` — exposes `comm` for the thread.
+/// `/proc/<pid>/task/<tid>/` (`tid_base_stuff`).
 #[derive(Debug)]
 struct ProcTaskTidDir {
     pid: u64,
@@ -1360,6 +1465,8 @@ struct ProcTaskTidDir {
     /// separately from `pid` because a thread's name, not the group's, is what
     /// belongs under it.
     tid: u64,
+    /// The same thread by its outer number.
+    task: u64,
     /// The directory's inode: `/proc/<pid>/task/<tid>` (see `ProcTaskDir`).
     ino: u64,
 }
@@ -1418,11 +1525,7 @@ impl FileOps for ProcTaskTidComm {
                 end -= 1;
             }
             let name = core::str::from_utf8(&trimmed[..end]).map_err(|_| FsError::InvalidData)?;
-            // Linux returns the full count written even when it truncated, and
-            // an uninstalled hook must not turn a successful write into an
-            // error — same contract as `/proc/<pid>/comm`.
-            let _ = super::hook_set_thread_comm(tid, name);
-            Ok(buf.len())
+            super::comm_written(super::hook_set_thread_comm(tid, name), buf.len())
         })
     }
     fn stat(&self) -> Stat {
@@ -1477,6 +1580,7 @@ impl FileOps for ProcTaskTidStat {
                 info.stime_ticks = thread.stime_ticks;
                 info.state = thread.state;
                 info.processor = thread.processor;
+                info.priority = thread.priority;
             }
             // Field 1 is the THREAD's id, which is what makes a reader able to
             // tell two rows of the same process apart.
@@ -1505,6 +1609,7 @@ impl FileOps for ProcTaskTidStat {
 struct ProcTaskTidSyscall {
     pid: u64,
     tid: u64,
+    task: u64,
     ino: u64,
     wchan: bool,
 }
@@ -1526,8 +1631,10 @@ impl FileOps for ProcTaskTidSyscall {
                 return Ok(0);
             };
             let text = if self.wchan {
-                format_wchan(thread.wchan)
+                let shown = ops()?.may_access(self.task);
+                format_wchan(thread.wchan.filter(|_| shown))
             } else {
+                may_trace(self.task)?;
                 format_syscall(thread.syscall, || thread.state)
             };
             slice_read(text.as_bytes(), offset, buf)
@@ -1540,7 +1647,11 @@ impl FileOps for ProcTaskTidSyscall {
         Stat {
             size: 0,
             blocks: 0,
-            mode: Mode::FILE_RO,
+            mode: if self.wchan {
+                PidExtField::Wchan.mode()
+            } else {
+                PidExtField::Syscall.mode()
+            },
             mtime_cycles: 0,
         }
     }
@@ -1553,10 +1664,19 @@ impl FileOps for ProcTaskTidSyscall {
 struct ProcTaskTidStack {
     pid: u64,
     tid: u64,
+    task: u64,
     ino: u64,
+    /// See [`PidExtFile::opened_by_admin`].
+    opened_by_admin: Option<bool>,
 }
 
 impl FileOps for ProcTaskTidStack {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        Ok(Some(Arc::new(Self {
+            opened_by_admin: Some(ops()?.sys_admin()),
+            ..*self
+        })))
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1568,6 +1688,13 @@ impl FileOps for ProcTaskTidStack {
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
+            if !self
+                .opened_by_admin
+                .map_or_else(|| ops().map(|ops| ops.sys_admin()), Ok)?
+            {
+                return Err(FsError::PermissionDenied);
+            }
+            may_trace(self.task)?;
             // The directory checked membership at lookup. Check it again for
             // a task that exited after open or a visible TID that was reused.
             let Some(thread) = super::hook_thread_stat(self.tid) else {
@@ -1602,6 +1729,9 @@ impl DirOps for ProcTaskTidDir {
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }
+    fn dir_mode(&self) -> u16 {
+        0o555
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1609,116 +1739,45 @@ impl DirOps for ProcTaskTidDir {
         super::proc_attrs()
     }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        match name {
-            "io" => Some(Arc::new(PidExtFile::thread_io(
-                self.pid,
-                super::pid_resolve(self.tid)?,
-                proc_pid_ino(self.ino, name),
-            ))),
-            "comm" => Some(Arc::new(ProcTaskTidComm {
-                pid: self.pid,
-                tid: self.tid,
-                ino: proc_pid_ino(self.ino, name),
-            })),
-            "stat" => Some(Arc::new(ProcTaskTidStat {
-                pid: self.pid,
-                tid: self.tid,
-                ino: proc_pid_ino(self.ino, name),
-            })),
-            // `tid_base_stuff`: `REG("mem", S_IRUSR|S_IWUSR,
-            // proc_mem_operations)`. Every thread shares the group's mm, so
-            // the open binds the same address space `/proc/<pid>/mem` does.
-            "mem" => Some(Arc::new(super::mem::ProcMemNode {
-                pid: self.pid,
-                ino: proc_pid_ino(self.ino, name),
-            })),
-            "stack" => Some(Arc::new(ProcTaskTidStack {
-                pid: self.pid,
-                tid: self.tid,
-                ino: proc_pid_ino(self.ino, name),
-            })),
-            "syscall" | "wchan" => Some(Arc::new(ProcTaskTidSyscall {
-                pid: self.pid,
-                tid: self.tid,
-                ino: proc_pid_ino(self.ino, name),
-                wchan: name == "wchan",
-            })),
-            // Magic symlinks (`tid_base_stuff`): every thread shares the
-            // group's mm, so a thread's exe/cwd/root are the group's — the
-            // same retained objects `/proc/<pid>/exe` names. Without these
-            // the walk fails NotFound and `/proc/thread-self/exe` cannot be
-            // stat'd after chroot/unlink.
-            "exe" | "cwd" | "root" => {
-                let mut file = lookup_pid_ext(self.pid, name)?;
-                file.ino = proc_pid_ino(self.ino, name);
-                Some(Arc::new(file))
-            }
-            "fd" | "fdinfo" | "ns" | "net" => Some(Arc::new(ProcDirMarker::for_task(
-                proc_pid_ino(self.ino, name),
-                self.pid,
-            ))),
-            "environ" | "auxv" | "statm" | "limits" | "oom_score" | "oom_score_adj" => {
-                let mut file = lookup_pid_ext(self.pid, name)?;
-                file.ino = proc_pid_ino(self.ino, name);
-                Some(Arc::new(file))
-            }
-            _ => {
-                let ino = proc_pid_ino(self.ino, name);
-                let file = super::ProcPidFile::for_thread(self.pid, self.tid, name, ino)?;
-                Some(Arc::new(file))
-            }
-        }
+        self.try_lookup(name).ok()
     }
-    /// `tid_base_stuff`: `DIR("fd", …)` and `DIR("fdinfo", …)`. A thread's
-    /// descriptor table is its process's (`CLONE_FILES`), so these are the
-    /// directories `/proc/<pid>/fd` and `/proc/<pid>/fdinfo` are — which is
-    /// what makes `/proc/thread-self/fd/<n>` the link `/proc/self/fd/<n>` is.
+    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+        let Self { pid, tid, task, .. } = *self;
+        let ino = proc_pid_ino(self.ino, name);
+        Ok(match name {
+            "comm" => Arc::new(ProcTaskTidComm { pid, tid, ino }),
+            "stat" => Arc::new(ProcTaskTidStat { pid, tid, ino }),
+            "stack" => Arc::new(ProcTaskTidStack {
+                pid,
+                tid,
+                task,
+                ino,
+                opened_by_admin: None,
+            }),
+            "syscall" | "wchan" => Arc::new(ProcTaskTidSyscall {
+                pid,
+                tid,
+                task,
+                ino,
+                wchan: name == "wchan",
+            }),
+            _ if DIRS.contains(&name) => {
+                Arc::new(ProcDirMarker::for_task(ino, pid).mode(dir_perms(name)))
+            }
+            _ => match PidExtFile::lookup(pid, task, name, ino, true) {
+                Some(file) => Arc::new(file),
+                None => return super::shared_file(pid, task, Some(tid), name, ino),
+            },
+        })
+    }
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        match name {
-            "fd" => Some(Arc::new(ProcFdDir { pid: self.pid })),
-            "fdinfo" => Some(Arc::new(ProcFdInfoDir { pid: self.pid })),
-            "net" => Some(Arc::new(super::ProcPidNetDir {
-                outer_id: super::pid_resolve(self.tid)?,
-            })),
-            // Namespace membership is per thread. Resolve the reader-visible
-            // tid to its outer number; never substitute the group leader.
-            "ns" => Some(Arc::new(super::ProcNsDir {
-                pid: super::pid_resolve(self.tid)?,
-            })),
-            _ => None,
-        }
+        self.try_lookup_dir(name).ok()
+    }
+    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+        super::shared_dir(self.pid, self.task, name, proc_pid_ino(self.ino, name))
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
-        let files = [
-            "auxv",
-            "cmdline",
-            "comm",
-            "environ",
-            "io",
-            "limits",
-            "maps",
-            "mem",
-            "numa_maps",
-            "oom_score",
-            "oom_score_adj",
-            "smaps",
-            "smaps_rollup",
-            "stack",
-            "stat",
-            "statm",
-            "status",
-            "syscall",
-            "wchan",
-        ]
-        .into_iter()
-        .map(|name| (name, FileType::File));
-        let dirs = ["fd", "fdinfo", "ns", "net"]
-            .into_iter()
-            .map(|name| (name, FileType::Dir));
-        Box::new(files.chain(dirs).map(|(name, file_type)| DirEntry {
-            name: name.into(),
-            file_type,
-        }))
+        Box::new(list_dir(true))
     }
 }
 
@@ -1778,6 +1837,9 @@ impl DirOps for ProcTaskDir {
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }
+    fn dir_mode(&self) -> u16 {
+        dir_perms("task")
+    }
     fn ino(&self) -> u64 {
         pid_entry_ino(self.pid, "task")
     }
@@ -1812,6 +1874,7 @@ impl DirOps for ProcTaskDir {
             Some(Arc::new(ProcTaskTidDir {
                 pid: self.pid,
                 tid,
+                task: super::pid_resolve(tid)?,
                 ino: self.tid_dir_ino(tid),
             }))
         } else {
@@ -1879,7 +1942,7 @@ kernel_test_in!("filesystem/procfs/pid_ext", smoke_io_has_rchar_line);
 
 /// Smoke: `render_sched` contains "exec_runtime" substring.
 fn smoke_sched_contains_exec_runtime() -> TestResult {
-    let out = render_sched(1);
+    let out = render_sched(1, 1);
     if out.contains("exec_runtime") {
         TestResult::Pass
     } else {
@@ -1913,8 +1976,14 @@ fn test_sched_snapshot(_pid: u64) -> super::ProcSchedSnapshot {
         timeslices: 42,
         voluntary_switches: 7,
         involuntary_switches: 3,
-        policy: 0,
-        nice: 0,
+        migrations: 5,
+        slice_ns: 2_800_000,
+        priority: super::ProcPriority {
+            prio: 110,
+            nice: -10,
+            ..Default::default()
+        },
+        nodes: 1,
         // `read(fd=4, buf=0x1000, count=0x200)` parked at sp/pc.
         wait_site: None,
         syscall: Some([0, 4, 0x1000, 0x200, 0, 0, 0, 0x7fff_f000, 0x0040_1000]),
@@ -1926,7 +1995,7 @@ fn test_sched_snapshot(_pid: u64) -> super::ProcSchedSnapshot {
 fn smoke_sched_files_report_the_tasks_accounting() -> TestResult {
     let prev = super::__test_sched_snapshot_hook_swap(Some(test_sched_snapshot));
     let schedstat = render_schedstat(1);
-    let sched = render_sched(1);
+    let sched = render_sched(1, 1);
     let wchan = render_wchan(1);
     let syscall = render_syscall(1);
     super::__test_sched_snapshot_hook_restore(prev);
@@ -1936,13 +2005,25 @@ fn smoke_sched_files_report_the_tasks_accounting() -> TestResult {
             "schedstat should report run_time_ns, run_delay_ns and timeslices",
         );
     }
-    if !sched.contains("nr_voluntary_switches              :                 7")
-        || !sched.contains("nr_involuntary_switches            :                 3")
-    {
-        return TestResult::Fail("sched should report the real switch counters");
+    // `__PS` and `PN`: a name in 45 columns, a number in 21.
+    for (name, value) in [
+        ("nr_switches", "10"),
+        ("nr_voluntary_switches", "7"),
+        ("nr_involuntary_switches", "3"),
+        ("se.nr_migrations", "5"),
+        ("se.sum_exec_runtime", "1234.567890"),
+        ("se.load.weight", "9777152"),
+        ("policy", "0"),
+        ("prio", "110"),
+        ("se.slice", "2800000"),
+    ] {
+        let line = alloc::format!("{name:<45}:{value:>21}");
+        if !sched.lines().any(|have| have == line) {
+            return TestResult::Fail("sched lacks one of the task's counters");
+        }
     }
-    if !sched.contains("se.sum_exec_runtime                :        1234.567890") {
-        return TestResult::Fail("sched should report sum_exec_runtime in ms");
+    if !sched.contains("\ncurrent_node=0, numa_group_id=0\nnuma_faults node=0 task_private=0") {
+        return TestResult::Fail("sched should end with the NUMA state");
     }
     if wchan != "read" {
         return TestResult::Fail("wchan should name the syscall the task is parked in");
@@ -2081,6 +2162,7 @@ fn test_thread_stat(tid: u64) -> Option<super::ThreadStat> {
         syscall,
         wchan: parked.then(|| alloc::string::String::from("futex")),
         processor: 0,
+        priority: super::ProcPriority::default(),
     })
 }
 
@@ -2089,11 +2171,13 @@ fn test_thread_stat(tid: u64) -> Option<super::ThreadStat> {
 /// only describe the leader. These used to be ENOENT under `task/<tid>/`.
 fn smoke_task_tid_syscall_and_wchan_describe_the_thread() -> TestResult {
     use super::poll_once;
+    let _allow = super::task_ops::AllowAll::install();
     let prev = super::__test_thread_stat_hook_swap(Some(test_thread_stat));
     let read = |tid: u64, name: &str| -> Option<alloc::string::String> {
         let dir = ProcTaskTidDir {
             pid: 1,
             tid,
+            task: tid,
             ino: 99,
         };
         let f = dir.lookup(name)?;
@@ -2106,6 +2190,7 @@ fn smoke_task_tid_syscall_and_wchan_describe_the_thread() -> TestResult {
     let listed = ProcTaskTidDir {
         pid: 1,
         tid: 7,
+        task: 7,
         ino: 99,
     }
     .iter()
@@ -2153,13 +2238,15 @@ kernel_test_in!(
 /// Whatever `task/<tid>/` lists can be opened, `status` among it, and what only
 /// a process has (`tgid_base_stuff`) is not there.
 fn smoke_task_tid_lists_what_it_has() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     let dir = ProcTaskTidDir {
         pid: 1,
         tid: 8,
+        task: 8,
         ino: 99,
     };
     let names: Vec<_> = dir.iter().map(|entry| entry.name.to_string()).collect();
-    for name in &names {
+    for name in names.iter().filter(|name| !DIRS.contains(&name.as_str())) {
         let Some(file) = dir.lookup(name) else {
             return TestResult::Fail("task/<tid>/ lists a name that it does not have");
         };
@@ -2167,8 +2254,26 @@ fn smoke_task_tid_lists_what_it_has() -> TestResult {
             return TestResult::Fail("a file in task/<tid>/ has the inode of another one");
         }
     }
-    if !names.iter().any(|name| name == "status") {
-        return TestResult::Fail("task/<tid>/ has no status");
+    for name in [
+        "status",
+        "mountinfo",
+        "mounts",
+        "cgroup",
+        "sched",
+        "children",
+        "pagemap",
+        "smaps_rollup",
+        "fd",
+        "net",
+        "ns",
+        "attr",
+    ] {
+        if !names.iter().any(|have| have == name) {
+            return TestResult::Fail("task/<tid>/ lacks one of Linux's tid_base_stuff");
+        }
+        if DIRS.contains(&name) && dir.lookup_dir(name).is_none() {
+            return TestResult::Fail("task/<tid>/ lists a directory that it does not have");
+        }
     }
     for name in ["task", "timerslack_ns", "coredump_filter", "mountstats"] {
         if dir.lookup(name).is_some() {
@@ -2197,11 +2302,18 @@ fn test_thread_sched_snapshot(tid: u64) -> Option<super::ProcSchedSnapshot> {
 /// exit/membership races and an ordinary read at an interior offset.
 fn smoke_task_tid_stack_describes_its_own_running_or_parked_syscall() -> TestResult {
     use super::poll_once;
+    let _allow = super::task_ops::AllowAll::install();
     let prev_stat = super::__test_thread_stat_hook_swap(Some(test_thread_stat));
     let prev_sched =
         super::__test_thread_sched_snapshot_hook_swap(Some(test_thread_sched_snapshot));
     let read = |pid: u64, tid: u64, offset: u64| -> Option<String> {
-        let node = ProcTaskTidDir { pid, tid, ino: 99 }.lookup("stack")?;
+        let dir = ProcTaskTidDir {
+            pid,
+            tid,
+            task: tid,
+            ino: 99,
+        };
+        let node = dir.lookup("stack")?;
         let mut buf = [0u8; 256];
         match poll_once(node.read(offset, &mut buf)) {
             Some(Ok(n)) => Some(String::from_utf8_lossy(&buf[..n]).into_owned()),
@@ -2211,6 +2323,7 @@ fn smoke_task_tid_stack_describes_its_own_running_or_parked_syscall() -> TestRes
     let dir = ProcTaskTidDir {
         pid: 1,
         tid: 7,
+        task: 7,
         ino: 99,
     };
     let node = dir.lookup("stack");
@@ -2392,7 +2505,12 @@ kernel_test_in!(
 
 /// Smoke: `ProcFdDir::lookup` with no FD_PATH hook returns None.
 fn smoke_fd_lookup_no_hook_returns_none() -> TestResult {
-    let dir = ProcFdDir { pid: 1 };
+    let _allow = super::task_ops::AllowAll::install();
+    let dir = ProcFdDir {
+        pid: 1,
+        task: 1,
+        ino: 0,
+    };
     match dir.lookup("0") {
         None => TestResult::Pass,
         Some(_) => TestResult::Fail("fd lookup without hook should return None"),
@@ -2405,6 +2523,7 @@ kernel_test_in!(
 
 /// Smoke: `ProcTaskDir::lookup` returns Some for own tid, None otherwise.
 fn smoke_task_dir_own_tid_only() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     let dir = ProcTaskDir { pid: 42 };
     let own = dir.lookup("42");
     let other = dir.lookup("99");
@@ -2420,6 +2539,7 @@ kernel_test_in!("filesystem/procfs/pid_ext", smoke_task_dir_own_tid_only);
 /// With a pid-ns hook mapping outer pid 0x5150 → inner tid 7, a namespaced
 /// reader must see `task/7` and resolve it — never the host number 0x5150.
 fn smoke_task_dir_renders_reader_ns_tid() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     fn stub_current_outer() -> u64 {
         0x5150
     }
@@ -2474,6 +2594,7 @@ kernel_test_in!(
 
 /// Smoke: `oom_score_adj` + `coredump_filter` are writable; `oom_score` is read-only.
 fn smoke_writable_files_have_rw_mode() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     let adj = PidExtFile::new(1, PidExtField::OomScoreAdj);
     let cd = PidExtFile::new(1, PidExtField::CoredumpFilter);
     let score = PidExtFile::new(1, PidExtField::OomScore);
@@ -2493,6 +2614,7 @@ kernel_test_in!(
 
 /// Smoke: oom_score reads back "0\n" (no hook installed → 0).
 fn smoke_oom_score_reads_back_zero() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     use super::poll_once;
     let f = PidExtFile::new(1, PidExtField::OomScore);
     let mut buf = [0u8; 64];
@@ -2513,16 +2635,17 @@ kernel_test_in!("filesystem/procfs/pid_ext", smoke_oom_score_reads_back_zero);
 
 /// Smoke: coredump_filter default returns "33\n" (no hook → 0x33).
 fn smoke_coredump_filter_default() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     use super::poll_once;
     let f = PidExtFile::new(1, PidExtField::CoredumpFilter);
     let mut buf = [0u8; 64];
     match poll_once(f.read(0, &mut buf)) {
         Some(Ok(n)) if n > 0 => {
             let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
-            if s.trim() == "33" {
+            if s == "00000033\n" {
                 TestResult::Pass
             } else {
-                TestResult::Fail("coredump_filter default should be '33'")
+                TestResult::Fail("coredump_filter default should be '00000033'")
             }
         }
         _ => TestResult::Fail("coredump_filter read failed"),
@@ -2565,6 +2688,7 @@ fn _install_stub_proc_write_hooks() {
 
 /// Smoke: oom_score_adj write "100" is accepted; "1500" is rejected.
 fn smoke_oom_score_adj_write_validation() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     use super::poll_once;
     _install_stub_proc_write_hooks();
     // Valid write: "100\n".
@@ -2584,13 +2708,15 @@ kernel_test_in!(
     smoke_oom_score_adj_write_validation
 );
 
-/// Smoke: coredump_filter write "ff" roundtrips; invalid hex rejected.
+/// Smoke: coredump_filter takes a number in the base its prefix names
+/// (`kstrtouint_from_user(.., 0, ..)`), so bare hex digits are refused.
 fn smoke_coredump_filter_write_validation() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     use super::poll_once;
     _install_stub_proc_write_hooks();
     let f = PidExtFile::new(1, PidExtField::CoredumpFilter);
-    let ok = poll_once(f.write(0, b"ff\n"));
-    let bad = poll_once(f.write(0, b"zz\n"));
+    let ok = poll_once(f.write(0, b"0xff\n"));
+    let bad = poll_once(f.write(0, b"ff\n"));
     match (ok, bad) {
         (Some(Ok(_)), Some(Err(FsError::InvalidData))) => TestResult::Pass,
         _ => TestResult::Fail("coredump_filter write validation wrong"),
@@ -2603,8 +2729,13 @@ kernel_test_in!(
 
 /// Smoke: fdinfo contains Linux's four baseline fields.
 fn smoke_fdinfo_has_pos_and_flags() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     use super::poll_once;
-    let f = ProcFdInfoFile { pid: 1, fd: 0 };
+    let f = ProcFdInfoFile {
+        task: 1,
+        fd: 0,
+        ino: 0,
+    };
     let mut buf = [0u8; 256];
     match poll_once(f.read(0, &mut buf)) {
         Some(Ok(n)) if n > 0 => {
@@ -2630,13 +2761,18 @@ kernel_test_in!("filesystem/procfs/pid_ext", smoke_fdinfo_has_pos_and_flags);
 /// `pidfd_spawn`-based service start); a non-pidfd fd must NOT carry
 /// a `Pid:` line.
 fn smoke_fdinfo_pidfd_renders_pid_line() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     use super::poll_once;
     fn stub(_pid: u64, fd: u32) -> Option<u64> {
         (fd == 7).then_some(42)
     }
     super::set_fd_pidfd_pid_hook(stub);
     let read_fdinfo = |fd: u32| -> Option<alloc::string::String> {
-        let f = ProcFdInfoFile { pid: 1, fd };
+        let f = ProcFdInfoFile {
+            task: 1,
+            fd,
+            ino: 0,
+        };
         let mut buf = [0u8; 256];
         match poll_once(f.read(0, &mut buf)) {
             Some(Ok(n)) if n > 0 => Some(core::str::from_utf8(&buf[..n]).unwrap_or("").to_string()),
@@ -2729,6 +2865,7 @@ kernel_test_in!(
 
 /// Smoke: exe/cwd/root stat() reports FileType::Symlink.
 fn smoke_magic_links_stat_as_symlink() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     for field in &[PidExtField::Exe, PidExtField::Cwd, PidExtField::Root] {
         let f = PidExtFile::new(1, *field);
         if f.stat().mode.file_type != FileType::Symlink {
@@ -2745,6 +2882,7 @@ kernel_test_in!(
 /// Smoke: exe/cwd read() return empty bytes when no hook is installed
 /// (hook_exe_path / hook_cwd_path return None → unwrap_or_default → "").
 fn smoke_magic_links_empty_without_hook() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     use super::poll_once;
     for field in &[PidExtField::Exe, PidExtField::Cwd] {
         let f = PidExtFile::new(1, *field);
@@ -2764,6 +2902,7 @@ kernel_test_in!(
 
 /// Smoke: root read() returns "/" when no hook installed (default fallback).
 fn smoke_root_link_defaults_to_slash() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     use super::poll_once;
     let f = PidExtFile::new(1, PidExtField::Root);
     let mut buf = [0u8; 8];
@@ -2784,107 +2923,37 @@ kernel_test_in!(
     smoke_root_link_defaults_to_slash
 );
 
-/// Smoke: /proc/<pid>/loginuid round-trips a written uid (systemd-logind
-/// stamps it) and reports the unset sentinel before any write.
-fn smoke_loginuid_write_round_trips() -> TestResult {
+/// `proc_loginuid_write`: a decimal number at offset 0, also after the
+/// `ftruncate(fd, 0)` that systemd's and PAM's audit setters do first. What the
+/// number does is the process layer's test.
+fn smoke_loginuid_takes_a_number_at_the_start() -> TestResult {
     use super::poll_once;
-    // A stable per-test pid to avoid colliding with any live task.
-    const PID: u64 = 0x000f_109a_1d01;
-    let f = PidExtFile::new(PID, PidExtField::Loginuid);
-    // The node must be writable per its stat().
+    let _allow = super::task_ops::AllowAll::install();
+    let f = PidExtFile::new(1, PidExtField::Loginuid);
     if f.stat().mode != Mode::FILE_RW {
         return TestResult::Fail("loginuid must be RW");
     }
-    // Fresh pid → unset sentinel 4294967295.
     let mut buf = [0u8; 16];
-    match poll_once(f.read(0, &mut buf)) {
-        Some(Ok(n)) => {
-            let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
-            if s.trim() != "4294967295" {
-                return TestResult::Fail("unset loginuid must read the u32 sentinel");
-            }
-        }
-        _ => return TestResult::Fail("loginuid read failed"),
+    // `proc_loginuid_read`: "%u" without a newline.
+    if poll_once(f.read(0, &mut buf)) != Some(Ok(10)) || &buf[..10] != b"4294967295" {
+        return TestResult::Fail("a loginuid that was never set is not the u32 sentinel");
     }
-    // Write a uid; a write must succeed (not EPERM).
-    match poll_once(f.write(0, b"1000\n")) {
-        Some(Ok(n)) if n > 0 => {}
-        _ => return TestResult::Fail("loginuid write must succeed"),
+    if poll_once(f.truncate(0)) != Some(Ok(())) {
+        return TestResult::Fail("loginuid ftruncate must succeed as a no-op");
     }
-    // Read back the stored value.
-    let mut buf2 = [0u8; 16];
-    match poll_once(f.read(0, &mut buf2)) {
-        Some(Ok(n)) => {
-            let s = core::str::from_utf8(&buf2[..n]).unwrap_or("");
-            if s.trim() == "1000" {
-                TestResult::Pass
-            } else {
-                TestResult::Fail("loginuid did not round-trip the written uid")
-            }
-        }
-        _ => TestResult::Fail("loginuid read-back failed"),
+    if poll_once(f.write(0, b"1000\n")) != Some(Ok(5)) {
+        return TestResult::Fail("loginuid write must succeed");
     }
+    if poll_once(f.write(1, b"1000")) != Some(Err(FsError::InvalidData))
+        || poll_once(f.write(0, b"root")) != Some(Err(FsError::InvalidData))
+    {
+        return TestResult::Fail("loginuid took a partial write or a name");
+    }
+    TestResult::Pass
 }
 kernel_test_in!(
     "filesystem/procfs/pid_ext",
-    smoke_loginuid_write_round_trips
-);
-
-/// Smoke: /proc/<pid>/loginuid accepts `ftruncate(fd, 0)` as a no-op success,
-/// then still round-trips a subsequent write. systemd/pam's audit loginuid
-/// setter opens the file O_RDWR and `ftruncate(fd, 0)` BEFORE writing the new
-/// uid; the default `FileOps::truncate` returns `Unsupported` (→ EPERM), which
-/// aborted that write and failed `pam_loginuid` (session required) — the whole
-/// systemd-user PAM session then died with EXIT_PAM. Linux ignores the
-/// truncate on this single-value procfs file. Regression guard for that gate.
-fn smoke_loginuid_ftruncate_is_noop_then_writes() -> TestResult {
-    use super::poll_once;
-    const PID: u64 = 0x000f_109a_1d02;
-    let f = PidExtFile::new(PID, PidExtField::Loginuid);
-    // ftruncate(0) must succeed (no-op), NOT return Unsupported/EPERM.
-    match poll_once(f.truncate(0)) {
-        Some(Ok(())) => {}
-        _ => return TestResult::Fail("loginuid ftruncate must succeed as a no-op"),
-    }
-    // The value write after the truncate must still land and round-trip —
-    // exactly the O_RDWR + ftruncate + write sequence pam_loginuid performs.
-    match poll_once(f.write(0, b"957\n")) {
-        Some(Ok(n)) if n > 0 => {}
-        _ => return TestResult::Fail("loginuid write after ftruncate must succeed"),
-    }
-    let mut buf = [0u8; 16];
-    match poll_once(f.read(0, &mut buf)) {
-        Some(Ok(n)) if core::str::from_utf8(&buf[..n]).unwrap_or("").trim() == "957" => {
-            TestResult::Pass
-        }
-        _ => TestResult::Fail("loginuid did not round-trip the post-truncate write"),
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/pid_ext",
-    smoke_loginuid_ftruncate_is_noop_then_writes
-);
-
-/// Smoke: /proc/<pid>/setgroups accepts "deny" (systemd/newuidmap write
-/// it) and rejects garbage.
-fn smoke_setgroups_accepts_allow_deny() -> TestResult {
-    use super::poll_once;
-    let f = PidExtFile::new(1, PidExtField::Setgroups);
-    if f.stat().mode != Mode::FILE_RW {
-        return TestResult::Fail("setgroups must be RW");
-    }
-    match poll_once(f.write(0, b"deny\n")) {
-        Some(Ok(n)) if n > 0 => {}
-        _ => return TestResult::Fail("setgroups 'deny' must succeed"),
-    }
-    match poll_once(f.write(0, b"garbage")) {
-        Some(Err(_)) => TestResult::Pass,
-        _ => TestResult::Fail("setgroups must reject a non allow/deny value"),
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/pid_ext",
-    smoke_setgroups_accepts_allow_deny
+    smoke_loginuid_takes_a_number_at_the_start
 );
 
 /// Smoke: /proc/<pid>/mounts renders at least one fstab-style row with
@@ -2906,6 +2975,7 @@ kernel_test_in!("filesystem/procfs/pid_ext", smoke_mounts_has_fstab_row);
 /// Smoke: /proc/<pid>/cgroup renders the v2 "0::<path>" unified line
 /// (systemd reads this to place a process in its slice).
 fn smoke_cgroup_v2_unified_line() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     use super::poll_once;
     let f = PidExtFile::new(1, PidExtField::Cgroup);
     let mut buf = [0u8; 64];
@@ -3032,6 +3102,7 @@ fn slack_stub_set(pid: u64, ns: u64) -> Result<(), FsError> {
 /// passes the task side's EPERM (no `CAP_SYS_NICE` over another task)
 /// through both the read and the write.
 fn smoke_timerslack_ns_reads_writes_and_refuses() -> TestResult {
+    let _allow = super::task_ops::AllowAll::install();
     use super::poll_once;
     let saved = (
         super::TIMERSLACK_GET_HOOK.load(Ordering::Acquire),

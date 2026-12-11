@@ -882,6 +882,10 @@ pub enum FsError {
     Stalled,
     /// A suspended PCM stream needs RESUME or PREPARE (ESTRPIPE).
     StreamSuspended,
+    /// The lock would have its owner wait for itself (EDEADLK).
+    Deadlock,
+    /// No record locks are available (ENOLCK).
+    NoLocks,
     /// The operation ran against a descriptor whose open mode forbids it —
     /// reading a write-only pipe end, writing a read-only one. Linux fails
     /// these with `EBADF` from the `f_mode` checks in
@@ -2269,6 +2273,12 @@ pub trait FileOps: Send + Sync {
     /// retired via narf_memory::free_frame. Such backing supports independent
     /// user-page pins; device/PFN mappings must retain the false default.
     fn mmap_is_ram(&self) -> bool {
+        false
+    }
+
+    /// `shmem_mapping`: the file lives in memory only (tmpfs, a memfd, shared
+    /// anonymous memory), and its mapped pages are counted as shmem.
+    fn is_shmem(&self) -> bool {
         false
     }
 

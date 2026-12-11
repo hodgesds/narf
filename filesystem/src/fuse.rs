@@ -164,6 +164,8 @@ pub enum FuseInitFlag {
 
 pub const FUSE_PASSTHROUGH: u64 = 1 << 37;
 pub const FUSE_REQUEST_TIMEOUT: u64 = 1 << 42;
+/// The server has nothing to do when a descriptor of this file is closed.
+pub const FOPEN_NOFLUSH: u32 = 1 << 5;
 pub const FOPEN_PASSTHROUGH: u32 = 1 << 7;
 /// LINUX-GAP: with FUSE_ATOMIC_O_TRUNC negotiated Linux sends `O_TRUNC` in
 /// FUSE_OPEN and skips the size SETATTR (`fuse_send_open`, `fuse_do_setattr`'s

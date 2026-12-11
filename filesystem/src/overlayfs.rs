@@ -1368,8 +1368,9 @@ impl FileOps for OverlayFile {
         Box::pin(async move { self.active().flush(lock_owner).await })
     }
 
+    /// `ovl_flush` calls the real file's hook if it has one.
     fn has_flush(&self) -> bool {
-        true
+        self.active().has_flush()
     }
 
     fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {
@@ -1525,6 +1526,10 @@ impl FileOps for OverlayFile {
 
     fn mmap_is_ram(&self) -> bool {
         self.active().mmap_is_ram()
+    }
+
+    fn is_shmem(&self) -> bool {
+        self.active().is_shmem()
     }
 
     fn supports_mmap_fault(&self) -> bool {

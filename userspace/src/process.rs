@@ -56,7 +56,6 @@ pub const DEFAULT_USER_STACK_RESERVED: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_USER_STACK_TOP: u64 = 0x0000_7FFF_FFFE_0000;
 
 /// Low (base) virtual address of the user stack region — `TOP - RESERVED`.
-/// The `[stack]` VMA in `/proc/[pid]/maps` is matched by this base.
 /// Stage-4 refinement will let the loader pick per-process.
 pub const DEFAULT_USER_STACK_BASE: u64 = DEFAULT_USER_STACK_TOP - DEFAULT_USER_STACK_RESERVED;
 

@@ -39,7 +39,8 @@ const IDLE: u64 = 0;
 /// `SIGNAL_GROUP_EXIT`: the group is exiting. Final.
 const EXITING: u64 = u64::MAX;
 
-/// What the threads of a group share about an exec or exit of the group,
+/// What the threads of a group share about an exec or exit of the group, and
+/// the settings it has through `/proc`:
 /// part of Linux's `signal_struct`. Every [`crate::task::Task`] of the group
 /// holds it.
 pub(crate) struct GroupExec {
@@ -57,6 +58,7 @@ pub(crate) struct GroupExec {
     /// Wakes the parked leader. Not found through its task: the parent may
     /// reap the process, and with it the task, before the leader is woken.
     leader_waker: IrqSafeSpinLock<Option<Waker>>,
+    pub(crate) settings: crate::proc_task::ProcessSettings,
     /// The leader left process-wide table rows behind when it exited before
     /// the group (`crate::handlers::release_process_tables`).
     pub(crate) rows_kept: AtomicBool,
@@ -71,6 +73,7 @@ impl Default for GroupExec {
             image_ready: AtomicBool::new(false),
             image: IrqSafeSpinLock::new(None),
             leader_waker: IrqSafeSpinLock::new(None),
+            settings: crate::proc_task::ProcessSettings::default(),
             rows_kept: AtomicBool::new(false),
         }
     }
@@ -258,6 +261,10 @@ pub(crate) fn hand_over(
 /// observers, and leave the stack for good — or, for a leader whose group
 /// lives on, sleep until the group is dead or an exec wants the task back.
 pub(crate) fn finish_exit(ctx: &mut dyn TrapContext, pid: u64, task: u64) -> ! {
+    // `do_exit` runs `exit_files` before `exit_notify`: by the time the parent
+    // sees a zombie, a pipe this was the last writer of is closed and every
+    // filesystem has been told about its files.
+    crate::fd::detach(task);
     let group = (crate::handlers::thread_group_live_count(pid) > 1
         && crate::handlers::pid_to_task_raw(pid) == Some(task))
     .then(|| of(task))

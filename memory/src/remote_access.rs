@@ -232,6 +232,17 @@ impl AddressSpace {
                             // frame stays allocated while this lock is held.
                             if access.write {
                                 regions.refuse_swap_out(page);
+                                #[cfg(target_arch = "x86_64")]
+                                if self.tracks_soft_dirty() {
+                                    // SAFETY: the region lock keeps this live
+                                    // root's leaf tables in place.
+                                    unsafe {
+                                        crate::x86_64::paging::lazyfree_cancel_4kb(
+                                            self.root,
+                                            VirtAddr::new(page),
+                                        )
+                                    };
+                                }
                             }
                             op(
                                 perms,

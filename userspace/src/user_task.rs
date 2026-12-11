@@ -388,30 +388,6 @@ pub struct UserTaskCtx {
     /// `FUTEX_WAIT_BITSET` / futex2 mask and its futex2 NUMA node. Zero
     /// decodes as MATCH_ANY and `FUTEX_NO_NODE`.
     pub futex_key_meta: AtomicU64,
-    /// PI ordered-handoff grant: the user address of a PI futex whose
-    /// ownership the unlock path transferred directly to this task
-    /// (`handlers::futex_pi_designate_head` picked this task as the head
-    /// waiter and `futex_unlock_pi` rewrote the word with this task's
-    /// TID). `0` means no grant is outstanding. Set under the futex
-    /// bucket lock by the unlock path BEFORE the word is rewritten;
-    /// consumed by `futex_lock_pi` when it finds this task is the word's
-    /// owner, cleared by the unlock path when the transfer fails. The
-    /// grant is what tells a handoff apart from a recursive lock: the
-    /// word alone cannot — both present the caller's own TID as owner.
-    /// A live grant is only ever observed by this task's own next
-    /// `FUTEX_LOCK_PI` execution (it is set while the task is parked and
-    /// consumed on its re-execution, or cleared by the unlocker, or dies
-    /// with the task ctx), so no other path needs to clear it.
-    pub futex_pi_granted_uaddr: AtomicU64,
-    /// Whether this task's current futex park is a PI lock wait: set by
-    /// `futex_lock_pi` (via `handlers::futex_park_publish`), clear for a
-    /// plain `FUTEX_WAIT`. The park loop stamps the queued waiter from
-    /// this flag (`FutexWaiter::pi`), which is what tells the unlock
-    /// path a genuine PI locker apart from a plain waiter parked on the
-    /// same word — the two share the park loop's slot 0, so the slot
-    /// cannot tell them apart (Refs #2574). Cleared with the park state
-    /// wherever it is cleared.
-    pub futex_park_pi: AtomicBool,
     /// Set non-null by `sys_execve` to hand a freshly-built
     /// `ExecRequest` to the polling routine. The routine takes
     /// ownership via `Box::from_raw` after the EXECVE longjmp
@@ -514,19 +490,15 @@ pub struct UserTaskCtx {
     /// itself — otherwise the future keeps the pre-exec address space alive
     /// until the task exits (Linux `exec_mmap` drops the old mm at exec).
     process: core::sync::atomic::AtomicPtr<crate::UserProcess>,
-    /// Non-zero while this task is parked in a blocked F_SETLKW: the
-    /// lock-table key it waits on. `park_should_block` registers the
-    /// task's waker on `fd::locks`' per-key waiter queue through this,
-    /// exactly like `futex_uaddr` routes to the futex queue, so an
-    /// unlock wakes the waiter immediately instead of after its 1 ms
-    /// wheel backstop.
+    /// Non-zero while this task waits for an advisory lock
+    /// (`fd::locks::Request`): the request's id. Only for the state dumps; the
+    /// request holds the waker.
     pub flock_key: core::sync::atomic::AtomicUsize,
 
     /// Non-zero while this task is parked in a blocking `rt_sigtimedwait`:
     /// the userspace `sigset_t` it is waiting on (bit N-1 = signal N — the
     /// same layout as `SIGNAL_PENDING`). Routes the park to the signal
-    /// waker exactly like `flock_key` routes to the flock waiter
-    /// queue: `park_should_block` installs the task's precise signal waker
+    /// waker: `park_should_block` installs the task's precise signal waker
     /// (so `wake_signal` from any raise path fires it promptly) and breaks
     /// the park when `handlers::sigwait_should_wake` reports a signal in
     /// the set pending (mask ignored — sigwait consumes blocked signals,
@@ -1038,7 +1010,6 @@ impl UserTaskCtx {
             &self.futex_uaddr,
             &self.futex_namespace,
             &self.futex_park_gen,
-            &self.futex_pi_granted_uaddr,
             &self.wait_child_want_pgid,
             &self.wait_child_status_ptr,
             &self.wait_child_rusage_ptr,
@@ -1064,7 +1035,6 @@ impl UserTaskCtx {
             &self.sem_wait_pending,
             &self.sem_wait_record,
             &self.msg_wait_pending,
-            &self.futex_park_pi,
             &self.wait_child_pending,
             &self.sigwait_interrupted,
             &self.wait_child_is_waitid,
@@ -1174,8 +1144,6 @@ impl UserTaskCtx {
             futex_key_object: [AtomicU64::new(0), AtomicU64::new(0)],
             futex_key_addr: AtomicU64::new(0),
             futex_key_meta: AtomicU64::new(0),
-            futex_pi_granted_uaddr: AtomicU64::new(0),
-            futex_park_pi: AtomicBool::new(false),
             pending_exec: AtomicPtr::new(core::ptr::null_mut()),
             pending_fs_base: AtomicU64::new(u64::MAX),
             wait_child_pending: AtomicBool::new(false),
@@ -1784,7 +1752,7 @@ fn park_should_block(
     let (park_clock, park_expiry, deadline) =
         park_timer_target(uc, uc.sleep_deadline_ns.load(Ordering::Acquire));
     // Infinite SysV semaphore waits have a durable queue-local waker and no
-    // timer. Keep their hot handoff out of the generic I/O/futex/flock/timer
+    // timer. Keep their hot handoff out of the generic I/O/futex/timer
     // decision tree while preserving the same signal arm-then-recheck rule.
     // The routing-field guards make this fast path exclusive to a pure
     // semaphore park; any stale or combined state falls back to the full path.
@@ -1794,7 +1762,6 @@ fn park_should_block(
         && !uc.msg_wait_pending.load(Ordering::Acquire)
         && uc.futex_uaddr.load(Ordering::Acquire) == 0
         && uc.sigwait_set.load(Ordering::Acquire) == 0
-        && uc.flock_key.load(Ordering::Acquire) == 0
     {
         if crate::handlers::has_interrupting_signal(task_id) {
             uc.sleep_deadline_ns.store(0, Ordering::Release);
@@ -1871,7 +1838,6 @@ fn park_should_block(
                 if crate::handlers::is_signal_pending(task_id) {
                     crate::handlers::drop_signal_waker(task_id);
                     uc.sleep_deadline_ns.store(0, Ordering::Release);
-                    uc.flock_key.store(0, Ordering::Release);
                     return false; // deliver on the re-executed syscall's return
                 }
             }
@@ -2010,18 +1976,6 @@ fn park_should_block(
                     return false; // wake landed / word changed / retarget raced → re-execute
                 }
             }
-            // Blocked F_SETLKW: register on the lock key's waiter queue so
-            // the holder's unlock (or exit) wakes this task immediately. No
-            // re-check-after-register here — the request's full range isn't
-            // carried in the ctx; an unlock that raced the registration is
-            // caught by the 1 ms wheel backstop below, so the race costs one
-            // backstop period, never a wedge.
-            {
-                let fk = uc.flock_key.load(Ordering::Acquire);
-                if fk != 0 {
-                    crate::fd::locks::register_waiter(fk, task_id, waker.clone());
-                }
-            }
             // Park on the timer wheel. Finite sleeps/timeouts arm at their real
             // deadline; infinite parks with a durable condition arm no timer and
             // rely purely on their io/futex/signal/per-fd Readiness waker.
@@ -2098,10 +2052,6 @@ fn park_should_block(
         }
         uc.futex_uaddr.store(0, Ordering::Release);
         uc.futex_namespace.store(0, Ordering::Release);
-        uc.futex_park_pi.store(false, Ordering::Release);
-        // The waiter-queue entry (if any) is dropped by the re-executed
-        // fcntl's exit paths, which know the key; just clear the routing.
-        uc.flock_key.store(0, Ordering::Release);
         // Sigwait routing: the re-executed rt_sigtimedwait re-arms it if it
         // parks again (timeout expiry is detected via blocking_deadline_ns).
         uc.sigwait_set.store(0, Ordering::Release);
@@ -2217,9 +2167,6 @@ pub(crate) fn own_stack_park_until(completed: impl Fn() -> bool) {
         }
         // The sleep from here to the resume below is off-CPU: the scheduler's
         // CPU-time accounting stops charging this task at the switch.
-        // This slice is ending voluntarily — the task has work pending and is
-        // giving up the CPU to wait for it (`nr_voluntary_switches`).
-        crate::task::note_park(narf_scheduler::current_task_id().raw());
         // SAFETY: CPL0 on our own kernel stack, a stackful task is current.
         unsafe {
             // `/proc/<pid>/stack`: a readiness/sleep park, named by this site.
@@ -2303,7 +2250,6 @@ pub(crate) fn own_stack_wait(
         // SAFETY: the in-flight task's poller-pinned context; atomics only.
         let uc = unsafe { &*uctx };
         if in_syscall {
-            crate::task::note_park(narf_scheduler::current_task_id().raw());
             uc.park_site.store(
                 core::panic::Location::caller() as *const _ as usize,
                 Ordering::Relaxed,
@@ -3591,7 +3537,6 @@ impl core::future::Future for UserTaskFuture {
             }
             this.task.uctx.futex_uaddr.store(0, Ordering::Release);
             this.task.uctx.futex_namespace.store(0, Ordering::Release);
-            this.task.uctx.futex_park_pi.store(false, Ordering::Release);
             this.task.uctx.sigwait_set.store(0, Ordering::Release);
             if let Some(h) = this.sleep_handle.take() {
                 drop(h);
@@ -4066,11 +4011,6 @@ impl core::future::Future for UserTaskFuture {
         }
 
         // The trap returned control here: this user run-slice just ended.
-        // Its CPU time was closed at the trap entry (`cputime`); what
-        // `/proc/<pid>/schedstat` and `/proc/<pid>/sched` still need from this
-        // boundary is one slice, and whether it ended because the task parked.
-        crate::task::note_slice_end();
-
         // Save this task's x87/SSE register file. The trap left the
         // user's live XMM/x87 in the hardware registers (the kernel is
         // `+soft-float` and never touches them), and the executor is

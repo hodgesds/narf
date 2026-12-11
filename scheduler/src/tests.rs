@@ -1540,6 +1540,21 @@ fn smoke_scheduler_task_last_cpu_tracks_dispatch() -> TestResult {
 }
 kernel_test_in!("scheduler", smoke_scheduler_task_last_cpu_tracks_dispatch);
 
+/// `se.nr_migrations`: coming back to the same CPU is none, and neither is the
+/// first dispatch.
+fn smoke_scheduler_migrations_count_cpu_changes() -> TestResult {
+    let cputime = crate::cputime::TaskCputime::new();
+    let last = core::sync::atomic::AtomicU32::new(u32::MAX);
+    for (cpu, want) in [(3, 0), (3, 0), (1, 1), (1, 1), (3, 2)] {
+        crate::stackful::note_cpu(&last, cpu, Some(&cputime));
+        if last.load(core::sync::atomic::Ordering::Relaxed) != cpu || cputime.migrations() != want {
+            return TestResult::Fail("wrong number of migrations");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler", smoke_scheduler_migrations_count_cpu_changes);
+
 /// Remote-memory users (`ptrace`, `process_vm_*`, and `/proc/<pid>/mem`) must
 /// resolve a user mm while its slot is absent from READY during executor and
 /// cross-core handoff transitions.

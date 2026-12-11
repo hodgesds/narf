@@ -6530,7 +6530,7 @@ pub fn caller_in_group_or_capable(uid: u32, gid: u32) -> bool {
 }
 
 pub fn proc_ns_mountinfo(pid: u64) -> Option<alloc::string::String> {
-    let task = pid_to_task_raw(pid).unwrap_or(pid);
+    let task = proc_pid_to_tid(pid);
     let mut s = alloc::string::String::new();
     use core::fmt::Write as _;
     for (id, parent, visible, name, mnt_opts, sb_opts, super_flags, source, root) in
@@ -6584,7 +6584,7 @@ pub(crate) fn mountinfo_rows_seen_by(task: u64) -> alloc::vec::Vec<narf_filesyst
 /// uses this to expose Linux's `POLLPRI` edge on an open mountinfo file after
 /// attach, detach, or move operations.
 pub fn proc_ns_mountinfo_generation(pid: u64) -> u64 {
-    let task = pid_to_task_raw(pid).unwrap_or(pid);
+    let task = proc_pid_to_tid(pid);
     mount_namespace_of(task)
         .map(|ns| ns.mountinfo_generation())
         .unwrap_or_else(|| narf_filesystem::registry().mountinfo_generation())
@@ -6622,8 +6622,11 @@ pub fn proc_ns_idmap_open(
     pid: u64,
     file: narf_filesystem::procfs::NsIdMapFile,
     write: bool,
+    ino: u64,
 ) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
-    let task = pid_to_task_raw(pid).ok_or(narf_filesystem::FsError::NotFound)?;
+    let task = pid_to_task_raw(pid)
+        .or_else(|| linux_tid_to_task_raw(pid))
+        .ok_or(narf_filesystem::FsError::NotFound)?;
     let opener = current_task_id();
     let target = crate::namespaces::current_user_ns(task);
     if write
@@ -6640,7 +6643,7 @@ pub fn proc_ns_idmap_open(
         opener_caps: read_caps(opener).effective,
         owners: (ids.euid, ids.egid),
         file,
-        ino: narf_filesystem::procfs::idmap_file_ino(pid, file),
+        ino,
     }))
 }
 
@@ -6661,6 +6664,7 @@ impl narf_filesystem::FileOps for ProcNsIdMap {
             let text = match self.file {
                 NsIdMapFile::UidMap => self.target.render_map(true, &self.opener_ns),
                 NsIdMapFile::GidMap => self.target.render_map(false, &self.opener_ns),
+                NsIdMapFile::ProjidMap => self.target.render_projid_map(&self.opener_ns),
                 NsIdMapFile::Setgroups => {
                     alloc::string::String::from(self.target.render_setgroups())
                 }
@@ -6697,7 +6701,7 @@ impl narf_filesystem::FileOps for ProcNsIdMap {
     }
 }
 
-/// `/proc/<pid>/{uid,gid}_map` and `setgroups` writes.
+/// `/proc/<pid>/{uid,gid,projid}_map` and `setgroups` writes.
 #[cfg(feature = "container")]
 fn proc_ns_idmap_write(
     opened: &ProcNsIdMap,
@@ -6733,11 +6737,6 @@ fn proc_ns_idmap_write(
             .map(|_| bytes.len())
             .map_err(|_| narf_filesystem::FsError::OperationNotPermitted);
     }
-    let is_uid = match file {
-        narf_filesystem::procfs::NsIdMapFile::UidMap => true,
-        narf_filesystem::procfs::NsIdMapFile::GidMap => false,
-        narf_filesystem::procfs::NsIdMapFile::Setgroups => unreachable!(),
-    };
     let text = core::str::from_utf8(bytes).map_err(|_| narf_filesystem::FsError::InvalidData)?;
     if bytes.len() >= 4096 {
         return Err(narf_filesystem::FsError::InvalidData);
@@ -6771,13 +6770,25 @@ fn proc_ns_idmap_write(
         });
     }
     let writer_ns = &opened.opener_ns;
+    let failed = |error| match error {
+        crate::namespaces::IdMapWriteError::Invalid => narf_filesystem::FsError::InvalidData,
+        crate::namespaces::IdMapWriteError::Permission => {
+            narf_filesystem::FsError::OperationNotPermitted
+        }
+    };
+    if file == narf_filesystem::procfs::NsIdMapFile::ProjidMap {
+        return target_ns
+            .write_projid_map(entries, writer_ns)
+            .map(|()| bytes.len())
+            .map_err(failed);
+    }
     let parent = target_ns
         .parent()
         .ok_or(narf_filesystem::FsError::OperationNotPermitted)?;
     let map_admin = opened.opener_capable(target_ns, CAP_SYS_ADMIN);
     let writer_uid_host = opened.opener_ids.euid;
     let writer_gid_host = opened.opener_ids.egid;
-    let r = if is_uid {
+    let r = if file == narf_filesystem::procfs::NsIdMapFile::UidMap {
         target_ns.write_uid_map_authorized(
             entries,
             writer_ns,
@@ -6797,12 +6808,7 @@ fn proc_ns_idmap_write(
                 && opened.opener_capable(parent, CAP_SETGID),
         )
     };
-    r.map(|_| bytes.len()).map_err(|error| match error {
-        crate::namespaces::IdMapWriteError::Invalid => narf_filesystem::FsError::InvalidData,
-        crate::namespaces::IdMapWriteError::Permission => {
-            narf_filesystem::FsError::OperationNotPermitted
-        }
-    })
+    r.map(|_| bytes.len()).map_err(failed)
 }
 
 /// Host-absolute inode ownership for `/proc/<pid>/{uid_map,gid_map,setgroups}`.
@@ -6811,7 +6817,7 @@ fn proc_ns_idmap_write(
 /// checks on a procfs mount owned by the parent namespace.
 #[cfg(feature = "container")]
 pub fn proc_ns_idmap_owners(pid: u64) -> Option<(u32, u32)> {
-    let task = pid_to_task_raw(pid).unwrap_or(pid);
+    let task = proc_pid_to_tid(pid);
     let ids = read_uidgid(task);
     Some((ids.euid, ids.egid))
 }
@@ -8219,6 +8225,15 @@ impl PendingQueue {
     pub(crate) fn oldest(&self, signum: u32) -> Option<u64> {
         let queue = self.infos.as_ref()?.get(&(self.key, signum))?;
         queue.front().map(|&(place, _)| place)
+    }
+
+    /// How many siginfos wait in the set.
+    pub(crate) fn len(&self) -> usize {
+        self.infos.as_ref().map_or(0, |map| {
+            map.range((self.key, 0)..=(self.key, 64))
+                .map(|(_, queue)| queue.len())
+                .sum()
+        })
     }
 
     pub(crate) fn is_pending(&self, signum: u32) -> bool {
@@ -9667,6 +9682,7 @@ fn proc_image_mapping_for_range(
 
 pub(crate) fn proc_identity_fork(parent_task: u64, child_task: u64) {
     crate::proc_identity::inherit(parent_task, child_task);
+    crate::proc_task::fork(parent_task, child_task);
 }
 
 /// Record the exec'd binary path for `/proc/[pid]/exe`. A relative
@@ -9943,6 +9959,7 @@ pub fn proc_thread_stat(tid: u64) -> Option<narf_filesystem::procfs::ThreadStat>
         state: task_state(task),
         tgid: task_to_pid_raw(task),
         processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(task)).unwrap_or(0),
+        priority: crate::proc_task::priority_of(task),
     })
 }
 
@@ -9987,14 +10004,32 @@ fn proc_sched_snapshot_for_task(task: u64) -> narf_filesystem::procfs::ProcSched
     let yield_site = running_in
         .as_ref()
         .and_then(|_| crate::handlers::yielded_site(task));
+    let sched = read_sched_state(task);
+    let (exec_start_ns, vruntime_ns, migrations) = crate::task::with_task_ref(task, |t| {
+        let cputime = &t.cputime;
+        (cputime.exec_start_ns(), cputime.vruntime_ns(), cputime.migrations())
+    })
+    .unwrap_or_default();
+    let cpu = narf_scheduler::task_last_cpu(narf_scheduler::TaskId(task)).unwrap_or(0);
     narf_filesystem::procfs::ProcSchedSnapshot {
+        comm: proc_comm_of_task(task).unwrap_or_else(|| alloc::format!("task-{task}")),
         run_ns: thread_cpu_times(task).total_ns(),
+        exec_start_ns,
+        vruntime_ns,
+        migrations,
+        slice_ns: match sched.custom_slice {
+            0 => narf_scheduler::tunables::base_slice_ns(),
+            slice => slice,
+        },
+        dl_runtime_ns: sched.dl_runtime,
+        dl_deadline_ns: sched.dl_deadline,
+        node: numa_node_for_cpu(cpu) as usize,
+        nodes: narf_memory::online_node_count() as usize,
         wait_ns: crate::task::run_delay_ns(task),
         timeslices,
         voluntary_switches,
         involuntary_switches,
-        policy: read_sched_state(task).policy as u32,
-        nice: nice_of_task(task),
+        priority: crate::proc_task::priority_of(task),
         syscall,
         wchan,
         wait_site,
@@ -10036,9 +10071,8 @@ fn proc_task_syscall_frame(task: u64) -> Option<[u64; 9]> {
 /// `/proc/<pid>/task/<tid>/comm` write hook — what `pthread_setname_np` uses.
 /// The name is already clamped to TASK_COMM_LEN-1 by procfs.
 pub fn proc_set_thread_comm(tid: u64, name: &str) -> Result<(), narf_filesystem::FsError> {
-    let task = task_of_visible_tid(tid).ok_or(narf_filesystem::FsError::NotFound)?;
-    set_proc_comm(task, name);
-    Ok(())
+    let task = task_of_visible_tid(tid).ok_or(narf_filesystem::FsError::NoSuchProcess)?;
+    set_comm_of_own_thread(task, name)
 }
 
 /// Read the comm table by scheduler task id. Diagnostic filters run before
@@ -10118,80 +10152,27 @@ pub fn proc_comm_of_task_matches(tid: u64, prefixes: &str) -> bool {
 // ── /proc/[pid]/comm writable hook ─────────────────────────────
 
 /// Update comm from a procfs write. Linux ref: `comm_write` in
-/// `fs/proc/base.c`. Truncates to 15 chars; returns `Ok(())`.
+/// `fs/proc/base.c`. Truncates to 15 chars.
 pub fn proc_set_comm(pid: u64, name: &str) -> Result<(), narf_filesystem::FsError> {
     // Identity is TaskId-keyed (see proc_comm_of); write under the TaskId so a
     // subsequent /proc/<pid>/comm read matches.
-    set_proc_comm(proc_pid_to_tid(pid), name);
+    set_comm_of_own_thread(proc_pid_to_tid(pid), name)
+}
+
+/// "if (same_thread_group(current, p)) set_task_comm(p, buffer); else count =
+/// -EINVAL": a process names its own threads and nobody else's.
+fn set_comm_of_own_thread(task: u64, name: &str) -> Result<(), narf_filesystem::FsError> {
+    if !same_thread_group(current_task_id(), task) {
+        return Err(narf_filesystem::FsError::InvalidData);
+    }
+    set_proc_comm(task, name);
     Ok(())
 }
 
-// ── /proc/[pid]/oom_score_adj ───────────────────────────────────
-
-static PROC_OOM_ADJ: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, i16>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Return the oom_score_adj for `pid`. Default 0.
-pub fn proc_oom_adj_of(pid: u64) -> i16 {
-    let g = PROC_OOM_ADJ.lock();
-    g.as_ref().and_then(|m| m.get(&pid).copied()).unwrap_or(0)
-}
-
-/// Set the oom_score_adj for `pid`. Range is validated by the caller.
-pub fn proc_set_oom_adj(pid: u64, val: i16) -> Result<(), narf_filesystem::FsError> {
-    let mut g = PROC_OOM_ADJ.lock();
-    let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
-    map.insert(pid, val);
-    Ok(())
-}
-
-/// Compute a 0..1000 oom_score for `pid`.
-///
-/// Stub formula: `clamp(rss_pages * 1000 / total_pages + adj, 0, 1000)`.
-/// Linux ref: `oom_badness` in `mm/oom_kill.c`.
-pub fn proc_oom_score_of(pid: u64) -> i32 {
-    let stats = narf_memory::frame::stats();
-    // RSS is approximated as the task's VMA pages. NARF tracks
-    // VMAs but not resident pages yet — use vma_count as a proxy.
-    let rss_pages = {
-        // Address spaces are keyed by TaskId; resolve the outer ProcessId first.
-        let task =
-            narf_scheduler::address_space_of_live(narf_scheduler::TaskId(proc_pid_to_tid(pid)));
-        task.map(|as_arc| as_arc.mapped_bytes().saturating_add(4095) / 4096)
-            .unwrap_or(0)
-    };
-    let total = stats.total.max(1);
-    let base = (rss_pages as i64 * 1000 / total as i64) as i32;
-    let adj = proc_oom_adj_of(pid) as i32;
-    (base + adj).clamp(0, 1000)
-}
-
-// ── /proc/[pid]/coredump_filter ────────────────────────────────
-
-/// Default coredump_filter: anonymous + anonymous-huge + ELF headers.
-/// Linux ref: `DEFAULT_MAP_WINDOW` macros + `PR_SET_DUMPABLE` handler.
-const DEFAULT_COREDUMP_FILTER: u32 = 0x33;
-
-static PROC_COREDUMP_FILTER: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, u32>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Return the coredump_filter bitmap for `pid`. Default 0x33.
-pub fn proc_coredump_filter_of(pid: u64) -> u32 {
-    let g = PROC_COREDUMP_FILTER.lock();
-    g.as_ref()
-        .and_then(|m| m.get(&pid).copied())
-        .unwrap_or(DEFAULT_COREDUMP_FILTER)
-}
-
-/// Set the coredump_filter bitmap for `pid`.
-pub fn proc_set_coredump_filter(pid: u64, bits: u32) -> Result<(), narf_filesystem::FsError> {
-    let mut g = PROC_COREDUMP_FILTER.lock();
-    let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
-    map.insert(pid, bits);
-    Ok(())
-}
+pub use crate::proc_task::{
+    proc_coredump_filter_of, proc_oom_adj_of, proc_oom_score_of, proc_set_coredump_filter,
+    proc_set_oom_adj,
+};
 
 /// /proc/self readlink hook — the calling process's pid in ITS OWN namespace
 /// view (== `getpid()`), so `readlink(/proc/self)` yields a number the caller
@@ -10820,6 +10801,7 @@ pub fn proc_task_info(
             vm_size_bytes: stats.mapped_bytes,
             resident_pages: stats.resident_pages,
             processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(tid)).unwrap_or(0),
+            priority: crate::proc_task::priority_of(tid),
             ..Default::default()
         });
     }
@@ -10864,22 +10846,15 @@ pub fn proc_task_info(
     } else {
         None
     };
-    let stack_bytes = as_arc
-        .as_ref()
-        .and_then(|as_arc| {
-            as_arc.region_len_at_base(narf_memory::VirtAddr::new(
-                crate::process::DEFAULT_USER_STACK_BASE,
-            ))
-        })
-        .unwrap_or(0);
     // VMAs — walk the task's AS regions table. Linux's
-    // /proc/[pid]/maps tags certain ranges with brackets ([heap],
-    // [stack]); we apply the same labels by matching base address.
+    // /proc/[pid]/maps tags certain ranges with brackets ([heap], [stack]).
     use narf_filesystem::procfs::ProcVma;
     use narf_memory::RegionPerms;
     let mut vmas = alloc::vec::Vec::new();
     if with_vmas {
-        if let Some(as_arc) = as_arc {
+        if let Some(as_arc) = &as_arc {
+            let start_brk = handler_sys_brk::brk_arena(as_arc).0;
+            let stack_top = as_arc.stack_top();
             // Per-mmap file identity, carried by the file-owner rows so it
             // follows munmap splits, mremap and fork exactly as the mapping
             // does. Consulted before the exec image table: an owner row is
@@ -10910,14 +10885,11 @@ pub fn proc_task_info(
                 } else {
                     (0, 0)
                 };
-                let label: &'static str = if base == crate::process::DEFAULT_USER_STACK_BASE {
-                    "[stack]"
-                } else if base == 0x8000_0000_0000_u64
-                    || (base & 0xffff_ff00_0000_0000) == 0x8000_0000_0000
-                {
-                    "[text]"
-                } else if brk_top != 0 && base <= brk_top && brk_top <= end {
+                // `vma_is_initial_heap` and `vma_is_initial_stack`.
+                let label: &'static str = if base < brk_top && start_brk < end {
                     "[heap]"
+                } else if stack_top != 0 && base <= stack_top && stack_top <= end {
+                    "[stack]"
                 } else {
                     ""
                 };
@@ -10968,10 +10940,7 @@ pub fn proc_task_info(
                     numa_node_pages: detail
                         .map_or([0; narf_memory::frame::MAX_NUMA_NODES], |d| d.node_pages),
                     resident_pages: detail.map_or(0, |d| d.resident_pages),
-                    kernel_page_kb: detail.map_or(0, |d| d.kernel_page_kb),
-                    pss_bytes: detail.map_or(0, |d| d.pss_bytes),
-                    shared_pages: detail.map_or(0, |d| d.shared_pages),
-                    private_pages: detail.map_or(0, |d| d.private_pages),
+                    kernel_page_kb: r.kernel_page_kb,
                 });
             };
             // Keep maps on a metadata-only API. Neither NUMA policy nor any
@@ -10987,6 +10956,7 @@ pub fn proc_task_info(
                             base: r.base,
                             len: r.len,
                             perms: r.perms,
+                            kernel_page_kb: r.kernel_page_kb,
                         },
                         Some(&r),
                     );
@@ -11001,6 +10971,8 @@ pub fn proc_task_info(
     const NS_PER_TICK: u64 = 10_000_000;
     // One pass over the disposition table; it is behind a lock.
     let dispositions = sig_disposition_masks(thread);
+    let ids = read_uidgid(thread);
+    let (_, voluntary_switches, involuntary_switches) = crate::task::switch_counts(thread);
     let (utime_ticks, stime_ticks, cutime_ticks, cstime_ticks) = proc_stat_cpu_ticks(tid, true);
     Some(ProcTaskInfo {
         // Report the pid the reader asked for (its namespace view), not the
@@ -11020,16 +10992,26 @@ pub fn proc_task_info(
         vmas,
         vm_size_bytes: memory_stats.mapped_bytes,
         resident_pages: memory_stats.resident_pages,
+        peak_vm_bytes: memory_stats.peak_mapped_bytes,
+        peak_resident_pages: memory_stats.peak_resident_pages,
+        // Counting them walks the tables, so only `status` pays for it.
+        page_table_pages: as_arc
+            .as_ref()
+            .filter(|_| matches!(query, TaskInfoQuery::Basic | TaskInfoQuery::Thread(_)))
+            .map_or(0, |space| space.page_table_frames() as u64),
+        shmem_resident_pages: memory_stats.shmem_resident_pages,
+        exec_bytes: memory_stats.exec_bytes,
+        swapped_pages: memory_stats.swapped_pages,
+        hugetlb_bytes: memory_stats.hugetlb_bytes,
         shared_resident_pages: memory_stats.shared_resident_pages,
         text_pages: crate::proc_identity::read(tid, |state| state.text_pages).unwrap_or(0),
         data_stack_bytes: memory_stats.data_stack_bytes,
-        // Only the statm query reports the mm (the KSM files use it).
-        mm_identity: 0,
+        mm_identity: as_arc.as_ref().map_or(0, |space| space.identity()),
         locked_bytes: memory_stats.locked_bytes,
         data_bytes: memory_stats
-            .writable_nonexec_bytes
-            .saturating_sub(stack_bytes),
-        stack_bytes,
+            .data_stack_bytes
+            .saturating_sub(memory_stats.stack_bytes),
+        stack_bytes: memory_stats.stack_bytes,
         // PARENT_OF values are parent TaskIds — translate to the parent's
         // outer ProcessId, then into the READER's namespace view. This is the
         // field systemd's `pidref_is_my_child` compares against its own
@@ -11052,18 +11034,30 @@ pub fn proc_task_info(
         // Effective uid/gid from the task's credential — surfaced as
         // the status Uid:/Gid: lines. Defaults to 0/0 (root) for tasks that
         // never called setuid/setgid, matching NARF's default identity.
-        uid: {
-            let c = read_uidgid(thread);
-            c.euid
-        },
-        gid: {
-            let c = read_uidgid(thread);
-            c.egid
-        },
+        uid: ids.euid,
+        gid: ids.egid,
+        uids: [ids.uid, ids.euid, ids.suid, ids.fsuid].map(|uid| uid_to_user(current, uid)),
+        gids: [ids.gid, ids.egid, ids.sgid, ids.fsgid].map(|gid| gid_to_user(current, gid)),
+        groups: read_groups(thread)
+            .into_iter()
+            .map(|gid| gid_to_user(current, gid))
+            .collect(),
+        voluntary_switches,
+        involuntary_switches,
+        mems_allowed: narf_scheduler::task_mems_allowed(thread)
+            & u64::MAX
+                .checked_shr(64 - narf_memory::online_node_count())
+                .unwrap_or(0),
         // Live thread count of this thread-group (visible pid keys the table).
         num_threads: thread_group_live_count(pid),
         umask: umask_of(thread),
-        sig_pending: signal_pending_of(thread),
+        sig_pending: signal_pending_private(thread),
+        sig_shared_pending: signal_pending_shared(thread),
+        // LINUX-GAP: Linux counts what is queued for all processes of the real
+        // user. NARF limits each set on its own, so this is the thread's own
+        // and its process's.
+        sig_queued: crate::proc_task::queued_signals(thread),
+        sig_queue_limit: rlimit_owner(tid).snapshot()[RLIMIT_SIGPENDING].cur,
         sig_blocked: signal_mask_of(thread),
         sig_ignored: dispositions.0,
         sig_caught: dispositions.1,
@@ -11096,6 +11090,7 @@ pub fn proc_task_info(
             crate::speculation::PR_SPEC_INDIRECT_BRANCH,
         ),
         processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(thread)).unwrap_or(0),
+        priority: crate::proc_task::priority_of(thread),
         // `get_task_tracer` is pid-keyed and returns the tracer's pid, so
         // it goes back out through the reader's namespace like every other
         // pid in this file. A tracer the reader cannot see reports 0 —
@@ -11205,7 +11200,7 @@ fn task_cpus_allowed(task: u64) -> narf_lib::cpumask::CpuMask {
 pub fn rlimits_of(pid: u64) -> [(u64, u64); 16] {
     // /proc hands this accessor an outer ProcessId. Snapshot the complete
     // process-owned object under its lock, not independent READ_ONCE words.
-    let key = pid_to_task_raw(pid).unwrap_or(pid);
+    let key = proc_pid_to_tid(pid);
     let row = rlimit_owner(key).snapshot();
     let mut out = [(0u64, 0u64); 16];
     for (i, p) in row.iter().enumerate() {
@@ -11217,12 +11212,6 @@ pub fn rlimits_of(pid: u64) -> [(u64, u64); 16] {
 /// The nice value of scheduler task `task` (`task_nice(current)`).
 pub(crate) fn nice_of_task(task: u64) -> i32 {
     read_nice(task)
-}
-
-/// Return the nice value for `pid`. Default 0.
-pub fn nice_of(pid: u64) -> i32 {
-    // NICE_TABLE is keyed by TaskId (read_nice's param is a task id).
-    read_nice(proc_pid_to_tid(pid))
 }
 
 /// Return the environ block for `pid` (NUL-separated key=value bytes).
@@ -12340,27 +12329,17 @@ pub(crate) fn same_thread_group(a: u64, b: u64) -> bool {
 /// its process ID (translated into its own PID namespace); a CLONE_THREAD
 /// sibling reports its distinct scheduler-derived TID.
 pub(crate) fn linux_tid_for_task(task: u64) -> u64 {
+    tid_seen_by(task, task)
+}
+
+/// `task_pid_nr_ns(task, observer's namespace)`: the tid of `task` as `observer`
+/// sees it.
+pub(crate) fn tid_seen_by(observer: u64, task: u64) -> u64 {
     if let Some(tid) = task_to_linux_tid_raw(task) {
-        #[cfg(feature = "container")]
-        {
-            return crate::pid_ns::self_inner_pid(task, tid);
-        }
-        #[cfg(not(feature = "container"))]
-        {
-            return tid;
-        }
+        return report_pid_to(observer, tid);
     }
     match task_to_pid_raw(task) {
-        Some(pid) if pid_to_task_raw(pid) == Some(task) => {
-            #[cfg(feature = "container")]
-            {
-                crate::pid_ns::self_inner_pid(task, pid)
-            }
-            #[cfg(not(feature = "container"))]
-            {
-                pid
-            }
-        }
+        Some(pid) if pid_to_task_raw(pid) == Some(task) => report_pid_to(observer, pid),
         _ => task,
     }
 }
@@ -12678,10 +12657,19 @@ fn futex_wake_op(
     };
     // Both loops test their signed limit after dequeuing the first waiter.
     futex_bump_counter_key(key);
-    let mut woken = futex_wake_waiters_key(key, classic_futex_wake_count(nr_wake)) as i64;
+    let wake = |key, count| {
+        futex_wake_checked(key, classic_futex_wake_count(count), FUTEX_BITSET_MATCH_ANY)
+    };
+    let mut woken = match wake(key, nr_wake) {
+        Ok(woken) => woken as i64,
+        Err(errno) => return -errno,
+    };
     if cond {
         futex_bump_counter_key(key2);
-        woken += futex_wake_waiters_key(key2, classic_futex_wake_count(nr_wake2)) as i64;
+        match wake(key2, nr_wake2) {
+            Ok(more) => woken += more as i64,
+            Err(errno) => return -errno,
+        }
     }
     woken
 }
@@ -12921,23 +12909,13 @@ fn futex_ns_is_mm_scoped(namespace: u64) -> bool {
 /// waiter's own mm), the key to queue on, and the waiter's bitset.
 /// `futex_uaddr` is stored LAST — it is the "parked" flag the park loop
 /// keys off, so the rest of the key must be visible before it.
-///
-/// `pi` says whether this park is a PI lock wait (set by `futex_lock_pi`,
-/// clear for a plain `FUTEX_WAIT`). The park loop stamps the queued
-/// waiter from `futex_park_pi`, so the designation path can tell a PI
-/// locker from a plain waiter parked on the same word (Refs #2574).
 pub(crate) fn futex_park_publish(
     uc: &crate::user_task::UserTaskCtx,
     uaddr: u64,
     key: FutexKey,
     bitset: u32,
-    pi: bool,
 ) {
     futex_park_store_key(uc, key, bitset);
-    // The PI stamp goes down before the address that publishes the park:
-    // the park loop must never observe a live `futex_uaddr` with a stale
-    // stamp from a previous park.
-    uc.futex_park_pi.store(pi, Ordering::Release);
     uc.futex_uaddr.store(uaddr, Ordering::Release);
 }
 
@@ -13087,7 +13065,7 @@ pub(crate) fn futex_shared_key_in(
 const FUTEX_BUCKET_COUNT: usize = 64;
 
 #[inline]
-fn futex_bucket_index(key: FutexKey) -> usize {
+pub(crate) fn futex_bucket_index(key: FutexKey) -> usize {
     // Futex words are normally 4-byte aligned and adjacent words are common,
     // so mix rather than masking the low address bits directly.
     let mut x = key.uaddr ^ key.namespace.rotate_left(17);
@@ -13310,6 +13288,9 @@ impl FutexQ {
     }
 }
 
+/// `FutexWaiter::slot` of a PI locker. Nothing looks one up by it.
+const FUTEX_PI_SLOT: u32 = u32::MAX;
+
 /// `FUTEX_BITSET_MATCH_ANY` — the bitset of every plain FUTEX_WAIT/WAKE.
 pub(crate) const FUTEX_BITSET_MATCH_ANY: u32 = 0xffff_ffff;
 
@@ -13319,16 +13300,9 @@ struct FutexWaiter {
     slot: u32,
     waker: core::task::Waker,
     bitset: u32,
-    /// Linux's `futex_q.pi_state != NULL`: this waiter is blocked in
-    /// `FUTEX_LOCK_PI`, not a plain `FUTEX_WAIT`. Only a PI waiter may
-    /// receive an ordered-handoff designation (`futex_unlock_pi`); a
-    /// plain waiter parked on a PI word must never be handed the lock —
-    /// it will never call `LOCK_PI`, so the word would name a task that
-    /// never acquires it. Stamped by the park loop from the task's
-    /// `futex_park_pi` flag (set by `futex_lock_pi`, clear for plain
-    /// waits); handler-driven waits are always plain. Preserved across
-    /// requeue: moving a waiter to another word does not change what
-    /// it is waiting for.
+    /// Linux's `futex_q.pi_state != NULL`: the entry of a FUTEX_LOCK_PI in
+    /// progress ([`crate::futex_pi`], which wakes it). It keeps the other futex
+    /// operations off a PI futex: they are -EINVAL on finding one.
     pi: bool,
     q: Option<alloc::sync::Arc<FutexQ>>,
 }
@@ -13484,16 +13458,16 @@ fn futex_take_wake_waiters(
     key: FutexKey,
     n: u32,
     bitset: u32,
-) -> alloc::vec::Vec<FutexWaiter> {
-    if n == 0 { return alloc::vec::Vec::new(); }
-    let waiters = match &queue.policy {
+) -> (alloc::vec::Vec<FutexWaiter>, bool) {
+    if n == 0 { return (alloc::vec::Vec::new(), false); }
+    let (waiters, pi) = match &queue.policy {
         None => futex_take_waiters(queue, key, n, bitset),
         Some(policy) => futex_take_ranked_waiters(&mut queue.entries, policy.as_ref(), key, n, bitset),
     };
     for waiter in &waiters {
         waiter.mark_woken();
     }
-    waiters
+    (waiters, pi)
 }
 
 #[inline(never)]
@@ -13503,7 +13477,10 @@ fn futex_take_ranked_waiters(
     key: FutexKey,
     n: u32,
     bitset: u32,
-) -> alloc::vec::Vec<FutexWaiter> {
+) -> (alloc::vec::Vec<FutexWaiter>, bool) {
+    if queue.iter().any(|(_, waiter)| waiter.key == key && waiter.pi) {
+        return (alloc::vec::Vec::new(), true);
+    }
     let mut ranked: alloc::vec::Vec<_> = queue.iter()
         .filter(|(_, w)| w.key == key && w.bitset & bitset != 0)
         .enumerate()
@@ -13511,9 +13488,10 @@ fn futex_take_ranked_waiters(
             (core::cmp::Reverse(policy.rank(futex_waiter_info(waiter))), order, handle)
         }).collect();
     ranked.sort_unstable_by_key(|&(rank, order, _)| (rank, order));
-    ranked.into_iter().take(n as usize)
+    let waiters = ranked.into_iter().take(n as usize)
         .map(|(_, _, handle)| queue.remove(handle).expect("ranked futex waiter"))
-        .collect()
+        .collect();
+    (waiters, false)
 }
 
 #[inline]
@@ -13580,20 +13558,7 @@ pub(crate) fn futex_register_waiter_key_bitset(
     waker: core::task::Waker,
     bitset: u32,
 ) {
-    futex_register_waiter_key_bitset_gen(key, task_id, waker, bitset, false);
-}
-
-/// [`futex_register_waiter_key_bitset`] for a PI locker: the registration
-/// carries the PI stamp, so `futex_unlock_pi` may designate it. Only the
-/// park loop (reading the task's `futex_park_pi` flag) and the PI test
-/// hook register PI waiters; plain waits always take the `false` arm.
-pub(crate) fn futex_register_waiter_key_bitset_pi(
-    key: FutexKey,
-    task_id: u64,
-    waker: core::task::Waker,
-    bitset: u32,
-) {
-    futex_register_waiter_key_bitset_gen(key, task_id, waker, bitset, true);
+    futex_register_waiter_key_bitset_gen(key, task_id, waker, bitset);
 }
 
 /// [`futex_register_waiter_key_bitset`] that also snapshots the bucket
@@ -13613,16 +13578,11 @@ pub(crate) fn futex_register_waiter_key_bitset_pi(
 /// promptness on bumps landing between the unlock and the check; the
 /// snapshot costs one atomic load under a lock already held, so the
 /// uncontended paths pay nothing extra.
-///
-/// `pi` stamps the entry as a PI locker (Linux's `futex_q.pi_state`);
-/// a refresh re-stamps it, so the entry always reflects the task's
-/// current park.
 pub(crate) fn futex_register_waiter_key_bitset_gen(
     key: FutexKey,
     task_id: u64,
     waker: core::task::Waker,
     bitset: u32,
-    pi: bool,
 ) -> u64 {
     let mut queue = futex_wait_bucket(key).values.lock();
     // The legacy re-execute park identifies its registration by task rather
@@ -13634,10 +13594,9 @@ pub(crate) fn futex_register_waiter_key_bitset_gen(
         let waiter = queue.get_mut(handle).expect("queued futex waiter");
         waiter.waker = waker;
         waiter.bitset = bitset;
-        waiter.pi = pi;
     } else {
         queue.push_back(FutexWaiter {
-            key, tid: task_id, slot: FUTEX_PARK_SLOT, waker, bitset, pi, q: None,
+            key, tid: task_id, slot: FUTEX_PARK_SLOT, waker, bitset, pi: false, q: None,
         });
     }
     // Still under the bucket lock: the generation as of the moment this
@@ -13675,131 +13634,47 @@ pub(crate) fn futex_waiter_count_key(key: FutexKey) -> usize {
     futex_wait_bucket(key).values.lock().iter().filter(|(_, w)| w.key == key).count()
 }
 
-/// A PI ordered-handoff designation: the head waiter `futex_unlock_pi`
-/// transferred a lock to. `linux_tid` is the waiter's raw Linux TID
-/// (masked to the futex word by the caller); `more_waiters` says other
-/// waiters remain queued behind it, so the transferred word keeps
-/// `FUTEX_WAITERS` set.
-pub(crate) struct FutexPiDesignation {
-    pub(crate) tid: u64,
-    pub(crate) linux_tid: u64,
-    pub(crate) more_waiters: bool,
+/// What `futex_top_waiter` finds on a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FutexTopWaiter {
+    None,
+    /// A FUTEX_WAIT, on a word that PI operations are used on, too.
+    Plain,
+    Pi,
 }
 
-/// Outcome of `futex_pi_designate_head`: what `futex_unlock_pi` must do
-/// with the head waiter on the key.
-pub(crate) enum FutexPiDesignationOutcome {
-    /// No waiter is queued on the key (or the head waiter cannot carry
-    /// a grant); the caller falls back to the unowned word + wake-1.
-    NoWaiter,
-    /// The head waiter is a genuine PI locker; ownership transfers to
-    /// it (the grant is already recorded on its task ctx).
-    Designated(FutexPiDesignation),
-    /// The head waiter is a plain `FUTEX_WAIT` waiter, not a PI locker.
-    /// Linux (`kernel/futex/pi.c::__futex_unlock_pi`): -EINVAL, word
-    /// untouched, nobody woken — the waiter is not skipped to reach a
-    /// PI waiter behind it, and the lock is not transferred to a task
-    /// that will never call `LOCK_PI`.
-    PlainHeadWaiter,
-}
-
-/// Designate the head waiter on `key` as the next owner of the PI futex
-/// at `uaddr` (`kernel/futex/pi.c::futex_unlock_pi` ordered handoff).
-/// Records the grant on the waiter's task ctx (see
-/// `UserTaskCtx::futex_pi_granted_uaddr`) and returns what the unlock
-/// path must write into the word. The caller rewrites the word AFTER
-/// this returns, under no lock — the grant is set first, so a waiter
-/// that re-executes `FUTEX_LOCK_PI` between the designation and the
-/// word write sees the grant and re-parks instead of timing out (see
-/// `futex_lock_pi`), and one that re-executes after the write sees
-/// itself as owner with the grant and acquires.
-///
-/// Only the head waiter may be designated, and only when it is a
-/// genuine PI lock waiter (`FutexWaiter::pi` — Linux's
-/// `futex_q.pi_state != NULL`, `kernel/futex/pi.c::__futex_unlock_pi`).
-/// A plain `FUTEX_WAIT` waiter parked on the same word is NOT skipped
-/// to reach a PI waiter behind it: Linux takes the top waiter and
-/// returns -EINVAL when it carries no `pi_state`, leaving the word
-/// owned and no waiter woken (`PlainHeadWaiter`). The old test here —
-/// `slot == FUTEX_PARK_SLOT` — could not tell the two apart: the park
-/// loop registers both plain waits and PI lock waits on slot 0 (Refs
-/// #2574). A head waiter that cannot carry a grant returns `NoWaiter`
-/// and the caller falls back to the old unowned-`FUTEX_WAITERS` word +
-/// wake-1 — unfair, but never stranded: the free-word take stays
-/// ungated, so the next locker still takes the word.
-///
-/// Locking: takes the bucket lock; `with_user_task_ctx` holds no
-/// registry lock across its callback (the refcount, not a deref-under-
-/// lock, keeps the ctx alive), so no new lock order is introduced.
-/// Never touches user memory — the word write stays outside the lock,
-/// as `cmpxchg_user_u32` requires (it must not run under an
-/// `IrqSafeSpinLock`).
-pub(crate) fn futex_pi_designate_head(key: FutexKey, uaddr: u64) -> FutexPiDesignationOutcome {
+/// `futex_top_waiter`: the kind of the first waiter on `key`.
+pub(crate) fn futex_top_waiter(key: FutexKey) -> FutexTopWaiter {
     let queue = futex_wait_bucket(key).values.lock();
-    let Some(handle) = futex_select_waiter(&queue, key, FUTEX_BITSET_MATCH_ANY) else {
-        return FutexPiDesignationOutcome::NoWaiter;
-    };
-    let Some(waiter) = queue.get(handle) else {
-        return FutexPiDesignationOutcome::NoWaiter;
-    };
-    if !waiter.pi {
-        return FutexPiDesignationOutcome::PlainHeadWaiter;
-    }
-    let tid = waiter.tid;
-    let more_waiters = queue.iter().filter(|(_, w)| w.key == key).count() > 1;
-    let linux_tid = linux_tid_for_task(tid);
-    if linux_tid == 0 {
-        return FutexPiDesignationOutcome::NoWaiter;
-    }
-    let granted = crate::user_task::with_user_task_ctx(tid, |uc| {
-        uc.futex_pi_granted_uaddr.store(uaddr, Ordering::Release);
-    })
-    .is_some();
-    if !granted {
-        return FutexPiDesignationOutcome::NoWaiter;
-    }
-    FutexPiDesignationOutcome::Designated(FutexPiDesignation { tid, linux_tid, more_waiters })
-}
-
-/// Release a designation whose word write will not land (the unlock
-/// path's cmpxchg faulted, or the word's owner moved under it). Clears
-/// the designee's grant and bumps the key's wake generation so the
-/// designee's park-loop re-poll wakes promptly and re-evaluates the
-/// word instead of re-parking behind a stale grant. No-ops for `None`.
-pub(crate) fn futex_pi_release_designation(designation: &Option<FutexPiDesignation>, key: FutexKey, uaddr: u64) {
-    if let Some(designation) = designation {
-        crate::user_task::with_user_task_ctx(designation.tid, |uc| {
-            if uc.futex_pi_granted_uaddr.load(Ordering::Acquire) == uaddr {
-                uc.futex_pi_granted_uaddr.store(0, Ordering::Release);
-            }
-        });
-        futex_bump_counter_key(key);
+    let first = queue.iter().find(|(_, waiter)| waiter.key == key);
+    match first {
+        None => FutexTopWaiter::None,
+        Some((_, waiter)) if waiter.pi => FutexTopWaiter::Pi,
+        Some(_) => FutexTopWaiter::Plain,
     }
 }
 
-/// Does the current task hold an unconsumed PI handoff grant for
-/// `uaddr`? Resolved through the task registry, not the
-/// scheduler-published current task, so it also works for the
-/// in-kernel test harness's registered tasks.
-pub(crate) fn futex_pi_has_grant(uaddr: u64) -> bool {
-    crate::user_task::with_user_task_ctx(current_task_id(), |uc| {
-        uc.futex_pi_granted_uaddr.load(Ordering::Acquire) == uaddr
-    })
-    .unwrap_or(false)
+/// `__futex_queue` for a FUTEX_LOCK_PI of `task`.
+pub(crate) fn futex_queue_pi(key: FutexKey, task: u64) {
+    futex_wait_bucket(key).values.lock().push_back(FutexWaiter {
+        key,
+        tid: task,
+        slot: FUTEX_PI_SLOT,
+        waker: core::task::Waker::noop().clone(),
+        bitset: FUTEX_BITSET_MATCH_ANY,
+        pi: true,
+        q: None,
+    });
 }
 
-/// Consume the current task's PI handoff grant for `uaddr`, if held.
-/// Returns true when a grant was present (and is now cleared).
-pub(crate) fn futex_pi_take_grant(uaddr: u64) -> bool {
-    crate::user_task::with_user_task_ctx(current_task_id(), |uc| {
-        if uc.futex_pi_granted_uaddr.load(Ordering::Acquire) == uaddr {
-            uc.futex_pi_granted_uaddr.store(0, Ordering::Release);
-            true
-        } else {
-            false
-        }
-    })
-    .unwrap_or(false)
+/// `futex_unqueue_pi`: undo [`futex_queue_pi`].
+pub(crate) fn futex_unqueue_pi(key: FutexKey, task: u64) {
+    let mut queue = futex_wait_bucket(key).values.lock();
+    let entry = queue.iter().find(|(_, w)| w.pi && w.key == key && w.tid == task);
+    let handle = entry.map(|(handle, _)| handle);
+    if let Some(handle) = handle {
+        queue.remove(handle);
+    }
 }
 
 pub(crate) fn futex_wake_waiters_key(key: FutexKey, n: u32) -> usize {
@@ -13811,21 +13686,32 @@ pub(crate) fn futex_wake_waiters_key(key: FutexKey, n: u32) -> usize {
 /// stays queued and does not count toward `n` — and the return value is the
 /// number actually woken.
 pub(crate) fn futex_wake_waiters_key_bitset(key: FutexKey, n: u32, bitset: u32) -> usize {
+    futex_wake_checked(key, n, bitset).unwrap_or(0)
+}
+
+/// [`futex_wake_waiters_key_bitset`] for a system call: `Err(EINVAL)` if it came
+/// to a PI locker before it had woken `n`. Those it did wake stay woken.
+pub(crate) fn futex_wake_checked(key: FutexKey, n: u32, bitset: u32) -> Result<usize, i64> {
     // Keep the single-wake path allocation-free. A bucket scan follows direct
     // slot links; once selected, removal is O(1), independent of task IDs.
     if n == 1 {
         let waiter = {
             let mut queue = futex_wait_bucket(key).values.lock();
-            let handle = futex_select_waiter(&queue, key, bitset);
-            handle.and_then(|h| futex_remove_woken(&mut queue, h))
+            let Some(handle) = futex_select_waiter(&queue, key, bitset) else {
+                return Ok(0);
+            };
+            if queue.get(handle).is_some_and(|waiter| waiter.pi) {
+                return Err(EINVAL);
+            }
+            futex_remove_woken(&mut queue, handle)
         };
         if let Some(waiter) = waiter {
             waiter.wake(true);
-            return 1;
+            return Ok(1);
         }
-        return 0;
+        return Ok(0);
     }
-    let drained = {
+    let (drained, pi) = {
         let mut queue = futex_wait_bucket(key).values.lock();
         futex_take_wake_waiters(&mut queue, key, n, bitset)
     };
@@ -13835,7 +13721,7 @@ pub(crate) fn futex_wake_waiters_key_bitset(key: FutexKey, n: u32, bitset: u32) 
     for waiter in drained {
         waiter.wake(false);
     }
-    count
+    if pi { Err(EINVAL) } else { Ok(count) }
 }
 
 /// Wake ONE waiter on `key` with a NON-urgent (spread) wake. The urgent
@@ -13894,25 +13780,31 @@ fn futex_requeue_waiters(
         n_move,
         new_val,
     )
+    .unwrap_or((0, 0))
 }
 
+/// Take up to `n` waiters off `key`, and say whether a PI locker was in the way
+/// of more.
 fn futex_take_waiters(
     queue: &mut FutexWaitQueue,
     key: FutexKey,
     n: u32,
     bitset: u32,
-) -> alloc::vec::Vec<FutexWaiter> {
+) -> (alloc::vec::Vec<FutexWaiter>, bool) {
     let mut movers = alloc::vec::Vec::new();
     let mut next = queue.front();
     while movers.len() < n as usize {
         let Some(handle) = next else { break };
         next = queue.next(handle);
         let waiter = queue.get(handle).expect("futex queue link");
+        if waiter.key == key && waiter.pi {
+            return (movers, true);
+        }
         if waiter.key == key && waiter.bitset & bitset != 0 {
             movers.push(queue.remove(handle).expect("futex queue link"));
         }
     }
-    movers
+    (movers, false)
 }
 
 /// Publish the new location under both bucket locks before unqueue can
@@ -13973,15 +13865,19 @@ fn futex_requeue_same_bucket(
     key: FutexKey,
     key2: FutexKey,
     n: u32,
-) -> (usize, alloc::vec::Vec<u64>) {
+) -> (usize, alloc::vec::Vec<u64>, bool) {
     let mut moved = 0;
     let mut retarget = alloc::vec::Vec::new();
     let mut next = queue.front();
     while moved < n as usize {
         let Some(handle) = next else { break };
         next = queue.next(handle);
-        if queue.get(handle).expect("futex queue link").key != key {
+        let waiter = queue.get(handle).expect("futex queue link");
+        if waiter.key != key {
             continue;
+        }
+        if waiter.pi {
+            return (moved, retarget, true);
         }
         // Find a destination duplicate before changing this entry's key,
         // so a requeue to the same key remains a positional no-op.
@@ -14005,7 +13901,7 @@ fn futex_requeue_same_bucket(
         futex_retarget_waiter(queue.get(target).expect("futex queue link"), target, &mut retarget);
         moved += 1;
     }
-    (moved, retarget)
+    (moved, retarget, false)
 }
 
 pub(crate) fn futex_requeue_waiters_keyed(
@@ -14015,19 +13911,19 @@ pub(crate) fn futex_requeue_waiters_keyed(
     n_wake: u32,
     n_move: u32,
     new_val: u32,
-) -> (usize, usize) {
+) -> Result<(usize, usize), i64> {
     // Wake side first, exactly like FUTEX_WAKE: bump the source generation
     // (so a waiter racing its park registration re-checks), then pop + fire.
     futex_bump_counter_key(key);
-    let woken = futex_wake_waiters_key(key, n_wake);
+    let woken = futex_wake_checked(key, n_wake, FUTEX_BITSET_MATCH_ANY)?;
     if n_move == 0 {
-        return (woken, 0);
+        return Ok((woken, 0));
     }
     // Destination-generation snapshot BEFORE the queue move (see above).
     let gen2 = futex_wake_counter_key(key2);
     let source_bucket = futex_bucket_index(key);
     let destination_bucket = futex_bucket_index(key2);
-    let (moved, retarget): (usize, alloc::vec::Vec<u64>) = if source_bucket == destination_bucket {
+    let (moved, retarget, pi) = if source_bucket == destination_bucket {
         let mut values = FUTEX_WAITERS[source_bucket].values.lock();
         futex_requeue_same_bucket(&mut values, key, key2, n_move)
     } else if source_bucket < destination_bucket {
@@ -14035,13 +13931,15 @@ pub(crate) fn futex_requeue_waiters_keyed(
         // deadlock-free.
         let mut source = FUTEX_WAITERS[source_bucket].values.lock();
         let mut destination = FUTEX_WAITERS[destination_bucket].values.lock();
-        let movers = futex_take_waiters(&mut source, key, n_move, FUTEX_BITSET_MATCH_ANY);
-        futex_insert_waiters(&mut destination, key2, movers)
+        let (movers, pi) = futex_take_waiters(&mut source, key, n_move, FUTEX_BITSET_MATCH_ANY);
+        let (moved, retarget) = futex_insert_waiters(&mut destination, key2, movers);
+        (moved, retarget, pi)
     } else {
         let mut destination = FUTEX_WAITERS[destination_bucket].values.lock();
         let mut source = FUTEX_WAITERS[source_bucket].values.lock();
-        let movers = futex_take_waiters(&mut source, key, n_move, FUTEX_BITSET_MATCH_ANY);
-        futex_insert_waiters(&mut destination, key2, movers)
+        let (movers, pi) = futex_take_waiters(&mut source, key, n_move, FUTEX_BITSET_MATCH_ANY);
+        let (moved, retarget) = futex_insert_waiters(&mut destination, key2, movers);
+        (moved, retarget, pi)
     };
     // Retarget each mover's park state OUTSIDE the table lock (the task
     // registry lock in with_user_task_ctx must never nest inside it).
@@ -14073,7 +13971,9 @@ pub(crate) fn futex_requeue_waiters_keyed(
             uc.futex_park_seq.fetch_add(1, Ordering::Release);
         });
     }
-    (woken, moved)
+    // "We should never be requeueing a futex_q with a pi_state, which is
+    // awaiting a futex_unlock_pi()." What was moved before it stays moved.
+    if pi { Err(EINVAL) } else { Ok((woken, moved)) }
 }
 
 /// Read the 4-byte futex word at user address `uaddr` in the CURRENT
@@ -14135,7 +14035,6 @@ pub(crate) fn futex_park_register_and_check(
         uc.sleep_deadline_ns.store(0, Ordering::Release);
         uc.futex_uaddr.store(0, Ordering::Release);
         uc.futex_namespace.store(0, Ordering::Release);
-        uc.futex_park_pi.store(false, Ordering::Release);
     };
     let seq_before = uc.futex_park_seq.load(Ordering::Acquire);
     let fu = uc.futex_uaddr.load(Ordering::Acquire);
@@ -14148,11 +14047,7 @@ pub(crate) fn futex_park_register_and_check(
         return FutexParkCheck::Wake;
     }
     let (key, bitset) = futex_park_key_parts(uc, fu);
-    // The park's kind comes from the publishing syscall: a PI locker
-    // stamps its waiter designatable, a plain wait stamps it plain
-    // (Refs #2574).
-    let pi = uc.futex_park_pi.load(Ordering::Acquire);
-    let gen_at_reg = futex_register_waiter_key_bitset_gen(key, task_id, waker.clone(), bitset, pi);
+    let gen_at_reg = futex_register_waiter_key_bitset_gen(key, task_id, waker.clone(), bitset);
     if uc.futex_park_seq.load(Ordering::Acquire) != seq_before {
         // A requeue retargeted us between the field loads and the
         // registration — the entry we just inserted names the stale word.
@@ -14273,24 +14168,6 @@ pub fn __test_futex_register_current(
 ) -> Result<(), i64> {
     let key = get_futex_key(private, uaddr)?;
     futex_register_waiter_key_bitset(key, task_id, waker, bitset);
-    Ok(())
-}
-
-/// Test-only twin of [`__test_futex_register_current`]: queue `task_id`
-/// on `uaddr` exactly as a parked `FUTEX_LOCK_PI` would — a PI waiter,
-/// so `futex_unlock_pi` may designate it. The plain twin registers a
-/// plain waiter, which the unlock path must refuse with -EINVAL (Refs
-/// #2574); the two hooks exist so tests can pin that distinction.
-#[doc(hidden)]
-pub fn __test_futex_register_current_pi(
-    private: bool,
-    uaddr: u64,
-    bitset: u32,
-    task_id: u64,
-    waker: core::task::Waker,
-) -> Result<(), i64> {
-    let key = get_futex_key(private, uaddr)?;
-    futex_register_waiter_key_bitset_pi(key, task_id, waker, bitset);
     Ok(())
 }
 
@@ -14541,7 +14418,6 @@ pub(crate) fn futex_block(
         // and unqueues its entries itself.
         uc.futex_uaddr.store(0, Ordering::Release);
         uc.futex_namespace.store(0, Ordering::Release);
-        uc.futex_park_pi.store(false, Ordering::Release);
         // Before the first queue — see "Lost wakes" above.
         uc.sleep_deadline_ns
             .store(deadline.unwrap_or(u64::MAX), Ordering::Release);
@@ -14682,7 +14558,7 @@ pub(crate) fn futex_wait_legacy(
             uc.futex_val.store(val, Ordering::Release);
             // A plain wait parks as a plain waiter: never a PI handoff
             // candidate, even on a PI word (Refs #2574).
-            futex_park_publish(uc, uaddr, key, bitset, false);
+            futex_park_publish(uc, uaddr, key, bitset);
             uc.sleep_deadline_ns.store(deadline, Ordering::Release);
             ctx.save_user_state(uc.state.get() as *mut u8);
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
@@ -17378,136 +17254,52 @@ fn write_user_u16(ptr: u64, val: u16) {
     let _ = unsafe { copy_to_user(ptr, &b) };
 }
 
-// ── flock(2) — advisory file locking ────────────────────────────
-//
-// Per-file lock state keyed by the FdEntry's Arc<dyn FileOps>
-// raw pointer (so dup'd fds share a lock; distinct files get
-// distinct locks). Stage-1: shared (LOCK_SH = N readers) /
-// exclusive (LOCK_EX = single writer) / unlock (LOCK_UN). Lock
-// owner tracking lets a future LOCK_EX acquire detect "this
-// task already holds an exclusive lock" and return success.
+// ── Advisory locks: flock(2), fcntl(2) ──────────────────────────
 
-const LOCK_SH: u32 = 1;
-const LOCK_EX: u32 = 2;
-const LOCK_NB: u32 = 4;
-const LOCK_UN: u32 = 8;
-
-/// One holder of a `flock(2)` lock.
-///
-/// Owned by the OPEN FILE DESCRIPTION, as Linux owns them — `fl_file` is
-/// the `struct file *`. This used to be a task id plus an anonymous count
-/// of shared holders, which got three things wrong at once:
-///
-///   * `dup`/`fork` aliases and the ORIGINAL descriptor share one lock in
-///     Linux, and closing one alias releases nothing. Keyed by task, two
-///     descriptions in one process were indistinguishable, so two
-///     independent `open()`s could not conflict — which is precisely the
-///     case `flock` single-instance guards are built on.
-///   * `LOCK_UN` decremented `shared_count` without checking the caller
-///     held anything, so a task that never locked could release someone
-///     else's shared lock.
-///   * a shared hold could not be attributed to anyone, so task exit left
-///     it behind forever. The teardown sweep said so in as many words:
-///     "Shared holds are an anonymous count and can't be attributed".
-#[derive(Clone, Copy, Debug)]
-struct FlockHolder {
-    /// Description identity — `fd::FdTable::description_lock_owner`.
-    owner: u64,
-    exclusive: bool,
+/// How a lock request ended, for the system call that made it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockEnd {
+    Granted,
+    Errno(i64),
+    /// A signal ended the wait: -ERESTARTSYS.
+    Interrupted,
 }
 
-#[derive(Default, Debug)]
-struct FlockEntry {
-    /// Every description currently holding this file. At most one entry
-    /// per owner; a re-lock CONVERTS it, as `flock_lock_inode` does.
-    holders: alloc::vec::Vec<FlockHolder>,
-    /// `st_dev` / `st_ino`, for `/proc/locks`. Recorded on acquisition for
-    /// the same reason the record-lock table records it: the key is a
-    /// `FileOps` pointer that cannot be resolved back to a file later.
-    dev: u64,
-    ino: u64,
-}
-
-impl FlockEntry {
-    fn position_of(&self, owner: u64) -> Option<usize> {
-        self.holders.iter().position(|h| h.owner == owner)
-    }
-    /// Any holder that is not `owner`.
-    fn other_holder_exists(&self, owner: u64) -> bool {
-        self.holders.iter().any(|h| h.owner != owner)
-    }
-    /// Any OTHER description holding it exclusively.
-    fn other_exclusive(&self, owner: u64) -> bool {
-        self.holders.iter().any(|h| h.owner != owner && h.exclusive)
-    }
-}
-
-use crate::fd::locks::FileKey;
-
-static FLOCK_TABLE: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<FileKey, FlockEntry>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// `fs/locks.c::flock_lock_inode`, reduced to what NARF models.
-///
-/// `owner` is the open file description, not the task — see
-/// [`FlockHolder`]. A second lock from the SAME description converts the
-/// one it already holds rather than adding another, which is why every arm
-/// tests `other_*` rather than "is the table empty".
-fn flock_try(file_ptr: usize, op: u32, owner: u64, dev: u64, ino: u64) -> Result<(), ()> {
-    let key = FileKey::new(file_ptr, dev, ino);
-    let mut g = FLOCK_TABLE.lock();
-    let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
-    let e = map.entry(key).or_default();
-    if e.holders.is_empty() {
-        e.dev = dev;
-        e.ino = ino;
-    }
-    if op & LOCK_UN != 0 {
-        // Release only what THIS description holds. Unlocking something
-        // never acquired is a no-op success, as it is on Linux.
-        if let Some(i) = e.position_of(owner) {
-            e.holders.remove(i);
+/// `locks_lock_file_wait`: take `lock` on `file`, or give up the range for
+/// F_UNLCK. A request that `sleeps` waits until nothing is in its way.
+pub(crate) fn lock_file_wait(
+    ctx: &mut dyn TrapContext,
+    task: u64,
+    file: crate::fd::locks::FileKey,
+    lock: crate::fd::locks::Lock,
+    sleeps: bool,
+) -> LockEnd {
+    use crate::fd::locks::{Refused, Request};
+    // For the state dumps.
+    let note_wait = |id: usize| {
+        if let Some(uctx) = crate::user_task::current_user_task() {
+            // SAFETY: the in-flight task's poller-pinned context; an atomic.
+            unsafe { (*uctx).flock_key.store(id, Ordering::Relaxed) };
         }
-        if e.holders.is_empty() {
-            map.remove(&key);
+    };
+    let request = Request::new(file, lock, task);
+    loop {
+        match request.set(sleeps) {
+            Ok(()) => return LockEnd::Granted,
+            Err(Refused::Conflict(_)) => return LockEnd::Errno(EAGAIN),
+            Err(Refused::Deadlock) => return LockEnd::Errno(EDEADLK),
+            Err(Refused::Blocked) => {}
         }
-        return Ok(());
+        note_wait(request.id());
+        let arm = |waker: &core::task::Waker| request.arm(waker);
+        let end = wait_event_interruptible(ctx, None, || request.woken(), arm);
+        note_wait(0);
+        match end {
+            WaitEnd::Done | WaitEnd::TimedOut => {}
+            WaitEnd::Interrupted => return LockEnd::Interrupted,
+            WaitEnd::NoStack => return LockEnd::Errno(EAGAIN),
+        }
     }
-    if op & LOCK_EX != 0 {
-        // Exclusive conflicts with any other holder, shared or not.
-        if e.other_holder_exists(owner) {
-            // Linux drops the shared lock before waiting for conversion.
-            // Otherwise two readers upgrading together would wait forever.
-            if let Some(i) = e.position_of(owner) {
-                e.holders.remove(i);
-            }
-            return Err(());
-        }
-        match e.position_of(owner) {
-            Some(i) => e.holders[i].exclusive = true,
-            None => e.holders.push(FlockHolder {
-                owner,
-                exclusive: true,
-            }),
-        }
-        return Ok(());
-    }
-    if op & LOCK_SH != 0 {
-        // Shared conflicts only with another description's exclusive.
-        if e.other_exclusive(owner) {
-            return Err(());
-        }
-        match e.position_of(owner) {
-            Some(i) => e.holders[i].exclusive = false,
-            None => e.holders.push(FlockHolder {
-                owner,
-                exclusive: false,
-            }),
-        }
-        return Ok(());
-    }
-    Err(())
 }
 
 /// `/proc/<pid>/task/` contents: the thread ids of `pid`'s group,
@@ -17535,11 +17327,8 @@ pub fn proc_thread_list(pid: u64) -> alloc::vec::Vec<u64> {
         .collect()
 }
 
-/// `/proc/locks` rows for every advisory lock this kernel holds.
-///
-/// Both registries feed it: `fd::locks` (the `fcntl` record locks, POSIX
-/// and OFD alike) and the `flock(2)` table. Linux lists all three flavours
-/// in the one file, and `lslocks` expects to find them there.
+/// `/proc/locks` rows for every advisory lock this kernel holds, `fcntl` and
+/// `flock` alike, and for the requests that wait for one.
 ///
 /// The pid translation happens HERE rather than in procfs, because it is
 /// namespace-relative: `report_pid_to` maps the owner into the READER's
@@ -17547,94 +17336,46 @@ pub fn proc_thread_list(pid: u64) -> alloc::vec::Vec<u64> {
 /// reports -1 — its owner is an open file description, so there is no
 /// process to name, and the description can outlive the task that made it.
 pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::LockRow> {
+    use crate::fd::locks::{LockKind, F_WRLCK, OFFSET_MAX};
     use narf_filesystem::procfs::aggregate::{LockFlavour, LockRow};
     let reader = current_task_id();
     let mut rows = alloc::vec::Vec::new();
+    let mut hidden = false;
 
-    for (file, l) in crate::fd::locks::snapshot() {
-        let ofd = l.kind == crate::fd::locks::LockKind::Ofd;
-        let pid = if ofd {
+    for row in crate::fd::locks::snapshot() {
+        let lock = row.lock;
+        let pid = if lock.kind == LockKind::Ofd {
             -1
         } else {
-            report_pid_to(reader, l.pid) as i32
+            report_pid_to(reader, lock.pid) as i32
         };
-        // `locks_show`: a process outside the reader's pid namespace.
-        if pid == 0 {
+        // `locks_show`: a lock of a process outside the reader's pid namespace
+        // is left out, and so are the requests that wait for it. A request is
+        // shown all the same.
+        if row.depth == 0 {
+            hidden = pid == 0;
+        }
+        if hidden {
             continue;
         }
         rows.push(LockRow {
-            flavour: if ofd {
-                LockFlavour::Ofd
-            } else {
-                LockFlavour::Posix
+            number: row.number,
+            depth: row.depth,
+            flavour: match lock.kind {
+                LockKind::Posix => LockFlavour::Posix,
+                LockKind::Ofd => LockFlavour::Ofd,
+                LockKind::Flock => LockFlavour::Flock,
             },
-            exclusive: l.ty == crate::fd::locks::F_WRLCK,
+            exclusive: lock.ty == F_WRLCK,
             pid,
-            dev: file.dev,
-            ino: file.ino,
-            start: l.start as u64,
+            dev: row.file.dev,
+            ino: row.file.ino,
+            start: lock.start as u64,
             // Linux's `fl_end == OFFSET_MAX`, which renders as EOF.
-            end: (l.end != crate::fd::locks::OFFSET_MAX).then_some(l.end as u64),
+            end: (lock.end != OFFSET_MAX).then_some(lock.end as u64),
         });
-    }
-
-    for (dev, ino, owner, exclusive) in flock_snapshot() {
-        rows.push(LockRow {
-            flavour: LockFlavour::Flock,
-            exclusive,
-            // A flock lock is owned by the description too, so Linux has
-            // no pid for it either — `locks_translate_pid` keys on
-            // FL_OFDLCK, which flock locks do not set, so it reports the
-            // creating process. NARF does not retain one, and inventing
-            // the current reader's pid would be worse than -1.
-            pid: -1,
-            dev,
-            ino,
-            // flock is whole-file: Linux prints a literal "0 EOF".
-            start: 0,
-            end: None,
-        });
-        let _ = owner;
     }
     rows
-}
-
-/// Every `flock(2)` holder currently on file, for `/proc/locks`.
-///
-/// One row per holding description, which is only expressible because the
-/// holders are a list of owners rather than the anonymous shared COUNT
-/// they used to be — the count could not name anyone, so the file could
-/// not have listed them.
-pub(crate) fn flock_snapshot() -> alloc::vec::Vec<(u64, u64, u64, bool)> {
-    let g = FLOCK_TABLE.lock();
-    let Some(map) = g.as_ref() else {
-        return alloc::vec::Vec::new();
-    };
-    map.values()
-        .flat_map(|e| {
-            e.holders
-                .iter()
-                .map(move |h| (e.dev, e.ino, h.owner, h.exclusive))
-        })
-        .collect()
-}
-
-/// Drop every `flock(2)` lock held by one open file description.
-///
-/// Called from that description's `Drop`, which is what "the last
-/// descriptor referring to it was closed" actually means — the same
-/// release rule, and the same hook, as an OFD record lock.
-pub(crate) fn release_flock_owner(owner: u64) {
-    let mut g = FLOCK_TABLE.lock();
-    let Some(map) = g.as_mut() else {
-        return;
-    };
-    for e in map.values_mut() {
-        if let Some(i) = e.position_of(owner) {
-            e.holders.remove(i);
-        }
-    }
-    map.retain(|_, e| !e.holders.is_empty());
 }
 
 // ── Terminal attributes (termios) ───────────────────────────────

@@ -131,6 +131,22 @@ pub struct TaskCputime {
     /// resume/dispatch path — so a task that has run at all reports >= 1,
     /// on both arches and both execution models.
     dispatches: AtomicU64,
+    /// Times it gave up a CPU to wait (`nvcsw`), and times another task took
+    /// the CPU while it could have gone on (`nivcsw`).
+    voluntary_switches: AtomicU64,
+    involuntary_switches: AtomicU64,
+    /// It left its CPU while it could have gone on, and has not run since.
+    left_runnable: AtomicBool,
+    /// Dispatches on another CPU than the one before (`se.nr_migrations`).
+    migrations: AtomicU64,
+    /// When it last came to a CPU, in TSC cycles (`se.exec_start`).
+    exec_start_cycles: AtomicU64,
+    /// Its virtual runtime as of the last pick, in cycles (`se.vruntime`).
+    vruntime_cycles: AtomicU64,
+    /// When AVX-512 state was last saved for it, in TSC cycles, or 0
+    /// (`fpu->avx512_timestamp`).
+    #[cfg(target_arch = "x86_64")]
+    avx512_cycles: AtomicU64,
 }
 
 const _: () = assert!(core::mem::align_of::<TaskCputime>() > WORD_FLAGS);
@@ -169,6 +185,14 @@ impl TaskCputime {
             ssbd: AtomicBool::new(false),
             run_delay_cycles: AtomicU64::new(0),
             dispatches: AtomicU64::new(0),
+            voluntary_switches: AtomicU64::new(0),
+            involuntary_switches: AtomicU64::new(0),
+            left_runnable: AtomicBool::new(false),
+            migrations: AtomicU64::new(0),
+            exec_start_cycles: AtomicU64::new(0),
+            vruntime_cycles: AtomicU64::new(0),
+            #[cfg(target_arch = "x86_64")]
+            avx512_cycles: AtomicU64::new(0),
         }
     }
 
@@ -185,10 +209,83 @@ impl TaskCputime {
         narf_time::cycles_to_ns(self.run_delay_cycles.load(Ordering::Relaxed))
     }
 
-    /// Count one dispatch of this task, at slice start.
+    /// Count one dispatch of this task, at slice start `now`.
     #[inline]
-    pub(crate) fn note_dispatch(&self) {
+    pub(crate) fn note_dispatch(&self, now: u64) {
         self.dispatches.fetch_add(1, Ordering::Relaxed);
+        self.exec_start_cycles.store(now, Ordering::Relaxed);
+    }
+
+    /// The task leaves its CPU, and `runnable` says whether it would have gone
+    /// on. `__schedule` takes `nvcsw` for a task with a sleeping `prev_state`,
+    /// and `nivcsw` for one that stays `TASK_RUNNING`, also after
+    /// `sched_yield`. The second is counted once somebody else had the CPU.
+    #[inline]
+    pub(crate) fn note_depart(&self, runnable: bool) {
+        self.left_runnable.store(runnable, Ordering::Relaxed);
+        if !runnable {
+            self.voluntary_switches.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The task comes to a CPU. `switched` is `prev != next`: another task, or
+    /// the idle loop, was the last to have that CPU.
+    #[inline]
+    fn note_arrive(&self, switched: bool) {
+        if !self.left_runnable.load(Ordering::Relaxed) {
+            return;
+        }
+        self.left_runnable.store(false, Ordering::Relaxed);
+        if switched {
+            self.involuntary_switches.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `(nvcsw, nivcsw)`.
+    pub fn switches(&self) -> (u64, u64) {
+        (
+            self.voluntary_switches.load(Ordering::Relaxed),
+            self.involuntary_switches.load(Ordering::Relaxed),
+        )
+    }
+
+    /// When the task last came to a CPU, in ns since boot.
+    pub fn exec_start_ns(&self) -> u64 {
+        narf_time::cycles_to_ns(self.exec_start_cycles.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(crate) fn note_migration(&self) {
+        self.migrations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How often the task came to another CPU than the one before.
+    pub fn migrations(&self) -> u64 {
+        self.migrations.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn note_vruntime(&self, cycles: u64) {
+        self.vruntime_cycles.store(cycles, Ordering::Relaxed);
+    }
+
+    /// The task's virtual runtime when it was last picked.
+    pub fn vruntime_ns(&self) -> u64 {
+        narf_time::cycles_to_ns(self.vruntime_cycles.load(Ordering::Relaxed))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn note_avx512(&self, now: u64) {
+        self.avx512_cycles.store(now, Ordering::Relaxed);
+    }
+
+    /// How long ago the task was last switched out with AVX-512 state in its
+    /// registers. `None` if it never was.
+    #[cfg(target_arch = "x86_64")]
+    pub fn avx512_elapsed_ns(&self) -> Option<u64> {
+        let at = self.avx512_cycles.load(Ordering::Relaxed);
+        (at != 0).then(|| narf_time::cycles_to_ns(narf_time::now_cycles().saturating_sub(at)))
     }
 
     /// Dispatches so far (slice starts), including the slice running now.
@@ -542,6 +639,9 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
         if !task.is_null() && task != task_of(old) {
             // SAFETY: caller contract — `task` is live while installed.
             unsafe { (*task).cpu.store(cpu as u32, Ordering::Release) };
+            let switched = task as usize != cell.last_switched.load(Ordering::Relaxed);
+            // SAFETY: caller contract — `task` is live while installed.
+            unsafe { (*task).note_arrive(switched) };
             // Speculative Store Bypass follows the task (Linux
             // `__switch_to_xtra` -> `__speculation_ctrl_update`, TIF_SSBD).
             // A task comes to run on this CPU only by having its identity

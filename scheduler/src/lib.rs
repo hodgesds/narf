@@ -691,6 +691,13 @@ fn register_live_user_address_space(id: TaskId, address_space: &Arc<AddressSpace
     live.push((id, address_space.clone()));
 }
 
+/// Test-only: the synthetic user task `id` runs in `space`, until [`exit_mm`].
+#[doc(hidden)]
+pub fn __test_register_user_address_space(id: TaskId, space: &Arc<AddressSpace>) {
+    space.scheduler_attach_user_task();
+    register_live_user_address_space(id, space);
+}
+
 fn replace_live_user_address_space(id: TaskId, address_space: &Arc<AddressSpace>) {
     narf_memory::as_origin::note_owner(address_space, id.raw());
     if let Some((_, existing)) = LIVE_USER_ADDRESS_SPACES
@@ -1698,9 +1705,13 @@ impl WakeCell {
     /// own timer, started no wait. A wake after this stamps for itself.
     #[inline]
     pub(crate) fn stamp_depart(&self) {
-        if self.flag.load(Ordering::Acquire) {
+        let runnable = self.flag.load(Ordering::Acquire);
+        if runnable {
             self.wake_cyc
                 .store(narf_time::now_cycles(), Ordering::Relaxed);
+        }
+        if let Some(cputime) = self.cputime.as_ref() {
+            cputime.note_depart(runnable);
         }
     }
 
@@ -2540,6 +2551,9 @@ fn note_runnable_peer(home: u32, task: u64) {
 fn publish_current_sched(cpu: usize, slot: &TaskSlot) {
     if cpu >= CURRENT_SCHED.len() {
         return;
+    }
+    if let Some(cputime) = slot.awake.cputime.as_ref() {
+        cputime.note_vruntime(slot.vruntime);
     }
     let s = &CURRENT_SCHED[cpu];
     s.vruntime.store(slot.vruntime, Ordering::Relaxed);

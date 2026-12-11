@@ -1779,6 +1779,13 @@ fn walk_to_leaf(pml4_phys: PhysAddr, virt: crate::VirtAddr) -> Option<*mut u64> 
     }
 }
 
+/// The swap entry in the leaf at `virt`, if it holds one. The caller keeps the
+/// tables under `pml4_phys` in place.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn swap_entry_at(pml4_phys: PhysAddr, virt: crate::VirtAddr) -> Option<SwapPte> {
+    SwapPte::decode(read_leaf_pte(pml4_phys, virt)?)
+}
+
 /// Read the raw leaf PTE value at `virt`, or `None` if any intermediate
 /// level is missing (so there is no leaf slot).
 #[cfg(target_arch = "x86_64")]

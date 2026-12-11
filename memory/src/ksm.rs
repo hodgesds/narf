@@ -956,6 +956,11 @@ pub struct KsmStats {
     pub rmap_items: u64,
 }
 
+/// `folio_test_ksm`: whether `phys` is a page that ksmd merged.
+pub(crate) fn is_merged(phys: PhysAddr) -> bool {
+    STATE.lock().as_ref().is_some_and(|s| s.is_ksm_frame(phys))
+}
+
 pub fn stats() -> KsmStats {
     with_state(|st| {
         let (mut chains, mut dups) = (0, 0);

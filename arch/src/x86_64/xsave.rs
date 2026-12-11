@@ -394,6 +394,30 @@ pub unsafe fn fpu_save(buf: *mut u8) {
     }
 }
 
+/// Whether tasks may use AVX-512: the CPU has it and its state is switched.
+pub fn avx512_enabled() -> bool {
+    let mask = FPU_XSAVE_MASK.load(core::sync::atomic::Ordering::Acquire);
+    mask & XSAVE_AVX512_GROUP == XSAVE_AVX512_GROUP
+}
+
+/// Whether the image that [`fpu_save`] made has AVX-512 state in use
+/// (`header.xfeatures & XFEATURE_MASK_AVX512`).
+///
+/// # Safety
+/// `buf` was filled by [`fpu_save`].
+#[inline]
+pub unsafe fn saved_avx512(buf: *const u8) -> bool {
+    /// XSTATE_BV, the first word of the XSAVE header.
+    const XSTATE_BV: usize = 512;
+    if !avx512_enabled() {
+        return false;
+    }
+    // SAFETY: with a mask the image is an XSAVE one, at least 576 bytes and
+    // aligned to 64.
+    let in_use = unsafe { buf.add(XSTATE_BV).cast::<u64>().read() };
+    in_use & XSAVE_AVX512_GROUP != 0
+}
+
 /// Restore the current CPU's FPU state from `buf`. Mirror of [`fpu_save`].
 ///
 /// # Safety

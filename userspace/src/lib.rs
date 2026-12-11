@@ -62,6 +62,7 @@ pub mod epoll;
 pub mod errno;
 pub mod fd;
 mod file_caps;
+mod futex_pi;
 pub mod futex_policy;
 mod group_exec;
 pub mod handlers;
@@ -93,6 +94,8 @@ pub mod poll;
 pub mod posix_timer;
 mod proc_cpu_time;
 mod proc_identity;
+pub mod proc_task;
+mod proc_task_tests;
 pub mod process;
 pub mod ptrace;
 #[cfg(target_arch = "x86_64")]
@@ -158,6 +161,7 @@ mod abi_batch_restore_tests;
 mod abi_bpf_btf_tests;
 mod abi_bpf_tests;
 mod abi_btrfs_loading_tests;
+mod abi_close_tests;
 mod abi_coherence_9p_tests;
 mod abi_coherence_btrfs_tests;
 mod abi_coherence_exfat_tests;
@@ -176,6 +180,7 @@ mod abi_fdio_tests;
 mod abi_filemap_tests;
 mod abi_fsx2_tests;
 mod abi_fsx_tests;
+mod abi_futex_pi_tests;
 mod abi_futex_tests;
 // The FIDO authenticator behind the fake transport is a test fixture.
 #[cfg(feature = "kernel-test")]

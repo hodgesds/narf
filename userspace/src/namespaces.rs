@@ -1395,6 +1395,9 @@ impl IdMapEntry {
 struct UserInner {
     uid_map: Vec<IdMapEntry>,
     gid_map: Vec<IdMapEntry>,
+    /// Project ids, which disk quotas are kept by. Written once too; empty
+    /// means not written.
+    projid_map: Vec<IdMapEntry>,
     /// Linux one-shot rule: uid_map/gid_map may be written exactly
     /// once. Tracked separately per map.
     uid_map_written: bool,
@@ -1471,6 +1474,11 @@ impl UserNamespace {
                     count: u32::MAX,
                 }],
                 gid_map: alloc::vec![IdMapEntry {
+                    inner_start: 0,
+                    outer_start: 0,
+                    count: u32::MAX,
+                }],
+                projid_map: alloc::vec![IdMapEntry {
                     inner_start: 0,
                     outer_start: 0,
                     count: u32::MAX,
@@ -1665,7 +1673,9 @@ impl UserNamespace {
         if !writer_has_map_admin || !same_or_parent(writer_ns, self, parent) {
             return Err(IdMapWriteError::Permission);
         }
-        let normalized = normalize_idmap(parent, &entries, true)?;
+        let normalized = normalize_idmap(&entries, |start, count| {
+            parent.translate_uid_range_to_host(start, count)
+        })?;
         let self_map = entries.len() == 1
             && entries[0].count == 1
             && normalized[0].outer_start == self.owner_uid
@@ -1707,7 +1717,9 @@ impl UserNamespace {
             return Err(IdMapWriteError::Permission);
         }
         let (writer_uid_host, writer_gid_host) = writer_ids_host;
-        let normalized = normalize_idmap(parent, &entries, false)?;
+        let normalized = normalize_idmap(&entries, |start, count| {
+            parent.translate_gid_range_to_host(start, count)
+        })?;
         let mut g = self.inner.lock();
         let self_map = !g.setgroups_allowed
             && entries.len() == 1
@@ -1722,6 +1734,28 @@ impl UserNamespace {
         }
         g.gid_map = normalized;
         g.gid_map_written = true;
+        Ok(())
+    }
+
+    /// `proc_projid_map_write`: "Anyone can set any valid project id no
+    /// capability needed", from this namespace or its parent.
+    pub fn write_projid_map(
+        &self,
+        entries: Vec<IdMapEntry>,
+        writer_ns: &UserNamespace,
+    ) -> Result<(), IdMapWriteError> {
+        let parent = self.parent.as_ref().ok_or(IdMapWriteError::Permission)?;
+        if !same_or_parent(writer_ns, self, parent) {
+            return Err(IdMapWriteError::Permission);
+        }
+        let normalized = normalize_idmap(&entries, |start, count| {
+            translate_range_to_host(&parent.inner.lock().projid_map, start, count)
+        })?;
+        let mut g = self.inner.lock();
+        if !g.projid_map.is_empty() {
+            return Err(IdMapWriteError::Permission);
+        }
+        g.projid_map = normalized;
         Ok(())
     }
 
@@ -1771,27 +1805,36 @@ impl UserNamespace {
     /// `      0     1000          1\n`. `is_uid` selects which map. The second
     /// column is relative to the opener, or our parent for self-reads.
     pub fn render_map(&self, is_uid: bool, reader: &UserNamespace) -> String {
-        use core::fmt::Write as _;
-        let g = self.inner.lock();
-        let map = if is_uid {
-            g.uid_map.clone()
+        if is_uid {
+            self.render_extents(reader, |inner| &inner.uid_map)
         } else {
-            g.gid_map.clone()
-        };
-        drop(g);
+            self.render_extents(reader, |inner| &inner.gid_map)
+        }
+    }
+
+    pub fn render_projid_map(&self, reader: &UserNamespace) -> String {
+        self.render_extents(reader, |inner| &inner.projid_map)
+    }
+
+    fn render_extents(
+        &self,
+        reader: &UserNamespace,
+        which: fn(&UserInner) -> &Vec<IdMapEntry>,
+    ) -> String {
+        use core::fmt::Write as _;
+        let map = which(&self.inner.lock()).clone();
         let lower = if reader.id() == self.id {
             self.parent.as_deref().unwrap_or(reader)
         } else {
             reader
         };
+        let lower = which(&lower.inner.lock()).clone();
         let mut s = String::new();
         for e in map.iter() {
-            let outer = if is_uid {
-                lower.translate_uid_from_host(e.outer_start)
-            } else {
-                lower.translate_gid_from_host(e.outer_start)
-            }
-            .unwrap_or(u32::MAX);
+            let outer = lower
+                .iter()
+                .find_map(|lower| lower.outer_to_inner(e.outer_start))
+                .unwrap_or(u32::MAX);
             let _ = writeln!(s, "{:>10} {:>10} {:>10}", e.inner_start, outer, e.count);
         }
         s
@@ -1841,22 +1884,18 @@ fn translate_range_to_host(map: &[IdMapEntry], start: u32, count: u32) -> Option
     })
 }
 
+/// `translate` is the parent's `map_id_range_down`.
 fn normalize_idmap(
-    parent: &UserNamespace,
     entries: &[IdMapEntry],
-    is_uid: bool,
+    translate: impl Fn(u32, u32) -> Option<u32>,
 ) -> Result<Vec<IdMapEntry>, IdMapWriteError> {
     if !valid_idmap(entries) {
         return Err(IdMapWriteError::Invalid);
     }
     let mut normalized = Vec::with_capacity(entries.len());
     for entry in entries {
-        let host_start = if is_uid {
-            parent.translate_uid_range_to_host(entry.outer_start, entry.count)
-        } else {
-            parent.translate_gid_range_to_host(entry.outer_start, entry.count)
-        }
-        .ok_or(IdMapWriteError::Permission)?;
+        let host_start =
+            translate(entry.outer_start, entry.count).ok_or(IdMapWriteError::Permission)?;
         if host_start.checked_add(entry.count).is_none() {
             return Err(IdMapWriteError::Invalid);
         }

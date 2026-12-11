@@ -1526,6 +1526,15 @@ fn user_fpu_save_task(cpu: usize, task: &KernelTask) {
         unsafe {
             narf_arch::x86_64::xsave::fpu_save(area);
         }
+        // `save_fpregs_to_fpstate`: "AVX512 state is tracked here because its
+        // use is known to slow the max clock speed of the core."
+        //
+        // SAFETY: `fpu_save` just filled this area.
+        if unsafe { narf_arch::x86_64::xsave::saved_avx512(area) } {
+            if let Some(cputime) = task_wake_cell(task).and_then(|cell| cell.cputime.as_ref()) {
+                cputime.note_avx512(narf_time::now_cycles());
+            }
+        }
         task.user_fpu_live.store(false, Ordering::Release);
     }
     if !area.is_null() {
@@ -2557,6 +2566,25 @@ fn this_cpu() -> usize {
     }
 }
 
+/// `set_task_cpu`: the task of `last_cpu` (`u32::MAX` before it first ran) comes
+/// to `cpu`, where only that CPU calls this. Writes nothing if it was there
+/// before.
+#[inline]
+pub(crate) fn note_cpu(
+    last_cpu: &AtomicU32,
+    cpu: u32,
+    cputime: Option<&crate::cputime::TaskCputime>,
+) {
+    let before = last_cpu.load(Ordering::Relaxed);
+    if before == cpu {
+        return;
+    }
+    last_cpu.store(cpu, Ordering::Release);
+    if let Some(cputime) = cputime.filter(|_| before != u32::MAX) {
+        cputime.note_migration();
+    }
+}
+
 /// Stamp the start of `task`'s slice on `cpu`. Single definition for every
 /// resume/dispatch path (direct handoff, poll_to_yield, preempt-resume, yield-
 /// resume) so the slice window has exactly one origin — the analogue of Linux
@@ -2584,7 +2612,7 @@ fn stamp_slice_start_at(task: &KernelTask, cpu: usize, now: u64, slice_start: u6
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if let Some(cell) = task_wake_cell(task) {
         if let Some(cputime) = cell.cputime.as_ref() {
-            cputime.note_dispatch();
+            cputime.note_dispatch(now);
         }
         // Feed the wait-time accumulators (Linux `sched_info_arrive`):
         // the wake-arrival stamp (`WakeCell::wake_cyc`, stamped on every
@@ -2638,7 +2666,8 @@ fn stamp_slice_start_at(task: &KernelTask, cpu: usize, now: u64, slice_start: u6
     // timer so the task is preempted precisely at slice exhaustion instead of at
     // the next coarse periodic tick. Compiled out (and `cpu` unused) by default.
     if let Some(control) = task.user_scheduling.as_ref() {
-        control.last_cpu.store(cpu as u32, Ordering::Release);
+        let cputime = task_wake_cell(task).and_then(|cell| cell.cputime.as_deref());
+        note_cpu(&control.last_cpu, cpu as u32, cputime);
     }
     #[cfg(feature = "hrtick")]
     crate::hrtick::arm(cpu, slice_start, task.slice_cycles.load(Ordering::Acquire));

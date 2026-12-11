@@ -187,9 +187,8 @@ fn handle_death(uaddr: u64, tid: u32, pi: bool, pending: bool) -> Option<()> {
             // Somebody set FUTEX_WAITERS meanwhile.
             continue;
         }
-        // Linux hands a PI futex to its next waiter in `exit_pi_state_list`.
-        // Here a woken waiter takes it by the word, like any other.
-        if word & FUTEX_WAITERS != 0 {
+        // The waiters of a PI futex get it from `futex_pi::exit`.
+        if !pi && word & FUTEX_WAITERS != 0 {
             wake(uaddr);
         }
         return Some(());

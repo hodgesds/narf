@@ -17,13 +17,6 @@ const FUTEX_TRYLOCK_PI: u64 = 8;
 const FUTEX_WAIT_REQUEUE_PI: u64 = 11;
 const FUTEX_LOCK_PI2: u64 = 13;
 
-/// The PI futex word (`include/uapi/linux/futex.h`): the owner's TID in the
-/// low 30 bits, plus "a task is blocked in the kernel on this lock" and
-/// "the previous owner died holding it".
-const FUTEX_WAITERS: u32 = 0x8000_0000;
-const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
-const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
-
 /// `kernel/futex/syscalls.c::SYSCALL_DEFINE6(futex)` → `do_futex()`.
 ///
 /// The errno a futex op returns is not advisory — glibc's and musl's
@@ -58,11 +51,10 @@ pub(crate) fn sys_futex(ctx: &mut dyn TrapContext) {
     // `current_user_task()` lookup plus two atomic stores clearing
     // `futex_uaddr`/`futex_namespace`, but only the paths that actually
     // park can leave park state behind, and each of those clears it
-    // itself — `futex_block` at its loop top, the park-loop exit paths,
-    // and `futex_lock_pi` at its entry (a woken PI locker re-executes and
-    // can take the lock while its park state is still set). A non-parking
-    // op (notably `FUTEX_WAKE`) therefore skips the lookup and stores
-    // entirely. `futex2` wait/wake never had this clear and are unchanged.
+    // itself — `futex_block` at its loop top, and the park-loop exit paths.
+    // A non-parking op (notably `FUTEX_WAKE`) therefore skips the lookup and
+    // stores entirely. `futex2` wait/wake never had this clear and are
+    // unchanged.
     // Step 1: the timespec is decoded in the syscall wrapper, before
     // `do_futex` sees the op. `futex_init_timeout` treats FUTEX_WAIT's
     // timespec as a RELATIVE duration and every other timeout-carrying
@@ -243,8 +235,10 @@ pub(crate) fn sys_futex(ctx: &mut dyn TrapContext) {
             // tests ++ret >= (int)nr_wake after removing a matching waiter,
             // so zero and negative signed counts both wake at most one.
             let want = classic_futex_wake_count(val);
-            let woken = futex_wake_waiters_key_bitset(key, want, bitset);
-            ctx.set_return(SyscallReturn::ok(woken as u64));
+            ctx.set_return(match futex_wake_checked(key, want, bitset) {
+                Ok(woken) => SyscallReturn::ok(woken as u64),
+                Err(errno) => errno_ret(errno),
+            });
         }
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
             // futex(uaddr, REQUEUE, nr_wake, nr_requeue, uaddr2[, val3]):
@@ -285,14 +279,20 @@ pub(crate) fn sys_futex(ctx: &mut dyn TrapContext) {
             // the movers' next backstop re-check then proceeds to
             // userspace and re-evaluates there (spurious, never lost).
             let new_val = futex_read_user_word(uaddr2).unwrap_or(0);
-            let (woken, moved) =
-                futex_requeue_waiters_keyed(key, key2, uaddr2, val, args.arg3 as u32, new_val);
-            ctx.set_return(SyscallReturn::ok((woken + moved) as u64));
+            let n_move = args.arg3 as u32;
+            let done = futex_requeue_waiters_keyed(key, key2, uaddr2, val, n_move, new_val);
+            ctx.set_return(match done {
+                Ok((woken, moved)) => SyscallReturn::ok((woken + moved) as u64),
+                Err(errno) => errno_ret(errno),
+            });
         }
         FUTEX_LOCK_PI | FUTEX_LOCK_PI2 | FUTEX_TRYLOCK_PI => {
             futex_lock_pi(ctx, uaddr, key, deadline, op == FUTEX_TRYLOCK_PI)
         }
-        FUTEX_UNLOCK_PI => futex_unlock_pi(ctx, uaddr, key),
+        FUTEX_UNLOCK_PI => ctx.set_return(match crate::futex_pi::unlock(uaddr, key) {
+            Ok(()) => SyscallReturn::ok(0),
+            Err(errno) => errno_ret(errno),
+        }),
         // `do_futex` falls off the end of its switch with `return -ENOSYS`
         // — that includes the requeue-PI ops NARF does not implement. ENOSYS is
         // the word libc probes look for when they decide to fall back to
@@ -309,25 +309,7 @@ pub(crate) fn sys_futex(ctx: &mut dyn TrapContext) {
 /// glibc builds every `PTHREAD_PRIO_INHERIT` mutex on these ops, and it
 /// treats any error it does not expect from LOCK_PI as "acquired" — so this
 /// must return 0 only when the caller really owns the lock, and must never
-/// return EINTR (Linux restarts it after a signal). Both fall out of the
-/// RIP-rewind park: a blocked locker parks on the futex key with the
-/// syscall rewound, and re-executes this function from the top when it is
-/// woken — by `futex_unlock_pi`, by a timeout, or by a signal, whose
-/// handler runs first.
-///
-/// Order, as `futex_lock_pi_atomic` + `futex_lock_pi`: EFAULT; EDEADLK when
-/// the caller already owns it — unless the caller holds an ordered-handoff
-/// grant for this word, in which case the unlock path transferred the lock
-/// to it directly and 0 is the acquire; a free word is taken atomically
-/// (keeping OWNER_DIED, and FUTEX_WAITERS while others are parked); ESRCH
-/// when the owner does not exist; EWOULDBLOCK for trylock; otherwise
-/// FUTEX_WAITERS is set and the caller parks until the deadline
-/// (ETIMEDOUT — except a designated waiter re-parks while its handoff is
-/// still in flight instead of timing out).
-///
-/// LINUX-GAP: no priority inheritance proper — a blocked waiter does not
-/// boost the owner's scheduling priority (`rt_mutex_adjust_prio_chain`).
-/// The lock protocol and its errnos are Linux's; only the boost is missing.
+/// return EINTR: a signal restarts it, whatever the handler says.
 fn futex_lock_pi(
     ctx: &mut dyn TrapContext,
     uaddr: u64,
@@ -335,243 +317,30 @@ fn futex_lock_pi(
     deadline: Option<u64>,
     trylock: bool,
 ) {
-    // Start from clean park state: the park path below publishes
-    // `futex_uaddr` and parks, and a woken locker re-executes this function
-    // and can take the lock (or report EDEADLK/ESRCH) on the next pass while
-    // that park state is still set. `sys_futex` no longer clears it for
-    // every op, so this entry clear is what keeps a taken PI lock from
-    // leaving a stale park target for a later park loop to re-register on.
-    if let Some(uctx) = crate::user_task::current_user_task() {
-        // SAFETY: uctx is live for this trap; atomic fields.
-        unsafe {
-            (*uctx).futex_uaddr.store(0, Ordering::Release);
-            (*uctx).futex_namespace.store(0, Ordering::Release);
-            (*uctx).futex_park_pi.store(false, Ordering::Release);
-        }
-    }
-    let task = current_task_id();
-    let me = (linux_tid_for_task(task) as u32) & FUTEX_TID_MASK;
-    // Each pass either decides, or lost a compare-and-swap to another
-    // writer of the word; the next pass sees the newer value.
-    loop {
-        let Some((gen, uval)) = futex_wait_seqlock_read_key(key, || futex_read_user_word(uaddr))
-        else {
-            ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-            return;
-        };
-        let owner = uval & FUTEX_TID_MASK;
-        if owner == me {
-            // Ordered handoff: the unlock path may have transferred this
-            // lock to us directly — the word names us AND a grant for this
-            // word sits on our task ctx (see `futex_pi_designate_head`).
-            // That grant is the only thing that tells the transfer apart
-            // from a recursive lock attempt: the word alone cannot, both
-            // present our own TID as owner. A grant is consumed exactly
-            // once, here; without one this is a genuine recursive lock.
-            if futex_pi_take_grant(uaddr) {
-                ctx.set_return(SyscallReturn::ok(0));
-            } else {
-                ctx.set_return(SyscallReturn::ok((-EDEADLK) as u64));
-            }
-            return;
-        }
-        if owner == 0 {
-            let mut newval = (uval & FUTEX_OWNER_DIED) | me;
-            if futex_waiter_count_key(key) > 0 {
-                newval |= FUTEX_WAITERS;
-            }
-            // SAFETY: `uaddr` passed `get_futex_key` (aligned, user range).
-            match unsafe { cmpxchg_user_u32(uaddr, uval, newval) } {
-                Ok(prev) if prev == uval => {
-                    ctx.set_return(SyscallReturn::ok(0));
-                    return;
-                }
-                Ok(_) => continue,
-                Err(_) => {
-                    ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-                    return;
-                }
-            }
-        }
-        // `attach_to_pi_owner`: a TID that names no task is -ESRCH.
-        if task_of_visible_tid(u64::from(owner)).is_none() {
-            ctx.set_return(SyscallReturn::ok((-ESRCH) as u64));
-            return;
-        }
-        if trylock {
-            ctx.set_return(SyscallReturn::ok((-EAGAIN) as u64));
-            return;
-        }
-        // Make the owner's unlock come to the kernel.
-        let parked_on = uval | FUTEX_WAITERS;
-        if uval & FUTEX_WAITERS == 0 {
-            // SAFETY: as above.
-            match unsafe { cmpxchg_user_u32(uaddr, uval, parked_on) } {
-                Ok(prev) if prev == uval => {}
-                Ok(_) => continue,
-                Err(_) => {
-                    ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-                    return;
-                }
-            }
-        }
-        let deadline = deadline.unwrap_or(u64::MAX);
-        if deadline <= narf_scheduler::narf_time::monotonic_ns() {
-            // A designated waiter must not time out while the handoff is
-            // still in flight: the unlock path sets the grant BEFORE
-            // rewriting the word, and this pass may still see the word
-            // naming the unlocker. Re-park instead of reporting
-            // ETIMEDOUT — the unlock's wake (or, on its error path, the
-            // generation bump in `futex_pi_release_designation`) wakes
-            // us, and the word names us by then. If the unlock failed
-            // it cleared our grant, so the next pass reports ETIMEDOUT
-            // normally; the park below is bounded by the already-expired
-            // deadline, so this costs one prompt re-execution, not a
-            // sleep.
-            if !futex_pi_has_grant(uaddr) {
-                ctx.set_return(SyscallReturn::ok((-ETIMEDOUT) as u64));
-                return;
-            }
-        }
-        let (Some(uctx), Some(hook)) = (
-            crate::user_task::current_user_task(),
-            crate::user_task::yield_hook(),
-        ) else {
-            // No task to park (the in-kernel test harness): the lock is
-            // held by someone else and cannot be waited for here.
-            ctx.set_return(SyscallReturn::ok((-EAGAIN) as u64));
-            return;
-        };
-        #[cfg(target_arch = "x86_64")]
-        const SYSCALL_INSN_LEN: u64 = 2;
-        #[cfg(target_arch = "aarch64")]
-        const SYSCALL_INSN_LEN: u64 = 4;
-        // Re-execute LOCK_PI when woken: the decision above is re-made
-        // against the word as it is then.
-        ctx.set_rip(ctx.rip().wrapping_sub(SYSCALL_INSN_LEN));
-        // SAFETY: uctx is live for the trap round-trip.
-        unsafe {
-            let uc = &*uctx;
-            uc.futex_park_gen.store(gen, Ordering::Release);
-            // The park loop re-validates the word against this, so an
-            // unlock that rewrote it unparks even if its wake raced ahead.
-            uc.futex_val.store(parked_on, Ordering::Release);
-            // A PI locker parks as a PI waiter, so the unlock path may
-            // designate it; a plain waiter on the same word is refused
-            // -EINVAL instead (Refs #2574).
-            futex_park_publish(uc, uaddr, key, FUTEX_BITSET_MATCH_ANY, true);
-            uc.sleep_deadline_ns.store(deadline, Ordering::Release);
-            ctx.save_user_state(uc.state.get() as *mut u8);
-            *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
-            if narf_scheduler::stackful::user_own_stack_enabled() {
-                own_stack_block(ctx);
-                // `futex_lock_pi` turns an interrupted lock into
-                // -ERESTARTNOINTR: a handler runs and the lock attempt
-                // resumes, SA_RESTART or not — never -EINTR.
-                uc.syscall_restart_kind
-                    .store(crate::user_task::SYSCALL_RESTART_NOINTR, Ordering::Release);
-                return;
-            }
-            hook(uctx);
-        }
-    }
-}
-
-/// `kernel/futex/pi.c::futex_unlock_pi`: release the PI lock at `uaddr`.
-/// EFAULT, then EPERM unless the caller owns it. A plain `FUTEX_WAIT`
-/// waiter at the head is -EINVAL (Linux `__futex_unlock_pi`): the word
-/// stays owned, nobody is woken, and no PI waiter behind it is reached.
-/// With PI tasks parked on it, ownership transfers DIRECTLY to the head
-/// waiter: the word is rewritten
-/// with the head waiter's TID (keeping FUTEX_WAITERS while further waiters
-/// remain), and the waiter is woken. The woken waiter re-executes
-/// FUTEX_LOCK_PI, finds itself the owner with a handoff grant, and
-/// acquires — no other locker can take the word in between, because the
-/// word never sits free while a waiter is queued: the old
-/// cmpxchg-to-FUTEX_WAITERS + wake-1 let the unlocker itself (or any new
-/// locker) re-take the word via cmpxchg before the woken waiter was
-/// scheduled. Only the head waiter may take a contended lock; the
-/// transfer is FIFO-ordered (the queue is the FIFO in `futex_queue.rs`).
-/// With no live head waiter the word falls back to the old shape —
-/// FUTEX_WAITERS with no owner (or 0 when nobody is parked) — and one
-/// waiter is woken; the free-word take is ungated, so that fallback can
-/// never strand a waiter. PI priority boost is still unimplemented
-/// (the LINUX-GAP in `futex_lock_pi`): this is FIFO-ordered acquisition
-/// only.
-fn futex_unlock_pi(ctx: &mut dyn TrapContext, uaddr: u64, key: FutexKey) {
-    let task = current_task_id();
-    let me = (linux_tid_for_task(task) as u32) & FUTEX_TID_MASK;
-    let Some(mut uval) = futex_read_user_word(uaddr) else {
-        ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-        return;
+    let waiting = match crate::futex_pi::lock(uaddr, key, trylock) {
+        Ok(Some(waiting)) => waiting,
+        Ok(None) => return ctx.set_return(SyscallReturn::ok(0)),
+        Err(errno) => return ctx.set_return(errno_ret(errno)),
     };
-    if uval & FUTEX_TID_MASK != me {
-        ctx.set_return(SyscallReturn::ok((-EPERM) as u64));
-        return;
-    }
-    // Designate BEFORE rewriting the word (see `futex_pi_designate_head`).
-    // With no live head waiter this is None and the word below falls back
-    // to the old unowned shape. A plain waiter at the head is Linux's
-    // -EINVAL (`__futex_unlock_pi`: `top_waiter->pi_state == NULL`): the
-    // word stays owned, nobody is woken, and no PI waiter behind it is
-    // reached — the futex is inconsistent, and the caller is told so.
-    let designated = match futex_pi_designate_head(key, uaddr) {
-        FutexPiDesignationOutcome::Designated(designation) => Some(designation),
-        FutexPiDesignationOutcome::NoWaiter => None,
-        FutexPiDesignationOutcome::PlainHeadWaiter => {
-            ctx.set_return(SyscallReturn::ok((-EINVAL) as u64));
+    let end = if waiting.deadlocks() {
+        Err(EDEADLK)
+    } else {
+        let arm = |waker: &core::task::Waker| waiting.arm(waker);
+        Ok(wait_event_interruptible(ctx, deadline, || waiting.granted(), arm))
+    };
+    // The lock may have been granted in the last moment.
+    let errno = match (waiting.finish(), end) {
+        (Ok(true), _) => 0,
+        (Err(errno), _) | (Ok(false), Err(errno)) => errno,
+        (Ok(false), Ok(WaitEnd::Interrupted)) => {
+            restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_NOINTR);
             return;
         }
+        (Ok(false), Ok(WaitEnd::TimedOut)) => ETIMEDOUT,
+        (Ok(false), Ok(WaitEnd::Done | WaitEnd::NoStack)) => EAGAIN,
     };
-    let newval = match &designated {
-        Some(designation) => {
-            (designation.linux_tid as u32 & FUTEX_TID_MASK)
-                | if designation.more_waiters { FUTEX_WAITERS } else { 0 }
-        }
-        None => {
-            if futex_waiter_count_key(key) > 0 {
-                FUTEX_WAITERS
-            } else {
-                0
-            }
-        }
-    };
-    // Publish the transfer. Retries keep the SAME designation: only a
-    // contender setting FUTEX_WAITERS can move the word under us, and
-    // that converges — re-designating mid-retry could leave the first
-    // designee behind a stale grant.
-    loop {
-        // SAFETY: `uaddr` passed `get_futex_key` (aligned, user range).
-        match unsafe { cmpxchg_user_u32(uaddr, uval, newval) } {
-            Ok(prev) if prev == uval => break,
-            Ok(_) => {
-                let Some(next) = futex_read_user_word(uaddr) else {
-                    futex_pi_release_designation(&designated, key, uaddr);
-                    ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-                    return;
-                };
-                if next & FUTEX_TID_MASK != me {
-                    futex_pi_release_designation(&designated, key, uaddr);
-                    ctx.set_return(SyscallReturn::ok((-EPERM) as u64));
-                    return;
-                }
-                uval = next;
-            }
-            Err(_) => {
-                futex_pi_release_designation(&designated, key, uaddr);
-                ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-                return;
-            }
-        }
-    }
-    // A locker that set FUTEX_WAITERS but has not registered its waker
-    // yet sees the generation move and does not sleep.
-    if uval & FUTEX_WAITERS != 0
-        || designated.is_some()
-        || futex_waiter_count_key(key) > 0
-    {
-        futex_bump_counter_key(key);
-        futex_wake_waiters_key_bitset(key, 1, FUTEX_BITSET_MATCH_ANY);
-    }
-    ctx.set_return(SyscallReturn::ok(0));
+    ctx.set_return(match errno {
+        0 => SyscallReturn::ok(0),
+        _ => errno_ret(errno),
+    });
 }

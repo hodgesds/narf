@@ -493,41 +493,88 @@ pub(crate) fn build_note_segment_with_signal(
     buf
 }
 
-/// Bytes of `r` written to the core: Linux `vma_dump_size` dumps nothing for
-/// `VM_IO`/`VM_PFNMAP` mappings. Here those are the device mappings a region
-/// marks with a non-write-back memory type (DRM GEM VRAM BAR frames, which
-/// may lie far above the kernel direct map, e.g. a ReBAR at 992 GiB). Their
-/// PT_LOAD keeps `p_memsz` with `p_filesz = 0`.
-/// File-backed private read-only mappings (executable and library .text) are
-/// also omitted from file payload (`p_filesz = 0`), matching Linux's coredump
-/// filter and ensuring stacks and writable heaps fit within RLIMIT_CORE.
-fn dump_len(r: &narf_memory::address_space::Region) -> u64 {
+/// `MMF_DUMP_*`, as bits of `/proc/<pid>/coredump_filter`. NARF has no DAX, and
+/// its dumps leave hugetlb mappings out.
+mod filter {
+    pub(super) const ANON_PRIVATE: u32 = 1 << 0;
+    pub(super) const ANON_SHARED: u32 = 1 << 1;
+    pub(super) const MAPPED_PRIVATE: u32 = 1 << 2;
+    pub(super) const MAPPED_SHARED: u32 = 1 << 3;
+    pub(super) const ELF_HEADERS: u32 = 1 << 4;
+}
+
+/// Bytes of `r` written to the core, by `/proc/<pid>/coredump_filter`: Linux
+/// `vma_dump_size`. What is left out keeps its PT_LOAD, with `p_filesz = 0`.
+///
+/// Nothing is dumped of `VM_IO`/`VM_PFNMAP` mappings. Here those are the device
+/// mappings a region marks with a non-write-back memory type (DRM GEM VRAM BAR
+/// frames, which may lie far above the kernel direct map, e.g. a ReBAR at
+/// 992 GiB).
+///
+/// LINUX-GAP: a region does not say whether a file mapping was written to
+/// (`vma->anon_vma`) nor whether its file still has a name. A writable private
+/// one counts as written, and shared memory as unnamed.
+fn dump_len(r: &narf_memory::address_space::Region, filters: u32) -> u64 {
+    use narf_memory::address_space::RegionPerms;
     let device = narf_memory::memtype::region_may_request(r.perms)
         && r.perms.memory_type() != narf_memory::MemoryType::WriteBack;
-    // Device mappings, file-backed private read-only mappings, and
-    // unmaterialized regions all dump nothing (see the doc comment above).
-    if device
-        || (r
-            .perms
-            .contains(narf_memory::address_space::RegionPerms::FILE_DEMAND)
-            && !r
-                .perms
-                .contains(narf_memory::address_space::RegionPerms::WRITE))
-        || r.phys.is_empty()
-    {
-        0
+    if device || r.phys.is_empty() {
+        return 0;
+    }
+    let has = |perms| r.perms.contains(perms);
+    let wanted = |bit| filters & bit != 0;
+    let whole = if has(RegionPerms::SHARED) {
+        let file = (has(RegionPerms::FILE_DEMAND) || has(RegionPerms::EXTERNAL_REFS))
+            && !has(RegionPerms::SHMEM)
+            && !has(RegionPerms::SYSV_SHM);
+        wanted(if file {
+            filter::MAPPED_SHARED
+        } else {
+            filter::ANON_SHARED
+        })
     } else {
+        let file = has(RegionPerms::FILE_DEMAND);
+        (!file || has(RegionPerms::WRITE)) && wanted(filter::ANON_PRIVATE)
+            || file && wanted(filter::MAPPED_PRIVATE)
+    };
+    if whole {
         // Dump up to the highest backed page, bounded by r.len.
         // Trimming unmaterialized tails avoids writing tens of megabytes of zeroes
         // for sparse thread arenas (e.g. 64 MB thread arenas with only a few pages resident)
         // and keeps the crash dump from exhausting RLIMIT_CORE before thread stacks are written.
-        r.phys
+        return r
+            .phys
             .indexed()
             .rfind(|(_, phys)| phys.raw() != 0)
             .map_or(0, |(idx, _)| {
                 ((idx as u64) + 1).saturating_mul(4096).min(r.len)
-            })
+            });
     }
+    // "If this is the beginning of an executable file mapping, dump the first
+    // page to aid in determining what was mapped here": it holds the build id.
+    let headers = wanted(filter::ELF_HEADERS)
+        && !has(RegionPerms::SHARED)
+        && has(RegionPerms::FILE_DEMAND)
+        && has(RegionPerms::READ)
+        && r.phys
+            .get(0)
+            .is_some_and(|phys| starts_with_elf_magic(*phys));
+    if headers {
+        4096
+    } else {
+        0
+    }
+}
+
+/// `dump_vma_snapshot`'s look for `ELFMAG` at the start of a mapping.
+fn starts_with_elf_magic(page: PhysAddr) -> bool {
+    if page.raw() == 0 || !narf_memory::frame::is_system_ram(page) {
+        return false;
+    }
+    // SAFETY: a System RAM frame of the dying task's address space, which its
+    // region keeps, read through the kernel's direct map.
+    let start = unsafe { page.kernel_ptr::<[u8; 4]>().read() };
+    start == *b"\x7fELF"
 }
 
 /// Where `kernel.core_pattern` sends a dump (`fs/coredump.c` `core_type`).
@@ -789,6 +836,7 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
         None => return,
     };
     let regions = as_ref.regions_snapshot();
+    let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
     let path = resolve_from_pin(task, &name);
 
@@ -967,17 +1015,18 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
             flags |= 1;
         }
 
+        let filesz = dump_len(r, filters);
         phdrs.push(Elf64_Phdr {
             p_type: 1, // PT_LOAD
             p_flags: flags,
             p_offset: current_offset,
             p_vaddr: r.base.as_u64(),
             p_paddr: 0,
-            p_filesz: dump_len(r),
+            p_filesz: filesz,
             p_memsz: r.len,
             p_align: 4096,
         });
-        current_offset = align_up(current_offset + dump_len(r));
+        current_offset = align_up(current_offset + filesz);
     }
 
     if let Err(error) = write_metadata(task, file.clone(), limit, &ehdr, &phdrs, &note_buf) {

@@ -112,8 +112,11 @@ pub(crate) fn sys_futex_requeue(ctx: &mut dyn TrapContext) {
     // The destination word is sampled for the park-loop movers' word
     // re-validation, as the classic op does.
     let new_val = futex_read_user_word(dst).unwrap_or(0);
-    let (woken, moved) =
-        futex_requeue_waiters_keyed(key1, key2, dst, nr_wake as u32, nr_requeue as u32, new_val);
+    let (nr_wake, nr_requeue) = (nr_wake as u32, nr_requeue as u32);
+    let done = futex_requeue_waiters_keyed(key1, key2, dst, nr_wake, nr_requeue, new_val);
     // `futex_requeue` returns `task_count`: woken plus requeued.
-    ctx.set_return(SyscallReturn::ok((woken + moved) as u64));
+    ctx.set_return(match done {
+        Ok((woken, moved)) => SyscallReturn::ok((woken + moved) as u64),
+        Err(errno) => errno_ret(errno),
+    });
 }

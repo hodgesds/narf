@@ -53,8 +53,16 @@ fn apply_user_scheduling_from(task: u64, state: &SchedState, nice: i32, parent: 
         _ => return Err(EOPNOTSUPP),
     };
     let slice = if state.policy == SCHED_RR { SCHED_RR_TIMESLICE_NS } else { state.custom_slice };
-    let config = UserScheduling { policy, nice: nice.clamp(-20, 19) as i8,
-        rt_priority: state.rt_priority as u8, slice_cycles: narf_time::ns_to_cycles(slice) };
+    // `rt_effective_prio`: a waiter for one of its PI futexes may be more
+    // important. The policy stays, and with it that only SCHED_RR has a quantum.
+    let boost = crate::futex_pi::boost_of(task);
+    let (run_as, rt_priority) = match policy {
+        _ if u32::from(boost) <= state.rt_priority => (policy, state.rt_priority as u8),
+        UserPolicy::RoundRobin => (policy, boost),
+        _ => (UserPolicy::Fifo, boost),
+    };
+    let config = UserScheduling { policy: run_as, nice: nice.clamp(-20, 19) as i8,
+        rt_priority, slice_cycles: narf_time::ns_to_cycles(slice) };
     // Fork inheritance (`Some(parent)`) takes the fused path in
     // `inherit_user_scheduling`: one CONTROLS acquisition fetches the
     // parent's and the child's controls together, including the
@@ -239,6 +247,34 @@ fn write_sched_state(task: u64, state: SchedState) {
         // Publish the row before lock-free readers may consult the map.
         SCHED_STATE_ROWS.fetch_add(1, Ordering::Release);
     }
+}
+
+/// The real-time priority that `task` runs at, its own or the one it inherited
+/// from a waiter for a PI futex. 0 for none.
+pub(crate) fn rt_priority_of(task: u64) -> u8 {
+    (read_sched_state(task).rt_priority as u8).max(crate::futex_pi::boost_of(task))
+}
+
+/// `task->policy` and `task->rt_priority`: what it asked for, not what a PI
+/// futex lends it.
+pub(crate) fn sched_policy_of(task: u64) -> (u32, u32) {
+    let state = read_sched_state(task);
+    (state.policy as u32, state.rt_priority)
+}
+
+/// `rt_mutex_setprio`: let `task` run at the priority of the first waiter for its
+/// PI futexes, if that is higher than its own. True if that changed anything.
+pub(crate) fn rt_mutex_setprio(task: u64) -> bool {
+    // Whoever is last here has seen the latest waiters.
+    let _update = SCHED_UPDATES.lock();
+    let before = rt_priority_of(task);
+    crate::futex_pi::set_boost(task, crate::futex_pi::top_waiter_priority(task));
+    if rt_priority_of(task) == before {
+        return false;
+    }
+    // It fails if the task is gone.
+    let _ = apply_user_scheduling(task, &read_sched_state(task), read_nice(task));
+    true
 }
 
 /// Exit-time teardown, called from `release_task_tables`. `parks` says the
@@ -641,8 +677,12 @@ fn sched_user_check(
 /// its `reset_on_fork`), which is how `sched_setparam` and
 /// `SCHED_FLAG_KEEP_POLICY` arrive here.
 fn sched_setscheduler_checked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
-    let _update = SCHED_UPDATES.lock();
-    sched_setscheduler_locked(task, attr)
+    let update = SCHED_UPDATES.lock();
+    sched_setscheduler_locked(task, attr)?;
+    drop(update);
+    // `rt_mutex_adjust_pi`
+    crate::futex_pi::priority_changed(task);
+    Ok(())
 }
 
 fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
@@ -808,9 +848,13 @@ fn do_sched_setscheduler(pid: i32, policy: i32, param: u64) -> Result<(), i64> {
         return Err(EFAULT);
     }
     let task = find_process_by_pid(pid).ok_or(ESRCH)?;
-    let _update = SCHED_UPDATES.lock();
+    let update = SCHED_UPDATES.lock();
     let attr = sched_param_attr(task, policy, i32::from_ne_bytes(buf));
-    sched_setscheduler_locked(task, &attr)
+    sched_setscheduler_locked(task, &attr)?;
+    drop(update);
+    // `rt_mutex_adjust_pi`
+    crate::futex_pi::priority_changed(task);
+    Ok(())
 }
 
 /// `sched_fork`'s refusal: a SCHED_DEADLINE task may not fork unless it

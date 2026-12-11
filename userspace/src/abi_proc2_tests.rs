@@ -1018,7 +1018,7 @@ fn with_procfs(
 /// `path` is the NUL-terminated absolute path bytes. The per-pid renderers
 /// are all well under 4 KiB, so a single read at offset 0 captures the
 /// entire file.
-fn read_proc_file(path: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
+pub(crate) fn read_proc_file(path: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
     let fd = match call_open(path.as_ptr() as u64, 0) {
         Some(fd) if fd >= 0 => fd as u64,
         _ => return Err("open of /proc file failed"),
@@ -1086,7 +1086,7 @@ fn smoke_abi_proc2_pid_status_lines() -> TestResult {
     const PID: u64 = 0x5748;
     const PARENT: u64 = 0x5741;
     with_procfs(PID, "statusproc", &["statusproc"], PARENT, |base| {
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; 4096];
         let path = alloc::format!("{}/{}/status\0", base, PID);
         let n = read_proc_file(path.as_bytes(), &mut buf)?;
         let s = core::str::from_utf8(&buf[..n]).map_err(|_| "status not utf-8")?;
@@ -1133,6 +1133,14 @@ fn smoke_abi_proc2_pid_status_lines() -> TestResult {
                 return Err("status Uid:/Gid: is not a 4-column integer quad");
             }
         }
+        // `task_mem` is for a task with an mm only.
+        if s.lines().any(|l| l.starts_with("VmSize:")) {
+            return Err("status has memory lines for a task without any");
+        }
+        install_test_address_space()?;
+        set_task(PID);
+        let n = read_proc_file(path.as_bytes(), &mut buf)?;
+        let s = core::str::from_utf8(&buf[..n]).map_err(|_| "status not utf-8")?;
         // VmSize:/VmRSS: present and " kB"-suffixed.
         for key in ["VmSize:", "VmRSS:"] {
             let l = s
@@ -3135,23 +3143,23 @@ kernel_test_in!("syscall_abi", smoke_abi_proc2_prctl_name_faults);
 // that is a sibling thread of the group leader, whose scheduler slot is NOT
 // on a run queue — exactly the leader-running-on-another-CPU window.
 
-const TG_GROUP: u64 = 0x7C10; // outer tgid (the leader's ProcessId)
-const TG_LEADER_TASK: u64 = 0x7C11;
-const TG_THREAD_TASK: u64 = 0x7C12;
-const TG_THREAD_TID: u64 = 0x7C13; // outer Linux tid of the sibling thread
-const TG_OTHER_TASK: u64 = 0x7C14; // an unrelated single-threaded process
-const TG_OTHER_PID: u64 = 0x7C15;
-const TG_REGION_LEN: u64 = 0x3000;
+pub(crate) const TG_GROUP: u64 = 0x7C10; // outer tgid (the leader's ProcessId)
+pub(crate) const TG_LEADER_TASK: u64 = 0x7C11;
+pub(crate) const TG_THREAD_TASK: u64 = 0x7C12;
+pub(crate) const TG_THREAD_TID: u64 = 0x7C13; // outer Linux tid of the sibling thread
+pub(crate) const TG_OTHER_TASK: u64 = 0x7C14; // an unrelated single-threaded process
+pub(crate) const TG_OTHER_PID: u64 = 0x7C15;
+pub(crate) const TG_REGION_LEN: u64 = 0x3000;
 
 /// What the fixture built, in the READER's pid-namespace view.
-struct TgView {
-    base: alloc::string::String,
+pub(crate) struct TgView {
+    pub(crate) base: alloc::string::String,
     /// The group's tgid as the group's own threads name it.
-    pid: u64,
+    pub(crate) pid: u64,
     /// The sibling thread's tid as the group's own threads name it.
-    tid: u64,
+    pub(crate) tid: u64,
     /// Start of a private anonymous VMA in the group's (shared) mm.
-    region: u64,
+    pub(crate) region: u64,
 }
 
 fn tg_install_pidns_hooks() {
@@ -3166,7 +3174,7 @@ fn tg_install_pidns_hooks() {
 /// Build a two-thread group (leader + one CLONE_THREAD sibling sharing one
 /// mm) plus an unrelated process, wire the production procfs hooks, mount
 /// ProcFs at a private base, run `body`, and undo all of it.
-fn with_thread_group(
+pub(crate) fn with_thread_group(
     namespaced: bool,
     body: impl FnOnce(&TgView) -> Result<(), &'static str>,
 ) -> TestResult {
@@ -3635,11 +3643,11 @@ fn smoke_abi_proc2_maps_preserve_loader_image_provenance() -> TestResult {
             set_task(TG_THREAD_TASK);
             let maps = tg_read(&alloc::format!("{}/self/maps", v.base))?;
             let expected = alloc::format!(
-                "{:08x}-{:08x} rw-p 00003000 08:13 42 /usr/bin/narf-maps-test",
+                "{:08x}-{:08x} rw-p 00003000 08:13 42",
                 v.region,
                 v.region + TG_REGION_LEN,
             );
-            if maps.contains(&expected) {
+            if maps.contains(&maps_line(expected, "/usr/bin/narf-maps-test")) {
                 Ok(())
             } else {
                 Err("/proc/self/maps lost the loader image offset or pathname")
@@ -3840,6 +3848,11 @@ const MAPS_FILE_PATH: &str = "/abi-mapsfile/libmaps.so";
 /// The `MAJOR:MINOR` text `show_vma_header_prefix` prints for a Linux
 /// `st_dev` (`new_decode_dev`: twelve-bit major at bit 8, minor split around
 /// it), each half `%02x`.
+/// A line of maps that ends in a name, which starts in column 73 (`seq_pad`).
+fn maps_line(fields: alloc::string::String, name: &str) -> alloc::string::String {
+    alloc::format!("{fields:<72} {name}")
+}
+
 fn maps_dev_text(st_dev: u64) -> alloc::string::String {
     let major = (st_dev >> 8) & 0x0fff;
     let minor = (st_dev & 0xff) | ((st_dev >> 12) & !0xff);
@@ -3939,14 +3952,13 @@ fn smoke_abi_proc2_maps_file_mmap_reports_provenance() -> TestResult {
             set_task(TG_THREAD_TASK);
             let maps = tg_read(&alloc::format!("{}/self/maps", v.base))?;
             let expected = alloc::format!(
-                "{:08x}-{:08x} r--p 00001000 {} {} {}\n",
+                "{:08x}-{:08x} r--p 00001000 {} {}",
                 base,
                 base + 0x3000,
                 maps_dev_text(dev),
                 ino,
-                MAPS_FILE_PATH,
             );
-            if maps.contains(&expected) {
+            if maps.contains(&maps_line(expected, MAPS_FILE_PATH)) {
                 Ok(())
             } else {
                 Err("/proc/self/maps lost a file mmap's offset, dev, inode or pathname")
@@ -4016,25 +4028,23 @@ fn smoke_abi_proc2_maps_file_mmap_split_keeps_offsets() -> TestResult {
             set_task(TG_THREAD_TASK);
             let maps = tg_read(&alloc::format!("{}/self/maps", v.base))?;
             let head = alloc::format!(
-                "{:08x}-{:08x} r--p 00001000 {} {} {}\n",
+                "{:08x}-{:08x} r--p 00001000 {} {}",
                 base,
                 base + 0x1000,
                 maps_dev_text(dev),
                 ino,
-                MAPS_FILE_PATH,
             );
             let tail = alloc::format!(
-                "{:08x}-{:08x} r--p 00003000 {} {} {}\n",
+                "{:08x}-{:08x} r--p 00003000 {} {}",
                 base + 0x2000,
                 base + 0x3000,
                 maps_dev_text(dev),
                 ino,
-                MAPS_FILE_PATH,
             );
-            if !maps.contains(&head) {
+            if !maps.contains(&maps_line(head, MAPS_FILE_PATH)) {
                 return Err("the head of a split file mapping lost its provenance");
             }
-            if !maps.contains(&tail) {
+            if !maps.contains(&maps_line(tail, MAPS_FILE_PATH)) {
                 return Err("the tail of a split file mapping did not advance its offset");
             }
             Ok(())
@@ -4140,6 +4150,16 @@ fn smoke_abi_proc2_pid_file_read_after_exit_is_esrch() -> TestResult {
         let p = alloc::format!("{}/{}/stat\0", v.base, TG_OTHER_PID);
         if read_proc_file(p.as_bytes(), &mut buf)? == 0 {
             return Err("/proc/<pid>/stat of a live process read empty");
+        }
+        // It has no mm, like a kernel thread or a zombie: its maps are empty,
+        // and its environ does not open (`proc_maps_open`, `__mem_open`).
+        let r = call(
+            Syscall::Read.raw(),
+            a2(fds[0], buf.as_mut_ptr() as u64, buf.len() as u64),
+        );
+        let p = alloc::format!("{}/{}/environ\0", v.base, TG_OTHER_PID);
+        if r != Some(0) || call_open(p.as_ptr() as u64, 0) != Some(ESRCH) {
+            return Err("the memory files of a task without an mm");
         }
         // The process goes away (reaped) with its files still open.
         crate::task::release_task(TG_OTHER_TASK);

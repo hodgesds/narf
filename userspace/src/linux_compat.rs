@@ -585,6 +585,10 @@ impl FileOps for MemFdFile {
         true
     }
 
+    fn is_shmem(&self) -> bool {
+        true
+    }
+
     /// `mm/memfd.c::check_write_seal`, reached from `do_mmap` after the
     /// file-mode checks: under either write seal a new `MAP_SHARED` mapping
     /// with `PROT_WRITE` is EPERM. Private mappings are copy-on-write, so

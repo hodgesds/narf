@@ -141,7 +141,8 @@ pub struct FuseConnection {
     request_timeout_secs: AtomicU16,
     no_open: AtomicBool,
     no_opendir: AtomicBool,
-    syncfs_supported: AtomicBool,
+    no_flush: AtomicBool,
+    no_syncfs: AtomicBool,
     next_backing_id: AtomicU32,
     backing_files: IrqSafeSpinLock<BTreeMap<i32, Arc<dyn FileOps>>>,
     notify_cache: IrqSafeSpinLock<BTreeMap<(u64, u64), Vec<u8>>>,
@@ -194,7 +195,8 @@ impl FuseConnection {
             request_timeout_secs: AtomicU16::new(0),
             no_open: AtomicBool::new(false),
             no_opendir: AtomicBool::new(false),
-            syncfs_supported: AtomicBool::new(true),
+            no_flush: AtomicBool::new(false),
+            no_syncfs: AtomicBool::new(false),
             next_backing_id: AtomicU32::new(1),
             backing_files: IrqSafeSpinLock::new(BTreeMap::new()),
             notify_cache: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -889,26 +891,38 @@ impl FuseConnection {
         }
     }
 
-    /// Linux treats the first `FUSE_SYNCFS` `-ENOSYS` reply as success and
-    /// suppresses the opcode for the rest of this connection.
-    pub(crate) async fn request_syncfs(self: &Arc<Self>) -> Result<(), FsError> {
-        if !self.syncfs_supported.load(Ordering::Acquire) {
+    /// A request that a server need not implement. Linux takes its first
+    /// `-ENOSYS` as success and does not send the opcode again on this
+    /// connection, which `missing` (`fc->no_flush`, `fc->no_syncfs`) records.
+    async fn request_optional(
+        self: &Arc<Self>,
+        missing: &AtomicBool,
+        opcode: FuseOpcode,
+        nodeid: u64,
+        body: Vec<u8>,
+    ) -> Result<(), FsError> {
+        if missing.load(Ordering::Acquire) {
             return Ok(());
         }
         if !self.is_connected() {
             return Err(FsError::NotConnected);
         }
-        let body = pod_as_bytes(&FuseSyncfsIn::default());
-        let unique = self.submit(FuseOpcode::Syncfs, FUSE_ROOT_ID, &body);
+        let unique = self.submit(opcode, nodeid, &body);
         let reply = self.await_reply(unique).await?;
         match reply.error {
             0 => Ok(()),
             -38 => {
-                self.syncfs_supported.store(false, Ordering::Release);
+                missing.store(true, Ordering::Release);
                 Ok(())
             }
             error => Err(errno_to_fs_error(error)),
         }
+    }
+
+    pub(crate) async fn request_syncfs(self: &Arc<Self>) -> Result<(), FsError> {
+        let body = pod_as_bytes(&FuseSyncfsIn::default());
+        self.request_optional(&self.no_syncfs, FuseOpcode::Syncfs, FUSE_ROOT_ID, body)
+            .await
     }
 
     async fn await_reply(self: &Arc<Self>, unique: u64) -> Result<FuseReply, FsError> {
@@ -1041,6 +1055,8 @@ fn errno_to_fs_error(neg_errno: i32) -> FsError {
         11 | 16 | 17 | 39 => FsError::Busy,   // EAGAIN / EBUSY / EEXIST / ENOTEMPTY
         20 | 21 | 36 => FsError::InvalidPath, // ENOTDIR / EISDIR / ENAMETOOLONG
         22 => FsError::InvalidData,           // EINVAL
+        35 => FsError::Deadlock,              // EDEADLK
+        37 => FsError::NoLocks,               // ENOLCK
         28 => FsError::NoSpace,               // ENOSPC
         122 => FsError::QuotaExceeded,        // EDQUOT
         30 => FsError::ReadOnly,              // EROFS
@@ -1257,6 +1273,8 @@ pub struct FuseFile {
     /// Daemon file handle from FUSE_OPEN, if opened. Guarded because
     /// `open` happens lazily inside an async read.
     fh: IrqSafeSpinLock<Option<u64>>,
+    /// The server answered FUSE_OPEN with [`FOPEN_NOFLUSH`].
+    noflush: AtomicBool,
     passthrough: IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
     poll_kh: u64,
     poll_registered: Arc<AtomicBool>,
@@ -1303,6 +1321,8 @@ impl FuseFile {
         if let Some(backing) = self.conn.backing_for_open(&out)? {
             *self.passthrough.lock() = Some(backing);
         }
+        self.noflush
+            .store(out.open_flags & FOPEN_NOFLUSH != 0, Ordering::Release);
         *self.fh.lock() = Some(out.fh);
         Ok(out.fh)
     }
@@ -1551,6 +1571,9 @@ impl FileOps for FuseFile {
     fn flush<'a>(&'a self, lock_owner: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let fh = self.ensure_open().await?;
+            if self.noflush.load(Ordering::Acquire) {
+                return Ok(());
+            }
             // The server drops the owner's record locks on this file, so it
             // must be the owner that SETLK gave (`fuse_flush`).
             let body = pod_as_bytes(&FuseFlushIn {
@@ -1559,14 +1582,18 @@ impl FileOps for FuseFile {
                 ..Default::default()
             });
             self.conn
-                .request(FuseOpcode::Flush, self.attr.nodeid, body)
+                .request_optional(
+                    &self.conn.no_flush,
+                    FuseOpcode::Flush,
+                    self.attr.nodeid,
+                    body,
+                )
                 .await
-                .map(|_| ())
         })
     }
 
     fn has_flush(&self) -> bool {
-        true
+        !self.conn.no_flush.load(Ordering::Acquire) && !self.noflush.load(Ordering::Acquire)
     }
 
     fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {
@@ -2247,6 +2274,9 @@ impl FuseDir {
                 gid: out.attr.gid,
             },
             fh: IrqSafeSpinLock::new(open.map(|reply| reply.fh)),
+            noflush: AtomicBool::new(
+                open.is_some_and(|reply| reply.open_flags & FOPEN_NOFLUSH != 0),
+            ),
             passthrough: IrqSafeSpinLock::new(passthrough),
             poll_kh,
             poll_registered: Arc::new(AtomicBool::new(false)),
@@ -2334,6 +2364,7 @@ impl DirOps for FuseDir {
                 conn: Arc::clone(&self.conn),
                 attr,
                 fh: IrqSafeSpinLock::new(None),
+                noflush: AtomicBool::new(false),
                 passthrough: IrqSafeSpinLock::new(None),
                 poll_kh,
                 poll_registered: Arc::new(AtomicBool::new(false)),

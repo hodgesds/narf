@@ -33,6 +33,8 @@ mod device_revoke;
 pub use demand_wait::{install_demand_page_wait_hook, DemandPageWait, DemandPageWaitHook};
 #[path = "ksm_vm.rs"]
 mod ksm_vm;
+#[path = "page_monitor.rs"]
+mod page_monitor;
 #[path = "region_index.rs"]
 mod region_index;
 #[path = "remote_access.rs"]
@@ -46,6 +48,7 @@ pub use device_revoke::{
     DeviceRefaultFuture, DeviceRefaultWait, MAX_DEVICE_REVOCATIONS,
 };
 pub(crate) use ksm_vm::{ksm_compatible, KsmCursor};
+pub use page_monitor::{pagemap, ClearRefs, MemSizeStats, PageView};
 use region_index::RegionIndex;
 pub use remote_access::{RemoteAccess, RemoteBuf};
 pub use shared_relocation::with_revoked_shared_frames;
@@ -684,6 +687,20 @@ impl RegionPerms {
     /// anonymous pages (`crate::ksm`). Bit 22 is preserved by VMA splits,
     /// mprotect, mremap, and fork like the other internal flags.
     pub const MERGEABLE: RegionPerms = RegionPerms(1 << 22);
+
+    /// The opposite of Linux `VM_SOFTDIRTY`: the mapping was there when
+    /// `/proc/<pid>/clear_refs` last cleared the soft-dirty state. A new
+    /// mapping does not have it, and one that grows or merges with a mapping
+    /// without it loses it (`VM_STICKY`). Bit 23 is preserved by VMA splits,
+    /// mprotect and fork like the other internal flags.
+    pub const SOFT_CLEAN: RegionPerms = RegionPerms(1 << 23);
+
+    /// A SHARED mapping of shmem: tmpfs, a memfd or shared anonymous memory.
+    /// Its pages are Linux's `MM_SHMEMPAGES`, those of other files
+    /// `MM_FILEPAGES`. (SysV shared memory has [`Self::SYSV_SHM`].) Bit 27 is
+    /// preserved by VMA splits, mprotect, mremap, and fork like the other
+    /// internal flags.
+    pub const SHMEM: RegionPerms = RegionPerms(1 << 27);
 
     // Bits 24..=26 hold the requested `MemoryType` (see `crate::memtype`,
     // `RegionPerms::memory_type` / `with_memory_type`). Zero is write-back,
@@ -1340,8 +1357,19 @@ struct RegionAcct {
     /// Resident externally owned RAM (file cache/shmem), not private COW
     /// sharers or device PFNs. Linux statm's FILEPAGES + SHMEMPAGES.
     shared_resident_pages: u64,
+    /// Those of them that are shmem: Linux's SHMEMPAGES alone.
+    shmem_resident_pages: u64,
     /// Linux data_vm + stack_vm: private writable mappings and stacks.
     data_stack_bytes: u64,
+    /// Linux `mm->stack_vm`, in bytes.
+    stack_bytes: u64,
+    /// Linux `mm->exec_vm`, in bytes.
+    exec_bytes: u64,
+    /// Linux `mm->hiwater_rss`: the most `resident_pages` has been, noted
+    /// before it goes down.
+    peak_resident_pages: u64,
+    /// Linux `mm->hiwater_vm`, the same for `mapped_bytes`.
+    peak_mapped_bytes: u64,
 }
 
 /// Nonzero backing slots in a phys list — a region's resident-page count.
@@ -1393,13 +1421,86 @@ impl RegionAcct {
         self.resident_pages = self.resident_pages.saturating_add(pages);
         if Self::shared_resident_accountable(perms) {
             self.shared_resident_pages = self.shared_resident_pages.saturating_add(pages);
+            if Self::is_shmem(perms) {
+                self.shmem_resident_pages = self.shmem_resident_pages.saturating_add(pages);
+            }
         }
     }
 
     fn sub_resident(&mut self, perms: RegionPerms, pages: u64) {
+        self.note_peak();
         self.resident_pages = self.resident_pages.saturating_sub(pages);
         if Self::shared_resident_accountable(perms) {
             self.shared_resident_pages = self.shared_resident_pages.saturating_sub(pages);
+            if Self::is_shmem(perms) {
+                self.shmem_resident_pages = self.shmem_resident_pages.saturating_sub(pages);
+            }
+        }
+    }
+
+    /// `update_hiwater_rss`.
+    #[inline]
+    fn note_peak(&mut self) {
+        self.peak_resident_pages = self.peak_resident_pages.max(self.resident_pages);
+    }
+
+    /// `get_mm_hiwater_rss`.
+    #[inline]
+    fn peak(&self) -> u64 {
+        self.peak_resident_pages.max(self.resident_pages)
+    }
+
+    /// `reset_mm_hiwater_rss`.
+    fn reset_peak(&mut self) {
+        self.peak_resident_pages = self.resident_pages;
+    }
+
+    /// `vma_is_shmem`.
+    fn is_shmem(perms: RegionPerms) -> bool {
+        perms.contains(RegionPerms::SHMEM) || perms.contains(RegionPerms::SYSV_SHM)
+    }
+
+    /// `is_stack_mapping`.
+    #[inline]
+    fn stack_accountable(perms: RegionPerms) -> bool {
+        perms.contains(RegionPerms::STACK_SEGMENT) && !perms.contains(RegionPerms::STACK_GUARD)
+    }
+
+    /// `is_exec_mapping`.
+    #[inline]
+    fn exec_accountable(perms: RegionPerms) -> bool {
+        perms.contains(RegionPerms::EXEC)
+            && !perms.contains(RegionPerms::WRITE)
+            && !perms.contains(RegionPerms::STACK_SEGMENT)
+    }
+
+    /// A mapping changed its permissions: `add` is what the new ones count for
+    /// and `sub` what the old ones did.
+    fn exchange(&mut self, add: &Self, sub: &Self) {
+        for (field, add, sub) in [
+            (&mut self.mapped_bytes, add.mapped_bytes, sub.mapped_bytes),
+            (&mut self.guard_bytes, add.guard_bytes, sub.guard_bytes),
+            (&mut self.locked_bytes, add.locked_bytes, sub.locked_bytes),
+            (&mut self.wnx_bytes, add.wnx_bytes, sub.wnx_bytes),
+            (
+                &mut self.data_stack_bytes,
+                add.data_stack_bytes,
+                sub.data_stack_bytes,
+            ),
+            (&mut self.stack_bytes, add.stack_bytes, sub.stack_bytes),
+            (&mut self.exec_bytes, add.exec_bytes, sub.exec_bytes),
+            (
+                &mut self.shared_resident_pages,
+                add.shared_resident_pages,
+                sub.shared_resident_pages,
+            ),
+            (
+                &mut self.shmem_resident_pages,
+                add.shmem_resident_pages,
+                sub.shmem_resident_pages,
+            ),
+        ] {
+            *field = field.saturating_add(add).saturating_sub(sub);
         }
     }
 
@@ -1431,10 +1532,18 @@ impl RegionAcct {
         if Self::data_stack_accountable(perms) {
             self.data_stack_bytes = self.data_stack_bytes.saturating_add(len);
         }
+        if Self::stack_accountable(perms) {
+            self.stack_bytes = self.stack_bytes.saturating_add(len);
+        }
+        if Self::exec_accountable(perms) {
+            self.exec_bytes = self.exec_bytes.saturating_add(len);
+        }
     }
 
     #[inline]
     fn sub_flat(&mut self, perms: RegionPerms, len: u64) {
+        // `update_hiwater_vm`.
+        self.peak_mapped_bytes = self.peak_mapped_bytes.max(self.mapped_bytes);
         self.mapped_bytes = self.mapped_bytes.saturating_sub(len);
         if perms.contains(RegionPerms::STACK_GUARD) {
             self.guard_bytes = self.guard_bytes.saturating_sub(len);
@@ -1447,6 +1556,12 @@ impl RegionAcct {
         }
         if Self::data_stack_accountable(perms) {
             self.data_stack_bytes = self.data_stack_bytes.saturating_sub(len);
+        }
+        if Self::stack_accountable(perms) {
+            self.stack_bytes = self.stack_bytes.saturating_sub(len);
+        }
+        if Self::exec_accountable(perms) {
+            self.exec_bytes = self.exec_bytes.saturating_sub(len);
         }
     }
 
@@ -1560,7 +1675,12 @@ impl RegionTable {
     /// site is missing its accounting delta.
     #[allow(dead_code)]
     fn debug_recount_acct(&self) -> RegionAcct {
-        let mut acct = RegionAcct::default();
+        let mut acct = RegionAcct {
+            // History, which no walk can tell.
+            peak_resident_pages: self.acct.peak_resident_pages,
+            peak_mapped_bytes: self.acct.peak_mapped_bytes,
+            ..RegionAcct::default()
+        };
         for region in self.iter() {
             acct.add_region(region);
         }
@@ -1851,11 +1971,13 @@ impl RegionTable {
             | RegionPerms::LOCK_EXEMPT.0
             | RegionPerms::STACK_GUARD.0
             | RegionPerms::STACK_SEGMENT.0;
+        // Linux VM_IGNORE_MERGE has VM_SOFTDIRTY too.
+        let ignored = RegionPerms::COW.0 | RegionPerms::SOFT_CLEAN.0;
         first.contains(RegionPerms::ANON_MERGEABLE)
             && second.contains(RegionPerms::ANON_MERGEABLE)
             && first.0 & special == 0
             && second.0 & special == 0
-            && first.0 & !RegionPerms::COW.0 == second.0 & !RegionPerms::COW.0
+            && first.0 & !ignored == second.0 & !ignored
     }
 
     /// Best-effort metadata coalescing around a freshly inserted private
@@ -1972,6 +2094,7 @@ impl RegionTable {
             }
             destination.len = destination.len.saturating_add(source.len);
             destination.perms.0 |= source.perms.0 & RegionPerms::COW.0;
+            destination.perms.0 &= source.perms.0 | !RegionPerms::SOFT_CLEAN.0;
         };
         if let Some(source) = current.as_mut() {
             absorb(destination, source);
@@ -1980,6 +2103,13 @@ impl RegionTable {
             absorb(destination, source);
         }
         self.invalidate_mapping(destination_base);
+    }
+
+    /// Every mapping there is now counts as unwritten.
+    fn mark_soft_clean(&mut self) {
+        self.by_base.for_each_range_mut(0, u64::MAX, |entry| {
+            entry.region.perms.0 |= RegionPerms::SOFT_CLEAN.0;
+        });
     }
 
     fn has_overlap(&self, lo: u64, hi: u64) -> bool {
@@ -2287,6 +2417,8 @@ pub struct RegionMetadata {
     pub base: VirtAddr,
     pub len: u64,
     pub perms: RegionPerms,
+    /// Hardware translation leaf size.
+    pub kernel_page_kb: u64,
 }
 
 /// Non-owning NUMA residency summary for one registered virtual region.
@@ -2301,23 +2433,6 @@ pub struct NumaRegionSnapshot {
     pub resident_pages: u64,
     /// Resident base-page equivalents per SRAT node.
     pub node_pages: [u64; crate::frame::MAX_NUMA_NODES],
-    /// Proportional set size in bytes — Linux `Pss`. A frame mapped by
-    /// `n` address spaces contributes `PAGE_SIZE / n`, so summing Pss
-    /// across every process counts shared memory exactly once.
-    ///
-    /// This is exact, not estimated: the COW refcounts
-    /// (`frame::cow::count_batch`) are the real sharer counts, so the
-    /// field never has to be approximated by Rss — which would overstate
-    /// shared memory, and is the one number `ps_mem` and systemd's
-    /// memory accounting actually read.
-    pub pss_bytes: u64,
-    /// Resident base pages whose frame is mapped by more than one address
-    /// space, and those mapped by exactly one. Linux splits these further
-    /// by clean/dirty; NARF does not track per-page dirty state, so the
-    /// renderer reports the split it can prove and leaves the rest out
-    /// rather than guessing which half a page belongs in.
-    pub shared_pages: u64,
-    pub private_pages: u64,
 }
 
 /// Allocation-free process memory totals used by procfs and exit accounting.
@@ -2326,10 +2441,24 @@ pub struct AddressSpaceMemoryStats {
     pub mapped_bytes: u64,
     pub resident_pages: u64,
     pub shared_resident_pages: u64,
+    /// Those of them that are shmem: RssShmem.
+    pub shmem_resident_pages: u64,
     pub data_stack_bytes: u64,
+    /// `mm->stack_vm`: VmStk.
+    pub stack_bytes: u64,
+    /// `mm->exec_vm`: VmExe and VmLib together.
+    pub exec_bytes: u64,
     pub writable_nonexec_bytes: u64,
+    /// Pages in swap, the ones under way included: VmSwap.
+    pub swapped_pages: u64,
+    /// HugetlbPages.
+    pub hugetlb_bytes: u64,
     /// Linux `mm->locked_vm` equivalent — feeds `/proc/<pid>/status` VmLck.
     pub locked_bytes: u64,
+    /// The most `resident_pages` has been: `/proc/<pid>/status` VmHWM.
+    pub peak_resident_pages: u64,
+    /// The most `mapped_bytes` has been: VmPeak.
+    pub peak_mapped_bytes: u64,
 }
 
 const MAX_NUMA_HINTS: usize = 64;
@@ -2997,6 +3126,10 @@ pub struct AddressSpace {
     /// that for free, and a fresh AS — fork, or the one `execve` installs —
     /// starts unregistered, matching `membarrier_exec_mmap`.
     membarrier_task_state: core::sync::atomic::AtomicU32,
+    /// `/proc/<pid>/clear_refs` has write-protected pages here to find out
+    /// which are written ([`Self::clear_refs`]). Set once, and from then on a
+    /// write fault in a writable mapping is one to resolve.
+    soft_dirty: core::sync::atomic::AtomicBool,
 }
 
 /// A user reference to an address space (Linux `mmget`/`mmput`), from
@@ -3039,8 +3172,9 @@ impl Drop for MmUser {
 // and data+stack counters add another 16 bytes; the demand-wait identity
 // adds 8 more, for a 1080-byte ceiling. 1112: the in-flight no-hint mmap
 // placements add a lock and a Vec header, 32 bytes; the intervals
-// themselves live on the heap.)
-const _: () = assert!(core::mem::size_of::<AddressSpace>() <= 1112);
+// themselves live on the heap. 1248: the peak RSS and size, and the shmem,
+// stack and code counters of `/proc/<pid>/status`.)
+const _: () = assert!(core::mem::size_of::<AddressSpace>() <= 1248);
 
 const MEMBARRIER_STATE_MASK: u32 = 0xFF;
 const LIVE_USER_TASKS_SHIFT: u32 = 8;
@@ -3228,6 +3362,7 @@ impl AddressSpace {
             vm_shared: core::sync::atomic::AtomicBool::new(false),
             numa_hints: IrqSafeSpinLock::new(NumaHints::new()),
             membarrier_task_state: core::sync::atomic::AtomicU32::new(0),
+            soft_dirty: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -4239,8 +4374,8 @@ impl AddressSpace {
             // change status retroactively.
             Some(p) => {
                 let adjacent = p.base.as_u64().saturating_add(p.len) == grow_lo;
-                let perms_match =
-                    (p.perms.0 & !RegionPerms::COW.0) == (tail_perms.0 & !RegionPerms::COW.0);
+                let ignored = RegionPerms::COW.0 | RegionPerms::SOFT_CLEAN.0;
+                let perms_match = (p.perms.0 & !ignored) == (tail_perms.0 & !ignored);
                 adjacent && perms_match
             }
             None => false,
@@ -4251,6 +4386,8 @@ impl AddressSpace {
             // Extend the length only; phys stays at its faulted prefix and
             // grows lazily on fault (see the demand-paged insert below).
             heap_tail.len += add_len;
+            // `do_brk_flags`: "vm_flags |= VM_SOFTDIRTY".
+            heap_tail.perms.0 &= !RegionPerms::SOFT_CLEAN.0;
             // In-place growth bypasses the insert/remove accounting
             // primitives; the tail's perms are exactly `tail_perms` (the
             // extend_in_place gate requires it).
@@ -4354,6 +4491,7 @@ impl AddressSpace {
             vm_shared: core::sync::atomic::AtomicBool::new(false),
             numa_hints: IrqSafeSpinLock::new(NumaHints::new()),
             membarrier_task_state: core::sync::atomic::AtomicU32::new(0),
+            soft_dirty: core::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -4408,6 +4546,7 @@ impl AddressSpace {
             vm_shared: core::sync::atomic::AtomicBool::new(false),
             numa_hints: IrqSafeSpinLock::new(NumaHints::new()),
             membarrier_task_state: core::sync::atomic::AtomicU32::new(0),
+            soft_dirty: core::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -8958,6 +9097,7 @@ impl AddressSpace {
         // source slot's contents under this lock, so a copy whose slot
         // the commit pass zeroed or replaced discards itself.)
         regions.demand_pages.retain_outside(lo, hi);
+        regions.acct.note_peak();
         regions.acct.resident_pages = regions.acct.resident_pages.saturating_sub(retired);
         regions.acct.shared_resident_pages = regions
             .acct
@@ -10152,6 +10292,7 @@ impl AddressSpace {
                 base: r.base,
                 len: r.len,
                 perms: r.perms,
+                kernel_page_kb: r.size.bytes() >> 10,
             }));
             break;
         }
@@ -10169,6 +10310,7 @@ impl AddressSpace {
                 base: r.base,
                 len: r.len,
                 perms: r.perms,
+                kernel_page_kb: 4,
             }));
             break;
         }
@@ -10201,9 +10343,6 @@ impl AddressSpace {
                     let node = frame.node();
                     node_pages[node] = node_pages[node].saturating_add(pages_per_leaf);
                 }
-                // Huge leaves are not COW-tracked, so every resident page
-                // is private to this address space. Asserting a sharer
-                // count the refcount table cannot supply would be a guess.
                 let resident_pages = region.frames.len() as u64 * pages_per_leaf;
                 out.push(NumaRegionSnapshot {
                     base: region.base,
@@ -10212,9 +10351,6 @@ impl AddressSpace {
                     kernel_page_kb: page_bytes >> 10,
                     resident_pages,
                     node_pages,
-                    pss_bytes: resident_pages.saturating_mul(4096),
-                    shared_pages: 0,
-                    private_pages: resident_pages,
                 });
             }
         }
@@ -10227,14 +10363,8 @@ impl AddressSpace {
             for region in regions.iter() {
                 let mut node_pages = [0u64; crate::frame::MAX_NUMA_NODES];
                 let mut resident_pages = 0u64;
-                // Batched: the flat PFN-indexed table is consulted once for
-                // the whole region rather than per frame.
-                let mut pss_bytes = 0u64;
-                let mut shared_pages = 0u64;
-                let mut private_pages = 0u64;
                 for (_, slots) in region.phys.chunks(0, region.phys.len()) {
-                    let sharers = crate::frame::cow::count_batch(slots);
-                    for (index, phys) in slots.iter().enumerate() {
+                    for phys in slots {
                         if phys.raw() == 0 {
                             continue;
                         }
@@ -10243,15 +10373,6 @@ impl AddressSpace {
                         let node = unsafe { crate::frame::narf_phys_node(phys.raw()) };
                         node_pages[node] = node_pages[node].saturating_add(1);
                         resident_pages += 1;
-                        // A frame absent from the COW table is mapped once, so
-                        // `0` and `1` both mean "private" and divide by one.
-                        let n = sharers.get(index).copied().unwrap_or(0).max(1) as u64;
-                        pss_bytes = pss_bytes.saturating_add(4096 / n);
-                        if n > 1 {
-                            shared_pages += 1;
-                        } else {
-                            private_pages += 1;
-                        }
                     }
                 }
                 out.push(NumaRegionSnapshot {
@@ -10261,9 +10382,6 @@ impl AddressSpace {
                     kernel_page_kb: 4,
                     resident_pages,
                     node_pages,
-                    pss_bytes,
-                    shared_pages,
-                    private_pages,
                 });
             }
         }
@@ -10828,6 +10946,7 @@ impl AddressSpace {
                         // Swapped out: one fewer resident page (in-place
                         // backing write, invisible to the insert/remove
                         // accounting primitives).
+                        table.acct.note_peak();
                         table.acct.resident_pages = table.acct.resident_pages.saturating_sub(1);
                         if batched {
                             rmap_batch.push((*phys, self.root, VirtAddr::new(va)));
@@ -12792,36 +12911,7 @@ impl AddressSpace {
             acct_delta.add_flat(r.perms, r.len);
             hits.push(r.clone());
         });
-        g.acct.mapped_bytes = g
-            .acct
-            .mapped_bytes
-            .saturating_add(acct_delta.mapped_bytes)
-            .saturating_sub(acct_sub.mapped_bytes);
-        g.acct.guard_bytes = g
-            .acct
-            .guard_bytes
-            .saturating_add(acct_delta.guard_bytes)
-            .saturating_sub(acct_sub.guard_bytes);
-        g.acct.locked_bytes = g
-            .acct
-            .locked_bytes
-            .saturating_add(acct_delta.locked_bytes)
-            .saturating_sub(acct_sub.locked_bytes);
-        g.acct.wnx_bytes = g
-            .acct
-            .wnx_bytes
-            .saturating_add(acct_delta.wnx_bytes)
-            .saturating_sub(acct_sub.wnx_bytes);
-        g.acct.data_stack_bytes = g
-            .acct
-            .data_stack_bytes
-            .saturating_add(acct_delta.data_stack_bytes)
-            .saturating_sub(acct_sub.data_stack_bytes);
-        g.acct.shared_resident_pages = g
-            .acct
-            .shared_resident_pages
-            .saturating_add(acct_delta.shared_resident_pages)
-            .saturating_sub(acct_sub.shared_resident_pages);
+        g.acct.exchange(&acct_delta, &acct_sub);
         if hits.is_empty() {
             return Err(AddressSpaceError::Unmapped);
         }
@@ -13154,10 +13244,8 @@ impl AddressSpace {
         // range boundary. Refresh the mapping generation and cancel deferred
         // page claims exactly as the old drain/reinsert transaction did.
         let ordinary_touched = g.overlapping(lo, hi).next().is_some();
-        let mut wnx_add = 0u64;
-        let mut wnx_sub = 0u64;
-        let mut data_stack_add = 0u64;
-        let mut data_stack_sub = 0u64;
+        let mut acct_add = RegionAcct::default();
+        let mut acct_sub = RegionAcct::default();
         let mut cursor = lo;
         loop {
             let next = {
@@ -13176,38 +13264,15 @@ impl AddressSpace {
                 let region = g
                     .get_mut(region_base)
                     .expect("mprotect overlap disappeared under region lock");
-                let was_wnx = RegionAcct::wnx_accountable(region.perms);
-                let was_data_stack = RegionAcct::data_stack_accountable(region.perms);
+                acct_sub.add_flat(region.perms, region.len);
                 let preserved_flags = RegionPerms(region.perms.0 & !RegionPerms::PROT_MASK.0);
                 region.perms = RegionPerms(prot.0 | preserved_flags.0);
-                let is_wnx = RegionAcct::wnx_accountable(region.perms);
-                match (
-                    was_data_stack,
-                    RegionAcct::data_stack_accountable(region.perms),
-                ) {
-                    (false, true) => data_stack_add = data_stack_add.saturating_add(region.len),
-                    (true, false) => data_stack_sub = data_stack_sub.saturating_add(region.len),
-                    _ => {}
-                }
-                match (was_wnx, is_wnx) {
-                    (false, true) => wnx_add = wnx_add.saturating_add(region.len),
-                    (true, false) => wnx_sub = wnx_sub.saturating_add(region.len),
-                    _ => {}
-                }
+                acct_add.add_flat(region.perms, region.len);
             }
             g.invalidate_mapping(region_base);
             cursor = region_end.max(cursor.saturating_add(4096));
         }
-        g.acct.wnx_bytes = g
-            .acct
-            .wnx_bytes
-            .saturating_add(wnx_add)
-            .saturating_sub(wnx_sub);
-        g.acct.data_stack_bytes = g
-            .acct
-            .data_stack_bytes
-            .saturating_add(data_stack_add)
-            .saturating_sub(data_stack_sub);
+        g.acct.exchange(&acct_add, &acct_sub);
 
         if !ordinary_touched && !huge_touched {
             return Err(AddressSpaceError::Unmapped);
@@ -13417,6 +13482,7 @@ impl AddressSpace {
             // Every frame queued for release above left a backing slot in
             // this table (in-place writes, invisible to the insert/remove
             // accounting primitives).
+            g.acct.note_peak();
             g.acct.resident_pages = g
                 .acct
                 .resident_pages
@@ -13822,6 +13888,7 @@ impl AddressSpace {
             // Every discarded lazyfree page zeroed a backing slot above
             // (in-place writes, invisible to the insert/remove accounting
             // primitives).
+            g.acct.note_peak();
             g.acct.resident_pages = g.acct.resident_pages.saturating_sub(freed.len() as u64);
         }
         if freed.is_empty() {
@@ -14245,11 +14312,6 @@ impl AddressSpace {
         self.memory_stats().mapped_bytes
     }
 
-    /// Allocation-free aggregate virtual/resident memory accounting.
-    ///
-    /// The result includes base-page and hardware-huge regions. Lazy base-page
-    /// slots whose physical entry is zero contribute virtual bytes but not
-    /// resident pages.
     /// Page-table frames this address space owns: its root and every marked
     /// table in the user half (Linux `mm_pgtables_bytes(mm) / PAGE_SIZE`).
     /// Walked, not counted, so it is diagnostic; 0 off x86_64.
@@ -14267,6 +14329,11 @@ impl AddressSpace {
         }
     }
 
+    /// Allocation-free aggregate virtual/resident memory accounting.
+    ///
+    /// The result includes base-page and hardware-huge regions. Lazy base-page
+    /// slots whose physical entry is zero contribute virtual bytes but not
+    /// resident pages.
     pub fn memory_stats(&self) -> AddressSpaceMemoryStats {
         let mut stats = AddressSpaceMemoryStats::default();
         {
@@ -14285,6 +14352,12 @@ impl AddressSpace {
                 if RegionAcct::data_stack_accountable(region.perms) {
                     stats.data_stack_bytes = stats.data_stack_bytes.saturating_add(region.len);
                 }
+                if RegionAcct::exec_accountable(region.perms) {
+                    stats.exec_bytes = stats.exec_bytes.saturating_add(region.len);
+                }
+                stats.hugetlb_bytes = stats
+                    .hugetlb_bytes
+                    .saturating_add((region.frames.len() as u64).saturating_mul(page_bytes));
                 if region.perms.contains(RegionPerms::WRITE)
                     && !region.perms.contains(RegionPerms::EXEC)
                 {
@@ -14308,10 +14381,23 @@ impl AddressSpace {
             stats.data_stack_bytes = stats
                 .data_stack_bytes
                 .saturating_add(regions.acct.data_stack_bytes);
+            stats.shmem_resident_pages = regions.acct.shmem_resident_pages;
+            stats.stack_bytes = regions.acct.stack_bytes;
+            stats.exec_bytes = stats.exec_bytes.saturating_add(regions.acct.exec_bytes);
+            stats.swapped_pages = regions.swap_pages.len() as u64;
             stats.writable_nonexec_bytes = stats
                 .writable_nonexec_bytes
                 .saturating_add(regions.acct.wnx_bytes);
             stats.locked_bytes = stats.locked_bytes.saturating_add(regions.acct.locked_bytes);
+            // Huge mappings come and go whole, and are in both.
+            stats.peak_resident_pages = stats
+                .resident_pages
+                .saturating_add(regions.acct.peak() - regions.acct.resident_pages);
+            let shrunk = regions
+                .acct
+                .peak_mapped_bytes
+                .saturating_sub(regions.acct.mapped_bytes);
+            stats.peak_mapped_bytes = stats.mapped_bytes.saturating_add(shrunk);
         }
         stats
     }
@@ -15211,7 +15297,17 @@ impl AddressSpace {
                     Err(AddressSpaceError::Unmapped)
                 };
             }
-            // A present write fault is recoverable only when fork explicitly
+            // A store to a page that clear_refs write-protected to see it, or
+            // one that raced with a peer's. Nothing is copied, and the trap
+            // path's `remap_page` installs a writable leaf without the mark.
+            if !force
+                && self.tracks_soft_dirty()
+                && region.perms.contains(RegionPerms::WRITE)
+                && !region.perms.contains(RegionPerms::COW)
+            {
+                return Ok(());
+            }
+            // A present write fault is otherwise recoverable only when fork
             // made this logically-writable private mapping COW. In particular,
             // mprotect(PROT_READ) must fall through to SIGSEGV.
             if !splittable(region.perms) {
@@ -16329,7 +16425,10 @@ impl AddressSpace {
             // Genuinely read-only mapping — not writable, not recoverable.
             return false;
         }
-        if region.perms.contains(RegionPerms::COW) || is_external_shared(region.perms) {
+        if region.perms.contains(RegionPerms::COW)
+            || is_external_shared(region.perms)
+            || self.tracks_soft_dirty()
+        {
             // Writable-but-COW: resolve the private copy and rewrite the leaf so
             // the upcoming supervisor write lands on a private, writable page.
             // A clean shared file-cache page is read-only until its owner
@@ -16424,7 +16523,9 @@ impl AddressSpace {
             // marks the folio dirty at a FOLL_WRITE pin). Only private
             // regions are ever marked.
             #[cfg(target_arch = "x86_64")]
-            if self.root.raw() != 0 && !region.perms.contains(RegionPerms::SHARED) {
+            if self.root.raw() != 0
+                && (!region.perms.contains(RegionPerms::SHARED) || self.tracks_soft_dirty())
+            {
                 // SAFETY: this live root owns the region found above and the
                 // region lock keeps its leaf-table path stable.
                 unsafe {
@@ -17343,7 +17444,12 @@ fn smoke_memory_proc_metadata_and_statm_accounting() -> TestResult {
         removals_correct &=
             table.acct.shared_resident_pages == shared && table.acct == table.debug_recount_acct();
     }
-    if initial_correct && removals_correct && table.acct == RegionAcct::default() {
+    let emptied = RegionAcct {
+        peak_resident_pages: 5,
+        peak_mapped_bytes: 5 * 0x4000,
+        ..RegionAcct::default()
+    };
+    if initial_correct && removals_correct && table.acct == emptied {
         TestResult::Pass
     } else {
         TestResult::Fail("proc metadata or file/shmem/data counters diverged")

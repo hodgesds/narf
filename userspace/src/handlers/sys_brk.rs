@@ -37,7 +37,7 @@ fn brk_core(as_ref: &AddressSpace, new_break: u64) -> u64 {
 /// grows from the `mm->start_brk` the ELF32 loader recorded, just past the
 /// image's `.bss`, up to its compat mmap floor — every break below
 /// `TASK_SIZE_32`, as Linux's `load_elf_binary` places it.
-fn brk_arena(as_ref: &AddressSpace) -> (u64, u64) {
+pub(super) fn brk_arena(as_ref: &AddressSpace) -> (u64, u64) {
     #[cfg(target_arch = "x86_64")]
     if as_ref.is_compat32_layout() {
         return crate::compat32::mm::brk_arena(as_ref);
