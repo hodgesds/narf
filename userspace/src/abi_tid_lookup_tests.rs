@@ -27,7 +27,7 @@ pub(crate) const SIB_TASK: u64 = 0xF101;
 pub(crate) const SIB_TID: u64 = 0xF183;
 pub(crate) const OTHER_TASK: u64 = 0xF200;
 pub(crate) const OTHER_PID: u64 = 0xF280;
-const OTHER_SIB_TASK: u64 = 0xF201;
+pub(crate) const OTHER_SIB_TASK: u64 = 0xF201;
 pub(crate) const OTHER_SIB_TID: u64 = 0xF283;
 /// A pid that names nothing.
 pub(crate) const ABSENT: u64 = 0xF3F0;

@@ -1579,6 +1579,17 @@ respectively without delivery. `pidfd_send_signal` rejects unsupported flags
 before fd resolution, validates non-null `si_signo`, checks that the pidfd still
 names a live target (including signal 0 probes), and never queues a payload or
 pending bit after a failed import or validation.
+`kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and
+`pidfd_send_signal` need the permission to signal their target
+(`check_kill_permission`), for signal 0 too: the caller's effective or real user
+is the target's saved or real one, or the caller has `CAP_KILL` in the target's
+user namespace. Threads of one process may always signal each other, and SIGCONT
+may go to any process of the caller's session. Without it the call fails with
+`EPERM`, which is reported after a missing target (`ESRCH`) and a bad number
+(`EINVAL`). `kill` of a process group succeeds if it reached one member, and
+`kill(-1)` passes over the processes that the caller may not signal. A parent
+that exits needs the permission for the `PR_SET_PDEATHSIG` of its children, whose
+`siginfo` names it. Signals from the kernel itself are not checked.
 A queued signal is charged to the real user of the task it is sent to
 (`sigqueue_alloc`), and so is each POSIX timer for as long as it exists.
 `RLIMIT_SIGPENDING` of the target limits the charges of the whole user, whose

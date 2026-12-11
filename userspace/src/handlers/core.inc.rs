@@ -6979,18 +6979,19 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
 /// a host-privileged task renice a process inside a container it has no
 /// authority over, and refuse a container's own root over its own processes.
 pub(crate) fn capable_over_task(target: u64, cap: u32) -> bool {
+    task_capable_over(current_task_id(), target, cap)
+}
+
+/// [`capable_over_task`] for another task than the caller.
+pub(crate) fn task_capable_over(task: u64, target: u64, cap: u32) -> bool {
     #[cfg(feature = "container")]
     {
-        task_ns_capable(
-            current_task_id(),
-            &crate::namespaces::current_user_ns(target),
-            cap,
-        )
+        task_ns_capable(task, &crate::namespaces::current_user_ns(target), cap)
     }
     #[cfg(not(feature = "container"))]
     {
         let _ = target;
-        task_capable(current_task_id(), cap)
+        task_capable(task, cap)
     }
 }
 
@@ -16447,10 +16448,11 @@ fn move_children(
     for child_pid in &children {
         let child_tid = pid_to_task_raw(*child_pid).unwrap_or(*child_pid);
         let sig = read_prctl(child_tid).pdeathsig;
-        if dying && sig != 0 {
-            // `group_send_sig_info(t->pdeath_signal, SEND_SIG_NOINFO, t,
-            // PIDTYPE_TGID)`.
-            let _ = raise_group_signal(child_tid, sig, GroupSigInfo::Kernel);
+        // `group_send_sig_info(t->pdeath_signal, SEND_SIG_NOINFO, t,
+        // PIDTYPE_TGID)`: from the parent, which needs the permission for it.
+        if dying && sig != 0 && check_kill_permission(parent_tid, sig, child_tid).is_ok() {
+            let info = QueuedSiginfo::from_task(parent_tid, child_tid, SI_USER);
+            let _ = raise_group_signal(child_tid, sig, GroupSigInfo::Queued(info));
         }
     }
     match reaper {
@@ -17773,6 +17775,12 @@ pub fn sid_init() {
 #[doc(hidden)]
 pub fn __test_sid_reset() {
     *SID_TABLE.lock() = Some(BTreeMap::new());
+}
+
+#[doc(hidden)]
+pub fn __test_set_sid(task: u64, sid: u64) {
+    let mut g = SID_TABLE.lock();
+    g.get_or_insert_with(BTreeMap::new).insert(task, sid);
 }
 
 fn read_sid(target: u64) -> u64 {
@@ -19588,9 +19596,9 @@ pub fn realtime_watchdog_tick() {
     if limits.cur == RLIM_INFINITY { return; }
     let Some(pid) = task_to_pid_raw(task) else { return; };
     if limits.max != RLIM_INFINITY && runtime >= limits.max {
-        kill_process(pid, 9);
+        kill_process(pid, 9, GroupSigInfo::Kernel);
     } else if runtime >= limits.cur {
-        kill_process(pid, SIGXCPU);
+        kill_process(pid, SIGXCPU, GroupSigInfo::Kernel);
         let _ = update_rlimit_atomic(task, None, 15,
             Some(RLimitPair { cur: limits.cur.saturating_add(1_000_000).min(limits.max), max: limits.max }), true);
     }
@@ -19658,14 +19666,14 @@ fn rlimit_cpu_tick(task: u64) {
 
     // Hard limit: SIGKILL, and nothing further.
     if limits.max != RLIM_INFINITY && ptime >= limits.max.saturating_mul(NSEC_PER_SEC) {
-        kill_process(pid, 9); // SIGKILL
+        kill_process(pid, 9, GroupSigInfo::Kernel); // SIGKILL
         return;
     }
 
     if ptime < limits.cur.saturating_mul(NSEC_PER_SEC) {
         return;
     }
-    kill_process(pid, SIGXCPU);
+    kill_process(pid, SIGXCPU, GroupSigInfo::Kernel);
     // `sig->rlim[RLIMIT_CPU].rlim_cur = soft + 1` — re-arm for one second
     // later. This cannot violate the `cur <= max` invariant the setter
     // enforces: reaching here means `ptime < hardns` and `ptime >= softns`,

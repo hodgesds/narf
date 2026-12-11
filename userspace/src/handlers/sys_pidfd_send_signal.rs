@@ -77,8 +77,8 @@ pub(crate) fn sys_pidfd_send_signal(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ESRCH));
         return;
     };
-    if signum > 64 {
-        ctx.set_return(errno_ret(EINVAL));
+    if let Err(errno) = check_kill_permission(task, signum, target) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     // sig 0 is an existence/permission probe — don't queue anything.
@@ -93,8 +93,9 @@ pub(crate) fn sys_pidfd_send_signal(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(EAGAIN));
                 return;
             }
-        } else {
-            raise_tkill_signal_pending(target, signum);
+        } else if raise_thread_signal(target, signum, GroupSigInfo::Sender(SI_TKILL)).is_none() {
+            ctx.set_return(errno_ret(EAGAIN));
+            return;
         }
     } else if let Some(info) = imported {
         // Store the payload and set the pending bit atomically so a racing

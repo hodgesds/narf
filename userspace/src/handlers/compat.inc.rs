@@ -8174,7 +8174,10 @@ impl QueuedSiginfo {
     }
 
     fn sender_with(to: u64, code: i32) -> Self {
-        let task = current_task_id();
+        Self::from_task(current_task_id(), to, code)
+    }
+
+    fn from_task(task: u64, to: u64, code: i32) -> Self {
         let pid = task_to_pid_raw(task).unwrap_or(task);
         Self::generic(code, 0, report_pid_to(to, pid) as u32).with_user_of(task, to)
     }
@@ -11862,10 +11865,15 @@ pub(crate) const SI_KERNEL: i32 = 0x80;
 pub(crate) const SI_TKILL: i32 = -6;
 
 
-/// Raise a thread-directed user signal from `tkill(2)`/`tgkill(2)` (siginfo
-/// `SI_TKILL` + sender pid).
-pub(crate) fn raise_tkill_signal_pending(task: u64, signum: u32) {
-    let _ = raise_thread_signal(task, signum, GroupSigInfo::Sender(SI_TKILL));
+/// `do_send_specific` of `tkill(2)`/`tgkill(2)`, for the thread it found: check
+/// the permission, and send `signum` with `SI_TKILL` and the sender's pid. The
+/// null signal is only checked.
+pub(crate) fn tkill_thread(task: u64, signum: u32) -> Result<(), i64> {
+    check_kill_permission(current_task_id(), signum, task)?;
+    match raise_thread_signal(task, signum, GroupSigInfo::Sender(SI_TKILL)) {
+        Some(_) => Ok(()),
+        None => Err(EAGAIN),
+    }
 }
 
 /// Apply Linux's stop/continue pending-set cancellation and enqueue `signum`
@@ -11924,41 +11932,46 @@ pub fn deliver_signal_to_pgrp(pgrp: u64, signum: u32) -> bool {
     if pgrp == 0 || signum > 64 {
         return false;
     }
-    signal_pgrp(pgrp, signum, false)
+    let processes = pgrp_processes(pgrp);
+    for &(_, member) in &processes {
+        let _ = raise_group_signal(member, signum, GroupSigInfo::Kernel);
+    }
+    !processes.is_empty()
 }
 
-/// `kill(-pgid)`/`kill(0)` from userspace: like [`deliver_signal_to_pgrp`],
-/// but each process's siginfo names the sender (`SI_USER`).
-pub(crate) fn kill_pgrp_user(pgrp: u64, signum: u32) -> bool {
-    if pgrp == 0 || signum > 64 {
-        return false;
-    }
-    signal_pgrp(pgrp, signum, true)
-}
-
-/// Linux `__kill_pgrp_info`: `group_send_sig_info` to every PROCESS in the
-/// group — one shared-pending send per thread group, however many of its
-/// threads the membership table lists.
-fn signal_pgrp(pgrp: u64, signum: u32, from_user: bool) -> bool {
-    let targets = pgrp_task_snapshot(pgrp);
-    if targets.is_empty() {
-        return false;
-    }
-    let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    for t in targets {
-        let group = process_state_key(t);
-        if seen.contains(&group) {
-            continue;
+/// `__kill_pgrp_info` for `kill(-pgid)`/`kill(0)`: like
+/// [`deliver_signal_to_pgrp`], but to those processes that the caller may
+/// signal, and the siginfo names it (`SI_USER`).
+///
+/// "If group_send_sig_info() succeeds at least once ret becomes 0 and after that
+/// the code below has no effect. Otherwise we return the last err or -ESRCH if
+/// this process group is empty."
+pub(crate) fn kill_pgrp_user(pgrp: u64, signum: u32) -> Result<(), i64> {
+    let sender = current_task_id();
+    let mut result = Err(ESRCH);
+    for (process, member) in pgrp_processes(pgrp) {
+        let allowed = check_kill_permission(sender, signum, process);
+        if allowed.is_ok() {
+            let _ = raise_group_signal(member, signum, GroupSigInfo::Sender(SI_USER));
         }
-        seen.push(group);
-        let info = if from_user {
-            GroupSigInfo::Sender(SI_USER)
-        } else {
-            GroupSigInfo::Kernel
-        };
-        let _ = raise_group_signal(t, signum, info);
+        if result.is_err() {
+            result = allowed;
+        }
     }
-    true
+    result
+}
+
+/// Every process in the group once, however many of its threads the membership
+/// table lists: its leader, and the first of those.
+fn pgrp_processes(pgrp: u64) -> alloc::vec::Vec<(u64, u64)> {
+    let mut processes: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    for member in pgrp_task_snapshot(pgrp) {
+        let leader = process_state_key(member);
+        if !processes.iter().any(|&(seen, _)| seen == leader) {
+            processes.push((leader, member));
+        }
+    }
+    processes
 }
 
 /// Snapshot the live members of an internal process-group id. SIGIO's
@@ -12330,7 +12343,10 @@ pub(crate) fn set_signal_mask_for_task(task: u64, mask: u64) -> u64 {
 /// siblings remain, one of them takes delivery. A fatal SIGKILL fans
 /// out to every live thread in the group (Linux group-kill).
 /// Returns false when no such process exists (→ ESRCH).
-fn kill_process(pid: u64, signum: u32) -> bool {
+///
+/// Whoever sends it has the permission: the kernel, or a caller that
+/// [`check_kill_permission`] let through.
+fn kill_process(pid: u64, signum: u32, info: GroupSigInfo) -> bool {
     let Some(leader_tid) = pid_to_task_raw(pid) else {
         return false;
     };
@@ -12354,8 +12370,58 @@ fn kill_process(pid: u64, signum: u32) -> bool {
         // Signalling a zombie is a no-op success; anything else is gone.
         return leader_state == crate::task::TASK_ZOMBIE;
     };
-    let _ = raise_group_signal(target, signum, GroupSigInfo::Sender(SI_USER));
+    let _ = raise_group_signal(target, signum, info);
     true
+}
+
+/// `group_send_sig_info` of `kill(2)`: send `signum` to the process of the
+/// thread `task`, if the caller may. The null signal is only checked.
+pub(crate) fn kill_process_of(task: u64, signum: u32) -> Result<(), i64> {
+    check_kill_permission(current_task_id(), signum, task)?;
+    let pid = task_to_pid_raw(task).unwrap_or(task);
+    if signum == 0 || kill_process(pid, signum, GroupSigInfo::Sender(SI_USER)) {
+        Ok(())
+    } else {
+        Err(ESRCH)
+    }
+}
+
+/// `CAP_KILL`: the permission to signal any process.
+pub(crate) const CAP_KILL: u32 = 5;
+
+const SIGCONT: u32 = 18;
+
+/// `check_kill_permission`: may a program send `signum` to the thread `target`?
+///
+/// `sender` is the task that sends it. A signal from the kernel itself
+/// (`SEND_SIG_PRIV`) needs no permission and does not come here. The number is
+/// looked at only now, so that a target which does not exist is -ESRCH before a
+/// bad number is -EINVAL.
+pub(crate) fn check_kill_permission(sender: u64, signum: u32, target: u64) -> Result<(), i64> {
+    if signum > 64 {
+        return Err(EINVAL);
+    }
+    if same_thread_group(sender, target) || kill_ok_by_cred(sender, target) {
+        return Ok(());
+    }
+    // A shell continues the jobs of its session, whoever they run as.
+    let session = |task| read_sid(process_state_key(task));
+    if signum == SIGCONT && session(sender) == session(target) {
+        return Ok(());
+    }
+    // One that was released meanwhile has no credentials to compare.
+    if !signal_target_exists(target) {
+        return Err(ESRCH);
+    }
+    Err(EPERM)
+}
+
+/// The effective user of `target` does not count: who starts a set-user-ID
+/// program may still signal it, and whom it acts for may not.
+fn kill_ok_by_cred(sender: u64, target: u64) -> bool {
+    let (sender_ids, ids) = (read_uidgid(sender), read_uidgid(target));
+    let owns = |uid| uid == ids.suid || uid == ids.uid;
+    owns(sender_ids.euid) || owns(sender_ids.uid) || task_capable_over(sender, target, CAP_KILL)
 }
 
 /// Does a signal target tid exist? A live task satisfies at least one

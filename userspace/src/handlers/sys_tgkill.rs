@@ -12,7 +12,7 @@ use super::*;
 /// do_send_specific(tgid, pid, sig, info):
 ///     p = find_task_by_vpid(pid);                        // any thread
 ///     if (p && task_tgid_vnr(p) == tgid)                 // else -ESRCH
-///         check_kill_permission(sig, info, p);           // -EINVAL bad sig
+///         check_kill_permission(sig, info, p);           // -EINVAL bad sig, or -EPERM
 ///         if (sig) do_send_sig_info(sig, info, p, PIDTYPE_PID);
 /// ```
 ///
@@ -40,15 +40,8 @@ pub(crate) fn sys_tgkill(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ESRCH));
         return;
     }
-    if signum > 64 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    // Null signal: existence/permission probe only — queue nothing.
-    if signum == 0 {
-        ctx.set_return(SyscallReturn::ok(0));
-        return;
-    }
-    raise_tkill_signal_pending(tid, signum);
-    ctx.set_return(SyscallReturn::ok(0));
+    ctx.set_return(match tkill_thread(tid, signum) {
+        Ok(()) => SyscallReturn::ok(0),
+        Err(errno) => errno_ret(errno),
+    });
 }
