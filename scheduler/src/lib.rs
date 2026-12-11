@@ -99,6 +99,7 @@ pub mod donation;
 pub mod eevdf;
 pub mod loadavg;
 pub mod numa;
+pub mod pelt;
 pub mod policy;
 pub mod priority;
 pub mod schedstat;
@@ -1706,12 +1707,12 @@ impl WakeCell {
     #[inline]
     pub(crate) fn stamp_depart(&self) {
         let runnable = self.flag.load(Ordering::Acquire);
+        let now = narf_time::now_cycles();
         if runnable {
-            self.wake_cyc
-                .store(narf_time::now_cycles(), Ordering::Relaxed);
+            self.wake_cyc.store(now, Ordering::Relaxed);
         }
         if let Some(cputime) = self.cputime.as_ref() {
-            cputime.note_depart(runnable);
+            cputime.note_depart(runnable, now);
         }
     }
 
