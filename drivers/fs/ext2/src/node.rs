@@ -226,7 +226,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let parent_inode = self.volume.read_inode(old_parent).await?;
         let (target, _) = self
             .volume
-            .dir_lookup(&parent_inode, old_name.as_bytes())
+            .dir_lookup(old_parent, &parent_inode, old_name.as_bytes())
             .await?;
         if target == 0 {
             return Err(FsError::NotFound);
@@ -1613,7 +1613,11 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let inode = self.load_inode().await?;
-            let (found_ino, _) = self.volume.dir_lookup(&inode, name.as_bytes()).await?;
+            let dir_no = self.state.lock().inode_no;
+            let (found_ino, _) = self
+                .volume
+                .dir_lookup(dir_no, &inode, name.as_bytes())
+                .await?;
             Ok(self.volume.iget(found_ino).await? as Arc<dyn FileOps>)
         })
     }
@@ -1627,7 +1631,11 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
             let inode = self.load_inode().await?;
-            let (found_ino, found_type) = self.volume.dir_lookup(&inode, name.as_bytes()).await?;
+            let dir_no = self.state.lock().inode_no;
+            let (found_ino, found_type) = self
+                .volume
+                .dir_lookup(dir_no, &inode, name.as_bytes())
+                .await?;
             let node = self.volume.iget(found_ino).await?;
             // Honour the on-disk inode mode rather than the rev-0
             // dirent type byte, which is unreliable on rev-0 volumes
@@ -1923,7 +1931,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 let new_parent_inode = self.volume.read_inode(new_parent).await?;
                 if self
                     .volume
-                    .dir_lookup(&new_parent_inode, new_name.as_bytes())
+                    .dir_lookup(new_parent, &new_parent_inode, new_name.as_bytes())
                     .await
                     .is_ok()
                 {
