@@ -64,7 +64,8 @@ fn smoke_memory_page_walks_pass_over_empty_ranges() -> TestResult {
         let reserved = Region {
             base: VirtAddr::new(BASE),
             len: PAGES * PAGE,
-            perms: RW,
+            // As mmap makes them: only such a mapping may have fewer slots.
+            perms: RW | RegionPerms::ANON_MERGEABLE,
             phys: crate::region_backing::RegionBacking::new(),
         };
         space.map_region(reserved).map_err(|_| "map 1 TiB")?;
