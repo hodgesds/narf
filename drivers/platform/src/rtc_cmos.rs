@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! The PC CMOS RTC's alarm, registered with the RTC class core
+//! The PC CMOS RTC, registered with the RTC class core
 //! ([`narf_filesystem::rtc_class`]) as `rtc0`'s hardware.
 //!
-//! Port of the alarm half of Linux drivers/rtc/rtc-cmos.c:
-//! `cmos_wake_setup` (the FADT `DAY_ALRM` / `MON_ALRM` / `CENTURY`
-//! indexes), `cmos_validate_alarm`, `cmos_set_alarm`,
+//! Port of Linux drivers/rtc/rtc-cmos.c: `cmos_wake_setup` (the FADT
+//! `DAY_ALRM` / `MON_ALRM` / `CENTURY` indexes), `cmos_read_time`,
+//! `cmos_set_time`, `cmos_validate_alarm`, `cmos_set_alarm`,
 //! `cmos_alarm_irq_enable`, `cmos_interrupt`, the ACPI RTC fixed event as
 //! the alarm interrupt (`rtc_wake_on`, `rtc_wake_off`, `rtc_handler`), and
 //! `cmos_suspend` / `cmos_resume`.
@@ -36,7 +36,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_arch::x86_64::rtc as cmos;
 use narf_bus::wakeup::{self, WakeupDevice};
 use narf_filesystem::devfs_rtc::rtc_time_from_unix;
-use narf_filesystem::rtc_class::{self, errno::EINVAL, month_days, tm_to_time64, RtcHardware};
+use narf_filesystem::rtc_class::{
+    self,
+    errno::{EINVAL, ERANGE},
+    month_days, tm_to_time64, RtcHardware,
+};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::{self, DevicePmError, DevicePmOps};
 use narf_power::s2idle::{self, WakeSource};
@@ -223,6 +227,35 @@ impl RtcHardware for CmosRtc {
             }
         }
         Ok(())
+    }
+
+    /// `cmos_read_time`.
+    fn read_time(&self) -> Result<i64, i32> {
+        CmosRtc::read_time(self)
+    }
+
+    /// `cmos_set_time` (`mc146818_set_time`): the calendar fields of `at`
+    /// written as they are — a CMOS running local time is set in local
+    /// time, as in Linux. `rtc_valid_range`: to the end of 2099 with a
+    /// FADT century byte, else 2069, past which the two-digit year would
+    /// read back a century early (`mc146818_get_time`'s year rule).
+    fn set_time(&self, at: i64) -> Result<(), i32> {
+        let tm = rtc_time_from_unix(at);
+        let last_year = if self.century != 0 { 2099 } else { 2069 };
+        if !(1970..=last_year).contains(&(tm.tm_year + 1900)) {
+            return Err(ERANGE);
+        }
+        let time = cmos::RtcTime {
+            year: (tm.tm_year + 1900) as u16,
+            month: (tm.tm_mon + 1) as u8,
+            day: tm.tm_mday as u8,
+            hour: tm.tm_hour as u8,
+            minute: tm.tm_min as u8,
+            second: tm.tm_sec as u8,
+        };
+        let _g = CMOS_LOCK.lock();
+        // SAFETY: CMOS_LOCK serialises the index/data ports.
+        unsafe { cmos::set_fadt(&time, self.century) }.map_err(|_| EINVAL)
     }
 
     /// `cmos_alarm_irq_enable`.

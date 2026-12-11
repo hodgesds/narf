@@ -362,10 +362,14 @@ the original fd; device identity and RTC operations remain fixed.
 open, the `rtc_dev_read`/`poll` event word, the `RTC_*` alarm, update,
 periodic and param ioctls, and `/sys/class/rtc/rtc0/{name,max_user_freq,
 wakealarm}`. `rtc0/hctosys` is `narf_time::hctosys::hctosys_show`. A
-driver registers alarm hardware with
+driver registers its hardware with
 `rtc_class::register_hardware(Arc<dyn RtcHardware>)`; without one the alarm
 ioctls fail EINVAL and `wakealarm` is absent, as without
-`RTC_FEATURE_ALARM`. `offset` is not published (no `set_offset`).
+`RTC_FEATURE_ALARM`. `RTC_RD_TIME` and sysfs `date`/`time`/`since_epoch`
+read the hardware clock (`ops->read_time`; the wall clock without
+hardware), and `RTC_SET_TIME` writes it (`ops->set_time`, EINVAL without
+hardware, the driver's ERANGE outside its range) without stepping the
+system clock, as in Linux. `offset` is not published (no `set_offset`).
 `RtcHardware::can_wake` is `device_can_wakeup` of the RTC's parent and
 `RtcHardware::alarm_offset_max` how many seconds ahead its alarm reaches.
 
