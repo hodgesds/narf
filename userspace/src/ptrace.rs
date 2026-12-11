@@ -245,6 +245,11 @@ pub enum At {
     /// of the kind `crate::user_task::SYSCALL_RESTART_*`. AArch64 Linux has it
     /// rewound, as NARF does.
     Restart(u64, u32),
+    /// The syscall-exit stop of `nr`, which was interrupted and waits to run
+    /// again: on both arches Linux reports it before the signal work rewinds
+    /// the call, so the tracer sees the restart errno in `ax` (`x0`) and the
+    /// instruction pointer past the call.
+    RestartExit(u64, u32),
 }
 
 /// What a trap's registers show where the saved user state does not.
@@ -268,15 +273,11 @@ pub(crate) enum SyscallStop {
     Seccomp,
 }
 
-/// `ERESTARTSYS` and its siblings, which a tracer sees in `ax` while a
+/// `ERESTARTSYS` and its siblings, which a tracer sees in `ax` (`x0`) while a
 /// system call waits to be restarted.
-#[cfg(target_arch = "x86_64")]
 const ERESTARTSYS: u64 = 512;
-#[cfg(target_arch = "x86_64")]
 const ERESTARTNOINTR: u64 = 513;
-#[cfg(target_arch = "x86_64")]
 const ERESTARTNOHAND: u64 = 514;
-#[cfg(target_arch = "x86_64")]
 const ERESTART_RESTARTBLOCK: u64 = 516;
 
 /// `ax` from the entry of a system call until it returns. x86_64's entry stores
@@ -288,9 +289,23 @@ const IN_CALL_RET: Option<u64> = Some((ENOSYS as u64).wrapping_neg());
 const IN_CALL_RET: Option<u64> = None;
 
 /// Length of the system-call instruction that a restart runs again: `syscall`
-/// and `int 0x80`.
+/// and `int 0x80`, `svc #0`.
 #[cfg(target_arch = "x86_64")]
 const SYSCALL_INSN_LEN: u64 = 2;
+#[cfg(not(target_arch = "x86_64"))]
+const SYSCALL_INSN_LEN: u64 = 4;
+
+/// The restart errno of a call `nr` that waits to run again, of the kind
+/// `crate::user_task::SYSCALL_RESTART_*`, as `ax` holds it.
+fn restart_errno(nr: u64, kind: u32) -> u64 {
+    match kind {
+        crate::user_task::SYSCALL_RESTART_NOINTR => ERESTARTNOINTR,
+        crate::user_task::SYSCALL_RESTART_RESTARTBLOCK => ERESTART_RESTARTBLOCK,
+        _ if crate::handlers::is_restartable_syscall(nr as u32) => ERESTARTSYS,
+        _ => ERESTARTNOHAND,
+    }
+    .wrapping_neg()
+}
 
 impl RegView {
     const USER: RegView = RegView {
@@ -342,17 +357,15 @@ impl RegView {
             #[cfg(target_arch = "x86_64")]
             At::Restart(nr, kind) => RegView {
                 orig: nr,
-                ret: Some(
-                    match kind {
-                        crate::user_task::SYSCALL_RESTART_NOINTR => ERESTARTNOINTR,
-                        crate::user_task::SYSCALL_RESTART_RESTARTBLOCK => ERESTART_RESTARTBLOCK,
-                        _ if crate::handlers::is_restartable_syscall(nr as u32) => ERESTARTSYS,
-                        _ => ERESTARTNOHAND,
-                    }
-                    .wrapping_neg(),
-                ),
+                ret: Some(restart_errno(nr, kind)),
                 rewound: SYSCALL_INSN_LEN,
                 syscall: None,
+            },
+            At::RestartExit(nr, kind) => RegView {
+                orig: nr,
+                ret: Some(restart_errno(nr, kind)),
+                rewound: SYSCALL_INSN_LEN,
+                syscall: Some(SyscallStop::Exit),
             },
         }
     }
@@ -832,8 +845,9 @@ fn take_trap_regs(ctx: &mut dyn TrapContext, task: u64, key: u64) -> TrapRegs {
             unsafe { ctx.load_user_state(uctx.state.get() as *const u8) }
         });
     }
-    // At the return of a system call, `ax` is what it returns.
-    if regs.at_stop.syscall == Some(SyscallStop::Exit) {
+    // At the return of a system call, `ax` is what it returns. A call that
+    // waits to run again keeps its restart.
+    if regs.at_stop.syscall == Some(SyscallStop::Exit) && regs.at_stop.rewound == 0 {
         if let Some(ret) = regs.changed_ret() {
             ctx.set_return(SyscallReturn::ok(ret));
         }
@@ -1125,16 +1139,20 @@ fn syscall_entry_traced(ctx: &mut dyn TrapContext, nr: u64, reissued: bool) -> E
         return Entry::Run(nr);
     }
     let key = tid_to_pid(task);
-    let report = with_row(key, |row| {
-        if reissued && row.in_syscall.is_some() {
-            return false;
+    // A call that parked and runs again is the one its entry stop let run,
+    // and has no second entry: Linux sleeps in it.
+    let report = with_row(key, |row| match row.in_syscall {
+        Some(entered) if reissued => (false, entered),
+        _ => {
+            row.in_syscall = Some(nr);
+            (row.trace_syscalls, nr)
         }
-        row.in_syscall = Some(nr);
-        row.trace_syscalls
     });
-    if report != Some(true) {
-        return Entry::Run(nr);
-    }
+    let nr = match report {
+        Some((true, nr)) => nr,
+        Some((false, nr)) => return Entry::Run(nr),
+        None => return Entry::Run(nr),
+    };
     let resumed = report_syscall(ctx, key, PTRACE_EVENTMSG_SYSCALL_ENTRY, At::Entry(nr));
     entry_after_stop(ctx, task, key, nr, &resumed)
 }
@@ -1203,7 +1221,7 @@ fn syscall_exit_traced(ctx: &mut dyn TrapContext, restart: Option<u32>) {
         return;
     };
     let at = match restart {
-        Some(kind) => At::Restart(nr, kind),
+        Some(kind) => At::RestartExit(nr, kind),
         None => At::Returned(nr),
     };
     let _ = report_syscall(ctx, key, PTRACE_EVENTMSG_SYSCALL_EXIT, at);
@@ -2319,6 +2337,10 @@ const SYSCALL_INFO_ENTRY: u8 = 1;
 const SYSCALL_INFO_EXIT: u8 = 2;
 const SYSCALL_INFO_SECCOMP: u8 = 3;
 
+/// `AUDIT_ARCH_I386`: `syscall_get_arch` of a system call by `int 0x80`.
+#[cfg(target_arch = "x86_64")]
+const AUDIT_ARCH_I386: u32 = 0x4000_0003;
+
 /// `syscall_get_arch`: `AUDIT_ARCH_X86_64` or `AUDIT_ARCH_AARCH64`.
 #[cfg(target_arch = "x86_64")]
 const AUDIT_ARCH: u32 = 0xc000_003e;
@@ -2353,15 +2375,31 @@ fn ptrace_get_syscall_info(pid: u64, user_size: u64, data: u64) -> SyscallReturn
     // `instruction_pointer`, `user_stack_pointer`, the return value, and
     // `syscall_get_arguments` (arm64 has the first in `orig_x0`, which is `x0`
     // until the call returns).
+    // An i386 thread's calls are `int 0x80`'s, with the arguments in ebx,
+    // ecx, edx, esi, edi and ebp (`syscall_get_arguments` under TS_COMPAT).
     #[cfg(target_arch = "x86_64")]
-    let (ip, sp, ret, args) = (
-        regs.rip,
-        regs.rsp,
-        regs.rax,
-        [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
-    );
+    let compat = with_row(pid, |row| row.segs.compat).unwrap_or(false);
+    #[cfg(target_arch = "x86_64")]
+    let (arch, ip, sp, ret, args) = if compat {
+        (
+            AUDIT_ARCH_I386,
+            regs.rip,
+            regs.rsp,
+            regs.rax,
+            [regs.rbx, regs.rcx, regs.rdx, regs.rsi, regs.rdi, regs.rbp],
+        )
+    } else {
+        (
+            AUDIT_ARCH,
+            regs.rip,
+            regs.rsp,
+            regs.rax,
+            [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
+        )
+    };
     #[cfg(not(target_arch = "x86_64"))]
-    let (ip, sp, ret, args) = (
+    let (arch, ip, sp, ret, args) = (
+        AUDIT_ARCH,
         regs.pc,
         regs.sp,
         regs.regs[0],
@@ -2376,7 +2414,7 @@ fn ptrace_get_syscall_info(pid: u64, user_size: u64, data: u64) -> SyscallReturn
     );
     let mut info = [0u8; 88];
     info[0] = op;
-    info[4..8].copy_from_slice(&AUDIT_ARCH.to_ne_bytes());
+    info[4..8].copy_from_slice(&arch.to_ne_bytes());
     info[8..16].copy_from_slice(&ip.to_ne_bytes());
     info[16..24].copy_from_slice(&sp.to_ne_bytes());
     let size = match op {

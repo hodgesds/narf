@@ -649,6 +649,12 @@ pub struct UserTaskCtx {
     /// (a timed FUTEX_WAIT) stores its kind after `own_stack_block`, which
     /// resets it to the default on entry so it never outlives one park.
     pub syscall_restart_kind: AtomicU32,
+    /// AArch64: the return address of the `svc` whose call parked and waits to
+    /// run again, while its tracer has seen its entry and not its exit; 0
+    /// otherwise. The `svc` that comes back there is that call, not a new one
+    /// (the frame takes `syscall_parked_restarting` before it runs again).
+    #[cfg(target_arch = "aarch64")]
+    pub ptrace_reissue_pc: AtomicU64,
     /// Scheduler-owned wake handle retained for this task's lifetime.
     ///
     /// Wait-specific registries still provide precise readiness routing, but
@@ -1203,6 +1209,8 @@ impl UserTaskCtx {
             fifo_open_pending_fd: AtomicU64::new(0),
             syscall_parked_restarting: AtomicBool::new(false),
             syscall_restart_kind: AtomicU32::new(SYSCALL_RESTART_SYS),
+            #[cfg(target_arch = "aarch64")]
+            ptrace_reissue_pc: AtomicU64::new(0),
             scheduler_waker: narf_lib::sync::IrqSafeSpinLock::new(None),
             signal_waker: narf_lib::sync::IrqSafeSpinLock::new(None),
             futex_wait_cache: narf_lib::sync::IrqSafeSpinLock::new(None),

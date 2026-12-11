@@ -713,6 +713,8 @@ struct RegFrame {
     state: crate::user_task::UserState,
     args: SyscallArgs,
     ret: Option<SyscallReturn>,
+    /// The thread runs an i386 program.
+    ia32: bool,
 }
 
 impl RegFrame {
@@ -800,6 +802,9 @@ impl TrapContext for RegFrame {
     }
     fn returning_to_user(&self) -> bool {
         true
+    }
+    fn in_compat_mode(&self) -> bool {
+        self.ia32
     }
 }
 
@@ -1139,3 +1144,131 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_ptrace_exec_event_shows_the_new_image
 );
+
+/// The tracer's view of a syscall stop of [`SIB_TID`]: `ptrace_syscall_info`'s
+/// op, arch, and its first value after the stack pointer (the number at the
+/// entry, the return value at the exit).
+fn syscall_info() -> Result<(u8, u32, u64), &'static str> {
+    let mut info = [0u8; 88];
+    if ptrace(
+        PTRACE_GET_SYSCALL_INFO,
+        SIB_TID,
+        88,
+        info.as_mut_ptr() as u64,
+    )
+    .is_none_or(|n| n <= 0)
+    {
+        return Err("PTRACE_GET_SYSCALL_INFO failed");
+    }
+    let mut value = [0u8; 8];
+    value.copy_from_slice(&info[24..32]);
+    Ok((info[0], word(&info, 4) as u32, u64::from_ne_bytes(value)))
+}
+
+/// `ptrace_syscall_info.op` of a syscall-exit stop.
+const SYSCALL_INFO_EXIT: u8 = 2;
+
+/// An `svc` of a traced arm64 thread has its syscall stops (arm64
+/// `syscall_trace_enter`/`syscall_trace_exit`): the exit stop of the call, which
+/// only comes after its entry, shows what it returned.
+#[cfg(target_arch = "aarch64")]
+fn smoke_abi_ptrace_svc_has_syscall_stops() -> TestResult {
+    const NR: u64 = 172; // getpid
+    with_tracee(|| {
+        trap_seized(PTRACE_O_TRACESYSGOOD)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(NR, 0);
+        set_task(SIB_TASK);
+        crate::syscall::kernel_syscall_entry(NR as u32, &mut frame);
+        set_task(FAKE_TASK);
+        let ret = frame.ret.map(|r| r.value);
+        if !crate::ptrace::is_task_ptrace_stopped(SIB_TASK)
+            || syscall_info()? != (SYSCALL_INFO_EXIT, 0xc000_00b7, ret.unwrap_or(u64::MAX))
+        {
+            return Err("an svc of a traced thread did not stop at its exit");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_svc_has_syscall_stops);
+
+/// An `int 0x80` of a traced i386 thread has its syscall stops, which say
+/// `AUDIT_ARCH_I386` (`syscall_get_arch` under TS_COMPAT); the exit stop, which
+/// only comes after the entry, shows what the call returned.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ptrace_int80_has_syscall_stops() -> TestResult {
+    const NR: u64 = 20; // i386 getpid
+    with_tracee(|| {
+        trap_seized(PTRACE_O_TRACESYSGOOD)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(NR, 0);
+        frame.ia32 = true;
+        set_task(SIB_TASK);
+        crate::compat32::dispatch(NR as u32, &mut frame);
+        set_task(FAKE_TASK);
+        let ret = frame.ret.map(|r| r.value);
+        if !crate::ptrace::is_task_ptrace_stopped(SIB_TASK)
+            || syscall_info()? != (SYSCALL_INFO_EXIT, 0x4000_0003, ret.unwrap_or(u64::MAX))
+        {
+            return Err("an int 0x80 of a traced thread did not stop at its exit as i386");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_int80_has_syscall_stops);
+
+/// The syscall-exit stop of a call that waits to run again shows the restart
+/// errno and the instruction pointer past the call, on both arches (Linux
+/// reports it before the signal work rewinds the call).
+fn smoke_abi_ptrace_restart_exit_stop() -> TestResult {
+    use crate::ptrace::{user_regs_struct, NT_PRSTATUS, PTRACE_GETREGSET};
+    #[cfg(target_arch = "x86_64")]
+    const NR: u64 = 35; // nanosleep
+    #[cfg(not(target_arch = "x86_64"))]
+    const NR: u64 = 101; // nanosleep
+    with_tracee(|| {
+        trap_seized(PTRACE_O_TRACESYSGOOD)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(NR, 0);
+        enter(&mut frame, NR)?;
+        resume(PTRACE_SYSCALL)?;
+        set_task(SIB_TASK);
+        crate::ptrace::syscall_exit(
+            &mut frame,
+            NR,
+            Some(crate::user_task::SYSCALL_RESTART_RESTARTBLOCK),
+        );
+        set_task(FAKE_TASK);
+        let mut regs = user_regs_struct::default();
+        let mut iov = [
+            &mut regs as *mut user_regs_struct as u64,
+            core::mem::size_of::<user_regs_struct>() as u64,
+        ];
+        if ptrace(
+            PTRACE_GETREGSET,
+            SIB_TID,
+            NT_PRSTATUS,
+            iov.as_mut_ptr() as u64,
+        ) != Some(0)
+        {
+            return Err("PTRACE_GETREGSET failed at the exit stop");
+        }
+        #[cfg(target_arch = "x86_64")]
+        let (ret, ip) = (regs.rax, regs.rip.wrapping_sub(2));
+        #[cfg(not(target_arch = "x86_64"))]
+        let (ret, ip) = (regs.regs[0], regs.pc.wrapping_sub(4));
+        if ret != (-516i64) as u64 || ip != 0x40_1000 {
+            return Err(
+                "the exit stop of a restart does not show -ERESTART_RESTARTBLOCK past the call",
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        if regs.regs[7] != 1 {
+            return Err("the arm64 exit stop of a restart does not show x7 = 1");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_restart_exit_stop);

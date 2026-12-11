@@ -3762,7 +3762,7 @@ impl IoClass {
 /// `syscall_parked_restarting` is still set at entry only when the park
 /// rewound RIP onto the gate and no completion, signal or exec has moved the
 /// frame since (every exit path clears it then).
-fn reissued_after_park() -> bool {
+pub(crate) fn reissued_after_park() -> bool {
     crate::user_task::current_user_task().is_some_and(|u| {
         // SAFETY: the in-flight task's poller-pinned context; atomic load.
         unsafe { (*u).syscall_parked_restarting.load(Ordering::Acquire) }
@@ -3882,6 +3882,32 @@ pub fn kernel_syscall_entry(num: u32, ctx: &mut dyn TrapContext) {
     let table = unsafe { &*p };
     let version = syscall_version(num);
     let raw_n = syscall_number(num);
+    // `syscall_trace_enter`'s ptrace half, for an `svc` from user mode: the
+    // entry stop, after which the call is the one its tracer left.
+    #[cfg(target_arch = "aarch64")]
+    let entry_pc = ctx.rip();
+    #[cfg(target_arch = "aarch64")]
+    let raw_n = if ctx.returning_to_user() {
+        let reissued = crate::ptrace::any_tracees() && svc_reissued(entry_pc);
+        match crate::ptrace::syscall_entry(ctx, u64::from(raw_n), reissued) {
+            crate::ptrace::Entry::Run(nr) => match u32::try_from(nr) {
+                Ok(nr) => nr,
+                Err(_) => {
+                    ctx.set_return(SyscallReturn::not_implemented());
+                    svc_exit_work(ctx, raw_n, entry_pc);
+                    return;
+                }
+            },
+            crate::ptrace::Entry::Skip => {
+                svc_exit_work(ctx, raw_n, entry_pc);
+                return;
+            }
+        }
+    } else {
+        raw_n
+    };
+    #[cfg(target_arch = "aarch64")]
+    let traced_call = ctx.returning_to_user();
     // `__secure_computing` — before the table lookup, so a filter decides
     // unknown numbers too (see `kernel_syscall_entry_plain_with_state`). Only
     // for a syscall trapped from user mode: the kernel's own dispatches
@@ -3889,6 +3915,8 @@ pub fn kernel_syscall_entry(num: u32, ctx: &mut dyn TrapContext) {
     // made, as io_uring's work is not filtered on Linux.
     let raw_n = if ctx.returning_to_user() {
         let Some(nr) = crate::seccomp::secure_computing(ctx, raw_n) else {
+            #[cfg(target_arch = "aarch64")]
+            svc_exit_work(ctx, raw_n, entry_pc);
             return;
         };
         nr
@@ -3973,6 +4001,54 @@ pub fn kernel_syscall_entry(num: u32, ctx: &mut dyn TrapContext) {
         // a runtime that calls `io_uring_setup` and gets 0 concludes io_uring
         // is available and that 0 is its ring fd.
         ctx.set_return(SyscallReturn::not_implemented());
+    }
+    #[cfg(target_arch = "aarch64")]
+    if traced_call {
+        svc_exit_work(ctx, raw_n, entry_pc);
+    }
+}
+
+/// Whether the `svc` that returns to `entry_pc` runs again the call of one that
+/// parked there after its entry stop (`UserTaskCtx::ptrace_reissue_pc`).
+#[cfg(target_arch = "aarch64")]
+fn svc_reissued(entry_pc: u64) -> bool {
+    crate::user_task::current_user_task().is_some_and(|u| {
+        // SAFETY: the in-flight task's poller-pinned context; atomic swap.
+        unsafe { (*u).ptrace_reissue_pc.swap(0, Ordering::AcqRel) == entry_pc }
+    })
+}
+
+/// `syscall_exit_work`'s ptrace half for the `svc` call `nr` that returns to
+/// `entry_pc`: its exit stop. A call that parked and is rewound to run again
+/// has not returned, unless a signal interrupts it: its tracer then sees the
+/// restart errno, and its next run is a new call. Signal delivery follows in
+/// the frame.
+#[cfg(target_arch = "aarch64")]
+fn svc_exit_work(ctx: &mut dyn TrapContext, nr: u32, entry_pc: u64) {
+    if !crate::ptrace::any_tracees() || !ctx.returning_to_user() {
+        return;
+    }
+    let uctx = crate::user_task::current_user_task();
+    let restart_pending = syscall_frame_is_restart_pending(
+        entry_pc,
+        ctx.rip(),
+        uctx.is_some_and(|u| {
+            // SAFETY: the in-flight task's poller-pinned context; atomic load.
+            unsafe { (*u).syscall_parked_restarting.load(Ordering::Acquire) }
+        }),
+        4,
+    );
+    if !restart_pending {
+        crate::ptrace::syscall_exit(ctx, u64::from(nr), None);
+    } else if crate::handlers::has_interrupting_signal(crate::handlers::current_task_id()) {
+        let kind = uctx.map_or(crate::user_task::SYSCALL_RESTART_SYS, |u| {
+            // SAFETY: as above.
+            unsafe { (*u).syscall_restart_kind.load(Ordering::Acquire) }
+        });
+        crate::ptrace::syscall_exit(ctx, u64::from(nr), Some(kind));
+    } else if let Some(u) = uctx {
+        // SAFETY: as above; atomic store only.
+        unsafe { (*u).ptrace_reissue_pc.store(entry_pc, Ordering::Release) };
     }
 }
 
