@@ -10,6 +10,7 @@
 //! against a Navi 22-shaped engine (four rings, `amdgpu_navi22_cs` ticket
 //! layout) and a Navi 48-shaped one (gfx, compute, SDMA0).
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -829,10 +830,22 @@ const fn amd(nr: u32) -> u32 {
 /// A submitter double shaped like one card's queues: Navi 22 (gfx, the
 /// compute queue for rings 0–3, SDMA0/1; `amdgpu_navi22_cs` ticket rings)
 /// or Navi 48 (gfx, compute, SDMA0). Jobs complete when the test says.
+///
+/// The double models the ring drainer (8e01d8b): a ticket is allocated at
+/// enqueue, the job is queued behind its dependencies, and it is emitted
+/// once they signal — `issued` moves only at emit time, never at submit.
+/// A job with no dependencies still issues at once, as before.
+struct QueuedJob {
+    deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+}
+
 struct Engine {
     navi22: bool,
     issued: [AtomicU32; 4],
     completed: [AtomicU32; 4],
+    allocated: [AtomicU32; 4],
+    queued: IrqSafeSpinLock<[VecDeque<QueuedJob>; 4]>,
+    last_deps: IrqSafeSpinLock<Vec<Option<u64>>>,
 }
 impl Engine {
     fn new(navi22: bool) -> Arc<Self> {
@@ -840,12 +853,43 @@ impl Engine {
             navi22,
             issued: Default::default(),
             completed: Default::default(),
+            allocated: Default::default(),
+            queued: IrqSafeSpinLock::new([
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+            ]),
+            last_deps: IrqSafeSpinLock::new(Vec::new()),
         })
     }
     fn complete_all(&self) {
         for i in 0..4 {
             self.completed[i].store(self.issued[i].load(Ordering::SeqCst), Ordering::SeqCst);
         }
+    }
+    /// Emit queued jobs whose dependencies have all signalled, in
+    /// per-ring FIFO order — the test's stand-in for the drainer task,
+    /// which the test drives explicitly (there is no spawned drainer here).
+    fn drain(&self) {
+        let mut queued = self.queued.lock();
+        for ring in 0..4 {
+            loop {
+                let ready = queued[ring]
+                    .front()
+                    .is_some_and(|job| job.deps.iter().all(|f| f.is_signalled()));
+                if !ready {
+                    break;
+                }
+                queued[ring].pop_front();
+                self.issued[ring].fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    /// The dependency contexts the last `submit` received, as the
+    /// shared-layer smoke test records them.
+    fn last_dep_contexts(&self) -> Vec<Option<u64>> {
+        self.last_deps.lock().clone()
     }
     fn index(&self, ring: u32) -> usize {
         (ring & 3) as usize
@@ -857,15 +901,27 @@ impl crate::amdgpu_cs::Submitter for Engine {
         _vm: &'a crate::amdgpu_vm::VmState,
         s: &'a crate::amdgpu_cs::Submission,
         _health: &'a alloc::sync::Arc<crate::amdgpu_ctx::Health>,
-        _deps: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
+        deps: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
             let ib = s.ibs[0];
             let ring = self
                 .ring_for(ib.ip_type, ib.ip_instance, ib.ring)
                 .ok_or(FsError::Unsupported)?;
-            let seq = self.issued[self.index(ring)].fetch_add(1, Ordering::SeqCst) + 1;
-            Ok(u64::from(ring) << 32 | u64::from(seq))
+            // Tickets are scheduler sequences allocated at enqueue; the
+            // hardware sequence is allocated at emit, as in the real
+            // submitters — so `issued` must not move here.
+            let seq = self.allocated[self.index(ring)].fetch_add(1, Ordering::SeqCst) + 1;
+            let ticket = u64::from(ring) << 32 | u64::from(seq);
+            *self.last_deps.lock() = deps.iter().map(|d| d.context()).collect();
+            self.queued.lock()[self.index(ring)].push_back(QueuedJob {
+                deps: deps.to_vec(),
+            });
+            // The ring's drainer emits queued jobs whose dependencies
+            // have signalled; a job behind an unsignalled fence stays
+            // queued, and `issued` is unchanged until it emits.
+            self.drain();
+            Ok(ticket)
         })
     }
     fn signalled(&self, ticket: u64) -> bool {
@@ -1531,7 +1587,8 @@ fn sync_implicit_sync_follows_linux() -> TestResult {
                 return Some("GEM_WAIT_IDLE");
             }
             // Another open (a foreign owner) sharing the buffer: its job
-            // waits for this open's pending writer.
+            // is queued behind this open's pending writer and emitted
+            // once the writer completes.
             let other = Rig::new(card);
             let shared = other.gem.import(&rig.gem.object(listed)?).ok()?;
             let (_k2, b2) = bo_handles_chunk(&[shared]);
@@ -1546,15 +1603,29 @@ fn sync_implicit_sync_follows_linux() -> TestResult {
                     &open,
                 ));
                 let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-                if job.as_mut().poll(&mut cx).is_ready()
-                    || engine.issued[0].load(Ordering::SeqCst) != issued
-                {
+                // 8e01d8b: the ioctl returns at once with the ticket; the
+                // job is queued behind the shared buffer's writer fence
+                // and the ring's drainer emits it once that fence signals.
+                if !matches!(job.as_mut().poll(&mut cx), core::task::Poll::Ready(Ok(_))) {
+                    return Some("a foreign job returns at once");
+                }
+                if engine.issued[0].load(Ordering::SeqCst) != issued {
                     return Some("a foreign job waits for the shared buffer's writer");
                 }
-                engine.complete_all();
-                if narf_scheduler::block_on_spin(job).is_err() {
-                    return Some("the foreign job after the writer completed");
+                // The writer's fence travelled with the queued job: its
+                // context is the (card, ring 0) context of the writer's
+                // job fence.
+                if !engine
+                    .last_dep_contexts()
+                    .contains(&Some(u64::from(card) << 32))
+                {
+                    return Some("the writer fence travels with the foreign job");
                 }
+            }
+            engine.complete_all();
+            engine.drain();
+            if engine.issued[0].load(Ordering::SeqCst) != issued + 1 {
+                return Some("the foreign job after the writer completed");
             }
             engine.complete_all();
             if idle(listed) != Ok(0) || idle(always) != Ok(0) {
