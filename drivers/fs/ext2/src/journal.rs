@@ -1245,6 +1245,13 @@ fn check_superblock(
     if sb.first() == 0 || sb.first() >= total_len {
         return Err(JournalError::Invalid);
     }
+    // Not in Linux: `wrap()` computes `block - (j_last - j_first)`, so
+    // `s_first` must lie inside the log. Linux only bounds it by the
+    // journal file; past `s_maxlen` the subtraction wraps silently in C
+    // and underflows here.
+    if sb.first() >= sb.maxlen() {
+        return Err(JournalError::Invalid);
+    }
     if !sb.v2() {
         return Ok(());
     }
@@ -1259,6 +1266,11 @@ fn check_superblock(
         0
     };
     if sb.maxlen() < JBD2_MIN_JOURNAL_BLOCKS || sb.maxlen() - JBD2_MIN_JOURNAL_BLOCKS < num_fc {
+        return Err(JournalError::Invalid);
+    }
+    // With fast commits the log proper ends at `s_maxlen - num_fc`
+    // (`j_last`), and `s_first` must lie before it too.
+    if sb.first() >= sb.maxlen() - num_fc {
         return Err(JournalError::Invalid);
     }
     if sb.has_csum2() && sb.has_csum3() {

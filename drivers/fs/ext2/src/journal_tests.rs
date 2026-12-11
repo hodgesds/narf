@@ -433,6 +433,93 @@ kernel_test_in!(
     smoke_jbd2_superblock_checks_in_linux_order
 );
 
+/// `s_first` at or past the end of the log (`s_maxlen`, less the
+/// fast-commit area) is refused at load. Linux's
+/// `journal_check_superblock` only bounds `s_first` by the journal
+/// file, so a corrupt superblock with `s_maxlen` < `s_first` < file
+/// length reaches `wrap()` with `j_last - j_first` negative; in C that
+/// wraps silently, in Rust it underflows (a panic with overflow checks
+/// on). Each case must be `Invalid`, and the end-to-end load must fail
+/// cleanly rather than panic in the recovery scan.
+fn smoke_jbd2_first_past_maxlen_is_invalid() -> TestResult {
+    const TOTAL: u32 = 2 * MAXLEN;
+    let check = |incompat: u32, edit: &dyn Fn(&mut Vec<u8>)| -> Result<(), JournalError> {
+        let mut log = Log::new(BS, MAXLEN, 0, incompat);
+        log.superblock(1, 0, 0);
+        let mut b = log.blocks[0].clone();
+        edit(&mut b);
+        Log::seal_superblock(&mut b, incompat & feature::INCOMPAT_CSUM_V3 != 0);
+        Journal::load_superblock(&b, BS, TOTAL).map(|_| ())
+    };
+    type Case = (
+        &'static str,
+        Result<(), JournalError>,
+        Result<(), JournalError>,
+    );
+    let cases: [Case; 5] = [
+        ("s_first inside the log", check(V3, &|_| {}), Ok(())),
+        (
+            "s_first == s_maxlen",
+            check(V3, &|b| put32(b, 0x14, MAXLEN)),
+            Err(JournalError::Invalid),
+        ),
+        (
+            "s_maxlen < s_first < journal file length",
+            check(V3, &|b| put32(b, 0x14, MAXLEN + MAXLEN / 2)),
+            Err(JournalError::Invalid),
+        ),
+        (
+            "v1 superblock, s_first past s_maxlen",
+            check(0, &|b| {
+                put32(b, 4, block_type::SUPERBLOCK_V1);
+                put32(b, 0x14, MAXLEN + 1);
+            }),
+            Err(JournalError::Invalid),
+        ),
+        (
+            "s_first inside the fast-commit area",
+            check(V3 | feature::INCOMPAT_FAST_COMMIT, &|b| {
+                // s_maxlen 1536 with s_num_fc_blks 256 leaves the log
+                // proper at blocks 1..1280; 1400 is in the fast-commit
+                // area.
+                put32(b, 0x10, MAXLEN + MAXLEN / 2);
+                put32(b, 0x54, 256);
+                put32(b, 0x14, MAXLEN + 376);
+            }),
+            Err(JournalError::Invalid),
+        ),
+    ];
+    for (_, got, want) in cases {
+        if got != want {
+            return TestResult::Fail("s_first must lie inside the log");
+        }
+    }
+
+    // End to end: a transaction logged at s_first, past s_maxlen. The
+    // load must refuse it, not reach the recovery scan's `wrap()`.
+    let mut log = Log::new(BS, TOTAL, 0, V3);
+    let first = MAXLEN + MAXLEN / 2;
+    let next = log.descriptor(first, 7, &[(90, block_of(1))]);
+    log.commit(next, 7, 1);
+    log.superblock(7, first, 0);
+    let mut b = log.blocks[0].clone();
+    put32(&mut b, 0x10, MAXLEN);
+    put32(&mut b, 0x14, first);
+    Log::seal_superblock(&mut b, true);
+    log.blocks[0] = b.clone();
+    let mut mem = Mem::new(log);
+    let outcome = Journal::load_superblock(&b, BS, TOTAL)
+        .and_then(|mut j| run(j.load(&mut mem, true)).map(|_| ()));
+    if outcome != Err(JournalError::Invalid) || !mem.home.is_empty() {
+        return TestResult::Fail("a log starting past s_maxlen must be refused, not replayed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_jbd2_first_past_maxlen_is_invalid
+);
+
 fn smoke_jbd2_tag_bytes_match_journal_tag_bytes() -> TestResult {
     let cases = [
         (0, 8),
