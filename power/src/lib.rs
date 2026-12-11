@@ -132,9 +132,23 @@ pub enum PowerSourceType {
     AcAdaptor,
 }
 
+/// Qualitative battery capacity, independent of charging direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryCapacityLevel {
+    Unknown,
+    Normal,
+    Critical,
+    Full,
+}
+
 pub trait PowerSource: Send + Sync {
     fn source_type(&self) -> PowerSourceType;
     fn capacity_percent(&self) -> u8;
+    /// None when unsupported or unreadable. Unknown is a successful
+    /// reading from a pack whose gauge is not yet initialized.
+    fn capacity_level(&self) -> Option<BatteryCapacityLevel> {
+        None
+    }
     fn is_charging(&self) -> bool;
     fn name(&self) -> &'static str;
 }
