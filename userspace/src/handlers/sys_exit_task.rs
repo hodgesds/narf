@@ -88,10 +88,6 @@ fn exit_current_thread_status(
     if crate::user_task::current_user_task().is_some() && crate::user_task::exit_hook().is_some() {
         fire_clear_child_tid_on_exit(pid, tid);
     }
-    // wait4 rusage snapshot — must run here, while OUR address space is
-    // still the active one (see EXIT_RUSAGE).
-    record_exit_rusage(tid, pid);
-
     // Polling-future path: if a UserTaskCtx is installed AND an
     // exit hook is registered, save the user state, mark the
     // reason, and tail-call the hook — which longjmps back into

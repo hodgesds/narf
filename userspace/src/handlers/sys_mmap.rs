@@ -1673,16 +1673,18 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         return;
     }
     if eager_file_population {
-        // SAFETY: the successful mapping owns a live user root. Population
-        // is best-effort, as Linux specifies for MAP_LOCKED/MCL_FUTURE;
-        // a racing unmap or file fault refusal simply leaves the page lazy.
         // One advisory batch claim replaces the per-page demand_alloc_page
         // loop: the batch reports a count, never an error, and a page it
         // cannot claim, fill, or publish is skipped and faults later
         // through the unchanged single-page path, which keeps its fatal
         // semantics — a past-EOF page still SIGBUSes on first touch
         // instead of being published as a zero page.
-        let _ = unsafe { as_ref.demand_alloc_range(VirtAddr::new(base), len >> 12) };
+        crate::mapped_file::account_populated(true, || {
+            // SAFETY: the successful mapping owns a live user root. Population
+            // is best-effort, as Linux specifies for MAP_LOCKED/MCL_FUTURE;
+            // a racing unmap or file fault refusal simply leaves the page lazy.
+            unsafe { as_ref.demand_alloc_range(VirtAddr::new(base), len >> 12) }
+        });
     }
     if let Some(publication) = shared_publication.take() {
         // map_region retained every SHARED frame before returning. Convert
@@ -1690,6 +1692,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         publication.commit();
     }
     if !population_frames.is_empty() {
+        crate::mapped_file::account_populated(false, || population_frames.len());
         // The VMA now owns every prepared frame. Install the populated prefix
         // with the existing batched page-table path; failure is best-effort
         // and later access repairs any still-absent backed leaf.

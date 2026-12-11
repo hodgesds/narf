@@ -2454,23 +2454,50 @@ fn register_writeback(
     WritebackRegistration::Recorded
 }
 
+/// Whether a file page has to be read for a fault, which makes it a major one
+/// (`VM_FAULT_MAJOR`, or `FAULT_FLAG_TRIED` if another task reads it).
+struct FillWatch {
+    /// The bytes the calling thread has read from disks, and how often it has
+    /// slept.
+    before: (u64, u64),
+}
+
+impl FillWatch {
+    fn now() -> (u64, u64) {
+        crate::task::with_task_local(crate::handlers::current_task_id(), |task| {
+            (task.storage_io.bytes().0, task.cputime.switches().0)
+        })
+        .unwrap_or_default()
+    }
+
+    fn start() -> Self {
+        Self {
+            before: Self::now(),
+        }
+    }
+
+    /// A page that is in memory is there without either.
+    fn was_read(&self) -> bool {
+        Self::now() != self.before
+    }
+}
+
+/// Count the file fault that this fill serves. `fault_task == 0` means batch
+/// prefetch (the `fault_around` window / a recorded batch) or a test: never a
+/// fault, so it counts nothing.
+#[inline]
+fn note_file_fault(task: u64, major: bool) {
+    if task != 0 {
+        narf_lib::kstat::account_fault(task, major);
+    }
+}
+
 /// Resolve one page for a demand fault, returning the frame and, for a
 /// generic shared fault, the [`FaultExpansion`] the caller may widen.
 /// Fill-only: this function never expands a window and never installs
 /// a leaf — it is the whole of what `demand_frame` did before
 /// fault-around existed, shared by the single-page hook and the batch
 /// fill hook.
-/// Count one minor/major file fault for the faulting task, if this fill
-/// serves a fault at all. `fault_task == 0` means batch prefetch (the
-/// `fault_around` window / a recorded batch) or a test — never a fault,
-/// counts nothing. Only the faulting page is counted; prefetch is not.
-#[inline]
-fn note_file_fault(task: u64, config: u64) {
-    if task != 0 {
-        narf_lib::perf::note_sw_event(task, config);
-    }
-}
-
 fn demand_frame_inner(
     address_space_id: u64,
     vaddr: u64,
@@ -2500,9 +2527,9 @@ fn demand_frame_inner(
         )
     };
     if private_copy {
+        let watch = FillWatch::start();
         let phys = crate::handlers::load_file_demand_page(&ops, offset).map_err(fault_error)?;
-        // A private-copy fill always reads the file: a major fault.
-        note_file_fault(fault_task, narf_lib::perf::SW_PAGE_FAULTS_MAJ);
+        note_file_fault(fault_task, watch.was_read());
         // `padzero()`: the bytes from an ELF segment's `p_filesz` to the end of
         // that page are `.bss` and must read as zero, not as whatever the file
         // holds there. Only this private copy is touched.
@@ -2535,13 +2562,13 @@ fn demand_frame_inner(
         // ends the park. The fill goes on without this task; the trap
         // handler finds the fatal signal pending when this fault fails and
         // delivers it instead of a SIGBUS.
+        let watch = FillWatch::start();
         return crate::killable_wait::mmap_fault(&ops, offset)
             .map_err(|_: crate::killable_wait::Killed| FileFaultError::Bus)?
             .ok_or(FileFaultError::Bus)?
             .map_err(fault_error)
             .map(|phys| {
-                // An I/O-backed provider fill reads the file: a major fault.
-                note_file_fault(fault_task, narf_lib::perf::SW_PAGE_FAULTS_MAJ);
+                note_file_fault(fault_task, watch.was_read());
                 (phys, None)
             });
     }
@@ -2554,16 +2581,11 @@ fn demand_frame_inner(
         return Err(FileFaultError::Bus);
     }
     let mut attempts = 0usize;
-    // Whether the loop below resolved the fault from the page cache
-    // (minor) rather than a file read (major). Set at the cache-hit
-    // break; the count itself lands once, at the success return below,
-    // so a stale fill re-read inside the loop never counts twice.
-    let mut cache_hit = false;
+    let watch = FillWatch::start();
     let (phys, publication, expected_generation) = loop {
         let changes_at_read = writeback::content_changes(ops.mmap_backing_identity());
         let expected_generation = ops.mmap_cache_generation();
         if let Some((phys, publication)) = reserve_cached_shared_file_pages(&ops, offset, 1) {
-            cache_hit = true;
             break (
                 *phys.first().ok_or(FileFaultError::NoMemory)?,
                 publication,
@@ -2601,6 +2623,7 @@ fn demand_frame_inner(
             );
         }
     };
+    let major = watch.was_read();
     let retained = if writable {
         retain_shared_file_page_writable(phys.raw())
     } else {
@@ -2644,16 +2667,7 @@ fn demand_frame_inner(
     // (`do_fault_around`, #734) — the expansion itself lives there,
     // never in this fill core.
     //
-    // A page-cache hit resolves the fault without I/O (minor); a file
-    // read resolves it with I/O (major). One fault, one count.
-    note_file_fault(
-        fault_task,
-        if cache_hit {
-            narf_lib::perf::SW_PAGE_FAULTS_MIN
-        } else {
-            narf_lib::perf::SW_PAGE_FAULTS_MAJ
-        },
-    );
+    note_file_fault(fault_task, major);
     Ok((
         phys.raw(),
         Some(FaultExpansion {
@@ -2663,6 +2677,27 @@ fn demand_frame_inner(
             offset,
         }),
     ))
+}
+
+/// Count the faults that Linux takes to populate pages. `populate` does it and
+/// returns how many pages came in, of a file or else of anonymous memory.
+pub(crate) fn account_populated(file: bool, populate: impl FnOnce() -> usize) {
+    let watch = FillWatch::start();
+    let pages = populate() as u64;
+    let read = file && watch.was_read();
+    let faults = match file {
+        // Each brings in the pages around it too.
+        true => pages.div_ceil(FAULT_AROUND_PAGES),
+        false => pages,
+    };
+    // The first one reads, and reads ahead for the rest.
+    let major = u64::from(read && faults != 0);
+    if major != 0 {
+        narf_lib::kstat::account_populated(true, major);
+    }
+    if faults > major {
+        narf_lib::kstat::account_populated(false, faults - major);
+    }
 }
 
 /// Linux's `fault_around_bytes` (64 KiB): the window one fault tries to
@@ -3435,11 +3470,14 @@ pub(crate) fn populate_range(
         // claim set taken atomically, fills outside the lock, each
         // page published through the single fault's own transaction,
         // so an installed page is indistinguishable from a faulted
-        // one. The count is deliberately discarded — step 4 decides.
-        // SAFETY: the caller's own space, live on this CPU in
-        // syscall context (see the contract above); the batch never
-        // serves a faulting page and cannot fail the caller.
-        let _ = unsafe { aspace.demand_alloc_range(VirtAddr::new(cur), (seg_end - cur) / 4096) };
+        // one. The count says nothing about errors — step 4 decides.
+        let file = perms.contains(RegionPerms::FILE_DEMAND);
+        account_populated(file, || {
+            // SAFETY: the caller's own space, live on this CPU in
+            // syscall context (see the contract above); the batch never
+            // serves a faulting page and cannot fail the caller.
+            unsafe { aspace.demand_alloc_range(VirtAddr::new(cur), (seg_end - cur) / 4096) }
+        });
         if write && perms.contains(RegionPerms::COW) {
             let mut va = cur;
             while va < seg_end {

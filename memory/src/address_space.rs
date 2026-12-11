@@ -11095,16 +11095,19 @@ impl AddressSpace {
         unsafe { self.demand_page_in(vaddr, false, fault_task) }
     }
 
-    /// Count one minor/major fault for the faulting task, if this demand
-    /// fill serves a fault at all. `fault_task == 0` means a non-fault
-    /// caller (mlock, GUP, remote access, tests) — never a fault, counts
-    /// nothing. A real task id attributes the fault to the task-bound event
-    /// tracking it (via the `narf_lib::perf` hook) and moves the per-CPU
-    /// counter.
+    /// Count a fault that was resolved. `task` is 0 if the kernel fills the
+    /// page for itself (mlock, GUP, remote access).
     #[inline]
-    fn note_fault(task: u64, config: u64) {
+    fn note_fault(task: u64, major: bool) {
+        narf_lib::kstat::account_fault(task, major);
+    }
+
+    /// A page that was there already, and missed only its leaf.
+    #[inline]
+    fn note_repair(task: u64) {
+        // The kernel would have found it, and not faulted.
         if task != 0 {
-            narf_lib::perf::note_sw_event(task, config);
+            Self::note_fault(task, false);
         }
     }
 
@@ -11228,7 +11231,7 @@ impl AddressSpace {
                     // A swap-in resolves the fault with I/O: a major fault.
                     // The batch may have read ahead, but this counts the
                     // one faulting page only.
-                    Self::note_fault(fault_task, narf_lib::perf::SW_PAGE_FAULTS_MAJ);
+                    Self::note_fault(fault_task, true);
                     return Ok(());
                 }
                 Err(error) => error,
@@ -11329,12 +11332,21 @@ impl AddressSpace {
             // A device-revoked page refaults without I/O: a minor fault.
             let result = device_revoke::await_refault(phys);
             if result.is_ok() {
-                Self::note_fault(fault_task, narf_lib::perf::SW_PAGE_FAULTS_MIN);
+                Self::note_fault(fault_task, false);
             }
             return result;
         }
         if let DemandPageClaim::InProgress(ticket) = claim {
-            return demand_wait::wait(self, v, ticket);
+            demand_wait::wait(self, v, ticket)?;
+            // `FAULT_FLAG_TRIED`: a fault that waited for a file page to be
+            // read is a major one, whoever read it.
+            let file = self
+                .regions
+                .lock()
+                .containing(v)
+                .is_some_and(|region| region.perms.contains(RegionPerms::FILE_DEMAND));
+            Self::note_fault(fault_task, file);
+            return Ok(());
         }
         let DemandPageClaim::Owner {
             ticket,
@@ -11343,9 +11355,7 @@ impl AddressSpace {
             external_refs,
         } = claim
         else {
-            // Already-backed repair: the page was resident, only its leaf
-            // was missing — a minor fault.
-            Self::note_fault(fault_task, narf_lib::perf::SW_PAGE_FAULTS_MIN);
+            Self::note_repair(fault_task);
             return Ok(());
         };
 
@@ -11436,7 +11446,7 @@ impl AddressSpace {
             // counted once the leaf is published (the fault healed).
             // File-backed fills count at their fill decision inside
             // `demand_frame_inner` instead.
-            Self::note_fault(fault_task, narf_lib::perf::SW_PAGE_FAULTS_MIN);
+            Self::note_fault(fault_task, false);
         }
         Ok(())
     }
@@ -11881,12 +11891,21 @@ impl AddressSpace {
             // A device-revoked page refaults without I/O: a minor fault.
             let result = device_revoke::await_refault(phys);
             if result.is_ok() {
-                Self::note_fault(fault_task, narf_lib::perf::SW_PAGE_FAULTS_MIN);
+                Self::note_fault(fault_task, false);
             }
             return result;
         }
         if let DemandPageClaim::InProgress(ticket) = claim {
-            return demand_wait::wait(self, v, ticket);
+            demand_wait::wait(self, v, ticket)?;
+            // `FAULT_FLAG_TRIED`: a fault that waited for a file page to be
+            // read is a major one, whoever read it.
+            let file = self
+                .regions
+                .lock()
+                .containing(v)
+                .is_some_and(|region| region.perms.contains(RegionPerms::FILE_DEMAND));
+            Self::note_fault(fault_task, file);
+            return Ok(());
         }
         let DemandPageClaim::Owner {
             ticket,
@@ -11895,9 +11914,7 @@ impl AddressSpace {
             external_refs,
         } = claim
         else {
-            // Already-backed repair: the page was resident, only its leaf
-            // was missing — a minor fault.
-            Self::note_fault(fault_task, narf_lib::perf::SW_PAGE_FAULTS_MIN);
+            Self::note_repair(fault_task);
             return Ok(());
         };
 
@@ -11975,7 +11992,7 @@ impl AddressSpace {
             // NOTE: this twin has no swap-in arm (swap-in batching lives
             // only in the x86_64 twin), so a major fault on a swapped page
             // has no counting site on aarch64 yet — see the design record.
-            Self::note_fault(fault_task, narf_lib::perf::SW_PAGE_FAULTS_MIN);
+            Self::note_fault(fault_task, false);
         }
         Ok(())
     }

@@ -4265,6 +4265,7 @@ pub(crate) fn exec_commit(
     // Step 5: swap the scheduler slot's AS Arc. Without this the
     // poll path's later activate() would still target the old AS
     // until the future's process.address_space update lands.
+    note_peak_memory(task);
     let prev_slot_as = if new_task {
         narf_scheduler::adopt_address_space(
             narf_scheduler::TaskId(task),
@@ -7813,12 +7814,13 @@ pub fn __test_signal_bucket_index(task: u64) -> usize {
 //
 // These accessors are what the syscall and /proc layers read:
 //
-// * `thread_cpu_times`  — RUSAGE_THREAD, CLOCK_THREAD_CPUTIME_ID,
-//   `/proc/<pid>/task/<tid>/stat`;
-// * `process_cpu_times` — RUSAGE_SELF, times(), CLOCK_PROCESS_CPUTIME_ID,
-//   `/proc/<pid>/stat` (Linux `thread_group_cputime_adjusted`);
-// * `children_cpu_times` — RUSAGE_CHILDREN, tms_cutime/cstime,
-//   `/proc/<pid>/stat` cutime/cstime;
+// * `thread_cpu_times` — CLOCK_THREAD_CPUTIME_ID;
+// * `process_cpu_times` — times(), CLOCK_PROCESS_CPUTIME_ID (Linux
+//   `thread_group_cputime_adjusted`);
+// * `children_cpu_times` — tms_cutime/cstime;
+// * `rusage_of_*` — getrusage and wait4, with the switches, faults, block
+//   I/O and peak memory;
+// * `proc_stat_usage` — `/proc/<pid>/stat` and `/proc/<pid>/task/<tid>/stat`;
 // * `account_reaped_child` — the `wait_task_zombie` fold.
 
 /// Task creation timestamp (monotonic ns) — /proc/[pid]/stat field 22
@@ -7862,11 +7864,94 @@ pub fn children_cpu_times(task: u64) -> narf_scheduler::TaskTimes {
     crate::task::process_cputime_of(task).map_or_else(Default::default, |group| group.children())
 }
 
+/// What `struct rusage` reports, before it is laid out for the user.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rusage {
+    pub(crate) usage: crate::proc_cpu_time::Usage,
+    pub(crate) read_bytes: u64,
+    pub(crate) write_bytes: u64,
+    /// `maxrss`.
+    pub(crate) peak_pages: u64,
+}
+
+/// `get_mm_hiwater_rss` of the address space `task` has now, 0 for none.
+fn peak_resident_pages(task: u64) -> u64 {
+    let space = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task)).or_else(|| {
+        (task == current_task_id())
+            .then(narf_scheduler::current_address_space)
+            .flatten()
+    });
+    space.map_or(0, |space| space.memory_stats().peak_resident_pages)
+}
+
+/// `getrusage(RUSAGE_THREAD)`.
+fn rusage_of_thread(task: u64) -> Rusage {
+    let Some(thread) = crate::task::task_get(task) else {
+        return Rusage::default();
+    };
+    let (read_bytes, write_bytes) = thread.storage_io.bytes();
+    let (_, peak) = thread.process_cputime.group_usage();
+    Rusage {
+        usage: crate::proc_cpu_time::Usage::of_thread(&thread.cputime),
+        read_bytes,
+        write_bytes,
+        peak_pages: peak.max(peak_resident_pages(task)),
+    }
+}
+
+/// `getrusage(RUSAGE_SELF)` of the process `task` belongs to.
+fn rusage_of_process(task: u64) -> Rusage {
+    let Some(thread) = crate::task::task_get(task) else {
+        return Rusage::default();
+    };
+    let (read_bytes, write_bytes) = thread.io_group.storage.bytes();
+    let (usage, peak) = thread.process_cputime.group_usage();
+    Rusage {
+        usage,
+        read_bytes,
+        write_bytes,
+        peak_pages: peak.max(peak_resident_pages(task)),
+    }
+}
+
+/// `getrusage(RUSAGE_CHILDREN)` of the process `task` belongs to.
+fn rusage_of_children(task: u64) -> Rusage {
+    let Some(thread) = crate::task::task_get(task) else {
+        return Rusage::default();
+    };
+    let io = thread.io_group.children();
+    let (usage, peak_pages) = thread.process_cputime.children_usage();
+    Rusage {
+        usage,
+        read_bytes: io.read_bytes,
+        write_bytes: io.write_bytes,
+        peak_pages,
+    }
+}
+
 /// `RUSAGE_BOTH` of the process whose visible pid is `pid`: its group plus
 /// its reaped children — what `wait4` reports for it.
-fn rusage_both_of_pid(pid: u64) -> narf_scheduler::TaskTimes {
-    let tid = pid_to_task_raw(pid).unwrap_or(pid);
-    crate::task::process_cputime_of(tid).map_or_else(Default::default, |group| group.both())
+fn rusage_both_of_pid(pid: u64) -> Rusage {
+    let task = pid_to_task_raw(pid).unwrap_or(pid);
+    let Some(thread) = crate::task::task_get(task) else {
+        return Rusage::default();
+    };
+    let io = thread.io_group.snapshot();
+    let (usage, peak) = thread.process_cputime.both_usage();
+    Rusage {
+        usage,
+        read_bytes: io.read_bytes,
+        write_bytes: io.write_bytes,
+        peak_pages: peak.max(peak_resident_pages(task)),
+    }
+}
+
+/// `task`'s process gives up its address space, whose peak counts for the
+/// process from then on (`setmax_mm_hiwater_rss(&sig->maxrss, mm)`).
+pub(crate) fn note_peak_memory(task: u64) {
+    if let Some(group) = crate::task::process_cputime_of(task) {
+        group.leave_address_space(peak_resident_pages(task));
+    }
 }
 
 /// Timer-trap-safe `(user_ns, kernel_ns)` for `task`. `None` on lock
@@ -7911,52 +7996,6 @@ pub fn __test_reset_children_times_for(task: u64) {
     }
 }
 
-// Exit-time rusage snapshot: `vm_kb` captured in the DYING task's own
-// context — the only point where its address space is still resolvable
-// (`current_address_space`); by reap time the scheduler slot that owned the
-// AS Arc is long dropped, so a reap-time `task_rss_bytes(child)` reads 0.
-// CPU time needs no snapshot: the zombie leader's `Task` keeps its thread
-// group's `ProcessCputime` until the reap reads it. Consumed (removed) at
-// reap by both the synchronous wait4 path and `finish_wait_child`; an orphan
-// that is never reaped leaks one small entry, same lifetime class as its
-// PENDING_EXITS record.
-static EXIT_RUSAGE: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u64>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Open the dying process's exit-rusage row for its parent's wait4. MUST run
-/// in the exiting task's own trap context. Keyed by the VISIBLE pid — the
-/// key wait4 reaps with. A CLONE_THREAD sibling's exit finds the row open
-/// and leaves it; the RSS half is filled ONCE, at the group-dead transition,
-/// while the final thread's address space is still alive.
-pub(crate) fn record_exit_rusage(_tid: u64, pid: u64) {
-    let mut g = EXIT_RUSAGE.lock();
-    g.get_or_insert_with(BTreeMap::new).entry(pid).or_insert(0);
-}
-
-/// Fill in the vm_kb of the exit-rusage snapshot for `pid` — called exactly
-/// once per process, on the group-dead transition inside
-/// `notify_task_exited`, while the last thread's address space is still
-/// resolvable.
-pub(crate) fn finalize_exit_rusage_vm(pid: u64, tid: u64) {
-    let vm_kb = task_rss_bytes(tid) / 1024;
-    let mut g = EXIT_RUSAGE.lock();
-    if let Some(e) = g.get_or_insert_with(BTreeMap::new).get_mut(&pid) {
-        *e = vm_kb;
-    }
-}
-
-fn take_exit_rusage(tid: u64) -> Option<u64> {
-    let mut g = EXIT_RUSAGE.lock();
-    g.as_mut().and_then(|m| m.remove(&tid))
-}
-
-fn peek_exit_rusage(tid: u64) -> Option<u64> {
-    EXIT_RUSAGE
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&tid).copied())
-}
-
 // Compatibility fallback for synthetic/non-executor waiters. Real tasks keep
 // this pointer in `UserTaskCtx` beside the other in-flight wait arguments,
 // avoiding one global ordered-map insert/remove on every blocking wait.
@@ -7992,73 +8031,73 @@ fn take_wait_rusage_ptr(parent: u64) -> u64 {
 }
 
 /// Reaping `child` (a visible pid) from the waiting task `parent` (a
-/// TaskId): Linux `wait_task_zombie` adds the child's thread-group times plus
-/// its own reaped-children totals to the parent's `cutime`/`cstime`. Returns
-/// that `RUSAGE_BOTH` sum for wait4/waitid's `struct rusage`. Call before the
-/// child's task is released.
-pub fn account_reaped_child(parent: u64, child: u64) -> narf_scheduler::TaskTimes {
-    // `child` is the VISIBLE pid (wait4's reap key); the CPU state hangs off
-    // the zombie leader's Task, found by TaskId. Fork mints the two
-    // separately, so translate first, like proc_task_info does.
+/// TaskId): Linux `wait_task_zombie` adds what the child's thread group used,
+/// and what its own reaped children did, to what the parent's children used.
+/// Returns that `RUSAGE_BOTH` sum for wait4/waitid's `struct rusage`. Call
+/// before the child's task is released.
+pub fn account_reaped_child(parent: u64, child: u64) -> Rusage {
     let both = rusage_both_of_pid(child);
-    if let (Some(parent), Some(child)) = (
+    // `EXIT_TRACE`: a tracer took note of the exit, and the child's parent
+    // still has to reap it.
+    if HANDED_BACK.lock().contains_key(&child) {
+        return both;
+    }
+    // `child` is the VISIBLE pid (wait4's reap key); its state hangs off the
+    // zombie leader's Task, found by TaskId. Fork mints the two separately,
+    // so translate first, like proc_task_info does.
+    let (Some(parent), Some(child)) = (
         crate::task::task_get(parent),
         pid_to_task_raw(child).and_then(crate::task::task_get),
-    ) {
-        // wait_task_zombie folds the whole reaped group into the waiter's
-        // process-wide I/O, including I/O it inherited from reaped children.
-        if !Arc::ptr_eq(&parent.io_group, &child.io_group) {
-            parent.io_group.add_reaped_child(child.io_group.snapshot());
-        }
-    }
-    if let Some(group) = crate::task::process_cputime_of(parent) {
-        group.add_children(both);
+    ) else {
+        return both;
+    };
+    if !Arc::ptr_eq(&parent.io_group, &child.io_group) {
+        parent.io_group.add_reaped_child(child.io_group.snapshot());
+        parent
+            .process_cputime
+            .add_children((both.usage, both.peak_pages));
     }
     both
 }
 
-/// Write a glibc `struct rusage` (18 i64s = 144 bytes) into user memory with
-/// `ru_utime`/`ru_stime` from `times` and `ru_maxrss` from `maxrss_kb`, every
-/// other field zero. Linux reports a failed wait4/waitid rusage copy as
-/// `EFAULT` after consuming the wait event, so callers must propagate this
-/// result rather than treating it as best-effort.
-fn write_rusage(out_ptr: u64, times: narf_scheduler::TaskTimes, maxrss_kb: u64) -> Result<(), u64> {
+/// Write a glibc `struct rusage` (18 i64s = 144 bytes) into user memory. The
+/// fields that Linux does not maintain are zero. Linux reports a failed
+/// wait4/waitid rusage copy as `EFAULT` after consuming the wait event, so
+/// callers must propagate this result rather than treating it as best-effort.
+fn write_rusage(out_ptr: u64, rusage: &Rusage) -> Result<(), u64> {
+    let usage = &rusage.usage;
+    let seconds = |ns: u64| ns / 1_000_000_000;
+    let microseconds = |ns: u64| ns % 1_000_000_000 / 1_000;
+    let words: [u64; RUSAGE_TOTAL_I64S] = [
+        seconds(usage.times.utime_ns),
+        microseconds(usage.times.utime_ns),
+        seconds(usage.times.stime_ns),
+        microseconds(usage.times.stime_ns),
+        // ru_maxrss, in KiB.
+        rusage.peak_pages * 4,
+        0, // ru_ixrss
+        0, // ru_idrss
+        0, // ru_isrss
+        usage.minor_faults,
+        usage.major_faults,
+        0, // ru_nswap
+        // ru_inblock, ru_oublock: in sectors (`task_io_get_inblock`).
+        rusage.read_bytes >> 9,
+        rusage.write_bytes >> 9,
+        0, // ru_msgsnd
+        0, // ru_msgrcv
+        0, // ru_nsignals
+        usage.voluntary_switches,
+        usage.involuntary_switches,
+    ];
     let mut kbuf = [0u8; RUSAGE_TOTAL_I64S * 8];
-    let timeval = |ns: u64| {
-        (
-            (ns / 1_000_000_000) as i64,
-            ((ns % 1_000_000_000) / 1_000) as i64,
-        )
-    };
-    let (usec_s, usec_us) = timeval(times.utime_ns);
-    let (ssec_s, ssec_us) = timeval(times.stime_ns);
-    kbuf[..8].copy_from_slice(&usec_s.to_ne_bytes()); // ru_utime.tv_sec
-    kbuf[8..16].copy_from_slice(&usec_us.to_ne_bytes()); // ru_utime.tv_usec
-    kbuf[16..24].copy_from_slice(&ssec_s.to_ne_bytes()); // ru_stime.tv_sec
-    kbuf[24..32].copy_from_slice(&ssec_us.to_ne_bytes()); // ru_stime.tv_usec
-    kbuf[32..40].copy_from_slice(&(maxrss_kb as i64).to_ne_bytes()); // ru_maxrss (KB)
+    for (bytes, word) in kbuf.chunks_exact_mut(8).zip(words) {
+        bytes.copy_from_slice(&word.to_ne_bytes());
+    }
     // SAFETY: `out_ptr` is the user `struct rusage` pointer (non-zero,
     // checked by the caller); copy_to_user range-validates and SMAP-brackets
     // the 144-byte write.
     unsafe { copy_to_user(out_ptr, &kbuf) }
-}
-
-/// Current resident bytes of `pid`'s address space — the `ru_maxrss` source.
-/// NARF does not yet retain a peak-RSS watermark, but the maintained resident
-/// page counter matches Linux's RSS units and is O(1); mapped virtual span is
-/// neither resident nor a valid approximation for `ru_maxrss`.
-fn task_rss_bytes(pid: u64) -> u64 {
-    let as_arc = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(pid)).or_else(|| {
-        if pid == current_task_id() {
-            narf_scheduler::current_address_space()
-        } else {
-            None
-        }
-    });
-    match as_arc {
-        Some(a) => a.memory_stats().resident_pages.saturating_mul(4096),
-        None => 0,
-    }
 }
 
 /// Queued-siginfo payloads for signals raised via rt_sigqueueinfo /
@@ -9941,24 +9980,43 @@ fn task_state(task: u64) -> char {
     }
 }
 
-/// `/proc` stat fields 14-17 (`utime stime cutime cstime`) in USER_HZ
-/// ticks, as `fs/proc/array.c::do_task_stat` builds them: `whole` (the
-/// `/proc/<pid>/stat` view) sums the thread group, otherwise the one thread
-/// (`/proc/<pid>/task/<tid>/stat`); both report the group's reaped children.
-fn proc_stat_cpu_ticks(task: u64, whole: bool) -> (u64, u64, u64, u64) {
+/// What `/proc` stat says a process has used, as `fs/proc/array.c::do_task_stat`
+/// builds it: `whole` (the `/proc/<pid>/stat` view) sums the thread group,
+/// otherwise it is the one thread's (`/proc/<pid>/task/<tid>/stat`); both
+/// report the group's reaped children.
+struct ProcStatUsage {
+    /// Fields 14-17, in USER_HZ ticks.
+    utime_ticks: u64,
+    stime_ticks: u64,
+    cutime_ticks: u64,
+    cstime_ticks: u64,
+    faults: narf_filesystem::procfs::ProcFaults,
+}
+
+fn proc_stat_usage(task: u64, whole: bool) -> ProcStatUsage {
     use narf_scheduler::cputime::ns_to_clock_t;
-    let own = if whole {
-        process_cpu_times(task)
-    } else {
-        thread_cpu_times(task)
-    };
-    let children = children_cpu_times(task);
-    (
-        ns_to_clock_t(own.utime_ns),
-        ns_to_clock_t(own.stime_ns),
-        ns_to_clock_t(children.utime_ns),
-        ns_to_clock_t(children.stime_ns),
-    )
+    let (own, children) = crate::task::with_task_ref(task, |task| {
+        let group = &task.process_cputime;
+        let own = if whole {
+            group.group_usage().0
+        } else {
+            crate::proc_cpu_time::Usage::of_thread(&task.cputime)
+        };
+        (own, group.children_usage().0)
+    })
+    .unwrap_or_default();
+    ProcStatUsage {
+        utime_ticks: ns_to_clock_t(own.times.utime_ns),
+        stime_ticks: ns_to_clock_t(own.times.stime_ns),
+        cutime_ticks: ns_to_clock_t(children.times.utime_ns),
+        cstime_ticks: ns_to_clock_t(children.times.stime_ns),
+        faults: narf_filesystem::procfs::ProcFaults {
+            minor: own.minor_faults,
+            children_minor: children.minor_faults,
+            major: own.major_faults,
+            children_major: children.major_faults,
+        },
+    }
 }
 
 /// `/proc/<pid>/task/<tid>/stat` hook — the thread's own name and CPU time.
@@ -9966,13 +10024,14 @@ fn proc_stat_cpu_ticks(task: u64, whole: bool) -> (u64, u64, u64, u64) {
 pub fn proc_thread_stat(tid: u64) -> Option<narf_filesystem::procfs::ThreadStat> {
     let task = task_of_visible_tid(tid)?;
     let syscall = proc_task_syscall_frame(task);
-    let (utime_ticks, stime_ticks, _, _) = proc_stat_cpu_ticks(task, false);
+    let used = proc_stat_usage(task, false);
     Some(narf_filesystem::procfs::ThreadStat {
         wchan: proc_wchan_of_frame(syscall),
         syscall,
         comm: proc_comm_of_task(task).unwrap_or_else(|| alloc::format!("task-{tid}")),
-        utime_ticks,
-        stime_ticks,
+        utime_ticks: used.utime_ticks,
+        stime_ticks: used.stime_ticks,
+        faults: used.faults,
         state: task_state(task),
         tgid: task_to_pid_raw(task),
         processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(task)).unwrap_or(0),
@@ -10789,8 +10848,7 @@ pub fn proc_task_info(
             .map(|space| space.memory_stats())
             .unwrap_or_default();
         let (tty_nr, tpgid) = proc_stat_tty(tid);
-        let (utime_ticks, stime_ticks, cutime_ticks, cstime_ticks) =
-            proc_stat_cpu_ticks(tid, true);
+        let used = proc_stat_usage(tid, true);
         const NS_PER_TICK: u64 = 10_000_000;
         return Some(ProcTaskInfo {
             pid: visible_pid,
@@ -10809,10 +10867,11 @@ pub fn proc_task_info(
             session: pgid_to_user(read_sid(tid)),
             tty_nr,
             tpgid,
-            utime_ticks,
-            stime_ticks,
-            cutime_ticks,
-            cstime_ticks,
+            utime_ticks: used.utime_ticks,
+            stime_ticks: used.stime_ticks,
+            cutime_ticks: used.cutime_ticks,
+            cstime_ticks: used.cstime_ticks,
+            faults: used.faults,
             num_threads: thread_group_live_count(pid),
             starttime_ticks: task_start_ns(tid) / NS_PER_TICK,
             vm_size_bytes: stats.mapped_bytes,
@@ -10990,7 +11049,7 @@ pub fn proc_task_info(
     let dispositions = sig_disposition_masks(thread);
     let ids = read_uidgid(thread);
     let (_, voluntary_switches, involuntary_switches) = crate::task::switch_counts(thread);
-    let (utime_ticks, stime_ticks, cutime_ticks, cstime_ticks) = proc_stat_cpu_ticks(tid, true);
+    let used = proc_stat_usage(tid, true);
     Some(ProcTaskInfo {
         // Report the pid the reader asked for (its namespace view), not the
         // outer ProcessId — stat field 1 must echo /proc/<N>.
@@ -11043,10 +11102,11 @@ pub fn proc_task_info(
         session: pgid_to_user(read_sid(tid)),
         tty_nr,
         tpgid,
-        utime_ticks,
-        stime_ticks,
-        cutime_ticks,
-        cstime_ticks,
+        utime_ticks: used.utime_ticks,
+        stime_ticks: used.stime_ticks,
+        cutime_ticks: used.cutime_ticks,
+        cstime_ticks: used.cstime_ticks,
+        faults: used.faults,
         starttime_ticks: task_start_ns(tid) / NS_PER_TICK,
         // Effective uid/gid from the task's credential — surfaced as
         // the status Uid:/Gid: lines. Defaults to 0/0 (root) for tasks that

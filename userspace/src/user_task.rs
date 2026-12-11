@@ -2508,11 +2508,8 @@ pub fn notify_task_exited(pid: u64, tid: u64) {
         narf_scheduler::exit_mm(narf_scheduler::TaskId(tid));
     }
     if group_dead {
-        // Complete the wait4 rusage snapshot with the process's vm size —
-        // once per process, here, while the last thread's AS is still
-        // resolvable (per-thread `record_exit_rusage` records cpu only;
-        // the region walk is too expensive to run per sibling exit).
-        crate::handlers::finalize_exit_rusage_vm(pid, tid);
+        // `do_exit`, while the address space is still there.
+        crate::handlers::note_peak_memory(tid);
         let process = PROCESS_EXIT_OBSERVERS.lock().clone();
         for o in process.iter() {
             o(pid, tid);
@@ -2898,6 +2895,7 @@ pub fn install_user_task_hooks() {
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+    narf_lib::kstat::set_task_fault_hook(crate::task::count_current_faults);
     // Lets the scheduler's park-with-CPU-local-state report name the system
     // call the offending task is in.
     narf_scheduler::stackful::set_park_syscall_hook(crate::handlers::park_syscall_frame);
@@ -4645,6 +4643,7 @@ pub fn install_user_task_hooks() {
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+    narf_lib::kstat::set_task_fault_hook(crate::task::count_current_faults);
     narf_scheduler::stackful::set_park_syscall_hook(crate::handlers::park_syscall_frame);
     narf_scheduler::stackful::enable_user_own_stack();
 }

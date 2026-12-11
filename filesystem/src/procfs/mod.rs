@@ -265,6 +265,7 @@ pub struct ProcTaskInfo {
     /// (`signal_struct::cutime`/`cstime`, the same for every thread).
     pub cutime_ticks: u64,
     pub cstime_ticks: u64,
+    pub faults: ProcFaults,
     /// Creation time in USER_HZ ticks since boot — stat field 22; `ps`
     /// composes it with /proc/stat's btime for wall start times.
     pub starttime_ticks: u64,
@@ -770,6 +771,7 @@ pub struct ThreadStat {
     pub comm: String,
     pub utime_ticks: u64,
     pub stime_ticks: u64,
+    pub faults: ProcFaults,
     /// `fs/proc/array.c::task_state_array` letter for THIS thread. A stop is
     /// per-thread in Linux — a ptrace-stop above all, since a tracer stops one
     /// tid at a time — so a per-thread `stat` that borrowed the process's
@@ -789,6 +791,17 @@ pub struct ThreadStat {
     pub priority: ProcPriority,
 }
 type ThreadStatFn = fn(u64) -> Option<ThreadStat>;
+
+/// Page faults, by whether a page had to be read for them: of the process or
+/// the thread, as with the CPU times, and of reaped children. Stat fields 10
+/// to 13.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcFaults {
+    pub minor: u64,
+    pub children_minor: u64,
+    pub major: u64,
+    pub children_major: u64,
+}
 
 // ── /proc/<pid>/exe + cwd + root path hooks ─────────────────────
 //
@@ -4022,9 +4035,13 @@ fn render_stat(info: &ProcTaskInfo) -> String {
     }
     s.push(' ');
     put_decimal_signed(&mut s, info.tpgid);
-    // flags minflt cminflt majflt cmajflt
-    s.push_str(" 0 0 0 0 0");
+    // flags
+    s.push_str(" 0");
     for value in [
+        info.faults.minor,
+        info.faults.children_minor,
+        info.faults.major,
+        info.faults.children_major,
         info.utime_ticks,
         info.stime_ticks,
         info.cutime_ticks,
@@ -4071,7 +4088,7 @@ fn render_stat_reference(info: &ProcTaskInfo) -> String {
     let rss_pages = info.resident_pages;
     let num_threads = info.num_threads.max(1); // field 20; 0 → 1
     format!(
-        "{} ({}) {} {} {} {} {} {} 0 0 0 0 0 {} {} {} {} {} {} {} 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0\n",
+        "{} ({}) {} {} {} {} {} {} 0 {} {} {} {} {} {} {} {} {} {} {} 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0\n",
         info.pid,
         info.comm,
         info.state,
@@ -4080,6 +4097,10 @@ fn render_stat_reference(info: &ProcTaskInfo) -> String {
         info.session,
         info.tty_nr, // field 7
         info.tpgid,  // field 8
+        info.faults.minor,
+        info.faults.children_minor,
+        info.faults.major,
+        info.faults.children_major,
         info.utime_ticks,
         info.stime_ticks,
         info.cutime_ticks,
@@ -5672,6 +5693,12 @@ fn smoke_pid_stat_real_fields() -> TestResult {
         stime_ticks: 9,
         cutime_ticks: 11,
         cstime_ticks: 13,
+        faults: ProcFaults {
+            minor: 14,
+            children_minor: 15,
+            major: 16,
+            children_major: 17,
+        },
         starttime_ticks: 6,
         uid: 0,
         gid: 0,
@@ -5720,6 +5747,9 @@ fn smoke_pid_stat_real_fields() -> TestResult {
     }
     if f[13] != "5" || f[14] != "9" {
         return TestResult::Fail("utime/stime must land in fields 14-15");
+    }
+    if f[9..13] != ["14", "15", "16", "17"] {
+        return TestResult::Fail("the fault counts must land in fields 10-13");
     }
     if f[15] != "11" || f[16] != "13" {
         return TestResult::Fail("cutime/cstime must land in fields 16-17");
@@ -5920,6 +5950,12 @@ fn smoke_pid_stat_fast_render_matches_reference() -> TestResult {
         info.stime_ticks = 9;
         info.cutime_ticks = 10;
         info.cstime_ticks = 99_999;
+        info.faults = ProcFaults {
+            minor: i * 1_000_003,
+            children_minor: 21,
+            major: u64::MAX - i,
+            children_major: i,
+        };
         info.num_threads = i; // 0 renders as 1
         info.starttime_ticks = 1_000_000_007;
         info.vm_size_bytes = 1 << (i * 9);

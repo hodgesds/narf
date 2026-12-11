@@ -3254,11 +3254,19 @@ reap before the child is released) adds its `RUSAGE_BOTH` — the child group's
 times plus its own children's — to the waiter's group children total.
 
 ```rust
-pub fn handlers::thread_cpu_times(task: u64) -> TaskTimes;   // RUSAGE_THREAD, CLOCK_THREAD_CPUTIME_ID
-pub fn handlers::process_cpu_times(task: u64) -> TaskTimes;  // RUSAGE_SELF, times(), CLOCK_PROCESS_CPUTIME_ID
-pub fn handlers::children_cpu_times(task: u64) -> TaskTimes; // RUSAGE_CHILDREN, tms_cutime/cstime
-pub fn handlers::account_reaped_child(parent_task: u64, child_pid: u64) -> TaskTimes;
+pub fn handlers::thread_cpu_times(task: u64) -> TaskTimes;   // CLOCK_THREAD_CPUTIME_ID
+pub fn handlers::process_cpu_times(task: u64) -> TaskTimes;  // times(), CLOCK_PROCESS_CPUTIME_ID
+pub fn handlers::children_cpu_times(task: u64) -> TaskTimes; // tms_cutime/cstime
+pub fn handlers::account_reaped_child(parent_task: u64, child_pid: u64) -> Rusage;
 ```
+
+Context switches and page faults are counted in the same accumulator and
+totalled the same way. `struct rusage` adds the block I/O of `io_accounting`,
+in sectors, and the peak resident set: the highest of the address space the
+process has and those it had before, which it records when it gives one up by
+`execve` or exit. Children count with the highest of theirs. A tracer's wait for
+a child whose parent still has to wait for it reports the usage and adds it to
+nobody.
 
 getrusage, times, wait4/waitid rusage, `/proc` stat fields 14-17, the CPU
 clocks (`CPUCLOCK_VIRT` = utime, `CPUCLOCK_PROF`/`CPUCLOCK_SCHED` = utime +

@@ -560,6 +560,13 @@ pub(crate) fn with_task_local<R>(tid: u64, f: impl FnOnce(&Task) -> R) -> Option
     task_get(tid).map(|task| f(&task))
 }
 
+/// `current->min_flt` and `current->maj_flt`.
+pub(crate) fn count_current_faults(major: bool, count: u64) {
+    with_task_local(crate::handlers::current_task_id(), |task| {
+        task.cputime.count_faults(major, count);
+    });
+}
+
 /// Read the current stackful task's process-group cache without cloning its
 /// Arc or consulting either global identity map. This is NARF's equivalent of
 /// Linux's `current` -> `task_pgrp(current)` path.
