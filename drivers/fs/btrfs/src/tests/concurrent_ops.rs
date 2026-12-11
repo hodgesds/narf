@@ -1073,15 +1073,26 @@ fn anonymous_commit_waits_for_a_task_close() -> Result<(), &'static str> {
     }
     let closed = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
+    // Set only after the close guard has actually dropped, so a failure
+    // below can tell "the closer never woke to drop it" apart from "the
+    // guard dropped and the commit still never ran" (#2312).
+    let closer_done = Arc::new(AtomicBool::new(false));
     {
-        let (vol, closed, release) = (vol.clone(), closed.clone(), release.clone());
+        let (vol, closed, release, closer_done) = (
+            vol.clone(),
+            closed.clone(),
+            release.clone(),
+            closer_done.clone(),
+        );
         narf_scheduler::spawn_stackful_pinned(
             async move {
-                let _closed = vol.close_txn().await;
+                let closed_guard = vol.close_txn().await;
                 closed.store(true, Ordering::Release);
                 while !release.load(Ordering::Acquire) {
                     narf_time::sleep_ms(1).await;
                 }
+                drop(closed_guard);
+                closer_done.store(true, Ordering::Release);
             },
             1,
         );
@@ -1100,14 +1111,39 @@ fn anonymous_commit_waits_for_a_task_close() -> Result<(), &'static str> {
     if early.is_some() {
         return Err("a caller outside any task committed inside another task's close");
     }
-    let mut spins = 0u64;
+    // Wait for the commit on a wall-clock deadline, one poll at a time
+    // (#2312). This loop used to spend 1000 x `poll_once`, and `poll_once`
+    // repolls up to a million times: up to ~1e9 unconditional repolls, each
+    // taking the transaction gate's spinlock that the closer needs to drop
+    // its guard, over minutes. Single polls bound the failure to the
+    // deadline, and while the closer has not dropped its guard yet the
+    // pause between polls leaves that spinlock to it. Expiry is still a
+    // failure, with the state that separates a closer that never woke
+    // from a commit that never ran behind a dropped guard.
+    let deadline =
+        narf_time::now_cycles().saturating_add(narf_time::wall::ns_to_cycles(5_000_000_000));
+    let mut polls = 0u64;
     loop {
-        if let Some(result) = poll_once(sync.as_mut()) {
+        polls += 1;
+        if let Some(result) = poll_single(sync.as_mut()) {
             return result.map_err(|_| "the commit failed once the close was released");
         }
-        spins += 1;
-        if spins > 1000 {
+        if narf_time::now_cycles() >= deadline {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "anonymous commit: {polls} single polls in 5 s, closer_done={}",
+                closer_done.load(Ordering::Acquire)
+            );
             return Err("the commit never ran after the close was released");
+        }
+        if closer_done.load(Ordering::Acquire) {
+            // The guard is gone; poll promptly to drive the commit's steps.
+            core::hint::spin_loop();
+        } else {
+            for _ in 0..4096 {
+                core::hint::spin_loop();
+            }
         }
     }
 }
