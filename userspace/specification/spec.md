@@ -1615,6 +1615,14 @@ SIGSTOP reach the init of a namespace only from the kernel or from a process tha
 the namespace does not have, and the init of the system never. Debugging init
 makes an exception for all but SIGKILL, as far as the tracer. A fault that init does
 not handle still ends it, and `CLONE_PARENT` in init is `EINVAL`.
+The children of a process that exits go to its nearest ancestor in the same pid
+namespace that is a child subreaper, or else to the namespace's init. When that init
+exits, every process of the namespace is killed, and init is not a zombie before they
+are gone. No process can be created there any more (`ENOMEM`). After a `reboot` in
+the namespace, init dies of SIGHUP (restart) or SIGINT (halt and power-off).
+A child whose parent ignores SIGCHLD, or handles it with `SA_NOCLDWAIT`, is reaped as
+it exits, and a wait that has no child left to wait for ends with `ECHILD`. A zombie
+whose tracer exits without waiting for it goes to its parent.
 A queued signal is charged to the real user of the task it is sent to
 (`sigqueue_alloc`), and so is each POSIX timer for as long as it exists.
 `RLIMIT_SIGPENDING` of the target limits the charges of the whole user, whose

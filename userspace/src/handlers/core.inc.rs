@@ -13983,6 +13983,10 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // child can run; the parent's event stop after it is running.
     let ptrace_trace =
         crate::ptrace::attach_new_child(parent_pid, child_tid.raw(), flags, ca.exit_signal);
+    #[cfg(feature = "container")]
+    if pid_plan.is_closed() {
+        raise_group_signal(child_tid.raw(), 9, GroupSigInfo::Kernel);
+    }
     pending_child.spawn();
     ctx.set_return(SyscallReturn::ok(ret_val));
     crate::ptrace::report_clone_event(ctx, ptrace_trace, child_tid.raw(), ret_val);
@@ -14677,6 +14681,7 @@ fn reap_pending_exit(
         let entry = q.remove(idx);
         drop(shard);
         if entry.ptraced {
+            TRACED_ZOMBIES.fetch_sub(1, Ordering::Relaxed);
             hand_back_traced_zombie(parents, entry);
         }
         return Some(entry);
@@ -14712,33 +14717,25 @@ static HANDED_BACK: narf_lib::sync::IrqSafeSpinLock<BTreeMap<u64, ()>> =
 /// the single notification it already had.
 fn hand_back_traced_zombie(reaper: &WaitParentIds, entry: PendingExit) {
     let child = entry.child_pid;
+    let _tasklist = TASKLIST.lock();
     let Some(link) = child_link_get(child) else {
         return;
     };
     if reaper.contains(link.parent) {
         return;
     }
+    // Set before the parent can wait for the child. `state = EXIT_DEAD` if the
+    // parent does not care: the tracer's reap then releases it.
     HANDED_BACK.lock().insert(child, ());
-    {
-        let mut g = PENDING_EXITS[pending_exit_shard(link.parent)].map.lock();
-        if let Some(m) = g.as_mut() {
-            m.entry(link.parent).or_default().push(PendingExit {
-                child_pid: child,
-                status: entry.status,
-                exit_signal: link.exit_signal,
-                ptraced: false,
-            });
-        }
+    let entry = PendingExit {
+        child_pid: child,
+        status: entry.status,
+        exit_signal: link.exit_signal,
+        ptraced: false,
+    };
+    if notify_parent_of_exit(link.parent, entry) {
+        HANDED_BACK.lock().remove(&child);
     }
-    if link.exit_signal != 0 {
-        let _ = raise_group_signal(
-            link.parent,
-            u32::from(link.exit_signal),
-            GroupSigInfo::Queued(sigchld_exit_info(link.parent, child, entry.status)),
-        );
-        // The raise wakes the parent's signal waiters and signalfds; no wake-all.
-    }
-    wake_wait_child_group(link.parent);
 }
 
 /// After a reap: was this zombie handed back to its real parent by
@@ -15225,6 +15222,8 @@ pub fn wait_init() {
     crate::user_task::register_process_exit_observer(shm_process_exit);
     crate::user_task::register_process_exit_observer(shared_pending_process_exit);
     crate::user_task::register_process_exit_observer(release_exiting_process_mm);
+    #[cfg(feature = "container")]
+    crate::user_task::register_process_exit_observer(zap_pid_ns_processes);
     crate::user_task::register_process_exit_observer(on_child_exit);
     crate::user_task::register_wait_child_check(wait_child_check_fn);
     crate::user_task::wait_child_waker_init();
@@ -15410,8 +15409,8 @@ pub(crate) fn stage_killed_termination(pid: u64) {
 /// is set: tries to drain one matching entry from the parent's pending-
 /// exits queue.
 ///
-/// Returns the reaped child pid (> 0) on success, or 0 if the queue
-/// holds no matching entry.  If `status_ptr != 0`, writes the POSIX
+/// Returns the reaped child pid (> 0) on success, 0 if the queue holds no
+/// matching entry, or -ECHILD if none can come any more.  If `status_ptr != 0`, writes the POSIX
 /// wstatus into the user-space pointer (same as `sys_wait4` does on the
 /// fast path).
 fn wait_child_check_fn(parent_id: u64, want_pid: i64, options: u32, out_status: *mut i32) -> i64 {
@@ -15477,7 +15476,13 @@ fn wait_child_check_fn(parent_id: u64, want_pid: i64, options: u32, out_status: 
         // this outer PID through the waiter's still-live namespace binding.
         return child_pid as i64;
     }
-    0
+    // `do_wait`'s `notask_error`: the last child may be gone without a wait,
+    // if this process ignores SIGCHLD, or another thread waited for it.
+    if no_child_left(&parents, want_pid, want_pgid, options) {
+        -ECHILD
+    } else {
+        0
+    }
 }
 
 /// Write the result of a completed child reap into user space and
@@ -15590,6 +15595,13 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
     let is_waitid = uc
         .wait_child_is_waitid
         .load(core::sync::atomic::Ordering::Acquire);
+    let abandon = |ctx: &mut dyn TrapContext| {
+        let _ = take_wait_rusage_ptr(parent);
+        uc.wait_child_pending
+            .store(false, core::sync::atomic::Ordering::Release);
+        let infop = if is_waitid { status_ptr } else { 0 };
+        handler_sys_waitid::waitid_set_error(ctx, infop, ECHILD);
+    };
     loop {
         // wait4 sleeps TASK_FREEZABLE: a freeze point before each check.
         crate::user_task::refrigerator(uctx);
@@ -15602,6 +15614,9 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
                 .store(false, core::sync::atomic::Ordering::Release);
             ctx.set_return(SyscallReturn::ok(rax));
             return;
+        }
+        if reaped < 0 {
+            return abandon(ctx);
         }
         let waker = match narf_scheduler::stackful::current_stackful_waker() {
             Some(w) => w,
@@ -15642,6 +15657,10 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
                 .store(false, core::sync::atomic::Ordering::Release);
             ctx.set_return(SyscallReturn::ok(rax));
             return;
+        }
+        if reaped2 < 0 {
+            crate::user_task::drop_wait_child_waker(parent);
+            return abandon(ctx);
         }
         // A deliverable signal is pending — abandon the wait with EINTR. The
         // syscall-return path (the caller returns straight after this) runs
@@ -16627,36 +16646,132 @@ fn release_process_tables(tid: u64) {
     }
 }
 
-/// Orphan-handling half of exit: the dying task's children lose their
-/// parent. NARF's pid-1 is a stub that never waits, so Linux-style
-/// reparent-to-init would accumulate zombies forever; instead children
-/// are ORPHANIZED — their PARENT_OF rows drop, so their own exits take
-/// on_child_exit's no-parent branch and auto-release (equivalent to
-/// init running with SA_NOCLDWAIT). Children that ALREADY exited and
-/// sit unreaped in the dying parent's PENDING_EXITS queue are released
-/// here — before this existed they leaked their pid + Task forever and
-/// a parent-of-a-dead-parent chain could strand a wait4 sleeper.
-/// Nearest live ancestor of `dying` that volunteered as a child
-/// subreaper (PR_SET_CHILD_SUBREAPER) — the process that inherits the
-/// dying task's orphans, Linux `find_new_reaper` minus the init
-/// fallback (NARF has no reaping init; no subreaper = auto-release,
-/// the pre-subreaper behavior). Bounded walk: PARENT_OF chains are
-/// fork-depth, but a corrupt cycle must not wedge the exit path.
-fn find_child_subreaper(dying: u64) -> Option<u64> {
-    let mut cur_pid = task_to_pid_raw(dying).unwrap_or(dying);
-    for _ in 0..64 {
-        let parent = parent_of_get(cur_pid)?;
-        let parent_tid = pid_to_task_raw(parent).unwrap_or(parent);
-        if read_prctl(parent_tid).child_subreaper && signal_target_exists(parent_tid) {
-            return Some(parent_tid);
-        }
-        cur_pid = task_to_pid_raw(parent_tid).unwrap_or(parent_tid);
+/// `find_alive_thread`: the first thread of process `pid` but `dying` that is not
+/// exiting yet (`PF_EXITING`, NARF's TASK_ZOMBIE flip at the top of the exit path).
+/// An exiting one has run, or is about to run, its own reparenting; handing it
+/// children would strand them under a thread that never looks again.
+fn find_alive_thread(pid: u64, dying: u64) -> Option<u64> {
+    let alive = |task: u64| {
+        task != dying
+            && crate::task::task_get(task)
+                .is_some_and(|t| t.state.load(Ordering::Acquire) == crate::task::TASK_RUNNING)
+    };
+    pid_to_task_raw(pid)
+        .filter(|&leader| alive(leader))
+        .or_else(|| thread_group_members(pid).into_iter().find(|&task| alive(task)))
+}
+
+/// `pid_ns->child_reaper`: a thread of the init process of `task`'s pid
+/// namespace. None if init is exiting, or if there is none, as in tests.
+fn child_reaper(task: u64) -> Option<u64> {
+    #[cfg(feature = "container")]
+    let init = match crate::pid_ns::ns_of(task) {
+        Some(ns) => ns.inner_to_outer(INIT_PID)?,
+        None => INIT_PID,
+    };
+    #[cfg(not(feature = "container"))]
+    let init = INIT_PID;
+    find_alive_thread(init, task)
+}
+
+/// `task_pid(a)->level == task_pid(b)->level`, of a process and an ancestor.
+fn same_pid_ns(a: u64, b: u64) -> bool {
+    #[cfg(feature = "container")]
+    {
+        crate::pid_ns::current_pid_ns(a).id() == crate::pid_ns::current_pid_ns(b).id()
     }
-    // Fall back to PID 1 (init / systemd) if alive and not dying itself
-    if signal_target_exists(1) && dying != 1 {
-        Some(1)
-    } else {
-        None
+    #[cfg(not(feature = "container"))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+/// The part of `find_new_reaper` for a process without another thread: its
+/// nearest ancestor in its pid namespace that asked for orphans with
+/// PR_SET_CHILD_SUBREAPER, or else the namespace's init. With None nobody can
+/// wait for the children: the caller releases them as they exit.
+///
+/// The walk is bounded, for a cycle in the table must not wedge an exit.
+fn find_process_reaper(dying: u64) -> Option<u64> {
+    let mut pid = task_to_pid_raw(dying).unwrap_or(dying);
+    for _ in 0..4096 {
+        let Some(parent) = parent_of_get(pid) else {
+            break;
+        };
+        if !same_pid_ns(dying, parent) {
+            break;
+        }
+        pid = task_to_pid_raw(parent).unwrap_or(parent);
+        if read_prctl(process_state_key(parent)).child_subreaper {
+            if let Some(thread) = find_alive_thread(pid, dying) {
+                return Some(thread);
+            }
+        }
+    }
+    child_reaper(dying)
+}
+
+/// How many zombies wait for their tracer. An exiting thread without children only
+/// looks for some while there are any.
+static TRACED_ZOMBIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Put the zombie `entry` where a wait of `parent` finds it. With `may_autoreap`,
+/// a parent that ignores SIGCHLD or set SA_NOCLDWAIT does not get it: the child is
+/// nobody's any more, and the caller has to release it if this returns true.
+fn queue_zombie(parent: u64, entry: PendingExit, may_autoreap: bool) -> bool {
+    if may_autoreap && !entry.ptraced && entry.exit_signal == SIGCHLD {
+        let action = sigaction_lookup_full(parent, SIGCHLD as usize);
+        if action.is_some_and(|a| a.handler == 1 || a.flags & SA_NOCLDWAIT != 0) {
+            parent_of_remove(entry.child_pid);
+            return true;
+        }
+    }
+    if let Some(m) = PENDING_EXITS[pending_exit_shard(parent)].map.lock().as_mut() {
+        m.entry(parent).or_default().push(entry);
+        if entry.ptraced {
+            TRACED_ZOMBIES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    false
+}
+
+/// Send `parent` the exit signal of the zombie `entry`, and wake its waits. One
+/// that sleeps may find its child, or that no child is left.
+fn signal_parent_of_exit(parent: u64, entry: &PendingExit) {
+    // `do_notify_parent` -> `__send_signal_locked(sig, &info, tsk->parent,
+    // PIDTYPE_TGID)`: the exit signal goes to the parent PROCESS's shared
+    // pending set, and any of its threads that does not block it takes it
+    // (fish's worker threads block SIGCHLD; its main thread handles it).
+    // The group raise also runs the generation-time ignore rule
+    // (`prepare_signal`), and its notify fires every signalfd of the group
+    // (systemd reaps through a signalfd on its epoll set). It leaves a blocked
+    // signal pending, though, and an ignored SIGCHLD is not even sent.
+    let ignored = entry.exit_signal == SIGCHLD
+        && !entry.ptraced
+        && sigaction_lookup_full(parent, SIGCHLD as usize).is_some_and(|a| a.handler == 1);
+    if entry.exit_signal != 0 && !ignored {
+        let info = sigchld_exit_info(parent, entry.child_pid, entry.status);
+        let signum = u32::from(entry.exit_signal);
+        let _ = raise_group_signal(parent, signum, GroupSigInfo::Queued(info));
+    }
+    wake_wait_child_group(parent);
+}
+
+/// `do_notify_parent`, but for the pidfd: tell `parent` of the zombie `entry`.
+/// True if the parent does not care; then the caller has to release the child.
+/// `TASKLIST` is held, so a release must wait until it is not.
+fn notify_parent_of_exit(parent: u64, entry: PendingExit) -> bool {
+    let autoreap = queue_zombie(parent, entry, true);
+    signal_parent_of_exit(parent, &entry);
+    autoreap
+}
+
+/// `release_task` of children that nobody waits for.
+fn release_unwaited(children: &[u64]) {
+    for &child in children {
+        release_reaped_task(child);
+        crate::release_pid(crate::ProcessId(child));
     }
 }
 
@@ -16667,34 +16782,17 @@ pub fn __test_orphanize_children_of(parent_tid: u64) {
     orphanize_children_of(parent_tid);
 }
 
-/// Prefer another live thread in the dying task's thread group as the
-/// reparent target. Linux find_new_reaper does this before consulting
-/// subreapers or namespace init.
-fn find_thread_group_reaper(dying: u64) -> Option<u64> {
-    // `find_alive_thread`: the first thread not yet exiting (`PF_EXITING`,
-    // NARF's TASK_ZOMBIE flip at the top of the exit path). A sibling that is
-    // itself exiting has run, or is about to run, its own reparenting; handing
-    // it children would strand them under a thread that never looks again.
-    let alive = |task: u64| {
-        crate::task::task_get(task)
-            .is_some_and(|t| t.state.load(Ordering::Acquire) == crate::task::TASK_RUNNING)
-    };
-    let tgid = task_to_pid_raw(dying)?;
-    if let Some(leader) = pid_to_task_raw(tgid) {
-        if leader != dying && alive(leader) {
-            return Some(leader);
-        }
-    }
-    thread_group_members(tgid)
-        .into_iter()
-        .find(|&task| task != dying && alive(task))
-}
-
+/// `forget_original_parent`: find the children of an exiting thread another
+/// parent.
 fn orphanize_children_of(parent_tid: u64) {
+    if crate::ptrace::any_tracees() {
+        let _tasklist = TASKLIST.lock();
+        crate::ptrace::exit_ptrace(parent_tid);
+    }
     // A short-lived leaf is the dominant fork/clone case. Without this index
     // every exit scanned the global ChildLink map; stress-ng queues thousands
     // of clones before reaping, making teardown O(n²).
-    if parent_child_count(parent_tid) == 0 {
+    if parent_child_count(parent_tid) == 0 && TRACED_ZOMBIES.load(Ordering::Relaxed) == 0 {
         return;
     }
     // Releases of auto-reaped zombies run after the lock is dropped: dropping
@@ -16702,14 +16800,12 @@ fn orphanize_children_of(parent_tid: u64) {
     let release_after;
     {
     let _tasklist = TASKLIST.lock();
-    let thread_reaper = find_thread_group_reaper(parent_tid);
-    let reaper = thread_reaper.or_else(|| find_child_subreaper(parent_tid));
+    let thread_reaper =
+        task_to_pid_raw(parent_tid).and_then(|pid| find_alive_thread(pid, parent_tid));
+    let reaper = thread_reaper.or_else(|| find_process_reaper(parent_tid));
     release_after = move_children(parent_tid, reaper, thread_reaper.is_none(), true);
     }
-    for child_pid in release_after {
-        release_reaped_task(child_pid);
-        crate::release_pid(crate::ProcessId(child_pid));
-    }
+    release_unwaited(&release_after);
 }
 
 /// Make `reaper` the parent of every child of `parent_tid`, living or not yet
@@ -16728,49 +16824,61 @@ fn move_children(
     // Already-exited, never-reaped children move to the selected reaper. A
     // same-thread-group transfer preserves the clone exit signal; an external
     // reparent resets it to SIGCHLD, exactly like Linux reparent_leader.
-    let mut stale: alloc::vec::Vec<PendingExit> = {
+    let stale: alloc::vec::Vec<PendingExit> = {
         let mut g = PENDING_EXITS[pending_exit_shard(parent_tid)].map.lock();
         g.as_mut()
             .and_then(|m| m.remove(&parent_tid))
             .unwrap_or_default()
     };
-    match reaper {
-        Some(r) if !stale.is_empty() => {
-            for entry in &mut stale {
-                if reset_exit_signal {
-                    entry.exit_signal = SIGCHLD;
+    let mut moved = false;
+    for mut entry in stale {
+        let child = entry.child_pid;
+        if dying && entry.ptraced {
+            // `__ptrace_detach` of a zombie: it was the dying tracer's to look
+            // at first. Now its parent learns of it.
+            TRACED_ZOMBIES.fetch_sub(1, Ordering::Relaxed);
+            entry.ptraced = false;
+            let Some(link) = child_link_get(child) else {
+                // A thread, which has no parent.
+                if !take_handed_back(child) {
+                    release_after.push(child);
                 }
-                // A dying tracer's tracees are detached; an exec keeps them.
-                if dying {
-                    entry.ptraced = false;
+                continue;
+            };
+            entry.exit_signal = link.exit_signal;
+            if link.parent != parent_tid {
+                let dead = if same_thread_group(link.parent, parent_tid) {
+                    wake_wait_child_group(link.parent);
+                    queue_zombie(link.parent, entry, true)
+                } else {
+                    notify_parent_of_exit(link.parent, entry)
+                };
+                if dead {
+                    release_after.push(child);
                 }
-                parent_of_set_with_signal(entry.child_pid, r, entry.exit_signal);
-            }
-            if let Some(m) = PENDING_EXITS[pending_exit_shard(r)].map.lock().as_mut() {
-                m.entry(r).or_default().extend(stale.iter().copied());
-            }
-            // Threaded reparenting stays inside the same wait domain and does
-            // not generate a second SIGCHLD. External reapers are notified.
-            // Linux `reparent_leader` -> `do_notify_parent(p, p->exit_signal)`
-            // per zombie; a standard SIGCHLD coalesces, so the first names
-            // its child.
-            if reset_exit_signal {
-                for entry in &stale {
-                    let _ = raise_group_signal(
-                        r,
-                        17,
-                        GroupSigInfo::Queued(sigchld_exit_info(r, entry.child_pid, entry.status)),
-                    );
-                }
-            }
-            wake_wait_child_group(r);
-        }
-        _ => {
-            for entry in stale {
-                parent_of_remove(entry.child_pid);
-                release_after.push(entry.child_pid);
+                continue;
             }
         }
+        let Some(reaper) = reaper else {
+            parent_of_remove(child);
+            release_after.push(child);
+            continue;
+        };
+        if reset_exit_signal {
+            entry.exit_signal = SIGCHLD;
+        }
+        parent_of_set_with_signal(child, reaper, entry.exit_signal);
+        if !reset_exit_signal {
+            // Another thread of the same process can wait for it as before: no
+            // need to tell anyone.
+            let _ = queue_zombie(reaper, entry, false);
+            moved = true;
+        } else if notify_parent_of_exit(reaper, entry) {
+            release_after.push(child);
+        }
+    }
+    if let Some(reaper) = reaper.filter(|_| moved) {
+        wake_wait_child_group(reaper);
     }
 
     // Preserve queued stop/continue reports across reparenting too.
@@ -17027,6 +17135,38 @@ fn release_exiting_process_mm(_pid: u64, tid: u64) {
     narf_scheduler::exit_mm(narf_scheduler::TaskId(tid));
 }
 
+/// `zap_pid_ns_processes`: if the process that ended is the init of a pid
+/// namespace, the whole namespace ends with it. Once the parent sees the end of
+/// init, nothing of a container runs any more.
+///
+/// The children of init are nobody's by now ([`find_process_reaper`] finds no
+/// init), so they leave no zombies. A zombie whose parent or tracer is outside of
+/// the namespace holds init up until it is waited for, as on Linux.
+#[cfg(feature = "container")]
+pub(crate) fn zap_pid_ns_processes(pid: u64, tid: u64) {
+    let Some(ns) = crate::pid_ns::ns_of(tid) else {
+        return;
+    };
+    if ns.inner_to_outer(INIT_PID) != Some(pid) {
+        return;
+    }
+    for other in ns.close() {
+        // A thread's pid finds no process. It gets the signal with its leader's.
+        if other != pid {
+            let _ = kill_process(other, 9, GroupSigInfo::Kernel);
+        }
+    }
+    ns.wait_for_others([pid, task_to_linux_tid_raw(tid).unwrap_or(pid)]);
+    // `current->signal->group_exit_code = pid_ns->reboot`
+    let reboot = ns.reboot.load(Ordering::Acquire);
+    if reboot != 0 {
+        if let Some(m) = PENDING_TERMINATION.lock().as_mut() {
+            let status = encode_signaled_status(reboot, false);
+            m.insert(pid, PendingTermination { status, group: true });
+        }
+    }
+}
+
 /// Test-only: run the AIO-context exit sweep for `tid` (the
 /// `release_task_tables` path a real task exit triggers), so a smoke can
 /// verify a process that skips `io_destroy` has its contexts reclaimed.
@@ -17169,6 +17309,19 @@ fn has_living_child(
         .iter()
         .any(|candidate| crate::ptrace::is_tracer_of_any(candidate, want));
     traced_child
+}
+
+/// No child of `parents` can ever satisfy this wait, and none has: -ECHILD.
+///
+/// An exit takes the tracer's link away before it queues the zombie, so what looks
+/// like no child is looked at again under the lock that the exit holds.
+fn no_child_left(parents: &WaitParentIds, want: i64, want_pgid: u64, options: u32) -> bool {
+    if has_living_child(parents, want, want_pgid, options) {
+        return false;
+    }
+    let _tasklist = TASKLIST.lock();
+    !has_living_child(parents, want, want_pgid, options)
+        && reap_pending_exit(parents, want, want_pgid, options, true).is_none()
 }
 
 // ── ProcessId ↔ TaskId translation ────────────────────────────────
@@ -17533,24 +17686,13 @@ fn notify_tracer_of_thread_exit(pid: u64, tid: u64) {
     });
     crate::ptrace::release_process(linux_tid);
     HANDED_BACK.lock().insert(linux_tid, ());
-    {
-        let mut g = PENDING_EXITS[pending_exit_shard(tracer_task)].map.lock();
-        if let Some(m) = g.as_mut() {
-            m.entry(tracer_task).or_default().push(PendingExit {
-                child_pid: linux_tid,
-                status,
-                exit_signal: SIGCHLD,
-                ptraced: true,
-            });
-        }
-    }
-    let _ = raise_group_signal(
-        tracer_task,
-        u32::from(SIGCHLD),
-        GroupSigInfo::Queued(sigchld_exit_info(tracer_task, linux_tid, status)),
-    );
-    // The raise and `wake_wait_child_group` are the whole wake (no wake-all).
-    wake_wait_child_group(tracer_task);
+    let entry = PendingExit {
+        child_pid: linux_tid,
+        status,
+        exit_signal: SIGCHLD,
+        ptraced: true,
+    };
+    let _ = notify_parent_of_exit(tracer_task, entry);
 }
 
 /// Release a finished non-leader thread from the task registry. Linux does
@@ -17863,7 +18005,7 @@ pub(crate) fn proc_pid_to_tid(pid: u64) -> u64 {
 /// re-enter either path (a task or pid release) runs under it.
 static TASKLIST: narf_lib::sync::IrqSafeSpinLock<()> = narf_lib::sync::IrqSafeSpinLock::new(());
 
-fn on_child_exit(child_pid: u64, child_tid: u64) {
+pub(crate) fn on_child_exit(child_pid: u64, child_tid: u64) {
     // `child_tid` is consumed only by the cgroup-gated PIDFD-EXIT probe
     // below; keep it live for the no-cgroup build.
     #[cfg(not(feature = "cgroup"))]
@@ -17917,20 +18059,14 @@ fn on_child_exit(child_pid: u64, child_tid: u64) {
         natural_exit_signal
     };
     let status = take_pending_termination(child_pid).unwrap_or(0);
+    let entry = PendingExit {
+        child_pid,
+        status,
+        exit_signal,
+        ptraced,
+    };
     // (1) Reap entry — for wait4.
-    {
-        let mut g = PENDING_EXITS[pending_exit_shard(parent)].map.lock();
-        if let Some(m) = g.as_mut() {
-            m.entry(parent)
-                .or_insert_with(alloc::vec::Vec::new)
-                .push(PendingExit {
-                    child_pid,
-                    status,
-                    exit_signal,
-                    ptraced,
-                });
-        }
-    }
+    let autoreap = queue_zombie(parent, entry, true);
     // (1b) NOW that the reapable entry is published, notify pidfd watchers. This
     // MUST follow the PENDING_EXITS push (it does not precede it): a reaper woken
     // by this pidfd POLLIN — systemd watches pidfd_spawn children EPOLLONESHOT,
@@ -17961,29 +18097,12 @@ fn on_child_exit(child_pid: u64, child_tid: u64) {
     // (2) Deliver the clone-selected parent signal. An exit_signal of zero
     // deliberately sends no signal, while the zombie remains waitable via
     // __WCLONE. Linux do_notify_parent follows the same rule.
-    if exit_signal != 0 {
-        let signum = u32::from(exit_signal);
-        // `do_notify_parent` -> `__send_signal_locked(sig, &info, tsk->parent,
-        // PIDTYPE_TGID)`: the exit signal goes to the parent PROCESS's shared
-        // pending set, and any of its threads that does not block it takes it
-        // (fish's worker threads block SIGCHLD; its main thread handles it).
-        // The group raise also runs the generation-time ignore rule
-        // (`prepare_signal`), and its notify fires every signalfd of the group
-        // (systemd reaps through a signalfd on its epoll set).
-        let _ = raise_group_signal(
-            parent,
-            signum,
-            GroupSigInfo::Queued(sigchld_exit_info(parent, child_pid, status)),
-        );
-        // The raise is the whole wake: it fires the group's signal waiters and
-        // signalfds (Linux `do_notify_parent` wakes nothing else); a wake-all
-        // of every parked poller here ran on every child exit.
+    // (3) Wake any parent task parked in a blocking wait4.
+    signal_parent_of_exit(parent, &entry);
+    drop(tasklist);
+    if autoreap {
+        release_unwaited(&[child_pid]);
     }
-    // (3) Wake any parent task parked in a blocking wait4.  The waker
-    // was stored by `UserTaskFuture::poll` when it found the pending-
-    // exits queue empty.  Now that we've pushed an entry, fire the waker
-    // so the executor re-polls the parent and it can reap.
-    wake_wait_child_group(parent);
 }
 
 // ── Per-task pgid table ────────────────────────────────────────────

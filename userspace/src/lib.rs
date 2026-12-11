@@ -205,6 +205,7 @@ mod abi_misc_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_netns_lo_tests;
+mod abi_orphan_tests;
 mod abi_packet_tests;
 mod abi_pacman_tests;
 mod abi_path_tests;

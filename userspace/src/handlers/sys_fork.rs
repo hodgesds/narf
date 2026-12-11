@@ -467,6 +467,10 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     if vfork {
         crate::handlers::vfork_wait_register(child_pid.raw(), parent_pid);
     }
+    #[cfg(feature = "container")]
+    if pid_plan.is_closed() {
+        raise_group_signal(child_tid.raw(), 9, GroupSigInfo::Kernel);
+    }
     // All child-visible state is now installed, so it is safe for the child
     // to execute on another CPU.
     pending_child.spawn();

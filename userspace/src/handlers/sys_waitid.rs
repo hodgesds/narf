@@ -8,7 +8,7 @@ use super::*;
 /// Linux's waitid syscall wrapper writes a zero-result siginfo even when the
 /// internal wait returns an error. Consequently a faulting `infop` overrides
 /// EINVAL/EBADF/ECHILD/EAGAIN with EFAULT; wait4 does not have this behavior.
-fn waitid_set_error(ctx: &mut dyn TrapContext, infop: u64, errno: i64) {
+pub(super) fn waitid_set_error(ctx: &mut dyn TrapContext, infop: u64, errno: i64) {
     if infop != 0 {
         let empty = [0u8; 128];
         // SAFETY: copy_to_user validates the complete siginfo range.
@@ -255,7 +255,7 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
     // re-float the task after a wake that can never come — the strand is
     // unbounded, and invisible to the park-check heuristic because that path
     // does not tick `dbg_park_checks` either.
-    if !has_living_child(&parents, want_pid, want_pgid, options) {
+    if no_child_left(&parents, want_pid, want_pgid, options) {
         waitid_set_error(ctx, infop, ECHILD);
         return;
     }

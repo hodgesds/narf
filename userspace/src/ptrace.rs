@@ -357,30 +357,46 @@ pub(crate) fn exec_transfer(from: u64, pid: u64) {
     }
 }
 
-/// Retire every ptrace row owned by an exiting process.
+/// Is anybody traced? Without a lock, for paths that all tasks take.
+pub(crate) fn any_tracees() -> bool {
+    PTRACE_TRACEES.load(Ordering::Acquire) != 0
+}
+
+/// Retire every ptrace row of `pid` as a tracee, and as a tracer if it still is one.
 ///
 /// PIDs are recycled, so leaving a dead tracee in `tracers` makes the next
 /// owner of that PID look already traced and turns PTRACE_TRACEME into EPERM.
-/// If the exiting process was itself a tracer, detach and wake its tracees so
-/// they do not remain parked forever — or, for a tracee whose tracer set
-/// `PTRACE_O_EXITKILL`, kill it (`exit_ptrace` → `__ptrace_detach` sends
-/// SIGKILL when `PT_EXITKILL` is set).
 pub(crate) fn release_process(pid: u64) {
-    let detached = {
+    if let Some(r) = PTRACE_STATE.lock().as_mut() {
+        if r.tracers.remove(&pid).is_some() {
+            PTRACE_TRACEES.fetch_sub(1, Ordering::Release);
+        }
+        forget_tracee_state(r, pid);
+    }
+    if any_tracees() {
+        detach_all(pid);
+    }
+}
+
+/// `exit_ptrace`: the thread `task` exits. Its tracees run on without a tracer.
+pub(crate) fn exit_ptrace(task: u64) {
+    detach_all(tid_to_pid(task));
+}
+
+/// Detach and wake the tracees of `tracer`, so that they do not remain parked
+/// forever — or, for a tracee whose tracer set `PTRACE_O_EXITKILL`, kill it
+/// (`exit_ptrace` → `__ptrace_detach` sends SIGKILL when `PT_EXITKILL` is set).
+fn detach_all(tracer: u64) {
+    let tracees: alloc::vec::Vec<(u64, bool)> = {
         let mut g = PTRACE_STATE.lock();
         let Some(r) = g.as_mut() else {
             return;
         };
-        let tracees_before = r.tracers.len();
-
-        r.tracers.remove(&pid);
-        forget_tracee_state(r, pid);
-
         let tracees: alloc::vec::Vec<(u64, bool)> = r
             .tracers
             .iter()
-            .filter_map(|(&tracee, &tracer)| (tracer == pid).then_some(tracee))
-            .map(|tracee| {
+            .filter(|(_, &t)| t == tracer)
+            .map(|(&tracee, _)| {
                 let kill = r.options.get(&tracee).copied().unwrap_or(0) & PTRACE_O_EXITKILL != 0;
                 (tracee, kill)
             })
@@ -389,14 +405,11 @@ pub(crate) fn release_process(pid: u64) {
             r.tracers.remove(tracee);
             forget_tracee_state(r, *tracee);
         }
-        let removed = tracees_before - r.tracers.len();
-        if removed != 0 {
-            PTRACE_TRACEES.fetch_sub(removed, Ordering::Release);
-        }
+        PTRACE_TRACEES.fetch_sub(tracees.len(), Ordering::Release);
         tracees
     };
 
-    for (tracee, kill) in detached {
+    for (tracee, kill) in tracees {
         let tid = pid_to_tid(tracee);
         if kill {
             let info = crate::handlers::GroupSigInfo::Kernel;

@@ -16446,6 +16446,7 @@ const NSIG: usize = 65;
 
 /// Linux `sa_flags` bits NARF honours.
 pub const SA_NOCLDSTOP: u32 = 0x00_00_00_01;
+pub const SA_NOCLDWAIT: u32 = 0x00_00_00_02;
 pub const SA_NODEFER: u32 = 0x40_00_00_00;
 pub const SA_RESTART: u32 = 0x10_00_00_00;
 pub const SA_SIGINFO: u32 = 0x00_00_00_04;

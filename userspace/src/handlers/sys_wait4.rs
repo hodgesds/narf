@@ -154,7 +154,7 @@ pub(crate) fn sys_wait4(ctx: &mut dyn TrapContext) {
     // semantics. Without this, a parent that has already reaped its last child
     // blocks forever (observed: stress-ng's parent `wait4(-1)` hanging after
     // its only worker exited, so the whole run never completes).
-    if !has_living_child(&parents, want_pid, want_pgid, options) {
+    if no_child_left(&parents, want_pid, want_pgid, options) {
         ctx.set_return(errno_ret(ECHILD));
         return;
     }

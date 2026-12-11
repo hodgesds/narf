@@ -2324,9 +2324,10 @@ kernel_test_in!(
 //
 // Directly invokes the `wait_child_check_fn` callback registered by
 // `wait_init` to verify it:
-//   (A) returns 0 when the queue is empty,
+//   (A) returns 0 when the queue is empty and the child lives,
 //   (B) returns the child pid when the queue has a matching entry and
-//       drains it (so a second call returns 0 again).
+//       drains it,
+//   (C) returns -ECHILD when no child is left.
 //
 // Linux ref: kernel/exit.c::wait_consider_task.
 
@@ -2361,11 +2362,11 @@ fn smoke_wave37_wait_child_check_fn_contract() -> TestResult {
     }
     let _ = crate::handlers::finish_wait_child(0, false, 0, r1, 0);
 
-    // (C) Queue was drained → second call returns 0.
+    // (C) Queue was drained, and no child is left → second call returns -ECHILD.
     let r2 = crate::user_task::call_wait_child_check(PARENT, -1, 0, core::ptr::null_mut());
-    if r2 != 0 {
+    if r2 != -10 {
         teardown_process_state();
-        return TestResult::Fail("check_fn should return 0 after queue was drained");
+        return TestResult::Fail("check_fn should return -ECHILD without a child");
     }
 
     teardown_process_state();

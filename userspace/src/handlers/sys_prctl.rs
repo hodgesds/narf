@@ -169,7 +169,8 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok(u64::from(issecure(task, SECURE_KEEP_CAPS))));
         }
         PR_SET_CHILD_SUBREAPER => {
-            modify_prctl(task, |s| s.child_subreaper = arg_a != 0);
+            // `signal->is_child_subreaper`: of the process, not the thread.
+            modify_prctl(process_state_key(task), |s| s.child_subreaper = arg_a != 0);
             ctx.set_return(SyscallReturn::ok(0));
         }
         PR_GET_CHILD_SUBREAPER => {
@@ -179,7 +180,7 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(fail);
                 return;
             }
-            let v = read_prctl(task).child_subreaper as i32;
+            let v = read_prctl(process_state_key(task)).child_subreaper as i32;
             // SAFETY: `arg_a` is the user int pointer (non-zero, checked);
             // copy_to_user range-validates and SMAP-brackets the 4-byte write.
             // SAFETY: Valid memory or trusted environment
