@@ -12557,15 +12557,15 @@ const FUTEX_PRIVATE: u64 = 0x80;
 const FUTEX_CLOCK_REALTIME: u64 = 0x100;
 const FUTEX_OP_MASK: u64 = !(FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME);
 
-/// Convert Linux futex's optional `struct timespec *` to NARF's monotonic
-/// deadline. `FUTEX_WAIT` supplies a relative duration; `FUTEX_WAIT_BITSET`
-/// supplies an absolute deadline, using CLOCK_REALTIME only when requested.
+/// `futex_init_timeout`: when the wait with the optional `struct timespec *` of
+/// a futex call ends. `FUTEX_WAIT` supplies a relative duration; all others
+/// supply an absolute time, on CLOCK_REALTIME only when requested.
 fn futex_timeout_deadline(
     timeout_ptr: u64,
     absolute: bool,
     realtime: bool,
     time32: bool,
-) -> Result<Option<u64>, i64> {
+) -> Result<Option<SleepTarget>, i64> {
     if timeout_ptr == 0 {
         return Ok(None);
     }
@@ -12598,32 +12598,13 @@ fn futex_timeout_deadline(
     let requested = (seconds as u64)
         .saturating_mul(1_000_000_000)
         .saturating_add(nanoseconds as u64);
-    let monotonic_now = narf_scheduler::narf_time::monotonic_ns();
-    if !absolute {
-        return Ok(Some(monotonic_now.saturating_add(requested)));
-    }
-    if !realtime {
-        return Ok(Some(requested));
-    }
-    let wall_now = narf_scheduler::narf_time::now_wall().as_nanos();
-    let remaining = i128::from(requested).saturating_sub(wall_now);
-    let deadline = if remaining <= 0 {
-        monotonic_now
-    } else {
-        monotonic_now.saturating_add(u64::try_from(remaining).unwrap_or(u64::MAX))
-    };
-    // The wait's timer runs on the REALTIME base so a clock step moves it
-    // (`futex_setup_timer` with `CLOCK_REALTIME`).
-    if let Some(uc) = crate::user_task::current_user_task() {
-        // SAFETY: the running task's live ctx; atomics only.
-        crate::user_task::note_clock_park(
-            unsafe { &*uc },
-            narf_scheduler::narf_time::hrtimer::ClockId::Realtime,
-            deadline,
-            requested.max(1),
-        );
-    }
-    Ok(Some(deadline))
+    Ok(Some(match absolute {
+        true => SleepTarget::at(realtime, requested),
+        false => {
+            let now = narf_scheduler::narf_time::monotonic_ns();
+            SleepTarget::at(false, now.saturating_add(requested))
+        }
+    }))
 }
 
 /// Perform `FUTEX_WAKE_OP` (Linux `kernel/futex/core.c::futex_wake_op`).
@@ -14520,7 +14501,7 @@ fn futex_unqueue_multiple(q: &FutexQ, n: usize, tid: u64) -> Option<usize> {
 pub(crate) fn futex_block(
     ctx: &mut dyn TrapContext,
     words: &[FutexWaitWord],
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
 ) -> FutexBlock {
     // Fast-fail BEFORE the wait machinery: the setup loop below fails the
     // wait with the same errno when the first word already moved
@@ -14569,8 +14550,7 @@ pub(crate) fn futex_block(
         uc.futex_uaddr.store(0, Ordering::Release);
         uc.futex_namespace.store(0, Ordering::Release);
         // Before the first queue — see "Lost wakes" above.
-        uc.sleep_deadline_ns
-            .store(deadline.unwrap_or(u64::MAX), Ordering::Release);
+        park_until(uc, deadline);
         uc.futex_block_active.store(true, Ordering::Release);
         let mut queued = 0;
         let mut setup_errno = 0;
@@ -14609,9 +14589,7 @@ pub(crate) fn futex_block(
             finish(uc);
             return woken.map_or(FutexBlock::Errno(setup_errno), FutexBlock::Woken);
         }
-        let expired =
-            |d: Option<u64>| d.is_some_and(|d| narf_scheduler::narf_time::monotonic_ns() >= d);
-        if !expired(deadline) {
+        if !deadline.is_some_and(SleepTarget::passed) {
             // SAFETY: uctx is live for the trap round-trip; the own-stack
             // park returns here when the wait ends.
             unsafe {
@@ -14625,7 +14603,7 @@ pub(crate) fn futex_block(
         if let Some(idx) = woken {
             return FutexBlock::Woken(idx);
         }
-        if expired(deadline) {
+        if deadline.is_some_and(SleepTarget::passed) {
             return FutexBlock::Errno(ETIMEDOUT);
         }
         // `signal_pending(current)`. The raw pending set, not just the
@@ -14674,7 +14652,7 @@ pub(crate) fn futex_wait_legacy(
     uaddr: u64,
     key: FutexKey,
     val: u32,
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
     bitset: u32,
 ) {
     // Seqlock read: sample the wake generation BEFORE reading `*uaddr` (see
@@ -14689,8 +14667,7 @@ pub(crate) fn futex_wait_legacy(
         ctx.set_return(SyscallReturn::ok((-EAGAIN) as u64));
         return;
     }
-    let deadline = deadline.unwrap_or(u64::MAX);
-    if deadline <= narf_scheduler::narf_time::monotonic_ns() {
+    if deadline.is_some_and(SleepTarget::passed) {
         ctx.set_return(SyscallReturn::ok((-ETIMEDOUT) as u64));
         return;
     }
@@ -14709,7 +14686,7 @@ pub(crate) fn futex_wait_legacy(
             // A plain wait parks as a plain waiter: never a PI handoff
             // candidate, even on a PI word (Refs #2574).
             futex_park_publish(uc, uaddr, key, bitset);
-            uc.sleep_deadline_ns.store(deadline, Ordering::Release);
+            park_until(uc, deadline);
             ctx.save_user_state(uc.state.get() as *mut u8);
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
             if narf_scheduler::stackful::user_own_stack_enabled() {
@@ -14733,7 +14710,7 @@ pub(crate) fn futex_wait_one(
     uaddr: u64,
     key: FutexKey,
     val: u32,
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
     bitset: u32,
 ) -> bool {
     let word = FutexWaitWord {
