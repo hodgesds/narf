@@ -9187,6 +9187,8 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         ("fd_cloexec_exec_smoke", "fd-cloexec-exec-ok"),
         // execve of a process that has threads (`de_thread`).
         ("exec_threads_smoke", "exec-threads-ok"),
+        // setitimer, alarm and clock_nanosleep in a process with threads.
+        ("process_timers_smoke", "process-timers-ok"),
         ("sched_smoke", "sched-ok"),
         ("mcore_smoke", "mcore-ok"),
         ("sync_smoke", "sync-ok"),
