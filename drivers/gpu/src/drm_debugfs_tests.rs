@@ -95,6 +95,24 @@ fn smoke_drm_debugfs_name_text() -> TestResult {
 }
 kernel_test_in!("drivers/gpu/drm_debugfs", smoke_drm_debugfs_name_text);
 
+/// The whole `dri/` listing, paged through: one `enumerate` page holds
+/// 256 entries and the registry keeps every card an earlier test
+/// registered, so a single page no longer covers the directory once the
+/// suite holds ~85 live cards (three entries each).
+fn dri_listing(dri: &Arc<dyn DirOps>) -> Vec<(String, FileType)> {
+    let mut all = Vec::new();
+    let mut cursor = 0;
+    loop {
+        let page = dri.enumerate(cursor, 256);
+        if page.is_empty() {
+            break;
+        }
+        cursor += page.len();
+        all.extend(page);
+    }
+    all
+}
+
 /// A registered card gets `dri/<unique>/name` (0444) and the `dri/<minor>`
 /// and `dri/<128 + minor>` links to it; `name` reports the master's unique
 /// name once a master set it; unplugging the card takes it all away.
@@ -114,7 +132,7 @@ fn smoke_drm_debugfs_device_dir_follows_the_registry() -> TestResult {
     };
     let primary = alloc::format!("{card}");
     let render = alloc::format!("{}", RENDER_MINOR_BASE + card);
-    let listed = dri.enumerate(0, 256);
+    let listed = dri_listing(&dri);
     for (name, ty) in [
         (u.as_str(), FileType::Dir),
         (primary.as_str(), FileType::Symlink),
@@ -161,7 +179,7 @@ fn smoke_drm_debugfs_device_dir_follows_the_registry() -> TestResult {
         return finish(TestResult::Fail("device_dir"));
     }
     crate::drm_registry::unplug(card);
-    let listed = dri.enumerate(0, 256);
+    let listed = dri_listing(&dri);
     if listed
         .iter()
         .any(|(n, _)| *n == u || *n == primary || *n == render)
