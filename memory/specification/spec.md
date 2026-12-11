@@ -1933,7 +1933,12 @@ impl AddressSpace {
         allowed_nodes: u64,
     ) -> Result<usize, AddressSpaceError>;
 
-    /// Audit or migrate resident pages in a virtual range to a node mask.
+    /// Audit or migrate resident pages in a virtual range to a node mask
+    /// (mbind MPOL_MF_STRICT / MPOL_MF_MOVE). Private pages move here; each
+    /// misplaced page of a shared mapping goes to `move_shared(va, node)`,
+    /// called with no lock of this address space held, which moves it for
+    /// every mapping (Linux migrates shmem folios through their mapping).
+    /// Pages left because others map them (CowShared) are no failure.
     pub unsafe fn conform_range_to_nodes(
         &self,
         start: VirtAddr,
@@ -1941,6 +1946,7 @@ impl AddressSpace {
         target_nodes: u64,
         do_move: bool,
         move_all: bool,
+        move_shared: &mut dyn FnMut(VirtAddr, usize) -> Result<(), AddressSpaceError>,
     ) -> Result<usize, AddressSpaceError>;
 }
 
