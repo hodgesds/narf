@@ -215,12 +215,7 @@ fn smoke_signal_ptrace_owns_only_its_pending_instance() -> TestResult {
     impl Drop for Detach {
         fn drop(&mut self) {
             crate::ptrace::__test_set_tracer(FAKE_TASK, None);
-            if let Some(state) = crate::ptrace::PTRACE_STATE.lock().as_mut() {
-                state.stopped.remove(&FAKE_TASK);
-                state.stop_signal.remove(&FAKE_TASK);
-                state.stop_payload.remove(&FAKE_TASK);
-                state.last_siginfo.remove(&FAKE_TASK);
-            }
+            crate::jobctl::__test_reset(FAKE_TASK);
         }
     }
     with_setup(|| {
@@ -237,17 +232,15 @@ fn smoke_signal_ptrace_owns_only_its_pending_instance() -> TestResult {
             args: SyscallArgs::default(),
             attempts: 0,
         };
-        if !crate::ptrace::ptrace_intercept_signal(&mut ctx, SIG) {
+        // `ptrace_signal`: the delivery takes one instance and stops with it.
+        // There is no stack to sleep on here, so the stop stays.
+        if !crate::default_signal_delivery(&mut ctx, crate::handlers::SYSCALL_NUM_NONE)
+            || !crate::ptrace::is_task_ptrace_stopped(FAKE_TASK)
+        {
             return Err("queued signal did not enter ptrace stop");
         }
-        let captured = {
-            let state = crate::ptrace::PTRACE_STATE.lock();
-            state
-                .as_ref()
-                .and_then(|state| state.last_siginfo.get(&FAKE_TASK))
-                .copied()
-        }
-        .ok_or("ptrace did not capture owned siginfo")?;
+        let captured = crate::ptrace::__test_last_siginfo(FAKE_TASK)
+            .ok_or("ptrace did not capture owned siginfo")?;
         if u64::from_ne_bytes(captured[24..32].try_into().unwrap()) != 11 {
             return Err("ptrace captured a different instance's payload");
         }
@@ -261,13 +254,26 @@ fn smoke_signal_ptrace_owns_only_its_pending_instance() -> TestResult {
         if crate::handlers::sigwait_take(FAKE_TASK, crate::handlers::sig_bit(SIG)).is_some() {
             return Err("ptrace stop left its consumed instance pending");
         }
+        crate::ptrace::__test_set_tracee_stopped(FAKE_TASK, false);
         // A synchronous fault has supplied siginfo and owns no queued send.
         if crate::handlers::__test_queue_signal(shared, 11, -1, 44, 1).is_none() {
             return Err("cannot queue signal alongside synchronous fault");
         }
-        let fault_info = crate::handlers::ptrace_fault_siginfo(11, 0x80, 0x1234, 0);
-        if !crate::ptrace::ptrace_intercept_signal_info(&mut ctx, 11, Some(fault_info)) {
+        let fault = crate::handlers::SyncFaultInfo {
+            addr: 0x1234,
+            ..Default::default()
+        };
+        if !crate::handlers::default_sync_signal_delivery(&mut ctx, 14, fault)
+            || !crate::ptrace::is_task_ptrace_stopped(FAKE_TASK)
+        {
             return Err("synchronous fault did not enter ptrace stop");
+        }
+        let captured = crate::ptrace::__test_last_siginfo(FAKE_TASK)
+            .ok_or("ptrace did not capture the fault's siginfo")?;
+        if captured[0..4] != 11i32.to_ne_bytes()
+            || u64::from_ne_bytes(captured[16..24].try_into().unwrap()) != 0x1234
+        {
+            return Err("the fault's stop did not carry the fault's siginfo");
         }
         let pending = crate::handlers::sigwait_take_locked(shared, crate::handlers::sig_bit(11))
             .and_then(|(_, info)| info.map(|info| info.value));
@@ -2442,7 +2448,7 @@ kernel_test_in!(
 fn smoke_abi_signal_siginfo_names_the_senders_user() -> TestResult {
     use crate::abi_timer_signal_tests::{int, take};
     use crate::handlers::{
-        encode_waitid_siginfo, sigchld_exit_info, QueuedSiginfo, __test_set_fsids,
+        encode_waitid_siginfo, sigchld_exit_info, QueuedSiginfo, WaitStatus, __test_set_fsids,
     };
     const USER: u32 = 4331;
     const CHILD_USER: u32 = 4332;
@@ -2474,7 +2480,12 @@ fn smoke_abi_signal_siginfo_names_the_senders_user() -> TestResult {
         {
             return Err("SIGCHLD does not name the child's user");
         }
-        if uid(&encode_waitid_siginfo(FAKE_TASK, CHILD, 0)) != CHILD_USER {
+        if uid(&encode_waitid_siginfo(
+            FAKE_TASK,
+            CHILD,
+            WaitStatus::exited(0),
+        )) != CHILD_USER
+        {
             return Err("waitid does not name the child's user");
         }
         Ok(())

@@ -65,6 +65,9 @@ pub(crate) struct GroupExec {
     /// `SIGNAL_UNKILLABLE`: the init process of the system or of a pid
     /// namespace. It gets no signal that it has no handler for.
     pub(crate) unkillable: AtomicBool,
+    /// The stops of the process, whose lock is also the one for
+    /// [`crate::task::Task::jobctl`] of its threads.
+    pub(crate) stop: IrqSafeSpinLock<crate::jobctl::GroupStop>,
 }
 
 impl Default for GroupExec {
@@ -79,6 +82,7 @@ impl Default for GroupExec {
             settings: crate::proc_task::ProcessSettings::default(),
             rows_kept: AtomicBool::new(false),
             unkillable: AtomicBool::new(false),
+            stop: IrqSafeSpinLock::new(crate::jobctl::GroupStop::default()),
         }
     }
 }
@@ -114,6 +118,11 @@ impl GroupExec {
             IDLE | EXITING => None,
             task => Some(task),
         }
+    }
+
+    /// The group exits, or a thread of it execs: it does not stop any more.
+    pub(crate) fn is_ending(&self) -> bool {
+        self.state.load(Ordering::SeqCst) != IDLE
     }
 
     /// Claim the group for an exit by `task`, as `do_group_exit` does under
@@ -168,7 +177,11 @@ pub(crate) fn condemned(task: u64) -> bool {
 /// Start the exit of `task`'s whole group. False if `task` should exit alone,
 /// because another thread's exec has condemned it.
 pub(crate) fn begin_group_exit(task: u64) -> bool {
-    crate::task::with_task_ref(task, |t| t.group_exec.begin_exit(task)).unwrap_or(true)
+    let begun = crate::task::with_task_ref(task, |t| t.group_exec.begin_exit(task));
+    if begun == Some(true) {
+        crate::jobctl::group_exits(task);
+    }
+    begun.unwrap_or(true)
 }
 
 /// No thread of group `pid` is left but `task` and, if `task` is not the
@@ -207,7 +220,7 @@ pub(crate) fn de_thread(task: u64, pid: u64) -> Result<Survivor, ()> {
     if !group.begin_exec(task) {
         return Err(());
     }
-    crate::handlers::group_stop_cancel(task);
+    crate::jobctl::group_execs(task);
     loop {
         // Again in each round: a thread that was in clone(2) when it was
         // killed has finished the clone.

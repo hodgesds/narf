@@ -211,7 +211,7 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
         }
         if copy_errno.is_none() && infop != 0 {
             // Report the child in the caller's namespace view (si_pid).
-            let si = encode_waitid_siginfo(parent, child_pid, status);
+            let si = encode_waitid_siginfo(parent, child_pid, WaitStatus::exited(status));
             // SAFETY: `infop` is the user `siginfo_t*` (non-zero); copy_to_user
             // range-validates the 128-byte write.
             if let Err(errno) = unsafe { copy_to_user(infop, &si) } {

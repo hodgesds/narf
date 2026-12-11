@@ -234,19 +234,15 @@ fn smoke_abi_timer_signal_carries_siginfo() -> TestResult {
 kernel_test_in!("syscall_abi", smoke_abi_timer_signal_carries_siginfo);
 
 /// A tracer sees the siginfo in PTRACE_GETSIGINFO, and the tracee still gets it
-/// when the tracer lets the signal through.
+/// when the tracer lets the signal through and it has to wait, as it is blocked
+/// by then (`ptrace_signal` sends it again with that siginfo).
 fn smoke_abi_timer_signal_survives_ptrace_stop() -> TestResult {
     const VALUE: u64 = 0xabcd;
     struct Detach;
     impl Drop for Detach {
         fn drop(&mut self) {
             crate::ptrace::__test_set_tracer(FAKE_TASK, None);
-            if let Some(state) = crate::ptrace::PTRACE_STATE.lock().as_mut() {
-                state.stopped.remove(&FAKE_TASK);
-                state.stop_signal.remove(&FAKE_TASK);
-                state.stop_payload.remove(&FAKE_TASK);
-                state.last_siginfo.remove(&FAKE_TASK);
-            }
+            crate::jobctl::__test_reset(FAKE_TASK);
         }
     }
     with_setup(|| {
@@ -256,25 +252,22 @@ fn smoke_abi_timer_signal_survives_ptrace_stop() -> TestResult {
         wait_for_overrun()?;
         crate::ptrace::__test_set_tracer(FAKE_TASK, Some(FAKE_TASK + 1));
         let _detach = Detach;
-        if !crate::ptrace::ptrace_intercept_signal(&mut Frame::new(), SIGUSR1) {
+        // Only SIGUSR1 can be taken: the stop is for it.
+        let mask = crate::handlers::signal_mask_of(FAKE_TASK);
+        crate::handlers::set_signal_mask_for_task(FAKE_TASK, !crate::handlers::sig_bit(SIGUSR1));
+        crate::default_signal_delivery(&mut Frame::new(), crate::handlers::SYSCALL_NUM_NONE);
+        crate::handlers::set_signal_mask_for_task(FAKE_TASK, mask);
+        if !crate::ptrace::is_task_ptrace_stopped(FAKE_TASK) {
             return Err("the signal did not stop the tracee");
         }
-        let (seen, payload) = {
-            let state = crate::ptrace::PTRACE_STATE.lock();
-            let state = state.as_ref().ok_or("no ptrace state")?;
-            (
-                state.last_siginfo.get(&FAKE_TASK).copied(),
-                state.stop_payload.get(&FAKE_TASK).copied(),
-            )
-        };
-        let seen = seen.ok_or("the stop has no siginfo")?;
+        let seen =
+            crate::ptrace::__test_last_siginfo(FAKE_TASK).ok_or("the stop has no siginfo")?;
         if check_siginfo(&seen, id, VALUE)? < 3 {
             return Err("the tracer does not see the overrun");
         }
         // The timer runs again. Stop it so that the signal is the tracer's.
         delete(id)?;
-        let payload = payload.ok_or("the stop did not keep the siginfo")?;
-        crate::handlers::hand_back_signal(FAKE_TASK, SIGUSR1, payload);
+        crate::handlers::requeue_signal(FAKE_TASK, FAKE_TASK, SIGUSR1, &seen);
         if take(SIGUSR1) != Some(seen) {
             return Err("the tracee did not get the siginfo that its tracer saw");
         }

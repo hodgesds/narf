@@ -116,15 +116,13 @@ pub struct Task {
     /// Retained identity binding; current-task procfs access and clone snapshot
     /// inheritance do not consult the bootstrap directory or copy image bytes.
     pub(crate) proc_identity: Arc<crate::proc_identity::Identity>,
-    /// Current job-control stop signal, or zero while not stopped.
-    ///
-    /// Linux keeps this state in `signal_struct`; keeping it on the refcounted
-    /// task likewise makes STOP/CONT an allocation-free atomic transition and
-    /// avoids bouncing a sharded B-tree lock between the signalling and target
-    /// CPUs on every stress-ng `wait` iteration.
-    pub(crate) job_stop_signal: AtomicU32,
+    /// `task_struct::jobctl` and the flags of `task_struct::ptrace` that belong
+    /// to it. Only `crate::jobctl` writes it.
+    pub(crate) jobctl: AtomicU32,
     /// `task_struct::exit_code`: what this thread passed to exit(2). The status
-    /// that a wait reports is the process's (`PENDING_TERMINATION`).
+    /// that a wait reports is the process's (`PENDING_TERMINATION`). While the
+    /// thread traps to its tracer: what for, until a wait has reported it, and
+    /// then the signal that the tracer resumes it with.
     pub exit_code: AtomicI32,
     /// This thread's utime/stime (`task_struct::{utime, stime}`), maintained
     /// by the scheduler's exact CPU-time accounting; lock-free to read.
@@ -301,7 +299,7 @@ impl Task {
             futex_pi: crate::futex_pi::TaskPi::new(),
             network_admin: IrqSafeSpinLock::new(None),
             proc_identity: crate::proc_identity::owner(tid),
-            job_stop_signal: AtomicU32::new(0),
+            jobctl: AtomicU32::new(0),
             exit_code: AtomicI32::new(0),
             cputime,
             #[cfg(target_arch = "x86_64")]

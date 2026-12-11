@@ -91,7 +91,7 @@ pub(crate) fn sys_wait4(ctx: &mut dyn TrapContext) {
         if status_ptr != 0 {
             // SAFETY: `status_ptr` non-zero; copy_to_user range-validates
             // and SMAP-brackets the 4-byte write.
-            if unsafe { copy_to_user(status_ptr, &status.to_ne_bytes()) }.is_err() {
+            if unsafe { copy_to_user(status_ptr, &status.wstatus.to_ne_bytes()) }.is_err() {
                 ctx.set_return(errno_ret(EFAULT));
                 return;
             }

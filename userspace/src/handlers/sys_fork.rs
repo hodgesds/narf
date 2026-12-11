@@ -479,12 +479,15 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     #[cfg(not(feature = "container"))]
     let ret = child_pid.raw();
     ctx.set_return(SyscallReturn::ok(ret));
-    crate::ptrace::report_clone_event(ctx, ptrace_trace, child_tid.raw(), ret);
+    const FORK: u32 = Syscall::Fork.raw();
+    const VFORK: u32 = Syscall::Vfork.raw();
+    let nr = u64::from(if vfork { VFORK } else { FORK });
+    crate::ptrace::report_clone_event(ctx, ptrace_trace, child_tid.raw(), ret, nr);
     if vfork {
         crate::handlers::vfork_parent_wait(ctx, child_pid.raw(), parent_pid);
         // The child has committed exec or begun exit, which is the point at
         // which Linux wakes the vfork parent and reports VFORK_DONE.
-        crate::ptrace::report_vfork_done(ctx, child_tid.raw(), ret);
+        crate::ptrace::report_vfork_done(ctx, child_tid.raw(), ret, nr);
     }
 }
 

@@ -1644,6 +1644,43 @@ they do not suppress the child-state publication or wake a blocked waiter less
 promptly. Taking a default stop preserves the interrupted user register file
 verbatim, including when delivery occurs on an interrupt return rather than at
 a syscall boundary.
+Stops and traps follow Linux's `task->jobctl` (`jobctl.rs`). A stop of the
+process makes it pending in every thread; the last thread to stop makes the
+process stopped and tells the parent. SIGCONT takes back pending stop signals and
+ends the stop whether the process blocks, ignores or handles it, and the next
+thread of the process to look at its signals tells the parent
+(`SIGNAL_CLD_MASK`). A stopped thread takes no signal but SIGKILL, which ends
+any stop or trap. A stop signal other than SIGSTOP does not stop a process of an
+orphaned process group. A thread that exits while its process stops counts as
+stopped, a thread created then stops too, and an exec ends the stop.
+Tracing is per thread: `ptrace(2)` takes any thread id, a thread's tracer waits
+for it by that id (`__WALL` for a thread that is not the leader), and the other
+threads of its process are not traced. `PTRACE_SEIZE` attaches without stopping
+the thread; `addr` must be 0 and `data` hold only option bits, or it fails with
+`EIO`, and `PTRACE_O_SUSPEND_SECCOMP` needs `CAP_SYS_ADMIN` (`EPERM`).
+`PTRACE_SETOPTIONS` with an unknown bit is `EINVAL`. `PTRACE_ATTACH` sends
+SIGSTOP. A traced thread does not stop with its process: it traps. A thread of
+`PTRACE_SEIZE` reports that trap as `PTRACE_EVENT_STOP` with the stop signal, or
+with SIGTRAP when the process is not stopped (any more); one of `PTRACE_ATTACH`
+reports the stop signal alone, without siginfo (`PTRACE_GETSIGINFO` is
+`EINVAL`). The tracer's `wait4` reports a trap as `(code << 8) | 0x7f`; `waitid`
+reports `CLD_TRAPPED` with the whole code in `si_status`. When the tracer is a
+thread of the parent's process, the parent gets one SIGCHLD, but its wait still
+finds the process stopped, unless it traces the leader as well.
+`PTRACE_INTERRUPT` (only for `PTRACE_SEIZE`, else `EIO`) makes the thread trap
+wherever it is: on its way back to user mode, or out of a system call it sleeps
+in, which is then restarted as after a signal. A thread already in a trap stays
+there and traps once more after it. `PTRACE_LISTEN` in a `PTRACE_EVENT_STOP`
+keeps the thread stopped but not in a trap the tracer can use, until the group
+stop changes, which traps it again. A child that a thread of `PTRACE_SEIZE`
+creates while its tracer asked for the event (`PTRACE_O_TRACEFORK`, `VFORK`,
+`CLONE`) is seized too and traps with `PTRACE_EVENT_STOP` before it runs; with
+`PTRACE_ATTACH` it gets SIGSTOP instead. A signal that the tracer resumes a
+thread with which is blocked by then, or while SIGKILL is pending, goes back to
+the pending set it came from, with its siginfo. When the tracer exits, or
+detaches, the thread leaves its trap, takes part in a stop of its process, and is
+killed if the tracer had set `PTRACE_O_EXITKILL`. `PTRACE_DETACH` resumes it
+with the signal in `data`, which must be 0 to 64 (`EIO`).
 Explicit stream shutdown publishes the same readiness notification as final
 descriptor close; a peer parked in an infinite poll/epoll wait wakes to
 `POLL_IN|POLL_HUP` and can consume EOF.

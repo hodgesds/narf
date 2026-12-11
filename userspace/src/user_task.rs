@@ -1725,10 +1725,7 @@ mod realtime_park_tests {
 /// resume that lands between the two is not lost.
 fn park_while_stopped(waker: &core::task::Waker) -> bool {
     let tp = crate::handlers::current_task_id();
-    let stopped = || {
-        (crate::handlers::is_task_stopped(tp) || crate::ptrace::is_task_ptrace_stopped(tp))
-            && (crate::handlers::signal_pending_bits(tp) & crate::handlers::sig_bit(9)) == 0
-    };
+    let stopped = || crate::handlers::is_task_stopped(tp);
     if !stopped() {
         return false;
     }
@@ -1768,52 +1765,13 @@ fn park_should_block(
         }
     }
 
-    // Job-control stop (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU): stay parked until
-    // SIGCONT clears the stopped flag; a pending SIGKILL still breaks through.
-    // SIGKILL is signal 9 → pending bit 8 (`sig_bit(9)`, the N-1 convention, see
-    // UNBLOCKABLE_MASK). The bare `1 << 9` this used to be is bit 9 = SIGUSR1,
-    // so a SIGKILL'd stopped task never woke to die until SIGCONT.
-    if crate::handlers::is_task_stopped(task_id)
-        && (crate::handlers::signal_pending_bits(task_id) & crate::handlers::sig_bit(9)) == 0
-    {
-        // A thread parked in a syscall has reached a stop point: count it
-        // toward its group's CLD_STOPPED report (no-op outside a group stop).
-        crate::handlers::group_stop_participate(task_id);
+    // A stop of the process or a trap (`stop_sleep` in the legacy model):
+    // parked until SIGCONT, the tracer or SIGKILL clears the flag and wakes the
+    // signal waker. Armed before the second look, so that a resume between the
+    // two is not lost.
+    if crate::handlers::is_task_stopped(task_id) {
         crate::handlers::register_signal_waker(task_id, waker.clone());
-        return true;
-    }
-
-    // Ptrace-stop: parked for the TRACER, and resumed only by it —
-    // PTRACE_CONT/SYSCALL/SINGLESTEP/DETACH clear the stopped flag and call
-    // `wake_signal`. SIGKILL still breaks through, as for a job-control stop.
-    //
-    // Register the waker BEFORE re-reading the flag: the same arm-then-recheck
-    // every other park below uses, and it matters more here than most.
-    // `enter_ptrace_stopped_inner` publishes the stop report to the tracer and
-    // only THEN parks, so a tracer routinely observes the stop and resumes the
-    // tracee before this loop has run once. With no arm of its own the tracee
-    // fell through to the generic deadline park, whose re-checked wake
-    // condition is "a deliverable signal is pending" — which a ptrace resume
-    // does not set — so that single `wake_signal` was dropped and the tracee
-    // stayed parked on its u64::MAX deadline forever. Linux closes the same
-    // window from the other side, with
-    // `wait_task_inactive(child, __TASK_TRACED|TASK_FROZEN)` in
-    // `ptrace_check_attach`, which holds the tracer until the tracee is really
-    // off the CPU.
-    //
-    // Symptom: `strace <cmd>` hung with its trace ending at
-    // "--- stopped by SIGSTOP ---". strace's startup handshake is TRACEME +
-    // raise(SIGSTOP) in the forked child so the tracer can set options before
-    // the execve; losing that one wake strands the child there. A
-    // PTRACE_SYSCALL stepping loop showed the other face of it, stops that
-    // never advanced to the next syscall. Both were intermittent, because both
-    // are a race.
-    if crate::ptrace::is_task_ptrace_stopped(task_id)
-        && (crate::handlers::signal_pending_bits(task_id) & crate::handlers::sig_bit(9)) == 0
-    {
-        crate::handlers::register_signal_waker(task_id, waker.clone());
-        if !crate::ptrace::is_task_ptrace_stopped(task_id) {
-            // Resumed in the check→register window.
+        if !crate::handlers::is_task_stopped(task_id) {
             crate::handlers::drop_signal_waker(task_id);
             uc.sleep_deadline_ns.store(0, Ordering::Release);
             return false;
@@ -2326,6 +2284,69 @@ pub(crate) fn own_stack_wait(
     }
 }
 
+/// Sleep in a stop, `TASK_STOPPED` or `TASK_TRACED`, until none of `flags`
+/// ([`crate::jobctl::STOPPED`], [`crate::jobctl::TRACED`]) is set for the
+/// running thread any more: SIGCONT, its tracer or SIGKILL ends it. Whoever
+/// clears the flag wakes the thread's signal waker, which is armed before each
+/// look. A freeze stops the thread here too.
+///
+/// On its own kernel stack the thread returns here when the stop is over. In
+/// the legacy model the stop parks the task and it goes back to user mode from
+/// its saved registers, without returning. False if there is no stack to sleep
+/// on, as in the test harness: the stop stays.
+#[track_caller]
+pub(crate) fn stop_sleep(ctx: &mut dyn crate::syscall::TrapContext, flags: u32) -> bool {
+    let task = crate::handlers::current_task_id();
+    let stopped = || crate::jobctl::flags(task) & flags != 0;
+    if !stopped() {
+        return true;
+    }
+    let Some(uctx) = current_user_task() else {
+        return false;
+    };
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if narf_scheduler::stackful::user_own_stack_enabled() {
+        let Some(waker) = narf_scheduler::stackful::current_stackful_waker() else {
+            return false;
+        };
+        loop {
+            refrigerator(uctx);
+            crate::handlers::register_signal_waker(task, waker.clone());
+            if !stopped() {
+                crate::handlers::drop_signal_waker(task);
+                return true;
+            }
+            // SAFETY: in kernel mode on this task's own stack, as
+            // `current_stackful_waker` showed; the context's fields are atomics.
+            unsafe {
+                (*uctx).park_site.store(
+                    core::panic::Location::caller() as *const _ as usize,
+                    Ordering::Relaxed,
+                );
+                (*uctx).parked_in_syscall.store(true, Ordering::Release);
+                narf_scheduler::stackful::yield_current_stackful();
+                (*uctx).parked_in_syscall.store(false, Ordering::Release);
+                (*uctx).park_site.store(0, Ordering::Relaxed);
+            }
+            // A resume by kernel_switch does not publish the task's context.
+            install_current(uctx);
+        }
+    }
+    let Some(hook) = yield_hook() else {
+        return false;
+    };
+    // SAFETY: the running task's own context. The hook hands the task to the
+    // executor, whose poll keeps it parked while it is stopped
+    // (`park_while_stopped`) and then resumes user mode from `state`.
+    unsafe {
+        let uc = &*uctx;
+        uc.sleep_deadline_ns.store(u64::MAX, Ordering::Release);
+        ctx.save_user_state(uc.state.get() as *mut u8);
+        *uc.exit_reason.get() = EXIT_REASON_YIELDED;
+        hook(uctx)
+    }
+}
+
 /// `__refrigerator`: park the current own-stack task in place while the
 /// freezer runs. Only [`narf_power::freezer::thaw_processes`] ends it; any
 /// other wake finds the task still frozen. A no-op outside a freeze or
@@ -2609,11 +2630,15 @@ pub fn __test_clear_execve_hook() {
 //
 // Mirror of the `BYTE_RING_WAKER` pattern in narf-input.
 
-/// fn(parent_id: u64, want_pid: i64, status_ptr: u64) -> i64
-///   Returns reaped child pid (> 0) if a matching entry was drained
-///   from the pending-exits queue, or 0 if the queue is empty.
-pub type WaitChildCheckFn =
-    fn(parent_id: u64, want_pid: i64, options: u32, out_status: *mut i32) -> i64;
+/// fn(parent_id: u64, want_pid: i64, options: u32, out_status) -> i64
+///   Returns the child pid (> 0) of a matching exit, stop, trap or continue,
+///   which it writes to `out_status`, or 0 if there is none.
+pub type WaitChildCheckFn = fn(
+    parent_id: u64,
+    want_pid: i64,
+    options: u32,
+    out_status: *mut crate::handlers::WaitStatus,
+) -> i64;
 
 static WAIT_CHILD_CHECK_FN: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -2629,7 +2654,7 @@ pub fn call_wait_child_check(
     parent_id: u64,
     want_pid: i64,
     options: u32,
-    out_status: *mut i32,
+    out_status: *mut crate::handlers::WaitStatus,
 ) -> i64 {
     let p = WAIT_CHILD_CHECK_FN.load(Ordering::Acquire);
     if p.is_null() {
@@ -3632,7 +3657,7 @@ impl core::future::Future for UserTaskFuture {
             // parent's TaskId (`current_task_id()`) into PARENT_OF and
             // PENDING_EXITS, so the lookup key must also be the TaskId.
             let task_pid = crate::handlers::current_task_id();
-            let mut child_status = 0i32;
+            let mut child_status = crate::handlers::WaitStatus::default();
             let reaped = call_wait_child_check(task_pid, want_pid, wait_options, &mut child_status);
             if reaped > 0 {
                 // Reap succeeded — write the wstatus (wait4) or
@@ -3673,7 +3698,7 @@ impl core::future::Future for UserTaskFuture {
                 // Double-check after registering (race: child exits
                 // between the reap check above and registering here).
                 register_wait_child_waker(task_pid, cx.waker().clone());
-                let mut child_status2 = 0i32;
+                let mut child_status2 = crate::handlers::WaitStatus::default();
                 let reaped2 =
                     call_wait_child_check(task_pid, want_pid, wait_options, &mut child_status2);
                 if reaped2 > 0 {
@@ -4371,7 +4396,7 @@ impl core::future::Future for UserTaskFuture {
             // parent's TaskId (`current_task_id()`) into PARENT_OF and
             // PENDING_EXITS, so the lookup key must also be the TaskId.
             let task_pid = crate::handlers::current_task_id();
-            let mut child_status = 0i32;
+            let mut child_status = crate::handlers::WaitStatus::default();
             let reaped = call_wait_child_check(task_pid, want_pid, wait_options, &mut child_status);
             if reaped > 0 {
                 let is_waitid = this.task.uctx.wait_child_is_waitid.load(Ordering::Acquire);
@@ -4405,7 +4430,7 @@ impl core::future::Future for UserTaskFuture {
                     .store(false, Ordering::Release);
             } else {
                 register_wait_child_waker(task_pid, cx.waker().clone());
-                let mut child_status2 = 0i32;
+                let mut child_status2 = crate::handlers::WaitStatus::default();
                 let reaped2 =
                     call_wait_child_check(task_pid, want_pid, wait_options, &mut child_status2);
                 if reaped2 > 0 {

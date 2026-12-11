@@ -28,13 +28,33 @@
 //! `ptrace_traceme`: attaching to a process that already has a tracer,
 //! TRACEME when already traced, and attaching to yourself.
 
+//!
+//! ## Model
+//!
+//! Tracing is per thread, as on Linux: a thread has at most one tracer, which
+//! is a thread too, and only that thread may make requests about it. The
+//! registry is keyed by the tracee's thread id in the outer pid namespace and
+//! names the tracer the same way. Whether a thread is traced, seized, in a
+//! trap or listening lives in its job-control word ([`crate::jobctl`]), which
+//! also holds the stops of its process. A thread traps in [`ptrace_stop`] and
+//! sleeps there, on its own kernel stack, until its tracer resumes it.
+//!
+//! Linux references (v7.1-rc5, ecd997b0189a): kernel/ptrace.c
+//! (`ptrace_attach`, `ptrace_traceme`, `ptrace_check_attach`,
+//! `ptrace_freeze_traced`, `ptrace_resume`, `ptrace_request`, `__ptrace_unlink`,
+//! `exit_ptrace`), kernel/signal.c (`ptrace_stop`, `ptrace_do_notify`,
+//! `ptrace_notify`, `do_jobctl_trap`, `ptrace_signal`), include/linux/ptrace.h
+//! (`ptrace_event`, `ptrace_init_task`), include/linux/ptrace.h and
+//! kernel/entry/syscall-common.c (`ptrace_report_syscall`),
+//! arch/x86/kernel/ptrace.c and arch/arm64/kernel/ptrace.c.
+
 use crate::errno::to_ret as errno_ret;
 use crate::errno::*;
-use crate::handlers::{
-    copy_from_user, copy_to_user, current_task_id, push_stopcont_report, raise_signal_pending,
-};
+use crate::handlers::{copy_from_user, copy_to_user, current_task_id};
+use crate::jobctl;
 use crate::syscall::{SyscallReturn, TrapContext};
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::RemoteBuf;
@@ -60,6 +80,18 @@ pub const PTRACE_GETEVENTMSG: u64 = 0x4201;
 pub const PTRACE_GETSIGINFO: u64 = 0x4202;
 pub const PTRACE_GETREGSET: u64 = 0x4204;
 pub const PTRACE_SETREGSET: u64 = 0x4205;
+/// Attach without stopping the tracee, which then reports its group stops
+/// as PTRACE_EVENT_STOP.
+pub const PTRACE_SEIZE: u64 = 0x4206;
+/// Trap a seized tracee wherever it is.
+pub const PTRACE_INTERRUPT: u64 = 0x4207;
+/// Leave a seized tracee in its group stop, but have it trap again when the
+/// stop changes.
+pub const PTRACE_LISTEN: u64 = 0x4208;
+
+/// The event of the traps of a seized tracee that are not about a signal:
+/// a group stop, its end, PTRACE_INTERRUPT.
+pub const PTRACE_EVENT_STOP: u32 = 128;
 
 /// `NT_PRSTATUS` regset id used with PTRACE_GETREGSET/SETREGSET; the
 /// payload is a `user_regs_struct`.
@@ -93,16 +125,6 @@ pub const PTRACE_O_TRACEVFORKDONE: u64 = 0x20;
 pub const PTRACE_O_TRACEEXIT: u64 = 0x40;
 pub const PTRACE_O_SUSPEND_SECCOMP: u64 = 1 << 21;
 
-/// `PT_SUSPEND_SECCOMP`: the task's tracer suspended its seccomp filters
-/// (CRIU checkpointing a sandboxed process). `__secure_computing` returns 0
-/// for such a task without running any filter.
-pub fn seccomp_suspended(task: u64) -> bool {
-    if PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    let pid = tid_to_pid(task);
-    get_task_tracer(pid).is_some() && ptrace_options(pid) & PTRACE_O_SUSPEND_SECCOMP != 0
-}
 pub const PTRACE_EVENT_EXIT: u32 = 6;
 pub const PTRACE_O_EXITKILL: u64 = 1 << 20;
 pub const PTRACE_EVENT_FORK: u32 = 1;
@@ -129,49 +151,6 @@ const SIGSTOP: u32 = 19;
 /// with EINVAL; see PTRACE_SETOPTIONS below for why silently storing
 /// unknown bits is worse than rejecting them.
 pub const PTRACE_O_MASK: u64 = 0x0000_00ff | (1 << 20) | (1 << 21);
-
-/// `kernel/ptrace.c::ptrace_check_attach`:
-///
-/// ```text
-/// static int ptrace_check_attach(struct task_struct *child, bool ignore_state)
-/// {
-///    int ret = -ESRCH;
-///    ...
-///    if (child->ptrace && child->parent == current) {
-///        if (ignore_state || ptrace_freeze_traced(child))
-///            ret = 0;
-///    }
-///    ...
-///    return ret;
-/// }
-/// ```
-///
-/// "you are not this process's tracer" is **ESRCH**, not EPERM — and
-/// `SYSCALL_DEFINE4(ptrace)` calls this before `arch_ptrace()`, so it
-/// outranks a bad request code (EIO) and a faulting pointer (EFAULT).
-///
-/// The distinction is load-bearing. A tracer races the tracee's exit on
-/// every single request: strace and gdb read ESRCH as "the tracee died
-/// or left its ptrace-stop", go reap it with waitpid, and carry on. They
-/// report EPERM to the user as a fatal "Operation not permitted" and
-/// abandon the session. Answering EPERM for a tracee that merely exited
-/// turns a routine race into a hard failure.
-const ESRCH_NOT_TRACER: u64 = wire::ESRCH as u64;
-
-/// Per-tracee syscall-stop phase. A PTRACE_SYSCALL resume arms the
-/// tracee to stop at the *next* syscall boundary; the boundary toggles
-/// entry → exit → (disarmed).
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
-pub enum SyscallStopPhase {
-    /// Not tracing syscalls (PTRACE_CONT or never armed).
-    #[default]
-    None,
-    /// Armed by PTRACE_SYSCALL — stop at the next syscall ENTRY.
-    Entry,
-    /// Stopped at entry (or resumed past it) — stop at the matching EXIT.
-    Exit,
-}
-
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
@@ -225,60 +204,164 @@ pub struct user_regs_struct {
     pub pstate: u64,
 }
 
-/// A dequeued signal's siginfo.
-pub type StopPayload = crate::handlers::QueuedSiginfo;
+/// Where a thread is when it traps, which decides what its registers show:
+/// Linux's `pt_regs` at that point, where NARF's saved user state differs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum At {
+    /// Not in a system call: interrupted, or about to run its first
+    /// instruction. `orig_ax` is -1.
+    User,
+    /// At the entry of system call `nr` (`ptrace_report_syscall_entry`): `ax`
+    /// is -ENOSYS on x86_64.
+    Entry(u64),
+    /// At the seccomp stop of `nr`, which comes after the entry stop.
+    Seccomp(u64),
+    /// In system call `nr`, at an event: `ax` is still -ENOSYS on x86_64, as
+    /// the result is stored only when the call returns.
+    InCall(u64),
+    /// System call `nr` has returned, and the context holds its result.
+    Returned(u64),
+    /// System call `nr` was interrupted and its state rewound to run it again;
+    /// x86_64 Linux has it past the instruction with `ax` = the restart errno,
+    /// of the kind `crate::user_task::SYSCALL_RESTART_*`. AArch64 Linux has it
+    /// rewound, as NARF does.
+    Restart(u64, u32),
+}
+
+/// What a trap's registers show where the saved user state does not.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RegView {
+    /// `orig_ax`: the system call, or -1. AArch64 has it in its own regset.
+    orig: u64,
+    /// `ax` (`x0`), if it is not the saved one.
+    ret: Option<u64>,
+    /// The saved instruction pointer is this far before the one shown.
+    rewound: u64,
+    /// The trap is at a system call: `PTRACE_GET_SYSCALL_INFO` reports it, and
+    /// AArch64 shows the direction in `x7`.
+    syscall: Option<SyscallStop>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SyscallStop {
+    Entry,
+    Exit,
+    Seccomp,
+}
+
+/// `ERESTARTSYS` and its siblings, which a tracer sees in `ax` while a
+/// system call waits to be restarted.
+#[cfg(target_arch = "x86_64")]
+const ERESTARTSYS: u64 = 512;
+#[cfg(target_arch = "x86_64")]
+const ERESTARTNOINTR: u64 = 513;
+#[cfg(target_arch = "x86_64")]
+const ERESTARTNOHAND: u64 = 514;
+#[cfg(target_arch = "x86_64")]
+const ERESTART_RESTARTBLOCK: u64 = 516;
+
+/// `ax` from the entry of a system call until it returns. x86_64's entry stores
+/// -ENOSYS there (`pushq $-ENOSYS`); AArch64 keeps the first argument in `x0`,
+/// as in `orig_x0`.
+#[cfg(target_arch = "x86_64")]
+const IN_CALL_RET: Option<u64> = Some((ENOSYS as u64).wrapping_neg());
+#[cfg(not(target_arch = "x86_64"))]
+const IN_CALL_RET: Option<u64> = None;
+
+/// Length of the system-call instruction that a restart runs again: `syscall`
+/// and `int 0x80`.
+#[cfg(target_arch = "x86_64")]
+const SYSCALL_INSN_LEN: u64 = 2;
+
+impl RegView {
+    const USER: RegView = RegView {
+        orig: u64::MAX,
+        ret: None,
+        rewound: 0,
+        syscall: None,
+    };
+
+    fn of(ctx: &dyn TrapContext, at: At) -> Self {
+        let result = || ctx.pending_return().map(|ret| ret.user_rax());
+        match at {
+            At::User => RegView::USER,
+            At::Entry(nr) => RegView {
+                orig: nr,
+                ret: IN_CALL_RET,
+                syscall: Some(SyscallStop::Entry),
+                ..RegView::default()
+            },
+            At::Seccomp(nr) => RegView {
+                orig: nr,
+                ret: IN_CALL_RET,
+                syscall: Some(SyscallStop::Seccomp),
+                ..RegView::default()
+            },
+            At::InCall(nr) => RegView {
+                orig: nr,
+                ret: IN_CALL_RET,
+                ..RegView::default()
+            },
+            At::Returned(nr) => RegView {
+                orig: nr,
+                ret: result(),
+                syscall: Some(SyscallStop::Exit),
+                ..RegView::default()
+            },
+            // arm64's `do_signal` rewinds the call before `get_signal`, and
+            // forgets it: the tracer sees the state that runs it again.
+            #[cfg(not(target_arch = "x86_64"))]
+            At::Restart(..) => RegView::USER,
+            #[cfg(target_arch = "x86_64")]
+            At::Restart(nr, kind) => RegView {
+                orig: nr,
+                ret: Some(
+                    match kind {
+                        crate::user_task::SYSCALL_RESTART_NOINTR => ERESTARTNOINTR,
+                        crate::user_task::SYSCALL_RESTART_RESTARTBLOCK => ERESTART_RESTARTBLOCK,
+                        _ if crate::handlers::is_restartable_syscall(nr as u32) => ERESTARTSYS,
+                        _ => ERESTARTNOHAND,
+                    }
+                    .wrapping_neg(),
+                ),
+                rewound: SYSCALL_INSN_LEN,
+                syscall: None,
+            },
+        }
+    }
+}
+
+/// The ptrace state of one traced thread (`task_struct`'s ptrace fields).
+#[derive(Debug, Default, Clone)]
+pub struct Tracee {
+    /// `parent`: the thread that traces it, by its outer thread id.
+    pub tracer: u64,
+    /// `ptrace`'s option bits (PTRACE_SETOPTIONS, or PTRACE_SEIZE's).
+    pub options: u64,
+    /// `SYSCALL_TRACE`: PTRACE_SYSCALL resumed it, so it traps at the entry and
+    /// the exit of its system calls.
+    pub trace_syscalls: bool,
+    /// The system call it is in, from its entry until it returns: a tracer
+    /// that resumes it at the entry with PTRACE_SYSCALL gets the exit.
+    pub in_syscall: Option<u64>,
+    /// `last_siginfo`: the siginfo of its trap, while it is in one.
+    pub siginfo: Option<[u8; 128]>,
+    /// `ptrace_message`: what PTRACE_GETEVENTMSG reads.
+    pub message: u64,
+    /// The registers of its trap.
+    view: RegView,
+}
 
 #[derive(Debug, Default)]
 pub struct PtraceRegistry {
-    /// Maps tracee Process ID -> tracer Process ID
-    pub tracers: BTreeMap<u64, u64>,
-    /// Maps tracee Process ID -> whether the tracee is stopped for ptrace
-    pub stopped: BTreeMap<u64, bool>,
-    /// Maps tracee Process ID -> signal that stopped the tracee
-    pub stop_signal: BTreeMap<u64, u32>,
-    /// Maps tracee Process ID -> signal bypass mask (signal number -> bypass)
-    pub signal_bypass: BTreeMap<u64, u64>,
-    /// Maps tracee Process ID -> the siginfo of the signal its current
-    /// signal-delivery stop dequeued, redelivered with it if the tracer
-    /// resumes with the same signal.
-    pub stop_payload: BTreeMap<u64, StopPayload>,
-    /// Maps tracee Process ID -> next syscall-stop phase (PTRACE_SYSCALL).
-    pub syscall_stop: BTreeMap<u64, SyscallStopPhase>,
-    /// Maps tracee Process ID -> PTRACE_SETOPTIONS bitset (TRACESYSGOOD, ...).
-    pub options: BTreeMap<u64, u64>,
-    /// Maps tracee Process ID -> orig_rax captured at the last syscall
-    /// ENTRY-stop, so the matching EXIT-stop reports the syscall number
-    /// (state.rax holds the return value by then, not the number).
-    pub orig_rax: BTreeMap<u64, u64>,
-    /// Maps tracee Process ID -> the `rax` a tracer must observe at the
-    /// CURRENT syscall-stop, which is not the `rax` the tracee resumes with.
-    ///
-    /// Linux stamps the two stops differently
-    /// (`arch/x86/entry/entry_64.S`):
-    ///
-    /// ```text
-    /// pushq   %rax                    /* pt_regs->orig_ax */
-    /// PUSH_AND_CLEAR_REGS rax=$-ENOSYS
-    /// ```
-    ///
-    /// so an entry-stop shows -ENOSYS and only the exit-stop shows the result.
-    /// Neither value can ride in the TRACEE's saved state: at entry it must
-    /// keep the syscall number so a resumed dispatch still works, and at exit
-    /// the folded result is not in the snapshot yet (the asm stores it after
-    /// the dispatcher returns). Set only by the syscall-stop path and cleared
-    /// by a signal-stop and by every resume, so a tracer never reads a stale
-    /// one.
-    pub stop_rax: BTreeMap<u64, u64>,
-    /// Maps tracee Process ID -> `ptrace_message`, the PTRACE_GETEVENTMSG
-    /// value of its last event stop.
-    pub event_msg: BTreeMap<u64, u64>,
-    /// Maps tracee Process ID -> `last_siginfo` of its current stop, what
-    /// PTRACE_GETSIGINFO copies out. Absent while running.
-    pub last_siginfo: BTreeMap<u64, [u8; 128]>,
+    /// Tracee thread id -> its state.
+    pub tracees: BTreeMap<u64, Tracee>,
 }
 
+/// The registry. Lock order: after `TASKLIST`, before the stop lock of a
+/// process ([`crate::jobctl`]). Nothing is woken with it held.
 pub static PTRACE_STATE: IrqSafeSpinLock<Option<PtraceRegistry>> = IrqSafeSpinLock::new(None);
-/// Exact number of entries in `PtraceRegistry::tracers`. The syscall entry/
+/// Exact number of entries in `PtraceRegistry::tracees`. The syscall entry/
 /// exit hooks consult this before task-id translation or taking the registry
 /// lock, making ptrace-disabled syscall dispatch a single atomic read.
 static PTRACE_TRACEES: AtomicUsize = AtomicUsize::new(0);
@@ -306,138 +389,147 @@ pub fn ptrace_init() {
     PTRACE_TRACEES.store(0, Ordering::Release);
 }
 
-/// Drop every per-tracee row of `pid` (not the `tracers` link itself).
-fn forget_tracee_state(r: &mut PtraceRegistry, pid: u64) {
-    r.stopped.remove(&pid);
-    r.stop_signal.remove(&pid);
-    r.signal_bypass.remove(&pid);
-    r.syscall_stop.remove(&pid);
-    r.options.remove(&pid);
-    r.orig_rax.remove(&pid);
-    r.stop_rax.remove(&pid);
-    r.event_msg.remove(&pid);
-    r.last_siginfo.remove(&pid);
-    r.stop_payload.remove(&pid);
+/// Is anybody traced? Without a lock, for paths that all tasks take.
+pub(crate) fn any_tracees() -> bool {
+    PTRACE_TRACEES.load(Ordering::Acquire) != 0
+}
+
+/// Run `f` on the row of tracee `key`.
+fn with_row<R>(key: u64, f: impl FnOnce(&mut Tracee) -> R) -> Option<R> {
+    if !any_tracees() {
+        return None;
+    }
+    PTRACE_STATE.lock().as_mut()?.tracees.get_mut(&key).map(f)
+}
+
+fn row_of(key: u64) -> Option<Tracee> {
+    with_row(key, |row| row.clone())
+}
+
+fn link(r: &mut PtraceRegistry, key: u64, row: Tracee) {
+    if r.tracees.insert(key, row).is_none() {
+        PTRACE_TRACEES.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn unlink(r: &mut PtraceRegistry, key: u64) -> Option<Tracee> {
+    let row = r.tracees.remove(&key)?;
+    PTRACE_TRACEES.fetch_sub(1, Ordering::Release);
+    Some(row)
+}
+
+/// `PT_SUSPEND_SECCOMP`: the task's tracer suspended its seccomp filters
+/// (CRIU checkpointing a sandboxed process). `__secure_computing` returns 0
+/// for such a task without running any filter.
+pub fn seccomp_suspended(task: u64) -> bool {
+    ptrace_options(tid_to_pid(task)) & PTRACE_O_SUSPEND_SECCOMP != 0
+}
+
+fn ptrace_options(key: u64) -> u64 {
+    with_row(key, |row| row.options).unwrap_or(0)
 }
 
 /// The thread `from` of process `pid` execs and goes on as the group leader,
-/// under the process's id. Its tracer and stop state go along, and so does its
+/// under the process's id. Its tracer and trap state go along, and so does its
 /// place as a tracer of others. The old leader is gone without a report, as in
 /// `de_thread`, whether it was traced or not.
 pub(crate) fn exec_transfer(from: u64, pid: u64) {
-    fn rename<V>(rows: &mut BTreeMap<u64, V>, from: u64, to: u64) {
-        if let Some(row) = rows.remove(&from) {
-            rows.insert(to, row);
-        }
-    }
-    if from == pid || PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
+    if from == pid || !any_tracees() {
         return;
     }
     let mut g = PTRACE_STATE.lock();
     let Some(r) = g.as_mut() else {
         return;
     };
-    let before = r.tracers.len();
-    r.tracers.remove(&pid);
-    forget_tracee_state(r, pid);
-    rename(&mut r.tracers, from, pid);
-    rename(&mut r.stopped, from, pid);
-    rename(&mut r.stop_signal, from, pid);
-    rename(&mut r.signal_bypass, from, pid);
-    rename(&mut r.syscall_stop, from, pid);
-    rename(&mut r.options, from, pid);
-    rename(&mut r.orig_rax, from, pid);
-    rename(&mut r.stop_rax, from, pid);
-    rename(&mut r.event_msg, from, pid);
-    rename(&mut r.last_siginfo, from, pid);
-    rename(&mut r.stop_payload, from, pid);
-    PTRACE_TRACEES.fetch_sub(before - r.tracers.len(), Ordering::Release);
-    for tracer in r.tracers.values_mut().filter(|tracer| **tracer == from) {
-        *tracer = pid;
+    let _ = unlink(r, pid);
+    if let Some(row) = unlink(r, from) {
+        link(r, pid, row);
+    }
+    for row in r.tracees.values_mut().filter(|row| row.tracer == from) {
+        row.tracer = pid;
     }
 }
 
-/// Is anybody traced? Without a lock, for paths that all tasks take.
-pub(crate) fn any_tracees() -> bool {
-    PTRACE_TRACEES.load(Ordering::Acquire) != 0
-}
-
-/// Retire every ptrace row of `pid` as a tracee, and as a tracer if it still is one.
+/// Retire `pid` as a tracee and as a tracer: its task is gone.
 ///
-/// PIDs are recycled, so leaving a dead tracee in `tracers` makes the next
-/// owner of that PID look already traced and turns PTRACE_TRACEME into EPERM.
+/// Thread ids are recycled, so leaving a dead tracee in the registry makes the
+/// next owner of that id look traced already and turns PTRACE_TRACEME into
+/// EPERM.
 pub(crate) fn release_process(pid: u64) {
+    if !any_tracees() {
+        return;
+    }
     if let Some(r) = PTRACE_STATE.lock().as_mut() {
-        if r.tracers.remove(&pid).is_some() {
-            PTRACE_TRACEES.fetch_sub(1, Ordering::Release);
-        }
-        forget_tracee_state(r, pid);
+        let _ = unlink(r, pid);
     }
-    if any_tracees() {
-        detach_all(pid);
-    }
+    detach_all(pid);
 }
 
-/// `exit_ptrace`: the thread `task` exits. Its tracees run on without a tracer.
+/// `exit_ptrace`: the thread `task` exits. Its tracees run on without a
+/// tracer, or die if it asked for that with PTRACE_O_EXITKILL.
 pub(crate) fn exit_ptrace(task: u64) {
     detach_all(tid_to_pid(task));
 }
 
-/// Detach and wake the tracees of `tracer`, so that they do not remain parked
-/// forever — or, for a tracee whose tracer set `PTRACE_O_EXITKILL`, kill it
-/// (`exit_ptrace` → `__ptrace_detach` sends SIGKILL when `PT_EXITKILL` is set).
 fn detach_all(tracer: u64) {
-    let tracees: alloc::vec::Vec<(u64, bool)> = {
+    let mut tracees = Vec::new();
+    let mut wakes = Vec::new();
+    {
         let mut g = PTRACE_STATE.lock();
         let Some(r) = g.as_mut() else {
             return;
         };
-        let tracees: alloc::vec::Vec<(u64, bool)> = r
-            .tracers
+        let keys: Vec<u64> = r
+            .tracees
             .iter()
-            .filter(|(_, &t)| t == tracer)
-            .map(|(&tracee, _)| {
-                let kill = r.options.get(&tracee).copied().unwrap_or(0) & PTRACE_O_EXITKILL != 0;
-                (tracee, kill)
-            })
+            .filter(|(_, row)| row.tracer == tracer)
+            .map(|(&key, _)| key)
             .collect();
-        for (tracee, _) in &tracees {
-            r.tracers.remove(tracee);
-            forget_tracee_state(r, *tracee);
+        for key in keys {
+            let Some(row) = unlink(r, key) else {
+                continue;
+            };
+            let task = pid_to_tid(key);
+            wakes.push(jobctl::detach(task, None));
+            tracees.push((task, row.options & PTRACE_O_EXITKILL != 0));
         }
-        PTRACE_TRACEES.fetch_sub(tracees.len(), Ordering::Release);
-        tracees
-    };
-
-    for (tracee, kill) in tracees {
-        let tid = pid_to_tid(tracee);
+    }
+    for wake in wakes {
+        wake.fire();
+    }
+    for (task, kill) in tracees {
+        // `__ptrace_detach`: `if (unlikely(p->ptrace & PT_EXITKILL))
+        // send_sig_info(SIGKILL, SEND_SIG_PRIV, p);`
         if kill {
-            let info = crate::handlers::GroupSigInfo::Kernel;
-            let _ = crate::handlers::raise_thread_signal(tid, 9, info);
+            let _ = crate::handlers::raise_thread_signal(
+                task,
+                9,
+                crate::handlers::GroupSigInfo::Kernel,
+            );
         }
-        crate::user_task::with_user_task_ctx(tid, |uc| {
-            uc.sleep_deadline_ns.store(0, Ordering::Release);
-        });
-        crate::handlers::wake_signal(tid);
     }
 }
 
+/// The tracer of tracee `child_pid` (an outer thread id), by its outer
+/// thread id.
 pub fn get_task_tracer(child_pid: u64) -> Option<u64> {
-    if PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
-        return None;
-    }
-    let g = PTRACE_STATE.lock();
-    g.as_ref()?.tracers.get(&child_pid).copied()
+    with_row(child_pid, |row| row.tracer)
 }
 
 /// The TASK id of the tracer of `task` (a task id), if it is traced —
 /// `current->ptrace` plus the tracer, which the exec credential step needs
 /// for `ptracer_capable`.
 pub(crate) fn tracer_task_of(task: u64) -> Option<u64> {
-    if PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
-        return None;
-    }
     get_task_tracer(tid_to_pid(task)).map(pid_to_tid)
+}
+
+/// Wake the tracer of `task` from PTRACE_ATTACH, which waits for a stopped
+/// tracee to trap (`JOBCTL_TRAPPING`).
+pub(crate) fn wake_tracer_of(task: u64) {
+    if let Some(tracer) = tracer_task_of(task) {
+        crate::handlers::wake_signal(tracer);
+        narf_scheduler::kick_task(tracer);
+    }
 }
 
 /// Test-only: make `tracer` (a task id) the tracer of `tracee` (a task id),
@@ -445,421 +537,420 @@ pub(crate) fn tracer_task_of(task: u64) -> Option<u64> {
 /// `PTRACE_TRACEES` exact, as every real attach/detach does.
 #[doc(hidden)]
 pub fn __test_set_tracer(tracee: u64, tracer: Option<u64>) {
-    let mut g = PTRACE_STATE.lock();
-    let r = g.get_or_insert_with(PtraceRegistry::default);
-    let key = tid_to_pid(tracee);
-    let had = r.tracers.remove(&key).is_some();
-    if had {
-        PTRACE_TRACEES.fetch_sub(1, Ordering::Release);
+    if tracer.is_some() && crate::task::task_get(tracee).is_none() {
+        let pid = crate::handlers::task_to_pid_raw(tracee).unwrap_or(tracee);
+        let _ = crate::task::Task::new_registered(tracee, pid);
     }
-    if let Some(t) = tracer {
-        r.tracers.insert(key, tid_to_pid(t));
-        PTRACE_TRACEES.fetch_add(1, Ordering::Release);
+    let wakes = {
+        let mut g = PTRACE_STATE.lock();
+        let r = g.get_or_insert_with(PtraceRegistry::default);
+        let key = tid_to_pid(tracee);
+        let _ = unlink(r, key);
+        match tracer {
+            Some(t) => {
+                let row = Tracee {
+                    tracer: tid_to_pid(t),
+                    view: RegView::USER,
+                    ..Tracee::default()
+                };
+                link(r, key, row);
+                jobctl::attach(tracee, false).1
+            }
+            None => jobctl::detach(tracee, None),
+        }
+    };
+    wakes.fire();
+}
+
+/// Test-only: `tracee` is in a trap, or is not, as `ptrace_check_attach`
+/// wants it. A task the registry does not know is made known first.
+#[doc(hidden)]
+pub fn __test_set_tracee_stopped(tracee: u64, stopped: bool) {
+    if crate::task::task_get(tracee).is_none() {
+        let pid = crate::handlers::task_to_pid_raw(tracee).unwrap_or(tracee);
+        let _ = crate::task::Task::new_registered(tracee, pid);
+    }
+    if stopped {
+        jobctl::__test_update(tracee, 0, jobctl::PTRACED | jobctl::TRACED);
+    } else {
+        jobctl::__test_update(tracee, jobctl::TRACED | jobctl::LISTENING, 0);
     }
 }
 
+/// Test-only: the siginfo of the trap that `tracee` (a task id) is in.
+#[doc(hidden)]
+pub fn __test_last_siginfo(tracee: u64) -> Option<[u8; 128]> {
+    with_row(tid_to_pid(tracee), |row| row.siginfo).flatten()
+}
+
+/// Test-only: the tracer of `tracee` (a task id) resumed it with
+/// PTRACE_SYSCALL.
+#[doc(hidden)]
+pub fn __test_trace_syscalls(tracee: u64) -> bool {
+    with_row(tid_to_pid(tracee), |row| row.trace_syscalls).unwrap_or(false)
+}
+
+/// Is the tracee `child_pid` (an outer thread id) traced?
 pub fn is_task_traced(child_pid: u64) -> bool {
     get_task_tracer(child_pid).is_some()
 }
 
+/// `current->ptrace` for the thread `task`: without a lock.
+#[inline]
+pub(crate) fn is_traced(task: u64) -> bool {
+    any_tracees() && jobctl::flags(task) & jobctl::PTRACED != 0
+}
+
+/// `task_is_traced`: `task` is in a trap.
 pub fn is_task_ptrace_stopped(task_id: u64) -> bool {
-    if PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    let g = PTRACE_STATE.lock();
-    let pid = tid_to_pid(task_id);
-    g.as_ref()
-        .and_then(|r| r.stopped.get(&pid).copied())
-        .unwrap_or(false)
+    jobctl::flags(task_id) & jobctl::TRACED != 0
 }
 
-/// Test-only counterpart to delivering a ptrace-stop signal.  The ABI-only
-/// tests intentionally do not run a tracee through the full signal-return
-/// path, but every request other than `PTRACE_KILL` still has to satisfy
-/// Linux's `ptrace_check_attach()` stopped-state rule.
-#[doc(hidden)]
-pub fn __test_set_tracee_stopped(tracee: u64, stopped: bool) {
-    let mut g = PTRACE_STATE.lock();
-    let r = g.get_or_insert_with(PtraceRegistry::default);
-    let pid = tid_to_pid(tracee);
-    if stopped {
-        r.stopped.insert(pid, true);
-    } else {
-        r.stopped.remove(&pid);
-    }
-}
-
-/// Linux's `ptrace_check_attach(child, ignore_state)`, after the caller's pid
-/// namespace has resolved `pid`.  Besides matching the observable errno
-/// ordering, the stopped-state half is the memory-safety boundary for remote
-/// demand paging below: an inactive tracee root may be changed only while its
-/// task cannot execute concurrently.
+/// `ptrace_check_attach`: the caller's thread traces `pid`, and, unless
+/// `ignore_state`, `pid` is in a trap that is held there until
+/// [`ptrace_unfreeze`] (`ptrace_freeze_traced`). A tracee that its tracer
+/// lets listen is not in such a trap.
 fn ptrace_check_attach(pid: u64, caller_pid: u64, ignore_state: bool) -> bool {
-    if PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
+    if get_task_tracer(pid) != Some(caller_pid) {
         return false;
     }
-    let g = PTRACE_STATE.lock();
-    let Some(r) = g.as_ref() else {
-        return false;
-    };
-    r.tracers.get(&pid).copied() == Some(caller_pid)
-        && (ignore_state || r.stopped.get(&pid).copied().unwrap_or(false))
+    ignore_state || jobctl::freeze(pid_to_tid(pid))
+}
+
+/// `ptrace_unfreeze_traced`.
+fn ptrace_unfreeze(pid: u64) {
+    jobctl::unfreeze(pid_to_tid(pid));
 }
 
 /// Does `tracer_task` trace anything a wait for `want` would select?
 ///
 /// `tracer_task` is a scheduler TaskId, which is what the wait path carries;
-/// `tracers` is keyed and valued in the ptrace ABI's pid space, and the two
+/// the registry is keyed and valued in the ptrace ABI's pid space, and the two
 /// diverge the moment a task forks. Convert here rather than at the call site,
-/// so a caller cannot get the space wrong: passing a TaskId straight through
-/// made `do_wait`'s tracee check silently never match, and a tracer that had
-/// attached to a non-child got ECHILD from `wait4(-1, …, __WALL)` instead of
-/// its tracee's stop. That is the first thing `strace -p` does after
-/// attaching, so it could not trace anything it had not itself forked.
+/// so a caller cannot get the space wrong.
 ///
 /// Linux `do_wait` walks `tsk->ptraced` alongside `tsk->children`
 /// (kernel/exit.c), which is the list this stands in for.
 pub fn is_tracer_of_any(tracer_task: u64, want: i64) -> bool {
+    let tracer = tid_to_pid(tracer_task);
     let g = PTRACE_STATE.lock();
-    let r = match g.as_ref() {
-        Some(r) => r,
-        None => return false,
+    let Some(r) = g.as_ref() else {
+        return false;
     };
-    let tracer_pid = tid_to_pid(tracer_task);
     if want > 0 {
-        r.tracers.get(&(want as u64)).copied() == Some(tracer_pid)
+        r.tracees
+            .get(&(want as u64))
+            .is_some_and(|row| row.tracer == tracer)
     } else {
-        r.tracers.values().any(|&t| t == tracer_pid)
+        r.tracees.values().any(|row| row.tracer == tracer)
     }
 }
 
-pub fn get_wait_recipient(child_pid: u64) -> Option<u64> {
-    if let Some(tracer_pid) = get_task_tracer(child_pid) {
-        // The `tracers` map is visible-pid → visible-pid (the ptrace ABI
-        // namespace), but the wait path (push_stopcont_report / sys_wait4)
-        // keys by TASK id — so hand back the tracer's task id, matching the
-        // `parent_of_get` (also a task id) fallback below.
-        Some(pid_to_tid(tracer_pid))
-    } else {
-        crate::handlers::parent_of_get(child_pid)
-    }
+// ── Traps ───────────────────────────────────────────────────────────────
+
+/// `si_code`s of SIGCHLD.
+pub(crate) const CLD_TRAPPED: i32 = 4;
+pub(crate) const CLD_STOPPED: i32 = 5;
+const SIGTRAP: u32 = 5;
+/// `PTRACE_EVENTMSG_SYSCALL_{ENTRY,EXIT}`: the message of a syscall stop.
+const PTRACE_EVENTMSG_SYSCALL_ENTRY: u64 = 1;
+const PTRACE_EVENTMSG_SYSCALL_EXIT: u64 = 2;
+
+/// How a trap ended.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Resumed {
+    /// It did trap.
+    pub(crate) trapped: bool,
+    /// It is still in the trap: there is no stack to sleep on, as in the test
+    /// harness.
+    pub(crate) stays: bool,
+    /// `exit_code`: the signal the tracer resumed the thread with, or 0.
+    pub(crate) signum: u32,
+    /// `last_siginfo` as the tracer left it.
+    pub(crate) info: Option<[u8; 128]>,
 }
 
-/// True when a STOP of `child_pid` (visible pid) is a ptrace-stop owned by
-/// `parent_task` (task id) — such stops are reported to the tracer's `wait4`
-/// unconditionally (Linux reports ptrace-stops regardless of `WUNTRACED`;
-/// `WUNTRACED` only gates job-control stops of NON-traced children).
-pub fn is_ptrace_stop_recipient(parent_task: u64, child_pid: u64) -> bool {
-    get_task_tracer(child_pid).map(pid_to_tid) == Some(parent_task)
+/// Is the tracer of `task`, `tracer_task`, in another process than its real
+/// parent (`ptrace_reparented`)? Then the parent is told about a group stop
+/// on its own.
+fn reparented(task: u64, tracer_task: u64) -> bool {
+    let pid = crate::handlers::task_to_pid_raw(task).unwrap_or(task);
+    crate::handlers::parent_of_get(pid)
+        .is_none_or(|parent| !crate::handlers::same_thread_group(parent, tracer_task))
 }
 
-/// Bit for `signum` (1..=64) in a 64-bit signal mask, or 0 for an invalid one.
-fn bypass_bit(signum: u32) -> u64 {
-    if (1..=64).contains(&signum) {
-        1u64 << (signum - 1)
-    } else {
-        0
-    }
-}
-
-pub fn is_ptrace_signal_bypass(child_pid: u64, signum: u32) -> bool {
-    let g = PTRACE_STATE.lock();
-    if let Some(r) = g.as_ref() {
-        if let Some(&mask) = r.signal_bypass.get(&child_pid) {
-            return mask & bypass_bit(signum) != 0;
+/// Keep the registers of the running thread where its tracer reads them.
+fn save_user_state(ctx: &dyn TrapContext) {
+    if let Some(uctx) = crate::user_task::current_user_task() {
+        // SAFETY: the running thread's own context, which nobody else writes
+        // while it runs; `state` is a whole `UserState`.
+        unsafe {
+            ctx.save_user_state((*uctx).state.get() as *mut u8);
         }
     }
-    false
 }
 
-pub fn clear_ptrace_signal_bypass(child_pid: u64, signum: u32) {
-    let mut g = PTRACE_STATE.lock();
-    if let Some(r) = g.as_mut() {
-        if let Some(mask) = r.signal_bypass.get_mut(&child_pid) {
-            *mask &= !bypass_bit(signum);
-        }
+/// `ptrace_stop`: the running thread traps to its tracer, which sees `code`
+/// (the stop signal of the wait status), `message` and `info`, and sleeps until
+/// it is resumed. `why` is the SIGCHLD code its tracer gets: CLD_TRAPPED, or
+/// CLD_STOPPED for a trap that is its part of a group stop. Returns what it was
+/// resumed with. Without a tracer, or with SIGKILL pending, it does not trap
+/// and returns `code`.
+///
+/// Runs on the thread's way back to user mode, or in a system call, where it
+/// may sleep.
+pub(crate) fn ptrace_stop(
+    ctx: &mut dyn TrapContext,
+    code: u32,
+    why: i32,
+    message: u64,
+    info: Option<[u8; 128]>,
+    at: At,
+) -> Resumed {
+    let task = current_task_id();
+    let not_taken = Resumed {
+        trapped: false,
+        stays: false,
+        signum: code,
+        info,
+    };
+    if !is_traced(task) {
+        return not_taken;
     }
-}
-
-/// Mark `signum` — injected by the tracer at a resume — to be delivered
-/// without a second signal-delivery stop. Any signal 1..=64 may be injected
-/// (`ptrace_resume`: `valid_signal(data)`), realtime ones included.
-pub fn set_ptrace_signal_bypass(child_pid: u64, signum: u32) {
-    let mut g = PTRACE_STATE.lock();
-    if let Some(r) = g.as_mut() {
-        let mask = r.signal_bypass.entry(child_pid).or_insert(0);
-        *mask |= bypass_bit(signum);
-    }
-}
-
-/// Current syscall-stop phase for `pid`, or `None` if not syscall-tracing.
-pub fn syscall_stop_phase(pid: u64) -> SyscallStopPhase {
-    let g = PTRACE_STATE.lock();
-    g.as_ref()
-        .and_then(|r| r.syscall_stop.get(&pid).copied())
-        .unwrap_or(SyscallStopPhase::None)
-}
-
-fn set_syscall_stop_phase(pid: u64, phase: SyscallStopPhase) {
-    let mut g = PTRACE_STATE.lock();
-    if let Some(r) = g.as_mut() {
-        if phase == SyscallStopPhase::None {
-            r.syscall_stop.remove(&pid);
+    let key = tid_to_pid(task);
+    // The registers, before the tracer can see the trap and read them.
+    save_user_state(ctx);
+    let view = RegView::of(ctx, at);
+    let event_stop = code >> 8 == PTRACE_EVENT_STOP;
+    let entered = {
+        let mut g = PTRACE_STATE.lock();
+        let Some(row) = g.as_mut().and_then(|r| r.tracees.get_mut(&key)) else {
+            return not_taken;
+        };
+        let Some((last, wakes)) = jobctl::enter_trap(task, code, why == CLD_STOPPED, event_stop)
+        else {
+            return not_taken;
+        };
+        row.siginfo = info;
+        row.message = message;
+        row.view = view;
+        (row.tracer, last, wakes)
+    };
+    let (tracer, last, wakes) = entered;
+    wakes.fire();
+    let tracer_task = pid_to_tid(tracer);
+    crate::handlers::notify_cldstop(task, Some(tracer_task), why);
+    if last {
+        if reparented(task, tracer_task) {
+            crate::handlers::notify_cldstop(task, None, CLD_STOPPED);
         } else {
-            r.syscall_stop.insert(pid, phase);
+            crate::handlers::record_group_stop(task);
         }
     }
+    if !crate::user_task::stop_sleep(ctx, jobctl::TRACED) {
+        // No stack to sleep on, as in the test harness: the trap stays for
+        // the caller to look at.
+        return Resumed {
+            trapped: true,
+            stays: true,
+            signum: 0,
+            info: None,
+        };
+    }
+    let signum = jobctl::leave_trap(task);
+    let info = with_row(key, |row| {
+        row.message = 0;
+        row.view = RegView::USER;
+        row.siginfo.take()
+    })
+    .flatten();
+    Resumed {
+        trapped: true,
+        stays: false,
+        signum,
+        info,
+    }
 }
 
-fn ptrace_options(pid: u64) -> u64 {
-    let g = PTRACE_STATE.lock();
-    g.as_ref()
-        .and_then(|r| r.options.get(&pid).copied())
-        .unwrap_or(0)
+/// `ptrace_do_notify` + `ptrace_notify`: a trap that is not for a signal, with
+/// the siginfo `si_signo = signr`, `si_code = code` from the thread itself.
+fn ptrace_notify(
+    ctx: &mut dyn TrapContext,
+    signr: u32,
+    code: u32,
+    why: i32,
+    message: u64,
+    at: At,
+) -> Resumed {
+    let task = current_task_id();
+    let info = crate::handlers::ptrace_notify_siginfo(task, signr, code);
+    ptrace_stop(ctx, code, why, message, Some(info), at)
 }
 
-/// The stop signal delivered to the tracer at a syscall-stop: SIGTRAP,
-/// or SIGTRAP|0x80 when PTRACE_O_TRACESYSGOOD is set.
-fn syscall_stop_signal(pid: u64) -> u32 {
-    const SIGTRAP: u32 = 5;
-    if ptrace_options(pid) & PTRACE_O_TRACESYSGOOD != 0 {
-        SIGTRAP | 0x80
+/// `ptrace_event`: the tracer asked to hear of `event`.
+fn ptrace_event(ctx: &mut dyn TrapContext, event: u32, message: u64, at: At) {
+    let code = SIGTRAP | (event << 8);
+    let _ = ptrace_notify(ctx, SIGTRAP, code, CLD_TRAPPED, message, at);
+}
+
+/// `do_jobctl_trap`: take the trap that the running thread has pending
+/// ([`jobctl::TRAP_STOP`] or [`jobctl::TRAP_NOTIFY`]). A thread of PTRACE_SEIZE
+/// reports it as PTRACE_EVENT_STOP; the other kind as a stop by the signal of
+/// the group stop.
+pub(crate) fn jobctl_trap(ctx: &mut dyn TrapContext, at: At) -> TrapEnd {
+    let task = current_task_id();
+    let Some((signr, seized)) = jobctl::pending_trap(task) else {
+        return TrapEnd::NotTrapped;
+    };
+    let resumed = if seized {
+        let code = signr | (PTRACE_EVENT_STOP << 8);
+        ptrace_notify(ctx, signr, code, CLD_STOPPED, 0, at)
     } else {
-        SIGTRAP
+        ptrace_stop(ctx, signr, CLD_STOPPED, 0, None, at)
+    };
+    match resumed {
+        Resumed { stays: true, .. } => TrapEnd::Stays,
+        Resumed { trapped: true, .. } => TrapEnd::Resumed,
+        _ => TrapEnd::NotTrapped,
     }
 }
 
-fn save_orig_rax(pid: u64, orig: u64) {
-    let mut g = PTRACE_STATE.lock();
-    if let Some(r) = g.as_mut() {
-        r.orig_rax.insert(pid, orig);
+/// How [`jobctl_trap`] went.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TrapEnd {
+    /// There was no trap to take: it was killed, or is not traced any more.
+    NotTrapped,
+    /// It trapped and was resumed.
+    Resumed,
+    /// It is still in the trap ([`Resumed::stays`]).
+    Stays,
+}
+
+/// What a signal is after its signal-delivery stop.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum Delivery {
+    /// Deliver this signal with this siginfo.
+    Deliver(u32, [u8; 128]),
+    /// The tracer cancelled it, or it went back to the pending set.
+    Cancelled,
+    /// The thread is still in the signal-delivery stop ([`Resumed::stays`]).
+    Stays,
+}
+
+/// `ptrace_signal`: the traced running thread dequeued `signum` with `info` from
+/// the pending set `src`, and its tracer decides what becomes of it. Not for
+/// SIGKILL.
+pub(crate) fn ptrace_signal(
+    ctx: &mut dyn TrapContext,
+    signum: u32,
+    info: [u8; 128],
+    src: u64,
+    at: At,
+) -> Delivery {
+    let task = current_task_id();
+    // `JOBCTL_STOP_DEQUEUED`: a tracer may hand a stop signal back.
+    jobctl::dequeue_stop(task);
+    let resumed = ptrace_stop(ctx, signum, CLD_TRAPPED, 0, Some(info), at);
+    if resumed.stays {
+        return Delivery::Stays;
+    }
+    let signr = resumed.signum;
+    if signr == 0 {
+        return Delivery::Cancelled;
+    }
+    let mut info = resumed.info.unwrap_or(info);
+    if signr as i32 != i32::from_ne_bytes([info[0], info[1], info[2], info[3]]) {
+        // Another signal than the one it stopped at: from the tracer.
+        info = crate::handlers::ptrace_injected_siginfo(task, signr);
+    }
+    // A signal that is blocked now waits for its turn, and nothing but the
+    // SIGKILL is taken once one is pending.
+    if crate::handlers::signal_mask_of(task) & crate::handlers::sig_bit(signr) != 0
+        || crate::handlers::task_fatal_signal_pending(task)
+    {
+        crate::handlers::requeue_signal(task, src, signr, &info);
+        return Delivery::Cancelled;
+    }
+    Delivery::Deliver(signr, info)
+}
+
+/// `ptrace_report_syscall`: a system-call stop, after which a signal the
+/// tracer resumed with is sent as by the kernel (`send_sig(signr, current, 1)`).
+fn report_syscall(ctx: &mut dyn TrapContext, key: u64, message: u64, at: At) {
+    let sysgood = ptrace_options(key) & PTRACE_O_TRACESYSGOOD != 0;
+    let code = SIGTRAP | if sysgood { 0x80 } else { 0 };
+    let resumed = ptrace_notify(ctx, SIGTRAP, code, CLD_TRAPPED, message, at);
+    let signr = resumed.signum;
+    if resumed.trapped && signr != 0 {
+        let _ = crate::handlers::raise_thread_signal(
+            current_task_id(),
+            signr,
+            crate::handlers::GroupSigInfo::Kernel,
+        );
     }
 }
 
-/// True if `pid`'s reported orig_rax should be pinned (used by the exit
-/// stop so GETREGS shows the syscall number, not the return value).
-/// Consulted only by the x86_64 GETREGS path.
-#[cfg(target_arch = "x86_64")]
-fn pinned_orig_rax(pid: u64) -> Option<u64> {
-    let g = PTRACE_STATE.lock();
-    g.as_ref().and_then(|r| r.orig_rax.get(&pid).copied())
-}
-
-/// Record the `rax` a tracer must see at the syscall-stop `pid` is entering.
-/// See [`PtraceRegistry::stop_rax`].
-fn pin_stop_rax(pid: u64, rax: u64) {
-    let mut g = PTRACE_STATE.lock();
-    if let Some(r) = g.as_mut() {
-        r.stop_rax.insert(pid, rax);
-    }
-}
-
-/// Drop the syscall-stop `rax` pin. A SIGNAL-stop reports the tracee's real
-/// registers, so a pin left over from an earlier syscall-stop must not leak
-/// into it.
-fn clear_stop_rax(pid: u64) {
-    let mut g = PTRACE_STATE.lock();
-    if let Some(r) = g.as_mut() {
-        r.stop_rax.remove(&pid);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn pinned_stop_rax(pid: u64) -> Option<u64> {
-    let g = PTRACE_STATE.lock();
-    g.as_ref().and_then(|r| r.stop_rax.get(&pid).copied())
-}
-
-/// Syscall-entry/exit stop hook. Called from the live musl syscall
-/// dispatch (`kernel_syscall_entry_plain_with_state`) around the actual
-/// syscall body. `at_entry` selects the entry-stop (before the syscall
-/// runs) vs the exit-stop (after). Returns immediately (a no-op) unless
-/// the current task is traced AND armed for a syscall-stop of the
-/// requested kind; otherwise it reports a SIGTRAP-stop to the tracer and
-/// parks the tracee until PTRACE_SYSCALL/PTRACE_CONT resumes it.
-///
-/// `orig_rax` is the syscall number (state.rax at entry). At the exit
-/// stop we pin it in the tracee's reported registers so a tracer that
-/// reads orig_rax sees the syscall number rather than the return value.
-// Inline the inactive gate into syscall entry/exit without duplicating the
-// tracing machinery at both call sites.
+/// `syscall_trace_enter`, its ptrace half: the running thread enters system
+/// call `nr`. `reissued` says that the call parked and runs again, which is
+/// not a new call. True if it is to be skipped, because SIGKILL came while the
+/// thread was stopped at the entry.
 #[inline]
-pub fn ptrace_syscall_stop(ctx: &mut dyn TrapContext, at_entry: bool, orig_rax: u64) {
-    if PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
-        return;
+pub fn syscall_entry(ctx: &mut dyn TrapContext, nr: u64, reissued: bool) -> bool {
+    if !any_tracees() {
+        return false;
     }
-    ptrace_syscall_stop_active(ctx, at_entry, orig_rax);
-}
-
-/// Choose the RAX value saved while a tracee is parked at a syscall stop.
-///
-/// The syscall dispatcher owns the completed return until its exit asm folds
-/// it into the live user snapshot.  An own-stack ptrace stop saves that
-/// snapshot before the dispatcher returns, so its previously saved RAX is
-/// normally the *entry* syscall number (or an older syscall's value), not the
-/// result being reported.  Prefer the dispatcher's pending return at an exit
-/// stop, just as Linux keeps the completed value in `pt_regs` while
-/// `ptrace_report_syscall_exit()` blocks.  The saved-state value remains a
-/// fallback for TrapContext implementations that do not track a return.
-#[inline]
-pub(crate) fn syscall_stop_saved_rax(
-    at_entry: bool,
-    orig_rax: u64,
-    pending_return: Option<SyscallReturn>,
-    saved_state_rax: Option<u64>,
-) -> Option<u64> {
-    if at_entry {
-        Some(orig_rax)
-    } else {
-        pending_return.map(|ret| ret.user_rax()).or(saved_state_rax)
-    }
+    syscall_entry_traced(ctx, nr, reissued)
 }
 
 #[inline(never)]
-fn ptrace_syscall_stop_active(ctx: &mut dyn TrapContext, at_entry: bool, orig_rax: u64) {
+fn syscall_entry_traced(ctx: &mut dyn TrapContext, nr: u64, reissued: bool) -> bool {
     let task = current_task_id();
-    let pid = tid_to_pid(task);
-    if get_task_tracer(pid).is_none() {
-        return;
-    }
-    let phase = syscall_stop_phase(pid);
-    if at_entry {
-        if phase != SyscallStopPhase::Entry {
-            return;
-        }
-        // Remember the syscall number so the exit-stop can report it.
-        save_orig_rax(pid, orig_rax);
-        // `entry_64.S` pushes the user's rax into `orig_ax` and then presets
-        // `ax` to -ENOSYS, so a tracer at an entry-stop sees -ENOSYS and only
-        // the exit-stop carries a result. That is not cosmetic: an ATTACHING
-        // tracer cannot know whether the first syscall-stop it sees is an entry
-        // or an exit, and -ENOSYS in rax is how it tells. Reporting the syscall
-        // NUMBER here instead made strace pair the stops off by one and print
-        // the number where the return value belongs — a traced `ppoll` read
-        // `= 271`, which is `__NR_ppoll`.
-        pin_stop_rax(pid, wire::ENOSYS as u64);
-        // Advance to the exit phase; PTRACE_SYSCALL from the tracer
-        // re-arms whichever phase comes next when it resumes us.
-        set_syscall_stop_phase(pid, SyscallStopPhase::Exit);
-    } else {
-        if phase != SyscallStopPhase::Exit {
-            return;
-        }
-        // Pin the syscall number so the tracer's GETREGS at the exit-stop
-        // reports orig_rax as the nr.
-        // Cleared by the resume path (PTRACE_SYSCALL/CONT).
-        save_orig_rax(pid, orig_rax);
-        // And pin the RESULT for the tracer's rax. It cannot be read out of the
-        // saved user state: the exit asm folds the dispatcher's return into the
-        // snapshot's rax slot only AFTER the dispatcher returns, so while we
-        // stand inside the dispatch that state still holds the ENTRY register
-        // file — rax = the syscall number. `pending_return` is what userspace is
-        // about to receive, folded exactly as the asm folds it.
-        if let Some(ret) = ctx.pending_return() {
-            pin_stop_rax(pid, ret.user_rax());
-        }
-        // Consumed on this exit stop.
-        set_syscall_stop_phase(pid, SyscallStopPhase::None);
-    }
-    let sig = syscall_stop_signal(pid);
-    set_last_siginfo(pid, crate::handlers::ptrace_notify_siginfo(task, sig));
-    let tracer_tid = pid_to_tid(get_task_tracer(pid).unwrap_or(pid));
-    // An exit stop runs before the dispatcher has returned to the syscall
-    // exit asm, so `uctx.state.rax` is stale here.  Save the pending result
-    // rather than that old snapshot; otherwise the tracee resumes with zero
-    // even though GETREGS observed the correctly pinned value.
-    let saved_state_rax = {
-        // Syscall-stop is x86_64-only (orig_rax/rax ABI); aarch64 UserState has
-        // no `rax` and never reaches here (the syscall.rs hooks are x86_64).
-        #[cfg(target_arch = "x86_64")]
-        {
-            crate::user_task::current_user_task().map(|uctx| {
-                // SAFETY: uctx is the current, poller-pinned task ctx (single-CPU
-                // cooperative execution), and its saved state is stable while
-                // this task is on CPU.
-                unsafe { (*(*uctx).state.get()).rax }
-            })
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            None
-        }
-    };
-    let preserve_rax =
-        syscall_stop_saved_rax(at_entry, orig_rax, ctx.pending_return(), saved_state_rax);
-    // The orig_rax pin persists across the stop so the tracer's GETREGS
-    // (issued WHILE the tracee is parked here) reports the syscall number.
-    // It is cleared by the resume path (PTRACE_SYSCALL/CONT), not here.
-    enter_ptrace_stopped_inner(ctx, task, tracer_tid, sig, preserve_rax);
-}
-
-pub fn ptrace_intercept_signal(ctx: &mut dyn TrapContext, signum: u32) -> bool {
-    ptrace_intercept_signal_info(ctx, signum, None)
-}
-
-/// [`ptrace_intercept_signal`] for a signal whose siginfo the caller already
-/// built (a synchronous fault: `si_code` and `si_addr` come from the trap,
-/// not from a queue). `None` atomically takes one pending instance with its
-/// queued payload. A synchronous fault does not consume pending signals.
-pub fn ptrace_intercept_signal_info(
-    ctx: &mut dyn TrapContext,
-    signum: u32,
-    info: Option<[u8; 128]>,
-) -> bool {
-    // SIGKILL (9) is never interceptable — it must always terminate, even a
-    // traced (and ptrace-stopped, just-woken) tracee. Letting it be turned
-    // into a ptrace signal-delivery-stop would make a tracee unkillable and
-    // hang the tracer's waitpid. (Linux: SIGKILL is not reported to the
-    // tracer and cannot be suppressed/redirected.)
-    if signum == 9 {
+    if !is_traced(task) {
         return false;
     }
-    let task = current_task_id();
-    let pid = tid_to_pid(task);
-    if let Some(tracer_pid) = get_task_tracer(pid) {
-        if is_ptrace_signal_bypass(pid, signum) {
-            clear_ptrace_signal_bypass(pid, signum);
+    let key = tid_to_pid(task);
+    let report = with_row(key, |row| {
+        if reissued && row.in_syscall.is_some() {
             return false;
         }
-
-        let (info, payload) = match info {
-            Some(info) => (info, None),
-            None => {
-                // Another thread may have consumed the selected signal.
-                // Own its payload before capturing GETSIGINFO or stopping;
-                // preserve every remaining private/shared queued instance.
-                let Some((_, queued)) =
-                    crate::handlers::sigwait_take(task, crate::handlers::sig_bit(signum))
-                else {
-                    return false;
-                };
-                (
-                    crate::handlers::ptrace_signal_siginfo(signum, queued),
-                    queued,
-                )
-            }
-        };
-        set_last_siginfo(pid, info);
-        // `dequeue_signal` takes the siginfo with the signal; it travels with
-        // the stop and comes back if the tracer resumes with the same signal
-        // (`ptrace_signal` delivers `current->last_siginfo`). Left queued, a
-        // re-injected sigqueue() signal reached its handler without its value.
-        {
-            let mut g = PTRACE_STATE.lock();
-            if let Some(r) = g.as_mut() {
-                match payload {
-                    Some(p) => r.stop_payload.insert(pid, p),
-                    None => r.stop_payload.remove(&pid),
-                };
-            }
-        }
-        let tracer_tid = pid_to_tid(tracer_pid);
-        // Put the task into ptrace stop!
-        enter_ptrace_stopped(ctx, task, tracer_tid, signum);
-        true
-    } else {
-        false
+        row.in_syscall = Some(nr);
+        row.trace_syscalls
+    });
+    if report != Some(true) {
+        return false;
     }
+    report_syscall(ctx, key, PTRACE_EVENTMSG_SYSCALL_ENTRY, At::Entry(nr));
+    crate::handlers::task_fatal_signal_pending(task)
+}
+
+/// `syscall_exit_work`, its ptrace half: system call `nr` of the running
+/// thread returns, or with `restart`, of that kind, waits to be run again.
+#[inline]
+pub fn syscall_exit(ctx: &mut dyn TrapContext, nr: u64, restart: Option<u32>) {
+    if !any_tracees() {
+        return;
+    }
+    syscall_exit_traced(ctx, nr, restart);
+}
+
+#[inline(never)]
+fn syscall_exit_traced(ctx: &mut dyn TrapContext, nr: u64, restart: Option<u32>) {
+    let task = current_task_id();
+    if !is_traced(task) {
+        return;
+    }
+    let key = tid_to_pid(task);
+    let report = with_row(key, |row| {
+        row.in_syscall.take().is_some() && row.trace_syscalls
+    });
+    if report != Some(true) {
+        return;
+    }
+    let at = match restart {
+        Some(kind) => At::Restart(nr, kind),
+        None => At::Returned(nr),
+    };
+    report_syscall(ctx, key, PTRACE_EVENTMSG_SYSCALL_EXIT, at);
 }
 
 /// Report a successful `execve` to the tracer, in the order Linux reports it.
@@ -874,59 +965,38 @@ pub fn ptrace_intercept_signal_info(
 /// with    TRACEEXEC:  sys:59, ev:4,   sys:59, <new image's syscalls>
 /// ```
 ///
-/// So the execve syscall-EXIT stop happens either way — it is what prints
-/// `execve(...) = 0` — and the exec report is an event stop BEFORE it, or a
-/// SIGTRAP AFTER it. The difference in position is not arbitrary:
 /// `ptrace_event(PTRACE_EVENT_EXEC)` stops inside `begin_new_exec`, while the
-/// legacy `send_sig(SIGTRAP, current, 0)` merely queues a signal that is
-/// delivered later, in the exit-to-user loop that runs after the syscall-exit
-/// work.
-///
-/// NARF emitted only the first stop of either sequence: the exec path DIVERGES
-/// into the new image instead of returning through the syscall exit, so no
-/// exit stop was ever taken, and no exec report was sent at all. A tracer was
-/// left waiting for a stop that never came — `strace <cmd>` hung with its
-/// trace ending at the startup `--- stopped by SIGSTOP ---`.
-///
-/// Both halves must land together. Sending only the SIGTRAP was measured too:
-/// strace, still waiting for the exit stop, took the report for an ordinary
-/// signal and injected it, killing `/bin/true` with SIGTRAP. Half of this
-/// contract is worse than none of it.
-///
-/// Called after the point of no return and before the jump into the new image,
-/// which is where Linux's reports sit relative to the exec. Each stop parks
-/// and returns here when the tracer resumes, so the jump still happens.
+/// legacy `send_sig(SIGTRAP, current, 0)` of a tracee that PTRACE_SEIZE did
+/// not attach merely queues a signal, which the exit to user mode delivers
+/// after the system call's exit stop. NARF's exec does not go back through
+/// that exit, so both happen here: the exit stop, then the delivery.
 ///
 /// `old_tid` is the thread id the calling thread had before the exec, the
 /// event message of PTRACE_EVENT_EXEC: a tracer that knew the thread under it
 /// finds out there that it goes on under the process's id.
 pub fn ptrace_report_exec(ctx: &mut dyn TrapContext, old_tid: u64) {
-    if PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
+    if !any_tracees() {
         return;
     }
     let task = current_task_id();
-    let pid = tid_to_pid(task);
-    let Some(tracer_pid) = get_task_tracer(pid) else {
+    if !is_traced(task) {
+        return;
+    }
+    let key = tid_to_pid(task);
+    let Some(tracer) = get_task_tracer(key) else {
         return;
     };
-    let tracer_tid = pid_to_tid(tracer_pid);
-    let trace_exec = ptrace_options(pid) & PTRACE_O_TRACEEXEC != 0;
-
-    const SIGTRAP: u32 = 5;
-    if trace_exec {
-        let code = SIGTRAP | (PTRACE_EVENT_EXEC << 8);
-        set_event_msg(pid, crate::handlers::report_pid_to(tracer_tid, old_tid));
-        set_last_siginfo(pid, crate::handlers::ptrace_notify_siginfo(task, code));
-        enter_ptrace_stopped(ctx, task, tracer_tid, code);
+    let nr = u64::from(crate::syscall::Syscall::Execve.raw());
+    if ptrace_options(key) & PTRACE_O_TRACEEXEC != 0 {
+        let message = crate::handlers::report_pid_to(pid_to_tid(tracer), old_tid);
+        ptrace_event(ctx, PTRACE_EVENT_EXEC, message, At::InCall(nr));
+    } else if jobctl::flags(task) & jobctl::SEIZED == 0 {
+        crate::handlers::raise_signal_pending(task, SIGTRAP);
     }
-    // The exec succeeded, so the syscall-exit stop must report 0 — the value
-    // userspace would have seen had this syscall returned normally.
+    // The exec succeeded: the system call returns 0.
     ctx.set_return(SyscallReturn::ok(0));
-    ptrace_syscall_stop(ctx, false, u64::from(crate::syscall::Syscall::Execve.raw()));
-    if !trace_exec {
-        set_last_siginfo(pid, crate::handlers::ptrace_signal_siginfo(SIGTRAP, None));
-        enter_ptrace_stopped(ctx, task, tracer_tid, SIGTRAP);
-    }
+    syscall_exit(ctx, nr, None);
+    let _ = crate::handlers::default_signal_delivery_after_syscall(ctx, nr as u32);
 }
 
 /// `PTRACE_O_TRACESECCOMP` and its event (`PTRACE_EVENT_SECCOMP`).
@@ -937,11 +1007,7 @@ pub const PTRACE_EVENT_SECCOMP: u32 = 7;
 /// asked for seccomp events. A seccomp `RET_TRACE` with nobody listening is
 /// `-ENOSYS`.
 pub fn seccomp_event_enabled(task: u64) -> bool {
-    if PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    let pid = tid_to_pid(task);
-    get_task_tracer(pid).is_some() && ptrace_options(pid) & PTRACE_O_TRACESECCOMP != 0
+    ptrace_options(tid_to_pid(task)) & PTRACE_O_TRACESECCOMP != 0
 }
 
 /// `ptrace_event(PTRACE_EVENT_SECCOMP, data)` from `__seccomp_filter`'s
@@ -954,17 +1020,7 @@ pub fn seccomp_event_enabled(task: u64) -> bool {
 /// stopped. The resumed seccomp path rechecks that replacement once, just as
 /// Linux's `__seccomp_filter(..., true)` does.
 pub fn ptrace_report_seccomp(ctx: &mut dyn TrapContext, nr: u32, data: u64) -> Option<i64> {
-    let task = current_task_id();
-    let pid = tid_to_pid(task);
-    let tracer = get_task_tracer(pid)?;
-    set_event_msg(pid, data);
-    let code = SIGTRAP_EVENT_BASE | (PTRACE_EVENT_SECCOMP << 8);
-    set_last_siginfo(pid, crate::handlers::ptrace_notify_siginfo(task, code));
-    // Preserve the intercepted number in the saved syscall frame while the
-    // tracee is stopped. Besides making PEEKUSER's `orig_rax` truthful, this
-    // gives POKEUSER/SETREGS a concrete slot to replace before the seccomp
-    // path rechecks and dispatches the replacement.
-    enter_ptrace_stopped_inner(ctx, task, pid_to_tid(tracer), code, Some(u64::from(nr)));
+    ptrace_event(ctx, PTRACE_EVENT_SECCOMP, data, At::Seccomp(u64::from(nr)));
     if crate::handlers::current_task_fatal_signal_pending() {
         return None;
     }
@@ -994,8 +1050,6 @@ pub fn ptrace_report_seccomp(ctx: &mut dyn TrapContext, nr: u32, data: u64) -> O
     }
 }
 
-const SIGTRAP_EVENT_BASE: u32 = 5;
-
 /// What `kernel_clone` decided for a new child of a traced task.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CloneTrace {
@@ -1024,26 +1078,22 @@ impl CloneTrace {
 /// ptrace_init_task(p, (clone_flags & CLONE_PTRACE) || trace);
 /// ```
 ///
-/// An attached child shares its parent's tracer and options and starts in a
-/// SIGSTOP signal-delivery stop (`sigaddset(&child->pending.signal,
-/// SIGSTOP)`), reported to the tracer like any stop. NARF parks the child in
-/// that stop before its first instruction rather than queueing the signal,
-/// which is the same thing the tracer can observe: the child's first stop is
-/// SIGSTOP, and nothing it does happens before the tracer resumes it.
+/// An attached child shares its parent's tracer, options and kind of
+/// attachment. A child of PTRACE_SEIZE traps with PTRACE_EVENT_STOP before
+/// its first instruction; the other kind gets a SIGSTOP pending, without a
+/// siginfo, and stops for it there.
 pub fn attach_new_child(
     parent_task: u64,
     child_task: u64,
     clone_flags: u64,
     exit_signal: u64,
 ) -> CloneTrace {
-    if PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
+    if !any_tracees() || !is_traced(parent_task) {
         return CloneTrace::NONE;
     }
-    let parent = tid_to_pid(parent_task);
-    let Some(tracer) = get_task_tracer(parent) else {
+    let Some(parent) = row_of(tid_to_pid(parent_task)) else {
         return CloneTrace::NONE;
     };
-    let options = ptrace_options(parent);
     let mut event = 0;
     if clone_flags & CLONE_UNTRACED == 0 {
         let (ev, opt) = if clone_flags & CLONE_VFORK != 0 {
@@ -1053,77 +1103,69 @@ pub fn attach_new_child(
         } else {
             (PTRACE_EVENT_FORK, PTRACE_O_TRACEFORK)
         };
-        if options & opt != 0 {
+        if parent.options & opt != 0 {
             event = ev;
         }
     }
     if clone_flags & CLONE_PTRACE == 0 && event == 0 {
         return CloneTrace::NONE;
     }
-    let child = tid_to_pid(child_task);
+    let seized = jobctl::flags(parent_task) & jobctl::SEIZED != 0;
     {
         let mut g = PTRACE_STATE.lock();
         let Some(r) = g.as_mut() else {
             return CloneTrace::NONE;
         };
-        if r.tracers.insert(child, tracer).is_none() {
-            PTRACE_TRACEES.fetch_add(1, Ordering::Release);
-        }
-        r.options.insert(child, options);
-        r.stopped.insert(child, true);
-        r.stop_signal.insert(child, SIGSTOP);
+        let row = Tracee {
+            tracer: parent.tracer,
+            options: parent.options,
+            view: RegView::USER,
+            ..Tracee::default()
+        };
+        link(r, tid_to_pid(child_task), row);
+        jobctl::attach_new(child_task, seized);
     }
-    let info = crate::handlers::ptrace_signal_siginfo(
-        SIGSTOP,
-        // Pending without a siginfo, which `collect_signal` makes SI_USER.
-        Some(crate::handlers::QueuedSiginfo::generic(0, 0, 0)),
-    );
-    set_last_siginfo(child, info);
-    // `(SIGSTOP << 8) | 0x7f`: the stop the tracer's wait4 sees first.
-    push_stopcont_report(child_task, ((SIGSTOP as i32) << 8) | 0x7f, false);
+    if !seized {
+        // `sigaddset(&child->pending.signal, SIGSTOP)`: no siginfo, which
+        // `collect_signal` makes SI_USER from pid 0.
+        crate::handlers::add_pending_signal(child_task, SIGSTOP);
+    }
     CloneTrace { event }
 }
 
 /// `ptrace_event_pid(trace, pid)` after the child is running: stop the
 /// parent with `SIGTRAP | event << 8`, the child's pid in the TRACER's pid
 /// namespace as the event message. `ret` is the clone syscall's return value,
-/// which the parent still returns once the tracer resumes it.
-pub fn report_clone_event(ctx: &mut dyn TrapContext, trace: CloneTrace, child_task: u64, ret: u64) {
+/// which the parent still returns once the tracer resumes it; `nr` the system
+/// call.
+pub fn report_clone_event(
+    ctx: &mut dyn TrapContext,
+    trace: CloneTrace,
+    child_task: u64,
+    ret: u64,
+    nr: u64,
+) {
     if trace.event == 0 {
         return;
     }
-    report_child_event(ctx, trace.event, child_task, ret);
+    report_child_event(ctx, trace.event, child_task, ret, nr);
 }
 
 /// `ptrace_event_pid(PTRACE_EVENT_VFORK_DONE, pid)`, after a vfork parent's
 /// wait for its child ended, when the tracer asked for it.
-pub fn report_vfork_done(ctx: &mut dyn TrapContext, child_task: u64, ret: u64) {
-    if PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
+pub fn report_vfork_done(ctx: &mut dyn TrapContext, child_task: u64, ret: u64, nr: u64) {
+    if ptrace_options(tid_to_pid(current_task_id())) & PTRACE_O_TRACEVFORKDONE == 0 {
         return;
     }
-    let parent = tid_to_pid(current_task_id());
-    if get_task_tracer(parent).is_none() || ptrace_options(parent) & PTRACE_O_TRACEVFORKDONE == 0 {
-        return;
-    }
-    report_child_event(ctx, PTRACE_EVENT_VFORK_DONE, child_task, ret);
+    report_child_event(ctx, PTRACE_EVENT_VFORK_DONE, child_task, ret, nr);
 }
 
-fn report_child_event(ctx: &mut dyn TrapContext, event: u32, child_task: u64, ret: u64) {
-    let task = current_task_id();
-    let parent = tid_to_pid(task);
-    let Some(tracer) = get_task_tracer(parent) else {
+fn report_child_event(ctx: &mut dyn TrapContext, event: u32, child_task: u64, ret: u64, nr: u64) {
+    let Some(tracer) = tracer_task_of(current_task_id()) else {
         return;
     };
-    let tracer_task = pid_to_tid(tracer);
-    let child_tid = tid_to_pid(child_task);
-    set_event_msg(
-        parent,
-        crate::handlers::report_pid_to(tracer_task, child_tid),
-    );
-    let code = SIGTRAP_EVENT_BASE | (event << 8);
-    set_last_siginfo(parent, crate::handlers::ptrace_notify_siginfo(task, code));
-    clear_stop_rax(parent);
-    enter_ptrace_stopped_inner(ctx, task, tracer_task, code, Some(ret));
+    let message = crate::handlers::report_pid_to(tracer, tid_to_pid(child_task));
+    ptrace_event(ctx, event, message, At::InCall(nr));
     ctx.set_return(SyscallReturn::ok(ret));
 }
 
@@ -1134,135 +1176,35 @@ fn report_child_event(ctx: &mut dyn TrapContext, event: u32, child_task: u64, re
 /// and memory are still there to inspect. Not when SIGKILL is pending:
 /// `ptrace_stop` refuses to stop a task with a fatal signal queued.
 pub fn ptrace_report_exit(ctx: &mut dyn TrapContext, wstatus: i32) {
-    if PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
+    if ptrace_options(tid_to_pid(current_task_id())) & PTRACE_O_TRACEEXIT == 0 {
         return;
     }
-    let task = current_task_id();
-    let pid = tid_to_pid(task);
-    let Some(tracer) = get_task_tracer(pid) else {
-        return;
-    };
-    if ptrace_options(pid) & PTRACE_O_TRACEEXIT == 0
-        || crate::handlers::current_task_fatal_signal_pending()
-    {
-        return;
-    }
-    set_event_msg(pid, wstatus as u32 as u64);
-    let code = SIGTRAP_EVENT_BASE | (PTRACE_EVENT_EXIT << 8);
-    set_last_siginfo(pid, crate::handlers::ptrace_notify_siginfo(task, code));
-    enter_ptrace_stopped(ctx, task, pid_to_tid(tracer), code);
+    ptrace_event(ctx, PTRACE_EVENT_EXIT, wstatus as u32 as u64, At::User);
 }
 
-fn set_last_siginfo(pid: u64, info: [u8; 128]) {
-    let mut g = PTRACE_STATE.lock();
-    if let Some(r) = g.as_mut() {
-        r.last_siginfo.insert(pid, info);
-    }
-}
+// ── Registers ───────────────────────────────────────────────────────────
 
-/// `child->ptrace_message`, read back with PTRACE_GETEVENTMSG.
-fn set_event_msg(pid: u64, msg: u64) {
-    let mut g = PTRACE_STATE.lock();
-    if let Some(r) = g.as_mut() {
-        r.event_msg.insert(pid, msg);
-    }
-}
+/// `__USER_CS` and `__USER_DS`, which a 64-bit tracee shows in `cs` and `ss`
+/// (gdb tells a 64-bit inferior by its `cs`).
+#[cfg(target_arch = "x86_64")]
+const USER_CS: u64 = 0x33;
+#[cfg(target_arch = "x86_64")]
+const USER_DS: u64 = 0x2b;
 
-pub fn enter_ptrace_stopped(ctx: &mut dyn TrapContext, task: u64, tracer: u64, signum: u32) {
-    // A signal-stop reports the tracee's real registers, so drop any pin left
-    // by an earlier syscall-stop rather than letting it answer for them.
-    clear_stop_rax(tid_to_pid(task));
-    enter_ptrace_stopped_inner(ctx, task, tracer, signum, None);
-}
-
-/// Core ptrace-stop park. `preserve_rax`, when set, is written into the
-/// saved user-state's rax slot INSTEAD of 0 — the syscall-stop path uses
-/// this so a tracer's GETREGS at the exit-stop sees the syscall's real
-/// return value (a signal-stop, which restarts the interrupted syscall
-/// on resume, keeps the 0-into-rax default and never sets this).
-fn enter_ptrace_stopped_inner(
-    ctx: &mut dyn TrapContext,
-    task: u64,
-    _tracer: u64,
-    signum: u32,
-    preserve_rax: Option<u64>,
-) {
-    {
-        let mut g = PTRACE_STATE.lock();
-        if let Some(r) = g.as_mut() {
-            let pid = tid_to_pid(task);
-            r.stopped.insert(pid, true);
-            r.stop_signal.insert(pid, signum);
-        }
-    }
-    // Arm the park deadline BEFORE publishing the report. The report is what
-    // lets the tracer resume us, and a resume zeroes this field (see
-    // PTRACE_CONT/SYSCALL) — so setting it first means a resume that beats us
-    // to the park leaves a zeroed deadline behind, and `park_should_block`
-    // declines to block instead of stranding the tracee on u64::MAX. Setting it
-    // afterwards would overwrite the resume's clear and lose the wake.
-    //
-    // Gated on the YIELD HOOK as well as the task ctx, which is the same pair
-    // the park below requires: with no executor wired (the kernel-test
-    // context) this function returns WITHOUT parking, and arming a deadline
-    // that nothing will ever consume leaves the harness task asleep-forever
-    // from the next test onward.
-    let parking = crate::user_task::current_user_task().zip(crate::user_task::yield_hook());
-    if let Some((uctx, _)) = parking {
-        // SAFETY: uctx is the current task's live ctx; this is an atomic store.
-        unsafe {
-            (*uctx).sleep_deadline_ns.store(u64::MAX, Ordering::Release);
-        }
-    }
-    // Notify tracer via push_stopcont_report
-    // Linux wstatus for stopped tracee: (signum << 8) | 0x7f
-    let wstatus = ((signum as i32) << 8) | 0x7f;
-    push_stopcont_report(task, wstatus, false);
-
-    if let Some((uctx, hook)) = parking {
-        // SAFETY: uctx is current task, yield hook never returns
-        unsafe {
-            let uc = &*uctx;
-            ctx.set_return(SyscallReturn::ok(preserve_rax.unwrap_or(0)));
-            // No second `sleep_deadline_ns = u64::MAX` here. The report is
-            // already published, so a tracer on another CPU may have consumed
-            // it and resumed us (PTRACE_SYSCALL/CONT zero the deadline) before
-            // we got this far; re-arming would erase that resume and leave the
-            // tracee parked until its tracer died, which is how `strace -p 1`
-            // froze PID 1 mid-syscall. The deadline was armed above, before the
-            // report.
-            ctx.save_user_state(uc.state.get() as *mut u8);
-            *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
-            if narf_scheduler::stackful::user_own_stack_enabled() {
-                crate::handlers::own_stack_block_ptrace_stop(ctx);
-                return;
-            }
-            hook(uctx);
-        }
-    }
+fn view_of(pid: u64) -> RegView {
+    with_row(pid, |row| row.view).unwrap_or(RegView::USER)
 }
 
 fn get_tracee_regs(pid: u64) -> Option<user_regs_struct> {
     let tid = pid_to_tid(pid);
-    // At a syscall-EXIT stop, state.rax holds the return value; report the
-    // pinned syscall number as orig_rax (Linux orig_ax semantics). Absent a
-    // pin (entry-stop / signal-stop) orig_rax == the current rax.
-    #[cfg(target_arch = "x86_64")]
-    let orig_rax_pin = pinned_orig_rax(pid);
-    #[cfg(target_arch = "x86_64")]
-    let stop_rax_pin = pinned_stop_rax(pid);
+    let view = view_of(pid);
     crate::user_task::with_user_task_ctx(tid, |uctx| {
-        // SAFETY: tracee is registered and stopped, so its state pointer is valid and stable.
+        // SAFETY: the tracee is in a trap, so its saved state is stable.
         let state = unsafe { *uctx.state.get() };
 
         #[cfg(target_arch = "x86_64")]
         {
             let fs_base = uctx.pending_fs_base.load(Ordering::Acquire);
-            let orig_rax = orig_rax_pin.unwrap_or(state.rax);
-            // At a syscall-stop the tracer's `rax` comes from the pin, not the
-            // saved state: see `PtraceRegistry::stop_rax`. A signal-stop has no
-            // pin and reports the tracee's real register.
-            let rax = stop_rax_pin.unwrap_or(state.rax);
             user_regs_struct {
                 r15: state.r15,
                 r14: state.r14,
@@ -1274,17 +1216,17 @@ fn get_tracee_regs(pid: u64) -> Option<user_regs_struct> {
                 r10: state.r10,
                 r9: state.r9,
                 r8: state.r8,
-                rax,
+                rax: view.ret.unwrap_or(state.rax),
                 rcx: state.rcx,
                 rdx: state.rdx,
                 rsi: state.rsi,
                 rdi: state.rdi,
-                orig_rax,
-                rip: state.rip,
-                cs: 0x2b,
+                orig_rax: view.orig,
+                rip: state.rip.wrapping_add(view.rewound),
+                cs: USER_CS,
                 eflags: state.rflags,
                 rsp: state.rsp,
-                ss: 0x23,
+                ss: USER_DS,
                 fs_base,
                 gs_base: 0,
                 ds: 0,
@@ -1293,21 +1235,23 @@ fn get_tracee_regs(pid: u64) -> Option<user_regs_struct> {
                 gs: 0,
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(not(target_arch = "x86_64"))]
         {
-            user_regs_struct {
-                regs: state.x,
-                sp: state.sp,
-                pc: state.pc,
-                pstate: state.spsr,
+            let mut regs = state.x;
+            if let Some(ret) = view.ret {
+                regs[0] = ret;
             }
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
+            // `ptrace_report_syscall` on arm64: x7 says which end of the
+            // system call the stop is at, 0 at the entry and 1 at the exit.
+            match view.syscall {
+                Some(SyscallStop::Entry) => regs[7] = 0,
+                Some(SyscallStop::Exit) => regs[7] = 1,
+                _ => {}
+            }
             user_regs_struct {
-                regs: state.x,
+                regs,
                 sp: state.sp,
-                pc: state.pc,
+                pc: state.pc.wrapping_add(view.rewound),
                 pstate: state.spsr,
             }
         }
@@ -1315,17 +1259,10 @@ fn get_tracee_regs(pid: u64) -> Option<user_regs_struct> {
 }
 
 fn set_tracee_regs(pid: u64, regs: user_regs_struct) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    let seccomp_event_stop = {
-        let g = PTRACE_STATE.lock();
-        g.as_ref().is_some_and(|r| {
-            r.stop_signal.get(&pid).copied()
-                == Some(SIGTRAP_EVENT_BASE | (PTRACE_EVENT_SECCOMP << 8))
-        })
-    };
     let tid = pid_to_tid(pid);
-    crate::user_task::with_user_task_ctx(tid, |uctx| {
-        // SAFETY: tracee is registered and stopped, so its state pointer is valid and stable.
+    let mut view = view_of(pid);
+    let written = crate::user_task::with_user_task_ctx(tid, |uctx| {
+        // SAFETY: the tracee is in a trap, so nothing else writes its state.
         let state = unsafe { &mut *uctx.state.get() };
         #[cfg(target_arch = "x86_64")]
         {
@@ -1339,58 +1276,62 @@ fn set_tracee_regs(pid: u64, regs: user_regs_struct) -> bool {
             state.r10 = regs.r10;
             state.r9 = regs.r9;
             state.r8 = regs.r8;
+            match view.ret {
+                Some(_) => view.ret = Some(regs.rax),
+                None => state.rax = regs.rax,
+            }
             // At a seccomp event stop Linux lets the tracer replace the
-            // pending syscall through orig_rax. Preserve the normal rax path
-            // for all other stops; a signal-stop's orig_rax is descriptive,
-            // not a second writable register.
-            state.rax = if seccomp_event_stop {
-                regs.orig_rax
-            } else {
-                regs.rax
-            };
+            // pending syscall through orig_rax, which the resumed filter
+            // check reads back from the saved rax.
+            if view.syscall == Some(SyscallStop::Seccomp) {
+                state.rax = regs.orig_rax;
+            }
+            view.orig = regs.orig_rax;
             state.rcx = regs.rcx;
             state.rdx = regs.rdx;
             state.rsi = regs.rsi;
             state.rdi = regs.rdi;
-            state.rip = regs.rip;
+            state.rip = regs.rip.wrapping_sub(view.rewound);
             state.rflags = regs.eflags;
             state.rsp = regs.rsp;
             uctx.pending_fs_base.store(regs.fs_base, Ordering::Release);
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(not(target_arch = "x86_64"))]
         {
             state.x = regs.regs;
+            if view.ret.is_some() {
+                view.ret = Some(regs.regs[0]);
+            }
             state.sp = regs.sp;
-            state.pc = regs.pc;
-            state.spsr = regs.pstate;
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            state.x = regs.regs;
-            state.sp = regs.sp;
-            state.pc = regs.pc;
+            state.pc = regs.pc.wrapping_sub(view.rewound);
             state.spsr = regs.pstate;
         }
     })
-    .is_some()
+    .is_some();
+    if written {
+        let _ = with_row(pid, |row| row.view = view);
+    }
+    written
 }
 
-fn enable_tracee_singlestep(pid: u64) {
-    let tid = pid_to_tid(pid);
-    crate::user_task::with_user_task_ctx(tid, |uctx| {
-        // SAFETY: tracee is registered and stopped, so its state pointer is valid and stable.
+/// `user_enable_single_step` / `user_disable_single_step`: the trap flag
+/// (`TF`, `PSTATE.SS`) in the saved state.
+fn set_tracee_singlestep(pid: u64, on: bool) {
+    #[cfg(target_arch = "x86_64")]
+    const STEP: u64 = 1 << 8;
+    #[cfg(not(target_arch = "x86_64"))]
+    const STEP: u64 = 1 << 21;
+    crate::user_task::with_user_task_ctx(pid_to_tid(pid), |uctx| {
+        // SAFETY: the tracee is in a trap, so nothing else writes its state.
         let state = unsafe { &mut *uctx.state.get() };
         #[cfg(target_arch = "x86_64")]
-        {
-            state.rflags |= 1 << 8;
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            state.spsr |= 1 << 21;
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            let _ = state;
+        let flags = &mut state.rflags;
+        #[cfg(not(target_arch = "x86_64"))]
+        let flags = &mut state.spsr;
+        if on {
+            *flags |= STEP;
+        } else {
+            *flags &= !STEP;
         }
     });
 }
@@ -1405,803 +1346,460 @@ fn bytes_of_mut<T>(val: &mut T) -> &mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(val as *mut T as *mut u8, core::mem::size_of::<T>()) }
 }
 
-unsafe fn slice_from_ref<T>(val: &T) -> &[u8] {
-    // SAFETY: val is a valid reference, and size matches.
-    unsafe { core::slice::from_raw_parts(val as *const T as *const u8, core::mem::size_of::<T>()) }
+fn ok(value: u64) -> SyscallReturn {
+    SyscallReturn::ok(value)
 }
 
-unsafe fn slice_from_ref_mut<T>(val: &mut T) -> &mut [u8] {
-    // SAFETY: val is a valid mutable reference, and size matches.
-    unsafe { core::slice::from_raw_parts_mut(val as *mut T as *mut u8, core::mem::size_of::<T>()) }
+/// Did the request fail? Its value is then `-errno`.
+fn failed(ret: &SyscallReturn) -> bool {
+    (-4095..0).contains(&(ret.user_rax() as i64))
 }
+
+/// `put_user` of one word to the tracer.
+fn put_word(addr: u64, word: u64) -> SyscallReturn {
+    // SAFETY: `addr` is the tracer's user pointer; copy_to_user
+    // range-checks it and contains a fault.
+    match unsafe { copy_to_user(addr, &word.to_ne_bytes()) } {
+        Ok(_) => ok(0),
+        Err(_) => errno_ret(EFAULT),
+    }
+}
+
+// ── Requests ────────────────────────────────────────────────────────────
 
 pub fn sys_ptrace(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     let request = args.arg0;
-    let pid = args.arg1;
-    // The pid exactly as userspace wrote it (a `pid_t` in the caller's pid
-    // namespace), for the requests that resolve it with find_task_by_vpid.
+    // A `pid_t` in the CALLER's pid namespace.
     let user_pid = args.arg1 as i32;
     let addr = args.arg2;
     let data = args.arg3;
-
     let caller = current_task_id();
-    let caller_pid = tid_to_pid(caller);
 
-    // Every ptrace request except TRACEME names its target by pid, interpreted
-    // in the CALLER's pid namespace (Linux resolves it via
-    // find_get_task_by_vpid, kernel/ptrace.c). The `tracers` map and every
-    // ownership check key on the OUTER/visible pid — `caller_pid` above is
-    // `tid_to_pid(caller)`, the outer ProcessId — so the incoming pid MUST be
-    // translated inner->outer here. Untranslated, a containerized tracer could
-    // PTRACE_ATTACH + PTRACE_POKEDATA a host process (or SEIZE host pid 1) by
-    // its inner-namespace number: a containment escape with write primitives.
-    // An inner pid not bound in the caller's namespace is ESRCH.
-    #[cfg(feature = "container")]
-    let pid = if request == PTRACE_TRACEME {
-        pid
-    } else {
-        match crate::pid_ns::resolve_inner_pid(caller, pid) {
-            Some(outer) => outer,
-            None => {
-                ctx.set_return(errno_ret(ESRCH));
-                return;
-            }
-        }
+    if request == PTRACE_TRACEME {
+        ctx.set_return(ptrace_traceme(caller));
+        return;
+    }
+    // `find_get_task_by_vpid`: any thread, a non-leader's tid included, in
+    // the caller's pid namespace — never a raw scheduler TaskId. A pid not
+    // there is ESRCH before anything else.
+    let Some(task) = crate::handlers::find_task_by_vpid(caller, user_pid) else {
+        ctx.set_return(errno_ret(ESRCH));
+        return;
     };
-
-    // `ptrace_check_attach()` runs before request-specific validation.  This
-    // is also what makes page-in of a sparse tracee VMA safe: only a stopped
-    // tracee can have its inactive page tables changed by the tracer.
-    if !matches!(request, PTRACE_TRACEME | PTRACE_ATTACH)
-        && !ptrace_check_attach(pid, caller_pid, request == PTRACE_KILL)
-    {
+    if matches!(request, PTRACE_ATTACH | PTRACE_SEIZE) {
+        ctx.set_return(ptrace_attach(caller, task, request, addr, data));
+        return;
+    }
+    let pid = tid_to_pid(task);
+    // `ptrace_check_attach()` runs before request-specific validation. It is
+    // also what makes page-in of a sparse tracee VMA safe: only a tracee in a
+    // trap can have its inactive page tables changed by the tracer.
+    if !ptrace_check_attach(
+        pid,
+        tid_to_pid(caller),
+        matches!(request, PTRACE_KILL | PTRACE_INTERRUPT),
+    ) {
         ctx.set_return(errno_ret(ESRCH));
         return;
     }
+    let ret = ptrace_request(caller, task, pid, request, addr, data);
+    if failed(&ret) || request != PTRACE_DETACH {
+        ptrace_unfreeze(pid);
+    }
+    ctx.set_return(ret);
+}
 
+/// `ptrace_traceme`: the caller's real parent traces it from now on. Nothing
+/// happens if it has none or that one exits, as when it has passed
+/// `exit_ptrace` on Linux.
+fn ptrace_traceme(caller: u64) -> SyscallReturn {
+    let process = crate::handlers::task_to_pid_raw(caller).unwrap_or(caller);
+    let parent = crate::handlers::parent_of_get(process);
+    let wakes = {
+        let mut g = PTRACE_STATE.lock();
+        let Some(r) = g.as_mut() else {
+            return errno_ret(ENOSYS);
+        };
+        let key = tid_to_pid(caller);
+        // One tracer per thread.
+        if r.tracees.contains_key(&key) {
+            return errno_ret(EPERM);
+        }
+        let Some(parent) = parent.filter(|&p| !crate::handlers::task_is_exiting(p)) else {
+            return ok(0);
+        };
+        let row = Tracee {
+            tracer: tid_to_pid(parent),
+            view: RegView::USER,
+            ..Tracee::default()
+        };
+        link(r, key, row);
+        jobctl::attach(caller, false).1
+    };
+    wakes.fire();
+    ok(0)
+}
+
+/// `check_ptrace_options`, for PTRACE_SETOPTIONS and PTRACE_SEIZE.
+fn check_ptrace_options(caller: u64, data: u64) -> Result<(), i64> {
+    if data & !PTRACE_O_MASK != 0 {
+        return Err(EINVAL);
+    }
+    if data & PTRACE_O_SUSPEND_SECCOMP != 0 {
+        // CAP_SYS_ADMIN, and a tracer that is neither under seccomp itself
+        // nor suspended from it by its own tracer: otherwise a sandboxed task
+        // could lift its children's filters.
+        const CAP_SYS_ADMIN: u32 = 21;
+        if !crate::handlers::capable(CAP_SYS_ADMIN)
+            || crate::seccomp::mode_of(caller) != 0
+            || seccomp_suspended(caller)
+        {
+            return Err(EPERM);
+        }
+    }
+    Ok(())
+}
+
+/// `ptrace_attach`, for PTRACE_ATTACH and PTRACE_SEIZE.
+fn ptrace_attach(caller: u64, task: u64, request: u64, addr: u64, flags: u64) -> SyscallReturn {
+    let seize = request == PTRACE_SEIZE;
+    let mut options = 0;
+    if seize {
+        if addr != 0 {
+            return errno_ret(EIO);
+        }
+        // Not EINVAL as for PTRACE_SETOPTIONS: the two have always differed.
+        if flags & !PTRACE_O_MASK != 0 {
+            return errno_ret(EIO);
+        }
+        if let Err(e) = check_ptrace_options(caller, flags) {
+            return errno_ret(e);
+        }
+        options = flags;
+    }
+    // `PF_KTHREAD`: a task without a user context.
+    if crate::user_task::with_user_task_ctx(task, |_| ()).is_none() {
+        return errno_ret(EPERM);
+    }
+    // Attaching to yourself is EPERM, not EINVAL; and a thread may not trace
+    // its own leader or a sibling either.
+    if crate::handlers::same_thread_group(task, caller) {
+        return errno_ret(EPERM);
+    }
+    // `__ptrace_may_access(task, PTRACE_MODE_ATTACH_REALCREDS)`: without it any
+    // task could attach to any other and PTRACE_POKEDATA into it.
+    if !crate::handlers::ptrace_may_access(caller, task) {
+        return errno_ret(EPERM);
+    }
+    let key = tid_to_pid(task);
+    let (trapping, wakes) = {
+        let mut g = PTRACE_STATE.lock();
+        let Some(r) = g.as_mut() else {
+            return errno_ret(ENOSYS);
+        };
+        // `exit_state`, and one tracer per thread.
+        if crate::handlers::task_is_exiting(task) || r.tracees.contains_key(&key) {
+            return errno_ret(EPERM);
+        }
+        let row = Tracee {
+            tracer: tid_to_pid(caller),
+            options,
+            view: RegView::USER,
+            ..Tracee::default()
+        };
+        link(r, key, row);
+        jobctl::attach(task, seize)
+    };
+    wakes.fire();
+    // `ptrace_set_stopped`: PTRACE_SEIZE does not stop the tracee.
+    if !seize {
+        let _ = crate::handlers::raise_thread_signal(
+            task,
+            SIGSTOP,
+            crate::handlers::GroupSigInfo::Kernel,
+        );
+    }
+    // A tracee that was stopped traps now; the tracer's wait that follows
+    // must find it in the trap, so it waits until it is (killably).
+    if trapping {
+        wait_trapped(caller, task);
+    }
+    ok(0)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn wait_trapped(caller: u64, task: u64) {
+    let _ = crate::user_task::own_stack_wait(
+        true,
+        || {
+            jobctl::flags(task) & jobctl::TRAPPING == 0
+                || crate::handlers::task_fatal_signal_pending(caller)
+        },
+        |waker| crate::handlers::register_signal_waker(caller, waker.clone()),
+    );
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn wait_trapped(_caller: u64, _task: u64) {}
+
+fn ptrace_request(
+    caller: u64,
+    task: u64,
+    pid: u64,
+    request: u64,
+    addr: u64,
+    data: u64,
+) -> SyscallReturn {
     match request {
-        PTRACE_TRACEME => {
-            // `parent_of` stores the parent's TASK id, but the `tracers` map is
-            // visible-pid → visible-pid (matching PTRACE_ATTACH's
-            // `insert(pid, caller_pid)` and every ownership check, which use
-            // `tid_to_pid` visible pids). Storing the raw task id here made all
-            // the ownership checks fail with EPERM for a self-traced child.
-            let parent_pid = match crate::handlers::parent_of_get(caller_pid) {
-                Some(p) => tid_to_pid(p),
-                None => {
-                    ctx.set_return(errno_ret(EINVAL));
-                    return;
-                }
-            };
-            let mut g = PTRACE_STATE.lock();
-            if let Some(r) = g.as_mut() {
-                // `kernel/ptrace.c::ptrace_traceme` opens with
-                // `int ret = -EPERM;` and only `if (!current->ptrace)`
-                // clears it — one tracer per process. A genuine EPERM,
-                // not the -1 sentinel.
-                if r.tracers.contains_key(&caller_pid) {
-                    ctx.set_return(errno_ret(EPERM));
-                    return;
-                }
-                PTRACE_TRACEES.fetch_add(1, Ordering::Release);
-                r.tracers.insert(caller_pid, parent_pid);
-                ctx.set_return(SyscallReturn::ok(0));
-            } else {
-                ctx.set_return(errno_ret(ENOSYS));
-            }
-        }
-        PTRACE_ATTACH => {
-            // `SYSCALL_DEFINE4(ptrace)` resolves the pid FIRST
-            // (`find_get_task_by_vpid` → -ESRCH) and only then calls
-            // `ptrace_attach`, so a pid that does not exist outranks every
-            // attach-time check below.
-            // `find_get_task_by_vpid` finds ANY thread — a non-leader's tid
-            // included — and never a raw scheduler TaskId.
-            let Some(tid) = crate::handlers::find_task_by_vpid(caller, user_pid)
-                .filter(|&t| crate::user_task::with_user_task_ctx(t, |_| ()).is_some())
-            else {
-                ctx.set_return(errno_ret(ESRCH));
-                return;
-            };
-            // `kernel/ptrace.c::ptrace_attach`:
-            //
-            //     if (unlikely(task->flags & PF_KTHREAD))
-            //             return -EPERM;
-            //     if (same_thread_group(task, current))
-            //             return -EPERM;
-            //
-            // Attaching to yourself is EPERM, not EINVAL. EINVAL tells a
-            // caller "the request you built is malformed" — a library
-            // probing whether it may self-trace (gdb, sanitizers, crash
-            // handlers that fork a helper) treats that as a bug in its own
-            // argument marshalling, while EPERM correctly says the target
-            // is off limits and the probe should fall back.
-            // `same_thread_group`, not "same tid": a thread may not trace its
-            // own leader or a sibling either.
-            if crate::handlers::same_thread_group(tid, caller) {
-                ctx.set_return(errno_ret(EPERM));
-                return;
-            }
-            // `ptrace_attach` -> `__ptrace_may_access(task,
-            // PTRACE_MODE_ATTACH_REALCREDS)`. Nothing here asked whose
-            // process the target was, so any task could attach to any other
-            // and then `PTRACE_POKEDATA` into it — a write primitive into a
-            // more privileged process. The REALCREDS mode is why the check
-            // compares the caller's REAL uid: this is a syscall that
-            // explicitly names another process, not a filesystem access.
-            if !crate::handlers::ptrace_may_access(caller, tid) {
-                ctx.set_return(errno_ret(EPERM));
-                return;
-            }
-            {
-                let mut g = PTRACE_STATE.lock();
-                if let Some(r) = g.as_mut() {
-                    // `ptrace_attach`: `if (task->ptrace) return -EPERM;`
-                    // — a process can have only ONE tracer. A genuine
-                    // EPERM, not the -1 sentinel.
-                    if r.tracers.contains_key(&pid) {
-                        ctx.set_return(errno_ret(EPERM));
-                        return;
-                    }
-                    PTRACE_TRACEES.fetch_add(1, Ordering::Release);
-                    r.tracers.insert(pid, caller_pid);
-                } else {
-                    ctx.set_return(errno_ret(ENOSYS));
-                    return;
-                }
-            }
-            // `send_sig_info(SIGSTOP, SEND_SIG_PRIV, task)`.
-            let info = crate::handlers::GroupSigInfo::Kernel;
-            let _ = crate::handlers::raise_thread_signal(tid, SIGSTOP, info);
-            ctx.set_return(SyscallReturn::ok(0));
-        }
         PTRACE_DETACH => {
-            let mut g = PTRACE_STATE.lock();
-            if let Some(r) = g.as_mut() {
-                if r.tracers.get(&pid).copied() != Some(caller_pid) {
-                    // ESRCH, not EPERM: see `ESRCH_NOT_TRACER`.
-                    ctx.set_return(SyscallReturn::ok(ESRCH_NOT_TRACER));
-                    return;
-                }
-                // `kernel/ptrace.c::ptrace_detach`:
-                //
-                //     static int ptrace_detach(struct task_struct *child,
-                //                              unsigned int data)
-                //     {
-                //             if (!valid_signal(data))
-                //                     return -EIO;
-                //
-                // `data` names the signal to deliver as the tracee
-                // resumes. Note the parameter WIDTH: `unsigned int`, so
-                // only the low 32 bits are examined — 0x1_0000_0000
-                // detaches with signal 0 instead of failing.
-                // valid_signal() is `sig <= _NSIG` (64).
-                //
-                // A tracer that passes a bad signal must learn its detach
-                // did NOT happen; returning 0 would leave it believing the
-                // tracee was released while it is still stopped and still
-                // attached, and its next waitpid would hang.
-                if (data as u32) as u64 > 64 {
-                    ctx.set_return(errno_ret(EIO));
-                    return;
-                }
-                if r.tracers.remove(&pid).is_some() {
-                    PTRACE_TRACEES.fetch_sub(1, Ordering::Release);
-                }
-                forget_tracee_state(r, pid);
+            // `ptrace_detach(child, unsigned int data)`: only the low 32 bits
+            // name the signal the tracee resumes with, and an invalid one
+            // leaves it attached.
+            let signum = data as u32;
+            if signum > 64 {
+                return errno_ret(EIO);
             }
-            let tid = pid_to_tid(pid);
-            // As for a resume: a tracee parked on the stop's infinite
-            // deadline (or born stopped and never run) must not stay parked.
-            crate::user_task::with_user_task_ctx(tid, |uc| {
-                uc.sleep_deadline_ns.store(0, Ordering::Release);
-            });
-            crate::handlers::wake_signal(tid);
-            ctx.set_return(SyscallReturn::ok(0));
+            let wakes = {
+                let mut g = PTRACE_STATE.lock();
+                let Some(r) = g.as_mut() else {
+                    return errno_ret(ESRCH);
+                };
+                let _ = unlink(r, pid);
+                jobctl::detach(task, Some(signum))
+            };
+            wakes.fire();
+            crate::handlers::forget_trap_report(caller, pid);
+            ok(0)
         }
         PTRACE_PEEKTEXT | PTRACE_PEEKDATA => {
-            // `kernel/ptrace.c::generic_ptrace_peekdata`:
-            //
-            //     copied = ptrace_access_vm(tsk, addr, &tmp,
-            //                               sizeof(tmp), FOLL_FORCE);
-            //     if (copied != sizeof(tmp))
-            //             return -EIO;
-            //     return put_user(tmp, (unsigned long __user *)data);
-            //
-            // The word goes to the TRACER's `*data` and the syscall itself
-            // returns 0 (libc's ptrace() wrapper passes `&ret` as `data` and
-            // returns that). An address the TRACEE has not mapped is EIO,
-            // not EFAULT — EFAULT would accuse the tracer of passing a bad
-            // pointer of its own; gdb's unwinder keys on EIO to mean "that
-            // address isn't there". Only the write-back to `data` is EFAULT.
-            //
-            // The bytes come from the tracee's region table through
-            // `access_remote` — never from a walk of its page-table leaves,
-            // which (a) named the 4 KiB frame without the in-page offset,
-            // so every byte of the word read the page's first byte, and (b)
-            // cannot see a PROT_NONE page's data at all.
-            let tid = pid_to_tid(pid);
+            // `generic_ptrace_peekdata`: the word goes to the TRACER's `*data`
+            // and the syscall returns 0. An address the TRACEE has not mapped
+            // is EIO (gdb's unwinder keys on it); only the write-back is
+            // EFAULT. The bytes come from the tracee's region table through
+            // `access_remote`, which sees a PROT_NONE page's data too.
             let mut word = [0u8; core::mem::size_of::<u64>()];
             let copied =
-                crate::handlers::ptrace_access_vm(caller, tid, addr, RemoteBuf::Read(&mut word));
+                crate::handlers::ptrace_access_vm(caller, task, addr, RemoteBuf::Read(&mut word));
             if copied != word.len() {
-                ctx.set_return(errno_ret(EIO));
-                return;
+                return errno_ret(EIO);
             }
-            // SAFETY: `data` is the tracer's user pointer; copy_to_user
-            // range-validates it and contains a fault.
-            if unsafe { copy_to_user(data, &word) }.is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-                return;
-            }
-            ctx.set_return(SyscallReturn::ok(0));
+            put_word(data, u64::from_ne_bytes(word))
         }
         PTRACE_POKETEXT | PTRACE_POKEDATA => {
-            // `kernel/ptrace.c::generic_ptrace_pokedata`:
-            //
-            //     copied = ptrace_access_vm(tsk, addr, &data, sizeof(data),
-            //                               FOLL_FORCE | FOLL_WRITE);
-            //     return (copied == sizeof(data)) ? 0 : -EIO;
-            //
-            // FOLL_FORCE lets a breakpoint land in read-only text; the write
-            // breaks COW in the tracee only, so neither a fork sibling still
-            // sharing the frame nor the file behind the mapping sees it. A
-            // word crossing into an unwritable page is written up to that
-            // page and still reports EIO, as Linux's short copy does.
-            let tid = pid_to_tid(pid);
+            // `generic_ptrace_pokedata`: FOLL_FORCE lets a breakpoint land in
+            // read-only text; the write breaks COW in the tracee only. A word
+            // crossing into an unwritable page is written up to that page and
+            // still reports EIO, as Linux's short copy does.
             let bytes = data.to_ne_bytes();
             let copied =
-                crate::handlers::ptrace_access_vm(caller, tid, addr, RemoteBuf::Write(&bytes));
+                crate::handlers::ptrace_access_vm(caller, task, addr, RemoteBuf::Write(&bytes));
             if copied == bytes.len() {
-                ctx.set_return(SyscallReturn::ok(0));
+                ok(0)
             } else {
-                ctx.set_return(errno_ret(EIO));
+                errno_ret(EIO)
             }
         }
+        #[cfg(target_arch = "x86_64")]
         PTRACE_GETREGS => {
-            {
-                let g = PTRACE_STATE.lock();
-                if let Some(r) = g.as_ref() {
-                    if r.tracers.get(&pid).copied() != Some(caller_pid) {
-                        // ESRCH, not EPERM: see `ESRCH_NOT_TRACER`.
-                        ctx.set_return(SyscallReturn::ok(ESRCH_NOT_TRACER));
-                        return;
-                    }
-                }
-            }
-            let regs = match get_tracee_regs(pid) {
-                Some(r) => r,
-                None => {
-                    ctx.set_return(errno_ret(ESRCH));
-                    return;
-                }
+            let Some(regs) = get_tracee_regs(pid) else {
+                return errno_ret(ESRCH);
             };
             // SAFETY: data is a user pointer, range-checked by copy_to_user.
-            if unsafe { copy_to_user(data, slice_from_ref(&regs)) }.is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-            } else {
-                ctx.set_return(SyscallReturn::ok(0));
+            match unsafe { copy_to_user(data, bytes_of(&regs)) } {
+                Ok(_) => ok(0),
+                Err(_) => errno_ret(EFAULT),
             }
         }
+        #[cfg(target_arch = "x86_64")]
         PTRACE_SETREGS => {
-            {
-                let g = PTRACE_STATE.lock();
-                if let Some(r) = g.as_ref() {
-                    if r.tracers.get(&pid).copied() != Some(caller_pid) {
-                        // ESRCH, not EPERM: see `ESRCH_NOT_TRACER`.
-                        ctx.set_return(SyscallReturn::ok(ESRCH_NOT_TRACER));
-                        return;
-                    }
-                }
-            }
             let mut regs = user_regs_struct::default();
             // SAFETY: data is a user pointer, range-checked by copy_from_user.
-            if unsafe { copy_from_user(slice_from_ref_mut(&mut regs), data) }.is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-                return;
+            if unsafe { copy_from_user(bytes_of_mut(&mut regs), data) }.is_err() {
+                return errno_ret(EFAULT);
             }
             if set_tracee_regs(pid, regs) {
-                ctx.set_return(SyscallReturn::ok(0));
+                ok(0)
             } else {
-                ctx.set_return(errno_ret(ESRCH));
+                errno_ret(ESRCH)
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        PTRACE_PEEKUSER => {
+            // x86 `arch_ptrace`: an aligned offset into `struct user`, whose
+            // `regs` come first; the rest reads 0 here (no FPU image there, no
+            // debug registers set). The word goes to `*data`.
+            if addr % 8 != 0 || addr >= SIZEOF_STRUCT_USER {
+                return errno_ret(EIO);
+            }
+            let word = if (addr as usize) < core::mem::size_of::<user_regs_struct>() {
+                let Some(regs) = get_tracee_regs(pid) else {
+                    return errno_ret(ESRCH);
+                };
+                let at = addr as usize;
+                u64::from_ne_bytes(bytes_of(&regs)[at..at + 8].try_into().unwrap_or([0; 8]))
+            } else {
+                0
+            };
+            put_word(data, word)
+        }
+        #[cfg(target_arch = "x86_64")]
+        PTRACE_POKEUSER => {
+            // Only `regs` is writable; the debug registers are not supported.
+            if addr % 8 != 0 || addr as usize >= core::mem::size_of::<user_regs_struct>() {
+                return errno_ret(EIO);
+            }
+            let Some(mut regs) = get_tracee_regs(pid) else {
+                return errno_ret(ESRCH);
+            };
+            let at = addr as usize;
+            bytes_of_mut(&mut regs)[at..at + 8].copy_from_slice(&data.to_ne_bytes());
+            if set_tracee_regs(pid, regs) {
+                ok(0)
+            } else {
+                errno_ret(ESRCH)
             }
         }
         PTRACE_CONT | PTRACE_SINGLESTEP | PTRACE_SYSCALL => {
-            // The stop's own signal and its dequeued payload, for an injection
-            // of that same signal below.
-            let mut stopped_with: Option<(u32, Option<StopPayload>)> = None;
-            {
-                let mut g = PTRACE_STATE.lock();
-                if let Some(r) = g.as_mut() {
-                    if r.tracers.get(&pid).copied() != Some(caller_pid) {
-                        // ESRCH, not EPERM: see `ESRCH_NOT_TRACER`.
-                        ctx.set_return(SyscallReturn::ok(ESRCH_NOT_TRACER));
-                        return;
-                    }
-                    // `kernel/ptrace.c::ptrace_resume`:
-                    //
-                    //     if (!valid_signal(data))
-                    //             return -EIO;
-                    //
-                    // `valid_signal()` is `sig <= _NSIG` (64). This runs
-                    // before the tracee is woken, so a bad signal number
-                    // leaves the tracee stopped — the tracer must learn
-                    // that from the errno. Returning 0 while quietly
-                    // dropping the signal (what this arm did for anything
-                    // >= 32) tells a tracer its SIGCONT/SIGTERM injection
-                    // succeeded when nothing was delivered.
-                    if data > 64 {
-                        ctx.set_return(errno_ret(EIO));
-                        return;
-                    }
-                    r.stopped.remove(&pid);
-                    if let Some(sig) = r.stop_signal.remove(&pid) {
-                        stopped_with = Some((sig, r.stop_payload.remove(&pid)));
-                    }
-                    // The tracee is leaving the stop: the exit-stop's pinned
-                    // orig_rax was there only for the tracer's GETREGS while
-                    // stopped, so drop it now (state.rax resumes as truth).
-                    r.orig_rax.remove(&pid);
-                    r.stop_rax.remove(&pid);
-                    r.last_siginfo.remove(&pid);
-                    // PTRACE_SYSCALL arms a stop at the next syscall boundary.
-                    // The syscall-stop hook (ptrace_syscall_stop) toggles this
-                    // Entry → Exit → None; whichever phase is pending now is
-                    // re-armed here so the tracee stops at that boundary next.
-                    // PTRACE_CONT/SINGLESTEP clear syscall tracing entirely.
-                    if request == PTRACE_SYSCALL {
-                        let next = match r
-                            .syscall_stop
-                            .get(&pid)
-                            .copied()
-                            .unwrap_or(SyscallStopPhase::None)
-                        {
-                            // Mid-syscall (stopped at entry) → stop at the exit.
-                            SyscallStopPhase::Exit => SyscallStopPhase::Exit,
-                            // At an exit stop or freshly resumed → stop at the
-                            // next entry.
-                            _ => SyscallStopPhase::Entry,
-                        };
-                        r.syscall_stop.insert(pid, next);
-                    } else {
-                        r.syscall_stop.remove(&pid);
-                    }
-                }
+            // `ptrace_resume`: `valid_signal(data)` first, so a bad signal
+            // leaves the tracee in its trap.
+            if data > 64 {
+                return errno_ret(EIO);
             }
-            if request == PTRACE_SINGLESTEP {
-                enable_tracee_singlestep(pid);
-            }
-            let tid = pid_to_tid(pid);
-            if data != 0 {
-                // `ptrace_signal`: resuming with the stop's own signal delivers
-                // it with its original siginfo (a sigqueue value, SIGCHLD's
-                // status); any other signal is a new one from the tracer.
-                let signum = data as u32;
-                let info = match stopped_with {
-                    Some((stopped_at, info)) if stopped_at == signum => {
-                        info.unwrap_or(StopPayload::generic(crate::handlers::SI_USER, 0, 0))
-                    }
-                    _ => StopPayload::sender(tid),
-                };
-                set_ptrace_signal_bypass(pid, signum);
-                crate::handlers::hand_back_signal(tid, signum, info);
-            }
-            // Clear the tracee's infinite park deadline as well as waking it.
-            // `wake_signal` alone is a nudge: if the tracee has not reached its
-            // park loop yet there is no waker registered to receive it, and it
-            // would then park on the u64::MAX deadline the stop armed with
-            // nobody left to wake it. Zeroing the deadline makes the resume
-            // durable — `park_should_block` sees a park with no deadline and
-            // declines to block.
-            crate::user_task::with_user_task_ctx(tid, |uc| {
-                uc.sleep_deadline_ns.store(0, Ordering::Release);
-            });
-            crate::handlers::wake_signal(tid);
-            ctx.set_return(SyscallReturn::ok(0));
-        }
-        PTRACE_SETOPTIONS => {
-            // `check_ptrace_options`, PTRACE_O_SUSPEND_SECCOMP arm (after the
-            // mask test below): CAP_SYS_ADMIN, and a tracer that is neither
-            // under seccomp itself nor suspended-from-it by its own tracer —
-            // otherwise a sandboxed task could lift its children's filters.
-            // Evaluated before PTRACE_STATE is taken: it reads other tables.
-            let suspend_seccomp_refusal = if data & PTRACE_O_SUSPEND_SECCOMP != 0 {
-                const CAP_SYS_ADMIN: u32 = 21;
-                if !crate::handlers::capable(CAP_SYS_ADMIN)
-                    || crate::seccomp::mode_of(caller) != 0
-                    || ptrace_options(caller_pid) & PTRACE_O_SUSPEND_SECCOMP != 0
-                {
-                    Some(EPERM)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            {
-                let mut g = PTRACE_STATE.lock();
-                if let Some(r) = g.as_mut() {
-                    if r.tracers.get(&pid).copied() != Some(caller_pid) {
-                        // ESRCH, not EPERM: see `ESRCH_NOT_TRACER`.
-                        ctx.set_return(SyscallReturn::ok(ESRCH_NOT_TRACER));
-                        return;
-                    }
-                    // `kernel/ptrace.c::check_ptrace_options`, reached via
-                    // `ptrace_setoptions`:
-                    //
-                    //     if (data & ~(unsigned long)PTRACE_O_MASK)
-                    //             return -EINVAL;
-                    //
-                    // Storing a bit OUTSIDE PTRACE_O_MASK and answering 0
-                    // is the silent kind of divergence: PTRACE_SETOPTIONS
-                    // is how a tracer feature-probes: it sets the bit it
-                    // wants and reads the errno. Told "accepted" for a
-                    // PTRACE_O_* this kernel has never heard of, it stops
-                    // arranging a fallback and then waits forever for a
-                    // stop that will never be reported. EINVAL — the same
-                    // answer a real kernel too old for that option gives —
-                    // keeps the probe honest.
-                    //
-                    // Every bit inside the mask is acted on: TRACESYSGOOD,
-                    // TRACEEXEC, TRACEFORK/VFORK/CLONE (auto-attach plus the
-                    // event stop — `attach_new_child`), TRACEVFORKDONE,
-                    // TRACEEXIT, TRACESECCOMP, EXITKILL and SUSPEND_SECCOMP.
-                    if data & !PTRACE_O_MASK != 0 {
-                        ctx.set_return(errno_ret(EINVAL));
-                        return;
-                    }
-                    if let Some(e) = suspend_seccomp_refusal {
-                        ctx.set_return(errno_ret(e));
-                        return;
-                    }
-                    r.options.insert(pid, data);
-                }
-            }
-            ctx.set_return(SyscallReturn::ok(0));
-        }
-        PTRACE_GETEVENTMSG => {
-            // `ptrace_request`:
-            //
-            //     case PTRACE_GETEVENTMSG:
-            //             ret = put_user(child->ptrace_message, datalp);
-            //
-            // The message of the last event stop (a new child's pid, an exit
-            // status, a seccomp filter's data); 0 if there never was one.
-            let msg = PTRACE_STATE
-                .lock()
-                .as_ref()
-                .and_then(|r| r.event_msg.get(&pid).copied())
-                .unwrap_or(0);
-            // SAFETY: `data` is the tracer's user pointer; copy_to_user
-            // range-checks it and contains a fault.
-            if unsafe { copy_to_user(data, &msg.to_ne_bytes()) }.is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-            } else {
-                ctx.set_return(SyscallReturn::ok(0));
-            }
-        }
-        PTRACE_GETSIGINFO => {
-            // `ptrace_getsiginfo`: EINVAL when the stop has no siginfo (a
-            // group-stop), then `copy_siginfo_to_user` → EFAULT.
-            let info = PTRACE_STATE
-                .lock()
-                .as_ref()
-                .and_then(|r| r.last_siginfo.get(&pid).copied());
-            let Some(info) = info else {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            };
-            // SAFETY: as above.
-            if unsafe { copy_to_user(data, &info) }.is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-            } else {
-                ctx.set_return(SyscallReturn::ok(0));
-            }
-        }
-        PTRACE_GETREGSET => {
-            // addr = regset id (NT_PRSTATUS / x86 NT_PRFPREG); data = iovec*
-            // {base, len}.
-            {
-                let g = PTRACE_STATE.lock();
-                if let Some(r) = g.as_ref() {
-                    if r.tracers.get(&pid).copied() != Some(caller_pid) {
-                        // ESRCH, not EPERM: see `ESRCH_NOT_TRACER`.
-                        ctx.set_return(SyscallReturn::ok(ESRCH_NOT_TRACER));
-                        return;
-                    }
-                }
-            }
-            // `kernel/ptrace.c::ptrace_request`, case PTRACE_GETREGSET:
-            //
-            //     if (!access_ok(uiov, sizeof(*uiov)))
-            //             return -EFAULT;
-            //     if (__get_user(kiov.iov_base, &uiov->iov_base) ||
-            //         __get_user(kiov.iov_len, &uiov->iov_len))
-            //             return -EFAULT;
-            //     ret = ptrace_regset(child, request, addr, &kiov);
-            //
-            // ORDER: the iovec is read BEFORE `ptrace_regset` looks at the
-            // regset id, so a faulting iovec beats an unknown regset. A
-            // tool that feature-probes regsets (CRIU asks for NT_X86_XSTATE
-            // and friends) must be able to tell "this kernel has no such
-            // regset" (EINVAL) from "I handed you a bad iovec" (EFAULT);
-            // checking the id first reports EINVAL for both and makes it
-            // silently skip a regset it should have retried.
-            //
-            // Read the caller's iovec (two u64s: iov_base, iov_len).
-            let mut iov = [0u64; 2];
-            // SAFETY: `data` is a user pointer, range-checked by copy_from_user.
-            if unsafe { copy_from_user(bytes_of_mut(&mut iov), data) }.is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-                return;
-            }
-            // WIDTH: `ptrace_regset(struct task_struct *task, int req,
-            // unsigned int type, struct iovec *kiov)` takes the regset id
-            // as `unsigned int`, so only the low 32 bits of `addr` select
-            // it — supported regsets with junk in the high half still resolve.
-            // `ptrace_regset` returns EINVAL when `find_regset` misses.
-            match addr as u32 as u64 {
-                NT_PRSTATUS => {
-                    let regs = match get_tracee_regs(pid) {
-                        Some(r) => r,
-                        None => {
-                            ctx.set_return(errno_ret(ESRCH));
-                            return;
-                        }
-                    };
-                    let full = core::mem::size_of::<user_regs_struct>();
-                    let n = core::cmp::min(iov[1] as usize, full);
-                    // SAFETY: regs is a valid stack value; slice its first `n` bytes.
-                    let src = unsafe { slice_from_ref(&regs) };
-                    // SAFETY: iov[0] is a user pointer, range-checked by copy_to_user.
-                    if iov[0] != 0 && unsafe { copy_to_user(iov[0], &src[..n]) }.is_err() {
-                        ctx.set_return(errno_ret(EFAULT));
-                        return;
-                    }
-                    // Report the number of bytes actually written back in iov_len.
-                    iov[1] = n as u64;
-                }
-                #[cfg(target_arch = "x86_64")]
-                NT_PRFPREG => {
-                    // Keep the same liveness/error contract as PRSTATUS.
-                    // The process is ptrace-stopped at this point, so its
-                    // saved FPU image is authoritative rather than live CPU
-                    // register state.
-                    if get_tracee_regs(pid).is_none() {
-                        ctx.set_return(errno_ret(ESRCH));
-                        return;
-                    }
-                    let regs = crate::user_task::ptrace_legacy_fpu(pid_to_tid(pid));
-                    let n = core::cmp::min(iov[1] as usize, regs.len());
-                    // SAFETY: iov[0] is a user pointer, range-checked by copy_to_user.
-                    if iov[0] != 0 && unsafe { copy_to_user(iov[0], &regs[..n]) }.is_err() {
-                        ctx.set_return(errno_ret(EFAULT));
-                        return;
-                    }
-                    iov[1] = n as u64;
-                }
-                _ => {
-                    ctx.set_return(errno_ret(EINVAL));
-                    return;
-                }
-            }
-            // SAFETY: `data` is a user pointer, range-checked by copy_to_user.
-            let _ = unsafe { copy_to_user(data, bytes_of(&iov)) };
-            ctx.set_return(SyscallReturn::ok(0));
-        }
-        PTRACE_SETREGSET => {
-            {
-                let g = PTRACE_STATE.lock();
-                if let Some(r) = g.as_ref() {
-                    if r.tracers.get(&pid).copied() != Some(caller_pid) {
-                        // ESRCH, not EPERM: see `ESRCH_NOT_TRACER`.
-                        ctx.set_return(SyscallReturn::ok(ESRCH_NOT_TRACER));
-                        return;
-                    }
-                }
-            }
-            // Same order as PTRACE_GETREGSET above: `ptrace_request`
-            // faults on the iovec first, `ptrace_regset` validates the
-            // regset id second.
-            let mut iov = [0u64; 2];
-            // SAFETY: `data` is a user pointer, range-checked by copy_from_user.
-            if unsafe { copy_from_user(bytes_of_mut(&mut iov), data) }.is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-                return;
-            }
-            // WIDTH: the regset id is `unsigned int` in `ptrace_regset`.
-            if addr as u32 as u64 != NT_PRSTATUS {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            }
-            // `ptrace_regset`: `if (!regset || (kiov->iov_len %
-            // regset->size) != 0) return -EINVAL;`
-            //
-            // LINUX-GAP: Linux only requires the length to be a multiple of
-            // the register size (8) and then clamps it, so a partial
-            // SETREGSET writes the leading registers; NARF has no partial
-            // path and requires the whole struct. The errno for a rejected
-            // length is EINVAL either way.
-            let full = core::mem::size_of::<user_regs_struct>();
-            if (iov[1] as usize) < full {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            }
-            let mut regs = user_regs_struct::default();
-            // SAFETY: iov[0] is a user pointer, range-checked by copy_from_user.
-            if unsafe { copy_from_user(slice_from_ref_mut(&mut regs), iov[0]) }.is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-                return;
-            }
-            if set_tracee_regs(pid, regs) {
-                ctx.set_return(SyscallReturn::ok(0));
-            } else {
-                ctx.set_return(errno_ret(ESRCH));
-            }
-        }
-        PTRACE_PEEKUSER => {
-            // addr = byte offset into user_regs_struct (index*8).
-            {
-                let g = PTRACE_STATE.lock();
-                if let Some(r) = g.as_ref() {
-                    if r.tracers.get(&pid).copied() != Some(caller_pid) {
-                        // ESRCH, not EPERM: see `ESRCH_NOT_TRACER`.
-                        ctx.set_return(SyscallReturn::ok(ESRCH_NOT_TRACER));
-                        return;
-                    }
-                }
-            }
-            // `arch/x86/kernel/ptrace.c::arch_ptrace`, case PTRACE_PEEKUSR:
-            //
-            //     ret = -EIO;
-            //     if ((addr & (sizeof(data) - 1)) ||
-            //         addr >= sizeof(struct user))
-            //             break;
-            //
-            // A misaligned or out-of-range USER-area offset is EIO, not
-            // EFAULT: `addr` is an offset into a kernel-side struct, not a
-            // pointer, so there is no fault to report. libthread_db and
-            // gdb probe this offset space to discover which registers a
-            // kernel exposes, and they read EIO as "no such register"
-            // while EFAULT looks like a broken tracer buffer.
-            //
-            // ORDER: this guard sits at the top of arch_ptrace's case, so
-            // the offset is rejected before the tracee's saved registers
-            // are even fetched.
-            //
-            // LINUX-GAP: Linux bounds this by `sizeof(struct user)` (which
-            // also covers u_debugreg and the a.out header fields) and
-            // returns 0 for in-range offsets past user_regs_struct; NARF
-            // only models user_regs_struct, so those offsets are EIO here.
-            let nregs = core::mem::size_of::<user_regs_struct>() / 8;
-            let idx = (addr as usize) / 8;
-            if addr % 8 != 0 || idx >= nregs {
-                ctx.set_return(errno_ret(EIO));
-                return;
-            }
-            let regs = match get_tracee_regs(pid) {
-                Some(r) => r,
-                None => {
-                    ctx.set_return(errno_ret(ESRCH));
-                    return;
-                }
-            };
-            // SAFETY: idx is in bounds of the [u64; nregs]-shaped regs struct.
-            let val = unsafe { *(&regs as *const user_regs_struct as *const u64).add(idx) };
-            // PEEKUSER returns the word as the syscall value; glibc/musl also
-            // accept it written to `data` (PTRACE_PEEK* variant), so mirror it.
-            // SAFETY: `data` is a user pointer, range-checked by copy_to_user.
-            if data != 0 && unsafe { copy_to_user(data, &val.to_ne_bytes()) }.is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-                return;
-            }
-            ctx.set_return(SyscallReturn::ok(val));
-        }
-        PTRACE_POKEUSER => {
-            {
-                let g = PTRACE_STATE.lock();
-                if let Some(r) = g.as_ref() {
-                    if r.tracers.get(&pid).copied() != Some(caller_pid) {
-                        // ESRCH, not EPERM: see `ESRCH_NOT_TRACER`.
-                        ctx.set_return(SyscallReturn::ok(ESRCH_NOT_TRACER));
-                        return;
-                    }
-                }
-            }
-            // `arch/x86/kernel/ptrace.c::arch_ptrace`, case PTRACE_POKEUSR,
-            // uses the identical `ret = -EIO;` guard as PEEKUSR above:
-            //
-            //     if ((addr & (sizeof(data) - 1)) ||
-            //         addr >= sizeof(struct user))
-            //             break;
-            let nregs = core::mem::size_of::<user_regs_struct>() / 8;
-            let idx = (addr as usize) / 8;
-            if addr % 8 != 0 || idx >= nregs {
-                ctx.set_return(errno_ret(EIO));
-                return;
-            }
-            let mut regs = match get_tracee_regs(pid) {
-                Some(r) => r,
-                None => {
-                    ctx.set_return(errno_ret(ESRCH));
-                    return;
-                }
-            };
-            // SAFETY: idx is in bounds of the [u64; nregs]-shaped regs struct.
-            unsafe { *(&mut regs as *mut user_regs_struct as *mut u64).add(idx) = data };
-            if set_tracee_regs(pid, regs) {
-                ctx.set_return(SyscallReturn::ok(0));
-            } else {
-                ctx.set_return(errno_ret(ESRCH));
-            }
+            let _ = with_row(pid, |row| row.trace_syscalls = request == PTRACE_SYSCALL);
+            set_tracee_singlestep(pid, request == PTRACE_SINGLESTEP);
+            jobctl::resume(task, data as u32);
+            ok(0)
         }
         PTRACE_KILL => {
-            // `SYSCALL_DEFINE4(ptrace)` still runs
-            //
-            //     ret = ptrace_check_attach(child, request == PTRACE_KILL ||
-            //                               request == PTRACE_INTERRUPT);
-            //
-            // for PTRACE_KILL — `ignore_state` only waives the "must be in
-            // TASK_TRACED" half; `child->ptrace && child->parent ==
-            // current` is still required, and failing it is ESRCH. Without
-            // this check any process could SIGKILL any pid through
-            // ptrace(2), and a tracer whose tracee has already exited would
-            // be told the kill "worked".
-            {
-                let g = PTRACE_STATE.lock();
-                if let Some(r) = g.as_ref() {
-                    if r.tracers.get(&pid).copied() != Some(caller_pid) {
-                        ctx.set_return(SyscallReturn::ok(ESRCH_NOT_TRACER));
-                        return;
-                    }
-                }
-            }
-            let tid = pid_to_tid(pid);
-            // Clear the ptrace-stop so the parked tracee actually RESUMES (as
-            // PTRACE_CONT does) and then terminates on the pending SIGKILL it
-            // wakes into. Without dropping the stop + waking, the tracee stays
-            // parked in own_stack_block forever and the tracer's waitpid never
-            // reaps it.
-            {
-                let mut g = PTRACE_STATE.lock();
-                if let Some(r) = g.as_mut() {
-                    r.stopped.remove(&pid);
-                    r.stop_signal.remove(&pid);
-                    r.syscall_stop.remove(&pid);
-                    r.stop_rax.remove(&pid);
-                    r.last_siginfo.remove(&pid);
-                    r.stop_rax.remove(&pid);
-                }
-            }
-            raise_signal_pending(tid, 9); // SIGKILL
-            crate::handlers::wake_signal(tid);
-            ctx.set_return(SyscallReturn::ok(0));
+            // `send_sig_info(SIGKILL, SEND_SIG_NOINFO, child)`, trap or not.
+            let _ = crate::handlers::raise_thread_signal(
+                task,
+                9,
+                crate::handlers::GroupSigInfo::Sender(crate::handlers::SI_USER),
+            );
+            ok(0)
         }
-        _ => {
-            // ORDER: `ptrace_check_attach` has already run by the time an
-            // unknown request reaches `ptrace_request`, so "not my tracee"
-            // (ESRCH) outranks "no such request" (EIO).
-            {
-                let g = PTRACE_STATE.lock();
-                if let Some(r) = g.as_ref() {
-                    if r.tracers.get(&pid).copied() != Some(caller_pid) {
-                        ctx.set_return(SyscallReturn::ok(ESRCH_NOT_TRACER));
-                        return;
-                    }
-                }
+        PTRACE_SETOPTIONS => {
+            if let Err(e) = check_ptrace_options(caller, data) {
+                return errno_ret(e);
             }
-            // `kernel/ptrace.c::ptrace_request` opens with `int ret =
-            // -EIO;` and its `default:` label only `break`s, so an
-            // unrecognised request code returns EIO.
-            //
-            // ENOSYS (what this arm returned) is a different claim: glibc
-            // renders it "Function not implemented", so a tracer probing
-            // for an optional request — PTRACE_GETSIGINFO, PTRACE_SEIZE,
-            // PTRACE_GET_SYSCALL_INFO — concludes that ptrace(2) itself is
-            // missing and disables tracing wholesale, instead of falling
-            // back to the requests this kernel does implement.
-            ctx.set_return(errno_ret(EIO));
+            let _ = with_row(pid, |row| row.options = data);
+            ok(0)
         }
+        PTRACE_GETEVENTMSG => put_word(data, with_row(pid, |row| row.message).unwrap_or(0)),
+        PTRACE_GETSIGINFO => {
+            // `ptrace_getsiginfo`: EINVAL when the trap has no siginfo (a
+            // group stop of PTRACE_ATTACH).
+            let Some(info) = with_row(pid, |row| row.siginfo).flatten() else {
+                return errno_ret(EINVAL);
+            };
+            // SAFETY: data is the tracer's user pointer, range-checked.
+            match unsafe { copy_to_user(data, &info) } {
+                Ok(_) => ok(0),
+                Err(_) => errno_ret(EFAULT),
+            }
+        }
+        PTRACE_GETREGSET => ptrace_getregset(pid, addr, data),
+        PTRACE_SETREGSET => ptrace_setregset(pid, addr, data),
+        PTRACE_INTERRUPT => {
+            // Only for PTRACE_SEIZE. At least one trap follows; one that is
+            // already there is not disturbed, unless the tracer listens to it.
+            if jobctl::flags(task) & jobctl::SEIZED == 0 {
+                return errno_ret(EIO);
+            }
+            jobctl::interrupt(task);
+            ok(0)
+        }
+        PTRACE_LISTEN => {
+            // Only in a PTRACE_EVENT_STOP trap of PTRACE_SEIZE.
+            let event_stop = with_row(pid, |row| {
+                row.siginfo.is_some_and(|info| {
+                    i32::from_ne_bytes([info[8], info[9], info[10], info[11]]) >> 8
+                        == PTRACE_EVENT_STOP as i32
+                })
+            });
+            if jobctl::flags(task) & jobctl::SEIZED == 0 || event_stop != Some(true) {
+                return errno_ret(EIO);
+            }
+            jobctl::listen(task);
+            ok(0)
+        }
+        _ => errno_ret(EIO),
+    }
+}
+
+/// `sizeof(struct user)` on x86_64.
+#[cfg(target_arch = "x86_64")]
+const SIZEOF_STRUCT_USER: u64 = 912;
+
+/// `ptrace_regset` for PTRACE_GETREGSET. The iovec is read BEFORE the regset
+/// id is looked at, so a faulting iovec beats an unknown regset: a tool that
+/// probes regsets (CRIU) must tell EINVAL from EFAULT. Only the low 32 bits
+/// of `addr` name the regset.
+fn ptrace_getregset(pid: u64, addr: u64, data: u64) -> SyscallReturn {
+    let mut iov = [0u64; 2];
+    // SAFETY: `data` is a user pointer, range-checked by copy_from_user.
+    if unsafe { copy_from_user(bytes_of_mut(&mut iov), data) }.is_err() {
+        return errno_ret(EFAULT);
+    }
+    let n = match addr as u32 as u64 {
+        NT_PRSTATUS => {
+            let Some(regs) = get_tracee_regs(pid) else {
+                return errno_ret(ESRCH);
+            };
+            let src = bytes_of(&regs);
+            let n = core::cmp::min(iov[1] as usize, src.len());
+            // SAFETY: iov[0] is a user pointer, range-checked by copy_to_user.
+            if iov[0] != 0 && unsafe { copy_to_user(iov[0], &src[..n]) }.is_err() {
+                return errno_ret(EFAULT);
+            }
+            n
+        }
+        #[cfg(target_arch = "x86_64")]
+        NT_PRFPREG => {
+            if get_tracee_regs(pid).is_none() {
+                return errno_ret(ESRCH);
+            }
+            let regs = crate::user_task::ptrace_legacy_fpu(pid_to_tid(pid));
+            let n = core::cmp::min(iov[1] as usize, regs.len());
+            // SAFETY: iov[0] is a user pointer, range-checked by copy_to_user.
+            if iov[0] != 0 && unsafe { copy_to_user(iov[0], &regs[..n]) }.is_err() {
+                return errno_ret(EFAULT);
+            }
+            n
+        }
+        _ => return errno_ret(EINVAL),
+    };
+    iov[1] = n as u64;
+    // SAFETY: as above; the length goes back to the caller's iovec.
+    match unsafe { copy_to_user(data, bytes_of(&iov)) } {
+        Ok(_) => ok(0),
+        Err(_) => errno_ret(EFAULT),
+    }
+}
+
+/// `ptrace_regset` for PTRACE_SETREGSET: NT_PRSTATUS, whole.
+fn ptrace_setregset(pid: u64, addr: u64, data: u64) -> SyscallReturn {
+    let mut iov = [0u64; 2];
+    // SAFETY: `data` is a user pointer, range-checked by copy_from_user.
+    if unsafe { copy_from_user(bytes_of_mut(&mut iov), data) }.is_err() {
+        return errno_ret(EFAULT);
+    }
+    if addr as u32 as u64 != NT_PRSTATUS {
+        return errno_ret(EINVAL);
+    }
+    if (iov[1] as usize) < core::mem::size_of::<user_regs_struct>() {
+        return errno_ret(EINVAL);
+    }
+    let mut regs = user_regs_struct::default();
+    // SAFETY: iov[0] is a user pointer, range-checked by copy_from_user.
+    if unsafe { copy_from_user(bytes_of_mut(&mut regs), iov[0]) }.is_err() {
+        return errno_ret(EFAULT);
+    }
+    if set_tracee_regs(pid, regs) {
+        ok(0)
+    } else {
+        errno_ret(ESRCH)
     }
 }

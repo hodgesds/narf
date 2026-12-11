@@ -2049,6 +2049,13 @@ kernel_test_in!(
 fn smoke_abi_proc_job_control_resume_handoff_policy() -> TestResult {
     with_setup(|| {
         const CHILD: u64 = 0x6a35;
+        struct Release;
+        impl Drop for Release {
+            fn drop(&mut self) {
+                crate::task::release_task(CHILD);
+            }
+        }
+        let _release = Release;
         crate::handlers::register_pid_task_mapping(CHILD, CHILD);
         crate::handlers::__test_parent_of_set(CHILD, FAKE_TASK);
 
