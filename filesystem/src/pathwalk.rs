@@ -48,6 +48,11 @@ enum DentryTarget {
         file: Option<Arc<dyn FileOps>>,
         directory: Option<Arc<dyn DirOps>>,
         file_type: FileType,
+        /// Synthesised stand-in for a mountpoint name that does not exist
+        /// in the covering filesystem. It is only an identity/marker for
+        /// the mount table: walkers without a mount table must treat it
+        /// as absent, and a negative dentry must never replace it.
+        mountpoint_placeholder: bool,
     },
     Negative,
 }
@@ -111,6 +116,7 @@ impl Dentry {
                 file: None,
                 directory: Some(directory),
                 file_type: FileType::Dir,
+                mountpoint_placeholder: false,
             },
             sequence: AtomicU64::new(1),
             hashed: AtomicBool::new(hashed),
@@ -198,8 +204,21 @@ impl Dentry {
         }
     }
 
-    fn is_negative(&self) -> bool {
+    pub(crate) fn is_negative(&self) -> bool {
         matches!(self.target, DentryTarget::Negative)
+    }
+
+    /// Whether this dentry is the synthesised stand-in for a mountpoint
+    /// name absent from the covering filesystem (see
+    /// `DentryTarget::Positive::mountpoint_placeholder`).
+    pub fn is_mountpoint_placeholder(&self) -> bool {
+        matches!(
+            self.target,
+            DentryTarget::Positive {
+                mountpoint_placeholder: true,
+                ..
+            }
+        )
     }
 
     fn read_sequence(&self) -> Option<u64> {
@@ -484,13 +503,33 @@ pub fn begin_path_mutation(parent: &dyn DirOps, names: &[&str]) -> PathMutationG
     mark_buckets_active(&buckets);
     if names.is_empty() {
         for bucket in buckets.iter_set() {
-            invalidate_bucket(parent, None, bucket);
+            invalidate_bucket(parent, None, bucket, false);
         }
     } else {
         for name in names {
-            invalidate_bucket(parent, Some(name), hash(parent_key, name, fold_case));
+            invalidate_bucket(parent, Some(name), hash(parent_key, name, fold_case), false);
         }
     }
+    PathMutationGuard { buckets }
+}
+
+/// Begin attaching a mount at `name` in `parent`.
+///
+/// Like [`begin_path_mutation`] for the one name, except only a negative
+/// dentry is unhashed: a positive entry (a real mountpoint directory, or
+/// the synthesised placeholder another mount at the same name already
+/// published) keeps its identity, because recorded mountpoints point at
+/// it. The guard still blocks token publication into the chain, so a
+/// lookup that observed absence before the attach cannot publish a
+/// negative over the mountpoint afterwards.
+pub fn begin_mountpoint_attach(parent: &dyn DirOps, name: &str) -> PathMutationGuard {
+    let parent_key = directory_key(parent);
+    let fold_case = parent.dcache_case_insensitive();
+    let bucket = hash(parent_key, name, fold_case);
+    let mut buckets = Bitmap::new();
+    buckets.set(bucket);
+    mark_buckets_active(&buckets);
+    invalidate_bucket(parent, Some(name), bucket, true);
     PathMutationGuard { buckets }
 }
 
@@ -515,6 +554,7 @@ pub fn begin_path_rename(parent: &dyn DirOps, old_name: &str, new_name: &str) ->
         parent,
         Some(new_name),
         hash(parent_key, new_name, fold_case),
+        false,
     );
     PathMutationGuard { buckets }
 }
@@ -727,7 +767,12 @@ fn dentry_parent_directory_is(dentry: &Dentry, directory: &dyn DirOps) -> bool {
     directory_key(parent_directory) == directory_key(directory)
 }
 
-fn invalidate_bucket(parent: &dyn DirOps, name: Option<&str>, bucket_index: usize) {
+fn invalidate_bucket(
+    parent: &dyn DirOps,
+    name: Option<&str>,
+    bucket_index: usize,
+    only_negative: bool,
+) {
     let fold_case = parent.dcache_case_insensitive();
     loop {
         // Build the replacement snapshot before taking the IRQ-safe writer
@@ -747,7 +792,8 @@ fn invalidate_bucket(parent: &dyn DirOps, name: Option<&str>, bucket_index: usiz
                 dentry
                     .name_under(&guard)
                     .is_some_and(|cached| names_equal(fold_case, cached, name))
-            }) && dentry_parent_directory_is(dentry, parent);
+            }) && dentry_parent_directory_is(dentry, parent)
+                && (!only_negative || dentry.is_negative());
             if matches {
                 changed = true;
             } else {
@@ -778,7 +824,8 @@ fn invalidate_bucket(parent: &dyn DirOps, name: Option<&str>, bucket_index: usiz
                 dentry
                     .name_under(&guard)
                     .is_some_and(|cached| names_equal(fold_case, cached, name))
-            }) && dentry_parent_directory_is(dentry, parent);
+            }) && dentry_parent_directory_is(dentry, parent)
+                && (!only_negative || dentry.is_negative());
             if matches {
                 dentry.unhash();
             }
@@ -830,17 +877,40 @@ fn lookup_rcu<'guard>(
 }
 
 fn merged_target(old: &DentryTarget, new: DentryTarget) -> DentryTarget {
+    // A synthesised mountpoint placeholder never merges with a real
+    // target: the real entry replaces it wholesale (the name was created
+    // in the covering filesystem), and a placeholder published over a
+    // real entry is dropped in favour of the real one.
+    let old_placeholder = matches!(
+        old,
+        DentryTarget::Positive {
+            mountpoint_placeholder: true,
+            ..
+        }
+    );
+    let new_placeholder = matches!(
+        new,
+        DentryTarget::Positive {
+            mountpoint_placeholder: true,
+            ..
+        }
+    );
+    if old_placeholder != new_placeholder {
+        return if old_placeholder { new } else { old.clone() };
+    }
     match (old, new) {
         (
             DentryTarget::Positive {
                 file: old_file,
                 directory: old_directory,
                 file_type: old_type,
+                ..
             },
             DentryTarget::Positive {
                 file,
                 directory,
                 file_type,
+                mountpoint_placeholder,
             },
         ) => DentryTarget::Positive {
             file: file.or_else(|| old_file.clone()),
@@ -850,12 +920,44 @@ fn merged_target(old: &DentryTarget, new: DentryTarget) -> DentryTarget {
             } else {
                 file_type
             },
+            mountpoint_placeholder,
         },
         (_, new) => new,
     }
 }
 
 fn reusable_target(old: &DentryTarget, new: &DentryTarget) -> bool {
+    // A synthesised mountpoint placeholder is never replaced by a
+    // negative dentry: the name is absent from the covering filesystem
+    // by construction, so every covering-fs lookup misses, and letting
+    // that miss publish would shadow the mount. A real positive target
+    // does replace it (handled by `merged_target`), and a placeholder
+    // published over a real entry or another placeholder reuses the
+    // entry already there, keeping mountpoint identity stable.
+    match (old, new) {
+        (
+            DentryTarget::Positive {
+                mountpoint_placeholder: true,
+                ..
+            },
+            DentryTarget::Negative,
+        ) => return true,
+        (
+            DentryTarget::Positive { .. },
+            DentryTarget::Positive {
+                mountpoint_placeholder: true,
+                ..
+            },
+        ) => return true,
+        (
+            DentryTarget::Positive {
+                mountpoint_placeholder: true,
+                ..
+            },
+            DentryTarget::Positive { .. },
+        ) => return false,
+        _ => {}
+    }
     match (old, new) {
         // Once a directory dentry is reachable, descendants may already name
         // it as their parent. Keep that identity stable even if a later
@@ -881,9 +983,22 @@ fn cache(
     token: LookupToken,
     target: DentryTarget,
 ) -> Option<Arc<Dentry>> {
+    cache_with_token(parent, name, Some(token), target)
+}
+
+/// `token: None` is the mountpoint-attach publication: the caller holds
+/// the [`begin_mountpoint_attach`] guard for the name, which is what
+/// blocks competing publications, so there is no lookup token to
+/// validate (the guard itself makes `lookup_token` refuse).
+fn cache_with_token(
+    parent: &Arc<Dentry>,
+    name: &str,
+    token: Option<LookupToken>,
+    target: DentryTarget,
+) -> Option<Arc<Dentry>> {
     parent.read_sequence()?;
     let directory = parent.directory_ref()?;
-    if !directory.rcu_walkable() || !token_valid(parent, token) {
+    if !directory.rcu_walkable() || token.is_some_and(|token| !token_valid(parent, token)) {
         return None;
     }
     let bucket_index = hash(
@@ -891,7 +1006,7 @@ fn cache(
         name,
         directory.dcache_case_insensitive(),
     );
-    if token.bucket != bucket_index {
+    if token.is_some_and(|token| token.bucket != bucket_index) {
         return None;
     }
 
@@ -950,7 +1065,7 @@ fn cache(
         });
 
         let writer = DENTRY_WRITERS[bucket_index].lock();
-        if !token_valid(parent, token) {
+        if token.is_some_and(|token| !token_valid(parent, token)) {
             return None;
         }
         let guard = narf_rcu::pin();
@@ -1019,6 +1134,13 @@ pub(crate) fn resolve_file(root: Arc<Dentry>, path: &str) -> FastFile {
         if !current.sequence_valid(current_sequence) || !token_valid(current, token) {
             return FastFile::Retry;
         }
+        // A synthesised mountpoint placeholder is not a name in this
+        // filesystem: only a mount-table-aware walk may cross it, and
+        // it does so by consulting the table, not by trusting the
+        // placeholder's empty directory.
+        if child.is_mountpoint_placeholder() {
+            return FastFile::Retry;
+        }
         let final_component = components.peek().is_none();
         if final_component {
             if child.file_type() == Some(FileType::Symlink) {
@@ -1071,6 +1193,9 @@ pub(crate) fn resolve_directory(root: Arc<Dentry>, path: &str) -> FastDirectory 
         if child.is_negative() {
             return FastDirectory::Negative;
         }
+        if child.is_mountpoint_placeholder() {
+            return FastDirectory::Retry;
+        }
         if child.file_type() == Some(FileType::Symlink) || child.directory().is_none() {
             return FastDirectory::Retry;
         }
@@ -1099,6 +1224,7 @@ pub(crate) fn cache_directory(
             file: None,
             directory: Some(directory),
             file_type: FileType::Dir,
+            mountpoint_placeholder: false,
         },
     )
 }
@@ -1115,6 +1241,7 @@ pub(crate) fn reference_directory(
             file: None,
             directory: Some(directory),
             file_type: FileType::Dir,
+            mountpoint_placeholder: false,
         },
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
@@ -1137,12 +1264,184 @@ pub(crate) fn cache_file(
             file: Some(file),
             directory: None,
             file_type,
+            mountpoint_placeholder: false,
         },
     )
 }
 
 pub(crate) fn cache_negative(parent: &Arc<Dentry>, name: &str, token: LookupToken) {
     let _ = cache(parent, name, token, DentryTarget::Negative);
+}
+
+/// The dentry currently cached for `name` under `parent`, positive or
+/// negative, when the parent is RCU-walkable and hashed.
+pub(crate) fn cached_child(parent: &Arc<Dentry>, name: &str) -> Option<Arc<Dentry>> {
+    let guard = narf_rcu::pin();
+    let (child, sequence, token) = lookup_rcu(&guard, parent.as_ref(), name)?;
+    (child.sequence_valid(sequence) && token_valid(parent.as_ref(), token))
+        .then(|| Arc::clone(child))
+}
+
+/// Publish the synthesised placeholder for a mountpoint name that does
+/// not exist in the covering filesystem. The caller holds the
+/// [`begin_mountpoint_attach`] guard for the name (which already
+/// unhashed any negative entry). An existing positive entry — a real
+/// mountpoint, or the placeholder a stacked mount published — is
+/// returned unchanged. `None` when the parent cannot be cached under
+/// (non-RCU-walkable filesystem, unhashed parent); the caller then
+/// records a [`reference_mountpoint_placeholder`] instead.
+pub(crate) fn publish_mountpoint_placeholder(
+    parent: &Arc<Dentry>,
+    name: &str,
+    directory: Arc<dyn DirOps>,
+    _attach: &PathMutationGuard,
+) -> Option<Arc<Dentry>> {
+    cache_with_token(
+        parent,
+        name,
+        None,
+        DentryTarget::Positive {
+            file: None,
+            directory: Some(directory),
+            file_type: FileType::Dir,
+            mountpoint_placeholder: true,
+        },
+    )
+}
+
+/// Unhashed placeholder for a mountpoint the dcache cannot hold. It
+/// gives the mount a stable mountpoint identity and a `d_path` chain;
+/// crossing into the mount is the mount table's job.
+pub(crate) fn reference_mountpoint_placeholder(
+    parent: &Arc<Dentry>,
+    name: &str,
+    directory: Arc<dyn DirOps>,
+) -> Arc<Dentry> {
+    Arc::new(Dentry {
+        name: RcuAtomic::new(name.to_string()),
+        parent: Some(parent.clone()),
+        target: DentryTarget::Positive {
+            file: None,
+            directory: Some(directory),
+            file_type: FileType::Dir,
+            mountpoint_placeholder: true,
+        },
+        sequence: AtomicU64::new(1),
+        hashed: AtomicBool::new(false),
+        in_dcache: false,
+    })
+}
+
+/// Unhashed reference to an existing file mountpoint (a bind mount onto
+/// a file the dcache could not hold).
+pub(crate) fn reference_file(
+    parent: &Arc<Dentry>,
+    name: &str,
+    file: Arc<dyn FileOps>,
+    file_type: FileType,
+) -> Arc<Dentry> {
+    Arc::new(Dentry {
+        name: RcuAtomic::new(name.to_string()),
+        parent: Some(parent.clone()),
+        target: DentryTarget::Positive {
+            file: Some(file),
+            directory: None,
+            file_type,
+            mountpoint_placeholder: false,
+        },
+        sequence: AtomicU64::new(1),
+        hashed: AtomicBool::new(false),
+        in_dcache: false,
+    })
+}
+
+/// Unhashed placeholder for a file-rooted mount whose mountpoint name
+/// does not exist in the covering filesystem. Never published: a file
+/// placeholder in the global dcache would expose the bound file object
+/// to namespaces where the mount does not exist.
+pub(crate) fn reference_mountpoint_file(
+    parent: &Arc<Dentry>,
+    name: &str,
+    file: Arc<dyn FileOps>,
+    file_type: FileType,
+) -> Arc<Dentry> {
+    Arc::new(Dentry {
+        name: RcuAtomic::new(name.to_string()),
+        parent: Some(parent.clone()),
+        target: DentryTarget::Positive {
+            file: Some(file),
+            directory: None,
+            file_type,
+            mountpoint_placeholder: true,
+        },
+        sequence: AtomicU64::new(1),
+        hashed: AtomicBool::new(false),
+        in_dcache: false,
+    })
+}
+
+/// Remove exactly this placeholder from the dcache, if it is still the
+/// cached entry for its name. A real entry that replaced it, and
+/// aliases under other parent dentries, are left alone.
+pub(crate) fn invalidate_mountpoint_placeholder(dentry: &Arc<Dentry>) {
+    if !dentry.is_mountpoint_placeholder() || !dentry.is_cached() {
+        return;
+    }
+    let Some(parent) = dentry.parent.as_ref() else {
+        return;
+    };
+    let Some(directory) = parent.directory_ref() else {
+        return;
+    };
+    let Some(name) = dentry.name() else {
+        return;
+    };
+    let bucket_index = hash(
+        directory_key(directory),
+        &name,
+        directory.dcache_case_insensitive(),
+    );
+    loop {
+        let guard = narf_rcu::pin();
+        let current = DENTRY_BUCKETS[bucket_index].load(&guard);
+        let Some(bucket) = current.as_ref() else {
+            return;
+        };
+        let generation = bucket.generation;
+        let replace = bucket.replace;
+        if !bucket
+            .entries
+            .iter()
+            .any(|entry| core::ptr::eq(entry.as_ref(), dentry.as_ref()))
+        {
+            return;
+        }
+        let next = RcuOwned::new(DentryBucket {
+            entries: bucket
+                .entries
+                .iter()
+                .filter(|entry| !core::ptr::eq(entry.as_ref(), dentry.as_ref()))
+                .cloned()
+                .collect(),
+            replace,
+            generation: generation.wrapping_add(1),
+        });
+        drop(guard);
+        let writer = DENTRY_WRITERS[bucket_index].lock();
+        let guard = narf_rcu::pin();
+        let current = DENTRY_BUCKETS[bucket_index].load(&guard);
+        let Some(bucket) = current.as_ref() else {
+            continue;
+        };
+        if bucket.generation != generation {
+            continue;
+        }
+        dentry.unhash();
+        DENTRY_BUCKETS[bucket_index].store(next, &guard);
+        drop(guard);
+        drop(writer);
+        return;
+    }
 }
 
 pub(crate) fn map_fast_file(result: FastFile) -> Option<Result<Arc<dyn FileOps>, FsError>> {
@@ -1972,5 +2271,73 @@ mod tests {
     kernel_test_in!(
         "filesystem/dcache",
         smoke_dpath_sequence_change_mid_render_retries
+    );
+
+    /// A synthesised mountpoint placeholder (#3271): attach invalidates
+    /// the parent's negative entry, a later negative publication cannot
+    /// replace the placeholder, the fast path never returns it, a real
+    /// directory replaces it, and targeted invalidation removes exactly
+    /// it.
+    fn smoke_dcache_mountpoint_placeholder_protection() -> TestResult {
+        let fs = crate::MemFs::new("dcache-placeholder");
+        let dir = crate::FsInstance::root(&fs);
+        let root = Dentry::root(Arc::clone(&dir));
+        // A negative entry predates the attach.
+        let token = lookup_token(&root, "fresh").unwrap();
+        cache_negative(&root, "fresh", token);
+        if !matches!(
+            map_fast_file(resolve_file(Arc::clone(&root), "fresh")),
+            Some(Err(FsError::NotFound))
+        ) {
+            return TestResult::Fail("negative dentry fixture did not warm");
+        }
+        let guard = begin_mountpoint_attach(dir.as_ref(), "fresh");
+        let Some(placeholder) = publish_mountpoint_placeholder(
+            &root,
+            "fresh",
+            crate::mountpoint_placeholder_dir(),
+            &guard,
+        ) else {
+            return TestResult::Fail("placeholder publication failed");
+        };
+        drop(guard);
+        if !placeholder.is_mountpoint_placeholder() || !placeholder.is_cached() {
+            return TestResult::Fail("published entry is not a cached placeholder");
+        }
+        // The fast path treats it as absent-without-publishing: Retry,
+        // never a hit and never a negative.
+        if !matches!(
+            resolve_directory(Arc::clone(&root), "fresh"),
+            FastDirectory::Retry
+        ) || !matches!(resolve_file(Arc::clone(&root), "fresh"), FastFile::Retry)
+        {
+            return TestResult::Fail("fast path returned the placeholder");
+        }
+        // A covering-filesystem miss cannot publish a negative over it.
+        let token = lookup_token(&root, "fresh").unwrap();
+        cache_negative(&root, "fresh", token);
+        match cached_child(&root, "fresh") {
+            Some(cached) if Arc::ptr_eq(&cached, &placeholder) => {}
+            _ => return TestResult::Fail("a negative dentry replaced the placeholder"),
+        }
+        // Targeted invalidation removes exactly the placeholder, and a
+        // negative can publish afterwards.
+        invalidate_mountpoint_placeholder(&placeholder);
+        if placeholder.is_cached() || cached_child(&root, "fresh").is_some() {
+            return TestResult::Fail("placeholder survived targeted invalidation");
+        }
+        let token = lookup_token(&root, "fresh").unwrap();
+        cache_negative(&root, "fresh", token);
+        if !matches!(
+            map_fast_file(resolve_file(Arc::clone(&root), "fresh")),
+            Some(Err(FsError::NotFound))
+        ) {
+            return TestResult::Fail("negative did not publish after invalidation");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dcache_mountpoint_placeholder_protection
     );
 }
