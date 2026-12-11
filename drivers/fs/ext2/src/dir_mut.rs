@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 
-use super::dir::{ftype, splice};
+use super::dir::{ftype, parse_entry, splice};
 use super::htree::{self, DxRoot};
 use super::inode::{Inode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use super::metadata_csum;
@@ -177,28 +177,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 continue;
             }
             let block = self.read_block_view(physical).await?;
+            let buf = &block[..valid];
 
             let mut off = 0usize;
             while off + 8 <= valid {
-                let inode = u32::from_le_bytes([
-                    block[off],
-                    block[off + 1],
-                    block[off + 2],
-                    block[off + 3],
-                ]);
-                let rec_len = u16::from_le_bytes([block[off + 4], block[off + 5]]) as usize;
-                let name_len = block[off + 6] as usize;
-                let file_type = block[off + 7];
-                if rec_len < 8 || off + rec_len > valid || name_len > rec_len.saturating_sub(8) {
+                // Same checks as every other walker (`parse_entry`): a
+                // misaligned or short `rec_len` would otherwise land the
+                // walk inside a record and read garbage as entries.
+                let Some(entry) = parse_entry(buf, off) else {
                     return Err(FsError::Io(narf_block::BlockError::IOError));
+                };
+                if entry.inode != 0 && entry.name == name {
+                    return Ok((entry.inode, entry.file_type));
                 }
-                if inode != 0
-                    && name_len == name.len()
-                    && &block[off + 8..off + 8 + name_len] == name
-                {
-                    return Ok((inode, file_type));
-                }
-                off += rec_len;
+                off += entry.rec_len as usize;
             }
             base += valid;
         }

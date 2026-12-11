@@ -4960,6 +4960,124 @@ kernel_test_in!(
     smoke_ext2_dir_empty_check_recognises_dot_dotdot_only
 );
 
+/// Write one directory record header (and name) at `off`.
+fn put_dirent(block: &mut [u8], off: usize, inode: u32, rec_len: u16, name_len: u8, name: &[u8]) {
+    block[off..off + 4].copy_from_slice(&inode.to_le_bytes());
+    block[off + 4..off + 6].copy_from_slice(&rec_len.to_le_bytes());
+    block[off + 6] = name_len;
+    block[off + 7] = ftype::REGULAR;
+    block[off + 8..off + 8 + name.len()].copy_from_slice(name);
+}
+
+/// Issue #2552 row D1: every walker refuses the records Linux's
+/// `__ext4_check_dir_entry` refuses, instead of landing mid-record.
+fn smoke_ext2_dirent_checks_refuse_what_linux_refuses() -> TestResult {
+    let mut ok = alloc::vec![0u8; 64];
+    put_dirent(&mut ok, 0, 3, 64, 1, b"a");
+    if parse_entry(&ok, 0).is_none() {
+        return TestResult::Fail("a valid record must parse");
+    }
+    let cases: [(&str, u16, u8); 3] = [
+        ("rec_len not a multiple of 4 must reject", 14, 1),
+        ("rec_len 8 must reject (Linux needs room for a name)", 8, 0),
+        ("rec_len shorter than its name must reject", 12, 5),
+    ];
+    for (why, rec_len, name_len) in cases {
+        let mut bad = alloc::vec![0u8; 64];
+        put_dirent(&mut bad, 0, 3, rec_len, name_len, b"");
+        if parse_entry(&bad, 0).is_some() {
+            return TestResult::Fail(why);
+        }
+    }
+    // The walk stops at the bad record rather than reading the name of
+    // whatever its misaligned `rec_len` points into.
+    let mut walk = alloc::vec![0u8; 64];
+    put_dirent(&mut walk, 0, 3, 14, 1, b"a");
+    put_dirent(&mut walk, 14, 4, 50, 4, b"evil");
+    let mut seen = 0;
+    crate::dir::for_each_entry(&walk, |_| {
+        seen += 1;
+        true
+    });
+    if seen != 0 {
+        return TestResult::Fail("walk must not yield entries past a misaligned rec_len");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_dirent_checks_refuse_what_linux_refuses
+);
+
+/// A 1 KiB block whose records leave no slack, ending in a 12-byte
+/// record that claims a 200-byte name (issue #2552 row D4).
+fn dir_block_with_name_past_its_record() -> Vec<u8> {
+    let mut block = alloc::vec![0u8; 1024];
+    let mut off = 0;
+    for (i, (rec_len, name_len)) in [(264u16, 255u8), (264, 255), (264, 255), (220, 212)]
+        .into_iter()
+        .enumerate()
+    {
+        let name = alloc::vec![b'a' + i as u8; name_len as usize];
+        put_dirent(&mut block, off, 20 + i as u32, rec_len, name_len, &name);
+        off += rec_len as usize;
+    }
+    put_dirent(&mut block, off, 7, 12, 200, b"");
+    block
+}
+
+/// Issue #2552 row D4: on main both inserts below panicked in release,
+/// one slicing the duplicate check past the block and one from the
+/// `rec_len - minimal` underflow.
+fn smoke_ext2_dir_splice_refuses_a_name_past_its_record() -> TestResult {
+    use crate::dir::splice;
+    let mut block = dir_block_with_name_past_its_record();
+    let same_len = alloc::vec![b'x'; 200];
+    if splice::insert_entry(&mut block, 9, &same_len, ftype::REGULAR)
+        != splice::InsertResult::Corrupt
+    {
+        return TestResult::Fail("duplicate check must refuse a name past its record");
+    }
+    let mut block = dir_block_with_name_past_its_record();
+    if splice::insert_entry(&mut block, 9, b"new", ftype::REGULAR) != splice::InsertResult::Corrupt
+    {
+        return TestResult::Fail("slack check must refuse a record shorter than its name");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_dir_splice_refuses_a_name_past_its_record
+);
+
+/// Issue #2552 row D5: a record header in the last 8 bytes panicked
+/// rmdir's emptiness check in release, and a `rec_len` past the block
+/// made a directory look empty. Both now count as not empty.
+fn smoke_ext2_dir_empty_check_refuses_a_corrupt_block() -> TestResult {
+    use crate::dir::splice;
+    let mut tail = alloc::vec![0u8; 1024];
+    splice::make_empty_dir(&mut tail, 5, 2);
+    // ".." now ends at 1016 and a live header sits in the last 8 bytes.
+    tail[16..18].copy_from_slice(&1004u16.to_le_bytes());
+    tail[1016..1020].copy_from_slice(&9u32.to_le_bytes());
+    tail[1020..1022].copy_from_slice(&8u16.to_le_bytes());
+    tail[1022] = 3;
+    if splice::is_dir_empty(&tail) {
+        return TestResult::Fail("a header at the block end must not count as empty");
+    }
+    let mut overrun = alloc::vec![0u8; 1024];
+    splice::make_empty_dir(&mut overrun, 5, 2);
+    overrun[16..18].copy_from_slice(&2000u16.to_le_bytes());
+    if splice::is_dir_empty(&overrun) {
+        return TestResult::Fail("a rec_len past the block must not count as empty");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_dir_empty_check_refuses_a_corrupt_block
+);
+
 // ── Item 3: timestamp fields ──────────────────────────────────────
 
 fn smoke_ext2_inode_timestamps_parse_and_encode() -> TestResult {

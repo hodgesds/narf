@@ -51,9 +51,25 @@ pub const fn rec_len_for(name_len: u8) -> u16 {
     (raw + 3) & !3
 }
 
+/// Smallest `rec_len` a record may have: room for a one-byte name, as
+/// Linux's `ext4_dir_rec_len(1)` in `__ext4_check_dir_entry`.
+pub const MIN_REC_LEN: u16 = rec_len_for(1);
+
+/// The structural part of Linux's `__ext4_check_dir_entry`
+/// (`fs/ext4/dir.c`), shared by every walker so a corrupt block is
+/// refused the same way on read and on write: `rec_len` is at least
+/// [`MIN_REC_LEN`], a multiple of 4, large enough for the record's own
+/// name, and the record ends inside the `len`-byte region.
+pub const fn entry_is_valid(off: usize, rec_len: u16, name_len: u8, len: usize) -> bool {
+    rec_len >= MIN_REC_LEN
+        && rec_len % 4 == 0
+        && rec_len >= rec_len_for(name_len)
+        && off + rec_len as usize <= len
+}
+
 /// In-place mutators for a directory data block.
 pub mod splice {
-    use super::{ftype, rec_len_for};
+    use super::{entry_is_valid, ftype, parse_entry, rec_len_for};
 
     /// Result of a directory insert attempt against a single block.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,10 +110,11 @@ pub mod splice {
             let cur_name_len = block[off + 6];
             let cur_file_type = block[off + 7];
 
-            if cur_rec_len < 8 || (cur_rec_len & 3) != 0 {
-                return InsertResult::Corrupt;
-            }
-            if off + cur_rec_len as usize > blocksize {
+            // Checked before the name is compared or the slack is worked
+            // out: a name that runs past its record would slice past the
+            // block, and a record shorter than its name would make
+            // `cur_rec_len - minimal` underflow.
+            if !entry_is_valid(off, cur_rec_len, cur_name_len, blocksize) {
                 return InsertResult::Corrupt;
             }
 
@@ -244,33 +261,24 @@ pub mod splice {
     pub fn is_dir_empty(buf: &[u8]) -> bool {
         let mut off = 0usize;
         while off + 8 <= buf.len() {
-            let inode = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-            let rec_len = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
-            let name_len = buf[off + 6];
-            if rec_len < 8 {
+            // A record that fails the checks makes the directory count as
+            // not empty, as in Linux's `ext4_empty_dir`: rmdir must never
+            // go ahead on a block it could not read.
+            let Some(entry) = parse_entry(buf, off) else {
+                return false;
+            };
+            if entry.inode != 0 && entry.name != b"." && entry.name != b".." {
                 return false;
             }
-            if inode != 0 && name_len > 0 {
-                if buf[off + 8] != b'.' {
-                    return false;
-                }
-                if name_len > 2 {
-                    return false;
-                }
-                if name_len == 2 && buf[off + 9] != b'.' {
-                    return false;
-                }
-                // name_len == 1 => ".", name_len == 2 => "..". Both allowed.
-            }
-            off += rec_len as usize;
+            off += entry.rec_len as usize;
         }
         true
     }
 }
 
 /// Parse the directory entry starting at `buf[off..]`. Returns
-/// `None` if `off` falls outside the buffer or the record extends
-/// past the end of the buffer.
+/// `None` if `off` falls outside the buffer or the record fails
+/// [`entry_is_valid`] (Linux `__ext4_check_dir_entry`).
 pub fn parse_entry(buf: &[u8], off: usize) -> Option<DirEntry<'_>> {
     if off + 8 > buf.len() {
         return None;
@@ -280,17 +288,10 @@ pub fn parse_entry(buf: &[u8], off: usize) -> Option<DirEntry<'_>> {
     let name_len = buf[off + 6];
     let file_type = buf[off + 7];
 
-    if rec_len < 8 {
+    if !entry_is_valid(off, rec_len, name_len, buf.len()) {
         return None;
     }
     let name_end = off + 8 + name_len as usize;
-    let rec_end = off + rec_len as usize;
-    if name_end > buf.len() || rec_end > buf.len() {
-        return None;
-    }
-    if name_end > rec_end {
-        return None;
-    }
     Some(DirEntry {
         inode,
         rec_len,
@@ -310,9 +311,6 @@ pub fn for_each_entry<F: FnMut(&DirEntry<'_>) -> bool>(buf: &[u8], mut f: F) {
             Some(e) => e,
             None => return,
         };
-        if entry.rec_len < 8 {
-            return;
-        }
         let advance = entry.rec_len as usize;
         if entry.inode != 0 && entry.name_len > 0 && !f(&entry) {
             return;
