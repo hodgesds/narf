@@ -3016,13 +3016,16 @@ kernel_test_in!(
 /// `a_version` (`Unsupported`, which the syscall layer reports as
 /// -EOPNOTSUPP for an ACL name), XATTR_CREATE/XATTR_REPLACE (-EEXIST /
 /// -ENODATA), a missing attribute (-ENODATA), and a value no single block
-/// can hold (-ENOSPC without ea_inode).
+/// can hold (-ENOSPC without ea_inode). Then hand-built corrupt on-disk
+/// entries (`check_xattrs`): a value overlapping the names area, an
+/// `e_value_inum` on a volume without the `ea_inode` feature, an oversize
+/// `e_value_size`, and a NUL in a name must each be rejected cleanly.
 fn smoke_ext4_xattr_rejects_like_linux() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::XATTR_NAME_POSIX_ACL_DEFAULT as DEFAULT;
     use narf_filesystem::{FsError, XATTR_NAME_POSIX_ACL_ACCESS as ACCESS};
     let device = RamBlockDevice::from_image(512, build_ext4_extent_image_sized(b"neg", 256));
-    let (_volume, file) = match mount_ext4_data(device) {
+    let (_volume, file) = match mount_ext4_data(device.clone()) {
         Ok(v) => v,
         Err(e) => return TestResult::Fail(e),
     };
@@ -3071,9 +3074,44 @@ fn smoke_ext4_xattr_rejects_like_linux() -> TestResult {
         return TestResult::Fail("a value larger than a block must be NoSpace (ENOSPC)");
     }
     match poll_once(file.get_xattr("user.a")) {
-        Some(Ok(v)) if v == b"1" => TestResult::Pass,
-        _ => TestResult::Fail("a refused XATTR_CREATE clobbered the stored value"),
+        Some(Ok(v)) if v == b"1" => {}
+        _ => return TestResult::Fail("a refused XATTR_CREATE clobbered the stored value"),
     }
+    // Corrupt-entry fixtures: `user.a` sits in file inode 12's in-inode
+    // region (inode table at block 5, 256-byte inodes, `i_extra_isize`
+    // 32, so the magic is at +160 and the first entry at +164). Each
+    // mutation is applied to a fresh copy of the stored image and must
+    // make the read fail with InvalidData, never return forged bytes.
+    let stored = device.snapshot();
+    let entry = 5 * 1024 + 11 * 256 + 164;
+    if stored[entry] != 1 || stored[entry + 16] != b'a' {
+        return TestResult::Fail("user.a is not the first in-inode xattr entry");
+    }
+    for case in 0..4 {
+        let mut img = stored.clone();
+        match case {
+            // e_value_offs pointing into the entry/name area.
+            0 => put_u16(&mut img, entry + 2, 0),
+            // e_value_inum without the ea_inode feature.
+            1 => put_u32(&mut img, entry + 4, 12),
+            // e_value_size over EXT4_XATTR_SIZE_MAX (1 << 24).
+            2 => put_u32(&mut img, entry + 8, (1 << 24) + 1),
+            // NUL inside the name.
+            _ => img[entry + 16] = 0,
+        }
+        let corrupt_device = RamBlockDevice::from_image(512, img);
+        let (_volume, file) = match mount_ext4_data(corrupt_device) {
+            Ok(v) => v,
+            Err(e) => return TestResult::Fail(e),
+        };
+        if !matches!(
+            poll_once(file.get_xattr("user.a")),
+            Some(Err(FsError::InvalidData))
+        ) {
+            return TestResult::Fail("a corrupt xattr entry was not rejected");
+        }
+    }
+    TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_xattr_rejects_like_linux);
 
