@@ -97,9 +97,11 @@ pub fn wake_armed(vector: u8) -> bool {
 }
 
 /// Every wake-armed vector, for the system-PM owner's suspend mask
-/// allowlist.
+/// allowlist. Scans the whole slot space: on aarch64 slots 0-31 are
+/// interrupts like any other (see [`is_interrupt`]), and on x86_64
+/// they can never be armed, so no exception vector can appear here.
 pub fn armed_vectors() -> alloc::vec::Vec<u8> {
-    (32u8..=255).filter(|&vector| wake_armed(vector)).collect()
+    (0u8..=255).filter(|&vector| wake_armed(vector)).collect()
 }
 
 /// The system-PM owner opens the window right before it parks/suspends

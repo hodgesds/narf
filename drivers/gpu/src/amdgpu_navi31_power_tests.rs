@@ -52,8 +52,10 @@ fn metrics(edge_milli: i32, hotspot_milli: i32) -> Metrics {
 
 fn navi31_power_hwmon_reads_limits_and_samples() -> TestResult {
     let snap = Snapshot {
+        metrics: None,
         limits: Some(limits()),
         ppt_limit_w: Some(300),
+        gfx_level: crate::amdgpu_smu_navi31::GfxLevel::Auto,
         error: None,
     };
     let m = Some(metrics(51_000, 63_000));
@@ -103,10 +105,11 @@ kernel_test_in!(
     navi31_power_hwmon_reads_limits_and_samples
 );
 
-/// Navi31/32/33 have the device-directory hwmon node but no `pp_dpm_*`
-/// files until the SMU owner lands (#2464, #2459): the dispatch must
-/// refuse the controls, never route them at the Navi22 platform.
-fn rdna3_dispatch_has_hwmon_but_no_pp_dpm_controls() -> TestResult {
+/// Navi31/32/33 publish the `pp_dpm_*` controls through the SMU13
+/// owner: with no live owner installed (this test boots no card) the
+/// reads answer -EBUSY, never Unsupported and never the Navi22
+/// platform's levels.
+fn rdna3_dispatch_has_pp_dpm_controls() -> TestResult {
     use crate::drm_registry::DrmCard;
     for device in crate::amdgpu_rdna3::KNOWN_DEVICES {
         let card = crate::drm_devfs_bridge::AmdgpuCard::new(
@@ -117,18 +120,16 @@ fn rdna3_dispatch_has_hwmon_but_no_pp_dpm_controls() -> TestResult {
             0,
             None,
         );
-        if card.pp_dpm_clocks() {
-            return TestResult::Fail("an RDNA3 DID must not get pp_dpm controls");
+        if !card.pp_dpm_clocks() {
+            return TestResult::Fail("an RDNA3 DID must get pp_dpm controls");
         }
-        if card.pp_dpm_sclk() != Err(FsError::Unsupported)
-            || card.pp_dpm_mclk() != Err(FsError::Unsupported)
-        {
-            return TestResult::Fail("an RDNA3 DID must refuse pp_dpm reads");
+        if card.pp_dpm_sclk() != Err(FsError::Busy) || card.pp_dpm_mclk() != Err(FsError::Busy) {
+            return TestResult::Fail("an RDNA3 DID without a live owner must answer -EBUSY");
         }
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/navi31-power",
-    rdna3_dispatch_has_hwmon_but_no_pp_dpm_controls
+    rdna3_dispatch_has_pp_dpm_controls
 );

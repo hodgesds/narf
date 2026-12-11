@@ -20,7 +20,7 @@ fn smoke_irq_wake_depth_is_balanced() -> TestResult {
     // with a descriptor.
     #[cfg(target_arch = "aarch64")]
     {
-        let armed = enable_irq_wake(31).is_ok() && wake_armed(31);
+        let armed = enable_irq_wake(31).is_ok() && wake_armed(31) && armed_vectors().contains(&31);
         if disable_irq_wake(31).is_err() || !armed {
             return TestResult::Fail("a low aarch64 IRQ slot could not be armed for wake");
         }

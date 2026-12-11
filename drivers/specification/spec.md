@@ -750,12 +750,14 @@ access — take the ACPI global lock before the gate, failing after
 unless the command line has `ec_sys.write_support=1` (then 0600 and writes
 go through `AcpiEc::write_byte`). `/sys/class/ec/ec0` is unchanged.
 
-### 3.13 RTC alarm hardware (`narf_drivers_platform::{rtc_cmos, rtc_pl031}`)
+### 3.13 RTC hardware (`narf_drivers_platform::{rtc_cmos, rtc_pl031}`)
 
-The `rtc-cmos` initcall (x86_64, Stage::Subsys) registers the CMOS alarm
+The `rtc-cmos` initcall (x86_64, Stage::Subsys) registers the CMOS RTC
 as `rtc0`'s `narf_filesystem::rtc_class::RtcHardware` when an FADT exists
-and its IAPC_BOOT_ARCH does not set `NO_CMOS_RTC`. It ports rtc-cmos's
-alarm half: `cmos_validate_alarm` (one day; one month with the FADT
+and its IAPC_BOOT_ARCH does not set `NO_CMOS_RTC`. It ports rtc-cmos:
+`cmos_read_time` / `cmos_set_time` (the calendar as the RTC keeps it,
+local time included; ERANGE past 2099 with a FADT century byte, past
+2069 without), `cmos_validate_alarm` (one day; one month with the FADT
 `DAY_ALRM` index; one year with `MON_ALRM` too), `cmos_set_alarm` (BCD or
 binary, `0xff` "don't care", written outside the update cycle), and the
 CMOS time read with the FADT `CENTURY` index (`narf_acpi::FadtPm` carries
@@ -782,9 +784,11 @@ PrimeCell id registers) matched against `pl031_ids` (the ARM part only;
 the ST derivatives are not bound), the first interrupt resolved by
 `narf_interrupts::of_irq` to a GIC SPI and requested as a
 `shared_intx::SharedLine` action armed for wake. `Pl031` implements
-`RtcHardware` (`pl031_set_alarm`: `RTC_MR = RTCDR + (alarm − now)`,
-ERANGE outside the 32-bit counter; `pl031_alarm_irq_enable`), and its
-interrupt (`pl031_interrupt`) clears `RTC_BIT_AI` and runs the class
+`RtcHardware` (`pl031_read_time` is RTCDR, `pl031_set_time` writes RTCLR
+with ERANGE outside the 32-bit counter, `pl031_set_alarm`:
+`RTC_MR = RTCDR + (alarm − now)` re-derived from the counter on every
+programming, so a set-time jump is absorbed; `pl031_alarm_irq_enable`),
+and its interrupt (`pl031_interrupt`) clears `RTC_BIT_AI` and runs the class
 core's timer work. `name` reads `rtc-pl031 <addr>.<node>`
 (`of_device_make_bus_id`, e.g. `rtc-pl031 9010000.pl031`). A node without
 an interrupt is not bound, leaving `rtc0` without `RTC_FEATURE_ALARM`.

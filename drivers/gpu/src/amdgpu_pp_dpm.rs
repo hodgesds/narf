@@ -33,10 +33,11 @@
 //! A pin below a display-admitted floor is the writer's responsibility,
 //! as on Linux; nothing here re-runs display admission.
 //!
-//! ASIC coverage: Navi22 (SMU11) and Navi48 (SMU14) have a live SMU
-//! owner to walk. Navi31 has no runtime SMU owner yet (#2464, #2459)
-//! and the APU has no DPM-table source wired, so neither publishes
-//! `pp_dpm_*` files — no empty files, no fabricated levels.
+//! ASIC coverage: Navi22 (SMU11), Navi31 (SMU13, installed by its
+//! ColdBoot SMU stage) and Navi48 (SMU14) have a live SMU owner to
+//! walk. Navi32/33 publish the files but answer -EBUSY until their
+//! boot path installs an owner, and the APU has no DPM-table source
+//! wired, so it publishes no `pp_dpm_*` files — no fabricated levels.
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 use narf_filesystem::FsError;

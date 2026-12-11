@@ -2477,8 +2477,19 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
                     .map(|(at, m)| (at, m.gfx_activity_percent())),
             );
         }
-        // Navi31 has no runtime SMU owner yet (#2464, #2459): no live
-        // read and no metrics snapshot, so no measurement at all.
+        if self.rdna3() {
+            // Live once the ColdBoot SMU stage installed the SMU13
+            // owner; the Navi32/33 skeleton has no owner, so its
+            // read fails and only a fresh snapshot could answer.
+            if let Ok(m) = narf_filesystem::wait_sync(crate::amdgpu_navi31_power::read_metrics()) {
+                return Some(u32::from(m.gfx_activity));
+            }
+            return fresh_busy(
+                crate::amdgpu_navi31_power::snapshot()
+                    .and_then(|s| s.metrics)
+                    .map(|(at, m)| (at, m.gfx_activity)),
+            );
+        }
         None
     }
     fn power_state(&self) -> &str {
@@ -2490,6 +2501,8 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             crate::amdgpu_navi48_power::level()
         } else if self.rdna2() {
             crate::amdgpu_rdna2_power_controls::level()
+        } else if self.rdna3() {
+            crate::amdgpu_navi31_power::level()
         } else {
             "auto"
         }
@@ -2499,6 +2512,8 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             crate::amdgpu_navi48_power::request_level(level)
         } else if self.rdna2() {
             crate::amdgpu_rdna2_power_controls::request_level(level)
+        } else if self.rdna3() {
+            crate::amdgpu_navi31_power::request_level(level)
         } else {
             Err(FsError::Unsupported)
         }
@@ -2524,7 +2539,7 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
         crate::amdgpu_rdna2_power_controls::request_features(mask)
     }
     fn pp_dpm_names(&self) -> &'static [&'static str] {
-        if self.rdna2() || self.rdna4() {
+        if self.rdna2() || self.rdna3() || self.rdna4() {
             &["pp_dpm_sclk", "pp_dpm_mclk", "pp_dpm_fclk", "pp_dpm_socclk"]
         } else {
             &[]
@@ -2537,6 +2552,8 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             narf_filesystem::wait_sync(crate::amdgpu_navi48_power::pp_dpm(clock))
         } else if self.rdna2() {
             narf_filesystem::wait_sync(crate::amdgpu_navi22_power::pp_dpm(clock))
+        } else if self.rdna3() {
+            narf_filesystem::wait_sync(crate::amdgpu_navi31_power::pp_dpm(clock))
         } else {
             Err(FsError::Unsupported)
         }
@@ -2546,16 +2563,23 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             crate::amdgpu_navi48_power::request_dpm_level(name, text)
         } else if self.rdna2() {
             crate::amdgpu_rdna2_power_controls::request_dpm_level(name, text)
+        } else if self.rdna3() {
+            crate::amdgpu_navi31_power::request_dpm_level(name, text)
         } else {
             Err(FsError::Unsupported)
         }
     }
     fn pp_dpm_clocks(&self) -> bool {
-        self.rdna2() || self.rdna4()
+        self.rdna2() || self.rdna3() || self.rdna4()
     }
     fn pp_dpm_sclk(&self) -> Result<String, FsError> {
         if self.rdna4() {
             return narf_filesystem::wait_sync(crate::amdgpu_navi48_platform::pp_dpm_sclk());
+        }
+        if self.rdna3() {
+            return narf_filesystem::wait_sync(crate::amdgpu_navi31_power::pp_dpm(
+                crate::amdgpu_pp_dpm::Clock::Sclk,
+            ));
         }
         if !self.rdna2() {
             return Err(FsError::Unsupported);
@@ -2565,6 +2589,11 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
     fn pp_dpm_mclk(&self) -> Result<String, FsError> {
         if self.rdna4() {
             return narf_filesystem::wait_sync(crate::amdgpu_navi48_platform::pp_dpm_mclk());
+        }
+        if self.rdna3() {
+            return narf_filesystem::wait_sync(crate::amdgpu_navi31_power::pp_dpm(
+                crate::amdgpu_pp_dpm::Clock::Mclk,
+            ));
         }
         if !self.rdna2() {
             return Err(FsError::Unsupported);
@@ -2577,8 +2606,9 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
         } else if self.rdna2() {
             crate::amdgpu_navi22_power::publish_device_hwmon(dev_kobj);
         } else if self.rdna3() {
-            // Read-only, limits unknown and measurements empty until the
-            // SMU owner lands (#2464, #2459); the node itself exists.
+            // Live with measurements and a writable power1_cap once
+            // the ColdBoot SMU stage installed the SMU13 owner;
+            // empty for the Navi32/33 skeleton.
             crate::amdgpu_navi31_power::publish_device_hwmon(dev_kobj);
         } else if self.apu() {
             // The Linux APU set (temp1/in0/in1/freq1), mirroring the

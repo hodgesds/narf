@@ -73,8 +73,12 @@
 //! on demand at the next balance pass.
 //!
 //! Not here: passive and guided modes and the `amd_pstate/status` switch,
-//! the shared-memory (`_CPC` PCC) backend, dynamic EPP and the platform
-//! profile, and `MSR_AMD_CPPC_REQ2` floor performance.
+//! the shared-memory (`_CPC` PCC) backend, the platform
+//! profile, and `MSR_AMD_CPPC_REQ2` floor performance. Dynamic EPP is
+//! here in AC-aware form: a non-server FADT profile defaults to the
+//! performance policy on AC (or when no AC adapter can be read, as on
+//! a desktop) and to powersave on battery, following AC plug/unplug
+//! until the user sets a governor or EPP explicitly.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -161,6 +165,18 @@ struct CpuData {
     suspended: bool,
     epp_default_ac: u8,
     epp_default_dc: u8,
+    /// This policy's default follows AC state (non-server FADT
+    /// profile); a server/undefined profile is always performance.
+    ac_managed: bool,
+    /// Last known AC state: `Some(true)` on-line, `Some(false)` on
+    /// battery, `None` when no adapter could be read.
+    ac_online: Option<bool>,
+    /// The user set the governor explicitly (sysfs/syscall): AC
+    /// transitions must not override it.
+    user_policy: bool,
+    /// The user set a non-default EPP explicitly: AC transitions
+    /// must not override it.
+    user_epp: bool,
     raw_epp: bool,
     /// The EPP was written as `default` (`show_energy_performance_preference`).
     default_epp: bool,
@@ -199,6 +215,10 @@ impl CpuData {
         suspended: false,
         epp_default_ac: 0,
         epp_default_dc: 0,
+        ac_managed: false,
+        ac_online: None,
+        user_policy: false,
+        user_epp: false,
         raw_epp: false,
         default_epp: false,
         cpuinfo_min_freq: 0,
@@ -463,13 +483,37 @@ pub(crate) struct InitParams {
     pub cpb: bool,
     /// The FADT's preferred PM profile is a server one or undefined.
     pub performance_profile: bool,
+    /// AC state at bring-up ([`crate::ac::online_state`]):
+    /// `Some(true)` on-line, `Some(false)` on battery, `None` when
+    /// no AC adapter could be read (desktop / VM / unreadable `_PSR`).
+    pub ac_online: Option<bool>,
+}
+
+/// The boot default policy. A server/undefined FADT profile is
+/// performance, as in Linux. Every other profile is AC-aware
+/// (Daniel, 2026-12-11): performance on AC, powersave only when the
+/// machine is positively on battery. Unknown AC state — no
+/// `ACPI0003` adapter, as on most desktops, or an unreadable `_PSR` —
+/// defaults to performance: the desktop/gaming case this fixes has
+/// no adapter to read, and only a positively off-line adapter proves
+/// a battery worth saving.
+pub(crate) fn default_policy(performance_profile: bool, ac_online: Option<bool>) -> Policy {
+    if performance_profile || ac_online != Some(false) {
+        Policy::Performance
+    } else {
+        Policy::Powersave
+    }
 }
 
 /// `amd_pstate_acpi_pm_profile_server() || ..._undefined()` for the FADT's
 /// `preferred_profile`: enterprise, SOHO and performance servers, and an
 /// unspecified or out-of-range profile, default to the performance policy.
 /// Every other profile (desktop, mobile, workstation, appliance, tablet)
-/// defaults to powersave with EPP `balance_performance`.
+/// is AC-aware (see [`default_policy`]): performance on AC, powersave
+/// with EPP `balance_performance` on battery. Stock Linux defaults
+/// those profiles to powersave regardless of AC state (its dynamic
+/// EPP only moves the EPP inside powersave); the AC-aware governor
+/// default is Daniel's direction, 2026-12-11.
 pub fn pm_profile_performance(preferred_profile: u8) -> bool {
     const PM_UNSPECIFIED: u8 = 0;
     const PM_ENTERPRISE_SERVER: u8 = 4;
@@ -574,6 +618,7 @@ fn cpu_init_locked(cpu: u32, p: InitParams) -> Result<CpuData, CpuFreqError> {
     // amd_pstate_cppc_enable.
     wrmsr_on(cpu, MSR_AMD_CPPC_ENABLE, ENABLE_BIT).map_err(|_| CpuFreqError::EnableGp)?;
 
+    d.ac_online = p.ac_online;
     if p.performance_profile {
         d.policy = Policy::Performance;
         // amd_pstate_get_epp: the EPP the firmware left in the request.
@@ -582,11 +627,19 @@ fn cpu_init_locked(cpu: u32, p: InitParams) -> Result<CpuData, CpuFreqError> {
         d.epp_default_ac = epp;
         d.epp_default_dc = epp;
     } else {
-        d.policy = Policy::Powersave;
+        d.ac_managed = true;
+        d.policy = default_policy(false, p.ac_online);
         d.epp_default_ac = cppc_epp::PERFORMANCE;
         d.epp_default_dc = cppc_epp::BALANCED_PERFORMANCE;
     }
-    let default_epp = d.epp_default_dc;
+    // The first request carries the default EPP for the power source
+    // the machine booted on; under performance `set_policy_locked`
+    // below pins it to 0 regardless.
+    let default_epp = if d.ac_managed && p.ac_online != Some(false) {
+        d.epp_default_ac
+    } else {
+        d.epp_default_dc
+    };
     write_epp(cpu, &mut d, default_epp)?;
 
     // cpufreq_online: the policy's own frequency requests start at their
@@ -628,6 +681,9 @@ pub fn register_driver() -> Result<usize, CpuFreqError> {
     let reference = crate::cpu_frequency::reference_khz();
     let performance_profile =
         pm_profile_performance(narf_acpi::fadt_pm().map_or(0, |f| f.preferred_pm_profile));
+    // AC state for the AC-aware default: `None` (no adapter read, the
+    // desktop case) defaults to performance; see `default_policy`.
+    let ac_online = crate::ac::online_state();
     let cpb = crate::cpufreq_boost::cpu_has_cpb();
 
     let mut policies = 0usize;
@@ -655,6 +711,7 @@ pub fn register_driver() -> Result<usize, CpuFreqError> {
             prefcore,
             cpb,
             performance_profile,
+            ac_online,
         };
         match cpu_init(cpu, params) {
             Ok(()) => policies += 1,
@@ -677,6 +734,7 @@ pub fn register_driver() -> Result<usize, CpuFreqError> {
     // name or path, so a second register is harmless.
     register_system_pm();
     register_processor_notify();
+    register_ac_notify();
     // ITMT: turn the scheduler's asym packing on once every CPU is
     // initialised (Linux `amd_pstate_register_driver`).
     if prefcore {
@@ -706,7 +764,65 @@ pub fn set_policy(cpu: u32, policy: Policy) -> Result<(), CpuFreqError> {
     if !matches!(policy, Policy::Performance | Policy::Powersave) {
         return Err(CpuFreqError::InvalidPolicy);
     }
-    with_policy(cpu, |d| set_policy_locked(cpu, d, policy))
+    with_policy(cpu, |d| {
+        set_policy_locked(cpu, d, policy)?;
+        // An explicit governor choice: AC transitions no longer
+        // move this policy's default.
+        d.user_policy = true;
+        Ok(())
+    })
+}
+
+/// Apply an AC plug/unplug to every AC-managed policy that the user
+/// has not taken over: performance on AC, powersave with the DC
+/// default EPP on battery. A policy whose governor or EPP was set
+/// explicitly is left alone. On a suspended policy only the recorded
+/// policy (and the cached request's EPP) moves; [`resume`] rewrites
+/// the request from those.
+pub(crate) fn apply_ac_state(ac_online: bool) {
+    let target = default_policy(false, Some(ac_online));
+    for cpu in 0..MAX_CPUS as u32 {
+        let _ = with_policy(cpu, |d| {
+            d.ac_online = Some(ac_online);
+            if !d.ac_managed || d.user_policy || d.user_epp || d.policy == target {
+                return Ok(());
+            }
+            if d.suspended {
+                d.policy = target;
+                if target == Policy::Powersave {
+                    d.cppc_req_cached =
+                        (d.cppc_req_cached & !EPP_PERF_MASK) | (u64::from(d.epp_default_dc) << 24);
+                    d.raw_epp = false;
+                    d.default_epp = true;
+                }
+                return Ok(());
+            }
+            if target == Policy::Powersave {
+                // Land the DC default EPP first: `epp_update_limit`
+                // keeps the cached request's EPP under powersave.
+                let epp = d.epp_default_dc;
+                write_epp(cpu, d, epp)?;
+                d.raw_epp = false;
+                d.default_epp = true;
+            }
+            set_policy_locked(cpu, d, target)
+        });
+    }
+}
+
+/// Subscribe [`apply_ac_state`] to AC plug/unplug events, once. An
+/// `Unknown` event (unreadable `_PSR`) fabricates no direction and
+/// changes nothing.
+fn register_ac_notify() {
+    static SUBSCRIBED: AtomicBool = AtomicBool::new(false);
+    if SUBSCRIBED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    crate::ac::subscribe(|event| match event {
+        crate::ac::AcEvent::Plugged => apply_ac_state(true),
+        crate::ac::AcEvent::Unplugged => apply_ac_state(false),
+        crate::ac::AcEvent::Unknown => {}
+    });
 }
 
 /// `refresh_frequency_limits`: re-aggregate the frequency requests and
@@ -760,6 +876,7 @@ pub fn set_epp(cpu: u32, epp: u8, raw: bool) -> Result<(), CpuFreqError> {
         write_epp(cpu, d, epp)?;
         d.raw_epp = raw;
         d.default_epp = false;
+        d.user_epp = true;
         Ok(())
     })
 }
@@ -771,10 +888,17 @@ pub fn set_epp_default(cpu: u32) -> Result<(), CpuFreqError> {
         if d.policy == Policy::Performance {
             return Err(CpuFreqError::Busy);
         }
-        let epp = d.epp_default_dc;
+        // `default` is the default for the current power source:
+        // the AC default on-line, the DC default otherwise.
+        let epp = if d.ac_online == Some(true) {
+            d.epp_default_ac
+        } else {
+            d.epp_default_dc
+        };
         write_epp(cpu, d, epp)?;
         d.raw_epp = false;
         d.default_epp = true;
+        d.user_epp = false;
         Ok(())
     })
 }
@@ -1040,9 +1164,17 @@ pub fn epp_is_default(cpu: u32) -> bool {
     snapshot(cpu).is_some_and(|d| d.default_epp)
 }
 
-/// `cpudata->epp_default_dc`: what the preference `default` stands for.
+/// What the preference `default` stands for on the current power
+/// source: `cpudata->epp_default_ac` on-line, `epp_default_dc`
+/// otherwise.
 pub fn epp_default(cpu: u32) -> Option<u8> {
-    snapshot(cpu).map(|d| d.epp_default_dc)
+    snapshot(cpu).map(|d| {
+        if d.ac_online == Some(true) {
+            d.epp_default_ac
+        } else {
+            d.epp_default_dc
+        }
+    })
 }
 
 /// `cpudata->boost_supported`.
@@ -1161,6 +1293,7 @@ pub fn __seed_numerator_for_test(cpu: u32, lowest: u8, nominal: u8, ranking: u8,
             prefcore: ranking != numerator,
             cpb: true,
             performance_profile: true,
+            ac_online: None,
         },
     );
 }

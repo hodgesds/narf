@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicI64, Ordering};
 
 use narf_bus::of_cpu::FdtBuilder;
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_time::rtc::pl031::regs::{RTCIMSC, RTCMR, RTCRIS};
+use narf_time::rtc::pl031::regs::{RTCIMSC, RTCLR, RTCMR, RTCRIS};
 
 use super::*;
 
@@ -60,6 +60,11 @@ impl Pl031Io for Shared {
     fn write(&self, off: usize, val: u32) {
         match off {
             RTCICR => self.0.set(RTCRIS, self.0.get(RTCRIS) & !val),
+            // RTCLR loads the counter: RTCDR takes the written value.
+            RTCLR => {
+                self.0.set(RTCLR, val);
+                self.0.set(RTCDR, val);
+            }
             _ => self.0.set(off, val),
         }
     }
@@ -338,3 +343,33 @@ kernel_test_in!(
     "drivers/platform/rtc_pl031",
     smoke_pl031_qemu_alarm_interrupt
 );
+
+/// `pl031_set_time` writes RTCLR (loading the counter), `pl031_read_time`
+/// reads it back, a time outside the 32-bit counter is ERANGE, and the
+/// alarm translation re-derives from the new counter after a set: an
+/// alarm 60 s of wall time out lands 60 s past the set counter, not the
+/// old one.
+fn smoke_pl031_set_time() -> TestResult {
+    let m = Model::new(1000);
+    let dev = Arc::new(Pl031::new(Box::new(Shared(m.clone())), "9010000.pl031"));
+    if RtcHardware::set_time(&*dev, T0 + 7200).is_err()
+        || m.get(RTCLR) != (T0 + 7200) as u32
+        || dev.read_time() != (T0 + 7200) as u32
+        || RtcHardware::read_time(&*dev) != Ok(T0 + 7200)
+    {
+        return TestResult::Fail("set_time did not load the counter via RTCLR");
+    }
+    if RtcHardware::set_time(&*dev, -1) != Err(ERANGE)
+        || RtcHardware::set_time(&*dev, i64::from(u32::MAX) + 1) != Err(ERANGE)
+        || m.get(RTCLR) != (T0 + 7200) as u32
+    {
+        return TestResult::Fail("out-of-range set_time is not ERANGE / wrote RTCLR");
+    }
+    let fx = ClassFixture::install(dev.clone());
+    if rtc_class::set_alarm(T0 + 60, true).is_err() || m.get(RTCMR) != (T0 + 7260) as u32 {
+        return TestResult::Fail("alarm after set_time is not counter + wall delta");
+    }
+    drop(fx);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/rtc_pl031", smoke_pl031_set_time);

@@ -1307,7 +1307,11 @@ async fn cow_write_file_once<B: BlockDevice + 'static>(
     // file out, including across the data write above.
     let inode_key = BtrfsKey::new(ino, format::INODE_ITEM_KEY, 0);
     let mut new_inode = fresh;
-    new_inode[0..8].copy_from_slice(&gen.to_le_bytes()); // generation
+    // `generation` is the transaction that created the inode (Linux
+    // `btrfs_new_inode`); an update advances only `transid`
+    // (`btrfs_update_inode`). Stamping the running generation here made a
+    // generation-zero fixture inode look loggable in full, so its `fsync`
+    // logged instead of committing.
     new_inode[8..16].copy_from_slice(&gen.to_le_bytes()); // transid
     new_inode[16..24].copy_from_slice(&new_size.to_le_bytes()); // size
     let old_nbytes = le64(&new_inode, 24)?;
@@ -1440,6 +1444,16 @@ pub(crate) struct FsBatch {
     /// An operation borrowed the global reserve: commit before accepting
     /// anything else.
     force_commit: bool,
+    /// Ranges this batch allocated and dropped again before any commit
+    /// recorded them (a data extent overwritten in the same transaction,
+    /// a sealed tree block replaced by the next operation), waiting to go
+    /// back to `alloc` once no lock-free reader can still reach them
+    /// ([`BtrfsVolume::readers_quiet`]). Without the return, a long
+    /// transaction of small overwrites carves a fresh extent and tree path
+    /// per operation and runs into the metadata reserve on a filesystem
+    /// with ample free space; Linux nets the delayed refs out and returns
+    /// the space to the space info at once.
+    deferred_release: Vec<(u64, u64)>,
 }
 
 impl FsBatch {
@@ -1547,6 +1561,7 @@ async fn batch_begin<'a, B: BlockDevice + 'static>(
             opened_at: narf_time::now_cycles(),
             reserved: BTreeMap::new(),
             op_reserved: BTreeMap::new(),
+            deferred_release: Vec::new(),
         });
     }
     let tree_id = vol.fs_tree_id();
@@ -2141,9 +2156,10 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
     // Cancelling the pair is also what leaves the accounting right. Neither
     // half runs: no `EXTENT_ITEM`, no delete, no csums, and the free-space tree
     // is never told the range was used, so it stays free — which it is, since
-    // nothing references it. The allocator has already handed the range out
-    // and will not reuse it before the batch commits, so the bytes written
-    // into it cannot be mistaken for anything.
+    // nothing references it. The range returns to the batch allocator once
+    // no lock-free reader can reach it through a root sampled before the
+    // drop (`deferred_release` below), so its bytes cannot be mistaken for
+    // anything a reader still names.
     //
     // This is the data-side twin of what `PathCow::retire` does for metadata:
     // a block made this transaction and then dropped is removed from `pending`
@@ -2169,6 +2185,10 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
                 // transaction frees until then (`btrfs_pin_extent`).
                 if vol.log_gen() == batch.gen {
                     vol.pin_extent(batch.gen, born.id.bytenr, born.id.len);
+                } else {
+                    // No log names it and no commit recorded it: the range
+                    // returns to the allocator once readers are quiet.
+                    batch.deferred_release.push((born.id.bytenr, born.id.len));
                 }
             }
             None => batch.dropped_data.push(id),
@@ -2182,6 +2202,23 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
         *slot = slot.saturating_add(bytes);
     }
     batch.ops += 1;
+    // Return what this batch allocated and dropped again to its allocator,
+    // once no lock-free reader can still reach it through a root sampled
+    // before the drop. While readers run the ranges stay queued; a later
+    // operation drains them. This is what lets a long transaction of
+    // small overwrites run without carving a fresh extent and tree path
+    // per operation into the metadata reserve.
+    if vol.readers_quiet() {
+        let nodesize = vol.nodesize() as u64;
+        for tree in batch.trees.values_mut() {
+            for addr in core::mem::take(&mut tree.cow.recycled) {
+                batch.deferred_release.push((addr, nodesize));
+            }
+        }
+        for (start, len) in core::mem::take(&mut batch.deferred_release) {
+            batch.alloc.release(start, len);
+        }
+    }
     // Whatever refusal preceded this, the operation found its space: a later
     // growth must not act on it.
     META_RESERVE_REFUSAL.store(false, core::sync::atomic::Ordering::Relaxed);
@@ -3198,6 +3235,13 @@ pub(crate) struct CowState {
     /// rewritten in place again: the next operation COWs them to fresh
     /// addresses and drops them (never committed, so nothing is freed).
     sealed: BTreeSet<u64>,
+    /// Blocks made this transaction and retired again (sealed ones
+    /// replaced, split tiles merged away): never committed, so their
+    /// addresses may return to the batch allocator once readers are quiet
+    /// ([`FsBatch::deferred_release`]). Only the batch staging path drains
+    /// this; a COW whose blocks a durable log may name (the tree-log's)
+    /// must not recycle them, and does not.
+    recycled: Vec<u64>,
     freed: Vec<(u64, u8)>,
     root: u64,
     root_level: u8,
@@ -3286,6 +3330,7 @@ impl<'a, B: BlockDevice + 'static> PathCow<'a, B> {
                 pending: BTreeMap::new(),
                 dirty: BTreeSet::new(),
                 sealed: BTreeSet::new(),
+                recycled: Vec::new(),
                 freed: Vec::new(),
                 root,
                 root_level,
@@ -3538,8 +3583,10 @@ impl<'a, B: BlockDevice + 'static> PathCow<'a, B> {
         } else {
             // Made this txn and now dropped. It must not be written out, and if
             // an earlier operation of the batch already wrote it, those bytes
-            // are unreferenced garbage no committed tree points at.
+            // are unreferenced garbage no committed tree points at. Its
+            // address returns to the allocator once readers are quiet.
             self.state.dirty.remove(&addr);
+            self.state.recycled.push(addr);
             self.vol.forget_node(addr);
         }
         Ok(())
@@ -6126,6 +6173,36 @@ fn note_commit_time(gen: u64, cycles: u64) {
 // poll frame — the snapshot, subvolume and truncate paths — and pushed each
 // past the 8 KiB frame budget (64 KiB guarded task stacks).
 #[inline(never)]
+/// Refuse to commit from a core whose trees no longer describe the device:
+/// the superblock on disk is newer than this core's last commit, so another
+/// writer (a second core over the same device, bypassing the shared-instance
+/// registry — Linux never has two `btrfs_fs_info` for one fsid) has committed
+/// since this core read its trees. Committing anyway publishes a root tree
+/// built from the old parent over the newer one; because the commit's
+/// superblock image is read fresh from disk, the newer chunk root survives
+/// while its block-group/dev-extent companions (in the reverted extent and
+/// device trees) do not — grown chunks with no block group, exactly the
+/// write-smoke/write-interop corruption of #3267. Abort read-only instead,
+/// as Linux does on a filesystem error: a refused commit loses this core's
+/// batch, a clobbering one loses the filesystem.
+async fn refuse_if_disk_newer<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+) -> Result<(), FsError> {
+    let raw = vol.read_raw_superblock().await?;
+    let disk = le64(&raw, 72)?;
+    let ours = vol.superblock().generation;
+    if disk > ours {
+        vol.abort_transaction();
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "btrfs: superblock generation {disk} on disk is newer than this mount's {ours}; another writer has the filesystem, aborting read-only"
+        );
+        return Err(FsError::ReadOnly);
+    }
+    Ok(())
+}
+
 fn commit_txn<'a, B: BlockDevice + 'static>(
     vol: &'a BtrfsVolume<B>,
     gen: u64,
@@ -6208,6 +6285,7 @@ async fn commit_txn_inner<B: BlockDevice + 'static>(
     // `btrfs_commit_transaction` waits for `prev_trans` to reach
     // TRANS_STATE_COMPLETED before COMMIT_START).
     vol.finish_write_out().await?;
+    refuse_if_disk_newer(vol).await?;
     let nodesize = vol.nodesize() as u64;
     let ns = vol.nodesize();
     let ss = u64::from(vol.sectorsize());
@@ -7631,7 +7709,16 @@ pub(crate) async fn create_snapshot_with_qgroup<B: BlockDevice + 'static>(
     if name.is_empty() || name_bytes.len() > 255 || name.contains('/') {
         return Err(FsError::InvalidData);
     }
+    // Not a batchable operation, like `create_subvolume`: it reads the
+    // extent/csum/root/free-space trees and builds its own allocator, all
+    // of which an open batch has left at their pre-batch state while
+    // holding space and fs-tree blocks only the batch knows about. Close
+    // it first so this transaction starts from a filesystem that agrees
+    // with itself — a snapshot of a file created and written in the open
+    // batch otherwise commits over the batch at the same generation.
+    flush_batch(vol).await?;
     ensure_private_subvol(vol).await?;
+    flush_batch(vol).await?;
     let source_root = if source_id == vol.fs_tree_id() {
         vol.fs_tree_root().0
     } else {
@@ -10734,6 +10821,10 @@ async fn grow_or_balance<B: BlockDevice + 'static>(
             FsError::Unsupported
         });
     }
+    // Before the sync: flushing this core's batch is itself a commit, and
+    // from a stale core it would clobber the newer writer's trees (see
+    // `refuse_if_disk_newer`).
+    refuse_if_disk_newer(vol).await?;
     vol.sync_to_disk().await?;
     let sb = vol.superblock();
     let (root_tree, _) = vol.root_tree_root();

@@ -1592,7 +1592,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// index = (inode - 1) % s_inodes_per_group
     /// ```
     pub fn inode_group_and_index(&self, inode_no: u32) -> Option<(u32, u32)> {
-        if inode_no == 0 {
+        // Linux `ext4_iget` refuses an inode past `s_inodes_count`
+        // outright; the group bound below happens to coincide with
+        // it under the mount-time geometry check, but the count is
+        // the authority a corrupt dirent is judged against, so state
+        // it here where every inode read funnels through.
+        if inode_no == 0 || inode_no > self.superblock.inodes_count {
             return None;
         }
         let zero = inode_no - 1;

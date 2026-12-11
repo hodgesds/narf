@@ -268,3 +268,61 @@ kernel_test_in!(
     "drivers/platform/rtc_cmos",
     smoke_rtc_cmos_event_ends_a_suspend
 );
+
+/// `cmos_set_time`'s range (`rtc_valid_range`): ERANGE past 2099 with a
+/// FADT century byte, past 2069 without one (the two-digit year would
+/// read back a century early), and before the epoch. The range check
+/// runs before any port access, so this needs no hardware.
+fn smoke_rtc_cmos_set_time_range() -> TestResult {
+    // 2070-01-01 and 2100-01-01 UTC.
+    const Y2070: i64 = 3_155_760_000;
+    const Y2100: i64 = 4_102_444_800;
+    let with_century = CmosRtc {
+        century: 0x32,
+        ..CmosRtc::default()
+    };
+    let without = CmosRtc::default();
+    if RtcHardware::set_time(&without, Y2070) != Err(ERANGE)
+        || RtcHardware::set_time(&with_century, Y2100) != Err(ERANGE)
+        || RtcHardware::set_time(&with_century, -1) != Err(ERANGE)
+    {
+        return TestResult::Fail("out-of-range cmos set_time is not ERANGE");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/rtc_cmos", smoke_rtc_cmos_set_time_range);
+
+/// QEMU's MC146818: `cmos_set_time` an hour ahead reads back an hour
+/// ahead through `cmos_read_time`, then the original time is restored.
+fn smoke_rtc_cmos_qemu_set_time_round_trip() -> TestResult {
+    let Some(fadt) = narf_acpi::fadt_pm() else {
+        return TestResult::Skip("no FADT");
+    };
+    if fadt.no_cmos_rtc {
+        return TestResult::Skip("FADT: no CMOS RTC");
+    }
+    let rtc = CmosRtc {
+        acpi_alarm: false,
+        ..CmosRtc::from_fadt(fadt.day_alarm, fadt.month_alarm, fadt.century)
+    };
+    let Ok(cmos_now) = rtc.read_time() else {
+        return TestResult::Skip("CMOS RTC does not answer");
+    };
+    let target = cmos_now + 3600;
+    let set = RtcHardware::set_time(&rtc, target);
+    let back = RtcHardware::read_time(&rtc);
+    // Restore before judging, so a failure does not leave the RTC an
+    // hour ahead for the smokes after this one.
+    let _ = RtcHardware::set_time(&rtc, cmos_now);
+    if set.is_err() {
+        return TestResult::Fail("cmos set_time an hour ahead");
+    }
+    match back {
+        Ok(t) if (target..=target + 2).contains(&t) => TestResult::Pass,
+        _ => TestResult::Fail("cmos read_time after set_time is not the set time"),
+    }
+}
+kernel_test_in!(
+    "drivers/platform/rtc_cmos",
+    smoke_rtc_cmos_qemu_set_time_round_trip
+);

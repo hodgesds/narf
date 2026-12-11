@@ -234,10 +234,12 @@ pub unsafe fn prepare(framebuffer: Option<GenericFb>) -> Result<Option<bool>, Er
     if owner.is_some() {
         return Err(Error::Busy);
     }
-    amdgpu::claim_navi31(|gpu| {
+    let mut bound_chip = None;
+    let prepared = amdgpu::claim_navi31(|gpu| {
         // claim_navi31 matched this GPU on the same predicate under the
         // same controller lock; discovery cannot change underneath it.
         let chip = Rdna3Chip::of(gpu).ok_or(Error::DeviceGone)?;
+        bound_chip = Some(chip);
         let (mp0, mp1) = amdgpu_rdna3::mp_versions(&gpu.ip_blocks);
         let end = gpu
             .vram
@@ -247,12 +249,17 @@ pub unsafe fn prepare(framebuffer: Option<GenericFb>) -> Result<Option<bool>, Er
         let range = framebuffer_range(gpu.vram.base..end, framebuffer)?;
         let affected = range.is_some();
         amdgpu_rdna3::publish(Some(chip));
-        // No SMU owner yet (#2464, #2459), so no board limits and no
-        // measurements: the hwmon node publishes with its attributes
-        // only, under the class node and (via the DRM projection) the
-        // device directory, and fills in when the owner lands. The
-        // seed is idempotent; a second claim is refused above.
-        crate::amdgpu_navi31_power::seed(None);
+        if chip != Rdna3Chip::Navi31 {
+            // Navi32/33 keep the identity skeleton and have no SMU
+            // owner yet, so no board limits and no measurements: the
+            // hwmon node publishes with its attributes only, under
+            // the class node and (via the DRM projection) the device
+            // directory. The seed is idempotent; a second claim is
+            // refused above. Navi31 does not seed here: its ColdBoot
+            // SMU stage starts the live node with board limits, and
+            // the error paths below seed the empty node instead.
+            crate::amdgpu_navi31_power::seed(None);
+        }
         let skeleton = Skeleton {
             chip,
             gc_version: chip.gc_version(),
@@ -300,7 +307,13 @@ pub unsafe fn prepare(framebuffer: Option<GenericFb>) -> Result<Option<bool>, Er
         *owner = Some(Owner::ColdBoot(alloc::boxed::Box::new(prepared)));
         Ok(Some(affected))
     })
-    .ok_or(Error::Busy)?
+    .ok_or(Error::Busy)?;
+    if prepared.is_err() && bound_chip == Some(Rdna3Chip::Navi31) {
+        // #3195's node exists even when Navi31 preparation fails:
+        // empty, never faked. Idempotent; a live snapshot stands.
+        crate::amdgpu_navi31_power::seed(None);
+    }
+    prepared
 }
 
 /// Run the prepared owner once. The skeleton reports the retained identity
@@ -318,7 +331,17 @@ pub async unsafe fn run() -> Result<Report, Error> {
     match owner.as_mut().ok_or(Error::NotPrepared)? {
         Owner::Skeleton(skeleton) => Ok(Report::skeleton(skeleton.chip)),
         Owner::ColdBoot(boot) => {
-            let report = boot.run().await.map_err(Error::Firmware)?;
+            let report = match boot.run().await {
+                Ok(report) => report,
+                Err(error) => {
+                    // A boot that failed before its SMU stage still
+                    // gets #3195's empty hwmon node; one that failed
+                    // after it keeps the live node (seed is a no-op
+                    // over a live snapshot).
+                    crate::amdgpu_navi31_power::seed(None);
+                    return Err(Error::Firmware(error));
+                }
+            };
             Ok(Report {
                 chip: report.chip,
                 stages_completed: report.stages_completed,
