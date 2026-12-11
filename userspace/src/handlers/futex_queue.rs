@@ -7,6 +7,9 @@
 //! Links are slot indexes, so growing the arena cannot invalidate them.
 //! The owning futex bucket lock serializes every operation. A saved handle
 //! cannot remove a later waiter that reused its slot.
+//!
+//! Arrivals are counted, so that an operation which has to let go of the lock
+//! can still tell those that waited when it began from those that came later.
 
 use alloc::vec::Vec;
 
@@ -18,6 +21,8 @@ pub(super) struct Handle {
 
 struct Slot<T> {
     generation: u64,
+    /// [`Queue::arrivals`] when it arrived, itself included.
+    arrival: u64,
     prev: Option<usize>,
     // Queue successor while occupied, free-list successor otherwise.
     next: Option<usize>,
@@ -29,6 +34,7 @@ pub(super) struct Queue<T> {
     head: Option<usize>,
     tail: Option<usize>,
     free: Option<usize>,
+    arrivals: u64,
 }
 
 impl<T> Queue<T> {
@@ -38,6 +44,25 @@ impl<T> Queue<T> {
             head: None,
             tail: None,
             free: None,
+            arrivals: 0,
+        }
+    }
+
+    /// How many have arrived so far.
+    pub(super) fn arrivals(&self) -> u64 {
+        self.arrivals
+    }
+
+    /// Whether the entry was here when [`Self::arrivals`] was `arrivals`.
+    pub(super) fn arrived_by(&self, handle: Handle, arrivals: u64) -> bool {
+        self.get(handle).is_some() && self.slots[handle.index].arrival <= arrivals
+    }
+
+    /// The entry waits on another futex from now on.
+    pub(super) fn renew_arrival(&mut self, handle: Handle) {
+        if self.get(handle).is_some() {
+            self.arrivals += 1;
+            self.slots[handle.index].arrival = self.arrivals;
         }
     }
 
@@ -72,6 +97,25 @@ impl<T> Queue<T> {
     }
 
     pub(super) fn push_back(&mut self, value: T) -> Handle {
+        self.push_behind(value, |_| true)
+    }
+
+    /// Insert before those at the end that do not go `first`.
+    pub(super) fn push_behind(&mut self, value: T, first: impl Fn(&T) -> bool) -> Handle {
+        let mut prev = self.tail;
+        while let Some(index) = prev {
+            let slot = &self.slots[index];
+            if first(slot.value.as_ref().expect("futex queue link")) {
+                break;
+            }
+            prev = slot.prev;
+        }
+        let next = match prev {
+            Some(prev) => self.slots[prev].next,
+            None => self.head,
+        };
+        self.arrivals += 1;
+        let arrival = self.arrivals;
         let index = if let Some(index) = self.free {
             let slot = &mut self.slots[index];
             self.free = slot.next;
@@ -79,26 +123,30 @@ impl<T> Queue<T> {
                 .generation
                 .checked_add(1)
                 .expect("futex slot generation exhausted");
-            slot.prev = self.tail;
-            slot.next = None;
+            slot.arrival = arrival;
+            slot.prev = prev;
+            slot.next = next;
             slot.value = Some(value);
             index
         } else {
             let index = self.slots.len();
             self.slots.push(Slot {
                 generation: 1,
-                prev: self.tail,
-                next: None,
+                arrival,
+                prev,
+                next,
                 value: Some(value),
             });
             index
         };
-        if let Some(tail) = self.tail {
-            self.slots[tail].next = Some(index);
-        } else {
-            self.head = Some(index);
+        match prev {
+            Some(prev) => self.slots[prev].next = Some(index),
+            None => self.head = Some(index),
         }
-        self.tail = Some(index);
+        match next {
+            Some(next) => self.slots[next].prev = Some(index),
+            None => self.tail = Some(index),
+        }
         self.handle(index)
     }
 

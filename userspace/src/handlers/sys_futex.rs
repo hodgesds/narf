@@ -5,16 +5,13 @@
 #[allow(unused_imports)]
 use super::*;
 
-/// The priority-inheritance ops (`kernel/futex/pi.c`). The requeue-PI pair
-/// is still unimplemented and only named for the two checks that run
-/// BEFORE the dispatch switch — which ops carry a `struct timespec *`
-/// (`futex_cmd_has_timeout`) and which may carry `FUTEX_CLOCK_REALTIME`.
-/// Getting those sets wrong changes the errno an unimplemented op
-/// reports, which is what a libc feature probe reads.
+/// The priority-inheritance ops (`kernel/futex/pi.c`, and the last two of
+/// `kernel/futex/requeue.c`).
 const FUTEX_LOCK_PI: u64 = 6;
 const FUTEX_UNLOCK_PI: u64 = 7;
 const FUTEX_TRYLOCK_PI: u64 = 8;
 const FUTEX_WAIT_REQUEUE_PI: u64 = 11;
+const FUTEX_CMP_REQUEUE_PI: u64 = 12;
 const FUTEX_LOCK_PI2: u64 = 13;
 
 /// `kernel/futex/syscalls.c::SYSCALL_DEFINE6(futex)` → `do_futex()`.
@@ -122,6 +119,25 @@ pub(crate) fn sys_futex(ctx: &mut dyn TrapContext) {
     {
         ctx.set_return(SyscallReturn::ok((-ENOSYS) as u64));
         return;
+    }
+    // These two look at the address of their second futex, too, before they
+    // resolve the first one.
+    match cmd {
+        FUTEX_WAIT_REQUEUE_PI => {
+            return futex_wait_requeue_pi(ctx, private, uaddr, val, deadline, args.arg4);
+        }
+        FUTEX_CMP_REQUEUE_PI => {
+            let (nr_wake, nr_requeue) = (val as i32, args.arg3 as i32);
+            let (uaddr2, cmpval) = (args.arg4, args.arg5 as u32);
+            let moved =
+                futex_cmp_requeue_pi(private, uaddr, uaddr2, nr_wake, nr_requeue, cmpval);
+            ctx.set_return(match moved {
+                Ok(moved) => SyscallReturn::ok(moved as u64),
+                Err(errno) => errno_ret(errno),
+            });
+            return;
+        }
+        _ => {}
     }
     // `futex_wake()` and `__futex_wait()` both open with
     // `if (!bitset) return -EINVAL;` — BEFORE `get_futex_key`, so an empty
@@ -293,9 +309,8 @@ pub(crate) fn sys_futex(ctx: &mut dyn TrapContext) {
             Ok(()) => SyscallReturn::ok(0),
             Err(errno) => errno_ret(errno),
         }),
-        // `do_futex` falls off the end of its switch with `return -ENOSYS`
-        // — that includes the requeue-PI ops NARF does not implement. ENOSYS is
-        // the word libc probes look for when they decide to fall back to
+        // `do_futex` falls off the end of its switch with `return -ENOSYS`.
+        // ENOSYS is the word libc probes look for when they decide to fall back to
         // an older op; the bare -1 sentinel reached them as EPERM, which
         // reads as "you are not allowed to lock", not "try another way".
         _ => ctx.set_return(SyscallReturn::ok((-ENOSYS) as u64)),
@@ -343,4 +358,72 @@ fn futex_lock_pi(
         0 => SyscallReturn::ok(0),
         _ => errno_ret(errno),
     });
+}
+
+/// `kernel/futex/requeue.c::futex_wait_requeue_pi`: wait on `uaddr` until a
+/// FUTEX_CMP_REQUEUE_PI to `uaddr2`, and then for the PI lock there. 0 means that
+/// the caller owns it.
+///
+/// Nothing but that requeue wakes a waiter. A signal before it starts the call
+/// again, whatever the handler says. After it that would only find another value
+/// at `uaddr`, so the call fails with EWOULDBLOCK right away.
+fn futex_wait_requeue_pi(
+    ctx: &mut dyn TrapContext,
+    private: bool,
+    uaddr: u64,
+    val: u32,
+    deadline: Option<u64>,
+    uaddr2: u64,
+) {
+    use crate::futex_pi::{wait_requeue, RequeueEnd};
+    let start = || {
+        if uaddr == uaddr2 {
+            return Err(EINVAL);
+        }
+        let key2 = get_futex_key_write(private, uaddr2)?;
+        let key = get_futex_key(private, uaddr)?;
+        wait_requeue((uaddr, key), val, (uaddr2, key2))
+    };
+    let waiting = match start() {
+        Ok(waiting) => waiting,
+        Err(errno) => return ctx.set_return(errno_ret(errno)),
+    };
+    let arm = |waker: &core::task::Waker| waiting.arm(waker);
+    let end = wait_event_interruptible(ctx, deadline, || waiting.granted(), arm);
+    let result = match (waiting.finish(), end) {
+        // Perhaps in the last moment.
+        (Ok(RequeueEnd::Locked), _) => SyscallReturn::ok(0),
+        (Err(errno), _) => errno_ret(errno),
+        (Ok(_), WaitEnd::TimedOut) => errno_ret(ETIMEDOUT),
+        (Ok(RequeueEnd::NotMoved), WaitEnd::Interrupted) => {
+            restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_NOINTR);
+            return;
+        }
+        (Ok(_), _) => errno_ret(EAGAIN),
+    };
+    ctx.set_return(result);
+}
+
+/// `kernel/futex/requeue.c::futex_requeue` with `requeue_pi`.
+fn futex_cmp_requeue_pi(
+    private: bool,
+    uaddr: u64,
+    uaddr2: u64,
+    nr_wake: i32,
+    nr_requeue: i32,
+    cmpval: u32,
+) -> Result<usize, i64> {
+    // "Waking up a waiter makes only sense if the PI futex is uncontended", and
+    // then the first one gets the lock.
+    if nr_wake != 1 || nr_requeue < 0 || uaddr == uaddr2 {
+        return Err(EINVAL);
+    }
+    let key = get_futex_key(private, uaddr)?;
+    let key2 = get_futex_key_write(private, uaddr2)?;
+    // "The check above which compares uaddrs is not sufficient for shared
+    // futexes."
+    if key == key2 {
+        return Err(EINVAL);
+    }
+    crate::futex_pi::requeue((uaddr, key), cmpval, (uaddr2, key2), nr_requeue as usize)
 }

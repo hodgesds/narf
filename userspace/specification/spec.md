@@ -1930,8 +1930,13 @@ slot. A requeue updates the saved key and handle under both bucket locks;
 unqueue revalidates that location after locking. Cross-bucket movers append in
 source order; same-bucket movers keep their positions, matching Linux. The
 single-word wait stores its location inline; vector waits allocate a location
-array. Bucket arenas retain their high-water capacity for reuse. RT-priority
-ordering and PI boosting remain separate Linux compatibility gaps.
+array. Bucket arenas retain their high-water capacity for reuse. A
+`FUTEX_WAIT_REQUEUE_PI` joins the queue by its own real-time priority and then by
+arrival, as every waiter does in Linux (`__futex_queue`). All others count as
+priority 0 here, so RT-priority ordering of plain waiters remains a Linux
+compatibility gap. Each bucket counts the arrivals, and each entry has its
+number, so a requeue that has to sleep between two waiters moves only those that
+were there when it compared the word.
 
 `narf_userspace::futex_policy::FutexWakePolicy` supplies an optional ordinary
 wake ordering: `name() -> &'static str` and
@@ -3903,11 +3908,29 @@ arrival. The owner runs at least at the real-time priority of its first waiter
 that would close a circle of owners and waiters is `EDEADLK`. The word names the
 owner whenever the state does: both change under a mutex of this one futex,
 because a user access may sleep here, where Linux holds spinlocks with page
-faults disabled. `FUTEX_WAKE`, `FUTEX_WAKE_OP` and the requeue operations are
-`EINVAL` when they meet a PI waiter. `FUTEX_WAIT_REQUEUE_PI` and
-`FUTEX_CMP_REQUEUE_PI` are not implemented (`ENOSYS`).
+faults disabled. `FUTEX_WAKE`, `FUTEX_WAKE_OP` and the plain requeue operations,
+futex2 included, are `EINVAL` when they meet a waiter of any PI operation.
 
-A `CLOCK_REALTIME` deadline of a PI wait moves when that clock is set.
+`FUTEX_WAIT_REQUEUE_PI` and `FUTEX_CMP_REQUEUE_PI` (Linux
+`kernel/futex/requeue.c`) are for a condition variable whose mutex is a PI futex.
+A waiter names that mutex when it goes to sleep and can be moved nowhere else
+(`EINVAL`). A requeue compares the first word (`EAGAIN`), takes the mutex for the
+first waiter if it is free, and makes the others wait for it, as `FUTEX_LOCK_PI`
+would have: from then on they lend the owner their priority, and the owner's
+unlock or death hands them the mutex. The first waiter that is of another kind
+(`EINVAL`), or would deadlock (`EDEADLK`), ends it; what was moved before stays
+moved. The wait returns 0 if it got the mutex, whatever ended its sleep
+(`EFAULT` if the kernel could not write that into the word). Otherwise it is
+`ETIMEDOUT`, `EWOULDBLOCK` for a signal after the requeue, or it starts again for
+a signal before that (`-ERESTARTNOINTR`).
+Every requeue to a PI futex, and every waiter that gives up, holds the mutex
+under which that futex's word and state change (`PiFutex::word`). So a waiter
+that gives up during a requeue learns where it ended up. Linux needs the states
+of `futex_q::requeue_state` for that.
+
+Of a shared futex that one of these two is going to write, the mapping has to be
+writable (`EFAULT`; `get_futex_key` with `FUTEX_WRITE`). A `CLOCK_REALTIME`
+deadline of a PI wait moves when that clock is set.
 
 The child becomes runnable only after fallible validation, PID/TID allocation,
 namespace binding, pidfd installation, cgroup placement, and user-memory

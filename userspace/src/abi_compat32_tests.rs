@@ -1657,6 +1657,8 @@ kernel_test_in!(
 fn smoke_compat32_table_futex_robust_list_and_sigaction() -> TestResult {
     const FUTEX_WAIT_PRIVATE: u64 = 128;
     const FUTEX_WAKE_PRIVATE: u64 = 129;
+    const WAIT_REQUEUE_PI: u64 = 11 | 128;
+    const CMP_REQUEUE_PI: u64 = 12 | 128;
     const SIGUSR1: u64 = 10;
     const SA_SIGINFO: u32 = 0x4;
     const SA_RESTORER: u32 = 0x0400_0000;
@@ -1684,6 +1686,30 @@ fn smoke_compat32_table_futex_robust_list_and_sigaction() -> TestResult {
             || call32(240, [word, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0]) != 0
         {
             return Err("i386 futex WAIT (value mismatch) / WAKE wrong");
+        }
+        // FUTEX_WAIT_REQUEUE_PI takes an absolute time from either, and
+        // FUTEX_CMP_REQUEUE_PI a number in its place.
+        let mutex = word + 8;
+        put_user(mutex, &0u32.to_le_bytes())?;
+        put_user(base + 0x120, &[0; 8])?;
+        for (futex, time) in [(240, base + 0x120), (422, base + 0x140)] {
+            if call32(futex, [word, WAIT_REQUEUE_PI, 5, time, mutex, 0]) != ETIMEDOUT
+                || call32(futex, [word, WAIT_REQUEUE_PI, 7, time, mutex, 0]) != EAGAIN
+                || call32(futex, [word, CMP_REQUEUE_PI, 1, 0x7fff_ffff, mutex, 5]) != 0
+                || call32(futex, [word, CMP_REQUEUE_PI, 1, 0xffff_ffff, mutex, 5]) != EINVAL
+            {
+                return Err("i386 FUTEX_WAIT_REQUEUE_PI / FUTEX_CMP_REQUEUE_PI wrong");
+            }
+        }
+        // The kernel writes the second word, so a shared one in a read-only
+        // mapping (the text) is no mutex. The first one is only read.
+        let text = u64::from(STATIC_TEXT_VA);
+        let (shared_wait, shared_requeue) = (WAIT_REQUEUE_PI - 128, CMP_REQUEUE_PI - 128);
+        if call32(422, [word, shared_wait, 7, base + 0x140, text, 0]) != EFAULT
+            || call32(422, [word, shared_requeue, 1, 1, text, 7]) != EFAULT
+            || call32(422, [text, shared_requeue, 1, 1, mutex, 0]) != EAGAIN
+        {
+            return Err("a requeue-PI operation took a mutex that cannot be written");
         }
         if call32(311, [base + 0x200, 12, 0, 0, 0, 0]) != 0 {
             return Err("set_robust_list must accept the 12-byte compat head");
