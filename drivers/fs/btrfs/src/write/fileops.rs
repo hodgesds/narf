@@ -530,7 +530,8 @@ async fn stage_fill<B: BlockDevice + 'static>(
                     new_size = Some(size);
                 }
             }
-            inode[0..8].copy_from_slice(&gen.to_le_bytes());
+            // Only `transid` advances; `generation` stays the creating
+            // transaction's (Linux `btrfs_update_inode`).
             inode[8..16].copy_from_slice(&gen.to_le_bytes());
             if let Some(size) = new_size {
                 inode[16..24].copy_from_slice(&size.to_le_bytes());
