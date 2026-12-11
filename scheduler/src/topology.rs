@@ -14,10 +14,12 @@
 //   Original authors: Tim Chen
 // Related Linux source (v7.1-rc5): kernel/sched/sched.h,
 // arch/x86/kernel/smpboot.c, drivers/cpufreq/amd-pstate.c.
-// Modified for NARF, 2026-12-09. The idle-core search of the wake path
+// Modified for NARF, 2026-12-09 and 2026-12-10. The idle-core search of the
+// wake path
 // (select_idle_sibling, select_idle_smt, select_idle_cpu, select_idle_core),
 // the per-LLC idle-core hint (__update_idle_core, test_idle_cores,
-// set_idle_cores), the core-priority rules (sched_set_itmt_core_prio,
+// set_idle_cores), the per-LLC scan bound (SIS_UTIL, update_idle_cpu_scan),
+// the core-priority rules (sched_set_itmt_core_prio,
 // sched_set_itmt_support, sched_clear_itmt_support, sched_asym_prefer,
 // sched_use_asym_prio, sched_asym, sched_group_asym, smt_balance,
 // asym_active_balance, should_we_balance) are adapted from those files. The
@@ -45,6 +47,8 @@
 //!   The search is steered by one flag per LLC, **has idle cores**, set by a
 //!   CPU that goes idle with every sibling idle and cleared by a search that
 //!   finds no idle core, so a wake never scans for a core that is not there.
+//!   The scan for an idle thread is bounded by how busy the LLC is
+//!   (Linux `SIS_UTIL`, [`SchedTopology::update_idle_scan`]).
 //! - A CPU asked to pull queued work is one on a fully idle core when there
 //!   is one ([`SchedTopology::idle_pull_target`]).
 //! - A running task is moved off its CPU when a **more preferred idle core**
@@ -60,7 +64,8 @@
 //!
 //! Every read here is a relaxed load of a word that changes only when a CPU
 //! starts or a ranking changes; the only word placement itself writes is the
-//! LLC's idle-core flag, on its own cache line. Nothing takes a lock. Every
+//! LLC's idle-core flag, on the LLC's own cache line, which also holds the
+//! scan bound that ticks and idle entries refresh. Nothing takes a lock. Every
 //! answer is advisory: the caller re-validates the task and the destination
 //! under the usual queue rules before anything moves.
 //!
@@ -97,9 +102,11 @@
 //! the live one. The one exception is the per-LLC idle-core hint
 //! (`test_idle_cores`, `set_idle_cores`, `update_idle_core`): whoever
 //! runs the idle-core search maintains the flag for the LLCs it scans.
+//! The scan bound is the core's; [`SchedTopology::select_idle_sibling`]
+//! applies it for every caller.
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 
@@ -123,6 +130,45 @@ pub const ACTIVE_BALANCE_TRIES: u32 = 3;
 struct LlcShared {
     /// Linux `has_idle_cores`.
     has_idle_cores: AtomicBool,
+    /// Linux `nr_idle_scan`: how many CPUs a scan for an idle thread may look
+    /// at. [`NOT_MEASURED`] until the second refresh.
+    nr_idle_scan: AtomicU32,
+    /// Held by the CPU that refreshes `nr_idle_scan`. Others skip the refresh;
+    /// nobody waits.
+    scan_owner: AtomicBool,
+    /// The cycle count at which the next refresh is due.
+    scan_due: AtomicU64,
+    /// The busy and the accounted time of the LLC's CPUs at the last refresh,
+    /// in nanoseconds.
+    scan_busy_ns: AtomicU64,
+    scan_total_ns: AtomicU64,
+}
+
+/// `nr_idle_scan` of an LLC whose utilisation is not known yet: no bound.
+const NOT_MEASURED: u32 = u32::MAX;
+
+/// Linux `SCHED_CAPACITY_SCALE`.
+const CAPACITY_SCALE: u64 = 1024;
+
+/// Linux `sd->imbalance_pct` of an LLC domain (`sd_init`, `SD_SHARE_LLC`).
+const LLC_IMBALANCE_PCT: u64 = 117;
+
+/// Linux `update_idle_cpu_scan`: how many of an LLC's `weight` CPUs a scan may
+/// look at when they were busy for `busy` of `total` accounted time. It falls
+/// with the square of the utilisation, to zero at 100/117 (85%), where an LLC
+/// counts as overloaded. The equation numbers are Linux's.
+fn sis_util_nr_scan(weight: u32, busy: u64, total: u64) -> u32 {
+    if weight == 0 || total == 0 {
+        return NOT_MEASURED;
+    }
+    // [3]: the mean utilisation, scaled by SCHED_CAPACITY_SCALE.
+    let x = (u128::from(busy.min(total)) * u128::from(CAPACITY_SCALE) / u128::from(total)) as u64;
+    // [4]
+    let pct = LLC_IMBALANCE_PCT;
+    let tmp = (x * x * pct * pct / (10_000 * CAPACITY_SCALE)).min(CAPACITY_SCALE);
+    let y = CAPACITY_SCALE - tmp;
+    // [2]
+    (y * u64::from(weight) / CAPACITY_SCALE) as u32
 }
 
 /// What a placement decision needs to know about the other CPUs, as the
@@ -302,6 +348,11 @@ impl SchedTopology {
             shared: [const {
                 LlcShared {
                     has_idle_cores: AtomicBool::new(false),
+                    nr_idle_scan: AtomicU32::new(NOT_MEASURED),
+                    scan_owner: AtomicBool::new(false),
+                    scan_due: AtomicU64::new(0),
+                    scan_busy_ns: AtomicU64::new(0),
+                    scan_total_ns: AtomicU64::new(0),
                 }
             }; MAX_CPUS],
             smt_present: AtomicBool::new(false),
@@ -328,13 +379,17 @@ impl SchedTopology {
             }
             alloc::boxed::Box::from_raw(ptr)
         };
-        // The one non-zero initial value: identities start unknown.
+        // The non-zero initial values: identities start unknown, and so does
+        // how busy an LLC is.
         for id in topology
             .core_id
             .iter_mut()
             .chain(topology.llc_id.iter_mut())
         {
             *id.get_mut() = UNKNOWN;
+        }
+        for shared in &mut topology.shared {
+            *shared.nr_idle_scan.get_mut() = NOT_MEASURED;
         }
         topology
     }
@@ -501,6 +556,68 @@ impl SchedTopology {
         }
     }
 
+    // ── The per-LLC scan bound (SIS_UTIL) ────────────────────────────────
+
+    /// The scan bound of `cpu`'s LLC, [`NOT_MEASURED`] without one.
+    #[inline]
+    fn nr_idle_scan(&self, cpu: usize) -> u32 {
+        self.llc_shared(cpu).map_or(NOT_MEASURED, |shared| {
+            shared.nr_idle_scan.load(Ordering::Relaxed)
+        })
+    }
+
+    /// Whether the scan bound of `cpu`'s LLC is due a refresh at `now`.
+    #[inline]
+    pub(crate) fn idle_scan_due(&self, cpu: usize, now: u64) -> bool {
+        self.llc_shared(cpu)
+            .is_some_and(|shared| now >= shared.scan_due.load(Ordering::Relaxed))
+    }
+
+    /// Linux `update_idle_cpu_scan`: set the scan bound of `cpu`'s LLC from how
+    /// busy its CPUs were since the last refresh. `sample(c)` is the busy and
+    /// the accounted time of CPU `c` so far, in nanoseconds, or `None` if `c`
+    /// takes no part in scheduling.
+    ///
+    /// One CPU does it, once per `interval` cycles, and writes the bound only
+    /// when it changes: every wake in the LLC reads that cache line.
+    pub(crate) fn update_idle_scan(
+        &self,
+        cpu: usize,
+        now: u64,
+        interval: u64,
+        sample: &dyn Fn(usize) -> Option<(u64, u64)>,
+    ) {
+        let Some(shared) = self.llc_shared(cpu) else {
+            return;
+        };
+        if shared.scan_owner.swap(true, Ordering::Acquire) {
+            return;
+        }
+        if now >= shared.scan_due.load(Ordering::Relaxed) {
+            let (mut busy, mut total, mut weight) = (0u64, 0u64, 0u32);
+            for (b, t) in self.llc_span(cpu).iter().filter_map(sample) {
+                busy = busy.saturating_add(b);
+                total = total.saturating_add(t);
+                weight += 1;
+            }
+            let last_busy = shared.scan_busy_ns.swap(busy, Ordering::Relaxed);
+            let last_total = shared.scan_total_ns.swap(total, Ordering::Relaxed);
+            // The first sample has nothing to compare with, and a CPU that
+            // went offline takes its time out of the sums.
+            if last_total != 0 && total > last_total {
+                let nr =
+                    sis_util_nr_scan(weight, busy.saturating_sub(last_busy), total - last_total);
+                if shared.nr_idle_scan.load(Ordering::Relaxed) != nr {
+                    shared.nr_idle_scan.store(nr, Ordering::Relaxed);
+                }
+            }
+            shared
+                .scan_due
+                .store(now.saturating_add(interval), Ordering::Relaxed);
+        }
+        shared.scan_owner.store(false, Ordering::Release);
+    }
+
     // ── Wake placement ───────────────────────────────────────────────────
 
     /// Linux `select_idle_smt`: an idle thread of `target`'s own core.
@@ -544,18 +661,24 @@ impl SchedTopology {
 
     /// Linux `select_idle_cpu`: scan `span` from the CPU after `target`,
     /// wrapping. With `has_idle_core`, look for a fully idle core and
-    /// remember the first idle thread; without, stop at the first idle CPU.
-    /// `target` itself is the busy CPU the task is leaving and is never
-    /// returned.
+    /// remember the first idle thread; without, stop at the first idle CPU,
+    /// or after `limit` usable CPUs. A `limit` of zero is an LLC too busy to
+    /// have an idle CPU or core, and nothing is scanned. `target` itself is
+    /// the busy CPU the task is leaving and is never returned.
     fn select_idle_cpu(
         &self,
         span: &CpuMask,
         has_idle_core: bool,
         target: usize,
+        limit: u32,
         scan: &Scan<'_>,
     ) -> Found {
-        let mut cpus = span.without(target);
         let mut found = Found::default();
+        if limit == 0 {
+            return found;
+        }
+        let mut budget = limit;
+        let mut cpus = span.without(target);
         for cpu in cpus.iter_wrap(target + 1) {
             // A core already judged took its threads out of `cpus`.
             if !cpus.contains(cpu) || !(scan.usable)(cpu) {
@@ -566,9 +689,15 @@ impl SchedTopology {
                     found.core = Some(cpu);
                     break;
                 }
-            } else if (scan.idle)(cpu) {
-                found.idle = Some(cpu);
-                break;
+            } else {
+                if budget == 0 {
+                    break;
+                }
+                budget -= 1;
+                if (scan.idle)(cpu) {
+                    found.idle = Some(cpu);
+                    break;
+                }
             }
         }
         found
@@ -585,7 +714,9 @@ impl SchedTopology {
     ///    (`select_idle_core`), and failing that the first idle thread the
     ///    scan passed, clearing the flag; when it is clear, an idle thread of
     ///    `prev_cpu`'s own core (`select_idle_smt`), then the first idle CPU
-    ///    (`select_idle_cpu`). Without SMT this is the first idle CPU.
+    ///    (`select_idle_cpu`), looking at no more CPUs than the LLC's scan
+    ///    bound. Without SMT this is the first idle CPU. An LLC busy beyond
+    ///    85% is not scanned.
     /// 3. Outside the LLC, where Linux's fast path does not look: the node,
     ///    then any CPU, a fully idle core before an idle thread. This keeps
     ///    a wake storm from serialising on a full LLC while others idle.
@@ -643,8 +774,9 @@ impl SchedTopology {
                     }
                 }
             }
-            let found = self.select_idle_cpu(&llc, has_idle_core, prev, &scan);
-            if has_idle_core && found.core.is_none() {
+            let limit = self.nr_idle_scan(prev);
+            let found = self.select_idle_cpu(&llc, has_idle_core, prev, limit, &scan);
+            if has_idle_core && limit != 0 && found.core.is_none() {
                 self.set_idle_cores(prev, false);
             }
             if let Some(cpu) = found.pick() {
@@ -653,13 +785,14 @@ impl SchedTopology {
         }
         let mut seen = llc;
         if !node.is_empty() {
-            let found = self.select_idle_cpu(&node.and_not(&seen), smt, prev, &scan);
+            let found = self.select_idle_cpu(&node.and_not(&seen), smt, prev, u32::MAX, &scan);
             if let Some(cpu) = found.pick() {
                 return Some(CpuId(cpu as u32));
             }
             seen |= node;
         }
-        self.select_idle_cpu(&self.present_ids().and_not(&seen), smt, prev, &scan)
+        let rest = self.present_ids().and_not(&seen);
+        self.select_idle_cpu(&rest, smt, prev, u32::MAX, &scan)
             .pick()
             .map(|cpu| CpuId(cpu as u32))
     }
@@ -894,6 +1027,11 @@ impl SchedTopology {
         }
         for shared in &self.shared {
             shared.has_idle_cores.store(false, Ordering::SeqCst);
+            shared.nr_idle_scan.store(NOT_MEASURED, Ordering::SeqCst);
+            shared.scan_owner.store(false, Ordering::SeqCst);
+            shared.scan_due.store(0, Ordering::SeqCst);
+            shared.scan_busy_ns.store(0, Ordering::SeqCst);
+            shared.scan_total_ns.store(0, Ordering::SeqCst);
         }
         self.smt_present.store(false, Ordering::SeqCst);
         self.itmt_capable.store(false, Ordering::SeqCst);
@@ -927,6 +1065,7 @@ pub fn sched_clear_itmt_support() {
 mod tests {
     use super::{ActivePush, CpuView, SchedTopology};
     use crate::affinity::CpuId;
+    use core::sync::atomic::Ordering;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::cpumask::CpuMask;
 
@@ -1054,6 +1193,77 @@ mod tests {
         "scheduler/topology",
         smoke_sched_wake_prefers_fully_idle_core
     );
+
+    /// A wake looks at no more CPUs than the LLC's utilisation allows (Linux
+    /// `SIS_UTIL`), and at none in an LLC busy beyond 85%.
+    fn smoke_sched_wake_scan_bounded_by_llc_utilisation() -> TestResult {
+        use super::{sis_util_nr_scan, NOT_MEASURED};
+        for (pct, nr) in [(0, 12), (25, 10), (50, 7), (85, 0), (100, 0)] {
+            if sis_util_nr_scan(12, pct, 100) != nr {
+                return TestResult::Fail("the scan bound is not Linux's");
+            }
+        }
+        let topology = SchedTopology::new_boxed();
+        zen4(&topology);
+        // Only CPU 9 is idle, the ninth that a scan from CPU 0 looks at.
+        let busy = ONLINE & !(1 << 9);
+        if topology.nr_idle_scan(0) != NOT_MEASURED || wake(&topology, 0, busy, ONLINE) != Some(9) {
+            return TestResult::Fail("an LLC that was not measured bounded the scan");
+        }
+        topology.update_idle_scan(0, 1_000, 500, &|_| Some((10, 100)));
+        if topology.nr_idle_scan(0) != NOT_MEASURED {
+            return TestResult::Fail("one sample gave a bound");
+        }
+        if topology.idle_scan_due(3, 1_499) || !topology.idle_scan_due(3, 1_500) {
+            return TestResult::Fail("the next refresh is not due one interval later");
+        }
+        // Busy for 50 of the 100 ns since.
+        topology.update_idle_scan(3, 1_500, 500, &|_| Some((60, 200)));
+        if topology.nr_idle_scan(0) != 7 {
+            return TestResult::Fail("a half-busy LLC of twelve CPUs is not bounded to seven");
+        }
+        if wake(&topology, 0, busy, ONLINE).is_some() {
+            return TestResult::Fail("the scan went past its bound");
+        }
+        if wake(&topology, 0, ONLINE & !(1 << 5), ONLINE) != Some(5) {
+            return TestResult::Fail("the scan missed an idle CPU within its bound");
+        }
+        topology.update_idle_scan(0, 2_000, 500, &|_| Some((2_200, 2_340)));
+        if topology.nr_idle_scan(0) != 0 {
+            return TestResult::Fail("an overloaded LLC is still scanned");
+        }
+        // Not even for an idle core, whose hint stays for the next scan.
+        let busy = 0b0000_0011_1111;
+        settle_idle(&topology, busy);
+        if wake(&topology, 0, busy, ONLINE).is_some() || !topology.test_idle_cores(0) {
+            return TestResult::Fail("an overloaded LLC was searched for an idle core");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_wake_scan_bounded_by_llc_utilisation
+    );
+
+    /// The tick refreshes the running system's scan bound: in an LLC with no
+    /// idle time, no CPU would do it on its way to idle.
+    fn smoke_sched_tick_refreshes_scan_bound() -> TestResult {
+        let topology = super::current();
+        let cpu = narf_lib::percpu::current_cpu();
+        let Some(shared) = topology.llc_shared(cpu) else {
+            return TestResult::Skip("the CPU reports no last-level cache");
+        };
+        narf_lib::sync::without_interrupts(|| {
+            // Another CPU that is refreshing now stores a due time itself.
+            shared.scan_due.store(0, Ordering::Relaxed);
+            crate::kick_idle_balance_from_tick();
+        });
+        if shared.scan_due.load(Ordering::Relaxed) == 0 {
+            return TestResult::Fail("a tick left a due refresh undone");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/topology", smoke_sched_tick_refreshes_scan_bound);
 
     /// A task running alone on a low-ranked core is sent to the most
     /// preferred fully idle core, and stays once it is on it.
