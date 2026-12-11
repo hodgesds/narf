@@ -882,6 +882,9 @@ fn smoke_coredump_has_the_thread_regsets() -> TestResult {
             (&b"CORE"[..], 6, 0),
             (&b"CORE"[..], 2, 528),
             (&b"LINUX"[..], 0x401, 16),
+            (&b"LINUX"[..], 0x402, 264),
+            (&b"LINUX"[..], 0x403, 264),
+            (&b"LINUX"[..], 0x404, 4),
         ];
         if crate::hwcap::hwcaps().0 & (1 << 30) != 0 {
             w.push((&b"LINUX"[..], 0x406, 16));

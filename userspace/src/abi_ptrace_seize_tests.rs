@@ -2050,6 +2050,159 @@ fn smoke_abi_ptrace_arm64_regsets() -> TestResult {
 #[cfg(not(target_arch = "x86_64"))]
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_arm64_regsets);
 
+/// arm64 `NT_ARM_HW_BREAK` / `NT_ARM_HW_WATCH` (`hw_break_get`,
+/// `hw_break_set`): `dbg_info` is the debug architecture over the slot count,
+/// then each slot's address and control as the hardware takes them: an A64
+/// breakpoint is 4 bytes whatever its length, a watchpoint's address is
+/// aligned to 8 with its byte select moved up. A control of the other kind,
+/// of no length, a kernel address, a slot cut in its address and more slots
+/// than the CPU has are refused; the slots before keep what they were given.
+/// PTRACE_SINGLESTEP and a write both leave the thread something to arm.
+#[cfg(not(target_arch = "x86_64"))]
+fn smoke_abi_ptrace_arm64_hw_breakpoints() -> TestResult {
+    use crate::ptrace::{hwdebug, Entry, PTRACE_SINGLESTEP};
+    const BREAK: u64 = 0x402;
+    const WATCH: u64 = 0x403;
+    /// Enabled, EL0, the type, the byte select.
+    const fn ctrl(ty: u32, bas: u32) -> u32 {
+        1 | (2 << 1) | (ty << 3) | (bas << 5)
+    }
+    fn state(slots: &[(u64, u32)]) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec![0u8; 8];
+        for (addr, ctrl) in slots {
+            out.extend_from_slice(&addr.to_ne_bytes());
+            out.extend_from_slice(&ctrl.to_ne_bytes());
+            out.extend_from_slice(&[0; 4]);
+        }
+        out
+    }
+    let slot = |b: &[u8], n: usize| {
+        let at = 8 + 16 * n;
+        (
+            u64::from_ne_bytes(b[at..at + 8].try_into().unwrap_or([0; 8])),
+            u32::from_ne_bytes(b[at + 8..at + 12].try_into().unwrap_or([0; 4])),
+        )
+    };
+    let (brps, wrps, arch) = narf_arch::aarch64::debug::slots();
+    let (nr, _) = CALLS;
+    hwdebug::release(SIB_TASK);
+    let result = with_tracee(|| {
+        trap_seized(PTRACE_O_TRACESYSGOOD)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(nr, 0);
+        enter(&mut frame, nr)?;
+        let mut st = [0u8; 264];
+        if getregset(BREAK, &mut st) != (Some(0), 264)
+            || u32::from_ne_bytes([st[0], st[1], st[2], st[3]])
+                != (u32::from(arch) << 8) | brps as u32
+            || st[4..].iter().any(|&b| b != 0)
+        {
+            return Err("NT_ARM_HW_BREAK is not the debug architecture, slots and none set");
+        }
+        if getregset(WATCH, &mut st[..12]) != (Some(0), 12) || st[0] as usize != wrps {
+            return Err("a short NT_ARM_HW_WATCH read is not its first bytes");
+        }
+        // An 8-byte instruction breakpoint is a 4-byte one.
+        let bp = state(&[(0x40_1000, ctrl(0, 0xff))]);
+        if setregset(BREAK, &bp) != (Some(0), 24) {
+            return Err("a breakpoint could not be set");
+        }
+        if getregset(BREAK, &mut st) != (Some(0), 264) || slot(&st, 0) != (0x40_1000, ctrl(0, 0xf))
+        {
+            return Err("a breakpoint is not 4 bytes at its address");
+        }
+        // A 4-byte store watchpoint at 4 mod 8: the high half of its word.
+        let wp = state(&[(0x40_2004, ctrl(2, 0xf))]);
+        if setregset(WATCH, &wp) != (Some(0), 24) {
+            return Err("a watchpoint could not be set");
+        }
+        if getregset(WATCH, &mut st) != (Some(0), 264) || slot(&st, 0) != (0x40_2000, ctrl(2, 0xf0))
+        {
+            return Err("a watchpoint is not aligned with its byte select moved");
+        }
+        if hwdebug::__test_hw(SIB_TASK)
+            != (
+                alloc::vec![(0x40_1000, ctrl(0, 0xf))],
+                alloc::vec![(0x40_2000, ctrl(2, 0xf0))],
+            )
+        {
+            return Err("the slots the thread arms are not the enabled ones");
+        }
+        let refused = [
+            (
+                BREAK,
+                state(&[(0x40_1000, ctrl(2, 0xf))]),
+                "a breakpoint of a store",
+            ),
+            (
+                WATCH,
+                state(&[(0x40_2000, ctrl(0, 0xf))]),
+                "a watchpoint of an instruction",
+            ),
+            (
+                BREAK,
+                state(&[(0x40_1000, ctrl(0, 0))]),
+                "a breakpoint of no length",
+            ),
+            (
+                BREAK,
+                state(&[(0xffff_0000_0000_0000, 0)]),
+                "a kernel breakpoint",
+            ),
+            (BREAK, alloc::vec![0u8; 12], "a slot cut in its address"),
+        ];
+        for (note, buf, _what) in refused {
+            if setregset(note, &buf).0 != Some(EINVAL) {
+                return Err("a breakpoint Linux refuses was taken");
+            }
+        }
+        let _ = getregset(BREAK, &mut st);
+        if slot(&st, 0) != (0x40_1000, ctrl(0, 0xf)) {
+            return Err("a refused control changed the breakpoint");
+        }
+        // Slot 1 takes its address, slot 2 is cut in it: slot 1 keeps it, a
+        // disabled 4-byte breakpoint.
+        let mut two = state(&[(0x40_1000, ctrl(0, 0xf)), (0x40_3000, 0)]);
+        two.extend_from_slice(&[0; 4]);
+        if setregset(BREAK, &two).0 != Some(EINVAL) {
+            return Err("a slot cut in its address was taken");
+        }
+        let _ = getregset(BREAK, &mut st);
+        if slot(&st, 1) != (0x40_3000, ctrl(0, 0xf) & !1) {
+            return Err("the slots before an error did not keep what they were given");
+        }
+        // More slots than the CPU has: ENOSPC at the first it has not.
+        if brps < 16 {
+            let all: alloc::vec::Vec<(u64, u32)> = (0..16).map(|_| (0, 0)).collect();
+            if setregset(BREAK, &state(&all)).0 != Some(ENOSPC) {
+                return Err("more breakpoints than the CPU has were taken");
+            }
+        }
+        if crate::ptrace::__test_trap_debug(SIB_TID) != Some((true, false)) {
+            return Err("a breakpoint write left the thread nothing to arm");
+        }
+        // PTRACE_SINGLESTEP: it steps (`MDSCR_EL1.SS`) when it leaves.
+        if ptrace(PTRACE_SINGLESTEP, SIB_TID, 0, 0) != Some(0)
+            || crate::ptrace::__test_trap_debug(SIB_TID) != Some((true, true))
+        {
+            return Err("PTRACE_SINGLESTEP left the thread no stepping to arm");
+        }
+        set_task(SIB_TASK);
+        let entry = crate::ptrace::__test_entry_after_trap(&mut frame, nr);
+        set_task(FAKE_TASK);
+        if entry != Entry::Run(nr)
+            || crate::ptrace::__test_trap_debug(SIB_TID) != Some((false, true))
+        {
+            return Err("the thread did not take its breakpoints and stepping when it left");
+        }
+        Ok(())
+    });
+    hwdebug::release(SIB_TASK);
+    result
+}
+#[cfg(not(target_arch = "x86_64"))]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_arm64_hw_breakpoints);
+
 /// x86 `u_debugreg` (`ptrace_get_debugreg` / `ptrace_set_debugreg`): DR0..DR3
 /// are the thread's breakpoint addresses, DR6 its virtual DR6 in the CPU's
 /// polarity, DR7 what the tracer last wrote; DR4 and DR5 read 0 and are EIO to

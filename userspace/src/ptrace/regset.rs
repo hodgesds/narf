@@ -704,6 +704,10 @@ mod arm64 {
             NT_ARM_SYSTEM_CALL => (4, 1),
             NT_ARM_PAC_MASK => (8, 2),
             NT_ARM_PAC_ENABLED_KEYS => (8, 1),
+            // `struct user_hwdebug_state`, in words.
+            super::hwdebug::NT_ARM_HW_BREAK | super::hwdebug::NT_ARM_HW_WATCH => {
+                (4, super::hwdebug::HWDEBUG_BYTES / 4)
+            }
             _ => return None,
         };
         Some(Regset { note, size, n })
@@ -776,6 +780,12 @@ mod arm64 {
                 }
                 0u64.to_ne_bytes().to_vec()
             }
+            // `hw_break_get`.
+            super::hwdebug::NT_ARM_HW_BREAK | super::hwdebug::NT_ARM_HW_WATCH => {
+                with_row(pid, |_| ()).ok_or(ESRCH)?;
+                let watch = rs.note == super::hwdebug::NT_ARM_HW_WATCH;
+                super::hwdebug::get(pid_to_tid(pid), watch)
+            }
             _ => return Err(EINVAL),
         })
     }
@@ -829,6 +839,15 @@ mod arm64 {
                     return Err(EINVAL);
                 }
                 Ok(())
+            }
+            // `hw_break_set`: what slots it gave before an error keep it.
+            super::hwdebug::NT_ARM_HW_BREAK | super::hwdebug::NT_ARM_HW_WATCH => {
+                let buf = copy_in(uptr, len)?;
+                with_row(pid, |_| ()).ok_or(ESRCH)?;
+                let watch = rs.note == super::hwdebug::NT_ARM_HW_WATCH;
+                let rc = super::hwdebug::set(pid_to_tid(pid), watch, &buf);
+                with_row(pid, |row| row.debug_written = true);
+                rc
             }
             _ => Err(EINVAL),
         }

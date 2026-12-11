@@ -325,7 +325,7 @@ pub use handlers::{
     retain_external_shared_frame, rlimit_init, sched_param_init, set_exit_landing, sid_init,
     sigaction_init, sigaction_lookup, signal_delivery_hook, signal_init, signal_mask_for_delivery,
     signal_mask_of, signal_pending_of, sync_signal_hook, umask_init, vector_to_signum,
-    SyncFaultInfo,
+    SyncFaultInfo, SYNC_HW_BREAKPOINT,
 };
 pub use loader::{
     apply_relocations, load_elf_bytes, load_elf_into_at, load_into, EntryPoint, LoadBytesError,

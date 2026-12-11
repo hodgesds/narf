@@ -1768,8 +1768,9 @@ any other is `EIO`, as NARF makes no `PROT_MTE` mapping.
 A core dump has the dying thread's regset notes after the process notes, as
 `fill_thread_core_info` and `write_note_info` write them: on x86_64
 `NT_PRFPREG` ("CORE") and `NT_X86_XSTATE` ("LINUX"); on arm64 `NT_PRFPREG`,
-`NT_ARM_TLS` and, with address authentication, `NT_ARM_PAC_MASK` and
-`NT_ARM_PAC_ENABLED_KEYS`.
+`NT_ARM_TLS`, `NT_ARM_HW_BREAK`, `NT_ARM_HW_WATCH`, `NT_ARM_SYSTEM_CALL`
+(`NO_SYSCALL`, as `do_signal` leaves it) and, with address authentication,
+`NT_ARM_PAC_MASK` and `NT_ARM_PAC_ENABLED_KEYS`.
 
 x86_64 `PTRACE_PEEKUSER`/`POKEUSER` reach `u_debugreg` (offsets 848..=904):
 DR0..DR3 are the thread's ptrace breakpoint addresses, DR6 its virtual DR6 in
@@ -1789,6 +1790,26 @@ steps to the next branch (`DEBUGCTL.BTF`, switched with the thread); any other
 resume and `PTRACE_DETACH` end it, and `PTRACE_DETACH` ends single stepping. A
 thread its tracer detaches from, or whose tracer exits, at a stop takes the
 registers the tracer wrote there.
+
+arm64 `NT_ARM_HW_BREAK` and `NT_ARM_HW_WATCH` are `user_hwdebug_state`
+(`hw_break_get`, `hw_break_set`): `dbg_info` is the debug architecture
+(`ID_AA64DFR0_EL1.DebugVer`) over the CPU's slot count, then 16 slots of
+address and control as the hardware takes them. A set gives each slot its
+address and then its control, as `ptrace_hbp_set_addr` and
+`ptrace_hbp_set_ctrl` do: a slot the thread has not becomes a disabled 4-byte
+one, `ENOSPC` past the CPU's slots; a control of the other regset's type or of
+no length, a kernel address, or a slot cut in its address is `EINVAL`, and the
+slots before keep what they were given. An A64 breakpoint is 4 bytes whatever
+its length; a watchpoint's address is aligned to 8 with its byte select moved
+up. The thread's enabled ones, all EL0-only, are its until exec or exit; the
+scheduler arms them on the CPU that runs it (`MDSCR_EL1.MDE`, the OS Lock
+cleared) and takes them off when it stops, and arms `MDSCR_EL1.SS` the same way
+for a thread PTRACE_SINGLESTEP resumed. A breakpoint or watchpoint exception
+from EL0 raises SIGTRAP `TRAP_HWBKPT` at the PC or the address the access was
+to, a software step SIGTRAP `TRAP_TRACE` at the PC. The kernel does not step
+over a ptrace breakpoint or watchpoint (Linux does not either): the debugger
+disables it to step past.
+
 Registers that a tracer writes in a trap (`PTRACE_SETREGS`, `PTRACE_POKEUSER`,
 `PTRACE_SETREGSET`) are the ones the thread goes on with: it loads them into
 the frame it returns through as it leaves the trap, on its own kernel stack or

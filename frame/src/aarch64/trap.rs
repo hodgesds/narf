@@ -245,6 +245,12 @@ const EC_PC_ALIGN: u64 = 0b10_0010;
 const EC_SP_ALIGN: u64 = 0b10_0110;
 /// `ESR_ELx_EC_BRK64`: an AArch64 `BRK` instruction.
 const EC_BRK64: u64 = 0b11_1100;
+/// `ESR_ELx_EC_BREAKPT_LOW`: a hardware breakpoint, from EL0.
+const EC_BREAKPT_LOW: u64 = 0b11_0000;
+/// `ESR_ELx_EC_SOFTSTP_LOW`: a software step, from EL0.
+const EC_SOFTSTP_LOW: u64 = 0b11_0010;
+/// `ESR_ELx_EC_WATCHPT_LOW`: a watchpoint, from EL0.
+const EC_WATCHPT_LOW: u64 = 0b11_0100;
 /// DFSC/IFSC "alignment fault".
 const FSC_ALIGNMENT: u64 = 0b10_0001;
 
@@ -263,6 +269,12 @@ const FSC_ALIGNMENT: u64 = 0b10_0001;
 /// - UNKNOWN → `do_el0_undef`, BTI → `do_el0_bti`, ILL → `el0_inv` →
 ///   `bad_el0_sync`: SIGILL/ILL_ILLOPC at the PC → vector 6.
 /// - BRK64 → `do_el0_brk64`: SIGTRAP/TRAP_BRKPT at the PC → vector 3.
+/// - SOFTSTP_LOW → `single_step_handler`: SIGTRAP/TRAP_TRACE at the PC →
+///   vector 1.
+/// - BREAKPT_LOW / WATCHPT_LOW → `breakpoint_handler` / `do_watchpoint` and
+///   ptrace's `ptrace_hbptriggered`: SIGTRAP/TRAP_HWBKPT at the PC / FAR →
+///   `narf_userspace::SYNC_HW_BREAKPOINT`. Only a task's ptrace
+///   breakpoints, watchpoints and stepping arm these, all EL0-only.
 const fn el0_signal_route(ec: u64, esr: u64, far: u64, pc: u64, sp: u64) -> Option<(u64, u64)> {
     match ec {
         EC_DATA_ABORT_LOWER_EL | EC_INSTRUCTION_ABORT_LOWER_EL => {
@@ -276,6 +288,9 @@ const fn el0_signal_route(ec: u64, esr: u64, far: u64, pc: u64, sp: u64) -> Opti
         EC_SP_ALIGN => Some((17, sp)),
         EC_UNKNOWN | EC_BTI | EC_ILLEGAL_STATE => Some((6, pc)),
         EC_BRK64 => Some((3, pc)),
+        EC_SOFTSTP_LOW => Some((1, pc)),
+        EC_BREAKPT_LOW => Some((narf_userspace::SYNC_HW_BREAKPOINT, pc)),
+        EC_WATCHPT_LOW => Some((narf_userspace::SYNC_HW_BREAKPOINT, far)),
         _ => None,
     }
 }
@@ -439,9 +454,10 @@ fn dispatch_sync(frame: &mut TrapFrame) {
             }
         }
         el0_far = far;
-    } else if ec == EC_PC_ALIGN {
+    } else if ec == EC_PC_ALIGN || ec == EC_WATCHPT_LOW {
         // SAFETY: FAR_EL1 read at EL1 is always defined; for a PC alignment
-        // fault it holds the misaligned PC (`el0_pc`).
+        // fault it holds the misaligned PC (`el0_pc`), for a watchpoint the
+        // address the access was to.
         el0_far = unsafe { sysreg::read_far_el1() };
     }
 
@@ -1739,7 +1755,7 @@ fn smoke_aarch64_el0_exceptions_route_to_linux_signals() -> TestResult {
     const FSC_PERMISSION_L3: u64 = 0b00_1111;
     /// (exception class, ISS fault-status bits, expected route, what).
     type Case = (u64, u64, Option<(u64, u64)>, &'static str);
-    let cases: [Case; 11] = [
+    let cases: [Case; 14] = [
         (
             EC_DATA_ABORT_LOWER_EL,
             FSC_TRANSLATION_L3,
@@ -1775,6 +1791,19 @@ fn smoke_aarch64_el0_exceptions_route_to_linux_signals() -> TestResult {
             "illegal execution state",
         ),
         (EC_BRK64, 0, Some((3, PC)), "BRK"),
+        (EC_SOFTSTP_LOW, 0, Some((1, PC)), "software step"),
+        (
+            EC_BREAKPT_LOW,
+            0,
+            Some((narf_userspace::SYNC_HW_BREAKPOINT, PC)),
+            "breakpoint",
+        ),
+        (
+            EC_WATCHPT_LOW,
+            0,
+            Some((narf_userspace::SYNC_HW_BREAKPOINT, FAR)),
+            "watchpoint",
+        ),
         (EC_SVC_AARCH64, 0, None, "SVC (a syscall, not a fault)"),
     ];
     for (ec, iss, want, _what) in cases {

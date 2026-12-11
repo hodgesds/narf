@@ -450,6 +450,10 @@ pub struct Tracee {
     /// stepping (x86_64).
     #[cfg(target_arch = "x86_64")]
     debug: debugreg::TrapDebug,
+    /// Its tracer changed its breakpoints or watchpoints (`NT_ARM_HW_BREAK`,
+    /// `NT_ARM_HW_WATCH`), or whether it steps (arm64).
+    #[cfg(not(target_arch = "x86_64"))]
+    debug_written: bool,
 }
 
 impl Tracee {
@@ -457,7 +461,7 @@ impl Tracee {
     /// leaves its stop: registers, segment or FP/SIMD state, debug state.
     fn has_writes(&self) -> bool {
         #[cfg(not(target_arch = "x86_64"))]
-        let other = self.fp_written;
+        let other = self.fp_written || self.debug_written;
         #[cfg(target_arch = "x86_64")]
         let other = self.debug.pending();
         self.written || self.segs.written || other
@@ -563,6 +567,8 @@ impl Segs {
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod debugreg;
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) mod hwdebug;
 pub(crate) mod regset;
 
 /// The thread state of an arm64 trap that its saved state has not:
@@ -998,7 +1004,7 @@ fn take_trap_regs(ctx: &mut dyn TrapContext, task: u64, key: u64) -> TrapRegs {
         #[cfg(target_arch = "x86_64")]
         let debug = core::mem::take(&mut row.debug);
         #[cfg(not(target_arch = "x86_64"))]
-        let debug = ();
+        let debug = (core::mem::take(&mut row.debug_written), row.stepping);
         row.view = RegView::USER;
         row.at_stop = RegView::USER;
         (regs, (written, fp, debug))
@@ -1048,7 +1054,11 @@ fn take_trap_regs(ctx: &mut dyn TrapContext, task: u64, key: u64) -> TrapRegs {
         debugreg::leave(task, debug);
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let () = debug;
+    if crate::user_task::current_user_task().is_some() {
+        hwdebug::leave(task, debug.0, debug.1);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = debug;
     regs
 }
 
@@ -1404,9 +1414,6 @@ fn entry_after_stop(
     Entry::Run(nr)
 }
 
-/// Test-only: the running thread, whose entry stop of `nr` stayed for want of
-/// a stack to sleep on, goes on with its system call as it would after the
-/// sleep once its tracer let it go.
 /// Test-only: the debug state the stop of tracee `pid` holds.
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
@@ -1414,6 +1421,17 @@ pub(crate) fn __test_trap_debug(pid: u64) -> Option<debugreg::TrapDebug> {
     with_row(pid, |row| row.debug)
 }
 
+/// Test-only: whether tracee `pid` has stepping or breakpoints of its
+/// tracer's to take when it leaves its stop, and whether it steps.
+#[cfg(not(target_arch = "x86_64"))]
+#[doc(hidden)]
+pub(crate) fn __test_trap_debug(pid: u64) -> Option<(bool, bool)> {
+    with_row(pid, |row| (row.debug_written, row.stepping))
+}
+
+/// Test-only: the running thread, whose entry stop of `nr` stayed for want of
+/// a stack to sleep on, goes on with its system call as it would after the
+/// sleep once its tracer let it go.
 #[doc(hidden)]
 pub(crate) fn __test_entry_after_trap(ctx: &mut dyn TrapContext, nr: u64) -> Entry {
     let task = current_task_id();
@@ -2084,6 +2102,12 @@ fn set_tracee_singlestep(pid: u64, on: bool) {
     })
     .unwrap_or(false);
     with_row(pid, |row| {
+        // `TIF_SINGLESTEP`, which on arm64 also arms `MDSCR_EL1.SS` while
+        // the thread runs.
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            row.debug_written |= row.stepping != on;
+        }
         row.stepping = on;
         row.forced_tf = forced_now;
         row.written |= changed;

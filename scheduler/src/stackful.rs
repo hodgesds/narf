@@ -1109,13 +1109,18 @@ pub fn set_current_user_pkru(pkru: u32) {
     })
 }
 
-/// Run `f` on the current user task's hardware-debug state, then make what it
-/// left live on this CPU: the breakpoints ptrace gave it, its virtual DR6, its
-/// block stepping. None without a current task.
+/// The per-task user debug state of this architecture.
 #[cfg(target_arch = "x86_64")]
-pub fn with_current_user_debug<R>(
-    f: impl FnOnce(&narf_arch::x86_64::debugreg::TaskDebug) -> R,
-) -> Option<R> {
+pub type UserDebug = narf_arch::x86_64::debugreg::TaskDebug;
+#[cfg(target_arch = "aarch64")]
+pub type UserDebug = narf_arch::aarch64::debug::TaskDebug;
+
+/// Run `f` on the current user task's hardware-debug state, then make what it
+/// left live on this CPU: the breakpoints and watchpoints ptrace gave it, its
+/// stepping (x86_64: virtual DR6 and block stepping too). None without a
+/// current task.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn with_current_user_debug<R>(f: impl FnOnce(&UserDebug) -> R) -> Option<R> {
     narf_lib::sync::without_interrupts(|| {
         let cpu = this_cpu();
         let task = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
@@ -1125,7 +1130,7 @@ pub fn with_current_user_debug<R>(
         // SAFETY: CURRENT names the in-flight task on this CPU.
         let task = unsafe { &*task };
         let out = f(&task.user_debug);
-        // SAFETY: CPL0 with interrupts masked, on this CPU.
+        // SAFETY: kernel privilege with interrupts masked, on this CPU.
         unsafe { task.user_debug.switch_in(cpu) };
         Some(out)
     })
@@ -1593,7 +1598,11 @@ fn user_fpu_save_task(cpu: usize, task: &KernelTask) {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn user_fpu_save_task(_cpu: usize, task: &KernelTask) {
+fn user_fpu_save_task(cpu: usize, task: &KernelTask) {
+    // Its step, breakpoints and watchpoints are its alone: take them off this
+    // CPU before another task can return to EL0 on it.
+    // SAFETY: EL1 on `cpu`, the CPU this switch-out runs on.
+    unsafe { narf_arch::aarch64::debug::switch_out(cpu) };
     let area = task.user_fpu.load(Ordering::Acquire);
     if area.is_null() {
         return;
@@ -1660,7 +1669,10 @@ fn user_fpu_restore_task(cpu: usize, task: &KernelTask) {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn user_fpu_restore_task(_cpu: usize, task: &KernelTask) {
+fn user_fpu_restore_task(cpu: usize, task: &KernelTask) {
+    // And back on for it.
+    // SAFETY: EL1 on `cpu`, the CPU this switch-in runs on.
+    unsafe { task.user_debug.switch_in(cpu) };
     let area = task.user_fpu.load(Ordering::Acquire);
     if !area.is_null() {
         // SAFETY: same live task-owned UserFpState invariant as save.
@@ -3064,6 +3076,10 @@ pub struct KernelTask {
     /// state like PKRU, armed at switch-in and taken off at switch-out.
     #[cfg(target_arch = "x86_64")]
     user_debug: narf_arch::x86_64::debugreg::TaskDebug,
+    /// User software step, breakpoints and watchpoints, armed at switch-in
+    /// and taken off at switch-out.
+    #[cfg(target_arch = "aarch64")]
+    user_debug: narf_arch::aarch64::debug::TaskDebug,
     /// Opaque owner-defined context for the current stackful task. Userspace
     /// publishes its refcounted `Task` here so syscall paths can recover their
     /// task-local state without consulting a process-wide registry lock.
@@ -3264,6 +3280,8 @@ impl KernelTask {
             user_pkru: AtomicU32::new(narf_arch::x86_64::pku::INIT),
             #[cfg(target_arch = "x86_64")]
             user_debug: narf_arch::x86_64::debugreg::TaskDebug::new(),
+            #[cfg(target_arch = "aarch64")]
+            user_debug: narf_arch::aarch64::debug::TaskDebug::new(),
             user_context: AtomicPtr::new(core::ptr::null_mut()),
             cputime_ctx: AtomicUsize::new(crate::cputime::FRESH_CONTEXT),
             user_cr3: AtomicU64::new(0),
@@ -7308,6 +7326,34 @@ pub mod tests {
         }
         if after != (0, 0) {
             return TestResult::Fail("switch-out left the task's breakpoints armed");
+        }
+        TestResult::Pass
+    }
+
+    /// AArch64: a task's breakpoints and stepping are on the CPU while it
+    /// runs (`MDSCR_EL1.MDE`/`SS`, its slots) and off it when it does not.
+    #[cfg(target_arch = "aarch64")]
+    fn smoke_user_debug_follows_the_task() -> TestResult {
+        use narf_arch::aarch64::debug;
+
+        let task = KernelTask::new(core::future::ready(()));
+        // An EL0-only (PMC 0b10) A64 breakpoint (BAS 0b1111), enabled.
+        let bcr = 1 | (2 << 1) | (0xf << 5);
+        task.user_debug.set_slots(&[(0x1000, bcr)], &[]);
+        task.user_debug.set_step(true);
+        let cpu = this_cpu();
+        let (on, off) = narf_lib::sync::without_interrupts(|| {
+            user_fpu_restore_task(cpu, &task);
+            let on = debug::__test_read();
+            user_fpu_save_task(cpu, &task);
+            (on, debug::__test_read())
+        });
+        const MDE_SS: u64 = (1 << 15) | 1;
+        if on.0 & MDE_SS != MDE_SS || on.1 != 0x1000 || on.2 & 0x1ff != bcr as u64 {
+            return TestResult::Fail("switch-in did not arm the task's breakpoint and step");
+        }
+        if off.0 & MDE_SS != 0 || off.2 & 1 != 0 {
+            return TestResult::Fail("switch-out left the task's breakpoint or step armed");
         }
         TestResult::Pass
     }
@@ -12195,7 +12241,7 @@ pub mod tests {
     kernel_test_in!("scheduler/stackful", smoke_user_fpu_lazy_restore_round_trip);
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!("scheduler/pku", smoke_user_pkru_restores_without_fpu_area);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     kernel_test_in!("scheduler/stackful", smoke_user_debug_follows_the_task);
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!(

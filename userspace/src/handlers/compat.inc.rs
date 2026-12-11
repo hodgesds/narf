@@ -4241,6 +4241,8 @@ pub(crate) fn exec_commit(
     // breakpoints.
     #[cfg(target_arch = "x86_64")]
     crate::ptrace::debugreg::flush_current(task);
+    #[cfg(not(target_arch = "x86_64"))]
+    crate::ptrace::hwdebug::flush_current(task);
     let argv_refs: alloc::vec::Vec<&str> = cur_argv.iter().map(|s| s.as_str()).collect();
     if new_task {
         if let Some(uctx) = crate::user_task::current_user_task() {
@@ -16030,9 +16032,16 @@ pub fn vector_to_signum(vector: u64) -> Option<u32> {
         13 => Some(SIGSEGV), // #GP general protection
         14 => Some(SIGSEGV), // #PF page fault
         17 => Some(SIGBUS),  // #AC alignment check
+        SYNC_HW_BREAKPOINT => Some(SIGTRAP),
         _ => None,
     }
 }
+
+/// The sync-fault vector of an arm64 hardware breakpoint or watchpoint
+/// exception from EL0 (`ESR_ELx_EC_BREAKPT_LOW`, `ESR_ELx_EC_WATCHPT_LOW`):
+/// SIGTRAP `TRAP_HWBKPT` at its trigger address, the PC or the watched
+/// address. Not an x86 vector.
+pub const SYNC_HW_BREAKPOINT: u64 = 0x100;
 
 /// Per-fault payload the arch trap path hands to the sync-signal
 /// hook. Wave-58: `addr` is the faulting address (CR2 on x86_64
@@ -16260,12 +16269,37 @@ fn sync_fault_si(vector: u64, info: &SyncFaultInfo) -> (i32, u64) {
         0 => (1 /* FPE_INTDIV */, info.addr),
         4 => (2 /* FPE_INTOVF */, info.addr),
         3 => (1 /* TRAP_BRKPT */, info.addr),
+        SYNC_HW_BREAKPOINT => (4 /* TRAP_HWBKPT */, info.addr),
         // SI_KERNEL (0x80), not 0: a fault must keep a POSITIVE si_code so the
         // arch siginfo builder writes `si_addr` at the union offset 16 (a
         // non-positive code there means "user/queue-origin" → si_pid instead).
         _ => (0x80, info.addr),
     }
 }
+
+/// The debug exceptions arm64 takes from EL0 raise Linux's SIGTRAP: a step
+/// `TRAP_TRACE` (`do_el0_softstep`), a hardware breakpoint or watchpoint
+/// `TRAP_HWBKPT` (`ptrace_hbptriggered`), at the address the frame gives.
+fn smoke_sync_fault_debug_exceptions_are_sigtrap() -> narf_kernel_test::TestResult {
+    let info = SyncFaultInfo {
+        addr: 0x40_2000,
+        bus: false,
+        pkey: None,
+    };
+    if vector_to_signum(SYNC_HW_BREAKPOINT) != Some(SIGTRAP)
+        || sync_fault_si(SYNC_HW_BREAKPOINT, &info) != (4, 0x40_2000)
+    {
+        return narf_kernel_test::TestResult::Fail("a hardware breakpoint is not TRAP_HWBKPT");
+    }
+    if vector_to_signum(1) != Some(SIGTRAP) || sync_fault_si(1, &info) != (2, 0x40_2000) {
+        return narf_kernel_test::TestResult::Fail("a step is not TRAP_TRACE");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "userspace/signals",
+    smoke_sync_fault_debug_exceptions_are_sigtrap
+);
 
 /// The task a synchronous fault belongs to: Linux's `current`. A fault
 /// taken while this CPU runs a user task is that task's, whatever

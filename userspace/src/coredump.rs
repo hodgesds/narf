@@ -760,8 +760,9 @@ pub(crate) fn build_note_segment_with_regsets(
 /// trap frame holds it (arm64).
 ///
 /// x86_64: `NT_PRFPREG` and `NT_X86_XSTATE` (no `NT_386_IOPERM`: no thread
-/// has an I/O bitmap). arm64: `NT_PRFPREG`, `NT_ARM_TLS` and, with address
-/// authentication, `NT_ARM_PAC_MASK` and `NT_ARM_PAC_ENABLED_KEYS`.
+/// has an I/O bitmap). arm64: `NT_PRFPREG`, `NT_ARM_TLS`, `NT_ARM_HW_BREAK`,
+/// `NT_ARM_HW_WATCH`, `NT_ARM_SYSTEM_CALL` and, with address authentication,
+/// `NT_ARM_PAC_MASK` and `NT_ARM_PAC_ENABLED_KEYS`.
 #[allow(unused_variables)]
 pub(crate) fn thread_regset_notes(
     task: u64,
@@ -813,6 +814,20 @@ pub(crate) fn thread_regset_notes(
         let mut tls = tp.to_ne_bytes().to_vec();
         tls.extend_from_slice(&[0; 8]);
         notes.push((&b"LINUX"[..], 0x401, tls));
+        use crate::ptrace::hwdebug;
+        notes.push((
+            &b"LINUX"[..],
+            hwdebug::NT_ARM_HW_BREAK,
+            hwdebug::get(task, false),
+        ));
+        notes.push((
+            &b"LINUX"[..],
+            hwdebug::NT_ARM_HW_WATCH,
+            hwdebug::get(task, true),
+        ));
+        // `syscallno`, which `do_signal` has made NO_SYSCALL by the time
+        // `get_signal` dumps.
+        notes.push((&b"LINUX"[..], 0x404, (-1i32).to_ne_bytes().to_vec()));
         if crate::hwcap::hwcaps().0 & (1 << 30) != 0 {
             let mask: u64 = 0x007f_0000_0000_0000;
             let mut pac = mask.to_ne_bytes().to_vec();

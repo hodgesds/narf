@@ -16393,6 +16393,8 @@ fn release_task_tables(tid: u64) {
     crate::sud::release_task(tid);
     #[cfg(target_arch = "x86_64")]
     crate::ptrace::debugreg::release(tid);
+    #[cfg(not(target_arch = "x86_64"))]
+    crate::ptrace::hwdebug::release(tid);
     if let Some(m) = NICE_TABLE.lock().as_mut() {
         if m.remove(&tid).is_some() {
             NICE_CUSTOM_ROWS.fetch_sub(1, Ordering::Release);
