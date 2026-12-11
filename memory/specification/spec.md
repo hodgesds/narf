@@ -1220,7 +1220,18 @@ impl AddressSpace {
     /// their write access and their soft-dirty state; swap entries are freed. A
     /// LOCKED or not private anonymous VMA stops the walk with `OutOfRange`
     /// (EINVAL) after the earlier ones were processed.
+    ///
+    /// All the advices that discard pages follow `madvise_walk_vmas`: a hole is
+    /// `Unmapped` (ENOMEM) once the whole range was walked, with the mapped parts
+    /// on both sides of it done.
     pub fn madvise_free(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
+    /// `madvise(MADV_DONTNEED)`: private pages and swap entries are released at
+    /// once; the pages of a SHARED VMA are their object's and stay. A LOCKED,
+    /// device or hugetlb VMA stops the walk with `OutOfRange` (EINVAL);
+    /// `madvise_dontneed_locked` (`MADV_DONTNEED_LOCKED`) takes LOCKED ones.
+    pub fn madvise_dontneed(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
+    pub fn madvise_dontneed_locked(&self, base: VirtAddr, len: u64)
+        -> Result<(), AddressSpaceError>;
     /// Free lazily freed pages that nobody wrote since. One that was read since
     /// the last pass stays for this one (`folio_check_references`).
     pub fn discard_lazyfree_pages(&self, max_pages: usize) -> usize;

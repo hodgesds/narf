@@ -192,6 +192,83 @@ fn smoke_memory_guard_walk_errors_match_linux() -> TestResult {
 }
 kernel_test_in!("memory", smoke_memory_guard_walk_errors_match_linux);
 
+/// The same walk for MADV_DONTNEED, MADV_DONTNEED_LOCKED and MADV_FREE: a hole
+/// is ENOMEM after the pages around it were given up, and a locked mapping is
+/// EINVAL (`madvise_dontneed_free_valid_vma`) after the ones before it were.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_discard_walk_errors_match_linux() -> TestResult {
+    const BASE: u64 = 0x0000_0080_0090_0000;
+    // [0,1) plain | [1,2) hole | [2,3) plain | [3,4) locked | [4,5) plain
+    let layout = || -> Result<AddressSpace, TestResult> {
+        let a = faulted_space(BASE, 5)?;
+        if a.punch_fixed(va(BASE, 1), PAGE).is_err() || a.mlock_range(va(BASE, 3), PAGE).is_err() {
+            core::mem::forget(a);
+            return Err(TestResult::Fail("build the walk layout"));
+        }
+        Ok(a)
+    };
+    let resident =
+        |a: &AddressSpace| [0, 2, 3, 4].map(|page| backing(a, va(BASE, page)).raw() != 0);
+
+    let a = match layout() {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    let dontneed = (|| {
+        if a.madvise_dontneed(va(BASE, 1), PAGE) != Err(AddressSpaceError::Unmapped) {
+            return Err("a range without a mapping was not ENOMEM");
+        }
+        if a.madvise_dontneed(va(BASE, 0), 3 * PAGE) != Err(AddressSpaceError::Unmapped)
+            || resident(&a) != [false, false, true, true]
+        {
+            return Err("MADV_DONTNEED over a hole did not do the mapped parts");
+        }
+        if a.madvise_dontneed(va(BASE, 2), 3 * PAGE) != Err(AddressSpaceError::OutOfRange)
+            || resident(&a) != [false, false, true, true]
+        {
+            return Err("MADV_DONTNEED of a locked mapping was not EINVAL");
+        }
+        if a.madvise_dontneed_locked(va(BASE, 2), 3 * PAGE) != Ok(()) || resident(&a) != [false; 4]
+        {
+            return Err("MADV_DONTNEED_LOCKED did not take a locked mapping");
+        }
+        Ok(())
+    })();
+    core::mem::forget(a);
+    if let Err(why) = dontneed {
+        return TestResult::Fail(why);
+    }
+
+    let a = match layout() {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    let free = (|| {
+        if a.madvise_free(va(BASE, 0), 3 * PAGE) != Err(AddressSpaceError::Unmapped)
+            || a.discard_lazyfree_pages(16) != 2
+            || resident(&a) != [false, false, true, true]
+        {
+            return Err("MADV_FREE over a hole did not do the mapped parts");
+        }
+        // SAFETY: the page lies in a region of the live root.
+        unsafe { a.demand_alloc_page(va(BASE, 2)) }.map_err(|_| "fault back in")?;
+        if a.madvise_free(va(BASE, 1), 4 * PAGE) != Err(AddressSpaceError::OutOfRange)
+            || a.discard_lazyfree_pages(16) != 1
+            || resident(&a) != [false, false, true, true]
+        {
+            return Err("MADV_FREE did not stop at the locked mapping");
+        }
+        Ok(())
+    })();
+    core::mem::forget(a);
+    match free {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_discard_walk_errors_match_linux);
+
 /// `is_valid_guard_vma(vma, allow_locked)`: install refuses an mlocked VMA,
 /// remove accepts it. A populate (mlock after install) skips the guard.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

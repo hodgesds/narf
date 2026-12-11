@@ -8,10 +8,10 @@ use super::*;
 /// `process_madvise(pidfd, iov, iovcnt, advice, flags)` — apply `advice`
 /// to ranges in a target process's address space. NARF supports the
 /// caller's own AS (the common self-advise use); a foreign AS returns
-/// EPERM. Returns the number of bytes advised.
+/// EPERM. Returns the number of bytes advised: the first range that fails ends
+/// the call, and its error is reported only if none was advised before it
+/// (`mm/madvise.c::vector_madvise`).
 pub(crate) fn sys_process_madvise(ctx: &mut dyn TrapContext) {
-    const MADV_DONTNEED: i32 = 4;
-    const MADV_FREE: i32 = 8;
     let a = *ctx.args();
     let pidfd = a.arg0 as u32;
     let iovcnt = a.arg2 as usize;
@@ -60,16 +60,20 @@ pub(crate) fn sys_process_madvise(ctx: &mut dyn TrapContext) {
         }
     };
     let mut total: u64 = 0;
-    for (base, len) in iov {
-        // Same split as sys_madvise: DONTNEED keeps the eager "next read
-        // observes zeros" contract, FREE takes the lazy mark-discardable
-        // path (see AddressSpace::madvise_free).
-        if advice == MADV_DONTNEED {
-            let _ = as_ref.madvise_dontneed(VirtAddr::new(base), len);
-        } else if advice == MADV_FREE {
-            let _ = as_ref.madvise_free(VirtAddr::new(base), len);
+    for (base, len_in) in iov {
+        let advised = match madvise_should_skip(base, len_in, advice) {
+            Ok(Some(len)) => do_madvise(&as_ref, base, len, advice),
+            Ok(None) => Ok(()),
+            Err(errno) => Err(errno),
+        };
+        if let Err(errno) = advised {
+            if total == 0 {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+            break;
         }
-        total = total.saturating_add(len);
+        total = total.saturating_add(len_in);
     }
     ctx.set_return(SyscallReturn::ok(total));
 }
