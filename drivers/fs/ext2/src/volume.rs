@@ -337,9 +337,11 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// entry). Never held while a node is dropped or across an `.await`.
     icache: IrqSafeSpinLock<BTreeMap<u32, Weak<super::node::Ext2Node<B>>>>,
     /// Unlinked inodes whose last node has dropped and which are not yet
-    /// released (Linux's deferred `iput_final`). Drained by
-    /// [`Self::lock_inode_updates`].
-    orphans: IrqSafeSpinLock<Vec<u32>>,
+    /// released (Linux's deferred `iput_final`), each with the cached
+    /// inode its node dropped with: a write after unlink defers its inode
+    /// to writeback, so the disk copy can be behind the block map the
+    /// release must free. Drained by [`Self::lock_inode_updates`].
+    orphans: IrqSafeSpinLock<Vec<(u32, Option<Inode>)>>,
     /// The on-disk orphan record: the orphan file and the `s_last_orphan`
     /// list (`orphan.rs`).
     pub(crate) orphans_state: IrqSafeSpinLock<orphan::Orphans>,
@@ -1701,6 +1703,28 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.icache.lock().get(&inode_no).and_then(Weak::upgrade)
     }
 
+    /// The authoritative inode for `inode_no`: the live node's cached
+    /// inode when one exists, the disk copy only when no node is live.
+    /// An allocating write on a non-journaled volume defers its inode to
+    /// writeback (`I_DIRTY_DATASYNC`), so the cached inode can be ahead
+    /// of disk in size and block map; a mutation that starts from
+    /// `read_inode` and writes the result back (directory mutations,
+    /// xattr) would persist the stale copy over the deferred one, and
+    /// the `write_inode` funnel would install it as the cached inode.
+    /// Linux never re-reads the disk copy: `ext4_unlink`, `ext4_rename`,
+    /// `ext4_link` and `ext4_xattr_set_handle` all work on the in-memory
+    /// inode. Caller holds `inode_update_lock`, as every whole-inode
+    /// read/modify/write does, so the cached copy cannot move under it.
+    pub(crate) async fn authoritative_inode(&self, inode_no: u32) -> Result<Inode, FsError> {
+        if let Some(inode) = self
+            .icache_get(inode_no)
+            .and_then(|node| node.cached_inode())
+        {
+            return Ok(inode);
+        }
+        self.read_inode(inode_no).await
+    }
+
     /// Linux `iget_locked`: the one in-memory inode for `inode_no`, reading
     /// it from disk only when no node is live.
     pub async fn iget(&self, inode_no: u32) -> Result<Arc<super::node::Ext2Node<B>>, FsError> {
@@ -1783,24 +1807,26 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         nodes.iter().any(|node| node.is_orphaned())
     }
 
-    /// Queue an orphaned inode whose last node just dropped.
-    pub(crate) fn queue_orphan(&self, inode_no: u32) {
-        self.orphans.lock().push(inode_no);
+    /// Queue an orphaned inode whose last node just dropped, with the
+    /// cached inode it dropped with (`None` only when the node never
+    /// loaded one, in which case the disk copy is current).
+    pub(crate) fn queue_orphan(&self, inode_no: u32, cached: Option<Inode>) {
+        self.orphans.lock().push((inode_no, cached));
     }
 
     /// Pop one queued orphan. A function of its own so the queue's guard is
     /// gone before the caller's `.await` (a `while let` scrutinee would hold
     /// it through the loop body).
-    fn pop_orphan(&self) -> Option<u32> {
+    fn pop_orphan(&self) -> Option<(u32, Option<Inode>)> {
         self.orphans.lock().pop()
     }
 
     /// Caller holds `inode_update_lock`. Failed releases stay queued so
     /// a later sync can retry rather than silently leaking their allocation.
     async fn drain_orphans_locked(&self) -> Result<(), FsError> {
-        while let Some(inode_no) = self.pop_orphan() {
-            if let Err(error) = self.release_orphan(inode_no).await {
-                self.queue_orphan(inode_no);
+        while let Some((inode_no, cached)) = self.pop_orphan() {
+            if let Err(error) = self.release_orphan(inode_no, cached).await {
+                self.queue_orphan(inode_no, cached);
                 return Err(error);
             }
         }
@@ -1857,14 +1883,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         guard
     }
 
-    async fn release_orphan(&self, inode_no: u32) -> Result<(), FsError> {
+    async fn release_orphan(&self, inode_no: u32, cached: Option<Inode>) -> Result<(), FsError> {
         // A node made live again since (by inode number) carries the release
         // to its own drop.
         if let Some(node) = self.icache_get(inode_no) {
             node.mark_orphaned();
             return Ok(());
         }
-        let mut inode = self.read_inode(inode_no).await?;
+        // The dropped node's cached inode, not the disk copy: a write after
+        // unlink defers its inode to writeback, and eviction must free the
+        // block map that write allocated, not the stale one on disk.
+        let mut inode = match cached {
+            Some(inode) => inode,
+            None => self.read_inode(inode_no).await?,
+        };
         // Linked again while open (`linkat` of an `O_TMPFILE`): it lives on,
         // off the orphan record.
         if inode.links_count != 0 {
@@ -1912,9 +1944,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             node.mark_orphaned();
             // Ours may have been the last reference; release it now if so.
             drop(node);
-            while let Some(queued) = self.pop_orphan() {
-                if let Err(error) = self.release_orphan(queued).await {
-                    self.queue_orphan(queued);
+            while let Some((queued, cached)) = self.pop_orphan() {
+                if let Err(error) = self.release_orphan(queued, cached).await {
+                    self.queue_orphan(queued, cached);
                     return Err(error);
                 }
             }

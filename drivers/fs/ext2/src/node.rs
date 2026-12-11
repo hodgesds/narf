@@ -105,7 +105,11 @@ impl<B: BlockDevice + 'static> Drop for Ext2Node<B> {
         // with its last reference. Dropping cannot do I/O, so hand it to the
         // volume, which releases it under the next inode update.
         if self.orphaned.load(core::sync::atomic::Ordering::Acquire) {
-            self.volume.queue_orphan(self.inode_no);
+            // The cached inode goes with it: a write after unlink defers
+            // its inode to writeback, so the release must free this block
+            // map, not the stale disk copy.
+            self.volume
+                .queue_orphan(self.inode_no, self.state.lock().inode);
         }
         // `evict` -> `inode_io_list_del` + `truncate_inode_pages_final`: the
         // in-memory inode leaves the writeback lists and its pages go with
@@ -152,6 +156,12 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // its last reference, dirty pages and all, so writeback stops
         // keeping the node.
         self.wb.clear_nlink();
+    }
+
+    /// The cached inode, if loaded. It is authoritative over the disk
+    /// copy, which a deferred (writeback) inode is legitimately ahead of.
+    pub(crate) fn cached_inode(&self) -> Option<Inode> {
+        self.state.lock().inode
     }
 
     /// Replace the cached inode with what was just written to disk. Called
@@ -2206,7 +2216,9 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let (index, suffix) = xattr::split_name(name).ok_or(FsError::Unsupported)?;
         let _update = self.volume.lock_inode_updates().await;
         let inode_no = self.state.lock().inode_no;
-        let inode = self.volume.read_inode(inode_no).await?;
+        // The cached inode, not the disk copy a deferred write is ahead
+        // of: the ACL mode calculation must see the live mode/owner.
+        let inode = self.load_inode().await?;
         let st = self.volume.xattr_load(inode_no).await?;
         let is_acl = index == xattr::INDEX_ACL_ACCESS || index == xattr::INDEX_ACL_DEFAULT;
         let (entries, mode) = if is_acl {
@@ -2276,8 +2288,11 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 }
             }
         };
-        self.volume.xattr_store(inode_no, st, entries, mode).await?;
-        self.refresh_cached_inode(inode_no).await
+        // `xattr_store` overlays the authoritative inode on the raw slot
+        // and installs the merged result as the cached inode. Refreshing
+        // from disk here would re-read the copy a deferred write is ahead
+        // of and roll the cache back to it.
+        self.volume.xattr_store(inode_no, st, entries, mode).await
     }
 
     async fn refresh_cached_inode(&self, inode_no: u32) -> Result<(), FsError> {
