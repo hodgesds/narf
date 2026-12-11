@@ -3177,6 +3177,7 @@ impl<'a> TrapContext for X86TrapContext<'a> {
             // SAFETY: CPL=0 with CR4.OSFXSR/OSXSAVE set (boot-validated); the
             // interrupted task's FPU state is live after materialization.
             let fp = unsafe { narf_arch::x86_64::sigframe::capture() };
+            let keys = narf_arch::x86_64::pku::HandlerKeys::open();
 
             let uctx = UContext {
                 // `frame_uc_flags`: SS is saved, strict-restore on 64-bit,
@@ -3244,6 +3245,7 @@ impl<'a> TrapContext for X86TrapContext<'a> {
             if !delivered {
                 return false;
             }
+            keys.enter_handler();
 
             self.frame.rsp = new_rsp;
             self.frame.rdi = params.signum as u64;

@@ -1085,6 +1085,30 @@ pub fn arm_current_user_fpu() {
     user_fpu_restore_task(cpu, unsafe { &*task });
 }
 
+/// Give `task`, which runs on this CPU, this PKRU.
+#[cfg(target_arch = "x86_64")]
+fn set_user_pkru(task: &KernelTask, pkru: u32) {
+    task.user_pkru.store(pkru, Ordering::Release);
+    if narf_arch::x86_64::pku::enabled() {
+        // SAFETY: scheduler code runs in CPL0, and CR4.PKE is set.
+        unsafe { narf_arch::x86_64::pku::write(pkru) };
+    }
+}
+
+/// The PKRU that the current user task starts with: its parent's, for a child
+/// or a new thread (`copy_thread`). Call it before its first entry to user
+/// mode.
+#[cfg(target_arch = "x86_64")]
+pub fn set_current_user_pkru(pkru: u32) {
+    narf_lib::sync::without_interrupts(|| {
+        let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+        if !task.is_null() {
+            // SAFETY: CURRENT names the in-flight task on this CPU.
+            set_user_pkru(unsafe { &*task }, pkru);
+        }
+    })
+}
+
 /// Reset the current x86 user task's FP/SIMD state for a successful `execve`.
 ///
 /// Linux's `fpu_flush_thread()` makes every user xstate component architectural
@@ -1108,11 +1132,8 @@ pub fn reset_current_user_fpu() -> bool {
         // PKRU is eager task state, not part of CR0.TS-governed lazy FPU
         // state. Reset it even for an unusually early exec before a user FPU
         // area has been published.
-        task.user_pkru.store(0, Ordering::Release);
-        if narf_arch::x86_64::pku::enabled() {
-            // SAFETY: this is the current task in CPL0; CR4.PKE is set.
-            unsafe { narf_arch::x86_64::pku::write(0) };
-        }
+        // `pkru_flush_thread`.
+        set_user_pkru(task, narf_arch::x86_64::pku::INIT);
         let area = task.user_fpu.load(Ordering::Acquire);
         if area.is_null() {
             return false;
@@ -1152,14 +1173,13 @@ fn materialize_user_fpu(cpu: usize, task: &KernelTask) -> bool {
     unsafe {
         narf_arch::x86_64::cr::clear_task_switched();
         if !live {
-            narf_arch::x86_64::xsave::fpu_restore(area);
             // XRSTOR can restore the PKRU component from an older FPU image.
-            // The dedicated task slot is authoritative because WRPKRU does
-            // not require an FPU-unavailable trap and is saved independently
-            // at every task switch.
-            if narf_arch::x86_64::pku::enabled() {
-                let pkru = task.user_pkru.load(Ordering::Acquire);
-                // SAFETY: CPL0 and CR4.PKE were checked above.
+            // The register is the task's since it was switched in, and the
+            // task may have changed it since: WRPKRU does not trap while CR0.TS
+            // is set.
+            let pkru = narf_arch::x86_64::pku::enabled().then(|| narf_arch::x86_64::pku::read());
+            narf_arch::x86_64::xsave::fpu_restore(area);
+            if let Some(pkru) = pkru {
                 narf_arch::x86_64::pku::write(pkru);
             }
             task.user_fpu_live.store(true, Ordering::Release);
@@ -3207,7 +3227,7 @@ impl KernelTask {
             #[cfg(target_arch = "x86_64")]
             user_fpu_live: AtomicBool::new(false),
             #[cfg(target_arch = "x86_64")]
-            user_pkru: AtomicU32::new(0),
+            user_pkru: AtomicU32::new(narf_arch::x86_64::pku::INIT),
             user_context: AtomicPtr::new(core::ptr::null_mut()),
             cputime_ctx: AtomicUsize::new(crate::cputime::FRESH_CONTEXT),
             user_cr3: AtomicU64::new(0),
@@ -7376,9 +7396,29 @@ pub mod tests {
                     FAILURE.store(1, Ordering::Release);
                     return Poll::Ready(());
                 }
+                // The task changes PKRU before its first FP instruction. That
+                // does not trap, and the restore must not undo it.
+                let pkru = narf_arch::x86_64::pku::enabled().then(|| {
+                    // SAFETY: CR4.PKE is set, and key 1 is in use by no mapping.
+                    unsafe {
+                        let before = narf_arch::x86_64::pku::read();
+                        narf_arch::x86_64::pku::write(before ^ 0x0c);
+                        before
+                    }
+                });
                 if !materialize_current_user_fpu() {
                     FAILURE.store(2, Ordering::Release);
                     return Poll::Ready(());
+                }
+                if let Some(before) = pkru {
+                    // SAFETY: as above.
+                    let after = unsafe { narf_arch::x86_64::pku::read() };
+                    // SAFETY: as above.
+                    unsafe { narf_arch::x86_64::pku::write(before) };
+                    if after != before ^ 0x0c {
+                        FAILURE.store(14, Ordering::Release);
+                        return Poll::Ready(());
+                    }
                 }
                 // SAFETY: materialization cleared CR0.TS for this kernel
                 // smoke and restored the reset task image.
@@ -7552,6 +7592,7 @@ pub mod tests {
             11 => return TestResult::Fail("exec inherited pre-exec XMM state"),
             12 => return TestResult::Fail("exec-reset MXCSR was not architectural default"),
             13 => return TestResult::Fail("exec-reset x87 FCW was not architectural default"),
+            14 => return TestResult::Fail("the lazy FPU restore undid a WRPKRU"),
             _ => return TestResult::Fail("unexpected lazy-FPU smoke failure"),
         }
         if OBSERVED.load(Ordering::Acquire) != SENTINEL {

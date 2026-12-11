@@ -3128,6 +3128,8 @@ pub struct UserTaskFuture {
     /// address space is active, immediately before its first userspace entry,
     /// matching Linux schedule_tail().
     set_child_tid: Option<u64>,
+    /// What its PKRU register starts with ([`narf_arch::x86_64::pku`]).
+    pkru: u32,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3169,6 +3171,7 @@ impl UserTaskFuture {
             sleep_handle: None,
             fpu,
             set_child_tid: None,
+            pkru: narf_arch::x86_64::pku::INIT,
         }
     }
 
@@ -3211,6 +3214,15 @@ impl UserTaskFuture {
             narf_arch::x86_64::xsave::fpu_save(&mut *fpu as *mut FpuArea as *mut u8);
         }
         register_task_fpu(task.tid, &fpu);
+        // `copy_thread`: "Clone current's PKRU value from hardware". It is not
+        // in the image: the scheduler switches PKRU by itself.
+        let pkru = if narf_arch::x86_64::pku::enabled() {
+            // SAFETY: kernel code, and CR4.PKE is set. The register is the
+            // calling parent's.
+            unsafe { narf_arch::x86_64::pku::read() }
+        } else {
+            narf_arch::x86_64::pku::INIT
+        };
         Self {
             process,
             task,
@@ -3223,6 +3235,7 @@ impl UserTaskFuture {
             sleep_handle: None,
             fpu,
             set_child_tid: None,
+            pkru,
         }
     }
 
@@ -3920,6 +3933,7 @@ impl core::future::Future for UserTaskFuture {
             // this task's first FP/SIMD instruction; integer-only slices avoid
             // both XSAVE and XRSTOR.
             narf_scheduler::stackful::set_current_user_fpu(&*this.fpu as *const FpuArea as *mut u8);
+            narf_scheduler::stackful::set_current_user_pkru(this.pkru);
             narf_scheduler::stackful::arm_current_user_fpu();
             let top = narf_scheduler::stackful::current_stackful_stack_top();
             match this.state {

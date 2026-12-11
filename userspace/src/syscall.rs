@@ -5380,6 +5380,7 @@ mod sigframe {
             // SAFETY: CPL=0 with CR4.OSFXSR/OSXSAVE set; FPU ownership was
             // materialized just above.
             let fp = unsafe { layout::capture() };
+            let keys = narf_arch::x86_64::pku::HandlerKeys::open();
 
             let uctx = UContext {
                 // `frame_uc_flags`.
@@ -5444,6 +5445,7 @@ mod sigframe {
             if !ok {
                 return false;
             }
+            keys.enter_handler();
 
             state.rsp = new_rsp;
             state.rdi = params.signum as u64;
