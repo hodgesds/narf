@@ -1216,3 +1216,73 @@ fn smoke_abi_tid_pidns_inner_tid_lookups() -> TestResult {
 }
 #[cfg(feature = "container")]
 kernel_test_in!("syscall_abi", smoke_abi_tid_pidns_inner_tid_lookups);
+
+// ── POSIX timers — `signal->posix_timers` ────────────────────────────────
+
+/// Every thread of the process can use a timer, no other process can, and it
+/// outlives the thread that made it. NARF kept timers by thread, so a timer
+/// made by one thread of a pool could not be deleted by another.
+fn smoke_abi_tid_posix_timer_belongs_to_the_process() -> TestResult {
+    use crate::abi_timer_signal_tests::{create, expire};
+    const SIGEV_THREAD_ID: i32 = 4;
+    let usable = |id: u64| {
+        let mut left = [0u64; 4];
+        call(
+            Syscall::TimerGettime.raw(),
+            a1(id, left.as_mut_ptr() as u64),
+        ) == Some(0)
+    };
+    let delete = |id: u64| call(Syscall::TimerDelete.raw(), a0(id));
+    let taken = |key: u64| {
+        let signal = crate::handlers::sig_bit(SIGUSR1 as u32);
+        let (_, info) = crate::handlers::sigwait_take_locked(key, signal)?;
+        info.map(|info| info.value)
+    };
+    with_groups(|| {
+        let shared = crate::handlers::shared_pending_key(LEADER_TASK);
+        set_task(SIB_TASK);
+        let id = create(SIGUSR1 as u32, 0, 0, 5)?;
+        let for_leader = create(SIGUSR1 as u32, SIGEV_THREAD_ID, GROUP_PID, 6)?;
+        set_task(OTHER_TASK);
+        if usable(id) || delete(id) != Some(EINVAL) {
+            return Err("another process could use the timer");
+        }
+        set_task(LEADER_TASK);
+        if !usable(id) {
+            return Err("the leader could not use a timer that its thread made");
+        }
+        if create(SIGUSR1 as u32, 0, 0, 7)? == id {
+            return Err("two timers of a process have the same id");
+        }
+        expect(
+            delete(id),
+            0,
+            "the leader could not delete its thread's timer",
+        )?;
+
+        set_task(SIB_TASK);
+        let id = create(SIGUSR1 as u32, 0, 0, 8)?;
+        crate::posix_timer::release_task_timers(SIB_TASK);
+        crate::task::release_task(SIB_TASK);
+        set_task(LEADER_TASK);
+        expire(id)?;
+        if taken(shared) != Some(8) {
+            return Err("a timer did not outlive the thread that made it");
+        }
+        expire(for_leader)?;
+        if taken(shared).is_some() || taken(LEADER_TASK) != Some(6) {
+            return Err("a SIGEV_THREAD_ID timer did not signal the thread it names");
+        }
+
+        expire(id)?;
+        crate::posix_timer::release_process_timers(LEADER_TASK);
+        if usable(id) || usable(for_leader) || taken(shared).is_some() {
+            return Err("a timer or its signal outlived the process");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_tid_posix_timer_belongs_to_the_process
+);

@@ -1672,15 +1672,20 @@ period shorter than the interrupt takes cannot hold a CPU there. A timerfd
 restarts when it is read or queried (`timerfd_gettime`), a POSIX timer or
 ITIMER_REAL when its signal is taken from the pending set, by delivery,
 `sigtimedwait`, signalfd or a tracer; the periods that passed are added to the
-expiry count or overrun. Any path that takes a pending signal therefore tells
-`posix_timer::signal_dequeued`, and any that drops one tells
-`signal_discarded`, after clearing the bit and with no signal table locked. A
-POSIX timer whose signal is ignored stops until the disposition changes. NARF
-keeps one pending bit per signal where Linux queues an entry per timer, so
-taking a signal restarts every timer that raised it. A SIGEV_NONE timer never
-interrupts. `execve` deletes the process's POSIX timers and drops the signals
-they raised, unless another sender or ITIMER_REAL raised the same one;
-`setitimer` timers carry over.
+expiry count or overrun. A SIGEV_NONE timer never interrupts.
+POSIX timers belong to the process: any of its threads can use one by its id,
+and it outlives the thread that made it. Each has one entry of its own in the
+queue of the pending set its signal goes to, also for a standard signal, so
+that two timers with the same signal give two deliveries. The siginfo is
+`SI_TIMER` with the timer id, `si_overrun` and `sigev_value` (the timer id, if
+the sigevent was NULL). The queue's order covers what senders queue and what
+timers do (`PendingQueue`), and whoever takes a signal does so under its lock,
+which comes before the timer table's and the pending bits'.
+`timer_settime` and `timer_delete` take a queued signal back. A periodic timer
+whose signal is ignored stops, with nothing queued, until the disposition
+changes. `SIGEV_THREAD` sends the signal as `SIGEV_SIGNAL` does; starting a
+thread is libc's part. `execve` deletes the process's POSIX timers and takes
+back their signals; `setitimer` timers carry over.
 The scheduling-policy syscalls (`sched_setscheduler`, `sched_setparam`,
 `sched_setattr`, getters and `sched_rr_get_interval`) publish accepted policy,
 nice, RT priority and custom fair slice to the live scheduler before committing

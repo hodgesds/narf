@@ -14177,15 +14177,14 @@ pub fn signal_pending_bits(task: u64) -> u64 {
     signal_pending_of(task)
 }
 
-/// AND-out the given signal bits from `task`'s pending set
+/// Drop the given signals from pending set `task`, siginfo included
 /// (`flush_sigqueue_mask`).
 pub(crate) fn clear_pending_signal_bits(task: u64, mask: u64) {
-    let _ = pending_signal_bits_update_existing(task, |slot| *slot &= !mask);
-    let mut left = mask;
+    let mut left = signal_bits_get(&SIGNAL_PENDING, task) & mask;
     while left != 0 {
         let signum = sig_from_bit(left);
         left &= !sig_bit(signum);
-        crate::posix_timer::signal_discarded(task, signum);
+        purge_sigqueue(task, signum);
     }
 }
 
@@ -16360,8 +16359,8 @@ fn release_task_tables(tid: u64) {
         m.remove(&tid);
     }
 
-    // Timers: a post-mortem expiry must not raise a phantom signal.
-    // POSIX timers only exist in the linux-compat build.
+    // Interval timers: a post-mortem expiry must not raise a phantom signal.
+    // POSIX timers are the process's and go with its last thread.
     crate::posix_timer::release_task_timers(tid);
 
     // Linux kernel-AIO contexts: drop any io_setup'd contexts the task
@@ -16637,14 +16636,17 @@ fn throttle_exit_observer(_pid: u64, tid: u64) {
     narf_filesystem::writeback::dirty_throttle::release_task_throttle(tid);
 }
 
-/// Exit observer for the LAST thread of a group: release the group's shared
-/// pending set (Linux frees `signal->shared_pending` with the signal_struct,
-/// not per thread — a sibling's exit must leave process-directed signals
-/// pending for the survivors). Keyed through `pid` because the last thread
-/// need not be the leader and its own tables are already swept. Runs before
-/// `on_child_exit`, which may release the pid of an orphan.
+/// Exit observer for the LAST thread of a group: release the group's
+/// POSIX timers (`exit_itimers` at `group_dead`) and its shared pending set
+/// (Linux frees `signal->shared_pending` with the signal_struct, not per
+/// thread — a sibling's exit must leave process-directed signals pending for
+/// the survivors). Keyed through `pid` because the last thread need not be the
+/// leader and its own tables are already swept. Runs before `on_child_exit`,
+/// which may release the pid of an orphan.
 fn shared_pending_process_exit(pid: u64, tid: u64) {
-    release_shared_pending(pid_to_task_raw(pid).unwrap_or(tid));
+    let leader = pid_to_task_raw(pid).unwrap_or(tid);
+    crate::posix_timer::release_process_timers(leader);
+    release_shared_pending(leader);
 }
 
 /// Linux `exit_mm` → `mmput` for a process's last thread, before its parent
@@ -19457,7 +19459,7 @@ pub fn __test_rlimit_retained_update_is_gone(owner: &alloc::sync::Arc<crate::tas
 }
 
 /// Resolve any thread in a group to the leader's never-reused TaskId.
-fn process_state_key(task: u64) -> u64 {
+pub(crate) fn process_state_key(task: u64) -> u64 {
     task_to_pid_raw(task)
         .and_then(pid_to_task_raw)
         .unwrap_or(task)

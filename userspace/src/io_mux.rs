@@ -660,63 +660,65 @@ impl FileOps for TimerFd {
 /// for a task fires every signalfd cell registered here (Linux wakes the
 /// signalfd wait queue on delivery), so an EPOLLET consumer re-fires even on a
 /// drain→re-raise refill where the readiness mask stays POLL_IN. Keyed by owner
-/// task; multiple signalfds per task are held as `Weak` and reaped lazily.
+/// task; multiple signalfds per task are held as `Weak` and reaped lazily. A
+/// list is replaced, never changed, so that it can be walked without the lock.
 static SIGNALFD_CELLS: IrqSafeSpinLock<
-    alloc::collections::BTreeMap<
-        u64,
-        alloc::vec::Vec<alloc::sync::Weak<narf_lib::readiness::Readiness>>,
-    >,
+    alloc::collections::BTreeMap<u64, Arc<[alloc::sync::Weak<narf_lib::readiness::Readiness>]>>,
 > = IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
 
-/// Number of weak cell rows currently registered. The overwhelmingly common
-/// process has no signalfd, so signal delivery can bypass the global registry
-/// lock entirely. Dead weak rows are subtracted lazily by `wake_signalfds`.
-static SIGNALFD_CELL_ROWS: AtomicUsize = AtomicUsize::new(0);
+/// Number of tasks in [`SIGNALFD_CELLS`]. The overwhelmingly common process
+/// has no signalfd, so signal delivery can bypass the global registry lock
+/// entirely. A task whose signalfds are all closed is taken out lazily by
+/// `wake_signalfds`.
+static SIGNALFD_TASKS: AtomicUsize = AtomicUsize::new(0);
 
 /// Register a signalfd's readiness cell for `task` so [`wake_signalfds`] fires it
 /// on every signal raised for that task. Used by both the io_mux `SignalFd` and
 /// the linux-compat `SignalFdFile`.
 pub fn register_signalfd_cell(task: u64, cell: &Arc<narf_lib::readiness::Readiness>) {
-    let mut cells = SIGNALFD_CELLS.lock();
-    cells.entry(task).or_default().push(Arc::downgrade(cell));
-    SIGNALFD_CELL_ROWS.fetch_add(1, Ordering::Release);
+    let mut map = SIGNALFD_CELLS.lock();
+    let old = map.remove(&task);
+    if old.is_none() {
+        SIGNALFD_TASKS.fetch_add(1, Ordering::Release);
+    }
+    let open = old.iter().flat_map(|cells| cells.iter());
+    let open = open.filter(|cell| cell.strong_count() != 0).cloned();
+    let cells = open.chain(core::iter::once(Arc::downgrade(cell))).collect();
+    map.insert(task, cells);
 }
 
 /// Whether any signalfd readiness cell is registered (one atomic load).
 #[inline]
 pub(crate) fn signalfds_armed() -> bool {
-    SIGNALFD_CELL_ROWS.load(Ordering::Acquire) != 0
+    SIGNALFD_TASKS.load(Ordering::Acquire) != 0
 }
 
 /// Fire the readiness wait-queue of every signalfd owned by `task` — called from
-/// the signal-raise path. `set`+`notify` POLL_IN so an armed poll/epoll waiter
-/// (including an EPOLLET consumer between non-parking waits) wakes; the fd's
-/// `poll_readiness` still gates actual delivery on `pending_in_mask`, so firing
-/// on a signal outside the fd's mask is a harmless spurious wake.
+/// the signal-raise path, in a timer interrupt too, so it never allocates.
+/// `set`+`notify` POLL_IN so an armed poll/epoll waiter (including an EPOLLET
+/// consumer between non-parking waits) wakes; the fd's `poll_readiness` still
+/// gates actual delivery on `pending_in_mask`, so firing on a signal outside
+/// the fd's mask is a harmless spurious wake.
 pub fn wake_signalfds(task: u64) {
-    if SIGNALFD_CELL_ROWS.load(Ordering::Acquire) == 0 {
+    if !signalfds_armed() {
         return;
     }
-    let cells: alloc::vec::Vec<Arc<narf_lib::readiness::Readiness>> = {
-        let mut map = SIGNALFD_CELLS.lock();
-        let Some(list) = map.get_mut(&task) else {
-            return;
-        };
-        let old_len = list.len();
-        list.retain(|w| w.strong_count() != 0);
-        let removed = old_len - list.len();
-        if removed != 0 {
-            SIGNALFD_CELL_ROWS.fetch_sub(removed, Ordering::Release);
-        }
-        if list.is_empty() {
-            map.remove(&task);
-            return;
-        }
-        list.iter().filter_map(alloc::sync::Weak::upgrade).collect()
+    let Some(cells) = SIGNALFD_CELLS.lock().get(&task).cloned() else {
+        return;
     };
-    for cell in cells {
+    let mut open = false;
+    for cell in cells.iter().filter_map(alloc::sync::Weak::upgrade) {
+        open = true;
         cell.set(POLL_IN, 0);
         cell.notify(POLL_IN);
+    }
+    if !open {
+        let mut map = SIGNALFD_CELLS.lock();
+        // Unless another was registered meanwhile.
+        if map.get(&task).is_some_and(|now| Arc::ptr_eq(now, &cells)) {
+            map.remove(&task);
+            SIGNALFD_TASKS.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 

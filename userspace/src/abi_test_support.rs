@@ -147,6 +147,7 @@ pub fn setup() {
     // reinstalls it via `init_per_task_state` below, so every test still sees
     // real enforcement against the default 1024 limit.
     fd::__test_clear_nofile_limit_lookup();
+    crate::posix_timer::__test_reset();
     install_task_id_lookup(task_lookup);
     // setdomainname(2)/sethostname(2) are process-global with no per-test
     // scope, and `/proc/sys/kernel/{hostname,domainname}` plus `uname(2)` all
@@ -222,6 +223,9 @@ pub fn teardown() {
     // other and turn a latent dependency into a deterministic aarch64
     // failure. Resetting here fixes the class, not the one case.
     crate::handlers::__test_signal_reset();
+    // So do timers: they would go on raising signals in the next case, and one
+    // whose signal was pending still counts as its sender.
+    crate::posix_timer::__test_reset();
     crate::handlers::__test_mount_namespaces_reset();
     crate::handlers::__test_root_dir_reset();
     #[cfg(feature = "container")]
