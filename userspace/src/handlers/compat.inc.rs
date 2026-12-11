@@ -7933,8 +7933,7 @@ fn rusage_of_children(task: u64) -> Rusage {
 /// `RUSAGE_BOTH` of the process whose visible pid is `pid`: its group plus
 /// its reaped children — what `wait4` reports for it.
 fn rusage_both_of_pid(pid: u64) -> Rusage {
-    let task = pid_to_task_raw(pid).unwrap_or(pid);
-    let Some(thread) = crate::task::task_get(task) else {
+    let Some(thread) = leader_of_pid(pid) else {
         return Rusage::default();
     };
     let io = thread.io_group.snapshot();
@@ -7943,8 +7942,15 @@ fn rusage_both_of_pid(pid: u64) -> Rusage {
         usage,
         read_bytes: io.read_bytes,
         write_bytes: io.write_bytes,
-        peak_pages: peak.max(peak_resident_pages(task)),
+        peak_pages: peak.max(peak_resident_pages(thread.tid)),
     }
+}
+
+/// The task, perhaps a zombie, of the process whose visible pid is `pid`. Fork
+/// mints the two numbers separately. One without a pid of its own goes by its
+/// TaskId.
+fn leader_of_pid(pid: u64) -> Option<Arc<crate::task::Task>> {
+    crate::task::task_get(pid_to_task_raw(pid).unwrap_or(pid))
 }
 
 /// `task`'s process gives up its address space, whose peak counts for the
@@ -8043,13 +8049,7 @@ pub fn account_reaped_child(parent: u64, child: u64) -> Rusage {
     if HANDED_BACK.lock().contains_key(&child) {
         return both;
     }
-    // `child` is the VISIBLE pid (wait4's reap key); its state hangs off the
-    // zombie leader's Task, found by TaskId. Fork mints the two separately,
-    // so translate first, like proc_task_info does.
-    let (Some(parent), Some(child)) = (
-        crate::task::task_get(parent),
-        pid_to_task_raw(child).and_then(crate::task::task_get),
-    ) else {
+    let (Some(parent), Some(child)) = (crate::task::task_get(parent), leader_of_pid(child)) else {
         return both;
     };
     if !Arc::ptr_eq(&parent.io_group, &child.io_group) {

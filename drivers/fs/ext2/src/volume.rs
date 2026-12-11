@@ -1348,18 +1348,25 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// into the running transaction (`jbd.rs`). File data goes through
     /// [`Self::write_data_range`].
     pub async fn write_byte_range(&self, byte_off: u64, src: &[u8]) -> Result<(), FsError> {
+        self.write_metadata(byte_off, src).await?;
+        if !self.journaling() {
+            // `mark_buffer_dirty`: the pages of the device that it changed.
+            let page = PAGE_SIZE as u64;
+            let pages = (byte_off + src.len() as u64).div_ceil(page) - byte_off / page;
+            narf_block::stats::account_write(pages * page);
+        }
+        Ok(())
+    }
+
+    /// [`Self::write_byte_range`] without charging the task for it.
+    async fn write_metadata(&self, byte_off: u64, src: &[u8]) -> Result<(), FsError> {
         if self.is_read_only() {
             return Err(FsError::ReadOnly);
         }
         if self.journaling() {
             return self.journal_write(byte_off, src).await;
         }
-        self.write_direct(byte_off, src, false).await?;
-        // `mark_buffer_dirty`: the pages of the device that it changed.
-        let page = PAGE_SIZE as u64;
-        let pages = (byte_off + src.len() as u64).div_ceil(page) - byte_off / page;
-        narf_block::stats::account_write(pages * page);
-        Ok(())
+        self.write_direct(byte_off, src, false).await
     }
 
     /// File data, and the zero-fill of a freshly allocated block: straight
@@ -1673,7 +1680,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // (chmod/chown, truncate, directory links, and data writes) inherits
         // the correct checksum.
         let _ = metadata_csum::write_inode_checksum(&self.superblock, inode_no, &mut buf);
-        self.write_byte_range(inode_byte_off, &buf).await?;
+        // Linux only marks the inode dirty here. Whoever writes it back dirties
+        // the table, and is charged for that (`Ext2Node::write_inode`).
+        self.write_metadata(inode_byte_off, &buf).await?;
         if inode_no == super::EXT2_ROOT_INO {
             *self.root_inode.lock() = Some(*inode);
         }

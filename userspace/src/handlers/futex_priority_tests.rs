@@ -231,6 +231,9 @@ kernel_test_in!(
 /// The priority of a wait is the thread's own, wherever that came from. What a
 /// PI futex lends it does not count.
 fn smoke_abi_futex_wait_priority() -> TestResult {
+    // Without an entry in the scheduler, like the parent. With one it would need
+    // a parent that may give it a real-time priority.
+    const CHILD: u64 = 0x2_0230;
     with_setup(|| {
         let threads = threads(0x2_0231, &[0, 60]);
         let [child, lender] = &threads[..] else {
@@ -249,20 +252,26 @@ fn smoke_abi_futex_wait_priority() -> TestResult {
             set(SCHED_FIFO, 35) && priority(FAKE_TASK) == 35,
             "sched_setscheduler did not change the priority",
         )?;
-        sched_fork(FAKE_TASK, child.id());
-        check(
-            priority(child.id()) == 35,
-            "a child did not inherit the priority",
-        )?;
-        check(
-            set(SCHED_OTHER, 0) && priority(FAKE_TASK) == 0 && priority(child.id()) == 35,
-            "a thread that is not real-time any more kept its priority",
-        )?;
-        sched_exec_adopt(FAKE_TASK, child.id());
-        check(
-            priority(child.id()) == 0,
-            "a thread kept its priority where an exec gave it another one",
-        )?;
+        let _forked = crate::task::Task::new_registered(CHILD, CHILD);
+        let result = (|| {
+            sched_fork(FAKE_TASK, CHILD);
+            check(
+                priority(CHILD) == 35,
+                "a child did not inherit the priority",
+            )?;
+            check(
+                set(SCHED_OTHER, 0) && priority(FAKE_TASK) == 0 && priority(CHILD) == 35,
+                "a thread that is not real-time any more kept its priority",
+            )?;
+            sched_exec_adopt(FAKE_TASK, CHILD);
+            check(
+                priority(CHILD) == 0,
+                "a thread kept its priority where an exec gave it another one",
+            )
+        })();
+        __test_set_sched_param(CHILD, 0);
+        crate::task::release_task(CHILD);
+        result?;
         let lock = Lock::new(child.tid);
         let waiting = lock.wait(lender)?;
         check(
