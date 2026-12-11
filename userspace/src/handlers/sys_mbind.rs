@@ -62,7 +62,7 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    if a.arg5 & MPOL_MF_MOVE_ALL != 0 {
+    if a.arg5 & MPOL_MF_MOVE_ALL != 0 && !capable(CAP_SYS_NICE) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
@@ -122,7 +122,7 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         flags &= !MPOL_MF_STRICT;
     }
     let mut strict_failed = false;
-    if flags & (MPOL_MF_STRICT | MPOL_MF_MOVE) != 0 {
+    if flags & (MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0 {
         let policy_nodes = if nodemask == 0 {
             allowed
         } else {
@@ -149,7 +149,8 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
                 VirtAddr::new(addr),
                 len,
                 policy_nodes,
-                flags & MPOL_MF_MOVE != 0,
+                flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0,
+                flags & MPOL_MF_MOVE_ALL != 0,
             )
         } {
             Ok(failed) => strict_failed = failed != 0 && flags & MPOL_MF_STRICT != 0,

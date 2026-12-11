@@ -429,7 +429,10 @@ mod x86_64 {
         let node = unsafe { crate::frame::narf_phys_node(race.frames[1].raw()) };
         let other = (node + 1) % crate::frame::MAX_NUMA_NODES;
         // SAFETY: the fixture's live root.
-        let moved = unsafe { race.space.migrate_page_to_node(va(race.base, 1), other) };
+        let moved = unsafe {
+            race.space
+                .migrate_page_to_node(va(race.base, 1), other, false)
+        };
         if moved != Err(AddressSpaceError::Pinned) {
             hook_fail("NUMA migration moved a page a swap batch held");
         }

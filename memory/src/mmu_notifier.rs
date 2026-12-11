@@ -27,14 +27,14 @@
 //! | COW break (`cow_split_mode`, reached by write faults and `FOLL_WRITE` pins) | `Clear` |
 //! | swap-out, `MADV_FREE` lazy discard | `Clear` |
 //! | `mprotect`/`change_perms_range` that removes READ or WRITE | `ProtectionVma` |
-//! | page migration that installs a new frame (`relocate_leaf`, huge migration, multi-owner `repoint_shared_page`) | `Migrate` |
+//! | page migration that installs a new frame (`relocate_leaf`, huge migration, a page shared since fork: `migrate_cow_frame`) | `Migrate` |
 //! | process exit (`reclaim_unshared_on_exit`) and final `Drop` | `Release` |
 //!
 //! Operations that never change which frame a VA translates to do not fire:
 //! fork (pinned private pages are copied for the child and the parent keeps
 //! its leaf), NUMA hint protection (the frame is unchanged and restoring or
 //! migrating it goes through the migration row), growth, and mapping new
-//! pages. Shared-frame replacement (`replace_shared_frame`,
+//! pages. Shared-frame replacement (`migrate_shared_frame`,
 //! `with_revoked_shared_frames`), single- and multi-owner migration,
 //! swap-out and lazy-free discard all refuse pinned frames, so a consumer's
 //! pinned view is never moved or dropped by them (the `Clear`/`Migrate`

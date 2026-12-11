@@ -14016,7 +14016,7 @@ fn smoke_numa_migrate_page_preserves_contents() -> TestResult {
     let node1_free_before = crate::node_free(1);
     // SAFETY: root/direct map are live, the range is fully mapped, and the
     // region is private.
-    if unsafe { a.conform_range_to_nodes(va, 4096, 0b10, true) } != Ok(0) {
+    if unsafe { a.conform_range_to_nodes(va, 4096, 0b10, true, false) } != Ok(0) {
         return TestResult::Fail("range node 0 -> node 1 migration failed");
     }
     // SAFETY: a.root remains valid and no concurrent mutation occurs.
@@ -14150,19 +14150,37 @@ fn smoke_mempolicy_active_default_sentinel_round_trip() -> TestResult {
 }
 kernel_test_in!("memory", smoke_mempolicy_active_default_sentinel_round_trip);
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
+static SHARED_MOVE_SOURCE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
+const SHARED_MOVE_MARKER: u64 = 0x5707_E5AF_E002_0001;
+
+#[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
+fn store_before_shared_move(_: crate::tlb_shootdown::ShootdownRequest) {
+    let source = SHARED_MOVE_SOURCE.load(core::sync::atomic::Ordering::Acquire);
+    if source != 0 {
+        // SAFETY: the running test's frame, which is mapped until it is moved.
+        unsafe {
+            *crate::PhysAddr::new(source).kernel_mut_ptr::<u64>() = SHARED_MOVE_MARKER;
+        }
+    }
+}
+
+/// Every mapping of a shared page moves to the new frame, and the copy is made
+/// after the last of them is gone from every CPU.
+#[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
 fn smoke_shared_frame_replacement_updates_all_aliases() -> TestResult {
     use crate::x86_64::paging;
     use crate::{AddressSpace, PhysFrame, Region, RegionPerms, VirtAddr};
 
     // SAFETY: test context has paging enabled and owns both fresh roots.
     let a = match unsafe { AddressSpace::new_for_user() } {
-        Ok(aspace) => aspace,
+        Ok(aspace) => alloc::sync::Arc::new(aspace),
         Err(_) => return TestResult::Skip("first AS allocation failed"),
     };
     // SAFETY: same as above.
     let b = match unsafe { AddressSpace::new_for_user() } {
-        Ok(aspace) => aspace,
+        Ok(aspace) => alloc::sync::Arc::new(aspace),
         Err(_) => return TestResult::Skip("second AS allocation failed"),
     };
     let old = match crate::alloc_frame() {
@@ -14187,13 +14205,21 @@ fn smoke_shared_frame_replacement_updates_all_aliases() -> TestResult {
         // SAFETY: fresh valid root and registered live frame.
         unsafe { aspace.materialize() }.expect("materialize shared alias");
     }
-    let replaced = crate::with_shared_mapping_transaction(|| {
-        // SAFETY: both frames and roots remain live for the transaction.
-        let left = unsafe { a.replace_shared_frame(old, new) };
-        // SAFETY: same transaction and lifetime proof.
-        let right = unsafe { b.replace_shared_frame(old, new) };
-        (left, right)
-    });
+    // The last store before the mappings are gone, as a CPU makes it that still
+    // has a translation: the move has to carry it along.
+    SHARED_MOVE_SOURCE.store(old.raw(), core::sync::atomic::Ordering::Release);
+    let hook =
+        crate::tlb_shootdown::replace_completion_hook_for_test(Some(store_before_shared_move));
+    let spaces = [a.clone(), b.clone()];
+    // SAFETY: both roots are live, and the frames this test's.
+    let replaced = unsafe {
+        crate::address_space::migrate_shared_frame(&spaces, old, new, |_| 2, |_, _| true)
+    };
+    crate::tlb_shootdown::replace_completion_hook_for_test(hook);
+    SHARED_MOVE_SOURCE.store(0, core::sync::atomic::Ordering::Release);
+    drop(spaces);
+    // SAFETY: the test's frame.
+    let carried = unsafe { *new.kernel_ptr::<u64>() } == SHARED_MOVE_MARKER;
     // SAFETY: read-only walks of live page-table roots.
     let translated = unsafe {
         (
@@ -14219,6 +14245,9 @@ fn smoke_shared_frame_replacement_updates_all_aliases() -> TestResult {
     drop(b);
     crate::free_frame(PhysFrame::new(old));
     crate::free_frame(PhysFrame::new(new));
+    if !carried {
+        return TestResult::Fail("a store before the flush was not copied");
+    }
     match (
         replaced,
         translated,
@@ -14226,7 +14255,7 @@ fn smoke_shared_frame_replacement_updates_all_aliases() -> TestResult {
         punched_shared,
         aliases_gone,
     ) {
-        ((Ok(1), Ok(1)), (Some(left), Some(right)), Ok(true), Ok(()), true)
+        (Ok(()), (Some(left), Some(right)), Ok(true), Ok(()), true)
             if left == new && right == new && {
                 #[cfg(feature = "kernel-test")]
                 {
@@ -14244,7 +14273,7 @@ fn smoke_shared_frame_replacement_updates_all_aliases() -> TestResult {
         _ => TestResult::Fail("shared aliases did not move together"),
     }
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
 kernel_test_in!("memory", smoke_shared_frame_replacement_updates_all_aliases);
 
 /// Metadata-alias census consulted by `with_revoked_shared_frames` tests.

@@ -478,6 +478,7 @@ pub fn syscall_vtable() -> &'static narf_userspace::handlers::ShmemSyscallVtable
         frame_locked: vt_frame_locked,
         lock: vt_lock,
         unlock: vt_unlock,
+        frame_refs: vt_frame_refs,
         replace_frame: vt_replace_frame,
         retain_frame: vt_retain_frame,
         release_frame: vt_release_frame,
@@ -565,6 +566,23 @@ fn vt_owns_frame(phys: u64) -> bool {
         .lock()
         .as_ref()
         .is_some_and(|registry| registry.frames.contains_key(&phys))
+}
+
+fn vt_frame_refs(phys: u64) -> usize {
+    let anonymous = ANONYMOUS_PAGES[anonymous_page_shard(phys)]
+        .refs
+        .lock()
+        .as_ref()
+        .and_then(|refs| refs.get(&phys).copied());
+    if let Some(refs) = anonymous {
+        return refs as usize;
+    }
+    (REGISTRY.lock().as_ref())
+        .and_then(|registry| {
+            let (handle, page) = registry.frames.get(&phys)?;
+            registry.entries.get(handle)?.refs.get(*page).copied()
+        })
+        .map_or(0, |refs| refs as usize)
 }
 
 fn vt_frame_locked(phys: u64) -> bool {
