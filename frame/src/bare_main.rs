@@ -3204,6 +3204,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // The kernel-stack slot is reserved now; give the boot CPU its
                 // overflow stack before the first task stack exists.
                 crate::aarch64::trap::init_overflow_stack();
+                // Hardware access flag and dirty state, before any user code.
+                narf_arch::aarch64::hafdbs::enable_this_cpu();
 
                 // vmalloc window: same treatment, and it was not reserved on
                 // aarch64 either — only the x86_64 path called it, so the
