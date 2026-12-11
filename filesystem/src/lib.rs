@@ -167,7 +167,7 @@ pub use efivarfs::EfivarFs;
 pub use fs_registry::{
     lookup_fstype, register_block_fstype, register_block_fstype_alias_ctx,
     register_block_fstype_ctx, register_fs_type, register_fstype, registered_fstypes,
-    FileSystemType, FsBuilder, FsInit, MountRequest,
+    try_register_fs_type, unregister_fs_type_if, FileSystemType, FsBuilder, FsInit, MountRequest,
 };
 pub use fuse::{
     FuseInHeader, FuseInitFlag, FuseInitIn, FuseInitOut, FuseOpcode, FuseOutHeader,

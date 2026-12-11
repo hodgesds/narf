@@ -170,6 +170,42 @@ pub fn register_fs_type(fs_type: FileSystemType) {
     }
 }
 
+/// Register a descriptor only if its name is free. Returns `false`
+/// — registering nothing — when the name is already taken, built-in
+/// or otherwise. This is the module-filesystem path (issue #2952):
+/// Linux `register_filesystem` fails `-EBUSY` on a taken name
+/// (`fs/filesystems.c:99`), and a loadable module must never replace
+/// (shadow) a built-in type the way [`register_fs_type`] replaces.
+pub fn try_register_fs_type(fs_type: FileSystemType) -> bool {
+    let mut guard = FSTYPES.lock();
+    let types = guard.get_or_insert_with(builtins::types);
+    if types.iter().any(|entry| entry.name == fs_type.name) {
+        return false;
+    }
+    types.push(fs_type);
+    true
+}
+
+/// Remove the descriptor for `name`, but only while its constructor
+/// is still `init` — the module-filesystem unregister path (Linux
+/// `unregister_filesystem`, `fs/filesystems.c:129`). The constructor
+/// check keeps a module from unregistering a built-in that replaced
+/// its name after it registered. Returns whether an entry was
+/// removed. Live mounts are unaffected: they hold their
+/// `Arc<dyn FsInstance>`, not the descriptor.
+pub fn unregister_fs_type_if(name: &str, init: FsInit) -> bool {
+    let mut guard = FSTYPES.lock();
+    let types = guard.get_or_insert_with(builtins::types);
+    let Some(pos) = types.iter().position(|entry| {
+        entry.name == name
+            && matches!(entry.constructor, Constructor::Context(f) if f as usize == init as usize)
+    }) else {
+        return false;
+    };
+    types.remove(pos);
+    true
+}
+
 /// Register a source/options constructor for a filesystem without a block device.
 pub fn register_fstype(name: &'static str, builder: FsBuilder) {
     register_fs_type(FileSystemType {

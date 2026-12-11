@@ -1000,6 +1000,15 @@ pub enum CapKind {
     /// driver `.ko` and future ACPI `.ko` (Dell/ASUS/HP WMI).
     PlatformDriver = 0x008B,
 
+    /// Filesystem driver binding: filesystem-type registration and
+    /// the block-device consumer exports. Gate for non-root
+    /// filesystem `.ko` modules (issue #2952, G13 phase 1):
+    /// `narf_fs_register` / `narf_fs_unregister` and
+    /// `narf_fs_blk_open` / `read` / `write` / `flush` / `close`.
+    /// Root filesystems stay built-in; this cap never makes a
+    /// module type a root-mount candidate.
+    FilesystemDriver = 0x008C,
+
     // RCU
     SleepableReader = 0x0090,
 
@@ -1158,6 +1167,7 @@ const KIND_NAMES: &[(&str, CapKind)] = &[
     ("Governor", CapKind::Governor),
     ("PmBus", CapKind::PmBus),
     ("PlatformDriver", CapKind::PlatformDriver),
+    ("FilesystemDriver", CapKind::FilesystemDriver),
     ("SleepableReader", CapKind::SleepableReader),
     ("Scmi", CapKind::Scmi),
     ("Process", CapKind::Process),
