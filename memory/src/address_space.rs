@@ -2624,6 +2624,13 @@ pub struct HugeRegion {
     pub frames: Vec<crate::hugepage::HugeFrame>,
 }
 
+/// Why [`AddressSpace::pin_user_page`] did not get its page.
+enum PinRefusal {
+    Unpinnable,
+    /// Its leaf does not let a store through, though the mapping does.
+    WriteProtected,
+}
+
 /// A retained base-page view of resident user RAM. This is a lifetime hold,
 /// not an immutable Rust borrow: userspace may continue modifying the page.
 #[derive(Debug)]
@@ -17427,10 +17434,38 @@ impl AddressSpace {
     /// Device/PFN and other special mappings cannot become pipe-owned RAM.
     ///
     /// `access` is what the holder may do through the pin. If it may write, the
-    /// page counts as written from now on, since no leaf will say so (Linux
-    /// `follow_page_pte` with `FOLL_WRITE | FOLL_TOUCH`); the caller has made
-    /// it writable ([`Self::user_page_writable_or_resolve`]).
+    /// mapping has to allow that, and the page counts as written from now on,
+    /// since no leaf will say so (Linux `follow_page_pte` with
+    /// `FOLL_WRITE | FOLL_TOUCH`).
     pub fn pin_user_page(&self, vaddr: VirtAddr, access: PageAccess) -> Option<UserPagePin> {
+        loop {
+            match self.try_pin_user_page(vaddr, access) {
+                Ok(pin) => return Some(pin),
+                Err(PinRefusal::Unpinnable) => return None,
+                // `faultin_page`, and look again: whatever took the write
+                // access away (fork, clear_refs, writeback) can do so again
+                // until the page is pinned.
+                Err(PinRefusal::WriteProtected) => {
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                    // SAFETY: `self` keeps its root alive, and whoever has user
+                    // pages to pin has the frame allocator and its counts up.
+                    if unsafe { self.user_page_writable_or_resolve(vaddr) } {
+                        continue;
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Pin the page as it is now: not to write if its leaf does not let a store
+    /// through (`can_follow_write_pte`). The page is shared with a child then,
+    /// or someone waits for the next store to it.
+    fn try_pin_user_page(
+        &self,
+        vaddr: VirtAddr,
+        access: PageAccess,
+    ) -> Result<UserPagePin, PinRefusal> {
         // A shared-page migration locks all transaction shards. Exclude pin
         // acquisition until its complete cross-address-space move commits.
         let _shared = lock_address_space_shared_mapping_transaction(self.identity());
@@ -17438,20 +17473,35 @@ impl AddressSpace {
         let mut regions = self.regions.lock();
         if let Some(region) = regions.containing(address) {
             if !region.perms.contains(RegionPerms::READ)
+                || access == PageAccess::Write && !region.perms.contains(RegionPerms::WRITE)
                 || (region.perms.contains(RegionPerms::LOCK_EXEMPT)
                     && !region.perms.contains(RegionPerms::PINNABLE_RAM))
             {
-                return None;
+                return Err(PinRefusal::Unpinnable);
             }
             // GUP fails on a guard marker (no present PTE, and the fault it
             // would take is VM_FAULT_SIGSEGV).
             if regions.guard_pages.contains(&(address & !0xFFF)) {
-                return None;
+                return Err(PinRefusal::Unpinnable);
             }
             let index = ((address - region.base.raw()) / 4096) as usize;
-            let phys = *region.phys.get(index)?;
+            let phys = *region.phys.get(index).ok_or(PinRefusal::Unpinnable)?;
             if phys.raw() == 0 {
-                return None;
+                return Err(PinRefusal::Unpinnable);
+            }
+            // A page that swap is about to take has no leaf, and was nobody
+            // else's (`swap_out_private_batch`).
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if access.stores(region.perms)
+                && self.root.raw() != 0
+                && !regions.swap_pages.contains_key(&(address & !0xFFF))
+            {
+                let page = VirtAddr::new(address & !0xFFF);
+                // SAFETY: the live root, whose region lock keeps its tables.
+                let leaf = unsafe { crate::paging::leaf_flags_at(self.root, page) };
+                if !leaf.is_some_and(|(flags, _)| flags.writable()) {
+                    return Err(PinRefusal::WriteProtected);
+                }
             }
             // This also keeps a page that MADV_FREE gave up: discard skips a
             // pinned page, and later a written one.
@@ -17469,7 +17519,7 @@ impl AddressSpace {
             // the physical allocation itself, independent of their mapping
             // registries (which may disappear after close + munmap).
             crate::frame::cow::pin_ref(phys);
-            return Some(UserPagePin {
+            return Ok(UserPagePin {
                 phys,
                 owner: UserPageOwner::Base,
             });
@@ -17478,17 +17528,25 @@ impl AddressSpace {
         let huge = self.huge_regions.lock();
         let region = huge.iter().find(|region| {
             address >= region.base.raw() && address - region.base.raw() < region.len
-        })?;
+        });
+        let region = region.ok_or(PinRefusal::Unpinnable)?;
         if !region.perms.contains(RegionPerms::READ)
+            || access == PageAccess::Write && !region.perms.contains(RegionPerms::WRITE)
             || region.perms.contains(RegionPerms::LOCK_EXEMPT)
         {
-            return None;
+            return Err(PinRefusal::Unpinnable);
         }
         let offset = address - region.base.raw();
-        let size = region.frames.first()?.size_bytes();
-        let frame = *region.frames.get((offset / size) as usize)?;
+        let frame = region.frames.first().and_then(|first| {
+            region
+                .frames
+                .get((offset / first.size_bytes()) as usize)
+                .copied()
+        });
+        let frame = frame.ok_or(PinRefusal::Unpinnable)?;
+        let size = frame.size_bytes();
         crate::hugepage::retain_hugepage(frame);
-        Some(UserPagePin {
+        Ok(UserPagePin {
             phys: PhysAddr::new(frame.phys() + ((offset % size) & !4095)),
             owner: UserPageOwner::Huge(frame),
         })
@@ -17912,7 +17970,7 @@ fn smoke_user_page_pin_lifetime_and_special_mapping_rejection() -> TestResult {
             crate::free_frame(frame);
             return TestResult::Fail("pin fixture mapping");
         }
-        let pin = space.pin_user_page(base, PageAccess::Write);
+        let pin = space.pin_user_page(base, PageAccess::Read);
         if special {
             if pin.is_some() {
                 return TestResult::Fail("special mapping was pinnable");

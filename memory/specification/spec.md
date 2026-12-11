@@ -1346,7 +1346,9 @@ impl AddressSpace {
     /// Retain resident readable RAM under its mapping lock. Returns None for
     /// holes, lazy pages, unreadable mappings and special/device mappings.
     /// The caller faults lazy pages through guarded user access first.
-    /// `access` says what the pin is for; one for writing counts as a store.
+    /// `access` says what the pin is for; one for writing counts as a store,
+    /// and takes a page that a store would reach: it breaks COW sharing, and
+    /// is refused where the mapping is read-only (`can_follow_write_pte`).
     pub fn pin_user_page(&self, vaddr: VirtAddr, access: PageAccess) -> Option<UserPagePin>;
     /// Linux `access_remote_vm` / GUP-for-another-mm over the region table
     /// (never the target's leaves): copies between `buf` (`RemoteBuf::Read`

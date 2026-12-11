@@ -97,7 +97,9 @@ fn fault(space: &AddressSpace, at: VirtAddr, write: bool) -> bool {
 }
 
 /// A load or a store of the user's: the CPU records it in a leaf that allows
-/// it, and the trap path does the rest.
+/// it, and the trap path does the rest. The instruction runs again until it got
+/// through: in a child of fork that has no leaf yet, a store faults once for the
+/// page and once more for a copy.
 fn touch(space: &AddressSpace, at: VirtAddr, write: bool) -> Check {
     #[cfg(target_arch = "x86_64")]
     {
@@ -128,11 +130,22 @@ fn touch(space: &AddressSpace, at: VirtAddr, write: bool) -> Check {
             return Ok(());
         }
     }
-    if fault(space, at, write) {
-        Ok(())
-    } else {
-        Err("an access that the mapping allows failed")
+    let allows = |flags: PtFlags| {
+        #[cfg(target_arch = "x86_64")]
+        let store = flags.writable();
+        #[cfg(target_arch = "aarch64")]
+        let store = !flags.contains(PtFlags::AP_RO_EL1);
+        !write || store
+    };
+    for _ in 0..4 {
+        if !fault(space, at, write) {
+            return Err("an access that the mapping allows failed");
+        }
+        if leaf(space, at).is_some_and(allows) {
+            return Ok(());
+        }
     }
+    Err("an access faults for ever")
 }
 
 fn load(space: &AddressSpace, at: VirtAddr) -> Check {
@@ -453,6 +466,49 @@ fn run_in(space: &AddressSpace, body: impl FnOnce()) -> Check {
     })
 }
 
+/// `can_follow_write_pte`: whoever pins a page to write has one that a store
+/// would reach. After fork that is a page of its own, for what a device writes
+/// must not show up in the child.
+fn smoke_memory_pin_to_write_takes_a_page_of_its_own() -> TestResult {
+    const BASE: u64 = 0x0000_0080_1050_0000;
+    with_space(|space| {
+        map(space, BASE, 3, RW)?;
+        for page in 0..3 {
+            store(space, va(BASE, page))?;
+        }
+        let child = fork(space)?;
+        let frame = |space: &AddressSpace, page| space.page_backing(va(BASE, page)).map(|b| b.1);
+        let read = space
+            .pin_user_page(va(BASE, 0), PageAccess::Read)
+            .ok_or("pin to read")?;
+        if Some(read.phys()) != frame(&child, 0) {
+            return Err("a pin to read has to leave the page shared");
+        }
+        let write = space
+            .pin_user_page(va(BASE, 1), PageAccess::Write)
+            .ok_or("pin to write")?;
+        if Some(write.phys()) == frame(&child, 1) {
+            return Err("pinned to write what the child has as well");
+        }
+        if Some(write.phys()) != frame(space, 1)
+            || leaf(space, va(BASE, 1)).is_none_or(|flags| !flags.writable())
+        {
+            return Err("the pinned page is not the one that is mapped");
+        }
+        space
+            .mprotect_range(VirtAddr::new(BASE), 3 * PAGE, READ)
+            .map_err(|_| "mprotect")?;
+        if space
+            .pin_user_page(va(BASE, 2), PageAccess::Write)
+            .is_some()
+        {
+            return Err("pinned a read-only page to write");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("memory", smoke_memory_pin_to_write_takes_a_page_of_its_own);
+
 /// `CONFIG_MEM_SOFT_DIRTY`, which arm64 does not have either.
 #[cfg(target_arch = "x86_64")]
 mod soft_dirty {
@@ -514,8 +570,11 @@ mod soft_dirty {
             store(&child, va(BASE, 0))?;
             store(&child, va(BASE, 2))?;
             closed(&child, BASE)?;
-            if soft(&child, BASE) != [true; 3] || soft(space, BASE) != [false, true, false] {
-                return Err("the child's stores are the child's");
+            if soft(&child, BASE) != [true; 3] {
+                return Err("a store of the child's was missed");
+            }
+            if soft(space, BASE) != [false, true, false] {
+                return Err("the child's stores are not the parent's");
             }
             load(&grandchild, va(BASE, 0))?;
             load(&grandchild, va(BASE, 2))?;
