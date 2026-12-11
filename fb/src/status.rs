@@ -52,6 +52,13 @@ const PANEL_BG_PANIC: Pixel32 = Pixel32(0xFF40_0000); // dark red
 const HEADER_LINES: u32 = 7;
 const PANEL_HEIGHT: u32 = 8 * (HEADER_LINES + 1); // header lines + one pad row
 const PANEL_PAD: u32 = 4;
+/// Narrowest framebuffer the panel paints on.
+pub const PANEL_MIN_WIDTH: u32 = 200;
+/// Bottom band the panel occupies, padding included. The framebuffer
+/// console keeps its text out of it (`narf_graphics::console::
+/// reserve_footer`), so the boot log and the panel never paint over
+/// each other.
+pub const RESERVED_BOTTOM_PX: u32 = PANEL_HEIGHT + PANEL_PAD * 2;
 
 /// Cheap fold of the panel's *meaningful* state — the things a viewer
 /// actually cares to see change: klog output, driver enumeration, boot
@@ -154,7 +161,7 @@ pub fn paint(fb: &FbWriter) {
     use core::sync::atomic::Ordering;
     let w = fb.width();
     let h = fb.height();
-    if h < PANEL_HEIGHT + PANEL_PAD * 2 || w < 200 {
+    if h < RESERVED_BOTTOM_PX || w < PANEL_MIN_WIDTH {
         return;
     }
 

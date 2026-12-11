@@ -31,6 +31,17 @@ const GLYPH_H: u32 = 8;
 /// stays free for text. Without this offset, beacons overwrite
 /// the first text row constantly and the boot log looks blank.
 const TOP_PX_OFFSET: u32 = 32;
+/// Height of the band above the first text row (see `TOP_PX_OFFSET`).
+/// A header pinned with [`FbConsole::set_reserved`] extends below it.
+pub const TOP_BAND_PX: u32 = TOP_PX_OFFSET;
+
+/// Bottom band kept free of console text for a fixed panel that some
+/// other painter owns (the `narf-fb` status panel), as `(px, min_width)`.
+/// Applied by every console installed after it is set, and to the one
+/// already installed. `min_width` mirrors the panel's own "too narrow to
+/// paint" cut-off, so a console the panel never paints over keeps its
+/// whole height. Packed into one atomic: `px << 16 | min_width`.
+static RESERVED_FOOTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 #[derive(Debug)]
 pub struct FbConsole {
@@ -48,6 +59,13 @@ pub struct FbConsole {
     chars: Vec<u8>,
     scroll_palette: (Pixel32, Pixel32),
     repaint_scroll: bool,
+    /// Extra pixels below the `TOP_PX_OFFSET` band pinned for a header
+    /// (the end-of-boot splash's title bar + sloth row). Text never
+    /// scrolls into it.
+    header_px: u32,
+    /// Pixels at the bottom of the framebuffer kept free of text (the
+    /// status panel). Text never scrolls into it.
+    footer_px: u32,
 }
 
 impl FbConsole {
@@ -76,6 +94,93 @@ impl FbConsole {
             chars,
             scroll_palette: (fg, bg),
             repaint_scroll: false,
+            header_px: 0,
+            footer_px: 0,
+        }
+    }
+
+    /// Top of the text region: the beacon band plus any pinned header.
+    fn text_top(&self) -> u32 {
+        TOP_PX_OFFSET + self.header_px
+    }
+
+    /// Pin `header_px` pixels below the top band and keep `footer_px`
+    /// pixels at the bottom free of text, shrinking the text grid to
+    /// fit between them. The newest text is kept: rows that no longer
+    /// fit fall off the top, as if they had scrolled away. The new text
+    /// region is repainted from the grid; any band the console gives up
+    /// is cleared to the background once, and is the caller's to paint
+    /// from then on. Returns the new `(cols, rows)`.
+    ///
+    /// A request that would leave no text row is clamped so at least
+    /// one row survives: a console the caller can't see at all would
+    /// silently swallow the boot log.
+    pub fn set_reserved(&mut self, header_px: u32, footer_px: u32) -> (u32, u32) {
+        let usable = self.fb.height.saturating_sub(TOP_PX_OFFSET);
+        let (header_px, footer_px) = if header_px.saturating_add(footer_px) + GLYPH_H > usable {
+            // Drop the footer first (it is a convenience for a panel
+            // that repaints anyway), then trim the header.
+            let header_px = header_px.min(usable.saturating_sub(GLYPH_H));
+            (header_px, 0)
+        } else {
+            (header_px, footer_px)
+        };
+        let new_rows = (usable - header_px - footer_px) / GLYPH_H;
+        let old_top = self.text_top();
+        let old_bottom = old_top + self.rows * GLYPH_H;
+        let cols = self.cols as usize;
+        // Keep the newest rows (those up to and including the cursor's).
+        let used = if self.rows == 0 { 0 } else { self.cur_row + 1 };
+        let keep = used.min(new_rows);
+        let first = (used - keep) as usize;
+        let mut chars = vec![0u8; cols * new_rows as usize];
+        let src = &self.chars[first * cols..(first + keep as usize) * cols];
+        chars[..src.len()].copy_from_slice(src);
+        self.chars = chars;
+        self.rows = new_rows;
+        self.header_px = header_px;
+        self.footer_px = footer_px;
+        self.cur_row = keep.saturating_sub(1);
+        if keep == 0 {
+            self.cur_col = 0;
+        }
+        // Clear what the old text region covered outside the new one,
+        // then redraw the new region from the grid.
+        let new_top = self.text_top();
+        let new_bottom = new_top + self.rows * GLYPH_H;
+        if old_top < new_top {
+            let h = new_top.min(old_bottom).saturating_sub(old_top);
+            self.fb.fill_rect(0, old_top, self.fb.width, h, self.bg);
+        }
+        if old_bottom > new_bottom {
+            let y = new_bottom.max(old_top);
+            self.fb
+                .fill_rect(0, y, self.fb.width, old_bottom - y, self.bg);
+        }
+        self.repaint_all();
+        (self.cols, self.rows)
+    }
+
+    /// Pixels pinned for a header below the top band.
+    pub fn header_px(&self) -> u32 {
+        self.header_px
+    }
+
+    /// Pixels kept free of text at the bottom.
+    pub fn footer_px(&self) -> u32 {
+        self.footer_px
+    }
+
+    /// Footer this console should keep for the globally registered
+    /// bottom panel (see [`reserve_footer`]): `0` when none is
+    /// registered or the framebuffer is narrower than the panel paints.
+    fn registered_footer(&self) -> u32 {
+        let v = RESERVED_FOOTER.load(core::sync::atomic::Ordering::Acquire);
+        let (px, min_width) = (v >> 16, v & 0xFFFF);
+        if px == 0 || self.fb.width < min_width {
+            0
+        } else {
+            px
         }
     }
 
@@ -131,7 +236,7 @@ impl FbConsole {
                 if self.cur_col > 0 {
                     self.cur_col -= 1;
                     let x = self.cur_col * GLYPH_W;
-                    let y = TOP_PX_OFFSET + self.cur_row * GLYPH_H;
+                    let y = self.text_top() + self.cur_row * GLYPH_H;
                     self.fb.fill_rect(x, y, GLYPH_W, GLYPH_H, self.bg);
                     let idx = (self.cur_row * self.cols + self.cur_col) as usize;
                     if let Some(c) = self.chars.get_mut(idx) {
@@ -144,7 +249,7 @@ impl FbConsole {
                     self.newline();
                 }
                 let x = self.cur_col * GLYPH_W;
-                let y = TOP_PX_OFFSET + self.cur_row * GLYPH_H;
+                let y = self.text_top() + self.cur_row * GLYPH_H;
                 let g = font8x8::lookup(b);
                 self.fb.draw_glyph_8x8(x, y, &g, self.fg, self.bg);
                 let idx = (self.cur_row * self.cols + self.cur_col) as usize;
@@ -192,7 +297,7 @@ impl FbConsole {
             self.cur_row += 1;
             // Clear the row we're about to write to so old text
             // doesn't bleed through.
-            let y = TOP_PX_OFFSET + self.cur_row * GLYPH_H;
+            let y = self.text_top() + self.cur_row * GLYPH_H;
             self.fb.fill_rect(0, y, self.fb.width, GLYPH_H, self.bg);
         }
     }
@@ -216,8 +321,9 @@ impl FbConsole {
         let cols = self.cols as usize;
         let rows = self.rows as usize;
         let repaint = self.repaint_scroll || self.scroll_palette != (self.fg, self.bg);
+        let top = self.text_top();
         for row in 0..rows {
-            let y = TOP_PX_OFFSET + (row as u32) * GLYPH_H;
+            let y = top + (row as u32) * GLYPH_H;
             for col in 0..cols {
                 let x = (col as u32) * GLYPH_W;
                 let idx = row * cols + col;
@@ -267,8 +373,9 @@ impl FbConsole {
     ) {
         let cols = self.cols as usize;
         let rows = self.rows as usize;
+        let top = self.text_top();
         for row in 0..rows {
-            let y = TOP_PX_OFFSET + (row as u32) * GLYPH_H;
+            let y = top + (row as u32) * GLYPH_H;
             for col in 0..cols {
                 let x = (col as u32) * GLYPH_W;
                 paint(
@@ -366,16 +473,25 @@ pub fn is_installed() -> bool {
 /// on to the console tty's `TIOCGWINSZ` (Linux: `vc_do_resize` →
 /// `tty_do_resize`). That happens after the lock is dropped: the grid hook
 /// may signal the tty's foreground process group.
-pub fn install_fb_console(c: FbConsole) {
+///
+/// Returns the installed text grid as `(cols, rows)`, after any footer
+/// registered with [`reserve_footer`] was applied, or `None` when the
+/// boot console was already closed and nothing was installed.
+pub fn install_fb_console(mut c: FbConsole) -> Option<(u32, u32)> {
+    let footer = c.registered_footer();
+    if footer != c.footer_px() {
+        c.set_reserved(c.header_px(), footer);
+    }
     let (cols, rows) = (c.cols(), c.rows());
     {
         let mut admission = BOOT_CONSOLE_ADMISSION.lock();
         if !admission.publish() {
-            return;
+            return None;
         }
         *GLOBAL_FB_CONSOLE.lock() = Some(c);
     }
     narf_console::set_text_grid(cols, rows);
+    Some((cols, rows))
 }
 
 /// Rebase the installed FbConsole's underlying pixel buffer in
@@ -410,11 +526,43 @@ pub unsafe fn rebase_installed(new_base: *mut u32) {
 /// the newly active VT, so the text console's grid is redrawn over
 /// whatever the previous scanout owner left in the pixels.
 ///
+/// A header pinned by the end-of-boot splash is repainted with it.
+///
 /// No-op if no FbConsole is installed.
 pub fn repaint_installed(_vt: u32) {
     let mut g = GLOBAL_FB_CONSOLE.lock();
     if let Some(c) = g.as_mut() {
         c.repaint_all();
+        // The header band above the text region was drawn over too.
+        if c.header_px > 0 {
+            let height = TOP_PX_OFFSET + c.header_px;
+            crate::splash::repaint_pinned(&mut c.fb, height);
+        }
+    }
+}
+
+/// Register a bottom panel `px` pixels tall that another painter owns
+/// (the `narf-fb` status panel) and keep console text out of it: the
+/// installed console shrinks now, and every console installed later
+/// starts shrunk. `min_width` is the narrowest framebuffer the panel
+/// paints on; narrower consoles keep their full height. `px` and
+/// `min_width` saturate at 65535.
+///
+/// Without this the console's last rows and the panel share the
+/// bottom of the screen, and once the boot log reaches them each
+/// repaint of one overwrites the other.
+pub fn reserve_footer(px: u32, min_width: u32) {
+    let packed = (px.min(0xFFFF) << 16) | min_width.min(0xFFFF);
+    RESERVED_FOOTER.store(packed, core::sync::atomic::Ordering::Release);
+    let grid = {
+        let mut g = GLOBAL_FB_CONSOLE.lock();
+        g.as_mut().and_then(|c| {
+            let footer = c.registered_footer();
+            (footer != c.footer_px()).then(|| c.set_reserved(c.header_px(), footer))
+        })
+    };
+    if let Some((cols, rows)) = grid {
+        narf_console::set_text_grid(cols, rows);
     }
 }
 

@@ -203,6 +203,76 @@ fn smoke_splash_render_with_console_paints() -> TestResult {
 }
 kernel_test_in!("graphics", smoke_splash_render_with_console_paints);
 
+fn smoke_splash_sloths_survive_the_boot_log() -> TestResult {
+    use crate::{
+        console::GLOBAL_FB_CONSOLE,
+        logo::{TILE_GAP, TILE_SIZE},
+        render_splash,
+        splash::{HEADER_BOTTOM, TILE_ROW_TOP},
+        BootInfo, FbConsole, Framebuffer, Pixel32,
+    };
+    use alloc::vec;
+    const W: u32 = 1024;
+    const H: u32 = 400;
+    let cream = Pixel32::rgb(255, 247, 239).raw();
+    let mut buf = vec![0u32; (W * H) as usize];
+    // SAFETY: backing buffer outlives the console (reset below).
+    let fb = unsafe { Framebuffer::new(buf.as_mut_ptr(), W, H, W) };
+    crate::install_fb_console(FbConsole::new(fb, Pixel32::NARF_FG, Pixel32::NARF_BG));
+    crate::console::write_bytes(b"early boot log line\n");
+    let info = BootInfo {
+        arch: "x86_64",
+        version: "0.0.0",
+        cpu_count: 4,
+        numa_nodes: 2,
+        bound_drivers: 15,
+        backend: "pks",
+    };
+    let painted = render_splash(&info);
+    // The log that follows the splash scrolls the console many times
+    // over; the pinned header must come through untouched.
+    for _ in 0..200 {
+        crate::console::write_bytes(b"later boot log line that scrolls\n");
+    }
+    let header_px = GLOBAL_FB_CONSOLE
+        .lock()
+        .as_ref()
+        .map(|c| c.header_px())
+        .unwrap_or(0);
+    // Tile corners are cream; check the top and bottom rows so a
+    // console clear of any text row through the tiles shows up.
+    let header_intact = |buf: &[u32]| {
+        let px = |x: u32, y: u32| buf[(y * W + x) as usize];
+        (0..4u32).all(|i| {
+            let x = i * (TILE_SIZE + TILE_GAP);
+            px(x, TILE_ROW_TOP) == cream && px(x, TILE_ROW_TOP + TILE_SIZE - 1) == cream
+        }) && px(W - 1, 0) == Pixel32::rgb(0x20, 0x40, 0x80).raw()
+    };
+    let survived_log = header_intact(&buf);
+    // A desktop compositor draws over the whole screen; switching back
+    // to the text VT must bring the header back with the text.
+    if let Some(c) = GLOBAL_FB_CONSOLE.lock().as_mut() {
+        c.fb_mut().fill_rect(0, 0, W, H, Pixel32::RED);
+    }
+    crate::console::repaint_installed(1);
+    let survived_vt_switch = header_intact(&buf);
+    crate::console::__reset_for_test();
+    if !painted {
+        return TestResult::Fail("render returned false with console installed");
+    }
+    if crate::console::TOP_BAND_PX + header_px != HEADER_BOTTOM {
+        return TestResult::Fail("text region does not start below the header");
+    }
+    if !survived_log {
+        return TestResult::Fail("sloth row or title bar erased by the boot log");
+    }
+    if !survived_vt_switch {
+        return TestResult::Fail("VT-switch repaint did not restore the header");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics", smoke_splash_sloths_survive_the_boot_log);
+
 fn smoke_edid_parses_known_block() -> TestResult {
     use crate::edid::{Edid, EdidError};
     let mut blob = [0u8; 128];
