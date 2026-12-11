@@ -4672,11 +4672,10 @@ fn smoke_abi_fsx2_cachestat_counts_resident_pages() -> TestResult {
         if all[0] != 3 {
             return Err("cachestat did not count every resident page of the file");
         }
-        // tmpfs pages have nowhere to be written back to, so Linux marks
-        // them dirty; reporting 0 would say they could be dropped cheaply,
-        // which is the one thing never true of them.
-        if all[1] != 3 {
-            return Err("tmpfs pages must report as dirty — they have no backing store");
+        // `filemap_cachestat` counts `PAGECACHE_TAG_DIRTY`, which shmem's
+        // `noop_dirty_folio` never sets: written tmpfs pages are not counted.
+        if all[1] != 0 {
+            return Err("tmpfs pages carry no dirty tag of their mapping");
         }
         // Nothing is under writeback, and nothing is ever evicted: NARF has
         // no reclaim and no swap, so these are honest zeroes.

@@ -2645,11 +2645,10 @@ impl FileOps for MemFile {
     /// this inode, so a present key is a resident page and an absent one is
     /// a hole. There is nothing to approximate.
     ///
-    /// `nr_dirty` equals `nr_cache` because a tmpfs page has nowhere to be
-    /// written back TO. Linux marks shmem folios dirty for that reason
-    /// (`shmem_write_end` -> `folio_mark_dirty`), and reporting 0 here would
-    /// tell a caller these pages could be dropped cheaply, which is the one
-    /// thing that is never true of them.
+    /// `nr_dirty` is 0. `filemap_cachestat` counts the pages with
+    /// `PAGECACHE_TAG_DIRTY`, and a shmem page is never tagged so: shmem's
+    /// `dirty_folio` is `noop_dirty_folio`, which sets the page's own dirty
+    /// bit (that `FileOps::page_dirty` reports) and no tag of its mapping.
     ///
     /// `nr_writeback` is 0 — there is no writeback path to be in the middle
     /// of. `nr_evicted`/`nr_recently_evicted` are 0 because nothing is ever
@@ -2661,7 +2660,7 @@ impl FileOps for MemFile {
         let nr_cache = data.pages.range(first..=last).count() as u64;
         Some(CacheStat {
             nr_cache,
-            nr_dirty: nr_cache,
+            nr_dirty: 0,
             nr_writeback: 0,
             nr_evicted: 0,
             nr_recently_evicted: 0,
