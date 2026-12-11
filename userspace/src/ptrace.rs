@@ -108,6 +108,16 @@ pub const PTRACE_SYSEMU: u64 = 31;
 pub const PTRACE_SYSEMU_SINGLESTEP: u64 = 32;
 /// PTRACE_PEEKSIGINFO of the process's pending set, not the thread's.
 pub const PTRACE_PEEKSIGINFO_SHARED: u32 = 1;
+/// The legacy FP region (`REGSET_FP` of the tracer's view).
+pub const PTRACE_GETFPREGS: u64 = 14;
+/// Write the legacy FP region.
+pub const PTRACE_SETFPREGS: u64 = 15;
+/// An i386 TLS descriptor (`do_get_thread_area`).
+pub const PTRACE_GET_THREAD_AREA: u64 = 25;
+/// Set an i386 TLS descriptor (`do_set_thread_area`).
+pub const PTRACE_SET_THREAD_AREA: u64 = 26;
+/// The FS and GS bases (`do_arch_prctl_64`).
+pub const PTRACE_ARCH_PRCTL: u64 = 30;
 pub const PTRACE_GETREGSET: u64 = 0x4204;
 pub const PTRACE_SETREGSET: u64 = 0x4205;
 /// Attach without stopping the tracee, which then reports its group stops
@@ -427,9 +437,9 @@ pub struct Tracee {
 
 /// What a thread's segment registers and bases are at its trap, which are not
 /// in its saved state: `thread_struct`'s `fsbase`, `gsbase`, `fsindex`,
-/// `gsindex`, `ds` and `es`. The thread reads them when it traps and loads what
-/// a tracer wrote when it leaves the trap, as Linux loads them when it switches
-/// to the task.
+/// `gsindex`, `ds`, `es`, `tls_array` and `pkru`. The thread reads them when
+/// it traps and loads what a tracer wrote when it leaves the trap, as Linux
+/// loads them when it switches to the task.
 #[cfg(target_arch = "x86_64")]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Segs {
@@ -439,6 +449,10 @@ pub(crate) struct Segs {
     pub(crate) es: u16,
     pub(crate) fs: u16,
     pub(crate) gs: u16,
+    /// The i386 TLS descriptors, GDT entries 12..=14.
+    pub(crate) tls: [u64; 3],
+    /// PKRU, which the FP/SIMD image does not hold for certain.
+    pub(crate) pkru: u32,
     /// The thread runs in compatibility mode: `cs` is `__USER32_CS`.
     pub(crate) compat: bool,
     /// A tracer changed them.
@@ -449,8 +463,16 @@ pub(crate) struct Segs {
 impl Segs {
     /// The running thread's, which trapped through `ctx`.
     fn current(ctx: &dyn TrapContext) -> Self {
-        let sel = narf_arch::x86_64::segments::read_user_selectors();
+        let (tls, sel) = narf_scheduler::stackful::current_user_segments();
+        let pkru = if narf_arch::x86_64::pku::enabled() {
+            // SAFETY: CPL0 with CR4.PKE set; the PKRU is the thread's own.
+            unsafe { narf_arch::x86_64::pku::read() }
+        } else {
+            0
+        };
         Segs {
+            tls,
+            pkru,
             // SAFETY: CPL0, in the thread's own system call or trap; the user
             // bases are its own.
             fs_base: unsafe { narf_arch::x86_64::user_mode::user_fs_base() },
@@ -468,9 +490,8 @@ impl Segs {
     /// Load them into the running thread, which leaves its trap: the
     /// selectors first, then the bases, as `x86_fsgsbase_load` does.
     fn load(self) {
-        let (tls, _) = narf_scheduler::stackful::current_user_segments();
         narf_scheduler::stackful::set_current_user_segments(
-            tls,
+            self.tls,
             narf_arch::x86_64::segments::UserSelectors {
                 ds: self.ds,
                 es: self.es,
@@ -493,8 +514,25 @@ impl Segs {
         // SAFETY: CPL0 with the kernel GS base live.
         unsafe { narf_arch::x86_64::user_mode::set_user_gs_base(self.gs_base) };
         narf_scheduler::stackful::set_current_user_gs_base(self.gs_base);
+        if narf_arch::x86_64::pku::enabled() {
+            narf_scheduler::stackful::set_current_user_pkru(self.pkru);
+        }
+    }
+
+    /// `x86_fsgsbase_read_task`: the base a selector load gives, which only
+    /// a TLS descriptor's is not 0 (NARF has no LDT).
+    pub(crate) fn base_of(&self, selector: u16) -> u64 {
+        use narf_arch::x86_64::segments::GDT_ENTRY_TLS_MIN;
+        let idx = usize::from(selector >> 3);
+        if selector & 4 != 0 || !(GDT_ENTRY_TLS_MIN..GDT_ENTRY_TLS_MIN + 3).contains(&idx) {
+            return 0;
+        }
+        let desc = self.tls[idx - GDT_ENTRY_TLS_MIN];
+        ((desc >> 16) & 0xff_ffff) | (((desc >> 56) & 0xff) << 24)
     }
 }
+
+mod regset;
 
 #[derive(Debug, Default)]
 pub struct PtraceRegistry {
@@ -1761,8 +1799,7 @@ fn commit_tracee_regs(pid: u64, regs: user_regs_struct, forced_tf: bool) -> bool
         es: regs.es as u16,
         fs: regs.fs as u16,
         gs: regs.gs as u16,
-        compat: segs.compat,
-        written: segs.written,
+        ..segs
     };
     if new_segs != segs {
         segs = Segs {
@@ -2245,6 +2282,16 @@ fn ptrace_request(
                 Err(_) => errno_ret(EFAULT),
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        PTRACE_GETFPREGS => regset::get_fpregs(pid, data),
+        #[cfg(target_arch = "x86_64")]
+        PTRACE_SETFPREGS => regset::set_fpregs(pid, data),
+        #[cfg(target_arch = "x86_64")]
+        PTRACE_GET_THREAD_AREA => regset::get_thread_area(pid, addr, data),
+        #[cfg(target_arch = "x86_64")]
+        PTRACE_SET_THREAD_AREA => regset::set_thread_area(pid, addr, data),
+        #[cfg(target_arch = "x86_64")]
+        PTRACE_ARCH_PRCTL => regset::arch_prctl(pid, data, addr),
         PTRACE_GETREGSET => ptrace_getregset(pid, addr, data),
         PTRACE_SETREGSET => ptrace_setregset(pid, addr, data),
         PTRACE_INTERRUPT => {
@@ -2690,85 +2737,43 @@ const SIZEOF_STRUCT_USER: u64 = 912;
 /// `ptrace_regset` for PTRACE_GETREGSET. The iovec is read BEFORE the regset
 /// id is looked at, so a faulting iovec beats an unknown regset: a tool that
 /// probes regsets (CRIU) must tell EINVAL from EFAULT. Only the low 32 bits
-/// of `addr` name the regset.
+/// of `addr` name the regset; the length used goes back to `iov_len`.
 fn ptrace_getregset(pid: u64, addr: u64, data: u64) -> SyscallReturn {
     let mut iov = [0u64; 2];
     // SAFETY: `data` is a user pointer, range-checked by copy_from_user.
     if unsafe { copy_from_user(bytes_of_mut(&mut iov), data) }.is_err() {
         return errno_ret(EFAULT);
     }
-    let n = match addr as u32 as u64 {
-        NT_PRSTATUS => {
-            let Some(regs) = get_tracee_regs(pid) else {
-                return errno_ret(ESRCH);
-            };
-            let src = bytes_of(&regs);
-            let n = core::cmp::min(iov[1] as usize, src.len());
-            // SAFETY: iov[0] is a user pointer, range-checked by copy_to_user.
-            if iov[0] != 0 && unsafe { copy_to_user(iov[0], &src[..n]) }.is_err() {
-                return errno_ret(EFAULT);
-            }
-            n
-        }
-        #[cfg(target_arch = "x86_64")]
-        NT_PRFPREG => {
-            if get_tracee_regs(pid).is_none() {
-                return errno_ret(ESRCH);
-            }
-            let regs = crate::user_task::ptrace_legacy_fpu(pid_to_tid(pid));
-            let n = core::cmp::min(iov[1] as usize, regs.len());
-            // SAFETY: iov[0] is a user pointer, range-checked by copy_to_user.
-            if iov[0] != 0 && unsafe { copy_to_user(iov[0], &regs[..n]) }.is_err() {
-                return errno_ret(EFAULT);
-            }
-            n
-        }
-        _ => return errno_ret(EINVAL),
+    let bytes = match regset::get(pid, addr as u32, iov[1]) {
+        Ok(b) => b,
+        Err(e) => return errno_ret(e),
     };
-    iov[1] = n as u64;
-    // SAFETY: as above; the length goes back to the caller's iovec.
-    match unsafe { copy_to_user(data, bytes_of(&iov)) } {
+    // SAFETY: iov[0] is a user pointer, range-checked by copy_to_user.
+    if !bytes.is_empty() && unsafe { copy_to_user(iov[0], &bytes) }.is_err() {
+        return errno_ret(EFAULT);
+    }
+    put_iov_len(data, bytes.len() as u64)
+}
+
+/// `__put_user(kiov.iov_len, &uiov->iov_len)`.
+fn put_iov_len(iov: u64, len: u64) -> SyscallReturn {
+    // SAFETY: the tracer's iovec, range-checked by the copy.
+    match unsafe { copy_to_user(iov.wrapping_add(8), &len.to_ne_bytes()) } {
         Ok(_) => ok(0),
         Err(_) => errno_ret(EFAULT),
     }
 }
 
-/// `ptrace_regset` for PTRACE_SETREGSET of NT_PRSTATUS: a length that is not
-/// a whole number of words is EINVAL; past the regset it is cut to it; the
-/// registers it covers are written (`genregs_set`, `gpr_set`), and the length
-/// used goes back to the caller's iovec.
+/// `ptrace_regset` for PTRACE_SETREGSET: the regset's own `set`, with the
+/// length cut to the regset; the length used goes back to `iov_len`.
 fn ptrace_setregset(pid: u64, addr: u64, data: u64) -> SyscallReturn {
     let mut iov = [0u64; 2];
     // SAFETY: `data` is a user pointer, range-checked by copy_from_user.
     if unsafe { copy_from_user(bytes_of_mut(&mut iov), data) }.is_err() {
         return errno_ret(EFAULT);
     }
-    if addr as u32 as u64 != NT_PRSTATUS || iov[1] % 8 != 0 {
-        return errno_ret(EINVAL);
-    }
-    let len = core::cmp::min(iov[1] as usize, core::mem::size_of::<user_regs_struct>());
-    let mut buf = [0u8; core::mem::size_of::<user_regs_struct>()];
-    // SAFETY: iov[0] is a user pointer, range-checked by copy_from_user.
-    if unsafe { copy_from_user(&mut buf[..len], iov[0]) }.is_err() {
-        return errno_ret(EFAULT);
-    }
-    #[cfg(target_arch = "x86_64")]
-    let result = {
-        let words: Vec<u64> = buf[..len]
-            .chunks_exact(8)
-            .map(|w| u64::from_ne_bytes(w.try_into().unwrap_or([0; 8])))
-            .collect();
-        put_tracee_regs(pid, 0, &words)
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let result = put_tracee_regs(pid, 0, &buf[..len]);
-    if let Err(e) = result {
-        return errno_ret(e);
-    }
-    iov[1] = len as u64;
-    // SAFETY: as above; the length goes back to the caller's iovec.
-    match unsafe { copy_to_user(data, bytes_of(&iov)) } {
-        Ok(_) => ok(0),
-        Err(_) => errno_ret(EFAULT),
+    match regset::set(pid, addr as u32, iov[1], iov[0]) {
+        Ok(len) => put_iov_len(data, len),
+        Err(e) => errno_ret(e),
     }
 }

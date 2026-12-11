@@ -1729,6 +1729,27 @@ number, arch), before ptrace and seccomp see it and with no exit stop; an
 unreadable selector kills with SIGSEGV, a value other than ALLOW or BLOCK with
 SIGSYS. `PTRACE_{GET,SET}_SYSCALL_USER_DISPATCH_CONFIG` read and set it through
 `struct ptrace_sud_config` of exactly 32 bytes (`EINVAL`).
+
+PTRACE_GETREGSET and PTRACE_SETREGSET use the regsets of the view of the mode
+the thread trapped in (`task_user_regset_view`): a regset not in the view, or a
+length that is not a whole number of its elements, is `EINVAL`; a longer one is
+cut to the regset, and the length used goes back to `iov_len`. The x86_64 view
+has `NT_PRSTATUS`, `NT_PRFPREG` (the 512-byte legacy region),
+`NT_X86_XSTATE` (the standard-format XSAVE image of the enabled components,
+XCR0 at byte 464, components not in use at their init state; a write must be
+the whole image, `EFAULT`, with a standard header naming only enabled user
+components, `EINVAL`) and `NT_386_IOPERM` (`ENXIO`, no `set`:
+`EOPNOTSUPP`). An i386 thread's view has `user_regs_struct32` for
+`NT_PRSTATUS`, the i387 `NT_PRFPREG` (108 bytes, written whole),
+`NT_PRXFPREG`, `NT_X86_XSTATE`, `NT_386_TLS` and `NT_386_IOPERM`. A legacy
+region written must have an MXCSR the CPU has (`EINVAL`). PTRACE_GETFPREGS and
+PTRACE_SETFPREGS are the 64-bit legacy region; PTRACE_GET_THREAD_AREA and
+PTRACE_SET_THREAD_AREA a TLS descriptor (`EIO` for a negative slot, `EINVAL`
+out of 12..14), which also sets the FS or GS base a selector names;
+PTRACE_ARCH_PRCTL the FS and GS bases (a set makes the selector 0, `EPERM`
+past user space, other options `EINVAL`). There is no `NT_X86_SHSTK`: NARF has
+no user shadow stacks. The thread loads its TLS descriptors, PKRU and FP/SIMD
+image as the tracer left them when it leaves the stop.
 Registers that a tracer writes in a trap (`PTRACE_SETREGS`, `PTRACE_POKEUSER`,
 `PTRACE_SETREGSET`) are the ones the thread goes on with: it loads them into
 the frame it returns through as it leaves the trap, on its own kernel stack or

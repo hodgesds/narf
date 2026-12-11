@@ -3032,11 +3032,6 @@ impl FpuArea {
     }
 }
 
-/// Bytes returned by Linux x86_64 `PTRACE_GETREGSET(NT_PRFPREG)`: the legacy
-/// FXSAVE image at the head of every standard XSAVE area.
-#[cfg(target_arch = "x86_64")]
-const LEGACY_FXSAVE_BYTES: usize = 512;
-
 /// User-task futures own their FPU areas, whereas ptrace resolves a stopped
 /// tracee by task id.  This small registry bridges those identities.  Its lock
 /// protects area lifetime against a concurrent future drop; ptrace itself has
@@ -3066,38 +3061,37 @@ fn unregister_task_fpu(task: u64, area: &FpuArea) {
     }
 }
 
-/// Snapshot the x86 legacy FPU regset for a ptrace-stopped task.  A task that
-/// has not reached its first user-mode entry has no published area yet; Linux
-/// reports architectural reset state for that case, which is the same state a
-/// newly-created NARF task will load on first use.
+/// Run `f` on the FPU area of the ptrace-stopped thread `task`: its standard
+/// XSAVE (or FXSAVE) image of `FPU_AREA_SIZE` bytes, which a tracer may read
+/// and write. None if the thread has no area. A thread in a ptrace stop is
+/// switched out, so its image is the current one (the switch saved it) and
+/// it loads what the area holds when it next uses FP/SIMD.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn ptrace_legacy_fpu(task: u64) -> [u8; LEGACY_FXSAVE_BYTES] {
-    let mut snapshot = [0u8; LEGACY_FXSAVE_BYTES];
-    snapshot[0] = 0x7f; // FCW = 0x037f
-    snapshot[1] = 0x03;
-    snapshot[24] = 0x80; // MXCSR = 0x1f80
-    snapshot[25] = 0x1f;
-
-    // Keep the registry lock through the copy. `UserTaskFuture::drop` removes
-    // this exact pointer under the same lock before the Box can be freed.
+pub(crate) fn with_task_fpu<R>(task: u64, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
     let registry = TASK_FPU_AREAS.lock();
-    if let Some(area) = registry
+    let area = registry
         .as_ref()
-        .and_then(|entries| entries.get(&task).copied())
-    {
-        // SAFETY: registration stores the address of the future-owned,
-        // 64-byte-aligned FPU_AREA_SIZE allocation. The registry lock pins
-        // that allocation against Drop for this copy; the first 512 bytes of
-        // a standard XSAVE image are the FXSAVE-compatible legacy region.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                area as *const u8,
-                snapshot.as_mut_ptr(),
-                LEGACY_FXSAVE_BYTES,
-            );
-        }
-    }
-    snapshot
+        .and_then(|entries| entries.get(&task).copied())?;
+    // SAFETY: registration stores the address of the future-owned,
+    // FPU_AREA_SIZE-byte allocation, which the registry lock pins against
+    // Drop for this call. The thread is stopped and switched out, so no CPU
+    // saves into it meanwhile.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(area as *mut u8, narf_arch::x86_64::xsave::FPU_AREA_SIZE)
+    };
+    Some(f(bytes))
+}
+
+/// Give `task` a reset FPU area for as long as `f` runs: a kernel test's
+/// thread has none.
+#[cfg(target_arch = "x86_64")]
+#[doc(hidden)]
+pub(crate) fn __test_with_task_fpu<R>(task: u64, f: impl FnOnce() -> R) -> R {
+    let area = FpuArea::reset_boxed();
+    register_task_fpu(task, &area);
+    let result = f();
+    unregister_task_fpu(task, &area);
+    result
 }
 
 /// Complete Linux's CLONE_CHILD_SETTID contract after the scheduler has made

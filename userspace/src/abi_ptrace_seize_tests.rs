@@ -1658,3 +1658,267 @@ fn smoke_abi_ptrace_syscall_user_dispatch() -> TestResult {
     result
 }
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_syscall_user_dispatch);
+
+/// PTRACE_GETREGSET of `note` into `buf`: the result and the length used.
+fn getregset(note: u64, buf: &mut [u8]) -> (Option<i64>, u64) {
+    let mut iov = [buf.as_mut_ptr() as u64, buf.len() as u64];
+    let r = ptrace(
+        crate::ptrace::PTRACE_GETREGSET,
+        SIB_TID,
+        note,
+        iov.as_mut_ptr() as u64,
+    );
+    (r, iov[1])
+}
+
+/// PTRACE_SETREGSET of `note` from `buf`: the result and the length used.
+fn setregset(note: u64, buf: &[u8]) -> (Option<i64>, u64) {
+    let mut iov = [buf.as_ptr() as u64, buf.len() as u64];
+    let r = ptrace(
+        crate::ptrace::PTRACE_SETREGSET,
+        SIB_TID,
+        note,
+        iov.as_mut_ptr() as u64,
+    );
+    (r, iov[1])
+}
+
+/// The x86_64 FP regsets: PTRACE_GETFPREGS / SETFPREGS and `NT_PRFPREG` are
+/// the 512-byte legacy region (`xfpregs_get`/`set`: all of it, with an MXCSR
+/// the CPU has), `NT_X86_XSTATE` the standard XSAVE image with XCR0 at byte
+/// 464 (`xstateregs_get`/`set`: the whole image, in the standard format), and
+/// `NT_386_IOPERM` has no bitmap and no `set`. `NT_386_TLS` is not in the
+/// 64-bit view.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ptrace_fp_regsets() -> TestResult {
+    use crate::ptrace::{PTRACE_GETFPREGS, PTRACE_SETFPREGS};
+    use narf_arch::x86_64::xsave;
+    const NT_PRFPREG: u64 = 2;
+    const NT_386_TLS: u64 = 0x200;
+    const NT_386_IOPERM: u64 = 0x201;
+    const NT_X86_XSTATE: u64 = 0x202;
+    with_tracee(|| {
+        crate::user_task::__test_with_task_fpu(SIB_TASK, || {
+            trap_seized(0)?;
+            let mut fx = [0u8; 512];
+            if ptrace(PTRACE_GETFPREGS, SIB_TID, 0, fx.as_mut_ptr() as u64) != Some(0)
+                || fx[0..2] != [0x7f, 0x03]
+                || fx[24..28] != 0x1f80u32.to_ne_bytes()
+            {
+                return Err("PTRACE_GETFPREGS did not give the initial FCW and MXCSR");
+            }
+            fx[0..2].copy_from_slice(&0x027fu16.to_ne_bytes());
+            fx[160..176].copy_from_slice(&[0xab; 16]);
+            if ptrace(PTRACE_SETFPREGS, SIB_TID, 0, fx.as_ptr() as u64) != Some(0) {
+                return Err("PTRACE_SETFPREGS failed");
+            }
+            let mut back = [0u8; 512];
+            if getregset(NT_PRFPREG, &mut back) != (Some(0), 512)
+                || back[0..2] != [0x7f, 0x02]
+                || back[160..176] != [0xab; 16]
+            {
+                return Err("NT_PRFPREG did not show what PTRACE_SETFPREGS wrote");
+            }
+            let mut bad = fx;
+            bad[24..28].copy_from_slice(&0xffff_0000u32.to_ne_bytes());
+            if ptrace(PTRACE_SETFPREGS, SIB_TID, 0, bad.as_ptr() as u64) != Some(EINVAL) {
+                return Err("an MXCSR the CPU does not have is not EINVAL");
+            }
+            if setregset(NT_PRFPREG, &fx[..256]).0 != Some(EINVAL)
+                || getregset(NT_PRFPREG, &mut back[..12]).0 != Some(EINVAL)
+            {
+                return Err("a part of the legacy region is not EINVAL");
+            }
+            if getregset(NT_386_IOPERM, &mut back).0 != Some(ENXIO)
+                || setregset(NT_386_IOPERM, &fx).0 != Some(EOPNOTSUPP)
+                || getregset(NT_386_TLS, &mut back[..48]).0 != Some(EINVAL)
+            {
+                return Err("NT_386_IOPERM or NT_386_TLS is not as in the x86_64 view");
+            }
+            let mask = xsave::task_xfeatures();
+            let mut xs = alloc::vec![0u8; 4096];
+            if mask == 0 {
+                return match getregset(NT_X86_XSTATE, &mut xs).0 {
+                    Some(e) if e == ENODEV => Ok(()),
+                    _ => Err("NT_X86_XSTATE without XSAVE is not ENODEV"),
+                };
+            }
+            let size = xsave::area_size_for_mask(mask);
+            let (r, len) = getregset(NT_X86_XSTATE, &mut xs);
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&xs[464..472]);
+            let xcr0 = u64::from_ne_bytes(word);
+            word.copy_from_slice(&xs[512..520]);
+            let xfeatures = u64::from_ne_bytes(word);
+            if r != Some(0) || len != size as u64 || xcr0 != mask || xfeatures & 3 != 3 {
+                return Err("NT_X86_XSTATE is not the standard image with XCR0 at 464");
+            }
+            if xs[160..176] != [0xab; 16] {
+                return Err("NT_X86_XSTATE did not show the SSE state");
+            }
+            let mut w = xs[..size].to_vec();
+            w[520] = 1;
+            if setregset(NT_X86_XSTATE, &w).0 != Some(EINVAL) {
+                return Err("a compacted XSAVE header is not EINVAL");
+            }
+            if setregset(NT_X86_XSTATE, &xs[..size - 64]).0 != Some(EFAULT) {
+                return Err("a part of the XSAVE image is not EFAULT");
+            }
+            w[520] = 0;
+            w[160..176].copy_from_slice(&[0xcd; 16]);
+            if setregset(NT_X86_XSTATE, &w) != (Some(0), size as u64)
+                || ptrace(PTRACE_GETFPREGS, SIB_TID, 0, fx.as_mut_ptr() as u64) != Some(0)
+                || fx[160..176] != [0xcd; 16]
+            {
+                return Err("NT_X86_XSTATE did not write the image");
+            }
+            Ok(())
+        })
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_fp_regsets);
+
+/// The i386 view of a thread that trapped in compatibility mode
+/// (`task_user_regset_view`): `user_regs_struct32`, the i387 `NT_PRFPREG`
+/// (`fpregs_get`/`set`), `NT_PRXFPREG` and `NT_386_TLS`; and the TLS
+/// descriptors through PTRACE_{GET,SET}_THREAD_AREA (`do_get_thread_area`,
+/// `do_set_thread_area`).
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ptrace_i386_view() -> TestResult {
+    use crate::ptrace::{
+        user_regs_struct, PTRACE_GETREGS, PTRACE_GET_THREAD_AREA, PTRACE_SET_THREAD_AREA,
+    };
+    use narf_arch::x86_64::segments::UserDesc;
+    const NT_PRSTATUS: u64 = 1;
+    const NT_PRFPREG: u64 = 2;
+    const NT_386_TLS: u64 = 0x200;
+    const NT_PRXFPREG: u64 = 0x46e6_2b7f;
+    const NR: u64 = 20; // i386 getpid
+    let w32 = |b: &[u8], i: usize| {
+        u32::from_ne_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
+    };
+    with_tracee(|| {
+        crate::user_task::__test_with_task_fpu(SIB_TASK, || {
+            trap_seized(PTRACE_O_TRACESYSGOOD)?;
+            resume(PTRACE_SYSCALL)?;
+            let mut frame = RegFrame::syscall(NR, 0);
+            frame.ia32 = true;
+            frame.state.rbx = 0x1234_5678_9abc_def0;
+            enter(&mut frame, NR)?;
+            let mut regs = [0u8; 68];
+            if getregset(NT_PRSTATUS, &mut regs) != (Some(0), 68)
+                || w32(&regs, 0) != 0x9abc_def0
+                || w32(&regs, 11) != NR as u32
+                || w32(&regs, 13) != 0x23
+            {
+                return Err("NT_PRSTATUS of an i386 thread is not user_regs_struct32");
+            }
+            regs[0..4].copy_from_slice(&0x1122_3344u32.to_ne_bytes());
+            regs[24..28].copy_from_slice(&(-2i32).to_ne_bytes());
+            let mut full = user_regs_struct::default();
+            if setregset(NT_PRSTATUS, &regs) != (Some(0), 68)
+                || ptrace(PTRACE_GETREGS, SIB_TID, 0, &mut full as *mut _ as u64) != Some(0)
+                || full.rbx != 0x1122_3344
+                || full.rax != (-2i64) as u64
+            {
+                return Err("a write of user_regs_struct32 did not reach the registers");
+            }
+            let desc = UserDesc {
+                entry_number: 12,
+                base_addr: 0x5000,
+                limit: 0xfffff,
+                // seg_32bit, limit_in_pages, useable
+                flags: 1 | 0x10 | 0x40,
+            }
+            .to_bytes();
+            if ptrace(
+                PTRACE_SET_THREAD_AREA,
+                SIB_TID,
+                u64::MAX,
+                desc.as_ptr() as u64,
+            ) != Some(EIO)
+                || ptrace(PTRACE_SET_THREAD_AREA, SIB_TID, 11, desc.as_ptr() as u64) != Some(EINVAL)
+                || ptrace(PTRACE_SET_THREAD_AREA, SIB_TID, 12, desc.as_ptr() as u64) != Some(0)
+            {
+                return Err("PTRACE_SET_THREAD_AREA did not check its slot");
+            }
+            let mut got = [0u8; 16];
+            if ptrace(PTRACE_GET_THREAD_AREA, SIB_TID, 12, got.as_mut_ptr() as u64) != Some(0)
+                || UserDesc::from_bytes(got).base_addr != 0x5000
+                || UserDesc::from_bytes(got).limit != 0xfffff
+            {
+                return Err("PTRACE_GET_THREAD_AREA did not read the descriptor back");
+            }
+            let mut tls = [0u8; 48];
+            if getregset(NT_386_TLS, &mut tls) != (Some(0), 48)
+                || w32(&tls, 0) != 12
+                || w32(&tls, 1) != 0x5000
+                || w32(&tls, 4) != 13
+            {
+                return Err("NT_386_TLS did not show the descriptors");
+            }
+            let mut env = [0u8; 108];
+            if getregset(NT_PRFPREG, &mut env) != (Some(0), 108)
+                || w32(&env, 0) != 0xffff_037f
+                || w32(&env, 2) != 0xffff_ffff
+            {
+                return Err("the i387 NT_PRFPREG is not the converted FXSAVE image");
+            }
+            if setregset(NT_PRFPREG, &env[..100]).0 != Some(EINVAL) {
+                return Err("a part of the i387 regset is not EINVAL");
+            }
+            let mut fx = [0u8; 512];
+            if getregset(NT_PRXFPREG, &mut fx) != (Some(0), 512) || fx[0..2] != [0x7f, 0x03] {
+                return Err("NT_PRXFPREG is not the legacy region");
+            }
+            Ok(())
+        })
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_i386_view);
+
+/// PTRACE_ARCH_PRCTL (`do_arch_prctl_64` on another task): the FS and GS
+/// bases, a selector of 0 with a base set, EPERM past user space, EINVAL for
+/// the options only the system call has.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ptrace_arch_prctl() -> TestResult {
+    use crate::ptrace::{user_regs_struct, PTRACE_ARCH_PRCTL, PTRACE_PEEKUSER};
+    use core::mem::offset_of;
+    const ARCH_SET_GS: u64 = 0x1001;
+    const ARCH_SET_FS: u64 = 0x1002;
+    const ARCH_GET_FS: u64 = 0x1003;
+    const ARCH_GET_CPUID: u64 = 0x1011;
+    with_tracee(|| {
+        trap_seized(0)?;
+        let mut out = 0u64;
+        let mut fs = 1u64;
+        if ptrace(PTRACE_ARCH_PRCTL, SIB_TID, 0x7000_0000, ARCH_SET_FS) != Some(0)
+            || ptrace(
+                PTRACE_ARCH_PRCTL,
+                SIB_TID,
+                &mut out as *mut u64 as u64,
+                ARCH_GET_FS,
+            ) != Some(0)
+            || out != 0x7000_0000
+            || ptrace(
+                PTRACE_PEEKUSER,
+                SIB_TID,
+                offset_of!(user_regs_struct, fs) as u64,
+                &mut fs as *mut u64 as u64,
+            ) != Some(0)
+            || fs != 0
+        {
+            return Err("PTRACE_ARCH_PRCTL did not set and read the FS base");
+        }
+        if ptrace(PTRACE_ARCH_PRCTL, SIB_TID, 1 << 47, ARCH_SET_GS) != Some(EPERM)
+            || ptrace(PTRACE_ARCH_PRCTL, SIB_TID, 0, ARCH_GET_CPUID) != Some(EINVAL)
+        {
+            return Err("PTRACE_ARCH_PRCTL did not refuse a bad base or option");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_arch_prctl);

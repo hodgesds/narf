@@ -349,6 +349,28 @@ static FPU_XSAVE_MASK: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 static FPU_USE_XSAVEOPT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// The components every task's FPU area holds, in the standard format: the
+/// boot-selected `XCR0` mask, or 0 for the `FXSAVE` image of a CPU without a
+/// usable `XSAVE` (Linux `fpu_user_cfg.max_features`, or no `use_xsave()`).
+pub fn task_xfeatures() -> u64 {
+    FPU_XSAVE_MASK.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// `(offset, size)` of component `n` (2..63) in the standard-format `XSAVE`
+/// image (`xstate_offsets[n]`, `xstate_sizes[n]`): CPUID.(0Dh,n).EBX and EAX.
+/// The legacy components are `(0, 160)` for x87 and `(160, 256)` for SSE.
+pub fn component_layout(n: u32) -> (usize, usize) {
+    match n {
+        0 => (0, 160),
+        1 => (160, 256),
+        _ => {
+            // SAFETY: CPUID is always legal; an unsupported sub-leaf is zero.
+            let (size, offset, _, _) = unsafe { cpuid(0x0D, n) };
+            (offset as usize, size as usize)
+        }
+    }
+}
+
 /// Decide the per-task FPU save method. Call ONCE at boot AFTER
 /// [`enable_default`] (which sets `XCR0`) and with `CR4.OSXSAVE` set. Selects
 /// `XSAVE` (recording the enabled-component mask) when the CPU supports it and
