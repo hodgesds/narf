@@ -202,6 +202,38 @@ pub(crate) fn load_file_demand_page(
 
 /// Read `len` bytes of an fd starting at `offset` into a fresh buffer,
 /// zero-padding past EOF (the BSS tail of a file-backed segment).
+/// Whether a destructive `MAP_FIXED` publication must ask `may_split` again
+/// under its VMA transaction, and where a refusal is recorded.
+struct SplitCheck<'a> {
+    destructive_fixed: bool,
+    refused: &'a core::cell::Cell<bool>,
+}
+
+/// Publish the mapping of `[base, base + len)` with `publish` under the VMA
+/// transaction. A destructive `MAP_FIXED` publication first asks again
+/// whether it would cut a mapping that refuses splits, and refuses with
+/// `EINVAL` (`check.refused`) if a CLONE_VM sibling mapped or moved one into
+/// the range's ends since the first check. On success the range's policies
+/// go, as the replaced VMAs' policies went with them and a new VMA has none.
+fn publish_in_transaction<T>(
+    as_ref: &AddressSpace,
+    base: u64,
+    len: u64,
+    check: &SplitCheck<'_>,
+    publish: impl FnOnce() -> Result<T, narf_memory::AddressSpaceError>,
+) -> Result<T, narf_memory::AddressSpaceError> {
+    let id = as_ref.identity();
+    as_ref.with_vma_transaction(|| {
+        if check.destructive_fixed && crate::mapped_file::split_refused(id, base, base + len) {
+            check.refused.set(true);
+            return Err(narf_memory::AddressSpaceError::Overlap);
+        }
+        let published = publish()?;
+        drop_mbind_range(id, base, len);
+        Ok(published)
+    })
+}
+
 pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     const PROT_READ: u32 = 0x1;
     const PROT_WRITE: u32 = 0x2;
@@ -665,15 +697,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // sibling that mapped or moved a perf ring into the range's ends in
     // between has it refused, not cut.
     let refused_split = core::cell::Cell::new(false);
-    let (address_space_id, fixed_base) = (as_ref.identity(), hint);
-    let split_check = || -> Result<(), narf_memory::AddressSpaceError> {
-        if destructive_fixed
-            && crate::mapped_file::split_refused(address_space_id, fixed_base, fixed_base + len)
-        {
-            refused_split.set(true);
-            return Err(narf_memory::AddressSpaceError::Overlap);
-        }
-        Ok(())
+    let split_check = SplitCheck {
+        destructive_fixed,
+        refused: &refused_split,
     };
     let publication_errno = |error: narf_memory::AddressSpaceError| {
         if refused_split.get() {
@@ -751,8 +777,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             }
         }
         let mut unpublished = Some(frames);
-        let mapped = as_ref.with_vma_transaction(|| {
-            split_check()?;
+        let mapped = publish_in_transaction(&as_ref, base, len, &split_check, || {
             let frames = unpublished.take().unwrap_or_default();
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
@@ -847,8 +872,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         .with_memory_type(memory_type),
                     phys,
                 };
-                let mapped = as_ref.with_vma_transaction(|| {
-                    split_check()?;
+                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, || {
                     narf_memory::with_address_space_shared_mapping_transaction(
                         as_ref.identity(),
                         || {
@@ -998,8 +1022,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         .with_memory_type(memory_type),
                     phys,
                 };
-                let publish = || as_ref.with_vma_transaction(|| {
-                    split_check()?;
+                let publish = || publish_in_transaction(&as_ref, base, len, &split_check, || {
                     narf_memory::with_address_space_shared_mapping_transaction(
                         as_ref.identity(),
                         || {
@@ -1126,8 +1149,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         backing
                     },
                 };
-                let mapped = as_ref.with_vma_transaction(|| {
-                    split_check()?;
+                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, || {
                     narf_memory::with_address_space_shared_mapping_transaction(
                         as_ref.identity(),
                         || {
@@ -1466,8 +1488,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         let futex_identity = Some(futex_identity.unwrap_or_else(|| {
             crate::mapped_file::SharedFutexIdentity::of(ops.as_ref())
         }));
-        as_ref.with_vma_transaction(|| {
-            split_check()?;
+        publish_in_transaction(&as_ref, base, len, &split_check, || {
             narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {
                 crate::mapped_file::publish_current_mapping(
                     as_ref.identity(),
@@ -1537,9 +1558,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         })
         .map(|_| ())
     } else if let Some(ops) = private_file_ops.as_ref() {
-        as_ref
-            .with_vma_transaction(|| {
-                split_check()?;
+        publish_in_transaction(&as_ref, base, len, &split_check, || {
                 crate::mapped_file::publish_current_mapping(
                     as_ref.identity(),
                     crate::mapped_file::MappingOwnerRegistration {
@@ -1606,8 +1625,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             })
             .map(|_| ())
     } else if fixed {
-        as_ref.with_vma_transaction(|| {
-            split_check()?;
+        publish_in_transaction(&as_ref, base, len, &split_check, || {
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
                 base,
@@ -1720,6 +1738,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(publication_errno(error)));
         return;
     }
+    // A new VMA has no policy; one the publication helper did not see to
+    // (the anonymous and private-file paths below the VMA transaction).
+    drop_mbind_range(as_ref.identity(), base, len);
     if eager_file_population {
         // One advisory batch claim replaces the per-page demand_alloc_page
         // loop: the batch reports a count, never an error, and a page it

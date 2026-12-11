@@ -4684,6 +4684,20 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
     }
 }
 
+/// The `VM_DONTCOPY` mappings of an address space, which a fork child does
+/// not get, nor their VMA policies (`dup_mmap` skips the VMA before
+/// `vma_dup_policy`).
+pub(crate) fn dont_copy_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
+    existing_mapping_owners(address_space_id).map_or_else(Vec::new, |bucket| {
+        bucket
+            .lock()
+            .iter()
+            .filter(|mapping| mapping.vm_flags.dont_copy)
+            .map(|mapping| (mapping.base, mapping.len))
+            .collect()
+    })
+}
+
 /// `VM_DONTCOPY` ranges a fork child's region copy still holds, keyed by the
 /// child's address-space identity. Memory's fork snapshot copies every
 /// region; [`fork_address_space`] (run from its fork hook while the child is

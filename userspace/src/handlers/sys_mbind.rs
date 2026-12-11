@@ -188,20 +188,8 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
                     .lock()
                     .as_ref()
                     .and_then(|m| m.get(&scope))
-                    .and_then(|ranges| {
-                        ranges
-                            .iter()
-                            .find(|&&(start, len, _)| at >= start && at - start < len)
-                            .map(|&(_, _, policy)| policy)
-                    });
-                let equal = match (current, new_policy) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => {
-                        a.mode == b.mode && a.nodemask == b.nodemask && a.home_node == b.home_node
-                    }
-                    _ => false,
-                };
-                !equal
+                    .and_then(|ranges| mbind_policy_at(ranges, at));
+                !mpol_equal(current, new_policy, allowed)
             });
         let end = refused.map_or(end, |cut| cut.base.max(addr));
         if addr < end {
@@ -209,27 +197,13 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             // slow path before this binding is visible, but cannot skip it after
             // mbind completes. The flag is intentionally never cleared.
             CUSTOM_MEMPOLICY_POSSIBLE.store(true, core::sync::atomic::Ordering::Release);
-            let len = end - addr;
             let mut g = MBIND_TABLE.lock();
             let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
             let ranges = map.entry(scope).or_default();
-            let old = core::mem::take(ranges);
-            for (start, old_len, policy) in old {
-                let old_end = start.saturating_add(old_len);
-                if start >= end || old_end <= addr {
-                    ranges.push((start, old_len, policy));
-                    continue;
-                }
-                if start < addr {
-                    ranges.push((start, addr - start, policy));
-                }
-                if old_end > end {
-                    ranges.push((end, old_end - end, policy));
-                }
-            }
+            mbind_remove_range(ranges, addr, end);
             if let Some(policy) = new_policy {
                 // MPOL_DEFAULT removes the range binding (Linux semantics).
-                ranges.push((addr, len, policy));
+                ranges.push((addr, end - addr, policy));
             }
             ranges.sort_by_key(|&(start, _, _)| start);
         }

@@ -55,6 +55,7 @@ fn brk_core_limited(
     bypass_memlock_limit: bool,
 ) -> u64 {
     let (arena_base, arena_top) = brk_arena(as_ref);
+    let before = as_ref.brk_top().max(arena_base);
     let mut lazy_pages = alloc::vec::Vec::new();
     loop {
         let update = |lazy_pages| {
@@ -75,7 +76,10 @@ fn brk_core_limited(
             update(lazy_pages)
         };
         match result {
-            narf_memory::BrkUpdateResult::Complete(value) => return value,
+            narf_memory::BrkUpdateResult::Complete(value) => {
+                brk_policies(as_ref, before, value);
+                return value;
+            }
             narf_memory::BrkUpdateResult::NeedPages(page_count) => {
                 // Allocate only inert lazy descriptors and do it outside the
                 // IRQ-safe VMA transaction. A CLONE_VM peer may have changed
@@ -88,6 +92,17 @@ fn brk_core_limited(
                 lazy_pages = prepared;
             }
         }
+    }
+}
+
+/// The range policies a moved break leaves: a shrink's unmapped tail took
+/// its VMAs' policies with it, and growth is a new VMA without one (it
+/// merges into a heap VMA only if that has none either, `is_mergeable_vma`).
+fn brk_policies(as_ref: &AddressSpace, before: u64, after: u64) {
+    let page_end = |brk: u64| brk.saturating_add(0xFFF) & !0xFFF;
+    let (low, high) = (page_end(before.min(after)), page_end(before.max(after)));
+    if low < high {
+        drop_mbind_range(as_ref.identity(), low, high - low);
     }
 }
 

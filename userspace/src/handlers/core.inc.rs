@@ -10226,13 +10226,18 @@ pub(crate) fn fork_address_space_mbind_ranges(parent_id: u64, child_id: u64) {
     if parent_id == child_id || !custom_mempolicy_possible() {
         return;
     }
+    // `dup_mmap` duplicates no `VM_DONTCOPY` VMA, so no policy of one.
+    let dont_copy = crate::mapped_file::dont_copy_ranges(parent_id);
     let mut table = MBIND_TABLE.lock();
     let Some(map) = table.as_mut() else {
         return;
     };
-    let Some(inherited) = map.get(&parent_id).cloned() else {
+    let Some(mut inherited) = map.get(&parent_id).cloned() else {
         return;
     };
+    for (base, len) in dont_copy {
+        mbind_remove_range(&mut inherited, base, base.saturating_add(len));
+    }
     map.insert(child_id, inherited);
 }
 
@@ -10543,6 +10548,18 @@ pub fn __test_mbind_range_count(scope: u64) -> usize {
         .unwrap_or(0)
 }
 
+/// Test accessor: the mode (with flags) and nodemask of the range policy at
+/// `at` in `scope`.
+#[doc(hidden)]
+pub fn __test_mbind_policy_at(scope: u64, at: u64) -> Option<(u32, u64)> {
+    MBIND_TABLE
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&scope))
+        .and_then(|ranges| mbind_policy_at(ranges, at))
+        .map(|policy| (policy.mode, policy.nodemask))
+}
+
 /// Test accessor: the scope `mbind` would record under right now.
 #[doc(hidden)]
 pub fn __test_mbind_scope() -> u64 {
@@ -10568,6 +10585,155 @@ pub(crate) fn mempolicy_fork(parent_task: u64, child_task: u64) {
         return;
     };
     map.insert(child_task, inherited);
+}
+
+/// Linux's `__mpol_equal` for two range policies, `None` being a VMA with
+/// no `vm_policy` (`MPOL_DEFAULT`, which `mpol_equal` finds equal only to
+/// itself): the mode, the mode flags (`MPOL_F_STATIC_NODES`,
+/// `MPOL_F_RELATIVE_NODES`, `MPOL_F_NUMA_BALANCING`), the home node, the
+/// user's nodemask when a static or relative flag keeps it
+/// (`mpol_store_user_nodemask`), and the nodes the policy uses for every
+/// mode but `MPOL_LOCAL`. Those nodes are what `mpol_set_nodemask` makes of
+/// the user's mask against `allowed`, the caller's cpuset: one node for
+/// `MPOL_PREFERRED` (`mpol_new_preferred`), the mask otherwise. A
+/// `MPOL_PREFERRED` policy without nodes is `MPOL_LOCAL` (`mpol_new`).
+fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) -> bool {
+    let (a, b) = match (a, b) {
+        (None, None) => return true,
+        (Some(a), Some(b)) => (a, b),
+        _ => return false,
+    };
+    let mode = |policy: StoredPolicy| match policy.mode & !MPOL_MODE_FLAGS {
+        narf_memory::MPOL_PREFERRED if policy.nodemask == 0 => narf_memory::MPOL_LOCAL,
+        mode => mode,
+    };
+    let flags = |policy: StoredPolicy| policy.mode & MPOL_MODE_FLAGS;
+    if mode(a) != mode(b) || flags(a) != flags(b) || a.home_node != b.home_node {
+        return false;
+    }
+    if flags(a) & (MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES) != 0 && a.nodemask != b.nodemask {
+        return false;
+    }
+    let nodes = |policy: StoredPolicy| {
+        let nodes = mpol_effective_nodemask(policy, allowed);
+        if mode(policy) == narf_memory::MPOL_PREFERRED {
+            nodes & nodes.wrapping_neg()
+        } else {
+            nodes
+        }
+    };
+    mode(a) == narf_memory::MPOL_LOCAL || nodes(a) == nodes(b)
+}
+
+/// The range policy at `at` in `ranges`.
+fn mbind_policy_at(ranges: &[(u64, u64, StoredPolicy)], at: u64) -> Option<StoredPolicy> {
+    ranges
+        .iter()
+        .find(|&&(start, len, _)| at >= start && at - start < len)
+        .map(|&(_, _, policy)| policy)
+}
+
+/// Take `[start, end)` out of `ranges`, cutting the entries it overlaps.
+fn mbind_remove_range(ranges: &mut alloc::vec::Vec<(u64, u64, StoredPolicy)>, start: u64, end: u64) {
+    if !ranges
+        .iter()
+        .any(|&(range_start, len, _)| range_start < end && start < range_start.saturating_add(len))
+    {
+        return;
+    }
+    let old = core::mem::take(ranges);
+    for (range_start, len, policy) in old {
+        let range_end = range_start.saturating_add(len);
+        if range_start >= end || range_end <= start {
+            ranges.push((range_start, len, policy));
+            continue;
+        }
+        if range_start < start {
+            ranges.push((range_start, start - range_start, policy));
+        }
+        if range_end > end {
+            ranges.push((end, range_end - end, policy));
+        }
+    }
+}
+
+/// A VMA's policy goes with it (`vma_close` → `mpol_put`), and a new VMA has
+/// none: drop the range policies of `[base, base + len)` of an address space
+/// after an unmap, a replacing `MAP_FIXED` or `SHM_REMAP` mapping, or a new
+/// mapping there. The caller holds the VMA transaction where it can.
+pub(crate) fn drop_mbind_range(address_space_id: u64, base: u64, len: u64) {
+    if !custom_mempolicy_possible() || len == 0 {
+        return;
+    }
+    if let Some(ranges) = MBIND_TABLE
+        .lock()
+        .as_mut()
+        .and_then(|m| m.get_mut(&address_space_id))
+    {
+        mbind_remove_range(ranges, base, base.saturating_add(len));
+    }
+}
+
+/// The range policies through an `mremap` that made `[old_addr, old_addr +
+/// old_len)` into `[destination, destination + new_len)`, as Linux's VMA
+/// policies go: a shrink drops the tail's; growth in place extends the
+/// VMA, so the grown part takes the policy at the old end (`vma_expand`); a
+/// move copies the source's policies to the destination (`copy_vma` →
+/// `vma_dup_policy`), the grown part again taking the old end's, drops
+/// whatever the destination had (`do_munmap` of a `MREMAP_FIXED` target),
+/// and drops the source's unless `MREMAP_DONTUNMAP` keeps the source VMA or
+/// `old_len == 0` duplicated a shared one. The caller holds the VMA
+/// transaction.
+pub(crate) fn mremap_mbind_ranges(
+    address_space_id: u64,
+    old_addr: u64,
+    old_len: u64,
+    new_len: u64,
+    keep_source: bool,
+    destination: u64,
+) {
+    if !custom_mempolicy_possible() {
+        return;
+    }
+    let mut table = MBIND_TABLE.lock();
+    let Some(ranges) = table.as_mut().and_then(|m| m.get_mut(&address_space_id)) else {
+        return;
+    };
+    let old_end = old_addr.saturating_add(old_len);
+    // The policy of the VMA's last byte, which a grown VMA extends; that of
+    // the VMA at `old_addr` for a duplicated shared mapping.
+    let tail = mbind_policy_at(ranges, old_end.saturating_sub(1).max(old_addr));
+    if destination == old_addr {
+        if new_len < old_len {
+            mbind_remove_range(ranges, old_addr + new_len, old_end);
+        } else if new_len > old_len {
+            mbind_remove_range(ranges, old_end, old_addr + new_len);
+            if let Some(policy) = tail {
+                ranges.push((old_end, new_len - old_len, policy));
+            }
+        }
+    } else {
+        let kept = old_len.min(new_len);
+        let copied: alloc::vec::Vec<_> = ranges
+            .iter()
+            .filter_map(|&(start, len, policy)| {
+                let from = start.max(old_addr);
+                let to = start.saturating_add(len).min(old_addr + kept);
+                (from < to).then(|| (destination + (from - old_addr), to - from, policy))
+            })
+            .collect();
+        if !keep_source && old_len != 0 {
+            mbind_remove_range(ranges, old_addr, old_end);
+        }
+        mbind_remove_range(ranges, destination, destination.saturating_add(new_len));
+        ranges.extend(copied);
+        if new_len > kept {
+            if let Some(policy) = tail {
+                ranges.push((destination + kept, new_len - kept, policy));
+            }
+        }
+    }
+    ranges.sort_by_key(|&(start, _, _)| start);
 }
 
 /// Retire an address space's `mbind` range policies. Called from the same

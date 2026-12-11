@@ -47,20 +47,6 @@ pub(crate) fn sys_set_mempolicy_home_node(ctx: &mut dyn TrapContext) {
     });
 }
 
-/// The policy `[start, end)`'s first byte at `at` has, if any.
-fn policy_at(scope: u64, at: u64) -> Option<StoredPolicy> {
-    MBIND_TABLE
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&scope))
-        .and_then(|ranges| {
-            ranges
-                .iter()
-                .find(|&&(range_start, len, _)| at >= range_start && at - range_start < len)
-                .map(|&(_, _, policy)| policy)
-        })
-}
-
 /// Linux's VMA walk: a VMA without a policy is passed over; one whose
 /// policy is not `MPOL_BIND` or `MPOL_PREFERRED_MANY` stops the walk with
 /// `EOPNOTSUPP`, those before it changed; any other takes the home node
@@ -82,7 +68,11 @@ fn set_home_node(scope: u64, start: u64, end: u64, home_node: u32) -> i64 {
         .flatten()
         .map(|cut| cut.base.max(start))
         .find(|&at| {
-            policy_at(scope, at)
+            MBIND_TABLE
+                .lock()
+                .as_ref()
+                .and_then(|m| m.get(&scope))
+                .and_then(|ranges| mbind_policy_at(ranges, at))
                 .is_some_and(|policy| takes_home(&policy) && policy.home_node != home_node)
         });
     let walk_end = refused.unwrap_or(end);

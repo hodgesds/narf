@@ -2099,6 +2099,24 @@ pages are not sampled; allocation failure restores the original mapping.
 `mbind(MPOL_MF_MOVE)` immediately conforms resident private pages in the
 range, `MPOL_MF_STRICT` reports remaining misplacement as `EIO`, and
 `MPOL_MF_MOVE_ALL` requires authority NARF does not grant ambiently.
+A range policy is Linux's `vma->vm_policy` and lives as long as the VMA
+under it: `munmap`, `shmdt`, a `brk` shrink and a `mremap` shrink drop the
+policy of what they unmap; every new mapping (`mmap`, including a
+replacing `MAP_FIXED`, `shmat`, `brk` growth) starts without one; `mremap`
+carries a moved VMA's policies to the new place (`copy_vma` →
+`vma_dup_policy`), keeps the source's under `MREMAP_DONTUNMAP`, and gives
+the grown part of a VMA the policy of its old end (`vma_expand`); a fork
+child gets no policy of a `VM_DONTCOPY` mapping. Those changes are made under
+the VMA transaction of the change, or right after an `mmap` that publishes
+outside it. `mbind` leaves a range whose policy `mpol_equal` finds equal to
+the new one unchanged, which matters for a mapping that refuses splits:
+`__mpol_equal` compares the mode, the mode flags, the home node, the user's
+nodemask under `MPOL_F_STATIC_NODES` or `MPOL_F_RELATIVE_NODES`, and, for
+every mode but `MPOL_LOCAL`, the nodes in use (the user's mask against the
+caller's cpuset, its first node for `MPOL_PREFERRED`); `MPOL_PREFERRED`
+without nodes is `MPOL_LOCAL`. Unlike Linux, `mbind` of a range with no
+mapping records a policy there (`EFAULT` in Linux); the next mapping made
+there drops it.
 `set_mempolicy_home_node(2)` updates the distance anchor of existing
 MPOL_BIND or MPOL_PREFERRED_MANY ranges and returns `ENOENT` when no
 eligible policy overlaps. As Linux's VMA walk, it stops with `EOPNOTSUPP` at

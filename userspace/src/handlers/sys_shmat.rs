@@ -238,6 +238,9 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
                     )?;
                 }
             }
+            // A new VMA has no policy; what SHM_REMAP replaced took its
+            // own with it.
+            drop_mbind_range(as_ref.identity(), base, map_len);
             Ok(map_len)
         })
     });

@@ -349,17 +349,32 @@ fn split_refusal(
 }
 
 #[allow(clippy::too_many_arguments)]
-/// The VMA transaction an `mremap` runs in. One that may move a mapping
-/// that refuses splits also holds the lock `mprotect` checks for such
-/// mappings under ([`crate::mapped_file::with_unsplittable_lock`]), so a ring
-/// cannot move into the ends of a range `mprotect` has cleared.
-fn mremap_transaction<R>(as_ref: &AddressSpace, flags: u64, body: impl FnOnce() -> R) -> R {
-    if flags & (MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
-        crate::mapped_file::with_unsplittable_lock(as_ref.identity(), || {
-            as_ref.with_vma_transaction(body)
+/// The VMA transaction an `mremap` of `[old_addr, old_addr + old_len)` to
+/// `new_len` runs in. One that may move a mapping that refuses splits also
+/// holds the lock `mprotect` checks for such mappings under
+/// ([`crate::mapped_file::with_unsplittable_lock`]), so a ring cannot move
+/// into the ends of a range `mprotect` has cleared. On success the range
+/// policies follow the VMAs to `destination` of the result
+/// ([`mremap_mbind_ranges`]) before the transaction ends.
+fn mremap_transaction<T>(
+    as_ref: &AddressSpace,
+    (old_addr, old_len, new_len, flags): (u64, u64, u64, u64),
+    body: impl FnOnce() -> Result<T, i64>,
+    destination: impl FnOnce(&T) -> u64,
+) -> Result<T, i64> {
+    let id = as_ref.identity();
+    let transaction = || {
+        as_ref.with_vma_transaction(|| {
+            let moved = body()?;
+            let keep_source = flags & MREMAP_DONTUNMAP != 0;
+            mremap_mbind_ranges(id, old_addr, old_len, new_len, keep_source, destination(&moved));
+            Ok(moved)
         })
+    };
+    if flags & (MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
+        crate::mapped_file::with_unsplittable_lock(id, transaction)
     } else {
-        as_ref.with_vma_transaction(body)
+        transaction()
     }
 }
 
@@ -395,7 +410,10 @@ fn mremap_core_limited(
         // admission, target replacement, and relocation share one VMA
         // transaction, so EAGAIN leaves the target untouched.
         let mut shared_owner_managed = false;
-        let moved = mremap_transaction(as_ref, flags, || {
+        let moved = mremap_transaction(
+            as_ref,
+            (old_addr, old_len, new_len, flags),
+            || {
             // Keep source lookup and every mutation under one Linux-style
             // mmap-write transaction. A CLONE_VM peer cannot replace the VMA
             // between validation and the fixed punch.
@@ -538,7 +556,9 @@ fn mremap_core_limited(
                 }
                 mremap_memory_errno(failure.error)
             })
-        });
+            },
+            |_| new_addr,
+        );
         match moved {
             Ok(eager_range) => {
                 if !shared_owner_managed {
@@ -562,7 +582,10 @@ fn mremap_core_limited(
     let shm_transaction = shm_mapping_transaction(as_key);
     let _shm_guard = shm_transaction.lock();
 
-    let moved = mremap_transaction(as_ref, flags, || {
+    let moved = mremap_transaction(
+        as_ref,
+        (old_addr, old_len, new_len, flags),
+        || {
         // NARF's region table is the VMA authority. Keep source validation and
         // every accepted operation atomic with CLONE_VM peers.
         let old_end = old_addr.checked_add(old_len).ok_or(EFAULT)?;
@@ -870,7 +893,9 @@ fn mremap_core_limited(
             _ => ENOMEM,
         })?;
         Ok((destination, eager_range))
-    })?;
+        },
+        |&(destination, _)| destination,
+    )?;
     as_ref.finish_relocation_population(moved.1);
     Ok(moved.0)
 }

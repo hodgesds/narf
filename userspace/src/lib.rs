@@ -197,6 +197,7 @@ mod abi_itimer_tests;
 mod abi_kallsyms_tests;
 mod abi_kill_permission_tests;
 mod abi_lookup_error_tests;
+mod abi_mbind_vma_tests;
 mod abi_mem2_tests;
 mod abi_mem_tests;
 mod abi_misc_tests;
