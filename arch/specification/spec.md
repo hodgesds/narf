@@ -586,7 +586,7 @@ pub fn pmu::last_overflow_period(cpu: usize, counter: usize) -> u64; // counter 
 pub unsafe fn pmu::handle_sampling_overflow_slots() -> u32; // GP bits 0-7, fixed N bit 8+N
 // The RDPMC index of a live counter (Linux `hwc->event_base_rdpmc`, and
 // `INTEL_PMC_FIXED_RDPMC_METRICS` for a PERF_METRICS field): GP N = N, fixed
-// N = N | 1 << 30, metrics = 1 << 30 | 1 << 29.
+// N = N | 1 << 30, metrics = 1 << 29.
 #[cfg(target_arch = "x86_64")]
 pub const fn pmu::rdpmc_index(counter: &pmu::PmuCounter) -> u32;
 // Linux `perf_clear_dirty_counters`: `release` marks the counter it frees

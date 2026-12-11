@@ -1977,8 +1977,9 @@ pub const fn rdpmc_index(counter: &PmuCounter) -> u32 {
 /// Linux `INTEL_PMC_FIXED_RDPMC_BASE`: `RDPMC` ECX bit 30 selects a fixed
 /// counter.
 pub const INTEL_PMC_FIXED_RDPMC_BASE: u32 = 1 << 30;
-/// Linux `INTEL_PMC_FIXED_RDPMC_METRICS`: `RDPMC` of IA32_PERF_METRICS.
-pub const INTEL_PMC_FIXED_RDPMC_METRICS: u32 = INTEL_PMC_FIXED_RDPMC_BASE | (1 << 29);
+/// Linux `INTEL_PMC_FIXED_RDPMC_METRICS`: `RDPMC` of IA32_PERF_METRICS,
+/// ECX bit 29 alone (`icl_update_topdown_event` reads it so).
+pub const INTEL_PMC_FIXED_RDPMC_METRICS: u32 = 1 << 29;
 
 /// Linux `perf_clear_dirty_counters`: zero every counter an event left on
 /// this CPU that no event holds now, so that a task allowed to `RDPMC`
@@ -2727,7 +2728,7 @@ pub mod tests {
                 CounterKind::Metric,
                 INTEL_PMC_IDX_METRIC_BASE + 1,
                 48,
-            )) != (1 << 30) | (1 << 29)
+            )) != 1 << 29
         {
             return TestResult::Fail("RDPMC index");
         }

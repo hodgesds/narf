@@ -2874,10 +2874,15 @@ impl PerfEventFile {
         };
         #[cfg(target_arch = "x86_64")]
         {
-            if self.sample_period.load(Ordering::Acquire) != 0 {
+            let period = self.sample_period.load(Ordering::Acquire);
+            if period != 0 {
+                // x86_perf_event_update of a sampling counter: what it
+                // counted since its last (re)load, as `retire_slot` folds
+                // it; each period that ran out is folded with its sample.
                 // SAFETY: the slot is a live counter of this CPU; the lock
                 // keeps it installed and interrupts masked.
-                return unsafe { narf_arch::x86_64::pmu::read(&slot.counter) };
+                return unsafe { narf_arch::x86_64::pmu::sampling_residual(&slot.counter, period) }
+                    .unwrap_or(0);
             }
             if let Some(leader) = self.topdown_leader() {
                 let (last_slots, last_metrics) = *leader.topdown_saved.lock();
@@ -3645,26 +3650,29 @@ impl PerfEventFile {
     /// `x86_pmu_event_idx` and `hw.prev_count` of the counter the event is
     /// ACTIVE on, for a counting event. A sampling event's page shows no
     /// counter: NARF reloads it in the PMI, where `x86_perf_event_set_period`
-    /// would refresh the page. Topdown events read through PERF_METRICS.
+    /// would refresh the page.
+    ///
+    /// A PERF_METRICS field reads as `INTEL_PMC_FIXED_RDPMC_METRICS + 1`
+    /// and a topdown slots event as fixed counter 3; Linux sets no
+    /// `prev_count` for either (`icl_set_topdown_event_period` loads no
+    /// period). NARF's slots counter starts from the pair it saved, so the
+    /// slots event's `offset` is its count less that saved slots value.
     #[cfg(target_arch = "x86_64")]
     fn rdpmc_slot(&self, state: &SchedState<ArchCounter>) -> Option<(u32, u64)> {
-        if !self.user_read_cnt()
-            || self.sample_period.load(Ordering::Acquire) != 0
-            || self.topdown_group.load(Ordering::Acquire)
-        {
+        if !self.user_read_cnt() || self.sample_period.load(Ordering::Acquire) != 0 {
             return None;
         }
-        state
-            .slots
-            .iter()
-            .flatten()
-            .find(|slot| slot.metric.is_none())
-            .map(|slot| {
-                (
-                    narf_arch::x86_64::pmu::rdpmc_index(&slot.counter) + 1,
-                    slot.prev,
-                )
-            })
+        let slot = state.slots.iter().flatten().next()?;
+        let prev = if slot.metric.is_some() {
+            0
+        } else if self.topdown_group.load(Ordering::Acquire) {
+            // A leaf lock, taken after this event's `sched` as the live
+            // read does.
+            self.topdown_saved.lock().0
+        } else {
+            slot.prev
+        };
+        Some((narf_arch::x86_64::pmu::rdpmc_index(&slot.counter) + 1, prev))
     }
 
     /// `x86_pmu_start` / `x86_pmu_del`: the page after the event's counter

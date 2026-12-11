@@ -2527,7 +2527,12 @@ Linux's `PERF_EVENT_FLAG_USER_READ_CNT`, decided once at open as
 while a counting event is ACTIVE, `index` is its `RDPMC` index plus one and
 `offset` is the folded count less the counter's raw value at its last fold
 (`event->count - hw.prev_count`); otherwise `index` is 0 and `offset` the
-count. Each `mmap` of such a ring is one VMA owner (`perf_mmap.rs`
+count. A topdown metric event's `index` is `INTEL_PMC_FIXED_RDPMC_METRICS`
+(bit 29) plus one with `offset` its count, and a topdown slots event's is
+fixed counter 3's with `offset` its count less the slots value its group
+saved (Linux sets no `prev_count` for either). A sampling event's page names
+no counter: NARF reloads it in the PMI without the page update
+`x86_perf_event_set_period` makes there. Each `mmap` of such a ring is one VMA owner (`perf_mmap.rs`
 `VmaRef`) whose making is `pmu->event_mapped` and whose drop, once its last
 piece is unmapped, is `pmu->event_unmapped` (`perf_rdpmc.rs`): they count
 the mapping address space's `perf_rdpmc_allowed`, and while that is not
