@@ -1452,26 +1452,90 @@ pub(crate) fn cpu_running_task(cpu: CpuId) -> bool {
 /// the run-queue (the slot has been popped and isn't visible to
 /// `address_space_of` during the poll body). Cleared on the way out.
 /// Per-CPU for the same reason as `CURRENT_TASK`.
+///
+/// `identity` mirrors the published address space's
+/// [`AddressSpace::identity`] (0 for none) for readers that may not take
+/// the lock or clone the `Arc`: the task-switch hooks, like Linux's
+/// `switch_mm_irqs_off` reading `cpu_tlbstate.loaded_mm`. Every guard stores
+/// it before the lock is released, so it changes only with the slot.
 #[repr(align(64))]
-struct ActiveUserAsCell(narf_lib::sync::IrqSafeSpinLock<Option<Arc<AddressSpace>>>);
+struct ActiveUserAsCell {
+    slot: narf_lib::sync::IrqSafeSpinLock<Option<Arc<AddressSpace>>>,
+    identity: AtomicU64,
+}
 
-impl core::ops::Deref for ActiveUserAsCell {
-    type Target = narf_lib::sync::IrqSafeSpinLock<Option<Arc<AddressSpace>>>;
+impl ActiveUserAsCell {
+    const fn new() -> Self {
+        Self {
+            slot: narf_lib::sync::IrqSafeSpinLock::new(None),
+            identity: AtomicU64::new(0),
+        }
+    }
 
+    #[inline]
+    fn lock(&self) -> ActiveUserAsGuard<'_> {
+        ActiveUserAsGuard {
+            guard: self.slot.lock(),
+            identity: &self.identity,
+        }
+    }
+}
+
+/// The lock of an [`ActiveUserAsCell`]; republishes the cell's identity on
+/// release.
+struct ActiveUserAsGuard<'a> {
+    guard: narf_lib::sync::IrqSafeSpinLockGuard<'a, Option<Arc<AddressSpace>>>,
+    identity: &'a AtomicU64,
+}
+
+impl core::ops::Deref for ActiveUserAsGuard<'_> {
+    type Target = Option<Arc<AddressSpace>>;
+
+    #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for ActiveUserAsGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for ActiveUserAsGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Runs before the `guard` field releases the lock.
+        let identity = self.guard.as_ref().map_or(0, |space| space.identity());
+        if self.identity.load(Ordering::Relaxed) != identity {
+            self.identity.store(identity, Ordering::Release);
+        }
     }
 }
 
 static ACTIVE_USER_AS: [ActiveUserAsCell; narf_lib::percpu::MAX_CPUS] = {
-    const EMPTY: ActiveUserAsCell = ActiveUserAsCell(narf_lib::sync::IrqSafeSpinLock::new(None));
+    const EMPTY: ActiveUserAsCell = ActiveUserAsCell::new();
     [EMPTY; narf_lib::percpu::MAX_CPUS]
 };
 
 /// This CPU's active-user-AS cell.
 #[inline]
-fn active_user_as_slot() -> &'static narf_lib::sync::IrqSafeSpinLock<Option<Arc<AddressSpace>>> {
-    &ACTIVE_USER_AS[narf_lib::percpu::current_cpu()].0
+fn active_user_as_slot() -> &'static ActiveUserAsCell {
+    &ACTIVE_USER_AS[narf_lib::percpu::current_cpu()]
+}
+
+/// [`AddressSpace::identity`] of the address space published as active on
+/// `cpu`, 0 for none or for a CPU out of range. Lock-free; the value can
+/// change as soon as it is read, so a caller deciding per-CPU state from it
+/// must pair the read with an interrupt to `cpu` from whoever changes what
+/// it decided on (Linux `mm_cpumask` + `on_each_cpu_mask`).
+#[inline]
+pub fn active_user_as_identity(cpu: usize) -> u64 {
+    ACTIVE_USER_AS
+        .get(cpu)
+        .map_or(0, |cell| cell.identity.load(Ordering::Acquire))
 }
 
 /// Read the currently-polling task's id on this CPU. Returns
