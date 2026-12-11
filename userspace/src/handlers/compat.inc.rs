@@ -16744,6 +16744,32 @@ pub(crate) fn task_is_exiting(task: u64) -> bool {
 ///
 /// The caller has already set the syscall's return value to its number
 /// (`syscall_rollback`).
+/// `force_sig_fault(SIGTRAP, code, addr)` for the running thread `task`, with
+/// `errno` in `si_errno` (`force_sig_ptrace_errno_trap`): a trap the kernel
+/// makes for a debugger, such as `user_single_step_report` at a stepped
+/// system call's exit or a hardware breakpoint. Like Linux's
+/// `force_sig_info_to_task`, a blocked or ignored SIGTRAP is unblocked and set
+/// to its default first. A `code` of 0 (`SI_USER`) has no address.
+pub(crate) fn force_sigtrap(task: u64, code: i32, errno: i32, addr: u64) {
+    const SIGTRAP: u32 = 5;
+    let _ = force_sig_action(task, SIGTRAP, false);
+    let mut raw = [0u8; 48];
+    raw[0..4].copy_from_slice(&(SIGTRAP as i32).to_ne_bytes());
+    raw[4..8].copy_from_slice(&errno.to_ne_bytes());
+    raw[8..12].copy_from_slice(&code.to_ne_bytes());
+    if code > 0 {
+        raw[16..24].copy_from_slice(&addr.to_ne_bytes());
+    }
+    let info = QueuedSiginfo {
+        code,
+        value: 0,
+        pid: 0,
+        uid: 0,
+        extra: SiginfoExtra::Raw(raw),
+    };
+    let _ = raise_thread_signal(task, SIGTRAP, GroupSigInfo::Queued(info));
+}
+
 pub(crate) fn force_sigsys_seccomp(
     ctx: &mut dyn TrapContext,
     task: u64,

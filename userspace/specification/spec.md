@@ -1704,7 +1704,15 @@ arguments in ebx, ecx, edx, esi, edi and ebp), and the arm64 `svc`. Each call
 has one entry and one exit stop: a call that sleeps and runs again inside the
 kernel shows neither twice, while one that a signal interrupts shows at its
 exit stop the restart errno (`-ERESTARTSYS` and the like) with the instruction
-pointer past the call, and its restart is a new call.
+pointer past the call, and its restart is a new call. `PTRACE_SYSEMU` (and
+`PTRACE_SYSEMU_SINGLESTEP`) stops each call at its entry and does not make it,
+with no exit stop; `PTRACE_SET_SYSCALL_INFO` changes the call and its arguments
+at an entry or seccomp stop, or the return value at an exit stop, for a
+`struct ptrace_syscall_info` of the stop's op with `flags` and `reserved` 0
+(`EINVAL`) and a number that is an int (`ERANGE`). A step over a system call
+traps at its exit, as the hardware's trap is lost in the kernel: SIGTRAP
+`TRAP_BRKPT` at the next instruction on x86_64 (not under `PTRACE_SYSEMU`), a
+kernel SIGTRAP (`SI_USER`) on arm64.
 Registers that a tracer writes in a trap (`PTRACE_SETREGS`, `PTRACE_POKEUSER`,
 `PTRACE_SETREGSET`) are the ones the thread goes on with: it loads them into
 the frame it returns through as it leaves the trap, on its own kernel stack or

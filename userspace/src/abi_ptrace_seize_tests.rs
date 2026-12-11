@@ -22,7 +22,7 @@ use crate::ptrace::{
     PTRACE_ATTACH, PTRACE_CONT, PTRACE_GETEVENTMSG, PTRACE_GETSIGINFO, PTRACE_GETSIGMASK,
     PTRACE_GET_SYSCALL_INFO, PTRACE_INTERRUPT, PTRACE_LISTEN, PTRACE_O_EXITKILL,
     PTRACE_O_TRACESYSGOOD, PTRACE_PEEKSIGINFO, PTRACE_PEEKSIGINFO_SHARED, PTRACE_SEIZE,
-    PTRACE_SETSIGINFO, PTRACE_SETSIGMASK, PTRACE_SYSCALL,
+    PTRACE_SETSIGINFO, PTRACE_SETSIGMASK, PTRACE_SINGLESTEP, PTRACE_SYSCALL,
 };
 
 const SIGKILL: u32 = 9;
@@ -1359,3 +1359,136 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_ptrace_tracer_of_a_thread_sees_continued
 );
+
+/// The numbers of two system calls with no arguments: getpid and getuid.
+#[cfg(target_arch = "x86_64")]
+const CALLS: (u64, u64) = (39, 102);
+#[cfg(not(target_arch = "x86_64"))]
+const CALLS: (u64, u64) = (172, 174);
+
+/// `ptrace_syscall_info.op` of a syscall-entry stop.
+const SYSCALL_INFO_ENTRY: u8 = 1;
+
+/// PTRACE_SYSEMU: the next system call stops at its entry and is not made
+/// (`syscall_trace_enter` returns -1 under `SYSCALL_WORK_SYSCALL_EMU`), and
+/// its exit has no stop.
+fn smoke_abi_ptrace_sysemu_skips_the_call() -> TestResult {
+    use crate::ptrace::{Entry, PTRACE_SYSEMU};
+    let (nr, _) = CALLS;
+    with_tracee(|| {
+        trap_seized(PTRACE_O_TRACESYSGOOD)?;
+        resume(PTRACE_SYSEMU)?;
+        let mut frame = RegFrame::syscall(nr, 1);
+        set_task(SIB_TASK);
+        let entry = crate::ptrace::syscall_entry(&mut frame, nr, false);
+        set_task(FAKE_TASK);
+        if entry != Entry::Skip || !crate::ptrace::is_task_ptrace_stopped(SIB_TASK) {
+            return Err("PTRACE_SYSEMU did not stop at the entry and skip the call");
+        }
+        if syscall_info()?.0 != SYSCALL_INFO_ENTRY {
+            return Err("the PTRACE_SYSEMU stop is not a syscall-entry stop");
+        }
+        resume(PTRACE_SYSEMU)?;
+        set_task(SIB_TASK);
+        crate::ptrace::syscall_exit(&mut frame, nr, None);
+        set_task(FAKE_TASK);
+        if crate::ptrace::is_task_ptrace_stopped(SIB_TASK) {
+            return Err("PTRACE_SYSEMU stopped at the exit of the call");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_sysemu_skips_the_call);
+
+/// PTRACE_SET_SYSCALL_INFO: at an entry stop the call and its arguments, at an
+/// exit stop the return value; the op must be the stop's, `flags` and
+/// `reserved` 0 and the size whole (`EINVAL`), the number an int (`ERANGE`).
+fn smoke_abi_ptrace_set_syscall_info() -> TestResult {
+    use crate::ptrace::{Entry, PTRACE_SET_SYSCALL_INFO};
+    let (nr, other) = CALLS;
+    let set = |info: &[u8; 88], size: u64| {
+        ptrace(PTRACE_SET_SYSCALL_INFO, SIB_TID, size, info.as_ptr() as u64)
+    };
+    let entry_info = |op: u8, value: u64, arg0: u64| {
+        let mut info = [0u8; 88];
+        info[0] = op;
+        info[24..32].copy_from_slice(&value.to_ne_bytes());
+        info[32..40].copy_from_slice(&arg0.to_ne_bytes());
+        info
+    };
+    with_tracee(|| {
+        trap_seized(PTRACE_O_TRACESYSGOOD)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(nr, 1);
+        enter(&mut frame, nr)?;
+        let mut info = entry_info(SYSCALL_INFO_ENTRY, other, 7);
+        if set(&info, 80) != Some(EINVAL) {
+            return Err("a short ptrace_syscall_info is not EINVAL");
+        }
+        info[2] = 1;
+        if set(&info, 88) != Some(EINVAL) {
+            return Err("flags in ptrace_syscall_info are not EINVAL");
+        }
+        if set(&entry_info(SYSCALL_INFO_EXIT, 0, 0), 88) != Some(EINVAL) {
+            return Err("an op that is not the stop's is not EINVAL");
+        }
+        if set(&entry_info(SYSCALL_INFO_ENTRY, 1 << 32, 0), 88) != Some(ERANGE) {
+            return Err("a number that is not an int is not ERANGE");
+        }
+        if set(&entry_info(SYSCALL_INFO_ENTRY, other, 7), 88) != Some(0) {
+            return Err("PTRACE_SET_SYSCALL_INFO failed at the entry stop");
+        }
+        if leave_entry(&mut frame, nr, PTRACE_SYSCALL)? != Entry::Run(other)
+            || frame.args().arg0 != 7
+        {
+            return Err("the thread did not make the call PTRACE_SET_SYSCALL_INFO set");
+        }
+        frame.ret = Some(SyscallReturn::ok(1));
+        set_task(SIB_TASK);
+        crate::ptrace::syscall_exit(&mut frame, other, None);
+        set_task(FAKE_TASK);
+        if set(&entry_info(SYSCALL_INFO_EXIT, 42, 0), 88) != Some(0) {
+            return Err("PTRACE_SET_SYSCALL_INFO failed at the exit stop");
+        }
+        leave(&mut frame, PTRACE_CONT)?;
+        if frame.ret.map(|r| r.value) != Some(42) {
+            return Err("the call did not return what PTRACE_SET_SYSCALL_INFO set");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_set_syscall_info);
+
+/// A step over a system call traps at its exit (`user_single_step_report`):
+/// SIGTRAP `TRAP_BRKPT` at the next instruction on x86_64, the generic
+/// `SI_USER` SIGTRAP on arm64.
+fn smoke_abi_ptrace_step_over_a_syscall_traps() -> TestResult {
+    let (nr, _) = CALLS;
+    with_tracee(|| {
+        trap_seized(0)?;
+        resume(PTRACE_SINGLESTEP)?;
+        let mut frame = RegFrame::syscall(nr, 0);
+        set_task(SIB_TASK);
+        let _ = crate::ptrace::syscall_entry(&mut frame, nr, false);
+        crate::ptrace::syscall_exit(&mut frame, nr, None);
+        set_task(FAKE_TASK);
+        if signal_pending_of(SIB_TASK) & sig_bit(SIGTRAP) == 0 {
+            return Err("the step over a system call did not trap");
+        }
+        if !run(SIB_TASK) || !crate::ptrace::is_task_ptrace_stopped(SIB_TASK) {
+            return Err("the step's SIGTRAP did not stop the tracee");
+        }
+        let info = siginfo(SIB_TID)?;
+        #[cfg(target_arch = "x86_64")]
+        let want = (1, 0x40_1000u64);
+        #[cfg(not(target_arch = "x86_64"))]
+        let want = (0, 0u64);
+        let mut addr = [0u8; 8];
+        addr.copy_from_slice(&info[16..24]);
+        if word(&info, 0) != SIGTRAP as i32 || (word(&info, 8), u64::from_ne_bytes(addr)) != want {
+            return Err("the step's SIGTRAP has the wrong siginfo");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_step_over_a_syscall_traps);

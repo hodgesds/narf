@@ -89,6 +89,13 @@ pub const PTRACE_GETSIGMASK: u64 = 0x420a;
 pub const PTRACE_SETSIGMASK: u64 = 0x420b;
 /// The system call of a syscall or seccomp stop (`ptrace_get_syscall_info`).
 pub const PTRACE_GET_SYSCALL_INFO: u64 = 0x420e;
+/// Change the system call of a syscall or seccomp stop
+/// (`ptrace_set_syscall_info`).
+pub const PTRACE_SET_SYSCALL_INFO: u64 = 0x4212;
+/// Resume to the next system call, which is not made (`TIF_SYSCALL_EMU`).
+pub const PTRACE_SYSEMU: u64 = 31;
+/// PTRACE_SYSEMU, stepping one instruction too.
+pub const PTRACE_SYSEMU_SINGLESTEP: u64 = 32;
 /// PTRACE_PEEKSIGINFO of the process's pending set, not the thread's.
 pub const PTRACE_PEEKSIGINFO_SHARED: u32 = 1;
 pub const PTRACE_GETREGSET: u64 = 0x4204;
@@ -400,6 +407,9 @@ pub struct Tracee {
     segs: Segs,
     /// `TIF_SINGLESTEP`: PTRACE_SINGLESTEP resumed it.
     stepping: bool,
+    /// `SYSCALL_WORK_SYSCALL_EMU`: PTRACE_SYSEMU resumed it. Its system calls
+    /// stop at their entry and are not made.
+    sysemu: bool,
     /// `TIF_FORCED_TF`: the TF in its flags is the one PTRACE_SINGLESTEP set
     /// (x86_64).
     forced_tf: bool,
@@ -1159,20 +1169,21 @@ fn syscall_entry_traced(ctx: &mut dyn TrapContext, nr: u64, reissued: bool) -> E
     let key = tid_to_pid(task);
     // A call that parked and runs again is the one its entry stop let run,
     // and has no second entry: Linux sleeps in it.
+    // `work` as `syscall_trace_enter` reads it, before the stop.
     let report = with_row(key, |row| match row.in_syscall {
-        Some(entered) if reissued => (false, entered),
+        Some(entered) if reissued => (false, false, entered),
         _ => {
             row.in_syscall = Some(nr);
-            (row.trace_syscalls, nr)
+            (row.trace_syscalls || row.sysemu, row.sysemu, nr)
         }
     });
-    let nr = match report {
-        Some((true, nr)) => nr,
-        Some((false, nr)) => return Entry::Run(nr),
+    let (nr, emu) = match report {
+        Some((true, emu, nr)) => (nr, emu),
+        Some((false, _, nr)) => return Entry::Run(nr),
         None => return Entry::Run(nr),
     };
     let resumed = report_syscall(ctx, key, PTRACE_EVENTMSG_SYSCALL_ENTRY, At::Entry(nr));
-    entry_after_stop(ctx, task, key, nr, &resumed)
+    entry_after_stop(ctx, task, key, nr, emu, &resumed)
 }
 
 /// The rest of `syscall_trace_enter` once the entry stop of `nr` is over.
@@ -1181,12 +1192,14 @@ fn entry_after_stop(
     task: u64,
     key: u64,
     nr: u64,
+    emu: bool,
     resumed: &Resumed,
 ) -> Entry {
     let left = resumed.trapped && !resumed.stays;
     let nr = if left { resumed.regs.syscall_nr() } else { nr };
     let _ = with_row(key, |row| row.in_syscall = Some(nr));
-    if crate::handlers::task_fatal_signal_pending(task) || nr == u64::MAX {
+    // PTRACE_SYSEMU: the call is the tracer's to emulate.
+    if crate::handlers::task_fatal_signal_pending(task) || nr == u64::MAX || emu {
         // `ax` as the stop showed it or the tracer left it: -ENOSYS unless
         // it wrote another. AArch64 returns x0 as it is.
         if let Some(ret) = resumed.regs.view.ret.filter(|_| left) {
@@ -1206,8 +1219,9 @@ fn entry_after_stop(
 pub(crate) fn __test_entry_after_trap(ctx: &mut dyn TrapContext, nr: u64) -> Entry {
     let task = current_task_id();
     let key = tid_to_pid(task);
+    let emu = with_row(key, |row| row.sysemu).unwrap_or(false);
     let resumed = leave_trap(ctx, task, key);
-    entry_after_stop(ctx, task, key, nr, &resumed)
+    entry_after_stop(ctx, task, key, nr, emu, &resumed)
 }
 
 /// `syscall_exit_work`, its ptrace half: system call `_nr` of the running
@@ -1231,19 +1245,48 @@ fn syscall_exit_traced(ctx: &mut dyn TrapContext, restart: Option<u32>) {
     }
     let key = tid_to_pid(task);
     // The call as its entry left it: the tracer may have changed it there.
+    // `report_single_step`: a call that a step went over reports its exit as
+    // the step's trap instead (x86_64 not under PTRACE_SYSEMU, whose step
+    // traps after the next instruction).
     let report = with_row(key, |row| {
-        let entered = row.in_syscall.take();
-        entered.filter(|_| row.trace_syscalls)
+        let entered = row.in_syscall.take()?;
+        let step = row.stepping && (cfg!(not(target_arch = "x86_64")) || !row.sysemu);
+        Some((entered, step, row.trace_syscalls))
     });
-    let Some(Some(nr)) = report else {
+    let Some(Some((nr, step, trace))) = report else {
         return;
     };
+    if step {
+        user_single_step_report(ctx, task);
+        return;
+    }
+    if !trace {
+        return;
+    }
     let at = match restart {
         Some(kind) => At::RestartExit(nr, kind),
         None => At::Returned(nr),
     };
     let _ = report_syscall(ctx, key, PTRACE_EVENTMSG_SYSCALL_EXIT, at);
 }
+
+/// `user_single_step_report`: the trap of a step over a system call, which the
+/// hardware does not give as the kernel clears the trap flag on entry. x86_64
+/// sends SIGTRAP `TRAP_BRKPT` at the instruction after the call; arm64 the
+/// generic SIGTRAP from the kernel (`SI_USER`, pid 0).
+fn user_single_step_report(ctx: &dyn TrapContext, task: u64) {
+    #[cfg(target_arch = "x86_64")]
+    crate::handlers::force_sigtrap(task, TRAP_BRKPT, 0, ctx.rip());
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ctx;
+        crate::handlers::force_sigtrap(task, 0, 0, 0);
+    }
+}
+
+/// `si_code` of a breakpoint's SIGTRAP.
+#[cfg(target_arch = "x86_64")]
+const TRAP_BRKPT: i32 = 1;
 
 /// Report a successful `execve` to the tracer, in the order Linux reports it.
 ///
@@ -2146,14 +2189,24 @@ fn ptrace_request(
                 Err(e) => errno_ret(e),
             }
         }
-        PTRACE_CONT | PTRACE_SINGLESTEP | PTRACE_SYSCALL => {
+        PTRACE_CONT
+        | PTRACE_SINGLESTEP
+        | PTRACE_SYSCALL
+        | PTRACE_SYSEMU
+        | PTRACE_SYSEMU_SINGLESTEP => {
             // `ptrace_resume`: `valid_signal(data)` first, so a bad signal
             // leaves the tracee in its trap.
             if data > 64 {
                 return errno_ret(EIO);
             }
-            let _ = with_row(pid, |row| row.trace_syscalls = request == PTRACE_SYSCALL);
-            set_tracee_singlestep(pid, request == PTRACE_SINGLESTEP);
+            let _ = with_row(pid, |row| {
+                row.trace_syscalls = request == PTRACE_SYSCALL;
+                row.sysemu = matches!(request, PTRACE_SYSEMU | PTRACE_SYSEMU_SINGLESTEP);
+            });
+            set_tracee_singlestep(
+                pid,
+                matches!(request, PTRACE_SINGLESTEP | PTRACE_SYSEMU_SINGLESTEP),
+            );
             jobctl::resume(task, data as u32);
             ok(0)
         }
@@ -2233,6 +2286,7 @@ fn ptrace_request(
             ok(0)
         }
         PTRACE_GET_SYSCALL_INFO => ptrace_get_syscall_info(pid, addr, data),
+        PTRACE_SET_SYSCALL_INFO => ptrace_set_syscall_info(pid, addr, data),
         _ => errno_ret(EIO),
     }
 }
@@ -2372,24 +2426,7 @@ fn ptrace_get_syscall_info(pid: u64, user_size: u64, data: u64) -> SyscallReturn
     let Some(regs) = get_tracee_regs(pid) else {
         return errno_ret(ESRCH);
     };
-    let (code, message, orig) = with_row(pid, |row| {
-        let code = row.siginfo.map_or(0, |info| {
-            i32::from_ne_bytes([info[8], info[9], info[10], info[11]])
-        });
-        (code, row.message, row.view.orig)
-    })
-    .unwrap_or((0, 0, u64::MAX));
-    let op = if code == (SIGTRAP | 0x80) as i32 {
-        match message {
-            PTRACE_EVENTMSG_SYSCALL_ENTRY => SYSCALL_INFO_ENTRY,
-            PTRACE_EVENTMSG_SYSCALL_EXIT => SYSCALL_INFO_EXIT,
-            _ => SYSCALL_INFO_NONE,
-        }
-    } else if code == (SIGTRAP | (PTRACE_EVENT_SECCOMP << 8)) as i32 {
-        SYSCALL_INFO_SECCOMP
-    } else {
-        SYSCALL_INFO_NONE
-    };
+    let (op, message, orig) = syscall_info_op(pid);
     // `instruction_pointer`, `user_stack_pointer`, the return value, and
     // `syscall_get_arguments` (arm64 has the first in `orig_x0`, which is `x0`
     // until the call returns).
@@ -2465,6 +2502,144 @@ fn ptrace_get_syscall_info(pid: u64, user_size: u64, data: u64) -> SyscallReturn
         return errno_ret(EFAULT);
     }
     ok(size as u64)
+}
+
+/// `ptrace_get_syscall_info_op`: which system-call stop the trap of `pid` is,
+/// told by its siginfo and message; with the message and the call's number.
+fn syscall_info_op(pid: u64) -> (u8, u64, u64) {
+    let (code, message, orig) = with_row(pid, |row| {
+        let code = row.siginfo.map_or(0, |info| {
+            i32::from_ne_bytes([info[8], info[9], info[10], info[11]])
+        });
+        (code, row.message, row.view.orig)
+    })
+    .unwrap_or((0, 0, u64::MAX));
+    let op = if code == (SIGTRAP | 0x80) as i32 {
+        match message {
+            PTRACE_EVENTMSG_SYSCALL_ENTRY => SYSCALL_INFO_ENTRY,
+            PTRACE_EVENTMSG_SYSCALL_EXIT => SYSCALL_INFO_EXIT,
+            _ => SYSCALL_INFO_NONE,
+        }
+    } else if code == (SIGTRAP | (PTRACE_EVENT_SECCOMP << 8)) as i32 {
+        SYSCALL_INFO_SECCOMP
+    } else {
+        SYSCALL_INFO_NONE
+    };
+    (op, message, orig)
+}
+
+/// `ptrace_set_syscall_info`: the tracer changes the system call of a syscall
+/// or seccomp stop from its `struct ptrace_syscall_info` of `user_size` bytes
+/// at `data`, of the same op (`EINVAL`), with `flags` and `reserved` 0. At an
+/// entry or seccomp stop the number, a sign-extended int (`ERANGE`), and
+/// unless it is -1 the arguments; at an exit stop the return value.
+fn ptrace_set_syscall_info(pid: u64, user_size: u64, data: u64) -> SyscallReturn {
+    if user_size < 88 {
+        return errno_ret(EINVAL);
+    }
+    let mut info = [0u8; 88];
+    // SAFETY: the tracer's user pointer, range-checked by the copy.
+    if unsafe { copy_from_user(&mut info, data) }.is_err() {
+        return errno_ret(EFAULT);
+    }
+    let quad = |at: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&info[at..at + 8]);
+        u64::from_ne_bytes(b)
+    };
+    if info[1] != 0 || info[2] != 0 || info[3] != 0 {
+        return errno_ret(EINVAL);
+    }
+    let (op, _, _) = syscall_info_op(pid);
+    if op != info[0] {
+        return errno_ret(EINVAL);
+    }
+    let Some(mut regs) = get_tracee_regs(pid) else {
+        return errno_ret(ESRCH);
+    };
+    match op {
+        SYSCALL_INFO_ENTRY | SYSCALL_INFO_SECCOMP => {
+            let nr = quad(24);
+            if nr as i32 as i64 as u64 != nr {
+                return errno_ret(ERANGE);
+            }
+            let args = [quad(32), quad(40), quad(48), quad(56), quad(64), quad(72)];
+            #[cfg(target_arch = "x86_64")]
+            {
+                regs.orig_rax = nr;
+                if nr != u64::MAX {
+                    let compat = with_row(pid, |row| row.segs.compat).unwrap_or(false);
+                    let slots = if compat {
+                        [
+                            &mut regs.rbx,
+                            &mut regs.rcx,
+                            &mut regs.rdx,
+                            &mut regs.rsi,
+                            &mut regs.rdi,
+                            &mut regs.rbp,
+                        ]
+                    } else {
+                        [
+                            &mut regs.rdi,
+                            &mut regs.rsi,
+                            &mut regs.rdx,
+                            &mut regs.r10,
+                            &mut regs.r8,
+                            &mut regs.r9,
+                        ]
+                    };
+                    for (slot, arg) in slots.into_iter().zip(args) {
+                        *slot = arg;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                // `syscall_set_nr` is `syscallno`, which the registers do not
+                // hold.
+                let _ = with_row(pid, |row| row.view.orig = nr);
+                if nr != u64::MAX {
+                    regs.regs[..6].copy_from_slice(&args);
+                }
+            }
+        }
+        SYSCALL_INFO_EXIT => {
+            // `syscall_set_return_value`: the error or the value, both `ax`.
+            #[cfg(target_arch = "x86_64")]
+            {
+                regs.rax = quad(24);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                regs.regs[0] = quad(24);
+            }
+        }
+        _ => return errno_ret(EINVAL),
+    }
+    if set_tracee_regs(pid, &regs) {
+        ok(0)
+    } else {
+        errno_ret(ESRCH)
+    }
+}
+
+/// Write back the whole `user_regs_struct` of `pid`, as read with
+/// [`get_tracee_regs`] and changed.
+fn set_tracee_regs(pid: u64, regs: &user_regs_struct) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut words = [0u64; 27];
+        for (word, bytes) in words.iter_mut().zip(bytes_of(regs).chunks_exact(8)) {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(bytes);
+            *word = u64::from_ne_bytes(b);
+        }
+        put_tracee_regs(pid, 0, &words).is_ok()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        put_tracee_regs(pid, 0, bytes_of(regs)).is_ok()
+    }
 }
 
 /// `sizeof(struct user)` on x86_64.
