@@ -13043,6 +13043,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
             owner_host_uid,
             owner_host_gid,
             parent_could_setfcap,
+            user_ns_limits(parent_pid),
         ))
     } else {
         None
@@ -14992,7 +14993,7 @@ fn cgroup_exit_observer(pid: u64, _tid: u64) {
 fn cgroup_kill_hook(pid: u64) {
     if let Some(task) = pid_to_task_raw(pid) {
         // cgroup v2 `cgroup.kill` kills whole processes.
-        let _ = raise_group_signal(task, 9, GroupSigInfo::None);
+        let _ = raise_group_signal(task, 9, GroupSigInfo::Kernel);
     }
 }
 
@@ -15003,7 +15004,7 @@ fn cgroup_kill_hook(pid: u64) {
 fn cgroup_freeze_hook(pid: u64, freeze: bool) {
     if let Some(task) = pid_to_task_raw(pid) {
         // Freeze/thaw the whole process: a group stop / group continue.
-        let _ = raise_group_signal(task, if freeze { 19 } else { 18 }, GroupSigInfo::None);
+        let _ = raise_group_signal(task, if freeze { 19 } else { 18 }, GroupSigInfo::Kernel);
     }
 }
 
@@ -16478,7 +16479,7 @@ fn move_children(
         if dying && sig != 0 {
             // `group_send_sig_info(t->pdeath_signal, SEND_SIG_NOINFO, t,
             // PIDTYPE_TGID)`.
-            let _ = raise_group_signal(child_tid, sig, GroupSigInfo::None);
+            let _ = raise_group_signal(child_tid, sig, GroupSigInfo::Kernel);
         }
     }
     match reaper {
@@ -18168,7 +18169,7 @@ fn vt_signal_controller(task: u64, signum: u32) -> bool {
         return false;
     }
     if signum != 0 {
-        raise_signal_pending(task, signum);
+        let _ = raise_thread_signal(task, signum, GroupSigInfo::Kernel);
     }
     true
 }
@@ -19305,6 +19306,8 @@ fn default_rlimits() -> [RLimitPair; RLIMIT_COUNT] {
         cur: nproc,
         max: nproc,
     };
+    // RLIMIT_SIGPENDING = 11: the same.
+    t[RLIMIT_SIGPENDING] = t[RLIMIT_NPROC];
     t
 }
 
@@ -19714,72 +19717,45 @@ fn rlimit_cpu_tick(task: u64) {
 /// CAP_SYS_ADMIN exempts a task from RLIMIT_NPROC.
 pub(crate) const CAP_SYS_RESOURCE: u32 = 24;
 
-/// Linux's `UCOUNT_RLIMIT_NPROC` ucounts: tasks per REAL uid.
-///
-/// The count is not a separate truth that task creation, exit and set*uid
-/// must each remember to update — a missed decrement would wedge that uid's
-/// forks for the rest of the boot. It is a summary of the tasks' credentials,
-/// changed only where `crate::cred` replaces one or lets it go, and inside
-/// the lock that guards that task's reference.
-///
-/// Zombies count, as in Linux: a task leaves the count in `release_task`, not
-/// at exit, so a process that has exited but not been reaped still occupies a
-/// slot. Tasks that still have the credential init booted with are left out;
-/// root is exempt from the limit.
-///
-/// Sharded by uid; a fork's limit check takes one shard lock, never a scan
-/// of every task (with RLIMIT_NPROC finite by default, every unprivileged
-/// fork and clone checks it).
-const NPROC_UCOUNT_SHARDS: usize = 32;
-
-static NPROC_UCOUNTS: [narf_lib::sync::IrqSafeSpinLock<BTreeMap<u32, u64>>; NPROC_UCOUNT_SHARDS] =
-    [const { narf_lib::sync::IrqSafeSpinLock::new(BTreeMap::new()) }; NPROC_UCOUNT_SHARDS];
-
-fn nproc_ucount_shard(uid: u32) -> &'static narf_lib::sync::IrqSafeSpinLock<BTreeMap<u32, u64>> {
-    let hash = u64::from(uid).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59;
-    &NPROC_UCOUNTS[hash as usize & (NPROC_UCOUNT_SHARDS - 1)]
+/// What the user namespace that `task` makes may have in all:
+/// `create_user_ns`'s `set_userns_rlimit_max`.
+#[cfg(feature = "container")]
+pub(crate) fn user_ns_limits(task: u64) -> crate::ucounts::Limits {
+    let limit = |resource| {
+        let limit = read_rlimit(task, resource).map_or(RLIM_INFINITY, |limit| limit.cur);
+        i64::try_from(limit).unwrap_or(i64::MAX)
+    };
+    // `enforced_nproc_rlimit`.
+    let is_root = crate::cred::read(task, |cred| {
+        cred.ids.uid == 0 && cred.user_ns.as_ref().is_none_or(|ns| ns.is_initial())
+    });
+    [
+        if is_root { i64::MAX } else { limit(RLIMIT_NPROC) },
+        limit(RLIMIT_SIGPENDING),
+    ]
 }
 
-/// One task joined (`inc`) or left `uid`. Called with the lock on that task's
-/// credential held; the ucount shard lock nests inside it and is never held
-/// while taking a credential lock.
-pub(crate) fn nproc_ucount_adjust(uid: u32, inc: bool) {
-    let mut counts = nproc_ucount_shard(uid).lock();
-    if inc {
-        *counts.entry(uid).or_insert(0) += 1;
-    } else if let Some(count) = counts.get_mut(&uid) {
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(&uid);
-        }
-    }
-}
-
-/// Live tasks whose REAL uid is `uid`.
-fn nproc_count_for_uid(uid: u32) -> u64 {
-    nproc_ucount_shard(uid).lock().get(&uid).copied().unwrap_or(0)
-}
-
+/// Live tasks whose real uid is `uid`, in the initial user namespace. Zombies
+/// count until `release_task`; tasks with the credential that init booted with
+/// do not. `crate::cred` keeps the count where it replaces or lets go of a
+/// credential.
 #[doc(hidden)]
 pub(crate) fn __test_nproc_count(uid: u32) -> u64 {
-    nproc_count_for_uid(uid)
+    crate::ucounts::Ucounts::of(0, uid, None).get(crate::ucounts::Counted::Tasks) as u64
 }
 
-/// Whether `uid` is at or over its RLIMIT_NPROC, as
-/// `is_rlimit_overlimit` measures it for a task that is about to be added.
+/// Whether `task`'s user is over `task`'s RLIMIT_NPROC with `extra` more tasks, as
+/// `is_rlimit_overlimit` measures it.
 ///
 /// Linux increments the new task's ucount in `copy_creds` BEFORE testing
 /// `val > max`, so the count under test includes the task being created:
 /// a limit of N permits N tasks and the (N+1)-th attempt is the one that
 /// fails.
-fn nproc_over_limit(task: u64, uid: u32, extra: u64) -> bool {
-    let Some(limits) = read_rlimit(task, RLIMIT_NPROC) else {
-        return false;
-    };
-    if limits.cur == RLIM_INFINITY {
-        return false;
-    }
-    nproc_count_for_uid(uid).saturating_add(extra) > limits.cur
+fn nproc_over_limit(task: u64, extra: i64) -> bool {
+    let limit = read_rlimit(task, RLIMIT_NPROC).map_or(RLIM_INFINITY, |limit| limit.cur);
+    crate::cred::read(task, |cred| {
+        (cred.ucounts).is_over(crate::ucounts::Counted::Tasks, limit, extra)
+    })
 }
 
 /// `kernel/fork.c::copy_process`:
@@ -19802,7 +19778,7 @@ pub(crate) fn nproc_fork_would_exceed(task: u64) -> bool {
     if uid == 0 {
         return false;
     }
-    if !nproc_over_limit(task, uid, 1) {
+    if !nproc_over_limit(task, 1) {
         return false;
     }
     !capable(CAP_SYS_RESOURCE) && !capable(CAP_SYS_ADMIN)
@@ -19826,7 +19802,7 @@ static NPROC_EXCEEDED: narf_lib::sync::IrqSafeSpinLock<Option<alloc::collections
 /// the return value.
 pub(crate) fn flag_nproc_exceeded(task: u64) {
     let uid = read_uidgid(task).uid;
-    let exceeded = uid != 0 && nproc_over_limit(task, uid, 0);
+    let exceeded = uid != 0 && nproc_over_limit(task, 0);
     let mut g = NPROC_EXCEEDED.lock();
     let set = g.get_or_insert_with(alloc::collections::BTreeSet::new);
     if exceeded {
@@ -19852,7 +19828,7 @@ pub(crate) fn nproc_exceeded_blocks_exec(task: u64) -> bool {
         return false;
     }
     let uid = read_uidgid(task).uid;
-    if uid != 0 && nproc_over_limit(task, uid, 0) {
+    if uid != 0 && nproc_over_limit(task, 0) {
         return true;
     }
     if let Some(set) = NPROC_EXCEEDED.lock().as_mut() {

@@ -380,11 +380,3 @@ fn next_audit_session() -> u32 {
         }
     }
 }
-
-/// Signals queued to `task` and its process, for `SigQ`.
-pub(crate) fn queued_signals(task: u64) -> u64 {
-    [task, crate::handlers::shared_pending_key(task)]
-        .into_iter()
-        .map(|key| crate::handlers::PendingQueue::lock(key).len() as u64)
-        .sum()
-}

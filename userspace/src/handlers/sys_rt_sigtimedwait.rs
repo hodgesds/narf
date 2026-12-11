@@ -105,7 +105,7 @@ pub(crate) fn sys_rt_sigtimedwait(ctx: &mut dyn TrapContext) {
     // A signal in `set` is pending → consume ONE instance and return it.
     // Popping the payload and clearing/re-arming the pending bit happen
     // together under the sigqueue bucket lock (sigwait_take -> sigwait_take_locked), atomic
-    // against a racing sender's store+set (sigqueue_store_and_raise_bit) — so
+    // against a racing sender's store+set (`PendingQueue::send`) — so
     // a coalescing standard signal under a sigqueue flood can never be
     // observed as a bit set over an emptied queue (which delivered a spurious
     // SI_USER sival=0 that stress-ng --sigq read as its termination sentinel).

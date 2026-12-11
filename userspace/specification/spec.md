@@ -1570,6 +1570,15 @@ respectively without delivery. `pidfd_send_signal` rejects unsupported flags
 before fd resolution, validates non-null `si_signo`, checks that the pidfd still
 names a live target (including signal 0 probes), and never queues a payload or
 pending bit after a failed import or validation.
+A queued signal is charged to the real user of the task it is sent to
+(`sigqueue_alloc`), and so is each POSIX timer for as long as it exists.
+`RLIMIT_SIGPENDING` of the target limits the charges of the whole user, whose
+number is the first in `SigQ`. A standard signal from `kill` or from the kernel
+is queued over the limit. Otherwise `timer_create` and a real-time
+`rt_sigqueueinfo` fail with `EAGAIN` there, and any other signal becomes
+pending without its `siginfo`. SIGKILL is never queued. A standard signal that is already pending is dropped and the first
+one's `siginfo` is kept (`legacy_queue`); real-time signals queue in order. A
+signal the kernel itself sends carries `SI_KERNEL`.
 Job-control stop and continue transitions remain waitable through
 `wait4(WUNTRACED|WCONTINUED)` and `waitid` even when the parent installs
 `SA_NOCLDSTOP` or ignores `SIGCHLD`. As in Linux `do_notify_parent_cldstop`,
@@ -3764,6 +3773,13 @@ capabilities. The reference goes when the task is released, not when it exits:
 a main thread that exits before the others answers for the process with the
 credential it had, and keeps its prctl state until the process ends. A zombie
 counts as one of its user's processes (`RLIMIT_NPROC`) until it is waited for.
+
+Tasks and queued signals are counted per real user id and user namespace
+(`ucounts`, Linux `kernel/ucount.c`), and a credential holds its user's counts.
+A charge in a namespace also counts for the user that made the namespace, in
+the namespace above, and so on up; there it is held against the limits that
+user had at the time (`user_namespace::rlimit_max`). A new namespace is
+therefore no way around `RLIMIT_NPROC` or `RLIMIT_SIGPENDING`.
 
 The umask is part of the filesystem context: a child starts with a copy of
 its parent's, and tasks cloned with `CLONE_FS` share one.

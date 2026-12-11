@@ -4245,8 +4245,11 @@ fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<Str
     )?;
     // `task_mem`, for a task that has an mm: zombies have none.
     //
-    // LINUX-GAP: `VmPin` is 0. io_uring's registered buffers are what Linux
-    // charges to `mm->pinned_vm`, and NARF charges them to nobody.
+    // `VmPin` is 0: NARF has no io_uring, whose registered buffers are what
+    // Linux charges to `mm->pinned_vm`.
+    //
+    // LINUX-GAP: perf ring buffers past `perf_event_mlock_kb` count there too,
+    // and NARF has no such limit.
     if info.mm_identity != 0 {
         let anon = info
             .resident_pages

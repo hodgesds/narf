@@ -325,6 +325,9 @@ struct PosixTimer {
     /// just handled stand for" — which is the question the syscall answers,
     /// and the only one a handler can act on.
     overrun_last: u64,
+    /// Its signal has room for as long as the timer exists
+    /// (`posixtimer_init_sigqueue`).
+    _signal_charge: crate::ucounts::Charge,
 }
 
 impl PosixTimer {
@@ -1244,6 +1247,12 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // `alloc_posix_timer` takes the room for its signal, for SIGEV_NONE too.
+    let Some(signal_charge) = crate::handlers::charge_signal(current_task_id()) else {
+        ctx.set_return(err(EAGAIN));
+        return;
+    };
+
     // Step 3 — `good_sigevent()`. Default when evp == NULL is
     // SIGEV_SIGNAL + SIGALRM, which the kernel builds without validating.
     // Who the timer's signal goes to. `good_sigevent()` returns the pid the
@@ -1401,6 +1410,7 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
         interval_ns: 0,
         overrun: 0,
         overrun_last: 0,
+        _signal_charge: signal_charge,
     };
     with_timers(|timers| timers.insert(owner, id, timer));
     ctx.set_return(SyscallReturn::ok(0));

@@ -26,7 +26,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::handlers::{nproc_ucount_adjust, Caps};
+use crate::handlers::Caps;
+use crate::ucounts::{Counted, Ucounts};
 
 /// The user and group ids of a [`Cred`], kernel-global (`kuid_t`, `kgid_t`).
 /// The default is root, as in `init_cred`.
@@ -59,6 +60,8 @@ pub(crate) struct UidGid {
 pub(crate) struct Cred {
     pub(crate) ids: UidGid,
     pub(crate) caps: Caps,
+    /// What the real uid has in this user namespace. [`update`] keeps it right.
+    pub(crate) ucounts: Ucounts,
     /// Supplementary groups (`group_info`); `None` for an empty list.
     pub(crate) groups: Option<Arc<[u32]>>,
     /// `None` for the initial user namespace.
@@ -79,6 +82,7 @@ static INIT_CRED: Cred = Cred {
         fsgid: 0,
     },
     caps: Caps::boot(),
+    ucounts: Ucounts::ROOT,
     groups: None,
     #[cfg(feature = "container")]
     user_ns: None,
@@ -146,15 +150,29 @@ fn with_unbound<R>(f: impl FnOnce(&mut BTreeMap<u64, Arc<Cred>>) -> R) -> Option
 /// with the lock that guards the task's reference held, so the count never
 /// disagrees with the credentials.
 fn count(old: Option<&Cred>, new: Option<&Cred>) {
-    let (old, new) = (old.map(|c| c.ids.uid), new.map(|c| c.ids.uid));
+    let (old, new) = (old.map(|c| &c.ucounts), new.map(|c| &c.ucounts));
     if old == new {
         return;
     }
-    if let Some(uid) = old {
-        nproc_ucount_adjust(uid, false);
+    if let Some(user) = new {
+        user.add(Counted::Tasks);
     }
-    if let Some(uid) = new {
-        nproc_ucount_adjust(uid, true);
+    if let Some(user) = old {
+        user.sub(Counted::Tasks);
+    }
+}
+
+/// `set_cred_ucounts`.
+fn set_ucounts(cred: &mut Cred) {
+    #[cfg(feature = "container")]
+    let (ns, above) = match cred.user_ns.as_deref() {
+        Some(ns) if !ns.is_initial() => (ns.id(), ns.above()),
+        _ => (0, None),
+    };
+    #[cfg(not(feature = "container"))]
+    let (ns, above) = (0, None);
+    if !cred.ucounts.is(ns, cred.ids.uid) {
+        cred.ucounts = Ucounts::of(ns, cred.ids.uid, above);
     }
 }
 
@@ -227,6 +245,7 @@ fn publish_unbound(task: u64, next: Option<Arc<Cred>>) -> Option<Arc<Cred>> {
 pub(crate) fn update(task: u64, change: impl FnOnce(&mut Cred)) {
     let mut next = get(task).map_or_else(|| INIT_CRED.clone(), Arc::unwrap_or_clone);
     change(&mut next);
+    set_ucounts(&mut next);
     publish(task, Some(Arc::new(next)));
 }
 

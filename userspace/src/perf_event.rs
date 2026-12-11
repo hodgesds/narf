@@ -4418,9 +4418,9 @@ fn deliver_sigtrap(event: &PerfEventFile, task: u64) {
     }
     const SIGTRAP: u32 = 5;
     const TRAP_PERF: i32 = 6;
-    if crate::handlers::store_sigqueue_info(task, SIGTRAP, TRAP_PERF, event.attr.sig_data, 0) {
-        crate::handlers::raise_signal_pending(task, SIGTRAP);
-    }
+    let info = crate::handlers::QueuedSiginfo::generic(TRAP_PERF, event.attr.sig_data, 0);
+    let info = crate::handlers::GroupSigInfo::Queued(info);
+    let _ = crate::handlers::raise_thread_signal(task, SIGTRAP, info);
 }
 
 fn capture_pending_sample(cpu: usize, counters: u32) -> bool {

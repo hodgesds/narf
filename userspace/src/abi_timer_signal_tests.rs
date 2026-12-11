@@ -105,7 +105,7 @@ fn take_value(signum: u32) -> Option<(i32, u64)> {
 
 fn queue_value(signum: u32, value: u64) -> Result<(), &'static str> {
     let shared = shared_pending_key(FAKE_TASK);
-    crate::handlers::sigqueue_store_and_raise_bit(shared, signum, SI_QUEUE, value, 1)
+    crate::handlers::__test_queue_signal(shared, signum, SI_QUEUE, value, 1)
         .map(|_| ())
         .ok_or("cannot queue a signal")
 }
@@ -273,8 +273,7 @@ fn smoke_abi_timer_signal_survives_ptrace_stop() -> TestResult {
         // The timer runs again. Stop it so that the signal is the tracer's.
         delete(id)?;
         let payload = payload.ok_or("the stop did not keep the siginfo")?;
-        crate::handlers::requeue_siginfo(FAKE_TASK, SIGUSR1, payload);
-        crate::handlers::raise_signal_pending(FAKE_TASK, SIGUSR1);
+        crate::handlers::hand_back_signal(FAKE_TASK, SIGUSR1, payload);
         if take(SIGUSR1) != Some(seen) {
             return Err("the tracee did not get the siginfo that its tracer saw");
         }
