@@ -9189,6 +9189,8 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         ("exec_threads_smoke", "exec-threads-ok"),
         // setitimer, alarm and clock_nanosleep in a process with threads.
         ("process_timers_smoke", "process-timers-ok"),
+        // A thread's /proc files, soft-dirty, PI owner death, lock deadlocks.
+        ("proc_task_smoke", "proc-task-ok"),
         ("sched_smoke", "sched-ok"),
         ("mcore_smoke", "mcore-ok"),
         ("sync_smoke", "sync-ok"),

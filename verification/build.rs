@@ -636,6 +636,8 @@ fn main() {
         "exec_threads_smoke",
         // setitimer, alarm and clock_nanosleep in a process with threads.
         "process_timers_smoke",
+        // A thread's /proc files, soft-dirty, PI owner death, lock deadlocks.
+        "proc_task_smoke",
         "sched_smoke",
         "mcore_smoke",
         "sync_smoke",
