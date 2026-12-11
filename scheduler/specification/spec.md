@@ -1083,8 +1083,9 @@ loads afterwards:
 | NUMA node | node span | ACPI SRAT (`narf_acpi::cpu_node`; zero when unknown) |
 
 `smt_active()` (Linux `sched_smt_active()`) is true once two registered CPUs
-share a core. Each LLC has one cache line of shared state,
-`has_idle_cores` (Linux `sched_domain_shared`): a CPU that enters its idle
+share a core. Each LLC has one cache line of shared state (Linux
+`sched_domain_shared`). It holds `nr_idle_scan`, the `SIS_UTIL` bound on the
+wake-time search (§3.3), and `has_idle_cores`: a CPU that enters its idle
 wait with every SMT sibling idle sets it (`__update_idle_core`), raised
 after the final resched check and the deadline check, so a CPU whose
 deadline already passed never raises it; and a wake-time search that
@@ -1362,9 +1363,15 @@ pub struct TaskSpec {
   Without SMT this is the nearest idle CPU, as before. The search takes no
   lock and writes only the LLC's flag. It does not read core priorities:
   Linux's `select_idle_sibling` does not either, and the ranking acts through
-  asym packing below. Linux's `SIS_UTIL` bound on the scan (`nr_idle_scan`,
-  from the LLC's PELT utilisation) is not applied; a scan is one pass over a
-  mask of at most 64 CPUs.
+  asym packing below. The scan for an idle CPU is bounded as Linux's
+  `SIS_UTIL` bounds it (`nr_idle_scan`, `update_idle_cpu_scan`): it looks at
+  no more than `llc_weight × (1 − (1.17 u)²)` CPUs of the LLC, `u` being the
+  mean utilisation of its CPUs, and from 85% the LLC is searched neither for
+  an idle CPU nor for an idle core. One CPU of the LLC refreshes the bound
+  once per balance interval (one millisecond per CPU of the LLC), from its
+  tick or on its way to idle. NARF has no PELT: `u` is the busy share of the
+  CPUs' `cputime` since the last refresh, without steal time. An LLC not yet
+  measured has no bound, and neither do the searches outside the LLC.
   A cross-CPU enqueue onto a CPU that is not rescheduling stages the slot in
   that CPU's wake inbox as before and IPIs one halted, schedulable, allowed CPU
   to pull it instead of IPI-ing the stalled target. Each wake or enqueue sends

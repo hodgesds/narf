@@ -3964,6 +3964,7 @@ pub(crate) fn kick_idle_balance_from_tick() {
     // A task running alone is moved by its own CPU ([`active_balance_from_tick`]);
     // the rest of this function offers queued work to an idle CPU.
     active_balance_from_tick(cpu);
+    refresh_idle_scan(cpu, narf_time::now_cycles());
     if !idle_balance_work_held(cpu) {
         return;
     }
@@ -8080,6 +8081,42 @@ fn note_idle_core(cpu: usize) {
     }
 }
 
+/// Refresh the bound on wake-time scans of `cpu`'s last-level cache, if it is
+/// due at `now`. Linux does this in periodic load balancing
+/// (`update_sd_lb_stats` → `update_idle_cpu_scan`), on busy and idle CPUs
+/// alike. Here the tick does it, and a CPU that enters its idle wait, which
+/// has no tick. Costs a load of the LLC's cache line until a refresh is due.
+#[inline]
+fn refresh_idle_scan(cpu: usize, now: u64) {
+    let topology = topology::current();
+    if topology.idle_scan_due(cpu, now) {
+        update_idle_scan(topology, cpu, now);
+    }
+}
+
+/// Linux takes the LLC's utilisation from PELT. NARF has no PELT and uses the
+/// share of time the CPUs were busy since the last refresh, as the cpufreq
+/// governor does, without the time that a hypervisor took. The interval is the
+/// LLC domain's `sd->min_interval`, one millisecond per CPU.
+#[cold]
+fn update_idle_scan(topology: &topology::SchedTopology, cpu: usize, now: u64) {
+    let weight = topology.llc_span(cpu).count() as u64;
+    let sample = |cpu: usize| {
+        cpu_schedulable(cpu).then(|| {
+            let times = cputime::cpu_times(cpu);
+            let accounted = times.total().saturating_sub(times.steal);
+            let idle = times.idle.saturating_add(times.iowait);
+            (accounted.saturating_sub(idle), accounted)
+        })
+    };
+    topology.update_idle_scan(
+        cpu,
+        now,
+        narf_time::ns_to_cycles(weight * 1_000_000),
+        &sample,
+    );
+}
+
 /// The halted CPU to kick for queued work `victim` holds, among the
 /// `candidates` for which `ready` holds: one on a fully idle core before the
 /// idle thread of a busy core, and under asym packing the most preferred
@@ -9588,6 +9625,7 @@ pub fn run_until_empty() {
                     // a CPU whose deadline already passed goes straight back
                     // to polling and never idles.
                     note_idle_core(cpu);
+                    refresh_idle_scan(cpu, idle_t0);
                     let idle = cputime::idle_enter();
                     // SAFETY: IRQs are masked and the final wake check passed;
                     // a polling plan waits on this CPU's idle word, which a
@@ -9621,6 +9659,7 @@ pub fn run_until_empty() {
                 // The wait itself is entered unconditionally, so the hint is
                 // raised here, as above.
                 note_idle_core(cpu);
+                refresh_idle_scan(cpu, narf_time::now_cycles());
                 idle_wait(next_deadline);
                 // Instrument: count this fallback idle as a halt too, so a
                 // wake→dispatch spanning it can't be misclassified non-halted.
@@ -11040,6 +11079,7 @@ pub fn run_forever() -> ! {
                 // As in `run_until_empty`: the hint is raised only once the
                 // CPU is past the deadline check and about to enter the wait.
                 note_idle_core(cpu);
+                refresh_idle_scan(cpu, idle_t0);
                 let idle = cputime::idle_enter();
                 // SAFETY: IRQs are masked and the final wake check passed;
                 // see run_until_empty for the polling wake word.
@@ -11073,6 +11113,7 @@ pub fn run_forever() -> ! {
             // delta is negligible. The wait is entered unconditionally,
             // so the hint is raised here, as above.
             note_idle_core(cpu);
+            refresh_idle_scan(cpu, narf_time::now_cycles());
             let idle = cputime::idle_enter();
             narf_arch::halt_until_irq();
             cputime::idle_exit(idle);
