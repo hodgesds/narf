@@ -12,7 +12,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::address_space::{AddressSpace, Region, RegionPerms};
 use crate::ksm::{self, KSM_RUN_STOP, KSM_RUN_UNMERGE};
-use crate::{PhysAddr, VirtAddr};
+use crate::{ClearRefs, PageView, PhysAddr, VirtAddr};
 
 const BASE: u64 = 0x0000_0080_0047_0000;
 
@@ -51,6 +51,12 @@ fn scan_until(passes: usize, done: impl Fn() -> bool) -> bool {
 
 fn ksm_checks(aspace: &Arc<AddressSpace>) -> Result<(), &'static str> {
     let (a, b, c) = (BASE, BASE + 4096, BASE + 8192);
+    let are = |flag| {
+        let mut pages = [PageView::default(); 2];
+        aspace.page_views(VirtAddr::new(a), &mut pages);
+        pages.map(|page| page.is(flag))
+    };
+    aspace.clear_refs(ClearRefs::SoftDirty);
     if ksm::madvise(aspace, BASE, 3 * 4096, true).is_err() {
         return Err("MADV_MERGEABLE failed");
     }
@@ -71,18 +77,26 @@ fn ksm_checks(aspace: &Arc<AddressSpace>) -> Result<(), &'static str> {
     if mm.merging_pages != 2 || !mm.mergeable || mm.rmap_items < 2 {
         return Err("ksm_stat does not show two merging pages");
     }
+    // `try_to_merge_one_page` marks the merged page dirty, and no store made it
+    // so. (arm64 has no soft-dirty tracking.)
+    if are(PageView::DIRTY) != [true; 2]
+        || cfg!(target_arch = "x86_64") && are(PageView::SOFT_DIRTY) != [false; 2]
+    {
+        return Err("the merged page is dirty, and not soft-dirty");
+    }
     // Two mappings plus the stable tree's reference: never written in place.
     if crate::frame::cow::count(kpage) != 3 {
         return Err("KSM page does not hold three references");
     }
     // A write fault on b: the COW split gives b a private copy.
-    // SAFETY: live root and direct map; the #PF handler's two steps.
-    unsafe {
-        if aspace.cow_split_on_write(VirtAddr::new(b)).is_err()
-            || aspace.remap_page(VirtAddr::new(b)).is_err()
-        {
-            return Err("COW split of the KSM page failed");
-        }
+    // SAFETY: live root and direct map; the #PF handler's answer.
+    if !unsafe { aspace.resolve_write_fault(VirtAddr::new(b)) } {
+        return Err("COW split of the KSM page failed");
+    }
+    if !are(PageView::DIRTY)[1]
+        || cfg!(target_arch = "x86_64") && are(PageView::SOFT_DIRTY) != [false, true]
+    {
+        return Err("only the written page is soft-dirty");
     }
     let copy = mapped(aspace, b).ok_or("written page unmapped")?;
     if copy == kpage || first_byte(copy) != 0x5a {
@@ -103,6 +117,9 @@ fn ksm_checks(aspace: &Arc<AddressSpace>) -> Result<(), &'static str> {
     let own = mapped(aspace, a).ok_or("unshared page unmapped")?;
     if own == kpage || first_byte(own) != 0x5a {
         return Err("MADV_UNMERGEABLE did not give a private copy");
+    }
+    if cfg!(target_arch = "x86_64") && are(PageView::SOFT_DIRTY) != [false, true] {
+        return Err("a copy that no store made is not soft-dirty");
     }
     if !scan_until(2, || ksm::stats().pages_shared == 0) {
         return Err("KSM page outlived its last mapping");

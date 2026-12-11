@@ -209,24 +209,14 @@ pub unsafe fn with_revoked_shared_frames(
                 return Err(AddressSpaceError::AllocationFailed);
             }
         }
-        for alias in found.iter().filter(|alias| alias.leaf.is_some()) {
-            // SAFETY: an exact validated existing base leaf; unmap retains its
-            // page-table path. No backing is released by this operation.
-            let result = unsafe {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    crate::x86_64::paging::unmap_4kb_local(spaces[alias.space].root, alias.va)
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    crate::aarch64::paging::unmap_4kb(spaces[alias.space].root, alias.va)
-                }
-            };
-            assert_eq!(
-                result.ok(),
-                Some(old[alias.frame]),
-                "validated shared leaf changed"
-            );
+        for alias in found.iter_mut().filter(|alias| alias.leaf.is_some()) {
+            // SAFETY: an exact validated existing base leaf; its removal
+            // retains the page-table path and releases no backing.
+            alias.leaf =
+                unsafe { super::take_leaf(spaces[alias.space].root, alias.va, old[alias.frame]) };
+            // The hardware may have set its accessed and dirty bits since the
+            // census, so this is the state that is restored below.
+            assert!(alias.leaf.is_some(), "validated shared leaf changed");
         }
         // All leaves are gone from every CPU, under each space's own
         // translation tag, before any source byte may be read or changed.
@@ -288,8 +278,8 @@ pub unsafe fn with_revoked_shared_frames(
 
 /// Invalidate each space's revoked span on every CPU under that space's own
 /// tag. x86 needs the foreign-mutation flush: the local INVLPG in
-/// `unmap_4kb_local` only covers the current hardware context. aarch64's
-/// `unmap_4kb` already issued an inner-shareable all-ASID TLBI per leaf.
+/// `take_leaf` only covers the current hardware context. On aarch64 that has
+/// already issued an inner-shareable all-ASID TLBI per leaf.
 fn invalidate(spaces: &[&Arc<AddressSpace>], spans: &[Span]) {
     for (space, span) in spaces.iter().zip(spans) {
         if span.lo >= span.hi {

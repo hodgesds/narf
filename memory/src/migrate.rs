@@ -1184,7 +1184,7 @@ mod tests {
                 return TestResult::Fail("post-migrate cow_split_on_write failed");
             }
             // SAFETY: pairs with the split to rewrite the leaf PTE.
-            if unsafe { child.remap_page(va) }.is_err() {
+            if unsafe { child.remap_page(va, crate::PageAccess::Write) }.is_err() {
                 return TestResult::Fail("post-migrate remap_page failed");
             }
             let c_priv = child.regions_snapshot()[0].phys[0];
@@ -1260,7 +1260,7 @@ mod tests {
 
         let result = (|| {
             // Pinned after the fork, so the frame stays COW-shared.
-            let Some(pin) = parent.pin_user_page(va) else {
+            let Some(pin) = parent.pin_user_page(va, crate::PageAccess::Write) else {
                 return TestResult::Fail("pin refused");
             };
             if crate::rmap::owner_count(p) != 2 || cow::count(p) != 3 || !cow::is_pinned(p) {

@@ -9,7 +9,7 @@
 //! `try_to_unmap`, `try_to_unmap_flush_dirty`, `pageout`, free): the batch
 //! commits its swap entries and completes the TLB shootdown before the
 //! backend write, a fault in that window waits for the in-flight batch, a
-//! failed write puts every exact leaf back, and a pin or kernel write that
+//! failed write puts every leaf back, and a pin or kernel write that
 //! reaches a frame through the region table while its batch is in flight
 //! makes the batch keep the page. A kernel-test seam
 //! (`swap::__test_after_swap_commit`) runs between the unmap and the backend
@@ -34,7 +34,7 @@ mod x86_64 {
         MmuInterval, MmuIntervalNotifier, MmuIntervalNotifierOps, MmuNotifierRange,
     };
     use crate::swap::{SwapBackend, SwapError, SwapSlot};
-    use crate::x86_64::paging::{flags_at, translate};
+    use crate::x86_64::paging::{flags_at, translate, PtFlags};
     use crate::zpool::ZPAGE_SIZE;
     use crate::{AddressSpaceError, PhysAddr, VirtAddr, ZramBackend};
 
@@ -171,6 +171,7 @@ mod x86_64 {
     fn disarm() -> Result<(), TestResult> {
         crate::swap::__test_after_swap_commit(None);
         *AFTER_WRITE.lock() = None;
+        *AFTER_READ.lock() = None;
         *RACE.lock() = None;
         if HOOK_RAN.load(Ordering::SeqCst) != 1 {
             return Err(TestResult::Fail("the race hook did not run exactly once"));
@@ -206,12 +207,15 @@ mod x86_64 {
     /// with no swap lock held: the snapshot of every victim is taken.
     static AFTER_WRITE: IrqSafeSpinLock<Option<fn()>> = IrqSafeSpinLock::new(None);
 
-    /// zram, plus [`AFTER_WRITE`] between its write and the batch's
-    /// publication.
-    struct AfterWriteBackend(ZramBackend);
-    impl SwapBackend for AfterWriteBackend {
+    /// The same for the read of a batch that comes back from swap.
+    static AFTER_READ: IrqSafeSpinLock<Option<fn()>> = IrqSafeSpinLock::new(None);
+
+    /// zram, plus [`AFTER_WRITE`] and [`AFTER_READ`] between its transfer and
+    /// the batch's publication.
+    struct HookedBackend(ZramBackend);
+    impl SwapBackend for HookedBackend {
         fn name(&self) -> &'static str {
-            "test-after-write"
+            "test-hooked"
         }
         fn write_batch(&self, slots: &[SwapSlot], pages: &[PhysAddr]) -> Result<(), SwapError> {
             self.0.write_batch(slots, pages)?;
@@ -225,7 +229,12 @@ mod x86_64 {
             self.0.read(slot, out)
         }
         fn read_batch_into(&self, slots: &[SwapSlot], pages: &[PhysAddr]) -> Result<(), SwapError> {
-            self.0.read_batch_into(slots, pages)
+            self.0.read_batch_into(slots, pages)?;
+            let hook = AFTER_READ.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            Ok(())
         }
         fn discard(&self, slot: SwapSlot) {
             self.0.discard(slot)
@@ -428,8 +437,10 @@ mod x86_64 {
         // from Region::phys; over a swap entry that would map the frame the
         // batch is about to free.
         // SAFETY: the fixture's live root.
-        if unsafe { race.space.remap_page(va(race.base, 0)) }
-            != Err(AddressSpaceError::NotImplemented)
+        if unsafe {
+            race.space
+                .remap_page(va(race.base, 0), crate::PageAccess::Write)
+        } != Err(AddressSpaceError::NotImplemented)
             || !unmapped(&race.space, va(race.base, 0))
         {
             hook_fail("remap_page reinstalled a leaf over an in-flight swap entry");
@@ -477,7 +488,7 @@ mod x86_64 {
         smoke_swap_out_inflight_victim_refuses_reap_migrate_remap
     );
 
-    // ── A failed write restores every exact leaf ─────────────────────────
+    // ── A failed write restores every leaf ───────────────────────────────
 
     /// Runs between the unmap and the (failing) backend write.
     fn store_and_mprotect_before_failed_write() {
@@ -497,11 +508,12 @@ mod x86_64 {
         }
     }
 
-    /// A backend write failure after the unmap puts every victim's exact
-    /// leaf back and frees no frame, so a store that raced the unmap is still
-    /// in the mapping. Every slot of the run is released, nothing is
-    /// resident in swap, no invalidation fires, and mprotect, refused while
-    /// the batch held the pages, works again; a later swap round-trips.
+    /// A backend write failure after the unmap puts every victim's leaf back
+    /// as it was, but dirty, and frees no frame, so a store that raced the
+    /// unmap is still in the mapping. Every slot of the run is released,
+    /// nothing is resident in swap, no invalidation fires, and mprotect,
+    /// refused while the batch held the pages, works again; a later swap
+    /// round-trips.
     fn smoke_swap_out_write_failure_restores_leaves() -> TestResult {
         const BASE: u64 = 0x0000_0080_3140_0000;
         if let Err(result) = swap_ready() {
@@ -518,6 +530,9 @@ mod x86_64 {
         };
         // SAFETY: the fixture's live root.
         let leaves_before = [0, 1].map(|page| unsafe { flags_at(space.root, va(BASE, page)) });
+        // A page that was given a slot is dirty (`folio_mark_dirty` after
+        // `folio_alloc_swap`).
+        let leaves_before = leaves_before.map(|leaf| leaf.map(|flags| flags | PtFlags::DIRTY));
         crate::install_swap_backend(FailingBackend);
         let live_before = live_slots();
         arm(Race {
@@ -546,7 +561,7 @@ mod x86_64 {
                 // SAFETY: as above.
                 || unsafe { flags_at(space.root, va(BASE, page)) } != leaves_before[page as usize]
             {
-                return TestResult::Fail("a failed write did not restore the exact leaf");
+                return TestResult::Fail("a failed write did not restore the leaf");
             }
         }
         if live_after != live_before || crate::swap_stats().resident != 0 {
@@ -606,7 +621,10 @@ mod x86_64 {
         if wrote != poke.len() {
             hook_fail("the remote write during the pending batch was refused");
         }
-        let Some(pin) = race.space.pin_user_page(va(race.base, 2)) else {
+        let Some(pin) = race
+            .space
+            .pin_user_page(va(race.base, 2), crate::PageAccess::Write)
+        else {
             hook_fail("pinning an in-flight victim was refused");
             return;
         };
@@ -617,7 +635,7 @@ mod x86_64 {
     /// A kernel write and a pin reach a victim's frame through the region
     /// table after the backend snapshot was taken; the pin is even dropped
     /// again before the batch publishes. The batch keeps both pages
-    /// resident with their exact leaves (the snapshot misses those bytes),
+    /// resident with their leaves (the snapshot misses those bytes),
     /// releases their slots, and swaps only the untouched page.
     fn smoke_swap_out_keeps_page_reached_after_snapshot() -> TestResult {
         const BASE: u64 = 0x0000_0080_3160_0000;
@@ -630,7 +648,9 @@ mod x86_64 {
         };
         // SAFETY: the fixture's live root.
         let leaves_before = [1, 2].map(|page| unsafe { flags_at(space.root, va(BASE, page)) });
-        crate::install_swap_backend(AfterWriteBackend(ZramBackend::new()));
+        // As above.
+        let leaves_before = leaves_before.map(|leaf| leaf.map(|flags| flags | PtFlags::DIRTY));
+        crate::install_swap_backend(HookedBackend(ZramBackend::new()));
         arm(Race {
             space: space.clone(),
             base: BASE,
@@ -681,4 +701,302 @@ mod x86_64 {
         "memory/swap",
         smoke_swap_out_keeps_page_reached_after_snapshot
     );
+
+    // ── Fork, mremap, munmap and clear_refs do not wait for a batch ──────
+
+    /// What a hook forked, for the test to look at.
+    static CHILD: IrqSafeSpinLock<Option<AddressSpace>> = IrqSafeSpinLock::new(None);
+
+    fn fork_into_child(race: &Race) {
+        // SAFETY: fork's contract; nobody runs in the fixture.
+        match unsafe { race.space.clone_for_fork() } {
+            Ok(child) => *CHILD.lock() = Some(child),
+            Err(_) => hook_fail("fork failed with a batch in flight"),
+        }
+    }
+
+    fn fork_hook() {
+        if let Some(race) = race() {
+            fork_into_child(&race);
+        }
+    }
+
+    /// How far from its old place [`move_hook`] puts the region.
+    const MOVED: u64 = 0x10_0000;
+
+    /// `munmap` of the first page, `mremap` of the other two, and a new mapping
+    /// where they were, with a page in it.
+    fn move_hook() {
+        let Some(race) = race() else {
+            return;
+        };
+        let (space, base) = (&race.space, race.base);
+        if space.punch_fixed(va(base, 0), PAGE).is_err() {
+            hook_fail("munmap of a part failed with a batch in flight");
+        }
+        let to = va(base + MOVED, 1);
+        // SAFETY: the fixture's live root; the destination is free.
+        if unsafe { space.relocate_region(va(base, 1), 2 * PAGE, to, 2 * PAGE) }.is_err() {
+            hook_fail("mremap failed with a batch in flight");
+        }
+        let fresh = Region {
+            base: VirtAddr::new(base),
+            len: 3 * PAGE,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![PhysAddr::new(0); 3].into(),
+        };
+        if space.map_region(fresh).is_err() {
+            hook_fail("the old place is not free");
+        }
+        // SAFETY: the fixture's live root; the hardware fault path.
+        if unsafe { space.demand_alloc_page(va(base, 1)) }.is_err() {
+            hook_fail("the old place cannot be mapped again");
+        }
+    }
+
+    /// Fork shares a page whose swap-out is in flight (`folio_free_swap` finds
+    /// it used), so the batch keeps it, and both processes have the page.
+    fn smoke_swap_out_fork_during_pending_write_shares_the_page() -> TestResult {
+        const BASE: u64 = 0x0000_0080_31a0_0000;
+        if let Err(result) = swap_ready() {
+            return result;
+        }
+        let (space, frames) = match filled_space(BASE, &[0xb1, 0xb2]) {
+            Ok(fixture) => fixture,
+            Err(result) => return result,
+        };
+        arm(Race {
+            space: space.clone(),
+            base: BASE,
+            frames: fixed(&frames),
+        });
+        crate::swap::__test_after_swap_commit(Some(fork_hook));
+        // SAFETY: the fixture's live root and private resident run.
+        let swapped = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), 2) };
+        let hook = disarm();
+        let Some(child) = CHILD.lock().take() else {
+            return TestResult::Fail("no child");
+        };
+        if let Err(result) = hook {
+            return result;
+        }
+        if swapped != Ok(0) || crate::swap_stats().resident != 0 {
+            return TestResult::Fail("the batch did not keep the pages that fork shared");
+        }
+        if backing(&space, BASE) != frames || backing(&child, BASE) != frames {
+            return TestResult::Fail("fork did not share the pages");
+        }
+        for process in [&*space, &child] {
+            if !fault_all(process, BASE, 2)
+                || !shows(process, va(BASE, 0), 0xb1)
+                || !shows(process, va(BASE, 1), 0xb2)
+            {
+                return TestResult::Fail("the pages changed");
+            }
+            for page in 0..2 {
+                // SAFETY: the fixture's live root.
+                let leaf = unsafe { flags_at(process.root, va(BASE, page)) };
+                if leaf.is_none_or(|flags| flags.writable()) {
+                    return TestResult::Fail("a shared page has to be mapped read-only");
+                }
+            }
+        }
+        drop(child);
+        cleanup(&space, BASE)
+    }
+    kernel_test_in!(
+        "memory/swap",
+        smoke_swap_out_fork_during_pending_write_shares_the_page
+    );
+
+    /// munmap and mremap take their pages away from a batch in flight, which
+    /// neither frees them nor touches what is mapped in their place.
+    fn smoke_swap_out_gives_up_pages_that_moved() -> TestResult {
+        const BASE: u64 = 0x0000_0080_31c0_0000;
+        if let Err(result) = swap_ready() {
+            return result;
+        }
+        let (space, frames) = match filled_space(BASE, &[0xc1, 0xc2, 0xc3]) {
+            Ok(fixture) => fixture,
+            Err(result) => return result,
+        };
+        let live_before = live_slots();
+        arm(Race {
+            space: space.clone(),
+            base: BASE,
+            frames: fixed(&frames),
+        });
+        crate::swap::__test_after_swap_commit(Some(move_hook));
+        // SAFETY: the fixture's live root and private resident run.
+        let swapped = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), 3) };
+        if let Err(result) = disarm() {
+            return result;
+        }
+        if swapped != Ok(0) || crate::swap_stats().resident != 0 || live_slots() != live_before {
+            return TestResult::Fail("the batch swapped a page that was not there any more");
+        }
+        let to = BASE + MOVED;
+        if backing(&space, to + PAGE) != frames[1..] {
+            return TestResult::Fail("mremap did not take the frames along");
+        }
+        if frames[1..]
+            .iter()
+            .any(|&frame| crate::frame::cow::count(frame) > 1)
+        {
+            return TestResult::Fail("the batch kept its reference to a frame");
+        }
+        if !shows(&space, va(to, 1), 0xc2) || !shows(&space, va(to, 2), 0xc3) {
+            return TestResult::Fail("a moved page changed");
+        }
+        if !shows(&space, va(BASE, 1), 0)
+            || !unmapped(&space, va(BASE, 0))
+            || !unmapped(&space, va(BASE, 2))
+        {
+            return TestResult::Fail("the batch touched the mapping in the old place");
+        }
+        // Nothing of the batch is left behind: the pages swap as any others.
+        // SAFETY: as above.
+        if unsafe { space.swap_out_private_batch(va(to, 1), 2) } != Ok(2)
+            || !fault_all(&space, to + PAGE, 2)
+            || !shows(&space, va(to, 1), 0xc2)
+            || !shows(&space, va(to, 2), 0xc3)
+            || space.unmap_region(va(to, 1)).is_err()
+        {
+            return TestResult::Fail("the moved pages do not swap");
+        }
+        cleanup(&space, BASE)
+    }
+    kernel_test_in!("memory/swap", smoke_swap_out_gives_up_pages_that_moved);
+
+    fn clear_soft_dirty_hook() {
+        if let Some(race) = race() {
+            race.space.clear_refs(crate::ClearRefs::SoftDirty);
+        }
+    }
+
+    /// A leaf that comes back after clear_refs 4 must not let a store through
+    /// that tracking then misses, as the leaf from before would.
+    fn smoke_swap_out_restores_no_right_that_clear_refs_took() -> TestResult {
+        const BASE: u64 = 0x0000_0080_31e0_0000;
+        if let Err(result) = swap_ready() {
+            return result;
+        }
+        let (space, frames) = match filled_space(BASE, &[0xd1, 0xd2]) {
+            Ok(fixture) => fixture,
+            Err(result) => return result,
+        };
+        crate::install_swap_backend(FailingBackend);
+        arm(Race {
+            space: space.clone(),
+            base: BASE,
+            frames: fixed(&frames),
+        });
+        crate::swap::__test_after_swap_commit(Some(clear_soft_dirty_hook));
+        // SAFETY: the fixture's live root and private resident run.
+        let swapped = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), 2) };
+        let hook = disarm();
+        crate::install_swap_backend(ZramBackend::new());
+        if let Err(result) = hook {
+            return result;
+        }
+        if swapped != Err(SwapError::BackendFull) {
+            return TestResult::Fail("the backend failure was not reported");
+        }
+        let soft = || {
+            let mut pages = [crate::PageView::default(); 2];
+            space.page_views(VirtAddr::new(BASE), &mut pages);
+            pages.map(|page| page.is(crate::PageView::SOFT_DIRTY))
+        };
+        // SAFETY: the fixture's live root.
+        let leaves = [0, 1].map(|page| unsafe { flags_at(space.root, va(BASE, page)) });
+        if soft() != [false; 2]
+            || leaves
+                .iter()
+                .any(|leaf| leaf.is_none_or(|flags| flags.writable()))
+        {
+            return TestResult::Fail("a store after clear_refs would not be seen");
+        }
+        // SAFETY: as above; the write fault path.
+        if !unsafe { space.resolve_write_fault(va(BASE, 1)) } || soft() != [false, true] {
+            return TestResult::Fail("the store after clear_refs was not seen");
+        }
+        cleanup(&space, BASE)
+    }
+    kernel_test_in!(
+        "memory/swap",
+        smoke_swap_out_restores_no_right_that_clear_refs_took
+    );
+
+    /// mremap and fork do not wait for a read from swap either. The entries are
+    /// good until the batch has them replaced, so the child gets a copy, and a
+    /// page that moved is read again from its new place.
+    fn smoke_swap_in_lets_fork_and_mremap_pass() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3200_0000;
+        if let Err(result) = swap_ready() {
+            return result;
+        }
+        let (space, frames) = match filled_space(BASE, &[0xe1, 0xe2, 0xe3]) {
+            Ok(fixture) => fixture,
+            Err(result) => return result,
+        };
+        let to = BASE + MOVED;
+        crate::install_swap_backend(HookedBackend(ZramBackend::new()));
+        // SAFETY: the fixture's live root and private resident run.
+        if unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), 3) } != Ok(3) {
+            return TestResult::Fail("swap-out");
+        }
+        let race = Race {
+            space: space.clone(),
+            base: BASE,
+            frames: fixed(&frames),
+        };
+        arm(race.clone());
+        *AFTER_READ.lock() = Some(move_hook);
+        // SAFETY: the fixture's live root; the swap fault path.
+        let faulted = unsafe { space.demand_alloc_page(VirtAddr::new(BASE)) };
+        if let Err(result) = disarm() {
+            return result;
+        }
+        if faulted.is_err() {
+            return TestResult::Fail("a fault on a page that moved has to look again");
+        }
+        if crate::swap_stats().resident != 2
+            || !unmapped(&space, va(BASE, 0))
+            || !unmapped(&space, va(to, 1))
+        {
+            return TestResult::Fail("the moved pages are still in swap, the unmapped one is not");
+        }
+        // Now the child takes copies of the entries that are being read.
+        arm(race);
+        *AFTER_READ.lock() = Some(fork_hook);
+        // SAFETY: as above.
+        let faulted = unsafe { space.demand_alloc_page(va(to, 1)) };
+        let hook = disarm();
+        let Some(child) = CHILD.lock().take() else {
+            return TestResult::Fail("no child");
+        };
+        if let Err(result) = hook {
+            return result;
+        }
+        if faulted.is_err()
+            || !shows(&space, va(to, 1), 0xe2)
+            || !shows(&space, va(to, 2), 0xe3)
+            || crate::swap_stats().resident != 2
+        {
+            return TestResult::Fail("the read did not finish, or took the child's slots");
+        }
+        if !fault_all(&child, to + PAGE, 2)
+            || !shows(&child, va(to, 1), 0xe2)
+            || !shows(&child, va(to, 2), 0xe3)
+            || crate::swap_stats().resident != 0
+        {
+            return TestResult::Fail("the child did not read its copy of the entries");
+        }
+        drop(child);
+        if space.unmap_region(va(to, 1)).is_err() {
+            return TestResult::Fail("unmap");
+        }
+        cleanup(&space, BASE)
+    }
+    kernel_test_in!("memory/swap", smoke_swap_in_lets_fork_and_mremap_pass);
 }

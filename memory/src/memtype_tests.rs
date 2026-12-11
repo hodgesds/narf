@@ -20,7 +20,7 @@
 
 use crate::address_space::{__user_huge_leaf_flags_for_test, __user_leaf_flags_for_test};
 use crate::memtype::{effective_memory_type, ram_alias_refusals, region_may_request, MemoryType};
-use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
+use crate::{AddressSpace, PageMarks, PhysAddr, Region, RegionPerms, VirtAddr};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 // Test VAs live in the low 512 GiB (x86_64 PML4[0]), which a user root keeps
@@ -78,12 +78,12 @@ fn perm_combinations() -> alloc::vec::Vec<RegionPerms> {
     out
 }
 
-// ── The encoder exactly as it was before memory types (verbatim) ───────
+// ── The encoder without memory types, for a page that is written ──────
 
 #[cfg(target_arch = "x86_64")]
 fn legacy_user_leaf_flags(perms: RegionPerms, writable: bool) -> crate::x86_64::paging::PtFlags {
     use crate::x86_64::paging::PtFlags;
-    let mut flags = PtFlags::USER;
+    let mut flags = PtFlags::USER | PtFlags::ACCESSED | PtFlags::DIRTY;
     if writable {
         flags |= PtFlags::WRITABLE;
     }
@@ -96,10 +96,11 @@ fn legacy_user_leaf_flags(perms: RegionPerms, writable: bool) -> crate::x86_64::
 #[cfg(target_arch = "aarch64")]
 fn legacy_user_leaf_flags(perms: RegionPerms, writable: bool) -> crate::aarch64::paging::PtFlags {
     use crate::aarch64::paging::PtFlags;
+    // `pte_mkdirty`: writable, or with the software bit.
     let mut flags = if writable {
-        PtFlags::AP_RW_EL0
+        PtFlags::AP_RW_EL0 | PtFlags::DBM | PtFlags::DIRTY | PtFlags::AF
     } else {
-        PtFlags::AP_RO_EL0
+        PtFlags::AP_RO_EL0 | PtFlags::DIRTY | PtFlags::AF
     };
     if !perms.contains(RegionPerms::EXEC) {
         flags = flags | PtFlags::UXN | PtFlags::PXN;
@@ -130,7 +131,10 @@ fn smoke_memtype_default_wb_bit_identical() -> TestResult {
             for writable in [false, true] {
                 let legacy = legacy_user_leaf_flags(perms, writable).bits();
                 for &phys in &frames {
-                    if __user_leaf_flags_for_test(explicit, writable, phys).bits() != legacy {
+                    if __user_leaf_flags_for_test(explicit, writable, phys, PageMarks::WRITTEN)
+                        .bits()
+                        != legacy
+                    {
                         result = TestResult::Fail("default 4 KiB leaf encoding changed");
                         break 'outer;
                     }
@@ -205,7 +209,7 @@ fn smoke_memtype_leaf_encodings() -> TestResult {
         if effective_memory_type(perms, dev) != mt {
             return TestResult::Fail("device frame did not get the requested type");
         }
-        let small = __user_leaf_flags_for_test(perms, true, dev).bits();
+        let small = __user_leaf_flags_for_test(perms, true, dev, PageMarks::WRITTEN).bits();
         let large = __user_huge_leaf_flags_for_test(perms, true, dev).bits();
         let legacy = legacy_user_leaf_flags(perms, true).bits();
         #[cfg(target_arch = "x86_64")]
@@ -336,7 +340,7 @@ fn smoke_memtype_refuses_ram_alias() -> TestResult {
                 return TestResult::Fail("RAM alias refusal was not counted");
             }
             let legacy = legacy_user_leaf_flags(perms, true).bits();
-            if __user_leaf_flags_for_test(perms, true, ram).bits() != legacy {
+            if __user_leaf_flags_for_test(perms, true, ram, PageMarks::WRITTEN).bits() != legacy {
                 return TestResult::Fail("RAM leaf carries cache-type bits");
             }
         }
@@ -435,7 +439,7 @@ fn leaf_writable(bits: u64) -> bool {
 
 #[cfg(target_arch = "aarch64")]
 fn leaf_writable(bits: u64) -> bool {
-    bits & (0b11 << 6) == crate::aarch64::paging::PtFlags::AP_RW_EL0.bits()
+    bits & crate::aarch64::paging::PtFlags::DBM.bits() != 0
 }
 
 /// A device range mapped into a user address space through the real

@@ -21,7 +21,6 @@ struct TaskAnonReclaimer;
 
 static TASK_ANON_RECLAIMER: TaskAnonReclaimer = TaskAnonReclaimer;
 
-#[cfg(target_arch = "x86_64")]
 impl AnonReclaimer for TaskAnonReclaimer {
     fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize {
         // Node/memcg scope is plumbed but not yet applied: the scan
@@ -34,7 +33,6 @@ impl AnonReclaimer for TaskAnonReclaimer {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 impl TaskAnonReclaimer {
     /// `partition`: this kswapd worker's (index, count); candidate
     /// ranges are filtered to virtual addresses whose hash bucket
@@ -46,7 +44,6 @@ impl TaskAnonReclaimer {
         target_pages: usize,
         partition: Option<(usize, usize)>,
     ) -> usize {
-        use narf_memory::reclaim::plan_reclaim_ranges;
         use narf_scheduler::TaskId;
 
         let mut freed = 0usize;
@@ -86,49 +83,55 @@ impl TaskAnonReclaimer {
             if freed >= target_pages {
                 break;
             }
-            let remaining = target_pages - freed;
-            // Collect this space's cold private-anon runs (bounded to what we
-            // still need), plan a bounded batch, and execute it. Holding the
-            // `Arc` pins the address space so its `Drop` teardown cannot free
-            // the same frames concurrently, and the executor validates every
-            // range's root against this space.
-            let mut candidates = alloc::vec::Vec::new();
-            // Collect wider when partitioned: only this worker's
-            // bucket share survives the filter below.
-            let collect = match partition {
-                Some((_, workers)) => remaining.saturating_mul(workers.max(1)),
-                None => remaining,
-            };
-            aspace.collect_anon_reclaim_candidates(&mut candidates, collect);
-            if let Some((worker, workers)) = partition {
-                candidates.retain(|c| {
-                    narf_memory::reclaim::kswapd_worker_owns_addr(c.base.as_u64(), worker, workers)
-                });
+            #[cfg(target_arch = "x86_64")]
+            {
+                freed = freed.saturating_add(swap_out(&aspace, target_pages - freed, partition));
             }
-            if candidates.is_empty() {
-                continue;
-            }
-            let plan = plan_reclaim_ranges(&candidates, remaining, remaining);
-            if plan.ranges.is_empty() {
-                continue;
-            }
-            // SAFETY: `aspace` is a live identity-reachable root pinned by the
-            // `Arc`; the swap executor's per-page transition table keeps each
-            // selected page owned by this space for the transaction even under
-            // a concurrent fault on a sibling thread.
-            let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
-            freed = freed.saturating_add(report.swapped_pages);
         }
         freed
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-impl AnonReclaimer for TaskAnonReclaimer {
-    fn reclaim_anon(&self, _ctx: &ReclaimCtx) -> usize {
-        // Swap is x86_64-only today; nothing to reclaim elsewhere.
-        0
+/// Second tier: swap out the coldest pages of one address space, up to
+/// `remaining` of them. Swap is x86_64-only today.
+#[cfg(target_arch = "x86_64")]
+fn swap_out(
+    aspace: &narf_memory::AddressSpace,
+    remaining: usize,
+    partition: Option<(usize, usize)>,
+) -> usize {
+    use narf_memory::reclaim::plan_reclaim_ranges;
+    // Collect this space's cold private-anon runs (bounded to what we
+    // still need), plan a bounded batch, and execute it. Holding the
+    // `Arc` pins the address space so its `Drop` teardown cannot free
+    // the same frames concurrently, and the executor validates every
+    // range's root against this space.
+    let mut candidates = alloc::vec::Vec::new();
+    // Collect wider when partitioned: only this worker's
+    // bucket share survives the filter below.
+    let collect = match partition {
+        Some((_, workers)) => remaining.saturating_mul(workers.max(1)),
+        None => remaining,
+    };
+    aspace.collect_anon_reclaim_candidates(&mut candidates, collect);
+    if let Some((worker, workers)) = partition {
+        candidates.retain(|c| {
+            narf_memory::reclaim::kswapd_worker_owns_addr(c.base.as_u64(), worker, workers)
+        });
     }
+    if candidates.is_empty() {
+        return 0;
+    }
+    let plan = plan_reclaim_ranges(&candidates, remaining, remaining);
+    if plan.ranges.is_empty() {
+        return 0;
+    }
+    // SAFETY: `aspace` is a live identity-reachable root pinned by the
+    // `Arc`; the swap executor's per-page transition table keeps each
+    // selected page owned by this space for the transaction even under
+    // a concurrent fault on a sibling thread.
+    let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+    report.swapped_pages
 }
 
 /// Install the default anon-reclaim policy into the memory crate. Call once at
