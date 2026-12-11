@@ -1912,6 +1912,7 @@ pub struct MountLink {
     pub active: Arc<SuperActive>, // this attachment's superblock pin (s_active)
     pub path: String, // the attachment's host path (Mount.path, for rendering)
     pub flags: u64, // mount flags snapshot (Mount::flags, for MNT_NOSYMFOLLOW)
+    pub root_is_file: bool, // file-rooted mount: a crossing classifies as a leaf
 }
 
 impl MountNamespace {
@@ -1922,18 +1923,37 @@ impl MountNamespace {
 }
 ```
 
-`Mount` records `mountpoint` (the directory dentry the attachment is
-grafted at) and `parent` (the covering mount's id) at attach time, in
-`attach_arc` / `attach_bind`, and preserves both across namespace snapshot
-copies. The recording is sync best-effort: a mountpoint cold in the dcache
-at attach time records `None` / `None`, and the mount still attaches
-exactly as before — only the follow-down lookup cannot see it. Snapshot
-copies preserve `parent` verbatim, so a copied `parent` names the covering
-mount's id in the *source* namespace. `move_mount_tree` rewrites
-`Mount.path` without refreshing `mountpoint` / `parent`, so a moved mount's
-recorded parentage goes stale. `mount_at_dentry` matches by pointer
-identity on the mountpoint dentry and the topmost attachment wins when
-several mounts stack at one mountpoint.
+`Mount` records `mountpoint` (the dentry the attachment is grafted at)
+and `parent` (the covering mount's id) at attach time, in `attach_arc` /
+`attach_bind`. Each component below the covering mount's root is resolved
+against the covering filesystem: an existing directory or file is the
+mountpoint, and a name that does not exist there — a *fresh* mountpoint,
+the shape a mount made without first creating its target takes — gets a
+synthesised placeholder dentry, with the parent's negative entry for the
+name invalidated under the attach guard so a lookup that observed absence
+before the attach cannot publish a negative over it afterwards. Absent
+ancestors of a deep mountpoint get placeholders of their own. A
+file-rooted mount's placeholder is a file dentry, recorded but never
+published, so the bound file is not exposed to namespaces without the
+mount. The placeholder is marked (`Dentry::is_mountpoint_placeholder`):
+the dcache is global while mount tables are per-namespace, so walkers
+without a mount table treat it as absent (the fast path retries, a
+covering-filesystem miss reports `NotFound` and cannot publish a
+negative over it, creating the real name replaces it), and only the
+owning namespace's table crosses it. `parent` is the covering mount
+whenever one exists, even when a component could not be resolved;
+`None` / `None` only when no covering mount exists yet (the initial
+root, boot assembly mounting `/dev` before `/`). Snapshot copies
+preserve the mountpoint dentry and remap `parent` to the covering
+mount's copy in the new namespace; pivot copies do the same for the
+moved tree, grafting its root at `put_old`. Moving a mount re-grafts
+its root at the target (synthesising a placeholder there when the
+target is fresh) and invalidates a placeholder left at the source;
+unmounting the last mount at a name invalidates its placeholder, so
+the name is absent again rather than a fake empty directory.
+`mount_at_dentry` matches by pointer identity on the mountpoint dentry
+and the topmost attachment wins when several mounts stack at one
+mountpoint.
 
 The pinned walk (`resolve_pinned_async`, Refs #3177) is the dentry
 resolver userspace's `resolve_from_pin` drives: it walks components
@@ -1956,16 +1976,28 @@ magic links stop the walk with `PinnedTarget::MagicLink` and
 Partial progress is reported (`PinnedWalk { dir, mount, remaining,
 error, target }`), so a path that does not exist yet still renders
 from the longest resolved prefix. `PinnedMountLookup` is the trait
-`MountNamespace` and `VfsRegistry` both implement for the two
-lookups. Known limits (decided in the L3 lane): a mount whose
-mountpoint was cold in the dcache at attach time records
-`None` / `None`, so follow-down cannot see it and the walk stays in
-the covering filesystem; snapshot copies and `move_mount_tree` leave
-`parent` / `mountpoint` naming the source namespace / pre-move
-attachment, so a follow-up across a moved mount is a no-op rather
-than a wrong crossing. Both are documented limits, not silent
-misroutes, and the exact dentry-at-open recording that closes them
-belongs to a later lane.
+`MountNamespace` and `VfsRegistry` both implement for the walk's
+lookups. Dentry identity is not the only crossing: before honouring a
+negative dentry and before publishing one, and whenever a resolved
+component did not cross by identity (an alias or evicted mountpoint,
+a placeholder, a moved mount), the walk consults the mount table by
+child path (`mount_at_child`), with attachment-order visibility — a
+mount covered by a later overmount of an ancestor is never crossed
+into from the overmount, and a walk inside a covered mount still
+reaches the mounts grafted in it. A negative dentry therefore never
+shadows a mount, whether it predates the attach or another
+namespace's walk published it. An absent ancestor of a mount is
+descended (and, as a final component, stands) as a placeholder
+directory on the covering mount. Crossing into a file-rooted mount
+classifies as a leaf, not a directory. Follow-up derives the
+covering mount by path when no parent is recorded in the table
+(boot-order orphans) and rebuilds the placeholder chain when the
+recorded mountpoint was dropped. Known limits: renaming an ancestor
+of a mountpoint does not update mount paths (the string funnel and
+the consult then disagree about where the mount is, as they did for
+real mountpoints), and a placeholder shared by several namespaces
+invalidated by one namespace's unmount is re-crossed by the others
+through the consult rather than by identity.
 
 `FsInstance::magic` is Linux's `sb->s_magic`, which `statfs` reports as
 `f_type`. The `super_magic` module holds Linux's values and `for_fs_type`,

@@ -7849,15 +7849,15 @@ kernel_test_in!(
     smoke_mount_initial_root_has_no_mountpoint_or_parent
 );
 
-fn smoke_mount_snapshot_preserves_mountpoint_and_parent() -> TestResult {
+fn smoke_mount_snapshot_preserves_mountpoint_and_remaps_parent() -> TestResult {
     use alloc::sync::Arc;
     let Some((ns, parent_id, parent_root, child_id, _child_root)) = l1b_stacked_mounts() else {
         return TestResult::Fail("stacked-mount fixture failed to build");
     };
     let snap = ns.snapshot();
     // The snapshot's topmost mount at `/l1b-a` is the child's copy: a
-    // fresh id, but the mountpoint dentry and parent id copied verbatim —
-    // the parent id names the covering mount in the SOURCE namespace.
+    // fresh id, the mountpoint dentry preserved, and the parent id
+    // remapped to the covering mount's copy in the snapshot.
     let Some(copy_id) = snap.mount_id_at("/l1b-a") else {
         return TestResult::Fail("snapshot has no mount at /l1b-a");
     };
@@ -7867,8 +7867,15 @@ fn smoke_mount_snapshot_preserves_mountpoint_and_parent() -> TestResult {
     let Some(copy) = snap.mount_by_id(copy_id) else {
         return TestResult::Fail("mount_by_id missed the snapshot copy");
     };
-    if copy.parent != Some(parent_id) {
-        return TestResult::Fail("snapshot copy did not preserve the parent id");
+    let Some(copy_parent) = copy.parent else {
+        return TestResult::Fail("snapshot copy lost its parent");
+    };
+    if copy_parent == parent_id {
+        return TestResult::Fail("snapshot copy kept the source namespace's parent id");
+    }
+    match snap.mount_by_id(copy_parent) {
+        Some(parent_copy) if parent_copy.path == "/l1b-a" => {}
+        _ => return TestResult::Fail("snapshot copy's parent is not the covering copy"),
     }
     if !copy
         .mountpoint
@@ -7889,7 +7896,7 @@ fn smoke_mount_snapshot_preserves_mountpoint_and_parent() -> TestResult {
 }
 kernel_test_in!(
     "filesystem",
-    smoke_mount_snapshot_preserves_mountpoint_and_parent
+    smoke_mount_snapshot_preserves_mountpoint_and_remaps_parent
 );
 
 /// A namespace with a MemFs root holding the file `marker` and the
@@ -8124,3 +8131,551 @@ fn smoke_mount_at_dentry_lookup() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem", smoke_mount_at_dentry_lookup);
+
+// ── #3271: fresh mountpoints and the pinned walk ────────────────────────
+// A mount made at a path the covering filesystem does not hold (the
+// shape every fixture that mounts without first creating the target
+// makes) records a synthesised placeholder mountpoint and the covering
+// mount as parent, and the pinned walk crosses it by consulting the
+// mount table — including over a negative dentry published before the
+// attach. The placeholder is marked, so a namespace without the mount
+// does not see it.
+
+fn smoke_pinned_walk_crosses_fresh_mountpoint() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("fresh-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-sub", &[("file", b"")]));
+    // `fresh` does not exist in the root filesystem.
+    if ns.mount_arc(&auth, "/fresh", sub).is_err() {
+        return TestResult::Fail("mounting at a fresh mountpoint failed");
+    }
+    let Some(sub_id) = ns.mount_id_at("/fresh") else {
+        return TestResult::Fail("no mount at /fresh");
+    };
+    let Some(link) = ns.mount_by_id(sub_id) else {
+        return TestResult::Fail("mount_by_id missed the fresh mount");
+    };
+    if link.parent != Some(root.id) {
+        return TestResult::Fail("fresh mount did not record the covering mount as parent");
+    }
+    if !link
+        .mountpoint
+        .as_ref()
+        .is_some_and(|mp| mp.is_mountpoint_placeholder())
+    {
+        return TestResult::Fail("fresh mount did not record a placeholder mountpoint");
+    }
+    // Intermediate crossing into the mounted filesystem.
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "fresh/file") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != sub_id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+    {
+        return TestResult::Fail("the walk did not cross the fresh mountpoint");
+    }
+    // The mountpoint itself as the final component.
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "fresh") else {
+        return TestResult::Fail("the final-component walk did not complete");
+    };
+    if walk.mount.id != sub_id || !matches!(&walk.target, Some(PinnedTarget::Directory)) {
+        return TestResult::Fail("the mountpoint itself did not resolve to the mount root");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_crosses_fresh_mountpoint
+);
+
+fn smoke_pinned_walk_negative_dentry_does_not_shadow_fresh_mount() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("fresh-negative-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    // Walk the name before the mount exists: both the intermediate and
+    // final shapes miss and publish a negative dentry for `fresh`.
+    for path in ["fresh/file", "fresh"] {
+        let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, path) else {
+            return TestResult::Fail("the pre-mount walk did not complete");
+        };
+        if !matches!(walk.error, Some(FsError::NotFound)) {
+            return TestResult::Fail("the pre-mount walk did not report NotFound");
+        }
+    }
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> =
+        Arc::new(MemFs::with_seeds("fresh-negative-sub", &[("file", b"")]));
+    if ns.mount_arc(&auth, "/fresh", sub).is_err() {
+        return TestResult::Fail("mounting at a fresh mountpoint failed");
+    }
+    let Some(sub_id) = ns.mount_id_at("/fresh") else {
+        return TestResult::Fail("no mount at /fresh");
+    };
+    // The negative dentry must not shadow the mount, intermediate or
+    // final — and a table-less walk of the covering filesystem, which
+    // misses and tries to publish a negative over the placeholder,
+    // must not re-poison it either.
+    if crate::resolve_dentry(root.root.clone(), "fresh/file").is_ok() {
+        return TestResult::Fail("a table-less walk saw through the placeholder");
+    }
+    for (path, leaf) in [("fresh/file", true), ("fresh", false)] {
+        let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, path) else {
+            return TestResult::Fail("the post-mount walk did not complete");
+        };
+        let target_ok = if leaf {
+            matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        } else {
+            matches!(&walk.target, Some(PinnedTarget::Directory))
+        };
+        if walk.mount.id != sub_id || !target_ok {
+            return TestResult::Fail("a negative dentry shadowed the fresh mount");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_negative_dentry_does_not_shadow_fresh_mount
+);
+
+fn smoke_pinned_walk_fresh_mountpoint_namespace_isolation() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("fresh-iso-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    // Snapshot BEFORE the fresh mount: the snapshot shares the root
+    // filesystem and its dcache, but not the mount.
+    let snap = ns.snapshot();
+    let Some(snap_root) = snap.mount_id_at("/").and_then(|id| snap.mount_by_id(id)) else {
+        return TestResult::Fail("snapshot has no root mount");
+    };
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-iso-sub", &[("file", b"")]));
+    if ns.mount_arc(&auth, "/fresh", sub).is_err() {
+        return TestResult::Fail("mounting at a fresh mountpoint failed");
+    }
+    let Some(sub_id) = ns.mount_id_at("/fresh") else {
+        return TestResult::Fail("no mount at /fresh");
+    };
+    // The placeholder is in the shared dcache, but the snapshot's
+    // table has no mount there: the name is absent for it.
+    let Some(walk) = pinned_walk(
+        &snap,
+        &snap_root,
+        snap_root.root.clone(),
+        &snap_root,
+        "fresh/file",
+    ) else {
+        return TestResult::Fail("the snapshot walk did not complete");
+    };
+    if !matches!(walk.error, Some(FsError::NotFound)) {
+        return TestResult::Fail("the fresh mount leaked into the snapshot namespace");
+    }
+    // Creating the name in the shared covering filesystem (what a
+    // mkdir in the snapshot does) invalidates the placeholder; the
+    // owning namespace still crosses by its table, and the snapshot
+    // now sees the real directory.
+    let Some(root_dir) = root.root.directory() else {
+        return TestResult::Fail("root mount has no directory");
+    };
+    match poll_once_resolve(root_dir.mkdir("fresh")) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("creating the underlying directory failed"),
+    }
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "fresh/file") else {
+        return TestResult::Fail("the owning walk did not complete");
+    };
+    if walk.mount.id != sub_id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+    {
+        return TestResult::Fail("the owning namespace stopped crossing after mkdir");
+    }
+    let Some(walk) = pinned_walk(
+        &snap,
+        &snap_root,
+        snap_root.root.clone(),
+        &snap_root,
+        "fresh",
+    ) else {
+        return TestResult::Fail("the snapshot walk did not complete");
+    };
+    if walk.mount.id != snap_root.id || !matches!(&walk.target, Some(PinnedTarget::Directory)) {
+        return TestResult::Fail("the snapshot did not see the real directory");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_fresh_mountpoint_namespace_isolation
+);
+
+fn smoke_pinned_walk_deep_fresh_mountpoint() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("fresh-deep-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-deep-sub", &[("file", b"")]));
+    // Neither `a` nor `a/b` exists in the root filesystem.
+    if ns.mount_arc(&auth, "/a/b/c", sub).is_err() {
+        return TestResult::Fail("mounting at a deep fresh mountpoint failed");
+    }
+    let Some(sub_id) = ns.mount_id_at("/a/b/c") else {
+        return TestResult::Fail("no mount at /a/b/c");
+    };
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "a/b/c/file") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != sub_id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+    {
+        return TestResult::Fail("the walk did not reach the deep fresh mount");
+    }
+    // An absent ancestor of the mount stands as a directory on the
+    // covering mount (stat, a mkdir parent).
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "a/b") else {
+        return TestResult::Fail("the ancestor walk did not complete");
+    };
+    if walk.mount.id != root.id || !matches!(&walk.target, Some(PinnedTarget::Directory)) {
+        return TestResult::Fail("the absent ancestor did not stand as a directory");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_deep_fresh_mountpoint
+);
+
+fn smoke_pinned_walk_stacked_fresh_mounts_and_unmount() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("fresh-stack-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let lower: Arc<dyn FsInstance> =
+        Arc::new(MemFs::with_seeds("fresh-stack-lower", &[("lower", b"")]));
+    let upper: Arc<dyn FsInstance> =
+        Arc::new(MemFs::with_seeds("fresh-stack-upper", &[("upper", b"")]));
+    if ns.mount_arc(&auth, "/fresh", lower).is_err()
+        || ns.mount_arc(&auth, "/fresh", upper).is_err()
+    {
+        return TestResult::Fail("stacking fresh mounts failed");
+    }
+    let Some(upper_id) = ns.mount_id_at("/fresh") else {
+        return TestResult::Fail("no mount at /fresh");
+    };
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "fresh/upper") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != upper_id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "upper")
+    {
+        return TestResult::Fail("the walk did not reach the topmost fresh mount");
+    }
+    // Unmounting the top reveals the lower fresh mount.
+    if ns.unmount("/fresh").is_err() {
+        return TestResult::Fail("unmounting the top fresh mount failed");
+    }
+    let Some(lower_id) = ns.mount_id_at("/fresh") else {
+        return TestResult::Fail("the lower fresh mount vanished");
+    };
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "fresh/lower") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != lower_id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "lower")
+    {
+        return TestResult::Fail("the walk did not reach the revealed fresh mount");
+    }
+    // Unmounting the last one removes the placeholder: the name is
+    // absent again, not a fake empty directory.
+    if ns.unmount("/fresh").is_err() {
+        return TestResult::Fail("unmounting the last fresh mount failed");
+    }
+    for path in ["fresh/lower", "fresh"] {
+        let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, path) else {
+            return TestResult::Fail("the post-unmount walk did not complete");
+        };
+        if !matches!(walk.error, Some(FsError::NotFound)) {
+            return TestResult::Fail("the placeholder outlived the last fresh mount");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_stacked_fresh_mounts_and_unmount
+);
+
+fn smoke_pinned_walk_dotdot_and_no_xdev_at_fresh_mountpoint() -> TestResult {
+    use crate::{
+        bootstrap_mount_authority, Dentry, FsError, FsInstance, MemFs, PinnedScope, PinnedTarget,
+    };
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("fresh-dotdot-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-dotdot-sub", &[]));
+    if ns.mount_arc(&auth, "/fresh", sub).is_err() {
+        return TestResult::Fail("mounting at a fresh mountpoint failed");
+    }
+    let Some(sub) = ns.mount_id_at("/fresh").and_then(|id| ns.mount_by_id(id)) else {
+        return TestResult::Fail("no mount at /fresh");
+    };
+    // `..` from the fresh mount's root lands beside its mountpoint.
+    let Some(walk) = pinned_walk(&ns, &sub, sub.root.clone(), &root, "../marker") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != root.id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || Dentry::d_path(&walk.dir, &root.root).as_deref() != Some("/")
+    {
+        return TestResult::Fail("`..` from a fresh mount root did not land beside it");
+    }
+    // NO_XDEV refuses the fresh crossing like any other.
+    let scope = PinnedScope {
+        no_xdev: true,
+        xdev_mount: Some(root.id),
+        ..PinnedScope::default()
+    };
+    let Some(walk) = pinned_walk_scoped(&ns, &root, root.root.clone(), &root, "fresh", scope)
+    else {
+        return TestResult::Fail("the NO_XDEV walk did not complete");
+    };
+    if !matches!(walk.error, Some(FsError::CrossDevice)) {
+        return TestResult::Fail("NO_XDEV let the walk cross a fresh mountpoint");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_dotdot_and_no_xdev_at_fresh_mountpoint
+);
+
+fn smoke_pinned_walk_moved_fresh_mount() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("fresh-move-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-move-sub", &[("file", b"")]));
+    if ns.mount_arc(&auth, "/fresh", sub).is_err() {
+        return TestResult::Fail("mounting at a fresh mountpoint failed");
+    }
+    let Some(sub_id) = ns.mount_id_at("/fresh") else {
+        return TestResult::Fail("no mount at /fresh");
+    };
+    // Move fresh -> fresh: the target name does not exist either.
+    if ns.move_mount("/fresh", "/moved").is_err() {
+        return TestResult::Fail("moving the fresh mount failed");
+    }
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "moved/file") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != sub_id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+    {
+        return TestResult::Fail("the walk did not reach the moved fresh mount");
+    }
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "fresh/file") else {
+        return TestResult::Fail("the source walk did not complete");
+    };
+    if !matches!(walk.error, Some(FsError::NotFound)) {
+        return TestResult::Fail("the moved mount still answered at its source");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_moved_fresh_mount
+);
+
+fn smoke_pinned_walk_snapshot_of_fresh_mount() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("fresh-snap-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-snap-sub", &[("file", b"")]));
+    if ns.mount_arc(&auth, "/fresh", sub).is_err() {
+        return TestResult::Fail("mounting at a fresh mountpoint failed");
+    }
+    let snap = ns.snapshot();
+    let Some(snap_root) = snap.mount_id_at("/").and_then(|id| snap.mount_by_id(id)) else {
+        return TestResult::Fail("snapshot has no root mount");
+    };
+    let Some(snap_sub) = snap
+        .mount_id_at("/fresh")
+        .and_then(|id| snap.mount_by_id(id))
+    else {
+        return TestResult::Fail("snapshot has no mount at /fresh");
+    };
+    if snap_sub.parent != Some(snap_root.id) {
+        return TestResult::Fail("snapshot fresh mount's parent is not the snapshot root");
+    }
+    let Some(walk) = pinned_walk(
+        &snap,
+        &snap_root,
+        snap_root.root.clone(),
+        &snap_root,
+        "fresh/file",
+    ) else {
+        return TestResult::Fail("the snapshot walk did not complete");
+    };
+    if walk.mount.id != snap_sub.id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+    {
+        return TestResult::Fail("the snapshot walk did not cross the fresh mountpoint");
+    }
+    // `..` from the snapshot copy's root lands beside the mountpoint
+    // in the snapshot.
+    let Some(walk) = pinned_walk(
+        &snap,
+        &snap_sub,
+        snap_sub.root.clone(),
+        &snap_root,
+        "../marker",
+    ) else {
+        return TestResult::Fail("the snapshot `..` walk did not complete");
+    };
+    if walk.mount.id != snap_root.id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+    {
+        return TestResult::Fail("snapshot `..` did not land beside the fresh mountpoint");
+    }
+    let _ = root;
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_snapshot_of_fresh_mount
+);
+
+fn smoke_pinned_walk_fresh_file_bind_mount() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsError, PinnedTarget};
+    let Some((ns, root)) = pinned_walk_ns("fresh-filebind-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    // Bind the root's `marker` file onto a name that does not exist.
+    if ns.bind_mount(&auth, "/marker", "/freshfile").is_err() {
+        return TestResult::Fail("binding a file onto a fresh name failed");
+    }
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "freshfile") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != root.id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "freshfile")
+    {
+        return TestResult::Fail("the fresh file bind did not classify as a leaf");
+    }
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "freshfile/x") else {
+        return TestResult::Fail("the intermediate walk did not complete");
+    };
+    if !matches!(walk.error, Some(FsError::NotFound)) {
+        return TestResult::Fail("the walk descended into a file mount");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_fresh_file_bind_mount
+);
+
+fn smoke_pinned_walk_covered_fresh_mount_stays_covered() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("fresh-covered-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let deep: Arc<dyn FsInstance> =
+        Arc::new(MemFs::with_seeds("fresh-covered-deep", &[("file", b"")]));
+    let upper: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-covered-upper", &[]));
+    if ns.mount_arc(&auth, "/a/b", deep).is_err() {
+        return TestResult::Fail("mounting the deep fresh mount failed");
+    }
+    // Overmount the ancestor: the deep mount is covered and must not
+    // be reached through the overmount by path equality.
+    if ns.mount_arc(&auth, "/a", upper).is_err() {
+        return TestResult::Fail("overmounting the ancestor failed");
+    }
+    let Some(upper_id) = ns.mount_id_at("/a") else {
+        return TestResult::Fail("no mount at /a");
+    };
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "a") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != upper_id || !matches!(&walk.target, Some(PinnedTarget::Directory)) {
+        return TestResult::Fail("the walk did not reach the overmount");
+    }
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "a/b/file") else {
+        return TestResult::Fail("the covered walk did not complete");
+    };
+    if !matches!(walk.error, Some(FsError::NotFound)) {
+        return TestResult::Fail("the walk crossed into a covered fresh mount");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_covered_fresh_mount_stays_covered
+);
+
+fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedTarget};
+    use alloc::sync::Arc;
+    // Boot assembly order: /dev before /, so the /dev mount records
+    // no parent and no mountpoint.
+    let ns = MountNamespace::from_mounts(&[], None);
+    let auth = bootstrap_mount_authority();
+    let dev: Arc<dyn FsInstance> =
+        Arc::new(MemFs::with_seeds("fresh-orphan-dev", &[("file", b"")]));
+    if ns.mount_arc(&auth, "/dev", dev).is_err() {
+        return TestResult::Fail("mounting /dev first failed");
+    }
+    let root_fs: Arc<dyn FsInstance> =
+        Arc::new(MemFs::with_seeds("fresh-orphan-root", &[("marker", b"")]));
+    if ns.mount_arc(&auth, "/", root_fs).is_err() {
+        return TestResult::Fail("mounting the root second failed");
+    }
+    let Some(root) = ns.mount_id_at("/").and_then(|id| ns.mount_by_id(id)) else {
+        return TestResult::Fail("no root mount");
+    };
+    let Some(dev) = ns.mount_id_at("/dev").and_then(|id| ns.mount_by_id(id)) else {
+        return TestResult::Fail("no mount at /dev");
+    };
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "dev/file") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != dev.id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+    {
+        return TestResult::Fail("the walk did not cross into the orphan mount");
+    }
+    let Some(walk) = pinned_walk(&ns, &dev, dev.root.clone(), &root, "../marker") else {
+        return TestResult::Fail("the `..` walk did not complete");
+    };
+    if walk.mount.id != root.id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+    {
+        return TestResult::Fail("`..` from the orphan mount did not land beside it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_mount_attached_before_covering_root
+);

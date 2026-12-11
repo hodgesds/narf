@@ -185,7 +185,8 @@ pub use page_cache::{
     PageKey, WritebackFolio, WritebackIter, PAGE_SIZE,
 };
 pub use pathwalk::{
-    begin_path_mutation, begin_path_rename, rename_dentry_same_dir, Dentry, PathMutationGuard,
+    begin_mountpoint_attach, begin_path_mutation, begin_path_rename, rename_dentry_same_dir,
+    Dentry, PathMutationGuard,
 };
 pub use posix_acl::{
     posix_acl_create, posix_acl_permission, posix_acl_update_mode, AclCreate, AclDecision,
@@ -4468,6 +4469,27 @@ pub trait PinnedMountLookup: Sync {
     fn mount_to_follow_down(&self, dentry: &Dentry, covering: &MountLink) -> Option<MountLink>;
     /// The attachment with mount id `id`, if still mounted (follow-up).
     fn mount_by_id(&self, id: u64) -> Option<MountLink>;
+    /// The attachment grafted at child `name` of `parent` on `covering`,
+    /// by mount-table path — the consult that reaches a mount whose
+    /// mountpoint name does not exist in the covering filesystem (a
+    /// fresh mountpoint), where no dentry identity can match. `None`
+    /// when no visible mount sits at that child path.
+    fn mount_at_child(
+        &self,
+        parent: &Dentry,
+        covering: &MountLink,
+        name: &str,
+    ) -> Option<MountLink>;
+    /// Whether a visible mount sits strictly below child `name` of
+    /// `parent` on `covering`, so the walk may descend a synthesised
+    /// intermediate placeholder towards it instead of reporting the
+    /// absent ancestor missing.
+    fn has_mount_below_child(&self, parent: &Dentry, covering: &MountLink, name: &str) -> bool;
+    /// The visible mount covering host path `path`, other than
+    /// `exclude_id` — follow-up's covering derivation for a mount
+    /// attached before its covering mount existed (boot assembly),
+    /// whose recorded parent is therefore absent.
+    fn covering_mount_of(&self, path: &str, exclude_id: u64) -> Option<MountLink>;
 }
 
 impl PinnedMountLookup for MountNamespace {
@@ -4477,6 +4499,20 @@ impl PinnedMountLookup for MountNamespace {
     fn mount_by_id(&self, id: u64) -> Option<MountLink> {
         MountNamespace::mount_by_id(self, id)
     }
+    fn mount_at_child(
+        &self,
+        parent: &Dentry,
+        covering: &MountLink,
+        name: &str,
+    ) -> Option<MountLink> {
+        self.store().mount_at_child(parent, covering, name)
+    }
+    fn has_mount_below_child(&self, parent: &Dentry, covering: &MountLink, name: &str) -> bool {
+        self.store().has_mount_below_child(parent, covering, name)
+    }
+    fn covering_mount_of(&self, path: &str, exclude_id: u64) -> Option<MountLink> {
+        self.store().covering_mount_of(path, exclude_id)
+    }
 }
 
 impl PinnedMountLookup for VfsRegistry {
@@ -4485,6 +4521,20 @@ impl PinnedMountLookup for VfsRegistry {
     }
     fn mount_by_id(&self, id: u64) -> Option<MountLink> {
         VfsRegistry::mount_by_id(self, id)
+    }
+    fn mount_at_child(
+        &self,
+        parent: &Dentry,
+        covering: &MountLink,
+        name: &str,
+    ) -> Option<MountLink> {
+        VfsRegistry::mount_at_child(self, parent, covering, name)
+    }
+    fn has_mount_below_child(&self, parent: &Dentry, covering: &MountLink, name: &str) -> bool {
+        VfsRegistry::has_mount_below_child(self, parent, covering, name)
+    }
+    fn covering_mount_of(&self, path: &str, exclude_id: u64) -> Option<MountLink> {
+        VfsRegistry::covering_mount_of(self, path, exclude_id)
     }
 }
 
@@ -4529,6 +4579,91 @@ fn follow_down_mount(
         }
     }
     Ok(current)
+}
+
+/// What crossing into the mount at a child name yields: a directory
+/// mount's root (after following any stack on it), or a file-rooted
+/// mount, which the walk classifies as a leaf in the parent.
+enum MountChildCross {
+    Directory(Arc<Dentry>, MountLink),
+    File(MountLink),
+}
+
+/// Consult the mount table for a mount grafted at child `name` of
+/// `parent` on `covering` and cross into it — the path that reaches a
+/// fresh mountpoint, whose name does not exist in the covering
+/// filesystem for a dentry lookup to find. `None` when no visible
+/// mount sits there; `Err(CrossDevice)` when `NO_XDEV` refuses.
+fn cross_mount_child(
+    mounts: &dyn PinnedMountLookup,
+    parent: &Dentry,
+    covering: &MountLink,
+    name: &str,
+    xdev: &XdevScope,
+) -> Option<Result<MountChildCross, FsError>> {
+    let link = mounts.mount_at_child(parent, covering, name)?;
+    if let Err(error) = xdev.cross(covering.id, link.id) {
+        return Some(Err(error));
+    }
+    // A mount stacked on this one's root is the visible one; follow
+    // the stack exactly as arriving at a recorded mountpoint does.
+    Some(
+        follow_down_mount(mounts, link.root.clone(), &link, xdev).map(|(root, top)| {
+            if top.root_is_file {
+                MountChildCross::File(top)
+            } else {
+                MountChildCross::Directory(root, top)
+            }
+        }),
+    )
+}
+
+/// Follow-down from a resolved directory component, with the
+/// mount-table consult as the fallback when dentry identity did not
+/// cross: an alias dentry for the mountpoint, an evicted or
+/// never-cached mountpoint, a moved mount, or a synthesised
+/// placeholder another namespace published. The returned mount is
+/// file-rooted when the visible mount at the name is a file bind;
+/// the caller classifies that as a leaf (final) or not-a-directory
+/// (intermediate).
+fn follow_down_or_child(
+    mounts: &dyn PinnedMountLookup,
+    parent: &Dentry,
+    covering: &MountLink,
+    name: &str,
+    dentry: Arc<Dentry>,
+    xdev: &XdevScope,
+) -> Result<(Arc<Dentry>, MountLink), FsError> {
+    let (next, next_mount) = follow_down_mount(mounts, dentry, covering, xdev)?;
+    if next_mount.id != covering.id {
+        return Ok((next, next_mount));
+    }
+    match cross_mount_child(mounts, parent, covering, name, xdev) {
+        Some(Ok(MountChildCross::Directory(root, link))) => Ok((root, link)),
+        Some(Ok(MountChildCross::File(link))) => Ok((link.root.clone(), link)),
+        Some(Err(error)) => Err(error),
+        None => Ok((next, next_mount)),
+    }
+}
+
+/// The placeholder dentry for an absent ancestor of a mount: the
+/// cached one when attach synthesis published it, else a reference
+/// placeholder the walk descends without caching a negative.
+fn placeholder_child(parent: &Arc<Dentry>, name: &str) -> Arc<Dentry> {
+    if let Some(cached) = pathwalk::cached_child(parent, name) {
+        if cached.is_mountpoint_placeholder() {
+            return cached;
+        }
+    }
+    pathwalk::reference_mountpoint_placeholder(parent, name, mountpoint_placeholder_dir())
+}
+
+/// The empty directory a synthesised mountpoint placeholder carries.
+/// It is never the mounted filesystem's root: the placeholder is a
+/// marker in the covering filesystem's namespace, and only the mount
+/// table decides whether a walk crosses it.
+fn mountpoint_placeholder_dir() -> Arc<dyn DirOps> {
+    Arc::new(EmptyDir)
 }
 
 /// `RESOLVE_NO_XDEV` for one walk.
@@ -4608,9 +4743,21 @@ async fn mountpoint_for_follow_up(mount: &MountLink, covering: &MountLink) -> Op
                 }
                 rest.trim_start_matches('/')
             };
-            resolve_directory_dentry_async(covering.root.clone(), rel)
-                .await
-                .ok()
+            if rel.is_empty() {
+                // Stacked on the covering mount's own root.
+                return Some(covering.root.clone());
+            }
+            // Rebuild the mountpoint chain from the covering root:
+            // existing components resolve as themselves, absent ones
+            // (a fresh mountpoint, or one attached before its
+            // covering mount existed) as placeholders, so `..` lands
+            // beside the mountpoint with a parent chain to climb.
+            // This never publishes a negative dentry for the name.
+            let mut current = covering.root.clone();
+            for component in rel.split('/').filter(|c| !c.is_empty()) {
+                current = attach_child_dentry(&current, component, None)?;
+            }
+            Some(current)
         }
     }
 }
@@ -4637,11 +4784,17 @@ async fn follow_up_mount(
     pinned_root: &PinnedStart,
     xdev: &XdevScope,
 ) -> Result<Option<FollowUpMount>, FsError> {
-    let Some(parent_id) = current_mount.parent else {
-        return Ok(None);
-    };
-    let Some(parent) = mounts.mount_by_id(parent_id) else {
-        return Ok(None);
+    // The recorded parent, unless there is none recorded (attached
+    // before its covering mount existed, as boot assembly mounts
+    // /dev before /) or it is no longer in this table (a namespace
+    // copy whose parent id named the source table): derive the
+    // covering mount from the path, as the string routing does.
+    let parent = match current_mount.parent.and_then(|id| mounts.mount_by_id(id)) {
+        Some(parent) => parent,
+        None => match mounts.covering_mount_of(&current_mount.path, current_mount.id) {
+            Some(parent) => parent,
+            None => return Ok(None),
+        },
     };
     xdev.cross(current_mount.id, parent.id)?;
     // Linux `follow_up`: the walk moves to the covering mount, onto the
@@ -4847,6 +5000,107 @@ pub fn resolve_pinned_async<'a>(
             // Decide intermediate vs final by peeking the queue.
             let is_final = remaining.is_empty();
 
+            // A synthesised mountpoint placeholder cached for this
+            // name: the name does not exist in the covering
+            // filesystem, so only the mount table can say whether
+            // this walk crosses here (a mount in this namespace), or
+            // descends towards a mount below it. No mount in this
+            // table means the placeholder is another namespace's:
+            // fall through to the reference walk, which misses in
+            // the covering filesystem and reports NotFound without
+            // publishing a negative over the placeholder.
+            if pathwalk::cached_child(&current, &seg)
+                .is_some_and(|cached| cached.is_mountpoint_placeholder())
+            {
+                match cross_mount_child(mounts, &current, &current_mount, &seg, &xdev) {
+                    Some(Ok(MountChildCross::Directory(root, link))) => {
+                        if is_final {
+                            return outcome(
+                                root,
+                                link,
+                                remaining,
+                                None,
+                                Some(PinnedTarget::Directory),
+                            );
+                        }
+                        if parent_chain.try_reserve(1).is_err() {
+                            remaining
+                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                            return outcome(
+                                current,
+                                current_mount,
+                                remaining,
+                                Some(FsError::OutOfMemory),
+                                None,
+                            );
+                        }
+                        parent_chain.push((current.clone(), current_mount.clone()));
+                        current = root;
+                        current_mount = link;
+                        continue;
+                    }
+                    Some(Ok(MountChildCross::File(_))) => {
+                        if is_final {
+                            return outcome(
+                                current,
+                                current_mount,
+                                remaining,
+                                None,
+                                Some(PinnedTarget::Leaf {
+                                    name: seg.clone().into_owned(),
+                                }),
+                            );
+                        }
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(
+                            current,
+                            current_mount,
+                            remaining,
+                            Some(FsError::NotFound),
+                            None,
+                        );
+                    }
+                    Some(Err(error)) => {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(current, current_mount, remaining, Some(error), None);
+                    }
+                    None if is_final
+                        && mounts.has_mount_below_child(&current, &current_mount, &seg) =>
+                    {
+                        // The absent ancestor of a mount, as the
+                        // final component: a directory the walk can
+                        // stand on (stat, a mkdir parent), on the
+                        // covering mount.
+                        return outcome(
+                            placeholder_child(&current, &seg),
+                            current_mount,
+                            remaining,
+                            None,
+                            Some(PinnedTarget::Directory),
+                        );
+                    }
+                    None if !is_final
+                        && mounts.has_mount_below_child(&current, &current_mount, &seg) =>
+                    {
+                        if parent_chain.try_reserve(1).is_err() {
+                            remaining
+                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                            return outcome(
+                                current,
+                                current_mount,
+                                remaining,
+                                Some(FsError::OutOfMemory),
+                                None,
+                            );
+                        }
+                        parent_chain.push((current.clone(), current_mount.clone()));
+                        current = placeholder_child(&current, &seg);
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+
             // Per-component dcache fallback (#2901 D1): the whole-path
             // RCU probe only fires when every component is warm; a hit
             // skips the filesystem lookup entirely; a negative dentry is
@@ -4868,11 +5122,51 @@ pub fn resolve_pinned_async<'a>(
                                 None,
                             );
                         }
+                        let (next, next_mount) = match follow_down_or_child(
+                            mounts,
+                            &current,
+                            &current_mount,
+                            &seg,
+                            directory,
+                            &xdev,
+                        ) {
+                            Ok(next) => next,
+                            Err(error) => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(error),
+                                    None,
+                                );
+                            }
+                        };
+                        if next_mount.root_is_file {
+                            remaining
+                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                            return outcome(
+                                current,
+                                current_mount,
+                                remaining,
+                                Some(FsError::NotFound),
+                                None,
+                            );
+                        }
                         parent_chain.push((current.clone(), current_mount.clone()));
-                        let (next, next_mount) =
-                            match follow_down_mount(mounts, directory, &current_mount, &xdev) {
-                                Ok(next) => next,
-                                Err(error) => {
+                        current = next;
+                        current_mount = next_mount;
+                        continue;
+                    }
+                    pathwalk::FastDirectory::Negative => {
+                        // A negative dentry must not shadow a mount:
+                        // it may predate the attach, or another
+                        // namespace's walk may have published it.
+                        match cross_mount_child(mounts, &current, &current_mount, &seg, &xdev) {
+                            Some(Ok(MountChildCross::Directory(root, link))) => {
+                                if parent_chain.try_reserve(1).is_err() {
                                     remaining.push_front(alloc::borrow::Cow::Owned(
                                         seg.clone().into_owned(),
                                     ));
@@ -4880,24 +5174,57 @@ pub fn resolve_pinned_async<'a>(
                                         current,
                                         current_mount,
                                         remaining,
-                                        Some(error),
+                                        Some(FsError::OutOfMemory),
                                         None,
                                     );
                                 }
-                            };
-                        current = next;
-                        current_mount = next_mount;
-                        continue;
-                    }
-                    pathwalk::FastDirectory::Negative => {
-                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
-                        return outcome(
-                            current,
-                            current_mount,
-                            remaining,
-                            Some(FsError::NotFound),
-                            None,
-                        );
+                                parent_chain.push((current.clone(), current_mount.clone()));
+                                current = root;
+                                current_mount = link;
+                                continue;
+                            }
+                            Some(Err(error)) => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(error),
+                                    None,
+                                );
+                            }
+                            _ if mounts.has_mount_below_child(&current, &current_mount, &seg) => {
+                                if parent_chain.try_reserve(1).is_err() {
+                                    remaining.push_front(alloc::borrow::Cow::Owned(
+                                        seg.clone().into_owned(),
+                                    ));
+                                    return outcome(
+                                        current,
+                                        current_mount,
+                                        remaining,
+                                        Some(FsError::OutOfMemory),
+                                        None,
+                                    );
+                                }
+                                parent_chain.push((current.clone(), current_mount.clone()));
+                                current = placeholder_child(&current, &seg);
+                                continue;
+                            }
+                            _ => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(FsError::NotFound),
+                                    None,
+                                );
+                            }
+                        }
                     }
                     pathwalk::FastDirectory::Retry => {}
                 }
@@ -4910,6 +5237,81 @@ pub fn resolve_pinned_async<'a>(
                         // (The fast path returns Retry for symlinks, so a
                         // hit here is a plain file or directory.)
                         let kind = f.stat().mode.file_type;
+                        // A mount grafted at this name shadows whatever the
+                        // covering filesystem holds there — a directory, a file,
+                        // or a symlink to the mountpoint — so consult the table
+                        // before classifying the component. The one exception is
+                        // a final symlink in NoFollow mode, which names the link
+                        // itself. Consulting before `cache_file` also keeps the
+                        // underlying entry from replacing a synthesised
+                        // placeholder mountpoint.
+                        if !(kind == FileType::Symlink && is_final && !follow_final) {
+                            match cross_mount_child(mounts, &current, &current_mount, &seg, &xdev) {
+                                Some(Ok(MountChildCross::Directory(root, link))) => {
+                                    if is_final {
+                                        return outcome(
+                                            root,
+                                            link,
+                                            remaining,
+                                            None,
+                                            Some(PinnedTarget::Directory),
+                                        );
+                                    }
+                                    if parent_chain.try_reserve(1).is_err() {
+                                        remaining.push_front(alloc::borrow::Cow::Owned(
+                                            seg.clone().into_owned(),
+                                        ));
+                                        return outcome(
+                                            current,
+                                            current_mount,
+                                            remaining,
+                                            Some(FsError::OutOfMemory),
+                                            None,
+                                        );
+                                    }
+                                    parent_chain.push((current.clone(), current_mount.clone()));
+                                    current = root;
+                                    current_mount = link;
+                                    continue;
+                                }
+                                Some(Ok(MountChildCross::File(_))) => {
+                                    if is_final {
+                                        return outcome(
+                                            current,
+                                            current_mount,
+                                            remaining,
+                                            None,
+                                            Some(PinnedTarget::Leaf {
+                                                name: seg.clone().into_owned(),
+                                            }),
+                                        );
+                                    }
+                                    remaining.push_front(alloc::borrow::Cow::Owned(
+                                        seg.clone().into_owned(),
+                                    ));
+                                    return outcome(
+                                        current,
+                                        current_mount,
+                                        remaining,
+                                        Some(FsError::NotFound),
+                                        None,
+                                    );
+                                }
+                                Some(Err(error)) => {
+                                    remaining.push_front(alloc::borrow::Cow::Owned(
+                                        seg.clone().into_owned(),
+                                    ));
+                                    return outcome(
+                                        current,
+                                        current_mount,
+                                        remaining,
+                                        Some(error),
+                                        None,
+                                    );
+                                }
+                                None => {}
+                            }
+                        }
                         if kind == FileType::Dir {
                             // A final directory: resolve its dentry via
                             // the directory shape, as the reference path
@@ -4966,23 +5368,39 @@ pub fn resolve_pinned_async<'a>(
                                 .unwrap_or_else(|| {
                                     pathwalk::reference_directory(&current, &seg, next)
                                 });
-                            let (next, next_mount) =
-                                match follow_down_mount(mounts, next_dentry, &current_mount, &xdev)
-                                {
-                                    Ok(next) => next,
-                                    Err(error) => {
-                                        remaining.push_front(alloc::borrow::Cow::Owned(
-                                            seg.clone().into_owned(),
-                                        ));
-                                        return outcome(
-                                            current,
-                                            current_mount,
-                                            remaining,
-                                            Some(error),
-                                            None,
-                                        );
-                                    }
-                                };
+                            let (next, next_mount) = match follow_down_or_child(
+                                mounts,
+                                &current,
+                                &current_mount,
+                                &seg,
+                                next_dentry,
+                                &xdev,
+                            ) {
+                                Ok(next) => next,
+                                Err(error) => {
+                                    remaining.push_front(alloc::borrow::Cow::Owned(
+                                        seg.clone().into_owned(),
+                                    ));
+                                    return outcome(
+                                        current,
+                                        current_mount,
+                                        remaining,
+                                        Some(error),
+                                        None,
+                                    );
+                                }
+                            };
+                            if next_mount.root_is_file {
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    None,
+                                    Some(PinnedTarget::Leaf {
+                                        name: seg.clone().into_owned(),
+                                    }),
+                                );
+                            }
                             return outcome(
                                 next,
                                 next_mount,
@@ -4990,6 +5408,33 @@ pub fn resolve_pinned_async<'a>(
                                 None,
                                 Some(PinnedTarget::Directory),
                             );
+                        }
+                        // A mount at this name shadows the cached
+                        // underlying file: consult before classifying
+                        // the leaf.
+                        match cross_mount_child(mounts, &current, &current_mount, &seg, &xdev) {
+                            Some(Ok(MountChildCross::Directory(root, link))) => {
+                                return outcome(
+                                    root,
+                                    link,
+                                    remaining,
+                                    None,
+                                    Some(PinnedTarget::Directory),
+                                );
+                            }
+                            Some(Err(error)) => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(error),
+                                    None,
+                                );
+                            }
+                            _ => {}
                         }
                         return outcome(
                             current,
@@ -5002,14 +5447,67 @@ pub fn resolve_pinned_async<'a>(
                         );
                     }
                     pathwalk::FastFile::Negative => {
-                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
-                        return outcome(
-                            current,
-                            current_mount,
-                            remaining,
-                            Some(FsError::NotFound),
-                            None,
-                        );
+                        // A negative dentry must not shadow a mount.
+                        match cross_mount_child(mounts, &current, &current_mount, &seg, &xdev) {
+                            Some(Ok(MountChildCross::Directory(root, link))) => {
+                                return outcome(
+                                    root,
+                                    link,
+                                    remaining,
+                                    None,
+                                    Some(PinnedTarget::Directory),
+                                );
+                            }
+                            Some(Ok(MountChildCross::File(_))) => {
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    None,
+                                    Some(PinnedTarget::Leaf {
+                                        name: seg.clone().into_owned(),
+                                    }),
+                                );
+                            }
+                            Some(Err(error)) => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(error),
+                                    None,
+                                );
+                            }
+                            None if mounts.has_mount_below_child(
+                                &current,
+                                &current_mount,
+                                &seg,
+                            ) =>
+                            {
+                                return outcome(
+                                    placeholder_child(&current, &seg),
+                                    current_mount,
+                                    remaining,
+                                    None,
+                                    Some(PinnedTarget::Directory),
+                                );
+                            }
+                            None => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(FsError::NotFound),
+                                    None,
+                                );
+                            }
+                        }
                     }
                     pathwalk::FastFile::Retry => {}
                 }
@@ -5032,10 +5530,80 @@ pub fn resolve_pinned_async<'a>(
                 Err(FsError::NotFound) if !is_final => {
                     let dir_token = pathwalk::lookup_token(&current, &seg);
                     let next = match current_dir.lookup_dir_async(&seg).await {
-                        Ok(d) => d,
+                        Ok(d) => Some(d),
                         Err(FsError::Unsupported) => match current_dir.try_lookup_dir(&seg) {
-                            Ok(directory) => directory,
-                            Err(FsError::NotFound) => {
+                            Ok(directory) => Some(directory),
+                            Err(FsError::NotFound) => None,
+                            Err(e) => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(current, current_mount, remaining, Some(e), None);
+                            }
+                        },
+                        Err(FsError::NotFound) => None,
+                        Err(e) => {
+                            remaining
+                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                            return outcome(current, current_mount, remaining, Some(e), None);
+                        }
+                    };
+                    let Some(next) = next else {
+                        // Both lookup shapes missed in the covering
+                        // filesystem. Before publishing a negative
+                        // dentry, consult the mount table: a fresh
+                        // mountpoint is exactly this miss, and a
+                        // mount below an absent ancestor is reached
+                        // by descending a placeholder.
+                        match cross_mount_child(mounts, &current, &current_mount, &seg, &xdev) {
+                            Some(Ok(MountChildCross::Directory(root, link))) => {
+                                if parent_chain.try_reserve(1).is_err() {
+                                    remaining.push_front(alloc::borrow::Cow::Owned(
+                                        seg.clone().into_owned(),
+                                    ));
+                                    return outcome(
+                                        current,
+                                        current_mount,
+                                        remaining,
+                                        Some(FsError::OutOfMemory),
+                                        None,
+                                    );
+                                }
+                                parent_chain.push((current.clone(), current_mount.clone()));
+                                current = root;
+                                current_mount = link;
+                                continue;
+                            }
+                            Some(Err(error)) => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(error),
+                                    None,
+                                );
+                            }
+                            _ if mounts.has_mount_below_child(&current, &current_mount, &seg) => {
+                                if parent_chain.try_reserve(1).is_err() {
+                                    remaining.push_front(alloc::borrow::Cow::Owned(
+                                        seg.clone().into_owned(),
+                                    ));
+                                    return outcome(
+                                        current,
+                                        current_mount,
+                                        remaining,
+                                        Some(FsError::OutOfMemory),
+                                        None,
+                                    );
+                                }
+                                parent_chain.push((current.clone(), current_mount.clone()));
+                                current = placeholder_child(&current, &seg);
+                                continue;
+                            }
+                            _ => {
                                 if let Some(token) = file_token {
                                     pathwalk::cache_negative(&current, &seg, token);
                                 }
@@ -5050,31 +5618,6 @@ pub fn resolve_pinned_async<'a>(
                                     None,
                                 );
                             }
-                            Err(e) => {
-                                remaining.push_front(alloc::borrow::Cow::Owned(
-                                    seg.clone().into_owned(),
-                                ));
-                                return outcome(current, current_mount, remaining, Some(e), None);
-                            }
-                        },
-                        Err(FsError::NotFound) => {
-                            if let Some(token) = file_token {
-                                pathwalk::cache_negative(&current, &seg, token);
-                            }
-                            remaining
-                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
-                            return outcome(
-                                current,
-                                current_mount,
-                                remaining,
-                                Some(FsError::NotFound),
-                                None,
-                            );
-                        }
-                        Err(e) => {
-                            remaining
-                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
-                            return outcome(current, current_mount, remaining, Some(e), None);
                         }
                     };
                     let next_dentry = dir_token
@@ -5082,6 +5625,31 @@ pub fn resolve_pinned_async<'a>(
                             pathwalk::cache_directory(&current, &seg, token, next.clone())
                         })
                         .unwrap_or_else(|| pathwalk::reference_directory(&current, &seg, next));
+                    let (next, next_mount) = match follow_down_or_child(
+                        mounts,
+                        &current,
+                        &current_mount,
+                        &seg,
+                        next_dentry,
+                        &xdev,
+                    ) {
+                        Ok(next) => next,
+                        Err(error) => {
+                            remaining
+                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                            return outcome(current, current_mount, remaining, Some(error), None);
+                        }
+                    };
+                    if next_mount.root_is_file {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(
+                            current,
+                            current_mount,
+                            remaining,
+                            Some(FsError::NotFound),
+                            None,
+                        );
+                    }
                     if parent_chain.try_reserve(1).is_err() {
                         remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
                         return outcome(
@@ -5093,22 +5661,6 @@ pub fn resolve_pinned_async<'a>(
                         );
                     }
                     parent_chain.push((current.clone(), current_mount.clone()));
-                    let (next, next_mount) =
-                        match follow_down_mount(mounts, next_dentry, &current_mount, &xdev) {
-                            Ok(next) => next,
-                            Err(error) => {
-                                remaining.push_front(alloc::borrow::Cow::Owned(
-                                    seg.clone().into_owned(),
-                                ));
-                                return outcome(
-                                    current,
-                                    current_mount,
-                                    remaining,
-                                    Some(error),
-                                    None,
-                                );
-                            }
-                        };
                     current = next;
                     current_mount = next_mount;
                     continue;
@@ -5157,22 +5709,39 @@ pub fn resolve_pinned_async<'a>(
                             .unwrap_or_else(|| {
                                 pathwalk::reference_directory(&current, &seg, directory)
                             });
-                        let (next, next_mount) =
-                            match follow_down_mount(mounts, next_dentry, &current_mount, &xdev) {
-                                Ok(next) => next,
-                                Err(error) => {
-                                    remaining.push_front(alloc::borrow::Cow::Owned(
-                                        seg.clone().into_owned(),
-                                    ));
-                                    return outcome(
-                                        current,
-                                        current_mount,
-                                        remaining,
-                                        Some(error),
-                                        None,
-                                    );
-                                }
-                            };
+                        let (next, next_mount) = match follow_down_or_child(
+                            mounts,
+                            &current,
+                            &current_mount,
+                            &seg,
+                            next_dentry,
+                            &xdev,
+                        ) {
+                            Ok(next) => next,
+                            Err(error) => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(error),
+                                    None,
+                                );
+                            }
+                        };
+                        if next_mount.root_is_file {
+                            return outcome(
+                                current,
+                                current_mount,
+                                remaining,
+                                None,
+                                Some(PinnedTarget::Leaf {
+                                    name: seg.clone().into_owned(),
+                                }),
+                            );
+                        }
                         return outcome(
                             next,
                             next_mount,
@@ -5180,6 +5749,49 @@ pub fn resolve_pinned_async<'a>(
                             None,
                             Some(PinnedTarget::Directory),
                         );
+                    }
+                    // Both lookup shapes missed: consult the mount
+                    // table before publishing a negative dentry. A
+                    // fresh mountpoint as the final component is
+                    // exactly this miss, and classifying it from the
+                    // table is what keeps `stat` of the mountpoint
+                    // itself from re-poisoning the name.
+                    match cross_mount_child(mounts, &current, &current_mount, &seg, &xdev) {
+                        Some(Ok(MountChildCross::Directory(root, link))) => {
+                            return outcome(
+                                root,
+                                link,
+                                remaining,
+                                None,
+                                Some(PinnedTarget::Directory),
+                            );
+                        }
+                        Some(Ok(MountChildCross::File(_))) => {
+                            return outcome(
+                                current,
+                                current_mount,
+                                remaining,
+                                None,
+                                Some(PinnedTarget::Leaf {
+                                    name: seg.clone().into_owned(),
+                                }),
+                            );
+                        }
+                        Some(Err(error)) => {
+                            remaining
+                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                            return outcome(current, current_mount, remaining, Some(error), None);
+                        }
+                        None if mounts.has_mount_below_child(&current, &current_mount, &seg) => {
+                            return outcome(
+                                placeholder_child(&current, &seg),
+                                current_mount,
+                                remaining,
+                                None,
+                                Some(PinnedTarget::Directory),
+                            );
+                        }
+                        None => {}
                     }
                     if let Some(token) = file_token {
                         pathwalk::cache_negative(&current, &seg, token);
@@ -5448,15 +6060,31 @@ pub fn resolve_pinned_async<'a>(
                     None,
                 );
             }
+            let (next, next_mount) = match follow_down_or_child(
+                mounts,
+                &current,
+                &current_mount,
+                &seg,
+                next_dentry,
+                &xdev,
+            ) {
+                Ok(next) => next,
+                Err(error) => {
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(current, current_mount, remaining, Some(error), None);
+                }
+            };
+            if next_mount.root_is_file {
+                remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                return outcome(
+                    current,
+                    current_mount,
+                    remaining,
+                    Some(FsError::NotFound),
+                    None,
+                );
+            }
             parent_chain.push((current.clone(), current_mount.clone()));
-            let (next, next_mount) =
-                match follow_down_mount(mounts, next_dentry, &current_mount, &xdev) {
-                    Ok(next) => next,
-                    Err(error) => {
-                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
-                        return outcome(current, current_mount, remaining, Some(error), None);
-                    }
-                };
             current = next;
             current_mount = next_mount;
         }
@@ -5625,17 +6253,22 @@ pub struct Mount {
     /// gives the RCU dentry cache the stable root identity Linux gets from
     /// `vfsmount::mnt_root`.
     root: Arc<Dentry>,
-    /// The directory dentry this attachment is grafted at — Linux's
+    /// The dentry this attachment is grafted at — Linux's
     /// `struct mount.mnt_mountpoint`. `None` for the initial/root mount,
-    /// which is attached at no directory, and for an attachment whose
-    /// target directory did not exist at attach time: the mount itself
-    /// still works by path, only the dentry walk cannot reach it. A
-    /// mountpoint the dcache does not hold (or later evicts) is matched
-    /// by path ([`VfsRegistry::mount_to_follow_down`]). Recorded by
+    /// which is attached at no directory, for an attachment made
+    /// before its covering mount existed, and when a component of the
+    /// mountpoint path could not be resolved. A mountpoint name that
+    /// does not exist in the covering filesystem (a fresh mountpoint)
+    /// is a synthesised placeholder dentry, marked as such; the
+    /// pinned walk crosses it by consulting the mount table, never by
+    /// trusting the placeholder. A mountpoint the dcache does not hold
+    /// (or later evicts) is likewise matched by path
+    /// ([`VfsRegistry::mount_at_child`]). Recorded by
     /// [`VfsRegistry::mountpoint_for_attach`].
     mountpoint: Option<Arc<Dentry>>,
     /// The covering mount's id at attach time — Linux's
-    /// `mnt_parent->mnt_id`. `None` for the initial/root mount.
+    /// `mnt_parent->mnt_id`. `None` for the initial/root mount and
+    /// for an attachment made before its covering mount existed.
     parent: Option<u64>,
     pub handle: Cap<MountPoint, Write>,
     id: u64,
@@ -5913,11 +6546,11 @@ impl Mount {
             path,
             fs: self.fs.clone(),
             root: self.root.clone(),
-            // A moved tree keeps its internal parentage: the copies share
-            // the source's mountpoint dentry and parent id, exactly as the
-            // mounts below a pivoted root keep theirs. The moved ROOT's new
-            // attachment point is fixed up by `attach_old_root`, which
-            // grafts it at `put_old`.
+            // A moved tree keeps its internal mountpoint dentries: the
+            // copies share the source's mountpoint dentry, exactly as
+            // the mounts below a pivoted root keep theirs. Parent ids
+            // are remapped to the copies by `attach_old_root`, which
+            // also grafts the moved ROOT at `put_old`.
             mountpoint: self.mountpoint.clone(),
             parent: self.parent,
             handle: Cap::<MountPoint, Write>::bootstrap(),
@@ -5951,9 +6584,10 @@ impl Mount {
         self.group_id() != 0
     }
 
-    /// The directory dentry this attachment is grafted at
-    /// (`mnt_mountpoint`), or `None` for the initial/root mount and for
-    /// an attachment whose mountpoint did not resolve at attach time.
+    /// The dentry this attachment is grafted at (`mnt_mountpoint`),
+    /// or `None` for the initial/root mount and for an attachment
+    /// whose mountpoint did not resolve at attach time. A fresh
+    /// mountpoint's dentry is a marked placeholder.
     pub fn mountpoint(&self) -> Option<Arc<Dentry>> {
         self.mountpoint.clone()
     }
@@ -6022,6 +6656,10 @@ pub struct MountLink {
     /// the walk refuses symlinks on a `MNT_NOSYMFOLLOW` mount without
     /// asking the string layer which mount a link lives on.
     pub flags: u64,
+    /// The attachment is rooted at a file (`mount --bind` of a file):
+    /// its root dentry is an empty placeholder directory, so the walk
+    /// must classify a crossing into it as a leaf, not a directory.
+    pub root_is_file: bool,
 }
 
 impl MountLink {
@@ -6034,6 +6672,10 @@ impl MountLink {
             active: Arc::clone(&mount.active),
             path: mount.path.clone(),
             flags: mount.flags(),
+            root_is_file: mount
+                .fs
+                .root_file()
+                .is_some_and(|file| file.stat().mode.file_type != FileType::Dir),
         }
     }
 }
@@ -6950,23 +7592,31 @@ impl MountNamespace {
     }
 
     fn from_mounts(mounts: &[Mount], owner: Option<Arc<dyn NsOwner>>) -> Arc<Self> {
+        // Fresh ids for every copy, allocated first so parent ids can
+        // be remapped old -> new: a copy's `parent` names the covering
+        // mount's copy in THIS namespace, as `copy_mnt_ns` rewires
+        // `mnt_parent` to the cloned parent.
+        let new_ids: Vec<u64> = mounts.iter().map(|_| alloc_mount_id()).collect();
         let copied: Vec<Mount> = mounts
             .iter()
-            .map(|m| Mount {
+            .enumerate()
+            .map(|(index, m)| Mount {
                 path: m.path.clone(),
                 fs: m.fs.clone(),
                 root: m.root.clone(),
                 // A namespace copy is a new attachment over the same
-                // filesystems, so it keeps the source's mountpoint dentry
-                // and parent id verbatim — the same rule as the flags,
-                // peer group, source and superblock pin above. The ids
-                // are fresh in this namespace, so a copied `parent` names
-                // the covering mount's id in the SOURCE namespace; a
-                // lookup by that id must run against the source table.
+                // filesystems, so it keeps the source's mountpoint
+                // dentry — the same rule as the flags, peer group,
+                // source and superblock pin below.
                 mountpoint: m.mountpoint.clone(),
-                parent: m.parent,
+                parent: m.parent.and_then(|parent| {
+                    mounts
+                        .iter()
+                        .position(|candidate| candidate.id == parent)
+                        .map(|position| new_ids[position])
+                }),
                 handle: Cap::<MountPoint, Write>::bootstrap(),
-                id: alloc_mount_id(),
+                id: new_ids[index],
                 // A namespace clone copies the mount's flags with it:
                 // `copy_mnt_ns` duplicates each mount, restrictions and all.
                 flags: core::sync::atomic::AtomicU64::new(m.flags()),
@@ -7472,11 +8122,22 @@ impl MountNamespace {
             .rposition(|m| m.path == path)
             .ok_or(FsError::NotFound)?;
         let mount = q.remove(index);
+        let last_at_path = !q.iter().any(|m| m.path == path);
         store.publish_lookup_locked(&q);
         store
             .mountinfo_generation
             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         drop(q);
+        if last_at_path {
+            if let Some(mountpoint) = &mount.mountpoint {
+                // A synthesised placeholder must not outlive the
+                // last mount at its name in this table: the name is
+                // absent from the covering filesystem again. Other
+                // namespaces sharing the placeholder cross by their
+                // own table consult.
+                pathwalk::invalidate_mountpoint_placeholder(mountpoint);
+            }
+        }
         // Linux removes the attachment under namespace_lock, then releases
         // mount references after namespace_unlock for the same reason: final
         // filesystem/dentry destructors may take unrelated locks or wake work.
@@ -7506,16 +8167,7 @@ impl MountNamespace {
     /// Move the topmost mount at `source`, with the mounts below it, to
     /// `target` (see `move_mount_tree`).
     pub fn move_mount(&self, source: &str, target: &str) -> Result<(), FsError> {
-        let store = self.store();
-        let mut q = store.inner.lock();
-        move_mount_tree(&mut q, source, target)?;
-        store.publish_lookup_locked(&q);
-        store
-            .mountinfo_generation
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        drop(q);
-        notify_mount_change();
-        Ok(())
+        self.store().move_mount_internal(source, target)
     }
 }
 
@@ -8037,6 +8689,100 @@ fn build_bind_fs(
     }))
 }
 
+/// The dentry for child `name` of `parent` at mount attach time: the
+/// existing entry when the covering filesystem has one, else a
+/// synthesised mountpoint placeholder. `leaf_fs` is the filesystem
+/// being grafted when `name` is the mountpoint itself (a file-rooted
+/// mount gets a file placeholder, recorded but never published), and
+/// `None` for an absent ancestor of a deep mountpoint, which gets a
+/// directory placeholder the walk descends towards the mount.
+///
+/// Synthesis invalidates the parent's negative entry for the name
+/// under the attach guard, so a lookup that observed absence before
+/// the attach cannot publish a negative over the mountpoint after it.
+/// The placeholder is marked: walkers without a mount table treat it
+/// as absent, and only the owning namespace's table crosses it.
+fn attach_child_dentry(
+    parent: &Arc<Dentry>,
+    name: &str,
+    leaf_fs: Option<&dyn FsInstance>,
+) -> Option<Arc<Dentry>> {
+    if let Some(cached) = pathwalk::cached_child(parent, name) {
+        if !cached.is_negative() {
+            return Some(cached);
+        }
+    }
+    let parent_dir = parent.directory()?;
+    if !parent.is_mountpoint_placeholder() {
+        let token = pathwalk::lookup_token(parent, name);
+        match parent_dir.try_lookup_dir(name) {
+            Ok(directory) => {
+                return Some(
+                    token
+                        .and_then(|token| {
+                            pathwalk::cache_directory(parent, name, token, directory.clone())
+                        })
+                        .unwrap_or_else(|| pathwalk::reference_directory(parent, name, directory)),
+                );
+            }
+            Err(FsError::NotFound) => {}
+            Err(_) => return None,
+        }
+        match parent_dir.try_lookup(name) {
+            Ok(file) => {
+                let file_type = file.stat().mode.file_type;
+                return Some(
+                    token
+                        .and_then(|token| {
+                            pathwalk::cache_file(parent, name, token, file.clone(), file_type)
+                        })
+                        .unwrap_or_else(|| pathwalk::reference_file(parent, name, file, file_type)),
+                );
+            }
+            Err(FsError::NotFound) => {}
+            Err(_) => return None,
+        }
+    }
+    // Absent in the covering filesystem: synthesise the placeholder,
+    // invalidating any negative entry for the name first.
+    let guard = pathwalk::begin_mountpoint_attach(parent_dir.as_ref(), name);
+    if let Some(cached) = pathwalk::cached_child(parent, name) {
+        if !cached.is_negative() {
+            return Some(cached);
+        }
+    }
+    if !parent.is_mountpoint_placeholder() {
+        // Re-check under the guard: an entry created since the first
+        // lookup is the real mountpoint, not a placeholder.
+        if let Ok(directory) = parent_dir.try_lookup_dir(name) {
+            return Some(pathwalk::reference_directory(parent, name, directory));
+        }
+        if let Ok(file) = parent_dir.try_lookup(name) {
+            let file_type = file.stat().mode.file_type;
+            return Some(pathwalk::reference_file(parent, name, file, file_type));
+        }
+    }
+    if let Some(file) = leaf_fs.and_then(|fs| fs.root_file()) {
+        let file_type = file.stat().mode.file_type;
+        if file_type != FileType::Dir {
+            return Some(pathwalk::reference_mountpoint_file(
+                parent, name, file, file_type,
+            ));
+        }
+    }
+    Some(
+        pathwalk::publish_mountpoint_placeholder(
+            parent,
+            name,
+            mountpoint_placeholder_dir(),
+            &guard,
+        )
+        .unwrap_or_else(|| {
+            pathwalk::reference_mountpoint_placeholder(parent, name, mountpoint_placeholder_dir())
+        }),
+    )
+}
+
 impl VfsRegistry {
     /// Publish a pathname-routing snapshot while the authoritative table is
     /// locked. This is the role of Linux's namespace writer lock plus
@@ -8049,41 +8795,60 @@ impl VfsRegistry {
         self.lookup.store(next, &guard);
     }
 
-    /// The mountpoint dentry and covering-mount id a new attachment at
-    /// `path` grafts onto, resolved against the CURRENT (pre-attach)
-    /// table — Linux's `graft_tree` parent (`mnt_parent`) and mountpoint
-    /// (`mnt_mountpoint`), which `do_add_mount` takes from the path
-    /// lookup before grafting.
+    /// The mountpoint dentry and covering-mount id a new attachment of
+    /// `fs` at `path` grafts onto, resolved against the CURRENT
+    /// (pre-attach) table — Linux's `graft_tree` parent (`mnt_parent`)
+    /// and mountpoint (`mnt_mountpoint`), which `do_add_mount` takes
+    /// from the path lookup before grafting.
     ///
     /// The covering mount is the one `lookup_covering_mount` finds for
-    /// `path` itself: for a fresh mountpoint that is the mount owning
-    /// the directory, and the walk below lands on the directory's
-    /// dentry; for a mount stacked over an existing mountpoint the
-    /// relative part is empty and the mountpoint IS the covering
+    /// `path` itself: for a mount stacked over an existing mountpoint
+    /// the relative part is empty and the mountpoint IS the covering
     /// mount's root dentry, with the covering mount as parent — the
     /// same answer Linux's `follow_down` gives the lookup.
     ///
-    /// The lookup is the sync directory walk: an RCU hit when the dcache
-    /// is warm, else the filesystem's own lookup, so a cold dcache or a
-    /// filesystem outside RCU walk (procfs, sysfs, an overlay) still
-    /// yields the mountpoint — a reference dentry the cache does not
-    /// hold, which follow-down then matches by path
-    /// ([`Self::mount_to_follow_down`]). `(None, None)` only when there
-    /// is no covering mount yet (the initial/root mount) or the target
-    /// directory does not exist in the covering filesystem: the mount
-    /// still attaches and resolves by path, only the dentry walk cannot
-    /// reach it.
+    /// Each component below the covering root is resolved against the
+    /// covering filesystem ([`attach_child_dentry`]): an existing
+    /// directory or file is the mountpoint, and a name that does not
+    /// exist — a fresh mountpoint, the shape the mount table creates
+    /// whenever a mount is made at a path the covering filesystem
+    /// never had — gets a synthesised placeholder dentry, with any
+    /// negative entry for the name invalidated. Absent ancestors of a
+    /// deep mountpoint get placeholders of their own, so the walk can
+    /// descend to the mount. The parent is the covering mount
+    /// whenever one exists, even when a component could not be
+    /// resolved (a file where an ancestor directory was needed, a
+    /// lookup error): the mount-table consult in the pinned walk
+    /// crosses by path from that parentage. `(None, None)` only when
+    /// there is no covering mount yet (the initial/root mount, or
+    /// boot assembly mounting /dev before /).
     ///
     /// Call before taking the writer lock: a filesystem lookup can wait.
-    fn mountpoint_for_attach(&self, path: &str) -> (Option<Arc<Dentry>>, Option<u64>) {
+    fn mountpoint_for_attach(
+        &self,
+        path: &str,
+        fs: &dyn FsInstance,
+    ) -> (Option<Arc<Dentry>>, Option<u64>) {
         let Some(covering) = self.lookup_covering_mount(path) else {
             return (None, None);
         };
         let rel = &path[covering.rel_start..];
-        match resolve_directory_dentry(covering.root, rel) {
-            Ok(dentry) => (Some(dentry), Some(covering.id)),
-            Err(_) => (None, None),
+        let mut components = rel.split('/').filter(|c| !c.is_empty()).peekable();
+        if components.peek().is_none() {
+            return (Some(covering.root), Some(covering.id));
         }
+        let mut current = covering.root;
+        while let Some(component) = components.next() {
+            let leaf = components.peek().is_none();
+            let Some(child) = attach_child_dentry(&current, component, leaf.then_some(fs)) else {
+                return (None, Some(covering.id));
+            };
+            if !leaf && child.directory().is_none() {
+                return (None, Some(covering.id));
+            }
+            current = child;
+        }
+        (Some(current), Some(covering.id))
     }
 
     /// Pin the covering mount from one immutable table version. The returned
@@ -8201,7 +8966,7 @@ impl VfsRegistry {
         let active = super_active::activate(&arc, module_pins.clone());
         // The mountpoint/parent are resolved against the pre-attach table,
         // before the writer lock (see `mountpoint_for_attach`).
-        let (mountpoint, parent) = self.mountpoint_for_attach(path);
+        let (mountpoint, parent) = self.mountpoint_for_attach(path, arc.as_ref());
         let mut q = self.inner.lock();
         attach_mount(
             &mut q,
@@ -8319,7 +9084,7 @@ impl VfsRegistry {
         // before the writer lock (see `mountpoint_for_attach`). `attach_bind`
         // funnels through here, so a bind records the mountpoint of its
         // target the same way a fresh mount does.
-        let (mountpoint, parent) = self.mountpoint_for_attach(path);
+        let (mountpoint, parent) = self.mountpoint_for_attach(path, fs.as_ref());
         let mut q = self.inner.lock();
         attach_mount(
             &mut q,
@@ -8683,7 +9448,14 @@ impl VfsRegistry {
         // root's new parent is the mount containing `put_old`, its
         // mountpoint the `put_old` dentry. Resolved before the writer
         // lock, like `bind_root` above.
-        let (put_old_mountpoint, put_old_parent) = self.mountpoint_for_attach(put_old);
+        let put_old_fs = bind_root
+            .as_ref()
+            .map(|(fs, _, _)| fs.clone())
+            .or_else(|| self.lookup_exact_mount(old_root).map(|(fs, _)| fs));
+        let (put_old_mountpoint, put_old_parent) = match &put_old_fs {
+            Some(fs) => self.mountpoint_for_attach(put_old, fs.as_ref()),
+            None => (None, None),
+        };
         let mut q = self.inner.lock();
         let new_top = q.iter().rposition(|m| m.path == new_root);
         let in_new_root = |index: usize, mount: &Mount| {
@@ -8724,28 +9496,44 @@ impl VfsRegistry {
                 // `attached_copy` preserves the source's parentage, which
                 // is right for the mounts below the old root — but the
                 // moved ROOT is grafted at `put_old`, so its parent is
-                // the mount containing `put_old`. Only override when the
-                // graft point resolved; otherwise keep the preserved
-                // values rather than clobbering them with `None`.
-                if let (Some(mp), Some(pid)) = (&put_old_mountpoint, put_old_parent) {
-                    root_copy.mountpoint = Some(mp.clone());
-                    root_copy.parent = Some(pid);
+                // the mount containing `put_old` and its mountpoint the
+                // `put_old` dentry (synthesised when `put_old` is a
+                // fresh name). Override whenever the graft point's
+                // covering mount resolved.
+                if put_old_parent.is_some() {
+                    root_copy.mountpoint = put_old_mountpoint.clone();
+                    root_copy.parent = put_old_parent;
                 }
                 root_copy
             }
         };
         let root_id = root_copy.id;
-        let below: Vec<Mount> = q
-            .iter()
-            .enumerate()
-            .filter(|(index, mount)| {
-                path_is_proper_descendant(&mount.path, old_root) && !in_new_root(*index, mount)
-            })
-            .map(|(_, mount)| {
-                originals.push(mount.id);
-                mount.attached_copy(relocate(&mount.path))
-            })
-            .collect();
+        // Below-root copies keep their internal mountpoint dentries,
+        // but their parent ids must name the COPIES, not the
+        // originals that stay in the table at their old paths:
+        // follow-up from a copy lands in the moved tree.
+        let mut id_map: Vec<(u64, u64)> = Vec::new();
+        if let Some(original_root) = originals.first() {
+            id_map.push((*original_root, root_id));
+        }
+        let mut below: Vec<Mount> = Vec::new();
+        for (index, mount) in q.iter().enumerate() {
+            if !path_is_proper_descendant(&mount.path, old_root) || in_new_root(index, mount) {
+                continue;
+            }
+            originals.push(mount.id);
+            let copy = mount.attached_copy(relocate(&mount.path));
+            id_map.push((mount.id, copy.id));
+            below.push(copy);
+        }
+        for copy in &mut below {
+            copy.parent = copy.parent.and_then(|parent| {
+                id_map
+                    .iter()
+                    .find(|(old, _)| *old == parent)
+                    .map(|(_, new)| *new)
+            });
+        }
         let mut copies = alloc::vec![root_id];
         copies.extend(below.iter().map(|mount| mount.id));
         let new_root_mount = new_top.map(|top| q[top].id);
@@ -8915,8 +9703,18 @@ impl VfsRegistry {
             q.iter()
                 .rev()
                 .filter(|m| {
-                    m.parent == Some(covering.id)
-                        && !m.mountpoint.as_ref().is_some_and(|mp| mp.is_cached())
+                    // A mount attached before its covering mount
+                    // existed records no parent; one copied from
+                    // another table may record a parent this table
+                    // does not hold. Either is matched by path when
+                    // it is the visible mount at its path — a mount
+                    // covered by a later ancestor mount is not.
+                    let parentage = m.parent == Some(covering.id)
+                        || m.parent
+                            .is_none_or(|parent| q.iter().all(|candidate| candidate.id != parent));
+                    let visible = m.parent == Some(covering.id)
+                        || covering_mount(&q, &m.path).is_some_and(|top| top.id == m.id);
+                    parentage && visible && !m.mountpoint.as_ref().is_some_and(|mp| mp.is_cached())
                 })
                 .map(MountLink::from_mount)
                 .collect()
@@ -8933,6 +9731,160 @@ impl VfsRegistry {
     /// id on the registry exactly as on a namespace.
     pub fn mount_by_id(&self, id: u64) -> Option<MountLink> {
         self.mount_link_by_id(id)
+    }
+
+    /// The mount grafted at child `name` of `parent` on `covering`,
+    /// by mount-table path — the pinned walk's consult for a
+    /// mountpoint no dentry lookup can reach (a fresh mountpoint, an
+    /// evicted or alias mountpoint, a moved mount).
+    ///
+    /// Visibility follows attachment order, as [`covering_mount`]
+    /// does: a mount at the child path whose recorded parent is
+    /// `covering` wins (the lower of a stack; follow-down then climbs
+    /// the stack); a mount whose recorded mountpoint sits under
+    /// `parent` wins next (namespace and pivot copies); an orphan
+    /// mount with no recorded parent, or one whose parent this table
+    /// does not hold, wins only when it is the visible mount at its
+    /// path, so a mount covered by a later overmount of an ancestor
+    /// is never crossed into from the overmount.
+    pub fn mount_at_child(
+        &self,
+        parent: &Dentry,
+        covering: &MountLink,
+        name: &str,
+    ) -> Option<MountLink> {
+        // Cheap gate before rendering the child host path: no mount
+        // below the covering mount with this leaf name means no child
+        // mount to find, whatever the spelling.
+        let fold_case = parent
+            .directory()
+            .is_some_and(|directory| directory.dcache_case_insensitive());
+        {
+            let q = self.inner.lock();
+            if !q.iter().any(|m| {
+                m.id != covering.id
+                    && path_is_proper_descendant(&m.path, &covering.path)
+                    && m.path.rsplit('/').next().is_some_and(|leaf| {
+                        leaf == name || (fold_case && leaf.eq_ignore_ascii_case(name))
+                    })
+            }) {
+                return None;
+            }
+        }
+        let parent_host = render_in_mount(parent, covering)?;
+        let child_host = if parent_host == "/" {
+            alloc::format!("/{name}")
+        } else {
+            alloc::format!("{parent_host}/{name}")
+        };
+        let q = self.inner.lock();
+        if fold_case {
+            // The mount path carries one spelling; a walk may use
+            // another. The recorded mountpoint under this parent,
+            // matched with the directory's folding rule, is the
+            // identity that survives the spelling difference.
+            if let Some(m) = q.iter().rev().find(|m| {
+                m.parent == Some(covering.id)
+                    && m.mountpoint.as_ref().is_some_and(|mp| {
+                        mp.parent().is_some_and(|mp_parent| {
+                            mp_parent.is_some_and(|mp_parent| {
+                                core::ptr::eq(Arc::as_ptr(&mp_parent), parent)
+                            })
+                        }) && mp
+                            .name()
+                            .is_some_and(|mp_name| mp_name.eq_ignore_ascii_case(name))
+                    })
+            }) {
+                return Some(MountLink::from_mount(m));
+            }
+        }
+        let candidates = || {
+            q.iter()
+                .rev()
+                .filter(|m| m.path == child_host && m.id != covering.id)
+        };
+        if let Some(m) = candidates().find(|m| m.parent == Some(covering.id)) {
+            return Some(MountLink::from_mount(m));
+        }
+        if let Some(m) = candidates().find(|m| {
+            m.mountpoint.as_ref().is_some_and(|mp| {
+                mp.parent().is_some_and(|mp_parent| {
+                    mp_parent
+                        .is_some_and(|mp_parent| core::ptr::eq(Arc::as_ptr(&mp_parent), parent))
+                }) && mp.name().is_some_and(|mp_name| mp_name == name)
+            })
+        }) {
+            return Some(MountLink::from_mount(m));
+        }
+        candidates()
+            .find(|m| {
+                m.parent
+                    .is_none_or(|parent_id| q.iter().all(|candidate| candidate.id != parent_id))
+                    && covering_mount(&q, &child_host).is_some_and(|top| top.id == m.id)
+            })
+            .map(MountLink::from_mount)
+    }
+
+    /// Whether a visible mount sits strictly below child `name` of
+    /// `parent` on `covering`, so the pinned walk may descend a
+    /// placeholder for the absent ancestor instead of reporting it
+    /// missing. The mount must be reachable from `covering`: its
+    /// recorded parent chain reaches `covering`, or it is an orphan
+    /// the covering mount was assembled beneath, and no later
+    /// overmount covers it.
+    pub fn has_mount_below_child(&self, parent: &Dentry, covering: &MountLink, name: &str) -> bool {
+        let Some(parent_host) = render_in_mount(parent, covering) else {
+            return false;
+        };
+        let child_host = if parent_host == "/" {
+            alloc::format!("/{name}")
+        } else {
+            alloc::format!("{parent_host}/{name}")
+        };
+        let q = self.inner.lock();
+        q.iter().any(|mount| {
+            if !path_is_proper_descendant(&mount.path, &child_host) {
+                return false;
+            }
+            if !covering_mount(&q, &mount.path).is_some_and(|top| top.id == mount.id) {
+                return false;
+            }
+            // Walk the recorded parent chain to `covering`.
+            let mut current = mount;
+            for _ in 0..=q.len() {
+                match current.parent {
+                    Some(parent_id) if parent_id == covering.id => return true,
+                    Some(parent_id) => {
+                        match q.iter().find(|candidate| candidate.id == parent_id) {
+                            Some(parent_mount) => current = parent_mount,
+                            // A parent this table does not hold: a
+                            // copy whose covering derivation is by
+                            // path, and the path is below `covering`.
+                            None => return true,
+                        }
+                    }
+                    // Attached before its covering mount existed.
+                    None => return true,
+                }
+            }
+            false
+        })
+    }
+
+    /// The visible mount covering host path `path`, other than
+    /// `exclude_id` — follow-up's covering derivation for a mount
+    /// with no recorded parent in this table.
+    pub fn covering_mount_of(&self, path: &str, exclude_id: u64) -> Option<MountLink> {
+        if path == "/" {
+            // The root mount has no covering mount; a stack at `/`
+            // records its parent.
+            return None;
+        }
+        let q = self.inner.lock();
+        q.iter()
+            .rev()
+            .find(|m| m.id != exclude_id && mount_covers_path(&m.path, path))
+            .map(MountLink::from_mount)
     }
 
     /// ID of the visible mount covering `abs`.
@@ -8959,10 +9911,16 @@ impl VfsRegistry {
             .rposition(|m| m.path == path)
             .ok_or(FsError::NotFound)?;
         let m = q.remove(pos);
+        let last_at_path = !q.iter().any(|mount| mount.path == path);
         self.publish_lookup_locked(&q);
         self.mountinfo_generation
             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         drop(q);
+        if last_at_path {
+            if let Some(mountpoint) = &m.mountpoint {
+                pathwalk::invalidate_mountpoint_placeholder(mountpoint);
+            }
+        }
         // Linux removes the attachment under namespace_lock, then releases
         // mount references after namespace_unlock. Keep arbitrary filesystem
         // and dentry destructors out of this IRQ-safe writer critical section.
@@ -8983,13 +9941,46 @@ impl VfsRegistry {
         target: &str,
     ) -> Result<(), FsError> {
         authority.check_live()?;
+        self.move_mount_internal(source, target)
+    }
+
+    /// [`Self::move_mount`] without the authority check, for the
+    /// namespace wrapper. The moved root is re-grafted at `target`:
+    /// its mountpoint and parent are resolved (synthesising a
+    /// placeholder when `target` is a fresh name) before the move,
+    /// and a synthesised placeholder at `source` is invalidated when
+    /// no mount remains there. Descendants keep their internal
+    /// mountpoints and parents — the same `Mount` objects move.
+    fn move_mount_internal(&self, source: &str, target: &str) -> Result<(), FsError> {
+        if target == source || path_is_proper_descendant(target, source) {
+            return Err(FsError::SymlinkLoop);
+        }
+        let (fs, _) = self.lookup_exact_mount(source).ok_or(FsError::NotFound)?;
+        let (target_mountpoint, target_parent) = self.mountpoint_for_attach(target, fs.as_ref());
         let mut q = self.inner.lock();
+        let source_mountpoint = q
+            .iter()
+            .rev()
+            .find(|m| m.path == source)
+            .and_then(|m| m.mountpoint.clone());
         // Overmount is allowed: moving onto an occupied path stacks (see `mount`).
         move_mount_tree(&mut q, source, target)?;
+        if target_parent.is_some() {
+            if let Some(moved) = q.iter_mut().rev().find(|m| m.path == target) {
+                moved.mountpoint = target_mountpoint;
+                moved.parent = target_parent;
+            }
+        }
+        let source_vacated = !q.iter().any(|m| m.path == source);
         self.publish_lookup_locked(&q);
         self.mountinfo_generation
             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         drop(q);
+        if source_vacated {
+            if let Some(mountpoint) = &source_mountpoint {
+                pathwalk::invalidate_mountpoint_placeholder(mountpoint);
+            }
+        }
         notify_mount_change();
         Ok(())
     }
