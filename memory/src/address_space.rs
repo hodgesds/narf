@@ -3623,6 +3623,20 @@ impl AddressSpace {
         })
     }
 
+    /// The page size of the hugetlb VMA that contains `va`, if one does
+    /// (`is_vm_hugetlb_page`, `huge_page_size(hstate_vma(vma))`).
+    pub fn hugetlb_page_size_at(&self, va: VirtAddr) -> Option<u64> {
+        let at = va.as_u64();
+        self.huge_regions
+            .lock()
+            .iter()
+            .find(|r| r.base.as_u64() <= at && at - r.base.as_u64() < r.len)
+            .map(|r| match r.size {
+                crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
+                crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
+            })
+    }
+
     #[cfg(any(test, feature = "kernel-test"))]
     pub(crate) fn __test_huge_region_perms(&self, base: VirtAddr) -> Option<RegionPerms> {
         self.huge_regions

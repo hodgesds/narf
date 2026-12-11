@@ -650,7 +650,10 @@ overlaps the source VMA past `old_addr`, are refused, where Linux maps the
 further pages of the object. File-demand slices and SysV attachment/nattch state are
 fallibly prepared and published atomically with every memory outcome,
 including fixed target retirement and a later source-tail shrink on failure.
-Huge, swapped, and cross-Region shared moves still fail explicitly.
+A hugetlb VMA follows `align_hugetlb`: both lengths round up to its page
+size, both addresses must be aligned to it, and it is never grown or
+duplicated (EINVAL); hugetlb moves and shrinks, swapped and cross-Region
+shared moves still fail explicitly.
 Parameter checks precede VMA lookup as on Linux. Every accepted lookup,
 resource-limit decision, resize, and move shares one address-space transaction,
 so a CLONE_VM peer cannot replace the source between validation and mutation.
