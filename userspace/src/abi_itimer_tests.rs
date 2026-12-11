@@ -244,7 +244,7 @@ fn smoke_abi_itimer_real_stops_while_ignored() -> TestResult {
         if let_timers_run(4 * PERIOD, raised) {
             return Err("a handler restarted the timer");
         }
-        let info = crate::handlers::GroupSigInfo::None;
+        let info = crate::handlers::GroupSigInfo::Kernel;
         let _ = crate::handlers::raise_group_signal(LEADER_TASK, SIGALRM, info);
         if take(SIGALRM).is_none() {
             return Err("the SIGALRM of a kill was not there");

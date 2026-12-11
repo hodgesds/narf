@@ -2910,7 +2910,7 @@ fn smoke_abi_time_exec_deletes_posix_timers() -> TestResult {
             }
             // Another process sends SIGUSR1 as well.
             let shared = crate::handlers::shared_pending_key(FAKE_TASK);
-            if crate::handlers::sigqueue_store_and_raise_bit(shared, SIGUSR1, -1, 7, 1).is_none() {
+            if crate::handlers::__test_queue_signal(shared, SIGUSR1, -1, 7, 1).is_none() {
                 return Err("cannot queue SIGUSR1");
             }
             let usr1 = usr1[0] as u64;
