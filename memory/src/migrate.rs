@@ -1259,8 +1259,8 @@ mod tests {
         register_address_space_resolver(&LIST_AS_RESOLVER);
 
         let result = (|| {
-            // Pinned after the fork, so the frame stays COW-shared.
-            let Some(pin) = parent.pin_user_page(va, crate::PageAccess::Write) else {
+            // Pinned after the fork and to read, so the frame stays COW-shared.
+            let Some(pin) = parent.pin_user_page(va, crate::PageAccess::Read) else {
                 return TestResult::Fail("pin refused");
             };
             if crate::rmap::owner_count(p) != 2 || cow::count(p) != 3 || !cow::is_pinned(p) {
