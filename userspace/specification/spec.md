@@ -3879,7 +3879,8 @@ first waiter if it is free, and makes the others wait for it, as `FUTEX_LOCK_PI`
 would have: from then on they lend the owner their priority, and the owner's
 unlock or death hands them the mutex. The first waiter that is of another kind
 (`EINVAL`), or would deadlock (`EDEADLK`), ends it; what was moved before stays
-moved. The wait returns 0 if it got the mutex, whatever ended its sleep
+moved. The result is the number of waiters that were moved or got the mutex.
+The wait returns 0 if it got the mutex, whatever ended its sleep
 (`EFAULT` if the kernel could not write that into the word). Otherwise it is
 `ETIMEDOUT`, `EWOULDBLOCK` for a signal after the requeue, or it starts again for
 a signal before that (`-ERESTARTNOINTR`).

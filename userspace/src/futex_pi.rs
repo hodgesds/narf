@@ -276,15 +276,25 @@ enum Atomic {
     Changed,
 }
 
-fn read_word(uaddr: u64) -> Result<u32, i64> {
-    futex_read_user_word(uaddr).ok_or(EFAULT)
+/// Where the word of a PI futex is: an address in the current address space. User
+/// space may change it at any time.
+pub(crate) trait Word: Copy {
+    fn read(self) -> Result<u32, i64>;
+
+    /// `futex_cmpxchg_value_locked`: the value that was there.
+    fn cmpxchg(self, old: u32, new: u32) -> Result<u32, i64>;
 }
 
-/// `futex_cmpxchg_value_locked`: the value that was there.
-fn cmpxchg_word(uaddr: u64, old: u32, new: u32) -> Result<u32, i64> {
-    // SAFETY: `get_futex_key` accepted the address: aligned and in the user
-    // half. This is a system call of a task that has the address space.
-    unsafe { cmpxchg_user_u32(uaddr, old, new) }.map_err(|_| EFAULT)
+impl Word for u64 {
+    fn read(self) -> Result<u32, i64> {
+        futex_read_user_word(self).ok_or(EFAULT)
+    }
+
+    fn cmpxchg(self, old: u32, new: u32) -> Result<u32, i64> {
+        // SAFETY: `get_futex_key` accepted the address: aligned and in the user
+        // half. This is a system call of a task that has the address space.
+        unsafe { cmpxchg_user_u32(self, old, new) }.map_err(|_| EFAULT)
+    }
 }
 
 /// `task_pid_vnr`: the word's name for `task`.
@@ -332,11 +342,11 @@ impl PiFutex {
     /// then, too.
     fn lock_atomic(
         self: &Arc<Self>,
-        uaddr: u64,
+        uaddr: impl Word,
         task: u64,
         set_waiters: bool,
     ) -> Result<Atomic, i64> {
-        let uval = read_word(uaddr)?;
+        let uval = uaddr.read()?;
         let tid = vnr(task);
         if uval & FUTEX_TID_MASK == tid {
             return Err(EDEADLK);
@@ -352,7 +362,7 @@ impl PiFutex {
             // The owner's unlock has to come to the kernel from now on.
             _ => (uval | FUTEX_WAITERS, false),
         };
-        if cmpxchg_word(uaddr, uval, newval)? != uval {
+        if uaddr.cmpxchg(uval, newval)? != uval {
             return Ok(Atomic::Changed);
         }
         if acquired {
@@ -370,13 +380,13 @@ impl PiFutex {
     /// Linux turns a locker away while the owner is on its way out, and has it
     /// wait for the end of that. Here it may attach as long as the owner has
     /// not given its locks away ([`exit`]), and then gets this one, too.
-    fn attach_to_owner(self: &Arc<Self>, uaddr: u64, uval: u32) -> Result<Atomic, i64> {
+    fn attach_to_owner(self: &Arc<Self>, uaddr: impl Word, uval: u32) -> Result<Atomic, i64> {
         let owner = task_of_visible_tid(u64::from(uval & FUTEX_TID_MASK));
         if owner.is_some_and(|owner| self.attach_first(owner)) {
             return Ok(Atomic::Attached);
         }
         // `handle_exit_race`: the dying owner may have marked the word just now.
-        if read_word(uaddr)? != uval {
+        if uaddr.read()? != uval {
             return Ok(Atomic::Changed);
         }
         Err(ESRCH)
@@ -402,11 +412,11 @@ impl PiFutex {
 
     /// `attach_to_pi_state`, for a locker that finds others waiting. The word
     /// has to be in order.
-    fn attach_to_state(&self, uaddr: u64, uval: u32) -> Result<Atomic, i64> {
+    fn attach_to_state(&self, uaddr: impl Word, uval: u32) -> Result<Atomic, i64> {
         // An exiting owner marks the word before it leaves the state. So if the
         // word is still the same after a look at the owner, they go together.
         let owner = self.state.lock().owner;
-        if read_word(uaddr)? != uval {
+        if uaddr.read()? != uval {
             return Ok(Atomic::Changed);
         }
         let tid = uval & FUTEX_TID_MASK;
@@ -446,9 +456,9 @@ impl PiFutex {
             named |= FUTEX_OWNER_DIED;
         }
         let write = || -> Result<(), i64> {
-            let mut uval = read_word(uaddr)?;
+            let mut uval = uaddr.read()?;
             loop {
-                let seen = cmpxchg_word(uaddr, uval, uval & FUTEX_OWNER_DIED | named)?;
+                let seen = uaddr.cmpxchg(uval, uval & FUTEX_OWNER_DIED | named)?;
                 if seen == uval {
                     return Ok(());
                 }
@@ -750,7 +760,7 @@ pub(crate) fn wait_requeue(
     // generation, and whoever asked for it the word before ("Lost wakes" in
     // `futex_block`).
     if futex_gen_key(key) != generation {
-        let word = read_word(uaddr);
+        let word = uaddr.read();
         // If another one did find it, the wait goes on there.
         if word != Ok(val) && waiting.leave() {
             with_links(task, |links| links.requeue = None);
@@ -831,12 +841,17 @@ impl RequeueWaiting {
 
 /// `futex_requeue` with `requeue_pi`. If the word at `uaddr` holds `cmpval`, move
 /// the first waiter on `key` and up to `nr_requeue` more to the PI futex `key2`,
-/// whose word is at `uaddr2`. The first one gets the lock if it is free. The
-/// result is the number of both.
+/// whose word is at `uaddr2`. The first one gets the lock if it is free.
+///
+/// "Return: >=0 - on success, the number of tasks requeued or woken". Linux
+/// returns 1 instead if the last one finds the lock free at that moment, because
+/// the result of `rt_mutex_start_proxy_lock` stays in `ret`. It counts that
+/// waiter, too, and where the first one gets a free lock it resets `ret`, so the
+/// number is what it means to return.
 pub(crate) fn requeue(
     (uaddr, key): (u64, FutexKey),
     cmpval: u32,
-    (uaddr2, key2): (u64, FutexKey),
+    (uaddr2, key2): (impl Word, FutexKey),
     nr_requeue: usize,
 ) -> Result<usize, i64> {
     let futex = Handle::get(key2);
@@ -862,13 +877,13 @@ impl PiFutex {
         self: &Arc<Self>,
         (uaddr, key): (u64, FutexKey),
         cmpval: u32,
-        uaddr2: u64,
+        uaddr2: impl Word,
         nr_requeue: usize,
     ) -> Result<Option<usize>, i64> {
         // Those that wait at the moment of the comparison, and nobody later.
         let mut arrivals = futex_arrivals(key);
         loop {
-            if read_word(uaddr)? != cmpval {
+            if uaddr.read()? != cmpval {
                 return Err(EAGAIN);
             }
             let before = core::mem::replace(&mut arrivals, futex_arrivals(key));
@@ -878,7 +893,7 @@ impl PiFutex {
         }
         // `futex_proxy_trylock_atomic`, which looks at the word even if nobody
         // waits.
-        read_word(uaddr2)?;
+        uaddr2.read()?;
         let Some(first) = self.next_to_requeue(key, arrivals)? else {
             return Ok(Some(0));
         };
@@ -984,13 +999,13 @@ impl PiFutex {
 pub(crate) fn unlock(uaddr: u64, key: FutexKey) -> Result<(), i64> {
     let task = current_task_id();
     let tid = vnr(task);
-    if read_word(uaddr)? & FUTEX_TID_MASK != tid {
+    if uaddr.read()? & FUTEX_TID_MASK != tid {
         return Err(EPERM);
     }
     let futex = Handle::get(key);
     loop {
         let word = futex.0.lock_word();
-        let uval = read_word(uaddr)?;
+        let uval = uaddr.read()?;
         if uval & FUTEX_TID_MASK != tid {
             return Err(EPERM);
         }
@@ -1006,7 +1021,7 @@ pub(crate) fn unlock(uaddr: u64, key: FutexKey) -> Result<(), i64> {
         let Some(next) = next else {
             // "We have no kernel internal state, i.e. no waiters in the
             // kernel." And "if uval has changed, let user space handle it".
-            return match cmpxchg_word(uaddr, uval, 0)? == uval {
+            return match uaddr.cmpxchg(uval, 0)? == uval {
                 true => Ok(()),
                 false => Err(EAGAIN),
             };
@@ -1014,7 +1029,7 @@ pub(crate) fn unlock(uaddr: u64, key: FutexKey) -> Result<(), i64> {
         // `wake_futex_pi`: "The WAITERS bit is always kept enabled while there
         // is PI state around. We cleanup the owner died bit, because we are the
         // owner."
-        let seen = cmpxchg_word(uaddr, uval, FUTEX_WAITERS | vnr(next))?;
+        let seen = uaddr.cmpxchg(uval, FUTEX_WAITERS | vnr(next))?;
         if seen != uval {
             if seen & FUTEX_TID_MASK != uval {
                 return Err(EINVAL);
