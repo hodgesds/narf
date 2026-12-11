@@ -1059,7 +1059,11 @@ pub fn attach_new_child(
         r.stopped.insert(child, true);
         r.stop_signal.insert(child, SIGSTOP);
     }
-    let info = crate::handlers::ptrace_signal_siginfo(SIGSTOP, None);
+    let info = crate::handlers::ptrace_signal_siginfo(
+        SIGSTOP,
+        // Pending without a siginfo, which `collect_signal` makes SI_USER.
+        Some(crate::handlers::QueuedSiginfo::generic(0, 0, 0)),
+    );
     set_last_siginfo(child, info);
     // `(SIGSTOP << 8) | 0x7f`: the stop the tracer's wait4 sees first.
     push_stopcont_report(child_task, ((SIGSTOP as i32) << 8) | 0x7f, false);
@@ -1533,7 +1537,9 @@ pub fn sys_ptrace(ctx: &mut dyn TrapContext) {
                     return;
                 }
             }
-            raise_signal_pending(tid, 19); // SIGSTOP
+            // `send_sig_info(SIGSTOP, SEND_SIG_PRIV, task)`.
+            let info = crate::handlers::GroupSigInfo::Kernel;
+            let _ = crate::handlers::raise_thread_signal(tid, SIGSTOP, info);
             ctx.set_return(SyscallReturn::ok(0));
         }
         PTRACE_DETACH => {

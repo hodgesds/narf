@@ -8128,6 +8128,7 @@ pub struct QueuedSiginfo {
     pub(crate) value: u64,
     /// `si_pid`, or a timer's `si_tid`.
     pub(crate) pid: u32,
+    pub(crate) uid: u32,
     pub(crate) extra: SiginfoExtra,
 }
 
@@ -8149,8 +8150,15 @@ impl QueuedSiginfo {
             code,
             value,
             pid,
+            uid: 0,
             extra: SiginfoExtra::None,
         }
+    }
+
+    /// With the real user id of `task`, as the thread `to` sees it.
+    pub(crate) fn with_user_of(self, task: u64, to: u64) -> Self {
+        let uid = uid_to_user(to, read_uidgid(task).uid);
+        Self { uid, ..self }
     }
 
     /// SI_USER from the running task, whose pid the thread `to` sees.
@@ -8159,9 +8167,9 @@ impl QueuedSiginfo {
     }
 
     fn sender_with(to: u64, code: i32) -> Self {
-        let sender = current_task_id();
-        let sender = task_to_pid_raw(sender).unwrap_or(sender);
-        Self::generic(code, 0, report_pid_to(to, sender) as u32)
+        let task = current_task_id();
+        let pid = task_to_pid_raw(task).unwrap_or(task);
+        Self::generic(code, 0, report_pid_to(to, pid) as u32).with_user_of(task, to)
     }
 
     const fn sigpoll(code: i32, fd: i32, band: u32) -> Self {
@@ -8169,6 +8177,7 @@ impl QueuedSiginfo {
             code,
             value: fd as u32 as u64,
             pid: 0,
+            uid: 0,
             extra: SiginfoExtra::PollBand(band),
         }
     }
@@ -8179,6 +8188,7 @@ impl QueuedSiginfo {
             code: -2,
             value,
             pid: id,
+            uid: 0,
             extra: SiginfoExtra::TimerOverrun(overrun),
         }
     }
@@ -8195,9 +8205,10 @@ impl QueuedSiginfo {
     }
 
     /// `signum` with this siginfo, for the encoders that every way of taking a
-    /// signal shares. `None` is a signal sent without any: SI_USER.
+    /// signal shares. `None` is the signal of an interval timer, which cannot
+    /// queue one in its interrupt: SI_KERNEL, as `SEND_SIG_PRIV`.
     pub(crate) fn delivery(signum: u32, info: Option<Self>) -> SigDeliveryParams {
-        let info = info.unwrap_or(Self::generic(SI_USER, 0, 0));
+        let info = info.unwrap_or(Self::generic(SI_KERNEL, 0, 0));
         let (si_pid, si_addr) = match info.extra {
             SiginfoExtra::None => (info.pid, 0),
             // The encoders take the band from `si_addr`.
@@ -8209,13 +8220,14 @@ impl QueuedSiginfo {
             si_code: info.code,
             si_value: info.value,
             si_pid,
+            si_uid: info.uid,
             si_addr,
             ..SigDeliveryParams::default()
         }
     }
 }
 /// What a sigwait consume yields: the delivered signum plus its queued payload
-/// (`None` = a bit set with no siginfo, i.e. a kill(2)-style SI_USER signal).
+/// (`None` = a bit set with no siginfo, by an interval timer).
 type SigwaitTaken = (u32, Option<QueuedSiginfo>);
 /// A siginfo that waits to be taken with its signal (`struct sigqueue`).
 #[derive(Debug)]
@@ -8225,8 +8237,11 @@ struct QueueEntry {
     place: u64,
     info: QueuedSiginfo,
     /// What it costs the user it was sent to. One that a tracer handed back
-    /// costs nothing.
+    /// costs nothing, and neither does one that is `lost`.
     _charge: Option<crate::ucounts::Charge>,
+    /// The user had no room for the siginfo. This stands for it until there is
+    /// one to take with the signal.
+    lost: bool,
 }
 
 type SigqueueMap = BTreeMap<(u64, u32), alloc::collections::VecDeque<QueueEntry>>;
@@ -8370,15 +8385,26 @@ impl PendingQueue {
         // "Skip useless siginfo allocation for SIGKILL".
         if signum != 9 {
             let limit = (!standard || info.code < 0).then_some(limit);
-            if let Some(charge) = user.charge(crate::ucounts::Counted::Signals, limit) {
-                let entry = QueueEntry {
-                    place: self.next_place(),
+            let charge = user.charge(crate::ucounts::Counted::Signals, limit);
+            let place = self.next_place();
+            if charge.is_some() {
+                let queue = self.queue_of(signum);
+                queue.retain(|entry| !entry.lost);
+                queue.push_back(QueueEntry {
+                    place,
                     info,
-                    _charge: Some(charge),
-                };
-                self.queue_of(signum).push_back(entry);
+                    _charge: charge,
+                    lost: false,
+                });
             } else if !standard && !from_kernel && info.code != SI_USER {
                 return Sent::Full;
+            } else if !self.is_pending(signum) {
+                self.queue_of(signum).push_back(QueueEntry {
+                    place,
+                    info: QueuedSiginfo::generic(SI_USER, 0, 0),
+                    _charge: None,
+                    lost: true,
+                });
             }
         }
         let was_empty = self.set_bit(signum);
@@ -8481,6 +8507,7 @@ pub(crate) fn hand_back_signal(task: u64, signum: u32, info: QueuedSiginfo) {
             place: 0,
             info,
             _charge: None,
+            lost: false,
         };
         queue.queue_of(signum).push_front(entry);
         queue.set_bit(signum)
@@ -8510,8 +8537,8 @@ pub(crate) fn __test_queue_signal(
 /// and clearing (or re-arming, for a remaining RT instance) its pending bit —
 /// ALL under the sigqueue bucket lock, so the pop+bit-update is atomic against
 /// a racing [`PendingQueue::send`]. Returns `(signum, payload)` where
-/// `payload` is `None` for a bit set with no queued siginfo (a kill(2)-style
-/// SI_USER standard signal); `None` overall when nothing in `set` is pending.
+/// `payload` is `None` for a bit set with no queued siginfo (an interval
+/// timer's signal); `None` overall when nothing in `set` is pending.
 ///
 /// Lock order matches the sender: SIGQUEUE bucket (outer) → SIGNAL_PENDING
 /// (inner).
@@ -12400,6 +12427,7 @@ struct ImportedSiginfo {
     signo: u32,
     code: i32,
     pid: u32,
+    uid: u32,
     value: u64,
 }
 
@@ -12421,6 +12449,7 @@ fn import_queued_siginfo(info_ptr: u64) -> Result<ImportedSiginfo, u64> {
         // si_pid (offset 16 in the rt union) — musl/glibc `sigqueue` fill
         // getpid() here, and consumers reply to it.
         pid: u32::from_ne_bytes(b[16..20].try_into().unwrap()),
+        uid: u32::from_ne_bytes(b[20..24].try_into().unwrap()),
         value: u64::from_ne_bytes(b[24..32].try_into().unwrap()),
     })
 }
@@ -12430,8 +12459,27 @@ fn import_queued_siginfo(info_ptr: u64) -> Result<ImportedSiginfo, u64> {
 /// sender back-pressure, or `None` if there was no room for a realtime signal
 /// (-EAGAIN; nothing was sent).
 fn sigqueue_deliver_imported(target: u64, sig: u32, info: ImportedSiginfo) -> Option<usize> {
-    let info = QueuedSiginfo::generic(info.code, info.value, info.pid);
-    raise_thread_signal(target, sig, GroupSigInfo::Queued(info))
+    raise_thread_signal(target, sig, imported_for(target, sig, info))
+}
+
+/// `info` of the running task as the thread `target` is to see it
+/// (`send_signal_locked`): the user id is the sender's word, in the sender's
+/// namespace, and a sender that `target`'s pid namespace does not have has no
+/// pid there.
+fn imported_for(target: u64, sig: u32, info: ImportedSiginfo) -> GroupSigInfo {
+    let mut to = QueuedSiginfo::generic(info.code, info.value, info.pid);
+    if crate::syscall::siginfo_layout(sig, info.code).has_ids() {
+        let sender = current_task_id();
+        let uid = uid_from_user(sender, info.uid).unwrap_or(u32::MAX);
+        to.uid = uid_to_user(target, uid);
+        let pid = task_to_pid_raw(sender).unwrap_or(sender);
+        if report_pid_to(target, pid) == 0 {
+            to.pid = 0;
+        }
+    } else {
+        to.uid = info.uid;
+    }
+    GroupSigInfo::Queued(to)
 }
 
 /// Process-directed form of [`sigqueue_deliver_imported`]
@@ -12443,11 +12491,7 @@ fn sigqueue_deliver_imported_group(
     sig: u32,
     info: ImportedSiginfo,
 ) -> Option<usize> {
-    raise_group_signal(
-        target,
-        sig,
-        GroupSigInfo::Queued(QueuedSiginfo::generic(info.code, info.value, info.pid)),
-    )
+    raise_group_signal(target, sig, imported_for(target, sig, info))
 }
 
 #[inline]
@@ -14834,8 +14878,10 @@ fn build_delivery_params(
         si_addr,
         si_value,
         si_pid,
-        // The caller stamps this after building: only the syscall-exit
-        // delivery path can know the frame is a restart-pending park.
+        // The caller stamps these after building: only an asynchronous signal
+        // has a sender, and only the syscall-exit delivery path can know the
+        // frame is a restart-pending park.
+        si_uid: 0,
         prerewound_syscall: false,
     }
 }
@@ -15116,6 +15162,7 @@ fn default_signal_delivery_restricted_active(
     let mut params = build_delivery_params(
         task, action, signum, syscall_no, info.si_code, info.si_addr, info.si_value, info.si_pid,
     );
+    params.si_uid = info.si_uid;
     params.prerewound_syscall = prerewound;
     if prerewound {
         // The park's own restart errno refines the syscall-number table
@@ -15841,6 +15888,7 @@ pub(crate) fn ptrace_fault_siginfo(signum: u32, si_code: i32, si_addr: u64, si_v
         si_addr,
         si_value,
         si_pid: 0,
+        si_uid: 0,
         prerewound_syscall: false,
     }
     .siginfo_bytes()

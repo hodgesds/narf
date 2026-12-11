@@ -1578,7 +1578,10 @@ is queued over the limit. Otherwise `timer_create` and a real-time
 `rt_sigqueueinfo` fail with `EAGAIN` there, and any other signal becomes
 pending without its `siginfo`. SIGKILL is never queued. A standard signal that is already pending is dropped and the first
 one's `siginfo` is kept (`legacy_queue`); real-time signals queue in order. A
-signal the kernel itself sends carries `SI_KERNEL`.
+signal the kernel itself sends carries `SI_KERNEL`, an interval timer's too;
+those three are not counted in `SigQ`. Everything else names its sender:
+`si_pid` and `si_uid` are the sending process and its real user, or the child
+of a `SIGCHLD` and of `waitid`, as the receiver's namespaces see them.
 Job-control stop and continue transitions remain waitable through
 `wait4(WUNTRACED|WCONTINUED)` and `waitid` even when the parent installs
 `SA_NOCLDSTOP` or ignores `SIGCHLD`. As in Linux `do_notify_parent_cldstop`,
