@@ -10779,12 +10779,23 @@ pub mod tests {
 
         let target = crate::alloc_task_id();
         let child = state.clone();
-        let (before_exec, after_exec) = (old_mm.clone(), new_mm.clone());
+        let mut spaces = Some((old_mm.clone(), new_mm.clone()));
         crate::spawn_user(
             target,
             core::future::poll_fn(move |cx| {
                 let run = child.target_runs.fetch_add(1, Ordering::AcqRel);
                 let direct = direct_handoff_active(this_cpu());
+                if run >= 3 {
+                    // The finished task is freed an RCU grace period later,
+                    // this future with it. Let go of the fixture's own
+                    // references now, so that the leak check below sees only
+                    // the scheduler's.
+                    spaces = None;
+                }
+                let Some((before_exec, after_exec)) = spaces.as_ref() else {
+                    *child.target_waker.lock() = None;
+                    return Poll::Ready(());
+                };
                 match run {
                     0 => {
                         *child.target_waker.lock() = Some(cx.waker().clone());
@@ -10794,28 +10805,24 @@ pub mod tests {
                         if !direct {
                             child.fail(1);
                         }
-                        if !runs_on(&before_exec) {
+                        if !runs_on(before_exec) {
                             child.fail(2);
                         }
                         // `exec_mmap`: the old address space stays referenced
                         // until the new root is loaded.
                         let previous = crate::replace_address_space(target, after_exec.clone());
-                        if after_exec.activate().is_err() || !runs_on(&after_exec) {
+                        if after_exec.activate().is_err() || !runs_on(after_exec) {
                             child.fail(3);
                         }
                         drop(previous);
                     }
-                    2 => {
-                        if !runs_on(&after_exec) {
+                    _ => {
+                        if !runs_on(after_exec) {
                             child.fail(4);
                         }
                         if !direct {
                             child.fail(5);
                         }
-                    }
-                    _ => {
-                        *child.target_waker.lock() = None;
-                        return Poll::Ready(());
                     }
                 }
                 let wake = child.root_waker.lock().take();
