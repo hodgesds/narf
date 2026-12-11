@@ -667,6 +667,14 @@ failed tail teardown return the previous break as required by the Linux syscall
 ABI. `RLIMIT_DATA` includes the main executable's file-backed data span and is
 checked against the byte-precise request before page alignment; `RLIMIT_AS`
 charges page-rounded VMA growth but not NARF's synthetic stack-guard entry.
+A shrink unmaps the tail as Linux's `do_vmi_align_munmap` does: a mapping
+that refuses splits (a perf ring) and that the tail cuts fails the call with
+the break unchanged, checked under `mapped_file::with_unsplittable_lock`
+(see "Unsplittable mappings" in §3.2); one wholly inside the tail is unmapped
+and its owner row retired under that lock, which closes the ring. Other file
+mappings inside a shrunk tail keep their owner rows until the address space
+goes: retiring them needs the break update and the owner rows in one
+transaction, which the memory crate does not offer yet.
 
 `mlock(2)` and `munlock(2)` round byte intervals outward to pages, reject a
 non-empty range containing any unmapped page, and split VMAs so LOCKED applies
@@ -2093,7 +2101,11 @@ range, `MPOL_MF_STRICT` reports remaining misplacement as `EIO`, and
 `MPOL_MF_MOVE_ALL` requires authority NARF does not grant ambiently.
 `set_mempolicy_home_node(2)` updates the distance anchor of existing
 MPOL_BIND or MPOL_PREFERRED_MANY ranges and returns `ENOENT` when no
-eligible policy overlaps.
+eligible policy overlaps. As Linux's VMA walk, it stops with `EOPNOTSUPP` at
+the first range with another policy, and with `EINVAL` at a mapping that
+refuses splits (a perf ring) that the range cuts and whose home node would
+change (`mbind_range`; see "Unsplittable mappings" in §3.2), the ranges
+before it changed; the check and the change run under the VMA transaction.
 `move_pages(2)` migrates registry-owned shared-memory base pages by replacing
 every live address-space alias under one rollback-capable transaction and
 committing the shared-object backing last. Device/DMA shared mappings remain

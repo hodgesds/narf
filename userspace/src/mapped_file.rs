@@ -4800,6 +4800,33 @@ pub(crate) fn with_unsplittable_lock<R>(address_space_id: u64, body: impl FnOnce
     body()
 }
 
+/// Retire the `no_split` rows wholly inside `[start, end)`, which a `brk`
+/// shrink just unmapped (`do_vmi_align_munmap` closes their VMAs: the last
+/// unmap of a perf ring is `perf_mmap_close`). The caller holds
+/// [`with_unsplittable_lock`] from before that unmap, so every such row in
+/// the range is one the unmap removed: none can be published or moved there
+/// meanwhile.
+pub(crate) fn retire_unsplittable_within(address_space_id: u64, start: u64, end: u64) {
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return;
+    };
+    let inside = |m: &MappingOwner| {
+        m.vm_flags.no_split && start <= m.base && m.base.saturating_add(m.len) <= end
+    };
+    let retired: Vec<MappingOwner> = {
+        let mut owners = bucket.lock_mut();
+        if !owners.iter().any(inside) {
+            return;
+        }
+        let (retired, kept) = core::mem::take(&mut *owners).into_iter().partition(inside);
+        *owners = kept;
+        retired
+    };
+    // Lifetimes (`perf_mmap_close`) drop outside the owner lock.
+    drop(retired);
+    scrub_advice_range(address_space_id, start, end - start);
+}
+
 /// Whether another holds the address space's [`with_unsplittable_lock`].
 pub(crate) fn unsplittable_lock_held_for_test(address_space_id: u64) -> bool {
     existing_mapping_owners(address_space_id)

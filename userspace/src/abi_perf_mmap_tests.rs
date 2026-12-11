@@ -872,3 +872,101 @@ fn smoke_abi_perf_mmap_unsplittable_lock() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_unsplittable_lock);
+
+/// `set_mempolicy_home_node` gives a ring's `MPOL_BIND` policy a home node
+/// through `mbind_range`, which would split the ring for part of it unless
+/// the policy is already that one: `EINVAL`, the ring's policy unchanged.
+fn smoke_abi_perf_mmap_home_node_split() -> TestResult {
+    const MPOL_BIND: u64 = 2;
+    with_perf_mmap_fixture(0, || {
+        let fd = open_ring_event()?;
+        let ring = mapped(map_ring(fd, 3, MAP_SHARED), "perf ring mmap failed")? as u64;
+        let home = |start: u64, pages: u64| {
+            call(
+                Syscall::SetMempolicyHomeNode.raw(),
+                a3(start, pages * PAGE, 0, 0),
+            )
+        };
+        if home(ring + PAGE, 1) != Some(ENOENT) {
+            return Err("a home node was set where no policy is");
+        }
+        let nodes: u64 = 1;
+        if call(
+            Syscall::Mbind.raw(),
+            a4(ring, 3 * PAGE, MPOL_BIND, &nodes as *const u64 as u64, 64),
+        ) != Some(0)
+        {
+            return Err("mbind of a whole ring failed");
+        }
+        if home(ring + PAGE, 1) != Some(EINVAL) {
+            return Err("set_mempolicy_home_node cut a perf ring");
+        }
+        if home(ring, 3) != Some(0) {
+            return Err("set_mempolicy_home_node of a whole ring failed");
+        }
+        if home(ring + PAGE, 1) != Some(0) {
+            return Err("a home node a ring already has was refused for part of it");
+        }
+        unmap_ring(ring as i64, 3)?;
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_home_node_split);
+
+/// A `brk` shrink unmaps `[PAGE_ALIGN(brk), PAGE_ALIGN(mm->brk))` as
+/// `munmap` would: one that would cut a ring leaves the break where it was
+/// and the ring whole, and one past a whole ring closes it.
+fn smoke_abi_perf_mmap_brk_shrink() -> TestResult {
+    const MAP_FIXED: u64 = 0x10;
+    with_perf_mmap_fixture(0, || {
+        let brk = |to: u64| call(Syscall::Brk.raw(), a0(to)).map(|v| v as u64);
+        let base = brk(0).ok_or("brk(0) failed")?;
+        let top = base + 8 * PAGE;
+        if brk(top) != Some(top) {
+            return Err("brk growth failed");
+        }
+        let fd = open_ring_event()?;
+        let map_fixed = |at: u64| {
+            call(
+                Syscall::Mmap.raw(),
+                SyscallArgs {
+                    arg0: at,
+                    arg1: 3 * PAGE,
+                    arg2: PROT_READ_WRITE,
+                    arg3: MAP_SHARED | MAP_FIXED,
+                    arg4: fd,
+                    arg5: 0,
+                },
+            )
+        };
+        // A ring over the heap's last page and past it.
+        let ring = mapped(map_fixed(top - PAGE), "perf ring MAP_FIXED failed")? as u64;
+        if brk(base + 4 * PAGE) != Some(top) {
+            return Err("a brk shrink cut a ring past the old break");
+        }
+        if call(Syscall::Munmap.raw(), a1(ring + PAGE, PAGE)) != Some(EINVAL) {
+            return Err("the ring was not left whole");
+        }
+        unmap_ring(ring as i64, 3)?;
+        // A ring inside the heap: cut, then closed with the tail.
+        let ring = mapped(map_fixed(base + 4 * PAGE), "perf ring MAP_FIXED failed")? as u64;
+        if brk(base + 5 * PAGE) != Some(top) {
+            return Err("a brk shrink cut a ring inside the heap");
+        }
+        if !crate::perf_event::own_ring_attached_for_test(fd as u32) {
+            return Err("a refused brk shrink closed the ring");
+        }
+        if brk(base + 2 * PAGE) != Some(base + 2 * PAGE) {
+            return Err("a brk shrink past a whole ring failed");
+        }
+        if crate::perf_event::own_ring_attached_for_test(fd as u32) {
+            return Err("a brk shrink that unmapped a ring did not close it");
+        }
+        expect_charge(0, 0, "the closed ring's charge was not given back")?;
+        let _ = (ring, brk(base));
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_brk_shrink);
