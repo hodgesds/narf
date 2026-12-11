@@ -93,6 +93,7 @@ pub struct Packet {
 /// out of the per-RB loop on a malformed length and the caller moves
 /// to the next RB: one corrupt length word drops one buffer, it does
 /// not fail the transport. `malformed` keeps that drop observable.
+#[derive(Debug)]
 pub struct RbPackets {
     pub packets: Vec<Packet>,
     pub malformed: bool,
