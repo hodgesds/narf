@@ -752,6 +752,7 @@ impl From<TpmError> for MeasureDeviceError {
 /// [`narf_spdm::VerifiedMeasurements`] — a type with no
 /// constructor until P4 signature verification lands. Unverified
 /// wire bytes cannot reach a PCR through here by construction.
+#[allow(dead_code)] // TODO(narf): no caller until P4 constructs VerifiedMeasurements
 pub async fn extend_verified_measurements(
     pcr: u32,
     label: &'static str,
