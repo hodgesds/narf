@@ -756,7 +756,9 @@ with `EPERM`; emulated capset masks and uid zero never authorize them.
 upward, and validates complete coverage across base and hardware-huge VMAs
 before changing any permission. `madvise(MADV_DONTNEED|MADV_FREE)` applies the
 same length rounding and full-coverage rule to base-page mappings before
-discarding resident private backing. Both treat a page-aligned zero-length
+discarding resident private backing (`MADV_FREE` before it gives the pages up to
+reclaim; it ends with `EINVAL` at the first locked or not anonymous mapping,
+after it did the ones before). Both treat a page-aligned zero-length
 request as a successful no-op; failed hole validation leaves every mapped
 fragment unchanged. `mincore(2)` samples the complete range under one coherent
 address-space metadata snapshot, reports lazy pages as nonresident and

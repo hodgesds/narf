@@ -2947,11 +2947,12 @@ anchor)`, `anchor` = `FileOps::mmap_backing_identity()`) is installed
 writable only while it is dirty. The layer that owns user page tables
 routes `narf_memory`'s shared-page write hooks to
 `mapped_folio_write_enabled(phys)` (`Some(dirty)` for a tracked frame) and
-`mapped_folio_write_fault(phys)` (the first store: dirties the folio and the
-inode, then the PTE becomes writable), and installs
+`mapped_folio_write_fault(phys)` (the first store, also one that has to map the
+page first: dirties the folio and the inode, then the PTE becomes writable),
+answers `smaps` and `pagemap` whether the folio is dirty, and installs
 `install_mkclean_hook`, which `WritebackIter::next` calls after clearing a
 mapped folio's dirty flag and before the filesystem reads its bytes: the
-hook re-installs the page's PTEs read-only in every address space mapping
+hook makes the page's PTEs read-only and clean in every address space mapping
 `(anchor, offset)`. A store after that faults and dirties the folio again,
 so no store is lost and a page written once is written back once.
 
@@ -4083,7 +4084,10 @@ anything at all, to `CAP_SYS_ADMIN` only. Without an installed `ProcTaskOps`
 there are no tasks (`ESRCH`).
 
 `pagemap`, `clear_refs` and `smaps` are `memory/`'s `page_views`, `clear_refs` and
-`mem_size_stats` (`procfs::task_mmu`). `smaps` has no `ProtectionKey:` line: NARF
+`mem_size_stats` (`procfs::task_mmu`); `memory/` §4 says what keeps a page
+accessed, dirty and soft-dirty. Soft-dirty exists on x86_64 only, as on Linux: on
+aarch64 writing 4 to `clear_refs` does nothing and `pagemap` bit 55 is 0. `smaps`
+has no `ProtectionKey:` line: NARF
 keeps no key per mapping. In `sched` the load averages (`se.avg.*`) and the NUMA
 fault counts are 0; NARF tracks neither. `FileOps::is_shmem()` says that a file's
 pages are shared memory, for `RssShmem`.
