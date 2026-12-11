@@ -11,7 +11,7 @@ use super::*;
 /// if (pid <= 0) return -EINVAL;
 /// return do_tkill(0, pid, sig);
 ///     p = find_task_by_vpid(pid);          // any thread → else -ESRCH
-///     check_kill_permission(sig, info, p); // !valid_signal → -EINVAL
+///     check_kill_permission(sig, info, p); // !valid_signal → -EINVAL, or -EPERM
 ///     if (sig) do_send_sig_info(sig, info, p, PIDTYPE_PID);
 /// ```
 ///
@@ -29,14 +29,8 @@ pub(crate) fn sys_tkill(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ESRCH));
         return;
     };
-    if signum > 64 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if signum == 0 {
-        ctx.set_return(SyscallReturn::ok(0));
-        return;
-    }
-    raise_tkill_signal_pending(tid, signum);
-    ctx.set_return(SyscallReturn::ok(0));
+    ctx.set_return(match tkill_thread(tid, signum) {
+        Ok(()) => SyscallReturn::ok(0),
+        Err(errno) => errno_ret(errno),
+    });
 }

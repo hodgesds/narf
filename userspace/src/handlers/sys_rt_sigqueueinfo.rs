@@ -54,10 +54,10 @@ pub(crate) fn sys_rt_sigqueueinfo(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ESRCH));
         return;
     };
-    // kill_pid_info reaches signal validation only after resolving a live
+    // kill_pid_info reaches check_kill_permission only after resolving a live
     // target, so a missing target wins over an invalid signum.
-    if sig > 64 {
-        ctx.set_return(errno_ret(EINVAL));
+    if let Err(errno) = check_kill_permission(current_task_id(), sig, target) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     // Signal 0 is an existence/permission probe; imported siginfo is not queued.

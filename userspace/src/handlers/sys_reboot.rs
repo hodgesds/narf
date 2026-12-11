@@ -184,7 +184,7 @@ fn reboot_pid_ns(ctx: &mut dyn TrapContext, cmd: u64) -> bool {
     }
     // `pid_ns->child_reaper` — pid 1 as the namespace numbers it.
     if let Some(init_pid) = pid_ns.inner_to_outer(1) {
-        kill_process(init_pid, SIGKILL);
+        kill_process(init_pid, SIGKILL, GroupSigInfo::Kernel);
     }
     // `do_exit(0)`: this thread, with exit code 0 — not the reboot magic
     // that sits in arg0.
