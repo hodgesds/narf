@@ -495,7 +495,11 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         narf_filesystem::unmap_mapping_range(self, first_page * page)?;
         let _update = self.volume.lock_inode_updates().await;
         let inode_no = self.state.lock().inode_no;
-        let mut inode = self.volume.read_inode(inode_no).await?;
+        // The cached inode is authoritative: an allocating write on a
+        // non-journaled volume leaves it ahead of disk until writeback,
+        // so starting from the disk copy would punch the old tree and
+        // then persist that stale inode over the new one.
+        let mut inode = self.load_inode().await?;
         let Some(end) = clip(inode.size) else {
             return Ok(());
         };
@@ -528,7 +532,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         narf_filesystem::unmap_mapping_range(self, first_page * page)?;
         let _update = self.volume.lock_inode_updates().await;
         let inode_no = self.state.lock().inode_no;
-        let mut inode = self.volume.read_inode(inode_no).await?;
+        let mut inode = self.load_inode().await?;
         if !self.volume.extent_mapped(&inode) {
             return Err(FsError::Unsupported);
         }
@@ -627,7 +631,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let inode_no = self.state.lock().inode_no;
         {
             let _update = self.volume.lock_inode_updates().await;
-            let inode = self.volume.read_inode(inode_no).await?;
+            let inode = self.load_inode().await?;
             validate(&self.volume, &inode)?;
         }
         // Everything from the page holding `offset` on moves: write it out,
@@ -637,7 +641,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         self.write_back_dirty(start_page, u64::MAX).await?;
         narf_filesystem::unmap_mapping_range(self, start_page * page)?;
         let _update = self.volume.lock_inode_updates().await;
-        let mut inode = self.volume.read_inode(inode_no).await?;
+        let mut inode = self.load_inode().await?;
         let new_size = validate(&self.volume, &inode)?;
         self.write_back_dirty_locked(start_page, u64::MAX).await?;
         self.mapping.remove_from(start_page);
@@ -932,9 +936,14 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         if self.volume.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        // Mutations start from the current on-disk inode.
+        // Mutations start from the cached inode, never the disk copy:
+        // on a non-journaled volume an allocating write defers its
+        // inode to writeback (below), so the disk copy can be a whole
+        // extent tree behind. Starting there made every allocating
+        // write rebuild from the stale root, losing the extents the
+        // previous writes allocated.
         let inode_no = self.state.lock().inode_no;
-        let mut inode = self.volume.read_inode(inode_no).await?;
+        let mut inode = self.load_inode().await?;
         if inode.is_dir() || inode.is_socket() {
             return Err(FsError::InvalidPath);
         }
@@ -972,7 +981,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // times-only case is what the on-disk mtime test pins, and a failed
         // write's partial allocation must be owned on disk, not left to a
         // cached inode the restore below would roll back.
-        let deferred = allocated && !self.volume.journaling();
+        let deferred = allocated && result.is_ok() && !self.volume.journaling();
         let persisted = if changed {
             if deferred {
                 self.wb.mark_dirty(I_DIRTY_DATASYNC);
@@ -983,19 +992,18 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         } else {
             Ok(())
         };
-        if persisted.is_err() || (result.is_err() && changed && !deferred) {
-            // The cached inode ran ahead of the disk while the write was
-            // in progress; put it back to what the disk holds — keeping
-            // times a mapping store already moved, which this write did not
-            // itself persist.
-            if let Ok(on_disk) = self.volume.read_inode(inode_no).await {
-                let mut restored = on_disk;
-                if let Some(cached) = self.state.lock().inode {
-                    restored.ctime = restored.ctime.max(cached.ctime);
-                    restored.mtime = restored.mtime.max(cached.mtime);
-                }
-                self.set_cached_inode(restored);
+        if persisted.is_err() {
+            // The cached inode ran ahead while the write was in
+            // progress; put it back to what it held before this run —
+            // not the disk copy, which a deferred allocating write may
+            // legitimately be ahead of — keeping times a mapping store
+            // already moved, which this write did not itself persist.
+            let mut restored = before;
+            if let Some(cached) = self.state.lock().inode {
+                restored.ctime = restored.ctime.max(cached.ctime);
+                restored.mtime = restored.mtime.max(cached.mtime);
             }
+            self.set_cached_inode(restored);
         }
         persisted?;
         result
@@ -1249,11 +1257,16 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     }
 
     /// `ext4_sync_file`: write this inode's dirty pages in the range and
-    /// wait for them (`file_write_and_wait_range`), then commit the journal
-    /// and flush the device's volatile cache so data and inode are durable.
+    /// wait for them (`file_write_and_wait_range`), persist the inode
+    /// itself, then commit the journal and flush the device's volatile
+    /// cache so data and inode are durable. The inode step is not
+    /// optional: on a non-journaled volume an allocating write defers
+    /// size and block map to writeback, and writing the pages alone
+    /// leaves the on-disk inode pointing at the old tree.
     fn fsync_range<'a>(&'a self, start: u64, end: u64, _data_only: bool) -> FsFuture<'a, ()> {
         Box::pin(async move {
             writeback::filemap_write_and_wait_range(&self.wb, start, end).await?;
+            writeback::sync_inode_metadata(&self.wb, true).await?;
             self.volume.sync_metadata().await
         })
     }
@@ -1392,8 +1405,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 return Err(FsError::InvalidData);
             }
             let byte = block.checked_mul(bs).ok_or(FsError::InvalidData)?;
-            let inode_no = self.state.lock().inode_no;
-            let inode = self.volume.read_inode(inode_no).await?;
+            let inode = self.load_inode().await?;
             let first = self
                 .volume
                 .map_block_allocated(&inode, byte / fs_bs)
@@ -1448,7 +1460,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             let end = offset.checked_add(len).ok_or(FsError::InvalidData)?;
             let _update = self.volume.lock_inode_updates().await;
             let inode_no = self.state.lock().inode_no;
-            let mut inode = self.volume.read_inode(inode_no).await?;
+            let mut inode = self.load_inode().await?;
             if inode.is_dir() || inode.is_socket() {
                 return Err(FsError::InvalidPath);
             }
@@ -1511,7 +1523,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 drop(guard);
             };
             let inode_no = self.state.lock().inode_no;
-            let mut inode = self.volume.read_inode(inode_no).await?;
+            let mut inode = self.load_inode().await?;
             if inode.is_dir() || inode.is_socket() {
                 return Err(FsError::InvalidPath);
             }
@@ -1530,7 +1542,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             }
             if len == 0 {
                 if let Err(error) = self.volume.truncate_inode(inode_no, &mut inode).await {
-                    self.set_cached_inode(self.volume.read_inode(inode_no).await.unwrap_or(inode));
+                    self.set_cached_inode(inode);
                     return Err(error);
                 }
             } else {
@@ -1544,7 +1556,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 // bytes. Done before the size shrinks in the cached inode so
                 // the page still fills with the pre-truncate contents.
                 if let Err(error) = self.zero_tail_after(&mut inode, len).await {
-                    self.set_cached_inode(self.volume.read_inode(inode_no).await.unwrap_or(inode));
+                    self.set_cached_inode(inode);
                     return Err(error);
                 }
                 // `truncate_pagecache`: drop every page wholly past the new
@@ -1562,9 +1574,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                         .truncate_inode_from(inode_no, &mut inode, first)
                         .await
                     {
-                        self.set_cached_inode(
-                            self.volume.read_inode(inode_no).await.unwrap_or(inode),
-                        );
+                        self.set_cached_inode(inode);
                         return Err(error);
                     }
                 }
@@ -1573,7 +1583,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             // moves both times, even to the size the file already has.
             inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
             if let Err(error) = self.volume.write_inode(inode_no, &inode).await {
-                self.set_cached_inode(self.volume.read_inode(inode_no).await.unwrap_or(inode));
+                self.set_cached_inode(inode);
                 return Err(error);
             }
             Ok(())
@@ -1591,7 +1601,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         Box::pin(async move {
             let _update = self.volume.lock_inode_updates().await;
             let inode_no = self.state.lock().inode_no;
-            let mut inode = self.volume.read_inode(inode_no).await?;
+            let mut inode = self.load_inode().await?;
             inode.uid = uid;
             inode.gid = gid;
             if !inode.is_dir() {
@@ -1613,7 +1623,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         Box::pin(async move {
             let _update = self.volume.lock_inode_updates().await;
             let inode_no = self.state.lock().inode_no;
-            let mut inode = self.volume.read_inode(inode_no).await?;
+            let mut inode = self.load_inode().await?;
             inode.mode = (inode.mode & S_IFMT) | (perms & 0o7777);
             inode.touch_ctime(Ext2Volume::<B>::now_secs());
             self.volume.write_inode(inode_no, &inode).await?;
@@ -1905,7 +1915,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         Box::pin(async move {
             let _update = self.volume.lock_inode_updates().await;
             let inode_no = self.state.lock().inode_no;
-            let mut inode = self.volume.read_inode(inode_no).await?;
+            let mut inode = self.load_inode().await?;
             inode.mode = (inode.mode & S_IFMT) | (perms & 0o7777);
             inode.touch_ctime(Ext2Volume::<B>::now_secs());
             self.volume.write_inode(inode_no, &inode).await?;
@@ -1925,7 +1935,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         Box::pin(async move {
             let _update = self.volume.lock_inode_updates().await;
             let inode_no = self.state.lock().inode_no;
-            let mut inode = self.volume.read_inode(inode_no).await?;
+            let mut inode = self.load_inode().await?;
             inode.uid = uid;
             inode.gid = gid;
             inode.touch_ctime(Ext2Volume::<B>::now_secs());
