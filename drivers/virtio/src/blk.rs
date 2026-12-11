@@ -366,7 +366,7 @@ impl VirtioBlkDevice {
                 if let Some(waker) = req.waker.take() {
                     waker.wake();
                 }
-                inner.queue.free_chain(id as u16);
+                inner.queue.free_chain(id);
             }
         }
     }

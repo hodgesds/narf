@@ -487,7 +487,7 @@ impl VirtioConsolePci {
         }
         let mut g = self.tx_queue.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head);
+            q.free_chain(head as u32);
         }
         let _ = buf;
         Ok(data.len())
@@ -545,7 +545,7 @@ impl VirtioConsolePci {
             }];
             let mut g = self.rx_queue.lock();
             if let Some(q) = g.as_mut() {
-                q.free_chain(id as u16);
+                q.free_chain(id);
                 let _ = q.add_buffer(&descs);
             }
         }
