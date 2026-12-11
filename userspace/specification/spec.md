@@ -1764,6 +1764,12 @@ and the key regsets are `EINVAL` as in a kernel built without them.
 `PTRACE_PEEKMTETAGS`/`POKEMTETAGS` are `EIO` without MTE; with it, the iovec
 is read (`EFAULT`), a range of no bytes or past user space is `EFAULT`, and
 any other is `EIO`, as NARF makes no `PROT_MTE` mapping.
+
+A core dump has the dying thread's regset notes after the process notes, as
+`fill_thread_core_info` and `write_note_info` write them: on x86_64
+`NT_PRFPREG` ("CORE") and `NT_X86_XSTATE` ("LINUX"); on arm64 `NT_PRFPREG`,
+`NT_ARM_TLS` and, with address authentication, `NT_ARM_PAC_MASK` and
+`NT_ARM_PAC_ENABLED_KEYS`.
 Registers that a tracer writes in a trap (`PTRACE_SETREGS`, `PTRACE_POKEUSER`,
 `PTRACE_SETREGSET`) are the ones the thread goes on with: it loads them into
 the frame it returns through as it leaves the trap, on its own kernel stack or

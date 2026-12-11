@@ -823,3 +823,80 @@ kernel_test_in!(
     "userspace/coredump",
     smoke_coredump_file_pattern_expands_like_linux
 );
+
+/// The notes of a core follow `write_note_info`: the dying thread's
+/// `NT_PRSTATUS`, the process notes, then its regset notes, each under its
+/// `core_note_name` — `NT_PRFPREG` as "CORE", the rest as "LINUX".
+fn smoke_coredump_has_the_thread_regsets() -> TestResult {
+    /// The (name, type, size) of each note in `buf`.
+    fn notes(buf: &[u8]) -> Vec<(Vec<u8>, u32, usize)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        let word = |at: usize| u32::from_ne_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+        while at + 12 <= buf.len() {
+            let (namesz, descsz, n_type) = (word(at) as usize, word(at + 4) as usize, word(at + 8));
+            let name = buf[at + 12..at + 12 + namesz.saturating_sub(1)].to_vec();
+            at += 12 + namesz.div_ceil(4) * 4;
+            out.push((name, n_type, descsz));
+            at += descsz.div_ceil(4) * 4;
+        }
+        out
+    }
+    const TASK: u64 = 0x7e57_c0de;
+    #[cfg(target_arch = "x86_64")]
+    let regsets = crate::user_task::__test_with_task_fpu(TASK, || thread_regset_notes(TASK, None));
+    #[cfg(not(target_arch = "x86_64"))]
+    let regsets = thread_regset_notes(TASK, Some(&[0u8; crate::syscall::USER_FP_BYTES]));
+    let buf = build_note_segment_with_regsets(
+        &user_regs_struct::default(),
+        11,
+        &__test_prpsinfo(4242, b"crash"),
+        &[0u8; 16],
+        &regsets,
+    );
+    let got = notes(&buf);
+    let kinds: Vec<(&[u8], u32)> = got.iter().map(|(n, t, _)| (n.as_slice(), *t)).collect();
+    #[cfg(target_arch = "x86_64")]
+    let want: Vec<(&[u8], u32, usize)> = {
+        let mut w = alloc::vec![
+            (&b"CORE"[..], 1, 0),
+            (&b"CORE"[..], 3, 0),
+            (&b"CORE"[..], 6, 0)
+        ];
+        w.push((&b"CORE"[..], 2, 512));
+        let mask = narf_arch::x86_64::xsave::task_xfeatures();
+        if mask != 0 {
+            w.push((
+                &b"LINUX"[..],
+                0x202,
+                narf_arch::x86_64::xsave::area_size_for_mask(mask),
+            ));
+        }
+        w
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let want: Vec<(&[u8], u32, usize)> = {
+        let mut w = alloc::vec![
+            (&b"CORE"[..], 1, 0),
+            (&b"CORE"[..], 3, 0),
+            (&b"CORE"[..], 6, 0),
+            (&b"CORE"[..], 2, 528),
+            (&b"LINUX"[..], 0x401, 16),
+        ];
+        if crate::hwcap::hwcaps().0 & (1 << 30) != 0 {
+            w.push((&b"LINUX"[..], 0x406, 16));
+            w.push((&b"LINUX"[..], 0x40a, 8));
+        }
+        w
+    };
+    if kinds != want.iter().map(|(n, t, _)| (*n, *t)).collect::<Vec<_>>() {
+        return TestResult::Fail("the core's notes are not in write_note_info's order and names");
+    }
+    for ((_, _, got_len), (_, _, want_len)) in got.iter().zip(&want).skip(3) {
+        if got_len != want_len {
+            return TestResult::Fail("a regset note of the core has the wrong size");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/coredump", smoke_coredump_has_the_thread_regsets);

@@ -685,9 +685,9 @@ fn push_note(buf: &mut Vec<u8>, name: &[u8], n_type: u32, desc: &[u8]) {
 ///
 /// Still missing, and deliberately not faked: NT_FILE, which needs a path per
 /// file-backed mapping and the VMA layer keeps none (only the executable's own
-/// path is retained), and NT_FPREGSET, which needs the task's FPU save area
-/// exposed here. Emitting either with invented contents would be worse than
-/// omitting it — a debugger trusts NT_FILE to locate shared objects.
+/// path is retained). Emitting it with invented contents would be worse than
+/// omitting it — a debugger trusts NT_FILE to locate shared objects. The
+/// thread's FP and other regsets follow ([`thread_regset_notes`]).
 pub(crate) fn build_note_segment(
     regs: &user_regs_struct,
     prpsinfo: &ElfPrpsinfo,
@@ -701,6 +701,21 @@ pub(crate) fn build_note_segment_with_signal(
     signum: u32,
     prpsinfo: &ElfPrpsinfo,
     auxv: &[u8],
+) -> Vec<u8> {
+    build_note_segment_with_regsets(regs, signum, prpsinfo, auxv, &[])
+}
+
+/// A regset note of a thread: its name, type and contents.
+pub(crate) type RegsetNote = (&'static [u8], u32, Vec<u8>);
+
+/// [`build_note_segment_with_signal`] with the thread's regset notes after
+/// the process ones, as `write_note_info` writes the first thread.
+pub(crate) fn build_note_segment_with_regsets(
+    regs: &user_regs_struct,
+    signum: u32,
+    prpsinfo: &ElfPrpsinfo,
+    auxv: &[u8],
+    regsets: &[RegsetNote],
 ) -> Vec<u8> {
     let mut buf = Vec::new();
     let prstatus = ElfPrstatus {
@@ -733,7 +748,80 @@ pub(crate) fn build_note_segment_with_signal(
     if !auxv.is_empty() {
         push_note(&mut buf, b"CORE", 6, auxv);
     }
+    for (name, n_type, desc) in regsets {
+        push_note(&mut buf, name, *n_type, desc);
+    }
     buf
+}
+
+/// `fill_thread_core_info`'s regset notes of the dying thread `task`: each
+/// regset of its view after `NT_PRSTATUS` whose `get` works and that is
+/// active, under its `core_note_name`. `fp` is the FP/SIMD state where the
+/// trap frame holds it (arm64).
+///
+/// x86_64: `NT_PRFPREG` and `NT_X86_XSTATE` (no `NT_386_IOPERM`: no thread
+/// has an I/O bitmap). arm64: `NT_PRFPREG`, `NT_ARM_TLS` and, with address
+/// authentication, `NT_ARM_PAC_MASK` and `NT_ARM_PAC_ENABLED_KEYS`.
+#[allow(unused_variables)]
+pub(crate) fn thread_regset_notes(
+    task: u64,
+    fp: Option<&crate::syscall::UserFpBytes>,
+) -> Vec<RegsetNote> {
+    let mut notes = Vec::new();
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::ptrace::regset::{uabi, Mode};
+        let running = crate::user_task::current_user_task().is_some()
+            && narf_scheduler::current_task_id().raw() == task;
+        let image = if running {
+            crate::user_task::current_fpu_image()
+        } else {
+            crate::user_task::with_task_fpu(task, |area| area.to_vec())
+        };
+        if let Some(image) = image {
+            let pkru = if running && narf_arch::x86_64::pku::enabled() {
+                // SAFETY: CPL0 with CR4.PKE set; the dying thread's own PKRU.
+                unsafe { narf_arch::x86_64::pku::read() }
+            } else {
+                0
+            };
+            notes.push((&b"CORE"[..], 2, uabi(&image, Mode::Fx, pkru)));
+            if narf_arch::x86_64::xsave::task_xfeatures() != 0 {
+                notes.push((&b"LINUX"[..], 0x202, uabi(&image, Mode::Xsave, pkru)));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        if let Some(fp) = fp {
+            let mut st = alloc::vec![0u8; 528];
+            st[..512].copy_from_slice(&fp[..512]);
+            st[512..516].copy_from_slice(&fp[520..524]); // fpsr
+            st[516..520].copy_from_slice(&fp[512..516]); // fpcr
+            notes.push((&b"CORE"[..], 2, st));
+        }
+        let tp: u64;
+        // SAFETY: TPIDR_EL0 is readable at EL1 without side effects; the
+        // dying thread's own.
+        unsafe {
+            core::arch::asm!(
+                "mrs {v}, tpidr_el0",
+                v = out(reg) tp,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        let mut tls = tp.to_ne_bytes().to_vec();
+        tls.extend_from_slice(&[0; 8]);
+        notes.push((&b"LINUX"[..], 0x401, tls));
+        if crate::hwcap::hwcaps().0 & (1 << 30) != 0 {
+            let mask: u64 = 0x007f_0000_0000_0000;
+            let mut pac = mask.to_ne_bytes().to_vec();
+            pac.extend_from_slice(&mask.to_ne_bytes());
+            notes.push((&b"LINUX"[..], 0x406, pac));
+            notes.push((&b"LINUX"[..], 0x40a, 0u64.to_ne_bytes().to_vec()));
+        }
+    }
+    notes
 }
 
 /// `MMF_DUMP_*`, as bits of `/proc/<pid>/coredump_filter`. NARF has no DAX, and
@@ -1050,7 +1138,12 @@ fn dump_create(
     }
 }
 
-pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
+pub fn write_coredump(
+    task: u64,
+    signum: u32,
+    state: &UserState,
+    fp: Option<&crate::syscall::UserFpBytes>,
+) {
     // Fatal path only: publish the cause before any optional dump-file I/O
     // can fail or stall. This also covers RLIMIT_CORE=0. Do not put this
     // diagnostic on the normal trap/syscall path.
@@ -1106,10 +1199,10 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
     );
     match target {
         CoreTarget::File(name) => {
-            dump_to_file(task, signum, state, pid, identity, limit, &name);
+            dump_to_file(task, signum, state, fp, pid, identity, limit, &name);
         }
         CoreTarget::Pipe { argv, needs_pidfd } => {
-            dump_to_pipe(task, signum, state, pid, argv, needs_pidfd);
+            dump_to_pipe(task, signum, state, fp, pid, argv, needs_pidfd);
         }
         CoreTarget::Socket => {
             // `coredump_sock` connects to a coredump server. NARF cannot
@@ -1129,10 +1222,12 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
 
 /// The file arm of `write_coredump`: create the core file, then stream the
 /// ELF image into it.
+#[allow(clippy::too_many_arguments)]
 fn dump_to_file(
     task: u64,
     signum: u32,
     state: &UserState,
+    fp: Option<&crate::syscall::UserFpBytes>,
     pid: u64,
     identity: crate::handlers::CoredumpIdentity,
     limit: u64,
@@ -1203,7 +1298,7 @@ fn dump_to_file(
 
     let sink = DumpSink::File(file);
     match emit_dump(
-        task, signum, state, pid, &regions, &dont_dump, filters, &sink, limit,
+        task, signum, state, fp, pid, &regions, &dont_dump, filters, &sink, limit,
     ) {
         Ok(()) => {}
         Err(failure) => {
@@ -1226,6 +1321,7 @@ fn dump_to_pipe(
     task: u64,
     signum: u32,
     state: &UserState,
+    fp: Option<&crate::syscall::UserFpBytes>,
     pid: u64,
     argv: Vec<String>,
     needs_pidfd: bool,
@@ -1289,6 +1385,7 @@ fn dump_to_pipe(
         task,
         signum,
         state,
+        fp,
         pid,
         &regions,
         &dont_dump,
@@ -1333,6 +1430,7 @@ fn emit_dump(
     task: u64,
     signum: u32,
     state: &UserState,
+    fp: Option<&crate::syscall::UserFpBytes>,
     pid: u64,
     regions: &[narf_memory::address_space::Region],
     dont_dump: &[(u64, u64)],
@@ -1462,7 +1560,8 @@ fn emit_dump(
         }
     }
     let auxv = crate::handlers::proc_auxv_of(pid);
-    let note_buf = build_note_segment_with_signal(&user_regs, signum, &prpsinfo, &auxv);
+    let regsets = thread_regset_notes(task, fp);
+    let note_buf = build_note_segment_with_regsets(&user_regs, signum, &prpsinfo, &auxv, &regsets);
     let note_size = note_buf.len() as u64;
     let (phoff, note_offset, data_offset) = metadata_offsets(num_phdrs, note_buf.len());
     ehdr.e_phoff = phoff;

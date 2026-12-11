@@ -542,7 +542,7 @@ impl Segs {
     }
 }
 
-mod regset;
+pub(crate) mod regset;
 
 /// The thread state of an arm64 trap that its saved state has not:
 /// `thread.uw.tp_value` (TPIDR_EL0). The thread reads it when it traps and

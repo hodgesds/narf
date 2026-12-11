@@ -3082,6 +3082,23 @@ pub(crate) fn with_task_fpu<R>(task: u64, f: impl FnOnce(&mut [u8]) -> R) -> Opt
     Some(f(bytes))
 }
 
+/// The running user thread's FP/SIMD state, as a standard XSAVE (or FXSAVE)
+/// image: its deferred image made live, then saved. For a core dump of the
+/// thread that dies. None outside a user thread.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn current_fpu_image() -> Option<alloc::vec::Vec<u8>> {
+    current_user_task()?;
+    let mut area = FpuArea::reset_boxed();
+    let _ = narf_scheduler::stackful::materialize_current_user_fpu();
+    // SAFETY: `area` is a live FPU_AREA_SIZE-byte, 64-byte-aligned image and
+    // CR4.OSXSAVE/OSFXSR is set on every CPU; the user state is live after
+    // the materialisation above (the kernel is soft-float).
+    unsafe {
+        narf_arch::x86_64::xsave::fpu_save(&mut *area as *mut FpuArea as *mut u8);
+    }
+    Some(area.0.to_vec())
+}
+
 /// Give `task` a reset FPU area for as long as `f` runs: a kernel test's
 /// thread has none.
 #[cfg(target_arch = "x86_64")]

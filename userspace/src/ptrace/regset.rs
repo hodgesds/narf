@@ -111,7 +111,7 @@ mod x86 {
 
     /// Which components a copy of the image takes (`enum xstate_copy_mode`).
     #[derive(Copy, Clone, PartialEq, Eq)]
-    pub(in crate::ptrace) enum Mode {
+    pub(crate) enum Mode {
         /// x87 only, for the i387 regset.
         Fp,
         /// The legacy region (`NT_PRFPREG`, `NT_PRXFPREG`, PTRACE_GETFPREGS).
@@ -171,7 +171,7 @@ mod x86 {
     /// `__copy_xstate_to_uabi_buf`: what a debugger sees of the image `area`,
     /// with the components a mode takes and the init state of those not in
     /// use. PKRU is the thread's (`pkru`), which the image may not hold.
-    pub(in crate::ptrace) fn uabi(area: &[u8], mode: Mode, pkru: u32) -> Vec<u8> {
+    pub(crate) fn uabi(area: &[u8], mode: Mode, pkru: u32) -> Vec<u8> {
         let user = xsave::task_xfeatures();
         let size = match mode {
             Mode::Xsave => xstate_size(),
@@ -673,6 +673,8 @@ mod x86 {
 
 #[cfg(target_arch = "x86_64")]
 pub(super) use x86::*;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86::{uabi, Mode};
 
 // ── arm64 ──
 

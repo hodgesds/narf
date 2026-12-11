@@ -5637,7 +5637,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         // SAFETY: the child task is not enqueued-running in this stubbed
         // test context, so no other CPU touches its uctx.
         let state = unsafe { &*child_task.uctx.state.get() };
-        crate::coredump::write_coredump(child_task_raw, 11, state);
+        crate::coredump::write_coredump(child_task_raw, 11, state, None);
     }
     {
         let probe = crate::handlers::resolve_cwd_path(PARENT, "core");
@@ -5674,7 +5674,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         // SAFETY: the child task is not enqueued-running in this stubbed
         // test context, so no other CPU touches its uctx.
         let state = unsafe { &*child_task.uctx.state.get() };
-        crate::coredump::write_coredump(child_task_raw, 11, state);
+        crate::coredump::write_coredump(child_task_raw, 11, state, None);
         let restored = narf_filesystem::procfs::sys_kernel::set_core_pattern("core");
         let probe = crate::handlers::resolve_cwd_path(PARENT, "core");
         let wrote = crate::handlers::resolve_parent_dir_async(&probe)

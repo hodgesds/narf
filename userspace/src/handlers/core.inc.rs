@@ -12119,7 +12119,9 @@ pub(crate) fn terminate_current_task(
             let uc = &*uctx;
             ctx.save_user_state(uc.state.get() as *mut u8);
             if core_dumped {
-                crate::coredump::write_coredump(task, signum, &*uc.state.get());
+                let mut fp = [0u8; crate::syscall::USER_FP_BYTES];
+                let fp = ctx.user_fp_state(&mut fp).then_some(&fp);
+                crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp);
             }
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_EXITED;
             if narf_scheduler::stackful::user_own_stack_enabled() {
@@ -12144,7 +12146,9 @@ pub(crate) fn terminate_current_task(
             unsafe {
                 let uc = &*uctx;
                 ctx.save_user_state(uc.state.get() as *mut u8);
-                crate::coredump::write_coredump(task, signum, &*uc.state.get());
+                let mut fp = [0u8; crate::syscall::USER_FP_BYTES];
+                let fp = ctx.user_fp_state(&mut fp).then_some(&fp);
+                crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp);
             }
         }
     }
