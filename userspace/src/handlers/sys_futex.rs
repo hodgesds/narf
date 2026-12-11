@@ -66,16 +66,18 @@ pub(crate) fn sys_futex(ctx: &mut dyn TrapContext) {
     // The restart of a timed FUTEX_WAIT / FUTEX_WAIT_BITSET a signal
     // interrupted without running a handler: Linux re-enters through
     // `restart_syscall` → `futex_wait_restart`, which reuses the ABSOLUTE
-    // expiry stored in the restart_block and never re-reads `utime`. The
-    // re-executed syscall consumes that stored deadline the same way, so a
-    // stop/continue does not stretch a relative timeout.
+    // expiry stored in the restart_block, on the clock of the first call, and
+    // never re-reads `utime`. The re-executed syscall, whose op names the same
+    // clock, consumes that stored expiry the same way, so a stop/continue does
+    // not stretch a relative timeout.
     let restart_deadline = if matches!(cmd, FUTEX_WAIT | FUTEX_WAIT_BITSET) {
         crate::user_task::current_user_task().and_then(|u| {
             // SAFETY: uctx is live for this trap; atomic fields.
             unsafe {
                 if (*u).futex_restart_uaddr.load(Ordering::Acquire) == uaddr {
                     (*u).futex_restart_uaddr.store(0, Ordering::Release);
-                    Some((*u).futex_restart_deadline_ns.load(Ordering::Acquire))
+                    let expires = (*u).futex_restart_expires_ns.load(Ordering::Acquire);
+                    Some(SleepTarget::at(realtime, expires))
                 } else {
                     None
                 }
@@ -227,11 +229,12 @@ pub(crate) fn sys_futex(ctx: &mut dyn TrapContext) {
             if futex_wait_one(ctx, uaddr, key, val, deadline, bitset) {
                 match deadline {
                     None => restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS),
-                    Some(d) => {
+                    Some(target) => {
                         if let Some(u) = crate::user_task::current_user_task() {
                             // SAFETY: uctx is live for this trap; atomics.
                             unsafe {
-                                (*u).futex_restart_deadline_ns.store(d, Ordering::Release);
+                                (*u).futex_restart_expires_ns
+                                    .store(target.expires(), Ordering::Release);
                                 (*u).futex_restart_uaddr.store(uaddr, Ordering::Release);
                             }
                         }
@@ -329,7 +332,7 @@ fn futex_lock_pi(
     ctx: &mut dyn TrapContext,
     uaddr: u64,
     key: FutexKey,
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
     trylock: bool,
 ) {
     let waiting = match crate::futex_pi::lock(uaddr, key, trylock) {
@@ -372,7 +375,7 @@ fn futex_wait_requeue_pi(
     private: bool,
     uaddr: u64,
     val: u32,
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
     uaddr2: u64,
 ) {
     use crate::futex_pi::{wait_requeue, RequeueEnd};

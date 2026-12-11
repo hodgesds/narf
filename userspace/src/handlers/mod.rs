@@ -41,6 +41,7 @@ use message_buffer::MessageBuffer;
 use narf_memory::{AddressSpace, HugeRegion, Region, RegionPerms, VirtAddr};
 
 use crate::cred::UidGid;
+use crate::posix_timer::SleepTarget;
 
 use crate::{
     fd, RawFnHandler, SigDeliveryParams, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
@@ -68,6 +69,9 @@ pub(crate) mod phc;
 
 #[cfg(feature = "kernel-test")]
 mod read_options_tests;
+
+#[cfg(feature = "kernel-test")]
+mod futex_clock_tests;
 
 #[cfg(feature = "kernel-test")]
 mod futex_completion_tests;

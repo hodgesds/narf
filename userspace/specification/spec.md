@@ -1917,6 +1917,11 @@ compatibility gap. Each bucket counts the arrivals, and each entry has its
 number, so a requeue that has to sleep between two waiters moves only those that
 were there when it compared the word.
 
+An absolute timeout of any futex wait belongs to its clock: when
+`CLOCK_REALTIME` is set, the deadline moves with it (Linux `futex_setup_timer`).
+A timed `FUTEX_WAIT` that a signal without a handler interrupts goes on to the
+same expiry on the same clock (`futex_wait_restart`).
+
 `narf_userspace::futex_policy::FutexWakePolicy` supplies an optional ordinary
 wake ordering: `name() -> &'static str` and
 `rank(FutexWaiterInfo { task_id, wait_index }) -> i64`. Higher ranks are selected
@@ -3869,8 +3874,7 @@ that gives up during a requeue learns where it ended up. Linux needs the states
 of `futex_q::requeue_state` for that.
 
 Of a shared futex that one of these two is going to write, the mapping has to be
-writable (`EFAULT`; `get_futex_key` with `FUTEX_WRITE`). A `CLOCK_REALTIME`
-deadline of a PI wait moves when that clock is set.
+writable (`EFAULT`; `get_futex_key` with `FUTEX_WRITE`).
 
 The child becomes runnable only after fallible validation, PID/TID allocation,
 namespace binding, pidfd installation, cgroup placement, and user-memory
