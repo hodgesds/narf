@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 
 use super::{
     arm_test_file, disarm_test_file, test_file_holds, AddressSpace, AddressSpaceError, PageAccess,
-    PageView, PhysAddr, Region, RegionPerms, VirtAddr,
+    PageView, PhysAddr, Region, RegionPerms, VirtAddr, ZapOutcome,
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -439,3 +439,68 @@ fn smoke_memory_private_file_pages_are_not_anonymous() -> TestResult {
     })
 }
 kernel_test_in!("memory", smoke_memory_private_file_pages_are_not_anonymous);
+
+/// The copies a private mapping of a file made are anonymous pages and go to
+/// swap like any (`folio_test_anon`); the file's pages it maps stay with the
+/// file. A copy comes back from swap as it was, not as the file has it, and a
+/// truncate takes a swapped copy with the mapped ones (`zap_pte_range` with
+/// `even_cows`), leaving the mapping to fault the file's page in again.
+fn smoke_memory_private_file_copies_go_to_swap() -> TestResult {
+    if crate::swap_stats().resident != 0 {
+        return TestResult::Skip("another swap lifecycle is active");
+    }
+    crate::install_swap_backend(crate::ZramBackend::new());
+    let result = with_file(PRIVATE_FILE, |space, file| {
+        fault(space, 0, PageAccess::Read)?;
+        for (page, byte) in [(1, 0x77u8), (2, 0x66)] {
+            // SAFETY: a live root; the bytes go to the mapping's copy.
+            if !unsafe { space.write_user_bytes(va(page).as_u64(), &[byte; PAGE as usize], false) }
+            {
+                return Err("a store into the mapping failed");
+            }
+        }
+        // SAFETY: a live root; the range is the mapping's.
+        if unsafe { space.swap_out_private_batch(va(0), 3) } != Ok(2) {
+            return Err("swap did not take the two copies");
+        }
+        if backing(space, 0) != file[0] || test_file_holds(file[0]) != 1 {
+            return Err("swap took the file's page");
+        }
+        if backing(space, 1).raw() != 0 || backing(space, 2).raw() != 0 {
+            return Err("the copies are still in memory");
+        }
+        if rss(space)? != (1, 1) {
+            return Err("RSS still counts the swapped copies");
+        }
+        // A load takes the copy back from swap, not the file's page.
+        fault(space, 1, PageAccess::Read)?;
+        let own = backing(space, 1);
+        if own == file[1] || !page_is(own, 0x77) || test_file_holds(file[1]) != 0 {
+            return Err("a copy came back from swap as the file has it");
+        }
+        // A truncate over the swapped copy keeps the mapping.
+        let zapped = space.with_vma_transaction(|| {
+            // SAFETY: the enclosing transaction is the zap's documented lock;
+            // the region is not shared.
+            unsafe { space.zap_mapping_range_locked_for_syscall_with_shared(va(2), PAGE, false) }
+        });
+        if zapped != Ok(ZapOutcome::Retained) {
+            return Err("a truncate over a swapped copy removed the mapping");
+        }
+        fault(space, 2, PageAccess::Read)?;
+        if backing(space, 2) != file[2] || test_file_holds(file[2]) != 1 {
+            return Err("a truncated swapped copy did not give way to the file's page");
+        }
+        if rss(space)? != (2, 3) {
+            return Err("RSS lost count across swap");
+        }
+        Ok(())
+    });
+    let stats = crate::swap_stats();
+    crate::install_swap_backend(crate::ZramBackend::new());
+    if result == TestResult::Pass && (stats.resident != 0 || stats.cached != 0) {
+        return TestResult::Fail("a swapped copy kept its slot");
+    }
+    result
+}
+kernel_test_in!("memory", smoke_memory_private_file_copies_go_to_swap);

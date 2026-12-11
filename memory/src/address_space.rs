@@ -2656,6 +2656,9 @@ enum DemandPageClaim {
     /// The page's SHARED backing frame is in a live device revocation: the
     /// caller waits for the driver's refault with no lock held, then retries.
     Revoked(PhysAddr),
+    /// The page is in swap: it went there after the fault looked. The caller
+    /// takes it from there (`do_swap_page`).
+    Swapped,
     /// This caller owns the slow path and may leave the region lock.
     Owner {
         ticket: u64,
@@ -3280,8 +3283,8 @@ pub enum ZapOutcome {
     /// torn down and their frames released. The range can fault back in
     /// place as soon as its backing source serves it again.
     Retained,
-    /// Retention was impossible for this window (it intersects swap-backed
-    /// pages or a huge leaf), so the call delegated to the full MAP_FIXED
+    /// Retention was impossible for this window (it intersects a huge
+    /// leaf), so the call delegated to the full MAP_FIXED
     /// punch and the window's regions were removed, exactly as
     /// [`AddressSpace::punch_fixed`] would have removed them.
     RangeRemoved,
@@ -9306,12 +9309,15 @@ impl AddressSpace {
     /// fault's finish refuse and release the fetched frame through the
     /// fault path's balanced false path.
     ///
-    /// Two window shapes cannot be retained and delegate to the full punch
-    /// ([`ZapOutcome::RangeRemoved`]): windows intersecting swap-backed
-    /// pages (no phys slot to zero) and windows touching a huge leaf (a retained 4 KiB
-    /// region cannot describe a torn huge leaf, and file windows — the
-    /// zap's reason to exist — are regular regions). Callers mirror the
-    /// outcome in their own owner tables.
+    /// A page of a private mapping that is in swap, a copy the mapping made of
+    /// a file page, goes as the copies do: its entry leaves the leaf and its
+    /// slot is given up (`zap_pte_range` with `even_cows`, `free_swap_and_cache`).
+    ///
+    /// A window touching a huge leaf cannot be retained and delegates to the
+    /// full punch ([`ZapOutcome::RangeRemoved`]): a retained 4 KiB region
+    /// cannot describe a torn huge leaf, and file windows — the zap's reason
+    /// to exist — are regular regions. Callers mirror the outcome in their
+    /// own owner tables.
     ///
     /// LOCKED regions are NOT exempt. `madvise_dontneed` refuses them;
     /// truncate is destructive in the munmap family
@@ -9368,8 +9374,7 @@ impl AddressSpace {
             let re = rb.saturating_add(region.len);
             re > lo && rb < hi
         });
-        let swap_overlap = regions.swap_pages.range(lo..hi).next().is_some();
-        if huge_overlap || swap_overlap {
+        if huge_overlap {
             drop(regions);
             drop(huge);
             self.punch_fixed_locked_with_shared_reserving(base, len, transaction_held, 0)?;
@@ -9425,6 +9430,10 @@ impl AddressSpace {
         shared_to_release
             .try_reserve_exact(shared_release_count)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
+        // The swapped-out copies of private mappings: only private memory is
+        // ever in swap. Their entries leave the leaves now, or nothing does.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let mut discarded_swap = self.take_swapped_pages(&mut regions, lo, hi)?;
 
         // Commit: per overlapping region, clear the window's leaves locally
         // from the AUTHORITATIVE backing — never a deferred PTE walk, the
@@ -9548,6 +9557,8 @@ impl AddressSpace {
             // common case — require the synchronous ordering anyway.
             self.flush_region_broadcast(base, (hi - lo) >> 12);
         }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        crate::swap::swap_put_entries(&mut discarded_swap);
         if self.root.as_u64() != 0 && !to_free.is_empty() {
             // `to_free` comes exclusively from retained regions' phys lists
             // snapshotted under the lock above; the range flush completed
@@ -11141,6 +11152,13 @@ impl AddressSpace {
             if regions.guard_pages.contains(&(v & !0xFFF)) {
                 return Err(AddressSpaceError::GuardPage);
             }
+            // The page went to swap after this fault looked for its entry
+            // (`swap_fault`). Its slot is empty, but it is no page to fill: a
+            // fill would map zeroes, or a private file mapping the file's
+            // page, over the page's own contents.
+            if regions.swap_pages.contains(&(v & !0xFFF)) {
+                return Ok(DemandPageClaim::Swapped);
+            }
             let index = ((v - rb) >> 12) as usize;
             // `containing(v)` proved the page lies in this region, so `index`
             // is valid. A sparse demand region treats a missing prefix entry
@@ -11748,6 +11766,11 @@ impl AddressSpace {
             }
             return result;
         }
+        if claim == DemandPageClaim::Swapped {
+            // SAFETY: forwarded. `None`: another fault took it back meanwhile,
+            // and the retried access finds it.
+            return unsafe { self.swap_fault(v, access, force, fault_task) }.unwrap_or(Ok(()));
+        }
         if let DemandPageClaim::InProgress(ticket) = claim {
             demand_wait::wait(self, v, ticket)?;
             // `FAULT_FLAG_TRIED`: a fault that waited for a file page to be
@@ -12335,6 +12358,11 @@ impl AddressSpace {
                 Self::note_fault(fault_task, false);
             }
             return result;
+        }
+        if claim == DemandPageClaim::Swapped {
+            // SAFETY: forwarded. `None`: another fault took it back meanwhile,
+            // and the retried access finds it.
+            return unsafe { self.swap_fault(v, access, force, fault_task) }.unwrap_or(Ok(()));
         }
         if let DemandPageClaim::InProgress(ticket) = claim {
             demand_wait::wait(self, v, ticket)?;
@@ -14324,7 +14352,9 @@ impl AddressSpace {
                             aged |= unsafe { r.test_and_clear_young(self.root, index) };
                             continue;
                         }
-                        if !anonymous {
+                        // A file's page that a private mapping maps is not
+                        // anonymous (`pageout_anon_only_filter`).
+                        if !anonymous || crate::page_flags::is_file(phys) {
                             continue;
                         }
                         match runs.last_mut() {
@@ -14517,11 +14547,19 @@ impl AddressSpace {
         lo: u64,
         hi: u64,
     ) -> Result<Vec<crate::swap::SwapPte>, AddressSpaceError> {
-        let swapped: Vec<VirtAddr> = regions
-            .swap_pages
-            .range(lo..hi)
-            .map(|&va| VirtAddr::new(va))
-            .collect();
+        let mut swapped: Vec<VirtAddr> = Vec::new();
+        swapped
+            .try_reserve_exact(regions.swap_pages.range(lo..hi).count())
+            .map_err(|_| AddressSpaceError::AllocationFailed)?;
+        swapped.extend(
+            regions
+                .swap_pages
+                .range(lo..hi)
+                .map(|&va| VirtAddr::new(va)),
+        );
+        if swapped.is_empty() {
+            return Ok(Vec::new());
+        }
         // SAFETY: the region lock keeps these swap entries of the live root;
         // the caller discards the contents on purpose.
         let entries = unsafe { crate::swap::take_swap_entries(self.root, &swapped) }

@@ -26,13 +26,14 @@ use crate::swap::{SwapError, SwapLookup, SwapPte};
 use crate::{PhysAddr, VirtAddr};
 
 /// Whether reclaim may take the pages of a region with these permissions to
-/// swap: private anonymous memory, as `folio_test_anon` and
-/// `folio_test_swapbacked` say in Linux, that is not locked (`VM_LOCKED` makes
-/// `try_to_unmap_one` fail) and is not a device's, the vDSO's or a file's.
+/// swap: private memory that is not locked (`VM_LOCKED` makes
+/// `try_to_unmap_one` fail) and is not a device's or the vDSO's. A private
+/// mapping of a file is one: its copies are anonymous pages
+/// (`folio_test_anon`, `folio_test_swapbacked`), and the file's pages it maps
+/// stay ([`AddressSpace::may_swap_frame`]).
 pub(super) fn swappable(perms: RegionPerms) -> bool {
     !perms.contains(RegionPerms::LOCKED)
         && !perms.contains(RegionPerms::SHARED)
-        && !perms.contains(RegionPerms::FILE_DEMAND)
         && !perms.contains(RegionPerms::SYSV_SHM)
         && !perms.contains(RegionPerms::LOCK_EXEMPT)
         && !is_device_mapping(perms)
@@ -286,13 +287,16 @@ impl AddressSpace {
     /// A KSM page goes like any other: `try_to_unmap` reaches its mappings
     /// through the stable tree (`rmap_walk_ksm`), which here are in the
     /// reverse map. The page KSM merges zero pages into is the zero page in
-    /// Linux, no page of memory, and stays.
+    /// Linux, no page of memory, and stays. So does a file's page that a
+    /// private mapping maps: it is no anonymous page (`folio_test_anon`), and
+    /// its file, not swap, has its contents.
     pub(super) fn may_swap_frame(table: &RegionTable, va: u64, frame: PhysAddr) -> bool {
         let mapped = crate::rmap::owner_count(frame).max(1) as u64;
         let cached = u64::from(crate::swap::in_swap_cache(frame));
         let stable = u64::from(crate::ksm::is_merged(frame));
         !crate::frame::cow::is_pinned(frame)
             && !crate::frame::is_zero_page(frame)
+            && !crate::page_flags::is_file(frame)
             && !table.cow_pages.contains_key(&va)
             && u64::from(crate::frame::cow::count(frame)) <= mapped + cached + stable
     }
