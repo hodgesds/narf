@@ -2911,6 +2911,8 @@ fn smoke_abi_proc2_ptrace_attach_requires_same_user() -> TestResult {
                 if call(Syscall::Setresuid.raw(), a2(id, id, id)) != Some(0) {
                     return Err("setresuid should succeed while privileged");
                 }
+                // Which made it private to root (`commit_creds`).
+                crate::proc_task::set_dumpable(task, true);
                 Ok(())
             };
             drop_to(TARGET_TASK, 1000)?;
@@ -2978,6 +2980,8 @@ fn smoke_abi_proc2_ptrace_attach_honours_dumpable() -> TestResult {
                 if call(Syscall::Setresuid.raw(), a2(id, id, id)) != Some(0) {
                     return Err("setresuid should succeed while privileged");
                 }
+                // Which made it private to root (`commit_creds`).
+                crate::proc_task::set_dumpable(task, true);
                 Ok(())
             };
             drop_to(AGENT_TASK, 1000)?;

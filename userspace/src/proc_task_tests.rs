@@ -647,3 +647,69 @@ fn smoke_proc_task_status_is_the_threads() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_proc_task_status_is_the_threads);
+
+/// `commit_creds`: a thread that takes another user or group makes the whole
+/// process private to root and loses its own parent-death signal. One that gives
+/// up rights, or enters a user namespace of its own, does not.
+fn smoke_proc_task_new_ids_are_not_dumpable() -> TestResult {
+    const PR_SET_PDEATHSIG: u64 = 1;
+    const PR_GET_PDEATHSIG: u64 = 2;
+    const PR_GET_DUMPABLE: u64 = 3;
+    const PR_SET_DUMPABLE: u64 = 4;
+    const KEEP: u64 = u32::MAX as u64;
+    const USER: u64 = 1000;
+    let prctl = |option: u64, value: u64| call(Syscall::Prctl.raw(), a1(option, value));
+    // Whether the process may be dumped, as its other thread sees it, and the
+    // parent-death signal of the caller.
+    let after = |change: &dyn Fn() -> Option<i64>| {
+        set_task(TG_THREAD_TASK);
+        let _ = prctl(PR_SET_DUMPABLE, 1);
+        let _ = prctl(PR_SET_PDEATHSIG, 10);
+        let changed = change();
+        let mut signal = 0u32;
+        let _ = prctl(PR_GET_PDEATHSIG, &raw mut signal as u64);
+        set_task(TG_LEADER_TASK);
+        (changed, prctl(PR_GET_DUMPABLE, 0), signal)
+    };
+    with_threads(false, |_| {
+        let same = (Some(0), Some(1), 10);
+        let lost = (Some(0), Some(0), 0);
+        if after(&|| call(Syscall::Setresuid.raw(), a2(0, 0, 0))) != same {
+            return Err("an unchanged user made the process private");
+        }
+        if after(&|| call(Syscall::Setresuid.raw(), a2(KEEP, KEEP, USER))) != same {
+            return Err("the saved user alone does not matter");
+        }
+        if after(&|| call(Syscall::Setresgid.raw(), a2(KEEP, USER, KEEP))) != lost {
+            return Err("a new effective group did not make the process private");
+        }
+        if after(&|| call(Syscall::Setfsuid.raw(), a0(USER))) != lost {
+            return Err("a new file system user did not make the process private");
+        }
+        if after(&|| call(Syscall::SetUid.raw(), a0(USER))) != lost {
+            return Err("a new user did not make the process private");
+        }
+        // Setting it again is the program's right.
+        if prctl(PR_SET_DUMPABLE, 1) != Some(0) || prctl(PR_GET_DUMPABLE, 0) != Some(1) {
+            return Err("PR_SET_DUMPABLE is refused afterwards");
+        }
+        // Only the process of the thread is concerned.
+        set_task(TG_OTHER_TASK);
+        if prctl(PR_GET_DUMPABLE, 0) != Some(1) {
+            return Err("another process became private");
+        }
+        #[cfg(feature = "container")]
+        {
+            const CLONE_NEWUSER: u64 = 0x1000_0000;
+            unprivileged(TG_OTHER_TASK, 1000);
+            let _ = prctl(PR_SET_PDEATHSIG, 10);
+            if call(Syscall::Unshare.raw(), a0(CLONE_NEWUSER)) != Some(0)
+                || prctl(PR_GET_DUMPABLE, 0) != Some(1)
+            {
+                return Err("a user namespace of its own made the process private");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_proc_task_new_ids_are_not_dumpable);

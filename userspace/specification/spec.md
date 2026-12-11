@@ -3239,6 +3239,10 @@ pattern is a file name template (`%%`, `%p`, `%P`, `%i`, `%I`, `%u`, `%g`,
 have `/` replaced by `!`), relative to the crashing task's working
 directory, with `.<tgid>` appended when `kernel.core_uses_pid` is set and
 the pattern has no `%p`. A process that is not dumpable writes no core.
+`PR_SET_DUMPABLE` is the process's, whichever thread asks. A system call that
+gives a thread another effective or file system id, or a capability it did not
+have, clears it and the thread's parent-death signal (`commit_creds`); an `execve`
+sets it again.
 The old file is unlinked and the new one created `0600`, owned by the task's
 fsuid/fsgid, only where the task itself may delete and create in that
 directory. `kernel.core_uses_pid` and `kernel.core_pipe_limit` are published

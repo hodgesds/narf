@@ -249,6 +249,58 @@ pub(crate) fn update(task: u64, change: impl FnOnce(&mut Cred)) {
     publish(task, Some(Arc::new(next)));
 }
 
+/// [`update`] for a system call that the task itself makes: one that gives it
+/// another effective or file system id, or a capability it did not have, also
+/// makes its memory private to root and forgets the parent-death signal
+/// (`commit_creds`).
+pub(crate) fn commit(task: u64, change: impl FnOnce(&mut Cred)) {
+    let old = snapshot(task);
+    let mut next = Cred::clone(&old);
+    change(&mut next);
+    set_ucounts(&mut next);
+    // Before the new credential is there: who may trace the task with it must
+    // find it private already.
+    if old.is_left_by(&next) {
+        crate::handlers::forget_trust(task);
+    }
+    publish(task, Some(Arc::new(next)));
+}
+
+impl Cred {
+    /// The test in `commit_creds`.
+    fn is_left_by(&self, next: &Self) -> bool {
+        let ids = |cred: &Self| {
+            let ids = cred.ids;
+            (ids.euid, ids.egid, ids.fsuid, ids.fsgid)
+        };
+        ids(self) != ids(next) || !self.covers(next)
+    }
+
+    /// `cred_cap_issubset(self, next)`. Every capability in a user namespace is
+    /// no more than what its owner has in the parent.
+    fn covers(&self, next: &Self) -> bool {
+        #[cfg(feature = "container")]
+        {
+            use crate::namespaces::UserNamespace;
+            let id = |ns: Option<&Arc<UserNamespace>>| {
+                ns.filter(|ns| !ns.is_initial()).map_or(0, |ns| ns.id())
+            };
+            let own = id(self.user_ns.as_ref());
+            if own != id(next.user_ns.as_ref()) {
+                let mut ns = next.user_ns.as_ref();
+                while let Some((inner, parent)) = ns.and_then(|ns| Some((ns, ns.parent()?))) {
+                    if own == id(Some(parent)) && inner.owner_uid() == self.ids.euid {
+                        return true;
+                    }
+                    ns = Some(parent);
+                }
+                return false;
+            }
+        }
+        next.caps.permitted & !self.caps.permitted == 0
+    }
+}
+
 /// `copy_creds`: `to` gets `from`'s credential, the same object.
 pub(crate) fn share(from: u64, to: u64) {
     publish(to, get(from));

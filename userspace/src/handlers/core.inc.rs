@@ -6618,7 +6618,13 @@ fn read_caps(task: u64) -> Caps {
 }
 
 fn write_caps(task: u64, caps: Caps) {
-    crate::cred::update(task, |cred| cred.caps = caps);
+    crate::cred::commit(task, |cred| cred.caps = caps);
+}
+
+/// What `commit_creds` does to a task that gets more or other rights.
+pub(crate) fn forget_trust(task: u64) {
+    crate::proc_task::set_dumpable(task, false);
+    modify_prctl(task, |s| s.pdeathsig = 0);
 }
 
 /// `kernel/capability.c::capable(cap)` — does the CURRENT task hold `cap`
@@ -7331,7 +7337,7 @@ fn cap_emulate_setxuid(task: u64, caps: &mut Caps, old: UidGid, new: UidGid) {
 /// (`security_task_fix_setuid`): one new credential, so no other task ever
 /// sees the new ids with the old capabilities.
 fn change_uids(task: u64, change: impl FnOnce(&mut UidGid)) {
-    crate::cred::update(task, |cred| {
+    crate::cred::commit(task, |cred| {
         let old = cred.ids;
         change(&mut cred.ids);
         cap_emulate_setxuid(task, &mut cred.caps, old, cred.ids);
@@ -7955,8 +7961,8 @@ pub(crate) fn exec_commit_credentials(task: u64, cred: &ExecCred) {
         committed.ids = new;
         committed.caps = cred.caps;
     });
+    crate::proc_task::set_dumpable_of_image(task, dumpable);
     modify_prctl(task, |s| {
-        s.dumpable = dumpable;
         if clear_pdeath {
             s.pdeathsig = 0;
         }
@@ -8144,14 +8150,14 @@ pub fn __test_exec_credentials_result(task: u64, path: &str) -> Result<bool, i64
 /// dumpability step writes.
 #[doc(hidden)]
 pub fn __test_dumpable(task: u64) -> bool {
-    read_prctl(task).dumpable
+    crate::proc_task::dumpable(task)
 }
 
 /// Seed the flag for an explicit task, so a case can set up the
 /// "predecessor asked not to be dumpable" state without being that task.
 #[doc(hidden)]
 pub fn __test_set_dumpable_for_test(task: u64, dumpable: bool) {
-    modify_prctl(task, |s| s.dumpable = dumpable);
+    crate::proc_task::set_dumpable_of_image(task, dumpable);
 }
 
 /// `copy_creds`: the child starts with its parent's credential, the same
@@ -8224,9 +8230,9 @@ pub fn __test_caps_reset() {
 /// credential context.
 #[doc(hidden)]
 pub fn __test_set_uidgid_euid(task: u64, euid: u32) {
-    write_uidgid(task, |e| {
-        e.uid = euid;
-        e.euid = euid;
+    crate::cred::update(task, |cred| {
+        cred.ids.uid = euid;
+        cred.ids.euid = euid;
     });
 }
 
@@ -8297,7 +8303,7 @@ pub fn __test_uts_admin(task: u64) -> bool {
 /// authority somewhere it was never meant to reach.
 #[cfg(feature = "container")]
 pub(crate) fn set_cred_user_ns(task: u64, ns: Arc<crate::namespaces::UserNamespace>) {
-    crate::cred::update(task, |cred| {
+    crate::cred::commit(task, |cred| {
         cred.user_ns = Some(ns);
         cred.caps = Caps::boot();
     });
@@ -8307,16 +8313,15 @@ pub(crate) fn set_cred_user_ns(task: u64, ns: Arc<crate::namespaces::UserNamespa
 /// exercise an UNPRIVILEGED path (the default is [`Caps::boot`]).
 #[doc(hidden)]
 pub fn __test_set_caps(task: u64, effective: u64, permitted: u64) {
-    write_caps(
-        task,
-        Caps {
+    crate::cred::update(task, |cred| {
+        cred.caps = Caps {
             effective,
             permitted,
             inheritable: 0,
             bounding: CAP_FULL_SET,
             ambient: 0,
-        },
-    );
+        };
+    });
 }
 
 /// Data-element count for a capability version; None if unsupported.
@@ -10371,7 +10376,7 @@ impl narf_filesystem::procfs::IoSource for ProcIoTarget {
 
     fn owners(&self) -> (u32, u32) {
         let Some(task) = self.live_task() else { return (0, 0) };
-        if !read_prctl(task.tid).dumpable {
+        if !crate::proc_task::dumpable(task.tid) {
             // fs/proc/base.c::task_dump_owner uses namespace root when mapped.
             return (
                 uid_from_user(task.tid, 0).unwrap_or(0),
@@ -18282,7 +18287,8 @@ pub fn __test_uidgid_reset() {
 /// Set a task's (fsuid, fsgid) — test hook for the DAC security smoke.
 #[doc(hidden)]
 pub fn __test_set_fsids(task: u64, fsuid: u32, fsgid: u32) {
-    write_uidgid(task, |e| {
+    crate::cred::update(task, |cred| {
+        let e = &mut cred.ids;
         e.uid = fsuid;
         e.gid = fsgid;
         e.euid = fsuid;
@@ -18376,7 +18382,7 @@ pub(crate) fn ptrace_may_access_mode(caller: u64, target: u64, creds: PtraceCred
     // The `ok:` label. Reached by EITHER route, so a same-user caller is
     // still refused a non-dumpable target — that is the whole point of the
     // flag, and it is why this is not folded into the branch above.
-    if !read_prctl(target).dumpable && !privileged {
+    if !crate::proc_task::dumpable(target) && !privileged {
         return false;
     }
     true
@@ -19166,7 +19172,7 @@ pub(crate) fn write_groups(task: u64, groups: alloc::vec::Vec<u32>) {
 
 /// Change ids that no capability follows; [`change_uids`] is for uids.
 fn write_uidgid(task: u64, change: impl FnOnce(&mut UidGid)) {
-    crate::cred::update(task, |cred| change(&mut cred.ids));
+    crate::cred::commit(task, |cred| change(&mut cred.ids));
 }
 
 /// Write `val` into each of the (up to three) user `u32` out-pointers
@@ -19594,7 +19600,7 @@ pub(crate) fn coredump_identity(task: u64) -> CoredumpIdentity {
         gid: ids.gid,
         fsuid: ids.fsuid,
         fsgid: ids.fsgid,
-        dumpable: read_prctl(task).dumpable,
+        dumpable: crate::proc_task::dumpable(task),
     }
 }
 
@@ -20081,7 +20087,6 @@ const TASK_COMM_LEN: usize = 16;
 #[derive(Copy, Clone)]
 struct PrctlState {
     name: [u8; TASK_COMM_LEN],
-    dumpable: bool,
     no_new_privs: bool,
     /// PR_SET_PDEATHSIG: signal delivered to THIS task when its parent
     /// dies (0 = none). Not inherited by fork children — PRCTL_TABLE
@@ -20109,7 +20114,6 @@ impl Default for PrctlState {
     fn default() -> Self {
         Self {
             name: [0; TASK_COMM_LEN],
-            dumpable: true, // Linux default
             no_new_privs: false,
             pdeathsig: 0,
             child_subreaper: false,
@@ -20160,8 +20164,6 @@ pub(crate) fn task_set_no_new_privs(task: u64) {
 ///   workers would otherwise hand them the right to gain privilege again.
 /// - `securebits` is part of `struct cred`, which `copy_creds` copies (or
 ///   shares, for CLONE_THREAD).
-/// - dumpable is an `mm->flags` bit: `mm_init` copies the parent's
-///   (`mmf_init_flags(current->mm->flags)`), and a CLONE_VM child shares it.
 ///
 /// Not inherited: `pdeath_signal` (`p->pdeath_signal = 0`) and the
 /// `is_child_subreaper` bit of a new `signal_struct`; the name travels with
@@ -20171,7 +20173,7 @@ pub(crate) fn prctl_fork(parent: u64, child: u64) {
     // write. The table is a single global lock; the old `read_prctl` +
     // `modify_prctl` pair took it twice for one copy. The table-
     // uninitialised no-op (`modify_prctl`'s `None` guard) is preserved,
-    // and exactly the same three fields are copied — `name` travels with
+    // and exactly the same fields are copied — `name` travels with
     // `proc_identity_fork`, `pdeathsig` / `child_subreaper` are not
     // inherited, per the doc comment above.
     let mut g = PRCTL_TABLE.lock();
@@ -20182,14 +20184,13 @@ pub(crate) fn prctl_fork(parent: u64, child: u64) {
     let entry = m.entry(child).or_default();
     entry.no_new_privs = p.no_new_privs;
     entry.securebits = p.securebits;
-    entry.dumpable = p.dumpable;
 }
 
-/// `prctl_fork` copies exactly the three inherited fields — no_new_privs,
-/// securebits, dumpable — and NOT the name (which travels with
-/// `proc_identity_fork`), the parent-death signal, or the subreaper bit.
+/// `prctl_fork` copies exactly the two inherited fields — no_new_privs and
+/// securebits — and NOT the name (which travels with `proc_identity_fork`),
+/// the parent-death signal, or the subreaper bit.
 #[cfg(feature = "kernel-test")]
-fn smoke_prctl_fork_inherits_three_fields() -> narf_kernel_test::TestResult {
+fn smoke_prctl_fork_inherits_two_fields() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
 
     const PARENT: u64 = 0x9a00;
@@ -20199,16 +20200,15 @@ fn smoke_prctl_fork_inherits_three_fields() -> narf_kernel_test::TestResult {
     modify_prctl(PARENT, |s| {
         s.no_new_privs = true;
         s.securebits = 0b101;
-        s.dumpable = false;
         s.pdeathsig = 17;
         s.child_subreaper = true;
         s.name = *b"parent-name\0\0\0\0\0";
     });
     prctl_fork(PARENT, CHILD);
     let child = read_prctl(CHILD);
-    if !child.no_new_privs || child.securebits != 0b101 || child.dumpable {
+    if !child.no_new_privs || child.securebits != 0b101 {
         __test_prctl_reset();
-        return TestResult::Fail("fork did not inherit the three prctl fields");
+        return TestResult::Fail("fork did not inherit the two prctl fields");
     }
     if child.pdeathsig != 0 || child.child_subreaper || child.name != [0; TASK_COMM_LEN] {
         __test_prctl_reset();
@@ -20218,7 +20218,7 @@ fn smoke_prctl_fork_inherits_three_fields() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 #[cfg(feature = "kernel-test")]
-narf_kernel_test::kernel_test_in!("userspace", smoke_prctl_fork_inherits_three_fields);
+narf_kernel_test::kernel_test_in!("userspace", smoke_prctl_fork_inherits_two_fields);
 
 fn modify_prctl<F: FnOnce(&mut PrctlState)>(task: u64, f: F) -> bool {
     let mut g = PRCTL_TABLE.lock();
