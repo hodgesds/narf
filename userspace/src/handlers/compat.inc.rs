@@ -7875,6 +7875,13 @@ pub struct Rusage {
     pub(crate) peak_pages: u64,
 }
 
+impl Rusage {
+    /// `ru_utime` and `ru_stime`.
+    pub fn times(&self) -> narf_scheduler::TaskTimes {
+        self.usage.times
+    }
+}
+
 /// `get_mm_hiwater_rss` of the address space `task` has now, 0 for none.
 fn peak_resident_pages(task: u64) -> u64 {
     let space = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task)).or_else(|| {
