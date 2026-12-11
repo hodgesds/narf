@@ -379,8 +379,11 @@ continuation resumes. AArch64 keeps the eager FPSIMD save/restore path.
 When x86 PKU is enabled, PKRU is additionally saved at every user-task
 switch-out and restored before every user-task return. It is intentionally
 eager rather than folded into the lazy FP/SIMD image: `WRPKRU` may execute
-without first taking the CR0.TS-driven `#NM` path. An XSAVE restoration that
-contains PKRU is immediately overwritten from that authoritative task slot.
+without first taking the CR0.TS-driven `#NM` path. While a task is switched in
+the register is authoritative, so an XSAVE restoration that contains PKRU puts
+back what the register held before. A task starts with `pku::INIT`, where only
+key 0 is open; a child or thread starts with its parent's value
+(`set_current_user_pkru`), and exec resets it.
 Kernel-test builds expose a hidden reset for the process-wide own-stack latch;
 the userspace test-hook reset invokes it so distributed tests remain independent
 of link-order. Production builds neither compile nor call this reset.

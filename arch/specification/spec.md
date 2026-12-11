@@ -317,6 +317,17 @@ pub unsafe fn x86_64::pku::enable_current_cpu() -> bool;
 pub unsafe fn x86_64::pku::read() -> u32;
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn x86_64::pku::write(value: u32);
+/// The PKRU of a new program and of a signal handler: only key 0 is open.
+#[cfg(target_arch = "x86_64")]
+pub const x86_64::pku::INIT: u32 = 0x5555_5554;
+#[cfg(target_arch = "x86_64")]
+pub const fn x86_64::pku::allows(pkru: u32, key: u8, write: bool) -> bool;
+#[cfg(target_arch = "x86_64")]
+pub const fn x86_64::pku::with_rights(pkru: u32, key: u8, rights: u32) -> u32;
+/// All keys are open from `open` until `enter_handler`, which leaves `INIT`, or
+/// until it is dropped, which restores the interrupted program's value.
+#[cfg(target_arch = "x86_64")]
+pub struct x86_64::pku::HandlerKeys;
 
 /// Process PCIDs are independent of the PKS/PCID domain backend. Boot calls
 /// `enable_pcide` on every CPU, then closes the global gate after SMP discovery.

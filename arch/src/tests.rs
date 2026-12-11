@@ -3834,6 +3834,64 @@ fn smoke_pku_rdpkru_available_when_advertised() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/pku", smoke_pku_rdpkru_available_when_advertised);
 
+/// What a PKRU value allows: an access-disabled key nothing, a write-disabled
+/// one reads, and a new program only key 0.
+#[cfg(target_arch = "x86_64")]
+fn smoke_pku_rights() -> TestResult {
+    use crate::x86_64::pku::{allows, with_rights, DISABLE_ACCESS, DISABLE_WRITE, INIT};
+    let closed = |key| !allows(INIT, key, false) && !allows(INIT, key, true);
+    if !allows(INIT, 0, true) || !(1..16).all(closed) {
+        return TestResult::Fail("a new program may use other keys than 0");
+    }
+    let reads = with_rights(INIT, 15, DISABLE_WRITE);
+    if !allows(reads, 15, false) || allows(reads, 15, true) {
+        return TestResult::Fail("PKEY_DISABLE_WRITE does not stop just writes");
+    }
+    if with_rights(with_rights(INIT, 3, 0), 3, DISABLE_ACCESS) != INIT {
+        return TestResult::Fail("the rights of one key changed another's");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/pku", smoke_pku_rights);
+
+/// The PKRU register while a signal frame is written, in the handler, and after
+/// a frame that could not be written.
+#[cfg(target_arch = "x86_64")]
+fn smoke_pku_signal_handler_keys() -> TestResult {
+    use crate::x86_64::pku::{self, HandlerKeys};
+    if !pku::enabled() {
+        return TestResult::Skip("PKU is not enabled on this CPU");
+    }
+    // SAFETY: CR4.PKE was checked above, here and below. No key but 0 is in use
+    // by a mapping that this test touches, and 0 stays open.
+    let read = || unsafe { pku::read() };
+    let before = read();
+    let program = pku::with_rights(pku::INIT, 1, 0);
+    // SAFETY: as above.
+    unsafe { pku::write(program) };
+    let keys = HandlerKeys::open();
+    let writing = read();
+    drop(keys);
+    let failed = read();
+    HandlerKeys::open().enter_handler();
+    let handler = read();
+    // SAFETY: as above.
+    unsafe { pku::write(before) };
+    if writing != 0 {
+        return TestResult::Fail("a signal frame cannot go to every stack");
+    }
+    if failed != program {
+        return TestResult::Fail("a signal that was not delivered changed PKRU");
+    }
+    if handler != pku::INIT {
+        return TestResult::Fail("a handler runs with the interrupted code's keys");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/pku", smoke_pku_signal_handler_keys);
+
 /// `cpuid()` must return CPUID's real EBX.
 ///
 /// EBX cannot be an inline-asm operand on x86_64 ("rbx is used internally by
