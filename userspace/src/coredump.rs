@@ -326,7 +326,7 @@ impl PipeLimitGuard {
         let limit = narf_filesystem::procfs::sys_kernel::core_pipe_limit();
         loop {
             let count = CORE_PIPE_COUNT.load(Ordering::Acquire);
-            if limit != 0 && count >= limit {
+            if limit != 0 && count >= u64::from(limit) {
                 return None;
             }
             if CORE_PIPE_COUNT
@@ -1391,7 +1391,7 @@ fn emit_dump(
 
     let mut current_offset = data_offset;
 
-    for r in &regions {
+    for r in regions {
         let mut flags = 0;
         if (r.perms.0 & narf_memory::address_space::RegionPerms::READ.0) != 0 {
             flags |= 4;

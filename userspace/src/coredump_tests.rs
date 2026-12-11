@@ -526,7 +526,9 @@ fn smoke_pipe_dump_write_small_payload_roundtrips() -> TestResult {
     let mut cx = Context::from_waker(&waker);
     let mut buf = [0u8; 64];
     let mut read = rd.read(0, &mut buf);
-    match read.as_mut().poll(&mut cx) {
+    let outcome = read.as_mut().poll(&mut cx);
+    drop(read);
+    match outcome {
         Poll::Ready(Ok(n)) if &buf[..n] == payload => TestResult::Pass,
         _ => TestResult::Fail("pipe dump bytes did not roundtrip"),
     }
@@ -590,7 +592,9 @@ fn drain_pipe(
     loop {
         let mut buf = [0u8; 8192];
         let mut read = rd.read(0, &mut buf);
-        match read.as_mut().poll(cx) {
+        let outcome = read.as_mut().poll(cx);
+        drop(read);
+        match outcome {
             Poll::Ready(Ok(0)) => {
                 return Err(TestResult::Fail(
                     "pipe read returned EOF with a live writer",
@@ -630,7 +634,9 @@ fn smoke_pipe_shutdown_write_delivers_eof() -> TestResult {
     let mut cx = Context::from_waker(&waker);
     let mut buf = [0u8; 16];
     let mut read = rd.read(0, &mut buf);
-    match read.as_mut().poll(&mut cx) {
+    let outcome = read.as_mut().poll(&mut cx);
+    drop(read);
+    match outcome {
         Poll::Ready(Ok(0)) => {}
         _ => return TestResult::Fail("a shut-down write end did not deliver EOF"),
     }

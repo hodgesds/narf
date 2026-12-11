@@ -25,6 +25,7 @@
 //! by [`crate::handlers::wait_init`].
 
 use alloc::string::String;
+use alloc::sync::Arc;
 
 use crate::process::{load_user_process_from_path, resolve_exec_file};
 
@@ -102,7 +103,7 @@ impl PreparedHelper {
     /// Publish the helper and start it running.
     pub(crate) fn spawn(mut self) -> narf_scheduler::TaskId {
         let pending = self.pending.take().expect("prepared helper");
-        let pid = self.pid.take().expect("prepared helper");
+        let _pid = self.pid.take().expect("prepared helper");
         let tid = pending.task_id();
         pending.spawn();
         tid
