@@ -262,6 +262,8 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
     // 2b. This CPU's kernel-stack overflow stack (TPIDR_EL1), before it can
     //     run a task on a guarded stack.
     crate::aarch64::trap::init_overflow_stack();
+    // 2c. Hardware access flag and dirty state, before any user code.
+    narf_arch::aarch64::hafdbs::enable_this_cpu();
 
     // 3. Per-CPU GIC init (v2 or v3): cpu interface + SGI/PPI bank +
     //    timer-PPI enable.

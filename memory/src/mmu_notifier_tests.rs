@@ -502,7 +502,7 @@ fn smoke_mmu_notifier_invalidates_before_frame_release() -> TestResult {
             Err(result) => return result,
         };
         let pin = if pinned {
-            match space.pin_user_page(VirtAddr::new(BASE)) {
+            match space.pin_user_page(VirtAddr::new(BASE), crate::PageAccess::Write) {
                 Some(pin) => Some(pin),
                 None => return TestResult::Fail("ordinary RAM pin refused"),
             }
@@ -570,7 +570,7 @@ fn smoke_mmu_notifier_fork_cow_break_and_child_isolation() -> TestResult {
         Err(result) => return result,
     };
     // Page 0 is pinned (fork copies it for the child); page 1 is shared COW.
-    let Some(pin) = parent.pin_user_page(VirtAddr::new(BASE)) else {
+    let Some(pin) = parent.pin_user_page(VirtAddr::new(BASE), crate::PageAccess::Write) else {
         return TestResult::Fail("pin refused");
     };
     let recorder = Recorder::new();
@@ -596,7 +596,7 @@ fn smoke_mmu_notifier_fork_cow_break_and_child_isolation() -> TestResult {
     // SAFETY: test-owned present COW page of the inactive parent.
     if unsafe { parent.cow_split_on_write(va(BASE, 1)) }.is_err()
         // SAFETY: same live-root contract; the split just repointed the page.
-        || unsafe { parent.remap_page(va(BASE, 1)) }.is_err()
+        || unsafe { parent.remap_page(va(BASE, 1), crate::PageAccess::Write) }.is_err()
         || parent.page_backing(va(BASE, 1)).map(|(_, phys)| phys) == Some(f1)
     {
         return TestResult::Fail("parent COW break");
@@ -730,9 +730,9 @@ fn smoke_mmu_notifier_racing_reader_every_interleaving() -> TestResult {
             writer(0)?;
             let seq = n.read_begin();
             writer(1)?;
-            let first = space.pin_user_page(VirtAddr::new(BASE));
+            let first = space.pin_user_page(VirtAddr::new(BASE), crate::PageAccess::Write);
             writer(2)?;
-            let second = space.pin_user_page(va(BASE, 1));
+            let second = space.pin_user_page(va(BASE, 1), crate::PageAccess::Write);
             writer(3)?;
             let retry = n.read_retry(seq);
             writer(4)?;
@@ -789,7 +789,7 @@ fn smoke_mmu_notifier_migration_refuses_pins_and_fires_on_move() -> TestResult {
     };
     let recorder = Recorder::new();
     let n = watch(&space, BASE, PAGE, &recorder);
-    let Some(pin) = space.pin_user_page(VirtAddr::new(BASE)) else {
+    let Some(pin) = space.pin_user_page(VirtAddr::new(BASE), crate::PageAccess::Write) else {
         return TestResult::Fail("pin refused");
     };
     let seq = n.read_begin();

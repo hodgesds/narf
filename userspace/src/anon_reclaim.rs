@@ -21,10 +21,8 @@ struct TaskAnonReclaimer;
 
 static TASK_ANON_RECLAIMER: TaskAnonReclaimer = TaskAnonReclaimer;
 
-#[cfg(target_arch = "x86_64")]
 impl AnonReclaimer for TaskAnonReclaimer {
     fn reclaim_anon(&self, target_pages: usize) -> usize {
-        use narf_memory::reclaim::plan_reclaim_ranges;
         use narf_scheduler::TaskId;
 
         let mut freed = 0usize;
@@ -60,38 +58,40 @@ impl AnonReclaimer for TaskAnonReclaimer {
             if freed >= target_pages {
                 break;
             }
-            let remaining = target_pages - freed;
-            // Collect this space's cold private-anon runs (bounded to what we
-            // still need), plan a bounded batch, and execute it. Holding the
-            // `Arc` pins the address space so its `Drop` teardown cannot free
-            // the same frames concurrently, and the executor validates every
-            // range's root against this space.
-            let mut candidates = alloc::vec::Vec::new();
-            aspace.collect_anon_reclaim_candidates(&mut candidates, remaining);
-            if candidates.is_empty() {
-                continue;
+            #[cfg(target_arch = "x86_64")]
+            {
+                freed = freed.saturating_add(swap_out(&aspace, target_pages - freed));
             }
-            let plan = plan_reclaim_ranges(&candidates, remaining, remaining);
-            if plan.ranges.is_empty() {
-                continue;
-            }
-            // SAFETY: `aspace` is a live identity-reachable root pinned by the
-            // `Arc`; the swap executor's per-page transition table keeps each
-            // selected page owned by this space for the transaction even under
-            // a concurrent fault on a sibling thread.
-            let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
-            freed = freed.saturating_add(report.swapped_pages);
         }
         freed
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-impl AnonReclaimer for TaskAnonReclaimer {
-    fn reclaim_anon(&self, _target_pages: usize) -> usize {
-        // Swap is x86_64-only today; nothing to reclaim elsewhere.
-        0
+/// Second tier: swap out the coldest pages of one address space, up to
+/// `remaining` of them. Swap is x86_64-only today.
+#[cfg(target_arch = "x86_64")]
+fn swap_out(aspace: &narf_memory::AddressSpace, remaining: usize) -> usize {
+    use narf_memory::reclaim::plan_reclaim_ranges;
+    // Collect this space's cold private-anon runs (bounded to what we
+    // still need), plan a bounded batch, and execute it. Holding the
+    // `Arc` pins the address space so its `Drop` teardown cannot free
+    // the same frames concurrently, and the executor validates every
+    // range's root against this space.
+    let mut candidates = alloc::vec::Vec::new();
+    aspace.collect_anon_reclaim_candidates(&mut candidates, remaining);
+    if candidates.is_empty() {
+        return 0;
     }
+    let plan = plan_reclaim_ranges(&candidates, remaining, remaining);
+    if plan.ranges.is_empty() {
+        return 0;
+    }
+    // SAFETY: `aspace` is a live identity-reachable root pinned by the
+    // `Arc`; the swap executor's per-page transition table keeps each
+    // selected page owned by this space for the transaction even under
+    // a concurrent fault on a sibling thread.
+    let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+    report.swapped_pages
 }
 
 /// Install the default anon-reclaim policy into the memory crate. Call once at

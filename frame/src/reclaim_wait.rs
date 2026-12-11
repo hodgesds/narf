@@ -22,7 +22,7 @@ use core::task::Waker;
 use narf_lib::intrusive::{IntrusiveList, Node};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::reclaim::ReclaimTicket;
-use narf_memory::{AddressSpace, AddressSpaceError, VirtAddr, FRAME_MAX_NUMA_NODES};
+use narf_memory::{AddressSpace, AddressSpaceError, PageAccess, VirtAddr, FRAME_MAX_NUMA_NODES};
 
 static RECLAIM_COMPLETED: [AtomicU32; FRAME_MAX_NUMA_NODES] =
     [const { AtomicU32::new(0) }; FRAME_MAX_NUMA_NODES];
@@ -281,7 +281,11 @@ fn park_until_reclaim(ticket: ReclaimTicket) -> bool {
     }
 }
 
-fn try_demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
+fn try_demand_page(
+    aspace: &AddressSpace,
+    vaddr: VirtAddr,
+    access: PageAccess,
+) -> Result<(), AddressSpaceError> {
     narf_userspace::publish_mempolicy_for_fault(vaddr.as_u64());
     // SAFETY: callers are the architecture page-fault/data-abort paths with
     // the faulting task's address-space root active and the kernel RAM mapping
@@ -289,7 +293,11 @@ fn try_demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), Address
     // The faulting task's id rides along so the resolution counts as a
     // minor/major fault for that task.
     let result = unsafe {
-        aspace.demand_alloc_page_for_fault(vaddr, narf_userspace::handlers::current_task_id())
+        aspace.demand_alloc_page_for_fault(
+            vaddr,
+            access,
+            narf_userspace::handlers::current_task_id(),
+        )
     };
     narf_userspace::clear_mempolicy_for_fault();
     result
@@ -327,9 +335,13 @@ fn retry_after_pressure(
 /// Resolve one demand fault, parking only for anonymous reserve pressure and
 /// retrying after completed reclaim cycles with Linux's bounded retry count.
 /// No-stackful/full-table paths terminate immediately; none busy-yield.
-pub(crate) fn demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
+pub(crate) fn demand_page(
+    aspace: &AddressSpace,
+    vaddr: VirtAddr,
+    access: PageAccess,
+) -> Result<(), AddressSpaceError> {
     retry_after_pressure(
-        || try_demand_page(aspace, vaddr),
+        || try_demand_page(aspace, vaddr, access),
         park_until_reclaim,
         narf_userspace::handlers::current_task_fatal_signal_pending,
         true,
@@ -345,9 +357,10 @@ pub(crate) fn demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), 
 pub(crate) fn demand_page_no_wait(
     aspace: &AddressSpace,
     vaddr: VirtAddr,
+    access: PageAccess,
 ) -> Result<(), AddressSpaceError> {
     retry_after_pressure(
-        || try_demand_page(aspace, vaddr),
+        || try_demand_page(aspace, vaddr, access),
         |_| unreachable!("no-wait demand fault entered reclaim parking"),
         || false,
         false,

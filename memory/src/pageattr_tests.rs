@@ -292,7 +292,8 @@ mod x86 {
             if effective_memory_type(perms, p) != MemoryType::WriteCombining {
                 return TestResult::Fail("a special region did not take the recorded type");
             }
-            if __user_leaf_flags_for_test(perms, true, p).bits() & PtFlags::CACHE_MASK_4K.bits()
+            if __user_leaf_flags_for_test(perms, true, p, crate::PageMarks::WRITTEN).bits()
+                & PtFlags::CACHE_MASK_4K.bits()
                 != wc_bits()
             {
                 return TestResult::Fail("leaf encoder ignored the recorded type");

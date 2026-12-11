@@ -2781,7 +2781,13 @@ fn fault_around(
     // same one the trap path's `demand_page` call on this fault
     // satisfies. The result is advisory and discarded by design (see
     // above).
-    let _ = unsafe { aspace.demand_alloc_range(narf_memory::VirtAddr::new(first_va), pages) };
+    let _ = unsafe {
+        aspace.demand_alloc_range(
+            narf_memory::VirtAddr::new(first_va),
+            pages,
+            narf_memory::PageAccess::Around,
+        )
+    };
 }
 
 /// `vmf_error`: `-ENOMEM` waits for reclaim and retries (`VM_FAULT_OOM`);
@@ -3253,7 +3259,13 @@ fn restore_recorded_batch(address_space_id: u64, fault_page: u64) -> bool {
     // checked above) inside its own page fault, so its root is the
     // live one and paging is enabled — the batch's contract, as in
     // `fault_around`. The result is advisory and discarded by design.
-    let _ = unsafe { aspace.demand_alloc_range(narf_memory::VirtAddr::new(first_va), pages) };
+    let _ = unsafe {
+        aspace.demand_alloc_range(
+            narf_memory::VirtAddr::new(first_va),
+            pages,
+            narf_memory::PageAccess::Around,
+        )
+    };
     true
 }
 
@@ -3340,27 +3352,25 @@ fn populate_perm_error(perms: RegionPerms, write: bool) -> Option<PopulateError>
     None
 }
 
-/// Resolve one backed COW page to its private writable copy — the
-/// populate-write half of the COW contract. The batch claim skips
-/// backed pages by design (a peer's leaf is that peer fault's
-/// business), so a page left COW-shared by fork is *present* after
-/// the batch yet not *writable*, and Linux's guarantee for
-/// `MADV_POPULATE_WRITE` — if it succeeds, the pages were populated
-/// writable once — is only met once the split has happened. This is
-/// the same resolve the supervisor-write path uses
-/// (`AddressSpace::user_page_writable_or_resolve`): split in place,
-/// rewrite the leaf, report `false` only for a genuinely read-only
+/// Make one backed page written: the populate-write half for what was
+/// there before. The batch claim skips backed pages by design (a peer's
+/// leaf is that peer fault's business), so a page left COW-shared by fork
+/// is *present* after the batch yet not *writable*, and one that was only
+/// read is clean. `MADV_POPULATE_WRITE` means "manually triggering a write
+/// fault" for each page, and this is the resolve the supervisor-write path
+/// uses for one (`AddressSpace::user_page_writable_or_resolve`): split in
+/// place, rewrite the leaf, report `false` only for a genuinely read-only
 /// mapping, which a `WRITE` region never is.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn resolve_cow_page(aspace: &AddressSpace, va: u64) -> bool {
+fn make_page_written(aspace: &AddressSpace, va: u64) -> bool {
     // SAFETY: `aspace` is the caller's own space, live on this CPU in
     // syscall context (the `populate_range` contract); `va` is a
-    // backed page of a COW region in it.
+    // backed page of a writable region in it.
     unsafe { aspace.user_page_writable_or_resolve(VirtAddr::new(va)) }
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn resolve_cow_page(_aspace: &AddressSpace, _va: u64) -> bool {
+fn make_page_written(_aspace: &AddressSpace, _va: u64) -> bool {
     // No kernel target outside x86_64/aarch64 exists today; report
     // the page unresolved (the caller fails the range with ENOMEM)
     // rather than claim a writability this build cannot establish.
@@ -3392,10 +3402,10 @@ fn resolve_cow_page(_aspace: &AddressSpace, _va: u64) -> bool {
 ///    reports a count, never an error, and skips backed / in-flight /
 ///    guarded / swap-owned pages), so its count is *not* the
 ///    success criterion — step 4 is.
-/// 3. **Resolve** (`write` only) — every backed page of a `COW`
-///    segment is split to its private writable copy
-///    ([`resolve_cow_page`]); `POPULATE_READ` deliberately leaves
-///    COW sharing intact, as a read fault would.
+/// 3. **Resolve** (`write` only) — every backed page is written as a
+///    write fault would have it, a COW-shared one split to its private
+///    copy first ([`make_page_written`]); `POPULATE_READ` deliberately
+///    leaves COW sharing intact, as a read fault would.
 /// 4. **Verify** — every page of the segment must report resident
 ///    backing through `AddressSpace::page_backing`. This single
 ///    check is what turns the advisory batch into the all-or-nothing
@@ -3476,16 +3486,22 @@ pub(crate) fn populate_range(
             // SAFETY: the caller's own space, live on this CPU in
             // syscall context (see the contract above); the batch never
             // serves a faulting page and cannot fail the caller.
-            unsafe { aspace.demand_alloc_range(VirtAddr::new(cur), (seg_end - cur) / 4096) }
+            unsafe {
+                aspace.demand_alloc_range(
+                    VirtAddr::new(cur),
+                    (seg_end - cur) / 4096,
+                    narf_memory::PageAccess::from_write(write),
+                )
+            }
         });
-        if write && perms.contains(RegionPerms::COW) {
+        if write {
             let mut va = cur;
             while va < seg_end {
                 if !aspace.is_guard_page(VirtAddr::new(va))
                     && aspace
                         .page_backing(VirtAddr::new(va))
                         .is_some_and(|(_, phys)| phys.raw() != 0)
-                    && !resolve_cow_page(aspace, va)
+                    && !make_page_written(aspace, va)
                 {
                     note_populate_error(&mut first_error, PopulateError::NoMemory);
                 }
@@ -3950,6 +3966,16 @@ pub(crate) fn shared_page_write_enabled(phys: u64) -> bool {
     // frame a file-cache mapping should never map — read-only until a store
     // to it has been seen, so none goes unnoticed.
     GHOSTS.lock().get(&phys).is_none_or(|ghost| ghost.notified)
+}
+
+/// memory's `dirty` hook, for `smaps`: has the cache recorded `phys` as
+/// written since it last went to its file (Linux `folio_test_dirty`)?
+pub(crate) fn shared_page_dirty(phys: u64) -> bool {
+    if let Some(dirty) = narf_filesystem::page_cache::mapped_folio_write_enabled(phys) {
+        return dirty;
+    }
+    let pages = SHARED_FILE_PAGES.lock();
+    pages.by_phys.get(&phys).is_some_and(|page| page.dirty)
 }
 
 /// memory's `write_notify` hook: a store hit the read-only PTE of cache

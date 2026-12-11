@@ -6,18 +6,204 @@
 //!
 //! The logical length records the prefix admitted by callers; absent blocks
 //! inside that prefix read as zero. It never determines storage allocation.
+//!
+//! Beside its frame, each page offset has [`PageMarks`]: what Linux keeps in
+//! the page's folio flags and in a swap or migration entry. NARF's leaves are
+//! taken down and built anew from this table in many places, so what has to
+//! outlive a leaf is recorded here.
 
 use alloc::vec::Vec;
 use core::ops::Index;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::PhysAddr;
 
 const BLOCK_PAGES: usize = 64;
 static ZERO: PhysAddr = PhysAddr::new(0);
 
+/// State of one user page that outlives the leaf which maps it.
+///
+/// A present leaf has state of its own (the hardware's accessed and dirty
+/// bits), and a page has a property if either the leaf or the mark says so,
+/// as Linux asks for `pte_dirty(pte) || folio_test_dirty(folio)`. Who clears a
+/// property therefore clears both, and who removes a leaf whose page stays
+/// adds the leaf's state to the marks.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageMarks(u8);
+
+impl PageMarks {
+    pub const NONE: Self = Self(0);
+    /// Referenced: `folio_test_young`.
+    pub const YOUNG: Self = Self(1 << 0);
+    /// Written, with no clean copy anywhere else: `folio_test_dirty`.
+    pub const DIRTY: Self = Self(1 << 1);
+    /// Written since the last `clear_refs` 4: `pte_soft_dirty` and
+    /// `pte_swp_soft_dirty`. It has a meaning only in a region with
+    /// `RegionPerms::SOFT_CLEAN`; without that flag every page counts as
+    /// written (`VM_SOFTDIRTY`).
+    pub const SOFT_DIRTY: Self = Self(1 << 2);
+    /// `MADV_FREE` gave the contents up: `!folio_test_swapbacked`. A page that
+    /// is dirty as well was written since, and stays.
+    pub const LAZY_FREE: Self = Self(1 << 3);
+
+    pub const ALL: Self = Self((1 << Self::KINDS) - 1);
+    /// What a store leaves behind.
+    pub const WRITTEN: Self = Self(Self::YOUNG.0 | Self::DIRTY.0 | Self::SOFT_DIRTY.0);
+
+    const KINDS: usize = 4;
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// The hardware's bits of a leaf.
+    #[inline]
+    pub const fn from_leaf(young: bool, dirty: bool) -> Self {
+        Self(if young { Self::YOUNG.0 } else { 0 } | if dirty { Self::DIRTY.0 } else { 0 })
+    }
+}
+
+impl core::fmt::Debug for PageMarks {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_set()
+            .entries(
+                [
+                    (Self::YOUNG, "YOUNG"),
+                    (Self::DIRTY, "DIRTY"),
+                    (Self::SOFT_DIRTY, "SOFT_DIRTY"),
+                    (Self::LAZY_FREE, "LAZY_FREE"),
+                ]
+                .iter()
+                .filter(|(mark, _)| self.contains(*mark))
+                .map(|(_, name)| name),
+            )
+            .finish()
+    }
+}
+
+/// The marks of one block: a bitmap of its pages for each kind.
+///
+/// Atomic only so that who walks the leaves of a region, holding the region
+/// lock but a shared reference, can record what it finds. The lock orders all
+/// of it, so an update is a load and a store and costs no more than that.
+#[derive(Debug, Default)]
+struct BlockMarks([AtomicU64; PageMarks::KINDS]);
+
+impl Clone for BlockMarks {
+    fn clone(&self) -> Self {
+        Self(core::array::from_fn(|kind| {
+            AtomicU64::new(self.0[kind].load(Ordering::Relaxed))
+        }))
+    }
+}
+
+impl BlockMarks {
+    #[inline]
+    fn get(&self, within: usize) -> PageMarks {
+        let mut marks = 0;
+        for (kind, pages) in self.0.iter().enumerate() {
+            marks |= ((pages.load(Ordering::Relaxed) >> within & 1) as u8) << kind;
+        }
+        PageMarks(marks)
+    }
+
+    /// Give every page in `pages` exactly the marks `add` of the kinds in
+    /// `of`, and leave the other kinds alone.
+    #[inline]
+    fn assign(&self, pages: u64, of: PageMarks, add: PageMarks) {
+        for (kind, bits) in self.0.iter().enumerate() {
+            if of.0 >> kind & 1 != 0 {
+                let old = bits.load(Ordering::Relaxed);
+                let new = if add.0 >> kind & 1 != 0 {
+                    old | pages
+                } else {
+                    old & !pages
+                };
+                if new != old {
+                    bits.store(new, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0
+            .iter()
+            .all(|pages| pages.load(Ordering::Relaxed) == 0)
+    }
+}
+
+/// The marks beside one slice of [`RegionBacking::marked_chunks`], by offset in
+/// that slice.
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkMarks<'a> {
+    marks: &'a BlockMarks,
+    offset: usize,
+}
+
+impl ChunkMarks<'_> {
+    #[inline]
+    pub fn get(&self, index: usize) -> PageMarks {
+        self.marks.get(self.offset + index)
+    }
+    #[inline]
+    pub fn add(&self, index: usize, marks: PageMarks) {
+        self.add_to(1 << index, marks);
+    }
+    #[inline]
+    pub fn remove(&self, index: usize, marks: PageMarks) {
+        self.remove_from(1 << index, marks);
+    }
+
+    /// The pages with the one mark `mark`: bit `i` for page `i` of the slice.
+    /// Bits past the end of the slice mean nothing.
+    #[inline]
+    pub fn pages_with(&self, mark: PageMarks) -> u64 {
+        debug_assert!(mark.0.is_power_of_two());
+        self.marks.0[mark.0.trailing_zeros() as usize].load(Ordering::Relaxed) >> self.offset
+    }
+    /// [`Self::add`] for each page of such a set, which has to stay inside the
+    /// slice.
+    #[inline]
+    pub fn add_to(&self, pages: u64, marks: PageMarks) {
+        self.marks.assign(pages << self.offset, marks, marks);
+    }
+    /// [`Self::remove`] for each page of such a set.
+    #[inline]
+    pub fn remove_from(&self, pages: u64, marks: PageMarks) {
+        self.marks
+            .assign(pages << self.offset, marks, PageMarks::NONE);
+    }
+}
+
+/// The bits `first..end` of a block's bitmap.
+#[inline]
+const fn page_mask(first: usize, end: usize) -> u64 {
+    if end <= first {
+        0
+    } else {
+        (u64::MAX >> (BLOCK_PAGES - (end - first))) << first
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Block {
     first: usize,
+    /// Only pages with a materialized slot have marks.
+    marks: BlockMarks,
     /// Materialized prefix of this 64-page directory bucket. Keeping the
     /// payload variable-sized avoids retaining 512 bytes when a tiny VMA has
     /// faulted only one or two pages (stress-ng's mlock object is three pages
@@ -86,6 +272,7 @@ impl RegionBacking {
             payload.extend_from_slice(slots);
             let block = Block {
                 first: index * BLOCK_PAGES,
+                marks: BlockMarks::default(),
                 slots: payload,
             };
             blocks.push(block);
@@ -178,6 +365,7 @@ impl RegionBacking {
                     at,
                     Block {
                         first: index / BLOCK_PAGES * BLOCK_PAGES,
+                        marks: BlockMarks::default(),
                         slots,
                     },
                 );
@@ -187,13 +375,116 @@ impl RegionBacking {
         Ok(())
     }
 
-    /// Mutate only an explicitly reserved block; never allocates.
+    /// Mutate only an explicitly reserved block; never allocates. The marks
+    /// stay, so this is for a page that keeps its identity in another frame
+    /// (migration) and for one that goes; a new page comes in with
+    /// [`Self::publish`].
     pub fn get_mut(&mut self, index: usize) -> Option<&mut PhysAddr> {
         if index >= self.len {
             return None;
         }
         let at = self.block_position(index).ok()?;
         self.blocks[at].slots.get_mut(index % BLOCK_PAGES)
+    }
+
+    /// The marks of the block of a materialized slot, and the slot's offset.
+    fn slot_marks(&self, index: usize) -> Option<(&BlockMarks, usize)> {
+        if index >= self.len {
+            return None;
+        }
+        let at = self.block_position(index).ok()?;
+        let within = index % BLOCK_PAGES;
+        let block = &self.blocks[at];
+        (within < block.slots.len()).then_some((&block.marks, within))
+    }
+
+    /// Put another page at `index`, with exactly `marks`. `false`, and nothing
+    /// done, without a reserved slot; never allocates.
+    pub fn publish(&mut self, index: usize, phys: PhysAddr, marks: PageMarks) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let Ok(at) = self.block_position(index) else {
+            return false;
+        };
+        let within = index % BLOCK_PAGES;
+        let block = &mut self.blocks[at];
+        let Some(slot) = block.slots.get_mut(within) else {
+            return false;
+        };
+        *slot = phys;
+        block.marks.assign(1 << within, PageMarks(u8::MAX), marks);
+        true
+    }
+
+    /// The marks of page `index`; none without a slot.
+    #[inline]
+    pub fn marks(&self, index: usize) -> PageMarks {
+        self.slot_marks(index)
+            .map_or(PageMarks::NONE, |(block, within)| block.get(within))
+    }
+
+    /// Add `marks` to page `index`. Nothing without a slot.
+    #[inline]
+    pub fn add_marks(&self, index: usize, marks: PageMarks) {
+        if marks != PageMarks::NONE {
+            if let Some((block, within)) = self.slot_marks(index) {
+                block.assign(1 << within, marks, marks);
+            }
+        }
+    }
+
+    /// Add `marks` to a set of pages in one block: bit `i` of `pages` is the
+    /// page `first + i`.
+    pub fn add_marks_to(&self, first: usize, pages: u64, marks: PageMarks) {
+        if let Some((block, within)) = self.slot_marks(first) {
+            block.assign(pages << within, marks, marks);
+        }
+    }
+
+    /// Take `marks` from page `index`.
+    #[inline]
+    pub fn remove_marks(&self, index: usize, marks: PageMarks) {
+        if let Some((block, within)) = self.slot_marks(index) {
+            block.assign(1 << within, marks, PageMarks::NONE);
+        }
+    }
+
+    /// Give the pages `first..end` exactly the marks `add` of the kinds in
+    /// `of`. Costs the allocated blocks, not the pages.
+    pub fn assign_marks_range(&self, first: usize, end: usize, of: PageMarks, add: PageMarks) {
+        let end = end.min(self.len);
+        let from = self
+            .blocks
+            .partition_point(|block| block.first.saturating_add(block.slots.len()) <= first);
+        for block in self.blocks[from..].iter().take_while(|b| b.first < end) {
+            let lo = first.max(block.first);
+            let hi = end.min(block.first + block.slots.len());
+            if lo < hi {
+                block
+                    .marks
+                    .assign(page_mask(lo - block.first, hi - block.first), of, add);
+            }
+        }
+    }
+
+    /// Add `marks` to every page.
+    pub fn add_marks_range(&self, marks: PageMarks) {
+        self.assign_marks_range(0, self.len, marks, marks);
+    }
+
+    /// Add the accessed and dirty state that the first `pages` pages have in
+    /// `source` to the same pages here.
+    pub fn add_marks_of(&self, source: &Self, pages: usize) {
+        for mark in [PageMarks::YOUNG, PageMarks::DIRTY] {
+            for (first, slots, marks) in source.marked_chunks(0, pages) {
+                let mut with = marks.pages_with(mark) & page_mask(0, slots.len());
+                while with != 0 {
+                    self.add_marks(first + with.trailing_zeros() as usize, mark);
+                    with &= with - 1;
+                }
+            }
+        }
     }
 
     /// Allocated slots with their original virtual page indices. Missing
@@ -218,6 +509,16 @@ impl RegionBacking {
         first: usize,
         end: usize,
     ) -> impl DoubleEndedIterator<Item = (usize, &[PhysAddr])> + '_ {
+        self.marked_chunks(first, end)
+            .map(|(start, slots, _)| (start, slots))
+    }
+
+    /// [`Self::chunks`] with the marks of each slice.
+    pub fn marked_chunks(
+        &self,
+        first: usize,
+        end: usize,
+    ) -> impl DoubleEndedIterator<Item = (usize, &[PhysAddr], ChunkMarks<'_>)> + '_ {
         let end = end.min(self.len);
         let lo = self
             .blocks
@@ -230,7 +531,14 @@ impl RegionBacking {
         self.blocks[lo..hi].iter().map(move |b| {
             let start = first.max(b.first);
             let last = end.min(b.first.saturating_add(b.slots.len()));
-            (start, &b.slots[start - b.first..last - b.first])
+            (
+                start,
+                &b.slots[start - b.first..last - b.first],
+                ChunkMarks {
+                    marks: &b.marks,
+                    offset: start - b.first,
+                },
+            )
         })
     }
 
@@ -250,6 +558,8 @@ impl RegionBacking {
         if let Some(b) = self.blocks.last_mut() {
             let used = len.saturating_sub(b.first).min(b.slots.len());
             b.slots.truncate(used);
+            b.marks
+                .assign(!page_mask(0, used), PageMarks(u8::MAX), PageMarks::NONE);
         }
     }
 
@@ -285,6 +595,7 @@ impl RegionBacking {
                 copy.reserve_slot(index)?;
                 *copy.get_mut(index).unwrap() = p;
             }
+            copy.copy_marks(start - first, self, start, slots.len());
         }
         Ok(copy)
     }
@@ -302,6 +613,7 @@ impl RegionBacking {
             slots.extend_from_slice(&block.slots);
             blocks.push(Block {
                 first: block.first,
+                marks: block.marks.clone(),
                 slots,
             });
         }
@@ -311,6 +623,21 @@ impl RegionBacking {
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         })
+    }
+
+    /// Copy the marks of `pages` pages from offset `from` of `source`, all in
+    /// one of its blocks, to offset `to`, where the slots are reserved.
+    fn copy_marks(&mut self, to: usize, source: &Self, from: usize, pages: usize) {
+        let Ok(at) = source.block_position(from) else {
+            return;
+        };
+        let marks = &source.blocks[at].marks;
+        if marks.is_empty() {
+            return;
+        }
+        for page in 0..pages {
+            self.add_marks(to + page, marks.get((from + page) % BLOCK_PAGES));
+        }
     }
 
     /// Reserve for a dense append. Sparse copies must use `try_window` or
@@ -394,6 +721,9 @@ impl RegionBacking {
             *self.get_mut(index).unwrap() = p;
         }
         self.len = end;
+        for block in &other.blocks {
+            self.copy_marks(first + block.first, other, block.first, block.slots.len());
+        }
         other.clear();
     }
     pub fn for_each_chunk_mut(
@@ -520,6 +850,102 @@ mod tests {
         Ok(())
     }
 
+    /// The marks follow their page through every copy, and a slot that another
+    /// page takes, or that a shorter backing gives up, keeps none.
+    fn marks_follow_pages() -> Result<(), &'static str> {
+        const WRITTEN: PageMarks = PageMarks::WRITTEN;
+        const LAZY: PageMarks = PageMarks::LAZY_FREE;
+        let mut backing = RegionBacking::new();
+        let pages = [
+            (0, WRITTEN),
+            (62, PageMarks::NONE),
+            (63, PageMarks::YOUNG),
+            (64, LAZY),
+            (130, PageMarks::SOFT_DIRTY),
+        ];
+        for (i, marks) in pages {
+            backing.reserve_slot(i).map_err(|_| "reserve failed")?;
+            if !backing.publish(i, PhysAddr::new((i as u64 + 1) * 4096), marks) {
+                return Err("a reserved slot took no page");
+            }
+        }
+        if backing.publish(129 + 64, PhysAddr::new(4096), WRITTEN)
+            || backing.marks(131) != PageMarks::NONE
+        {
+            return Err("a page or a mark without a slot");
+        }
+        let same = |copy: &RegionBacking, shift: usize| {
+            pages
+                .iter()
+                .filter(|(i, _)| *i >= shift)
+                .all(|(i, marks)| copy.marks(i - shift) == *marks)
+        };
+        if !same(&backing.try_clone().map_err(|_| "clone failed")?, 0) {
+            return Err("a clone lost a mark");
+        }
+        for shift in [0, 1, 63, 64, 100] {
+            let window = backing
+                .try_window(shift, 200)
+                .map_err(|_| "window failed")?;
+            if !same(&window, shift) {
+                return Err("a window lost or moved a mark");
+            }
+            let mut joined = backing.try_window(0, shift).map_err(|_| "window failed")?;
+            joined.resize(shift, ZERO);
+            let mut rest = window;
+            joined.append(&mut rest);
+            if !same(&joined, 0) || joined != backing {
+                return Err("an append lost or moved a mark");
+            }
+        }
+        backing.remove_marks(0, PageMarks::DIRTY);
+        if backing.marks(0) != WRITTEN.without(PageMarks::DIRTY) {
+            return Err("a mark did not go alone");
+        }
+        backing.add_marks(62, LAZY);
+        backing.assign_marks_range(1, 64, WRITTEN, PageMarks::DIRTY);
+        if backing.marks(0) != WRITTEN.without(PageMarks::DIRTY)
+            || backing.marks(62) != LAZY.with(PageMarks::DIRTY)
+            || backing.marks(63) != PageMarks::DIRTY
+            || backing.marks(64) != LAZY
+        {
+            return Err("a range changed other pages or other marks");
+        }
+        backing.truncate(63);
+        backing.reserve_slot(63).map_err(|_| "reserve failed")?;
+        if backing.marks(63) != PageMarks::NONE || backing.marks(62) == PageMarks::NONE {
+            return Err("a slot given up kept its marks");
+        }
+        if !backing.publish(62, PhysAddr::new(0x9000), PageMarks::NONE)
+            || backing.marks(62) != PageMarks::NONE
+        {
+            return Err("a new page has the marks of the old one");
+        }
+        // Only what a leaf says too, and only for the pages asked for.
+        let mut copy = RegionBacking::new();
+        for i in [0, 1, 70, 130] {
+            copy.reserve_slot(i).map_err(|_| "reserve failed")?;
+        }
+        let source = copy.try_clone().map_err(|_| "clone failed")?;
+        source.add_marks_range(PageMarks::ALL);
+        source.remove_marks(0, PageMarks::DIRTY);
+        copy.add_marks(1, PageMarks::SOFT_DIRTY);
+        copy.add_marks_of(&source, 100);
+        if copy.marks(0) != PageMarks::YOUNG
+            || copy.marks(1) != WRITTEN
+            || copy.marks(70) != WRITTEN.without(PageMarks::SOFT_DIRTY)
+            || copy.marks(130) != PageMarks::NONE
+            || source.marks(130) != PageMarks::ALL
+        {
+            return Err("the state of another backing's pages came over wrong");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_backing_marks() {
+        marks_follow_pages().unwrap();
+    }
     #[test]
     fn sparse_backing_distant_split() {
         distant_and_split().unwrap();
@@ -543,6 +969,15 @@ mod tests {
             Err(e) => narf_kernel_test::TestResult::Fail(e),
         }
     }
+    #[cfg(feature = "kernel-test")]
+    fn smoke_sparse_backing_marks() -> narf_kernel_test::TestResult {
+        match marks_follow_pages() {
+            Ok(()) => narf_kernel_test::TestResult::Pass,
+            Err(e) => narf_kernel_test::TestResult::Fail(e),
+        }
+    }
+    #[cfg(feature = "kernel-test")]
+    narf_kernel_test::kernel_test_in!("memory", smoke_sparse_backing_marks);
     #[cfg(feature = "kernel-test")]
     narf_kernel_test::kernel_test_in!("memory", smoke_sparse_backing_distant_split);
     #[cfg(feature = "kernel-test")]

@@ -66,7 +66,8 @@ impl narf_filesystem::RemoteMm for GrabbedMm {
             if writable && !unsafe { mm.user_page_writable_or_resolve(at) } {
                 return Err(FsError::BadAddress);
             }
-            pins.push(mm.pin_user_page(at).ok_or(FsError::BadAddress)?);
+            let access = narf_memory::PageAccess::from_write(writable);
+            pins.push(mm.pin_user_page(at, access).ok_or(FsError::BadAddress)?);
         }
         Ok(pins)
     }
@@ -174,7 +175,8 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
             if writable && !unsafe { space.user_page_writable_or_resolve(at) } {
                 return Err(FsError::BadAddress);
             }
-            pins.push(space.pin_user_page(at).ok_or(FsError::BadAddress)?);
+            let access = narf_memory::PageAccess::from_write(writable);
+            pins.push(space.pin_user_page(at, access).ok_or(FsError::BadAddress)?);
         }
         Ok(pins)
     }

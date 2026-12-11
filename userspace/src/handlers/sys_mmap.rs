@@ -1686,7 +1686,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             // SAFETY: the successful mapping owns a live user root. Population
             // is best-effort, as Linux specifies for MAP_LOCKED/MCL_FUTURE;
             // a racing unmap or file fault refusal simply leaves the page lazy.
-            unsafe { as_ref.demand_alloc_range(VirtAddr::new(base), len >> 12) }
+            unsafe { as_ref.demand_alloc_range(VirtAddr::new(base), len >> 12, narf_memory::PageAccess::Populate) }
         });
     }
     if let Some(publication) = shared_publication.take() {

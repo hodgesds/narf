@@ -22,8 +22,10 @@
 //! space (a fork sibling, the vDSO master) still maps.
 
 use super::{
-    lock_address_space_shared_mapping_transaction, AddressSpace, RegionPerms, StackGrowthLimits,
+    lock_address_space_shared_mapping_transaction, shared_page_prepare_write, AddressSpace,
+    PageAccess, RegionPerms, StackGrowthLimits,
 };
+use crate::region_backing::PageMarks;
 use crate::{PhysAddr, VirtAddr};
 
 /// How a remote access is admitted — the `gup_flags` that matter here.
@@ -231,18 +233,15 @@ impl AddressSpace {
                             // reclaim keeps it). A read leaves it alone: the
                             // frame stays allocated while this lock is held.
                             if access.write {
-                                regions.refuse_swap_out(page);
-                                #[cfg(target_arch = "x86_64")]
-                                if self.tracks_soft_dirty() {
-                                    // SAFETY: the region lock keeps this live
-                                    // root's leaf tables in place.
-                                    unsafe {
-                                        crate::x86_64::paging::lazyfree_cancel_4kb(
-                                            self.root,
-                                            VirtAddr::new(page),
-                                        )
-                                    };
+                                // `do_shared_fault`: the owner of a clean
+                                // shared file page hears of the store first.
+                                if !shared_page_prepare_write(perms, phys) {
+                                    return false;
                                 }
+                                // The hardware cannot record this store
+                                // (`follow_page_pte`, `folio_mark_dirty_lock`).
+                                region.phys.add_marks(index, PageMarks::WRITTEN);
+                                regions.refuse_swap_out(page);
                             }
                             op(
                                 perms,
@@ -285,13 +284,16 @@ impl AddressSpace {
             match step {
                 PageStep::Done => return true,
                 PageStep::FaultIn => {
-                    // SAFETY: forwarded caller contract; the demand path is
-                    // the one a hardware fault on this page would take.
+                    let wanted = PageAccess::from_write(access.write);
                     // A remote access is not a fault: fault_task 0, so the
                     // fill counts nothing.
-                    match unsafe { self.demand_page_in(VirtAddr::new(page), access.force, 0) } {
-                        Ok(()) => {}
-                        Err(_) => return false,
+                    // SAFETY: forwarded caller contract; the demand path is
+                    // the one a hardware fault on this page would take.
+                    let filled = unsafe {
+                        self.demand_page_in(VirtAddr::new(page), wanted, access.force, 0)
+                    };
+                    if filled.is_err() {
+                        return false;
                     }
                 }
                 PageStep::BreakCow { prot_none } => {
@@ -302,9 +304,13 @@ impl AddressSpace {
                     // Point the owner's leaf at its new private copy (and
                     // retire every CPU's cached translation of the old one).
                     // A PROT_NONE page has no leaf to repoint.
-                    // SAFETY: forwarded caller contract.
-                    if !prot_none && unsafe { self.remap_page(VirtAddr::new(page)) }.is_err() {
-                        return false;
+                    if !prot_none {
+                        // SAFETY: forwarded caller contract.
+                        let mapped =
+                            unsafe { self.remap_page(VirtAddr::new(page), PageAccess::Write) };
+                        if mapped.is_err() {
+                            return false;
+                        }
                     }
                 }
                 PageStep::ExpandStack => {
