@@ -1929,6 +1929,11 @@ existing `userspace` LINUX-GAP); RT mutex inheritance is a separate contract.
   The same spawn/exec/final-drop boundaries maintain one live-task count per
   slot. A zero count is published only after no task can execute through that
   root; replacement publication never exposes a runnable root at zero.
+- **A task holds one user reference on one address space at most.** It takes it
+  at spawn, moves it with `replace_address_space` and gives it up in `exit_mm`.
+  A thread-group leader that has been through `exit_mm` can run a new image for
+  another thread's exec: it takes a new reference with `adopt_address_space`,
+  which drops none on the space it had.
 - On x86_64 the executor publishes the address space's lifetime process PCID
   before loading `root|pcid|NOFLUSH`. Kernel-root restore and own-stack resume
   preserve nonzero tags. Residency is conservative history and remains set

@@ -632,6 +632,8 @@ fn main() {
         "barrier_smoke",
         "closerange_smoke",
         "fd_cloexec_exec_smoke",
+        // execve of a process with threads, from each of them (`de_thread`).
+        "exec_threads_smoke",
         "sched_smoke",
         "mcore_smoke",
         "sync_smoke",

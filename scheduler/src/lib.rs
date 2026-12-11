@@ -7110,6 +7110,23 @@ pub fn replace_address_space(id: TaskId, new_arc: Arc<AddressSpace>) -> Option<A
     None
 }
 
+/// [`replace_address_space`] for the running task after [`exit_mm`]. An
+/// execve by another thread of its group runs the new image on the group
+/// leader's task, whose own exit had already given its address space up. The
+/// task takes a new user reference, and there is none to drop on the space it
+/// had. Returns the CPU's lazy reference to that one, which must be held until
+/// the new space is active.
+pub fn adopt_address_space(id: TaskId, new_arc: Arc<AddressSpace>) -> Option<Arc<AddressSpace>> {
+    assert_eq!(
+        current_task_slot().load(Ordering::Acquire),
+        id.raw(),
+        "only the running task can adopt an address space"
+    );
+    new_arc.scheduler_attach_user_task();
+    register_live_user_address_space(id, &new_arc);
+    active_user_as_slot().lock().replace(new_arc)
+}
+
 /// [`replace_address_space`] for a task found off-CPU, under the lock of the
 /// collection that holds its slot. `None` when the task is running through a
 /// direct transfer: like one the executor is polling, only it can replace

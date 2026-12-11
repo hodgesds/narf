@@ -241,10 +241,14 @@ fn write_sched_state(task: u64, state: SchedState) {
     }
 }
 
-/// Exit-time teardown, called from `release_task_tables`.
-fn sched_state_release(task: u64) {
+/// Exit-time teardown, called from `release_task_tables`. `parks` says the
+/// task is a leader that sleeps on until its group is dead: it is still
+/// scheduled, so its scheduler record stays and goes with its slot.
+fn sched_state_release(task: u64, parks: bool) {
     let _update = SCHED_UPDATES.lock();
-    narf_scheduler::release_user_scheduling(narf_scheduler::TaskId(task));
+    if !parks {
+        narf_scheduler::release_user_scheduling(narf_scheduler::TaskId(task));
+    }
     if SCHED_STATE_ROWS.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -847,4 +851,15 @@ fn sched_fork(parent: u64, child: u64) {
         .expect("registered fork child must inherit its parent's scheduling grant");
     if st != SchedState::DEFAULT { write_sched_state(child, st); }
     if nice != 0 { let _ = write_nice_raw(child, nice); }
+}
+
+/// An exec by the thread `from` goes on as the task `to`: same policy, priority
+/// and nice. Nothing is forked, so `reset_on_fork` neither acts nor is spent.
+fn sched_exec_adopt(from: u64, to: u64) {
+    let _update = SCHED_UPDATES.lock();
+    let (st, nice) = (read_sched_state(from), read_nice(from));
+    if apply_user_scheduling_from(to, &st, nice, Some(from)).is_ok() {
+        write_sched_state(to, st);
+        let _ = write_nice_raw(to, nice);
+    }
 }

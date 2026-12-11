@@ -62,6 +62,7 @@ pub mod errno;
 pub mod fd;
 mod file_caps;
 pub mod futex_policy;
+mod group_exec;
 pub mod handlers;
 pub mod hwcap;
 pub mod init;

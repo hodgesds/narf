@@ -320,6 +320,43 @@ fn forget_tracee_state(r: &mut PtraceRegistry, pid: u64) {
     r.stop_payload.remove(&pid);
 }
 
+/// The thread `from` of process `pid` execs and goes on as the group leader,
+/// under the process's id. Its tracer and stop state go along, and so does its
+/// place as a tracer of others. The old leader is gone without a report, as in
+/// `de_thread`, whether it was traced or not.
+pub(crate) fn exec_transfer(from: u64, pid: u64) {
+    fn rename<V>(rows: &mut BTreeMap<u64, V>, from: u64, to: u64) {
+        if let Some(row) = rows.remove(&from) {
+            rows.insert(to, row);
+        }
+    }
+    if from == pid || PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut g = PTRACE_STATE.lock();
+    let Some(r) = g.as_mut() else {
+        return;
+    };
+    let before = r.tracers.len();
+    r.tracers.remove(&pid);
+    forget_tracee_state(r, pid);
+    rename(&mut r.tracers, from, pid);
+    rename(&mut r.stopped, from, pid);
+    rename(&mut r.stop_signal, from, pid);
+    rename(&mut r.signal_bypass, from, pid);
+    rename(&mut r.syscall_stop, from, pid);
+    rename(&mut r.options, from, pid);
+    rename(&mut r.orig_rax, from, pid);
+    rename(&mut r.stop_rax, from, pid);
+    rename(&mut r.event_msg, from, pid);
+    rename(&mut r.last_siginfo, from, pid);
+    rename(&mut r.stop_payload, from, pid);
+    PTRACE_TRACEES.fetch_sub(before - r.tracers.len(), Ordering::Release);
+    for tracer in r.tracers.values_mut().filter(|tracer| **tracer == from) {
+        *tracer = pid;
+    }
+}
+
 /// Retire every ptrace row owned by an exiting process.
 ///
 /// PIDs are recycled, so leaving a dead tracee in `tracers` makes the next
@@ -845,7 +882,11 @@ pub fn ptrace_intercept_signal_info(
 /// Called after the point of no return and before the jump into the new image,
 /// which is where Linux's reports sit relative to the exec. Each stop parks
 /// and returns here when the tracer resumes, so the jump still happens.
-pub fn ptrace_report_exec(ctx: &mut dyn TrapContext) {
+///
+/// `old_tid` is the thread id the calling thread had before the exec, the
+/// event message of PTRACE_EVENT_EXEC: a tracer that knew the thread under it
+/// finds out there that it goes on under the process's id.
+pub fn ptrace_report_exec(ctx: &mut dyn TrapContext, old_tid: u64) {
     if PTRACE_TRACEES.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -860,6 +901,7 @@ pub fn ptrace_report_exec(ctx: &mut dyn TrapContext) {
     const SIGTRAP: u32 = 5;
     if trace_exec {
         let code = SIGTRAP | (PTRACE_EVENT_EXEC << 8);
+        set_event_msg(pid, crate::handlers::report_pid_to(tracer_tid, old_tid));
         set_last_siginfo(pid, crate::handlers::ptrace_notify_siginfo(task, code));
         enter_ptrace_stopped(ctx, task, tracer_tid, code);
     }

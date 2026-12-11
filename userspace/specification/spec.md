@@ -3699,6 +3699,32 @@ handlers, thread groups, credentials, namespaces, and SysV semaphore undo
 state. Capability and domain objects remain governed by their explicit NARF
 derivation rules; compatibility cloning does not manufacture authority.
 
+The umask is part of the filesystem context: a child starts with a copy of
+its parent's, and tasks cloned with `CLONE_FS` share one.
+
+`execve` replaces the program of the whole process (Linux `de_thread`). Once
+the new image is loaded the other threads are killed, and the calling thread
+waits until each has finished its exit; a failed `execve` kills nothing. The
+first of several threads to exec, or to end the process, wins: an exec that
+comes second ends its own thread, and a thread killed by an exec exits alone,
+without a status for the process and without taking a signal from the shared
+set. A SIGKILL ends the wait, and the process with it.
+
+The process keeps its identity whichever thread calls. Process groups,
+sessions, terminals, the shared pending set, pidfds and parent links hang on
+the TaskId of the group leader, so the new image always runs on the leader's
+task. When another thread calls, the leader takes over what belongs to that
+thread: credentials, capabilities, signal mask, private pending signals,
+scheduling policy, nice, affinity, I/O priority, namespaces, filesystem
+context, descriptors, record locks, seccomp and prctl state, children, and
+tracer. The calling thread's task then ends and tells nobody.
+
+For this a leader that exits before its other threads stays on its kernel
+stack. It is a zombie and has no user address space; it runs again when an
+exec needs it, or leaves when the group is dead. The rows that belong to the
+process (process group, session, terminal, start time, OOM adjustment, core
+dump filter, subreaper flag) stay until the last thread is gone.
+
 The child becomes runnable only after fallible validation, PID/TID allocation,
 namespace binding, pidfd installation, cgroup placement, and user-memory
 writes complete. Failure rolls those preparations back without publishing a

@@ -2506,6 +2506,85 @@ kernel_test_in!(
     smoke_scheduler_replace_address_space_from_task_without_as
 );
 
+/// An exec by another thread runs on the group leader's task, which has been
+/// through `exit_mm`: it takes one user reference on the new address space and
+/// drops none on the old one, which is another thread's to drop.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_scheduler_adopt_address_space_after_exit_mm() -> TestResult {
+    extern crate alloc;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_memory::AddressSpace;
+
+    static STEPS: AtomicU32 = AtomicU32::new(0);
+    STEPS.store(0, Ordering::Relaxed);
+
+    crate::__reset_queues_for_test();
+    // SAFETY: paging is live in the kernel-test environment.
+    let old_mm = Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc old AS"));
+    // SAFETY: as above.
+    let new_mm = Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc new AS"));
+    let new_weak = Arc::downgrade(&new_mm);
+    // The thread that execs still uses the old space.
+    old_mm.scheduler_attach_user_task();
+    let (old, new) = (Arc::clone(&old_mm), Arc::clone(&new_mm));
+    let task = crate::alloc_task_id();
+    crate::spawn_user(
+        task,
+        async move {
+            let step = |ok: bool, bit: u32| {
+                if ok {
+                    STEPS.fetch_or(1 << bit, Ordering::Relaxed);
+                }
+            };
+            step(crate::exit_mm(task) && old.scheduler_user_tasks() == 1, 0);
+            let lazy = crate::adopt_address_space(task, Arc::clone(&new));
+            let _ = new.activate();
+            step(lazy.is_some_and(|lazy| Arc::ptr_eq(&lazy, &old)), 1);
+            step(old.scheduler_user_tasks() == 1, 2);
+            step(new.scheduler_user_tasks() == 1, 3);
+            step(
+                crate::current_address_space().is_some_and(|now| Arc::ptr_eq(&now, &new)),
+                4,
+            );
+            // It can exit again, once.
+            step(crate::exit_mm(task) && new.scheduler_user_tasks() == 0, 5);
+            step(!crate::exit_mm(task), 6);
+        },
+        crate::TaskSpec::unthrottled(),
+        Arc::clone(&old_mm),
+    );
+    crate::run_until_empty();
+    let steps = STEPS.load(Ordering::Relaxed);
+    old_mm.scheduler_detach_user_task();
+    drop(old_mm);
+    drop(new_mm);
+    let failed = [
+        "exit_mm did not give the old address space up",
+        "the CPU's reference to the old address space was lost",
+        "the adoption dropped another thread's user reference",
+        "the task is not the new address space's only user",
+        "the new address space is not the active one",
+        "the task could not give the new address space up",
+        "the task gave an address space up twice",
+    ]
+    .into_iter()
+    .enumerate()
+    .find(|(bit, _)| steps & (1 << bit) == 0);
+    if let Some((_, why)) = failed {
+        return TestResult::Fail(why);
+    }
+    if new_weak.upgrade().is_some() {
+        return TestResult::Fail("the adopted address space was leaked");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_adopt_address_space_after_exit_mm
+);
+
 /// A displaced address space is torn down by the background reclaimer, not
 /// inline on the execve path (execve E2): `replace_address_space` from
 /// inside a user task queues the old AS's `mmput`, and the `system_wq`

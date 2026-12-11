@@ -9185,6 +9185,8 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         // Linux-compat round 4: close_range, sched-policy, msync+mincore, sync+syncfs+personality.
         ("closerange_smoke", "closerange-ok"),
         ("fd_cloexec_exec_smoke", "fd-cloexec-exec-ok"),
+        // execve of a process that has threads (`de_thread`).
+        ("exec_threads_smoke", "exec-threads-ok"),
         ("sched_smoke", "sched-ok"),
         ("mcore_smoke", "mcore-ok"),
         ("sync_smoke", "sync-ok"),
