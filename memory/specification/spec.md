@@ -1227,28 +1227,47 @@ impl AddressSpace {
     /// on both sides of it done.
     pub fn madvise_free(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
     /// `madvise(MADV_DONTNEED)`: private pages and swap entries are released at
-    /// once; the pages of a SHARED VMA are their object's and stay. A LOCKED,
-    /// device or hugetlb VMA stops the walk with `OutOfRange` (EINVAL);
-    /// `madvise_dontneed_locked` (`MADV_DONTNEED_LOCKED`) takes LOCKED ones.
+    /// once. The pages of a SHARED VMA are their object's: their leaves go
+    /// (`zap_page_range_single`), a written shmem leaf leaving its page dirty,
+    /// and soft-dirty goes with the leaf. A VMA that faults its pages in from
+    /// its file (`FILE_DEMAND`) gives up its references and RSS for them, and
+    /// the next access finds them in the file again; one whose pages were handed
+    /// over whole (a SysV attach) keeps them recorded and maps the same page at
+    /// the next access. A LOCKED, device or hugetlb VMA stops the walk with
+    /// `OutOfRange` (EINVAL); `madvise_dontneed_locked`
+    /// (`MADV_DONTNEED_LOCKED`) takes LOCKED ones.
     pub fn madvise_dontneed(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
     pub fn madvise_dontneed_locked(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
     /// Free lazily freed pages that nobody wrote since. One that was read since
     /// the last pass stays for this one (`folio_check_references`).
     pub fn discard_lazyfree_pages(&self, max_pages: usize) -> usize;
+    /// `madvise(MADV_COLD)` / `madvise(MADV_PAGEOUT)`
+    /// (`madvise_cold_or_pageout_pte_range`): of the pages that only this
+    /// mapping maps, COLD clears the young state in leaf and marks and flushes
+    /// the translations, so reclaim's next pass takes them first; PAGEOUT
+    /// reclaims the anonymous ones now, ignoring references: a clean lazily
+    /// freed page is freed, the others go to swap through the swap cache.
+    /// Shared pages, pinned ones and KSM pages stay, and so do file pages
+    /// (`pageout_anon_only_filter`). A LOCKED, device or hugetlb VMA stops the
+    /// walk with `OutOfRange` (EINVAL, `can_madv_lru_vma`).
+    pub fn madvise_cold(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
+    pub fn madvise_pageout(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
     /// `madvise(MADV_GUARD_INSTALL)` / `madvise(MADV_GUARD_REMOVE)`
     /// (`mm/madvise.c`). Markers are per page and keyed by VA, like Linux's
     /// guard PTE markers: fork copies them, mremap moves them (a truncated
     /// tail drops its own), munmap/MAP_FIXED/brk shrink drop them, and
     /// splits, merges, mprotect and MADV_DONTNEED/FREE keep them. Install
-    /// releases private pages as MADV_DONTNEED does; a SHARED page keeps its
-    /// borrowed frame but loses its leaf, and no installer (fault repair,
-    /// `materialize`, mprotect, mremap) maps it until the marker is removed.
+    /// zaps the range as MADV_DONTNEED does, and no installer (fault repair,
+    /// `materialize`, mprotect, mremap) maps a guarded page until the marker is
+    /// removed.
     /// Populate (mlock, MAP_POPULATE) skips guarded pages.
     ///
     /// Errors follow `madvise_walk_vmas`: VMAs are visited in order; a
-    /// LOCK_EXEMPT (`VM_SPECIAL`) or hugetlb VMA — or, for install only, a
-    /// LOCKED one — stops the walk with `OutOfRange` (EINVAL) after the
+    /// `VM_SPECIAL` VMA (LOCK_EXEMPT without FILE_DEMAND: a device's or a
+    /// driver's memory, the vDSO, a stack guard gap; a mapping of a file's cache
+    /// is not one) or a hugetlb VMA — or, for install only, a LOCKED one —
+    /// stops the walk with `OutOfRange` (EINVAL) after the
     /// earlier VMAs were processed; a hole is `Unmapped` (ENOMEM) once the
     /// whole range has been walked. A misaligned start is
     /// `AlignmentMismatch` (EINVAL).
@@ -1314,7 +1333,9 @@ impl AddressSpace {
     /// count is zero; passive Arc owners may remain. This prevents an IRQ-
     /// disabled region-lock waiter from blocking the cross-CPU TLB-shootdown
     /// acknowledgement. Private LOCKED pages are included; SHARED borrowed
-    /// backing, huge mappings, and swap slots remain for normal exit teardown.
+    /// backing and huge mappings remain for normal exit teardown; the swap
+    /// entries of the private mappings are given up with their leaves
+    /// (`zap_pte_range` → `swap_put_entries_direct`).
     pub fn reap_anonymous(&self) -> usize;
     pub fn reap_anonymous_owned(&self) -> ReapOutcome;
     /// Test membership across both base-page and hardware huge-page regions.

@@ -578,3 +578,71 @@ kernel_test_in!(
     "memory",
     smoke_memory_guard_shared_page_keeps_frame_without_leaf
 );
+
+/// `is_valid_guard_vma` refuses `VM_SPECIAL`, hugetlb and locked VMAs only: a
+/// mapping of a file's cache takes a guard as anonymous memory does. Its page
+/// leaves the mapping (`zap_page_range_single`) and stays with the file, and
+/// nothing maps it again until the guard goes.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_guard_on_a_file_mapping() -> TestResult {
+    const BASE: u64 = 0x0000_0080_00A0_0000;
+    const FILE: RegionPerms = RegionPerms(
+        RegionPerms::READ.0
+            | RegionPerms::WRITE.0
+            | RegionPerms::SHARED.0
+            | RegionPerms::FILE_DEMAND.0
+            | RegionPerms::LOCK_EXEMPT.0
+            | RegionPerms::PINNABLE_RAM.0,
+    );
+    // SAFETY: a fresh user address space; its root is live until forgotten.
+    let a = match unsafe { AddressSpace::new_for_user() } {
+        Ok(a) => a,
+        Err(_) => return TestResult::Skip("new_for_user failed"),
+    };
+    let frame = match crate::alloc_frame() {
+        Ok(frame) => frame.start_address(),
+        Err(_) => {
+            core::mem::forget(a);
+            return TestResult::Skip("frame drained");
+        }
+    };
+    let result = (|| {
+        a.map_region(Region {
+            base: va(BASE, 0),
+            len: PAGE,
+            perms: FILE,
+            phys: alloc::vec![frame].into(),
+        })
+        .map_err(|_| "map the file page")?;
+        // SAFETY: BASE lies in a live region of `a`.
+        unsafe { a.demand_alloc_page(va(BASE, 0)) }.map_err(|_| "fault the file page in")?;
+        if leaf(&a, va(BASE, 0)) != Some(frame) {
+            return Err("setup: the file page is not mapped");
+        }
+        if a.madvise_guard_install(va(BASE, 0), PAGE).is_err() {
+            return Err("a guard over a file mapping was refused");
+        }
+        if !a.is_guard_page(va(BASE, 0)) || leaf(&a, va(BASE, 0)).is_some() {
+            return Err("the guarded file page is still mapped");
+        }
+        if backing(&a, va(BASE, 0)).raw() != 0 {
+            return Err("the mapping still holds the file's page");
+        }
+        // SAFETY: as above.
+        if unsafe { a.demand_alloc_page(va(BASE, 0)) } != Err(AddressSpaceError::GuardPage) {
+            return Err("a fault on the guard was not GuardPage");
+        }
+        if a.madvise_guard_remove(va(BASE, 0), PAGE).is_err() || a.is_guard_page(va(BASE, 0)) {
+            return Err("remove over a file mapping failed");
+        }
+        Ok(())
+    })();
+    core::mem::forget(a);
+    crate::free_frame(crate::PhysFrame::new(frame));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_guard_on_a_file_mapping);
