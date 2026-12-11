@@ -20,7 +20,12 @@ use bundle::{Bundle, Partial, Raw};
 mod baid;
 
 const TIDS: usize = 8;
-const WINDOW: u16 = 32;
+/// Recipient BA window cap. Linux passes the negotiated buffer size
+/// through with no driver cap (`mvm/mac80211.c`); mac80211 bounds it
+/// by PHY (HT/VHT 64, HE 256, EHT 1024). This path accepts the full
+/// HT/VHT window, unified with the aggregation path's cap by
+/// construction; HE/EHT windows above 64 remain #2997.
+const WINDOW: u16 = super::super::aggregation::MAX_WINDOW;
 pub(super) const PIPELINE: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
