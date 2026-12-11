@@ -1246,6 +1246,7 @@ fn dump_to_pipe(
 /// `limit` (`__dump_emit` truncation); the pipe path passes `u64::MAX`.
 /// `filters` is the task's `/proc/<pid>/coredump_filter`, which Linux
 /// applies to pipe dumps as well as file dumps.
+#[allow(clippy::too_many_arguments)]
 fn emit_dump(
     task: u64,
     signum: u32,
