@@ -199,7 +199,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let _ = volume;
         Stat {
             size: inode.size,
-            blocks: inode.blocks as u64,
+            blocks: inode.blocks,
             mode: Mode {
                 file_type: Self::inode_file_type(inode),
                 perms: inode.mode & 0o7777,

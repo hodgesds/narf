@@ -507,6 +507,25 @@ async fn read_byte_range_into_static<B: BlockDevice>(
 const ERR_START: usize = 0x194;
 const ERR_END: usize = 0x200;
 
+/// `__ext4_iget`'s fast-symlink length check: `strnlen(i_data, i_size + 1)
+/// == i_size` with `0 < i_size < sizeof(i_data)`.
+fn fast_symlink_ok(inode: &Inode) -> bool {
+    let mut data = [0u8; 60];
+    for (chunk, word) in data.chunks_exact_mut(4).zip(inode.block.iter()) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    let size = inode.size;
+    size != 0
+        && size < data.len() as u64
+        && data.iter().take(size as usize + 1).position(|&b| b == 0) == Some(size as usize)
+}
+
+/// `EXT4_BOOT_LOADER_INO`.
+const EXT4_BOOT_LOADER_INO: u32 = 5;
+
+/// `MAX_LFS_FILESIZE` on a 64-bit kernel: the VFS limit on any file size.
+const MAX_LFS_FILESIZE: u64 = i64::MAX as u64;
+
 /// How the journal is loaded at mount.
 #[derive(Copy, Clone)]
 struct JournalMount {
@@ -1623,27 +1642,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
         } else {
             self.read_byte_range(inode_byte_off, &mut buf).await?;
-            // `ext4_inode_blocks`: with huge_file, `i_blocks` is 48 bits
-            // (`l_i_blocks_high` at 116), and counts filesystem blocks under
-            // `HUGE_FILE_FL`. NARF keeps 32 bits of sectors; rewriting such
-            // an inode would leave the high half and the flag over a low
-            // half counted another way.
-            // LINUX-GAP: a file holding 2 TiB or more cannot be changed.
-            let flags = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
-            if self.superblock.feature_ro_compat & super::superblock::ro_compat::HUGE_FILE != 0
-                && (u16::from_le_bytes([buf[116], buf[117]]) != 0
-                    || flags & super::inode::I_FLAGS_HUGE_FILE != 0)
-            {
-                return Err(FsError::FileTooLarge);
-            }
         }
-        // `ext4_inode_blocks_set`: a count past 32 bits is EFBIG unless the
-        // high half is used, which NARF does not do. Every real count is a
-        // multiple of the sectors per block, so `u32::MAX` is only ever a
-        // saturated sum.
-        if inode.blocks == u32::MAX {
-            return Err(FsError::FileTooLarge);
-        }
+        let (blocks_lo, blocks_high, huge_file_fl) = self.encode_inode_blocks(inode.blocks)?;
         // `ext4_update_inode`: the first file past 2 GiB turns the volume's
         // RO_COMPAT_LARGE_FILE on, or an older kernel / e2fsck would take
         // `i_size_high` for ext2's `i_dir_acl`.
@@ -1652,12 +1652,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             self.set_large_file_feature().await?;
         }
         inode.encode_into(&mut buf);
-        // A count that fits 32 bits is stored as Linux stores it: high half
-        // zero, `HUGE_FILE_FL` clear (without huge_file Linux never reads
-        // either).
-        buf[116..118].fill(0);
-        let flags = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]])
+        buf[28..32].copy_from_slice(&blocks_lo.to_le_bytes());
+        buf[116..118].copy_from_slice(&blocks_high.to_le_bytes());
+        let mut flags = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]])
             & !super::inode::I_FLAGS_HUGE_FILE;
+        if huge_file_fl {
+            flags |= super::inode::I_FLAGS_HUGE_FILE;
+        }
         buf[32..36].copy_from_slice(&flags.to_le_bytes());
         // Keep this self-contained so every inode metadata writer
         // (chmod/chown, truncate, directory links, and data writes) inherits
@@ -1689,6 +1690,34 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return Ok(node);
         }
         let inode = self.read_inode(inode_no).await?;
+        // `__ext4_iget`: an inode with no links that nothing holds open is
+        // deleted or was never allocated (ESTALE), and `ext4_lookup` turns a
+        // name pointing at one into EFSCORRUPTED. Orphan recovery, which
+        // must read such inodes, uses `read_inode` directly. The boot
+        // loader inode is never linked and is let through, as Linux does.
+        if inode.links_count == 0 && inode_no != EXT4_BOOT_LOADER_INO {
+            self.fs_error(sb_state::ErrorSite {
+                func: "iget",
+                ino: inode_no,
+                block: 0,
+                errno: 0,
+            })
+            .await;
+            return Err(FsError::Corrupted);
+        }
+        // `__ext4_iget` on a fast symlink outside orphan recovery: the
+        // target lives in `i_block`, so `i_size` must be 1..=59 with no NUL
+        // before it and a NUL at it.
+        if inode.is_fast_symlink(self.block_size() as u32) && !fast_symlink_ok(&inode) {
+            self.fs_error(sb_state::ErrorSite {
+                func: "iget",
+                ino: inode_no,
+                block: 0,
+                errno: 0,
+            })
+            .await;
+            return Err(FsError::Corrupted);
+        }
         Ok(self.iget_with(inode_no, inode))
     }
 
@@ -2622,7 +2651,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             if *slot == 0 {
                 let b = self.alloc_block().await? as u32;
                 *slot = b;
-                inode.blocks = inode.blocks.saturating_add(sectors_per_block);
+                inode.blocks = inode.blocks.saturating_add(u64::from(sectors_per_block));
                 self.zero_fresh_block(b as u64).await?;
             }
             return Ok(*slot as u64);
@@ -2642,7 +2671,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             allocated += made as u32;
             inode.blocks = inode
                 .blocks
-                .saturating_add(allocated.saturating_mul(sectors_per_block));
+                .saturating_add(u64::from(allocated.saturating_mul(sectors_per_block)));
             return Ok(block);
         }
         if logical < double_max {
@@ -2663,7 +2692,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             allocated += made_mid as u32 + made_block as u32;
             inode.blocks = inode
                 .blocks
-                .saturating_add(allocated.saturating_mul(sectors_per_block));
+                .saturating_add(u64::from(allocated.saturating_mul(sectors_per_block)));
             return Ok(block);
         }
         if logical < triple_max {
@@ -2686,7 +2715,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             allocated += made_mid as u32 + made_leaf as u32 + made_block as u32;
             inode.blocks = inode
                 .blocks
-                .saturating_add(allocated.saturating_mul(sectors_per_block));
+                .saturating_add(u64::from(allocated.saturating_mul(sectors_per_block)));
             return Ok(block);
         }
         Err(FsError::Io(narf_block::BlockError::InvalidRange))
@@ -2740,7 +2769,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         inode.size = 0;
         // What the file still owns outside its map (an external xattr
         // block) stays counted.
-        inode.blocks = inode.blocks.saturating_sub(freed);
+        inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
         self.release_deferred(inode_no, inode, deferred).await
     }
 
@@ -2790,7 +2819,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             self.blockmap_free_range(inode, first, end, &mut deferred)
                 .await?
         };
-        inode.blocks = inode.blocks.saturating_sub(freed);
+        inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
         self.release_deferred(inode_no, inode, deferred).await
     }
 
@@ -3039,6 +3068,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
         }
         let mut inode = Inode::parse(&buf).ok_or(FsError::Io(narf_block::BlockError::IOError))?;
+        inode.blocks = self.decode_inode_blocks(&buf, inode.flags);
         self.check_inode_fields(&mut inode)?;
         Ok(inode)
     }
@@ -3049,7 +3079,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ///   size only for regular files, or for any inode on a `largedir`
     ///   volume. A directory or symlink with garbage there would otherwise
     ///   get a size near 2^64, and every directory walk loops over it.
-    /// - A size past `ext4_get_maxbytes` is corrupt.
+    /// - A size past `ext4_get_maxbytes` is corrupt: `s_maxbytes` for an
+    ///   extent-mapped inode, the smaller `s_bitmap_maxbytes` for a
+    ///   block-mapped one.
     /// - `EXT4_INLINE_DATA_FL` together with `EXT4_EXTENTS_FL` is corrupt.
     fn check_inode_fields(&self, inode: &mut Inode) -> Result<(), FsError> {
         let largedir =
@@ -3057,7 +3089,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !inode.is_regular() && !largedir {
             inode.size &= u64::from(u32::MAX);
         }
-        if inode.size > self.max_inode_size() {
+        if inode.size > self.max_inode_size(inode) {
             return Err(FsError::InvalidData);
         }
         if inode.flags & super::inode::I_FLAGS_INLINE_DATA != 0 && inode.uses_extents() {
@@ -3066,20 +3098,105 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(())
     }
 
-    /// The largest `i_size` an inode on this volume may have (Linux
-    /// `s_maxbytes` from `ext4_max_size`): [`Self::max_file_size`], or
-    /// `(2^32 - 1) << blkbits` with `huge_file`, where `i_blocks` is
-    /// 48-bit and the limit is the extent tree's 32-bit logical block.
-    /// Files this driver writes never pass [`Self::max_file_size`]; the
-    /// wider bound only keeps a large file made by Linux readable.
-    fn max_inode_size(&self) -> u64 {
-        let huge_file =
-            self.superblock.feature_ro_compat & super::superblock::ro_compat::HUGE_FILE != 0;
-        if huge_file {
-            u64::from(u32::MAX) << self.block_size().trailing_zeros()
+    /// `ext4_get_maxbytes`: the largest `i_size` `inode` may have.
+    fn max_inode_size(&self, inode: &Inode) -> u64 {
+        if inode.uses_extents() {
+            self.s_maxbytes()
         } else {
-            self.max_file_size()
+            self.s_bitmap_maxbytes()
         }
+    }
+
+    /// `ext4_max_size`: the extent tree's 32-bit logical block bounds the
+    /// size, and without `huge_file` so does a 32-bit `i_blocks` of
+    /// sectors. Files this driver writes never pass
+    /// [`Self::max_file_size`]; the wider bound with `huge_file` only keeps
+    /// a large file made by Linux readable.
+    fn s_maxbytes(&self) -> u64 {
+        let blkbits = self.block_size().trailing_zeros();
+        let res = u64::from(u32::MAX) << blkbits;
+        if self.has_huge_file() {
+            res.min(MAX_LFS_FILESIZE)
+        } else {
+            res.min(self.max_file_size())
+        }
+    }
+
+    /// `ext4_max_bitmap_size`: the largest dense block-mapped file whose
+    /// data and indirect blocks together fit `i_blocks` (32 bits of
+    /// sectors, or 48 bits of filesystem blocks with `huge_file`), and that
+    /// the 12 direct + 3 indirect pointers can address.
+    fn s_bitmap_maxbytes(&self) -> u64 {
+        let bits = self.block_size().trailing_zeros();
+        let ppb = 1u64 << (bits - 2);
+        let mut upper_limit = if self.has_huge_file() {
+            (1u64 << 48) - 1
+        } else {
+            u64::from(u32::MAX) >> (bits - 9)
+        };
+        let ndir = super::inode::N_DIRECT as u64;
+        let mut res = ndir + ppb + ppb * ppb + ppb * ppb * ppb;
+        let mut meta_blocks = 1 + (1 + ppb) + (1 + ppb + ppb * ppb);
+        if res + meta_blocks > upper_limit {
+            res = upper_limit;
+            upper_limit -= ndir;
+            meta_blocks = 1;
+            upper_limit -= ppb;
+            if upper_limit < ppb * ppb {
+                meta_blocks += 1 + upper_limit.div_ceil(ppb);
+            } else {
+                meta_blocks += 1 + ppb;
+                upper_limit -= ppb * ppb;
+                meta_blocks += 1 + upper_limit.div_ceil(ppb) + upper_limit.div_ceil(ppb * ppb);
+            }
+            res -= meta_blocks;
+        }
+        (res << bits).min(MAX_LFS_FILESIZE)
+    }
+
+    fn has_huge_file(&self) -> bool {
+        self.superblock.feature_ro_compat & super::superblock::ro_compat::HUGE_FILE != 0
+    }
+
+    /// `ext4_inode_blocks`: `i_blocks` in 512-byte sectors. With
+    /// `huge_file` it is 48 bits (`l_i_blocks_high` at offset 116), and
+    /// under `EXT4_HUGE_FILE_FL` it counts filesystem blocks. Without the
+    /// feature only `i_blocks_lo` counts: offset 116 is ext2's
+    /// `l_i_frag` / `l_i_fsize`.
+    fn decode_inode_blocks(&self, raw: &[u8], flags: u32) -> u64 {
+        let lo = u64::from(u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]));
+        if !self.has_huge_file() {
+            return lo;
+        }
+        let blocks = (u64::from(u16::from_le_bytes([raw[116], raw[117]])) << 32) | lo;
+        if flags & super::inode::I_FLAGS_HUGE_FILE != 0 {
+            blocks << (self.block_size().trailing_zeros() - 9)
+        } else {
+            blocks
+        }
+    }
+
+    /// `ext4_inode_blocks_set`: `(i_blocks_lo, i_blocks_high,
+    /// EXT4_HUGE_FILE_FL)` for `sectors`. A count that fits 32 bits is
+    /// stored with the high half zero and the flag clear; past that it
+    /// needs `huge_file` (EFBIG otherwise), and past 48 bits it is stored
+    /// in filesystem blocks with the flag set.
+    fn encode_inode_blocks(&self, sectors: u64) -> Result<(u32, u16, bool), FsError> {
+        if sectors <= u64::from(u32::MAX) {
+            return Ok((sectors as u32, 0, false));
+        }
+        if !self.has_huge_file() {
+            return Err(FsError::FileTooLarge);
+        }
+        const MAX_48: u64 = (1 << 48) - 1;
+        if sectors <= MAX_48 {
+            return Ok((sectors as u32, (sectors >> 32) as u16, false));
+        }
+        let fs_blocks = sectors >> (self.block_size().trailing_zeros() - 9);
+        if fs_blocks > MAX_48 {
+            return Err(FsError::FileTooLarge);
+        }
+        Ok((fs_blocks as u32, (fs_blocks >> 32) as u16, true))
     }
 
     /// Resolve the `i`th logical block of `inode` to its physical
