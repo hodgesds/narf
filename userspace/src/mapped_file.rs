@@ -148,6 +148,13 @@ impl FileOps for AnonymousSharedFile {
         true
     }
 
+    /// Shared anonymous memory is shmem (`shmem_zero_setup`): its mappings
+    /// are `vma_is_shmem`, its pages `MM_SHMEMPAGES`, and a page written
+    /// through one of them stays dirty when that mapping goes.
+    fn is_shmem(&self) -> bool {
+        true
+    }
+
     fn supports_mmap_fault(&self) -> bool {
         true
     }
@@ -3949,6 +3956,38 @@ pub(crate) fn shared_page_write_enabled(phys: u64) -> bool {
     // frame a file-cache mapping should never map — read-only until a store
     // to it has been seen, so none goes unnoticed.
     GHOSTS.lock().get(&phys).is_none_or(|ghost| ghost.notified)
+}
+
+/// memory's `file_page_dirty` hook, for `smaps`: whether the page of its file
+/// that the private mapping at `vaddr` shows, and has not written, is dirty in
+/// the file's cache (`folio_test_dirty`). Linux maps that page itself there;
+/// NARF's mapping has a copy of it. Called with no address-space lock held.
+pub(crate) fn private_file_page_dirty(address_space_id: u64, vaddr: u64) -> bool {
+    let page = vaddr & !0xFFF;
+    let Some(owner_bucket) = existing_mapping_owners(address_space_id) else {
+        return false;
+    };
+    let (ops, offset) = {
+        let owners = owner_bucket.lock();
+        let Some(owner) = find_owner(&owners, page).filter(|owner| owner.private_copy) else {
+            return false;
+        };
+        let Some(offset) = owner.file_offset.checked_add(page - owner.base) else {
+            return false;
+        };
+        (Arc::clone(&owner.ops), offset)
+    };
+    if ops.page_dirty(offset) == Some(true) {
+        return true;
+    }
+    // The page a shared mapping of the file wrote, kept by this cache.
+    let identity = shared_file_identity(ops.as_ref());
+    let pages = SHARED_FILE_PAGES.lock();
+    pages
+        .by_file
+        .get(&SharedFilePages::key(identity, offset))
+        .and_then(|phys| pages.by_phys.get(phys))
+        .is_some_and(|page| shared_page_matches_ops(page, identity) && page.dirty)
 }
 
 /// memory's `dirty` hook, for `smaps`: has the cache recorded `phys` as

@@ -2297,6 +2297,17 @@ pub trait FileOps: Send + Sync {
         false
     }
 
+    /// `folio_test_dirty` of this file's own cached page at byte `offset`
+    /// (page-aligned): whether the page has data its file does not have yet,
+    /// or for tmpfs data it has nowhere else. `None` when this file keeps no
+    /// page there, which is the answer of a file with no page cache of its
+    /// own. A private mapping of the file asks it for a page it has not
+    /// written: Linux maps the file's page there, and `smaps` counts it dirty
+    /// if the page is.
+    fn page_dirty(&self, _offset: u64) -> Option<bool> {
+        None
+    }
+
     /// Whether [`FileOps::mmap_fault_async`] is a supported backing path.
     ///
     /// This is an explicit capability rather than a speculative call to

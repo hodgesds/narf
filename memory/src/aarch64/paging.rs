@@ -745,7 +745,7 @@ pub(crate) fn pt_lock_for(root: PhysAddr) -> &'static narf_lib::sync::IrqSafeSpi
 /// be retired and no CPU may be using `root` as its active TTBR0.
 pub unsafe fn free_user_ttbr0_tree(root: PhysAddr) {
     // SAFETY: forwarded from the caller; no leaf state is consumed.
-    unsafe { free_user_ttbr0_tree_with_4kb_leaves(root, |_, _| {}) };
+    unsafe { free_user_ttbr0_tree_with_4kb_leaves(root, |_, _, _| {}) };
 }
 
 /// Tear down every subtree of a user-mode TTBR0 root and return
@@ -756,8 +756,9 @@ pub unsafe fn free_user_ttbr0_tree(root: PhysAddr) {
 /// `new_user_ttbr0`'s comment) so every present entry in the root
 /// is user-private — no kernel-half to skip. Walks all four levels
 /// (L0 → L1 → L2 → L3), freeing intermediate page-table frames on
-/// the way back up. Leaf L3 entries are reported to `visit_leaf`, but their
-/// mapped data frames are never dereferenced or freed here.
+/// the way back up. Leaf L3 entries are reported to `visit_leaf`, with whether
+/// the leaf was written, but their mapped data frames are never dereferenced
+/// or freed here.
 /// Valid L0 table descriptors are detached under the root shard; the inactive
 /// subtrees are walked and batch-returned after that shard is released.
 ///
@@ -776,7 +777,7 @@ pub unsafe fn free_user_ttbr0_tree(root: PhysAddr) {
 ///   `visit_leaf` runs without a page-table lock held.
 pub(crate) unsafe fn free_user_ttbr0_tree_with_4kb_leaves(
     root: PhysAddr,
-    mut visit_leaf: impl FnMut(PhysAddr, VirtAddr),
+    mut visit_leaf: impl FnMut(PhysAddr, VirtAddr, bool),
 ) {
     use crate::frame::{free_unique_frame_batch, PhysFrame};
     const FREE_BATCH_FRAMES: usize = 64;
@@ -864,7 +865,7 @@ pub(crate) unsafe fn free_user_ttbr0_tree_with_4kb_leaves(
                             | ((l2_idx as u64) << 21)
                             | ((l3_idx as u64) << 12),
                     );
-                    visit_leaf(l3e.addr(), va);
+                    visit_leaf(l3e.addr(), va, l3e.flags().dirty());
                 }
                 queue_reclaimed(&mut reclaimed, l3_pa);
             }

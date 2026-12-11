@@ -1201,6 +1201,10 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         true
     }
 
+    fn page_dirty(&self, offset: u64) -> Option<bool> {
+        self.mapping.page_dirty(offset / PAGE_SIZE as u64)
+    }
+
     fn supports_mmap_fault(&self) -> bool {
         true
     }

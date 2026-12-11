@@ -925,6 +925,8 @@ pub trait FileOps {
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
+    fn is_shmem(&self) -> bool;                       // default false
+    fn page_dirty(&self, offset: u64) -> Option<bool>; // default None
     fn supports_mmap_fault(&self) -> bool;
     fn mmap_pinned_file(&self, own: Arc<dyn FileOps>) -> Arc<dyn FileOps>;
     fn mmap_backing_identity(&self) -> usize;
@@ -4109,7 +4111,15 @@ aarch64 writing 4 to `clear_refs` does nothing and `pagemap` bit 55 is 0. `smaps
 a `ProtectionKey:` line where the CPU has protection keys. `sched` has the load
 averages of the scheduler's `pelt` and what
 NUMA balancing counted (`numa_faults`). `FileOps::is_shmem()` says that a file's
-pages are shared memory, for `RssShmem`.
+pages are shared memory, for `RssShmem`; tmpfs, a memfd, SysV shared memory and
+shared anonymous memory say so. `FileOps::page_dirty(offset)` is
+`folio_test_dirty` of the file's own cached page there, `None` where it keeps
+none: the ext2 page cache answers from its folio, tmpfs from the page's frame
+(`narf_memory::frame::frame_dirty`). A tmpfs page is dirty once `write(2)`,
+`fallocate` or a partial truncate put data in it, or a store through a mapping
+did; one a fault made for a load is clean. `smaps` asks it for a page that a
+private mapping of the file has not written, which on Linux is the file's own
+page.
 
 ## 4. Invariants & safety properties
 

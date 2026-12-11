@@ -237,6 +237,33 @@ pub fn install_shared_page_write_hooks(
     SHARED_PAGE_DIRTY.store(dirty as usize, Ordering::Release);
 }
 
+/// `folio_test_dirty` of the page of its file that a private file mapping
+/// shows at an address of an address space, which it has not written: Linux
+/// maps the file's own page there until the first store, where NARF gives the
+/// mapping a copy of it. `false` if the file keeps no page there.
+pub type FilePageDirtyHook = fn(address_space_id: u64, vaddr: u64) -> bool;
+
+static FILE_PAGE_DIRTY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Install the [`FilePageDirtyHook`], returning the one it displaced. It is
+/// called with no address-space lock held.
+pub fn install_file_page_dirty_hook(hook: FilePageDirtyHook) -> Option<FilePageDirtyHook> {
+    let old = FILE_PAGE_DIRTY.swap(hook as usize, core::sync::atomic::Ordering::AcqRel);
+    // SAFETY: only this function stores here, a `FilePageDirtyHook`.
+    (old != 0).then(|| unsafe { core::mem::transmute::<usize, FilePageDirtyHook>(old) })
+}
+
+fn file_page_dirty(address_space_id: u64, vaddr: u64) -> bool {
+    let raw = FILE_PAGE_DIRTY.load(core::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    // SAFETY: only `install_file_page_dirty_hook` stores here, a
+    // `FilePageDirtyHook`.
+    let hook: FilePageDirtyHook = unsafe { core::mem::transmute(raw) };
+    hook(address_space_id, vaddr)
+}
+
 /// Whether the owner of a shared page has it recorded as dirty.
 fn shared_page_dirty(phys: PhysAddr) -> bool {
     let raw = SHARED_PAGE_DIRTY.load(core::sync::atomic::Ordering::Acquire);
@@ -275,6 +302,13 @@ fn shared_page_write_notify(phys: PhysAddr) -> bool {
     // `fn(u64) -> bool`.
     let hook: fn(u64) -> bool = unsafe { core::mem::transmute(raw) };
     hook(phys.raw())
+}
+
+/// `vma_is_shmem`: a mapping of shmem (tmpfs, a memfd, shared anonymous
+/// memory) or of SysV shared memory.
+#[inline]
+fn vma_is_shmem(perms: RegionPerms) -> bool {
+    perms.contains(RegionPerms::SHMEM) || perms.contains(RegionPerms::SYSV_SHM)
 }
 
 #[inline]
@@ -916,7 +950,8 @@ impl PageAccess {
 /// A store that the leaf cannot let through has not happened: one to a page
 /// shared by fork faults again and gets a copy, and only that one is written.
 /// The first store to a file's shared page is reported to the file here, under
-/// the region lock, as `do_shared_fault` does it, so it does not fault twice.
+/// the region lock, as `do_shared_fault` does it, so it does not fault twice;
+/// a shmem page is marked dirty.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn leaf_for_access(
     perms: RegionPerms,
@@ -927,6 +962,11 @@ fn leaf_for_access(
     let stores = access.stores(perms);
     let writable = user_page_writable(perms, phys)
         || stores && is_external_shared(perms) && shared_page_write_notify(phys);
+    // `fault_dirty_shared_page`: a store faults a shmem page in, which has no
+    // write notification to learn of it later.
+    if stores && writable && vma_is_shmem(perms) {
+        crate::page_flags::mark_dirty(phys);
+    }
     let marks = marks.with(access.marks(stores && writable));
     (user_leaf_flags(perms, writable, phys, marks), marks)
 }
@@ -1681,7 +1721,7 @@ impl RegionAcct {
 
     /// `vma_is_shmem`.
     fn is_shmem(perms: RegionPerms) -> bool {
-        perms.contains(RegionPerms::SHMEM) || perms.contains(RegionPerms::SYSV_SHM)
+        vma_is_shmem(perms)
     }
 
     /// `is_stack_mapping`.
@@ -8273,7 +8313,7 @@ impl AddressSpace {
                             crate::tlb_shootdown::ShootdownRequest::for_tag(tag),
                         )
                     },
-                    |phys, va| {
+                    |phys, va, _| {
                         crate::rmap::remove(phys, root, va);
                     },
                 );
@@ -9723,7 +9763,7 @@ impl AddressSpace {
         for (first, slots) in region.phys.chunks(0, region.phys.len()) {
             let base = VirtAddr::new(region.base.as_u64() + first as u64 * 4096);
             // SAFETY: chunk inherits the caller's stable region/root contract.
-            unsafe { self.unmap_backing_leaves_local(base, slots) };
+            unsafe { self.unmap_backing_leaves_local(base, slots, region.perms) };
         }
     }
 
@@ -9733,7 +9773,7 @@ impl AddressSpace {
         for (first, slots) in region.phys.chunks(0, region.phys.len()) {
             let base = VirtAddr::new(region.base.as_u64() + first as u64 * 4096);
             // SAFETY: chunk inherits the caller's stable region/root contract.
-            unsafe { self.unmap_backing_leaves_local(base, slots) };
+            unsafe { self.unmap_backing_leaves_local(base, slots, region.perms) };
         }
     }
 
@@ -9762,12 +9802,19 @@ impl AddressSpace {
             Self::for_each_resident_run(base, slots, |run, pages| {
                 // SAFETY: the run is page-aligned, names authoritative live
                 // backing, and inherits the caller's live-root contract.
-                let removed = unsafe {
-                    crate::x86_64::paging::unmap_4kb_range_unflushed(self.root, run, pages)
+                let removed = if vma_is_shmem(region.perms) {
+                    // SAFETY: as above; the caller retires the span.
+                    unsafe { self.zap_shmem_run(run, pages, false) }
+                } else {
+                    // SAFETY: as above.
+                    let removed = unsafe {
+                        crate::x86_64::paging::unmap_4kb_range_unflushed(self.root, run, pages)
+                    };
+                    removed != Ok(0)
                 };
                 // An error is treated as "may have cleared leaves": the
                 // span then errs towards invalidating too much.
-                if removed != Ok(0) {
+                if removed {
                     let (lo, hi) = (run.as_u64(), run.as_u64() + (pages << 12));
                     cleared = Some(match cleared {
                         Some((clo, chi)) => (clo.min(lo), chi.max(hi)),
@@ -9788,7 +9835,7 @@ impl AddressSpace {
         for (index, slots) in region.phys.chunks(first, end) {
             let base = VirtAddr::new(region.base.as_u64() + index as u64 * 4096);
             // SAFETY: the chunk is inside the caller's pinned interval.
-            unsafe { self.unmap_backing_leaves_local(base, slots) };
+            unsafe { self.unmap_backing_leaves_local(base, slots, region.perms) };
         }
     }
 
@@ -9890,12 +9937,70 @@ impl AddressSpace {
     /// `self.root` must be live and identity-reachable, and `backing` must stay
     /// authoritative for the supplied virtual window through the call.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    unsafe fn unmap_backing_leaves_local(&self, base: VirtAddr, backing: &[PhysAddr]) {
+    unsafe fn unmap_backing_leaves_local(
+        &self,
+        base: VirtAddr,
+        backing: &[PhysAddr],
+        perms: RegionPerms,
+    ) {
+        let shmem = vma_is_shmem(perms);
         Self::for_each_resident_run(base, backing, |run, pages| {
+            if shmem {
+                // SAFETY: as below; the walk invalidates as the unmap does.
+                unsafe { self.zap_shmem_run(run, pages, true) };
+                return;
+            }
             // SAFETY: the run is page-aligned, names authoritative live
             // backing, and inherits the caller's live-root contract.
             unsafe { self.unmap_virtual_range_local(run, pages) };
         });
+    }
+
+    /// Take the leaves of a run of a shmem mapping down, and mark dirty the
+    /// page of each that was written: its dirty bit goes with the leaf, and
+    /// the page is not anonymous, so `zap_present_folio_ptes` moves the bit to
+    /// the page (`folio_mark_dirty`). `invalidate` retires this CPU's
+    /// translations as [`crate::paging::update_4kb_range_existing`] does.
+    /// Returns whether a leaf may have gone.
+    ///
+    /// # Safety
+    /// As [`Self::unmap_backing_leaves_local`]; without `invalidate` the caller
+    /// retires this CPU's translations of the run before it runs user code of
+    /// this address space again.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    unsafe fn zap_shmem_run(&self, run: VirtAddr, pages: u64, invalidate: bool) -> bool {
+        use crate::paging::{update_4kb_range_existing, LeafUpdate};
+        const STEP: u64 = 64;
+        let mut cleared = false;
+        let mut start = 0;
+        while start < pages {
+            let count = (pages - start).min(STEP);
+            // The walk takes no lock: the pages are marked after it.
+            let mut dirty = [PhysAddr::new(0); STEP as usize];
+            // SAFETY: forwarded; removing a leaf takes rights away, and the
+            // closures take no lock and do not allocate.
+            let removed = unsafe {
+                update_4kb_range_existing(
+                    self.root,
+                    VirtAddr::new(run.as_u64() + start * 4096),
+                    count,
+                    invalidate,
+                    |_, _, _| LeafUpdate::Remove,
+                    |page, frame, old| {
+                        if old.dirty() {
+                            dirty[page as usize] = frame;
+                        }
+                    },
+                )
+            };
+            // An error is taken as "may have cleared leaves".
+            cleared |= removed != Ok(0);
+            for frame in dirty {
+                crate::page_flags::mark_dirty(frame);
+            }
+            start += count;
+        }
+        cleared
     }
 
     /// Call `visit(run_base, pages)` for each maximal run of resident
@@ -17018,9 +17123,14 @@ impl Drop for AddressSpace {
                 // touched shard once per flush. The flush threshold bounds
                 // the buffer; the remainder is flushed after the walk.
                 let mut retire_batch: Vec<(PhysAddr, PhysAddr, VirtAddr)> = Vec::new();
-                let mut retire_leaf = |mapped_phys: PhysAddr, va: VirtAddr| {
+                let mut retire_leaf = |mapped_phys: PhysAddr, va: VirtAddr, dirty: bool| {
                     let authoritative = regions.containing(va.as_u64()).and_then(|region| {
                         let index = ((va.as_u64() - region.base.as_u64()) >> 12) as usize;
+                        // `zap_present_folio_ptes`: a written leaf of a page
+                        // that is not anonymous leaves the page dirty.
+                        if dirty && vma_is_shmem(region.perms) {
+                            crate::page_flags::mark_dirty(mapped_phys);
+                        }
                         region.phys.get(index).copied()
                     });
                     if let Some(phys) = authoritative.filter(|phys| phys.raw() != 0) {

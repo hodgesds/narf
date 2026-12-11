@@ -366,3 +366,183 @@ fn smoke_memory_status_counters_follow_the_mappings() -> TestResult {
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_status_counters_follow_the_mappings);
+
+/// A shmem page is dirty as a page and not only in a leaf (`PG_dirty`): a store
+/// fault marks it (`fault_dirty_shared_page`), a written leaf that goes marks it
+/// (`zap_present_folio_ptes`, at munmap and at exit), smaps counts a page that
+/// is dirty although this mapping's leaf is clean (`smaps_account`), and the
+/// mark goes with the frame when it is freed.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_shmem_pages_are_dirty_as_pages() -> TestResult {
+    use crate::page_flags::is_dirty;
+    use crate::paging::{update_4kb_range_existing, LeafUpdate, PtFlags};
+    const BASE: u64 = 0x0000_0080_0280_0000;
+    const SHMEM: RegionPerms = RegionPerms(RW.0 | RegionPerms::SHARED.0 | RegionPerms::SHMEM.0);
+    let mut frames = [PhysAddr::new(0); 4];
+    for index in 0..frames.len() {
+        match crate::alloc_frame() {
+            Ok(frame) => frames[index] = frame.start_address(),
+            Err(_) => {
+                for frame in &frames[..index] {
+                    crate::free_frame(crate::PhysFrame::new(*frame));
+                }
+                return TestResult::Skip("no frames");
+            }
+        }
+    }
+    let result = with_space(|space| {
+        space
+            .with_vma_transaction(|| {
+                crate::with_shared_mapping_transaction(|| {
+                    // SAFETY: both transactions are held; the root and the
+                    // frames stay live for the mapping.
+                    unsafe {
+                        space.map_shared_region_locked(Region {
+                            base: VirtAddr::new(BASE),
+                            len: 4 * PAGE,
+                            perms: SHMEM,
+                            phys: frames.to_vec().into(),
+                        })
+                    }
+                })
+            })
+            .map_err(|_| "map")?;
+        if !store_fault(space, va(BASE, 0)) {
+            return Err("the store fault failed");
+        }
+        if !is_dirty(frames[0]) {
+            return Err("a store fault left its shmem page clean");
+        }
+        for page in 1..4 {
+            // SAFETY: the page lies in a region of a live user root.
+            unsafe { space.demand_alloc_page(va(BASE, page)) }.map_err(|_| "load fault")?;
+        }
+        if frames[1..].iter().any(|frame| is_dirty(*frame)) {
+            return Err("a load fault dirtied a shmem page");
+        }
+        // As another mapping's written leaf would leave it when it went.
+        crate::page_flags::mark_dirty(frames[1]);
+        let region = space
+            .regions_metadata_snapshot()
+            .into_iter()
+            .find(|region| region.base.as_u64() == BASE)
+            .ok_or("no region")?;
+        let stats = space.mem_size_stats(&region);
+        if stats.shared_dirty + stats.private_dirty != 2 * PAGE {
+            return Err("smaps did not count the page dirty that is");
+        }
+        // The leaves of pages 2 and 3 as a store through them leaves them.
+        let write = |page| {
+            // SAFETY: the live root; the dirty bit gives no right.
+            let changed = unsafe {
+                update_4kb_range_existing(
+                    space.root,
+                    va(BASE, page),
+                    1,
+                    true,
+                    |_, _, old| LeafUpdate::Flags(old | PtFlags::DIRTY),
+                    |_, _, _| {},
+                )
+            };
+            changed == Ok(1)
+        };
+        if !write(2) || !write(3) {
+            return Err("could not write the leaves");
+        }
+        space.punch_fixed(va(BASE, 2), PAGE).map_err(|_| "unmap")?;
+        if !is_dirty(frames[2]) {
+            return Err("munmap lost what a written leaf said of its page");
+        }
+        if is_dirty(frames[3]) {
+            return Err("a page went dirty while its written leaf stays");
+        }
+        Ok(())
+    });
+    // The space is gone, and with it the written leaf of page 3.
+    let exit = is_dirty(frames[3]);
+    for frame in frames {
+        crate::free_frame(crate::PhysFrame::new(frame));
+    }
+    let freed = frames.iter().all(|frame| !is_dirty(*frame));
+    match result {
+        TestResult::Pass if !exit => TestResult::Fail("exit lost what a written leaf said"),
+        TestResult::Pass if !freed => TestResult::Fail("a freed frame kept its page's dirty bit"),
+        other => other,
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_shmem_pages_are_dirty_as_pages);
+
+/// `smaps_account` asks `folio_test_dirty` of the page a private mapping of a
+/// file shows: until the mapping writes a page, Linux maps the file's own page
+/// there, so a page dirty in the file's cache is a dirty page of the mapping
+/// too. A page the mapping wrote is its own, and counted by its own state.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_private_file_pages_ask_the_file() -> TestResult {
+    const BASE: u64 = 0x0000_0080_0300_0000;
+    const PRIVATE_FILE: RegionPerms = RegionPerms(RW.0 | RegionPerms::FILE_DEMAND.0);
+    static ASKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    // The file has page 1 dirty in its cache.
+    fn file_page_dirty(_space: u64, vaddr: u64) -> bool {
+        ASKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        vaddr == BASE + PAGE
+    }
+    let mut frames = [PhysAddr::new(0); 3];
+    for index in 0..frames.len() {
+        match crate::alloc_frame() {
+            Ok(frame) => frames[index] = frame.start_address(),
+            Err(_) => {
+                for frame in &frames[..index] {
+                    crate::free_frame(crate::PhysFrame::new(*frame));
+                }
+                return TestResult::Skip("no frames");
+            }
+        }
+    }
+    let previous = crate::install_file_page_dirty_hook(file_page_dirty);
+    ASKED.store(0, core::sync::atomic::Ordering::Relaxed);
+    let result = with_space(|space| {
+        // The mapping's copies of pages 0 to 2 of its file, which it owns.
+        let mapped = space.map_region(Region {
+            base: VirtAddr::new(BASE),
+            len: 3 * PAGE,
+            perms: PRIVATE_FILE,
+            phys: frames.to_vec().into(),
+        });
+        if mapped.is_err() {
+            for frame in frames {
+                crate::free_frame(crate::PhysFrame::new(frame));
+            }
+            return Err("map");
+        }
+        fault_in(space, BASE, 2)?;
+        // Page 2 is the mapping's own: it wrote it.
+        if !store_fault(space, va(BASE, 2)) {
+            return Err("the store fault failed");
+        }
+        let region = space
+            .regions_metadata_snapshot()
+            .into_iter()
+            .find(|region| region.base.as_u64() == BASE)
+            .ok_or("no region")?;
+        let stats = space.mem_size_stats(&region);
+        if stats.private_dirty + stats.shared_dirty != 2 * PAGE {
+            return Err("smaps did not count the file's dirty page and the written one");
+        }
+        if ASKED.load(core::sync::atomic::Ordering::Relaxed) != 2 {
+            return Err("the file was asked of a page the mapping wrote");
+        }
+        Ok(())
+    });
+    match previous {
+        Some(hook) => {
+            crate::install_file_page_dirty_hook(hook);
+        }
+        None => {
+            crate::install_file_page_dirty_hook(|_, _| false);
+        }
+    }
+    result
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_private_file_pages_ask_the_file);

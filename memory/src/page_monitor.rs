@@ -18,7 +18,9 @@
 
 use alloc::vec::Vec;
 
-use super::{is_device_page, shared_page_dirty, AddressSpace, RegionMetadata, RegionPerms};
+use super::{
+    file_page_dirty, is_device_page, shared_page_dirty, AddressSpace, RegionMetadata, RegionPerms,
+};
 use crate::region_backing::PageMarks;
 use crate::{PhysAddr, VirtAddr};
 
@@ -367,6 +369,9 @@ impl AddressSpace {
         let locked = region.perms.contains(RegionPerms::LOCKED);
         let mergeable = region.perms.contains(RegionPerms::MERGEABLE);
         let external = region.perms.contains(RegionPerms::EXTERNAL_REFS);
+        // A private mapping of a file shows the file's page until it writes it.
+        let private_file = region.perms.contains(RegionPerms::FILE_DEMAND)
+            && !region.perms.contains(RegionPerms::SHARED);
         let end = region.base.as_u64().saturating_add(region.len);
         let mut at = self.next_populated(region.base.as_u64(), end);
         while at < end {
@@ -375,13 +380,20 @@ impl AddressSpace {
                 break;
             }
             self.page_views(VirtAddr::new(at), &mut pages[..count]);
-            for page in &mut pages[..count] {
+            for (index, page) in pages[..count].iter_mut().enumerate() {
                 // `folio_test_dirty`, asked for without the region lock: the
-                // numbers are old by the time they are read anyway.
-                if external
-                    && page.is(PageView::PRESENT)
+                // numbers are old by the time they are read anyway. A page of
+                // a file's cache has its state with the cache, any other one
+                // with its frame, and that of a private file mapping not
+                // written yet with the file.
+                let frame = PhysAddr::new(page.frame * PAGE);
+                if page.is(PageView::PRESENT)
                     && !page.is(PageView::SPECIAL | PageView::DIRTY)
-                    && shared_page_dirty(PhysAddr::new(page.frame * PAGE))
+                    && (crate::page_flags::is_dirty(frame)
+                        || external && shared_page_dirty(frame)
+                        || private_file
+                            && page.is(PageView::FILE)
+                            && file_page_dirty(self.identity(), at + index as u64 * PAGE))
                 {
                     page.flags |= PageView::DIRTY;
                 }

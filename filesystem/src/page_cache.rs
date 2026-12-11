@@ -1401,6 +1401,16 @@ impl PageCache {
 
     /// Whether the folio at `key` is `same` and dirty; `None` when it is not
     /// `same` (or not resident).
+    /// Whether the folio resident at `key` is dirty; `None` if none is.
+    fn resident_dirty(&self, key: PageKey) -> Option<bool> {
+        let g = self.inner.lock();
+        let base = Self::containing_key(&g, key)?;
+        match g.folios.get(&base).map(|slot| &slot.state) {
+            Some(SlotState::Resident { dirty, .. }) => Some(*dirty),
+            _ => None,
+        }
+    }
+
     fn folio_dirty(&self, key: PageKey, same: &Weak<CacheFolio>) -> Option<bool> {
         let g = self.inner.lock();
         let base = Self::containing_key(&g, key)?;
@@ -2239,6 +2249,12 @@ impl FileMapping {
         let filled = self.cache.get_or_fill(self.key(page), 0, fill).await?;
         let published = filled.published();
         Ok(Self::wrap(filled.into_folio(), published))
+    }
+
+    /// Whether the resident page `page` is dirty (`folio_test_dirty`);
+    /// `None` if it is not resident.
+    pub fn page_dirty(&self, page: u64) -> Option<bool> {
+        self.cache.resident_dirty(self.key(page))
     }
 
     /// The resident page `page`, without filling.

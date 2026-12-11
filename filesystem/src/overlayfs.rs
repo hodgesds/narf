@@ -1532,6 +1532,10 @@ impl FileOps for OverlayFile {
         self.active().is_shmem()
     }
 
+    fn page_dirty(&self, offset: u64) -> Option<bool> {
+        self.active().page_dirty(offset)
+    }
+
     fn supports_mmap_fault(&self) -> bool {
         self.active().supports_mmap_fault()
     }

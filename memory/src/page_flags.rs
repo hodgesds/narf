@@ -10,10 +10,11 @@
 //! table (`frame::cow::init_flat_table`); frames outside it (memory that was
 //! hot-plugged later) have theirs in sharded maps. A frame's word is written
 //! by whoever owns the state it records: the swap cache its slot, under the
-//! swap lock.
+//! swap lock; the dirty bit whoever learns that the page was written. The word
+//! is cleared when the frame goes back to the allocator (`free_pages_prepare`).
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -24,7 +25,11 @@ use crate::PhysAddr;
 const SWAPCACHE: u64 = 1 << 63;
 const TYPE_SHIFT: u32 = 56;
 const TYPE_MASK: u64 = 0x7F;
-const OFFSET_MASK: u64 = (1 << TYPE_SHIFT) - 1;
+/// The page has data that the object it belongs to has nowhere else
+/// (`PG_dirty`). NARF sets it only on pages that are not anonymous memory: an
+/// anonymous page's state is in the marks of the mappings that have it.
+const DIRTY: u64 = 1 << 55;
+const OFFSET_MASK: u64 = DIRTY - 1;
 /// The bits that say where the page is in swap.
 const SWAP_BITS: u64 = SWAPCACHE | TYPE_MASK << TYPE_SHIFT | OFFSET_MASK;
 
@@ -34,6 +39,9 @@ static FRAMES: AtomicUsize = AtomicUsize::new(0);
 const SPILL_SHARDS: usize = 64;
 static SPILL: [IrqSafeSpinLock<BTreeMap<u64, u64>>; SPILL_SHARDS] =
     [const { IrqSafeSpinLock::new(BTreeMap::new()) }; SPILL_SHARDS];
+/// Whether any frame has ever had its word in [`SPILL`]: until then a free
+/// takes no lock to clear a word.
+static SPILLED: AtomicBool = AtomicBool::new(false);
 
 fn word(frame: PhysAddr) -> Option<&'static AtomicU64> {
     let words = WORDS.load(Ordering::Acquire);
@@ -56,13 +64,15 @@ fn load(frame: PhysAddr) -> u64 {
     }
 }
 
-/// Set the bits of `mask` in the word of `frame` to those of `bits`.
-fn update(frame: PhysAddr, mask: u64, bits: u64) {
+/// Set the bits of `mask` in the word of `frame` to those of `bits`, and
+/// return what the word was.
+fn update(frame: PhysAddr, mask: u64, bits: u64) -> u64 {
     if let Some(word) = word(frame) {
-        let _ = word.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        return match word.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
             Some(old & !mask | bits)
-        });
-        return;
+        }) {
+            Ok(old) | Err(old) => old,
+        };
     }
     let mut map = spill(frame).lock();
     let old = map.get(&frame.raw()).copied().unwrap_or(0);
@@ -70,8 +80,10 @@ fn update(frame: PhysAddr, mask: u64, bits: u64) {
     if new == 0 {
         map.remove(&frame.raw());
     } else {
+        SPILLED.store(true, Ordering::Relaxed);
         map.insert(frame.raw(), new);
     }
+    old
 }
 
 /// Allocate the words of the `frames` frames of boot RAM, before any user page
@@ -107,4 +119,37 @@ pub(crate) fn set_swap_entry(frame: PhysAddr, entry: Option<SwapPte>) {
         SWAPCACHE | u64::from(entry.swap_type) << TYPE_SHIFT | entry.offset & OFFSET_MASK
     });
     update(frame, SWAP_BITS, bits);
+}
+
+/// Mark `frame` dirty (`folio_mark_dirty`). Returns whether it was clean.
+pub(crate) fn mark_dirty(frame: PhysAddr) -> bool {
+    frame.raw() != 0 && update(frame, DIRTY, DIRTY) & DIRTY == 0
+}
+
+/// Whether `frame` is dirty (`folio_test_dirty`).
+pub(crate) fn is_dirty(frame: PhysAddr) -> bool {
+    frame.raw() != 0 && load(frame) & DIRTY != 0
+}
+
+/// `folio_migrate_flags`: the page now in `new` is dirty if the one in `old`
+/// was.
+pub(crate) fn migrate(old: PhysAddr, new: PhysAddr) {
+    if is_dirty(old) {
+        mark_dirty(new);
+    }
+}
+
+/// `frame` goes back to the allocator, and what is known of its page goes with
+/// it (`free_pages_prepare`). Its swap-cache bits are clear already: the swap
+/// cache holds a reference to a frame it has.
+pub(crate) fn clear_at_free(frame: PhysAddr) {
+    if let Some(word) = word(frame) {
+        if word.load(Ordering::Relaxed) != 0 {
+            word.store(0, Ordering::Release);
+        }
+        return;
+    }
+    if SPILLED.load(Ordering::Relaxed) {
+        spill(frame).lock().remove(&frame.raw());
+    }
 }
