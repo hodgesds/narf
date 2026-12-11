@@ -88,19 +88,33 @@ pub struct Packet {
     pub receive_queue: u8,
 }
 
+/// Packets extracted from one RB, plus whether a malformed length
+/// truncated it. Linux `iwl_pcie_rx_handle_rb` (`pcie/rx.c`) breaks
+/// out of the per-RB loop on a malformed length and the caller moves
+/// to the next RB: one corrupt length word drops one buffer, it does
+/// not fail the transport. `malformed` keeps that drop observable.
+pub struct RbPackets {
+    pub packets: Vec<Packet>,
+    pub malformed: bool,
+}
+
 /// Extract notifications/responses without treating padding or a short
 /// packet as a valid payload. len_n_flags excludes its own four bytes.
-pub fn packets(bytes: &[u8]) -> Result<Vec<Packet>, &'static str> {
+pub fn packets(bytes: &[u8]) -> RbPackets {
     let mut result = Vec::new();
     let mut offset = 0;
     while offset + 8 <= bytes.len() {
-        let header = rx::parse_rx_header(&bytes[offset..]).ok_or("short RX header")?;
+        // The loop bound guarantees the 8-byte header parse succeeds.
+        let header = rx::parse_rx_header(&bytes[offset..]).expect("RX header extent");
         if header.len_n_flags == 0x5555_0000 || header.len_n_flags == 0 {
             break;
         }
         let length = (header.len_n_flags & 0x3fff) as usize;
         if length < 4 || length + 4 > bytes.len() - offset {
-            return Err("invalid RX packet length");
+            return RbPackets {
+                packets: result,
+                malformed: true,
+            };
         }
         result.push(Packet {
             header,
@@ -110,7 +124,10 @@ pub fn packets(bytes: &[u8]) -> Result<Vec<Packet>, &'static str> {
         });
         offset += (length + 4).next_multiple_of(64);
     }
-    Ok(result)
+    RbPackets {
+        packets: result,
+        malformed: false,
+    }
 }
 
 /// One RFH receive queue: a free list the host posts buffers onto, a used
@@ -133,6 +150,7 @@ pub struct ReceiveQueue {
     write: usize,
     advertised: usize,
     tags: Vec<u16>,
+    malformed_rbs: u64,
 }
 
 impl ReceiveQueue {
@@ -157,6 +175,7 @@ impl ReceiveQueue {
             write: 0,
             advertised: 0,
             tags: vec![0; depth],
+            malformed_rbs: 0,
         };
         // One descriptor remains empty to distinguish full from empty.
         for _ in 0..depth - 1 {
@@ -172,6 +191,12 @@ impl ReceiveQueue {
     /// one descriptor kept empty); `depth - 1` buffers are posted.
     pub fn depth(&self) -> usize {
         self.depth
+    }
+
+    /// RBs dropped for a malformed packet length, Linux-style: the
+    /// buffer is skipped and draining continues with the next RB.
+    pub fn malformed_rbs(&self) -> u64 {
+        self.malformed_rbs
     }
 
     fn restock(&mut self, index: usize) {
@@ -271,8 +296,13 @@ impl ReceiveQueue {
             }
             if !buffer.discard {
                 // Complete packet copies precede any restock/doorbell.
-                let mut copied =
-                    packets(&self.buffers[buffer.buffer_index].as_slice()[..RX_BUFFER_BYTES])?;
+                // A malformed RB is dropped and counted, never fatal:
+                // Linux breaks out of the per-RB loop and moves on.
+                let rb = packets(&self.buffers[buffer.buffer_index].as_slice()[..RX_BUFFER_BYTES]);
+                if rb.malformed {
+                    self.malformed_rbs = self.malformed_rbs.wrapping_add(1);
+                }
+                let mut copied = rb.packets;
                 for packet in &mut copied {
                     packet.receive_queue = self.id;
                 }
