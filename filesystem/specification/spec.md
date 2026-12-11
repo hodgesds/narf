@@ -4096,8 +4096,8 @@ there are no tasks (`ESRCH`).
 
 `pagemap`, `clear_refs` and `smaps` are `memory/`'s `page_views`, `clear_refs` and
 `mem_size_stats` (`procfs::task_mmu`). `smaps` has no `ProtectionKey:` line: NARF
-keeps no key per mapping. In `sched` the load averages (`se.avg.*`) and the NUMA
-fault counts are 0; NARF tracks neither. `FileOps::is_shmem()` says that a file's
+keeps no key per mapping. `sched` has the load averages of the scheduler's `pelt` and what
+NUMA balancing counted (`numa_faults`). `FileOps::is_shmem()` says that a file's
 pages are shared memory, for `RssShmem`.
 
 ## 4. Invariants & safety properties

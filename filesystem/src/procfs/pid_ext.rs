@@ -716,9 +716,8 @@ fn load_weight(priority: &super::ProcPriority) -> u64 {
 /// `CONFIG_SCHED_CLASS_EXT`, which NARF is without (`sched_setattr` refuses
 /// them too).
 ///
-/// LINUX-GAP: `se.avg.*` and the NUMA fault counts read 0. NARF's scheduler
-/// balances by queue length and wake history, and has neither per-entity load
-/// tracking nor fault counts per node to read.
+/// `se.avg` is up to date for a running task, where Linux shows what its last
+/// tick left.
 fn render_sched(pid: u64, task: u64) -> String {
     let sched = super::hook_sched_snapshot(task);
     let threads = task_info(pid, super::TaskInfoQuery::Stat).map_or(1, |info| info.num_threads);
@@ -742,20 +741,27 @@ fn render_sched(pid: u64, task: u64) -> String {
     time(&mut s, "se.vruntime", sched.vruntime_ns);
     time(&mut s, "se.sum_exec_runtime", sched.run_ns);
     let switches = sched.voluntary_switches + sched.involuntary_switches;
+    let load = &sched.load;
+    let weight = load_weight(priority);
+    let average = |sum: u64| sum / u64::from(load.divider.max(1));
     for (name, value) in [
         ("se.nr_migrations", sched.migrations),
         ("nr_switches", switches),
         ("nr_voluntary_switches", sched.voluntary_switches),
         ("nr_involuntary_switches", sched.involuntary_switches),
-        ("se.load.weight", load_weight(priority)),
-        ("se.avg.load_sum", 0),
-        ("se.avg.runnable_sum", 0),
-        ("se.avg.util_sum", 0),
-        ("se.avg.load_avg", 0),
-        ("se.avg.runnable_avg", 0),
-        ("se.avg.util_avg", 0),
-        ("se.avg.last_update_time", 0),
-        ("se.avg.util_est", 0),
+        ("se.load.weight", weight),
+        ("se.avg.load_sum", u64::from(load.load_sum)),
+        ("se.avg.runnable_sum", u64::from(load.runnable_sum)),
+        ("se.avg.util_sum", u64::from(load.util_sum)),
+        // `se_weight`: without `scale_load`.
+        (
+            "se.avg.load_avg",
+            average((weight >> 10) * u64::from(load.load_sum)),
+        ),
+        ("se.avg.runnable_avg", average(u64::from(load.runnable_sum))),
+        ("se.avg.util_avg", average(u64::from(load.util_sum))),
+        ("se.avg.last_update_time", load.last_update_ns),
+        ("se.avg.util_est", u64::from(load.util_est)),
     ] {
         count(&mut s, name, value as i64);
     }
@@ -770,15 +776,28 @@ fn render_sched(pid: u64, task: u64) -> String {
     let start = narf_time::monotonic_ns();
     let delta = narf_time::monotonic_ns().saturating_sub(start);
     count(&mut s, "clock-delta", delta as i64);
-    count(&mut s, "mm->numa_scan_seq", 0);
-    count(&mut s, "numa_pages_migrated", 0);
-    count(&mut s, "numa_preferred_nid", -1);
-    count(&mut s, "total_numa_faults", 0);
-    let _ = writeln!(s, "current_node={}, numa_group_id=0", sched.node);
+    // `sched_show_numa`.
+    let numa = &sched.numa;
+    if let Some(seq) = numa.scan_seq {
+        count(&mut s, "mm->numa_scan_seq", seq as i64);
+    }
+    count(&mut s, "numa_pages_migrated", numa.pages_migrated as i64);
+    let preferred = numa.preferred_node.map_or(-1, |node| node as i64);
+    count(&mut s, "numa_preferred_nid", preferred);
+    count(&mut s, "total_numa_faults", numa.total_faults as i64);
+    let _ = writeln!(
+        s,
+        "current_node={}, numa_group_id={}",
+        sched.node, numa.group
+    );
     for node in 0..sched.nodes {
+        let on_node = |faults: &[[u64; 2]]| faults.get(node).copied().unwrap_or_default();
+        let [shared, private] = on_node(&numa.faults);
+        let [group_shared, group_private] = on_node(&numa.group_faults);
         let _ = writeln!(
             s,
-            "numa_faults node={node} task_private=0 task_shared=0 group_private=0 group_shared=0"
+            "numa_faults node={node} task_private={private} task_shared={shared} \
+             group_private={group_private} group_shared={group_shared}"
         );
     }
     s
@@ -1984,7 +2003,24 @@ fn test_sched_snapshot(_pid: u64) -> super::ProcSchedSnapshot {
             nice: -10,
             ..Default::default()
         },
-        nodes: 1,
+        nodes: 2,
+        load: super::ProcLoad {
+            load_sum: 30016,
+            runnable_sum: 29_611_016,
+            util_sum: 21_441_156,
+            divider: 47406,
+            last_update_ns: 8_000_000,
+            util_est: 959,
+        },
+        numa: super::ProcNuma {
+            scan_seq: Some(6),
+            pages_migrated: 4,
+            preferred_node: Some(1),
+            total_faults: 12,
+            group: 77,
+            faults: alloc::vec![[1, 2], [4, 5]],
+            group_faults: alloc::vec![[6, 7], [8, 9]],
+        },
         // `read(fd=4, buf=0x1000, count=0x200)` parked at sp/pc.
         wait_site: None,
         syscall: Some([0, 4, 0x1000, 0x200, 0, 0, 0, 0x7fff_f000, 0x0040_1000]),
@@ -2017,13 +2053,29 @@ fn smoke_sched_files_report_the_tasks_accounting() -> TestResult {
         ("policy", "0"),
         ("prio", "110"),
         ("se.slice", "2800000"),
+        ("se.avg.load_sum", "30016"),
+        ("se.avg.runnable_sum", "29611016"),
+        ("se.avg.util_sum", "21441156"),
+        ("se.avg.load_avg", "6045"),
+        ("se.avg.runnable_avg", "624"),
+        ("se.avg.util_avg", "452"),
+        ("se.avg.last_update_time", "8000000"),
+        ("se.avg.util_est", "959"),
+        ("mm->numa_scan_seq", "6"),
+        ("numa_pages_migrated", "4"),
+        ("numa_preferred_nid", "1"),
+        ("total_numa_faults", "12"),
     ] {
         let line = alloc::format!("{name:<45}:{value:>21}");
         if !sched.lines().any(|have| have == line) {
             return TestResult::Fail("sched lacks one of the task's counters");
         }
     }
-    if !sched.contains("\ncurrent_node=0, numa_group_id=0\nnuma_faults node=0 task_private=0") {
+    if !sched.ends_with(
+        "\ncurrent_node=0, numa_group_id=77\n\
+         numa_faults node=0 task_private=2 task_shared=1 group_private=7 group_shared=6\n\
+         numa_faults node=1 task_private=5 task_shared=4 group_private=9 group_shared=8\n",
+    ) {
         return TestResult::Fail("sched should end with the NUMA state");
     }
     if wchan != "read" {

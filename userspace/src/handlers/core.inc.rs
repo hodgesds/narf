@@ -9881,10 +9881,22 @@ static INTERLEAVE_INDEX_TABLE: narf_lib::sync::IrqSafeSpinLock<
 /// thread shares one. Keeping it per task made each thread of a process
 /// walk the same address space independently, so an N-thread process
 /// sampled the same pages N times over and no thread's progress advanced
-/// any other's.
+/// any other's. The number of passes it has made and who touched the sampled
+/// pages go with it.
 static NUMA_SCAN_CURSOR: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, u64>>,
+    Option<alloc::collections::BTreeMap<u64, crate::numa_faults::Scan>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Change the scan of an address space, which starts at the floor.
+fn with_numa_scan<R>(scope: u64, f: impl FnOnce(&mut crate::numa_faults::Scan) -> R) -> R {
+    f(NUMA_SCAN_CURSOR
+        .lock()
+        .get_or_insert_with(alloc::collections::BTreeMap::new)
+        .entry(scope)
+        .or_insert(crate::numa_faults::Scan::at(
+            AddressSpace::USER_FIXED_FLOOR,
+        )))
+}
 
 /// When this task next samples a page, keyed by TASK.
 ///
@@ -9907,21 +9919,13 @@ fn ensure_numa_balance_state(task: u64) {
         .lock()
         .get_or_insert_with(alloc::collections::BTreeMap::new)
         .insert(task, NUMA_TICKS_PROMPT);
-    // The cursor belongs to the address space, and a scope that has never
-    // been scanned starts at the floor.
-    NUMA_SCAN_CURSOR
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .entry(mbind_scope())
-        .or_insert(AddressSpace::USER_FIXED_FLOOR);
+    // The cursor belongs to the address space.
+    with_numa_scan(mbind_scope(), |_| ());
 }
 
 fn start_numa_balance_range(task: u64, cursor: u64) {
     ensure_numa_balance_state(task);
-    NUMA_SCAN_CURSOR
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(mbind_scope(), cursor & !0xFFF);
+    with_numa_scan(mbind_scope(), |scan| scan.cursor = cursor & !0xFFF);
 }
 
 /// Retire an address space's scan cursor, alongside its `mbind` ranges.
@@ -9985,16 +9989,58 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     let policy = resolve_policy(task, va);
     let allowed = narf_scheduler::task_mems_allowed(task);
     let targets = mpol_effective_nodemask(policy, allowed);
-    let local = numa_node_for_cpu(narf_lib::percpu::current_cpu() as u32) as usize;
+    let cpu = narf_lib::percpu::current_cpu() as u32;
+    let local = numa_node_for_cpu(cpu) as usize;
+    let node = || {
+        let (perms, phys) = as_ref.page_backing(page)?;
+        (phys.raw() != 0).then(|| (perms, numa_node_for_phys(phys.raw()) as usize))
+    };
+    let before = node();
     if policy.mode & MPOL_F_NUMA_BALANCING != 0 && (targets >> local) & 1 != 0 {
         // SAFETY: the sampled page belongs to the active address space and
         // remains resident/owned while its leaf is temporarily absent.
         let _ = unsafe { as_ref.migrate_page_to_node(page, local) };
     }
+    if let (Some((_, before)), Some((perms, node))) = (before, node()) {
+        let (last, passes) = with_numa_scan(as_ref.identity(), |scan| {
+            (scan.touch(page.as_u64(), task, cpu), scan.passes)
+        });
+        let touch = crate::numa_faults::Touch {
+            node,
+            migrated: node != before,
+            last: last.map(|(task, _)| task),
+            running: last.map_or(0, |(_, cpu)| narf_scheduler::dbg_cpu_current_task(cpu as usize)),
+            passes,
+            writable: perms.contains(narf_memory::RegionPerms::WRITE),
+        };
+        crate::task::with_task_local(task, |t| {
+            let visible = task_to_linux_tid_raw(task).unwrap_or(task);
+            t.numa.fault(task, visible, &touch, numa_nearest_with_cpus);
+        });
+    }
     // migrate_page_to_node's already-local fast path intentionally does not
     // rewrite a leaf. Always remap, also providing rollback after ENOMEM.
     // SAFETY: the hint record proves this active AS retains the page backing.
     unsafe { as_ref.remap_page(page) }.is_ok()
+}
+
+/// `mm->numa_scan_seq`.
+fn numa_scan_passes(scope: u64) -> u64 {
+    (NUMA_SCAN_CURSOR.lock().as_ref())
+        .and_then(|scans| scans.get(&scope))
+        .map_or(0, |scan| scan.passes)
+}
+
+/// `numa_nearest_node(node, N_CPU)`.
+fn numa_nearest_with_cpus(node: usize) -> usize {
+    extern "Rust" {
+        fn narf_node_distance(from: u32, to: u32) -> u32;
+    }
+    (0..narf_lib::smp::online_count())
+        .map(numa_node_for_cpu)
+        // SAFETY: narf-frame provides the `#[no_mangle]` definition.
+        .min_by_key(|&near| (near as usize != node, unsafe { narf_node_distance(node as u32, near) }))
+        .map_or(node, |near| near as usize)
 }
 
 /// Allocation-free periodic sampler called on timer return to user mode.
@@ -10040,17 +10086,13 @@ pub fn numa_balance_tick() {
         return;
     };
     let scope = as_ref.identity();
-    let cursor = NUMA_SCAN_CURSOR
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .get(&scope)
-        .copied()
-        .unwrap_or(AddressSpace::USER_FIXED_FLOOR);
-    let mut next = cursor;
+    let mut next = with_numa_scan(scope, |scan| scan.cursor);
     for _ in 0..SEARCH_BUDGET {
         let candidate = as_ref
             .next_numa_hint_candidate(VirtAddr::new(next))
             .or_else(|| {
+                // `reset_ptenuma_scan`.
+                with_numa_scan(scope, |scan| scan.passes += 1);
                 as_ref.next_numa_hint_candidate(VirtAddr::new(AddressSpace::USER_FIXED_FLOOR))
             });
         let Some(candidate) = candidate else {
@@ -10064,17 +10106,11 @@ pub fn numa_balance_tick() {
         // SAFETY: candidate was obtained from this live AS's resident table;
         // the method revalidates it under the region lock.
         if unsafe { as_ref.protect_numa_hint_page(candidate) }.unwrap_or(false) {
-            NUMA_SCAN_CURSOR
-                .lock()
-                .get_or_insert_with(alloc::collections::BTreeMap::new)
-                .insert(scope, next);
+            with_numa_scan(scope, |scan| scan.cursor = next);
             return;
         }
     }
-    NUMA_SCAN_CURSOR
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(scope, next);
+    with_numa_scan(scope, |scan| scan.cursor = next);
     // Continue the bounded walk on the next tick until it reaches an
     // eligible policy range; the long interval begins only after a page has
     // actually been sampled. Pacing is this task's, so only this task
@@ -10266,6 +10302,15 @@ pub(crate) fn numa_fork(parent_task: u64, child_task: u64) {
             }
         }
     }
+    let (Some(parent), Some(child)) = (
+        crate::task::task_get(parent_task),
+        crate::task::task_get(child_task),
+    ) else {
+        return;
+    };
+    if Arc::ptr_eq(&parent.process_cputime, &child.process_cputime) {
+        child.numa.start_thread(&parent.numa);
+    }
 }
 
 /// Test accessor: the policy stored for `task`, as (mode, nodemask,
@@ -10426,7 +10471,8 @@ pub fn __test_numa_scan_cursor(scope: u64) -> Option<u64> {
     NUMA_SCAN_CURSOR
         .lock()
         .as_ref()
-        .and_then(|m| m.get(&scope).copied())
+        .and_then(|m| m.get(&scope))
+        .map(|scan| scan.cursor)
 }
 
 /// Test accessor: the scope the scan cursor would be recorded under now.
@@ -16515,6 +16561,7 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     });
     crate::seccomp::fork(task, leader);
     numa_fork(task, leader);
+    to.numa.take_over(&from.numa);
     mount_ns_inherit(task, leader);
     #[cfg(feature = "container")]
     crate::namespaces::inherit_into_child(task, leader);

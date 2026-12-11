@@ -140,6 +140,7 @@ pub struct Task {
     pub(crate) cpu_timers: Arc<crate::cpu_timer::CpuTimers>,
     pub(crate) storage_io: Arc<narf_block::stats::ProcessStorageIo>,
     pub(crate) io_group: Arc<crate::io_accounting::ProcessIoGroup>,
+    pub(crate) numa: crate::numa_faults::TaskNuma,
     /// This task's read/write bytes and syscall attempts. Current-task
     /// updates borrow the published owner; remote procfs reads use atomics.
     pub(crate) io_accounting: Arc<crate::io_accounting::TaskIoCounters>,
@@ -309,6 +310,7 @@ impl Task {
             )),
             io_accounting: io_group.join(),
             io_group,
+            numa: Default::default(),
             hung_last_switch_count: AtomicU64::new(0),
             hung_last_switch_ns: AtomicU64::new(0),
             fork_sequence: AtomicU64::new(0),

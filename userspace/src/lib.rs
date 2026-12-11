@@ -83,6 +83,7 @@ pub mod mqueue;
 #[cfg(feature = "container")]
 pub mod namespaces;
 pub mod network_daemon;
+mod numa_faults;
 pub mod oom;
 pub mod perf_event;
 pub mod pid_idr;
