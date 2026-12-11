@@ -715,6 +715,8 @@ struct RegFrame {
     ret: Option<SyscallReturn>,
     /// The thread runs an i386 program.
     ia32: bool,
+    /// The FP/SIMD state the frame holds, if any (arm64's trap frame does).
+    fp: alloc::vec::Vec<u8>,
 }
 
 impl RegFrame {
@@ -805,6 +807,20 @@ impl TrapContext for RegFrame {
     }
     fn in_compat_mode(&self) -> bool {
         self.ia32
+    }
+    fn user_fp_state(&self, out: &mut crate::syscall::UserFpBytes) -> bool {
+        if self.fp.len() != out.len() {
+            return false;
+        }
+        out.copy_from_slice(&self.fp);
+        true
+    }
+    fn set_user_fp_state(&mut self, src: &crate::syscall::UserFpBytes) -> bool {
+        if self.fp.len() != src.len() {
+            return false;
+        }
+        self.fp.copy_from_slice(src);
+        true
     }
 }
 
@@ -1922,3 +1938,114 @@ fn smoke_abi_ptrace_arch_prctl() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_arch_prctl);
+
+/// The arm64 regsets: `NT_PRFPREG` is `user_fpsimd_state` of the FP/SIMD
+/// state the trap frame holds, written back into it when the thread leaves
+/// the stop (`fpr_get`/`fpr_set`); `NT_ARM_TLS` is TPIDR_EL0 and a zero
+/// TPIDR2_EL0; `NT_ARM_SYSTEM_CALL` the system call the thread makes
+/// (`system_call_set`); `NT_ARM_PAC_MASK` the PAC bits of a user address,
+/// with no `set`. The SVE, SME, FPMR, POE, GCS and tagged-address regsets are
+/// EINVAL, as on a CPU or kernel without them, and so are PEEKMTETAGS of
+/// memory without tags.
+#[cfg(not(target_arch = "x86_64"))]
+fn smoke_abi_ptrace_arm64_regsets() -> TestResult {
+    use crate::ptrace::{Entry, PTRACE_PEEKMTETAGS};
+    const NT_PRFPREG: u64 = 2;
+    const NT_ARM_TLS: u64 = 0x401;
+    const NT_ARM_SYSTEM_CALL: u64 = 0x404;
+    const NT_ARM_SVE: u64 = 0x405;
+    const NT_ARM_PAC_MASK: u64 = 0x406;
+    const NT_ARM_TAGGED_ADDR_CTRL: u64 = 0x409;
+    const NT_ARM_ZA: u64 = 0x40c;
+    const NT_ARM_FPMR: u64 = 0x40e;
+    const NT_ARM_POE: u64 = 0x40f;
+    let (nr, other) = CALLS;
+    with_tracee(|| {
+        trap_seized(PTRACE_O_TRACESYSGOOD)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(nr, 0);
+        frame.fp = alloc::vec![0u8; crate::syscall::USER_FP_BYTES];
+        frame.fp[..16].copy_from_slice(&[0x11; 16]);
+        frame.fp[512..520].copy_from_slice(&0x0300_0000u64.to_ne_bytes()); // fpcr
+        frame.fp[520..528].copy_from_slice(&0x1fu64.to_ne_bytes()); // fpsr
+        enter(&mut frame, nr)?;
+        let mut st = [0u8; 528];
+        let w32 =
+            |b: &[u8], at: usize| u32::from_ne_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        if getregset(NT_PRFPREG, &mut st) != (Some(0), 528)
+            || st[..16] != [0x11; 16]
+            || w32(&st, 512) != 0x1f
+            || w32(&st, 516) != 0x0300_0000
+        {
+            return Err("NT_PRFPREG is not user_fpsimd_state of the trap's FP/SIMD state");
+        }
+        st[16..32].copy_from_slice(&[0x22; 16]);
+        if setregset(NT_PRFPREG, &st[..32]) != (Some(0), 32) {
+            return Err("a part of NT_PRFPREG could not be written");
+        }
+        let mut tls = [0u8; 16];
+        if getregset(NT_ARM_TLS, &mut tls) != (Some(0), 16) || tls[8..] != [0; 8] {
+            return Err("NT_ARM_TLS is not TPIDR_EL0 and a zero TPIDR2_EL0");
+        }
+        let mut sc = [0u8; 4];
+        if getregset(NT_ARM_SYSTEM_CALL, &mut sc) != (Some(0), 4) || w32(&sc, 0) != nr as u32 {
+            return Err("NT_ARM_SYSTEM_CALL is not the system call");
+        }
+        if setregset(NT_ARM_SYSTEM_CALL, &(other as u32).to_ne_bytes()) != (Some(0), 4) {
+            return Err("NT_ARM_SYSTEM_CALL could not be written");
+        }
+        let mut big = [0u8; 4096];
+        for note in [
+            NT_ARM_SVE,
+            NT_ARM_ZA,
+            NT_ARM_FPMR,
+            NT_ARM_POE,
+            NT_ARM_TAGGED_ADDR_CTRL,
+        ] {
+            if getregset(note, &mut big[..16]).0 != Some(EINVAL) {
+                return Err("a regset of a feature NARF has not is not EINVAL");
+            }
+        }
+        let paca = crate::hwcap::hwcaps().0 & (1 << 30) != 0;
+        let mut mask = [0u8; 16];
+        match getregset(NT_ARM_PAC_MASK, &mut mask) {
+            (Some(0), 16) if paca && mask[..8] == 0x007f_0000_0000_0000u64.to_ne_bytes() => {}
+            (Some(e), _) if !paca && e == EINVAL => {}
+            _ => return Err("NT_ARM_PAC_MASK is not the PAC bits of a 48-bit address"),
+        }
+        if paca && setregset(NT_ARM_PAC_MASK, &mask).0 != Some(EOPNOTSUPP) {
+            return Err("NT_ARM_PAC_MASK has a set");
+        }
+        let mte = crate::hwcap::hwcaps().1 & (1 << 18) != 0;
+        let mut tags = [0u8; 16];
+        let mut iov = [tags.as_mut_ptr() as u64, 16];
+        if ptrace(
+            PTRACE_PEEKMTETAGS,
+            SIB_TID,
+            0x40_0000,
+            iov.as_mut_ptr() as u64,
+        ) != Some(EIO)
+        {
+            return Err("PTRACE_PEEKMTETAGS of memory without tags is not EIO");
+        }
+        iov[1] = 0;
+        let empty = ptrace(
+            PTRACE_PEEKMTETAGS,
+            SIB_TID,
+            0x40_0000,
+            iov.as_mut_ptr() as u64,
+        );
+        if empty != Some(if mte { EFAULT } else { EIO }) {
+            return Err("PTRACE_PEEKMTETAGS of no bytes is not as Linux has it");
+        }
+        if leave_entry(&mut frame, nr, PTRACE_SYSCALL)? != Entry::Run(other)
+            || frame.fp[16..32] != [0x22; 16]
+            || frame.fp[..16] != [0x11; 16]
+        {
+            return Err("the thread did not leave the stop with the regsets written");
+        }
+        Ok(())
+    })
+}
+#[cfg(not(target_arch = "x86_64"))]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_arm64_regsets);

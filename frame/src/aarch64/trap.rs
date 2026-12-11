@@ -993,6 +993,39 @@ impl<'a> TrapContext for Aarch64TrapContext<'a> {
         true
     }
 
+    fn user_fp_state(&self, out: &mut narf_userspace::syscall::UserFpBytes) -> bool {
+        // A user frame only: a kernel one holds no thread's FP/SIMD state.
+        if (self.frame.spsr & 0xF) != 0 {
+            return false;
+        }
+        // SAFETY: `user_fp` is an initialised 528-byte `UserFpState`, which
+        // the vector entry saved and the return restores; `out` is as long.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.frame.user_fp.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+            );
+        }
+        true
+    }
+
+    fn set_user_fp_state(&mut self, src: &narf_userspace::syscall::UserFpBytes) -> bool {
+        if (self.frame.spsr & 0xF) != 0 {
+            return false;
+        }
+        // SAFETY: as above; every bit pattern of the Q registers, FPCR and
+        // FPSR is one the return may load (their RES0 bits are ignored).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                self.frame.user_fp.as_mut_ptr(),
+                src.len(),
+            );
+        }
+        true
+    }
+
     fn returning_to_user(&self) -> bool {
         // SPSR_EL1 M[3:0] encodes the exception level + stack-pointer
         // selection on eret. EL0t (AArch64 EL0 with SP_EL0) = 0b0000.

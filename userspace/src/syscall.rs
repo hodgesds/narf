@@ -171,6 +171,21 @@ pub trait TrapContext {
         false
     }
 
+    /// The user FP/SIMD state this context returns with, where the trap
+    /// frame holds it (AArch64: Q0..Q31, then FPCR and FPSR as 64-bit
+    /// words, 528 bytes): what a tracer reads of a stopped thread. `false`
+    /// where it is not in the frame (x86_64 keeps it in the task's FPU area).
+    fn user_fp_state(&self, _out: &mut UserFpBytes) -> bool {
+        false
+    }
+
+    /// Make `src` (as [`TrapContext::user_fp_state`] gives it) the user
+    /// FP/SIMD state this context returns with: a tracer's write. `false`,
+    /// with nothing changed, where the frame holds none or is not a user one.
+    fn set_user_fp_state(&mut self, _src: &UserFpBytes) -> bool {
+        false
+    }
+
     /// Which i386 entry point an `in_ia32_syscall()` call came through, where
     /// one native handler serves several with different user layouts —
     /// Linux's `clock_gettime32` vs `clock_gettime`, or `fcntl64`'s
@@ -181,6 +196,13 @@ pub trait TrapContext {
         Ia32Abi::default()
     }
 }
+
+/// Bytes of the user FP/SIMD state a trap frame may hold
+/// ([`TrapContext::user_fp_state`]): AArch64's 32 Q registers, FPCR, FPSR.
+pub const USER_FP_BYTES: usize = 528;
+
+/// The user FP/SIMD state of [`TrapContext::user_fp_state`].
+pub type UserFpBytes = [u8; 528];
 
 /// Implement the [`TrapContext`] methods a wrapping context leaves alone by
 /// forwarding them to `self.$inner`: every method but `args`, `set_return`
@@ -245,6 +267,12 @@ macro_rules! forward_trap_context {
         }
         fn in_compat_mode(&self) -> bool {
             self.$inner.in_compat_mode()
+        }
+        fn user_fp_state(&self, out: &mut $crate::syscall::UserFpBytes) -> bool {
+            self.$inner.user_fp_state(out)
+        }
+        fn set_user_fp_state(&mut self, src: &$crate::syscall::UserFpBytes) -> bool {
+            self.$inner.set_user_fp_state(src)
         }
     };
 }

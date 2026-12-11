@@ -118,6 +118,10 @@ pub const PTRACE_GET_THREAD_AREA: u64 = 25;
 pub const PTRACE_SET_THREAD_AREA: u64 = 26;
 /// The FS and GS bases (`do_arch_prctl_64`).
 pub const PTRACE_ARCH_PRCTL: u64 = 30;
+/// arm64: the MTE tags of the tracee's memory (`mte_ptrace_copy_tags`).
+pub const PTRACE_PEEKMTETAGS: u64 = 33;
+/// arm64: write MTE tags.
+pub const PTRACE_POKEMTETAGS: u64 = 34;
 pub const PTRACE_GETREGSET: u64 = 0x4204;
 pub const PTRACE_SETREGSET: u64 = 0x4205;
 /// Attach without stopping the tracee, which then reports its group stops
@@ -422,9 +426,15 @@ pub struct Tracee {
     /// The tracer wrote the saved state: it goes back into the frame the
     /// thread returns through.
     written: bool,
-    /// The segment state of its trap (x86_64).
-    #[cfg(target_arch = "x86_64")]
+    /// The thread state of its trap the saved state has not: segments
+    /// (x86_64), the thread pointer (arm64).
     segs: Segs,
+    /// The FP/SIMD state of its trap, where the trap frame holds it (arm64),
+    /// and whether the tracer wrote it.
+    #[cfg(not(target_arch = "x86_64"))]
+    fp: Option<alloc::boxed::Box<[u8; crate::syscall::USER_FP_BYTES]>>,
+    #[cfg(not(target_arch = "x86_64"))]
+    fp_written: bool,
     /// `TIF_SINGLESTEP`: PTRACE_SINGLESTEP resumed it.
     stepping: bool,
     /// `SYSCALL_WORK_SYSCALL_EMU`: PTRACE_SYSEMU resumed it. Its system calls
@@ -533,6 +543,48 @@ impl Segs {
 }
 
 mod regset;
+
+/// The thread state of an arm64 trap that its saved state has not:
+/// `thread.uw.tp_value` (TPIDR_EL0). The thread reads it when it traps and
+/// loads what a tracer wrote when it leaves the trap.
+#[cfg(not(target_arch = "x86_64"))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Segs {
+    pub(crate) tp_value: u64,
+    /// A tracer changed it.
+    pub(crate) written: bool,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+impl Segs {
+    /// The running thread's.
+    fn current(_ctx: &dyn TrapContext) -> Self {
+        let tp_value: u64;
+        // SAFETY: TPIDR_EL0 is readable at EL1 without side effects; the
+        // running thread's own.
+        unsafe {
+            core::arch::asm!(
+                "mrs {v}, tpidr_el0",
+                v = out(reg) tp_value,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        Segs {
+            tp_value,
+            written: false,
+        }
+    }
+
+    /// Load it into the running thread, which leaves its trap.
+    fn load(self) {
+        // SAFETY: TPIDR_EL0 is writable at EL1 and is the user thread
+        // pointer only; the running thread's own.
+        unsafe { narf_scheduler::set_user_tls_base(self.tp_value) };
+        if narf_scheduler::stackful::user_own_stack_enabled() {
+            narf_scheduler::stackful::set_current_user_tls_base(self.tp_value);
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct PtraceRegistry {
@@ -896,21 +948,18 @@ fn save_user_state(ctx: &dyn TrapContext, task: u64) {
 /// returns through, and the segment state into the CPU. Returns the trap's
 /// view, before and after the tracer.
 fn take_trap_regs(ctx: &mut dyn TrapContext, task: u64, key: u64) -> TrapRegs {
-    let Some((regs, written)) = with_row(key, |row| {
+    let Some((regs, (written, fp))) = with_row(key, |row| {
         let regs = TrapRegs {
             at_stop: row.at_stop,
             view: row.view,
-            #[cfg(target_arch = "x86_64")]
             segs: row.segs,
         };
         let written = core::mem::take(&mut row.written);
-        #[cfg(target_arch = "x86_64")]
-        {
-            row.segs.written = false;
-        }
+        row.segs.written = false;
+        let fp = take_trap_fp(row);
         row.view = RegView::USER;
         row.at_stop = RegView::USER;
-        (regs, written)
+        (regs, (written, fp))
     }) else {
         return TrapRegs::default();
     };
@@ -929,11 +978,32 @@ fn take_trap_regs(ctx: &mut dyn TrapContext, task: u64, key: u64) -> TrapRegs {
         }
     }
     // Only a thread in user mode has its own: the test harness runs none.
-    #[cfg(target_arch = "x86_64")]
     if regs.segs.written && crate::user_task::current_user_task().is_some() {
         regs.segs.load();
     }
+    if let Some(fp) = fp {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = ctx.set_user_fp_state(&fp);
+        #[cfg(target_arch = "x86_64")]
+        match fp {}
+    }
     regs
+}
+
+/// The FP/SIMD state a tracer wrote in a trap, which goes back into the
+/// frame the thread returns through: arm64, where the frame holds it. On
+/// x86_64 it is in the task's FPU area, which the tracer wrote in place.
+#[cfg(not(target_arch = "x86_64"))]
+fn take_trap_fp(
+    row: &mut Tracee,
+) -> Option<alloc::boxed::Box<[u8; crate::syscall::USER_FP_BYTES]>> {
+    let fp = row.fp.take();
+    core::mem::take(&mut row.fp_written).then_some(fp).flatten()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn take_trap_fp(_row: &mut Tracee) -> Option<core::convert::Infallible> {
+    None
 }
 
 /// The registers of a trap, as it showed them and as its tracer left them.
@@ -941,7 +1011,6 @@ fn take_trap_regs(ctx: &mut dyn TrapContext, task: u64, key: u64) -> TrapRegs {
 pub(crate) struct TrapRegs {
     pub(crate) at_stop: RegView,
     pub(crate) view: RegView,
-    #[cfg(target_arch = "x86_64")]
     pub(crate) segs: Segs,
 }
 
@@ -990,8 +1059,13 @@ pub(crate) fn ptrace_stop(
     // The registers, before the tracer can see the trap and read them.
     save_user_state(ctx, task);
     let view = RegView::of(ctx, at);
-    #[cfg(target_arch = "x86_64")]
     let segs = Segs::current(ctx);
+    // The FP/SIMD state, where the trap frame holds it.
+    #[cfg(not(target_arch = "x86_64"))]
+    let fp = {
+        let mut fp = alloc::boxed::Box::new([0u8; crate::syscall::USER_FP_BYTES]);
+        ctx.user_fp_state(&mut fp).then_some(fp)
+    };
     let event_stop = code >> 8 == PTRACE_EVENT_STOP;
     let entered = {
         let mut g = PTRACE_STATE.lock();
@@ -1007,9 +1081,11 @@ pub(crate) fn ptrace_stop(
         row.view = view;
         row.at_stop = view;
         row.written = false;
-        #[cfg(target_arch = "x86_64")]
+        row.segs = segs;
+        #[cfg(not(target_arch = "x86_64"))]
         {
-            row.segs = segs;
+            row.fp = fp;
+            row.fp_written = false;
         }
         (row.tracer, last, wakes)
     };
@@ -2292,6 +2368,8 @@ fn ptrace_request(
         PTRACE_SET_THREAD_AREA => regset::set_thread_area(pid, addr, data),
         #[cfg(target_arch = "x86_64")]
         PTRACE_ARCH_PRCTL => regset::arch_prctl(pid, data, addr),
+        #[cfg(not(target_arch = "x86_64"))]
+        PTRACE_PEEKMTETAGS | PTRACE_POKEMTETAGS => regset::mte_tags(data),
         PTRACE_GETREGSET => ptrace_getregset(pid, addr, data),
         PTRACE_SETREGSET => ptrace_setregset(pid, addr, data),
         PTRACE_INTERRUPT => {

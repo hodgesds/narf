@@ -1750,6 +1750,20 @@ PTRACE_ARCH_PRCTL the FS and GS bases (a set makes the selector 0, `EPERM`
 past user space, other options `EINVAL`). There is no `NT_X86_SHSTK`: NARF has
 no user shadow stacks. The thread loads its TLS descriptors, PKRU and FP/SIMD
 image as the tracer left them when it leaves the stop.
+
+The arm64 view has `NT_PRSTATUS`, `NT_PRFPREG` (`user_fpsimd_state` of the
+FP/SIMD state the trap frame holds, written back into the frame when the
+thread leaves the stop), `NT_ARM_TLS` (TPIDR_EL0 and a zero TPIDR2_EL0),
+`NT_ARM_SYSTEM_CALL` (the system call the thread makes, an int),
+`NT_ARM_PAC_MASK` (bits 48..54, no `set`) and `NT_ARM_PAC_ENABLED_KEYS` (no
+key: NARF enables none for EL0, and refuses to enable one, `EINVAL`), both
+`EINVAL` on a CPU without address authentication. `NT_ARM_SVE`, `SSVE`, `ZA`,
+`ZT`, `FPMR`, `POE` and `GCS` are `EINVAL`, as on a CPU without them; NARF has
+no tagged-address ABI and no per-task PAC keys, so `NT_ARM_TAGGED_ADDR_CTRL`
+and the key regsets are `EINVAL` as in a kernel built without them.
+`PTRACE_PEEKMTETAGS`/`POKEMTETAGS` are `EIO` without MTE; with it, the iovec
+is read (`EFAULT`), a range of no bytes or past user space is `EFAULT`, and
+any other is `EIO`, as NARF makes no `PROT_MTE` mapping.
 Registers that a tracer writes in a trap (`PTRACE_SETREGS`, `PTRACE_POKEUSER`,
 `PTRACE_SETREGSET`) are the ones the thread goes on with: it loads them into
 the frame it returns through as it leaves the trap, on its own kernel stack or

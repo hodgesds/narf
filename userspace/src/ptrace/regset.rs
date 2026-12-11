@@ -680,29 +680,177 @@ pub(super) use x86::*;
 mod arm64 {
     use super::*;
 
+    pub(in crate::ptrace) const NT_ARM_TLS: u32 = 0x401;
+    pub(in crate::ptrace) const NT_ARM_SYSTEM_CALL: u32 = 0x404;
+    pub(in crate::ptrace) const NT_ARM_PAC_MASK: u32 = 0x406;
+    pub(in crate::ptrace) const NT_ARM_PAC_ENABLED_KEYS: u32 = 0x40a;
+    /// `sizeof(struct user_fpsimd_state)`: V0..V31, FPSR, FPCR, 8 reserved
+    /// bytes.
+    const FPSIMD_BYTES: usize = 528;
+    /// `HWCAP_PACA`: the CPU has address authentication.
+    const HWCAP_PACA: u64 = 1 << 30;
+
+    /// The regsets of Linux's `aarch64_regsets` that NARF has. The SVE, SME,
+    /// FPMR, POE and GCS ones answer EINVAL, as Linux does on a CPU without
+    /// the feature, and NARF has no tagged-address ABI and no per-task
+    /// pointer-authentication keys, which Linux builds without: EINVAL too.
     pub(in crate::ptrace) fn find(_pid: u64, note: u32) -> Option<Regset> {
-        match note {
-            NT_PRSTATUS_NOTE => Some(Regset {
-                note,
-                size: 8,
-                n: core::mem::size_of::<user_regs_struct>() / 8,
-            }),
-            _ => None,
-        }
+        let (size, n) = match note {
+            NT_PRSTATUS_NOTE => (8, core::mem::size_of::<user_regs_struct>() / 8),
+            NT_PRFPREG_NOTE => (4, FPSIMD_BYTES / 4),
+            NT_ARM_TLS => (8, 2),
+            NT_ARM_SYSTEM_CALL => (4, 1),
+            NT_ARM_PAC_MASK => (8, 2),
+            NT_ARM_PAC_ENABLED_KEYS => (8, 1),
+            _ => return None,
+        };
+        Some(Regset { note, size, n })
+    }
+
+    /// `system_supports_address_auth()`.
+    fn pauth() -> bool {
+        crate::hwcap::hwcaps().0 & HWCAP_PACA != 0
+    }
+
+    /// `user_fpsimd_state` of a trap's FP/SIMD image (Q0..Q31, then FPCR and
+    /// FPSR as 64-bit words).
+    fn fpsimd_of(fp: &[u8]) -> [u8; FPSIMD_BYTES] {
+        let mut out = [0u8; FPSIMD_BYTES];
+        out[..512].copy_from_slice(&fp[..512]);
+        out[512..516].copy_from_slice(&fp[520..524]); // fpsr
+        out[516..520].copy_from_slice(&fp[512..516]); // fpcr
+        out
+    }
+
+    /// The trap's FP/SIMD image of `user_fpsimd_state` `st`.
+    fn fp_of(st: &[u8]) -> [u8; crate::syscall::USER_FP_BYTES] {
+        let mut fp = [0u8; crate::syscall::USER_FP_BYTES];
+        fp[..512].copy_from_slice(&st[..512]);
+        fp[512..516].copy_from_slice(&st[516..520]);
+        fp[520..524].copy_from_slice(&st[512..516]);
+        fp
+    }
+
+    fn fp_image(pid: u64) -> Result<[u8; crate::syscall::USER_FP_BYTES], i64> {
+        with_row(pid, |row| {
+            row.fp
+                .as_deref()
+                .copied()
+                .unwrap_or([0; crate::syscall::USER_FP_BYTES])
+        })
+        .ok_or(ESRCH)
     }
 
     pub(in crate::ptrace) fn read(pid: u64, rs: Regset) -> Result<Vec<u8>, i64> {
-        match rs.note {
-            NT_PRSTATUS_NOTE => Ok(bytes_of(&get_tracee_regs(pid).ok_or(ESRCH)?).to_vec()),
-            _ => Err(EINVAL),
-        }
+        Ok(match rs.note {
+            NT_PRSTATUS_NOTE => bytes_of(&get_tracee_regs(pid).ok_or(ESRCH)?).to_vec(),
+            NT_PRFPREG_NOTE => fpsimd_of(&fp_image(pid)?).to_vec(),
+            // `tls_get`: TPIDR_EL0, and TPIDR2_EL0, which needs SME.
+            NT_ARM_TLS => {
+                let tp = with_row(pid, |row| row.segs.tp_value).ok_or(ESRCH)?;
+                let mut out = tp.to_ne_bytes().to_vec();
+                out.extend_from_slice(&[0; 8]);
+                out
+            }
+            // `system_call_get`: `syscallno`, an int.
+            NT_ARM_SYSTEM_CALL => {
+                let nr = with_row(pid, |row| row.view.orig).ok_or(ESRCH)?;
+                (nr as i32).to_ne_bytes().to_vec()
+            }
+            // `pac_mask_get`: the PAC bits of a 48-bit user address.
+            NT_ARM_PAC_MASK => {
+                if !pauth() {
+                    return Err(EINVAL);
+                }
+                let mask: u64 = 0x007f_0000_0000_0000;
+                let mut out = mask.to_ne_bytes().to_vec();
+                out.extend_from_slice(&mask.to_ne_bytes());
+                out
+            }
+            // `pac_enabled_keys_get`: NARF enables no key (SCTLR_EL1.En*).
+            NT_ARM_PAC_ENABLED_KEYS => {
+                if !pauth() {
+                    return Err(EINVAL);
+                }
+                0u64.to_ne_bytes().to_vec()
+            }
+            _ => return Err(EINVAL),
+        })
     }
 
     pub(in crate::ptrace) fn write(pid: u64, rs: Regset, len: usize, uptr: u64) -> Result<(), i64> {
         match rs.note {
             NT_PRSTATUS_NOTE => put_tracee_regs(pid, 0, &copy_in(uptr, len)?),
+            // `fpr_set`: the bytes given over the state as it is.
+            NT_PRFPREG_NOTE => {
+                let mut st = fpsimd_of(&fp_image(pid)?);
+                st[..len].copy_from_slice(&copy_in(uptr, len)?);
+                let fp = fp_of(&st);
+                with_row(pid, |row| {
+                    row.fp = Some(alloc::boxed::Box::new(fp));
+                    row.fp_written = true;
+                })
+                .ok_or(ESRCH)
+            }
+            NT_ARM_TLS => {
+                let buf = copy_in(uptr, len)?;
+                if len >= 8 {
+                    with_row(pid, |row| {
+                        row.segs.tp_value = get_u64(&buf, 0);
+                        row.segs.written = true;
+                    })
+                    .ok_or(ESRCH)?;
+                }
+                Ok(())
+            }
+            // `system_call_set`: the system call the thread makes, an int.
+            NT_ARM_SYSTEM_CALL => {
+                let buf = copy_in(uptr, len)?;
+                if len == 4 {
+                    with_row(pid, |row| {
+                        row.view.orig = get_u32(&buf, 0) as i32 as i64 as u64;
+                    })
+                    .ok_or(ESRCH)?;
+                }
+                Ok(())
+            }
+            // No `.set`.
+            NT_ARM_PAC_MASK => Err(EOPNOTSUPP),
+            // `ptrauth_set_enabled_keys`: NARF cannot enable a key per task,
+            // so only no key is a state it can take.
+            NT_ARM_PAC_ENABLED_KEYS => {
+                if !pauth() {
+                    return Err(EINVAL);
+                }
+                let buf = copy_in(uptr, len)?;
+                if len == 8 && get_u64(&buf, 0) != 0 {
+                    return Err(EINVAL);
+                }
+                Ok(())
+            }
             _ => Err(EINVAL),
         }
+    }
+
+    /// PTRACE_PEEKMTETAGS and PTRACE_POKEMTETAGS (`mte_ptrace_copy_tags`):
+    /// EIO without MTE; the iovec, or EFAULT; then the tags of the pages of a
+    /// PROT_MTE mapping, which NARF does not make: a range of none is EIO,
+    /// one of no bytes EFAULT (`__access_remote_tags`).
+    pub(in crate::ptrace) fn mte_tags(data: u64) -> SyscallReturn {
+        const HWCAP2_MTE: u64 = 1 << 18;
+        const TASK_SIZE: u64 = 1 << 48;
+        if crate::hwcap::hwcaps().1 & HWCAP2_MTE == 0 {
+            return errno_ret(EIO);
+        }
+        let mut iov = [0u64; 2];
+        // SAFETY: the tracer's user pointer, range-checked by the copy.
+        if unsafe { copy_from_user(bytes_of_mut(&mut iov), data) }.is_err() {
+            return errno_ret(EFAULT);
+        }
+        if iov[1] == 0 || iov[0].checked_add(iov[1]).is_none_or(|end| end > TASK_SIZE) {
+            return errno_ret(EFAULT);
+        }
+        errno_ret(EIO)
     }
 }
 
