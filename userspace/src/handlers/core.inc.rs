@@ -15398,6 +15398,14 @@ fn own_stack_block_routed(ctx: &mut dyn TrapContext, allow_wait: bool, completed
     }
 }
 
+/// Have the park that is about to start end at `deadline`, if there is one.
+pub(crate) fn park_until(uc: &crate::user_task::UserTaskCtx, deadline: Option<SleepTarget>) {
+    match deadline {
+        Some(target) => target.park(uc),
+        None => uc.sleep_deadline_ns.store(u64::MAX, Ordering::Release),
+    }
+}
+
 /// How [`wait_event_interruptible`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitEnd {
@@ -15412,13 +15420,12 @@ pub(crate) enum WaitEnd {
 }
 
 /// `wait_event_interruptible_timeout`: sleep in the middle of a system call
-/// until `done`, until `deadline` (monotonic ns), or until a signal. `arm`
-/// stores the waker where whoever makes `done` true will fire it; it runs before
-/// the last check of `done`, so no wake is lost and no timer has to make up for
-/// one.
+/// until `done`, until `deadline`, or until a signal. `arm` stores the waker
+/// where whoever makes `done` true will fire it; it runs before the last check
+/// of `done`, so no wake is lost and no timer has to make up for one.
 pub(crate) fn wait_event_interruptible(
     ctx: &mut dyn TrapContext,
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
     done: impl Fn() -> bool,
     arm: impl Fn(&core::task::Waker),
 ) -> WaitEnd {
@@ -15427,7 +15434,7 @@ pub(crate) fn wait_event_interruptible(
         if done() {
             return WaitEnd::Done;
         }
-        if deadline.is_some_and(|at| at <= narf_scheduler::narf_time::monotonic_ns()) {
+        if deadline.is_some_and(SleepTarget::passed) {
             return WaitEnd::TimedOut;
         }
         // The raw pending set, as in [`futex_block`].
@@ -15447,7 +15454,7 @@ pub(crate) fn wait_event_interruptible(
             // Nothing that an earlier park waited for may end this one.
             uc.futex_uaddr.store(0, Ordering::Release);
             uc.futex_namespace.store(0, Ordering::Release);
-            uc.sleep_deadline_ns.store(deadline.unwrap_or(u64::MAX), Ordering::Release);
+            park_until(uc, deadline);
             ctx.save_user_state(uc.state.get() as *mut u8);
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

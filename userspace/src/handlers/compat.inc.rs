@@ -12557,15 +12557,15 @@ const FUTEX_PRIVATE: u64 = 0x80;
 const FUTEX_CLOCK_REALTIME: u64 = 0x100;
 const FUTEX_OP_MASK: u64 = !(FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME);
 
-/// Convert Linux futex's optional `struct timespec *` to NARF's monotonic
-/// deadline. `FUTEX_WAIT` supplies a relative duration; `FUTEX_WAIT_BITSET`
-/// supplies an absolute deadline, using CLOCK_REALTIME only when requested.
+/// `futex_init_timeout`: when the wait with the optional `struct timespec *` of
+/// a futex call ends. `FUTEX_WAIT` supplies a relative duration; all others
+/// supply an absolute time, on CLOCK_REALTIME only when requested.
 fn futex_timeout_deadline(
     timeout_ptr: u64,
     absolute: bool,
     realtime: bool,
     time32: bool,
-) -> Result<Option<u64>, i64> {
+) -> Result<Option<SleepTarget>, i64> {
     if timeout_ptr == 0 {
         return Ok(None);
     }
@@ -12598,32 +12598,13 @@ fn futex_timeout_deadline(
     let requested = (seconds as u64)
         .saturating_mul(1_000_000_000)
         .saturating_add(nanoseconds as u64);
-    let monotonic_now = narf_scheduler::narf_time::monotonic_ns();
-    if !absolute {
-        return Ok(Some(monotonic_now.saturating_add(requested)));
-    }
-    if !realtime {
-        return Ok(Some(requested));
-    }
-    let wall_now = narf_scheduler::narf_time::now_wall().as_nanos();
-    let remaining = i128::from(requested).saturating_sub(wall_now);
-    let deadline = if remaining <= 0 {
-        monotonic_now
-    } else {
-        monotonic_now.saturating_add(u64::try_from(remaining).unwrap_or(u64::MAX))
-    };
-    // The wait's timer runs on the REALTIME base so a clock step moves it
-    // (`futex_setup_timer` with `CLOCK_REALTIME`).
-    if let Some(uc) = crate::user_task::current_user_task() {
-        // SAFETY: the running task's live ctx; atomics only.
-        crate::user_task::note_clock_park(
-            unsafe { &*uc },
-            narf_scheduler::narf_time::hrtimer::ClockId::Realtime,
-            deadline,
-            requested.max(1),
-        );
-    }
-    Ok(Some(deadline))
+    Ok(Some(match absolute {
+        true => SleepTarget::at(realtime, requested),
+        false => {
+            let now = narf_scheduler::narf_time::monotonic_ns();
+            SleepTarget::at(false, now.saturating_add(requested))
+        }
+    }))
 }
 
 /// Perform `FUTEX_WAKE_OP` (Linux `kernel/futex/core.c::futex_wake_op`).
@@ -12843,6 +12824,20 @@ pub(crate) fn get_futex_key(private: bool, uaddr: u64) -> Result<FutexKey, i64> 
     // The classic `futex(2)` ABI has no width or NUMA bits: it is always a
     // single 32-bit word with no node.
     get_futex_key_flags(private, uaddr, handler_sys_futex_wait::FUTEX2_SIZE_U32)
+}
+
+/// [`get_futex_key`] with FUTEX_WRITE, for a word that the kernel is going to
+/// write: `get_user_pages_fast` refuses a shared one in a read-only mapping.
+pub(crate) fn get_futex_key_write(private: bool, uaddr: u64) -> Result<FutexKey, i64> {
+    let key = get_futex_key(private, uaddr)?;
+    let mapping = match private {
+        true => None,
+        false => current_address_space().and_then(|mm| mm.page_backing(VirtAddr::new(uaddr))),
+    };
+    if mapping.is_some_and(|(perms, _)| !perms.contains(RegionPerms::WRITE)) {
+        return Err(EFAULT);
+    }
+    Ok(key)
 }
 
 /// `get_futex_key()` for the futex2 ABI, which can ask for NUMA and MPOL
@@ -13355,26 +13350,44 @@ impl FutexQ {
     }
 }
 
-/// `FutexWaiter::slot` of a PI locker. Nothing looks one up by it.
+/// `FutexWaiter::slot` of a PI operation. Nothing looks one up by it.
 const FUTEX_PI_SLOT: u32 = u32::MAX;
 
 /// `FUTEX_BITSET_MATCH_ANY` — the bitset of every plain FUTEX_WAIT/WAKE.
 pub(crate) const FUTEX_BITSET_MATCH_ANY: u32 = 0xffff_ffff;
 
+/// Whether a queue entry belongs to one of the PI operations, which
+/// [`crate::futex_pi`] wakes. Every other operation fails with -EINVAL when it
+/// comes to such an entry, and so does a PI operation at one of the wrong kind.
+enum FutexPi {
+    /// A FUTEX_WAIT or the like.
+    None,
+    /// `futex_q::pi_state`: it waits for a PI futex.
+    Locker,
+    /// `futex_q::rt_waiter` and no `pi_state`: a FUTEX_WAIT_REQUEUE_PI that
+    /// waits on its first futex, for a FUTEX_CMP_REQUEUE_PI to move it.
+    Requeue(Arc<crate::futex_pi::RequeueWaiter>),
+}
+
 struct FutexWaiter {
     key: FutexKey,
+    /// The `prio` of `futex_q::list`, the other way round: the real-time
+    /// priority of the task when it began to wait, 0 for none
+    /// ([`crate::futex_pi::normal_priority`]).
+    priority: u8,
     tid: u64,
     slot: u32,
     waker: core::task::Waker,
     bitset: u32,
-    /// Linux's `futex_q.pi_state != NULL`: the entry of a FUTEX_LOCK_PI in
-    /// progress ([`crate::futex_pi`], which wakes it). It keeps the other futex
-    /// operations off a PI futex: they are -EINVAL on finding one.
-    pi: bool,
+    pi: FutexPi,
     q: Option<alloc::sync::Arc<FutexQ>>,
 }
 
 impl FutexWaiter {
+    fn is_pi(&self) -> bool {
+        !matches!(self.pi, FutexPi::None)
+    }
+
     fn mark_woken(&self) {
         if let Some(q) = &self.q {
             q.mark_woken((self.slot - 1) as usize);
@@ -13436,6 +13449,17 @@ impl FutexWaitQueue {
     const fn new() -> Self {
         Self { entries: futex_queue::Queue::new(), policy: None }
     }
+
+    /// `__futex_queue`: real-time tasks wait in front, by priority, and all
+    /// others behind them. Equals keep the order in which they came. What takes
+    /// waiters off the queue starts at the front and need not know. A change of
+    /// the task's priority does not move it.
+    fn queue(&mut self, waiter: FutexWaiter) -> futex_queue::Handle {
+        match waiter.priority {
+            0 => self.entries.push_back(waiter),
+            priority => self.entries.push_before(waiter, |other| other.priority < priority),
+        }
+    }
 }
 
 impl core::ops::Deref for FutexWaitQueue {
@@ -13481,7 +13505,7 @@ fn futex_waiter_info(waiter: &FutexWaiter) -> crate::futex_policy::FutexWaiterIn
     }
 }
 
-// Keep the FIFO scan in its caller; custom ranking must not add its call
+// Keep the plain scan in its caller; custom ranking must not add its call
 // frame and register spills to every ordinary single wake.
 #[inline(always)]
 fn futex_select_waiter(
@@ -13517,8 +13541,8 @@ fn futex_select_ranked_waiter(
 }
 
 /// Custom multi-wakes rank each eligible waiter once, then sort by rank and
-/// arrival position. This avoids repeated O(n) selection for each wake. The
-/// default FIFO path retains its one-pass scan and existing allocation shape.
+/// queue position. This avoids repeated O(n) selection for each wake. The
+/// default path retains its one-pass scan and existing allocation shape.
 #[inline(always)]
 fn futex_take_wake_waiters(
     queue: &mut FutexWaitQueue,
@@ -13545,7 +13569,7 @@ fn futex_take_ranked_waiters(
     n: u32,
     bitset: u32,
 ) -> (alloc::vec::Vec<FutexWaiter>, bool) {
-    if queue.iter().any(|(_, waiter)| waiter.key == key && waiter.pi) {
+    if queue.iter().any(|(_, waiter)| waiter.key == key && waiter.is_pi()) {
         return (alloc::vec::Vec::new(), true);
     }
     let mut ranked: alloc::vec::Vec<_> = queue.iter()
@@ -13651,9 +13675,10 @@ pub(crate) fn futex_register_waiter_key_bitset_gen(
     waker: core::task::Waker,
     bitset: u32,
 ) -> u64 {
+    let priority = crate::futex_pi::normal_priority(task_id);
     let mut queue = futex_wait_bucket(key).values.lock();
     // The legacy re-execute park identifies its registration by task rather
-    // than a saved handle. Refresh it in place, preserving arrival order.
+    // than a saved handle. Refresh it in place, preserving its position.
     let existing = queue.iter().find(|(_, w)| {
         w.key == key && w.tid == task_id && w.slot == FUTEX_PARK_SLOT
     }).map(|(handle, _)| handle);
@@ -13662,8 +13687,9 @@ pub(crate) fn futex_register_waiter_key_bitset_gen(
         waiter.waker = waker;
         waiter.bitset = bitset;
     } else {
-        queue.push_back(FutexWaiter {
-            key, tid: task_id, slot: FUTEX_PARK_SLOT, waker, bitset, pi: false, q: None,
+        queue.queue(FutexWaiter {
+            key, priority, tid: task_id, slot: FUTEX_PARK_SLOT, waker, bitset,
+            pi: FutexPi::None, q: None,
         });
     }
     // Still under the bucket lock: the generation as of the moment this
@@ -13705,7 +13731,8 @@ pub(crate) fn futex_waiter_count_key(key: FutexKey) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FutexTopWaiter {
     None,
-    /// A FUTEX_WAIT, on a word that PI operations are used on, too.
+    /// One without a PI state, on a word that PI operations are used on, too: a
+    /// FUTEX_WAIT, or a FUTEX_WAIT_REQUEUE_PI that has yet to be requeued.
     Plain,
     Pi,
 }
@@ -13716,31 +13743,103 @@ pub(crate) fn futex_top_waiter(key: FutexKey) -> FutexTopWaiter {
     let first = queue.iter().find(|(_, waiter)| waiter.key == key);
     match first {
         None => FutexTopWaiter::None,
-        Some((_, waiter)) if waiter.pi => FutexTopWaiter::Pi,
+        Some((_, waiter)) if matches!(waiter.pi, FutexPi::Locker) => FutexTopWaiter::Pi,
         Some(_) => FutexTopWaiter::Plain,
     }
 }
 
-/// `__futex_queue` for a FUTEX_LOCK_PI of `task`.
-pub(crate) fn futex_queue_pi(key: FutexKey, task: u64) {
-    futex_wait_bucket(key).values.lock().push_back(FutexWaiter {
+/// `__futex_queue` for a PI operation of `task`.
+fn futex_queue_pi_as(key: FutexKey, task: u64, pi: FutexPi) {
+    let waiter = FutexWaiter {
         key,
+        priority: crate::futex_pi::normal_priority(task),
         tid: task,
         slot: FUTEX_PI_SLOT,
         waker: core::task::Waker::noop().clone(),
         bitset: FUTEX_BITSET_MATCH_ANY,
-        pi: true,
+        pi,
         q: None,
-    });
+    };
+    futex_wait_bucket(key).values.lock().queue(waiter);
 }
 
-/// `futex_unqueue_pi`: undo [`futex_queue_pi`].
+/// [`futex_queue_pi_as`] for a `task` that waits for the PI futex `key`.
+pub(crate) fn futex_queue_pi(key: FutexKey, task: u64) {
+    futex_queue_pi_as(key, task, FutexPi::Locker);
+}
+
+/// [`futex_queue_pi_as`] for a FUTEX_WAIT_REQUEUE_PI on its first futex.
+pub(crate) fn futex_queue_requeue_pi(
+    key: FutexKey,
+    task: u64,
+    waiter: Arc<crate::futex_pi::RequeueWaiter>,
+) {
+    futex_queue_pi_as(key, task, FutexPi::Requeue(waiter));
+}
+
+fn futex_find_pi(queue: &FutexWaitQueue, key: FutexKey, task: u64) -> Option<futex_queue::Handle> {
+    let mut waiters = queue.iter();
+    let entry = waiters.find(|(_, w)| w.is_pi() && w.key == key && w.tid == task);
+    entry.map(|(handle, _)| handle)
+}
+
+/// `futex_unqueue_pi`: undo [`futex_queue_pi`] or [`futex_queue_requeue_pi`].
 pub(crate) fn futex_unqueue_pi(key: FutexKey, task: u64) {
     let mut queue = futex_wait_bucket(key).values.lock();
-    let entry = queue.iter().find(|(_, w)| w.pi && w.key == key && w.tid == task);
-    let handle = entry.map(|(handle, _)| handle);
-    if let Some(handle) = handle {
-        queue.remove(handle);
+    let handle = futex_find_pi(&queue, key, task);
+    let waiter = handle.and_then(|handle| queue.remove(handle));
+    drop(queue);
+    drop(waiter);
+}
+
+/// `requeue_futex`: the FUTEX_WAIT_REQUEUE_PI of `task` on `key` waits for the PI
+/// futex `key2` from now on. Nothing happens if the executor dropped it.
+pub(crate) fn futex_requeue_pi(key: FutexKey, key2: FutexKey, task: u64) {
+    let mut queue = futex_wait_bucket(key).values.lock();
+    let Some(handle) = futex_find_pi(&queue, key, task) else {
+        return;
+    };
+    let same_bucket = futex_bucket_index(key) == futex_bucket_index(key2);
+    let before = if same_bucket {
+        // As in [`futex_requeue_same_bucket`].
+        let waiter = queue.get_mut(handle).expect("futex queue link");
+        waiter.key = key2;
+        let before = core::mem::replace(&mut waiter.pi, FutexPi::Locker);
+        queue.renew_arrival(handle);
+        drop(queue);
+        before
+    } else {
+        let mut waiter = queue.remove(handle).expect("futex queue link");
+        drop(queue);
+        waiter.key = key2;
+        let before = core::mem::replace(&mut waiter.pi, FutexPi::Locker);
+        futex_wait_bucket(key2).values.lock().queue(waiter);
+        before
+    };
+    // Perhaps the last use of the [`RequeueWaiter`], so not under the lock.
+    //
+    // [`RequeueWaiter`]: crate::futex_pi::RequeueWaiter
+    drop(before);
+}
+
+/// How many waiters have arrived at `key`'s bucket so far.
+pub(crate) fn futex_arrivals(key: FutexKey) -> u64 {
+    futex_wait_bucket(key).values.lock().arrivals()
+}
+
+/// The next waiter that a FUTEX_CMP_REQUEUE_PI on `key` has to move, of those
+/// that were there at `arrivals` ([`futex_arrivals`]). `Err(EINVAL)` if that is
+/// not a FUTEX_WAIT_REQUEUE_PI on its first futex.
+pub(crate) fn futex_next_requeue_pi(
+    key: FutexKey,
+    arrivals: u64,
+) -> Result<Option<Arc<crate::futex_pi::RequeueWaiter>>, i64> {
+    let queue = futex_wait_bucket(key).values.lock();
+    let mut waiters = queue.iter();
+    match waiters.find(|(handle, w)| w.key == key && queue.arrived_by(*handle, arrivals)) {
+        None => Ok(None),
+        Some((_, FutexWaiter { pi: FutexPi::Requeue(waiter), .. })) => Ok(Some(waiter.clone())),
+        Some(_) => Err(EINVAL),
     }
 }
 
@@ -13757,7 +13856,8 @@ pub(crate) fn futex_wake_waiters_key_bitset(key: FutexKey, n: u32, bitset: u32) 
 }
 
 /// [`futex_wake_waiters_key_bitset`] for a system call: `Err(EINVAL)` if it came
-/// to a PI locker before it had woken `n`. Those it did wake stay woken.
+/// to a waiter of a PI operation before it had woken `n`. Those it did wake stay
+/// woken.
 pub(crate) fn futex_wake_checked(key: FutexKey, n: u32, bitset: u32) -> Result<usize, i64> {
     // Keep the single-wake path allocation-free. A bucket scan follows direct
     // slot links; once selected, removal is O(1), independent of task IDs.
@@ -13767,7 +13867,7 @@ pub(crate) fn futex_wake_checked(key: FutexKey, n: u32, bitset: u32) -> Result<u
             let Some(handle) = futex_select_waiter(&queue, key, bitset) else {
                 return Ok(0);
             };
-            if queue.get(handle).is_some_and(|waiter| waiter.pi) {
+            if queue.get(handle).is_some_and(|waiter| waiter.is_pi()) {
                 return Err(EINVAL);
             }
             futex_remove_woken(&mut queue, handle)
@@ -13804,7 +13904,8 @@ pub(crate) fn futex_wake_checked(key: FutexKey, n: u32, bitset: u32) -> Result<u
 pub(crate) fn futex_wake_one_key_spread(key: FutexKey) -> usize {
     let waiter = {
         let mut queue = futex_wait_bucket(key).values.lock();
-        let handle = futex_select_waiter(&queue, key, FUTEX_BITSET_MATCH_ANY);
+        let handle = futex_select_waiter(&queue, key, FUTEX_BITSET_MATCH_ANY)
+            .filter(|&handle| queue.get(handle).is_some_and(|waiter| !waiter.is_pi()));
         handle.and_then(|h| futex_remove_woken(&mut queue, h))
     };
     if let Some(waiter) = waiter {
@@ -13850,8 +13951,8 @@ fn futex_requeue_waiters(
     .unwrap_or((0, 0))
 }
 
-/// Take up to `n` waiters off `key`, and say whether a PI locker was in the way
-/// of more.
+/// Take up to `n` waiters off `key`, and say whether one of a PI operation was in
+/// the way of more.
 fn futex_take_waiters(
     queue: &mut FutexWaitQueue,
     key: FutexKey,
@@ -13864,7 +13965,7 @@ fn futex_take_waiters(
         let Some(handle) = next else { break };
         next = queue.next(handle);
         let waiter = queue.get(handle).expect("futex queue link");
-        if waiter.key == key && waiter.pi {
+        if waiter.key == key && waiter.is_pi() {
             return (movers, true);
         }
         if waiter.key == key && waiter.bitset & bitset != 0 {
@@ -13900,10 +14001,10 @@ fn futex_insert_waiters(
         waiter.key = key;
         let duplicate = futex_legacy_duplicate(queue, &waiter);
         let handle = if let Some(handle) = duplicate {
-            *queue.get_mut(handle).expect("legacy futex registration") = waiter;
+            futex_replace_duplicate(queue, handle, waiter);
             handle
         } else {
-            queue.push_back(waiter)
+            queue.queue(waiter)
         };
         futex_retarget_waiter(queue.get(handle).expect("futex queue link"), handle, &mut retarget);
     }
@@ -13925,8 +14026,19 @@ fn futex_legacy_duplicate(
     }).map(|(handle, _)| handle)
 }
 
+/// `waiter` takes the place of its task's other registration. That goes with the
+/// priority which it was queued by.
+fn futex_replace_duplicate(
+    queue: &mut FutexWaitQueue,
+    handle: futex_queue::Handle,
+    waiter: FutexWaiter,
+) {
+    let other = queue.get_mut(handle).expect("legacy futex registration");
+    *other = FutexWaiter { priority: other.priority, ..waiter };
+}
+
 /// Linux keeps a node in place when both keys hash to the same bucket.
-/// This also prevents requeue-to-self from rotating the FIFO.
+/// This also prevents requeue-to-self from rotating the queue.
 fn futex_requeue_same_bucket(
     queue: &mut FutexWaitQueue,
     key: FutexKey,
@@ -13943,7 +14055,7 @@ fn futex_requeue_same_bucket(
         if waiter.key != key {
             continue;
         }
-        if waiter.pi {
+        if waiter.is_pi() {
             return (moved, retarget, true);
         }
         // Find a destination duplicate before changing this entry's key,
@@ -13959,10 +14071,13 @@ fn futex_requeue_same_bucket(
         let target = if let Some(target) = duplicate {
             let mut waiter = queue.remove(handle).expect("futex queue link");
             waiter.key = key2;
-            *queue.get_mut(target).expect("legacy futex registration") = waiter;
+            futex_replace_duplicate(queue, target, waiter);
             target
         } else {
             queue.get_mut(handle).expect("futex queue link").key = key2;
+            if key != key2 {
+                queue.renew_arrival(handle);
+            }
             handle
         };
         futex_retarget_waiter(queue.get(target).expect("futex queue link"), target, &mut retarget);
@@ -14038,8 +14153,10 @@ pub(crate) fn futex_requeue_waiters_keyed(
             uc.futex_park_seq.fetch_add(1, Ordering::Release);
         });
     }
-    // "We should never be requeueing a futex_q with a pi_state, which is
-    // awaiting a futex_unlock_pi()." What was moved before it stays moved.
+    // "FUTEX_WAIT_REQUEUE_PI and FUTEX_CMP_REQUEUE_PI should always be paired
+    // with each other and no other futex ops. We should never be requeueing a
+    // futex_q with a pi_state, which is awaiting a futex_unlock_pi()." What was
+    // moved before it stays moved.
     if pi { Err(EINVAL) } else { Ok((woken, moved)) }
 }
 
@@ -14318,6 +14435,7 @@ fn futex_queue(
     bitset: u32,
     q: &alloc::sync::Arc<FutexQ>,
 ) {
+    let priority = crate::futex_pi::normal_priority(tid);
     let mut queue = futex_wait_bucket(key).values.lock();
     let mut location = q.location(idx).lock();
     assert_eq!(location.key, key);
@@ -14329,8 +14447,9 @@ fn futex_queue(
         return;
     }
     q.entry(idx).woken.store(false, Ordering::Relaxed);
-    location.handle = Some(queue.push_back(FutexWaiter {
-        key, tid, slot: idx as u32 + 1, waker, bitset, pi: false, q: Some(q.clone()),
+    location.handle = Some(queue.queue(FutexWaiter {
+        key, priority, tid, slot: idx as u32 + 1, waker, bitset, pi: FutexPi::None,
+        q: Some(q.clone()),
     }));
 }
 
@@ -14437,7 +14556,7 @@ fn futex_unqueue_multiple(q: &FutexQ, n: usize, tid: u64) -> Option<usize> {
 pub(crate) fn futex_block(
     ctx: &mut dyn TrapContext,
     words: &[FutexWaitWord],
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
 ) -> FutexBlock {
     // Fast-fail BEFORE the wait machinery: the setup loop below fails the
     // wait with the same errno when the first word already moved
@@ -14486,8 +14605,7 @@ pub(crate) fn futex_block(
         uc.futex_uaddr.store(0, Ordering::Release);
         uc.futex_namespace.store(0, Ordering::Release);
         // Before the first queue — see "Lost wakes" above.
-        uc.sleep_deadline_ns
-            .store(deadline.unwrap_or(u64::MAX), Ordering::Release);
+        park_until(uc, deadline);
         uc.futex_block_active.store(true, Ordering::Release);
         let mut queued = 0;
         let mut setup_errno = 0;
@@ -14526,9 +14644,7 @@ pub(crate) fn futex_block(
             finish(uc);
             return woken.map_or(FutexBlock::Errno(setup_errno), FutexBlock::Woken);
         }
-        let expired =
-            |d: Option<u64>| d.is_some_and(|d| narf_scheduler::narf_time::monotonic_ns() >= d);
-        if !expired(deadline) {
+        if !deadline.is_some_and(SleepTarget::passed) {
             // SAFETY: uctx is live for the trap round-trip; the own-stack
             // park returns here when the wait ends.
             unsafe {
@@ -14542,7 +14658,7 @@ pub(crate) fn futex_block(
         if let Some(idx) = woken {
             return FutexBlock::Woken(idx);
         }
-        if expired(deadline) {
+        if deadline.is_some_and(SleepTarget::passed) {
             return FutexBlock::Errno(ETIMEDOUT);
         }
         // `signal_pending(current)`. The raw pending set, not just the
@@ -14591,7 +14707,7 @@ pub(crate) fn futex_wait_legacy(
     uaddr: u64,
     key: FutexKey,
     val: u32,
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
     bitset: u32,
 ) {
     // Seqlock read: sample the wake generation BEFORE reading `*uaddr` (see
@@ -14606,8 +14722,7 @@ pub(crate) fn futex_wait_legacy(
         ctx.set_return(SyscallReturn::ok((-EAGAIN) as u64));
         return;
     }
-    let deadline = deadline.unwrap_or(u64::MAX);
-    if deadline <= narf_scheduler::narf_time::monotonic_ns() {
+    if deadline.is_some_and(SleepTarget::passed) {
         ctx.set_return(SyscallReturn::ok((-ETIMEDOUT) as u64));
         return;
     }
@@ -14626,7 +14741,7 @@ pub(crate) fn futex_wait_legacy(
             // A plain wait parks as a plain waiter: never a PI handoff
             // candidate, even on a PI word (Refs #2574).
             futex_park_publish(uc, uaddr, key, bitset);
-            uc.sleep_deadline_ns.store(deadline, Ordering::Release);
+            park_until(uc, deadline);
             ctx.save_user_state(uc.state.get() as *mut u8);
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
             if narf_scheduler::stackful::user_own_stack_enabled() {
@@ -14650,7 +14765,7 @@ pub(crate) fn futex_wait_one(
     uaddr: u64,
     key: FutexKey,
     val: u32,
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
     bitset: u32,
 ) -> bool {
     let word = FutexWaitWord {

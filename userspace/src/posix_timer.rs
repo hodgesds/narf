@@ -1919,8 +1919,7 @@ fn nanosleep_common(
         alarm,
         expires,
     };
-    let deadline = target.deadline();
-    if deadline <= narf_scheduler::narf_time::monotonic_ns() {
+    if target.passed() {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
@@ -1963,8 +1962,7 @@ fn nanosleep_common(
         // into `uc.state`, and the matching `yield_hook` call are sound.
         unsafe {
             let uc = &*uctx;
-            target.note_park(uc, deadline);
-            uc.sleep_deadline_ns.store(deadline, Ordering::Release);
+            target.park(uc);
             ctx.save_user_state(uc.state.get() as *mut u8);
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
             hook(uctx);
@@ -1972,7 +1970,7 @@ fn nanosleep_common(
         // unreachable
     }
 
-    while narf_scheduler::narf_time::monotonic_ns() < target.deadline() {
+    while !target.passed() {
         narf_scheduler::sleep_pumps::run();
         core::hint::spin_loop();
     }
@@ -1982,8 +1980,8 @@ fn nanosleep_common(
 /// What a sleep on an hrtimer clock waits for: `expires` on `clock`. The
 /// deadline is derived anew on every pass, so that the sleep ends when that
 /// clock gets there, whatever a clock step or the NTP rate did meanwhile.
-#[derive(Copy, Clone)]
-struct SleepTarget {
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct SleepTarget {
     clock: ClockId,
     /// The sleep is on the alarm clock of `clock`.
     alarm: bool,
@@ -1991,21 +1989,45 @@ struct SleepTarget {
 }
 
 impl SleepTarget {
+    /// An expiry on CLOCK_REALTIME, or else on CLOCK_MONOTONIC.
+    pub(crate) fn at(realtime: bool, expires: u64) -> Self {
+        let clock = match realtime {
+            true => ClockId::Realtime,
+            false => ClockId::Monotonic,
+        };
+        Self {
+            clock,
+            alarm: false,
+            expires,
+        }
+    }
+
+    /// The expiry, on the target's own clock.
+    pub(crate) fn expires(self) -> u64 {
+        self.expires
+    }
+
     /// The deadline as of now, on the kernel's counter clock.
     fn deadline(self) -> u64 {
         let offset = hrtimer::clock_base_offset(self.clock as usize);
         (i128::from(self.expires) - i128::from(offset)).clamp(0, i128::from(u64::MAX)) as u64
     }
 
-    /// Have the park that is about to wait for `deadline` use a timer of the
-    /// target's clock, which follows its steps (`hrtimer_nanosleep` on
+    pub(crate) fn passed(self) -> bool {
+        narf_scheduler::narf_time::monotonic_ns() >= self.deadline()
+    }
+
+    /// Have the park that is about to start end at the target. It uses a timer
+    /// of the target's clock, which follows its steps (`hrtimer_nanosleep` on
     /// `kc->clock_base`).
-    fn note_park(self, uc: &crate::user_task::UserTaskCtx, deadline: u64) {
+    pub(crate) fn park(self, uc: &crate::user_task::UserTaskCtx) {
+        let deadline = self.deadline();
         let note = match self.alarm {
             true => crate::user_task::note_alarm_park,
             false => crate::user_task::note_clock_park,
         };
         note(uc, self.clock, deadline, self.expires);
+        uc.sleep_deadline_ns.store(deadline, Ordering::Release);
     }
 }
 
@@ -2026,9 +2048,7 @@ fn nanosleep_block(
 ) {
     let task = current_task_id();
     loop {
-        let deadline = target.deadline();
-        target.note_park(uc, deadline);
-        uc.sleep_deadline_ns.store(deadline, Ordering::Release);
+        target.park(uc);
         // SAFETY: `uc` is this task's live ctx; the saved frame is what the
         // own-stack park resumes from.
         unsafe {

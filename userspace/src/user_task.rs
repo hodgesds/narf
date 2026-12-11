@@ -670,12 +670,13 @@ pub struct UserTaskCtx {
     pub coarse_timeout:
         narf_lib::sync::IrqSafeSpinLock<Option<narf_scheduler::narf_time::timer::TimeoutHandle>>,
     /// `restart_block` of a timed FUTEX_WAIT interrupted by a signal: the
-    /// word it waited on and its ABSOLUTE monotonic deadline. Linux restarts
-    /// such a wait through `futex_wait_restart` with the stored expiry, so
-    /// the re-executed FUTEX_WAIT on the same word reuses it rather than
-    /// re-reading a relative timeout. Zero uaddr = no restart pending.
+    /// word it waited on and its ABSOLUTE expiry, on the clock that the
+    /// operation names. Linux restarts such a wait through
+    /// `futex_wait_restart` with the stored expiry, so the re-executed
+    /// FUTEX_WAIT on the same word reuses it rather than re-reading a
+    /// relative timeout. Zero uaddr = no restart pending.
     pub futex_restart_uaddr: AtomicU64,
-    pub futex_restart_deadline_ns: AtomicU64,
+    pub futex_restart_expires_ns: AtomicU64,
     /// `restart_block` of a RELATIVE nanosleep / clock_nanosleep a signal
     /// interrupted (`hrtimer_nanosleep_restart`): the request pointer that
     /// identifies the call and its ABSOLUTE monotonic expiry. When no handler
@@ -1040,7 +1041,7 @@ impl UserTaskCtx {
             &self.sock_progress_key,
             &self.fifo_open_pending_fd,
             &self.futex_restart_uaddr,
-            &self.futex_restart_deadline_ns,
+            &self.futex_restart_expires_ns,
             &self.nanosleep_restart_req,
             &self.nanosleep_restart_deadline_ns,
             &self.ppoll_timeout_ptr,
@@ -1207,7 +1208,7 @@ impl UserTaskCtx {
             futex_wait_cache: narf_lib::sync::IrqSafeSpinLock::new(None),
             coarse_timeout: narf_lib::sync::IrqSafeSpinLock::new(None),
             futex_restart_uaddr: AtomicU64::new(0),
-            futex_restart_deadline_ns: AtomicU64::new(0),
+            futex_restart_expires_ns: AtomicU64::new(0),
             nanosleep_restart_req: AtomicU64::new(0),
             nanosleep_restart_deadline_ns: AtomicU64::new(0),
             ppoll_timeout_ptr: AtomicU64::new(0),
