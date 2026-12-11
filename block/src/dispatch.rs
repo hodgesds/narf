@@ -79,7 +79,7 @@ use narf_memory::PhysAddr;
 use crate::knobs::QueueKnobs;
 use crate::queue::{ready_completion, BlockQueue, BoxedCompletion};
 use crate::sg::SgRequest;
-use crate::stats::{Accounting, Charge, Operation, Transfer};
+use crate::stats::{Accounting, Operation, Transfer};
 use crate::{BlockCompletion, BlockError, BlockOp, BlockRequest, QosHint};
 
 const PAGE: usize = 4096;
@@ -587,7 +587,6 @@ enum Phase {
 /// One original submission of an entry.
 struct Part {
     user_tag: u64,
-    charge: Option<Charge>,
     alive: bool,
     done: bool,
 }
@@ -613,7 +612,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(path: &Path<'_>, hctx: usize, req: Req, charge: Charge) -> Arc<Self> {
+    fn new(path: &Path<'_>, hctx: usize, req: Req) -> Arc<Self> {
         let user_tag = req.user_tag;
         Arc::new(Self {
             hctx,
@@ -626,7 +625,6 @@ impl Entry {
                 phase: Phase::Queued(req),
                 parts: alloc::vec![Part {
                     user_tag,
-                    charge: Some(charge),
                     alive: true,
                     done: false,
                 }],
@@ -650,7 +648,7 @@ impl Entry {
 
     /// Merge `new` into this queued request if it may (`blk_try_merge` +
     /// `ll_back_merge_fn` / `ll_front_merge_fn`). Returns the part index.
-    fn try_merge(&self, new: &Req, key: u64, charge: &mut Option<Charge>) -> Option<usize> {
+    fn try_merge(&self, new: &Req, key: u64) -> Option<usize> {
         if self.key != key || new.nomerge || !new.data() || !self.inner.supports_sg() {
             return None;
         }
@@ -701,7 +699,6 @@ impl Entry {
         let idx = st.parts.len();
         st.parts.push(Part {
             user_tag: new.user_tag,
-            charge: charge.take(),
             alive: true,
             done: false,
         });
@@ -730,7 +727,7 @@ impl Entry {
             }
         };
         let op: Operation = req.op.into();
-        let io = self.accounting.start_request(op, req.bytes() as u64, None);
+        let io = self.accounting.start_request(op, req.bytes() as u64);
         let inflight = Inflight::start(&self.inner, req, tag, io, &self.knobs);
         self.st.lock().phase = Phase::Running(Some(inflight));
         self.wake.wake_all();
@@ -757,12 +754,8 @@ impl Future for PartFuture {
                     let (tag, result) = (*tag, *result);
                     let part = &mut st.parts[this.idx];
                     part.done = true;
-                    let charge = part.charge.take();
                     let user_tag = part.user_tag;
                     drop(st);
-                    if let Some(charge) = charge {
-                        charge.settle(result.is_ok());
-                    }
                     this.finished = true;
                     entry.wake.set(this.idx, None);
                     return Poll::Ready(BlockCompletion {
@@ -827,7 +820,6 @@ impl Drop for PartFuture {
         let (withdraw, running) = {
             let mut st = self.entry.st.lock();
             st.parts[self.idx].alive = false;
-            st.parts[self.idx].charge = None;
             let gone = st.parts.iter().all(|p| !p.alive || p.done);
             match &mut st.phase {
                 Phase::Queued(_) if gone => (true, None),
@@ -1254,7 +1246,7 @@ impl Path<'_> {
     fn queue(&self, req: Req) -> BoxedCompletion {
         let op: Operation = req.op.into();
         let bytes = req.bytes() as u64;
-        let mut charge = Some(Charge::new(self.accounting.submitter(op), op, bytes));
+        self.accounting.charge(op, bytes);
         let knobs = self.knobs;
         let stage = &knobs.stage;
         let merges = knobs.nomerges() != 2;
@@ -1270,7 +1262,7 @@ impl Path<'_> {
         if let Some(plug) = st.plugs.iter_mut().find(|p| p.task == task) {
             if merges {
                 if let Some(last) = plug.entries.last() {
-                    if let Some(idx) = last.try_merge(&req, self.key, &mut charge) {
+                    if let Some(idx) = last.try_merge(&req, self.key) {
                         let entry = last.clone();
                         drop(st);
                         self.accounting.note_merge(op);
@@ -1290,8 +1282,7 @@ impl Path<'_> {
             } else {
                 Vec::new()
             };
-            let charge = charge.take().expect("unmerged charge");
-            let entry = Entry::new(self, hctx, req, charge);
+            let entry = Entry::new(self, hctx, req);
             plug.entries.push(entry.clone());
             drop(st);
             stage.flush_entries(flushed, knobs);
@@ -1304,10 +1295,7 @@ impl Path<'_> {
                 .iter()
                 .rev()
                 .take(MERGE_SCAN)
-                .find_map(|e| {
-                    e.try_merge(&req, self.key, &mut charge)
-                        .map(|idx| (e.clone(), idx))
-                });
+                .find_map(|e| e.try_merge(&req, self.key).map(|idx| (e.clone(), idx)));
             if let Some((entry, idx)) = found {
                 drop(st);
                 self.accounting.note_merge(op);
@@ -1315,7 +1303,6 @@ impl Path<'_> {
             }
         }
         // 3. A free tag and nobody ahead: issue now.
-        let charge = charge.take().expect("unmerged charge");
         let h = &mut st.hctx[hctx];
         if h.waiting.is_empty() && h.busy < knobs.nr_requests().max(1) {
             let num = h.take_tag();
@@ -1325,8 +1312,7 @@ impl Path<'_> {
                 hctx,
                 num,
             };
-            let (owner, op, bytes) = charge.into_parts();
-            let io = self.accounting.start_request(op, bytes, owner);
+            let io = self.accounting.start_request(op, bytes);
             return Box::pin(InflightFuture {
                 inflight: Inflight::start(self.inner, req, tag, io, knobs),
                 cpu: cpu as u32,
@@ -1334,7 +1320,7 @@ impl Path<'_> {
             });
         }
         // 4. Wait for a tag.
-        let entry = Entry::new(self, hctx, req, charge);
+        let entry = Entry::new(self, hctx, req);
         h.waiting.push_back(entry.clone());
         drop(st);
         stage.kick(hctx, knobs);

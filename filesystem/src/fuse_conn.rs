@@ -1437,6 +1437,7 @@ impl FileOps for FuseFile {
                     break;
                 }
             }
+            narf_block::stats::account_write(written as u64);
             Ok(written)
         })
     }

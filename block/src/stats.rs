@@ -9,16 +9,21 @@
 //! `RQF_IO_STAT` only when `blk_queue_io_stat`); one that started while the
 //! knob was off is never counted, even if the knob comes back on before it
 //! completes. A request merged into another counts as a merge of that one
-//! (`blk_account_io_merge_bio`), not as a request of its own. The process
-//! I/O charge (`task_io_account_read` and friends) is per submission and
-//! independent of `iostats`, as in `submit_bio`.
+//! (`blk_account_io_merge_bio`), not as a request of its own.
+//!
+//! A task is charged for the reads it submits, whatever becomes of them and
+//! whatever `iostats` says (`task_io_account_read` in `submit_bio`). It is not
+//! charged for writes here: whoever submits those is often only writing back
+//! what another task wrote. The page cache charges the task that dirties a
+//! page, and a writer without a page cache charges itself
+//! ([`account_write`]).
 use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 use crate::{BlockOp, BoxedCompletion};
 
-/// Completed storage traffic submitted in a user process's context.
+/// The storage traffic a user process caused (`task_struct::ioac`).
 #[derive(Debug, Default)]
 pub struct ProcessStorageIo {
     group: Option<Arc<ProcessStorageIo>>,
@@ -48,7 +53,7 @@ impl ProcessStorageIo {
         }
     }
 
-    /// Completed read and write bytes respectively.
+    /// Read and written bytes.
     pub fn bytes(&self) -> (u64, u64) {
         (
             self.read_bytes.load(Ordering::Relaxed),
@@ -90,6 +95,26 @@ pub fn install_submitter(lookup: fn() -> Option<Arc<ProcessStorageIo>>) {
 /// task table.
 pub fn current_submitter() -> Option<Arc<ProcessStorageIo>> {
     SUBMITTER.get().and_then(|lookup| lookup())
+}
+
+/// `task_io_account_read`: the calling task submits a read of `bytes`, or asks
+/// a file server for them.
+pub fn account_read(bytes: u64) {
+    if let Some(owner) = current_submitter() {
+        owner.each(|c| {
+            c.read_bytes.fetch_add(bytes, Ordering::Relaxed);
+        });
+    }
+}
+
+/// `task_io_account_write`: the calling task dirtied `bytes` of a page cache,
+/// or writes them to a disk without one.
+pub fn account_write(bytes: u64) {
+    if let Some(owner) = current_submitter() {
+        owner.each(|c| {
+            c.write_bytes.fetch_add(bytes, Ordering::Relaxed);
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,32 +261,21 @@ impl Accounting {
         self.knobs.as_ref().is_none_or(|k| k.iostats())
     }
 
-    /// The process a submission of `op` is charged to, captured in the
-    /// submitter's context. Its small counter object can outlive the task
-    /// while another CPU polls the completion.
-    pub(crate) fn submitter(&self, op: Operation) -> Option<Arc<ProcessStorageIo>> {
-        if self.charge_submitter && matches!(op, Operation::Read | Operation::Write) {
-            SUBMITTER.get().and_then(|lookup| lookup())
-        } else {
-            None
+    /// The calling task submits `bytes` of `op`.
+    pub(crate) fn charge(&self, op: Operation, bytes: u64) {
+        if self.charge_submitter && op == Operation::Read {
+            account_read(bytes);
         }
     }
 
-    /// One request of `op` carrying `bytes`, charged to the submitting
-    /// process.
+    /// A submission of `op` carrying `bytes` that goes to the device at once.
     pub(crate) fn start(&self, op: Operation, bytes: u64) -> Transfer {
-        let owner = self.submitter(op);
-        self.start_request(op, bytes, owner)
+        self.charge(op, bytes);
+        self.start_request(op, bytes)
     }
 
-    /// One request dispatched to the device, charged to `owner` (none for
-    /// a merged request, whose submissions settle their own [`Charge`]).
-    pub(crate) fn start_request(
-        &self,
-        op: Operation,
-        bytes: u64,
-        owner: Option<Arc<ProcessStorageIo>>,
-    ) -> Transfer {
+    /// One request dispatched to the device.
+    pub(crate) fn start_request(&self, op: Operation, bytes: u64) -> Transfer {
         let start_ns = narf_time::monotonic_ns();
         let counted = self.counting();
         if counted {
@@ -272,7 +286,6 @@ impl Accounting {
             });
         }
         Transfer {
-            owner,
             accounting: self.clone(),
             op,
             bytes,
@@ -293,45 +306,7 @@ impl Accounting {
     }
 }
 
-/// The process-I/O half of one submission whose request is accounted
-/// elsewhere (it was merged with others): settled once with the
-/// submission's outcome.
-pub(crate) struct Charge {
-    owner: Option<Arc<ProcessStorageIo>>,
-    op: Operation,
-    bytes: u64,
-}
-
-impl Charge {
-    pub(crate) fn new(owner: Option<Arc<ProcessStorageIo>>, op: Operation, bytes: u64) -> Self {
-        Self { owner, op, bytes }
-    }
-
-    pub(crate) fn into_parts(self) -> (Option<Arc<ProcessStorageIo>>, Operation, u64) {
-        (self.owner, self.op, self.bytes)
-    }
-
-    pub(crate) fn settle(self, succeeded: bool) {
-        if let Some(owner) = self.owner.as_ref().filter(|_| succeeded) {
-            charge_owner(owner, self.op, self.bytes);
-        }
-    }
-}
-
-fn charge_owner(owner: &ProcessStorageIo, op: Operation, bytes: u64) {
-    match op {
-        Operation::Read => owner.each(|c| {
-            c.read_bytes.fetch_add(bytes, Ordering::Relaxed);
-        }),
-        Operation::Write => owner.each(|c| {
-            c.write_bytes.fetch_add(bytes, Ordering::Relaxed);
-        }),
-        Operation::Flush | Operation::Discard => {}
-    }
-}
-
 pub(crate) struct Transfer {
-    owner: Option<Arc<ProcessStorageIo>>,
     accounting: Accounting,
     op: Operation,
     bytes: u64,
@@ -364,9 +339,6 @@ impl Transfer {
 
 impl Drop for Transfer {
     fn drop(&mut self) {
-        if let Some(owner) = self.owner.as_ref().filter(|_| self.succeeded) {
-            charge_owner(owner, self.op, self.bytes);
-        }
         if !self.counted {
             return;
         }

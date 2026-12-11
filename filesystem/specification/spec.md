@@ -3397,9 +3397,11 @@ use the same thread accounting. The owner-readable `/proc/<pid>/io` sums
 live and released threads plus reaped children. Both views require ptrace
 read access with filesystem credentials and bind to the task instance.
 The task layer supplies `procfs::ProcessIo`. Read and
-write syscall counts include completed errors. Storage bytes count successful
-block transfers issued on behalf of the process, including its threads.
-Cached reads and memory files do not issue disk transfers. Kernel-originated
+write syscall counts include completed errors. `read_bytes` counts the block
+reads that the process submits, and `write_bytes` the pages that it dirties,
+whoever writes them back (`stats::account_write`: the page cache, btrfs, and
+the filesystems and block device nodes that write through). FUSE writes and 9p
+transfers count too. Cached reads and memory files do not. Kernel-originated
 background I/O appears in disk totals, and `cancelled_write_bytes` counts the
 dirty page-cache bytes the process caused to never reach disk by truncating
 or evicting them before writeback, per folio at page granularity. Truncate
