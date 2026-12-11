@@ -99,6 +99,10 @@ fn move_status(error: narf_memory::AddressSpaceError) -> i32 {
 /// so a stale pid beats a null `pages` pointer. Checking the pointers first
 /// answered EFAULT for a request Linux answers ESRCH.
 ///
+/// The pages are the target's: another process's address space when `pid`
+/// names one the caller may ptrace, and the target nodes have to be in that
+/// task's cpuset.
+///
 /// `flags` is an `int`: only the low 32 bits are the caller's request, so a
 /// caller whose libc wrapper leaves junk in the high half of `r9` must not be
 /// told its flags are invalid.
@@ -125,11 +129,16 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
     // `find_mm_struct` (mm/migrate.c:2534-2552): pid 0 is current->mm;
     // otherwise `find_get_task_by_vpid(pid)` in the CALLER's pid namespace —
     // any thread, a non-leader's tid included — else -ESRCH; then
-    // ptrace_may_access, else -EPERM.
-    if let Err(errno) = resolve_mm_target(current_task_id(), a.arg0 as i32) {
-        ctx.set_return(errno_ret(errno));
-        return;
-    }
+    // ptrace_may_access, else -EPERM; then that task's mm, and the nodes its
+    // cpuset allows.
+    let (target_task, as_ref) = match resolve_mm_target(current_task_id(), a.arg0 as i32) {
+        Ok(target) => target,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
+    let task_nodes = narf_scheduler::task_mems_allowed(target_task);
     if count == 0 {
         ctx.set_return(SyscallReturn::ok(0));
         return;
@@ -138,10 +147,6 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EFAULT));
         return;
     }
-    let Some(as_ref) = current_address_space() else {
-        ctx.set_return(no_address_space());
-        return;
-    };
 
     let mut page_bytes = alloc::vec![0u8; count * 8];
     // SAFETY: copy_from_user range-validates the pointer array.
@@ -149,7 +154,7 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EFAULT));
         return;
     }
-    let mut node_bytes = if nodes_ptr != 0 {
+    let node_bytes = if nodes_ptr != 0 {
         let mut bytes = alloc::vec![0u8; count * 4];
         // SAFETY: copy_from_user range-validates the target-node array.
         if unsafe { copy_from_user(&mut bytes, nodes_ptr) }.is_err() {
@@ -161,19 +166,37 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         None
     };
     let mut statuses = alloc::vec![0u8; count * 4];
-    let mut not_moved = 0u64;
+    // How many entries have a status; `do_pages_move` stops at a bad node and
+    // leaves the rest of the array as it was.
+    let mut done = count;
+    let mut result = Ok(0u64);
     for i in 0..count {
         let off = i * 8;
         let va = u64::from_ne_bytes(page_bytes[off..off + 8].try_into().unwrap());
-        let status: i32 = if let Some(nodes) = node_bytes.as_mut() {
+        let status: i32 = if let Some(nodes) = node_bytes.as_ref() {
             let noff = i * 4;
             let target = i32::from_ne_bytes(nodes[noff..noff + 4].try_into().unwrap());
+            // `do_pages_move`: a node that is no node with memory ends the
+            // call with -ENODEV, one that the task's cpuset does not allow
+            // with -EACCES, after the pages before it.
             if target < 0 || target as u32 >= numa_node_count() {
-                not_moved += 1;
-                -EINVAL as i32
+                done = i;
+                result = Err(ENODEV);
+                break;
+            }
+            if target >= 64 || task_nodes & (1u64 << target) == 0 {
+                done = i;
+                result = Err(EACCES);
+                break;
+            }
+            let target = target as usize;
+            if !as_ref.contains_address(VirtAddr::new(va)) {
+                // `add_folio_for_migration`: no VMA.
+                -EFAULT as i32
             } else {
-                let target = target as usize;
-                // SAFETY: the live current AS owns its root and backing list.
+                // SAFETY: the target's address space is alive while the `Arc`
+                // lives, and migration takes its region lock and flushes its
+                // translations on every CPU itself.
                 let moved = match unsafe {
                     as_ref.migrate_page_to_node(VirtAddr::new(va), target, move_all)
                 } {
@@ -185,22 +208,41 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
                 match moved {
                     Ok(()) => target as i32,
                     Err(error) => {
-                        not_moved += 1;
-                        move_status(error)
+                        let status = move_status(error);
+                        // A page that could be found but not moved counts in
+                        // the result (`migrate_pages`' nr_failed); one that
+                        // was not found only has its status.
+                        if status == -ENOMEM as i32 {
+                            if let Ok(not_moved) = result.as_mut() {
+                                *not_moved += 1;
+                            }
+                        }
+                        status
                     }
                 }
             }
         } else {
-            mapped_phys(&as_ref, va)
-                .map(|phys| numa_node_for_phys(phys) as i32)
-                .unwrap_or(-ENOENT as i32)
+            page_status(&as_ref, va)
         };
         statuses[i * 4..i * 4 + 4].copy_from_slice(&status.to_ne_bytes());
     }
     // SAFETY: copy_to_user range-validates the status array.
-    if unsafe { copy_to_user(status_ptr, &statuses) }.is_err() {
+    if unsafe { copy_to_user(status_ptr, &statuses[..done * 4]) }.is_err() {
         ctx.set_return(errno_ret(EFAULT));
         return;
     }
-    ctx.set_return(SyscallReturn::ok(not_moved));
+    match result {
+        Ok(not_moved) => ctx.set_return(SyscallReturn::ok(not_moved)),
+        Err(errno) => ctx.set_return(errno_ret(errno)),
+    }
+}
+
+/// `do_pages_stat_array` for one page: the node of the page there, -ENOENT if
+/// there is none, -EFAULT if no mapping is there.
+fn page_status(as_ref: &AddressSpace, va: u64) -> i32 {
+    match as_ref.page_backing(VirtAddr::new(va & !0xFFF)) {
+        None => -EFAULT as i32,
+        Some((_, phys)) if phys.raw() == 0 => -ENOENT as i32,
+        Some((_, phys)) => numa_node_for_phys(phys.raw()) as i32,
+    }
 }

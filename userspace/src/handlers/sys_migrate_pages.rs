@@ -84,17 +84,31 @@ pub(crate) fn sys_migrate_pages(ctx: &mut dyn TrapContext) {
     // find_task_by_vpid(pid) : current` in the CALLER's pid namespace — any
     // thread, a non-leader's tid included — else -ESRCH; then
     // ptrace_may_access, else -EPERM.
-    if let Err(errno) = resolve_mm_target(current_task_id(), a.arg0 as i32) {
-        ctx.set_return(errno_ret(errno));
+    let caller = current_task_id();
+    let (target_task, as_ref) = match resolve_mm_target(caller, a.arg0 as i32) {
+        Ok(target) => target,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
+    // The nodes the target's cpuset allows have to include the new ones,
+    // unless the caller has CAP_SYS_NICE; and only those the caller's own
+    // cpuset allows are used.
+    let capable_nice = capable(CAP_SYS_NICE);
+    if new_nodes & !narf_scheduler::task_mems_allowed(target_task) != 0 && !capable_nice {
+        ctx.set_return(errno_ret(EPERM));
         return;
     }
-    let Some(as_ref) = current_address_space() else {
-        ctx.set_return(no_address_space());
+    let new_nodes = new_nodes & narf_scheduler::task_mems_allowed(caller);
+    if new_nodes == 0 {
+        ctx.set_return(errno_ret(EINVAL));
         return;
-    };
+    }
     // `capable(CAP_SYS_NICE) ? MPOL_MF_MOVE_ALL : MPOL_MF_MOVE`.
-    let move_all = capable(CAP_SYS_NICE);
-    // SAFETY: the current task owns/uses this live address space.
+    let move_all = capable_nice;
+    // SAFETY: the target's address space is alive while the `Arc` lives, and
+    // migration takes its region lock and flushes its translations itself.
     match unsafe { as_ref.migrate_pages_between(old_nodes, new_nodes, move_all) } {
         Ok(failed) => ctx.set_return(SyscallReturn::ok(failed as u64)),
         Err(_) => ctx.set_return(errno_ret(EINVAL)),

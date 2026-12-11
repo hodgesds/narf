@@ -442,6 +442,111 @@ fn a5(arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Sysca
     }
 }
 
+// ── move_pages on another process — mm/migrate.c find_mm_struct ──────────
+static OTHER_AS: narf_lib::sync::IrqSafeSpinLock<
+    Option<alloc::sync::Arc<narf_memory::AddressSpace>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(None);
+
+fn other_as_lookup(task: u64) -> Option<alloc::sync::Arc<narf_memory::AddressSpace>> {
+    if task == OTHER_TASK || task == OTHER_SIB_TASK {
+        OTHER_AS.lock().clone()
+    } else {
+        None
+    }
+}
+
+/// `find_mm_struct`: a pid that names another process the caller may ptrace
+/// names that process's mm, and move_pages looks at its pages, not the
+/// caller's (`do_pages_stat_array`: -EFAULT where it maps nothing). A node
+/// that is no node ends a move with -ENODEV (`do_pages_move`).
+fn smoke_abi_tid_move_pages_acts_on_the_targets_mm() -> TestResult {
+    with_groups(|| {
+        install_test_address_space()?;
+        const VA: u64 = 0x0000_0073_0000_0000;
+        // SAFETY: kernel tests run with paging up; a fresh inactive user root.
+        let other = unsafe { narf_memory::AddressSpace::new_for_user() }
+            .map(alloc::sync::Arc::new)
+            .map_err(|_| "the other process's address space")?;
+        let frame = narf_memory::alloc_frame()
+            .map_err(|_| "frame allocator drained")?
+            .start_address();
+        other
+            .map_region(narf_memory::Region {
+                base: narf_memory::VirtAddr::new(VA),
+                len: 4096,
+                perms: narf_memory::RegionPerms::READ | narf_memory::RegionPerms::WRITE,
+                phys: alloc::vec![frame].into(),
+            })
+            .map_err(|_| "map the other process's page")?;
+        let previous = crate::handlers::__test_swap_as_for_task_lookup(Some(other_as_lookup));
+        *OTHER_AS.lock() = Some(other.clone());
+        set_task(LEADER_TASK);
+        let pages = [VA, VA + 0x10_0000];
+        let mut status = [i32::MAX; 2];
+        let query = call(
+            Syscall::MovePages.raw(),
+            a5(
+                OTHER_PID,
+                2,
+                pages.as_ptr() as u64,
+                0,
+                status.as_mut_ptr() as u64,
+                0,
+            ),
+        );
+        let query_status = status;
+        let nodes = [0i32];
+        let mut moved = [i32::MAX; 1];
+        let move_one = call(
+            Syscall::MovePages.raw(),
+            a5(
+                OTHER_PID,
+                1,
+                pages.as_ptr() as u64,
+                nodes.as_ptr() as u64,
+                moved.as_mut_ptr() as u64,
+                0,
+            ),
+        );
+        let no_node = [4096i32];
+        let mut untouched = [i32::MAX; 1];
+        let bad_node = call(
+            Syscall::MovePages.raw(),
+            a5(
+                OTHER_PID,
+                1,
+                pages.as_ptr() as u64,
+                no_node.as_ptr() as u64,
+                untouched.as_mut_ptr() as u64,
+                0,
+            ),
+        );
+        *OTHER_AS.lock() = None;
+        crate::handlers::__test_swap_as_for_task_lookup(previous);
+        drop(other);
+        expect(query, 0, "move_pages(other pid) query failed")?;
+        if query_status[0] < 0 {
+            return Err("move_pages did not find the page in the target's mm");
+        }
+        if query_status[1] != EFAULT as i32 {
+            return Err("an address the target does not map was not -EFAULT");
+        }
+        expect(move_one, 0, "move_pages(other pid) to node 0 failed")?;
+        if moved[0] != 0 {
+            return Err("the target's page did not report node 0");
+        }
+        expect(bad_node, ENODEV, "a node that is no node was not -ENODEV")?;
+        if untouched[0] != i32::MAX {
+            return Err("a status past the bad node was written");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_tid_move_pages_acts_on_the_targets_mm
+);
+
 // ── process_vm_readv — mm/process_vm_access.c:197 find_get_task_by_vpid,
 // after the iovec imports (:273-283) ─────────────────────────────────────
 fn smoke_abi_tid_process_vm_readv_non_leader() -> TestResult {

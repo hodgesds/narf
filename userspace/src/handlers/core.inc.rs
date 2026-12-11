@@ -9675,21 +9675,28 @@ pub(crate) fn shares_mm(a: u64, b: u64) -> bool {
 
 /// The `pid` → mm step of migrate_pages(2) / move_pages(2): `pid ?
 /// find_task_by_vpid(pid) : current` (-ESRCH), then
-/// `ptrace_may_access(PTRACE_MODE_READ_REALCREDS)` (-EPERM). A thread of the
-/// caller's own process (a non-leader's tid included) names the caller's mm.
-///
-/// LINUX-GAP: NARF cannot operate on a foreign mm here, so any task whose mm
-/// the caller does not share is refused with -EPERM even when Linux's
-/// credential check would let a privileged caller through.
-pub(crate) fn resolve_mm_target(caller: u64, pid: i32) -> Result<(), i64> {
+/// `ptrace_may_access(PTRACE_MODE_READ_REALCREDS)` (-EPERM), then
+/// `get_task_mm` (-EINVAL for a task without one). A thread of the caller's
+/// own process (a non-leader's tid included) names the caller's mm. Returns
+/// the task, whose cpuset the nodes are checked against, and its mm.
+pub(crate) fn resolve_mm_target(caller: u64, pid: i32) -> Result<(u64, Arc<AddressSpace>), i64> {
     if pid == 0 {
-        return Ok(());
+        return current_address_space()
+            .map(|mm| (caller, mm))
+            .ok_or(EINVAL);
     }
     let target = find_task_by_vpid(caller, pid).ok_or(ESRCH)?;
-    if !ptrace_may_access(caller, target) || !shares_mm(caller, target) {
+    if !ptrace_may_access(caller, target) {
         return Err(EPERM);
     }
-    Ok(())
+    if shares_mm(caller, target) {
+        if let Some(mm) = current_address_space() {
+            return Ok((target, mm));
+        }
+    }
+    address_space_of_task(target)
+        .map(|mm| (target, mm))
+        .ok_or(EINVAL)
 }
 
 // ── NUMA memory policy: set_mempolicy / get_mempolicy / mbind ─────────

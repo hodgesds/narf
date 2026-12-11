@@ -2055,10 +2055,18 @@ single-node stub: `getcpu(2)` returns the current logical CPU and its
 SRAT proximity node. The x86_64 vDSO CPU-only fast path reads the logical CPU
 cookie from `IA32_TSC_AUX`, while node queries and aarch64 use the syscall until
 their vDSO topology cookies exist; libc `sched_getcpu()` therefore agrees with
-the syscall after migration. `move_pages(2)` walks the caller's page tables,
-reports physical placement, and can replace resident private backing on
-another node. `migrate_pages(2)` moves the caller's resident private pages
-between node masks. Fault-time `set_mempolicy(2)` and `mbind(2)` placement
+the syscall after migration. `move_pages(2)` and `migrate_pages(2)` act on
+the mm of the task `pid` names (`find_mm_struct`, `kernel_migrate_pages`): the
+caller's for 0 or a thread of its own process, another process's when
+`ptrace_may_access(PTRACE_MODE_READ_REALCREDS)` allows it, `EINVAL` for a task
+without one. `move_pages(2)` reports the node of each page (`-EFAULT` where no
+mapping is, `-ENOENT` where no page is) and can move resident private pages to
+another node; a node that is no node ends the call with `ENODEV` and one the
+target's cpuset does not allow with `EACCES`, after the pages before it, and
+the statuses after it are left as they were. Only pages that were found and
+could not be moved count in its result. `migrate_pages(2)` moves the target's
+resident private pages between node masks; new nodes outside the target's
+cpuset need `CAP_SYS_NICE`, and only those in the caller's cpuset are used. Fault-time `set_mempolicy(2)` and `mbind(2)` placement
 is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask;
 `get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports that effective constraint.
 Until either a task policy/range binding or restrictive cpuset mask has ever
