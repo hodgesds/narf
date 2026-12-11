@@ -1652,6 +1652,9 @@ impl AddressSpace {
     /// Allocation-free test for a permission/provenance marker on any VMA
     /// overlapping a range while the same transaction is held.
     pub unsafe fn range_intersects_perms_locked(/* ... */) -> bool;
+    /// The bytes from `base` to the end of the VMA containing it, under the
+    /// VMA transaction (what a shared duplicate can take from its source).
+    pub unsafe fn region_extent_from_locked(&self, base: VirtAddr) -> Option<u64>;
     /// Read, but do not consume, the default mmap candidate while the VMA
     /// transaction is held: the high-water cursor when that interval is free,
     /// otherwise the first free hole above the floor (`MappingLimit` only
@@ -1737,8 +1740,14 @@ impl AddressSpace {
         -> Result<(), FixedRelocationError>;
     pub unsafe fn relocate_shared_region_fixed_locked_limited(/* ... */)
         -> Result<Option<(u64, u64)>, FixedRelocationError>;
-    /// Create a second base-page VMA over an interval wholly contained in one
-    /// SHARED Region. Duplicate performs MEMLOCK then AS/DATA admission before
+    /// Create a second base-page VMA over an interval of one SHARED Region.
+    /// A DontUnmap interval lies wholly in it; a Duplicate of a FILE_DEMAND
+    /// Region may reach past it, the destination's further pages lazy (its
+    /// faults ask the object), and overlaps only a destination that starts
+    /// below the source and reaches it (`vrm_overlaps` with an old length of
+    /// 0). A fixed Duplicate judges the source before it punches the target
+    /// and looks the source up again after (`mremap_to`): `Unmapped` with
+    /// `target_punched` if the punch took it. Duplicate performs MEMLOCK then AS/DATA admission before
     /// a fixed punch; DontUnmap skips MEMLOCK, admits AS/DATA after a fixed
     /// punch, clears LOCKED|LOCK_ONFAULT on the source Region, and moves each
     /// resident source leaf/rmap owner to the destination so the retained

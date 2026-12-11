@@ -705,9 +705,17 @@ has the duplicate populated afterwards). As in `check_prep_vma`, a duplicate
 of a sealed VMA is EPERM, of a private one EINVAL, of a `VM_PFNMAP` one
 (`SHARED | LOCK_EXEMPT`, not file-demand) EFAULT, and RLIMIT_MEMLOCK
 (`EAGAIN`) is checked before a missing `MREMAP_MAYMOVE` (`ENOMEM`). A
-duplicate longer than what is left of the source VMA, and a fixed target that
-overlaps the source VMA past `old_addr`, are refused, where Linux maps the
-further pages of the object. File-demand slices and SysV attachment/nattch state are
+duplicate maps the object of the VMA at `old_addr` from there for the new
+length, past the end of that VMA if it asks (`copy_vma`): the further pages
+start lazy, its owner row reads them from the same file, and a fault past
+the object's end is SIGBUS. A fixed duplicate overlaps only a target that
+starts below `old_addr` and reaches it (`vrm_overlaps` with an old length of
+0, EINVAL); otherwise its target is unmapped first and the VMA at `old_addr`
+looked up again (`mremap_to`): a target that took it fails with EFAULT, the
+target unmapped; one that took the rest of it duplicates what is left.
+`LINUX-GAP`: a SysV segment's duplicate does not reach past its VMA (EFAULT),
+since its attachment maps the segment eagerly rather than by faults.
+File-demand slices and SysV attachment/nattch state are
 fallibly prepared and published atomically with every memory outcome,
 including fixed target retirement and a later source-tail shrink on failure.
 A hugetlb VMA follows `align_hugetlb`: both lengths round up to its page

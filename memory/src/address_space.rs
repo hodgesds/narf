@@ -42,6 +42,8 @@ mod private_file_tests;
 mod region_index;
 #[path = "remote_access.rs"]
 mod remote_access;
+#[path = "shared_duplicate_tests.rs"]
+mod shared_duplicate_tests;
 #[path = "shared_relocation.rs"]
 mod shared_relocation;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -4323,6 +4325,20 @@ impl AddressSpace {
             .map(|region| region.perms)
     }
 
+    /// The bytes from `base` to the end of the base-page VMA containing it,
+    /// without cloning proportional backing metadata.
+    ///
+    /// # Safety
+    /// The caller must hold [`Self::with_vma_transaction`] while using the
+    /// answer to choose a subsequent structural operation.
+    pub unsafe fn region_extent_from_locked(&self, base: VirtAddr) -> Option<u64> {
+        let lo = base.as_u64();
+        self.regions
+            .lock()
+            .containing(lo)
+            .map(|region| region.base.as_u64().saturating_add(region.len) - lo)
+    }
+
     /// Whether any base-page VMA overlapping `[base, base + len)` carries
     /// `perms`, without cloning proportional backing metadata.
     ///
@@ -6730,6 +6746,64 @@ impl AddressSpace {
         Ok((old_lo, old_hi, new_lo, new_hi))
     }
 
+    /// [`Self::relocation_bounds`] for a shared alias of `len` bytes. A
+    /// duplicate (mremap with an old length of 0) takes nothing from the
+    /// source range, so it overlaps only a destination that starts below
+    /// `source` and reaches past it (`vrm_overlaps` with `old_len` 0); its
+    /// source range is where the object is read from, not a range it moves.
+    fn alias_bounds(
+        source: VirtAddr,
+        len: u64,
+        destination: VirtAddr,
+        mode: SharedMremapMode,
+    ) -> Result<(u64, u64, u64, u64), AddressSpaceError> {
+        if mode == SharedMremapMode::DontUnmap {
+            return Self::relocation_bounds(source, len, destination, len);
+        }
+        let source_lo = source.as_u64();
+        let destination_lo = destination.as_u64();
+        if source_lo & 0xFFF != 0 || destination_lo & 0xFFF != 0 || len == 0 || len & 0xFFF != 0 {
+            return Err(AddressSpaceError::AlignmentMismatch);
+        }
+        let destination_hi = destination_lo
+            .checked_add(len)
+            .filter(|end| *end <= Self::USER_HALF_END)
+            .ok_or(AddressSpaceError::OutOfRange)?;
+        if source_lo >= Self::USER_HALF_END {
+            return Err(AddressSpaceError::OutOfRange);
+        }
+        let source_hi = source_lo.saturating_add(len).min(Self::USER_HALF_END);
+        if source_lo > destination_lo && destination_hi > source_lo {
+            return Err(AddressSpaceError::Overlap);
+        }
+        Ok((source_lo, source_hi, destination_lo, destination_hi))
+    }
+
+    /// Whether a shared alias may read up to `source_hi` from `region`, the
+    /// VMA at the alias's source. A `DontUnmap` alias moves that range, which
+    /// must lie in the one VMA (`check_prep_vma`: `old_len > vma->vm_end -
+    /// addr` is -EFAULT). A duplicate maps the VMA's object from `source_lo`
+    /// on, as far as it asks (`copy_vma` of the new length): past the VMA the
+    /// new mapping is lazy and its faults ask the object, which raises
+    /// SIGBUS past its end. Only an object that serves faults has such a
+    /// tail: a file's or shmem's (`FILE_DEMAND`); an eagerly mapped SysV
+    /// segment does not (`LINUX-GAP`).
+    fn check_shared_alias_extent(
+        region: &Region,
+        source_hi: u64,
+        mode: SharedMremapMode,
+    ) -> Result<(), AddressSpaceError> {
+        let end = region.base.as_u64().saturating_add(region.len);
+        if source_hi <= end
+            || mode == SharedMremapMode::Duplicate
+                && region.perms.contains(RegionPerms::FILE_DEMAND)
+        {
+            Ok(())
+        } else {
+            Err(AddressSpaceError::Unmapped)
+        }
+    }
+
     fn check_relocation_limits(
         &self,
         old_base: VirtAddr,
@@ -7901,10 +7975,12 @@ impl AddressSpace {
     /// resident leaf/rmap owner to the destination and leaves the source
     /// translation absent until its normal shared-backing refault.
     ///
-    /// The interval may begin inside a Region but must remain wholly within
-    /// that one Region. File/SysV ownership above the memory crate must be
-    /// cloned in the same outer transaction before faults may observe lazy
-    /// `FILE_DEMAND` slots at the destination.
+    /// The interval may begin inside a Region. A `DontUnmap` interval must
+    /// remain wholly within that one Region; a `Duplicate` of a `FILE_DEMAND`
+    /// Region may reach past it, and the destination's pages past it start
+    /// lazy (see [`Self::check_shared_alias_extent`]). File/SysV ownership
+    /// above the memory crate must be cloned in the same outer transaction
+    /// before faults may observe lazy `FILE_DEMAND` slots at the destination.
     ///
     /// # Safety
     /// The caller must hold [`Self::with_vma_transaction`] followed by
@@ -7921,7 +7997,7 @@ impl AddressSpace {
         // Deferred-flush publisher gate (see `map_region_inner`).
         self.flush_deferred_if_overlapping(destination.as_u64(), len.div_ceil(0x1000));
         let (source_lo, source_hi, destination_lo, destination_hi) =
-            Self::relocation_bounds(source, len, destination, len)?;
+            Self::alias_bounds(source, len, destination, mode)?;
 
         // Keep the established huge -> regular order through validation,
         // destination leaf installation, lifetime retention, and publication.
@@ -7936,20 +8012,24 @@ impl AddressSpace {
             return Err(AddressSpaceError::Overlap);
         }
         let mut regions = self.regions.lock();
+        let source_region = regions
+            .containing(source_lo)
+            .ok_or(AddressSpaceError::Unmapped)?;
+        Self::check_shared_alias_extent(source_region, source_hi, mode)?;
+        let source_region_base = source_region.base.as_u64();
+        let source_perms = source_region.perms;
+        // The part of the source VMA the alias maps; a duplicate's tail past
+        // it starts lazy.
+        let source_len =
+            source_hi.min(source_region_base.saturating_add(source_region.len)) - source_lo;
         if regions
             .swap_pages
-            .range(source_lo..source_hi)
+            .range(source_lo..source_lo + source_len)
             .next()
             .is_some()
         {
             return Err(AddressSpaceError::NotImplemented);
         }
-        let source_region = regions
-            .containing(source_lo)
-            .filter(|region| source_hi <= region.base.as_u64().saturating_add(region.len))
-            .ok_or(AddressSpaceError::Unmapped)?;
-        let source_region_base = source_region.base.as_u64();
-        let source_perms = source_region.perms;
         if !source_perms.contains(RegionPerms::SHARED) {
             return Err(AddressSpaceError::SharedMapping);
         }
@@ -7985,7 +8065,8 @@ impl AddressSpace {
 
         let first = usize::try_from((source_lo - source_region_base) >> 12)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
-        let pages = usize::try_from(len >> 12).map_err(|_| AddressSpaceError::AllocationFailed)?;
+        let pages =
+            usize::try_from(source_len >> 12).map_err(|_| AddressSpaceError::AllocationFailed)?;
         let sparse_file = source_perms.contains(RegionPerms::FILE_DEMAND);
         let requested_end = first
             .checked_add(pages)
@@ -7999,7 +8080,7 @@ impl AddressSpace {
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
         let source_view = Region {
             base: source,
-            len,
+            len: source_len,
             perms: source_perms,
             phys: alias_phys,
         };
@@ -8272,10 +8353,15 @@ impl AddressSpace {
             target_punched: false,
             source_shrunk: false,
         };
-        Self::relocation_bounds(source, len, destination, len).map_err(early)?;
+        Self::alias_bounds(source, len, destination, mode).map_err(early)?;
         if !shared_transaction_held {
             return Err(early(AddressSpaceError::SharedMapping));
         }
+        // `check_prep_vma` judges the VMA at `source` before the target is
+        // unmapped; `mremap_to` then unmaps the target and looks the VMA up
+        // again, so a duplicate whose target takes the VMA (or the part of it
+        // at `source`) fails with -EFAULT after the unmap, and one whose
+        // target takes the rest of it duplicates what is left.
         self.check_shared_mremap_source_locked(source, len, mode)
             .map_err(early)?;
         if mode == SharedMremapMode::Duplicate {
@@ -8350,23 +8436,29 @@ impl AddressSpace {
         if source_lo & 0xFFF != 0 || len == 0 || len & 0xFFF != 0 {
             return Err(AddressSpaceError::AlignmentMismatch);
         }
-        let source_hi = source_lo
-            .checked_add(len)
-            .filter(|end| *end <= Self::USER_HALF_END)
-            .ok_or(AddressSpaceError::OutOfRange)?;
+        let source_hi = if mode == SharedMremapMode::Duplicate {
+            // Where a duplicate reads its object from, not a range of its own.
+            source_lo.saturating_add(len).min(Self::USER_HALF_END)
+        } else {
+            source_lo
+                .checked_add(len)
+                .filter(|end| *end <= Self::USER_HALF_END)
+                .ok_or(AddressSpaceError::OutOfRange)?
+        };
         let regions = self.regions.lock();
+        let source = regions
+            .containing(source_lo)
+            .ok_or(AddressSpaceError::Unmapped)?;
+        Self::check_shared_alias_extent(source, source_hi, mode)?;
+        let source_end = source_hi.min(source.base.as_u64().saturating_add(source.len));
         if regions
             .swap_pages
-            .range(source_lo..source_hi)
+            .range(source_lo..source_end)
             .next()
             .is_some()
         {
             return Err(AddressSpaceError::NotImplemented);
         }
-        let source = regions
-            .containing(source_lo)
-            .filter(|region| source_hi <= region.base.as_u64().saturating_add(region.len))
-            .ok_or(AddressSpaceError::Unmapped)?;
         if !source.perms.contains(RegionPerms::SHARED) {
             return Err(AddressSpaceError::SharedMapping);
         }
