@@ -491,6 +491,10 @@ pub struct UserTaskCtx {
     /// `hung_task_timeout_secs` while the task is still in such a park means
     /// it was never woken. Written only by the task itself.
     pub uninterruptible_parks: AtomicU64,
+    /// The wait this task is about to park in ends on any signal, so that park
+    /// is not one of `uninterruptible_parks`. Set by the future that it waits
+    /// for and taken by the park, both in the task itself.
+    pub sleeps_interruptible: core::sync::atomic::AtomicBool,
     /// The scheduling point (`cond_resched` caller) this task yielded at
     /// and is runnable from, as a `&'static Location` address; 0 otherwise.
     pub yield_site: core::sync::atomic::AtomicUsize,
@@ -1178,6 +1182,7 @@ impl UserTaskCtx {
             in_syscall: core::sync::atomic::AtomicU32::new(0),
             park_site: core::sync::atomic::AtomicUsize::new(0),
             uninterruptible_parks: AtomicU64::new(0),
+            sleeps_interruptible: core::sync::atomic::AtomicBool::new(false),
             yield_site: core::sync::atomic::AtomicUsize::new(0),
             kernel_stack_top: AtomicU64::new(0),
             process: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),

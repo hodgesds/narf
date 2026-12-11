@@ -625,6 +625,14 @@ static SYNC_WAIT_HOOKS: narf_filesystem::sync_wait::SyncWaitHooks =
 static KILL_HOOKS: narf_filesystem::killable::KillHooks = narf_filesystem::killable::KillHooks {
     current: crate::killable_wait::hook_current,
     pending: crate::killable_wait::hook_pending,
+    interrupted: has_interrupting_signal,
+    interruptible: |task| {
+        let _ = crate::task::with_task_ref(task, |t| {
+            t.uctx
+                .sleeps_interruptible
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        });
+    },
     arm: register_signal_waker,
     disarm: drop_signal_waker,
     owner: crate::killable_wait::hook_owner,
@@ -738,18 +746,26 @@ fn park_pending_future(caller: &'static core::panic::Location<'static>) -> bool 
     // A synchronous kernel wait: only the future's completion ends it, never
     // a signal — Linux's TASK_UNINTERRUPTIBLE (see `PARK_SITE_UNINTERRUPTIBLE`).
     // Counting it gives the hung-task detector its switch count; this task
-    // is the only writer, so a plain load + store is enough.
-    let parks = uc
-        .uninterruptible_parks
-        .load(core::sync::atomic::Ordering::Relaxed);
-    uc.uninterruptible_parks.store(
-        parks.wrapping_add(1),
-        core::sync::atomic::Ordering::Relaxed,
-    );
-    uc.park_site.store(
-        site | PARK_SITE_UNINTERRUPTIBLE,
-        core::sync::atomic::Ordering::Relaxed,
-    );
+    // is the only writer, so a plain load + store is enough. A future that
+    // signals do end says so before it returns
+    // (`narf_filesystem::killable::KillHooks::interruptible`).
+    let interruptible = uc
+        .sleeps_interruptible
+        .swap(false, core::sync::atomic::Ordering::Relaxed);
+    let kind = if interruptible {
+        0
+    } else {
+        let parks = uc
+            .uninterruptible_parks
+            .load(core::sync::atomic::Ordering::Relaxed);
+        uc.uninterruptible_parks.store(
+            parks.wrapping_add(1),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        PARK_SITE_UNINTERRUPTIBLE
+    };
+    uc.park_site
+        .store(site | kind, core::sync::atomic::Ordering::Relaxed);
     uc.parked_in_syscall
         .store(true, core::sync::atomic::Ordering::Release);
     // SAFETY: a current stackful task and its executor context were verified

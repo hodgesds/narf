@@ -594,6 +594,8 @@ fn try_record_lock(
         }
         // The server's own answer. EAGAIN arrives as `Busy`.
         Some(Err(narf_filesystem::FsError::Busy)) => return Err(EAGAIN),
+        // `fuse_setlk`: "locking is restartable".
+        Some(Err(narf_filesystem::FsError::Interrupted)) => return Ok(LockEnd::Interrupted),
         Some(Err(error)) => return Err(copy_fs_errno(error)),
     }
     // "Detect close/fcntl races and recover by zapping all POSIX locks

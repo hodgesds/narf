@@ -655,6 +655,8 @@ fn smoke_writeback_throttle_state_is_per_task() -> TestResult {
     static TASK_A_HOOKS: KillHooks = KillHooks {
         current: || 1001,
         pending: |_| false,
+        interrupted: |_| false,
+        interruptible: |_| {},
         arm: |_, _| {},
         disarm: |_| {},
         owner: || 0,
@@ -662,6 +664,8 @@ fn smoke_writeback_throttle_state_is_per_task() -> TestResult {
     static TASK_B_HOOKS: KillHooks = KillHooks {
         current: || 1145,
         pending: |_| false,
+        interrupted: |_| false,
+        interruptible: |_| {},
         arm: |_, _| {},
         disarm: |_| {},
         owner: || 0,

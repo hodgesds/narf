@@ -3047,9 +3047,19 @@ matching Linux's connection-level timeout behavior.
   read reports `EAGAIN`.
 - A daemon buffer smaller than the next complete request reports
   `EINVAL` without consuming or truncating that request.
+- A signal for the caller of any request, not only a lock, tells the daemon:
+  `FUSE_INTERRUPT` names the request, its own ID is the request's with the low
+  bit set (request IDs are even), it goes before every queued request, and it
+  is sent once the daemon has the request. The caller keeps waiting
+  until the daemon answers, usually with `EINTR`. The daemon need not answer
+  the interrupt; `EAGAIN` queues it again and `ENOSYS` stops interrupts on the
+  connection. A fatal signal takes back a request that the daemon has not read
+  (`EINTR`), except `INIT`, `FLUSH`, `RELEASE`, `RELEASEDIR` and `DESTROY`; one
+  that it has read is waited for (Linux `request_wait_answer`). The first wait
+  is interruptible, so the hung-task detector does not report it.
 - Dropping an unsent VFS future removes its queued request and reply
   slot. Dropping a request already delivered to the daemon queues
-  `FUSE_INTERRUPT` naming the original unique ID; late replies are ignored.
+  `FUSE_INTERRUPT` unless a signal already did; late replies are ignored.
 - Directory traffic uses `OPENDIR`, `READDIR`, and `RELEASEDIR`, which
   are distinct from regular-file `OPEN` and `RELEASE`.
 - The bridge supports lookup, getattr/setattr, create, mknod, mkdir,
