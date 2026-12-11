@@ -944,10 +944,10 @@ RCU read section before I/O or parking; the returned references own their
 lifetimes. `flock` obtains its operations and owner from one slot and retains
 that description through each acquisition attempt even if a shared-table peer
 closes the descriptor concurrently. A conflicting blocking `flock` waits
-interruptibly and retries even if the descriptor has `O_NONBLOCK`.
-`LOCK_NB` requests an immediate `EWOULDBLOCK`. Converting a shared lock to
-exclusive releases the previous lock before waiting. Owned references are
-released before a retry parks, including the legacy nonlocal-yield path.
+interruptibly even if the descriptor has `O_NONBLOCK`.
+`LOCK_NB` requests an immediate `EWOULDBLOCK`. A conversion gives up the
+previous lock first and stays without one if it fails. Owned references are
+released before the wait parks, including the legacy nonlocal-yield path.
 Retired metadata contains only weak references, so grace periods do not
 postpone last-description close effects. Directory growth follows the table's
 geometric capacity. All RCU metadata allocations are fallible, and allocation
@@ -3747,6 +3747,21 @@ filesystem that implements locking (FUSE) sends them to its server, with each
 lock and with the flush of each close. `F_GETLK` reports the process that took
 the lock, as the caller's pid namespace sees it.
 
+`flock`, record and `F_OFD_*` locks share one table (`fd::locks`, Linux
+`fs/locks.c`). A waiter queues on the lock that blocks it, or behind the waiter
+that does, and sleeps until that one is gone: released, downgraded, closed or
+exited. There is no retry timer. Before a record lock waits, the kernel follows
+what its blockers wait for; if that leads back to the caller the request fails
+with `EDEADLK` (`posix_locks_deadlock`). Locks of an open file description are
+exempt, as they belong to nobody who could wait. `/proc/locks` lists the waiters
+under their lock.
+
+Every close of a descriptor calls the file's `flush` with the table's lock
+owner (Linux `filp_close`): `close`, `dup2` and `dup3` onto an open descriptor,
+`close_range`, the close-on-exec files of an `execve`, and the end of the last
+task that uses the table. `close(2)` returns what `flush` returned, and the
+descriptor is gone all the same. An `O_PATH` descriptor is not flushed.
+
 `execve` replaces the program of the whole process (Linux `de_thread`). Once
 the new image is loaded the other threads are killed, and the calling thread
 waits until each has finished its exit; a failed `execve` kills nothing. The
@@ -3778,9 +3793,22 @@ are those of the thread, and the rest is the process's.
 A thread that exits, or replaces its program, first goes through the robust
 futexes it registered (`set_robust_list`), while its address space is still
 there (Linux `futex_exit_release`, `futex_exec_release`). A word that names the
-thread by its `gettid()` gets FUTEX_OWNER_DIED, and one waiter is woken. Then
-the child-tid word is cleared and a waiter woken; an exec does that only if
-somebody else uses the address space. Both come before a vfork parent resumes.
+thread by its `gettid()` gets FUTEX_OWNER_DIED, and one waiter is woken. The PI
+futexes that it still owns go to their next waiter, on a robust list or not
+(`exit_pi_state_list`). Then the child-tid word is cleared and a waiter woken;
+an exec does that only if somebody else uses the address space. All of it comes
+before a vfork parent resumes.
+
+A contended PI futex has a state in the kernel (`futex_pi`, Linux
+`kernel/futex/pi.c`): its owner, and its waiters by priority and then by
+arrival. The owner runs at least at the real-time priority of its first waiter
+(`futex_pi::boost_of`), and so does whoever that owner waits for. A lock request
+that would close a circle of owners and waiters is `EDEADLK`. The word names the
+owner whenever the state does: both change under a mutex of this one futex,
+because a user access may sleep here, where Linux holds spinlocks with page
+faults disabled. `FUTEX_WAKE`, `FUTEX_WAKE_OP` and the requeue operations are
+`EINVAL` when they meet a PI waiter. `FUTEX_WAIT_REQUEUE_PI` and
+`FUTEX_CMP_REQUEUE_PI` are not implemented (`ENOSYS`).
 
 The child becomes runnable only after fallible validation, PID/TID allocation,
 namespace binding, pidfd installation, cgroup placement, and user-memory
