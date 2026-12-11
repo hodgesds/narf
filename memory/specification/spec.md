@@ -1331,6 +1331,9 @@ impl AddressSpace {
     /// Remove an exact huge mapping and return its backing to the pool.
     pub fn unmap_huge_region(&self, base: VirtAddr)
         -> Result<(), AddressSpaceError>;
+    /// The page size of the hugetlb VMA containing `va`, if any
+    /// (`huge_page_size(hstate_vma(vma))`; mremap's `align_hugetlb`).
+    pub fn hugetlb_page_size_at(&self, va: VirtAddr) -> Option<u64>;
     /// Final-process exit teardown for an address space which was never shared
     /// with CLONE_VM. Retires every user mapping and empty intermediate page
     /// table while retaining the root and PCID/ASID until final Drop. Refuses a

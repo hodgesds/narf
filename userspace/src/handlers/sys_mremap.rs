@@ -31,6 +31,31 @@ fn duplicate_refusal(old_len: u64, source_perms: RegionPerms) -> Result<(), i64>
     Ok(())
 }
 
+/// `check_prep_vma` → `align_hugetlb` for a hugetlb VMA: both lengths round
+/// up to its page size, the old and the new address (as passed, whatever the
+/// flags) must be aligned to it, and the VMA cannot grow, since its
+/// reservation cannot be split. A duplicate (an old length of 0) therefore
+/// always fails with EINVAL.
+fn hugetlb_refusal(
+    old_addr: u64,
+    old_len: u64,
+    new_len_requested: u64,
+    new_addr: u64,
+    page_size: u64,
+) -> Result<(), i64> {
+    let align = |len: u64| {
+        len.checked_add(page_size - 1)
+            .map(|len| len & !(page_size - 1))
+    };
+    let old_len = align(old_len).ok_or(EINVAL)?;
+    let new_len = align(new_len_requested).ok_or(EINVAL)?;
+    if old_addr & (page_size - 1) != 0 || new_addr & (page_size - 1) != 0 || new_len > old_len
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 fn round_len(requested: u64) -> Result<u64, i64> {
     requested
         .checked_add(0xFFF)
@@ -878,6 +903,14 @@ pub(crate) fn sys_mremap(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
+    if let Some(page_size) = as_ref.hugetlb_page_size_at(VirtAddr::new(args.arg0)) {
+        if let Err(errno) =
+            hugetlb_refusal(args.arg0, old_len, args.arg2, args.arg4, page_size)
+        {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
     let task = current_task_id();
     let authority = current_mlock_authority();
     let defaults = default_rlimits();
@@ -1562,4 +1595,26 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace", smoke_mremap_rejects_unsafe_flag_shapes);
+
+    /// `align_hugetlb`: a hugetlb VMA is never duplicated or grown, and both
+    /// addresses must be aligned to its page size, whatever the flags.
+    fn smoke_mremap_hugetlb_refuses_duplicates_and_growth() -> TestResult {
+        const HUGE: u64 = 2 << 20;
+        const AT: u64 = 0x0000_7000_0000_0000;
+        let cases = [
+            ((AT, 0, HUGE, 0), Err(EINVAL), "a hugetlb duplicate was accepted"),
+            ((AT, HUGE, 2 * HUGE, 0), Err(EINVAL), "a hugetlb VMA grew"),
+            ((AT + 4096, HUGE, HUGE, 0), Err(EINVAL), "an unaligned address passed"),
+            ((AT, HUGE, HUGE, AT + 4096), Err(EINVAL), "an unaligned new address passed"),
+            ((AT, 2 * HUGE, HUGE, 0), Ok(()), "a hugetlb shrink was refused"),
+            ((AT, 4096, 8192, 0), Ok(()), "lengths were not rounded to the huge page"),
+        ];
+        for ((old_addr, old_len, new_len, new_addr), want, why) in cases {
+            if hugetlb_refusal(old_addr, old_len, new_len, new_addr, HUGE) != want {
+                return TestResult::Fail(why);
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace", smoke_mremap_hugetlb_refuses_duplicates_and_growth);
 }
