@@ -16,6 +16,7 @@ narf-lib = { path = "../lib" }
 narf-capabilities = { path = "../capabilities" }
 narf-scheduler = { path = "../scheduler" }
 narf-tpm = { path = "../tpm" }
+narf-crypto = { path = "../crypto" }
 narf-kernel-test = { path = "../verification/kernel-test" }
 async-trait = "0.1"
 

@@ -710,21 +710,88 @@ pub async fn measure_phys(
     measure(pcr, label, slice).await
 }
 
-/// Measure an SPDM device's firmware and state.
+/// Outcome of an SPDM device attestation attempt.
+///
+/// `Unattested` is the only outcome P1 of the SPDM programme
+/// (#1864) can produce: the session foundation runs, but chain
+/// verification (P2), CHALLENGE (P3), and signed measurements
+/// (P4) do not exist yet, so nothing the device said has been
+/// proven and nothing is extended into any PCR. Callers must
+/// surface this state, not treat it as a successful measurement.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DeviceAttestation {
+    /// Session foundation completed; device identity and
+    /// measurements are NOT verified. No PCR was extended.
+    Unattested,
+}
+
+/// Why an SPDM device attestation attempt failed. Attestation
+/// failures are errors the caller surfaces — never swallowed
+/// into an `Ok` that looks like a measured device.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MeasureDeviceError {
+    Spdm(narf_spdm::SpdmError),
+    Tpm(TpmError),
+}
+
+impl From<narf_spdm::SpdmError> for MeasureDeviceError {
+    fn from(e: narf_spdm::SpdmError) -> Self {
+        MeasureDeviceError::Spdm(e)
+    }
+}
+
+impl From<TpmError> for MeasureDeviceError {
+    fn from(e: TpmError) -> Self {
+        MeasureDeviceError::Tpm(e)
+    }
+}
+
+/// Extend *verified* SPDM measurements into `pcr`.
+///
+/// This is the only SPDM-to-PCR path, and it accepts only
+/// [`narf_spdm::VerifiedMeasurements`] — a type with no
+/// constructor until P4 signature verification lands. Unverified
+/// wire bytes cannot reach a PCR through here by construction.
+pub async fn extend_verified_measurements(
+    pcr: u32,
+    label: &'static str,
+    verified: &narf_spdm::VerifiedMeasurements,
+) -> Result<(), TpmError> {
+    for m in verified.measurements() {
+        measure(pcr, label, &m.data).await?;
+    }
+    Ok(())
+}
+
+/// Run the SPDM session foundation against a device and report
+/// its attestation state.
+///
+/// Until P4, this extends nothing: it establishes VCA, fetches
+/// digests, retrieves and hash-checks the first populated
+/// slot's certificate chain (explicitly unverified), and
+/// returns [`DeviceAttestation::Unattested`]. `pcr`/`label` name
+/// where verified measurements *will* land once P4 exists; they
+/// are unused today precisely because extending unverified
+/// bytes was the #1864 defect. Which PCR SPDM measurements
+/// belong in is an open question for the maintainer (the spdm
+/// README historically said 17/18; no in-tree caller passes a
+/// PCR today) — this function does not silently pick one.
 pub async fn measure_device(
     pcr: u32,
     label: &'static str,
     device: &dyn narf_spdm::AttestationDevice,
-) -> Result<(), TpmError> {
+) -> Result<DeviceAttestation, MeasureDeviceError> {
+    let _ = (pcr, label);
     let mut session = narf_spdm::SpdmSession::new(device);
-    if let Ok(_caps) = session.establish().await {
-        if let Ok(measurements) = session.collect_measurements().await {
-            for m in measurements {
-                measure(pcr, label, &m.data).await?;
-            }
-        }
-    }
-    Ok(())
+    session.establish().await?;
+    let digests = session.get_digests().await?;
+    let slot = digests
+        .first_populated_slot()
+        .ok_or(narf_spdm::SpdmError::SlotNotPopulated(0))?;
+    // Retrieved and hash-bound, but NOT signature-verified:
+    // the value is dropped, never extended.
+    let _unverified_chain = session.get_certificate_chain(slot).await?;
+    Ok(DeviceAttestation::Unattested)
 }
 
 /// Measure the bootloader's command-line string into PCR 5 with event
@@ -1979,4 +2046,131 @@ fn smoke_measure_firmware_cross_check_matches_and_mismatches() -> TestResult {
 kernel_test_in!(
     "frame/measure",
     smoke_measure_firmware_cross_check_matches_and_mismatches
+);
+
+/// Spec-shaped SPDM responder for the honesty smoke: serves VCA,
+/// DIGESTS, and a two-certificate chain from raw DSP0274 layouts.
+/// It exists to prove `measure_device` extends nothing even when
+/// the device answers perfectly — until P4, a well-behaved
+/// responder is still unattested.
+struct HonestyResponder {
+    fail: bool,
+}
+
+#[async_trait]
+impl narf_spdm::AttestationDevice for HonestyResponder {
+    async fn send_receive(&self, request: &[u8]) -> Result<Vec<u8>, narf_spdm::SpdmError> {
+        if self.fail {
+            return Ok(alloc::vec![request[0], 0x7F, 0x04, 0x00]);
+        }
+        let version = request[0];
+        let mut root = alloc::vec![0x30, 0x81, 40];
+        root.extend_from_slice(&[0xA0u8; 40]);
+        let mut leaf = alloc::vec![0x30, 24];
+        leaf.extend_from_slice(&[0xB0u8; 24]);
+        let total = 4 + 32 + root.len() + leaf.len();
+        let mut blob = Vec::with_capacity(total);
+        blob.extend_from_slice(&(total as u16).to_le_bytes());
+        blob.extend_from_slice(&[0, 0]);
+        blob.extend_from_slice(&sha256(&root));
+        blob.extend_from_slice(&root);
+        blob.extend_from_slice(&leaf);
+        let mut resp = Vec::new();
+        match request[1] {
+            0x84 => {
+                resp.extend_from_slice(&[0x10, 0x04, 0, 0, 0, 1]);
+                resp.extend_from_slice(&0x1200u16.to_le_bytes());
+            }
+            0xE1 => {
+                resp.extend_from_slice(&[version, 0x61, 0, 0, 0, 0, 0, 0]);
+                // CERT_CAP | CHAL_CAP | MEAS_CAP=10b.
+                resp.extend_from_slice(&0x16u32.to_le_bytes());
+                resp.extend_from_slice(&4096u32.to_le_bytes());
+                resp.extend_from_slice(&4096u32.to_le_bytes());
+            }
+            0xE3 => {
+                resp.extend_from_slice(&[version, 0x63, 0, 0]);
+                resp.extend_from_slice(&36u16.to_le_bytes());
+                resp.extend_from_slice(&[1, 0]);
+                resp.extend_from_slice(&2u32.to_le_bytes()); // meas hash SHA-256
+                resp.extend_from_slice(&(1u32 << 4).to_le_bytes()); // ECDSA P-256
+                resp.extend_from_slice(&1u32.to_le_bytes()); // SHA-256
+                resp.extend_from_slice(&[0u8; 12]);
+                resp.extend_from_slice(&[0, 0, 0, 0]);
+            }
+            0x81 => {
+                resp.extend_from_slice(&[version, 0x01, 0, 0b001]);
+                resp.extend_from_slice(&sha256(&blob));
+            }
+            0x82 => {
+                let offset = u16::from_le_bytes([request[4], request[5]]) as usize;
+                let length = u16::from_le_bytes([request[6], request[7]]) as usize;
+                let portion = length.min(blob.len() - offset);
+                let remainder = blob.len() - offset - portion;
+                resp.extend_from_slice(&[version, 0x02, 0, 0]);
+                resp.extend_from_slice(&(portion as u16).to_le_bytes());
+                resp.extend_from_slice(&(remainder as u16).to_le_bytes());
+                resp.extend_from_slice(&blob[offset..offset + portion]);
+            }
+            _ => return Err(narf_spdm::SpdmError::Protocol),
+        }
+        Ok(resp)
+    }
+}
+
+fn smoke_measure_device_never_extends_unverified() -> TestResult {
+    __reset_for_test();
+    narf_scheduler::__reset_queues_for_test();
+    let slot: Arc<IrqSafeSpinLock<Option<Result<DeviceAttestation, MeasureDeviceError>>>> =
+        Arc::new(IrqSafeSpinLock::new(None));
+    let out = slot.clone();
+    narf_scheduler::spawn(async move {
+        let mock = HonestyResponder { fail: false };
+        *out.lock() = Some(measure_device(10, "spdm-honesty", &mock).await);
+    });
+    narf_scheduler::run_until_empty();
+    let result = slot.lock().take();
+    let shadow = pcr_shadow(10);
+    let log_len = get_log().len();
+    __reset_for_test();
+    if result != Some(Ok(DeviceAttestation::Unattested)) {
+        return TestResult::Fail("well-behaved device not reported unattested");
+    }
+    if shadow != Some([0u8; SHA256_DIGEST_SIZE]) {
+        return TestResult::Fail("unverified SPDM bytes reached PCR 10");
+    }
+    if log_len != 0 {
+        return TestResult::Fail("unverified SPDM bytes reached measurement log");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "frame/measure",
+    smoke_measure_device_never_extends_unverified
+);
+
+fn smoke_measure_device_surfaces_attestation_failure() -> TestResult {
+    __reset_for_test();
+    narf_scheduler::__reset_queues_for_test();
+    let slot: Arc<IrqSafeSpinLock<Option<Result<DeviceAttestation, MeasureDeviceError>>>> =
+        Arc::new(IrqSafeSpinLock::new(None));
+    let out = slot.clone();
+    narf_scheduler::spawn(async move {
+        let mock = HonestyResponder { fail: true };
+        *out.lock() = Some(measure_device(10, "spdm-honesty", &mock).await);
+    });
+    narf_scheduler::run_until_empty();
+    let result = slot.lock().take();
+    __reset_for_test();
+    match result {
+        Some(Err(MeasureDeviceError::Spdm(narf_spdm::SpdmError::ResponderError {
+            code: 0x04,
+            ..
+        }))) => TestResult::Pass,
+        _ => TestResult::Fail("attestation failure swallowed or misreported"),
+    }
+}
+kernel_test_in!(
+    "frame/measure",
+    smoke_measure_device_surfaces_attestation_failure
 );
