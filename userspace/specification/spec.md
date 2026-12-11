@@ -3267,6 +3267,16 @@ timer tick of any of its threads and nowhere else, in user and kernel mode alike
 however short its period; periods that a late tick finds over follow one a tick.
 The first expiry comes a tick later than asked, as in Linux (`set_cpu_itimer`).
 
+NUMA balancing (`MPOL_F_NUMA_BALANCING`) counts what it finds in
+`Task::numa`, as `task_numa_fault` does: the sampled pages the thread touched, by
+the node where the page then is and by whether the thread itself touched it last,
+and the pages that were moved for it. Each pass of the scan over the address
+space halves the counts and adds what it found; the node with the most is the one
+the thread prefers. Threads that share writable pages form a group, whose counts
+add up. `execve` forgets the counts, and a new thread inherits the node. The
+passes and who touched which sampled page last belong to the address space
+(`numa_faults::Scan`).
+
 `handlers::proc_thread_sched_snapshot(visible_tid)` resolves a thread in the
 reader's PID namespace and returns the same `ProcSchedSnapshot` used by the
 process scheduler files, using the thread's own TaskId. The cold

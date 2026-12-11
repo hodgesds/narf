@@ -669,6 +669,33 @@ pub(crate) fn task_info(pid: u64, query: TaskInfoQuery) -> Option<ProcTaskInfo> 
     f(pid, query)
 }
 
+/// `se.avg` of [`ProcSchedSnapshot`]: what the task did lately. Each average is
+/// its sum over `divider`, and that of the load is also weighted.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProcLoad {
+    pub load_sum: u32,
+    pub runnable_sum: u32,
+    pub util_sum: u32,
+    pub divider: u32,
+    pub last_update_ns: u64,
+    pub util_est: u32,
+}
+
+/// What NUMA balancing knows of the task.
+#[derive(Debug, Default, Clone)]
+pub struct ProcNuma {
+    /// `mm->numa_scan_seq`, if the task has an address space.
+    pub scan_seq: Option<u64>,
+    pub pages_migrated: u64,
+    pub preferred_node: Option<usize>,
+    pub total_faults: u64,
+    /// 0 for none.
+    pub group: u64,
+    /// Shared and private faults on each node: the task's, and its group's.
+    pub faults: Vec<[u64; 2]>,
+    pub group_faults: Vec<[u64; 2]>,
+}
+
 // ── Extended + writable per-pid hook types ──────────────────────
 
 type FdSnapshotFn = fn(u64, u32) -> Option<ProcFdSnapshot>;
@@ -711,6 +738,8 @@ pub struct ProcSchedSnapshot {
     /// `task_node()`, and how many nodes there are.
     pub node: usize,
     pub nodes: usize,
+    pub load: ProcLoad,
+    pub numa: ProcNuma,
     /// `sched_info.run_delay` — time runnable but waiting for a CPU, ns
     /// (`/proc/<pid>/schedstat`'s second field).
     pub wait_ns: u64,

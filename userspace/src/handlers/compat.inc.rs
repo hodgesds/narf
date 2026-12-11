@@ -4266,6 +4266,7 @@ pub(crate) fn exec_commit(
     // poll path's later activate() would still target the old AS
     // until the future's process.address_space update lands.
     note_peak_memory(task);
+    crate::task::with_task_local(task, |t| t.numa.exec());
     let prev_slot_as = if new_task {
         narf_scheduler::adopt_address_space(
             narf_scheduler::TaskId(task),
@@ -10087,7 +10088,34 @@ fn proc_sched_snapshot_for_task(task: u64) -> narf_filesystem::procfs::ProcSched
     })
     .unwrap_or_default();
     let cpu = narf_scheduler::task_last_cpu(narf_scheduler::TaskId(task)).unwrap_or(0);
+    let (load, numa) = crate::task::with_task_ref(task, |t| (t.cputime.load(), t.numa.summary()))
+        .unwrap_or_default();
+    let space = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task));
     narf_filesystem::procfs::ProcSchedSnapshot {
+        load: narf_filesystem::procfs::ProcLoad {
+            load_sum: load.load_sum,
+            runnable_sum: load.runnable_sum,
+            util_sum: load.util_sum,
+            divider: load.divider(),
+            last_update_ns: load.updated_ns,
+            util_est: load.util_estimate(),
+        },
+        numa: narf_filesystem::procfs::ProcNuma {
+            scan_seq: space.map(|space| numa_scan_passes(space.identity())),
+            pages_migrated: numa.migrated,
+            preferred_node: numa.preferred,
+            total_faults: numa.total,
+            group: numa.group,
+            // Mostly there are none.
+            faults: match numa.total {
+                0 => alloc::vec::Vec::new(),
+                _ => numa.faults.to_vec(),
+            },
+            group_faults: match numa.group {
+                0 => alloc::vec::Vec::new(),
+                _ => numa.group_faults.to_vec(),
+            },
+        },
         comm: proc_comm_of_task(task).unwrap_or_else(|| alloc::format!("task-{task}")),
         run_ns: thread_cpu_times(task).total_ns(),
         exec_start_ns,
