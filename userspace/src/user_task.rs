@@ -491,6 +491,10 @@ pub struct UserTaskCtx {
     /// `hung_task_timeout_secs` while the task is still in such a park means
     /// it was never woken. Written only by the task itself.
     pub uninterruptible_parks: AtomicU64,
+    /// The wait this task is about to park in ends on any signal, so that park
+    /// is not one of `uninterruptible_parks`. Set by the future that it waits
+    /// for and taken by the park, both in the task itself.
+    pub sleeps_interruptible: core::sync::atomic::AtomicBool,
     /// The scheduling point (`cond_resched` caller) this task yielded at
     /// and is runnable from, as a `&'static Location` address; 0 otherwise.
     pub yield_site: core::sync::atomic::AtomicUsize,
@@ -666,12 +670,13 @@ pub struct UserTaskCtx {
     pub coarse_timeout:
         narf_lib::sync::IrqSafeSpinLock<Option<narf_scheduler::narf_time::timer::TimeoutHandle>>,
     /// `restart_block` of a timed FUTEX_WAIT interrupted by a signal: the
-    /// word it waited on and its ABSOLUTE monotonic deadline. Linux restarts
-    /// such a wait through `futex_wait_restart` with the stored expiry, so
-    /// the re-executed FUTEX_WAIT on the same word reuses it rather than
-    /// re-reading a relative timeout. Zero uaddr = no restart pending.
+    /// word it waited on and its ABSOLUTE expiry, on the clock that the
+    /// operation names. Linux restarts such a wait through
+    /// `futex_wait_restart` with the stored expiry, so the re-executed
+    /// FUTEX_WAIT on the same word reuses it rather than re-reading a
+    /// relative timeout. Zero uaddr = no restart pending.
     pub futex_restart_uaddr: AtomicU64,
-    pub futex_restart_deadline_ns: AtomicU64,
+    pub futex_restart_expires_ns: AtomicU64,
     /// `restart_block` of a RELATIVE nanosleep / clock_nanosleep a signal
     /// interrupted (`hrtimer_nanosleep_restart`): the request pointer that
     /// identifies the call and its ABSOLUTE monotonic expiry. When no handler
@@ -1036,7 +1041,7 @@ impl UserTaskCtx {
             &self.sock_progress_key,
             &self.fifo_open_pending_fd,
             &self.futex_restart_uaddr,
-            &self.futex_restart_deadline_ns,
+            &self.futex_restart_expires_ns,
             &self.nanosleep_restart_req,
             &self.nanosleep_restart_deadline_ns,
             &self.ppoll_timeout_ptr,
@@ -1178,6 +1183,7 @@ impl UserTaskCtx {
             in_syscall: core::sync::atomic::AtomicU32::new(0),
             park_site: core::sync::atomic::AtomicUsize::new(0),
             uninterruptible_parks: AtomicU64::new(0),
+            sleeps_interruptible: core::sync::atomic::AtomicBool::new(false),
             yield_site: core::sync::atomic::AtomicUsize::new(0),
             kernel_stack_top: AtomicU64::new(0),
             process: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
@@ -1202,7 +1208,7 @@ impl UserTaskCtx {
             futex_wait_cache: narf_lib::sync::IrqSafeSpinLock::new(None),
             coarse_timeout: narf_lib::sync::IrqSafeSpinLock::new(None),
             futex_restart_uaddr: AtomicU64::new(0),
-            futex_restart_deadline_ns: AtomicU64::new(0),
+            futex_restart_expires_ns: AtomicU64::new(0),
             nanosleep_restart_req: AtomicU64::new(0),
             nanosleep_restart_deadline_ns: AtomicU64::new(0),
             ppoll_timeout_ptr: AtomicU64::new(0),
@@ -2508,11 +2514,8 @@ pub fn notify_task_exited(pid: u64, tid: u64) {
         narf_scheduler::exit_mm(narf_scheduler::TaskId(tid));
     }
     if group_dead {
-        // Complete the wait4 rusage snapshot with the process's vm size —
-        // once per process, here, while the last thread's AS is still
-        // resolvable (per-thread `record_exit_rusage` records cpu only;
-        // the region walk is too expensive to run per sibling exit).
-        crate::handlers::finalize_exit_rusage_vm(pid, tid);
+        // `do_exit`, while the address space is still there.
+        crate::handlers::note_peak_memory(tid);
         let process = PROCESS_EXIT_OBSERVERS.lock().clone();
         for o in process.iter() {
             o(pid, tid);
@@ -2898,6 +2901,7 @@ pub fn install_user_task_hooks() {
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+    narf_lib::kstat::set_task_fault_hook(crate::task::count_current_faults);
     // Lets the scheduler's park-with-CPU-local-state report name the system
     // call the offending task is in.
     narf_scheduler::stackful::set_park_syscall_hook(crate::handlers::park_syscall_frame);
@@ -3125,6 +3129,8 @@ pub struct UserTaskFuture {
     /// address space is active, immediately before its first userspace entry,
     /// matching Linux schedule_tail().
     set_child_tid: Option<u64>,
+    /// What its PKRU register starts with ([`narf_arch::x86_64::pku`]).
+    pkru: u32,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3166,6 +3172,7 @@ impl UserTaskFuture {
             sleep_handle: None,
             fpu,
             set_child_tid: None,
+            pkru: narf_arch::x86_64::pku::INIT,
         }
     }
 
@@ -3208,6 +3215,15 @@ impl UserTaskFuture {
             narf_arch::x86_64::xsave::fpu_save(&mut *fpu as *mut FpuArea as *mut u8);
         }
         register_task_fpu(task.tid, &fpu);
+        // `copy_thread`: "Clone current's PKRU value from hardware". It is not
+        // in the image: the scheduler switches PKRU by itself.
+        let pkru = if narf_arch::x86_64::pku::enabled() {
+            // SAFETY: kernel code, and CR4.PKE is set. The register is the
+            // calling parent's.
+            unsafe { narf_arch::x86_64::pku::read() }
+        } else {
+            narf_arch::x86_64::pku::INIT
+        };
         Self {
             process,
             task,
@@ -3220,6 +3236,7 @@ impl UserTaskFuture {
             sleep_handle: None,
             fpu,
             set_child_tid: None,
+            pkru,
         }
     }
 
@@ -3917,6 +3934,7 @@ impl core::future::Future for UserTaskFuture {
             // this task's first FP/SIMD instruction; integer-only slices avoid
             // both XSAVE and XRSTOR.
             narf_scheduler::stackful::set_current_user_fpu(&*this.fpu as *const FpuArea as *mut u8);
+            narf_scheduler::stackful::set_current_user_pkru(this.pkru);
             narf_scheduler::stackful::arm_current_user_fpu();
             let top = narf_scheduler::stackful::current_stackful_stack_top();
             match this.state {
@@ -4141,6 +4159,7 @@ impl core::future::Future for UserTaskFuture {
                 #[cfg(feature = "native-ring")]
                 crate::handlers::native_exec_commit(&this.task);
                 this.process.address_space = req.new_as;
+                crate::perf_event::exec_mm_switched();
                 this.process.entry = crate::EntryPoint(narf_memory::VirtAddr::new(req.entry));
                 this.process.stack_top = narf_memory::VirtAddr::new(req.stack_top);
                 this.process.fs_base = req.fs_base;
@@ -4645,6 +4664,7 @@ pub fn install_user_task_hooks() {
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+    narf_lib::kstat::set_task_fault_hook(crate::task::count_current_faults);
     narf_scheduler::stackful::set_park_syscall_hook(crate::handlers::park_syscall_frame);
     narf_scheduler::stackful::enable_user_own_stack();
 }

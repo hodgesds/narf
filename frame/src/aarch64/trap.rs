@@ -464,6 +464,7 @@ fn dispatch_sync(frame: &mut TrapFrame) {
                 let info = narf_userspace::SyncFaultInfo {
                     addr,
                     bus: vector == 14 && el0_bus,
+                    pkey: None,
                 };
                 let mut ctx = Aarch64TrapContext::from_svc(frame);
                 if hook(&mut ctx, vector, info) {
@@ -599,10 +600,7 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
     if is_translation_fault {
         if narf_userspace::handlers::handle_numa_hint_fault(far) {
             // A NUMA hinting fault heals without I/O: a minor fault.
-            narf_lib::perf::note_sw_event(
-                narf_userspace::handlers::current_task_id(),
-                narf_lib::perf::SW_PAGE_FAULTS_MIN,
-            );
+            narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
             return HealOutcome::Healed;
         }
         if let Some(as_arc) = narf_userspace::active_user_as() {
@@ -634,9 +632,9 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
                 .is_ok()
                 {
                     // Stack growth heals without I/O: a minor fault.
-                    narf_lib::perf::note_sw_event(
+                    narf_lib::kstat::account_fault(
                         narf_userspace::handlers::current_task_id(),
-                        narf_lib::perf::SW_PAGE_FAULTS_MIN,
+                        false,
                     );
                     return HealOutcome::Healed;
                 }
@@ -655,9 +653,9 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
                 let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
                 if remap_ok {
                     // A COW split heals without I/O: a minor fault.
-                    narf_lib::perf::note_sw_event(
+                    narf_lib::kstat::account_fault(
                         narf_userspace::handlers::current_task_id(),
-                        narf_lib::perf::SW_PAGE_FAULTS_MIN,
+                        false,
                     );
                     return HealOutcome::Healed;
                 }
@@ -1530,6 +1528,7 @@ fn smoke_aarch64_sa_restart_rewinds_elr() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     // Set SP_EL0 to the scratch buffer top so deliver_signal has a
@@ -1613,6 +1612,7 @@ fn smoke_aarch64_sa_onstack_uses_altstack() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let prior_sp: u64;
@@ -1753,6 +1753,7 @@ fn smoke_aarch64_sa_siginfo_sets_three_args() -> TestResult {
         si_addr: 0xDEAD_AAAA,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let prior_sp: u64;

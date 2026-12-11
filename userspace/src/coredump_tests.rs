@@ -207,6 +207,54 @@ fn smoke_coredump_skips_device_mappings() -> TestResult {
 }
 kernel_test_in!("userspace/coredump", smoke_coredump_skips_device_mappings);
 
+/// `vma_dump_size`: a `VM_DONTDUMP` mapping (a perf ring: shared System RAM a
+/// driver lent the process) keeps its PT_LOAD but no bytes, whatever
+/// `coredump_filter` asks for; its neighbours are dumped as before.
+fn smoke_coredump_skips_dont_dump_mappings() -> TestResult {
+    use narf_memory::address_space::{Region, RegionPerms as P};
+    let Ok(frame) = narf_memory::alloc_frame() else {
+        return TestResult::Skip("out of frames");
+    };
+    let Ok(backing) =
+        narf_memory::region_backing::RegionBacking::try_from_slice(&[frame.start_address()])
+    else {
+        narf_memory::free_frame(frame);
+        return TestResult::Fail("backing allocation");
+    };
+    let ring = Region {
+        base: narf_memory::VirtAddr::new(0x7000_0000),
+        len: 4096,
+        perms: P(P::READ.0
+            | P::WRITE.0
+            | P::SHARED.0
+            | P::EXTERNAL_REFS.0
+            | P::LOCK_EXEMPT.0
+            | P::PINNABLE_RAM.0),
+        phys: backing,
+    };
+    let after = Region {
+        base: narf_memory::VirtAddr::new(0x7000_1000),
+        ..ring.clone()
+    };
+    let dont_dump = [(0x7000_0000, 4096)];
+    let verdict = if vma_dump_size(&ring, 0xff, &[]) != 4096 {
+        Some("a shared RAM mapping was not dumped without VM_DONTDUMP")
+    } else if vma_dump_size(&ring, 0xff, &dont_dump) != 0 {
+        Some("a VM_DONTDUMP mapping was dumped")
+    } else if vma_dump_size(&after, 0xff, &dont_dump) != 4096 {
+        Some("the mapping after a VM_DONTDUMP one was left out")
+    } else {
+        None
+    };
+    drop((ring, after));
+    narf_memory::free_frame(frame);
+    verdict.map_or(TestResult::Pass, TestResult::Fail)
+}
+kernel_test_in!(
+    "userspace/coredump",
+    smoke_coredump_skips_dont_dump_mappings
+);
+
 /// `vma_dump_size`: which kinds of mappings each bit of coredump_filter stands
 /// for.
 fn smoke_coredump_filter_selects_mappings() -> TestResult {

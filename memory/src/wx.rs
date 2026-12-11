@@ -388,9 +388,10 @@ pub fn jit_mprotect(
     space: &AddressSpace,
     base: VirtAddr,
     len: u64,
-    new_perms: RegionPerms,
+    new_perms: impl Into<crate::pkeys::Protection>,
 ) -> Result<(), WxError> {
     cap.check_live()?;
+    let new_perms = new_perms.into();
     // Classify over EVERY region the request intersects, as `mprotect(2)`
     // walks every VMA in `[start, end)`. Requiring one region to cover the
     // whole request refused a JIT range an earlier `mprotect` had split
@@ -400,7 +401,7 @@ pub fn jit_mprotect(
     if olds.is_empty() {
         return Err(WxError::Unmapped);
     }
-    match classify_mprotect_range(olds.into_iter(), new_perms.prot_only()) {
+    match classify_mprotect_range(olds.into_iter(), new_perms.prot()) {
         WxTransition::DenyXtoWX => Err(WxError::DenyXtoWX),
         // No capability grants RWX.
         WxTransition::DenyWX => Err(WxError::DenyWX),

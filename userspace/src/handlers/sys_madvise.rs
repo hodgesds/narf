@@ -139,7 +139,20 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
     // to alter the contents — a discard is effectively a memset(0). A
     // writable mapping can be overwritten directly, so refusing the discard
     // would protect nothing, and file-backed pages come back from the file.
+    // `madvise_dontneed_free_valid_vma` and `can_madv_lru_vma` refuse a
+    // `VM_PFNMAP` VMA (a perf ring): `madvise_walk_vmas` acts on the VMAs
+    // before the first one and returns `EINVAL` there, whatever holes it met.
+    let refused = matches!(advice, MADV_DONTNEED | MADV_FREE | MADV_COLD | MADV_PAGEOUT)
+        .then(|| {
+            let start = base.as_u64();
+            crate::mapped_file::first_pfn_map(as_ref.identity(), start, start + len, |flags| {
+                flags.pfn_map
+            })
+        })
+        .flatten();
+    let len = refused.map_or(len, |at| at - base.as_u64());
     if matches!(advice, MADV_DONTNEED | MADV_FREE | MADV_GUARD_INSTALL)
+        && len != 0
         && handler_sys_mseal::range_is_sealed(as_ref.identity(), base.as_u64(), len)
     {
         let writable = as_ref
@@ -154,6 +167,17 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
         }
     }
 
+    if refused.is_some() {
+        if len != 0 {
+            let _ = match advice {
+                MADV_DONTNEED => as_ref.madvise_dontneed(base, len),
+                MADV_FREE => as_ref.madvise_free(base, len),
+                _ => Ok(()),
+            };
+        }
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
     match advice {
         // MADV_FREE is LAZY: resident pages are marked discardable (clean +
         // LAZYFREE leaf) but stay mapped and writable, so a freed-then-reused
@@ -262,6 +286,37 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
                     ctx.set_return(errno_ret(ENOMEM))
                 }
                 Err(_) => ctx.set_return(errno_ret(EINVAL)),
+            }
+        }
+        // `madvise_update_vma` behaviours: each sets or clears a flag of
+        // every VMA in the range (`VM_SEQ_READ`, `VM_RAND_READ`,
+        // `VM_HUGEPAGE`, `VM_NOHUGEPAGE`), splitting the first and last
+        // where it changes them. A driver's `vm_ops->may_split` can refuse
+        // (`perf_mmap_may_split` always does): `madvise_walk_vmas` returns
+        // that EINVAL at once, ahead of any hole's ENOMEM. NARF acts on none
+        // of these flags; it keeps them only for such mappings, to know when
+        // a split would be refused.
+        MADV_NORMAL | MADV_SEQUENTIAL | MADV_RANDOM | MADV_HUGEPAGE | MADV_NOHUGEPAGE => {
+            const VM_SEQ_READ: u8 = 1 << 0;
+            const VM_RAND_READ: u8 = 1 << 1;
+            const VM_HUGEPAGE: u8 = 1 << 2;
+            const VM_NOHUGEPAGE: u8 = 1 << 3;
+            let advise = |flags: u8| match advice {
+                MADV_NORMAL => flags & !(VM_RAND_READ | VM_SEQ_READ),
+                MADV_SEQUENTIAL => (flags & !VM_RAND_READ) | VM_SEQ_READ,
+                MADV_RANDOM => (flags & !VM_SEQ_READ) | VM_RAND_READ,
+                MADV_HUGEPAGE => (flags & !VM_NOHUGEPAGE) | VM_HUGEPAGE,
+                _ => (flags & !VM_HUGEPAGE) | VM_NOHUGEPAGE,
+            };
+            let start = base.as_u64();
+            if crate::mapped_file::madvise_unsplittable(as_ref.identity(), start, start + len, advise)
+                .is_err()
+            {
+                ctx.set_return(errno_ret(EINVAL));
+            } else if as_ref.range_fully_mapped(base, len) {
+                ctx.set_return(SyscallReturn::ok(0));
+            } else {
+                ctx.set_return(errno_ret(ENOMEM));
             }
         }
         // The remaining values are performance hints only. NARF has no

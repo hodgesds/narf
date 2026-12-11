@@ -1053,6 +1053,46 @@ pub struct PrivatePfnMap {
     pub dont_copy: bool,
 }
 
+/// The `vm_flags` a driver's `f_op->mmap` sets on a `MAP_SHARED` VMA of
+/// [`FileOps::mmap_backing`], and whether its `vm_ops->may_split` refuses
+/// every split. See [`FileOps::mmap_vm_flags`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MmapVmFlags {
+    /// `VM_DONTCOPY`: a fork child does not inherit the mapping
+    /// (`mm/mmap.c::dup_mmap`).
+    pub dont_copy: bool,
+    /// `VM_DONTDUMP`: a core dump leaves the mapping's contents out, whatever
+    /// `coredump_filter` says (`fs/coredump.c::vma_dump_size`).
+    pub dont_dump: bool,
+    /// `VM_DONTEXPAND`: `mremap` may not grow the mapping (`EFAULT`) nor
+    /// keep it with `MREMAP_DONTUNMAP` (`EINVAL`) (`mm/mremap.c::check_prep_vma`).
+    pub dont_expand: bool,
+    /// `vm_ops->may_split` refusing every address: `munmap`, `mprotect`,
+    /// `mremap`, `madvise`, `mbind`, `mseal` or a `MAP_FIXED` mapping that
+    /// would cut the mapping in two fails with `EINVAL` (`mm/vma.c::__split_vma`,
+    /// `mm/mremap.c::prep_move_vma`).
+    pub no_split: bool,
+    /// `VM_IO`: no `get_user_pages` (`mm/gup.c::check_vma_flags`, `-EFAULT`),
+    /// so no shared futex key, no `MADV_POPULATE_*` (`EINVAL`), and no remote
+    /// access past it (`mm/memory.c::__access_remote_vm`); never mlocked
+    /// (`VM_SPECIAL`); left out of a core dump (`fs/coredump.c::vma_dump_size`).
+    pub io: bool,
+    /// `VM_PFNMAP`: what [`Self::io`] does for `get_user_pages`, and also no
+    /// `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD` or `MADV_PAGEOUT`
+    /// (`mm/madvise.c::madvise_dontneed_free_valid_vma`,
+    /// `can_madv_lru_vma`, `EINVAL`), and no growth by `mremap`
+    /// (`mm/mremap.c::check_prep_vma`, as [`Self::dont_expand`]).
+    pub pfn_map: bool,
+}
+
+impl MmapVmFlags {
+    /// `check_vma_flags`'s `VM_IO | VM_PFNMAP`: whether `get_user_pages`
+    /// refuses the mapping.
+    pub fn refuses_gup(&self) -> bool {
+        self.io || self.pfn_map
+    }
+}
+
 impl From<CapError> for FsError {
     /// Cap-side errors collapse to `PermissionDenied` at the FS layer.
     /// Spec §4: a revoked mount cap should refuse further access via
@@ -2253,6 +2293,20 @@ pub trait FileOps: Send + Sync {
         })
     }
 
+    /// [`Self::mmap_backing`] for a `MAP_SHARED` `mmap` whose `PROT_*` bits
+    /// (as [`Self::validate_mmap`] left them) are `prot`: what a driver's
+    /// `f_op->mmap` reads from `vma->vm_flags`. Linux `perf_mmap` makes a
+    /// ring without `VM_WRITE` an overwrite ring. The syscall layer calls
+    /// this; the default ignores `prot`.
+    fn mmap_shared_backing(
+        &self,
+        offset: u64,
+        len: usize,
+        _prot: u32,
+    ) -> Result<MmapBacking, FsError> {
+        self.mmap_backing(offset, len)
+    }
+
     /// `Some` selects a read-only private PFN mapping for a `MAP_PRIVATE`
     /// request that passed [`Self::validate_mmap`]: the frames and lifetime
     /// of [`Self::mmap_backing`] are aliased read-only (never copied through
@@ -2263,6 +2317,19 @@ pub trait FileOps: Send + Sync {
     /// default) keeps the generic private-file path.
     fn mmap_private_pfn(&self, _offset: u64) -> Option<PrivatePfnMap> {
         None
+    }
+
+    /// The `vm_flags` (and `may_split` refusal) a driver's `f_op->mmap` sets
+    /// on a `MAP_SHARED` mapping of [`Self::mmap_backing`]. Linux `perf_mmap`
+    /// sets `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP` and refuses splits:
+    /// a ring's pinned-memory charge belongs to one mm, and a piece of a ring
+    /// would leave its counts unmatched. The syscall layer asks once, at
+    /// `mmap`, and the mapping keeps the answer across moves. A private PFN
+    /// mapping takes `dont_copy` from [`PrivatePfnMap::dont_copy`] and is
+    /// always `VM_DONTEXPAND | VM_DONTDUMP`, as `remap_pfn_range` makes it.
+    /// The default sets nothing.
+    fn mmap_vm_flags(&self, _offset: u64) -> MmapVmFlags {
+        MmapVmFlags::default()
     }
 
     /// Called after shared device PTEs and their lifetime owner are published,

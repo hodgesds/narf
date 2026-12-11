@@ -105,6 +105,75 @@ fn this_cpu() -> usize {
     crate::percpu::current_cpu() % MAX_CPUS
 }
 
+/// `PGFAULT` and `PGMAJFAULT` of one CPU.
+#[repr(align(64))]
+struct Faults {
+    all: AtomicU64,
+    major: AtomicU64,
+}
+
+static FAULTS: [Faults; MAX_CPUS] = [const {
+    Faults {
+        all: AtomicU64::new(0),
+        major: AtomicU64::new(0),
+    }
+}; MAX_CPUS];
+
+/// Installed by the task layer; zero until then.
+static TASK_FAULT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install what counts faults for the calling task, given whether they are
+/// major ones and how many. It may not sleep or fault.
+pub fn set_task_fault_hook(hook: fn(bool, u64)) {
+    TASK_FAULT_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// `mm_account_fault`, for a fault that was resolved: `major` if a page had to
+/// be read for it, from a file or from swap.
+///
+/// `task` is the calling task, or 0 as for [`account_populated`].
+pub fn account_fault(task: u64, major: bool) {
+    account_populated(major, 1);
+    if task != 0 {
+        crate::perf::note_sw_event(
+            task,
+            if major {
+                crate::perf::SW_PAGE_FAULTS_MAJ
+            } else {
+                crate::perf::SW_PAGE_FAULTS_MIN
+            },
+        );
+    }
+}
+
+/// The kernel faulted pages in for the calling task, without an instruction
+/// of its that faulted (`mlock`, `MAP_POPULATE`). That counts for the task all
+/// the same, but is no event for perf.
+pub fn account_populated(major: bool, faults: u64) {
+    let cpu = &FAULTS[this_cpu()];
+    cpu.all.fetch_add(faults, Ordering::Relaxed);
+    if major {
+        cpu.major.fetch_add(faults, Ordering::Relaxed);
+    }
+    let hook = TASK_FAULT_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: only `set_task_fault_hook` stores this slot, from a
+        // `fn(bool, u64)`.
+        let hook: fn(bool, u64) = unsafe { core::mem::transmute(hook) };
+        hook(major, faults);
+    }
+}
+
+/// Faults resolved since boot: all, and the major ones among them.
+pub fn faults() -> (u64, u64) {
+    FAULTS.iter().fold((0, 0), |(all, major), cpu| {
+        (
+            all + cpu.all.load(Ordering::Relaxed),
+            major + cpu.major.load(Ordering::Relaxed),
+        )
+    })
+}
+
 /// Count one execution of softirq `vec` on the calling CPU
 /// (`kstat_incr_softirqs_this_cpu`). Out-of-range vectors are ignored.
 #[inline]

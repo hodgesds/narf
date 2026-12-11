@@ -20,7 +20,7 @@ use super::*;
 /// caller holding a pidfd to destroy a LIVE process's memory.
 pub(crate) fn sys_process_mrelease(ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
-    let pidfd = a.arg0 as u32;
+    let pidfd = a.arg0 as i32;
     let flags = a.arg1 as u32;
 
     // `if (flags) return -EINVAL;` — first, before the fd is even looked at,
@@ -34,20 +34,15 @@ pub(crate) fn sys_process_mrelease(ctx: &mut dyn TrapContext) {
     // `task = pidfd_get_task(pidfd, &f_flags); if (IS_ERR(task)) return
     // PTR_ERR(task);` — -EBADF when the descriptor is not a pidfd at all.
     let caller = current_task_id();
-    let Some(target_pid) = fd::with_table(caller, |t| {
-        t.get(pidfd).and_then(|e| e.ops.pidfd_target_pid())
-    })
-    .flatten() else {
-        ctx.set_return(errno_ret(EBADF));
-        return;
-    };
-
-    // `get_pid_task(pid, PIDTYPE_TGID)` failing is -ESRCH: the descriptor is
-    // valid but the process behind it is gone. A pidfd deliberately outlives
-    // its process, so this is the ordinary race, not an error in the caller.
-    let Some(target) = pid_to_task_raw(target_pid) else {
-        ctx.set_return(errno_ret(ESRCH));
-        return;
+    // -ESRCH means that the descriptor is valid but the process behind it is
+    // gone. A pidfd deliberately outlives its process, so this is the ordinary
+    // race, not an error in the caller.
+    let target = match pidfd_get_task(caller, pidfd) {
+        Ok(target) => target,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
     };
 
     // `p = find_lock_task_mm(task); if (!p) { ret = -ESRCH; ... }` — a task

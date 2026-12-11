@@ -1259,7 +1259,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             unsafe {
                 narf_arch::x86_64::pku::enable_current_cpu();
             }
-            let _ = writeln!(console::Writer, "  pku: enabled (CR4.PKE=1, PKRU=0)");
+            let _ = writeln!(console::Writer, "  pku: enabled (CR4.PKE=1)");
         }
 
         // Record the BSP's hybrid CPU type. CPUID leaf 0x1A
@@ -6634,6 +6634,14 @@ fn boot_userspace_init() {
                 (
                     "proc_task_smoke",
                     narf_verification::NARF_PROC_TASK_SMOKE_ELF,
+                ),
+                (
+                    "requeue_pi_smoke",
+                    narf_verification::NARF_REQUEUE_PI_SMOKE_ELF,
+                ),
+                (
+                    "futex_order_smoke",
+                    narf_verification::NARF_FUTEX_ORDER_SMOKE_ELF,
                 ),
                 ("sched_smoke", narf_verification::NARF_SCHED_SMOKE_ELF),
                 ("mcore_smoke", narf_verification::NARF_MCORE_SMOKE_ELF),

@@ -140,6 +140,7 @@ pub struct Task {
     pub(crate) cpu_timers: Arc<crate::cpu_timer::CpuTimers>,
     pub(crate) storage_io: Arc<narf_block::stats::ProcessStorageIo>,
     pub(crate) io_group: Arc<crate::io_accounting::ProcessIoGroup>,
+    pub(crate) numa: crate::numa_faults::TaskNuma,
     /// This task's read/write bytes and syscall attempts. Current-task
     /// updates borrow the published owner; remote procfs reads use atomics.
     pub(crate) io_accounting: Arc<crate::io_accounting::TaskIoCounters>,
@@ -309,6 +310,7 @@ impl Task {
             )),
             io_accounting: io_group.join(),
             io_group,
+            numa: Default::default(),
             hung_last_switch_count: AtomicU64::new(0),
             hung_last_switch_ns: AtomicU64::new(0),
             fork_sequence: AtomicU64::new(0),
@@ -558,6 +560,13 @@ pub(crate) fn with_task_local<R>(tid: u64, f: impl FnOnce(&Task) -> R) -> Option
         }
     }
     task_get(tid).map(|task| f(&task))
+}
+
+/// `current->min_flt` and `current->maj_flt`.
+pub(crate) fn count_current_faults(major: bool, count: u64) {
+    with_task_local(crate::handlers::current_task_id(), |task| {
+        task.cputime.count_faults(major, count);
+    });
 }
 
 /// Read the current stackful task's process-group cache without cloning its

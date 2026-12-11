@@ -23,6 +23,7 @@ const SIGEV_THREAD_ID: i32 = 4;
 
 const SI_QUEUE: i32 = -1;
 const SI_TIMER: i32 = -2;
+const SI_KERNEL: i32 = 0x80;
 
 /// `timer_create` on CLOCK_MONOTONIC.
 pub(crate) fn create(signo: u32, notify: i32, tid: u64, value: u64) -> Result<u64, &'static str> {
@@ -105,7 +106,7 @@ fn take_value(signum: u32) -> Option<(i32, u64)> {
 
 fn queue_value(signum: u32, value: u64) -> Result<(), &'static str> {
     let shared = shared_pending_key(FAKE_TASK);
-    crate::handlers::sigqueue_store_and_raise_bit(shared, signum, SI_QUEUE, value, 1)
+    crate::handlers::__test_queue_signal(shared, signum, SI_QUEUE, value, 1)
         .map(|_| ())
         .ok_or("cannot queue a signal")
 }
@@ -273,8 +274,7 @@ fn smoke_abi_timer_signal_survives_ptrace_stop() -> TestResult {
         // The timer runs again. Stop it so that the signal is the tracer's.
         delete(id)?;
         let payload = payload.ok_or("the stop did not keep the siginfo")?;
-        crate::handlers::requeue_siginfo(FAKE_TASK, SIGUSR1, payload);
-        crate::handlers::raise_signal_pending(FAKE_TASK, SIGUSR1);
+        crate::handlers::hand_back_signal(FAKE_TASK, SIGUSR1, payload);
         if take(SIGUSR1) != Some(seen) {
             return Err("the tracee did not get the siginfo that its tracer saw");
         }
@@ -336,13 +336,15 @@ fn smoke_abi_timer_signals_queue_one_per_timer() -> TestResult {
             return Err("the signal stayed pending after the last instance");
         }
 
-        // One sent without siginfo goes before the timer's.
+        // One from an interval timer, which has no queue entry, goes before the
+        // POSIX timer's.
         let timer = create(SIGUSR1, SIGEV_SIGNAL, 0, 4)?;
         if !crate::handlers::raise_group_signal_irq(FAKE_TASK, SIGUSR1) {
             return Err("cannot raise SIGUSR1");
         }
         expire(timer)?;
-        if take_value(SIGUSR1) != Some((0, 0)) || take_value(SIGUSR1) != Some((SI_TIMER, 4)) {
+        if take_value(SIGUSR1) != Some((SI_KERNEL, 0)) || take_value(SIGUSR1) != Some((SI_TIMER, 4))
+        {
             return Err("a bare signal and a timer's were not both delivered, in order");
         }
         if pending(SIGUSR1) {
@@ -401,7 +403,7 @@ fn smoke_abi_timer_settime_and_delete_drop_the_signal() -> TestResult {
         }
         expire(timer)?;
         delete(timer)?;
-        if take_value(SIGUSR1) != Some((0, 0)) || pending(SIGUSR1) {
+        if take_value(SIGUSR1) != Some((SI_KERNEL, 0)) || pending(SIGUSR1) {
             return Err("timer_delete took a signal sent without siginfo");
         }
 

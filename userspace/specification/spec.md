@@ -667,6 +667,14 @@ failed tail teardown return the previous break as required by the Linux syscall
 ABI. `RLIMIT_DATA` includes the main executable's file-backed data span and is
 checked against the byte-precise request before page alignment; `RLIMIT_AS`
 charges page-rounded VMA growth but not NARF's synthetic stack-guard entry.
+A shrink unmaps the tail as Linux's `do_vmi_align_munmap` does: a mapping
+that refuses splits (a perf ring) and that the tail cuts fails the call with
+the break unchanged, checked under `mapped_file::with_unsplittable_lock`
+(see "Unsplittable mappings" in §3.2); one wholly inside the tail is unmapped
+and its owner row retired under that lock, which closes the ring. Other file
+mappings inside a shrunk tail keep their owner rows until the address space
+goes: retiring them needs the break update and the owner rows in one
+transaction, which the memory crate does not offer yet.
 
 `mlock(2)` and `munlock(2)` round byte intervals outward to pages, reject a
 non-empty range containing any unmapped page, and split VMAs so LOCKED applies
@@ -763,6 +771,15 @@ address-space metadata snapshot, reports lazy pages as nonresident and
 hardware-huge pages as resident base-page equivalents, and returns `ENOMEM`
 for any hole without quadratically cloning a VMA's complete backing list once
 per queried page.
+`pkey_alloc`, `pkey_free` and `pkey_mprotect` are the x86_64 protection keys,
+and a CPU without them has only key 0 (`ENOSPC`). A mapping that can only be
+executed has a key of its own, to which the thread that makes it has no access,
+so it cannot be read. `pkey_mprotect` takes the arguments of `mprotect`, checks
+them in the same order and then wants an allocated key or -1 (`EINVAL`). A load
+or store that the thread's PKRU forbids is SIGSEGV with `SEGV_PKUERR` and
+`si_pkey`, and `EFAULT` where a system call does it. `mmap(PROT_NONE)` makes a
+mapping that nothing can access.
+
 `msync(2)` validates its complete rounded VMA coverage without allocating a
 residency bitmap or consulting page tables. It rejects unknown flags and the
 mutually exclusive `MS_ASYNC|MS_SYNC` combination. Only `MS_SYNC` initiates
@@ -1476,7 +1493,11 @@ rounds `SHM_RND` addresses to `SHMLBA`, requires a non-null address for
 `SHM_REMAP`, ignores otherwise unknown attach bits, and checks the requested
 read/write/execute permission before mapping. A fixed attach rejects overlap
 with `EINVAL` unless `SHM_REMAP` is present; replacement, registration, and
-materialization maintain exact rollback and backing-lifetime accounting.
+materialization maintain exact rollback and backing-lifetime accounting. Like
+a `MAP_FIXED` `mmap`, `SHM_REMAP` retires the file-mapping owner rows (§3.2)
+of what it replaces in the same VMA transaction, and with them the lifetime
+they hold (a perf ring's last mapping closes the ring); it refuses with
+`EINVAL` to cut an unsplittable mapping in two.
 `SHM_RDONLY` and `SHM_EXEC` produce the corresponding shared VMA permissions.
 Attachments retain their original detach address across VMA splits and partial
 replacement. A single mm-level transaction serializes SysV VMA creation,
@@ -1566,10 +1587,40 @@ Queued-signal syscalls import the complete native kernel `siginfo` prefix before
 publishing pending state. `rt_sigqueueinfo` and `rt_tgsigqueueinfo` require a
 readable non-null info pointer and preserve Linux's `EFAULT`-before-argument
 validation ordering; invalid targets and signals report `ESRCH` and `EINVAL`
-respectively without delivery. `pidfd_send_signal` rejects unsupported flags
-before fd resolution, validates non-null `si_signo`, checks that the pidfd still
-names a live target (including signal 0 probes), and never queues a payload or
-pending bit after a failed import or validation.
+respectively without delivery. `pidfd_send_signal` rejects an unknown flag or two
+scopes before fd resolution, validates non-null `si_signo`, checks that the pidfd
+still names a live target (including signal 0 probes), and never queues a payload
+or pending bit after a failed import or validation. `PIDFD_SIGNAL_THREAD`,
+`PIDFD_SIGNAL_THREAD_GROUP` and `PIDFD_SIGNAL_PROCESS_GROUP` choose whom it
+signals. Without one the pidfd does: the thread for one opened with
+`PIDFD_THREAD`, or made by a `clone` with `CLONE_THREAD`, and else the process.
+`PIDFD_SELF_THREAD` and `PIDFD_SELF_THREAD_GROUP` stand for the caller, here and
+in `process_madvise` and `process_mrelease`. A pidfd stays with the process it was
+made for: when that is reaped, every use is `ESRCH` (`ECHILD` in `waitid`), also
+while another process has the number.
+`kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and
+`pidfd_send_signal` need the permission to signal their target
+(`check_kill_permission`), for signal 0 too: the caller's effective or real user
+is the target's saved or real one, or the caller has `CAP_KILL` in the target's
+user namespace. Threads of one process may always signal each other, and SIGCONT
+may go to any process of the caller's session. Without it the call fails with
+`EPERM`, which is reported after a missing target (`ESRCH`) and a bad number
+(`EINVAL`). `kill` of a process group succeeds if it reached one member, and
+`kill(-1)` passes over the processes that the caller may not signal. A parent
+that exits needs the permission for the `PR_SET_PDEATHSIG` of its children, whose
+`siginfo` names it. Signals from the kernel itself are not checked.
+A queued signal is charged to the real user of the task it is sent to
+(`sigqueue_alloc`), and so is each POSIX timer for as long as it exists.
+`RLIMIT_SIGPENDING` of the target limits the charges of the whole user, whose
+number is the first in `SigQ`. A standard signal from `kill` or from the kernel
+is queued over the limit. Otherwise `timer_create` and a real-time
+`rt_sigqueueinfo` fail with `EAGAIN` there, and any other signal becomes
+pending without its `siginfo`. SIGKILL is never queued. A standard signal that is already pending is dropped and the first
+one's `siginfo` is kept (`legacy_queue`); real-time signals queue in order. A
+signal the kernel itself sends carries `SI_KERNEL`, an interval timer's too;
+those three are not counted in `SigQ`. Everything else names its sender:
+`si_pid` and `si_uid` are the sending process and its real user, or the child
+of a `SIGCHLD` and of `waitid`, as the receiver's namespaces see them.
 Job-control stop and continue transitions remain waitable through
 `wait4(WUNTRACED|WCONTINUED)` and `waitid` even when the parent installs
 `SA_NOCLDSTOP` or ignores `SIGCHLD`. As in Linux `do_notify_parent_cldstop`,
@@ -1895,34 +1946,52 @@ signed and, like Linux's dequeue-before-limit check, wake at most one matching
 waiter when that count is zero or negative. The separate futex2 `futex_wake`
 syscall keeps its strict zero-count no-op after address and mask validation;
 a negative count still selects at most one matching waiter.
-By default, matching waiters are selected in FIFO registration order, independent of task
-IDs. Refreshing a queued waker keeps its position; cancellation unlinks that
-registration, and a new registration joins the tail. Bitset filtering preserves
-the order of skipped waiters. Each hash bucket owns a FIFO list in a reusable
+By default, matching waiters are selected in queue order, independent of task
+IDs. As in Linux (`__futex_queue`), tasks with a real-time policy wait in front,
+by priority, all others behind them, and equals in the order in which they came.
+What counts is the task's own priority when it goes to sleep, without what a PI
+futex lends it; a change after that does not move the waiter. This holds for
+every wait: `FUTEX_WAIT`, `FUTEX_WAIT_BITSET`, `futex_wait`, `futex_waitv`, the
+PI operations, and the i386 entry points. The priority is read from the task
+itself, without a lock (`futex_pi::normal_priority`).
+Refreshing a queued waker keeps its position; cancellation unlinks that
+registration. Bitset filtering preserves
+the order of skipped waiters. Each hash bucket owns one list in a reusable
 slot arena, without per-key or per-task waiter trees. Links are direct slot
-indexes. Enqueue is amortized O(1), and removing a known handler-driven waiter
-is O(1); wake selection scans matching keys and bitsets within one bucket.
+indexes. Enqueue is amortized O(1) for a task without a real-time policy, and
+for others a walk over the real-time waiters in front of it. Removing a known
+handler-driven waiter is O(1); wake selection scans matching keys and bitsets
+within one bucket.
 Legacy park-loop registration/refresh searches that bucket by task identity.
 Requeue merges a duplicate legacy registration for the same task/key in place.
 Generation-checked handles prevent stale cancellation from removing a reused
 slot. A requeue updates the saved key and handle under both bucket locks;
-unqueue revalidates that location after locking. Cross-bucket movers append in
-source order; same-bucket movers keep their positions, matching Linux. The
+unqueue revalidates that location after locking. A cross-bucket mover goes where
+its priority belongs, behind its equals; same-bucket movers keep their
+positions, matching Linux. The
 single-word wait stores its location inline; vector waits allocate a location
-array. Bucket arenas retain their high-water capacity for reuse. RT-priority
-ordering and PI boosting remain separate Linux compatibility gaps.
+array. Bucket arenas retain their high-water capacity for reuse. Each bucket
+counts the arrivals, and each entry has its number, so a requeue that has to
+sleep between two waiters moves only those that were there when it compared the
+word.
+
+An absolute timeout of any futex wait belongs to its clock: when
+`CLOCK_REALTIME` is set, the deadline moves with it (Linux `futex_setup_timer`).
+A timed `FUTEX_WAIT` that a signal without a handler interrupts goes on to the
+same expiry on the same clock (`futex_wait_restart`).
 
 `narf_userspace::futex_policy::FutexWakePolicy` supplies an optional ordinary
 wake ordering: `name() -> &'static str` and
 `rank(FutexWaiterInfo { task_id, wait_index }) -> i64`. Higher ranks are selected
-first, with FIFO ties. IDs are kernel task IDs; `wait_index` is `None` for a
+first, with ties in queue order. IDs are kernel task IDs; `wait_index` is `None` for a
 legacy park registration and the zero-based wait-vector index otherwise.
 Ranking runs only on exact-key, bitset-eligible registrations under the bucket
 lock, with IRQs disabled. Implementations must be bounded, allocation-free and
 nonblocking; they must not enter scheduler, futex, or configuration operations.
 Policies may read their own immutable/atomic metadata. Cross-CPU raw virtual
 runtime is not a comparable rank; a lag policy needs normalized scheduler
-metadata. This interface does not implement PI or RT-priority parity.
+metadata. A selected policy takes precedence over the real-time priorities, and
+the PI operations do not ask it.
 
 `register_policy(&Cap<SchedPolicy, Grant>, impl FutexWakePolicy)` registers a
 kernel implementation; `select_policy(&Cap<SchedPolicy, Grant>, name)` selects
@@ -2030,9 +2099,31 @@ pages are not sampled; allocation failure restores the original mapping.
 `mbind(MPOL_MF_MOVE)` immediately conforms resident private pages in the
 range, `MPOL_MF_STRICT` reports remaining misplacement as `EIO`, and
 `MPOL_MF_MOVE_ALL` requires authority NARF does not grant ambiently.
+A range policy is Linux's `vma->vm_policy` and lives as long as the VMA
+under it: `munmap`, `shmdt`, a `brk` shrink and a `mremap` shrink drop the
+policy of what they unmap; every new mapping (`mmap`, including a
+replacing `MAP_FIXED`, `shmat`, `brk` growth) starts without one; `mremap`
+carries a moved VMA's policies to the new place (`copy_vma` →
+`vma_dup_policy`), keeps the source's under `MREMAP_DONTUNMAP`, and gives
+the grown part of a VMA the policy of its old end (`vma_expand`); a fork
+child gets no policy of a `VM_DONTCOPY` mapping. Those changes are made under
+the VMA transaction of the change, or right after an `mmap` that publishes
+outside it. `mbind` leaves a range whose policy `mpol_equal` finds equal to
+the new one unchanged, which matters for a mapping that refuses splits:
+`__mpol_equal` compares the mode, the mode flags, the home node, the user's
+nodemask under `MPOL_F_STATIC_NODES` or `MPOL_F_RELATIVE_NODES`, and, for
+every mode but `MPOL_LOCAL`, the nodes in use (the user's mask against the
+caller's cpuset, its first node for `MPOL_PREFERRED`); `MPOL_PREFERRED`
+without nodes is `MPOL_LOCAL`. Unlike Linux, `mbind` of a range with no
+mapping records a policy there (`EFAULT` in Linux); the next mapping made
+there drops it.
 `set_mempolicy_home_node(2)` updates the distance anchor of existing
 MPOL_BIND or MPOL_PREFERRED_MANY ranges and returns `ENOENT` when no
-eligible policy overlaps.
+eligible policy overlaps. As Linux's VMA walk, it stops with `EOPNOTSUPP` at
+the first range with another policy, and with `EINVAL` at a mapping that
+refuses splits (a perf ring) that the range cuts and whose home node would
+change (`mbind_range`; see "Unsplittable mappings" in §3.2), the ranges
+before it changed; the check and the change run under the VMA transaction.
 `move_pages(2)` migrates registry-owned shared-memory base pages by replacing
 every live address-space alias under one rollback-capable transaction and
 committing the shared-object backing last. Device/DMA shared mappings remain
@@ -2267,6 +2358,29 @@ observer stops task-targeted leader groups before the monitoring process reads
 their terminal values. This is a compatibility adapter over `observability/`
 PMU authority, not an independent counter subsystem.
 
+The open flags are Linux's `PERF_FLAG_ALL`: `PERF_FLAG_FD_OUTPUT` sends the
+new event's records to the ring of the event `group_fd` names, as
+`PERF_EVENT_IOC_SET_OUTPUT` would before the fd exists (its refusals are
+`EINVAL`), and `PERF_FLAG_FD_NO_GROUP` keeps the new event out of that
+event's group; `group_fd` must still be a perf event (`EBADF`).
+`PERF_FLAG_PID_CGROUP` is `EOPNOTSUPP`. A member must inherit as its leader
+does (`EINVAL`). No NARF PMU has an AUX area: `aux_output` and
+`aux_start_paused` are `EOPNOTSUPP` (`perf_event_alloc` without
+`PERF_PMU_CAP_AUX_OUTPUT`/`AUX_PAUSE`), and `aux_sample_size`, `aux_pause`
+and `aux_resume` find no AUX event to use (`perf_get_aux_event`, `EINVAL`);
+the rest of the `aux_action` word is reserved. `use_clockid` selects the
+event's record clock as `perf_event_set_clock` does: CLOCK_MONOTONIC,
+CLOCK_MONOTONIC_RAW, CLOCK_REALTIME, CLOCK_BOOTTIME or CLOCK_TAI, the last
+three only on the software PMUs (the ones with `PERF_PMU_CAP_NO_NMI`), else
+`EINVAL`. The clock stamps samples (`PERF_SAMPLE_TIME`, read at the overflow
+for counter events) and side-band and `sample_id_all` times; a group shares
+one clock, and `PERF_EVENT_IOC_SET_OUTPUT` refuses to mix clocks, the default
+`local_clock` and CLOCK_MONOTONIC_RAW counting as two. Linux's
+`security_perf_event_read` hook on `read` and `mmap` has no counterpart:
+NARF's LSMs are the capability checker and Landlock (`lsm.rs`), and like
+Linux's commoncap and Landlock neither implements it, so Linux too returns 0
+for that set.
+
 For task targets, `PERF_COUNT_SW_CPU_CLOCK` derives exact time from the
 target's user and syscall CPU-time ledgers. For per-CPU targets it derives
 exact user time from scheduler continuation brackets and exact non-idle time
@@ -2299,11 +2413,81 @@ while no hardware event outside that group owns a counter on the CPU.
 Perf event descriptors have read/write access (`O_RDWR`), allowing the
 shared writable mapping that consumers use to advance `data_tail`.
 A shared mapping of a perf fd exposes one Linux-shaped
-`perf_event_mmap_page` metadata page followed by a power-of-two data area.
+`perf_event_mmap_page` metadata page followed by a data area of zero or a
+power-of-two number of pages, up to Linux's own `rb_alloc` limit of 2^18
+(`ENOMEM` past it). `MAP_PRIVATE` is `EINVAL`, and so is any mapping of a
+per-task event (`cpu == -1`) that children inherit (`perf_mmap`: "all
+children writing to the same rb"). Past offset 0 is the AUX area
+(`perf_mmap_aux`): no NARF PMU has one, so such a mapping fails with Linux's
+errors for that request, `EINVAL` without a ring or for a shape the user
+page's `aux_offset`/`aux_size` do not describe (below the data area, another
+offset or size, not a power of two, a ring with no mapping left), `EPERM` past
+the limits below, and `rb_alloc_aux`'s `EOPNOTSUPP` otherwise.
 The metadata seqlock publishes the count and enabled/running times; `index`
-remains zero because direct userspace PMU reads are unavailable. The file
-owns all mapped frames, whose lifetime is retained by §3.2 even after fd
-close.
+remains zero because direct userspace PMU reads are unavailable.
+
+The first `mmap` of an event allocates its ring and charges it to the caller
+(`perf_mmap.rs`, Linux `perf_mmap_rb`/`perf_mmap_calc_limits`/
+`perf_mmap_account`): the user's `locked_vm` (Linux `user_struct`, one per
+kernel uid in every namespace, `locked_vm.rs`) takes pages up to
+`kernel.perf_event_mlock_kb` KiB for each online CPU, and the mapping address
+space's `pinned_vm` the rest, shown as `/proc/<pid>/status` `VmPin:`. While
+`kernel.perf_event_paranoid > -1`, a caller without `CAP_IPC_LOCK` whose
+`pinned_vm` would pass `RLIMIT_MEMLOCK` gets `EPERM` and nothing is charged.
+Admission and charge are one step under one lock. `mmap` of an event,
+`PERF_EVENT_IOC_SET_OUTPUT` on both of its events, and the close of the
+ring's last mapping hold the event's `mmap_mutex` (a sleeping lock, Linux
+`event->mmap_mutex`). That close runs under the VMA transaction's spinlock,
+where nothing may sleep, so it only tries the mutex; when it is held, the
+holder takes the ring off before it lets go. A later `mmap` of
+the event maps the same ring: the same size or `EINVAL`, and no charge (Linux
+since v6.14 charges every repeat again but gives back once; NARF keeps the
+pre-v6.14 behaviour). An event sent to another's ring with
+`PERF_EVENT_IOC_SET_OUTPUT` may not map it: `EBUSY` at its size, `EINVAL` at
+another. The first mapping's protection decides the ring for good: without
+`PROT_WRITE` it is an overwrite ring (no `RING_BUFFER_WRITABLE`), which
+overwrites the oldest records and never reads `data_tail`. Every mapping of the ring holds one shared owner as its §3.2
+lifetime (`event->mmap_count`); after the last mapping goes, that owner's
+drop is `perf_mmap_close`: the ring comes off the event (a new size may then
+be mapped), events redirected into it by `PERF_EVENT_IOC_SET_OUTPUT` stop
+writing, and the charge goes back to the user and the address space recorded
+when it was made (Linux takes the pinned part from the closing VMA's mm). The
+mapping is `VM_IO | VM_PFNMAP | VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP` and
+refuses every split (`FileOps::mmap_vm_flags`, Linux `perf_mmap`, its
+`remap_pfn_range` and `perf_mmap_may_split`; `VM_IO | VM_PFNMAP` is described
+with the private PFN mappings of §3.2): a
+fork child neither maps nor holds the ring, so an address space's `pinned_vm`
+dies with it; a core dump leaves its contents out whatever `coredump_filter`
+says; `mremap` growth is `EFAULT` and `MREMAP_DONTUNMAP` `EINVAL`; and any
+`munmap`, `mprotect`, `mremap`, `madvise`, `mbind`, `mseal`,
+`shmat(SHM_REMAP)` or `MAP_FIXED` `mmap` that would cut it in two is `EINVAL`
+and leaves it whole (see "Unsplittable mappings" in §3.2).
+
+The ring's first page is Linux's `struct perf_event_mmap_page`. A new ring
+gets `cap_bit0_is_deprecated` and `size` = 96 (`perf_event_init_userpage`);
+the page is rewritten under its `lock` sequence at enable, disable, reset,
+`mmap`, and whenever the event's counter goes on or off a CPU (Linux
+`x86_pmu_start` / `x86_pmu_del`), with the event's scheduling lock held so
+that no switch comes between the page and the counter it names. On x86_64 a
+core-PMU event has Linux's `PERF_EVENT_FLAG_USER_READ_CNT` (`attr_rdpmc` is
+Linux's default 1, and NARF has no PEBS): its page has `cap_user_rdpmc`,
+`pmc_width` is the counter width (`x86_pmu.cntval_bits`, on every page), and
+while a counting event is ACTIVE, `index` is its `RDPMC` index plus one and
+`offset` is the folded count less the counter's raw value at its last fold
+(`event->count - hw.prev_count`); otherwise `index` is 0 and `offset` the
+count. Each `mmap` of such a ring is one VMA owner (`perf_mmap.rs`
+`VmaRef`) whose making is `pmu->event_mapped` and whose drop, once its last
+piece is unmapped, is `pmu->event_unmapped` (`perf_rdpmc.rs`): they count
+the mapping address space's `perf_rdpmc_allowed`, and while that is not
+zero a CPU running the address space has CR4.PCE set, so user `RDPMC` reads
+the counter instead of faulting. On the 0 -> 1 change every other CPU whose
+running task is in the address space is interrupted to set it, on 1 -> 0
+every CPU that set it to clear it, and the switch hook decides again at
+every task switch (Linux `cr4_update_pce_mm` in `switch_mm_irqs_off`), as
+does `execve` once the new address space is live; setting PCE for an
+address space new to the CPU first zeroes the counters other events left
+there (`perf_clear_dirty_counters`). arm64 offers no user counter access
+(`perf_user_access` is 0 and NARF has no such sysctl).
 
 On x86_64, sampled hardware events arm the owned GP counter for
 interrupt-on-overflow and route LVT-PC through the normal IRQ dispatcher. The
@@ -2329,26 +2513,58 @@ owning CPU, without requiring a synthetic target task.
 On x86_64, remote counter allocation/control uses fixed IPIs in both x2APIC
 and permanently mapped xAPIC mode; xAPIC alone is not a reason to reject a
 system-wide hardware event.
-Committed exec, comm-change, fork/clone-process, and process-exit paths emit
-Linux `PERF_RECORD_COMM`, `FORK`, and `EXIT` records when their corresponding
-attribute bits are selected. Variable records are eight-byte aligned;
+Committed exec, comm-change, fork/clone-process, mmap, and thread-exit paths
+emit Linux `PERF_RECORD_COMM`, `MMAP`/`MMAP2`, `FORK`, and `EXIT` records as
+`perf_iterate_sb` sends them: to the CPU-wide events of the CPU the record is
+made on and to the current task's events whose CPU is -1 or that CPU. `FORK`
+and `EXIT` (one per exiting thread) go to every event that asked for COMM,
+MMAP, MMAP2, MMAP_DATA or TASK records (`perf_event_task_match`).
+Variable records are eight-byte aligned;
 `sample_id_all` appends the selected TID/TIME/ID/STREAM_ID/CPU/IDENTIFIER
-identity fields in Linux order. `wakeup_events` counts committed records and
-wakes readers at the requested threshold. With the `watermark` attribute,
-the same union member is instead compared against the exact unread byte count
-after each committed record. `PERF_EVENT_IOC_PAUSE_OUTPUT`
-atomically suppresses record commits while leaving the event enabled, and
-resuming makes subsequent records visible again. Ring-capacity failures
-increment the event's loss counter; reads selecting `PERF_FORMAT_LOST` return
-that real counter for each standalone or grouped event rather than a constant.
-`PERF_EVENT_IOC_SET_OUTPUT` redirects records to another compatible perf
-event's mapped ring while retaining loss accounting on the source event; the
-target must describe the same task and CPU context, and `-1` detaches it.
+identity fields in Linux order. A record wakes the ring's readers as
+`perf_output_put_handle` does: each time the head passes `rb->watermark`
+more bytes (half the data area, or with the `watermark` attribute its
+`wakeup_watermark`, at most the data area), and for an event without
+`watermark` whose `wakeup_events` is set, every that many samples. A wakeup
+sets `rb->poll` to `POLLIN | POLLRDNORM` and wakes every event attached to
+the ring (`ring_buffer_wakeup`); `poll` takes `rb->poll` (Linux
+`atomic_xchg`), so it reports one `POLLIN` per wakeup, not a level. An event
+polls `POLLHUP` while no ring is attached (none mapped yet, or its last
+mapping gone) and once its task has exited with no task still inheriting it
+(`is_event_hup`), and `POLLERR` when pinned and in error. The O_ASYNC owners
+of an event get the SIGIO its `pending_kill` names: `POLL_IN` for each
+overflow and each wakeup, `POLL_HUP` for the overflow that uses up a
+`PERF_EVENT_IOC_REFRESH` budget, `POLL_ERR` for a pinned event that could not
+go on. Records go in as Linux's `__perf_output_begin`
+puts them (`perf_mmap.rs`): the kernel keeps its own head (`rb->head`) and
+publishes it as `data_head`; a writable ring never fills its last byte
+(`CIRC_SPACE`); an overwrite ring is never full; a `write_backward` event
+(`attr.write_backward`) moves the head down and writes each record at it.
+A record that finds no room, or a paused ring with data pages, is lost: the
+ring's `rb->lost` and the writing event's `lost_samples` count it, and the
+next record into the ring carries a `PERF_RECORD_LOST` (with that record's
+`sample_id_all` trailer) ahead of it in the same space. Reads selecting
+`PERF_FORMAT_LOST` return the event's `lost_samples`, which only grows.
+Samples a full per-CPU staging queue dropped before the ring are counted the
+same way. `PERF_EVENT_IOC_PAUSE_OUTPUT` pauses or resumes the event's ring
+(`event->rb`, shared by every event sent to it), leaving the events enabled;
+a ring with no data pages is paused from the start, takes nothing and counts
+nothing, and pausing it, or an event with no ring, is `EINVAL`.
+`PERF_EVENT_IOC_SET_OUTPUT` is Linux `perf_event_set_output`: an argument of
+-1 sends the event's records back to its own ring, anything else that is not
+a perf event's descriptor is `EBADF`, and `EINVAL` refuses the event itself,
+another CPU, another task when the target is per-task (`cpu == -1`),
+opposite `write_backward`, a source with an active mapping of its own (for
+-1 too), and a target with no ring or whose ring has no mapping left. A target
+that was itself sent elsewhere passes its ring on. The redirect lasts while
+that ring stays attached to the event it belongs to; after its last mapping
+records go nowhere and the event may map a ring of its own.
 `PERF_EVENT_IOC_REFRESH` is accepted only for non-inherited sampling events.
 Its argument adds real-overflow credits and enables the event; each hardware
 overflow or admitted timer sample consumes one credit, and consuming the last
-credit synchronously stops the event source and exposes `POLLHUP`. A later
-refresh clears the terminal readiness and adds a new budget. A zero argument retains Linux's effectively
+credit synchronously stops the event source and leaves `POLL_HUP` for the
+SIGIO of its O_ASYNC owners (`poll` does not report it, as in Linux). A later
+refresh adds a new budget. A zero argument retains Linux's effectively
 unlimited behavior.
 `PERF_SAMPLE_READ` appends the event's authoritative counter snapshot using
 the same standalone or group `read_format` layout as fd `read(2)`, including
@@ -2604,15 +2820,76 @@ owner row records the flags and keeps them across splits and moves:
 - `mremap` returns EINVAL for `MREMAP_DONTUNMAP` and for an `old_len` of 0 (a
   private duplicate). Growth returns EFAULT (`VM_DONTEXPAND`). Shrinking and
   same-size moves proceed, as in `check_prep_vma`.
-- With `dont_copy` (`VM_DONTCOPY`), memory's fork hook withholds the owner row
-  from the child and records the range. Every `clone_for_fork` caller that
-  publishes a child (`sys_fork`, non-`CLONE_VM` clone) calls
-  `mapped_file::finish_fork_address_space` before the child can run. It
-  punches those ranges from the child's region copy, as `dup_mmap` clears the
-  VMA; the punch frees no borrowed frame. A failure refuses the fork with
-  ENOMEM, and a child dropped first discards its record.
-- mprotect stays bounded by `mmap_max_prot` (EACCES). Shared futex keying
-  treats the range as private.
+- The mapping is `VM_IO | VM_PFNMAP | VM_DONTDUMP`, as `remap_pfn_range`
+  makes it, and with `dont_copy` `VM_DONTCOPY` (see below).
+- mprotect stays bounded by `mmap_max_prot` (EACCES). A shared futex on it
+  is EFAULT (`get_futex_key`'s `get_user_pages_fast` fails on `VM_PFNMAP`).
+
+The driver's VMA flags are an owner-row field (`MappingOwner::vm_flags`, a
+`narf_filesystem::MmapVmFlags`), recorded at `mmap` and kept across splits and
+moves: a private PFN mapping is `VM_IO | VM_PFNMAP | VM_DONTEXPAND |
+VM_DONTDUMP` and takes `VM_DONTCOPY` from `PrivatePfnMap::dont_copy`, a shared
+device mapping takes them all from `FileOps::mmap_vm_flags(offset)` (perf
+rings set them all, as Linux `perf_mmap` and its `remap_pfn_range` do), and
+every other mapping leaves them clear. `VM_DONTEXPAND` and `VM_PFNMAP` give a
+shared mapping the same `mremap` refusals as a private PFN one. `VM_DONTDUMP`
+and `VM_IO` make the core dump's PT_LOAD for the mapping carry no bytes,
+whatever `coredump_filter` says (`vma_dump_size`). `/proc/<pid>/smaps` prints
+the flags (`pf io dc de dd`, and `sr rr hg nh` from the `madvise` bits an
+unsplittable row keeps), and keeps `sd` on a `VM_PFNMAP` mapping that
+`clear_refs` skipped.
+
+`VM_IO | VM_PFNMAP` rows refuse `get_user_pages`, as `check_vma_flags` does.
+Remote access stops at their first page: ptrace's PEEK/POKE and
+`/proc/<pid>/mem` give `EIO` when nothing moved and `process_vm_readv`/`writev`
+`EFAULT` (the memory crate's `access_remote` refuses every `SHARED |
+LOCK_EXEMPT` region whose frames are not RAM, which these are); `vmsplice`
+cannot pin their pages (`EFAULT`); a shared futex is `EFAULT` while a private
+one needs no page; `MADV_POPULATE_READ`/`WRITE` is `EINVAL` there. A
+`VM_PFNMAP` row also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD` and
+`MADV_PAGEOUT` `EINVAL` (`madvise_dontneed_free_valid_vma`,
+`can_madv_lru_vma`) after the VMAs before it were acted on. `mlock` succeeds
+and leaves them unlocked and uncharged (`VM_SPECIAL`: `LOCK_EXEMPT`).
+`move_pages` reports `-ENOENT` for their pages and refuses to move them with
+`-EFAULT`, not counted as a failed migration (`do_pages_stat_array`,
+`vma_migratable`).
+
+Unsplittable mappings. A row with `no_split` (a driver `vm_ops->may_split`
+that refuses every address, Linux `perf_mmap_may_split`) is never cut in two.
+`mapped_file::unsplittable_cuts` names the rows an operation on a range would
+cut (the one its start falls strictly inside, then its end's), and each
+operation refuses as Linux's VMA walk does, with `EINVAL` and nothing changed
+past the refusal: `munmap`, a destructive `MAP_FIXED` `mmap` (before the new
+mapping's driver is asked for anything) and `shmat(SHM_REMAP)` refuse any cut;
+`mremap` refuses a `MREMAP_FIXED` target that cuts one, a shrink whose freed
+tail does, and a move of part of one; `mprotect` and `pkey_mprotect` change
+the range up to such a row, then refuse it if its protection or key would
+change (after its own `EACCES` checks) and otherwise leave it whole and go
+on; `madvise`'s flag-changing advice (`MADV_NORMAL`, `MADV_SEQUENTIAL`,
+`MADV_RANDOM`, `MADV_HUGEPAGE`, `MADV_NOHUGEPAGE`) is kept on the row
+(`MappingOwner::madvise`) so that only a change to part of one is refused,
+ahead of any hole's `ENOMEM`; `mbind` binds the range up to a row whose policy
+would change (a strict `EIO` still wins); `mseal` seals the range up to an
+unsealed one. Linux asks and splits under one `mmap_write_lock`; here each
+check runs where nothing can put a `no_split` row in the range between it
+and the change. `munmap`, `shmat(SHM_REMAP)`, `mremap`, `mbind` and `mseal`
+check under the VMA transaction they change in, and a destructive `MAP_FIXED`
+`mmap` checks again under the transaction it publishes in, since it prepares
+the new backing between the two. `mprotect` cannot hold the transaction,
+which the address space takes inside each change, so it holds
+`mapped_file::with_unsplittable_lock` (a per-address-space lock ordered after
+a SysV mapping transaction and before the VMA transaction) from its check to
+its last change; every publication of a `no_split` row (an `mmap` of a file
+whose `mmap_vm_flags` set it) and every `mremap` that may move one take that
+lock around their VMA transaction.
+
+Memory's fork hook withholds a `dont_copy` owner row, and with it the
+mapping's lifetime owner, from the child and records the range. Every `clone_for_fork` caller that publishes a child
+(`sys_fork`, non-`CLONE_VM` clone) calls
+`mapped_file::finish_fork_address_space` before the child can run. It punches
+those ranges from the child's region copy, as `dup_mmap` clears the VMA; the
+punch frees no borrowed frame. A failure refuses the fork with ENOMEM, and a
+child dropped first discards its record.
 
 Generic filesystem mappings that cannot expose page-cache frames retain one
 canonical fallback page per filesystem device, anchored file identity and offset, plus an
@@ -3182,6 +3459,10 @@ pattern is a file name template (`%%`, `%p`, `%P`, `%i`, `%I`, `%u`, `%g`,
 have `/` replaced by `!`), relative to the crashing task's working
 directory, with `.<tgid>` appended when `kernel.core_uses_pid` is set and
 the pattern has no `%p`. A process that is not dumpable writes no core.
+`PR_SET_DUMPABLE` is the process's, whichever thread asks. A system call that
+gives a thread another effective or file system id, or a capability it did not
+have, clears it and the thread's parent-death signal (`commit_creds`); an `execve`
+sets it again.
 The old file is unlinked and the new one created `0600`, owned by the task's
 fsuid/fsgid, only where the task itself may delete and create in that
 directory. `kernel.core_uses_pid` and `kernel.core_pipe_limit` are published
@@ -3254,11 +3535,19 @@ reap before the child is released) adds its `RUSAGE_BOTH` — the child group's
 times plus its own children's — to the waiter's group children total.
 
 ```rust
-pub fn handlers::thread_cpu_times(task: u64) -> TaskTimes;   // RUSAGE_THREAD, CLOCK_THREAD_CPUTIME_ID
-pub fn handlers::process_cpu_times(task: u64) -> TaskTimes;  // RUSAGE_SELF, times(), CLOCK_PROCESS_CPUTIME_ID
-pub fn handlers::children_cpu_times(task: u64) -> TaskTimes; // RUSAGE_CHILDREN, tms_cutime/cstime
-pub fn handlers::account_reaped_child(parent_task: u64, child_pid: u64) -> TaskTimes;
+pub fn handlers::thread_cpu_times(task: u64) -> TaskTimes;   // CLOCK_THREAD_CPUTIME_ID
+pub fn handlers::process_cpu_times(task: u64) -> TaskTimes;  // times(), CLOCK_PROCESS_CPUTIME_ID
+pub fn handlers::children_cpu_times(task: u64) -> TaskTimes; // tms_cutime/cstime
+pub fn handlers::account_reaped_child(parent_task: u64, child_pid: u64) -> Rusage;
 ```
+
+Context switches and page faults are counted in the same accumulator and
+totalled the same way. `struct rusage` adds the block I/O of `io_accounting`,
+in sectors, and the peak resident set: the highest of the address space the
+process has and those it had before, which it records when it gives one up by
+`execve` or exit. Children count with the highest of theirs. A tracer's wait for
+a child whose parent still has to wait for it reports the usage and adds it to
+nobody.
 
 getrusage, times, wait4/waitid rusage, `/proc` stat fields 14-17, the CPU
 clocks (`CPUCLOCK_VIRT` = utime, `CPUCLOCK_PROF`/`CPUCLOCK_SCHED` = utime +
@@ -3272,6 +3561,25 @@ timer tick of any of its threads and nowhere else, in user and kernel mode alike
 (Linux `run_posix_cpu_timers`), so each raises at most one signal per tick
 however short its period; periods that a late tick finds over follow one a tick.
 The first expiry comes a tick later than asked, as in Linux (`set_cpu_itimer`).
+
+NUMA balancing (`MPOL_F_NUMA_BALANCING`) counts what it finds in
+`Task::numa`, as `task_numa_fault` does: the sampled pages the thread touched, by
+the node where the page then is and by whether the thread itself touched it last,
+and the pages that were moved for it. Each pass of the scan over the address
+space halves the counts and adds what it found; the node with the most is the one
+the thread prefers. Threads that share writable pages form a group, whose counts
+add up. `execve` forgets the counts, and a new thread inherits the node. The
+passes and who touched which sampled page last belong to the address space
+(`numa_faults::Scan`). The node that the thread ran on counts too, weighed by its
+share of CPU time (`NUMA_CPU`); a group's tell on which nodes it is active, and a
+shared fault within them is local. A thread samples a page once its CPU time has
+grown by its `numa_scan_period` (`task_tick_numa`), and one thread of an address
+space per period (`numa_next_scan`). The period starts at 1 s, and each pass makes
+it longer when most faults were private or local and shorter when not, between
+`task_scan_min` and `task_scan_max` (`update_task_scan_period`). No faults, or a
+failed migration, double it. A new thread starts a little later than its parent
+(`init_numa_balancing`). Linux protects a window of 256 MiB per period; NARF
+samples one page.
 
 `handlers::proc_thread_sched_snapshot(visible_tid)` resolves a thread in the
 reader's PID namespace and returns the same `ProcSchedSnapshot` used by the
@@ -3761,6 +4069,13 @@ a main thread that exits before the others answers for the process with the
 credential it had, and keeps its prctl state until the process ends. A zombie
 counts as one of its user's processes (`RLIMIT_NPROC`) until it is waited for.
 
+Tasks and queued signals are counted per real user id and user namespace
+(`ucounts`, Linux `kernel/ucount.c`), and a credential holds its user's counts.
+A charge in a namespace also counts for the user that made the namespace, in
+the namespace above, and so on up; there it is held against the limits that
+user had at the time (`user_namespace::rlimit_max`). A new namespace is
+therefore no way around `RLIMIT_NPROC` or `RLIMIT_SIGPENDING`.
+
 The umask is part of the filesystem context: a child starts with a copy of
 its parent's, and tasks cloned with `CLONE_FS` share one.
 
@@ -3853,13 +4168,40 @@ before a vfork parent resumes.
 A contended PI futex has a state in the kernel (`futex_pi`, Linux
 `kernel/futex/pi.c`): its owner, and its waiters by priority and then by
 arrival. The owner runs at least at the real-time priority of its first waiter
-(`futex_pi::boost_of`), and so does whoever that owner waits for. A lock request
+(`futex_pi::boost_of`), and so does whoever that owner waits for.
+`SCHED_DEADLINE` has no part in this, because no task can have that policy:
+`sched_setattr` refuses it (`EOPNOTSUPP`). Linux ranks such waiters in front of
+all real-time ones, by absolute deadline, and lends the owner the waiter's
+deadline entity (`dl.pi_se` in `rt_mutex_setprio`). For that the scheduler would
+need a deadline class for user tasks, runtime, period and current absolute
+deadline per task, their replenishment and throttling (CBS), and a pick by
+earliest deadline. A lock request
 that would close a circle of owners and waiters is `EDEADLK`. The word names the
 owner whenever the state does: both change under a mutex of this one futex,
 because a user access may sleep here, where Linux holds spinlocks with page
-faults disabled. `FUTEX_WAKE`, `FUTEX_WAKE_OP` and the requeue operations are
-`EINVAL` when they meet a PI waiter. `FUTEX_WAIT_REQUEUE_PI` and
-`FUTEX_CMP_REQUEUE_PI` are not implemented (`ENOSYS`).
+faults disabled. `FUTEX_WAKE`, `FUTEX_WAKE_OP` and the plain requeue operations,
+futex2 included, are `EINVAL` when they meet a waiter of any PI operation.
+
+`FUTEX_WAIT_REQUEUE_PI` and `FUTEX_CMP_REQUEUE_PI` (Linux
+`kernel/futex/requeue.c`) are for a condition variable whose mutex is a PI futex.
+A waiter names that mutex when it goes to sleep and can be moved nowhere else
+(`EINVAL`). A requeue compares the first word (`EAGAIN`), takes the mutex for the
+first waiter if it is free, and makes the others wait for it, as `FUTEX_LOCK_PI`
+would have: from then on they lend the owner their priority, and the owner's
+unlock or death hands them the mutex. The first waiter that is of another kind
+(`EINVAL`), or would deadlock (`EDEADLK`), ends it; what was moved before stays
+moved. The result is the number of waiters that were moved or got the mutex.
+The wait returns 0 if it got the mutex, whatever ended its sleep
+(`EFAULT` if the kernel could not write that into the word). Otherwise it is
+`ETIMEDOUT`, `EWOULDBLOCK` for a signal after the requeue, or it starts again for
+a signal before that (`-ERESTARTNOINTR`).
+Every requeue to a PI futex, and every waiter that gives up, holds the mutex
+under which that futex's word and state change (`PiFutex::word`). So a waiter
+that gives up during a requeue learns where it ended up. Linux needs the states
+of `futex_q::requeue_state` for that.
+
+Of a shared futex that one of these two is going to write, the mapping has to be
+writable (`EFAULT`; `get_futex_key` with `FUTEX_WRITE`).
 
 The child becomes runnable only after fallible validation, PID/TID allocation,
 namespace binding, pidfd installation, cgroup placement, and user-memory

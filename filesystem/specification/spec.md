@@ -923,10 +923,12 @@ pub trait FileOps {
     fn acknowledge_poll_readiness(&self, readiness: u32);
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError>;
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<MmapBacking, FsError>;
+    fn mmap_shared_backing(&self, offset: u64, len: usize, prot: u32) -> Result<MmapBacking, FsError>; // default mmap_backing
     fn validate_mmap(&self, offset: u64, len: usize, prot: u32, flags: u32) -> Result<u32, FsError>;
     fn mmap_max_prot(&self, offset: u64) -> u32;
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
+    fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags; // default: none set
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
@@ -1165,6 +1167,9 @@ process-local numeric fd.
 `/proc/<pid>/status` renders through a fallible formatter and returns
 `FsError::OutOfMemory` if its snapshot cannot grow under memory pressure;
 diagnostic reads must not invoke the kernel allocation-failure handler.
+`VmPin:` is `ProcTaskInfo::pinned_bytes`, Linux's `mm->pinned_vm`: the perf
+ring-buffer pages charged to the task's address space past its user's
+`kernel.perf_event_mlock_kb` allowance (`userspace/` §3.1).
 After `Seccomp_filters:` it carries the rest of Linux's `task_seccomp`
 (`fs/proc/array.c`): `Speculation_Store_Bypass:` and
 `SpeculationIndirectBranch:`. `ProcTaskInfo::spec_store_bypass` and
@@ -1288,7 +1293,10 @@ narf_memory::MemoryType` is the device's typed request for its user leaves
 `WriteBack` keeps today's mapping. `sys_mmap` records it in the VMA and the
 address space applies it per frame, refusing it on System RAM (`memory/` §4). `validate_mmap` runs before VMA mutation and returns effective protections
 or a device error; only Unsupported from mmap_backing selects generic file
-fallback. `mmap_max_prot` defaults to RWX and constrains later mprotect calls,
+fallback. A `MAP_SHARED` `mmap` asks `mmap_shared_backing`, which adds the
+mapping's `PROT_*` bits (as `validate_mmap` left them) for a provider whose
+`f_op->mmap` reads `vm_flags`, as Linux `perf_mmap` does to make a ring
+without `VM_WRITE` overwrite; the default calls `mmap_backing`. `mmap_max_prot` defaults to RWX and constrains later mprotect calls,
 including after fd close, fork and mapping splits. Overlay forwards these hooks.
 `mmap_private_pfn` returning `Some(PrivatePfnMap { dont_copy })` makes a
 `MAP_PRIVATE` request that passed `validate_mmap` a read-only alias of the
@@ -1297,6 +1305,30 @@ VMA without `VM_MAYWRITE`/`VM_MAYEXEC` does (`VM_PFNMAP | VM_DONTEXPAND`,
 plus `VM_DONTCOPY` when `dont_copy`). The provider must refuse write and
 exec and exclude them from `mmap_max_prot`; the syscall layer returns ENODEV
 otherwise. The default `None` keeps the generic private-file path.
+`mmap_vm_flags` returns the `vm_flags` a driver `f_op->mmap` sets on a
+`MAP_SHARED` mapping of `mmap_backing`, as `MmapVmFlags { dont_copy,
+dont_dump, dont_expand, no_split, io, pfn_map }`: `VM_DONTCOPY` (a fork child
+inherits neither the mapping nor its lifetime owner), `VM_DONTDUMP` (a core
+dump leaves its contents out whatever `coredump_filter` says),
+`VM_DONTEXPAND` (`mremap` growth is `EFAULT`, `MREMAP_DONTUNMAP` `EINVAL`), a
+`vm_ops->may_split` that refuses every split (`EINVAL` from any `munmap`,
+`mprotect`, `mremap`, `madvise`, `mbind`, `mseal`, `shmat(SHM_REMAP)` or
+`MAP_FIXED` `mmap` that would cut it), and `VM_IO` / `VM_PFNMAP`, which
+`remap_pfn_range` sets: `MmapVmFlags::refuses_gup` (either one) makes
+`get_user_pages` refuse the mapping (`check_vma_flags`), so remote access
+stops there, a shared futex on it is `EFAULT` and `MADV_POPULATE_*` is
+`EINVAL`; `VM_PFNMAP` also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD`
+and `MADV_PAGEOUT` `EINVAL` and refuses `mremap` growth like
+`VM_DONTEXPAND`; `VM_IO` leaves the contents out of a core dump. Linux
+`perf_mmap` sets all six. The syscall layer asks once, at `mmap`, and the
+mapping keeps the answer across moves; `/proc/<pid>/smaps` shows them
+(`dc de dd pf io`). The default sets nothing. Overlay forwards it. A private
+PFN mapping is always `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP` and
+takes `VM_DONTCOPY` from `PrivatePfnMap::dont_copy`. `procfs::ProcVma`
+carries a VMA's `MmapVmFlags` as `vm_flags` and the `madvise` flags the
+syscall layer keeps for it as `advice` (`VM_SEQ_READ`, `VM_RAND_READ`,
+`VM_HUGEPAGE`, `VM_NOHUGEPAGE`, bits 0 to 3), which smaps prints among the
+other `VmFlags` in the order of their Linux bits.
 `mmap_published` runs once per successful device mapping, after its PTEs and
 owner are materialized and while that address space's shared-mapping
 transaction is held; a provider may treat its lifetime token as revocable only
@@ -3047,9 +3079,19 @@ matching Linux's connection-level timeout behavior.
   read reports `EAGAIN`.
 - A daemon buffer smaller than the next complete request reports
   `EINVAL` without consuming or truncating that request.
+- A signal for the caller of any request, not only a lock, tells the daemon:
+  `FUSE_INTERRUPT` names the request, its own ID is the request's with the low
+  bit set (request IDs are even), it goes before every queued request, and it
+  is sent once the daemon has the request. The caller keeps waiting
+  until the daemon answers, usually with `EINTR`. The daemon need not answer
+  the interrupt; `EAGAIN` queues it again and `ENOSYS` stops interrupts on the
+  connection. A fatal signal takes back a request that the daemon has not read
+  (`EINTR`), except `INIT`, `FLUSH`, `RELEASE`, `RELEASEDIR` and `DESTROY`; one
+  that it has read is waited for (Linux `request_wait_answer`). The first wait
+  is interruptible, so the hung-task detector does not report it.
 - Dropping an unsent VFS future removes its queued request and reply
   slot. Dropping a request already delivered to the daemon queues
-  `FUSE_INTERRUPT` naming the original unique ID; late replies are ignored.
+  `FUSE_INTERRUPT` unless a signal already did; late replies are ignored.
 - Directory traffic uses `OPENDIR`, `READDIR`, and `RELEASEDIR`, which
   are distinct from regular-file `OPEN` and `RELEASE`.
 - The bridge supports lookup, getattr/setattr, create, mknod, mkdir,
@@ -3397,9 +3439,11 @@ use the same thread accounting. The owner-readable `/proc/<pid>/io` sums
 live and released threads plus reaped children. Both views require ptrace
 read access with filesystem credentials and bind to the task instance.
 The task layer supplies `procfs::ProcessIo`. Read and
-write syscall counts include completed errors. Storage bytes count successful
-block transfers issued on behalf of the process, including its threads.
-Cached reads and memory files do not issue disk transfers. Kernel-originated
+write syscall counts include completed errors. `read_bytes` counts the block
+reads that the process submits, and `write_bytes` the pages that it dirties,
+whoever writes them back (`stats::account_write`: the page cache, btrfs, and
+the filesystems and block device nodes that write through). FUSE writes and 9p
+transfers count too. Cached reads and memory files do not. Kernel-originated
 background I/O appears in disk totals, and `cancelled_write_bytes` counts the
 dirty page-cache bytes the process caused to never reach disk by truncating
 or evicting them before writeback, per folio at page granularity. Truncate
@@ -3942,7 +3986,18 @@ pub fn register_all();
 // procfs::sys_kernel
 pub fn kptr_restrict() -> u32;           // live kernel.kptr_restrict, 0..=2
 pub fn perf_event_paranoid() -> i32;     // live kernel.perf_event_paranoid
+pub fn set_perf_event_paranoid(n: i32) -> Result<(), FsError>; // -1..=3, else InvalidData
+pub const PERF_EVENT_MLOCK_KB_DEFAULT: i32;                     // 512 + PAGE_SIZE / 1024 = 516
+pub fn perf_event_mlock_kb() -> i32;     // live kernel.perf_event_mlock_kb
+pub fn set_perf_event_mlock_kb(kb: i32);
 ```
+
+`kernel.perf_event_mlock_kb` is Linux's `sysctl_perf_event_mlock`: a 0644
+`proc_dointvec` int that boots at 516 KiB (512 KiB of data plus the metadata
+page). Any int is accepted, a negative one included (Linux shifts and widens
+it to an unsigned long, an effectively unlimited allowance); text that is not
+an int is `EINVAL`. Perf charges each user up to that many KiB of ring buffer
+per online CPU before charging the mapping address space (`userspace/` §3.1).
 
 `kallsyms_show_value` is `kernel/ksyms_common.c`'s: `kptr_restrict` 0 shows
 values when `perf_event_paranoid <= 1`, else falls through to 1; 1 shows them
@@ -4093,9 +4148,9 @@ anything at all, to `CAP_SYS_ADMIN` only. Without an installed `ProcTaskOps`
 there are no tasks (`ESRCH`).
 
 `pagemap`, `clear_refs` and `smaps` are `memory/`'s `page_views`, `clear_refs` and
-`mem_size_stats` (`procfs::task_mmu`). `smaps` has no `ProtectionKey:` line: NARF
-keeps no key per mapping. In `sched` the load averages (`se.avg.*`) and the NUMA
-fault counts are 0; NARF tracks neither. `FileOps::is_shmem()` says that a file's
+`mem_size_stats` (`procfs::task_mmu`). `smaps` has a `ProtectionKey:` line where the
+CPU has protection keys. `sched` has the load averages of the scheduler's `pelt` and what
+NUMA balancing counted (`numa_faults`). `FileOps::is_shmem()` says that a file's
 pages are shared memory, for `RssShmem`.
 
 ## 4. Invariants & safety properties

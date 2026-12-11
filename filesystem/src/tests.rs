@@ -4039,7 +4039,7 @@ fn smoke_fs_fuse_reply_errno_e2big_round_trips() -> TestResult {
         };
         if conn
             .complete_reply(&fuse_reply(header.unique, errno, &[]))
-            .is_none()
+            .is_err()
         {
             return TestResult::Fail("FUSE error reply was not accepted");
         }
@@ -4097,7 +4097,7 @@ fn smoke_fs_fuse_reply_wakes_exact_waiter() -> TestResult {
         Some(reply) => reply,
         None => return TestResult::Fail("test daemon did not answer FUSE_INIT"),
     };
-    if conn.complete_reply(&reply) != Some(reply.len()) {
+    if conn.complete_reply(&reply) != Ok(reply.len()) {
         return TestResult::Fail("FUSE_INIT reply was not accepted");
     }
     if WAKES.load(Ordering::Relaxed) != 1 {
@@ -4174,7 +4174,7 @@ fn smoke_fs_fuse_background_delivery_is_bounded() -> TestResult {
             return TestResult::Fail("FUSE background request header malformed");
         };
         let reply = fuse_reply(header.unique, 0, &[]);
-        if conn.complete_reply(&reply).is_none() || conn.background_requests() != remaining {
+        if conn.complete_reply(&reply).is_err() || conn.background_requests() != remaining {
             return TestResult::Fail("FUSE background completion accounting was wrong");
         }
     }
@@ -4186,6 +4186,112 @@ fn smoke_fs_fuse_background_delivery_is_bounded() -> TestResult {
     }
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_background_delivery_is_bounded);
+
+/// `fuse_dev_do_write`: what the daemon gets for an answer that fits no request,
+/// and for a malformed one.
+fn smoke_fs_fuse_rejects_stray_answers() -> TestResult {
+    use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
+    use crate::fuse_conn::FuseConnection;
+    use crate::FsError;
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    const EIO: i32 = 5;
+    const INTERRUPT: u64 = 1;
+
+    let conn = alloc::sync::Arc::new(FuseConnection::new());
+    let mut cx = Context::from_waker(Waker::noop());
+    // A request that the daemon has, and its id.
+    let read = |conn: &FuseConnection| {
+        let request = conn.dequeue_request()?;
+        pod_from_bytes::<FuseInHeader>(&request).map(|header| header.unique)
+    };
+    let answer = |unique: u64, error: i32, body: &[u8]| {
+        conn.complete_reply(&fuse_reply(unique, error, body))
+            .map(|_| ())
+    };
+    let unknown = Err(FsError::NotFound);
+    let malformed = Err(FsError::InvalidData);
+
+    let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
+    if wait.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("a request was done before its answer");
+    }
+    if answer(0x1000, 0, &[]) != unknown || answer(0x1000 | INTERRUPT, 0, &[]) != unknown {
+        return TestResult::Fail("an answer to no request must be ENOENT");
+    }
+    let Some(unique) = read(&conn) else {
+        return TestResult::Fail("no request");
+    };
+    let mut long = fuse_reply(unique, 0, &[]);
+    long.push(0);
+    if answer(unique, 1, &[]) != malformed
+        || answer(unique, -512, &[]) != malformed
+        || conn.complete_reply(&long) != Err(FsError::InvalidData)
+        || conn.complete_reply(&long[..8]) != Err(FsError::InvalidData)
+        || wait.as_mut().poll(&mut cx).is_ready()
+    {
+        return TestResult::Fail("a malformed header must be EINVAL and answer nothing");
+    }
+    if answer(unique, 0, &[]) != Ok(())
+        || wait.as_mut().poll(&mut cx) != Poll::Ready(Ok(()))
+        || answer(unique, 0, &[]) != unknown
+    {
+        return TestResult::Fail("a second answer must be ENOENT");
+    }
+
+    // An error with something after it.
+    let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
+    let _ = wait.as_mut().poll(&mut cx);
+    let Some(unique) = read(&conn) else {
+        return TestResult::Fail("no second request");
+    };
+    if answer(unique, -1, b"more") != malformed
+        || wait.as_mut().poll(&mut cx)
+            != Poll::Ready(Err(FsError::Io(narf_block::BlockError::IOError)))
+    {
+        return TestResult::Fail("an error with a body must be EINVAL, and EIO to the caller");
+    }
+
+    // The server's own errors reach the caller as they are.
+    for (errno, expected) in [
+        (34, FsError::OutOfRange),
+        (36, FsError::NameTooLong),
+        (61, FsError::NoData),
+    ] {
+        let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
+        let _ = wait.as_mut().poll(&mut cx);
+        let Some(unique) = read(&conn) else {
+            return TestResult::Fail("no request to fail");
+        };
+        if answer(unique, -errno, &[]) != Ok(())
+            || wait.as_mut().poll(&mut cx) != Poll::Ready(Err(expected))
+        {
+            return TestResult::Fail("a server's error became another");
+        }
+    }
+
+    // One that nobody waits for is known all the same, once.
+    conn.submit_noreply(FuseOpcode::Destroy, 0, &[]);
+    let Some(unique) = read(&conn) else {
+        return TestResult::Fail("no third request");
+    };
+    if answer(unique, -EIO, &[]) != Ok(()) || answer(unique, 0, &[]) != unknown {
+        return TestResult::Fail("the answer to a FUSE_DESTROY was refused");
+    }
+
+    // After the connection is gone there are no requests.
+    let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
+    let _ = wait.as_mut().poll(&mut cx);
+    let Some(unique) = read(&conn) else {
+        return TestResult::Fail("no fourth request");
+    };
+    conn.disconnect();
+    if answer(unique, 0, &[]) != unknown {
+        return TestResult::Fail("an answer to an aborted connection must be ENOENT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_rejects_stray_answers);
 
 fn smoke_fs_fuse_request_context() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
@@ -4268,11 +4374,11 @@ fn smoke_fs_fuse_cache_notifications() -> TestResult {
         }),
     );
 
-    if conn.complete_reply(&inode) != Some(inode.len())
-        || conn.complete_reply(&entry) != Some(entry.len())
-        || conn.complete_reply(&delete) != Some(delete.len())
-        || conn.complete_reply(&store) != Some(store.len())
-        || conn.complete_reply(&retrieve) != Some(retrieve.len())
+    if conn.complete_reply(&inode) != Ok(inode.len())
+        || conn.complete_reply(&entry) != Ok(entry.len())
+        || conn.complete_reply(&delete) != Ok(delete.len())
+        || conn.complete_reply(&store) != Ok(store.len())
+        || conn.complete_reply(&retrieve) != Ok(retrieve.len())
     {
         return TestResult::Fail("valid FUSE cache notification rejected");
     }
@@ -4298,7 +4404,7 @@ fn smoke_fs_fuse_cache_notifications() -> TestResult {
     }
     entry_body.pop();
     let malformed = fuse_reply(0, FUSE_NOTIFY_INVAL_ENTRY, &entry_body);
-    if conn.complete_reply(&malformed).is_some() {
+    if conn.complete_reply(&malformed) != Err(crate::FsError::InvalidData) {
         TestResult::Fail("short FUSE cache notification accepted")
     } else {
         TestResult::Pass
@@ -5715,6 +5821,179 @@ fn smoke_fs_fuse_delivered_cancel_interrupts() -> TestResult {
     }
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_delivered_cancel_interrupts);
+
+/// `request_wait_answer`: a signal tells the daemon that the caller would
+/// rather stop, once, and not before it has the request; the request goes on
+/// until the daemon answers it. SIGKILL takes back what the daemon has not
+/// read.
+fn smoke_fs_fuse_signals_interrupt_requests() -> TestResult {
+    use crate::fuse::FuseOutHeader;
+    use crate::fuse::{pod_as_bytes, pod_from_bytes, FuseInHeader, FuseInterruptIn, FuseOpcode};
+    use crate::fuse_conn::FuseConnection;
+    use crate::killable::{replace_kill_hooks, KillHooks};
+    use crate::FsError;
+    use alloc::sync::Arc;
+    use core::future::Future;
+    use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::SeqCst};
+    use core::task::{Context, Poll, Waker};
+
+    const TASK: u64 = 0x5164;
+    const EINTR: i32 = 4;
+    const EAGAIN: i32 = 11;
+    const ENOSYS: i32 = 38;
+    /// 1: a signal, 2: a fatal one.
+    static SIGNAL: AtomicU8 = AtomicU8::new(0);
+    static ARMED: AtomicU32 = AtomicU32::new(0);
+    static SLEEPS: AtomicU32 = AtomicU32::new(0);
+    static HOOKS: KillHooks = KillHooks {
+        current: || TASK,
+        pending: |task| task == TASK && SIGNAL.load(SeqCst) == 2,
+        interrupted: |task| task == TASK && SIGNAL.load(SeqCst) != 0,
+        interruptible: |_| {
+            SLEEPS.fetch_add(1, SeqCst);
+        },
+        arm: |_, _| {
+            ARMED.fetch_add(1, SeqCst);
+        },
+        disarm: |_| ARMED.store(0, SeqCst),
+        owner: || 0,
+    };
+
+    /// The next message for the daemon: opcode, id, and the id it names.
+    fn read(conn: &FuseConnection) -> Option<(u32, u64, u64)> {
+        let message = conn.dequeue_request()?;
+        let header: FuseInHeader = pod_from_bytes(&message)?;
+        let body = message.get(core::mem::size_of::<FuseInHeader>()..)?;
+        let named = match header.opcode == FuseOpcode::Interrupt as u32 {
+            true => pod_from_bytes::<FuseInterruptIn>(body)?.unique,
+            false => 0,
+        };
+        Some((header.opcode, header.unique, named))
+    }
+    fn answer(conn: &FuseConnection, unique: u64, error: i32) -> bool {
+        let len = core::mem::size_of::<FuseOutHeader>();
+        let header = FuseOutHeader {
+            len: len as u32,
+            error: -error,
+            unique,
+        };
+        conn.complete_reply(&pod_as_bytes(&header)) == Ok(len)
+    }
+
+    let interrupt = FuseOpcode::Interrupt as u32;
+    let syncfs = FuseOpcode::Syncfs as u32;
+    let mut cx = Context::from_waker(Waker::noop());
+    SIGNAL.store(0, SeqCst);
+    ARMED.store(0, SeqCst);
+    SLEEPS.store(0, SeqCst);
+    let previous = replace_kill_hooks(Some(&HOOKS));
+    let result = (|| -> Result<(), &'static str> {
+        let check = |ok: bool, msg: &'static str| ok.then_some(()).ok_or(msg);
+        let conn = Arc::new(FuseConnection::new());
+        // The daemon has the request when the signal comes.
+        let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
+        check(
+            wait.as_mut().poll(&mut cx).is_pending()
+                && ARMED.load(SeqCst) == 1
+                && SLEEPS.load(SeqCst) == 1,
+            "a wait for the daemon does not watch for signals",
+        )?;
+        let (opcode, unique, _) = read(&conn).ok_or("no request")?;
+        check(
+            opcode == syncfs && unique & 1 == 0,
+            "the low bit of a request's id is for its interrupt",
+        )?;
+        SIGNAL.store(1, SeqCst);
+        check(
+            wait.as_mut().poll(&mut cx).is_pending() && SLEEPS.load(SeqCst) == 1,
+            "a signal ended a request that the daemon still works on",
+        )?;
+        check(
+            conn.has_request() && read(&conn) == Some((interrupt, unique | 1, unique)),
+            "the daemon was not told of the signal",
+        )?;
+        check(
+            wait.as_mut().poll(&mut cx).is_pending() && !conn.has_request(),
+            "the daemon was told of one signal twice",
+        )?;
+        // It did not know the request yet, and asks to be told again.
+        check(
+            answer(&conn, unique | 1, EAGAIN)
+                && read(&conn) == Some((interrupt, unique | 1, unique)),
+            "EAGAIN did not queue the interrupt again",
+        )?;
+        check(
+            answer(&conn, unique, EINTR)
+                && wait.as_mut().poll(&mut cx) == Poll::Ready(Err(FsError::Interrupted))
+                && ARMED.load(SeqCst) == 0,
+            "the daemon's EINTR did not end the wait",
+        )?;
+        drop(wait);
+
+        // The signal is there first: the request goes out, then the interrupt.
+        let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
+        check(
+            wait.as_mut().poll(&mut cx).is_pending(),
+            "a pending signal kept a request from the daemon",
+        )?;
+        let (opcode, unique, _) = read(&conn).ok_or("no second request")?;
+        check(
+            opcode == syncfs && read(&conn) == Some((interrupt, unique | 1, unique)),
+            "the interrupt did not follow its request",
+        )?;
+        // An answer makes an interrupt that is still queued pointless.
+        check(
+            answer(&conn, unique | 1, EAGAIN)
+                && answer(&conn, unique, 0)
+                && !conn.has_request()
+                && wait.as_mut().poll(&mut cx) == Poll::Ready(Ok(())),
+            "an answered request was still interrupted",
+        )?;
+        drop(wait);
+
+        // SIGKILL: what the daemon has is waited for, the rest taken back.
+        SIGNAL.store(2, SeqCst);
+        let mut unread = alloc::boxed::Box::pin(conn.request_syncfs());
+        check(
+            unread.as_mut().poll(&mut cx) == Poll::Ready(Err(FsError::Interrupted))
+                && !conn.has_request(),
+            "a killed task waits for a daemon that has not read its request",
+        )?;
+        drop(unread);
+        SIGNAL.store(0, SeqCst);
+        let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
+        check(wait.as_mut().poll(&mut cx).is_pending(), "no third request")?;
+        let (_, unique, _) = read(&conn).ok_or("the third request is gone")?;
+        SIGNAL.store(2, SeqCst);
+        check(
+            wait.as_mut().poll(&mut cx).is_pending()
+                && read(&conn) == Some((interrupt, unique | 1, unique)),
+            "a killed task left a request that the daemon works on",
+        )?;
+        // This daemon has no FUSE_INTERRUPT, and is spared it from now on.
+        check(
+            answer(&conn, unique | 1, ENOSYS)
+                && answer(&conn, unique, 0)
+                && wait.as_mut().poll(&mut cx) == Poll::Ready(Ok(())),
+            "the request did not finish",
+        )?;
+        drop(wait);
+        SIGNAL.store(1, SeqCst);
+        let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
+        check(
+            wait.as_mut().poll(&mut cx).is_pending()
+                && read(&conn).is_some_and(|(opcode, ..)| opcode == syncfs)
+                && !conn.has_request(),
+            "a daemon without FUSE_INTERRUPT was sent one",
+        )
+    })();
+    replace_kill_hooks(previous);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_signals_interrupt_requests);
 
 /// `/dev/fuse` device wiring: opening the node yields a DevFuse whose
 /// connection is recoverable (the mount path's `fd=N` → connection step).

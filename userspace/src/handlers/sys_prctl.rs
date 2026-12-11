@@ -207,12 +207,11 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(EINVAL));
                 return;
             }
-            modify_prctl(task, |s| s.dumpable = arg_a != 0);
+            crate::proc_task::set_dumpable(task, arg_a != 0);
             ctx.set_return(SyscallReturn::ok(0));
         }
         PR_GET_DUMPABLE => {
-            let s = read_prctl(task);
-            ctx.set_return(SyscallReturn::ok(s.dumpable as u64));
+            ctx.set_return(SyscallReturn::ok(crate::proc_task::dumpable(task) as u64));
         }
         PR_SET_NO_NEW_PRIVS => {
             // `kernel/sys.c` PR_SET_NO_NEW_PRIVS:

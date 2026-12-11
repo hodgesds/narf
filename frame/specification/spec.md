@@ -399,7 +399,9 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
 - **PKRU is eager per-task x86 state.** If CPUID.PKU is advertised, BSP and
   every AP set CR4.PKE before userspace runs. The scheduler saves PKRU on every
   user-task switch and restores it before return to CPL3; this is separate from
-  lazy FP/SIMD handling because `WRPKRU` does not require an FP trap. PKRU is
+  lazy FP/SIMD handling because `WRPKRU` does not require an FP trap. A signal
+  frame holds the interrupted value, is written with all keys open, and the
+  handler starts with only key 0 open (`pku::HandlerKeys`). PKRU is
   user-mode state and never replaces the trap entry PKRS save/restore used for
   supervisor domain enforcement.
 - **x86 signal-frame FP capture and restore materialize scheduler-owned lazy

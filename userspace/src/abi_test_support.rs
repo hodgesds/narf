@@ -259,6 +259,8 @@ pub fn teardown() {
     // CAP_SYS_ADMIN, and only the aarch64 link order happened to put a
     // capability-dropping case before it.
     crate::handlers::__test_caps_reset();
+    // A change of ids leaves the process private to root.
+    crate::proc_task::set_dumpable_of_image(FAKE_TASK, true);
     // Seccomp state is per task and outlives the case the same way: a case
     // that enters strict mode or installs a filter would hand the next case
     // a confined subject (PR_GET_SECCOMP != 0, and EINVAL/EBUSY on any mode

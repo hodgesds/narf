@@ -1059,7 +1059,11 @@ pub fn attach_new_child(
         r.stopped.insert(child, true);
         r.stop_signal.insert(child, SIGSTOP);
     }
-    let info = crate::handlers::ptrace_signal_siginfo(SIGSTOP, None);
+    let info = crate::handlers::ptrace_signal_siginfo(
+        SIGSTOP,
+        // Pending without a siginfo, which `collect_signal` makes SI_USER.
+        Some(crate::handlers::QueuedSiginfo::generic(0, 0, 0)),
+    );
     set_last_siginfo(child, info);
     // `(SIGSTOP << 8) | 0x7f`: the stop the tracer's wait4 sees first.
     push_stopcont_report(child_task, ((SIGSTOP as i32) << 8) | 0x7f, false);
@@ -1533,7 +1537,9 @@ pub fn sys_ptrace(ctx: &mut dyn TrapContext) {
                     return;
                 }
             }
-            raise_signal_pending(tid, 19); // SIGSTOP
+            // `send_sig_info(SIGSTOP, SEND_SIG_PRIV, task)`.
+            let info = crate::handlers::GroupSigInfo::Kernel;
+            let _ = crate::handlers::raise_thread_signal(tid, SIGSTOP, info);
             ctx.set_return(SyscallReturn::ok(0));
         }
         PTRACE_DETACH => {
@@ -1757,13 +1763,15 @@ pub fn sys_ptrace(ctx: &mut dyn TrapContext) {
                 // `ptrace_signal`: resuming with the stop's own signal delivers
                 // it with its original siginfo (a sigqueue value, SIGCHLD's
                 // status); any other signal is a new one from the tracer.
-                if let Some((sig, Some(info))) = stopped_with {
-                    if sig == data as u32 {
-                        crate::handlers::requeue_siginfo(tid, sig, info);
+                let signum = data as u32;
+                let info = match stopped_with {
+                    Some((stopped_at, info)) if stopped_at == signum => {
+                        info.unwrap_or(StopPayload::generic(crate::handlers::SI_USER, 0, 0))
                     }
-                }
-                set_ptrace_signal_bypass(pid, data as u32);
-                raise_signal_pending(tid, data as u32);
+                    _ => StopPayload::sender(tid),
+                };
+                set_ptrace_signal_bypass(pid, signum);
+                crate::handlers::hand_back_signal(tid, signum, info);
             }
             // Clear the tracee's infinite park deadline as well as waking it.
             // `wake_signal` alone is a nudge: if the tracee has not reached its

@@ -75,6 +75,7 @@ pub mod keyring;
 mod killable_wait;
 pub mod landlock;
 pub mod loader;
+mod locked_vm;
 pub mod lsm;
 mod mapped_file;
 pub mod migrate;
@@ -83,6 +84,7 @@ pub mod mqueue;
 #[cfg(feature = "container")]
 pub mod namespaces;
 pub mod network_daemon;
+mod numa_faults;
 pub mod oom;
 pub mod perf_event;
 pub mod pid_idr;
@@ -149,6 +151,7 @@ pub fn proc_sysvipc_table(kind: u8) -> alloc::string::String {
 // the variant (block below the thread pointer on x86_64, above the reserved
 // TCB words on aarch64) and `stage_tls` lays the block out accordingly.
 pub mod tls;
+mod ucounts;
 pub mod umh;
 pub mod user_task;
 pub mod vdso;
@@ -182,6 +185,7 @@ mod abi_filemap_tests;
 mod abi_fsx2_tests;
 mod abi_fsx_tests;
 mod abi_futex_pi_tests;
+mod abi_futex_requeue_pi_tests;
 mod abi_futex_tests;
 // The FIDO authenticator behind the fake transport is a test fixture.
 #[cfg(feature = "kernel-test")]
@@ -191,7 +195,9 @@ mod abi_ioerrno_tests;
 mod abi_ipc_tests;
 mod abi_itimer_tests;
 mod abi_kallsyms_tests;
+mod abi_kill_permission_tests;
 mod abi_lookup_error_tests;
+mod abi_mbind_vma_tests;
 mod abi_mem2_tests;
 mod abi_mem_tests;
 mod abi_misc_tests;
@@ -204,7 +210,9 @@ mod abi_path_tests;
 mod abi_pathx_tests;
 mod abi_perf_tests;
 mod abi_pid_alloc_tests;
+mod abi_pidfd_signal_tests;
 mod abi_pidns_tests;
+mod abi_pkey_tests;
 mod abi_populate_tests;
 mod abi_proc2_tests;
 mod abi_proc_tests;
@@ -264,8 +272,6 @@ pub fn drop_mapped_file_address_space(address_space_id: u64) {
     // reason: they belong to the mm, so they are retired when it dies rather
     // than when whichever thread called `mbind` exits.
     handlers::drop_address_space_mbind_ranges(address_space_id);
-    // The pkey allocation map is per mm too.
-    handlers::drop_address_space_pkeys(address_space_id);
     // The NUMA scan cursor is address-space state for the same reason the
     // range policies are, so it dies with the address space too.
     handlers::drop_address_space_numa_cursor(address_space_id);
@@ -275,6 +281,10 @@ pub fn drop_mapped_file_address_space(address_space_id: u64) {
     // An IA-32 image's `start_brk` and exec personality are mm state too.
     #[cfg(target_arch = "x86_64")]
     compat32::mm::drop_mm(address_space_id);
+    // `mm->pinned_vm` dies with the mm. The perf rings that charged it were
+    // mapped here, so their owners, retired above, gave it back already;
+    // this drops the count itself.
+    locked_vm::drop_mm(address_space_id);
 }
 
 /// Clone file/device VMA ownership while memory still holds the parent's fork

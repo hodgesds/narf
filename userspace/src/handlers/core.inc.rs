@@ -625,6 +625,14 @@ static SYNC_WAIT_HOOKS: narf_filesystem::sync_wait::SyncWaitHooks =
 static KILL_HOOKS: narf_filesystem::killable::KillHooks = narf_filesystem::killable::KillHooks {
     current: crate::killable_wait::hook_current,
     pending: crate::killable_wait::hook_pending,
+    interrupted: has_interrupting_signal,
+    interruptible: |task| {
+        let _ = crate::task::with_task_ref(task, |t| {
+            t.uctx
+                .sleeps_interruptible
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        });
+    },
     arm: register_signal_waker,
     disarm: drop_signal_waker,
     owner: crate::killable_wait::hook_owner,
@@ -738,18 +746,26 @@ fn park_pending_future(caller: &'static core::panic::Location<'static>) -> bool 
     // A synchronous kernel wait: only the future's completion ends it, never
     // a signal — Linux's TASK_UNINTERRUPTIBLE (see `PARK_SITE_UNINTERRUPTIBLE`).
     // Counting it gives the hung-task detector its switch count; this task
-    // is the only writer, so a plain load + store is enough.
-    let parks = uc
-        .uninterruptible_parks
-        .load(core::sync::atomic::Ordering::Relaxed);
-    uc.uninterruptible_parks.store(
-        parks.wrapping_add(1),
-        core::sync::atomic::Ordering::Relaxed,
-    );
-    uc.park_site.store(
-        site | PARK_SITE_UNINTERRUPTIBLE,
-        core::sync::atomic::Ordering::Relaxed,
-    );
+    // is the only writer, so a plain load + store is enough. A future that
+    // signals do end says so before it returns
+    // (`narf_filesystem::killable::KillHooks::interruptible`).
+    let interruptible = uc
+        .sleeps_interruptible
+        .swap(false, core::sync::atomic::Ordering::Relaxed);
+    let kind = if interruptible {
+        0
+    } else {
+        let parks = uc
+            .uninterruptible_parks
+            .load(core::sync::atomic::Ordering::Relaxed);
+        uc.uninterruptible_parks.store(
+            parks.wrapping_add(1),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        PARK_SITE_UNINTERRUPTIBLE
+    };
+    uc.park_site
+        .store(site | kind, core::sync::atomic::Ordering::Relaxed);
     uc.parked_in_syscall
         .store(true, core::sync::atomic::Ordering::Release);
     // SAFETY: a current stackful task and its executor context were verified
@@ -1616,7 +1632,6 @@ pub fn init_per_task_state() {
     sid_init();
     ioprio_init();
     wait_init();
-    pkey_init();
     narf_filesystem::fuse_conn::install_request_context_provider(fuse_request_context);
     {
         ctty_init();
@@ -5693,10 +5708,7 @@ fn readlink_node(
 // AS.
 static MMAP_CURSOR: AtomicU64 = AtomicU64::new(0x0000_4080_0000_0000);
 
-/// Translate POSIX `PROT_*` bits into NARF region perms. `PROT_NONE`
-/// (a bare reservation) maps to a present READ region — NARF has no
-/// no-access mapping, and the reservation is typically overwritten by a
-/// later MAP_FIXED segment anyway.
+/// Translate POSIX `PROT_*` bits into NARF region perms.
 fn perms_of_prot(prot: u32) -> RegionPerms {
     const PROT_READ: u32 = 0x1;
     const PROT_WRITE: u32 = 0x2;
@@ -5711,13 +5723,23 @@ fn perms_of_prot(prot: u32) -> RegionPerms {
     if prot & PROT_EXEC != 0 {
         p = p | RegionPerms::EXEC;
     }
-    if !p.contains(RegionPerms::READ)
-        && !p.contains(RegionPerms::WRITE)
-        && !p.contains(RegionPerms::EXEC)
-    {
-        p = RegionPerms::READ;
-    }
     p
+}
+
+/// `execute_only_pkey`: the protection key for a mapping of the current address
+/// space that can only be executed, or 0 where there is none. The calling
+/// thread cannot read through it; the others of the process may have it open
+/// until they make such a mapping themselves, as on Linux.
+fn execute_only_pkey(aspace: &AddressSpace) -> u8 {
+    let Some(key) = aspace.protection_keys().execute_only_or_alloc() else {
+        return 0;
+    };
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::pku;
+        pku::set_current_rights(key, pku::DISABLE_ACCESS);
+    }
+    key
 }
 
 /// `sendfile(out_fd, in_fd, off*, count)` — copy up to `count` bytes
@@ -6596,7 +6618,13 @@ fn read_caps(task: u64) -> Caps {
 }
 
 fn write_caps(task: u64, caps: Caps) {
-    crate::cred::update(task, |cred| cred.caps = caps);
+    crate::cred::commit(task, |cred| cred.caps = caps);
+}
+
+/// What `commit_creds` does to a task that gets more or other rights.
+pub(crate) fn forget_trust(task: u64) {
+    crate::proc_task::set_dumpable(task, false);
+    modify_prctl(task, |s| s.pdeathsig = 0);
 }
 
 /// `kernel/capability.c::capable(cap)` — does the CURRENT task hold `cap`
@@ -6957,18 +6985,19 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
 /// a host-privileged task renice a process inside a container it has no
 /// authority over, and refuse a container's own root over its own processes.
 pub(crate) fn capable_over_task(target: u64, cap: u32) -> bool {
+    task_capable_over(current_task_id(), target, cap)
+}
+
+/// [`capable_over_task`] for another task than the caller.
+pub(crate) fn task_capable_over(task: u64, target: u64, cap: u32) -> bool {
     #[cfg(feature = "container")]
     {
-        task_ns_capable(
-            current_task_id(),
-            &crate::namespaces::current_user_ns(target),
-            cap,
-        )
+        task_ns_capable(task, &crate::namespaces::current_user_ns(target), cap)
     }
     #[cfg(not(feature = "container"))]
     {
         let _ = target;
-        task_capable(current_task_id(), cap)
+        task_capable(task, cap)
     }
 }
 
@@ -7308,7 +7337,7 @@ fn cap_emulate_setxuid(task: u64, caps: &mut Caps, old: UidGid, new: UidGid) {
 /// (`security_task_fix_setuid`): one new credential, so no other task ever
 /// sees the new ids with the old capabilities.
 fn change_uids(task: u64, change: impl FnOnce(&mut UidGid)) {
-    crate::cred::update(task, |cred| {
+    crate::cred::commit(task, |cred| {
         let old = cred.ids;
         change(&mut cred.ids);
         cap_emulate_setxuid(task, &mut cred.caps, old, cred.ids);
@@ -7932,8 +7961,8 @@ pub(crate) fn exec_commit_credentials(task: u64, cred: &ExecCred) {
         committed.ids = new;
         committed.caps = cred.caps;
     });
+    crate::proc_task::set_dumpable_of_image(task, dumpable);
     modify_prctl(task, |s| {
-        s.dumpable = dumpable;
         if clear_pdeath {
             s.pdeathsig = 0;
         }
@@ -8121,14 +8150,14 @@ pub fn __test_exec_credentials_result(task: u64, path: &str) -> Result<bool, i64
 /// dumpability step writes.
 #[doc(hidden)]
 pub fn __test_dumpable(task: u64) -> bool {
-    read_prctl(task).dumpable
+    crate::proc_task::dumpable(task)
 }
 
 /// Seed the flag for an explicit task, so a case can set up the
 /// "predecessor asked not to be dumpable" state without being that task.
 #[doc(hidden)]
 pub fn __test_set_dumpable_for_test(task: u64, dumpable: bool) {
-    modify_prctl(task, |s| s.dumpable = dumpable);
+    crate::proc_task::set_dumpable_of_image(task, dumpable);
 }
 
 /// `copy_creds`: the child starts with its parent's credential, the same
@@ -8201,9 +8230,9 @@ pub fn __test_caps_reset() {
 /// credential context.
 #[doc(hidden)]
 pub fn __test_set_uidgid_euid(task: u64, euid: u32) {
-    write_uidgid(task, |e| {
-        e.uid = euid;
-        e.euid = euid;
+    crate::cred::update(task, |cred| {
+        cred.ids.uid = euid;
+        cred.ids.euid = euid;
     });
 }
 
@@ -8274,7 +8303,7 @@ pub fn __test_uts_admin(task: u64) -> bool {
 /// authority somewhere it was never meant to reach.
 #[cfg(feature = "container")]
 pub(crate) fn set_cred_user_ns(task: u64, ns: Arc<crate::namespaces::UserNamespace>) {
-    crate::cred::update(task, |cred| {
+    crate::cred::commit(task, |cred| {
         cred.user_ns = Some(ns);
         cred.caps = Caps::boot();
     });
@@ -8284,16 +8313,15 @@ pub(crate) fn set_cred_user_ns(task: u64, ns: Arc<crate::namespaces::UserNamespa
 /// exercise an UNPRIVILEGED path (the default is [`Caps::boot`]).
 #[doc(hidden)]
 pub fn __test_set_caps(task: u64, effective: u64, permitted: u64) {
-    write_caps(
-        task,
-        Caps {
+    crate::cred::update(task, |cred| {
+        cred.caps = Caps {
             effective,
             permitted,
             inheritable: 0,
             bounding: CAP_FULL_SET,
             ambient: 0,
-        },
-    );
+        };
+    });
 }
 
 /// Data-element count for a capability version; None if unsupported.
@@ -8625,7 +8653,7 @@ fn xattr_errno(error: narf_filesystem::FsError) -> Option<i64> {
         FsError::Unsupported => return None,
         // `simple_xattr_set`: XATTR_CREATE on an existing attribute.
         FsError::Busy => XE_EXIST,
-        FsError::NotFound => XE_NODATA,
+        FsError::NotFound | FsError::NoData => XE_NODATA,
         // `xattr_permission`: `user.*` on an inode that is neither a
         // regular file nor a directory.
         FsError::OperationNotPermitted => XE_PERM,
@@ -8638,6 +8666,13 @@ fn xattr_errno(error: narf_filesystem::FsError) -> Option<i64> {
         FsError::ArgumentListTooLong => XE_2BIG,
         FsError::Corrupted => -EUCLEAN,
         FsError::BadChecksum => -EBADMSG,
+        // A FUSE server's own: a buffer that is too small, and the like.
+        FsError::OutOfRange
+        | FsError::NameTooLong
+        | FsError::OperationNotSupported
+        | FsError::NotConnected
+        | FsError::Interrupted
+        | FsError::OutOfMemory => -copy_fs_errno(error),
         _ => XE_IO,
     })
 }
@@ -9614,79 +9649,6 @@ pub(crate) fn utimes_read_timeval(tv_ptr: u64) -> Result<UtimesSpec, i64> {
     Ok(Some([(s0, u0 * 1_000), (s1, u1 * 1_000)]))
 }
 
-// ── pkey_alloc / pkey_free / pkey_mprotect ───────────────────────────
-//
-// Memory-protection keys. The allocation bitmap (keys 1..=15; key 0 is the
-// always-present default) belongs to the address space, as Linux's
-// `mm->context.pkey_allocation_map` does: every thread of a process sees the
-// keys any of them allocated, fork copies the map (`arch_dup_pkeys`), and
-// exec starts a new address space with only key 0. Keyed per thread, a key
-// allocated on one thread was EINVAL to `pkey_mprotect` on another, which
-// aborted every Chromium child process (PartitionAlloc / V8 thread
-// isolation allocate on one thread and tag pages on another).
-//
-// LINUX-GAP: the PKRU instruction state is saved/restored by the scheduler,
-// but these syscalls do not yet encode the selected key into user PTEs;
-// pkey_mprotect therefore applies the requested prot exactly like mprotect,
-// and an allocated key restricts nothing.
-
-/// Allocated-pkey bitmap per address space (bit k set ⇒ key k allocated).
-/// Keys are `AddressSpace::identity()`, or `PKEY_NO_MM | task` for a task
-/// with no address space installed (kernel-test fixtures only).
-static PKEY_TABLE: narf_lib::sync::IrqSafeSpinLock<Option<alloc::collections::BTreeMap<u64, u16>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Reset the per-task pkey bitmaps. Called from `init_per_task_state`
-/// (i.e. on every ABI-test `setup()`) so the table starts clean — without
-/// it, the `pkey_alloc_exhaust` test leaves FAKE_TASK's 15-key bitmap full
-/// and the positive alloc/free tests that run later in the same boot see
-/// -ENOSPC. Matches the per-subsystem reset discipline of every other
-/// per-task global.
-pub fn pkey_init() {
-    *PKEY_TABLE.lock() = None;
-}
-
-/// Disjoint key space for a task with no address space installed.
-const PKEY_NO_MM: u64 = 1 << 63;
-
-/// The `PKEY_TABLE` key the calling task's pkey syscalls use: its mm.
-pub(crate) fn pkey_mm_key() -> u64 {
-    current_address_space().map_or(PKEY_NO_MM | current_task_id(), |a| a.identity())
-}
-
-/// `arch_dup_pkeys`: a forked address space inherits its parent's allocated
-/// keys.
-pub fn fork_address_space_pkeys(parent_id: u64, child_id: u64) {
-    let mut g = PKEY_TABLE.lock();
-    if let Some(m) = g.as_mut() {
-        if let Some(bits) = m.get(&parent_id).copied() {
-            m.insert(child_id, bits);
-        }
-    }
-}
-
-/// Kernel-test seam: set the pkey bitmap of an address-space key.
-#[doc(hidden)]
-pub fn __test_pkey_set(mm: u64, bits: u16) {
-    PKEY_TABLE
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(mm, bits);
-}
-
-/// Kernel-test seam: read the pkey bitmap of an address-space key.
-#[doc(hidden)]
-pub fn __test_pkey_get(mm: u64) -> Option<u16> {
-    PKEY_TABLE.lock().as_ref().and_then(|m| m.get(&mm).copied())
-}
-
-/// The allocation map dies with its address space.
-pub fn drop_address_space_pkeys(address_space_id: u64) {
-    if let Some(m) = PKEY_TABLE.lock().as_mut() {
-        m.remove(&address_space_id);
-    }
-}
-
 // ── iovec / mm helpers shared by process_madvise and migrate_pages ───
 //
 // process_vm_readv / process_vm_writev live in `remote_vm.rs`.
@@ -9881,47 +9843,54 @@ static INTERLEAVE_INDEX_TABLE: narf_lib::sync::IrqSafeSpinLock<
 /// thread shares one. Keeping it per task made each thread of a process
 /// walk the same address space independently, so an N-thread process
 /// sampled the same pages N times over and no thread's progress advanced
-/// any other's.
+/// any other's. The number of passes it has made and who touched the sampled
+/// pages go with it.
 static NUMA_SCAN_CURSOR: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, u64>>,
+    Option<alloc::collections::BTreeMap<u64, crate::numa_faults::Scan>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
 
-/// When this task next samples a page, keyed by TASK.
+/// Change the scan of an address space, which starts at the floor.
+fn with_numa_scan<R>(scope: u64, f: impl FnOnce(&mut crate::numa_faults::Scan) -> R) -> R {
+    f(NUMA_SCAN_CURSOR
+        .lock()
+        .get_or_insert_with(alloc::collections::BTreeMap::new)
+        .entry(scope)
+        .or_insert(crate::numa_faults::Scan::at(
+            AddressSpace::USER_FIXED_FLOOR,
+        )))
+}
+
+/// When this task next samples a page (`p->node_stamp`), in ns of its CPU
+/// time, keyed by TASK. The period it adds each time is its
+/// `numa_scan_period` (`numa_faults::TaskNuma`).
 ///
 /// Linux's `p->numa_scan_period` / `p->node_stamp` really are per task —
 /// `init_numa_balancing` staggers a new thread's start against its
 /// siblings precisely so that threads sharing one mm do not all scan on
 /// the same tick. Pacing is per task; the position is not.
 static NUMA_BALANCE_TICKS: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, u16>>,
+    Option<alloc::collections::BTreeMap<u64, u64>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// The first scan is always delayed: a fresh mm gets
-/// `numa_next_scan = jiffies + scan_delay` and a new thread gets a
-/// `node_stamp` stagger. Only an explicit `mbind` asks to start promptly.
-const NUMA_TICKS_DELAYED: u16 = 0;
-const NUMA_TICKS_PROMPT: u16 = 255;
+/// `numa_next_scan = jiffies + scan_delay`, a new task starts with a
+/// `node_stamp` of 0 and waits a period, and a new thread gets a stagger on
+/// top. Only an explicit `mbind` asks to start promptly.
+const NUMA_TICKS_DELAYED: u64 = 0;
+const NUMA_TICKS_PROMPT: u64 = u64::MAX;
 
 fn ensure_numa_balance_state(task: u64) {
     NUMA_BALANCE_TICKS
         .lock()
         .get_or_insert_with(alloc::collections::BTreeMap::new)
         .insert(task, NUMA_TICKS_PROMPT);
-    // The cursor belongs to the address space, and a scope that has never
-    // been scanned starts at the floor.
-    NUMA_SCAN_CURSOR
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .entry(mbind_scope())
-        .or_insert(AddressSpace::USER_FIXED_FLOOR);
+    // The cursor belongs to the address space.
+    with_numa_scan(mbind_scope(), |_| ());
 }
 
 fn start_numa_balance_range(task: u64, cursor: u64) {
     ensure_numa_balance_state(task);
-    NUMA_SCAN_CURSOR
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(mbind_scope(), cursor & !0xFFF);
+    with_numa_scan(mbind_scope(), |scan| scan.cursor = cursor & !0xFFF);
 }
 
 /// Retire an address space's scan cursor, alongside its `mbind` ranges.
@@ -9985,16 +9954,78 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     let policy = resolve_policy(task, va);
     let allowed = narf_scheduler::task_mems_allowed(task);
     let targets = mpol_effective_nodemask(policy, allowed);
-    let local = numa_node_for_cpu(narf_lib::percpu::current_cpu() as u32) as usize;
-    if policy.mode & MPOL_F_NUMA_BALANCING != 0 && (targets >> local) & 1 != 0 {
+    let cpu = narf_lib::percpu::current_cpu() as u32;
+    let local = numa_node_for_cpu(cpu) as usize;
+    let node = || {
+        let (perms, phys) = as_ref.page_backing(page)?;
+        (phys.raw() != 0).then(|| (perms, numa_node_for_phys(phys.raw()) as usize))
+    };
+    let before = node();
+    // `numa_migrate_check` found the page misplaced.
+    let misplaced = policy.mode & MPOL_F_NUMA_BALANCING != 0
+        && (targets >> local) & 1 != 0
+        && before.is_some_and(|(_, node)| node != local);
+    if misplaced {
         // SAFETY: the sampled page belongs to the active address space and
         // remains resident/owned while its leaf is temporarily absent.
         let _ = unsafe { as_ref.migrate_page_to_node(page, local) };
+    }
+    if let (Some((_, before)), Some((perms, node))) = (before, node()) {
+        let scope = as_ref.identity();
+        let (last, passes) = with_numa_scan(scope, |scan| {
+            (scan.touch(page.as_u64(), task, cpu), scan.passes)
+        });
+        let rss_pages = as_ref.memory_stats().resident_pages;
+        let wait = crate::task::with_task_local(task, |t| {
+            let touch = crate::numa_faults::Touch {
+                node,
+                migrated: node != before,
+                last: last.map(|(task, _)| task),
+                running: last
+                    .map_or(0, |(_, cpu)| narf_scheduler::dbg_cpu_current_task(cpu as usize)),
+                passes,
+                writable: perms.contains(narf_memory::RegionPerms::WRITE),
+                cpu_node: local,
+                local: before == local,
+                migrate_failed: misplaced && node == before,
+                runtime_ns: t.cputime.sample().total_ns(),
+                exec_start_ns: t.cputime.exec_start_ns(),
+                load_sum: u64::from(t.cputime.load().load_sum),
+                rss_pages,
+            };
+            let visible = task_to_linux_tid_raw(task).unwrap_or(task);
+            t.numa.fault(task, visible, &touch, numa_nearest_with_cpus)
+        })
+        .flatten();
+        if let Some(period_ms) = wait {
+            let next = narf_scheduler::narf_time::monotonic_ns()
+                .saturating_add(u64::from(period_ms) * 1_000_000);
+            with_numa_scan(scope, |scan| scan.next_scan_ns = next);
+        }
     }
     // migrate_page_to_node's already-local fast path intentionally does not
     // rewrite a leaf. Always remap, also providing rollback after ENOMEM.
     // SAFETY: the hint record proves this active AS retains the page backing.
     unsafe { as_ref.remap_page(page) }.is_ok()
+}
+
+/// `mm->numa_scan_seq`.
+fn numa_scan_passes(scope: u64) -> u64 {
+    (NUMA_SCAN_CURSOR.lock().as_ref())
+        .and_then(|scans| scans.get(&scope))
+        .map_or(0, |scan| scan.passes)
+}
+
+/// `numa_nearest_node(node, N_CPU)`.
+fn numa_nearest_with_cpus(node: usize) -> usize {
+    extern "Rust" {
+        fn narf_node_distance(from: u32, to: u32) -> u32;
+    }
+    (0..narf_lib::smp::online_count())
+        .map(numa_node_for_cpu)
+        // SAFETY: narf-frame provides the `#[no_mangle]` definition.
+        .min_by_key(|&near| (near as usize != node, unsafe { narf_node_distance(node as u32, near) }))
+        .map_or(node, |near| near as usize)
 }
 
 /// Allocation-free periodic sampler called on timer return to user mode.
@@ -10017,22 +10048,40 @@ pub fn numa_balance_tick() {
     // check after it would have made the limit fire for almost nobody.
     rlimit_cpu_tick(current_task_id());
 
-    const SCAN_TICKS: u16 = 256;
     const SEARCH_BUDGET: usize = 16;
     let task = current_task_id();
     // Pacing is per task: this tick belongs to THIS thread, and a thread
     // with no entry is not being balanced at all.
+    if NUMA_BALANCE_TICKS
+        .lock()
+        .as_ref()
+        .is_none_or(|table| !table.contains_key(&task))
     {
+        return;
+    }
+    // `task_tick_numa`: by CPU time, so that busy threads drive the scan.
+    let Some((runtime, period_ms)) = crate::task::with_task_local(task, |t| {
+        (t.cputime.sample().total_ns(), t.numa.scan_period())
+    }) else {
+        return;
+    };
+    let first = {
         let mut table = NUMA_BALANCE_TICKS.lock();
-        let Some(ticks) = table.as_mut().and_then(|t| t.get_mut(&task)) else {
+        let Some(stamp) = table.as_mut().and_then(|t| t.get_mut(&task)) else {
             return;
         };
-        *ticks = ticks.saturating_add(1);
-        if *ticks < SCAN_TICKS {
+        let period = u64::from(period_ms) * 1_000_000;
+        if *stamp == NUMA_TICKS_PROMPT {
+            *stamp = runtime;
+            false
+        } else if runtime > stamp.saturating_add(period) {
+            let first = *stamp == NUMA_TICKS_DELAYED;
+            *stamp += period;
+            first
+        } else {
             return;
         }
-        *ticks = 0;
-    }
+    };
     // The position is per address space, so it has to be resolved from the
     // live AS rather than from the task — every CLONE_VM thread advances
     // one shared walk instead of each repeating it.
@@ -10040,17 +10089,38 @@ pub fn numa_balance_tick() {
         return;
     };
     let scope = as_ref.identity();
-    let cursor = NUMA_SCAN_CURSOR
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .get(&scope)
-        .copied()
-        .unwrap_or(AddressSpace::USER_FIXED_FLOOR);
-    let mut next = cursor;
+    let period_ms = match first {
+        true => {
+            let rss = as_ref.memory_stats().resident_pages;
+            crate::task::with_task_local(task, |t| t.numa.start_scan(rss)).unwrap_or(period_ms)
+        }
+        false => period_ms,
+    };
+    // `task_numa_work`: one thread of the address space per period.
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let due = with_numa_scan(scope, |scan| {
+        let due = now >= scan.next_scan_ns;
+        if due {
+            scan.next_scan_ns = now.saturating_add(u64::from(period_ms) * 1_000_000);
+        }
+        due
+    });
+    if !due {
+        return;
+    }
+    // "Delay this task enough that another task of this mm will likely win
+    // the next time around."
+    let tick_ns = 1_000_000_000 / narf_scheduler::narf_time::timer::HZ;
+    if let Some(stamp) = NUMA_BALANCE_TICKS.lock().as_mut().and_then(|t| t.get_mut(&task)) {
+        *stamp = stamp.saturating_add(2 * tick_ns);
+    }
+    let mut next = with_numa_scan(scope, |scan| scan.cursor);
     for _ in 0..SEARCH_BUDGET {
         let candidate = as_ref
             .next_numa_hint_candidate(VirtAddr::new(next))
             .or_else(|| {
+                // `reset_ptenuma_scan`.
+                with_numa_scan(scope, |scan| scan.passes += 1);
                 as_ref.next_numa_hint_candidate(VirtAddr::new(AddressSpace::USER_FIXED_FLOOR))
             });
         let Some(candidate) = candidate else {
@@ -10064,23 +10134,20 @@ pub fn numa_balance_tick() {
         // SAFETY: candidate was obtained from this live AS's resident table;
         // the method revalidates it under the region lock.
         if unsafe { as_ref.protect_numa_hint_page(candidate) }.unwrap_or(false) {
-            NUMA_SCAN_CURSOR
-                .lock()
-                .get_or_insert_with(alloc::collections::BTreeMap::new)
-                .insert(scope, next);
+            with_numa_scan(scope, |scan| scan.cursor = next);
             return;
         }
     }
-    NUMA_SCAN_CURSOR
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(scope, next);
+    with_numa_scan(scope, |scan| {
+        scan.cursor = next;
+        scan.next_scan_ns = 0;
+    });
     // Continue the bounded walk on the next tick until it reaches an
     // eligible policy range; the long interval begins only after a page has
     // actually been sampled. Pacing is this task's, so only this task
     // hurries — its siblings keep their own stagger.
-    if let Some(ticks) = NUMA_BALANCE_TICKS.lock().as_mut().and_then(|t| t.get_mut(&task)) {
-        *ticks = SCAN_TICKS - 1;
+    if let Some(stamp) = NUMA_BALANCE_TICKS.lock().as_mut().and_then(|t| t.get_mut(&task)) {
+        *stamp = NUMA_TICKS_PROMPT;
     }
 }
 
@@ -10159,13 +10226,18 @@ pub(crate) fn fork_address_space_mbind_ranges(parent_id: u64, child_id: u64) {
     if parent_id == child_id || !custom_mempolicy_possible() {
         return;
     }
+    // `dup_mmap` duplicates no `VM_DONTCOPY` VMA, so no policy of one.
+    let dont_copy = crate::mapped_file::dont_copy_ranges(parent_id);
     let mut table = MBIND_TABLE.lock();
     let Some(map) = table.as_mut() else {
         return;
     };
-    let Some(inherited) = map.get(&parent_id).cloned() else {
+    let Some(mut inherited) = map.get(&parent_id).cloned() else {
         return;
     };
+    for (base, len) in dont_copy {
+        mbind_remove_range(&mut inherited, base, base.saturating_add(len));
+    }
     map.insert(child_id, inherited);
 }
 
@@ -10264,6 +10336,27 @@ pub(crate) fn numa_fork(parent_task: u64, child_task: u64) {
             if map.contains_key(&parent_task) {
                 map.insert(child_task, NUMA_TICKS_DELAYED);
             }
+        }
+    }
+    let (Some(parent), Some(child)) = (
+        crate::task::task_get(parent_task),
+        crate::task::task_get(child_task),
+    ) else {
+        return;
+    };
+    if Arc::ptr_eq(&parent.process_cputime, &child.process_cputime) {
+        child.numa.start_thread(&parent.numa);
+        // `init_numa_balancing` of a new thread: stagger when scans start.
+        let users = thread_group_live_count(task_to_pid_raw(parent_task).unwrap_or(parent_task));
+        let rss = current_address_space().map_or(0, |space| space.memory_stats().resident_pages);
+        let tick_ns = 1_000_000_000 / narf_scheduler::narf_time::timer::HZ;
+        let delay = parent.numa.thread_delay_ns(users, rss, tick_ns);
+        if let Some(stamp) = NUMA_BALANCE_TICKS
+            .lock()
+            .as_mut()
+            .and_then(|m| m.get_mut(&child_task))
+        {
+            *stamp = delay;
         }
     }
 }
@@ -10376,7 +10469,7 @@ impl narf_filesystem::procfs::IoSource for ProcIoTarget {
 
     fn owners(&self) -> (u32, u32) {
         let Some(task) = self.live_task() else { return (0, 0) };
-        if !read_prctl(task.tid).dumpable {
+        if !crate::proc_task::dumpable(task.tid) {
             // fs/proc/base.c::task_dump_owner uses namespace root when mapped.
             return (
                 uid_from_user(task.tid, 0).unwrap_or(0),
@@ -10411,9 +10504,9 @@ pub fn __test_advance_interleave_index(task: u64) -> u64 {
     task_interleave_index(task, true)
 }
 
-/// Test accessor: `task`'s NUMA-balancing pacing counter.
+/// Test accessor: `task`'s NUMA-balancing `node_stamp`.
 #[doc(hidden)]
-pub fn __test_numa_balance_ticks(task: u64) -> Option<u16> {
+pub fn __test_numa_balance_ticks(task: u64) -> Option<u64> {
     NUMA_BALANCE_TICKS
         .lock()
         .as_ref()
@@ -10426,7 +10519,8 @@ pub fn __test_numa_scan_cursor(scope: u64) -> Option<u64> {
     NUMA_SCAN_CURSOR
         .lock()
         .as_ref()
-        .and_then(|m| m.get(&scope).copied())
+        .and_then(|m| m.get(&scope))
+        .map(|scan| scan.cursor)
 }
 
 /// Test accessor: the scope the scan cursor would be recorded under now.
@@ -10454,6 +10548,18 @@ pub fn __test_mbind_range_count(scope: u64) -> usize {
         .unwrap_or(0)
 }
 
+/// Test accessor: the mode (with flags) and nodemask of the range policy at
+/// `at` in `scope`.
+#[doc(hidden)]
+pub fn __test_mbind_policy_at(scope: u64, at: u64) -> Option<(u32, u64)> {
+    MBIND_TABLE
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&scope))
+        .and_then(|ranges| mbind_policy_at(ranges, at))
+        .map(|policy| (policy.mode, policy.nodemask))
+}
+
 /// Test accessor: the scope `mbind` would record under right now.
 #[doc(hidden)]
 pub fn __test_mbind_scope() -> u64 {
@@ -10479,6 +10585,155 @@ pub(crate) fn mempolicy_fork(parent_task: u64, child_task: u64) {
         return;
     };
     map.insert(child_task, inherited);
+}
+
+/// Linux's `__mpol_equal` for two range policies, `None` being a VMA with
+/// no `vm_policy` (`MPOL_DEFAULT`, which `mpol_equal` finds equal only to
+/// itself): the mode, the mode flags (`MPOL_F_STATIC_NODES`,
+/// `MPOL_F_RELATIVE_NODES`, `MPOL_F_NUMA_BALANCING`), the home node, the
+/// user's nodemask when a static or relative flag keeps it
+/// (`mpol_store_user_nodemask`), and the nodes the policy uses for every
+/// mode but `MPOL_LOCAL`. Those nodes are what `mpol_set_nodemask` makes of
+/// the user's mask against `allowed`, the caller's cpuset: one node for
+/// `MPOL_PREFERRED` (`mpol_new_preferred`), the mask otherwise. A
+/// `MPOL_PREFERRED` policy without nodes is `MPOL_LOCAL` (`mpol_new`).
+fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) -> bool {
+    let (a, b) = match (a, b) {
+        (None, None) => return true,
+        (Some(a), Some(b)) => (a, b),
+        _ => return false,
+    };
+    let mode = |policy: StoredPolicy| match policy.mode & !MPOL_MODE_FLAGS {
+        narf_memory::MPOL_PREFERRED if policy.nodemask == 0 => narf_memory::MPOL_LOCAL,
+        mode => mode,
+    };
+    let flags = |policy: StoredPolicy| policy.mode & MPOL_MODE_FLAGS;
+    if mode(a) != mode(b) || flags(a) != flags(b) || a.home_node != b.home_node {
+        return false;
+    }
+    if flags(a) & (MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES) != 0 && a.nodemask != b.nodemask {
+        return false;
+    }
+    let nodes = |policy: StoredPolicy| {
+        let nodes = mpol_effective_nodemask(policy, allowed);
+        if mode(policy) == narf_memory::MPOL_PREFERRED {
+            nodes & nodes.wrapping_neg()
+        } else {
+            nodes
+        }
+    };
+    mode(a) == narf_memory::MPOL_LOCAL || nodes(a) == nodes(b)
+}
+
+/// The range policy at `at` in `ranges`.
+fn mbind_policy_at(ranges: &[(u64, u64, StoredPolicy)], at: u64) -> Option<StoredPolicy> {
+    ranges
+        .iter()
+        .find(|&&(start, len, _)| at >= start && at - start < len)
+        .map(|&(_, _, policy)| policy)
+}
+
+/// Take `[start, end)` out of `ranges`, cutting the entries it overlaps.
+fn mbind_remove_range(ranges: &mut alloc::vec::Vec<(u64, u64, StoredPolicy)>, start: u64, end: u64) {
+    if !ranges
+        .iter()
+        .any(|&(range_start, len, _)| range_start < end && start < range_start.saturating_add(len))
+    {
+        return;
+    }
+    let old = core::mem::take(ranges);
+    for (range_start, len, policy) in old {
+        let range_end = range_start.saturating_add(len);
+        if range_start >= end || range_end <= start {
+            ranges.push((range_start, len, policy));
+            continue;
+        }
+        if range_start < start {
+            ranges.push((range_start, start - range_start, policy));
+        }
+        if range_end > end {
+            ranges.push((end, range_end - end, policy));
+        }
+    }
+}
+
+/// A VMA's policy goes with it (`vma_close` → `mpol_put`), and a new VMA has
+/// none: drop the range policies of `[base, base + len)` of an address space
+/// after an unmap, a replacing `MAP_FIXED` or `SHM_REMAP` mapping, or a new
+/// mapping there. The caller holds the VMA transaction where it can.
+pub(crate) fn drop_mbind_range(address_space_id: u64, base: u64, len: u64) {
+    if !custom_mempolicy_possible() || len == 0 {
+        return;
+    }
+    if let Some(ranges) = MBIND_TABLE
+        .lock()
+        .as_mut()
+        .and_then(|m| m.get_mut(&address_space_id))
+    {
+        mbind_remove_range(ranges, base, base.saturating_add(len));
+    }
+}
+
+/// The range policies through an `mremap` that made `[old_addr, old_addr +
+/// old_len)` into `[destination, destination + new_len)`, as Linux's VMA
+/// policies go: a shrink drops the tail's; growth in place extends the
+/// VMA, so the grown part takes the policy at the old end (`vma_expand`); a
+/// move copies the source's policies to the destination (`copy_vma` →
+/// `vma_dup_policy`), the grown part again taking the old end's, drops
+/// whatever the destination had (`do_munmap` of a `MREMAP_FIXED` target),
+/// and drops the source's unless `MREMAP_DONTUNMAP` keeps the source VMA or
+/// `old_len == 0` duplicated a shared one. The caller holds the VMA
+/// transaction.
+pub(crate) fn mremap_mbind_ranges(
+    address_space_id: u64,
+    old_addr: u64,
+    old_len: u64,
+    new_len: u64,
+    keep_source: bool,
+    destination: u64,
+) {
+    if !custom_mempolicy_possible() {
+        return;
+    }
+    let mut table = MBIND_TABLE.lock();
+    let Some(ranges) = table.as_mut().and_then(|m| m.get_mut(&address_space_id)) else {
+        return;
+    };
+    let old_end = old_addr.saturating_add(old_len);
+    // The policy of the VMA's last byte, which a grown VMA extends; that of
+    // the VMA at `old_addr` for a duplicated shared mapping.
+    let tail = mbind_policy_at(ranges, old_end.saturating_sub(1).max(old_addr));
+    if destination == old_addr {
+        if new_len < old_len {
+            mbind_remove_range(ranges, old_addr + new_len, old_end);
+        } else if new_len > old_len {
+            mbind_remove_range(ranges, old_end, old_addr + new_len);
+            if let Some(policy) = tail {
+                ranges.push((old_end, new_len - old_len, policy));
+            }
+        }
+    } else {
+        let kept = old_len.min(new_len);
+        let copied: alloc::vec::Vec<_> = ranges
+            .iter()
+            .filter_map(|&(start, len, policy)| {
+                let from = start.max(old_addr);
+                let to = start.saturating_add(len).min(old_addr + kept);
+                (from < to).then(|| (destination + (from - old_addr), to - from, policy))
+            })
+            .collect();
+        if !keep_source && old_len != 0 {
+            mbind_remove_range(ranges, old_addr, old_end);
+        }
+        mbind_remove_range(ranges, destination, destination.saturating_add(new_len));
+        ranges.extend(copied);
+        if new_len > kept {
+            if let Some(policy) = tail {
+                ranges.push((destination + kept, new_len - kept, policy));
+            }
+        }
+    }
+    ranges.sort_by_key(|&(start, _, _)| start);
 }
 
 /// Retire an address space's `mbind` range policies. Called from the same
@@ -11534,16 +11789,96 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 ///   - **EACCES (13)** — an MDWE refusal, or a JIT-gated transition (the
 ///     RW→RX flip or a W|X end state) the caller has no JIT capability for.
 ///   - **EINVAL (22)** — a split off a huge-page boundary
-///     (`mprotect_errno`).
+///     (`mprotect_errno`), or of a mapping whose driver refuses splits.
+///
+/// `do_mprotect_pkey` walks the range's VMAs in address order and stops at
+/// the first error, leaving the VMAs before it changed. That only shows here
+/// for a mapping whose driver's `vm_ops->may_split` refuses every split
+/// (`perf_mmap_may_split`): `mprotect_fixup` leaves such a VMA alone when its
+/// flags would not change, and otherwise its split is EINVAL after that VMA's
+/// own `VM_MAYWRITE` and MDWE checks and the change of the VMAs before it.
+///
+/// Linux makes those checks and changes under one `mmap_write_lock`. The
+/// address space takes its VMA transaction inside each change here, so the
+/// whole call holds [`crate::mapped_file::with_unsplittable_lock`] instead:
+/// a CLONE_VM sibling cannot map or move a perf ring into the range's ends
+/// between the check and the change that would cut it.
 fn mprotect_core(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
     len: u64,
     prot: u32,
+    key: Option<u8>,
 ) -> Result<(), i64> {
-    if !crate::mapped_file::protection_allowed(as_ref.identity(), base.as_u64(), len, prot) {
-        return Err(EACCES);
+    crate::mapped_file::with_unsplittable_lock(as_ref.identity(), || {
+        mprotect_unsplit(as_ref, base, len, prot, key)
+    })
+}
+
+/// [`mprotect_core`] with the address space's unsplittable mappings held in
+/// place.
+fn mprotect_unsplit(
+    as_ref: &Arc<AddressSpace>,
+    base: VirtAddr,
+    len: u64,
+    prot: u32,
+    key: Option<u8>,
+) -> Result<(), i64> {
+    let start = base.as_u64();
+    let end = start + len;
+    let cuts = crate::mapped_file::unsplittable_cuts(as_ref.identity(), start, end);
+    if cuts[0].is_none() {
+        return mprotect_apply(as_ref, base, len, prot, key);
     }
+    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
+    let task = current_task_id();
+    let mut next = start;
+    for cut in cuts.into_iter().flatten() {
+        let lo = cut.base.max(start);
+        let hi = cut.base.saturating_add(cut.len).min(end);
+        if next < lo {
+            mprotect_apply(as_ref, VirtAddr::new(next), lo - next, prot, key)?;
+        }
+        if !crate::mapped_file::protection_allowed(as_ref.identity(), lo, hi - lo, prot) {
+            return Err(EACCES);
+        }
+        let Some(old) = as_ref.perms_intersecting(VirtAddr::new(lo), hi - lo).first().copied()
+        else {
+            return Err(ENOMEM);
+        };
+        if mdwe_denies(task, old, perms.prot_only()) {
+            return Err(EACCES);
+        }
+        // `if (newflags == oldflags)`: the protection bits and, as
+        // `__arch_override_mprotect_pkey` picks it, the key.
+        let new_key = match key {
+            Some(key) => key,
+            None => {
+                let execute_only = execute_only.filter(|&key| key != 0);
+                if perms == RegionPerms::EXEC {
+                    execute_only.unwrap_or(old.pkey())
+                } else if old.prot_only() == RegionPerms::EXEC && execute_only == Some(old.pkey()) {
+                    0
+                } else {
+                    old.pkey()
+                }
+            }
+        };
+        if old.prot_only() != perms.prot_only() || new_key != old.pkey() {
+            return Err(EINVAL);
+        }
+        next = hi;
+    }
+    if next < end {
+        mprotect_apply(as_ref, VirtAddr::new(next), end - next, prot, key)?;
+    }
+    Ok(())
+}
+
+/// The `RegionPerms` of `mprotect`'s `prot` and the address space's
+/// execute-only key (allocated for a `PROT_EXEC`-only request without one,
+/// as `execute_only_pkey` does).
+fn mprotect_perms(as_ref: &Arc<AddressSpace>, prot: u32, key: Option<u8>) -> (RegionPerms, Option<u8>) {
     let mut perms = RegionPerms(0);
     if prot & 0b001 != 0 {
         perms = perms | RegionPerms::READ;
@@ -11554,6 +11889,27 @@ fn mprotect_core(
     if prot & 0b100 != 0 {
         perms = perms | RegionPerms::EXEC;
     }
+    let execute_only = if key.is_none() && perms == RegionPerms::EXEC {
+        Some(execute_only_pkey(as_ref))
+    } else {
+        as_ref.protection_keys().execute_only()
+    };
+    (perms, execute_only)
+}
+
+/// [`mprotect_core`] for a range no unsplittable mapping is cut by.
+fn mprotect_apply(
+    as_ref: &Arc<AddressSpace>,
+    base: VirtAddr,
+    len: u64,
+    prot: u32,
+    key: Option<u8>,
+) -> Result<(), i64> {
+    if !crate::mapped_file::protection_allowed(as_ref.identity(), base.as_u64(), len, prot) {
+        return Err(EACCES);
+    }
+    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
+    let protection = narf_memory::pkeys::Protection::from(perms).with_keys(key, execute_only);
     // Wave-66: the linux-compat `mprotect_range` rejects W|X and splits a
     // region cleanly when the request covers only a slice; the legacy
     // `change_perms_range` is whole-region only.
@@ -11620,7 +11976,7 @@ fn mprotect_core(
                     // No JIT capability for the RW→RX flip → EACCES.
                     return Err(EACCES);
                 };
-                narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, perms).map_err(|e| match e {
+                narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| match e {
                     // W^X / revoked capability: a policy denial, as MDWE's
                     // `error = -EACCES` (mm/mprotect.c).
                     narf_memory::wx::WxError::DenyWX
@@ -11631,7 +11987,7 @@ fn mprotect_core(
                 })
             }
             narf_memory::wx::WxTransition::Allow => {
-                as_ref.mprotect_range(base, len, perms).map_err(mprotect_errno)
+                as_ref.mprotect_range(base, len, protection).map_err(mprotect_errno)
             }
         }
     }
@@ -11743,8 +12099,6 @@ pub(crate) fn terminate_current_task(
     // own trap context (its user AS is still active for the user-memory
     // reads/writes), before any teardown.
     futex_exit_release(task);
-    // wait4 rusage snapshot — same in-context requirement (EXIT_RUSAGE).
-    record_exit_rusage(task, pid);
     // A fatal (default Terminate/CoreDump) signal kills the ENTIRE thread
     // group in Linux (get_signal -> do_group_exit), not just the faulting
     // thread. Zap every live sibling so a fault in ONE worker thread of a
@@ -12999,6 +13353,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
             owner_host_uid,
             owner_host_gid,
             parent_could_setfcap,
+            user_ns_limits(parent_pid),
         ))
     } else {
         None
@@ -13206,7 +13561,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // becomes runnable. File/device VMA owners were already cloned atomically
     // by memory's fork hook while the parent VMA transaction was held.
     if !share_vm {
-        fork_address_space_pkeys(parent_as.identity(), child_as.identity());
         // A child with its OWN mm carries copies of the parent's mbind range
         // policies (`dup_mmap` -> `vma_dup_policy`). A CLONE_VM child shares
         // the address space, and therefore the ranges, already.
@@ -13224,7 +13578,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // spawn, on purpose). `set_tid` publishes the leader TaskId once the
         // child is spawned below; until then the `exited` flag alone drives
         // readiness, which the tiny mint→spawn window can only ever set true.
-        Some(crate::pidfd::mint_for(child_visible_pid, 0, true))
+        Some(crate::pidfd::mint_for(allocated_linux_id, 0, true))
     } else {
         None
     };
@@ -13238,7 +13592,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         let _ = writeln!(
             narf_console::Writer,
             "PIDFD-MINT child_visible_pid={}",
-            child_visible_pid
+            allocated_linux_id
         );
     }
 
@@ -13343,13 +13697,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     if flags & CLONE_CHILD_SETTID != 0 && ca.child_tid != 0 {
         pending_child.set_child_tid(ca.child_tid);
     }
-    // Only for a real process clone: for CLONE_THREAD the pidfd tracks the
-    // existing process leader, not this new thread, so leave it unresolved and
-    // let the `exited` cache drive it (unchanged from before pidfds grew a tid).
-    if !share_thread {
-        if let Some(st) = &pidfd_state {
-            st.set_tid(child_tid.raw());
-        }
+    if let Some(st) = &pidfd_state {
+        st.set_tid(child_tid.raw());
     }
 
     // Register the (visible-pid → TaskId) binding. For
@@ -13436,7 +13785,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                     ops: file,
                     offset: 0,
                     flags: crate::fd::FD_CLOEXEC,
-                    status_flags: 0,
+                    // "if (clone_flags & CLONE_THREAD) flags |= PIDFD_THREAD;"
+                    status_flags: if share_thread {
+                        crate::pidfd::PIDFD_THREAD
+                    } else {
+                        0
+                    },
                 },
             )])
         }) == Some(true);
@@ -14012,7 +14366,7 @@ pub(crate) fn clear_pending_signal_bits(task: u64, mask: u64) {
 /// from the wait status: CLD_DUMPED / CLD_KILLED carry the terminating
 /// signal in `si_status`, CLD_EXITED the exit code; `si_pid` is the child in
 /// the parent's pid namespace. `si_status` rides in the payload value.
-fn sigchld_exit_info(parent: u64, child_pid: u64, status: i32) -> QueuedSiginfo {
+pub(crate) fn sigchld_exit_info(parent: u64, child_pid: u64, status: i32) -> QueuedSiginfo {
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
     const CLD_DUMPED: i32 = 3;
@@ -14024,7 +14378,16 @@ fn sigchld_exit_info(parent: u64, child_pid: u64, status: i32) -> QueuedSiginfo 
         (CLD_EXITED, (status >> 8) & 0xff)
     };
     let pid = report_pid_to(parent, child_pid) as u32;
-    QueuedSiginfo::generic(code, si_status as u32 as u64, pid)
+    let info = QueuedSiginfo::generic(code, si_status as u32 as u64, pid);
+    info.with_user_of(task_of_child(child_pid), parent)
+}
+
+/// The task of a child, or of a traced thread, that wait reports as `pid`. A
+/// zombie has one until it is released.
+fn task_of_child(pid: u64) -> u64 {
+    linux_tid_to_task_raw(pid)
+        .or_else(|| pid_to_task_raw(pid))
+        .unwrap_or(pid)
 }
 
 /// SIGCHLD siginfo for a stop/continue report, as Linux
@@ -14049,7 +14412,8 @@ fn sigchld_stopcont_info(
         (CLD_STOPPED, (wstatus >> 8) & 0x7f)
     };
     let pid = report_pid_to(parent, child_pid) as u32;
-    QueuedSiginfo::generic(code, si_status as u32 as u64, pid)
+    let info = QueuedSiginfo::generic(code, si_status as u32 as u64, pid);
+    info.with_user_of(task_of_child(child_pid), parent)
 }
 
 /// WIFSTOPPED-shaped wstatus carrying `sig` as WSTOPSIG.
@@ -14379,6 +14743,12 @@ fn hand_back_traced_zombie(reaper: &WaitParentIds, entry: PendingExit) {
 /// pid, task or parent link — the real parent's wait will.
 pub(crate) fn take_handed_back(child_pid: u64) -> bool {
     HANDED_BACK.lock().remove(&child_pid).is_some()
+}
+
+/// Test hook: as if a tracer had reaped `child_pid`.
+#[doc(hidden)]
+pub(crate) fn __test_mark_handed_back(child_pid: u64) {
+    HANDED_BACK.lock().insert(child_pid, ());
 }
 
 fn reap_stopcont(
@@ -14942,7 +15312,7 @@ fn cgroup_exit_observer(pid: u64, _tid: u64) {
 fn cgroup_kill_hook(pid: u64) {
     if let Some(task) = pid_to_task_raw(pid) {
         // cgroup v2 `cgroup.kill` kills whole processes.
-        let _ = raise_group_signal(task, 9, GroupSigInfo::None);
+        let _ = raise_group_signal(task, 9, GroupSigInfo::Kernel);
     }
 }
 
@@ -14953,7 +15323,7 @@ fn cgroup_kill_hook(pid: u64) {
 fn cgroup_freeze_hook(pid: u64, freeze: bool) {
     if let Some(task) = pid_to_task_raw(pid) {
         // Freeze/thaw the whole process: a group stop / group continue.
-        let _ = raise_group_signal(task, if freeze { 19 } else { 18 }, GroupSigInfo::None);
+        let _ = raise_group_signal(task, if freeze { 19 } else { 18 }, GroupSigInfo::Kernel);
     }
 }
 
@@ -15131,39 +15501,19 @@ pub(crate) fn finish_wait_child(
     let child_pid = reaped as u64;
     let is_terminal = status != CONTINUED_WSTATUS && status & 0xff != 0x7f;
     let peek = options & WNOWAIT != 0;
-    // The child's CPU time is read from its still-registered zombie group
-    // (release is deferred to the caller); the exit snapshot holds its RSS.
-    let snap = if is_terminal && peek {
-        let child_tid = pid_to_task_raw(child_pid).unwrap_or(child_pid);
-        Some((
-            rusage_both_of_pid(child_pid),
-            peek_exit_rusage(child_pid).unwrap_or_else(|| task_rss_bytes(child_tid) / 1024),
-        ))
-    } else if is_terminal {
-        // A terminal reap must always consume the saved snapshot, even when
-        // this particular wait did not request rusage.
-        let kb = take_exit_rusage(child_pid).unwrap_or(0);
-        (rusage_ptr != 0).then(|| (rusage_both_of_pid(child_pid), kb))
-    } else if rusage_ptr != 0 {
-        let child_tid = pid_to_task_raw(child_pid).unwrap_or(child_pid);
-        Some((
-            rusage_both_of_pid(child_pid),
-            task_rss_bytes(child_tid) / 1024,
-        ))
-    } else {
-        // Stop/continue is not a reap and has no snapshot to clean up. Most
-        // waitpid calls pass no rusage pointer, so avoid cold accounting
-        // lookups on this job-control hot path.
-        None
+    // The child is still registered: its release is deferred to the caller.
+    // Most waitpid calls pass no rusage pointer.
+    let rusage = match rusage_ptr {
+        0 => Rusage::default(),
+        _ => rusage_both_of_pid(child_pid),
     };
     let reaped_visible = report_pid_to(parent, reaped as u64) as i64;
-    let (times, kb) = snap.unwrap_or_default();
     let result = if is_waitid {
         // Linux waitid copies rusage before siginfo.
-        if rusage_ptr != 0 && write_rusage(rusage_ptr, times, kb).is_err() {
+        if rusage_ptr != 0 && write_rusage(rusage_ptr, &rusage).is_err() {
             errno_ret(EFAULT).value
         } else if status_ptr != 0 {
-            let si = encode_waitid_siginfo(reaped_visible, status);
+            let si = encode_waitid_siginfo(parent, child_pid, status);
             // SAFETY: `status_ptr` is the user `siginfo_t*` (non-zero);
             // copy_to_user range-validates the 128-byte write.
             if unsafe { copy_to_user(status_ptr, &si) }.is_err() {
@@ -15185,7 +15535,7 @@ pub(crate) fn finish_wait_child(
         };
         let rusage_fault = !status_fault
             && rusage_ptr != 0
-            && write_rusage(rusage_ptr, times, kb).is_err();
+            && write_rusage(rusage_ptr, &rusage).is_err();
         if status_fault || rusage_fault {
             errno_ret(EFAULT).value
         } else {
@@ -15402,6 +15752,14 @@ fn own_stack_block_routed(ctx: &mut dyn TrapContext, allow_wait: bool, completed
     }
 }
 
+/// Have the park that is about to start end at `deadline`, if there is one.
+pub(crate) fn park_until(uc: &crate::user_task::UserTaskCtx, deadline: Option<SleepTarget>) {
+    match deadline {
+        Some(target) => target.park(uc),
+        None => uc.sleep_deadline_ns.store(u64::MAX, Ordering::Release),
+    }
+}
+
 /// How [`wait_event_interruptible`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitEnd {
@@ -15416,13 +15774,12 @@ pub(crate) enum WaitEnd {
 }
 
 /// `wait_event_interruptible_timeout`: sleep in the middle of a system call
-/// until `done`, until `deadline` (monotonic ns), or until a signal. `arm`
-/// stores the waker where whoever makes `done` true will fire it; it runs before
-/// the last check of `done`, so no wake is lost and no timer has to make up for
-/// one.
+/// until `done`, until `deadline`, or until a signal. `arm` stores the waker
+/// where whoever makes `done` true will fire it; it runs before the last check
+/// of `done`, so no wake is lost and no timer has to make up for one.
 pub(crate) fn wait_event_interruptible(
     ctx: &mut dyn TrapContext,
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
     done: impl Fn() -> bool,
     arm: impl Fn(&core::task::Waker),
 ) -> WaitEnd {
@@ -15431,7 +15788,7 @@ pub(crate) fn wait_event_interruptible(
         if done() {
             return WaitEnd::Done;
         }
-        if deadline.is_some_and(|at| at <= narf_scheduler::narf_time::monotonic_ns()) {
+        if deadline.is_some_and(SleepTarget::passed) {
             return WaitEnd::TimedOut;
         }
         // The raw pending set, as in [`futex_block`].
@@ -15451,7 +15808,7 @@ pub(crate) fn wait_event_interruptible(
             // Nothing that an earlier park waited for may end this one.
             uc.futex_uaddr.store(0, Ordering::Release);
             uc.futex_namespace.store(0, Ordering::Release);
-            uc.sleep_deadline_ns.store(deadline.unwrap_or(u64::MAX), Ordering::Release);
+            park_until(uc, deadline);
             ctx.save_user_state(uc.state.get() as *mut u8);
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -15698,10 +16055,10 @@ pub(crate) fn resume_parked_syscall_in_place(ctx: &mut dyn TrapContext) {
 }
 
 /// Encode a `siginfo_t` (128 bytes, x86_64/aarch64 layout) describing a
-/// child state change for `waitid(2)`. Fills si_signo = SIGCHLD,
-/// si_code (CLD_EXITED / CLD_KILLED / CLD_DUMPED), si_pid, si_uid (0),
-/// and si_status decoded from the POSIX wstatus.
-fn encode_waitid_siginfo(child_pid: i64, wstatus: i32) -> [u8; 128] {
+/// child state change for `waitid(2)` by `parent`. Fills si_signo = SIGCHLD,
+/// si_code (CLD_EXITED / CLD_KILLED / CLD_DUMPED), si_pid, si_uid,
+/// and si_status decoded from the POSIX wstatus. The child is not released yet.
+pub(crate) fn encode_waitid_siginfo(parent: u64, child_pid: u64, wstatus: i32) -> [u8; 128] {
     const SIGCHLD: i32 = 17;
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
@@ -15732,7 +16089,9 @@ fn encode_waitid_siginfo(child_pid: i64, wstatus: i32) -> [u8; 128] {
     // @16, si_uid @20, si_status @24 on the LP64 siginfo layout.
     si[0..4].copy_from_slice(&SIGCHLD.to_ne_bytes());
     si[8..12].copy_from_slice(&code.to_ne_bytes());
-    si[16..20].copy_from_slice(&(child_pid as i32).to_ne_bytes());
+    si[16..20].copy_from_slice(&(report_pid_to(parent, child_pid) as i32).to_ne_bytes());
+    let uid = uid_to_user(parent, read_uidgid(task_of_child(child_pid)).uid);
+    si[20..24].copy_from_slice(&uid.to_ne_bytes());
     si[24..28].copy_from_slice(&code_status.to_ne_bytes());
     si
 }
@@ -16191,9 +16550,6 @@ fn release_task_tables(tid: u64) {
     }
     // I/O counters are owned by Task and retire with its final reference.
     narf_scheduler::clear_task_mems_allowed(tid);
-    if let Some(m) = PKEY_TABLE.lock().as_mut() {
-        m.remove(&(PKEY_NO_MM | tid));
-    }
 
     // Task-owned /proc snapshots; release shared bytes after the owner lock.
     crate::proc_identity::clear(tid);
@@ -16445,10 +16801,11 @@ fn move_children(
     for child_pid in &children {
         let child_tid = pid_to_task_raw(*child_pid).unwrap_or(*child_pid);
         let sig = read_prctl(child_tid).pdeathsig;
-        if dying && sig != 0 {
-            // `group_send_sig_info(t->pdeath_signal, SEND_SIG_NOINFO, t,
-            // PIDTYPE_TGID)`.
-            let _ = raise_group_signal(child_tid, sig, GroupSigInfo::None);
+        // `group_send_sig_info(t->pdeath_signal, SEND_SIG_NOINFO, t,
+        // PIDTYPE_TGID)`: from the parent, which needs the permission for it.
+        if dying && sig != 0 && check_kill_permission(parent_tid, sig, child_tid).is_ok() {
+            let info = QueuedSiginfo::from_task(parent_tid, child_tid, SI_USER);
+            let _ = raise_group_signal(child_tid, sig, GroupSigInfo::Queued(info));
         }
     }
     match reaper {
@@ -16531,6 +16888,7 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     });
     crate::seccomp::fork(task, leader);
     numa_fork(task, leader);
+    to.numa.take_over(&from.numa);
     mount_ns_inherit(task, leader);
     #[cfg(feature = "container")]
     crate::namespaces::inherit_into_child(task, leader);
@@ -17772,6 +18130,12 @@ pub fn __test_sid_reset() {
     *SID_TABLE.lock() = Some(BTreeMap::new());
 }
 
+#[doc(hidden)]
+pub fn __test_set_sid(task: u64, sid: u64) {
+    let mut g = SID_TABLE.lock();
+    g.get_or_insert_with(BTreeMap::new).insert(task, sid);
+}
+
 fn read_sid(target: u64) -> u64 {
     let g = SID_TABLE.lock();
     g.as_ref()
@@ -18137,7 +18501,7 @@ fn vt_signal_controller(task: u64, signum: u32) -> bool {
         return false;
     }
     if signum != 0 {
-        raise_signal_pending(task, signum);
+        let _ = raise_thread_signal(task, signum, GroupSigInfo::Kernel);
     }
     true
 }
@@ -18271,7 +18635,8 @@ pub fn __test_uidgid_reset() {
 /// Set a task's (fsuid, fsgid) — test hook for the DAC security smoke.
 #[doc(hidden)]
 pub fn __test_set_fsids(task: u64, fsuid: u32, fsgid: u32) {
-    write_uidgid(task, |e| {
+    crate::cred::update(task, |cred| {
+        let e = &mut cred.ids;
         e.uid = fsuid;
         e.gid = fsgid;
         e.euid = fsuid;
@@ -18365,7 +18730,7 @@ pub(crate) fn ptrace_may_access_mode(caller: u64, target: u64, creds: PtraceCred
     // The `ok:` label. Reached by EITHER route, so a same-user caller is
     // still refused a non-dumpable target — that is the whole point of the
     // flag, and it is why this is not folded into the branch above.
-    if !read_prctl(target).dumpable && !privileged {
+    if !crate::proc_task::dumpable(target) && !privileged {
         return false;
     }
     true
@@ -19155,7 +19520,7 @@ pub(crate) fn write_groups(task: u64, groups: alloc::vec::Vec<u32>) {
 
 /// Change ids that no capability follows; [`change_uids`] is for uids.
 fn write_uidgid(task: u64, change: impl FnOnce(&mut UidGid)) {
-    crate::cred::update(task, |cred| change(&mut cred.ids));
+    crate::cred::commit(task, |cred| change(&mut cred.ids));
 }
 
 /// Write `val` into each of the (up to three) user `u32` out-pointers
@@ -19274,6 +19639,8 @@ fn default_rlimits() -> [RLimitPair; RLIMIT_COUNT] {
         cur: nproc,
         max: nproc,
     };
+    // RLIMIT_SIGPENDING = 11: the same.
+    t[RLIMIT_SIGPENDING] = t[RLIMIT_NPROC];
     t
 }
 
@@ -19581,7 +19948,7 @@ pub(crate) fn coredump_identity(task: u64) -> CoredumpIdentity {
         gid: ids.gid,
         fsuid: ids.fsuid,
         fsgid: ids.fsgid,
-        dumpable: read_prctl(task).dumpable,
+        dumpable: crate::proc_task::dumpable(task),
     }
 }
 
@@ -19600,9 +19967,9 @@ pub fn realtime_watchdog_tick() {
     if limits.cur == RLIM_INFINITY { return; }
     let Some(pid) = task_to_pid_raw(task) else { return; };
     if limits.max != RLIM_INFINITY && runtime >= limits.max {
-        kill_process(pid, 9);
+        kill_process(pid, 9, GroupSigInfo::Kernel);
     } else if runtime >= limits.cur {
-        kill_process(pid, SIGXCPU);
+        kill_process(pid, SIGXCPU, GroupSigInfo::Kernel);
         let _ = update_rlimit_atomic(task, None, 15,
             Some(RLimitPair { cur: limits.cur.saturating_add(1_000_000).min(limits.max), max: limits.max }), true);
     }
@@ -19670,14 +20037,14 @@ fn rlimit_cpu_tick(task: u64) {
 
     // Hard limit: SIGKILL, and nothing further.
     if limits.max != RLIM_INFINITY && ptime >= limits.max.saturating_mul(NSEC_PER_SEC) {
-        kill_process(pid, 9); // SIGKILL
+        kill_process(pid, 9, GroupSigInfo::Kernel); // SIGKILL
         return;
     }
 
     if ptime < limits.cur.saturating_mul(NSEC_PER_SEC) {
         return;
     }
-    kill_process(pid, SIGXCPU);
+    kill_process(pid, SIGXCPU, GroupSigInfo::Kernel);
     // `sig->rlim[RLIMIT_CPU].rlim_cur = soft + 1` — re-arm for one second
     // later. This cannot violate the `cur <= max` invariant the setter
     // enforces: reaching here means `ptime < hardns` and `ptime >= softns`,
@@ -19700,72 +20067,45 @@ fn rlimit_cpu_tick(task: u64) {
 /// CAP_SYS_ADMIN exempts a task from RLIMIT_NPROC.
 pub(crate) const CAP_SYS_RESOURCE: u32 = 24;
 
-/// Linux's `UCOUNT_RLIMIT_NPROC` ucounts: tasks per REAL uid.
-///
-/// The count is not a separate truth that task creation, exit and set*uid
-/// must each remember to update — a missed decrement would wedge that uid's
-/// forks for the rest of the boot. It is a summary of the tasks' credentials,
-/// changed only where `crate::cred` replaces one or lets it go, and inside
-/// the lock that guards that task's reference.
-///
-/// Zombies count, as in Linux: a task leaves the count in `release_task`, not
-/// at exit, so a process that has exited but not been reaped still occupies a
-/// slot. Tasks that still have the credential init booted with are left out;
-/// root is exempt from the limit.
-///
-/// Sharded by uid; a fork's limit check takes one shard lock, never a scan
-/// of every task (with RLIMIT_NPROC finite by default, every unprivileged
-/// fork and clone checks it).
-const NPROC_UCOUNT_SHARDS: usize = 32;
-
-static NPROC_UCOUNTS: [narf_lib::sync::IrqSafeSpinLock<BTreeMap<u32, u64>>; NPROC_UCOUNT_SHARDS] =
-    [const { narf_lib::sync::IrqSafeSpinLock::new(BTreeMap::new()) }; NPROC_UCOUNT_SHARDS];
-
-fn nproc_ucount_shard(uid: u32) -> &'static narf_lib::sync::IrqSafeSpinLock<BTreeMap<u32, u64>> {
-    let hash = u64::from(uid).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59;
-    &NPROC_UCOUNTS[hash as usize & (NPROC_UCOUNT_SHARDS - 1)]
+/// What the user namespace that `task` makes may have in all:
+/// `create_user_ns`'s `set_userns_rlimit_max`.
+#[cfg(feature = "container")]
+pub(crate) fn user_ns_limits(task: u64) -> crate::ucounts::Limits {
+    let limit = |resource| {
+        let limit = read_rlimit(task, resource).map_or(RLIM_INFINITY, |limit| limit.cur);
+        i64::try_from(limit).unwrap_or(i64::MAX)
+    };
+    // `enforced_nproc_rlimit`.
+    let is_root = crate::cred::read(task, |cred| {
+        cred.ids.uid == 0 && cred.user_ns.as_ref().is_none_or(|ns| ns.is_initial())
+    });
+    [
+        if is_root { i64::MAX } else { limit(RLIMIT_NPROC) },
+        limit(RLIMIT_SIGPENDING),
+    ]
 }
 
-/// One task joined (`inc`) or left `uid`. Called with the lock on that task's
-/// credential held; the ucount shard lock nests inside it and is never held
-/// while taking a credential lock.
-pub(crate) fn nproc_ucount_adjust(uid: u32, inc: bool) {
-    let mut counts = nproc_ucount_shard(uid).lock();
-    if inc {
-        *counts.entry(uid).or_insert(0) += 1;
-    } else if let Some(count) = counts.get_mut(&uid) {
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(&uid);
-        }
-    }
-}
-
-/// Live tasks whose REAL uid is `uid`.
-fn nproc_count_for_uid(uid: u32) -> u64 {
-    nproc_ucount_shard(uid).lock().get(&uid).copied().unwrap_or(0)
-}
-
+/// Live tasks whose real uid is `uid`, in the initial user namespace. Zombies
+/// count until `release_task`; tasks with the credential that init booted with
+/// do not. `crate::cred` keeps the count where it replaces or lets go of a
+/// credential.
 #[doc(hidden)]
 pub(crate) fn __test_nproc_count(uid: u32) -> u64 {
-    nproc_count_for_uid(uid)
+    crate::ucounts::Ucounts::of(0, uid, None).get(crate::ucounts::Counted::Tasks) as u64
 }
 
-/// Whether `uid` is at or over its RLIMIT_NPROC, as
-/// `is_rlimit_overlimit` measures it for a task that is about to be added.
+/// Whether `task`'s user is over `task`'s RLIMIT_NPROC with `extra` more tasks, as
+/// `is_rlimit_overlimit` measures it.
 ///
 /// Linux increments the new task's ucount in `copy_creds` BEFORE testing
 /// `val > max`, so the count under test includes the task being created:
 /// a limit of N permits N tasks and the (N+1)-th attempt is the one that
 /// fails.
-fn nproc_over_limit(task: u64, uid: u32, extra: u64) -> bool {
-    let Some(limits) = read_rlimit(task, RLIMIT_NPROC) else {
-        return false;
-    };
-    if limits.cur == RLIM_INFINITY {
-        return false;
-    }
-    nproc_count_for_uid(uid).saturating_add(extra) > limits.cur
+fn nproc_over_limit(task: u64, extra: i64) -> bool {
+    let limit = read_rlimit(task, RLIMIT_NPROC).map_or(RLIM_INFINITY, |limit| limit.cur);
+    crate::cred::read(task, |cred| {
+        (cred.ucounts).is_over(crate::ucounts::Counted::Tasks, limit, extra)
+    })
 }
 
 /// `kernel/fork.c::copy_process`:
@@ -19788,7 +20128,7 @@ pub(crate) fn nproc_fork_would_exceed(task: u64) -> bool {
     if uid == 0 {
         return false;
     }
-    if !nproc_over_limit(task, uid, 1) {
+    if !nproc_over_limit(task, 1) {
         return false;
     }
     !capable(CAP_SYS_RESOURCE) && !capable(CAP_SYS_ADMIN)
@@ -19812,7 +20152,7 @@ static NPROC_EXCEEDED: narf_lib::sync::IrqSafeSpinLock<Option<alloc::collections
 /// the return value.
 pub(crate) fn flag_nproc_exceeded(task: u64) {
     let uid = read_uidgid(task).uid;
-    let exceeded = uid != 0 && nproc_over_limit(task, uid, 0);
+    let exceeded = uid != 0 && nproc_over_limit(task, 0);
     let mut g = NPROC_EXCEEDED.lock();
     let set = g.get_or_insert_with(alloc::collections::BTreeSet::new);
     if exceeded {
@@ -19838,7 +20178,7 @@ pub(crate) fn nproc_exceeded_blocks_exec(task: u64) -> bool {
         return false;
     }
     let uid = read_uidgid(task).uid;
-    if uid != 0 && nproc_over_limit(task, uid, 0) {
+    if uid != 0 && nproc_over_limit(task, 0) {
         return true;
     }
     if let Some(set) = NPROC_EXCEEDED.lock().as_mut() {
@@ -19874,11 +20214,17 @@ struct PrlimitTarget {
     owner: Option<alloc::sync::Arc<crate::task::Task>>,
 }
 
-fn current_mlock_authority() -> MlockAuthority {
-    let task = current_task_id();
-    let limit_bytes = read_rlimit(task, RLIMIT_MEMLOCK)
+/// `rlimit(RLIMIT_MEMLOCK)` of the calling task, in bytes: the soft limit the
+/// mlock paths and perf's ring-buffer accounting (`perf_mmap_calc_limits`)
+/// compare with.
+pub(crate) fn current_memlock_limit_bytes() -> u64 {
+    read_rlimit(current_task_id(), RLIMIT_MEMLOCK)
         .map(|limit| limit.cur)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn current_mlock_authority() -> MlockAuthority {
+    let limit_bytes = current_memlock_limit_bytes();
     // `capable(CAP_IPC_LOCK)` is exactly Linux `mm/mlock.c::can_do_mlock`'s
     // authority test and the bypass that lets a privileged task lock past
     // `RLIMIT_MEMLOCK`. The cap table is now trustworthy for this: `cap_capset`
@@ -20095,7 +20441,6 @@ const TASK_COMM_LEN: usize = 16;
 #[derive(Copy, Clone)]
 struct PrctlState {
     name: [u8; TASK_COMM_LEN],
-    dumpable: bool,
     no_new_privs: bool,
     /// PR_SET_PDEATHSIG: signal delivered to THIS task when its parent
     /// dies (0 = none). Not inherited by fork children — PRCTL_TABLE
@@ -20123,7 +20468,6 @@ impl Default for PrctlState {
     fn default() -> Self {
         Self {
             name: [0; TASK_COMM_LEN],
-            dumpable: true, // Linux default
             no_new_privs: false,
             pdeathsig: 0,
             child_subreaper: false,
@@ -20174,8 +20518,6 @@ pub(crate) fn task_set_no_new_privs(task: u64) {
 ///   workers would otherwise hand them the right to gain privilege again.
 /// - `securebits` is part of `struct cred`, which `copy_creds` copies (or
 ///   shares, for CLONE_THREAD).
-/// - dumpable is an `mm->flags` bit: `mm_init` copies the parent's
-///   (`mmf_init_flags(current->mm->flags)`), and a CLONE_VM child shares it.
 ///
 /// Not inherited: `pdeath_signal` (`p->pdeath_signal = 0`) and the
 /// `is_child_subreaper` bit of a new `signal_struct`; the name travels with
@@ -20185,7 +20527,7 @@ pub(crate) fn prctl_fork(parent: u64, child: u64) {
     // write. The table is a single global lock; the old `read_prctl` +
     // `modify_prctl` pair took it twice for one copy. The table-
     // uninitialised no-op (`modify_prctl`'s `None` guard) is preserved,
-    // and exactly the same three fields are copied — `name` travels with
+    // and exactly the same fields are copied — `name` travels with
     // `proc_identity_fork`, `pdeathsig` / `child_subreaper` are not
     // inherited, per the doc comment above.
     let mut g = PRCTL_TABLE.lock();
@@ -20196,14 +20538,13 @@ pub(crate) fn prctl_fork(parent: u64, child: u64) {
     let entry = m.entry(child).or_default();
     entry.no_new_privs = p.no_new_privs;
     entry.securebits = p.securebits;
-    entry.dumpable = p.dumpable;
 }
 
-/// `prctl_fork` copies exactly the three inherited fields — no_new_privs,
-/// securebits, dumpable — and NOT the name (which travels with
-/// `proc_identity_fork`), the parent-death signal, or the subreaper bit.
+/// `prctl_fork` copies exactly the two inherited fields — no_new_privs and
+/// securebits — and NOT the name (which travels with `proc_identity_fork`),
+/// the parent-death signal, or the subreaper bit.
 #[cfg(feature = "kernel-test")]
-fn smoke_prctl_fork_inherits_three_fields() -> narf_kernel_test::TestResult {
+fn smoke_prctl_fork_inherits_two_fields() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
 
     const PARENT: u64 = 0x9a00;
@@ -20213,16 +20554,15 @@ fn smoke_prctl_fork_inherits_three_fields() -> narf_kernel_test::TestResult {
     modify_prctl(PARENT, |s| {
         s.no_new_privs = true;
         s.securebits = 0b101;
-        s.dumpable = false;
         s.pdeathsig = 17;
         s.child_subreaper = true;
         s.name = *b"parent-name\0\0\0\0\0";
     });
     prctl_fork(PARENT, CHILD);
     let child = read_prctl(CHILD);
-    if !child.no_new_privs || child.securebits != 0b101 || child.dumpable {
+    if !child.no_new_privs || child.securebits != 0b101 {
         __test_prctl_reset();
-        return TestResult::Fail("fork did not inherit the three prctl fields");
+        return TestResult::Fail("fork did not inherit the two prctl fields");
     }
     if child.pdeathsig != 0 || child.child_subreaper || child.name != [0; TASK_COMM_LEN] {
         __test_prctl_reset();
@@ -20232,7 +20572,7 @@ fn smoke_prctl_fork_inherits_three_fields() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 #[cfg(feature = "kernel-test")]
-narf_kernel_test::kernel_test_in!("userspace", smoke_prctl_fork_inherits_three_fields);
+narf_kernel_test::kernel_test_in!("userspace", smoke_prctl_fork_inherits_two_fields);
 
 fn modify_prctl<F: FnOnce(&mut PrctlState)>(task: u64, f: F) -> bool {
     let mut g = PRCTL_TABLE.lock();
@@ -20504,9 +20844,8 @@ pub(crate) const CLK_TCK_HZ: u64 = 100;
 //
 // Linux's `struct rusage` is 16 fields after the leading two
 // timevals (each timeval is two i64s on x86_64), totaling 18 i64s
-// = 144 bytes. `write_rusage` fills ru_utime/ru_stime from the exact
-// CPU-time accounting and ru_maxrss, and zeroes the rest. The two-field
-// timeval layout matches what glibc's <sys/time.h> exposes.
+// = 144 bytes (`write_rusage`). The two-field timeval layout matches what
+// glibc's <sys/time.h> exposes.
 
 const RUSAGE_TIMEVAL_FIELDS: usize = 4; // ru_utime + ru_stime
 const RUSAGE_TAIL_FIELDS: usize = 14; // ru_maxrss .. ru_nivcsw

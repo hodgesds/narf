@@ -15,10 +15,6 @@ pub(crate) fn sys_kill(ctx: &mut dyn TrapContext) {
     // → `check_kill_permission` (:805). So a target that does not exist is
     // -ESRCH even for an invalid signal, and -EINVAL is reported only once
     // there is someone to send it to.
-    // Linux _NSIG = 64; NARF's bit-N bitmap represents 1..=63 (see
-    // SIGNAL_PENDING) — signal 64 (SIGRTMAX) is rejected like an
-    // out-of-range signal.
-    let valid = signum <= 64;
     let caller = current_task_id();
 
     // Linux kill(2) target forms:
@@ -33,35 +29,15 @@ pub(crate) fn sys_kill(ctx: &mut dyn TrapContext) {
             // namespace, a non-leader's tid included. The signal is then
             // process-directed (`group_send_sig_info(..., PIDTYPE_TGID)`), so
             // it lands in the shared pending set of that thread's process.
-            match find_task_by_vpid(caller, spec as i32) {
-                None => Err(ESRCH),
-                Some(_) if !valid => Err(EINVAL),
-                // A null signal is only an existence probe.
-                Some(_) if signum == 0 => Ok(()),
-                Some(task) => {
-                    let tgid = task_to_pid_raw(task).unwrap_or(task);
-                    if kill_process(tgid, signum) {
-                        Ok(())
-                    } else {
-                        Err(ESRCH)
-                    }
-                }
-            }
+            find_task_by_vpid(caller, spec as i32)
+                .ok_or(ESRCH)
+                .and_then(|task| kill_process_of(task, signum))
         }
         0 => {
             // `task_pgrp(current)`: the process group of the caller's thread
             // group, whichever of its threads calls. The caller is always a
             // member, so an invalid signal has a target and is -EINVAL.
-            let pgrp = read_pgid(process_state_key(caller));
-            if pgrp == 0 {
-                Err(ESRCH)
-            } else if !valid {
-                Err(EINVAL)
-            } else if signum == 0 || kill_pgrp_user(pgrp, signum) {
-                Ok(())
-            } else {
-                Err(ESRCH)
-            }
+            kill_pgrp_user(read_pgid(process_state_key(caller)), signum)
         }
         -1 => {
             // Broadcast: every process the caller may signal, except init and
@@ -92,14 +68,19 @@ pub(crate) fn sys_kill(ctx: &mut dyn TrapContext) {
             if targets.is_empty() {
                 // `ret = count ? retval : -ESRCH;`
                 Err(ESRCH)
-            } else if !valid {
-                Err(EINVAL)
             } else {
-                let mut any = false;
-                for (p, _t) in targets {
-                    any |= signum == 0 || kill_process(p, signum);
+                let mut result = Ok(());
+                for (_, task) in targets {
+                    match kill_process_of(task, signum) {
+                        // `if (err != -EPERM) retval = err;`: those it may not
+                        // signal are passed over, even if that is all of them.
+                        Err(EPERM) => {}
+                        // It was released since the snapshot.
+                        Err(ESRCH) => {}
+                        sent => result = sent,
+                    }
                 }
-                if any { Ok(()) } else { Err(ESRCH) }
+                result
             }
         }
         _ => {
@@ -115,21 +96,7 @@ pub(crate) fn sys_kill(ctx: &mut dyn TrapContext) {
             } else {
                 pgid_from_user((-spec) as u64)
             };
-            if pgrp == 0 {
-                Err(ESRCH)
-            } else if !valid {
-                // `__kill_pgrp_info` reaches check_kill_permission only for a
-                // member; an empty group stays -ESRCH.
-                if pgrp_task_snapshot(pgrp).is_empty() {
-                    Err(ESRCH)
-                } else {
-                    Err(EINVAL)
-                }
-            } else if signum == 0 || kill_pgrp_user(pgrp, signum) {
-                Ok(())
-            } else {
-                Err(ESRCH)
-            }
+            kill_pgrp_user(pgrp, signum)
         }
     };
 

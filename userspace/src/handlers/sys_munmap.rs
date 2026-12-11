@@ -56,16 +56,27 @@ fn validate_munmap_range(base: u64, requested_len: u64) -> Result<(VirtAddr, u64
 /// Transaction-held teardown for the Linux syscall path. File mapping owners
 /// are prepared before the destructive address-space update and retired before
 /// the VMA transaction is released, matching Linux's VMA close ordering.
+///
+/// `vms_gather_munmap_vmas` splits the first and last VMA of the range before
+/// anything is unmapped, and a driver's `vm_ops->may_split` can refuse:
+/// `perf_mmap_may_split` always does, so a range that cuts a perf ring is
+/// `EINVAL` and unmaps nothing.
 fn munmap_current_locked(
     as_ref: &AddressSpace,
     base: VirtAddr,
     len: u64,
 ) -> Result<(), i64> {
+    if crate::mapped_file::split_refused(as_ref.identity(), base.as_u64(), base.as_u64() + len) {
+        return Err(EINVAL);
+    }
     crate::mapped_file::publish_current_punch(as_ref.identity(), base.as_u64(), len, || {
         // SAFETY: every caller holds `as_ref.with_vma_transaction()`.
         unsafe { as_ref.punch_fixed_locked_for_syscall(base, len) }
     })
-    .map_err(|_| ENOMEM)
+    .map_err(|_| ENOMEM)?;
+    // The closed VMAs' policies go with them.
+    drop_mbind_range(as_ref.identity(), base.as_u64(), len);
+    Ok(())
 }
 
 /// Returns the rounded length on success, or the POSIX-positive errno.
@@ -86,11 +97,11 @@ fn munmap_core(as_ref: &AddressSpace, base: u64, requested_len: u64) -> Result<u
 #[cfg(feature = "native-ring")]
 pub(crate) fn munmap_native_v1(as_ref: &AddressSpace, base: u64) -> Result<(), ()> {
     let base = VirtAddr::new(base);
-    as_ref
-        .unmap_region(base)
-        .map(|_| ())
-        .or_else(|_| as_ref.unmap_huge_region(base))
-        .map_err(|_| ())?;
+    match as_ref.unmap_region(base) {
+        // The closed VMA's policy goes with it.
+        Ok(region) => drop_mbind_range(as_ref.identity(), base.as_u64(), region.len),
+        Err(_) => as_ref.unmap_huge_region(base).map_err(|_| ())?,
+    }
     crate::mapped_file::unmap_current(base.as_u64());
     // The mapping's dirty pages stay in the file cache (see sys_munmap).
     crate::mapped_file::unmapped();
@@ -247,7 +258,7 @@ mod tests {
 
         // This is the operation that immediately follows the two trims in
         // glibc.  It must find the surviving PROT_NONE middle and split it.
-        if mprotect_core(&aspace, VirtAddr::new(middle_base), 0x21_000, 0b011).is_err() {
+        if mprotect_core(&aspace, VirtAddr::new(middle_base), 0x21_000, 0b011, None).is_err() {
             return TestResult::Fail("mprotect could not enable the retained arena header");
         }
         let enabled = aspace.lookup(VirtAddr::new(middle_base));

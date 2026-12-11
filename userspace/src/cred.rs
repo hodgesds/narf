@@ -26,7 +26,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::handlers::{nproc_ucount_adjust, Caps};
+use crate::handlers::Caps;
+use crate::ucounts::{Counted, Ucounts};
 
 /// The user and group ids of a [`Cred`], kernel-global (`kuid_t`, `kgid_t`).
 /// The default is root, as in `init_cred`.
@@ -59,6 +60,8 @@ pub(crate) struct UidGid {
 pub(crate) struct Cred {
     pub(crate) ids: UidGid,
     pub(crate) caps: Caps,
+    /// What the real uid has in this user namespace. [`update`] keeps it right.
+    pub(crate) ucounts: Ucounts,
     /// Supplementary groups (`group_info`); `None` for an empty list.
     pub(crate) groups: Option<Arc<[u32]>>,
     /// `None` for the initial user namespace.
@@ -79,6 +82,7 @@ static INIT_CRED: Cred = Cred {
         fsgid: 0,
     },
     caps: Caps::boot(),
+    ucounts: Ucounts::ROOT,
     groups: None,
     #[cfg(feature = "container")]
     user_ns: None,
@@ -146,15 +150,29 @@ fn with_unbound<R>(f: impl FnOnce(&mut BTreeMap<u64, Arc<Cred>>) -> R) -> Option
 /// with the lock that guards the task's reference held, so the count never
 /// disagrees with the credentials.
 fn count(old: Option<&Cred>, new: Option<&Cred>) {
-    let (old, new) = (old.map(|c| c.ids.uid), new.map(|c| c.ids.uid));
+    let (old, new) = (old.map(|c| &c.ucounts), new.map(|c| &c.ucounts));
     if old == new {
         return;
     }
-    if let Some(uid) = old {
-        nproc_ucount_adjust(uid, false);
+    if let Some(user) = new {
+        user.add(Counted::Tasks);
     }
-    if let Some(uid) = new {
-        nproc_ucount_adjust(uid, true);
+    if let Some(user) = old {
+        user.sub(Counted::Tasks);
+    }
+}
+
+/// `set_cred_ucounts`.
+fn set_ucounts(cred: &mut Cred) {
+    #[cfg(feature = "container")]
+    let (ns, above) = match cred.user_ns.as_deref() {
+        Some(ns) if !ns.is_initial() => (ns.id(), ns.above()),
+        _ => (0, None),
+    };
+    #[cfg(not(feature = "container"))]
+    let (ns, above) = (0, None);
+    if !cred.ucounts.is(ns, cred.ids.uid) {
+        cred.ucounts = Ucounts::of(ns, cred.ids.uid, above);
     }
 }
 
@@ -179,6 +197,16 @@ pub(crate) fn read<R>(task: u64, read: impl Fn(&Cred) -> R) -> R {
     })
     .or_else(|| with_unbound(|unbound| unbound.get(&task).map(|cred| read(cred))).flatten())
     .unwrap_or_else(|| read(&INIT_CRED))
+}
+
+/// The user that `task` counts for (`task_ucounts`), from an interrupt: no
+/// reference to the task or its credential is taken. `None` if it is gone.
+pub(crate) fn ucounts_irq(task: u64) -> Option<Ucounts> {
+    crate::task::with_task_ref(task, |t| {
+        let slot = t.cred.0.lock();
+        slot.cred.as_deref().unwrap_or(&INIT_CRED).ucounts.clone()
+    })
+    .or_else(|| with_unbound(|unbound| Some(unbound.get(&task)?.ucounts.clone())).flatten())
 }
 
 /// The supplementary groups of `task`.
@@ -227,7 +255,60 @@ fn publish_unbound(task: u64, next: Option<Arc<Cred>>) -> Option<Arc<Cred>> {
 pub(crate) fn update(task: u64, change: impl FnOnce(&mut Cred)) {
     let mut next = get(task).map_or_else(|| INIT_CRED.clone(), Arc::unwrap_or_clone);
     change(&mut next);
+    set_ucounts(&mut next);
     publish(task, Some(Arc::new(next)));
+}
+
+/// [`update`] for a system call that the task itself makes: one that gives it
+/// another effective or file system id, or a capability it did not have, also
+/// makes its memory private to root and forgets the parent-death signal
+/// (`commit_creds`).
+pub(crate) fn commit(task: u64, change: impl FnOnce(&mut Cred)) {
+    let old = snapshot(task);
+    let mut next = Cred::clone(&old);
+    change(&mut next);
+    set_ucounts(&mut next);
+    // Before the new credential is there: who may trace the task with it must
+    // find it private already.
+    if old.is_left_by(&next) {
+        crate::handlers::forget_trust(task);
+    }
+    publish(task, Some(Arc::new(next)));
+}
+
+impl Cred {
+    /// The test in `commit_creds`.
+    fn is_left_by(&self, next: &Self) -> bool {
+        let ids = |cred: &Self| {
+            let ids = cred.ids;
+            (ids.euid, ids.egid, ids.fsuid, ids.fsgid)
+        };
+        ids(self) != ids(next) || !self.covers(next)
+    }
+
+    /// `cred_cap_issubset(self, next)`. Every capability in a user namespace is
+    /// no more than what its owner has in the parent.
+    fn covers(&self, next: &Self) -> bool {
+        #[cfg(feature = "container")]
+        {
+            use crate::namespaces::UserNamespace;
+            let id = |ns: Option<&Arc<UserNamespace>>| {
+                ns.filter(|ns| !ns.is_initial()).map_or(0, |ns| ns.id())
+            };
+            let own = id(self.user_ns.as_ref());
+            if own != id(next.user_ns.as_ref()) {
+                let mut ns = next.user_ns.as_ref();
+                while let Some((inner, parent)) = ns.and_then(|ns| Some((ns, ns.parent()?))) {
+                    if own == id(Some(parent)) && inner.owner_uid() == self.ids.euid {
+                        return true;
+                    }
+                    ns = Some(parent);
+                }
+                return false;
+            }
+        }
+        next.caps.permitted & !self.caps.permitted == 0
+    }
 }
 
 /// `copy_creds`: `to` gets `from`'s credential, the same object.

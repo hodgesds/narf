@@ -689,8 +689,8 @@ kernel_test_in!(
 #[cfg(not(feature = "user-mode-e2e"))]
 fn smoke_userspace_sigqueue_is_sharded_fifo_and_isolated() -> TestResult {
     use crate::handlers::{
-        __test_signal_reset, __test_sigqueue_bucket_index, sigqueue_more_queued,
-        store_sigqueue_info, take_sigqueue_info,
+        __test_queue_signal, __test_signal_reset, __test_sigqueue_bucket_index,
+        sigqueue_more_queued, take_sigqueue_info,
     };
 
     const FIRST: u64 = 0x5200;
@@ -701,9 +701,9 @@ fn smoke_userspace_sigqueue_is_sharded_fifo_and_isolated() -> TestResult {
     }
 
     __test_signal_reset();
-    if !store_sigqueue_info(FIRST, SIGRT, -1, 0xA1, 101)
-        || !store_sigqueue_info(FIRST, SIGRT, -1, 0xA2, 102)
-        || !store_sigqueue_info(SECOND, SIGRT, -1, 0xB1, 201)
+    if __test_queue_signal(FIRST, SIGRT, -1, 0xA1, 101).is_none()
+        || __test_queue_signal(FIRST, SIGRT, -1, 0xA2, 102).is_none()
+        || __test_queue_signal(SECOND, SIGRT, -1, 0xB1, 201).is_none()
     {
         __test_signal_reset();
         return TestResult::Fail("sigqueue sharding setup hit the queue limit");
@@ -733,13 +733,12 @@ kernel_test_in!(
 );
 
 // RT signals queue every instance (FIFO, each with its own payload) while a
-// standard signal coalesces to the latest payload. The depth returned by
-// `store_sigqueue_info_depth` — the value the sender-side back-pressure check
-// reads instead of a second bucket scan — must equal the total queued payloads
-// across every signum, and coalescing a standard signal must NOT inflate it.
+// standard signal that is pending already is not queued again, and keeps the
+// payload it has (`legacy_queue`). The depth that a send returns must equal the
+// total queued payloads across every signum.
 #[cfg(not(feature = "user-mode-e2e"))]
 fn smoke_userspace_sigqueue_depth_rt_queue_vs_std_coalesce() -> TestResult {
-    use crate::handlers::{__test_signal_reset, store_sigqueue_info_depth, take_sigqueue_info};
+    use crate::handlers::{__test_queue_signal, __test_signal_reset, take_sigqueue_info};
 
     const TASK: u64 = 0x5300;
     const SIGRT: u32 = 40; // RT: queues
@@ -748,19 +747,18 @@ fn smoke_userspace_sigqueue_depth_rt_queue_vs_std_coalesce() -> TestResult {
     __test_signal_reset();
 
     // Three RT instances → depth grows 1, 2, 3; each keeps its own payload.
-    let d1 = store_sigqueue_info_depth(TASK, SIGRT, -1, 0x11, 1);
-    let d2 = store_sigqueue_info_depth(TASK, SIGRT, -1, 0x22, 2);
-    let d3 = store_sigqueue_info_depth(TASK, SIGRT, -1, 0x33, 3);
+    let d1 = __test_queue_signal(TASK, SIGRT, -1, 0x11, 1);
+    let d2 = __test_queue_signal(TASK, SIGRT, -1, 0x22, 2);
+    let d3 = __test_queue_signal(TASK, SIGRT, -1, 0x33, 3);
     if d1 != Some(1) || d2 != Some(2) || d3 != Some(3) {
         __test_signal_reset();
         return TestResult::Fail("RT enqueue depth did not grow 1/2/3");
     }
 
-    // A standard signal enqueued twice coalesces: the second replaces the
-    // first, so the total depth rises by exactly one (RT 3 + STD 1 = 4) and
-    // stays there — it must NOT double-count the coalesced slot.
-    let s1 = store_sigqueue_info_depth(TASK, SIGSTD, 0, 0xAA, 9);
-    let s2 = store_sigqueue_info_depth(TASK, SIGSTD, 0, 0xBB, 9);
+    // A standard signal sent twice is queued once, so the total depth rises by
+    // exactly one (RT 3 + STD 1 = 4) and stays there.
+    let s1 = __test_queue_signal(TASK, SIGSTD, 0, 0xAA, 9);
+    let s2 = __test_queue_signal(TASK, SIGSTD, 0, 0xBB, 9);
     if s1 != Some(4) || s2 != Some(4) {
         __test_signal_reset();
         return TestResult::Fail("standard signal coalesce inflated the queue depth");
@@ -771,7 +769,7 @@ fn smoke_userspace_sigqueue_depth_rt_queue_vs_std_coalesce() -> TestResult {
     let r2 = take_sigqueue_info(TASK, SIGRT);
     let r3 = take_sigqueue_info(TASK, SIGRT);
     let r4 = take_sigqueue_info(TASK, SIGRT);
-    // The standard signal yields exactly one instance: the latest payload.
+    // The standard signal yields exactly one instance: the first payload.
     let std_taken = take_sigqueue_info(TASK, SIGSTD);
     let std_more = take_sigqueue_info(TASK, SIGSTD);
     __test_signal_reset();
@@ -783,8 +781,8 @@ fn smoke_userspace_sigqueue_depth_rt_queue_vs_std_coalesce() -> TestResult {
     {
         return TestResult::Fail("RT signals lost FIFO order, payload, or queued too many");
     }
-    if std_taken != Some((0, 0xBB, 9)) || std_more.is_some() {
-        return TestResult::Fail("standard signal did not coalesce to the latest payload");
+    if std_taken != Some((0, 0xAA, 9)) || std_more.is_some() {
+        return TestResult::Fail("a standard signal did not keep its first payload");
     }
     TestResult::Pass
 }
@@ -869,6 +867,7 @@ fn smoke_userspace_signal_hook_slots_round_trip() -> TestResult {
             crate::SyncFaultInfo {
                 addr: 0xBAD0,
                 bus: false,
+                pkey: None,
             },
         )
     });
@@ -1659,6 +1658,7 @@ fn smoke_userspace_sync_signal_si_addr_from_payload() -> TestResult {
         SyncFaultInfo {
             addr: fake_cr2,
             bus: false,
+            pkey: None,
         },
     );
     let si_addr = ctx.last_si_addr;
@@ -1792,6 +1792,7 @@ fn smoke_userspace_file_fault_bus_delivers_sigbus() -> TestResult {
         SyncFaultInfo {
             addr: fake_cr2,
             bus: true,
+            pkey: None,
         },
     );
     let si_addr = ctx.last_si_addr;

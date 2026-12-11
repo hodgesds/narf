@@ -52,6 +52,8 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, O
 use narf_lib::cputime::exclusive_span;
 use narf_lib::percpu::MAX_CPUS;
 
+use crate::pelt::{Busy, Load, Tracker, QUEUES};
+
 /// Context of the code a CPU is executing (low bits of a context word).
 const CTX_USER: usize = 0;
 const CTX_SYSTEM: usize = 1;
@@ -135,8 +137,16 @@ pub struct TaskCputime {
     /// the CPU while it could have gone on (`nivcsw`).
     voluntary_switches: AtomicU64,
     involuntary_switches: AtomicU64,
-    /// It left its CPU while it could have gone on, and has not run since.
-    left_runnable: AtomicBool,
+    /// Page faults that were resolved for it without reading a page
+    /// (`min_flt`), and with (`maj_flt`).
+    minor_faults: AtomicU64,
+    major_faults: AtomicU64,
+    /// What it did lately, and how it left its last CPU.
+    load: Tracker,
+    /// It has a policy that Linux tracks the load of: not a real-time one.
+    fair: AtomicBool,
+    /// Then, how much it counts ([`crate::pelt::nice_weight`]).
+    weight: AtomicU32,
     /// Dispatches on another CPU than the one before (`se.nr_migrations`).
     migrations: AtomicU64,
     /// When it last came to a CPU, in TSC cycles (`se.exec_start`).
@@ -187,7 +197,11 @@ impl TaskCputime {
             dispatches: AtomicU64::new(0),
             voluntary_switches: AtomicU64::new(0),
             involuntary_switches: AtomicU64::new(0),
-            left_runnable: AtomicBool::new(false),
+            minor_faults: AtomicU64::new(0),
+            major_faults: AtomicU64::new(0),
+            load: Tracker::new(),
+            fair: AtomicBool::new(true),
+            weight: AtomicU32::new(crate::pelt::nice_weight(0)),
             migrations: AtomicU64::new(0),
             exec_start_cycles: AtomicU64::new(0),
             vruntime_cycles: AtomicU64::new(0),
@@ -196,9 +210,18 @@ impl TaskCputime {
         }
     }
 
-    /// Charge `cycles` of waiting-to-run to this task (`sched_info_arrive`).
+    /// A new task's, of whoever runs on this CPU (`sched_fork`).
+    pub(crate) fn new_child() -> Self {
+        let child = Self::new();
+        masked(|| child.load.start(&QUEUES[this_cpu()]));
+        child
+    }
+
+    /// Charge `cycles` of waiting-to-run to this task (`sched_info_arrive`),
+    /// before it comes to the CPU.
     #[inline]
     pub(crate) fn note_run_delay(&self, cycles: u64) {
+        self.load.note_wait(cycles);
         if cycles != 0 {
             self.run_delay_cycles.fetch_add(cycles, Ordering::Relaxed);
         }
@@ -216,29 +239,54 @@ impl TaskCputime {
         self.exec_start_cycles.store(now, Ordering::Relaxed);
     }
 
-    /// The task leaves its CPU, and `runnable` says whether it would have gone
-    /// on. `__schedule` takes `nvcsw` for a task with a sleeping `prev_state`,
+    /// The task leaves its CPU at cycle `now`, and `runnable` says whether it
+    /// would have gone on. `__schedule` takes `nvcsw` for a task with a sleeping `prev_state`,
     /// and `nivcsw` for one that stays `TASK_RUNNING`, also after
     /// `sched_yield`. The second is counted once somebody else had the CPU.
     #[inline]
-    pub(crate) fn note_depart(&self, runnable: bool) {
-        self.left_runnable.store(runnable, Ordering::Relaxed);
+    pub(crate) fn note_depart(&self, runnable: bool, now: u64) {
+        self.load.depart(runnable, now, &QUEUES[this_cpu()]);
         if !runnable {
             self.voluntary_switches.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// The task comes to a CPU. `switched` is `prev != next`: another task, or
-    /// the idle loop, was the last to have that CPU.
+    /// The task comes to `cpu` at cycle `now`. `switched` is `prev != next`:
+    /// another task, or the idle loop, was the last to have that CPU. `excluded`
+    /// is the CPU's time so far that was no task's, in cycles.
     #[inline]
-    fn note_arrive(&self, switched: bool) {
-        if !self.left_runnable.load(Ordering::Relaxed) {
-            return;
-        }
-        self.left_runnable.store(false, Ordering::Relaxed);
-        if switched {
+    fn note_arrive(&self, switched: bool, now: u64, cpu: usize, excluded: u64) {
+        let weight = self.fair_weight();
+        QUEUES[cpu].run(now, excluded, weight.map_or(Busy::Other, Busy::Fair));
+        if switched && self.load.left_runnable() {
             self.involuntary_switches.fetch_add(1, Ordering::Relaxed);
         }
+        self.load
+            .arrive(now, self.folded().total_ns(), weight, &QUEUES, cpu);
+    }
+
+    #[inline]
+    fn fair_weight(&self) -> Option<u32> {
+        let fair = self.fair.load(Ordering::Relaxed);
+        fair.then(|| self.weight.load(Ordering::Relaxed))
+    }
+
+    /// What the task did lately (`se.avg`).
+    pub fn load(&self) -> Load {
+        let fair = self.fair.load(Ordering::Relaxed);
+        self.load.read(self.sample().total_ns(), fair, &QUEUES)
+    }
+
+    /// Whether the task has a policy that Linux tracks the load of: not a
+    /// real-time or deadline one.
+    pub fn set_fair(&self, fair: bool) {
+        self.fair.store(fair, Ordering::Relaxed);
+    }
+
+    /// How much a fair task counts among the others on its CPU: its
+    /// [`crate::pelt::nice_weight`], or [`crate::pelt::IDLE_POLICY_WEIGHT`].
+    pub fn set_weight(&self, weight: u32) {
+        self.weight.store(weight, Ordering::Relaxed);
     }
 
     /// `(nvcsw, nivcsw)`.
@@ -246,6 +294,25 @@ impl TaskCputime {
         (
             self.voluntary_switches.load(Ordering::Relaxed),
             self.involuntary_switches.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Page faults of the task were resolved.
+    #[inline]
+    pub fn count_faults(&self, major: bool, count: u64) {
+        let faults = if major {
+            &self.major_faults
+        } else {
+            &self.minor_faults
+        };
+        faults.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// `(min_flt, maj_flt)`.
+    pub fn faults(&self) -> (u64, u64) {
+        (
+            self.minor_faults.load(Ordering::Relaxed),
+            self.major_faults.load(Ordering::Relaxed),
         )
     }
 
@@ -380,6 +447,12 @@ impl TaskCputime {
     pub fn __test_reset(&self) {
         self.utime_ns.store(0, Ordering::Relaxed);
         self.stime_ns.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Drop for TaskCputime {
+    fn drop(&mut self) {
+        self.load.leave(self.folded().total_ns(), &QUEUES);
     }
 }
 
@@ -600,6 +673,24 @@ fn fold(cell: &CpuCell, cpu: usize, now: u64) -> ContextWord {
     cur
 }
 
+/// The time of a CPU that the spans folded so far leave out: that of interrupts
+/// and what the host took.
+#[inline]
+fn excluded_cycles(cell: &CpuCell) -> u64 {
+    let irq = cell.irq_stamp.load(Ordering::Relaxed);
+    irq.wrapping_add(cell.steal_taken.load(Ordering::Relaxed))
+}
+
+/// The periodic tick of this CPU, whatever it interrupted: bring the averages of
+/// its queue up to date, with the frequency that it had since the last one.
+pub(crate) fn load_tick() {
+    masked(|| {
+        let cpu = this_cpu();
+        let scale = crate::pelt::measured_frequency(cpu);
+        QUEUES[cpu].tick(narf_time::now_cycles(), excluded_cycles(&CELLS[cpu]), scale);
+    });
+}
+
 /// Fold the open span and install the context `next(previous)` returns.
 /// Returns the previous context word.
 ///
@@ -641,7 +732,7 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
             unsafe { (*task).cpu.store(cpu as u32, Ordering::Release) };
             let switched = task as usize != cell.last_switched.load(Ordering::Relaxed);
             // SAFETY: caller contract — `task` is live while installed.
-            unsafe { (*task).note_arrive(switched) };
+            unsafe { (*task).note_arrive(switched, now, cpu, excluded_cycles(cell)) };
             // Speculative Store Bypass follows the task (Linux
             // `__switch_to_xtra` -> `__speculation_ctrl_update`, TIF_SSBD).
             // A task comes to run on this CPU only by having its identity
@@ -664,6 +755,9 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
                     (*task).ssbd.load(Ordering::Relaxed),
                 );
             }
+        }
+        if new & CTX_MASK == CTX_IDLE {
+            QUEUES[cpu].run(now, excluded_cycles(cell), Busy::Idle);
         }
         let identity = match new & CTX_MASK {
             CTX_IDLE => IDLE_IDENTITY,

@@ -2225,6 +2225,8 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // address IS mapped, so this is SIGBUS/BUS_ADRERR for the user, not
     // SIGSEGV, and never a stack-growth candidate.
     let mut file_fault_bus = false;
+    // The protection key that the access violated.
+    let mut refusing_key = None;
     if frame.vector == 14 {
         // Count the fault for the faulting task: the per-CPU total moves
         // here (every #PF, kernel or user — the existing shape), and any
@@ -2319,6 +2321,18 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             }
         }
 
+        // Linux `access_error`: a protection key is looked at before
+        // anything is mapped for the access. The register is still the
+        // interrupted program's.
+        const PF_I: u64 = 1 << 4;
+        if cr2_in_user_half && ec & PF_I == 0 && narf_arch::x86_64::pku::enabled() {
+            // SAFETY: CPL0, and CR4.PKE is set.
+            let pkru = unsafe { narf_arch::x86_64::pku::read() };
+            refusing_key = narf_userspace::active_user_as().and_then(|aspace| {
+                aspace.refusing_key(narf_memory::VirtAddr::new(cr2), ec & PF_W != 0, pkru)
+            });
+        }
+
         // Demand paging: P=0 means the page wasn't mapped at fault
         // time. Two cases get serviced through the active user AS's
         // lazy region table:
@@ -2334,13 +2348,10 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         // Falls through to stack-grow / COW / panic on any error so
         // the existing diagnostic still fires for genuine bugs.
         let p_clear = (ec & PF_P) == 0;
-        if p_clear && (from_user || cr2_in_user_half) {
+        if refusing_key.is_none() && p_clear && (from_user || cr2_in_user_half) {
             if from_user && narf_userspace::handlers::handle_numa_hint_fault(cr2) {
                 // A NUMA hinting fault heals without I/O: a minor fault.
-                narf_lib::perf::note_sw_event(
-                    narf_userspace::handlers::current_task_id(),
-                    narf_lib::perf::SW_PAGE_FAULTS_MIN,
-                );
+                narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
                 return;
             }
             if let Some(as_arc) = narf_userspace::active_user_as() {
@@ -2427,9 +2438,9 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     .is_ok()
                     {
                         // Stack growth heals without I/O: a minor fault.
-                        narf_lib::perf::note_sw_event(
+                        narf_lib::kstat::account_fault(
                             narf_userspace::handlers::current_task_id(),
-                            narf_lib::perf::SW_PAGE_FAULTS_MIN,
+                            false,
                         );
                         return;
                     }
@@ -2447,7 +2458,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         // accidentally COW-resolve a fault on its own pages.
         const USER_CANONICAL_END: u64 = 0x0000_8000_0000_0000;
         let cr2_is_user = cr2 < USER_CANONICAL_END;
-        if (ec & (PF_P | PF_W)) == (PF_P | PF_W) && cr2_is_user {
+        if refusing_key.is_none() && (ec & (PF_P | PF_W)) == (PF_P | PF_W) && cr2_is_user {
             if let Some(as_arc) = narf_userspace::active_user_as() {
                 let v = narf_memory::VirtAddr::new(cr2);
                 // SAFETY: low-4-GiB identity map is live, frame
@@ -2464,9 +2475,9 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
                     if remap_ok {
                         // A COW split heals without I/O: a minor fault.
-                        narf_lib::perf::note_sw_event(
+                        narf_lib::kstat::account_fault(
                             narf_userspace::handlers::current_task_id(),
-                            narf_lib::perf::SW_PAGE_FAULTS_MIN,
+                            false,
                         );
                         return;
                     }
@@ -2569,6 +2580,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             let info = narf_userspace::SyncFaultInfo {
                 addr,
                 bus: vector == 14 && file_fault_bus,
+                pkey: refusing_key,
             };
             let mut ctx = X86TrapContext::from_int80(frame);
             if hook(&mut ctx, vector, info) {
@@ -3180,6 +3192,7 @@ impl<'a> TrapContext for X86TrapContext<'a> {
             // SAFETY: CPL=0 with CR4.OSFXSR/OSXSAVE set (boot-validated); the
             // interrupted task's FPU state is live after materialization.
             let fp = unsafe { narf_arch::x86_64::sigframe::capture() };
+            let keys = narf_arch::x86_64::pku::HandlerKeys::open();
 
             let uctx = UContext {
                 // `frame_uc_flags`: SS is saved, strict-restore on 64-bit,
@@ -3247,6 +3260,7 @@ impl<'a> TrapContext for X86TrapContext<'a> {
             if !delivered {
                 return false;
             }
+            keys.enter_handler();
 
             self.frame.rsp = new_rsp;
             self.frame.rdi = params.signum as u64;
@@ -3764,6 +3778,7 @@ fn smoke_x86_64_sa_restart_rewinds_saved_rip() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -3828,6 +3843,7 @@ fn smoke_x86_64_int80_restart_pending_frame_reloads_eax_or_is_eintr() -> TestRes
             si_addr: 0,
             si_value: 0,
             si_pid: 0,
+            si_uid: 0,
         };
         let mut ctx = X86TrapContext::from_int80_ia32(&mut frame);
         // What a handler may leave behind before it parks.
@@ -3906,6 +3922,7 @@ fn smoke_x86_64_deliver_signal_refuses_unbacked_user_stack() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
     let mut ctx = X86TrapContext::from_int80(&mut frame);
     let refused = !ctx.deliver_signal(&params);
@@ -3983,6 +4000,7 @@ fn smoke_x86_64_sa_restart_clear_does_not_rewind() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -4023,6 +4041,7 @@ fn smoke_x86_64_sa_restart_non_restartable_syscall() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -4064,6 +4083,7 @@ fn smoke_x86_64_sa_onstack_uses_altstack_top() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -4127,6 +4147,7 @@ fn smoke_x86_64_rt_sigframe_linux_layout() -> TestResult {
         si_addr: 0x1234_5000,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
     let mut ctx = X86TrapContext::from_int80(&mut frame);
     if !ctx.deliver_signal(&params) {
@@ -4182,6 +4203,7 @@ fn smoke_x86_64_sa_onstack_no_altstack_falls_back() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -4223,6 +4245,7 @@ fn smoke_x86_64_sa_siginfo_sets_three_args() -> TestResult {
         si_addr: 0xBAD_AAAA,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -4325,6 +4348,7 @@ fn smoke_x86_64_rt_fpstate_saved_and_restored() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
     let mut ctx = X86TrapContext::from_int80(&mut frame);
     if !ctx.deliver_signal(&params) {
@@ -4424,6 +4448,7 @@ fn smoke_x86_64_rt_frame_preserves_ymm_upper() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
     let mut ctx = X86TrapContext::from_int80(&mut frame);
     if !ctx.deliver_signal(&params) {
@@ -4477,6 +4502,7 @@ fn smoke_x86_64_sigreturn_rejects_bad_xstate_header() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
     let mut ctx = X86TrapContext::from_int80(&mut frame);
     if !ctx.deliver_signal(&params) {
@@ -4529,6 +4555,7 @@ fn smoke_x86_64_sigreturn_restores_arithmetic_rflags() -> TestResult {
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
     let mut ctx = X86TrapContext::from_int80(&mut frame);
     if !ctx.deliver_signal(&params) {

@@ -13,6 +13,87 @@ use core::sync::atomic::{compiler_fence, Ordering};
 
 use super::{cpuid::Features, cr};
 
+/// The PKRU of a new program and of a signal handler (`init_pkru_value`):
+/// no access through any key but 0.
+pub const INIT: u32 = 0x5555_5554;
+
+/// `PKEY_DISABLE_ACCESS` and `PKEY_DISABLE_WRITE`, as bits of a key's two in
+/// PKRU.
+pub const DISABLE_ACCESS: u32 = 1;
+pub const DISABLE_WRITE: u32 = 2;
+
+/// `__pkru_allows_pkey`. Fetches are never restricted.
+pub const fn allows(pkru: u32, key: u8, write: bool) -> bool {
+    let denies = if write {
+        DISABLE_ACCESS | DISABLE_WRITE
+    } else {
+        DISABLE_ACCESS
+    };
+    pkru >> (key as u32 * 2) & denies == 0
+}
+
+/// `pkru` with the two bits of `key` set to `rights`.
+pub const fn with_rights(pkru: u32, key: u8, rights: u32) -> u32 {
+    let shift = key as u32 * 2;
+    pkru & !(3 << shift) | (rights & 3) << shift
+}
+
+/// Give the current task `rights` through `key` (`arch_set_user_pkey_access`).
+/// `false` without protection keys.
+pub fn set_current_rights(key: u8, rights: u32) -> bool {
+    if !enabled() {
+        return false;
+    }
+    // SAFETY: kernel code, and CR4.PKE is set. The register follows the current
+    // task: a switch between the two saves and restores it.
+    unsafe { write(with_rights(read(), key, rights)) };
+    true
+}
+
+/// The switch from an interrupted program's PKRU to its signal handler's
+/// (`sig_prepare_pkru`, `fpu__clear_user_states`).
+///
+/// The signal frame goes to a stack that the interrupted code may have no
+/// access to, so all keys are open while this lives. Take the interrupted
+/// register state first: it has the PKRU that sigreturn restores.
+#[derive(Debug)]
+pub struct HandlerKeys {
+    interrupted: Option<u32>,
+}
+
+impl HandlerKeys {
+    pub fn open() -> Self {
+        let interrupted = enabled().then(|| {
+            // SAFETY: kernel code, and CR4.PKE is set on this CPU. The value is
+            // the current task's, whose return to user mode this is.
+            unsafe {
+                let pkru = read();
+                write(0);
+                pkru
+            }
+        });
+        Self { interrupted }
+    }
+
+    /// The frame is written, and the handler runs next. Without this the
+    /// interrupted program keeps what it had.
+    pub fn enter_handler(mut self) {
+        if self.interrupted.is_some() {
+            self.interrupted = Some(INIT);
+        }
+    }
+}
+
+impl Drop for HandlerKeys {
+    fn drop(&mut self) {
+        if let Some(pkru) = self.interrupted {
+            // SAFETY: as in `open`, on the same CPU: the return path of a trap
+            // does not sleep while it writes a signal frame.
+            unsafe { write(pkru) };
+        }
+    }
+}
+
 /// Whether the current CPU advertises user protection keys.
 #[inline]
 pub fn supported() -> bool {

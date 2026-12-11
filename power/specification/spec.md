@@ -297,6 +297,15 @@ readers never read MSRs or wait for another CPU. Workers
 cover CPUs online at startup; bringing a later hotplugged CPU into telemetry
 is not implemented yet.
 
+`freq_invariance::install()` tells the scheduler's load averages how fast each CPU
+ran (`narf_scheduler::pelt::set_frequency_hook`). In its tick a CPU reads its own
+APERF and MPERF, with interrupts masked, and reports their ratio to that of the
+highest frequency (Linux `arch_scale_freq_tick`). That one is the turbo frequency
+for four cores on Intel, or the base frequency without turbo (`no_turbo`). On AMD it
+is the middle between the nominal and the highest one, from CAP1 or from `_CPC`.
+Where this is not known, and on aarch64, every CPU counts as at its highest
+frequency. So it does, for good, after a read that failed or made no sense.
+
 Each logical CPU has a directory at `/sys/devices/system/cpu/cpufreq/policyN`.
 The `cpuN/cpufreq` symlink resolves to the same directory. It carries
 the measured frequency and the Linux cpufreq policy controls, registered by

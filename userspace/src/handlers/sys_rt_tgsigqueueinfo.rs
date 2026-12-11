@@ -61,8 +61,8 @@ pub(crate) fn sys_rt_tgsigqueueinfo(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ESRCH));
         return;
     }
-    if sig > 64 {
-        ctx.set_return(errno_ret(EINVAL));
+    if let Err(errno) = check_kill_permission(caller, sig, target) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     if sig == 0 {

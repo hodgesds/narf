@@ -22,6 +22,12 @@ pub struct KillHooks {
     pub current: fn() -> u64,
     /// Whether task `id` has a fatal signal pending.
     pub pending: fn(u64) -> bool,
+    /// Whether task `id` has any signal pending that it would take now
+    /// (`signal_pending`).
+    pub interrupted: fn(u64) -> bool,
+    /// Task `id` is about to sleep in a wait that any signal ends
+    /// (`TASK_INTERRUPTIBLE`).
+    pub interruptible: fn(u64),
     /// Wake `waker` when task `id` is sent a signal.
     pub arm: fn(u64, Waker),
     /// Forget the waker [`KillHooks::arm`] registered for task `id`.
@@ -85,11 +91,63 @@ pub fn current_killed() -> bool {
 /// `future`, ended early (`None`) if the calling task is sent SIGKILL while
 /// it waits. Only for waits that hold nothing a give-up would strand.
 pub fn killable<F: Future>(future: F) -> Killable<F> {
-    let task = hooks().map_or(0, |h| (h.current)());
     Killable {
         inner: future,
-        task,
-        armed: false,
+        signals: SignalWatch::new(),
+    }
+}
+
+/// The signals of the calling task, for a future that waits on its behalf.
+#[derive(Debug)]
+pub(crate) struct SignalWatch {
+    task: u64,
+    armed: bool,
+}
+
+impl SignalWatch {
+    pub(crate) fn new() -> Self {
+        Self {
+            task: current_task(),
+            armed: false,
+        }
+    }
+
+    /// Wake `waker` when the task is sent a signal. Look for one after this,
+    /// not before.
+    pub(crate) fn arm(&mut self, waker: &Waker) {
+        if let (Some(h), true) = (hooks(), self.task != 0) {
+            (h.arm)(self.task, waker.clone());
+            self.armed = true;
+        }
+    }
+
+    fn ask(&self, what: impl FnOnce(&KillHooks) -> fn(u64) -> bool) -> bool {
+        self.task != 0 && hooks().is_some_and(|h| what(h)(self.task))
+    }
+
+    /// `fatal_signal_pending`.
+    pub(crate) fn killed(&self) -> bool {
+        self.ask(|h| h.pending)
+    }
+
+    /// `signal_pending`.
+    pub(crate) fn interrupted(&self) -> bool {
+        self.killed() || self.ask(|h| h.interrupted)
+    }
+
+    /// The task sleeps now, and any signal ends that.
+    pub(crate) fn sleep_interruptible(&self) {
+        if let (Some(h), true) = (hooks(), self.task != 0) {
+            (h.interruptible)(self.task);
+        }
+    }
+}
+
+impl Drop for SignalWatch {
+    fn drop(&mut self) {
+        if let (Some(h), true) = (hooks(), self.armed) {
+            (h.disarm)(self.task);
+        }
     }
 }
 
@@ -97,8 +155,7 @@ pub fn killable<F: Future>(future: F) -> Killable<F> {
 #[derive(Debug)]
 pub struct Killable<F> {
     inner: F,
-    task: u64,
-    armed: bool,
+    signals: SignalWatch,
 }
 
 impl<F: Future> Future for Killable<F> {
@@ -112,24 +169,10 @@ impl<F: Future> Future for Killable<F> {
         if let Poll::Ready(out) = inner.poll(cx) {
             return Poll::Ready(Some(out));
         }
-        let (Some(h), true) = (hooks(), this.task != 0) else {
-            return Poll::Pending;
-        };
-        (h.arm)(this.task, cx.waker().clone());
-        this.armed = true;
-        if (h.pending)(this.task) {
+        this.signals.arm(cx.waker());
+        if this.signals.killed() {
             return Poll::Ready(None);
         }
         Poll::Pending
-    }
-}
-
-impl<F> Drop for Killable<F> {
-    fn drop(&mut self) {
-        if self.armed {
-            if let Some(h) = hooks() {
-                (h.disarm)(self.task);
-            }
-        }
     }
 }

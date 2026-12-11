@@ -423,6 +423,9 @@ pub struct SigDeliveryParams {
     /// `si_addr` for fault codes (`si_code > 0`). 0 when unknown.
     /// For a timer's signal it is the timer id (`si_timerid`).
     pub si_pid: u32,
+    /// `si_uid`, the real user id of whoever `si_pid` is, where the siginfo has
+    /// the two ([`SiginfoLayout::has_ids`]).
+    pub si_uid: u32,
     /// `si_value` (the `sigval` union) for queued signals
     /// (`rt_sigqueueinfo` / `sigqueue`) and a timer's (`sigev_value`).
     /// 0 for everything else. The arch
@@ -454,9 +457,19 @@ impl SigDeliveryParams {
         let mut info = [0u8; 128];
         info[0..4].copy_from_slice(&(self.signum as i32).to_ne_bytes());
         info[8..12].copy_from_slice(&self.si_code.to_ne_bytes());
-        match siginfo_layout(self.signum, self.si_code) {
+        let layout = siginfo_layout(self.signum, self.si_code);
+        if layout.has_ids() {
+            info[16..20].copy_from_slice(&self.si_pid.to_ne_bytes());
+            info[20..24].copy_from_slice(&self.si_uid.to_ne_bytes());
+        }
+        match layout {
             SiginfoLayout::Fault => {
                 info[16..24].copy_from_slice(&self.si_addr.to_ne_bytes());
+            }
+            // si_pkey @32 after the address. It comes in `si_value`.
+            SiginfoLayout::FaultPkuerr => {
+                info[16..24].copy_from_slice(&self.si_addr.to_ne_bytes());
+                info[32..36].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
             }
             // SIL_SYS: si_call_addr @16, si_syscall (int) @24, si_arch @28,
             // and the filter's data in si_errno @4. The delivery hook carries
@@ -472,18 +485,13 @@ impl SigDeliveryParams {
                 info[16..24].copy_from_slice(&self.si_addr.to_ne_bytes());
                 info[24..28].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
             }
-            // si_pid @16, si_uid @20 (0), si_status @24.
+            // si_status @24 after the ids.
             SiginfoLayout::Chld => {
-                info[16..20].copy_from_slice(&self.si_pid.to_ne_bytes());
                 info[24..28].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
             }
-            // SIL_KILL: si_pid @16, si_uid @20.
-            SiginfoLayout::Kill => {
-                info[16..20].copy_from_slice(&self.si_pid.to_ne_bytes());
-            }
-            // SIL_RT: si_pid @16, si_uid @20, si_value @24.
+            SiginfoLayout::Kill => {}
+            // si_value @24 after the ids.
             SiginfoLayout::Rt => {
-                info[16..20].copy_from_slice(&self.si_pid.to_ne_bytes());
                 info[24..32].copy_from_slice(&self.si_value.to_ne_bytes());
             }
             // SIL_TIMER: si_tid @16, si_overrun @20, si_value @24. The overrun
@@ -502,6 +510,7 @@ impl SigDeliveryParams {
     /// of the `siginfo_layout` union into their fixed `ssi_*` slots.
     pub fn signalfd_siginfo_bytes(&self) -> [u8; 128] {
         const PID: usize = 12;
+        const UID: usize = 16;
         const FD: usize = 20;
         const TID: usize = 24;
         const BAND: usize = 28;
@@ -514,12 +523,14 @@ impl SigDeliveryParams {
         let mut ssi = [0u8; 128];
         ssi[0..4].copy_from_slice(&self.signum.to_ne_bytes());
         ssi[8..12].copy_from_slice(&self.si_code.to_ne_bytes());
-        match siginfo_layout(self.signum, self.si_code) {
-            SiginfoLayout::Kill => {
-                ssi[PID..PID + 4].copy_from_slice(&self.si_pid.to_ne_bytes());
-            }
+        let layout = siginfo_layout(self.signum, self.si_code);
+        if layout.has_ids() {
+            ssi[PID..PID + 4].copy_from_slice(&self.si_pid.to_ne_bytes());
+            ssi[UID..UID + 4].copy_from_slice(&self.si_uid.to_ne_bytes());
+        }
+        match layout {
+            SiginfoLayout::Kill => {}
             SiginfoLayout::Rt => {
-                ssi[PID..PID + 4].copy_from_slice(&self.si_pid.to_ne_bytes());
                 ssi[INT..INT + 4].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
                 ssi[PTR..PTR + 8].copy_from_slice(&self.si_value.to_ne_bytes());
             }
@@ -534,10 +545,9 @@ impl SigDeliveryParams {
                 ssi[FD..FD + 4].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
             }
             SiginfoLayout::Chld => {
-                ssi[PID..PID + 4].copy_from_slice(&self.si_pid.to_ne_bytes());
                 ssi[STATUS..STATUS + 4].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
             }
-            SiginfoLayout::Fault => {
+            SiginfoLayout::Fault | SiginfoLayout::FaultPkuerr => {
                 ssi[ADDR..ADDR + 8].copy_from_slice(&self.si_addr.to_ne_bytes());
             }
             SiginfoLayout::Sys => {
@@ -561,9 +571,17 @@ pub enum SiginfoLayout {
     Timer,
     Poll,
     Fault,
+    FaultPkuerr,
     Chld,
     Rt,
     Sys,
+}
+
+impl SiginfoLayout {
+    /// `has_si_pid_and_uid`.
+    pub const fn has_ids(self) -> bool {
+        matches!(self, Self::Kill | Self::Chld | Self::Rt)
+    }
 }
 
 /// Linux `siginfo_layout` (kernel/signal.c). A positive `si_code` below
@@ -581,12 +599,14 @@ pub fn siginfo_layout(signum: u32, si_code: i32) -> SiginfoLayout {
     if si_code > SI_USER && si_code < SI_KERNEL {
         // (layout, NSIG* limit) per sig_sicodes[].
         let specific = match signum {
-            4 => Some((SiginfoLayout::Fault, 11)),  // SIGILL, NSIGILL
-            5 => Some((SiginfoLayout::Fault, 6)),   // SIGTRAP, NSIGTRAP
-            7 => Some((SiginfoLayout::Fault, 5)),   // SIGBUS, NSIGBUS
-            8 => Some((SiginfoLayout::Fault, 15)),  // SIGFPE, NSIGFPE
-            11 => Some((SiginfoLayout::Fault, 10)), // SIGSEGV, NSIGSEGV
-            17 => Some((SiginfoLayout::Chld, 6)),   // SIGCHLD, NSIGCHLD
+            4 => Some((SiginfoLayout::Fault, 11)), // SIGILL, NSIGILL
+            5 => Some((SiginfoLayout::Fault, 6)),  // SIGTRAP, NSIGTRAP
+            7 => Some((SiginfoLayout::Fault, 5)),  // SIGBUS, NSIGBUS
+            8 => Some((SiginfoLayout::Fault, 15)), // SIGFPE, NSIGFPE
+            // SIGSEGV: SEGV_PKUERR, NSIGSEGV
+            11 if si_code == 4 => Some((SiginfoLayout::FaultPkuerr, 4)),
+            11 => Some((SiginfoLayout::Fault, 10)),
+            17 => Some((SiginfoLayout::Chld, 6)), // SIGCHLD, NSIGCHLD
             29 => Some((SiginfoLayout::Poll, NSIGPOLL)),
             31 => Some((SiginfoLayout::Sys, 2)), // SIGSYS, NSIGSYS
             _ => None,
@@ -5368,6 +5388,7 @@ mod sigframe {
             // SAFETY: CPL=0 with CR4.OSFXSR/OSXSAVE set; FPU ownership was
             // materialized just above.
             let fp = unsafe { layout::capture() };
+            let keys = narf_arch::x86_64::pku::HandlerKeys::open();
 
             let uctx = UContext {
                 // `frame_uc_flags`.
@@ -5432,6 +5453,7 @@ mod sigframe {
             if !ok {
                 return false;
             }
+            keys.enter_handler();
 
             state.rsp = new_rsp;
             state.rdi = params.signum as u64;

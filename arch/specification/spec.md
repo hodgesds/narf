@@ -317,6 +317,17 @@ pub unsafe fn x86_64::pku::enable_current_cpu() -> bool;
 pub unsafe fn x86_64::pku::read() -> u32;
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn x86_64::pku::write(value: u32);
+/// The PKRU of a new program and of a signal handler: only key 0 is open.
+#[cfg(target_arch = "x86_64")]
+pub const x86_64::pku::INIT: u32 = 0x5555_5554;
+#[cfg(target_arch = "x86_64")]
+pub const fn x86_64::pku::allows(pkru: u32, key: u8, write: bool) -> bool;
+#[cfg(target_arch = "x86_64")]
+pub const fn x86_64::pku::with_rights(pkru: u32, key: u8, rights: u32) -> u32;
+/// All keys are open from `open` until `enter_handler`, which leaves `INIT`, or
+/// until it is dropped, which restores the interrupted program's value.
+#[cfg(target_arch = "x86_64")]
+pub struct x86_64::pku::HandlerKeys;
 
 /// Process PCIDs are independent of the PKS/PCID domain backend. Boot calls
 /// `enable_pcide` on every CPU, then closes the global gate after SMP discovery.
@@ -573,6 +584,19 @@ pub fn pmu::update_sampling_period(counter: &pmu::PmuCounter, period: u64);
 pub fn pmu::last_overflow_period(cpu: usize, counter: usize) -> u64; // counter = sample slot
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn pmu::handle_sampling_overflow_slots() -> u32; // GP bits 0-7, fixed N bit 8+N
+// The RDPMC index of a live counter (Linux `hwc->event_base_rdpmc`, and
+// `INTEL_PMC_FIXED_RDPMC_METRICS` for a PERF_METRICS field): GP N = N, fixed
+// N = N | 1 << 30, metrics = 1 << 30 | 1 << 29.
+#[cfg(target_arch = "x86_64")]
+pub const fn pmu::rdpmc_index(counter: &pmu::PmuCounter) -> u32;
+// Linux `perf_clear_dirty_counters`: `release` marks the counter it frees
+// dirty (`cpuc->dirty`); this zeroes the dirty counters of the current CPU no
+// event holds now. CPL0, interrupts masked.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn pmu::clear_dirty_counters();
+// CR4.PCE (bit 8): RDPMC legal at CPL3.
+#[cfg(target_arch = "x86_64")]
+pub const x86_64::cr::CR4_PCE: u64;
 
 // x86_64 hybrid core PMUs (Linux intel/core.c). pmu_hybrid: CorePmu
 // {Cpu, Core, Atom}, Topology/topology(), ResolveError, CounterClass,

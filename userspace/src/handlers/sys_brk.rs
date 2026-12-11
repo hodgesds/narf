@@ -55,19 +55,31 @@ fn brk_core_limited(
     bypass_memlock_limit: bool,
 ) -> u64 {
     let (arena_base, arena_top) = brk_arena(as_ref);
+    let before = as_ref.brk_top().max(arena_base);
     let mut lazy_pages = alloc::vec::Vec::new();
     loop {
-        match as_ref.update_brk_limited(
-            VirtAddr::new(arena_base),
-            arena_top,
-            new_break,
-            lazy_pages,
-            data_limit_bytes,
-            address_space_limit_bytes,
-            memlock_limit_bytes,
-            bypass_memlock_limit,
-        ) {
-            narf_memory::BrkUpdateResult::Complete(value) => return value,
+        let update = |lazy_pages| {
+            as_ref.update_brk_limited(
+                VirtAddr::new(arena_base),
+                arena_top,
+                new_break,
+                lazy_pages,
+                data_limit_bytes,
+                address_space_limit_bytes,
+                memlock_limit_bytes,
+                bypass_memlock_limit,
+            )
+        };
+        let result = if new_break >= arena_base && new_break < as_ref.brk_top() {
+            brk_shrink(as_ref, new_break, || update(lazy_pages))
+        } else {
+            update(lazy_pages)
+        };
+        match result {
+            narf_memory::BrkUpdateResult::Complete(value) => {
+                brk_policies(as_ref, before, value);
+                return value;
+            }
             narf_memory::BrkUpdateResult::NeedPages(page_count) => {
                 // Allocate only inert lazy descriptors and do it outside the
                 // IRQ-safe VMA transaction. A CLONE_VM peer may have changed
@@ -81,6 +93,48 @@ fn brk_core_limited(
             }
         }
     }
+}
+
+/// The range policies a moved break leaves: a shrink's unmapped tail took
+/// its VMAs' policies with it, and growth is a new VMA without one (it
+/// merges into a heap VMA only if that has none either, `is_mergeable_vma`).
+fn brk_policies(as_ref: &AddressSpace, before: u64, after: u64) {
+    let page_end = |brk: u64| brk.saturating_add(0xFFF) & !0xFFF;
+    let (low, high) = (page_end(before.min(after)), page_end(before.max(after)));
+    if low < high {
+        drop_mbind_range(as_ref.identity(), low, high - low);
+    }
+}
+
+/// A `brk` shrink, which Linux makes with `do_vmi_align_munmap` of
+/// `[PAGE_ALIGN(brk), PAGE_ALIGN(mm->brk))` under `mmap_write_lock`: a
+/// mapping there whose `vm_ops->may_split` refuses (`perf_mmap_may_split`)
+/// and that the range cuts fails the call, which leaves the break where it
+/// was; one wholly inside is unmapped and closed. The address space makes
+/// the unmap in its own VMA transaction, so the check and the unmap hold
+/// [`crate::mapped_file::with_unsplittable_lock`] instead, and the closed
+/// mappings' owner rows go after it.
+fn brk_shrink(
+    as_ref: &AddressSpace,
+    new_break: u64,
+    update: impl FnOnce() -> narf_memory::BrkUpdateResult,
+) -> narf_memory::BrkUpdateResult {
+    let id = as_ref.identity();
+    crate::mapped_file::with_unsplittable_lock(id, || {
+        let current = as_ref.brk_top();
+        let new_end = new_break.saturating_add(0xFFF) & !0xFFF;
+        let old_end = current.saturating_add(0xFFF) & !0xFFF;
+        let unmaps = new_break < current && new_end < old_end;
+        if unmaps && crate::mapped_file::split_refused(id, new_end, old_end) {
+            return narf_memory::BrkUpdateResult::Complete(current);
+        }
+        let result = update();
+        if unmaps && matches!(result, narf_memory::BrkUpdateResult::Complete(value) if value == new_break)
+        {
+            crate::mapped_file::retire_unsplittable_within(id, new_end, old_end);
+        }
+        result
+    })
 }
 
 pub(crate) fn sys_brk(ctx: &mut dyn TrapContext) {
