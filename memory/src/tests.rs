@@ -15183,9 +15183,9 @@ kernel_test_in!(
     smoke_memory_mlock_hole_preserves_linux_prefix_effect
 );
 
-/// Linux marks a covered PROT_NONE VMA locked but does not attempt to fault
-/// inaccessible pages during the eager population pass. The operation
-/// succeeds and the backing stays lazy until permissions later allow access.
+/// Linux marks a covered PROT_NONE VMA locked but does not fault its pages
+/// (`populate_vma_page_range`: "we've never faulted in PROT_NONE pages"). The
+/// call then fails (ENOMEM), and the backing stays lazy.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn smoke_memory_mlock_prot_none_locks_without_population() -> TestResult {
     use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
@@ -15207,9 +15207,9 @@ fn smoke_memory_mlock_prot_none_locks_without_population() -> TestResult {
         core::mem::forget(a);
         return TestResult::Fail("map_region failed");
     }
-    if a.mlock_range(VirtAddr::new(base), 0x1000).is_err() {
+    if a.mlock_range(VirtAddr::new(base), 0x1000) != Err(crate::AddressSpaceError::Unmapped) {
         core::mem::forget(a);
-        return TestResult::Fail("covered PROT_NONE mlock failed");
+        return TestResult::Fail("mlock did not report the PROT_NONE mapping");
     }
     let locked_lazy = a
         .regions_snapshot()
