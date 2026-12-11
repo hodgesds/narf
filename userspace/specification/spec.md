@@ -1667,6 +1667,20 @@ in `2^-shift` ns, Linux's shifted `xtime_nsec`) — and the counter's
 `raw_mult`/`raw_shift` (56/60),
 republished on every NTP re-anchor (`steer::set_vsyscall_notifier`), and the
 vDSO reads the counter inside its seqlock section.
+A periodic timer's expiry does not restart it, so that a program asking for a
+period shorter than the interrupt takes cannot hold a CPU there. A timerfd
+restarts when it is read or queried (`timerfd_gettime`), a POSIX timer or
+ITIMER_REAL when its signal is taken from the pending set, by delivery,
+`sigtimedwait`, signalfd or a tracer; the periods that passed are added to the
+expiry count or overrun. Any path that takes a pending signal therefore tells
+`posix_timer::signal_dequeued`, and any that drops one tells
+`signal_discarded`, after clearing the bit and with no signal table locked. A
+POSIX timer whose signal is ignored stops until the disposition changes. NARF
+keeps one pending bit per signal where Linux queues an entry per timer, so
+taking a signal restarts every timer that raised it. A SIGEV_NONE timer never
+interrupts. `execve` deletes the process's POSIX timers and drops the signals
+they raised, unless another sender or ITIMER_REAL raised the same one;
+`setitimer` timers carry over.
 The scheduling-policy syscalls (`sched_setscheduler`, `sched_setparam`,
 `sched_setattr`, getters and `sched_rr_get_interval`) publish accepted policy,
 nice, RT priority and custom fair slice to the live scheduler before committing

@@ -882,16 +882,16 @@ fn smoke_userspace_signal_hook_slots_round_trip() -> TestResult {
 kernel_test_in!("userspace", smoke_userspace_signal_hook_slots_round_trip);
 
 // Preemptive-signals wave: the ITIMER_REAL IRQ fast path. A one-shot
-// past its deadline reports due once then disarms; a periodic one
-// re-arms to a future deadline so the slow sleep-pump can't double-fire
-// it. This is what makes a CPU-bound task's `setitimer(ITIMER_REAL)`
+// past its deadline reports due once then disarms; a periodic one reports
+// due once and waits for its SIGALRM to be taken before it runs again. This is what makes a CPU-bound task's `setitimer(ITIMER_REAL)`
 // fire without the task ever parking.
 #[cfg(not(feature = "user-mode-e2e"))]
 fn smoke_userspace_itimer_real_check_due_irq_fires_and_rearms() -> TestResult {
     use crate::posix_timer::{
         __test_arm_itimer_real, __test_itimer_real_next_fire, __test_reset,
-        itimer_real_check_due_irq,
+        __test_signal_dequeued_at, itimer_real_check_due_irq,
     };
+    const SIGALRM: u32 = 14;
     __test_reset();
     let task = 0x1772_1772_u64;
     let now = 1_000_000_000_u64; // arbitrary monotonic point (1 s)
@@ -911,14 +911,19 @@ fn smoke_userspace_itimer_real_check_due_irq_fires_and_rearms() -> TestResult {
         return TestResult::Fail("disarmed one-shot reported due again");
     }
 
-    // Periodic (100 ms): past deadline fires once and re-arms to a
-    // future deadline; it must NOT report due again before that deadline.
+    // Periodic (100 ms): past deadline fires once, and taking its SIGALRM
+    // re-arms it to a future deadline; it must NOT report due before that.
     let interval = 100_000_000_u64;
     __test_arm_itimer_real(task, now - 1, interval);
     if !itimer_real_check_due_irq(task, now) {
         __test_reset();
         return TestResult::Fail("periodic past deadline not reported due");
     }
+    if itimer_real_check_due_irq(task, now + interval) {
+        __test_reset();
+        return TestResult::Fail("a periodic timer ran on with its SIGALRM still pending");
+    }
+    __test_signal_dequeued_at(task, SIGALRM, now);
     if __test_itimer_real_next_fire(task) <= now {
         __test_reset();
         return TestResult::Fail("periodic timer did not re-arm to a future deadline");

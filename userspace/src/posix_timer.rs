@@ -18,10 +18,21 @@
 //! MONOTONIC base (`signal_struct::real_timer`, callback `it_real_fn`). Both
 //! callbacks run in hard-IRQ context on the CPU whose base holds the timer:
 //! they take only IRQ-safe locks, raise the signal through the alloc-free
-//! path on pending rows seeded when the timer was armed, and restart a
-//! periodic timer at its next deadline.
+//! path on pending rows seeded when the timer was armed, and never restart
+//! the timer.
 //!
-//! Lock order: `TIMERS` / `ITIMERS` / `IT_REAL_NODES` → hrtimer base lock.
+//! A periodic timer restarts when its signal is taken
+//! ([`signal_dequeued`], Linux `posixtimer_deliver_signal` and
+//! `posixtimer_rearm_itimer`), which "prevents a DoS with small increments in
+//! the high resolution timer case" (`kernel/time/itimer.c`): a callback that
+//! restarted it kept its CPU in hard IRQ for as long as the interval was
+//! shorter than the callback. While the signal is blocked or ignored the
+//! timer does not run at all; the periods that pass are counted as overrun
+//! when it restarts.
+//!
+//! Lock order: `IT_REAL_NODES` → `ITIMERS`, and `TIMERS` / `ITIMERS` /
+//! `IT_REAL_NODES` → hrtimer base lock. No signal-table lock is taken with
+//! one of them held.
 //! No hrtimer is cancelled-and-waited (`hrtimer_cancel`, also run by
 //! [`KTimer`]'s `Drop`) with one of those locks held: a callback may be
 //! waiting for it.
@@ -124,7 +135,42 @@ fn timer_id_arg(raw: u64) -> Option<u32> {
     (id <= TIMER_ID_MAX).then_some(id)
 }
 
-/// One armed POSIX timer.
+/// `enum posix_timer_state`, and the one further place a periodic timer can
+/// be: on its process's `ignored_posix_timers` list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    /// Not running. A SIGEV_NONE timer is never anything else.
+    Disarmed,
+    /// Its hrtimer runs.
+    Armed,
+    /// Periodic and expired. Not running until its signal is taken.
+    RequeuePending,
+    /// As `RequeuePending`, but the signal was discarded because the process
+    /// ignores it. A disposition that no longer does raises it again
+    /// ([`signal_unignored`]).
+    Ignored,
+}
+
+/// Timers with [`PosixTimer::raised`] set and in [`Status::Ignored`]: whether
+/// taking or ignoring a signal, or installing a handler, has a timer to look
+/// for. Only [`PosixTimer::set_raised`] and [`PosixTimer::set_status`] change
+/// them.
+static RAISED: AtomicU64 = AtomicU64::new(0);
+static IGNORED: AtomicU64 = AtomicU64::new(0);
+
+/// `hrtimer_forward` on a stored deadline: the whole `interval`s from
+/// `deadline` that bring it after `now`, and the deadline there. `(0,
+/// deadline)` if it is still ahead.
+pub(crate) fn forward(deadline: u64, interval: u64, now: u64) -> (u64, u64) {
+    if interval == 0 || now < deadline {
+        return (0, deadline);
+    }
+    let periods = ((now - deadline) / interval).saturating_add(1);
+    let next = deadline.saturating_add(interval.saturating_mul(periods));
+    (periods, next)
+}
+
+/// One POSIX timer.
 #[derive(Debug)]
 struct PosixTimer {
     /// Task the expiry signal is delivered to.
@@ -152,25 +198,30 @@ struct PosixTimer {
     clock: ClockId,
     /// The timer's hrtimer (`k_itimer::it.real.timer`).
     node: Box<KTimer>,
-    /// Signum to raise on expiry (SIGEV_SIGNAL); 0 = SIGEV_NONE.
+    /// Signum to raise on expiry (SIGEV_SIGNAL); 0 = SIGEV_NONE, whose
+    /// hrtimer never runs: only `timer_gettime` looks at its time.
     signum: u32,
-    /// Absolute deadline in `clock` (ns) for the next fire; 0 = disarmed.
+    /// Pending set `signum` is raised in: `target`'s own, or its thread
+    /// group's shared one.
+    key: u64,
+    status: Status,
+    /// The timer raised its signal and nobody has taken it since. Always set
+    /// in [`Status::RequeuePending`].
+    raised: bool,
+    /// Absolute deadline in `clock` (ns) for the next fire; 0 = disarmed. The
+    /// deadline that expired while the timer waits to restart.
     next_fire_ns: u64,
     /// Re-arm interval in ns; 0 = one-shot.
     interval_ns: u64,
-    /// Extra expiries accumulated since the last signal was queued for this
-    /// timer — Linux's `k_itimer::it_overrun`.
-    ///
-    /// POSIX collapses a burst of missed expiries into ONE signal plus a
-    /// count, so this counts the ones the signal stands in for. Linux bases
-    /// it at `-1LL` and adds the full forward count; NARF adds `fires - 1`
-    /// from zero, which is the same number without the negative base.
-    overrun: u32,
-    /// The overrun of the signal most recently queued for this timer —
+    /// Periods the deadline was moved forward by since the last signal was
+    /// taken — Linux's `k_itimer::it_overrun`, which starts at `-1LL`
+    /// because the first of them is the expiry the signal itself reports.
+    overrun: u64,
+    /// The overrun of the signal most recently taken for this timer —
     /// Linux's `k_itimer::it_overrun_last`, and what `timer_getoverrun(2)`
     /// reports.
     ///
-    /// `posix_timer_queue_signal` latches one into the other:
+    /// `__posixtimer_deliver_signal` latches one into the other:
     ///
     /// ```text
     /// timr->it_overrun_last = timr->it_overrun;
@@ -181,7 +232,98 @@ struct PosixTimer {
     /// across deliveries, rather than "how many expiries did the signal I
     /// just handled stand for" — which is the question the syscall answers,
     /// and the only one a handler can act on.
-    overrun_last: u32,
+    overrun_last: u64,
+}
+
+impl PosixTimer {
+    fn set_status(&mut self, status: Status) {
+        match (self.status == Status::Ignored, status == Status::Ignored) {
+            (false, true) => _ = IGNORED.fetch_add(1, Ordering::Release),
+            (true, false) => _ = IGNORED.fetch_sub(1, Ordering::Release),
+            _ => {}
+        }
+        self.status = status;
+    }
+
+    fn set_raised(&mut self, raised: bool) {
+        match (self.raised, raised) {
+            (false, true) => _ = RAISED.fetch_add(1, Ordering::Release),
+            (true, false) => _ = RAISED.fetch_sub(1, Ordering::Release),
+            _ => {}
+        }
+        self.raised = raised;
+    }
+
+    /// `common_timer_set`: the new value replaces whatever the timer was
+    /// doing. A signal already pending for the old one is still delivered,
+    /// as Linux did until 6.12; it no longer restarts the timer.
+    fn set(&mut self, next_fire_ns: u64, interval_ns: u64) {
+        self.next_fire_ns = next_fire_ns;
+        self.interval_ns = if next_fire_ns == 0 { 0 } else { interval_ns };
+        // `timr->it_overrun_last = 0; timr->it_overrun = -1LL;` — a
+        // getoverrun after a settime cannot report the previous arming's.
+        self.overrun = 0;
+        self.overrun_last = 0;
+        // `common_hrtimer_arm` starts no timer for SIGEV_NONE.
+        let runs = next_fire_ns != 0 && self.signum != 0;
+        self.set_status(if runs {
+            Status::Armed
+        } else {
+            Status::Disarmed
+        });
+        self.node.program(if runs { next_fire_ns } else { 0 });
+    }
+
+    /// The timer expired: what it becomes (`posix_timer_queue_signal`). The
+    /// caller raises the signal.
+    fn expire(&mut self) {
+        self.set_raised(true);
+        if self.interval_ns == 0 {
+            self.next_fire_ns = 0;
+            self.set_status(Status::Disarmed);
+        } else {
+            self.set_status(Status::RequeuePending);
+        }
+    }
+
+    /// Move a periodic deadline that has passed after `now`.
+    fn forward(&mut self, now: u64) {
+        let (periods, next) = forward(self.next_fire_ns, self.interval_ns, now);
+        self.overrun = self.overrun.saturating_add(periods);
+        self.next_fire_ns = next;
+    }
+
+    /// `__posixtimer_deliver_signal`: the signal was taken, so restart the
+    /// timer and latch the overrun the signal stood in for.
+    fn restart(&mut self, now: u64) {
+        self.forward(now);
+        self.overrun_last = self.overrun.saturating_sub(1);
+        self.overrun = 0;
+        self.set_status(Status::Armed);
+        self.node.program(self.next_fire_ns);
+    }
+
+    /// `common_timer_get`: `(remaining, interval)` at `now`.
+    fn remaining(&mut self, now: u64) -> (u64, u64) {
+        if self.next_fire_ns == 0 {
+            return (0, 0);
+        }
+        if self.interval_ns != 0 && self.status != Status::Armed {
+            self.forward(now);
+        }
+        let left = self.next_fire_ns.saturating_sub(now);
+        // An expired one-shot SIGEV_NONE timer reports 0. One that is yet to
+        // raise its signal must not: 0 means disarmed.
+        let least = u64::from(self.signum != 0);
+        (left.max(least), self.interval_ns)
+    }
+}
+
+impl Drop for PosixTimer {
+    fn drop(&mut self) {
+        self.set_status(Status::Disarmed);
+        self.set_raised(false);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -193,7 +335,68 @@ struct TimerTable {
     by_id: BTreeMap<u32, PosixTimer>,
 }
 
-static TIMERS: IrqSafeSpinLock<Option<BTreeMap<u64, TimerTable>>> = IrqSafeSpinLock::new(None);
+#[derive(Debug, Default)]
+struct Timers {
+    /// By creating task.
+    tables: BTreeMap<u64, TimerTable>,
+    /// `(pending set, signum)` → the `(task, timerid)`s that raise it, for
+    /// the taker of a signal to find them. Entries are added and removed with
+    /// the timer, so the expiry path never allocates.
+    by_signal: BTreeMap<(u64, u32), Vec<(u64, u32)>>,
+}
+
+impl Timers {
+    fn get_mut(&mut self, task: u64, id: u32) -> Option<&mut PosixTimer> {
+        self.tables.get_mut(&task)?.by_id.get_mut(&id)
+    }
+
+    fn insert(&mut self, task: u64, id: u32, timer: PosixTimer) {
+        if timer.signum != 0 {
+            self.by_signal
+                .entry((timer.key, timer.signum))
+                .or_default()
+                .push((task, id));
+        }
+        self.tables.entry(task).or_default().by_id.insert(id, timer);
+    }
+
+    /// Unhash a timer. Drop it after the lock: its hrtimer is cancelled then,
+    /// which may wait for the callback.
+    fn remove(&mut self, task: u64, id: u32) -> Option<PosixTimer> {
+        let timer = self.tables.get_mut(&task)?.by_id.remove(&id)?;
+        let signal = (timer.key, timer.signum);
+        if let Some(ids) = self.by_signal.get_mut(&signal) {
+            ids.retain(|&entry| entry != (task, id));
+            if ids.is_empty() {
+                self.by_signal.remove(&signal);
+            }
+        }
+        Some(timer)
+    }
+
+    /// [`Self::remove`] every timer `task` created.
+    fn remove_task(&mut self, task: u64) -> Vec<PosixTimer> {
+        let ids: Vec<u32> = match self.tables.get(&task) {
+            Some(table) => table.by_id.keys().copied().collect(),
+            None => return Vec::new(),
+        };
+        let gone = ids.iter().filter_map(|&id| self.remove(task, id)).collect();
+        self.tables.remove(&task);
+        gone
+    }
+
+    /// Run `f` on every timer raising `signum` in pending set `key`.
+    fn for_signal(&mut self, key: u64, signum: u32, mut f: impl FnMut(&mut PosixTimer)) {
+        let Self { tables, by_signal } = self;
+        for (task, id) in by_signal.get(&(key, signum)).into_iter().flatten() {
+            if let Some(timer) = tables.get_mut(task).and_then(|t| t.by_id.get_mut(id)) {
+                f(timer);
+            }
+        }
+    }
+}
+
+static TIMERS: IrqSafeSpinLock<Option<Timers>> = IrqSafeSpinLock::new(None);
 
 /// The hrtimer behind one POSIX timer (`id`) or one task's ITIMER_REAL
 /// (`id == ITIMER_REAL_ID`). Boxed so it keeps its address while the table
@@ -277,65 +480,110 @@ fn deliver_timer_signal(target: u64, signum: u32, thread_directed: bool) {
     }
 }
 
-/// One expiry check of a POSIX timer at `now` (its clock): count missed
-/// periods into the overrun, advance or disarm, and return the signal to
-/// queue. Shared by the hrtimer callback and the test-only table walk.
-fn expire_posix_timer(t: &mut PosixTimer, now: u64) -> Option<(u64, u32, bool)> {
-    if t.next_fire_ns == 0 || now < t.next_fire_ns {
-        return None;
-    }
-    let fires = if t.interval_ns == 0 {
-        1
-    } else {
-        ((now - t.next_fire_ns) / t.interval_ns).saturating_add(1)
-    };
-    t.overrun = t.overrun.saturating_add(fires.saturating_sub(1) as u32);
-    let delivery = if t.signum != 0 {
-        // Queue one signal — POSIX collapses missed expiries into a single
-        // signal + overrun count. `posix_timer_queue_signal` latches the
-        // accumulator into `it_overrun_last` and restarts it, so the count
-        // belongs to THIS signal. A SIGEV_NONE timer (signum 0) queues
-        // nothing and keeps accumulating, as in Linux.
-        t.overrun_last = t.overrun;
-        t.overrun = 0;
-        Some((t.target, t.signum, t.thread_directed))
-    } else {
-        None
-    };
-    if t.interval_ns == 0 {
-        t.next_fire_ns = 0;
-    } else {
-        t.next_fire_ns = t
-            .next_fire_ns
-            .saturating_add(t.interval_ns.saturating_mul(fires));
-    }
-    delivery
-}
-
-/// `posix_timer_fn`: a POSIX timer's hrtimer expired (hard IRQ). The table
-/// is the source of truth: a timer re-armed or disarmed while this callback
-/// was in flight is reconciled here, never double-fired.
+/// `posix_timer_fn`: a POSIX timer's hrtimer expired (hard IRQ).
+///
+/// The hrtimer core found it due, so the clock is not read again: a wall-clock
+/// step in between would make the deadline look like the future.
 fn posix_timer_fn(t: &HrTimer) -> HrtimerRestart {
     // SAFETY: only `KTimer` nodes use this callback; `timer` is the first
     // field of the repr(C) struct.
     let k = unsafe { &*(t as *const HrTimer as *const KTimer) };
     let delivery = {
         let mut g = TIMERS.lock();
-        let Some(entry) = g
-            .as_mut()
-            .and_then(|m| m.get_mut(&k.task))
-            .and_then(|table| table.by_id.get_mut(&k.id))
-        else {
-            return HrtimerRestart::NoRestart;
-        };
-        let delivery = expire_posix_timer(entry, hrtimer::clock_now(entry.clock));
-        entry.node.program(entry.next_fire_ns);
-        delivery
+        g.as_mut()
+            .and_then(|timers| timers.get_mut(k.task, k.id))
+            // Set or disarmed while this callback waited for the lock: this
+            // expiry was the old value's, and a new one is queued already.
+            .filter(|timer| timer.status == Status::Armed && !t.is_queued())
+            .map(|timer| {
+                timer.expire();
+                (timer.target, timer.signum, timer.thread_directed)
+            })
     };
+    // After the status: whoever takes the signal must find the timer waiting
+    // to be restarted.
     if let Some((target, signum, thread_directed)) = delivery {
         deliver_timer_signal(target, signum, thread_directed);
     }
     HrtimerRestart::NoRestart
+}
+
+/// One instance of `signum` was taken from pending set `key`, whoever took it
+/// (a handler, `sigtimedwait`, a signalfd, the default action): restart the
+/// periodic timers that were waiting for that. Linux `dequeue_signal`:
+/// `posixtimer_deliver_signal`, and `posixtimer_rearm_itimer` for SIGALRM from
+/// the shared set.
+///
+/// Call it after the pending bit is cleared. A timer restarted before could
+/// expire and have its new signal cleared with the old one, and then nothing
+/// would restart it again.
+///
+/// NARF keeps one pending bit per signal where Linux queues one entry per
+/// timer, so taking it restarts every timer that shares the signal.
+pub(crate) fn signal_dequeued(key: u64, signum: u32) {
+    signal_dequeued_at(key, signum, None);
+}
+
+/// [`signal_dequeued`] at `now` on every clock, for tests; `None` reads them.
+fn signal_dequeued_at(key: u64, signum: u32, now: Option<u64>) {
+    if signum == SIGALRM && IT_REAL_RAISED.load(Ordering::Acquire) != 0 {
+        restart_it_real(key, now);
+    }
+    if RAISED.load(Ordering::Acquire) != 0 {
+        with_timers(|timers| {
+            timers.for_signal(key, signum, |timer| {
+                timer.set_raised(false);
+                if timer.status == Status::RequeuePending {
+                    timer.restart(now.unwrap_or_else(|| hrtimer::clock_now(timer.clock)));
+                }
+            });
+        });
+    }
+}
+
+/// Pending instances of `signum` in set `key` were discarded because the
+/// process ignores it, or by a stop or continue signal. A POSIX timer then
+/// waits for a disposition that does not ignore it (`posixtimer_sig_ignore`)
+/// instead of interrupting a program that would see nothing of it. ITIMER_REAL
+/// just stays stopped, as in Linux, until a SIGALRM is taken.
+pub(crate) fn signal_discarded(key: u64, signum: u32) {
+    if RAISED.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    with_timers(|timers| {
+        timers.for_signal(key, signum, |timer| {
+            timer.set_raised(false);
+            if timer.status == Status::RequeuePending {
+                timer.set_status(Status::Ignored);
+            }
+        });
+    });
+}
+
+/// A disposition that ignored `signum` no longer does: raise it again for
+/// `task`'s process's timers that expired while it did
+/// (`posixtimer_sig_unignore`).
+pub(crate) fn signal_unignored(task: u64, signum: u32) {
+    if IGNORED.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut keys = crate::handlers::live_group_members(task);
+    keys.push(crate::handlers::shared_pending_key(task));
+    let mut raise = Vec::new();
+    with_timers(|timers| {
+        for key in keys {
+            timers.for_signal(key, signum, |timer| {
+                if timer.status == Status::Ignored {
+                    timer.set_status(Status::RequeuePending);
+                    timer.set_raised(true);
+                    raise.push((timer.target, timer.thread_directed));
+                }
+            });
+        }
+    });
+    for (target, thread_directed) in raise {
+        deliver_timer_signal(target, signum, thread_directed);
+    }
 }
 
 /// Boot-time init — call once before any user task issues a
@@ -349,10 +597,9 @@ pub fn posix_timer_init() {
 pub fn __test_reset() {
     // Take the tables out under their locks and drop them after: dropping a
     // node cancels its hrtimer and may wait for a callback that needs a lock.
-    let timers = TIMERS.lock().replace(BTreeMap::new());
+    let timers = TIMERS.lock().replace(Timers::default());
     let nodes = core::mem::take(&mut *IT_REAL_NODES.lock());
-    *ITIMERS.lock() = Some(BTreeMap::new());
-    CPU_ITIMERS_ARMED.store(0, Ordering::Release);
+    with_itimers(BTreeMap::clear);
     drop(timers);
     drop(nodes);
 }
@@ -363,14 +610,51 @@ pub fn __test_reset() {
 /// `release_task_tables` teardown sweep.
 pub fn release_task_timers(task: u64) {
     // Unhash under the locks, cancel (drop) after them.
-    let table = TIMERS.lock().as_mut().and_then(|m| m.remove(&task));
+    let timers = with_timers(|timers| timers.remove_task(task));
     let node = IT_REAL_NODES.lock().remove(&task);
     if let Some(m) = ITIMERS.lock().as_mut() {
         m.remove(&task);
-        refresh_itimer_real_deadline_locked(m);
+        refresh_itimer_counts_locked(m);
     }
-    drop(table);
+    drop(timers);
     drop(node);
+}
+
+/// `begin_new_exec`: `exit_itimers` deletes the POSIX timers of `task`'s
+/// process and `flush_itimer_signals` drops what they raised. The new program
+/// knows nothing of either, and the default action of most signals would kill
+/// it. Interval timers (`setitimer`, `alarm`) carry over, as do other pending
+/// signals.
+///
+/// Linux knows a timer's queue entry by its SI_TIMER. Here a timer's signal
+/// shares its pending bit with every other sender's, so the bit stays if a
+/// sender left its siginfo or an interval timer raised it too. A signal the
+/// kernel itself raised without siginfo, on top of a pending timer signal of
+/// the same number, is dropped with it.
+pub(crate) fn exec_release_timers(task: u64) {
+    let members = crate::handlers::live_group_members(task);
+    let timers: Vec<PosixTimer> = with_timers(|timers| {
+        let each = members.iter().flat_map(|&t| timers.remove_task(t));
+        each.collect()
+    });
+    let raised: Vec<(u64, u32)> = timers
+        .iter()
+        .filter(|timer| timer.raised)
+        .map(|timer| (timer.key, timer.signum))
+        .collect();
+    // Waits for a callback that had still to raise its signal.
+    drop(timers);
+    for (key, signum) in raised {
+        let itimer = signum == SIGALRM
+            && with_itimers(|m| {
+                m.values()
+                    .map(|slots| slots[ITIMER_REAL as usize])
+                    .any(|slot| slot.raised && slot.key == key)
+            });
+        if !itimer {
+            crate::handlers::flush_timer_signal(key, signum);
+        }
+    }
 }
 
 /// Test hook — directly arm a task's ITIMER_REAL slot, bypassing the
@@ -379,13 +663,8 @@ pub fn release_task_timers(task: u64) {
 /// deterministically.
 #[doc(hidden)]
 pub fn __test_arm_itimer_real(task: u64, next_fire_ns: u64, interval_ns: u64) {
-    with_itimers(|m| {
-        let slots = m.entry(task).or_default();
-        slots[ITIMER_REAL as usize] = Itimer {
-            next_fire_ns,
-            interval_ns,
-        };
-    });
+    let slot = Itimer::new(task, next_fire_ns, interval_ns);
+    with_itimers(|m| m.entry(task).or_default()[ITIMER_REAL as usize] = slot);
 }
 
 /// Test hook — read a task's ITIMER_REAL next-fire deadline (0 = disarmed).
@@ -398,12 +677,10 @@ pub fn __test_itimer_real_next_fire(task: u64) -> u64 {
     })
 }
 
-fn with_table<R>(f: impl FnOnce(&mut BTreeMap<u64, TimerTable>) -> R) -> R {
+fn with_timers<R>(f: impl FnOnce(&mut Timers) -> R) -> R {
     // Match the interval-timer path below: the normal boot path does not call
     // `posix_timer_init`, so the first timer_create(2) must stand the table up.
-    let mut g = TIMERS.lock();
-    let m = g.get_or_insert_with(BTreeMap::new);
-    f(m)
+    f(TIMERS.lock().get_or_insert_with(Timers::default))
 }
 
 fn read_timespec(buf: &[u8; 16]) -> (i64, i64) {
@@ -670,8 +947,8 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
                 // `case SIGEV_THREAD:` validates its signo the same way
                 // (it falls through from the SIGEV_SIGNAL case), but NARF
                 // has no notify thread to spawn, so an accepted
-                // SIGEV_THREAD timer degrades to SIGEV_NONE: it arms and
-                // counts overruns, it just delivers nothing.
+                // SIGEV_THREAD timer degrades to SIGEV_NONE: it tells the
+                // time left and delivers nothing.
                 SIGEV_THREAD => {
                     if signo <= 0 || signo > SIGRTMAX {
                         ctx.set_return(err(EINVAL));
@@ -695,8 +972,13 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
     if target_task != task {
         crate::handlers::ensure_signal_pending_slot(task);
     }
-    let id = with_table(|m| {
-        let t = m.entry(task).or_default();
+    let key = if thread_directed {
+        target_task
+    } else {
+        crate::handlers::shared_pending_key(target_task)
+    };
+    let id = with_timers(|timers| {
+        let t = timers.tables.entry(task).or_default();
         // Stay inside 0..INT_MAX: `lock_timer()` refuses to look up
         // anything above it, so an id with bit 31 set would be
         // unaddressable the moment it was handed out.
@@ -706,7 +988,8 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
         }
         let id = t.next_id;
         let clock = clock_base_of(clockid);
-        t.by_id.insert(
+        timers.insert(
+            task,
             id,
             PosixTimer {
                 target: target_task,
@@ -715,6 +998,9 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
                 clock,
                 node: KTimer::new(task, id, clock, posix_timer_fn),
                 signum: effective_signum,
+                key,
+                status: Status::Disarmed,
+                raised: false,
                 next_fire_ns: 0,
                 interval_ns: 0,
                 overrun: 0,
@@ -737,7 +1023,7 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
     if unsafe { crate::handlers::copy_to_user(out_ptr, &id_bytes) }.is_err() {
         // Linux takes the `goto out` cleanup path here too — the timer is
         // unhashed and freed, so the failed id is not left live.
-        let removed = with_table(|m| m.get_mut(&task).and_then(|t| t.by_id.remove(&id)));
+        let removed = with_timers(|timers| timers.remove(task, id));
         drop(removed);
         ctx.set_return(err(EFAULT));
         return;
@@ -843,9 +1129,8 @@ pub fn sys_timer_settime(ctx: &mut dyn TrapContext) {
     // `flags & TIMER_ABSTIME`, every other bit is accepted and ignored.
     // Matching that (rather than rejecting unknown bits) is deliberate —
     // a caller passing a bit from a newer ABI must not start failing.
-    let prev = with_table(|m| {
-        let t = m.get_mut(&task)?;
-        let entry = t.by_id.get_mut(&id)?;
+    let prev = with_timers(|timers| {
+        let entry = timers.get_mut(task, id)?;
         // The value is in the timer's own clock (`common_timer_set`).
         let now = hrtimer::clock_now(entry.clock);
         let next_fire = if value_ns == 0 {
@@ -855,20 +1140,11 @@ pub fn sys_timer_settime(ctx: &mut dyn TrapContext) {
         } else {
             now.saturating_add(value_ns)
         };
-        let prev_next = entry.next_fire_ns;
-        let prev_interval = entry.interval_ns;
-        entry.next_fire_ns = next_fire;
-        entry.interval_ns = interval_ns;
-        // `common_timer_set`: `timer->it_overrun_last = 0; timer->it_overrun
-        // = -1LL;` — re-arming clears both halves, so a getoverrun after a
-        // settime cannot report a count from the previous arming.
-        entry.overrun = 0;
-        entry.overrun_last = 0;
-        // `common_hrtimer_arm`.
-        entry.node.program(next_fire);
-        Some((prev_next, prev_interval, now))
+        let prev = entry.remaining(now);
+        entry.set(next_fire, interval_ns);
+        Some(prev)
     });
-    let (prev_next, prev_interval, now) = match prev {
+    let (remaining, prev_interval) = match prev {
         Some(p) => p,
         None => {
             ctx.set_return(err(EINVAL));
@@ -877,11 +1153,6 @@ pub fn sys_timer_settime(ctx: &mut dyn TrapContext) {
     };
 
     if old_ptr != 0 {
-        let remaining = if prev_next == 0 {
-            0
-        } else {
-            prev_next.saturating_sub(now)
-        };
         let mut out = [0u8; 32];
         let (is, in_) = ns_to_timespec(prev_interval);
         let (vs, vn) = ns_to_timespec(remaining);
@@ -936,22 +1207,16 @@ pub fn sys_timer_gettime(ctx: &mut dyn TrapContext) {
         }
     };
     let task = current_task_id();
-    let snap = with_table(|m| {
-        let t = m.get(&task)?;
-        let e = t.by_id.get(&id)?;
-        Some((e.next_fire_ns, e.interval_ns, hrtimer::clock_now(e.clock)))
+    let snap = with_timers(|timers| {
+        let timer = timers.get_mut(task, id)?;
+        Some(timer.remaining(hrtimer::clock_now(timer.clock)))
     });
-    let (next, interval, now) = match snap {
+    let (remaining, interval) = match snap {
         Some(s) => s,
         None => {
             ctx.set_return(err(EINVAL));
             return;
         }
-    };
-    let remaining = if next == 0 {
-        0
-    } else {
-        next.saturating_sub(now)
     };
     let mut out = [0u8; 32];
     let (is, in_) = ns_to_timespec(interval);
@@ -1003,7 +1268,7 @@ pub fn sys_timer_delete(ctx: &mut dyn TrapContext) {
     let task = current_task_id();
     // Unhash under the table lock; the node's Drop cancels the hrtimer
     // (waiting out a running callback) after the lock is released.
-    let removed = with_table(|m| m.get_mut(&task).and_then(|t| t.by_id.remove(&id)));
+    let removed = with_timers(|timers| timers.remove(task, id));
     if removed.is_some() {
         drop(removed);
         ctx.set_return(SyscallReturn::ok(0));
@@ -1036,11 +1301,11 @@ pub fn sys_timer_delete(ctx: &mut dyn TrapContext) {
 /// would arrive in userspace as a small negative number, i.e. as an errno.
 ///
 /// Reading does not reset anything. The count is latched when the signal is
-/// queued (`posix_timer_queue_signal`) and cleared by `timer_settime`, so
-/// two reads between expiries agree — which matters because the natural use
+/// taken (`__posixtimer_deliver_signal`) and cleared by `timer_settime`, so
+/// two reads between deliveries agree — which matters because the natural use
 /// is to read it inside the handler and again afterwards.
 pub fn sys_timer_getoverrun(ctx: &mut dyn TrapContext) {
-    const INT_MAX: u32 = i32::MAX as u32;
+    const INT_MAX: u64 = i32::MAX as u64;
     let id = match timer_id_arg(ctx.args().arg0) {
         Some(id) => id,
         None => {
@@ -1049,7 +1314,7 @@ pub fn sys_timer_getoverrun(ctx: &mut dyn TrapContext) {
         }
     };
     match getoverrun(current_task_id(), id) {
-        Some(n) => ctx.set_return(SyscallReturn::ok(u64::from(n.min(INT_MAX)))),
+        Some(n) => ctx.set_return(SyscallReturn::ok(n.min(INT_MAX))),
         None => ctx.set_return(err(EINVAL)),
     }
 }
@@ -1377,7 +1642,29 @@ struct Itimer {
     next_fire_ns: u64,
     /// Re-arm interval in ns; 0 = one-shot.
     interval_ns: u64,
+    /// ITIMER_REAL: expired, and no SIGALRM has been taken since from the
+    /// process's shared set, `key`. A periodic timer is not running until
+    /// then. Counted in [`IT_REAL_RAISED`].
+    raised: bool,
+    key: u64,
 }
+
+impl Itimer {
+    /// `task`'s slot, armed. Takes the task tables' locks: call it before
+    /// taking `ITIMERS`.
+    fn new(task: u64, next_fire_ns: u64, interval_ns: u64) -> Self {
+        Self {
+            next_fire_ns,
+            interval_ns,
+            raised: false,
+            key: crate::handlers::shared_pending_key(task),
+        }
+    }
+}
+
+/// ITIMER_REAL slots with `raised` set: whether taking a SIGALRM has one to
+/// look for. Changes under the `ITIMERS` lock.
+static IT_REAL_RAISED: AtomicU64 = AtomicU64::new(0);
 
 /// Per-task `[ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF]`.
 static ITIMERS: IrqSafeSpinLock<Option<BTreeMap<u64, [Itimer; 3]>>> = IrqSafeSpinLock::new(None);
@@ -1394,41 +1681,49 @@ fn it_real_fn(t: &HrTimer) -> HrtimerRestart {
     // SAFETY: only `KTimer` nodes use this callback; `timer` is the first
     // field of the repr(C) struct.
     let k = unsafe { &*(t as *const HrTimer as *const KTimer) };
-    let now = narf_scheduler::narf_time::monotonic_ns();
-    let due = {
-        let mut g = ITIMERS.lock();
-        let Some(map) = g.as_mut() else {
-            return HrtimerRestart::NoRestart;
-        };
-        let Some(slots) = map.get_mut(&k.task) else {
-            return HrtimerRestart::NoRestart;
-        };
-        let slot = &mut slots[ITIMER_REAL as usize];
-        let due = advance_itimer(slot, now);
-        k.program(slot.next_fire_ns);
-        due
-    };
-    if due {
+    if itimer_real_check_due_irq(k.task, narf_scheduler::narf_time::monotonic_ns()) {
         deliver_timer_signal(k.task, SIGALRM, false);
     }
     HrtimerRestart::NoRestart
 }
 
-/// One ITIMER_REAL expiry check at `now`: advance a periodic slot past it,
-/// disarm a one-shot. Returns whether SIGALRM is due.
-fn advance_itimer(slot: &mut Itimer, now: u64) -> bool {
-    if slot.next_fire_ns == 0 || now < slot.next_fire_ns {
+/// One ITIMER_REAL expiry check at `now`. Returns whether SIGALRM is due. A
+/// deadline still ahead is one `setitimer` stored while the old one's callback
+/// was on its way, and has yet to program.
+fn expire_it_real(slot: &mut Itimer, now: u64) -> bool {
+    if slot.next_fire_ns == 0 || slot.raised || now < slot.next_fire_ns {
         return false;
     }
     if slot.interval_ns == 0 {
         slot.next_fire_ns = 0;
-    } else {
-        let fires = ((now - slot.next_fire_ns) / slot.interval_ns).saturating_add(1);
-        slot.next_fire_ns = slot
-            .next_fire_ns
-            .saturating_add(slot.interval_ns.saturating_mul(fires));
     }
+    slot.raised = true;
+    IT_REAL_RAISED.fetch_add(1, Ordering::Release);
     true
+}
+
+/// `posixtimer_rearm_itimer`: a SIGALRM was taken from shared pending set
+/// `key`, so restart the ITIMER_REALs that raised one there.
+fn restart_it_real(key: u64, now: Option<u64>) {
+    let now = now.unwrap_or_else(narf_scheduler::narf_time::monotonic_ns);
+    // Held across the programming, as in `program_it_real`: a `setitimer`
+    // that stores its value meanwhile programs it after this.
+    let nodes = IT_REAL_NODES.lock();
+    let mut g = ITIMERS.lock();
+    for (task, slots) in g.iter_mut().flatten() {
+        let slot = &mut slots[ITIMER_REAL as usize];
+        if slot.raised && slot.key == key {
+            slot.raised = false;
+            IT_REAL_RAISED.fetch_sub(1, Ordering::Release);
+            if slot.interval_ns == 0 {
+                continue;
+            }
+            slot.next_fire_ns = forward(slot.next_fire_ns, slot.interval_ns, now).1;
+            if let Some(node) = nodes.get(task) {
+                node.program(slot.next_fire_ns);
+            }
+        }
+    }
 }
 
 /// (Re)program `task`'s ITIMER_REAL hrtimer from its slot (`do_setitimer`).
@@ -1452,7 +1747,7 @@ fn program_it_real(task: u64) {
 /// than the next set/exit sweep and never stale-low at all.
 static CPU_ITIMERS_ARMED: AtomicU64 = AtomicU64::new(0);
 
-fn refresh_itimer_real_deadline_locked(map: &BTreeMap<u64, [Itimer; 3]>) {
+fn refresh_itimer_counts_locked(map: &BTreeMap<u64, [Itimer; 3]>) {
     let cpu_armed = map
         .values()
         .flat_map(|slots| {
@@ -1464,6 +1759,11 @@ fn refresh_itimer_real_deadline_locked(map: &BTreeMap<u64, [Itimer; 3]>) {
         .filter(|deadline| *deadline != 0)
         .count() as u64;
     CPU_ITIMERS_ARMED.store(cpu_armed, Ordering::Release);
+    let raised = map
+        .values()
+        .filter(|slots| slots[ITIMER_REAL as usize].raised)
+        .count() as u64;
+    IT_REAL_RAISED.store(raised, Ordering::Release);
 }
 
 fn with_itimers<R>(f: impl FnOnce(&mut BTreeMap<u64, [Itimer; 3]>) -> R) -> R {
@@ -1473,7 +1773,7 @@ fn with_itimers<R>(f: impl FnOnce(&mut BTreeMap<u64, [Itimer; 3]>) -> R) -> R {
     let mut g = ITIMERS.lock();
     let m = g.get_or_insert_with(BTreeMap::new);
     let result = f(m);
-    refresh_itimer_real_deadline_locked(m);
+    refresh_itimer_counts_locked(m);
     result
 }
 
@@ -1625,15 +1925,8 @@ pub fn sys_setitimer(ctx: &mut dyn TrapContext) {
     // allocation is fine): the hard-IRQ `it_real_fn` raise only ever sets a
     // bit in an existing row.
     crate::handlers::ensure_signal_pending_slot(task);
-    let prev = with_itimers(|m| {
-        let slots = m.entry(task).or_default();
-        let prev = slots[which];
-        slots[which] = Itimer {
-            next_fire_ns: next_fire,
-            interval_ns,
-        };
-        prev
-    });
+    let slot = Itimer::new(task, next_fire, interval_ns);
+    let prev = with_itimers(|m| core::mem::replace(&mut m.entry(task).or_default()[which], slot));
     if which == ITIMER_REAL as usize {
         program_it_real(task);
     }
@@ -1754,14 +2047,9 @@ pub fn sys_alarm(ctx: &mut dyn TrapContext) {
     };
 
     crate::handlers::ensure_signal_pending_slot(task);
+    let slot = Itimer::new(task, next_fire, 0);
     let prev = with_itimers(|m| {
-        let slots = m.entry(task).or_default();
-        let prev = slots[ITIMER_REAL as usize];
-        slots[ITIMER_REAL as usize] = Itimer {
-            next_fire_ns: next_fire,
-            interval_ns: 0,
-        };
-        prev
+        core::mem::replace(&mut m.entry(task).or_default()[ITIMER_REAL as usize], slot)
     });
     program_it_real(task);
 
@@ -1786,8 +2074,8 @@ pub fn sys_alarm(ctx: &mut dyn TrapContext) {
 }
 
 /// Sleep-pump half for ITIMER_REAL — collect SIGALRM deliveries for
-/// every task whose real-timer slot has expired, re-arming periodic
-/// timers. Called from `posix_timer_pump` under no lock nesting.
+/// every task whose real-timer slot has expired. Called from
+/// `posix_timer_pump` under no lock nesting.
 fn itimer_pump_collect(now: u64, deliveries: &mut Vec<(u64, u32, bool)>) {
     let mut g = ITIMERS.lock();
     let map = match g.as_mut() {
@@ -1795,7 +2083,7 @@ fn itimer_pump_collect(now: u64, deliveries: &mut Vec<(u64, u32, bool)>) {
         None => return,
     };
     for (task, slots) in map.iter_mut() {
-        if advance_itimer(&mut slots[ITIMER_REAL as usize], now) {
+        if expire_it_real(&mut slots[ITIMER_REAL as usize], now) {
             // ITIMER_REAL: process-directed.
             deliveries.push((*task, SIGALRM, false));
         }
@@ -1803,9 +2091,9 @@ fn itimer_pump_collect(now: u64, deliveries: &mut Vec<(u64, u32, bool)>) {
 }
 
 /// The ITIMER_REAL expiry step of `it_real_fn` for one task at `now`:
-/// re-arms a periodic timer / disarms a one-shot and returns whether SIGALRM
-/// is due. Alloc-free (IRQ-safe lock, no insert). Test entry point for the
-/// expiry arithmetic; the hrtimer callback is the production caller.
+/// disarms a one-shot, leaves a periodic timer to whoever takes its SIGALRM
+/// ([`signal_dequeued`]), and returns whether SIGALRM is due. Alloc-free
+/// (IRQ-safe lock, no insert).
 pub fn itimer_real_check_due_irq(task: u64, now: u64) -> bool {
     let mut g = ITIMERS.lock();
     let map = match g.as_mut() {
@@ -1813,7 +2101,7 @@ pub fn itimer_real_check_due_irq(task: u64, now: u64) -> bool {
         None => return false,
     };
     match map.get_mut(&task) {
-        Some(slots) => advance_itimer(&mut slots[ITIMER_REAL as usize], now),
+        Some(slots) => expire_it_real(&mut slots[ITIMER_REAL as usize], now),
         None => false,
     }
 }
@@ -1930,7 +2218,7 @@ fn itimer_cpu_check_due(task: u64, virt_now: u64, prof_now: u64) -> (bool, bool)
     if disarmed {
         // A one-shot just went away; republish the armed count so the
         // fast gate can drop back to a single load.
-        refresh_itimer_real_deadline_locked(map);
+        refresh_itimer_counts_locked(map);
     }
     (fire_virtual, fire_prof)
 }
@@ -1952,13 +2240,31 @@ pub fn __test_cpu_itimers_armed() -> u64 {
 /// [`itimer_cpu_tick`] against injected `__test_add_cpu_ns` time.
 #[doc(hidden)]
 pub fn __test_arm_itimer_cpu(task: u64, which: usize, next_fire_ns: u64, interval_ns: u64) {
-    with_itimers(|m| {
-        let slots = m.entry(task).or_default();
-        slots[which] = Itimer {
-            next_fire_ns,
-            interval_ns,
-        };
-    });
+    let slot = Itimer::new(task, next_fire_ns, interval_ns);
+    with_itimers(|m| m.entry(task).or_default()[which] = slot);
+}
+
+/// Test hook — `signum`, raised for `task`'s process, is taken at `now`.
+#[doc(hidden)]
+pub fn __test_signal_dequeued_at(task: u64, signum: u32, now: u64) {
+    signal_dequeued_at(crate::handlers::shared_pending_key(task), signum, Some(now));
+}
+
+/// Test hook — whether a timer's hrtimer is queued: `task`'s POSIX timer
+/// `id`, or its ITIMER_REAL for `None`.
+#[doc(hidden)]
+pub fn __test_timer_queued(task: u64, id: Option<u32>) -> bool {
+    match id {
+        Some(id) => with_timers(|timers| {
+            timers
+                .get_mut(task, id)
+                .is_some_and(|timer| timer.node.timer.is_queued())
+        }),
+        None => IT_REAL_NODES
+            .lock()
+            .get(&task)
+            .is_some_and(|node| node.timer.is_queued()),
+    }
 }
 
 /// Test hook — read a task's VIRTUAL/PROF next-fire deadline (0 = disarmed).
@@ -1967,9 +2273,8 @@ pub fn __test_itimer_cpu_next_fire(task: u64, which: usize) -> u64 {
     with_itimers(|m| m.get(&task).map(|s| s[which].next_fire_ns).unwrap_or(0))
 }
 
-/// Sleep-pump: walks every per-task timer table, fires expired
-/// signals via the existing `raise_signal_pending` path. Re-arms
-/// periodic timers. Counts missed expiries into `overrun`.
+/// Sleep-pump: walks every per-task timer table and fires expired
+/// signals via the existing `raise_signal_pending` path.
 fn posix_timer_pump() {
     // Each POSIX timer's own clock (`clock_now`), as its callback reads it;
     // ITIMER_REAL runs on the kernel's counter clock.
@@ -1996,13 +2301,11 @@ fn pump_timers(timer_now: impl Fn(ClockId) -> u64, itimer_now: u64) {
     let mut deliveries: Vec<(u64, u32, bool)> = Vec::new();
     {
         let mut g = TIMERS.lock();
-        if let Some(map) = g.as_mut() {
-            for table in map.values_mut() {
-                for t in table.by_id.values_mut() {
-                    let now = timer_now(t.clock);
-                    if let Some(d) = expire_posix_timer(t, now) {
-                        deliveries.push(d);
-                    }
+        for table in g.iter_mut().flat_map(|timers| timers.tables.values_mut()) {
+            for t in table.by_id.values_mut() {
+                if t.status == Status::Armed && timer_now(t.clock) >= t.next_fire_ns {
+                    t.expire();
+                    deliveries.push((t.target, t.signum, t.thread_directed));
                 }
             }
         }
@@ -2013,7 +2316,7 @@ fn pump_timers(timer_now: impl Fn(ClockId) -> u64, itimer_now: u64) {
     }
 }
 
-/// `timer_getoverrun(2)` — the overrun of the signal most recently queued
+/// `timer_getoverrun(2)` — the overrun of the signal most recently taken
 /// for `id`, or `None` if the task holds no such timer (the caller maps that
 /// to -EINVAL).
 ///
@@ -2029,34 +2332,8 @@ fn pump_timers(timer_now: impl Fn(ClockId) -> u64, itimer_now: u64) {
 /// Reading does NOT reset the counter. It is latched at delivery and cleared
 /// by `timer_settime`, so two reads between expiries agree — a handler that
 /// reads it twice must see the same answer.
-pub fn getoverrun(task: u64, id: u32) -> Option<u32> {
-    with_table(|m| {
-        m.get(&task)
-            .and_then(|t| t.by_id.get(&id))
-            .map(|t| t.overrun_last)
-    })
-}
-
-/// Diagnostic for the smokes — peek the live overrun accumulator (Linux's
-/// `it_overrun`, not the latched `it_overrun_last` that `timer_getoverrun`
-/// reports).
-#[doc(hidden)]
-pub fn overrun_of(task: u64, id: u32) -> Option<u32> {
-    with_table(|m| {
-        m.get(&task)
-            .and_then(|t| t.by_id.get(&id))
-            .map(|t| t.overrun)
-    })
-}
-
-/// Diagnostic for the smokes — peek the next-fire deadline.
-#[doc(hidden)]
-pub fn next_fire_of(task: u64, id: u32) -> Option<u64> {
-    with_table(|m| {
-        m.get(&task)
-            .and_then(|t| t.by_id.get(&id))
-            .map(|t| t.next_fire_ns)
-    })
+pub fn getoverrun(task: u64, id: u32) -> Option<u64> {
+    with_timers(|timers| timers.get_mut(task, id).map(|t| t.overrun_last))
 }
 
 /// Run every timer's expiry step now — for tests that call the syscall
@@ -2124,49 +2401,59 @@ narf_kernel_test::kernel_test_in!(
     smoke_itimer_real_oneshot_fires_then_disarms
 );
 
-/// Periodic ITIMER_REAL: fires at each deadline and RE-ARMS by exactly one
-/// interval; a single check that lands many intervals late catches up in one
-/// step (advances `next_fire_ns` strictly past `now`), mirroring Linux's
-/// `it_real_fn` overrun handling.
+/// Periodic ITIMER_REAL: fires once at its deadline, then waits for its
+/// SIGALRM to be taken (`posixtimer_rearm_itimer`), which moves the deadline
+/// to the first period after that instant, however many have passed.
 #[cfg(target_arch = "x86_64")]
 fn smoke_itimer_real_periodic_rearms_and_catches_up() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     let task = ITIMER_SMOKE_TASK;
-    // Periodic: first fire at 1000, interval 500.
-    __test_arm_itimer_real(task, 1000, 500);
-    if !itimer_real_check_due_irq(task, 1000) {
-        __test_arm_itimer_real(task, 0, 0);
-        return TestResult::Fail("periodic did not fire at first deadline");
-    }
-    if __test_itimer_real_next_fire(task) != 1500 {
-        __test_arm_itimer_real(task, 0, 0);
-        return TestResult::Fail("periodic did not re-arm to next interval (1500)");
-    }
-    if itimer_real_check_due_irq(task, 1400) {
-        __test_arm_itimer_real(task, 0, 0);
-        return TestResult::Fail("periodic fired before its re-armed deadline");
-    }
-    if !itimer_real_check_due_irq(task, 1600) {
-        __test_arm_itimer_real(task, 0, 0);
-        return TestResult::Fail("periodic did not fire at second deadline");
-    }
-    if __test_itimer_real_next_fire(task) != 2000 {
-        __test_arm_itimer_real(task, 0, 0);
-        return TestResult::Fail("periodic did not re-arm to 2000");
-    }
-    // Catch-up: a check far past several deadlines fires once and snaps the
-    // next deadline strictly past `now` (no re-fire storm).
-    if !itimer_real_check_due_irq(task, 10_000) {
-        __test_arm_itimer_real(task, 0, 0);
-        return TestResult::Fail("periodic did not fire on a late catch-up check");
-    }
-    let next = __test_itimer_real_next_fire(task);
-    if next <= 10_000 {
-        __test_arm_itimer_real(task, 0, 0);
-        return TestResult::Fail("catch-up left next_fire_ns at/behind now");
-    }
+    let verdict = (|| {
+        // First fire at 1000, interval 500.
+        __test_arm_itimer_real(task, 1000, 500);
+        if itimer_real_check_due_irq(task, 999) {
+            return Err("periodic fired before its deadline");
+        }
+        if !itimer_real_check_due_irq(task, 1000) {
+            return Err("periodic did not fire at first deadline");
+        }
+        if itimer_real_check_due_irq(task, 5_000) {
+            return Err("periodic fired again with its SIGALRM still pending");
+        }
+        // Another process's SIGALRM, or another signal, is not its own.
+        __test_signal_dequeued_at(task + 0x10, SIGALRM, 1100);
+        __test_signal_dequeued_at(task, SIGPROF, 1100);
+        if __test_itimer_real_next_fire(task) != 1000 {
+            return Err("a signal that was not the timer's restarted it");
+        }
+        __test_signal_dequeued_at(task, SIGALRM, 1100);
+        if __test_itimer_real_next_fire(task) != 1500 {
+            return Err("periodic did not re-arm to next interval (1500)");
+        }
+        // A second SIGALRM must not move a running timer.
+        __test_signal_dequeued_at(task, SIGALRM, 9_000);
+        if __test_itimer_real_next_fire(task) != 1500 {
+            return Err("taking a SIGALRM moved a timer that was running");
+        }
+        if itimer_real_check_due_irq(task, 1400) {
+            return Err("periodic fired before its re-armed deadline");
+        }
+        if !itimer_real_check_due_irq(task, 1600) {
+            return Err("periodic did not fire at second deadline");
+        }
+        // Taken many periods late: one signal, and the next deadline is the
+        // first one after that instant.
+        __test_signal_dequeued_at(task, SIGALRM, 10_000);
+        if __test_itimer_real_next_fire(task) != 10_500 {
+            return Err("a late SIGALRM did not re-arm to the next period after it");
+        }
+        Ok(())
+    })();
     __test_arm_itimer_real(task, 0, 0);
-    TestResult::Pass
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
 }
 #[cfg(target_arch = "x86_64")]
 narf_kernel_test::kernel_test_in!(

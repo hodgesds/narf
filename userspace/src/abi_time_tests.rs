@@ -2314,10 +2314,7 @@ kernel_test_in!(
 //
 // POSIX collapses a burst of missed expiries into ONE signal plus a count.
 // `timer_getoverrun(2)` is the only way to recover that count, so a handler
-// that must do work per expiry cannot be written without it. NARF tracked
-// the count all along — `posix_timer_pump` has always accumulated
-// `fires - 1` — and simply had no entry point to read it through, so the
-// number was computed and then discarded.
+// that must do work per expiry cannot be written without it.
 
 /// The count reported is the one the delivered signal stood in for.
 ///
@@ -2333,6 +2330,8 @@ fn smoke_abi_time_timer_getoverrun_reports_delivered_count() -> TestResult {
     // itimerspec below carries no nanosecond remainder.
     const DEADLINE_S: i64 = 1_000;
     const INTERVAL_S: i64 = 10;
+    // `make_timer` passes no sigevent, which means SIGALRM.
+    const SIGALRM: u32 = 14;
     with_setup(|| {
         let id = make_timer()?;
         // itimerspec = { interval{10,0}, value{1000,0} }, TIMER_ABSTIME.
@@ -2353,6 +2352,13 @@ fn smoke_abi_time_timer_getoverrun_reports_delivered_count() -> TestResult {
         let now =
             (DEADLINE_S as u64) * NS + 2 * (INTERVAL_S as u64) * NS + (INTERVAL_S as u64) * NS / 2;
         crate::posix_timer::__test_run_pump_at(now);
+        // The signal is only pending: the count is fixed when it is taken,
+        // so that it covers the time it was blocked for as well.
+        if call(Syscall::TimerGetoverrun.raw(), a0(id)) != Some(0) {
+            return Err("timer_getoverrun counted for a signal nobody has taken");
+        }
+        let task = crate::handlers::current_task_id();
+        crate::posix_timer::__test_signal_dequeued_at(task, SIGALRM, now);
         if call(Syscall::TimerGetoverrun.raw(), a0(id)) != Some(2) {
             return Err("timer_getoverrun did not report the two expiries the signal stood for");
         }
@@ -2381,6 +2387,320 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_time_timer_getoverrun_reports_delivered_count
 );
+
+// ── Periodic timers do not restart themselves ─────────────────────────
+//
+// Linux restarts a periodic timer when its signal is taken, so that a tiny
+// interval cannot keep a CPU in the timer interrupt
+// (`posixtimer_deliver_signal`, `posixtimer_rearm_itimer`). NARF's expiry
+// callbacks used to restart the timer. These use an interval long enough that
+// doing so fails the test instead of hanging it.
+
+const TIMER_SIGNAL: u32 = 14; // SIGALRM
+const PERIOD_NS: u64 = 1_000_000;
+
+fn timer_signal_pending() -> bool {
+    crate::signal_pending_of(FAKE_TASK) & crate::handlers::sig_bit(TIMER_SIGNAL) != 0
+}
+
+/// Let `ns` pass, expiring this CPU's timers: the harness may run with
+/// interrupts masked. Returns early once `until` holds, and whether it does.
+fn let_timers_run(ns: u64, until: impl Fn() -> bool) -> bool {
+    use narf_scheduler::narf_time::{hrtimer, monotonic_ns};
+    let end = monotonic_ns().saturating_add(ns);
+    while !until() && monotonic_ns() < end {
+        hrtimer::hrtimer_run_softirq();
+        core::hint::spin_loop();
+    }
+    until()
+}
+
+fn take_timer_signal() -> bool {
+    crate::handlers::sigwait_take(FAKE_TASK, crate::handlers::sig_bit(TIMER_SIGNAL)).is_some()
+}
+
+/// `(remaining, interval)` from `timer_gettime`.
+fn timer_left(id: u64) -> Result<(u64, u64), &'static str> {
+    let mut cur = [0u64; 4];
+    if call(Syscall::TimerGettime.raw(), a1(id, cur.as_mut_ptr() as u64)) != Some(0) {
+        return Err("timer_gettime failed");
+    }
+    Ok((
+        cur[2] * 1_000_000_000 + cur[3],
+        cur[0] * 1_000_000_000 + cur[1],
+    ))
+}
+
+fn arm_periodic(id: u64) -> Result<(), &'static str> {
+    let new = [0u64, PERIOD_NS, 0, PERIOD_NS];
+    match call(
+        Syscall::TimerSettime.raw(),
+        a3(id, 0, new.as_ptr() as u64, 0),
+    ) {
+        Some(0) => Ok(()),
+        _ => Err("timer_settime failed"),
+    }
+}
+
+fn smoke_abi_time_periodic_timer_waits_for_its_signal() -> TestResult {
+    use crate::posix_timer::__test_timer_queued as queued;
+    with_setup(|| {
+        let id = make_timer()?;
+        let running = || queued(FAKE_TASK, Some(id as u32));
+        arm_periodic(id)?;
+        if !let_timers_run(500_000_000, timer_signal_pending) {
+            return Err("the periodic timer never raised its signal");
+        }
+        if running() {
+            return Err("the expiry restarted a timer whose signal nobody has taken");
+        }
+        // The signal stays pending for many periods; `timer_gettime` reports
+        // the time to the next one all the same.
+        let_timers_run(6 * PERIOD_NS, || false);
+        let (left, interval) = timer_left(id)?;
+        if left == 0 || left > PERIOD_NS || interval != PERIOD_NS || running() {
+            return Err("timer_gettime of a timer waiting for its signal is wrong");
+        }
+        if !take_timer_signal() || timer_signal_pending() {
+            return Err("the timer's signal could not be taken");
+        }
+        if !running() && !let_timers_run(0, timer_signal_pending) {
+            return Err("taking the signal did not restart the timer");
+        }
+        if call(Syscall::TimerGetoverrun.raw(), a0(id)).is_none_or(|n| n < 5) {
+            return Err("the periods that passed were not counted as overrun");
+        }
+
+        // Discarded because it is ignored: the timer stops, and runs again
+        // once there is a handler (`posixtimer_sig_unignore`).
+        if !let_timers_run(500_000_000, timer_signal_pending) {
+            return Err("the restarted timer did not expire");
+        }
+        let install = |handler: u64| {
+            let act = [handler, 0, 0, 0];
+            let sig = u64::from(TIMER_SIGNAL);
+            call(
+                Syscall::RtSigaction.raw(),
+                a3(sig, act.as_ptr() as u64, 0, 8),
+            ) == Some(0)
+        };
+        if !install(1) {
+            return Err("cannot install SIG_IGN");
+        }
+        if let_timers_run(3 * PERIOD_NS, || timer_signal_pending() || running()) {
+            return Err("a timer kept running with its signal ignored");
+        }
+        if !install(0x40_0000) {
+            return Err("cannot install a handler");
+        }
+        if !timer_signal_pending() || running() {
+            return Err("a handler did not get the signal the timer had raised");
+        }
+        if !take_timer_signal() || !let_timers_run(500_000_000, timer_signal_pending) {
+            return Err("the timer did not run again after SIG_IGN was lifted");
+        }
+
+        // The same through signal delivery, which finds the signal ignored
+        // only when it takes it.
+        if !install(1) {
+            return Err("cannot go back to SIG_IGN");
+        }
+        arm_periodic(id)?;
+        if !let_timers_run(500_000_000, timer_signal_pending) {
+            return Err("the timer did not expire under SIG_IGN");
+        }
+        struct NoFrame(SyscallArgs);
+        impl crate::TrapContext for NoFrame {
+            fn args(&self) -> &SyscallArgs {
+                &self.0
+            }
+            fn set_return(&mut self, _: crate::SyscallReturn) {}
+            fn user_rsp(&self) -> u64 {
+                0
+            }
+            fn rip(&self) -> u64 {
+                0
+            }
+            fn set_rip(&mut self, _: u64) {}
+            fn redirect_to_kernel(&mut self, _: u64, _: u64) -> bool {
+                false
+            }
+            fn returning_to_user(&self) -> bool {
+                true
+            }
+        }
+        let mut ctx = NoFrame(SyscallArgs::default());
+        crate::default_signal_delivery(&mut ctx, crate::handlers::SYSCALL_NUM_NONE);
+        if timer_signal_pending() || running() {
+            return Err("delivery of an ignored signal restarted the timer");
+        }
+        match call(Syscall::TimerDelete.raw(), a0(id)) {
+            Some(0) => Ok(()),
+            _ => Err("timer_delete failed"),
+        }
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_time_periodic_timer_waits_for_its_signal
+);
+
+/// `common_hrtimer_arm` starts no timer for SIGEV_NONE: nobody is told of an
+/// expiry, so there is nothing to interrupt for. `timer_gettime` works the
+/// time left out.
+fn smoke_abi_time_sigev_none_timer_never_interrupts() -> TestResult {
+    use crate::posix_timer::__test_timer_queued as queued;
+    with_setup(|| {
+        let mut sigevent = [0i32; 16];
+        sigevent[2] = TIMER_SIGNAL as i32;
+        sigevent[3] = 1; // SIGEV_NONE
+        let mut id = [0i32; 1];
+        if call(
+            Syscall::TimerCreate.raw(),
+            a2(1, sigevent.as_ptr() as u64, id.as_mut_ptr() as u64),
+        ) != Some(0)
+        {
+            return Err("timer_create(SIGEV_NONE) failed");
+        }
+        let id = id[0] as u64;
+        arm_periodic(id)?;
+        if queued(FAKE_TASK, Some(id as u32)) {
+            return Err("a SIGEV_NONE timer was started");
+        }
+        let_timers_run(4 * PERIOD_NS, || false);
+        let (left, interval) = timer_left(id)?;
+        if left == 0 || left > PERIOD_NS || interval != PERIOD_NS {
+            return Err("a periodic SIGEV_NONE timer does not report its next period");
+        }
+        let once = [0u64, 0, 0, PERIOD_NS];
+        if call(
+            Syscall::TimerSettime.raw(),
+            a3(id, 0, once.as_ptr() as u64, 0),
+        ) != Some(0)
+        {
+            return Err("timer_settime failed");
+        }
+        let_timers_run(2 * PERIOD_NS, || false);
+        if timer_left(id)? != (0, 0) {
+            return Err("an expired one-shot SIGEV_NONE timer must report no time left");
+        }
+        if timer_signal_pending() {
+            return Err("a SIGEV_NONE timer raised a signal");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_time_sigev_none_timer_never_interrupts
+);
+
+/// ITIMER_REAL, as above (`posixtimer_rearm_itimer`).
+fn smoke_abi_time_periodic_itimer_real_waits_for_sigalrm() -> TestResult {
+    use crate::posix_timer::__test_timer_queued as queued;
+    with_setup(|| {
+        let itimer = |usec: u64| {
+            let new = [0u64, usec, 0, usec];
+            call(Syscall::Setitimer.raw(), a2(0, new.as_ptr() as u64, 0)) == Some(0)
+        };
+        if !itimer(PERIOD_NS / 1000) {
+            return Err("setitimer failed");
+        }
+        for _ in 0..2 {
+            if !let_timers_run(500_000_000, timer_signal_pending) {
+                return Err("ITIMER_REAL never raised SIGALRM");
+            }
+            let_timers_run(3 * PERIOD_NS, || false);
+            if queued(FAKE_TASK, None) {
+                return Err("ITIMER_REAL ran on with its SIGALRM still pending");
+            }
+            if !take_timer_signal() {
+                return Err("SIGALRM could not be taken");
+            }
+        }
+        if !itimer(0) || queued(FAKE_TASK, None) {
+            return Err("disarming ITIMER_REAL left it running");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_time_periodic_itimer_real_waits_for_sigalrm
+);
+
+/// `begin_new_exec` runs `exit_itimers` and `flush_itimer_signals`: the new
+/// program has none of the old one's POSIX timers, nor a signal from one,
+/// which by default would kill it. `setitimer` timers and signals from other
+/// senders carry over. An exec that fails changes nothing.
+fn smoke_abi_time_exec_deletes_posix_timers() -> TestResult {
+    use crate::posix_timer::__test_timer_queued as queued;
+    const SIGUSR1: u32 = 10;
+    let pending =
+        |signum: u32| crate::signal_pending_of(FAKE_TASK) & crate::handlers::sig_bit(signum) != 0;
+    let image = crate::abi_execve_pagein_tests::build_exec_elf(1, 1, 1);
+    with_memfs(
+        "/abi-exectimer",
+        "abi-exectimer",
+        &[("prog", image.as_slice())],
+        || {
+            let alarm = make_timer()?;
+            let mut sigevent = [0i32; 16];
+            sigevent[2] = SIGUSR1 as i32; // sigev_notify 0 is SIGEV_SIGNAL
+            let mut usr1 = [0i32; 1];
+            if call(
+                Syscall::TimerCreate.raw(),
+                a2(1, sigevent.as_ptr() as u64, usr1.as_mut_ptr() as u64),
+            ) != Some(0)
+            {
+                return Err("timer_create(SIGUSR1) failed");
+            }
+            arm_periodic(alarm)?;
+            arm_periodic(usr1[0] as u64)?;
+            if !let_timers_run(500_000_000, || pending(TIMER_SIGNAL) && pending(SIGUSR1)) {
+                return Err("the timers never raised their signals");
+            }
+            // Another process sends SIGUSR1 as well.
+            let shared = crate::handlers::shared_pending_key(FAKE_TASK);
+            if crate::handlers::sigqueue_store_and_raise_bit(shared, SIGUSR1, -1, 7, 1).is_none() {
+                return Err("cannot queue SIGUSR1");
+            }
+            let minute = [0u64, 0, 60, 0];
+            if call(Syscall::Setitimer.raw(), a2(0, minute.as_ptr() as u64, 0)) != Some(0) {
+                return Err("setitimer failed");
+            }
+
+            let missing = b"/abi-exectimer/missing\0";
+            let prog = b"/abi-exectimer/prog\0";
+            let exec = |path: &[u8]| call(Syscall::Execve.raw(), a2(path.as_ptr() as u64, 0, 0));
+            if exec(missing) != Some(ENOENT) {
+                return Err("exec of a missing file was not -ENOENT");
+            }
+            if timer_left(alarm).is_err() || !pending(TIMER_SIGNAL) {
+                return Err("a failed exec deleted the caller's timers");
+            }
+            // The harness has no user task to enter the new image with, so a
+            // successful exec ends in -ENOSYS.
+            if exec(prog) != Some(ENOSYS) {
+                return Err("the exec did not reach the new image");
+            }
+            if timer_left(alarm).is_ok() || timer_left(usr1[0] as u64).is_ok() {
+                return Err("a POSIX timer survived exec");
+            }
+            if pending(TIMER_SIGNAL) {
+                return Err("a deleted timer's signal reached the new program");
+            }
+            if !pending(SIGUSR1) {
+                return Err("exec dropped a signal another process had queued");
+            }
+            if !queued(FAKE_TASK, None) {
+                return Err("exec stopped ITIMER_REAL");
+            }
+            Ok(())
+        },
+    )
+}
+kernel_test_in!("syscall_abi", smoke_abi_time_exec_deletes_posix_timers);
 
 /// A timerid this task does not own is -EINVAL.
 ///

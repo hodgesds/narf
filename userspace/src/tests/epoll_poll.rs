@@ -3513,7 +3513,8 @@ fn smoke_timerfd_expiry_counts_when_its_clock_reads_early() -> TestResult {
     }
 
     // Periodic and unread: every expiry is an event, as Linux wakes the wait
-    // queue on each one even while POLL_IN is already set.
+    // queue on each one even while POLL_IN is already set. `current()`
+    // (`timerfd_gettime`) is what restarts the timer in between.
     tfd.arm(tfd.now().saturating_add(1_000_000_000), 1_000_000_000);
     tfd.__test_run_expiry();
     let Some(cell) = narf_filesystem::FileOps::readiness(&*tfd) else {
@@ -3526,7 +3527,7 @@ fn smoke_timerfd_expiry_counts_when_its_clock_reads_early() -> TestResult {
     let second = (cell.seq(), tfd.__test_expirations());
     tfd.arm(0, 0);
     if first_deadline == 0 {
-        return TestResult::Fail("a periodic timerfd was not re-armed after its expiry");
+        return TestResult::Fail("timerfd_gettime did not restart an expired periodic timerfd");
     }
     if second.0 == seq || second.1 != 2 {
         return TestResult::Fail("a further expiry of an unread periodic timerfd raised no event");
