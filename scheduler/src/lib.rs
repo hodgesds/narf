@@ -1705,9 +1705,13 @@ impl WakeCell {
     /// own timer, started no wait. A wake after this stamps for itself.
     #[inline]
     pub(crate) fn stamp_depart(&self) {
-        if self.flag.load(Ordering::Acquire) {
+        let runnable = self.flag.load(Ordering::Acquire);
+        if runnable {
             self.wake_cyc
                 .store(narf_time::now_cycles(), Ordering::Relaxed);
+        }
+        if let Some(cputime) = self.cputime.as_ref() {
+            cputime.note_depart(runnable);
         }
     }
 

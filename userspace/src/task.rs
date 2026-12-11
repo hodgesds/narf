@@ -143,16 +143,6 @@ pub struct Task {
     /// This task's read/write bytes and syscall attempts. Current-task
     /// updates borrow the published owner; remote procfs reads use atomics.
     pub(crate) io_accounting: Arc<crate::io_accounting::TaskIoCounters>,
-    /// Slices that ended because the task PARKED (`nr_voluntary_switches`).
-    voluntary_switches: AtomicU64,
-    /// Slices that ended any other way — the trap returned and the task was
-    /// still runnable (`nr_involuntary_switches`).
-    involuntary_switches: AtomicU64,
-    /// Set by the park path and consumed by the slice fold, so the fold can
-    /// tell the two counters above apart without the scheduler publishing a
-    /// per-task reason. (Reading the executor's own preemption flag would
-    /// consume it and break its QSBR decision.)
-    parked_this_slice: AtomicU32,
     /// Hung-task detector bookkeeping (Linux `last_switch_count` /
     /// `last_switch_time`): the uninterruptible-park count the detector
     /// last saw, and when it first saw it. Written only by
@@ -319,9 +309,6 @@ impl Task {
             )),
             io_accounting: io_group.join(),
             io_group,
-            voluntary_switches: AtomicU64::new(0),
-            involuntary_switches: AtomicU64::new(0),
-            parked_this_slice: AtomicU32::new(0),
             hung_last_switch_count: AtomicU64::new(0),
             hung_last_switch_ns: AtomicU64::new(0),
             fork_sequence: AtomicU64::new(0),
@@ -787,58 +774,14 @@ pub(crate) fn __test_cached_process_group(tid: u64) -> Option<(u64, u64)> {
     })
 }
 
-/// Note that the current task is parking: the slice about to end is a
-/// VOLUNTARY switch. Called from the park funnel in `user_task`, which is the
-/// only place a user task stops running while still having work to do.
-#[inline]
-pub(crate) fn note_park(tid: u64) {
-    if let Some(task) = task_get(tid) {
-        task.parked_this_slice.store(1, Ordering::Relaxed);
-    }
-}
-
-/// Fold a completed run slice into the voluntary/involuntary switch
-/// counters. Called at the slice boundary of the legacy user path, so one
-/// slice is one count.
-///
-/// The dispatch count itself (`/proc/<pid>/schedstat`'s third field) no
-/// longer lives here: it is counted at slice start by the scheduler's
-/// `stamp_slice_start`, the single choke point every dispatch path shares.
-/// This fold used to count it too, but it only runs on the legacy (non-
-/// own-stack) x86_64 poll tail, which production boots never reach — so the
-/// count stayed 0 for every live thread and schbench divided by it (#2400).
-/// The two counters below still read 0 under own-stack (same root cause,
-/// different fields); fixing them needs a dispatch-time classification hook
-/// the scheduler cannot see, and is a separate remainder.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn note_slice_end() {
-    let ptr = narf_scheduler::stackful::current_user_context().cast::<Task>();
-    if ptr.is_null() {
-        return;
-    }
-    // SAFETY: `publish_current_task` installs `Arc::as_ptr(task)` for the poll
-    // — the scheduler published this pointer for the in-flight task and keeps
-    // it pinned for the duration of the poll.
-    let task = unsafe { &*ptr };
-    if task.parked_this_slice.swap(0, Ordering::Relaxed) != 0 {
-        task.voluntary_switches.fetch_add(1, Ordering::Relaxed);
-    } else {
-        task.involuntary_switches.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 /// `(dispatches, voluntary_switches, involuntary_switches)` for `tid`:
 /// the task's slice-start count (Linux `sched_info.pcount`) and its two
 /// switch counters.
 #[inline]
 pub(crate) fn switch_counts(tid: u64) -> (u64, u64, u64) {
     task_get(tid).map_or((0, 0, 0), |task| {
-        (
-            task.cputime.dispatches(),
-            task.voluntary_switches.load(Ordering::Relaxed),
-            task.involuntary_switches.load(Ordering::Relaxed),
-        )
+        let (voluntary, involuntary) = task.cputime.switches();
+        (task.cputime.dispatches(), voluntary, involuntary)
     })
 }
 

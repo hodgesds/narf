@@ -1637,6 +1637,7 @@ impl TaskCputime {
     pub fn set_ssbd(&self, on: bool);       // Linux TIF_SSBD
     #[cfg(target_arch = "x86_64")]
     pub fn ssbd(&self) -> bool;
+    pub fn switches(&self) -> (u64, u64);   // nvcsw, nivcsw
     pub fn migrations(&self) -> u64;        // se.nr_migrations
     pub fn exec_start_ns(&self) -> u64;     // last time it came to a CPU
     pub fn vruntime_ns(&self) -> u64;       // as of its last pick
@@ -1676,6 +1677,10 @@ pub fn cputime::cputime_adjust(stime: u64, utime: u64, rtime: u64,
 - The running task is charged the same span: user spans as utime, system and
   softirq-kind dispatch spans as stime. Idle and softirq handlers that
   interrupt a task are charged to no task.
+- A task whose wake bit is clear when it leaves its CPU went to sleep, which is
+  a voluntary switch. One that could have gone on, preempted or after
+  `sched_yield`, counts an involuntary switch once another task or the idle
+  loop had that CPU, and none if it is picked again (`__schedule`).
 - Idle with `narf_lib::kstat::nr_iowait(cpu) > 0` is iowait
   (`get_cpu_iowait_time_us`).
 - `ctxt` counts changes of the task (or idle) a CPU runs (`prev != next`).

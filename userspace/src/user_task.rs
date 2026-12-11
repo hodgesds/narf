@@ -2167,9 +2167,6 @@ pub(crate) fn own_stack_park_until(completed: impl Fn() -> bool) {
         }
         // The sleep from here to the resume below is off-CPU: the scheduler's
         // CPU-time accounting stops charging this task at the switch.
-        // This slice is ending voluntarily — the task has work pending and is
-        // giving up the CPU to wait for it (`nr_voluntary_switches`).
-        crate::task::note_park(narf_scheduler::current_task_id().raw());
         // SAFETY: CPL0 on our own kernel stack, a stackful task is current.
         unsafe {
             // `/proc/<pid>/stack`: a readiness/sleep park, named by this site.
@@ -2253,7 +2250,6 @@ pub(crate) fn own_stack_wait(
         // SAFETY: the in-flight task's poller-pinned context; atomics only.
         let uc = unsafe { &*uctx };
         if in_syscall {
-            crate::task::note_park(narf_scheduler::current_task_id().raw());
             uc.park_site.store(
                 core::panic::Location::caller() as *const _ as usize,
                 Ordering::Relaxed,
@@ -4015,11 +4011,6 @@ impl core::future::Future for UserTaskFuture {
         }
 
         // The trap returned control here: this user run-slice just ended.
-        // Its CPU time was closed at the trap entry (`cputime`); what
-        // `/proc/<pid>/schedstat` and `/proc/<pid>/sched` still need from this
-        // boundary is one slice, and whether it ended because the task parked.
-        crate::task::note_slice_end();
-
         // Save this task's x87/SSE register file. The trap left the
         // user's live XMM/x87 in the hardware registers (the kernel is
         // `+soft-float` and never touches them), and the executor is
