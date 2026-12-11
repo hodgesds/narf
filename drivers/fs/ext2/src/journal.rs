@@ -1273,6 +1273,11 @@ fn check_superblock(
     if sb.maxlen() < JBD2_MIN_JOURNAL_BLOCKS || sb.maxlen() - JBD2_MIN_JOURNAL_BLOCKS < num_fc {
         return Err(JournalError::Invalid);
     }
+    // With fast commits the log proper ends at `s_maxlen - num_fc`
+    // (`j_last`), and `s_first` must lie before it too.
+    if sb.first() >= sb.maxlen() - num_fc {
+        return Err(JournalError::Invalid);
+    }
     if sb.has_csum2() && sb.has_csum3() {
         return Err(JournalError::Invalid);
     }
