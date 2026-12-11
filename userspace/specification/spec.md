@@ -2363,8 +2363,22 @@ new event's records to the ring of the event `group_fd` names, as
 `PERF_EVENT_IOC_SET_OUTPUT` would before the fd exists (its refusals are
 `EINVAL`), and `PERF_FLAG_FD_NO_GROUP` keeps the new event out of that
 event's group; `group_fd` must still be a perf event (`EBADF`).
-`PERF_FLAG_PID_CGROUP` is `EOPNOTSUPP`. A member must inherit as its leader
-does (`EINVAL`). No NARF PMU has an AUX area: `aux_output` and
+NARF has no perf cgroup, so it answers as Linux built without
+`CONFIG_CGROUP_PERF`: `PERF_FLAG_PID_CGROUP` with `pid` or `cpu` -1 is
+`EINVAL` among the attr checks, and otherwise `EINVAL` where
+`perf_cgroup_connect` runs; `PERF_SAMPLE_CGROUP` is `EINVAL`. A member must
+inherit as its leader does (`EINVAL`).
+
+Errors come in Linux's order. First what `perf_copy_attr` and the syscall
+check on the attr alone (size, reserved words, `sample_type` past
+`PERF_SAMPLE_MAX`, `read_format`, the user registers and stack, the weight
+union, `inherit_thread` without `inherit`, `remove_on_exec` with
+`enable_on_exec`, `sigtrap` without `remove_on_exec`, the sample rate, a
+period with bit 63 set). Then the descriptor is reserved
+(`get_unused_fd_flags`, `EMFILE`), and the open installs at that number;
+every later failure gives it back. Then the group fd (`EBADF`), the task
+(`ESRCH`), a leader that inherits differently, the CPU, `sigtrap` without a
+task, and what the event's PMU refuses (`perf_event_alloc`). No NARF PMU has an AUX area: `aux_output` and
 `aux_start_paused` are `EOPNOTSUPP` (`perf_event_alloc` without
 `PERF_PMU_CAP_AUX_OUTPUT`/`AUX_PAUSE`), and `aux_sample_size`, `aux_pause`
 and `aux_resume` find no AUX event to use (`perf_get_aux_event`, `EINVAL`);

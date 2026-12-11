@@ -59,6 +59,7 @@ use narf_linux_perf_uapi::{
     PERF_SAMPLE_TIME, PERF_SAMPLE_TRANSACTION, PERF_SAMPLE_WEIGHT, PERF_SAMPLE_WEIGHT_STRUCT,
     PERF_TYPE_HARDWARE, PERF_TYPE_RAW, PERF_TYPE_SOFTWARE, PERF_TYPE_TRACEPOINT,
 };
+use narf_linux_perf_uapi::{PERF_ATTR_FLAG_INHERIT_THREAD, PERF_SAMPLE_CGROUP, PERF_SAMPLE_MAX};
 #[cfg(target_arch = "aarch64")]
 use narf_linux_perf_uapi::{
     PERF_COUNT_HW_BRANCH_INSTRUCTIONS, PERF_COUNT_HW_BRANCH_MISSES, PERF_COUNT_HW_CACHE_MISSES,
@@ -6303,12 +6304,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    // Cgroup attachment needs the perf cgroup implementation. Do not silently
-    // create a differently scoped event.
-    if flags & PERF_FLAG_PID_CGROUP != 0 {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
+    let cgroup = flags & PERF_FLAG_PID_CGROUP != 0;
 
     if attr_ptr == 0 {
         ctx.set_return(errno_ret(EFAULT));
@@ -6390,67 +6386,21 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         || aux_action
             & !(PERF_AUX_ACTION_START_PAUSED | PERF_AUX_ACTION_PAUSE | PERF_AUX_ACTION_RESUME)
             != 0
-        || attr.config3 != 0
-        || attr.config4 != 0
     {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-
+    // "if (attr->sample_type & ~(PERF_SAMPLE_MAX-1)) return -EINVAL;"
+    if attr.sample_type & !(PERF_SAMPLE_MAX - 1) != 0 {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    // PERF_FORMAT_MAX.
     if attr.read_format & !PERF_FORMAT_SUPPORTED != 0 {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
 
-    // Every accepted attribute bit must have its Linux meaning. In particular,
-    // frequency mode needs a feedback controller and exclude/inherit/metadata
-    // bits need scheduler/process integration; ignoring them would fabricate
-    // compatibility.
-    // `precise_ip` (PERF_ATTR_FLAG_PRECISE_IP_MASK) is never implemented:
-    // NARF has no PEBS/IBS, and Linux rejects a precision the PMU cannot
-    // provide (x86_pmu_hw_config -> x86_pmu_max_precise) with EOPNOTSUPP.
-    let unsupported_attr_flags = attr.flags & !PERF_ATTR_IMPLEMENTED;
-    if unsupported_attr_flags != 0 {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
-
-    if attr.sample_period_or_freq != 0
-        && (attr.sample_type == 0 || attr.sample_type & !PERF_SAMPLE_SUPPORTED != 0)
-    {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
-    if attr.flags & PERF_ATTR_FLAG_FREQ != 0
-        && (attr.sample_period_or_freq == 0 || attr.sample_period_or_freq > 1_000_000)
-    {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if attr.flags & PERF_ATTR_FLAG_SAMPLE_ID_ALL != 0
-        && attr.sample_type & !PERF_SAMPLE_SUPPORTED != 0
-    {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
-    if attr.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL != 0
-        && attr.flags & PERF_ATTR_FLAG_EXCLUDE_USER != 0
-    {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if attr.flags & PERF_ATTR_FLAG_SIGTRAP != 0
-        && (pid == -1 || attr.flags & PERF_ATTR_FLAG_REMOVE_ON_EXEC == 0)
-    {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if attr.flags & PERF_ATTR_FLAG_REMOVE_ON_EXEC != 0
-        && attr.flags & PERF_ATTR_FLAG_ENABLE_ON_EXEC != 0
-    {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
     #[cfg(target_arch = "x86_64")]
     let supported_user_regs = 0x00ff_0fffu64;
     #[cfg(target_arch = "aarch64")]
@@ -6467,6 +6417,12 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(E2BIG));
         return;
     }
+    // NARF has no perf cgroup, and Linux built without CONFIG_CGROUP_PERF
+    // refuses PERF_SAMPLE_CGROUP here.
+    if attr.sample_type & PERF_SAMPLE_CGROUP != 0 {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
     // Linux overlays these two fields in a union; requesting both is
     // ambiguous and rejected by the kernel rather than serialized twice.
     if attr.sample_type & PERF_SAMPLE_WEIGHT != 0
@@ -6475,23 +6431,47 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-
-    if !is_supported_event(&attr) {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
+    if attr.flags & PERF_ATTR_FLAG_INHERIT == 0 && attr.flags & PERF_ATTR_FLAG_INHERIT_THREAD != 0 {
+        ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    // Sampling and tracepoint events stage records into per-CPU rings from
-    // IRQ context, which cannot allocate them.
-    if (attr.type_ == PERF_TYPE_TRACEPOINT || attr.sample_period_or_freq != 0)
-        && !ensure_sample_rings()
+    if attr.flags & PERF_ATTR_FLAG_REMOVE_ON_EXEC != 0
+        && attr.flags & PERF_ATTR_FLAG_ENABLE_ON_EXEC != 0
     {
-        ctx.set_return(errno_ret(ENOMEM));
+        ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    if attr.type_ == PERF_TYPE_TRACEPOINT {
-        ensure_trace_observers();
+    if attr.flags & PERF_ATTR_FLAG_SIGTRAP != 0 && attr.flags & PERF_ATTR_FLAG_REMOVE_ON_EXEC == 0 {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
     }
+
+    // perf_event_open, after perf_copy_attr: the sample rate, and a period
+    // with its top bit set.
+    if attr.flags & PERF_ATTR_FLAG_FREQ != 0 {
+        if attr.sample_period_or_freq > 1_000_000 {
+            ctx.set_return(errno_ret(EINVAL));
+            return;
+        }
+    } else if attr.sample_period_or_freq & (1 << 63) != 0 {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    // "if ((flags & PERF_FLAG_PID_CGROUP) && (pid == -1 || cpu == -1))".
+    if cgroup && (pid == -1 || cpu == -1) {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+
     let task = current_task_id();
+    // get_unused_fd_flags: the descriptor is reserved once the attr alone has
+    // passed, before any lookup, so a caller out of descriptors gets EMFILE
+    // ahead of every error below; every return below gives it back
+    // (put_unused_fd), and the open installs at this number (fd_install).
+    let Some(reservation) = fd::reserve(task) else {
+        ctx.set_return(errno_ret(EMFILE));
+        return;
+    };
     let count_kernel = attr.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL == 0;
     let count_user = attr.flags & PERF_ATTR_FLAG_EXCLUDE_USER == 0;
 
@@ -6503,43 +6483,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     // before this lookup, so a bad group fd outranks a missing task.
     // `target_pid` is the target's OUTER thread-group id, kept for the
     // sample-record rendering below.
-    let (target_task, target_pid) = if pid == -1 {
-        // A per-CPU event with no task target.
-        (u64::MAX, u64::MAX)
-    } else {
-        let found = if pid == 0 {
-            Some(task)
-        } else {
-            crate::handlers::find_task_by_vpid(task, pid)
-        };
-        let Some(target) = found else {
-            let bad_group_fd = group_fd != -1
-                && fd::with_table(task, |t| {
-                    t.get(group_fd as u32).map(|e| {
-                        e.ops
-                            .as_any()
-                            .is_some_and(|any| any.downcast_ref::<PerfEventFile>().is_some())
-                    })
-                })
-                .flatten()
-                    != Some(true);
-            ctx.set_return(errno_ret(if bad_group_fd { EBADF } else { ESRCH }));
-            return;
-        };
-        (
-            target,
-            crate::handlers::task_to_pid_raw(target).unwrap_or(target),
-        )
-    };
-
-    if cpu != -1 && (cpu < 0 || !narf_lib::smp::is_online(cpu as u32)) {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if pid == -1 && cpu == -1 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
+    //
     // The event `group_fd` names is the group leader, unless
     // PERF_FLAG_FD_NO_GROUP; with PERF_FLAG_FD_OUTPUT this event's records go
     // to its ring as if by PERF_EVENT_IOC_SET_OUTPUT.
@@ -6556,18 +6500,113 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     } else {
         None
     };
+    // With PERF_FLAG_PID_CGROUP, `pid` is the cgroup's fd and the event has
+    // no task.
+    let has_task = pid != -1 && !cgroup;
+    let (target_task, target_pid) = if !has_task {
+        // A per-CPU event with no task target.
+        (u64::MAX, u64::MAX)
+    } else {
+        let found = if pid == 0 {
+            Some(task)
+        } else {
+            crate::handlers::find_task_by_vpid(task, pid)
+        };
+        let Some(target) = found else {
+            ctx.set_return(errno_ret(ESRCH));
+            return;
+        };
+        (
+            target,
+            crate::handlers::task_to_pid_raw(target).unwrap_or(target),
+        )
+    };
     let output_event = group_file
         .as_ref()
         .filter(|_| flags & PERF_FLAG_FD_OUTPUT != 0)
         .map(Arc::clone);
     let group_file = group_file.filter(|_| flags & PERF_FLAG_FD_NO_GROUP == 0);
     // "if (task && group_leader && group_leader->attr.inherit != attr.inherit)"
-    if pid != -1
+    if has_task
         && group_file
             .as_ref()
             .and_then(as_perf_event)
             .is_some_and(|leader| (leader.attr.flags ^ attr.flags) & PERF_ATTR_FLAG_INHERIT != 0)
     {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    // perf_event_alloc: the CPU, and a sigtrap event needs a task.
+    if cpu != -1 && (cpu < 0 || !narf_lib::smp::is_online(cpu as u32)) {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    if !has_task && cpu == -1 {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    if attr.flags & PERF_ATTR_FLAG_SIGTRAP != 0 && !has_task {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    // What NARF's PMUs cannot do is refused where Linux's `perf_init_event`
+    // refuses it, after the lookups above.
+    //
+    // Every accepted attribute bit must have its Linux meaning. In particular,
+    // frequency mode needs a feedback controller and exclude/inherit/metadata
+    // bits need scheduler/process integration; ignoring them would fabricate
+    // compatibility.
+    // `precise_ip` (PERF_ATTR_FLAG_PRECISE_IP_MASK) is never implemented:
+    // NARF has no PEBS/IBS, and Linux rejects a precision the PMU cannot
+    // provide (x86_pmu_hw_config -> x86_pmu_max_precise) with EOPNOTSUPP.
+    if attr.config3 != 0 || attr.config4 != 0 {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    let unsupported_attr_flags = attr.flags & !PERF_ATTR_IMPLEMENTED;
+    if unsupported_attr_flags != 0 {
+        ctx.set_return(errno_ret(EOPNOTSUPP));
+        return;
+    }
+    if attr.sample_period_or_freq != 0
+        && (attr.sample_type == 0 || attr.sample_type & !PERF_SAMPLE_SUPPORTED != 0)
+    {
+        ctx.set_return(errno_ret(EOPNOTSUPP));
+        return;
+    }
+    if attr.flags & PERF_ATTR_FLAG_FREQ != 0 && attr.sample_period_or_freq == 0 {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    if attr.flags & PERF_ATTR_FLAG_SAMPLE_ID_ALL != 0
+        && attr.sample_type & !PERF_SAMPLE_SUPPORTED != 0
+    {
+        ctx.set_return(errno_ret(EOPNOTSUPP));
+        return;
+    }
+    if attr.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL != 0
+        && attr.flags & PERF_ATTR_FLAG_EXCLUDE_USER != 0
+    {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    if !is_supported_event(&attr) {
+        ctx.set_return(errno_ret(EOPNOTSUPP));
+        return;
+    }
+    // Sampling and tracepoint events stage records into per-CPU rings from
+    // IRQ context, which cannot allocate them.
+    if (attr.type_ == PERF_TYPE_TRACEPOINT || attr.sample_period_or_freq != 0)
+        && !ensure_sample_rings()
+    {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
+    if attr.type_ == PERF_TYPE_TRACEPOINT {
+        ensure_trace_observers();
+    }
+    // perf_cgroup_connect as Linux has it without CONFIG_CGROUP_PERF.
+    if cgroup {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
@@ -6960,8 +6999,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             return;
         }
     }
-    let fd_num_opt = fd::with_table(task, |t| {
-        let ops: Arc<dyn FileOps> = file.clone();
+    let ops: Arc<dyn FileOps> = file.clone();
+    {
         let mut registry = PERF_EVENT_REGISTRY.lock();
         // Publish registry membership and the fast-path gate as one serialized
         // transition. A sideband hook either sees zero events, or blocks on the
@@ -6985,22 +7024,19 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         if initially_enabled {
             file.enable();
         }
-        drop(registry);
-        t.open(FdEntry {
-            ops,
-            offset: 0,
-            flags: install_flags,
-            // Linux creates the perf anon inode with O_RDWR. perf record/top
-            // map the sample ring MAP_SHARED|PROT_WRITE to advance data_tail.
-            status_flags: crate::fd::O_RDWR,
-        })
-    });
-
-    if let Some(fd_num) = fd_num_opt.flatten() {
-        ctx.set_return(SyscallReturn::ok(fd_num as u64));
-    } else {
-        // The event, and with it the counter it owns, goes when `file` does.
-        ctx.set_return(errno_ret(EMFILE));
+    }
+    // fd_install. Only a table that went away with the reservation refuses
+    // it; the event, and with it the counter it owns, goes when `file` does.
+    match reservation.install(FdEntry {
+        ops,
+        offset: 0,
+        flags: install_flags,
+        // Linux creates the perf anon inode with O_RDWR. perf record/top
+        // map the sample ring MAP_SHARED|PROT_WRITE to advance data_tail.
+        status_flags: crate::fd::O_RDWR,
+    }) {
+        Some(fd_num) => ctx.set_return(SyscallReturn::ok(fd_num as u64)),
+        None => ctx.set_return(errno_ret(EMFILE)),
     }
 }
 
