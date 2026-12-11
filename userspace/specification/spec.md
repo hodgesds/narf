@@ -1485,7 +1485,11 @@ rounds `SHM_RND` addresses to `SHMLBA`, requires a non-null address for
 `SHM_REMAP`, ignores otherwise unknown attach bits, and checks the requested
 read/write/execute permission before mapping. A fixed attach rejects overlap
 with `EINVAL` unless `SHM_REMAP` is present; replacement, registration, and
-materialization maintain exact rollback and backing-lifetime accounting.
+materialization maintain exact rollback and backing-lifetime accounting. Like
+a `MAP_FIXED` `mmap`, `SHM_REMAP` retires the file-mapping owner rows (§3.2)
+of what it replaces in the same VMA transaction, and with them the lifetime
+they hold (a perf ring's last mapping closes the ring); it refuses with
+`EINVAL` to cut an unsplittable mapping in two.
 `SHM_RDONLY` and `SHM_EXEC` produce the corresponding shared VMA permissions.
 Attachments retain their original detach address across VMA splits and partial
 replacement. A single mm-level transaction serializes SysV VMA creation,

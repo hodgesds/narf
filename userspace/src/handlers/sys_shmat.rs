@@ -210,11 +210,24 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
             // registry snapshot and alias publication.
             unsafe {
                 if flg & SHM_REMAP != 0 {
-                    as_ref.replace_shared_region_locked_limited(
-                        region,
-                        false,
-                        authority.limit_bytes,
-                        authority.bypass_limit,
+                    // What SHM_REMAP replaces is unmapped as `do_mmap`'s
+                    // MAP_FIXED unmaps it: a file mapping's owner row, and
+                    // with it the lifetime it holds (a perf ring's
+                    // `perf_mmap_close`), goes with its pages.
+                    crate::mapped_file::publish_current_unowned_mapping(
+                        as_ref.identity(),
+                        base,
+                        map_len,
+                        true,
+                        || {
+                            as_ref.replace_shared_region_locked_limited(
+                                region,
+                                false,
+                                authority.limit_bytes,
+                                authority.bypass_limit,
+                            )
+                        },
+                        |()| Ok(()),
                     )?;
                 } else {
                     as_ref.map_shared_region_locked_limited(

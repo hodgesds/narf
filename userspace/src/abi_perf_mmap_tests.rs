@@ -600,3 +600,35 @@ fn smoke_abi_perf_mmap_refuses_splits() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_refuses_splits);
+
+/// `shmat(SHM_REMAP)` is `do_mmap(MAP_FIXED)`: over part of a ring it is the
+/// refused split, `EINVAL`; over the whole ring it unmaps the ring, which
+/// takes it off the event and gives its charge back.
+fn smoke_abi_perf_mmap_shm_remap() -> TestResult {
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    const SHM_REMAP: u64 = 0o40000;
+    with_perf_mmap_fixture(0, || {
+        let fd = open_ring_event()?;
+        let ring = mapped(map_ring(fd, 3, MAP_SHARED), "perf ring mmap failed")? as u64;
+        let id = call(Syscall::Shmget.raw(), a2(0, 3 * PAGE, IPC_CREAT | 0o600))
+            .filter(|id| *id >= 0)
+            .ok_or("shmget failed")? as u64;
+        let part = call(Syscall::Shmat.raw(), a2(id, ring + PAGE, SHM_REMAP));
+        let whole = call(Syscall::Shmat.raw(), a2(id, ring, SHM_REMAP));
+        let charge = expect_charge(0, 0, "SHM_REMAP over a whole ring kept its charge");
+        if whole == Some(ring as i64) {
+            let _ = call(Syscall::Shmdt.raw(), a0(ring));
+        }
+        let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if part != Some(EINVAL) {
+            return Err("SHM_REMAP cut a perf ring");
+        }
+        if whole != Some(ring as i64) {
+            return Err("SHM_REMAP over a whole perf ring failed");
+        }
+        charge
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_mmap_shm_remap);
