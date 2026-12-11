@@ -13225,7 +13225,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // spawn, on purpose). `set_tid` publishes the leader TaskId once the
         // child is spawned below; until then the `exited` flag alone drives
         // readiness, which the tiny mint→spawn window can only ever set true.
-        Some(crate::pidfd::mint_for(child_visible_pid, 0, true))
+        Some(crate::pidfd::mint_for(allocated_linux_id, 0, true))
     } else {
         None
     };
@@ -13239,7 +13239,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         let _ = writeln!(
             narf_console::Writer,
             "PIDFD-MINT child_visible_pid={}",
-            child_visible_pid
+            allocated_linux_id
         );
     }
 
@@ -13344,13 +13344,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     if flags & CLONE_CHILD_SETTID != 0 && ca.child_tid != 0 {
         pending_child.set_child_tid(ca.child_tid);
     }
-    // Only for a real process clone: for CLONE_THREAD the pidfd tracks the
-    // existing process leader, not this new thread, so leave it unresolved and
-    // let the `exited` cache drive it (unchanged from before pidfds grew a tid).
-    if !share_thread {
-        if let Some(st) = &pidfd_state {
-            st.set_tid(child_tid.raw());
-        }
+    if let Some(st) = &pidfd_state {
+        st.set_tid(child_tid.raw());
     }
 
     // Register the (visible-pid → TaskId) binding. For
@@ -13437,7 +13432,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                     ops: file,
                     offset: 0,
                     flags: crate::fd::FD_CLOEXEC,
-                    status_flags: 0,
+                    // "if (clone_flags & CLONE_THREAD) flags |= PIDFD_THREAD;"
+                    status_flags: if share_thread {
+                        crate::pidfd::PIDFD_THREAD
+                    } else {
+                        0
+                    },
                 },
             )])
         }) == Some(true);

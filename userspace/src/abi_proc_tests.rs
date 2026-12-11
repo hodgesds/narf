@@ -1626,9 +1626,9 @@ kernel_test_in!("syscall_abi", smoke_abi_proc_pidfd_send_signal_badfd);
 
 fn smoke_abi_proc_pidfd_send_signal_flags_first() -> TestResult {
     with_setup(|| {
-        // NARF supports no pidfd signal-scope flags yet. Their rejection is the
+        // Two scopes at once are none. Their rejection is the
         // syscall wrapper's first check, ahead of fd, signal, and info errors.
-        match call(Syscall::PidfdSendSignal.raw(), a3(4242, 65, u64::MAX, 1)) {
+        match call(Syscall::PidfdSendSignal.raw(), a3(4242, 65, u64::MAX, 3)) {
             Some(v) if v == EINVAL => Ok(()),
             _ => Err("pidfd_send_signal flags must return -EINVAL first"),
         }

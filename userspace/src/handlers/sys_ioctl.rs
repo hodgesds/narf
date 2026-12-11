@@ -1861,7 +1861,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     // (sys_setns downcasts via as_any).
     #[cfg(feature = "container")]
     if (0xff01..=0xff0a).contains(&cmd) {
-        if let Some(target) = ops.pidfd_target_pid() {
+        if let Some(state) = crate::pidfd::state_of(&*ops) {
             use crate::namespaces::NsFlavour;
             let flavour = match cmd & 0xFF {
                 1 => Some(NsFlavour::Cgroup),
@@ -1877,7 +1877,10 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 // the generic ENOTTY arm below (Linux pre-6.13 shape).
                 _ => None,
             };
-            let target_task = pid_to_task_raw(target).unwrap_or(target);
+            let Some(target_task) = pidfd_task(&state) else {
+                ctx.set_return(errno_ret(ESRCH));
+                return;
+            };
             if let Some(nsfd) = flavour.and_then(|f| namespace_fd_for_task(target_task, f)) {
                 let ops_dyn: Arc<dyn narf_filesystem::FileOps> = nsfd;
                 // Linux mints these O_CLOEXEC (pidfs open_namespace).
@@ -1909,7 +1912,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     // older/newer uapi headers (the size is baked into the cmd) all land here.
     // Linux ref: `fs/pidfs.c::pidfd_info` + `include/uapi/linux/pidfd.h`.
     if (cmd & 0xFF) == 11 && ((cmd >> 8) & 0xFF) == 0xFF && (cmd >> 30) == 0x3 {
-        if let Some(target) = ops.pidfd_target_pid() {
+        if let Some(state) = crate::pidfd::state_of(&*ops) {
             let user_size = ((cmd >> 16) & 0x3FFF) as usize;
             const PIDFD_INFO_SIZE_VER0: usize = 64;
             if user_size < PIDFD_INFO_SIZE_VER0 {
@@ -1928,30 +1931,39 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             // process issuing the ioctl) — `target` and the parent are outer
             // ProcessIds. Identity in the root namespace.
             let caller = current_task_id();
-            let pid32 = report_pid_to(caller, target) as u32;
+            let Some(cred_task) = pidfd_task(&state) else {
+                ctx.set_return(errno_ret(ESRCH));
+                return;
+            };
+            let target = task_to_pid_raw(cred_task).unwrap_or(state.pid);
+            let pid32 = report_pid_to(caller, state.pid) as u32;
+            let tgid32 = report_pid_to(caller, target) as u32;
             info[16..20].copy_from_slice(&pid32.to_ne_bytes()); // pid
-            info[20..24].copy_from_slice(&pid32.to_ne_bytes()); // tgid
+            info[20..24].copy_from_slice(&tgid32.to_ne_bytes()); // tgid
             let ppid = parent_of_get(target)
                 .map(|p| report_pid_to(caller, task_to_pid_raw(p).unwrap_or(p)) as u32)
                 .unwrap_or(0);
             info[24..28].copy_from_slice(&ppid.to_ne_bytes());
-            let cred_task = pid_to_task_raw(target).unwrap_or(target);
+            // ruid, rgid, euid, egid, suid, sgid, fsuid, fsgid in the
+            // caller's user namespace.
             let ug = read_uidgid(cred_task);
-            info[28..32].copy_from_slice(&ug.uid.to_ne_bytes()); // ruid
-            info[32..36].copy_from_slice(&ug.gid.to_ne_bytes()); // rgid
-            info[36..40].copy_from_slice(&ug.euid.to_ne_bytes()); // euid
-            info[40..44].copy_from_slice(&ug.egid.to_ne_bytes()); // egid
-            info[44..48].copy_from_slice(&ug.euid.to_ne_bytes()); // suid (= euid)
-            info[48..52].copy_from_slice(&ug.egid.to_ne_bytes()); // sgid (= egid)
-            info[52..56].copy_from_slice(&ug.fsuid.to_ne_bytes());
-            info[56..60].copy_from_slice(&ug.fsgid.to_ne_bytes());
+            let pairs = [
+                (ug.uid, ug.gid),
+                (ug.euid, ug.egid),
+                (ug.suid, ug.sgid),
+                (ug.fsuid, ug.fsgid),
+            ];
+            for (i, (uid, gid)) in pairs.into_iter().enumerate() {
+                let (uid, gid) = (uid_to_user(caller, uid), gid_to_user(caller, gid));
+                info[28 + 8 * i..][..4].copy_from_slice(&uid.to_ne_bytes());
+                info[32 + 8 * i..][..4].copy_from_slice(&gid.to_ne_bytes());
+            }
             let n = core::cmp::min(user_size, info.len());
             // SAFETY: `arg` is the user struct pointer for an _IOWR ioctl;
             // copy_to_user range-validates and SMAP-brackets the write of
             // min(user-declared size, our struct) bytes.
-            // SAFETY: Valid memory or trusted environment
             if unsafe { copy_to_user(arg as u64, &info[..n]) }.is_err() {
-                ctx.set_return(errno_ret(EINVAL));
+                ctx.set_return(errno_ret(EFAULT));
                 return;
             }
             ctx.set_return(SyscallReturn::ok(0));

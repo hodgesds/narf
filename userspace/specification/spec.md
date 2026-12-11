@@ -1575,10 +1575,17 @@ Queued-signal syscalls import the complete native kernel `siginfo` prefix before
 publishing pending state. `rt_sigqueueinfo` and `rt_tgsigqueueinfo` require a
 readable non-null info pointer and preserve Linux's `EFAULT`-before-argument
 validation ordering; invalid targets and signals report `ESRCH` and `EINVAL`
-respectively without delivery. `pidfd_send_signal` rejects unsupported flags
-before fd resolution, validates non-null `si_signo`, checks that the pidfd still
-names a live target (including signal 0 probes), and never queues a payload or
-pending bit after a failed import or validation.
+respectively without delivery. `pidfd_send_signal` rejects an unknown flag or two
+scopes before fd resolution, validates non-null `si_signo`, checks that the pidfd
+still names a live target (including signal 0 probes), and never queues a payload
+or pending bit after a failed import or validation. `PIDFD_SIGNAL_THREAD`,
+`PIDFD_SIGNAL_THREAD_GROUP` and `PIDFD_SIGNAL_PROCESS_GROUP` choose whom it
+signals. Without one the pidfd does: the thread for one opened with
+`PIDFD_THREAD`, or made by a `clone` with `CLONE_THREAD`, and else the process.
+`PIDFD_SELF_THREAD` and `PIDFD_SELF_THREAD_GROUP` stand for the caller, here and
+in `process_madvise` and `process_mrelease`. A pidfd stays with the process it was
+made for: when that is reaped, every use is `ESRCH` (`ECHILD` in `waitid`), also
+while another process has the number.
 `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and
 `pidfd_send_signal` need the permission to signal their target
 (`check_kill_permission`), for signal 0 too: the caller's effective or real user

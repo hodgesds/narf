@@ -11947,15 +11947,26 @@ pub fn deliver_signal_to_pgrp(pgrp: u64, signum: u32) -> bool {
 /// the code below has no effect. Otherwise we return the last err or -ESRCH if
 /// this process group is empty."
 pub(crate) fn kill_pgrp_user(pgrp: u64, signum: u32) -> Result<(), i64> {
+    kill_pgrp_info(pgrp, signum, None)
+}
+
+/// [`kill_pgrp_user`] with the siginfo that the caller brought, if any.
+fn kill_pgrp_info(pgrp: u64, signum: u32, info: Option<ImportedSiginfo>) -> Result<(), i64> {
     let sender = current_task_id();
     let mut result = Err(ESRCH);
     for (process, member) in pgrp_processes(pgrp) {
-        let allowed = check_kill_permission(sender, signum, process);
-        if allowed.is_ok() {
-            let _ = raise_group_signal(member, signum, GroupSigInfo::Sender(SI_USER));
-        }
+        let sent = check_kill_permission(sender, signum, process).and_then(|()| {
+            let info = match info {
+                Some(info) => imported_for(member, signum, info),
+                None => GroupSigInfo::Sender(SI_USER),
+            };
+            // It queues nothing for the null signal.
+            raise_group_signal(member, signum, info)
+                .map(|_| ())
+                .ok_or(EAGAIN)
+        });
         if result.is_err() {
-            result = allowed;
+            result = sent;
         }
     }
     result
@@ -12347,12 +12358,14 @@ pub(crate) fn set_signal_mask_for_task(task: u64, mask: u64) -> u64 {
 /// Whoever sends it has the permission: the kernel, or a caller that
 /// [`check_kill_permission`] let through.
 fn kill_process(pid: u64, signum: u32, info: GroupSigInfo) -> bool {
-    let Some(leader_tid) = pid_to_task_raw(pid) else {
-        return false;
-    };
-    let Some(leader) = crate::task::task_get(leader_tid) else {
-        return false;
-    };
+    send_to_process(pid, signum, info) != Err(ESRCH)
+}
+
+/// [`kill_process`] for a sender that has to hear that the target's signal
+/// queue is full: `EAGAIN`, or `ESRCH` without such a process.
+fn send_to_process(pid: u64, signum: u32, info: GroupSigInfo) -> Result<(), i64> {
+    let leader_tid = pid_to_task_raw(pid).ok_or(ESRCH)?;
+    let leader = crate::task::task_get(leader_tid).ok_or(ESRCH)?;
     let leader_state = leader.state.load(Ordering::Acquire);
     // `kill_pid_info` -> `group_send_sig_info(..., PIDTYPE_TGID)`: the signal
     // goes to the thread GROUP's shared pending set, addressed through a live
@@ -12368,10 +12381,79 @@ fn kill_process(pid: u64, signum: u32, info: GroupSigInfo) -> bool {
     };
     let Some(target) = target else {
         // Signalling a zombie is a no-op success; anything else is gone.
-        return leader_state == crate::task::TASK_ZOMBIE;
+        return if leader_state == crate::task::TASK_ZOMBIE {
+            Ok(())
+        } else {
+            Err(ESRCH)
+        };
     };
-    let _ = raise_group_signal(target, signum, info);
-    true
+    raise_group_signal(target, signum, info)
+        .map(|_| ())
+        .ok_or(EAGAIN)
+}
+
+/// Instead of a pidfd: the calling thread.
+const PIDFD_SELF_THREAD: i32 = -10000;
+
+/// `pid_task(pidfd_pid(file), PIDTYPE_PID)`: the task of a pidfd, until it is
+/// reaped. Its number may be in use again after that, and the pidfd stays with
+/// the old one.
+pub(crate) fn pidfd_task(state: &crate::pidfd::PidFdState) -> Option<u64> {
+    // 0 until clone has a task for the pidfd that it returns.
+    let minted_for = state.tid.load(Ordering::Acquire);
+    pid_to_task_raw(state.pid)
+        .or_else(|| linux_tid_to_task_raw(state.pid))
+        .filter(|&task| minted_for == 0 || minted_for == task)
+        .filter(|&task| task == current_task_id() || crate::task::task_get(task).is_some())
+}
+
+/// What a pidfd argument names: a `struct pid` and the kind of pidfd.
+pub(crate) struct PidfdTarget {
+    /// [`pidfd_task`].
+    pub task: Option<u64>,
+    /// The scheduler id that the task has or had. Unlike its number it is never
+    /// given to another one, and a process group is named by it.
+    pub leader_key: u64,
+    /// `PIDFD_THREAD`, or `PIDFD_SELF_THREAD`.
+    pub thread: bool,
+}
+
+/// The pidfd `pidfd` of `caller`, with the two that stand for the caller itself:
+/// `PIDFD_SELF_THREAD` and `PIDFD_SELF_THREAD_GROUP`. `EBADF` for what is none.
+pub(crate) fn pidfd_target(caller: u64, pidfd: i32) -> Result<PidfdTarget, i64> {
+    const PIDFD_SELF_THREAD_GROUP: i32 = -10001;
+    let own = |task: u64, thread| PidfdTarget {
+        task: Some(task),
+        leader_key: task,
+        thread,
+    };
+    match pidfd {
+        PIDFD_SELF_THREAD => return Ok(own(caller, true)),
+        PIDFD_SELF_THREAD_GROUP => return Ok(own(process_state_key(caller), false)),
+        _ => {}
+    }
+    let (state, flags) = fd::with_table(caller, |table| {
+        let state = crate::pidfd::state_of(&*table.get(pidfd as u32)?.ops)?;
+        Some((state, table.status_flags(pidfd as u32)?))
+    })
+    .flatten()
+    .ok_or(EBADF)?;
+    let task = pidfd_task(&state);
+    Ok(PidfdTarget {
+        task,
+        leader_key: task.unwrap_or_else(|| state.tid.load(Ordering::Acquire)),
+        thread: flags & crate::pidfd::PIDFD_THREAD != 0,
+    })
+}
+
+/// `pidfd_get_task`: the process that a pidfd names. One for a thread that does
+/// not lead its process names none, `ESRCH`, as one whose process is gone.
+pub(crate) fn pidfd_get_task(caller: u64, pidfd: i32) -> Result<u64, i64> {
+    let target = pidfd_target(caller, pidfd)?;
+    target
+        .task
+        .filter(|&task| pidfd == PIDFD_SELF_THREAD || process_state_key(task) == task)
+        .ok_or(ESRCH)
 }
 
 /// `group_send_sig_info` of `kill(2)`: send `signum` to the process of the

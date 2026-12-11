@@ -208,6 +208,7 @@ mod abi_path_tests;
 mod abi_pathx_tests;
 mod abi_perf_tests;
 mod abi_pid_alloc_tests;
+mod abi_pidfd_signal_tests;
 mod abi_pidns_tests;
 mod abi_pkey_tests;
 mod abi_populate_tests;

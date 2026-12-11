@@ -127,20 +127,22 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
             let target = if id <= u32::MAX as i64 {
                 fd::with_table(current_task_id(), |t| {
                     let fd = id as u32;
-                    t.get(fd).and_then(|e| {
-                        e.ops
-                            .pidfd_target_pid()
-                            .map(|pid| (pid, t.status_flags(fd).unwrap_or(0)))
-                    })
+                    let state = crate::pidfd::state_of(&*t.get(fd)?.ops)?;
+                    Some((state, t.status_flags(fd).unwrap_or(0)))
                 })
                 .flatten()
             } else {
                 None
             };
             match target {
-                Some((p, status_flags)) => {
+                Some((state, status_flags)) => {
+                    // The child was reaped, and its number is another's now.
+                    if pidfd_task(&state).is_none() && pid_to_task_raw(state.pid).is_some() {
+                        waitid_set_error(ctx, infop, ECHILD);
+                        return;
+                    }
                     pidfd_nonblock = status_flags & fd::O_NONBLOCK != 0;
-                    p as i64
+                    state.pid as i64
                 }
                 // Bad fd, or an fd that isn't a pidfd: EBADF (Linux).
                 None => {
