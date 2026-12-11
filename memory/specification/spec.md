@@ -653,7 +653,8 @@ impl UserPagePin {
 /// Pin acquisition is serialized with authoritative mapping changes. External
 /// RAM mappings require PINNABLE_RAM in addition to LOCK_EXEMPT; device PFNs
 /// cannot be pinned. Base-page pin references are tracked separately. Fork
-/// gives the child a private copy of every pinned private page, whatever the
+/// gives the child a private copy of every pinned private anonymous page (a
+/// file's page that a private mapping maps is shared as it is), whatever the
 /// region's current protection (Linux page_needs_cow_for_dma), and leaves the
 /// parent's leaf exclusive (and writable if it was), so a DMA/GPU/pipe pin
 /// keeps aliasing the parent's memory and never a frame shared with the child
@@ -1766,11 +1767,15 @@ pub fn install_shared_frame_hooks(retain: fn(u64), release: fn(u64));
 /// must not re-enter this crate. Uninstalled, such PTEs are writable as before.
 pub fn install_shared_page_write_hooks(write_enabled: fn(u64) -> bool,
     write_notify: fn(u64) -> bool, dirty: fn(u64) -> bool);
-/// `folio_test_dirty` of the page of its file that a private file mapping
-/// shows at `vaddr` and has not written (Linux maps the file's page there;
-/// NARF a copy of it). Called by smaps with no address-space lock held.
-pub type FilePageDirtyHook = fn(address_space_id: u64, vaddr: u64) -> bool;
-pub fn install_file_page_dirty_hook(hook: FilePageDirtyHook) -> Option<FilePageDirtyHook>;
+/// A private mapping of a file (`FILE_DEMAND` without `SHARED`) maps its
+/// file's own page until it stores to it (`do_read_fault`): the file fault
+/// hook hands the page over with one hold of the owner's, and a load fault
+/// maps it read-only, marks its frame a file page (`page_flags` FILE,
+/// `!folio_test_anon`) and takes a COW reference on it. A store, a populating
+/// store, a kernel write (GUP with `FOLL_WRITE`, forced or not) and ELF
+/// `padzero` copy it into an anonymous page first and give the hold back
+/// (`do_cow_fault`, `wp_page_copy`). The file fault hook no longer copies, and
+/// there is no `FilePageDirtyHook`: smaps asks the file's page itself.
 /// The dirty bit of a page that is not anonymous memory (`PG_dirty`), kept
 /// with its frame: tmpfs sets it when it writes a page.
 pub mod frame {
@@ -2621,7 +2626,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   remains owned by the fault path and returns to the frame allocator; a
   cancelled externally-owned file alias is released through its backing-owner
   hook; a cancelled plain `SHARED` file page remains owned by its VMA backing
-  object; a cancelled private file page returns directly to the frame
+  object; a cancelled private file page goes back to its file with the hold
+  the hook handed over, and a cancelled copy of one returns to the frame
   allocator.
 - An anonymous demand fault refused by the protected user reserve reports
   the typed `FrameAllocError::ReservePressure` directly from the allocator;
@@ -2971,9 +2977,33 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   (`zap_present_folio_ptes`). Migration copies it (`folio_migrate_flags`); the
   frame's free clears it (`free_pages_prepare`). A page of a file's cache keeps
   its state with the cache. smaps counts a page dirty if its leaf, its marks or
-  its page say so, and asks the file of a page that a private file mapping
-  has not written (`smaps_account`). An anonymous page's state stays in its
+  its page say so, and asks the cache of a file's page that a private file
+  mapping maps (`smaps_account`). An anonymous page's state stays in its
   mappings' marks.
+- **A private mapping of a file maps the file's page and never writes it.**
+  A frame a private `FILE_DEMAND` region maps that carries `page_flags` FILE
+  is its file's (`!folio_test_anon`): the region holds it twice, once by the
+  owner hold the fault hook handed over (released through the shared-frame
+  release hook) and once by a COW reference (`folio_dup_file_rmap_ptes`).
+  No leaf of it is ever writable (`copied_on_store`, as for the zero page);
+  every store copies it (`cow_split_mode`, `write_needs_private_copy`,
+  `populate_vma_page_range` with `FOLL_WRITE`), whatever its COW count.
+  Every way a mapping drops it (munmap, `MAP_FIXED`, mremap's shrink or
+  truncated tail, `MADV_DONTNEED`, a truncate's zap, a hole punch, the OOM
+  reaper, teardown, a cancelled fault) drops the COW reference first and then
+  gives the hold back, so the frame is never freed by a mapping and outlives
+  the reference. fork shares it with the child, which takes a hold and a
+  reference of its own and never copies it for a pin (`copy_present_ptes`
+  copies only anonymous pages). It counts in `MM_FILEPAGES` and RSS
+  (`add_resident_page`). Short-term GUP pins do not unshare it
+  (`gup_must_unshare`); KSM merges only the mapping's copies; migration,
+  NUMA hinting and the NUMA-hint scan leave it (`SharedMapping`), as for a
+  shared mapping's page. A truncate removes it from every private mapping
+  (`even_cows`); a hole punch zeroes the cache page in place and leaves the
+  copies (`even_cows = 0`). `LINUX-GAP`: no private fault-around, reclaim
+  does not unmap a page that private mappings map (`page_mappings` lists
+  shared rows only), migration of a file's page is refused, and a futex on
+  an unwritten private page keys on the mm, not the inode.
 - **A page that comes back is charged to its slot's memory cgroup.** A slot is
   charged to the nearest online cgroup at or above its page's, against
   `memory.swap.max`, and records it; a page read from it is charged to that

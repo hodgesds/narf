@@ -29,16 +29,17 @@ pub(crate) fn ksm_compatible(perms: RegionPerms) -> bool {
         && perms.memory_type() == crate::memtype::MemoryType::WriteBack
 }
 
-/// Pages ksmd may merge: a `VM_MERGEABLE` region of anonymous memory.
-///
-/// LINUX-GAP: Linux also merges the anonymous (written, COW-copied) pages
-/// of a private file mapping. A `FILE_DEMAND` region's backing does not
-/// record which of its frames are such copies and which the file's page
-/// cache lent it, so those regions are not scanned.
+/// Regions ksmd scans: `VM_MERGEABLE` private ones. In a private file
+/// mapping only its anonymous pages, the copies its stores made, are merged:
+/// a page of the file's is no anonymous page (`folio_test_anon` in
+/// `scan_get_next_rmap_item`), which [`ksm_page`] leaves out.
 fn ksm_scannable(perms: RegionPerms) -> bool {
-    perms.contains(RegionPerms::MERGEABLE)
-        && ksm_compatible(perms)
-        && !perms.contains(RegionPerms::FILE_DEMAND)
+    perms.contains(RegionPerms::MERGEABLE) && ksm_compatible(perms)
+}
+
+/// Whether `phys`, a page of a region with `perms`, is one ksmd may merge.
+fn ksm_page(perms: RegionPerms, phys: PhysAddr) -> bool {
+    !super::private_file_page(perms, phys)
 }
 
 /// One step of ksmd's walk over an address space.
@@ -132,6 +133,9 @@ impl AddressSpace {
                 if crate::frame::is_zero_page(*phys) && !r.marks_at(i).contains(PageMarks::DIRTY) {
                     continue;
                 }
+                if !ksm_page(r.perms, *phys) {
+                    continue;
+                }
                 return KsmCursor::Page(va, *phys);
             }
         }
@@ -146,7 +150,8 @@ impl AddressSpace {
             return None;
         }
         let phys = *r.phys.get(((va - r.base.as_u64()) >> 12) as usize)?;
-        (phys.raw() != 0 && !crate::frame::is_zero_page(phys)).then_some(phys)
+        (phys.raw() != 0 && !crate::frame::is_zero_page(phys) && ksm_page(r.perms, phys))
+            .then_some(phys)
     }
 
     /// `write_protect_page`: take a frame reference on `expected`, the page
@@ -170,6 +175,7 @@ impl AddressSpace {
         };
         let (base, mut perms) = (r.base.as_u64(), r.perms);
         if !ksm_scannable(perms)
+            || !ksm_page(perms, expected)
             || r.phys.get(((va - base) >> 12) as usize).copied() != Some(expected)
             || crate::frame::cow::is_pinned(expected)
             // The swap cache has a reference of its own, which
@@ -246,6 +252,7 @@ impl AddressSpace {
         let (base, perms) = (r.base.as_u64(), r.perms);
         let idx = ((va - base) >> 12) as usize;
         if !ksm_scannable(perms)
+            || !ksm_page(perms, old)
             || !perms.contains(RegionPerms::COW)
             || r.phys.get(idx).copied() != Some(old)
             || crate::frame::cow::is_pinned(old)

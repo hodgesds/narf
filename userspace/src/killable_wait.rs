@@ -695,7 +695,7 @@ impl Drop for FilledFrame {
 }
 
 /// Read one page of `ops` at `offset` into the fresh, zeroed, exclusively
-/// owned `frame` — the private-copy and generic-fallback fault fill. The
+/// owned `frame` — the generic-fallback fault fill. The
 /// frame belongs to the fill from here on: it is returned on success and
 /// freed on a read error, on `Ok(None)` and when the fill outlives a killed
 /// task.

@@ -33,7 +33,14 @@ const DIRTY: u64 = 1 << 55;
 /// (`folio_test_ksm`, `PAGE_MAPPING_KSM`). Readable with no lock, so a path
 /// that holds a region lock can ask; ksmd takes region locks with its own held.
 const KSM: u64 = 1 << 54;
-const OFFSET_MASK: u64 = KSM - 1;
+/// The page belongs to a file (its page cache, or a shmem or device object
+/// that a file maps), not to anonymous memory: `!folio_test_anon`. A private
+/// mapping maps such a page read-only, holding it through its owner's mapping
+/// hold, until the first store copies it. Set by the memory crate when a
+/// private mapping first maps the page and kept until the frame is freed, so
+/// it is readable with no lock from any path that holds a region lock.
+const FILE: u64 = 1 << 53;
+const OFFSET_MASK: u64 = FILE - 1;
 /// The bits that say where the page is in swap.
 const SWAP_BITS: u64 = SWAPCACHE | TYPE_MASK << TYPE_SHIFT | OFFSET_MASK;
 
@@ -146,6 +153,21 @@ pub(crate) fn set_ksm(frame: PhysAddr, ksm: bool) {
 /// Whether `frame` is a KSM page (`folio_test_ksm`).
 pub(crate) fn is_ksm(frame: PhysAddr) -> bool {
     frame.raw() != 0 && load(frame) & KSM != 0
+}
+
+/// Record that `frame` is a file's page (see [`FILE`]). Only a private
+/// mapping that is about to map it calls this, before its leaf exists.
+pub(crate) fn set_file(frame: PhysAddr) {
+    if frame.raw() != 0 && load(frame) & FILE == 0 {
+        update(frame, FILE, FILE);
+    }
+}
+
+/// Whether `frame` is a file's page that a private mapping may map
+/// (`!folio_test_anon`).
+#[inline]
+pub(crate) fn is_file(frame: PhysAddr) -> bool {
+    frame.raw() != 0 && load(frame) & FILE != 0
 }
 
 /// `folio_migrate_flags`: the page now in `new` is dirty if the one in `old`

@@ -607,7 +607,7 @@ fn smoke_memfs_mmap_fault_aliases_the_file_page() -> TestResult {
     // `sys_mmap` picks between the two on exactly that. tmpfs must not
     // advertise it, or none of the below is reachable from a real mmap.
     if file.mmap_cache_generation().is_some() {
-        return TestResult::Fail("tmpfs still opts into the private-copy mmap path");
+        return TestResult::Fail("tmpfs still opts into the generic cache mmap path");
     }
     if poll_once(file.write(0, b"from-write")).map(|r| r.is_ok()) != Some(true) {
         return TestResult::Fail("seed write failed");

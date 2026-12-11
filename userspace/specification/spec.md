@@ -387,9 +387,7 @@ only `Vmas` queries collect page residency, PSS, and NUMA policy details.
 `mmap(2)` of a file records the same identity on the mapping's file-owner row
 (`mapped_file::MappingProvenance`: `st_dev`, `st_ino`, and the fd's recorded
 open path), so it follows munmap/MAP_FIXED splits, mremap and fork exactly as
-the owner does; procfs consults owner rows before the exec image table. The
-eager private-file copy (`MAP_POPULATE`/`MAP_LOCKED` without `MAP_NONBLOCK`)
-registers no owner and still renders as unknown backing (`LINUX-GAP`).
+the owner does; procfs consults owner rows before the exec image table.
 
 Procfs identity is retained by each refcounted task. Fork and clone inherit
 immutable argv, environment, auxiliary-vector, executable-path and loader-map
@@ -465,8 +463,7 @@ through it (`file->f_path.mnt`), a task's root or cwd on it (`fs->root`,
 `fs->pwd`: taken by `chroot`, `pivot_root`, `chdir`, `fchdir` — from the
 descriptor's own reference — copied by a fork without `CLONE_FS`, dropped
 when the fs_struct's last user exits), a file mapping (`vma->vm_file`: one
-made by `mmap(2)`, from the mapped descriptor's reference, an eagerly read
-`MAP_POPULATE`/`MAP_LOCKED` private copy included, or a segment of the ELF
+made by `mmap(2)`, from the mapped descriptor's reference, or a segment of the ELF
 interpreter `execve` maps) or the executable of a running program
 (`mm->exe_file`, held until it exits or execs). `mount(MS_REMOUNT)` and
 `fsconfig(FSCONFIG_CMD_RECONFIGURE)` sync the filesystem before
@@ -576,14 +573,19 @@ last owner drop reclaims all resident pages. Blocking `MAP_POPULATE` and
 `MAP_LOCKED` prefault this sparse object, while `MAP_NONBLOCK` suppresses that
 work.
 Named and System V shared-memory objects retain the public-handle registry.
-Ordinary unlocked file-backed `MAP_PRIVATE` mappings likewise publish only
-VMA and file-owner metadata. First access reads exactly the faulting page into
-a newly allocated address-space-owned frame; a page wholly beyond EOF takes
+File-backed `MAP_PRIVATE` mappings likewise publish only VMA and file-owner
+metadata (`MappingOwner::private`), locked or populated or not. A load maps
+the file's own page from its cache, read-only (`do_read_fault`): a file with
+a direct RAM-backed fault provider and no cache generation hands its page
+over, any other file goes through the generic shared file cache, the page
+`MAP_SHARED` mappings of it map. A store copies it (`do_cow_fault`); the
+file's page and the file stay as they were. A page wholly beyond EOF takes
 the Linux `SIGBUS` fault path, while a final partial page remains zero-filled
-past EOF. Resident pages follow the ordinary private COW rules across fork,
-and untouched pages remain absent in both parent and child. Explicit
-`MAP_LOCKED` or blocking `MAP_POPULATE` retains eager best-effort population;
-`MAP_NONBLOCK` suppresses prefaulting.
+past EOF. fork shares the file's pages and the copies by the ordinary private
+COW rules, and untouched pages remain absent in both parent and child.
+`MAP_LOCKED` or blocking `MAP_POPULATE` populates the published VMA,
+best-effort, as Linux populates any VMA: a writable mapping gets copies, a
+read-only one the file's pages. `MAP_NONBLOCK` suppresses it.
 Generic file-owner publication installs the same truncate-revocation hook as
 direct file mappings, independently of any earlier mappings. A filesystem
 shrink can therefore revoke tracked pages wholly past EOF before retiring
@@ -3060,7 +3062,7 @@ whoever's job that is.
   reference is parked and dropped at the next point that holds no lock
   (`munmap`, teardown, the flusher, every sync).
 - *Coherence.* `read`/`pread64`/`readv`/`preadv*`, the AIO PREAD helper, a
-  private file fault, an eager private mapping and the `execve` image reads
+  private file fault and the `execve` image reads
   take, for every cached page in range, the bytes that differ from its
   snapshot, so they see a `MAP_SHARED` store that has not been written back.
   Each samples a writeback epoch before its filesystem read; a page a batch

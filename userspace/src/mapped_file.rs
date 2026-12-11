@@ -428,9 +428,10 @@ fn page_mappings(anchor: usize, pages: &[(u64, PhysAddr)]) -> Vec<SpaceMappings>
         let mut hits = Vec::new();
         {
             let owners = bucket.lock();
-            for row in owners.iter().filter(|row| {
-                row.mapper.identity == anchor && !row.private_copy && row.pfn.is_none()
-            }) {
+            for row in owners
+                .iter()
+                .filter(|row| row.mapper.identity == anchor && !row.private && row.pfn.is_none())
+            {
                 for (offset, phys) in pages {
                     if *offset >= row.file_offset && *offset - row.file_offset < row.len {
                         hits.push((row.base + (*offset - row.file_offset), *phys));
@@ -546,30 +547,17 @@ struct MappingOwner {
     /// for multiplexed devices such as DRM, where GEM_CLOSE removes one buffer
     /// while the fd and other resources remain live.
     lifetime: Option<Arc<dyn MmapLifetime>>,
-    /// Generic `MAP_PRIVATE` file mapping. Its demand hook returns a freshly
-    /// allocated frame owned by the VMA instead of a page-cache/device frame
-    /// carrying an external mapping hold.
-    private_copy: bool,
+    /// A `MAP_PRIVATE` mapping of the file. Its demand hook returns the
+    /// file's page with the mapping's hold, as for a shared mapping; memory
+    /// maps it read-only and gives the mapping a copy of its own on the first
+    /// store (`do_read_fault` / `do_cow_fault`). Nothing it maps is written
+    /// back, and its copies are no business of this table's.
+    private: bool,
     /// Ordinary file MAP_SHARED mappings use private physical frames as a
     /// fallback when the filesystem cannot expose cache pages directly. Keep
     /// their frame list so fsync/msync can copy dirty bytes back to FileOps.
     /// Device mappings leave this `None`: they already alias device memory.
     writeback: Option<FileWriteback>,
-    /// File offset at and beyond which this mapping must read as zero, even
-    /// though the file has bytes there — `binfmt_elf`'s `padzero()` window.
-    ///
-    /// An ELF segment whose `p_memsz` exceeds its `p_filesz` ends its file
-    /// image mid-page, and the rest of that page is `.bss`: it must read as
-    /// zero, while the file almost always continues with the next segment or
-    /// the section headers. Linux zeroes it with `clear_user` right after
-    /// `elf_map`, which faults the page in and clears the tail of the private
-    /// copy; doing it here instead keeps the page lazy and reaches the same
-    /// bytes. Honoured only for `private_copy` mappings — zeroing a shared
-    /// page-cache page would corrupt the file for everyone.
-    ///
-    /// Absolute in the FILE, not relative to `base`, so `punch` moving `base`
-    /// and `file_offset` cannot invalidate it.
-    zero_from: Option<u64>,
     /// `/proc/<pid>/maps` identity of the mapped file, captured at `mmap`.
     /// `None` when the creator recorded none (the exec loader's segments,
     /// whose identity lives in the exec image table). Shared by `Arc` so
@@ -880,7 +868,7 @@ pub(crate) fn shared_futex_key_at(address_space_id: u64, va: u64) -> Option<Shar
 pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(Arc<dyn FileOps>, u64)> {
     let bucket = existing_mapping_owners(address_space_id)?;
     let owners = bucket.lock();
-    let mapping = find_owner(&owners, va).filter(|m| !m.private_copy && m.pfn.is_none())?;
+    let mapping = find_owner(&owners, va).filter(|m| !m.private && m.pfn.is_none())?;
     Some((
         Arc::clone(&mapping.ops),
         mapping.file_offset.checked_add(va - mapping.base)?,
@@ -937,7 +925,7 @@ pub(crate) fn protection_allowed(address_space_id: u64, base: u64, len: u64, pro
             // open for writing, and `mprotect_fixup` refuses PROT_WRITE on
             // it with EACCES. Allowing it here would let stores land in
             // pages nothing will ever write back.
-            let shared = !m.private_copy && m.pfn.is_none();
+            let shared = !m.private && m.pfn.is_none();
             if shared && prot & 2 != 0 && m.provenance.as_ref().is_some_and(|p| !p.writable) {
                 denied = true;
             }
@@ -968,10 +956,8 @@ pub(crate) struct MappingOwnerRegistration {
     pub(crate) futex_identity: Option<SharedFutexIdentity>,
     pub(crate) lifetime: Option<Arc<dyn MmapLifetime>>,
     pub(crate) writeback_phys: Option<Vec<PhysAddr>>,
-    pub(crate) private_copy: bool,
+    pub(crate) private: bool,
     pub(crate) replace: bool,
-    /// See [`MappingOwner::zero_from`]. Only the ELF loader sets it.
-    pub(crate) zero_from: Option<u64>,
     /// See [`MappingOwner::provenance`]. Set by `mmap(2)`.
     pub(crate) provenance: Option<Arc<MappingProvenance>>,
     /// See [`MappingOwner::vm_flags`]. A private PFN mapping's are set from
@@ -1017,9 +1003,8 @@ fn publish_mapping_owner(
         futex_identity,
         lifetime,
         writeback_phys,
-        private_copy,
+        private,
         replace,
-        zero_from,
         provenance,
         mut vm_flags,
     } = registration;
@@ -1035,8 +1020,8 @@ fn publish_mapping_owner(
     // runs from here on finds this address space and waits for the
     // publication instead of missing the mapping. Dropped again if the
     // publication fails.
-    debug_assert!(private_copy || pfn.is_some() || futex_identity.is_some());
-    let futex_identity = futex_identity.filter(|_| !private_copy && pfn.is_none());
+    debug_assert!(private || pfn.is_some() || futex_identity.is_some());
+    let futex_identity = futex_identity.filter(|_| !private && pfn.is_none());
     let mapper = FileMapper::new(ops.as_ref(), address_space_id);
     let owner_bucket = mapping_owners(address_space_id);
     let mut owners = owner_bucket.lock_mut();
@@ -1054,12 +1039,11 @@ fn publish_mapping_owner(
             ops,
             futex_identity,
             lifetime,
-            private_copy,
+            private,
             writeback: writeback_phys.map(|phys| FileWriteback {
                 offset: file_offset,
                 phys,
             }),
-            zero_from,
             provenance,
             pfn,
             vm_flags,
@@ -2315,7 +2299,7 @@ pub(crate) fn demand_frames_batch(address_space_id: u64, first_vaddr: u64, out: 
     // One cached run at a time: a run that is fully cached fills in one
     // owner resolution, one cache reservation, and one owner-bucket lock
     // hold for the writeback registrations. Anything a run cannot serve
-    // — an uncached page, a row change, a private-copy or provider row —
+    // — an uncached page, a row change, a private or provider row —
     // falls back to one page through `demand_frame_inner`, which is the
     // same fill the batch used to run for every page, and the run is
     // retried from the next page (its row may differ).
@@ -2340,7 +2324,7 @@ pub(crate) fn demand_frames_batch(address_space_id: u64, first_vaddr: u64, out: 
 /// hold (#745). Returns the number of pages consumed — always the whole
 /// run: a page whose retain or writeback registration fails keeps its
 /// zero slot, exactly as the per-page fill leaves it — or `None` when
-/// the run cannot be served this way (no covering row, a private-copy
+/// the run cannot be served this way (no covering row, a private
 /// or direct-provider row, a page at or past EOF, or any page of the
 /// run missing from the cache), in which case the caller fills one page
 /// through [`demand_frame_inner`] and retries from the next page.
@@ -2361,7 +2345,7 @@ fn fill_cached_run(address_space_id: u64, first_vaddr: u64, out: &mut [u64]) -> 
     let (offset, ops, owner_base, owner_len, writable) = {
         let owners = owner_bucket.lock();
         let owner = find_owner(&owners, first_page)?;
-        if owner.private_copy || owner.writeback.is_none() {
+        if owner.private || owner.writeback.is_none() {
             return None;
         }
         (
@@ -2599,7 +2583,7 @@ fn demand_frame_inner(
 ) -> Result<(u64, Option<FaultExpansion>), FileFaultError> {
     let page = vaddr & !0xFFFu64;
     let owner_bucket = existing_mapping_owners(address_space_id).ok_or(FileFaultError::NoOwner)?;
-    let (offset, ops, generic_fallback, private_copy, zero_from, owner_base, owner_len, writable) = {
+    let (offset, ops, generic_fallback, private, owner_base, owner_len, writable) = {
         let owners = owner_bucket.lock();
         let owner = find_owner(&owners, page).ok_or(FileFaultError::NoOwner)?;
         (
@@ -2609,8 +2593,7 @@ fn demand_frame_inner(
                 .ok_or(FileFaultError::Bus)?,
             Arc::clone(&owner.ops),
             owner.writeback.is_some(),
-            owner.private_copy,
-            owner.zero_from,
+            owner.private,
             owner.base,
             owner.len,
             // A row that does not say is taken to be writable.
@@ -2620,33 +2603,16 @@ fn demand_frame_inner(
                 .is_none_or(|provenance| provenance.writable),
         )
     };
-    if private_copy {
-        let watch = FillWatch::start();
-        let phys = crate::handlers::load_file_demand_page(&ops, offset).map_err(fault_error)?;
-        note_file_fault(fault_task, watch.was_read());
-        // `padzero()`: the bytes from an ELF segment's `p_filesz` to the end of
-        // that page are `.bss` and must read as zero, not as whatever the file
-        // holds there. Only this private copy is touched.
-        if let Some(zero_from) = zero_from {
-            // `saturating_sub`, not `checked_sub`: a page that begins at or
-            // after the zero point is zero in its entirety, not left alone.
-            let in_page = zero_from.saturating_sub(offset);
-            if in_page < 4096 {
-                // SAFETY: `phys` is the frame just allocated for this mapping
-                // and is reachable through the kernel direct map; nothing else
-                // can observe it until this returns.
-                unsafe {
-                    core::ptr::write_bytes(
-                        phys.kernel_mut_ptr::<u8>().add(in_page as usize),
-                        0,
-                        4096 - in_page as usize,
-                    );
-                }
-            }
-        }
-        return Ok((phys.raw(), None));
-    }
-    if !generic_fallback {
+    // A private mapping maps the page a shared mapping of the file would:
+    // its provider's where the file serves faults itself, the cache's
+    // otherwise. Memory maps it read-only and copies it on the first store
+    // (`do_read_fault` / `do_cow_fault`), so this mapping never dirties it.
+    let direct = if private {
+        ops.mmap_cache_generation().is_none() && ops.supports_mmap_fault() && ops.mmap_is_ram()
+    } else {
+        !generic_fallback
+    };
+    if direct {
         // `filemap_fault`: an I/O-backed direct provider returns Pending with
         // this task's executor waker registered on its cache fill. The common
         // synchronous bridge parks the faulting own-stack task until that
@@ -2718,7 +2684,7 @@ fn demand_frame_inner(
         }
     };
     let major = watch.was_read();
-    let retained = if writable {
+    let retained = if writable && !private {
         retain_shared_file_page_writable(phys.raw())
     } else {
         retain_shared_file_page(phys.raw())
@@ -2728,6 +2694,11 @@ fn demand_frame_inner(
         return Err(FileFaultError::NoOwner);
     }
     publication.commit();
+    if private {
+        // Nothing to write back: the page goes to memory with its hold.
+        note_file_fault(fault_task, major);
+        return Ok((phys.raw(), None));
+    }
     if writable {
         // This mapping can dirty the page it just took: its open is the one
         // to write the file back through.
@@ -3004,7 +2975,7 @@ pub(crate) fn populate_mapped_range(address_space_id: u64, base: u64, len: u64) 
         let owners = bucket.lock();
         owners
             .iter()
-            .filter(|mapping| mapping.writeback.is_some() && !mapping.private_copy)
+            .filter(|mapping| mapping.writeback.is_some() && !mapping.private)
             .map(|mapping| {
                 (
                     mapping.base,
@@ -3167,7 +3138,7 @@ pub(crate) fn record_advice_range(address_space_id: u64, base: u64, len: u64) {
         let owners = bucket.lock();
         owners
             .iter()
-            .filter(|mapping| mapping.writeback.is_some() && !mapping.private_copy)
+            .filter(|mapping| mapping.writeback.is_some() && !mapping.private)
             .filter_map(|mapping| {
                 let start = base.max(mapping.base);
                 let stop = end.min(mapping.base.saturating_add(mapping.len));
@@ -3317,7 +3288,7 @@ fn restore_recorded_batch(address_space_id: u64, fault_page: u64) -> bool {
         let owners = bucket.lock();
         let Some(owner) = find_owner(&owners, fault_page).filter(|mapping| {
             mapping.writeback.is_some()
-                && !mapping.private_copy
+                && !mapping.private
                 && Arc::ptr_eq(&mapping.ops, &record.ops)
         }) else {
             return false;
@@ -3375,7 +3346,7 @@ pub(crate) enum PopulateError {
 
 /// The owner-table class of one page, for the strict populate walk.
 /// Only three shapes can appear behind a `FILE_DEMAND` region: a
-/// generic-fallback or private-copy file (a fault fills it from the
+/// generic-fallback or private file (a fault fills it from the
 /// file), a direct provider whose backing is RAM (a fault fills it
 /// through the provider), and a direct provider aliasing device
 /// memory — the `VM_IO` / `VM_PFNMAP` analogue, which Linux refuses
@@ -3400,16 +3371,16 @@ fn classify_owner(address_space_id: u64, page: u64) -> OwnerClass {
         let owners = bucket.lock();
         find_owner(&owners, page).map(|owner| {
             (
-                owner.private_copy,
+                owner.private,
                 owner.writeback.is_some(),
                 Arc::clone(&owner.ops),
             )
         })
     };
-    let Some((private_copy, has_writeback, ops)) = snapshot else {
+    let Some((private, has_writeback, ops)) = snapshot else {
         return OwnerClass::None;
     };
-    if private_copy || has_writeback {
+    if private || has_writeback {
         return OwnerClass::File;
     }
     // A direct provider: its fault path serves pages itself. RAM
@@ -4051,38 +4022,6 @@ pub(crate) fn shared_page_write_enabled(phys: u64) -> bool {
     GHOSTS.lock().get(&phys).is_none_or(|ghost| ghost.notified)
 }
 
-/// memory's `file_page_dirty` hook, for `smaps`: whether the page of its file
-/// that the private mapping at `vaddr` shows, and has not written, is dirty in
-/// the file's cache (`folio_test_dirty`). Linux maps that page itself there;
-/// NARF's mapping has a copy of it. Called with no address-space lock held.
-pub(crate) fn private_file_page_dirty(address_space_id: u64, vaddr: u64) -> bool {
-    let page = vaddr & !0xFFF;
-    let Some(owner_bucket) = existing_mapping_owners(address_space_id) else {
-        return false;
-    };
-    let (ops, offset) = {
-        let owners = owner_bucket.lock();
-        let Some(owner) = find_owner(&owners, page).filter(|owner| owner.private_copy) else {
-            return false;
-        };
-        let Some(offset) = owner.file_offset.checked_add(page - owner.base) else {
-            return false;
-        };
-        (Arc::clone(&owner.ops), offset)
-    };
-    if ops.page_dirty(offset) == Some(true) {
-        return true;
-    }
-    // The page a shared mapping of the file wrote, kept by this cache.
-    let identity = shared_file_identity(ops.as_ref());
-    let pages = SHARED_FILE_PAGES.lock();
-    pages
-        .by_file
-        .get(&SharedFilePages::key(identity, offset))
-        .and_then(|phys| pages.by_phys.get(phys))
-        .is_some_and(|page| shared_page_matches_ops(page, identity) && page.dirty)
-}
-
 /// memory's `dirty` hook, for `smaps`: has the cache recorded `phys` as
 /// written since it last went to its file (Linux `folio_test_dirty`)?
 pub(crate) fn shared_page_dirty(phys: u64) -> bool {
@@ -4222,10 +4161,8 @@ fn register(
             ops,
             futex_identity,
             lifetime,
-            private_copy: false,
+            private: false,
             writeback,
-            // Not an ELF segment: no `padzero` window.
-            zero_from: None,
             provenance: None,
             pfn: None,
             vm_flags: narf_filesystem::MmapVmFlags::default(),
@@ -4341,8 +4278,7 @@ fn prepare_aliases_locked(
             ops: Arc::clone(&mapping.ops),
             futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
-            private_copy: mapping.private_copy,
-            zero_from: mapping.zero_from,
+            private: mapping.private,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
             vm_flags: mapping.vm_flags,
@@ -4479,8 +4415,7 @@ fn prepare_relocated_owners_locked(
             ops: Arc::clone(&mapping.ops),
             futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
-            private_copy: mapping.private_copy,
-            zero_from: mapping.zero_from,
+            private: mapping.private,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
             vm_flags: mapping.vm_flags,
@@ -4579,8 +4514,7 @@ fn prepare_punch_suffixes_locked(
             ops: Arc::clone(&mapping.ops),
             futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
-            private_copy: mapping.private_copy,
-            zero_from: mapping.zero_from,
+            private: mapping.private,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
             vm_flags: mapping.vm_flags,
@@ -4706,8 +4640,7 @@ fn punch_locked(owners: &mut Vec<MappingOwner>, base: u64, len: u64) {
                     ops: Arc::clone(&mapping.ops),
                     futex_identity: mapping.futex_identity,
                     lifetime: mapping.lifetime.clone(),
-                    private_copy: mapping.private_copy,
-                    zero_from: mapping.zero_from,
+                    private: mapping.private,
                     provenance: mapping.provenance.clone(),
                     pfn: mapping.pfn,
                     vm_flags: mapping.vm_flags,
@@ -4775,8 +4708,7 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             ops: Arc::clone(&mapping.ops),
             futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
-            private_copy: mapping.private_copy,
-            zero_from: mapping.zero_from,
+            private: mapping.private,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
             vm_flags: mapping.vm_flags,
@@ -5048,7 +4980,7 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
                     mapping.file_offset.saturating_add(high - mapping.base),
                 ));
             }
-            if !mapping.private_copy && !files.iter().any(|file| Arc::ptr_eq(file, &mapping.ops)) {
+            if !mapping.private && !files.iter().any(|file| Arc::ptr_eq(file, &mapping.ops)) {
                 files.push(Arc::clone(&mapping.ops));
             }
         }

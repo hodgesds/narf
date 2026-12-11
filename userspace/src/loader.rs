@@ -269,11 +269,11 @@ pub unsafe fn load_elf_into_at(
 /// the exec with `RelocTargetUnmapped`.
 ///
 /// The BSS suffix deliberately stays OUTSIDE the `FILE_DEMAND` region:
-/// `load_file_demand_page` reports no page past EOF, so a BSS page routed to
-/// the file hook would fault fatally instead of reading as zero. The page the
-/// BSS *shares* with the file image does stay in the region, with a
-/// `zero_from` window on the owner so the fault clears its tail — the same
-/// bytes `binfmt_elf` produces by calling `padzero()` after `elf_map`.
+/// the file hook reports no page past EOF, so a BSS page routed to it would
+/// fault fatally instead of reading as zero. The page the BSS *shares* with
+/// the file image does stay in the region, and its tail is cleared by a
+/// store into the mapping, `binfmt_elf`'s `padzero()` after `elf_map`: the
+/// store gives the mapping its own copy of the file's page.
 ///
 /// One behaviour genuinely changes, and it changes TOWARDS Linux: a read error
 /// or a truncation discovered after the load no longer fails the `execve` with
@@ -426,7 +426,9 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
         // the hook is only meaningful once a FILE_DEMAND region exists.
         narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
         narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
-        narf_memory::install_file_page_dirty_hook(crate::mapped_file::private_file_page_dirty);
+        // The file's pages a segment maps answer for their dirty state from
+        // the cache (`smaps`).
+        crate::mapped_file::track_shared_writes();
         // Truncate hook: paired with the fault hooks (see `sys_mmap`'s
         // deferred-shared branch for why).
         narf_filesystem::install_mmap_truncate_hook(crate::mapped_file::truncate_file_mappings);
@@ -528,27 +530,8 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                                 lifetime: None,
                                 writeback_phys: None,
                                 futex_identity: None,
-                                private_copy: true,
+                                private: true,
                                 replace: false,
-                                // `binfmt_elf`'s `padzero()`. When `p_memsz`
-                                // exceeds `p_filesz` the file image ends
-                                // mid-page and the rest of that page is `.bss`,
-                                // which must read as zero — while the file
-                                // almost always continues there with the next
-                                // segment or the section headers. Linux clears
-                                // it with `clear_user` straight after
-                                // `elf_map`, faulting the page in to do so;
-                                // handing the window to the fault instead keeps
-                                // the page lazy and lands the same bytes.
-                                //
-                                // Linux also gives up on this zeroing when the
-                                // segment is not writable (`clear_user` fails
-                                // and the error is ignored unless PROT_WRITE),
-                                // leaving file bytes in a read-only segment's
-                                // `.bss` head. Nothing needs that bug
-                                // reproduced.
-                                zero_from: (seg.mem_size > seg.file_size)
-                                    .then(|| seg.file_off.wrapping_add(seg.file_size)),
                                 // The program's identity lives in the exec
                                 // image table (`/proc/<pid>/maps` consults it
                                 // after owners); an interpreter's segments
@@ -576,6 +559,28 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                     })
                     .map(|_| ())
                     .map_err(|e| LoadBytesError::Load(LoadError::AddressSpace(e)))?;
+                // `padzero()`: when `p_memsz` exceeds `p_filesz` the file
+                // image ends mid-page, and the rest of that page is `.bss`,
+                // which must read as zero while the file goes on there. Linux
+                // clears it with `clear_user` right after `elf_map`, a store
+                // that copies the file's page into the mapping; so does this.
+                // A segment that cannot be written keeps the file's bytes
+                // there, the error ignored, as `elf_load` ignores it unless
+                // the segment is writable.
+                let zero_start = vaddr.wrapping_add(seg.file_size);
+                if seg.mem_size > seg.file_size && zero_start & 0xFFF != 0 {
+                    // SAFETY: `addr_space` is the live user address space
+                    // being loaded (this function's contract); the store
+                    // faults the page in through the ordinary paths.
+                    let cleared = unsafe {
+                        addr_space.with_user_page_for_write(zero_start, false, |tail| tail.fill(0))
+                    };
+                    if cleared.is_none() && seg.flags.contains(crate::SegmentFlags::WRITE) {
+                        return Err(LoadBytesError::Load(LoadError::AddressSpace(
+                            AddressSpaceError::Unmapped,
+                        )));
+                    }
+                }
             } else {
                 addr_space
                     .map_region(Region {
@@ -616,10 +621,10 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
         image.segments.iter().zip(page_counts.iter()).enumerate()
     {
         if demand[index] {
-            // Nothing to copy and nothing reserved: `demand_frame` reads this
-            // segment's pages on first touch, zero-filling any tail past
-            // `p_filesz` exactly as the eager path does below. The cursor must
-            // NOT advance — no frames were allocated for this segment.
+            // Nothing to copy and nothing reserved: the segment maps the
+            // file's pages on first touch, and its `.bss` head was cleared
+            // above. The cursor must NOT advance — no frames were allocated
+            // for this segment.
             continue;
         }
         let frames = &allocated[cursor..cursor + file_pages];
