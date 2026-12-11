@@ -9000,6 +9000,19 @@ fn clear_suspend_saved_masks() {
     SUSPEND_SAVED_MASKS.store(0, Ordering::Release);
 }
 
+/// PTRACE_GETSIGMASK: the mask of `task`, or for a thread in sigsuspend, ppoll
+/// and the like the one that it goes back to (`saved_sigmask`).
+pub(crate) fn ptrace_sigmask(task: u64) -> u64 {
+    peek_suspend_saved_mask(task).unwrap_or_else(|| signal_mask_of(task))
+}
+
+/// PTRACE_SETSIGMASK: `task`'s mask is `mask` without SIGKILL and SIGSTOP, and
+/// it goes back to no other one (`clear_tsk_restore_sigmask`).
+pub(crate) fn ptrace_set_sigmask(task: u64, mask: u64) {
+    let _ = take_suspend_saved_mask(task);
+    set_signal_mask_for_task(task, mask);
+}
+
 /// Mask to place in the current thread's user signal frame. A suspended wait
 /// restores its original mask, rather than the temporary wait mask. Peek here:
 /// only a successfully installed frame consumes the suspend record.
@@ -16572,6 +16585,30 @@ fn trace_forced_signal(
 /// payload. A queue snapshot is not ownership: another consumer may take it.
 pub(crate) fn ptrace_signal_siginfo(signum: u32, queued: Option<QueuedSiginfo>) -> [u8; 128] {
     QueuedSiginfo::delivery(signum, queued).siginfo_bytes()
+}
+
+/// PTRACE_PEEKSIGINFO's walk of `pending->list`: the siginfo of the `index`th
+/// signal queued in pending set `key`, oldest first, whether a sender or a
+/// timer queued it. A signal that is pending without its siginfo, as SIGKILL
+/// is, is not there.
+pub(crate) fn peek_queued_siginfo(key: u64, index: u64) -> Option<[u8; 128]> {
+    let queue = PendingQueue::lock(key);
+    let mut queued: alloc::vec::Vec<(u64, u32, QueuedSiginfo)> = queue
+        .infos
+        .as_ref()?
+        .range((key, 1)..=(key, 64))
+        .flat_map(|(&(_, signum), entries)| {
+            entries
+                .iter()
+                .filter(|entry| !entry.lost)
+                .map(move |entry| (entry.place, signum, entry.info))
+        })
+        .collect();
+    queued.extend(crate::posix_timer::queued_siginfos(&queue));
+    drop(queue);
+    queued.sort_unstable_by_key(|&(place, ..)| place);
+    let (_, signum, info) = *queued.get(usize::try_from(index).ok()?)?;
+    Some(ptrace_signal_siginfo(signum, Some(info)))
 }
 
 /// The `last_siginfo` of a synchronous fault's signal-delivery stop.

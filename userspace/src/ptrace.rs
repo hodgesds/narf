@@ -76,8 +76,21 @@ pub const PTRACE_ATTACH: u64 = 16;
 pub const PTRACE_DETACH: u64 = 17;
 pub const PTRACE_SYSCALL: u64 = 24;
 pub const PTRACE_SETOPTIONS: u64 = 0x4200;
+/// x86's old number for PTRACE_SETOPTIONS.
+#[cfg(target_arch = "x86_64")]
+pub const PTRACE_OLDSETOPTIONS: u64 = 21;
 pub const PTRACE_GETEVENTMSG: u64 = 0x4201;
 pub const PTRACE_GETSIGINFO: u64 = 0x4202;
+/// Replace the siginfo of the trap (`ptrace_setsiginfo`).
+pub const PTRACE_SETSIGINFO: u64 = 0x4203;
+/// Read queued siginfo without taking it (`ptrace_peek_siginfo`).
+pub const PTRACE_PEEKSIGINFO: u64 = 0x4209;
+pub const PTRACE_GETSIGMASK: u64 = 0x420a;
+pub const PTRACE_SETSIGMASK: u64 = 0x420b;
+/// The system call of a syscall or seccomp stop (`ptrace_get_syscall_info`).
+pub const PTRACE_GET_SYSCALL_INFO: u64 = 0x420e;
+/// PTRACE_PEEKSIGINFO of the process's pending set, not the thread's.
+pub const PTRACE_PEEKSIGINFO_SHARED: u32 = 1;
 pub const PTRACE_GETREGSET: u64 = 0x4204;
 pub const PTRACE_SETREGSET: u64 = 0x4205;
 /// Attach without stopping the tracee, which then reports its group stops
@@ -1680,13 +1693,9 @@ fn ptrace_request(
             );
             ok(0)
         }
-        PTRACE_SETOPTIONS => {
-            if let Err(e) = check_ptrace_options(caller, data) {
-                return errno_ret(e);
-            }
-            let _ = with_row(pid, |row| row.options = data);
-            ok(0)
-        }
+        #[cfg(target_arch = "x86_64")]
+        PTRACE_OLDSETOPTIONS => ptrace_setoptions(caller, pid, data),
+        PTRACE_SETOPTIONS => ptrace_setoptions(caller, pid, data),
         PTRACE_GETEVENTMSG => put_word(data, with_row(pid, |row| row.message).unwrap_or(0)),
         PTRACE_GETSIGINFO => {
             // `ptrace_getsiginfo`: EINVAL when the trap has no siginfo (a
@@ -1725,8 +1734,244 @@ fn ptrace_request(
             jobctl::listen(task);
             ok(0)
         }
+        PTRACE_SETSIGINFO => ptrace_setsiginfo(pid, data),
+        PTRACE_PEEKSIGINFO => ptrace_peek_siginfo(caller, task, addr, data),
+        PTRACE_GETSIGMASK => {
+            if addr != SIGSET_SIZE {
+                return errno_ret(EINVAL);
+            }
+            let mask = crate::handlers::ptrace_sigmask(task);
+            // SAFETY: data is the tracer's user pointer, range-checked.
+            match unsafe { copy_to_user(data, &mask.to_ne_bytes()) } {
+                Ok(_) => ok(0),
+                Err(_) => errno_ret(EFAULT),
+            }
+        }
+        PTRACE_SETSIGMASK => {
+            if addr != SIGSET_SIZE {
+                return errno_ret(EINVAL);
+            }
+            let mut mask = [0u8; SIGSET_SIZE as usize];
+            // SAFETY: data is the tracer's user pointer, range-checked.
+            if unsafe { copy_from_user(&mut mask, data) }.is_err() {
+                return errno_ret(EFAULT);
+            }
+            crate::handlers::ptrace_set_sigmask(task, u64::from_ne_bytes(mask));
+            ok(0)
+        }
+        PTRACE_GET_SYSCALL_INFO => ptrace_get_syscall_info(pid, addr, data),
         _ => errno_ret(EIO),
     }
+}
+
+/// `ptrace_setoptions`: unknown options are EINVAL here, not EIO as for
+/// PTRACE_SEIZE.
+fn ptrace_setoptions(caller: u64, pid: u64, data: u64) -> SyscallReturn {
+    if let Err(e) = check_ptrace_options(caller, data) {
+        return errno_ret(e);
+    }
+    let _ = with_row(pid, |row| row.options = data);
+    ok(0)
+}
+
+/// `sizeof(sigset_t)` of the kernel ABI, which PTRACE_GETSIGMASK and
+/// PTRACE_SETSIGMASK take in `addr`.
+const SIGSET_SIZE: u64 = 8;
+
+/// `sizeof(struct kernel_siginfo)`: what the kernel keeps of a siginfo. The
+/// rest of the 128 bytes reads back as 0.
+const KERNEL_SIGINFO_SIZE: usize = 48;
+
+/// `known_siginfo_layout`: the kernel knows which bytes of a siginfo this
+/// signal and code use.
+fn known_siginfo_layout(signo: i32, code: i32) -> bool {
+    const SI_KERNEL: i32 = 0x80;
+    const SI_DETHREAD: i32 = -7;
+    const SI_ASYNCNL: i32 = -60;
+    // `sig_sicodes`: how many codes SIGILL, SIGFPE, SIGSEGV, SIGBUS, SIGTRAP,
+    // SIGCHLD and SIGSYS have. Any other signal has those of SIGPOLL.
+    let limit = match signo {
+        4 => 11,
+        8 => 15,
+        11 => 10,
+        7 => 5,
+        31 => 2,
+        _ => 6,
+    };
+    match code {
+        SI_KERNEL => true,
+        1.. => code <= limit,
+        _ => code >= SI_DETHREAD || code == SI_ASYNCNL,
+    }
+}
+
+/// `copy_siginfo_from_user` and `ptrace_setsiginfo`: the tracee goes on with
+/// this siginfo for the signal of its trap. A code the kernel does not know
+/// may not use more than it keeps (`E2BIG`).
+fn ptrace_setsiginfo(pid: u64, data: u64) -> SyscallReturn {
+    let mut info = [0u8; 128];
+    // SAFETY: data is the tracer's user pointer, range-checked.
+    if unsafe { copy_from_user(&mut info[..KERNEL_SIGINFO_SIZE], data) }.is_err() {
+        return errno_ret(EFAULT);
+    }
+    let signo = i32::from_ne_bytes([info[0], info[1], info[2], info[3]]);
+    let code = i32::from_ne_bytes([info[8], info[9], info[10], info[11]]);
+    if !known_siginfo_layout(signo, code) {
+        let mut expansion = [0u8; 128 - KERNEL_SIGINFO_SIZE];
+        let from = data.wrapping_add(KERNEL_SIGINFO_SIZE as u64);
+        // SAFETY: as above.
+        if unsafe { copy_from_user(&mut expansion, from) }.is_err() {
+            return errno_ret(EFAULT);
+        }
+        if expansion.iter().any(|&byte| byte != 0) {
+            return errno_ret(E2BIG);
+        }
+    }
+    match with_row(pid, |row| row.siginfo.as_mut().map(|last| *last = info)) {
+        Some(Some(())) => ok(0),
+        _ => errno_ret(EINVAL),
+    }
+}
+
+/// `ptrace_peek_siginfo`: copy the siginfo of up to `nr` signals queued for the
+/// tracee, from the `off`th on and in the order they were queued, without
+/// taking them. Returns how many it copied.
+fn ptrace_peek_siginfo(caller: u64, task: u64, addr: u64, data: u64) -> SyscallReturn {
+    // `struct ptrace_peeksiginfo_args { u64 off; u32 flags; s32 nr; }`.
+    let mut args = [0u8; 16];
+    // SAFETY: addr is the tracer's user pointer, range-checked.
+    if unsafe { copy_from_user(&mut args, addr) }.is_err() {
+        return errno_ret(EFAULT);
+    }
+    let off = u64::from_ne_bytes(args[0..8].try_into().unwrap_or([0; 8]));
+    let flags = u32::from_ne_bytes(args[8..12].try_into().unwrap_or([0; 4]));
+    let nr = i32::from_ne_bytes(args[12..16].try_into().unwrap_or([0; 4]));
+    if flags & !PTRACE_PEEKSIGINFO_SHARED != 0 || nr < 0 {
+        return errno_ret(EINVAL);
+    }
+    let key = if flags & PTRACE_PEEKSIGINFO_SHARED != 0 {
+        crate::handlers::shared_pending_key(task)
+    } else {
+        task
+    };
+    let mut copied = 0u64;
+    while copied < nr as u64 {
+        let Some(info) = crate::handlers::peek_queued_siginfo(key, off.saturating_add(copied))
+        else {
+            break;
+        };
+        let to = data.wrapping_add(copied * info.len() as u64);
+        // SAFETY: as above.
+        if unsafe { copy_to_user(to, &info) }.is_err() {
+            if copied == 0 {
+                return errno_ret(EFAULT);
+            }
+            break;
+        }
+        copied += 1;
+        if crate::handlers::is_signal_pending(caller) {
+            break;
+        }
+    }
+    ok(copied)
+}
+
+/// `PTRACE_SYSCALL_INFO_*`: what PTRACE_GET_SYSCALL_INFO describes.
+const SYSCALL_INFO_NONE: u8 = 0;
+const SYSCALL_INFO_ENTRY: u8 = 1;
+const SYSCALL_INFO_EXIT: u8 = 2;
+const SYSCALL_INFO_SECCOMP: u8 = 3;
+
+/// `syscall_get_arch`: `AUDIT_ARCH_X86_64` or `AUDIT_ARCH_AARCH64`.
+#[cfg(target_arch = "x86_64")]
+const AUDIT_ARCH: u32 = 0xc000_003e;
+#[cfg(not(target_arch = "x86_64"))]
+const AUDIT_ARCH: u32 = 0xc000_00b7;
+
+/// `ptrace_get_syscall_info`: the system call of the trap, whose siginfo and
+/// message tell what kind of trap it is, into the tracer's `struct
+/// ptrace_syscall_info` of `user_size` bytes. Returns the size of all of it.
+fn ptrace_get_syscall_info(pid: u64, user_size: u64, data: u64) -> SyscallReturn {
+    let Some(regs) = get_tracee_regs(pid) else {
+        return errno_ret(ESRCH);
+    };
+    let (code, message, orig) = with_row(pid, |row| {
+        let code = row.siginfo.map_or(0, |info| {
+            i32::from_ne_bytes([info[8], info[9], info[10], info[11]])
+        });
+        (code, row.message, row.view.orig)
+    })
+    .unwrap_or((0, 0, u64::MAX));
+    let op = if code == (SIGTRAP | 0x80) as i32 {
+        match message {
+            PTRACE_EVENTMSG_SYSCALL_ENTRY => SYSCALL_INFO_ENTRY,
+            PTRACE_EVENTMSG_SYSCALL_EXIT => SYSCALL_INFO_EXIT,
+            _ => SYSCALL_INFO_NONE,
+        }
+    } else if code == (SIGTRAP | (PTRACE_EVENT_SECCOMP << 8)) as i32 {
+        SYSCALL_INFO_SECCOMP
+    } else {
+        SYSCALL_INFO_NONE
+    };
+    // `instruction_pointer`, `user_stack_pointer`, the return value, and
+    // `syscall_get_arguments` (arm64 has the first in `orig_x0`, which is `x0`
+    // until the call returns).
+    #[cfg(target_arch = "x86_64")]
+    let (ip, sp, ret, args) = (
+        regs.rip,
+        regs.rsp,
+        regs.rax,
+        [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    let (ip, sp, ret, args) = (
+        regs.pc,
+        regs.sp,
+        regs.regs[0],
+        [
+            regs.regs[0],
+            regs.regs[1],
+            regs.regs[2],
+            regs.regs[3],
+            regs.regs[4],
+            regs.regs[5],
+        ],
+    );
+    let mut info = [0u8; 88];
+    info[0] = op;
+    info[4..8].copy_from_slice(&AUDIT_ARCH.to_ne_bytes());
+    info[8..16].copy_from_slice(&ip.to_ne_bytes());
+    info[16..24].copy_from_slice(&sp.to_ne_bytes());
+    let size = match op {
+        SYSCALL_INFO_ENTRY | SYSCALL_INFO_SECCOMP => {
+            // `syscall_get_nr` is an int.
+            let nr = orig as i32 as i64 as u64;
+            info[24..32].copy_from_slice(&nr.to_ne_bytes());
+            for (i, arg) in args.iter().enumerate() {
+                info[32 + 8 * i..40 + 8 * i].copy_from_slice(&arg.to_ne_bytes());
+            }
+            if op == SYSCALL_INFO_SECCOMP {
+                // `ret_data`: the filter's data, the event message.
+                info[80..84].copy_from_slice(&(message as u32).to_ne_bytes());
+                84
+            } else {
+                80
+            }
+        }
+        SYSCALL_INFO_EXIT => {
+            // `syscall_get_error`: a value in the errno range is an error.
+            info[24..32].copy_from_slice(&ret.to_ne_bytes());
+            info[32] = u8::from(ret >= (-4095i64) as u64);
+            33
+        }
+        _ => 24,
+    };
+    let write = size.min(usize::try_from(user_size).unwrap_or(usize::MAX));
+    // SAFETY: data is the tracer's user pointer, range-checked.
+    if write != 0 && unsafe { copy_to_user(data, &info[..write]) }.is_err() {
+        return errno_ret(EFAULT);
+    }
+    ok(size as u64)
 }
 
 /// `sizeof(struct user)` on x86_64.

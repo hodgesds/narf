@@ -19,11 +19,14 @@ use crate::abi_tid_lookup_tests::{
 use crate::handlers::{sig_bit, signal_pending_of, task_fatal_signal_pending, SYSCALL_NUM_NONE};
 use crate::jobctl;
 use crate::ptrace::{
-    PTRACE_ATTACH, PTRACE_GETEVENTMSG, PTRACE_GETSIGINFO, PTRACE_INTERRUPT, PTRACE_LISTEN,
-    PTRACE_O_EXITKILL, PTRACE_O_TRACESYSGOOD, PTRACE_SEIZE,
+    PTRACE_ATTACH, PTRACE_GETEVENTMSG, PTRACE_GETSIGINFO, PTRACE_GETSIGMASK,
+    PTRACE_GET_SYSCALL_INFO, PTRACE_INTERRUPT, PTRACE_LISTEN, PTRACE_O_EXITKILL,
+    PTRACE_O_TRACESYSGOOD, PTRACE_PEEKSIGINFO, PTRACE_PEEKSIGINFO_SHARED, PTRACE_SEIZE,
+    PTRACE_SETSIGINFO, PTRACE_SETSIGMASK, PTRACE_SYSCALL,
 };
 
 const SIGKILL: u32 = 9;
+const SIGUSR1: u32 = 10;
 const SIGTRAP: u32 = 5;
 const SIGCONT: u32 = 18;
 const SIGSTOP: u32 = 19;
@@ -37,16 +40,24 @@ const P_PID: u64 = 1;
 const CLD_TRAPPED: i32 = 4;
 
 /// A return to user mode, which takes the signals and traps of the thread that
-/// [`set_task`] made the running one.
+/// [`set_task`] made the running one; or a system call of it, with `ret` its
+/// result.
+#[derive(Default)]
 struct Frame {
     args: SyscallArgs,
+    ret: Option<SyscallReturn>,
 }
 
 impl TrapContext for Frame {
     fn args(&self) -> &SyscallArgs {
         &self.args
     }
-    fn set_return(&mut self, _ret: SyscallReturn) {}
+    fn set_return(&mut self, ret: SyscallReturn) {
+        self.ret = Some(ret);
+    }
+    fn pending_return(&self) -> Option<SyscallReturn> {
+        self.ret
+    }
     fn user_rsp(&self) -> u64 {
         0
     }
@@ -65,9 +76,7 @@ impl TrapContext for Frame {
 /// `task` returns to user mode. True if it did something there.
 fn run(task: u64) -> bool {
     set_task(task);
-    let mut frame = Frame {
-        args: SyscallArgs::default(),
-    };
+    let mut frame = Frame::default();
     let acted = crate::default_signal_delivery(&mut frame, SYSCALL_NUM_NONE);
     set_task(FAKE_TASK);
     acted
@@ -96,7 +105,7 @@ const fn stopped(code: u32) -> i32 {
     ((code as i32) << 8) | 0x7f
 }
 
-fn word(info: &[u8; 128], at: usize) -> i32 {
+fn word(info: &[u8], at: usize) -> i32 {
     i32::from_ne_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]])
 }
 
@@ -458,3 +467,239 @@ fn smoke_abi_ptrace_new_thread_joins_group_stop() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_new_thread_joins_group_stop);
+
+/// [`SIB_TASK`] is seized with `options`, interrupted, and in that trap.
+fn trap_seized(options: u64) -> Result<(), &'static str> {
+    if ptrace(PTRACE_SEIZE, SIB_TID, 0, options) != Some(0)
+        || ptrace(PTRACE_INTERRUPT, SIB_TID, 0, 0) != Some(0)
+        || !run(SIB_TASK)
+        || !crate::ptrace::is_task_ptrace_stopped(SIB_TASK)
+    {
+        return Err("the seized thread did not trap");
+    }
+    Ok(())
+}
+
+/// The tracer resumes [`SIB_TASK`] with `request`, and it leaves its trap as a
+/// woken thread does.
+fn resume(request: u64) -> Result<(), &'static str> {
+    if ptrace(request, SIB_TID, 0, 0) != Some(0) {
+        return Err("the tracer could not resume the tracee");
+    }
+    let _ = jobctl::leave_trap(SIB_TASK);
+    Ok(())
+}
+
+/// PTRACE_GETSIGMASK and PTRACE_SETSIGMASK take the size of a sigset in `addr`,
+/// and a new mask keeps SIGKILL and SIGSTOP out.
+fn smoke_abi_ptrace_sigmask() -> TestResult {
+    with_tracee(|| {
+        trap_seized(0)?;
+        let mut mask = 0u64;
+        let at = &mut mask as *mut u64 as u64;
+        if ptrace(PTRACE_GETSIGMASK, SIB_TID, 4, at) != Some(EINVAL)
+            || ptrace(PTRACE_SETSIGMASK, SIB_TID, 16, at) != Some(EINVAL)
+        {
+            return Err("a sigset size other than 8 is not EINVAL");
+        }
+        crate::handlers::set_signal_mask_for_task(SIB_TASK, sig_bit(SIGUSR1));
+        if ptrace(PTRACE_GETSIGMASK, SIB_TID, 8, at) != Some(0) || mask != sig_bit(SIGUSR1) {
+            return Err("PTRACE_GETSIGMASK did not read the mask");
+        }
+        let all = u64::MAX;
+        if ptrace(PTRACE_SETSIGMASK, SIB_TID, 8, &all as *const u64 as u64) != Some(0)
+            || crate::handlers::signal_mask_of(SIB_TASK) != !(sig_bit(SIGKILL) | sig_bit(SIGSTOP))
+        {
+            return Err("PTRACE_SETSIGMASK did not set the mask without SIGKILL and SIGSTOP");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_sigmask);
+
+/// PTRACE_SETSIGINFO replaces the siginfo of the trap, of which the kernel keeps
+/// 48 bytes: for a code it knows the rest reads back as 0, and for one it does
+/// not the rest must be 0 (`E2BIG`). Out of a trap it is ESRCH.
+fn smoke_abi_ptrace_setsiginfo() -> TestResult {
+    with_tracee(|| {
+        let mut info = [0u8; 128];
+        info[0..4].copy_from_slice(&(SIGUSR1 as i32).to_ne_bytes());
+        info[16..20].copy_from_slice(&77i32.to_ne_bytes());
+        info[100] = 1;
+        if ptrace(PTRACE_SEIZE, SIB_TID, 0, 0) != Some(0)
+            || ptrace(PTRACE_SETSIGINFO, SIB_TID, 0, info.as_ptr() as u64) != Some(ESRCH)
+        {
+            return Err("PTRACE_SETSIGINFO reached a running tracee");
+        }
+        if ptrace(PTRACE_INTERRUPT, SIB_TID, 0, 0) != Some(0) || !run(SIB_TASK) {
+            return Err("the seized thread did not trap");
+        }
+        if ptrace(PTRACE_SETSIGINFO, SIB_TID, 0, info.as_ptr() as u64) != Some(0) {
+            return Err("PTRACE_SETSIGINFO with SI_USER failed");
+        }
+        let back = siginfo(SIB_TID)?;
+        if back[..48] != info[..48] || back[48..].iter().any(|&byte| byte != 0) {
+            return Err("the siginfo read back is not the 48 bytes that were set");
+        }
+        // The code of PTRACE_EVENT_STOP is not one of SIGTRAP's.
+        info[0..4].copy_from_slice(&(SIGTRAP as i32).to_ne_bytes());
+        info[8..12].copy_from_slice(&((SIGTRAP | (PTRACE_EVENT_STOP << 8)) as i32).to_ne_bytes());
+        if ptrace(PTRACE_SETSIGINFO, SIB_TID, 0, info.as_ptr() as u64) != Some(E2BIG) {
+            return Err("an unknown code with more than 48 bytes is not E2BIG");
+        }
+        info[100] = 0;
+        if ptrace(PTRACE_SETSIGINFO, SIB_TID, 0, info.as_ptr() as u64) != Some(0) {
+            return Err("an unknown code within 48 bytes was refused");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_setsiginfo);
+
+/// PTRACE_PEEKSIGINFO reads the siginfo of queued signals, the thread's or with
+/// PTRACE_PEEKSIGINFO_SHARED the process's, in the order that they were queued,
+/// and leaves them pending.
+fn smoke_abi_ptrace_peeksiginfo() -> TestResult {
+    const SI_QUEUE: i32 = -1;
+    fn peek(off: u64, flags: u32, nr: i32, out: &mut [[u8; 128]; 4]) -> Option<i64> {
+        let mut args = [0u8; 16];
+        args[0..8].copy_from_slice(&off.to_ne_bytes());
+        args[8..12].copy_from_slice(&flags.to_ne_bytes());
+        args[12..16].copy_from_slice(&nr.to_ne_bytes());
+        ptrace(
+            PTRACE_PEEKSIGINFO,
+            SIB_TID,
+            args.as_ptr() as u64,
+            out.as_mut_ptr() as u64,
+        )
+    }
+    with_tracee(|| {
+        trap_seized(0)?;
+        let shared = crate::handlers::shared_pending_key(SIB_TASK);
+        let queued = [
+            (SIB_TASK, 40, 1),
+            (SIB_TASK, 41, 2),
+            (SIB_TASK, 40, 3),
+            (shared, 42, 4),
+        ];
+        for (key, signum, value) in queued {
+            if crate::handlers::__test_queue_signal(key, signum, SI_QUEUE, value, 1).is_none() {
+                return Err("cannot queue the signals");
+            }
+        }
+        let value = |info: &[u8; 128]| u64::from_ne_bytes(info[24..32].try_into().unwrap());
+        let mut out = [[0u8; 128]; 4];
+        if peek(0, 0, 4, &mut out) != Some(3) {
+            return Err("PTRACE_PEEKSIGINFO did not find the thread's three signals");
+        }
+        for (info, &(_, signum, sent)) in out.iter().zip(&queued[..3]) {
+            if word(info, 0) != signum as i32 || value(info) != sent {
+                return Err("PTRACE_PEEKSIGINFO is not in the order of queueing");
+            }
+        }
+        if peek(1, 0, 1, &mut out) != Some(1) || word(&out[0], 0) != 41 {
+            return Err("PTRACE_PEEKSIGINFO did not start at its offset");
+        }
+        if peek(0, PTRACE_PEEKSIGINFO_SHARED, 4, &mut out) != Some(1)
+            || word(&out[0], 0) != 42
+            || value(&out[0]) != 4
+        {
+            return Err("PTRACE_PEEKSIGINFO_SHARED did not read the process's signal");
+        }
+        if peek(3, 0, 4, &mut out) != Some(0) {
+            return Err("PTRACE_PEEKSIGINFO past the end did not return 0");
+        }
+        if peek(0, 2, 1, &mut out) != Some(EINVAL) || peek(0, 0, -1, &mut out) != Some(EINVAL) {
+            return Err("an unknown flag or a negative count is not EINVAL");
+        }
+        let all = sig_bit(40) | sig_bit(41) | sig_bit(42);
+        if signal_pending_of(SIB_TASK) & all != all {
+            return Err("PTRACE_PEEKSIGINFO took a signal");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_peeksiginfo);
+
+/// `syscall_get_arch`.
+#[cfg(target_arch = "x86_64")]
+const AUDIT_ARCH: u32 = 0xc000_003e;
+#[cfg(not(target_arch = "x86_64"))]
+const AUDIT_ARCH: u32 = 0xc000_00b7;
+
+/// PTRACE_GET_SYSCALL_INFO: at PTRACE_EVENT_STOP only where the thread is, at a
+/// syscall-entry stop the call, and at the exit stop its result. It copies what
+/// fits in `addr` bytes and returns the size of all of it.
+fn smoke_abi_ptrace_get_syscall_info() -> TestResult {
+    const NR: u64 = 39;
+    const RESULT: u64 = 0x1234;
+    with_tracee(|| {
+        trap_seized(PTRACE_O_TRACESYSGOOD)?;
+        let mut info = [0xffu8; 88];
+        let at = info.as_mut_ptr() as u64;
+        if ptrace(PTRACE_GET_SYSCALL_INFO, SIB_TID, 88, at) != Some(24)
+            || info[0] != 0
+            || word(&info, 4) != AUDIT_ARCH as i32
+            || info[24] != 0xff
+        {
+            return Err("PTRACE_EVENT_STOP is not a stop without a system call");
+        }
+        resume(PTRACE_SYSCALL)?;
+        set_task(SIB_TASK);
+        let skipped = crate::ptrace::syscall_entry(&mut Frame::default(), NR, false);
+        set_task(FAKE_TASK);
+        if skipped || !crate::ptrace::is_task_ptrace_stopped(SIB_TASK) {
+            return Err("the thread did not stop at the entry of its system call");
+        }
+        info = [0xff; 88];
+        if ptrace(PTRACE_GET_SYSCALL_INFO, SIB_TID, 1, at) != Some(80)
+            || info[0] != 1
+            || info[1] != 0xff
+        {
+            return Err("PTRACE_GET_SYSCALL_INFO did not copy only what fits");
+        }
+        if ptrace(PTRACE_GET_SYSCALL_INFO, SIB_TID, 88, at) != Some(80)
+            || u64::from_ne_bytes(info[24..32].try_into().unwrap()) != NR
+        {
+            return Err("the entry stop does not show the system call");
+        }
+        resume(PTRACE_SYSCALL)?;
+        set_task(SIB_TASK);
+        let mut frame = Frame {
+            ret: Some(SyscallReturn::ok(RESULT)),
+            ..Frame::default()
+        };
+        crate::ptrace::syscall_exit(&mut frame, NR, None);
+        set_task(FAKE_TASK);
+        if ptrace(PTRACE_GET_SYSCALL_INFO, SIB_TID, 88, at) != Some(33)
+            || info[0] != 2
+            || u64::from_ne_bytes(info[24..32].try_into().unwrap()) != RESULT
+            || info[32] != 0
+        {
+            return Err("the exit stop does not show the result");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_get_syscall_info);
+
+/// `ptrace_setoptions`: an unknown option is EINVAL, where PTRACE_SEIZE says
+/// EIO. On x86_64 PTRACE_OLDSETOPTIONS is the same request.
+fn smoke_abi_ptrace_setoptions() -> TestResult {
+    const PTRACE_SETOPTIONS: u64 = 0x4200;
+    with_tracee(|| {
+        trap_seized(0)?;
+        if ptrace(PTRACE_SETOPTIONS, SIB_TID, 0, 1 << 30) != Some(EINVAL) {
+            return Err("PTRACE_SETOPTIONS with an unknown option is not EINVAL");
+        }
+        if ptrace(PTRACE_SETOPTIONS, SIB_TID, 0, PTRACE_O_TRACESYSGOOD) != Some(0) {
+            return Err("PTRACE_SETOPTIONS failed");
+        }
+        #[cfg(target_arch = "x86_64")]
+        if ptrace(crate::ptrace::PTRACE_OLDSETOPTIONS, SIB_TID, 0, 0) != Some(0) {
+            return Err("PTRACE_OLDSETOPTIONS is not PTRACE_SETOPTIONS");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_setoptions);

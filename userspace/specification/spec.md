@@ -1658,7 +1658,8 @@ for it by that id (`__WALL` for a thread that is not the leader), and the other
 threads of its process are not traced. `PTRACE_SEIZE` attaches without stopping
 the thread; `addr` must be 0 and `data` hold only option bits, or it fails with
 `EIO`, and `PTRACE_O_SUSPEND_SECCOMP` needs `CAP_SYS_ADMIN` (`EPERM`).
-`PTRACE_SETOPTIONS` with an unknown bit is `EINVAL`. `PTRACE_ATTACH` sends
+`PTRACE_SETOPTIONS`, on x86_64 also by its old number `PTRACE_OLDSETOPTIONS`,
+is `EINVAL` with an unknown bit. `PTRACE_ATTACH` sends
 SIGSTOP. A traced thread does not stop with its process: it traps. A thread of
 `PTRACE_SEIZE` reports that trap as `PTRACE_EVENT_STOP` with the stop signal, or
 with SIGTRAP when the process is not stopped (any more); one of `PTRACE_ATTACH`
@@ -1681,6 +1682,17 @@ the pending set it came from, with its siginfo. When the tracer exits, or
 detaches, the thread leaves its trap, takes part in a stop of its process, and is
 killed if the tracer had set `PTRACE_O_EXITKILL`. `PTRACE_DETACH` resumes it
 with the signal in `data`, which must be 0 to 64 (`EIO`).
+`PTRACE_GETSIGMASK` and `PTRACE_SETSIGMASK` take the size of a sigset, 8, in
+`addr` (`EINVAL`). A thread in sigsuspend, ppoll and the like shows the mask that
+it goes back to, and a new mask, without SIGKILL and SIGSTOP, replaces that one.
+`PTRACE_SETSIGINFO` replaces the siginfo of a trap that has one (`EINVAL`). The
+kernel keeps 48 bytes of it, and a code it does not know may not use more
+(`E2BIG`). `PTRACE_PEEKSIGINFO` copies the siginfo of queued signals, the
+thread's or with `PTRACE_PEEKSIGINFO_SHARED` the process's, in the order they
+were queued, without taking them. `PTRACE_GET_SYSCALL_INFO` describes the system
+call of a syscall-entry, syscall-exit or seccomp stop, copies what fits in `addr`
+bytes, and returns the size of the whole description; like Linux it knows a
+syscall stop only by `PTRACE_O_TRACESYSGOOD`'s code.
 Explicit stream shutdown publishes the same readiness notification as final
 descriptor close; a peer parked in an infinite poll/epoll wait wakes to
 `POLL_IN|POLL_HUP` and can consume EOF.
