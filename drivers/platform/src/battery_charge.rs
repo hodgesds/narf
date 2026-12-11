@@ -238,7 +238,15 @@ pub mod thinkpad {
         /// `tpacpi_battery_set`.
         fn set(&self, what: What, battery: usize, value: i32) -> Result<(), FsError> {
             // The value in the low 8 bits, the battery in bits 8-9.
-            let param = value | (battery as i32) << 8;
+            // BCSS encodes the user-visible 100% as zero (EC default).
+            // Keep the logical value for set_validate: get() decodes
+            // that zero back to 100 before comparing the read-back.
+            let wire_value = if what == What::ThresholdStop && value == 100 {
+                0
+            } else {
+                value
+            };
+            let param = wire_value | (battery as i32) << 8;
             let (method, param) = match what {
                 What::ThresholdStart => (SET_START, param),
                 What::ThresholdStop => (SET_STOP, param),
@@ -256,9 +264,19 @@ pub mod thinkpad {
         }
 
         /// `tpacpi_battery_set_validate`: write, read back, wait 500 ms
-        /// and read once more before giving up with EIO.
+        /// and read once more before giving up with EIO. NARF also
+        /// applies this to thresholds; upstream's threshold stores call
+        /// the plain setter. Reference: [Linux thinkpad_acpi.c](https://github.com/torvalds/linux/blob/03b7d7c0643bfc79f56f3b94ba170b808d483b79/drivers/platform/x86/lenovo/thinkpad_acpi.c).
         fn set_validate(&self, what: What, battery: usize, value: i32) -> Result<(), FsError> {
-            self.set(what, battery, value)?;
+            self.set(what, battery, value).map_err(|e| {
+                // Preserve the threshold store's existing errno for a
+                // rejected BCSS command, distinct from a read-back mismatch.
+                if what == What::ThresholdStop {
+                    FsError::InvalidData
+                } else {
+                    e
+                }
+            })?;
             if self.get(what, battery)? == value {
                 return Ok(());
             }
@@ -376,8 +394,7 @@ pub mod thinkpad {
                     if value > 99 || value > data.charge_stop as u64 {
                         return Err(FsError::InvalidData);
                     }
-                    self.set(What::ThresholdStart, battery, value as i32)
-                        .map_err(|_| FsError::NoDevice)?;
+                    self.set_validate(What::ThresholdStart, battery, value as i32)?;
                     self.state.lock().batteries[battery].charge_start = value as i32;
                     Ok(())
                 }
@@ -388,11 +405,9 @@ pub mod thinkpad {
                     if !(1..=100).contains(&value) || value < data.charge_start as u64 {
                         return Err(FsError::InvalidData);
                     }
+                    self.set_validate(What::ThresholdStop, battery, value as i32)?;
                     self.state.lock().batteries[battery].charge_stop = value as i32;
-                    // The EC reads 0 as "default": charge to 100%.
-                    let value = if value == 100 { 0 } else { value as i32 };
-                    self.set(What::ThresholdStop, battery, value)
-                        .map_err(|_| FsError::InvalidData)
+                    Ok(())
                 }
                 _ => Err(FsError::InvalidData),
             }

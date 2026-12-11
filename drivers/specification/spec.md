@@ -819,6 +819,11 @@ because the firmware has no read), IdeaPad (`GBMD`/`SBMC` as the
 `charge_types` extension), HP (`HPWMI_BATTERY_CHARGE_MODE` as the
 `charge_behaviour` extension, on the boards in Linux's quirk table) and
 Acer (acer-wmi-battery: `temp` and the health mode as `charge_types`).
+For ThinkPad threshold writes, NARF confirms the requested percentage
+with a live firmware read. On mismatch it waits 500 ms and reads once
+more; a persistent mismatch returns EIO without updating the cached
+bound used to validate the opposite threshold. An end threshold of
+100% is encoded as zero only on the firmware wire.
 Dell (`dell_battery`, dell-laptop's hook on `BAT0` on a
 `dell_device_table` machine) adds `charge_types`,
 `charge_control_start_threshold` and `charge_control_end_threshold` over
