@@ -1349,10 +1349,8 @@ unsafe fn map_4kb_locked(
     invalidate_local: bool,
 ) -> Result<(), MapError> {
     // SAFETY: forwarded.
-    let leaf = unsafe { &mut *ensure_leaf_locked(pml4_phys, virt, flags)? };
-    if leaf.is_present() {
-        return Err(MapError::AlreadyMapped);
-    }
+    let leaf =
+        unsafe { &mut *ensure_leaf_locked(pml4_phys, virt, flags, |leaf| !leaf.is_present())? };
     *leaf = PageTableEntry::new(phys, flags | PtFlags::PRESENT);
 
     // Diagnostic readback: if the leaf entry we just wrote doesn't
@@ -1394,16 +1392,16 @@ pub(crate) unsafe fn store_swap_leaf_locked(
     raw: u64,
 ) -> Result<(), MapError> {
     // SAFETY: forwarded.
-    let leaf = unsafe { &mut *ensure_leaf_locked(pml4_phys, virt, PtFlags::USER)? };
-    if leaf.raw() != 0 {
-        return Err(MapError::AlreadyMapped);
-    }
+    let leaf = unsafe {
+        &mut *ensure_leaf_locked(pml4_phys, virt, PtFlags::USER, |leaf| leaf.raw() == 0)?
+    };
     *leaf = PageTableEntry::from_raw(raw);
     Ok(())
 }
 
 /// The 4 KiB leaf of `virt`, under tables that are made where there are none
-/// and that let through what a leaf with `flags` allows.
+/// and that let through what a leaf with `flags` allows. If the leaf is not
+/// `free`, the tables there let through no more than before.
 ///
 /// # Safety
 /// As [`map_4kb`], with the per-root page-table lock held.
@@ -1411,6 +1409,7 @@ unsafe fn ensure_leaf_locked(
     pml4_phys: PhysAddr,
     virt: VirtAddr,
     flags: PtFlags,
+    free: impl FnOnce(&PageTableEntry) -> bool,
 ) -> Result<*mut PageTableEntry, MapError> {
     let idx = WalkIndices::from_virt(virt);
     // Intermediate tables need `USER` whenever the leaf does — the
@@ -1448,6 +1447,9 @@ unsafe fn ensure_leaf_locked(
 
     // SAFETY: the pointer is non-null, aligned, and points to a live value for this access.
     let pt = unsafe { &mut *pt_phys.kernel_mut_ptr::<PageTable>() };
+    if !free(&pt.entries[idx.pt]) {
+        return Err(MapError::AlreadyMapped);
+    }
     promote_intermediate_flags(&mut pml4.entries[idx.pml4], base_flags);
     promote_intermediate_flags(&mut pdpt.entries[idx.pdpt], base_flags);
     promote_intermediate_flags(&mut pd.entries[idx.pd], base_flags);

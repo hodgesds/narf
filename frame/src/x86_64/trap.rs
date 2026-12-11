@@ -2243,7 +2243,6 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         //   bit 2 (U): set if CPL=3
         const PF_P: u64 = 1 << 0;
         const PF_W: u64 = 1 << 1;
-        #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
         const PF_U: u64 = 1 << 2;
         let ec = frame.error_code;
         let cr2: u64;
