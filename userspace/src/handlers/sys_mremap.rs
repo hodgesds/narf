@@ -112,28 +112,65 @@ unsafe fn publish_shared_mremap_alias_locked(
         target_punched: false,
         source_shrunk: false,
     };
-    let source_end = old_addr
-        .checked_add(len)
-        .ok_or_else(|| early(narf_memory::AddressSpaceError::OutOfRange))?;
+    let duplicate = mode == narf_memory::SharedMremapMode::Duplicate;
+    // A duplicate moves nothing out of `old_addr` (`vrm_overlaps` with an old
+    // length of 0); its target may even take the source VMA, which a fixed
+    // duplicate then finds gone (-EFAULT after the unmap, `mremap_to`).
+    let source_end = if duplicate {
+        old_addr
+    } else {
+        old_addr
+            .checked_add(len)
+            .ok_or_else(|| early(narf_memory::AddressSpaceError::OutOfRange))?
+    };
     let destination_end = new_addr
         .checked_add(len)
         .ok_or_else(|| early(narf_memory::AddressSpaceError::OutOfRange))?;
     if old_addr < destination_end && new_addr < source_end {
         return Err(early(narf_memory::AddressSpaceError::Overlap));
     }
+    // What of the source VMA the alias maps once a fixed target is gone: a
+    // duplicate reads past it only from its file, never from a SysV segment
+    // (memory refuses that), so the SysV plan covers no more than that.
+    let source_len = if duplicate {
+        let survives = if fixed && new_addr >= old_addr {
+            new_addr - old_addr
+        } else {
+            len
+        };
+        // SAFETY: the caller holds the VMA transaction.
+        unsafe { as_ref.region_extent_from_locked(VirtAddr::new(old_addr)) }
+            .unwrap_or(0)
+            .min(len)
+            .min(survives)
+    } else {
+        len
+    };
 
     let shm_plan = {
         let task = current_task_id();
         let lpid = task_to_pid_raw(task).unwrap_or(task);
         let as_key = shm_as_key_ref(as_ref);
-        // SAFETY: the caller holds shm_mapping_transaction(as_key) through
-        // plan consumption and the VMA transaction keeps both ranges stable.
-        unsafe { shm_prepare_mremap_shared_alias_locked(as_key, old_addr, len, new_addr, lpid) }
-            .map_err(|error| early(shm_mremap_prepare_error(error)))?
+        if source_len == 0 {
+            // The fixed target takes the whole source VMA at `old_addr`:
+            // there is no attachment to duplicate, only the target to retire
+            // before memory reports the VMA gone.
+            // SAFETY: the caller holds shm_mapping_transaction(as_key) through
+            // plan consumption and the VMA transaction keeps both ranges stable.
+            unsafe { shm_prepare_mremap_punch_locked(as_key, new_addr, len, lpid) }
+        } else {
+            // SAFETY: as above.
+            unsafe {
+                shm_prepare_mremap_shared_destination_locked(
+                    as_key, old_addr, source_len, new_addr, len, lpid, false,
+                )
+            }
+        }
+        .map_err(|error| early(shm_mremap_prepare_error(error)))?
     };
 
     let result =
-        crate::mapped_file::publish_current_owner_alias(old_addr, new_addr, len, fixed, || {
+        crate::mapped_file::publish_current_owner_alias(old_addr, new_addr, len, fixed, duplicate, || {
             if fixed {
                 // SAFETY: caller holds the VMA and shared-owner transactions;
                 // file/SysV metadata has been prepared for the same ranges.

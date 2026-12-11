@@ -1188,8 +1188,10 @@ fn publish_fixed_remap<T>(
 
 /// Publish a shared/file-backed mremap alias while keeping file-demand faults
 /// serialized with destination-owner registration. `old_addr` names the first
-/// byte of backing to clone; this works for both equal-length DONTUNMAP and the
-/// legacy zero-old-length shared duplication (whose alias length is `len`).
+/// byte of backing to clone. An equal-length DONTUNMAP alias clones the rows
+/// of `[old_addr, old_addr + len)`; a `duplicate` (the legacy zero-old-length
+/// shared duplication) maps the object of the row at `old_addr` from there for
+/// `len` bytes, past the end of that row if it asks (`copy_vma`).
 ///
 /// A fixed operation prepares its target-owner punch in the same transaction.
 /// Memory's typed outcome decides the commit: success publishes the alias and
@@ -1202,6 +1204,7 @@ pub(crate) fn publish_current_owner_alias<T>(
     new_addr: u64,
     len: u64,
     fixed: bool,
+    duplicate: bool,
     publish: impl FnOnce() -> Result<T, narf_memory::FixedRelocationError>,
 ) -> Result<T, narf_memory::FixedRelocationError> {
     let Some(address_space_id) = current_address_space_id() else {
@@ -1209,7 +1212,15 @@ pub(crate) fn publish_current_owner_alias<T>(
         // no file-owner rows. Keep that path identical to anonymous aliases.
         return publish();
     };
-    publish_owner_alias(address_space_id, old_addr, new_addr, len, fixed, publish)
+    publish_owner_alias(
+        address_space_id,
+        old_addr,
+        new_addr,
+        len,
+        fixed,
+        duplicate,
+        publish,
+    )
 }
 
 /// Publish an ordinary shared/file-backed mremap move. Unlike alias
@@ -1401,6 +1412,7 @@ fn publish_owner_alias<T>(
     new_addr: u64,
     len: u64,
     fixed: bool,
+    duplicate: bool,
     publish: impl FnOnce() -> Result<T, narf_memory::FixedRelocationError>,
 ) -> Result<T, narf_memory::FixedRelocationError> {
     // An address space without file owners needs neither a new global bucket
@@ -1420,11 +1432,17 @@ fn publish_owner_alias<T>(
     let new_end = new_addr
         .checked_add(len)
         .ok_or_else(|| fail(AddressSpaceError::OutOfRange))?;
+    // A duplicate's source is the VMA at `old_addr`, however far it reads.
+    let source_end = if duplicate {
+        old_addr.saturating_add(1)
+    } else {
+        old_end
+    };
     let source_owned = owners.iter().any(|mapping| {
         mapping
             .base
             .checked_add(mapping.len)
-            .is_some_and(|end| mapping.base < old_end && old_addr < end)
+            .is_some_and(|end| mapping.base < source_end && old_addr < end)
     });
     let target_owned = fixed
         && owners.iter().any(|mapping| {
@@ -1440,7 +1458,12 @@ fn publish_owner_alias<T>(
         return publish();
     }
 
-    let aliases = prepare_aliases_locked(&owners, old_addr, new_addr, len).map_err(fail)?;
+    let aliases = if duplicate {
+        prepare_duplicate_locked(&owners, old_addr, new_addr, len)
+    } else {
+        prepare_aliases_locked(&owners, old_addr, new_addr, len)
+    }
+    .map_err(fail)?;
     let suffixes = if fixed {
         Some(prepare_punch_locked(&mut owners, new_addr, len, aliases.len()).map_err(fail)?)
     } else {
@@ -4203,6 +4226,69 @@ fn punch(address_space_id: u64, base: u64, len: u64) {
     punch_locked(&mut owners, base, len);
 }
 
+/// The row of a shared duplicate (mremap with an old length of 0): the object
+/// of the row at `old_addr`, from that offset, for `len` bytes at `new_addr`
+/// (`copy_vma` of the new length). Past the row's end the new mapping reads
+/// further into the same object, and a fault past the object is SIGBUS. No
+/// row at `old_addr` (anonymous shared memory) gives none.
+fn prepare_duplicate_locked(
+    owners: &[MappingOwner],
+    old_addr: u64,
+    new_addr: u64,
+    len: u64,
+) -> Result<Vec<MappingOwner>, AddressSpaceError> {
+    let mut aliases = Vec::new();
+    let Some(mapping) = find_owner(owners, old_addr) else {
+        return Ok(aliases);
+    };
+    new_addr
+        .checked_add(len)
+        .ok_or(AddressSpaceError::OutOfRange)?;
+    let source_offset = old_addr - mapping.base;
+    let file_offset = mapping
+        .file_offset
+        .checked_add(source_offset)
+        .ok_or(AddressSpaceError::OutOfRange)?;
+    file_offset
+        .checked_add(len)
+        .ok_or(AddressSpaceError::OutOfRange)?;
+    let writeback = match mapping.writeback.as_ref() {
+        Some(original) => {
+            let first = usize::try_from(source_offset >> 12)
+                .map_err(|_| AddressSpaceError::AllocationFailed)?;
+            let pages =
+                usize::try_from(len >> 12).map_err(|_| AddressSpaceError::AllocationFailed)?;
+            Some(FileWriteback {
+                offset: original
+                    .offset
+                    .checked_add(source_offset)
+                    .ok_or(AddressSpaceError::OutOfRange)?,
+                phys: clone_writeback_window(&original.phys, first, pages)?,
+            })
+        }
+        None => None,
+    };
+    aliases
+        .try_reserve_exact(1)
+        .map_err(|_| AddressSpaceError::AllocationFailed)?;
+    aliases.push(MappingOwner {
+        base: new_addr,
+        len,
+        file_offset,
+        mapper: mapping.mapper.clone(),
+        ops: Arc::clone(&mapping.ops),
+        futex_identity: mapping.futex_identity,
+        lifetime: mapping.lifetime.clone(),
+        private: mapping.private,
+        provenance: mapping.provenance.clone(),
+        pfn: mapping.pfn,
+        writeback,
+        vm_flags: mapping.vm_flags,
+        madvise: mapping.madvise,
+    });
+    Ok(aliases)
+}
+
 /// Fallibly clone every file-owner slice intersecting the remap source. The
 /// returned rows are rebased at `new_addr` but remain unpublished until memory
 /// reports success. Holes are intentional: anonymous shared portions have no
@@ -6040,10 +6126,15 @@ mod tests {
         // This is the owner operation needed by legacy old_len==0 shared
         // duplication: `len` is the new alias length and old_addr may start
         // inside the source VMA.
-        let alias =
-            publish_owner_alias(ADDRESS_SPACE, SOURCE + 0x1000, ALIAS, 0x2000, false, || {
-                Ok(7u64)
-            });
+        let alias = publish_owner_alias(
+            ADDRESS_SPACE,
+            SOURCE + 0x1000,
+            ALIAS,
+            0x2000,
+            false,
+            false,
+            || Ok(7u64),
+        );
         let alias_ok = existing_mapping_owners(ADDRESS_SPACE).is_some_and(|bucket| {
             let owners = bucket.lock();
             owners.iter().any(|mapping| {
@@ -6073,7 +6164,8 @@ mod tests {
             None,
             None,
         );
-        let fixed = publish_owner_alias(ADDRESS_SPACE, SOURCE, FIXED, 0x1000, true, || Ok(()));
+        let fixed =
+            publish_owner_alias(ADDRESS_SPACE, SOURCE, FIXED, 0x1000, true, false, || Ok(()));
 
         register(
             ADDRESS_SPACE,
@@ -6084,13 +6176,21 @@ mod tests {
             None,
             None,
         );
-        let early = publish_owner_alias(ADDRESS_SPACE, SOURCE, EARLY_TARGET, 0x1000, true, || {
-            Err::<(), _>(narf_memory::FixedRelocationError {
-                error: AddressSpaceError::LockLimit,
-                target_punched: false,
-                source_shrunk: false,
-            })
-        });
+        let early = publish_owner_alias(
+            ADDRESS_SPACE,
+            SOURCE,
+            EARLY_TARGET,
+            0x1000,
+            true,
+            false,
+            || {
+                Err::<(), _>(narf_memory::FixedRelocationError {
+                    error: AddressSpaceError::LockLimit,
+                    target_punched: false,
+                    source_shrunk: false,
+                })
+            },
+        );
 
         register(
             ADDRESS_SPACE,
@@ -6101,13 +6201,21 @@ mod tests {
             None,
             None,
         );
-        let post = publish_owner_alias(ADDRESS_SPACE, SOURCE, POST_TARGET, 0x1000, true, || {
-            Err::<(), _>(narf_memory::FixedRelocationError {
-                error: AddressSpaceError::AllocationFailed,
-                target_punched: true,
-                source_shrunk: false,
-            })
-        });
+        let post = publish_owner_alias(
+            ADDRESS_SPACE,
+            SOURCE,
+            POST_TARGET,
+            0x1000,
+            true,
+            false,
+            || {
+                Err::<(), _>(narf_memory::FixedRelocationError {
+                    error: AddressSpaceError::AllocationFailed,
+                    target_punched: true,
+                    source_shrunk: false,
+                })
+            },
+        );
         let (fixed_prefix, fixed_alias, fixed_suffix, early_preserved, post_removed) =
             existing_mapping_owners(ADDRESS_SPACE)
                 .map(|bucket| {
@@ -6171,7 +6279,7 @@ mod tests {
             None,
         );
         let gap_publish_calls = AtomicUsize::new(0);
-        let gap = publish_owner_alias(GAP_AS, SOURCE, DESTINATION, 0x3000, false, || {
+        let gap = publish_owner_alias(GAP_AS, SOURCE, DESTINATION, 0x3000, false, false, || {
             gap_publish_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         });
@@ -6195,10 +6303,18 @@ mod tests {
             None,
         );
         let overlap_publish_calls = AtomicUsize::new(0);
-        let overlap = publish_owner_alias(OVERLAP_AS, SOURCE, DESTINATION, 0x2000, false, || {
-            overlap_publish_calls.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        });
+        let overlap = publish_owner_alias(
+            OVERLAP_AS,
+            SOURCE,
+            DESTINATION,
+            0x2000,
+            false,
+            false,
+            || {
+                overlap_publish_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        );
         let owners_preserved = owner_count(GAP_AS) == 2 && owner_count(OVERLAP_AS) == 2;
         drop_address_space(GAP_AS);
         drop_address_space(OVERLAP_AS);
