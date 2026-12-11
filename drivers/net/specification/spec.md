@@ -1018,6 +1018,13 @@ The public PM coordinator's `set_wol` works with built-in and module drivers;
 system wake requires the platform's verified route. See [RTL8125](rtl8125.md)
 for revision details, failure semantics and hardware qualification limits.
 
+The built-in ConnectX-3 driver advertises a 65,536-byte TSO limit when
+`QUERY_DEV_CAP` reports Ethernet LSO support. TCP may submit either an
+owned DMA frame or a borrowed byte slice with `TxMeta::tso_mss`. The driver
+posts one LSO WQE with the TCP payload MSS, inlines the protocol headers,
+and retains the payload buffer and socket byte charge until completion.
+The loadable module uses ordinary SEND descriptors through the packet KABI.
+
 ConnectX-3 retains per-port TX and RX error-completion totals in
 `NicCachedState`. Each direction retains its first non-flush fault and
 reports it even after earlier flushed requests. The kernel log includes

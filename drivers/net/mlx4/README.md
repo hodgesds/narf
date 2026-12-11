@@ -24,20 +24,22 @@ The repository and these adaptations are GPL-compatible.
 | `qp.rs` | QP context (Ethernet MLX transport) + RST→INIT→RTR→RTS modify mailbox |
 | `mr.rs` | MTT entries, MPT context, lkey/rkey swizzle |
 | `port.rs` | `SET_PORT` (GENERAL/MAC_TABLE), `QUERY_PORT` decode, link-speed map |
-| `wqe.rs` | TX control+data WQE, RX scatter WQE, checksum-offload flags, doorbell words |
+| `wqe.rs` | SEND and LSO WQEs, RX scatter WQE, checksum-offload flags, doorbell words |
 | `wire.rs` / `bit_field.rs` | big-endian scalar + MSB-first bit-field helpers |
-| `tests.rs` | wire-format round-trips + TCP/UDP TX/RX checksum-offload smokes |
+| `tests.rs` | wire formats, TCP/UDP checksum offload, and TSO submission/completion |
 
 ## Datapath
 
-Single Ethernet queue (one EQ/CQ/QP). TX copies the frame into a staging
-slot and posts a send WQE for a software-checksummed frame; RX posts
-scatter WQEs into a staging pool and, on completion, mirrors a copy to the
-frame ring and delivers the frame to the kernel stack via
-`publish::deliver_rx`. The driver `publish_netdev`s an `eth%d` interface and
-installs a synchronous CQ drain (`install_rx_drain`) for ARP/TCP-handshake
-busy-waits, exactly like the sibling mlx5 and e1000 drivers. RX checksum
-validation is advertised; TX offload is disabled on this plain-frame path.
+One EQ, one shared CQ and one Ethernet QP serve the port. Built-in TCP
+can build directly in the TX DMA pool or lend the driver a byte slice. Both
+paths support checksum offload and, on Ethernet LSO-capable firmware, TCP
+segmentation. Completions recycle the buffer and return queue and socket
+byte credits. The module KABI sends ordinary frames through a staging slot.
+
+RX posts scatter WQEs into a staging pool, mirrors a copy to the frame
+ring, and delivers the frame through `publish::deliver_rx`. The published
+`eth%d` interface supplies RX checksum metadata and a synchronous CQ drain
+for ARP and TCP handshakes.
 
 ## Dual-build
 
@@ -71,6 +73,6 @@ mailboxes are freed. Warm rebind and unload/reload on hardware remain open.
 ownership, receive doorbells, missing completion, stale toggle and a failed
 required SET_PORT command. QEMU `modules/e2e/wired` loads/unloads the real
 `.ko` files and checks symbol resolution and invalid-token rejection. The
-existing `drivers/net/mlx4` tests cover wire formats. QEMU has no ConnectX-3
+`drivers/net/mlx4` tests also submit borrowed TSO frames to a RAM-backed SQ. QEMU has no ConnectX-3
 model, so these checks do not prove hardware bring-up or live traffic;
 see [`../specification/mlx4.md`](../specification/mlx4.md).

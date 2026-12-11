@@ -9,7 +9,7 @@
 //! EQ/CQ/QP + memory-region objects (`eq.rs` / `cq.rs` / `qp.rs` /
 //! `mr.rs`), then drives a single-queue Ethernet datapath (`wqe.rs` /
 //! `port.rs`) wired into `narf_net` exactly like the sibling mlx5
-//! driver: a copy-mode TX path, a polled RX drain, `publish_netdev`
+//! driver: a DMA-backed TX queue, a polled RX drain, `publish_netdev`
 //! into the kernel stack, and an `install_rx_drain` hook for
 //! syscall-context busy-waits.
 //!
@@ -128,7 +128,13 @@ const LOG_EQ_SIZE: u8 = 6;
 const TARGET_LOG_DEPTH: u8 = 10;
 /// Linux mlx4_en HEADROOM: 2 KiB of hardware prefetch plus one TXBB.
 const TX_HEADROOM: usize = 2048 / wqe::TXBB_SIZE + 1;
+// The module KABI submits ordinary frames. Only the built-in TCP path
+// needs space for an inline LSO header in each SQ slot.
+#[cfg(feature = "module")]
 const LOG_SQ_STRIDE: u8 = wqe::TXBB_SIZE.ilog2() as u8;
+#[cfg(feature = "builtin")]
+const LOG_SQ_STRIDE: u8 = wqe::MAX_WQE_LEN.ilog2() as u8;
+const SQ_STRIDE: usize = 1 << LOG_SQ_STRIDE;
 const LOG_RQ_STRIDE: u8 = 4;
 /// Per-slot RX/TX staging-buffer length (MTU + headroom).
 const RX_SLOT_LEN: usize = 2048;
@@ -162,16 +168,11 @@ const TX_DOORBELL_BATCH: u32 = 32;
 /// TCP retransmit that collapses the connection's congestion window.
 #[cfg(feature = "builtin")]
 const TX_BACKOFF_NS: u64 = 50_000;
-/// Hardware offloads mlx4 advertises to the stack: IP + L4 TX checksum
-/// (the HCA completes a CHECKSUM_PARTIAL pseudo-header sum) and RX
-/// checksum verification. TSO and VLAN insertion are not implemented yet.
 #[cfg(feature = "builtin")]
-const MLX4_OFFLOADS: narf_net::OffloadCapabilities = narf_net::OffloadCapabilities {
-    tx_checksum: true,
-    rx_checksum: true,
-    max_tso_bytes: 0,
-    vlan_insert: false,
-};
+const MAX_TSO_BYTES: usize = 65536;
+/// Two MiB of reusable 64 KiB buffers on a port with LSO.
+#[cfg(feature = "builtin")]
+const TX_POOL_CAPACITY: usize = 32;
 /// Default Ethernet MTU.
 const DEFAULT_MTU: u32 = 1500;
 /// Wire MTU programmed into SET_PORT (MTU + L2 header + VLAN + FCS).
@@ -237,7 +238,7 @@ impl NicCachedState {
 pub struct TxSlotPool {
     // The staging buffer uses the same index as its WQE. No free-list
     // search is needed at admission. Keep the submitted length until CQE.
-    bytes: Vec<Option<u16>>,
+    bytes: Vec<Option<u32>>,
     outstanding: usize,
 }
 
@@ -249,7 +250,7 @@ impl TxSlotPool {
         }
     }
 
-    fn claim(&mut self, wqe: u32, len: u16) -> Option<usize> {
+    fn claim(&mut self, wqe: u32, len: u32) -> Option<usize> {
         let depth = self.bytes.len();
         let slot = wqe as usize & (depth - 1);
         if self.outstanding >= depth - TX_HEADROOM || self.bytes[slot].is_some() {
@@ -260,7 +261,7 @@ impl TxSlotPool {
         Some(slot)
     }
 
-    fn release(&mut self, wqe: u16) -> Option<u16> {
+    fn release(&mut self, wqe: u16) -> Option<u32> {
         let slot = usize::from(wqe) & (self.bytes.len() - 1);
         let len = self.bytes[slot].take()?;
         self.outstanding -= 1;
@@ -270,7 +271,7 @@ impl TxSlotPool {
     /// Free staging slots — the TxQueue BQL stop/wake threshold input.
     #[cfg(feature = "builtin")]
     fn free(&self) -> usize {
-        self.bytes.len() - self.outstanding
+        self.bytes.len() - TX_HEADROOM - self.outstanding
     }
 }
 
@@ -294,9 +295,7 @@ struct DatapathState {
     db_rec: DmaBuffer,
     /// RX staging pool (one slot per RQ WQE).
     rx_pool: DmaBuffer,
-    /// TX staging pool (one slot per SQ WQE) — only the copy path
-    /// (module KABI + control frames) stages here; zero-copy TX DMAs
-    /// straight from the frame's own pages.
+    /// Staging pool for the raw transmit API and module KABI.
     tx_pool: DmaBuffer,
     tx_slots: TxSlotPool,
     /// Owned frames posted zero-copy, held by SQ WQE index until the
@@ -316,7 +315,7 @@ struct DatapathState {
 impl DatapathState {
     fn sq_slot_cpu(&self, counter: u32) -> *mut u8 {
         let slot = counter as usize & (self.tx_slots.bytes.len() - 1);
-        self.wq.cpu_mut_ptr_at((slot * wqe::TXBB_SIZE) as u64)
+        self.wq.cpu_mut_ptr_at((slot * SQ_STRIDE) as u64)
     }
     fn tx_slot_cpu(&self, slot: usize) -> *mut u8 {
         self.tx_pool
@@ -374,6 +373,8 @@ pub struct Mlx4Eth {
     /// `tx_ipc_ring` + pump path.
     #[cfg(feature = "builtin")]
     tx_queue: Arc<narf_net::txq::TxQueue>,
+    #[cfg(feature = "builtin")]
+    tx_dma_pool: Arc<narf_io::pool::DmaPool>,
     #[cfg(feature = "builtin")]
     rx_ipc_prod: IrqSafeSpinLock<Option<Producer<Frame, RX_RING_N>>>,
     #[cfg(feature = "builtin")]
@@ -680,14 +681,32 @@ impl Mlx4Eth {
         // SAFETY: caller-authority over the device; BAR2 is the UAR region.
         let uar = unsafe { map_bar(device, 2) }.map_err(|_| Mlx4Error::BarMapFailed)?;
 
-        #[cfg(feature = "builtin")]
-        let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
-        #[cfg(feature = "builtin")]
-        let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
-
         #[cfg(feature = "module")]
         device.enable().map_err(|_| Mlx4Error::BarMapFailed)?;
-        let dev = Arc::new(Self {
+        #[cfg(feature = "builtin")]
+        let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
+        let dev = Self::new(
+            device,
+            mmio,
+            uar,
+            #[cfg(feature = "builtin")]
+            tx_prod,
+        );
+        let dev = Self::run_bringup(Arc::new(dev))?;
+        #[cfg(feature = "builtin")]
+        spawn_pumps(dev.clone(), tx_cons);
+        Ok(dev)
+    }
+
+    fn new(
+        device: &BusDevice,
+        mmio: MmioRegion,
+        uar: MmioRegion,
+        #[cfg(feature = "builtin")] tx_prod: Producer<Frame, TX_RING_N>,
+    ) -> Self {
+        #[cfg(feature = "builtin")]
+        let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
+        Self {
             device: *device,
             bringup_deadline: Some(narf_time::Deadline::after_ms(60_000)),
             controller_failed: core::sync::atomic::AtomicBool::new(false),
@@ -718,34 +737,24 @@ impl Mlx4Eth {
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             #[cfg(feature = "builtin")]
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
-            // One SQ → one TX queue. `with_bql` paces the stack to the drain
-            // rate; the descriptor threshold (TX_HEADROOM) backstops it so
-            // the queue stops before the staging pool refuses a claim.
+            // The SQ consumes one fixed-stride descriptor per frame.
+            // tx_free_descs excludes the HCA prefetch reservation.
             #[cfg(feature = "builtin")]
             tx_queue: narf_net::txq::TxQueue::with_bql(narf_net::txq::TxQueueGeometry {
                 ring_len: 1 << TARGET_LOG_DEPTH,
-                max_frame_descs: TX_HEADROOM as u32,
+                max_frame_descs: 1,
             }),
+            #[cfg(feature = "builtin")]
+            tx_dma_pool: Arc::new(narf_io::pool::DmaPool::new(
+                MAX_TSO_BYTES,
+                DomainId::DRIVER_0,
+                TX_POOL_CAPACITY,
+            )),
             #[cfg(feature = "builtin")]
             rx_ipc_prod: IrqSafeSpinLock::new(Some(rx_prod)),
             #[cfg(feature = "builtin")]
             ifname: crate::publish::IfName::new(),
-        });
-
-        // `dev_cap` / `fw_info` / `mtt_entry_sz` are filled by the
-        // firmware handshake; they live behind `&self` via a rebuild
-        // because `Arc` is already shared. Instead of interior
-        // mutability for one-shot init state, run the handshake on a
-        // throwaway owned builder and fold the results in before the
-        // `Arc` is handed out — but the `Arc` is needed for the
-        // command transport (`&self`). So: run the sequence, then
-        // stash the caps via the lock-free fields set here. We take
-        // the simpler route and keep them `Copy` defaults, refreshing
-        // caches post-handshake through dedicated locks.
-        let dev = Self::run_bringup(dev)?;
-        #[cfg(feature = "builtin")]
-        spawn_pumps(dev.clone(), tx_cons);
-        Ok(dev)
+        }
     }
 
     /// The firmware handshake + ICM + port + datapath sequence. Split
@@ -882,6 +891,14 @@ impl Mlx4Eth {
                 Arc::get_mut(&mut dev).ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?;
             d.fw_info = fw_info;
             d.dev_cap = dev_cap;
+            #[cfg(feature = "builtin")]
+            if !dev_cap.eth_lso {
+                d.tx_dma_pool = Arc::new(narf_io::pool::DmaPool::new(
+                    TX_SLOT_LEN,
+                    DomainId::DRIVER_0,
+                    TX_POOL_CAPACITY,
+                ));
+            }
             d.mtt_entry_sz = dev_cap.mtt_entry_sz.max(8);
             // Linux mlx4_get_num_reserved_uar / mlx4_set_num_reserved_uars:
             // hardware UAR pages 0..128 hold EQ doorbells, independently of
@@ -1043,7 +1060,7 @@ impl Mlx4Eth {
         if depth <= TX_HEADROOM {
             return Err(Mlx4Error::Other("insufficient firmware queue depth"));
         }
-        let wq_pages = (depth * (wqe::TXBB_SIZE + (1 << LOG_RQ_STRIDE))).div_ceil(4096);
+        let wq_pages = (depth * (SQ_STRIDE + (1 << LOG_RQ_STRIDE))).div_ceil(4096);
         let cq_pages = (2 * depth * cq::CQE_SIZE).div_ceil(4096);
         let allocate = |len| alloc_dma(&self.device, len).map_err(|_| Mlx4Error::NoMemory);
         let wq = allocate(wq_pages * 4096)?;
@@ -1133,10 +1150,10 @@ impl Mlx4Eth {
         // A send doorbell names the QP, without a producer index. Firmware
         // stops at the first software-owned block. Zero is the initial HW
         // phase, so stamp every empty TXBB as Linux mlx4_en_start_port does.
-        for slot in 0..depth {
+        for offset in (0..depth * SQ_STRIDE).step_by(wqe::TXBB_SIZE) {
             // SAFETY: aligned first dword of an SQ block, before QP activation.
             unsafe {
-                wq.cpu_mut_ptr_at::<u32>((slot * wqe::TXBB_SIZE) as u64)
+                wq.cpu_mut_ptr_at::<u32>(offset as u64)
                     .write_volatile(u32::MAX);
             }
         }
@@ -1199,7 +1216,7 @@ impl Mlx4Eth {
         // HCA writes payloads and CQEs, and software advances the RQ producer
         // only after it has finished consuming those payloads.
         for slot in 0..depth {
-            let offset = depth * wqe::TXBB_SIZE + (slot << LOG_RQ_STRIDE);
+            let offset = depth * SQ_STRIDE + (slot << LOG_RQ_STRIDE);
             let addr = rx_pool.dma_addr_at((slot * RX_SLOT_LEN) as u64).raw();
             let descriptor = wqe::build_rx_wqe(addr, data_lkey, RX_SLOT_LEN as u32);
             // SAFETY: each initialized RQ slot is within the mapped WQ.
@@ -1345,7 +1362,7 @@ impl Mlx4Eth {
             let wqe_idx = dp.sq_prod;
             let slot = dp
                 .tx_slots
-                .claim(wqe_idx, frame.len() as u16)
+                .claim(wqe_idx, frame.len() as u32)
                 .ok_or(Mlx4Error::TxSlotsExhausted)?;
             let slot_cpu = dp.tx_slot_cpu(slot);
             let slot_va = dp.tx_slot_va(slot);
@@ -1367,6 +1384,9 @@ impl Mlx4Eth {
             core::ptr::copy_nonoverlapping(frame.as_ptr(), slot_cpu, frame.len());
         }
         let wqe = wqe::build_tx_wqe(own, csum, slot_va, data_lkey, frame.len() as u32);
+        #[cfg(feature = "builtin")]
+        self.tx_queue
+            .sent(frame.len() as u32, || self.tx_free_descs());
         // Linux mlx4_en_build_dma_wqe publishes address and key before the
         // scatter byte count. Publish the control ownership word last.
         // SAFETY: TX holds exclusive publication rights to this coherent TXBB.
@@ -1467,6 +1487,8 @@ impl Mlx4Eth {
                 }
             }
             if cqe.is_send {
+                #[cfg(feature = "builtin")]
+                let mut finished = None;
                 let mut dp = self.datapath.lock();
                 if let Some(dp) = dp.as_mut() {
                     if let Some(bytes) = dp.tx_slots.release(cqe.wqe_index) {
@@ -1474,11 +1496,10 @@ impl Mlx4Eth {
                         {
                             tx_done.0 += 1;
                             tx_done.1 += u64::from(bytes);
-                            // Drop the zero-copy frame this WQE sent (None for
-                            // a copy-path slot): frees its buffer and returns
-                            // the sending connection's byte charge.
+                            // Recycle the buffer and release its socket charge
+                            // after dropping the datapath lock.
                             let slot = usize::from(cqe.wqe_index) & (self.queue_depth() - 1);
-                            dp.tx_frames[slot] = None;
+                            finished = dp.tx_frames[slot].take();
                         }
                         #[cfg(feature = "module")]
                         {
@@ -1497,11 +1518,18 @@ impl Mlx4Eth {
                         // SAFETY: the completed block precedes this CQE and
                         // cannot be republished while the datapath lock is held.
                         unsafe {
-                            dp.sq_slot_cpu(previous)
-                                .cast::<u32>()
-                                .write_volatile(stamp.to_be());
+                            let dst = dp.sq_slot_cpu(previous);
+                            dst.cast::<u32>().write_volatile(stamp.to_be());
+                            for offset in (wqe::TXBB_SIZE..SQ_STRIDE).step_by(wqe::TXBB_SIZE) {
+                                dst.add(offset).cast::<u32>().write_volatile(u32::MAX);
+                            }
                         }
                     }
+                }
+                drop(dp);
+                #[cfg(feature = "builtin")]
+                if let Some(frame) = finished {
+                    self.recycle_tx_frame(frame);
                 }
             } else {
                 // SAFETY: setup_datapath pins this pool for the controller's lifetime.
@@ -1630,6 +1658,56 @@ impl narf_net::Interface for Mlx4Eth {
     }
 }
 
+/// L2 + L3 + L4 header length the HCA replicates for each LSO segment —
+/// Ethernet (one optional VLAN tag) + IPv4/IPv6 + TCP — or `None` if the
+/// frame is not a TCP/IP frame this driver inlines for TSO.
+#[cfg(feature = "builtin")]
+fn tcp_header_len(frame: &[u8]) -> Option<usize> {
+    let mut off = 12usize;
+    if frame.len() < off + 2 {
+        return None;
+    }
+    let mut ethertype = u16::from_be_bytes([frame[off], frame[off + 1]]);
+    off += 2;
+    if ethertype == 0x8100 {
+        if frame.len() < off + 4 {
+            return None;
+        }
+        ethertype = u16::from_be_bytes([frame[off + 2], frame[off + 3]]);
+        off += 4;
+    }
+    let (l4_off, proto) = match ethertype {
+        0x0800 => {
+            if frame.len() < off + 20 {
+                return None;
+            }
+            let ihl = (frame[off] & 0x0f) as usize * 4;
+            if ihl < 20 {
+                return None;
+            }
+            (off + ihl, frame[off + 9])
+        }
+        0x86dd => {
+            if frame.len() < off + 40 {
+                return None;
+            }
+            (off + 40, frame[off + 6])
+        }
+        _ => return None,
+    };
+    if proto != 6 {
+        return None; // TCP only
+    }
+    if frame.len() < l4_off + 20 {
+        return None;
+    }
+    let data_off = ((frame[l4_off + 12] >> 4) & 0x0f) as usize * 4;
+    if data_off < 20 {
+        return None;
+    }
+    Some(l4_off + data_off)
+}
+
 #[cfg(feature = "builtin")]
 impl Mlx4Eth {
     /// Free SQ staging slots — the BQL stop/wake threshold input.
@@ -1654,7 +1732,12 @@ impl Mlx4Eth {
     // as the trait's `try_xmit_requeue` is; boxing it would allocate on the
     // hot path.
     #[allow(clippy::result_large_err)]
-    fn post_tx_zc(&self, frame: Frame, csum: bool) -> Result<u32, (Mlx4Error, Frame)> {
+    fn post_tx_zc(
+        &self,
+        frame: Frame,
+        csum: bool,
+        tso_mss: Option<u16>,
+    ) -> Result<u32, (Mlx4Error, Frame)> {
         let _busy = match Busy::enter(&self.tx_busy) {
             Some(b) => b,
             None => return Err((Mlx4Error::TxSlotsExhausted, frame)),
@@ -1662,63 +1745,86 @@ impl Mlx4Eth {
         let len = frame.len();
         let depth = self.queue_depth();
         let data_addr = frame.buf().dma_addr_at(u64::from(frame.offset())).raw();
-        let (own, qpn, dst, data_lkey) = {
+        let hdr = match tso_mss {
+            Some(mss) if self.dev_cap.eth_lso && mss != 0 && len as usize <= MAX_TSO_BYTES => {
+                match tcp_header_len(frame.payload()) {
+                    Some(h) if h <= wqe::MAX_LSO_HEADER && h < len as usize => Some((mss, h)),
+                    _ => return Err((Mlx4Error::FrameTooLarge, frame)),
+                }
+            }
+            Some(_) => return Err((Mlx4Error::FrameTooLarge, frame)),
+            None if len as usize <= TX_SLOT_LEN => None,
+            None => return Err((Mlx4Error::FrameTooLarge, frame)),
+        };
+        let (qpn, dst, wqe, wqe_len) = {
             let mut dp = self.datapath.lock();
             let dp = match dp.as_mut() {
                 Some(dp) => dp,
                 None => return Err((Mlx4Error::NoDatapath, frame)),
             };
             let wqe_idx = dp.sq_prod;
-            if dp.tx_slots.claim(wqe_idx, len as u16).is_none() {
+            if dp.tx_slots.claim(wqe_idx, len).is_none() {
+                // The reaper takes this lock to return credit, so the wake
+                // cannot race ahead of the stop. Gate contention alone
+                // leaves the queue running for an immediate retry.
+                self.tx_queue.refused();
                 return Err((Mlx4Error::TxSlotsExhausted, frame));
             }
             let own = (wqe_idx & depth as u32) != 0;
             let dst = dp.sq_slot_cpu(wqe_idx);
-            let data_lkey = dp.data_lkey;
-            let qpn = dp.qp_number;
+            let (wqe, wqe_len) = match hdr {
+                Some((mss, hdr)) => wqe::build_lso_wqe(
+                    own,
+                    true,
+                    mss,
+                    &frame.payload()[..hdr],
+                    data_addr + hdr as u64,
+                    dp.data_lkey,
+                    len - hdr as u32,
+                ),
+                None => {
+                    let mut buf = [0u8; wqe::MAX_WQE_LEN];
+                    let send = wqe::build_tx_wqe(own, csum, data_addr, dp.data_lkey, len);
+                    buf[..send.len()].copy_from_slice(&send);
+                    (buf, send.len())
+                }
+            };
             dp.sq_prod = dp.sq_prod.wrapping_add(1);
             dp.tx_frames[wqe_idx as usize & (depth - 1)] = Some(frame);
-            (own, qpn, dst, data_lkey)
+            (dp.qp_number, dst, wqe, wqe_len)
         };
-        let wqe = wqe::build_tx_wqe(own, csum, data_addr, data_lkey, len);
-        // Publish address/key/count before the control ownership word, as the
-        // copy path does. SAFETY: TX holds exclusive publication rights to
-        // this coherent TXBB; the claimed slot cannot be reused until its CQE.
+        // Account before the HCA can see ownership and return a CQE on another CPU.
+        self.tx_queue.sent(len, || self.tx_free_descs());
+        // Linux mlx4_en_bounce_to_desc (en_tx.c, 9bd577abc6fc) releases
+        // each 64-byte prefetch block by writing its first dword last.
+        // SAFETY: tx_busy serializes publication. The claimed, aligned SQ
+        // slot covers wqe_len bytes and remains resident until completion.
         unsafe {
-            core::ptr::copy_nonoverlapping(wqe.as_ptr().add(20), dst.add(20), wqe.len() - 20);
-            core::sync::atomic::fence(Ordering::Release);
-            core::ptr::copy_nonoverlapping(wqe.as_ptr().add(4), dst.add(4), 16);
-            core::sync::atomic::fence(Ordering::Release);
-            core::ptr::write_volatile(
-                dst.cast::<u32>(),
-                core::ptr::read_unaligned(wqe.as_ptr().cast::<u32>()),
-            );
+            for offset in (0..wqe_len).step_by(4).rev() {
+                if offset % wqe::TXBB_SIZE == 0 || offset == wqe_len - wqe::DATA_SEG_LEN {
+                    fence(Ordering::Release);
+                }
+                dst.add(offset)
+                    .cast::<u32>()
+                    .write_volatile(wqe.as_ptr().add(offset).cast::<u32>().read_unaligned());
+            }
         }
         Ok(qpn)
     }
 
-    /// Post one frame, ring the doorbell, and report its bytes to BQL. A
-    /// full SQ is reported busy so the caller back-pressures (requeues or
-    /// stops) rather than dropping; a real error is a hard drop.
-    fn xmit_one(&self, frame: &[u8], csum: bool) -> Result<(), narf_net::txq::TxRefusal> {
-        match self.post_tx(frame, csum) {
-            Ok(qpn) => {
-                self.ring_tx_doorbell(qpn);
-                self.tx_queue
-                    .sent(frame.len() as u32, || self.tx_free_descs());
-                Ok(())
-            }
-            Err(Mlx4Error::TxSlotsExhausted) => {
-                self.tx_queue.refused();
-                Err(narf_net::txq::TxRefusal::Busy)
-            }
-            Err(_) => Err(narf_net::txq::TxRefusal::Dropped),
+    fn recycle_tx_frame(&self, frame: Frame) {
+        let (buf, _) = frame.into_parts();
+        if buf.len() >= self.tx_dma_pool.buf_len() {
+            self.tx_dma_pool.release(buf);
         }
     }
 }
 
 #[cfg(feature = "builtin")]
 impl narf_net::txq::TxBackpressure for Mlx4Eth {
+    fn tx_uses_picked_queue(&self) -> bool {
+        true
+    }
     fn tx_queue_count(&self) -> u16 {
         1
     }
@@ -1733,23 +1839,17 @@ impl narf_net::txq::TxBackpressure for Mlx4Eth {
     }
     fn try_xmit(
         &self,
-        _q: u16,
+        q: u16,
         frame: Frame,
         meta: narf_net::TxMeta,
     ) -> Result<(), narf_net::txq::TxRefusal> {
-        let len = frame.len();
-        match self.post_tx_zc(frame, meta.csum_l4.is_some()) {
-            Ok(qpn) => {
-                self.ring_tx_doorbell(qpn);
-                self.tx_queue.sent(len, || self.tx_free_descs());
-                Ok(())
-            }
-            Err((Mlx4Error::TxSlotsExhausted, _)) => {
-                self.tx_queue.refused();
-                Err(narf_net::txq::TxRefusal::Busy)
-            }
-            Err(_) => Err(narf_net::txq::TxRefusal::Dropped),
-        }
+        self.try_xmit_requeue(q, frame, meta)
+            .map_err(|(reason, frame)| {
+                if let Some(frame) = frame {
+                    self.recycle_tx_frame(frame);
+                }
+                reason
+            })
     }
     /// The qdisc's direct path: a busy frame is handed back so it is
     /// requeued (`dev_requeue_skb`) rather than lost. `post_tx_zc` fails at
@@ -1761,31 +1861,51 @@ impl narf_net::txq::TxBackpressure for Mlx4Eth {
         frame: Frame,
         meta: narf_net::TxMeta,
     ) -> Result<(), (narf_net::txq::TxRefusal, Option<Frame>)> {
-        let len = frame.len();
-        match self.post_tx_zc(frame, meta.csum_l4.is_some()) {
+        match self.post_tx_zc(frame, meta.csum_l4.is_some(), meta.tso_mss) {
             Ok(qpn) => {
                 self.ring_tx_doorbell(qpn);
-                self.tx_queue.sent(len, || self.tx_free_descs());
                 Ok(())
             }
             Err((Mlx4Error::TxSlotsExhausted, frame)) => {
-                self.tx_queue.refused();
                 Err((narf_net::txq::TxRefusal::Busy, Some(frame)))
             }
-            Err((_, _)) => Err((narf_net::txq::TxRefusal::Dropped, None)),
+            Err((_, frame)) => {
+                self.recycle_tx_frame(frame);
+                Err((narf_net::txq::TxRefusal::Dropped, None))
+            }
         }
     }
     fn try_xmit_copy(
         &self,
-        _q: u16,
-        frame: &[u8],
+        q: u16,
+        bytes: &[u8],
         meta: narf_net::TxMeta,
-        _charge: Option<narf_net::txq::TxCharge>,
+        charge: Option<narf_net::txq::TxCharge>,
     ) -> Result<(), narf_net::txq::TxRefusal> {
-        // mlx4 copies every frame into its staging slot regardless, so the
-        // owned and copy paths are identical. The connection's byte charge
-        // is released when `_charge` drops here, as the tx-ring path did.
-        self.xmit_one(frame, meta.csum_l4.is_some())
+        use narf_net::txq::TxRefusal;
+
+        let max_len = if meta.tso_mss.is_some() && self.dev_cap.eth_lso {
+            MAX_TSO_BYTES
+        } else {
+            TX_SLOT_LEN
+        };
+        if bytes.is_empty() || bytes.len() > max_len {
+            return Err(TxRefusal::Dropped);
+        }
+        // TCP can lend a Vec when its DMA pool is empty. Carry the MSS and
+        // socket charge into owned submission as in NARF's igc::try_xmit_copy
+        // (github.com/hodgesds/narf, drivers/net/igc/src/igc.rs, 656d723ea).
+        let mut buf = self
+            .tx_dma_pool
+            .try_acquire()
+            .or_else(|| alloc_coherent(bytes.len(), DomainId::DRIVER_0).ok())
+            .ok_or(TxRefusal::Dropped)?;
+        buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+        let mut frame = Frame::new(buf, bytes.len() as u32);
+        if let Some(charge) = charge {
+            frame.set_tx_charge(charge);
+        }
+        self.try_xmit(q, frame, meta)
     }
 }
 
@@ -1812,7 +1932,11 @@ impl crate::HwNic for Mlx4Eth {
         crate::NicModel::MellanoxMlx4
     }
     fn caps(&self) -> crate::NicCaps {
-        crate::NicCaps::RX_CSUM
+        if self.dev_cap.eth_lso {
+            crate::NicCaps::RX_CSUM | crate::NicCaps::TSO
+        } else {
+            crate::NicCaps::RX_CSUM
+        }
     }
     fn ring_capacity(&self) -> usize {
         self.queue_depth()
@@ -1895,15 +2019,29 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         narf_bus::BusAddr::Mmio(_) => alloc::string::String::new(),
     };
     narf_net::iface::set_driver_info(&name, "mlx4", None, bus_info);
-    // Advertise HW IP + L4 checksum offload so the stack hands partial-csum
-    // frames for the HCA to complete, instead of computing full checksums in
-    // software (whose TX path cost retransmits and capped upload throughput).
-    narf_net::iface::set_offloads(&name, MLX4_OFFLOADS);
-    // Route TX through the stack's qdisc + BQL backpressure: a full SQ
-    // requeues the frame instead of the tx ring silently dropping it (which
-    // showed up as retransmits that capped upload throughput). This
-    // supersedes the tx_ipc_ring + pump path for all ethernet TX.
+    let _ = dev.tx_dma_pool.prefill(TX_POOL_CAPACITY);
+    narf_net::iface::enable_zero_copy_tx_context(
+        &name,
+        index as u64,
+        mlx4_send_owned,
+        alloc::vec![dev.tx_dma_pool.clone()],
+        0,
+        false,
+    );
     let _ = narf_net::iface::set_tx_backpressure(&name, dev.clone());
+    narf_net::iface::set_offloads(
+        &name,
+        narf_net::OffloadCapabilities {
+            tx_checksum: true,
+            rx_checksum: true,
+            max_tso_bytes: if dev.dev_cap.eth_lso {
+                MAX_TSO_BYTES as u32
+            } else {
+                0
+            },
+            vlan_insert: false,
+        },
+    );
     dev.ifname.set(name.clone());
     narf_net::iface::install_rx_drain(mlx4_rx_pump_step);
     let _ = narf_net::iface::set_software_gro(&name, true);
@@ -2004,20 +2142,18 @@ async fn mlx4_tx_pump(device: Arc<Mlx4Eth>, mut tx_cons: Consumer<Frame, TX_RING
         let mut qpn: Option<u32> = None;
         let mut posted = 0u32;
         let mut pending = Some(first);
-        while let Some(frame) = pending.take().or_else(|| tx_cons.try_recv().ok().flatten()) {
-            if frame.len() as usize > TX_SLOT_LEN {
-                continue;
-            }
-            let csum = frame.tx_meta().csum_l4.is_some();
+        while let Some(mut frame) = pending.take().or_else(|| tx_cons.try_recv().ok().flatten()) {
+            let meta = frame.tx_meta();
             let mut tries = 0u32;
             loop {
-                match device.post_tx(frame.payload(), csum) {
+                match device.post_tx_zc(frame, meta.csum_l4.is_some(), meta.tso_mss) {
                     Ok(q) => {
                         qpn = Some(q);
                         posted += 1;
                         break;
                     }
-                    Err(Mlx4Error::TxSlotsExhausted) => {
+                    Err((Mlx4Error::TxSlotsExhausted, retry)) => {
+                        frame = retry;
                         // The send queue is full. Flush whatever we have
                         // already posted so the HCA starts draining it, then
                         // reap completions here to recycle our own TX slots
@@ -2027,6 +2163,7 @@ async fn mlx4_tx_pump(device: Arc<Mlx4Eth>, mut tx_cons: Consumer<Frame, TX_RING
                         // when the CQ makes no progress for the whole budget.
                         tries += 1;
                         if tries >= TX_RETRY_MAX {
+                            device.recycle_tx_frame(frame);
                             break;
                         }
                         if let Some(q) = qpn.take() {
@@ -2039,7 +2176,10 @@ async fn mlx4_tx_pump(device: Arc<Mlx4Eth>, mut tx_cons: Consumer<Frame, TX_RING
                         }
                         narf_time::sleep_cycles(narf_time::ns_to_cycles(TX_BACKOFF_NS)).await;
                     }
-                    Err(_) => break,
+                    Err((_, rejected)) => {
+                        device.recycle_tx_frame(rejected);
+                        break;
+                    }
                 }
             }
             // Keep the HCA fed on a long sustained burst instead of letting
@@ -2073,7 +2213,14 @@ pub fn mlx4_rx_pump_step() -> bool {
 #[cfg(feature = "builtin")]
 fn mlx4_send_frame(cookie: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let ctrl = controller(usize::try_from(cookie).map_err(|_| ())?).ok_or(())?;
-    ctrl.transmit(frame, meta.csum_l4.is_some()).map_err(|_| ())
+    narf_net::txq::TxBackpressure::try_xmit_copy(ctrl.as_ref(), 0, frame, meta, None)
+        .map_err(|_| ())
+}
+
+#[cfg(feature = "builtin")]
+fn mlx4_send_owned(cookie: u64, frame: Frame, meta: narf_net::TxMeta) -> Result<(), ()> {
+    let ctrl = controller(usize::try_from(cookie).map_err(|_| ())?).ok_or(())?;
+    narf_net::txq::TxBackpressure::try_xmit(ctrl.as_ref(), 0, frame, meta).map_err(|_| ())
 }
 
 /// Register the driver against the ConnectX-3 device ids.

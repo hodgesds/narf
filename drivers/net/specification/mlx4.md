@@ -68,17 +68,23 @@ at 0xc0, and page-size/MTT fields at 0xc8/0xcb/0xcc. The transition
 mailbox prefixes that context with eight bytes. The module model and
 wire tests check these Linux offsets independently of the encoder.
 
-One EQ, one CQ (shared TX+RX completions), one QP. TX: copy into a staging
-slot, post a `Send` WQE for a software-checksummed frame, ring
-the BAR2 send doorbell. RX: scatter WQEs into a pool; on a completion, read
-the CQE (byte count + IP/TCP/UDP checksum status), mirror a copy to the
-frame ring, deliver to the stack, repost the slot. `NicCaps::RX_CSUM` advertised; the RX checksum fast path marks `RxMeta::csum_l4` when
-the CQE reports an IP-OK TCP/UDP frame whose folded checksum is `0xffff`.
+The port has one EQ, a shared TX/RX CQ, and one QP. The built-in driver
+publishes a queue-local DMA pool to TCP. On ports with Ethernet LSO
+(`QUERY_DEV_CAP` flags bit 15, as in Linux `mlx4_en`), both owned and
+copied TCP super-frames use the same LSO submission path. The control
+segment requests checksum offload, the LSO prefix holds the MSS and inline
+headers, and the data segment points to the remaining payload. A CQE
+releases the buffer and returns the original byte count to BQL and the socket.
+The module copies ordinary sends into its staging slots.
+
+RX uses scatter WQEs into a pool. On completion, the driver delivers the
+frame and reposts the slot. It marks an IP-OK TCP/UDP frame with a folded
+checksum of `0xffff` as L4 checksum verified.
 
 The send and receive rings each target 1024 entries, capped by the
-firmware-reported QP depth and half the maximum shared CQ depth. At that
-size 991 one-block sends can be outstanding. The remaining 33 blocks
-provide the HCA's 2 KiB plus one block of prefetch headroom.
+firmware-reported QP depth and half the maximum shared CQ depth. The SQ
+retains 33 slots of prefetch headroom. Built-in slots hold a WQE of up to
+256 bytes, including VLAN and TCP options. Module slots are 64 bytes.
 Every raw Ethernet send sets bit 1 (SOLICITED) in `srcrb_flags` to inhibit
 InfiniBand ICRC generation. This applies to both plain and checksum-offloaded
 frames. Linux sets the bit in `mlx4_en_init_netdev`, and the
@@ -106,6 +112,9 @@ The kernel wire-format tests cover:
 - **RX CQE reports TCP and UDP L4 checksum verified** on the IP-OK /
   `0xffff` fast path; a partial checksum does not claim OK; a bad-FCS
   completion is flagged for drop.
+- Borrowed 65,536-byte and sub-2-KiB TSO submissions through the TX queue,
+  with a VLAN tag and maximum TCP header. A RAM-backed SQ, doorbell and CQ
+  exercise payload DMA, socket charge lifetime and BQL completion accounting.
 - TX staging-slot recycle; PCI match table.
 
 ## Silicon validation (open)
