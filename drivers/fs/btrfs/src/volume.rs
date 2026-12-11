@@ -5179,6 +5179,17 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
     }
 
+    /// Whether no lock-free reader is walking a tree right now: no reader
+    /// epoch is active and no root is pinned. Only then may space a batch
+    /// allocated and dropped again — a sealed tree block a published root
+    /// named, a data extent an overwritten file named — go back to the
+    /// batch's allocator for reuse; a reader that sampled the older root
+    /// could otherwise walk into the reused range (the within-batch twin
+    /// of [`ReaderEpochs`]' commit-side withholding).
+    pub(crate) fn readers_quiet(&self) -> bool {
+        self.reader_epochs.lock().active.is_empty() && self.reader_roots.lock().is_empty()
+    }
+
     /// Whether final eviction has started on `(tree, ino)` (see the
     /// `evicting` field): asked by a lookup after its anchor exists.
     pub(crate) fn is_evicting(&self, tree: u64, ino: u64) -> bool {

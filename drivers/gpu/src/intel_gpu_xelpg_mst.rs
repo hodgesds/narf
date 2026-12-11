@@ -223,7 +223,7 @@ impl MtlMstRoute {
         Self::connect_aux_beside(io, link, decl, display, alloc, &mut aux, uhbr, beside)
     }
 
-    #[cfg(feature = "kernel-test")]
+    #[cfg(any(test, feature = "kernel-test"))]
     fn connect_aux<M: MmioWindow + ?Sized, A: MstAux>(
         io: &M,
         link: LinkProbe,
@@ -235,7 +235,7 @@ impl MtlMstRoute {
         Self::connect_aux_with(io, link, decl, display, alloc, aux, None)
     }
 
-    #[cfg(feature = "kernel-test")]
+    #[cfg(any(test, feature = "kernel-test"))]
     fn connect_aux_with<M: MmioWindow + ?Sized, A: MstAux>(
         io: &M,
         link: LinkProbe,
@@ -267,7 +267,7 @@ impl MtlMstRoute {
 
     /// [`Self::connect_aux`] with the streams' audio on
     /// (`narf.intel.hdmi14_ext=1`).
-    #[cfg(feature = "kernel-test")]
+    #[cfg(any(test, feature = "kernel-test"))]
     fn connect_aux_audio<M: MmioWindow + ?Sized, A: MstAux>(
         io: &M,
         link: LinkProbe,
@@ -1016,7 +1016,7 @@ fn stop_stream<M: MmioWindow + ?Sized>(
     Ok(())
 }
 
-#[cfg(feature = "kernel-test")]
+#[cfg(any(test, feature = "kernel-test"))]
 pub(super) mod tests {
     use super::*;
     use crate::dp_mst_mgr::tests::Hub;

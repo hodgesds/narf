@@ -3762,8 +3762,8 @@ fn l3_bind(source: &[u8], target: &[u8]) -> bool {
 }
 
 /// `openat2(dirfd, path, resolve)` through the syscall handler.
-/// Returns the raw return value: a small fd on success, the positive
-/// errno (`EXDEV` = 18) on a scope refusal.
+/// Returns the raw return value: a small fd on success, the negated
+/// errno (`-EXDEV` = -18) on a scope refusal, as Linux returns it.
 fn l3_openat2(dirfd: u64, path: &[u8], resolve: u64) -> u64 {
     let mut how = [0u8; 24];
     how[16..24].copy_from_slice(&resolve.to_ne_bytes());
@@ -3922,12 +3922,12 @@ kernel_test_in!("userspace/mount", smoke_l3_dotdot_out_of_submount);
 // funnel measured from the path's covering mount and allowed it);
 // RESOLVE_BENEATH refuses a symlink escape; RESOLVE_IN_ROOT keeps a
 // `..` inside the scope root. The NO_XDEV control opens on the same
-// mount.
+// mount. Refusals are -EXDEV, the negated errno Linux returns.
 fn smoke_l3_openat2_scopes() -> TestResult {
     const RESOLVE_NO_XDEV: u64 = 0x01;
     const RESOLVE_BENEATH: u64 = 0x08;
     const RESOLVE_IN_ROOT: u64 = 0x10;
-    const EXDEV: u64 = 18;
+    const EXDEV: u64 = (-18i64) as u64;
     let _kbuf = crate::handlers::kernel_buffers_guard();
     let task: u64 = 0x71_13;
     set_task(task);
@@ -3965,7 +3965,10 @@ fn smoke_l3_openat2_scopes() -> TestResult {
     let xdev = l3_openat2(dirfd, b"sub/f\0", RESOLVE_NO_XDEV);
     let same = l3_openat2(dirfd, b"f\0", RESOLVE_NO_XDEV);
     let esc = l3_openat2(dirfd, b"esc\0", RESOLVE_BENEATH);
-    let inroot = l3_openat2(dirfd, b"../p4/f\0", RESOLVE_IN_ROOT);
+    // IN_ROOT makes the dirfd the root, so `..` clamps there and
+    // `../f` names the file inside it (`../p4/f` would name
+    // `/p4/p4/f`, on Linux too).
+    let inroot = l3_openat2(dirfd, b"../f\0", RESOLVE_IN_ROOT);
 
     crate::fd::detach(task);
     crate::handlers::__test_root_dir_reset();

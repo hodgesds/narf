@@ -2,20 +2,21 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! The ARM PrimeCell PL031 RTC's alarm, registered with the RTC class
+//! The ARM PrimeCell PL031 RTC, registered with the RTC class
 //! core ([`narf_filesystem::rtc_class`]) as `rtc0`'s hardware on aarch64.
 //!
 //! Port of Linux drivers/rtc/rtc-pl031.c for the original ARM part
-//! (`arm_pl031`): `pl031_set_alarm`, `pl031_alarm_irq_enable`,
-//! `pl031_interrupt` and `pl031_probe`, with the AMBA bus pieces the probe
-//! leans on — drivers/amba/bus.c `amba_read_periphid` (the PrimeCell
+//! (`arm_pl031`): `pl031_read_time`, `pl031_set_time`, `pl031_set_alarm`,
+//! `pl031_alarm_irq_enable`, `pl031_interrupt` and `pl031_probe`, with
+//! the AMBA bus pieces the probe leans on — drivers/amba/bus.c
+//! `amba_read_periphid` (the PrimeCell
 //! identification registers at the end of the window, or the DT
 //! `arm,primecell-periphid` override) and `amba_lookup` against
 //! `pl031_ids` — and drivers/of/device.c `of_device_make_bus_id` for the
 //! device name (`9010000.pl031`).
 //!
 //! The register map and bits are `narf_time::rtc::pl031`'s; this module
-//! adds the alarm and the interrupt.
+//! adds the time, the alarm and the interrupt.
 //!
 //! **Discovery.** The node is the devicetree's `arm,pl031` (QEMU `virt`,
 //! Juno, FVP): `reg` translated through every parent bus's `ranges`
@@ -54,7 +55,7 @@ use narf_filesystem::rtc_class::{self, errno::ERANGE, RtcHardware};
 use narf_firmware_fdt::{self as fdt, Cells};
 use narf_interrupts::dispatch::IrqStatus;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_time::rtc::pl031::regs::{RTCCR, RTCDR, RTCICR, RTCIMSC, RTCMIS, RTCMR};
+use narf_time::rtc::pl031::regs::{RTCCR, RTCDR, RTCICR, RTCIMSC, RTCLR, RTCMIS, RTCMR};
 use narf_time::rtc::pl031::{RTCCR_START, RTCIMSC_ALARM};
 
 /// `RTC_CR_EN`: the counter enable bit.
@@ -222,6 +223,23 @@ impl RtcHardware for Pl031 {
         let target = u32::try_from(target).map_err(|_| ERANGE)?;
         self.io.write(RTCMR, target);
         self.alarm_irq_enable(enabled)
+    }
+
+    /// `pl031_read_time`: the counter is the RTC's time, in seconds.
+    fn read_time(&self) -> Result<i64, i32> {
+        Ok(i64::from(self.read_time()))
+    }
+
+    /// `pl031_set_time`: `rtc_valid_range` (`range_min` 0, `range_max`
+    /// U32_MAX) is ERANGE outside it, then the load register takes the new
+    /// counter value. An armed alarm's match register is left as Linux
+    /// leaves it; the class core's next alarm programming re-derives it
+    /// from the new counter (and its software timer still fires the
+    /// wall-clock alarm meanwhile).
+    fn set_time(&self, at: i64) -> Result<(), i32> {
+        let at = u32::try_from(at).map_err(|_| ERANGE)?;
+        self.io.write(RTCLR, at);
+        Ok(())
     }
 
     /// `pl031_alarm_irq_enable`: clear a pending alarm, then set or clear

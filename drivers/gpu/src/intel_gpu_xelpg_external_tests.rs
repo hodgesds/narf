@@ -6055,7 +6055,7 @@ kernel_test_in!(
 
 // ── Nova Lake-S display 35: the routes through the LT PHY ───────────
 
-#[cfg(feature = "kernel-test")]
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) mod nova {
     use super::*;
 

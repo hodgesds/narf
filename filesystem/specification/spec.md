@@ -362,10 +362,14 @@ the original fd; device identity and RTC operations remain fixed.
 open, the `rtc_dev_read`/`poll` event word, the `RTC_*` alarm, update,
 periodic and param ioctls, and `/sys/class/rtc/rtc0/{name,max_user_freq,
 wakealarm}`. `rtc0/hctosys` is `narf_time::hctosys::hctosys_show`. A
-driver registers alarm hardware with
+driver registers its hardware with
 `rtc_class::register_hardware(Arc<dyn RtcHardware>)`; without one the alarm
 ioctls fail EINVAL and `wakealarm` is absent, as without
-`RTC_FEATURE_ALARM`. `offset` is not published (no `set_offset`).
+`RTC_FEATURE_ALARM`. `RTC_RD_TIME` and sysfs `date`/`time`/`since_epoch`
+read the hardware clock (`ops->read_time`; the wall clock without
+hardware), and `RTC_SET_TIME` writes it (`ops->set_time`, EINVAL without
+hardware, the driver's ERANGE outside its range) without stepping the
+system clock, as in Linux. `offset` is not published (no `set_offset`).
 `RtcHardware::can_wake` is `device_can_wakeup` of the RTC's parent and
 `RtcHardware::alarm_offset_max` how many seconds ahead its alarm reaches.
 
@@ -2828,8 +2832,14 @@ fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
   with `FileMapping::wait_writeback_range`. It must NOT run concurrently
   with truncate, punch, collapse or insert over a folio under writeback:
   freeing or reusing the blocks under such a folio while the device reads
-  them is the filesystem's exclusion to enforce (ext2 holds its per-folio
-  `inode_update_lock` across the whole writeback of that folio) — see the
+  them is the filesystem's exclusion to enforce. ext2 resolves a folio's
+  blocks under its volume `inode_update_lock`, then writes the data with
+  no volume lock held (Linux `->writepages` holds neither `i_rwsem` nor
+  a filesystem lock across data I/O); the exclusion is the folio's
+  writeback state itself — freeing paths write-and-wait the range first,
+  and truncate waits for writeback in its range and re-checks under the
+  lock writeback takes to start a folio. Only an allocating folio
+  (a mapped hole) is written whole under the lock, as metadata. See the
   exclusion bullet below.
 - Passes on one device are serialised: the flusher's pass,
   `writeback_inodes_sb` and `sync_inodes_sb` never interleave

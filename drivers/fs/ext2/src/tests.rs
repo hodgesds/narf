@@ -1398,11 +1398,175 @@ fn smoke_ext2_mmap_store_updates_times() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_mmap_store_updates_times);
 
+/// Writeback data I/O does not hold the volume update lock: while one
+/// folio's device write is held at the gate, a metadata operation on
+/// the volume (chmod, which takes `inode_update_lock`) still
+/// completes. Linux holds no filesystem lock across `->writepages`
+/// data I/O; the lock is only for resolving the folio's blocks.
+fn smoke_ext2_writeback_data_io_releases_volume_lock() -> TestResult {
+    use alloc::boxed::Box;
+    use core::future::Future;
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Poll};
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = GatedCountingBlock::new(build_ext2_image(b"page cache"));
+    let volume = match poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let file = match poll_once(volume.root().lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    // Dirty one mapped page; the write itself is not gated.
+    if !matches!(poll_once(file.write(0, b"X")), Some(Ok(1))) {
+        return TestResult::Fail("the dirtying write failed");
+    }
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    // Hold the writeback data write at the device.
+    device.write_held.store(true, Ordering::Release);
+    device.hold_next_write.store(true, Ordering::Release);
+    let mut sync = Box::pin(file.fsync(false));
+    if !matches!(sync.as_mut().poll(&mut cx), Poll::Pending) {
+        return TestResult::Fail("fsync completed while its data write was held");
+    }
+    // A metadata operation takes the volume update lock: it must not
+    // wait for the held data write.
+    let mut chmod = Box::pin(file.set_perms(0o600));
+    if !matches!(chmod.as_mut().poll(&mut cx), Poll::Ready(Ok(()))) {
+        return TestResult::Fail("chmod waited on writeback data I/O");
+    }
+    drop(chmod);
+    device.write_held.store(false, Ordering::Release);
+    let mut finished = false;
+    for _ in 0..32 {
+        if let Poll::Ready(r) = sync.as_mut().poll(&mut cx) {
+            if r.is_err() {
+                return TestResult::Fail("fsync failed after the gate opened");
+            }
+            finished = true;
+            break;
+        }
+    }
+    if !finished {
+        return TestResult::Fail("fsync never finished after the gate opened");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_writeback_data_io_releases_volume_lock
+);
+
+/// A truncate racing writeback waits for the folio under writeback
+/// before freeing its blocks, and moves mtime and ctime (Linux
+/// `do_truncate` sets ATTR_MTIME | ATTR_CTIME, even at the same size).
+fn smoke_ext2_truncate_waits_writeback_and_moves_times() -> TestResult {
+    use alloc::boxed::Box;
+    use core::future::Future;
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Poll};
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const OLD: u32 = 1_700_000_000;
+    let device = GatedCountingBlock::new(build_ext2_image(b"page cache"));
+    let volume = match poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let file = match poll_once(volume.root().lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    let mut inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not read the file inode"),
+    };
+    inode.ctime = OLD;
+    inode.mtime = OLD;
+    if !matches!(poll_once(volume.write_inode(12, &inode)), Some(Ok(()))) {
+        return TestResult::Fail("could not backdate the file inode");
+    }
+    if !matches!(poll_once(file.write(0, b"X")), Some(Ok(1))) {
+        return TestResult::Fail("the dirtying write failed");
+    }
+    // The write moved the times; backdate again so the truncate has
+    // stale times to move. The cached inode follows the write funnel.
+    let mut inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not re-read the file inode"),
+    };
+    inode.ctime = OLD;
+    inode.mtime = OLD;
+    if !matches!(poll_once(volume.write_inode(12, &inode)), Some(Ok(()))) {
+        return TestResult::Fail("could not re-backdate the file inode");
+    }
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    device.write_held.store(true, Ordering::Release);
+    device.hold_next_write.store(true, Ordering::Release);
+    let mut sync = Box::pin(file.fsync(false));
+    if !matches!(sync.as_mut().poll(&mut cx), Poll::Pending) {
+        return TestResult::Fail("fsync completed while its data write was held");
+    }
+    // Truncate to zero must wait for the held folio, not free its
+    // block under the in-flight write.
+    let t0 = Ext2Volume::<GatedCountingBlock>::now_secs();
+    let mut truncate = Box::pin(file.truncate(0));
+    if !matches!(truncate.as_mut().poll(&mut cx), Poll::Pending) {
+        return TestResult::Fail("truncate freed blocks under in-flight writeback");
+    }
+    device.write_held.store(false, Ordering::Release);
+    let mut finished = false;
+    for _ in 0..32 {
+        let sync_done = matches!(sync.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        if let Poll::Ready(r) = truncate.as_mut().poll(&mut cx) {
+            if r.is_err() {
+                return TestResult::Fail("truncate failed after the gate opened");
+            }
+            finished = sync_done;
+            break;
+        }
+    }
+    if !finished {
+        return TestResult::Fail("truncate or fsync never finished after the gate opened");
+    }
+    let t1 = Ext2Volume::<GatedCountingBlock>::now_secs();
+    let inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not re-read the file inode"),
+    };
+    if inode.size != 0 {
+        return TestResult::Fail("truncate did not shrink the file");
+    }
+    let in_window = |secs: u32| secs >= t0.saturating_sub(1) && secs <= t1 + 1;
+    if !in_window(inode.mtime) || !in_window(inode.ctime) {
+        return TestResult::Fail("truncate did not move mtime and ctime");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_truncate_waits_writeback_and_moves_times
+);
+
 /// A block device that counts reads and can hold every read at the device
 /// (`held`). Shared by the page-cache concurrency smokes below.
 pub(crate) struct GatedCountingBlock {
     pub(crate) inner: alloc::sync::Arc<narf_block::ram::RamBlockDevice>,
     pub(crate) held: core::sync::atomic::AtomicBool,
+    /// Hold the next device write at the gate until `write_held`
+    /// clears; consumed by that one write, so later writes pass.
+    pub(crate) hold_next_write: core::sync::atomic::AtomicBool,
+    pub(crate) write_held: core::sync::atomic::AtomicBool,
     pub(crate) reads: core::sync::atomic::AtomicUsize,
     writes: core::sync::atomic::AtomicUsize,
     flushes: core::sync::atomic::AtomicUsize,
@@ -1414,6 +1578,8 @@ impl GatedCountingBlock {
         alloc::sync::Arc::new(Self {
             inner: narf_block::ram::RamBlockDevice::from_image(512, image),
             held: core::sync::atomic::AtomicBool::new(false),
+            hold_next_write: core::sync::atomic::AtomicBool::new(false),
+            write_held: core::sync::atomic::AtomicBool::new(false),
             reads: core::sync::atomic::AtomicUsize::new(0),
             writes: core::sync::atomic::AtomicUsize::new(0),
             flushes: core::sync::atomic::AtomicUsize::new(0),
@@ -1440,7 +1606,10 @@ impl narf_block::BlockDevice for GatedCountingBlock {
         request: narf_block::BlockRequest,
     ) -> impl core::future::Future<Output = narf_block::BlockCompletion> + Send {
         use core::sync::atomic::Ordering;
-        let gated = matches!(request.op, narf_block::BlockOp::Read);
+        let gated_read = matches!(request.op, narf_block::BlockOp::Read);
+        let gated_write = matches!(request.op, narf_block::BlockOp::Write { .. })
+            && self.hold_next_write.swap(false, Ordering::AcqRel);
+        let gated = gated_read || gated_write;
         if matches!(request.op, narf_block::BlockOp::Write { .. }) {
             self.writes.fetch_add(1, Ordering::Relaxed);
         }
@@ -1450,7 +1619,12 @@ impl narf_block::BlockDevice for GatedCountingBlock {
         async move {
             if gated {
                 core::future::poll_fn(|_| {
-                    if self.held.load(Ordering::Acquire) {
+                    let held = if gated_write {
+                        self.write_held.load(Ordering::Acquire)
+                    } else {
+                        self.held.load(Ordering::Acquire)
+                    };
+                    if held {
                         core::task::Poll::Pending
                     } else {
                         core::task::Poll::Ready(())
@@ -1698,14 +1872,14 @@ fn smoke_ext2_directory_lookup_stops_at_matching_folio() -> TestResult {
         _ => return TestResult::Fail("root inode read failed"),
     };
     if !matches!(
-        poll_once(volume.dir_lookup(&root_inode, b"data")),
+        poll_once(volume.dir_lookup(super::EXT2_ROOT_INO, &root_inode, b"data")),
         Some(Ok((12, _)))
     ) {
         return TestResult::Fail("first-folio directory lookup failed");
     }
     let reads_after_early = device.reads.load(Ordering::Relaxed);
     if !matches!(
-        poll_once(volume.dir_lookup(&root_inode, b"late")),
+        poll_once(volume.dir_lookup(super::EXT2_ROOT_INO, &root_inode, b"late")),
         Some(Ok((12, _)))
     ) {
         return TestResult::Fail("later-folio directory lookup failed");
@@ -1715,7 +1889,7 @@ fn smoke_ext2_directory_lookup_stops_at_matching_folio() -> TestResult {
         return TestResult::Fail("early lookup had already read the later directory folio");
     }
     if !matches!(
-        poll_once(volume.dir_lookup(&root_inode, b"data")),
+        poll_once(volume.dir_lookup(super::EXT2_ROOT_INO, &root_inode, b"data")),
         Some(Ok((12, _)))
     ) || device.reads.load(Ordering::Relaxed) != reads_after_late
     {
@@ -1968,6 +2142,92 @@ fn smoke_ext4_metadata_csum_mount_and_corruption_rejection() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_metadata_csum_mount_and_corruption_rejection
+);
+
+/// A directory block that fails its metadata checksum, or whose
+/// records fail the entry checks, errors on the read paths
+/// (lookup and enumeration) instead of being silently trusted.
+fn smoke_ext4_corrupt_directory_block_reads_error_cleanly() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const BS: usize = 1024;
+    // Root directory data is block 9 in the extent fixture; "data"
+    // is its third record, at offset 24. s_inodes_count is 32.
+    let root_dir = 9 * BS;
+
+    // Bad block checksum: flip a padding byte inside the "data"
+    // record's slack. The structure still parses; only the
+    // checksum catches it.
+    let mut image = build_ext4_extent_image(b"checksummed extent data");
+    if sign_ext4_metadata_csum_fixture(&mut image).is_err() {
+        return TestResult::Fail("could not sign metadata-csum fixture");
+    }
+    image[root_dir + 100] ^= 1;
+    let volume = match poll_once(Ext2Volume::mount(
+        RamBlockDevice::from_image(512, image),
+        DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("bad-dir-checksum fixture did not mount"),
+    };
+    if !matches!(
+        poll_once(volume.root().lookup_async("data")),
+        Some(Err(FsError::BadChecksum))
+    ) {
+        return TestResult::Fail("lookup must refuse a directory block with a bad checksum");
+    }
+    if !matches!(
+        poll_once(volume.root().enumerate_async(0, 16)),
+        Some(Err(FsError::BadChecksum))
+    ) {
+        return TestResult::Fail("enumeration must refuse a directory block with a bad checksum");
+    }
+    drop(volume);
+
+    // Misaligned rec_len on ".." (no checksum feature): the walk
+    // to "data" is corruption, not a landing mid-record.
+    let mut image = build_ext4_extent_image(b"extent data");
+    put_u16(&mut image, root_dir + 12 + 4, 13);
+    let volume = match poll_once(Ext2Volume::mount(
+        RamBlockDevice::from_image(512, image),
+        DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("misaligned-dirent fixture did not mount"),
+    };
+    if !matches!(
+        poll_once(volume.root().lookup_async("data")),
+        Some(Err(FsError::Corrupted))
+    ) {
+        return TestResult::Fail("lookup must refuse a misaligned rec_len");
+    }
+    drop(volume);
+
+    // "data" pointing past s_inodes_count.
+    let mut image = build_ext4_extent_image(b"extent data");
+    put_u32(&mut image, root_dir + 24, 999);
+    let volume = match poll_once(Ext2Volume::mount(
+        RamBlockDevice::from_image(512, image),
+        DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("inode-out-of-bounds fixture did not mount"),
+    };
+    if !matches!(
+        poll_once(volume.root().lookup_async("data")),
+        Some(Err(FsError::Corrupted))
+    ) {
+        return TestResult::Fail("lookup must refuse an inode past s_inodes_count");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_corrupt_directory_block_reads_error_cleanly
 );
 
 fn smoke_ext4_metadata_csum_allocator_quarantines_bad_bitmap() -> TestResult {
@@ -2376,6 +2636,12 @@ fn smoke_ext4_metadata_csum_htree_insert_delete_survives_remount() -> TestResult
     if !matches!(poll_once(fresh.write(0, b"journal-header")), Some(Ok(14))) {
         return TestResult::Fail("checksummed HTREE fresh-file write failed");
     }
+    // Unmount syncs: an allocating write defers its inode and data to
+    // writeback, so dropping the volume without a sync is a crash, not
+    // a remount.
+    if !matches!(poll_once(fresh.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync before remount failed");
+    }
     drop(fresh);
     drop(root);
     drop(volume);
@@ -2398,6 +2664,9 @@ fn smoke_ext4_metadata_csum_htree_insert_delete_survives_remount() -> TestResult
     drop(fresh);
     if !matches!(poll_once(root.unlink("fresh")), Some(Ok(()))) {
         return TestResult::Fail("checksummed HTREE deletion failed");
+    }
+    if !matches!(poll_once(root.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync before remount failed");
     }
     drop(root);
     drop(remounted);
@@ -2657,6 +2926,11 @@ fn smoke_ext4_extent_file_grows_and_survives_remount() -> TestResult {
         }
         expected.truncate(off as usize);
         expected.extend_from_slice(b"hole");
+    }
+    // Unmount syncs (see the HTREE remount test): without it the
+    // deferred inode and dirty pages are simply dropped.
+    if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync before remount failed");
     }
     drop(file);
     drop(volume);
@@ -3016,13 +3290,16 @@ kernel_test_in!(
 /// `a_version` (`Unsupported`, which the syscall layer reports as
 /// -EOPNOTSUPP for an ACL name), XATTR_CREATE/XATTR_REPLACE (-EEXIST /
 /// -ENODATA), a missing attribute (-ENODATA), and a value no single block
-/// can hold (-ENOSPC without ea_inode).
+/// can hold (-ENOSPC without ea_inode). Then hand-built corrupt on-disk
+/// entries (`check_xattrs`): a value overlapping the names area, an
+/// `e_value_inum` on a volume without the `ea_inode` feature, an oversize
+/// `e_value_size`, and a NUL in a name must each be rejected cleanly.
 fn smoke_ext4_xattr_rejects_like_linux() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::XATTR_NAME_POSIX_ACL_DEFAULT as DEFAULT;
     use narf_filesystem::{FsError, XATTR_NAME_POSIX_ACL_ACCESS as ACCESS};
     let device = RamBlockDevice::from_image(512, build_ext4_extent_image_sized(b"neg", 256));
-    let (_volume, file) = match mount_ext4_data(device) {
+    let (_volume, file) = match mount_ext4_data(device.clone()) {
         Ok(v) => v,
         Err(e) => return TestResult::Fail(e),
     };
@@ -3071,9 +3348,44 @@ fn smoke_ext4_xattr_rejects_like_linux() -> TestResult {
         return TestResult::Fail("a value larger than a block must be NoSpace (ENOSPC)");
     }
     match poll_once(file.get_xattr("user.a")) {
-        Some(Ok(v)) if v == b"1" => TestResult::Pass,
-        _ => TestResult::Fail("a refused XATTR_CREATE clobbered the stored value"),
+        Some(Ok(v)) if v == b"1" => {}
+        _ => return TestResult::Fail("a refused XATTR_CREATE clobbered the stored value"),
     }
+    // Corrupt-entry fixtures: `user.a` sits in file inode 12's in-inode
+    // region (inode table at block 5, 256-byte inodes, `i_extra_isize`
+    // 32, so the magic is at +160 and the first entry at +164). Each
+    // mutation is applied to a fresh copy of the stored image and must
+    // make the read fail with InvalidData, never return forged bytes.
+    let stored = device.snapshot();
+    let entry = 5 * 1024 + 11 * 256 + 164;
+    if stored[entry] != 1 || stored[entry + 16] != b'a' {
+        return TestResult::Fail("user.a is not the first in-inode xattr entry");
+    }
+    for case in 0..4 {
+        let mut img = stored.clone();
+        match case {
+            // e_value_offs pointing into the entry/name area.
+            0 => put_u16(&mut img, entry + 2, 0),
+            // e_value_inum without the ea_inode feature.
+            1 => put_u32(&mut img, entry + 4, 12),
+            // e_value_size over EXT4_XATTR_SIZE_MAX (1 << 24).
+            2 => put_u32(&mut img, entry + 8, (1 << 24) + 1),
+            // NUL inside the name.
+            _ => img[entry + 16] = 0,
+        }
+        let corrupt_device = RamBlockDevice::from_image(512, img);
+        let (_volume, file) = match mount_ext4_data(corrupt_device) {
+            Ok(v) => v,
+            Err(e) => return TestResult::Fail(e),
+        };
+        if !matches!(
+            poll_once(file.get_xattr("user.a")),
+            Some(Err(FsError::InvalidData))
+        ) {
+            return TestResult::Fail("a corrupt xattr entry was not rejected");
+        }
+    }
+    TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_xattr_rejects_like_linux);
 
@@ -3939,6 +4251,7 @@ fn smoke_ext2_rename_across_dirs() -> TestResult {
     // The data file should move from root to destdir.
     let root_ino = crate::EXT2_ROOT_INO;
     let dest_ino = match poll_once(volume.dir_lookup(
+        root_ino,
         &poll_once(volume.read_inode(root_ino)).unwrap().unwrap(),
         b"destdir",
     )) {
@@ -4028,7 +4341,7 @@ fn smoke_ext2_rename_to_moves_directories_across_dirs() -> TestResult {
     }
     let ino = |parent: u32, name: &[u8]| -> Option<u32> {
         let dir = poll_once(volume.read_inode(parent))?.ok()?;
-        poll_once(volume.dir_lookup(&dir, name))?
+        poll_once(volume.dir_lookup(parent, &dir, name))?
             .ok()
             .map(|(i, _)| i)
     };
@@ -4328,7 +4641,7 @@ fn smoke_ext2_unlink_fast_symlink_skips_block_walk() -> TestResult {
         _ => return TestResult::Fail("root inode read failed"),
     };
     if !matches!(
-        poll_once(volume.dir_lookup(&root_inode, b"lock")),
+        poll_once(volume.dir_lookup(crate::EXT2_ROOT_INO, &root_inode, b"lock")),
         Some(Err(_))
     ) {
         return TestResult::Fail("unlinked fast symlink still resolves");
@@ -4939,12 +5252,12 @@ fn smoke_ext2_dir_empty_check_recognises_dot_dotdot_only() -> TestResult {
     let mut block = alloc::vec![0u8; 1024];
     // Seed with "." and ".." per make_empty_dir.
     splice::make_empty_dir(&mut block, 5, 2);
-    if !splice::is_dir_empty(&block) {
+    if splice::is_dir_empty(&block, u32::MAX) != Ok(true) {
         return TestResult::Fail(". + .. only must be is_dir_empty");
     }
     // Splice an "extra" entry — no longer empty.
     let _ = splice::insert_entry(&mut block, 7, b"extra", ftype::REGULAR);
-    if splice::is_dir_empty(&block) {
+    if splice::is_dir_empty(&block, u32::MAX) != Ok(false) {
         return TestResult::Fail("non-trivial entry must break is_dir_empty");
     }
     // Sanity — the "." rec_len in a fresh empty-dir should be exactly
@@ -4960,6 +5273,146 @@ fn smoke_ext2_dir_empty_check_recognises_dot_dotdot_only() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext2_dir_empty_check_recognises_dot_dotdot_only
+);
+
+/// Corrupt dirents, hand-built from the on-disk format, must fail the
+/// shared read-side checks (`__ext4_check_dir_entry`) cleanly: no
+/// panic in the splice or emptiness paths, no mis-walk in the
+/// readers. Each fixture is one row of the directory-hardening audit.
+fn smoke_ext4_corrupt_dirent_fixtures_reject_cleanly() -> TestResult {
+    use crate::dir::{check_dir_entry, for_each_entry_checked, ftype, splice};
+
+    fn put(buf: &mut [u8], off: usize, inode: u32, rec_len: u16, name: &[u8]) {
+        buf[off..off + 4].copy_from_slice(&inode.to_le_bytes());
+        buf[off + 4..off + 6].copy_from_slice(&rec_len.to_le_bytes());
+        buf[off + 6] = name.len() as u8;
+        buf[off + 7] = ftype::REGULAR;
+        let end = core::cmp::min(off + 8 + name.len(), buf.len());
+        buf[off + 8..end].copy_from_slice(&name[..end - (off + 8)]);
+    }
+
+    // rec_len % 4 != 0: accepted by the old readers, which then
+    // landed mid-record. The walker reports the valid "." first and
+    // then errors instead of inventing the next entry.
+    let mut buf = vec![0u8; 64];
+    put(&mut buf, 0, 2, 12, b".");
+    put(&mut buf, 12, 5, 13, b"abcde");
+    if check_dir_entry(&buf, 12, 32).is_some() {
+        return TestResult::Fail("rec_len % 4 != 0 must reject");
+    }
+    let mut seen = 0usize;
+    let walked = for_each_entry_checked(&buf, 32, |_| {
+        seen += 1;
+        true
+    });
+    if walked.is_ok() || seen != 1 {
+        return TestResult::Fail("walker must error on a misaligned rec_len after the valid entry");
+    }
+
+    // rec_len = 8 (below EXT4_DIR_REC_LEN(1)) and a live entry with
+    // no name: both nameless-live shapes Linux rejects.
+    let mut buf = vec![0u8; 64];
+    put(&mut buf, 0, 5, 8, b"");
+    if check_dir_entry(&buf, 0, 32).is_some() {
+        return TestResult::Fail("rec_len = 8 with a live inode must reject");
+    }
+    put(&mut buf, 0, 5, 12, b"");
+    if check_dir_entry(&buf, 0, 32).is_some() {
+        return TestResult::Fail("live entry with name_len = 0 must reject");
+    }
+
+    // Inode past s_inodes_count: the boundary itself is valid.
+    let mut buf = vec![0u8; 64];
+    put(&mut buf, 0, 32, 12, b"x");
+    if check_dir_entry(&buf, 0, 32).is_none() {
+        return TestResult::Fail("inode == s_inodes_count must accept");
+    }
+    put(&mut buf, 0, 33, 12, b"x");
+    if check_dir_entry(&buf, 0, 32).is_some() {
+        return TestResult::Fail("inode past s_inodes_count must reject");
+    }
+
+    // The metadata_csum checksum tail is a valid deleted slot.
+    let mut buf = vec![0u8; 64];
+    put(&mut buf, 0, 2, 52, b".");
+    put(&mut buf, 52, 0, 12, b"");
+    buf[52 + 7] = 0xde;
+    let mut seen = 0usize;
+    if for_each_entry_checked(&buf, 32, |_| {
+        seen += 1;
+        true
+    })
+    .is_err()
+        || seen != 1
+    {
+        return TestResult::Fail("checksum tail must walk as a deleted slot");
+    }
+
+    // Splice insert on rec_len = 12, name_len = 110 in a 128-byte
+    // block: the duplicate check used to slice 110 name bytes past
+    // the block end, and the slack arithmetic underflowed
+    // (12 - rec_len_for(110)).
+    let mut block = vec![0u8; 128];
+    put(&mut block, 0, 2, 12, b".");
+    put(&mut block, 12, 5, 12, b"");
+    block[12 + 6] = 110;
+    let long_name = [b'x'; 110];
+    if splice::insert_entry(&mut block, 6, &long_name, ftype::REGULAR)
+        != splice::InsertResult::Corrupt
+    {
+        return TestResult::Fail("splice must report Corrupt for name_len past rec_len");
+    }
+    let mut block = vec![0u8; 1024];
+    put(&mut block, 0, 5, 12, b"");
+    block[6] = 200;
+    if splice::insert_entry(&mut block, 6, b"new", ftype::REGULAR) != splice::InsertResult::Corrupt
+    {
+        return TestResult::Fail("splice slack must not underflow on a corrupt record");
+    }
+
+    // Delete on a misaligned record is corruption, block untouched.
+    let mut block = vec![0u8; 64];
+    put(&mut block, 0, 2, 12, b".");
+    put(&mut block, 12, 5, 13, b"abcde");
+    if splice::delete_entry(&mut block, 12).is_ok()
+        || u16::from_le_bytes([block[4], block[5]]) != 12
+    {
+        return TestResult::Fail("delete must refuse a corrupt record without coalescing");
+    }
+
+    // is_dir_empty: a trailing header exactly at the end of the
+    // region used to read the name byte past the buffer; an
+    // over-long rec_len used to report a non-empty directory empty.
+    let mut buf = vec![0u8; 32];
+    put(&mut buf, 0, 5, 12, b".");
+    put(&mut buf, 12, 2, 12, b"..");
+    put(&mut buf, 24, 7, 8, b"x");
+    if splice::is_dir_empty(&buf, 32).is_ok() {
+        return TestResult::Fail("trailing entry header at the region end must error");
+    }
+    let mut buf = vec![0u8; 64];
+    put(&mut buf, 0, 5, 12, b".");
+    put(&mut buf, 12, 7, 1024, b"foo");
+    if splice::is_dir_empty(&buf, 32).is_ok() {
+        return TestResult::Fail("rec_len overrunning the block must error, not read empty");
+    }
+    // A live non-dot entry is simply non-empty, and "." / ".." with
+    // an inode past the count is damage.
+    let mut buf = vec![0u8; 64];
+    put(&mut buf, 0, 5, 12, b".");
+    put(&mut buf, 12, 7, 52, b"foo");
+    if splice::is_dir_empty(&buf, 32) != Ok(false) {
+        return TestResult::Fail("a live entry must make the directory non-empty");
+    }
+    put(&mut buf, 12, 99, 52, b"..");
+    if splice::is_dir_empty(&buf, 32).is_ok() {
+        return TestResult::Fail(".. with an inode past s_inodes_count must error");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_corrupt_dirent_fixtures_reject_cleanly
 );
 
 // ── Item 3: timestamp fields ──────────────────────────────────────
@@ -5455,7 +5908,7 @@ kernel_test_in!("drivers/fs/ext2", smoke_ext2_sync_deep_walk);
 /// `dir_rename` unconditionally applied RENAME_NOREPLACE semantics:
 ///
 ///     // RENAME_NOREPLACE: fail if the destination already exists.
-///     if self.dir_lookup(&new_parent_probe, new_name).await.is_ok() {
+///     if self.dir_lookup(new_parent_inode_no, &new_parent_probe, new_name).await.is_ok() {
 ///         return Err(FsError::InvalidPath);
 ///     }
 ///
@@ -5602,10 +6055,10 @@ fn smoke_ext2_icache_one_node_per_inode() -> TestResult {
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_icache_one_node_per_inode);
 
 /// `write(2)` updates the cached page in place (Linux
-/// `generic_perform_write` copies into the page-cache folio) and writes it
-/// through to the blocks: a read after the write is served from the same
-/// page with no device read, and the disk holds the new bytes. ext2 used to
-/// write the device and then drop the cached copy, so every write forced the
+/// `generic_perform_write` copies into the page-cache folio) and dirties
+/// it for writeback: a read after the write is served from the same
+/// page with no device read, and a sync puts the new bytes on disk.
+/// ext2 used to write the device and then drop the cached copy, so every write forced the
 /// next read of that page back to the disk — and a mapping of the page could
 /// never have seen the write.
 fn smoke_ext2_write_updates_the_cached_page_in_place() -> TestResult {
@@ -5643,13 +6096,16 @@ fn smoke_ext2_write_updates_the_cached_page_in_place() -> TestResult {
     if &buf[4..8] != b"NEW!" || buf[..4] != content[4096..4100] || buf[8..] != content[4104..4112] {
         return TestResult::Fail("the cached page does not hold the written bytes");
     }
+    if !matches!(poll_once(file.fsync(false)), Some(Ok(()))) {
+        return TestResult::Fail("fsync after write failed");
+    }
     // File offset 4100 is block FILE_FIRST_BLOCK + 4, byte 4.
     let mut disk = [0u8; testing::BLOCK_SIZE];
     let block = u64::from(testing::FILE_FIRST_BLOCK) + 4;
     if !matches!(poll_once(volume.read_block(block, &mut disk)), Some(Ok(())))
         || &disk[4..8] != b"NEW!"
     {
-        return TestResult::Fail("write(2) did not reach the disk");
+        return TestResult::Fail("write(2) did not reach the disk after fsync");
     }
     TestResult::Pass
 }
@@ -5860,7 +6316,14 @@ fn smoke_ext2_syncfs_writes_other_inode_dirty_pages() -> TestResult {
             Some(Ok(f)) => f,
             _ => return TestResult::Fail("lookup failed"),
         };
-        if !matches!(poll_once(file.mmap_fault_async(0)), Some(Ok(_))) {
+        // Faulting the page in does not dirty it (Linux `filemap_fault`);
+        // the first store through the mapping does (`page_mkwrite`).
+        let phys = match poll_once(file.mmap_fault_async(0)) {
+            Some(Ok(p)) => p,
+            _ => return TestResult::Fail("could not fault a mapped page"),
+        };
+        if !narf_filesystem::page_cache::mapped_folio_write_fault(phys) {
+            narf_filesystem::page_cache::release_mapped_folio(phys);
             return TestResult::Fail("could not dirty a mapped page");
         }
         let before = device.writes.load(Ordering::Relaxed);
@@ -5880,8 +6343,10 @@ fn smoke_ext2_syncfs_writes_other_inode_dirty_pages() -> TestResult {
         if !matches!(poll_once(sync()), Some(Ok(())))
             || device.writes.load(Ordering::Relaxed) != after
         {
+            narf_filesystem::page_cache::release_mapped_folio(phys);
             return TestResult::Fail("successful writeback left the page dirty");
         }
+        narf_filesystem::page_cache::release_mapped_folio(phys);
     }
     TestResult::Pass
 }
@@ -6916,6 +7381,10 @@ fn smoke_ext4_file_size_is_64_bit() -> TestResult {
         Some(Err(FsError::FileTooLarge))
     ) {
         return TestResult::Fail("a write at s_maxbytes must be EFBIG");
+    }
+    // Unmount syncs: the allocating write at 5 GiB deferred its inode.
+    if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync before remount failed");
     }
     drop(file);
     drop(volume);
@@ -8140,6 +8609,10 @@ fn smoke_ext4_extent_write_checks_the_tree_first() -> TestResult {
                 return TestResult::Fail("writing extents into holes failed");
             }
         }
+        // Unmount syncs: the grown tree's root is in the deferred inode.
+        if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+            return TestResult::Fail("sync before remount failed");
+        }
         drop(file);
         drop(volume);
         let mut img = device.snapshot();
@@ -8223,10 +8696,18 @@ fn smoke_ext4_extent_grow_enospc_frees_the_data_block() -> TestResult {
             return TestResult::Fail("writing extents into holes failed");
         }
     }
+    // Persist the seeded tree first: allocating writes defer the inode,
+    // and the snapshots below compare on-disk state.
+    if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync after seeding failed");
+    }
     let before = device.snapshot();
     let blocks_before = file.stat().blocks;
     if poll_once(file.write(8 * 1024, b"f")) != Some(Err(FsError::NoSpace)) {
         return TestResult::Fail("an extent insert that cannot grow the tree must be ENOSPC");
+    }
+    if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync before remount failed");
     }
     drop(file);
     drop(volume);

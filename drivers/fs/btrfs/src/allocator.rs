@@ -598,6 +598,60 @@ impl Withheld {
         }
         self.add(start, end);
     }
+
+    /// Hand `[start, start + len)` back: it was carved by this allocator
+    /// earlier in the transaction and its only reference has been dropped
+    /// before any commit recorded it, so the committed free-space tree
+    /// still calls it free (Linux returns a current-transaction extent to
+    /// the space info when its delayed ref nets to zero). Only the part
+    /// under a hole is credited; a range this allocator never withheld
+    /// changes nothing.
+    fn release(&mut self, view: &FreeView, start: u64, len: u64) {
+        let end = start.saturating_add(len);
+        if start >= end {
+            return;
+        }
+        // Credit the withheld bytes this range held, per block-group flags.
+        let first = view
+            .ranges
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&rs, _)| rs);
+        for (&rs, &(rl, flags)) in view.ranges.range(first..end) {
+            let (lo, hi) = (rs.max(start), rs.saturating_add(rl).min(end));
+            if lo >= hi {
+                continue;
+            }
+            let held = (hi - lo) - self.gaps(lo, hi).iter().map(|&(s, e)| e - s).sum::<u64>();
+            if held > 0 {
+                if let Some(bytes) = self.bytes.get_mut(&flags) {
+                    *bytes = bytes.saturating_sub(held);
+                }
+            }
+        }
+        // Cut the range out of the holes, keeping any parts either side.
+        let mut kept: Vec<(u64, u64)> = Vec::new();
+        let overlapping: Vec<u64> = self
+            .holes
+            .range(..end)
+            .filter(|&(_, &he)| he > start)
+            .map(|(&hs, _)| hs)
+            .collect();
+        for hs in overlapping {
+            let he = self.holes.remove(&hs).unwrap_or(hs);
+            if hs < start {
+                kept.push((hs, start));
+            }
+            if he > end {
+                kept.push((end, he));
+            }
+        }
+        for (s, e) in kept {
+            self.holes.insert(s, e);
+        }
+        // Space below the hints may fit again.
+        self.hints = [(0, 0), (0, 0)];
+    }
 }
 
 /// Counts the free ranges one allocation examines, for
@@ -831,6 +885,17 @@ impl Allocator {
     ) -> Result<u64, FsError> {
         let n = vol.nodesize() as u64;
         self.alloc(vol, n, n, format::BLOCK_GROUP_METADATA)
+    }
+
+    /// Return a range this allocator carved earlier in the transaction
+    /// whose last reference was dropped before any commit recorded it
+    /// ([`Withheld::release`]). The bump allocator cannot take space back
+    /// (its cursor only moves forward); without a free-space tree the
+    /// range stays consumed until the commit, as before.
+    pub fn release(&mut self, start: u64, len: u64) {
+        if let Allocator::Reclaim { view, withheld, .. } = self {
+            withheld.release(view, start, len);
+        }
     }
 
     /// Allocate a data extent of `len` bytes (sector-aligned).

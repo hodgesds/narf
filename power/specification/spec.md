@@ -588,10 +588,18 @@ policy does.
   (`amd_pstate_epp_update_limit`). A request equal to the cached one is not
   written; the cache follows a successful write only.
 - **Default** (`amd_pstate_epp_cpu_init`): by the FADT's preferred PM
-  profile (`narf_acpi::fadt_pm().preferred_pm_profile`). A server profile
-  or an undefined one starts as `performance` with the firmware's EPP as
-  the default EPP; every other profile (desktop, mobile, ...) starts as
-  `powersave` with EPP `balance_performance` (0x80).
+  profile (`narf_acpi::fadt_pm().preferred_pm_profile`) and AC state
+  (`ac::online_state`, ACPI0003 `_PSR`). A server profile or an
+  undefined one starts as `performance` with the firmware's EPP as
+  the default EPP. Every other profile (desktop, mobile, ...) is
+  AC-aware (Daniel, 2026-12-11; stock Linux defaults these to
+  `powersave` regardless of AC state): `performance` (EPP 0) on AC
+  and when no AC adapter can be read (the desktop case), `powersave`
+  with EPP `balance_performance` (0x80) only positively on battery.
+  AC plug/unplug (`ac::subscribe`) moves the default live until the
+  user sets a governor or a non-default EPP explicitly; writing EPP
+  `default` re-arms it, and `default` stands for the current power
+  source's default EPP (`epp_default_ac` / `epp_default_dc`).
 - **Boost**: see `cpufreq_boost` above.
 - **System sleep** (`system_pm` hook `amd-pstate`): `amd_pstate_suspend`
   puts the BIOS's minimum back into each request; resume enables CPPC and
@@ -624,7 +632,7 @@ policy does.
   update, the scheduler reading priorities on demand at the next balance
   pass.
 - **Not ported:** passive and guided modes and the `amd_pstate/status`
-  switch, the shared-memory backend, dynamic EPP and the platform profile,
+  switch, the shared-memory backend, the platform profile,
   `MSR_AMD_CPPC_REQ2` floor performance, a `cpufreq.default_governor`
   override, and re-programming a CPU brought up after boot (no CPU-online
   notifier).

@@ -2657,7 +2657,12 @@ impl Igb {
     /// shadow (the same single word write `vlan_filter_add` /
     /// `vlan_filter_remove` perform, applied inline because the
     /// filter lock is already held — lock order vt -> vlan_filter).
-    /// Returns the dispatcher's reply words;
+    /// A RESET message additionally flushes the MTA and restores
+    /// every VF's multicast state (Linux `igb_vf_reset` ends in
+    /// `igb_set_rx_mode`, whose MTA rewrite is followed by
+    /// `igb_restore_vf_multicasts`; see
+    /// [`Igb::vt_flush_mta_and_restore_vf_multicasts`]). Returns
+    /// the dispatcher's reply words;
     /// [`Igb::vt_mailbox_pump_step`] writes them to VMBMEM and
     /// rings P2VMAILBOX (Linux `igb_write_mbx`).
     pub fn vt_dispatch_mailbox(
@@ -2674,6 +2679,13 @@ impl Igb {
             .dispatch(vf, msg, &filter)
             .map_err(|_| IgbError::Other("igb VT mailbox message invalid"))?;
         self.apply_vt_program(&outcome.program, &mut filter);
+        // The dispatcher exact-matches RESET the same way; a
+        // refused dispatch returned above, so reaching here with
+        // a RESET word means the function-level reset ran and its
+        // `igb_set_rx_mode` tail is owed.
+        if msg.first() == Some(&vmdq::VF_RESET) {
+            self.vt_flush_mta_and_restore_vf_multicasts(vt, &mut filter)?;
+        }
         Ok(outcome)
     }
 
@@ -2717,8 +2729,11 @@ impl Igb {
     }
 
     /// Run one VF reset event through the VT state machine (Linux
-    /// `igb_vf_reset_event`) and apply its program to the device.
-    /// Shares the dispatcher's application order via
+    /// `igb_vf_reset_event`) and apply its program to the device,
+    /// then flush the MTA and restore every VF's multicast state
+    /// (the `igb_set_rx_mode` tail of Linux `igb_vf_reset`; see
+    /// [`Igb::vt_flush_mta_and_restore_vf_multicasts`]). Shares
+    /// the dispatcher's application order via
     /// [`Igb::apply_vt_program`].
     pub fn vt_reset_event(&self, vf: usize) -> Result<(), IgbError> {
         let mut vt_guard = self.vt.lock();
@@ -2730,7 +2745,7 @@ impl Igb {
             .vf_reset_event(vf, vmdq::pf_filter_contains(&filter))
             .map_err(|_| IgbError::Other("igb VT reset event invalid"))?;
         self.apply_vt_program(&program, &mut filter);
-        Ok(())
+        self.vt_flush_mta_and_restore_vf_multicasts(vt, &mut filter)
     }
 
     /// PF admin: set a VF's TX rate limit (Linux
@@ -2795,28 +2810,74 @@ impl Igb {
         Ok(())
     }
 
-    /// Restore every VF's multicast state after the PF's multicast
-    /// list changed (Linux `igb_restore_vf_multicasts`, called
-    /// from `igb_set_rx_mode` / `igb_write_mc_addr_list` after the
-    /// PF MTA is rewritten). Applies one per-VF program at a time
-    /// — a single program cannot hold all VFs' MTA sets. NARF has
-    /// no `set_rx_mode` / PF MTA writer yet, so nothing in-tree
-    /// calls this today; the PF multicast-list path that lands
-    /// must call it after its MTA rewrite, or VF multicast
-    /// entries will be silently dropped by that rewrite.
+    /// Restore every VF's multicast state after the MTA was
+    /// rewritten (Linux `igb_restore_vf_multicasts`, called from
+    /// `igb_set_rx_mode` / `igb_write_mc_addr_list` after the PF
+    /// MTA rewrite). Applies one per-VF program at a time — a
+    /// single program cannot hold all VFs' MTA sets. The reset
+    /// paths reach this through
+    /// [`Igb::vt_flush_mta_and_restore_vf_multicasts`]; the PF
+    /// multicast-list path, when it lands, must call this (or
+    /// that helper, extended with its PF entries) after its MTA
+    /// rewrite, or VF multicast entries will be silently dropped
+    /// by that rewrite.
     pub fn vt_restore_vf_multicasts(&self) -> Result<(), IgbError> {
         let mut vt_guard = self.vt.lock();
         let Some(vt) = vt_guard.as_mut() else {
             return Err(IgbError::Other("igb VT not allocated"));
         };
         let mut filter = self.vlan_filter.lock();
+        self.vt_restore_vf_multicasts_locked(vt, &mut filter)
+    }
+
+    /// [`Igb::vt_restore_vf_multicasts`] with the `vt` and
+    /// `vlan_filter` locks already held (lock order vt ->
+    /// vlan_filter), for callers mid-reset.
+    fn vt_restore_vf_multicasts_locked(
+        &self,
+        vt: &mut vmdq::VtState,
+        filter: &mut VlanFilter,
+    ) -> Result<(), IgbError> {
         for vf in 0..vt.num_vfs {
             let program = vt
                 .restore_vf_multicast(vf)
                 .map_err(|_| IgbError::Other("igb VF multicast restore failed"))?;
-            self.apply_vt_program(&program, &mut filter);
+            self.apply_vt_program(&program, filter);
         }
         Ok(())
+    }
+
+    /// Flush the 128-word MTA, then restore every VF's multicast
+    /// state into it — the tail of Linux `igb_vf_reset`, which
+    /// zeroes the resetting VF's `num_vf_mc_hashes` and then calls
+    /// `igb_set_rx_mode`: the MTA is rewritten from the PF list
+    /// (dropping every VF hash bit, including the reset VF's) and
+    /// `igb_restore_vf_multicasts` replays each VF's saved hashes
+    /// and VMOLR ROMPE/MPME bits. The resetting VF therefore
+    /// restores to empty (its driver re-issues SET_MULTICAST after
+    /// RESET); the other VFs' entries come back. Caller holds the
+    /// `vt` and `vlan_filter` locks and has already applied the
+    /// reset program.
+    ///
+    /// NARF has no PF multicast list / `set_rx_mode` writer yet,
+    /// and the only in-tree MTA writer is the VF SET_MULTICAST
+    /// path, so the PF half of the rewrite is an all-zero flush
+    /// today. When a PF multicast-list path lands it must rewrite
+    /// its entries between the flush and the restore here (and on
+    /// its own list changes), or this flush will drop them.
+    fn vt_flush_mta_and_restore_vf_multicasts(
+        &self,
+        vt: &mut vmdq::VtState,
+        filter: &mut VlanFilter,
+    ) -> Result<(), IgbError> {
+        // SAFETY: mapped MMIO; every MTA word is within the
+        // 128-word table.
+        unsafe {
+            for word in 0..vmdq::MTA_WORDS {
+                self.mmio.write32(vmdq::mta_addr(word), 0);
+            }
+        }
+        self.vt_restore_vf_multicasts_locked(vt, filter)
     }
 
     /// Whether the pump owes VF `vf` an ack-NACK: the VF acked a PF
@@ -5033,6 +5094,111 @@ mod tests {
     kernel_test_in!(
         "drivers/net/igb",
         smoke_igb_mailbox_pump_reset_event_and_ack
+    );
+
+    fn smoke_igb_vf_reset_restores_other_vf_multicasts() -> TestResult {
+        let Some((igb, _backing)) = fixture_igb_vt() else {
+            return TestResult::Fail("mailbox pump fixture allocation failed");
+        };
+        if igb.vt_allocate(2).is_err() {
+            return TestResult::Fail("vt_allocate failed on the pump fixture");
+        }
+        // MTA bit for `hash` as currently programmed on the fake.
+        let mta_bit = |hash: u16| {
+            let (word, bit) = vmdq::mta_set(hash);
+            // SAFETY: fixture-owned MMIO backing; MTA words are
+            // in-bounds register reads.
+            unsafe { igb.mmio.read32(vmdq::mta_addr(word)) & bit != 0 }
+        };
+        // Both VFs earn CTS, then register multicast hashes:
+        // VF 0 takes 0x1111, VF 1 takes 0x2222 + 0x4444.
+        for vf in 0..2 {
+            if igb.vt_dispatch_mailbox(vf, &[vmdq::VF_RESET]).is_err() {
+                return TestResult::Fail("RESET dispatch failed");
+            }
+        }
+        let mc0 = [vmdq::VF_SET_MULTICAST | (1 << 16), 0x0000_1111];
+        let mc1 = [vmdq::VF_SET_MULTICAST | (2 << 16), 0x4444_2222];
+        if igb.vt_dispatch_mailbox(0, &mc0).is_err() || igb.vt_dispatch_mailbox(1, &mc1).is_err() {
+            return TestResult::Fail("SET_MULTICAST dispatch failed");
+        }
+        if !mta_bit(0x1111) || !mta_bit(0x2222) || !mta_bit(0x4444) {
+            return TestResult::Fail("SET_MULTICAST did not program the MTA");
+        }
+        // Pre-seed a stale MTA word no VF owns (word 100; the
+        // hashes above land in words 8/17/34): the reset flush
+        // must clear it, proving the MTA was rewritten rather
+        // than left alone.
+        // SAFETY: fixture-owned MMIO backing.
+        unsafe {
+            igb.mmio.write32(vmdq::mta_addr(100), 0xDEAD_BEEF);
+        }
+        // VF 0 resets by message. Linux `igb_vf_reset` drops
+        // VF 0's own hash count before `igb_set_rx_mode` flushes
+        // the MTA, and `igb_restore_vf_multicasts` then replays
+        // the saved hashes: VF 1's entries come back, VF 0's do
+        // not, and the stale word is flushed.
+        if igb.vt_dispatch_mailbox(0, &[vmdq::VF_RESET]).is_err() {
+            return TestResult::Fail("VF 0 RESET dispatch failed");
+        }
+        // SAFETY: fixture-owned MMIO backing; MTA/VMOLR reads are
+        // in bounds.
+        let (stale, vmolr0, vmolr1) = unsafe {
+            (
+                igb.mmio.read32(vmdq::mta_addr(100)),
+                igb.mmio.read32(vmdq::vmolr_addr(0)),
+                igb.mmio.read32(vmdq::vmolr_addr(1)),
+            )
+        };
+        if stale != 0 {
+            return TestResult::Fail("RESET did not flush the MTA");
+        }
+        if mta_bit(0x1111) || !mta_bit(0x2222) || !mta_bit(0x4444) {
+            return TestResult::Fail("RESET did not restore the other VF's MTA entries");
+        }
+        if vmolr0 & (vmdq::VMOLR_ROMPE | vmdq::VMOLR_MPME) != 0
+            || vmolr1 & vmdq::VMOLR_ROMPE == 0
+            || vmolr1 & vmdq::VMOLR_MPME != 0
+        {
+            return TestResult::Fail("RESET left stale VMOLR multicast bits");
+        }
+        // VF 0 re-registers (CTS was re-earned by its RESET), a
+        // stale word is seeded again, and VF 1 resets by event:
+        // the same flush + restore must bring VF 0's entry back
+        // and drop VF 1's.
+        if igb.vt_dispatch_mailbox(0, &mc0).is_err() {
+            return TestResult::Fail("VF 0 SET_MULTICAST re-dispatch failed");
+        }
+        // SAFETY: fixture-owned MMIO backing.
+        unsafe {
+            igb.mmio.write32(vmdq::mta_addr(100), 0xDEAD_BEEF);
+        }
+        if igb.vt_reset_event(1).is_err() {
+            return TestResult::Fail("VF 1 reset event failed");
+        }
+        // SAFETY: fixture-owned MMIO backing; MTA/VMOLR reads are
+        // in bounds.
+        let (stale, vmolr0, vmolr1) = unsafe {
+            (
+                igb.mmio.read32(vmdq::mta_addr(100)),
+                igb.mmio.read32(vmdq::vmolr_addr(0)),
+                igb.mmio.read32(vmdq::vmolr_addr(1)),
+            )
+        };
+        if stale != 0 {
+            return TestResult::Fail("reset event did not flush the MTA");
+        }
+        if !mta_bit(0x1111) || mta_bit(0x2222) || mta_bit(0x4444) {
+            return TestResult::Fail("reset event did not restore the other VF's MTA entries");
+        }
+        if vmolr0 & vmdq::VMOLR_ROMPE == 0 || vmolr1 & (vmdq::VMOLR_ROMPE | vmdq::VMOLR_MPME) != 0 {
+            return TestResult::Fail("reset event left stale VMOLR multicast bits");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/igb",
+        smoke_igb_vf_reset_restores_other_vf_multicasts
     );
 
     /// Canned bus-half geometry for the SR-IOV admin seam tests

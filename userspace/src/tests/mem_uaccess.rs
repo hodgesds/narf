@@ -461,13 +461,24 @@ fn smoke_uaccess_validate_canonical_holes() -> TestResult {
     if validate_user_range(0x7FFF_8000_0000_0000, 8).is_ok() {
         return TestResult::Fail("mid-bits-set non-canonical base passed validation");
     }
+    // Last legal user page, per architecture: the `access_ok` limit is
+    // `(1 << 47) - 4096` on x86_64 and `1 << 48` on aarch64, so a
+    // one-page range at EDGE_BASE ends exactly at the limit and a
+    // two-page range crosses into the canonical hole. Spelled out
+    // rather than derived from `handlers::ACCESS_OK_LIMIT`, as in
+    // `abi_uaccess_tests.rs`: a test that imported the constant would
+    // agree with the implementation by construction.
+    #[cfg(not(target_arch = "aarch64"))]
+    const EDGE_BASE: u64 = 0x0000_7FFF_FFFF_E000;
+    #[cfg(target_arch = "aarch64")]
+    const EDGE_BASE: u64 = 0x0000_FFFF_FFFF_F000;
     // Range whose base is canonical but whose last byte crosses into
     // the canonical hole.
-    if validate_user_range(0x0000_7FFF_FFFF_F000, 0x2000).is_ok() {
+    if validate_user_range(EDGE_BASE, 0x2000).is_ok() {
         return TestResult::Fail("range crossing the canonical hole passed validation");
     }
-    // Flush-to-the-edge stays legal (last byte 0x0000_7FFF_FFFF_FFFF).
-    if validate_user_range(0x0000_7FFF_FFFF_F000, 0x1000).is_err() {
+    // Flush-to-the-edge stays legal.
+    if validate_user_range(EDGE_BASE, 0x1000).is_err() {
         return TestResult::Fail("range ending exactly at the canonical edge rejected");
     }
     // Canonical KERNEL pointers must be rejected. This assertion used to

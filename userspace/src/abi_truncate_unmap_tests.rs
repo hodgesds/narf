@@ -487,8 +487,10 @@ kernel_test_in!("syscall_abi/truncate_unmap/fat", smoke_truncate_unmap_fat);
 /// the multi-zone extension of `drivers/fs/minix`'s own
 /// `build_minix3_image` (block size 1024, V3 magic 0x4D5A, 60-byte
 /// names). Layout: block 0 boot, 1 superblock, 2 inode bitmap,
-/// 3 zone bitmap, 4 inode table, 5 root directory zone, 6.. file
-/// zones (7 direct, then an indirect zone, then the rest).
+/// 3 zone bitmap, 4-5 inode table (32 inodes x 64 bytes = 2 blocks),
+/// 6 root directory zone, 7.. file zones (7 direct, then an indirect
+/// zone, then the rest). `first_data_zone` is 6: the data region must
+/// start after the inode table ends (#3218).
 fn minix3_image(data: &[u8]) -> alloc::vec::Vec<u8> {
     use alloc::vec;
     const BS: usize = 1024;
@@ -498,7 +500,7 @@ fn minix3_image(data: &[u8]) -> alloc::vec::Vec<u8> {
     sb[0..2].copy_from_slice(&32u16.to_le_bytes()); // ninodes
     sb[4..6].copy_from_slice(&1u16.to_le_bytes()); // imap_blocks
     sb[6..8].copy_from_slice(&1u16.to_le_bytes()); // zmap_blocks
-    sb[8..10].copy_from_slice(&5u16.to_le_bytes()); // first_data_zone
+    sb[8..10].copy_from_slice(&6u16.to_le_bytes()); // first_data_zone
     sb[10..12].copy_from_slice(&0u16.to_le_bytes()); // log_zone_size
     sb[12..16].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes()); // max_size
     sb[16..18].copy_from_slice(&0x4D5Au16.to_le_bytes()); // V3 magic
@@ -509,16 +511,20 @@ fn minix3_image(data: &[u8]) -> alloc::vec::Vec<u8> {
     let zones_needed = (data.len() as u32).div_ceil(BS as u32).max(1);
     let direct = zones_needed.min(7);
     let indirect: Vec<u32> = (0..zones_needed.saturating_sub(7))
-        .map(|i| 14 + i)
+        .map(|i| 15 + i)
         .collect();
-    let mut file_zones: Vec<u32> = (0..direct).map(|i| 6 + i).collect();
+    let mut file_zones: Vec<u32> = (0..direct).map(|i| 7 + i).collect();
     file_zones.extend_from_slice(&indirect);
-    let mut top_zone = 6 + direct;
+    // Zone bitmap: ordinal for zone z is z - first_data_zone + 1 (bit 0
+    // reserved, see `free_zone`); mark the root zone and every
+    // file/indirect zone used so the allocator never hands them out.
+    img[BS * 3] = 0b0000_0001; // reserved bit 0, as mkfs sets it
+    let mut top_zone = 7 + direct;
     if !indirect.is_empty() {
-        top_zone = 14 + (indirect.len() as u32) - 1;
+        top_zone = 15 + (indirect.len() as u32) - 1;
     }
-    for z in 5..=top_zone {
-        let bit = (z - 5) as usize;
+    for z in 6..=top_zone {
+        let bit = (z - 6 + 1) as usize;
         img[BS * 3 + bit / 8] |= 1 << (bit % 8);
     }
 
@@ -527,7 +533,7 @@ fn minix3_image(data: &[u8]) -> alloc::vec::Vec<u8> {
     i1[0..2].copy_from_slice(&(0o40000u16 | 0o755).to_le_bytes()); // IFDIR|0755
     i1[2..4].copy_from_slice(&2u16.to_le_bytes());
     i1[8..12].copy_from_slice(&186u32.to_le_bytes());
-    i1[24..28].copy_from_slice(&5u32.to_le_bytes());
+    i1[24..28].copy_from_slice(&6u32.to_le_bytes());
     let i2 = &mut img[it + 64..it + 128];
     i2[0..2].copy_from_slice(&(0o100000u16 | 0o644).to_le_bytes()); // IFREG|0644
     i2[2..4].copy_from_slice(&1u16.to_le_bytes());
@@ -536,12 +542,12 @@ fn minix3_image(data: &[u8]) -> alloc::vec::Vec<u8> {
         i2[24 + slot * 4..28 + slot * 4].copy_from_slice(&zone.to_le_bytes());
     }
     if !indirect.is_empty() {
-        i2[24 + 7 * 4..28 + 7 * 4].copy_from_slice(&13u32.to_le_bytes());
+        i2[24 + 7 * 4..28 + 7 * 4].copy_from_slice(&14u32.to_le_bytes());
         for (i, zone) in indirect.iter().enumerate() {
-            img[BS * 13 + i * 4..BS * 13 + i * 4 + 4].copy_from_slice(&zone.to_le_bytes());
+            img[BS * 14 + i * 4..BS * 14 + i * 4 + 4].copy_from_slice(&zone.to_le_bytes());
         }
     }
-    let dr = BS * 5;
+    let dr = BS * 6;
     img[dr..dr + 2].copy_from_slice(&1u16.to_le_bytes());
     img[dr + 2] = b'.';
     img[dr + 62..dr + 64].copy_from_slice(&1u16.to_le_bytes());

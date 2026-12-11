@@ -433,6 +433,29 @@ kernel_test_in!(
     smoke_jbd2_superblock_checks_in_linux_order
 );
 
+/// A corrupt superblock with `s_first` at or past `s_maxlen` (but still
+/// inside a longer journal inode, so Linux's `s_first < j_maxlen` check
+/// passes it) is refused at load: the log range is empty or inverted,
+/// and recovery's `wrap()` must never walk it. The checksum is resealed
+/// so only the range bound can reject it.
+fn smoke_jbd2_first_at_or_past_maxlen_rejected() -> TestResult {
+    for first in [MAXLEN, MAXLEN + 1] {
+        let mut log = Log::new(BS, MAXLEN, 0, V3);
+        log.superblock(1, 1, 0);
+        let mut b = log.blocks[0].clone();
+        put32(&mut b, 0x14, first);
+        Log::seal_superblock(&mut b, true);
+        if Journal::load_superblock(&b, BS, MAXLEN + 2).map(|_| ()) != Err(JournalError::Invalid) {
+            return TestResult::Fail("s_first at or past s_maxlen must be refused at load");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_jbd2_first_at_or_past_maxlen_rejected
+);
+
 fn smoke_jbd2_tag_bytes_match_journal_tag_bytes() -> TestResult {
     let cases = [
         (0, 8),

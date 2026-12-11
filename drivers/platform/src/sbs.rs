@@ -25,7 +25,7 @@
 //!   Manager / Selector 0x0A, battery 0x0B.
 //! * **SMBus Specification 3.0** — Read/Write Word and Read Block
 //!   framing (low byte first; a block read leads with a count
-//!   byte, and SBS block payloads lead with a string-length byte).
+//!   byte consumed by the host controller, not part of the string).
 //!
 //! An SBS machine has **no** control-method battery (`PNP0C0A`):
 //! the battery lives behind the SMBus host at the fixed address
@@ -44,9 +44,8 @@
 //!
 //! Failure discipline: a battery that NAKs its probe is simply
 //! absent. A battery that ACKs but returns implausible data
-//! (zero design capacity, state-of-charge above 100 %, a nonzero
-//! `BatteryStatus` error code, a block string whose length byte
-//! disagrees with the transfer) is rejected with
+//! (such as zero design capacity or a nonzero `BatteryStatus`
+//! error code) is rejected with
 //! [`SbsError::Garbage`] and never published — no value is ever
 //! fabricated to fill a gap.
 //!
@@ -236,8 +235,8 @@ pub trait SbsTransport {
     /// SMBus Write Word at (`addr`, `cmd`), low byte first.
     fn write_word(&self, addr: u8, cmd: u8, value: u16) -> Result<(), SbsError>;
     /// SMBus Read Block at (`addr`, `cmd`); returns the payload
-    /// bytes that followed the on-wire count byte. For SBS block
-    /// strings that payload is `[string_length, chars...]`.
+    /// bytes that followed the on-wire count byte. For SBS identity
+    /// strings the first returned byte is the first character.
     fn read_block(&self, addr: u8, cmd: u8) -> Result<Vec<u8>, SbsError>;
 }
 
@@ -350,29 +349,29 @@ impl ManufactureDate {
     }
 }
 
-/// Decode an SBS block string payload (`[length, chars...]`,
-/// SBS Data Specification §4.4.1). The length byte must agree
-/// exactly with the transfer length, and the characters must be
-/// printable ASCII — anything else is garbage and refused, never
-/// lossy-decoded into a published identity string.
+/// Decode the counted text returned by the SMBus transport. As in Linux
+/// `drivers/power/supply/sbs-battery.c:sbs_read_string_data`, the native
+/// block-read path does not consume another length byte. Stop at NUL;
+/// replace invalid text/control characters rather than discarding a pack
+/// over a display label or publishing terminal control sequences.
 pub fn decode_block_string(payload: &[u8]) -> Result<String, SbsError> {
-    if payload.is_empty() {
-        return Err(SbsError::Garbage("empty block string"));
+    if !(1..=32).contains(&payload.len()) {
+        return Err(SbsError::Garbage("SBS block outside SMBus length range"));
     }
-    let len = payload[0] as usize;
-    if len != payload.len() - 1 {
-        return Err(SbsError::Garbage(
-            "block string length byte disagrees with transfer length",
-        ));
-    }
-    let bytes = &payload[1..];
-    if bytes.iter().any(|b| !(0x20..=0x7E).contains(b)) {
-        return Err(SbsError::Garbage(
-            "block string contains a non-printable byte",
-        ));
-    }
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| SbsError::Garbage("block string is not valid UTF-8"))
+    let end = payload
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(payload.len());
+    Ok(String::from_utf8_lossy(&payload[..end])
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect())
 }
 
 // ── Typed battery views ─────────────────────────────────────────
@@ -1070,7 +1069,7 @@ pub fn init() {
 // The fake bus scripts the SBS conversation from the
 // specifications: a battery is a raw command→register map (the
 // values below are the on-wire words, e.g. Current −1500 mA is
-// 0xFA24), block payloads carry their length byte, a selector
+// 0xFA24), block payloads contain the counted bytes only, a selector
 // routes the shared 0x0B address according to the USE_NEXT
 // nibble it was last written, and every transaction is logged
 // so tests can pin ordering (selection write before the reads
@@ -1368,9 +1367,7 @@ mod tests {
     }
 
     fn block_string(s: &str) -> Vec<u8> {
-        let mut v = vec![s.len() as u8];
-        v.extend_from_slice(s.as_bytes());
-        v
+        s.as_bytes().to_vec()
     }
 
     /// Battery A: discharging at 1500 mA, 63 % of a 4870 mAh
@@ -1676,26 +1673,30 @@ mod tests {
     }
     kernel_test_in!("drivers-platform-sbs", smoke_sbs_status_error_code_rejected);
 
-    fn smoke_sbs_block_string_length_rejected() -> TestResult {
-        let mut a = battery_a();
-        a.blocks.retain(|(c, _)| *c != CMD_MANUFACTURER_NAME);
-        // Length byte claims 5; six bytes actually follow.
-        a.blocks.push((
-            CMD_MANUFACTURER_NAME,
-            vec![5, b'S', b'B', b'S', b'-', b'I', b'F'],
-        ));
-        let bus = Arc::new(FakeBus::new(vec![Some(a)], None, None, None));
-        let sub = discover(bus, 0);
+    fn smoke_sbs_counted_block_strings() -> TestResult {
         check!(
-            sub.batteries().is_empty(),
-            "a block string whose length byte lies must reject the battery"
+            decode_block_string(b"SBS-IF").as_deref() == Ok("SBS-IF"),
+            "lost first character of counted text"
+        );
+        check!(
+            decode_block_string(b"A\0padding").as_deref() == Ok("A"),
+            "NUL padding leaked into label"
+        );
+        check!(
+            decode_block_string(b"X\xff\x1b").as_deref() == Ok("X��"),
+            "unusable label bytes should not reject a pack"
+        );
+        check!(
+            decode_block_string(&[b'x'; 32]).is_ok(),
+            "32-byte payload rejected"
+        );
+        check!(
+            decode_block_string(&[]).is_err() && decode_block_string(&[b'x'; 33]).is_err(),
+            "invalid SMBus length accepted"
         );
         TestResult::Pass
     }
-    kernel_test_in!(
-        "drivers-platform-sbs",
-        smoke_sbs_block_string_length_rejected
-    );
+    kernel_test_in!("drivers-platform-sbs", smoke_sbs_counted_block_strings);
 
     fn smoke_sbs_alarm_poll_notifies() -> TestResult {
         let bus = Arc::new(FakeBus::new(vec![Some(battery_a())], None, None, None));

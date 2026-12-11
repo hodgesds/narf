@@ -11,6 +11,21 @@
 use super::*;
 use narf_filesystem::{FileOps, FsInstance};
 
+/// The simulated running operation below: joined, released, done.
+static RUNNING_JOINED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static RUNNING_RELEASE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static RUNNING_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Releases the simulated running operation on every exit path, so a
+/// failed check cannot leave it joined to a dropped volume forever.
+struct ReleaseRunning;
+
+impl Drop for ReleaseRunning {
+    fn drop(&mut self) {
+        RUNNING_RELEASE.store(true, core::sync::atomic::Ordering::Release);
+    }
+}
+
 /// `(transactions committed, log syncs)`.
 fn counters<B: narf_block::BlockDevice>(vol: &BtrfsVolume<B>) -> (u64, u64) {
     use core::sync::atomic::Ordering::Relaxed;
@@ -69,7 +84,41 @@ fn check() -> Result<(), &'static str> {
         return Err("write failed");
     }
     let (commits, syncs) = counters(&vol);
-    let running = poll_once(vol.join_txn()).ok_or("transaction closed")?;
+    // The running operation is another task joined to the transaction.
+    // Joining from this task would not simulate one: the gate knows a
+    // caller by its task, and a commit from a joined task steps its own
+    // join out and closes (`exclusive`), which is the operation-forced
+    // commit path, not a commit beneath somebody else's operation.
+    use core::sync::atomic::Ordering;
+    RUNNING_JOINED.store(false, Ordering::Release);
+    RUNNING_RELEASE.store(false, Ordering::Release);
+    RUNNING_DONE.store(false, Ordering::Release);
+    let _release = ReleaseRunning;
+    let running_vol = Arc::clone(&vol);
+    narf_scheduler::spawn(async move {
+        let joined = running_vol.join_txn().await;
+        RUNNING_JOINED.store(true, Ordering::Release);
+        core::future::poll_fn(|cx| {
+            if RUNNING_RELEASE.load(Ordering::Acquire) {
+                core::task::Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                core::task::Poll::Pending
+            }
+        })
+        .await;
+        drop(joined);
+        RUNNING_DONE.store(true, Ordering::Release);
+    });
+    for _ in 0..100_000 {
+        if RUNNING_JOINED.load(Ordering::Acquire) {
+            break;
+        }
+        narf_scheduler::poll_one_round();
+    }
+    if !RUNNING_JOINED.load(Ordering::Acquire) {
+        return Err("the running operation did not join");
+    }
     match poll_once(clean.fsync(false)) {
         Some(Ok(())) => {}
         Some(Err(_)) => return Err("fsync of an unchanged file failed"),
@@ -102,7 +151,16 @@ fn check() -> Result<(), &'static str> {
     if poll_once(late.as_mut()).is_some() {
         return Err("a write ran beneath a closing transaction");
     }
-    drop(running);
+    RUNNING_RELEASE.store(true, Ordering::Release);
+    for _ in 0..100_000 {
+        if RUNNING_DONE.load(Ordering::Acquire) {
+            break;
+        }
+        narf_scheduler::poll_one_round();
+    }
+    if !RUNNING_DONE.load(Ordering::Acquire) {
+        return Err("the running operation did not finish");
+    }
     if !matches!(poll_once(first.as_mut()), Some(Ok(()))) {
         return Err("first sync failed once the operation finished");
     }

@@ -366,10 +366,27 @@ unsafe fn read_now_impl(fadt_century: Option<u8>) -> Result<RtcTime, RtcError> {
 /// # Safety
 /// CPL=0; I/O ports 0x70/0x71 must be owned by the caller.
 pub unsafe fn set(time: &RtcTime) -> Result<(), RtcError> {
-    time.validate()?;
-
     // SAFETY: caller-asserted.
-    let status_b = unsafe { read_index(REG_STATUS_B) };
+    unsafe { set_impl(time, Some(REG_CENTURY)) }
+}
+
+/// [`set`] with the year rule of Linux `mc146818_set_time`: the century
+/// goes to the CMOS index the FADT `CENTURY` field names (`century_reg`,
+/// 0 when the FADT has none, and then no century byte is written).
+///
+/// # Safety
+/// As [`set`].
+pub unsafe fn set_fadt(time: &RtcTime, century_reg: u8) -> Result<(), RtcError> {
+    // SAFETY: caller-asserted.
+    unsafe { set_impl(time, (century_reg != 0).then_some(century_reg)) }
+}
+
+/// The register image [`set_impl`] writes for `time` under `status_b`:
+/// `(seconds, minutes, hours, day, month, year, century)` in the RTC's
+/// BCD/binary and 12h/24h encoding. In 12-hour mode the hour is 1..=12
+/// with the PM bit (bit 7) set from noon, mirroring the decode in
+/// `read_now_impl` and Linux `mc146818_set_time`.
+fn encode_time(time: &RtcTime, status_b: u8) -> (u8, u8, u8, u8, u8, u8, u8) {
     let binary = status_b & STATUS_B_BIN != 0;
     let enc = |v: u8| -> u8 {
         if binary {
@@ -378,25 +395,49 @@ pub unsafe fn set(time: &RtcTime) -> Result<(), RtcError> {
             to_bcd(v)
         }
     };
+    let hour = if status_b & STATUS_B_24H != 0 {
+        enc(time.hour)
+    } else {
+        let pm = time.hour >= 12;
+        let h12 = match time.hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        enc(h12) | if pm { 0x80 } else { 0 }
+    };
+    (
+        enc(time.second),
+        enc(time.minute),
+        hour,
+        enc(time.day),
+        enc(time.month),
+        enc((time.year % 100) as u8),
+        enc((time.year / 100) as u8),
+    )
+}
+
+/// `century_reg`: where the century byte goes, `None` to write none.
+unsafe fn set_impl(time: &RtcTime, century_reg: Option<u8>) -> Result<(), RtcError> {
+    time.validate()?;
+
+    // SAFETY: caller-asserted.
+    let status_b = unsafe { read_index(REG_STATUS_B) };
+    let (sec, min, hour, day, month, year, century) = encode_time(time, status_b);
 
     // Freeze the clock (SET bit).
     // SAFETY: same.
     unsafe {
         write_index(REG_STATUS_B, status_b | STATUS_B_SET);
 
-        write_index(REG_SECONDS, enc(time.second));
-        write_index(REG_MINUTES, enc(time.minute));
-        write_index(REG_HOURS, enc(time.hour));
-        write_index(REG_DAY, enc(time.day));
-        write_index(REG_MONTH, enc(time.month));
-        write_index(REG_YEAR, enc((time.year % 100) as u8));
-
-        // Century byte — write when the hardware register is present
-        // (FADT century_index != 0). We unconditionally write 0x32
-        // since that's the near-universal default.
-        let cent = (time.year / 100) as u8;
-        let enc_cent = if binary { cent } else { to_bcd(cent) };
-        write_index(REG_CENTURY, enc_cent);
+        write_index(REG_SECONDS, sec);
+        write_index(REG_MINUTES, min);
+        write_index(REG_HOURS, hour);
+        write_index(REG_DAY, day);
+        write_index(REG_MONTH, month);
+        write_index(REG_YEAR, year);
+        if let Some(reg) = century_reg {
+            write_index(reg, century);
+        }
 
         // Unfreeze (clear SET).
         write_index(REG_STATUS_B, status_b & !STATUS_B_SET);
@@ -875,4 +916,35 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("arch/rtc", smoke_rtc_unix_epoch);
+
+    fn smoke_rtc_encode_time_image() -> TestResult {
+        let t = RtcTime {
+            year: 2027,
+            month: 1,
+            day: 15,
+            hour: 20,
+            minute: 30,
+            second: 45,
+        };
+        // BCD, 24-hour (Status B 24H set, BIN clear).
+        if encode_time(&t, STATUS_B_24H) != (0x45, 0x30, 0x20, 0x15, 0x01, 0x27, 0x20) {
+            return TestResult::Fail("BCD 24h register image");
+        }
+        // Binary, 24-hour: values as they are.
+        if encode_time(&t, STATUS_B_24H | STATUS_B_BIN) != (45, 30, 20, 15, 1, 27, 20) {
+            return TestResult::Fail("binary 24h register image");
+        }
+        // BCD, 12-hour: 20:30 is 8:30 PM, PM bit set on the hour.
+        if encode_time(&t, 0).2 != 0x88 {
+            return TestResult::Fail("BCD 12h PM hour");
+        }
+        // Midnight and noon are both 12, PM only at noon.
+        let midnight = RtcTime { hour: 0, ..t };
+        let noon = RtcTime { hour: 12, ..t };
+        if encode_time(&midnight, 0).2 != 0x12 || encode_time(&noon, 0).2 != 0x92 {
+            return TestResult::Fail("BCD 12h midnight/noon hour");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("arch/rtc", smoke_rtc_encode_time_image);
 }

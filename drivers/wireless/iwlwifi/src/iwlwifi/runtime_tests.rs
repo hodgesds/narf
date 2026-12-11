@@ -123,18 +123,35 @@ fn smoke_rx_packet_length_and_alignment() -> TestResult {
     bytes[8..11].copy_from_slice(&[0xaa, 0xbb, 0xcc]);
     boot_context::put32(&mut bytes, 64, 4);
     bytes[68] = 4;
-    let parsed = packets(&bytes).unwrap();
-    if parsed.len() != 2 || parsed[0].payload != [0xaa, 0xbb, 0xcc] || !parsed[1].payload.is_empty()
+    let parsed = packets(&bytes);
+    if parsed.malformed
+        || parsed.packets.len() != 2
+        || parsed.packets[0].payload != [0xaa, 0xbb, 0xcc]
+        || !parsed.packets[1].payload.is_empty()
     {
         return TestResult::Fail("RX length/alignment convention");
     }
+    // Linux `iwl_pcie_rx_handle_rb` breaks out of the per-RB loop on a
+    // malformed length: the RB truncates, it does not fail the drain.
     boot_context::put32(&mut bytes, 0, 3);
-    if packets(&bytes).is_ok() {
-        return TestResult::Fail("short command header accepted");
+    let parsed = packets(&bytes);
+    if !parsed.malformed || !parsed.packets.is_empty() {
+        return TestResult::Fail("short command header not dropped as malformed");
     }
     boot_context::put32(&mut bytes, 0, 128);
-    if packets(&bytes).is_ok() {
-        return TestResult::Fail("overlong packet accepted");
+    let parsed = packets(&bytes);
+    if !parsed.malformed || !parsed.packets.is_empty() {
+        return TestResult::Fail("overlong packet not dropped as malformed");
+    }
+    // A good packet ahead of the malformed length is still delivered.
+    boot_context::put32(&mut bytes, 0, 7);
+    boot_context::put32(&mut bytes, 64, 3);
+    let parsed = packets(&bytes);
+    if !parsed.malformed
+        || parsed.packets.len() != 1
+        || parsed.packets[0].payload != [0xaa, 0xbb, 0xcc]
+    {
+        return TestResult::Fail("malformed RB tail discarded good packets");
     }
     TestResult::Pass
 }
@@ -192,6 +209,47 @@ fn smoke_rfh_dma_out_of_order_and_repost() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/runtime",
     smoke_rfh_dma_out_of_order_and_repost
+);
+
+fn smoke_rfh_malformed_rb_skipped_not_fatal() -> TestResult {
+    let Ok(mut q) = ReceiveQueue::new(rx_rfh::CompletionFormat::Ax210) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
+    let mut mmio = Mmio::default();
+    q.publish(&mut mmio).unwrap();
+    // Three completions in ring order: good, malformed length, good.
+    // Linux skips the malformed RB and keeps receiving; the drain must
+    // return both good packets, count the drop, and still restock.
+    for (slot, tag, length) in [(0usize, 7u16, 5u32), (1, 2, 3), (2, 5, 5)] {
+        let mut completion = [0; 32];
+        boot_context::put16(&mut completion, 4, tag);
+        write_dma(
+            &q.used,
+            slot * q.format.size(),
+            &completion[..q.format.size()],
+        );
+        let mut packet = [0; 9];
+        boot_context::put32(&mut packet, 0, length);
+        packet[4] = 1;
+        packet[8] = tag as u8;
+        write_dma(&q.buffers[tag as usize - 1], 0, &packet);
+    }
+    write_dma(&q.status, 0, &3u16.to_le_bytes());
+    let drained = match q.drain(&mut mmio) {
+        Ok(drained) => drained,
+        Err(error) => return TestResult::Fail(error),
+    };
+    if drained.len() != 2 || drained[0].payload != [7] || drained[1].payload != [5] {
+        return TestResult::Fail("malformed RB took good packets with it");
+    }
+    if q.malformed_rbs() != 1 || q.read != 3 {
+        return TestResult::Fail("malformed RB not counted/consumed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/runtime",
+    smoke_rfh_malformed_rb_skipped_not_fatal
 );
 
 fn smoke_rfh_rx_ring_depth_is_linux_num_rbds() -> TestResult {

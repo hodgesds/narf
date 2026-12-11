@@ -3159,15 +3159,29 @@ when `RLIMIT_CORE` disables the file. Ordinary traps and syscalls do not emit
 that record.
 
 Where a core goes is `kernel.core_pattern`, parsed as `fs/coredump.c`
-`coredump_parse` parses it. A pattern starting with `|` (a helper, e.g.
-systemd-coredump's) or `@` (a coredump socket) never creates a file; NARF
-cannot yet run a usermode helper or serve a coredump socket, so such a dump is
-reported on the console and skipped, as Linux skips one whose helper cannot be
-started. Any other pattern is a file name template (`%%`, `%p`, `%P`, `%i`,
-`%I`, `%u`, `%g`, `%d`, `%s`, `%t`, `%h`, `%e`, `%f`, `%E`, `%c`, `%C`;
-substituted names have `/` replaced by `!`), relative to the crashing task's
-working directory, with `.<tgid>` appended when `kernel.core_uses_pid` is set
-and the pattern has no `%p`. A process that is not dumpable writes no core.
+`coredump_parse` parses it. A pattern starting with `|` is a helper (e.g.
+systemd-coredump's): the pattern is split on spaces before `%` expansion,
+each token is expanded the same way a file name is, and the helper is
+spawned with the ELF core bytes on its stdin (fd 0) and an empty
+environment; `%F` substitutes `3` and installs the crashing tgid's pidfd
+at fd 3 in the helper. The helper's `RLIMIT_CORE` is set to `{1, 1}`
+before spawn, so a helper that crashes while dumping is skipped by the
+`cprm.limit == 1` recursion guard instead of recursing. For pipes the
+limit is `RLIM_INFINITY`: `RLIMIT_CORE` does not truncate the stream.
+`kernel.core_pipe_limit` (default 0 = unlimited) caps concurrent pipe
+dumps; a dump over the limit is skipped, and when the limit is nonzero the
+dumper waits for the helper to finish reading before the crashing task
+exits. A helper that cannot be started (missing program, not an
+executable) is reported on the console and skipped, as Linux skips one
+whose helper cannot be started; a helper that exits early closes the pipe
+and the dump is truncated and reported. A pattern starting with `@` (a
+coredump socket) never creates a file; NARF cannot yet serve a coredump
+socket, so such a dump is reported on the console and skipped. Any other
+pattern is a file name template (`%%`, `%p`, `%P`, `%i`, `%I`, `%u`, `%g`,
+`%d`, `%s`, `%t`, `%h`, `%e`, `%f`, `%E`, `%c`, `%C`; substituted names
+have `/` replaced by `!`), relative to the crashing task's working
+directory, with `.<tgid>` appended when `kernel.core_uses_pid` is set and
+the pattern has no `%p`. A process that is not dumpable writes no core.
 The old file is unlinked and the new one created `0600`, owned by the task's
 fsuid/fsgid, only where the task itself may delete and create in that
 directory. `kernel.core_uses_pid` and `kernel.core_pipe_limit` are published

@@ -30,12 +30,13 @@
 //! reference trees, so SET_LPE clamps to the VMOLR RLPML field width
 //! instead). VF rate limiting (`igb_ndo_set_vf_bw` /
 //! `igb_set_vf_rate_limit` / `igb_check_vf_rate_limit`) and MTA
-//! restore on PF multicast-list change
-//! (`igb_restore_vf_multicasts`) are implemented here; the PF-side
-//! caller is `Igb::vt_restore_vf_multicasts` (in `igb.rs`) —
-//! NARF has no `set_rx_mode` / PF MTA writer yet, so no in-tree
-//! caller rewrites the PF MTA today and the restore half waits on
-//! that lane (see `restore_vf_multicast`).
+//! restore (`igb_restore_vf_multicasts`) are implemented here; the
+//! PF-side caller is `Igb::vt_restore_vf_multicasts` (in
+//! `igb.rs`), reached on VF reset through the MTA flush + restore
+//! tail of `igb_vf_reset`. NARF has no PF multicast list /
+//! `set_rx_mode` writer yet, so the PF half of that MTA rewrite
+//! is an all-zero flush today and a PF list-change caller still
+//! waits on that lane (see `restore_vf_multicast`).
 //!
 //! The mailbox interrupt pump (`Igb::vt_mailbox_pump_step`, in
 //! `igb.rs`) consumes MBVFICR and drives this dispatcher; it lives
@@ -1328,13 +1329,19 @@ impl VtState {
         Ok(prog)
     }
 
-    /// Function-level VF reset (Linux `igb_vf_reset`, minus the
-    /// `set_rx_mode` MTA flush, which belongs to the RX-mode path):
-    /// flags keep only PF_SET_MAC, VLANs cleared, port VLAN restored,
-    /// VMVIR/VMOLR/strip restored, multicast hashes dropped. VFRE /
-    /// VFTE / CTS are NOT touched here — the reset MESSAGE handler
-    /// owns those (Linux splits `igb_vf_reset` from
-    /// `igb_vf_reset_msg` the same way).
+    /// Function-level VF reset (Linux `igb_vf_reset`): flags keep
+    /// only PF_SET_MAC, VLANs cleared, port VLAN restored,
+    /// VMVIR/VMOLR/strip restored, multicast hashes dropped
+    /// (Linux zeroes `num_vf_mc_hashes` before its `igb_set_rx_mode`
+    /// MTA flush, so the restore that follows replays the *other*
+    /// VFs' hashes and this VF restores to empty). The flush +
+    /// restore tail itself is MMIO and lives in `igb.rs`
+    /// (`Igb::vt_flush_mta_and_restore_vf_multicasts`), run by both
+    /// reset entry points after this program is applied; the
+    /// VMOLR ROMPE/MPME bits this program leaves in the shadow
+    /// are cleared by that restore. VFRE / VFTE / CTS are NOT
+    /// touched here — the reset MESSAGE handler owns those (Linux
+    /// splits `igb_vf_reset` from `igb_vf_reset_msg` the same way).
     pub fn vf_reset(
         &mut self,
         vf: usize,
@@ -1916,8 +1923,8 @@ impl VtState {
         Ok(prog)
     }
 
-    /// Restore one VF's multicast state after the PF's multicast
-    /// list changed (the per-VF body of Linux
+    /// Restore one VF's multicast state after the MTA was
+    /// rewritten (the per-VF body of Linux
     /// `igb_restore_vf_multicasts`): rebuild the VF's VMOLR
     /// ROMPE/MPME bits from the stored hash count and the
     /// multicast-promiscuous flag, and re-emit the stored hashes
@@ -1931,11 +1938,13 @@ impl VtState {
     /// is `Igb::vt_restore_vf_multicasts`, which applies one
     /// per-VF program at a time. Linux calls the restore from
     /// `igb_set_rx_mode` / `igb_write_mc_addr_list`, i.e. after
-    /// the PF MTA is rewritten; NARF has no `set_rx_mode` / PF
-    /// MTA writer yet, so the caller that lands the PF
-    /// multicast-list path must call the `Igb` method after its
-    /// MTA rewrite — this function is the restore half, not the
-    /// list-change half.
+    /// the PF MTA is rewritten — reached from `igb_vf_reset`
+    /// (wired in `igb.rs` as the flush + restore tail of both
+    /// reset entry points) and from PF multicast-list changes.
+    /// NARF has no PF multicast list / `set_rx_mode` writer yet,
+    /// so the caller that lands that path must also call the
+    /// `Igb` method after its MTA rewrite — this function is the
+    /// restore half, not the list-change half.
     pub fn restore_vf_multicast(&mut self, vf: usize) -> Result<Program, VmdqError> {
         let pool = self.check_vf(vf)?;
         let mut prog = Program::new();
@@ -2629,12 +2638,13 @@ mod tests {
         if vt.vfs[0].mc_count != 2 || vt.vfs[1].mc_count != 1 {
             return TestResult::Fail("igb VF multicast registration drift");
         }
-        // Simulate the PF multicast-list change: Linux
-        // `igb_set_rx_mode` rewrites the MTA (dropping every VF
-        // hash) and the PF-side VMOLR bits. The MTA flush itself
-        // belongs to the future `set_rx_mode` path; here the VMOLR
-        // shadows are cleared the way that rewrite would clear
-        // them, and the restore must put the VF state back.
+        // Simulate an MTA rewrite: Linux `igb_set_rx_mode`
+        // rewrites the MTA (dropping every VF hash) and the
+        // PF-side VMOLR bits. The flush itself is MMIO in
+        // `igb.rs` (fixture-proven there on the reset paths);
+        // here the VMOLR shadows are cleared the way that
+        // rewrite would clear them, and the restore must put the
+        // VF state back.
         vt.vmolr[0] &= !(VMOLR_ROMPE | VMOLR_MPME);
         vt.vmolr[1] &= !(VMOLR_ROMPE | VMOLR_MPME);
         let prog = match vt.restore_vf_multicast(0) {

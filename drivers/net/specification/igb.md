@@ -154,7 +154,7 @@ field; ACK = `0x80000000`, NACK = `0x40000000`, CTS = `0x20000000`.
 
 | message | behaviour |
 |---------|-----------|
-| RESET (0x01) | `igb_vf_reset_msg`: VF reset (flags keep only PF_SET_MAC; MAC, trust, spoof-check, and port VLAN survive) + stored-MAC reprogram + VFTE/VFRE bit set + CTS flag + 3-word reply (ACK + MAC when the MAC is nonzero, else NACK). |
+| RESET (0x01) | `igb_vf_reset_msg`: VF reset (flags keep only PF_SET_MAC; MAC, trust, spoof-check, and port VLAN survive; the VF's multicast hash count is dropped) + stored-MAC reprogram + VFTE/VFRE bit set + CTS flag + 3-word reply (ACK + MAC when the MAC is nonzero, else NACK). The reset tail (also on a VFLRE reset event) flushes the 128-word MTA and restores every VF's saved multicast hashes + VMOLR ROMPE/MPME (Linux `igb_vf_reset` → `igb_set_rx_mode` → `igb_restore_vf_multicasts`): the resetting VF restores to empty, the other VFs' entries come back. NARF has no PF multicast list yet, so the PF half of the MTA rewrite is an all-zero flush (see §5). |
 | SET_MAC_ADDR (0x02) | See §4.2. |
 | SET_MULTICAST (0x03) | Hash count is stored uncapped; the first 30 hashes are kept and programmed to the MTA. More than 30 hashes sets VMOLR.MPME; any hashes set ROMPE + MTA sets. Always ACKs. |
 | SET_VLAN (0x04) | Refused when a port VLAN is administratively set. VID 0 + remove is a no-op success. Otherwise the pool bit plus strip state (`strip = vid != 0`). |
@@ -248,8 +248,13 @@ shared `narf_drivers_net_core::phy` surface (issue #794).
   (`pf_queue_base = num_vfs`) and its fixtures are done, but
   bring-up is queue-0-only, so no live queue is relocated.
 - **VF rate limiting** (Linux `igb_ndo_set_vf_bw`).
-- **MTA restore on PF multicast-list change** (Linux
-  `igb_restore_vf_multicasts`).
+- **PF multicast list / `set_rx_mode`.** The VF half of Linux
+  `igb_restore_vf_multicasts` is wired on VF reset (MTA flush +
+  restore, §4.5), but there is no PF multicast list to rewrite
+  into the MTA between the flush and the restore, and no
+  list-change caller. Whoever lands the PF list must extend the
+  reset flush with its entries and call the restore after its
+  own MTA rewrites.
 - **SET_LPE tighter clamp.** Linux clamps to
   `MAX_JUMBO_FRAME_SIZE`, a constant that lives outside the
   drivers-only reference trees and was not verified; this lane

@@ -1061,7 +1061,12 @@ pub mod tests {
     fn smoke_i2c_hid_pm_suspend_does_not_arm_without_wakeup_source() -> TestResult {
         // No wakeup source — `may_wakeup` false (polled device /
         // GpioInt without the wake bit), or no routable vector:
-        // suspend still SLEEPs, but nothing is armed.
+        // suspend still SLEEPs, but nothing is armed. Other drivers
+        // legitimately hold wake vectors armed from probe (the
+        // PL031 RTC arms its SPI), so snapshot the armed set and
+        // assert suspend adds nothing to it, rather than asserting
+        // the global set is empty.
+        let armed_before = narf_interrupts::wake::armed_vectors();
         let no_source = I2cHidWakeup {
             may_wakeup: false,
             vector: Some(48),
@@ -1088,7 +1093,7 @@ pub mod tests {
         if run(__suspend_one_for_test(&devices[0])).is_err() {
             return TestResult::Fail("suspend_one errored on a healthy mock bus");
         }
-        if !narf_interrupts::wake::armed_vectors().is_empty() {
+        if narf_interrupts::wake::armed_vectors() != armed_before {
             return TestResult::Fail("suspend armed a vector with none configured");
         }
         TestResult::Pass
