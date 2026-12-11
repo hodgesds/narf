@@ -702,6 +702,11 @@ impl RegionPerms {
     /// internal flags.
     pub const SHMEM: RegionPerms = RegionPerms(1 << 27);
 
+    /// The protection key of the mapping (Linux `VM_PKEY_BIT0` to `3`), in bits
+    /// 28 to 31. See [`crate::pkeys`]. Preserved by VMA splits, mprotect,
+    /// mremap, and fork like the other internal flags.
+    const PKEY_SHIFT: u32 = 28;
+
     // Bits 24..=26 hold the requested `MemoryType` (see `crate::memtype`,
     // `RegionPerms::memory_type` / `with_memory_type`). Zero is write-back,
     // so every constructor that predates memory types requests write-back.
@@ -716,6 +721,18 @@ impl RegionPerms {
     #[inline]
     pub const fn prot_only(self) -> RegionPerms {
         RegionPerms(self.0 & Self::PROT_MASK.0)
+    }
+
+    /// `vma_pkey`.
+    #[inline]
+    pub const fn pkey(self) -> u8 {
+        (self.0 >> Self::PKEY_SHIFT) as u8
+    }
+
+    #[inline]
+    pub const fn with_pkey(self, key: u8) -> RegionPerms {
+        let others = self.0 & !(0xF << Self::PKEY_SHIFT);
+        RegionPerms(others | (key as u32 & 0xF) << Self::PKEY_SHIFT)
     }
 }
 
@@ -2711,6 +2728,7 @@ fn user_leaf_flags(
     if !perms.contains(RegionPerms::EXEC) {
         flags |= PtFlags::NO_EXEC;
     }
+    flags |= PtFlags::pk(perms.pkey());
     flags | crate::memtype::x86_leaf_bits_4k(crate::memtype::effective_memory_type(perms, phys))
 }
 
@@ -3126,6 +3144,8 @@ pub struct AddressSpace {
     /// that for free, and a fresh AS — fork, or the one `execve` installs —
     /// starts unregistered, matching `membarrier_exec_mmap`.
     membarrier_task_state: core::sync::atomic::AtomicU32,
+    /// Which protection keys the program has allocated.
+    protection_keys: crate::pkeys::ProtectionKeys,
     /// `/proc/<pid>/clear_refs` has write-protected pages here to find out
     /// which are written ([`Self::clear_refs`]). Set once, and from then on a
     /// write fault in a writable mapping is one to resolve.
@@ -3362,8 +3382,14 @@ impl AddressSpace {
             vm_shared: core::sync::atomic::AtomicBool::new(false),
             numa_hints: IrqSafeSpinLock::new(NumaHints::new()),
             membarrier_task_state: core::sync::atomic::AtomicU32::new(0),
+            protection_keys: crate::pkeys::ProtectionKeys::new(),
             soft_dirty: core::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The protection keys that this address space has allocated.
+    pub fn protection_keys(&self) -> &crate::pkeys::ProtectionKeys {
+        &self.protection_keys
     }
 
     #[cfg(any(test, feature = "kernel-test"))]
@@ -4491,6 +4517,7 @@ impl AddressSpace {
             vm_shared: core::sync::atomic::AtomicBool::new(false),
             numa_hints: IrqSafeSpinLock::new(NumaHints::new()),
             membarrier_task_state: core::sync::atomic::AtomicU32::new(0),
+            protection_keys: crate::pkeys::ProtectionKeys::new(),
             soft_dirty: core::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -4546,6 +4573,7 @@ impl AddressSpace {
             vm_shared: core::sync::atomic::AtomicBool::new(false),
             numa_hints: IrqSafeSpinLock::new(NumaHints::new()),
             membarrier_task_state: core::sync::atomic::AtomicU32::new(0),
+            protection_keys: crate::pkeys::ProtectionKeys::new(),
             soft_dirty: core::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -10081,6 +10109,27 @@ impl AddressSpace {
         self.regions.lock().containing(v).is_some()
     }
 
+    /// The key that forbids a thread with `pkru` this access to the mapping at
+    /// `vaddr` (`arch_vma_access_permitted`). Not for instruction fetches, nor
+    /// for access from another address space: keys do not restrict those.
+    #[cfg(target_arch = "x86_64")]
+    pub fn refusing_key(&self, vaddr: VirtAddr, write: bool, pkru: u32) -> Option<u8> {
+        if !self.protection_keys.in_use() {
+            return None;
+        }
+        let v = vaddr.as_u64();
+        let huge = self
+            .huge_regions
+            .lock()
+            .iter()
+            .find(|region| v.wrapping_sub(region.base.as_u64()) < region.len)
+            .map(|region| region.perms);
+        let key = huge
+            .or_else(|| self.regions.lock().containing(v).map(|region| region.perms))?
+            .pkey();
+        (!narf_arch::x86_64::pku::allows(pkru, key, write)).then_some(key)
+    }
+
     /// Return the hardware leaf size covering `vaddr`.
     ///
     /// This reports registered mapping metadata without exposing physical
@@ -13003,7 +13052,7 @@ impl AddressSpace {
         &self,
         base: VirtAddr,
         len: u64,
-        new_perms: RegionPerms,
+        new_perms: impl Into<crate::pkeys::Protection>,
     ) -> Result<(), AddressSpaceError> {
         if base.as_u64() & 0xFFF != 0 {
             return Err(AddressSpaceError::AlignmentMismatch);
@@ -13011,11 +13060,12 @@ impl AddressSpace {
         if len == 0 {
             return Ok(());
         }
+        let new_perms = new_perms.into();
         // W^X: reject WRITE | EXEC outright. This is sys_mprotect's cap-free
         // fast path; the `Cap<Jit, Grant>`-gated transitions go through
         // `wx::jit_mprotect`, which classifies the change and then calls
         // `mprotect_range_wx_checked` below.
-        let prot = new_perms.prot_only();
+        let prot = new_perms.prot();
         if prot.contains(RegionPerms::WRITE | RegionPerms::EXEC) {
             return Err(AddressSpaceError::AlignmentMismatch);
         }
@@ -13083,10 +13133,10 @@ impl AddressSpace {
         &self,
         base: VirtAddr,
         len: u64,
-        new_perms: RegionPerms,
+        new_perms: crate::pkeys::Protection,
     ) -> Result<(), AddressSpaceError> {
         let _vma_guard = self.vma_transaction.lock();
-        let prot = new_perms.prot_only();
+        let prot = new_perms.prot();
         // Linux requires `addr` to be page-aligned and rounds length upward.
         if base.as_u64() & 0xFFF != 0 {
             return Err(AddressSpaceError::AlignmentMismatch);
@@ -13151,12 +13201,11 @@ impl AddressSpace {
             if rb == split_lo && split_hi == re {
                 continue;
             }
-            let preserved_flags = RegionPerms(region.perms.0 & !RegionPerms::PROT_MASK.0);
             prepared.push(prepare_region_split(
                 region,
                 split_lo,
                 split_hi,
-                RegionPerms(prot.0 | preserved_flags.0),
+                new_perms.of(region.perms),
             )?);
         }
         g.try_reserve_nodes(additional_nodes)?;
@@ -13224,16 +13273,16 @@ impl AddressSpace {
                         frames: head_frames,
                     });
                 }
+                let perms = new_perms.of(region.perms);
                 for (i, frame) in middle_frames.iter().enumerate() {
                     let va = VirtAddr::new(split_lo + i as u64 * page_size);
                     let _ = self.unmap_huge_leaf(va, region.size);
-                    self.map_huge_leaf(va, frame.phys(), region.size, prot)?;
+                    self.map_huge_leaf(va, frame.phys(), region.size, perms)?;
                 }
-                let preserved_flags = RegionPerms(region.perms.0 & !RegionPerms::PROT_MASK.0);
                 rebuilt.push(HugeRegion {
                     base: VirtAddr::new(split_lo),
                     len: middle_frames.len() as u64 * page_size,
-                    perms: RegionPerms(prot.0 | preserved_flags.0),
+                    perms,
                     size: region.size,
                     frames: middle_frames,
                 });
@@ -13292,8 +13341,7 @@ impl AddressSpace {
                     .get_mut(region_base)
                     .expect("mprotect overlap disappeared under region lock");
                 acct_sub.add_flat(region.perms, region.len);
-                let preserved_flags = RegionPerms(region.perms.0 & !RegionPerms::PROT_MASK.0);
-                region.perms = RegionPerms(prot.0 | preserved_flags.0);
+                region.perms = new_perms.of(region.perms);
                 acct_add.add_flat(region.perms, region.len);
             }
             g.invalidate_mapping(region_base);
@@ -15112,6 +15160,7 @@ impl AddressSpace {
         if let Some(fork_hook) = fork_hook {
             fork_hook(self.identity(), child.identity());
         }
+        child.protection_keys.copy_from(&self.protection_keys);
         drop(vma_guard);
 
         // Private hugetlb mappings are copied eagerly. The hugepage pool has

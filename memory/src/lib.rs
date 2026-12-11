@@ -62,6 +62,7 @@ pub mod oom;
 pub mod pageattr;
 pub mod pager;
 pub mod per_domain_root;
+pub mod pkeys;
 pub mod reclaim;
 pub mod region_backing;
 pub mod rmap;

@@ -80,7 +80,7 @@ fn image_wants_guarded_pages(image: &ExecImage) -> bool {
     }
 }
 
-fn perms_of(f: SegmentFlags) -> RegionPerms {
+fn perms_of(aspace: &AddressSpace, f: SegmentFlags) -> RegionPerms {
     let mut p = RegionPerms::default();
     if f.contains(SegmentFlags::READ) {
         p = p | RegionPerms::READ;
@@ -90,6 +90,11 @@ fn perms_of(f: SegmentFlags) -> RegionPerms {
     }
     if f.contains(SegmentFlags::EXEC) {
         p = p | RegionPerms::EXEC;
+    }
+    if p == RegionPerms::EXEC {
+        // As for `mmap`. The PKRU that a program starts with denies the key.
+        let key = aspace.protection_keys().execute_only_or_alloc();
+        p = p.with_pkey(key.unwrap_or(0));
     }
     p
 }
@@ -134,7 +139,7 @@ where
         addr_space.map_region(Region {
             base: VirtAddr::new(seg.vaddr),
             len: pages << 12,
-            perms: perms_of(seg.flags) | guarded,
+            perms: perms_of(addr_space, seg.flags) | guarded,
             phys: phys.into(),
         })?;
     }
@@ -493,7 +498,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
 
         let vaddr = seg.vaddr.wrapping_add(vaddr_bias);
         let region_base = vaddr & !0xFFF;
-        let perms = perms_of(seg.flags) | guarded;
+        let perms = perms_of(addr_space, seg.flags) | guarded;
 
         if file_pages != 0 {
             if is_demand {

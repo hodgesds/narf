@@ -15288,7 +15288,7 @@ fn force_signal_frame_fault(ctx: &mut dyn TrapContext, failed_signal: u32) -> bo
     if blocked {
         set_signal_mask_for_task(task, mask & !sig_bit(SIGSEGV));
     }
-    if sync_signal_hook().is_some_and(|hook| hook(ctx, 13, SyncFaultInfo { addr: 0, bus: false })) {
+    if sync_signal_hook().is_some_and(|hook| hook(ctx, 13, SyncFaultInfo::default())) {
         return true;
     }
     terminate_current_task(ctx, task, SIGSEGV, true);
@@ -15358,6 +15358,9 @@ pub struct SyncFaultInfo {
     /// Delivered as SIGBUS / `BUS_ADRERR` rather than SIGSEGV — Linux
     /// `do_sigbus` for a `VM_FAULT_SIGBUS` user fault.
     pub bus: bool,
+    /// The protection key of the mapping, for a page fault that it caused:
+    /// SIGSEGV / `SEGV_PKUERR` with this as `si_pkey`.
+    pub pkey: Option<u8>,
 }
 
 /// Function-pointer hook the arch trap dispatcher calls for
@@ -15523,8 +15526,8 @@ fn dump_fatal_x86_address_space(fault_va: u64) {
 /// its marker faults `VM_FAULT_SIGSEGV`, which x86 `mm_fault_error` sends to
 /// `bad_area_nosemaphore` and arm64 `do_page_fault` reports as MAPERR.
 ///
-/// LINUX-GAP: a protection-key violation is `SEGV_PKUERR` (4) on Linux;
-/// NARF reports it as `SEGV_ACCERR`.
+/// A protection-key violation never gets here: the trap handler knows of it
+/// ([`SyncFaultInfo::pkey`]).
 pub(crate) fn page_fault_si_code(addr: u64) -> i32 {
     let va = narf_memory::VirtAddr::new(addr);
     let mapped = current_address_space()
@@ -15558,6 +15561,7 @@ fn sync_fault_si(vector: u64, info: &SyncFaultInfo) -> (i32, u64) {
         // BUS_ADRERR (2): "nonexistent physical address" — the page is
         // mapped, but the file behind it could not supply it.
         14 if info.bus => (2, info.addr),
+        14 if info.pkey.is_some() => (4 /* SEGV_PKUERR */, info.addr),
         14 => (page_fault_si_code(info.addr), info.addr),
         13 => (0x80 /* SI_KERNEL */, info.addr),
         6 => (1 /* ILL_ILLOPC */, info.addr),
@@ -15628,9 +15632,10 @@ pub fn default_sync_signal_delivery(
     // A tracer sees the fault's own siginfo at the signal-delivery stop
     // (PTRACE_GETSIGINFO): strace prints `--- SIGSEGV {si_code=SEGV_MAPERR,
     // si_addr=...} ---` from it.
+    let si_pkey = u64::from(info.pkey.unwrap_or(0));
     let ptrace_info = {
         let (code, addr) = sync_fault_si(vector, &info);
-        crate::handlers::ptrace_fault_siginfo(signum, code, addr, 0)
+        crate::handlers::ptrace_fault_siginfo(signum, code, addr, si_pkey)
     };
     let task = sync_fault_task();
     // `force_sig_fault` → `force_sig_info_to_task(.., HANDLER_CURRENT)`: a
@@ -15811,7 +15816,8 @@ pub fn default_sync_signal_delivery(
     let (si_code, si_addr) = sync_fault_si(vector, &info);
     // Synchronous: not a syscall trap, so restartable_syscall =
     // false (passed via SYSCALL_NUM_NONE to is_restartable_syscall).
-    // Synchronous faults carry si_addr, not a sigqueue sigval.
+    // Synchronous faults carry si_addr, and si_pkey in place of a sigqueue
+    // sigval.
     let params = build_delivery_params(
         task,
         action,
@@ -15819,7 +15825,7 @@ pub fn default_sync_signal_delivery(
         SYSCALL_NUM_NONE,
         si_code,
         si_addr,
-        0,
+        si_pkey,
         0,
     );
     let interrupted_rsp = ctx.user_rsp();

@@ -466,6 +466,11 @@ impl SigDeliveryParams {
             SiginfoLayout::Fault => {
                 info[16..24].copy_from_slice(&self.si_addr.to_ne_bytes());
             }
+            // si_pkey @32 after the address. It comes in `si_value`.
+            SiginfoLayout::FaultPkuerr => {
+                info[16..24].copy_from_slice(&self.si_addr.to_ne_bytes());
+                info[32..36].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
+            }
             // SIL_SYS: si_call_addr @16, si_syscall (int) @24, si_arch @28,
             // and the filter's data in si_errno @4. The delivery hook carries
             // syscall | arch << 32 in `si_value` and si_errno in `si_pid`.
@@ -542,7 +547,7 @@ impl SigDeliveryParams {
             SiginfoLayout::Chld => {
                 ssi[STATUS..STATUS + 4].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
             }
-            SiginfoLayout::Fault => {
+            SiginfoLayout::Fault | SiginfoLayout::FaultPkuerr => {
                 ssi[ADDR..ADDR + 8].copy_from_slice(&self.si_addr.to_ne_bytes());
             }
             SiginfoLayout::Sys => {
@@ -566,6 +571,7 @@ pub enum SiginfoLayout {
     Timer,
     Poll,
     Fault,
+    FaultPkuerr,
     Chld,
     Rt,
     Sys,
@@ -593,12 +599,14 @@ pub fn siginfo_layout(signum: u32, si_code: i32) -> SiginfoLayout {
     if si_code > SI_USER && si_code < SI_KERNEL {
         // (layout, NSIG* limit) per sig_sicodes[].
         let specific = match signum {
-            4 => Some((SiginfoLayout::Fault, 11)),  // SIGILL, NSIGILL
-            5 => Some((SiginfoLayout::Fault, 6)),   // SIGTRAP, NSIGTRAP
-            7 => Some((SiginfoLayout::Fault, 5)),   // SIGBUS, NSIGBUS
-            8 => Some((SiginfoLayout::Fault, 15)),  // SIGFPE, NSIGFPE
-            11 => Some((SiginfoLayout::Fault, 10)), // SIGSEGV, NSIGSEGV
-            17 => Some((SiginfoLayout::Chld, 6)),   // SIGCHLD, NSIGCHLD
+            4 => Some((SiginfoLayout::Fault, 11)), // SIGILL, NSIGILL
+            5 => Some((SiginfoLayout::Fault, 6)),  // SIGTRAP, NSIGTRAP
+            7 => Some((SiginfoLayout::Fault, 5)),  // SIGBUS, NSIGBUS
+            8 => Some((SiginfoLayout::Fault, 15)), // SIGFPE, NSIGFPE
+            // SIGSEGV: SEGV_PKUERR, NSIGSEGV
+            11 if si_code == 4 => Some((SiginfoLayout::FaultPkuerr, 4)),
+            11 => Some((SiginfoLayout::Fault, 10)),
+            17 => Some((SiginfoLayout::Chld, 6)), // SIGCHLD, NSIGCHLD
             29 => Some((SiginfoLayout::Poll, NSIGPOLL)),
             31 => Some((SiginfoLayout::Sys, 2)), // SIGSYS, NSIGSYS
             _ => None,

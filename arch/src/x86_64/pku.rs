@@ -38,6 +38,18 @@ pub const fn with_rights(pkru: u32, key: u8, rights: u32) -> u32 {
     pkru & !(3 << shift) | (rights & 3) << shift
 }
 
+/// Give the current task `rights` through `key` (`arch_set_user_pkey_access`).
+/// `false` without protection keys.
+pub fn set_current_rights(key: u8, rights: u32) -> bool {
+    if !enabled() {
+        return false;
+    }
+    // SAFETY: kernel code, and CR4.PKE is set. The register follows the current
+    // task: a switch between the two saves and restores it.
+    unsafe { write(with_rights(read(), key, rights)) };
+    true
+}
+
 /// The switch from an interrupted program's PKRU to its signal handler's
 /// (`sig_prepare_pkru`, `fpu__clear_user_states`).
 ///

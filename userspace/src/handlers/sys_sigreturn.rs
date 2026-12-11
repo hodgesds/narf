@@ -103,10 +103,7 @@ pub(crate) fn sys_sigreturn(ctx: &mut dyn TrapContext) {
             hook(
                 ctx,
                 13,
-                SyncFaultInfo {
-                    addr: 0,
-                    bus: false,
-                },
+                SyncFaultInfo::default(),
             )
         });
         if !killed {
@@ -239,10 +236,7 @@ fn smoke_sync_fault_disposition_and_mask() -> narf_kernel_test::TestResult {
             if !default_sync_signal_delivery(
                 &mut ctx,
                 14,
-                SyncFaultInfo {
-                    addr: 0,
-                    bus: false,
-                },
+                SyncFaultInfo::default(),
             ) || !ctx.delivered
             {
                 return Err("synchronous SIGSEGV handler not delivered");

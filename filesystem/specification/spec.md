@@ -4095,8 +4095,8 @@ anything at all, to `CAP_SYS_ADMIN` only. Without an installed `ProcTaskOps`
 there are no tasks (`ESRCH`).
 
 `pagemap`, `clear_refs` and `smaps` are `memory/`'s `page_views`, `clear_refs` and
-`mem_size_stats` (`procfs::task_mmu`). `smaps` has no `ProtectionKey:` line: NARF
-keeps no key per mapping. `sched` has the load averages of the scheduler's `pelt` and what
+`mem_size_stats` (`procfs::task_mmu`). `smaps` has a `ProtectionKey:` line where the
+CPU has protection keys. `sched` has the load averages of the scheduler's `pelt` and what
 NUMA balancing counted (`numa_faults`). `FileOps::is_shmem()` says that a file's
 pages are shared memory, for `RssShmem`.
 
