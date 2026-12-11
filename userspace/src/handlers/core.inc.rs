@@ -14795,6 +14795,25 @@ fn reap_stopcont(
             }
         }
     }
+    // `wait_consider_task` over the waiter's `ptraced` list: the continue is
+    // the process's (`wait_task_continued`), and the tracer of any of its
+    // threads takes it, not only the parent or the tracer of the leader that
+    // SIGCHLD told.
+    if options & WCONTINUED != 0 {
+        for key in crate::ptrace::tracees_of(|tracer| parents.contains(tracer)) {
+            if wait_child_matches(key, want, want_pgid, SIGCHLD, true, options)
+                && crate::jobctl::continued(task_of_child(key), take)
+            {
+                return Some((
+                    key,
+                    WaitStatus {
+                        wstatus: CONTINUED_WSTATUS,
+                        trapped: false,
+                    },
+                ));
+            }
+        }
+    }
     None
 }
 

@@ -1680,7 +1680,10 @@ creates while its tracer asked for the event (`PTRACE_O_TRACEFORK`, `VFORK`,
 thread with which is blocked by then, or while SIGKILL is pending, goes back to
 the pending set it came from, with its siginfo. When the tracer exits, or
 detaches, the thread leaves its trap, takes part in a stop of its process, and is
-killed if the tracer had set `PTRACE_O_EXITKILL`. `PTRACE_DETACH` resumes it
+killed if the tracer had set `PTRACE_O_EXITKILL`. The continue of a stopped
+process is the process's: its parent, or the tracer of any of its threads under
+that thread's id, takes it once with `WCONTINUED`; SIGCHLD tells only the parent
+and the leader's tracer, as on Linux. `PTRACE_DETACH` resumes it
 with the signal in `data`, which must be 0 to 64 (`EIO`).
 `PTRACE_GETSIGMASK` and `PTRACE_SETSIGMASK` take the size of a sigset, 8, in
 `addr` (`EINVAL`). A thread in sigsuspend, ppoll and the like shows the mask that

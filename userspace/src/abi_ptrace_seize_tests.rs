@@ -1325,3 +1325,37 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_ptrace_requeued_siginfo_keeps_its_layout
 );
+
+/// `wait_task_continued` in `wait_consider_task` for a tracee: the continue is
+/// the process's, and the tracer of any of its threads may take it with
+/// WCONTINUED under the thread's id, not only the parent or the tracer of the
+/// leader; it is taken once.
+fn smoke_abi_ptrace_tracer_of_a_thread_sees_continued() -> TestResult {
+    with_tracee(|| {
+        if ptrace(PTRACE_SEIZE, SIB_TID, 0, 0) != Some(0) {
+            return Err("PTRACE_SEIZE failed");
+        }
+        if !kill(GROUP_PID, SIGSTOP) || !run(LEADER_TASK) {
+            return Err("the process did not stop");
+        }
+        if !run(SIB_TASK) || !crate::ptrace::is_task_ptrace_stopped(SIB_TASK) {
+            return Err("the seized thread did not trap for the group stop");
+        }
+        let _ = wait(SIB_TID, WALL);
+        let _ = wait(GROUP_PID, WUNTRACED);
+        if !kill(GROUP_PID, SIGCONT) {
+            return Err("kill(SIGCONT) failed");
+        }
+        if wait(SIB_TID, WCONTINUED | WALL) != (Some(SIB_TID as i64), 0xffff) {
+            return Err("the tracer of a thread does not see its process continued");
+        }
+        if wait(GROUP_PID, WCONTINUED).0 != Some(0) {
+            return Err("the continue was reported twice");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ptrace_tracer_of_a_thread_sees_continued
+);

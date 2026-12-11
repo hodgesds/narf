@@ -647,6 +647,24 @@ pub(crate) fn tracer_task_of(task: u64) -> Option<u64> {
     get_task_tracer(tid_to_pid(task)).map(pid_to_tid)
 }
 
+/// The threads (task ids, by the key the registry has them under) that a
+/// thread `is_tracer` accepts traces: Linux's `ptraced` lists of a waiter.
+pub(crate) fn tracees_of(is_tracer: impl Fn(u64) -> bool) -> Vec<u64> {
+    if !any_tracees() {
+        return Vec::new();
+    }
+    let rows: Vec<(u64, u64)> = PTRACE_STATE.lock().as_ref().map_or_else(Vec::new, |r| {
+        r.tracees
+            .iter()
+            .map(|(&key, row)| (key, row.tracer))
+            .collect()
+    });
+    rows.into_iter()
+        .filter(|&(_, tracer)| is_tracer(pid_to_tid(tracer)))
+        .map(|(key, _)| key)
+        .collect()
+}
+
 /// Wake the tracer of `task` from PTRACE_ATTACH, which waits for a stopped
 /// tracee to trap (`JOBCTL_TRAPPING`).
 pub(crate) fn wake_tracer_of(task: u64) {
