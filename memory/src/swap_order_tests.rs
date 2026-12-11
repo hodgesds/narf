@@ -1228,3 +1228,60 @@ fn smoke_swap_madvise_cold_and_pageout() -> TestResult {
     }
 }
 kernel_test_in!("memory", smoke_swap_madvise_cold_and_pageout);
+
+/// `gup_must_unshare`: a pin to read (`FOLL_PIN` without `FOLL_WRITE`) of a
+/// private page that a fork child maps too gives the process its own copy
+/// first, so what the holder reads is what this process stores from then on;
+/// the child keeps the old page. A reference with `FOLL_GET`, as a pipe takes
+/// one, leaves the page shared, and so does a pin of a page that is exclusive.
+fn smoke_pin_to_read_unshares_a_page_shared_by_fork() -> TestResult {
+    const BASE: u64 = 0x0000_0080_14A0_0000;
+    let (parent, frames) = match filled_space(BASE, &[0x81, 0x82]) {
+        Ok(fixture) => fixture,
+        Err(result) => return result,
+    };
+    let result = (|| {
+        let exclusive = parent
+            .pin_user_page(va(BASE, 1), crate::PageAccess::Read)
+            .ok_or("a pin of an exclusive page failed")?;
+        if exclusive.phys() != frames[1] {
+            return Err("a pin of an exclusive page copied it");
+        }
+        drop(exclusive);
+        let child = fork(&parent).map_err(|_| "fork")?;
+        // SAFETY: `child` owns its fresh root.
+        unsafe { child.materialize() }.map_err(|_| "materialize the child")?;
+        let got = parent
+            .get_user_page(va(BASE, 0), crate::PageAccess::Read)
+            .ok_or("FOLL_GET failed")?;
+        if got.phys() != frames[0] || backing(&parent, BASE).first() != Some(&frames[0]) {
+            return Err("FOLL_GET unshared the page");
+        }
+        drop(got);
+        let pin = parent
+            .pin_user_page(va(BASE, 0), crate::PageAccess::Read)
+            .ok_or("the pin to read failed")?;
+        let own = backing(&parent, BASE).first().copied();
+        if pin.phys() == frames[0] || own != Some(pin.phys()) {
+            return Err("the pin to read did not give the process its own copy");
+        }
+        if backing(&child, BASE).first() != Some(&frames[0]) {
+            return Err("the child lost the page it shares");
+        }
+        let mut byte = [0u8; 1];
+        pin.copy_into(0, &mut byte);
+        if byte[0] != 0x81 {
+            return Err("the copy does not have the page's data");
+        }
+        drop(pin);
+        drop(child);
+        Ok(())
+    })();
+    let unmapped = parent.unmap_region(VirtAddr::new(BASE)).is_ok();
+    match result {
+        Err(why) => TestResult::Fail(why),
+        Ok(()) if !unmapped => TestResult::Fail("cleanup"),
+        Ok(()) => TestResult::Pass,
+    }
+}
+kernel_test_in!("memory", smoke_pin_to_read_unshares_a_page_shared_by_fork);
