@@ -1431,3 +1431,146 @@ kernel_test_in!(
     "drivers/fs/btrfs/treelog",
     smoke_btrfs_replace_device_keeps_a_synced_log
 );
+
+/// A log sync flushes the device and writes the primary superblock, with FUA,
+/// and nothing else of the superblock (Linux `write_all_supers` from
+/// `btrfs_sync_log`). The mirror keeps the commit's image, which names no log,
+/// and a mount still finds the log.
+fn log_sync_leaves_the_mirrors() -> Result<(), &'static str> {
+    const MIRROR: u64 = 64 << 20;
+    let device = recording(FIXTURE_MIRROR_SPARSE);
+    let vol = mount_recording(&device).map_err(|_| "the image did not mount")?;
+    let file = create(&vol.root(), "logged.bin")?;
+    let model = pattern(9000, 25);
+    put(&file, 0, &model)?;
+    let mirror = read_super_at(&device.inner, MIRROR);
+    let before = counters(&vol);
+    device.log.lock().clear();
+    fsync(&file)?;
+    let ops = device.log.lock().clone();
+    if counters(&vol) != (before.0, before.1 + 1) {
+        return Err("fsync committed instead of logging");
+    }
+    let touches = |op: &DevOp, at: u64| {
+        let (start, end) = super_lbas(at);
+        matches!(*op, DevOp::Write { lba, .. } | DevOp::WriteFua { lba, .. }
+            if (start..end).contains(&lba))
+    };
+    if ops.iter().any(|op| touches(op, MIRROR)) || read_super_at(&device.inner, MIRROR) != mirror {
+        return Err("a log sync wrote a mirror superblock");
+    }
+    let (start, _) = super_lbas(format::SUPERBLOCK_OFFSET);
+    let supers: Vec<&DevOp> = ops
+        .iter()
+        .filter(|op| touches(op, format::SUPERBLOCK_OFFSET))
+        .collect();
+    if supers != [&DevOp::WriteFua { lba: start, n: 8 }] {
+        return Err("a log sync did not write the primary superblock once, with FUA");
+    }
+    let flush = ops.iter().position(|op| *op == DevOp::Flush);
+    let primary = ops
+        .iter()
+        .position(|op| touches(op, format::SUPERBLOCK_OFFSET));
+    if flush.is_none() || flush > primary {
+        return Err("a log sync wrote the superblock before it flushed the device");
+    }
+    if log_root(&device.inner) == 0 {
+        return Err("the primary superblock names no log");
+    }
+    let crashed = mount(&crash_image(&device.inner))?;
+    holds(&crashed, &lookup(&crashed, "logged.bin")?, &model)?;
+
+    // The next commit brings the copies together again.
+    sync(&vol)?;
+    let field = |at: u64, off: usize| format::le64(&read_super_at(&device.inner, at), off);
+    for off in [format::OFF_LOG_ROOT, 72, 80] {
+        if field(MIRROR, off) != field(format::SUPERBLOCK_OFFSET, off) {
+            return Err("the commit left the mirror behind the primary");
+        }
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_log_sync_leaves_the_mirrors() -> TestResult {
+    test(log_sync_leaves_the_mirrors())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_log_sync_leaves_the_mirrors
+);
+
+/// No write starts while `replace_device` copies: one behind the copy would be
+/// missing from the replacement. It waits and goes to the replacement.
+fn replace_device_keeps_writers_out() -> Result<(), &'static str> {
+    use core::sync::atomic::Ordering;
+    struct Yielding;
+    impl Drop for Yielding {
+        fn drop(&mut self) {
+            STALL_YIELD.store(false, Ordering::Release);
+        }
+    }
+    const POLLS: u32 = 1_000_000;
+    let image = decode_sparse(FIXTURE_SPARSE);
+    let blank = alloc::vec![0u8; image.len()];
+    let disk = |image| {
+        Arc::new(StallDevice {
+            inner: narf_block::ram::RamBlockDevice::from_image(512, image),
+        })
+    };
+    let (source, target) = (disk(image), disk(blank));
+    let vol = poll_once(BtrfsVolume::mount(source, DomainId::DRIVER_0))
+        .and_then(|r| r.ok())
+        .ok_or("the image did not mount")?;
+    let file = create(&vol.root(), "replaced.bin")?;
+    let old = pattern(96 * 1024, 26);
+    put(&file, 0, &old)?;
+
+    // Every device request now takes a poll, so the copy can be stopped once
+    // the first of it is on the replacement.
+    STALL_YIELD.store(true, Ordering::Release);
+    let _yielding = Yielding;
+    let mut replace = alloc::boxed::Box::pin(vol.replace_device(1, target.clone()));
+    // A few polls at a time: looking at the replacement copies all of it, and
+    // the copy takes many more.
+    let mut rounds = 0;
+    while target.inner.snapshot().iter().all(|&byte| byte == 0) {
+        rounds += 1;
+        if rounds > 1_000 || poll_n(replace.as_mut(), 8).is_some() {
+            return Err("the replace did not stop in its copy");
+        }
+    }
+    let new = pattern(96 * 1024, 27);
+    let mut write = file.write(0, &new);
+    if poll_n(write.as_mut(), 1_000).is_some() {
+        return Err("a write finished while the device was being copied");
+    }
+    if !matches!(poll_n(replace.as_mut(), POLLS), Some(Ok(()))) {
+        return Err("device replace failed");
+    }
+    if !matches!(poll_n(write.as_mut(), POLLS), Some(Ok(n)) if n == new.len()) {
+        return Err("the write did not finish after the replace");
+    }
+    if !matches!(poll_n(vol.sync_to_disk().as_mut(), POLLS), Some(Ok(()))) {
+        return Err("sync failed");
+    }
+    STALL_YIELD.store(false, Ordering::Release);
+    let copy = disk(target.inner.snapshot());
+    let again = poll_once(BtrfsVolume::mount(copy, DomainId::DRIVER_0))
+        .and_then(|r| r.ok())
+        .ok_or("the replacement did not mount")?;
+    let file = poll_once(again.root().lookup_async("replaced.bin"))
+        .and_then(|r| r.ok())
+        .ok_or("the file is missing from the replacement")?;
+    if read_all(&file, new.len() + 4096).as_deref() != Some(&new[..]) {
+        return Err("the replacement lost the write");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_replace_device_keeps_writers_out() -> TestResult {
+    test(replace_device_keeps_writers_out())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_replace_device_keeps_writers_out
+);
