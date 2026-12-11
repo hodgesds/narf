@@ -1496,18 +1496,31 @@ kernel_test_in!(
 fn smoke_abi_time_itimer_prof_sampled_by_kernel_mode_tick() -> TestResult {
     with_expired_itimer_prof(|| {
         let masked = !narf_arch::interrupts_enabled();
-        if masked {
-            // SAFETY: process context of the kernel-test harness, which holds
-            // no lock here; masked again below.
-            unsafe { narf_arch::enable_interrupts() };
+        // SAFETY: process context of the kernel-test harness, which holds no
+        // lock here. The kernel tests run before this CPU's tick is started;
+        // stopped, and masked again, below.
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            narf_interrupts::x86_64::start_timer(narf_interrupts::VECTOR_TIMER, 10_000);
+            #[cfg(target_arch = "aarch64")]
+            narf_interrupts::aarch64::start_timer(20_000);
+            narf_arch::enable_interrupts();
         }
         let deadline = narf_scheduler::narf_time::monotonic_ns() + 2_000_000_000;
         while !sigprof_pending() && narf_scheduler::narf_time::monotonic_ns() < deadline {
             core::hint::spin_loop();
         }
-        if masked {
-            // SAFETY: restores the harness's masked state.
-            unsafe { narf_arch::disable_interrupts() };
+        // SAFETY: stops what was started above and restores the harness's
+        // masked state.
+        unsafe {
+            narf_arch::disable_interrupts();
+            #[cfg(target_arch = "x86_64")]
+            narf_interrupts::x86_64::stop_timer();
+            #[cfg(target_arch = "aarch64")]
+            narf_interrupts::aarch64::stop_timer();
+            if !masked {
+                narf_arch::enable_interrupts();
+            }
         }
         if sigprof_pending() {
             Ok(())
