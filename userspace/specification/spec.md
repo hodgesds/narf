@@ -3907,6 +3907,8 @@ faults disabled. `FUTEX_WAKE`, `FUTEX_WAKE_OP` and the requeue operations are
 `EINVAL` when they meet a PI waiter. `FUTEX_WAIT_REQUEUE_PI` and
 `FUTEX_CMP_REQUEUE_PI` are not implemented (`ENOSYS`).
 
+A `CLOCK_REALTIME` deadline of a PI wait moves when that clock is set.
+
 The child becomes runnable only after fallible validation, PID/TID allocation,
 namespace binding, pidfd installation, cgroup placement, and user-memory
 writes complete. Failure rolls those preparations back without publishing a

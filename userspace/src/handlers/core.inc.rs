@@ -15415,10 +15415,13 @@ pub(crate) enum WaitEnd {
 /// until `done`, until `deadline` (monotonic ns), or until a signal. `arm`
 /// stores the waker where whoever makes `done` true will fire it; it runs before
 /// the last check of `done`, so no wake is lost and no timer has to make up for
-/// one.
+/// one. A deadline that belongs to a clock ([`note_clock_park`]) moves when that
+/// is set.
+///
+/// [`note_clock_park`]: crate::user_task::note_clock_park
 pub(crate) fn wait_event_interruptible(
     ctx: &mut dyn TrapContext,
-    deadline: Option<u64>,
+    mut deadline: Option<u64>,
     done: impl Fn() -> bool,
     arm: impl Fn(&core::task::Waker),
 ) -> WaitEnd {
@@ -15448,11 +15451,15 @@ pub(crate) fn wait_event_interruptible(
             uc.futex_uaddr.store(0, Ordering::Release);
             uc.futex_namespace.store(0, Ordering::Release);
             uc.sleep_deadline_ns.store(deadline.unwrap_or(u64::MAX), Ordering::Release);
+            let on_clock = deadline == Some(uc.sleep_clock_mono_ns.load(Ordering::Acquire));
             ctx.save_user_state(uc.state.get() as *mut u8);
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             own_stack_block_routed(ctx, false, &done);
             uc.sleep_deadline_ns.store(0, Ordering::Release);
+            if on_clock {
+                deadline = Some(uc.sleep_clock_mono_ns.load(Ordering::Acquire));
+            }
         }
     }
 }
