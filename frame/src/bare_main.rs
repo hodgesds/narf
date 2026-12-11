@@ -6621,6 +6621,10 @@ fn boot_userspace_init() {
                     "requeue_pi_smoke",
                     narf_verification::NARF_REQUEUE_PI_SMOKE_ELF,
                 ),
+                (
+                    "futex_order_smoke",
+                    narf_verification::NARF_FUTEX_ORDER_SMOKE_ELF,
+                ),
                 ("sched_smoke", narf_verification::NARF_SCHED_SMOKE_ELF),
                 ("mcore_smoke", narf_verification::NARF_MCORE_SMOKE_ELF),
                 ("sync_smoke", narf_verification::NARF_SYNC_SMOKE_ELF),
