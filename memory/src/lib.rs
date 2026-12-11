@@ -109,6 +109,7 @@ pub use address_space::{
     ZapOutcome,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
+pub use region_backing::PageMarks;
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
