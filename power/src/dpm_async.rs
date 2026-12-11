@@ -217,6 +217,9 @@ const IDLE: u8 = 0;
 const RUNNING: u8 = 1;
 const DONE: u8 = 2;
 
+/// Callback results by entry, in completion order.
+type Results = Vec<(usize, Result<(), DeviceSuspendError>)>;
+
 /// One phase over a [`Graph`] (`pm_transition` with its `async_error`).
 struct PhaseRun {
     graph: Arc<Graph>,
@@ -237,12 +240,14 @@ struct PhaseRun {
     ready: IrqSafeSpinLock<VecDeque<usize>>,
     /// `async_error`.
     error: AtomicBool,
+    /// It is the `-EBUSY` of a pending wakeup.
+    wakeup_pending: AtomicBool,
     /// Callers between claiming an entry and finishing it.
     in_flight: AtomicUsize,
     /// The phase is over; helper tasks leave.
     finished: AtomicBool,
     /// Callback results, in completion order.
-    results: IrqSafeSpinLock<Vec<(usize, Result<(), DeviceSuspendError>)>>,
+    results: IrqSafeSpinLock<Results>,
 }
 
 impl PhaseRun {
@@ -279,6 +284,14 @@ impl PhaseRun {
     /// `device_suspend*` / `device_resume*` past the wait.
     fn run(&self, i: usize) {
         let entry = &self.graph.entries[i];
+        if self.suspend
+            && self.bit != NOIRQ
+            && !self.error.load(Ordering::Acquire)
+            && narf_bus::wakeup_count::pm_wakeup_pending()
+        {
+            self.wakeup_pending.store(true, Ordering::Release);
+            self.error.store(true, Ordering::Release);
+        }
         if !(self.suspend && self.error.load(Ordering::Acquire)) {
             if !self.suspend {
                 entry.set(self.bit, false);
@@ -370,7 +383,8 @@ fn spawn_helpers(run: &Arc<PhaseRun>, async_count: usize) {
     }
 }
 
-/// Run one phase and return its callback results in completion order.
+/// Run one phase and return its callback results in completion order, and
+/// whether a pending wakeup ended it.
 fn run_phase(
     graph: &Arc<Graph>,
     phase: Phase,
@@ -378,7 +392,7 @@ fn run_phase(
     suspend: bool,
     eligible: &[bool],
     record_ok: bool,
-) -> Vec<(usize, Result<(), DeviceSuspendError>)> {
+) -> (Results, bool) {
     let n = graph.entries.len();
     let waits = |i: usize| {
         if suspend {
@@ -402,6 +416,7 @@ fn run_phase(
             .collect(),
         ready: IrqSafeSpinLock::new(VecDeque::new()),
         error: AtomicBool::new(false),
+        wakeup_pending: AtomicBool::new(false),
         in_flight: AtomicUsize::new(0),
         finished: AtomicBool::new(false),
         results: IrqSafeSpinLock::new(Vec::new()),
@@ -443,11 +458,11 @@ fn run_phase(
     }
     run.finished.store(true, Ordering::Release);
     let results = core::mem::take(&mut *run.results.lock());
-    results
+    (results, run.wakeup_pending.load(Ordering::Acquire))
 }
 
 /// One suspend or resume phase, folded into `report` as the in-order
-/// fan-out does: `false` when a callback failed.
+/// fan-out does: `false` when a callback failed or a wakeup is pending.
 fn phase(
     graph: &Arc<Graph>,
     phase: Phase,
@@ -468,8 +483,9 @@ fn phase(
             }
         })
         .collect();
-    let results = run_phase(graph, phase, bit, suspend, &eligible, record_ok);
-    let mut failed = false;
+    let (results, wakeup_pending) = run_phase(graph, phase, bit, suspend, &eligible, record_ok);
+    report.wakeup_pending |= wakeup_pending;
+    let mut failed = wakeup_pending;
     for (i, result) in results {
         let entry = &graph.entries[i];
         note(report, entry, result);
@@ -505,6 +521,7 @@ pub(super) fn suspend_transition(t: Transition) -> Option<FanoutReport> {
     let mut report = FanoutReport {
         outcomes: Vec::with_capacity(graph.entries.len()),
         failure_count: 0,
+        wakeup_pending: false,
     };
     for entry in &graph.entries {
         entry.set(SUSPENDED | LATE | NOIRQ, false);
@@ -558,6 +575,7 @@ pub(super) fn resume_transition(t: Transition) -> Option<FanoutReport> {
     let mut report = FanoutReport {
         outcomes: Vec::with_capacity(graph.entries.len()),
         failure_count: 0,
+        wakeup_pending: false,
     };
     resume_phase(&graph, t.resume[0], NOIRQ, &mut report);
     narf_bus::wakeup::device_wakeup_disarm_wake_irqs();

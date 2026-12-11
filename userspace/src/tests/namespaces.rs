@@ -1214,7 +1214,7 @@ fn smoke_userspace_clock_nanosleep_abstime_returns_at_or_after_target() -> TestR
     // CLOCK_MONOTONIC is the NTP-steered clock (`tk->tkr_mono`), the one
     // the target was read from; the raw counter trails it whenever an
     // earlier test left the clock steered ahead.
-    let after_ns = narf_scheduler::narf_time::steer::monotonic_ns();
+    let after_ns = narf_scheduler::narf_time::monotonic_ns();
     if after_ns >= target_ns {
         TestResult::Pass
     } else {

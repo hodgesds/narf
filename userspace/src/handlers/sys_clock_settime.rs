@@ -27,7 +27,8 @@ use super::*;
 /// clock-id EINVAL, the copy EFAULT, and the timespec-validity EINVAL.
 pub(crate) fn sys_clock_settime(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
-    let id = args.arg0;
+    // `clockid_t` is an `int`.
+    let id = u64::from(args.arg0 as u32);
     let ts = args.arg1;
     if let Some(result) = super::phc::settime(id as i32, ts) {
         ctx.set_return(SyscallReturn::ok(result as u64));
@@ -86,7 +87,7 @@ pub(crate) fn sys_clock_settime(ctx: &mut dyn TrapContext) {
     }
     let target_ns = (sec as i128) * 1_000_000_000 + (nsec as i128);
     // Wall time is the NTP-steered clock plus the offset.
-    let mono_ns = narf_scheduler::narf_time::steer::monotonic_ns() as i128;
+    let mono_ns = narf_scheduler::narf_time::monotonic_ns() as i128;
     let offset_ns = (target_ns - mono_ns) as i64;
     narf_scheduler::narf_time::set_wall_offset_uncapped(offset_ns);
     // Republish the offset to the vDSO vvar so __vdso_clock_gettime

@@ -439,3 +439,30 @@ fn smoke_dpm_async_power_async_file() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/dpm_async", smoke_dpm_async_power_async_file);
+
+/// A pending wakeup (`device_suspend`'s `-EBUSY`) stops the pass before any
+/// device suspends, with no device at fault.
+fn smoke_dpm_async_wakeup_aborts() -> TestResult {
+    use narf_bus::wakeup_count::{pm_system_wakeup, pm_wakeup_clear};
+    let _isolated = __test_isolate_registry();
+    let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+    let (one, two) = (addr(12), addr(13));
+    let _restore = Restore::new(1, &[one, two]);
+    register(&log, "one", false);
+    device_pm_add_device("one", one);
+    register(&log, "two", false);
+    device_pm_add_device("two", two);
+    pm_system_wakeup();
+    let report = suspend_all_devices();
+    pm_wakeup_clear();
+    let suspended = core::mem::take(&mut *log.lock());
+    let _ = resume_all_devices();
+    if report.ok() || !report.wakeup_pending || report.failure_count != 0 {
+        return TestResult::Fail("a pending wakeup must end the suspend, and is no failure");
+    }
+    if !suspended.is_empty() || log.lock().iter().any(|s| s.phase == "resume") {
+        return TestResult::Fail("no device may suspend, or resume, with a wakeup pending");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/dpm_async", smoke_dpm_async_wakeup_aborts);

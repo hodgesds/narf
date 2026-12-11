@@ -222,7 +222,9 @@ pub(crate) fn forward(deadline: u64, interval: u64, now: u64) -> (u64, u64) {
 /// A timer's clock, and what expires the timer there (`k_itimer::it`).
 #[derive(Debug)]
 enum Clock {
-    /// An hrtimer base, and the hrtimer (`it.real.timer`).
+    /// An hrtimer clock, and the hrtimer (`it.real.timer`,
+    /// `it.alarm.alarmtimer`), which [`Self::set_absolute`] may have put on
+    /// another.
     Hrtimer(ClockId, Box<KTimer>),
     /// A CPU-time clock, and the timer's place on it (`it.cpu`).
     Cpu(CpuTimer),
@@ -232,8 +234,27 @@ impl Clock {
     /// `None` is a thread or process that is gone, for a CPU-time clock.
     fn now(&self) -> Option<u64> {
         match self {
-            Self::Hrtimer(base, _) => Some(hrtimer::clock_now(*base)),
+            Self::Hrtimer(_, node) => Some(hrtimer::clock_now(node.timer.clock())),
             Self::Cpu(timer) => timer.now(),
+        }
+    }
+
+    /// `common_hrtimer_arm`: a relative CLOCK_REALTIME timer runs on
+    /// CLOCK_MONOTONIC, for POSIX has it unaffected by a clock that is set. An
+    /// alarm timer's clock is its own whatever the value (`alarm_timer_arm`).
+    /// For a timer that is being set, with the owning table's lock held: it
+    /// stops.
+    fn set_absolute(&self, absolute: bool) {
+        match self {
+            Self::Hrtimer(ClockId::Realtime, node) if !node.timer.is_alarm() => {
+                let _ = hrtimer::hrtimer_try_to_cancel(&node.timer);
+                node.timer.set_clock(if absolute {
+                    ClockId::Realtime
+                } else {
+                    ClockId::Monotonic
+                });
+            }
+            _ => {}
         }
     }
 
@@ -617,10 +638,11 @@ impl KTimer {
         id: u32,
         signal: Destination,
         clock: ClockId,
+        mode: HrtimerMode,
         function: HrTimerFn,
     ) -> Box<Self> {
         Box::new(Self {
-            timer: HrTimer::new(function, clock, HrtimerMode::ABS_HARD),
+            timer: HrTimer::new(function, clock, HrtimerMode::ABS_HARD.union(mode)),
             owner,
             id,
             signal,
@@ -650,16 +672,20 @@ impl Drop for KTimer {
     }
 }
 
-/// `clockid_t` → the hrtimer clock base it runs on. The ALARM clocks run on
-/// their base clock (NARF has no RTC wake alarm); CPU-time clocks never
-/// reach here ([`cpu_clock_of`]).
-fn clock_base_of(clockid: i32) -> ClockId {
+/// CLOCK_REALTIME_ALARM and CLOCK_BOOTTIME_ALARM.
+pub(crate) fn is_alarm_clock(clockid: i32) -> bool {
+    matches!(clockid, CLOCKID_REALTIME_ALARM | CLOCKID_BOOTTIME_ALARM)
+}
+
+/// `clockid_t` → the hrtimer clock base it runs on, for an alarm clock
+/// `alarm_bases[].base_clockid`. CPU-time clocks never reach here
+/// ([`cpu_clock_of`]).
+pub(crate) fn clock_base_of(clockid: i32) -> ClockId {
     match clockid {
         CLOCKID_REALTIME | CLOCKID_REALTIME_ALARM => ClockId::Realtime,
         CLOCKID_BOOTTIME | CLOCKID_BOOTTIME_ALARM => ClockId::Boottime,
         CLOCKID_TAI => ClockId::Tai,
-        // CLOCK_MONOTONIC as the program reads it: NTP-steered.
-        _ => ClockId::MonotonicSteered,
+        _ => ClockId::Monotonic,
     }
 }
 
@@ -1098,6 +1124,9 @@ fn cpu_clock_of(clockid: i32) -> Option<i32> {
 fn timer_create_clock_ok(clockid: i32) -> Result<(), i64> {
     match clockid {
         CLOCKID_REALTIME | CLOCKID_MONOTONIC | CLOCKID_BOOTTIME | CLOCKID_TAI => Ok(()),
+        // `alarm_timer_create` has its own checks, last of all
+        // ([`alarm_create_ok`]).
+        CLOCKID_REALTIME_ALARM | CLOCKID_BOOTTIME_ALARM => Ok(()),
         // `posix_cpu_timer_create` looks at the thread or process that the
         // clock names, last of all.
         _ if cpu_clock_of(clockid).is_some() => Ok(()),
@@ -1106,9 +1135,6 @@ fn timer_create_clock_ok(clockid: i32) -> Result<(), i64> {
         CLOCKID_MONOTONIC_RAW | CLOCKID_REALTIME_COARSE | CLOCKID_MONOTONIC_COARSE => {
             Err(EOPNOTSUPP)
         }
-        // `alarm_timer_create`: no RTC that can wake the machine.
-        // LINUX-GAP: NARF drives none, also where the machine has one.
-        CLOCKID_REALTIME_ALARM | CLOCKID_BOOTTIME_ALARM => Err(EOPNOTSUPP),
         // The other negative ids are file descriptors (`CLOCKFD`):
         // `clock_posix_dynamic` has no `.timer_create`.
         _ if clockid < 0 => Err(EOPNOTSUPP),
@@ -1116,6 +1142,18 @@ fn timer_create_clock_ok(clockid: i32) -> Result<(), i64> {
         // past the end).
         _ => Err(EINVAL),
     }
+}
+
+/// `alarm_timer_create`'s checks: -EOPNOTSUPP without an RTC that can wake the
+/// machine (`alarmtimer_get_rtcdev`), then -EPERM without CAP_WAKE_ALARM.
+fn alarm_create_ok() -> Result<(), i64> {
+    if !narf_filesystem::rtc_class::alarmtimer_rtcdev() {
+        return Err(EOPNOTSUPP);
+    }
+    if !crate::handlers::capable(crate::handlers::CAP_WAKE_ALARM) {
+        return Err(EPERM);
+    }
+    Ok(())
 }
 
 /// `timer_create(clockid, sigevent, timerid_out)`.
@@ -1164,8 +1202,8 @@ fn timer_create_clock_ok(clockid: i32) -> Result<(), i64> {
 /// (EINVAL — the clockid is wrong, retrying with a different one is
 /// pointless) from "your sigevent is unmapped" (EFAULT — a bug in the
 /// caller). All three used to be EPERM, which says none of those things
-/// and implies a privilege the caller could go acquire; `timer_create`
-/// has no privileged form, so that answer is a dead end.
+/// and implies a privilege the caller could go acquire. Only an alarm clock
+/// takes one, CAP_WAKE_ALARM, and only for that is EPERM the answer.
 pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     // `clockid_t` is `int`: only the low 32 bits of the register reach
@@ -1327,13 +1365,23 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
         ctx.set_return(err(EFAULT));
         return;
     }
-    // Step 5 — `kc->timer_create()`, which may still refuse a CPU-time clock.
-    // Only then does the id name a timer (`it_signal` is set last).
+    // Step 5 — `kc->timer_create()`, which may still refuse a CPU-time or an
+    // alarm clock. Only then does the id name a timer (`it_signal` is set
+    // last).
+    let mode = if is_alarm_clock(clockid) {
+        if let Err(errno) = alarm_create_ok() {
+            ctx.set_return(err(errno));
+            return;
+        }
+        HrtimerMode::ALARM
+    } else {
+        HrtimerMode::ABS
+    };
     let clock = match cpu_clock_of(clockid) {
         Some(clock) => CpuTimer::new(task, clock, (owner, id)).map(Clock::Cpu),
         None => {
             let base = clock_base_of(clockid);
-            let node = KTimer::new(owner, id, signal, base, posix_timer_fn);
+            let node = KTimer::new(owner, id, signal, base, mode, posix_timer_fn);
             Some(Clock::Hrtimer(base, node))
         }
     };
@@ -1463,14 +1511,17 @@ pub fn sys_timer_settime(ctx: &mut dyn TrapContext) {
             // `posix_cpu_timer_set`: the clock's thread or process is gone.
             return Some(Err(ESRCH));
         };
+        let prev = entry.remaining(now);
         let next_fire = if value_ns == 0 {
             0 // disarm
         } else if flags & (TIMER_ABSTIME as i32) != 0 {
+            entry.clock.set_absolute(true);
             value_ns
         } else {
+            entry.clock.set_absolute(false);
+            let now = entry.clock.now().unwrap_or(now);
             now.saturating_add(value_ns)
         };
-        let prev = entry.remaining(now);
         let expired = entry.set(next_fire, interval_ns, now).then_some(now);
         Some(Ok((prev, expired, entry.signal)))
     });
@@ -1673,12 +1724,11 @@ pub fn sys_nanosleep(ctx: &mut dyn TrapContext) {
 enum SleepClock {
     /// `common_nsleep`, `common_nsleep_timens`: an hrtimer clock.
     Timer(ClockId),
+    /// `alarm_timer_nsleep`: the alarm clock of an hrtimer clock.
+    Alarm(ClockId),
     /// `posix_cpu_nsleep`, `process_cpu_nsleep`: a CPU-time clock, in the form
     /// [`is_cpu_clock`] accepts.
     Cpu(i32),
-    /// `alarm_timer_nsleep` with no RTC that can wake the machine.
-    /// LINUX-GAP: NARF drives none, also where the machine has one.
-    Alarm,
 }
 
 /// `clockid_to_kclock`, then `kc->nsleep`.
@@ -1688,7 +1738,9 @@ fn sleep_clock_of(clockid: i32) -> Result<SleepClock, i64> {
             Ok(SleepClock::Timer(clock_base_of(clockid)))
         }
         CLOCKID_PROCESS_CPUTIME_ID => Ok(SleepClock::Cpu(PROCESS_CLOCK)),
-        CLOCKID_REALTIME_ALARM | CLOCKID_BOOTTIME_ALARM => Ok(SleepClock::Alarm),
+        CLOCKID_REALTIME_ALARM | CLOCKID_BOOTTIME_ALARM => {
+            Ok(SleepClock::Alarm(clock_base_of(clockid)))
+        }
         // `clock_thread` has no `.nsleep`: the sleeper's own clock stands
         // still.
         CLOCKID_THREAD_CPUTIME_ID
@@ -1766,6 +1818,18 @@ impl SleepRequest {
     }
 }
 
+/// `alarm_timer_nsleep`'s checks: `alarm_timer_create`'s with -EINVAL for an
+/// unknown flag in between. Every other clock ignores those.
+fn alarm_nsleep_ok(flags: u64) -> Result<(), i64> {
+    let checked = alarm_create_ok();
+    // `flags` is an `int`.
+    let unknown = flags as u32 & !(TIMER_ABSTIME as u32) != 0;
+    if unknown && checked != Err(EOPNOTSUPP) {
+        return Err(EINVAL);
+    }
+    checked
+}
+
 fn nanosleep_common(
     ctx: &mut dyn TrapContext,
     clockid: i32,
@@ -1817,29 +1881,34 @@ fn nanosleep_common(
         // reports a remainder.
         rem_ptr: if absolute { 0 } else { rem_ptr },
     };
-    let clock = match clock {
-        SleepClock::Timer(clock) => clock,
+    let (clock, alarm) = match clock {
+        // POSIX: setting CLOCK_REALTIME does not move a relative sleep on it
+        // (`hrtimer_setup` takes CLOCK_MONOTONIC instead).
+        SleepClock::Timer(ClockId::Realtime) if !absolute => (ClockId::Monotonic, false),
+        SleepClock::Timer(clock) => (clock, false),
+        // A relative sleep on an alarm clock does move with it.
+        SleepClock::Alarm(clock) => {
+            if let Err(errno) = alarm_nsleep_ok(flags) {
+                ctx.set_return(err(errno));
+                return;
+            }
+            (clock, true)
+        }
         SleepClock::Cpu(clock) => {
             cpu_nanosleep(ctx, clock, target_ns, &request);
             return;
         }
-        SleepClock::Alarm => {
-            ctx.set_return(err(EOPNOTSUPP));
-            return;
-        }
-    };
-    // POSIX: setting CLOCK_REALTIME does not move a relative sleep on it
-    // (`hrtimer_setup` takes CLOCK_MONOTONIC instead).
-    let clock = match clock {
-        ClockId::Realtime | ClockId::MonotonicSteered if !absolute => ClockId::Monotonic,
-        clock => clock,
     };
     let expires = match (absolute, request.take_restart()) {
         (true, _) => target_ns.max(1),
         (false, Some(expires)) => expires,
         (false, None) => hrtimer::clock_now(clock).saturating_add(target_ns),
     };
-    let target = SleepTarget { clock, expires };
+    let target = SleepTarget {
+        clock,
+        alarm,
+        expires,
+    };
     let deadline = target.deadline();
     if deadline <= narf_scheduler::narf_time::monotonic_ns() {
         ctx.set_return(SyscallReturn::ok(0));
@@ -1906,6 +1975,8 @@ fn nanosleep_common(
 #[derive(Copy, Clone)]
 struct SleepTarget {
     clock: ClockId,
+    /// The sleep is on the alarm clock of `clock`.
+    alarm: bool,
     expires: u64,
 }
 
@@ -1920,7 +1991,11 @@ impl SleepTarget {
     /// target's clock, which follows its steps (`hrtimer_nanosleep` on
     /// `kc->clock_base`).
     fn note_park(self, uc: &crate::user_task::UserTaskCtx, deadline: u64) {
-        crate::user_task::note_clock_park(uc, self.clock, deadline, self.expires);
+        let note = match self.alarm {
+            true => crate::user_task::note_alarm_park,
+            false => crate::user_task::note_clock_park,
+        };
+        note(uc, self.clock, deadline, self.expires);
     }
 }
 
@@ -2112,6 +2187,7 @@ fn with_it_real<R>(task: u64, f: impl FnOnce(&mut RealTimer) -> R) -> R {
             ITIMER_REAL_ID,
             signal,
             ClockId::Monotonic,
+            HrtimerMode::ABS,
             it_real_fn,
         ),
         next_fire_ns: 0,

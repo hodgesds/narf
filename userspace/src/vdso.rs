@@ -145,14 +145,13 @@ pub fn register_vdso_image(bytes: &[u8], cycles_per_ns: u32) {
         vvar_frame: vvar,
         vdso_frames: frames,
     });
-    // Every clock step or resume (`clock_was_set`) republishes the clock
-    // data: the wall offset, the suspend offset and `offs_boot`; every NTP
-    // re-anchor of the steered timekeeper does too (`update_vsyscall`).
-    narf_scheduler::narf_time::hrtimer::set_clock_was_set_notifier(republish);
+    // Every NTP re-anchor of the steered timekeeper republishes the clock data
+    // (`update_vsyscall`), and so does every clock step or resume: the wall
+    // offset, the suspend offset and `offs_boot`.
     narf_scheduler::narf_time::steer::set_vsyscall_notifier(republish);
 }
 
-/// `clock_was_set` notifier: republish the current clock data.
+/// `update_vsyscall` notifier: republish the current clock data.
 fn republish() {
     update_wall_offset(narf_scheduler::narf_time::wall_offset_ns());
 }
@@ -238,7 +237,7 @@ fn read_u32(frame: PhysAddr, off: usize) -> u32 {
 /// `ns = base_ns + ((cyc - cycle_last) * mult + base_frac) >> shift`, exactly the
 /// kernel's arithmetic — and the counter's own scale for
 /// CLOCK_MONOTONIC_RAW (`ns = (cyc * raw_mult) >> raw_shift`, the kernel's
-/// `monotonic_ns`). Both come from live state, so a re-publish always
+/// `local_clock`). Both come from live state, so a re-publish always
 /// reflects the current scale and rate.
 fn write_vvar(frame: PhysAddr, cycles_per_ns: u32, offset_ns: i64) {
     let steered = narf_scheduler::narf_time::steer::params();
@@ -375,8 +374,8 @@ mod tests {
             // guard for a wrong or stale multiplier.
             let (mono, raw, cyc0, cyc1) = narf_lib::sync::without_interrupts(|| {
                 let cyc0 = narf_time::now_cycles();
-                let mono = narf_time::steer::monotonic_ns();
-                let raw = narf_time::monotonic_ns();
+                let mono = narf_time::monotonic_ns();
+                let raw = narf_time::local_clock();
                 let cyc1 = narf_time::now_cycles();
                 (mono, raw, cyc0, cyc1)
             });

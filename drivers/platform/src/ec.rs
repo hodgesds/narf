@@ -442,7 +442,6 @@ pub fn dbg_ec_addr() -> Option<usize> {
 pub enum PlatformEvent {
     PowerButton,
     SleepButton,
-    RtcAlarm,
     /// A GPE bit fired with no matching `_Lxx`/`_Exx` method — useful
     /// for diagnostics on hardware whose AML names this kernel hasn't
     /// learned yet.
@@ -533,7 +532,6 @@ fn notify(event: PlatformEvent) {
     let source = match event {
         PlatformEvent::PowerButton => narf_power::s2idle::WakeSource::PowerButton,
         PlatformEvent::SleepButton => narf_power::s2idle::WakeSource::SleepButton,
-        PlatformEvent::RtcAlarm => narf_power::s2idle::WakeSource::RtcAlarm,
         PlatformEvent::EcQuery(_) => narf_power::s2idle::WakeSource::EmbeddedController,
         PlatformEvent::UnclaimedGpe(_) => narf_power::s2idle::WakeSource::Other,
     };
@@ -565,15 +563,20 @@ pub fn ec_query_count() -> u64 {
 /// The fixed-event pass (`narf_acpi::events::fixed_event_detect_irq`):
 /// each fired event is counted and its status W1C-cleared so the
 /// level-triggered line deasserts before the ISR exits; the power / sleep
-/// button and RTC bits are recorded for the drain task. Returns whether an
-/// event with a handler fired.
+/// button bits are recorded for the drain task. The RTC's handler runs here, as
+/// in Linux: its alarm may have to end a suspend-to-idle, where the waiting CPU
+/// runs no task. Returns whether an event with a handler fired.
 #[cfg(target_arch = "x86_64")]
 fn record_pm1_irq() -> bool {
     let pass = narf_acpi::events::fixed_event_detect_irq();
-    if pass.notify != 0 {
+    if pass.notify & narf_acpi::PM1_STS_RTC != 0 {
+        crate::rtc_cmos::rtc_handler();
+    }
+    let deferred = pass.notify & !narf_acpi::PM1_STS_RTC;
+    if deferred != 0 {
         // Record for the drain task — OR so concurrent SCIs
         // accumulate without a drain race.
-        PENDING_PM1.fetch_or(u64::from(pass.notify), Ordering::Release);
+        PENDING_PM1.fetch_or(u64::from(deferred), Ordering::Release);
     }
     pass.handled
 }
@@ -644,9 +647,6 @@ fn drain_pm1_task(bits: u64) {
     }
     if bits & (narf_acpi::PM1_STS_SLPBTN as u64) != 0 {
         notify(PlatformEvent::SleepButton);
-    }
-    if bits & (narf_acpi::PM1_STS_RTC as u64) != 0 {
-        notify(PlatformEvent::RtcAlarm);
     }
 }
 
@@ -986,7 +986,8 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
             }
         };
         // acpi_irq_stats_init runs as the SCI handler is installed; the
-        // drain task is the button and RTC events' handler.
+        // drain task is the button events' handler and rtc_cmos has the
+        // RTC's.
         narf_acpi::events::irq_stats_init();
         for event in [
             narf_acpi::events::ACPI_EVENT_POWER_BUTTON,

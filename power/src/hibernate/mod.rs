@@ -247,18 +247,14 @@ fn snapshot_and_write(
     RESTORING.store(true, Ordering::Release);
     // SAFETY: interrupts go off on the only CPU, the devices are frozen,
     // and this frame stays live until the capture returns.
-    let (captured, rtc_before) = unsafe {
+    let captured = unsafe {
         narf_arch::disable_interrupts();
         // `timekeeping_suspend`, with the RTC for the sleep length: a
         // restored image's counter starts again from power-on.
-        narf_time::timekeeping_suspend();
-        let rtc_before = rtc_seconds();
+        crate::sleep_clock::timekeeping_suspend();
         #[cfg(target_arch = "x86_64")]
         narf_acpi::ioapic::save_all(&mut ioapic);
-        (
-            arch::capture(|record| (prealloc.take(), record)),
-            rtc_before,
-        )
+        arch::capture(|record| (prealloc.take(), record))
     };
     RESTORING.store(false, Ordering::Release);
     if matches!(captured, Ok(Captured::Restored)) {
@@ -276,13 +272,7 @@ fn snapshot_and_write(
         unsafe {
             narf_acpi::ioapic::restore_all(&ioapic);
         }
-        let slept = match (rtc_before, rtc_seconds()) {
-            (Some(before), Some(after)) if after > before => {
-                (after - before) as u64 * 1_000_000_000
-            }
-            _ => 0,
-        };
-        narf_time::timekeeping_resume_after_reset(slept);
+        crate::sleep_clock::timekeeping_resume_after_reset();
     } else {
         let _ = narf_time::timekeeping_resume();
     }
@@ -390,11 +380,8 @@ fn snapshot_and_write(
         let report = device_pm::poweroff_all_devices();
         if !report.ok() {
             let _ = device_pm::restore_all_devices();
-            if report
-                .outcomes
-                .iter()
-                .any(|o| o.result == Err(device_pm::DeviceSuspendError::Busy))
-            {
+            let busy = Err(device_pm::DeviceSuspendError::Busy);
+            if report.wakeup_pending || report.outcomes.iter().any(|o| o.result == busy) {
                 if let Some(secondary) = secondary {
                     secondary.restart();
                 }
@@ -507,21 +494,6 @@ impl Secondary {
                 ));
             }
         }
-    }
-}
-
-/// The RTC as seconds since the epoch, Linux's persistent clock.
-fn rtc_seconds() -> Option<i64> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: the CMOS RTC's ports, with interrupts off.
-        unsafe { narf_arch::x86_64::rtc::read_now() }
-            .ok()
-            .map(|t| t.to_unix_seconds())
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        None
     }
 }
 

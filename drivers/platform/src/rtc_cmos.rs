@@ -8,18 +8,18 @@
 //! Port of the alarm half of Linux drivers/rtc/rtc-cmos.c:
 //! `cmos_wake_setup` (the FADT `DAY_ALRM` / `MON_ALRM` / `CENTURY`
 //! indexes), `cmos_validate_alarm`, `cmos_set_alarm`,
-//! `cmos_alarm_irq_enable`, `cmos_interrupt`, and the ACPI RTC fixed
-//! event as the alarm interrupt (`rtc_wake_on`, `rtc_wake_off`,
-//! `rtc_handler`).
+//! `cmos_alarm_irq_enable`, `cmos_interrupt`, the ACPI RTC fixed event as
+//! the alarm interrupt (`rtc_wake_on`, `rtc_wake_off`, `rtc_handler`), and
+//! `cmos_suspend` / `cmos_resume`.
 //!
 //! **Interrupt.** Linux takes the alarm on IRQ 8, or — `use_acpi_alarm`,
 //! the default on Intel firmware from 2015 and AMD from 2021 when the FADT
 //! does not set `FIXED_RTC` — on the ACPI RTC fixed event. NARF does not
 //! route IRQ 8, so it always runs the `use_acpi_alarm` way: arming the
-//! alarm sets `RTC_EN` in PM1 (after clearing `RTC_STS`); the SCI's RTC
-//! status reaches [`rtc_handler`] through the platform event funnel
-//! (`PlatformEvent::RtcAlarm`). The same enable bit is what wakes the
-//! machine from s2idle (the SCI is in the s2idle wake set) and from S3, so
+//! alarm sets `RTC_EN` in PM1 (after clearing `RTC_STS`), and the SCI's
+//! handler calls [`rtc_handler`] for the RTC status. The same enable bit is
+//! what wakes the machine from s2idle (the SCI is in the s2idle wake set) and
+//! from S3, unless the device's `power/wakeup` is `disabled`, so
 //! `rtcwake -m mem` / `-m freeze` work through `/sys/class/rtc/rtc0/
 //! wakealarm` or `RTC_WKALM_SET`. A platform whose FADT sets `FIXED_RTC`
 //! does not report the RTC in PM1; there the class core's own timer still
@@ -31,11 +31,15 @@
 
 use alloc::sync::Arc;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_arch::x86_64::rtc as cmos;
+use narf_bus::wakeup::{self, WakeupDevice};
 use narf_filesystem::devfs_rtc::rtc_time_from_unix;
 use narf_filesystem::rtc_class::{self, errno::EINVAL, month_days, tm_to_time64, RtcHardware};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::device_pm::{self, DevicePmError, DevicePmOps};
+use narf_power::s2idle::{self, WakeSource};
 
 const EIO: i32 = 5;
 const ETIMEDOUT: i32 = 110;
@@ -46,8 +50,35 @@ const RTC_IRQ_FLAGS: u8 = 0x70;
 /// `RTC_AIE` in Status B, and `RTC_AF` in Status C.
 const RTC_AIE: u8 = 0x20;
 
-/// `rtc_lock`: the CMOS index/data port pair.
-static CMOS_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+/// `dev_name`.
+const DEVICE: &str = "rtc_cmos";
+
+/// `struct cmos_rtc`'s state.
+struct State {
+    /// `suspend_ctrl`: the interrupts enabled at suspend, `None` while the
+    /// system runs.
+    suspend_ctrl: Option<u8>,
+    /// `saved_wkalrm`: the alarm at suspend.
+    saved_alarm: cmos::AlarmRegs,
+    /// `alarm_expires`, in seconds of the CMOS calendar.
+    alarm_expires: i64,
+}
+
+/// `rtc_lock`: the CMOS index/data port pair, and the driver's state.
+static CMOS_LOCK: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
+    suspend_ctrl: None,
+    saved_alarm: cmos::AlarmRegs {
+        second: None,
+        minute: None,
+        hour: None,
+        mday: None,
+        month: None,
+    },
+    alarm_expires: 0,
+});
+
+/// Whether the driver is bound, and so has the ACPI RTC event.
+static BOUND: AtomicBool = AtomicBool::new(false);
 
 /// The CMOS RTC's alarm (`struct cmos_rtc`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -90,6 +121,16 @@ impl CmosRtc {
         unsafe { cmos::read_now_fadt(self.century) }
             .map(|t| t.to_unix_seconds())
             .map_err(|_| EIO)
+    }
+
+    /// Write `saved` to the alarm registers if they hold another alarm.
+    fn restore_alarm(&self, saved: &cmos::AlarmRegs) -> bool {
+        let _g = CMOS_LOCK.lock();
+        // SAFETY: CMOS_LOCK serialises the index/data ports.
+        unsafe {
+            cmos::read_alarm(self.day_alrm, self.mon_alrm) != *saved
+                && cmos::write_alarm(saved, self.day_alrm, self.mon_alrm, false).is_ok()
+        }
     }
 }
 
@@ -148,14 +189,14 @@ fn wake_off() {
 
 impl RtcHardware for CmosRtc {
     fn driver_name(&self) -> &str {
-        "rtc_cmos"
+        DEVICE
     }
 
     /// LINUX-GAP: on ACPI machines Linux binds the PNP0B00 device and
     /// names it `00:0N`; NARF has no PNP bus, so this is the name of the
     /// fallback platform device (`add_rtc_cmos`).
     fn device_name(&self) -> &str {
-        "rtc_cmos"
+        DEVICE
     }
 
     /// `cmos_set_alarm`.
@@ -164,12 +205,13 @@ impl RtcHardware for CmosRtc {
         let target = cmos_now + (at - now);
         validate_alarm(self.day_alrm, self.mon_alrm, cmos_now, target)?;
         {
-            let _g = CMOS_LOCK.lock();
+            let mut state = CMOS_LOCK.lock();
             // SAFETY: CMOS_LOCK serialises the index/data ports.
             unsafe {
                 cmos::write_alarm(&alarm_regs(target), self.day_alrm, self.mon_alrm, enabled)
             }
             .map_err(|_| ETIMEDOUT)?;
+            state.alarm_expires = target;
         }
         // `cmos_irq_disable(RTC_AIE)` then, when enabled,
         // `cmos_irq_enable(RTC_AIE)`, each with the ACPI event.
@@ -205,23 +247,102 @@ impl RtcHardware for CmosRtc {
         self.acpi_alarm
     }
 
+    /// `cmos_do_probe`: a year or a month (of 28 days) ahead with the FADT's
+    /// month or day alarm, else a day, less a second each.
+    fn alarm_offset_max(&self) -> Option<i64> {
+        const SECS_PER_DAY: i64 = 24 * 60 * 60;
+        let days = match (self.mon_alrm, self.day_alrm) {
+            (0, 0) => 1,
+            (0, _) => 28,
+            _ => 365,
+        };
+        Some(days * SECS_PER_DAY - 1)
+    }
+
     /// rtc-cmos resets the periodic rate to 1024 Hz.
     fn default_irq_freq(&self) -> u32 {
         1024
     }
 }
 
+impl DevicePmOps for CmosRtc {
+    /// `cmos_suspend`: "only the alarm might be a wakeup event source", and not
+    /// even that if the device may not wake the system. The driver never
+    /// enables the RTC's other interrupts.
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        let may_wakeup = wakeup::device_may_wakeup(WakeupDevice::Platform(DEVICE));
+        let mut state = CMOS_LOCK.lock();
+        // SAFETY: CMOS_LOCK serialises the index/data ports.
+        unsafe {
+            let ctrl = cmos::irq_enables();
+            if ctrl & RTC_AIE != 0 && !may_wakeup {
+                cmos::set_alarm_irq(false);
+            }
+            state.suspend_ctrl = Some(ctrl);
+            state.saved_alarm = cmos::read_alarm(self.day_alrm, self.mon_alrm);
+        }
+        Ok(())
+    }
+
+    /// `cmos_resume`: put back the alarm, which the firmware may have changed,
+    /// and its interrupt, or take the alarm that woke the machine.
+    fn resume(&self) -> Result<(), DevicePmError> {
+        /// The alarm interrupt was enabled at suspend, and has not come since.
+        fn armed(state: &State) -> bool {
+            state.suspend_ctrl.is_some_and(|ctrl| ctrl & RTC_AIE != 0)
+        }
+        let alarm = {
+            let state = CMOS_LOCK.lock();
+            armed(&state).then_some((state.alarm_expires, state.saved_alarm))
+        };
+        // cmos_check_wkalrm
+        if let Some((expires, saved)) = alarm {
+            if self.read_time().is_ok_and(|now| now >= expires) {
+                cmos_interrupt();
+            } else if self.restore_alarm(&saved) && self.acpi_alarm {
+                wake_on();
+            }
+        }
+        {
+            let mut state = CMOS_LOCK.lock();
+            let on = armed(&state);
+            state.suspend_ctrl = None;
+            if !on {
+                return Ok(());
+            }
+            // SAFETY: CMOS_LOCK serialises the index/data ports.
+            unsafe { cmos::set_alarm_irq(true) };
+        }
+        // cmos_check_acpi_rtc_status: the event that woke the machine.
+        let status = narf_acpi::events::fixed_event_status(narf_acpi::events::ACPI_EVENT_RTC);
+        if self.acpi_alarm
+            && status.is_some_and(|s| s & narf_acpi::events::ACPI_EVENT_FLAG_STATUS_SET != 0)
+        {
+            {
+                let _g = CMOS_LOCK.lock();
+                // SAFETY: CMOS_LOCK serialises the index/data ports.
+                unsafe { cmos::set_alarm_irq(false) };
+            }
+            rtc_class::hw_alarm_irq();
+        }
+        Ok(())
+    }
+}
+
 /// `cmos_interrupt`: read (clear) Status C, keep the flags whose
 /// interrupt is enabled, make a fired alarm one-shot (AIE off), and run
-/// the class core's timer work for any interrupt.
+/// the class core's timer work for any interrupt. After a suspend the enabled
+/// ones are those from before it, as the firmware may have cleared them.
 pub fn cmos_interrupt() -> u8 {
     let irqstat = {
-        let _g = CMOS_LOCK.lock();
+        let mut state = CMOS_LOCK.lock();
         // SAFETY: CMOS_LOCK serialises the index/data ports.
         unsafe {
             let flags = cmos::ack_irq_flags();
-            let irqstat = flags & (cmos::irq_enables() | RTC_IRQF);
+            let enabled = state.suspend_ctrl.unwrap_or_else(|| cmos::irq_enables());
+            let irqstat = flags & (enabled | RTC_IRQF);
             if irqstat & RTC_AIE != 0 {
+                state.suspend_ctrl = state.suspend_ctrl.map(|ctrl| ctrl & !RTC_AIE);
                 cmos::set_alarm_irq(false);
             }
             irqstat
@@ -233,17 +354,27 @@ pub fn cmos_interrupt() -> u8 {
     irqstat
 }
 
-/// `rtc_handler`, the ACPI RTC event: quiesce the event before the timer
-/// work can arm the next alarm, then take the interrupt.
+/// `rtc_handler`, the ACPI RTC event, in the SCI's handler: quiesce the event
+/// before the timer work can arm the next alarm, take the interrupt, and end a
+/// suspend in progress.
 pub fn rtc_handler() {
+    if !BOUND.load(Ordering::Acquire) {
+        return;
+    }
     narf_acpi::events::clear_fixed_event(narf_acpi::events::ACPI_EVENT_RTC);
     wake_off();
     cmos_interrupt();
+    let device = WakeupDevice::Platform(DEVICE);
+    if wakeup::device_may_wakeup(device) {
+        wakeup::pm_wakeup_hard_event(device);
+        s2idle::note_wake_event(WakeSource::RtcAlarm);
+    }
 }
 
 /// Probe: an FADT that does not say "no CMOS RTC", and a clock that
-/// answers. Turns off whatever interrupts firmware left on, subscribes to
-/// the RTC event and registers the alarm with the class core.
+/// answers. Turns off whatever interrupts firmware left on, takes the RTC
+/// event, makes the device one that wakes the system and registers the alarm
+/// with the class core.
 pub fn init() -> bool {
     // Without an FADT there is no ACPI RTC event, and IRQ 8 is not routed:
     // no alarm interrupt (Linux clears RTC_FEATURE_ALARM without an IRQ).
@@ -264,11 +395,11 @@ pub fn init() -> bool {
         unsafe { cmos::disable_irqs() };
     }
     wake_off();
-    crate::ec::subscribe_platform_event(|event| {
-        if event == crate::ec::PlatformEvent::RtcAlarm {
-            rtc_handler();
-        }
-    });
+    narf_filesystem::sysfs::add_rtc_device(DEVICE);
+    // "RTC always wakes from S1/S2/S3, and often S4/STD"
+    let _ = wakeup::platform_device_init_wakeup(DEVICE);
+    device_pm::register_device_pm_ops(DEVICE, Arc::new(rtc));
+    BOUND.store(true, Ordering::Release);
     rtc_class::register_hardware(Arc::new(rtc));
     // `rtc_hctosys`: rtc0's time sets the system clock (again: the boot
     // path's CMOS anchor is the persistent clock, not hctosys).

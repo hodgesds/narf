@@ -857,6 +857,82 @@ fn smoke_s2idle_no_wake_stays_parked() -> TestResult {
 }
 kernel_test_in!("power/s2idle", smoke_s2idle_no_wake_stays_parked);
 
+/// The phase in which [`S2idleEvent`] raises its event.
+static S2IDLE_EVENT_PHASE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+const S2IDLE_EVENT_SUSPEND: u8 = 1;
+const S2IDLE_EVENT_NOIRQ: u8 = 2;
+
+/// A device whose hard wakeup event comes while the devices suspend, as the
+/// RTC's alarm may. It comes once.
+#[derive(Debug)]
+struct S2idleEvent;
+
+impl S2idleEvent {
+    fn at(phase: u8) -> Result<(), crate::device_pm::DeviceSuspendError> {
+        let order = core::sync::atomic::Ordering::SeqCst;
+        if S2IDLE_EVENT_PHASE
+            .compare_exchange(phase, 0, order, order)
+            .is_ok()
+        {
+            narf_bus::wakeup_count::pm_system_wakeup();
+        }
+        Ok(())
+    }
+}
+
+impl crate::device_pm::DevicePmOps for S2idleEvent {
+    fn suspend(&self) -> Result<(), crate::device_pm::DeviceSuspendError> {
+        Self::at(S2IDLE_EVENT_SUSPEND)
+    }
+    fn resume(&self) -> Result<(), crate::device_pm::DeviceSuspendError> {
+        Ok(())
+    }
+    fn suspend_noirq(&self) -> Result<(), crate::device_pm::DeviceSuspendError> {
+        Self::at(S2IDLE_EVENT_NOIRQ)
+    }
+}
+
+/// A hard wakeup event that comes while the devices suspend is not slept
+/// through: it stops the pass before the next device, or, if every device has
+/// suspended, ends the park before it begins. The next suspend knows nothing of
+/// it.
+fn smoke_s2idle_event_during_the_suspend() -> TestResult {
+    use crate::s2idle::ParkExit;
+    use core::sync::atomic::Ordering::SeqCst;
+    use narf_capabilities::{Cap, Invoke};
+
+    let _pm_registry = s2idle_fixture_reset();
+    // Registered after the counting device, so it suspends first.
+    crate::device_pm::register_device_pm_ops("s2idle-event", alloc::sync::Arc::new(S2idleEvent));
+    crate::s2idle::__test_arm_s2idle();
+    crate::s2idle::__test_set_park_step_hook(Some(s2idle_hook_record_phase));
+    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let suspend = |phase| {
+        S2IDLE_EVENT_PHASE.store(phase, SeqCst);
+        S2IDLE_HOOK_STEPS.store(0, SeqCst);
+        S2IDLE_DEV_SUSPENDS.store(0, SeqCst);
+        let (result, exit) = crate::s2idle::__test_suspend_to_idle_bounded(&cap, 4);
+        let suspends = S2IDLE_DEV_SUSPENDS.load(SeqCst);
+        (result, exit, suspends, S2IDLE_HOOK_STEPS.load(SeqCst))
+    };
+    let early = suspend(S2IDLE_EVENT_SUSPEND);
+    let late = suspend(S2IDLE_EVENT_NOIRQ);
+    let quiet = suspend(0);
+    crate::s2idle::__test_reset();
+    narf_bus::wakeup_count::pm_wakeup_clear();
+    if early != (Err(crate::SuspendError::Aborted), ParkExit::NotParked, 0, 0) {
+        return TestResult::Fail("an event during a device's suspend did not stop the pass");
+    }
+    if late != (Ok(()), ParkExit::WakeEvent, 1, 0) {
+        return TestResult::Fail("an event once the devices suspended did not end the park");
+    }
+    if quiet != (Ok(()), ParkExit::BoundExhausted, 1, 4) {
+        return TestResult::Fail("the next suspend woke from the events of the last");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/s2idle", smoke_s2idle_event_during_the_suspend);
+
 fn smoke_s2idle_revoked_cap_refused() -> TestResult {
     // A revoked Power cap is refused before the claim: no phase
     // movement, no device fan-out, no park.

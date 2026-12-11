@@ -1167,19 +1167,19 @@ fn smoke_ntp_update_offset_learns_frequency() -> TestResult {
 }
 kernel_test_in!("time", smoke_ntp_update_offset_learns_frequency);
 
-/// How much faster than the counter clock `now_wall()` advances over a
+/// How much faster than [`crate::local_clock`] `now_wall()` advances over a
 /// `window_ns` busy wait, in ppm: `(Δwall − Δraw) / Δraw · 1e6`. Each end
 /// reads the two clocks back to back with interrupts masked, so the pair's
 /// own spread is the same at both ends and cancels.
 fn wall_rate_ppm(window_ns: u64) -> i64 {
     let pair = || {
         narf_lib::sync::without_interrupts(|| {
-            let raw = crate::cycles_to_ns(crate::now_cycles());
+            let raw = crate::local_clock();
             (raw, crate::now_wall().as_nanos())
         })
     };
     let (raw0, wall0) = pair();
-    while crate::monotonic_ns() < raw0 + window_ns {
+    while crate::local_clock() < raw0 + window_ns {
         core::hint::spin_loop();
     }
     let (raw1, wall1) = pair();

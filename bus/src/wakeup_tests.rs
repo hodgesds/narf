@@ -313,7 +313,7 @@ fn smoke_bus_wakeup_source_ids_and_class() -> TestResult {
     use core::sync::atomic::{AtomicU32, Ordering};
     static ADDS: AtomicU32 = AtomicU32::new(0);
     static REMOVES: AtomicU32 = AtomicU32::new(0);
-    fn hook(_: &crate::BusDevice, _: u32, add: bool) {
+    fn hook(_: wakeup::WakeupDevice, _: u32, add: bool) {
         if add {
             ADDS.fetch_add(1, Ordering::AcqRel);
         } else {
@@ -353,3 +353,120 @@ fn smoke_bus_wakeup_source_ids_and_class() -> TestResult {
     }
 }
 kernel_test_in!("bus/wakeup", smoke_bus_wakeup_source_ids_and_class);
+
+/// A platform device is a wakeup device like any other: a source named after
+/// it, its class entry, events, and a `power/wakeup` file that takes the source
+/// away and brings it back.
+fn smoke_bus_wakeup_platform_device() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    const NAME: &str = "narf-test.0.auto";
+    static CHANGES: AtomicU32 = AtomicU32::new(0);
+    fn hook(device: wakeup::WakeupDevice, _: u32, add: bool) {
+        if device == wakeup::WakeupDevice::Platform(NAME) {
+            CHANGES.fetch_add(if add { 1 } else { 0x100 }, Ordering::AcqRel);
+        }
+    }
+    CHANGES.store(0, Ordering::Release);
+    let device = wakeup::WakeupDevice::Platform(NAME);
+    let saved_hook = wakeup::__test_swap_class_hook(Some(hook));
+    let r = (|| {
+        if wakeup::wakeup_source(device).is_some()
+            || wakeup::wakeup_store(device, b"enabled") != Err(WakeupError::NotCapable)
+        {
+            return Err("a device nobody made can wake");
+        }
+        if wakeup::platform_device_init_wakeup(NAME) != Ok(device) {
+            return Err("platform_device_init_wakeup");
+        }
+        if wakeup::platform_device_init_wakeup(NAME) != Err(WakeupError::Exists) {
+            return Err("a second source on the device is not EEXIST");
+        }
+        if wakeup::wakeup_source(device)
+            .map(|(_, name)| name)
+            .as_deref()
+            != Some(NAME)
+            || !wakeup::wakeup_sources().iter().any(|(d, _)| *d == device)
+        {
+            return Err("the source is not named after the device");
+        }
+        wakeup::pm_wakeup_event(device, 1000);
+        if !wakeup::wakeup_stats(device).is_some_and(|s| s.active && s.event_count == 1) {
+            return Err("an event did not activate the source");
+        }
+        if wakeup::wakeup_show(device) != "enabled\n"
+            || wakeup::wakeup_store(device, b"disabled\n").is_err()
+            || wakeup::wakeup_show(device) != "disabled\n"
+            || wakeup::wakeup_source(device).is_some()
+        {
+            return Err("power/wakeup did not take the source away");
+        }
+        if CHANGES.load(Ordering::Acquire) != 0x101 {
+            return Err("the class entry did not come and go with the source");
+        }
+        // Once more is no change, and an event without a source is nothing.
+        wakeup::pm_wakeup_event(device, 1000);
+        if wakeup::wakeup_store(device, b"disabled").is_err()
+            || wakeup::wakeup_store(device, b"enabled").is_err()
+            || wakeup::wakeup_store(device, b"enabled").is_err()
+            || CHANGES.load(Ordering::Acquire) != 0x102
+            || wakeup::wakeup_stats(device).is_none_or(|s| s.event_count != 0)
+        {
+            return Err("power/wakeup did not bring a fresh source back");
+        }
+        Ok(())
+    })();
+    let _ = wakeup::wakeup_store(device, b"disabled");
+    wakeup::__test_swap_class_hook(saved_hook);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("bus/wakeup", smoke_bus_wakeup_platform_device);
+
+/// `pm_wakeup_hard_event` ends the suspend in progress whether or not anyone
+/// saved the event count, until the next one begins. A device without a source
+/// has no events.
+fn smoke_bus_wakeup_hard_event() -> TestResult {
+    use crate::wakeup_count::{pm_wakeup_clear, pm_wakeup_pending};
+    const NAME: &str = "narf-test.1.auto";
+    let device = wakeup::WakeupDevice::Platform(NAME);
+    let armed = wakeup::events_check_enabled();
+    let saved_hook = wakeup::__test_swap_class_hook(None);
+    wakeup::set_events_check_enabled(false);
+    pm_wakeup_clear();
+    let r = (|| {
+        wakeup::pm_wakeup_hard_event(device);
+        if pm_wakeup_pending() {
+            return Err("an event of a device that cannot wake the system counts");
+        }
+        if wakeup::platform_device_init_wakeup(NAME).is_err() {
+            return Err("platform_device_init_wakeup");
+        }
+        wakeup::pm_wakeup_event(device, 0);
+        if pm_wakeup_pending() {
+            return Err("an ordinary event ends a suspend nobody armed the check for");
+        }
+        wakeup::pm_wakeup_hard_event(device);
+        if !pm_wakeup_pending() || !pm_wakeup_pending() {
+            return Err("a hard event does not end the suspend");
+        }
+        if !wakeup::wakeup_stats(device).is_some_and(|s| !s.active && s.event_count == 2) {
+            return Err("a hard event is not one event of the source");
+        }
+        pm_wakeup_clear();
+        if pm_wakeup_pending() {
+            return Err("the event ends the next suspend too");
+        }
+        Ok(())
+    })();
+    pm_wakeup_clear();
+    let _ = wakeup::wakeup_store(device, b"disabled");
+    wakeup::__test_swap_class_hook(saved_hook);
+    wakeup::set_events_check_enabled(armed);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("bus/wakeup", smoke_bus_wakeup_hard_event);

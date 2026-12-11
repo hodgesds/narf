@@ -136,8 +136,8 @@ in `LOG_CONT` records; a writer nested on a CPU whose buffer is in use (an
 NMI or fault during formatting) falls back to per-fragment writes.
 
 The store is RECORD-based, like Linux's printk ringbuffer: each record has a
-64-bit sequence number, a monotonic timestamp (`set_clock`; 0 until the clock
-is installed), facility, level, `LOG_*` flags and at most
+64-bit sequence number, a timestamp (`set_clock`, `narf_time::local_clock` as
+printk; 0 until the clock is installed), facility, level, `LOG_*` flags and at most
 `PRINTKRB_RECORD_MAX - 1` bytes of text. Kernel text is split into records at
 `\n`; an unterminated fragment waits (unreadable) for the rest of its line, and
 a line that outgrows a record, or is interrupted by an injected record,

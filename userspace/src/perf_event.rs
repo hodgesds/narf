@@ -290,7 +290,7 @@ fn perf_mux_hrtimer_handler(
 ) -> narf_time::hrtimer::HrtimerRestart {
     use narf_time::hrtimer::HrtimerRestart;
     let cpu = narf_lib::percpu::current_cpu();
-    let now = narf_time::monotonic_ns();
+    let now = narf_time::local_clock();
     let orphans = core::mem::replace(&mut *ORPHANED_COUNTERS[cpu].lock(), [None; ORPHAN_SLOTS]);
     for counter in orphans.into_iter().flatten() {
         release_local_counter(counter);
@@ -1312,9 +1312,9 @@ fn smoke_perf_remote_pmu_call_times_out() -> narf_kernel_test::TestResult {
     {
         return TestResult::Skip("target mailbox busy");
     }
-    let start = narf_time::monotonic_ns();
+    let start = narf_time::local_clock();
     let result = remote_pmu_call(cpu, RemotePmuCommand::RoutePmi(0));
-    let elapsed = narf_time::monotonic_ns().saturating_sub(start);
+    let elapsed = narf_time::local_clock().saturating_sub(start);
     // Restore the mailbox whatever the call did; the call must not have
     // sent anything (it times out reserving), so IDLE is the exact state.
     mailbox
@@ -2316,7 +2316,7 @@ impl PerfEventFile {
     /// Linux `event_sched_out` on the current CPU `cpu`: fold and release the
     /// counter, back to INACTIVE.
     fn event_sched_out(&self, cpu: usize) {
-        let now = narf_time::monotonic_ns();
+        let now = narf_time::local_clock();
         let mut state = self.sched.lock();
         if cpu != narf_lib::percpu::current_cpu() {
             return;
@@ -2469,7 +2469,7 @@ impl PerfEventFile {
                     } else {
                         let cpu = self.target_cpu as usize;
                         let user = cpu_user_time_ns(cpu);
-                        let total = narf_time::monotonic_ns()
+                        let total = narf_time::local_clock()
                             .saturating_sub(narf_scheduler::cpu_idle_ns(cpu));
                         if !self.counts_kernel() {
                             user
@@ -2954,7 +2954,7 @@ impl PerfEventFile {
         self.scheduling_error.store(false, Ordering::Release);
         if !self.enabled.swap(true, Ordering::AcqRel) {
             let raw = self.raw_count();
-            let now = narf_time::monotonic_ns();
+            let now = narf_time::local_clock();
             self.count_base.store(raw, Ordering::Release);
             self.last_sample_ns.store(0, Ordering::Release);
             if let Some(clock) = &self.software_clock {
@@ -3038,7 +3038,7 @@ impl PerfEventFile {
             let base = self.count_base.load(Ordering::Acquire);
             self.count_accumulated
                 .fetch_add(raw.wrapping_sub(base), Ordering::AcqRel);
-            let now = narf_time::monotonic_ns();
+            let now = narf_time::local_clock();
             let cpu = narf_lib::percpu::current_cpu();
             let remote = {
                 let mut state = self.sched.lock();
@@ -3208,7 +3208,7 @@ impl PerfEventFile {
     /// another CPU, so it is safe under the registry lock.
     fn snapshot(&self) -> (u64, u64, u64) {
         let mut value = self.count_accumulated.load(Ordering::Acquire);
-        let now = narf_time::monotonic_ns();
+        let now = narf_time::local_clock();
         if self.is_slot_event() {
             value = value.wrapping_add(self.live_local_delta());
         } else if self.enabled.load(Ordering::Acquire) {
@@ -3782,7 +3782,7 @@ impl PerfEventFile {
         while record.len() & 7 != 0 {
             record.push(0);
         }
-        self.append_sample_id(&mut record, pid, tid, narf_time::monotonic_ns());
+        self.append_sample_id(&mut record, pid, tid, narf_time::local_clock());
         let misc = if exec && self.attr.flags & PERF_ATTR_FLAG_COMM_EXEC != 0 {
             PERF_RECORD_MISC_COMM_EXEC
         } else {
@@ -3792,7 +3792,7 @@ impl PerfEventFile {
     }
 
     fn task_record(&self, record_type: u32, pid: u32, ppid: u32, tid: u32, ptid: u32) -> bool {
-        let now = narf_time::monotonic_ns();
+        let now = narf_time::local_clock();
         let mut record = Vec::with_capacity(64);
         record.extend_from_slice(&record_type.to_ne_bytes());
         record.extend_from_slice(&0u16.to_ne_bytes());
@@ -3820,7 +3820,7 @@ impl PerfEventFile {
         } else {
             PERF_RECORD_MMAP
         };
-        let now = narf_time::monotonic_ns();
+        let now = narf_time::local_clock();
         let mut record = Vec::with_capacity(96);
         record.extend_from_slice(&record_type.to_ne_bytes());
         record.extend_from_slice(&0u16.to_ne_bytes());
@@ -4232,7 +4232,7 @@ pub(crate) fn on_thread_exit(_pid: u64, tid: u64) {
         // perf_event_exit_task: an exiting task's context leaves its CPU even
         // if no switch-out hook follows the exit.
         if event.target_task() != u64::MAX && event.tracks_task(tid) {
-            let now = narf_time::monotonic_ns();
+            let now = narf_time::local_clock();
             let mut state = event.sched.lock();
             let cpus = state.ctx_cpus();
             for cpu in cpus.iter() {
@@ -4356,7 +4356,7 @@ fn capture_trace(type_id: u64, bytes: &[u8]) {
             .store(narf_interrupts::interrupted_ip(), Ordering::Relaxed);
         pending
             .time
-            .store(narf_time::monotonic_ns(), Ordering::Relaxed);
+            .store(narf_time::local_clock(), Ordering::Relaxed);
         pending.len.store(bytes.len() as u32, Ordering::Relaxed);
         pending.state.store(2, Ordering::Release);
         queue_sample_drain(cpu);
@@ -4463,7 +4463,7 @@ fn capture_sample(cpu: usize, counters: u32, clock: Option<(u64, u64, usize)>) -
         .store(narf_interrupts::interrupted_ip(), Ordering::Relaxed);
     pending
         .time
-        .store(narf_time::monotonic_ns(), Ordering::Relaxed);
+        .store(narf_time::local_clock(), Ordering::Relaxed);
     pending.counters.store(counters, Ordering::Relaxed);
     if let Some(state) = narf_interrupts::interrupted_user_state() {
         pending.user_regs_abi.store(state.abi, Ordering::Relaxed);
@@ -4889,7 +4889,7 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
 }
 
 pub(crate) fn sample_from_irq_for_test(task: u64, ip: u64) {
-    let now = narf_time::monotonic_ns();
+    let now = narf_time::local_clock();
     let registry = PERF_EVENT_REGISTRY.lock();
     for weak in registry.iter() {
         let Some(event) = weak.upgrade() else {
@@ -4914,7 +4914,7 @@ pub(crate) fn sample_from_irq_for_test(task: u64, ip: u64) {
 }
 
 pub(crate) fn sample_fd_for_test(fd_num: u32, task: u64, ip: u64) -> bool {
-    let now = narf_time::monotonic_ns();
+    let now = narf_time::local_clock();
     let owner = crate::handlers::current_task_id();
     fd::with_table(owner, |table| {
         if let Some(event) = table
@@ -5043,7 +5043,7 @@ fn group_sched_in(
         }
     }
 
-    let now = narf_time::monotonic_ns();
+    let now = narf_time::local_clock();
     if !leader.event_sched_in(cpu, None, now) {
         return false;
     }
@@ -5138,7 +5138,7 @@ fn ctx_sched_pass(
     in_irq: bool,
 ) -> bool {
     let ctx = PassCtx::of(task);
-    let now = narf_time::monotonic_ns();
+    let now = narf_time::local_clock();
     let put = |event: Arc<PerfEventFile>| {
         if in_irq {
             irq_put(cpu, event);
@@ -5314,7 +5314,7 @@ fn on_task_switch_tracked(task: u64, running: bool, cpu: usize) {
 
 /// Switch the context of `task` in or out on the current CPU `cpu`.
 fn switch_task_events(registry: &[Weak<PerfEventFile>], task: u64, running: bool, cpu: usize) {
-    let now = narf_time::monotonic_ns();
+    let now = narf_time::local_clock();
 
     for weak in registry.iter() {
         let Some(event) = weak.upgrade() else {
@@ -5393,7 +5393,7 @@ fn account_cpu_user_switch(running: bool) {
     }
     if running {
         if depth.fetch_add(1, Ordering::AcqRel) == 0 {
-            CPU_USER_SLICE_START_NS[cpu].store(narf_time::monotonic_ns(), Ordering::Release);
+            CPU_USER_SLICE_START_NS[cpu].store(narf_time::local_clock(), Ordering::Release);
         }
         return;
     }
@@ -5405,7 +5405,7 @@ fn account_cpu_user_switch(running: bool) {
                 let start = CPU_USER_SLICE_START_NS[cpu].swap(0, Ordering::AcqRel);
                 if start != 0 {
                     CPU_USER_NS[cpu].fetch_add(
-                        narf_time::monotonic_ns().saturating_sub(start),
+                        narf_time::local_clock().saturating_sub(start),
                         Ordering::AcqRel,
                     );
                 }
@@ -5429,7 +5429,7 @@ fn cpu_user_time_ns(cpu: usize) -> u64 {
     if current_epoch && CPU_USER_DEPTH[cpu].load(Ordering::Acquire) != 0 {
         let start = CPU_USER_SLICE_START_NS[cpu].load(Ordering::Acquire);
         if start != 0 {
-            value = value.saturating_add(narf_time::monotonic_ns().saturating_sub(start));
+            value = value.saturating_add(narf_time::local_clock().saturating_sub(start));
         }
     }
     value

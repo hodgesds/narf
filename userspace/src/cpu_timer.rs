@@ -93,15 +93,25 @@ impl Itimer {
         self.expires = expires;
     }
 
-    /// `(time left, interval)` at `now`. One that is due reports a tick: 0
-    /// would mean disarmed.
+    /// `get_cpu_itimer`: `(time left, interval)` at `now`. Past its expiry it
+    /// is "about to fire" and has a tick left, as 0 would mean disarmed. At its
+    /// expiry it has 0 left all the same: Linux tests `val < t` here.
     fn left(&self, now: u64) -> (u64, u64) {
         let left = match self.expires {
             0 => 0,
-            expires if expires <= now => TICK_NSEC,
+            expires if expires < now => TICK_NSEC,
             expires => expires - now,
         };
         (left, self.interval)
+    }
+
+    /// What `setitimer` says the timer was (`set_process_cpu_timer`): as
+    /// [`Self::left`], with a tick left at its expiry too (`*oldval <= now`).
+    fn replaced(&self, now: u64) -> (u64, u64) {
+        match self.left(now) {
+            (0, interval) if self.expires != 0 => (TICK_NSEC, interval),
+            left => left,
+        }
     }
 }
 
@@ -158,7 +168,7 @@ impl CpuTimers {
     }
 
     /// `set_cpu_itimer`: run for `value` from `now`, or stop for 0. Returns
-    /// what [`Self::itimer`] would have.
+    /// what the timer was.
     pub(crate) fn set_itimer(
         &self,
         which: Which,
@@ -169,7 +179,7 @@ impl CpuTimers {
         let mut queues = self.queues.lock();
         let closed = queues.closed;
         let itimer = &mut queues.itimers[which as usize];
-        let old = itimer.left(now);
+        let old = itimer.replaced(now);
         itimer.interval = interval;
         // A tick more, as in Linux: its clocks count whole ticks, and a
         // program may compare what `getitimer` reports with that.

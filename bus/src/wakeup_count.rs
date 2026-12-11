@@ -5,7 +5,8 @@
 //! The system-wide wakeup event count behind `/sys/power/wakeup_count`:
 //! Linux `drivers/base/power/wakeup.c` (`combined_event_count`,
 //! `split_counters`, `pm_get_wakeup_count`, `pm_save_wakeup_count`,
-//! `pm_wakeup_pending`).
+//! `pm_wakeup_pending`), and the `pm_abort_suspend` count of hard events, which
+//! end a suspend whether or not anyone saved the event count.
 //!
 //! Linux packs two counters into one atomic: the registered events (a
 //! wakeup source's activation that has ended, `wakeup_source_deactivate`)
@@ -23,7 +24,7 @@
 //! `/sys/power/wakeup_count` read waits on ([`arm_wait`]) until no event is
 //! in progress.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use core::task::Waker;
 
 use narf_lib::readiness::WaitQueue;
@@ -106,19 +107,50 @@ pub fn pm_save_wakeup_count(count: u32) -> bool {
     crate::wakeup::events_check_enabled()
 }
 
-/// `pm_wakeup_pending()`: with the check armed by
-/// [`pm_save_wakeup_count`], whether a wakeup event was registered since,
-/// or one is in progress; such an event aborts the sleep transition and
-/// disarms the check.
+/// `pm_wakeup_pending()`: whether a wakeup ends the sleep transition.
+///
+/// With the check armed by [`pm_save_wakeup_count`], that is an event
+/// registered since, or one in progress, which also disarms the check. Armed or
+/// not, it is a [`pm_system_wakeup`] since the last [`pm_wakeup_clear`].
 pub fn pm_wakeup_pending() -> bool {
-    let saved = EVENTS_LOCK.lock();
-    if !crate::wakeup::events_check_enabled() {
-        return false;
+    let events = {
+        let saved = EVENTS_LOCK.lock();
+        crate::wakeup::events_check_enabled() && {
+            let (registered, in_progress) = split_counters();
+            let pending = registered != *saved || in_progress > 0;
+            crate::wakeup::set_events_check_enabled(!pending);
+            pending
+        }
+    };
+    events || ABORT_SUSPEND.load(Ordering::SeqCst) > 0
+}
+
+/// `pm_abort_suspend`.
+static ABORT_SUSPEND: AtomicU32 = AtomicU32::new(0);
+/// The `fn()` of [`set_s2idle_wake`], or 0.
+static S2IDLE_WAKE: AtomicUsize = AtomicUsize::new(0);
+
+/// What ends suspend-to-idle for [`pm_system_wakeup`] (`s2idle_wake`). It runs
+/// in interrupt context.
+pub fn set_s2idle_wake(wake: fn()) {
+    S2IDLE_WAKE.store(wake as usize, Ordering::Release);
+}
+
+/// `pm_system_wakeup()`: end the suspend in progress, or the sleep.
+pub fn pm_system_wakeup() {
+    ABORT_SUSPEND.fetch_add(1, Ordering::SeqCst);
+    let wake = S2IDLE_WAKE.load(Ordering::Acquire);
+    if wake != 0 {
+        // SAFETY: only `set_s2idle_wake` stores here, and it stores a `fn()`.
+        let wake: fn() = unsafe { core::mem::transmute::<usize, fn()>(wake) };
+        wake();
     }
-    let (registered, in_progress) = split_counters();
-    let pending = registered != *saved || in_progress > 0;
-    crate::wakeup::set_events_check_enabled(!pending);
-    pending
+}
+
+/// `pm_wakeup_clear(0)`: a new suspend begins, which the earlier
+/// [`pm_system_wakeup`]s do not end.
+pub fn pm_wakeup_clear() {
+    ABORT_SUSPEND.store(0, Ordering::SeqCst);
 }
 
 #[cfg(feature = "kernel-test")]

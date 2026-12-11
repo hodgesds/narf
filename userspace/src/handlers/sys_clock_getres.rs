@@ -57,7 +57,7 @@ pub(crate) fn sys_clock_getres(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
-    if !clock_id_supported(id) {
+    if !clock_id_supported(clock_to_read(id)) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }

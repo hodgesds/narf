@@ -7225,8 +7225,24 @@ const CLOCK_MONOTONIC_RAW: u64 = 4;
 const CLOCK_REALTIME_COARSE: u64 = 5;
 const CLOCK_MONOTONIC_COARSE: u64 = 6;
 const CLOCK_BOOTTIME: u64 = 7;
+const CLOCK_REALTIME_ALARM: u64 = 8;
+const CLOCK_BOOTTIME_ALARM: u64 = 9;
 // CLOCK_REALTIME plus the offset that `ADJ_TAI` sets.
 const CLOCK_TAI: u64 = 11;
+
+/// The clock that `clock_gettime` and `clock_getres` answer for the `clockid_t`
+/// (an `int`) in `raw`. An alarm clock has the time and the resolution of the
+/// clock it is based on (`alarm_clock_get_timespec`, `alarm_clock_getres`), if
+/// there is an RTC that can wake the machine for it. Otherwise it stays the id
+/// that [`clock_id_supported`] does not know: -EINVAL.
+fn clock_to_read(raw: u64) -> u64 {
+    let rtcdev = narf_filesystem::rtc_class::alarmtimer_rtcdev;
+    match u64::from(raw as u32) {
+        CLOCK_REALTIME_ALARM if rtcdev() => CLOCK_REALTIME,
+        CLOCK_BOOTTIME_ALARM if rtcdev() => CLOCK_BOOTTIME,
+        id => id,
+    }
+}
 
 /// The clock ids this kernel can actually answer — the single list behind
 /// both `clock_gettime` and `clock_getres`.
@@ -7238,9 +7254,10 @@ const CLOCK_TAI: u64 = 11;
 /// `invalid_op()` — value 0, i.e. success on the Linux ABI — with the
 /// caller's `struct timespec` left untouched.
 ///
-/// Ids outside this set (the ALARM clocks, and the negative dynamic-clock ids
-/// that address a PTP device) are -EINVAL, which is what `clockid_to_kclock`
-/// returning NULL produces in `kernel/time/posix-timers.c`.
+/// Ids outside this set (the negative dynamic-clock ids that address a PTP
+/// device) are -EINVAL, which is what `clockid_to_kclock` returning NULL
+/// produces in `kernel/time/posix-timers.c`. The alarm clocks are answered as
+/// other clocks ([`clock_to_read`]).
 fn clock_id_supported(id: u64) -> bool {
     matches!(
         id,
@@ -12532,11 +12549,7 @@ fn futex_timeout_deadline(
         return Ok(Some(monotonic_now.saturating_add(requested)));
     }
     if !realtime {
-        // An absolute CLOCK_MONOTONIC timeout is in the steered clock the
-        // program reads; the wait runs on the kernel's counter clock.
-        let lead = i128::from(narf_scheduler::narf_time::steer::offset_ns());
-        let deadline = (i128::from(requested) - lead).clamp(0, i128::from(u64::MAX)) as u64;
-        return Ok(Some(deadline));
+        return Ok(Some(requested));
     }
     let wall_now = narf_scheduler::narf_time::now_wall().as_nanos();
     let remaining = i128::from(requested).saturating_sub(wall_now);

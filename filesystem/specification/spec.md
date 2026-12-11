@@ -366,6 +366,20 @@ driver registers alarm hardware with
 `rtc_class::register_hardware(Arc<dyn RtcHardware>)`; without one the alarm
 ioctls fail EINVAL and `wakealarm` is absent, as without
 `RTC_FEATURE_ALARM`. `offset` is not published (no `set_offset`).
+`RtcHardware::can_wake` is `device_can_wakeup` of the RTC's parent and
+`RtcHardware::alarm_offset_max` how many seconds ahead its alarm reaches.
+
+The alarm timers have a timer of their own on the same alarm (`rtctimer` in
+`kernel/time/alarmtimer.c`). `rtc_class::alarmtimer_rtcdev()` is whether there
+is an RTC that can wake the machine, which decides whether CLOCK_REALTIME_ALARM
+and CLOCK_BOOTTIME_ALARM exist. `alarmtimer_start(min_ns)` programs it
+(`rtc_timer_start`), rounded up to a second and bounded by `alarm_offset_max`
+(`rtc_bound_alarmtime`), and `alarmtimer_cancel()` takes it back. Its expiry
+raises no event for `/dev/rtc0`. `sysfs::add_alarmtimer_device(name)` publishes
+the `alarmtimer` platform device below `rtc0`, with its bus, driver and
+`power/wakeup*` entries, and `sysfs::add_rtc_device(name)` the RTC's own below
+`devices/platform`, behind the `rtc0/device` link (where rtcwake reads
+`power/wakeup`).
 
 `sysfs::register_provider(SysfsProvider)` registers a named boot population
 callback. `populate_all()` snapshots callbacks and invokes them without its

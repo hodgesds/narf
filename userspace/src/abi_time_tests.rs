@@ -815,7 +815,6 @@ kernel_test_in!("syscall_abi", smoke_abi_time_nanosleep_neg);
 const CLOCK_MONOTONIC_RAW: u64 = 4;
 const CLOCK_BOOTTIME: u64 = 7;
 const CLOCK_REALTIME_ALARM: u64 = 8;
-const CLOCK_BOOTTIME_ALARM: u64 = 9;
 const CLOCK_TABLE_HOLE: u64 = 10;
 
 // `sigev_notify` values. THREAD_ID is a modifier ORed onto SIGEV_SIGNAL,
@@ -1043,9 +1042,8 @@ kernel_test_in!(
 /// `do_timer_create`: `if (!kc->timer_create) return -EOPNOTSUPP;`.
 /// CLOCK_MONOTONIC_RAW and the _COARSE clocks are real clocks with no
 /// timer support — NARF used to *accept* MONOTONIC_RAW and hand back a
-/// timer Linux would have refused. The alarm clocks have timers only where an
-/// RTC can wake the machine (`alarm_timer_create`), and a clock named by a file
-/// descriptor has none (`clock_posix_dynamic`).
+/// timer Linux would have refused. A clock named by a file descriptor has none
+/// either (`clock_posix_dynamic`).
 fn smoke_abi_time_timer_create_no_timer_clock_eopnotsupp() -> TestResult {
     with_setup(|| {
         let mut id = [0u64; 1];
@@ -1054,8 +1052,6 @@ fn smoke_abi_time_timer_create_no_timer_clock_eopnotsupp() -> TestResult {
             CLOCK_MONOTONIC_RAW,
             CLOCK_REALTIME_COARSE,
             CLOCK_MONOTONIC_COARSE,
-            CLOCK_REALTIME_ALARM,
-            CLOCK_BOOTTIME_ALARM,
             (!3i64 << 3 | 3) as u64, // FD_TO_CLOCKID(3)
         ] {
             if call(Syscall::TimerCreate.raw(), a2(clk, 0, out)) != Some(EOPNOTSUPP) {
@@ -1709,8 +1705,6 @@ fn smoke_abi_time_timerfd_create_neg() -> TestResult {
         const CLOCK_REALTIME: u64 = 0;
         const CLOCK_MONOTONIC: u64 = 1;
         const CLOCK_BOOTTIME: u64 = 7;
-        const CLOCK_REALTIME_ALARM: u64 = 8;
-        const CLOCK_BOOTTIME_ALARM: u64 = 9;
         const TFD_CLOEXEC: u64 = 0x80000;
         const TFD_NONBLOCK: u64 = 0o4000;
 
@@ -1746,22 +1740,7 @@ fn smoke_abi_time_timerfd_create_neg() -> TestResult {
             let _ = call(Syscall::Close.raw(), a0(fd as u64));
         }
 
-        // 4. Alarm clocks without CAP_WAKE_ALARM return -EPERM.
-        for alarm_clock in [CLOCK_REALTIME_ALARM, CLOCK_BOOTTIME_ALARM] {
-            let r = call(Syscall::TimerfdCreate.raw(), a1(alarm_clock, 0));
-            if r != Some(EPERM) {
-                if let Some(fd) = r {
-                    if fd >= 0 {
-                        let _ = call(Syscall::Close.raw(), a0(fd as u64));
-                        continue;
-                    }
-                }
-                return Err(
-                    "timerfd_create with alarm clock without CAP_WAKE_ALARM must return -EPERM",
-                );
-            }
-        }
-
+        // The alarm clocks are in `abi_alarm_clock_tests`.
         Ok(())
     })
 }
@@ -2321,14 +2300,17 @@ kernel_test_in!("syscall_abi", smoke_abi_time_ioprio_default);
 /// pins is not "the errno is wrong" but "the caller was told to read a
 /// timespec that was never written", so the case has to prove the bytes did
 /// not change. CLOCK_REALTIME_ALARM is the realistic instance: a real clock,
-/// which Linux serves only where an RTC can wake the machine. 99 covers the
-/// plainly-unknown id.
+/// which Linux serves only where an RTC can wake the machine, as the one of
+/// this case cannot. 99 covers the plainly-unknown id.
 fn smoke_abi_time_gettime_unknown_clock_is_einval() -> TestResult {
     const SENTINEL: u64 = 0xDEAD_BEEF_F00D_1234;
     with_setup(|| {
         for id in [CLOCK_REALTIME_ALARM, 99, CLOCK_TABLE_HOLE] {
             let mut ts = [SENTINEL; 2];
-            let r = call_raw(Syscall::ClockGetTime.raw(), a1(id, ts.as_mut_ptr() as u64));
+            let args = a1(id, ts.as_mut_ptr() as u64);
+            let r = crate::abi_alarm_clock_tests::with_rtc(false, || {
+                call_raw(Syscall::ClockGetTime.raw(), args)
+            });
             match r.value as i64 {
                 v if v == EINVAL => {}
                 0 => return Err("clock_gettime on an unsupported clock reported success"),
@@ -3114,7 +3096,7 @@ fn smoke_abi_time_ntp_frequency_steers_monotonic_not_raw() -> TestResult {
             call(Syscall::Adjtimex.raw(), a0(tx.as_mut_ptr() as u64))
         };
         let raw = || clock_gettime_ns(CLOCK_MONOTONIC_RAW);
-        let kernel = || Some(i128::from(narf_scheduler::narf_time::monotonic_ns()));
+        let kernel = || Some(i128::from(narf_scheduler::narf_time::local_clock()));
         if set_freq(500 << 16).is_none() {
             return Err("adjtimex(ADJ_FREQUENCY) failed");
         }
@@ -3175,4 +3157,94 @@ fn smoke_abi_time_ntp_frequency_steers_monotonic_not_raw() -> TestResult {
 kernel_test_in!(
     "syscall_abi/clock-steer",
     smoke_abi_time_ntp_frequency_steers_monotonic_not_raw
+);
+
+/// Every wait takes its time of CLOCK_MONOTONIC, whatever rate NTP gives that
+/// clock: all Linux hrtimers run on `ktime_get`. NARF measured relative sleeps,
+/// ITIMER_REAL and the timeouts of `poll` and `futex` with the counter, so that
+/// with the clock 10% slow they ended when a tenth of their time was left.
+fn smoke_abi_time_waits_follow_the_steered_clock() -> TestResult {
+    const NAP: u64 = 20_000_000;
+    const LIMIT: u64 = 10_000_000_000;
+    let nap = [0u64, NAP];
+    let one_shot = [0u64, 0, 0, NAP];
+    let set_tick = |usec: u64| {
+        let mut tx = [0u64; TX_WORDS];
+        tx[TX_MODES] = ADJ_TICK;
+        tx[TX_TICK] = usec;
+        call(Syscall::Adjtimex.raw(), a0(tx.as_mut_ptr() as u64)).is_some_and(|ret| ret >= 0)
+    };
+    let sleep = |clock: u64| {
+        let args = a3(clock, 0, nap.as_ptr() as u64, 0);
+        call(Syscall::ClockNanosleep.raw(), args) == Some(0)
+    };
+    let timer = || {
+        let Ok(id) = make_timer() else { return false };
+        let args = a3(id, 0, one_shot.as_ptr() as u64, 0);
+        call(Syscall::TimerSettime.raw(), args) == Some(0)
+            && let_timers_run(LIMIT, timer_signal_pending)
+            && take_timer_signal()
+    };
+    let timerfd = || {
+        let Ok(fd) = make_timerfd() else { return false };
+        let args = a3(fd, 0, one_shot.as_ptr() as u64, 0);
+        let mut pollfd = [fd as u32, 1]; // POLLIN
+        let pollfd = pollfd.as_mut_ptr() as u64;
+        call(Syscall::TimerfdSettime.raw(), args) == Some(0)
+            && let_timers_run(LIMIT, || {
+                call(Syscall::Poll.raw(), a2(pollfd, 1, 0)) == Some(1)
+            })
+    };
+    let itimer_real = || {
+        let new = [0u64, 0, 0, NAP / 1000];
+        call(Syscall::Setitimer.raw(), a2(0, new.as_ptr() as u64, 0)) == Some(0)
+            && let_timers_run(LIMIT, timer_signal_pending)
+            && take_timer_signal()
+    };
+    with_setup(|| {
+        let waits: [(&dyn Fn() -> bool, &str); 7] = [
+            (
+                &|| sleep(CLOCK_MONOTONIC),
+                "clock_nanosleep(CLOCK_MONOTONIC)",
+            ),
+            (&|| sleep(CLOCK_REALTIME), "clock_nanosleep(CLOCK_REALTIME)"),
+            (&|| sleep(CLOCK_BOOTTIME), "clock_nanosleep(CLOCK_BOOTTIME)"),
+            (
+                &|| call(Syscall::Poll.raw(), a2(0, 0, NAP / 1_000_000)) == Some(0),
+                "poll",
+            ),
+            (&timer, "timer_settime"),
+            (&timerfd, "timerfd_settime"),
+            (&itimer_real, "setitimer(ITIMER_REAL)"),
+        ];
+        if !set_tick(9_000) {
+            return Err("adjtimex(ADJ_TICK) failed");
+        }
+        let mut bad = None;
+        for (wait, what) in waits {
+            let now = || clock_gettime_ns(CLOCK_MONOTONIC).unwrap_or(0);
+            let start = now();
+            let waited = wait();
+            let took = now() - start;
+            if !waited || took < i128::from(NAP) {
+                bad = Some((what, waited, took));
+                break;
+            }
+        }
+        if !set_tick(DEFAULT_TICK_USEC as u64) {
+            return Err("restoring the tick failed");
+        }
+        let Some((what, waited, took)) = bad else {
+            return Ok(());
+        };
+        let msg = alloc::format!(
+            "{what}: {} after {took} of {NAP} ns of CLOCK_MONOTONIC",
+            if waited { "ended" } else { "failed" }
+        );
+        Err(alloc::boxed::Box::leak(msg.into_boxed_str()))
+    })
+}
+kernel_test_in!(
+    "syscall_abi/clock-steer",
+    smoke_abi_time_waits_follow_the_steered_clock
 );

@@ -57,7 +57,8 @@ pub(crate) fn sys_clock_gettime(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
-    let (sec, nsec) = match id {
+    let clock = clock_to_read(id);
+    let (sec, nsec) = match clock {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => {
             let w = narf_scheduler::narf_time::now_wall();
             (w.secs, w.nanos as i64)
@@ -70,25 +71,24 @@ pub(crate) fn sys_clock_gettime(ctx: &mut dyn TrapContext) {
         }
         // `tk->tkr_mono`: the NTP-steered clock.
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE => {
-            let ns: u64 = narf_scheduler::narf_time::steer::monotonic_ns();
+            let ns: u64 = narf_scheduler::narf_time::monotonic_ns();
             ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
         }
         // `tk->tkr_raw`: the counter at its own rate, never steered.
         CLOCK_MONOTONIC_RAW => {
-            let ns: u64 = narf_scheduler::narf_time::monotonic_ns();
+            let ns: u64 = narf_scheduler::narf_time::local_clock();
             ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
         }
         // CLOCK_BOOTTIME counts time spent suspended (`offs_boot`).
         CLOCK_BOOTTIME => {
-            let ns: u64 = narf_scheduler::narf_time::steer::monotonic_ns()
-                .saturating_add(narf_scheduler::narf_time::boot_offset_ns());
+            let ns: u64 = narf_scheduler::narf_time::boottime_ns();
             ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
         }
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
             // `posix_cpu_clock_get` on CPUCLOCK_SCHED: the thread's, or the
             // whole thread group's, on-CPU time including the open span.
             let task = current_task_id();
-            let ns = if id == CLOCK_THREAD_CPUTIME_ID {
+            let ns = if clock == CLOCK_THREAD_CPUTIME_ID {
                 thread_cpu_times(task)
             } else {
                 process_cpu_times(task)

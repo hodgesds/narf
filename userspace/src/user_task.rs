@@ -80,39 +80,30 @@ pub const SYSCALL_RESTART_RESTARTBLOCK: u32 = 2;
 /// Linux's initial `timer_slack_ns` (50 µs, `init_task`).
 pub const DEFAULT_TIMER_SLACK_NS: u64 = 50_000;
 
-/// `schedule_hrtimeout_range`: arm (or re-arm) a park's hrtimer sleeper for
-/// absolute monotonic `expires_ns` with `slack_ns` range. The sleeper is
-/// queued on the calling CPU's base and wakes `waker` by reference at expiry.
+/// `schedule_hrtimeout_range_clock`: arm (or re-arm) the hrtimer sleeper of a
+/// park on `clock` until `expires_ns` there. `deadline_ns` is the park's
+/// monotonic deadline, which its slack goes by; an alarm has none
+/// (`alarm_start`). The sleeper is queued on the calling CPU's base and wakes
+/// `waker` by reference at expiry.
 fn arm_park_timer(
     handle: &mut Option<narf_scheduler::narf_time::hrtimer::SleepHandle>,
-    expires_ns: u64,
-    slack_ns: u64,
-    waker: &core::task::Waker,
-) {
-    arm_park_timer_on(
-        handle,
-        narf_scheduler::narf_time::hrtimer::ClockId::Monotonic,
-        expires_ns,
-        slack_ns,
-        waker,
-    );
-}
-
-/// [`arm_park_timer`] on a named clock's base (`expires_ns` in that clock).
-fn arm_park_timer_on(
-    handle: &mut Option<narf_scheduler::narf_time::hrtimer::SleepHandle>,
-    clock: narf_scheduler::narf_time::hrtimer::ClockId,
-    expires_ns: u64,
-    slack_ns: u64,
+    uc: &UserTaskCtx,
+    (clock, expires_ns, deadline_ns): (narf_scheduler::narf_time::hrtimer::ClockId, u64, u64),
     waker: &core::task::Waker,
 ) {
     use narf_scheduler::narf_time::hrtimer::{HrtimerMode, SleepHandle};
-    if handle.as_ref().is_some_and(|h| h.timer().clock() != clock) {
-        // A sleeper's clock is fixed at setup; a park on another clock gets
-        // a fresh one (the old one is cancelled as it drops).
+    let alarm = uc.park_is_alarm(clock);
+    let fits = |h: &SleepHandle| h.timer().clock() == clock && h.timer().is_alarm() == alarm;
+    if !handle.as_ref().is_some_and(fits) {
+        // A sleeper's kind is fixed at setup; a park of another kind gets a
+        // fresh one (the old one is cancelled as it drops).
         *handle = None;
     }
-    let h = handle.get_or_insert_with(|| SleepHandle::new(clock));
+    let h = handle.get_or_insert_with(|| match alarm {
+        true => SleepHandle::new_alarm(clock),
+        false => SleepHandle::new(clock),
+    });
+    let slack_ns = if alarm { 0 } else { uc.park_slack(deadline_ns) };
     h.start(expires_ns, slack_ns, HrtimerMode::ABS, waker);
 }
 
@@ -120,7 +111,7 @@ fn arm_park_timer_on(
 /// `expires_ns` on `clock` (`clock_nanosleep`, `FUTEX_CLOCK_REALTIME` waits).
 /// The park then runs its timer on that clock's base, so a step of the clock
 /// (`clock_was_set`) moves it, as in Linux. [`ClockId::Monotonic`] is the
-/// clock of every park deadline, and nothing moves it.
+/// clock of every other park deadline, and no step moves it.
 ///
 /// [`ClockId::Monotonic`]: narf_scheduler::narf_time::hrtimer::ClockId::Monotonic
 pub(crate) fn note_clock_park(
@@ -129,11 +120,38 @@ pub(crate) fn note_clock_park(
     mono_deadline_ns: u64,
     expires_ns: u64,
 ) {
+    uc.sleep_alarm.store(false, Ordering::Release);
     uc.sleep_clock.store(clock as u32, Ordering::Release);
     uc.sleep_clock_expires_ns
         .store(expires_ns, Ordering::Release);
     uc.sleep_clock_mono_ns
         .store(mono_deadline_ns, Ordering::Release);
+}
+
+/// [`note_clock_park`] for a sleep on the alarm clock of `clock`
+/// (`alarmtimer_do_nsleep`): a suspended machine wakes for its end.
+pub(crate) fn note_alarm_park(
+    uc: &UserTaskCtx,
+    clock: narf_scheduler::narf_time::hrtimer::ClockId,
+    mono_deadline_ns: u64,
+    expires_ns: u64,
+) {
+    note_clock_park(uc, clock, mono_deadline_ns, expires_ns);
+    uc.sleep_alarm.store(true, Ordering::Release);
+}
+
+/// `alarmtimer_do_nsleep`'s `if (freezing(current)) alarmtimer_freezerset()`:
+/// the freezer takes the task out of its park. If that was a sleep on an alarm
+/// clock, the suspend about to happen must end in time for it.
+fn note_frozen_park(uc: &UserTaskCtx) {
+    let deadline = uc.sleep_deadline_ns.load(Ordering::Acquire);
+    if deadline == 0 {
+        return;
+    }
+    let (clock, expires, _) = park_timer_target(uc, deadline);
+    if uc.park_is_alarm(clock) {
+        narf_scheduler::narf_time::alarmtimer::freezerset(clock, expires);
+    }
 }
 
 /// The clock and expiry a park with deadline `deadline` (monotonic ns) runs
@@ -149,21 +167,15 @@ fn park_timer_target(
     park_timer_target_at(uc, deadline, |clock| clock_base_offset(clock as usize))
 }
 
-/// [`park_timer_target`] with each clock's lead over the kernel's counter
-/// clock given in ns, so that an expiry's counter-clock deadline is `expiry -
-/// lead`.
+/// [`park_timer_target`] with each clock's lead over CLOCK_MONOTONIC given in
+/// ns, so that an expiry's monotonic deadline is `expiry - lead`.
 fn park_timer_target_at(
     uc: &UserTaskCtx,
     deadline: u64,
     lead: impl Fn(narf_scheduler::narf_time::hrtimer::ClockId) -> i64,
 ) -> (narf_scheduler::narf_time::hrtimer::ClockId, u64, u64) {
     use narf_scheduler::narf_time::hrtimer::ClockId;
-    const CLOCKS: [ClockId; 4] = [
-        ClockId::Realtime,
-        ClockId::Boottime,
-        ClockId::Tai,
-        ClockId::MonotonicSteered,
-    ];
+    const CLOCKS: [ClockId; 3] = [ClockId::Realtime, ClockId::Boottime, ClockId::Tai];
     let stored = uc.sleep_clock.load(Ordering::Acquire);
     let clock = CLOCKS.into_iter().find(|&clock| clock as u32 == stored);
     let expires = uc.sleep_clock_expires_ns.load(Ordering::Acquire);
@@ -238,6 +250,8 @@ pub struct UserTaskCtx {
     pub sleep_clock_mono_ns: AtomicU64,
     /// The `hrtimer::ClockId` of `sleep_clock_expires_ns`.
     pub sleep_clock: AtomicU32,
+    /// The park is a sleep on that clock's alarm clock (`note_alarm_park`).
+    pub sleep_alarm: AtomicBool,
     /// Set true by `sys_epoll_wait`/`sys_poll` while parked so the
     /// poll routine registers this task's waker in the net-readiness
     /// table (`crate::handlers::register_io_waiter`). When inbound TCP
@@ -1030,6 +1044,7 @@ impl UserTaskCtx {
             field.store(0, Ordering::Release);
         }
         for field in [
+            &self.sleep_alarm,
             &self.net_io_wait,
             &self.durable_io_wait,
             &self.sem_wait_pending,
@@ -1107,6 +1122,13 @@ impl UserTaskCtx {
         }
     }
 
+    /// Whether a park that [`park_timer_target`] puts on `clock` is a sleep on
+    /// that clock's alarm clock.
+    fn park_is_alarm(&self, clock: narf_scheduler::narf_time::hrtimer::ClockId) -> bool {
+        clock != narf_scheduler::narf_time::hrtimer::ClockId::Monotonic
+            && self.sleep_alarm.load(Ordering::Acquire)
+    }
+
     /// Construct a fresh context with all state zeroed.
     pub fn new() -> Self {
         Self {
@@ -1121,6 +1143,7 @@ impl UserTaskCtx {
             sleep_clock_expires_ns: AtomicU64::new(0),
             sleep_clock_mono_ns: AtomicU64::new(0),
             sleep_clock: AtomicU32::new(0),
+            sleep_alarm: AtomicBool::new(false),
             net_io_wait: AtomicBool::new(false),
             durable_io_wait: AtomicBool::new(false),
             sem_wait_pending: AtomicBool::new(false),
@@ -1533,7 +1556,10 @@ mod current_user_task_source_tests {
 
 #[cfg(feature = "kernel-test")]
 mod realtime_park_tests {
-    use super::{note_clock_park, park_timer_target, park_timer_target_at, UserTaskCtx};
+    use super::{
+        arm_park_timer, note_alarm_park, note_clock_park, note_frozen_park, park_timer_target,
+        park_timer_target_at, UserTaskCtx,
+    };
     use core::sync::atomic::Ordering;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_scheduler::narf_time::hrtimer::{clock_base_offset, ClockId};
@@ -1545,23 +1571,13 @@ mod realtime_park_tests {
     /// Linux's hrtimer sleeper on that base does. A monotonic park is untouched
     /// by any.
     ///
-    /// The exact checks give each clock's lead explicitly. The live lead
-    /// includes the NTP-steered clock's offset from the counter, which is not
-    /// constant between two reads: the steered clock is re-anchored every
-    /// second and rounds to whole nanoseconds, and a slew moves it. The test
-    /// used to compare two live reads for equality and failed whenever they
-    /// differed by a nanosecond.
+    /// The exact checks give each clock's lead explicitly.
     fn smoke_realtime_park_follows_clock_step() -> TestResult {
         const STEP: i64 = 5_000_000_000;
         let uc = UserTaskCtx::new();
         let now = narf_scheduler::narf_time::monotonic_ns();
         let lead = |clock: ClockId| 1_000_000_000_000 * (clock as i64);
-        for clock in [
-            ClockId::Realtime,
-            ClockId::Boottime,
-            ClockId::Tai,
-            ClockId::MonotonicSteered,
-        ] {
+        for clock in [ClockId::Realtime, ClockId::Boottime, ClockId::Tai] {
             let mono = now + 60_000_000_000;
             let expires = mono + lead(clock) as u64;
             note_clock_park(&uc, clock, mono, expires);
@@ -1595,8 +1611,7 @@ mod realtime_park_tests {
         }
 
         // The live path reads the wall offset a settimeofday sets: a +5 s
-        // step moves the park 5 s nearer (give or take what the steered
-        // clock moved between the reads — well under a millisecond).
+        // step moves the park 5 s nearer.
         let mono = now + 60_000_000_000;
         let realtime = mono.saturating_add_signed(clock_base_offset(ClockId::Realtime as usize));
         note_clock_park(&uc, ClockId::Realtime, mono, realtime);
@@ -1612,13 +1627,67 @@ mod realtime_park_tests {
             || after.0 != ClockId::Realtime
             || after.1 != realtime
             || stored != after.2
-            || (moved - i128::from(STEP)).abs() > 1_000_000
+            || moved != i128::from(STEP)
         {
             return TestResult::Fail("a settimeofday step did not move a live REALTIME park");
         }
         TestResult::Pass
     }
     kernel_test_in!("userspace/process", smoke_realtime_park_follows_clock_step);
+
+    /// The timer of a sleep on an alarm clock is an alarm timer, so that a
+    /// suspended machine wakes for it. If the freezer takes the sleeper first,
+    /// the next suspend still hears when it was due (`alarmtimer_freezerset`).
+    /// A park that follows on the same thread is an ordinary one again.
+    fn smoke_alarm_park_wakes_a_suspended_machine() -> TestResult {
+        use narf_scheduler::narf_time::alarmtimer::take_soonest;
+        const MINUTE: u64 = 60_000_000_000;
+        const SECOND: i64 = 1_000_000_000;
+        let uc = UserTaskCtx::new();
+        let mut handle = None;
+        let due = |after: Option<i64>| {
+            after.is_some_and(|ns| ns <= MINUTE as i64 && ns > MINUTE as i64 - SECOND)
+        };
+        // Whatever an earlier freeze left.
+        let _ = take_soonest();
+        for clock in [ClockId::Realtime, ClockId::Boottime] {
+            let park = |note: fn(&UserTaskCtx, ClockId, u64, u64)| {
+                let mono = narf_scheduler::narf_time::monotonic_ns() + MINUTE;
+                let lead = clock_base_offset(clock as usize);
+                note(&uc, clock, mono, mono.saturating_add_signed(lead));
+                uc.sleep_deadline_ns.store(mono, Ordering::Release);
+                park_timer_target(&uc, mono)
+            };
+            let target = park(note_alarm_park);
+            arm_park_timer(&mut handle, &uc, target, core::task::Waker::noop());
+            let queued = take_soonest();
+            // `SleepHandle`'s drop cancels it, as the end of the park does.
+            handle = None;
+            if target.0 != clock || !due(queued) || take_soonest().is_some() {
+                return TestResult::Fail("an alarm sleep is no alarm timer while it waits");
+            }
+            note_frozen_park(&uc);
+            if !due(take_soonest()) {
+                return TestResult::Fail("a frozen alarm sleep does not count for the suspend");
+            }
+
+            let target = park(note_clock_park);
+            arm_park_timer(&mut handle, &uc, target, core::task::Waker::noop());
+            note_frozen_park(&uc);
+            let other = take_soonest();
+            handle = None;
+            uc.sleep_deadline_ns.store(0, Ordering::Release);
+            note_frozen_park(&uc);
+            if other.is_some() || take_soonest().is_some() {
+                return TestResult::Fail("an ordinary sleep would wake a suspended machine");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/process",
+        smoke_alarm_park_wakes_a_suspended_machine
+    );
 }
 
 // ── Per-task-own-stack syscall park ─────────────────────────────────
@@ -1980,24 +2049,13 @@ fn park_should_block(
             // deadline; infinite parks with a durable condition arm no timer and
             // rely purely on their io/futex/signal/per-fd Readiness waker.
             //
-            // The wheel deadline is ABSOLUTE TSC cycles compared against
-            // `now_cycles()` in `fire_due`. `deadline`/`now` are absolute
-            // monotonic NANOSECONDS (from `monotonic_ns()` = `cycles_to_ns`).
-            // Convert with `ns_to_cycles` — the PRECISE mult-shift inverse of
-            // that `cycles_to_ns` — NOT `* cycles_per_ns()`: the latter is a
-            // truncated-integer rate that rounds the wrong way, putting the
-            // deadline far in the future so a pure-deadline park (a blocking
-            // `accept()` with no io/futex waker) NEVER fires and the task
-            // strands. This only bit the own-stack park path; the longjmp
-            // `UserTaskFuture::poll` already used `ns_to_cycles`.
             // No lost-wake backstop: an infinite `net_io_wait` park now arms NO
             // fallback timer because its check→register race is closed above
             // (targeted latch + generation compare / epoll ready-list re-check).
-            let fire_ns = deadline;
             // An infinite park with a durable condition waker needs no timer
             // slot. Registering an inert u64::MAX entry still takes the global
             // wheel lock on every park and cancel, serializing unrelated CPUs.
-            if fire_ns == u64::MAX {
+            if deadline == u64::MAX {
                 if uc.net_io_wait.load(Ordering::Acquire) {
                     #[cfg(feature = "syscall-trace")]
                     crate::syscall::syscall_trace_account_park(
@@ -2012,12 +2070,8 @@ fn park_should_block(
             // `select_estimate_accuracy`. Re-arming the same sleeper on every
             // park keeps its expiry current (a futex park broken by its gen
             // guard re-parks here with a new deadline).
-            let slack = uc.park_slack(deadline);
-            if park_clock == narf_scheduler::narf_time::hrtimer::ClockId::Monotonic {
-                arm_park_timer(sleep_handle, fire_ns, slack, waker);
-            } else {
-                arm_park_timer_on(sleep_handle, park_clock, park_expiry, slack, waker);
-            }
+            let target = (park_clock, park_expiry, deadline);
+            arm_park_timer(sleep_handle, uc, target, waker);
             if uc.net_io_wait.load(Ordering::Acquire) {
                 #[cfg(feature = "syscall-trace")]
                 crate::syscall::syscall_trace_account_park(
@@ -2090,8 +2144,6 @@ fn park_should_block(
         // THIS non-durable mechanism. NOTE: this is NOT the task #32 poll/ppoll
         // backstop (deleted): that guarded per-fd `Readiness` parks, which are
         // now durable; the byte-waker slot is not, so its net stays.
-        // Convert via `ns_to_cycles` (precise inverse of `cycles_to_ns`), NOT
-        // `* cycles_per_ns()` — see the deadline-park note above.
         // A coarse backstop that is almost always cancelled by the byte
         // arriving first: a timer-wheel timeout (`schedule_timeout`), not an
         // hrtimer, as Linux uses for such waits. Not deferrable: it exists
@@ -2279,6 +2331,8 @@ pub(crate) fn refrigerator(uctx: *mut UserTaskCtx) {
     if !narf_power::freezer::freezing() {
         return;
     }
+    // SAFETY: the current task's poller-pinned context; atomic fields only.
+    note_frozen_park(unsafe { &*uctx });
     let task = crate::handlers::current_task_id();
     loop {
         let Some(waker) = narf_scheduler::stackful::current_stackful_waker() else {
@@ -2837,6 +2891,7 @@ pub fn install_user_task_hooks() {
     install_exit_hook(user_task_exit_hook);
     install_execve_hook(user_task_execve_hook);
     install_freezer_hooks();
+    crate::io_mux::install_clock_was_set_hook();
     // CPU time needs no hook: the scheduler's `cputime` accounting follows
     // the trap boundary and every switch of the own-stack continuation.
     narf_scheduler::stackful::set_user_perf_switch_hook(crate::perf_event::on_task_switch);
@@ -3239,6 +3294,7 @@ impl core::future::Future for UserTaskFuture {
         // `cx.waker()`; under own-stack this is the first entry only, and
         // the park loops' `refrigerator` holds the task after that.
         if narf_power::freezer::try_to_freeze(crate::handlers::current_task_id(), cx.waker()) {
+            note_frozen_park(&this.task.uctx);
             return core::task::Poll::Pending;
         }
         if park_while_stopped(cx.waker()) {
@@ -3488,19 +3544,8 @@ impl core::future::Future for UserTaskFuture {
                 // wheel at its REAL deadline. No lost-wake clamp — the io-waiter
                 // fires a durable wake that normally revives us long before the
                 // timeout, and the check→register race is closed above.
-                let fire_ns = deadline;
-                let slack = this.task.uctx.park_slack(deadline);
-                if park_clock == narf_scheduler::narf_time::hrtimer::ClockId::Monotonic {
-                    arm_park_timer(&mut this.sleep_handle, fire_ns, slack, cx.waker());
-                } else {
-                    arm_park_timer_on(
-                        &mut this.sleep_handle,
-                        park_clock,
-                        park_expiry,
-                        slack,
-                        cx.waker(),
-                    );
-                }
+                let target = (park_clock, park_expiry, deadline);
+                arm_park_timer(&mut this.sleep_handle, &this.task.uctx, target, cx.waker());
                 if !narf_scheduler::narf_time::hrtimer::arm_callback_installed() {
                     // No clockevent programmer: self-wake so the task still
                     // makes progress (degraded, never wedged).
@@ -4252,6 +4297,7 @@ impl core::future::Future for UserTaskFuture {
         // `cx.waker()`; under own-stack this is the first entry only, and
         // the park loops' `refrigerator` holds the task after that.
         if narf_power::freezer::try_to_freeze(crate::handlers::current_task_id(), cx.waker()) {
+            note_frozen_park(&this.task.uctx);
             return core::task::Poll::Pending;
         }
         if park_while_stopped(cx.waker()) {
@@ -4594,6 +4640,7 @@ pub fn install_user_task_hooks() {
     install_exit_hook(user_task_exit_hook);
     install_execve_hook(user_task_execve_hook);
     install_freezer_hooks();
+    crate::io_mux::install_clock_was_set_hook();
     narf_scheduler::stackful::set_user_perf_switch_hook(crate::perf_event::on_task_switch);
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.

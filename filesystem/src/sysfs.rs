@@ -1930,7 +1930,11 @@ fn publish_bindings() {
 /// (`wakeup_sysfs_remove`): `wakeup` (read-write) and the wakeup-source
 /// statistics, each an empty line without a source. As in Linux,
 /// `wakeup_abort_count` shows `wakeup_count`.
-pub fn pm_wakeup_attr_group(kobj: &Arc<Kobject>, device: narf_bus::BusDevice, capable: bool) {
+pub fn pm_wakeup_attr_group(
+    kobj: &Arc<Kobject>,
+    device: narf_bus::wakeup::WakeupDevice,
+    capable: bool,
+) {
     const NAMES: [&str; 9] = [
         "wakeup",
         "wakeup_count",
@@ -1952,17 +1956,17 @@ pub fn pm_wakeup_attr_group(kobj: &Arc<Kobject>, device: narf_bus::BusDevice, ca
     kobject_add_writable_attr(
         &power,
         "wakeup",
-        move || narf_bus::wakeup::wakeup_show(&device),
+        move || narf_bus::wakeup::wakeup_show(device),
         move |buf| {
-            narf_bus::wakeup::wakeup_store(&device, buf).map_err(|_| crate::FsError::InvalidData)
+            narf_bus::wakeup::wakeup_store(device, buf).map_err(|_| crate::FsError::InvalidData)
         },
     );
     fn stat(
-        device: narf_bus::BusDevice,
+        device: narf_bus::wakeup::WakeupDevice,
         f: fn(&narf_bus::wakeup::WakeupStats) -> u64,
     ) -> impl Fn() -> String + Send + Sync + 'static {
         move || {
-            narf_bus::wakeup::wakeup_stats(&device)
+            narf_bus::wakeup::wakeup_stats(device)
                 .map_or_else(|| String::from("\n"), |s| format!("{}\n", f(&s)))
         }
     }
@@ -2016,7 +2020,7 @@ fn pci_wakeup_sysfs_change(device: &narf_bus::BusDevice, capable: bool) {
     else {
         return;
     };
-    pm_wakeup_attr_group(&kobj, *device, capable);
+    pm_wakeup_attr_group(&kobj, device.into(), capable);
 }
 
 /// `/sys/class/wakeup/wakeup<id>` (`drivers/base/power/wakeup_stats.c`
@@ -2025,9 +2029,10 @@ fn pci_wakeup_sysfs_change(device: &narf_bus::BusDevice, capable: bool) {
 /// `wakeup_count`, `expire_count`, `relax_count`, `active_time_ms`,
 /// `total_time_ms`, `max_time_ms`, `last_change_ms` and
 /// `prevent_suspend_time_ms` (0: no autosleep), plus `device` (the PCI
-/// function) and `subsystem` links. NARF keeps the node in the class
+/// function or platform device) and `subsystem` links. NARF keeps the node in the class
 /// directory instead of below the device.
-fn wakeup_class_change(device: &narf_bus::BusDevice, id: u32, add: bool) {
+fn wakeup_class_change(device: narf_bus::wakeup::WakeupDevice, id: u32, add: bool) {
+    use narf_bus::wakeup::WakeupDevice;
     let class = class_register("wakeup");
     let name = format!("wakeup{id}");
     if !add {
@@ -2035,17 +2040,17 @@ fn wakeup_class_change(device: &narf_bus::BusDevice, id: u32, add: bool) {
         return;
     }
     let node = class_device_register(class, &name);
-    let device = *device;
+    node.add_symlink("subsystem", "../../../class/wakeup");
     kobject_add_attr(&node, "name", move || {
-        narf_bus::wakeup::wakeup_source(&device).map_or_else(String::new, |(_, n)| format!("{n}\n"))
+        narf_bus::wakeup::wakeup_source(device).map_or_else(String::new, |(_, n)| format!("{n}\n"))
     });
     fn stat(
-        device: narf_bus::BusDevice,
+        device: WakeupDevice,
         f: fn(&narf_bus::wakeup::WakeupStats, u64) -> u64,
     ) -> impl Fn() -> String + Send + Sync + 'static {
         move || {
             let now = narf_time::monotonic_ns();
-            narf_bus::wakeup::wakeup_stats(&device)
+            narf_bus::wakeup::wakeup_stats(device)
                 .map_or_else(String::new, |s| format!("{}\n", f(&s, now)))
         }
     }
@@ -2095,17 +2100,14 @@ fn wakeup_class_change(device: &narf_bus::BusDevice, id: u32, add: bool) {
         stat(device, |s, _| s.last_time_ns / 1_000_000),
     );
     kobject_add_attr(&node, "prevent_suspend_time_ms", stat(device, |_, _| 0));
-    if let narf_bus::BusKind::Pcie { addr, .. } = device.kind {
-        node.add_symlink(
-            "device",
-            format!(
-                "../../../devices/{}/{}",
-                pci_host_name(addr),
-                pci_slot_name(addr)
-            ),
-        );
-    }
-    node.add_symlink("subsystem", "../../../class/wakeup");
+    let parent = match device {
+        WakeupDevice::Bus(narf_bus::BusAddr::Pcie(addr)) => {
+            format!("devices/{}/{}", pci_host_name(addr), pci_slot_name(addr))
+        }
+        WakeupDevice::Platform(name) => format!("bus/platform/devices/{name}"),
+        WakeupDevice::Bus(_) => return,
+    };
+    node.add_symlink("device", format!("../../../{parent}"));
 }
 
 /// Populate the canonical PCIe sysfs projection from the bus registry.
@@ -2133,7 +2135,7 @@ fn populate_pci(only: Option<narf_bus::BusAddr>) {
         let _ = class_register("wakeup");
         narf_bus::wakeup::set_class_hook(wakeup_class_change);
         for (device, id) in narf_bus::wakeup::wakeup_sources() {
-            wakeup_class_change(&device, id, true);
+            wakeup_class_change(device, id, true);
         }
     }
     let root = get_root();
@@ -2185,7 +2187,7 @@ fn populate_pci(only: Option<narf_bus::BusAddr>) {
         add_writable_uevent(&pci_device, pci_uevent_body(&device, &slot_name));
         pci_device.add_symlink("subsystem", "../../../bus/pci");
         if narf_bus::wakeup::device_can_wakeup(&device) {
-            pm_wakeup_attr_group(&pci_device, device, true);
+            pm_wakeup_attr_group(&pci_device, (&device).into(), true);
         }
         pci_hooks::run(&pci_device, device);
         pci_dev::populate(&pci_device, device);
@@ -5445,6 +5447,53 @@ pub fn populate_rtc_class() {
 
     // Broadcast the initial ADD so a listening udevd creates /dev/rtc0.
     kobject_emit_uevent(&rtc0, crate::uevent::UeventAction::Add);
+}
+
+/// The platform device an RTC driver bound for rtc0 (`rtc->dev.parent`), which
+/// `rtc0/device` links to. `name` is both its `dev_name` and its driver's name.
+pub fn add_rtc_device(name: &'static str) {
+    let platform = get_or_create_child(&get_or_create_child(&get_root(), "devices"), "platform");
+    let device = get_or_create_child(&platform, name);
+    let path = format!("devices/platform/{name}");
+    class_device_register(class_register("rtc"), "rtc0")
+        .add_symlink("device", format!("../../../{path}"));
+    platform_device_add(&device, &path, name, name);
+}
+
+/// The `alarmtimer` platform device that `alarmtimer_rtc_add_device` makes for
+/// rtc0, bound to its driver (`kernel/time/alarmtimer.c`). Linux has it below
+/// the RTC's class device, and so does NARF, whose class directories hold the
+/// devices. `name` is its `dev_name`.
+pub fn add_alarmtimer_device(name: &'static str) {
+    let rtc0 = class_device_register(class_register("rtc"), "rtc0");
+    let device = get_or_create_child(&rtc0, name);
+    platform_device_add(
+        &device,
+        &format!("class/rtc/rtc0/{name}"),
+        name,
+        "alarmtimer",
+    );
+}
+
+/// `device_add` for a platform device that may wake the system, at `path` below
+/// `/sys` and bound to `driver`: its files, and its links to the platform bus and
+/// the driver and theirs to it. `name` is its `dev_name`.
+fn platform_device_add(device: &Arc<Kobject>, path: &str, name: &'static str, driver: &str) {
+    let modalias = format!("platform:{driver}\n");
+    let uevent = format!("DRIVER={driver}\nMODALIAS={modalias}");
+    kobject_add_attr(device, "modalias", move || modalias.clone());
+    add_writable_uevent(device, uevent);
+    let wakeup = narf_bus::wakeup::WakeupDevice::Platform(name);
+    pm_wakeup_attr_group(device, wakeup, true);
+
+    let bus = get_or_create_child(&get_or_create_child(&get_root(), "bus"), "platform");
+    get_or_create_child(&bus, "devices").add_symlink(name, format!("../../../{path}"));
+    get_or_create_child(&get_or_create_child(&bus, "drivers"), driver)
+        .add_symlink(name, format!("../../../../{path}"));
+    let up = "../".repeat(path.split('/').count());
+    device.add_symlink("subsystem", format!("{up}bus/platform"));
+    device.add_symlink("driver", format!("{up}bus/platform/drivers/{driver}"));
+    kobject_emit_uevent(device, crate::uevent::UeventAction::Add);
 }
 
 /// `dmi_id_init_attr_table`'s attributes, in its order, with the mode

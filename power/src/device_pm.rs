@@ -42,8 +42,10 @@
 //! (`dpm_suspend_late`'s `dpm_resume_early`, `dpm_suspend_noirq`'s
 //! `dpm_resume_noirq`), as `PMSG_RECOVER` for a freeze (`resume_event`).
 //! Every resume fan-out ends with every registered device's `complete`
-//! (`dpm_complete`). Not modelled: `device_suspend`'s `pm_wakeup_pending()`
-//! abort (`-EBUSY`), since NARF keeps no wakeup-event count to check.
+//! (`dpm_complete`). A wakeup pending before a device's `suspend` or
+//! `suspend_late` stops the pass there too (`device_suspend`'s and
+//! `device_suspend_late`'s `pm_wakeup_pending()`, `-EBUSY`), with no device at
+//! fault ([`FanoutReport::wakeup_pending`]).
 //!
 //! Each handler is a `fn() -> Result<(), DeviceSuspendError>`.
 //! Handlers must not schedule or sleep on the scheduler.
@@ -562,11 +564,13 @@ pub struct DeviceFanoutOutcome {
 pub struct FanoutReport {
     pub outcomes: Vec<DeviceFanoutOutcome>,
     pub failure_count: usize,
+    /// A wakeup event ended the suspend (`-EBUSY`).
+    pub wakeup_pending: bool,
 }
 
 impl FanoutReport {
     pub fn ok(&self) -> bool {
-        self.failure_count == 0
+        self.failure_count == 0 && !self.wakeup_pending
     }
 }
 
@@ -668,6 +672,9 @@ fn suspend_phase(
         if eligible != 0 && entry.flags() & eligible == 0 {
             continue;
         }
+        if bit == LATE && wakeup_pending(report, bit) {
+            return false;
+        }
         let result = entry.run(phase);
         if result.is_err() {
             note(report, entry, result);
@@ -677,6 +684,17 @@ fn suspend_phase(
         }
         entry.set(bit, true);
     }
+    true
+}
+
+/// `device_suspend`'s `pm_wakeup_pending()` check before the device's callback,
+/// in the phase whose flag is `bit`.
+fn wakeup_pending(report: &mut FanoutReport, bit: u8) -> bool {
+    if !narf_bus::wakeup_count::pm_wakeup_pending() {
+        return false;
+    }
+    report.wakeup_pending = true;
+    crate::suspend_stats::dpm_save_failed_step(stat_step(bit, true));
     true
 }
 
@@ -690,6 +708,7 @@ fn suspend_transition(t: Transition) -> FanoutReport {
     let mut report = FanoutReport {
         outcomes: Vec::with_capacity(snap.len()),
         failure_count: 0,
+        wakeup_pending: false,
     };
     // A stale flag from an earlier transition that was never resumed is
     // cleared: every device starts this one from dpm_list.
@@ -702,6 +721,9 @@ fn suspend_transition(t: Transition) -> FanoutReport {
     // power.is_suspended, so dpm_resume never resumes the failing one, nor
     // the devices after it, whose callbacks never ran.
     for entry in snap.iter().rev() {
+        if wakeup_pending(&mut report, SUSPENDED) {
+            return report;
+        }
         let result = entry.run(t.suspend[0]);
         note(&mut report, entry, result);
         if result.is_err() {
@@ -763,6 +785,7 @@ fn resume_transition(t: Transition) -> FanoutReport {
     let mut report = FanoutReport {
         outcomes: Vec::with_capacity(snap.len()),
         failure_count: 0,
+        wakeup_pending: false,
     };
     // dpm_resume_start: dpm_resume_noirq (then device_wakeup_disarm_wake_irqs),
     // then dpm_resume_early.
@@ -800,6 +823,7 @@ pub fn resume_all_devices() -> FanoutReport {
 
 #[doc(hidden)]
 pub fn __reset_for_test() {
+    narf_bus::wakeup_count::pm_wakeup_clear();
     REGISTRY.lock().clear();
 }
 
@@ -815,6 +839,8 @@ mod dpm_async_tests;
 /// return path. Fixtures must keep the guard alive for their whole fan-out.
 #[doc(hidden)]
 pub fn __test_isolate_registry() -> TestRegistryGuard {
+    // An alarm of an earlier smoke must not end this one's suspend.
+    narf_bus::wakeup_count::pm_wakeup_clear();
     TestRegistryGuard(core::mem::take(&mut *REGISTRY.lock()))
 }
 

@@ -715,14 +715,41 @@ pub enum SuspendTarget { Freeze, StandbyS1, SuspendToRamS3, SuspendToDiskS4 }
 pub enum SuspendOutcome { WokeUp(Cause), Aborted(Reason) }
 ```
 
-Flow:
+Flow of `suspend_async` and the s2idle equivalent (`suspend_frozen`):
 
-1. Freeze user tasks (scheduler refuses to pick them).
-2. Call `quiesce` on every driver in reverse-start order.
-3. Save remaining CPU state and enter low-power state (arch-specific).
-4. On wake: restore arch state, resume drivers, unfreeze tasks,
-   hand `time/` the suspend duration so it can jump forward the
-   wall clock without violating monotonic.
+1. Freeze user tasks (`freeze_processes`). One that does not freeze aborts the
+   suspend: `SuspendError::Aborted`, with the failure at `SuspendStep::Freeze`.
+2. Prepare the `AsyncSystemPm` devices, then freeze the kernel threads
+   (`freeze_kernel_threads`).
+3. Suspend every device (`device_pm`, reverse registration order).
+4. Save the remaining CPU state, suspend the timekeeper and enter the
+   low-power state (arch-specific). For S3 the wake sources' interrupts stay on
+   until then, and a wakeup event that has come by then ends the suspend.
+5. On wake: restore the arch state, resume the timekeeper with the length of
+   the sleep, then the devices, and undo steps 2 and 1.
+
+The synchronous entries `suspend` and `suspend_to_idle` start at step 3. A
+wakeup event during any of steps 1 to 3 (`pm_wakeup_pending()`) aborts the
+suspend.
+
+**Time.** CLOCK_MONOTONIC stands still during the sleep and CLOCK_BOOTTIME and
+CLOCK_REALTIME do not. S3 and hibernation stop or reset the counter, so
+`sleep_clock` takes the length of the sleep from the CMOS RTC, Linux's
+persistent clock: `timekeeping_suspend` right before the sleep and
+`timekeeping_resume` before any device resumes, with Linux's correction for the
+RTC's whole seconds (`old_delta`: a distance between the two clocks that changes
+by less than 2 s is kept).
+
+**Alarm timers.** `alarmtimer` is the suspend half of Linux's
+`kernel/time/alarmtimer.c`. An RTC driver calls `alarmtimer::rtc_add_device()`
+once its RTC is registered. If that can wake the machine, this makes the
+platform device `alarmtimer.0.auto` with a wakeup source of its own. Its suspend
+callback programs the RTC for the first alarm timer
+(`narf_time::alarmtimer::take_soonest`). An alarm less than 2 s away refuses the
+suspend (`Busy`), as does an RTC that fails, and either is a wakeup event, so
+that autosleep waits for the alarm. Its resume callback takes the RTC's alarm
+back. An alarm beyond the RTC's reach wakes the machine early, and the next
+suspend sets it again. The device has no hibernation callbacks.
 
 Wake environments (x86_64 S3). The FACS has two waking-vector
 slots and firmware enters them in different modes:
@@ -816,8 +843,10 @@ only for devices whose matching suspend phase ran and succeeded
 (`is_suspended` / `is_late_suspended` / `is_noirq_suspended`), so a device
 whose suspend failed is never resumed: its driver undoes its own failed
 suspend. A report has one outcome per device whose callbacks ran: the first
-error of any of its phases. `device_suspend`'s `pm_wakeup_pending()` abort
-is not modelled.
+error of any of its phases. A pending wakeup (`pm_wakeup_pending()`) ends the
+normal and the late pass before the next device, as in `device_suspend` and
+`device_suspend_late`; the report says so in `wakeup_pending`, with no device at
+fault.
 
 Asynchronous suspend (`dpm_async`, `pm_async_enabled()` at 1, the default):
 a registration made while `narf_bus::driver_match::probe_all` probes a
@@ -1100,8 +1129,12 @@ left enabled by `suspend_device_irqs`) and
 parks via `narf_arch::idle_halt_then_disable` until a wake source latches an
 event with `note_wake_event`, or an armed driver line fires inside the
 `narf_interrupts::wake::set_suspend_window` the park holds open
-(`wake_event_pending()` also reads `narf_interrupts::wake::wakeup_pending()`). An unarmed request walks the phases and returns
-`NotImplemented`, exactly like unarmed S3.
+(`wake_event_pending()` also reads `narf_interrupts::wake::wakeup_pending()`).
+A hard wakeup event (`narf_bus::wakeup::pm_wakeup_hard_event`) since the suspend
+began ends the park as well, so an RTC alarm that goes off while the devices
+suspend is not slept through. Both kinds of event interrupt the parked CPU if
+they arrive at another one (`s2idle_wake`). An unarmed request walks the phases
+and returns `NotImplemented`, exactly like unarmed S3.
 
 Platform scope: the s2idle park is x86_64-only today. No aarch64 wake source
 exists yet — the allowlist is empty there, so the park snapshot would mask
@@ -1141,6 +1174,7 @@ composition (`drivers/platform`, Stage::Late, alongside the action
 executor), and the wake latch's production callers are the
 platform EC SCI funnel (`PlatformEvent` → the matching
 `WakeSource`, latched before the event fans out to subscribers),
+the CMOS RTC's alarm (in the SCI's handler itself, `drivers/` §3.13),
 the button drivers (power / sleep press), and the lid driver
 (open only — a close requests suspend through the service, it is
 not a wake source). With no composition installed the store keeps
@@ -1191,6 +1225,7 @@ pub async fn pm_sync::pm_sleep_fs_sync() -> Result<(), ()>;  pub fn pm_sync::{sy
 pub fn hibernate::snapshot::{image_size, reserved_size, set_image_size, set_reserved_size, image_target};
 pub fn narf_bus::wakeup_count::{pm_get_wakeup_count, pm_save_wakeup_count, pm_wakeup_pending};
 pub fn narf_bus::wakeup_count::{arm_wait, disarm_wait}(id: u64 /* , &Waker */);
+pub fn narf_bus::wakeup_count::{pm_system_wakeup, pm_wakeup_clear}();  pub fn narf_bus::wakeup_count::set_s2idle_wake(wake: fn());
 ```
 
 #### Suspend image and key custody (suspend service, S4)
@@ -2452,7 +2487,7 @@ resume environment (`power/research/s4-hibernation-plan.md`, lane 8).
 ```rust
 pub const FREEZE_TIMEOUT_MS: u64 = 20_000;                  // freeze_timeout_msecs
 pub struct Hooks { pub live: fn() -> Vec<u64>, pub kick: fn(u64) }
-pub enum FreezeError { InProgress, Timeout { refusing: Vec<u64> }, WorkqueuesBusy }
+pub enum FreezeError { InProgress, Timeout { refusing: Vec<u64> }, WorkqueuesBusy, Wakeup }
 pub fn install(hooks: Hooks) -> Option<Hooks>;          // returns the replaced hooks
 pub fn freezing() -> bool;                                  // pm_freezing
 pub fn try_to_freeze(task: u64, waker: &Waker) -> bool;     // a freeze point
@@ -2486,14 +2521,15 @@ freezable sleeps are the model for the park-loop points.
 `freeze_processes` passes over the live tasks like `try_to_freeze_tasks`:
 it kicks each one that is not frozen, then sleeps 1 ms, doubling to 8 ms,
 until none remain. After the timeout it thaws everything and names the
-tasks that refused.
+tasks that refused. A wakeup event (`pm_wakeup_pending()`) ends it early, as
+`Wakeup`.
 
 Only `thaw_processes` ends a freeze. Any other wake, `SIGKILL` included,
 finds the task still frozen. An uninterruptible kernel wait (a
 synchronous filesystem read, a lock) is not a freeze point. The freezer
 waits for the task to leave it, so no frozen task holds a lock that device
-freezing or the image writer needs. S3 and s2idle do not freeze yet; the
-S4 coordinator is the first caller.
+freezing or the image writer needs. S3, s2idle and S4 all freeze; the
+synchronous S3 and s2idle entries cannot wait and do not.
 
 `freeze_kernel_threads` covers kernel work. NARF's kernel tasks are
 executor futures, not threads, so freezable work means the `WQ_FREEZABLE`

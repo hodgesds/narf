@@ -52,17 +52,19 @@
 //!   handlers call [`note_wake_event`] and the park loop observes
 //!   the latch. Under the park's IRQ mask only handlers that can
 //!   still run can latch, so the deliverable wake set is exactly
-//!   the SCI-funneled sources — the fixed power/sleep buttons and
-//!   the EC/lid GPEs. (An RTC wired as an ACPI wake GPE also
-//!   arrives through the SCI and is deliverable as such; a
-//!   discrete RTC IRQ has its own vector, which the mask leaves
-//!   masked, so it cannot wake a park.) The mask snapshot is the
-//!   S3 entry's mechanism, but the allowlist deliberately differs:
-//!   S3 passes an empty one (`snapshot_and_mask_irqs(&[])`)
-//!   because firmware/PM1 owns S3 wake, while s2idle keeps the CPU
-//!   powered, so the SCI handler *is* the wake path and its
-//!   installed vector must stay unmasked (see
-//!   [`wake_irq_allowlist`]).
+//!   the SCI-funneled sources — the fixed power/sleep buttons, the
+//!   RTC's alarm and the EC/lid GPEs. (A discrete RTC IRQ has its
+//!   own vector, which the mask leaves masked, so it cannot wake a
+//!   park.) The mask snapshot and its allowlist are the S3 entry's
+//!   too, where they let an event end the suspend up to the last
+//!   moment. Here the CPU stays powered, so the SCI handler *is*
+//!   the wake path (see [`wake_irq_allowlist`]).
+//! - **A hard wakeup event is kept.** The park starts with a clean
+//!   latch, but a device's `pm_wakeup_hard_event` at any time since
+//!   the suspend began ends it
+//!   ([`narf_bus::wakeup_count::pm_wakeup_pending`]): an RTC alarm
+//!   that goes off while the devices suspend must not be slept
+//!   through.
 //!
 //! Platform scope: that wake model is x86_64's. An aarch64 park
 //! would mask every SPI and — the latch's only setters being IRQ
@@ -72,16 +74,16 @@
 //! machinery is arch-neutral and stays exercised on aarch64 by
 //! the bounded test entry; no production park is offered there.
 //!
-//! Task freezing: like the S3 core today, the phase progression
-//! marks `FreezingUserspace` / `ThawingUserspace` without calling
-//! [`crate::freezer::freeze_processes`]; the executor's worker task is
-//! the only task that parks, and device quiesce is what makes the park
-//! safe. Hibernation is the freezer's first caller.
+//! Task freezing: [`suspend_to_idle_async`], the entry behind
+//! `/sys/power/state`, freezes the tasks first, as the S3 one does
+//! (`suspend::suspend_frozen`). The synchronous [`suspend_to_idle`] cannot
+//! wait for them and goes through the `FreezingUserspace` /
+//! `ThawingUserspace` phases only.
 
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use narf_capabilities::{Cap, NoopOp};
 
@@ -207,9 +209,9 @@ pub enum WakeSource {
     SleepButton = 2,
     Lid = 3,
     EmbeddedController = 4,
-    /// RTC alarm. Deliverable during a park only when the RTC is
-    /// wired as an ACPI wake GPE, i.e. funnelled through the SCI;
-    /// a discrete RTC IRQ vector is masked while parked.
+    /// RTC alarm. Deliverable during a park only as the ACPI RTC fixed
+    /// event, i.e. funnelled through the SCI; a discrete RTC IRQ vector
+    /// is masked while parked.
     RtcAlarm = 5,
     /// Injected by the kernel-test harness.
     TestInjected = 6,
@@ -226,12 +228,39 @@ static LAST_WAKE_SOURCE: AtomicU8 = AtomicU8::new(0);
 /// observes the latch and runs the resume sequence itself.
 pub fn note_wake_event(source: WakeSource) {
     LAST_WAKE_SOURCE.store(source as u8, Ordering::Release);
-    WAKE_LATCH.store(true, Ordering::Release);
+    WAKE_LATCH.store(true, Ordering::SeqCst);
+    s2idle_wake();
 }
 
-/// Whether a wake event is latched and not yet consumed by a park.
+/// The parked CPU and one, 0 while none is parked.
+static PARKED_CPU: AtomicU32 = AtomicU32::new(0);
+
+/// `s2idle_wake`: have the parked CPU look for what woke it. The interrupt that
+/// brought the event ends only the halt of the CPU it arrived at.
+#[cfg(target_arch = "x86_64")]
+fn s2idle_wake() {
+    // Pairs with the fence in `park`: the parked CPU sees the event, or this
+    // sees the parked CPU.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let Some(cpu) = PARKED_CPU.load(Ordering::SeqCst).checked_sub(1) else {
+        return;
+    };
+    let cpu = cpu as usize;
+    if cpu != narf_lib::percpu::current_cpu() {
+        // The park masks the vector's handler, not the interrupt.
+        narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(cpu, narf_interrupts::VECTOR_RESCHED);
+    }
+}
+
+/// There is no production park here (#868), and the model of one does not halt.
+#[cfg(not(target_arch = "x86_64"))]
+fn s2idle_wake() {}
+
+/// Whether a wake event is latched and not yet consumed by a park, or a wakeup
+/// event ends the suspend (`acpi_s2idle_wake`'s `pm_wakeup_pending`).
 pub fn wake_event_pending() -> bool {
     WAKE_LATCH.load(Ordering::Acquire)
+        || narf_bus::wakeup_count::pm_wakeup_pending()
         || crate::pci_wake::wake_event_pending()
         || narf_interrupts::wake::wakeup_pending()
 }
@@ -250,11 +279,11 @@ pub fn last_wake_source() -> Option<WakeSource> {
     }
 }
 
-/// IRQ vectors that must stay unmasked across the park so a wake
-/// event can actually fire. Today that is exactly one: the vector
-/// the platform installed the ACPI SCI handler on — the fixed
-/// power/sleep buttons and EC/lid GPEs all funnel through the SCI
-/// on the Stage-5 laptops.
+/// IRQ vectors that must stay unmasked across the park, and up to the
+/// sleep for S3, so a wake event can actually fire: the driver lines
+/// armed for wake, and the vector the platform installed the ACPI SCI
+/// handler on — the fixed power/sleep buttons, the RTC's alarm and the
+/// EC/lid GPEs all funnel through the SCI on the Stage-5 laptops.
 ///
 /// The vector is read from `narf_acpi`'s install record, never
 /// derived from the FADT: the install path
@@ -425,23 +454,10 @@ async fn suspend_to_idle_async_entry(
         return Err(SuspendError::Aborted);
     }
 
-    let transition =
-        crate::system_pm::prepare_async_system_pm_for(crate::system_pm::SystemSleepState::S0Idle)
-            .await;
-    if !transition.succeeded() {
-        crate::suspend_stats::prepare_failed(&transition);
-        // Same rollback contract as suspend_async: the failing hook
-        // unwinds its predecessors; no device has been quiesced yet.
-        let _ = transition.resume().await;
-        suspend::set_phase(SuspendPhase::ResumingDrivers);
-        suspend::set_phase(SuspendPhase::ThawingUserspace);
-        suspend::set_phase(SuspendPhase::Idle);
-        return Err(SuspendError::Aborted);
-    }
-
-    let result = s2idle_after_claim(cap, None).0;
-    let _ = transition.resume().await;
-    result
+    suspend::suspend_frozen(crate::system_pm::SystemSleepState::S0Idle, || {
+        s2idle_after_claim(cap, None).0
+    })
+    .await
 }
 
 /// Bounded test entry: identical to [`suspend_to_idle`] except the
@@ -553,7 +569,8 @@ fn s2idle_after_claim(
     // stay asserted in the PM status registers until serviced. A leased
     // device GPE already serviced by the SCI instead stays in the power
     // wake owner's retained evidence, which wake_event_pending also checks
-    // until terminal route cleanup; this clear cannot erase that event.
+    // until terminal route cleanup; this clear cannot erase that event. Nor
+    // does it erase a hard wakeup event, such as the RTC's alarm.
     WAKE_LATCH.store(false, Ordering::Release);
     // Armed driver lines latch a wakeup only inside this window
     // (Linux `suspend_device_irqs` .. `resume_device_irqs`).
@@ -604,6 +621,10 @@ fn park(max_halts: Option<u64>) -> ParkExit {
     // `idle_halt_then_disable` (which transiently enables IRQs so
     // the wake IRQ can be delivered) or spins on an atomic.
     unsafe { narf_arch::disable_interrupts() };
+    narf_bus::wakeup_count::set_s2idle_wake(s2idle_wake);
+    PARKED_CPU.store(narf_lib::percpu::current_cpu() as u32 + 1, Ordering::SeqCst);
+    // Pairs with the fence in `s2idle_wake`.
+    core::sync::atomic::fence(Ordering::SeqCst);
     let exit = loop {
         if wake_event_pending() {
             break ParkExit::WakeEvent;
@@ -653,6 +674,7 @@ fn park(max_halts: Option<u64>) -> ParkExit {
         }
         halts += 1;
     };
+    PARKED_CPU.store(0, Ordering::SeqCst);
     // SAFETY: restores the caller's interrupt state; the park is
     // entered from task context with IRQs enabled.
     unsafe { narf_arch::enable_interrupts() };

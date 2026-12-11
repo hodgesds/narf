@@ -5,11 +5,8 @@
 //! High-resolution timers — Linux `kernel/time/hrtimer.c`.
 //!
 //! Every CPU owns an [`HrTimerCpuBase`] (`struct hrtimer_cpu_base`) with
-//! ten clock bases (`HRTIMER_MAX_CLOCK_BASES`): MONOTONIC, REALTIME,
-//! BOOTTIME, TAI and MONOTONIC_STEERED, each in a hard-IRQ and a `_SOFT`
-//! variant. MONOTONIC is the kernel's counter clock; MONOTONIC_STEERED is
-//! CLOCK_MONOTONIC as programs read it (`crate::steer`), which Linux needs
-//! no base of its own for because its kernel runs on the steered clock too. Each clock
+//! eight clock bases (`HRTIMER_MAX_CLOCK_BASES`): MONOTONIC, REALTIME,
+//! BOOTTIME and TAI, each in a hard-IRQ and a `_SOFT` variant. Each clock
 //! base is a [`TimerQueueHead`] — a red-black tree ordered by expiry with the
 //! earliest node cached — of intrusive [`HrTimer`] nodes. Nothing on these
 //! paths allocates, frees, or has a capacity limit: a timer is linked through
@@ -42,10 +39,14 @@
 //!   `_SOFT` base and woken from the executor.
 //!
 //! Time unit: nanoseconds of the timer's clock (`ktime_t`). MONOTONIC is
-//! [`crate::monotonic_ns`]; REALTIME and TAI are MONOTONIC plus the wall
-//! offset (TAI adds the NTP TAI offset); BOOTTIME is MONOTONIC plus the time
-//! spent suspended (`offs_boot`). The clockevent hook takes monotonic counter
-//! cycles; a clockevent that compares against the raw counter converts.
+//! [`crate::monotonic_ns`], the NTP-steered clock; REALTIME and TAI are
+//! MONOTONIC plus the wall offset (TAI adds the NTP TAI offset); BOOTTIME is
+//! MONOTONIC plus the time spent suspended (`offs_boot`). The clockevent hook
+//! takes monotonic counter cycles ([`ns_to_deadline_cycles`], Linux
+//! `ktime_expiry_to_cycles`); a clockevent that compares against the raw
+//! counter converts. A later change of the NTP rate does not re-program it, as
+//! in Linux: the interrupt finds the timer not due and programs the rest, or is
+//! late by what the rate changed.
 //!
 //! Lock order: a CPU base lock is never held while another CPU base lock is
 //! taken (`switch_hrtimer_base` releases the old base before it locks the new
@@ -79,23 +80,18 @@ pub const KTIME_MAX: Ktime = u64::MAX;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ClockId {
-    /// The kernel's counter clock ([`crate::monotonic_ns`]): kernel timers
-    /// and every deadline derived from `Instant`.
+    /// CLOCK_MONOTONIC ([`crate::monotonic_ns`]).
     Monotonic = 0,
     Realtime = 1,
     Boottime = 2,
     Tai = 3,
-    /// CLOCK_MONOTONIC as userspace reads it: the NTP-steered clock
-    /// ([`crate::steer::monotonic_ns`]). Timers whose expiry a program
-    /// gave in CLOCK_MONOTONIC (timerfd, POSIX timers) run here.
-    MonotonicSteered = 4,
 }
 
-/// `HRTIMER_MAX_CLOCK_BASES`: five clocks, hard and soft.
-pub const HRTIMER_MAX_CLOCK_BASES: usize = 10;
-const HRTIMER_BASE_SOFT: usize = 5;
-const HRTIMER_ACTIVE_HARD: u16 = 0x01f;
-const HRTIMER_ACTIVE_SOFT: u16 = 0x3e0;
+/// `HRTIMER_MAX_CLOCK_BASES`: four clocks, hard and soft.
+pub const HRTIMER_MAX_CLOCK_BASES: usize = 8;
+const HRTIMER_BASE_SOFT: usize = 4;
+const HRTIMER_ACTIVE_HARD: u16 = 0x0f;
+const HRTIMER_ACTIVE_SOFT: u16 = 0xf0;
 
 /// `enum hrtimer_mode`, as bit flags.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -112,6 +108,10 @@ impl HrtimerMode {
     pub const SOFT: Self = Self(0x04);
     /// Expire in hard IRQ even where soft would be the default.
     pub const HARD: Self = Self(0x08);
+    /// An alarm timer: the machine has to be awake for it ([`alarmtimer`]).
+    ///
+    /// [`alarmtimer`]: crate::alarmtimer
+    pub const ALARM: Self = Self(0x10);
     pub const ABS_PINNED: Self = Self(0x02);
     pub const REL_PINNED: Self = Self(0x03);
     pub const ABS_SOFT: Self = Self(0x04);
@@ -160,6 +160,8 @@ pub struct HrTimer {
     node: UnsafeCell<TimerQueueNode>,
     softexpires: UnsafeCell<Ktime>,
     function: HrTimerFn,
+    /// [`HrtimerMode::ALARM`].
+    alarm: bool,
     /// Clock base index (`clock + 4` for soft). Written only while the
     /// caller holds the timer's base or its migration claim.
     base_index: AtomicU8,
@@ -190,13 +192,15 @@ impl core::fmt::Debug for HrTimer {
 
 impl HrTimer {
     /// `hrtimer_setup(timer, function, clock_id, mode)`. `mode` selects the
-    /// soft or hard base; the absolute/relative bit is given at start.
+    /// soft or hard base and makes an alarm timer (`alarm_init`); the
+    /// absolute/relative bit is given at start.
     pub const fn new(function: HrTimerFn, clock: ClockId, mode: HrtimerMode) -> Self {
         let soft = mode.contains(HrtimerMode::SOFT) && !mode.contains(HrtimerMode::HARD);
         Self {
             node: UnsafeCell::new(TimerQueueNode::new()),
             softexpires: UnsafeCell::new(0),
             function,
+            alarm: mode.contains(HrtimerMode::ALARM),
             base_index: AtomicU8::new(clock as u8 + if soft { HRTIMER_BASE_SOFT as u8 } else { 0 }),
             cpu: AtomicU32::new(CPU_UNBOUND),
             state: AtomicU8::new(STATE_INACTIVE),
@@ -222,9 +226,29 @@ impl HrTimer {
             0 => ClockId::Monotonic,
             1 => ClockId::Realtime,
             2 => ClockId::Boottime,
-            3 => ClockId::Tai,
-            _ => ClockId::MonotonicSteered,
+            _ => ClockId::Tai,
         }
+    }
+
+    /// `hrtimer_setup` once more, for another clock. The timer must not be
+    /// queued; its callback may still be running, if it does not restart the
+    /// timer.
+    pub fn set_clock(&self, clock: ClockId) {
+        narf_lib::sync::without_interrupts(|| {
+            let base = lock_hrtimer_base(self);
+            debug_assert!(!self.is_queued());
+            let index = self.base_index.load(Ordering::Relaxed);
+            let soft = index - index % HRTIMER_BASE_SOFT as u8;
+            self.base_index.store(soft + clock as u8, Ordering::Relaxed);
+            if matches!(base, Locked::Unbound) {
+                self.cpu.store(CPU_UNBOUND, Ordering::Release);
+            }
+        });
+    }
+
+    /// Whether this is an alarm timer ([`HrtimerMode::ALARM`]).
+    pub fn is_alarm(&self) -> bool {
+        self.alarm
     }
 
     /// Hard expiry (`hrtimer_get_expires`). Racy unless the caller owns the
@@ -481,15 +505,15 @@ fn tick_program_event(deadline_ns: Ktime) {
     f(ns_to_deadline_cycles(deadline_ns));
 }
 
-/// Monotonic cycle count at which `ns` of monotonic time has certainly
-/// passed. Clockevents that compare against the raw counter convert with
-/// [`crate::mono_to_raw_cycles`].
+/// `ktime_expiry_to_cycles`: the monotonic cycle count at which
+/// CLOCK_MONOTONIC reads `ns` or more, at its present rate. Clockevents that
+/// compare against the raw counter convert with [`crate::mono_to_raw_cycles`].
 #[inline]
 pub fn ns_to_deadline_cycles(ns: Ktime) -> u64 {
     if ns == KTIME_MAX {
         return u64::MAX;
     }
-    crate::ns_to_cycles(ns).saturating_add(1)
+    crate::steer::cycles_at(ns)
 }
 
 fn remote_kick(cpu: u32) {
@@ -532,22 +556,13 @@ pub fn tai_offset_secs() -> i32 {
     TAI_OFFSET_SECS.load(Ordering::Acquire)
 }
 
-/// `base->offset`: base clock minus monotonic, in ns. MONOTONIC is the
-/// kernel's counter clock; MONOTONIC_STEERED is the NTP-steered clock
-/// (`crate::steer`), and REALTIME, BOOTTIME and TAI are it plus their
-/// offsets, so their offset carries the steered clock's lead over the
-/// counter clock — which moves with the rate, and is why expiry re-checks
-/// each base against its own clock.
+/// `base->offset`: base clock minus CLOCK_MONOTONIC, in ns.
 #[inline]
 fn base_offset(index: usize) -> i64 {
-    let steered = crate::steer::offset_ns;
     match index % HRTIMER_BASE_SOFT {
-        1 => steered().saturating_add(crate::wall_offset_ns()),
-        2 => steered().saturating_add(crate::boot_offset_ns() as i64),
-        3 => steered()
-            .saturating_add(crate::wall_offset_ns())
-            .saturating_add(i64::from(tai_offset_secs()) * 1_000_000_000),
-        4 => steered(),
+        1 => crate::wall_offset_ns(),
+        2 => crate::boot_offset_ns() as i64,
+        3 => crate::wall_offset_ns().saturating_add(i64::from(tai_offset_secs()) * 1_000_000_000),
         _ => 0,
     }
 }
@@ -1084,15 +1099,15 @@ pub fn retrigger_next_event() {
 
 static CLOCK_WAS_SET_NOTIFIER: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the hook `clock_was_set` runs after the bases are re-evaluated
-/// (the vDSO republishes its clock data from it).
+/// Install the hook `clock_was_set` runs last (`timerfd_clock_was_set`).
 pub fn set_clock_was_set_notifier(f: fn()) {
     CLOCK_WAS_SET_NOTIFIER.store(f as usize, Ordering::Release);
 }
 
-/// `clock_was_set`: REALTIME/TAI/BOOTTIME offsets changed; every CPU
-/// re-evaluates its bases.
+/// `clock_was_set`: REALTIME/TAI/BOOTTIME offsets changed; the vDSO publishes
+/// them and every CPU re-evaluates its bases.
 pub fn clock_was_set() {
+    crate::steer::notify_vsyscall();
     clock_was_set_bases();
     let raw = CLOCK_WAS_SET_NOTIFIER.load(Ordering::Acquire);
     if raw != 0 {
@@ -1272,6 +1287,35 @@ pub fn snapshot_base(cpu: usize, index: usize, out: &mut Vec<TimerSnapshot>) -> 
     })
 }
 
+/// The expiry of the first alarm timer queued on `clock`, on any CPU
+/// (`timerqueue_getnext(&alarm_bases[type].timerqueue)`).
+pub(crate) fn next_alarm(clock: ClockId) -> Option<Ktime> {
+    let index = clock as usize;
+    let first = |base: &HrTimerCpuBase, index: usize| {
+        narf_lib::sync::without_interrupts(|| {
+            let g = base.inner.lock();
+            let head = &g.clock_base[index];
+            let mut n = head.first();
+            while !n.is_null() {
+                // SAFETY: linked ⇒ the owning timer is live while the base
+                // lock is held (start contract).
+                let timer = unsafe { &*HrTimer::from_node(n) };
+                if timer.alarm {
+                    return Some(timer.expires());
+                }
+                // SAFETY: `n` is linked into `head`; the base lock is held.
+                n = unsafe { head.next_of(n) };
+            }
+            None
+        })
+    };
+    let bases = (0..MAX_CPUS).filter_map(cpu_base);
+    bases
+        .flat_map(|base| [(base, index), (base, index + HRTIMER_BASE_SOFT)])
+        .filter_map(|(base, index)| first(base, index))
+        .min()
+}
+
 /// `hrtimers_cpu_dying`: move every timer queued on `dying` to the calling
 /// CPU's base (the CPU must be on its way offline, its interrupts no longer
 /// expiring timers). Returns the timers moved.
@@ -1407,8 +1451,18 @@ impl SleepHandle {
     /// `hrtimer_setup_sleeper_on_stack`: an inactive sleeper on `clock`.
     /// Allocates; call from task context.
     pub fn new(clock: ClockId) -> Self {
+        Self::with_mode(clock, HrtimerMode::ABS)
+    }
+
+    /// `alarm_init_on_stack` with `alarmtimer_nsleep_wakeup`: [`Self::new`] for
+    /// a sleeper that the machine must be awake for.
+    pub fn new_alarm(clock: ClockId) -> Self {
+        Self::with_mode(clock, HrtimerMode::ALARM)
+    }
+
+    fn with_mode(clock: ClockId, mode: HrtimerMode) -> Self {
         Self(Box::new(HrTimerSleeper {
-            timer: HrTimer::new(hrtimer_wakeup, clock, HrtimerMode::ABS),
+            timer: HrTimer::new(hrtimer_wakeup, clock, mode),
             waker: IrqSafeSpinLock::new(None),
             fired: AtomicBool::new(false),
             owner_task: AtomicU64::new(0),
