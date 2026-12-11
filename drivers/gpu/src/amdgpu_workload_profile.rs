@@ -38,7 +38,7 @@
 //! | ASIC | SMU | Header | Id | Wired |
 //! | ---- | --- | ------ | -- | ----- |
 //! | Navi22 (Sienna Cichlid) | 11.0.7 | `smu_v11_0_7_ppsmc.h` | 0x22 | yes (`amdgpu_smu_navi22`) |
-//! | Navi31 | 13.0.0 | `smu_v13_0_0_ppsmc.h` | 0x24 | no — see below |
+//! | Navi31 | 13.0.0 | `smu_v13_0_0_ppsmc.h` | 0x24 | owner sender yes; live send waits for the GFX11 submitter |
 //! | Navi32 | 13.0.10 | (shares the 13.0.0 map; Linux `amdgpu_smu.c` routes 13.0.10 to `smu_v13_0_0_set_ppt_funcs`) | 0x24 | no — see below |
 //! | Navi33 | 13.0.7 | `smu_v13_0_7_ppsmc.h` | 0x24 | no — see below |
 //! | Navi48 | 13.0.6 | `smu_v13_0_6_ppsmc.h` | none (0x24 is `EnterGfxoff`) | skipped |
@@ -47,19 +47,12 @@
 //! | Renoir | 12.0 | `smu_v12_0_ppsmc.h` | none | skipped |
 //! | Strix | 14.0.0 | `smu_v14_0_0_ppsmc.h` | none | skipped |
 //!
-//! The GFX11 family (Navi31/32/33) is not wired yet: no retained runtime
-//! SMU sender exists for SMU 13.0.x in-tree — Navi31's boot only runs a
-//! one-shot handshake (`amdgpu_smu::bring_up` with a transient
-//! `SmuRegsOwned` adapter) and keeps no mailbox owner (its `smu` slot is
-//! only the version snapshot `amdgpu_smu::SmuInfo`), and the generic
-//! `amdgpu_smu::send_message` busy-polls up to a million MMIO reads, which
-//! does not belong on the submit path. Wiring GFX11 needs a retained
-//! SMU 13.0.x owner lane first (mailbox + lock + boot install + recovery
-//! take, with an async transport); the grounded piece that lane builds on
-//! is the `V13_0_0_MSG_SET_WORKLOAD_MASK` const (0x24) in
-//! `amdgpu_smu_v13_0` — `PpsmcMsg` has no workload-mask variant and
-//! `msg_id` maps none, so there is no `PpsmcMsg::SetWorkloadMask` to
-//! wire through.
+//! The retained SMU13 owner (`amdgpu_smu_navi31`) now carries the
+//! Navi31 sender (`set_workload_mask`, 0x24), installed by the
+//! ColdBoot SMU stage. The live send still waits for the GFX11
+//! submitter to call it on first GFX use; Navi32 shares the profile
+//! but has no boot path yet, and Navi33's 13.0.7 layout is
+//! ungrounded, so neither is wired.
 //!
 //! This module holds only the shared, hardware-free part: the mask values
 //! and the [`WorkloadProfile`] state machine. The per-ASIC senders live

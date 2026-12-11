@@ -750,6 +750,8 @@ pub(crate) mod amdgpu_rembrandt_reset;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_smu_apu_telemetry;
 #[cfg(feature = "amdgpu")]
+pub mod amdgpu_smu_navi31;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_smu_navi31_telemetry;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_smu_navi48;

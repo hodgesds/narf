@@ -2,33 +2,30 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Navi31 runtime power state: the board limits and the Linux amdgpu hwmon
-//! ABI (amdgpu_pm.c `hwmon_attributes`). Fan control stays automatic:
+//! Navi31-class runtime power state: the board limits and the Linux amdgpu
+//! hwmon ABI (amdgpu_pm.c `hwmon_attributes`), serviced by the retained
+//! SMU13 owner (`amdgpu_smu_navi31`). Fan control stays automatic:
 //! smu_v13_0_0_ppt.c provides no fan-mode or PWM setters, so
 //! `pwm1`/`pwm1_enable` are read-only as in Linux.
 //!
 //! Sensors are read on demand, as in Linux and as the Navi22 and Navi48
 //! owners do: a hwmon read asks the SMU owner for the metrics table through
 //! `smu_cmn_get_metrics_table`'s cache, and nothing refreshes or diffs
-//! samples on a timer. This module owns no platform singleton and Navi31 has
-//! no runtime SMU owner yet (#2464, #2459), so [`show`] is given the metrics
-//! of that read and production has none to give: `seed` publishes the board
-//! limits and the hwmon node, and measurements read empty.
-//! `thermal_alert`/`hw_ctf_alert` are the interrupt side, confirmed against
-//! the IRQ alone because no sensor can be read yet; throttling will be
-//! counted from the SMU-to-driver interrupt (`thermal`) once the platform
-//! run loop lands and drives `Monitor::handle` — today no production
-//! caller of it exists, so the counter stays zero. `power1_cap` is validated
-//! by [`power_cap_request`] but not writable until the platform can apply
-//! it, so hwmon publishes read-only — under the class node and, since
-//! #3195's all-ASIC extension, under the DRM device directory too, with
-//! the same attributes. Both nodes stay empty (limits unknown, no
-//! measurements) until the SMU owner lands; nothing here is faked.
+//! samples on a timer. `power1_cap` is writable and reads
+//! `smu->current_power_limit`, not PMFW. `seed` publishes the empty node
+//! for the Navi32/33 identity skeleton (and a Navi31 boot that failed
+//! before its SMU stage): limits unknown, measurements empty, nothing
+//! faked. A live Navi31 boot calls `start` from its SMU stage instead,
+//! with the board limits and PMFW's current PPT limit, and the same node
+//! gains measurements and the writable cap. `thermal_alert`/`hw_ctf_alert`
+//! are the interrupt side, confirmed against the IRQ alone because the
+//! thermal owner that would confirm them has not landed.
+use crate::amdgpu_smu_navi31 as smu;
 use crate::amdgpu_smu_navi31_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[path = "amdgpu_navi31_thermal.rs"]
@@ -135,9 +132,14 @@ pub enum RefreshError {
 /// diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
+    /// The metrics of the last read a reader asked for and when it was
+    /// answered (monotonic ns). Never refreshed on its own.
+    pub metrics: Option<(u64, Metrics)>,
     pub limits: Option<Limits>,
-    /// `smu->current_power_limit`; None until an SMU owner reads it.
+    /// `smu->current_power_limit`: PMFW's limit when the owner started
+    /// (`smu_late_init`), then the last accepted `power1_cap` write.
     pub ppt_limit_w: Option<u32>,
+    pub gfx_level: smu::GfxLevel,
     /// Set when the owner was stopped for a reset.
     pub error: Option<RefreshError>,
 }
@@ -159,8 +161,7 @@ pub fn attributes(fan: bool) -> Vec<&'static str> {
 /// A `power1_cap` write in microwatts, as amdgpu_hwmon_set_power_cap: the
 /// watt value must lie in the board's non-overdrive range (smu_set_ppt_limit
 /// -EINVAL otherwise; 0 there means the default only for the default limit
-/// type, which hwmon does not use). Pure validation: the platform that
-/// applies it does not exist yet, so no store is registered for it.
+/// type, which hwmon does not use).
 pub fn power_cap_request(limits: Option<Limits>, bytes: &[u8]) -> Result<u32, FsError> {
     let microwatts = crate::amdgpu_hwmon::parse_u32(bytes).ok_or(FsError::InvalidData)?;
     let watts = microwatts / 1_000_000;
@@ -215,14 +216,225 @@ pub fn show(snapshot: Option<&Snapshot>, metrics: Option<Metrics>, name: &str) -
     crate::amdgpu_hwmon::show(&reading(snapshot, metrics), name)
 }
 
-/// Publish `/sys/class/hwmon/hwmon<N>` (first free N) named `amdgpu`.
-/// Read-only until the platform can apply `power1_cap` writes. Records
-/// the class index, for the device-directory node of the same device.
+/// SMU13 owner error to sysfs errno, as `smu14_error` does for SMU14.
+pub(crate) fn smu_error(error: smu::Error) -> FsError {
+    use smu::Error;
+    match error {
+        Error::Revoked | Error::DeviceGone => FsError::NoDevice,
+        // Linux -EBUSY: the owner is stopped, resetting or mid-command.
+        Error::Busy | Error::TelemetryPending => FsError::Busy,
+        _ => FsError::InvalidData,
+    }
+}
+
+/// Linux `amdgpu_pm_get_access_if_active`: a stopped or skeleton device
+/// answers with its error and is not woken or waited for.
+fn gate(state: Option<&Snapshot>) -> Result<(), smu::Error> {
+    match state {
+        None => Err(smu::Error::Busy),
+        Some(state) => state.error.map_or(Ok(()), |_| Err(smu::Error::DeviceGone)),
+    }
+}
+
+/// One metrics read for a sysfs reader, through the retained SMU13
+/// owner and its 1 ms cache. The sample is recorded for readers that
+/// answer from the snapshot (busy percent) without a second transfer.
+pub(crate) async fn read_metrics() -> Result<Metrics, smu::Error> {
+    gate(snapshot().as_ref())?;
+    let mut owner = smu::lock().await;
+    let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
+    let metrics = smu.read_metrics().await;
+    if let Ok(metrics) = metrics {
+        if let Some(snapshot) = SNAPSHOT.lock().as_mut().filter(|s| s.error.is_none()) {
+            snapshot.metrics = Some((narf_time::monotonic_ns(), metrics));
+        }
+    }
+    metrics
+}
+
+/// Whether a hwmon attribute is a metrics-table field
+/// (`smu_v13_0_0_read_sensor` and the fan getters). Labels and board
+/// limits need no hardware, and `power1_cap` is
+/// `smu->current_power_limit`.
+pub(crate) fn measured(name: &str) -> bool {
+    matches!(
+        name,
+        "temp1_input"
+            | "temp2_input"
+            | "temp3_input"
+            | "pwm1"
+            | "fan1_input"
+            | "fan1_target"
+            | "in0_input"
+            | "in1_input"
+            | "power1_average"
+            | "power1_input"
+            | "freq1_input"
+            | "freq2_input"
+    )
+}
+
+/// One attribute's sysfs text for a live reader: labels, board limits
+/// and `power1_cap` from the snapshot alone; a measurement is one
+/// metrics read, and its failure is the read's error (Linux returns
+/// the getter's errno). A skeleton/empty node has no owner, so
+/// measurements answer -EBUSY rather than a fake zero.
+async fn show_live(name: &str) -> Result<String, FsError> {
+    let metrics = if measured(name) {
+        Some(read_metrics().await.map_err(smu_error)?)
+    } else {
+        None
+    };
+    Ok(show(snapshot().as_ref(), metrics, name))
+}
+
+/// Serializes queued sysfs changes without holding an IRQ-safe lock.
+static LEVEL_CONTROL: Mutex<()> = Mutex::new(());
+static LEVEL_REQUEST: AtomicU64 = AtomicU64::new(0);
+
+/// Linux performance-level spellings with a native GFXCLK implementation.
+pub fn parse_level(text: &str) -> Result<smu::GfxLevel, FsError> {
+    match text.trim() {
+        "auto" => Ok(smu::GfxLevel::Auto),
+        "low" => Ok(smu::GfxLevel::Low),
+        "high" => Ok(smu::GfxLevel::High),
+        "manual" | "profile_standard" | "profile_min_sclk" | "profile_min_mclk"
+        | "profile_peak" | "profile_exit" | "perf_determinism" => Err(FsError::Unsupported),
+        _ => Err(FsError::InvalidData),
+    }
+}
+/// Last successfully applied GFXCLK level; no mailbox exchange on a read.
+pub fn level() -> &'static str {
+    match snapshot().map(|s| s.gfx_level) {
+        Some(smu::GfxLevel::Low) => "low",
+        Some(smu::GfxLevel::High) => "high",
+        _ => "auto",
+    }
+}
+fn controls_live(snapshot: Option<Snapshot>) -> bool {
+    snapshot.is_some_and(|s| s.error.is_none() && s.limits.is_some())
+}
+async fn run_level_request<E>(
+    serial: &Mutex<()>,
+    latest: &AtomicU64,
+    request: u64,
+    apply: impl core::future::Future<Output = Result<(), E>>,
+) -> Option<Result<(), E>> {
+    let _serial = serial.lock().await;
+    if latest.load(Ordering::Acquire) != request {
+        return None;
+    }
+    Some(apply.await)
+}
+/// Validate synchronously, then serialize with other writes on the
+/// executor. A later pending write supersedes an earlier one; an
+/// owner-generation change refuses old queued requests before any
+/// clock write. Readback changes only after PMFW accepted the bounds.
+pub fn request_level(text: &str) -> Result<(), FsError> {
+    let level = parse_level(text)?;
+    let generation = GENERATION.load(Ordering::Acquire);
+    if !controls_live(snapshot()) {
+        return Err(FsError::NoDevice);
+    }
+    let request = LEVEL_REQUEST.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    narf_scheduler::spawn(async move {
+        let result = run_level_request(&LEVEL_CONTROL, &LEVEL_REQUEST, request, async {
+            if GENERATION.load(Ordering::Acquire) != generation {
+                return Err(smu::Error::Busy);
+            }
+            let mut owner = smu::lock().await;
+            let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
+            smu.set_gfx_level(level).await?;
+            if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
+                snapshot.gfx_level = level;
+            }
+            Ok(())
+        })
+        .await;
+        if let Some(Err(error)) = result {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: rdna3 performance level {level:?} failed: {error:?}"
+            );
+        }
+    });
+    Ok(())
+}
+
+/// Queue a `pp_dpm_*` level pin. The clock name and index are
+/// validated now, so a malformed write fails the write itself; the
+/// index is resolved against the live level list on the executor,
+/// and the pin — that domain's soft min/max at the level's
+/// frequency — applies serialized with the other controls and fenced
+/// to the owner that admitted it.
+pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
+    use crate::amdgpu_pp_dpm::Clock;
+    let clock = Clock::parse(name).ok_or(FsError::InvalidData)?;
+    let index = crate::amdgpu_pp_dpm::parse_level(text.as_bytes())?;
+    let generation = GENERATION.load(Ordering::Acquire);
+    if !controls_live(snapshot()) {
+        return Err(FsError::NoDevice);
+    }
+    let request = LEVEL_REQUEST.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    narf_scheduler::spawn(async move {
+        let result = run_level_request(&LEVEL_CONTROL, &LEVEL_REQUEST, request, async {
+            if GENERATION.load(Ordering::Acquire) != generation {
+                return Err(smu::Error::Busy);
+            }
+            let mut owner = smu::lock().await;
+            let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
+            let (levels, _) = smu.dpm_levels(clock.ppclk()).await?;
+            let pin = crate::amdgpu_pp_dpm::resolve_pin(&levels, index)
+                .map_err(|_| smu::Error::Invalid)?;
+            smu.set_soft_range(clock.ppclk(), pin.mhz, pin.mhz).await
+        })
+        .await;
+        if let Some(Err(error)) = result {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: rdna3 {} pin to level {index} failed: {error:?}",
+                clock.name()
+            );
+        }
+    });
+    Ok(())
+}
+
+/// Linux `pp_dpm_*` show for one clock domain: the level list from
+/// PMFW (`GetDpmFreqByIndex`) plus the running level from the same
+/// read's metrics table. GFXCLK uses the metrics average; UCLK, FCLK
+/// and SOCCLK use their instantaneous `CurrClock` entries.
+pub(crate) async fn pp_dpm(clock: crate::amdgpu_pp_dpm::Clock) -> Result<String, FsError> {
+    use crate::amdgpu_pp_dpm::Clock;
+    gate(snapshot().as_ref()).map_err(smu_error)?;
+    let levels = {
+        let mut owner = smu::lock().await;
+        let smu = owner.as_mut().ok_or(FsError::Busy)?;
+        smu.dpm_levels(clock.ppclk()).await.map_err(smu_error)?.0
+    };
+    let m = read_metrics().await.map_err(smu_error)?;
+    let current = match clock {
+        Clock::Sclk => u32::from(m.gfx_mhz),
+        Clock::Mclk => m.uclk_mhz,
+        Clock::Fclk => m.fclk_current_mhz,
+        Clock::Socclk => m.socclk_mhz,
+    };
+    Ok(crate::amdgpu_pp_dpm::format_levels(&levels, Some(current)))
+}
+
+/// Publish `/sys/class/hwmon/hwmon<N>` (first free N) named `amdgpu`,
+/// with `power1_cap` writable. Records the class index, for the
+/// device-directory node of the same device. The skeleton seed
+/// publishes the same node; its cap store refuses for lack of board
+/// limits, and measurements answer -EBUSY for lack of an owner.
 pub fn publish(limits: Option<Limits>) {
-    let index = crate::amdgpu_hwmon::publish(
+    let index = crate::amdgpu_hwmon::publish_writable(
         attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
-        // No runtime SMU owner to read the metrics table from yet.
-        |name| Ok(show(snapshot().as_ref(), None, name)),
+        |name| narf_filesystem::wait_sync(show_live(name)),
+        &["power1_cap"],
+        store,
     );
     if let Some(index) = index {
         CLASS_INDEX.store(index, Ordering::Release);
@@ -234,17 +446,46 @@ pub fn publish(limits: Option<Limits>) {
 static CLASS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
 static DEVICE_PUBLISHED: AtomicBool = AtomicBool::new(false);
 
-/// No attribute is writable until the SMU owner lands, so no store ever
-/// runs; the shared helper still takes one. Refuse, never accept-and-drop.
-fn store(_name: &str, _bytes: &[u8]) -> Result<(), FsError> {
-    Err(FsError::InvalidData)
+fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
+    if name != "power1_cap" {
+        return Err(FsError::OperationNotPermitted);
+    }
+    let watts = power_cap_request(snapshot().and_then(|s| s.limits), bytes)?;
+    let generation = GENERATION.load(Ordering::Acquire);
+    // sysfs stores run in a syscall; the SMU exchange needs the async
+    // owner lock, so apply on the executor. power1_cap reads the
+    // accepted limit (`smu->current_power_limit`) once PMFW took it.
+    narf_scheduler::spawn(async move {
+        let result = async {
+            if GENERATION.load(Ordering::Acquire) != generation {
+                return Err(smu::Error::Busy);
+            }
+            let mut owner = smu::lock().await;
+            let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
+            smu.set_ppt_limit(watts).await?;
+            if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
+                snapshot.ppt_limit_w = Some(watts);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: navi31 power1_cap {watts} W refused: {e:?}"
+            );
+        }
+    });
+    Ok(())
 }
 
 /// Publish this card's hwmon node under its PCI device directory
-/// (`.../device/hwmon/hwmon<N>`), the Linux path, with the same attributes
-/// as the class node. No-op until the class node exists: the skeleton
-/// platform seeds during boot, before the Stage::Late DRM projection
-/// populates the device directory. A re-populate finds the existing node.
+/// (`.../device/hwmon/hwmon<N>`), the Linux path, with the same
+/// attributes as the class node. No-op until the class node exists:
+/// the platform seeds/starts during boot, before the Stage::Late DRM
+/// projection populates the device directory. A re-populate finds the
+/// existing node.
 pub fn publish_device_hwmon(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>) {
     let index = CLASS_INDEX.load(Ordering::Acquire);
     if index == u32::MAX || DEVICE_PUBLISHED.swap(true, Ordering::AcqRel) {
@@ -255,15 +496,47 @@ pub fn publish_device_hwmon(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::
         dev_kobj,
         index,
         attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
-        |name| Ok(show(snapshot().as_ref(), None, name)),
-        &[],
+        |name| narf_filesystem::wait_sync(show_live(name)),
+        &["power1_cap"],
         store,
     );
 }
 
-/// Seed limits and publish hwmon. Call once, after the retained boot
-/// succeeded. Nothing is spawned: sensors are read when asked for, once an
-/// SMU owner exists to ask (#2464, #2459).
+/// What a live owner starts from: its board limits and PMFW's current
+/// PPT limit (`smu->current_power_limit` at `smu_late_init`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Seed {
+    pub limits: Limits,
+    pub ppt_limit_w: u32,
+}
+
+/// Start the live owner's state and publish hwmon. Call once, from
+/// the ColdBoot SMU stage after the SMU owner is installed. If the
+/// empty skeleton node was already seeded (it is not on the Navi31
+/// path), the snapshot is upgraded in place and the node is not
+/// republished; its fan attributes were chosen without board limits.
+pub(crate) fn start(seed: Seed) {
+    let publish_node = {
+        let mut published = SNAPSHOT.lock();
+        let fresh = published.is_none();
+        *published = Some(Snapshot {
+            metrics: None,
+            limits: Some(seed.limits),
+            ppt_limit_w: Some(seed.ppt_limit_w),
+            gfx_level: smu::GfxLevel::Auto,
+            error: None,
+        });
+        fresh
+    };
+    if publish_node {
+        publish(Some(seed.limits));
+    }
+}
+
+/// Seed the empty node and publish hwmon: the Navi32/33 identity
+/// skeleton, and a Navi31 boot that failed before its SMU stage.
+/// Idempotent, and never downgrades a live snapshot. Nothing is
+/// spawned: there is no SMU owner to ask.
 pub fn seed(limits: Option<Limits>) {
     {
         let mut published = SNAPSHOT.lock();
@@ -271,8 +544,10 @@ pub fn seed(limits: Option<Limits>) {
             return;
         }
         *published = Some(Snapshot {
+            metrics: None,
             limits,
             ppt_limit_w: None,
+            gfx_level: smu::GfxLevel::Auto,
             error: None,
         });
     }

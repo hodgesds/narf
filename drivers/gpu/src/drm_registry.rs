@@ -112,7 +112,7 @@ pub trait DrmCard: Send + Sync {
     }
 
     /// The `pp_dpm_*` file names this card publishes on its PCI device
-    /// node, or empty when it has no DPM-table source (Navi31, APU).
+    /// node, or empty when it has no DPM-table source (APU).
     /// Linux ref: `amdgpu_get_pp_dpm_sclk` and siblings.
     fn pp_dpm_names(&self) -> &'static [&'static str] {
         &[]
