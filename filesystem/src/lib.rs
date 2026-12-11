@@ -1772,12 +1772,15 @@ pub trait FileOps: Send + Sync {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
-    /// Flush one open-file description's daemon-visible state.
+    /// Flush one open-file description's daemon-visible state. Called each time
+    /// a descriptor of the file is closed. `lock_owner` is the one the closing
+    /// process's record locks were taken under ([`FileOps::set_lock`]), which
+    /// end here (`flush(file, id)` in Linux's `file_operations`).
     ///
     /// Implementations that override this hook must also override
     /// [`FileOps::has_flush`] so close can avoid allocating and polling the
     /// default no-op future for ordinary files.
-    fn flush<'a>(&'a self) -> FsFuture<'a, ()> {
+    fn flush<'a>(&'a self, _lock_owner: u64) -> FsFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 

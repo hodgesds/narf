@@ -1550,7 +1550,7 @@ pub fn init_per_task_state() {
     personality_init();
     sigaction_init();
     signal_init();
-    uidgid_init();
+    crate::cred::reset_all();
     hostname_init();
     // Point `/proc/sys/kernel/{hostname,domainname}` at the UTS namespace.
     //
@@ -1614,7 +1614,6 @@ pub fn init_per_task_state() {
     narf_memory::wx::jit_grants_init();
     pgid_init();
     sid_init();
-    caps_init();
     ioprio_init();
     wait_init();
     pkey_init();
@@ -3629,19 +3628,6 @@ struct UFlock {
 
 fn flock_size() -> usize {
     core::mem::size_of::<UFlock>()
-}
-
-/// Clear the current task's F_SETLKW park routing (uctx.flock_key).
-/// Every fcntl lock-path exit calls this so a stale key can't make a
-/// later unrelated park register on the flock waiter queue.
-fn clear_flock_routing() {
-    if let Some(u) = crate::user_task::current_user_task() {
-        // SAFETY: in-flight task's poller-pinned UserTaskCtx.
-        unsafe {
-            (*u).flock_key
-                .store(0, core::sync::atomic::Ordering::Release);
-        }
-    }
 }
 
 // ── ioctl(2) ───────────────────────────────────────────────────────
@@ -6411,172 +6397,6 @@ fn copy_fd_to_fd(
     Ok(total)
 }
 
-/// Per-task robust-futex list head (`set_robust_list` / `get_robust_list`).
-/// Stored verbatim — NARF is single-threaded so there is no robust-list
-/// walk on thread exit, but the pointers round-trip faithfully.
-static ROBUST_LIST_TABLE: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, (u64, u64)>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Is `uaddr` backed by a PRESENT page in `as_ref`'s hardware page
-/// tables? This is the correct precondition for a fixup-less
-/// `copy_from_user`: region (VMA) membership does not imply a present
-/// page, so probing the page tables — exactly the translation the CPU's
-/// read will perform — is what keeps a bogus-but-canonical user pointer
-/// (robust_smoke's head=0x1234abcd0000) from faulting the kernel fatally.
-#[cfg(target_arch = "x86_64")]
-fn user_page_present(as_ref: &AddressSpace, uaddr: u64) -> bool {
-    // SAFETY: called from the dying task's own exit context with its AS
-    // active, so `root` is the live, identity-reachable PML4; `translate`
-    // only reads page-table memory reachable from that root.
-    unsafe { narf_memory::x86_64::paging::translate(as_ref.root, VirtAddr::new(uaddr)).is_some() }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn user_page_present(as_ref: &AddressSpace, uaddr: u64) -> bool {
-    // SAFETY: same invariant as the x86_64 walk above. The aarch64 walker
-    // follows valid table descriptors from the live TTBR0 root and returns
-    // None for lazy/PROT_NONE regions with no leaf descriptor.
-    unsafe { narf_memory::aarch64::paging::translate(as_ref.root, VirtAddr::new(uaddr)).is_some() }
-}
-
-/// Exit-time robust-futex walk (Linux `exit_robust_list`). Runs in the
-/// DYING task's own syscall/trap context — the user AS is still active,
-/// so plain `copy_from_user`/`copy_to_user` resolve the list — before
-/// the exit bookkeeping tears anything down.
-///
-/// For every lock in the thread's registered robust list whose owner
-/// field matches the dying tid: set FUTEX_OWNER_DIED (preserving
-/// FUTEX_WAITERS), bump the wake generation, and wake one waiter — so
-/// a peer blocked on a robust pthread_mutex held by a dying thread
-/// recovers with EOWNERDEAD instead of deadlocking forever.
-///
-/// Layout (uapi <linux/futex.h>, x86_64):
-///   struct robust_list       { struct robust_list *next; }        // +0
-///   struct robust_list_head  { struct robust_list list;           // +0
-///                               long futex_offset;                // +8
-///                               struct robust_list *list_op_pending } // +16
-pub(crate) fn robust_list_exit_walk(tid: u64) {
-    const FUTEX_TID_MASK: u32 = 0x3FFF_FFFF;
-    const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
-    const FUTEX_WAITERS_BIT: u32 = 0x8000_0000;
-    /// Linux ROBUST_LIST_LIMIT — bounds a malicious/corrupt circular list.
-    const ROBUST_LIST_LIMIT: usize = 2048;
-
-    let (head, head_len) = {
-        let g = ROBUST_LIST_TABLE.lock();
-        match g.as_ref().and_then(|m| m.get(&tid)) {
-            Some(&(head, len)) if head != 0 => (head, len),
-            _ => return,
-        }
-    };
-    // A head registered through the i386 `set_robust_list` is a
-    // `struct compat_robust_list_head`: 32-bit pointers and a 32-bit
-    // `futex_offset` (`compat_exit_robust_list`, `compat_uptr_t` /
-    // `compat_long_t`). Its recorded length says so.
-    let compat = head_len == handler_sys_set_robust_list::COMPAT_ROBUST_LIST_HEAD_SIZE;
-    let word = if compat { 4u64 } else { 8u64 };
-
-    // The robust-list head and every node/lock pointer are fully
-    // user-controlled and may be bogus (robust_smoke deliberately registers
-    // head = 0x1234abcd0000). `copy_from_user` range-validates canonicality
-    // but has no page-fault fixup, so a raw read of an unmapped-but-canonical
-    // address faults the kernel fatally. Probe the current address space first
-    // — an unmapped address ends the walk instead of crashing. (Linux's
-    // exit_robust_list relies on get_user fault fixup for the same safety.)
-    //
-    // The probe MUST match what the raw read actually hits: the hardware
-    // PAGE TABLES, not the region (VMA) list. Region membership does not
-    // imply a present page — a reserved / PROT_NONE / not-yet-faulted
-    // region, or a stale/corrupt region entry, false-positives, and the
-    // fixup-less read then faults fatally anyway. `user_page_present`
-    // walks the page tables (exactly the CPU's translation), so it says
-    // "no" for head=0x1234abcd0000 regardless of the region list.
-    let user_mapped = |uaddr: u64| -> bool {
-        current_address_space()
-            .map(|as_ref| user_page_present(&as_ref, uaddr))
-            .unwrap_or(false)
-    };
-
-    // One list word: a pointer, or the signed `futex_offset`, as stored.
-    let read_word = |uaddr: u64| -> Option<u64> {
-        if !user_mapped(uaddr) {
-            return None;
-        }
-        let mut b = [0u8; 8];
-        // SAFETY: mapping-probed above; copy_from_user range-validates +
-        // SMAP-brackets the read.
-        unsafe { copy_from_user(&mut b[..word as usize], uaddr).ok()? };
-        Some(u64::from_le_bytes(b))
-    };
-
-    let futex_offset = match read_word(head.wrapping_add(word)) {
-        Some(v) if compat => i64::from(v as u32 as i32),
-        Some(v) => v as i64,
-        None => return,
-    };
-    let pending = read_word(head.wrapping_add(2 * word)).unwrap_or(0);
-
-    let handle_lock = |entry: u64| {
-        let mut uaddr = entry.wrapping_add(futex_offset as u64);
-        if compat {
-            // `compat_ptr(entry) + futex_offset`, a 32-bit user address.
-            uaddr &= 0xFFFF_FFFF;
-        }
-        if uaddr == 0 || uaddr & 3 != 0 {
-            return;
-        }
-        // Same defense as the list walk: the futex word address derives from
-        // user-controlled pointers + offset and may be unmapped.
-        if !user_mapped(uaddr) {
-            return;
-        }
-        let mut b = [0u8; 4];
-        // SAFETY: mapping-probed above; copy_from_user range-validates +
-        // SMAP-brackets the read.
-        if unsafe { copy_from_user(&mut b, uaddr) }.is_err() {
-            return;
-        }
-        let word = u32::from_le_bytes(b);
-        if u64::from(word & FUTEX_TID_MASK) != tid {
-            return;
-        }
-        let new = (word & FUTEX_WAITERS_BIT) | FUTEX_OWNER_DIED;
-        // SAFETY: copy_to_user range-validates + SMAP-brackets the write.
-        let _ = unsafe { copy_to_user(uaddr, &new.to_le_bytes()) };
-        // `handle_futex_death`: `futex_wake(uaddr, FLAGS_SIZE_32 |
-        // FLAGS_SHARED, 1, FUTEX_BITSET_MATCH_ANY)` — a SHARED wake, keyed
-        // by `get_futex_key` in the dying task's (still current) mm.
-        if let Ok(key) = get_futex_key(false, uaddr) {
-            futex_bump_counter_key(key);
-            futex_wake_waiters_key(key, 1);
-        }
-    };
-
-    // Walk the list. Termination: `next == head` (the head's own list
-    // node is the sentinel); 0/unreadable ends the walk defensively.
-    let mut entry = match read_word(head) {
-        Some(e) => e,
-        None => return,
-    };
-    let mut steps = 0usize;
-    while entry != head && entry != 0 && steps < ROBUST_LIST_LIMIT {
-        // The pending lock (mid acquire/release) is handled once,
-        // below, per Linux semantics — skip it during the walk.
-        if entry != pending {
-            handle_lock(entry);
-        }
-        entry = match read_word(entry) {
-            Some(e) => e,
-            None => break,
-        };
-        steps += 1;
-    }
-    if pending != 0 {
-        handle_lock(pending);
-    }
-}
-
 // ── capget / capset ──────────────────────────────────────────────────
 //
 // Linux capability sets, stored per-task as three 64-bit masks
@@ -6681,7 +6501,7 @@ impl Caps {
     /// permitted and effective, the full bounding set, nothing inheritable
     /// or ambient. This is what Linux gives init (`kernel/cred.c`'s
     /// `init_cred` uses `CAP_FULL_SET` for permitted/effective/bset).
-    const fn boot() -> Self {
+    pub(crate) const fn boot() -> Self {
         Self {
             effective: CAP_FULL_SET,
             permitted: CAP_FULL_SET,
@@ -6763,38 +6583,16 @@ pub(crate) fn mdwe_denies(task: u64, old: narf_memory::RegionPerms, new: narf_me
     !old.contains(narf_memory::RegionPerms::EXEC)
 }
 
-/// Linux capability sets are keyed by scheduler TaskId, like the UID/GID rows.
-/// During glibc's setxid broadcast, each thread needs its own credential until
-/// it has run the syscall and dropped its capabilities.
-static CAP_TABLE: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, Caps>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Read a task's credential, defaulting to [`Caps::boot`].
-///
-/// The default is deliberately the FULL set rather than the empty one, and
-/// the reason is worth stating because the opposite instinct is the usual
-/// one for a security default.
-///
-/// NARF has no single "spawn init" moment in `userspace/` to seed a row at
-/// — init is created by the boot path — so a fail-closed default would
-/// leave the very first task with no capabilities and nothing able to grant
-/// it any, breaking boot outright. Every task that is FORKED gets an
-/// explicit row (see `cap_fork`), so the default applies only to the boot
-/// task, whose Linux counterpart holds exactly this credential. The result
-/// is that enforcement can only ever RESTRICT relative to today's
-/// behaviour, never grant something that was previously refused.
+/// The capability sets in `task`'s credential (`crate::cred`). They are the
+/// thread's own: during glibc's setxid broadcast each thread keeps its sets
+/// until it has run the syscall itself. Before anything set a credential they
+/// are the full ones of [`Caps::boot`], which is what init starts with.
 fn read_caps(task: u64) -> Caps {
-    let g = CAP_TABLE.lock();
-    g.as_ref()
-        .and_then(|m| m.get(&task).copied())
-        .unwrap_or_else(Caps::boot)
+    crate::cred::read(task, |cred| cred.caps)
 }
 
 fn write_caps(task: u64, caps: Caps) {
-    let mut g = CAP_TABLE.lock();
-    let m = g.get_or_insert_with(BTreeMap::new);
-    m.insert(task, caps);
+    crate::cred::update(task, |cred| cred.caps = caps);
 }
 
 /// `kernel/capability.c::capable(cap)` — does the CURRENT task hold `cap`
@@ -7472,7 +7270,7 @@ pub(crate) fn ambient_clear_all(task: u64) {
 /// first: a task that set it manages its own capability sets across uid
 /// changes, and applying half the rules would leave it with neither its
 /// own policy nor the kernel's.
-fn cap_emulate_setxuid(task: u64, old: UidGid, new: UidGid) {
+fn cap_emulate_setxuid(task: u64, caps: &mut Caps, old: UidGid, new: UidGid) {
     let root_uid = uid_from_user(task, 0).unwrap_or(u32::MAX);
     // `cap_task_fix_setuid`: `if (!issecure(SECURE_NO_SETUID_FIXUP))
     // cap_emulate_setxuid(new, old);` — the whole juggle is suppressed, not
@@ -7484,8 +7282,6 @@ fn cap_emulate_setxuid(task: u64, old: UidGid, new: UidGid) {
     }
     let was_root = old.uid == root_uid || old.euid == root_uid || old.suid == root_uid;
     let is_root = new.uid == root_uid || new.euid == root_uid || new.suid == root_uid;
-    let mut caps = read_caps(task);
-    let mut changed = false;
     if was_root && !is_root {
         // `if (!issecure(SECURE_KEEP_CAPS))`. Reads the SECUREBIT, which is
         // the same storage `PR_SET_KEEPCAPS` writes — they are one field in
@@ -7495,19 +7291,40 @@ fn cap_emulate_setxuid(task: u64, old: UidGid, new: UidGid) {
             caps.effective = 0;
         }
         caps.ambient = 0;
-        changed = true;
     }
     if old.euid == root_uid && new.euid != root_uid {
         caps.effective = 0;
-        changed = true;
     }
     if old.euid != root_uid && new.euid == root_uid {
         caps.effective = caps.permitted;
-        changed = true;
     }
-    if changed {
-        write_caps(task, caps);
-    }
+}
+
+/// Change the uids of `task`, and with them the capability sets that follow
+/// (`security_task_fix_setuid`): one new credential, so no other task ever
+/// sees the new ids with the old capabilities.
+fn change_uids(task: u64, change: impl FnOnce(&mut UidGid)) {
+    crate::cred::update(task, |cred| {
+        let old = cred.ids;
+        change(&mut cred.ids);
+        cap_emulate_setxuid(task, &mut cred.caps, old, cred.ids);
+    });
+}
+
+/// Test hook — is `cap` in `task`'s EFFECTIVE set?
+///
+/// The fs-capability fixup is only observable through the effective set, and
+/// no syscall reports it directly (`capget` reports the whole word, but the
+/// point here is one bit moving with fsuid).
+#[doc(hidden)]
+pub fn __test_cap_effective(task: u64, cap: u32) -> bool {
+    cap_effective(task, cap)
+}
+
+/// Test hook — `task`'s whole PERMITTED set, the word an exec must rebuild.
+#[doc(hidden)]
+pub fn __test_caps_permitted(task: u64) -> u64 {
+    read_caps(task).permitted
 }
 
 /// `CAP_FS_SET` (`include/linux/capability.h`) — the capabilities that
@@ -7560,36 +7377,16 @@ const CAP_FS_SET: u64 = (1 << CAP_CHOWN)
 /// root restores only what the task was permitted to hold — a task that
 /// never had CAP_DAC_OVERRIDE does not acquire it by round-tripping fsuid.
 ///
-/// LINUX-GAP: `SECURE_NO_SETUID_FIXUP` suppresses this in Linux; NARF does
-/// not model that bit, so the fixup always runs. Same gap, and for the same
-/// reason, as the one on `cap_emulate_setxuid`.
-/// Test hook — is `cap` in `task`'s EFFECTIVE set?
-///
-/// The fs-capability fixup is only observable through the effective set, and
-/// no syscall reports it directly (`capget` reports the whole word, but the
-/// point here is one bit moving with fsuid).
-#[doc(hidden)]
-pub fn __test_cap_effective(task: u64, cap: u32) -> bool {
-    cap_effective(task, cap)
-}
-
-/// Test hook — `task`'s whole PERMITTED set, the word an exec must rebuild.
-#[doc(hidden)]
-pub fn __test_caps_permitted(task: u64) -> u64 {
-    read_caps(task).permitted
-}
-
-fn cap_emulate_setfsuid(task: u64, old_fsuid: u32, new_fsuid: u32) {
+/// `SECURE_NO_SETUID_FIXUP` suppresses this, as it does `cap_emulate_setxuid`.
+fn cap_emulate_setfsuid(task: u64, caps: &mut Caps, old_fsuid: u32, new_fsuid: u32) {
+    if issecure(task, SECURE_NO_SETUID_FIXUP) {
+        return;
+    }
     let root_uid = uid_from_user(task, 0).unwrap_or(u32::MAX);
-    let mut caps = read_caps(task);
-    let before = caps.effective;
     if old_fsuid == root_uid && new_fsuid != root_uid {
         caps.effective &= !CAP_FS_SET;
     } else if old_fsuid != root_uid && new_fsuid == root_uid {
         caps.effective |= caps.permitted & CAP_FS_SET;
-    }
-    if caps.effective != before {
-        write_caps(task, caps);
     }
 }
 
@@ -7707,7 +7504,7 @@ fn bprm_fill_uid(
 ///         retval = groups_search(cred->group_info, grp);
 /// ```
 fn cred_in_group_p(task: u64, cur: UidGid, gid: u32) -> bool {
-    cur.fsgid == gid || read_groups(task).contains(&gid)
+    cur.fsgid == gid || in_supplementary_groups(task, gid)
 }
 
 /// `kernel/capability.c::ptracer_capable(current, new->user_ns)`: "an absent
@@ -8127,8 +7924,10 @@ pub(crate) fn exec_commit_credentials(task: u64, cred: &ExecCred) {
         dumpable = false;
     }
     let clear_pdeath = cred.secureexec || changed;
-    write_uidgid(task, |e| *e = new);
-    write_caps(task, cred.caps);
+    crate::cred::update(task, |committed| {
+        committed.ids = new;
+        committed.caps = cred.caps;
+    });
     modify_prctl(task, |s| {
         s.dumpable = dumpable;
         if clear_pdeath {
@@ -8266,7 +8065,7 @@ pub(crate) fn task_in_group_or_capable(task: u64, file_uid: u32, file_gid: u32) 
 
 fn in_group_or_capable(task: u64, file_uid: u32, file_gid: u32) -> bool {
     let ids = read_uidgid(task);
-    if ids.fsgid == file_gid || read_groups(task).contains(&file_gid) {
+    if ids.fsgid == file_gid || in_supplementary_groups(task, file_gid) {
         return true;
     }
     capable_wrt_inode(task, file_uid, file_gid, CAP_FSETID)
@@ -8328,23 +8127,13 @@ pub fn __test_set_dumpable_for_test(task: u64, dumpable: bool) {
     modify_prctl(task, |s| s.dumpable = dumpable);
 }
 
-/// Fork inherits all five sets unchanged (`kernel/fork.c` copies the
-/// parent's `struct cred` wholesale; capabilities are transformed at
-/// EXECVE, not at fork).
-///
-/// Fused (F2 follow-on): one CAP_TABLE acquisition for the read + write.
-/// The table is a single global lock; the old `read_caps` + `write_caps`
-/// pair took it twice for one copy. A parent with no row still gets the
-/// child an explicit row holding `Caps::boot` — `read_caps`' default —
-/// so the "every forked child gets an explicit row" invariant holds.
-fn cap_fork(parent: u64, child: u64) {
+/// `copy_creds`: the child starts with its parent's credential, the same
+/// object: ids, supplementary groups, capabilities (those change at execve,
+/// not at fork) and user namespace. Changing one task's later leaves the
+/// other's alone.
+pub(crate) fn cred_fork(parent: u64, child: u64) {
     crate::network_daemon::inherit(parent, child);
-    let mut g = CAP_TABLE.lock();
-    let inherited = g
-        .as_ref()
-        .and_then(|m| m.get(&parent).copied())
-        .unwrap_or_else(Caps::boot);
-    g.get_or_insert_with(BTreeMap::new).insert(child, inherited);
+    crate::cred::share(parent, child);
 }
 
 /// `security/commoncap.c::cap_capset` — the rules that make a capability
@@ -8397,17 +8186,10 @@ fn cap_capset(old: Caps, effective: u64, permitted: u64, inheritable: u64) -> Re
     })
 }
 
-/// Initialise the per-task capability registry. An empty map means every
-/// task reads [`Caps::boot`], which is the boot task's credential — see
-/// `read_caps` for why the default is the full set rather than the empty
-/// one.
-pub fn caps_init() {
-    *CAP_TABLE.lock() = Some(BTreeMap::new());
-}
-
+/// Reset every task's capabilities — test hook.
 #[doc(hidden)]
 pub fn __test_caps_reset() {
-    *CAP_TABLE.lock() = Some(BTreeMap::new());
+    crate::cred::update_all(|cred| cred.caps = Caps::boot());
 }
 
 /// Test-only: move a task's EFFECTIVE uid, so a case can exercise the
@@ -8415,17 +8197,10 @@ pub fn __test_caps_reset() {
 /// credential context.
 #[doc(hidden)]
 pub fn __test_set_uidgid_euid(task: u64, euid: u32) {
-    let _ = write_uidgid(task, |e| {
+    write_uidgid(task, |e| {
         e.uid = euid;
         e.euid = euid;
     });
-}
-
-/// Test-only: run the fork credential inheritance directly, without
-/// spawning a task.
-#[doc(hidden)]
-pub fn __test_cap_fork(parent: u64, child: u64) {
-    cap_fork(parent, child);
 }
 
 /// Test-only: run the setuid capability fixup with explicit `(uid, euid,
@@ -8441,7 +8216,9 @@ pub fn __test_cap_emulate_setxuid(task: u64, old: (u32, u32, u32), new: (u32, u3
         suid: t.2,
         ..Default::default()
     };
-    cap_emulate_setxuid(task, mk(old), mk(new));
+    crate::cred::update(task, |cred| {
+        cap_emulate_setxuid(task, &mut cred.caps, mk(old), mk(new));
+    });
 }
 
 /// Test-only: [`task_capable`] for an explicit task.
@@ -8492,17 +8269,11 @@ pub fn __test_uts_admin(task: u64) -> bool {
 /// survived an execve into a setuid-root binary would carry namespace-bound
 /// authority somewhere it was never meant to reach.
 #[cfg(feature = "container")]
-fn set_cred_user_ns_caps(task: u64) {
-    write_caps(
-        task,
-        Caps {
-            effective: CAP_FULL_SET,
-            permitted: CAP_FULL_SET,
-            inheritable: 0,
-            bounding: CAP_FULL_SET,
-            ambient: 0,
-        },
-    );
+pub(crate) fn set_cred_user_ns(task: u64, ns: Arc<crate::namespaces::UserNamespace>) {
+    crate::cred::update(task, |cred| {
+        cred.user_ns = Some(ns);
+        cred.caps = Caps::boot();
+    });
 }
 
 /// Test-only: install an explicit credential for `task`, so a case can
@@ -8956,7 +8727,7 @@ fn chown_setattr_check(
     }
     if set_gid {
         let ids = read_uidgid(task);
-        let in_group = ids.fsgid == new_gid || read_groups(task).contains(&new_gid);
+        let in_group = ids.fsgid == new_gid || in_supplementary_groups(task, new_gid);
         if !(owner && (new_gid == file_gid || in_group)) {
             return Err(EPERM);
         }
@@ -11967,7 +11738,7 @@ pub(crate) fn terminate_current_task(
     // Robust-futex owner-died walk — must run HERE, in the dying task's
     // own trap context (its user AS is still active for the user-memory
     // reads/writes), before any teardown.
-    robust_list_exit_walk(task);
+    crate::robust_list::exit(task);
     // wait4 rusage snapshot — same in-context requirement (EXIT_RUSAGE).
     record_exit_rusage(task, pid);
     // A fatal (default Terminate/CoreDump) signal kills the ENTIRE thread
@@ -12565,6 +12336,20 @@ fn fire_clear_child_tid_on_exit(_pid_raw: u64, tid_raw: u64) {
     if entry.shared_key != key {
         futex_bump_counter_key(entry.shared_key);
         let _ = futex_wake_one_key_spread(entry.shared_key);
+    }
+}
+
+/// `exec_mm_release`: `task`, the current task, leaves the address space of the
+/// program it replaces. Its robust futexes there are marked as its exit would
+/// mark them, and its child-tid word is cleared and a waiter woken if anybody
+/// else uses that address space (`mm_release`).
+pub(crate) fn exec_mm_release(task: u64) {
+    crate::robust_list::exit(task);
+    let shared = current_address_space().is_some_and(|mm| mm.scheduler_user_tasks() > 1);
+    if shared {
+        fire_clear_child_tid_on_exit(task, task);
+    } else {
+        let _ = take_clear_child_tid(task);
     }
 }
 
@@ -13603,10 +13388,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
     }
 
-    // Rlimits are process/TGID state (shared by CLONE_THREAD, copied by a real
-    // process clone); capabilities remain per-thread credentials and copy in
-    // both cases.
-    cap_fork(parent_pid, child_tid.raw());
+    // A thread and a process alike start with the parent's credential.
+    cred_fork(parent_pid, child_tid.raw());
     // Linux copy_io(): CLONE_IO shares the caller's existing io_context;
     // otherwise a present context is copied. This includes ioprio state.
     const CLONE_IO: u64 = 0x8000_0000;
@@ -13664,10 +13447,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     prctl_fork(parent_pid, child_tid.raw());
     // `copy_seccomp`: every child shares its parent's filter chain.
     crate::seccomp::fork(parent_pid, child_tid.raw());
-    // Credentials (uid/gid/euid/...) are copied to the child so a parent
-    // that dropped privilege stays dropped across fork/clone; a root
-    // parent stays root. Keyed by task id, so copy unconditionally.
-    uidgid_fork(parent_pid, child_tid.raw());
     // `copy_process` duplicates the task mempolicy for EVERY child
     // (`kernel/fork.c:2156`) — no CLONE_ flag guards it, so a thread
     // inherits it exactly as a forked process does. The interleave cursor
@@ -13710,13 +13489,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // namespace as owner, which must already be `child_ns_owner`.
         crate::namespaces::inherit_into_child(parent_task, child);
         if flags & crate::namespaces::CLONE_NEWUSER != 0 {
-            crate::namespaces::setns_user(
+            set_cred_user_ns(
                 child,
                 prepared_user_ns
                     .clone()
                     .expect("CLONE_NEWUSER prepared a child user namespace"),
             );
-            set_cred_user_ns_caps(child);
         }
         if flags & crate::namespaces::CLONE_NEWUTS != 0 {
             crate::namespaces::unshare_uts(child);
@@ -16270,36 +16048,14 @@ fn release_task_tables(tid: u64) {
         }
     }
 
-    // Identity / credentials / per-task knobs.
-    let credential_shard = credential_shard(tid);
-    if let Some(m) = CREDENTIAL_TABLES[credential_shard].uidgid.lock().as_mut() {
-        if let Some(row) = m.remove(&tid) {
-            nproc_ucount_adjust(row.uid, false);
-        }
-    }
-    if let Some(m) = CREDENTIAL_TABLES[credential_shard].groups.lock().as_mut() {
-        m.remove(&tid);
-    }
+    // Per-task knobs. The credential is the Task's and stays until reap.
+    crate::cred::forget_unbound(tid);
     if let Some(set) = NPROC_EXCEEDED.lock().as_mut() {
         set.remove(&tid);
     }
-    if let Some(m) = CAP_TABLE.lock().as_mut() {
-        m.remove(&tid);
-    }
     let living_group = leader_of_living_group(tid);
     match &living_group {
-        Some(group) => {
-            if let Some(m) = PRCTL_TABLE.lock().as_mut() {
-                let subreaper = m.get(&tid).is_some_and(|s| s.child_subreaper);
-                if subreaper {
-                    let kept = PrctlState { child_subreaper: true, ..PrctlState::default() };
-                    m.insert(tid, kept);
-                } else {
-                    m.remove(&tid);
-                }
-            }
-            group.rows_kept.store(true, Ordering::Release);
-        }
+        Some(group) => group.rows_kept.store(true, Ordering::Release),
         None => release_process_tables(tid),
     }
     crate::seccomp::release_task(tid);
@@ -16342,19 +16098,9 @@ fn release_task_tables(tid: u64) {
     // Task-owned /proc snapshots; release shared bytes after the owner lock.
     crate::proc_identity::clear(tid);
     ioprio_release(tid);
-    // POSIX record locks: normally already drained (fd::detach runs
-    // first in exit-observer order and wakes the waiters); this second
-    // pass is the backstop for any path that tears down tables without
-    // detaching fds. Also retire this task's own waiter entries (it
-    // may die while parked on someone else's lock).
-    {
-        for key in crate::fd::locks::release_owner(tid) {
-            for (waiter, w) in crate::fd::locks::drain_waiters(key) {
-                wake_one(waiter, w);
-            }
-        }
-        crate::fd::locks::drop_waiter_owner(tid);
-    }
+    // A task that dies while parked on a record lock leaves its queue. The
+    // locks themselves belong to its descriptor table.
+    crate::fd::locks::drop_waiter_owner(tid);
 
     // Terminal + locks + misc.
     if let Some(m) = TASK_TERMIOS.lock().as_mut() {
@@ -16371,11 +16117,9 @@ fn release_task_tables(tid: u64) {
     if let Some(entry) = bootstrap {
         entry.session.close();
     }
-    if let Some(m) = ROBUST_LIST_TABLE.lock().as_mut() {
-        // The owner-died walk already ran in the task's own exit
-        // context (robust_list_exit_walk); this is just the row.
-        m.remove(&tid);
-    }
+    // The owner-died walk already ran in the task's own exit context
+    // (`robust_list::exit`); this is for a task that ended without one.
+    crate::robust_list::forget(tid);
 
     // Interval timers: a post-mortem expiry must not raise a phantom signal.
     // POSIX timers are the process's and go with its last thread.
@@ -16684,17 +16428,14 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
         to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
     }
     crate::speculation::inherit(&to, from.spec_flags.load(Ordering::Acquire));
-    crate::network_daemon::inherit(task, leader);
     // What the leader was doing when it was killed.
     let polled = core::mem::take(&mut *to.poll_files.lock());
     let selected = to.select_park.lock().take();
     drop((polled, selected));
     to.job_stop_signal.store(0, Ordering::Release);
-    cap_fork(task, leader);
-    uidgid_fork(task, leader);
+    cred_fork(task, leader);
     ioprio_fork(task, leader, true);
     crate::fd::share(task, leader);
-    crate::fd::locks::change_owner(task, leader);
     fs_fork(task, leader, true);
     personality_fork(task, leader);
     let thread = read_prctl(task);
@@ -16711,6 +16452,7 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     signal_mask_fork(task, leader);
     exec_move_private_pending(task, leader);
     crate::ptrace::exec_transfer(task_to_linux_tid_raw(task).unwrap_or(task), pid);
+    crate::perf_event::exec_transfer(task, leader);
     TRACED_THREAD_EXIT.lock().remove(&leader);
     // The leader's own exit(2) status is not the process's any more.
     if let Some(m) = PENDING_TERMINATION.lock().as_mut() {
@@ -16886,13 +16628,7 @@ pub fn __test_task_table_residue(tid: u64) -> u32 {
         1 << 9,
     );
     r |= has(FOREGROUND_TASK.load(Ordering::Acquire) == tid, 1 << 10);
-    r |= has(
-        ROBUST_LIST_TABLE
-            .lock()
-            .as_ref()
-            .is_some_and(|m| m.contains_key(&tid)),
-        1 << 11,
-    );
+    r |= has(crate::robust_list::__test_is_registered(tid), 1 << 11);
     r
 }
 
@@ -16905,22 +16641,13 @@ pub fn __test_parent_of_set(child: u64, parent: u64) {
 /// Test-only: seed a robust-list head for `tid` without a TrapContext.
 #[doc(hidden)]
 pub fn __test_set_robust_list(tid: u64, head: u64, len: u64) {
-    let mut g = ROBUST_LIST_TABLE.lock();
-    g.get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(tid, (head, len));
+    crate::robust_list::register(tid, head, len);
 }
 
 /// Test-only: run the exit-time robust walk directly.
 #[doc(hidden)]
 pub fn __test_robust_walk(tid: u64) {
-    robust_list_exit_walk(tid);
-}
-
-/// Test-only: expose the robust-walk's page-presence gate so a test can
-/// prove region (VMA) membership is NOT mistaken for a present page.
-#[doc(hidden)]
-pub fn __test_user_page_present(as_ref: &AddressSpace, uaddr: u64) -> bool {
-    user_page_present(as_ref, uaddr)
+    crate::robust_list::exit(tid);
 }
 
 /// Test-only: set the console foreground task slot.
@@ -18344,35 +18071,10 @@ fn console_tiocgsid() -> u64 {
 // kernel-global IDs so entering a user namespace never changes identity.
 // User-visible values are translated at the ABI boundary.
 //
-// Storage is sharded by task ID so unrelated processes do not serialize
-// credential reads on the open/stat/access hot paths.
+// Storage is `crate::cred`: an immutable object per task, like `struct cred`.
 // Default identity is (uid=0, gid=0) — matches what the prior
 // noop_ok stubs returned, so consumers that didn't touch
 // setuid/setgid see no change.
-
-#[derive(Copy, Clone, Default, PartialEq, Eq)]
-struct UidGid {
-    /// Real uid/gid.
-    uid: u32,
-    gid: u32,
-    /// Effective uid/gid (geteuid/getegid).
-    euid: u32,
-    egid: u32,
-    /// Saved set-user-ID / set-group-ID (`struct cred`'s `suid`/`sgid`).
-    ///
-    /// This is not bookkeeping for `getresuid` alone — it is an INPUT to
-    /// the permission rule. `kernel/sys.c::__sys_setuid` lets a caller
-    /// WITHOUT CAP_SETUID switch only to `old->uid` or `new->suid`, which
-    /// is precisely how a set-uid program drops privilege and later
-    /// regains it. Reporting the effective id in this slot (the previous
-    /// behaviour) made that rule unstatable.
-    suid: u32,
-    sgid: u32,
-    /// Filesystem uid/gid (setfsuid/setfsgid). Tracks the effective id
-    /// unless overridden by setfs*id.
-    fsuid: u32,
-    fsgid: u32,
-}
 
 // Credentials and supplementary groups use kernel-global IDs, like Linux's
 // kuid_t/kgid_t. Only syscall inputs and user-visible outputs are translated.
@@ -18457,56 +18159,19 @@ fn gid_to_user(task: u64, gid: u32) -> u32 {
     }
 }
 
-const CREDENTIAL_SHARDS: usize = 32;
-
-#[repr(align(64))]
-struct CredentialShard {
-    uidgid: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, UidGid>>>,
-    groups:
-        narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, alloc::vec::Vec<u32>>>>,
-}
-
-impl CredentialShard {
-    const fn new() -> Self {
-        Self {
-            uidgid: narf_lib::sync::IrqSafeSpinLock::new(None),
-            groups: narf_lib::sync::IrqSafeSpinLock::new(None),
-        }
-    }
-}
-
-static CREDENTIAL_TABLES: [CredentialShard; CREDENTIAL_SHARDS] =
-    [const { CredentialShard::new() }; CREDENTIAL_SHARDS];
-
-#[inline]
-fn credential_shard(task: u64) -> usize {
-    (task as usize) & (CREDENTIAL_SHARDS - 1)
-}
-
-/// Initialise the per-task uid/gid registry. Call once at boot
-/// before any user task issues `setuid` / `getuid`.
-pub fn uidgid_init() {
-    for shard in CREDENTIAL_TABLES.iter() {
-        *shard.uidgid.lock() = Some(BTreeMap::new());
-        *shard.groups.lock() = Some(BTreeMap::new());
-    }
-    // The rows are gone, so are the per-uid counts that summarize them.
-    for counts in NPROC_UCOUNTS.iter() {
-        *counts.lock() = BTreeMap::new();
-    }
-    crate::task::reset_effective_ids();
-}
-
-/// Reset the registry — test hook.
+/// Reset every task's ids and groups — test hook.
 #[doc(hidden)]
 pub fn __test_uidgid_reset() {
-    uidgid_init();
+    crate::cred::update_all(|cred| {
+        cred.ids = UidGid::default();
+        cred.groups = None;
+    });
 }
 
 /// Set a task's (fsuid, fsgid) — test hook for the DAC security smoke.
 #[doc(hidden)]
 pub fn __test_set_fsids(task: u64, fsuid: u32, fsgid: u32) {
-    let _ = write_uidgid(task, |e| {
+    write_uidgid(task, |e| {
         e.uid = fsuid;
         e.gid = fsgid;
         e.euid = fsuid;
@@ -18607,10 +18272,7 @@ pub(crate) fn ptrace_may_access_mode(caller: u64, target: u64, creds: PtraceCred
 }
 
 fn read_uidgid(task: u64) -> UidGid {
-    let g = CREDENTIAL_TABLES[credential_shard(task)].uidgid.lock();
-    g.as_ref()
-        .and_then(|m| m.get(&task).copied())
-        .unwrap_or_default()
+    crate::cred::read(task, |cred| cred.ids)
 }
 
 /// Whether the calling task may reach BPF at all.
@@ -18940,7 +18602,10 @@ pub fn report_ucred_to(reader: u64, mut cred: crate::socket::Ucred) -> crate::so
 /// this directly only when no inode is involved (e.g. building a FUSE
 /// request context, which needs the ids alone).
 pub(crate) fn current_accessor(task: u64) -> narf_filesystem::Accessor {
-    let acc = read_uidgid(task);
+    // One snapshot answers everything below: the groups and both DAC
+    // capabilities belong to the same credential as the ids.
+    let cred = crate::cred::snapshot(task);
+    let acc = cred.ids;
     // Supplementary groups are part of the identity, not an extra. Linux's
     // group triplet test is in_group_p(), which matches the fsgid OR any
     // group from setgroups(2). Dropping them here demotes the process to the
@@ -18948,16 +18613,11 @@ pub(crate) fn current_accessor(task: u64) -> narf_filesystem::Accessor {
     // supplementarily — which is precisely how kwin lost /dev/dri/card0
     // (crw-rw---- root:video) despite narf being in `video`, and with it the
     // whole Plasma session.
-    let groups = read_groups(task);
-    // One immutable credential snapshot answers both DAC capability bits.
-    // Besides avoiding duplicate registry/PID-translation walks on every
-    // open, this makes the pair coherent if another thread changes the
-    // process credential concurrently.
-    let effective_caps = read_caps(task).effective;
+    let groups = cred.groups.as_deref().map_or_else(alloc::vec::Vec::new, <[u32]>::to_vec);
+    let effective_caps = cred.caps.effective;
     #[cfg(feature = "container")]
     {
-        let uns = crate::namespaces::current_user_ns(task);
-        if !uns.is_initial() {
+        if cred.user_ns.as_ref().is_some_and(|ns| !ns.is_initial()) {
             return narf_filesystem::Accessor {
                 uid: acc.fsuid,
                 gid: acc.fsgid,
@@ -19008,22 +18668,6 @@ fn fuse_request_context() -> narf_filesystem::fuse_conn::FuseRequestContext {
 #[doc(hidden)]
 pub fn __test_current_accessor(task: u64) -> narf_filesystem::Accessor {
     current_accessor(task)
-}
-
-/// Copy the parent's credential entry (uid/gid/euid/egid/fsuid/fsgid)
-/// to the child on fork/clone. Mirrors [`cwd_fork`]. If the parent has
-/// no explicit entry it is the default (all zero = root), so the child
-/// also defaults to root and we can skip the insert. This makes a
-/// dropped uid survive fork while leaving root parents as root.
-pub fn uidgid_fork(parent: u64, child: u64) {
-    let uidgid = read_uidgid(parent);
-    if uidgid != UidGid::default() {
-        let _ = write_uidgid(child, |entry| *entry = uidgid);
-    }
-    let groups = read_groups(parent);
-    if !groups.is_empty() {
-        let _ = write_groups(child, groups);
-    }
 }
 
 // ── DAC: path-walk search permission ───────────────────────────────
@@ -19396,49 +19040,22 @@ fn node_permission(
 }
 
 pub(crate) fn read_groups(task: u64) -> alloc::vec::Vec<u32> {
-    CREDENTIAL_TABLES[credential_shard(task)]
-        .groups
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&task).cloned())
-        .unwrap_or_default()
+    crate::cred::groups(task).map_or_else(alloc::vec::Vec::new, |groups| groups.to_vec())
 }
 
-pub(crate) fn write_groups(task: u64, groups: alloc::vec::Vec<u32>) -> bool {
-    let mut table = CREDENTIAL_TABLES[credential_shard(task)].groups.lock();
-    let Some(map) = table.as_mut() else {
-        return false;
-    };
-    if groups.is_empty() {
-        map.remove(&task);
-    } else {
-        map.insert(task, groups);
-    }
-    true
+/// `groups_search(cred->group_info, gid)`.
+pub(crate) fn in_supplementary_groups(task: u64, gid: u32) -> bool {
+    crate::cred::groups(task).is_some_and(|groups| groups.contains(&gid))
 }
 
-fn write_uidgid<F: FnOnce(&mut UidGid)>(task: u64, f: F) -> bool {
-    let effective = {
-        let mut g = CREDENTIAL_TABLES[credential_shard(task)].uidgid.lock();
-        let Some(m) = g.as_mut() else {
-            return false;
-        };
-        let before = m.get(&task).map(|row| row.uid);
-        let entry = m.entry(task).or_default();
-        f(entry);
-        // The count moves with the row, under the row's shard lock: a new
-        // row joins its uid, a real-uid change leaves one uid for another.
-        if before != Some(entry.uid) {
-            if let Some(old) = before {
-                nproc_ucount_adjust(old, false);
-            }
-            nproc_ucount_adjust(entry.uid, true);
-        }
-        (entry.euid, entry.egid)
-    };
-    // Do not nest the task registry lock under the credential shard lock.
-    crate::task::cache_effective_ids(task, effective.0, effective.1);
-    true
+pub(crate) fn write_groups(task: u64, groups: alloc::vec::Vec<u32>) {
+    let groups = (!groups.is_empty()).then(|| Arc::from(groups));
+    crate::cred::update(task, |cred| cred.groups = groups);
+}
+
+/// Change ids that no capability follows; [`change_uids`] is for uids.
+fn write_uidgid(task: u64, change: impl FnOnce(&mut UidGid)) {
+    crate::cred::update(task, |cred| change(&mut cred.ids));
 }
 
 /// Write `val` into each of the (up to three) user `u32` out-pointers
@@ -19965,19 +19582,18 @@ fn rlimit_cpu_tick(task: u64) {
 /// CAP_SYS_ADMIN exempts a task from RLIMIT_NPROC.
 pub(crate) const CAP_SYS_RESOURCE: u32 = 24;
 
-/// Linux's `UCOUNT_RLIMIT_NPROC` ucounts: credential rows per REAL uid.
+/// Linux's `UCOUNT_RLIMIT_NPROC` ucounts: tasks per REAL uid.
 ///
 /// The count is not a separate truth that task creation, exit and set*uid
 /// must each remember to update — a missed decrement would wedge that uid's
-/// forks for the rest of the boot. It is a summary of the credential rows,
-/// changed only where a row is inserted, removed or given a new real uid,
-/// and inside that row's shard lock, so it always equals the number of rows
-/// with that uid. The rows are removed at reap (see the teardown block), so
-/// each live or zombie task contributes exactly one.
+/// forks for the rest of the boot. It is a summary of the tasks' credentials,
+/// changed only where `crate::cred` replaces one or lets it go, and inside
+/// the lock that guards that task's reference.
 ///
-/// Zombies count, matching Linux: the ucount is released in
-/// `release_task`, not at exit, so a process that has exited but not been
-/// reaped still occupies a slot.
+/// Zombies count, as in Linux: a task leaves the count in `release_task`, not
+/// at exit, so a process that has exited but not been reaped still occupies a
+/// slot. Tasks that still have the credential init booted with are left out;
+/// root is exempt from the limit.
 ///
 /// Sharded by uid; a fork's limit check takes one shard lock, never a scan
 /// of every task (with RLIMIT_NPROC finite by default, every unprivileged
@@ -19992,10 +19608,10 @@ fn nproc_ucount_shard(uid: u32) -> &'static narf_lib::sync::IrqSafeSpinLock<BTre
     &NPROC_UCOUNTS[hash as usize & (NPROC_UCOUNT_SHARDS - 1)]
 }
 
-/// One row joined (`inc`) or left `uid`. Called with that row's credential
-/// shard lock held; the ucount shard lock nests inside it and is never held
+/// One task joined (`inc`) or left `uid`. Called with the lock on that task's
+/// credential held; the ucount shard lock nests inside it and is never held
 /// while taking a credential lock.
-fn nproc_ucount_adjust(uid: u32, inc: bool) {
+pub(crate) fn nproc_ucount_adjust(uid: u32, inc: bool) {
     let mut counts = nproc_ucount_shard(uid).lock();
     if inc {
         *counts.entry(uid).or_insert(0) += 1;
@@ -20010,19 +19626,6 @@ fn nproc_ucount_adjust(uid: u32, inc: bool) {
 /// Live tasks whose REAL uid is `uid`.
 fn nproc_count_for_uid(uid: u32) -> u64 {
     nproc_ucount_shard(uid).lock().get(&uid).copied().unwrap_or(0)
-}
-
-/// Every credential row's real uid, counted by scanning — the definition
-/// the maintained ucounts must agree with.
-#[doc(hidden)]
-pub(crate) fn __test_nproc_scan_count(uid: u32) -> u64 {
-    CREDENTIAL_TABLES.iter().fold(0u64, |total, shard| {
-        let guard = shard.uidgid.lock();
-        let n = guard
-            .as_ref()
-            .map_or(0, |m| m.values().filter(|ids| ids.uid == uid).count());
-        total.saturating_add(n as u64)
-    })
 }
 
 #[doc(hidden)]

@@ -884,7 +884,7 @@ kernel_test_in!("userspace", smoke_userspace_process_id_and_aux);
 fn smoke_userspace_setuid_setgid_round_trip() -> TestResult {
     use crate::{
         install_core_syscalls, install_global, kernel_syscall_entry, syscall::__test_clear_global,
-        uidgid_init, Syscall, SyscallArgs, SyscallReturn, SyscallTable, TrapContext,
+        Syscall, SyscallArgs, SyscallReturn, SyscallTable, TrapContext,
     };
 
     struct FakeCtx {
@@ -924,7 +924,7 @@ fn smoke_userspace_setuid_setgid_round_trip() -> TestResult {
     let mut t = SyscallTable::new();
     install_core_syscalls(&mut t);
     install_global(t);
-    uidgid_init();
+    crate::handlers::__test_uidgid_reset();
 
     fn call(s: Syscall, arg0: u64) -> Option<SyscallReturn> {
         let mut ctx = FakeCtx {

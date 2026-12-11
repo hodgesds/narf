@@ -55,6 +55,7 @@ pub(crate) mod bpf_iter;
 pub mod compat32;
 pub mod coredump;
 mod cpu_timer;
+mod cred;
 pub mod elf;
 pub mod ephemeral_port;
 pub mod epoll;
@@ -97,6 +98,7 @@ pub mod ptrace;
 #[cfg(target_arch = "x86_64")]
 mod resctrl;
 mod rlimit;
+mod robust_list;
 mod rps_files;
 pub mod seccomp;
 pub mod select;
@@ -203,7 +205,9 @@ mod abi_procfd_tests;
 mod abi_pty_tests;
 mod abi_readahead_tests;
 mod abi_readdir_tests;
+mod abi_record_lock_tests;
 mod abi_remount_tests;
+mod abi_robust_list_tests;
 mod abi_sched_tests;
 mod abi_signal_tests;
 mod abi_socket_errno_tests;
@@ -298,7 +302,7 @@ pub use handlers::{
     publish_mempolicy_for_fault, release_external_shared_frame, restore_address_space_lookup,
     retain_external_shared_frame, rlimit_init, sched_param_init, set_exit_landing, sid_init,
     sigaction_init, sigaction_lookup, signal_delivery_hook, signal_init, signal_mask_for_delivery,
-    signal_mask_of, signal_pending_of, sync_signal_hook, uidgid_init, umask_init, vector_to_signum,
+    signal_mask_of, signal_pending_of, sync_signal_hook, umask_init, vector_to_signum,
     SyncFaultInfo,
 };
 pub use loader::{

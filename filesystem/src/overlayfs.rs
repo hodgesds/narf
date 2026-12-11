@@ -1364,8 +1364,8 @@ impl FileOps for OverlayFile {
         Box::pin(async move { self.ensure_copied_up().await?.set_perms(perms).await })
     }
 
-    fn flush<'a>(&'a self) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.active().flush().await })
+    fn flush<'a>(&'a self, lock_owner: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.active().flush(lock_owner).await })
     }
 
     fn has_flush(&self) -> bool {

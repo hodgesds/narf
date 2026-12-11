@@ -378,7 +378,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // Record the explicit ProcessId ↔ TaskId binding.  Must happen
     // before any code that crosses the ID-space boundary.
     register_pid_task_mapping(child_pid.raw(), child_tid.raw());
-    cap_fork(parent_pid, child_tid.raw());
+    cred_fork(parent_pid, child_tid.raw());
     // comm, exe, image mappings, argv, environ and auxv: the same identity
     // the clone path inherits. A fork(2) child (musl issues SYS_fork) used to
     // read an empty /proc/self/{comm,exe,cmdline,environ,auxv}.
@@ -394,7 +394,6 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     personality_fork(parent_pid, child_tid.raw());
     prctl_fork(parent_pid, child_tid.raw());
     crate::seccomp::fork(parent_pid, child_tid.raw());
-    uidgid_fork(parent_pid, child_tid.raw());
     // `copy_process` duplicates the task mempolicy for every child, and
     // carries the interleave cursor and the NUMA-balancing pacing with it.
     // One fused call: a single mempolicy gate check, then one pass over the
@@ -419,7 +418,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     #[cfg(feature = "container")]
     {
         let parent_task = current_task_id();
-        // UTS / NET / IPC / User namespaces share the parent's Arc.
+        // UTS / NET / IPC namespaces share the parent's Arc.
         crate::namespaces::inherit_into_child(parent_task, child_tid.raw());
     }
     // A forked child joins its parent's cgroup. cgroup membership is keyed by

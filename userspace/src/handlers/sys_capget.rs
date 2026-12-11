@@ -77,7 +77,7 @@ pub(crate) fn sys_capget(ctx: &mut dyn TrapContext) {
     // `cap_get_target_pid()` resolves the header pid with
     // `find_task_by_vpid()` — in the CALLER's pid namespace — and reports
     // -ESRCH when no such task exists. Using the inner pid as the raw
-    // CAP_TABLE key both read an unrelated task's caps and reported an
+    // key both read an unrelated task's caps and reported an
     // all-zero set for a pid that does not exist at all, which a caller
     // cannot tell apart from "that process holds no capabilities".
     // (Same defect capset fixed as audit finding #19.)

@@ -30,6 +30,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
 
+pub mod locks;
 pub(crate) mod names;
 mod read_index;
 pub(crate) mod readahead;
@@ -305,13 +306,10 @@ impl OpenFileDescription {
             }
         }
     }
-    /// This description's identity, used as the owner of its OFD locks.
-    ///
-    /// The same address `Arc::as_ptr` yields, and the same address `Drop`
-    /// sees, so a lock taken through one descriptor is released when the
-    /// last alias of the description goes away.
+    /// This description's identity as the owner of its OFD and `flock` locks.
+    /// Never reused, and never a descriptor table's ([`FdTable::owner_id`]).
     pub(crate) fn lock_owner(&self) -> u64 {
-        self as *const Self as usize as u64
+        self.fasync_waiter_id
     }
 
     pub(crate) fn offset(&self) -> u64 {
@@ -490,6 +488,25 @@ pub struct FdTable {
     /// Shared owners install a lazy RCU lookup view. Standalone tables retain
     /// their allocation-free const constructor and need no read-side index.
     read_view: Option<Arc<ReadIndex>>,
+    /// The shared owner's identity, Linux's `files_struct *` as an `fl_owner_t`:
+    /// the owner of POSIX record locks and the one a filesystem's flush hook is
+    /// told. Never reused. 0 for a standalone table.
+    owner_id: u64,
+    /// This table has taken a POSIX record lock, so a close has to look for
+    /// locks to drop. Never cleared.
+    record_locks: bool,
+}
+
+/// A file taken out of a descriptor table: what [`close_files`] and
+/// [`release_closed`] need to know about the descriptor that named it.
+#[allow(missing_debug_implementations)] // `FileOps` has none.
+pub struct ClosedFile {
+    pub ops: Arc<dyn FileOps>,
+    /// [`FdTable::owner_id`] of the table it was in.
+    owner: u64,
+    /// The table may hold POSIX record locks on the file. Never so for an
+    /// `O_PATH` descriptor: closing one leaves the locks alone.
+    record_locks: bool,
 }
 
 /// Why a descriptor could not be allocated.
@@ -520,6 +537,23 @@ impl FdTable {
             // them yet, and a limit of zero there would fail every one.
             nofile_limit: u64::MAX,
             read_view: None,
+            owner_id: 0,
+            record_locks: false,
+        }
+    }
+
+    /// Who owns the POSIX record locks taken through this table. `taking` says
+    /// that one is about to be: from then on a close drops them.
+    pub(crate) fn record_lock_owner(&mut self, taking: bool) -> u64 {
+        self.record_locks |= taking;
+        self.owner_id
+    }
+
+    fn closed(&self, entry: FdEntry) -> ClosedFile {
+        ClosedFile {
+            owner: self.owner_id,
+            record_locks: self.record_locks && entry.status_flags & O_PATH == 0,
+            ops: entry.ops,
         }
     }
 
@@ -808,13 +842,13 @@ impl FdTable {
     /// Duplicate `oldfd` onto one exact slot, atomically replacing that slot.
     /// `None` when `oldfd` is not open (or `newfd` is reserved); otherwise the
     /// file the replaced slot held, which the caller passes to
-    /// [`release_closed`] once the table lock is dropped (`do_dup2` closes it).
+    /// [`close_files`] once the table lock is dropped (`do_dup2` closes it).
     pub fn duplicate_to(
         &mut self,
         oldfd: u32,
         newfd: u32,
         flags: u32,
-    ) -> Option<Option<Arc<dyn FileOps>>> {
+    ) -> Option<Option<ClosedFile>> {
         // An in-flight fanotify event owns this number until its metadata copy
         // commits or rolls back; do not publish another object into it.
         if self.reserved.contains(&newfd) {
@@ -834,7 +868,7 @@ impl FdTable {
             .slots
             .get_mut(newfd as usize)
             .and_then(Option::take)
-            .map(|entry| entry.ops);
+            .map(|entry| self.closed(entry));
         self.set_with_description(newfd, clone, description);
         Some(replaced)
     }
@@ -896,7 +930,7 @@ impl FdTable {
     /// Remove and return the entry at `fd` while retaining its backing object
     /// for close-time flush and object-specific cleanup outside the table
     /// lock. Returns `None` when the descriptor was not open.
-    pub(crate) fn take(&mut self, fd: u32) -> Option<FdEntry> {
+    pub(crate) fn take(&mut self, fd: u32) -> Option<ClosedFile> {
         let i = fd as usize;
         match self.slots.get_mut(i) {
             Some(slot @ Some(_)) => {
@@ -905,7 +939,7 @@ impl FdTable {
                 self.next_fd = self.next_fd.min(i);
                 self.publish_fd(fd);
                 drop(description);
-                entry
+                entry.map(|entry| self.closed(entry))
             }
             _ => None,
         }
@@ -927,8 +961,8 @@ impl FdTable {
     /// inclusive range `[first, last]`. With `cloexec` set
     /// (CLOSE_RANGE_CLOEXEC) the fds are marked FD_CLOEXEC instead of
     /// being closed. Out-of-range bounds are clamped to the table. Returns
-    /// the closed files for [`release_closed`].
-    pub fn close_range(&mut self, first: u32, last: u32, cloexec: bool) -> Vec<Arc<dyn FileOps>> {
+    /// the closed files for [`close_files`].
+    pub fn close_range(&mut self, first: u32, last: u32, cloexec: bool) -> Vec<ClosedFile> {
         let mut closed = Vec::new();
         let lo = first as usize;
         if lo >= self.slots.len() {
@@ -943,8 +977,8 @@ impl FdTable {
                 if cloexec {
                     self.slots[i].as_mut().unwrap().flags |= FD_CLOEXEC;
                     self.publish_fd(i as u32);
-                } else if let Some(entry) = self.take(i as u32) {
-                    closed.push(entry.ops);
+                } else if let Some(file) = self.take(i as u32) {
+                    closed.push(file);
                 }
             }
         }
@@ -955,15 +989,15 @@ impl FdTable {
     /// closed files; dropping them releases each `Arc<dyn FileOps>`
     /// reference (closing the underlying object when this was the last
     /// holder) after [`release_closed`] has run.
-    pub fn close_cloexec_slots(&mut self) -> Vec<Arc<dyn FileOps>> {
+    pub fn close_cloexec_slots(&mut self) -> Vec<ClosedFile> {
         let mut closed = Vec::new();
         for i in 0..self.slots.len() {
             if self.slots[i]
                 .as_ref()
                 .is_some_and(|entry| entry.flags & FD_CLOEXEC != 0)
             {
-                if let Some(entry) = self.take(i as u32) {
-                    closed.push(entry.ops);
+                if let Some(file) = self.take(i as u32) {
+                    closed.push(file);
                 }
             }
         }
@@ -2166,9 +2200,37 @@ pub fn fork(parent: u64, child: u64) -> usize {
     copied
 }
 
+/// `filp_close` for files a system call took out of `task`'s table: tell the
+/// filesystem, which may block, then [`release_closed`]. Call this after the
+/// table lock is released.
+pub(crate) fn close_files(task: u64, closed: impl IntoIterator<Item = ClosedFile>) {
+    for file in closed {
+        // Linux invokes the flush hook for each closing descriptor, with the
+        // owner whose record locks end here. The descriptor remains removed
+        // even if flushing fails.
+        if file.ops.has_flush() {
+            let _ = crate::handlers::poll_blocking(file.ops.flush(file.owner));
+        }
+        release_closed(task, [file]);
+    }
+}
+
+/// What every close does, also where nothing may block: drop the table's POSIX
+/// record locks on the file (`locks_remove_posix`), then
+/// [`release_registration`]. Call this after the table lock is released.
+// LINUX-GAP: exec's close-on-exec sweep and exit come here directly, so a
+// filesystem's flush hook is not told about those closes.
+pub(crate) fn release_closed(task: u64, closed: impl IntoIterator<Item = ClosedFile>) {
+    for file in closed {
+        if file.record_locks {
+            locks::remove_posix(locks::FileKey::of(&file.ops), file.owner);
+        }
+        release_registration(task, &file.ops);
+    }
+}
+
 /// Release what a socket holds globally (a bound unix name, a listening or
-/// bound port, a TCP connection) for every file in `closed` whose last
-/// descriptor `task` just dropped.
+/// bound port, a TCP connection) if `task` just dropped its last descriptor.
 ///
 /// Linux ties these to the socket's lifetime: `sock_close` → `unix_release` /
 /// `inet_release` runs when the last reference to the open file goes,
@@ -2180,33 +2242,30 @@ pub fn fork(parent: u64, child: u64) -> usize {
 /// a socket nobody owns, and a later connect(2) to it succeeds and then
 /// waits forever for an accept that never comes.
 ///
-/// Call this after the table lock is released. A file still open in this
-/// task's table or any other task's (a fork or SCM_RIGHTS sharer) stays
-/// bound.
-pub(crate) fn release_closed(task: u64, closed: impl IntoIterator<Item = Arc<dyn FileOps>>) {
-    for ops in closed {
-        let Some(sock) = ops
-            .as_any()
-            .and_then(|ops| ops.downcast_ref::<crate::socket::SocketFile>())
-        else {
-            continue;
-        };
-        // Unnamed socketpair endpoints have no global registration, so they
-        // avoid all alias scans. A duplicated listener remains bound when
-        // either descriptor is closed; Arc strong counts also include epoll
-        // and ancillary-data references and therefore cannot answer this.
-        if !sock.has_registration() {
-            continue;
-        }
-        let own = TABLES[table_shard(task)].tables.lock().get(&task).cloned();
-        let has_duplicate = own.is_some_and(|binding| binding.table.lock().contains_ops(&ops));
-        // `contains_ops` only sees THIS process's descriptors. A fork gives
-        // every child its own table holding the same file description, so
-        // each of them looks like the last owner. Release the binding only
-        // when no other table owns this description either.
-        if !has_duplicate && !ops_held_by_other_task(task, &ops) {
-            sock.unregister();
-        }
+/// A file still open in this task's table or any other task's (a fork or
+/// SCM_RIGHTS sharer) stays bound.
+fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
+    let Some(sock) = ops
+        .as_any()
+        .and_then(|ops| ops.downcast_ref::<crate::socket::SocketFile>())
+    else {
+        return;
+    };
+    // Unnamed socketpair endpoints have no global registration, so they
+    // avoid all alias scans. A duplicated listener remains bound when
+    // either descriptor is closed; Arc strong counts also include epoll
+    // and ancillary-data references and therefore cannot answer this.
+    if !sock.has_registration() {
+        return;
+    }
+    let own = TABLES[table_shard(task)].tables.lock().get(&task).cloned();
+    let has_duplicate = own.is_some_and(|binding| binding.table.lock().contains_ops(ops));
+    // `contains_ops` only sees THIS process's descriptors. A fork gives
+    // every child its own table holding the same file description, so
+    // each of them looks like the last owner. Release the binding only
+    // when no other table owns this description either.
+    if !has_duplicate && !ops_held_by_other_task(task, ops) {
+        sock.unregister();
     }
 }
 
@@ -2342,17 +2401,6 @@ pub fn detach(task_id: u64) {
     // SharedTable's destructor closes the entries even when a concurrent
     // lookup owns the final temporary reference after this registry removal.
     drop(table);
-    // Drop any advisory POSIX locks the task held so its peers can
-    // make progress on shared inodes — and wake their F_SETLKW waiters
-    // NOW. This is the FIRST of the two exit-path release_owner calls
-    // (release_task_tables runs after and finds the table already
-    // drained), so the immediate wake must fire from here or a waiter
-    // blocked on a dead holder only gets its 1 ms backstop.
-    for key in locks::release_owner(task_id) {
-        for (waiter, w) in locks::drain_waiters(key) {
-            crate::handlers::wake_one(waiter, w);
-        }
-    }
 }
 
 /// Test/reset hook — wipe every per-task table. Lets independent
@@ -2368,260 +2416,4 @@ pub fn __test_reset() {
 /// Number of tasks with at least one fd installed. Diagnostic.
 pub fn live_task_count() -> usize {
     TABLES.iter().map(|s| s.tables.lock().len()).sum()
-}
-
-// ── Advisory POSIX file locks (Wave-68, linux-compat) ──────────────
-//
-// `fcntl(F_SETLK/F_SETLKW/F_GETLK)` advisory range locks. Keyed by
-// the underlying open-file object identity (`Arc::as_ptr` cast to
-// usize), so two fds that point at the same inode share locks.
-// Conflict rule: a write lock conflicts with any other lock on an
-// overlapping range; a read lock conflicts only with a write lock.
-// `owner` is the holding task id — same owner replaces / extends.
-//
-// F_SETLKW (blocking) is *not* wired to a waker; today it returns
-// EAGAIN on conflict just like F_SETLK. A follow-up wave will add
-// the per-inode wait queue.
-
-pub mod locks {
-    use super::*;
-
-    /// `l_type` values from POSIX `struct flock`.
-    pub const F_RDLCK: i16 = 0;
-    pub const F_WRLCK: i16 = 1;
-    pub const F_UNLCK: i16 = 2;
-
-    /// Which OWNER NAMESPACE a lock's `owner` field names.
-    ///
-    /// Linux's `fl_owner` is `current->files` for a traditional POSIX
-    /// record lock and the `struct file *` for an open-file-description
-    /// lock, so the two are never the same owner even when one process
-    /// holds both.
-    ///
-    /// What actually separates them here is the owner VALUE — a task id
-    /// versus a description address, which do not collide in practice.
-    /// Stubbing this discriminant out changes no test; stubbing the OFD
-    /// owner back to the task fails five. So this is belt-and-braces: it
-    /// removes the reliance on those two value spaces staying disjoint,
-    /// rather than being the thing that makes the rule work. Recorded
-    /// because the difference matters to anyone deciding it is redundant.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum LockKind {
-        /// `fl_owner = current->files` — released when the process exits,
-        /// and (on Linux) by closing ANY descriptor to the file.
-        Posix,
-        /// `FL_OFDLCK`, `fl_owner = filp` — released only when the last
-        /// descriptor referring to that open file description is closed,
-        /// and inherited across fork because the description is shared.
-        Ofd,
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct Lock {
-        pub owner: u64,
-        pub kind: LockKind,
-        pub ty: i16, // F_RDLCK or F_WRLCK
-        pub start: i64,
-        pub len: i64, // 0 = to EOF
-        /// `st_dev` / `st_ino` of the locked file, captured when the lock
-        /// is taken.
-        ///
-        /// `/proc/locks` prints `MAJOR:MINOR:ino` per Linux's
-        /// `lock_get_status`, and the table is keyed by a `FileOps`
-        /// POINTER — which cannot be dereferenced later, because nothing
-        /// here keeps the `Arc` alive. Recording the identity at
-        /// acquisition is what makes the file renderable at all.
-        pub dev: u64,
-        pub ino: u64,
-    }
-
-    impl Lock {
-        /// Inclusive end of this range; `i64::MAX` if `len == 0`.
-        pub fn end(&self) -> i64 {
-            if self.len == 0 {
-                i64::MAX
-            } else {
-                self.start.saturating_add(self.len).saturating_sub(1)
-            }
-        }
-        pub fn overlaps(&self, other: &Lock) -> bool {
-            self.start <= other.end() && other.start <= self.end()
-        }
-        /// Same owner in the same namespace — Linux `posix_same_owner`.
-        ///
-        /// A process's own OFD lock and its own POSIX lock are NOT the same
-        /// owner, and do conflict. That is the point of the feature: a
-        /// thread can take an OFD lock the rest of its own process must
-        /// respect.
-        pub fn same_owner(&self, other: &Lock) -> bool {
-            self.kind == other.kind && self.owner == other.owner
-        }
-        pub fn conflicts(&self, other: &Lock) -> bool {
-            if self.same_owner(other) {
-                return false;
-            }
-            if !self.overlaps(other) {
-                return false;
-            }
-            self.ty == F_WRLCK || other.ty == F_WRLCK
-        }
-    }
-
-    static TABLE: IrqSafeSpinLock<Option<BTreeMap<usize, Vec<Lock>>>> = IrqSafeSpinLock::new(None);
-
-    fn ensure() {
-        let mut g = TABLE.lock();
-        if g.is_none() {
-            *g = Some(BTreeMap::new());
-        }
-    }
-
-    /// Attempt to install `req`. Returns Ok if installed, Err with
-    /// the first conflicting lock if not.
-    pub fn try_set(key: usize, req: Lock) -> Result<(), Lock> {
-        ensure();
-        let mut g = TABLE.lock();
-        let map = g.as_mut().unwrap();
-        let bucket = map.entry(key).or_default();
-        if req.ty == F_UNLCK {
-            bucket.retain(|l| !(l.same_owner(&req) && l.overlaps(&req)));
-            return Ok(());
-        }
-        for l in bucket.iter() {
-            if l.conflicts(&req) {
-                return Err(*l);
-            }
-        }
-        // Merge with same-owner locks of the same type, drop covered.
-        bucket.retain(|l| !(l.same_owner(&req) && l.overlaps(&req)));
-        bucket.push(req);
-        Ok(())
-    }
-
-    /// Every record lock currently held, for `/proc/locks`.
-    ///
-    /// Flattened across files: the caller renders one line each, and the
-    /// key (a `FileOps` pointer) is deliberately not exposed — the
-    /// `(dev, ino)` on each lock is the identity userspace is given.
-    pub fn snapshot() -> Vec<Lock> {
-        let g = TABLE.lock();
-        let Some(map) = g.as_ref() else {
-            return Vec::new();
-        };
-        map.values().flat_map(|v| v.iter().copied()).collect()
-    }
-
-    /// Probe `req`. If a conflict exists, returns the blocker; else
-    /// returns None (caller should report F_UNLCK).
-    pub fn probe(key: usize, req: Lock) -> Option<Lock> {
-        let g = TABLE.lock();
-        let map = g.as_ref()?;
-        let bucket = map.get(&key)?;
-        bucket.iter().copied().find(|l| l.conflicts(&req))
-    }
-
-    /// Drop every lock owned by `owner`. Call on task exit so leaked
-    /// locks don't pin out other tasks forever. Returns the keys that
-    /// actually lost a lock — the caller wakes their F_SETLKW waiters
-    /// (the wake needs `wake_one`, which lives with the handlers).
-    pub fn release_owner(owner: u64) -> Vec<usize> {
-        release_owner_of_kind(owner, LockKind::Posix)
-    }
-
-    /// The POSIX record locks of `from` belong to `to` now. An exec keeps
-    /// the process's locks, also when it ends the thread they are kept under.
-    pub fn change_owner(from: u64, to: u64) {
-        if let Some(map) = TABLE.lock().as_mut() {
-            for lock in map.values_mut().flatten() {
-                if lock.kind == LockKind::Posix && lock.owner == from {
-                    lock.owner = to;
-                }
-            }
-        }
-    }
-
-    /// Drop every OFD lock held by one open file description. Called from
-    /// that description's `Drop`, which is precisely "the last descriptor
-    /// referring to it was closed" — the release rule an OFD lock has
-    /// instead of the process-exit one.
-    pub fn release_ofd_owner(owner: u64) -> Vec<usize> {
-        release_owner_of_kind(owner, LockKind::Ofd)
-    }
-
-    fn release_owner_of_kind(owner: u64, kind: LockKind) -> Vec<usize> {
-        let mut g = TABLE.lock();
-        let map = match g.as_mut() {
-            Some(m) => m,
-            None => return Vec::new(),
-        };
-        let mut touched = Vec::new();
-        for (key, bucket) in map.iter_mut() {
-            let before = bucket.len();
-            bucket.retain(|l| !(l.kind == kind && l.owner == owner));
-            if bucket.len() != before {
-                touched.push(*key);
-            }
-        }
-        map.retain(|_, v| !v.is_empty());
-        touched
-    }
-
-    // ── F_SETLKW waiters ─────────────────────────────────────────────
-    //
-    // key → (tid → waker). Registered by `park_should_block` while a
-    // task is parked in a blocked F_SETLKW (the uctx `flock_key` field
-    // routes it here, exactly like `futex_uaddr` routes to the futex
-    // queue); drained-and-woken by the unlock paths so a waiter retries
-    // IMMEDIATELY instead of riding out its 1 ms wheel backstop. The
-    // backstop stays armed — it bounds the register-vs-unlock race
-    // window to one period, so a missed wake degrades, never wedges.
-    static WAITERS: IrqSafeSpinLock<Option<BTreeMap<usize, BTreeMap<u64, core::task::Waker>>>> =
-        IrqSafeSpinLock::new(None);
-
-    pub fn register_waiter(key: usize, tid: u64, waker: core::task::Waker) {
-        let mut g = WAITERS.lock();
-        g.get_or_insert_with(BTreeMap::new)
-            .entry(key)
-            .or_default()
-            .insert(tid, waker);
-    }
-
-    pub fn drop_waiter(key: usize, tid: u64) {
-        let mut g = WAITERS.lock();
-        if let Some(m) = g.as_mut() {
-            if let Some(set) = m.get_mut(&key) {
-                set.remove(&tid);
-                if set.is_empty() {
-                    m.remove(&key);
-                }
-            }
-        }
-    }
-
-    /// Drop `tid` from every key's waiter set (task exit).
-    pub fn drop_waiter_owner(tid: u64) {
-        let mut g = WAITERS.lock();
-        if let Some(m) = g.as_mut() {
-            for set in m.values_mut() {
-                set.remove(&tid);
-            }
-            m.retain(|_, s| !s.is_empty());
-        }
-    }
-
-    /// Take every waiter parked on `key`. The caller fires the wakes
-    /// AFTER this lock is dropped (wake() may re-enter the scheduler).
-    pub fn drain_waiters(key: usize) -> Vec<(u64, core::task::Waker)> {
-        let mut g = WAITERS.lock();
-        g.as_mut()
-            .and_then(|m| m.remove(&key))
-            .map(|set| set.into_iter().collect())
-            .unwrap_or_default()
-    }
-
-    #[doc(hidden)]
-    pub fn __test_reset() {
-        *TABLE.lock() = Some(BTreeMap::new());
-        *WAITERS.lock() = Some(BTreeMap::new());
-    }
 }

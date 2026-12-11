@@ -57,14 +57,8 @@ pub(crate) fn sys_setgroups(ctx: &mut dyn TrapContext) {
     let size = size as usize;
     if size == 0 {
         // `groups_from_user` copies nothing, so `grouplist` is never read.
-        let ok = write_groups(current_task_id(), alloc::vec::Vec::new());
-        ctx.set_return(if ok {
-            SyscallReturn::ok(0)
-        } else {
-            // Linux's only remaining failure here is the credential
-            // allocation, which is -ENOMEM.
-            errno_ret(ENOMEM)
-        });
+        write_groups(current_task_id(), alloc::vec::Vec::new());
+        ctx.set_return(SyscallReturn::ok(0));
         return;
     }
     if list == 0 {
@@ -86,10 +80,6 @@ pub(crate) fn sys_setgroups(ctx: &mut dyn TrapContext) {
         };
         groups.push(gid);
     }
-    let ok = write_groups(current_task_id(), groups);
-    ctx.set_return(if ok {
-        SyscallReturn::ok(0)
-    } else {
-        errno_ret(ENOMEM)
-    });
+    write_groups(current_task_id(), groups);
+    ctx.set_return(SyscallReturn::ok(0));
 }

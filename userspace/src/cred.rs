@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+// Linux references (v7.1-rc5, ecd997b0189a): include/linux/cred.h (`struct
+// cred`), kernel/cred.c (`init_cred`, `copy_creds`, `prepare_creds`,
+// `commit_creds`), kernel/exit.c (`release_task`).
+
+//! Task credentials: Linux `struct cred`.
+//!
+//! A [`Cred`] never changes once it is published. Every
+//! [`Task`](crate::task::Task) holds its own counted reference to one. Clone
+//! and fork copy the reference ([`share`]), so the threads of a process start
+//! out with one object. A change makes a new object and replaces the
+//! reference of the calling thread alone ([`update`], `prepare_creds` and
+//! `commit_creds`): setuid(2) is per thread in the kernel, and libc carries it
+//! to the other threads itself.
+//!
+//! The reference is the task's and goes with it. A main thread that exits
+//! before the others, and any process nobody has waited for yet, still answers
+//! for its process with the credentials it had.
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::handlers::{nproc_ucount_adjust, Caps};
+
+/// The user and group ids of a [`Cred`], kernel-global (`kuid_t`, `kgid_t`).
+/// The default is root, as in `init_cred`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UidGid {
+    /// Real uid/gid.
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    /// Effective uid/gid (geteuid/getegid).
+    pub(crate) euid: u32,
+    pub(crate) egid: u32,
+    /// Saved set-user-ID / set-group-ID (`struct cred`'s `suid`/`sgid`).
+    ///
+    /// This is not bookkeeping for `getresuid` alone — it is an INPUT to
+    /// the permission rule. `kernel/sys.c::__sys_setuid` lets a caller
+    /// WITHOUT CAP_SETUID switch only to `old->uid` or `new->suid`, which
+    /// is precisely how a set-uid program drops privilege and later
+    /// regains it. Reporting the effective id in this slot (the previous
+    /// behaviour) made that rule unstatable.
+    pub(crate) suid: u32,
+    pub(crate) sgid: u32,
+    /// Filesystem uid/gid (setfsuid/setfsgid). Tracks the effective id
+    /// unless overridden by setfs*id.
+    pub(crate) fsuid: u32,
+    pub(crate) fsgid: u32,
+}
+
+/// What a task may do. Immutable once published.
+#[derive(Clone)]
+pub(crate) struct Cred {
+    pub(crate) ids: UidGid,
+    pub(crate) caps: Caps,
+    /// Supplementary groups (`group_info`); `None` for an empty list.
+    pub(crate) groups: Option<Arc<[u32]>>,
+    /// `None` for the initial user namespace.
+    #[cfg(feature = "container")]
+    pub(crate) user_ns: Option<Arc<crate::namespaces::UserNamespace>>,
+}
+
+/// `init_cred`: what a task has before anything gave it a credential.
+static INIT_CRED: Cred = Cred {
+    ids: UidGid {
+        uid: 0,
+        gid: 0,
+        euid: 0,
+        egid: 0,
+        suid: 0,
+        sgid: 0,
+        fsuid: 0,
+        fsgid: 0,
+    },
+    caps: Caps::boot(),
+    groups: None,
+    #[cfg(feature = "container")]
+    user_ns: None,
+};
+
+/// A task's reference to its credential (`task_struct::real_cred`).
+pub(crate) struct CredSlot(IrqSafeSpinLock<Slot>);
+
+struct Slot {
+    /// `None` is [`INIT_CRED`], which the process count leaves out.
+    cred: Option<Arc<Cred>>,
+    /// The task is released and no longer counts as one of its user's.
+    released: bool,
+}
+
+impl CredSlot {
+    /// The slot of the new task `tid`, with what was set for that id before
+    /// the task existed, and its effective uid and gid.
+    pub(crate) fn new(tid: u64) -> (Self, (u32, u32)) {
+        let cred = with_unbound(|unbound| unbound.remove(&tid)).flatten();
+        let ids = cred.as_deref().unwrap_or(&INIT_CRED).ids;
+        let slot = Self(IrqSafeSpinLock::new(Slot {
+            cred,
+            released: false,
+        }));
+        (slot, (ids.euid, ids.egid))
+    }
+
+    /// `release_task`: the task stops counting against RLIMIT_NPROC. Its
+    /// credential stays for whoever still holds the task.
+    pub(crate) fn release(&self) {
+        let mut slot = self.0.lock();
+        if !slot.released {
+            slot.released = true;
+            count(slot.cred.as_deref(), None);
+        }
+    }
+}
+
+/// A clone that failed before its task could run never reaches `release_task`.
+impl Drop for CredSlot {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Credentials of ids without a `Task`: boot, and system-call tests.
+static UNBOUND: IrqSafeSpinLock<BTreeMap<u64, Arc<Cred>>> = IrqSafeSpinLock::new(BTreeMap::new());
+/// Entries in [`UNBOUND`], written under its lock, so that a task's creation
+/// and the lookups that find nothing skip the lock.
+static UNBOUND_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Run `f` on the credentials without a task, unless there are none.
+fn with_unbound<R>(f: impl FnOnce(&mut BTreeMap<u64, Arc<Cred>>) -> R) -> Option<R> {
+    if UNBOUND_LEN.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut unbound = UNBOUND.lock();
+    let result = f(&mut unbound);
+    UNBOUND_LEN.store(unbound.len(), Ordering::Release);
+    Some(result)
+}
+
+/// Move one task from its old user's process count to its new one's. Called
+/// with the lock that guards the task's reference held, so the count never
+/// disagrees with the credentials.
+fn count(old: Option<&Cred>, new: Option<&Cred>) {
+    let (old, new) = (old.map(|c| c.ids.uid), new.map(|c| c.ids.uid));
+    if old == new {
+        return;
+    }
+    if let Some(uid) = old {
+        nproc_ucount_adjust(uid, false);
+    }
+    if let Some(uid) = new {
+        nproc_ucount_adjust(uid, true);
+    }
+}
+
+/// The credential of `task`; `None` is [`INIT_CRED`].
+fn get(task: u64) -> Option<Arc<Cred>> {
+    crate::task::with_task_local(task, |t| t.cred.0.lock().cred.clone())
+        .unwrap_or_else(|| with_unbound(|unbound| unbound.get(&task).cloned()).flatten())
+}
+
+/// `get_task_cred`: the credential of `task` as it is now, to answer several
+/// questions from one object.
+pub(crate) fn snapshot(task: u64) -> Arc<Cred> {
+    get(task).unwrap_or_else(|| Arc::new(INIT_CRED.clone()))
+}
+
+/// Read `task`'s credential. `read` runs with a spin lock held, so it should
+/// only copy something small out; [`groups`] is for the list. That spares the
+/// threads of a process a shared reference count.
+pub(crate) fn read<R>(task: u64, read: impl Fn(&Cred) -> R) -> R {
+    crate::task::with_task_local(task, |t| {
+        read(t.cred.0.lock().cred.as_deref().unwrap_or(&INIT_CRED))
+    })
+    .or_else(|| with_unbound(|unbound| unbound.get(&task).map(|cred| read(cred))).flatten())
+    .unwrap_or_else(|| read(&INIT_CRED))
+}
+
+/// The supplementary groups of `task`.
+pub(crate) fn groups(task: u64) -> Option<Arc<[u32]>> {
+    get(task)?.groups.clone()
+}
+
+/// `commit_creds`: make `next` the credential of `task`.
+fn publish(task: u64, next: Option<Arc<Cred>>) {
+    let mut next = Some(next);
+    let old = crate::task::with_task_local(task, |t| {
+        let next = next.take().flatten();
+        let mut slot = t.cred.0.lock();
+        if !slot.released {
+            count(slot.cred.as_deref(), next.as_deref());
+        }
+        let ids = next.as_deref().unwrap_or(&INIT_CRED).ids;
+        t.cache_effective_ids((ids.euid, ids.egid));
+        core::mem::replace(&mut slot.cred, next)
+    });
+    let old = match old {
+        Some(old) => old,
+        None => publish_unbound(task, next.flatten()),
+    };
+    // Outside the lock: it may be the last reference to a user namespace.
+    drop(old);
+}
+
+fn publish_unbound(task: u64, next: Option<Arc<Cred>>) -> Option<Arc<Cred>> {
+    let mut unbound = UNBOUND.lock();
+    count(unbound.get(&task).map(Arc::as_ref), next.as_deref());
+    let old = match next {
+        Some(next) => unbound.insert(task, next),
+        None => unbound.remove(&task),
+    };
+    UNBOUND_LEN.store(unbound.len(), Ordering::Release);
+    old
+}
+
+/// Give `task` a changed copy of its credential (`prepare_creds`, then
+/// `commit_creds`). `change` runs without a lock and may look anything up.
+///
+/// As in Linux, a task's credential is changed only by itself, or while it
+/// cannot run: before a child starts, and for a main thread that an exec
+/// brings back.
+pub(crate) fn update(task: u64, change: impl FnOnce(&mut Cred)) {
+    let mut next = get(task).map_or_else(|| INIT_CRED.clone(), Arc::unwrap_or_clone);
+    change(&mut next);
+    publish(task, Some(Arc::new(next)));
+}
+
+/// `copy_creds`: `to` gets `from`'s credential, the same object.
+pub(crate) fn share(from: u64, to: u64) {
+    publish(to, get(from));
+}
+
+/// The id `task` is gone. Only an id without a `Task` has anything left
+/// here; a task's credential goes with the task.
+pub(crate) fn forget_unbound(task: u64) {
+    drop(with_unbound(|unbound| {
+        let gone = unbound.remove(&task);
+        count(gone.as_deref(), None);
+        gone
+    }));
+}
+
+fn all_ids() -> Vec<u64> {
+    let mut ids = crate::task::task_ids();
+    ids.extend(UNBOUND.lock().keys());
+    ids
+}
+
+/// Back to boot: every task has [`INIT_CRED`]. The kernel-test harness boots
+/// the same tables again for every case.
+pub(crate) fn reset_all() {
+    for task in all_ids() {
+        publish(task, None);
+    }
+}
+
+/// Test hook: change the credential of every task that has its own.
+#[doc(hidden)]
+pub(crate) fn update_all(change: impl Fn(&mut Cred)) {
+    for task in all_ids() {
+        if get(task).is_some() {
+            update(task, &change);
+        }
+    }
+}
+
+/// How many tasks have the real uid `uid`, counted one by one: the definition
+/// the maintained process count must agree with.
+#[doc(hidden)]
+pub(crate) fn __test_count(uid: u32) -> u64 {
+    let has_uid = |&task: &u64| get(task).is_some_and(|cred| cred.ids.uid == uid);
+    all_ids().iter().filter(|task| has_uid(task)).count() as u64
+}

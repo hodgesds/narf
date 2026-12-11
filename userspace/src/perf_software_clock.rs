@@ -131,6 +131,16 @@ impl SoftwareClock {
         self.remaining.lock().retain(|entry| entry.0 != task);
     }
 
+    /// `to` goes on with what is left of the interval of `from`, which is not
+    /// running.
+    pub(super) fn transfer(&self, from: u64, to: u64) {
+        let mut remaining = self.remaining.lock();
+        remaining.retain(|entry| entry.0 != to);
+        if let Some(entry) = remaining.iter_mut().find(|entry| entry.0 == from) {
+            entry.0 = to;
+        }
+    }
+
     pub(super) fn start(&self, cpu: usize, task: u64) {
         let clock = &self.timers[cpu];
         let _control = clock.control.lock();

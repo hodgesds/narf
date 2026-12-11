@@ -10,6 +10,10 @@
 
 use super::*;
 use crate::abi_test_support::*;
+use narf_linux_perf_uapi::{
+    PerfEventAttr, PERF_ATTR_FLAG_DISABLED, PERF_ATTR_FLAG_ENABLE_ON_EXEC, PERF_ATTR_FLAG_INHERIT,
+    PERF_COUNT_SW_CONTEXT_SWITCHES, PERF_COUNT_SW_TASK_CLOCK, PERF_TYPE_SOFTWARE,
+};
 
 /// A leader and a second thread, registered as `clone(CLONE_THREAD)` does.
 const PID: u64 = 0xE180;
@@ -160,7 +164,10 @@ fn smoke_leader_exit_keeps_process_rows() -> TestResult {
             "the session went with the main thread",
         )?;
         let kept = crate::handlers::__test_prctl_subreaper_and_pdeathsig(LEADER);
-        check(kept == Some((true, 0)), "wrong prctl state kept")?;
+        check(
+            kept == Some((true, SIGHUP as u32)),
+            "wrong prctl state kept",
+        )?;
 
         // The last thread.
         check(
@@ -178,6 +185,132 @@ fn smoke_leader_exit_keeps_process_rows() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_leader_exit_keeps_process_rows);
+
+const UID: u64 = 1200;
+const GID: u64 = 1300;
+const GROUP: u32 = 1400;
+/// CAP_SETGID and CAP_SETUID.
+const SETID_CAPS: u64 = 1 << 6 | 1 << 7;
+
+/// The calling task drops to an ordinary user, as a service does.
+fn drop_privileges() -> Result<(), &'static str> {
+    let groups = [GROUP];
+    check(
+        call(Syscall::Setgroups.raw(), a1(1, groups.as_ptr() as u64)) == Some(0)
+            && call(Syscall::Setresgid.raw(), a2(GID, GID, GID)) == Some(0)
+            && call(Syscall::Setresuid.raw(), a2(UID, UID, UID)) == Some(0),
+        "could not drop privileges",
+    )
+}
+
+/// `task` is the user [`drop_privileges`] made of it, or root.
+fn check_user(task: u64, dropped: bool, msg: &'static str) -> Result<(), &'static str> {
+    let cred = crate::cred::snapshot(task);
+    let user = cred.ids.uid == UID as u32
+        && cred.ids.euid == UID as u32
+        && cred.ids.gid == GID as u32
+        && cred.caps.permitted == 0
+        && cred.caps.effective == 0
+        && cred.groups.as_deref() == Some(&[GROUP]);
+    let root = cred.ids.uid == 0 && cred.caps.permitted & SETID_CAPS == SETID_CAPS;
+    check(if dropped { user } else { root }, msg)
+}
+
+/// Linux `release_task` drops a task's credential, not its exit: a main thread
+/// that exits first keeps answering for the process with the credentials it
+/// had. They used to go at its exit, and the process looked like root, with
+/// every capability, for as long as it ran.
+fn smoke_leader_exit_keeps_credentials() -> TestResult {
+    with_group(|| {
+        set_task(LEADER);
+        drop_privileges()?;
+        leader_exits()?;
+        check_user(LEADER, true, "the process became root with its main thread")?;
+        check(
+            crate::task::__test_cached_identity(LEADER) == Some((PID, UID as u32, GID as u32)),
+            "wrong effective ids after the main thread's exit",
+        )?;
+        // What the lost credential made visible: its own user could not look
+        // at the process any more.
+        set_task(OTHER);
+        drop_privileges()?;
+        check(
+            crate::handlers::ptrace_may_access(OTHER, LEADER),
+            "the process's own user may not trace it",
+        )?;
+        // LEADER, a zombie, and OTHER. `release_task` ends that, not the exit.
+        let count = || crate::handlers::__test_nproc_count(UID as u32);
+        check(
+            count() == 2,
+            "a zombie does not count as a process of its user",
+        )?;
+        crate::task::release_task(LEADER);
+        check(
+            count() == 1,
+            "a released task still counts as a process of its user",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_leader_exit_keeps_credentials);
+
+/// `copy_creds` and `commit_creds`: threads start with one credential object,
+/// and a change by one of them gives only that thread a new one.
+fn smoke_threads_share_credentials_until_changed() -> TestResult {
+    with_group(|| {
+        crate::handlers::cred_fork(OTHER, LEADER);
+        set_task(LEADER);
+        check(
+            call(Syscall::Setresgid.raw(), a2(0, 0, 0)) == Some(0)
+                && call(Syscall::Setfsgid.raw(), a0(GID)) == Some(0),
+            "could not change a credential",
+        )?;
+        crate::handlers::cred_fork(LEADER, THREAD);
+        let shared = crate::cred::snapshot(LEADER);
+        check(
+            Arc::ptr_eq(&shared, &crate::cred::snapshot(THREAD)),
+            "a new thread has its own copy of the credential",
+        )?;
+
+        set_task(THREAD);
+        drop_privileges()?;
+        check_user(THREAD, true, "the thread kept its credential")?;
+        check_user(LEADER, false, "a thread changed another one's credential")?;
+        check(
+            Arc::ptr_eq(&shared, &crate::cred::snapshot(LEADER)),
+            "the other thread got a new credential",
+        )?;
+        check(
+            shared.ids.uid == 0 && shared.ids.fsgid == GID as u32,
+            "a published credential changed",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_threads_share_credentials_until_changed);
+
+/// An exec by another thread than the leader goes on with the credential of
+/// the thread that called it, also where the leader had dropped more.
+fn smoke_exec_takes_calling_threads_credentials() -> TestResult {
+    with_group(|| {
+        set_task(LEADER);
+        drop_privileges()?;
+        leader_exits()?;
+        set_task(THREAD);
+        check(
+            call(Syscall::Setfsgid.raw(), a0(GID)) == Some(0),
+            "setfsgid failed",
+        )?;
+        crate::handlers::exec_adopt_thread(THREAD, LEADER);
+        check_user(LEADER, false, "the exec kept the leader's credential")?;
+        check(
+            Arc::ptr_eq(
+                &crate::cred::snapshot(THREAD),
+                &crate::cred::snapshot(LEADER),
+            ),
+            "the exec did not take the thread's credential",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_exec_takes_calling_threads_credentials);
 
 /// A thread that is not the leader execs: the leader's task goes on with
 /// everything the thread had, and the process keeps what it had.
@@ -333,48 +466,6 @@ fn smoke_exec_adopts_children() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_exec_adopts_children);
 
-/// POSIX record locks belong to the process and pass through the exec; locks
-/// of an open file description have another owner and stay as they are.
-fn smoke_exec_keeps_record_locks() -> TestResult {
-    use crate::fd::locks::{self, Lock, LockKind};
-    const FILE: usize = 0xE000_E000;
-    with_group(|| {
-        let lock = |owner, kind, start| Lock {
-            owner,
-            kind,
-            ty: locks::F_WRLCK,
-            start,
-            len: 1,
-            dev: 1,
-            ino: 1,
-        };
-        for l in [
-            lock(THREAD, LockKind::Posix, 0),
-            lock(THREAD, LockKind::Ofd, 1),
-            lock(OTHER, LockKind::Posix, 2),
-        ] {
-            locks::try_set(FILE, l).map_err(|_| "could not lock")?;
-        }
-        locks::change_owner(THREAD, LEADER);
-        let owner = |start| {
-            locks::snapshot()
-                .iter()
-                .find(|l| l.dev == 1 && l.ino == 1 && l.start == start)
-                .map(|l| l.owner)
-        };
-        let owners = [owner(0), owner(1), owner(2)];
-        for who in [THREAD, LEADER, OTHER] {
-            let _ = locks::release_owner(who);
-        }
-        let _ = locks::release_ofd_owner(THREAD);
-        check(
-            owners == [Some(LEADER), Some(THREAD), Some(OTHER)],
-            "wrong lock owners after the exec",
-        )
-    })
-}
-kernel_test_in!("syscall_abi", smoke_exec_keeps_record_locks);
-
 /// The thread's tracer follows it to the process's id, what it traces stays
 /// traced, and the old leader's rows are gone.
 fn smoke_exec_moves_ptrace_rows() -> TestResult {
@@ -401,3 +492,184 @@ fn smoke_exec_moves_ptrace_rows() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_exec_moves_ptrace_rows);
+
+/// A software event of `pid`, a thread's or a main thread's id, on any CPU.
+fn open_perf(pid: u64, config: u64, flags: u64) -> Result<u64, &'static str> {
+    let attr = PerfEventAttr {
+        type_: PERF_TYPE_SOFTWARE,
+        size: core::mem::size_of::<PerfEventAttr>() as u32,
+        config,
+        flags,
+        ..PerfEventAttr::default()
+    };
+    match call(
+        Syscall::PerfEventOpen.raw(),
+        a3(&attr as *const _ as u64, pid, -1i64 as u64, -1i64 as u64),
+    ) {
+        Some(fd) if fd >= 0 => Ok(fd as u64),
+        _ => Err("perf_event_open failed"),
+    }
+}
+
+fn read_perf(fd: u64) -> Result<u64, &'static str> {
+    let mut count = [0u64; 1];
+    set_task(FAKE_TASK);
+    match call(Syscall::Read.raw(), a2(fd, count.as_mut_ptr() as u64, 8)) {
+        Some(8) => Ok(count[0]),
+        _ => Err("could not read a perf event"),
+    }
+}
+
+/// Every task-bound event with a task in this group, as the switch hook's
+/// filter counts them.
+fn perf_gates() -> [u32; 2] {
+    [THREAD, LEADER].map(|task| crate::perf_event::__test_perf_switch_gates(task).2)
+}
+
+/// What `task` ran for, on its own clock.
+fn runs(task: u64, ns: u64) -> Result<(), &'static str> {
+    check(
+        crate::handlers::__test_account_cpu_ns(task, ns),
+        "the task has no CPU clock",
+    )
+}
+
+/// The thread execs, as far as perf events go: the main thread has exited, and
+/// the thread switches out and exits once its task's part is done.
+fn thread_execs_with_perf() -> Result<(), &'static str> {
+    crate::perf_event::on_thread_exit(PID, LEADER);
+    leader_exits()?;
+    set_task(THREAD);
+    crate::handlers::exec_adopt_thread(THREAD, LEADER);
+    crate::perf_event::on_task_switch(THREAD, false);
+    crate::perf_event::on_thread_exit(PID, THREAD);
+    set_task(FAKE_TASK);
+    Ok(())
+}
+
+/// A task clock of the thread goes on with the new program and loses nothing.
+/// One of the old main thread ended with it, though the new one has its task,
+/// and one that the thread inherited counts both.
+fn smoke_exec_keeps_perf_task_clocks() -> TestResult {
+    with_group(|| {
+        let before = perf_gates();
+        let thread = open_perf(TID, PERF_COUNT_SW_TASK_CLOCK, 0)?;
+        let leader = open_perf(PID, PERF_COUNT_SW_TASK_CLOCK, 0)?;
+        let both = open_perf(PID, PERF_COUNT_SW_TASK_CLOCK, PERF_ATTR_FLAG_INHERIT)?;
+        crate::perf_event::on_fork(PID, PID, LEADER, THREAD);
+        // The main thread ran for longer than the one that takes its place.
+        runs(LEADER, 50_000)?;
+        runs(THREAD, 7_000)?;
+        let counts = || -> Result<[u64; 3], &'static str> {
+            Ok([read_perf(thread)?, read_perf(leader)?, read_perf(both)?])
+        };
+        check(
+            counts()? == [7_000, 50_000, 57_000],
+            "wrong task clocks before the exec",
+        )?;
+        thread_execs_with_perf()?;
+        check(
+            counts()? == [7_000, 50_000, 57_000],
+            "the exec changed a task clock",
+        )?;
+        runs(LEADER, 300)?;
+        check(
+            counts()? == [7_300, 50_000, 57_300],
+            "wrong task clocks in the new program",
+        )?;
+        for fd in [thread, leader, both] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        check(
+            perf_gates() == before,
+            "an event that is closed is still looked for",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_exec_keeps_perf_task_clocks);
+
+/// The events of the thread are found when the main thread's task runs, and not
+/// those of the old main thread. `enable_on_exec` is for the thread's.
+fn smoke_exec_moves_perf_contexts() -> TestResult {
+    with_group(|| {
+        narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+        let before = perf_gates();
+        let switches = PERF_COUNT_SW_CONTEXT_SWITCHES;
+        let on_exec = PERF_ATTR_FLAG_DISABLED | PERF_ATTR_FLAG_ENABLE_ON_EXEC;
+        let running = open_perf(TID, switches, 0)?;
+        let waiting = open_perf(TID, switches, on_exec)?;
+        let old = open_perf(PID, switches, on_exec)?;
+        let counts = || -> Result<[u64; 3], &'static str> {
+            Ok([read_perf(running)?, read_perf(waiting)?, read_perf(old)?])
+        };
+        let switched = |task| {
+            crate::perf_event::on_task_switch(task, true);
+            crate::perf_event::on_task_switch(task, false);
+        };
+        switched(THREAD);
+        check(counts()? == [1, 0, 0], "wrong counts before the exec")?;
+        thread_execs_with_perf()?;
+        crate::perf_event::on_exec(LEADER, &[], "/bin/true");
+        check(counts()? == [1, 0, 0], "the exec counted as a switch")?;
+        switched(LEADER);
+        check(
+            counts()? == [2, 1, 0],
+            "the events did not follow the thread",
+        )?;
+        switched(THREAD);
+        check(
+            counts()? == [2, 1, 0],
+            "the events are still on the thread's old task",
+        )?;
+        for fd in [running, waiting, old] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        check(
+            perf_gates() == before,
+            "an event that is closed is still looked for",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_exec_moves_perf_contexts);
+
+/// `task/<tid>/status` and `stat` describe the thread. A main thread that has
+/// exited stays there as a zombie until its process ends.
+fn smoke_proc_shows_each_thread_and_an_exited_leader() -> TestResult {
+    use narf_filesystem::procfs::TaskInfoQuery;
+    with_group(|| {
+        set_task(THREAD);
+        drop_privileges()?;
+        leader_exits()?;
+        let thread = |tid| crate::handlers::proc_task_info(PID, TaskInfoQuery::Thread(tid));
+        let (leader, worker) = (
+            thread(PID).ok_or("the exited main thread has no status")?,
+            thread(TID).ok_or("a thread has no status")?,
+        );
+        check(
+            crate::handlers::proc_thread_list(PID).contains(&PID),
+            "the exited main thread is not listed",
+        )?;
+        check(
+            leader.state == 'Z'
+                && crate::handlers::proc_thread_stat(PID).is_some_and(|t| t.state == 'Z'),
+            "the exited main thread is not a zombie",
+        )?;
+        check(worker.state != 'Z', "a running thread is a zombie")?;
+        check(
+            leader.uid == 0 && worker.uid == UID as u32,
+            "a thread's status has another thread's ids",
+        )?;
+        check(
+            leader.pid == worker.pid,
+            "the threads are not in one process",
+        )?;
+        check(
+            thread(OTHER).is_none(),
+            "another process's thread has a status here",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_proc_shows_each_thread_and_an_exited_leader
+);

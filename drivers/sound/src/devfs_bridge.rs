@@ -500,7 +500,7 @@ macro_rules! pcm_file {
             fn has_flush(&self) -> bool {
                 !$capture
             }
-            fn flush<'a>(&'a self) -> FsFuture<'a, ()> {
+            fn flush<'a>(&'a self, _lock_owner: u64) -> FsFuture<'a, ()> {
                 self.pcm.flush()
             }
             fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {

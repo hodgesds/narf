@@ -59,12 +59,15 @@ pub(crate) fn sys_setfsuid(ctx: &mut dyn TrapContext) {
         || capable_in_own_ns(CAP_SETUID);
     // `if (!uid_eq(kuid, old->fsuid))` — an unchanged fsuid is not a write,
     // which matters because the write is what runs `cap_emulate_setxuid`.
-    if permitted && new != old_fsuid && write_uidgid(task, |e| e.fsuid = new) {
-        // `security_task_fix_setuid(new, old, LSM_SETID_FS)` ->
-        // `cap_task_fix_setuid`: the LSM_SETID_FS arm moves the FS_SET
-        // capabilities with the fs uid rather than clearing the whole set,
-        // so this is NOT the same transition `setuid` makes.
-        cap_emulate_setfsuid(task, old_fsuid, new);
+    if permitted && new != old_fsuid {
+        crate::cred::update(task, |cred| {
+            cred.ids.fsuid = new;
+            // `security_task_fix_setuid(new, old, LSM_SETID_FS)` ->
+            // `cap_task_fix_setuid`: the LSM_SETID_FS arm moves the FS_SET
+            // capabilities with the fs uid rather than clearing the whole set,
+            // so this is NOT the same transition `setuid` makes.
+            cap_emulate_setfsuid(task, &mut cred.caps, old_fsuid, new);
+        });
     }
     ctx.set_return(SyscallReturn::ok(uid_to_user(task, old_fsuid) as u64));
 }

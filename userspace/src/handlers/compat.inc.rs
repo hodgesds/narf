@@ -3326,8 +3326,8 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         self.inner.ioctl_async(cmd, arg, input, out_size)
     }
 
-    fn flush<'a>(&'a self) -> narf_filesystem::FsFuture<'a, ()> {
-        self.inner.flush()
+    fn flush<'a>(&'a self, lock_owner: u64) -> narf_filesystem::FsFuture<'a, ()> {
+        self.inner.flush(lock_owner)
     }
 
     fn has_flush(&self) -> bool {
@@ -4193,6 +4193,11 @@ pub(crate) fn exec_commit(
         }
     }
 
+    // Before the parent of a vfork, who may wait for these, runs again. A
+    // thread whose exec runs on the leader's task did this in its own exit.
+    if !new_task {
+        exec_mm_release(task);
+    }
     // CLONE_VFORK release: this child is now replacing its image, so it no
     // longer needs the shared address space — wake a parent suspended in
     // do_clone3's vfork park. (Load succeeded above, so the exec is committed.)
@@ -4215,20 +4220,12 @@ pub(crate) fn exec_commit(
     // with PR_SPEC_DISABLE_NOEXEC does not reach the new image. This runs
     // on the exec'ing task, so the CPU's SSBD is dropped here too.
     crate::speculation::exec(task);
-    // The alternate signal stack, robust-list head, and clear_child_tid
-    // uaddr all point into the OLD image's address space — Linux clears
-    // all three on exec. A surviving sigaltstack sp would have the next
-    // SA_ONSTACK delivery build a frame at an address the new image
-    // repurposed (wild user-stack write); a surviving clear_child_tid
-    // would zero an arbitrary word in the new image on exit.
+    // The alternate signal stack is in the OLD image's address space. A
+    // surviving sp would have the next SA_ONSTACK delivery build a frame at
+    // an address the new image repurposed (wild user-stack write).
     if let Some(m) = SIG_ALTSTACK.lock().as_mut() {
         m.remove(&task);
     }
-    if let Some(m) = ROBUST_LIST_TABLE.lock().as_mut() {
-        m.remove(&task);
-    }
-    // clear_child_tid tracking is a linux-compat-only path.
-    let _ = take_clear_child_tid(task);
     // FD_CLOEXEC sweep: close every fd marked close-on-exec (Linux
     // does this in the exec path). Without it, O_CLOEXEC fds leak
     // across exec — an fd-table leak that is also a sandbox-escape
@@ -9892,6 +9889,18 @@ fn live_task_state(task: u64) -> char {
     }
 }
 
+/// [`live_task_state`], or 'Z' for a task that has exited and is not released:
+/// a process that was not waited for, or a main thread whose process lives on.
+fn task_state(task: u64) -> char {
+    let zombie = crate::task::with_task_ref(task, |t| {
+        t.state.load(Ordering::Acquire) == crate::task::TASK_ZOMBIE
+    });
+    match zombie {
+        Some(true) => 'Z',
+        _ => live_task_state(task),
+    }
+}
+
 /// `/proc` stat fields 14-17 (`utime stime cutime cstime`) in USER_HZ
 /// ticks, as `fs/proc/array.c::do_task_stat` builds them: `whole` (the
 /// `/proc/<pid>/stat` view) sums the thread group, otherwise the one thread
@@ -9924,19 +9933,9 @@ pub fn proc_thread_stat(tid: u64) -> Option<narf_filesystem::procfs::ThreadStat>
         comm: proc_comm_of_task(task).unwrap_or_else(|| alloc::format!("task-{tid}")),
         utime_ticks,
         stime_ticks,
-        // Same precedence as the process-level report, minus 'Z': a zombie
-        // thread has no row in `/proc/<pid>/task` to read.
-        state: live_task_state(task),
+        state: task_state(task),
         tgid: task_to_pid_raw(task),
         processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(task)).unwrap_or(0),
-        spec_store_bypass: crate::speculation::status_value(
-            task,
-            crate::speculation::PR_SPEC_STORE_BYPASS,
-        ),
-        spec_indirect_branch: crate::speculation::status_value(
-            task,
-            crate::speculation::PR_SPEC_INDIRECT_BRANCH,
-        ),
     })
 }
 
@@ -10682,6 +10681,12 @@ pub fn proc_task_info(
     if !live {
         return None;
     }
+    // The thread whose own state is asked for.
+    let thread = match query {
+        TaskInfoQuery::Thread(visible) => task_of_visible_tid(visible)
+            .filter(|&thread| thread == tid || task_to_pid_raw(thread) == Some(pid))?,
+        _ => tid,
+    };
     // lookup/stat ownership checks do not need an mm, argv, descriptors,
     // thread census or signal table. htop performs these for every proc file
     // it opens, often several times per PID during one refresh.
@@ -10828,7 +10833,7 @@ pub fn proc_task_info(
     // Comm name — from the task identity (written at exec time
     // or via prctl(PR_SET_NAME)). Falls back to a "task-N"
     // default when no name has been set.
-    let comm = proc_comm_of(pid).unwrap_or_else(|| {
+    let comm = proc_comm_of_task(thread).unwrap_or_else(|| {
         if pid == 0 {
             alloc::string::String::from("kernel")
         } else {
@@ -10846,7 +10851,8 @@ pub fn proc_task_info(
     // regions (the latter has no VFS-path dependency). Snapshot it once so
     // maps rendering neither locks on every VMA nor exposes a half-updated
     // exec image.
-    let image_mappings = if query != TaskInfoQuery::Basic {
+    let with_vmas = matches!(query, TaskInfoQuery::Maps | TaskInfoQuery::Vmas);
+    let image_mappings = if with_vmas {
         proc_image_mappings_snapshot(tid)
     } else {
         None
@@ -10865,7 +10871,7 @@ pub fn proc_task_info(
     use narf_filesystem::procfs::ProcVma;
     use narf_memory::RegionPerms;
     let mut vmas = alloc::vec::Vec::new();
-    if query != TaskInfoQuery::Basic {
+    if with_vmas {
         if let Some(as_arc) = as_arc {
             // Per-mmap file identity, carried by the file-owner rows so it
             // follows munmap splits, mremap and fork exactly as the mapping
@@ -10987,7 +10993,7 @@ pub fn proc_task_info(
     // keys on the visible pid. USER_HZ = 100 → 10ms per tick.
     const NS_PER_TICK: u64 = 10_000_000;
     // One pass over the disposition table; it is behind a lock.
-    let dispositions = sig_disposition_masks(tid);
+    let dispositions = sig_disposition_masks(thread);
     let (utime_ticks, stime_ticks, cutime_ticks, cstime_ticks) = proc_stat_cpu_ticks(tid, true);
     Some(ProcTaskInfo {
         // Report the pid the reader asked for (its namespace view), not the
@@ -11000,7 +11006,7 @@ pub fn proc_task_info(
         // Reporting 'R' for a stopped task made `ps` and every monitor show a
         // ptrace-stopped or job-control-stopped process as running, and left a
         // tracer with no way to confirm from /proc that its tracee had stopped.
-        state: if zombie { 'Z' } else { live_task_state(tid) },
+        state: task_state(thread),
         brk_top,
         stack_top,
         cmdline,
@@ -11036,33 +11042,33 @@ pub fn proc_task_info(
         cutime_ticks,
         cstime_ticks,
         starttime_ticks: task_start_ns(tid) / NS_PER_TICK,
-        // Effective uid/gid from the per-task credential table — surfaced as
+        // Effective uid/gid from the task's credential — surfaced as
         // the status Uid:/Gid: lines. Defaults to 0/0 (root) for tasks that
         // never called setuid/setgid, matching NARF's default identity.
         uid: {
-            let c = read_uidgid(tid);
+            let c = read_uidgid(thread);
             c.euid
         },
         gid: {
-            let c = read_uidgid(tid);
+            let c = read_uidgid(thread);
             c.egid
         },
         // Live thread count of this thread-group (visible pid keys the table).
         num_threads: thread_group_live_count(pid),
-        umask: umask_of(tid),
-        sig_pending: signal_pending_of(tid),
-        sig_blocked: signal_mask_of(tid),
+        umask: umask_of(thread),
+        sig_pending: signal_pending_of(thread),
+        sig_blocked: signal_mask_of(thread),
         sig_ignored: dispositions.0,
         sig_caught: dispositions.1,
-        cpus_allowed: task_cpus_allowed(tid),
+        cpus_allowed: task_cpus_allowed(thread),
         nr_cpus: narf_lib::smp::cpu_count(),
         caps: {
-            // A task with no CAP_TABLE row reads the FULL set by design
+            // A task without a credential of its own has the FULL set by design
             // (`Caps::boot`), so init still reports unconfined — which is
             // what systemd's unit-capability check expects of PID 1, and
             // the reason the renderer hardcoded it. Everything that has
             // actually narrowed its credential now reports what it holds.
-            let c = read_caps(tid);
+            let c = read_caps(thread);
             [
                 c.inheritable,
                 c.permitted,
@@ -11071,24 +11077,24 @@ pub fn proc_task_info(
                 c.ambient,
             ]
         },
-        no_new_privs: read_prctl(tid).no_new_privs,
-        seccomp_mode: crate::seccomp::mode_of(tid),
-        seccomp_filters: crate::seccomp::filter_count_of(tid) as u32,
+        no_new_privs: read_prctl(thread).no_new_privs,
+        seccomp_mode: crate::seccomp::mode_of(thread),
+        seccomp_filters: crate::seccomp::filter_count_of(thread) as u32,
         spec_store_bypass: crate::speculation::status_value(
-            tid,
+            thread,
             crate::speculation::PR_SPEC_STORE_BYPASS,
         ),
         spec_indirect_branch: crate::speculation::status_value(
-            tid,
+            thread,
             crate::speculation::PR_SPEC_INDIRECT_BRANCH,
         ),
-        processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(tid)).unwrap_or(0),
+        processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(thread)).unwrap_or(0),
         // `get_task_tracer` is pid-keyed and returns the tracer's pid, so
         // it goes back out through the reader's namespace like every other
         // pid in this file. A tracer the reader cannot see reports 0 —
         // Linux does the same, rather than leaking a pid from a namespace
         // the reader has no business observing.
-        tracer_pid: crate::ptrace::get_task_tracer(pid)
+        tracer_pid: crate::ptrace::get_task_tracer(task_to_linux_tid_raw(thread).unwrap_or(pid))
             .map(|tracer| report_pid_to(tid, tracer))
             .unwrap_or(0),
         // `try_with_table`, never `with_table`: a stat-family syscall on a
@@ -11100,7 +11106,7 @@ pub fn proc_task_info(
         // stat-path callers also clone their FileOps out of the lock first, so
         // this guard is defence-in-depth (it also protects the fatal-fault
         // VMA dump, which calls proc_task_info from any faulting context).
-        fd_table_size: fd::try_with_table(tid, |t| t.fd_table_size())
+        fd_table_size: fd::try_with_table(thread, |t| t.fd_table_size())
             // Floored at NR_OPEN_DEFAULT (64), Linux's initial table size.
             // This is BEST-EFFORT: `try_with_table` returns None when the
             // shard or table lock is momentarily contended (a sibling thread
@@ -17468,35 +17474,10 @@ impl FlockEntry {
     }
 }
 
-/// What a `flock(2)` lock is attached to.
-///
-/// Linux attaches it to the INODE (`locks_inode(file)->i_flctx`): every
-/// open of one file shares one lock list, so independent `open()`s conflict.
-/// Keying by the `FileOps` object instead was wrong twice over: a filesystem
-/// that builds a fresh `FileOps` per open (directories) never conflicted,
-/// and a freed object's address could be reused by an unrelated file, which
-/// then inherited a phantom holder and blocked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum FlockKey {
-    /// `(st_dev, st_ino)` of a file whose filesystem reports an inode.
-    Inode(u64, u64),
-    // LINUX-GAP: synthetic files that report no inode (ino == 0) cannot be
-    // identified across opens, so their locks are per object.
-    Object(usize),
-}
-
-impl FlockKey {
-    fn of(file_ptr: usize, dev: u64, ino: u64) -> Self {
-        if ino != 0 {
-            FlockKey::Inode(dev, ino)
-        } else {
-            FlockKey::Object(file_ptr)
-        }
-    }
-}
+use crate::fd::locks::FileKey;
 
 static FLOCK_TABLE: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<FlockKey, FlockEntry>>,
+    Option<alloc::collections::BTreeMap<FileKey, FlockEntry>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// `fs/locks.c::flock_lock_inode`, reduced to what NARF models.
@@ -17506,7 +17487,7 @@ static FLOCK_TABLE: narf_lib::sync::IrqSafeSpinLock<
 /// one it already holds rather than adding another, which is why every arm
 /// tests `other_*` rather than "is the table empty".
 fn flock_try(file_ptr: usize, op: u32, owner: u64, dev: u64, ino: u64) -> Result<(), ()> {
-    let key = FlockKey::of(file_ptr, dev, ino);
+    let key = FileKey::new(file_ptr, dev, ino);
     let mut g = FLOCK_TABLE.lock();
     let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
     let e = map.entry(key).or_default();
@@ -17602,8 +17583,17 @@ pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::
     let reader = current_task_id();
     let mut rows = alloc::vec::Vec::new();
 
-    for l in crate::fd::locks::snapshot() {
+    for (file, l) in crate::fd::locks::snapshot() {
         let ofd = l.kind == crate::fd::locks::LockKind::Ofd;
+        let pid = if ofd {
+            -1
+        } else {
+            report_pid_to(reader, l.pid) as i32
+        };
+        // `locks_show`: a process outside the reader's pid namespace.
+        if pid == 0 {
+            continue;
+        }
         rows.push(LockRow {
             flavour: if ofd {
                 LockFlavour::Ofd
@@ -17611,21 +17601,12 @@ pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::
                 LockFlavour::Posix
             },
             exclusive: l.ty == crate::fd::locks::F_WRLCK,
-            pid: if ofd {
-                -1
-            } else {
-                report_pid_to(reader, task_to_pid_raw(l.owner).unwrap_or(l.owner)) as i32
-            },
-            dev: l.dev,
-            ino: l.ino,
-            start: l.start.max(0) as u64,
-            // `len == 0` is "to end of file", Linux's `fl_end ==
-            // OFFSET_MAX`, which renders as EOF.
-            end: if l.len == 0 {
-                None
-            } else {
-                Some((l.start + l.len - 1).max(0) as u64)
-            },
+            pid,
+            dev: file.dev,
+            ino: file.ino,
+            start: l.start as u64,
+            // Linux's `fl_end == OFFSET_MAX`, which renders as EOF.
+            end: (l.end != crate::fd::locks::OFFSET_MAX).then_some(l.end as u64),
         });
     }
 

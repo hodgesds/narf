@@ -37,7 +37,7 @@ pub(crate) fn sys_setfsgid(ctx: &mut dyn TrapContext) {
         || new == old.fsgid
         || capable_in_own_ns(CAP_SETGID);
     if permitted && new != old_fsgid {
-        let _ = write_uidgid(task, |e| e.fsgid = new);
+        write_uidgid(task, |e| e.fsgid = new);
     }
     ctx.set_return(SyscallReturn::ok(gid_to_user(task, old_fsgid) as u64));
 }

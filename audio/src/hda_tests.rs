@@ -317,7 +317,7 @@ fn smoke_hda_writer_submit_round_trip() -> TestResult {
         _ => return TestResult::Fail("HDA devfs playback open"),
     };
     if narf_scheduler::block_on(playback.write(0, &silence)) != Ok(silence.len())
-        || narf_scheduler::block_on(playback.flush()).is_err()
+        || narf_scheduler::block_on(playback.flush(0)).is_err()
     {
         return TestResult::Fail("HDA devfs playback/drain");
     }

@@ -822,7 +822,7 @@ fn smoke_pid_ns_ucred_translates_peer_uid_to_reader_userns() -> TestResult {
         outer_start: 2000,
         count: 5,
     }]);
-    crate::namespaces::setns_user(reader, uns);
+    crate::namespaces::__test_setns_user(reader, uns);
 
     // A peer whose stored host uid 1002 / gid 2003 is inside the reader's map
     // must report as the reader's in-ns ids (inner 2 / inner 3).
@@ -1560,7 +1560,7 @@ fn smoke_user_ns_dac_no_host_root_escape() -> TestResult {
         outer_start: 1000,
         count: 1,
     }]);
-    crate::namespaces::setns_user(task, uns);
+    crate::namespaces::__test_setns_user(task, uns);
 
     // The DAC funnel must retain host uid 1000, visible as in-ns uid 0.
     let acc = crate::handlers::__test_current_accessor(task);
@@ -1615,7 +1615,7 @@ fn smoke_user_ns_dac_no_host_root_escape() -> TestResult {
     }]);
     let task2: u64 = 0xBEEF;
     crate::handlers::__test_set_fsids(task2, 0, 0);
-    crate::namespaces::setns_user(task2, priv_ns);
+    crate::namespaces::__test_setns_user(task2, priv_ns);
     let acc2 = crate::handlers::__test_accessor_for_inode(task2, 0, 0);
     if acc2.uid != 0 || !posix_access_ok(host_shadow, &acc2, rd) {
         return TestResult::Fail("inner-0→host-0 mapping failed to grant host root");
@@ -1687,7 +1687,7 @@ fn smoke_user_ns_capable_is_scoped_to_the_target_namespace() -> TestResult {
     // Unprivileged: no capabilities at all in the host.
     crate::handlers::__test_set_caps(task, 0, 0);
     crate::handlers::__test_set_uidgid_euid(task, 1000);
-    crate::namespaces::setns_user(task, mine.clone());
+    crate::namespaces::__test_setns_user(task, mine.clone());
 
     // Arm 1 — the caller's OWN namespace decides on the effective set, which
     // is empty. Owning a namespace does not grant capabilities *in* it via
@@ -1787,7 +1787,7 @@ fn smoke_user_ns_uts_admin_follows_the_uts_namespace() -> TestResult {
     crate::handlers::__test_set_uidgid_euid(escapee, 1000);
     let host = crate::namespaces::current_user_ns(0xBEEF10);
     let uns = UserNamespace::new_child(host, 1000);
-    crate::namespaces::setns_user(escapee, uns);
+    crate::namespaces::__test_setns_user(escapee, uns);
     if crate::handlers::__test_uts_admin(escapee) {
         return TestResult::Fail("a task inside a user namespace renamed the host");
     }
@@ -1824,9 +1824,11 @@ fn smoke_ns_inherit_shares_parent_arc() -> TestResult {
     let child: u64 = 0x5678;
     crate::namespaces::unshare_uts(parent);
     crate::namespaces::unshare_ipc(parent);
-    crate::namespaces::unshare_user(parent, 0, 0);
+    let user = crate::namespaces::new_child_user_ns(parent, 0, 0);
+    crate::namespaces::__test_setns_user(parent, user);
 
     crate::namespaces::inherit_into_child(parent, child);
+    crate::handlers::cred_fork(parent, child);
 
     let pu = crate::namespaces::uts_ns_of(parent).unwrap();
     let cu = crate::namespaces::uts_ns_of(child).unwrap();

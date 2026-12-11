@@ -3873,7 +3873,7 @@ kernel_test_in!("syscall_abi", smoke_abi_proc_rlimit_cpu_infinity_is_free);
 //
 // Counted per REAL uid, over live and zombie tasks alike, and exempting
 // uid 0 (`INIT_USER`) plus CAP_SYS_RESOURCE / CAP_SYS_ADMIN. The harness
-// holds one task, so its own credential row is the count.
+// holds one task, so its own credential is the count.
 
 const RLIMIT_NPROC_RES: u64 = 6;
 #[cfg(target_arch = "x86_64")]
@@ -3937,12 +3937,13 @@ kernel_test_in!(
 );
 
 /// RLIMIT_NPROC's per-uid count (Linux `UCOUNT_RLIMIT_NPROC`) is the number
-/// of credential rows with that real uid: it follows a row into its uid,
+/// of tasks with that real uid: it follows a task into its uid,
 /// across a real-uid change, not on a same-uid write, and out at reap.
 fn smoke_abi_proc_nproc_ucount_follows_credential_rows() -> TestResult {
+    use crate::cred::__test_count as scan;
     use crate::handlers::{
-        __test_nproc_count as count, __test_nproc_scan_count as scan,
-        __test_release_task_tables as reap, __test_set_fsids as set_ids,
+        __test_nproc_count as count, __test_release_task_tables as reap,
+        __test_set_fsids as set_ids,
     };
     const A: u32 = 4321;
     const B: u32 = 4322;

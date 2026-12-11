@@ -130,7 +130,7 @@ fn smoke_virtio_sound_devfs_pcm_and_sysfs() -> TestResult {
         if snd_pci::play_buffer(snd_pci::PcmParams::default_playback(), &[0; 16]).is_ok() {
             return Err("kernel submit bypassed the PCM lease");
         }
-        poll_once(file.flush()).map_err(|_| "VirtIO drain/stop failed")?;
+        poll_once(file.flush(0)).map_err(|_| "VirtIO drain/stop failed")?;
         drop(file);
         let file = snd
             .lookup(&name)
@@ -150,7 +150,7 @@ fn smoke_virtio_sound_devfs_pcm_and_sysfs() -> TestResult {
         {
             return Err("reconfigured VirtIO byte count mismatch");
         }
-        poll_once(file.flush()).map_err(|_| "reconfigured PCM drain failed")?;
+        poll_once(file.flush(0)).map_err(|_| "reconfigured PCM drain failed")?;
         // QEMU 10.2 derives PCM_INFO.channels_max from the last prepared
         // voice (hw/audio/virtio-snd.c::virtio_snd_pcm_prepare). Restore the
         // stereo fixture before a later test resets and queries the device.
@@ -163,7 +163,7 @@ fn smoke_virtio_sound_devfs_pcm_and_sysfs() -> TestResult {
         ))
         .map_err(|_| "restoring VirtIO stereo configuration failed")?;
         poll_once(file.write(0, &[0; 16])).map_err(|_| "restoring VirtIO stereo voice failed")?;
-        poll_once(file.flush()).map_err(|_| "restored VirtIO PCM drain failed")?;
+        poll_once(file.flush(0)).map_err(|_| "restored VirtIO PCM drain failed")?;
         Ok(())
     })();
     match result {

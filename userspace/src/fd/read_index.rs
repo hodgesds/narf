@@ -9,10 +9,10 @@
 //! cannot delay final-close effects. Readers upgrade under a pin, revalidate
 //! both directory and slot identity, and leave the pin before using the file.
 
-use super::{Description, FdEntry, FdTable, OpenFileDescription};
+use super::{locks, Description, FdEntry, FdTable, OpenFileDescription};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_filesystem::FileOps;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 
@@ -25,16 +25,23 @@ pub(super) struct SharedTable {
     inner: IrqSafeSpinLock<FdTable>,
     view: Arc<ReadIndex>,
     cleanup_task: u64,
+    /// [`FdTable::owner_id`].
+    id: u64,
 }
+
+static NEXT_TABLE_ID: AtomicU64 = AtomicU64::new(1);
 
 impl SharedTable {
     pub(super) fn new(mut table: FdTable, cleanup_task: u64) -> Self {
         let view = Arc::new(ReadIndex::new());
+        let id = NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed);
         table.read_view = Some(Arc::clone(&view));
+        table.owner_id = id;
         Self {
             inner: IrqSafeSpinLock::new(table),
             view,
             cleanup_task,
+            id,
         }
     }
 
@@ -80,16 +87,17 @@ impl Drop for SharedTable {
             slots,
             descriptions,
             reserved,
+            record_locks,
             ..
         } = table;
         drop(descriptions);
         drop(reserved);
-        super::release_closed(
-            self.cleanup_task,
-            slots
-                .into_iter()
-                .filter_map(|slot| slot.map(|entry| entry.ops)),
-        );
+        if record_locks {
+            locks::release_posix_owner(self.id);
+        }
+        for entry in slots.into_iter().flatten() {
+            super::release_registration(self.cleanup_task, &entry.ops);
+        }
     }
 }
 
@@ -125,6 +133,9 @@ impl Drop for TableGuard<'_> {
         {
             self.owner.view.disable();
             self.inner.read_view = Some(Arc::clone(&self.owner.view));
+            // The owner is the same, and so may be its locks.
+            self.inner.owner_id = self.owner.id;
+            self.inner.record_locks = true;
         }
     }
 }

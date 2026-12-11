@@ -30,27 +30,21 @@ pub(crate) fn sys_setgid(ctx: &mut dyn TrapContext) {
         return;
     };
     let old = read_uidgid(task);
-    let ok = if capable_in_own_ns(CAP_SETGID) {
+    if capable_in_own_ns(CAP_SETGID) {
         write_uidgid(task, |e| {
             e.gid = gid;
             e.egid = gid;
             e.sgid = gid;
             e.fsgid = gid;
-        })
+        });
     } else if gid == old.gid || gid == old.sgid {
         write_uidgid(task, |e| {
             e.egid = gid;
             e.fsgid = gid;
-        })
+        });
     } else {
         ctx.set_return(errno_ret(EPERM));
         return;
-    };
-    if ok {
-        ctx.set_return(SyscallReturn::ok(0));
-    } else {
-        // Internal: the cred table is uninitialized (unreachable for a live
-        // task). -EPERM is setgid's permission-failure errno.
-        ctx.set_return(errno_ret(EPERM));
     }
+    ctx.set_return(SyscallReturn::ok(0));
 }

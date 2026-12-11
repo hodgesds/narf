@@ -126,17 +126,11 @@ pub(crate) fn sys_setns(ctx: &mut dyn TrapContext) {
                 ctx.set_return(SyscallReturn::ok(0));
                 return;
             }
-            let joining_user_ns = matches!(held, crate::namespaces::HeldNs::User(_));
+            // Joining a user namespace ends in `set_cred_user_ns`, as creating
+            // one does (`userns_install`): a full capability set, bound to
+            // that namespace. The re-entry EINVAL above keeps that from being
+            // a way to regain dropped capabilities.
             if crate::namespaces::install_held_ns(caller, outer, &held, nstype) {
-                if joining_user_ns {
-                    // `userns_install` ends in `set_cred_user_ns(cred,
-                    // get_user_ns(user_ns))` — joining a user namespace
-                    // rebinds credentials to it with a full capability set,
-                    // exactly as creating one does. The re-entry EINVAL above
-                    // is what keeps that from being a way to regain dropped
-                    // capabilities.
-                    set_cred_user_ns_caps(caller);
-                }
                 ctx.set_return(SyscallReturn::ok(0));
             } else {
                 // The fd names a namespace, but not one of the type the

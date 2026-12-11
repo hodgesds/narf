@@ -1548,11 +1548,14 @@ impl FileOps for FuseFile {
         })
     }
 
-    fn flush<'a>(&'a self) -> FsFuture<'a, ()> {
+    fn flush<'a>(&'a self, lock_owner: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let fh = self.ensure_open().await?;
+            // The server drops the owner's record locks on this file, so it
+            // must be the owner that SETLK gave (`fuse_flush`).
             let body = pod_as_bytes(&FuseFlushIn {
                 fh,
+                lock_owner,
                 ..Default::default()
             });
             self.conn

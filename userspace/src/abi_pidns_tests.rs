@@ -434,7 +434,7 @@ kernel_test_in!(
 // ── #22 get_robust_list(pid) — Linux kernel/futex/syscalls.c:59 ──
 //
 // `let task = if arg0 == 0 { current } else { arg0 };` used the caller-namespace
-// pid directly as the ROBUST_LIST_TABLE key. Seed only the worker's list head,
+// pid directly as the key of the robust list heads. Seed only the worker's list head,
 // then read it by inner pid 2: the fix returns the worker's head, the bug reads
 // the raw-`2` slot (a different key) → not the worker's head.
 fn smoke_abi_pidns_get_robust_list_resolves_in_caller_pid_ns() -> TestResult {

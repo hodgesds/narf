@@ -3699,8 +3699,29 @@ handlers, thread groups, credentials, namespaces, and SysV semaphore undo
 state. Capability and domain objects remain governed by their explicit NARF
 derivation rules; compatibility cloning does not manufacture authority.
 
+A task's credential (Linux `struct cred`) is one immutable object: user and
+group ids, supplementary groups, capability sets and user namespace. Every
+task holds its own counted reference. A child, thread or process, starts with
+its parent's object; a call that changes a credential builds a new one and
+replaces the calling thread's reference alone, so nobody sees new ids with old
+capabilities. The reference goes when the task is released, not when it exits:
+a main thread that exits before the others answers for the process with the
+credential it had, and keeps its prctl state until the process ends. A zombie
+counts as one of its user's processes (`RLIMIT_NPROC`) until it is waited for.
+
 The umask is part of the filesystem context: a child starts with a copy of
 its parent's, and tasks cloned with `CLONE_FS` share one.
+
+A POSIX record lock (`fcntl` `F_SETLK`, `F_SETLKW`) belongs to the descriptor
+table it was taken through (Linux `fl_owner = current->files`), so the threads
+of a process own its locks together and a forked child owns none of them. It is
+attached to the file's device and inode, whichever open it came from. Closing
+any descriptor of that file through the table drops the table's locks on it,
+and the rest go with the table. An `F_OFD_*` lock belongs to the open file
+description. Owner ids are never reused and are not kernel addresses: a
+filesystem that implements locking (FUSE) sends them to its server, with each
+lock and with the flush of each close. `F_GETLK` reports the process that took
+the lock, as the caller's pid namespace sees it.
 
 `execve` replaces the program of the whole process (Linux `de_thread`). Once
 the new image is loaded the other threads are killed, and the calling thread
@@ -3716,14 +3737,26 @@ the TaskId of the group leader, so the new image always runs on the leader's
 task. When another thread calls, the leader takes over what belongs to that
 thread: credentials, capabilities, signal mask, private pending signals,
 scheduling policy, nice, affinity, I/O priority, namespaces, filesystem
-context, descriptors, record locks, seccomp and prctl state, children, and
-tracer. The calling thread's task then ends and tells nobody.
+context, descriptors, seccomp and prctl state, perf events, children, and
+tracer. The calling thread's task then ends and tells nobody. Perf events on
+the old main thread ended with it and do not count the new program.
 
 For this a leader that exits before its other threads stays on its kernel
 stack. It is a zombie and has no user address space; it runs again when an
 exec needs it, or leaves when the group is dead. The rows that belong to the
 process (process group, session, terminal, start time, OOM adjustment, core
-dump filter, subreaper flag) stay until the last thread is gone.
+dump filter, prctl state) stay until the last thread is gone.
+
+`/proc/<pid>/task/<tid>` lists it, with state `Z`, until then. In `status` there
+the name, state, ids, capabilities, signal sets, tracer, seccomp state and CPUs
+are those of the thread, and the rest is the process's.
+
+A thread that exits, or replaces its program, first goes through the robust
+futexes it registered (`set_robust_list`), while its address space is still
+there (Linux `futex_exit_release`, `futex_exec_release`). A word that names the
+thread by its `gettid()` gets FUTEX_OWNER_DIED, and one waiter is woken. Then
+the child-tid word is cleared and a waiter woken; an exec does that only if
+somebody else uses the address space. Both come before a vfork parent resumes.
 
 The child becomes runnable only after fallible validation, PID/TID allocation,
 namespace binding, pidfd installation, cgroup placement, and user-memory

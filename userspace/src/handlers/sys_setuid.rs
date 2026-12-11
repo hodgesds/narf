@@ -44,17 +44,12 @@ pub(crate) fn sys_setuid(ctx: &mut dyn TrapContext) {
     let old = read_uidgid(task);
     if capable_in_own_ns(CAP_SETUID) {
         // Privileged: every id moves.
-        if !write_uidgid(task, |e| {
+        change_uids(task, |e| {
             e.uid = uid;
             e.suid = uid;
             e.euid = uid;
             e.fsuid = uid;
-        }) {
-            // Internal: the cred table is uninitialized (unreachable for a
-            // live task). -EPERM is setuid's permission-failure errno.
-            ctx.set_return(errno_ret(EPERM));
-            return;
-        }
+        });
     } else {
         // Unprivileged: only to the real or the saved uid, and only the
         // effective/fs ids move.
@@ -62,18 +57,11 @@ pub(crate) fn sys_setuid(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EPERM));
             return;
         }
-        if !write_uidgid(task, |e| {
+        change_uids(task, |e| {
             e.euid = uid;
             e.fsuid = uid;
-        }) {
-            ctx.set_return(errno_ret(EPERM));
-            return;
-        }
+        });
     }
-    // `security_task_fix_setuid(new, old, LSM_SETID_*)` -> cap_task_fix_setuid
-    // -> cap_emulate_setxuid: the capability sets follow the uid change, so
-    // dropping away from root actually drops privilege.
-    cap_emulate_setxuid(task, old, read_uidgid(task));
     // `flag_nproc_exceeded(new)`: a uid change never FAILS for
     // RLIMIT_NPROC, it arms the next execve instead. See the helper.
     flag_nproc_exceeded(task);

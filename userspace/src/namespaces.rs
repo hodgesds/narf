@@ -1326,18 +1326,16 @@ pub fn release_task(task: u64) {
     if let Some(map) = ipc_task_shard(task).namespaces.lock().as_mut() {
         map.remove(&task);
     }
-    if let Some(map) = USER_BY_TASK.lock().as_mut() {
-        map.remove(&task);
-    }
 }
 
-// ── fork(2)/clone(2) inheritance (UTS / NET / IPC / User) ─────────
+// ── fork(2)/clone(2) inheritance (UTS / NET / IPC) ────────────────
 //
 // Mirrors Linux copy_*ns with no CLONE_NEW* flag: the child SHARES the
 // parent's namespace (an extra Arc ref to the SAME ns), not a fresh
 // copy. A parent still riding the global/default for a flavour has no
 // per-task entry; the child is left without one too so it shares that
 // same global default. CLONE_NEW* is layered on top by the caller.
+// The user namespace is part of the credential, which `cred_fork` shares.
 pub fn inherit_into_child(parent: u64, child: u64) {
     if let Some(ns) = uts_ns_of(parent) {
         setns_uts(child, ns);
@@ -1347,9 +1345,6 @@ pub fn inherit_into_child(parent: u64, child: u64) {
     }
     if let Some(ns) = ipc_ns_of(parent) {
         setns_ipc(child, ns);
-    }
-    if let Some(ns) = user_ns_of(parent) {
-        setns_user(child, ns);
     }
 }
 
@@ -1878,8 +1873,6 @@ fn same_or_parent(writer: &UserNamespace, target: &UserNamespace, parent: &UserN
     writer.id() == target.id() || writer.id() == parent.id()
 }
 
-type UserTable = BTreeMap<u64, Arc<UserNamespace>>;
-static USER_BY_TASK: IrqSafeSpinLock<Option<UserTable>> = IrqSafeSpinLock::new(None);
 static GLOBAL_USER: IrqSafeSpinLock<Option<Arc<UserNamespace>>> = IrqSafeSpinLock::new(None);
 
 pub(crate) fn global_user() -> Arc<UserNamespace> {
@@ -1890,60 +1883,39 @@ pub(crate) fn global_user() -> Arc<UserNamespace> {
     g.as_ref().expect("just inserted").clone()
 }
 
-fn ensure_user_table() {
-    let mut g = USER_BY_TASK.lock();
-    if g.is_none() {
-        *g = Some(BTreeMap::new());
-    }
-}
-
 /// The user namespace the task belongs to (initial/host if none).
 pub fn current_user_ns(task: u64) -> Arc<UserNamespace> {
-    let g = USER_BY_TASK.lock();
-    if let Some(map) = g.as_ref() {
-        if let Some(arc) = map.get(&task) {
-            return arc.clone();
-        }
-    }
-    drop(g);
-    global_user()
+    user_ns_of(task).unwrap_or_else(global_user)
 }
 
 /// The task's explicit user-ns, or None when it rides the host ns.
 pub fn user_ns_of(task: u64) -> Option<Arc<UserNamespace>> {
-    let g = USER_BY_TASK.lock();
-    g.as_ref().and_then(|m| m.get(&task).cloned())
+    crate::cred::read(task, |cred| cred.user_ns.clone())
 }
 
-/// `unshare(CLONE_NEWUSER)` — mint a child user-ns owned by the
-/// caller's host uid and install it. Returns the new ns.
-pub fn unshare_user(task: u64, owner_uid: u32, owner_gid: u32) -> Arc<UserNamespace> {
+/// `create_user_ns` — a child of `task`'s user namespace, owned by the host
+/// ids given. Joining it is the caller's `set_cred_user_ns`.
+pub(crate) fn new_child_user_ns(
+    task: u64,
+    owner_host_uid: u32,
+    owner_host_gid: u32,
+) -> Arc<UserNamespace> {
     let parent = current_user_ns(task);
-    let owner_host_uid = owner_uid;
-    let owner_host_gid = owner_gid;
     let parent_could_setfcap =
         crate::handlers::task_ns_capable(task, &parent, crate::handlers::CAP_SETFCAP);
-    let fresh = UserNamespace::new_child_with_credentials(
+    UserNamespace::new_child_with_credentials(
         parent,
         owner_host_uid,
         owner_host_gid,
         parent_could_setfcap,
-    );
-    ensure_user_table();
-    let mut g = USER_BY_TASK.lock();
-    if let Some(map) = g.as_mut() {
-        map.insert(task, fresh.clone());
-    }
-    fresh
+    )
 }
 
-/// Install a user-ns for `task` (setns / inheritance).
-pub fn setns_user(task: u64, ns: Arc<UserNamespace>) {
-    ensure_user_table();
-    let mut g = USER_BY_TASK.lock();
-    if let Some(map) = g.as_mut() {
-        map.insert(task, ns);
-    }
+/// Put `task` in `ns` and leave its capabilities alone, which no system call
+/// does: test hook. The system calls use `set_cred_user_ns`.
+#[doc(hidden)]
+pub fn __test_setns_user(task: u64, ns: Arc<UserNamespace>) {
+    crate::cred::update(task, |cred| cred.user_ns = Some(ns));
 }
 
 // ── ns-fd: a FileOps that HOLDS a namespace Arc ──────────────────
@@ -2241,7 +2213,7 @@ pub fn install_held_ns(caller: u64, outer_pid: u64, held: &HeldNs, nstype: u64) 
                 setns_ipc(caller, n.clone());
             }
         }
-        HeldNs::User(n) => setns_user(caller, n.clone()),
+        HeldNs::User(n) => crate::handlers::set_cred_user_ns(caller, n.clone()),
         HeldNs::Pid(n) => {
             if n.id() == init_ns_id::PID {
                 crate::pid_ns::clear_ns(caller);
@@ -2271,7 +2243,7 @@ pub fn __test_reset_all() {
     for shard in &IPC_BY_TASK {
         *shard.namespaces.lock() = None;
     }
-    *USER_BY_TASK.lock() = None;
+    crate::cred::update_all(|cred| cred.user_ns = None);
     *GLOBAL_UTS.lock() = None;
     *GLOBAL_IPC.lock() = None;
     *GLOBAL_USER.lock() = None;
