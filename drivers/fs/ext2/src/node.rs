@@ -1042,7 +1042,12 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
     fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let inode = self.load_inode().await?;
-            self.volume.write_inode(self.inode_no, &inode).await
+            self.volume.write_inode(self.inode_no, &inode).await?;
+            if !self.volume.journaling() {
+                // `mark_buffer_dirty` for the page of the inode table.
+                narf_block::stats::account_write(PAGE_SIZE as u64);
+            }
+            Ok(())
         })
     }
 
