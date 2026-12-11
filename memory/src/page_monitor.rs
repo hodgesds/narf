@@ -226,7 +226,7 @@ impl AddressSpace {
             }
         }
         let regions = self.regions.lock();
-        if let Some((&page, _)) = regions.swap_pages.range(at..next).next() {
+        if let Some(&page) = regions.swap_pages.range(at..next).next() {
             next = page;
         }
         if next == at {
@@ -300,8 +300,8 @@ impl AddressSpace {
                 }
                 let index = ((va - base) / PAGE) as usize;
                 let marks = region.marks_at(index);
-                #[cfg(target_arch = "x86_64")]
-                if regions.swap_pages.contains_key(&va) {
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                if regions.swap_pages.contains(&va) {
                     // The region lock keeps this root's tables in place.
                     if let Some(slot) = crate::swap::swap_entry_at(self.root, VirtAddr::new(va)) {
                         view.frame = u64::from(slot.swap_type) | slot.offset << 5;
@@ -517,7 +517,7 @@ impl AddressSpace {
                 if unmapped != 0 {
                     for page in 0..slots.len() {
                         let va = base + (first + page) as u64 * PAGE;
-                        if unmapped & (1 << page) != 0 && regions.swap_pages.contains_key(&va) {
+                        if unmapped & (1 << page) != 0 && regions.swap_pages.contains(&va) {
                             keep |= 1 << page;
                         }
                     }

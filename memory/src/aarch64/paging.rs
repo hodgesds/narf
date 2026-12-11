@@ -2110,6 +2110,93 @@ pub unsafe fn translate(root: PhysAddr, virt: VirtAddr) -> Option<PhysAddr> {
     Some(e.addr())
 }
 
+/// The L3 slot of `virt` under existing tables, valid or not, or `None` where a
+/// level is missing or is a block. Swap entries are read and written through
+/// it, which `map_4kb` and `translate` do not know.
+///
+/// # Safety
+/// `root` is live and kernel-reachable, and the caller keeps its tables in
+/// place while it uses the slot (the root lock, or the region lock of the
+/// address space for a slot that only that lock changes).
+pub(crate) unsafe fn leaf_slot(root: PhysAddr, virt: VirtAddr) -> Option<*mut u64> {
+    let idx = WalkIndices::from_virt(virt);
+    // SAFETY: forwarded.
+    let l3 = unsafe { existing_l3(root, &idx) }.ok()??;
+    // SAFETY: a live L3 table; `PageTableEntry` is a transparent u64.
+    Some(unsafe { core::ptr::addr_of_mut!((*l3).entries[idx.l3]) }.cast::<u64>())
+}
+
+/// Store a swap entry, which is not a valid descriptor, in the empty L3 slot of
+/// `virt`, making the tables above it where there are none: the `set_pte_at`
+/// at the end of Linux `copy_nonpresent_pte` and `move_ptes`. Fails without a
+/// change but for empty tables if the slot is not empty.
+///
+/// # Safety
+/// As [`map_4kb`], with the root lock held. Nothing may hold a translation of
+/// `virt`.
+pub(crate) unsafe fn store_swap_leaf_locked(
+    root: PhysAddr,
+    virt: VirtAddr,
+    raw: u64,
+) -> Result<(), MapError> {
+    if !is_canonical(virt) {
+        return Err(MapError::NonCanonical);
+    }
+    if virt.as_u64() & 0xFFF != 0 {
+        return Err(MapError::UnalignedVirt);
+    }
+    let idx = WalkIndices::from_virt(virt);
+    let mut table = root;
+    for index in [idx.l0, idx.l1, idx.l2] {
+        // SAFETY: the root, or a table that a table descriptor below it names;
+        // the root lock keeps them.
+        let entry = unsafe { &mut (*table.kernel_mut_ptr::<PageTable>()).entries[index] };
+        // SAFETY: as in `map_4kb_locked`.
+        table = unsafe { ensure_next_table(entry)? };
+    }
+    // SAFETY: the L3 table just reached.
+    let leaf = unsafe { &mut (*table.kernel_mut_ptr::<PageTable>()).entries[idx.l3] };
+    if leaf.raw() != 0 {
+        return Err(MapError::AlreadyMapped);
+    }
+    *leaf = PageTableEntry::from_raw(raw);
+    // SAFETY: the tables made above are seen before any later descriptor.
+    unsafe { publish_table_write() };
+    Ok(())
+}
+
+/// Clear the access flag of the 4 KiB leaf of `virt` and say whether it was
+/// set, or `None` without a valid leaf: the reference test of reclaim
+/// (`ptep_test_and_clear_young`). No TLB invalidation: a CPU that has the old
+/// translation may touch the page unseen for a while, which makes a hot page
+/// look cold for one pass and is no hazard.
+///
+/// # Safety
+/// `root` is live and kernel-reachable, and its range belongs to the caller's
+/// address-space transaction.
+pub unsafe fn test_and_clear_accessed(root: PhysAddr, virt: VirtAddr) -> Option<bool> {
+    let mut young = None;
+    // SAFETY: forwarded; clearing the access flag gives no right.
+    let _ = unsafe {
+        update_4kb_range_existing(
+            root,
+            virt,
+            1,
+            false,
+            |_, _, flags| {
+                young = Some(flags.young());
+                if flags.young() {
+                    LeafUpdate::Flags(flags.old())
+                } else {
+                    LeafUpdate::Keep
+                }
+            },
+            |_, _, _| {},
+        )
+    };
+    young
+}
+
 /// Flags of whichever descriptor actually maps `virt` — 1 GiB or 2 MiB block,
 /// or 4 KiB page — together with that leaf's size in bytes.
 ///

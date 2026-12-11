@@ -43,17 +43,36 @@ use crate::frame::{self, AllocContext, FrameAllocError, PhysFrame, MAX_NUMA_NODE
 // them honour the `min` watermark reserve (`AllocContext::User`). Routing
 // through these thin wrappers keeps that guarantee in one place instead of
 // tagging each of the many per-node attempts below.
+//
+// `charge` is false for a page that is charged to a memory cgroup other than
+// the current task's once it is there (a page read back from swap).
 #[inline]
-fn u_alloc_on(node: usize) -> Result<PhysFrame, FrameAllocError> {
-    frame::alloc_frame_on_ctx(node, AllocContext::User)
+fn u_alloc_on(node: usize, charge: bool) -> Result<PhysFrame, FrameAllocError> {
+    if charge {
+        frame::alloc_frame_on_ctx(node, AllocContext::User)
+    } else {
+        frame::alloc_user_frame_uncharged(node, None, false)
+    }
 }
 #[inline]
-fn u_alloc_strict(node: usize, preferred: usize) -> Result<PhysFrame, FrameAllocError> {
-    frame::alloc_frame_on_strict_for_ctx(node, preferred, AllocContext::User)
+fn u_alloc_strict(
+    node: usize,
+    preferred: usize,
+    charge: bool,
+) -> Result<PhysFrame, FrameAllocError> {
+    if charge {
+        frame::alloc_frame_on_strict_for_ctx(node, preferred, AllocContext::User)
+    } else {
+        frame::alloc_user_frame_uncharged(node, Some(preferred), false)
+    }
 }
 #[inline]
-fn u_alloc_anywhere() -> Result<PhysFrame, FrameAllocError> {
-    frame::alloc_frame_anywhere_ctx(AllocContext::User)
+fn u_alloc_anywhere(charge: bool) -> Result<PhysFrame, FrameAllocError> {
+    if charge {
+        frame::alloc_frame_anywhere_ctx(AllocContext::User)
+    } else {
+        frame::alloc_user_frame_uncharged(0, None, true)
+    }
 }
 
 /// Linux `MPOL_*` mode values (the low bits of the mode word).
@@ -396,6 +415,14 @@ pub fn interleave_node_at(mask: u64, weighted: bool, index: u64) -> usize {
 /// it to the policy nodemask; the other modes choose their preferred order
 /// within the allowed set.
 pub fn alloc_frame_with(policy: Mempolicy, local: usize) -> Result<PhysFrame, FrameAllocError> {
+    alloc_frame_charging(policy, local, true)
+}
+
+fn alloc_frame_charging(
+    policy: Mempolicy,
+    local: usize,
+    charge: bool,
+) -> Result<PhysFrame, FrameAllocError> {
     let unconstrained = policy.allowed == u64::MAX;
     let all_nodes = if MAX_NUMA_NODES == 64 {
         u64::MAX
@@ -407,7 +434,7 @@ pub fn alloc_frame_with(policy: Mempolicy, local: usize) -> Result<PhysFrame, Fr
         return Err(FrameAllocError::Exhausted);
     }
     match policy.mode {
-        MPOL_BIND => alloc_bind(policy.nodemask & allowed, policy.home_node),
+        MPOL_BIND => alloc_bind(policy.nodemask & allowed, policy.home_node, charge),
         MPOL_INTERLEAVE | MPOL_WEIGHTED_INTERLEAVE => {
             let mask = if policy.nodemask == 0 {
                 allowed
@@ -420,9 +447,9 @@ pub fn alloc_frame_with(policy: Mempolicy, local: usize) -> Result<PhysFrame, Fr
                 interleave_pick(mask, policy.interleave_index)
             };
             let result = if unconstrained {
-                u_alloc_on(node)
+                u_alloc_on(node, charge)
             } else {
-                alloc_preferred_within(node, mask)
+                alloc_preferred_within(node, mask, charge)
             };
             if let Ok(allocated) = result {
                 // SAFETY: the topology hook is provided by the kernel and
@@ -437,9 +464,9 @@ pub fn alloc_frame_with(policy: Mempolicy, local: usize) -> Result<PhysFrame, Fr
             let preferred = policy.nodemask & allowed;
             let node = first_node(preferred).unwrap_or(local);
             if unconstrained {
-                u_alloc_on(node)
+                u_alloc_on(node, charge)
             } else {
-                alloc_preferred_within(node, allowed)
+                alloc_preferred_within(node, allowed, charge)
             }
         }
         MPOL_PREFERRED_MANY => {
@@ -449,11 +476,11 @@ pub fn alloc_frame_with(policy: Mempolicy, local: usize) -> Result<PhysFrame, Fr
             } else {
                 policy.home_node as usize
             };
-            alloc_preferred_many(preferred, allowed, anchor)
+            alloc_preferred_many(preferred, allowed, anchor, charge)
         }
         // DEFAULT and LOCAL mean local-first, but never outside cpuset.mems.
-        _ if unconstrained => u_alloc_on(local),
-        _ => alloc_preferred_within(local, allowed),
+        _ if unconstrained => u_alloc_on(local, charge),
+        _ => alloc_preferred_within(local, allowed, charge),
     }
 }
 
@@ -461,6 +488,7 @@ fn alloc_preferred_many(
     preferred: u64,
     allowed: u64,
     anchor: usize,
+    charge: bool,
 ) -> Result<PhysFrame, FrameAllocError> {
     let mut candidates = [0usize; MAX_NUMA_NODES];
     let mut count = 0usize;
@@ -472,7 +500,7 @@ fn alloc_preferred_many(
     }
     candidates[..count].sort_unstable_by_key(|&node| (frame::node_distance(anchor, node), node));
     for &node in &candidates[..count] {
-        match u_alloc_strict(node, node) {
+        match u_alloc_strict(node, node, charge) {
             Ok(frame) => return Ok(frame),
             Err(error @ FrameAllocError::ReservePressure(_)) => {
                 return Err(error);
@@ -482,7 +510,7 @@ fn alloc_preferred_many(
     }
     for node in 0..MAX_NUMA_NODES {
         if (allowed >> node) & 1 != 0 && (preferred >> node) & 1 == 0 {
-            match u_alloc_strict(node, anchor) {
+            match u_alloc_strict(node, anchor, charge) {
                 Ok(frame) => return Ok(frame),
                 Err(error @ FrameAllocError::ReservePressure(_)) => {
                     return Err(error);
@@ -496,9 +524,13 @@ fn alloc_preferred_many(
 
 /// Allocate on `preferred` when allowed, then try the remaining allowed
 /// nodes. Every attempt is strict so a cgroup hard boundary cannot spill.
-fn alloc_preferred_within(preferred: usize, allowed: u64) -> Result<PhysFrame, FrameAllocError> {
+fn alloc_preferred_within(
+    preferred: usize,
+    allowed: u64,
+    charge: bool,
+) -> Result<PhysFrame, FrameAllocError> {
     if preferred < MAX_NUMA_NODES && (allowed >> preferred) & 1 != 0 {
-        match u_alloc_strict(preferred, preferred) {
+        match u_alloc_strict(preferred, preferred, charge) {
             Ok(frame) => return Ok(frame),
             Err(error @ FrameAllocError::ReservePressure(_)) => {
                 return Err(error);
@@ -508,7 +540,7 @@ fn alloc_preferred_within(preferred: usize, allowed: u64) -> Result<PhysFrame, F
     }
     for node in 0..MAX_NUMA_NODES {
         if node != preferred && (allowed >> node) & 1 != 0 {
-            match u_alloc_strict(node, preferred) {
+            match u_alloc_strict(node, preferred, charge) {
                 Ok(frame) => return Ok(frame),
                 Err(error @ FrameAllocError::ReservePressure(_)) => {
                     return Err(error);
@@ -522,9 +554,9 @@ fn alloc_preferred_within(preferred: usize, allowed: u64) -> Result<PhysFrame, F
 
 /// MPOL_BIND: try only nodes set in `mask`, nearest-first by distance
 /// from the lowest masked node. Never spills outside the mask.
-fn alloc_bind(mask: u64, home_node: u32) -> Result<PhysFrame, FrameAllocError> {
+fn alloc_bind(mask: u64, home_node: u32, charge: bool) -> Result<PhysFrame, FrameAllocError> {
     let Some(first) = first_node(mask) else {
-        return u_alloc_anywhere();
+        return u_alloc_anywhere(charge);
     };
     let anchor = if home_node == u32::MAX {
         first
@@ -556,7 +588,7 @@ fn alloc_bind(mask: u64, home_node: u32) -> Result<PhysFrame, FrameAllocError> {
     }
     let preferred = candidates[0];
     for &node in &candidates[..count] {
-        match u_alloc_strict(node, preferred) {
+        match u_alloc_strict(node, preferred, charge) {
             Ok(frame) => return Ok(frame),
             Err(error @ FrameAllocError::ReservePressure(_)) => {
                 return Err(error);
@@ -570,9 +602,20 @@ fn alloc_bind(mask: u64, home_node: u32) -> Result<PhysFrame, FrameAllocError> {
 /// Allocate honoring the **current CPU's active policy**. This is the
 /// entry point the demand-paging fault path uses.
 pub fn alloc_frame_policied(local: usize) -> Result<PhysFrame, FrameAllocError> {
+    alloc_frame_policied_charging(local, true)
+}
+
+/// [`alloc_frame_policied`] for a page that is charged to a memory cgroup
+/// other than the current task's once it is there: one that is read back from
+/// swap (`frame::charge_frame_to_memcg`).
+pub(crate) fn alloc_frame_policied_uncharged(local: usize) -> Result<PhysFrame, FrameAllocError> {
+    alloc_frame_policied_charging(local, false)
+}
+
+fn alloc_frame_policied_charging(local: usize, charge: bool) -> Result<PhysFrame, FrameAllocError> {
     let policy = active();
     if policy == Mempolicy::DEFAULT {
-        return u_alloc_on(local);
+        return u_alloc_on(local, charge);
     }
-    alloc_frame_with(policy, local)
+    alloc_frame_charging(policy, local, charge)
 }

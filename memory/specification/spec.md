@@ -475,26 +475,23 @@ pub trait SwapBackend: Send + Sync {
 pub fn install_swap_backend<B: SwapBackend>(backend: B);
 /// Used by frame's explicit `zram` boot option until swapon(2) is available.
 pub fn install_default_swap_if_unset();
-#[cfg(target_arch = "x86_64")]
-pub struct SwapVictim { pub pml4_phys: PhysAddr, pub virt: VirtAddr }
-#[cfg(target_arch = "x86_64")]
-pub struct SwapInRequest {
-    pub pml4_phys: PhysAddr,
-    pub virt: VirtAddr,
-    pub flags: PtFlags,
-}
-/// Low-level ownership-sensitive primitive; live VMA reclaim must use the
-/// AddressSpace-integrated transaction.
-#[cfg(target_arch = "x86_64")]
+/// A slot has one owner for each leaf that names it: one when its page goes
+/// out and one more for each copy that fork makes (Linux
+/// `swap_dup_entry_direct`). It goes back to its area with the last one. The
+/// slot records the memory cgroup charged for it (`swap_cgroup`). Swap works on
+/// x86_64 and aarch64; the leaf format of a swap entry is the architecture's
+/// (§5).
 ///
-/// A slot has one owner for each leaf that names it: one when it is allocated
-/// and one more for each copy that fork makes (Linux `swap_dup_entry_direct`).
-/// It goes back to its area with the last one.
-pub unsafe fn swap_out_batch(victims: &[SwapVictim]) -> Result<usize, SwapError>;
-#[cfg(target_arch = "x86_64")]
-pub unsafe fn swap_out_plan(plan: &ReclaimBatchPlan) -> SwapBatchReport;
-#[cfg(target_arch = "x86_64")]
-pub fn swap_in_batch(requests: &[SwapInRequest]) -> Result<Vec<PhysAddr>, SwapError>;
+/// The swap cache: a page that has a slot and a frame at once, from the moment
+/// its first leaf becomes a swap entry until it is written and nobody maps it,
+/// and again from a read until no swap entry is left. The cache holds a frame
+/// reference of its own; the frame's swap entry is kept beside the frame
+/// (`page_flags`, Linux `folio->swap`). `SwapStats::cached` counts these pages
+/// (`SwapCached`).
+/// Write and free up to `target` pages of the swap cache that nobody maps
+/// (the anonymous LRU in Linux): a page whose write failed, one read ahead and
+/// never mapped, one whose last mapping went. Returns the frames freed.
+pub fn shrink_swap_cache(target: usize) -> usize;
 
 /// `SwapError::ReclaimPressure(ticket)` distinguishes a reserve-gated
 /// swap-in allocation from malformed mappings, missing slots, and backend
@@ -647,14 +644,12 @@ impl UserPagePin {
 /// Reclaim and compaction never move or drop a pinned base page (Linux
 /// folio_maybe_dma_pinned; NARF's pin count is exact, `cow::is_pinned`):
 ///   - swap_out_private_batch skips it and swaps the rest of the batch; the
-///     collect_anon_reclaim_candidates scan never offers it. A pin landing
-///     while the batch holds the page (`Evicting`, from selection to
-///     publication) marks its record under the region lock and refuses that
-///     victim at publication, even if the pin was dropped again in between
-///     (the backend snapshot may predate the device's writes): its leaf is
-///     restored, its slot discarded and uncharged, its frame kept, no Clear
-///     fires for it, and the count excludes it (try_to_unmap_one's
-///     anon-exclusive back-off). An access_remote write does the same.
+///     collect_anon_reclaim_candidates scan never offers it, and the reverse
+///     map walk of a swap-out leaves a pinned page's other mappings alone. A
+///     pin that lands after the page went into the swap cache faults it back
+///     from there (Linux do_swap_page through GUP): the same frame, mapped
+///     again, which the swap cache then lets go of; the write that follows
+///     sees the page mapped and leaves it.
 ///   - madvise_free does not mark it. A pin for writing marks the page
 ///     accessed, dirty and soft-dirty (follow_page_pte's FOLL_TOUCH
 ///     folio_mark_dirty), so one that was given up is an ordinary page again;
@@ -666,7 +661,7 @@ impl UserPagePin {
 ///   - migrate::migrate_frame returns MigrateError::Pinned for a pinned
 ///     frame, single- or multi-owner, and asks again under the region locks
 ///     of all owners.
-/// Swap is x86_64-only; MADV_FREE and its discard work alike on both.
+/// Swap, MADV_FREE and its discard work alike on x86_64 and aarch64.
 
 // ── Interval notifiers over user ranges (`mmu_notifier`) ─────────────────
 // Linux mm/mmu_notifier.c interval API for device mirrors of user memory.
@@ -1071,7 +1066,13 @@ impl AddressSpace {
     pub fn update_brk_limited(/* ... */) -> BrkUpdateResult;
     /// Install this address space's architecture root for the current CPU.
     pub fn activate(&self) -> Result<(), AddressSpaceError>;
-    /// One ownership-integrated same-root page-out submission.
+    /// Swap out the private anonymous pages of a run (Linux
+    /// `shrink_folio_list` for folios mapped here): each page's leaves in this
+    /// and, through the reverse map, every other address space become swap
+    /// entries, the TLBs are flushed, the mappings' references dropped, and
+    /// the pages written and freed. Returns the frames freed. Pinned, KSM and
+    /// copy-in-progress pages stay. A page whose write fails stays in the swap
+    /// cache, with its swap entries.
     pub unsafe fn swap_out_private_batch(
         &self,
         base: VirtAddr,
@@ -1278,11 +1279,10 @@ impl AddressSpace {
     /// and hardware-huge VMAs. Base-page index capacity, sparse-backing
     /// boundary windows, and swap state are preflighted before any permission
     /// or huge-leaf change; allocation failure leaves the VMA tree unchanged,
-    /// and internal VMA flags survive a successful split. A page in the range
-    /// that a swap-in or swap-out batch holds (`Loading`/`Evicting`) refuses
-    /// the call with `NotImplemented` (as `change_perms_range` does): the
-    /// batch has captured leaf flags it may republish. Given permissions
-    /// alone it leaves every mapping its protection key (`pkeys::Protection`).
+    /// and internal VMA flags survive a successful split. A page in swap or
+    /// on its way there has a swap entry and no leaf to change, and needs no
+    /// wait (`change_pte_range`). Given permissions alone it leaves every
+    /// mapping its protection key (`pkeys::Protection`).
     pub fn mprotect_range(
         &self, base: VirtAddr, len: u64, new_perms: impl Into<pkeys::Protection>,
     ) -> Result<(), AddressSpaceError>;
@@ -2807,56 +2807,52 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   frees page-table pages it is interrupted instead, because it may walk them
   speculatively while it services interrupts (Linux `freed_tables`). Every
   path that frees page-table pages passes `freed_tables` to its flush.
-- **A swap-out batch snapshots a victim only once no CPU can store to it.**
-  It reserves one contiguous slot run, validates every same-root leaf before
-  publishing any swap PTE, replaces each leaf with an atomic exchange that
-  keeps every hardware A/D update in the recorded old leaf, and completes one
-  TLB shootdown for the batch; only then does it perform its one backend
-  vector write, and it frees a victim frame only after that write succeeded
-  and the owner published (Linux `shrink_folio_list`: `try_to_unmap`,
-  `try_to_unmap_flush_dirty`, `pageout`, free). A store that raced the unmap
-  through a stale translation is therefore in the swapped copy. Failure
-  before the commit leaves every mapping resident and releases the complete
-  slot run; a failed backend write restores every victim's leaf (no frame was
-  freed, so no store is lost) and releases the run. A victim its owner refuses
-  at publication (a pin is held, or a pin, a kernel write or a fork reached its
-  frame through `Region::phys` while the batch held it) gets its leaf back and
-  only its slot is released; the rest of the batch completes. A restored leaf
-  has the accessed and dirty state of the one that was taken, and the rights
-  that the region gives the page at that moment: they are computed and the leaf
-  is stored in one hold of the region lock, for fork and
-  `clear_refs(SoftDirty)` do not wait for a batch and may have taken the write
-  access away. mprotect, the munmap of a whole region, MADV_DONTNEED,
-  compaction and NUMA migration (`Pinned`, move_pages -EBUSY) refuse a page with
-  an `Evicting` record. mremap and the munmap of a part take the page without
-  the record and leave the batch a frame reference of its own, which it drops
-  when it finds its record gone; it then publishes, restores and frees nothing
-  at that address. The OOM reaper returns `Blocked` while any page is
-  `Evicting`, and `remap_page` (NUMA-hint restore, COW break) never installs a
-  leaf over a swap entry.
-- A swap-in batch validates and reads every requested slot into unpublished
-  frames before atomically replacing the same-root swap leaves. Failure leaves
-  all PTEs and slots unchanged. Backend I/O runs without the global swap-device
-  lock or a page-table mutation lock held. Its frames use the active userspace
-  NUMA policy and protected-reserve admission. A reserve refusal rolls back
-  every unpublished frame and returns the allocator's exact reclaim ticket;
-  the fault path restores `Loading -> Swapped`, parks, and retries the batch
-  only after that ticket's kswapd cycle completes.
-- Live anonymous-private x86_64 swap uses region-table transitions
-  `Evicting -> Swapped -> Loading -> Resident`. Publication transfers the
-  corresponding `Region::phys` ownership after the backend write and before
-  any frame is freed; page-in republishes Region ownership before retiring
-  slots. A fault on `Evicting` (its swap entry may be committed with the
-  write still pending, so its slot is unreadable) or `Loading` neither reads
-  a slot nor maps a page: it returns for a retry until the batch publishes
-  or restores the leaf. A fault on `Swapped`
-  collects consecutive leaves ahead of the fault for one vector read/PTE
-  commit, which happens in the region-lock hold that checks the batch's own
-  `Loading` records and computes the leaves' rights; if a page moved away
-  meanwhile, nothing is committed and the fault is taken again. Teardown
-  atomically clears all stable swap leaves and discards their slots as one
-  backend batch. Shared, COW, file-backed, and locked pages are not swapped
-  out.
+- **A page goes to swap in Linux's order, through the swap cache.** A batch
+  charges and reserves the slots of the pages not in the swap cache yet
+  (`folio_alloc_swap`), then, under the region lock, replaces each leaf by a
+  swap entry with an atomic exchange whose old leaf gives the page's dirty
+  state, and puts the page into the swap cache, which takes a frame reference
+  of its own (`try_to_unmap_one`, `swap_cache_add_folio`). One flush retires
+  every CPU's translation of the batch, and only then are the mappings'
+  references dropped (`try_to_unmap_flush`). The other mappings of each page,
+  found through the reverse map, become swap entries of the same slot the same
+  way, each address space under its own lock with its own flush. Last, with no
+  lock held, every page that only the swap cache still has is written and
+  freed (`pageout`, `__remove_mapping`). A store that raced the unmap through a
+  stale translation is therefore in the written copy.
+- **The swap cache is where every leaf of a page meets.** A fault on a swap
+  entry whose page is in the cache maps that frame without a read; one whose
+  page is being read waits for the read (`folio_lock_or_retry`); one whose
+  page is only in its slot reads it, and the pages that follow in the region
+  are read with it and stay unmapped in the cache (`swap_vma_readahead`). The
+  page is mapped exclusive, and writable if the region allows it, only when
+  nothing else has the frame; else it is mapped read-only in a copy-on-write
+  region and a store copies it (`do_swap_page`, `wp_can_reuse_anon_folio`).
+  While a page is being written no store reaches it (zram's stable writes). A
+  write that fails leaves the page in the cache, dirty, with its swap entries;
+  `shrink_swap_cache` writes it again. munmap, mprotect, MADV_DONTNEED,
+  mremap, mlock, fork and the OOM reaper take swap entries as they find them
+  and wait for no batch; a slot that loses its last owner while its page is
+  being read or written is freed when that is over.
+- **A page that comes back is charged to its slot's memory cgroup.** A slot is
+  charged to the nearest online cgroup at or above its page's, against
+  `memory.swap.max`, and records it; a page read from it is charged to that
+  cgroup, or to the faulting task's if it is gone (`mem_cgroup_swapin_charge_folio`).
+  The slot's charge is returned when the slot is freed; an offline cgroup is
+  released only once it has no memory and no swap charged.
+- Migration moves a page that is in the swap cache together with its place
+  there (`__folio_migrate_mapping`); a page that is being written is busy
+  (`Pinned`, move_pages -EBUSY). KSM does not merge a page in the swap cache.
+- Lock order for swap: vma transaction -> shared-mapping shards -> huge
+  regions -> region table -> (swap lock -> per-frame swap-entry spill, demand
+  wait buckets) and the page-table lock of the root. The swap lock is never
+  held while a region table is taken, nor across a backend call. A TLB flush
+  under the region lock is allowed.
+- Teardown clears all stable swap leaves and gives their owners up in fixed
+  stack batches. Shared, file-backed, locked, device and non-write-back pages
+  are not swapped out. A fork child that has not touched a page has no reverse
+  map entry for it, so its mapping keeps the frame, which stays in the swap
+  cache until the child touches or drops the page.
 - **A swap slot lives as long as a leaf names it.** Fork copies the swap
   entries of the parent with an owner each, all or none, before the child can
   run. mremap writes the entries at the new place before it clears the old ones,
@@ -2916,6 +2912,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 ## 5. Architecture notes
 
 ### x86_64
+- A swap entry has PRESENT clear and bit 1 set as its marker, the type in
+  bits 2-6 and the offset in bits 7-57.
 - Process roots use lifetime PCIDs 17..=4095; tags 1..=16 remain reserved for
   domain roots and tag 0 is the flushing fallback. Boot enables CR4.PCIDE on
   every CPU independently of the PKS/PCID domain backend and issues nonzero
@@ -3005,6 +3003,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 ### aarch64
 - Paging: 4-level, 4 KiB granule (default) or 16 KiB / 64 KiB granules
   on platforms that prefer them, 48-bit VA.
+- A swap entry is Linux's arm64 layout (`arch/arm64/include/asm/pgtable.h`):
+  valid, table and `PTE_PRESENT_INVALID` (bit 11) clear, the type in bits
+  6-10, the offset in bits 12-61. It has no marker bit, so slot 0 of an area
+  is never handed out (Linux keeps it for the swap header) and no swap entry
+  is the empty leaf. arm64 has no soft-dirty bit; the page's soft-dirty state
+  lives in its marks.
 - `AddressSpace::activate` installs the address space's TTBR0 low-half root.
   Scheduler dispatch retains that root across an exact same-MM successor,
   switches directly for a different user MM, and restores the incoming TTBR0

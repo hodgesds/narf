@@ -59,6 +59,7 @@ pub mod mmu_notifier;
 pub mod module_text;
 pub mod numa_tier;
 pub mod oom;
+pub(crate) mod page_flags;
 pub mod pageattr;
 pub mod pager;
 pub mod per_domain_root;
@@ -140,7 +141,7 @@ pub use domain_state::{restore_domain_state, save_domain_state, DomainSavedState
 #[cfg(feature = "cgroup")]
 pub use cgroup_charge::{
     __charge_pid_for_test, install_cgroup_charge_hook, install_cgroup_pid_provider,
-    install_page_charge_hooks, memcg_oom_requests, MemcgId,
+    install_page_charge_hooks, install_swap_charge_hooks, memcg_oom_requests, MemcgId,
 };
 
 /// Per-arch offset that maps a physical RAM address to its
@@ -255,12 +256,7 @@ pub use pager::{
 pub use swap::{
     add_swap_area, backend_name as swap_backend_name, install_backend as install_swap_backend,
     install_default_if_unset as install_default_swap_if_unset, set_swap_batch_pages,
-    swap_batch_pages, swap_discard, swap_discard_batch, swap_stats, SwapBackend, SwapError,
+    shrink_swap_cache, swap_batch_pages, swap_stats, SwapBackend, SwapBatchReport, SwapError,
     SwapPte, SwapStats, ZramBackend, MAX_SWAP_AREAS, SWAP_BATCH_PAGES_DEFAULT,
     SWAP_BATCH_PAGES_MAX,
-};
-#[cfg(target_arch = "x86_64")]
-pub use swap::{
-    swap_in_batch, swap_in_pte, swap_out_batch, swap_out_plan, SwapBatchReport, SwapInRequest,
-    SwapVictim,
 };

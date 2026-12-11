@@ -1438,6 +1438,66 @@ fn smoke_cgroup_memory_max_two_phase() -> TestResult {
 #[cfg(feature = "cgroup-memory")]
 kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_memory_max_two_phase);
 
+// ── swap charges ───────────────────────────────────────────────────
+//
+// `__mem_cgroup_try_charge_swap` charges a slot for a page of a cgroup
+// against `memory.swap.max`, with `memory.swap.peak` and the `max` and `fail`
+// events of `memory.swap.events`; `__mem_cgroup_uncharge_swap` returns it.
+// `mem_cgroup_swapin_charge_folio` charges a page read back from swap to the
+// cgroup its slot was charged to, though the task that faults is elsewhere.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_cgroup_memory_swap_charges() -> TestResult {
+    use crate::cgroupfs::memory;
+    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    with_root_controller("memory", "t_mem_swap", |cg| {
+        let pid: u64 = 4_200_000_031;
+        if attach_pid(cg, pid).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let fail = |msg: &'static str| -> TestResult {
+            task_exited(pid);
+            TestResult::Fail(msg)
+        };
+        let attr = |name: &str| read_attr(cg, name).unwrap_or_default();
+        // The cgroup's id, which its pages carry.
+        let Ok(id) = memory::charge_page_for_test(pid, 4096) else {
+            return fail("charge a page of the cgroup");
+        };
+        memory::uncharge_page_for_test(id, 4096);
+        if id == 0 || write_attr(cg, "memory.swap.max", b"4096").is_err() {
+            return fail("set memory.swap.max failed");
+        }
+        if memory::charge_swap_for_test(id, 4096) != Some(id) {
+            return fail("a slot was not charged to its page's cgroup");
+        }
+        if attr("memory.swap.current") != "4096\n" || attr("memory.swap.peak") != "4096\n" {
+            return fail("memory.swap.current and peak do not show the slot");
+        }
+        if memory::charge_swap_for_test(id, 4096).is_some() {
+            return fail("memory.swap.max let a second slot through");
+        }
+        let events = attr("memory.swap.events");
+        if !events.contains("max 1") || !events.contains("fail 1") {
+            return fail("memory.swap.events did not count the refusal");
+        }
+        memory::uncharge_swap_for_test(id, 4096);
+        if attr("memory.swap.current") != "0\n" || attr("memory.swap.peak") != "4096\n" {
+            return fail("the slot's charge did not go back");
+        }
+        if memory::charge_page_to_for_test(id, 4096) != Some(Ok(id)) || read_current(cg) != 4096 {
+            return fail("a page from swap was not charged to its slot's cgroup");
+        }
+        memory::uncharge_page_for_test(id, 4096);
+        if read_current(cg) != 0 {
+            return fail("the page's charge did not go back");
+        }
+        task_exited(pid);
+        TestResult::Pass
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_memory_swap_charges);
+
 // A leaf reservation must roll back when an ancestor rejects the charge. The
 // deterministic interleaving seam also places another current update between
 // load and CAS, guarding against the former stale-check + fetch_add race.

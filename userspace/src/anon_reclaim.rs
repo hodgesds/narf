@@ -25,7 +25,10 @@ impl AnonReclaimer for TaskAnonReclaimer {
     fn reclaim_anon(&self, target_pages: usize) -> usize {
         use narf_scheduler::TaskId;
 
-        let mut freed = 0usize;
+        // Pages in the swap cache that nobody maps any more go first: their
+        // leaves are swap entries already, and the slot of most of them has
+        // their contents (the anonymous LRU in Linux has them too).
+        let mut freed = narf_memory::shrink_swap_cache(target_pages);
         for (tid, pid) in crate::task::snapshot_identities() {
             if freed >= target_pages {
                 break;
@@ -58,18 +61,14 @@ impl AnonReclaimer for TaskAnonReclaimer {
             if freed >= target_pages {
                 break;
             }
-            #[cfg(target_arch = "x86_64")]
-            {
-                freed = freed.saturating_add(swap_out(&aspace, target_pages - freed));
-            }
+            freed = freed.saturating_add(swap_out(&aspace, target_pages - freed));
         }
         freed
     }
 }
 
 /// Second tier: swap out the coldest pages of one address space, up to
-/// `remaining` of them. Swap is x86_64-only today.
-#[cfg(target_arch = "x86_64")]
+/// `remaining` of them.
 fn swap_out(aspace: &narf_memory::AddressSpace, remaining: usize) -> usize {
     use narf_memory::reclaim::plan_reclaim_ranges;
     // Collect this space's cold private-anon runs (bounded to what we
@@ -87,9 +86,7 @@ fn swap_out(aspace: &narf_memory::AddressSpace, remaining: usize) -> usize {
         return 0;
     }
     // SAFETY: `aspace` is a live identity-reachable root pinned by the
-    // `Arc`; the swap executor's per-page transition table keeps each
-    // selected page owned by this space for the transaction even under
-    // a concurrent fault on a sibling thread.
+    // `Arc`; the executor checks each page again under its region lock.
     let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
     report.swapped_pages
 }

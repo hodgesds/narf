@@ -692,6 +692,16 @@ pub fn __reset_resolver_for_test() {
     *RESOLVER.lock() = None;
 }
 
+/// Install `resolver` for a test and return the one there was, which the test
+/// puts back the same way when it is done.
+#[cfg(feature = "kernel-test")]
+#[doc(hidden)]
+pub(crate) fn __swap_resolver_for_test(
+    resolver: Option<&'static dyn AddressSpaceResolver>,
+) -> Option<&'static dyn AddressSpaceResolver> {
+    core::mem::replace(&mut *RESOLVER.lock(), resolver)
+}
+
 // ── Tests ────────────────────────────────────────────────────────
 // Always compiled so they register + run under `cargo narf test test`.
 mod tests {
