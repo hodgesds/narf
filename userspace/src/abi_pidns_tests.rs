@@ -1651,8 +1651,9 @@ kernel_test_in!(
 /// over-capacity enqueue was silently discarded. The leak itself is fixed
 /// in `narf-rcu` and pinned there by
 /// `smoke_rcu_retire_far_past_old_bucket_cap_reclaims_all`; this asserts
-/// the tree is a well-behaved consumer of the fixed collector — the queue
-/// drains to empty, and the tree is still correct after churning through it.
+/// the tree is a well-behaved consumer of the fixed collector — every tree it
+/// retired is reclaimed by the next grace period, and the tree is still
+/// correct after churning through it.
 fn smoke_abi_nstree_churn_reclaims_retired_trees() -> TestResult {
     use crate::namespaces::UtsNamespace;
     with_setup(|| {
@@ -1668,8 +1669,15 @@ fn smoke_abi_nstree_churn_reclaims_retired_trees() -> TestResult {
         if narf_rcu::qsbr::overflow_count_this_cpu() != 0 {
             return Err("the collector discarded a retired tree");
         }
+        // Each tree was retired before the grace period began, so none may
+        // be queued after it. Counting what is queued is not the same: a
+        // destructor the wait ran, or an interrupt, may retire something
+        // else on this CPU meanwhile, which waits for the next grace period.
+        let before = narf_rcu::qsbr::global_epoch();
         narf_rcu::sync();
-        if narf_rcu::qsbr::deferred_len_this_cpu() != 0 {
+        if narf_rcu::qsbr::__test_oldest_deferred_epoch_this_cpu()
+            .is_some_and(|epoch| epoch <= before)
+        {
             return Err("retired trees were still queued after a grace period");
         }
         // And the tree itself survived the churn: those namespaces are gone
