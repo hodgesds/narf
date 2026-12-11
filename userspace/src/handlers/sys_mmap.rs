@@ -1035,9 +1035,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     lifetime: mmap_lifetime.clone(),
                                     writeback_phys: None,
                                     futex_identity,
-                                    private_copy: false,
+                                    private: false,
                                     replace: destructive_fixed,
-                                    zero_from: None,
                                     provenance: provenance.clone(),
                                     // remap_pfn_range's flags, and the PFN
                                     // provider's `VM_DONTCOPY` (from `pfn`).
@@ -1186,9 +1185,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     lifetime: mmap_lifetime.clone(),
                                     writeback_phys: None,
                                     futex_identity,
-                                    private_copy: false,
+                                    private: false,
                                     replace: destructive_fixed,
-                                    zero_from: None,
                                     provenance: provenance.clone(),
                                     vm_flags,
                                 },
@@ -1264,7 +1262,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 // page-table slots.
                 narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
                 narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
-                narf_memory::install_file_page_dirty_hook(crate::mapped_file::private_file_page_dirty);
                 narf_filesystem::install_mmap_truncate_hook(
                     crate::mapped_file::truncate_file_mappings,
                 );
@@ -1306,9 +1303,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     lifetime: None,
                                     writeback_phys: None,
                                     futex_identity,
-                                    private_copy: false,
+                                    private: false,
                                     replace: destructive_fixed,
-                                    zero_from: None,
                                     provenance: provenance.clone(),
                                     vm_flags: narf_filesystem::MmapVmFlags::default(),
                                 },
@@ -1372,7 +1368,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             Ok(ops) => {
                 narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
                 narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
-                narf_memory::install_file_page_dirty_hook(crate::mapped_file::private_file_page_dirty);
                 // Truncate hook: paired with the fault hooks (see
                 // the deferred-shared branch for why).
                 narf_filesystem::install_mmap_truncate_hook(
@@ -1390,7 +1385,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     };
 
     let shared_file_fallback = !anonymous && flags & MAP_SHARED != 0;
-    let private_file_fallback = !anonymous && map_type == MAP_PRIVATE;
     // Linux generic_file_mmap installs fault operations and obtains a
     // page-cache folio only on first access. NARF likewise leaves a cache
     // miss absent, but may install an already-resident canonical page here:
@@ -1400,12 +1394,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     let may_defer_shared_file = shared_file_fallback
         && !explicit_lock
         && (flags & MAP_POPULATE == 0 || flags & MAP_NONBLOCK != 0);
-    let may_defer_private_file = private_file_fallback
-        && !explicit_lock
-        && (flags & MAP_POPULATE == 0 || flags & MAP_NONBLOCK != 0);
+    // `MAP_POPULATE` of a file: `populate_vma_page_range` after the VMA is
+    // published, through the same faults a touch would take.
+    let populate_file = !anonymous && flags & MAP_POPULATE != 0 && flags & MAP_NONBLOCK == 0;
     let direct_shared_file = anonymous_shared_ops.is_some();
     let mut lazy_shared_file = direct_shared_file;
-    let mut lazy_private_file = false;
     let mut shared_file_ops = anonymous_shared_ops;
     let mut private_file_ops = None;
     let mut shared_publication = None;
@@ -1474,7 +1467,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 lazy_shared_file = true;
                 narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
                 narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
-                narf_memory::install_file_page_dirty_hook(crate::mapped_file::private_file_page_dirty);
                 // The truncate hook is installed beside the fault
                 // hooks at every site that installs them. It used to
                 // be installed only on the `supports_mmap_fault`
@@ -1511,37 +1503,25 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     }
                 }
             }
-        } else if may_defer_private_file {
-            lazy_private_file = true;
+        } else {
+            // A private mapping of a file is published without pages,
+            // however it was asked for: each first touch maps the file's own
+            // page, read-only, and the first store copies it
+            // (`do_read_fault` / `do_cow_fault`). `MAP_POPULATE` and
+            // `MAP_LOCKED` fault the pages in once the VMA is published, as
+            // Linux populates any VMA.
             private_file_ops = Some(Arc::clone(&ops));
             narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
-            narf_memory::install_file_page_dirty_hook(crate::mapped_file::private_file_page_dirty);
+            // The file's pages it maps answer for their dirty state from the
+            // cache (`smaps`).
+            crate::mapped_file::track_shared_writes();
             // Truncate hook: paired with the fault hooks (see the
             // deferred-shared branch for why).
             narf_filesystem::install_mmap_truncate_hook(
                 crate::mapped_file::truncate_file_mappings,
             );
-            // As with Linux's file-backed VMA, mmap publishes no resident pages.
-            // Each first touch reads exactly that file page into a private frame.
             alloc::vec::Vec::new()
-        } else {
-            // `MAP_POPULATE` / `MAP_LOCKED`: the private copies are read now,
-            // but the VMA is still the file's (`vm_file`). It gets the owner
-            // row a lazy private mapping gets — provenance, mount reference,
-            // truncate revocation — over frames already resident, the state
-            // a lazy one reaches once every page has been touched.
-            private_file_ops = Some(Arc::clone(&ops));
-            narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
-            narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
-            narf_memory::install_file_page_dirty_hook(crate::mapped_file::private_file_page_dirty);
-            match load_file_mapping_pages(&ops, offset, len_bytes, pages) {
-                Ok(frames) => frames,
-                Err(()) => {
-                    ctx.set_return(errno_ret(ENOMEM));
-                    return;
-                }
-            }
         }
     };
     if populate_anonymous {
@@ -1632,9 +1612,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         lifetime: None,
                         writeback_phys,
                         futex_identity,
-                        private_copy: false,
+                        private: false,
                         replace: destructive_fixed,
-                        zero_from: None,
                         provenance: provenance.clone(),
                         vm_flags: narf_filesystem::MmapVmFlags::default(),
                     },
@@ -1701,9 +1680,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         lifetime: None,
                         writeback_phys: None,
                         futex_identity: None,
-                        private_copy: true,
+                        private: true,
                         replace: destructive_fixed,
-                        zero_from: None,
                         provenance: provenance.clone(),
                         vm_flags: narf_filesystem::MmapVmFlags::default(),
                     },
@@ -1729,27 +1707,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         }
                     },
                     |receipt| {
-                        if !lazy_private_file {
-                            // The eagerly read copies are the region's
-                            // frames: map them now, as an unowned
-                            // mapping would.
-                            // SAFETY: the root and VMA transaction remain live.
-                            return match unsafe { as_ref.materialize_mapping_locked(receipt) } {
-                                Ok(()) => Ok(()),
-                                Err(error) => {
-                                    // SAFETY: the VMA transaction remains held
-                                    // and the receipt names a private mapping.
-                                    let _ = unsafe { as_ref.rollback_mapping_locked(receipt) };
-                                    Err(error)
-                                }
-                            };
-                        }
                         eager_file_population = as_ref
                             .perms_covering(receipt.base(), receipt.len())
                             .is_some_and(|perms| {
-                                perms.contains(RegionPerms::LOCKED)
-                                    && !perms.contains(RegionPerms::LOCK_ONFAULT)
-                                    && narf_memory::PageAccess::Populate.permitted(perms)
+                                narf_memory::PageAccess::Populate.permitted(perms)
+                                    && (populate_file
+                                        || perms.contains(RegionPerms::LOCKED)
+                                            && !perms.contains(RegionPerms::LOCK_ONFAULT))
                             });
                         Ok(())
                     },
@@ -3133,7 +3097,11 @@ mod tests {
         smoke_mmap_shared_anon_faults_sparse_shmem_lazily
     );
 
-    fn smoke_mmap_private_file_faults_owned_pages_lazily() -> TestResult {
+    /// A private mapping of a file maps the file's page on the first load
+    /// (`do_read_fault`), the same page another private mapping of it maps,
+    /// and gets a copy of its own on the first store (`do_cow_fault`), which
+    /// leaves the file's page and the file as they were.
+    fn smoke_mmap_private_file_maps_the_file_page_lazily() -> TestResult {
         // SAFETY: kernel tests run after paging/frame initialization and this
         // root remains owned by the test until both VMAs are removed.
         let aspace = match unsafe { AddressSpace::new_for_user() } {
@@ -3202,13 +3170,24 @@ mod tests {
             }
             _ => return TestResult::Fail("private file fault did not publish backing"),
         };
-        // SAFETY: `first` is the mapping's live, kernel-direct-mapped frame.
+        // SAFETY: `first` is the file's page the mapping maps, held by it.
         if unsafe { core::slice::from_raw_parts(first.kernel_ptr::<u8>(), 8) } != b"PRIVATE!" {
             return TestResult::Fail("private file fault loaded incorrect bytes");
         }
-        // SAFETY: this mapping owns the private writable frame.
-        unsafe { first.kernel_mut_ptr::<u8>().write_volatile(b'X') };
-        if file.bytes.lock()[0] != b'P' {
+        // SAFETY: `base` is this test's mapping in a live user address space.
+        if !unsafe { aspace.write_user_bytes(base, b"X", false) } {
+            return TestResult::Fail("a store into the MAP_PRIVATE mapping failed");
+        }
+        let copy = aspace
+            .lookup(VirtAddr::new(base))
+            .and_then(|region| region.phys.first().copied());
+        if copy.is_none_or(|copy| copy == first) {
+            return TestResult::Fail("a MAP_PRIVATE store did not copy the file's page");
+        }
+        // SAFETY: as above; the file's page stays alive with its cache.
+        if unsafe { core::slice::from_raw_parts(first.kernel_ptr::<u8>(), 8) } != b"PRIVATE!"
+            || file.bytes.lock()[0] != b'P'
+        {
             return TestResult::Fail("MAP_PRIVATE write modified the backing file");
         }
 
@@ -3225,13 +3204,11 @@ mod tests {
             }
             _ => return TestResult::Fail("second private file fault has no backing"),
         };
-        // Separate MAP_PRIVATE mappings must neither alias writes nor source
-        // their initial bytes from another mapping's already-modified frame.
-        // SAFETY: `second` is the second mapping's live, kernel-direct-mapped
-        // frame and remains owned by `aspace` for this comparison.
+        // The second mapping maps the file's page, not the first one's copy.
+        // SAFETY: `second` is the file's page, held by the second mapping.
         let second_bytes = unsafe { core::slice::from_raw_parts(second.kernel_ptr::<u8>(), 8) };
-        if second == first || second_bytes != b"PRIVATE!" {
-            return TestResult::Fail("MAP_PRIVATE mappings did not remain isolated");
+        if second != first || second_bytes != b"PRIVATE!" {
+            return TestResult::Fail("MAP_PRIVATE mappings did not share the file's page");
         }
         // A page wholly beyond EOF follows Linux's SIGBUS path, represented by
         // the memory layer's typed fault refusal.
@@ -3250,7 +3227,7 @@ mod tests {
     }
     kernel_test_in!(
         "userspace",
-        smoke_mmap_private_file_faults_owned_pages_lazily
+        smoke_mmap_private_file_maps_the_file_page_lazily
     );
 
     // `MAP_SHARED` promises that modifications become file data once the

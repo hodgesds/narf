@@ -2430,7 +2430,7 @@ pub trait FileOps: Send + Sync {
     /// userspace gets a direct CPU-drawable mapping.
     ///
     /// The default returns [`FsError::Unsupported`]; the syscall layer
-    /// then falls back to its private-copy file-mapping path. Only
+    /// then falls back to its page-cache file-mapping path. Only
     /// device nodes whose memory is safe to alias into userspace
     /// override this.
     fn mmap_frames(&self, _offset: u64, _len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {

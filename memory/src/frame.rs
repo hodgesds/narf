@@ -4108,6 +4108,12 @@ fn free_block(frame: PhysFrame, order: u8, mt: buddy::MigrateType) {
         // here came from a stale page-table addr or bad pointer.)
         return;
     }
+    // `free_pages_prepare` clears the flags of every page of the block, as
+    // the single-frame path does: a page that a block's owner let a mapping
+    // see (a file page, a dirty one) must not lend that to the next owner.
+    for page in 0..1u64 << order {
+        crate::page_flags::clear_at_free(PhysAddr::new(phys + page * PAGE_SIZE));
+    }
     let node = phys_to_node(phys);
     if !ALLOC.initialised.load(Ordering::Acquire) {
         return;

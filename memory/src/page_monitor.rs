@@ -18,9 +18,7 @@
 
 use alloc::vec::Vec;
 
-use super::{
-    file_page_dirty, is_device_page, shared_page_dirty, AddressSpace, RegionMetadata, RegionPerms,
-};
+use super::{is_device_page, shared_page_dirty, AddressSpace, RegionMetadata, RegionPerms};
 use crate::region_backing::PageMarks;
 use crate::{PhysAddr, VirtAddr};
 
@@ -346,6 +344,10 @@ impl AddressSpace {
                 let zero = crate::frame::is_zero_page(phys);
                 if zero {
                     view.flags |= PageView::SPECIAL;
+                } else if super::private_file_page(perms, phys) {
+                    // One COW reference is the file's own, the rest one for
+                    // each private mapping of the page.
+                    view.sharers = crate::frame::cow::count(phys).saturating_sub(1).max(1);
                 } else {
                     view.sharers = crate::frame::cow::count(phys).max(1);
                 }
@@ -361,8 +363,9 @@ impl AddressSpace {
                     }
                 }
                 // A private mapping of a file has the file's page until it is
-                // written. NARF reads the page into a frame of the mapping.
-                if shared || perms.contains(RegionPerms::FILE_DEMAND) && !dirty {
+                // written, and a copy of its own after (`PM_FILE` is
+                // `!folio_test_anon`).
+                if shared || super::private_file_page(perms, phys) {
                     view.flags |= PageView::FILE;
                 }
                 if marks.contains(PageMarks::LAZY_FREE) && !dirty && !zero {
@@ -379,9 +382,8 @@ impl AddressSpace {
         let locked = region.perms.contains(RegionPerms::LOCKED);
         let mergeable = region.perms.contains(RegionPerms::MERGEABLE);
         let external = region.perms.contains(RegionPerms::EXTERNAL_REFS);
-        // A private mapping of a file shows the file's page until it writes it.
-        let private_file = region.perms.contains(RegionPerms::FILE_DEMAND)
-            && !region.perms.contains(RegionPerms::SHARED);
+        // A private mapping of a file maps the file's page until it writes it.
+        let private_file = super::maps_file_pages_privately(region.perms);
         let end = region.base.as_u64().saturating_add(region.len);
         let mut at = self.next_populated(region.base.as_u64(), end);
         while at < end {
@@ -390,20 +392,18 @@ impl AddressSpace {
                 break;
             }
             self.page_views(VirtAddr::new(at), &mut pages[..count]);
-            for (index, page) in pages[..count].iter_mut().enumerate() {
+            for page in pages[..count].iter_mut() {
                 // `folio_test_dirty`, asked for without the region lock: the
                 // numbers are old by the time they are read anyway. A page of
-                // a file's cache has its state with the cache, any other one
-                // with its frame, and that of a private file mapping not
-                // written yet with the file.
+                // a file's cache has its state with the cache, which a private
+                // file mapping maps until it writes the page; any other page
+                // has it with its frame.
                 let frame = PhysAddr::new(page.frame * PAGE);
                 if page.is(PageView::PRESENT)
                     && !page.is(PageView::SPECIAL | PageView::DIRTY)
                     && (crate::page_flags::is_dirty(frame)
-                        || external && shared_page_dirty(frame)
-                        || private_file
-                            && page.is(PageView::FILE)
-                            && file_page_dirty(self.identity(), at + index as u64 * PAGE))
+                        || (external || private_file && page.is(PageView::FILE))
+                            && shared_page_dirty(frame))
                 {
                     page.flags |= PageView::DIRTY;
                 }

@@ -419,7 +419,11 @@ pub(crate) unsafe fn migrate_cow_frame(
             {
                 return Err(AddressSpaceError::Unmapped);
             }
-            if region.perms.contains(RegionPerms::SHARED) {
+            // A file's page that private mappings map is the file's to move,
+            // for all of its mappings at once, as a shared mapping's is.
+            if region.perms.contains(RegionPerms::SHARED)
+                || super::private_file_page(region.perms, src)
+            {
                 return Err(AddressSpaceError::SharedMapping);
             }
             if tables[s].swap_pages.contains(&va.raw()) {

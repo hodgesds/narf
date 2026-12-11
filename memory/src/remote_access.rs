@@ -103,8 +103,9 @@ fn write_needs_private_copy(perms: RegionPerms, phys: PhysAddr) -> bool {
     if perms.contains(RegionPerms::SHARED) {
         return false;
     }
-    // The zero page is never written: the store copies it (`wp_page_copy`).
-    if crate::frame::is_zero_page(phys) {
+    // The zero page and a file's page are never written through a private
+    // mapping: the store copies them (`wp_page_copy`).
+    if super::copied_on_store(perms, phys) {
         return true;
     }
     if perms.contains(RegionPerms::WRITE) && !perms.contains(RegionPerms::COW) {

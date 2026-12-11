@@ -36,6 +36,8 @@ pub use demand_wait::{install_demand_page_wait_hook, DemandPageWait, DemandPageW
 mod ksm_vm;
 #[path = "page_monitor.rs"]
 mod page_monitor;
+#[path = "private_file_tests.rs"]
+mod private_file_tests;
 #[path = "region_index.rs"]
 mod region_index;
 #[path = "remote_access.rs"]
@@ -235,33 +237,6 @@ pub fn install_shared_page_write_hooks(
     SHARED_PAGE_WRITE_ENABLED.store(write_enabled as usize, Ordering::Release);
     SHARED_PAGE_WRITE_NOTIFY.store(write_notify as usize, Ordering::Release);
     SHARED_PAGE_DIRTY.store(dirty as usize, Ordering::Release);
-}
-
-/// `folio_test_dirty` of the page of its file that a private file mapping
-/// shows at an address of an address space, which it has not written: Linux
-/// maps the file's own page there until the first store, where NARF gives the
-/// mapping a copy of it. `false` if the file keeps no page there.
-pub type FilePageDirtyHook = fn(address_space_id: u64, vaddr: u64) -> bool;
-
-static FILE_PAGE_DIRTY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-/// Install the [`FilePageDirtyHook`], returning the one it displaced. It is
-/// called with no address-space lock held.
-pub fn install_file_page_dirty_hook(hook: FilePageDirtyHook) -> Option<FilePageDirtyHook> {
-    let old = FILE_PAGE_DIRTY.swap(hook as usize, core::sync::atomic::Ordering::AcqRel);
-    // SAFETY: only this function stores here, a `FilePageDirtyHook`.
-    (old != 0).then(|| unsafe { core::mem::transmute::<usize, FilePageDirtyHook>(old) })
-}
-
-fn file_page_dirty(address_space_id: u64, vaddr: u64) -> bool {
-    let raw = FILE_PAGE_DIRTY.load(core::sync::atomic::Ordering::Acquire);
-    if raw == 0 {
-        return false;
-    }
-    // SAFETY: only `install_file_page_dirty_hook` stores here, a
-    // `FilePageDirtyHook`.
-    let hook: FilePageDirtyHook = unsafe { core::mem::transmute(raw) };
-    hook(address_space_id, vaddr)
 }
 
 /// Whether the owner of a shared page has it recorded as dirty.
@@ -825,9 +800,10 @@ impl core::ops::BitOr for RegionPerms {
 /// therefore needs no split.
 #[inline]
 fn user_page_writable(perms: RegionPerms, phys: PhysAddr) -> bool {
-    // `can_change_pte_writable`: a leaf of the zero page never lets a store
-    // through, whatever the mapping allows; the store copies it.
-    if crate::frame::is_zero_page(phys) {
+    // `can_change_pte_writable`: a leaf of the zero page or of a file's page
+    // in a private mapping never lets a store through, whatever the mapping
+    // allows; the store copies it.
+    if copied_on_store(perms, phys) {
         return false;
     }
     let cow_count = if perms.contains(RegionPerms::COW) && phys.raw() != 0 {
@@ -842,12 +818,88 @@ fn user_page_writable(perms: RegionPerms, phys: PhysAddr) -> bool {
 /// count snapshot for the region.
 #[inline]
 fn user_page_writable_at_count(perms: RegionPerms, phys: PhysAddr, cow_count: u32) -> bool {
-    !crate::frame::is_zero_page(phys)
+    !copied_on_store(perms, phys)
         && perms.contains(RegionPerms::WRITE)
         && (!perms.contains(RegionPerms::COW) || phys.raw() == 0 || cow_count <= 1)
         // A shared file-cache page is writable only once its owner has
         // recorded it dirty (see `install_shared_page_write_hooks`).
         && (!is_external_shared(perms) || shared_page_write_enabled(phys))
+}
+
+/// Whether a private mapping with `perms` can map a file's pages: a private
+/// mapping of a file (`FILE_DEMAND` without `SHARED`). Its pages are the
+/// file's until a store copies them, and the copies are anonymous memory.
+#[inline]
+fn maps_file_pages_privately(perms: RegionPerms) -> bool {
+    perms.contains(RegionPerms::FILE_DEMAND) && !perms.contains(RegionPerms::SHARED)
+}
+
+/// A file's page that a private mapping maps (`vm_normal_page` of a page that
+/// is not anonymous, in a COW mapping): `do_read_fault` maps the file's own
+/// page, read-only, and the first store copies it (`do_cow_fault`,
+/// `wp_page_copy`). The mapping holds it twice, as Linux's mapcount and
+/// reference do: its owner's mapping hold (the release hook of
+/// [`install_shared_frame_hooks`], which keeps the owner from dropping a
+/// mapped page) and one COW reference (which keeps the frame from being
+/// freed whatever the owner does). Only a private file mapping has such
+/// pages; the frame says which of its pages are ([`crate::page_flags`]).
+#[inline]
+fn private_file_page(perms: RegionPerms, phys: PhysAddr) -> bool {
+    maps_file_pages_privately(perms) && crate::page_flags::is_file(phys)
+}
+
+/// A page that no store to a private mapping writes in place: the zero page,
+/// or a file's page (`do_wp_page` reuses only an anonymous page; anything
+/// else is copied by `wp_page_copy`). No leaf of it is writable.
+#[inline]
+fn copied_on_store(perms: RegionPerms, phys: PhysAddr) -> bool {
+    crate::frame::is_zero_page(phys) || private_file_page(perms, phys)
+}
+
+/// The file's pages among `frames`, pages of a private mapping with `perms`.
+#[inline]
+fn private_file_pages<'a>(
+    perms: RegionPerms,
+    frames: impl IntoIterator<Item = &'a PhysAddr> + 'a,
+) -> impl Iterator<Item = PhysAddr> + 'a {
+    let file = maps_file_pages_privately(perms);
+    frames
+        .into_iter()
+        .copied()
+        .filter(move |&phys| file && crate::page_flags::is_file(phys))
+}
+
+/// Give back the owner's mapping hold on each of the file's pages among
+/// `frames` that a private mapping with `perms` no longer maps
+/// (`folio_remove_rmap_pte` of a file folio). The mapping's COW reference goes
+/// with the frame, where its anonymous pages' do, and first: the hold keeps
+/// the page until then. After the leaves are gone everywhere, like any
+/// release.
+fn release_private_file_pages<'a>(
+    perms: RegionPerms,
+    frames: impl IntoIterator<Item = &'a PhysAddr> + 'a,
+) {
+    for phys in private_file_pages(perms, frames) {
+        release_shared_phys(phys);
+    }
+}
+
+/// Take the owner's mapping hold on each of the file's pages among `frames`
+/// for a private mapping that now maps them too: fork's copy of a private file
+/// mapping (`folio_dup_file_rmap_ptes`). Its COW references are fork's.
+fn retain_private_file_pages<'a>(
+    perms: RegionPerms,
+    frames: impl IntoIterator<Item = &'a PhysAddr> + 'a,
+) {
+    if !maps_file_pages_privately(perms) {
+        return;
+    }
+    let hooks = *SHARED_FRAME_HOOKS.lock();
+    if let Some((retain, _)) = hooks {
+        for phys in private_file_pages(perms, frames) {
+            retain(phys.raw());
+        }
+    }
 }
 
 /// A mapping that is not one of pages a file or anonymous memory has: Linux's
@@ -1681,6 +1733,16 @@ fn resident_count(phys: &RegionBacking) -> u64 {
         .count() as u64
 }
 
+/// The file's pages in the backing of a private mapping with `perms`, which
+/// its RSS counts as file pages (`MM_FILEPAGES`).
+#[inline]
+fn private_file_count(perms: RegionPerms, phys: &RegionBacking) -> u64 {
+    if !maps_file_pages_privately(perms) {
+        return 0;
+    }
+    private_file_pages(perms, phys.indexed().map(|(_, phys)| phys)).count() as u64
+}
+
 /// A fresh private copy of a pinned page for a fork child. The copy is a
 /// snapshot: concurrent DMA into the pinned page after this point is the
 /// parent's, exactly as Linux's copy_present_page.
@@ -1739,6 +1801,52 @@ impl RegionAcct {
                 self.shmem_resident_pages = self.shmem_resident_pages.saturating_sub(pages);
             }
         }
+    }
+
+    /// Of the resident pages of a private mapping, `pages` are the file's
+    /// (`MM_FILEPAGES` rather than `MM_ANONPAGES`).
+    #[inline]
+    fn add_private_file(&mut self, pages: u64) {
+        self.shared_resident_pages = self.shared_resident_pages.saturating_add(pages);
+    }
+
+    #[inline]
+    fn sub_private_file(&mut self, pages: u64) {
+        self.shared_resident_pages = self.shared_resident_pages.saturating_sub(pages);
+    }
+
+    /// One more resident page, `phys`, in a mapping with `perms`: in no RSS
+    /// if it is the zero page, a file page if it is a file's.
+    fn add_resident_page(&mut self, perms: RegionPerms, phys: PhysAddr) {
+        if crate::frame::is_zero_page(phys) {
+            return;
+        }
+        self.add_resident(perms, 1);
+        if private_file_page(perms, phys) {
+            self.add_private_file(1);
+        }
+    }
+
+    /// [`Self::add_resident_page`] undone.
+    fn sub_resident_page(&mut self, perms: RegionPerms, phys: PhysAddr) {
+        if crate::frame::is_zero_page(phys) {
+            return;
+        }
+        self.sub_resident(perms, 1);
+        if private_file_page(perms, phys) {
+            self.sub_private_file(1);
+        }
+    }
+
+    /// The resident pages of `phys`, backing of a mapping with `perms`.
+    fn add_resident_backing(&mut self, perms: RegionPerms, phys: &RegionBacking) {
+        self.add_resident(perms, resident_count(phys));
+        self.add_private_file(private_file_count(perms, phys));
+    }
+
+    fn sub_resident_backing(&mut self, perms: RegionPerms, phys: &RegionBacking) {
+        self.sub_resident(perms, resident_count(phys));
+        self.sub_private_file(private_file_count(perms, phys));
     }
 
     /// `update_hiwater_rss`.
@@ -1871,13 +1979,13 @@ impl RegionAcct {
     #[inline]
     fn add_region(&mut self, region: &Region) {
         self.add_flat(region.perms, region.len);
-        self.add_resident(region.perms, resident_count(&region.phys));
+        self.add_resident_backing(region.perms, &region.phys);
     }
 
     #[inline]
     fn sub_region(&mut self, region: &Region) {
         self.sub_flat(region.perms, region.len);
-        self.sub_resident(region.perms, resident_count(&region.phys));
+        self.sub_resident_backing(region.perms, &region.phys);
     }
 }
 
@@ -2056,13 +2164,14 @@ impl RegionTable {
                 0
             };
             // `change_pte_range` for `MM_CP_PROT_NUMA` leaves the zero page and
-            // KSM pages alone.
+            // KSM pages alone. A file's page in a private mapping is left alone
+            // too: its owner moves it, for all of its mappings.
             let Some((index, _)) = region
                 .phys
                 .indexed_range(first_index, region.phys.len())
                 .find(|(_, phys)| {
                     phys.raw() != 0
-                        && !crate::frame::is_zero_page(**phys)
+                        && !copied_on_store(region.perms, **phys)
                         && !crate::ksm::is_merged(**phys)
                 })
             else {
@@ -2111,14 +2220,14 @@ impl RegionTable {
             // A guard page is never populated: Linux's populate walk faults it
             // (VM_FAULT_SIGSEGV) and ignores the error, so mlock/MAP_POPULATE
             // step over it.
-            // So is the zero page where population stores
+            // So is the zero page or a file's page where population stores
             // (`populate_vma_page_range` breaks COW in advance).
             let stores = PageAccess::Populate.stores(region.perms);
             if let Some(i) = (first..first + count).find(|&i| {
                 region
                     .phys
                     .get(i)
-                    .is_none_or(|p| p.raw() == 0 || stores && crate::frame::is_zero_page(*p))
+                    .is_none_or(|p| p.raw() == 0 || stores && copied_on_store(region.perms, *p))
                     && !self.guard_pages.contains(&(rb + (i as u64) * 4096))
             }) {
                 return Some(page + ((i - first) as u64) * 4096);
@@ -2553,6 +2662,8 @@ enum DemandPageClaim {
         file_backed: bool,
         externally_owned: bool,
         external_refs: bool,
+        /// The mapping's, when the page was claimed.
+        perms: RegionPerms,
     },
 }
 
@@ -2566,6 +2677,8 @@ struct DemandRangeClaim {
     ticket: u64,
     file_backed: bool,
     externally_owned: bool,
+    /// The mapping's, when the page was claimed.
+    perms: RegionPerms,
 }
 
 static NEXT_COW_TICKET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -2938,9 +3051,10 @@ fn user_leaf_flags(
 ) -> crate::x86_64::paging::PtFlags {
     use crate::x86_64::paging::PtFlags;
     let mut flags = PtFlags::USER;
-    // No leaf of the zero page lets a store through (on aarch64 not even by
-    // way of DBM): every mapping shares it.
-    let writable = writable && !crate::frame::is_zero_page(phys);
+    // No leaf of the zero page, nor of a file's page in a private mapping,
+    // lets a store through (on aarch64 not even by way of DBM): the store
+    // copies the page.
+    let writable = writable && !copied_on_store(perms, phys);
     if writable && !needs_soft_dirty_wp(perms, marks, phys) {
         flags |= PtFlags::WRITABLE;
     }
@@ -2994,9 +3108,10 @@ fn user_leaf_flags(
 ) -> crate::aarch64::paging::PtFlags {
     use crate::aarch64::paging::PtFlags;
     let mut flags = PtFlags::AP_RO_EL0;
-    // No leaf of the zero page lets a store through (on aarch64 not even by
-    // way of DBM): every mapping shares it.
-    let writable = writable && !crate::frame::is_zero_page(phys);
+    // No leaf of the zero page, nor of a file's page in a private mapping,
+    // lets a store through (on aarch64 not even by way of DBM): the store
+    // copies the page.
+    let writable = writable && !copied_on_store(perms, phys);
     if writable && !needs_soft_dirty_wp(perms, marks, phys) {
         flags = flags | PtFlags::DBM;
     }
@@ -3227,6 +3342,59 @@ fn anonymous_demand_alloc_error(error: crate::FrameAllocError) -> AddressSpaceEr
             AddressSpaceError::ReclaimPressure(ticket)
         }
         _ => AddressSpaceError::OutOfRange,
+    }
+}
+
+/// What a fault on a private file mapping maps, given `held`, the file's page
+/// the file hook returned with its owner's mapping hold taken: for a load the
+/// page itself, read-only, which the mapping also takes a COW reference on
+/// (`do_read_fault`); for a store a copy of it, an anonymous page of the
+/// mapping's own, and the hold goes back (`do_cow_fault`). `Err` if there is
+/// no frame for the copy; the hold goes back then too.
+fn private_file_fault_frame(held: PhysAddr, stores: bool) -> Result<PhysAddr, AddressSpaceError> {
+    if !stores {
+        crate::page_flags::set_file(held);
+        crate::frame::cow::inc_ref(held);
+        return Ok(held);
+    }
+    let copy = match crate::mempolicy::alloc_frame_policied(crate::frame::local_node()) {
+        Ok(frame) => frame.start_address(),
+        Err(error) => {
+            release_shared_phys(held);
+            return Err(anonymous_demand_alloc_error(error));
+        }
+    };
+    // SAFETY: `held` is the file's page, kept by the hold; `copy` is a fresh
+    // frame nothing else has. Both are RAM reached through the kernel map.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            held.kernel_ptr::<u8>(),
+            copy.kernel_mut_ptr::<u8>(),
+            crate::frame::PAGE_SIZE as usize,
+        );
+    }
+    release_shared_phys(held);
+    Ok(copy)
+}
+
+/// Give back `phys`, which a fault filled and did not publish: a shared
+/// mapping's page goes back to its owner; a private mapping's own frame goes
+/// back to the allocator, and a file's page that it was to map gives back its
+/// COW reference and then, the page still held, the owner's hold.
+fn release_unpublished_fault_frame(
+    file_backed: bool,
+    externally_owned: bool,
+    external_refs: bool,
+    phys: PhysAddr,
+) {
+    if file_backed && external_refs {
+        release_shared_phys(phys);
+    } else if !file_backed || !externally_owned {
+        let file = file_backed && crate::page_flags::is_file(phys);
+        crate::frame::free_frame(crate::frame::PhysFrame::new(phys));
+        if file {
+            release_shared_phys(phys);
+        }
     }
 }
 
@@ -3852,9 +4020,9 @@ impl AddressSpace {
         }
         let index = ((page.as_u64() - region.base.as_u64()) >> 12) as usize;
         // `change_pte_range` for `MM_CP_PROT_NUMA`: not the zero page, and no
-        // KSM page.
+        // KSM page; nor a file's page, which its owner moves.
         if region.phys.get(index).is_none_or(|&phys| {
-            phys.raw() == 0 || crate::frame::is_zero_page(phys) || crate::ksm::is_merged(phys)
+            phys.raw() == 0 || copied_on_store(region.perms, phys) || crate::ksm::is_merged(phys)
         }) {
             return Ok(false);
         }
@@ -6869,7 +7037,11 @@ impl AddressSpace {
                 .indexed_range(kept_pages, source_view.phys.len())
             {
                 if phys.raw() != 0 {
+                    let file = private_file_page(source_perms, phys);
                     crate::frame::free_frame(crate::frame::PhysFrame::new(phys));
+                    if file {
+                        release_shared_phys(phys);
+                    }
                 }
             }
         }
@@ -7211,7 +7383,8 @@ impl AddressSpace {
             let acct_new_resident = resident_count(&source.phys);
             // In-place truncation bypasses the insert/remove accounting
             // primitives: the tail's length and its (relocated or released)
-            // backing leave this region here.
+            // backing leave this region here. (A shared mapping, so none of
+            // its pages is a private mapping's file page.)
             regions.acct.sub_flat(acct_perms, acct_old_len);
             regions.acct.add_flat(acct_perms, acct_new_len);
             regions.acct.sub_resident(acct_perms, acct_old_resident);
@@ -7528,7 +7701,9 @@ impl AddressSpace {
         // in-place mutation the insert/remove accounting primitives can't
         // see. The destination's own insert re-adds it.
         let acct_moved_resident = resident_count(&moved_phys);
+        let acct_moved_file = private_file_count(source_perms, &moved_phys);
         regions.acct.sub_resident(source_perms, acct_moved_resident);
+        regions.acct.sub_private_file(acct_moved_file);
         let mut moved = Region {
             base: new_base,
             len,
@@ -7552,6 +7727,7 @@ impl AddressSpace {
                     .expect("DONTUNMAP rollback source disappeared")
                     .phys = core::mem::take(&mut moved.phys);
                 regions.acct.add_resident(source_perms, acct_moved_resident);
+                regions.acct.add_private_file(acct_moved_file);
                 drop(regions);
                 drop(huge);
                 // x86 leaf removal above is deliberately local so normal
@@ -8807,6 +8983,16 @@ impl AddressSpace {
                 private_release_count = private_release_count
                     .checked_add(resident)
                     .ok_or(AddressSpaceError::AllocationFailed)?;
+                // A private file mapping's file pages also give their
+                // owner's hold back, after the synchronous flush.
+                let file_pages = private_file_pages(
+                    old.perms,
+                    old.phys.indexed_range(p_first, p_last).map(|(_, p)| p),
+                )
+                .count();
+                shared_release_count = shared_release_count
+                    .checked_add(file_pages)
+                    .ok_or(AddressSpaceError::AllocationFailed)?;
             }
         }
         let mut kept_regions = Vec::new();
@@ -8929,6 +9115,14 @@ impl AddressSpace {
                         .filter(|phys| phys.raw() != 0 && !crate::frame::is_zero_page(*phys))
                         .map(crate::frame::PhysFrame::new),
                 );
+                // A file page's hold goes back as a shared mapping's does,
+                // which keeps this punch's release synchronous: the owner
+                // must not see the page released before every translation
+                // of it is gone. Its COW reference goes with `to_free`.
+                shared_to_release.extend(private_file_pages(
+                    old.perms,
+                    old.phys.indexed_range(p_first, p_last).map(|(_, p)| p),
+                ));
             }
         }
 
@@ -9047,17 +9241,19 @@ impl AddressSpace {
                 None => self.flush_region_broadcast(base, (hi - lo) >> 12),
             }
         }
-        // Shared owners may return their last frame to an external cache, so
-        // release them only after the same remote invalidation that protects
-        // private backing reuse. The shared-owner transaction remains held.
-        for phys in shared_to_release {
-            release_shared_phys(phys);
-        }
         if self.root.as_u64() != 0 {
             // `to_free` comes exclusively from `Region.phys`, whose backing
             // lists contain data frames only. The range flush above completed
             // before this batched owner drop.
             crate::frame::free_frame_batch(&to_free);
+        }
+        // Shared owners may return their last frame to an external cache, so
+        // release them only after the same remote invalidation that protects
+        // private backing reuse. The shared-owner transaction remains held.
+        // A file's page a private mapping had is among them, its COW
+        // reference already given back above while the hold kept it.
+        for phys in shared_to_release {
+            release_shared_phys(phys);
         }
         if let Some((frames, _, _)) = reclaimed {
             // SAFETY: detached from this root + unregistered above; the
@@ -9210,6 +9406,15 @@ impl AddressSpace {
                 shared_release_count = shared_release_count.saturating_add(resident);
             } else {
                 private_release_count = private_release_count.saturating_add(resident);
+                // A private file mapping's file pages give their hold back
+                // too (`even_cows` zaps the copies with them).
+                shared_release_count = shared_release_count.saturating_add(
+                    private_file_pages(
+                        region.perms,
+                        region.phys.indexed_range(p_first, p_last).map(|(_, p)| p),
+                    )
+                    .count(),
+                );
             }
         });
         let mut to_free: Vec<crate::frame::PhysFrame> = Vec::new();
@@ -9265,6 +9470,7 @@ impl AddressSpace {
             }
             let shared_region = region.perms.contains(RegionPerms::SHARED);
             let shared_rss = RegionAcct::shared_resident_accountable(region.perms);
+            let perms = region.perms;
             region
                 .phys
                 .for_each_chunk_mut(p_first, p_last, |chunk_first, slots| {
@@ -9284,13 +9490,17 @@ impl AddressSpace {
                             continue;
                         }
                         crate::rmap::remove(phys, self.root, va);
+                        let file = private_file_page(perms, phys);
                         if shared_region {
                             shared_to_release.push(phys);
                         } else {
+                            if file {
+                                shared_to_release.push(phys);
+                            }
                             to_free.push(crate::frame::PhysFrame::new(phys));
                         }
                         retired += 1;
-                        shared_retired += u64::from(shared_rss);
+                        shared_retired += u64::from(shared_rss || file);
                     }
                 });
         });
@@ -9338,17 +9548,18 @@ impl AddressSpace {
             // common case — require the synchronous ordering anyway.
             self.flush_region_broadcast(base, (hi - lo) >> 12);
         }
-        // Shared owners may return their last frame to an external cache,
-        // so release them only after the remote invalidation that protects
-        // private backing reuse. The shared-owner transaction remains held.
-        for phys in shared_to_release {
-            release_shared_phys(phys);
-        }
         if self.root.as_u64() != 0 && !to_free.is_empty() {
             // `to_free` comes exclusively from retained regions' phys lists
             // snapshotted under the lock above; the range flush completed
             // before this batched owner drop.
             crate::frame::free_frame_batch(&to_free);
+        }
+        // Shared owners may return their last frame to an external cache,
+        // so release them only after the remote invalidation that protects
+        // private backing reuse. The shared-owner transaction remains held.
+        // A private mapping's file page gave its COW reference back above.
+        for phys in shared_to_release {
+            release_shared_phys(phys);
         }
         Ok(ZapOutcome::Retained)
     }
@@ -9832,15 +10043,22 @@ impl AddressSpace {
                         crate::rmap::remove(*p, root, va);
                     }
                 }
+                let perms = r.perms;
                 r.phys.for_each_chunk_mut(0, n, |_, slots| {
+                    // A file's page goes back to its owner, who keeps it:
+                    // the COW reference first, then the hold.
+                    let file_pages = private_file_pages(perms, slots.iter()).count();
                     crate::frame::free_phys_batch(slots);
+                    release_private_file_pages(perms, slots.iter());
+                    let mut here = 0usize;
                     for p in slots {
                         if p.raw() != 0 {
                             // The zero page is no page the reaper frees.
-                            freed += usize::from(!crate::frame::is_zero_page(*p));
+                            here += usize::from(!crate::frame::is_zero_page(*p));
                             *p = PhysAddr::new(0);
                         }
                     }
+                    freed += here.saturating_sub(file_pages);
                 });
             }
         });
@@ -10393,8 +10611,12 @@ impl AddressSpace {
         // `dec_ref` treats an unregistered frame as the implicit sole owner, so a
         // genuinely unique page still frees in a single decrement — the fast
         // path only ever saved a per-frame COW-registry probe, never correctness.
+        //
+        // A file's page in a private file mapping gives its COW reference back
+        // with the rest, and then, still held, its owner's hold.
         for (_, phys) in region.phys.chunks(0, pages) {
             crate::frame::free_phys_batch(phys);
+            release_private_file_pages(region.perms, phys.iter());
         }
     }
 
@@ -10956,6 +11178,7 @@ impl AddressSpace {
             file_backed: perms.contains(RegionPerms::FILE_DEMAND),
             externally_owned: perms.contains(RegionPerms::SHARED),
             external_refs: perms.contains(RegionPerms::EXTERNAL_REFS),
+            perms,
         })
     }
 
@@ -11031,10 +11254,9 @@ impl AddressSpace {
         }
         // Demand fill: one more resident page (the slot was verified zero
         // above; in-place backing writes bypass the insert/remove accounting).
-        // The zero page is no page of this mapping's.
-        if !crate::frame::is_zero_page(phys) {
-            regions.acct.add_resident(perms, 1);
-        }
+        // The zero page is no page of this mapping's; a file's page is one
+        // of its file pages.
+        regions.acct.add_resident_page(perms, phys);
         // Publication, reverse-map ownership, and ticket retirement are one
         // region-lock transaction. An overlapping unmap cannot free `phys`
         // between the leaf install and rmap registration.
@@ -11117,6 +11339,7 @@ impl AddressSpace {
                 ticket,
                 file_backed: perms.contains(RegionPerms::FILE_DEMAND),
                 externally_owned: perms.contains(RegionPerms::SHARED),
+                perms,
             });
         }
         claimed
@@ -11542,6 +11765,7 @@ impl AddressSpace {
             file_backed,
             externally_owned,
             external_refs,
+            perms,
         } = claim
         else {
             Self::note_repair(fault_task);
@@ -11553,6 +11777,17 @@ impl AddressSpace {
         // allocate/zero or enter their backing file in parallel.
         let phys = if file_backed {
             match file_fault_frame(self.identity(), v) {
+                // A private mapping maps the file's page for a load and a
+                // copy of it for a store.
+                Ok(phys) if !externally_owned => {
+                    match private_file_fault_frame(PhysAddr::new(phys), access.stores(perms)) {
+                        Ok(phys) => phys,
+                        Err(error) => {
+                            self.cancel_demand_page(v, ticket);
+                            return Err(error);
+                        }
+                    }
+                }
                 Ok(phys) => PhysAddr::new(phys),
                 Err(error) => {
                     self.cancel_demand_page(v, ticket);
@@ -11585,11 +11820,7 @@ impl AddressSpace {
         // reservation allocates only when the shard table itself must grow.
         if crate::rmap::try_prepare_owner_slots(phys, 1).is_err() {
             self.cancel_demand_page(v, ticket);
-            if file_backed && external_refs {
-                release_shared_phys(phys);
-            } else if !file_backed || !externally_owned {
-                crate::frame::free_frame(crate::frame::PhysFrame::new(phys));
-            }
+            release_unpublished_fault_frame(file_backed, externally_owned, external_refs, phys);
             return Err(AddressSpaceError::AllocationFailed);
         }
 
@@ -11609,11 +11840,7 @@ impl AddressSpace {
             Ok(published) => published,
             Err(error) => {
                 crate::rmap::release_reserved_owner_slots(phys, 1);
-                if file_backed && external_refs {
-                    release_shared_phys(phys);
-                } else if !file_backed || !externally_owned {
-                    crate::frame::free_frame(crate::frame::PhysFrame::new(phys));
-                }
+                release_unpublished_fault_frame(file_backed, externally_owned, external_refs, phys);
                 return Err(error);
             }
         };
@@ -11626,11 +11853,7 @@ impl AddressSpace {
             // reference balanced through the shared release hook. A plain
             // SHARED file keeps the frame in its VMA-owned backing object.
             crate::rmap::release_reserved_owner_slots(phys, 1);
-            if file_backed && external_refs {
-                release_shared_phys(phys);
-            } else if !file_backed || !externally_owned {
-                crate::frame::free_frame(crate::frame::PhysFrame::new(phys));
-            }
+            release_unpublished_fault_frame(file_backed, externally_owned, external_refs, phys);
         }
         if published && !file_backed {
             // An anonymous page is a fresh zeroed frame: a minor fault,
@@ -11727,12 +11950,14 @@ impl AddressSpace {
         let release = |claim: &DemandRangeClaim, phys: PhysAddr| {
             // The single fault's release rule: a shared file hook frame
             // balances through the shared release hook; every other
-            // frame is the caller's to free.
-            if claim.file_backed && claim.externally_owned {
-                release_shared_phys(phys);
-            } else {
-                crate::frame::free_frame(crate::frame::PhysFrame::new(phys));
-            }
+            // frame is the caller's to free, with the owner's hold on a
+            // file's page that a private mapping was to map.
+            release_unpublished_fault_frame(
+                claim.file_backed,
+                claim.externally_owned,
+                claim.externally_owned,
+                phys,
+            );
         };
         let claimed = self.claim_demand_range(first, pages);
         if claimed.is_empty() {
@@ -11793,7 +12018,15 @@ impl AddressSpace {
                     // under the same rule file_fault_frame applies to
                     // the single hook.
                     if *phys != 0 && phys & 0xFFF == 0 {
-                        frames[run_start + slot] = Some(PhysAddr::new(*phys));
+                        let claim = &claimed[run_start + slot];
+                        let phys = PhysAddr::new(*phys);
+                        frames[run_start + slot] = if claim.externally_owned {
+                            Some(phys)
+                        } else {
+                            // A private mapping's: the file's page for a
+                            // load, a copy for a populating store.
+                            private_file_fault_frame(phys, access.stores(claim.perms)).ok()
+                        };
                     }
                 }
             }
@@ -11946,9 +12179,7 @@ impl AddressSpace {
                                     let index = ((va - region.base.as_u64()) >> 12) as usize;
                                     region.publish_backing(index, phys, marks);
                                     let perms = region.perms;
-                                    if !crate::frame::is_zero_page(phys) {
-                                        regions.acct.add_resident(perms, 1);
-                                    }
+                                    regions.acct.add_resident_page(perms, phys);
                                     crate::rmap::add_reserved(phys, self.root, VirtAddr::new(va));
                                     regions.demand_pages.remove(va);
                                     installed += 1;
@@ -12122,6 +12353,7 @@ impl AddressSpace {
             file_backed,
             externally_owned,
             external_refs,
+            perms,
         } = claim
         else {
             Self::note_repair(fault_task);
@@ -12130,6 +12362,17 @@ impl AddressSpace {
 
         let phys = if file_backed {
             match file_fault_frame(self.identity(), v) {
+                // A private mapping maps the file's page for a load and a
+                // copy of it for a store.
+                Ok(phys) if !externally_owned => {
+                    match private_file_fault_frame(PhysAddr::new(phys), access.stores(perms)) {
+                        Ok(phys) => phys,
+                        Err(error) => {
+                            self.cancel_demand_page(v, ticket);
+                            return Err(error);
+                        }
+                    }
+                }
                 Ok(phys) => PhysAddr::new(phys),
                 Err(error) => {
                     self.cancel_demand_page(v, ticket);
@@ -12157,11 +12400,7 @@ impl AddressSpace {
 
         if crate::rmap::try_prepare_owner_slots(phys, 1).is_err() {
             self.cancel_demand_page(v, ticket);
-            if file_backed && external_refs {
-                release_shared_phys(phys);
-            } else if !file_backed || !externally_owned {
-                crate::frame::free_frame(crate::frame::PhysFrame::new(phys));
-            }
+            release_unpublished_fault_frame(file_backed, externally_owned, external_refs, phys);
             return Err(AddressSpaceError::AllocationFailed);
         }
 
@@ -12180,21 +12419,13 @@ impl AddressSpace {
             Ok(published) => published,
             Err(error) => {
                 crate::rmap::release_reserved_owner_slots(phys, 1);
-                if file_backed && external_refs {
-                    release_shared_phys(phys);
-                } else if !file_backed || !externally_owned {
-                    crate::frame::free_frame(crate::frame::PhysFrame::new(phys));
-                }
+                release_unpublished_fault_frame(file_backed, externally_owned, external_refs, phys);
                 return Err(error);
             }
         };
         if !published {
             crate::rmap::release_reserved_owner_slots(phys, 1);
-            if file_backed && external_refs {
-                release_shared_phys(phys);
-            } else if !file_backed || !externally_owned {
-                crate::frame::free_frame(crate::frame::PhysFrame::new(phys));
-            }
+            release_unpublished_fault_frame(file_backed, externally_owned, external_refs, phys);
         }
         if published && !file_backed {
             // An anonymous page is a fresh zeroed frame: a minor fault,
@@ -12869,8 +13100,8 @@ impl AddressSpace {
     }
 
     /// `populate_vma_page_range` stores to a private writable mapping, "to break
-    /// COW in advance": a page there that is still the zero page gets a page of
-    /// its own (`wp_page_copy`), as the store would give it.
+    /// COW in advance": a page there that is still the zero page or a file's
+    /// page gets a page of its own (`wp_page_copy`), as the store would give it.
     ///
     /// # Safety
     /// As [`Self::cow_split_on_write`] and [`Self::remap_page`].
@@ -12883,7 +13114,7 @@ impl AddressSpace {
                     && region
                         .phys
                         .get(index)
-                        .is_some_and(|&phys| crate::frame::is_zero_page(phys))
+                        .is_some_and(|&phys| copied_on_store(region.perms, phys))
             })
         };
         if !zero {
@@ -13213,6 +13444,10 @@ impl AddressSpace {
                 let resident = resident_count(&r.phys);
                 acct_sub.add_resident(r.perms, resident);
                 acct_delta.add_resident(new_perms, resident);
+            }
+            if maps_file_pages_privately(r.perms) != maps_file_pages_privately(new_perms) {
+                acct_sub.add_private_file(private_file_count(r.perms, &r.phys));
+                acct_delta.add_private_file(private_file_count(new_perms, &r.phys));
             }
             downgrade |= access_downgrade(r.perms, new_perms);
             r.perms = new_perms;
@@ -13677,10 +13912,11 @@ impl AddressSpace {
             };
             // Reserve before anything is taken down, so that nothing fails
             // half way: every resident page of a shared file mapping in the
-            // range may give a reference back.
+            // range may give a reference back, and so does every file page a
+            // private file mapping maps there.
             let shared_pages: usize = g
                 .overlapping(lo, hi)
-                .filter(|r| refaults_from_file(r.perms))
+                .filter(|r| refaults_from_file(r.perms) || maps_file_pages_privately(r.perms))
                 .map(|r| {
                     let rb = r.base.as_u64();
                     let first = ((lo.max(rb) - rb) >> 12) as usize;
@@ -13688,7 +13924,11 @@ impl AddressSpace {
                     let end = end.min(r.phys.len());
                     r.phys
                         .indexed_range(first.min(end), end)
-                        .filter(|(_, phys)| phys.raw() != 0)
+                        .filter(|(_, phys)| {
+                            phys.raw() != 0
+                                && (refaults_from_file(r.perms)
+                                    || private_file_page(r.perms, **phys))
+                        })
                         .count()
                 })
                 .sum();
@@ -13699,6 +13939,7 @@ impl AddressSpace {
             shared_dropped
                 .try_reserve_exact(g.overlapping(lo, hi).count())
                 .map_err(|_| AddressSpaceError::AllocationFailed)?;
+            let mut file_dropped = 0u64;
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 discarded_swap = self.take_swapped_pages(&mut g, lo, hi)?;
@@ -13801,6 +14042,7 @@ impl AddressSpace {
                 }
                 // The implicit sparse tail is already demand-zero: it has no
                 // leaf, frame, rmap owner, or metadata slot to retire.
+                let perms = r.perms;
                 r.phys
                     .for_each_chunk_mut(backed_start, backed_end, |first, slots| {
                         for (offset, slot) in slots.iter_mut().enumerate() {
@@ -13824,6 +14066,11 @@ impl AddressSpace {
                             }
                             let va = VirtAddr::new(rb + (i as u64) * 4096);
                             crate::rmap::remove(p, self.root, va);
+                            // A file's page also gives its owner's hold back.
+                            if private_file_page(perms, p) {
+                                shared_release.push(p);
+                                file_dropped += 1;
+                            }
                             to_release.push(crate::frame::PhysFrame::new(p));
                         }
                     });
@@ -13836,6 +14083,7 @@ impl AddressSpace {
                 .acct
                 .resident_pages
                 .saturating_sub(to_release.len() as u64);
+            g.acct.sub_private_file(file_dropped);
             for (perms, pages) in shared_dropped {
                 g.acct.sub_resident(perms, pages);
             }
@@ -13846,9 +14094,6 @@ impl AddressSpace {
             // returning to userspace while the VMA remains live.
             self.flush_region_broadcast(base, (hi - lo) >> 12);
         }
-        for phys in shared_release {
-            release_shared_phys(phys);
-        }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         crate::swap::swap_put_entries(&mut discarded_swap);
         if !to_release.is_empty() && self.root.as_u64() != 0 {
@@ -13856,6 +14101,11 @@ impl AddressSpace {
             // allocator path consults COW ownership once per touched shard;
             // frames shared with another AS remain live.
             crate::frame::free_frame_batch(&to_release);
+        }
+        // A private mapping's file page gave its COW reference back above,
+        // while its owner's hold kept it.
+        for phys in shared_release {
+            release_shared_phys(phys);
         }
         walk
     }
@@ -14765,10 +15015,11 @@ impl AddressSpace {
             // test is the COW mapping and not the PTE write bit, this ignores
             // the region's current protection: after mprotect(PROT_READ), a
             // later PROT_WRITE would otherwise split the parent away from its
-            // pin. Every resident private frame is owned by this address space
-            // (private FILE_DEMAND faults install private copies), and special
-            // mappings cannot be pinned. Copies are not COW retains: they are
-            // installed only after the region succeeds.
+            // pin. A file's page that a private file mapping maps is not
+            // copied: it is the file's, shared with the child as with any
+            // other mapping of it (`copy_present_ptes` copies only anonymous
+            // pages). Special mappings cannot be pinned. Copies are not COW
+            // retains: they are installed only after the region succeeds.
             let mut copies: Vec<(usize, PhysAddr)> = Vec::new();
             // (retained prefix, error) of a failed region.
             let mut failure = None;
@@ -14803,7 +15054,8 @@ impl AddressSpace {
                             // Sample before retain: pin release publishes its
                             // owner decrement before clearing this marker, so
                             // no unprotected mapping is missed.
-                            let pinned = crate::frame::cow::is_pinned(*page);
+                            let pinned = !private_file_page(perms, *page)
+                                && crate::frame::cow::is_pinned(*page);
                             if pinned {
                                 match copy_pinned_for_child(*page) {
                                     Ok(copy) => copies.push((page_index, copy)),
@@ -14883,6 +15135,14 @@ impl AddressSpace {
             };
             if shared {
                 retain_shared_frames(&child_region);
+            } else {
+                // The child's mapping of each file page holds it too
+                // (`folio_dup_file_rmap_ptes`); the COW references are
+                // taken above.
+                retain_private_file_pages(
+                    child_region.perms,
+                    child_region.phys.indexed().map(|(_, phys)| phys),
+                );
             }
             if reserve_per_region {
                 assert!(child_regions.insert_reserved(child_region).is_none());
@@ -15995,12 +16255,13 @@ impl AddressSpace {
         force: bool,
     ) -> Result<(), AddressSpaceError> {
         // A page shared since fork is copied in a COW mapping. The zero page
-        // is copied in any private mapping that may be written
-        // (`wp_page_copy` for `is_zero_pfn`): it is nobody's to reuse.
+        // and a file's page are copied in any private mapping that may be
+        // written (`wp_page_copy` for `is_zero_pfn` and for a page that is not
+        // anonymous): neither is this mapping's to reuse.
         let splittable = |perms: RegionPerms, phys: PhysAddr| {
             if force {
                 !perms.contains(RegionPerms::SHARED)
-            } else if crate::frame::is_zero_page(phys) {
+            } else if copied_on_store(perms, phys) {
                 perms.contains(RegionPerms::WRITE) && !perms.contains(RegionPerms::SHARED)
             } else {
                 perms.contains(RegionPerms::WRITE) && perms.contains(RegionPerms::COW)
@@ -16009,7 +16270,7 @@ impl AddressSpace {
         // Tickets are page-scoped: faults at different byte offsets in one
         // page must serialize behind the same copy operation.
         let v = vaddr.as_u64() & !0xFFFu64;
-        let (ticket, old_phys) = {
+        let (ticket, old_phys, file_page) = {
             use core::sync::atomic::Ordering;
 
             let mut regions = self.regions.lock();
@@ -16044,10 +16305,12 @@ impl AddressSpace {
                 .phys
                 .get(page_idx)
                 .ok_or(AddressSpaceError::OutOfRange)?;
+            let foreign = copied_on_store(region.perms, old_phys);
+            let file_page = private_file_page(region.perms, old_phys);
             if !force
                 && region.perms.contains(RegionPerms::WRITE)
                 && !region.perms.contains(RegionPerms::COW)
-                && !crate::frame::is_zero_page(old_phys)
+                && !foreign
             {
                 return Ok(());
             }
@@ -16058,7 +16321,7 @@ impl AddressSpace {
             if !splittable(region.perms, old_phys) {
                 return Err(AddressSpaceError::Unmapped);
             }
-            if crate::frame::cow::count(old_phys) <= 1 {
+            if !foreign && crate::frame::cow::count(old_phys) <= 1 {
                 return Ok(());
             }
             if regions.cow_pages.contains_key(&v) {
@@ -16071,7 +16334,7 @@ impl AddressSpace {
             // VMA teardown may now remove its owner, but this temporary
             // reference keeps the source alive until the copy completes.
             crate::frame::cow::inc_ref(old_phys);
-            (ticket, old_phys)
+            (ticket, old_phys, file_page)
         };
 
         // A CoW break must not be refused at the `min` watermark: the faulting
@@ -16150,12 +16413,13 @@ impl AddressSpace {
                 crate::rmap::add(new_phys, self.root, VirtAddr::new(v));
                 regions.cow_pages.remove(&v);
                 // The zero page was in no RSS; its copy is a page of this
-                // mapping's (`wp_page_copy`: `inc_mm_counter` for it).
-                if crate::frame::is_zero_page(old_phys) {
-                    let perms = regions.containing(v).map(|region| region.perms);
-                    if let Some(perms) = perms {
-                        regions.acct.add_resident(perms, 1);
-                    }
+                // mapping's (`wp_page_copy`: `inc_mm_counter` for it). A
+                // file's page was one of its file pages, and the copy is an
+                // anonymous one (`dec_mm_counter` / `inc_mm_counter`).
+                let perms = regions.containing(v).map(|region| region.perms);
+                if let Some(perms) = perms {
+                    regions.acct.sub_resident_page(perms, old_phys);
+                    regions.acct.add_resident_page(perms, new_phys);
                 }
                 true
             } else {
@@ -16171,6 +16435,11 @@ impl AddressSpace {
             // Only the final decrement can actually return the source frame.
             crate::frame::free_frame(crate::frame::PhysFrame::new(old_phys));
             crate::frame::free_frame(crate::frame::PhysFrame::new(old_phys));
+            // A file's page goes back to its owner: the leaf is gone, on
+            // every CPU (`remove_page_leaf`), and the hold kept it until now.
+            if file_page {
+                release_shared_phys(old_phys);
+            }
         } else {
             crate::frame::free_frame(new_frame);
             crate::frame::free_frame(crate::frame::PhysFrame::new(old_phys));
@@ -16229,6 +16498,11 @@ impl AddressSpace {
         }
         if crate::frame::is_zero_page(old_phys) {
             return Err(AddressSpaceError::ZeroPage);
+        }
+        // A file's page is its owner's to move, for every mapping at once, as
+        // a shared mapping's is.
+        if private_file_page(region.perms, old_phys) {
+            return Err(AddressSpaceError::SharedMapping);
         }
         // SAFETY: narf-frame supplies the topology hook in kernel binaries.
         let old_node = unsafe { crate::frame::narf_phys_node(old_phys.raw()) };
@@ -16478,6 +16752,10 @@ impl AddressSpace {
         }
         if crate::frame::is_zero_page(old_phys) {
             return Err(AddressSpaceError::ZeroPage);
+        }
+        // A file's page is its owner's to move, as a shared mapping's is.
+        if private_file_page(region.perms, old_phys) {
+            return Err(AddressSpaceError::SharedMapping);
         }
         // Migration of a SPECIFIC frame (compaction) bails if the page moved out
         // from under us since rmap named it (a concurrent fault/unmap/COW), so it
@@ -17429,10 +17707,12 @@ impl AddressSpace {
                 return Err(PinRefusal::Absent);
             }
             // `gup_must_unshare`: `FOLL_PIN` without `FOLL_WRITE` on an
-            // anonymous page that is not exclusive.
+            // anonymous page that is not exclusive. A file's page is no
+            // anonymous one, and a pin that is not `FOLL_LONGTERM` leaves it.
             if pin
                 && !access.stores(region.perms)
                 && !region.perms.contains(RegionPerms::SHARED)
+                && !private_file_page(region.perms, phys)
                 && !anon_exclusive(phys)
             {
                 return Err(PinRefusal::Shared);
@@ -18046,10 +18326,129 @@ fn test_file_fault_hook(address_space_id: u64, vaddr: u64) -> Result<u64, FileFa
         // A truncate landing mid-fill strikes here: after this fault's
         // claim, before its finish sees the frame.
         fire_armed_test_zap();
-        return Ok(TEST_FAULT_FRAME.load(Ordering::Relaxed));
+        let frame = TEST_FAULT_FRAME.load(Ordering::Relaxed);
+        // The page goes out with a hold of its owner's, if the test file
+        // owns it, as a real file's page does.
+        let _ = test_file_adjust(frame, true);
+        return Ok(frame);
+    }
+    if let Some(frame) = test_file_page_at(vaddr) {
+        TEST_FAULT_CALLS.fetch_add(1, Ordering::Relaxed);
+        return Ok(frame);
     }
     let chained = *FILE_FAULT_HOOK_UNDER_TEST.lock();
     chained.map_or(Err(FileFaultError::NoOwner), |h| h(address_space_id, vaddr))
+}
+
+/// The tests' file: the pages it maps at addresses of the test's choosing,
+/// each `(address, frame, holds)`, where `holds` counts the mapping holds
+/// that are out on the frame. The test file fault hooks hand a page out with
+/// one, as `filemap_fault` hands out a folio reference; the shared frame
+/// hooks the tests put in front take and give back the rest. Empty when no
+/// test has its file armed.
+static TEST_FILE: IrqSafeSpinLock<[(u64, u64, u64); 8]> = IrqSafeSpinLock::new([(0, 0, 0); 8]);
+/// The shared frame hooks the tests' ones displaced, to which they pass every
+/// frame that is not the test file's.
+static TEST_DISPLACED_FRAME_HOOKS: IrqSafeSpinLock<Option<SharedFrameHooks>> =
+    IrqSafeSpinLock::new(None);
+
+/// A hold on `phys` taken (`up`) or given back, if the test file has it.
+fn test_file_adjust(phys: u64, up: bool) -> bool {
+    if phys == 0 {
+        return false;
+    }
+    let mut file = TEST_FILE.lock();
+    let Some(entry) = file.iter_mut().find(|entry| entry.1 == phys) else {
+        return false;
+    };
+    entry.2 = if up {
+        entry.2 + 1
+    } else {
+        entry
+            .2
+            .checked_sub(1)
+            .expect("a test file page's hold was given back twice")
+    };
+    true
+}
+
+/// The test file's page at `vaddr`, handed out with a hold.
+fn test_file_page_at(vaddr: u64) -> Option<u64> {
+    let mut file = TEST_FILE.lock();
+    let entry = file
+        .iter_mut()
+        .find(|entry| entry.1 != 0 && entry.0 == vaddr & !0xFFF)?;
+    entry.2 += 1;
+    Some(entry.1)
+}
+
+/// Whether the test file has a page at `vaddr`.
+fn test_file_maps(vaddr: u64) -> bool {
+    TEST_FILE
+        .lock()
+        .iter()
+        .any(|entry| entry.1 != 0 && entry.0 == vaddr & !0xFFF)
+}
+
+fn test_retain_shared_frame(phys: u64) {
+    if !test_file_adjust(phys, true) {
+        let displaced = *TEST_DISPLACED_FRAME_HOOKS.lock();
+        if let Some((retain, _)) = displaced {
+            retain(phys);
+        }
+    }
+}
+
+fn test_release_shared_frame(phys: u64) {
+    if !test_file_adjust(phys, false) {
+        let displaced = *TEST_DISPLACED_FRAME_HOOKS.lock();
+        if let Some((_, release)) = displaced {
+            release(phys);
+        }
+    }
+}
+
+/// Arm the tests' file with `pages`, each `(address, frame)`, none of them
+/// held yet. The test hooks go in front of the installed ones, which they
+/// serve for everything else, and stay there, as [`arm_test_file_fault_hook`]
+/// leaves its hook: once disarmed they only pass frames on.
+fn arm_test_file(pages: &[(u64, PhysAddr)]) {
+    assert!(pages.len() <= 8, "the test file has eight pages");
+    {
+        let mut file = TEST_FILE.lock();
+        *file = [(0, 0, 0); 8];
+        for (entry, &(vaddr, phys)) in file.iter_mut().zip(pages) {
+            *entry = (vaddr, phys.raw(), 0);
+        }
+    }
+    {
+        let mut hooks = SHARED_FRAME_HOOKS.lock();
+        let ours: SharedFrameHooks = (test_retain_shared_frame, test_release_shared_frame);
+        let installed = hooks.is_some_and(|(retain, _)| core::ptr::fn_addr_eq(retain, ours.0));
+        if !installed {
+            *TEST_DISPLACED_FRAME_HOOKS.lock() = *hooks;
+            *hooks = Some(ours);
+        }
+    }
+    arm_test_file_fault_hook();
+    arm_test_file_batch_fault_hook();
+}
+
+/// The holds out on the test file's page `phys`.
+fn test_file_holds(phys: PhysAddr) -> u64 {
+    TEST_FILE
+        .lock()
+        .iter()
+        .find(|entry| entry.1 == phys.raw())
+        .map_or(0, |entry| entry.2)
+}
+
+/// Empty the tests' file; returns whether every hold had come back.
+fn disarm_test_file() -> bool {
+    let mut file = TEST_FILE.lock();
+    let balanced = file.iter().all(|entry| entry.2 == 0);
+    *file = [(0, 0, 0); 8];
+    balanced
 }
 
 /// Put the test hook in front of whatever is installed, chaining to it.
@@ -18100,6 +18499,17 @@ fn test_file_batch_fault_hook(address_space_id: u64, first_vaddr: u64, out: &mut
             let frame_index = ((va - base) / 4096) as usize;
             if va != fail && frame_index < frames.len() && frames[frame_index] != 0 {
                 *slot = frames[frame_index];
+                // With a hold, if the test file owns the page.
+                let _ = test_file_adjust(*slot, true);
+            }
+        }
+        return;
+    }
+    if test_file_maps(first_vaddr) {
+        TEST_BATCH_CALLS.fetch_add(1, Ordering::Relaxed);
+        for (index, slot) in out.iter_mut().enumerate() {
+            if let Some(frame) = test_file_page_at(first_vaddr + (index as u64) * 4096) {
+                *slot = frame;
             }
         }
         return;
@@ -19414,15 +19824,13 @@ fn smoke_memory_zap_cancels_straddling_demand_claim() -> TestResult {
         Err(_) => return TestResult::Fail("alloc_frame failed"),
     };
     let phys = frame.start_address();
-    // Register the fetched frame with the COW refcount so the fault
-    // path's exactly-once release is observable as a single decrement:
-    // publication would leave the count untouched (the frame stays
-    // resident), a double release would drop it twice.
-    crate::frame::cow::inc_ref(phys);
-    let count_before = crate::frame::cow::count(phys);
+    // The fetched frame is the test file's page: a private mapping takes it
+    // with a hold and a COW reference, and the refused publication has to
+    // give back both, once.
+    let fault_page = vbase + 0x1000;
+    arm_test_file(&[(fault_page, phys)]);
     let resident_before = a.regions.lock().acct.resident_pages;
 
-    let fault_page = vbase + 0x1000;
     TEST_FAULT_PAGE.store(fault_page, Ordering::Relaxed);
     TEST_FAULT_FRAME.store(phys.raw(), Ordering::Relaxed);
     TEST_FAULT_CALLS.store(0, Ordering::Relaxed);
@@ -19449,7 +19857,8 @@ fn smoke_memory_zap_cancels_straddling_demand_claim() -> TestResult {
     let mapped = translate_is_mapped(&a, VirtAddr::new(fault_page));
     let resident_after = a.regions.lock().acct.resident_pages;
     let ticket_gone = a.regions.lock().demand_pages.get(fault_page).is_none();
-    let releases = count_before - crate::frame::cow::count(phys);
+    let holds = test_file_holds(phys);
+    let references = crate::frame::cow::count(phys);
     // The claim machinery is unpoisoned by the cancellation: the same
     // page claims cleanly again (and is cancelled here, by hand).
     let reclaim = a.claim_demand_page(fault_page, |_, _, marks| Ok(marks));
@@ -19462,8 +19871,8 @@ fn smoke_memory_zap_cancels_straddling_demand_claim() -> TestResult {
     }
 
     drop(a);
-    // The false path's one release dropped the count by one; this final
-    // decrement is the test's own and frees the frame.
+    let balanced = disarm_test_file();
+    // The file's page is the test's to free.
     crate::frame::free_frame(frame);
 
     if served.is_err() {
@@ -19487,8 +19896,11 @@ fn smoke_memory_zap_cancels_straddling_demand_claim() -> TestResult {
     if !ticket_gone {
         return TestResult::Fail("the cancelled claim's ticket survived its finish");
     }
-    if releases != 1 {
-        return TestResult::Fail("the fetched frame was not released exactly once");
+    if holds != 0 || !balanced {
+        return TestResult::Fail("the fetched page's hold was not given back exactly once");
+    }
+    if references > 1 {
+        return TestResult::Fail("the fetched page kept the refused mapping's COW reference");
     }
     if reclaim_ticket.is_none() {
         return TestResult::Fail("the cancelled page does not claim cleanly again");
@@ -19530,14 +19942,13 @@ fn smoke_memory_zap_cancels_straddling_batch_claims() -> TestResult {
         };
         frames.push(frame);
     }
-    // Release counting on the two straddled frames, as in the
-    // single-fault test; the third is the un-zapped control.
-    crate::frame::cow::inc_ref(frames[0].start_address());
-    crate::frame::cow::inc_ref(frames[1].start_address());
-    let counts_before = [
-        crate::frame::cow::count(frames[0].start_address()),
-        crate::frame::cow::count(frames[1].start_address()),
-    ];
+    // The frames are the test file's pages, as in the single-fault test;
+    // the third is the un-zapped control.
+    arm_test_file(&[
+        (vbase, frames[0].start_address()),
+        (vbase + 0x1000, frames[1].start_address()),
+        (vbase + 0x2000, frames[2].start_address()),
+    ]);
     let resident_before = a.regions.lock().acct.resident_pages;
     {
         let mut table = TEST_BATCH_FRAMES.lock();
@@ -19577,9 +19988,13 @@ fn smoke_memory_zap_cancels_straddling_batch_claims() -> TestResult {
         regions.demand_pages.get(vbase).is_none()
             && regions.demand_pages.get(vbase + 0x1000).is_none()
     };
-    let releases = [
-        counts_before[0] - crate::frame::cow::count(frames[0].start_address()),
-        counts_before[1] - crate::frame::cow::count(frames[1].start_address()),
+    let holds = [
+        test_file_holds(frames[0].start_address()),
+        test_file_holds(frames[1].start_address()),
+    ];
+    let references = [
+        crate::frame::cow::count(frames[0].start_address()),
+        crate::frame::cow::count(frames[1].start_address()),
     ];
 
     // Control: outside the zapped window the same batch machinery
@@ -19595,14 +20010,12 @@ fn smoke_memory_zap_cancels_straddling_batch_claims() -> TestResult {
 
     TEST_BATCH_BASE.store(0, Ordering::Relaxed);
     drop(a);
-    // The straddled frames were each released once by the batch's false
-    // path; these decrements are the test's own. The control frame was
-    // resident in a private region, so address-space teardown already
-    // returned it — `frames[2]` must NOT be freed again here (it is a
-    // `Copy` handle; simply not passing it to `free_frame` is the whole
-    // of the bookkeeping).
-    crate::frame::free_frame(frames[0]);
-    crate::frame::free_frame(frames[1]);
+    // Teardown gave the control page's hold back too: the file keeps
+    // all three, which are the test's to free.
+    let balanced = disarm_test_file();
+    for frame in &frames {
+        crate::frame::free_frame(*frame);
+    }
 
     if installed != 0 {
         return TestResult::Fail("the batch published a page across the zap");
@@ -19625,8 +20038,11 @@ fn smoke_memory_zap_cancels_straddling_batch_claims() -> TestResult {
     if !tickets_gone {
         return TestResult::Fail("a straddled batch claim's ticket survived");
     }
-    if releases != [1, 1] {
-        return TestResult::Fail("a straddled batch frame was not released exactly once");
+    if holds != [0, 0] || !balanced {
+        return TestResult::Fail("a straddled batch page's hold was not given back exactly once");
+    }
+    if references.iter().any(|&count| count > 1) {
+        return TestResult::Fail("a straddled batch page kept a refused COW reference");
     }
     if control != 1 || control_slot != Some(frames[2].start_address()) || !control_mapped {
         return TestResult::Fail("the batch stopped installing outside the zapped window");
