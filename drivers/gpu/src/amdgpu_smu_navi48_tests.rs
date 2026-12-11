@@ -1409,7 +1409,13 @@ fn smu14_vcn_power_requires_current_static_policy_and_protection() -> TestResult
     let (_, mut e) = powered();
     for (enabled, command) in [(true, 0x2a), (false, 0x2b)] {
         e.io.commands.clear();
-        assert_eq!(run(e.set_vcn_power(enabled)).unwrap().enabled, ALLOWED);
+        // Cold boot enables the board's display DPM bits (see
+        // `configure_power`'s Linux init mask), so the running mask the
+        // status reports is ALLOWED | DISPLAY, not bare ALLOWED.
+        assert_eq!(
+            run(e.set_vcn_power(enabled)).unwrap().enabled,
+            ALLOWED | DISPLAY
+        );
         assert_eq!(e.io.commands, [(0xc, 0), (0xd, 0), (command, 0)]);
         assert_eq!(e.state, State::PowerReady);
     }
@@ -1446,7 +1452,11 @@ fn smu14_jpeg_power_requires_current_static_policy_and_protection() -> TestResul
     let (_, mut e) = powered();
     for (enabled, command) in [(true, 0x2c), (false, 0x2d)] {
         e.io.commands.clear();
-        assert_eq!(run(e.set_jpeg_power(enabled)).unwrap().enabled, ALLOWED);
+        // As above: cold boot leaves the display DPM bits running.
+        assert_eq!(
+            run(e.set_jpeg_power(enabled)).unwrap().enabled,
+            ALLOWED | DISPLAY
+        );
         assert_eq!(e.io.commands, [(0xc, 0), (0xd, 0), (command, 0)]);
         assert_eq!(e.state, State::PowerReady);
     }
