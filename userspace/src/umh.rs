@@ -96,6 +96,7 @@ impl PreparedHelper {
         self.pid.expect("prepared helper")
     }
 
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn task_id(&self) -> narf_scheduler::TaskId {
         self.pending.as_ref().expect("prepared helper").task_id()
     }
