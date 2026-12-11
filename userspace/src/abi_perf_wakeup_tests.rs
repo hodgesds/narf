@@ -658,3 +658,75 @@ fn smoke_abi_perf_poll_under_mmap_mutex() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_poll_under_mmap_mutex);
+
+/// `arch_perf_update_userpage`: the page carries the clock the event's
+/// times are kept in. `time_zero` plus the counter user space reads, scaled
+/// by `time_mult` / `time_shift`, is that clock, and `time_offset` is
+/// `time_zero` less the moment `time_enabled` / `time_running` were taken.
+/// `cap_user_time_zero` is cleared on x86 for an event with its own clock.
+fn smoke_abi_perf_userpage_time() -> TestResult {
+    with_setup(|| {
+        const CAP_USER_TIME: u64 = 1 << 3;
+        const CAP_USER_TIME_ZERO: u64 = 1 << 4;
+        const CAP_USER_TIME_SHORT: u64 = 1 << 5;
+        let calibrated = narf_time::cyc_to_ns_mult_shift() != (1, 0);
+        let before = narf_time::local_clock();
+        let fd = open_fd(&dummy(|_| {}), -1, -1, 0)?;
+        let ring = map(fd)?;
+        let word = |offset| {
+            crate::perf_event::user_page_word_for_test(fd, offset).ok_or("the user page is gone")
+        };
+        let caps = word(40)?;
+        if (caps & CAP_USER_TIME != 0) != calibrated {
+            return Err("cap_user_time does not say whether perf's clock can be read");
+        }
+        if calibrated {
+            let shape = word(48)?;
+            let shift = ((shape >> 16) & 0xffff) as u32;
+            let mult = (shape >> 32) as u32;
+            let (offset, zero) = (word(56)?, word(64)?);
+            let after = narf_time::local_clock();
+            if shift > 31 || caps & CAP_USER_TIME_ZERO == 0 {
+                return Err("the user page clock is not one Linux user space can use");
+            }
+            let counter = narf_time::user_counter_epoch().wrapping_add(narf_time::now_cycles());
+            let local = narf_time::local_clock();
+            let derived =
+                zero.wrapping_add(((u128::from(counter) * u128::from(mult)) >> shift) as u64);
+            // An interrupt may come between the two reads.
+            if derived.abs_diff(local) > 1_000_000 {
+                return Err("time_zero and the counter do not give perf's clock");
+            }
+            let taken = zero.wrapping_sub(offset);
+            if taken < before || taken > after {
+                return Err("time_offset is not time_zero less the page's time");
+            }
+            if cfg!(target_arch = "aarch64")
+                && (caps & CAP_USER_TIME_SHORT == 0 || word(88)? != u64::MAX)
+            {
+                return Err("arm64's user page lacks cap_user_time_short");
+            }
+        }
+        let own_clock = open_fd(
+            &dummy(|attr| {
+                attr.flags |= PERF_ATTR_FLAG_USE_CLOCKID;
+                attr.clockid = CLOCK_MONOTONIC;
+            }),
+            -1,
+            -1,
+            0,
+        )?;
+        let own_ring = map(own_clock)?;
+        let own_caps = crate::perf_event::user_page_word_for_test(own_clock, 40)
+            .ok_or("the user page is gone")?;
+        let want_zero = calibrated && cfg!(target_arch = "aarch64");
+        if (own_caps & CAP_USER_TIME_ZERO != 0) != want_zero {
+            return Err("cap_user_time_zero of an event with its own clock is not Linux's");
+        }
+        drop((ring, own_ring));
+        close(own_clock);
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_userpage_time);

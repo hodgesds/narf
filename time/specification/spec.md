@@ -526,6 +526,10 @@ The kernel has the two timelines that Linux has:
   calibrated rate, never steered. It is CLOCK_MONOTONIC_RAW, the clock of the
   kernel log and that of perf (`perf_clock`). `now_cycles()`, `cycles_to_ns` and
   `ns_to_cycles` have the same scale: CPU time, hardware delays and measurements.
+  `user_counter_epoch()` is the value of the counter user space reads (`RDTSC`;
+  `CNTVCT_EL0` on aarch64) where `now_cycles()` was 0, so that `local_clock()`
+  is `cycles_to_ns(user counter - user_counter_epoch())`: what perf's user page
+  publishes as `time_zero` / `time_cycles` (Linux `arch_perf_update_userpage`).
 
 The two drift apart; a value of one is never compared with a value of the other.
 Both may be read in any context. An NMI that interrupts a re-anchor on its own CPU

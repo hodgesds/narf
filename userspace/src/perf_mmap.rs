@@ -1054,6 +1054,15 @@ pub(crate) fn user_page_for_test(fd: u32) -> Option<(u32, u64, u16, u32)> {
     ))
 }
 
+/// The 64-bit word at `offset` of the user page of the perf event at `fd`.
+pub(crate) fn user_page_word_for_test(fd: u32, offset: usize) -> Option<u64> {
+    let file = crate::fd::with_table(crate::handlers::current_task_id(), |table| {
+        table.get(fd).map(|entry| Arc::clone(&entry.ops))
+    })??;
+    let ring = as_perf_event(&file)?.own_ring()?;
+    Some(ring.read_u64_acquire(offset))
+}
+
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 const UNPRIVILEGED: Limits = Limits {

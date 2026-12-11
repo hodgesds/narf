@@ -200,6 +200,46 @@ pub fn now_cycles() -> u64 {
     raw_cycles().wrapping_sub(SUSPENDED_CYCLES.load(Ordering::Acquire))
 }
 
+/// The value of the counter user space reads (`RDTSC`; `CNTVCT_EL0` on
+/// aarch64, as the vDSO does) at which [`now_cycles`] was 0, so that
+/// `local_clock() == cycles_to_ns(user_counter - user_counter_epoch())`.
+/// What perf's user page publishes of the clock its times are kept in
+/// (Linux `arch_perf_update_userpage`: `cyc2ns_offset`, arm64's
+/// `epoch_cyc`).
+pub fn user_counter_epoch() -> u64 {
+    let suspended = SUSPENDED_CYCLES.load(Ordering::Acquire);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // The kernel reads the physical counter and user space the virtual
+        // one; they differ by CNTVOFF_EL2, which EL1 cannot read. Take the
+        // virtual counter between two equal physical reads.
+        loop {
+            let (before, virt, after): (u64, u64, u64);
+            // SAFETY: MRS of CNTPCT_EL0 and CNTVCT_EL0 is always legal at
+            // EL1; ISB orders each read after the one before it.
+            unsafe {
+                core::arch::asm!(
+                    "isb",
+                    "mrs {b}, cntpct_el0",
+                    "isb",
+                    "mrs {v}, cntvct_el0",
+                    "isb",
+                    "mrs {a}, cntpct_el0",
+                    b = out(reg) before,
+                    v = out(reg) virt,
+                    a = out(reg) after,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            if before == after {
+                return suspended.wrapping_add(virt.wrapping_sub(before));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    suspended
+}
+
 /// The monotonic-cycles value `c` in raw counter cycles, for programming a
 /// clockevent (TSC-deadline) that compares against the raw counter.
 #[inline]

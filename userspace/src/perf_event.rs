@@ -2058,10 +2058,61 @@ const PERF_MMAP_TIME_RUNNING_OFFSET: usize = 32;
 const PERF_MMAP_CAPABILITIES_OFFSET: usize = 40;
 /// `pmc_width` (u16), then `time_shift` (u16).
 const PERF_MMAP_PMC_WIDTH_OFFSET: usize = 48;
+const PERF_MMAP_TIME_MULT_OFFSET: usize = 52;
+const PERF_MMAP_TIME_OFFSET_OFFSET: usize = 56;
+const PERF_MMAP_TIME_ZERO_OFFSET: usize = 64;
+#[cfg(target_arch = "aarch64")]
+const PERF_MMAP_TIME_CYCLES_OFFSET: usize = 80;
+#[cfg(target_arch = "aarch64")]
+const PERF_MMAP_TIME_MASK_OFFSET: usize = 88;
+const PERF_CAP_USER_TIME: u64 = 1 << 3;
+const PERF_CAP_USER_TIME_ZERO: u64 = 1 << 4;
+#[cfg(target_arch = "aarch64")]
+const PERF_CAP_USER_TIME_SHORT: u64 = 1 << 5;
 const PERF_MMAP_INDEX_OFFSET: usize = 12;
 const PERF_MMAP_SIZE_OFFSET: usize = 72;
 const PERF_CAP_BIT0_IS_DEPRECATED: u64 = 1 << 1;
 const PERF_CAP_USER_RDPMC: u64 = 1 << 2;
+/// What `arch_perf_update_userpage` publishes of the clock perf keeps its
+/// times in (`local_clock`): for a counter value `cyc` user space reads,
+/// `time_zero + mul_u64_u32_shr(cyc, time_mult, time_shift)` is that clock.
+struct UserpageClock {
+    mult: u32,
+    shift: u16,
+    zero: u64,
+    /// The counter's value where the clock is 0 (arm64 `time_cycles`).
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    epoch: u64,
+}
+
+impl UserpageClock {
+    /// None while the counter is not calibrated.
+    fn now() -> Option<Self> {
+        let (mut mult, shift) = narf_time::cyc_to_ns_mult_shift();
+        if mult == 1 && shift == 0 {
+            return None;
+        }
+        // "time_shift is not expected to be greater than 31 due to the
+        // original published conversion algorithm shifting a 32-bit value"
+        // (set_cyc2ns_scale; arch_perf_update_userpage on arm64).
+        let mut shift = shift;
+        while shift > 31 {
+            shift -= 1;
+            mult >>= 1;
+        }
+        let epoch = narf_time::user_counter_epoch();
+        // arm64: "Subtract the cycle base, such that software that doesn't
+        // know about cap_user_time_short still 'works' assuming no wraps."
+        let zero = 0u64.wrapping_sub(((u128::from(epoch) * u128::from(mult)) >> shift) as u64);
+        Some(Self {
+            mult,
+            shift: shift as u16,
+            zero,
+            epoch,
+        })
+    }
+}
+
 /// `offsetof(struct perf_event_mmap_page, __reserved)`.
 const PERF_MMAP_PAGE_SIZE_FIELD: u32 = 96;
 const PERF_MMAP_DATA_HEAD_OFFSET: usize = 1024;
@@ -2524,6 +2575,9 @@ impl PerfEventFile {
         {
             state.times.start_running(cpu, now);
         }
+        drop(state);
+        // "every userpage must be updated when context time starts".
+        self.userpage_at_time_start();
     }
 
     /// The task context of `task` leaves `cpu`
@@ -3481,6 +3535,9 @@ impl PerfEventFile {
     }
 
     fn publish_mmap_state(&self) {
+        if self.mmap.lock().is_none() {
+            return;
+        }
         let (value, _, _) = self.snapshot();
         let now = narf_time::local_clock();
         let state = self.sched.lock();
@@ -3525,11 +3582,56 @@ impl PerfEventFile {
         if self.user_read_cnt() {
             capabilities |= PERF_CAP_USER_RDPMC;
         }
-        mapping.write_u64(PERF_MMAP_CAPABILITIES_OFFSET, capabilities);
         #[cfg(target_arch = "x86_64")]
-        mapping.write_u32(PERF_MMAP_PMC_WIDTH_OFFSET, u32::from(pmc_width()));
+        let pmc_width = u16::from(pmc_width());
+        #[cfg(not(target_arch = "x86_64"))]
+        let pmc_width = 0u16;
+        // The clock the event's times are kept in, for user space to carry
+        // `time_enabled` / `time_running` forward from `now` by the counter
+        // it reads. With no calibrated clock the time capabilities stay 0
+        // and the fields keep what they held, as Linux leaves them when its
+        // sched_clock is not usable.
+        let mut time_shift = 0;
+        if let Some(clock) = UserpageClock::now() {
+            time_shift = clock.shift;
+            capabilities |= PERF_CAP_USER_TIME;
+            mapping.write_u32(PERF_MMAP_TIME_MULT_OFFSET, clock.mult);
+            mapping.write_u64(PERF_MMAP_TIME_OFFSET_OFFSET, clock.zero.wrapping_sub(now));
+            // "cap_user_time_zero doesn't make sense when we're using a
+            // different time base for the records."
+            if self.attr.flags & PERF_ATTR_FLAG_USE_CLOCKID == 0 {
+                capabilities |= PERF_CAP_USER_TIME_ZERO;
+                mapping.write_u64(PERF_MMAP_TIME_ZERO_OFFSET, clock.zero);
+            }
+            // arm64 also publishes the counter's epoch and mask
+            // (`cap_user_time_short`), and sets `cap_user_time_zero`
+            // whatever the event's clock.
+            #[cfg(target_arch = "aarch64")]
+            {
+                capabilities |= PERF_CAP_USER_TIME_ZERO | PERF_CAP_USER_TIME_SHORT;
+                mapping.write_u64(PERF_MMAP_TIME_ZERO_OFFSET, clock.zero);
+                mapping.write_u64(PERF_MMAP_TIME_CYCLES_OFFSET, clock.epoch);
+                mapping.write_u64(PERF_MMAP_TIME_MASK_OFFSET, u64::MAX);
+            }
+        }
+        mapping.write_u64(PERF_MMAP_CAPABILITIES_OFFSET, capabilities);
+        mapping.write_u32(
+            PERF_MMAP_PMC_WIDTH_OFFSET,
+            u32::from(pmc_width) | (u32::from(time_shift) << 16),
+        );
         core::sync::atomic::compiler_fence(Ordering::Release);
         mapping.write_u32(PERF_MMAP_LOCK_OFFSET, sequence.wrapping_add(2));
+    }
+
+    /// Linux `event_update_userpage` when context time starts: an event
+    /// whose page is mapped gets its times carried to `now`, whether or not
+    /// its counter goes on (`group_update_userpage` of a group that could
+    /// not, the PMU's `add` of one that did, `perf_swevent_add` and the
+    /// clock events' `add` for software events).
+    fn userpage_at_time_start(&self) {
+        if self.enabled.load(Ordering::Acquire) {
+            self.publish_mmap_state();
+        }
     }
 
     /// Linux `PERF_EVENT_FLAG_USER_READ_CNT`, which `x86_pmu_event_init`
@@ -5404,8 +5506,8 @@ pub(crate) fn event_tracks_task_for_test(fd_num: u32, task: u64) -> bool {
 }
 
 pub(crate) use perf_mmap::{
-    own_ring_attached_for_test, user_page_for_test, with_bare_mmap_mutex_for_test,
-    with_mmap_mutex_for_test,
+    own_ring_attached_for_test, user_page_for_test, user_page_word_for_test,
+    with_bare_mmap_mutex_for_test, with_mmap_mutex_for_test,
 };
 
 /// `perf_event_set_clock` for `attr`, as `perf_event_open` applies it.

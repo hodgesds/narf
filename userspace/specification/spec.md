@@ -2506,7 +2506,17 @@ and leaves it whole (see "Unsplittable mappings" in §3.2).
 
 The ring's first page is Linux's `struct perf_event_mmap_page`. A new ring
 gets `cap_bit0_is_deprecated` and `size` = 96 (`perf_event_init_userpage`);
-the page is rewritten under its `lock` sequence at enable, disable, reset,
+every rewrite carries the clock perf keeps its times in (`local_clock`), as
+`arch_perf_update_userpage` does once the counter is calibrated:
+`cap_user_time`, `time_mult` / `time_shift` (the counter's scale, a shift
+past 31 halved down as Linux does), `time_zero` (the clock at counter value
+0, `cap_user_time_zero`; on x86 not for an event with `use_clockid`), and
+`time_offset` = `time_zero` less the moment `time_enabled` / `time_running`
+were taken; on aarch64 also `cap_user_time_short` with `time_cycles` (the
+counter value where the clock is 0) and an all-ones `time_mask`. The page is
+rewritten under its `lock` sequence when context time starts for a mapped
+event (`event_update_userpage`: the task context switching in, whether or
+not the event's counter goes on), at enable, disable, reset,
 `mmap`, and whenever the event's counter goes on or off a CPU (Linux
 `x86_pmu_start` / `x86_pmu_del`), with the event's scheduling lock held so
 that no switch comes between the page and the counter it names. On x86_64 a
