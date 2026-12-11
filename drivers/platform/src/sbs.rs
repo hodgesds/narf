@@ -166,6 +166,8 @@ pub mod battery_mode {
     pub const CHARGE_CONTROLLER_ENABLED: u16 = 1 << 8;
     /// This is the primary battery in a multi-battery system.
     pub const PRIMARY_BATTERY: u16 = 1 << 9;
+    /// CHARGER_MODE: suppress the pack's ChargingCurrent/ChargingVoltage broadcasts.
+    pub const DISABLE_CHARGER_BROADCASTS: u16 = 1 << 14;
     /// Set: capacity / current values are in 10 mW / 10 mWh
     /// units. Clear: mA / mAh.
     pub const CAPACITY_MODE: u16 = 1 << 15;
@@ -651,6 +653,22 @@ impl<T: SbsTransport> SbsBattery<T> {
         &self.info
     }
 
+    /// Based on Linux's [sbs_disable_charger_broadcasts](https://github.com/torvalds/linux/blob/03b7d7c0643bfc79f56f3b94ba170b808d483b79/drivers/power/supply/sbs-battery.c).
+    /// Leave firmware policy untouched unless explicitly requested.
+    fn configure_charger_broadcasts(&self, disable: bool) -> Result<(), SbsError> {
+        if !disable {
+            return Ok(());
+        }
+        self.select_and_verify()?;
+        let mode = self.transport.read_word(ADDR_BATTERY, CMD_BATTERY_MODE)?;
+        let next = mode | battery_mode::DISABLE_CHARGER_BROADCASTS;
+        if mode != next {
+            self.transport
+                .write_word(ADDR_BATTERY, CMD_BATTERY_MODE, next)?;
+        }
+        Ok(())
+    }
+
     /// Read the full static info set from the battery currently
     /// addressed at 0x0B (selection, if any, is the caller's
     /// job). Validates the values a published battery must have:
@@ -1031,6 +1049,16 @@ pub fn poll_all() -> usize {
     n
 }
 
+/// Explicit opt-in; arguments after Linux's `--` belong to init.
+fn disable_charger_broadcasts_requested(cmdline: &str) -> bool {
+    narf_boot::KernelCmdline::new(cmdline)
+        .tokens()
+        .take_while(|t| *t != "--")
+        .filter_map(|t| t.strip_prefix("sbs.disable_charger_broadcasts="))
+        .last()
+        == Some("1")
+}
+
 /// Stage::Late init: discover the `ACPI0002` subsystem and
 /// publish its batteries. Runs at Stage::Late because discovery
 /// needs the probed SMBus host controller (PCI probes land at
@@ -1053,8 +1081,18 @@ pub fn init() {
         .map(|v| (v.as_integer().min(4)) as u8)
         .unwrap_or(0);
     let sub = discover(Arc::new(IchSmbusTransport), sbs_count);
+    let disable = disable_charger_broadcasts_requested(narf_boot::cmdline());
     const NAMES: &[&str] = &["SBS0", "SBS1", "SBS2", "SBS3"];
     for bat in sub.batteries() {
+        if let Err(error) = bat.configure_charger_broadcasts(disable) {
+            // An optional configuration failure does not invalidate telemetry.
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "sbs: slot {}: could not disable charger broadcasts: {error:?}",
+                bat.slot()
+            );
+        }
         let name = NAMES.get(bat.slot() as usize).copied().unwrap_or("SBSX");
         register_source(Arc::new(SbsPowerSource {
             slot: bat.slot(),
@@ -1257,6 +1295,16 @@ mod tests {
         }
 
         fn write_word(&mut self, addr: u8, cmd: u8, value: u16) -> Result<(), SbsError> {
+            if (addr, cmd) == (ADDR_BATTERY, CMD_BATTERY_MODE) {
+                let slot = self.selector.as_ref().map_or(0, |s| s.routed);
+                let bat = self
+                    .batteries
+                    .get_mut(slot)
+                    .and_then(Option::as_mut)
+                    .ok_or(SbsError::NotPresent)?;
+                bat.set_word(cmd, value);
+                return Ok(());
+            }
             let target = match self.selector.as_ref() {
                 Some(sel) if sel.embedded => (ADDR_CHARGER, CMD_SELECTOR_STATE | 0x20),
                 Some(_) => (ADDR_MANAGER_OR_SELECTOR, CMD_SELECTOR_STATE),
@@ -1806,6 +1854,67 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers-platform-sbs", smoke_sbs_selector_two_batteries);
+
+    fn smoke_sbs_charger_broadcast_policy() -> TestResult {
+        let opt = disable_charger_broadcasts_requested;
+        check!(
+            !opt("")
+                && !opt("sbs.disable_charger_broadcasts=0")
+                && !opt("-- sbs.disable_charger_broadcasts=1")
+                && !opt("sbs.disable_charger_broadcasts=yes")
+                && opt("quiet sbs.disable_charger_broadcasts=1"),
+            "opt-in boot option"
+        );
+        let bus = Arc::new(FakeBus::new(
+            vec![Some(battery_a()), Some(battery_b())],
+            Some(FakeSelector {
+                info: 0x0023,
+                use_next: 0x1000,
+                routed: 0,
+                embedded: false,
+            }),
+            None,
+            None,
+        ));
+        let sub = discover(bus.clone(), 2);
+        let [a, b] = sub.batteries() else {
+            return TestResult::Fail("two batteries required");
+        };
+        bus.set_word(0, CMD_BATTERY_MODE, 0x8201);
+        bus.set_word(1, CMD_BATTERY_MODE, 0x0101);
+        let before = bus.log().len();
+        check!(
+            a.configure_charger_broadcasts(false).is_ok() && bus.log().len() == before,
+            "default must not touch the bus"
+        );
+        check!(
+            a.configure_charger_broadcasts(true).is_ok()
+                && a.configure_charger_broadcasts(true).is_ok()
+                && b.configure_charger_broadcasts(true).is_ok(),
+            "opt-in must succeed for both slots"
+        );
+        // A replaced/misrouted pack must not receive the old slot's policy write.
+        bus.set_word(0, CMD_SERIAL_NUMBER, 0xbeef);
+        bus.set_word(0, CMD_BATTERY_MODE, 0x8201);
+        check!(
+            a.configure_charger_broadcasts(true).is_err(),
+            "identity mismatch must fail"
+        );
+        let writes: Vec<_> = bus
+            .log()
+            .into_iter()
+            .filter(|e| {
+                e.op == Op::WriteWord && e.addr == ADDR_BATTERY && e.cmd == CMD_BATTERY_MODE
+            })
+            .map(|e| e.value)
+            .collect();
+        check!(
+            writes == [0xc201, 0x4101],
+            "set only bit 14 on each routed battery, once"
+        );
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers-platform-sbs", smoke_sbs_charger_broadcast_policy);
 
     fn smoke_sbs_selector_absent_slot_skipped() -> TestResult {
         let selector = FakeSelector {
