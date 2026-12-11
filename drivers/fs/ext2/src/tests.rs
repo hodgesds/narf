@@ -2423,6 +2423,53 @@ kernel_test_in!(
     smoke_ext4_metadata_csum_htree_insert_delete_survives_remount
 );
 
+/// `dx_probe` refuses a root whose `limit` is not `dx_root_limit`
+/// (`ERR_BAD_DX_DIR`), and `ext4_readdir` then lists the directory
+/// linearly. Here the bad root also points at a leaf past the directory:
+/// trusting it would fail the listing, the linear fallback finds every
+/// name, and lookup (linear) still finds them too (#2554).
+fn smoke_ext4_htree_readdir_falls_back_on_a_bad_root_limit() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsInstance, DIR_POS_FIRST};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const BS: usize = 1024;
+    let mut image = match build_ext4_metadata_csum_htree_fixture() {
+        Ok(image) => image,
+        Err(error) => return TestResult::Fail(error),
+    };
+    // The fixture's root is block 9 (logical 0); entry zero's block word
+    // sits at byte 36. Point it at logical 5 (the directory has two
+    // blocks) and give the root a limit one past `dx_root_limit`.
+    let root = 9 * BS;
+    let limit = u16::from_le_bytes([image[root + 32], image[root + 33]]);
+    image[root + 32..root + 34].copy_from_slice(&(limit + 1).to_le_bytes());
+    image[root + 36..root + 40].copy_from_slice(&5u32.to_le_bytes());
+    let device = RamBlockDevice::from_image(512, image);
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("HTREE fixture did not mount"),
+    };
+    let dir = volume.root();
+    let names = match poll_once(dir.readdir_async(DIR_POS_FIRST, 64)) {
+        Some(Ok(entries)) => entries,
+        _ => return TestResult::Fail("a bad dx_root limit must fall back to a linear readdir"),
+    };
+    if !names.iter().any(|entry| entry.name == "data") {
+        return TestResult::Fail("the linear readdir fallback missed a name");
+    }
+    if !matches!(poll_once(dir.lookup_async("data")), Some(Ok(_))) {
+        return TestResult::Fail("lookup must still find names through a bad index");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_htree_readdir_falls_back_on_a_bad_root_limit
+);
+
 /// `ext4_dx_readdir`: an indexed directory is read in hash order from hash
 /// positions, so a leaf split between two reads — which moves the upper
 /// half of the leaf's hashes to a new block and packs the rest to the front
@@ -5253,6 +5300,49 @@ fn smoke_ext2_htree_collect_sorted_entries() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_htree_collect_sorted_entries);
+
+/// `dx_make_map` checks every live entry (`ext4_check_dir_entry`) before
+/// hashing its name: a leaf whose last entry claims a 200-byte name in a
+/// 12-byte record at the end of the block is corruption for the split,
+/// never a slice past the block (#2554).
+fn smoke_ext4_htree_split_refuses_name_past_record() -> TestResult {
+    use crate::htree::{collect_sorted_leaf_entries, hash_version, SplitError};
+
+    let bs = 1024usize;
+    let mut block = vec![0u8; bs];
+    // A live entry spanning all but the last 12 bytes.
+    block[0..4].copy_from_slice(&11u32.to_le_bytes());
+    block[4..6].copy_from_slice(&((bs - 12) as u16).to_le_bytes());
+    block[6] = 3;
+    block[7] = 1;
+    block[8..11].copy_from_slice(b"abc");
+    // The last record: rec_len 12, name_len 200.
+    let off = bs - 12;
+    block[off..off + 4].copy_from_slice(&12u32.to_le_bytes());
+    block[off + 4..off + 6].copy_from_slice(&12u16.to_le_bytes());
+    block[off + 6] = 200;
+    block[off + 7] = 1;
+    if !matches!(
+        collect_sorted_leaf_entries(&block, hash_version::TEA, &[0; 4]),
+        Err(SplitError::Corrupt)
+    ) {
+        return TestResult::Fail("a name longer than its record must be Corrupt");
+    }
+    // A misaligned record is the same corruption.
+    block[off + 6] = 2;
+    block[4..6].copy_from_slice(&((bs - 14) as u16).to_le_bytes());
+    if !matches!(
+        collect_sorted_leaf_entries(&block, hash_version::TEA, &[0; 4]),
+        Err(SplitError::Corrupt)
+    ) {
+        return TestResult::Fail("a rec_len that is not a multiple of 4 must be Corrupt");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_htree_split_refuses_name_past_record
+);
 
 // ─────────────────── Synchronous DirOps::lookup / lookup_dir ───────────────
 //

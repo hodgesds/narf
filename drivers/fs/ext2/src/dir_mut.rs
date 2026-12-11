@@ -207,7 +207,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// `dx_root_limit`: index entries that fit in the root block after
     /// `.`, `..`, `dx_root_info` and (with metadata_csum) the `dx_tail`.
-    fn dx_root_limit(&self) -> u16 {
+    pub(crate) fn dx_root_limit(&self) -> u16 {
         let tail = if self.superblock.has_metadata_csum() {
             8
         } else {
@@ -218,7 +218,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// `dx_node_limit`: index entries in an interior node after its fake
     /// dirent and (with metadata_csum) the `dx_tail`.
-    fn dx_node_limit(&self) -> u16 {
+    pub(crate) fn dx_node_limit(&self) -> u16 {
         let tail = if self.superblock.has_metadata_csum() {
             8
         } else {

@@ -504,6 +504,12 @@ pub fn collect_sorted_leaf_entries(
             return Err(SplitError::Corrupt);
         }
         if inode != 0 && name_len > 0 {
+            // `dx_make_map` runs `ext4_check_dir_entry` on every live
+            // entry: a name longer than its record is corruption, never a
+            // slice past the record (or the block).
+            if rec_len % 4 != 0 || 8 + name_len > rec_len {
+                return Err(SplitError::Corrupt);
+            }
             let name = &block[off + 8..off + 8 + name_len];
             let h = ext4fs_dirhash(name, hash_version, seed).ok_or(SplitError::Corrupt)?;
             let bytes = pack_dirent(inode, name, file_type);
@@ -854,7 +860,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let Some(info) = DxRoot::parse(&root) else {
             return Ok(None);
         };
-        if DX_ROOT_ENTRIES_OFF + 8 * usize::from(info.count) > root.len() {
+        // `dx_probe`: a root whose `limit` is not `dx_root_limit` is a bad
+        // index (`ERR_BAD_DX_DIR`), and the listing falls back to linear.
+        if info.limit != self.dx_root_limit()
+            || DX_ROOT_ENTRIES_OFF + 8 * usize::from(info.count) > root.len()
+        {
             return Ok(None);
         }
         let version = lookup_hash_version(info.hash_version, self.superblock.hash_unsigned());
@@ -939,10 +949,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if block[0..4] != [0; 4] || usize::from(u16::from_le_bytes([block[4], block[5]])) != bs {
             return Ok(None);
         }
-        let Some((count, _)) = dx_node_head(&block) else {
+        let Some((count, limit)) = dx_node_head(&block) else {
             return Ok(None);
         };
-        if DX_NODE_ENTRIES_OFF + 8 * usize::from(count) > bs {
+        // `dx_probe`'s node check: `limit` must be `dx_node_limit`.
+        if limit != self.dx_node_limit() || DX_NODE_ENTRIES_OFF + 8 * usize::from(count) > bs {
             return Ok(None);
         }
         Ok(Some(DxLevel {
