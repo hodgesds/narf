@@ -58,12 +58,21 @@
 //! (`rb->mmap_user`; Linux takes the pinned part from whichever mm unmaps
 //! last, which need not be the one charged).
 //!
-//! `mmap`, and `PERF_EVENT_IOC_SET_OUTPUT` on both of its events, hold the
-//! event's `mmap_mutex`, a sleeping lock, as Linux does. The last unmap does
-//! not: it can run where nothing may sleep, address-space teardown included.
-//! It takes the ring off under the slot's spinlock instead, and an `mmap`
-//! that finds a ring whose last mapping is going treats it as gone, as
-//! Linux's does when it "raced against perf_mmap_close()".
+//! `mmap`, `PERF_EVENT_IOC_SET_OUTPUT` on both of its events, and the last
+//! unmap hold the event's `mmap_mutex`, a sleeping lock, as Linux does. The
+//! last unmap can run where nothing may sleep (NARF's VMA transaction is a
+//! spinlock, where Linux's `mmap_lock` is a sleeping one), so it only tries
+//! the mutex: when that is held, it marks the ring closing and the holder
+//! takes the ring off before it lets the mutex go ([`MmapMutexGuard`]).
+//! Under the mutex a ring whose last mapping is gone is treated as gone, as
+//! Linux's `perf_mmap` does when it "raced against perf_mmap_close()".
+//!
+//! Records wake the ring's readers as `perf_output_put_handle` does: each
+//! time `rb->watermark` more bytes are in (half the data area, or the
+//! event's `wakeup_watermark`), and, for an event that counts
+//! `wakeup_events`, every that many samples. A wakeup sets `rb->poll`, which
+//! the next `poll` of any event attached to the ring takes, and wakes them
+//! all (`ring_buffer_wakeup`).
 //!
 //! The mapping is `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP` and may not be
 //! split (`FileOps::mmap_vm_flags`): fork does not copy it, because what it
@@ -73,8 +82,10 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
+use core::sync::atomic::AtomicBool;
 use narf_filesystem::{FileOps, FsError, MmapBacking, MmapLifetime};
-use narf_lib::mutex::MutexGuard;
+use narf_lib::mutex::{Mutex, MutexGuard};
+use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
@@ -82,7 +93,7 @@ use super::{
     SampleIdTrailer, PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_WATERMARK,
     PERF_ATTR_FLAG_WRITE_BACKWARD, PERF_MMAP_AUX_OFFSET_OFFSET, PERF_MMAP_AUX_SIZE_OFFSET,
     PERF_MMAP_DATA_HEAD_OFFSET, PERF_MMAP_DATA_TAIL_OFFSET, PERF_MMAP_PAGE_BYTES, PERF_RECORD_LOST,
-    PROT_WRITE,
+    PERF_RECORD_SAMPLE, PROT_WRITE, SIGIO_POLL_IN,
 };
 use crate::locked_vm::{self, UserStruct};
 
@@ -121,12 +132,80 @@ impl core::ops::Deref for PerfMmap {
     }
 }
 
-/// An event's ring slot, shared with the ring's [`Mapped`] so that the last
-/// mapping can take the ring off the event.
-pub(super) type MmapSlot = Arc<IrqSafeSpinLock<Option<PerfMmap>>>;
+/// An event's ring slot and its `mmap_mutex`, shared with the ring's
+/// [`Mapped`] so that the last mapping can take the ring off the event.
+pub(super) struct MmapState {
+    /// `event->mmap_mutex`.
+    mutex: Mutex<()>,
+    /// `event->rb`, when it is this event's own ring.
+    slot: IrqSafeSpinLock<Option<PerfMmap>>,
+    /// A last unmap found `mutex` held: whoever holds it takes the closed
+    /// ring off before letting go.
+    closing: AtomicBool,
+}
+
+impl MmapState {
+    /// The slot, under its spinlock.
+    pub(super) fn lock(&self) -> narf_lib::sync::IrqSafeSpinLockGuard<'_, Option<PerfMmap>> {
+        self.slot.lock()
+    }
+
+    /// `perf_mmap_close` after `refcount_dec_and_mutex_lock`, with the mutex
+    /// held: `ring_buffer_attach(event, NULL)` for a ring whose last mapping
+    /// is gone, then the wakeup of every event that was attached to it.
+    fn reap_closed(&self) {
+        self.closing.store(false, Ordering::SeqCst);
+        let closed = {
+            let mut slot = self.slot.lock();
+            if (slot.as_ref()).is_some_and(|attached| attached.mapped.strong_count() == 0) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(closed) = closed {
+            closed.ring.detach_all();
+        }
+    }
+
+    /// A close that found the mutex held after this holder's last look:
+    /// take the mutex if it is free now and do the close under it.
+    fn reap_after_unlock(&self) {
+        while self.closing.load(Ordering::SeqCst) {
+            let Some(guard) = self.mutex.try_lock() else {
+                return;
+            };
+            self.reap_closed();
+            drop(guard);
+        }
+    }
+}
+
+/// `event->mmap_mutex` held. Before it is let go, a ring whose last mapping
+/// went meanwhile comes off the event ([`MmapState::reap_closed`]).
+pub(super) struct MmapMutexGuard<'a> {
+    state: &'a MmapState,
+    guard: Option<MutexGuard<'a, ()>>,
+}
+
+impl Drop for MmapMutexGuard<'_> {
+    fn drop(&mut self) {
+        if self.state.closing.load(Ordering::SeqCst) {
+            self.state.reap_closed();
+        }
+        drop(self.guard.take());
+        self.state.reap_after_unlock();
+    }
+}
+
+pub(super) type MmapSlot = Arc<MmapState>;
 
 pub(super) fn new_slot() -> MmapSlot {
-    Arc::new(IrqSafeSpinLock::new(None))
+    Arc::new(MmapState {
+        mutex: Mutex::new(()),
+        slot: IrqSafeSpinLock::new(None),
+        closing: AtomicBool::new(false),
+    })
 }
 
 /// What `perf_mmap_calc_limits` decides with.
@@ -278,20 +357,14 @@ pub(super) struct Mapped {
 }
 
 impl Drop for Mapped {
-    /// `perf_mmap_close` for the last mapping: `ring_buffer_attach(event,
-    /// NULL)` unless a racing `mmap` already took this ring off and attached
-    /// another, then `perf_mmap_unaccount` (the charge's drop).
+    /// `perf_mmap_close` for the last mapping: under `event->mmap_mutex`,
+    /// `ring_buffer_attach(event, NULL)` unless a racing `mmap` already took
+    /// this ring off and attached another, and the events sent here detached
+    /// too; then `perf_mmap_unaccount` (the charge's drop). Nothing here may
+    /// sleep, so a held mutex leaves the close to its holder.
     fn drop(&mut self) {
-        let detached = {
-            let mut slot = self.slot.lock();
-            if (slot.as_ref()).is_some_and(|attached| Arc::ptr_eq(&attached.ring, &self.ring)) {
-                slot.take()
-            } else {
-                None
-            }
-        };
-        // The frames go when the last reference does, outside the lock.
-        drop(detached);
+        self.slot.closing.store(true, Ordering::SeqCst);
+        self.slot.reap_after_unlock();
     }
 }
 
@@ -313,10 +386,30 @@ impl PerfEventFile {
     }
 
     /// `mutex_lock(&event->mmap_mutex)`: a wait no signal ends, as Linux's.
-    fn lock_mmap(&self) -> MutexGuard<'_, ()> {
+    fn lock_mmap(&self) -> MmapMutexGuard<'_> {
+        let state: &MmapState = &self.mmap;
         loop {
-            if let Some(guard) = crate::handlers::poll_blocking(self.mmap_mutex.lock()) {
-                return guard;
+            if let Some(guard) = crate::handlers::poll_blocking(state.mutex.lock()) {
+                return MmapMutexGuard {
+                    state,
+                    guard: Some(guard),
+                };
+            }
+        }
+    }
+
+    /// `event->rb` as `perf_poll` finds it under `event->mmap_mutex`: not a
+    /// ring whose last mapping is gone, which `perf_mmap_close` is taking
+    /// off.
+    pub(super) fn poll_rb(&self) -> Option<Arc<PerfRing>> {
+        match self.redirect() {
+            Some((file, ring)) => (as_perf_event(&file)
+                .is_some_and(|owner| owner.rb_mmap_count(&ring) != 0))
+            .then_some(ring),
+            None => {
+                let slot = self.mmap.lock();
+                let attached = slot.as_ref()?;
+                (attached.mapped.strong_count() != 0).then(|| Arc::clone(&attached.ring))
             }
         }
     }
@@ -403,6 +496,7 @@ impl PerfEventFile {
         let frames = mapped.ring.try_raw_frames()?;
         // perf_event_init_userpage, perf_event_update_userpage
         self.publish_mmap_state();
+        self.sync_poll(false);
         Ok(MmapBacking {
             frames,
             lifetime: Some(mapped as Arc<dyn MmapLifetime>),
@@ -432,12 +526,22 @@ impl PerfEventFile {
         // A ring this event was sent to whose last mapping is gone: the
         // `perf_mmap_close` of that mapping took it off this event as well.
         let stale = self.output_target.lock().take();
+        if let Some(ring) = stale.as_ref().and_then(|stale| stale.ring.upgrade()) {
+            ring.detach_waiter(&self.readiness);
+        }
         drop(stale);
         if let Some(mapped) = self.map_attached(len)? {
             return Ok(mapped);
         }
         let charge = Charge::admit(nr_pages as u64)?;
-        let ring = Arc::new(PerfRing::allocate(len, prot & PROT_WRITE != 0)?);
+        // rb_alloc(nr_pages, event->attr.watermark ? event->attr.wakeup_watermark : 0, ...)
+        let watermark = if self.attr.flags & PERF_ATTR_FLAG_WATERMARK != 0 {
+            u64::from(self.attr.wakeup_events_or_watermark)
+        } else {
+            0
+        };
+        let ring = Arc::new(PerfRing::allocate(len, prot & PROT_WRITE != 0, watermark)?);
+        ring.attach_waiter(&self.readiness);
         let mapped = Arc::new(Mapped {
             slot: Arc::clone(&self.mmap),
             ring: Arc::clone(&ring),
@@ -470,9 +574,12 @@ impl PerfEventFile {
         if let Some(mapped) = attached.mapped.upgrade() {
             return Ok(Some(mapped));
         }
+        // "Raced against perf_mmap_close(); remove the event and try again."
         let closing = slot.take();
         drop(slot);
-        drop(closing);
+        if let Some(closing) = closing {
+            closing.ring.detach_all();
+        }
         Ok(None)
     }
 
@@ -589,9 +696,21 @@ impl PerfEventFile {
             }
             _ => None,
         };
-        // ring_buffer_attach
+        // ring_buffer_attach: leave the old ring's event list, join the new
+        // one's, and look again at what poll reports.
+        let new_ring = target.as_ref().and_then(|target| target.ring.upgrade());
         let previous = core::mem::replace(&mut *self.output_target.lock(), target);
+        if let Some(old_ring) = previous
+            .as_ref()
+            .and_then(|previous| previous.ring.upgrade())
+        {
+            old_ring.detach_waiter(&self.readiness);
+        }
         drop(previous);
+        if let Some(ring) = new_ring {
+            ring.attach_waiter(&self.readiness);
+        }
+        self.sync_poll(true);
         Ok(0)
     }
 
@@ -627,6 +746,8 @@ impl PerfEventFile {
             writer.lost_samples.fetch_add(1, Ordering::Relaxed);
             return RecordPush::Suppressed;
         }
+        // perf_output_get_handle: "handle->wakeup = local_read(&rb->wakeup);"
+        let wakeup = mapping.wakeup.load(Ordering::Acquire);
         let lost_record =
             (mapping.lost.load(Ordering::Acquire) != 0).then(|| writer.lost_record(identity));
         let lost_len = lost_record.as_ref().map_or(0, |lost| lost.len);
@@ -661,27 +782,45 @@ impl PerfEventFile {
         mapping.write_ring(offset, record);
         mapping.head.store(new_head, Ordering::Relaxed);
         mapping.write_u64_release(PERF_MMAP_DATA_HEAD_OFFSET, new_head);
-        let threshold = self.attr.wakeup_events_or_watermark;
-        if threshold != 0 {
-            if self.attr.flags & PERF_ATTR_FLAG_WATERMARK != 0 {
-                // In watermark mode the union member is a byte threshold over
-                // unread ring data, not a record count.
-                let unread = if backward {
-                    tail.wrapping_sub(new_head)
-                } else {
-                    new_head.wrapping_sub(tail)
-                };
-                if unread >= u64::from(threshold) {
-                    narf_net::readiness::notify(0);
-                }
-            } else if self
-                .wakeup_pending
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1)
-                >= threshold
-            {
-                self.wakeup_pending.store(0, Ordering::Release);
-                narf_net::readiness::notify(0);
+        // "if (unlikely(head - local_read(&rb->wakeup) > rb->watermark))
+        //      local_add(rb->watermark, &rb->wakeup);", with a backward
+        // ring's head negated first.
+        let published = if backward {
+            0u64.wrapping_sub(new_head)
+        } else {
+            new_head
+        };
+        if published.wrapping_sub(mapping.wakeup.load(Ordering::Acquire)) > mapping.watermark {
+            mapping
+                .wakeup
+                .fetch_add(mapping.watermark, Ordering::AcqRel);
+        }
+        // perf_output_sample: an event that is not in watermark mode wakes
+        // the ring every `wakeup_events` samples.
+        let wakeup_events = writer.attr.wakeup_events_or_watermark;
+        if record.get(..4) == Some(&PERF_RECORD_SAMPLE.to_ne_bytes()[..])
+            && writer.attr.flags & PERF_ATTR_FLAG_WATERMARK == 0
+            && wakeup_events != 0
+            && mapping.events.fetch_add(1, Ordering::AcqRel) + 1 >= wakeup_events
+        {
+            mapping.events.fetch_sub(wakeup_events, Ordering::AcqRel);
+            mapping.wakeup.fetch_add(1, Ordering::AcqRel);
+        }
+        // perf_output_put_handle: "if (handle->wakeup != local_read(&rb->wakeup))
+        //      perf_output_wakeup(handle);"
+        if wakeup != mapping.wakeup.load(Ordering::Acquire) {
+            mapping.poll.store(
+                narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM,
+                Ordering::Release,
+            );
+            writer.pending_wakeup.store(true, Ordering::Release);
+            if writer.has_fasync() {
+                let _ = writer.pending_kill.compare_exchange(
+                    0,
+                    SIGIO_POLL_IN,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
             }
         }
         RecordPush::Committed
@@ -751,6 +890,90 @@ impl PerfRing {
         frames.extend(self.frames.iter().map(|frame| frame.start_address().raw()));
         Ok(frames)
     }
+
+    /// `ring_buffer_attach(event, rb)`: the event joins `rb->event_list`.
+    pub(super) fn attach_waiter(&self, cell: &Arc<Readiness>) {
+        let mut waiters = self.waiters.lock();
+        waiters.retain(|waiter| waiter.strong_count() != 0);
+        if !waiters
+            .iter()
+            .any(|waiter| core::ptr::eq(waiter.as_ptr(), Arc::as_ptr(cell)))
+        {
+            waiters.push(Arc::downgrade(cell));
+        }
+    }
+
+    /// `ring_buffer_attach` moving the event off this ring: it leaves
+    /// `rb->event_list`, and is woken ("we could have missed a wakeup").
+    pub(super) fn detach_waiter(&self, cell: &Arc<Readiness>) {
+        self.waiters
+            .lock()
+            .retain(|waiter| !core::ptr::eq(waiter.as_ptr(), Arc::as_ptr(cell)));
+        wake_detached(cell);
+    }
+
+    /// `perf_mmap_close` taking this ring off every event attached to it.
+    fn detach_all(&self) {
+        let waiters = core::mem::take(&mut *self.waiters.lock());
+        for waiter in waiters {
+            if let Some(cell) = waiter.upgrade() {
+                wake_detached(&cell);
+            }
+        }
+    }
+
+    /// `ring_buffer_wakeup`: `wake_up_all` on every event attached to this
+    /// ring, which then poll `rb->poll`.
+    pub(super) fn wake_waiters(&self) {
+        let waiters: Vec<Arc<Readiness>> = self
+            .waiters
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for cell in waiters {
+            let poll = self.poll.load(Ordering::Acquire);
+            cell.set(poll, 0);
+            cell.notify(
+                narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP | narf_filesystem::POLL_ERR,
+            );
+        }
+    }
+}
+
+/// An event that has just lost its ring polls `EPOLLHUP` until it has
+/// another; wake its waiters to see that.
+fn wake_detached(cell: &Readiness) {
+    cell.set(narf_filesystem::POLL_HUP, narf_filesystem::POLL_IN);
+    cell.notify(narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP | narf_filesystem::POLL_ERR);
+}
+
+/// Run `body` holding the `mmap_mutex` of the perf event at `fd` of the
+/// current task; `None` if there is no such event.
+pub(crate) fn with_mmap_mutex_for_test<R>(fd: u32, body: impl FnOnce() -> R) -> Option<R> {
+    let file = crate::fd::with_table(crate::handlers::current_task_id(), |table| {
+        table.get(fd).map(|entry| Arc::clone(&entry.ops))
+    })
+    .flatten()?;
+    let event = as_perf_event(&file)?;
+    let guard = event.lock_mmap();
+    let result = body();
+    drop(guard);
+    Some(result)
+}
+
+/// Whether the perf event at `fd` of the current task has its own ring
+/// attached (`event->rb`), mapped or not.
+pub(crate) fn own_ring_attached_for_test(fd: u32) -> bool {
+    crate::fd::with_table(crate::handlers::current_task_id(), |table| {
+        table
+            .get(fd)
+            .map(|entry| Arc::clone(&entry.ops))
+            .is_some_and(|file| {
+                as_perf_event(&file).is_some_and(|event| event.own_ring().is_some())
+            })
+    })
+    .unwrap_or(false)
 }
 
 use narf_kernel_test::{kernel_test_in, TestResult};

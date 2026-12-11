@@ -2328,6 +2328,29 @@ observer stops task-targeted leader groups before the monitoring process reads
 their terminal values. This is a compatibility adapter over `observability/`
 PMU authority, not an independent counter subsystem.
 
+The open flags are Linux's `PERF_FLAG_ALL`: `PERF_FLAG_FD_OUTPUT` sends the
+new event's records to the ring of the event `group_fd` names, as
+`PERF_EVENT_IOC_SET_OUTPUT` would before the fd exists (its refusals are
+`EINVAL`), and `PERF_FLAG_FD_NO_GROUP` keeps the new event out of that
+event's group; `group_fd` must still be a perf event (`EBADF`).
+`PERF_FLAG_PID_CGROUP` is `EOPNOTSUPP`. A member must inherit as its leader
+does (`EINVAL`). No NARF PMU has an AUX area: `aux_output` and
+`aux_start_paused` are `EOPNOTSUPP` (`perf_event_alloc` without
+`PERF_PMU_CAP_AUX_OUTPUT`/`AUX_PAUSE`), and `aux_sample_size`, `aux_pause`
+and `aux_resume` find no AUX event to use (`perf_get_aux_event`, `EINVAL`);
+the rest of the `aux_action` word is reserved. `use_clockid` selects the
+event's record clock as `perf_event_set_clock` does: CLOCK_MONOTONIC,
+CLOCK_MONOTONIC_RAW, CLOCK_REALTIME, CLOCK_BOOTTIME or CLOCK_TAI, the last
+three only on the software PMUs (the ones with `PERF_PMU_CAP_NO_NMI`), else
+`EINVAL`. The clock stamps samples (`PERF_SAMPLE_TIME`, read at the overflow
+for counter events) and side-band and `sample_id_all` times; a group shares
+one clock, and `PERF_EVENT_IOC_SET_OUTPUT` refuses to mix clocks, the default
+`local_clock` and CLOCK_MONOTONIC_RAW counting as two. Linux's
+`security_perf_event_read` hook on `read` and `mmap` has no counterpart:
+NARF's LSMs are the capability checker and Landlock (`lsm.rs`), and like
+Linux's commoncap and Landlock neither implements it, so Linux too returns 0
+for that set.
+
 For task targets, `PERF_COUNT_SW_CPU_CLOCK` derives exact time from the
 target's user and syscall CPU-time ledgers. For per-CPU targets it derives
 exact user time from scheduler continuation brackets and exact non-idle time
@@ -2381,9 +2404,12 @@ kernel uid in every namespace, `locked_vm.rs`) takes pages up to
 space's `pinned_vm` the rest, shown as `/proc/<pid>/status` `VmPin:`. While
 `kernel.perf_event_paranoid > -1`, a caller without `CAP_IPC_LOCK` whose
 `pinned_vm` would pass `RLIMIT_MEMLOCK` gets `EPERM` and nothing is charged.
-Admission and charge are one step under one lock. `mmap` of an event, and
-`PERF_EVENT_IOC_SET_OUTPUT` on both of its events, hold the event's
-`mmap_mutex` (a sleeping lock, Linux `event->mmap_mutex`). A later `mmap` of
+Admission and charge are one step under one lock. `mmap` of an event,
+`PERF_EVENT_IOC_SET_OUTPUT` on both of its events, and the close of the
+ring's last mapping hold the event's `mmap_mutex` (a sleeping lock, Linux
+`event->mmap_mutex`). That close runs under the VMA transaction's spinlock,
+where nothing may sleep, so it only tries the mutex; when it is held, the
+holder takes the ring off before it lets go. A later `mmap` of
 the event maps the same ring: the same size or `EINVAL`, and no charge (Linux
 since v6.14 charges every repeat again but gives back once; NARF keeps the
 pre-v6.14 behaviour). An event sent to another's ring with
@@ -2429,14 +2455,29 @@ owning CPU, without requiring a synthetic target task.
 On x86_64, remote counter allocation/control uses fixed IPIs in both x2APIC
 and permanently mapped xAPIC mode; xAPIC alone is not a reason to reject a
 system-wide hardware event.
-Committed exec, comm-change, fork/clone-process, and process-exit paths emit
-Linux `PERF_RECORD_COMM`, `FORK`, and `EXIT` records when their corresponding
-attribute bits are selected. Variable records are eight-byte aligned;
+Committed exec, comm-change, fork/clone-process, mmap, and thread-exit paths
+emit Linux `PERF_RECORD_COMM`, `MMAP`/`MMAP2`, `FORK`, and `EXIT` records as
+`perf_iterate_sb` sends them: to the CPU-wide events of the CPU the record is
+made on and to the current task's events whose CPU is -1 or that CPU. `FORK`
+and `EXIT` (one per exiting thread) go to every event that asked for COMM,
+MMAP, MMAP2, MMAP_DATA or TASK records (`perf_event_task_match`).
+Variable records are eight-byte aligned;
 `sample_id_all` appends the selected TID/TIME/ID/STREAM_ID/CPU/IDENTIFIER
-identity fields in Linux order. `wakeup_events` counts committed records and
-wakes readers at the requested threshold. With the `watermark` attribute,
-the same union member is instead compared against the exact unread byte count
-after each committed record. Records go in as Linux's `__perf_output_begin`
+identity fields in Linux order. A record wakes the ring's readers as
+`perf_output_put_handle` does: each time the head passes `rb->watermark`
+more bytes (half the data area, or with the `watermark` attribute its
+`wakeup_watermark`, at most the data area), and for an event without
+`watermark` whose `wakeup_events` is set, every that many samples. A wakeup
+sets `rb->poll` to `POLLIN | POLLRDNORM` and wakes every event attached to
+the ring (`ring_buffer_wakeup`); `poll` takes `rb->poll` (Linux
+`atomic_xchg`), so it reports one `POLLIN` per wakeup, not a level. An event
+polls `POLLHUP` while no ring is attached (none mapped yet, or its last
+mapping gone) and once its task has exited with no task still inheriting it
+(`is_event_hup`), and `POLLERR` when pinned and in error. The O_ASYNC owners
+of an event get the SIGIO its `pending_kill` names: `POLL_IN` for each
+overflow and each wakeup, `POLL_HUP` for the overflow that uses up a
+`PERF_EVENT_IOC_REFRESH` budget, `POLL_ERR` for a pinned event that could not
+go on. Records go in as Linux's `__perf_output_begin`
 puts them (`perf_mmap.rs`): the kernel keeps its own head (`rb->head`) and
 publishes it as `data_head`; a writable ring never fills its last byte
 (`CIRC_SPACE`); an overwrite ring is never full; a `write_backward` event
@@ -2463,8 +2504,9 @@ records go nowhere and the event may map a ring of its own.
 `PERF_EVENT_IOC_REFRESH` is accepted only for non-inherited sampling events.
 Its argument adds real-overflow credits and enables the event; each hardware
 overflow or admitted timer sample consumes one credit, and consuming the last
-credit synchronously stops the event source and exposes `POLLHUP`. A later
-refresh clears the terminal readiness and adds a new budget. A zero argument retains Linux's effectively
+credit synchronously stops the event source and leaves `POLL_HUP` for the
+SIGIO of its O_ASYNC owners (`poll` does not report it, as in Linux). A later
+refresh adds a new budget. A zero argument retains Linux's effectively
 unlimited behavior.
 `PERF_SAMPLE_READ` appends the event's authoritative counter snapshot using
 the same standalone or group `read_format` layout as fd `read(2)`, including

@@ -21,6 +21,9 @@ mod mmap_accounting_tests;
 #[path = "abi_perf_output_tests.rs"]
 mod output_tests;
 
+#[path = "abi_perf_wakeup_tests.rs"]
+mod wakeup_tests;
+
 use crate::abi_test_support::*;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_BPF_EVENT, PERF_ATTR_FLAG_EXCLUDE_KERNEL,
