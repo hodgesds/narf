@@ -873,7 +873,13 @@ impl From<CState> for IdleState {
 #[cfg(feature = "kernel-test")]
 fn idle_rejects_remote_capability_discovery() -> narf_kernel_test::TestResult {
     super::init();
-    let peer = (narf_lib::percpu::current_cpu() + 1) % MAX_CPUS;
+    // Not one that is online: it fills its cache itself when it goes idle.
+    let Some(peer) = (0..MAX_CPUS)
+        .rev()
+        .find(|&cpu| cpu != narf_lib::percpu::current_cpu() && CPUS[cpu].0.lock().generation == 0)
+    else {
+        return narf_kernel_test::TestResult::Skip("every CPU has been idle");
+    };
     let _ = prepare_idle(IdleHints {
         cpu: peer,
         now_cycles: 0,
