@@ -1411,9 +1411,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     let populate_anonymous = anonymous
         && flags & MAP_POPULATE != 0
         && flags & MAP_NONBLOCK == 0
-        && (perms.contains(RegionPerms::READ)
-            || perms.contains(RegionPerms::WRITE)
-            || perms.contains(RegionPerms::EXEC));
+        && narf_memory::PageAccess::Populate.permitted(perms);
     let mut population_frames = alloc::vec::Vec::new();
     let mut phys_list: alloc::vec::Vec<narf_memory::PhysAddr> = if anonymous {
         if direct_shared_file || map_type == MAP_PRIVATE && !populate_anonymous {
@@ -1664,7 +1662,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                 .is_some_and(|perms| {
                                     perms.contains(RegionPerms::LOCKED)
                                         && !perms.contains(RegionPerms::LOCK_ONFAULT)
-                                        && perms.prot_only().0 != 0
+                                        && narf_memory::PageAccess::Populate.permitted(perms)
                                 });
                             // The complete sparse tail is intentionally absent.
                             // First access publishes a cache-owned page through
@@ -1746,7 +1744,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                             .is_some_and(|perms| {
                                 perms.contains(RegionPerms::LOCKED)
                                     && !perms.contains(RegionPerms::LOCK_ONFAULT)
-                                    && perms.prot_only().0 != 0
+                                    && narf_memory::PageAccess::Populate.permitted(perms)
                             });
                         Ok(())
                     },
