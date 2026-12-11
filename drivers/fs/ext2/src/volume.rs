@@ -1139,7 +1139,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if sb.uses_extents() && inode.uses_extents() {
             // Mirror map_block_extents but read child blocks via
             // the static helper.
-            use super::extent::{lookup_in_node, LookupOutcome};
+            use super::extent::{ExtentWalk, LookupOutcome, NodeLimits};
             let mut node_buf = vec![0u8; 60];
             for (i, &b) in inode.block.iter().enumerate() {
                 node_buf[i * 4..i * 4 + 4].copy_from_slice(&b.to_le_bytes());
@@ -1150,8 +1150,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 logical as u32
             };
             let mut depth = 8u32;
+            let mut walk = ExtentWalk::new(NodeLimits {
+                first_data: u64::from(sb.first_data_block),
+                total: sb.total_blocks(),
+                block_max: ((sb.block_size() as usize - 12) / 12) as u16,
+            });
             loop {
-                match lookup_in_node(&node_buf, logical32) {
+                match walk.step(&node_buf, logical32) {
                     LookupOutcome::Mapped {
                         physical,
                         is_uninitialized,
@@ -1165,7 +1170,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     LookupOutcome::Corrupt => {
                         return Err(FsError::Io(narf_block::BlockError::IOError));
                     }
-                    LookupOutcome::DeeperLookupRequired { child_block } => {
+                    LookupOutcome::DeeperLookupRequired { child_block, .. } => {
                         depth = depth
                             .checked_sub(1)
                             .ok_or(FsError::Io(narf_block::BlockError::IOError))?;
@@ -3105,7 +3110,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         logical: u64,
         unwritten_is_mapped: bool,
     ) -> Result<u64, FsError> {
-        use super::extent::{lookup_in_node, LookupOutcome};
+        use super::extent::{ExtentWalk, LookupOutcome};
         // Serialise inode.block[15] as 60 bytes (15 × u32 LE).
         let mut node_buf = alloc::vec![0u8; 60];
         for (i, &b) in inode.block.iter().enumerate() {
@@ -3120,8 +3125,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         } else {
             logical as u32
         };
+        // Every node is checked the way `__ext4_ext_check` checks it before
+        // it is used (issue #2551): a corrupt tree must not map a read, or
+        // a write through the mapping, onto a block it doesn't own.
+        let mut walk = ExtentWalk::new(self.extent_limits());
         loop {
-            match lookup_in_node(&node_buf, logical32) {
+            match walk.step(&node_buf, logical32) {
                 LookupOutcome::Mapped {
                     physical,
                     is_uninitialized,
@@ -3135,10 +3144,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     return Ok(physical);
                 }
                 LookupOutcome::Hole => return Ok(0),
-                LookupOutcome::Corrupt => {
-                    return Err(FsError::Io(narf_block::BlockError::IOError));
-                }
-                LookupOutcome::DeeperLookupRequired { child_block } => {
+                LookupOutcome::Corrupt => return Err(FsError::Corrupted),
+                LookupOutcome::DeeperLookupRequired { child_block, .. } => {
                     depth_budget = depth_budget
                         .checked_sub(1)
                         .ok_or(FsError::Io(narf_block::BlockError::IOError))?;

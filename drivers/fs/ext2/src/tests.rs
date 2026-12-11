@@ -3343,7 +3343,9 @@ fn smoke_ext4_extent_index_returns_deeper_lookup() -> TestResult {
     buf[12..16].copy_from_slice(&0u32.to_le_bytes());
     buf[16..20].copy_from_slice(&99u32.to_le_bytes());
     match lookup_in_node(&buf, 50) {
-        LookupOutcome::DeeperLookupRequired { child_block: 99 } => TestResult::Pass,
+        LookupOutcome::DeeperLookupRequired {
+            child_block: 99, ..
+        } => TestResult::Pass,
         _ => TestResult::Fail("index node must yield DeeperLookupRequired"),
     }
 }
@@ -8783,3 +8785,140 @@ kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_geometry_validator_accepts_valid
 );
+
+/// `build_ext4_extent_image_sized(b"hello", 128)` layout: inode 12's
+/// `i_block` (its extent root) and the file's data block.
+const EXT_FILE_IBLOCK: usize = 5 * 1024 + 11 * 128 + 40;
+const EXT_FILE_DATA_BLOCK: u32 = 10;
+/// A free block the extent fixtures below use as a child node.
+const EXT_CHILD_BLOCK: u32 = 40;
+
+/// Write an extent header at `off`.
+fn put_extent_header(img: &mut [u8], off: usize, entries: u16, max: u16, depth: u16) {
+    put_u16(img, off, 0xF30A);
+    put_u16(img, off + 2, entries);
+    put_u16(img, off + 4, max);
+    put_u16(img, off + 6, depth);
+}
+
+/// Write a leaf extent (`logical` → `physical` for `len`) at `off`.
+fn put_extent_leaf(img: &mut [u8], off: usize, logical: u32, len: u16, physical: u32) {
+    put_u32(img, off, logical);
+    put_u16(img, off + 4, len);
+    put_u16(img, off + 6, 0);
+    put_u32(img, off + 8, physical);
+}
+
+/// Write an index entry (`logical` → child block `leaf`) at `off`.
+fn put_extent_index(img: &mut [u8], off: usize, logical: u32, leaf: u32) {
+    put_u32(img, off, logical);
+    put_u32(img, off + 4, leaf);
+    put_u32(img, off + 8, 0);
+}
+
+/// Mount `img` and map logical block `logical` of inode 12.
+fn map_inode12_block(img: Vec<u8>, logical: u64) -> Result<u64, &'static str> {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return Err("mount failed"),
+    };
+    let inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(inode)) => inode,
+        _ => return Err("read_inode failed"),
+    };
+    match poll_once(volume.map_block(&inode, logical)) {
+        Some(Ok(physical)) => Ok(physical),
+        Some(Err(_)) => Err("map_block refused the tree"),
+        None => Err("map_block did not complete"),
+    }
+}
+
+/// Issue #2551 rows E1-E5: the read path checks each extent node the way
+/// `__ext4_ext_check` does before it maps a block through it. On main
+/// every case below mapped a block (or read as a hole) instead.
+fn smoke_ext4_extent_read_refuses_what_ext4_ext_check_refuses() -> TestResult {
+    let ib = EXT_FILE_IBLOCK;
+    let child = EXT_CHILD_BLOCK as usize * 1024;
+    let data = EXT_FILE_DATA_BLOCK;
+    let base = build_ext4_extent_image_sized(b"hello", 128);
+    if map_inode12_block(base.clone(), 0) != Ok(u64::from(data)) {
+        return TestResult::Fail("the uncorrupted fixture must map block 0");
+    }
+    type Corruption<'a> = (&'static str, u64, &'a dyn Fn(&mut [u8]));
+    let cases: [Corruption<'_>; 7] = [
+        ("eh_entries past eh_max must be refused", 0, &|img| {
+            put_extent_header(img, ib, 2, 1, 0);
+        }),
+        ("eh_max 0 must be refused", 0, &|img| {
+            put_extent_header(img, ib, 1, 0, 0);
+        }),
+        ("a zero-length extent must be refused", 0, &|img| {
+            put_extent_leaf(img, ib + 12, 0, 0, data);
+        }),
+        ("an extent past the filesystem must be refused", 0, &|img| {
+            put_extent_leaf(img, ib + 12, 0, 1, 100_000);
+        }),
+        ("overlapping extents must be refused", 0, &|img| {
+            put_extent_header(img, ib, 2, 4, 0);
+            put_extent_leaf(img, ib + 24, 0, 1, data);
+        }),
+        ("a child at the wrong depth must be refused", 0, &|img| {
+            put_extent_header(img, ib, 1, 4, 2);
+            put_extent_index(img, ib + 12, 0, EXT_CHILD_BLOCK);
+            put_extent_header(img, child, 1, 84, 0);
+            put_extent_leaf(img, child + 12, 0, 1, data);
+        }),
+        (
+            "a child whose first key isn't the parent's must be refused",
+            3,
+            &|img| {
+                put_extent_header(img, ib, 1, 4, 1);
+                put_extent_index(img, ib + 12, 0, EXT_CHILD_BLOCK);
+                put_extent_header(img, child, 1, 84, 0);
+                put_extent_leaf(img, child + 12, 3, 1, data);
+            },
+        ),
+    ];
+    for (why, logical, corrupt) in cases {
+        let mut img = base.clone();
+        corrupt(&mut img);
+        if map_inode12_block(img, logical).is_ok() {
+            return TestResult::Fail(why);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_extent_read_refuses_what_ext4_ext_check_refuses
+);
+
+/// The checked walk still maps what is valid: a depth-1 tree through a
+/// child block, and (issue #2551 row E3) an extent that ends exactly at
+/// 2^32, whose `ee_block + ee_len` overflowed u32 on main.
+fn smoke_ext4_extent_read_maps_valid_trees() -> TestResult {
+    let ib = EXT_FILE_IBLOCK;
+    let child = EXT_CHILD_BLOCK as usize * 1024;
+    let data = u64::from(EXT_FILE_DATA_BLOCK);
+    let mut indexed = build_ext4_extent_image_sized(b"hello", 128);
+    put_extent_header(&mut indexed, ib, 1, 4, 1);
+    put_extent_index(&mut indexed, ib + 12, 0, EXT_CHILD_BLOCK);
+    put_extent_header(&mut indexed, child, 1, 84, 0);
+    put_extent_leaf(&mut indexed, child + 12, 0, 1, EXT_FILE_DATA_BLOCK);
+    if map_inode12_block(indexed, 0) != Ok(data) {
+        return TestResult::Fail("a valid depth-1 tree must map through its child");
+    }
+    let mut last = build_ext4_extent_image_sized(b"hello", 128);
+    put_extent_leaf(&mut last, ib + 12, u32::MAX, 1, EXT_FILE_DATA_BLOCK);
+    if map_inode12_block(last, u64::from(u32::MAX)) != Ok(data) {
+        return TestResult::Fail("an extent ending at 2^32 must map its last block");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_extent_read_maps_valid_trees);

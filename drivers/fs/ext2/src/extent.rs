@@ -123,7 +123,10 @@ impl ExtentLeaf {
 
     /// True iff `logical_block` falls within this extent.
     pub fn covers(&self, logical_block: u32) -> bool {
-        logical_block >= self.logical && logical_block < self.logical + self.len as u32
+        // In u64: an extent may end exactly at 2^32 (`ee_block = 2^32 - 1`,
+        // `ee_len = 1`), which overflows u32.
+        logical_block >= self.logical
+            && u64::from(logical_block) < u64::from(self.logical) + u64::from(self.len)
     }
 
     /// Physical block backing the given logical block, or None if
@@ -180,7 +183,128 @@ pub enum LookupOutcome {
     /// Logical block falls inside an index entry whose child block
     /// hasn't been read yet. Caller fetches the indicated phys
     /// block and recurses.
-    DeeperLookupRequired { child_block: u64 },
+    DeeperLookupRequired {
+        child_block: u64,
+        /// The chosen index entry's `ei_block`, which the child's first
+        /// entry must equal (`__ext4_ext_check`).
+        key: u32,
+    },
+}
+
+/// `EXT4_MAX_EXTENT_DEPTH`.
+pub const MAX_EXTENT_DEPTH: u16 = 5;
+
+/// `eh_max` of the root node held in the inode's 60-byte `i_block`.
+pub const ROOT_MAX_ENTRIES: u16 = 4;
+
+/// What [`check_node`] measures a node against: where blocks may lie
+/// (`[first_data, total)`) and how many entries a non-root node holds.
+#[derive(Copy, Clone, Debug)]
+pub struct NodeLimits {
+    pub first_data: u64,
+    pub total: u64,
+    pub block_max: u16,
+}
+
+/// `__ext4_ext_check` for one node, without the tail checksum: magic,
+/// the expected depth (at most [`MAX_EXTENT_DEPTH`]), an `eh_max` the
+/// node can hold, `eh_entries` within it, no empty index node, entries
+/// nonempty, in order and inside the filesystem (`ext4_valid_extent`,
+/// `ext4_valid_extent_idx`, `ext4_valid_extent_entries`), and a first key
+/// equal to the parent's index key. `parent_key` is `None` for the root.
+pub fn check_node(
+    bytes: &[u8],
+    depth: u16,
+    parent_key: Option<u32>,
+    limits: NodeLimits,
+) -> Option<ExtentHeader> {
+    let hdr = ExtentHeader::parse(bytes)?;
+    let cap = if parent_key.is_none() {
+        ROOT_MAX_ENTRIES
+    } else {
+        limits.block_max
+    };
+    if hdr.depth != depth
+        || depth > MAX_EXTENT_DEPTH
+        || hdr.max == 0
+        || hdr.max > cap
+        || hdr.entries > hdr.max
+        || (hdr.entries == 0 && depth > 0)
+        || ExtentHeader::LEN + usize::from(hdr.entries) * 12 > bytes.len()
+    {
+        return None;
+    }
+    let inside = |start: u64, len: u64| {
+        start >= limits.first_data
+            && start
+                .checked_add(len)
+                .is_some_and(|end| end <= limits.total)
+    };
+    let mut next = 0u64;
+    let mut first = None;
+    for i in 0..usize::from(hdr.entries) {
+        let entry = &bytes[ExtentHeader::LEN + i * 12..ExtentHeader::LEN + (i + 1) * 12];
+        let start = if hdr.is_leaf() {
+            let e = ExtentLeaf::parse(entry)?;
+            let (start, len) = (u64::from(e.logical), u64::from(e.len));
+            if len == 0 || start + len > 1 << 32 || start < next || !inside(e.physical, len) {
+                return None;
+            }
+            next = start + len;
+            e.logical
+        } else {
+            let idx = ExtentIndex::parse(entry)?;
+            if u64::from(idx.logical) < next || !inside(idx.leaf, 1) {
+                return None;
+            }
+            next = u64::from(idx.logical) + 1;
+            idx.logical
+        };
+        first.get_or_insert(start);
+    }
+    if let (Some(key), Some(first)) = (parent_key, first) {
+        if key != first {
+            return None;
+        }
+    }
+    Some(hdr)
+}
+
+/// A checked root-to-leaf lookup: [`lookup_in_node`] on each node only
+/// after [`check_node`] accepts it, with the depth and first key each
+/// child must have. The read-side counterpart of the write path's
+/// `extent_path`; the tail checksum of non-root nodes is not checked here.
+#[derive(Debug)]
+pub struct ExtentWalk {
+    limits: NodeLimits,
+    /// Depth and parent key the next (child) node must have.
+    next: Option<(u16, u32)>,
+}
+
+impl ExtentWalk {
+    pub fn new(limits: NodeLimits) -> Self {
+        Self { limits, next: None }
+    }
+
+    /// Look `logical_block` up in `buf`, the root on the first call and
+    /// then each child the previous step named.
+    pub fn step(&mut self, buf: &[u8], logical_block: u32) -> LookupOutcome {
+        let (depth, key) = match self.next {
+            Some((depth, key)) => (depth, Some(key)),
+            None => match ExtentHeader::parse(buf) {
+                Some(hdr) => (hdr.depth, None),
+                None => return LookupOutcome::Corrupt,
+            },
+        };
+        let Some(hdr) = check_node(buf, depth, key, self.limits) else {
+            return LookupOutcome::Corrupt;
+        };
+        let outcome = lookup_in_node(buf, logical_block);
+        if let LookupOutcome::DeeperLookupRequired { key, .. } = outcome {
+            self.next = Some((hdr.depth - 1, key));
+        }
+        outcome
+    }
 }
 
 /// Walk one extent-tree node (`buf` = 12-byte header + N entries).
@@ -240,6 +364,7 @@ pub fn lookup_in_node(buf: &[u8], logical_block: u32) -> LookupOutcome {
         match chosen {
             Some(idx) => LookupOutcome::DeeperLookupRequired {
                 child_block: idx.leaf,
+                key: idx.logical,
             },
             None => LookupOutcome::Hole,
         }
@@ -256,11 +381,19 @@ pub fn iter_leaf_extents(
     mut fetch_block: impl FnMut(u64) -> Option<Vec<u8>>,
 ) -> Vec<ExtentLeaf> {
     let mut out = Vec::new();
-    let mut stack: Vec<Vec<u8>> = alloc::vec![root_buf.to_vec()];
-    while let Some(buf) = stack.pop() {
+    // Each node carries the depth it must have: the root its own (at most
+    // `MAX_EXTENT_DEPTH`), a child one less than its parent. A node that
+    // disagrees is skipped, so an index that points back up the tree (a
+    // cycle) cannot make the walk loop.
+    let root_depth = match ExtentHeader::parse(root_buf) {
+        Some(h) if h.depth <= MAX_EXTENT_DEPTH => h.depth,
+        _ => return out,
+    };
+    let mut stack: Vec<(Vec<u8>, u16)> = alloc::vec![(root_buf.to_vec(), root_depth)];
+    while let Some((buf, depth)) = stack.pop() {
         let header = match ExtentHeader::parse(&buf) {
-            Some(h) => h,
-            None => continue,
+            Some(h) if h.depth == depth => h,
+            _ => continue,
         };
         let entries_start = ExtentHeader::LEN;
         for i in 0..header.entries as usize {
@@ -274,7 +407,7 @@ pub fn iter_leaf_extents(
                 }
             } else if let Some(idx) = ExtentIndex::parse(&buf[off..off + 12]) {
                 if let Some(child) = fetch_block(idx.leaf) {
-                    stack.push(child);
+                    stack.push((child, depth - 1));
                 }
             }
         }

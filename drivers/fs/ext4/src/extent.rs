@@ -344,7 +344,7 @@ pub fn find_physical_for_logical(
             }
             LookupOutcome::Hole => return None,
             LookupOutcome::Corrupt => return None,
-            LookupOutcome::DeeperLookupRequired { child_block } => {
+            LookupOutcome::DeeperLookupRequired { child_block, .. } => {
                 buf = fetch_block(child_block)?;
             }
         }

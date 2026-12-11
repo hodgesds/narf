@@ -231,7 +231,9 @@ fn smoke_ext4_extent_walk_index_to_leaf() -> TestResult {
 
     // First lookup on root must say "go fetch block 555".
     match lookup_in_node(&root, 7) {
-        LookupOutcome::DeeperLookupRequired { child_block: 555 } => {}
+        LookupOutcome::DeeperLookupRequired {
+            child_block: 555, ..
+        } => {}
         _ => return TestResult::Fail("root must dispatch to child block 555"),
     }
     // Drive find_physical_for_logical via a closure that returns the child.
