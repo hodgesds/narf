@@ -126,8 +126,9 @@ impl Drop for PreparedHelper {
 /// so the caller can install file descriptors before the task runs.
 /// `stdin` becomes fd 0 and `pidfd` fd 3 (`COREDUMP_PIDFD_NUMBER`) when
 /// present; both are installed before the task is published, so the helper
-/// can never observe a half-built table. Fds 1/2 stay closed, as for the
-/// power-off helper today. When `limit_core` is set, the helper's
+/// can never observe a half-built table. Fds 1/2 are closed in that setup,
+/// matching Linux `umh_coredump_setup`, which installs only the pipe and
+/// the pidfd — no `/dev/null` for stdout/stderr. When `limit_core` is set, the helper's
 /// `RLIMIT_CORE` is set to `{1, 1}` before spawn (Linux `umh_coredump_setup`):
 /// a helper that crashes while dumping is skipped by the `cprm.limit == 1`
 /// recursion guard instead of recursing.
@@ -170,30 +171,36 @@ pub(crate) fn prepare_helper(
     crate::handlers::set_proc_argv(tid.raw(), argv);
     let comm = argv[0].rsplit('/').next().unwrap_or(argv[0]);
     crate::handlers::set_proc_comm(tid.raw(), comm);
-    if let Some(stdin) = stdin {
+    if stdin.is_some() || pidfd.is_some() {
         let _ = crate::fd::with_table(tid.raw(), |t| {
-            t.set(
-                0,
-                crate::fd::FdEntry {
-                    ops: stdin,
-                    offset: 0,
-                    flags: 0,
-                    status_flags: crate::fd::O_RDONLY,
-                },
-            );
-        });
-    }
-    if let Some(pidfd) = pidfd {
-        let _ = crate::fd::with_table(tid.raw(), |t| {
-            t.set(
-                3,
-                crate::fd::FdEntry {
-                    ops: pidfd,
-                    offset: 0,
-                    flags: 0,
-                    status_flags: crate::fd::O_RDONLY,
-                },
-            );
+            if let Some(stdin) = stdin {
+                t.set(
+                    0,
+                    crate::fd::FdEntry {
+                        ops: stdin,
+                        offset: 0,
+                        flags: 0,
+                        status_flags: crate::fd::O_RDONLY,
+                    },
+                );
+            }
+            if let Some(pidfd) = pidfd {
+                t.set(
+                    3,
+                    crate::fd::FdEntry {
+                        ops: pidfd,
+                        offset: 0,
+                        flags: 0,
+                        status_flags: crate::fd::O_RDONLY,
+                    },
+                );
+            }
+            // Linux `umh_coredump_setup` installs only the pipe (fd 0) and
+            // the pidfd (fd 3): stdout and stderr stay closed, with no
+            // `/dev/null` opened for them. `with_table` seeded this fresh
+            // table with console stdio, so remove fds 1/2 explicitly.
+            t.close(1);
+            t.close(2);
         });
     }
     if limit_core {
