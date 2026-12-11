@@ -8286,7 +8286,7 @@ fn smoke_pinned_walk_fresh_mountpoint_namespace_isolation() -> TestResult {
         return TestResult::Fail("root mount has no directory");
     };
     match poll_once_resolve(root_dir.mkdir("fresh")) {
-        Some(Ok(())) => {}
+        Some(Ok(_)) => {}
         _ => return TestResult::Fail("creating the underlying directory failed"),
     }
     let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "fresh/file") else {
