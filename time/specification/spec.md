@@ -151,7 +151,7 @@ the TSC against the HPET singleton over 100 ms with a `tsc_khz >> 5`
 reference-read bracket, and a result within 1% of the estimate is the rate
 (`CalibrationSource::AmdPstate0Hpet`, "amd-pstate0+hpet"); otherwise, or
 without an HPET, the estimate stays (`AmdPstate0`). The rate is final once
-chosen: `monotonic_ns` is the TSC scaled by one rate, so it is never
+chosen: `monotonic_ns` is the TSC scaled by it (and by NTP), so it is never
 replaced after boot, and a caller that calibrates before `hpet::init` (the
 amdgpu firmware handoff) caches the unrefined estimate.
 
@@ -250,7 +250,8 @@ pub fn next_deadline() -> Option<Instant>;
 | Linux | NARF |
 | --- | --- |
 | `struct hrtimer_cpu_base` (per CPU) | `HrTimerCpuBase`, allocated per CPU at bring-up (`hrtimers_prepare_cpu`); a static array holds only pointers |
-| `HRTIMER_MAX_CLOCK_BASES` = MONOTONIC, REALTIME, BOOTTIME, TAI + `_SOFT` | ten bases: those four plus MONOTONIC_STEERED (`ClockId::MonotonicSteered`), each with `_SOFT`. MONOTONIC is the kernel's counter clock (`monotonic_ns`); MONOTONIC_STEERED is CLOCK_MONOTONIC as programs read it (`steer::monotonic_ns`), the base timerfd and POSIX timers on CLOCK_MONOTONIC run on — Linux needs no such base because its kernel timers run on the steered clock too. Every other base's offset is the steered clock's lead over the counter clock (`steer::offset_ns`), plus the wall (+TAI) offset for REALTIME/TAI and `offs_boot` for BOOTTIME (time spent suspended; MONOTONIC excludes it, `timekeeping_suspend`/`timekeeping_resume` around s2idle); expiry checks each base against its own clock, so a timer never fires before its clock reaches it as the NTP rate moves. Clockevents are programmed on raw counter time (`mono_to_raw_cycles`) |
+| `HRTIMER_MAX_CLOCK_BASES` = MONOTONIC, REALTIME, BOOTTIME, TAI + `_SOFT` | the same eight (`ClockId`). MONOTONIC is `monotonic_ns()`, the NTP-steered clock programs read; the other bases' offsets are the wall (+TAI) offset for REALTIME/TAI and `offs_boot` for BOOTTIME (time spent suspended; MONOTONIC excludes it, `timekeeping_suspend`/`timekeeping_resume` around s2idle). Expiry checks each base against its own clock, so a timer never fires before its clock reaches it as the NTP rate moves. Clockevents are programmed on raw counter time (`mono_to_raw_cycles`) |
+| `ktime_expiry_to_cycles` | `ns_to_deadline_cycles` (`steer::cycles_at`): the first counter cycle at which MONOTONIC reads the expiry at its present rate. A later change of the rate does not re-program an event, as in Linux: the interrupt finds the timer not due and programs the rest, or is late by what the rate changed |
 | `struct timerqueue_head` (rbtree, leftmost cached) | `timerqueue::TimerQueueHead`: intrusive red-black tree, earliest cached; FIFO on equal expiry |
 | `struct hrtimer`, `hrtimer_setup` | `HrTimer::new(fn, clock, mode)` — caller-owned storage, intrusive node |
 | `hrtimer_start_range_ns`, `_softexpires` / `expires` | `hrtimer_start_range_ns(timer, tim, delta, mode)`; expiry runs at `softexpires`, the clockevent is programmed for `expires` |
@@ -468,8 +469,8 @@ daemon clears the bit. `userspace/`'s `adjtimex` / `clock_adjtime` handlers
 own the user-struct copy, the `CAP_SYS_TIME` gate and the `ADJ_SETOFFSET`
 step into the wall offset; everything else is state kept here.
 
-The discipline loop steers the clocks programs read, as Linux's
-`ntp_tick_length()` → `timekeeping_adjust()` does (`narf_time::steer`):
+The discipline loop steers CLOCK_MONOTONIC, as Linux's `ntp_tick_length()` →
+`timekeeping_adjust()` does (`narf_time::steer`):
 
 ```rust
 pub mod steer {
@@ -479,8 +480,10 @@ pub mod steer {
         pub fn anchor_at(&self, cyc: u64) -> (u64, u64); // exact (base_ns, base_frac) at cyc
     }
     pub fn params() -> Params;          // seqlock snapshot (the vDSO publishes it)
-    pub fn monotonic_ns() -> u64;       // CLOCK_MONOTONIC as userspace reads it
-    pub fn offset_ns() -> i64;          // steered minus counter clock, now
+    pub fn monotonic_ns() -> u64;       // narf_time::monotonic_ns
+    pub fn cycles_at(ns: u64) -> u64;   // first cycle where it reads >= ns (ktime_expiry_to_cycles)
+    pub fn ns_after(cyc: u64) -> u64;   // its time at a cycle, rounded up (deadline_cycles_to_ns)
+    pub fn ns_to_cycles(ns: u64) -> u64; // cycles that ns of it take, rounded up
     pub fn rate() -> i64;               // ns/s << 32 the steered clock runs fast (+) of the counter
     pub fn set_rate(rate: i64);         // re-anchor at now, clamp ±11% (clocksource maxadj)
     pub fn set_vsyscall_notifier(f: fn()); // update_vsyscall
@@ -510,11 +513,21 @@ move. Before the first rate the steered clock is the counter clock, and a
 change of the counter's scale (`set_clock_hz`) or `ntp::__test_reset`
 returns it there.
 
-The kernel's own timeline is not steered: `monotonic_ns()`, `now_cycles()`,
-every `Instant` / `Deadline`, the hrtimer MONOTONIC base and the kernel log's
-timestamps keep the counter's rate, as Linux's `sched_clock` / `local_clock`
-and its printk timestamps do. A slew is therefore never seen by a hardware
-delay or a kernel timeout.
+The kernel has the two timelines that Linux has:
+
+- `monotonic_ns()` is `ktime_get()`, CLOCK_MONOTONIC for programs and for the
+  kernel. The hrtimer MONOTONIC base, jiffies and the timer wheel, and every
+  deadline in ns run on it, so a sleep, a timer or a timeout of any syscall takes
+  its time of the clock that the program reads. `Deadline::after_ns` and
+  `sleep_until(Deadline)` convert to counter cycles at the present rate.
+- `local_clock()` is `local_clock()` / `sched_clock()`: the counter at its
+  calibrated rate, never steered. It is CLOCK_MONOTONIC_RAW, the clock of the
+  kernel log and that of perf (`perf_clock`). `now_cycles()`, `cycles_to_ns` and
+  `ns_to_cycles` have the same scale: CPU time, hardware delays and measurements.
+
+The two drift apart; a value of one is never compared with a value of the other.
+Both may be read in any context. An NMI that interrupts a re-anchor on its own CPU
+reads the timekeeper from before it (Linux `tk_fast_mono`).
 
 Still missing, see the `narf_time::ntp` module docs: the leap state machine
 on this path (that is §3.5's smear), and PPS.

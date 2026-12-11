@@ -727,9 +727,7 @@ fn smoke_abi_sleep_until_a_time_on_each_clock() -> TestResult {
                     return Err("clock_nanosleep failed");
                 }
                 let end = clock(id)?;
-                // The kernel's counter measures a relative sleep on two of
-                // them, and NTP may make the clock a little slower.
-                if end + MS < until || flags != 0 && end < until {
+                if end < until {
                     return Err("clock_nanosleep returned early");
                 }
                 // With CLOCK_TAI read as CLOCK_REALTIME, 37 s.

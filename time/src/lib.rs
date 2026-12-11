@@ -39,8 +39,8 @@ mod timer_migration_tests;
 mod timer_tests;
 pub use wall::{
     adjust_wall_offset_ns, begin_leap_smear, cyc_to_ns_mult_shift, cycles_per_ns, cycles_to_ns,
-    monotonic_ns, now_wall, ns_to_cycles, set_clock_hz, set_cycles_per_ns, set_wall_offset,
-    set_wall_offset_uncapped, wall_offset_ns, WallClock, WallError, WallInstant,
+    local_clock, monotonic_ns, now_wall, ns_to_cycles, set_clock_hz, set_cycles_per_ns,
+    set_wall_offset, set_wall_offset_uncapped, wall_offset_ns, WallClock, WallError, WallInstant,
 };
 
 use core::future::Future;
@@ -396,6 +396,8 @@ enum SleepKind {
     Hrtimer { slack_ns: u64 },
     /// A timer-wheel timeout (`schedule_timeout`) with `TIMER_*` flags.
     Wheel { flags: u32 },
+    /// A timer-wheel timeout that ends when jiffy `expires` starts.
+    Jiffies { expires: u64, flags: u32 },
 }
 
 /// Future that yields Pending until `deadline` has passed, driven by an
@@ -479,14 +481,14 @@ impl SleepUntil {
     pub fn slack_ns(&self) -> Option<u64> {
         match self.kind {
             SleepKind::Hrtimer { slack_ns } => Some(slack_ns),
-            SleepKind::Wheel { .. } => None,
+            SleepKind::Wheel { .. } | SleepKind::Jiffies { .. } => None,
         }
     }
 
     /// The `TIMER_*` flags of a wheel sleep (`None` for an hrtimer sleep).
     pub fn wheel_flags(&self) -> Option<u32> {
         match self.kind {
-            SleepKind::Wheel { flags } => Some(flags),
+            SleepKind::Wheel { flags } | SleepKind::Jiffies { flags, .. } => Some(flags),
             SleepKind::Hrtimer { .. } => None,
         }
     }
@@ -497,15 +499,15 @@ impl SleepUntil {
     }
 }
 
-/// Monotonic ns by which `deadline_cycles` has certainly passed:
-/// `cycles_to_ns` truncates, so a timer at the truncated value could fire a
-/// fraction of a nanosecond before the cycle deadline.
+/// The [`monotonic_ns`] time by which the counter ([`now_cycles`]) has
+/// certainly reached `deadline_cycles`, at the clock's present rate
+/// ([`steer::ns_after`]). `u64::MAX` is never.
 #[inline]
 pub fn deadline_cycles_to_ns(deadline_cycles: u64) -> u64 {
     if deadline_cycles == u64::MAX {
         return u64::MAX;
     }
-    cycles_to_ns(deadline_cycles).saturating_add(1)
+    steer::ns_after(deadline_cycles)
 }
 
 impl Future for SleepUntil {
@@ -513,16 +515,26 @@ impl Future for SleepUntil {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
-        if Instant::now() >= this.deadline {
+        let over = match this.kind {
+            SleepKind::Jiffies { expires, .. } => timer::jiffies() >= expires,
+            _ => Instant::now() >= this.deadline,
+        };
+        if over {
             this.handle = None;
             this.coarse = None;
             return Poll::Ready(());
         }
-        let slack_ns = match this.kind {
+        let wheel = match this.kind {
+            // The first jiffy whose start is at or after the deadline.
             SleepKind::Wheel { flags } => {
-                // The first jiffy whose start is at or after the deadline.
-                let expires =
-                    timer::ns_to_jiffies(deadline_cycles_to_ns(this.deadline.as_cycles()));
+                let deadline = deadline_cycles_to_ns(this.deadline.as_cycles());
+                Ok((timer::ns_to_jiffies(deadline), flags))
+            }
+            SleepKind::Jiffies { expires, flags } => Ok((expires, flags)),
+            SleepKind::Hrtimer { slack_ns } => Err(slack_ns),
+        };
+        let slack_ns = match wheel {
+            Ok((expires, flags)) => {
                 this.coarse
                     .get_or_insert_with(|| timer::TimeoutHandle::new(flags))
                     .arm_from(expires, cx.waker(), this.site);
@@ -531,7 +543,7 @@ impl Future for SleepUntil {
                 }
                 return Poll::Pending;
             }
-            SleepKind::Hrtimer { slack_ns } => slack_ns,
+            Err(slack_ns) => slack_ns,
         };
         let refreshed = this
             .handle
@@ -607,10 +619,14 @@ pub fn sleep_jiffies(j: u64) -> SleepUntil {
 /// `round_jiffies`, or `INIT_DEFERRABLE_WORK` for `TIMER_DEFERRABLE`) arms.
 #[track_caller]
 pub fn sleep_until_jiffies(expires: u64, flags: u32) -> SleepUntil {
-    // The deadline is the start of jiffy `expires`; the wheel fires the
-    // bucket at or after it.
-    let deadline = Instant(ns_to_cycles(timer::jiffies_to_ns(expires)));
-    SleepUntil::wheel(deadline, flags)
+    let start = timer::jiffies_to_ns(expires);
+    SleepUntil {
+        deadline: Instant(hrtimer::ns_to_deadline_cycles(start)),
+        kind: SleepKind::Jiffies { expires, flags },
+        site: core::panic::Location::caller(),
+        handle: None,
+        coarse: None,
+    }
 }
 
 /// Sleep for `cycles` counter cycles from now: [`fsleep_ns`] of the
@@ -672,7 +688,10 @@ pub fn msleep(ms: u64) -> SleepUntil {
 /// rather than an arbitrary spin budget that varies with CPU
 /// clock.
 ///
-/// Duration constructors use the calibrated fixed-point ns -> cycles scale.
+/// Duration constructors convert at the present rate of CLOCK_MONOTONIC
+/// ([`steer::ns_to_cycles`]), so that the deadline is `ns` of that clock away;
+/// a change of the rate after that does not move it. A wait that a program
+/// times in CLOCK_MONOTONIC belongs on [`monotonic_ns`] and an hrtimer instead.
 /// Before calibration they fall back to "1 cycle per ns". This is not wall
 /// time: on a >1 GHz TSC, both minimum delays and timeouts fire too early.
 /// Callers requiring hardware-specified delays must establish calibration
@@ -693,12 +712,11 @@ impl Deadline {
         Self(Instant::now().plus_cycles(cycles))
     }
 
-    /// Construct a deadline `ns` nanoseconds from now. Uses the
-    /// calibrated fixed-point scale; falls back to 1 ns ≈ 1 cycle
-    /// when calibration hasn't completed.
+    /// Construct a deadline `ns` nanoseconds of CLOCK_MONOTONIC from now.
+    /// Falls back to 1 ns ≈ 1 cycle when calibration hasn't completed.
     #[inline]
     pub fn after_ns(ns: u64) -> Self {
-        Self::after_cycles(wall::ns_to_cycles(ns))
+        Self::after_cycles(steer::ns_to_cycles(ns))
     }
 
     /// Construct a deadline `us` microseconds from now.

@@ -4,15 +4,16 @@
 
 //! The NTP-steered timekeeper — Linux's `tk->tkr_mono` next to `tkr_raw`.
 //!
-//! NARF's kernel runs on the counter: [`crate::now_cycles`], every
-//! `Instant` and deadline, and [`crate::monotonic_ns`] (the counter scaled
-//! by its calibrated rate, like Linux's `sched_clock` / `local_clock`, which
-//! also stamps the kernel log). Those are never steered. The clocks a
-//! program reads — CLOCK_MONOTONIC, CLOCK_BOOTTIME, CLOCK_REALTIME,
-//! CLOCK_TAI — are this one: the same counter, scaled by a multiplier the
-//! NTP discipline adjusts, as `timekeeping_adjust` adjusts
-//! `tk->tkr_mono.mult` to `ntp_tick_length()`. CLOCK_MONOTONIC_RAW keeps
-//! the counter's own scale.
+//! [`monotonic_ns`] is Linux's `ktime_get`: CLOCK_MONOTONIC, for programs and
+//! for the kernel alike, and CLOCK_BOOTTIME, CLOCK_REALTIME and CLOCK_TAI are
+//! it plus an offset. It is the counter ([`crate::now_cycles`]) scaled by a
+//! multiplier the NTP discipline adjusts, as `timekeeping_adjust` adjusts
+//! `tk->tkr_mono.mult` to `ntp_tick_length()`. Every hrtimer, every jiffy and
+//! every timeout given in ns runs on it, so a sleep of a second is a second of
+//! the corrected clock. [`crate::local_clock`] (Linux `local_clock`, and
+//! CLOCK_MONOTONIC_RAW) keeps the counter's own scale. [`crate::Instant`] and
+//! [`crate::Deadline`] are counter values; [`cycles_at`] and [`ns_at`] convert
+//! between them and this clock (Linux `ktime_expiry_to_cycles`).
 //!
 //! ```text
 //! steered_ns(cyc) = base_ns + ((cyc - cycle_last) * mult + base_frac) >> shift
@@ -32,9 +33,12 @@
 //! offset from the counter clock moved by a nanosecond from one read to the
 //! next.
 //! Readers take a seqlock snapshot and read the counter inside it, which
-//! keeps the clock monotonic across a re-anchor. Until a rate is first set
-//! (`mult == 0`) the steered clock IS the counter clock, so the boot-time RTC
-//! anchor taken against [`crate::monotonic_ns`] stays valid.
+//! keeps the clock monotonic across a re-anchor. An NMI that lands in the
+//! middle of one reads the timekeeper from before it, of which there is a
+//! second copy (Linux `tk_fast_mono`): it would wait for its own CPU.
+//!
+//! Until a rate is first set (`mult == 0`) the steered clock IS the counter
+//! clock.
 //!
 //! The vDSO publishes the same four numbers (`update_vsyscall`); every
 //! re-anchor runs the vsyscall notifier so it never computes with a stale
@@ -54,17 +58,63 @@ const MAX_ADJ_PERCENT: i64 = 11;
 /// The largest rate [`set_rate`] applies, ns/s << 32.
 const MAX_RATE: i64 = (MAX_ADJ_PERCENT * NSEC_PER_SEC / 100) << 32;
 
+/// The numbers of one timekeeper (`struct tk_read_base`). Writers hold
+/// [`WRITER`].
+struct Anchor {
+    /// Monotonic counter cycles ([`crate::now_cycles`]) at the anchor.
+    cycle_last: AtomicU64,
+    /// Steered ns at `cycle_last`, whole nanoseconds.
+    base_ns: AtomicU64,
+    /// The sub-nanosecond rest of the steered time at `cycle_last`, in
+    /// `2^-shift` ns (`< 1 << shift`).
+    base_frac: AtomicU64,
+    /// Steered multiplier, with the counter's shift. 0: never steered — the
+    /// steered clock reads the counter clock.
+    mult: AtomicU32,
+}
+
+impl Anchor {
+    const fn new() -> Self {
+        Self {
+            cycle_last: AtomicU64::new(0),
+            base_ns: AtomicU64::new(0),
+            base_frac: AtomicU64::new(0),
+            mult: AtomicU32::new(0),
+        }
+    }
+
+    fn load(&self) -> Params {
+        let mult = self.mult.load(Ordering::Relaxed);
+        let params = Params {
+            cycle_last: self.cycle_last.load(Ordering::Relaxed),
+            base_ns: self.base_ns.load(Ordering::Relaxed),
+            base_frac: self.base_frac.load(Ordering::Relaxed),
+            mult,
+            shift: crate::wall::cyc_to_ns_mult_shift().1,
+        };
+        if mult == 0 {
+            unsteered()
+        } else {
+            params
+        }
+    }
+
+    fn store(&self, p: &Params) {
+        self.cycle_last.store(p.cycle_last, Ordering::Relaxed);
+        self.base_ns.store(p.base_ns, Ordering::Relaxed);
+        self.base_frac.store(p.base_frac, Ordering::Relaxed);
+        self.mult.store(p.mult, Ordering::Relaxed);
+    }
+}
+
+/// The timekeeper, whole while [`SEQ`] is even.
+static ANCHOR: Anchor = Anchor::new();
 static SEQ: AtomicU32 = AtomicU32::new(0);
-/// Monotonic counter cycles ([`crate::now_cycles`]) at the anchor.
-static CYCLE_LAST: AtomicU64 = AtomicU64::new(0);
-/// Steered ns at [`CYCLE_LAST`], whole nanoseconds.
-static BASE_NS: AtomicU64 = AtomicU64::new(0);
-/// The sub-nanosecond rest of the steered time at [`CYCLE_LAST`], in
-/// `2^-shift` ns (`< 1 << shift`).
-static BASE_FRAC: AtomicU64 = AtomicU64::new(0);
-/// Steered multiplier, with the counter's shift. 0: never steered — the
-/// steered clock reads the counter clock.
-static MULT: AtomicU32 = AtomicU32::new(0);
+/// What [`ANCHOR`] was while [`SEQ`] is odd, for an NMI on [`WRITER_CPU`].
+static ANCHOR_BEFORE: Anchor = Anchor::new();
+/// The CPU inside [`write`], or [`NO_CPU`].
+static WRITER_CPU: AtomicUsize = AtomicUsize::new(NO_CPU);
+const NO_CPU: usize = usize::MAX;
 /// The rate the multiplier was derived from, ns/s << 32.
 static RATE: AtomicI64 = AtomicI64::new(0);
 /// Serialises writers; readers never take it.
@@ -102,6 +152,39 @@ impl Params {
             .wrapping_add((self.shifted_since_base(cyc) >> self.shift) as u64)
     }
 
+    /// The time at counter value `cyc`, rounded up to a whole ns: once the
+    /// clock reads that, the counter is at `cyc` or past it.
+    #[inline]
+    fn ns_after(&self, cyc: u64) -> u64 {
+        let round_up = (1u128 << self.shift) - 1;
+        let ns = (self.shifted_since_base(cyc) + round_up) >> self.shift;
+        self.base_ns
+            .saturating_add(u64::try_from(ns).unwrap_or(u64::MAX))
+    }
+
+    /// The first counter value at which the clock reads `ns` or more, or the
+    /// anchor for an `ns` before it (`ktime_expiry_to_cycles`).
+    #[inline]
+    fn cycles_at(&self, ns: u64) -> u64 {
+        let Some(delta) = ns.checked_sub(self.base_ns) else {
+            return self.cycle_last;
+        };
+        // `((delta << shift) - base_frac) / mult`, rounded up, in 64 bits:
+        // what is left of `delta` after whole multiples of `mult` is below
+        // 2^32, and so is `base_frac`, as `shift` is at most 32.
+        let mult = u64::from(self.mult);
+        let (whole, rest) = (delta / mult, delta % mult);
+        if whole.leading_zeros() < self.shift {
+            return u64::MAX;
+        }
+        let rest = rest << self.shift;
+        let cycles = match rest.checked_sub(self.base_frac) {
+            Some(rest) => (whole << self.shift).saturating_add(rest.div_ceil(mult)),
+            None => (whole << self.shift).saturating_sub((self.base_frac - rest) / mult),
+        };
+        self.cycle_last.saturating_add(cycles)
+    }
+
     /// The exact anchor at counter value `cyc`: (`base_ns`, `base_frac`).
     /// A timekeeper re-anchored there reads the same time this one does at
     /// every later `cyc`, to the `2^-shift` ns, while its slope is the same.
@@ -128,61 +211,92 @@ fn unsteered() -> Params {
     }
 }
 
-/// Read the snapshot and, inside the same seqlock section, the counter
-/// (Linux reads the clocksource inside `read_seqcount_begin/retry`).
+/// Read the timekeeper and, inside the same seqlock section, `f` (Linux reads
+/// the clocksource inside `read_seqcount_begin/retry`). Any context.
 #[inline]
-pub(crate) fn snapshot_with_now() -> (Params, u64) {
+fn read<T>(f: impl Fn() -> T) -> (Params, T) {
     loop {
         let seq = SEQ.load(Ordering::Acquire);
-        if seq & 1 != 0 {
+        let params = if seq & 1 == 0 {
+            ANCHOR.load()
+        } else if WRITER_CPU.load(Ordering::Relaxed) == narf_lib::percpu::current_cpu() {
+            // An NMI inside `write` on this CPU.
+            ANCHOR_BEFORE.load()
+        } else {
             core::hint::spin_loop();
             continue;
-        }
-        let cycle_last = CYCLE_LAST.load(Ordering::Relaxed);
-        let base_ns = BASE_NS.load(Ordering::Relaxed);
-        let base_frac = BASE_FRAC.load(Ordering::Relaxed);
-        let mult = MULT.load(Ordering::Relaxed);
-        let now = crate::now_cycles();
+        };
+        let value = f();
         fence(Ordering::Acquire);
-        if SEQ.load(Ordering::Relaxed) != seq {
-            continue;
+        if SEQ.load(Ordering::Relaxed) == seq {
+            return (params, value);
         }
-        if mult == 0 {
-            return (unsteered(), now);
-        }
-        let (_, shift) = crate::wall::cyc_to_ns_mult_shift();
-        return (
-            Params {
-                cycle_last,
-                base_ns,
-                base_frac,
-                mult,
-                shift,
-            },
-            now,
-        );
     }
+}
+
+/// Replace the timekeeper with what `f` makes of the present one and the
+/// counter (`timekeeping_update`). IRQ-safe.
+fn write(rate: i64, f: impl FnOnce(&Params, u64) -> Params) {
+    let _w = WRITER.lock();
+    WRITER_CPU.store(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
+    let seq = SEQ.load(Ordering::Relaxed);
+    SEQ.store(seq.wrapping_add(1), Ordering::Release);
+    fence(Ordering::Release);
+    // Read the counter only now: a reader that finished before the odd
+    // store above read it earlier, so the new anchor is not before it.
+    let new = f(&ANCHOR.load(), crate::now_cycles());
+    ANCHOR.store(&new);
+    RATE.store(rate, Ordering::Relaxed);
+    SEQ.store(seq.wrapping_add(2), Ordering::Release);
+    fence(Ordering::Release);
+    ANCHOR_BEFORE.store(&new);
+    WRITER_CPU.store(NO_CPU, Ordering::Release);
+}
+
+/// The timekeeper and the counter, read together.
+#[inline]
+pub(crate) fn snapshot_with_now() -> (Params, u64) {
+    read(crate::now_cycles)
 }
 
 /// The current timekeeper snapshot, for the vDSO.
 pub fn params() -> Params {
-    snapshot_with_now().0
+    read(|| ()).0
 }
 
-/// CLOCK_MONOTONIC as userspace reads it, ns.
+/// CLOCK_MONOTONIC, ns (`ktime_get`). Any context.
 #[inline]
 pub fn monotonic_ns() -> u64 {
     let (p, now) = snapshot_with_now();
     p.ns_at(now)
 }
 
-/// Steered minus counter clock, now, ns: what the steered hrtimer bases add
-/// to the kernel's counter time (the `base->offset` of CLOCK_MONOTONIC as
-/// userspace sees it).
+/// `ktime_expiry_to_cycles`: the first counter value
+/// ([`crate::now_cycles`]) at which CLOCK_MONOTONIC reads `ns` or more at the
+/// present rate. An `ns` that has passed gives a counter value that has.
 #[inline]
-pub fn offset_ns() -> i64 {
-    let (p, now) = snapshot_with_now();
-    p.ns_at(now) as i64 - crate::wall::cycles_to_ns(now) as i64
+pub fn cycles_at(ns: u64) -> u64 {
+    params().cycles_at(ns)
+}
+
+/// The CLOCK_MONOTONIC time, at the present rate, by which the counter has
+/// certainly reached `cyc`.
+#[inline]
+pub fn ns_after(cyc: u64) -> u64 {
+    params().ns_after(cyc)
+}
+
+/// How many counter cycles `ns` of CLOCK_MONOTONIC take at the present rate,
+/// rounded up.
+#[inline]
+pub fn ns_to_cycles(ns: u64) -> u64 {
+    Params {
+        cycle_last: 0,
+        base_ns: 0,
+        base_frac: 0,
+        ..params()
+    }
+    .cycles_at(ns)
 }
 
 /// The rate the steered clock runs at against the counter, ns/s << 32.
@@ -218,33 +332,17 @@ fn mult_for(raw: u32, rate: i64) -> u32 {
 /// here on, clamped to ±11% (`clocksource_max_adjustment`). IRQ-safe.
 pub fn set_rate(rate: i64) {
     let rate = rate.clamp(-MAX_RATE, MAX_RATE);
-    {
-        let _w = WRITER.lock();
-        let seq = SEQ.load(Ordering::Relaxed);
-        SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-        // Read the counter only now: a reader that finished before the odd
-        // store above read it earlier, so the new anchor is not before it.
-        let now = crate::now_cycles();
-        let old = match MULT.load(Ordering::Relaxed) {
-            0 => unsteered(),
-            mult => Params {
-                cycle_last: CYCLE_LAST.load(Ordering::Relaxed),
-                base_ns: BASE_NS.load(Ordering::Relaxed),
-                base_frac: BASE_FRAC.load(Ordering::Relaxed),
-                mult,
-                shift: crate::wall::cyc_to_ns_mult_shift().1,
-            },
-        };
+    write(rate, |old, now| {
         let (base_ns, base_frac) = old.anchor_at(now);
-        let (raw, _) = crate::wall::cyc_to_ns_mult_shift();
-        CYCLE_LAST.store(now, Ordering::Relaxed);
-        BASE_NS.store(base_ns, Ordering::Relaxed);
-        BASE_FRAC.store(base_frac, Ordering::Relaxed);
-        MULT.store(mult_for(raw, rate), Ordering::Relaxed);
-        RATE.store(rate, Ordering::Relaxed);
-        SEQ.store(seq.wrapping_add(2), Ordering::Release);
-    }
+        let (raw, shift) = crate::wall::cyc_to_ns_mult_shift();
+        Params {
+            cycle_last: now,
+            base_ns,
+            base_frac,
+            mult: mult_for(raw, rate),
+            shift,
+        }
+    });
     notify_vsyscall();
 }
 
@@ -252,18 +350,10 @@ pub fn set_rate(rate: i64) {
 /// falls back to the counter clock until the next [`set_rate`]. Only boot
 /// calibration and tests change the scale.
 pub(crate) fn reset_to_counter() {
-    {
-        let _w = WRITER.lock();
-        let seq = SEQ.load(Ordering::Relaxed);
-        SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-        CYCLE_LAST.store(0, Ordering::Relaxed);
-        BASE_NS.store(0, Ordering::Relaxed);
-        BASE_FRAC.store(0, Ordering::Relaxed);
-        MULT.store(0, Ordering::Relaxed);
-        RATE.store(0, Ordering::Relaxed);
-        SEQ.store(seq.wrapping_add(2), Ordering::Release);
-    }
+    write(0, |_, _| Params {
+        mult: 0,
+        ..unsteered()
+    });
     notify_vsyscall();
 }
 
@@ -382,6 +472,12 @@ mod tests {
         smoke_steer_reanchoring_with_a_new_rate_is_continuous
     );
 
+    /// CLOCK_MONOTONIC minus the counter clock, at one counter value.
+    fn offset_ns() -> i64 {
+        let (p, now) = snapshot_with_now();
+        p.ns_at(now) as i64 - crate::cycles_to_ns(now) as i64
+    }
+
     /// The live timekeeper: from the boot state, re-anchoring at rate 0 (the
     /// NTP tick does it every second with no NTP source) leaves CLOCK_MONOTONIC
     /// equal to the counter clock, so `offset_ns` stays exactly 0 read after
@@ -407,4 +503,134 @@ mod tests {
         "time/steer",
         smoke_steer_rate_zero_reanchors_leave_no_offset
     );
+
+    /// `(cycle_last, base_ns, base_frac)` and rates of the conversion tests.
+    fn timekeepers() -> impl Iterator<Item = Params> {
+        const RATES: [i64; 6] = [0, 1, 500_000, -500_000, 110_000_000, -110_000_000];
+        // 1.536 GHz, 4.0 GHz, 62.5 MHz (an aarch64 generic timer) and the
+        // scale before calibration.
+        const SCALES: [(u32, u32); 4] = [(RAW, SHIFT), (1 << 30, 32), (1 << 31, 27), (1, 0)];
+        SCALES.into_iter().flat_map(|(raw, shift)| {
+            RATES.into_iter().map(move |rate| Params {
+                cycle_last: 123_456_789,
+                base_ns: 987_654_321,
+                base_frac: (1 << shift) - 1,
+                mult: mult_for(raw, rate << 32),
+                shift,
+            })
+        })
+    }
+
+    /// A deadline is the first counter value at which the clock reads its
+    /// time, whatever the rate (`ktime_expiry_to_cycles`), and the counter is
+    /// there when the clock reads the time of a counter value.
+    fn smoke_steer_deadline_conversions_are_exact() -> TestResult {
+        const AHEAD: [u64; 9] = [
+            0,
+            1,
+            2,
+            999,
+            1_000_000,
+            1_000_000_007,
+            3_600_000_000_011,
+            31_557_600_000_000_000,
+            1 << 60,
+        ];
+        for p in timekeepers() {
+            for ahead in AHEAD {
+                let ns = p.base_ns + ahead;
+                let cyc = p.cycles_at(ns);
+                if p.ns_at(cyc) < ns {
+                    return TestResult::Fail("the clock has not reached a deadline at its cycle");
+                }
+                if cyc > p.cycle_last && p.ns_at(cyc - 1) >= ns {
+                    return TestResult::Fail("a deadline is later than the clock reaches it");
+                }
+                let cyc = p.cycle_last + ahead;
+                let ns = p.ns_after(cyc);
+                if ns == u64::MAX {
+                    continue; // Centuries of a slow counter: never.
+                }
+                if p.cycles_at(ns) < cyc {
+                    return TestResult::Fail("the counter is not yet at a cycle at its time");
+                }
+                if ns > p.ns_at(cyc) + 1 {
+                    return TestResult::Fail("the time of a cycle is later than need be");
+                }
+            }
+            if p.cycles_at(0) != p.cycle_last || p.cycles_at(p.base_ns - 1) != p.cycle_last {
+                return TestResult::Fail("a time before the anchor is not in the past");
+            }
+            if p.cycles_at(u64::MAX) < p.cycles_at(u64::MAX / 2) {
+                return TestResult::Fail("the end of time wrapped");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("time/steer", smoke_steer_deadline_conversions_are_exact);
+
+    /// An NMI that interrupts a re-anchor on its own CPU reads the clock from
+    /// before it and returns, where it would spin for ever on the seqlock.
+    fn smoke_steer_read_inside_a_write_returns() -> TestResult {
+        crate::ntp::__test_reset();
+        set_rate(250_000 << 32);
+        let (before, was) = (params(), monotonic_ns());
+        let mut inside = (before, 0);
+        write(0, |old, _| {
+            inside = (params(), monotonic_ns());
+            *old
+        });
+        crate::ntp::__test_reset();
+        if inside.0 != before {
+            return TestResult::Fail("a read inside a re-anchor saw half of it");
+        }
+        if !(was..=was + 1_000_000_000).contains(&inside.1) {
+            return TestResult::Fail("a read inside a re-anchor is off the clock");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("time/steer", smoke_steer_read_inside_a_write_returns);
+
+    /// The clocks of the kernel, 10% slow: CLOCK_MONOTONIC and the jiffies
+    /// lose 10 ms in 100 ms of the counter, and `local_clock` none. A
+    /// `Deadline` and a timer expiry given in ns are ns of CLOCK_MONOTONIC.
+    fn smoke_steer_kernel_time_follows_the_rate() -> TestResult {
+        const MS: u64 = 1_000_000;
+        crate::ntp::__test_reset();
+        set_rate(-(100_000_000 << 32));
+        let sample = || {
+            narf_lib::sync::without_interrupts(|| {
+                let raw = crate::local_clock();
+                (raw, monotonic_ns(), crate::timer::jiffies())
+            })
+        };
+        let start = sample();
+        while crate::local_clock() < start.0 + 100 * MS {
+            core::hint::spin_loop();
+        }
+        let end = sample();
+        let span = crate::cycles_to_ns(crate::Deadline::after_ns(90 * MS).remaining_cycles());
+        let expiry = monotonic_ns() + 90 * MS;
+        let ahead = crate::hrtimer::ns_to_deadline_cycles(expiry) - crate::now_cycles();
+        let ahead = crate::cycles_to_ns(ahead);
+        crate::ntp::__test_reset();
+
+        let raw = end.0 - start.0;
+        let lost = raw.saturating_sub(end.1 - start.1);
+        // A timer interrupt between two reads, or a slow virtual counter.
+        if lost.abs_diff(raw / 10) > 2 * MS {
+            return TestResult::Fail("CLOCK_MONOTONIC does not run at the steered rate");
+        }
+        if (end.2 - start.2).abs_diff((end.1 - start.1) / MS) > 1 {
+            return TestResult::Fail("jiffies do not count CLOCK_MONOTONIC");
+        }
+        if !(98 * MS..=100 * MS + 1).contains(&span) {
+            return TestResult::Fail("a Deadline is not in CLOCK_MONOTONIC time");
+        }
+        if !(98 * MS..=100 * MS + 1).contains(&ahead) {
+            return TestResult::Fail("an hrtimer's event is not in CLOCK_MONOTONIC time");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("time/steer", smoke_steer_kernel_time_follows_the_rate);
 }

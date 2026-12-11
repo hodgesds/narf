@@ -5,11 +5,8 @@
 //! High-resolution timers — Linux `kernel/time/hrtimer.c`.
 //!
 //! Every CPU owns an [`HrTimerCpuBase`] (`struct hrtimer_cpu_base`) with
-//! ten clock bases (`HRTIMER_MAX_CLOCK_BASES`): MONOTONIC, REALTIME,
-//! BOOTTIME, TAI and MONOTONIC_STEERED, each in a hard-IRQ and a `_SOFT`
-//! variant. MONOTONIC is the kernel's counter clock; MONOTONIC_STEERED is
-//! CLOCK_MONOTONIC as programs read it (`crate::steer`), which Linux needs
-//! no base of its own for because its kernel runs on the steered clock too. Each clock
+//! eight clock bases (`HRTIMER_MAX_CLOCK_BASES`): MONOTONIC, REALTIME,
+//! BOOTTIME and TAI, each in a hard-IRQ and a `_SOFT` variant. Each clock
 //! base is a [`TimerQueueHead`] — a red-black tree ordered by expiry with the
 //! earliest node cached — of intrusive [`HrTimer`] nodes. Nothing on these
 //! paths allocates, frees, or has a capacity limit: a timer is linked through
@@ -42,10 +39,14 @@
 //!   `_SOFT` base and woken from the executor.
 //!
 //! Time unit: nanoseconds of the timer's clock (`ktime_t`). MONOTONIC is
-//! [`crate::monotonic_ns`]; REALTIME and TAI are MONOTONIC plus the wall
-//! offset (TAI adds the NTP TAI offset); BOOTTIME is MONOTONIC plus the time
-//! spent suspended (`offs_boot`). The clockevent hook takes monotonic counter
-//! cycles; a clockevent that compares against the raw counter converts.
+//! [`crate::monotonic_ns`], the NTP-steered clock; REALTIME and TAI are
+//! MONOTONIC plus the wall offset (TAI adds the NTP TAI offset); BOOTTIME is
+//! MONOTONIC plus the time spent suspended (`offs_boot`). The clockevent hook
+//! takes monotonic counter cycles ([`ns_to_deadline_cycles`], Linux
+//! `ktime_expiry_to_cycles`); a clockevent that compares against the raw
+//! counter converts. A later change of the NTP rate does not re-program it, as
+//! in Linux: the interrupt finds the timer not due and programs the rest, or is
+//! late by what the rate changed.
 //!
 //! Lock order: a CPU base lock is never held while another CPU base lock is
 //! taken (`switch_hrtimer_base` releases the old base before it locks the new
@@ -79,23 +80,18 @@ pub const KTIME_MAX: Ktime = u64::MAX;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ClockId {
-    /// The kernel's counter clock ([`crate::monotonic_ns`]): kernel timers
-    /// and every deadline derived from `Instant`.
+    /// CLOCK_MONOTONIC ([`crate::monotonic_ns`]).
     Monotonic = 0,
     Realtime = 1,
     Boottime = 2,
     Tai = 3,
-    /// CLOCK_MONOTONIC as userspace reads it: the NTP-steered clock
-    /// ([`crate::steer::monotonic_ns`]). Timers whose expiry a program
-    /// gave in CLOCK_MONOTONIC (timerfd, POSIX timers) run here.
-    MonotonicSteered = 4,
 }
 
-/// `HRTIMER_MAX_CLOCK_BASES`: five clocks, hard and soft.
-pub const HRTIMER_MAX_CLOCK_BASES: usize = 10;
-const HRTIMER_BASE_SOFT: usize = 5;
-const HRTIMER_ACTIVE_HARD: u16 = 0x01f;
-const HRTIMER_ACTIVE_SOFT: u16 = 0x3e0;
+/// `HRTIMER_MAX_CLOCK_BASES`: four clocks, hard and soft.
+pub const HRTIMER_MAX_CLOCK_BASES: usize = 8;
+const HRTIMER_BASE_SOFT: usize = 4;
+const HRTIMER_ACTIVE_HARD: u16 = 0x0f;
+const HRTIMER_ACTIVE_SOFT: u16 = 0xf0;
 
 /// `enum hrtimer_mode`, as bit flags.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -222,8 +218,7 @@ impl HrTimer {
             0 => ClockId::Monotonic,
             1 => ClockId::Realtime,
             2 => ClockId::Boottime,
-            3 => ClockId::Tai,
-            _ => ClockId::MonotonicSteered,
+            _ => ClockId::Tai,
         }
     }
 
@@ -481,15 +476,15 @@ fn tick_program_event(deadline_ns: Ktime) {
     f(ns_to_deadline_cycles(deadline_ns));
 }
 
-/// Monotonic cycle count at which `ns` of monotonic time has certainly
-/// passed. Clockevents that compare against the raw counter convert with
-/// [`crate::mono_to_raw_cycles`].
+/// `ktime_expiry_to_cycles`: the monotonic cycle count at which
+/// CLOCK_MONOTONIC reads `ns` or more, at its present rate. Clockevents that
+/// compare against the raw counter convert with [`crate::mono_to_raw_cycles`].
 #[inline]
 pub fn ns_to_deadline_cycles(ns: Ktime) -> u64 {
     if ns == KTIME_MAX {
         return u64::MAX;
     }
-    crate::ns_to_cycles(ns).saturating_add(1)
+    crate::steer::cycles_at(ns)
 }
 
 fn remote_kick(cpu: u32) {
@@ -532,22 +527,13 @@ pub fn tai_offset_secs() -> i32 {
     TAI_OFFSET_SECS.load(Ordering::Acquire)
 }
 
-/// `base->offset`: base clock minus monotonic, in ns. MONOTONIC is the
-/// kernel's counter clock; MONOTONIC_STEERED is the NTP-steered clock
-/// (`crate::steer`), and REALTIME, BOOTTIME and TAI are it plus their
-/// offsets, so their offset carries the steered clock's lead over the
-/// counter clock — which moves with the rate, and is why expiry re-checks
-/// each base against its own clock.
+/// `base->offset`: base clock minus CLOCK_MONOTONIC, in ns.
 #[inline]
 fn base_offset(index: usize) -> i64 {
-    let steered = crate::steer::offset_ns;
     match index % HRTIMER_BASE_SOFT {
-        1 => steered().saturating_add(crate::wall_offset_ns()),
-        2 => steered().saturating_add(crate::boot_offset_ns() as i64),
-        3 => steered()
-            .saturating_add(crate::wall_offset_ns())
-            .saturating_add(i64::from(tai_offset_secs()) * 1_000_000_000),
-        4 => steered(),
+        1 => crate::wall_offset_ns(),
+        2 => crate::boot_offset_ns() as i64,
+        3 => crate::wall_offset_ns().saturating_add(i64::from(tai_offset_secs()) * 1_000_000_000),
         _ => 0,
     }
 }

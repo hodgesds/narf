@@ -120,7 +120,7 @@ fn arm_park_timer_on(
 /// `expires_ns` on `clock` (`clock_nanosleep`, `FUTEX_CLOCK_REALTIME` waits).
 /// The park then runs its timer on that clock's base, so a step of the clock
 /// (`clock_was_set`) moves it, as in Linux. [`ClockId::Monotonic`] is the
-/// clock of every park deadline, and nothing moves it.
+/// clock of every other park deadline, and no step moves it.
 ///
 /// [`ClockId::Monotonic`]: narf_scheduler::narf_time::hrtimer::ClockId::Monotonic
 pub(crate) fn note_clock_park(
@@ -149,21 +149,15 @@ fn park_timer_target(
     park_timer_target_at(uc, deadline, |clock| clock_base_offset(clock as usize))
 }
 
-/// [`park_timer_target`] with each clock's lead over the kernel's counter
-/// clock given in ns, so that an expiry's counter-clock deadline is `expiry -
-/// lead`.
+/// [`park_timer_target`] with each clock's lead over CLOCK_MONOTONIC given in
+/// ns, so that an expiry's monotonic deadline is `expiry - lead`.
 fn park_timer_target_at(
     uc: &UserTaskCtx,
     deadline: u64,
     lead: impl Fn(narf_scheduler::narf_time::hrtimer::ClockId) -> i64,
 ) -> (narf_scheduler::narf_time::hrtimer::ClockId, u64, u64) {
     use narf_scheduler::narf_time::hrtimer::ClockId;
-    const CLOCKS: [ClockId; 4] = [
-        ClockId::Realtime,
-        ClockId::Boottime,
-        ClockId::Tai,
-        ClockId::MonotonicSteered,
-    ];
+    const CLOCKS: [ClockId; 3] = [ClockId::Realtime, ClockId::Boottime, ClockId::Tai];
     let stored = uc.sleep_clock.load(Ordering::Acquire);
     let clock = CLOCKS.into_iter().find(|&clock| clock as u32 == stored);
     let expires = uc.sleep_clock_expires_ns.load(Ordering::Acquire);
@@ -1577,23 +1571,13 @@ mod realtime_park_tests {
     /// Linux's hrtimer sleeper on that base does. A monotonic park is untouched
     /// by any.
     ///
-    /// The exact checks give each clock's lead explicitly. The live lead
-    /// includes the NTP-steered clock's offset from the counter, which is not
-    /// constant between two reads: the steered clock is re-anchored every
-    /// second and rounds to whole nanoseconds, and a slew moves it. The test
-    /// used to compare two live reads for equality and failed whenever they
-    /// differed by a nanosecond.
+    /// The exact checks give each clock's lead explicitly.
     fn smoke_realtime_park_follows_clock_step() -> TestResult {
         const STEP: i64 = 5_000_000_000;
         let uc = UserTaskCtx::new();
         let now = narf_scheduler::narf_time::monotonic_ns();
         let lead = |clock: ClockId| 1_000_000_000_000 * (clock as i64);
-        for clock in [
-            ClockId::Realtime,
-            ClockId::Boottime,
-            ClockId::Tai,
-            ClockId::MonotonicSteered,
-        ] {
+        for clock in [ClockId::Realtime, ClockId::Boottime, ClockId::Tai] {
             let mono = now + 60_000_000_000;
             let expires = mono + lead(clock) as u64;
             note_clock_park(&uc, clock, mono, expires);
@@ -1627,8 +1611,7 @@ mod realtime_park_tests {
         }
 
         // The live path reads the wall offset a settimeofday sets: a +5 s
-        // step moves the park 5 s nearer (give or take what the steered
-        // clock moved between the reads — well under a millisecond).
+        // step moves the park 5 s nearer.
         let mono = now + 60_000_000_000;
         let realtime = mono.saturating_add_signed(clock_base_offset(ClockId::Realtime as usize));
         note_clock_park(&uc, ClockId::Realtime, mono, realtime);
@@ -1644,7 +1627,7 @@ mod realtime_park_tests {
             || after.0 != ClockId::Realtime
             || after.1 != realtime
             || stored != after.2
-            || (moved - i128::from(STEP)).abs() > 1_000_000
+            || moved != i128::from(STEP)
         {
             return TestResult::Fail("a settimeofday step did not move a live REALTIME park");
         }
@@ -2026,16 +2009,7 @@ fn park_should_block(
             // deadline; infinite parks with a durable condition arm no timer and
             // rely purely on their io/futex/signal/per-fd Readiness waker.
             //
-            // The wheel deadline is ABSOLUTE TSC cycles compared against
-            // `now_cycles()` in `fire_due`. `deadline`/`now` are absolute
-            // monotonic NANOSECONDS (from `monotonic_ns()` = `cycles_to_ns`).
-            // Convert with `ns_to_cycles` — the PRECISE mult-shift inverse of
-            // that `cycles_to_ns` — NOT `* cycles_per_ns()`: the latter is a
-            // truncated-integer rate that rounds the wrong way, putting the
-            // deadline far in the future so a pure-deadline park (a blocking
-            // `accept()` with no io/futex waker) NEVER fires and the task
-            // strands. This only bit the own-stack park path; the longjmp
-            // `UserTaskFuture::poll` already used `ns_to_cycles`.
+            // `deadline` is on the hrtimer's clock, CLOCK_MONOTONIC.
             // No lost-wake backstop: an infinite `net_io_wait` park now arms NO
             // fallback timer because its check→register race is closed above
             // (targeted latch + generation compare / epoll ready-list re-check).
@@ -2140,8 +2114,6 @@ fn park_should_block(
         // THIS non-durable mechanism. NOTE: this is NOT the task #32 poll/ppoll
         // backstop (deleted): that guarded per-fd `Readiness` parks, which are
         // now durable; the byte-waker slot is not, so its net stays.
-        // Convert via `ns_to_cycles` (precise inverse of `cycles_to_ns`), NOT
-        // `* cycles_per_ns()` — see the deadline-park note above.
         // A coarse backstop that is almost always cancelled by the byte
         // arriving first: a timer-wheel timeout (`schedule_timeout`), not an
         // hrtimer, as Linux uses for such waits. Not deferrable: it exists

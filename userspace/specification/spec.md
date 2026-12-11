@@ -1650,22 +1650,20 @@ security boundary.
 CPU clocks. Coarse clocks currently use the precise source; CPU clocks use the
 calling task's accumulated user and kernel accounting. CLOCK_MONOTONIC,
 CLOCK_BOOTTIME and CLOCK_REALTIME are the NTP-steered clock
-(`narf_time::steer::monotonic_ns`, plus `offs_boot` or the wall offset) and
+(`narf_time::monotonic_ns`, plus `offs_boot` or the wall offset) and
 follow `adjtimex`'s frequency and slews; CLOCK_MONOTONIC_RAW is the counter
-clock (`narf_time::monotonic_ns`) and never does, as Linux's `tkr_raw`.
+clock (`narf_time::local_clock`) and never does, as Linux's `tkr_raw`. perf
+timestamps and `time_enabled` / `time_running` are in `local_clock` too.
 CLOCK_TAI is CLOCK_REALTIME plus the offset that `ADJ_TAI` sets.
-`clock_settime` and `settimeofday` set the wall offset against the steered
-clock. timerfds and POSIX timers on CLOCK_MONOTONIC run on the
-MONOTONIC_STEERED hrtimer base. So does an absolute CLOCK_MONOTONIC
-`clock_nanosleep`, and one on CLOCK_REALTIME, CLOCK_BOOTTIME or CLOCK_TAI on
-that clock's base (`user_task::note_clock_park`): a step of the clock moves it,
-and its deadline on the kernel's counter clock is derived again after every
-wake, so it never ends before the clock the program reads gets there. A relative
-sleep on CLOCK_BOOTTIME or CLOCK_TAI is one to that clock's time at the call
-plus the request; one on CLOCK_REALTIME or CLOCK_MONOTONIC runs on the counter
-clock, which no step moves. A futex timeout on CLOCK_MONOTONIC is converted to
-the counter clock once (`steer::offset_ns`), so it may end up to the NTP rate
-times its length early or late. The vDSO's vvar page
+`clock_settime` and `settimeofday` set the wall offset against CLOCK_MONOTONIC.
+Every timer and every timeout (sleeps, futex, poll, select, epoll, timerfd, POSIX
+timers, ITIMER_REAL, `sigtimedwait`, sockets) runs on an hrtimer, whose clocks
+are those programs read. An absolute `clock_nanosleep` on CLOCK_REALTIME,
+CLOCK_BOOTTIME or CLOCK_TAI is on that clock's base
+(`user_task::note_clock_park`): a step of the clock moves it, and its monotonic
+deadline is derived again after every wake. A relative sleep on CLOCK_BOOTTIME or
+CLOCK_TAI is one to that clock's time at the call plus the request; one on
+CLOCK_REALTIME is on CLOCK_MONOTONIC, which no step moves. The vDSO's vvar page
 publishes the steered timekeeper — `mult`/`shift` (16/20), `cycle_last`
 (40), `base_ns` (48), `base_frac` (64, the sub-nanosecond rest of `base_ns`
 in `2^-shift` ns, Linux's shifted `xtime_nsec`) — and the counter's

@@ -5580,8 +5580,9 @@ fn init_hpet_and_calibrate_tsc() {
         // `[    0.000000]` until `sched_clock` is up). Installing before
         // calibration would stamp early records in raw TSC cycles, which
         // are larger than — and so out of order with — the ns that
-        // follow.
-        console::klog::set_clock(narf_time::monotonic_ns);
+        // follow. `local_clock`, as printk: a record may come from an NMI or
+        // a panic, and NTP must not steer it.
+        console::klog::set_clock(narf_time::local_clock);
         let _ = writeln!(
             console::Writer,
             "  tsc: calibrated to {} MHz ({} cyc/ns) via {}",
@@ -5620,9 +5621,7 @@ fn run_async_demo() -> ! {
             console::Writer,
             "  gic: generic timer started, IRQs unmasked"
         );
-        // aarch64 runs `monotonic_ns` in generic-timer ticks (no
-        // calibration step yet); it is still CLOCK_MONOTONIC's clock.
-        console::klog::set_clock(narf_time::monotonic_ns);
+        console::klog::set_clock(narf_time::local_clock);
     }
 
     // Stage 2 Barrier: LAPIC timer IRQs are now live. `init_bsp`

@@ -658,8 +658,7 @@ fn clock_base_of(clockid: i32) -> ClockId {
         CLOCKID_REALTIME | CLOCKID_REALTIME_ALARM => ClockId::Realtime,
         CLOCKID_BOOTTIME | CLOCKID_BOOTTIME_ALARM => ClockId::Boottime,
         CLOCKID_TAI => ClockId::Tai,
-        // CLOCK_MONOTONIC as the program reads it: NTP-steered.
-        _ => ClockId::MonotonicSteered,
+        _ => ClockId::Monotonic,
     }
 }
 
@@ -1831,7 +1830,7 @@ fn nanosleep_common(
     // POSIX: setting CLOCK_REALTIME does not move a relative sleep on it
     // (`hrtimer_setup` takes CLOCK_MONOTONIC instead).
     let clock = match clock {
-        ClockId::Realtime | ClockId::MonotonicSteered if !absolute => ClockId::Monotonic,
+        ClockId::Realtime if !absolute => ClockId::Monotonic,
         clock => clock,
     };
     let expires = match (absolute, request.take_restart()) {

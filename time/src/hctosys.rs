@@ -89,13 +89,13 @@ fn valid_time(read: Result<i64, i32>) -> Result<i64, i32> {
 }
 
 /// `do_settimeofday64`: `-EINVAL` past `TIME_SETTOD_SEC_MAX`, else the
-/// wall clock (the steered clock plus the offset) reads `secs.nsec` now.
+/// wall clock (CLOCK_MONOTONIC plus the offset) reads `secs.nsec` now.
 fn do_settimeofday(secs: i64, nsec: i64) -> i32 {
     if !(0..TIME_SETTOD_SEC_MAX).contains(&secs) || !(0..NSEC_PER_SEC).contains(&nsec) {
         return -EINVAL;
     }
     let target = i128::from(secs) * i128::from(NSEC_PER_SEC) + i128::from(nsec);
-    let mono = i128::from(crate::steer::monotonic_ns());
+    let mono = i128::from(crate::monotonic_ns());
     // In range: `target` is below `i64::MAX` and `mono` is not negative.
     crate::wall::set_wall_offset_uncapped((target - mono) as i64);
     0

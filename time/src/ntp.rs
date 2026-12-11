@@ -808,7 +808,7 @@ pub fn tick_second() {
 // never ran, so an `adjtime(3)` offset or an NTP phase was never slewed in
 // and `time_maxerror` never grew. A whole-second hrtimer runs it everywhere.
 
-/// Fires on each whole second of the counter clock.
+/// Fires on each whole second of CLOCK_MONOTONIC.
 static SECOND_TIMER: crate::hrtimer::HrTimer = crate::hrtimer::HrTimer::new(
     second_timer_fired,
     crate::hrtimer::ClockId::Monotonic,
@@ -833,7 +833,7 @@ fn second_timer_fired(timer: &crate::hrtimer::HrTimer) -> crate::hrtimer::Hrtime
 }
 
 /// Start the per-second discipline step at the next whole second of the
-/// counter clock. Idempotent. Needs calibrated clocks and a context that
+/// CLOCK_MONOTONIC. Idempotent. Needs calibrated clocks and a context that
 /// may allocate (the CPU's hrtimer base is created on first use); boot
 /// starts it from an initcall.
 pub fn start_second_timer() {

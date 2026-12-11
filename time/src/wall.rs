@@ -183,11 +183,11 @@ pub fn __test_ns_to_cyc_for_hz(hz: u64, ns: u64) -> u64 {
 
 /// The calibrated cycles→ns fixed-point pair `(mult, shift)` such that
 /// `ns = (cyc * mult) >> shift` — the exact conversion [`cycles_to_ns`] and
-/// hence [`monotonic_ns`] use. Published into the vDSO vvar page so the
-/// vDSO's `CLOCK_MONOTONIC` matches the kernel timebase bit-for-bit instead
-/// of the lossy truncated `cyc / cycles_per_ns` (which diverges ~10–20% on a
-/// non-integer-GHz TSC and breaks `TFD_TIMER_ABSTIME` timerfds armed from a
-/// vDSO clock read).
+/// hence [`local_clock`] use, and what the NTP rate scales
+/// ([`crate::steer`]). Published into the vDSO vvar page so the
+/// vDSO's `CLOCK_MONOTONIC_RAW` matches the kernel timebase bit-for-bit
+/// instead of the lossy truncated `cyc / cycles_per_ns` (which diverges
+/// ~10–20% on a non-integer-GHz TSC).
 #[inline]
 pub fn cyc_to_ns_mult_shift() -> (u32, u32) {
     (
@@ -275,10 +275,8 @@ pub fn wall_offset_ns() -> i64 {
 /// Add `delta_ns` to the monotonic→wall offset — step or slew the wall
 /// clock without touching monotonic time.
 ///
-/// This is the NTP discipline loop's actuator (`narf_time::ntp::tick_second`
-/// folds each second's phase chunk in here, and `ntp::apply_sample` folds a
-/// step in here): NARF has no timekeeper multiplier to steer, so the wall
-/// offset is where phase corrections land. Atomic, so it is safe from the
+/// `ntp::apply_sample` folds a step in here; a slew goes through the rate
+/// ([`crate::steer::set_rate`]). Atomic, so it is safe from the
 /// tick handler's IRQ context as well as from syscall context.
 pub fn adjust_wall_offset_ns(delta_ns: i64) {
     if delta_ns != 0 {
@@ -334,11 +332,19 @@ pub fn cycles_per_ns() -> u32 {
     CYCLES_PER_NS.load(Ordering::Relaxed).max(1)
 }
 
-/// Current monotonic-ns since boot. Uses the calibrated mult/shift
-/// fixed-point scale (exact to <1 ppm) rather than the old lossy
-/// integer division.
+/// CLOCK_MONOTONIC in ns (Linux `ktime_get`): the NTP-steered clock
+/// ([`crate::steer`]). Any context, NMI included.
 #[inline]
 pub fn monotonic_ns() -> u64 {
+    crate::steer::monotonic_ns()
+}
+
+/// The counter in ns at its calibrated rate, which NTP does not steer (Linux
+/// `local_clock`, and CLOCK_MONOTONIC_RAW): for the log, perf and whatever
+/// else must not depend on the timekeeper. It drifts away from
+/// [`monotonic_ns`]; never compare the two. Any context, NMI included.
+#[inline]
+pub fn local_clock() -> u64 {
     cycles_to_ns(now_cycles())
 }
 

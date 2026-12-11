@@ -3114,7 +3114,7 @@ fn smoke_abi_time_ntp_frequency_steers_monotonic_not_raw() -> TestResult {
             call(Syscall::Adjtimex.raw(), a0(tx.as_mut_ptr() as u64))
         };
         let raw = || clock_gettime_ns(CLOCK_MONOTONIC_RAW);
-        let kernel = || Some(i128::from(narf_scheduler::narf_time::monotonic_ns()));
+        let kernel = || Some(i128::from(narf_scheduler::narf_time::local_clock()));
         if set_freq(500 << 16).is_none() {
             return Err("adjtimex(ADJ_FREQUENCY) failed");
         }
@@ -3175,4 +3175,94 @@ fn smoke_abi_time_ntp_frequency_steers_monotonic_not_raw() -> TestResult {
 kernel_test_in!(
     "syscall_abi/clock-steer",
     smoke_abi_time_ntp_frequency_steers_monotonic_not_raw
+);
+
+/// Every wait takes its time of CLOCK_MONOTONIC, whatever rate NTP gives that
+/// clock: all Linux hrtimers run on `ktime_get`. NARF measured relative sleeps,
+/// ITIMER_REAL and the timeouts of `poll` and `futex` with the counter, so that
+/// with the clock 10% slow they ended when a tenth of their time was left.
+fn smoke_abi_time_waits_follow_the_steered_clock() -> TestResult {
+    const NAP: u64 = 20_000_000;
+    const LIMIT: u64 = 10_000_000_000;
+    let nap = [0u64, NAP];
+    let one_shot = [0u64, 0, 0, NAP];
+    let set_tick = |usec: u64| {
+        let mut tx = [0u64; TX_WORDS];
+        tx[TX_MODES] = ADJ_TICK;
+        tx[TX_TICK] = usec;
+        call(Syscall::Adjtimex.raw(), a0(tx.as_mut_ptr() as u64)).is_some_and(|ret| ret >= 0)
+    };
+    let sleep = |clock: u64| {
+        let args = a3(clock, 0, nap.as_ptr() as u64, 0);
+        call(Syscall::ClockNanosleep.raw(), args) == Some(0)
+    };
+    let timer = || {
+        let Ok(id) = make_timer() else { return false };
+        let args = a3(id, 0, one_shot.as_ptr() as u64, 0);
+        call(Syscall::TimerSettime.raw(), args) == Some(0)
+            && let_timers_run(LIMIT, timer_signal_pending)
+            && take_timer_signal()
+    };
+    let timerfd = || {
+        let Ok(fd) = make_timerfd() else { return false };
+        let args = a3(fd, 0, one_shot.as_ptr() as u64, 0);
+        let mut pollfd = [fd as u32, 1]; // POLLIN
+        let pollfd = pollfd.as_mut_ptr() as u64;
+        call(Syscall::TimerfdSettime.raw(), args) == Some(0)
+            && let_timers_run(LIMIT, || {
+                call(Syscall::Poll.raw(), a2(pollfd, 1, 0)) == Some(1)
+            })
+    };
+    let itimer_real = || {
+        let new = [0u64, 0, 0, NAP / 1000];
+        call(Syscall::Setitimer.raw(), a2(0, new.as_ptr() as u64, 0)) == Some(0)
+            && let_timers_run(LIMIT, timer_signal_pending)
+            && take_timer_signal()
+    };
+    with_setup(|| {
+        let waits: [(&dyn Fn() -> bool, &str); 7] = [
+            (
+                &|| sleep(CLOCK_MONOTONIC),
+                "clock_nanosleep(CLOCK_MONOTONIC)",
+            ),
+            (&|| sleep(CLOCK_REALTIME), "clock_nanosleep(CLOCK_REALTIME)"),
+            (&|| sleep(CLOCK_BOOTTIME), "clock_nanosleep(CLOCK_BOOTTIME)"),
+            (
+                &|| call(Syscall::Poll.raw(), a2(0, 0, NAP / 1_000_000)) == Some(0),
+                "poll",
+            ),
+            (&timer, "timer_settime"),
+            (&timerfd, "timerfd_settime"),
+            (&itimer_real, "setitimer(ITIMER_REAL)"),
+        ];
+        if !set_tick(9_000) {
+            return Err("adjtimex(ADJ_TICK) failed");
+        }
+        let mut bad = None;
+        for (wait, what) in waits {
+            let now = || clock_gettime_ns(CLOCK_MONOTONIC).unwrap_or(0);
+            let start = now();
+            let waited = wait();
+            let took = now() - start;
+            if !waited || took < i128::from(NAP) {
+                bad = Some((what, waited, took));
+                break;
+            }
+        }
+        if !set_tick(DEFAULT_TICK_USEC as u64) {
+            return Err("restoring the tick failed");
+        }
+        let Some((what, waited, took)) = bad else {
+            return Ok(());
+        };
+        let msg = alloc::format!(
+            "{what}: {} after {took} of {NAP} ns of CLOCK_MONOTONIC",
+            if waited { "ended" } else { "failed" }
+        );
+        Err(alloc::boxed::Box::leak(msg.into_boxed_str()))
+    })
+}
+kernel_test_in!(
+    "syscall_abi/clock-steer",
+    smoke_abi_time_waits_follow_the_steered_clock
 );

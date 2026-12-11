@@ -12553,11 +12553,7 @@ fn futex_timeout_deadline(
         return Ok(Some(monotonic_now.saturating_add(requested)));
     }
     if !realtime {
-        // An absolute CLOCK_MONOTONIC timeout is in the steered clock the
-        // program reads; the wait runs on the kernel's counter clock.
-        let lead = i128::from(narf_scheduler::narf_time::steer::offset_ns());
-        let deadline = (i128::from(requested) - lead).clamp(0, i128::from(u64::MAX)) as u64;
-        return Ok(Some(deadline));
+        return Ok(Some(requested));
     }
     let wall_now = narf_scheduler::narf_time::now_wall().as_nanos();
     let remaining = i128::from(requested).saturating_sub(wall_now);
