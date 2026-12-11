@@ -849,6 +849,81 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         result
     }
 
+    /// Resolve one folio's device segments under `inode_update_lock`
+    /// (Linux `mpage_writepages`' `get_block` walk, minus allocation):
+    /// the size snapshot and every physical block the folio's bytes
+    /// inside EOF land on. `None` means a mapped folio covers a hole,
+    /// so writing it allocates — metadata, which stays under the lock
+    /// in [`Self::write_folio`]. `Some` segments are pure data: the
+    /// blocks are already owned by this inode, nothing is persisted,
+    /// and [`Self::write_planned`] may run with no volume lock held.
+    async fn plan_folio(
+        &self,
+        folio: &WritebackFolio,
+    ) -> Result<Option<Vec<(u64, usize, usize, usize)>>, FsError> {
+        let inode = self.load_inode().await?;
+        let size = inode.size;
+        let bs = self.volume.block_size() as u64;
+        let mut segments = Vec::new();
+        for index in 0..folio.pages() {
+            let page = folio.page() + index as u64;
+            let page_start = page * PAGE_SIZE as u64;
+            if page_start >= size {
+                break; // wholly past EOF: nothing of it is file data
+            }
+            let hi = (size - page_start).min(PAGE_SIZE as u64);
+            let mut pos = page_start;
+            let end = page_start + hi;
+            while pos < end {
+                let logical = pos / bs;
+                let block_start = logical * bs;
+                let seg_lo = block_start.max(page_start);
+                let seg_hi = (block_start + bs).min(page_start + PAGE_SIZE as u64);
+                let phys = self.volume.map_block(&inode, logical).await?;
+                if phys == 0 {
+                    if folio.mapped() {
+                        return Ok(None);
+                    }
+                    // An unmapped hole under bytes `write(2)` dirtied
+                    // cannot happen (the write allocated); a hole here
+                    // is skipped, as `write_file_page` skips it.
+                } else {
+                    segments.push((
+                        phys * bs + (seg_lo - block_start),
+                        index,
+                        (seg_lo - page_start) as usize,
+                        (seg_hi - seg_lo) as usize,
+                    ));
+                }
+                pos = seg_hi;
+            }
+        }
+        Ok(Some(segments))
+    }
+
+    /// Write a planned folio's segments to the device with no volume
+    /// lock held. The folio is under writeback throughout, which is
+    /// what keeps its blocks owned: every path that frees blocks
+    /// (truncate, punch, zero, shift) writes-and-waits the range
+    /// first — the locked pass waits on this folio — and orphan
+    /// eviction cannot free under a live node, which writeback holds
+    /// through its ops `Arc`. A journal commit that references these
+    /// blocks finds the inode on its ordered list and waits the same
+    /// way. Bytes may change under us (`write(2)` re-dirties the
+    /// folio; Linux has no stable pages either).
+    async fn write_planned(
+        &self,
+        folio: &WritebackFolio,
+        segments: &[(u64, usize, usize, usize)],
+    ) -> Result<(), FsError> {
+        for &(byte_off, index, in_page, len) in segments {
+            let mut bytes = vec![0u8; len];
+            folio.folio(index).read(in_page, &mut bytes);
+            self.volume.write_data_range(byte_off, &bytes).await?;
+        }
+        Ok(())
+    }
+
     /// One run of `write(2)`: see [`FileOps::write`].
     async fn write_run(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
         let _update = self.volume.lock_inode_updates().await;
@@ -1011,23 +1086,41 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
 
 impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
     /// `ext2_writepages` / `ext4_writepages`: write the dirty folios `wbc`
-    /// asks for. Each folio is written under one hold of the volume's update
-    /// lock, taken before the folio leaves the dirty state: the lock is what
-    /// keeps the inode's block map still while it is read (and, under a
-    /// mapped folio, grown), and with it held nothing of this volume is
-    /// under writeback — so truncate, hole punching and the journal's
-    /// commit, which all hold it, never see a folio whose write is in
-    /// flight. Releasing it between folios lets writers in.
+    /// asks for. Linux holds neither `i_rwsem` nor a filesystem lock
+    /// across writeback data I/O (`Documentation/filesystems/locking.rst`:
+    /// `->writepages` takes neither), and neither does this: the volume
+    /// update lock — also the jbd2 handle — is held only to take the
+    /// folio out of the dirty state and resolve its blocks
+    /// ([`Ext2Node::plan_folio`]), then released for the device writes
+    /// ([`Ext2Node::write_planned`]). A mapped folio over a hole still
+    /// allocates, which is metadata: that folio alone is written whole
+    /// under the lock ([`Ext2Node::write_folio`]).
     fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let mut iter = self.mapping.writeback_iter();
             let mut error = Ok(());
             loop {
-                let _update = self.volume.lock_inode_updates().await;
-                let Some(folio) = iter.next(wbc, &mut error).await else {
-                    return error;
+                let planned = {
+                    let _update = self.volume.lock_inode_updates().await;
+                    let Some(folio) = iter.next(wbc, &mut error).await else {
+                        return error;
+                    };
+                    match self.plan_folio(&folio).await {
+                        Ok(Some(segments)) => (folio, segments),
+                        Ok(None) => {
+                            error = self.write_folio(&folio).await;
+                            folio.end(error);
+                            continue;
+                        }
+                        Err(failed) => {
+                            error = Err(failed);
+                            folio.end(error);
+                            continue;
+                        }
+                    }
                 };
-                error = self.write_folio(&folio).await;
+                let (folio, segments) = planned;
+                error = self.write_planned(&folio, &segments).await;
                 folio.end(error);
             }
         })
@@ -1041,6 +1134,11 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
     /// fault context cannot persist itself (see `note_mapped_store`).
     fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            // Metadata only, so the jbd2 handle applies: without it this
+            // whole-inode write races the running transaction's
+            // read-modify-write of the inode-table block against a
+            // concurrent metadata operation.
+            let _update = self.volume.lock_inode_updates().await;
             let inode = self.load_inode().await?;
             self.volume.write_inode(self.inode_no, &inode).await
         })
@@ -1379,7 +1477,23 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 return Err(FsError::FileTooLarge);
             }
             let new_size = len;
-            let _update = self.volume.lock_inode_updates().await;
+            // A folio under writeback past the new EOF (or holding it)
+            // is writing to blocks this truncate is about to free or
+            // zero: wait for it outside the lock, then re-check under
+            // the lock — writeback takes the lock to start a folio, so
+            // none can start once the check passes. Linux waits on the
+            // folio lock in `truncate_pagecache` the same way.
+            let first_wait_page = len / PAGE_SIZE as u64;
+            let _update = loop {
+                self.mapping
+                    .wait_writeback_range(first_wait_page, u64::MAX)
+                    .await;
+                let guard = self.volume.lock_inode_updates().await;
+                if !self.mapping.writeback_in_range(first_wait_page, u64::MAX) {
+                    break guard;
+                }
+                drop(guard);
+            };
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.volume.read_inode(inode_no).await?;
             if inode.is_dir() || inode.is_socket() {
@@ -1439,6 +1553,9 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                     }
                 }
             }
+            // `do_truncate` sets ATTR_MTIME | ATTR_CTIME: a truncate
+            // moves both times, even to the size the file already has.
+            inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
             if let Err(error) = self.volume.write_inode(inode_no, &inode).await {
                 self.set_cached_inode(self.volume.read_inode(inode_no).await.unwrap_or(inode));
                 return Err(error);

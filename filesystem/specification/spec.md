@@ -2828,8 +2828,14 @@ fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
   with `FileMapping::wait_writeback_range`. It must NOT run concurrently
   with truncate, punch, collapse or insert over a folio under writeback:
   freeing or reusing the blocks under such a folio while the device reads
-  them is the filesystem's exclusion to enforce (ext2 holds its per-folio
-  `inode_update_lock` across the whole writeback of that folio) — see the
+  them is the filesystem's exclusion to enforce. ext2 resolves a folio's
+  blocks under its volume `inode_update_lock`, then writes the data with
+  no volume lock held (Linux `->writepages` holds neither `i_rwsem` nor
+  a filesystem lock across data I/O); the exclusion is the folio's
+  writeback state itself — freeing paths write-and-wait the range first,
+  and truncate waits for writeback in its range and re-checks under the
+  lock writeback takes to start a folio. Only an allocating folio
+  (a mapped hole) is written whole under the lock, as metadata. See the
   exclusion bullet below.
 - Passes on one device are serialised: the flusher's pass,
   `writeback_inodes_sb` and `sync_inodes_sb` never interleave
