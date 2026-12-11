@@ -1550,6 +1550,7 @@ fn smoke_aarch64_sa_restart_rewinds_elr() -> TestResult {
         altstack_size: 0,
         restartable_syscall: true,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
@@ -1634,6 +1635,7 @@ fn smoke_aarch64_sa_onstack_uses_altstack() -> TestResult {
         altstack_size: altstack.len(),
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
@@ -1775,6 +1777,7 @@ fn smoke_aarch64_sa_siginfo_sets_three_args() -> TestResult {
         altstack_size: 0,
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 1, // SEGV_MAPERR
         si_addr: 0xDEAD_AAAA,
         si_value: 0,

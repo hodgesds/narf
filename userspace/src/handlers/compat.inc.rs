@@ -8219,6 +8219,10 @@ pub(crate) enum SiginfoExtra {
     PollBand(u32),
     /// `si_overrun` of a POSIX timer's signal.
     TimerOverrun(u32),
+    /// The whole `kernel_siginfo` of a signal put back with the siginfo it
+    /// had (`send_signal_locked` of a siginfo from `ptrace_signal`), whatever
+    /// its layout.
+    Raw([u8; 48]),
 }
 
 impl QueuedSiginfo {
@@ -8284,8 +8288,18 @@ impl QueuedSiginfo {
     /// queue one in its interrupt: SI_KERNEL, as `SEND_SIG_PRIV`.
     pub(crate) fn delivery(signum: u32, info: Option<Self>) -> SigDeliveryParams {
         let info = info.unwrap_or(Self::generic(SI_KERNEL, 0, 0));
+        if let SiginfoExtra::Raw(raw) = info.extra {
+            let mut params = SigDeliveryParams {
+                signum,
+                ..SigDeliveryParams::default()
+            };
+            let mut bytes = [0u8; 128];
+            bytes[..48].copy_from_slice(&raw);
+            params.set_siginfo_bytes(&bytes);
+            return params;
+        }
         let (si_pid, si_addr) = match info.extra {
-            SiginfoExtra::None => (info.pid, 0),
+            SiginfoExtra::None | SiginfoExtra::Raw(_) => (info.pid, 0),
             // The encoders take the band from `si_addr`.
             SiginfoExtra::PollBand(band) => (band, u64::from(band)),
             SiginfoExtra::TimerOverrun(overrun) => (info.pid, u64::from(overrun)),
@@ -15395,6 +15409,7 @@ fn build_delivery_params(
         // frame is a restart-pending park.
         si_uid: 0,
         prerewound_syscall: false,
+        si_raw: None,
     }
 }
 
@@ -16576,14 +16591,14 @@ pub(crate) fn requeue_signal(task: u64, src: u64, signr: u32, info: &[u8; 128]) 
         ..SigDeliveryParams::default()
     };
     params.set_siginfo_bytes(info);
-    // The members that `QueuedSiginfo::delivery` takes from `si_addr`.
-    let extra = match crate::syscall::siginfo_layout(signr, params.si_code) {
-        crate::syscall::SiginfoLayout::Timer => SiginfoExtra::TimerOverrun(params.si_addr as u32),
-        crate::syscall::SiginfoLayout::Poll => SiginfoExtra::PollBand(params.si_addr as u32),
-        _ => SiginfoExtra::None,
-    };
-    let pid = match extra {
-        SiginfoExtra::PollBand(_) => 0,
+    // All of it goes back: a fault's address and the members past it, the
+    // errno, any union a tracer chose. The fields are what the queue's own
+    // readers (sigqueue payload checks) look at.
+    let mut raw = [0u8; 48];
+    raw.copy_from_slice(&info[..48]);
+    // The sigqueue payload of a SIGPOLL is its band.
+    let pid = match crate::syscall::siginfo_layout(signr, params.si_code) {
+        crate::syscall::SiginfoLayout::Poll => params.si_addr as u32,
         _ => params.si_pid,
     };
     let queued = QueuedSiginfo {
@@ -16591,7 +16606,7 @@ pub(crate) fn requeue_signal(task: u64, src: u64, signr: u32, info: &[u8; 128]) 
         value: params.si_value,
         pid,
         uid: params.si_uid,
-        extra,
+        extra: SiginfoExtra::Raw(raw),
     };
     if src == task {
         let _ = raise_thread_signal(task, signr, GroupSigInfo::Queued(queued));
@@ -16697,6 +16712,7 @@ pub(crate) fn ptrace_fault_siginfo(signum: u32, si_code: i32, si_addr: u64, si_v
         si_pid: 0,
         si_uid: 0,
         prerewound_syscall: false,
+        si_raw: None,
     }
     .siginfo_bytes()
 }

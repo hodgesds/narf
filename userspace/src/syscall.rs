@@ -467,6 +467,12 @@ pub struct SigDeliveryParams {
     /// `ERESTARTSYS` frame. Only the x86_64 syscall-instruction exit path
     /// sets this today.
     pub prerewound_syscall: bool,
+    /// The whole `kernel_siginfo` (48 bytes), when the signal carries one that
+    /// the fields above do not hold: one a tracer set or let through, or one
+    /// put back in the queue with it. It is copied as it is, every member of
+    /// its union (a fault's `si_addr_lsb`, `si_pkey`, bounds, perf data,
+    /// `si_errno`) kept, as Linux copies a siginfo.
+    pub si_raw: Option<[u8; 48]>,
 }
 
 impl SigDeliveryParams {
@@ -479,6 +485,11 @@ impl SigDeliveryParams {
     /// glibc's SIGSETXID handler dropped the request and hung `seteuid()`.
     pub fn siginfo_bytes(&self) -> [u8; 128] {
         let mut info = [0u8; 128];
+        if let Some(raw) = self.si_raw {
+            info[..48].copy_from_slice(&raw);
+            info[0..4].copy_from_slice(&(self.signum as i32).to_ne_bytes());
+            return info;
+        }
         info[0..4].copy_from_slice(&(self.signum as i32).to_ne_bytes());
         info[8..12].copy_from_slice(&self.si_code.to_ne_bytes());
         let layout = siginfo_layout(self.signum, self.si_code);
@@ -531,8 +542,13 @@ impl SigDeliveryParams {
 
     /// The inverse of [`Self::siginfo_bytes`]: take `si_code` and the members of
     /// the union from the user `siginfo_t` `info` of this `signum`, as a tracer
-    /// set it (`PTRACE_SETSIGINFO`) or `ptrace_signal` made it.
+    /// set it (`PTRACE_SETSIGINFO`) or `ptrace_signal` made it. The whole
+    /// `kernel_siginfo` is kept too ([`Self::si_raw`]), so that what the
+    /// handler, a sigwait or the tracer gets is that siginfo, byte for byte.
     pub fn set_siginfo_bytes(&mut self, info: &[u8; 128]) {
+        let mut raw = [0u8; 48];
+        raw.copy_from_slice(&info[..48]);
+        self.si_raw = Some(raw);
         let word =
             |at: usize| u32::from_ne_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]]);
         let quad = |at: usize| u64::from(word(at)) | (u64::from(word(at + 4)) << 32);

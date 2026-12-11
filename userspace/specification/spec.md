@@ -1687,7 +1687,9 @@ with the signal in `data`, which must be 0 to 64 (`EIO`).
 it goes back to, and a new mask, without SIGKILL and SIGSTOP, replaces that one.
 `PTRACE_SETSIGINFO` replaces the siginfo of a trap that has one (`EINVAL`). The
 kernel keeps 48 bytes of it, and a code it does not know may not use more
-(`E2BIG`). `PTRACE_PEEKSIGINFO` copies the siginfo of queued signals, the
+(`E2BIG`). Those 48 bytes are what the handler, a sigwait or the next trap
+gets, whatever the layout, and a signal that goes back to the pending set keeps
+them all (a fault's `si_addr_lsb`, bounds and `si_pkey`, `si_errno`). `PTRACE_PEEKSIGINFO` copies the siginfo of queued signals, the
 thread's or with `PTRACE_PEEKSIGINFO_SHARED` the process's, in the order they
 were queued, without taking them. `PTRACE_GET_SYSCALL_INFO` describes the system
 call of a syscall-entry, syscall-exit or seccomp stop, copies what fits in `addr`

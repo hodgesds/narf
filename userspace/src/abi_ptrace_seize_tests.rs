@@ -1272,3 +1272,56 @@ fn smoke_abi_ptrace_restart_exit_stop() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_restart_exit_stop);
+
+/// A signal put back in the queue keeps its whole siginfo, as
+/// `ptrace_signal`'s `send_signal_locked` of the tracer's siginfo does: a
+/// fault's address and the members after it (`si_addr_lsb`, the bounds,
+/// `si_pkey`), and `si_errno`. A sigwait takes it byte for byte.
+fn smoke_abi_ptrace_requeued_siginfo_keeps_its_layout() -> TestResult {
+    const SIGBUS: u32 = 7;
+    const SIGSEGV: u32 = 11;
+    const BUS_MCEERR_AR: i32 = 4;
+    const SEGV_BNDERR: i32 = 3;
+    const SEGV_PKUERR: i32 = 4;
+    // (signal, code, the words after si_addr at 24, 32 and 40)
+    let cases: [(u32, i32, [u64; 3]); 3] = [
+        (SIGBUS, BUS_MCEERR_AR, [12, 0, 0]),
+        (SIGSEGV, SEGV_BNDERR, [0, 0x7000, 0x7fff]),
+        (SIGSEGV, SEGV_PKUERR, [0, 5, 0]),
+    ];
+    with_tracee(|| {
+        for (signum, code, rest) in cases {
+            let mut info = [0u8; 128];
+            info[0..4].copy_from_slice(&(signum as i32).to_ne_bytes());
+            info[4..8].copy_from_slice(&9i32.to_ne_bytes());
+            info[8..12].copy_from_slice(&code.to_ne_bytes());
+            info[16..24].copy_from_slice(&0x1234_5000u64.to_ne_bytes());
+            for (i, word) in rest.iter().enumerate() {
+                info[24 + 8 * i..32 + 8 * i].copy_from_slice(&word.to_ne_bytes());
+            }
+            set_task(SIB_TASK);
+            crate::handlers::requeue_signal(SIB_TASK, SIB_TASK, signum, &info);
+            let set = sig_bit(signum);
+            let mut got = [0u8; 128];
+            let timeout = [0u64; 2];
+            let taken = call(
+                Syscall::RtSigtimedwait.raw(),
+                a3(
+                    &set as *const u64 as u64,
+                    got.as_mut_ptr() as u64,
+                    timeout.as_ptr() as u64,
+                    8,
+                ),
+            );
+            set_task(FAKE_TASK);
+            if taken != Some(i64::from(signum)) || got[..48] != info[..48] {
+                return Err("a requeued fault signal lost members of its siginfo");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ptrace_requeued_siginfo_keeps_its_layout
+);
