@@ -9860,21 +9860,24 @@ fn with_numa_scan<R>(scope: u64, f: impl FnOnce(&mut crate::numa_faults::Scan) -
         )))
 }
 
-/// When this task next samples a page, keyed by TASK.
+/// When this task next samples a page (`p->node_stamp`), in ns of its CPU
+/// time, keyed by TASK. The period it adds each time is its
+/// `numa_scan_period` (`numa_faults::TaskNuma`).
 ///
 /// Linux's `p->numa_scan_period` / `p->node_stamp` really are per task —
 /// `init_numa_balancing` staggers a new thread's start against its
 /// siblings precisely so that threads sharing one mm do not all scan on
 /// the same tick. Pacing is per task; the position is not.
 static NUMA_BALANCE_TICKS: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, u16>>,
+    Option<alloc::collections::BTreeMap<u64, u64>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// The first scan is always delayed: a fresh mm gets
-/// `numa_next_scan = jiffies + scan_delay` and a new thread gets a
-/// `node_stamp` stagger. Only an explicit `mbind` asks to start promptly.
-const NUMA_TICKS_DELAYED: u16 = 0;
-const NUMA_TICKS_PROMPT: u16 = 255;
+/// `numa_next_scan = jiffies + scan_delay`, a new task starts with a
+/// `node_stamp` of 0 and waits a period, and a new thread gets a stagger on
+/// top. Only an explicit `mbind` asks to start promptly.
+const NUMA_TICKS_DELAYED: u64 = 0;
+const NUMA_TICKS_PROMPT: u64 = u64::MAX;
 
 fn ensure_numa_balance_state(task: u64) {
     NUMA_BALANCE_TICKS
@@ -9958,27 +9961,47 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
         (phys.raw() != 0).then(|| (perms, numa_node_for_phys(phys.raw()) as usize))
     };
     let before = node();
-    if policy.mode & MPOL_F_NUMA_BALANCING != 0 && (targets >> local) & 1 != 0 {
+    // `numa_migrate_check` found the page misplaced.
+    let misplaced = policy.mode & MPOL_F_NUMA_BALANCING != 0
+        && (targets >> local) & 1 != 0
+        && before.is_some_and(|(_, node)| node != local);
+    if misplaced {
         // SAFETY: the sampled page belongs to the active address space and
         // remains resident/owned while its leaf is temporarily absent.
         let _ = unsafe { as_ref.migrate_page_to_node(page, local) };
     }
     if let (Some((_, before)), Some((perms, node))) = (before, node()) {
-        let (last, passes) = with_numa_scan(as_ref.identity(), |scan| {
+        let scope = as_ref.identity();
+        let (last, passes) = with_numa_scan(scope, |scan| {
             (scan.touch(page.as_u64(), task, cpu), scan.passes)
         });
-        let touch = crate::numa_faults::Touch {
-            node,
-            migrated: node != before,
-            last: last.map(|(task, _)| task),
-            running: last.map_or(0, |(_, cpu)| narf_scheduler::dbg_cpu_current_task(cpu as usize)),
-            passes,
-            writable: perms.contains(narf_memory::RegionPerms::WRITE),
-        };
-        crate::task::with_task_local(task, |t| {
+        let rss_pages = as_ref.memory_stats().resident_pages;
+        let wait = crate::task::with_task_local(task, |t| {
+            let touch = crate::numa_faults::Touch {
+                node,
+                migrated: node != before,
+                last: last.map(|(task, _)| task),
+                running: last
+                    .map_or(0, |(_, cpu)| narf_scheduler::dbg_cpu_current_task(cpu as usize)),
+                passes,
+                writable: perms.contains(narf_memory::RegionPerms::WRITE),
+                cpu_node: local,
+                local: before == local,
+                migrate_failed: misplaced && node == before,
+                runtime_ns: t.cputime.sample().total_ns(),
+                exec_start_ns: t.cputime.exec_start_ns(),
+                load_sum: u64::from(t.cputime.load().load_sum),
+                rss_pages,
+            };
             let visible = task_to_linux_tid_raw(task).unwrap_or(task);
-            t.numa.fault(task, visible, &touch, numa_nearest_with_cpus);
-        });
+            t.numa.fault(task, visible, &touch, numa_nearest_with_cpus)
+        })
+        .flatten();
+        if let Some(period_ms) = wait {
+            let next = narf_scheduler::narf_time::monotonic_ns()
+                .saturating_add(u64::from(period_ms) * 1_000_000);
+            with_numa_scan(scope, |scan| scan.next_scan_ns = next);
+        }
     }
     // migrate_page_to_node's already-local fast path intentionally does not
     // rewrite a leaf. Always remap, also providing rollback after ENOMEM.
@@ -10025,22 +10048,40 @@ pub fn numa_balance_tick() {
     // check after it would have made the limit fire for almost nobody.
     rlimit_cpu_tick(current_task_id());
 
-    const SCAN_TICKS: u16 = 256;
     const SEARCH_BUDGET: usize = 16;
     let task = current_task_id();
     // Pacing is per task: this tick belongs to THIS thread, and a thread
     // with no entry is not being balanced at all.
+    if NUMA_BALANCE_TICKS
+        .lock()
+        .as_ref()
+        .is_none_or(|table| !table.contains_key(&task))
     {
+        return;
+    }
+    // `task_tick_numa`: by CPU time, so that busy threads drive the scan.
+    let Some((runtime, period_ms)) = crate::task::with_task_local(task, |t| {
+        (t.cputime.sample().total_ns(), t.numa.scan_period())
+    }) else {
+        return;
+    };
+    let first = {
         let mut table = NUMA_BALANCE_TICKS.lock();
-        let Some(ticks) = table.as_mut().and_then(|t| t.get_mut(&task)) else {
+        let Some(stamp) = table.as_mut().and_then(|t| t.get_mut(&task)) else {
             return;
         };
-        *ticks = ticks.saturating_add(1);
-        if *ticks < SCAN_TICKS {
+        let period = u64::from(period_ms) * 1_000_000;
+        if *stamp == NUMA_TICKS_PROMPT {
+            *stamp = runtime;
+            false
+        } else if runtime > stamp.saturating_add(period) {
+            let first = *stamp == NUMA_TICKS_DELAYED;
+            *stamp += period;
+            first
+        } else {
             return;
         }
-        *ticks = 0;
-    }
+    };
     // The position is per address space, so it has to be resolved from the
     // live AS rather than from the task — every CLONE_VM thread advances
     // one shared walk instead of each repeating it.
@@ -10048,6 +10089,31 @@ pub fn numa_balance_tick() {
         return;
     };
     let scope = as_ref.identity();
+    let period_ms = match first {
+        true => {
+            let rss = as_ref.memory_stats().resident_pages;
+            crate::task::with_task_local(task, |t| t.numa.start_scan(rss)).unwrap_or(period_ms)
+        }
+        false => period_ms,
+    };
+    // `task_numa_work`: one thread of the address space per period.
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let due = with_numa_scan(scope, |scan| {
+        let due = now >= scan.next_scan_ns;
+        if due {
+            scan.next_scan_ns = now.saturating_add(u64::from(period_ms) * 1_000_000);
+        }
+        due
+    });
+    if !due {
+        return;
+    }
+    // "Delay this task enough that another task of this mm will likely win
+    // the next time around."
+    let tick_ns = 1_000_000_000 / narf_scheduler::narf_time::timer::HZ;
+    if let Some(stamp) = NUMA_BALANCE_TICKS.lock().as_mut().and_then(|t| t.get_mut(&task)) {
+        *stamp = stamp.saturating_add(2 * tick_ns);
+    }
     let mut next = with_numa_scan(scope, |scan| scan.cursor);
     for _ in 0..SEARCH_BUDGET {
         let candidate = as_ref
@@ -10072,13 +10138,16 @@ pub fn numa_balance_tick() {
             return;
         }
     }
-    with_numa_scan(scope, |scan| scan.cursor = next);
+    with_numa_scan(scope, |scan| {
+        scan.cursor = next;
+        scan.next_scan_ns = 0;
+    });
     // Continue the bounded walk on the next tick until it reaches an
     // eligible policy range; the long interval begins only after a page has
     // actually been sampled. Pacing is this task's, so only this task
     // hurries — its siblings keep their own stagger.
-    if let Some(ticks) = NUMA_BALANCE_TICKS.lock().as_mut().and_then(|t| t.get_mut(&task)) {
-        *ticks = SCAN_TICKS - 1;
+    if let Some(stamp) = NUMA_BALANCE_TICKS.lock().as_mut().and_then(|t| t.get_mut(&task)) {
+        *stamp = NUMA_TICKS_PROMPT;
     }
 }
 
@@ -10272,6 +10341,18 @@ pub(crate) fn numa_fork(parent_task: u64, child_task: u64) {
     };
     if Arc::ptr_eq(&parent.process_cputime, &child.process_cputime) {
         child.numa.start_thread(&parent.numa);
+        // `init_numa_balancing` of a new thread: stagger when scans start.
+        let users = thread_group_live_count(task_to_pid_raw(parent_task).unwrap_or(parent_task));
+        let rss = current_address_space().map_or(0, |space| space.memory_stats().resident_pages);
+        let tick_ns = 1_000_000_000 / narf_scheduler::narf_time::timer::HZ;
+        let delay = parent.numa.thread_delay_ns(users, rss, tick_ns);
+        if let Some(stamp) = NUMA_BALANCE_TICKS
+            .lock()
+            .as_mut()
+            .and_then(|m| m.get_mut(&child_task))
+        {
+            *stamp = delay;
+        }
     }
 }
 
@@ -10418,9 +10499,9 @@ pub fn __test_advance_interleave_index(task: u64) -> u64 {
     task_interleave_index(task, true)
 }
 
-/// Test accessor: `task`'s NUMA-balancing pacing counter.
+/// Test accessor: `task`'s NUMA-balancing `node_stamp`.
 #[doc(hidden)]
-pub fn __test_numa_balance_ticks(task: u64) -> Option<u16> {
+pub fn __test_numa_balance_ticks(task: u64) -> Option<u64> {
     NUMA_BALANCE_TICKS
         .lock()
         .as_ref()

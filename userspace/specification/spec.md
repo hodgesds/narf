@@ -3350,7 +3350,16 @@ space halves the counts and adds what it found; the node with the most is the on
 the thread prefers. Threads that share writable pages form a group, whose counts
 add up. `execve` forgets the counts, and a new thread inherits the node. The
 passes and who touched which sampled page last belong to the address space
-(`numa_faults::Scan`).
+(`numa_faults::Scan`). The node that the thread ran on counts too, weighed by its
+share of CPU time (`NUMA_CPU`); a group's tell on which nodes it is active, and a
+shared fault within them is local. A thread samples a page once its CPU time has
+grown by its `numa_scan_period` (`task_tick_numa`), and one thread of an address
+space per period (`numa_next_scan`). The period starts at 1 s, and each pass makes
+it longer when most faults were private or local and shorter when not, between
+`task_scan_min` and `task_scan_max` (`update_task_scan_period`). No faults, or a
+failed migration, double it. A new thread starts a little later than its parent
+(`init_numa_balancing`). Linux protects a window of 256 MiB per period; NARF
+samples one page.
 
 `handlers::proc_thread_sched_snapshot(visible_tid)` resolves a thread in the
 reader's PID namespace and returns the same `ProcSchedSnapshot` used by the
