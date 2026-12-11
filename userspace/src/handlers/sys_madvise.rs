@@ -222,17 +222,11 @@ pub(crate) fn do_madvise(
             }
         }
         MADV_GUARD_REMOVE => as_ref.madvise_guard_remove(base, len).map_err(walk_errno),
-        // `can_madv_lru_vma` refuses a `VM_PFNMAP` VMA (a perf ring):
-        // `madvise_walk_vmas` stops with `EINVAL` there, whatever holes it met
-        // before. NARF does not age pages for these hints.
-        MADV_COLD | MADV_PAGEOUT => {
-            match crate::mapped_file::first_pfn_map(as_ref.identity(), start, end, |flags| {
-                flags.pfn_map
-            }) {
-                Some(_) => Err(EINVAL),
-                None => covered(),
-            }
-        }
+        // `madvise_cold` / `madvise_pageout`: age, or reclaim now, the pages
+        // that only this process maps. A locked, device (`VM_PFNMAP`, a perf
+        // ring) or hugetlb mapping ends the walk with EINVAL (`can_madv_lru_vma`).
+        MADV_COLD => as_ref.madvise_cold(base, len).map_err(walk_errno),
+        MADV_PAGEOUT => as_ref.madvise_pageout(base, len).map_err(walk_errno),
         // MADV_WILLNEED: populate the page cache behind the range so the
         // caller's upcoming scan does not fault page by page (#731). The
         // population is advisory: ranges with no generic-fallback
@@ -302,9 +296,9 @@ pub(crate) fn do_madvise(
             }
         }
         // The remaining values are performance hints only. NARF has no
-        // THP promotion or active LRU aging policy to tune yet, so a
-        // successful no-op preserves their contract, and coverage is the only
-        // thing left to decide.
+        // THP promotion or readahead policy for them to tune, so a successful
+        // no-op preserves their contract, and coverage is the only thing left
+        // to decide.
         //
         // Reporting 0 for an unmapped range is not a harmless lie: a caller
         // that madvises a region it believes it owns uses ENOMEM to discover
