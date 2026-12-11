@@ -851,7 +851,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 let entry = check_dir_entry(&blockbuf, off, self.superblock.inodes_count)
                     .ok_or(FsError::Corrupted)?;
                 if entry.inode != 0 && entry.name == name {
-                    return Ok((phys, blockbuf, off, entry.inode, entry.file_type));
+                    let (inode, file_type) = (entry.inode, entry.file_type);
+                    return Ok((phys, blockbuf, off, inode, file_type));
                 }
                 off += entry.rec_len as usize;
             }
