@@ -2863,6 +2863,13 @@ than one `monitor::POLL_INTERVAL_MS`, and `None` otherwise —
 unknown, never a stale or fabricated value. A system on which
 nothing reads GPU sensors therefore has no `gpu_temp_mc`. Navi31's SMU throttling-interrupt counter is likewise not live counting: it will count (`amdgpu_navi31_thermal::Status::throttling`) once the platform run loop lands and drives `Monitor::handle`, but today no production caller of it exists and the counter stays zero — wired code awaiting its activator. Throttler start/stop transitions are not logged: Linux logs nothing on throttle interrupts for Navi22/31/48 and never logs a stop anywhere, so the gap stands as Linux parity — no transition logging and no periodic diffing.
 
+On ACPI SBS systems, the kernel boot option `sbs.disable_charger_broadcasts=1`
+requests that each discovered pack stop broadcasting charging current and
+voltage to the charger (BatteryMode bit 14). Use it only on platforms that
+manage charging without those broadcasts. By default the firmware setting
+is untouched; `=0` does not force broadcasts back on. A configuration
+error is logged for that slot and does not hide an otherwise readable pack.
+
 The platform battery provider behind `StateProviders.battery`
 returns a list of readable packs from one inventory. Its first entry
 supplies the primary info and state; subsequent entries populate
