@@ -3029,7 +3029,57 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !metadata_csum::verify_inode_checksum(&self.superblock, inode_no, &buf) {
             return Err(FsError::InvalidData);
         }
-        Inode::parse(&buf).ok_or(FsError::Io(narf_block::BlockError::IOError))
+        // `__ext4_iget`: `i_extra_isize` must fit the on-disk inode and be a
+        // multiple of 4, or the inode is corrupt.
+        const EXT4_GOOD_OLD_INODE_SIZE: usize = 128;
+        if inode_size > EXT4_GOOD_OLD_INODE_SIZE {
+            let extra_isize = usize::from(u16::from_le_bytes([buf[128], buf[129]]));
+            if EXT4_GOOD_OLD_INODE_SIZE + extra_isize > inode_size || extra_isize & 3 != 0 {
+                return Err(FsError::InvalidData);
+            }
+        }
+        let mut inode = Inode::parse(&buf).ok_or(FsError::Io(narf_block::BlockError::IOError))?;
+        self.check_inode_fields(&mut inode)?;
+        Ok(inode)
+    }
+
+    /// The field checks `__ext4_iget` makes on a freshly read inode.
+    ///
+    /// - `ext4_isize`: `i_size_high` (ext2's `i_dir_acl`) is part of the
+    ///   size only for regular files, or for any inode on a `largedir`
+    ///   volume. A directory or symlink with garbage there would otherwise
+    ///   get a size near 2^64, and every directory walk loops over it.
+    /// - A size past `ext4_get_maxbytes` is corrupt.
+    /// - `EXT4_INLINE_DATA_FL` together with `EXT4_EXTENTS_FL` is corrupt.
+    fn check_inode_fields(&self, inode: &mut Inode) -> Result<(), FsError> {
+        let largedir =
+            self.superblock.feature_incompat & super::superblock::incompat::LARGEDIR != 0;
+        if !inode.is_regular() && !largedir {
+            inode.size &= u64::from(u32::MAX);
+        }
+        if inode.size > self.max_inode_size() {
+            return Err(FsError::InvalidData);
+        }
+        if inode.flags & super::inode::I_FLAGS_INLINE_DATA != 0 && inode.uses_extents() {
+            return Err(FsError::InvalidData);
+        }
+        Ok(())
+    }
+
+    /// The largest `i_size` an inode on this volume may have (Linux
+    /// `s_maxbytes` from `ext4_max_size`): [`Self::max_file_size`], or
+    /// `(2^32 - 1) << blkbits` with `huge_file`, where `i_blocks` is
+    /// 48-bit and the limit is the extent tree's 32-bit logical block.
+    /// Files this driver writes never pass [`Self::max_file_size`]; the
+    /// wider bound only keeps a large file made by Linux readable.
+    fn max_inode_size(&self) -> u64 {
+        let huge_file =
+            self.superblock.feature_ro_compat & super::superblock::ro_compat::HUGE_FILE != 0;
+        if huge_file {
+            u64::from(u32::MAX) << self.block_size().trailing_zeros()
+        } else {
+            self.max_file_size()
+        }
     }
 
     /// Resolve the `i`th logical block of `inode` to its physical

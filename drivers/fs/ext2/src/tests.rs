@@ -8783,3 +8783,95 @@ kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_geometry_validator_accepts_valid
 );
+
+/// Mount `img` and read inode `ino` from it (issue #2553 fixtures).
+fn read_inode_from(img: Vec<u8>, ino: u32) -> Result<super::inode::Inode, &'static str> {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return Err("mount failed"),
+    };
+    match poll_once(volume.read_inode(ino)) {
+        Some(Ok(inode)) => Ok(inode),
+        Some(Err(_)) => Err("read_inode refused the inode"),
+        None => Err("read_inode did not complete"),
+    }
+}
+
+/// Issue #2553 row I1 (`ext4_isize`): `i_size_high` is part of the size
+/// only for regular files. On main a directory with garbage there got a
+/// size near 2^64, and lookup and readdir looped over that many blocks.
+fn smoke_ext4_inode_size_high_counts_only_for_regular_files() -> TestResult {
+    const ITAB: usize = 5 * 1024;
+    let mut img = build_ext2_image(b"hello");
+    put_u32(&mut img, ITAB + 128 + 108, 0xFFFF_FFFF); // root: i_size_high
+    put_u32(&mut img, ITAB + 11 * 128 + 108, 1); // inode 12: i_size_high
+    let root = match read_inode_from(img.clone(), super::EXT2_ROOT_INO) {
+        Ok(inode) => inode,
+        Err(why) => return TestResult::Fail(why),
+    };
+    if root.size != 1024 {
+        return TestResult::Fail("a directory's size must ignore i_size_high");
+    }
+    let file = match read_inode_from(img, 12) {
+        Ok(inode) => inode,
+        Err(why) => return TestResult::Fail(why),
+    };
+    if file.size != (1u64 << 32) + 5 {
+        return TestResult::Fail("a regular file's size must still use i_size_high");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_inode_size_high_counts_only_for_regular_files
+);
+
+/// Issue #2553 rows I2, I4 and I5: inodes `__ext4_iget` refuses as
+/// corrupt are refused by `read_inode` too.
+fn smoke_ext4_corrupt_inode_fields_rejected_like_iget() -> TestResult {
+    const ISIZE: usize = 256;
+    let file_off = 5 * 1024 + 11 * ISIZE;
+    let base = build_ext4_extent_image_sized(b"hello", ISIZE as u16);
+    if read_inode_from(base.clone(), 12).is_err() {
+        return TestResult::Fail("the uncorrupted fixture inode must read");
+    }
+    type Corruption<'a> = (&'static str, &'a dyn Fn(&mut [u8]));
+    let cases: [Corruption<'_>; 4] = [
+        ("an i_size past s_maxbytes must be refused", &|img| {
+            put_u32(img, file_off + 108, 0x1000); // 16 TiB
+        }),
+        (
+            "i_extra_isize past the inode size must be refused",
+            &|img| {
+                put_u16(img, file_off + 128, 132);
+            },
+        ),
+        (
+            "i_extra_isize not a multiple of 4 must be refused",
+            &|img| {
+                put_u16(img, file_off + 128, 30);
+            },
+        ),
+        ("inline data and extents together must be refused", &|img| {
+            put_u32(img, file_off + 32, 0x0008_0000 | 0x1000_0000);
+        }),
+    ];
+    for (why, corrupt) in cases {
+        let mut img = base.clone();
+        corrupt(&mut img);
+        if read_inode_from(img, 12).is_ok() {
+            return TestResult::Fail(why);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_corrupt_inode_fields_rejected_like_iget
+);
