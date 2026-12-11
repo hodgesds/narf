@@ -160,7 +160,9 @@ pub struct MqueueOpenOptions {
 /// One-shot notification registration. `method` uses Linux SIGEV_* values.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MqueueNotification {
-    pub task_id: u64,
+    /// `notify_owner`: the process (tgid) that registered, whichever of its
+    /// threads made the call.
+    pub pid: u64,
     pub method: i32,
     pub signal: i32,
     /// `sigev_value` (the sigval union) registered at mq_notify time. Delivered
@@ -282,7 +284,10 @@ impl FileOps for MqueueFile {
                 state.queued_bytes,
                 state.notification.map_or(0, |n| n.method),
                 state.notification.map_or(0, |n| n.signal),
-                state.notification.map_or(0, |n| n.task_id)
+                // `pid_vnr(info->notify_owner)`.
+                state
+                    .notification
+                    .map_or(0, |n| crate::procfs::pid_report(n.pid).unwrap_or(0))
             );
             let offset = usize::try_from(offset).map_err(|_| FsError::InvalidData)?;
             if offset >= text.len() {
@@ -684,17 +689,14 @@ pub fn send(
 /// successful no-op, matching `do_mq_notify`.
 pub fn notify(
     handle_id: u64,
-    task_id: u64,
+    pid: u64,
     notification: Option<MqueueNotification>,
 ) -> Result<(), MqueueError> {
     let file = handle(handle_id)?;
     let mut state = file.queue.state.lock();
     match notification {
         None => {
-            if state
-                .notification
-                .is_some_and(|current| current.task_id == task_id)
-            {
+            if state.notification.is_some_and(|current| current.pid == pid) {
                 state.notification = None;
             }
         }
@@ -708,8 +710,9 @@ pub fn notify(
     Ok(())
 }
 
-pub fn close_notification(handle_id: u64, task_id: u64) {
-    let _ = notify(handle_id, task_id, None);
+/// Drop the notification that process `pid` registered, if it has one.
+pub fn close_notification(handle_id: u64, pid: u64) {
+    let _ = notify(handle_id, pid, None);
 }
 
 /// The queue's `mq_msgsize`, for the checks `do_mq_timedsend` makes BEFORE

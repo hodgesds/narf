@@ -882,6 +882,10 @@ pub enum FsError {
     Stalled,
     /// A suspended PCM stream needs RESUME or PREPARE (ESTRPIPE).
     StreamSuspended,
+    /// The lock would have its owner wait for itself (EDEADLK).
+    Deadlock,
+    /// No record locks are available (ENOLCK).
+    NoLocks,
     /// The operation ran against a descriptor whose open mode forbids it —
     /// reading a write-only pipe end, writing a read-only one. Linux fails
     /// these with `EBADF` from the `f_mode` checks in

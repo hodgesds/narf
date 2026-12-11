@@ -4297,12 +4297,9 @@ kernel_test_in!(
 
 // ── F_SETLKW: EINTR + harness-degrade + exit-sweep release ──
 //
-// The blocking half of the record-lock TODO(wave-69): a conflicting
-// F_SETLKW now parks-and-retries in real runs. In the harness (no
-// executor) it degrades to the EAGAIN answer, which is also what this
-// smoke pins — plus the two liveness edges around the block: a pending
-// signal must break the wait (-EINTR), and a dead holder's locks must
-// vanish with its descriptor table so a retry succeeds.
+// A conflicting F_SETLKW sleeps. The harness has no task to put to sleep, so
+// there it answers EAGAIN. A pending signal ends the wait before that, and a
+// dead holder's locks go with its descriptor table.
 
 fn smoke_abi_fdio_setlkw_conflict_paths() -> TestResult {
     with_memfs("/p", "p", &[("f", b"hi")], || {
@@ -4354,15 +4351,17 @@ fn smoke_abi_fdio_setlkw_conflict_paths() -> TestResult {
         {
             return Err("blocked F_SETLKW must degrade to -EAGAIN without an executor");
         }
-        // Pending signal breaks the wait BEFORE parking: -EINTR.
+        // `wait_event_interruptible`: a pending signal ends the wait with
+        // -ERESTARTSYS. The call has no result: it runs again, or the signal's
+        // handler turns it into -EINTR.
         crate::handlers::raise_signal_pending(crate::handlers::current_task_id(), 10);
         let r = call(
             Syscall::Fcntl.raw(),
             a2(fd, F_SETLKW, fl_wr.as_ptr() as u64),
         );
         crate::handlers::clear_signal_pending(crate::handlers::current_task_id(), 10);
-        if r != Some(-4) {
-            return Err("blocked F_SETLKW with a pending signal must return -EINTR");
+        if r != Some(0xDEAD) {
+            return Err("blocked F_SETLKW with a pending signal must be restarted");
         }
         // Holder "exits": its descriptor table goes, and the locks with it.
         // The same F_SETLKW now succeeds.
@@ -4378,86 +4377,6 @@ fn smoke_abi_fdio_setlkw_conflict_paths() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_fdio_setlkw_conflict_paths);
-
-// ── F_SETLKW unlock wake: waiters drain + deadline clears ──
-//
-// The waiter fast path: a parked SETLKW registers (key, tid, waker);
-// the holder's F_UNLCK drains the queue and wake_one clears each
-// waiter's sleep deadline so its re-poll retries immediately (the 1 ms
-// wheel entry stays armed purely as the lost-wake backstop).
-fn smoke_abi_fdio_setlkw_unlock_wakes_waiters() -> TestResult {
-    with_memfs("/p", "p", &[("f", b"hi")], || {
-        fn noop_waker() -> core::task::Waker {
-            use core::task::{RawWaker, RawWakerVTable, Waker};
-            fn rw() -> RawWaker {
-                unsafe fn cl(_: *const ()) -> RawWaker {
-                    rw()
-                }
-                unsafe fn nop(_: *const ()) {}
-                const V: RawWakerVTable = RawWakerVTable::new(cl, nop, nop, nop);
-                RawWaker::new(core::ptr::null(), &V)
-            }
-            // SAFETY: no-op vtable, single-threaded test scope.
-            unsafe { Waker::from_raw(rw()) }
-        }
-        const AT_FDCWD: u64 = (-100i64) as u64;
-        const F_SETLK: u64 = 6;
-        let path = b"/p/f\0";
-        let fd = match call(
-            Syscall::Openat.raw(),
-            a3(AT_FDCWD, path.as_ptr() as u64, 2, 0),
-        ) {
-            Some(fd) if fd >= 0 => fd as u64,
-            _ => return Err("open(/p/f, O_RDWR) should succeed"),
-        };
-        let key = crate::fd::with_table(crate::handlers::current_task_id(), |t| {
-            t.get(fd as u32)
-                .map(|e| crate::fd::locks::FileKey::of(&e.ops))
-        })
-        .flatten()
-        .ok_or("fd should resolve to a file")?;
-        // Hold a write lock, park a fake waiter on the key with a live
-        // finite deadline (what a real SETLKW park leaves behind).
-        let wr: [i64; 4] = [1, 0, 0, 0];
-        if call(Syscall::Fcntl.raw(), a2(fd, F_SETLK, wr.as_ptr() as u64)) != Some(0) {
-            return Err("taking the write lock should succeed");
-        }
-        const WAITER: u64 = 0x7B01;
-        crate::handlers::register_task_to_pid(WAITER, WAITER);
-        crate::handlers::register_pid_task_mapping(WAITER, WAITER);
-        if crate::task::task_get(WAITER).is_none() {
-            let _ = crate::task::Task::new_registered(WAITER, WAITER);
-        }
-        if let Some(t) = crate::task::task_get(WAITER) {
-            t.uctx
-                .sleep_deadline_ns
-                .store(55, core::sync::atomic::Ordering::Release);
-        }
-        crate::fd::locks::register_waiter(key.wait_queue(), WAITER, noop_waker());
-        // Unlock through the real syscall: the Ok arm must drain + wake.
-        let un: [i64; 4] = [2, 0, 0, 0]; // F_UNLCK
-        if call(Syscall::Fcntl.raw(), a2(fd, F_SETLK, un.as_ptr() as u64)) != Some(0) {
-            return Err("F_UNLCK should succeed");
-        }
-        let deadline = crate::task::task_get(WAITER)
-            .map(|t| {
-                t.uctx
-                    .sleep_deadline_ns
-                    .load(core::sync::atomic::Ordering::Acquire)
-            })
-            .unwrap_or(u64::MAX);
-        let leftover = crate::fd::locks::drain_waiters(key.wait_queue()).len();
-        crate::handlers::release_reaped_task(WAITER); // registry hygiene
-        if deadline != 0 {
-            return Err("unlock must clear the parked waiter's sleep deadline");
-        }
-        if leftover != 0 {
-            return Err("unlock must drain the key's waiter queue");
-        }
-        Ok(())
-    })
-}
-kernel_test_in!("syscall_abi", smoke_abi_fdio_setlkw_unlock_wakes_waiters);
 
 // F_GETLK must report the conflicting lock owner's pid in the CALLER's
 // namespace (Linux locks_translate_pid), not who owns the lock.
@@ -5518,7 +5437,9 @@ fn smoke_abi_fdio_flock_close_during_acquire_keeps_description() -> TestResult {
         let closed = fd::lookup(FAKE_TASK, actor).is_none();
         let competed = flock_op(rival as u64, LOCK_EX_OP | LOCK_NB_OP);
         // Also clean the orphan created by the unfixed handler on a red run.
-        crate::handlers::release_flock_owner(owner);
+        let key = fd::locks::FileKey::of(&wrapper.inner);
+        let orphan = fd::locks::set(key, fd::locks::Lock::flock(owner, 0, fd::locks::F_UNLCK));
+        debug_assert!(orphan.is_ok());
         if acquired != Some(0) || !closed {
             return Err("close-during-flock fixture did not acquire and close");
         }
@@ -5531,80 +5452,6 @@ fn smoke_abi_fdio_flock_close_during_acquire_keeps_description() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_fdio_flock_close_during_acquire_keeps_description
-);
-
-struct FlockYieldJmp(core::cell::UnsafeCell<core::mem::MaybeUninit<narf_scheduler::JmpBuf>>);
-
-// SAFETY: only this serial kernel test accesses the buffer, with interrupts
-// masked across setjmp, the syscall, and the returning longjmp.
-unsafe impl Sync for FlockYieldJmp {}
-
-static FLOCK_YIELD_JMP: FlockYieldJmp =
-    FlockYieldJmp(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()));
-
-unsafe fn flock_yield_test_hook(_uctx: *mut crate::user_task::UserTaskCtx) -> ! {
-    // SAFETY: setjmp initialized this buffer before installing the hook. Its
-    // caller is still live, and the test masks interrupts to prevent migration.
-    unsafe { narf_scheduler::longjmp(FLOCK_YIELD_JMP.0.get().cast::<narf_scheduler::JmpBuf>(), 1) }
-}
-
-fn smoke_abi_fdio_flock_legacy_yield_releases_description() -> TestResult {
-    use crate::user_task::{install_current, UserTaskCtx};
-    use alloc::sync::Arc;
-
-    with_memfs("/flk-yield", "flk-yield", &[("f", b"hi")], || {
-        let holder = open_fd(b"/flk-yield/f\0")?;
-        let waiter = open_fd(b"/flk-yield/f\0")?;
-        if flock_op(holder as u64, LOCK_EX_OP | LOCK_NB_OP) != Some(0) {
-            return Err("flock holder setup failed");
-        }
-        let weak = fd::with_table(FAKE_TASK, |table| {
-            table
-                .description(waiter)
-                .map(|description| Arc::downgrade(&description))
-        })
-        .flatten()
-        .ok_or("flock waiter description missing")?;
-
-        // Observe the real non-returning park boundary. Rust drops in the
-        // abandoned syscall frames do not run, just as in the legacy poller.
-        let uctx = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(UserTaskCtx::new()));
-        crate::user_task::__test_clear_hooks();
-        let reached_hook = narf_lib::sync::without_interrupts(|| {
-            install_current(uctx);
-            // SAFETY: the static buffer is writable, correctly aligned storage
-            // for JmpBuf. setjmp writes it before the hook can read it.
-            let resumed = unsafe {
-                narf_scheduler::setjmp(FLOCK_YIELD_JMP.0.get().cast::<narf_scheduler::JmpBuf>())
-            };
-            let jumped = if resumed == 0 {
-                crate::user_task::install_yield_hook(flock_yield_test_hook);
-                let _ = flock_op(waiter as u64, LOCK_EX_OP);
-                false
-            } else {
-                true
-            };
-            // Clear the per-CPU pointer and global hook before IRQs can permit
-            // migration; nothing may still reference uctx when it is freed.
-            crate::user_task::__test_clear_hooks();
-            jumped
-        });
-        // SAFETY: uctx came from Box::into_raw above; its installed pointer was
-        // cleared under the same IRQ mask before leaving the closure.
-        drop(unsafe { alloc::boxed::Box::from_raw(uctx) });
-        drop(fd::with_table(FAKE_TASK, |table| table.take(waiter)).flatten());
-        if !reached_hook {
-            return Err("blocking flock did not reach the legacy yield hook");
-        }
-        if weak.upgrade().is_some() {
-            return Err("flock yielded with an owned description in abandoned frames");
-        }
-        Ok(())
-    })
-}
-kernel_test_in!(
-    "syscall_abi",
-    smoke_abi_fdio_flock_legacy_yield_releases_description
 );
 
 fn smoke_abi_fdio_flock_two_opens_conflict() -> TestResult {

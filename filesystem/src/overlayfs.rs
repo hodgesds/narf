@@ -1368,8 +1368,9 @@ impl FileOps for OverlayFile {
         Box::pin(async move { self.active().flush(lock_owner).await })
     }
 
+    /// `ovl_flush` calls the real file's hook if it has one.
     fn has_flush(&self) -> bool {
-        true
+        self.active().has_flush()
     }
 
     fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {

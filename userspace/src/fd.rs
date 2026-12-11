@@ -143,6 +143,9 @@ pub(crate) struct OpenFileDescription {
     /// lazily detached mount, and so its superblock, alive until `__fput`
     /// drops it last. Dropped with the description, after its `Drop` ran.
     mount: IrqSafeSpinLock<Option<Arc<narf_filesystem::SuperActive>>>,
+    /// The file that an OFD lock or a `flock` was asked for on. Most
+    /// descriptions never ask, and then their last close has no locks to drop.
+    locked_file: IrqSafeSpinLock<Option<locks::FileKey>>,
     /// A directory's per-open readdir state — Linux's `file->private_data`
     /// for a directory (overlayfs's merged listing). `getdents64` passes it
     /// to `DirOps::readdir_stream_async` under `position_lock`.
@@ -204,8 +207,9 @@ fn next_fasync_waiter_id() -> u64 {
 }
 
 impl Drop for OpenFileDescription {
-    /// `fcntl(2)`: an OFD lock "is released when the last file descriptor
-    /// referring to the open file description is closed".
+    /// `__fput`. `fcntl(2)`: an OFD lock "is released when the last file
+    /// descriptor referring to the open file description is closed", and so is
+    /// a `flock`.
     ///
     /// Hanging it off `Drop` rather than off the close path is deliberate.
     /// The description is reached through `dup`, `dup2`, `fork` and
@@ -219,11 +223,9 @@ impl Drop for OpenFileDescription {
                 let _ = ops.disarm_readiness(self.fasync_waiter_id);
             }
         }
-        locks::release_ofd_owner(self.lock_owner());
-        // `flock(2)` locks are owned by the description too, and released
-        // at exactly the same moment — `locks_remove_flock` runs from
-        // `filp_close`/`__fput`, not from any earlier close of an alias.
-        crate::handlers::release_flock_owner(self.lock_owner());
+        if let Some(file) = *self.locked_file.lock() {
+            locks::remove_description(file, self.lock_owner());
+        }
         // `__fput` → `fsnotify_close`: IN_CLOSE_WRITE when the description
         // was opened for writing (FMODE_WRITE, which `OPEN_FMODE` gives
         // O_WRONLY and O_RDWR but not access mode 3), IN_CLOSE_NOWRITE
@@ -262,6 +264,12 @@ fn append_lock_index(ops: &Arc<dyn FileOps>) -> usize {
 }
 
 impl OpenFileDescription {
+    /// This description is about to ask for a lock of its own on `file`, the
+    /// file it has open, so its last close has to look for one.
+    pub(crate) fn note_lock(&self, file: locks::FileKey) {
+        *self.locked_file.lock() = Some(file);
+    }
+
     /// Hold `active`, the superblock of the mount this file was opened
     /// through, for as long as the description lives. A file opened on one
     /// path has one mount; naming it again replaces the reference.
@@ -497,16 +505,21 @@ pub struct FdTable {
     record_locks: bool,
 }
 
-/// A file taken out of a descriptor table: what [`close_files`] and
-/// [`release_closed`] need to know about the descriptor that named it.
+/// A file taken out of a descriptor table, with the reference on its open file
+/// description that the descriptor held. It is dropped outside the table lock:
+/// if it was the last, that is `__fput`, which wakes lock waiters and runs the
+/// file's release.
 #[allow(missing_debug_implementations)] // `FileOps` has none.
 pub struct ClosedFile {
+    description: Option<Description>,
     pub ops: Arc<dyn FileOps>,
     /// [`FdTable::owner_id`] of the table it was in.
     owner: u64,
-    /// The table may hold POSIX record locks on the file. Never so for an
-    /// `O_PATH` descriptor: closing one leaves the locks alone.
+    /// The table may hold POSIX record locks on the file.
     record_locks: bool,
+    /// Opened with `O_PATH`: closing it flushes nothing and leaves the locks
+    /// alone (`filp_flush`).
+    path_only: bool,
 }
 
 /// Why a descriptor could not be allocated.
@@ -549,12 +562,31 @@ impl FdTable {
         self.owner_id
     }
 
-    fn closed(&self, entry: FdEntry) -> ClosedFile {
+    fn closed(&self, entry: FdEntry, description: Option<Description>) -> ClosedFile {
+        let path_only = entry.status_flags & O_PATH != 0;
         ClosedFile {
+            description,
             owner: self.owner_id,
-            record_locks: self.record_locks && entry.status_flags & O_PATH == 0,
+            record_locks: self.record_locks && !path_only,
+            path_only,
             ops: entry.ops,
         }
+    }
+
+    /// Take every open file out, in descriptor order, as `close_files` goes
+    /// through a table that nobody uses any more.
+    fn take_all(&mut self) -> Vec<ClosedFile> {
+        self.reserved.clear();
+        self.next_fd = 0;
+        let descriptions = core::mem::take(&mut self.descriptions);
+        let closed = core::mem::take(&mut self.slots)
+            .into_iter()
+            .zip(descriptions)
+            .filter_map(|(entry, description)| Some(self.closed(entry?, description)))
+            .collect();
+        // Each of these drops the locks on its file.
+        self.record_locks = false;
+        closed
     }
 
     /// Publish the owning task's RLIMIT_NOFILE soft limit. Called by
@@ -799,6 +831,7 @@ impl FdTable {
             fasync_ops: Arc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
             mount: IrqSafeSpinLock::new(None),
+            locked_file: IrqSafeSpinLock::new(None),
             dir_stream: narf_filesystem::DirStream::new(),
         })
     }
@@ -864,11 +897,12 @@ impl FdTable {
             flags,
             status_flags: description.status_flags(),
         };
-        let replaced = self
-            .slots
-            .get_mut(newfd as usize)
-            .and_then(Option::take)
-            .map(|entry| self.closed(entry));
+        let new = newfd as usize;
+        let replaced = self.slots.get_mut(new).and_then(Option::take);
+        let replaced = replaced.map(|entry| {
+            let description = self.descriptions[new].take();
+            self.closed(entry, description)
+        });
         self.set_with_description(newfd, clone, description);
         Some(replaced)
     }
@@ -922,14 +956,15 @@ impl FdTable {
         Some(target as u32)
     }
 
-    /// Remove the entry at `fd`. Returns `true` if it existed.
+    /// Remove the entry at `fd`, for a system call that fails after it made the
+    /// descriptor. A file that was in use goes through [`FdTable::take`] and
+    /// [`close_files`]. Returns `true` if it existed.
     pub fn close(&mut self, fd: u32) -> bool {
         self.take(fd).is_some()
     }
 
-    /// Remove and return the entry at `fd` while retaining its backing object
-    /// for close-time flush and object-specific cleanup outside the table
-    /// lock. Returns `None` when the descriptor was not open.
+    /// Remove and return the entry at `fd` for [`close_files`], outside the
+    /// table lock. Returns `None` when the descriptor was not open.
     pub(crate) fn take(&mut self, fd: u32) -> Option<ClosedFile> {
         let i = fd as usize;
         match self.slots.get_mut(i) {
@@ -938,8 +973,7 @@ impl FdTable {
                 let description = self.descriptions[i].take();
                 self.next_fd = self.next_fd.min(i);
                 self.publish_fd(fd);
-                drop(description);
-                entry.map(|entry| self.closed(entry))
+                entry.map(|entry| self.closed(entry, description))
             }
             _ => None,
         }
@@ -985,10 +1019,8 @@ impl FdTable {
         closed
     }
 
-    /// Close every fd marked `FD_CLOEXEC` (the exec path). Returns the
-    /// closed files; dropping them releases each `Arc<dyn FileOps>`
-    /// reference (closing the underlying object when this was the last
-    /// holder) after [`release_closed`] has run.
+    /// Take out every fd marked `FD_CLOEXEC` (the exec path). Returns the
+    /// closed files for [`close_files`].
     pub fn close_cloexec_slots(&mut self) -> Vec<ClosedFile> {
         let mut closed = Vec::new();
         for i in 0..self.slots.len() {
@@ -2196,37 +2228,80 @@ pub fn fork(parent: u64, child: u64) -> usize {
         .tables
         .lock()
         .insert(child, Arc::new(TableBinding::new(child_table, child)));
-    drop(displaced);
+    if let Some(displaced) = displaced {
+        put_files(child, displaced, close_files);
+    }
     copied
 }
 
-/// `filp_close` for files a system call took out of `task`'s table: tell the
-/// filesystem, which may block, then [`release_closed`]. Call this after the
-/// table lock is released.
-pub(crate) fn close_files(task: u64, closed: impl IntoIterator<Item = ClosedFile>) {
+/// `put_files_struct`: `task` gives up its use of the table behind `binding`.
+/// The last user closes every file in it with `close`, as close(2) would. A
+/// lookup that still holds the table finds it empty.
+fn put_files(task: u64, binding: Arc<TableBinding>, close: fn(u64, Vec<ClosedFile>)) {
+    if !binding.table.put_user() {
+        return;
+    }
+    let closed = binding.table.take_all();
+    drop(binding);
+    close(task, closed);
+}
+
+/// `filp_close` for files that were taken out of `task`'s table, one after the
+/// other. Call this after the table lock is released: it may block.
+pub(crate) fn close_files(task: u64, closed: Vec<ClosedFile>) {
     for file in closed {
-        // Linux invokes the flush hook for each closing descriptor, with the
-        // owner whose record locks end here. The descriptor remains removed
-        // even if flushing fails.
-        if file.ops.has_flush() {
-            let _ = crate::handlers::poll_blocking(file.ops.flush(file.owner));
-        }
-        release_closed(task, [file]);
+        // Closed even if the flush fails; only close(2) reports that.
+        let _ = filp_close(task, file);
     }
 }
 
-/// What every close does, also where nothing may block: drop the table's POSIX
-/// record locks on the file (`locks_remove_posix`), then
-/// [`release_registration`]. Call this after the table lock is released.
-// LINUX-GAP: exec's close-on-exec sweep and exit come here directly, so a
-// filesystem's flush hook is not told about those closes.
-pub(crate) fn release_closed(task: u64, closed: impl IntoIterator<Item = ClosedFile>) {
-    for file in closed {
-        if file.record_locks {
-            locks::remove_posix(locks::FileKey::of(&file.ops), file.owner);
-        }
-        release_registration(task, &file.ops);
+/// `filp_close`: tell the filesystem (`->flush`), drop the table's POSIX record
+/// locks on the file, and drop the description, which releases the file if it
+/// was the last reference. The result is the flush's.
+pub(crate) fn filp_close(task: u64, file: ClosedFile) -> Result<(), FsError> {
+    let flushed = if file.path_only || !file.ops.has_flush() {
+        Ok(())
+    } else {
+        crate::handlers::poll_blocking(file.ops.flush(file.owner)).unwrap_or(Ok(()))
+    };
+    release_closed(task, file);
+    flushed
+}
+
+/// [`close_files`] for a task that ended without a stack to sleep on, dropped
+/// by the executor. A file whose filesystem has to be told is closed by a
+/// kernel task, as `fput` hands one to `delayed_fput` there.
+fn close_files_deferred(task: u64, closed: Vec<ClosedFile>) {
+    let (flush, plain): (Vec<_>, Vec<_>) = closed
+        .into_iter()
+        .partition(|file| !file.path_only && file.ops.has_flush());
+    for file in plain {
+        release_closed(task, file);
     }
+    if flush.is_empty() {
+        return;
+    }
+    let _ = narf_scheduler::spawn(async move {
+        for file in flush {
+            let _ = file.ops.flush(file.owner).await;
+            release_closed(task, file);
+        }
+    });
+}
+
+/// `filp_flush` after `->flush`, and `fput`.
+fn release_closed(task: u64, file: ClosedFile) {
+    if let Some(queue) = file.ops.mq_queue_id().filter(|_| !file.path_only) {
+        // `mqueue_flush_file`, the one `->flush` that asks who is closing.
+        crate::mqueue::flush_file(task, queue);
+    }
+    if file.record_locks {
+        locks::remove_posix(locks::FileKey::of(&file.ops), file.owner);
+    }
+    release_registration(task, &file.ops);
+    // `__fput` drops the description's locks before it calls `->release`.
+    drop(file.description);
+    drop(file.ops);
 }
 
 /// Release what a socket holds globally (a bound unix name, a listening or
@@ -2318,8 +2393,8 @@ pub fn ops_held_by_other_task(
 /// CLONE_FILES: install a new task binding to the SAME table so the
 /// child and parent (and every other thread of the process) share one fd table
 /// — an fd opened by any thread is visible to all, and `close` in one closes it
-/// for all (Linux thread semantics). The table is freed only when the last
-/// sharer `detach`es (Arc refcount). Returns the number of fds in the table.
+/// for all (Linux thread semantics). Its files are closed when the last sharer
+/// `detach`es. Returns the number of fds in the table.
 pub fn share(parent: u64, child: u64) -> usize {
     // Retain the parent binding until the child binding owns the shared table.
     // Never share the binding itself: lookup refcounts must remain per-task.
@@ -2336,6 +2411,7 @@ pub fn share(parent: u64, child: u64) -> usize {
         .iter()
         .filter(|s| s.is_some())
         .count();
+    arc.table.add_user();
     let child_binding = Arc::new(TableBinding {
         table: Arc::clone(&arc.table),
     });
@@ -2343,7 +2419,9 @@ pub fn share(parent: u64, child: u64) -> usize {
         .tables
         .lock()
         .insert(child, child_binding);
-    drop(displaced);
+    if let Some(displaced) = displaced {
+        put_files(child, displaced, close_files);
+    }
     n
 }
 
@@ -2359,8 +2437,7 @@ pub fn unshare_table(task_id: u64) -> bool {
         .tables
         .lock()
         .get(&task_id)
-        // Count table owners, not temporary references to this task's binding.
-        .is_some_and(|binding| Arc::strong_count(&binding.table) > 1);
+        .is_some_and(|binding| binding.table.is_shared());
     if shared {
         // `fork(t, t)` snapshots t's current table into a fresh Arc and
         // installs it under t, replacing the shared one.
@@ -2388,19 +2465,29 @@ pub fn close_cloexec(task_id: u64) -> usize {
     let closed = arc.table.lock().close_cloexec_slots();
     drop(arc);
     let n = closed.len();
-    release_closed(task_id, closed);
+    close_files(task_id, closed);
     n
 }
 
-/// Drop the entire fd table for `task_id`. Call on task exit so
-/// the FileOps `Arc`s can release.
+/// `exit_files`: drop `task_id`'s use of its table, and with the last one close
+/// every file in it. This can block in a filesystem, so the exiting task calls
+/// it on its own stack, before its parent can see it as a zombie.
 pub fn detach(task_id: u64) {
-    let table = TABLES[table_shard(task_id)].tables.lock().remove(&task_id);
-    // `exit_files` → `put_files_struct`: the last thread sharing the table
-    // closes every descriptor in it, exactly like close(2) would.
-    // SharedTable's destructor closes the entries even when a concurrent
-    // lookup owns the final temporary reference after this registry removal.
-    drop(table);
+    if let Some(binding) = unbind(task_id) {
+        put_files(task_id, binding, close_files);
+    }
+}
+
+/// [`detach`] for a task that has no stack of its own any more. Nothing is left
+/// to do for one that went through its own exit.
+pub(crate) fn detach_dropped(task_id: u64) {
+    if let Some(binding) = unbind(task_id) {
+        put_files(task_id, binding, close_files_deferred);
+    }
+}
+
+fn unbind(task_id: u64) -> Option<Arc<TableBinding>> {
+    TABLES[table_shard(task_id)].tables.lock().remove(&task_id)
 }
 
 /// Test/reset hook — wipe every per-task table. Lets independent

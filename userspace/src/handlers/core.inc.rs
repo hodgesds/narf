@@ -2662,6 +2662,8 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::Interrupted => 4,       // EINTR
                         narf_filesystem::FsError::NoSpace => 28,
                         narf_filesystem::FsError::NoDevice => 19, // ENODEV
+                        narf_filesystem::FsError::Deadlock => 35, // EDEADLK
+                        narf_filesystem::FsError::NoLocks => 37,  // ENOLCK
                         narf_filesystem::FsError::OutOfMemory => 12,
                         narf_filesystem::FsError::QuotaExceeded => 122,
                         narf_filesystem::FsError::FileTooLarge => 27, // EFBIG
@@ -5835,6 +5837,8 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::NameTooLong => ENAMETOOLONG,
         narf_filesystem::FsError::Canceled => 125, // ECANCELED
         narf_filesystem::FsError::Interrupted => EINTR,
+        narf_filesystem::FsError::Deadlock => EDEADLK,
+        narf_filesystem::FsError::NoLocks => ENOLCK,
     }
 }
 
@@ -15398,6 +15402,65 @@ pub(crate) fn own_stack_block_until(_ctx: &mut dyn TrapContext, _completed: impl
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn own_stack_block_ptrace_stop(_ctx: &mut dyn TrapContext) {
     unreachable!("own-stack is not supported on this architecture");
+/// How [`wait_event_interruptible`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitEnd {
+    Done,
+    /// The deadline passed first.
+    TimedOut,
+    /// `signal_pending(current)`, for the caller to answer with one of the
+    /// restart errnos ([`restart_interrupted_syscall`]).
+    Interrupted,
+    /// No user task on a stack of its own to sleep with: the test harness.
+    NoStack,
+}
+
+/// `wait_event_interruptible_timeout`: sleep in the middle of a system call
+/// until `done`, until `deadline` (monotonic ns), or until a signal. `arm`
+/// stores the waker where whoever makes `done` true will fire it; it runs before
+/// the last check of `done`, so no wake is lost and no timer has to make up for
+/// one.
+pub(crate) fn wait_event_interruptible(
+    ctx: &mut dyn TrapContext,
+    deadline: Option<u64>,
+    done: impl Fn() -> bool,
+    arm: impl Fn(&core::task::Waker),
+) -> WaitEnd {
+    let task = current_task_id();
+    loop {
+        if done() {
+            return WaitEnd::Done;
+        }
+        if deadline.is_some_and(|at| at <= narf_scheduler::narf_time::monotonic_ns()) {
+            return WaitEnd::TimedOut;
+        }
+        // The raw pending set, as in [`futex_block`].
+        if is_signal_pending(task) {
+            return WaitEnd::Interrupted;
+        }
+        let uctx = crate::user_task::current_user_task();
+        let waker = narf_scheduler::stackful::current_stackful_waker();
+        let (Some(uctx), Some(waker)) = (uctx, waker) else {
+            return WaitEnd::NoStack;
+        };
+        arm(&waker);
+        // SAFETY: the in-flight task's poller-pinned context, live for this
+        // trap; the saved state is written by its own task only.
+        unsafe {
+            let uc = &*uctx;
+            // Nothing that an earlier park waited for may end this one.
+            uc.futex_uaddr.store(0, Ordering::Release);
+            uc.futex_namespace.store(0, Ordering::Release);
+            uc.sleep_deadline_ns.store(deadline.unwrap_or(u64::MAX), Ordering::Release);
+            ctx.save_user_state(uc.state.get() as *mut u8);
+            *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            own_stack_block_routed(ctx, false, &done);
+            uc.sleep_deadline_ns.store(0, Ordering::Release);
+        }
+    }
+}
+
 }
 
 /// Park the current task on net-I/O readiness (with the legacy 1 ms
@@ -16110,19 +16173,15 @@ fn release_task_tables(tid: u64) {
     // Task-owned /proc snapshots; release shared bytes after the owner lock.
     crate::proc_identity::clear(tid);
     ioprio_release(tid);
-    // A task that dies while parked on a record lock leaves its queue. The
-    // locks themselves belong to its descriptor table.
-    crate::fd::locks::drop_waiter_owner(tid);
+    // A task that the executor dropped while it waited for a lock still has
+    // its request queued. The locks belong to its descriptor table and its open
+    // file descriptions.
+    crate::fd::locks::forget_task(tid);
 
     // Terminal + locks + misc.
     if let Some(m) = TASK_TERMIOS.lock().as_mut() {
         m.remove(&tid);
     }
-    // flock(2) locks are NOT swept by task here any more. They are owned by
-    // the open file description, so `fd::detach` dropping this task's table
-    // drops those descriptions, and `Drop for OpenFileDescription` releases
-    // them — including the shared holds this sweep could never attribute and
-    // therefore leaked for the life of the boot.
     #[cfg(feature = "native-ring")]
     let bootstrap = BOOTSTRAP_TABLE.lock().as_mut().and_then(|m| m.remove(&tid));
     #[cfg(feature = "native-ring")]
@@ -17341,12 +17400,10 @@ pub fn task_to_pid_raw(task_raw: u64) -> Option<u64> {
 /// and job-control state; the shared fd table (one `Arc` per thread)
 /// frees when the last sibling detaches.
 fn on_thread_exit(_pid: u64, tid: u64) {
-    // Release the exiting thread's fd-table ref so every FileOps `Arc`
-    // it held drops. This is what lets a pipe's write end actually close
-    // when its last writer exits — without it `writer_closed` never
-    // flips and a reader (a shell's `$(...)` capture) never sees EOF.
-    // Also frees file/socket handles so they don't leak.
-    crate::fd::detach(tid);
+    // A task that ran its own exit gave its descriptor table up there
+    // (`group_exec::finish_exit`). One that the executor dropped did not, and
+    // has no stack to wait on a filesystem with.
+    crate::fd::detach_dropped(tid);
     // Linux `exit_signals`: an exiting thread no longer holds up a group stop,
     // and shared signals it could have taken go to a sibling
     // (`retarget_shared_pending(tsk, ~blocked)`).

@@ -14,8 +14,8 @@ use super::*;
 /// wait dequeues them anyway — that IS the calling convention.
 ///
 /// Blocking model: when nothing in `set` is pending, PARK — route the
-/// park through `uctx.sigwait_set` (exactly like `flock_key` /
-/// `futex_uaddr` route theirs), rewind RIP so the syscall RE-EXECUTES on
+/// park through `uctx.sigwait_set` (exactly like `futex_uaddr`
+/// routes its own), rewind RIP so the syscall RE-EXECUTES on
 /// wake, and let `park_should_block` / `UserTaskFuture::poll` register
 /// this task in `SIGNAL_WAKERS` so any raise path's `wake_signal` fires
 /// it promptly (the ~1-tick wheel deadline is only the lost-wake
@@ -209,9 +209,8 @@ pub(crate) fn sys_rt_sigtimedwait(ctx: &mut dyn TrapContext) {
         unsafe {
             let uc = &*uctx;
             // Clear stale routings so the park can't mis-register on the
-            // futex / flock / io queues (same guard as the F_SETLKW park).
+            // futex / io queues.
             uc.futex_uaddr.store(0, Ordering::Release);
-            uc.flock_key.store(0, core::sync::atomic::Ordering::Release);
             uc.net_io_wait.store(false, Ordering::Release);
             uc.sigwait_set.store(set, Ordering::Release);
             uc.sleep_deadline_ns.store(deadline, Ordering::Release);

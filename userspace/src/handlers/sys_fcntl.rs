@@ -414,16 +414,28 @@ fn rw_hint_set(ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>, hint: u64) 
 /// description instead of the caller's descriptor table, and a reported OFD
 /// lock has `l_pid = -1` because `locks_translate_pid` refuses to invent a
 /// process for an owner that is not one.
-///
-/// `Ok(None)` is success and `Err` the errno. `Ok(Some(queue))` is an F_SETLKW
-/// that has to wait there for the lock and then try again.
 fn record_lock(
+    ctx: &mut dyn TrapContext,
     task: u64,
     fd: u32,
     cmd: u64,
     arg: u64,
     layout: Ia32Flock,
-) -> Result<Option<usize>, i64> {
+) -> LockEnd {
+    match try_record_lock(ctx, task, fd, cmd, arg, layout) {
+        Ok(end) => end,
+        Err(errno) => LockEnd::Errno(errno),
+    }
+}
+
+fn try_record_lock(
+    ctx: &mut dyn TrapContext,
+    task: u64,
+    fd: u32,
+    cmd: u64,
+    arg: u64,
+    layout: Ia32Flock,
+) -> Result<LockEnd, i64> {
     use crate::fd::locks::{self, Lock, LockKind, F_RDLCK, F_UNLCK, F_WRLCK, OFFSET_MAX};
     const SEEK_SET: i16 = 0;
     const SEEK_CUR: i16 = 1;
@@ -536,7 +548,7 @@ fn record_lock(
             Some(Err(narf_filesystem::FsError::Unsupported)) | None => {
                 locks::probe(locks::FileKey::of(&ops), request)
             }
-            _ => return Err(EIO),
+            Some(Err(error)) => return Err(copy_fs_errno(error)),
         };
         match blocker {
             // Only the type is written back when nothing is in the way.
@@ -565,22 +577,24 @@ fn record_lock(
             }
         }
         write_flock_to_user(layout, arg, &uf)?;
-        return Ok(None);
+        return Ok(LockEnd::Granted);
     }
 
     let file = locks::FileKey::of(&ops);
     match poll_blocking(ops.set_lock(request.owner, native, is_wait)) {
         Some(Ok(())) => {}
-        Some(Err(narf_filesystem::FsError::Unsupported)) | None => match locks::set(file, request) {
-            // A range was released, or may be read now: every waiter on this
-            // file retries NOW instead of riding out its 1 ms backstop.
-            Ok(true) => locks::wake_waiters(file),
-            Ok(false) => {}
-            Err(_) if is_wait => return Ok(Some(file.wait_queue())),
-            Err(_) => return Err(EAGAIN),
-        },
+        Some(Err(narf_filesystem::FsError::Unsupported)) | None => {
+            if is_ofd {
+                description.note_lock(file);
+            }
+            match lock_file_wait(ctx, task, file, request, is_wait) {
+                LockEnd::Granted => {}
+                other => return Ok(other),
+            }
+        }
+        // The server's own answer. EAGAIN arrives as `Busy`.
         Some(Err(narf_filesystem::FsError::Busy)) => return Err(EAGAIN),
-        _ => return Err(EIO),
+        Some(Err(error)) => return Err(copy_fs_errno(error)),
     }
     // "Detect close/fcntl races and recover by zapping all POSIX locks
     // associated with this file and our files_struct": another thread closed
@@ -595,25 +609,7 @@ fn record_lock(
             return Err(EBADF);
         }
     }
-    Ok(None)
-}
-
-/// The task's F_SETLKW is over, one way or another: take it out of the queue
-/// its parks registered it on, and clear the routing so that a later unrelated
-/// park can't register there.
-fn end_record_lock_wait(task: u64) {
-    let Some(uctx) = crate::user_task::current_user_task() else {
-        return;
-    };
-    // SAFETY: in-flight task's poller-pinned UserTaskCtx.
-    let queue = unsafe {
-        (*uctx)
-            .flock_key
-            .swap(0, core::sync::atomic::Ordering::AcqRel)
-    };
-    if queue != 0 {
-        crate::fd::locks::drop_waiter(queue, task);
-    }
+    Ok(LockEnd::Granted)
 }
 
 pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
@@ -1080,70 +1076,13 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
         cmd,
         F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW
     ) {
-        let queue = match record_lock(task, fd, cmd, arg, flock_layout) {
-            Ok(None) => {
-                end_record_lock_wait(task);
-                ctx.set_return(SyscallReturn::ok(0));
-                return;
+        match record_lock(ctx, task, fd, cmd, arg, flock_layout) {
+            LockEnd::Granted => ctx.set_return(SyscallReturn::ok(0)),
+            LockEnd::Errno(errno) => ctx.set_return(errno_ret(errno)),
+            LockEnd::Interrupted => {
+                restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
             }
-            // Linux F_SETLKW is signal-interruptible (EINTR) — check before
-            // parking so a pending signal breaks the wait instead of being
-            // starved by the retry loop.
-            Ok(Some(_)) if is_signal_pending(task) => {
-                end_record_lock_wait(task);
-                ctx.set_return(errno_ret(EINTR));
-                return;
-            }
-            Ok(Some(queue)) => queue,
-            Err(errno) => {
-                end_record_lock_wait(task);
-                ctx.set_return(errno_ret(errno));
-                return;
-            }
-        };
-        // Park ~1ms with RIP rewound so the WHOLE fcntl re-executes on
-        // resume and retries the lock — the same re-execute shape as the
-        // blocking console read; the holder's unlock, close or exit makes a
-        // later retry succeed. No executor wired (the kernel-test harness) →
-        // degrade to the non-blocking EAGAIN answer, like flock's
-        // no-executor tail.
-        if let (Some(uctx), Some(hook)) = (
-            crate::user_task::current_user_task(),
-            crate::user_task::yield_hook(),
-        ) {
-            let resume_rip = ctx.rip().wrapping_sub(2);
-            ctx.set_rip(resume_rip);
-            let dl = narf_scheduler::narf_time::monotonic_ns().saturating_add(1_000_000);
-            // SAFETY: `uctx` is the live per-task UserTaskCtx from
-            // current_user_task(); we hold the only reference while
-            // setting the deadline and saving the RIP-rewound CPU
-            // state before the yield hook hands the task over.
-            unsafe {
-                let uc = &*uctx;
-                // Clear a stale futex_uaddr so the park can't
-                // mis-route into the futex branch (same guard
-                // as the blocking pipe-read park).
-                uc.futex_uaddr
-                    .store(0, core::sync::atomic::Ordering::Release);
-                // Route the park to the file's waiter queue
-                // (park_should_block registers the waker there),
-                // so the holder's unlock wakes us immediately.
-                uc.flock_key
-                    .store(queue, core::sync::atomic::Ordering::Release);
-                uc.sleep_deadline_ns
-                    .store(dl, core::sync::atomic::Ordering::Release);
-                ctx.save_user_state(uc.state.get() as *mut u8);
-                *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
-                if narf_scheduler::stackful::user_own_stack_enabled() {
-                    own_stack_block(ctx);
-                    return;
-                }
-                hook(uctx);
-            }
-            // unreachable when parked
         }
-        end_record_lock_wait(task);
-        ctx.set_return(errno_ret(EAGAIN));
         return;
     }
 

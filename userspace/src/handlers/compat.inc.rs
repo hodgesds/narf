@@ -17347,9 +17347,11 @@ fn read_user_u32(ptr: u64) -> u32 {
     // SAFETY: Valid memory or trusted environment
     let _ = unsafe { copy_from_user(&mut b, ptr) };
     u32::from_ne_bytes(b)
+    use crate::fd::locks::{LockKind, F_WRLCK, OFFSET_MAX};
 }
 
 #[inline]
+    let mut hidden = false;
 fn read_user_u64(ptr: u64) -> u64 {
     let mut b = [0u8; 8];
     // SAFETY: same contract as read_user_u32.
@@ -17378,136 +17380,52 @@ fn write_user_u16(ptr: u64, val: u16) {
     let _ = unsafe { copy_to_user(ptr, &b) };
 }
 
-// ── flock(2) — advisory file locking ────────────────────────────
-//
-// Per-file lock state keyed by the FdEntry's Arc<dyn FileOps>
-// raw pointer (so dup'd fds share a lock; distinct files get
-// distinct locks). Stage-1: shared (LOCK_SH = N readers) /
-// exclusive (LOCK_EX = single writer) / unlock (LOCK_UN). Lock
-// owner tracking lets a future LOCK_EX acquire detect "this
-// task already holds an exclusive lock" and return success.
+// ── Advisory locks: flock(2), fcntl(2) ──────────────────────────
 
-const LOCK_SH: u32 = 1;
-const LOCK_EX: u32 = 2;
-const LOCK_NB: u32 = 4;
-const LOCK_UN: u32 = 8;
-
-/// One holder of a `flock(2)` lock.
-///
-/// Owned by the OPEN FILE DESCRIPTION, as Linux owns them — `fl_file` is
-/// the `struct file *`. This used to be a task id plus an anonymous count
-/// of shared holders, which got three things wrong at once:
-///
-///   * `dup`/`fork` aliases and the ORIGINAL descriptor share one lock in
-///     Linux, and closing one alias releases nothing. Keyed by task, two
-///     descriptions in one process were indistinguishable, so two
-///     independent `open()`s could not conflict — which is precisely the
-///     case `flock` single-instance guards are built on.
-///   * `LOCK_UN` decremented `shared_count` without checking the caller
-///     held anything, so a task that never locked could release someone
-///     else's shared lock.
-///   * a shared hold could not be attributed to anyone, so task exit left
-///     it behind forever. The teardown sweep said so in as many words:
-///     "Shared holds are an anonymous count and can't be attributed".
-#[derive(Clone, Copy, Debug)]
-struct FlockHolder {
-    /// Description identity — `fd::FdTable::description_lock_owner`.
-    owner: u64,
-    exclusive: bool,
+/// How a lock request ended, for the system call that made it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockEnd {
+    Granted,
+    Errno(i64),
+    /// A signal ended the wait: -ERESTARTSYS.
+    Interrupted,
 }
 
-#[derive(Default, Debug)]
-struct FlockEntry {
-    /// Every description currently holding this file. At most one entry
-    /// per owner; a re-lock CONVERTS it, as `flock_lock_inode` does.
-    holders: alloc::vec::Vec<FlockHolder>,
-    /// `st_dev` / `st_ino`, for `/proc/locks`. Recorded on acquisition for
-    /// the same reason the record-lock table records it: the key is a
-    /// `FileOps` pointer that cannot be resolved back to a file later.
-    dev: u64,
-    ino: u64,
-}
-
-impl FlockEntry {
-    fn position_of(&self, owner: u64) -> Option<usize> {
-        self.holders.iter().position(|h| h.owner == owner)
-    }
-    /// Any holder that is not `owner`.
-    fn other_holder_exists(&self, owner: u64) -> bool {
-        self.holders.iter().any(|h| h.owner != owner)
-    }
-    /// Any OTHER description holding it exclusively.
-    fn other_exclusive(&self, owner: u64) -> bool {
-        self.holders.iter().any(|h| h.owner != owner && h.exclusive)
-    }
-}
-
-use crate::fd::locks::FileKey;
-
-static FLOCK_TABLE: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<FileKey, FlockEntry>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// `fs/locks.c::flock_lock_inode`, reduced to what NARF models.
-///
-/// `owner` is the open file description, not the task — see
-/// [`FlockHolder`]. A second lock from the SAME description converts the
-/// one it already holds rather than adding another, which is why every arm
-/// tests `other_*` rather than "is the table empty".
-fn flock_try(file_ptr: usize, op: u32, owner: u64, dev: u64, ino: u64) -> Result<(), ()> {
-    let key = FileKey::new(file_ptr, dev, ino);
-    let mut g = FLOCK_TABLE.lock();
-    let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
-    let e = map.entry(key).or_default();
-    if e.holders.is_empty() {
-        e.dev = dev;
-        e.ino = ino;
-    }
-    if op & LOCK_UN != 0 {
-        // Release only what THIS description holds. Unlocking something
-        // never acquired is a no-op success, as it is on Linux.
-        if let Some(i) = e.position_of(owner) {
-            e.holders.remove(i);
+/// `locks_lock_file_wait`: take `lock` on `file`, or give up the range for
+/// F_UNLCK. A request that `sleeps` waits until nothing is in its way.
+pub(crate) fn lock_file_wait(
+    ctx: &mut dyn TrapContext,
+    task: u64,
+    file: crate::fd::locks::FileKey,
+    lock: crate::fd::locks::Lock,
+    sleeps: bool,
+) -> LockEnd {
+    use crate::fd::locks::{Refused, Request};
+    // For the state dumps.
+    let note_wait = |id: usize| {
+        if let Some(uctx) = crate::user_task::current_user_task() {
+            // SAFETY: the in-flight task's poller-pinned context; an atomic.
+            unsafe { (*uctx).flock_key.store(id, Ordering::Relaxed) };
         }
-        if e.holders.is_empty() {
-            map.remove(&key);
+    };
+    let request = Request::new(file, lock, task);
+    loop {
+        match request.set(sleeps) {
+            Ok(()) => return LockEnd::Granted,
+            Err(Refused::Conflict(_)) => return LockEnd::Errno(EAGAIN),
+            Err(Refused::Deadlock) => return LockEnd::Errno(EDEADLK),
+            Err(Refused::Blocked) => {}
         }
-        return Ok(());
+        note_wait(request.id());
+        let arm = |waker: &core::task::Waker| request.arm(waker);
+        let end = wait_event_interruptible(ctx, None, || request.woken(), arm);
+        note_wait(0);
+        match end {
+            WaitEnd::Done | WaitEnd::TimedOut => {}
+            WaitEnd::Interrupted => return LockEnd::Interrupted,
+            WaitEnd::NoStack => return LockEnd::Errno(EAGAIN),
+        }
     }
-    if op & LOCK_EX != 0 {
-        // Exclusive conflicts with any other holder, shared or not.
-        if e.other_holder_exists(owner) {
-            // Linux drops the shared lock before waiting for conversion.
-            // Otherwise two readers upgrading together would wait forever.
-            if let Some(i) = e.position_of(owner) {
-                e.holders.remove(i);
-            }
-            return Err(());
-        }
-        match e.position_of(owner) {
-            Some(i) => e.holders[i].exclusive = true,
-            None => e.holders.push(FlockHolder {
-                owner,
-                exclusive: true,
-            }),
-        }
-        return Ok(());
-    }
-    if op & LOCK_SH != 0 {
-        // Shared conflicts only with another description's exclusive.
-        if e.other_exclusive(owner) {
-            return Err(());
-        }
-        match e.position_of(owner) {
-            Some(i) => e.holders[i].exclusive = false,
-            None => e.holders.push(FlockHolder {
-                owner,
-                exclusive: false,
-            }),
-        }
-        return Ok(());
-    }
-    Err(())
 }
 
 /// `/proc/<pid>/task/` contents: the thread ids of `pid`'s group,
@@ -17535,11 +17453,8 @@ pub fn proc_thread_list(pid: u64) -> alloc::vec::Vec<u64> {
         .collect()
 }
 
-/// `/proc/locks` rows for every advisory lock this kernel holds.
-///
-/// Both registries feed it: `fd::locks` (the `fcntl` record locks, POSIX
-/// and OFD alike) and the `flock(2)` table. Linux lists all three flavours
-/// in the one file, and `lslocks` expects to find them there.
+/// `/proc/locks` rows for every advisory lock this kernel holds, `fcntl` and
+/// `flock` alike, and for the requests that wait for one.
 ///
 /// The pid translation happens HERE rather than in procfs, because it is
 /// namespace-relative: `report_pid_to` maps the owner into the READER's
@@ -17551,90 +17466,40 @@ pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::
     let reader = current_task_id();
     let mut rows = alloc::vec::Vec::new();
 
-    for (file, l) in crate::fd::locks::snapshot() {
-        let ofd = l.kind == crate::fd::locks::LockKind::Ofd;
-        let pid = if ofd {
+    for row in crate::fd::locks::snapshot() {
+        let lock = row.lock;
+        let pid = if lock.kind == LockKind::Ofd {
             -1
         } else {
-            report_pid_to(reader, l.pid) as i32
+            report_pid_to(reader, lock.pid) as i32
         };
-        // `locks_show`: a process outside the reader's pid namespace.
-        if pid == 0 {
+        // `locks_show`: a lock of a process outside the reader's pid namespace
+        // is left out, and so are the requests that wait for it. A request is
+        // shown all the same.
+        if row.depth == 0 {
+            hidden = pid == 0;
+        }
+        if hidden {
             continue;
         }
         rows.push(LockRow {
-            flavour: if ofd {
-                LockFlavour::Ofd
-            } else {
-                LockFlavour::Posix
+            number: row.number,
+            depth: row.depth,
+            flavour: match lock.kind {
+                LockKind::Posix => LockFlavour::Posix,
+                LockKind::Ofd => LockFlavour::Ofd,
+                LockKind::Flock => LockFlavour::Flock,
             },
-            exclusive: l.ty == crate::fd::locks::F_WRLCK,
+            exclusive: lock.ty == F_WRLCK,
             pid,
-            dev: file.dev,
-            ino: file.ino,
-            start: l.start as u64,
+            dev: row.file.dev,
+            ino: row.file.ino,
+            start: lock.start as u64,
             // Linux's `fl_end == OFFSET_MAX`, which renders as EOF.
-            end: (l.end != crate::fd::locks::OFFSET_MAX).then_some(l.end as u64),
+            end: (lock.end != OFFSET_MAX).then_some(lock.end as u64),
         });
-    }
-
-    for (dev, ino, owner, exclusive) in flock_snapshot() {
-        rows.push(LockRow {
-            flavour: LockFlavour::Flock,
-            exclusive,
-            // A flock lock is owned by the description too, so Linux has
-            // no pid for it either — `locks_translate_pid` keys on
-            // FL_OFDLCK, which flock locks do not set, so it reports the
-            // creating process. NARF does not retain one, and inventing
-            // the current reader's pid would be worse than -1.
-            pid: -1,
-            dev,
-            ino,
-            // flock is whole-file: Linux prints a literal "0 EOF".
-            start: 0,
-            end: None,
-        });
-        let _ = owner;
     }
     rows
-}
-
-/// Every `flock(2)` holder currently on file, for `/proc/locks`.
-///
-/// One row per holding description, which is only expressible because the
-/// holders are a list of owners rather than the anonymous shared COUNT
-/// they used to be — the count could not name anyone, so the file could
-/// not have listed them.
-pub(crate) fn flock_snapshot() -> alloc::vec::Vec<(u64, u64, u64, bool)> {
-    let g = FLOCK_TABLE.lock();
-    let Some(map) = g.as_ref() else {
-        return alloc::vec::Vec::new();
-    };
-    map.values()
-        .flat_map(|e| {
-            e.holders
-                .iter()
-                .map(move |h| (e.dev, e.ino, h.owner, h.exclusive))
-        })
-        .collect()
-}
-
-/// Drop every `flock(2)` lock held by one open file description.
-///
-/// Called from that description's `Drop`, which is what "the last
-/// descriptor referring to it was closed" actually means — the same
-/// release rule, and the same hook, as an OFD record lock.
-pub(crate) fn release_flock_owner(owner: u64) {
-    let mut g = FLOCK_TABLE.lock();
-    let Some(map) = g.as_mut() else {
-        return;
-    };
-    for e in map.values_mut() {
-        if let Some(i) = e.position_of(owner) {
-            e.holders.remove(i);
-        }
-    }
-    map.retain(|_, e| !e.holders.is_empty());
 }
 
 // ── Terminal attributes (termios) ───────────────────────────────

@@ -8,17 +8,15 @@ use super::*;
 pub(crate) fn sys_close(ctx: &mut dyn TrapContext) {
     let fd = ctx.args().arg0 as u32;
     let task = current_task_id();
-    // Remove the slot in one fd-table transaction, but keep its backing Arc
-    // alive for flush and object-specific cleanup below. Linux makes the fd
-    // unavailable before the potentially blocking flush hook too.
+    // The descriptor is gone before the flush, which can block, and stays gone
+    // if that fails.
     let Some(file) = fd::with_table(task, |table| table.take(fd)).flatten() else {
         ctx.set_return(errno_ret(EBADF));
         return;
     };
-    let ops = file.ops.clone();
-    fd::close_files(task, [file]);
-    // The file's name, and the inotify close event that carries it, go with
-    // the open file description when its last descriptor closes.
-    crate::mqueue::notify_close_fd(task, fd, ops.mq_queue_id());
-    ctx.set_return(SyscallReturn::ok(0));
+    // `SYSCALL_DEFINE1(close)` returns what `filp_flush` did.
+    ctx.set_return(match fd::filp_close(task, file) {
+        Ok(()) => SyscallReturn::ok(0),
+        Err(error) => errno_ret(copy_fs_errno(error)),
+    });
 }

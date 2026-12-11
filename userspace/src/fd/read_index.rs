@@ -27,6 +27,9 @@ pub(super) struct SharedTable {
     cleanup_task: u64,
     /// [`FdTable::owner_id`].
     id: u64,
+    /// `files_struct::count`: the tasks that use this table. A lookup's
+    /// reference is not one of them.
+    users: AtomicUsize,
 }
 
 static NEXT_TABLE_ID: AtomicU64 = AtomicU64::new(1);
@@ -42,7 +45,29 @@ impl SharedTable {
             view,
             cleanup_task,
             id,
+            users: AtomicUsize::new(1),
         }
+    }
+
+    pub(super) fn add_user(&self) {
+        self.users.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns whether that was the last user.
+    pub(super) fn put_user(&self) -> bool {
+        self.users.fetch_sub(1, Ordering::AcqRel) == 1
+    }
+
+    pub(super) fn is_shared(&self) -> bool {
+        self.users.load(Ordering::Acquire) > 1
+    }
+
+    /// Take out every file of a table without users. The RCU view is retired
+    /// first: it cannot describe a table that loses all its slots at once.
+    pub(super) fn take_all(&self) -> Vec<super::ClosedFile> {
+        let mut table = self.lock();
+        self.view.disable();
+        table.take_all()
     }
 
     pub(super) fn lock(&self) -> TableGuard<'_> {
@@ -79,8 +104,9 @@ impl SharedTable {
 
 impl Drop for SharedTable {
     fn drop(&mut self) {
-        // A lookup may retain this owner across the last task's detach. Put
-        // final-close cleanup on the owner's lifetime, not try_unwrap success.
+        // The last user has closed the files (`put_files`). What can be left is
+        // what a lookup that raced with that still installed, or a whole table
+        // dropped by a test.
         let table =
             core::mem::replace(&mut self.inner, IrqSafeSpinLock::new(FdTable::new())).into_inner();
         let FdTable {
@@ -544,7 +570,7 @@ mod tests {
         smoke_fd_rcu_irq_and_whole_table_replacement
     );
 
-    fn smoke_fd_rcu_last_lookup_owner_releases_socket() -> TestResult {
+    fn smoke_fd_rcu_last_exit_releases_socket() -> TestResult {
         with_setup(|| {
             let first = call(Syscall::SocketOpen.raw(), a2(1, 1, 0)).ok_or("socket status")?;
             if first < 0 {
@@ -576,13 +602,15 @@ mod tests {
             if second < 0 {
                 return Err("second socket failed");
             }
-            if bind(second as u64) != Some(-98) {
-                return Err("temporary table owner did not retain binding");
+            // `put_files_struct`: the last thread's exit closes the files, and
+            // whoever still holds the table finds it empty.
+            if bind(second as u64) != Some(0) {
+                return Err("a held table kept its files open after the last exit");
+            }
+            if owner.table.lock().get(first as u32).is_some() {
+                return Err("a closed table still names its files");
             }
             drop(owner);
-            if bind(second as u64) != Some(0) {
-                return Err("last lookup owner failed to release binding");
-            }
             crate::fd::detach(FAKE_TASK);
             if super::super::TABLES[super::super::table_shard(FAKE_TASK)]
                 .tables
@@ -596,7 +624,7 @@ mod tests {
     }
     kernel_test_in!(
         "syscall_abi/fd_rcu",
-        smoke_fd_rcu_last_lookup_owner_releases_socket
+        smoke_fd_rcu_last_exit_releases_socket
     );
 
     fn smoke_fd_rcu_fork_share_and_unshare() -> TestResult {

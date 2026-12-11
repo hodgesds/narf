@@ -61,6 +61,11 @@ fn read_i64(buf: &[u8]) -> i64 {
     i64::from_le_bytes(buf[..8].try_into().unwrap())
 }
 
+/// `task_tgid(current)`, who owns a notification: the ProcessId.
+fn process_of(task: u64) -> u64 {
+    crate::handlers::task_to_pid_raw(task).unwrap_or(task)
+}
+
 fn namespace_id(task: u64) -> u64 {
     #[cfg(feature = "container")]
     {
@@ -395,7 +400,8 @@ pub fn sys_mq_timedsend(ctx: &mut dyn TrapContext) {
                     // task_tgid_nr_ns(sender, receiver_ns) — the SENDER's pid in
                     // the RECEIVER's namespace, NOT 0. (#25)
                     const SI_MESGQ: i32 = -3;
-                    let receiver = notification.task_id;
+                    let receiver = crate::handlers::pid_to_task_raw(notification.pid)
+                        .unwrap_or(notification.pid);
                     let sender = current_task_id();
                     let sender_outer = crate::handlers::task_to_pid_raw(sender).unwrap_or(sender);
                     let si_pid = crate::handlers::report_pid_to(receiver, sender_outer) as u32;
@@ -471,13 +477,13 @@ pub fn sys_mq_notify(ctx: &mut dyn TrapContext) {
             return;
         }
         Some(narf_filesystem::MqueueNotification {
-            task_id: task,
+            pid: process_of(task),
             method,
             signal: if method == SIGEV_SIGNAL { signal } else { 0 },
             value,
         })
     };
-    match mqueuefs::notify(id, task, notification) {
+    match mqueuefs::notify(id, process_of(task), notification) {
         Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
         Err(error) => ctx.set_return(err(mq_errno(error))),
     }
@@ -1003,18 +1009,10 @@ pub(crate) fn notify_modify_description(description: &crate::fd::OpenFileDescrip
     }
 }
 
-/// Release the mqueue notification `fd` registered, on its close.
-///
-/// `sys_close` removes the descriptor before running close hooks, matching
-/// Linux's close ordering.  Carry the mqueue handle from the retained file
-/// object instead of looking the now-closed descriptor up again. The
-/// inotify close event is not sent here: Linux sends it from `__fput`, when
-/// the last reference to the description goes (`OpenFileDescription`'s
-/// `Drop`, via [`notify_close`]).
-pub(crate) fn notify_close_fd(task: u64, _fd: u32, queue_id: Option<u64>) {
-    if let Some(handle_id) = queue_id {
-        mqueuefs::close_notification(handle_id, task);
-    }
+/// `mqueue_flush_file`: a process that closes any descriptor of a queue, also
+/// by its exit or by exec, gives up the notification it registered there.
+pub(crate) fn flush_file(task: u64, handle_id: u64) {
+    mqueuefs::close_notification(handle_id, process_of(task));
 }
 
 /// `fsnotify_close` for a description opened on `path`.

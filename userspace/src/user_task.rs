@@ -514,19 +514,15 @@ pub struct UserTaskCtx {
     /// itself — otherwise the future keeps the pre-exec address space alive
     /// until the task exits (Linux `exec_mmap` drops the old mm at exec).
     process: core::sync::atomic::AtomicPtr<crate::UserProcess>,
-    /// Non-zero while this task is parked in a blocked F_SETLKW: the
-    /// lock-table key it waits on. `park_should_block` registers the
-    /// task's waker on `fd::locks`' per-key waiter queue through this,
-    /// exactly like `futex_uaddr` routes to the futex queue, so an
-    /// unlock wakes the waiter immediately instead of after its 1 ms
-    /// wheel backstop.
+    /// Non-zero while this task waits for an advisory lock
+    /// (`fd::locks::Request`): the request's id. Only for the state dumps; the
+    /// request holds the waker.
     pub flock_key: core::sync::atomic::AtomicUsize,
 
     /// Non-zero while this task is parked in a blocking `rt_sigtimedwait`:
     /// the userspace `sigset_t` it is waiting on (bit N-1 = signal N — the
     /// same layout as `SIGNAL_PENDING`). Routes the park to the signal
-    /// waker exactly like `flock_key` routes to the flock waiter
-    /// queue: `park_should_block` installs the task's precise signal waker
+    /// waker: `park_should_block` installs the task's precise signal waker
     /// (so `wake_signal` from any raise path fires it promptly) and breaks
     /// the park when `handlers::sigwait_should_wake` reports a signal in
     /// the set pending (mask ignored — sigwait consumes blocked signals,
@@ -1784,7 +1780,7 @@ fn park_should_block(
     let (park_clock, park_expiry, deadline) =
         park_timer_target(uc, uc.sleep_deadline_ns.load(Ordering::Acquire));
     // Infinite SysV semaphore waits have a durable queue-local waker and no
-    // timer. Keep their hot handoff out of the generic I/O/futex/flock/timer
+    // timer. Keep their hot handoff out of the generic I/O/futex/timer
     // decision tree while preserving the same signal arm-then-recheck rule.
     // The routing-field guards make this fast path exclusive to a pure
     // semaphore park; any stale or combined state falls back to the full path.
@@ -1794,7 +1790,6 @@ fn park_should_block(
         && !uc.msg_wait_pending.load(Ordering::Acquire)
         && uc.futex_uaddr.load(Ordering::Acquire) == 0
         && uc.sigwait_set.load(Ordering::Acquire) == 0
-        && uc.flock_key.load(Ordering::Acquire) == 0
     {
         if crate::handlers::has_interrupting_signal(task_id) {
             uc.sleep_deadline_ns.store(0, Ordering::Release);
@@ -1871,7 +1866,6 @@ fn park_should_block(
                 if crate::handlers::is_signal_pending(task_id) {
                     crate::handlers::drop_signal_waker(task_id);
                     uc.sleep_deadline_ns.store(0, Ordering::Release);
-                    uc.flock_key.store(0, Ordering::Release);
                     return false; // deliver on the re-executed syscall's return
                 }
             }
@@ -2010,18 +2004,6 @@ fn park_should_block(
                     return false; // wake landed / word changed / retarget raced → re-execute
                 }
             }
-            // Blocked F_SETLKW: register on the lock key's waiter queue so
-            // the holder's unlock (or exit) wakes this task immediately. No
-            // re-check-after-register here — the request's full range isn't
-            // carried in the ctx; an unlock that raced the registration is
-            // caught by the 1 ms wheel backstop below, so the race costs one
-            // backstop period, never a wedge.
-            {
-                let fk = uc.flock_key.load(Ordering::Acquire);
-                if fk != 0 {
-                    crate::fd::locks::register_waiter(fk, task_id, waker.clone());
-                }
-            }
             // Park on the timer wheel. Finite sleeps/timeouts arm at their real
             // deadline; infinite parks with a durable condition arm no timer and
             // rely purely on their io/futex/signal/per-fd Readiness waker.
@@ -2098,10 +2080,6 @@ fn park_should_block(
         }
         uc.futex_uaddr.store(0, Ordering::Release);
         uc.futex_namespace.store(0, Ordering::Release);
-        uc.futex_park_pi.store(false, Ordering::Release);
-        // The waiter-queue entry (if any) is dropped by the re-executed
-        // fcntl's exit paths, which know the key; just clear the routing.
-        uc.flock_key.store(0, Ordering::Release);
         // Sigwait routing: the re-executed rt_sigtimedwait re-arms it if it
         // parks again (timeout expiry is detected via blocking_deadline_ns).
         uc.sigwait_set.store(0, Ordering::Release);
