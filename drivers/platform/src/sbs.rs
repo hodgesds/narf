@@ -80,6 +80,9 @@ use narf_power::{register_source, PowerSource, PowerSourceType};
 
 use crate::smbus::SmbusError;
 
+#[path = "sbs_charger.rs"]
+mod charger;
+
 // ── Fixed SMBus addresses (ACPI 6.4 Table 10.1) ─────────────────
 
 /// Smart Battery Charger.
@@ -817,7 +820,7 @@ fn read_block_string<T: SbsTransport>(t: &T, cmd: u8) -> Result<String, SbsError
 #[derive(Debug)]
 pub struct SbsSubsystem<T: SbsTransport> {
     manager: ManagerKind,
-    charger_present: bool,
+    charger_info: Option<charger::SpecInfo>,
     batteries: Vec<SbsBattery<T>>,
     last_rsoc: [Option<u8>; 4],
 }
@@ -828,7 +831,7 @@ impl<T: SbsTransport> SbsSubsystem<T> {
     }
 
     pub fn charger_present(&self) -> bool {
-        self.charger_present
+        self.charger_info.is_some()
     }
 
     pub fn batteries(&self) -> &[SbsBattery<T>] {
@@ -849,11 +852,11 @@ pub fn discover<T: SbsTransport>(transport: Arc<T>, sbs_count: u8) -> SbsSubsyst
     // (ChargerSpecInfo bit 4). Any error reads as "no charger
     // answering" — battery probing below is the authoritative
     // path, and a charger is not required for it.
-    let (charger_present, charger_embedded) =
-        match transport.read_word(ADDR_CHARGER, CMD_CHARGER_SPEC_INFO) {
-            Ok(v) => (true, v & CHARGER_SPEC_INFO_SELECTOR_SUPPORT != 0),
-            Err(_) => (false, false),
-        };
+    let charger_info = transport
+        .read_word(ADDR_CHARGER, CMD_CHARGER_SPEC_INFO)
+        .ok()
+        .map(charger::SpecInfo);
+    let charger_embedded = charger_info.is_some_and(|info| info.selector());
 
     let mut manager = ManagerKind::None;
     let mut supported_mask: u8 = 0x01;
@@ -931,7 +934,7 @@ pub fn discover<T: SbsTransport>(transport: Arc<T>, sbs_count: u8) -> SbsSubsyst
 
     SbsSubsystem {
         manager,
-        charger_present,
+        charger_info,
         batteries,
         last_rsoc: [None; 4],
     }
@@ -1061,6 +1064,9 @@ pub fn init() {
             slot: bat.slot(),
             name,
         }));
+    }
+    if let Some(info) = sub.charger_info {
+        charger::publish(&dev.path, info);
     }
     *SUBSYSTEM.lock() = Some(sub);
 }
@@ -1872,6 +1878,25 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers-platform-sbs", smoke_sbs_charger_embedded_selector);
+
+    fn smoke_sbs_charger_without_battery() -> TestResult {
+        let empty = |spec| Arc::new(FakeBus::new(vec![None], None, None, spec));
+        let sub = discover(empty(Some(0x0013)), 0);
+        check!(
+            sub.batteries().is_empty(),
+            "charger must not imply a battery"
+        );
+        check!(
+            sub.charger_info.is_some_and(|info| info.0 == 0x0013),
+            "preserve the charger's capabilities without a pack"
+        );
+        check!(
+            !discover(empty(None), 0).charger_present(),
+            "absent charger must not be published"
+        );
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers-platform-sbs", smoke_sbs_charger_without_battery);
 
     fn smoke_sbs_system_manager_presented_battery() -> TestResult {
         // A System Manager answers BatterySystemState (0x01) but
