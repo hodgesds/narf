@@ -372,11 +372,15 @@ fn smoke_cputime_dispatches_count() -> TestResult {
     if task.dispatches() != 0 {
         return TestResult::Fail("a fresh task reports dispatches before running");
     }
-    task.note_dispatch();
-    task.note_dispatch();
-    task.note_dispatch();
+    let now = narf_time::now_cycles();
+    for at in [1, 2, now] {
+        task.note_dispatch(at);
+    }
     if task.dispatches() != 3 {
         return TestResult::Fail("note_dispatch did not count each dispatch");
+    }
+    if task.exec_start_ns() != narf_time::cycles_to_ns(now) {
+        return TestResult::Fail("exec_start is the time of the last dispatch");
     }
     TestResult::Pass
 }

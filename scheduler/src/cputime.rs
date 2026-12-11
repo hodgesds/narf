@@ -131,6 +131,16 @@ pub struct TaskCputime {
     /// resume/dispatch path — so a task that has run at all reports >= 1,
     /// on both arches and both execution models.
     dispatches: AtomicU64,
+    /// Dispatches on another CPU than the one before (`se.nr_migrations`).
+    migrations: AtomicU64,
+    /// When it last came to a CPU, in TSC cycles (`se.exec_start`).
+    exec_start_cycles: AtomicU64,
+    /// Its virtual runtime as of the last pick, in cycles (`se.vruntime`).
+    vruntime_cycles: AtomicU64,
+    /// When AVX-512 state was last saved for it, in TSC cycles, or 0
+    /// (`fpu->avx512_timestamp`).
+    #[cfg(target_arch = "x86_64")]
+    avx512_cycles: AtomicU64,
 }
 
 const _: () = assert!(core::mem::align_of::<TaskCputime>() > WORD_FLAGS);
@@ -169,6 +179,11 @@ impl TaskCputime {
             ssbd: AtomicBool::new(false),
             run_delay_cycles: AtomicU64::new(0),
             dispatches: AtomicU64::new(0),
+            migrations: AtomicU64::new(0),
+            exec_start_cycles: AtomicU64::new(0),
+            vruntime_cycles: AtomicU64::new(0),
+            #[cfg(target_arch = "x86_64")]
+            avx512_cycles: AtomicU64::new(0),
         }
     }
 
@@ -185,10 +200,50 @@ impl TaskCputime {
         narf_time::cycles_to_ns(self.run_delay_cycles.load(Ordering::Relaxed))
     }
 
-    /// Count one dispatch of this task, at slice start.
+    /// Count one dispatch of this task, at slice start `now`.
     #[inline]
-    pub(crate) fn note_dispatch(&self) {
+    pub(crate) fn note_dispatch(&self, now: u64) {
         self.dispatches.fetch_add(1, Ordering::Relaxed);
+        self.exec_start_cycles.store(now, Ordering::Relaxed);
+    }
+
+    /// When the task last came to a CPU, in ns since boot.
+    pub fn exec_start_ns(&self) -> u64 {
+        narf_time::cycles_to_ns(self.exec_start_cycles.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(crate) fn note_migration(&self) {
+        self.migrations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How often the task came to another CPU than the one before.
+    pub fn migrations(&self) -> u64 {
+        self.migrations.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn note_vruntime(&self, cycles: u64) {
+        self.vruntime_cycles.store(cycles, Ordering::Relaxed);
+    }
+
+    /// The task's virtual runtime when it was last picked.
+    pub fn vruntime_ns(&self) -> u64 {
+        narf_time::cycles_to_ns(self.vruntime_cycles.load(Ordering::Relaxed))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn note_avx512(&self, now: u64) {
+        self.avx512_cycles.store(now, Ordering::Relaxed);
+    }
+
+    /// How long ago the task was last switched out with AVX-512 state in its
+    /// registers. `None` if it never was.
+    #[cfg(target_arch = "x86_64")]
+    pub fn avx512_elapsed_ns(&self) -> Option<u64> {
+        let at = self.avx512_cycles.load(Ordering::Relaxed);
+        (at != 0).then(|| narf_time::cycles_to_ns(narf_time::now_cycles().saturating_sub(at)))
     }
 
     /// Dispatches so far (slice starts), including the slice running now.

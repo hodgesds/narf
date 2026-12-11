@@ -827,6 +827,10 @@ pub mod xsave {
     pub unsafe fn init_task_fpu();
     pub unsafe fn fpu_save(buf: *mut u8);
     pub unsafe fn fpu_restore(buf: *const u8);
+    /// Whether tasks may use AVX-512, and whether an image that `fpu_save`
+    /// made has such state in use.
+    pub fn avx512_enabled() -> bool;
+    pub unsafe fn saved_avx512(buf: *const u8) -> bool;
 }
 ```
 

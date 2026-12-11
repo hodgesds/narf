@@ -1637,6 +1637,11 @@ impl TaskCputime {
     pub fn set_ssbd(&self, on: bool);       // Linux TIF_SSBD
     #[cfg(target_arch = "x86_64")]
     pub fn ssbd(&self) -> bool;
+    pub fn migrations(&self) -> u64;        // se.nr_migrations
+    pub fn exec_start_ns(&self) -> u64;     // last time it came to a CPU
+    pub fn vruntime_ns(&self) -> u64;       // as of its last pick
+    #[cfg(target_arch = "x86_64")]
+    pub fn avx512_elapsed_ns(&self) -> Option<u64>; // /proc/<pid>/arch_status
 }
 #[cfg(target_arch = "x86_64")]
 pub fn cputime::refresh_ssbd();             // apply the running task's TIF_SSBD now
@@ -1674,6 +1679,11 @@ pub fn cputime::cputime_adjust(stime: u64, utime: u64, rtime: u64,
 - Idle with `narf_lib::kstat::nr_iowait(cpu) > 0` is iowait
   (`get_cpu_iowait_time_us`).
 - `ctxt` counts changes of the task (or idle) a CPU runs (`prev != next`).
+- `/proc/<pid>/sched` reads the last four. They are relaxed stores by the CPU
+  that dispatches the task, beside those that the dispatch makes already: the
+  start of the slice, the vruntime where `CURRENT_SCHED` is published, a
+  migration only when the CPU changed, and the AVX-512 time only when a
+  switch-out saved such state. No scheduling decision reads them.
 - Writers are the owning CPU only, with interrupts masked, inside a
   sequence-count section; a transition costs one TSC read and stores to the
   CPU's own cache lines — no lock, allocation or I/O. Readers on other CPUs
