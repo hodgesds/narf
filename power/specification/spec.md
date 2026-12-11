@@ -2960,6 +2960,17 @@ suspends the machine on a poll. The latest snapshot is cached for
 without re-evaluating AML; the watcher owns the button-counter
 drain cadence.
 
+#### 3.7.2 SBS charger telemetry
+
+The ACPI SBS driver exposes a responding SBS charger as the read-only
+`/sys/class/power_supply/sbs-charger` mains supply independently of any
+battery pack. `sbs_revision` and `sbs_selector_support` describe the
+capabilities at discovery; `online`, `present` (battery present), `status`,
+`sbs_charger_level`, and `sbs_status_word` read the live charger status.
+Reserved levels/revisions are reported as `unknown`; unreadable live
+properties return an I/O error, not zero. Reading these files does not
+program the charger or select a battery.
+
 ## 4. Invariants & safety properties
 
 - Suspend never returns without either `WokeUp` or `Aborted`;
