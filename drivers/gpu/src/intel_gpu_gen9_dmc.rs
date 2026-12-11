@@ -98,7 +98,7 @@ pub fn gen9_dmc_loaded() -> bool {
 /// Test-only reset for the installed flag. The flag is
 /// probe-global, so fixtures that share it set it up front
 /// instead of depending on run order.
-#[cfg(feature = "kernel-test")]
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn set_gen9_dmc_loaded_for_test(loaded: bool) {
     GEN9_DMC_LOADED.store(loaded, Ordering::SeqCst);
 }

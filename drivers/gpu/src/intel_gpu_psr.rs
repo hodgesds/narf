@@ -706,7 +706,7 @@ pub struct Psr1 {
 }
 
 /// `intel_psr_compute_config` for PSR1 on display 14.
-#[cfg(feature = "kernel-test")]
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn compute_psr1(
     sink: &Sink,
     timing: &crate::intel_gpu_dsb::Timing,

@@ -1924,7 +1924,7 @@ impl<'a, M: MmioWindow + ?Sized> LtPhy<'a, M> {
     }
 }
 
-#[cfg(feature = "kernel-test")]
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) mod tests {
     use super::*;
     use alloc::{collections::BTreeMap, vec::Vec};
