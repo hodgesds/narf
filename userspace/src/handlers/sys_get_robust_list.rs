@@ -51,20 +51,14 @@ pub(crate) fn sys_get_robust_list(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
-    let head = {
-        let g = ROBUST_LIST_TABLE.lock();
-        g.as_ref()
-            .and_then(|m| m.get(&task).copied())
-            .map(|(head, _len)| head)
-            .unwrap_or(0)
-    };
+    let head = crate::robust_list::head_of(task);
     // SAFETY: `len_out` is the user `size_t*` out-pointer; copy_to_user
     // range-validates the 8-byte write (a null pointer is rejected there,
     // which is exactly Linux's put_user failure).
     if unsafe {
         copy_to_user(
             len_out,
-            &handler_sys_set_robust_list::ROBUST_LIST_HEAD_SIZE.to_ne_bytes(),
+            &crate::robust_list::ROBUST_LIST_HEAD_SIZE.to_ne_bytes(),
         )
     }
     .is_err()

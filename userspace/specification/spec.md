@@ -3746,6 +3746,13 @@ exec needs it, or leaves when the group is dead. The rows that belong to the
 process (process group, session, terminal, start time, OOM adjustment, core
 dump filter, prctl state) stay until the last thread is gone.
 
+A thread that exits, or replaces its program, first goes through the robust
+futexes it registered (`set_robust_list`), while its address space is still
+there (Linux `futex_exit_release`, `futex_exec_release`). A word that names the
+thread by its `gettid()` gets FUTEX_OWNER_DIED, and one waiter is woken. Then
+the child-tid word is cleared and a waiter woken; an exec does that only if
+somebody else uses the address space. Both come before a vfork parent resumes.
+
 The child becomes runnable only after fallible validation, PID/TID allocation,
 namespace binding, pidfd installation, cgroup placement, and user-memory
 writes complete. Failure rolls those preparations back without publishing a

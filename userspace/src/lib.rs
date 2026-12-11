@@ -98,6 +98,7 @@ pub mod ptrace;
 #[cfg(target_arch = "x86_64")]
 mod resctrl;
 mod rlimit;
+mod robust_list;
 mod rps_files;
 pub mod seccomp;
 pub mod select;
@@ -206,6 +207,7 @@ mod abi_readahead_tests;
 mod abi_readdir_tests;
 mod abi_record_lock_tests;
 mod abi_remount_tests;
+mod abi_robust_list_tests;
 mod abi_sched_tests;
 mod abi_signal_tests;
 mod abi_socket_errno_tests;

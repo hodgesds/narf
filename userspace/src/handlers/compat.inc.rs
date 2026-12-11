@@ -4193,6 +4193,11 @@ pub(crate) fn exec_commit(
         }
     }
 
+    // Before the parent of a vfork, who may wait for these, runs again. A
+    // thread whose exec runs on the leader's task did this in its own exit.
+    if !new_task {
+        exec_mm_release(task);
+    }
     // CLONE_VFORK release: this child is now replacing its image, so it no
     // longer needs the shared address space — wake a parent suspended in
     // do_clone3's vfork park. (Load succeeded above, so the exec is committed.)
@@ -4215,20 +4220,12 @@ pub(crate) fn exec_commit(
     // with PR_SPEC_DISABLE_NOEXEC does not reach the new image. This runs
     // on the exec'ing task, so the CPU's SSBD is dropped here too.
     crate::speculation::exec(task);
-    // The alternate signal stack, robust-list head, and clear_child_tid
-    // uaddr all point into the OLD image's address space — Linux clears
-    // all three on exec. A surviving sigaltstack sp would have the next
-    // SA_ONSTACK delivery build a frame at an address the new image
-    // repurposed (wild user-stack write); a surviving clear_child_tid
-    // would zero an arbitrary word in the new image on exit.
+    // The alternate signal stack is in the OLD image's address space. A
+    // surviving sp would have the next SA_ONSTACK delivery build a frame at
+    // an address the new image repurposed (wild user-stack write).
     if let Some(m) = SIG_ALTSTACK.lock().as_mut() {
         m.remove(&task);
     }
-    if let Some(m) = ROBUST_LIST_TABLE.lock().as_mut() {
-        m.remove(&task);
-    }
-    // clear_child_tid tracking is a linux-compat-only path.
-    let _ = take_clear_child_tid(task);
     // FD_CLOEXEC sweep: close every fd marked close-on-exec (Linux
     // does this in the exec path). Without it, O_CLOEXEC fds leak
     // across exec — an fd-table leak that is also a sandbox-escape

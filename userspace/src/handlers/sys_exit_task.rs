@@ -71,7 +71,7 @@ fn exit_current_thread_status(
     stage_thread_exit_termination(pid, tid, wstatus);
     // Robust-futex owner-died walk — in-task context, before teardown
     // (see terminate_current_task).
-    robust_list_exit_walk(tid);
+    crate::robust_list::exit(tid);
     // Clear child_tid + wake NOW — Linux `mm_release` order (kernel/fork.c:
     // futex_exit_release, then clear_child_tid, BEFORE exit_files/exit_notify
     // and all other teardown). This is load-bearing for throughput, not just

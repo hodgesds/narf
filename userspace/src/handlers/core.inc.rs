@@ -6397,172 +6397,6 @@ fn copy_fd_to_fd(
     Ok(total)
 }
 
-/// Per-task robust-futex list head (`set_robust_list` / `get_robust_list`).
-/// Stored verbatim — NARF is single-threaded so there is no robust-list
-/// walk on thread exit, but the pointers round-trip faithfully.
-static ROBUST_LIST_TABLE: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, (u64, u64)>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Is `uaddr` backed by a PRESENT page in `as_ref`'s hardware page
-/// tables? This is the correct precondition for a fixup-less
-/// `copy_from_user`: region (VMA) membership does not imply a present
-/// page, so probing the page tables — exactly the translation the CPU's
-/// read will perform — is what keeps a bogus-but-canonical user pointer
-/// (robust_smoke's head=0x1234abcd0000) from faulting the kernel fatally.
-#[cfg(target_arch = "x86_64")]
-fn user_page_present(as_ref: &AddressSpace, uaddr: u64) -> bool {
-    // SAFETY: called from the dying task's own exit context with its AS
-    // active, so `root` is the live, identity-reachable PML4; `translate`
-    // only reads page-table memory reachable from that root.
-    unsafe { narf_memory::x86_64::paging::translate(as_ref.root, VirtAddr::new(uaddr)).is_some() }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn user_page_present(as_ref: &AddressSpace, uaddr: u64) -> bool {
-    // SAFETY: same invariant as the x86_64 walk above. The aarch64 walker
-    // follows valid table descriptors from the live TTBR0 root and returns
-    // None for lazy/PROT_NONE regions with no leaf descriptor.
-    unsafe { narf_memory::aarch64::paging::translate(as_ref.root, VirtAddr::new(uaddr)).is_some() }
-}
-
-/// Exit-time robust-futex walk (Linux `exit_robust_list`). Runs in the
-/// DYING task's own syscall/trap context — the user AS is still active,
-/// so plain `copy_from_user`/`copy_to_user` resolve the list — before
-/// the exit bookkeeping tears anything down.
-///
-/// For every lock in the thread's registered robust list whose owner
-/// field matches the dying tid: set FUTEX_OWNER_DIED (preserving
-/// FUTEX_WAITERS), bump the wake generation, and wake one waiter — so
-/// a peer blocked on a robust pthread_mutex held by a dying thread
-/// recovers with EOWNERDEAD instead of deadlocking forever.
-///
-/// Layout (uapi <linux/futex.h>, x86_64):
-///   struct robust_list       { struct robust_list *next; }        // +0
-///   struct robust_list_head  { struct robust_list list;           // +0
-///                               long futex_offset;                // +8
-///                               struct robust_list *list_op_pending } // +16
-pub(crate) fn robust_list_exit_walk(tid: u64) {
-    const FUTEX_TID_MASK: u32 = 0x3FFF_FFFF;
-    const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
-    const FUTEX_WAITERS_BIT: u32 = 0x8000_0000;
-    /// Linux ROBUST_LIST_LIMIT — bounds a malicious/corrupt circular list.
-    const ROBUST_LIST_LIMIT: usize = 2048;
-
-    let (head, head_len) = {
-        let g = ROBUST_LIST_TABLE.lock();
-        match g.as_ref().and_then(|m| m.get(&tid)) {
-            Some(&(head, len)) if head != 0 => (head, len),
-            _ => return,
-        }
-    };
-    // A head registered through the i386 `set_robust_list` is a
-    // `struct compat_robust_list_head`: 32-bit pointers and a 32-bit
-    // `futex_offset` (`compat_exit_robust_list`, `compat_uptr_t` /
-    // `compat_long_t`). Its recorded length says so.
-    let compat = head_len == handler_sys_set_robust_list::COMPAT_ROBUST_LIST_HEAD_SIZE;
-    let word = if compat { 4u64 } else { 8u64 };
-
-    // The robust-list head and every node/lock pointer are fully
-    // user-controlled and may be bogus (robust_smoke deliberately registers
-    // head = 0x1234abcd0000). `copy_from_user` range-validates canonicality
-    // but has no page-fault fixup, so a raw read of an unmapped-but-canonical
-    // address faults the kernel fatally. Probe the current address space first
-    // — an unmapped address ends the walk instead of crashing. (Linux's
-    // exit_robust_list relies on get_user fault fixup for the same safety.)
-    //
-    // The probe MUST match what the raw read actually hits: the hardware
-    // PAGE TABLES, not the region (VMA) list. Region membership does not
-    // imply a present page — a reserved / PROT_NONE / not-yet-faulted
-    // region, or a stale/corrupt region entry, false-positives, and the
-    // fixup-less read then faults fatally anyway. `user_page_present`
-    // walks the page tables (exactly the CPU's translation), so it says
-    // "no" for head=0x1234abcd0000 regardless of the region list.
-    let user_mapped = |uaddr: u64| -> bool {
-        current_address_space()
-            .map(|as_ref| user_page_present(&as_ref, uaddr))
-            .unwrap_or(false)
-    };
-
-    // One list word: a pointer, or the signed `futex_offset`, as stored.
-    let read_word = |uaddr: u64| -> Option<u64> {
-        if !user_mapped(uaddr) {
-            return None;
-        }
-        let mut b = [0u8; 8];
-        // SAFETY: mapping-probed above; copy_from_user range-validates +
-        // SMAP-brackets the read.
-        unsafe { copy_from_user(&mut b[..word as usize], uaddr).ok()? };
-        Some(u64::from_le_bytes(b))
-    };
-
-    let futex_offset = match read_word(head.wrapping_add(word)) {
-        Some(v) if compat => i64::from(v as u32 as i32),
-        Some(v) => v as i64,
-        None => return,
-    };
-    let pending = read_word(head.wrapping_add(2 * word)).unwrap_or(0);
-
-    let handle_lock = |entry: u64| {
-        let mut uaddr = entry.wrapping_add(futex_offset as u64);
-        if compat {
-            // `compat_ptr(entry) + futex_offset`, a 32-bit user address.
-            uaddr &= 0xFFFF_FFFF;
-        }
-        if uaddr == 0 || uaddr & 3 != 0 {
-            return;
-        }
-        // Same defense as the list walk: the futex word address derives from
-        // user-controlled pointers + offset and may be unmapped.
-        if !user_mapped(uaddr) {
-            return;
-        }
-        let mut b = [0u8; 4];
-        // SAFETY: mapping-probed above; copy_from_user range-validates +
-        // SMAP-brackets the read.
-        if unsafe { copy_from_user(&mut b, uaddr) }.is_err() {
-            return;
-        }
-        let word = u32::from_le_bytes(b);
-        if u64::from(word & FUTEX_TID_MASK) != tid {
-            return;
-        }
-        let new = (word & FUTEX_WAITERS_BIT) | FUTEX_OWNER_DIED;
-        // SAFETY: copy_to_user range-validates + SMAP-brackets the write.
-        let _ = unsafe { copy_to_user(uaddr, &new.to_le_bytes()) };
-        // `handle_futex_death`: `futex_wake(uaddr, FLAGS_SIZE_32 |
-        // FLAGS_SHARED, 1, FUTEX_BITSET_MATCH_ANY)` — a SHARED wake, keyed
-        // by `get_futex_key` in the dying task's (still current) mm.
-        if let Ok(key) = get_futex_key(false, uaddr) {
-            futex_bump_counter_key(key);
-            futex_wake_waiters_key(key, 1);
-        }
-    };
-
-    // Walk the list. Termination: `next == head` (the head's own list
-    // node is the sentinel); 0/unreadable ends the walk defensively.
-    let mut entry = match read_word(head) {
-        Some(e) => e,
-        None => return,
-    };
-    let mut steps = 0usize;
-    while entry != head && entry != 0 && steps < ROBUST_LIST_LIMIT {
-        // The pending lock (mid acquire/release) is handled once,
-        // below, per Linux semantics — skip it during the walk.
-        if entry != pending {
-            handle_lock(entry);
-        }
-        entry = match read_word(entry) {
-            Some(e) => e,
-            None => break,
-        };
-        steps += 1;
-    }
-    if pending != 0 {
-        handle_lock(pending);
-    }
-}
-
 // ── capget / capset ──────────────────────────────────────────────────
 //
 // Linux capability sets, stored per-task as three 64-bit masks
@@ -11904,7 +11738,7 @@ pub(crate) fn terminate_current_task(
     // Robust-futex owner-died walk — must run HERE, in the dying task's
     // own trap context (its user AS is still active for the user-memory
     // reads/writes), before any teardown.
-    robust_list_exit_walk(task);
+    crate::robust_list::exit(task);
     // wait4 rusage snapshot — same in-context requirement (EXIT_RUSAGE).
     record_exit_rusage(task, pid);
     // A fatal (default Terminate/CoreDump) signal kills the ENTIRE thread
@@ -12502,6 +12336,20 @@ fn fire_clear_child_tid_on_exit(_pid_raw: u64, tid_raw: u64) {
     if entry.shared_key != key {
         futex_bump_counter_key(entry.shared_key);
         let _ = futex_wake_one_key_spread(entry.shared_key);
+    }
+}
+
+/// `exec_mm_release`: `task`, the current task, leaves the address space of the
+/// program it replaces. Its robust futexes there are marked as its exit would
+/// mark them, and its child-tid word is cleared and a waiter woken if anybody
+/// else uses that address space (`mm_release`).
+pub(crate) fn exec_mm_release(task: u64) {
+    crate::robust_list::exit(task);
+    let shared = current_address_space().is_some_and(|mm| mm.scheduler_user_tasks() > 1);
+    if shared {
+        fire_clear_child_tid_on_exit(task, task);
+    } else {
+        let _ = take_clear_child_tid(task);
     }
 }
 
@@ -16269,11 +16117,9 @@ fn release_task_tables(tid: u64) {
     if let Some(entry) = bootstrap {
         entry.session.close();
     }
-    if let Some(m) = ROBUST_LIST_TABLE.lock().as_mut() {
-        // The owner-died walk already ran in the task's own exit
-        // context (robust_list_exit_walk); this is just the row.
-        m.remove(&tid);
-    }
+    // The owner-died walk already ran in the task's own exit context
+    // (`robust_list::exit`); this is for a task that ended without one.
+    crate::robust_list::forget(tid);
 
     // Interval timers: a post-mortem expiry must not raise a phantom signal.
     // POSIX timers are the process's and go with its last thread.
@@ -16781,13 +16627,7 @@ pub fn __test_task_table_residue(tid: u64) -> u32 {
         1 << 9,
     );
     r |= has(FOREGROUND_TASK.load(Ordering::Acquire) == tid, 1 << 10);
-    r |= has(
-        ROBUST_LIST_TABLE
-            .lock()
-            .as_ref()
-            .is_some_and(|m| m.contains_key(&tid)),
-        1 << 11,
-    );
+    r |= has(crate::robust_list::__test_is_registered(tid), 1 << 11);
     r
 }
 
@@ -16800,22 +16640,13 @@ pub fn __test_parent_of_set(child: u64, parent: u64) {
 /// Test-only: seed a robust-list head for `tid` without a TrapContext.
 #[doc(hidden)]
 pub fn __test_set_robust_list(tid: u64, head: u64, len: u64) {
-    let mut g = ROBUST_LIST_TABLE.lock();
-    g.get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(tid, (head, len));
+    crate::robust_list::register(tid, head, len);
 }
 
 /// Test-only: run the exit-time robust walk directly.
 #[doc(hidden)]
 pub fn __test_robust_walk(tid: u64) {
-    robust_list_exit_walk(tid);
-}
-
-/// Test-only: expose the robust-walk's page-presence gate so a test can
-/// prove region (VMA) membership is NOT mistaken for a present page.
-#[doc(hidden)]
-pub fn __test_user_page_present(as_ref: &AddressSpace, uaddr: u64) -> bool {
-    user_page_present(as_ref, uaddr)
+    crate::robust_list::exit(tid);
 }
 
 /// Test-only: set the console foreground task slot.
