@@ -1656,12 +1656,16 @@ clock (`narf_time::monotonic_ns`) and never does, as Linux's `tkr_raw`.
 CLOCK_TAI is CLOCK_REALTIME plus the offset that `ADJ_TAI` sets.
 `clock_settime` and `settimeofday` set the wall offset against the steered
 clock. timerfds and POSIX timers on CLOCK_MONOTONIC run on the
-MONOTONIC_STEERED hrtimer base; an absolute CLOCK_MONOTONIC `clock_nanosleep`
-or futex timeout is converted to the kernel's counter clock
-(`steer::offset_ns`), and `clock_nanosleep` re-derives it after every wake,
-as it does a CLOCK_REALTIME expiry, so it never ends before the clock the
-program reads gets there (a futex timeout is converted once, so it may end
-up to the NTP rate times its length early or late). The vDSO's vvar page
+MONOTONIC_STEERED hrtimer base. So does an absolute CLOCK_MONOTONIC
+`clock_nanosleep`, and one on CLOCK_REALTIME, CLOCK_BOOTTIME or CLOCK_TAI on
+that clock's base (`user_task::note_clock_park`): a step of the clock moves it,
+and its deadline on the kernel's counter clock is derived again after every
+wake, so it never ends before the clock the program reads gets there. A relative
+sleep on CLOCK_BOOTTIME or CLOCK_TAI is one to that clock's time at the call
+plus the request; one on CLOCK_REALTIME or CLOCK_MONOTONIC runs on the counter
+clock, which no step moves. A futex timeout on CLOCK_MONOTONIC is converted to
+the counter clock once (`steer::offset_ns`), so it may end up to the NTP rate
+times its length early or late. The vDSO's vvar page
 publishes the steered timekeeper — `mult`/`shift` (16/20), `cycle_last`
 (40), `base_ns` (48), `base_frac` (64, the sub-nanosecond rest of `base_ns`
 in `2^-shift` ns, Linux's shifted `xtime_nsec`) — and the counter's
@@ -1704,8 +1708,17 @@ timers a queue and tick (`posix_timer::cpu_timer_tick`). Nothing but the tick
 does, except that `timer_settime` expires a timer whose time has passed. Once
 the thread or process is gone, `timer_settime` is `ESRCH` and `timer_gettime`
 reports zeroes. The alarm clocks are `EOPNOTSUPP`, as in Linux without an RTC
-that can wake the machine. `clock_nanosleep` does not take CLOCK_TAI or the
-CPU-time clocks yet.
+that can wake the machine.
+`clock_nanosleep` takes the same clocks (`posix_timer::sleep_clock_of`), except
+the calling thread's own CPU-time clock, which stands still while it sleeps:
+CLOCK_THREAD_CPUTIME_ID is `EOPNOTSUPP` and the same clock by id `EINVAL`.
+CLOCK_MONOTONIC_RAW, the coarse clocks and a file descriptor's clock are
+`EOPNOTSUPP`, and unknown ids `EINVAL`, before the request is read. A sleeper on
+a CPU-time clock waits in that clock's queue like a timer (`cpu_timer::nanosleep`)
+and the tick wakes it; the clock alone decides whether the sleep is over. If the
+thread or process of the clock exits, only a signal ends the sleep. An
+interrupted relative sleep on any clock reports the time left and, if no handler
+ran, goes on to its first expiry.
 The scheduling-policy syscalls (`sched_setscheduler`, `sched_setparam`,
 `sched_setattr`, getters and `sched_rr_get_interval`) publish accepted policy,
 nice, RT priority and custom fair slice to the live scheduler before committing

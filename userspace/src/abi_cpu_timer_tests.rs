@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Linux syscall ABI conformance — POSIX timers on the CPU-time clocks
-//! (kernel/time/posix-cpu-timers.c) and on CLOCK_TAI.
+//! Linux syscall ABI conformance — POSIX timers and `clock_nanosleep` on the
+//! CPU-time clocks (kernel/time/posix-cpu-timers.c) and on CLOCK_TAI.
 //!
 //! The threads are synthetic and never run, so their clocks show just what a
 //! case charges to them, and only the tick that a case makes expires a timer.
@@ -13,6 +13,7 @@ use crate::abi_tid_lookup_tests::{
     OTHER_SIB_TID, OTHER_TASK, SIB_TASK, SIB_TID,
 };
 use crate::abi_timer_signal_tests::{int, long, take};
+use crate::cpu_timer::{nanosleep, Slept};
 use crate::handlers::{__test_account_cpu_ns, __test_account_kernel_ns, sig_bit};
 use crate::posix_timer::{__test_timer_queued as armed, cpu_timer_tick as tick};
 
@@ -441,3 +442,311 @@ fn smoke_abi_timer_tai_clock() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_timer_tai_clock);
+
+// ── clock_nanosleep ───────────────────────────────────────────────────
+
+/// `MAKE_PROCESS_CPUCLOCK(0, CPUCLOCK_SCHED)` and `MAKE_THREAD_CPUCLOCK`.
+const PROCESS_CLOCK: i32 = -6;
+const THREAD_CLOCK: i32 = -2;
+
+fn sleep(clock: u64, flags: u64, req: u64, rem: u64) -> Option<i64> {
+    call(Syscall::ClockNanosleep.raw(), a3(clock, flags, req, rem))
+}
+
+/// Which clocks can be slept on, and which error a call with more than one
+/// gets: the clock's (`clockid_to_kclock`, `kc->nsleep`), then the request's,
+/// then what the clock itself finds.
+fn smoke_abi_sleep_clock_ids() -> TestResult {
+    const BAD_TIME: [u64; 2] = [0, SEC];
+    let no_time = [0u64; 2];
+    let bad_time = BAD_TIME.as_ptr() as u64;
+    let no_time = no_time.as_ptr() as u64;
+    with_groups(|| {
+        set_task(SIB_TASK);
+        // REALTIME, MONOTONIC, PROCESS_CPUTIME_ID, BOOTTIME, REALTIME_ALARM,
+        // BOOTTIME_ALARM, TAI.
+        for clock in [0, 1, 2, 7, 8, 9, 11] {
+            if sleep(clock, 0, 0, 0) != Some(EFAULT) {
+                return Err("a NULL request on a clock to sleep on must be EFAULT");
+            }
+            if sleep(clock, 0, bad_time, 0) != Some(EINVAL) {
+                return Err("an invalid request on a clock to sleep on must be EINVAL");
+            }
+            // No RTC to wake the machine.
+            let alarm = matches!(clock, 8 | 9);
+            let slept = if alarm { EOPNOTSUPP } else { 0 };
+            if sleep(clock, 0, no_time, 0) != Some(slept) {
+                return Err("a sleep of no time failed, or one on an alarm clock did not");
+            }
+        }
+        // THREAD_CPUTIME_ID, MONOTONIC_RAW, REALTIME_COARSE, MONOTONIC_COARSE,
+        // and file descriptor 5's (`FD_TO_CLOCKID`).
+        for clock in [3, 4, 5, 6, (!5u64 << 3) | 3] {
+            if sleep(clock, 0, 0, 0) != Some(EOPNOTSUPP) {
+                return Err("a clock that cannot be slept on must be EOPNOTSUPP");
+            }
+        }
+        for clock in [10, 12, 99] {
+            if sleep(clock, 0, 0, 0) != Some(EINVAL) {
+                return Err("an unknown clock must be EINVAL, whatever the request");
+            }
+        }
+        // `clockid_t` is an int.
+        if sleep((1 << 32) | 1, 0, no_time, 0) != Some(0) {
+            return Err("the clock id has 32 bits");
+        }
+
+        // A CPU clock's thread or process is looked up last of all.
+        if sleep(process_cpuclock(ABSENT), 0, 0, 0) != Some(EFAULT) {
+            return Err("a NULL request must win over a clock with no target");
+        }
+        for (clock, why) in [
+            (THREAD_CLOCK as u64, "the caller's own clock"),
+            (
+                thread_cpuclock(SIB_TID),
+                "the caller's own clock, by its tid",
+            ),
+            (thread_cpuclock(OTHER_SIB_TID), "another process's thread"),
+            (thread_cpuclock(ABSENT), "a thread that does not exist"),
+            (process_cpuclock(SIB_TID), "a process named by a thread"),
+            (process_cpuclock(ABSENT), "a process that does not exist"),
+        ] {
+            if sleep(clock, 0, no_time, 0) != Some(EINVAL) {
+                return Err(why);
+            }
+        }
+        for clock in [
+            PROCESS_CLOCK as u64,
+            process_cpuclock(GROUP_PID),
+            process_cpuclock(OTHER_PID),
+            thread_cpuclock(GROUP_PID),
+        ] {
+            if sleep(clock, 0, no_time, 0) != Some(0) {
+                return Err("clock_nanosleep refused a clock that the caller may use");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_sleep_clock_ids);
+
+/// Run `nanosleep` as LEADER_TASK. Whenever it waits, `run` is called as
+/// SIB_TASK with the number of waits before, and a tick of that thread follows.
+fn sleep_while(
+    clock: i32,
+    value: u64,
+    expires: Option<u64>,
+    mut run: impl FnMut(u32),
+) -> (Result<Slept, i64>, u32) {
+    let mut waits = 0;
+    set_task(LEADER_TASK);
+    let slept = nanosleep(LEADER_TASK, clock, value, expires, |_| {
+        set_task(SIB_TASK);
+        run(waits);
+        tick();
+        set_task(LEADER_TASK);
+        waits += 1;
+    });
+    (slept, waits)
+}
+
+/// A sleep on the process's clock ends when all threads together have used the
+/// time; one on another thread's clock, when that thread has.
+fn smoke_abi_sleep_on_cpu_clocks() -> TestResult {
+    with_groups(|| {
+        charge(LEADER_TASK, 7 * MS, 0);
+        charge(SIB_TASK, 0, 3 * MS);
+        let (slept, waits) = sleep_while(PROCESS_CLOCK, 10 * MS, None, |_| {
+            charge(SIB_TASK, 2 * MS, 2 * MS);
+            charge(OTHER_TASK, SEC, 0);
+        });
+        if (slept, waits) != (Ok(Slept::Done), 3) {
+            return Err("a sleep on the process's clock did not last for its time");
+        }
+        let sibling = thread_cpuclock(SIB_TID) as i32;
+        let (slept, waits) = sleep_while(sibling, 10 * MS, None, |_| {
+            charge(SIB_TASK, 5 * MS, 0);
+            charge(LEADER_TASK, SEC, 0);
+        });
+        if (slept, waits) != (Ok(Slept::Done), 2) {
+            return Err("a sleep on a thread's clock did not last for its time");
+        }
+        // 15 + 10 ms so far.
+        let (slept, waits) = sleep_while(sibling, 0, Some(30 * MS), |_| {
+            charge(SIB_TASK, 5 * MS, 0);
+        });
+        if (slept, waits) != (Ok(Slept::Done), 1) {
+            return Err("an absolute sleep is not to a time on the clock");
+        }
+        for expires in [0, 30 * MS] {
+            if sleep_while(sibling, 0, Some(expires), |_| {}) != (Ok(Slept::Done), 0) {
+                return Err("a sleep until a time that has come waited");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_sleep_on_cpu_clocks);
+
+/// The clock alone ends the sleep: a wake for another reason does not, and the
+/// sleeper's check is true as soon as the clock is there.
+fn smoke_abi_sleep_on_cpu_clock_ignores_other_wakes() -> TestResult {
+    with_groups(|| {
+        let mut early = false;
+        set_task(LEADER_TASK);
+        let mut waits = 0;
+        let slept = nanosleep(LEADER_TASK, PROCESS_CLOCK, 10 * MS, None, |completed| {
+            early |= completed();
+            waits += 1;
+            // The first two wakes are for no reason.
+            if waits == 3 {
+                charge(SIB_TASK, 10 * MS, 0);
+                set_task(SIB_TASK);
+                tick();
+                set_task(LEADER_TASK);
+                early |= !completed();
+            }
+        });
+        if slept != Ok(Slept::Done) || waits != 3 || early {
+            return Err("the sleep did not end with its time");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_sleep_on_cpu_clock_ignores_other_wakes
+);
+
+/// A signal ends the sleep, which knows its expiry and the time left, and a
+/// restarted one waits for the same expiry (`posix_cpu_nsleep_restart`).
+fn smoke_abi_sleep_on_cpu_clock_interrupted() -> TestResult {
+    with_groups(|| {
+        crate::handlers::ensure_signal_pending_slot(LEADER_TASK);
+        charge(SIB_TASK, 100 * MS, 0);
+        let (slept, waits) = sleep_while(PROCESS_CLOCK, 10 * MS, None, |waits| {
+            charge(SIB_TASK, 3 * MS, 0);
+            if waits == 1 {
+                let _ = crate::handlers::raise_group_signal_irq(LEADER_TASK, SIGUSR1);
+            }
+        });
+        let interrupted = Slept::Interrupted {
+            expires: 110 * MS,
+            left: 4 * MS,
+        };
+        if (slept, waits) != (Ok(interrupted), 2) {
+            return Err("a signal did not end the sleep with the time left");
+        }
+
+        // The system call with the signal still pending. The clock stands still
+        // now, so all of the time is left.
+        let req = [2u64, 5];
+        let mut rem = [u64::MAX; 2];
+        let (req, rem_ptr) = (req.as_ptr() as u64, rem.as_mut_ptr() as u64);
+        let clock = CLOCK_PROCESS_CPUTIME_ID;
+        let _ = sleep(clock, 0, req, rem_ptr);
+        if rem != [2, 5] {
+            return Err("an interrupted sleep did not write the time left");
+        }
+        if sleep(clock, 0, req, u64::MAX - 15) != Some(EFAULT) {
+            return Err("a faulting remainder must be EFAULT");
+        }
+        rem = [7; 2];
+        let _ = sleep(clock, TIMER_ABSTIME, req, rem.as_mut_ptr() as u64);
+        if rem != [7; 2] {
+            return Err("an absolute sleep has no remainder");
+        }
+
+        if take(SIGUSR1).is_none() {
+            return Err("the signal could not be taken");
+        }
+        let (slept, waits) = sleep_while(PROCESS_CLOCK, 10 * MS, Some(110 * MS), |_| {
+            charge(SIB_TASK, 2 * MS, 0);
+        });
+        if (slept, waits) != (Ok(Slept::Done), 2) {
+            return Err("a restarted sleep did not go on to its old expiry");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_sleep_on_cpu_clock_interrupted);
+
+/// The clock of a thread that exits stands still, and the sleeper waits until a
+/// signal comes, as in Linux.
+fn smoke_abi_sleep_on_the_clock_of_an_exiting_thread() -> TestResult {
+    with_groups(|| {
+        crate::handlers::ensure_signal_pending_slot(LEADER_TASK);
+        let mut waits = 0;
+        set_task(LEADER_TASK);
+        let sibling = thread_cpuclock(SIB_TID) as i32;
+        let slept = nanosleep(LEADER_TASK, sibling, 10 * MS, None, |_| {
+            waits += 1;
+            match waits {
+                1 => {
+                    charge(SIB_TASK, 4 * MS, 0);
+                    crate::task::release_task(SIB_TASK);
+                }
+                2 => charge(LEADER_TASK, SEC, 0),
+                _ => _ = crate::handlers::raise_group_signal_irq(LEADER_TASK, SIGUSR1),
+            }
+            tick();
+        });
+        let interrupted = Slept::Interrupted {
+            expires: 10 * MS,
+            left: 6 * MS,
+        };
+        if slept != Ok(interrupted) || waits != 3 {
+            return Err("a sleep on the clock of a thread that exited ended by itself");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_sleep_on_the_clock_of_an_exiting_thread
+);
+
+/// An absolute sleep ends when its own clock gets there, and a relative one
+/// after its time, on every clock that runs by itself.
+fn smoke_abi_sleep_until_a_time_on_each_clock() -> TestResult {
+    const CLOCK_MONOTONIC: u64 = 1;
+    const CLOCK_BOOTTIME: u64 = 7;
+    const NAP: u64 = 5 * MS;
+    let body = || {
+        set_tai_offset(37)?;
+        for id in [CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME, CLOCK_TAI] {
+            for flags in [0, TIMER_ABSTIME] {
+                let start = clock(id)?;
+                let until = start + NAP;
+                let req = if flags == 0 {
+                    [0, NAP]
+                } else {
+                    [until / SEC, until % SEC]
+                };
+                if sleep(id, flags, req.as_ptr() as u64, 0) != Some(0) {
+                    return Err("clock_nanosleep failed");
+                }
+                let end = clock(id)?;
+                // The kernel's counter measures a relative sleep on two of
+                // them, and NTP may make the clock a little slower.
+                if end + MS < until || flags != 0 && end < until {
+                    return Err("clock_nanosleep returned early");
+                }
+                // With CLOCK_TAI read as CLOCK_REALTIME, 37 s.
+                if end > until + 20 * SEC {
+                    return Err("clock_nanosleep slept to a time on another clock");
+                }
+                if sleep(id, TIMER_ABSTIME, [1u64, 0].as_ptr() as u64, 0) != Some(0) {
+                    return Err("a sleep until a time long past failed");
+                }
+            }
+        }
+        Ok(())
+    };
+    with_setup(|| {
+        let outcome = body();
+        set_tai_offset(0)?;
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_sleep_until_a_time_on_each_clock);

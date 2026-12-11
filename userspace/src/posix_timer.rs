@@ -36,8 +36,8 @@
 //! A timer on a CPU-time clock has no hrtimer: it waits in the queue of the
 //! thread or process whose time it measures ([`crate::cpu_timer`]), and the
 //! tick of a thread that advances the clock expires it ([`cpu_timer_tick`]).
-//! All else is the same. The process's ITIMER_VIRTUAL and ITIMER_PROF wait
-//! there as well.
+//! All else is the same. The process's ITIMER_VIRTUAL and ITIMER_PROF, and a
+//! `clock_nanosleep` on a CPU-time clock, wait there as well.
 //!
 //! Lock order: [`PendingQueue`] → `TIMERS` → the pending bits; and `TIMERS` /
 //! `IT_REAL` → hrtimer base lock, CPU-clock queue lock and thread-group
@@ -58,12 +58,6 @@ use narf_scheduler::narf_time::hrtimer::{
 use crate::cpu_timer::{self, CpuTimer};
 use crate::handlers::{current_task_id, is_cpu_clock, PendingQueue, QueuedSiginfo};
 use crate::syscall::{SyscallReturn, TrapContext};
-
-// ── clockids accepted by `timer_create` / `clock_nanosleep` ──────────
-const CLOCK_REALTIME: u64 = 0;
-const CLOCK_MONOTONIC: u64 = 1;
-const CLOCK_MONOTONIC_RAW: u64 = 4;
-const CLOCK_BOOTTIME: u64 = 7;
 
 // ── `sigevent.sigev_notify` ──────────────────────────────────────────
 const SIGEV_SIGNAL: i32 = 0;
@@ -102,12 +96,11 @@ use crate::errno::{to_ret as err, *};
 
 // ── `clockid_t` as the 32-bit `int` the ABI actually delivers ────────
 //
-// `kernel/time/posix-timers.c::posix_clocks[]`. Kept separate from the
-// `u64` constants above (which `clock_nanosleep`'s accept-list still
-// matches on) because `timer_create` has to classify the *whole* table:
-// a clockid Linux knows but cannot arm a timer on is EOPNOTSUPP, while
-// one it does not know at all is EINVAL, and the two are not
-// interchangeable to a caller probing for clock support.
+// `kernel/time/posix-timers.c::posix_clocks[]`. `timer_create` and
+// `clock_nanosleep` classify the *whole* table: a clockid Linux knows but
+// cannot arm a timer or sleep on is EOPNOTSUPP, while one it does not know
+// at all is EINVAL, and the two are not interchangeable to a caller probing
+// for clock support.
 pub(crate) const CLOCKID_REALTIME: i32 = 0;
 pub(crate) const CLOCKID_MONOTONIC: i32 = 1;
 pub(crate) const CLOCKID_PROCESS_CPUTIME_ID: i32 = 2;
@@ -722,10 +715,10 @@ fn expire_timer(owner: u64, id: u32, signal: Destination, due: impl Fn(&PosixTim
 const CPU_TIMERS_PER_TICK: usize = 20;
 
 /// `run_posix_cpu_timers`: expire what waits for the CPU-time clocks which the
-/// running task advances, its own and its process's: POSIX timers, and the
-/// process's ITIMER_VIRTUAL and ITIMER_PROF. For the timer tick only: every
-/// other check would fire a timer with a short interval again before the program
-/// got to run.
+/// running task advances, its own and its process's: POSIX timers, sleepers,
+/// and the process's ITIMER_VIRTUAL and ITIMER_PROF. For the timer tick only:
+/// every other check would fire a timer with a short interval again before the
+/// program got to run.
 pub(crate) fn cpu_timer_tick() {
     if !cpu_timer::any() {
         return;
@@ -766,6 +759,10 @@ pub(crate) fn cpu_timer_tick() {
                 let Some((owner, id)) = due.flatten() else {
                     break;
                 };
+                if id == cpu_timer::SLEEPER {
+                    crate::handlers::wake_signal(owner);
+                    continue;
+                }
                 let signal = with_timers(|timers| Some(timers.get_mut(owner, id)?.signal));
                 // Deleted or set anew meanwhile, if it is not due.
                 if let Some(signal) = signal {
@@ -1649,7 +1646,9 @@ pub fn sys_clock_nanosleep(ctx: &mut dyn TrapContext) {
     // clock_nanosleep(clockid, flags, req, rem): arg0=clockid, arg1=flags,
     // arg2=req, arg3=rem.
     let args = *ctx.args();
-    nanosleep_common(ctx, args.arg0, args.arg1, args.arg2, args.arg3);
+    // `clockid_t` is an `int`.
+    let clockid = args.arg0 as u32 as i32;
+    nanosleep_common(ctx, clockid, args.arg1, args.arg2, args.arg3);
 }
 
 /// nanosleep(req, rem): the legacy 2-arg sleep (Linux syscall 35). POSIX
@@ -1660,32 +1659,129 @@ pub fn sys_clock_nanosleep(ctx: &mut dyn TrapContext) {
 /// (years-long) nanosecond duration and the task hangs forever.
 pub fn sys_nanosleep(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
-    nanosleep_common(ctx, CLOCK_MONOTONIC, 0, args.arg0, args.arg1);
+    nanosleep_common(ctx, CLOCKID_MONOTONIC, 0, args.arg0, args.arg1);
+}
+
+/// What a `clock_nanosleep` sleeps on: the `.nsleep` of its clock in
+/// `posix_clocks[]`.
+#[derive(Copy, Clone)]
+enum SleepClock {
+    /// `common_nsleep`, `common_nsleep_timens`: an hrtimer clock.
+    Timer(ClockId),
+    /// `posix_cpu_nsleep`, `process_cpu_nsleep`: a CPU-time clock, in the form
+    /// [`is_cpu_clock`] accepts.
+    Cpu(i32),
+    /// `alarm_timer_nsleep` with no RTC that can wake the machine.
+    /// LINUX-GAP: NARF drives none, also where the machine has one.
+    Alarm,
+}
+
+/// `clockid_to_kclock`, then `kc->nsleep`.
+fn sleep_clock_of(clockid: i32) -> Result<SleepClock, i64> {
+    match clockid {
+        CLOCKID_REALTIME | CLOCKID_MONOTONIC | CLOCKID_BOOTTIME | CLOCKID_TAI => {
+            Ok(SleepClock::Timer(clock_base_of(clockid)))
+        }
+        CLOCKID_PROCESS_CPUTIME_ID => Ok(SleepClock::Cpu(PROCESS_CLOCK)),
+        CLOCKID_REALTIME_ALARM | CLOCKID_BOOTTIME_ALARM => Ok(SleepClock::Alarm),
+        // `clock_thread` has no `.nsleep`: the sleeper's own clock stands
+        // still.
+        CLOCKID_THREAD_CPUTIME_ID
+        | CLOCKID_MONOTONIC_RAW
+        | CLOCKID_REALTIME_COARSE
+        | CLOCKID_MONOTONIC_COARSE => Err(EOPNOTSUPP),
+        _ if is_cpu_clock(clockid) => Ok(SleepClock::Cpu(clockid)),
+        // A file descriptor's clock (`clock_posix_dynamic`).
+        _ if clockid < 0 => Err(EOPNOTSUPP),
+        _ => Err(EINVAL),
+    }
+}
+
+/// One `clock_nanosleep` or `nanosleep` call.
+struct SleepRequest {
+    absolute: bool,
+    req_ptr: u64,
+    /// 0 for none, and always for an absolute sleep.
+    rem_ptr: u64,
+}
+
+impl SleepRequest {
+    /// The expiry of the sleep that this call restarts, in its own clock
+    /// (`hrtimer_nanosleep_restart`, `posix_cpu_nsleep_restart`): a relative
+    /// sleep re-executed after an interruption that ran no handler resumes to
+    /// the expiry that the interrupted call stored, not to a fresh one.
+    fn take_restart(&self) -> Option<u64> {
+        if self.absolute {
+            return None;
+        }
+        let uctx = crate::user_task::current_user_task()?;
+        // SAFETY: the in-flight task's live ctx; atomic fields only.
+        let uc = unsafe { &*uctx };
+        if uc.nanosleep_restart_req.load(Ordering::Acquire) != self.req_ptr {
+            return None;
+        }
+        uc.nanosleep_restart_req.store(0, Ordering::Release);
+        Some(uc.nanosleep_restart_deadline_ns.load(Ordering::Acquire))
+    }
+
+    /// A signal ended the sleep `left` ns before `expires`. A relative sleep
+    /// writes the time left to `rem_ptr` when that is non-NULL (-EFAULT if the
+    /// write faults, `nanosleep_copyout`) and returns -ERESTART_RESTARTBLOCK,
+    /// keeping its expiry for the restart; an absolute one returns
+    /// -ERESTARTNOHAND. Both are -EINTR to any handler, SA_RESTART or not, and
+    /// restart only when no handler runs — exactly how delivery treats a
+    /// `SYSCALL_RESTART_RESTARTBLOCK` park, so both use it.
+    fn interrupted(&self, ctx: &mut dyn TrapContext, expires: u64, left: u64) {
+        if self.rem_ptr != 0 {
+            let mut out = [0u8; 16];
+            write_timespec(
+                &mut out,
+                (left / 1_000_000_000) as i64,
+                (left % 1_000_000_000) as i64,
+            );
+            // SAFETY: `rem_ptr` is a user address; `copy_to_user`
+            // range-validates it and SMAP-brackets the 16-byte write.
+            if unsafe { crate::handlers::copy_to_user(self.rem_ptr, &out) }.is_err() {
+                ctx.set_return(err(EFAULT));
+                return;
+            }
+        }
+        if let (false, Some(uctx)) = (self.absolute, crate::user_task::current_user_task()) {
+            // SAFETY: the in-flight task's live ctx; atomic fields only.
+            let uc = unsafe { &*uctx };
+            uc.nanosleep_restart_deadline_ns
+                .store(expires, Ordering::Release);
+            uc.nanosleep_restart_req
+                .store(self.req_ptr, Ordering::Release);
+        }
+        crate::handlers::restart_interrupted_syscall(
+            ctx,
+            crate::user_task::SYSCALL_RESTART_RESTARTBLOCK,
+        );
+    }
 }
 
 fn nanosleep_common(
     ctx: &mut dyn TrapContext,
-    clockid: u64,
+    clockid: i32,
     flags: u64,
     req_ptr: u64,
     rem_ptr: u64,
 ) {
     // `SYSCALL_DEFINE4(clock_nanosleep)`:
     //   `kc = clockid_to_kclock(which_clock); if (!kc) return -EINVAL;`
+    //   `if (!kc->nsleep) return -EOPNOTSUPP;`
     //   `if (get_timespec64(&t, rqtp)) return -EFAULT;`
     //   `if (!timespec64_valid(&t)) return -EINVAL;`
-    // All three took the shared -1 sentinel, which reaches libc as EPERM —
-    // so a caller that passed an unsupported clock, a bad pointer, or an
-    // out-of-range nanosecond field was told it lacked permission to sleep.
     let einval = err(EINVAL);
     let efault = err(EFAULT);
-    match clockid {
-        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME => {}
-        _ => {
-            ctx.set_return(einval);
+    let clock = match sleep_clock_of(clockid) {
+        Ok(clock) => clock,
+        Err(errno) => {
+            ctx.set_return(err(errno));
             return;
         }
-    }
+    };
     if req_ptr == 0 {
         ctx.set_return(efault);
         return;
@@ -1708,47 +1804,39 @@ fn nanosleep_common(
             return;
         }
     };
-    let now = narf_scheduler::narf_time::monotonic_ns();
     let absolute = flags & TIMER_ABSTIME != 0;
-    // `if (flags & TIMER_ABSTIME) rmtp = NULL;` — an absolute sleep never
-    // reports a remainder.
-    let rem_ptr = if absolute { 0 } else { rem_ptr };
-    // A relative sleep re-executed after an interruption that ran no handler
-    // is Linux's `hrtimer_nanosleep_restart`: it resumes to the expiry the
-    // interrupted call stored, not to a fresh `now + request`.
-    let restarted = if absolute {
-        None
-    } else {
-        crate::user_task::current_user_task().and_then(|u| {
-            // SAFETY: the in-flight task's live ctx; atomic fields only.
-            let uc = unsafe { &*u };
-            (uc.nanosleep_restart_req.load(Ordering::Acquire) == req_ptr).then(|| {
-                uc.nanosleep_restart_req.store(0, Ordering::Release);
-                uc.nanosleep_restart_deadline_ns.load(Ordering::Acquire)
-            })
-        })
+    let request = SleepRequest {
+        absolute,
+        req_ptr,
+        // `if (flags & TIMER_ABSTIME) rmtp = NULL;` — an absolute sleep never
+        // reports a remainder.
+        rem_ptr: if absolute { 0 } else { rem_ptr },
     };
-    let deadline = match restarted {
-        Some(d) => d,
-        // An absolute CLOCK_REALTIME expiry is wall time: the park runs on
-        // the monotonic clock, so convert through the current wall offset.
-        None if absolute && clockid == CLOCK_REALTIME => {
-            let mono = realtime_to_mono(target_ns);
-            // The sleep's timer runs on the REALTIME base, so a clock step
-            // moves it (`hrtimer_nanosleep` on CLOCK_REALTIME).
-            if let Some(uc) = crate::user_task::current_user_task() {
-                // SAFETY: the running task's live ctx; atomics only.
-                crate::user_task::note_realtime_park(unsafe { &*uc }, mono, target_ns.max(1));
-            }
-            mono
+    let clock = match clock {
+        SleepClock::Timer(clock) => clock,
+        SleepClock::Cpu(clock) => {
+            cpu_nanosleep(ctx, clock, target_ns, &request);
+            return;
         }
-        // An absolute CLOCK_MONOTONIC / BOOTTIME expiry is in the steered
-        // clock the program reads; the park runs on the kernel's counter
-        // clock, and the expiry is re-derived after every wake below.
-        None if absolute => steered_to_mono(target_ns),
-        None => now.saturating_add(target_ns),
+        SleepClock::Alarm => {
+            ctx.set_return(err(EOPNOTSUPP));
+            return;
+        }
     };
-    if deadline <= now {
+    // POSIX: setting CLOCK_REALTIME does not move a relative sleep on it
+    // (`hrtimer_setup` takes CLOCK_MONOTONIC instead).
+    let clock = match clock {
+        ClockId::Realtime | ClockId::MonotonicSteered if !absolute => ClockId::Monotonic,
+        clock => clock,
+    };
+    let expires = match (absolute, request.take_restart()) {
+        (true, _) => target_ns.max(1),
+        (false, Some(expires)) => expires,
+        (false, None) => hrtimer::clock_now(clock).saturating_add(target_ns),
+    };
+    let target = SleepTarget { clock, expires };
+    let deadline = target.deadline();
+    if deadline <= narf_scheduler::narf_time::monotonic_ns() {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
@@ -1760,12 +1848,7 @@ fn nanosleep_common(
             // SAFETY: the in-flight task's poller-pinned ctx, live for this
             // trap; the own-stack park returns here when the sleep ends.
             let uc = unsafe { &*uctx };
-            let target = match (absolute, clockid == CLOCK_REALTIME) {
-                (false, _) => SleepTarget::Relative,
-                (true, true) => SleepTarget::Realtime(target_ns.max(1)),
-                (true, false) => SleepTarget::Steered(target_ns.max(1)),
-            };
-            nanosleep_block(ctx, uc, deadline, req_ptr, rem_ptr, target);
+            nanosleep_block(ctx, uc, target, &request);
             return;
         }
     }
@@ -1796,6 +1879,7 @@ fn nanosleep_common(
         // into `uc.state`, and the matching `yield_hook` call are sound.
         unsafe {
             let uc = &*uctx;
+            target.note_park(uc, deadline);
             uc.sleep_deadline_ns.store(deadline, Ordering::Release);
             ctx.save_user_state(uc.state.get() as *mut u8);
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
@@ -1804,87 +1888,56 @@ fn nanosleep_common(
         // unreachable
     }
 
-    while narf_scheduler::narf_time::monotonic_ns() < deadline {
+    while narf_scheduler::narf_time::monotonic_ns() < target.deadline() {
         narf_scheduler::sleep_pumps::run();
         core::hint::spin_loop();
     }
     ctx.set_return(SyscallReturn::ok(0));
 }
 
-/// Linux `do_nanosleep` on the task's own kernel stack: sleep
-/// interruptibly until `deadline` (absolute monotonic ns) or a signal.
-///
-///   expired   — 0.
-///   signal    — `signal_pending(current)`. A relative sleep writes the time
-///               left to `rem_ptr` when that is non-NULL (-EFAULT if the
-///               write faults, `nanosleep_copyout`) and returns
-///               -ERESTART_RESTARTBLOCK, keeping its expiry for the restart;
-///               an absolute one returns -ERESTARTNOHAND. Both are -EINTR to
-///               any handler, SA_RESTART or not, and restart only when no
-///               handler runs — exactly how delivery treats a
-///               `SYSCALL_RESTART_RESTARTBLOCK` park, so both use it.
-///   otherwise — a spurious wake: sleep again to the SAME deadline.
-///
-/// Only a signal this thread can take ends the sleep early: the park loop
-/// re-parks on a blocked one, and an ignored one is discarded when sent.
-/// The kernel (counter) time at which wall time reaches `realtime_ns`: wall
-/// time is the NTP-steered clock plus the wall offset.
-fn realtime_to_mono(realtime_ns: u64) -> u64 {
-    let offset = i128::from(narf_scheduler::narf_time::wall_offset_ns())
-        + i128::from(narf_scheduler::narf_time::steer::offset_ns());
-    (realtime_ns as i128 - offset).clamp(0, u64::MAX as i128) as u64
-}
-
-/// The kernel (counter) time at which the steered CLOCK_MONOTONIC reaches
-/// `steered_ns`.
-fn steered_to_mono(steered_ns: u64) -> u64 {
-    let offset = i128::from(narf_scheduler::narf_time::steer::offset_ns());
-    (steered_ns as i128 - offset).clamp(0, u64::MAX as i128) as u64
-}
-
-/// What a `clock_nanosleep` waits for.
+/// What a sleep on an hrtimer clock waits for: `expires` on `clock`. The
+/// deadline is derived anew on every pass, so that the sleep ends when that
+/// clock gets there, whatever a clock step or the NTP rate did meanwhile.
 #[derive(Copy, Clone)]
-enum SleepTarget {
-    /// A relative sleep: its kernel-time deadline is fixed.
-    Relative,
-    /// An absolute CLOCK_REALTIME expiry: the deadline follows clock steps,
-    /// re-derived from it on every pass.
-    Realtime(u64),
-    /// An absolute steered CLOCK_MONOTONIC / BOOTTIME expiry: re-derived on
-    /// every pass, so the sleep ends when the clock the program reads gets
-    /// there, whatever the NTP rate did meanwhile (never early).
-    Steered(u64),
+struct SleepTarget {
+    clock: ClockId,
+    expires: u64,
 }
 
 impl SleepTarget {
-    /// The kernel-time deadline now, or `None` for a relative sleep.
-    fn deadline(self) -> Option<u64> {
-        match self {
-            SleepTarget::Relative => None,
-            SleepTarget::Realtime(t) => Some(realtime_to_mono(t)),
-            SleepTarget::Steered(t) => Some(steered_to_mono(t)),
-        }
+    /// The deadline as of now, on the kernel's counter clock.
+    fn deadline(self) -> u64 {
+        let offset = hrtimer::clock_base_offset(self.clock as usize);
+        (i128::from(self.expires) - i128::from(offset)).clamp(0, i128::from(u64::MAX)) as u64
+    }
+
+    /// Have the park that is about to wait for `deadline` use a timer of the
+    /// target's clock, which follows its steps (`hrtimer_nanosleep` on
+    /// `kc->clock_base`).
+    fn note_park(self, uc: &crate::user_task::UserTaskCtx, deadline: u64) {
+        crate::user_task::note_clock_park(uc, self.clock, deadline, self.expires);
     }
 }
 
+/// Linux `do_nanosleep` on the task's own kernel stack: sleep interruptibly
+/// until `target` or a signal.
+///
+///   expired   — 0.
+///   signal    — `signal_pending(current)`: [`SleepRequest::interrupted`].
+///   otherwise — a spurious wake: sleep again to the SAME target.
+///
+/// Only a signal this thread can take ends the sleep early: the park loop
+/// re-parks on a blocked one, and an ignored one is discarded when sent.
 fn nanosleep_block(
     ctx: &mut dyn TrapContext,
     uc: &crate::user_task::UserTaskCtx,
-    deadline: u64,
-    req_ptr: u64,
-    rem_ptr: u64,
     target: SleepTarget,
+    request: &SleepRequest,
 ) {
     let task = current_task_id();
-    let absolute = !matches!(target, SleepTarget::Relative);
-    let mut deadline = deadline;
     loop {
-        if let Some(d) = target.deadline() {
-            deadline = d;
-        }
-        if let SleepTarget::Realtime(realtime) = target {
-            crate::user_task::note_realtime_park(uc, deadline, realtime);
-        }
+        let deadline = target.deadline();
+        target.note_park(uc, deadline);
         uc.sleep_deadline_ns.store(deadline, Ordering::Release);
         // SAFETY: `uc` is this task's live ctx; the saved frame is what the
         // own-stack park resumes from.
@@ -1894,42 +1947,54 @@ fn nanosleep_block(
         }
         crate::handlers::own_stack_block(ctx);
         uc.sleep_deadline_ns.store(0, Ordering::Release);
-        if let Some(d) = target.deadline() {
-            deadline = d;
-        }
+        let deadline = target.deadline();
         let now = narf_scheduler::narf_time::monotonic_ns();
         if now >= deadline {
             ctx.set_return(SyscallReturn::ok(0));
             return;
         }
-        if !crate::handlers::is_signal_pending(task) {
-            continue;
+        if crate::handlers::is_signal_pending(task) {
+            request.interrupted(ctx, target.expires, deadline - now);
+            return;
         }
-        if !absolute {
-            if rem_ptr != 0 {
-                let left = deadline - now;
-                let mut out = [0u8; 16];
-                write_timespec(
-                    &mut out,
-                    (left / 1_000_000_000) as i64,
-                    (left % 1_000_000_000) as i64,
-                );
-                // SAFETY: `rem_ptr` is a user address; `copy_to_user`
-                // range-validates it and SMAP-brackets the 16-byte write.
-                if unsafe { crate::handlers::copy_to_user(rem_ptr, &out) }.is_err() {
-                    ctx.set_return(err(EFAULT));
-                    return;
-                }
-            }
-            uc.nanosleep_restart_deadline_ns
-                .store(deadline, Ordering::Release);
-            uc.nanosleep_restart_req.store(req_ptr, Ordering::Release);
+    }
+}
+
+/// `posix_cpu_nsleep`: sleep on the CPU-time clock `clock`, which advances
+/// while other threads run. `value` is the request in ns.
+fn cpu_nanosleep(ctx: &mut dyn TrapContext, clock: i32, value: u64, request: &SleepRequest) {
+    let expires = match request.absolute {
+        true => Some(value),
+        false => request.take_restart(),
+    };
+    let own_stack = narf_scheduler::stackful::user_own_stack_enabled()
+        && narf_scheduler::stackful::current_stackful_waker().is_some();
+    let uctx = crate::user_task::current_user_task().filter(|_| own_stack);
+    let slept = cpu_timer::nanosleep(current_task_id(), clock, value, expires, |completed| {
+        let Some(uctx) = uctx else {
+            // No executor to wait on (the kernel-test harness).
+            narf_scheduler::sleep_pumps::run();
+            core::hint::spin_loop();
+            return;
+        };
+        // SAFETY: the in-flight task's poller-pinned ctx, live for this trap;
+        // the saved frame is what the own-stack park resumes from.
+        let uc = unsafe { &*uctx };
+        uc.sleep_deadline_ns.store(u64::MAX, Ordering::Release);
+        // SAFETY: as above.
+        unsafe {
+            ctx.save_user_state(uc.state.get() as *mut u8);
+            *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
         }
-        crate::handlers::restart_interrupted_syscall(
-            ctx,
-            crate::user_task::SYSCALL_RESTART_RESTARTBLOCK,
-        );
-        return;
+        crate::handlers::own_stack_block_until(ctx, completed);
+        uc.sleep_deadline_ns.store(0, Ordering::Release);
+    });
+    match slept {
+        Ok(cpu_timer::Slept::Done) => ctx.set_return(SyscallReturn::ok(0)),
+        Ok(cpu_timer::Slept::Interrupted { expires, left }) => {
+            request.interrupted(ctx, expires, left);
+        }
+        Err(errno) => ctx.set_return(err(errno)),
     }
 }
 

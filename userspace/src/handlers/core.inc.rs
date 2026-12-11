@@ -15558,6 +15558,13 @@ fn own_stack_block_futex(ctx: &mut dyn TrapContext, wait: &FutexQ) {
     own_stack_block_routed(ctx, true, || wait.has_woken());
 }
 
+/// [`own_stack_block`] that also ends once `completed` is true, which whoever
+/// makes it so follows with a wake.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn own_stack_block_until(ctx: &mut dyn TrapContext, completed: impl Fn() -> bool) {
+    own_stack_block_routed(ctx, true, completed);
+}
+
 /// [`own_stack_block`] for a ptrace stop. A stop is not a child-wait: it ends
 /// when the tracer resumes it (`PTRACE_CONT`/`SYSCALL` zero the park deadline
 /// and wake the task), which the wait-child loop never looks at. A
@@ -15602,6 +15609,11 @@ fn own_stack_block_routed(ctx: &mut dyn TrapContext, allow_wait: bool, completed
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn own_stack_block(_ctx: &mut dyn TrapContext) {
+    unreachable!("own-stack is not supported on this architecture");
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn own_stack_block_until(_ctx: &mut dyn TrapContext, _completed: impl Fn() -> bool) {
     unreachable!("own-stack is not supported on this architecture");
 }
 

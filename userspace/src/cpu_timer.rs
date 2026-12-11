@@ -11,7 +11,8 @@
 //! earliest first, whichever process they belong to. The tick of a thread that
 //! runs looks at its own and at its process's
 //! (`crate::posix_timer::cpu_timer_tick`). A process's has its ITIMER_VIRTUAL
-//! and ITIMER_PROF too (`signal_struct::it`).
+//! and ITIMER_PROF too (`signal_struct::it`), and a `clock_nanosleep` on a
+//! CPU clock waits there like a timer.
 //!
 //! The queue lock is a leaf.
 
@@ -27,11 +28,15 @@ use narf_scheduler::{TaskCputime, TaskTimes};
 use crate::handlers::{cpu_clock_target, CpuClockTarget, CPUCLOCK_CLOCK_MASK, CPUCLOCK_VIRT};
 use crate::proc_cpu_time::ProcessCputime;
 
-/// `(owning process, timerid)`.
+/// `(owning process, timerid)`, or `(sleeping task, SLEEPER)`.
 pub(crate) type TimerKey = (u64, u32);
 
-/// POSIX timers on a CPU clock and armed interval timers, anywhere: whether a
-/// tick has anything to look for.
+/// In a key: the wait of a `clock_nanosleep` ([`nanosleep`]). No
+/// timer has this id.
+pub(crate) const SLEEPER: u32 = u32::MAX;
+
+/// POSIX timers on a CPU clock, sleepers on one and armed interval timers,
+/// anywhere: whether a tick has anything to look for.
 static TIMERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether anything waits for a CPU clock.
@@ -296,10 +301,16 @@ impl CpuTimer {
         if self.timers().queues.lock().closed {
             return None;
         }
-        Some(self.which.of(match &self.source {
+        Some(self.time())
+    }
+
+    /// The time on the clock, also after its thread or process is gone: it
+    /// stands still then.
+    fn time(&self) -> u64 {
+        self.which.of(match &self.source {
             Source::Thread(cputime, _) => cputime.sample(),
             Source::Process(process) => process.group(),
-        }))
+        })
     }
 
     /// `arm_timer`: wait for `expires`. The timer must not be armed.
@@ -335,5 +346,57 @@ impl Drop for CpuTimer {
         self.disarm();
         self.timers().queues.lock().by_clock[self.which as usize].timers -= 1;
         TIMERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// How a `clock_nanosleep` on a CPU-time clock ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slept {
+    /// The clock reached the expiry.
+    Done,
+    /// A signal came first: the expiry, and the time left until then.
+    Interrupted { expires: u64, left: u64 },
+}
+
+/// `do_cpu_nanosleep`: wait until `clock` reaches `expires`, or for `value` from
+/// now if that is `None`. `park` blocks the calling task until the closure it
+/// is given is true, a signal is there, or for no reason. Returns an errno if
+/// the clock is nobody's, or the task's own, which stands still while it
+/// sleeps (`posix_cpu_nsleep`).
+///
+/// The tick that finds the clock there wakes the task, and the clock alone says
+/// whether the sleep is over. One whose thread or process is gone never gets
+/// there, and only a signal ends the sleep, as in Linux.
+pub(crate) fn nanosleep(
+    task: u64,
+    clock: i32,
+    value: u64,
+    expires: Option<u64>,
+    mut park: impl FnMut(&dyn Fn() -> bool),
+) -> Result<Slept, i64> {
+    let own = |target| matches!(target, CpuClockTarget::Thread(thread) if thread == task);
+    if cpu_clock_target(task, clock, false).is_some_and(own) {
+        return Err(crate::errno::EINVAL);
+    }
+    let timer = CpuTimer::new(task, clock, (task, SLEEPER)).ok_or(crate::errno::EINVAL)?;
+    let now = timer.now().ok_or(crate::errno::ESRCH)?;
+    let expires = expires.unwrap_or_else(|| now.saturating_add(value));
+    if expires > now {
+        timer.arm(expires);
+    }
+    loop {
+        let now = timer.time();
+        if now >= expires {
+            return Ok(Slept::Done);
+        }
+        if crate::handlers::is_signal_pending(task) {
+            let left = expires - now;
+            return Ok(Slept::Interrupted { expires, left });
+        }
+        park(&|| timer.time() >= expires);
+        // Taken by a tick whose reading of the clock was ahead of this one's.
+        if timer.time() < expires && !timer.is_armed() {
+            timer.arm(expires);
+        }
     }
 }

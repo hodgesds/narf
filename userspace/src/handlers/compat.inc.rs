@@ -12118,10 +12118,10 @@ pub(crate) fn posixtimer_get_target(leader: u64) -> u64 {
 
 /// Timer-tick hook, called from the arch timer ISR whichever mode it
 /// interrupted. Runs what waits for the CPU-time clocks of the current task
-/// and its process: ITIMER_VIRTUAL (SIGVTALRM), ITIMER_PROF (SIGPROF) and POSIX
-/// timers. Alloc-free; one atomic load while nobody uses any. ITIMER_REAL and
-/// the other POSIX timers are hrtimers and raise their own signals from their
-/// expiry callbacks.
+/// and its process: ITIMER_VIRTUAL (SIGVTALRM), ITIMER_PROF (SIGPROF), POSIX
+/// timers and `clock_nanosleep`. Alloc-free; one atomic load while nobody uses
+/// any. ITIMER_REAL and the other POSIX timers are hrtimers and raise their
+/// own signals from their expiry callbacks.
 ///
 /// Nothing else may sample them, as in Linux (`run_posix_cpu_timers`): one
 /// signal a tick is what bounds a timer with a period shorter than the work
@@ -12564,7 +12564,12 @@ fn futex_timeout_deadline(
     // (`futex_setup_timer` with `CLOCK_REALTIME`).
     if let Some(uc) = crate::user_task::current_user_task() {
         // SAFETY: the running task's live ctx; atomics only.
-        crate::user_task::note_realtime_park(unsafe { &*uc }, deadline, requested.max(1));
+        crate::user_task::note_clock_park(
+            unsafe { &*uc },
+            narf_scheduler::narf_time::hrtimer::ClockId::Realtime,
+            deadline,
+            requested.max(1),
+        );
     }
     Ok(Some(deadline))
 }
