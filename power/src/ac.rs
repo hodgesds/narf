@@ -127,6 +127,16 @@ pub fn present() -> bool {
     false
 }
 
+/// Fallible AC state for callers that must tell "on battery" from
+/// "cannot tell": `Some(true)` if any adapter reports on-line,
+/// `Some(false)` if adapters exist and all report off-line, `None`
+/// when there is no adapter to read (desktop / VM) or any `_PSR`
+/// fails to evaluate. Unlike [`present`], doubt does not resolve to
+/// off here.
+pub fn online_state() -> Option<bool> {
+    read_present_from(&enumerate())
+}
+
 // ── Notification fan-out ────────────────────────────────────────────
 
 type Subscriber = Arc<dyn Fn(&AcEvent) + Send + Sync + 'static>;
