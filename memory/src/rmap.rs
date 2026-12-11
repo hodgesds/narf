@@ -451,6 +451,18 @@ impl RmapShard {
 
 static RMAP: [RmapShard; RMAP_SHARDS] = [const { RmapShard::new() }; RMAP_SHARDS];
 
+/// The key of `phys` in the reverse map: 0, which every operation passes
+/// over, for no frame and for the zero page, which no mapping has
+/// (`vm_normal_page`; see `crate::frame::zero_page`).
+#[inline]
+fn key_of(phys: PhysAddr) -> u64 {
+    if crate::frame::is_zero_page(phys) {
+        0
+    } else {
+        phys.raw()
+    }
+}
+
 #[inline]
 fn shard(frame_key: u64) -> usize {
     // Frames are page-aligned; the low 12 bits are always zero.
@@ -462,7 +474,7 @@ fn shard(frame_key: u64) -> usize {
 /// stays inline, but map insertion or later alias growth may allocate, so this
 /// must run on a normal map path, never the allocation-failure path.
 pub fn add(phys: PhysAddr, root: PhysAddr, va: VirtAddr) {
-    let key = phys.raw();
+    let key = key_of(phys);
     if key == 0 {
         return;
     }
@@ -504,14 +516,14 @@ pub fn add_multi(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {
         // this batch is skipped without touching its lock.
         if !entries
             .iter()
-            .any(|(phys, _, _)| phys.raw() != 0 && shard(phys.raw()) == shard_index)
+            .any(|(phys, _, _)| key_of(*phys) != 0 && shard(phys.raw()) == shard_index)
         {
             continue;
         }
         let mut g = RMAP[shard_index].map.lock();
         let map = g.get_or_insert_with(RmapTable::new);
         for &(phys, root, va) in entries {
-            let key = phys.raw();
+            let key = key_of(phys);
             if key == 0 || shard(key) != shard_index {
                 continue;
             }
@@ -528,10 +540,10 @@ pub fn add_multi(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {
 /// owner list: concurrent ordinary additions allocate beyond promised slots,
 /// and removal cannot retire the entry until commit or rollback consumes them.
 pub(crate) fn try_reserve_owner_slots(phys: PhysAddr, additional: usize) -> Result<(), ()> {
-    if phys.raw() == 0 || additional == 0 {
+    if key_of(phys) == 0 || additional == 0 {
         return Ok(());
     }
-    let key = phys.raw();
+    let key = key_of(phys);
     let mut g = RMAP[shard(key)].map.lock();
     let list = g.as_mut().and_then(|map| map.get_mut(key)).ok_or(())?;
     list.try_reserve(additional)
@@ -546,7 +558,7 @@ pub(crate) fn try_reserve_owner_slots(phys: PhysAddr, additional: usize) -> Resu
 /// `retained_empty`) and survives ordinary removal until the matching
 /// [`add_reserved`] or [`release_reserved_owner_slots`].
 pub(crate) fn try_prepare_owner_slots(phys: PhysAddr, additional: usize) -> Result<(), ()> {
-    let key = phys.raw();
+    let key = key_of(phys);
     if key == 0 || additional == 0 {
         return Ok(());
     }
@@ -636,7 +648,7 @@ pub(crate) fn try_prepare_owner_slots_multi(phys: &[PhysAddr]) -> Result<(), ()>
         // this batch is skipped without touching its lock.
         if !phys
             .iter()
-            .any(|p| p.raw() != 0 && shard(p.raw()) == shard_index)
+            .any(|p| key_of(*p) != 0 && shard(p.raw()) == shard_index)
         {
             continue;
         }
@@ -645,7 +657,7 @@ pub(crate) fn try_prepare_owner_slots_multi(phys: &[PhysAddr]) -> Result<(), ()>
             let map = g.get_or_insert_with(RmapTable::new);
             let mut failed_at = None;
             for (index, p) in phys.iter().enumerate() {
-                let key = p.raw();
+                let key = key_of(*p);
                 if key == 0 || shard(key) != shard_index {
                     continue;
                 }
@@ -673,7 +685,7 @@ pub(crate) fn try_prepare_owner_slots_multi(phys: &[PhysAddr]) -> Result<(), ()>
 /// row against retirement by a concurrent removal.
 fn release_prepared_owner_slots(phys: &[PhysAddr], failed_shard: usize, failed_at: usize) {
     for (index, p) in phys.iter().enumerate() {
-        let key = p.raw();
+        let key = key_of(*p);
         if key == 0 {
             continue;
         }
@@ -690,7 +702,7 @@ fn release_prepared_owner_slots(phys: &[PhysAddr], failed_shard: usize, failed_a
 /// Panics if the caller did not reserve capacity or if the frame's existing
 /// rmap authority disappeared between reservation and commit.
 pub(crate) fn add_reserved(phys: PhysAddr, root: PhysAddr, va: VirtAddr) {
-    let key = phys.raw();
+    let key = key_of(phys);
     if key == 0 {
         return;
     }
@@ -716,7 +728,7 @@ pub(crate) fn add_reserved_multi(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {
         // this batch is skipped without touching its lock.
         if !entries
             .iter()
-            .any(|(phys, _, _)| phys.raw() != 0 && shard(phys.raw()) == shard_index)
+            .any(|(phys, _, _)| key_of(*phys) != 0 && shard(phys.raw()) == shard_index)
         {
             continue;
         }
@@ -725,7 +737,7 @@ pub(crate) fn add_reserved_multi(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {
             .as_mut()
             .expect("reserved rmap table disappeared before batch commit");
         for &(phys, root, va) in entries {
-            let key = phys.raw();
+            let key = key_of(phys);
             if key == 0 || shard(key) != shard_index {
                 continue;
             }
@@ -740,10 +752,10 @@ pub(crate) fn add_reserved_multi(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {
 /// Release owner slots reserved by [`try_reserve_owner_slots`] when the
 /// page-table publication rolls back before [`add_reserved`].
 pub(crate) fn release_reserved_owner_slots(phys: PhysAddr, count: usize) {
-    if phys.raw() == 0 || count == 0 {
+    if key_of(phys) == 0 || count == 0 {
         return;
     }
-    let key = phys.raw();
+    let key = key_of(phys);
     let mut g = RMAP[shard(key)].map.lock();
     let list = g
         .as_mut()
@@ -770,7 +782,7 @@ pub(crate) fn release_reserved_owner_slots(phys: PhysAddr, count: usize) {
 /// as a bounded reuse shell or changed to a probe-preserving tombstone. No-op
 /// for the null frame or an unknown mapping.
 pub fn remove(phys: PhysAddr, root: PhysAddr, va: VirtAddr) {
-    let key = phys.raw();
+    let key = key_of(phys);
     if key == 0 {
         return;
     }
@@ -810,7 +822,7 @@ pub fn remove(phys: PhysAddr, root: PhysAddr, va: VirtAddr) {
 /// allocates. Shared-alias relocation calls this while every affected region
 /// table is locked; a later ordinary [`remove`] may contract the table.
 pub(crate) fn remove_without_shrink(phys: PhysAddr, root: PhysAddr, va: VirtAddr) {
-    let key = phys.raw();
+    let key = key_of(phys);
     if key != 0 {
         let _ = remove_owner(key, Owner { root, va });
     }
@@ -833,7 +845,7 @@ pub(crate) fn remove_batch(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {
         // this batch is skipped without touching its lock.
         if !entries
             .iter()
-            .any(|(phys, _, _)| phys.raw() != 0 && shard(phys.raw()) == shard_index)
+            .any(|(phys, _, _)| key_of(*phys) != 0 && shard(phys.raw()) == shard_index)
         {
             continue;
         }
@@ -844,7 +856,7 @@ pub(crate) fn remove_batch(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {
             };
             let mut became_empty = false;
             for &(phys, root, va) in entries {
-                let key = phys.raw();
+                let key = key_of(phys);
                 if key == 0 || shard(key) != shard_index {
                     continue;
                 }
@@ -925,7 +937,7 @@ fn remove_owner(key: u64, owner: Owner) -> Option<usize> {
 
 /// Allocation-free exact-owner membership check.
 pub fn contains_owner(phys: PhysAddr, root: PhysAddr, va: VirtAddr) -> bool {
-    let key = phys.raw();
+    let key = key_of(phys);
     if key == 0 {
         return false;
     }
@@ -945,7 +957,7 @@ pub fn contains_owner(phys: PhysAddr, root: PhysAddr, va: VirtAddr) -> bool {
 /// the existing owner slot avoids entering the allocator (and therefore
 /// reclaim) while VMA/page ownership is mid-transaction.
 pub fn move_owner(phys: PhysAddr, root: PhysAddr, old_va: VirtAddr, new_va: VirtAddr) -> bool {
-    let key = phys.raw();
+    let key = key_of(phys);
     if key == 0 {
         return false;
     }
@@ -961,7 +973,7 @@ pub fn move_owner(phys: PhysAddr, root: PhysAddr, old_va: VirtAddr, new_va: Virt
 /// Number of distinct mappings recorded for `phys` (`0` if untracked). Should
 /// track `cow::count(phys)` once every map path is wired.
 pub fn owner_count(phys: PhysAddr) -> usize {
-    let key = phys.raw();
+    let key = key_of(phys);
     if key == 0 {
         return 0;
     }
@@ -980,7 +992,7 @@ pub fn owner_count(phys: PhysAddr) -> usize {
 /// path of an allocation, where entering the heap could recurse into the
 /// allocator that just failed.
 pub fn sole_owner(phys: PhysAddr) -> Option<Owner> {
-    let key = phys.raw();
+    let key = key_of(phys);
     if key == 0 {
         return None;
     }
@@ -997,7 +1009,7 @@ pub fn sole_owner(phys: PhysAddr) -> Option<Owner> {
 /// page-table locks (e.g. to rewrite a PTE during migration) without a
 /// lock-order hazard against the shard lock.
 pub fn for_each_owner(phys: PhysAddr, mut f: impl FnMut(Owner)) {
-    let key = phys.raw();
+    let key = key_of(phys);
     if key == 0 {
         return;
     }
