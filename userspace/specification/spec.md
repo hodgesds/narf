@@ -1653,6 +1653,7 @@ CLOCK_BOOTTIME and CLOCK_REALTIME are the NTP-steered clock
 (`narf_time::steer::monotonic_ns`, plus `offs_boot` or the wall offset) and
 follow `adjtimex`'s frequency and slews; CLOCK_MONOTONIC_RAW is the counter
 clock (`narf_time::monotonic_ns`) and never does, as Linux's `tkr_raw`.
+CLOCK_TAI is CLOCK_REALTIME plus the offset that `ADJ_TAI` sets.
 `clock_settime` and `settimeofday` set the wall offset against the steered
 clock. timerfds and POSIX timers on CLOCK_MONOTONIC run on the
 MONOTONIC_STEERED hrtimer base; an absolute CLOCK_MONOTONIC `clock_nanosleep`
@@ -1686,6 +1687,18 @@ whose signal is ignored stops, with nothing queued, until the disposition
 changes. `SIGEV_THREAD` sends the signal as `SIGEV_SIGNAL` does; starting a
 thread is libc's part. `execve` deletes the process's POSIX timers and takes
 back their signals; `setitimer` timers carry over.
+`timer_create` takes CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME, CLOCK_TAI
+and the CPU-time clocks: those of the calling thread and process, of another
+thread of the process, and of any other process. A timer on a CPU-time clock
+has no hrtimer. It waits in a queue that the thread (`Task::cpu_timers`) or the
+process (`ProcessCputime::timers`) has for its clocks, ordered by expiry, and
+the timer tick of a thread that advances the clock takes what is due, at most 20
+timers a queue and tick (`posix_timer::cpu_timer_tick`). Nothing but the tick
+does, except that `timer_settime` expires a timer whose time has passed. Once
+the thread or process is gone, `timer_settime` is `ESRCH` and `timer_gettime`
+reports zeroes. The alarm clocks are `EOPNOTSUPP`, as in Linux without an RTC
+that can wake the machine. `clock_nanosleep` does not take CLOCK_TAI or the
+CPU-time clocks yet.
 The scheduling-policy syscalls (`sched_setscheduler`, `sched_setparam`,
 `sched_setattr`, getters and `sched_rr_get_interval`) publish accepted policy,
 nice, RT priority and custom fair slice to the live scheduler before committing

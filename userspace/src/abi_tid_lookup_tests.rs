@@ -21,16 +21,16 @@
 
 use crate::abi_test_support::*;
 
-const LEADER_TASK: u64 = 0xF100;
-const GROUP_PID: u64 = 0xF180;
-const SIB_TASK: u64 = 0xF101;
-const SIB_TID: u64 = 0xF183;
-const OTHER_TASK: u64 = 0xF200;
-const OTHER_PID: u64 = 0xF280;
+pub(crate) const LEADER_TASK: u64 = 0xF100;
+pub(crate) const GROUP_PID: u64 = 0xF180;
+pub(crate) const SIB_TASK: u64 = 0xF101;
+pub(crate) const SIB_TID: u64 = 0xF183;
+pub(crate) const OTHER_TASK: u64 = 0xF200;
+pub(crate) const OTHER_PID: u64 = 0xF280;
 const OTHER_SIB_TASK: u64 = 0xF201;
-const OTHER_SIB_TID: u64 = 0xF283;
+pub(crate) const OTHER_SIB_TID: u64 = 0xF283;
 /// A pid that names nothing.
-const ABSENT: u64 = 0xF3F0;
+pub(crate) const ABSENT: u64 = 0xF3F0;
 
 const SIGUSR1: u64 = 10;
 
@@ -52,7 +52,7 @@ fn register_thread(task: u64, tid: u64, tgid: u64) {
 const ALL_TASKS: [u64; 4] = [LEADER_TASK, SIB_TASK, OTHER_TASK, OTHER_SIB_TASK];
 
 /// Build both thread groups, run `body`, then release every synthetic task.
-fn with_groups(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+pub(crate) fn with_groups(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     with_setup(|| {
         register_leader(LEADER_TASK, GROUP_PID);
         register_thread(SIB_TASK, SIB_TID, GROUP_PID);
@@ -1007,11 +1007,11 @@ fn smoke_abi_tid_ptrace_attach_same_group() -> TestResult {
 kernel_test_in!("syscall_abi", smoke_abi_tid_ptrace_attach_same_group);
 
 // ── CPU clocks — kernel/time/posix-cpu-timers.c:57 pid_for_clock ─────────
-fn thread_cpuclock(tid: u64) -> u64 {
+pub(crate) fn thread_cpuclock(tid: u64) -> u64 {
     // MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)
     ((!(tid as i64)) << 3 | 4 | 2) as u64
 }
-fn process_cpuclock(pid: u64) -> u64 {
+pub(crate) fn process_cpuclock(pid: u64) -> u64 {
     // MAKE_PROCESS_CPUCLOCK(pid, CPUCLOCK_SCHED)
     ((!(pid as i64)) << 3 | 2) as u64
 }

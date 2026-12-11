@@ -74,7 +74,7 @@ fn pending(signum: u32) -> bool {
 }
 
 /// `sigtimedwait` without waiting: the siginfo of the signal it took.
-fn take(signum: u32) -> Option<[u8; 128]> {
+pub(crate) fn take(signum: u32) -> Option<[u8; 128]> {
     let set = 1u64 << (signum - 1);
     let zero = [0u64; 2];
     let mut info = [0u8; 128];
@@ -90,11 +90,11 @@ fn take(signum: u32) -> Option<[u8; 128]> {
     (taken == Some(i64::from(signum))).then_some(info)
 }
 
-fn int(bytes: &[u8], at: usize) -> i32 {
+pub(crate) fn int(bytes: &[u8], at: usize) -> i32 {
     i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
-fn long(bytes: &[u8], at: usize) -> u64 {
+pub(crate) fn long(bytes: &[u8], at: usize) -> u64 {
     u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 

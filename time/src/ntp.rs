@@ -49,10 +49,6 @@
 //! `shift`, `stabil`, `jitcnt`, `calcnt`, `errcnt` and `stbcnt` read back as
 //! zero, which is what Linux's `pps_fill_timex()` stub leaves them as, and
 //! `STA_PPS*` therefore never appears in `status`.
-//!
-//! LINUX-GAP: the TAI offset is stored and reported (`ADJ_TAI` →
-//! `timex.tai`), but NARF implements no `CLOCK_TAI`, so nothing reads it. See
-//! `sys_clock_gettime`.
 
 use narf_lib::errno::{EINVAL, EPERM};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -564,6 +560,7 @@ fn update_offset(ntp: &mut NtpState, offset: i64, now_sec: i64) {
 /// does it. Every other mode is pure NTP state and lives here.
 pub fn adjtimex(txc: &mut Timex, now_sec: i64, now_nsec: i64) -> i64 {
     let mut ntp = NTP.lock();
+    let old_tai = ntp.tai_offset;
     // `ntp_update_frequency`: "Don't wait for the next second_overflow,
     // apply the change to the tick length immediately".
     let mut new_rate = None;
@@ -615,16 +612,23 @@ pub fn adjtimex(txc: &mut Timex, now_sec: i64, now_nsec: i64) -> i64 {
     } else {
         now_nsec / NSEC_PER_USEC
     };
+    let new_tai = ntp.tai_offset;
+    if new_tai != old_tai {
+        crate::hrtimer::set_tai_offset_secs(new_tai);
+    }
     drop(ntp);
     if let Some(rate) = new_rate {
         crate::steer::set_rate(rate);
+    }
+    if new_tai != old_tai {
+        // `do_adjtimex`: CLOCK_TAI was stepped.
+        crate::hrtimer::clock_was_set();
     }
 
     result
 }
 
-/// Current TAI offset (`ADJ_TAI`), seconds. No in-tree `CLOCK_TAI` reads it
-/// yet — see the module LINUX-GAP — but `timex.tai` reports it.
+/// Current TAI offset (`ADJ_TAI`), seconds.
 pub fn tai_offset() -> i32 {
     NTP.lock().tai_offset
 }
@@ -871,6 +875,7 @@ pub fn __test_reset() {
         tai_offset: 0,
         tick_phase: 0,
     };
+    crate::hrtimer::set_tai_offset_secs(0);
     // The steered clocks go back to the counter's rate and value.
     crate::steer::reset_to_counter();
 }
