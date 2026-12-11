@@ -636,7 +636,11 @@ log tree is written, the last commit's superblock is waited for, and that
 superblock is rewritten with `log_root`/`log_root_level`/`log_root_transid`
 set — the transid is the running transaction's, the generation the log
 tree's blocks carry, which recovery reads the log-root tree with — pre-flush,
-FUA primary, mirrors, as for a commit. Concurrent `fsync`s share a sync
+then the FUA primary of each member only
+(`BtrfsVolume::write_log_superblock`, Linux `write_all_supers` under
+`btrfs_sync_log`): the mirrors keep the commit's image until the next commit,
+and a mount takes the primary of two copies of one generation. Concurrent
+`fsync`s share a sync
 (`log_transid` against the synced count); an inode already in the log and
 unchanged since writes nothing. A commit's superblock drops the pointer
 and the transid (`read_raw_superblock`), which is the end of the log.
@@ -703,8 +707,11 @@ by inode number, with the cross-directory rename lock (Linux
 transaction (`begin_data_op`, `begin_op`); it never waits for a lock while
 joined. Namespace changes also queue on `op_lock`, which keeps new inode
 numbers distinct; administrative work (subvolumes, snapshots, quota and
-qgroup changes, remount, orphan recovery at mount) queues there and closes
-the transaction for its whole span (`begin_admin`). A commit closes the
+qgroup changes, remount, device replace, orphan recovery at mount) queues
+there and closes the transaction for its whole span (`begin_admin`). Device
+replace commits first and copies under the closed transaction: Linux lets
+writers in and sends what they write to both devices, and NARF has no such
+write path. A commit closes the
 transaction: it waits for every joined operation to leave and lets none join
 until it is done, ahead of the joiners that arrived after it. A joined
 operation that needs a commit or a chunk of its own (`with_space_retry`, a

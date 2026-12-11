@@ -12746,7 +12746,7 @@ fn super_lbas(offset: u64) -> (u64, u64) {
 /// A commit follows Linux `write_all_supers`: every tree/data block of the
 /// transaction is written first, then a device flush, then the primary
 /// superblock with FUA, then the mirror (plain write), with nothing else
-/// after the flush but `fsync`'s closing barrier.
+/// after the flush but a closing barrier.
 fn smoke_btrfs_commit_flush_fua_order() -> TestResult {
     use narf_filesystem::FsInstance;
 
@@ -12763,8 +12763,8 @@ fn smoke_btrfs_commit_flush_fua_order() -> TestResult {
         return TestResult::Fail("write failed");
     }
     dev.log.lock().clear();
-    if !matches!(poll_once(f.fsync(false)), Some(Ok(()))) {
-        return TestResult::Fail("fsync failed");
+    if !matches!(poll_once(vol.sync_to_disk()), Some(Ok(()))) {
+        return TestResult::Fail("sync failed");
     }
     let log = dev.log.lock().clone();
     let (p0, p1) = super_lbas(format::SUPERBLOCK_OFFSET);
@@ -12807,8 +12807,8 @@ fn smoke_btrfs_commit_flush_fua_order() -> TestResult {
             DevOp::WriteFua { lba, .. } if is_mirror(lba) => {
                 return TestResult::Fail("mirror superblock written with FUA (Linux does not)")
             }
-            // `fsync`'s own barrier once the commit is done: it orders
-            // nothing new, but must not come before the mirror.
+            // A barrier once the commit is done orders nothing new, but
+            // must not come before the mirror.
             DevOp::Flush if seen_mirror && !trailing_flush => trailing_flush = true,
             DevOp::Flush => return TestResult::Fail("an extra flush inside the commit"),
             _ => return TestResult::Fail("a non-superblock write followed the pre-flush"),

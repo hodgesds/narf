@@ -482,8 +482,8 @@ fn smoke_btrfs_superblock_single_request() -> TestResult {
         return TestResult::Fail("write failed");
     }
     dev.log.lock().clear();
-    if !matches!(poll_once(f.fsync(false)), Some(Ok(()))) {
-        return TestResult::Fail("fsync failed");
+    if !matches!(poll_once(vol.sync_to_disk()), Some(Ok(()))) {
+        return TestResult::Fail("sync failed");
     }
     let log = dev.log.lock().clone();
     let primary = format::SUPERBLOCK_OFFSET / 512;

@@ -2379,6 +2379,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
     /// Replace one member with another device while retaining its devid, UUID,
     /// and physical stripe offsets. Only allocated device extents are copied.
+    ///
+    /// The running transaction commits first, as `btrfs_dev_replace_start`
+    /// commits before the copy, and no operation starts until the
+    /// replacement's superblock is written. Linux lets writers in and sends
+    /// what they write to both devices; NARF has no such write path, and a
+    /// write behind the copy would be missing from the replacement.
     pub async fn replace_device(&self, devid: u64, target: Arc<B>) -> Result<(), FsError> {
         if !self.supports_writes() {
             return Err(FsError::ReadOnly);
@@ -2386,6 +2392,10 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         if crate::rw_gate::active_profile() == crate::rw_gate::Profile::RootRw {
             return Err(FsError::Unsupported);
         }
+        let _admin = self.begin_admin().await?;
+        // Also ends the tree-log: its pointer lives only in the superblock,
+        // and the one written below names no log.
+        self.sync_to_disk().await?;
         let source = self.member(devid)?;
         if self
             .devices
@@ -2444,12 +2454,6 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 offset += take as u64;
             }
         }
-        // A synced tree-log's pointer lives only in the superblock: commit
-        // first, so the fsynced data is durable in the trees and the log
-        // `read_raw_superblock` drops is no longer needed. Without this a
-        // log synced while the transaction was still open would be lost
-        // with the pointer (its data would survive only in the log).
-        self.sync_to_disk().await?;
         let raw = self.read_raw_superblock().await?;
         self.devices.lock().insert(devid, replacement);
         self.write_superblock(&raw).await?;
@@ -5442,8 +5446,29 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         self.write_superblock_unchecked(raw).await
     }
 
+    /// [`Self::write_superblock`] for a tree-log sync: the last commit's
+    /// superblock, now naming a log, on the primary copy of each member only
+    /// (Linux `write_all_supers` called from `btrfs_sync_log`). The mirrors
+    /// keep the commit's image, which names no log, until the next commit. A
+    /// mount takes the primary of two copies of one generation.
+    pub(crate) async fn write_log_superblock(&self, raw: &[u8]) -> Result<(), FsError> {
+        if self.core_read_only()
+            || self.degraded
+            || self.aborted.load(core::sync::atomic::Ordering::Acquire)
+        {
+            return Err(FsError::ReadOnly);
+        }
+        let result = self.write_all_supers(raw, 1).await;
+        if result.is_err() {
+            self.abort_transaction();
+        }
+        result
+    }
+
     async fn write_superblock_unchecked(&self, raw: &[u8]) -> Result<(), FsError> {
-        let result = self.write_all_supers(raw).await;
+        let result = self
+            .write_all_supers(raw, format::SUPERBLOCK_MIRROR_OFFSETS.len())
+            .await;
         if result.is_ok() {
             if let Some(gen) = format::super_generation(raw) {
                 self.note_durable(gen);
@@ -5470,7 +5495,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     ///    durable with the next transaction's pre-flush). A failed mirror is
     ///    tolerated; a failed primary counts against the device, and the
     ///    commit fails once more devices fail than `num_devices - 1`.
-    async fn write_all_supers(&self, raw: &[u8]) -> Result<(), FsError> {
+    ///
+    /// `max_mirrors` is how many copies to write, the primary first.
+    async fn write_all_supers(&self, raw: &[u8], max_mirrors: usize) -> Result<(), FsError> {
         if raw.len() != format::SUPERBLOCK_SIZE {
             return Err(FsError::InvalidData);
         }
@@ -5498,7 +5525,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             // because the partition behind it is larger.
             let dev_total = format::le64(&*member.dev_item.lock(), 8).unwrap_or(0);
             let fits_below = dev_total.min(member.capacity);
-            for &offset in &format::SUPERBLOCK_MIRROR_OFFSETS {
+            for &offset in format::SUPERBLOCK_MIRROR_OFFSETS.iter().take(max_mirrors) {
                 if offset + format::SUPERBLOCK_SIZE as u64 >= fits_below
                     && offset != format::SUPERBLOCK_OFFSET
                 {
