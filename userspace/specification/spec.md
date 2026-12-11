@@ -4326,6 +4326,14 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   The kernel-side shadow lives in `DomainId::USERSPACE_K` regardless
   of which user PKU key the user side uses.
 - relibc never performs a syscall the kernel hasn't explicitly wired up.
+- The kernel writes user memory only through the user's page tables (the
+  uaccess copies) or through `AddressSpace::with_user_page_for_write` /
+  `write_user_bytes` (`get_user_pages` with `FOLL_WRITE`): exec's startup
+  stack and AT_RANDOM block, TLS staging, the loader's relocations
+  (`FOLL_FORCE`), and `mm_release`'s `clear_child_tid` store, which holds its
+  address space by a weak reference and writes only while it lives. None of
+  them translates an address and writes the frame it finds, which could be
+  the zero page or a frame a fork sibling still maps.
 - Synchronous syscall bridges poll async filesystem operations with the current
   stackful task's executor waker. `Pending` closes kernel-time accounting,
   sleeps the task, and resumes only after filesystem/I/O completion wakes it;

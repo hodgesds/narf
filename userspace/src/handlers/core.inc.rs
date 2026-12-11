@@ -12706,11 +12706,12 @@ const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 /// private-futex namespace. Stashing both address-space identities at
 /// registration time lets the exit observer write the word and wake the exact
 /// `FUTEX_PRIVATE` queue after the scheduler has reaped the task's slot.
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 struct ClearChildTidEntry {
     uaddr: u64,
-    #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
-    as_root: narf_memory::PhysAddr,
+    /// The address space the task registered the word in. Weak: the word is
+    /// written only while the memory still exists.
+    space: alloc::sync::Weak<AddressSpace>,
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     futex_namespace: u64,
     /// The key `mm_release`'s `do_futex(tidptr, FUTEX_WAKE, 1, ...)` — a
@@ -12747,22 +12748,22 @@ pub fn clear_child_tid_init() {
 }
 
 fn set_clear_child_tid(task_id_raw: u64, uaddr: u64) {
-    let (as_root, futex_namespace, shared_key) = current_address_space()
+    let (space, futex_namespace, shared_key) = current_address_space()
         .map(|space| {
             (
-                space.root,
+                Arc::downgrade(&space),
                 futex_namespace_for_address_space(&space),
                 clear_child_tid_shared_key(&space, uaddr),
             )
         })
-        .unwrap_or((narf_memory::PhysAddr::new(0), 0, futex_key(0, uaddr)));
-    set_clear_child_tid_with_as(task_id_raw, uaddr, as_root, futex_namespace, shared_key);
+        .unwrap_or((alloc::sync::Weak::new(), 0, futex_key(0, uaddr)));
+    set_clear_child_tid_with_as(task_id_raw, uaddr, space, futex_namespace, shared_key);
 }
 
 fn set_clear_child_tid_with_as(
     task_id_raw: u64,
     uaddr: u64,
-    as_root: narf_memory::PhysAddr,
+    space: alloc::sync::Weak<AddressSpace>,
     futex_namespace: u64,
     shared_key: FutexKey,
 ) {
@@ -12778,7 +12779,7 @@ fn set_clear_child_tid_with_as(
                 task_id_raw,
                 ClearChildTidEntry {
                     uaddr,
-                    as_root,
+                    space,
                     futex_namespace,
                     shared_key,
                 },
@@ -12815,10 +12816,26 @@ pub fn __test_set_clear_child_tid_scoped(task_id_raw: u64, uaddr: u64, futex_nam
     set_clear_child_tid_with_as(
         task_id_raw,
         uaddr,
-        narf_memory::PhysAddr::new(0),
+        alloc::sync::Weak::new(),
         futex_namespace,
         futex_key(futex_namespace | FUTEX_NS_MMSHARED, uaddr),
     );
+}
+
+/// Test-only: register `uaddr` as `task_id_raw`'s clear_child_tid word in
+/// `space`, as `set_tid_address` would, then run its exit: the word is
+/// cleared and its waiters woken.
+#[doc(hidden)]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn __test_clear_child_tid_in(task_id_raw: u64, uaddr: u64, space: &Arc<AddressSpace>) {
+    set_clear_child_tid_with_as(
+        task_id_raw,
+        uaddr,
+        Arc::downgrade(space),
+        futex_namespace_for_address_space(space),
+        clear_child_tid_shared_key(space, uaddr),
+    );
+    fire_clear_child_tid_on_exit(task_id_raw, task_id_raw);
 }
 
 /// Test-only: the namespace a SHARED futex op on a PRIVATE mapping of the mm
@@ -12853,12 +12870,11 @@ pub fn __test_reset_clear_child_tid() {
 /// Called inside the polling future's exit fan-out, AFTER the user
 /// state's longjmp has popped us back to kernel context but BEFORE
 /// the AS Arc is dropped — for CLONE_THREAD children, the AS Arc is
-/// shared with the parent so it stays mapped. The writes use the
-/// kernel-side identity map via `paging::translate` to avoid
-/// requiring an `activate()` (the user task's AS was active at longjmp and the
-/// trap-exit path restored the kernel address-space context before reaching us;
-/// we don't want to switch user roots again
-/// just for one qword write).
+/// shared with the parent so it stays mapped. The write goes through
+/// `AddressSpace::with_user_page_for_write` to avoid requiring an
+/// `activate()` (the user task's AS was active at longjmp and the trap-exit
+/// path restored the kernel address-space context before reaching us; we
+/// don't want to switch user roots again just for one word write).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn fire_clear_child_tid_on_exit(_pid_raw: u64, tid_raw: u64) {
     // The clear_child_tid table is keyed by TaskId (= tid_raw),
@@ -12878,41 +12894,26 @@ fn fire_clear_child_tid_on_exit(_pid_raw: u64, tid_raw: u64) {
     // it (a lost-wake-shaped join stall). This mirrors a mutex unlock (write
     // the word, THEN wake) — the reverse of the previous order here.
     //
-    // Write zero into *uaddr via the page tables of the AS the task ran in
-    // (its PML4 phys was stashed at clone time, so this works even after the
-    // scheduler reaps the slot). Best-effort: if the AS was already torn down
-    // (or the word crosses a page / doesn't resolve), skip the write but still
-    // fire the wake below — the counter bump covers any waiter on this uaddr.
-    let root = entry.as_root;
-    if root.as_u64() != 0 {
-        let page = uaddr & !0xFFFu64;
-        let off = uaddr & 0xFFFu64;
-        // A 4-byte futex word crossing a page boundary is structurally invalid
-        // (futex words must be naturally aligned) — skip the write only.
-        if off + 4 <= 4096 {
-            // SAFETY: `root` is the exited task's recorded page-table root
-            // (non-zero, checked above); `translate` walks it read-only to
-            // resolve the page-aligned user `page` to its current phys frame.
-            // SAFETY: Valid memory or trusted environment
-            #[cfg(target_arch = "x86_64")]
-            let translated = unsafe {
-                narf_memory::x86_64::paging::translate(root, narf_memory::VirtAddr::new(page))
+    // `put_user(0, tidptr)` into the address space the task registered the
+    // word in, if it still exists. The
+    // store goes through `with_user_page_for_write` (`get_user_pages` with
+    // `FOLL_WRITE`): a page that was only read maps the zero page, and one
+    // shared since fork maps a frame the other process sees, and neither may
+    // take the store. Best-effort: if the AS was already torn down, the word
+    // crosses a page or the page cannot be written (`-EFAULT`, which
+    // `mm_release` ignores), skip the write but still fire the wake below —
+    // the counter bump covers any waiter on this uaddr.
+    // A 4-byte futex word crossing a page boundary is structurally invalid
+    // (futex words must be naturally aligned) — skip the write only.
+    if (uaddr & 0xFFF) + 4 <= 4096 {
+        if let Some(space) = entry.space.upgrade() {
+            // SAFETY: `space` is the live address space the task ran in, held
+            // by its Arc; the store resolves its page as a write fault would.
+            let _ = unsafe {
+                space.with_user_page_for_write(uaddr, false, |word| {
+                    word[..4].copy_from_slice(&0u32.to_ne_bytes());
+                })
             };
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: same live recorded root and read-only translation walk as
-            // the x86_64 branch above.
-            let translated = unsafe {
-                narf_memory::aarch64::paging::translate(root, narf_memory::VirtAddr::new(page))
-            };
-            if let Some(phys) = translated {
-                // SAFETY: the AS Arc keeps the backing frame alive. Use the
-                // kernel direct-map accessor so this remains valid through
-                // TTBR0 changes on aarch64 and for high RAM on x86_64.
-                // SAFETY: Valid memory or trusted environment
-                unsafe {
-                    *narf_memory::PhysAddr::new(phys.as_u64() + off).kernel_mut_ptr::<u32>() = 0;
-                }
-            }
         }
     }
 
@@ -13898,7 +13899,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // Snapshot the AS root phys before the Arc is moved into the
     // scheduler — needed by the exit-observer to write the
     // clear_child_tid futex word after the slot is reaped.
-    let child_as_root = child_as.root;
     let child_futex_namespace = futex_namespace_for_address_space(&child_as);
     let child_ctid_shared_key = clear_child_tid_shared_key(&child_as, ca.child_tid);
     // A new thread joins the group — bump `signal->live` BEFORE the
@@ -14208,15 +14208,14 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
 
 
     // CLONE_CHILD_CLEARTID: stash for the exit-observer to consume.
-    // Pass the child's AS root phys so the observer can write the
+    // Pass the child's AS by a weak reference so the observer can write the
     // futex word even after the scheduler reaps the slot — by then
-    // `address_space_of` returns None, but the Arc we hold in
-    // `child_as` keeps the page tables alive.
+    // `address_space_of` returns None — as long as the memory lives.
     if (flags & CLONE_CHILD_CLEARTID) != 0 && ca.child_tid != 0 {
         set_clear_child_tid_with_as(
             child_tid.raw(),
             ca.child_tid,
-            child_as_root,
+            Arc::downgrade(&child_as),
             child_futex_namespace,
             child_ctid_shared_key,
         );

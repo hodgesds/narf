@@ -794,18 +794,9 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         let mut key = [0u8; 16];
         match narf_filesystem::csprng::try_fill(&mut key) {
             Ok(()) => {
-                let root = address_space.root;
-                for (i, &byte) in key.iter().enumerate() {
-                    if let Some(phys) = resolve_user_phys_byte(root, entropy_va + i as u64) {
-                        // SAFETY: stack region is mapped+materialised R+W
-                        // above; reached through the kernel direct map (this
-                        // runs with a user CR3 live, which no longer carries
-                        // the low identity map).
-                        unsafe {
-                            *narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>() = byte;
-                        }
-                    }
-                }
+                // SAFETY: the new image's live address space; its stack
+                // region was mapped above.
+                let _ = unsafe { stack_write(&address_space, entropy_va, &key) };
                 (entropy_va, Some(entropy_va))
             }
             // Pool unseeded (no hardware entropy source): omit
@@ -1162,47 +1153,25 @@ pub enum SysVStackError {
     Overflow,
 }
 
-/// Resolve the page-table-installed phys backing for a user vaddr,
-/// going via the address-space root. Returns the byte the kernel
-/// would write to (identity-mapped low-4-GiB cast). Returns `None`
-/// when the vaddr isn't materialised.
-#[cfg(target_arch = "x86_64")]
-fn resolve_user_phys_byte(root: PhysAddr, vaddr: u64) -> Option<u64> {
-    let page = vaddr & !0xFFFu64;
-    let off = vaddr & 0xFFFu64;
-    // SAFETY: `root` is the address space's PML4 phys frame and `page` is a
-    // page-aligned user vaddr; `translate` only reads the page-table hierarchy
-    // through the live low-4-GiB identity map, performing no writes.
-    // SAFETY: Valid memory or trusted environment
-    let p = unsafe { narf_memory::x86_64::paging::translate(root, VirtAddr::new(page)) }?;
-    Some(p.as_u64() + off)
-}
-
-/// aarch64 form. `narf_memory::aarch64::paging::translate` has the same
-/// signature and return convention as the x86_64 one, so this is the
-/// same walk against a different module.
+/// `copy_to_user` of exec's startup data into the new image's stack, for a
+/// writer that does not run on its page tables: each page is resolved as a
+/// store would have it (`AddressSpace::write_user_bytes`, `get_user_pages`
+/// with `FOLL_WRITE`), so the bytes never land in a frame the image does not
+/// own alone. A page that cannot be written is `Overflow`.
 ///
-/// This was a `None` stub reading "aarch64 paging::translate isn't in
-/// narf-memory yet". It is — `memory/src/aarch64/paging.rs` grew a full
-/// L0→L3 walker (blocks included) — so the stub was stale, and with it
-/// every user process on aarch64 got a zeroed startup stack: argc/argv/
-/// envp/auxv and the AT_RANDOM block are all written through this
-/// helper, and a `None` makes each write silently do nothing.
-#[cfg(target_arch = "aarch64")]
-fn resolve_user_phys_byte(root: PhysAddr, vaddr: u64) -> Option<u64> {
-    let page = vaddr & !0xFFFu64;
-    let off = vaddr & 0xFFFu64;
-    // SAFETY: `root` is the address space's L0/TTBR0 phys frame and `page` is
-    // a page-aligned user vaddr; `translate` only reads descriptors through
-    // the kernel direct map and performs no writes.
-    let p = unsafe { narf_memory::aarch64::paging::translate(root, VirtAddr::new(page)) }?;
-    Some(p.as_u64() + off)
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn resolve_user_phys_byte(_root: PhysAddr, _vaddr: u64) -> Option<u64> {
-    // No page-table walker for this arch.
-    None
+/// # Safety
+/// `address_space` is live, with its stack region mapped.
+unsafe fn stack_write(
+    address_space: &AddressSpace,
+    vaddr: u64,
+    bytes: &[u8],
+) -> Result<(), SysVStackError> {
+    // SAFETY: forwarded caller contract.
+    if unsafe { address_space.write_user_bytes(vaddr, bytes, false) } {
+        Ok(())
+    } else {
+        Err(SysVStackError::Overflow)
+    }
 }
 
 /// Initialise a user stack with the System V x86_64 startup
@@ -1272,36 +1241,13 @@ pub unsafe fn init_sysv_stack(
         return Err(SysVStackError::Overflow);
     }
 
-    let root = address_space.root;
-
-    // Per-byte writer that resolves the destination phys per-page
-    // through the AS — multi-page user stacks aren't necessarily
-    // physically contiguous, so we can't precompute a single base.
-    let write_u8 = |vaddr: u64, byte: u8| -> Result<(), SysVStackError> {
-        let phys = resolve_user_phys_byte(root, vaddr).ok_or(SysVStackError::Overflow)?;
-        // SAFETY: `phys` is a materialized stack-page phys returned by
-        // `resolve_user_phys_byte`, reached through the kernel direct map
-        // (this runs with a user CR3 live, which no longer carries the low
-        // identity map); a single byte write is in-bounds for that page.
-        // SAFETY: Valid memory or trusted environment
-        unsafe {
-            *narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>() = byte;
-        }
-        Ok(())
+    // `copy_to_user` into the new image's stack, which need not be
+    // physically contiguous: each store resolves its page as a write would.
+    let write_bytes = |vaddr: u64, bytes: &[u8]| {
+        // SAFETY: the caller's live address space, whose stack is mapped.
+        unsafe { stack_write(address_space, vaddr, bytes) }
     };
-    let write_u64 = |vaddr: u64, val: u64| -> Result<(), SysVStackError> {
-        // u64 writes never cross a page boundary if vaddr is 8-aligned
-        // (which all our targets are by construction).
-        let phys = resolve_user_phys_byte(root, vaddr).ok_or(SysVStackError::Overflow)?;
-        // SAFETY: `phys` is a materialized stack-page phys reached through
-        // the kernel direct map; callers only pass 8-aligned vaddrs so the
-        // u64 store stays within the single resolved page.
-        // SAFETY: Valid memory or trusted environment
-        unsafe {
-            *narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u64>() = val;
-        }
-        Ok(())
-    };
+    let write_u64 = |vaddr: u64, val: u64| write_bytes(vaddr, &val.to_le_bytes());
 
     // String area: lay argv followed by envp at increasing addresses.
     // This is observable Linux startup-stack behaviour: process-title
@@ -1312,18 +1258,14 @@ pub unsafe fn init_sysv_stack(
     let mut envp_ptrs = alloc::vec::Vec::with_capacity(envp.len());
     let mut cursor_vaddr = stack_top_vaddr - strings_bytes;
     for s in argv.iter() {
-        for (i, &b) in s.as_bytes().iter().enumerate() {
-            write_u8(cursor_vaddr + i as u64, b)?;
-        }
-        write_u8(cursor_vaddr + s.len() as u64, 0)?;
+        write_bytes(cursor_vaddr, s.as_bytes())?;
+        write_bytes(cursor_vaddr + s.len() as u64, &[0])?;
         argv_ptrs.push(cursor_vaddr);
         cursor_vaddr += s.len() as u64 + 1;
     }
     for s in envp.iter() {
-        for (i, &b) in s.as_bytes().iter().enumerate() {
-            write_u8(cursor_vaddr + i as u64, b)?;
-        }
-        write_u8(cursor_vaddr + s.len() as u64, 0)?;
+        write_bytes(cursor_vaddr, s.as_bytes())?;
+        write_bytes(cursor_vaddr + s.len() as u64, &[0])?;
         envp_ptrs.push(cursor_vaddr);
         cursor_vaddr += s.len() as u64 + 1;
     }
@@ -1333,10 +1275,8 @@ pub unsafe fn init_sysv_stack(
     // the exec filename goes after it rather than inside it.
     let execfn_ptr = match execfn {
         Some(name) => {
-            for (i, &b) in name.as_bytes().iter().enumerate() {
-                write_u8(cursor_vaddr + i as u64, b)?;
-            }
-            write_u8(cursor_vaddr + name.len() as u64, 0)?;
+            write_bytes(cursor_vaddr, name.as_bytes())?;
+            write_bytes(cursor_vaddr + name.len() as u64, &[0])?;
             let at = cursor_vaddr;
             cursor_vaddr += name.len() as u64 + 1;
             Some(at)
@@ -1482,32 +1422,14 @@ unsafe fn init_compat32_stack(
         return Err(SysVStackError::Overflow);
     }
 
-    let root = address_space.root;
-    let write_u8 = |vaddr: u64, byte: u8| -> Result<(), SysVStackError> {
-        let phys = resolve_user_phys_byte(root, vaddr).ok_or(SysVStackError::Overflow)?;
-        // SAFETY: `phys` is a materialized stack-page byte returned by
-        // `resolve_user_phys_byte`, reached through the kernel direct map.
-        unsafe {
-            *narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>() = byte;
-        }
-        Ok(())
+    let write_bytes = |vaddr: u64, bytes: &[u8]| {
+        // SAFETY: the caller's live address space, whose stack is mapped.
+        unsafe { stack_write(address_space, vaddr, bytes) }
     };
-    // Every 32-bit slot is 4-aligned (esp is 16-aligned and each slot is a
-    // multiple of 4 above it), so a slot never straddles a page.
-    let write_u32 = |vaddr: u64, val: u32| -> Result<(), SysVStackError> {
-        let phys = resolve_user_phys_byte(root, vaddr).ok_or(SysVStackError::Overflow)?;
-        // SAFETY: `phys` is a materialized stack-page address for a 4-aligned
-        // user vaddr, so the u32 store stays inside the resolved page.
-        unsafe {
-            *narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u32>() = val;
-        }
-        Ok(())
-    };
+    let write_u32 = |vaddr: u64, val: u32| write_bytes(vaddr, &val.to_le_bytes());
     let write_str = |at: u64, s: &str| -> Result<u64, SysVStackError> {
-        for (i, &b) in s.as_bytes().iter().enumerate() {
-            write_u8(at + i as u64, b)?;
-        }
-        write_u8(at + s.len() as u64, 0)?;
+        write_bytes(at, s.as_bytes())?;
+        write_bytes(at + s.len() as u64, &[0])?;
         Ok(at + s.len() as u64 + 1)
     };
 

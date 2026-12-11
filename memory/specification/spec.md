@@ -1499,6 +1499,22 @@ impl AddressSpace {
     /// in this AS only and repoints its leaf with a broadcast flush.
     pub unsafe fn access_remote(&self, addr: u64, buf: RemoteBuf<'_>,
         access: RemoteAccess) -> usize;
+    /// The one way a kernel writer that does not store through this address
+    /// space's own page tables (exec's stack and TLS staging, the loader's
+    /// relocations, an exiting task's `clear_child_tid`) writes user
+    /// memory: `get_user_pages(FOLL_WRITE)` (`| FOLL_FORCE` when `force`)
+    /// through `access_remote`'s page resolution, so the store reaches a
+    /// page that a write fault would have given it: never the zero page, a
+    /// frame shared since fork, or a clean shared file page whose owner has
+    /// not heard of the store. `store` runs under the region lock on the
+    /// rest of the page. Translating a user address and writing the frame
+    /// found there is not allowed anywhere; in debug builds
+    /// `PhysAddr::kernel_mut_ptr` asserts that it never makes a writable
+    /// alias of the zero page, and reads take `kernel_ptr`.
+    pub unsafe fn with_user_page_for_write<R>(&self, addr: u64, force: bool,
+        store: impl FnOnce(&mut [u8]) -> R) -> Option<R>;
+    /// The same for `bytes` across pages; whether all of them landed.
+    pub unsafe fn write_user_bytes(&self, addr: u64, bytes: &[u8], force: bool) -> bool;
     /// Non-owning per-region resident-page counts grouped by SRAT node.
     pub fn numa_regions_snapshot(&self) -> Vec<NumaRegionSnapshot>;
     /// One mincore-shaped residency byte per rounded base page; holes fail.
