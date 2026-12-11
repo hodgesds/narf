@@ -34,7 +34,9 @@ fn cap1(highest: u8) -> u64 {
     (u64::from(highest) << 24) | (143 << 16) | (91 << 8) | 13
 }
 
-/// A desktop (`preferred_profile` 1): powersave, EPP balance_performance.
+/// A non-server profile (`preferred_profile` 1) positively on
+/// battery: powersave, EPP balance_performance. The AC and unknown
+/// cases are covered by `ac_aware_default_policy`.
 fn desktop() -> InitParams {
     InitParams {
         numerator: 166,
@@ -44,6 +46,7 @@ fn desktop() -> InitParams {
         prefcore: true,
         cpb: true,
         performance_profile: false,
+        ac_online: Some(false),
     }
 }
 
@@ -190,7 +193,7 @@ fn default_policy_by_pm_profile() -> Result<(), &'static str> {
         || epp(0) != Some((cppc_epp::BALANCED_PERFORMANCE, false))
         || epp_default(0) != Some(cppc_epp::BALANCED_PERFORMANCE)
     {
-        return Err("a desktop must default to powersave / balance_performance");
+        return Err("a non-server profile on battery must default to powersave");
     }
     // A server whose firmware left EPP 0x40 in the request: performance,
     // and `default` stands for the firmware's EPP. The request carries
@@ -281,6 +284,83 @@ kernel_test_in!(
     "power/amd_pstate",
     smoke_amd_pstate_powersave_keeps_range_and_epp
 );
+
+/// The AC-aware default (Daniel, 2026-12-11): a non-server profile
+/// boots performance on AC and with unknown AC state (no adapter to
+/// read, the desktop case), powersave only positively on battery;
+/// plug/unplug moves the default live until the user sets a governor
+/// or a non-default EPP explicitly.
+fn ac_aware_default_policy() -> Result<(), &'static str> {
+    // Boot matrix.
+    for (ac, want_policy, want_req) in [
+        (Some(true), Policy::Performance, request(143, 166, 0)),
+        (None, Policy::Performance, request(143, 166, 0)),
+        (
+            Some(false),
+            Policy::Powersave,
+            request(92, 166, cppc_epp::BALANCED_PERFORMANCE),
+        ),
+    ] {
+        bring_up(InitParams {
+            ac_online: ac,
+            ..desktop()
+        })?;
+        if policy(0) != Some(want_policy) || msr_req(0) != want_req {
+            return Err("boot default must follow AC state");
+        }
+    }
+    // Runtime: unplug drops to powersave / balance_performance,
+    // replug returns to performance / EPP 0.
+    bring_up(InitParams {
+        ac_online: Some(true),
+        ..desktop()
+    })?;
+    apply_ac_state(false);
+    if policy(0) != Some(Policy::Powersave)
+        || msr_req(0) != request(92, 166, cppc_epp::BALANCED_PERFORMANCE)
+        || !epp_is_default(0)
+    {
+        return Err("unplug must drop the default to powersave");
+    }
+    apply_ac_state(true);
+    if policy(0) != Some(Policy::Performance) || msr_req(0) != request(143, 166, 0) {
+        return Err("replug must restore the performance default");
+    }
+    // An explicit governor choice is never overridden.
+    set_policy(0, Policy::Powersave).map_err(|_| "powersave refused")?;
+    apply_ac_state(false);
+    apply_ac_state(true);
+    if policy(0) != Some(Policy::Powersave) {
+        return Err("AC transitions must not override an explicit governor");
+    }
+    // An explicit non-default EPP is never overridden either.
+    bring_up(InitParams {
+        ac_online: Some(false),
+        ..desktop()
+    })?;
+    set_epp(0, 0x55, true).map_err(|_| "EPP refused")?;
+    apply_ac_state(true);
+    if policy(0) != Some(Policy::Powersave) || epp(0) != Some((0x55, true)) {
+        return Err("AC transitions must not override an explicit EPP");
+    }
+    // Writing EPP `default` hands the policy back to the AC-aware
+    // default, and `default` stands for the current source's EPP.
+    set_epp_default(0).map_err(|_| "default refused")?;
+    if epp_default(0) != Some(cppc_epp::PERFORMANCE) {
+        return Err("default on AC must stand for the AC default EPP");
+    }
+    apply_ac_state(false);
+    apply_ac_state(true);
+    if policy(0) != Some(Policy::Performance) {
+        return Err("EPP default must re-arm the AC-aware default");
+    }
+    Ok(())
+}
+
+fn smoke_amd_pstate_ac_aware_default_policy() -> TestResult {
+    finish(ac_aware_default_policy())
+}
+kernel_test_in!("power/amd_pstate", smoke_amd_pstate_ac_aware_default_policy);
 
 /// `store_energy_performance_preference` for `default`: the policy's
 /// default EPP, which reads back as `default` — including when the value
