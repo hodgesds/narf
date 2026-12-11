@@ -12340,27 +12340,17 @@ pub(crate) fn same_thread_group(a: u64, b: u64) -> bool {
 /// its process ID (translated into its own PID namespace); a CLONE_THREAD
 /// sibling reports its distinct scheduler-derived TID.
 pub(crate) fn linux_tid_for_task(task: u64) -> u64 {
+    tid_seen_by(task, task)
+}
+
+/// `task_pid_nr_ns(task, observer's namespace)`: the tid of `task` as `observer`
+/// sees it.
+pub(crate) fn tid_seen_by(observer: u64, task: u64) -> u64 {
     if let Some(tid) = task_to_linux_tid_raw(task) {
-        #[cfg(feature = "container")]
-        {
-            return crate::pid_ns::self_inner_pid(task, tid);
-        }
-        #[cfg(not(feature = "container"))]
-        {
-            return tid;
-        }
+        return report_pid_to(observer, tid);
     }
     match task_to_pid_raw(task) {
-        Some(pid) if pid_to_task_raw(pid) == Some(task) => {
-            #[cfg(feature = "container")]
-            {
-                crate::pid_ns::self_inner_pid(task, pid)
-            }
-            #[cfg(not(feature = "container"))]
-            {
-                pid
-            }
-        }
+        Some(pid) if pid_to_task_raw(pid) == Some(task) => report_pid_to(observer, pid),
         _ => task,
     }
 }
@@ -12678,10 +12668,19 @@ fn futex_wake_op(
     };
     // Both loops test their signed limit after dequeuing the first waiter.
     futex_bump_counter_key(key);
-    let mut woken = futex_wake_waiters_key(key, classic_futex_wake_count(nr_wake)) as i64;
+    let wake = |key, count| {
+        futex_wake_checked(key, classic_futex_wake_count(count), FUTEX_BITSET_MATCH_ANY)
+    };
+    let mut woken = match wake(key, nr_wake) {
+        Ok(woken) => woken as i64,
+        Err(errno) => return -errno,
+    };
     if cond {
         futex_bump_counter_key(key2);
-        woken += futex_wake_waiters_key(key2, classic_futex_wake_count(nr_wake2)) as i64;
+        match wake(key2, nr_wake2) {
+            Ok(more) => woken += more as i64,
+            Err(errno) => return -errno,
+        }
     }
     woken
 }
@@ -12921,23 +12920,13 @@ fn futex_ns_is_mm_scoped(namespace: u64) -> bool {
 /// waiter's own mm), the key to queue on, and the waiter's bitset.
 /// `futex_uaddr` is stored LAST — it is the "parked" flag the park loop
 /// keys off, so the rest of the key must be visible before it.
-///
-/// `pi` says whether this park is a PI lock wait (set by `futex_lock_pi`,
-/// clear for a plain `FUTEX_WAIT`). The park loop stamps the queued
-/// waiter from `futex_park_pi`, so the designation path can tell a PI
-/// locker from a plain waiter parked on the same word (Refs #2574).
 pub(crate) fn futex_park_publish(
     uc: &crate::user_task::UserTaskCtx,
     uaddr: u64,
     key: FutexKey,
     bitset: u32,
-    pi: bool,
 ) {
     futex_park_store_key(uc, key, bitset);
-    // The PI stamp goes down before the address that publishes the park:
-    // the park loop must never observe a live `futex_uaddr` with a stale
-    // stamp from a previous park.
-    uc.futex_park_pi.store(pi, Ordering::Release);
     uc.futex_uaddr.store(uaddr, Ordering::Release);
 }
 
@@ -13087,7 +13076,7 @@ pub(crate) fn futex_shared_key_in(
 const FUTEX_BUCKET_COUNT: usize = 64;
 
 #[inline]
-fn futex_bucket_index(key: FutexKey) -> usize {
+pub(crate) fn futex_bucket_index(key: FutexKey) -> usize {
     // Futex words are normally 4-byte aligned and adjacent words are common,
     // so mix rather than masking the low address bits directly.
     let mut x = key.uaddr ^ key.namespace.rotate_left(17);
@@ -13310,6 +13299,9 @@ impl FutexQ {
     }
 }
 
+/// `FutexWaiter::slot` of a PI locker. Nothing looks one up by it.
+const FUTEX_PI_SLOT: u32 = u32::MAX;
+
 /// `FUTEX_BITSET_MATCH_ANY` — the bitset of every plain FUTEX_WAIT/WAKE.
 pub(crate) const FUTEX_BITSET_MATCH_ANY: u32 = 0xffff_ffff;
 
@@ -13319,16 +13311,9 @@ struct FutexWaiter {
     slot: u32,
     waker: core::task::Waker,
     bitset: u32,
-    /// Linux's `futex_q.pi_state != NULL`: this waiter is blocked in
-    /// `FUTEX_LOCK_PI`, not a plain `FUTEX_WAIT`. Only a PI waiter may
-    /// receive an ordered-handoff designation (`futex_unlock_pi`); a
-    /// plain waiter parked on a PI word must never be handed the lock —
-    /// it will never call `LOCK_PI`, so the word would name a task that
-    /// never acquires it. Stamped by the park loop from the task's
-    /// `futex_park_pi` flag (set by `futex_lock_pi`, clear for plain
-    /// waits); handler-driven waits are always plain. Preserved across
-    /// requeue: moving a waiter to another word does not change what
-    /// it is waiting for.
+    /// Linux's `futex_q.pi_state != NULL`: the entry of a FUTEX_LOCK_PI in
+    /// progress ([`crate::futex_pi`], which wakes it). It keeps the other futex
+    /// operations off a PI futex: they are -EINVAL on finding one.
     pi: bool,
     q: Option<alloc::sync::Arc<FutexQ>>,
 }
@@ -13484,16 +13469,16 @@ fn futex_take_wake_waiters(
     key: FutexKey,
     n: u32,
     bitset: u32,
-) -> alloc::vec::Vec<FutexWaiter> {
-    if n == 0 { return alloc::vec::Vec::new(); }
-    let waiters = match &queue.policy {
+) -> (alloc::vec::Vec<FutexWaiter>, bool) {
+    if n == 0 { return (alloc::vec::Vec::new(), false); }
+    let (waiters, pi) = match &queue.policy {
         None => futex_take_waiters(queue, key, n, bitset),
         Some(policy) => futex_take_ranked_waiters(&mut queue.entries, policy.as_ref(), key, n, bitset),
     };
     for waiter in &waiters {
         waiter.mark_woken();
     }
-    waiters
+    (waiters, pi)
 }
 
 #[inline(never)]
@@ -13503,7 +13488,10 @@ fn futex_take_ranked_waiters(
     key: FutexKey,
     n: u32,
     bitset: u32,
-) -> alloc::vec::Vec<FutexWaiter> {
+) -> (alloc::vec::Vec<FutexWaiter>, bool) {
+    if queue.iter().any(|(_, waiter)| waiter.key == key && waiter.pi) {
+        return (alloc::vec::Vec::new(), true);
+    }
     let mut ranked: alloc::vec::Vec<_> = queue.iter()
         .filter(|(_, w)| w.key == key && w.bitset & bitset != 0)
         .enumerate()
@@ -13511,9 +13499,10 @@ fn futex_take_ranked_waiters(
             (core::cmp::Reverse(policy.rank(futex_waiter_info(waiter))), order, handle)
         }).collect();
     ranked.sort_unstable_by_key(|&(rank, order, _)| (rank, order));
-    ranked.into_iter().take(n as usize)
+    let waiters = ranked.into_iter().take(n as usize)
         .map(|(_, _, handle)| queue.remove(handle).expect("ranked futex waiter"))
-        .collect()
+        .collect();
+    (waiters, false)
 }
 
 #[inline]
@@ -13580,20 +13569,7 @@ pub(crate) fn futex_register_waiter_key_bitset(
     waker: core::task::Waker,
     bitset: u32,
 ) {
-    futex_register_waiter_key_bitset_gen(key, task_id, waker, bitset, false);
-}
-
-/// [`futex_register_waiter_key_bitset`] for a PI locker: the registration
-/// carries the PI stamp, so `futex_unlock_pi` may designate it. Only the
-/// park loop (reading the task's `futex_park_pi` flag) and the PI test
-/// hook register PI waiters; plain waits always take the `false` arm.
-pub(crate) fn futex_register_waiter_key_bitset_pi(
-    key: FutexKey,
-    task_id: u64,
-    waker: core::task::Waker,
-    bitset: u32,
-) {
-    futex_register_waiter_key_bitset_gen(key, task_id, waker, bitset, true);
+    futex_register_waiter_key_bitset_gen(key, task_id, waker, bitset);
 }
 
 /// [`futex_register_waiter_key_bitset`] that also snapshots the bucket
@@ -13613,16 +13589,11 @@ pub(crate) fn futex_register_waiter_key_bitset_pi(
 /// promptness on bumps landing between the unlock and the check; the
 /// snapshot costs one atomic load under a lock already held, so the
 /// uncontended paths pay nothing extra.
-///
-/// `pi` stamps the entry as a PI locker (Linux's `futex_q.pi_state`);
-/// a refresh re-stamps it, so the entry always reflects the task's
-/// current park.
 pub(crate) fn futex_register_waiter_key_bitset_gen(
     key: FutexKey,
     task_id: u64,
     waker: core::task::Waker,
     bitset: u32,
-    pi: bool,
 ) -> u64 {
     let mut queue = futex_wait_bucket(key).values.lock();
     // The legacy re-execute park identifies its registration by task rather
@@ -13634,10 +13605,9 @@ pub(crate) fn futex_register_waiter_key_bitset_gen(
         let waiter = queue.get_mut(handle).expect("queued futex waiter");
         waiter.waker = waker;
         waiter.bitset = bitset;
-        waiter.pi = pi;
     } else {
         queue.push_back(FutexWaiter {
-            key, tid: task_id, slot: FUTEX_PARK_SLOT, waker, bitset, pi, q: None,
+            key, tid: task_id, slot: FUTEX_PARK_SLOT, waker, bitset, pi: false, q: None,
         });
     }
     // Still under the bucket lock: the generation as of the moment this
@@ -13675,131 +13645,47 @@ pub(crate) fn futex_waiter_count_key(key: FutexKey) -> usize {
     futex_wait_bucket(key).values.lock().iter().filter(|(_, w)| w.key == key).count()
 }
 
-/// A PI ordered-handoff designation: the head waiter `futex_unlock_pi`
-/// transferred a lock to. `linux_tid` is the waiter's raw Linux TID
-/// (masked to the futex word by the caller); `more_waiters` says other
-/// waiters remain queued behind it, so the transferred word keeps
-/// `FUTEX_WAITERS` set.
-pub(crate) struct FutexPiDesignation {
-    pub(crate) tid: u64,
-    pub(crate) linux_tid: u64,
-    pub(crate) more_waiters: bool,
+/// What `futex_top_waiter` finds on a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FutexTopWaiter {
+    None,
+    /// A FUTEX_WAIT, on a word that PI operations are used on, too.
+    Plain,
+    Pi,
 }
 
-/// Outcome of `futex_pi_designate_head`: what `futex_unlock_pi` must do
-/// with the head waiter on the key.
-pub(crate) enum FutexPiDesignationOutcome {
-    /// No waiter is queued on the key (or the head waiter cannot carry
-    /// a grant); the caller falls back to the unowned word + wake-1.
-    NoWaiter,
-    /// The head waiter is a genuine PI locker; ownership transfers to
-    /// it (the grant is already recorded on its task ctx).
-    Designated(FutexPiDesignation),
-    /// The head waiter is a plain `FUTEX_WAIT` waiter, not a PI locker.
-    /// Linux (`kernel/futex/pi.c::__futex_unlock_pi`): -EINVAL, word
-    /// untouched, nobody woken — the waiter is not skipped to reach a
-    /// PI waiter behind it, and the lock is not transferred to a task
-    /// that will never call `LOCK_PI`.
-    PlainHeadWaiter,
-}
-
-/// Designate the head waiter on `key` as the next owner of the PI futex
-/// at `uaddr` (`kernel/futex/pi.c::futex_unlock_pi` ordered handoff).
-/// Records the grant on the waiter's task ctx (see
-/// `UserTaskCtx::futex_pi_granted_uaddr`) and returns what the unlock
-/// path must write into the word. The caller rewrites the word AFTER
-/// this returns, under no lock — the grant is set first, so a waiter
-/// that re-executes `FUTEX_LOCK_PI` between the designation and the
-/// word write sees the grant and re-parks instead of timing out (see
-/// `futex_lock_pi`), and one that re-executes after the write sees
-/// itself as owner with the grant and acquires.
-///
-/// Only the head waiter may be designated, and only when it is a
-/// genuine PI lock waiter (`FutexWaiter::pi` — Linux's
-/// `futex_q.pi_state != NULL`, `kernel/futex/pi.c::__futex_unlock_pi`).
-/// A plain `FUTEX_WAIT` waiter parked on the same word is NOT skipped
-/// to reach a PI waiter behind it: Linux takes the top waiter and
-/// returns -EINVAL when it carries no `pi_state`, leaving the word
-/// owned and no waiter woken (`PlainHeadWaiter`). The old test here —
-/// `slot == FUTEX_PARK_SLOT` — could not tell the two apart: the park
-/// loop registers both plain waits and PI lock waits on slot 0 (Refs
-/// #2574). A head waiter that cannot carry a grant returns `NoWaiter`
-/// and the caller falls back to the old unowned-`FUTEX_WAITERS` word +
-/// wake-1 — unfair, but never stranded: the free-word take stays
-/// ungated, so the next locker still takes the word.
-///
-/// Locking: takes the bucket lock; `with_user_task_ctx` holds no
-/// registry lock across its callback (the refcount, not a deref-under-
-/// lock, keeps the ctx alive), so no new lock order is introduced.
-/// Never touches user memory — the word write stays outside the lock,
-/// as `cmpxchg_user_u32` requires (it must not run under an
-/// `IrqSafeSpinLock`).
-pub(crate) fn futex_pi_designate_head(key: FutexKey, uaddr: u64) -> FutexPiDesignationOutcome {
+/// `futex_top_waiter`: the kind of the first waiter on `key`.
+pub(crate) fn futex_top_waiter(key: FutexKey) -> FutexTopWaiter {
     let queue = futex_wait_bucket(key).values.lock();
-    let Some(handle) = futex_select_waiter(&queue, key, FUTEX_BITSET_MATCH_ANY) else {
-        return FutexPiDesignationOutcome::NoWaiter;
-    };
-    let Some(waiter) = queue.get(handle) else {
-        return FutexPiDesignationOutcome::NoWaiter;
-    };
-    if !waiter.pi {
-        return FutexPiDesignationOutcome::PlainHeadWaiter;
-    }
-    let tid = waiter.tid;
-    let more_waiters = queue.iter().filter(|(_, w)| w.key == key).count() > 1;
-    let linux_tid = linux_tid_for_task(tid);
-    if linux_tid == 0 {
-        return FutexPiDesignationOutcome::NoWaiter;
-    }
-    let granted = crate::user_task::with_user_task_ctx(tid, |uc| {
-        uc.futex_pi_granted_uaddr.store(uaddr, Ordering::Release);
-    })
-    .is_some();
-    if !granted {
-        return FutexPiDesignationOutcome::NoWaiter;
-    }
-    FutexPiDesignationOutcome::Designated(FutexPiDesignation { tid, linux_tid, more_waiters })
-}
-
-/// Release a designation whose word write will not land (the unlock
-/// path's cmpxchg faulted, or the word's owner moved under it). Clears
-/// the designee's grant and bumps the key's wake generation so the
-/// designee's park-loop re-poll wakes promptly and re-evaluates the
-/// word instead of re-parking behind a stale grant. No-ops for `None`.
-pub(crate) fn futex_pi_release_designation(designation: &Option<FutexPiDesignation>, key: FutexKey, uaddr: u64) {
-    if let Some(designation) = designation {
-        crate::user_task::with_user_task_ctx(designation.tid, |uc| {
-            if uc.futex_pi_granted_uaddr.load(Ordering::Acquire) == uaddr {
-                uc.futex_pi_granted_uaddr.store(0, Ordering::Release);
-            }
-        });
-        futex_bump_counter_key(key);
+    let first = queue.iter().find(|(_, waiter)| waiter.key == key);
+    match first {
+        None => FutexTopWaiter::None,
+        Some((_, waiter)) if waiter.pi => FutexTopWaiter::Pi,
+        Some(_) => FutexTopWaiter::Plain,
     }
 }
 
-/// Does the current task hold an unconsumed PI handoff grant for
-/// `uaddr`? Resolved through the task registry, not the
-/// scheduler-published current task, so it also works for the
-/// in-kernel test harness's registered tasks.
-pub(crate) fn futex_pi_has_grant(uaddr: u64) -> bool {
-    crate::user_task::with_user_task_ctx(current_task_id(), |uc| {
-        uc.futex_pi_granted_uaddr.load(Ordering::Acquire) == uaddr
-    })
-    .unwrap_or(false)
+/// `__futex_queue` for a FUTEX_LOCK_PI of `task`.
+pub(crate) fn futex_queue_pi(key: FutexKey, task: u64) {
+    futex_wait_bucket(key).values.lock().push_back(FutexWaiter {
+        key,
+        tid: task,
+        slot: FUTEX_PI_SLOT,
+        waker: core::task::Waker::noop().clone(),
+        bitset: FUTEX_BITSET_MATCH_ANY,
+        pi: true,
+        q: None,
+    });
 }
 
-/// Consume the current task's PI handoff grant for `uaddr`, if held.
-/// Returns true when a grant was present (and is now cleared).
-pub(crate) fn futex_pi_take_grant(uaddr: u64) -> bool {
-    crate::user_task::with_user_task_ctx(current_task_id(), |uc| {
-        if uc.futex_pi_granted_uaddr.load(Ordering::Acquire) == uaddr {
-            uc.futex_pi_granted_uaddr.store(0, Ordering::Release);
-            true
-        } else {
-            false
-        }
-    })
-    .unwrap_or(false)
+/// `futex_unqueue_pi`: undo [`futex_queue_pi`].
+pub(crate) fn futex_unqueue_pi(key: FutexKey, task: u64) {
+    let mut queue = futex_wait_bucket(key).values.lock();
+    let entry = queue.iter().find(|(_, w)| w.pi && w.key == key && w.tid == task);
+    let handle = entry.map(|(handle, _)| handle);
+    if let Some(handle) = handle {
+        queue.remove(handle);
+    }
 }
 
 pub(crate) fn futex_wake_waiters_key(key: FutexKey, n: u32) -> usize {
@@ -13811,21 +13697,32 @@ pub(crate) fn futex_wake_waiters_key(key: FutexKey, n: u32) -> usize {
 /// stays queued and does not count toward `n` — and the return value is the
 /// number actually woken.
 pub(crate) fn futex_wake_waiters_key_bitset(key: FutexKey, n: u32, bitset: u32) -> usize {
+    futex_wake_checked(key, n, bitset).unwrap_or(0)
+}
+
+/// [`futex_wake_waiters_key_bitset`] for a system call: `Err(EINVAL)` if it came
+/// to a PI locker before it had woken `n`. Those it did wake stay woken.
+pub(crate) fn futex_wake_checked(key: FutexKey, n: u32, bitset: u32) -> Result<usize, i64> {
     // Keep the single-wake path allocation-free. A bucket scan follows direct
     // slot links; once selected, removal is O(1), independent of task IDs.
     if n == 1 {
         let waiter = {
             let mut queue = futex_wait_bucket(key).values.lock();
-            let handle = futex_select_waiter(&queue, key, bitset);
-            handle.and_then(|h| futex_remove_woken(&mut queue, h))
+            let Some(handle) = futex_select_waiter(&queue, key, bitset) else {
+                return Ok(0);
+            };
+            if queue.get(handle).is_some_and(|waiter| waiter.pi) {
+                return Err(EINVAL);
+            }
+            futex_remove_woken(&mut queue, handle)
         };
         if let Some(waiter) = waiter {
             waiter.wake(true);
-            return 1;
+            return Ok(1);
         }
-        return 0;
+        return Ok(0);
     }
-    let drained = {
+    let (drained, pi) = {
         let mut queue = futex_wait_bucket(key).values.lock();
         futex_take_wake_waiters(&mut queue, key, n, bitset)
     };
@@ -13835,7 +13732,7 @@ pub(crate) fn futex_wake_waiters_key_bitset(key: FutexKey, n: u32, bitset: u32) 
     for waiter in drained {
         waiter.wake(false);
     }
-    count
+    if pi { Err(EINVAL) } else { Ok(count) }
 }
 
 /// Wake ONE waiter on `key` with a NON-urgent (spread) wake. The urgent
@@ -13894,25 +13791,31 @@ fn futex_requeue_waiters(
         n_move,
         new_val,
     )
+    .unwrap_or((0, 0))
 }
 
+/// Take up to `n` waiters off `key`, and say whether a PI locker was in the way
+/// of more.
 fn futex_take_waiters(
     queue: &mut FutexWaitQueue,
     key: FutexKey,
     n: u32,
     bitset: u32,
-) -> alloc::vec::Vec<FutexWaiter> {
+) -> (alloc::vec::Vec<FutexWaiter>, bool) {
     let mut movers = alloc::vec::Vec::new();
     let mut next = queue.front();
     while movers.len() < n as usize {
         let Some(handle) = next else { break };
         next = queue.next(handle);
         let waiter = queue.get(handle).expect("futex queue link");
+        if waiter.key == key && waiter.pi {
+            return (movers, true);
+        }
         if waiter.key == key && waiter.bitset & bitset != 0 {
             movers.push(queue.remove(handle).expect("futex queue link"));
         }
     }
-    movers
+    (movers, false)
 }
 
 /// Publish the new location under both bucket locks before unqueue can
@@ -13973,15 +13876,19 @@ fn futex_requeue_same_bucket(
     key: FutexKey,
     key2: FutexKey,
     n: u32,
-) -> (usize, alloc::vec::Vec<u64>) {
+) -> (usize, alloc::vec::Vec<u64>, bool) {
     let mut moved = 0;
     let mut retarget = alloc::vec::Vec::new();
     let mut next = queue.front();
     while moved < n as usize {
         let Some(handle) = next else { break };
         next = queue.next(handle);
-        if queue.get(handle).expect("futex queue link").key != key {
+        let waiter = queue.get(handle).expect("futex queue link");
+        if waiter.key != key {
             continue;
+        }
+        if waiter.pi {
+            return (moved, retarget, true);
         }
         // Find a destination duplicate before changing this entry's key,
         // so a requeue to the same key remains a positional no-op.
@@ -14005,7 +13912,7 @@ fn futex_requeue_same_bucket(
         futex_retarget_waiter(queue.get(target).expect("futex queue link"), target, &mut retarget);
         moved += 1;
     }
-    (moved, retarget)
+    (moved, retarget, false)
 }
 
 pub(crate) fn futex_requeue_waiters_keyed(
@@ -14015,19 +13922,19 @@ pub(crate) fn futex_requeue_waiters_keyed(
     n_wake: u32,
     n_move: u32,
     new_val: u32,
-) -> (usize, usize) {
+) -> Result<(usize, usize), i64> {
     // Wake side first, exactly like FUTEX_WAKE: bump the source generation
     // (so a waiter racing its park registration re-checks), then pop + fire.
     futex_bump_counter_key(key);
-    let woken = futex_wake_waiters_key(key, n_wake);
+    let woken = futex_wake_checked(key, n_wake, FUTEX_BITSET_MATCH_ANY)?;
     if n_move == 0 {
-        return (woken, 0);
+        return Ok((woken, 0));
     }
     // Destination-generation snapshot BEFORE the queue move (see above).
     let gen2 = futex_wake_counter_key(key2);
     let source_bucket = futex_bucket_index(key);
     let destination_bucket = futex_bucket_index(key2);
-    let (moved, retarget): (usize, alloc::vec::Vec<u64>) = if source_bucket == destination_bucket {
+    let (moved, retarget, pi) = if source_bucket == destination_bucket {
         let mut values = FUTEX_WAITERS[source_bucket].values.lock();
         futex_requeue_same_bucket(&mut values, key, key2, n_move)
     } else if source_bucket < destination_bucket {
@@ -14035,13 +13942,15 @@ pub(crate) fn futex_requeue_waiters_keyed(
         // deadlock-free.
         let mut source = FUTEX_WAITERS[source_bucket].values.lock();
         let mut destination = FUTEX_WAITERS[destination_bucket].values.lock();
-        let movers = futex_take_waiters(&mut source, key, n_move, FUTEX_BITSET_MATCH_ANY);
-        futex_insert_waiters(&mut destination, key2, movers)
+        let (movers, pi) = futex_take_waiters(&mut source, key, n_move, FUTEX_BITSET_MATCH_ANY);
+        let (moved, retarget) = futex_insert_waiters(&mut destination, key2, movers);
+        (moved, retarget, pi)
     } else {
         let mut destination = FUTEX_WAITERS[destination_bucket].values.lock();
         let mut source = FUTEX_WAITERS[source_bucket].values.lock();
-        let movers = futex_take_waiters(&mut source, key, n_move, FUTEX_BITSET_MATCH_ANY);
-        futex_insert_waiters(&mut destination, key2, movers)
+        let (movers, pi) = futex_take_waiters(&mut source, key, n_move, FUTEX_BITSET_MATCH_ANY);
+        let (moved, retarget) = futex_insert_waiters(&mut destination, key2, movers);
+        (moved, retarget, pi)
     };
     // Retarget each mover's park state OUTSIDE the table lock (the task
     // registry lock in with_user_task_ctx must never nest inside it).
@@ -14073,7 +13982,9 @@ pub(crate) fn futex_requeue_waiters_keyed(
             uc.futex_park_seq.fetch_add(1, Ordering::Release);
         });
     }
-    (woken, moved)
+    // "We should never be requeueing a futex_q with a pi_state, which is
+    // awaiting a futex_unlock_pi()." What was moved before it stays moved.
+    if pi { Err(EINVAL) } else { Ok((woken, moved)) }
 }
 
 /// Read the 4-byte futex word at user address `uaddr` in the CURRENT
@@ -14135,7 +14046,6 @@ pub(crate) fn futex_park_register_and_check(
         uc.sleep_deadline_ns.store(0, Ordering::Release);
         uc.futex_uaddr.store(0, Ordering::Release);
         uc.futex_namespace.store(0, Ordering::Release);
-        uc.futex_park_pi.store(false, Ordering::Release);
     };
     let seq_before = uc.futex_park_seq.load(Ordering::Acquire);
     let fu = uc.futex_uaddr.load(Ordering::Acquire);
@@ -14148,11 +14058,7 @@ pub(crate) fn futex_park_register_and_check(
         return FutexParkCheck::Wake;
     }
     let (key, bitset) = futex_park_key_parts(uc, fu);
-    // The park's kind comes from the publishing syscall: a PI locker
-    // stamps its waiter designatable, a plain wait stamps it plain
-    // (Refs #2574).
-    let pi = uc.futex_park_pi.load(Ordering::Acquire);
-    let gen_at_reg = futex_register_waiter_key_bitset_gen(key, task_id, waker.clone(), bitset, pi);
+    let gen_at_reg = futex_register_waiter_key_bitset_gen(key, task_id, waker.clone(), bitset);
     if uc.futex_park_seq.load(Ordering::Acquire) != seq_before {
         // A requeue retargeted us between the field loads and the
         // registration — the entry we just inserted names the stale word.
@@ -14273,24 +14179,6 @@ pub fn __test_futex_register_current(
 ) -> Result<(), i64> {
     let key = get_futex_key(private, uaddr)?;
     futex_register_waiter_key_bitset(key, task_id, waker, bitset);
-    Ok(())
-}
-
-/// Test-only twin of [`__test_futex_register_current`]: queue `task_id`
-/// on `uaddr` exactly as a parked `FUTEX_LOCK_PI` would — a PI waiter,
-/// so `futex_unlock_pi` may designate it. The plain twin registers a
-/// plain waiter, which the unlock path must refuse with -EINVAL (Refs
-/// #2574); the two hooks exist so tests can pin that distinction.
-#[doc(hidden)]
-pub fn __test_futex_register_current_pi(
-    private: bool,
-    uaddr: u64,
-    bitset: u32,
-    task_id: u64,
-    waker: core::task::Waker,
-) -> Result<(), i64> {
-    let key = get_futex_key(private, uaddr)?;
-    futex_register_waiter_key_bitset_pi(key, task_id, waker, bitset);
     Ok(())
 }
 
@@ -14541,7 +14429,6 @@ pub(crate) fn futex_block(
         // and unqueues its entries itself.
         uc.futex_uaddr.store(0, Ordering::Release);
         uc.futex_namespace.store(0, Ordering::Release);
-        uc.futex_park_pi.store(false, Ordering::Release);
         // Before the first queue — see "Lost wakes" above.
         uc.sleep_deadline_ns
             .store(deadline.unwrap_or(u64::MAX), Ordering::Release);
@@ -14682,7 +14569,7 @@ pub(crate) fn futex_wait_legacy(
             uc.futex_val.store(val, Ordering::Release);
             // A plain wait parks as a plain waiter: never a PI handoff
             // candidate, even on a PI word (Refs #2574).
-            futex_park_publish(uc, uaddr, key, bitset, false);
+            futex_park_publish(uc, uaddr, key, bitset);
             uc.sleep_deadline_ns.store(deadline, Ordering::Release);
             ctx.save_user_state(uc.state.get() as *mut u8);
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
@@ -17347,11 +17234,9 @@ fn read_user_u32(ptr: u64) -> u32 {
     // SAFETY: Valid memory or trusted environment
     let _ = unsafe { copy_from_user(&mut b, ptr) };
     u32::from_ne_bytes(b)
-    use crate::fd::locks::{LockKind, F_WRLCK, OFFSET_MAX};
 }
 
 #[inline]
-    let mut hidden = false;
 fn read_user_u64(ptr: u64) -> u64 {
     let mut b = [0u8; 8];
     // SAFETY: same contract as read_user_u32.
@@ -17462,9 +17347,11 @@ pub fn proc_thread_list(pid: u64) -> alloc::vec::Vec<u64> {
 /// reports -1 — its owner is an open file description, so there is no
 /// process to name, and the description can outlive the task that made it.
 pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::LockRow> {
+    use crate::fd::locks::{LockKind, F_WRLCK, OFFSET_MAX};
     use narf_filesystem::procfs::aggregate::{LockFlavour, LockRow};
     let reader = current_task_id();
     let mut rows = alloc::vec::Vec::new();
+    let mut hidden = false;
 
     for row in crate::fd::locks::snapshot() {
         let lock = row.lock;

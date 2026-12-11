@@ -108,6 +108,8 @@ pub struct Task {
     parent_pid: AtomicU64,
     /// [`TASK_RUNNING`] | [`TASK_ZOMBIE`].
     pub state: AtomicU32,
+    /// The PI futexes it owns and the one it waits for.
+    pub(crate) futex_pi: crate::futex_pi::TaskPi,
     /// Explicit launch grant; inherited by fork/clone, never minted by a
     /// Linux uid/capability bit. Released with this task's final reference.
     pub(crate) network_admin: IrqSafeSpinLock<Option<narf_net::AdminHandle>>,
@@ -302,6 +304,7 @@ impl Task {
             process_group_pid: AtomicU64::new(pid),
             parent_pid: AtomicU64::new(PARENT_PID_UNMIRRORED),
             state: AtomicU32::new(TASK_RUNNING),
+            futex_pi: crate::futex_pi::TaskPi::new(),
             network_admin: IrqSafeSpinLock::new(None),
             proc_identity: crate::proc_identity::owner(tid),
             job_stop_signal: AtomicU32::new(0),

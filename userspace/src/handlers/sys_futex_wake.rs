@@ -92,6 +92,8 @@ pub(crate) fn sys_futex_wake(ctx: &mut dyn TrapContext) {
     // intersects `mask` on the real queue (futex2 and classic futex share the
     // same words / queue). `futex_wake` returns the number it woke.
     futex_bump_counter_key(key);
-    let woken = futex_wake_waiters_key_bitset(key, want, args.arg1 as u32);
-    ctx.set_return(SyscallReturn::ok(woken as u64))
+    ctx.set_return(match futex_wake_checked(key, want, args.arg1 as u32) {
+        Ok(woken) => SyscallReturn::ok(woken as u64),
+        Err(errno) => errno_ret(errno),
+    })
 }

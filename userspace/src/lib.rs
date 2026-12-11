@@ -62,6 +62,7 @@ pub mod epoll;
 pub mod errno;
 pub mod fd;
 mod file_caps;
+mod futex_pi;
 pub mod futex_policy;
 mod group_exec;
 pub mod handlers;
@@ -158,8 +159,8 @@ mod abi_batch_restore_tests;
 mod abi_bpf_btf_tests;
 mod abi_bpf_tests;
 mod abi_btrfs_loading_tests;
-mod abi_coherence_9p_tests;
 mod abi_close_tests;
+mod abi_coherence_9p_tests;
 mod abi_coherence_btrfs_tests;
 mod abi_coherence_exfat_tests;
 mod abi_coherence_minix_tests;
@@ -177,6 +178,7 @@ mod abi_fdio_tests;
 mod abi_filemap_tests;
 mod abi_fsx2_tests;
 mod abi_fsx_tests;
+mod abi_futex_pi_tests;
 mod abi_futex_tests;
 // The FIDO authenticator behind the fake transport is a test fixture.
 #[cfg(feature = "kernel-test")]

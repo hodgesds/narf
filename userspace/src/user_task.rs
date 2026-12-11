@@ -388,30 +388,6 @@ pub struct UserTaskCtx {
     /// `FUTEX_WAIT_BITSET` / futex2 mask and its futex2 NUMA node. Zero
     /// decodes as MATCH_ANY and `FUTEX_NO_NODE`.
     pub futex_key_meta: AtomicU64,
-    /// PI ordered-handoff grant: the user address of a PI futex whose
-    /// ownership the unlock path transferred directly to this task
-    /// (`handlers::futex_pi_designate_head` picked this task as the head
-    /// waiter and `futex_unlock_pi` rewrote the word with this task's
-    /// TID). `0` means no grant is outstanding. Set under the futex
-    /// bucket lock by the unlock path BEFORE the word is rewritten;
-    /// consumed by `futex_lock_pi` when it finds this task is the word's
-    /// owner, cleared by the unlock path when the transfer fails. The
-    /// grant is what tells a handoff apart from a recursive lock: the
-    /// word alone cannot — both present the caller's own TID as owner.
-    /// A live grant is only ever observed by this task's own next
-    /// `FUTEX_LOCK_PI` execution (it is set while the task is parked and
-    /// consumed on its re-execution, or cleared by the unlocker, or dies
-    /// with the task ctx), so no other path needs to clear it.
-    pub futex_pi_granted_uaddr: AtomicU64,
-    /// Whether this task's current futex park is a PI lock wait: set by
-    /// `futex_lock_pi` (via `handlers::futex_park_publish`), clear for a
-    /// plain `FUTEX_WAIT`. The park loop stamps the queued waiter from
-    /// this flag (`FutexWaiter::pi`), which is what tells the unlock
-    /// path a genuine PI locker apart from a plain waiter parked on the
-    /// same word — the two share the park loop's slot 0, so the slot
-    /// cannot tell them apart (Refs #2574). Cleared with the park state
-    /// wherever it is cleared.
-    pub futex_park_pi: AtomicBool,
     /// Set non-null by `sys_execve` to hand a freshly-built
     /// `ExecRequest` to the polling routine. The routine takes
     /// ownership via `Box::from_raw` after the EXECVE longjmp
@@ -1034,7 +1010,6 @@ impl UserTaskCtx {
             &self.futex_uaddr,
             &self.futex_namespace,
             &self.futex_park_gen,
-            &self.futex_pi_granted_uaddr,
             &self.wait_child_want_pgid,
             &self.wait_child_status_ptr,
             &self.wait_child_rusage_ptr,
@@ -1060,7 +1035,6 @@ impl UserTaskCtx {
             &self.sem_wait_pending,
             &self.sem_wait_record,
             &self.msg_wait_pending,
-            &self.futex_park_pi,
             &self.wait_child_pending,
             &self.sigwait_interrupted,
             &self.wait_child_is_waitid,
@@ -1170,8 +1144,6 @@ impl UserTaskCtx {
             futex_key_object: [AtomicU64::new(0), AtomicU64::new(0)],
             futex_key_addr: AtomicU64::new(0),
             futex_key_meta: AtomicU64::new(0),
-            futex_pi_granted_uaddr: AtomicU64::new(0),
-            futex_park_pi: AtomicBool::new(false),
             pending_exec: AtomicPtr::new(core::ptr::null_mut()),
             pending_fs_base: AtomicU64::new(u64::MAX),
             wait_child_pending: AtomicBool::new(false),
@@ -3569,7 +3541,6 @@ impl core::future::Future for UserTaskFuture {
             }
             this.task.uctx.futex_uaddr.store(0, Ordering::Release);
             this.task.uctx.futex_namespace.store(0, Ordering::Release);
-            this.task.uctx.futex_park_pi.store(false, Ordering::Release);
             this.task.uctx.sigwait_set.store(0, Ordering::Release);
             if let Some(h) = this.sleep_handle.take() {
                 drop(h);

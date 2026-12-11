@@ -11742,7 +11742,7 @@ pub(crate) fn terminate_current_task(
     // Robust-futex owner-died walk — must run HERE, in the dying task's
     // own trap context (its user AS is still active for the user-memory
     // reads/writes), before any teardown.
-    crate::robust_list::exit(task);
+    futex_exit_release(task);
     // wait4 rusage snapshot — same in-context requirement (EXIT_RUSAGE).
     record_exit_rusage(task, pid);
     // A fatal (default Terminate/CoreDump) signal kills the ENTIRE thread
@@ -12343,12 +12343,25 @@ fn fire_clear_child_tid_on_exit(_pid_raw: u64, tid_raw: u64) {
     }
 }
 
+/// `futex_exit_release`: `task`, the current task, is about to leave its address
+/// space for good. Whoever waits for one of its futexes gets it.
+pub(crate) fn futex_exit_release(task: u64) {
+    crate::robust_list::exit(task);
+    // The test harness has no exit hook. Its task goes on after its "exit".
+    if crate::user_task::current_user_task().is_some() && crate::user_task::exit_hook().is_some() {
+        crate::futex_pi::exit(task);
+    } else {
+        crate::futex_pi::release_owned(task);
+    }
+}
+
 /// `exec_mm_release`: `task`, the current task, leaves the address space of the
 /// program it replaces. Its robust futexes there are marked as its exit would
 /// mark them, and its child-tid word is cleared and a waiter woken if anybody
 /// else uses that address space (`mm_release`).
 pub(crate) fn exec_mm_release(task: u64) {
     crate::robust_list::exit(task);
+    crate::futex_pi::release_owned(task);
     let shared = current_address_space().is_some_and(|mm| mm.scheduler_user_tasks() > 1);
     if shared {
         fire_clear_child_tid_on_exit(task, task);
@@ -15389,19 +15402,6 @@ fn own_stack_block_routed(ctx: &mut dyn TrapContext, allow_wait: bool, completed
     }
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(crate) fn own_stack_block(_ctx: &mut dyn TrapContext) {
-    unreachable!("own-stack is not supported on this architecture");
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(crate) fn own_stack_block_until(_ctx: &mut dyn TrapContext, _completed: impl Fn() -> bool) {
-    unreachable!("own-stack is not supported on this architecture");
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(crate) fn own_stack_block_ptrace_stop(_ctx: &mut dyn TrapContext) {
-    unreachable!("own-stack is not supported on this architecture");
 /// How [`wait_event_interruptible`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitEnd {
@@ -15461,6 +15461,19 @@ pub(crate) fn wait_event_interruptible(
     }
 }
 
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn own_stack_block(_ctx: &mut dyn TrapContext) {
+    unreachable!("own-stack is not supported on this architecture");
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn own_stack_block_until(_ctx: &mut dyn TrapContext, _completed: impl Fn() -> bool) {
+    unreachable!("own-stack is not supported on this architecture");
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn own_stack_block_ptrace_stop(_ctx: &mut dyn TrapContext) {
+    unreachable!("own-stack is not supported on this architecture");
 }
 
 /// Park the current task on net-I/O readiness (with the legacy 1 ms
@@ -16191,6 +16204,7 @@ fn release_task_tables(tid: u64) {
     // The owner-died walk already ran in the task's own exit context
     // (`robust_list::exit`); this is for a task that ended without one.
     crate::robust_list::forget(tid);
+    crate::futex_pi::forget_task(tid);
 
     // Linux kernel-AIO contexts: drop any io_setup'd contexts the task
     // never io_destroy'd, so a forgetful process doesn't leak them.
