@@ -2892,6 +2892,17 @@ implausible values, a nonzero status error code, a malformed
 block string) is reported absent by the provider — never
 published with fabricated values.
 
+SBS snapshots and the per-slot charging query use the same charge state.
+A pack flagged fully charged is Full only at zero current; while current
+flows its sign determines direction. Other packs are idle at zero and
+otherwise follow the discharging flag. A change of effective charge
+state during polling notifies listeners even if the status word is unchanged.
+The optional `PowerSource::capacity_level() -> Option<BatteryCapacityLevel>`
+query returns `None` for unsupported sources or failed reads. An SBS pack
+returns Unknown until initialized, then Full if flagged fully charged,
+Critical if fully discharged or asserting its remaining-capacity alarm,
+and Normal otherwise. Capacity level does not change with current direction.
+
 #### 3.7.1 Power monitor — the periodic watcher (Refs #750)
 
 ```rust

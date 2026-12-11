@@ -76,7 +76,7 @@ use narf_acpi::battery::{
 use narf_aml::eval::evaluate_method;
 use narf_aml::find_all_devices_by_hid;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_power::{register_source, PowerSource, PowerSourceType};
+use narf_power::{register_source, BatteryCapacityLevel, PowerSource, PowerSourceType};
 
 use crate::smbus::SmbusError;
 
@@ -470,6 +470,14 @@ pub struct SbsStatus {
     pub run_time_to_empty_min: Option<u16>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChargeState {
+    Full,
+    Idle,
+    Charging,
+    Discharging,
+}
+
 impl SbsStatus {
     pub fn is_discharging(&self) -> bool {
         self.status_word & battery_status::DISCHARGING != 0
@@ -487,38 +495,59 @@ impl SbsStatus {
         self.status_word & battery_status::REMAINING_CAPACITY_ALARM != 0
     }
 
+    /// Linux sbs_get_battery_property(CAPACITY_LEVEL), independent of
+    /// the current correction. NARF also honors the pack's explicit
+    /// remaining-capacity alarm (#2746), not a guessed percent threshold.
+    pub fn capacity_level(&self) -> BatteryCapacityLevel {
+        if self.status_word & battery_status::INITIALIZED == 0 {
+            BatteryCapacityLevel::Unknown
+        } else if self.is_fully_charged() {
+            BatteryCapacityLevel::Full
+        } else if self.is_fully_discharged() || self.capacity_alarm() {
+            BatteryCapacityLevel::Critical
+        } else {
+            BatteryCapacityLevel::Normal
+        }
+    }
+
     /// Temperature in milli-°C: 0.1 °K units → °C is
     /// `raw / 10 − 273.15`.
     pub fn temperature_mc(&self) -> i32 {
         self.temperature_01k as i32 * 100 - 273_150
     }
 
-    /// Map onto the shared battery-state surface. ACPI's state
-    /// carries a magnitude rate with the direction in the status
-    /// bits, so the SBS signed current is split accordingly:
-    /// the `DISCHARGING` bit wins; otherwise a positive current
-    /// means charging. `CRITICAL` follows the ACPI meaning —
-    /// remaining capacity at/below the low threshold, here the
-    /// battery's own capacity-alarm threshold — or a
-    /// fully-discharged report.
+    /// Linux's sbs_get_battery_property and sbs_status_correct
+    /// ([sbs-battery.c](https://github.com/torvalds/linux/blob/03b7d7c0643bfc79f56f3b94ba170b808d483b79/drivers/power/supply/sbs-battery.c)).
+    /// Current breaks a full flag's tie; for other active packs the
+    /// status word, not the current sign, determines direction.
+    fn charge_state(&self) -> ChargeState {
+        if self.is_fully_charged() {
+            match self.current.cmp(&0) {
+                core::cmp::Ordering::Less => ChargeState::Discharging,
+                core::cmp::Ordering::Greater => ChargeState::Charging,
+                core::cmp::Ordering::Equal => ChargeState::Full,
+            }
+        } else if self.current == 0 {
+            ChargeState::Idle
+        } else if self.is_discharging() {
+            ChargeState::Discharging
+        } else {
+            ChargeState::Charging
+        }
+    }
+
+    /// Map onto the shared surface: magnitude rate and direction bits.
     pub fn to_battery_state(&self, info: &SbsInfo) -> BatteryState {
         let scale: u32 = if info.capacity_in_10mw_units { 10 } else { 1 };
         let remaining = self.remaining_capacity * scale;
-        let mut bits = 0u32;
-        let mut remaining = remaining;
-        if self.is_fully_charged() {
-            // Linux checks FULL_CHARGED first (`sbs_get_battery_property`,
-            // drivers/power/supply/sbs-battery.c): a full battery is Full
-            // even with a transient DISCHARGING bit or zero current. The
-            // shared surface has no FULL bit; consumers derive Full from
-            // remaining == last-full with neither direction bit set, so
-            // report exactly that.
-            remaining = info.full_charge_capacity;
-        } else if self.is_discharging() {
-            bits |= BatteryStatus::DISCHARGING;
-        } else if self.current > 0 {
-            bits |= BatteryStatus::CHARGING;
-        }
+        let (mut bits, remaining) = match self.charge_state() {
+            // The shared surface represents Full by last-full capacity
+            // with neither direction bit. Keep measured capacity otherwise.
+            ChargeState::Full => (0, info.full_charge_capacity),
+            ChargeState::Idle => (0, remaining),
+            ChargeState::Charging => (BatteryStatus::CHARGING, remaining),
+            ChargeState::Discharging => (BatteryStatus::DISCHARGING, remaining),
+        };
         if self.is_fully_discharged() || remaining <= info.capacity_alarm {
             bits |= BatteryStatus::CRITICAL;
         }
@@ -622,7 +651,7 @@ pub enum ManagerKind {
 /// Outcome of one [`SbsBattery::poll`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PollOutcome {
-    /// The status word changed since the previous poll (the
+    /// The status word or effective charge state changed (the
     /// first successful poll always reports a change).
     pub status_changed: bool,
     /// `REMAINING_CAPACITY_ALARM` rose on this poll.
@@ -640,7 +669,7 @@ pub struct SbsBattery<T: SbsTransport> {
     slot: u8,
     selector: Option<SelectorKind>,
     info: SbsInfo,
-    last_status_word: Option<u16>,
+    last_status: Option<(u16, ChargeState)>,
 }
 
 impl<T: SbsTransport> SbsBattery<T> {
@@ -768,15 +797,16 @@ impl<T: SbsTransport> SbsBattery<T> {
 
     /// Poll the battery and drive the `narf_power::battery`
     /// notify fan-out: 0x80 (`StatusChanged`) when the status
-    /// word changed, and `CapacityLow` on the rising edge of
+    /// word or effective charge state changed, and `CapacityLow` on the rising edge of
     /// `REMAINING_CAPACITY_ALARM`. This is the SBS counterpart
     /// of the control-method battery's ACPI Notify handling.
     pub fn poll(&mut self) -> Result<PollOutcome, SbsError> {
         let status = self.read_status()?;
-        let status_changed = self.last_status_word != Some(status.status_word);
+        let key = (status.status_word, status.charge_state());
+        let status_changed = self.last_status != Some(key);
         let was_alarm = self
-            .last_status_word
-            .is_some_and(|w| w & battery_status::REMAINING_CAPACITY_ALARM != 0);
+            .last_status
+            .is_some_and(|(w, _)| w & battery_status::REMAINING_CAPACITY_ALARM != 0);
         let capacity_low = status.capacity_alarm() && !was_alarm;
         if status_changed {
             narf_power::battery::notify(0x80);
@@ -784,7 +814,7 @@ impl<T: SbsTransport> SbsBattery<T> {
         if capacity_low {
             narf_power::battery::notify_capacity_low();
         }
-        self.last_status_word = Some(status.status_word);
+        self.last_status = Some(key);
         Ok(PollOutcome {
             status_changed,
             capacity_low,
@@ -925,7 +955,7 @@ pub fn discover<T: SbsTransport>(transport: Arc<T>, sbs_count: u8) -> SbsSubsyst
             slot,
             selector,
             info,
-            last_status_word: None,
+            last_status: None,
         });
     }
 
@@ -954,6 +984,19 @@ pub struct SbsPowerSource {
     name: &'static str,
 }
 
+impl SbsPowerSource {
+    fn live_status(&self) -> Option<SbsStatus> {
+        SUBSYSTEM
+            .lock()
+            .as_ref()?
+            .batteries
+            .iter()
+            .find(|b| b.slot() == self.slot)?
+            .read_status()
+            .ok()
+    }
+}
+
 impl PowerSource for SbsPowerSource {
     fn source_type(&self) -> PowerSourceType {
         PowerSourceType::Battery
@@ -980,17 +1023,12 @@ impl PowerSource for SbsPowerSource {
     }
 
     fn is_charging(&self) -> bool {
-        let guard = SUBSYSTEM.lock();
-        let Some(sub) = guard.as_ref() else {
-            return false;
-        };
-        match sub.batteries.iter().find(|b| b.slot() == self.slot) {
-            Some(bat) => bat
-                .read_status()
-                .map(|st| !st.is_discharging() && st.current > 0)
-                .unwrap_or(false),
-            None => false,
-        }
+        self.live_status()
+            .is_some_and(|st| st.charge_state() == ChargeState::Charging)
+    }
+
+    fn capacity_level(&self) -> Option<BatteryCapacityLevel> {
+        self.live_status().map(|st| st.capacity_level())
     }
 
     fn name(&self) -> &'static str {
@@ -1635,31 +1673,50 @@ mod tests {
     }
     kernel_test_in!("drivers-platform-sbs", smoke_sbs_rsoc_above_100_clamped);
 
-    fn smoke_sbs_fully_charged_wins_over_discharging() -> TestResult {
-        // FULLY_CHARGED (bit 5) with a transient DISCHARGING bit (bit 6)
-        // and nonzero current: Linux reports Full, not Discharging.
-        let mut a = battery_a();
-        a.set_word(CMD_BATTERY_STATUS, 0x0060);
-        a.set_word(CMD_REMAINING_CAPACITY, 4800);
-        let bus = Arc::new(FakeBus::new(vec![Some(a)], None, None, None));
-        let sub = discover(bus, 0);
-        let Some((binfo, bstate)) = sub.batteries().first().and_then(|b| b.snapshot()) else {
-            return TestResult::Fail("snapshot must succeed");
+    fn smoke_sbs_current_corrects_charge_state() -> TestResult {
+        let bus = Arc::new(FakeBus::new(vec![Some(battery_a())], None, None, None));
+        let mut sub = discover(bus.clone(), 0);
+        let Some(bat) = sub.batteries_mut().first_mut() else {
+            return TestResult::Fail("battery must be discovered");
         };
-        check!(
-            !bstate.status.contains(BatteryStatus::DISCHARGING)
-                && !bstate.status.contains(BatteryStatus::CHARGING),
-            "a fully charged battery carries no direction bit"
-        );
-        check!(
-            bstate.remaining_capacity == binfo.last_full_capacity,
-            "a fully charged battery reports remaining == last full"
-        );
+        let f = battery_status::FULLY_CHARGED;
+        let d = battery_status::DISCHARGING;
+        let charging = BatteryStatus::CHARGING;
+        let discharging = BatteryStatus::DISCHARGING;
+        // Raw flags, signed current, expected direction, remaining, poll edge.
+        bus.set_word(0, CMD_REMAINING_CAPACITY, 4800);
+        for (flags, current, direction, remaining, changed) in [
+            (f | d, 0i16, 0, 4870, true),
+            (f | d, -12, discharging, 4800, true),
+            (f | d, -13, discharging, 4800, false),
+            (f | d, 12, charging, 4800, true),
+            (f, 0, 0, 4870, true),
+            (d, 0, 0, 4800, true),
+            (d, 12, discharging, 4800, true),
+            (0, -12, charging, 4800, true),
+            (0, 0, 0, 4800, true),
+        ] {
+            bus.set_word(0, CMD_BATTERY_STATUS, flags | battery_status::INITIALIZED);
+            bus.set_word(0, CMD_CURRENT, current as u16);
+            let Ok(out) = bat.poll() else {
+                return TestResult::Fail("status poll failed");
+            };
+            let state = out.status.to_battery_state(bat.info());
+            check!(state.status.0 == direction, "incorrect direction bits");
+            check!(
+                state.remaining_capacity == remaining,
+                "incorrect remaining capacity"
+            );
+            check!(
+                out.status_changed == changed && !out.capacity_low,
+                "incorrect notification edge"
+            );
+        }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers-platform-sbs",
-        smoke_sbs_fully_charged_wins_over_discharging
+        smoke_sbs_current_corrects_charge_state
     );
 
     fn smoke_sbs_status_error_code_rejected() -> TestResult {
@@ -1731,6 +1788,35 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers-platform-sbs", smoke_sbs_alarm_poll_notifies);
+
+    fn smoke_sbs_capacity_level() -> TestResult {
+        use battery_status::{
+            FULLY_CHARGED as F, FULLY_DISCHARGED as D, INITIALIZED as I,
+            REMAINING_CAPACITY_ALARM as A,
+        };
+        use BatteryCapacityLevel::{Critical, Full, Normal, Unknown};
+        let bus = Arc::new(FakeBus::new(vec![Some(battery_a())], None, None, None));
+        let sub = discover(bus.clone(), 0);
+        let Some(bat) = sub.batteries().first() else {
+            return TestResult::Fail("battery must be discovered");
+        };
+        for (flags, expected) in [
+            (0, Unknown),
+            (F | A, Unknown),
+            (I, Normal),
+            (I | D, Critical),
+            (I | A, Critical),
+            (I | F | D | A, Full),
+        ] {
+            bus.set_word(0, CMD_BATTERY_STATUS, flags);
+            check!(
+                bat.read_status().map(|s| s.capacity_level()) == Ok(expected),
+                "wrong capacity level"
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers-platform-sbs", smoke_sbs_capacity_level);
 
     fn smoke_sbs_selector_two_batteries() -> TestResult {
         let selector = FakeSelector {
