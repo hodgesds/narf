@@ -2375,6 +2375,75 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_sysfs_perf_event_sources);
 
+/// Every x86 core PMU has `rdpmc`, mode 0600 (`S_IRUSR | S_IWUSR`): it reads
+/// the perf core's value and passes a write parsed as `kstrtoul(buf, 0)`
+/// does to it, `EINVAL` for text that is not a number and `ERANGE` for one
+/// that does not fit.
+#[cfg(target_arch = "x86_64")]
+fn smoke_sysfs_perf_rdpmc_attr() -> TestResult {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static STORED: AtomicU64 = AtomicU64::new(u64::MAX);
+    fn show() -> u64 {
+        7
+    }
+    fn store(value: u64) -> Result<(), crate::FsError> {
+        STORED.store(value, Ordering::SeqCst);
+        Ok(())
+    }
+    use crate::sysfs::perf_x86::{populate_core_pmus, X86PmuIdent};
+    let devices = crate::sysfs::Kobject::new_root("devices");
+    populate_core_pmus(
+        &devices,
+        &X86PmuIdent::sample(),
+        narf_arch::x86_64::pmu_hybrid::topology,
+    );
+    let pmus: Vec<_> = ["cpu", "cpu_core", "cpu_atom"]
+        .into_iter()
+        .filter_map(|name| devices.get_child(name))
+        .collect();
+    if pmus
+        .iter()
+        .any(|pmu| pmu.attr_mode("rdpmc") != Some(0o600) || !pmu.attr_is_writable("rdpmc"))
+    {
+        return TestResult::Fail("a core PMU lacks a 0600 rdpmc attribute");
+    }
+    let Some(cpu) = pmus.first() else {
+        return TestResult::Skip("no core PMU");
+    };
+    let installed =
+        crate::sysfs::perf_x86::swap_perf_rdpmc_hooks(Some(crate::sysfs::PerfRdpmcHooks {
+            show,
+            store,
+        }));
+    let shown = cpu.attr_show("rdpmc");
+    let parsed = [
+        (&b"2\n"[..], Some(Ok(2))),
+        (b"+0x1", Some(Ok(1))),
+        (b"010", Some(Ok(8))),
+        (b"1 ", Some(Err(crate::FsError::InvalidData))),
+        (b"", Some(Err(crate::FsError::InvalidData))),
+        (
+            b"99999999999999999999",
+            Some(Err(crate::FsError::OutOfRange)),
+        ),
+    ]
+    .into_iter()
+    .all(|(text, want)| {
+        STORED.store(u64::MAX, Ordering::SeqCst);
+        let got = cpu
+            .attr_store("rdpmc", text)
+            .map(|r| r.map(|()| STORED.load(Ordering::SeqCst)));
+        got == want
+    });
+    crate::sysfs::perf_x86::swap_perf_rdpmc_hooks(installed);
+    if shown.as_deref() != Some("7\n") || !parsed {
+        return TestResult::Fail("rdpmc did not read or parse as Linux's attribute does");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("filesystem", smoke_sysfs_perf_rdpmc_attr);
+
 /// The x86 core-PMU layout generated for parts the test machine is not:
 /// hybrid Alder Lake, non-hybrid Intel models, no PMU, non-Intel.
 #[cfg(target_arch = "x86_64")]

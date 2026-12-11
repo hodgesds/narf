@@ -4481,6 +4481,9 @@ pub fn populate_perf_event_sources() {
 /// core-PMU topology (`narf_arch::x86_64::pmu_hybrid::Topology`), both
 /// passed in so the layout can be generated for any part under test.
 #[cfg(target_arch = "x86_64")]
+pub use perf_x86::{install_perf_rdpmc_hooks, PerfRdpmcHooks};
+
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod perf_x86 {
     use alloc::format;
     use alloc::string::{String, ToString};
@@ -4488,7 +4491,85 @@ pub(crate) mod perf_x86 {
 
     use narf_arch::x86_64::pmu_hybrid::{CorePmu, Topology};
 
-    use super::{cpu_list, get_or_create_child, kobject_add_attr, smp, Kobject};
+    use super::{
+        cpu_list, get_or_create_child, kobject_add_attr, kobject_add_writable_attr, smp, Kobject,
+    };
+    use crate::FsError;
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    /// The cpu PMU's `rdpmc` attribute as the perf core serves it: Linux
+    /// `get_attr_rdpmc` and the part of `set_attr_rdpmc` after `kstrtoul`.
+    #[derive(Clone, Copy, Debug)]
+    pub struct PerfRdpmcHooks {
+        /// `x86_pmu.attr_rdpmc`.
+        pub show: fn() -> u64,
+        /// Apply a parsed value: `EINVAL` above 2, else every CPU's CR4.PCE
+        /// is decided again.
+        pub store: fn(u64) -> Result<(), FsError>,
+    }
+
+    static PERF_RDPMC_HOOKS: IrqSafeSpinLock<Option<PerfRdpmcHooks>> = IrqSafeSpinLock::new(None);
+
+    /// Install the `rdpmc` attribute's hooks. The attribute is published
+    /// with the PMU directories whether or not they are installed yet; until
+    /// they are it reads Linux's default 1 and refuses writes.
+    pub fn install_perf_rdpmc_hooks(hooks: PerfRdpmcHooks) {
+        swap_perf_rdpmc_hooks(Some(hooks));
+    }
+
+    /// Replace the `rdpmc` hooks, returning the previous ones.
+    pub(crate) fn swap_perf_rdpmc_hooks(hooks: Option<PerfRdpmcHooks>) -> Option<PerfRdpmcHooks> {
+        core::mem::replace(&mut *PERF_RDPMC_HOOKS.lock(), hooks)
+    }
+
+    /// `kstrtoul(buf, 0, &val)`: an optional `+`, a `0x` (hex) or `0`
+    /// (octal) prefix choosing the base, at least one digit, one optional
+    /// trailing newline. `ERANGE` when the value does not fit.
+    fn kstrtoul(buf: &[u8]) -> Result<u64, FsError> {
+        let s = buf.strip_prefix(b"+").unwrap_or(buf);
+        let (base, digits) = match s {
+            [b'0', x, d, ..] if (*x | 0x20) == b'x' && d.is_ascii_hexdigit() => (16, &s[2..]),
+            [b'0', ..] => (8, s),
+            _ => (10, s),
+        };
+        let mut value: Option<u64> = Some(0);
+        let mut n = 0;
+        for &c in digits {
+            let Some(d) = (c as char).to_digit(base) else {
+                break;
+            };
+            value = value
+                .and_then(|v| v.checked_mul(u64::from(base)))
+                .and_then(|v| v.checked_add(u64::from(d)));
+            n += 1;
+        }
+        if n == 0 || !matches!(&digits[n..], [] | [b'\n']) {
+            return Err(FsError::InvalidData);
+        }
+        value.ok_or(FsError::OutOfRange)
+    }
+
+    /// `DEVICE_ATTR(rdpmc, S_IRUSR | S_IWUSR, get_attr_rdpmc,
+    /// set_attr_rdpmc)` of `x86_pmu_attr_group`, which every core PMU
+    /// carries.
+    fn add_rdpmc(dir: &Kobject) {
+        dir.modes.lock().insert("rdpmc", 0o600);
+        kobject_add_writable_attr(
+            dir,
+            "rdpmc",
+            || {
+                let hooks = *PERF_RDPMC_HOOKS.lock();
+                format!("{}\n", hooks.map_or(1, |hooks| (hooks.show)()))
+            },
+            |buf| {
+                let value = kstrtoul(buf)?;
+                // `x86_pmu.attr_rdpmc_broken` is set only for P6 parts.
+                let hooks = *PERF_RDPMC_HOOKS.lock();
+                let hooks = hooks.ok_or(FsError::OperationNotSupported)?;
+                (hooks.store)(value)
+            },
+        );
+    }
 
     /// `X86_RAW_EVENT_MASK`: the `config_mask` every PMU starts with.
     const X86_RAW_EVENT_MASK: u64 = narf_arch::x86_64::pmu_events::X86_RAW_EVENT_MASK;
@@ -5138,6 +5219,7 @@ pub(crate) mod perf_x86 {
                     cpu_list(&topology().cpus_of(pmu), smp::cpu_id_bound())
                 });
             }
+            add_rdpmc(&dir);
             let caps = pmu_caps(ident, &topo, pmu);
             populate_formats(&dir, ident, &topo, &model, pmu, &caps);
             populate_events(&dir, ident, &topo, &model, pmu, &caps, &events);
@@ -5256,6 +5338,7 @@ pub(crate) mod perf_x86 {
     fn populate_legacy_cpu(devices: &Arc<Kobject>) {
         let cpu = get_or_create_child(devices, "cpu");
         add_text(&cpu, "type", "4\n".to_string());
+        add_rdpmc(&cpu);
         let format = get_or_create_child(&cpu, "format");
         for (name, text) in [
             ("event", "config:0-7\n"),

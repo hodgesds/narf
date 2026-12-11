@@ -126,8 +126,15 @@ const INTEL_FIXED_0_ENABLE_PMI: u64 = 1 << 3;
 /// `INTEL_FIXED_BITS_STRIDE`.
 const INTEL_FIXED_BITS_STRIDE: u32 = 4;
 /// The nibble bits NARF manages (`INTEL_FIXED_BITS_MASK` without the
-/// adaptive-PEBS and RDPMC-user-disable bits, which are never set here).
+/// adaptive-PEBS bit, which is never set here, and the RDPMC user disable
+/// bit, which only a PMU that has it may write: see [`fixed_clear_bits`]).
 const INTEL_FIXED_BITS_MASK: u64 = 0xf;
+/// `INTEL_FIXED_0_RDPMC_USER_DISABLE`: CPL3 `RDPMC` of fixed counter 0
+/// faults (shifted 4 bits per counter like the nibble).
+const INTEL_FIXED_0_RDPMC_USER_DISABLE: u64 = 1 << 33;
+/// `ARCH_PERFMON_EVENTSEL_RDPMC_USER_DISABLE`: CPL3 `RDPMC` of this GP
+/// counter faults.
+pub const ARCH_PERFMON_EVENTSEL_RDPMC_USER_DISABLE: u64 = 1 << 37;
 
 /// `intel_fixed_bits_by_idx`.
 const fn intel_fixed_bits_by_idx(idx: u8, bits: u64) -> u64 {
@@ -882,6 +889,16 @@ static DIRTY_MASK: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
 /// The dirty counters are AMD's (the MSR namespace [`clear_dirty_counters`]
 /// writes); set by the first AMD counter released.
 static DIRTY_AMD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Per CPU: whether its core PMU has the counter-level RDPMC user disable
+/// (Linux `x86_pmu_has_rdpmc_user_disable`, from `update_pmu_cap`). 0 not
+/// yet read, 1 no, 2 yes.
+static RDPMC_USER_DISABLE_CAP: [AtomicU8; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU8::new(0) }; narf_lib::percpu::MAX_CPUS];
+/// Per CPU: the GP counters (bit N = counter N) whose event selects carry
+/// [`ARCH_PERFMON_EVENTSEL_RDPMC_USER_DISABLE`], so every rewrite of the
+/// select keeps it (Linux keeps it in `hwc->config`).
+static RDPMC_USER_DISABLED_GP: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; narf_lib::percpu::MAX_CPUS];
 /// Bit N = sampling slot N is armed for overflow interrupts.
 static SAMPLE_ARMED_MASK: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU32::new(0) }; narf_lib::percpu::MAX_CPUS];
@@ -1117,6 +1134,45 @@ fn other_topdown_active(cpu: usize, idx: u8) -> bool {
     slots || metrics != 0
 }
 
+/// Whether the current CPU's core PMU can disable user `RDPMC` per counter:
+/// `update_pmu_cap` under `X86_FEATURE_ARCH_PERFMON_EXT` (CPUID.(7,1):EAX
+/// bit 8) sets `ARCH_PERFMON_EVENTSEL_RDPMC_USER_DISABLE` in `config_mask`
+/// when CPUID.(0x23,0):EBX bit 2 (`rdpmc_user_disable`) is set. Intel only;
+/// read once per CPU, since a hybrid part's core types may differ.
+pub fn rdpmc_user_disable_supported() -> bool {
+    let cpu = narf_lib::percpu::current_cpu();
+    let Some(cap) = RDPMC_USER_DISABLE_CAP.get(cpu) else {
+        return false;
+    };
+    match cap.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let intel = matches!(detect(), Some(backend) if backend.vendor == PmuVendor::Intel);
+    // SAFETY: CPUID is legal at CPL 0; leaf 0 is always defined.
+    let max = unsafe { cpuid(0, 0) }.0;
+    let has = intel && max >= 0x23 && {
+        // SAFETY: CPUID at CPL 0; leaf 7 is enumerated (max >= 0x23).
+        let ext = unsafe { cpuid(7, 1) }.0 & (1 << 8) != 0;
+        // SAFETY: CPUID at CPL 0; leaf 0x23 is enumerated.
+        ext && unsafe { cpuid(0x23, 0) }.1 & (1 << 2) != 0
+    };
+    cap.store(if has { 2 } else { 1 }, Ordering::Relaxed);
+    has
+}
+
+/// The IA32_FIXED_CTR_CTRL bits of one counter that disabling it clears
+/// (`intel_pmu_disable_fixed`'s `INTEL_FIXED_BITS_MASK`): the nibble, and
+/// the RDPMC user disable bit where the PMU has it.
+fn fixed_clear_bits() -> u64 {
+    if rdpmc_user_disable_supported() {
+        INTEL_FIXED_BITS_MASK | INTEL_FIXED_0_RDPMC_USER_DISABLE
+    } else {
+        INTEL_FIXED_BITS_MASK
+    }
+}
+
 /// Replace fixed counter `n`'s IA32_FIXED_CTR_CTRL nibble bits in `clear`
 /// with `set`. Caller holds the CPU's [`CPU_PMU_STATE`] lock.
 fn update_fixed_ctrl(n: u8, clear: u64, set: u64) {
@@ -1280,7 +1336,12 @@ pub unsafe fn alloc_counter_filtered(
 ///
 /// # Safety
 /// Must be called at CPL = 0.
-pub unsafe fn alloc_event(event: &HwEvent, os: bool, usr: bool) -> Result<PmuCounter, PmuError> {
+pub unsafe fn alloc_event(
+    event: &HwEvent,
+    os: bool,
+    usr: bool,
+    user_rdpmc: bool,
+) -> Result<PmuCounter, PmuError> {
     if !os && !usr {
         return Err(PmuError::UnsupportedEvent);
     }
@@ -1295,6 +1356,9 @@ pub unsafe fn alloc_event(event: &HwEvent, os: bool, usr: bool) -> Result<PmuCou
     }
     let model = PmuModel::current();
     let cpu = narf_lib::percpu::current_cpu();
+    // intel_pmu_update_rdpmc_user_disable: only a PMU with the bit uses it.
+    let user_disable = !user_rdpmc && rdpmc_user_disable_supported();
+    let fixed_clear = fixed_clear_bits();
     let mut state = CPU_PMU_STATE[cpu].lock();
     let mut evtsel = event.evtsel & X86_RAW_EVENT_MASK;
     let mut class = event.class;
@@ -1337,19 +1401,27 @@ pub unsafe fn alloc_event(event: &HwEvent, os: bool, usr: bool) -> Result<PmuCou
                 }
             }
             let sel = apply_privilege_filter(raw_evtsel(evtsel), os, usr);
+            set_gp_user_disable(cpu, idx, user_disable);
             // SAFETY: caller-asserted CPL=0; idx is a reserved GP counter.
             unsafe { program_counter(idx, sel, PmuVendor::Intel) };
         }
         CounterKind::Fixed => {
             let n = idx - INTEL_PMC_IDX_FIXED;
             let _ = wrmsr_or_gp(MSR_PERF_FIXED_CTR_BASE + u32::from(n), 0);
-            update_fixed_ctrl(n, INTEL_FIXED_BITS_MASK, fixed_ring_bits(os, usr));
+            let mut bits = fixed_ring_bits(os, usr);
+            if user_disable {
+                bits |= INTEL_FIXED_0_RDPMC_USER_DISABLE;
+            }
+            update_fixed_ctrl(n, fixed_clear, bits);
         }
         CounterKind::Slots | CounterKind::Metric => {
             // intel_pmu_enable_fixed: other active topdown events already
             // enabled fixed counter 3; don't enable it again.
             if !other_topdown_active(cpu, idx) {
                 let mut bits = fixed_ring_bits(os, usr);
+                if user_disable {
+                    bits |= INTEL_FIXED_0_RDPMC_USER_DISABLE;
+                }
                 if kind == CounterKind::Slots
                     && event.extra & INTEL_TD_CFG_METRIC_CLEAR != 0
                     && inv.metrics_clear
@@ -1358,7 +1430,7 @@ pub unsafe fn alloc_event(event: &HwEvent, os: bool, usr: bool) -> Result<PmuCou
                 }
                 // icl_set_topdown_event_period: start both from zero.
                 topdown_reset_msrs();
-                update_fixed_ctrl(3, INTEL_FIXED_BITS_MASK, bits);
+                update_fixed_ctrl(3, fixed_clear, bits);
             }
         }
     }
@@ -1856,16 +1928,17 @@ pub unsafe fn release(counter: PmuCounter) {
             match counter.kind {
                 CounterKind::Gp => {
                     let _ = wrmsr_or_gp(MSR_IA32_PERFEVTSEL_BASE + counter.idx as u32, 0);
+                    set_gp_user_disable(cpu, counter.idx, false);
                     if let Some(er) = counter.er {
                         state.put_extra(er);
                     }
                 }
                 CounterKind::Fixed => {
-                    update_fixed_ctrl(counter.idx - INTEL_PMC_IDX_FIXED, INTEL_FIXED_BITS_MASK, 0);
+                    update_fixed_ctrl(counter.idx - INTEL_PMC_IDX_FIXED, fixed_clear_bits(), 0);
                 }
                 CounterKind::Slots | CounterKind::Metric => {
                     if !other_topdown_active(cpu, counter.idx) {
-                        update_fixed_ctrl(3, INTEL_FIXED_BITS_MASK, 0);
+                        update_fixed_ctrl(3, fixed_clear_bits(), 0);
                     }
                 }
             }
@@ -2051,6 +2124,21 @@ pub fn amd_kvm_selftest() -> (bool, u64, u64, u64) {
     (v2, ctl_rb, g_rb, after.wrapping_sub(before))
 }
 
+/// Record whether GP counter `idx` on `cpu` has user `RDPMC` disabled.
+fn set_gp_user_disable(cpu: usize, idx: u8, disable: bool) {
+    let (Some(mask), Some(bit)) = (
+        RDPMC_USER_DISABLED_GP.get(cpu),
+        1u32.checked_shl(idx.into()),
+    ) else {
+        return;
+    };
+    if disable {
+        mask.fetch_or(bit, Ordering::Relaxed);
+    } else {
+        mask.fetch_and(!bit, Ordering::Relaxed);
+    }
+}
+
 /// Write an event-select to hardware for counter slot `idx`.
 ///
 /// # Safety
@@ -2060,6 +2148,15 @@ unsafe fn program_counter(idx: u8, sel: PerfEvtSel, vendor: PmuVendor) {
     // wrmsr_or_gp is safe (probe-armed); no inner unsafe block needed.
     match vendor {
         PmuVendor::Intel => {
+            let cpu = narf_lib::percpu::current_cpu();
+            let disabled = RDPMC_USER_DISABLED_GP.get(cpu).is_some_and(|mask| {
+                mask.load(Ordering::Relaxed) & 1u32.wrapping_shl(idx.into()) != 0
+            });
+            let encoded = if disabled {
+                encoded | ARCH_PERFMON_EVENTSEL_RDPMC_USER_DISABLE
+            } else {
+                encoded
+            };
             let _ = wrmsr_or_gp(MSR_IA32_PERFEVTSEL_BASE + idx as u32, encoded);
         }
         PmuVendor::Amd => {
@@ -2677,6 +2774,58 @@ pub mod tests {
         })
     }
     kernel_test_in!("arch/x86_64/pmu", dirty_counters_are_cleared);
+
+    /// intel_pmu_update_rdpmc_user_disable: a counter allocated without user
+    /// RDPMC carries the counter's disable bit where the PMU has it, every
+    /// rewrite of a GP select keeps it, and release clears it; a PMU without
+    /// the bit is never written one.
+    fn rdpmc_user_disable_follows_allocation() -> TestResult {
+        let Some(pmu) =
+            super::super::pmu_hybrid::topology().pmu_of_cpu(narf_lib::percpu::current_cpu())
+        else {
+            return TestResult::Skip("no core PMU on this CPU");
+        };
+        let Ok(hw) = super::super::pmu_events::resolve_hardware(pmu, 0) else {
+            return TestResult::Skip("no cycles event");
+        };
+        narf_lib::sync::without_interrupts(|| {
+            let cpu = narf_lib::percpu::current_cpu();
+            let supported = rdpmc_user_disable_supported();
+            // SAFETY: CPL0 with interrupts masked; released below.
+            let Ok(counter) = (unsafe { alloc_event(&hw, true, true, false) }) else {
+                return TestResult::Skip("no free counter");
+            };
+            let (programmed, kept) = match counter.kind {
+                CounterKind::Gp => {
+                    let sel = rdmsr_or_gp(MSR_IA32_PERFEVTSEL_BASE + u32::from(counter.idx));
+                    let held = RDPMC_USER_DISABLED_GP[cpu].load(Ordering::Relaxed);
+                    (
+                        sel.map(|sel| sel & ARCH_PERFMON_EVENTSEL_RDPMC_USER_DISABLE != 0),
+                        held & (1 << counter.idx) != 0,
+                    )
+                }
+                _ => {
+                    let n = counter.idx.min(INTEL_PMC_IDX_FIXED + 3) - INTEL_PMC_IDX_FIXED;
+                    let ctrl = rdmsr_or_gp(MSR_PERF_FIXED_CTR_CTRL);
+                    let bit = intel_fixed_bits_by_idx(n, INTEL_FIXED_0_RDPMC_USER_DISABLE);
+                    (ctrl.map(|ctrl| ctrl & bit != 0), supported)
+                }
+            };
+            let idx = counter.idx;
+            let kind = counter.kind;
+            // SAFETY: the counter allocated above, on this CPU.
+            unsafe { release(counter) };
+            let after = RDPMC_USER_DISABLED_GP[cpu].load(Ordering::Relaxed);
+            if programmed.is_ok_and(|bit| bit != supported) || kept != supported {
+                return TestResult::Fail("the RDPMC user disable bit does not follow the PMU");
+            }
+            if kind == CounterKind::Gp && after & (1 << idx) != 0 {
+                return TestResult::Fail("release kept the RDPMC user disable bit");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!("arch/x86_64/pmu", rdpmc_user_disable_follows_allocation);
 
     /// __perf_sched_find_counter after intel_pmu_check_event_constraints:
     /// fixed counter first, GP constraint masks, pseudo-encodings fixed-only,

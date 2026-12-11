@@ -432,6 +432,24 @@ fn publish_perf_event(registry: &mut Vec<Weak<PerfEventFile>>, file: &Arc<PerfEv
     }
 }
 
+/// Whether CR4.PCE may be set for some address space, which keeps the task
+/// switch hook running after the last event is closed: a mapping keeps its
+/// ring and its `perf_rdpmc_allowed` count after its event's fd is closed,
+/// and a switch away from the address space must still clear PCE.
+static RDPMC_SWITCH_HOLD: AtomicBool = AtomicBool::new(false);
+
+/// Hold or release the task switch hook for [`RDPMC_SWITCH_HOLD`], after
+/// the number of address spaces with a count left or reached zero. Reading
+/// that number under the gate lock leaves the last of two racing callers to
+/// store what is true now.
+#[cfg(target_arch = "x86_64")]
+fn refresh_switch_hold() {
+    let _gate = PERF_EVENT_GATE_LOCK.lock();
+    let on = rdpmc::any_allowed();
+    RDPMC_SWITCH_HOLD.store(on, Ordering::Release);
+    narf_lib::perf::set_enabled(on || ACTIVE_PERF_EVENTS.load(Ordering::Acquire) != 0);
+}
+
 fn unpublish_perf_event(file: &PerfEventFile) {
     let _gate = PERF_EVENT_GATE_LOCK.lock();
     // The fork/exit hooks add and remove filter entries for `live` under this
@@ -464,7 +482,9 @@ fn unpublish_perf_event(file: &PerfEventFile) {
     if file.reads_cpu_user_time() {
         CPU_USER_CLOCK_EVENTS.fetch_sub(1, Ordering::AcqRel);
     }
-    if ACTIVE_PERF_EVENTS.fetch_sub(1, Ordering::AcqRel) == 1 {
+    if ACTIVE_PERF_EVENTS.fetch_sub(1, Ordering::AcqRel) == 1
+        && !RDPMC_SWITCH_HOLD.load(Ordering::Acquire)
+    {
         narf_lib::perf::set_enabled(false);
     }
 }
@@ -933,9 +953,25 @@ unsafe fn alloc_core_counter(
     event: &CoreEvent,
     os: bool,
     usr: bool,
+    user_rdpmc: bool,
 ) -> Result<narf_arch::x86_64::pmu::PmuCounter, narf_arch::x86_64::pmu::PmuError> {
     // SAFETY: forwarded caller contract.
-    unsafe { narf_arch::x86_64::pmu::alloc_event(&event.hw, os, usr) }
+    unsafe { narf_arch::x86_64::pmu::alloc_event(&event.hw, os, usr, user_rdpmc) }
+}
+
+/// `intel_pmu_update_rdpmc_user_disable`, decided as the counter is
+/// enabled: user `RDPMC` of the counter stays enabled when the `rdpmc`
+/// attribute is 2, or it is 1 and the event is in a task context (whose
+/// counts are cleared at context switch, so nothing leaks); otherwise the
+/// counter gets `ARCH_PERFMON_EVENTSEL_RDPMC_USER_DISABLE` where the PMU has
+/// it.
+#[cfg(target_arch = "x86_64")]
+fn counter_user_rdpmc(task_context: bool) -> bool {
+    match rdpmc::mode() {
+        rdpmc::RDPMC_ALWAYS => true,
+        rdpmc::RDPMC_CONDITIONAL => task_context,
+        _ => false,
+    }
 }
 
 /// Work a remote CPU runs on one of an event's counters there (Linux
@@ -1001,8 +1037,10 @@ impl RemotePmuMailbox {
 fn execute_pmu_command(command: RemotePmuCommand) -> RemotePmuReply {
     match command {
         RemotePmuCommand::AllocateCore(event, kernel, user) => {
+            // Only CPU-wide events (no task context) allocate this way.
+            let user_rdpmc = counter_user_rdpmc(false);
             // SAFETY: executes at CPL0 on the CPU whose PMU is allocated.
-            RemotePmuReply::Counter(unsafe { alloc_core_counter(&event, kernel, user) })
+            RemotePmuReply::Counter(unsafe { alloc_core_counter(&event, kernel, user, user_rdpmc) })
         }
         RemotePmuCommand::Event(event, op) => {
             // SAFETY: `remote_pmu_call` is synchronous and its caller holds
@@ -1435,6 +1473,7 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         last_sample_ns: AtomicU64::new(0),
         software_clock: None,
         core_event: None,
+        user_read: false,
         topdown_group: AtomicBool::new(false),
         topdown_saved: IrqSafeSpinLock::new((0, 0)),
         mmap_seq: AtomicU32::new(0),
@@ -2137,6 +2176,8 @@ struct PerfEventFile {
     /// The resolved core-PMU event (`event->pmu` + `hw.config`).
     #[cfg(target_arch = "x86_64")]
     core_event: Option<CoreEvent>,
+    /// `hw.flags & PERF_EVENT_FLAG_USER_READ_CNT`, fixed at creation.
+    user_read: bool,
     /// A slots leader with metric siblings (`PERF_X86_EVENT_TOPDOWN`): its
     /// value and theirs come from `read_topdown`.
     #[cfg(target_arch = "x86_64")]
@@ -2856,11 +2897,12 @@ impl PerfEventFile {
             }
             _ => None,
         };
+        let user_rdpmc = counter_user_rdpmc(self.target_task() != u64::MAX);
         // SAFETY: the scheduler and the mux timer run this on the current
         // CPU at CPL0; the returned counter belongs to this CPU.
-        let Ok(counter) =
-            (unsafe { alloc_core_counter(&core, self.counts_kernel(), self.counts_user()) })
-        else {
+        let Ok(counter) = (unsafe {
+            alloc_core_counter(&core, self.counts_kernel(), self.counts_user(), user_rdpmc)
+        }) else {
             return false;
         };
         let sample_period = self.sample_period.load(Ordering::Acquire);
@@ -3479,18 +3521,11 @@ impl PerfEventFile {
     }
 
     /// Linux `PERF_EVENT_FLAG_USER_READ_CNT`, which `x86_pmu_event_init`
-    /// sets on every core-PMU event while `x86_pmu.attr_rdpmc` is on unless
-    /// it uses large PEBS. NARF's `attr_rdpmc` is Linux's default 1 and it
-    /// has no PEBS; arm64 sets the flag only under `perf_user_access`.
+    /// sets on a core-PMU event while `x86_pmu.attr_rdpmc` is not 0 unless
+    /// it uses large PEBS (NARF has no PEBS). Decided when the event is
+    /// made, so a later change of the `rdpmc` attribute leaves it as it is.
     fn user_read_cnt(&self) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.core_event.is_some()
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
-        }
+        self.user_read
     }
 
     /// `x86_pmu_event_idx` and `hw.prev_count` of the counter the event is
@@ -4198,10 +4233,24 @@ pub(crate) fn bpf_task_fd_query(fd: u32) -> Option<(u32, u32)> {
     Some((prog.id, BPF_FD_TYPE_TRACEPOINT))
 }
 
-/// Apply Linux `enable_on_exec` at the point a task commits a new image.
-///
-/// Events are owned by the monitoring process but keyed by the target task,
-/// matching the way the upstream perf CLI opens events for its stopped child.
+/// The cpu PMU's `rdpmc` sysfs attribute (Linux `get_attr_rdpmc`,
+/// `set_attr_rdpmc`), served to the filesystem crate.
+#[cfg(target_arch = "x86_64")]
+pub fn install_rdpmc_attr_hooks() {
+    narf_filesystem::install_perf_rdpmc_hooks(narf_filesystem::PerfRdpmcHooks {
+        show: || u64::from(rdpmc::mode()),
+        store: |value| {
+            // "if (val > 2) return -EINVAL;"
+            let mode = u8::try_from(value)
+                .ok()
+                .filter(|mode| *mode <= rdpmc::RDPMC_ALWAYS)
+                .ok_or(narf_filesystem::FsError::InvalidData)?;
+            rdpmc::set_mode(mode);
+            Ok(())
+        },
+    });
+}
+
 /// `mm->context.perf_rdpmc_allowed` of the address space `mm`, for tests.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn rdpmc_allowed_for_test(mm: u64) -> u64 {
@@ -4209,13 +4258,26 @@ pub(crate) fn rdpmc_allowed_for_test(mm: u64) -> u64 {
 }
 
 /// `exec_mmap` -> `switch_mm_irqs_off`: this CPU now runs the new image's
-/// address space, where no ring is mapped yet, so CR4.PCE goes
-/// (`cr4_update_pce_mm`).
-pub(crate) fn exec_mm_switched() {
+/// address space `mm`, where no ring is mapped yet (`cr4_update_pce_mm`).
+pub(crate) fn exec_mm_switched(mm: u64) {
     #[cfg(target_arch = "x86_64")]
-    rdpmc::exec();
+    rdpmc::exec(mm);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = mm;
 }
 
+/// The address space `mm` is gone: forget its `perf_rdpmc_allowed`.
+pub(crate) fn address_space_dropped(mm: u64) {
+    #[cfg(target_arch = "x86_64")]
+    rdpmc::mm_dropped(mm);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = mm;
+}
+
+/// Apply Linux `enable_on_exec` at the point a task commits a new image.
+///
+/// Events are owned by the monitoring process but keyed by the target task,
+/// matching the way the upstream perf CLI opens events for its stopped child.
 pub(crate) fn on_exec(task: u64, mappings: &[crate::process::LoadedMapping], program_path: &str) {
     // No event can request enable-on-exec or sideband records. Avoid resolving
     // every image mapping through VFS on the ordinary exec path.
@@ -6625,6 +6687,12 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             None => (None, None),
         }
     };
+    // x86_pmu_event_init: `if (READ_ONCE(x86_pmu.attr_rdpmc) &&
+    // !(event->hw.flags & PERF_X86_EVENT_LARGE_PEBS))`.
+    #[cfg(target_arch = "x86_64")]
+    let user_read = core_event.is_some() && rdpmc::mode() != rdpmc::RDPMC_NEVER;
+    #[cfg(not(target_arch = "x86_64"))]
+    let user_read = false;
 
     #[cfg(target_arch = "aarch64")]
     let (pmu_event, pmu_counter) = if let Some(event) = aarch_pmu_event(&attr) {
@@ -6863,6 +6931,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         software_clock,
         #[cfg(target_arch = "x86_64")]
         core_event,
+        user_read,
         #[cfg(target_arch = "x86_64")]
         topdown_group: AtomicBool::new(false),
         #[cfg(target_arch = "x86_64")]

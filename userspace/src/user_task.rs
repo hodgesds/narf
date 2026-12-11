@@ -2898,6 +2898,7 @@ pub fn install_user_task_hooks() {
     // CPU time needs no hook: the scheduler's `cputime` accounting follows
     // the trap boundary and every switch of the own-stack continuation.
     narf_scheduler::stackful::set_user_perf_switch_hook(crate::perf_event::on_task_switch);
+    crate::perf_event::install_rdpmc_attr_hooks();
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
@@ -4159,7 +4160,7 @@ impl core::future::Future for UserTaskFuture {
                 #[cfg(feature = "native-ring")]
                 crate::handlers::native_exec_commit(&this.task);
                 this.process.address_space = req.new_as;
-                crate::perf_event::exec_mm_switched();
+                crate::perf_event::exec_mm_switched(this.process.address_space.identity());
                 this.process.entry = crate::EntryPoint(narf_memory::VirtAddr::new(req.entry));
                 this.process.stack_top = narf_memory::VirtAddr::new(req.stack_top);
                 this.process.fs_base = req.fs_base;

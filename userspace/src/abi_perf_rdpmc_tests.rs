@@ -151,3 +151,66 @@ fn smoke_abi_perf_userpage_rdpmc() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("syscall_abi", smoke_abi_perf_userpage_rdpmc);
+
+/// The cpu PMU's `rdpmc` attribute: a value above 2 is `EINVAL`; at 0 a new
+/// core-PMU event gets no `PERF_EVENT_FLAG_USER_READ_CNT` (no
+/// `cap_user_rdpmc`, and its mapping counts nothing); an event made before
+/// keeps the flag.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_perf_rdpmc_attr() -> TestResult {
+    with_setup(|| {
+        install_test_address_space()?;
+        let Some(cpu) = narf_filesystem::sysfs_root()
+            .get_child("bus")
+            .and_then(|bus| bus.get_child("event_source"))
+            .and_then(|source| source.get_child("devices"))
+            .and_then(|devices| {
+                devices
+                    .get_child("cpu")
+                    .or_else(|| devices.get_child("cpu_core"))
+            })
+        else {
+            return Ok(());
+        };
+        let mm = crate::handlers::current_address_space()
+            .ok_or("no address space")?
+            .identity();
+        let shown = cpu.attr_show("rdpmc");
+        let too_big = cpu.attr_store("rdpmc", b"3\n");
+        let made_before = open(narf_linux_perf_uapi::PERF_TYPE_HARDWARE, 0);
+        let off = cpu.attr_store("rdpmc", b"0\n");
+        let made_after = open(narf_linux_perf_uapi::PERF_TYPE_HARDWARE, 0);
+        let shown_off = cpu.attr_show("rdpmc");
+        let pages = [made_before, made_after].map(|fd| match fd {
+            Some(fd) if fd >= 0 => {
+                let ring = map_ring(fd as u64).ok();
+                let page = crate::perf_event::user_page_for_test(fd as u32);
+                let allowed = crate::perf_event::rdpmc_allowed_for_test(mm);
+                if let Some(base) = ring {
+                    unmap_ring(base);
+                }
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                Some((page.map(|page| page.1 & CAP_USER_RDPMC != 0), allowed))
+            }
+            _ => None,
+        });
+        let back = cpu.attr_store("rdpmc", b"1\n");
+        if shown.as_deref() != Some("1\n") || shown_off.as_deref() != Some("0\n") {
+            return Err("rdpmc did not read the attribute's value");
+        }
+        if too_big != Some(Err(narf_filesystem::FsError::InvalidData))
+            || off != Some(Ok(()))
+            || back != Some(Ok(()))
+        {
+            return Err("rdpmc did not take 0 and 1 and refuse 3");
+        }
+        match pages {
+            // No architectural PMU (TCG): nothing to map.
+            [None, None] => Ok(()),
+            [Some((Some(true), 1)), Some((Some(false), 0))] => Ok(()),
+            _ => Err("cap_user_rdpmc did not follow rdpmc at event creation"),
+        }
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_perf_rdpmc_attr);

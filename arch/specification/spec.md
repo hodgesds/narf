@@ -630,9 +630,20 @@ pub enum pmu::CounterKind { Gp, Fixed, Slots, Metric }
 pub fn pmu::pick_counter(class: CounterClass, inv: &pmu::CounterInventory,
     gp_used: u32, fixed_used: u32, metric_used: u32)
     -> Result<(pmu::CounterKind, u8), pmu::PmuError>;
+// `user_rdpmc == false` gives the counter Linux's counter-level RDPMC user
+// disable (`ARCH_PERFMON_EVENTSEL_RDPMC_USER_DISABLE`, GP select bit 37;
+// `INTEL_FIXED_0_RDPMC_USER_DISABLE`, IA32_FIXED_CTR_CTRL bit 33 + 4n) where
+// `rdpmc_user_disable_supported()`: every rewrite of the GP select keeps it,
+// release clears it. A PMU without the bit is never written one.
 #[cfg(target_arch = "x86_64")]
-pub unsafe fn pmu::alloc_event(event: &HwEvent, os: bool, usr: bool)
+pub unsafe fn pmu::alloc_event(event: &HwEvent, os: bool, usr: bool, user_rdpmc: bool)
     -> Result<pmu::PmuCounter, pmu::PmuError>;
+// Intel CPUID.(7,1):EAX[8] (ARCH_PERFMON_EXT) and CPUID.(0x23,0):EBX[2],
+// read once per CPU.
+#[cfg(target_arch = "x86_64")]
+pub fn pmu::rdpmc_user_disable_supported() -> bool;
+#[cfg(target_arch = "x86_64")]
+pub const pmu::ARCH_PERFMON_EVENTSEL_RDPMC_USER_DISABLE: u64 = 1 << 37;
 #[cfg(target_arch = "x86_64")]
 pub fn pmu::counter_delta(counter: &pmu::PmuCounter, prev: u64, now: u64) -> u64;
 #[cfg(target_arch = "x86_64")]

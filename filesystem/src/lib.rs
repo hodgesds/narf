@@ -200,6 +200,8 @@ pub use sysfs::{
     unpublish_net_iface, AttrShow, AttrStore, BinAttrRead, Kobject, NetDuplex, NetIfaceInfo,
     NetIfaceStats, NetPciParent, SysFs, SysKobjDir,
 };
+#[cfg(target_arch = "x86_64")]
+pub use sysfs::{install_perf_rdpmc_hooks, PerfRdpmcHooks};
 pub use uevent::{
     current_seqnum as uevent_current_seqnum, emit as emit_uevent,
     emit_with_extras as emit_uevent_extras, UeventAction, UeventEnv, UeventReader,

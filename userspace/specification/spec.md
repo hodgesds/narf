@@ -2469,8 +2469,9 @@ the page is rewritten under its `lock` sequence at enable, disable, reset,
 `mmap`, and whenever the event's counter goes on or off a CPU (Linux
 `x86_pmu_start` / `x86_pmu_del`), with the event's scheduling lock held so
 that no switch comes between the page and the counter it names. On x86_64 a
-core-PMU event has Linux's `PERF_EVENT_FLAG_USER_READ_CNT` (`attr_rdpmc` is
-Linux's default 1, and NARF has no PEBS): its page has `cap_user_rdpmc`,
+core-PMU event opened while the core PMU's `rdpmc` attribute is not 0 has
+Linux's `PERF_EVENT_FLAG_USER_READ_CNT`, decided once at open as
+`x86_pmu_event_init` does (NARF has no PEBS): its page has `cap_user_rdpmc`,
 `pmc_width` is the counter width (`x86_pmu.cntval_bits`, on every page), and
 while a counting event is ACTIVE, `index` is its `RDPMC` index plus one and
 `offset` is the folded count less the counter's raw value at its last fold
@@ -2480,13 +2481,38 @@ count. Each `mmap` of such a ring is one VMA owner (`perf_mmap.rs`
 piece is unmapped, is `pmu->event_unmapped` (`perf_rdpmc.rs`): they count
 the mapping address space's `perf_rdpmc_allowed`, and while that is not
 zero a CPU running the address space has CR4.PCE set, so user `RDPMC` reads
-the counter instead of faulting. On the 0 -> 1 change every other CPU whose
-running task is in the address space is interrupted to set it, on 1 -> 0
-every CPU that set it to clear it, and the switch hook decides again at
-every task switch (Linux `cr4_update_pce_mm` in `switch_mm_irqs_off`), as
-does `execve` once the new address space is live; setting PCE for an
-address space new to the CPU first zeroes the counters other events left
-there (`perf_clear_dirty_counters`). arm64 offers no user counter access
+the counter instead of faulting. The counts live in an RCU-published table
+sorted by address-space identity, each count an atomic shared by every
+version of the table; an entry goes when its address space is dropped.
+The switch hook reads the identity the scheduler publishes for the CPU's
+active address space (`narf_scheduler::active_user_as_identity`) and
+decides again only when it differs from the one the CPU last decided for
+(Linux `cr4_update_pce_mm` in `switch_mm_irqs_off`, which runs only when
+`prev != next`), as does `execve` for the new address space; a decision
+takes no lock. On a 0 -> 1 or 1 -> 0 change every CPU that has the address
+space published or last decided for it (`mm_cpumask`) is interrupted to
+decide again, and the change waits for each, so no CPU keeps PCE for an
+address space whose count is zero; the first count anywhere going up asks
+every CPU, since a switch with no count anywhere decides nothing. Setting
+PCE first zeroes the counters other events left (`perf_clear_dirty_counters`).
+While any count is held the switch hook stays on after the last event
+closes.
+
+Each core PMU's sysfs directory (`cpu`, or `cpu_core` and `cpu_atom`) has
+Linux's `rdpmc` attribute, mode 0600, which the filesystem crate serves
+through hooks userspace installs (`narf_filesystem::install_perf_rdpmc_hooks`,
+`set_attr_rdpmc` / `get_attr_rdpmc`): reading gives the mode and a newline;
+writing parses with `kstrtoul` base 0 (`EINVAL` for junk, `ERANGE` past 64
+bits) and refuses a value above 2 with `EINVAL`. 0 never allows `RDPMC`, 1
+allows it to an address space holding a mapped user-readable event, 2
+always; a change makes every CPU decide again. Events opened after a write
+of 0 have no `cap_user_rdpmc`; events opened before keep it. Where the
+counter can refuse user `RDPMC` by itself (Intel with
+`CPUID.(7,1):EAX[8]` and `CPUID.(0x23,0):EBX[2]`), a counter is put on with
+`RDPMC_USER_DISABLE` (event select bit 37, or bit 33 of the fixed counter's
+`IA32_FIXED_CTR_CTRL` field) unless the mode is 2, or the mode is 1 and the
+event belongs to a task (`intel_pmu_update_rdpmc_user_disable`). arm64
+offers no user counter access
 (`perf_user_access` is 0 and NARF has no such sysctl).
 
 On x86_64, sampled hardware events arm the owned GP counter for
