@@ -15,7 +15,7 @@ default = ["builtin"]
 builtin = [
     "dep:narf-drivers-storage-core", "dep:narf-acpi", "dep:narf-aml",
     "dep:narf-block", "dep:narf-bus", "dep:narf-capabilities",
-    "dep:narf-console", "dep:narf-crypto", "dep:narf-drivers", "dep:narf-filesystem",
+    "dep:narf-console", "dep:narf-crypto", "dep:narf-drivers", "dep:narf-filesystem", "dep:narf-firmware-fdt",
     "dep:narf-interrupts", "dep:narf-io", "dep:narf-kernel-test",
     "dep:narf-lib", "dep:narf-memory", "dep:narf-power", "dep:narf-scheduler", "dep:narf-time",
 ]
@@ -34,6 +34,7 @@ narf-console      = { path = "../../../console", optional = true }
 narf-crypto       = { path = "../../../crypto", optional = true }
 narf-drivers      = { path = "../..", optional = true }
 narf-filesystem   = { path = "../../../filesystem", optional = true }
+narf-firmware-fdt = { path = "../../../firmware/fdt", optional = true }
 narf-interrupts   = { path = "../../../interrupts", optional = true }
 narf-io           = { path = "../../../io", optional = true }
 narf-kernel-test  = { path = "../../../verification/kernel-test", optional = true }

@@ -839,6 +839,11 @@ pub enum CardDetectAction {
 /// (the `RtsxTransport` pattern from the sibling RTSX driver), so
 /// the whole identify → publish conversation runs without silicon.
 pub trait SdhciTransport: Send + Sync + core::fmt::Debug {
+    /// The core programmed the SD clock to `hz` (0 = unknown).
+    /// Front-ends with a write delay tied to the SD clock
+    /// (`sdhci_iproc_writel`'s four-clock delay at identification
+    /// speed) track it here; plain apertures ignore it.
+    fn clock_changed(&self, _hz: u32) {}
     /// Read the 8-bit register at BAR0 `offset`.
     fn read8(&self, offset: u64) -> u8;
     /// Read the 16-bit register at BAR0 `offset`.
@@ -912,6 +917,13 @@ pub struct Sdhci {
     /// loop (each block issues polled commands with 100 ms–1 s
     /// deadlines; the aggregate hold scales with the block count).
     req_gate: AtomicBool,
+    /// `broken-cd` (Pi 4 EMMC2): no card-detect pin, so the slot
+    /// counts as populated and identification decides.
+    broken_cd: bool,
+    /// DT hosts stay PIO until `dma-ranges` allocation exists
+    /// (see `dt`): DMA buffers could land outside the window the
+    /// host can reach and corrupt silently.
+    pio_only: bool,
 }
 
 impl core::fmt::Debug for Sdhci {
@@ -948,15 +960,6 @@ impl Sdhci {
     ) -> Result<Self, SdhciError> {
         // SAFETY: caller-asserted.
         let mmio = unsafe { map_bar(device, 0) }.map_err(|_| SdhciError::BarMapFailed)?;
-        let me = Sdhci {
-            io: alloc::sync::Arc::new(MmioTransport { region: mmio }),
-            card: IrqSafeSpinLock::new(None),
-            path: IrqSafeSpinLock::new(DataPath::identification()),
-            dma: IrqSafeSpinLock::new(None),
-            emmc: IrqSafeSpinLock::new(None),
-            emmc_access: IrqSafeSpinLock::new(0),
-            req_gate: AtomicBool::new(false),
-        };
 
         // AMD FCH SDHCI quirk: on Renoir / Phoenix / older FCH parts
         // (1022:7906 / 1022:1611 / 1022:1612 / 1022:14CC / 1022:14E7
@@ -986,6 +989,33 @@ impl Sdhci {
                 );
             }
         }
+
+        Self::bring_up_transport(
+            alloc::sync::Arc::new(MmioTransport { region: mmio }),
+            false,
+            false,
+        )
+    }
+
+    /// Bring up over an already-mapped register window: the DT
+    /// platform probe's entry (`dt`), sharing every step after the
+    /// PCI-specific BAR map and AMD pre-reset cycle above.
+    pub fn bring_up_transport(
+        io: alloc::sync::Arc<dyn SdhciTransport>,
+        broken_cd: bool,
+        pio_only: bool,
+    ) -> Result<Self, SdhciError> {
+        let me = Sdhci {
+            io,
+            card: IrqSafeSpinLock::new(None),
+            path: IrqSafeSpinLock::new(DataPath::identification()),
+            dma: IrqSafeSpinLock::new(None),
+            emmc: IrqSafeSpinLock::new(None),
+            emmc_access: IrqSafeSpinLock::new(0),
+            req_gate: AtomicBool::new(false),
+            broken_cd,
+            pio_only,
+        };
 
         // 1. Software reset — Reset All (§3.6).
         me.io.write8(REG_SOFT_RESET, SRST_ALL);
@@ -1026,7 +1056,7 @@ impl Sdhci {
         //    Power and the init clock stay up across the empty slot
         //    (powering the slot down is #839 PM policy, not detect).
         let pstate = me.io.read32(REG_PRESENT_STATE);
-        if pstate & PSTATE_CARD_INSERTED != 0 {
+        if me.broken_cd || pstate & PSTATE_CARD_INSERTED != 0 {
             // 7. Run the identification sequence: SD first, eMMC when
             // the card does not answer APP_CMD. A failure here
             // leaves the slot empty for the card-detect poll to
@@ -1329,6 +1359,14 @@ impl Sdhci {
         );
         let v = self.io.read16(REG_CLOCK_CONTROL);
         self.io.write16(REG_CLOCK_CONTROL, v | CLK_SD_EN);
+        // Front-end write-delay tracking: the programmed rate when
+        // known, else the identification-speed ceiling the legacy
+        // divider targets.
+        self.io.clock_changed(if actual != 0 {
+            actual
+        } else {
+            target_hz.min(400_000)
+        });
         if stable {
             Ok(actual)
         } else {
@@ -1845,7 +1883,7 @@ impl Sdhci {
         // 4. DMA admission: ADMA preferred, SDMA, else PIO.
         // Guarded by `is_none` so a recovery re-negotiation never
         // admits a second engine over the first.
-        if self.dma.lock().is_none() {
+        if !self.pio_only && self.dma.lock().is_none() {
             if let Some(mode) = select_dma_mode(spec_version, caps) {
                 match DmaEngine::new(mode) {
                     Ok(engine) => {
@@ -2437,6 +2475,9 @@ impl Sdhci {
     /// would never identify; that is a quirk to handle when real
     /// hardware shows it, as the AMD reset quirk in `bring_up`.
     pub fn card_inserted(&self) -> bool {
+        if self.broken_cd {
+            return true;
+        }
         let pstate = self.io.read32(REG_PRESENT_STATE);
         pstate & (PSTATE_CARD_INSERTED | PSTATE_CARD_STATE_STABLE)
             == (PSTATE_CARD_INSERTED | PSTATE_CARD_STATE_STABLE)
@@ -2857,6 +2898,8 @@ pub fn __install_for_test(transport: alloc::sync::Arc<dyn SdhciTransport>) {
         emmc: IrqSafeSpinLock::new(None),
         emmc_access: IrqSafeSpinLock::new(0),
         req_gate: AtomicBool::new(false),
+        broken_cd: false,
+        pio_only: false,
     });
 }
 
@@ -2881,3 +2924,7 @@ mod fixture_tests;
 /// gating (#839). The logic lives here so the data-path / init
 /// regions of this file stay untouched by the PM lane.
 pub mod pm;
+
+/// Devicetree platform probe (`brcm,bcm2711-emmc2` /
+/// `brcm,bcm2835-sdhci`, Raspberry Pi SD-card root).
+pub mod dt;

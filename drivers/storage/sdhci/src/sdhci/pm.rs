@@ -206,8 +206,9 @@ fn reinit_and_identify(ctrl: &Sdhci) -> Result<SdCard, SdhciError> {
     ctrl.io.write16(REG_NORMAL_INT_EN, 0xFFFF);
     ctrl.io.write16(REG_ERROR_INT_EN, 0xFFFF);
 
-    // 6. Card-present check.
-    if ctrl.io.read32(REG_PRESENT_STATE) & PSTATE_CARD_INSERTED == 0 {
+    // 6. Card-present check (`broken-cd` slots have no pin).
+    ctrl.io.clock_changed(400_000);
+    if !ctrl.broken_cd && ctrl.io.read32(REG_PRESENT_STATE) & PSTATE_CARD_INSERTED == 0 {
         return Err(SdhciError::NoCard);
     }
 
