@@ -184,9 +184,10 @@ fn map_smbus_error(e: SmbusError) -> TransportError {
     match e {
         SmbusError::Timeout | SmbusError::Busy => TransportError::Timeout,
         SmbusError::BarMissing => TransportError::NotReady,
-        SmbusError::DeviceError | SmbusError::BusError | SmbusError::Failed => {
-            TransportError::Protocol
-        }
+        SmbusError::DeviceError
+        | SmbusError::BusError
+        | SmbusError::Failed
+        | SmbusError::PecError => TransportError::Protocol,
     }
 }
 

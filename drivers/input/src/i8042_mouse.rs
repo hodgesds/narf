@@ -882,10 +882,15 @@ impl AlpsState {
     /// Record one completed valid packet (Linux
     /// `PSMOUSE_FULL_PACKET` in `psmouse_handle_byte`): the
     /// bad-byte count clears and a pending reconnect request
-    /// is cancelled — the pad resynced on its own.
+    /// is cancelled — the pad resynced on its own. The packet
+    /// counts toward [`narf_input::I8042_MOUSE_PACKET_COUNT`]
+    /// like every other protocol's full packet, which is also
+    /// how the resync poll ([`resync_with_transport`]) sees
+    /// that a polled ALPS packet landed.
     fn note_full_packet(&mut self) {
         self.out_of_sync_cnt = 0;
         self.reconnect_pending = false;
+        narf_input::I8042_MOUSE_PACKET_COUNT.fetch_add(1, Ordering::Relaxed);
     }
 
     fn reset(&mut self) {
@@ -2749,7 +2754,25 @@ pub fn __drop_stale_mouse_registration_for_test() {
 /// `psmouse_receive_byte`. A full packet must land for the poll
 /// to count. `false` when the device does not answer (a reset
 /// device answers short) or the packet is bad.
+///
+/// An active ALPS pad polls through Linux `alps_poll`
+/// ([`psmouse::alps_poll`]): the pass-through bracket on
+/// `ALPS_PASS` models, the first-byte check against the
+/// negotiated model, and the trackstick re-poll when the byte
+/// that lost sync looked like a trackstick packet. The polled
+/// packet is then fed like any other.
 fn poll_packet<T: Ps2Transport>(t: &mut T) -> bool {
+    if let Some(protocol) = alps_protocol() {
+        let badbyte = RECOVERY.lock().badbyte;
+        let mut packet = [0u8; 8];
+        if !psmouse::alps_poll(t, protocol, badbyte, &mut packet) {
+            return false;
+        }
+        for &byte in &packet[..protocol.packet_len()] {
+            feed_byte_inner(byte);
+        }
+        return true;
+    }
     if !t.send(psmouse::CMD_POLL) {
         return false;
     }

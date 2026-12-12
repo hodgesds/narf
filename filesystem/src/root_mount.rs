@@ -106,8 +106,9 @@ pub enum RootMountError {
     /// The driver factory failed superblock validation. Surfaces
     /// the driver's `FsError` so the boot log can explain why.
     FactoryFailed(FsType, FsError),
-    /// `root=<spec>` was given but no registered block device
-    /// matched. We refuse to silently mount a different volume.
+    /// `root=<spec>` (or, for the ESP mount, `narf.esp_rw=PARTUUID=`) was
+    /// given but no registered block device matched. We refuse to silently
+    /// mount a different volume.
     SelectorNoMatch,
     /// A selected LUKS container could not be opened by the installed boot
     /// credential provider or failed authenticated metadata/keyslot checks.
@@ -122,7 +123,8 @@ pub enum RootMountError {
     /// boot medium (see [`narf_block::disk_policy`]).
     BootOnly,
     /// `narf.disks=root-ro|root-rw` refused to designate the matched volume
-    /// as the root (wrong UUID form, identity mismatch, not btrfs, ...).
+    /// as the root (wrong UUID form, identity mismatch, not btrfs, ...), or
+    /// `narf.esp_rw=` the matched ESP (not FAT, duplicate PARTUUID, ...).
     Designate(narf_block::disk_policy::PolicyError),
 }
 
@@ -640,10 +642,18 @@ pub fn try_mount_root_with_options(
 /// on names such as `vblk0p1`, labels such as `EFI`, or this test VM's FAT
 /// volume UUID.  An ESP must also prove to be FAT before its registered
 /// factory is invoked.
+///
+/// Under `narf.disks=boot-only|root-ro`, `narf.esp_rw=PARTUUID=<uuid>` names
+/// the one ESP to mount (a self-update boot staging on the machine's own
+/// ESP): only the partition with that GPT unique GUID is considered, and
+/// [`narf_block::disk_policy::designate_esp`] makes exactly it writable
+/// before the FAT volume is built. No other ESP is mounted then; when none
+/// matches, [`RootMountError::SelectorNoMatch`].
 pub fn try_mount_efi_system_partition(
     authority: &narf_capabilities::Cap<crate::MountPoint, narf_capabilities::Grant>,
 ) -> Result<MountReport, RootMountError> {
-    let mut last_error = None;
+    let named = narf_block::disk_policy::esp_rw_partuuid_arg();
+    let mut last_error = named.map(|_| RootMountError::SelectorNoMatch);
     for entry in narf_block::block_devices() {
         if !entry
             .partition
@@ -652,9 +662,24 @@ pub fn try_mount_efi_system_partition(
         {
             continue;
         }
-        // `narf.disks=boot-only`: the machine's own ESP (e.g. the installed
-        // OS's) is never mounted; only the identified boot medium's is.
-        if !narf_block::disk_policy::automount_allowed(entry.name) {
+        if let Some(want) = named {
+            // `narf.esp_rw=PARTUUID=`: the named ESP only, made writable
+            // (and nothing else) before it is mounted.
+            let partuuid = entry
+                .partition
+                .as_ref()
+                .and_then(|meta| narf_block::partition::parse_uuid(&meta.partuuid));
+            if partuuid != Some(want) {
+                continue;
+            }
+            if let Err(error) = narf_block::disk_policy::designate_esp(entry.name) {
+                last_error = Some(RootMountError::Designate(error));
+                continue;
+            }
+        } else if !narf_block::disk_policy::automount_allowed(entry.name) {
+            // `narf.disks=boot-only`: the machine's own ESP (e.g. the
+            // installed OS's) is never mounted; only the identified boot
+            // medium's is.
             last_error = Some(RootMountError::BootOnly);
             continue;
         }

@@ -38,10 +38,10 @@ pub mod amd_pmc_quirks;
 #[cfg(target_arch = "x86_64")]
 pub mod amd_pmf;
 pub mod amd_smu;
-/// Battery / lid / buttons all consume the EC's platform-event
-/// feed. On aarch64 the equivalent path goes through SoC-specific
-/// PMIC drivers (not yet ported) — gate these on x86_64 too.
-#[cfg(target_arch = "x86_64")]
+/// ACPI battery (`PNP0C0A`, `MSHW0146`), built on every
+/// architecture as Linux's `drivers/acpi/battery.c` is wherever ACPI
+/// is: an ACPI aarch64 laptop binds its batteries, a devicetree-only
+/// board has none and binds nothing.
 pub mod battery;
 /// Vendor battery charge-control hooks (`battery_hook_register` users).
 #[cfg(target_arch = "x86_64")]
@@ -314,7 +314,6 @@ pub fn register_initcalls() {
             InitResult::NotPresent
         }
     });
-    #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "acpi-battery", || {
         battery::init();
         InitResult::Ok

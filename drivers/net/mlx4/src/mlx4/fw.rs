@@ -86,6 +86,8 @@ pub struct DevCap {
     pub num_ports: u8,
     /// Both VEP_UC_STEER and VEP_MC_STEER, as required by Linux B0 steering.
     pub b0_steering: bool,
+    /// Ethernet LSO support checked by Linux mlx4_en (en_main.c).
+    pub eth_lso: bool,
     pub log2_rsvd_srqs: u8,
     pub srqc_entry_sz: u16,
     pub reserved_pds: u8,
@@ -179,6 +181,7 @@ pub struct DevCap {
 /// | 0x92   | —    | dmpt_entry_sz     |
 pub fn decode_query_dev_cap(mb: &[u8]) -> DevCap {
     DevCap {
+        eth_lso: get_be32(mb, 0x44) & (1 << 15) != 0,
         b0_steering: get_be32(mb, 0x40) & 0x600 == 0x600,
         log2_rsvd_srqs: get_u8(mb, 0x14) >> 4,
         srqc_entry_sz: get_be16(mb, 0x8c),

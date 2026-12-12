@@ -2045,6 +2045,7 @@ fn rp_reset(policy: Option<crate::disk_policy::DiskPolicy>, root: Option<Option<
     crate::disk_policy::__reset_root_for_test();
     crate::disk_policy::__set_policy_for_test(policy);
     crate::disk_policy::__set_root_arg_for_test(root);
+    crate::disk_policy::__set_esp_rw_arg_for_test(None);
 }
 
 const RP_ESP_UUID: &str = "90c2cdfe-6315-4ddd-9422-478b62b7f0fe";
@@ -2242,6 +2243,176 @@ kernel_test_in!(
     "block/disk_policy",
     smoke_block_disk_policy_esp_refuses_unverified_candidates
 );
+
+/// `narf.esp_rw=PARTUUID=<uuid>` under `boot-only` and `root-ro`: exactly the
+/// named ESP becomes writable, with no root designated — not its disk, not
+/// its sibling partition, not another disk or that disk's ESP — and it is
+/// never offered to the root walk. Removal, same-name replacement, or a
+/// second device carrying the PARTUUID revokes a held handle for the rest
+/// of the boot.
+fn smoke_block_disk_policy_esp_rw_names_one_esp() -> TestResult {
+    use crate::disk_policy::{self, DiskPolicy, PolicyError};
+    let names = [
+        "ew-diskp1",
+        "ew-diskp2",
+        "ew-disk",
+        "ew-otherp1",
+        "ew-otherp2",
+        "ew-otherp3",
+        "ew-other",
+    ];
+    let arg = alloc::format!("PARTUUID={RP_ESP_UUID}");
+    for (policy, cause) in [
+        (DiskPolicy::BootOnly, 0),
+        (DiskPolicy::BootOnly, 1),
+        (DiskPolicy::BootOnly, 2),
+        (DiskPolicy::RootRo, 0),
+    ] {
+        rp_reset(Some(policy), Some(None));
+        disk_policy::__set_esp_rw_arg_for_test(Some(Some(arg.as_str())));
+        let bytes = rp_register_disk("ew-disk", "ew-diskp1", "ew-diskp2", RP_ROOT_UUID);
+        rp_esp("ew-disk", "ew-diskp1", bytes.clone(), RP_ESP_UUID);
+        let other = rp_register_disk("ew-other", "ew-otherp1", "ew-otherp2", RP_OTHER_UUID);
+        rp_esp("ew-other", "ew-otherp1", other.clone(), RP_OTHER_UUID);
+        let result = (|| {
+            if rp_writes("ew-diskp1") {
+                return Err("ESP writable before narf.esp_rw= designation");
+            }
+            if disk_policy::designate_esp("ew-otherp1") != Err(PolicyError::UuidMismatch) {
+                return Err("an ESP narf.esp_rw= does not name was designated");
+            }
+            disk_policy::designate_esp("ew-diskp1")
+                .map_err(|_| "the ESP narf.esp_rw= names was refused")?;
+            if disk_policy::designate_esp("ew-diskp1").is_err() {
+                return Err("designating the named ESP again must succeed");
+            }
+            let held = crate::find_block_device("ew-diskp1").ok_or("missing ESP")?;
+            if held.is_read_only()
+                || !rp_writes("ew-diskp1")
+                || !disk_policy::write_allowed("ew-diskp1")
+            {
+                return Err("the ESP narf.esp_rw= names must be writable");
+            }
+            for protected in [
+                "ew-disk",
+                "ew-diskp2",
+                "ew-other",
+                "ew-otherp1",
+                "ew-otherp2",
+            ] {
+                if rp_writes(protected) || disk_policy::write_allowed(protected) {
+                    return Err("narf.esp_rw= permission escaped the named ESP");
+                }
+            }
+            if disk_policy::automount_allowed("ew-diskp1") || disk_policy::root_writable() {
+                return Err("narf.esp_rw= must not admit the ESP to the root walk");
+            }
+            match cause {
+                0 => crate::unregister_block_device("ew-diskp1"),
+                1 => rp_esp("ew-disk", "ew-diskp1", bytes.clone(), RP_ESP_UUID),
+                _ => rp_esp("ew-other", "ew-otherp3", other.clone(), RP_ESP_UUID),
+            }
+            if !held.is_read_only() || held.write(1, 1, &[0; 512]).is_ok() || rp_writes("ew-diskp1")
+            {
+                return Err("revoked narf.esp_rw= ESP handle still permits writes");
+            }
+            if disk_policy::designate_esp("ew-diskp1") != Err(PolicyError::Revoked) {
+                return Err("a revoked narf.esp_rw= designation must stay revoked");
+            }
+            Ok(())
+        })();
+        let finished = rp_finish(&names, result);
+        if !matches!(finished, TestResult::Pass) {
+            return finished;
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "block/disk_policy",
+    smoke_block_disk_policy_esp_rw_names_one_esp
+);
+
+/// `narf.esp_rw=` grants nothing under `all` / `root-rw`, when absent or
+/// malformed, for a partition that is not a FAT GPT ESP, for a PARTUUID two
+/// devices carry, or for a whole disk; and the policy banner says so.
+fn smoke_block_disk_policy_esp_rw_refusals() -> TestResult {
+    use crate::disk_policy::{self, esp_rw_note, DiskPolicy, PolicyError};
+    let names = [
+        "ex-diskp1",
+        "ex-diskp2",
+        "ex-disk",
+        "ex-otherp1",
+        "ex-otherp2",
+        "ex-other",
+    ];
+    let good = alloc::format!("PARTUUID={RP_ESP_UUID}");
+    let wrong_key = alloc::format!("UUID={RP_ESP_UUID}");
+    let notes = esp_rw_note(DiskPolicy::BootOnly, Some(good.as_str()))
+        .is_some_and(|n| n.contains("PARTUUID"))
+        && esp_rw_note(DiskPolicy::RootRw, Some(good.as_str()))
+            .is_some_and(|n| n.contains("ignored"))
+        && esp_rw_note(DiskPolicy::RootRo, Some("PARTUUID=6D89-28C5"))
+            .is_some_and(|n| n.contains("not understood"))
+        && esp_rw_note(DiskPolicy::BootOnly, None).is_none();
+    if !notes {
+        return TestResult::Fail("the policy banner must state what narf.esp_rw= grants");
+    }
+    for refusal in 0..10 {
+        let policy = match refusal {
+            0 => DiskPolicy::All,
+            1 => DiskPolicy::RootRw,
+            _ => DiskPolicy::BootOnly,
+        };
+        let arg: Option<&str> = match refusal {
+            2 => None,
+            3 => Some("PARTUUID=6D89-28C5"),
+            4 => Some("PARTUUID=00000000-0000-0000-0000-000000000000"),
+            5 => Some(wrong_key.as_str()),
+            _ => Some(good.as_str()),
+        };
+        rp_reset(Some(policy), Some(None));
+        disk_policy::__set_esp_rw_arg_for_test(Some(arg));
+        let bytes = rp_register_disk("ex-disk", "ex-diskp1", "ex-diskp2", RP_ROOT_UUID);
+        if refusal == 6 {
+            rp_fat_partition(
+                "ex-disk",
+                "ex-diskp1",
+                bytes.clone(),
+                RP_ESP_UUID,
+                "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+            );
+        } else {
+            rp_esp("ex-disk", "ex-diskp1", bytes.clone(), RP_ESP_UUID);
+        }
+        let other = rp_register_disk("ex-other", "ex-otherp1", "ex-otherp2", RP_OTHER_UUID);
+        if refusal == 7 {
+            bytes.lock()[RP_ESP.0 as usize * 512..(RP_ESP.0 as usize + 1) * 512].fill(0);
+        }
+        if refusal == 8 {
+            rp_esp("ex-other", "ex-otherp1", other, RP_ESP_UUID);
+        }
+        let (name, want) = match refusal {
+            0..=5 => ("ex-diskp1", PolicyError::NoEspArg),
+            6 | 7 => ("ex-diskp1", PolicyError::NotAnEsp),
+            8 => ("ex-diskp1", PolicyError::Ambiguous),
+            _ => ("ex-disk", PolicyError::NotAPartition),
+        };
+        let result = if disk_policy::designate_esp(name) != Err(want) {
+            Err("narf.esp_rw= designation must refuse this candidate")
+        } else if refusal != 0 && (rp_writes("ex-diskp1") || rp_writes("ex-disk")) {
+            Err("a refused narf.esp_rw= candidate is writable")
+        } else {
+            Ok(())
+        };
+        let finished = rp_finish(&names, result);
+        if !matches!(finished, TestResult::Pass) {
+            return finished;
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("block/disk_policy", smoke_block_disk_policy_esp_rw_refusals);
 
 fn rp_writes(name: &str) -> bool {
     let Some(dev) = crate::registry::find_block_device(name) else {

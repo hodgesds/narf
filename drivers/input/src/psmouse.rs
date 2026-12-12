@@ -38,7 +38,8 @@
 //!   (`intellimouse_detect`, `im_explorer_detect`, `psmouse_process_byte`).
 //! * Synaptics / ALPS touchpad *detection* — the magic knocks from
 //!   Linux `synaptics_detect` (`drivers/input/mouse/synaptics.c`) and
-//!   `Documentation/input/alps.txt` ("E6 report" / "E7 report").
+//!   `Documentation/input/alps.txt` ("E6 report" / "E7 report",
+//!   sent as Linux `alps_rpt_cmd` does: `E8-00` + 3 repeats + `E9`).
 //!   A detected pad keeps working in relative mode (all three vendors
 //!   emulate a standard PS/2 mouse until told otherwise).
 //! * ALPS absolute-mode *enablement* — [`alps_enable_absolute`]
@@ -183,7 +184,9 @@
 //!   + `input_mt_new_trkid` (`TRKID_MAX` = 0xffff).
 //! * Linux `Documentation/input/alps.txt` — "E6 report"
 //!   (`E8-E6-E6-E6-E9` → `00-00-0A` or `00-00-64`) and "E7 report"
-//!   (`E8-E7-E7-E7-E9` → model signature, `0x73...` for v3/v4).
+//!   (`E8-E7-E7-E7-E9` → model signature, `0x73...` for v3/v4);
+//!   the doc omits the `SETRES` argument, which `alps_rpt_cmd`
+//!   sends as `0x00` (`E8-00-E6-E6-E6-E9`).
 //! * Synaptics TouchPad Interfacing Guide, 2nd ed. — §2.3 absolute
 //!   packet contents, §2.4 queries, §2.5 mode byte (Fig 2-14/2-15),
 //!   §3.5.1 information queries, §3.5.2 mode setting sequence
@@ -1354,6 +1357,18 @@ pub fn alps_enable_absolute<T: Ps2Transport>(t: &mut T) -> Result<AlpsInfo, Alps
     Ok(AlpsInfo { protocol, dev_id })
 }
 
+/// ALPS resync poll (Linux `alps_poll`) over a [`Ps2Transport`]:
+/// see [`alps::poll`]. `badbyte` is the first byte of the
+/// partial packet that lost sync.
+pub(crate) fn alps_poll<T: Ps2Transport>(
+    t: &mut T,
+    protocol: AlpsProtocol,
+    badbyte: u8,
+    packet: &mut [u8; 8],
+) -> bool {
+    alps::poll(&mut AlpsTransportAdapter(t), protocol, badbyte, packet)
+}
+
 /// Secondary-ID command supported by IBM and compatible pointing sticks.
 pub const CMD_TRACKPOINT_ID: u8 = 0xE1;
 
@@ -1844,41 +1859,30 @@ pub fn synaptics_enable_absolute_with_quirks<T: Ps2Transport>(
     Ok(hw)
 }
 
-/// ALPS "E6 report" (Linux `Documentation/input/alps.txt`): wire
-/// bytes `E8-E6-E6-E6-E9`, i.e. `SETRES(0xE6)`, `SETSCALE11`,
-/// `SETSCALE11`, `GETINFO`. An ALPS pad answers `00-00-0A` or
+/// ALPS "E6 report" (Linux `alps_identify` / `alps_rpt_cmd`):
+/// wire bytes `E8-00-E6-E6-E6-E9`, i.e. `SETRES(0)`,
+/// `SETSCALE11` three times, `GETINFO` — the same report
+/// [`alps::e6_report`] sends. An ALPS pad answers `00-00-0A` or
 /// `00-00-64` (bits 0-2 of the first byte are 1 when buttons are
 /// pressed, so only the top five bits must be zero).
 fn alps_e6_report<T: Ps2Transport>(t: &mut T) -> bool {
-    let _ = t.send_param(CMD_SET_RES, 0xE6);
-    let _ = t.send(CMD_SET_SCALE11);
-    let _ = t.send(CMD_SET_SCALE11);
-    if !t.send(CMD_GET_INFO) {
-        return false;
+    match alps::e6_report(&mut AlpsTransportAdapter(t)) {
+        Some(resp) => alps::e6_report_valid(&resp),
+        None => false,
     }
-    let mut resp = [0u8; 3];
-    if !t.recv_exact(&mut resp) {
-        return false;
-    }
-    resp[0] & 0xF8 == 0 && resp[1] == 0x00 && (resp[2] == 0x0A || resp[2] == 0x64)
 }
 
-/// ALPS "E7 report" (`alps.txt`): wire bytes `E8-E7-E7-E7-E9`,
-/// i.e. `SETRES(0xE7)`, `SETSCALE21`, `SETSCALE21`, `GETINFO`.
-/// The reply is the model signature; v3/v4 pads answer `73-02-64`,
-/// newer pads `73-03-50` / `73-03-0A` — all start with `0x73`.
+/// ALPS "E7 report" (Linux `alps_identify` / `alps_rpt_cmd`):
+/// wire bytes `E8-00-E7-E7-E7-E9`, i.e. `SETRES(0)`,
+/// `SETSCALE21` three times, `GETINFO` ([`alps::e7_report`]).
+/// The reply is the model signature; v3/v4 pads answer
+/// `73-02-64`, newer pads `73-03-50` / `73-03-0A` — all start
+/// with `0x73`.
 fn alps_e7_report<T: Ps2Transport>(t: &mut T) -> bool {
-    let _ = t.send_param(CMD_SET_RES, 0xE7);
-    let _ = t.send(CMD_SET_SCALE21);
-    let _ = t.send(CMD_SET_SCALE21);
-    if !t.send(CMD_GET_INFO) {
-        return false;
+    match alps::e7_report(&mut AlpsTransportAdapter(t)) {
+        Some(resp) => resp[0] == ALPS_SIGNATURE_PREFIX,
+        None => false,
     }
-    let mut resp = [0u8; 3];
-    if !t.recv_exact(&mut resp) {
-        return false;
-    }
-    resp[0] == ALPS_SIGNATURE_PREFIX
 }
 
 fn detect_alps<T: Ps2Transport>(t: &mut T) -> bool {

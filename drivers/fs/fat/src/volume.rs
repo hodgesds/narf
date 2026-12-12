@@ -899,7 +899,8 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
 
 impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
     /// Root policies keep FAT read-only except the root disk's verified ESP
-    /// under `root-rw`. ESP designation precedes mounting. Report the state so
+    /// under `root-rw` and a `narf.esp_rw=` ESP under `root-ro`. ESP
+    /// designation precedes mounting. Report the state so
     /// the VFS refuses protected writes with EROFS. (Under `boot-only`
     /// the boot medium becomes writable once identified, so the mount-time
     /// answer would go stale; the block layer guard covers that case.)
