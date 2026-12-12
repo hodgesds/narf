@@ -1116,8 +1116,8 @@ impl PowerSource for SbsPowerSource {
     /// from the read succeeding and reports an absent pack as having no
     /// data (`acpi_battery_get_property`), never its last reading.
     fn capacity_percent(&self) -> u8 {
-        self.live_status()
-            .map_or(0, |st| st.relative_state_of_charge)
+        self.with_status(|st, _| st.relative_state_of_charge)
+            .unwrap_or(0)
     }
 
     fn is_charging(&self) -> bool {
