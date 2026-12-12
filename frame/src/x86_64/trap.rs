@@ -1855,15 +1855,22 @@ fn observe_trap_entry_ac() {
 pub extern "C" fn rust_trap_handler(frame: &mut TrapFrame) {
     #[cfg(feature = "kernel-test")]
     observe_trap_entry_ac();
+    if user_irq_entry(frame.cs, frame.vector) {
+        // SAFETY: an interrupt gate masked IRQs; nothing has switched the
+        // task since it left user mode.
+        unsafe { narf_scheduler::rseq::note_user_irq() };
+    }
     dispatch_trap(frame);
     if scheduler_user_return_allowed(frame.cs, frame.vector) {
         if frame.vector == 128 {
             // SAFETY: the int80 handler has completed on the task stack.
             unsafe { narf_scheduler::stackful::maybe_resched_syscall_exit() };
         }
+        let mut ctx = X86TrapContext::from_int80(frame);
         // SAFETY: dispatch dropped IRQ guards and returned to the task stack;
-        // common_trap keeps IRQs masked until its atomic return to user mode.
-        unsafe { narf_scheduler::stackful::finish_user_return() };
+        // it returns with IRQs masked, and common_trap keeps them so until its
+        // atomic return to user mode through `frame`.
+        unsafe { narf_userspace::rseq::exit_to_user_mode(&mut ctx) };
     }
 }
 
@@ -1903,6 +1910,14 @@ fn sanitize_user_ss(frame: &mut TrapFrame) {
 /// In particular, NMI handling is not an ordinary interrupt-exit boundary.
 const fn scheduler_user_return_allowed(cs: u64, vector: u64) -> bool {
     cs & 3 == 3 && !matches!(vector, 2 | 8 | 18 | 29)
+}
+
+/// An interrupt or exception from user mode whose return does the
+/// return-to-user work: Linux `irqentry_enter_from_user_mode`, which notes
+/// it for rseq (`rseq_note_user_irq_entry`). The `int 0x80` gate is a system
+/// call, and NMIs do not count.
+const fn user_irq_entry(cs: u64, vector: u64) -> bool {
+    scheduler_user_return_allowed(cs, vector) && vector != 128
 }
 
 fn dispatch_trap(frame: &mut TrapFrame) {
@@ -3252,6 +3267,9 @@ impl<'a> TrapContext for X86TrapContext<'a> {
         } else {
             (self.frame.rip, self.frame.rax)
         };
+        // `setup_rt_frame` → `rseq_signal_deliver`: an interrupted critical
+        // section resumes at its abort handler after the signal.
+        let saved_rip = narf_userspace::rseq::signal_frame_ip(saved_rip);
 
         if want_siginfo || force_rt {
             // rt_sigframe path: [pretcode][ucontext][siginfo] + xstate above.

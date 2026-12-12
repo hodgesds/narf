@@ -9738,7 +9738,7 @@ fn numa_node_count() -> u32 {
 }
 
 #[inline]
-fn numa_node_for_cpu(cpu: u32) -> u32 {
+pub(crate) fn numa_node_for_cpu(cpu: u32) -> u32 {
     // SAFETY: narf-frame provides the `#[no_mangle]` definition.
     unsafe { narf_cpu_to_node(cpu) }
 }
@@ -13825,6 +13825,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     prctl_fork(parent_pid, child_tid.raw());
     // `copy_seccomp`: every child shares its parent's filter chain.
     crate::seccomp::fork(parent_pid, child_tid.raw());
+    // `rseq_fork`: CLONE_VM unregisters the child, anything else copies.
+    crate::rseq::fork(parent_pid, child_tid.raw(), share_vm);
     // `copy_process` duplicates the task mempolicy for EVERY child
     // (`kernel/fork.c:2156`) — no CLONE_ flag guards it, so a thread
     // inherits it exactly as a forked process does. The interleave cursor

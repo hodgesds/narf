@@ -922,6 +922,9 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             AuxEntry::Hwcap(hwcap),
             AuxEntry::Hwcap2(hwcap2),
             AuxEntry::MinSigStkSz(crate::handlers::MIN_SIGSTKSZ),
+            // `create_elf_tables` under CONFIG_RSEQ: what `rseq(2)` accepts.
+            AuxEntry::RseqFeatureSize(u64::from(crate::rseq::RSEQ_FEATURE_SIZE)),
+            AuxEntry::RseqAlign(u64::from(crate::rseq::RSEQ_ALIGN)),
             AuxEntry::Uid(0),
             AuxEntry::Euid(0),
             AuxEntry::Gid(0),
@@ -1594,6 +1597,8 @@ fn aux_pair(e: &AuxEntry) -> (u32, u64) {
         AuxEntry::Clktck(v) => v,
         AuxEntry::Hwcap2(v) => v,
         AuxEntry::MinSigStkSz(v) => v,
+        AuxEntry::RseqFeatureSize(v) => v,
+        AuxEntry::RseqAlign(v) => v,
     };
     (key, val)
 }
