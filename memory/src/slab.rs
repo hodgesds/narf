@@ -2039,7 +2039,7 @@ fn ensure_slab_shrinker_registered() {
 ///   * size classes, via each class's `grown` BLOCK counter converted to
 ///     whole frames by that class's blocks-per-frame ratio. `grown` is
 ///     current occupancy rather than a lifetime total — the shrinker
-///     decrements it in `detach_class_frames` — so frames the heap gives
+///     decrements it in `detach_class_frames_keeping` — so frames the heap gives
 ///     BACK are reflected too, and a caller does not drift upward across a
 ///     reclaim.
 ///   * large allocations, via [`LARGE_FRAMES`]. `LARGE_IN_USE` cannot
@@ -2161,30 +2161,50 @@ pub fn reclaim_empty_frames_to_buddy(target_pages: usize) -> usize {
     })
 }
 
-/// Detach up to `max_pages` fully-free frames of class `c` into `frames`.
-/// The class lock is released before returning; no buddy/cgroup operation is
-/// performed while it is held. Returns a base-page count.
+/// Detach up to `max_pages` fully-free frames of class `c` into `frames`,
+/// leaving at least `keep_empty` tracked empty frames on the class. The class
+/// lock is released before returning; no buddy/cgroup operation is performed
+/// while it is held. Returns a base-page count.
+///
+/// The `keep_empty` bound is applied under the class lock, so concurrent
+/// maintenance drains on several CPUs cannot together overshoot the class's
+/// [`min_empty_frames`] cache (each reads the count it may release in the
+/// same critical section that releases it). A nonzero `keep_empty` also
+/// confines the pass to tracked frames.
 ///
 /// # Safety
 /// `c < N_CLASSES`; `frames` must be used to return every reported frame to
 /// the buddy exactly once. The central free list holds only this class's
 /// blocks.
-unsafe fn detach_class_frames(c: usize, max_pages: usize, frames: &mut [usize]) -> usize {
-    // SAFETY: forwarded caller contract.
-    unsafe { detach_class_frames_keeping(c, max_pages, frames, 0) }
-}
-
-/// [`detach_class_frames`], but leaving at least `keep_empty` tracked empty
-/// frames on the class. The bound is applied under the class lock, so
-/// concurrent maintenance drains on several CPUs cannot together overshoot
-/// the class's [`min_empty_frames`] cache (each reads the count it may
-/// release in the same critical section that releases it). A nonzero
-/// `keep_empty` also confines the pass to tracked frames.
-///
-/// # Safety
-/// As [`detach_class_frames`].
 unsafe fn detach_class_frames_keeping(
     c: usize,
+    max_pages: usize,
+    frames: &mut [usize],
+    keep_empty: usize,
+) -> usize {
+    let mut g = CLASSES[c].head.lock();
+    // SAFETY: forwarded caller contract; `g` is class `c`'s lock, held for
+    // the whole call and released before the caller frees any frame.
+    let detached_pages =
+        unsafe { detach_class_frames_locked(c, &mut g, max_pages, frames, keep_empty) };
+    drop(g);
+    detached_pages
+}
+
+/// [`detach_class_frames_keeping`] with class `c`'s lock already held by the
+/// caller, who passes the guarded central list as `central`. The `grown` and
+/// `central_free` decrements are published inside the caller's critical
+/// section. Every write to either counter is made under the class lock, so a
+/// caller that samples them on both sides of this call, without releasing
+/// the lock, observes exactly this detach's change.
+///
+/// # Safety
+/// As [`detach_class_frames_keeping`], and `central` is class `c`'s central
+/// list, reached through its held lock guard. The caller must release that
+/// lock before returning the detached frames to the buddy.
+unsafe fn detach_class_frames_locked(
+    c: usize,
+    central: &mut CentralList,
     max_pages: usize,
     frames: &mut [usize],
     keep_empty: usize,
@@ -2196,17 +2216,16 @@ unsafe fn detach_class_frames_keeping(
     if n_blocks == 0 || limit == 0 {
         return 0;
     }
-    let mut g = class.head.lock();
     if keep_empty != 0 {
-        limit = limit.min(g.frames.counts().1.saturating_sub(keep_empty));
+        limit = limit.min(central.frames.counts().1.saturating_sub(keep_empty));
         if limit == 0 {
             return 0;
         }
     }
-    // SAFETY: class lock owns both central representations and the caller
-    // returns the detached frames after this function releases that lock.
+    // SAFETY: the caller holds the class lock, which owns both central
+    // representations, and returns the detached frames after releasing it.
     let detached_pages =
-        unsafe { g.detach_pages(c, &mut frames[..limit], SLAB_RECLAIM_SCAN_BLOCKS) };
+        unsafe { central.detach_pages(c, &mut frames[..limit], SLAB_RECLAIM_SCAN_BLOCKS) };
 
     class
         .central_free
@@ -2223,7 +2242,7 @@ unsafe fn detach_class_frames_keeping(
 ///
 /// # Safety
 /// Every address must name a distinct page-aligned direct-map frame detached
-/// by [`detach_class_frames`], and must be passed exactly once.
+/// by [`detach_class_frames_keeping`], and must be passed exactly once.
 unsafe fn free_detached_slab_frames(frames: &[usize]) {
     for &frame_base in frames {
         // SAFETY: the detacher proved this page has no allocated or magazine
@@ -2932,7 +2951,7 @@ kernel_test_in!(
 /// buddy/cgroup path: grow a class, detach exactly one frame, prove the lock is
 /// available, and only then free the detached frame.
 ///
-/// Determinism (#898): `detach_class_frames` is best-effort by contract — a
+/// Determinism (#898): `detach_class_frames_keeping` is best-effort by contract — a
 /// persistent per-class scan cursor plus the `SLAB_RECLAIM_SCAN_BLOCKS`
 /// latency bound mean a single call may legitimately return 0 when boot
 /// history left an un-completable candidate ahead of this scenario's frames,
@@ -2998,7 +3017,7 @@ fn smoke_slab_shrinker_detaches_before_free() -> narf_kernel_test::TestResult {
     };
 
     // Restore. First return any candidate blocks the scenario's scan is
-    // still holding to its queue — the same re-queue `detach_class_frames`
+    // still holding to its queue — the same re-queue `detach_class_frames_keeping`
     // performs when a snapshot drains — then merge the scenario's
     // leftover queue behind the parked queue and put the parked list
     // back. The parked scan cursor and its `remaining` snapshot count
@@ -3078,11 +3097,28 @@ fn slab_detaches_before_free_scenario(
         unsafe { dealloc(*p, layout) };
     }
 
-    let grown_before = CLASSES[c].grown.load(Ordering::Relaxed);
     let mut detached_frames = [0usize; 1];
-    // SAFETY: `c < N_CLASSES`; the central list holds only class `c`'s blocks,
-    // and the initialized detached prefix is returned exactly once below.
-    let detached = unsafe { detach_class_frames(c, 1, &mut detached_frames) };
+    // Detach and sample `grown` on both sides inside ONE class-lock critical
+    // section. Every `grown` write (grow's publish, a detach's decrement) is
+    // made under this lock, so the delta is exactly this detach's. Sampling
+    // across separate lock acquisitions was racy (#898): the frees above
+    // leave the class well past `min_empty_frames`, which arms the executor's
+    // `drain_over_watermark`, and another CPU's maintenance tick could detach
+    // more of the scenario's empty frames between the two samples, folding
+    // its pages into the delta. Reading `grown_after` only after
+    // `free_detached_slab_frames` also let a re-entrant allocation in the
+    // buddy/cgroup free path move it.
+    let (detached, grown_delta) = {
+        let mut g = CLASSES[c].head.lock();
+        let grown_before = CLASSES[c].grown.load(Ordering::Relaxed);
+        // SAFETY: `c < N_CLASSES`; `g` is class `c`'s held lock and the central
+        // list holds only class `c`'s blocks. The lock is released below before
+        // the initialized detached prefix is returned exactly once.
+        let detached = unsafe { detach_class_frames_locked(c, &mut g, 1, &mut detached_frames, 0) };
+        let grown_after = CLASSES[c].grown.load(Ordering::Relaxed);
+        drop(g);
+        (detached, grown_before.saturating_sub(grown_after))
+    };
     if detached != 1 {
         return TestResult::Fail("one-page detach budget did not reclaim exactly one page");
     }
@@ -3093,8 +3129,7 @@ fn slab_detaches_before_free_scenario(
     // SAFETY: the single initialized entry was detached above and has not yet
     // been freed.
     unsafe { free_detached_slab_frames(&detached_frames[..detached]) };
-    let grown_after = CLASSES[c].grown.load(Ordering::Relaxed);
-    if grown_before.saturating_sub(grown_after) != n_blocks {
+    if grown_delta != n_blocks {
         return TestResult::Fail("one reclaimed page used object rather than page accounting");
     }
     // The allocator must still hand out and take back a block cleanly.
@@ -3151,16 +3186,35 @@ fn smoke_slab_pagesize_detach_fast_path() -> narf_kernel_test::TestResult {
         unsafe { dealloc(*p, layout) };
     }
 
-    let grown_before = CLASSES[c].grown.load(Ordering::Relaxed);
-    let central_before = CLASSES[c].central_free.load(Ordering::Relaxed);
     const BATCH: usize = 4;
-    if central_before < BATCH {
-        return TestResult::Skip("fewer page-size blocks on the central list than the batch");
-    }
     let mut frames = [0usize; BATCH];
-    // SAFETY: `c < N_CLASSES`; the central list holds only class `c`'s blocks and
-    // the initialized detached prefix is returned exactly once below.
-    let detached = unsafe { detach_class_frames(c, BATCH, &mut frames) };
+    // Sample `grown`/`central_free`, check the batch is available, and detach
+    // in ONE class-lock critical section: every write to either counter is
+    // made under this lock, so the deltas are exactly this detach's. Sampled
+    // across separate lock acquisitions (#898), another CPU's
+    // `drain_over_watermark` tick could detach more of this class's empty
+    // frames in between and fold them into the deltas.
+    let (detached, grown_delta, central_delta) = {
+        let mut g = CLASSES[c].head.lock();
+        let grown_before = CLASSES[c].grown.load(Ordering::Relaxed);
+        let central_before = CLASSES[c].central_free.load(Ordering::Relaxed);
+        if central_before < BATCH {
+            drop(g);
+            return TestResult::Skip("fewer page-size blocks on the central list than the batch");
+        }
+        // SAFETY: `c < N_CLASSES`; `g` is class `c`'s held lock and the central
+        // list holds only class `c`'s blocks. The lock is released below before
+        // the initialized detached prefix is returned exactly once.
+        let detached = unsafe { detach_class_frames_locked(c, &mut g, BATCH, &mut frames, 0) };
+        let grown_after = CLASSES[c].grown.load(Ordering::Relaxed);
+        let central_after = CLASSES[c].central_free.load(Ordering::Relaxed);
+        drop(g);
+        (
+            detached,
+            grown_before.saturating_sub(grown_after),
+            central_before.saturating_sub(central_after),
+        )
+    };
     if detached != BATCH {
         return TestResult::Fail("page-size fast-path detach did not return the full batch");
     }
@@ -3178,14 +3232,12 @@ fn smoke_slab_pagesize_detach_fast_path() -> narf_kernel_test::TestResult {
             }
         }
     }
-    let grown_after = CLASSES[c].grown.load(Ordering::Relaxed);
-    let central_after = CLASSES[c].central_free.load(Ordering::Relaxed);
     // SAFETY: exactly the initialized detached prefix, returned once.
     unsafe { free_detached_slab_frames(&frames[..detached]) };
-    if grown_before.saturating_sub(grown_after) != detached {
+    if grown_delta != detached {
         return TestResult::Fail("grown not decremented by detached count");
     }
-    if central_before.saturating_sub(central_after) != detached {
+    if central_delta != detached {
         return TestResult::Fail("central_free not decremented by detached count");
     }
     TestResult::Pass
@@ -3195,7 +3247,7 @@ kernel_test_in!("memory", smoke_slab_pagesize_detach_fast_path);
 /// A two-page scan must make progress in both the 4 KiB and 2 KiB classes,
 /// rather than spending the whole target on the smallest-object class.
 ///
-/// Determinism (#2668): the same state-dependence as #898 — `detach_class_frames`
+/// Determinism (#2668): the same state-dependence as #898 — `detach_class_frames_keeping`
 /// is best-effort by contract (persistent per-class scan cursor plus the
 /// `SLAB_RECLAIM_SCAN_BLOCKS` latency bound), so one `slab_shrink(2)` call may
 /// legitimately free both pages from other classes when boot history left an
@@ -3309,7 +3361,7 @@ fn smoke_slab_shrinker_mixed_class_progress() -> narf_kernel_test::TestResult {
 /// Restore a class central list parked by a determinism wrapper (see the #900
 /// pattern in `smoke_slab_shrinker_detaches_before_free`): first return any
 /// candidate blocks the scenario's scan is still holding to its queue — the
-/// same re-queue `detach_class_frames` performs when a snapshot drains — then
+/// same re-queue `detach_class_frames_keeping` performs when a snapshot drains — then
 /// merge the scenario's leftover queue behind the parked queue and put the
 /// parked list back. The parked scan cursor and its `remaining` snapshot count
 /// are untouched: appended blocks join behind a snapshot exactly as ordinary

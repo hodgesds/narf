@@ -38,7 +38,8 @@ use narf_acpi::ac_adapter::AcAdapterState;
 use narf_acpi::battery::{BatteryInfo, BatteryState, BatteryStatus, BatteryTech, PowerUnit};
 use narf_aml::find_all_devices_by_hid;
 use narf_capabilities::{Cap, Invoke};
-use narf_power::battery::BatteryDevice;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::battery::{BatteryDevice, BatteryError};
 use narf_power::service::{self, PowerAction, StateProviders};
 use narf_power::sleep_request::{SleepRequestError, SleepState};
 
@@ -96,6 +97,13 @@ fn forward_sleep_request(state: SleepState) -> Result<(), SleepRequestError> {
     Ok(())
 }
 
+/// One control-method battery's last good fused reading, by namespace path.
+type LastGood = (alloc::string::String, (BatteryInfo, BatteryState));
+
+/// The last good reading of every control-method battery (#2745).
+static LAST_GOOD: IrqSafeSpinLock<alloc::vec::Vec<LastGood>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
 /// Take one inventory per snapshot. Only use SBS when the platform has
 /// no control-method battery nodes, not when a known pack failed a read.
 fn battery_snapshot() -> alloc::vec::Vec<(BatteryInfo, BatteryState)> {
@@ -105,9 +113,45 @@ fn battery_snapshot() -> alloc::vec::Vec<(BatteryInfo, BatteryState)> {
         .collect();
     read_battery_inventory(
         paths,
-        control_method_battery_snapshot,
+        |path| {
+            // Evaluate AML first; the cache lock only covers the merge.
+            let read = control_method_battery_snapshot(path.clone());
+            keep_last_good(&mut LAST_GOOD.lock(), path, read)
+        },
         crate::sbs::snapshots,
     )
+}
+
+/// Linux keeps a battery's last good state across a failed update:
+/// `acpi_battery_update` returns the error and leaves the old `_BIX` /
+/// `_BST` state in place (drivers/acpi/battery.c). Do the same for a
+/// transient failure ([`BatteryError::is_transient`], an EC timeout): the
+/// pack keeps its last good reading instead of dropping out of the
+/// snapshot for that poll. A removed battery (`NotPresent`) or a missing,
+/// broken or malformed method drops the cached reading, so a stale
+/// reading never outlives its battery or masks a firmware fault.
+fn keep_last_good<T: Clone>(
+    cache: &mut alloc::vec::Vec<(alloc::string::String, T)>,
+    path: alloc::string::String,
+    read: Result<T, BatteryError>,
+) -> Option<T> {
+    let slot = cache.iter().position(|(cached, _)| *cached == path);
+    match (read, slot) {
+        (Ok(reading), Some(index)) => {
+            cache[index].1 = reading.clone();
+            Some(reading)
+        }
+        (Ok(reading), None) => {
+            cache.push((path, reading.clone()));
+            Some(reading)
+        }
+        (Err(error), Some(index)) if error.is_transient() => Some(cache[index].1.clone()),
+        (Err(_), Some(index)) => {
+            cache.swap_remove(index);
+            None
+        }
+        (Err(_), None) => None,
+    }
 }
 
 fn read_battery_inventory<T>(
@@ -168,7 +212,8 @@ pub(crate) fn power_info_to_acpi_info(info: &narf_power::battery::BatteryInfo) -
     }
 }
 
-/// One present control-method battery's fused info + state, via the
+/// One present control-method battery's fused info + state, or why
+/// there is none (absent, timed out, missing / broken method), via the
 /// shared info path (`narf_power::battery::BatteryDevice::info`:
 /// `_BIX` first, `_BIF` fallback) and the live `_BST` read — the
 /// same path the sysfs bridge reads, so the snapshot and sysfs
@@ -187,14 +232,14 @@ pub(crate) fn power_info_to_acpi_info(info: &narf_power::battery::BatteryInfo) -
 /// #2727's scope.
 fn control_method_battery_snapshot(
     path: alloc::string::String,
-) -> Option<(BatteryInfo, BatteryState)> {
+) -> Result<(BatteryInfo, BatteryState), BatteryError> {
     let bat = BatteryDevice { path };
-    if !bat.present().ok()? {
-        return None;
+    if !bat.present()? {
+        return Err(BatteryError::NotPresent);
     }
-    let info = bat.info().ok()?;
-    let status = bat.status().ok()?;
-    Some((
+    let info = bat.info()?;
+    let status = bat.status()?;
+    Ok((
         power_info_to_acpi_info(&info),
         BatteryState {
             status: BatteryStatus(status.state.0 as u32),
@@ -205,11 +250,11 @@ fn control_method_battery_snapshot(
     ))
 }
 
-/// First AC adapter's live state (`_PSR`).
+/// First probed AC adapter's live state (`_PSR`).
 fn ac_snapshot() -> Option<AcAdapterState> {
     // Use the strict, full-width _PSR read used at probe. An invalid
     // method return is unknown, not a synthetic zero/offline reading.
-    let adapter = narf_power::ac::enumerate().into_iter().next()?;
+    let adapter = narf_power::ac::adapters().into_iter().next()?;
     Some(if adapter.present().ok()? {
         AcAdapterState::Online
     } else {
@@ -280,8 +325,53 @@ pub fn init() {
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod inventory_tests {
-    use super::read_battery_inventory;
+    use super::{keep_last_good, read_battery_inventory};
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_power::battery::BatteryError;
+
+    /// #2745: a transient `_BST` / `_BIX` / `_STA` failure (EC timeout)
+    /// used to drop the pack from the snapshot. It now keeps the last good
+    /// reading; a removed battery or a permanent fault drops it.
+    fn smoke_battery_snapshot_keeps_last_good_on_timeout() -> TestResult {
+        let mut cache = alloc::vec::Vec::new();
+        let bat0 = || alloc::string::String::from("\\_SB.BAT0");
+        if keep_last_good(&mut cache, bat0(), Err::<u8, _>(BatteryError::Timeout)).is_some() {
+            return TestResult::Fail("a timeout with nothing cached fabricated a reading");
+        }
+        if keep_last_good(&mut cache, bat0(), Ok(80)) != Some(80) {
+            return TestResult::Fail("a good reading was not reported");
+        }
+        if keep_last_good(&mut cache, bat0(), Err(BatteryError::Timeout)) != Some(80) {
+            return TestResult::Fail("an EC timeout dropped the last good reading");
+        }
+        if keep_last_good(&mut cache, "\\_SB.BAT1".into(), Err(BatteryError::Timeout)).is_some() {
+            return TestResult::Fail("one pack's reading leaked to another");
+        }
+        if keep_last_good(&mut cache, bat0(), Ok(79)) != Some(79)
+            || keep_last_good(&mut cache, bat0(), Err(BatteryError::Timeout)) != Some(79)
+        {
+            return TestResult::Fail("a newer good reading did not replace the cached one");
+        }
+        for error in [
+            BatteryError::NotPresent,
+            BatteryError::MethodMissing,
+            BatteryError::EvalFailed,
+            BatteryError::NotAPackage,
+            BatteryError::InvalidField,
+        ] {
+            keep_last_good(&mut cache, bat0(), Ok(79));
+            if keep_last_good(&mut cache, bat0(), Err(error)).is_some()
+                || keep_last_good(&mut cache, bat0(), Err(BatteryError::Timeout)).is_some()
+            {
+                return TestResult::Fail("a removed or broken battery kept a stale reading");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers-platform",
+        smoke_battery_snapshot_keeps_last_good_on_timeout
+    );
 
     fn smoke_control_method_battery_inventory() -> TestResult {
         let paths = || alloc::vec!["EC.BAT1".into(), "EC.BAT0".into()];

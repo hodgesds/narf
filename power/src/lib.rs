@@ -137,6 +137,8 @@ pub enum PowerSourceType {
 pub enum BatteryCapacityLevel {
     Unknown,
     Normal,
+    /// Measured capacity is at or below an enabled low threshold.
+    Low,
     Critical,
     Full,
 }
