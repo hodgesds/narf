@@ -72,10 +72,6 @@ const SET_SOFT_MAX: u32 = 0x1a; // linux: PPSMC_MSG_SetSoftMaxByFreq
 const MIN_DPM_FREQ: u32 = 0x1d; // linux: PPSMC_MSG_GetMinDpmFreq
 const MAX_DPM_FREQ: u32 = 0x1e; // linux: PPSMC_MSG_GetMaxDpmFreq
 const DPM_FREQ_BY_INDEX: u32 = 0x1f; // linux: PPSMC_MSG_GetDpmFreqByIndex
-                                     // Integration remainder: sent by `Engine::set_workload_mask`, first
-                                     // called when the GFX11 submitter wires the FULLSCREEN_3D hint in
-                                     // (fixture-tested; no live caller on this branch yet).
-#[allow(dead_code)]
 const SET_WORKLOAD_MASK: u32 = 0x24; // linux: PPSMC_MSG_SetWorkloadMask
 const SET_PPT_LIMIT: u32 = 0x32; // linux: PPSMC_MSG_SetPptLimit
 const GET_PPT_LIMIT: u32 = 0x33; // linux: PPSMC_MSG_GetPptLimit
@@ -844,12 +840,8 @@ impl<I: Io> Engine<I> {
     /// Linux sends on first GFX use
     /// (`amdgpu_gfx_profile_ring_begin_use`) and clears after a
     /// second idle. A clean PMFW rejection leaves the owner reusable;
-    /// a timeout is terminal. The live send waits for the GFX11
-    /// submitter; this is the retained sender it will call.
-    // Integration remainder: first called when the GFX11 submitter
-    // wires the FULLSCREEN_3D hint in (fixture-tested; no live
-    // caller on this branch yet).
-    #[allow(dead_code)]
+    /// a timeout is terminal. The GFX11 submitter calls it on first
+    /// GFX use and from its idle watch.
     async fn set_workload_mask(&mut self, mask: u32) -> Result<(), Error> {
         self.begin_runtime()?;
         let result = self.command(SET_WORKLOAD_MASK, mask).await.map(|_| ());
@@ -1075,10 +1067,6 @@ impl Smu {
     /// SMU13): `amdgpu_workload_profile::FULLSCREEN_3D_MASK` on first
     /// GFX use, `CLEAR_MASK` on idle. Rejection leaves the owner
     /// reusable.
-    // Integration remainder: first called when the GFX11 submitter
-    // wires the FULLSCREEN_3D hint in (fixture-tested; no live
-    // caller on this branch yet).
-    #[allow(dead_code)]
     pub(crate) async fn set_workload_mask(&mut self, mask: u32) -> Result<(), Error> {
         self.engine.set_workload_mask(mask).await
     }

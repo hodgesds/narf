@@ -754,7 +754,7 @@ fn gfx11_validate_refuses_bad_submissions() -> TestResult {
         va: 0x1000,
         dwords: 4,
         flags: 0,
-    }; MAX_IBS + 1];
+    }; MAX_IBS_GFX + 1];
     let zero = [Ib {
         va: 0x1000,
         dwords: 0,
@@ -862,8 +862,8 @@ fn gfx11_submitter_registers_and_answers_ring_for() -> TestResult {
             return TestResult::Fail("a non-GFX11 ring resolved");
         }
     }
-    if submitter.max_ibs(0) != MAX_IBS as u32
-        || submitter.max_ibs(1) != MAX_IBS as u32
+    if submitter.max_ibs(0) != MAX_IBS_GFX as u32
+        || submitter.max_ibs(1) != MAX_IBS_COMPUTE as u32
         || submitter.max_ibs(2) != 0
     {
         return TestResult::Fail("max_ibs is wrong");
@@ -1359,4 +1359,108 @@ fn gfx11_queued_job_hold_survives_ring_progress() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/gfx11-submit",
     gfx11_queued_job_hold_survives_ring_progress
+);
+
+/// Linux `amdgpu_ring_max_ibs` counts (192 GFX / 125 compute) are what
+/// RADV packs to; the worst-case frame at those counts — every
+/// optional packet, mem-sync on the first IB, a user fence, and (on
+/// compute) a GDS wave-id reset per IB — must still fit half the
+/// 2048-dword GC11 ring, so two hardware submissions in flight never
+/// overflow it.
+fn gfx11_max_ibs_frame_fits_half_the_gc11_ring() -> TestResult {
+    let lay = layout();
+    let hub = gfxhub_regs(Gfx11Die::Navi31);
+    let vm = VmRef {
+        vmid: 3,
+        page_table_base: 0x0001_2345_6789_abcd,
+        pasid: 5,
+        flush: true,
+        map_pasid: true,
+    };
+    for (gfx, count, ib_flags) in [
+        (true, MAX_IBS_GFX, uapi::AMDGPU_IB_FLAG_EMIT_MEM_SYNC),
+        (
+            false,
+            MAX_IBS_COMPUTE,
+            uapi::AMDGPU_IB_FLAG_EMIT_MEM_SYNC | uapi::AMDGPU_IB_FLAG_RESET_GDS_MAX_WAVE_ID,
+        ),
+    ] {
+        let mut ibs = alloc::vec![
+            Ib {
+                va: 0x1000,
+                dwords: 4,
+                flags: 0,
+            };
+            count
+        ];
+        ibs[0].flags = ib_flags;
+        if !gfx {
+            for ib in &mut ibs {
+                ib.flags |= uapi::AMDGPU_IB_FLAG_RESET_GDS_MAX_WAVE_ID;
+            }
+        }
+        let frame = Frame {
+            gfx,
+            engine: 0,
+            sync: Some((0xaaaa_0000, 7)),
+            flush: Some(vm),
+            pasid_map: Some((0x3, 5)),
+            vm_fence: Some((0xbbbb_0000, 9)),
+            vmid: 3,
+            context_switch: true,
+            gds_max_wave_id: Some(3071),
+            ibs: &ibs,
+            fence: 0xcccc_0000,
+            user_fence: Some((0xdddd_0000, 11)),
+            seq: 11,
+        };
+        let w = match encode_cp(&lay, &hub, &frame) {
+            Ok(w) => w,
+            Err(_) => return TestResult::Fail("a max-IB frame was refused"),
+        };
+        if w.len() > 1024 {
+            return TestResult::Fail("a max-IB frame overflows half the GC11 ring");
+        }
+        let ring = if gfx { Ring::Gfx } else { Ring::Compute };
+        if validate(ring, vm, &ibs).is_err() {
+            return TestResult::Fail("validate refused a Linux-count submission");
+        }
+    }
+    if max_ibs(Ring::GfxSecondary) != 0 {
+        return TestResult::Fail("the secondary ring takes no client IBs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx11-submit",
+    gfx11_max_ibs_frame_fits_half_the_gc11_ring
+);
+
+/// The FULLSCREEN_3D hint is Navi31-only: other GFX11 dies never touch
+/// the profile, and on Navi31 with no SMU installed the send is
+/// skipped and rolled back, so the next GFX submission retries it and
+/// no submission is ever failed by the hint.
+fn gfx11_workload_hint_is_navi31_only_and_rolls_back_without_smu() -> TestResult {
+    for die in [Gfx11Die::Navi32, Gfx11Die::Navi33, Gfx11Die::Phoenix] {
+        let backend = Arc::new(FixtureBackend::new());
+        let submitter = Navi31Submitter::new(0x9d31_0901, config(die), backend);
+        run(submitter.begin_gfx_workload());
+        if submitter.workload.lock().is_active() || submitter.workload.lock().generation() != 0 {
+            return TestResult::Fail("a non-Navi31 die touched the workload profile");
+        }
+    }
+    let backend = Arc::new(FixtureBackend::new());
+    let submitter = Navi31Submitter::new(0x9d31_0902, config(Gfx11Die::Navi31), backend);
+    run(submitter.begin_gfx_workload());
+    if submitter.workload.lock().is_active() || submitter.workload.lock().watch_running() {
+        return TestResult::Fail("a skipped send must roll the period back");
+    }
+    if submitter.workload.lock().generation() != 1 {
+        return TestResult::Fail("the submission must still bump the generation");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx11-submit",
+    gfx11_workload_hint_is_navi31_only_and_rolls_back_without_smu
 );

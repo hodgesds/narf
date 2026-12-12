@@ -307,10 +307,28 @@ pub fn ring_id(ip_type: u32, ip_instance: u32, ring: u32) -> Option<usize> {
 /// `amdgpu_sched_hw_submission` default: at most two submissions
 /// outstanding per ring.
 pub const HW_SUBMISSIONS: u32 = 2;
-/// Largest IB count per submission: the NARF bound Navi22 uses (Linux's
-/// `amdgpu_ring_max_ibs` allows 192 on GFX / 125 on compute; 16 frames
-/// stay far inside one ring half).
-pub const MAX_IBS: usize = 16;
+/// Largest IB count per submission, Linux's `amdgpu_ring_max_ibs`:
+/// 192 on GFX, 125 on compute — the counts Navi22 already reports.
+/// Mesa's RADV packs a submission's IBs up to the reported
+/// `AMDGPU_INFO_MAX_IBS`, so the old bound of 16 split one client
+/// submission into up to twelve CS ioctls, each paying its own HDP
+/// flush, fence and doorbell. The worst-case frame still fits half
+/// the GC11 ring (2048 dwords, two hardware submissions in flight):
+/// every optional packet plus 192 gfx IBs encodes to 852 dwords, and
+/// 125 compute IBs each resetting the GDS wave-id limit to 956 — both
+/// under 1024, as the fixture test proves against `encode_cp` itself.
+pub const MAX_IBS_GFX: usize = 192; // linux: amdgpu_ring_max_ibs(AMDGPU_RING_TYPE_GFX)
+pub const MAX_IBS_COMPUTE: usize = 125; // linux: amdgpu_ring_max_ibs(AMDGPU_RING_TYPE_COMPUTE)
+/// How many IBs one submission on `ring` may carry
+/// (`amdgpu_ring_max_ibs`); 0 for the secondary gfx ring, which takes
+/// no client submissions.
+pub const fn max_ibs(ring: Ring) -> usize {
+    match ring {
+        Ring::Gfx => MAX_IBS_GFX,
+        Ring::Compute => MAX_IBS_COMPUTE,
+        Ring::GfxSecondary => 0,
+    }
+}
 /// Largest single IB, in dwords (`length_dw` is 20 bits in the packet).
 pub const MAX_IB_DWORDS: u32 = (1 << 20) - 1;
 
@@ -679,13 +697,13 @@ pub fn encode_cp(layout: &Gfx11Layout, hub: &GfxHubRegs, f: &Frame<'_>) -> Resul
 }
 
 /// Validate a submission before any ring access: a gfx/compute ring, a
-/// user VMID, 1..=16 IBs, each non-empty, dword-aligned and within the
+/// user VMID, 1..=`max_ibs(ring)` IBs, each non-empty, dword-aligned and within the
 /// 20-bit size field.
 pub fn validate(ring: Ring, vm: VmRef, ibs: &[Ib]) -> Result<(), Error> {
     if !matches!(ring, Ring::Gfx | Ring::Compute) {
         return Err(Error::Invalid);
     }
-    if !(1..=15).contains(&vm.vmid) || ibs.is_empty() || ibs.len() > MAX_IBS {
+    if !(1..=15).contains(&vm.vmid) || ibs.is_empty() || ibs.len() > max_ibs(ring) {
         return Err(Error::Invalid);
     }
     if ibs
@@ -1146,6 +1164,13 @@ pub struct Navi31Submitter {
     /// has moved (bounded by `SAMPLE_MAX_AGE_NS` below).
     last_change: core::sync::atomic::AtomicU64,
     sampled_at: core::sync::atomic::AtomicU64,
+    /// FULLSCREEN_3D workload profile for the GFX ring: the SMU hint
+    /// Linux sends on first GFX use. Only Navi31 sends it — it is the
+    /// one GFX11 die with a retained SMU owner carrying
+    /// `SetWorkloadMask` (SMU 13.0.0, 0x24); Navi32 has no boot path,
+    /// Navi33's 13.0.7 layout is ungrounded, and Phoenix's SMU 13.0.4
+    /// has no such message (see `amdgpu_workload_profile`).
+    workload: IrqSafeSpinLock<crate::amdgpu_workload_profile::WorkloadProfile>,
     /// The clear-state preamble has been installed on the gfx ring.
     /// Submissions before it are refused: the CP would run client IBs
     /// against whatever context state the ring held before.
@@ -1232,6 +1257,7 @@ impl Navi31Submitter {
             written: crate::amdgpu_cs::WrittenUserFences::new(),
             last_change: core::sync::atomic::AtomicU64::new(0),
             sampled_at: core::sync::atomic::AtomicU64::new(0),
+            workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),
             preamble: AtomicBool::new(false),
         })
     }
@@ -1287,6 +1313,36 @@ impl Navi31Submitter {
         let ready = self.progress().is_some();
         crate::amdgpu_fence_navi22::notify_all();
         ready
+    }
+    /// Linux `amdgpu_gfx_profile_ring_begin_use` on the GFX ring: the
+    /// first submission of a busy period sends
+    /// `SetWorkloadMask(FULLSCREEN_3D_MASK)` and spawns the idle watch;
+    /// later submissions only bump the generation. A failed send rolls
+    /// the period back so the next submission retries; the submission
+    /// itself is never failed by a hint. Runs before queueing, holding
+    /// no lock, so the mailbox transaction can never stall the submit
+    /// path's owners. Navi31 only (see the `workload` field).
+    async fn begin_gfx_workload(&self) {
+        use crate::amdgpu_workload_profile::{BeginUse, FULLSCREEN_3D_MASK};
+        if self.die != Gfx11Die::Navi31 {
+            return;
+        }
+        if self.workload.lock().begin_use() != BeginUse::SendAndWatch {
+            return;
+        }
+        match send_workload_mask(FULLSCREEN_3D_MASK).await {
+            Ok(()) => {
+                narf_scheduler::spawn(workload_idle_watch(self.epoch));
+            }
+            Err(error) => {
+                use core::fmt::Write;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: navi31 workload mask set: {error:?}"
+                );
+                self.workload.lock().abort_begin_use();
+            }
+        }
     }
     /// One bounded hang watcher for a published native queue lifetime.
     /// It observes normal writebacks first; a timeout wakes clients with
@@ -1817,6 +1873,77 @@ impl Navi31Submitter {
     }
 }
 
+/// One `SetWorkloadMask` transaction on the installed Navi31 SMU.
+/// `Invalid` when no SMU is installed — a boot that failed before its
+/// SMU stage, or a die sharing this submitter without the message —
+/// so the caller treats it as a skipped send, not a device error.
+async fn send_workload_mask(mask: u32) -> Result<(), crate::amdgpu_smu_navi31::Error> {
+    let mut slot = crate::amdgpu_smu_navi31::lock().await;
+    let smu = slot
+        .as_mut()
+        .ok_or(crate::amdgpu_smu_navi31::Error::Invalid)?;
+    smu.set_workload_mask(mask).await
+}
+
+/// Linux `amdgpu_gfx_profile_idle_work_handler`: after
+/// `IDLE_TIMEOUT_MS` with no new GFX submission, clear the mask; a
+/// submission racing the clear re-sets it and the watch keeps running.
+/// A failed clear send retries after another timeout instead of
+/// dropping the period — the state machine still mirrors PMFW.
+/// Exits when the mask is clear or the submitter is gone (recovery).
+/// The submitter is re-fetched for every state-machine step and never
+/// held across an await, so the watch future stays `'static`.
+async fn workload_idle_watch(epoch: u64) {
+    use crate::amdgpu_workload_profile::{
+        ClearOutcome, ClearStep, CLEAR_MASK, FULLSCREEN_3D_MASK, IDLE_TIMEOUT_MS,
+    };
+    loop {
+        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(IDLE_TIMEOUT_MS).as_instant())
+            .await;
+        let Some(submitter) = current().filter(|s| s.epoch == epoch) else {
+            return;
+        };
+        let step = submitter.workload.lock().begin_clear();
+        let generation = match step {
+            ClearStep::Done => return,
+            ClearStep::Send(generation) => generation,
+        };
+        drop(submitter);
+        match send_workload_mask(CLEAR_MASK).await {
+            Ok(()) => {
+                let Some(submitter) = current().filter(|s| s.epoch == epoch) else {
+                    return;
+                };
+                let outcome = submitter.workload.lock().end_clear(generation);
+                match outcome {
+                    ClearOutcome::Cleared => return,
+                    ClearOutcome::Resend => {
+                        drop(submitter);
+                        // A submission raced the clear: re-set the mask,
+                        // then keep watching for the next idle second.
+                        if send_workload_mask(FULLSCREEN_3D_MASK).await.is_err() {
+                            // PMFW kept the clear but never got the mask
+                            // back; roll the period back so the next
+                            // submission re-sends it, and stop watching.
+                            if let Some(submitter) = current().filter(|s| s.epoch == epoch) {
+                                submitter.workload.lock().abort_begin_use();
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                // The mask is still set in PMFW; retry after another
+                // idle timeout. The state machine is untouched, so the
+                // generation check on the retry still catches a
+                // submission that arrived meanwhile.
+                continue;
+            }
+        }
+    }
+}
+
 impl crate::amdgpu_cs::Submitter for Navi31Submitter {
     fn validate_submission(
         &self,
@@ -1839,10 +1966,10 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
     /// `ring` is a ticket ring index (`ring_for`); its low four bits are the
     /// ring id.
     fn max_ibs(&self, ring: u32) -> u32 {
-        if (ring & 15) as usize >= RING_IDS {
-            0
-        } else {
-            MAX_IBS as u32
+        match ring & 15 {
+            0 => MAX_IBS_GFX as u32,
+            1 => MAX_IBS_COMPUTE as u32,
+            _ => 0,
         }
     }
     fn signalled(&self, ticket: u64) -> bool {
@@ -1913,6 +2040,13 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
             }
             if !self.preamble.load(Ordering::Acquire) {
                 return Err(FsError::InvalidData);
+            }
+            if id == 0 {
+                // Linux `amdgpu_gfx_profile_ring_begin_use`: the first
+                // GFX submission of a busy period sends the
+                // FULLSCREEN_3D workload mask and spawns the idle
+                // watch. Compute submissions never touch the profile.
+                self.begin_gfx_workload().await;
             }
             let ticket = self.alloc_ticket(id);
             self.jobs.lock().queued(ticket, health);
