@@ -399,6 +399,8 @@ pub mod disk_policy {
     pub fn is_boot_medium(device_name: &str) -> bool;
     pub fn root_uuid_arg() -> Option<[u8; 16]>;     // the single root=UUID=
     pub fn designate_root(device_name: &str, fs_uuid: [u8; 16]) -> Result<(), PolicyError>;
+    pub fn esp_rw_partuuid_arg() -> Option<[u8; 16]>; // narf.esp_rw=PARTUUID= (boot-only/root-ro)
+    pub fn designate_esp(device_name: &str) -> Result<(), PolicyError>;
     pub fn designated_root() -> Option<&'static str>;
     pub fn root_writable() -> bool;
     pub fn log_stick() -> Option<&'static str>;     // boot-log stick under root policies
@@ -460,6 +462,23 @@ the root usable. Registry state is
 rechecked after publication to cover registration/removal during selection.
 The grant is announced with the ESP's registry name and PARTUUID. It permits
 FAT filesystem writes, not EFI runtime-variable/NVRAM access.
+
+**Explicit ESP writes (`narf.esp_rw=PARTUUID=<uuid>`):** a boot that must keep
+every other disk read-only (`boot-only`, or `root-ro`) and still stage a new
+EFI image on the machine's own ESP names that ESP by its GPT unique partition
+GUID. `disk_policy::designate_esp(name)` (called by ESP mounting before the FAT
+volume is built) accepts exactly one registered, unstacked partition with the
+ESP type GUID, that PARTUUID (nonzero, unique across the registry) and FAT;
+`NoEspArg` (policy `all`/`root-rw`, argument absent, repeated, malformed or
+zero), `UuidMismatch`, `NotAnEsp`, `NotAPartition`, `Ambiguous`,
+`AlreadyDesignated` and `Revoked` refuse. Only that partition's `DevId` passes
+the write gates; its disk, sibling partitions, stacked views and every other
+disk do not, and it is never admitted by `automount_allowed` (so the root and
+`/mnt` walks never mount it). It needs no root designation. Removal,
+replacement or a second device with the PARTUUID revokes it for the rest of
+the boot. Under `all` the argument is moot and under `root-rw` it is ignored
+(the root disk's verified ESP above is the writable one); the policy banner
+says which. `designate_esp` is the only grant; there is no implicit widening.
 
 ### 3.6 Encrypted-device stacking
 
