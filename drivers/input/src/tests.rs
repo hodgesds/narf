@@ -16370,11 +16370,16 @@ mod psmouse_smokes {
     fn smoke_psmouse_synaptics_detect_knock() -> TestResult {
         // Synaptics pad in relative mode: GETINFO answers [?, 0x47, ?],
         // then it also answers the IntelliMouse knock (pads emulate
-        // IMPS in relative mode — Linux records Synaptics hardware
-        // AND negotiates the wheel protocol).
-        let replies = [
-            0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0xAA, 0x00, 0x03, 0x00, 0x03,
-        ];
+        // IMPS in relative mode — NARF records Synaptics hardware
+        // AND negotiates the wheel protocol as the relative-mode
+        // fallback; absolute enablement is the caller's next step).
+        // No Elantech magic-knock reply is queued: under Linux
+        // first-match-wins order (`psmouse_extensions` returns from
+        // `synaptics_init` before ALPS/Elantech/TrackPoint are
+        // tried, issue #2832) the knock must never be sent, so a
+        // device answering both the Synaptics and Elantech knocks
+        // negotiates as Synaptics.
+        let replies = [0x00, 0x47, 0x00, 0xAA, 0x00, 0x03, 0x00, 0x03];
         let mut fake = FakePs2::new(&replies);
         let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Synaptics {
@@ -16383,16 +16388,83 @@ mod psmouse_smokes {
         if proto != PsmouseProtocol::IntelliMouse {
             return TestResult::Fail("Synaptics pad must still negotiate IntelliMouse wheel");
         }
-        // ALPS must NOT be probed once Synaptics matched (the ALPS
-        // E6 knock would confuse the pad — Linux skips it too).
-        // Elantech IS still probed after a Synaptics match (Linux
-        // keeps probing vendor protocols until one claims the
-        // device); the pad fails its magic knock.
+        if elantech_info().is_some() {
+            return TestResult::Fail("Synaptics claim must not leave Elantech info behind");
+        }
+        // ALPS, Elantech, and TrackPoint must NOT be probed once
+        // Synaptics matched (first-match-wins, Linux order).
         let mut want: Vec<u8> = Vec::new();
         for _ in 0..4 {
             want.extend_from_slice(&[0xE8, 0x00]);
         }
         want.push(0xE9);
+        // RESET_DIS, then the full reset, before the wheel knocks.
+        want.push(0xF6);
+        want.push(0xFF);
+        want.extend_from_slice(&set_rate(200));
+        want.extend_from_slice(&set_rate(100));
+        want.extend_from_slice(&set_rate(80));
+        want.push(0xF2);
+        want.extend_from_slice(&set_rate(200));
+        want.extend_from_slice(&set_rate(200));
+        want.extend_from_slice(&set_rate(80));
+        want.push(0xF2);
+        want.extend_from_slice(&set_rate(200));
+        want.extend_from_slice(&set_rate(100));
+        want.extend_from_slice(&set_rate(80));
+        want.push(0xF2);
+        if fake.sent != want {
+            return TestResult::Fail(
+                "Synaptics wire sequence wrong (ALPS/Elantech/TrackPoint must be skipped)",
+            );
+        }
+        if fake
+            .sent
+            .windows(6)
+            .any(|w| w == [0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9])
+            || fake.sent.contains(&0xE1)
+        {
+            return TestResult::Fail("Elantech/TrackPoint probe ran after a Synaptics claim");
+        }
+        if !fake.replies.is_empty() {
+            return TestResult::Fail("Synaptics negotiate did not consume all replies");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_synaptics_detect_knock
+    );
+
+    fn smoke_psmouse_alps_enable_fail_falls_through_to_elantech() -> TestResult {
+        // First-match-wins must not over-claim: an ALPS pad that
+        // detects (E6 + E7) but whose identify fails (EC report
+        // matches no model) has not claimed the device, so the
+        // Elantech and TrackPoint probes still run after it — the
+        // Linux `alps_init` failure path in `psmouse_extensions`.
+        // Here both fail too, and the pad stays a relative mouse
+        // with ALPS hardware recorded for the name/fallback.
+        let replies = [
+            0x00, 0x00, 0x00, // Synaptics GETINFO: no
+            0x00, 0x00, 0x0A, // ALPS detect E6
+            0x73, 0x02, 0x64, // ALPS detect E7
+            0x00, 0x00, 0x0A, // identify E6
+            0x73, 0x02, 0x64, // identify E7
+            0x00, 0x00, 0x00, // identify EC: no known model
+            0x00, 0x00, 0x00, // Elantech magic knock: no
+            0xAA, 0x00, // reset BAT + ID
+            0x03, 0x00, 0x03, // wheel GETIDs: IntelliMouse
+        ];
+        let mut fake = FakePs2::new(&replies);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
+        if hw != PsmouseHardware::Alps || proto != PsmouseProtocol::IntelliMouse {
+            return TestResult::Fail("failed ALPS enablement must stay a relative ALPS mouse");
+        }
+        if alps_info().is_some() || elantech_info().is_some() {
+            return TestResult::Fail("failed enablement must not leave vendor info behind");
+        }
+        let mut want = alps_negotiate_prefix_sent();
+        // Elantech magic knock, then TrackPoint secondary ID.
         want.extend_from_slice(&[0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9]);
         want.push(0xE1);
         // RESET_DIS, then the full reset, before the wheel knocks.
@@ -16411,13 +16483,16 @@ mod psmouse_smokes {
         want.extend_from_slice(&set_rate(80));
         want.push(0xF2);
         if fake.sent != want {
-            return TestResult::Fail("Synaptics wire sequence wrong (ALPS must be skipped)");
+            return TestResult::Fail("ALPS-fail fall-through wire sequence wrong");
+        }
+        if !fake.replies.is_empty() {
+            return TestResult::Fail("ALPS-fail negotiate did not consume all replies");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/input/psmouse",
-        smoke_psmouse_synaptics_detect_knock
+        smoke_psmouse_alps_enable_fail_falls_through_to_elantech
     );
 
     /// Wire prefix shared by every ALPS negotiation fixture: the
