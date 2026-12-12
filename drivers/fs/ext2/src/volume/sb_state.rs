@@ -247,20 +247,28 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// goes to the device with FUA, followed by a cache flush, so the state
     /// is on media before the caller writes anything that depends on it.
     /// Serialized with the allocation counters' own superblock writes.
-    pub(crate) async fn sb_update(&self, f: impl FnOnce(&mut [u8])) -> Result<(), FsError> {
+    ///
+    /// The bytes edited are the device's, never the running journal
+    /// transaction's copy: that copy also carries the transaction's
+    /// uncommitted free-block/inode counters, `s_last_orphan` and feature
+    /// bits, and writing it out with FUA (as `fs_error` does mid-operation)
+    /// would make those durable while the bitmaps and descriptors they
+    /// describe are still only in the log — a power cut then leaves e2fsck
+    /// a superblock whose free counts disagree with the bitmaps. Instead
+    /// `f` is applied again to the running copy
+    /// ([`Ext2Volume::patch_running_sb`]), so the transaction's checkpoint
+    /// keeps both its counters and this update.
+    pub(crate) async fn sb_update(&self, mut f: impl FnMut(&mut [u8])) -> Result<(), FsError> {
         let _guard = self.allocation_lock.lock().await;
         let mut bytes = [0u8; 1024];
-        self.read_byte_range(1024, &mut bytes).await?;
+        self.read_device(1024, &mut bytes).await?;
         f(&mut bytes);
-        put_time(
-            &mut bytes,
-            off::WTIME,
-            off::WTIME_HI,
-            u64::from(Self::now_secs()),
-        );
+        let now = u64::from(Self::now_secs());
+        put_time(&mut bytes, off::WTIME, off::WTIME_HI, now);
         metadata_csum::write_superblock_checksum(&self.superblock, &mut bytes)
             .ok_or(FsError::InvalidData)?;
         self.write_byte_range_fua(1024, &bytes).await?;
+        self.patch_running_sb(&mut f, now);
         self.device.flush_result().await.map_err(FsError::Io)
     }
 

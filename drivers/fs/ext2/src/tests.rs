@@ -8852,6 +8852,87 @@ kernel_test_in!(
     smoke_ext4_fs_error_records_and_root_rw_stops_writing
 );
 
+/// A superblock state write (`fs_error`'s FUA record) must not make the
+/// running journal transaction's uncommitted counters durable: a file
+/// created in the transaction has already decremented the running copy's
+/// `s_free_inodes_count`, but the device superblock keeps the committed
+/// count until the commit, or a power cut leaves e2fsck a free count that
+/// disagrees with the inode bitmap ("Free inodes count wrong").
+fn smoke_ext4_fs_error_does_not_leak_uncommitted_counters() -> TestResult {
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::sb_state::ErrorSite;
+    use crate::volume::Ext2Volume;
+
+    // The journal fixture leaves the superblock free counts zero; seed
+    // them so the create's decrement is visible when it commits.
+    let mut img = build_ext3_stale_recover_image();
+    img[1024 + 12..1024 + 16].copy_from_slice(&100u32.to_le_bytes());
+    img[1024 + 16..1024 + 20].copy_from_slice(&20u32.to_le_bytes());
+    let disk = CountingMemDisk::new(img);
+    let volume = match poll_once(Ext2Volume::mount(
+        narf_block::SyncBlock::new(
+            disk.clone() as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>
+        ),
+        DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("journaled mount failed"),
+    };
+    let free_inodes = |disk: &CountingMemDisk| {
+        let img = disk.snapshot();
+        u32::from_le_bytes(img[1024 + 16..1024 + 20].try_into().unwrap())
+    };
+    let committed = free_inodes(&disk);
+    if !matches!(poll_once(volume.root().create("uncommitted")), Some(Ok(_))) {
+        return TestResult::Fail("create in the running transaction failed");
+    }
+    if free_inodes(&disk) != committed {
+        return TestResult::Fail("the create must not reach the device before the commit");
+    }
+    if poll_once(volume.fs_error(ErrorSite {
+        func: "smoke_test",
+        ino: 12,
+        block: 7,
+        errno: narf_lib::errno::EUCLEAN,
+    }))
+    .is_none()
+    {
+        return TestResult::Fail("fs_error did not complete");
+    }
+    let img = disk.snapshot();
+    let errors = u32::from_le_bytes(img[1024 + 0x194..1024 + 0x198].try_into().unwrap());
+    if errors != 1 {
+        return TestResult::Fail("the error record must still reach the device with FUA");
+    }
+    if free_inodes(&disk) != committed {
+        return TestResult::Fail(
+            "fs_error leaked the uncommitted s_free_inodes_count to the device",
+        );
+    }
+    // The commit carries both the counter and the error record.
+    if poll_once(volume.root().syncfs())
+        .and_then(|r| r.ok())
+        .is_none()
+    {
+        return TestResult::Fail("syncfs failed");
+    }
+    if free_inodes(&disk) != committed - 1 {
+        return TestResult::Fail("the commit must land the counter exactly once");
+    }
+    let img = disk.snapshot();
+    let errors = u32::from_le_bytes(img[1024 + 0x194..1024 + 0x198].try_into().unwrap());
+    if errors != 1 {
+        return TestResult::Fail("the checkpoint must not put back the pre-error superblock");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_fs_error_does_not_leak_uncommitted_counters
+);
+
 fn smoke_ext4_refused_rw_mount_writes_nothing() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_lib::id::DomainId;
