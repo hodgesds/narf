@@ -27,8 +27,8 @@
 //!   touch count exceeds the configured maximum, `-ENOMSG` on timeout
 //!   (the spurious post-finger-up IRQ), reads header + first contact
 //!   + key byte first and the remaining contacts in a second read,
-//!   and `goodix_ts_irq_handler` then writes 0 to 0x814E to ack —
-//!   unconditionally, including after a failed report read.
+//!     and `goodix_ts_irq_handler` then writes 0 to 0x814E to ack —
+//!     unconditionally, including after a failed report read.
 //!
 //! What this module is: the GT9xx protocol as a transport-neutral
 //! core ([`GoodixCore`] over [`GoodixBus`]) plus the I2C transport
