@@ -712,6 +712,12 @@ pub struct Ixgbe {
     pub dcb_cfg: IrqSafeSpinLock<Option<dcb::DcbConfig>>,
     /// Programmed VLAN filter, if `configure_vlan` ran.
     pub vlan_filter: IrqSafeSpinLock<Option<vlan::VlanFilter>>,
+    /// RX queues with VLAN stripping (RXDCTL.VME) on, bit `q` per
+    /// queue, as `set_vlan_strip` left them. A reset clears every
+    /// RXDCTL, so `recover` and `resume` replay it (Linux reapplies
+    /// `ixgbe_vlan_strip_enable` from `ixgbe_set_rx_mode` on every
+    /// `ixgbe_up`).
+    vlan_strip: IrqSafeSpinLock<u128>,
     /// Programmed VMDq config, if `configure_vmdq` ran.
     pub vmdq_cfg: IrqSafeSpinLock<Option<vmdq::VmdqConfig>>,
     /// Per-VF PF-side mailbox state, owned by the mailbox pump
@@ -1281,6 +1287,7 @@ impl Ixgbe {
             rss_cfg: IrqSafeSpinLock::new(None),
             dcb_cfg: IrqSafeSpinLock::new(None),
             vlan_filter: IrqSafeSpinLock::new(None),
+            vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(vmdq::VfTable::new()),
             sriov: IrqSafeSpinLock::new(None),
@@ -2616,6 +2623,9 @@ impl Ixgbe {
                 mtu::mtu_transition(*self.mtu.lock()).expect("stored MTU is always in range");
             self.rebuild_rings(&mut bank, &tx_bases, &rx_bases, program.srrctl_bsize)?;
             bank.write32(vmdq::REG_MAXFRS, program.maxfrs);
+            // A power transition can leave RXDCTL at its default,
+            // stripping off.
+            self.restore_vlan_strip(&mut bank);
         }
         // A power transition can return the MAC at its defaults:
         // have the link task redo the SFP+ / AUTOC / PHY setup.
@@ -2914,6 +2924,8 @@ impl Ixgbe {
             let mut bank = queues::MmioBank::new(&self.mmio);
             filter.apply(&mut bank);
         }
+        // The reset cleared RXDCTL.VME on every queue.
+        self.restore_vlan_strip(&mut queues::MmioBank::new(&self.mmio));
         if let Some(cfg) = &dcb {
             let mut bank = queues::MmioBank::new(&self.mmio);
             cfg.apply(&mut bank, self.did).map_err(|e| match e {
@@ -3170,15 +3182,36 @@ impl Ixgbe {
     }
 
     /// Enable/disable VLAN tag stripping (RXDCTL.VME) on RX queue `q`.
+    /// The setting is recorded, so a reset or resume restores it.
     pub fn set_vlan_strip(&self, q: usize, enable: bool) -> Result<(), IxgbeError> {
         let regs = queues::rx_queue_regs(q).ok_or(IxgbeError::Other("bad RX queue"))?;
+        let mut strip = self.vlan_strip.lock();
         let mut bank = queues::MmioBank::new(&self.mmio);
         if enable {
             bank.set_bits(regs.rxdctl, vlan::RXDCTL_VME);
+            *strip |= 1u128 << q;
         } else {
             bank.clear_bits(regs.rxdctl, vlan::RXDCTL_VME);
+            *strip &= !(1u128 << q);
         }
         Ok(())
+    }
+
+    /// Set RXDCTL.VME again on every queue `set_vlan_strip` turned it
+    /// on for, after a reset (or a power transition) returned RXDCTL
+    /// to its default with stripping off (Linux `ixgbe_set_rx_mode`
+    /// → `ixgbe_vlan_strip_enable` on `ixgbe_up`). Queues recorded
+    /// off are already off.
+    fn restore_vlan_strip(&self, bank: &mut queues::MmioBank<'_>) {
+        let strip = *self.vlan_strip.lock();
+        for q in 0..queues::MAX_RX_QUEUES {
+            if strip & (1u128 << q) == 0 {
+                continue;
+            }
+            if let Some(regs) = queues::rx_queue_regs(q) {
+                bank.set_bits(regs.rxdctl, vlan::RXDCTL_VME);
+            }
+        }
     }
 
     /// Program a validated MTU (issue #802): MAXFRS (the
