@@ -100,6 +100,20 @@ pub struct Model {
     pub mlx4_vep_steering: u8,
     pub mlx4_hash_collision: bool,
     pub mlx4_groups: BTreeMap<u32, Vec<u8>>,
+    pub pci_ids: Vec<(u16, u16)>,
+    pub revision: u8,
+    pub dma_bits: Vec<u32>,
+    pub next_low_dma: u64,
+    pub msi_missing: bool,
+    pub msi_enabled: bool,
+    pub fd_phy: BTreeMap<u32, u16>,
+    pub fd_desc: u8,
+    pub fd_tx_next: usize,
+    pub fd_rx_next: usize,
+    pub fd_tx_hold: bool,
+    pub fd_tx_error: bool,
+    pub fd_mac_resets: usize,
+    pub fd_txrx_resets: usize,
 }
 impl Model {
     pub fn reg(&self, bar: u64, off: u64) -> u32 {
@@ -132,6 +146,203 @@ impl Model {
         self.regs.insert((3, 0x6c), 2);
         self.regs.insert((3, 0xd3), 0x30);
         self.regs.insert((3, 0xe2), 0x0103);
+    }
+    /// nForce MAC (Linux forcedeth.c register layout) with one PHY at MII
+    /// address 1. The address registers hold the BIOS (reversed) order of
+    /// 00:11:22:33:44:55.
+    pub fn setup_forcedeth(&mut self, device: u16) {
+        self.vendor = 0x10de;
+        self.device = device;
+        self.regs.insert((1, 0xa8), 0x2233_4455);
+        self.regs.insert((1, 0xac), 0x0011);
+        for (reg, value) in [
+            (0u32, 0x1000u16), // BMCR: autonegotiation on
+            (1, 0x782d),       // BMSR: link, AN complete, no extended status
+            (2, 0x0141),
+            (3, 0x0cc2),
+            (4, 0x01e1),
+            (5, 0x45e1), // LPA: 10/100 full and half, pause
+        ] {
+            self.fd_phy.insert((1 << 5) | reg, value);
+        }
+    }
+    pub fn fd_phy_set(&mut self, reg: u32, value: u16) {
+        self.fd_phy.insert((1 << 5) | reg, value);
+    }
+    fn fd_dsize(&self) -> usize {
+        if self.fd_desc == 3 {
+            16
+        } else {
+            8
+        }
+    }
+    fn fd_flaglen(&self) -> usize {
+        if self.fd_desc == 3 {
+            12
+        } else {
+            4
+        }
+    }
+    fn fd_ring(&self, low: u64, high: u64) -> u64 {
+        let high = if self.fd_desc == 3 {
+            u64::from(self.reg(1, high)) << 32
+        } else {
+            0
+        };
+        high | u64::from(self.reg(1, low))
+    }
+    fn fd_buf(&self, d: *mut u32) -> u64 {
+        // SAFETY: `d` is a live descriptor inside a model-owned allocation.
+        unsafe {
+            if self.fd_desc == 3 {
+                (u64::from(d.read()) << 32) | u64::from(d.add(1).read())
+            } else {
+                u64::from(d.read())
+            }
+        }
+    }
+    /// Descriptor `slot` of the TX (`tx`) or RX ring.
+    pub fn fd_desc_ptr(&self, tx: bool, slot: usize) -> *mut u32 {
+        let ring = if tx {
+            self.fd_ring(0x100, 0x148)
+        } else {
+            self.fd_ring(0x104, 0x14c)
+        };
+        // SAFETY: the ring is a live model-owned DMA allocation.
+        unsafe { self.ptr(ring).add(slot * self.fd_dsize()).cast::<u32>() }
+    }
+    pub fn fd_flags(&self, tx: bool, slot: usize) -> u32 {
+        // SAFETY: live descriptor; flaglen is inside it.
+        unsafe { self.fd_desc_ptr(tx, slot).add(self.fd_flaglen() / 4).read() }
+    }
+    pub fn fd_rx_armed(&self) -> usize {
+        let size = ((self.reg(1, 0x108) >> 16) + 1) as usize;
+        (0..size)
+            .filter(|&slot| self.fd_flags(false, slot) >> 31 != 0)
+            .count()
+    }
+    /// The chip's TX engine (Linux `nv_start_xmit` contract): one
+    /// descriptor per frame with LASTPACKET, length field = bytes - 1.
+    pub fn fd_kick(&mut self) {
+        let size = ((self.reg(1, 0x108) & 0xffff) + 1) as usize;
+        let (last, mask, error) = match self.fd_desc {
+            1 => (1u32 << 16, 0xffffu32, (1u32 << 30) | (1 << 19)),
+            _ => (1 << 29, 0x3fff, (1 << 30) | (1 << 18)),
+        };
+        loop {
+            let slot = self.fd_tx_next;
+            let d = self.fd_desc_ptr(true, slot);
+            let flags = self.fd_flags(true, slot);
+            if flags >> 31 == 0 {
+                break;
+            }
+            assert_ne!(
+                flags & last,
+                0,
+                "single-descriptor frame without LASTPACKET"
+            );
+            let len = (flags & mask) as usize + 1;
+            let bus = self.fd_buf(d);
+            if self.fd_desc != 3 {
+                assert!(bus + len as u64 <= 1 << 32, "32-bit descriptor above 4 GiB");
+            }
+            // SAFETY: the buffer is a live model-owned DMA allocation.
+            let frame = unsafe { core::slice::from_raw_parts(self.ptr(bus), len) }.to_vec();
+            self.sent.push(frame);
+            let done = (flags & !(1 << 31)) | if self.fd_tx_error { error } else { 0 };
+            // SAFETY: live descriptor.
+            unsafe { d.add(self.fd_flaglen() / 4).write(done) };
+            self.fd_tx_next = (slot + 1) % size;
+            self.regs.insert((1, 0), self.reg(1, 0) | 0x10);
+        }
+    }
+    /// Receive `frame` into the next RX descriptor, completing it with
+    /// `flaglen` (the frame length must be in it).
+    pub fn inject_forcedeth(&mut self, frame: &[u8], flaglen: u32) {
+        let size = ((self.reg(1, 0x108) >> 16) + 1) as usize;
+        let slot = self.fd_rx_next;
+        let d = self.fd_desc_ptr(false, slot);
+        assert_ne!(
+            self.fd_flags(false, slot) >> 31,
+            0,
+            "RX descriptor not armed"
+        );
+        let bus = self.fd_buf(d);
+        if self.fd_desc != 3 {
+            assert!(bus + 2048 <= 1 << 32, "32-bit descriptor above 4 GiB");
+        }
+        // SAFETY: model-owned RX buffer of at least the armed size.
+        unsafe {
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), self.ptr(bus), frame.len());
+            if self.fd_desc == 3 {
+                assert_ne!(d.add(1).read(), 0, "re-armed without rewriting buflow");
+                // DESC_VER_3 hardware reuses buflow for VLAN status.
+                d.add(1).write(0);
+            }
+            d.add(self.fd_flaglen() / 4).write(flaglen);
+        }
+        self.fd_rx_next = (slot + 1) % size;
+        self.regs.insert((1, 0), self.reg(1, 0) | 0x2);
+    }
+    fn fd_write(&mut self, off: u64, value: u32, old: u32) {
+        match off {
+            // IrqStatus and MIIStatus are write-one-to-clear.
+            0x000 | 0x180 => {
+                self.regs.insert((1, off), old & !value);
+            }
+            0x034 if value != 0 => {
+                self.fd_mac_resets += 1;
+                for reg in [0xa8, 0xac, 0x10c] {
+                    self.regs.insert((1, reg), 0);
+                }
+            }
+            0x144 => {
+                self.fd_desc = if value & 0x200 != 0 {
+                    3
+                } else if value & 0x100 != 0 {
+                    2
+                } else {
+                    1
+                };
+                if value & 0x10 != 0 {
+                    self.fd_txrx_resets += 1;
+                    self.fd_tx_next = 0;
+                    self.fd_rx_next = 0;
+                }
+                if value & 1 != 0 && !self.fd_tx_hold {
+                    self.fd_kick();
+                }
+            }
+            0x190 => {
+                self.regs.insert((1, off), value & !0x8000);
+                if value & 0x8000 != 0 {
+                    return;
+                }
+                let key = value & 0x3ff;
+                if value & 0x400 != 0 {
+                    let mut data = self.reg(1, 0x194) as u16;
+                    if key & 0x1f == 0 {
+                        // BMCR reset and AN restart self-clear.
+                        data &= !0x8200;
+                    }
+                    self.fd_phy.insert(key, data);
+                } else {
+                    let addr = key >> 5;
+                    let present = self
+                        .fd_phy
+                        .range(addr << 5..(addr + 1) << 5)
+                        .next()
+                        .is_some();
+                    let data = if present {
+                        u32::from(self.fd_phy.get(&key).copied().unwrap_or(0))
+                    } else {
+                        0xffff
+                    };
+                    self.regs.insert((1, 0x194), data);
+                }
+            }
+            _ => {}
+        }
     }
     pub fn setup_mlx4(&mut self) {
         self.vendor = 0x15b3;
@@ -443,11 +654,13 @@ unsafe extern "C" fn narf_printk(p: *const u8, n: usize) -> i32 {
 extern "C" fn narf_register_pci_driver(
     _: *const u8,
     _: usize,
-    _: u16,
-    _: u16,
+    vendor: u16,
+    device: u16,
     probe: usize,
 ) -> i32 {
-    MODEL.lock().unwrap().probe = probe;
+    let mut m = MODEL.lock().unwrap();
+    m.probe = probe;
+    m.pci_ids.push((vendor, device));
     0
 }
 #[unsafe(no_mangle)]
@@ -459,6 +672,7 @@ unsafe extern "C" fn narf_pci_identity(_: u64, p: *mut u8, n: usize) -> i32 {
         core::ptr::write_bytes(p, 0, 16);
         core::ptr::copy_nonoverlapping(m.vendor.to_le_bytes().as_ptr(), p, 2);
         core::ptr::copy_nonoverlapping(m.device.to_le_bytes().as_ptr(), p.add(2), 2);
+        p.add(8).write(m.revision);
     }
     0
 }
@@ -506,6 +720,10 @@ fn read(bar: u64, off: u64) -> u32 {
     if m.vendor == 0x10ec && off == 0x40 {
         // TxConfig's chip-identification bits are read-only on silicon.
         return (m.reg(bar, off) & !(0xfcf << 20)) | (m.rtl_xid << 20);
+    }
+    if m.vendor == 0x10de && off == 0x130 {
+        // UnknownSetupReg5 bit 31: the MAC came out of reset.
+        return m.reg(bar, off) | (1 << 31);
     }
     if m.vendor == 0x15b3 && bar == 1 && (0x90000..0x90100).contains(&off) {
         m.catas_reads += 1;
@@ -624,6 +842,8 @@ fn write(bar: u64, off: u64, value: u32, width: usize) {
         if off == 0x90 && width == 2 && value == 1 && m.auto_tx {
             m.complete_rtl(256);
         }
+    } else if m.vendor == 0x10de {
+        m.fd_write(off, value, old);
     } else if bar == 1 && off == 0x80698 {
         m.hcr(value.swap_bytes());
     }
@@ -652,7 +872,7 @@ mmio!(narf_mmio_read32, narf_mmio_write32, u32);
 unsafe extern "C" fn narf_dma_alloc_mapped(
     _: u64,
     len: usize,
-    _: u32,
+    bits: u32,
     cpu: *mut usize,
     bus: *mut u64,
     reserved: *mut usize,
@@ -662,8 +882,18 @@ unsafe extern "C" fn narf_dma_alloc_mapped(
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!ptr.is_null());
     let mut m = MODEL.lock().unwrap();
-    let address = 0x100000000 + m.next_dma;
-    m.next_dma += len.next_multiple_of(4096) as u64;
+    m.dma_bits.push(bits);
+    let address = if bits <= 32 {
+        // Masked allocations come from a window below 4 GiB.
+        let address = 0x1000_0000 + m.next_low_dma;
+        m.next_low_dma += len.next_multiple_of(4096) as u64;
+        assert!(address + len as u64 <= 1 << bits);
+        address
+    } else {
+        let address = 0x100000000 + m.next_dma;
+        m.next_dma += len.next_multiple_of(4096) as u64;
+        address
+    };
     m.dma.insert(address, (ptr as usize, len));
     // SAFETY: this mock implements the KABI contract; the driver supplies live, aligned outputs and in-bounds buffers.
     unsafe {
@@ -694,6 +924,41 @@ extern "C" fn narf_msix_enable(_: u64) -> i32 {
     } else {
         0
     }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_msi_enable(
+    _: u64,
+    want: u16,
+    count: *mut u16,
+    base: *mut u16,
+    addr: *mut u64,
+    data: *mut u32,
+) -> i32 {
+    assert!(want.is_power_of_two());
+    if MODEL.lock().unwrap().msi_missing {
+        return -95;
+    }
+    // SAFETY: the driver supplies live outputs of each type.
+    unsafe {
+        count.write(1);
+        base.write(80);
+        addr.write(0xfee0_0000);
+        data.write(80);
+    }
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_msi_set_enabled(_: u64, enabled: u32) -> i32 {
+    assert!(enabled <= 1);
+    MODEL.lock().unwrap().msi_enabled = enabled == 1;
+    0
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_random_bytes(p: *mut u8, n: usize) -> i32 {
+    assert!((1..=4096).contains(&n));
+    // SAFETY: the driver supplies n writable bytes.
+    unsafe { core::ptr::write_bytes(p, 0x5a, n) };
+    0
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn narf_msix_claim(_: u64, vector: *mut u16) -> i32 {
