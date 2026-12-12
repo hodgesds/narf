@@ -3732,9 +3732,9 @@ kernel_test_in!("arch/vmx", smoke_vmx_caps_decode);
 fn smoke_vmx_foundation_decode() -> TestResult {
     use crate::x86_64::vmx::{
         self, field, BasicExitReason, ControlCaps, ControlKind, CrAccessQualification, CrFixedBits,
-        EnablePlan, EnableRefusal, EptViolationQualification, ExitReason, FeatureControlState,
-        IoQualification, MovDrQualification, RegionError, RegionHeader, VmcsFieldEncoding,
-        VmcsFieldType, VmcsFieldWidth, VmxBasic, VmxCapabilityMsrs,
+        EnableInputs, EnablePlan, EnableRefusal, EptViolationQualification, ExitReason,
+        FeatureControlState, IoQualification, MovDrQualification, RegionError, RegionHeader,
+        VmcsFieldEncoding, VmcsFieldType, VmcsFieldWidth, VmxBasic, VmxCapabilityMsrs,
     };
     macro_rules! check {
         ($cond:expr, $msg:expr) => {
@@ -3931,9 +3931,11 @@ fn smoke_vmx_foundation_decode() -> TestResult {
             && BasicExitReason::decode(35) == BasicExitReason::Unknown(35),
         "exit reason decode wrong"
     );
-    let cr = CrAccessQualification::decode(3 | (0 << 4) | (1 << 8));
+    // MOV from CR3 into RCX: cr=3, access_type=1 (MOV from CR),
+    // register=1 (RCX).
+    let cr = CrAccessQualification::decode(3 | (1 << 4) | (1 << 8));
     check!(
-        cr.cr_number == 3 && cr.access_type == 0 && cr.register == 1,
+        cr.cr_number == 3 && cr.access_type == 1 && cr.register == 1,
         "CR-access qualification misdecoded"
     );
     let dr = MovDrQualification::decode(7 | (1 << 4) | (2 << 8));
@@ -3964,19 +3966,37 @@ fn smoke_vmx_foundation_decode() -> TestResult {
         cr4_fixed0: 1 << 13,
         cr4_fixed1: u64::MAX,
     };
-    let plan = EnablePlan::build(1 << 5, 0b100, basic, fixed, 0, 0, 0x20_0000, 4096);
+    let inputs = EnableInputs {
+        cpuid_leaf1_ecx: 1 << 5,
+        feature_control_raw: 0b100,
+        basic,
+        fixed,
+        current_cr0: 0,
+        current_cr4: 0,
+        vmxon_region_phys: 0x20_0000,
+        vmxon_region_size: 4096,
+    };
+    let plan = EnablePlan::build(inputs);
     check!(
         plan.map(|p| (p.feature_control_write, p.planned_cr0, p.planned_cr4))
             == Ok((Some(0b101), fixed.cr0_fixed0, vmx::CR4_VMXE)),
         "enablement plan wrong"
     );
     check!(
-        EnablePlan::build(0, 0b101, basic, fixed, 0, 0, 0x20_0000, 4096)
-            == Err(EnableRefusal::NotSupported)
-            && EnablePlan::build(1 << 5, 0b001, basic, fixed, 0, 0, 0x20_0000, 4096)
-                == Err(EnableRefusal::FirmwareDisabled)
-            && EnablePlan::build(1 << 5, 0b101, basic, fixed, 0, 0, 0x20_0001, 4096)
-                == Err(EnableRefusal::BadVmxonRegion(RegionError::Misaligned)),
+        EnablePlan::build(EnableInputs {
+            cpuid_leaf1_ecx: 0,
+            feature_control_raw: 0b101,
+            ..inputs
+        }) == Err(EnableRefusal::NotSupported)
+            && EnablePlan::build(EnableInputs {
+                feature_control_raw: 0b001,
+                ..inputs
+            }) == Err(EnableRefusal::FirmwareDisabled)
+            && EnablePlan::build(EnableInputs {
+                feature_control_raw: 0b101,
+                vmxon_region_phys: 0x20_0001,
+                ..inputs
+            }) == Err(EnableRefusal::BadVmxonRegion(RegionError::Misaligned)),
         "enablement refusals wrong"
     );
     TestResult::Pass
