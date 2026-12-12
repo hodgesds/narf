@@ -45,7 +45,10 @@
 //! - Charge/current: µAh/µA for `power_unit == 1`, unsigned magnitudes.
 //! - Energy/power: µWh/µW for `power_unit == 0`.
 //! - Alarm: µWh (`alarm`, writable); the `_BTP` trip point in raw
-//!   capacity units, defaulting to `design_capacity_warning`.
+//!   capacity units, defaulting to `design_capacity_warning`. A battery
+//!   notify that finds the battery critical or at its alarm reports a
+//!   wakeup event on the battery's ACPI device, as Linux's
+//!   `acpi_battery_update` does.
 //! - Unknown ACPI values are device errors, never fabricated readings.
 //! - Temperature: milli-degrees C (`temp`, `trip_point_<i>_temp`)
 //! - Capacity: percentage 0..100 (`capacity`)
@@ -222,7 +225,9 @@ struct BatteryReading {
 
 fn battery_error(error: crate::battery::BatteryError) -> narf_filesystem::FsError {
     match error {
-        crate::battery::BatteryError::MethodMissing => narf_filesystem::FsError::NoDevice,
+        crate::battery::BatteryError::MethodMissing | crate::battery::BatteryError::NotPresent => {
+            narf_filesystem::FsError::NoDevice
+        }
         _ => narf_filesystem::FsError::Io(narf_block::BlockError::IOError),
     }
 }
@@ -254,8 +259,8 @@ impl BatteryReading {
             (bat.info(), bat.status())
         } else {
             (
-                Err(crate::battery::BatteryError::MethodMissing),
-                Err(crate::battery::BatteryError::MethodMissing),
+                Err(crate::battery::BatteryError::NotPresent),
+                Err(crate::battery::BatteryError::NotPresent),
             )
         };
         Self {
@@ -265,6 +270,30 @@ impl BatteryReading {
             system_supplied: crate::ac::present(),
             alarm,
         }
+    }
+
+    /// Keep the last good firmware state across a transient failure.
+    /// Linux's `acpi_battery_update` returns the error and leaves the
+    /// old `_BIX` / `_BST` state in place, and the property read serves
+    /// it (drivers/acpi/battery.c), so an EC timeout never blanks the
+    /// supply. Here a timed-out `_STA` keeps the whole previous reading
+    /// and a timed-out info or status read keeps that part; a removed
+    /// battery or a missing / broken method replaces it (#2745).
+    fn keep_last_good(mut self, previous: &Self) -> Self {
+        let transient = |error: &crate::battery::BatteryError| error.is_transient();
+        if self.present.as_ref().err().is_some_and(transient) && previous.present.is_ok() {
+            self.present = previous.present;
+            self.info = previous.info.clone();
+            self.status = previous.status;
+            return self;
+        }
+        if self.info.as_ref().err().is_some_and(transient) && previous.info.is_ok() {
+            self.info = previous.info.clone();
+        }
+        if self.status.as_ref().err().is_some_and(transient) && previous.status.is_ok() {
+            self.status = previous.status;
+        }
+        self
     }
 
     fn unit(&self) -> Option<u8> {
@@ -295,6 +324,31 @@ impl BatteryReading {
             || (known_battery_value(info.design_capacity).is_ok()
                 && info.design_capacity != 0
                 && info.design_capacity <= status.remaining_capacity)
+    }
+
+    /// An alarm is present and `capacity_now <= alarm`: the
+    /// `capacity_level` Low test and half of the wakeup test.
+    fn at_alarm(&self, state: &crate::battery::BatteryStatus) -> bool {
+        self.alarm.is_some_and(|alarm| {
+            known_battery_value(state.remaining_capacity).is_ok()
+                && state.remaining_capacity <= alarm
+        })
+    }
+
+    /// Whether `acpi_battery_update` wakes the system for this reading
+    /// (`drivers/acpi/battery.c:1186-1188`, pinned v7.4-rc5 fe6ff8d5):
+    /// a present battery whose `_BST` reads critical, or whose remaining
+    /// capacity is at or below the alarm. A battery that is absent or
+    /// whose `_STA` / `_BST` failed returns from the update before the
+    /// test, so it never wakes.
+    fn wakes_system(&self) -> bool {
+        if !matches!(self.present, Ok(true)) {
+            return false;
+        }
+        let Ok(state) = &self.status else {
+            return false;
+        };
+        state.state.contains(BatteryStateBits::CRITICAL) || self.at_alarm(state)
     }
 
     fn property(&self, name: &str) -> Result<String, narf_filesystem::FsError> {
@@ -344,10 +398,7 @@ impl BatteryReading {
                 // then NORMAL.
                 let text = if state.state.contains(BatteryStateBits::CRITICAL) {
                     "Critical"
-                } else if self.alarm.is_some_and(|alarm| {
-                    known_battery_value(state.remaining_capacity).is_ok()
-                        && state.remaining_capacity <= alarm
-                }) {
+                } else if self.at_alarm(state) {
                     "Low"
                 } else if self.charged() {
                     "Full"
@@ -523,9 +574,12 @@ impl BatterySupply {
     }
 
     fn reading(self: &Arc<Self>) -> Arc<BatteryReading> {
-        let reading = self
-            .cache
-            .read(|| BatteryReading::read(&self.bat, self.alarm_value()));
+        let reading = self.cache.read(|| {
+            // Only the Arc is taken under the cache lock; the firmware
+            // read and the merge run without it.
+            let previous = self.cache.value.lock().2.clone();
+            BatteryReading::read(&self.bat, self.alarm_value()).keep_last_good(&previous)
+        });
         self.try_arm(&reading);
         if let Some(unit) = reading.unit() {
             use core::sync::atomic::Ordering;
@@ -564,6 +618,21 @@ impl BatterySupply {
     fn changed(self: &Arc<Self>) {
         self.cache.invalidate();
         self.queue_change();
+        self.queue_wakeup_check();
+    }
+
+    /// The end of `acpi_battery_update` on a battery notify
+    /// (`drivers/acpi/battery.c:1186-1188`): read the battery afresh
+    /// and, when it is critical or at its alarm, report a wakeup event
+    /// on its ACPI device (`acpi_pm_wakeup_event`). The read is AML, so
+    /// it runs in task context, never in the notify callback.
+    fn queue_wakeup_check(self: &Arc<Self>) {
+        let supply = self.clone();
+        narf_scheduler::spawn(async move {
+            if supply.reading().wakes_system() {
+                crate::acpi_supply_glue::battery_wakeup_event(&supply.bat.path);
+            }
+        });
     }
 
     fn queue_change(self: &Arc<Self>) {
@@ -600,80 +669,212 @@ impl BatterySupply {
     }
 }
 
-/// Publish only an enumerated battery, in the units its real info reports.
-/// Failed initial info is retried by the bounded lazy cache and notifications;
-/// unit-specific files appear when a successful read identifies their units.
-/// The supply is named after the battery's ACPI device (`acpi_device_bid`,
-/// `sysfs_add_battery`), e.g. `BAT0`; a second supply of the same name is
-/// not registered (`power_supply_register` fails with `-EEXIST`).
-pub fn register_battery_sysfs(bat: BatteryDevice) {
-    let name = narf_aml::acpi_scan::acpi_device_bid(&bat.path);
-    let Some(kobj) = crate::acpi_supply_glue::battery_supply_dir(&bat.path, &name) else {
-        return;
-    };
-    let acpi_path = bat.path.clone();
-    let initial = BatteryReading::read(&bat, None);
-    let supply = Arc::new(BatterySupply {
-        bat,
-        cache: SupplyCache::new(initial),
-        node: Arc::downgrade(&kobj),
-        unit: core::sync::atomic::AtomicU8::new(0xff),
-        unit_publishing: core::sync::atomic::AtomicBool::new(false),
-        event_queued: core::sync::atomic::AtomicBool::new(false),
-        alarm: core::sync::atomic::AtomicU64::new(BATTERY_ALARM_NONE),
-        armed_alarm: core::sync::atomic::AtomicU64::new(BATTERY_ALARM_NONE),
-    });
-    for &name in BATTERY_COMMON {
-        let supply = supply.clone();
-        narf_filesystem::sysfs::kobject_add_fallible_attr(&kobj, name, move || {
-            supply.reading().property(name)
+/// One enumerated `PNP0C0A` battery. Like Linux's `struct acpi_battery`
+/// it outlives its `power_supply`: `acpi_battery_update`
+/// (drivers/acpi/battery.c) registers the supply only while `_STA`
+/// reports the battery installed (`sysfs_add_battery`), unregisters it
+/// when the battery goes away (`sysfs_remove_battery`), and leaves it
+/// alone when `_STA` cannot be read. Every battery notify re-runs that
+/// check (the resume re-read fans out through the same notify), so a
+/// battery pulled at runtime loses `BAT<n>` and one inserted gains it.
+struct BatterySlot {
+    bat: BatteryDevice,
+    /// `acpi_device_bid` of the battery, e.g. `BAT0`.
+    name: String,
+    /// The published supply, while the battery is present.
+    supply: IrqSafeSpinLock<Option<Arc<BatterySupply>>>,
+    /// The `_BTP` alarm across a removal (`battery->alarm` belongs to
+    /// `struct acpi_battery`, not to its power_supply), so a stored
+    /// alarm is programmed again when the battery comes back.
+    alarm: core::sync::atomic::AtomicU64,
+    /// An update was requested since the running one started.
+    update_pending: core::sync::atomic::AtomicBool,
+    /// One update runs at a time; it owns registration.
+    update_running: core::sync::atomic::AtomicBool,
+}
+
+impl BatterySlot {
+    fn new(bat: BatteryDevice) -> Self {
+        let name = narf_aml::acpi_scan::acpi_device_bid(&bat.path);
+        Self {
+            bat,
+            name,
+            supply: IrqSafeSpinLock::new(None),
+            alarm: core::sync::atomic::AtomicU64::new(BATTERY_ALARM_NONE),
+            update_pending: core::sync::atomic::AtomicBool::new(false),
+            update_running: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The published supply, if any.
+    fn supply(&self) -> Option<Arc<BatterySupply>> {
+        self.supply.lock().clone()
+    }
+
+    /// Ask for an update; `true` when the caller now owns running it
+    /// (then it must call [`Self::drain_updates`]).
+    fn request_update(&self) -> bool {
+        use core::sync::atomic::Ordering;
+        self.update_pending.store(true, Ordering::SeqCst);
+        !self.update_running.swap(true, Ordering::SeqCst)
+    }
+
+    /// Run updates until no request is left. Only the owner of
+    /// `update_running` calls this, so registration never races.
+    fn drain_updates(&self) {
+        use core::sync::atomic::Ordering;
+        loop {
+            self.update_pending.store(false, Ordering::SeqCst);
+            self.update(self.bat.present());
+            self.update_running.store(false, Ordering::SeqCst);
+            if !self.update_pending.load(Ordering::SeqCst)
+                || self.update_running.swap(true, Ordering::SeqCst)
+            {
+                return;
+            }
+        }
+    }
+
+    /// Re-check presence from task context: `_STA` is AML and must not
+    /// run in the notify callback.
+    fn queue_update(self: &Arc<Self>) {
+        if self.request_update() {
+            let slot = self.clone();
+            narf_scheduler::spawn(async move { slot.drain_updates() });
+        }
+    }
+
+    /// `acpi_battery_update` for one `_STA` read: publish the supply
+    /// when the battery is present and has none, drop it when the
+    /// battery is gone, and change nothing when `_STA` failed. A supply
+    /// that stays gets the change uevent (`power_supply_changed`).
+    fn update(&self, present: Result<bool, crate::battery::BatteryError>) {
+        let current = self.supply();
+        match (present, current) {
+            (Ok(true), None) => {
+                let published = self.publish();
+                *self.supply.lock() = published;
+            }
+            (Ok(false), Some(_)) => {
+                let gone = self.supply.lock().take();
+                if let Some(supply) = gone {
+                    self.alarm.store(
+                        supply.alarm.load(core::sync::atomic::Ordering::Acquire),
+                        core::sync::atomic::Ordering::Release,
+                    );
+                    self.unpublish(&supply);
+                }
+            }
+            (Ok(true) | Err(_), Some(supply)) => supply.changed(),
+            (Ok(false) | Err(_), None) => {}
+        }
+    }
+
+    /// `sysfs_add_battery`: the supply directory, its attributes, the
+    /// hooks, and `KOBJ_ADD`. Failed initial info is retried by the
+    /// bounded lazy cache and notifications; unit-specific files appear
+    /// when a successful read identifies their units. `None` when the
+    /// class already has a supply of this name (`power_supply_register`
+    /// fails with `-EEXIST`).
+    fn publish(&self) -> Option<Arc<BatterySupply>> {
+        let name = self.name.clone();
+        let kobj = crate::acpi_supply_glue::battery_supply_dir(&self.bat.path, &name)?;
+        let alarm = self.alarm.load(core::sync::atomic::Ordering::Acquire);
+        let initial =
+            BatteryReading::read(&self.bat, (alarm != BATTERY_ALARM_NONE).then_some(alarm));
+        let supply = Arc::new(BatterySupply {
+            bat: self.bat.clone(),
+            cache: SupplyCache::new(initial),
+            node: Arc::downgrade(&kobj),
+            unit: core::sync::atomic::AtomicU8::new(0xff),
+            unit_publishing: core::sync::atomic::AtomicBool::new(false),
+            event_queued: core::sync::atomic::AtomicBool::new(false),
+            alarm: core::sync::atomic::AtomicU64::new(alarm),
+            // Programmed again on the first fresh reading, as Linux's
+            // `acpi_battery_init_alarm` on every (re-)add.
+            armed_alarm: core::sync::atomic::AtomicU64::new(BATTERY_ALARM_NONE),
         });
-    }
-    // Writable `alarm` (0644 in Linux, `drivers/acpi/battery.c:766-800`):
-    // the `_BTP` trip point in µWh, µWh in / µWh÷1000 out. Registered
-    // for every battery, like Linux's static attr group; it reads 0
-    // until an alarm is armed. The store keeps the value even when
-    // `_BTP` fails (Linux ignores that failure too) and the next
-    // fresh reading retries the programming.
-    {
-        let show_supply = supply.clone();
-        let store_supply = supply.clone();
-        kobject_add_writable_attr(
+        for &name in BATTERY_COMMON {
+            let supply = supply.clone();
+            narf_filesystem::sysfs::kobject_add_fallible_attr(&kobj, name, move || {
+                supply.reading().property(name)
+            });
+        }
+        // Writable `alarm` (0644 in Linux, `drivers/acpi/battery.c:766-800`):
+        // the `_BTP` trip point in µWh, µWh in / µWh÷1000 out. Registered
+        // for every battery, like Linux's static attr group; it reads 0
+        // until an alarm is armed. The store keeps the value even when
+        // `_BTP` fails (Linux ignores that failure too) and the next
+        // fresh reading retries the programming.
+        {
+            let show_supply = supply.clone();
+            let store_supply = supply.clone();
+            kobject_add_writable_attr(
+                &kobj,
+                "alarm",
+                move || {
+                    show_supply
+                        .alarm_value()
+                        .map_or_else(|| "0\n".to_string(), |alarm| format!("{}\n", alarm * 1000))
+                },
+                move |data| {
+                    let raw = parse_alarm_store(data)?;
+                    store_supply.set_alarm(raw);
+                    Ok(())
+                },
+            );
+        }
+        let _ = supply.reading();
+        // Preserve the existing store, synthetic UUID handling and netlink path;
+        // replace its static show callback with the same live snapshot as attrs.
+        narf_filesystem::sysfs::kobject_add_uevent_attr(&kobj, String::new());
+        let event_supply = supply.clone();
+        let event_name = name.clone();
+        kobject_add_attr(&kobj, "uevent", move || {
+            event_supply.reading().uevent(&event_name)
+                + &crate::power_supply_ext::uevent_lines(&event_name)
+        });
+        // Battery hooks (charge-control extensions) attach from here on.
+        crate::power_supply_ext::battery_published(&name, &self.bat.path, &kobj);
+        narf_filesystem::sysfs::kobject_emit_uevent(
             &kobj,
-            "alarm",
-            move || {
-                show_supply
-                    .alarm_value()
-                    .map_or_else(|| "0\n".to_string(), |alarm| format!("{}\n", alarm * 1000))
-            },
-            move |data| {
-                let raw = parse_alarm_store(data)?;
-                store_supply.set_alarm(raw);
-                Ok(())
-            },
+            narf_filesystem::uevent::UeventAction::Add,
         );
+        Some(supply)
     }
-    let _ = supply.reading();
-    // Preserve the existing store, synthetic UUID handling and netlink path;
-    // replace its static show callback with the same live snapshot as attrs.
-    narf_filesystem::sysfs::kobject_add_uevent_attr(&kobj, String::new());
-    let event_supply = supply.clone();
-    let event_name = name.clone();
-    kobject_add_attr(&kobj, "uevent", move || {
-        event_supply.reading().uevent(&event_name)
-            + &crate::power_supply_ext::uevent_lines(&event_name)
-    });
-    let weak = Arc::downgrade(&supply);
+
+    /// `sysfs_remove_battery`: the hooks go first
+    /// (`battery_hook_remove_battery`), then the supply
+    /// (`power_supply_unregister`).
+    fn unpublish(&self, supply: &BatterySupply) {
+        crate::power_supply_ext::battery_unpublished(&self.name);
+        if let Some(node) = supply.node.upgrade() {
+            crate::acpi_supply_glue::battery_supply_dir_remove(&self.bat.path, &node);
+        }
+    }
+}
+
+/// Bind the battery driver to an enumerated battery and publish its
+/// supply while `_STA` reports it present (see [`BatterySlot`]). The
+/// supply is named after the battery's ACPI device (`acpi_device_bid`,
+/// `sysfs_add_battery`), e.g. `BAT0`, in the units its real info reports.
+pub fn register_battery_sysfs(bat: BatteryDevice) {
+    let slot = Arc::new(BatterySlot::new(bat));
+    let notified = slot.clone();
     crate::battery::subscribe(move |event| {
-        if let Some(supply) = weak.upgrade() {
+        // Drop the cached reading now, so a read racing the update
+        // below sees fresh firmware state, not the pre-notify one.
+        if let Some(supply) = notified.supply() {
             if *event == crate::battery::BatteryTripEvent::InfoChanged {
                 supply.invalidate_alarm_programming();
             }
-            supply.changed();
+            supply.cache.invalidate();
         }
+        notified.queue_update();
     });
-    // Battery hooks (charge-control extensions) attach from here on.
-    crate::power_supply_ext::battery_published(&name, &acpi_path, &kobj);
+    if slot.request_update() {
+        slot.drain_updates();
+    }
 }
 
 /// Enumerated mains adapter with a real cached `_PSR` value. Firmware errors
@@ -1070,8 +1271,9 @@ pub fn populate_power_supply_and_thermal() {
     }
 
     // AC adapters: one /sys/class/power_supply/<bid>/ per ACPI0003
-    // device, named after its ACPI device name (e.g. ACAD), as Linux.
-    for ac in crate::ac::enumerate() {
+    // device that probed, named after its ACPI device name (e.g. ACAD),
+    // as Linux. An adapter whose `_PSR` fails at probe gets none.
+    for ac in crate::ac::adapters() {
         register_ac_sysfs(ac);
     }
 
@@ -1490,6 +1692,47 @@ mod tests {
         "power/sysfs_bridge",
         smoke_sysfs_bat_critical_at_full_is_not_full
     );
+
+    /// `acpi_battery_update` wakes the system for a critical battery or
+    /// one at or below its alarm, and for nothing else
+    /// (`drivers/acpi/battery.c:1186-1188`; #2734).
+    fn smoke_battery_wakes_on_critical_or_alarm() -> TestResult {
+        let mut reading = battery_reading_fixture(0);
+        if reading.wakes_system() {
+            return TestResult::Fail("a discharging battery with no alarm woke the system");
+        }
+        reading.alarm = Some(10_000);
+        if reading.wakes_system() {
+            return TestResult::Fail("a battery above its alarm woke the system");
+        }
+        reading.alarm = Some(23_500);
+        if !reading.wakes_system() {
+            return TestResult::Fail("a battery at its alarm did not wake the system");
+        }
+        reading.status.as_mut().unwrap().remaining_capacity = BATTERY_UNKNOWN;
+        if reading.wakes_system() {
+            return TestResult::Fail("an unknown capacity counted as below the alarm");
+        }
+        reading.alarm = None;
+        reading.status.as_mut().unwrap().state = BatteryStateBits::CRITICAL;
+        if !reading.wakes_system() {
+            return TestResult::Fail("a critical battery did not wake the system");
+        }
+        reading.present = Ok(false);
+        if reading.wakes_system() {
+            return TestResult::Fail("an absent battery woke the system");
+        }
+        reading.present = Ok(true);
+        reading.status = Err(crate::battery::BatteryError::MethodMissing);
+        if reading.wakes_system() {
+            return TestResult::Fail("a failed _BST woke the system");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_battery_wakes_on_critical_or_alarm
+    );
     fn smoke_alarm_store_parses_microwatt_hours() -> TestResult {
         // Linux alarm_store: kstrtoul, then alarm = x / 1000.
         if parse_alarm_store(b"5000000\n").ok() != Some(5000) {
@@ -1569,6 +1812,70 @@ mod tests {
     kernel_test_in!(
         "power/sysfs_bridge",
         smoke_battery_alarm_default_store_and_rearm
+    );
+
+    /// `_STA` battery presence decides whether the supply exists, as in
+    /// Linux's `acpi_battery_update` (#2726): no supply while the battery
+    /// is absent or `_STA` fails at probe, one on insertion, none after
+    /// removal, and the `_BTP` alarm survives the round trip.
+    fn smoke_battery_sta_publishes_and_removes_supply() -> TestResult {
+        use crate::battery::BatteryError;
+        const NAME: &str = "BAT9-sta-test";
+        let class = class_register("power_supply");
+        let mut slot = BatterySlot::new(crate::battery::BatteryDevice {
+            path: "\\_SB.NARF.NT26".to_string(),
+        });
+        slot.name = NAME.to_string();
+        let listed = || {
+            crate::power_supply_ext::batteries()
+                .iter()
+                .any(|b| b.name == NAME)
+        };
+        let published = || class.get_child(NAME).is_some() || class.get_symlink(NAME).is_some();
+        let result = (|| {
+            slot.update(Ok(false));
+            if slot.supply().is_some() || published() || listed() {
+                return TestResult::Fail("absent battery published a supply");
+            }
+            slot.update(Err(BatteryError::EvalFailed));
+            if slot.supply().is_some() || published() {
+                return TestResult::Fail("unreadable _STA published a supply");
+            }
+            slot.update(Ok(true));
+            let Some(supply) = slot.supply() else {
+                return TestResult::Fail("inserted battery not published");
+            };
+            let Some(node) = class.get_child(NAME) else {
+                return TestResult::Fail("inserted battery has no supply directory");
+            };
+            if !node.has_attr("present") || !node.has_attr("alarm") || !listed() {
+                return TestResult::Fail("inserted battery supply incomplete");
+            }
+            supply.set_alarm(7_000);
+            drop(supply);
+            drop(node);
+            slot.update(Ok(false));
+            if slot.supply().is_some() || published() || listed() {
+                return TestResult::Fail("removed battery kept its supply");
+            }
+            slot.update(Ok(true));
+            let Some(supply) = slot.supply() else {
+                return TestResult::Fail("re-inserted battery not published");
+            };
+            if !published() || supply.alarm_value() != Some(7_000) {
+                return TestResult::Fail("re-inserted battery lost its supply or alarm");
+            }
+            TestResult::Pass
+        })();
+        slot.update(Ok(false));
+        if published() || listed() {
+            return TestResult::Fail("cleanup left the supply");
+        }
+        result
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_battery_sta_publishes_and_removes_supply
     );
 
     fn smoke_supply_cache_invalidation_and_contention() -> TestResult {
@@ -2630,4 +2937,91 @@ mod tests {
     }
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!("power/sysfs_bridge", smoke_sysfs_cpufreq_unseeded_cpu);
+
+    /// #2745: an EC timeout used to blank the battery supply (EIO on
+    /// every attribute) until the next good read. Linux keeps the last
+    /// good `_BIX` / `_BST` across a failed update; so does the bridge,
+    /// for a transient error only.
+    fn smoke_battery_reading_keeps_last_good_on_timeout() -> TestResult {
+        use crate::battery::BatteryError;
+        let good = battery_reading_fixture(0);
+        let failed = |present, info, status| BatteryReading {
+            present,
+            info,
+            status,
+            system_supplied: true,
+            alarm: Some(7),
+        };
+
+        // _BST timed out: the status is the last good one, the rest fresh.
+        let kept =
+            failed(Ok(true), good.info.clone(), Err(BatteryError::Timeout)).keep_last_good(&good);
+        if kept.status != good.status
+            || kept.property("status").ok().as_deref() != Some("Discharging\n")
+        {
+            return TestResult::Fail("timed-out _BST blanked the battery status");
+        }
+        if !kept.system_supplied || kept.alarm != Some(7) {
+            return TestResult::Fail("retention replaced the fresh non-firmware fields");
+        }
+        // Info timed out too.
+        let kept = failed(
+            Ok(true),
+            Err(BatteryError::Timeout),
+            Err(BatteryError::Timeout),
+        )
+        .keep_last_good(&good);
+        if kept.info != good.info || kept.property("capacity").ok().as_deref() != Some("50\n") {
+            return TestResult::Fail("timed-out _BIX blanked the battery info");
+        }
+        // _STA timed out: the whole previous firmware reading stands.
+        let kept = failed(
+            Err(BatteryError::Timeout),
+            Err(BatteryError::NotPresent),
+            Err(BatteryError::NotPresent),
+        )
+        .keep_last_good(&good);
+        if kept.present != Ok(true) || kept.info != good.info || kept.status != good.status {
+            return TestResult::Fail("timed-out _STA dropped the battery");
+        }
+        // Nothing good to keep: the timeout surfaces as an I/O error.
+        let first = failed(Ok(true), good.info.clone(), Err(BatteryError::Timeout)).keep_last_good(
+            &failed(
+                Ok(true),
+                Err(BatteryError::Timeout),
+                Err(BatteryError::Timeout),
+            ),
+        );
+        if first.status != Err(BatteryError::Timeout) {
+            return TestResult::Fail("a timeout fabricated a status with nothing cached");
+        }
+        // Permanent failures and a removed battery replace the old state.
+        for error in [
+            BatteryError::EvalFailed,
+            BatteryError::MethodMissing,
+            BatteryError::InvalidField,
+        ] {
+            let fresh = failed(Ok(true), good.info.clone(), Err(error)).keep_last_good(&good);
+            if fresh.status != Err(error) {
+                return TestResult::Fail("a permanent _BST failure served a stale status");
+            }
+        }
+        let removed = failed(
+            Ok(false),
+            Err(BatteryError::NotPresent),
+            Err(BatteryError::NotPresent),
+        )
+        .keep_last_good(&good);
+        if removed.present != Ok(false)
+            || removed.status.is_ok()
+            || removed.property("status") != Err(narf_filesystem::FsError::NoDevice)
+        {
+            return TestResult::Fail("a removed battery kept its last reading");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_battery_reading_keeps_last_good_on_timeout
+    );
 }

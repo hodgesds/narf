@@ -140,3 +140,52 @@ kernel_test_in!(
     "aml/field-value",
     actual_field_value_and_method_preserve_type
 );
+
+/// #2745: an EC transaction that times out fails the EmbeddedControl
+/// access and the method (`AE_TIME`, as Linux's `acpi_ec_space_handler`
+/// returns for `-ETIME`) instead of reading as a live zero, while a
+/// platform with no EC keeps its legacy zero read / silent write.
+fn ec_timeout_fails_the_access_not_a_zero_read() -> TestResult {
+    let stalled = |offset: u8| {
+        if offset == 0x31 {
+            Err(FieldAccessError::Timeout)
+        } else {
+            Ok(0xA0 | offset)
+        }
+    };
+    if ec_unit_read(0x30, 2, stalled) != Err(FieldAccessError::Timeout) {
+        return TestResult::Fail("timed-out EC byte read as data");
+    }
+    if ec_unit_read(0x2E, 2, stalled) != Ok(0xAF_AE) {
+        return TestResult::Fail("healthy EC word read");
+    }
+    if ec_unit_read(0x30, 4, |_| Err(FieldAccessError::Unsupported)) != Ok(0) {
+        return TestResult::Fail("EC-less platform lost its zero read");
+    }
+    let mut written = Vec::new();
+    let write = ec_unit_write(0x40, 2, 0xBEEF, |offset, byte| {
+        written.push((offset, byte));
+        if offset == 0x40 {
+            Ok(())
+        } else {
+            Err(FieldAccessError::Timeout)
+        }
+    });
+    if write != Err(FieldAccessError::Timeout) || written != [(0x40, 0xEF), (0x41, 0xBE)] {
+        return TestResult::Fail("timed-out EC write reported success");
+    }
+    if ec_unit_write(0x40, 2, 0xBEEF, |_, _| Err(FieldAccessError::Unsupported)) != Ok(()) {
+        return TestResult::Fail("EC-less platform write stopped being a no-op");
+    }
+    if AmlError::from(FieldAccessError::Timeout) != AmlError::Timeout
+        || AmlError::from(FieldAccessError::Unsupported) != AmlError::FieldAccess
+        || AmlError::from(FieldAccessError::NoField) != AmlError::FieldAccess
+    {
+        return TestResult::Fail("field error did not keep the EC timeout distinct");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "aml/field-value",
+    ec_timeout_fails_the_access_not_a_zero_read
+);

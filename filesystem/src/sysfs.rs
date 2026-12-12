@@ -2029,8 +2029,8 @@ fn pci_wakeup_sysfs_change(device: &narf_bus::BusDevice, capable: bool) {
 /// `wakeup_count`, `expire_count`, `relax_count`, `active_time_ms`,
 /// `total_time_ms`, `max_time_ms`, `last_change_ms` and
 /// `prevent_suspend_time_ms` (0: no autosleep), plus `device` (the PCI
-/// function or platform device) and `subsystem` links. NARF keeps the node in the class
-/// directory instead of below the device.
+/// function, platform device or ACPI device object) and `subsystem` links.
+/// NARF keeps the node in the class directory instead of below the device.
 fn wakeup_class_change(device: narf_bus::wakeup::WakeupDevice, id: u32, add: bool) {
     use narf_bus::wakeup::WakeupDevice;
     let class = class_register("wakeup");
@@ -2105,6 +2105,7 @@ fn wakeup_class_change(device: narf_bus::wakeup::WakeupDevice, id: u32, add: boo
             format!("devices/{}/{}", pci_host_name(addr), pci_slot_name(addr))
         }
         WakeupDevice::Platform(name) => format!("bus/platform/devices/{name}"),
+        WakeupDevice::Acpi(name) => format!("bus/acpi/devices/{name}"),
         WakeupDevice::Bus(_) => return,
     };
     node.add_symlink("device", format!("../../../{parent}"));
