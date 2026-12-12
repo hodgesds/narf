@@ -135,7 +135,12 @@
 //! ALPS, then Elantech, then TrackPoint, then RESET_DIS + a full
 //! reset (the vendor probes can confuse a plain mouse), then
 //! Explorer (whose knock includes the IntelliMouse knock as a
-//! prefix), then IntelliMouse, then bare PS/2 fallback. An
+//! prefix), then IntelliMouse, then bare PS/2 fallback. The vendor
+//! probes are first-match-wins, as in Linux: a Synaptics match is
+//! never re-probed as ALPS, Elantech, or TrackPoint, and an ALPS or
+//! Elantech claim returns before the later probes run. A probe that
+//! detects but fails to enable (ALPS) still falls through to the
+//! next family, matching Linux's `*_init` failure path. An
 //! Elantech match claims the device outright — absolute
 //! mode is already enabled, so the wheel knocks must not run after it.
 //! An ALPS match claims it the same way, once `alps_enable_absolute`
@@ -2469,18 +2474,25 @@ pub fn elantech_needs_reenable(dmi_vendor: &str, dmi_product: &str) -> bool {
 }
 
 /// Negotiate the active protocol, in Linux `psmouse_extensions()`
-/// order: Synaptics detect, ALPS detect + absolute-mode enablement
-/// (a match claims the device outright and returns immediately,
-/// before any reset or wheel knock — the reset would drop absolute
-/// mode again, and the knocks must not run on an absolute-mode pad),
-/// Elantech detect (magic knock + firmware signature +
-/// absolute-mode enablement — a match claims the device outright
-/// and returns immediately, before any reset or wheel knock),
-/// TrackPoint secondary ID (claims the standard protocol),
-/// RESET_DIS + full reset to defaults, Explorer attempt
-/// (IntelliMouse knock as its prefix, then the Explorer knock;
-/// ID must be `0x04`, then the 4.0 tilt knock), IntelliMouse
-/// attempt (ID must be `0x03`), bare PS/2 fallback.
+/// order, first-match-wins: Synaptics detect (a match claims the
+/// device — ALPS, Elantech, and TrackPoint are never probed after
+/// it, exactly as Linux returns from `synaptics_init` before trying
+/// the later families; absolute-mode enablement itself is deferred
+/// to the caller, so the reset + wheel knocks below still run to
+/// settle the relative-mode fallback protocol), ALPS detect +
+/// absolute-mode enablement (a match claims the device outright and
+/// returns immediately, before any reset or wheel knock — the reset
+/// would drop absolute mode again, and the knocks must not run on
+/// an absolute-mode pad; a detected pad whose enablement fails
+/// falls through, as a failed Linux `alps_init` does), Elantech
+/// detect (magic knock + firmware signature + absolute-mode
+/// enablement — a match claims the device outright and returns
+/// immediately, before any reset or wheel knock), TrackPoint
+/// secondary ID (claims the standard protocol), RESET_DIS + full
+/// reset to defaults, Explorer attempt (IntelliMouse knock as its
+/// prefix, then the Explorer knock; ID must be `0x04`, then the 4.0
+/// tilt knock), IntelliMouse attempt (ID must be `0x03`), bare PS/2
+/// fallback.
 ///
 /// The vendor probes run before the wheel knocks because some
 /// Synaptics pads emulate the IntelliMouse protocol — probing them
@@ -2560,30 +2572,39 @@ pub fn negotiate_protocol_with_dmi_quirks<T: Ps2Transport>(
         clear_alps_info();
     }
     // Elantech, in Linux order (after Synaptics/ALPS, before the
-    // reset + wheel knocks). A match wins over an earlier vendor
-    // match: a device answering the Elantech magic knock *and* the
-    // firmware signature is Elantech, whatever the earlier probes
-    // thought. Absolute mode is already enabled on return, so the
-    // wheel knocks must not run afterwards.
-    if let Some(info) = detect_elantech(t, mode, quirks) {
-        set_elantech_info(&info);
-        let proto = if info.hw_version == 1 {
-            PsmouseProtocol::ElantechV1
-        } else {
-            PsmouseProtocol::Elantech
-        };
-        return (PsmouseHardware::Elantech, proto);
-    }
+    // reset + wheel knocks). First-match-wins: a Synaptics match
+    // above already claimed the device, so the Elantech knock must
+    // not run on it — Linux returns from `synaptics_init` before
+    // `elantech_init` is ever tried, and a device answering both
+    // knocks is Synaptics there. (This reverses the previous
+    // Elantech-over-Synaptics override; see issue #2832.) A failed
+    // ALPS enablement does not claim the device, so Elantech still
+    // runs after it. Absolute mode is already enabled on an
+    // Elantech return, so the wheel knocks must not run afterwards.
+    if hw != PsmouseHardware::Synaptics {
+        if let Some(info) = detect_elantech(t, mode, quirks) {
+            set_elantech_info(&info);
+            let proto = if info.hw_version == 1 {
+                PsmouseProtocol::ElantechV1
+            } else {
+                PsmouseProtocol::Elantech
+            };
+            return (PsmouseHardware::Elantech, proto);
+        }
 
-    // TrackPoint claims the standard three-byte protocol before the full
-    // reset and wheel knocks, in Linux psmouse_extensions order. Compatible
-    // Elan/NXP/Synaptics variants do not support IBM extended-register writes.
-    if let Some(info) = detect_trackpoint(t) {
-        TRACKPOINT_INFO.store(
-            ((info.variant as u16) << 8) | info.firmware as u16,
-            Ordering::Release,
-        );
-        return (PsmouseHardware::TrackPoint, PsmouseProtocol::Standard);
+        // TrackPoint claims the standard three-byte protocol before
+        // the full reset and wheel knocks, in Linux
+        // psmouse_extensions order — and, like Elantech, only when
+        // no earlier family claimed the device. Compatible
+        // Elan/NXP/Synaptics variants do not support IBM
+        // extended-register writes.
+        if let Some(info) = detect_trackpoint(t) {
+            TRACKPOINT_INFO.store(
+                ((info.variant as u16) << 8) | info.firmware as u16,
+                Ordering::Release,
+            );
+            return (PsmouseHardware::TrackPoint, PsmouseProtocol::Standard);
+        }
     }
 
     // Reset to defaults before the wheel knocks (Linux
