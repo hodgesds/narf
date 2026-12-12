@@ -539,6 +539,8 @@ fn e2e_aml_sysio_opregion_registration() -> TestResult {
     match crate::oregion::write_field("\\E9PT", 0x99) {
         Ok(()) => {}
         Err(crate::oregion::FieldAccessError::Unsupported) => {}
+        // EC-only (a stalled EC transaction); never a SystemIO result.
+        Err(crate::oregion::FieldAccessError::Timeout) => {}
         Err(crate::oregion::FieldAccessError::NoField) => {
             return TestResult::Fail("E09: write_field returned NoField");
         }
@@ -697,6 +699,8 @@ fn e2e_aml_ec_opregion_registration() -> TestResult {
     // read_field must not return NoField / NoRegion.
     match crate::oregion::read_field("\\EBR0") {
         Ok(_) | Err(crate::oregion::FieldAccessError::Unsupported) => {}
+        // A live but stalled EC fails the read; still registered.
+        Err(crate::oregion::FieldAccessError::Timeout) => {}
         Err(crate::oregion::FieldAccessError::NoField) => {
             return TestResult::Fail("E11: read_field returned NoField");
         }

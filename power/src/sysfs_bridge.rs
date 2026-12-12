@@ -222,7 +222,9 @@ struct BatteryReading {
 
 fn battery_error(error: crate::battery::BatteryError) -> narf_filesystem::FsError {
     match error {
-        crate::battery::BatteryError::MethodMissing => narf_filesystem::FsError::NoDevice,
+        crate::battery::BatteryError::MethodMissing | crate::battery::BatteryError::NotPresent => {
+            narf_filesystem::FsError::NoDevice
+        }
         _ => narf_filesystem::FsError::Io(narf_block::BlockError::IOError),
     }
 }
@@ -254,8 +256,8 @@ impl BatteryReading {
             (bat.info(), bat.status())
         } else {
             (
-                Err(crate::battery::BatteryError::MethodMissing),
-                Err(crate::battery::BatteryError::MethodMissing),
+                Err(crate::battery::BatteryError::NotPresent),
+                Err(crate::battery::BatteryError::NotPresent),
             )
         };
         Self {
@@ -265,6 +267,30 @@ impl BatteryReading {
             system_supplied: crate::ac::present(),
             alarm,
         }
+    }
+
+    /// Keep the last good firmware state across a transient failure.
+    /// Linux's `acpi_battery_update` returns the error and leaves the
+    /// old `_BIX` / `_BST` state in place, and the property read serves
+    /// it (drivers/acpi/battery.c), so an EC timeout never blanks the
+    /// supply. Here a timed-out `_STA` keeps the whole previous reading
+    /// and a timed-out info or status read keeps that part; a removed
+    /// battery or a missing / broken method replaces it (#2745).
+    fn keep_last_good(mut self, previous: &Self) -> Self {
+        let transient = |error: &crate::battery::BatteryError| error.is_transient();
+        if self.present.as_ref().err().is_some_and(transient) && previous.present.is_ok() {
+            self.present = previous.present;
+            self.info = previous.info.clone();
+            self.status = previous.status;
+            return self;
+        }
+        if self.info.as_ref().err().is_some_and(transient) && previous.info.is_ok() {
+            self.info = previous.info.clone();
+        }
+        if self.status.as_ref().err().is_some_and(transient) && previous.status.is_ok() {
+            self.status = previous.status;
+        }
+        self
     }
 
     fn unit(&self) -> Option<u8> {
@@ -523,9 +549,12 @@ impl BatterySupply {
     }
 
     fn reading(self: &Arc<Self>) -> Arc<BatteryReading> {
-        let reading = self
-            .cache
-            .read(|| BatteryReading::read(&self.bat, self.alarm_value()));
+        let reading = self.cache.read(|| {
+            // Only the Arc is taken under the cache lock; the firmware
+            // read and the merge run without it.
+            let previous = self.cache.value.lock().2.clone();
+            BatteryReading::read(&self.bat, self.alarm_value()).keep_last_good(&previous)
+        });
         self.try_arm(&reading);
         if let Some(unit) = reading.unit() {
             use core::sync::atomic::Ordering;
@@ -2630,4 +2659,91 @@ mod tests {
     }
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!("power/sysfs_bridge", smoke_sysfs_cpufreq_unseeded_cpu);
+
+    /// #2745: an EC timeout used to blank the battery supply (EIO on
+    /// every attribute) until the next good read. Linux keeps the last
+    /// good `_BIX` / `_BST` across a failed update; so does the bridge,
+    /// for a transient error only.
+    fn smoke_battery_reading_keeps_last_good_on_timeout() -> TestResult {
+        use crate::battery::BatteryError;
+        let good = battery_reading_fixture(0);
+        let failed = |present, info, status| BatteryReading {
+            present,
+            info,
+            status,
+            system_supplied: true,
+            alarm: Some(7),
+        };
+
+        // _BST timed out: the status is the last good one, the rest fresh.
+        let kept =
+            failed(Ok(true), good.info.clone(), Err(BatteryError::Timeout)).keep_last_good(&good);
+        if kept.status != good.status
+            || kept.property("status").ok().as_deref() != Some("Discharging\n")
+        {
+            return TestResult::Fail("timed-out _BST blanked the battery status");
+        }
+        if !kept.system_supplied || kept.alarm != Some(7) {
+            return TestResult::Fail("retention replaced the fresh non-firmware fields");
+        }
+        // Info timed out too.
+        let kept = failed(
+            Ok(true),
+            Err(BatteryError::Timeout),
+            Err(BatteryError::Timeout),
+        )
+        .keep_last_good(&good);
+        if kept.info != good.info || kept.property("capacity").ok().as_deref() != Some("50\n") {
+            return TestResult::Fail("timed-out _BIX blanked the battery info");
+        }
+        // _STA timed out: the whole previous firmware reading stands.
+        let kept = failed(
+            Err(BatteryError::Timeout),
+            Err(BatteryError::NotPresent),
+            Err(BatteryError::NotPresent),
+        )
+        .keep_last_good(&good);
+        if kept.present != Ok(true) || kept.info != good.info || kept.status != good.status {
+            return TestResult::Fail("timed-out _STA dropped the battery");
+        }
+        // Nothing good to keep: the timeout surfaces as an I/O error.
+        let first = failed(Ok(true), good.info.clone(), Err(BatteryError::Timeout)).keep_last_good(
+            &failed(
+                Ok(true),
+                Err(BatteryError::Timeout),
+                Err(BatteryError::Timeout),
+            ),
+        );
+        if first.status != Err(BatteryError::Timeout) {
+            return TestResult::Fail("a timeout fabricated a status with nothing cached");
+        }
+        // Permanent failures and a removed battery replace the old state.
+        for error in [
+            BatteryError::EvalFailed,
+            BatteryError::MethodMissing,
+            BatteryError::InvalidField,
+        ] {
+            let fresh = failed(Ok(true), good.info.clone(), Err(error)).keep_last_good(&good);
+            if fresh.status != Err(error) {
+                return TestResult::Fail("a permanent _BST failure served a stale status");
+            }
+        }
+        let removed = failed(
+            Ok(false),
+            Err(BatteryError::NotPresent),
+            Err(BatteryError::NotPresent),
+        )
+        .keep_last_good(&good);
+        if removed.present != Ok(false)
+            || removed.status.is_ok()
+            || removed.property("status") != Err(narf_filesystem::FsError::NoDevice)
+        {
+            return TestResult::Fail("a removed battery kept its last reading");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_battery_reading_keeps_last_good_on_timeout
+    );
 }

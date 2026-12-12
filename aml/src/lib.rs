@@ -188,7 +188,8 @@ pub enum AmlError {
     /// field, no backing region, unsupported space, or a field
     /// with an invalid or unsupported access). The silent-zero sweep: the TermArg
     /// field-read arm used to fold this to `Integer(0)`, so a dead
-    /// EC/field read was indistinguishable from a live zero.
+    /// EC/field read was indistinguishable from a live zero. A
+    /// timed-out EC transaction is [`AmlError::Timeout`] instead.
     FieldAccess,
     /// A TermArg name lookup resolved to no node at all (the
     /// `Return (RBUF)` shape from #2673: the name missed and the
@@ -210,6 +211,13 @@ pub enum AmlError {
     /// `AE_AML_BUFFER_LIMIT`, `AE_ALREADY_EXISTS`, `AE_BAD_SIGNATURE`,
     /// `AE_AML_STRING_LIMIT`). The method aborts, as in ACPICA.
     TableLoad,
+    /// An OpRegion access timed out — today an EmbeddedControl
+    /// transaction (`FieldAccessError::Timeout`): ACPICA `AE_TIME`, which
+    /// Linux's `acpi_ec_space_handler` (drivers/acpi/ec.c) returns for an
+    /// EC `-ETIME`. Kept apart from `FieldAccess` so callers can tell a
+    /// transient EC stall from a field that cannot be read at all, and
+    /// from a missing method.
+    Timeout,
 }
 
 /// Recursion budgets for AML evaluation and namespace build
@@ -255,6 +263,18 @@ pub(crate) const MAX_EVAL_NESTING: u32 = 32;
 /// PowerResource/ThermalZone/If while building the namespace
 /// from a table.
 pub(crate) const MAX_NAMESPACE_DEPTH: u32 = 16;
+
+/// A failed OpRegion field access aborts the method: a timed-out EC
+/// transaction as [`AmlError::Timeout`], every other failure as
+/// [`AmlError::FieldAccess`].
+impl From<oregion::FieldAccessError> for AmlError {
+    fn from(error: oregion::FieldAccessError) -> Self {
+        match error {
+            oregion::FieldAccessError::Timeout => Self::Timeout,
+            _ => Self::FieldAccess,
+        }
+    }
+}
 
 impl From<AcpiError> for AmlError {
     fn from(e: AcpiError) -> Self {
