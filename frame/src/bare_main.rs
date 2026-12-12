@@ -1405,11 +1405,18 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         // `_ap_start_rust`.
         let (pv_send_ipi_supported, pv_tlb) = narf_memory::kvm_pv::detect();
         narf_memory::kvm_pv::register_steal_time_current_cpu();
+        // kvmclock guest side (#3549): BSP registers its pvclock
+        // area plus the global wall-clock area; APs register
+        // their own pvclock areas in `_ap_start_rust`. All
+        // feature-gated no-ops off KVM.
+        narf_memory::kvm_pv::register_kvmclock_current_cpu();
+        narf_memory::kvm_pv::register_wall_clock();
         let _ = writeln!(
             console::Writer,
-            "  kvm-pv: send_ipi=off (supported={}) tlb_flush={}",
+            "  kvm-pv: send_ipi=off (supported={}) tlb_flush={} kvmclock={}",
             pv_send_ipi_supported,
-            pv_tlb
+            pv_tlb,
+            narf_memory::kvm_pv::kvmclock_available()
         );
 
         // Per-task kernel-stack retargeting is independent of the LAPIC
