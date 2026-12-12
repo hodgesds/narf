@@ -49,12 +49,21 @@ jobs:
   # A `ci-full` PR label forces a full run. A docs-only PR diff (every
   # changed path documentation/metadata) sets `docs_only` and runs no
   # test job at all — only `changes`, `fmt`, and the lint aggregator.
+  # A module-only PR diff (every non-doc path a `.rs` file that only a
+  # dual-build crate's loadable `.ko` compiles — its
+  # `#[cfg(feature = "module")]` modules, e.g. `module_probe.rs`) sets
+  # `module_only` and runs only the module tests: `build-module`, clippy
+  # on the changed crates, and `kernel-test` narrowed to `modules/e2e`
+  # when the crate is a kernel-test `.ko` fixture. The kernel image is
+  # unchanged by such a diff, so host tests, packaging, boot-smoke and
+  # the smokes skip.
   changes:
     name: compute affected
     runs-on: ubuntu-latest
     outputs:
       full: ${{ steps.affected.outputs.full }}
       docs_only: ${{ steps.affected.outputs.docs_only }}
+      module_only: ${{ steps.affected.outputs.module_only }}
       run_clippy: ${{ steps.affected.outputs.run_clippy }}
       clippy_arches: ${{ steps.affected.outputs.clippy_arches }}
       clippy_crates: ${{ steps.affected.outputs.clippy_crates }}
@@ -118,7 +127,7 @@ jobs:
   host-tests:
     name: host unit tests
     needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.module_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -132,7 +141,7 @@ jobs:
   packaging:
     name: native package and UEFI layout tests
     needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.module_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -1044,7 +1053,11 @@ jobs:
           cargo narf test test --arch=x86_64 --features cgroup-all,container \
             --subsystem drivers/net/e1000 --kernel-tests-only
 
+      # Skipped on a module-only diff: that run is narrowed to the
+      # `modules/e2e` fixtures, and the kernel these subsystems test is
+      # unchanged by it.
       - name: cargo narf test test — native ring opt-in
+        if: needs.changes.outputs.module_only != 'true'
         timeout-minutes: 20
         env:
           XTASK_QEMU_TIMEOUT_SECS: "1200"
