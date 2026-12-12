@@ -781,6 +781,8 @@ struct RegFrame {
     ret: Option<SyscallReturn>,
     /// The thread runs an i386 program.
     ia32: bool,
+    /// The call is an `int 0x80` (`in_ia32_syscall`).
+    int80: bool,
     /// The FP/SIMD state the frame holds, if any (arm64's trap frame does).
     fp: alloc::vec::Vec<u8>,
 }
@@ -873,6 +875,9 @@ impl TrapContext for RegFrame {
     }
     fn in_compat_mode(&self) -> bool {
         self.ia32
+    }
+    fn in_ia32_syscall(&self) -> bool {
+        self.int80
     }
     fn user_fp_state(&self, out: &mut crate::syscall::UserFpBytes) -> bool {
         if self.fp.len() != out.len() {
@@ -1286,6 +1291,7 @@ fn smoke_abi_ptrace_int80_has_syscall_stops() -> TestResult {
         resume(PTRACE_SYSCALL)?;
         let mut frame = RegFrame::syscall(NR, 0);
         frame.ia32 = true;
+        frame.int80 = true;
         set_task(SIB_TASK);
         crate::compat32::dispatch(NR as u32, &mut frame);
         set_task(FAKE_TASK);
@@ -1300,6 +1306,35 @@ fn smoke_abi_ptrace_int80_has_syscall_stops() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_int80_has_syscall_stops);
+
+/// A 64-bit thread's `int 0x80` is an i386 call to its tracer too (Linux
+/// `do_int80_syscall_32` sets TS_COMPAT whatever the mode): its stops say
+/// `AUDIT_ARCH_I386`, with the i386 arguments. Checked against a Linux host.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ptrace_int80_of_a_64bit_thread_is_i386() -> TestResult {
+    const NR: u64 = 20; // i386 getpid
+    with_tracee(|| {
+        trap_seized(PTRACE_O_TRACESYSGOOD)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(NR, 0);
+        frame.int80 = true;
+        set_task(SIB_TASK);
+        crate::compat32::dispatch(NR as u32, &mut frame);
+        set_task(FAKE_TASK);
+        let ret = frame.ret.map(|r| r.value);
+        if !crate::ptrace::is_task_ptrace_stopped(SIB_TASK)
+            || syscall_info()? != (SYSCALL_INFO_EXIT, 0x4000_0003, ret.unwrap_or(u64::MAX))
+        {
+            return Err("a 64-bit thread's int 0x80 did not stop at its exit as i386");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ptrace_int80_of_a_64bit_thread_is_i386
+);
 
 /// The syscall-exit stop of a call that waits to run again shows the restart
 /// errno and the instruction pointer past the call, on both arches (Linux

@@ -1838,8 +1838,10 @@ call of a syscall-entry, syscall-exit or seccomp stop, copies what fits in `addr
 bytes, and returns the size of the whole description; like Linux it knows a
 syscall stop only by `PTRACE_O_TRACESYSGOOD`'s code.
 Syscall stops come on every way into the kernel: the x86_64 `syscall`
-instruction, `int 0x80` of an i386 program (`AUDIT_ARCH_I386`, with the
-arguments in ebx, ecx, edx, esi, edi and ebp), and the arm64 `svc`. Each call
+instruction, `int 0x80` (an i386 call whatever the mode of the thread making
+it: `AUDIT_ARCH_I386`, with the arguments in ebx, ecx, edx, esi, edi and ebp,
+read and written as such by `PTRACE_GET_SYSCALL_INFO` and
+`PTRACE_SET_SYSCALL_INFO`, as Linux's `TS_COMPAT`), and the arm64 `svc`. Each call
 has one entry and one exit stop: a call that sleeps and runs again inside the
 kernel shows neither twice, while one that a signal interrupts shows at its
 exit stop the restart errno (`-ERESTARTSYS` and the like) with the instruction
