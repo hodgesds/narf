@@ -203,9 +203,9 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # The five dual-build crates with real `.ko` datapaths outside wifi
-      # (issue #2860): e1000 + igc (net), FTDI + USB mass storage (usb),
-      # NVMe (storage). Same invocation as the wifi step; the `nm -u`
+      # The six dual-build crates with real `.ko` datapaths outside wifi
+      # (issue #2860): e1000 + igc (net), FTDI + PL2303 + USB mass storage
+      # (usb), NVMe (storage). Same invocation as the wifi step; the `nm -u`
       # KSYMTAB gate inside `build-module` is crate-agnostic (it reads
       # the allowed set from `modules/src/kabi.rs` at build time), so no
       # xtask change is needed to cover them.
@@ -216,6 +216,7 @@ jobs:
             narf-drivers-net-e1000 \
             narf-drivers-net-igc \
             narf-drivers-usb-ftdi \
+            narf-drivers-usb-pl2303 \
             narf-drivers-usb-storage \
             narf-drivers-nvme; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="

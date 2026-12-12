@@ -2094,10 +2094,14 @@ async fn class_cascade(
         // publishes /dev/ttyUSB<N>. Placed after the class-based
         // probes (a CDC-ACM device with a serial VID must still
         // bind as ACM above) and before the WBDI sniff.
-        // `ftdi-module-only` hands FTDI parts to a loadable driver: they
-        // fall through to the class registry's module matches below.
-        let leave_to_module = cfg!(feature = "ftdi-module-only")
-            && crate::serial::identify(dev_vid, dev_pid) == Some(crate::serial::ChipFamily::Ftdi);
+        // `ftdi-module-only` / `pl2303-module-only` hand FTDI / PL2303
+        // parts to a loadable driver: they fall through to the class
+        // registry's module matches below.
+        let serial_family = crate::serial::identify(dev_vid, dev_pid);
+        let leave_to_module = (cfg!(feature = "ftdi-module-only")
+            && serial_family == Some(crate::serial::ChipFamily::Ftdi))
+            || (cfg!(feature = "pl2303-module-only")
+                && serial_family == Some(crate::serial::ChipFamily::Pl2303));
         if !leave_to_module
             && crate::serial::identify(dev_vid, dev_pid).is_some()
             && crate::serial::port::try_bind_serial_already_addressed(

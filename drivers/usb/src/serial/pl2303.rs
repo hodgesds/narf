@@ -51,7 +51,12 @@
 //!
 //! ## Linux references
 //!
-//! `drivers/usb/serial/pl2303.c` — GPL-2.0-or-later.
+//! `drivers/usb/serial/pl2303.c` — GPL-2.0-only.
+//!
+//! The wire codec (request codes, register 0x0404, the baud and
+//! line-coding encoders, the SETUP builders, the VID/PID list) lives
+//! in `narf-drivers-usb-pl2303` (`drivers/usb/pl2303/src/codec.rs`),
+//! which carries the Linux attribution, and is re-exported below.
 //!
 //! Key symbols cited:
 //! - `SET_LINE_REQUEST` / `GET_LINE_REQUEST` constants: pl2303.c l.128–142
@@ -63,90 +68,17 @@
 
 use super::{DataBits, FlowControl, ModemStatus, Parity, StopBits, UsbSerial};
 
-// ── Request codes ─────────────────────────────────────────────────
-
-/// `bRequest` for SET_LINE_CODING (identical to CDC-ACM).
-/// Linux: pl2303.c l.129 `SET_LINE_REQUEST`
-pub const SET_LINE_REQUEST: u8 = 0x20;
-
-/// `bmRequestType` for SET_LINE_CODING (host → device, class, iface).
-/// Linux: pl2303.c l.128 `SET_LINE_REQUEST_TYPE`
-pub const SET_LINE_REQUEST_TYPE: u8 = 0x21;
-
-/// `bRequest` for GET_LINE_CODING.
-/// Linux: pl2303.c l.142 `GET_LINE_REQUEST`
-pub const GET_LINE_REQUEST: u8 = 0x21;
-
-/// `bmRequestType` for GET_LINE_CODING (device → host, class, iface).
-/// Linux: pl2303.c l.141 `GET_LINE_REQUEST_TYPE`
-pub const GET_LINE_REQUEST_TYPE: u8 = 0xA1;
-
-/// `bRequest` for vendor write to internal register.
-/// Linux: pl2303.c l.145 `VENDOR_WRITE_REQUEST`
-pub const VENDOR_WRITE_REQUEST: u8 = 0x01;
-
-/// `bmRequestType` for vendor write (host → device, vendor, device).
-/// Linux: pl2303.c l.144 `VENDOR_WRITE_REQUEST_TYPE`
-pub const VENDOR_WRITE_REQUEST_TYPE: u8 = 0x40;
-
-/// `bRequest` for vendor read from internal register.
-/// Linux: pl2303.c l.149 `VENDOR_READ_REQUEST`
-pub const VENDOR_READ_REQUEST: u8 = 0x01;
-
-/// `bmRequestType` for vendor read (device → host, vendor, device).
-/// Linux: pl2303.c l.148 `VENDOR_READ_REQUEST_TYPE`
-pub const VENDOR_READ_REQUEST_TYPE: u8 = 0xC0;
-
-// ── Init sequence register values ────────────────────────────────
-
-/// Register address written twice during init.
-/// Linux: pl2303.c l.527/531 `pl2303_startup` — `pl2303_vendor_write(serial, 0x0404, 0/1)`
-pub const INIT_REG: u16 = 0x0404;
-
-// ── Baud rate encoding ────────────────────────────────────────────
-
-/// Encode baud rate using the direct method (raw 32-bit LE integer).
-///
-/// Used for standard supported rates and newer chip types that do
-/// not support divisor encoding.
-///
-/// Linux: pl2303.c `pl2303_encode_baud_rate_direct` (l.627)
-pub fn encode_baud_direct(baud: u32) -> [u8; 4] {
-    baud.to_le_bytes()
-}
-
-/// Encode baud rate using the divisor method.
-///
-/// Formula: `baud = 12_000_000 * 32 / (mantissa * 4^exponent)`.
-///
-/// Returns the 4-byte encoding and the actual achieved baud rate.
-///
-/// Linux: pl2303.c `pl2303_encode_baud_rate_divisor` (l.635)
-pub fn encode_baud_divisor(baud: u32) -> ([u8; 4], u32) {
-    let baseline: u32 = 12_000_000 * 32;
-    let mut mantissa = baseline / baud.max(1);
-    if mantissa == 0 {
-        mantissa = 1;
-    }
-    let mut exponent: u32 = 0;
-    while mantissa >= 512 {
-        if exponent < 7 {
-            mantissa >>= 2; // divide by 4
-            exponent += 1;
-        } else {
-            mantissa = 511;
-            break;
-        }
-    }
-    let mut buf = [0u8; 4];
-    buf[3] = 0x80;
-    buf[2] = 0;
-    buf[1] = ((exponent << 1) | (mantissa >> 8)) as u8;
-    buf[0] = (mantissa & 0xFF) as u8;
-
-    let actual = baseline / (mantissa << (exponent * 2));
-    (buf, actual)
-}
+// Wire constants, the baud encoders and the SETUP builders live in the
+// shared codec crate so the loadable `.ko` (`narf-drivers-usb-pl2303`,
+// `--features module`) uses the same values; re-exported here so existing
+// paths keep resolving.
+pub use narf_drivers_usb_pl2303::codec::{
+    encode_baud_direct, encode_baud_divisor, encode_control_lines, setup_get_line_coding,
+    setup_set_line_coding, setup_vendor_read, setup_vendor_write, CONTROL_DTR, CONTROL_RTS,
+    GET_LINE_REQUEST, GET_LINE_REQUEST_TYPE, INIT_REG, SET_CONTROL_REQUEST,
+    SET_CONTROL_REQUEST_TYPE, SET_LINE_REQUEST, SET_LINE_REQUEST_TYPE, VENDOR_READ_REQUEST,
+    VENDOR_READ_REQUEST_TYPE, VENDOR_WRITE_REQUEST, VENDOR_WRITE_REQUEST_TYPE,
+};
 
 // ── Line-coding payload builders ──────────────────────────────────
 
@@ -163,18 +95,18 @@ pub fn build_line_coding(
     parity: Parity,
     stop_bits: StopBits,
 ) -> [u8; 7] {
-    let baud_bytes = encode_baud_direct(baud);
+    use narf_drivers_usb_pl2303::codec;
     let stop = match stop_bits {
-        StopBits::One => 0u8,
-        StopBits::OnePointFive => 1u8,
-        StopBits::Two => 2u8,
+        StopBits::One => codec::STOP_BITS_1,
+        StopBits::OnePointFive => codec::STOP_BITS_1_5,
+        StopBits::Two => codec::STOP_BITS_2,
     };
     let par = match parity {
-        Parity::None => 0u8,
-        Parity::Odd => 1u8,
-        Parity::Even => 2u8,
-        Parity::Mark => 3u8,
-        Parity::Space => 4u8,
+        Parity::None => codec::PARITY_NONE,
+        Parity::Odd => codec::PARITY_ODD,
+        Parity::Even => codec::PARITY_EVEN,
+        Parity::Mark => codec::PARITY_MARK,
+        Parity::Space => codec::PARITY_SPACE,
     };
     let db = match data_bits {
         DataBits::Five => 5u8,
@@ -182,48 +114,7 @@ pub fn build_line_coding(
         DataBits::Seven => 7u8,
         DataBits::Eight => 8u8,
     };
-    [
-        baud_bytes[0],
-        baud_bytes[1],
-        baud_bytes[2],
-        baud_bytes[3],
-        stop,
-        par,
-        db,
-    ]
-}
-
-/// Build the SETUP packet fields for SET_LINE_CODING.
-///
-/// Returns `(bmRequestType, bRequest, wValue, wIndex, wLength)`.
-/// The 7-byte payload must be sent in the data stage.
-pub fn setup_set_line_coding() -> (u8, u8, u16, u16, u16) {
-    (SET_LINE_REQUEST_TYPE, SET_LINE_REQUEST, 0, 0, 7)
-}
-
-/// Build the SETUP packet fields for GET_LINE_CODING.
-///
-/// Returns `(bmRequestType, bRequest, wValue, wIndex, wLength)`.
-pub fn setup_get_line_coding() -> (u8, u8, u16, u16, u16) {
-    (GET_LINE_REQUEST_TYPE, GET_LINE_REQUEST, 0, 0, 7)
-}
-
-/// Build the SETUP packet fields for a vendor register write.
-///
-/// `reg` is written to `wValue`; `val` is written to `wIndex`.
-///
-/// Linux: pl2303.c `pl2303_vendor_write` (l.274), which calls
-/// `usb_control_msg(..., VENDOR_WRITE_REQUEST, VENDOR_WRITE_REQUEST_TYPE,
-///   value, index, NULL, 0, 100)`.
-pub fn setup_vendor_write(reg: u16, val: u16) -> (u8, u8, u16, u16, u16) {
-    (VENDOR_WRITE_REQUEST_TYPE, VENDOR_WRITE_REQUEST, reg, val, 0)
-}
-
-/// Build the SETUP packet fields for a vendor register read.
-///
-/// Linux: pl2303.c `pl2303_vendor_read` (l.244)
-pub fn setup_vendor_read(reg: u16) -> (u8, u8, u16, u16, u16) {
-    (VENDOR_READ_REQUEST_TYPE, VENDOR_READ_REQUEST, reg, 0, 1)
+    codec::line_coding(baud, stop, par, db)
 }
 
 // ── Modem status decode ───────────────────────────────────────────
@@ -468,5 +359,33 @@ pub mod tests {
     kernel_test_in!(
         "drivers/usb/serial/pl2303",
         smoke_pl2303_modem_status_decode
+    );
+
+    fn smoke_pl2303_shared_codec_matches_module_use() -> TestResult {
+        use narf_drivers_usb_pl2303::codec;
+        // Every id `pl2303.ko` registers is one the built-in cascade binds.
+        for pid in codec::PRODUCT_IDS {
+            if crate::serial::identify(codec::VENDOR_ID, pid)
+                != Some(crate::serial::ChipFamily::Pl2303)
+            {
+                return TestResult::Fail("module PID not identified as PL2303");
+            }
+        }
+        // The module folds its SET_LINE_CODING payload at compile time; it
+        // must equal the built-in default (115200 8N1).
+        const MODULE_LINE: [u8; 7] =
+            codec::line_coding(115_200, codec::STOP_BITS_1, codec::PARITY_NONE, 8);
+        if build_line_coding(115_200, DataBits::Eight, Parity::None, StopBits::One) != MODULE_LINE {
+            return TestResult::Fail("module and built-in line coding disagree");
+        }
+        // CDC SET_CONTROL_LINE_STATE: bit 0 = DTR, bit 1 = RTS.
+        if encode_control_lines(true, true) != 0x0003 {
+            return TestResult::Fail("DTR/RTS line-state word wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/serial/pl2303",
+        smoke_pl2303_shared_codec_matches_module_use
     );
 }
