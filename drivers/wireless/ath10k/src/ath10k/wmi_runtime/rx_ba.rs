@@ -163,7 +163,8 @@ impl Owner {
                         self.sessions[tid] = Some(Session {
                             peer,
                             window,
-                            order: Reorder::new(window, TIMEOUT_NS).map_err(order_error)?,
+                            order: Reorder::new(u16::from(window), TIMEOUT_NS)
+                                .map_err(order_error)?,
                         });
                     }
                 } else {

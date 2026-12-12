@@ -4,7 +4,9 @@
 
 //! MLD TX A-MPDU completion and host RX Block Ack reordering.
 //! TX session setup/retries are firmware-owned (Linux TX_AMPDU_SETUP_IN_HW).
-//! RX accepts immediate BA with up to 64 MPDUs and no A-MSDU inside A-MPDU.
+//! RX accepts immediate BA up to the negotiated PHY's mac80211 window
+//! (HT/VHT 64, HE 256, EHT 1024; #2997) and no A-MSDU inside A-MPDU
+//! unless the native nested owner admits it.
 
 use super::{
     boot_context::{put16, put32},
@@ -15,8 +17,59 @@ use super::{
 use crate::iwlwifi::module::kernel::*;
 use alloc::vec::Vec;
 
-pub const MAX_WINDOW: u16 = 64;
+/// mac80211 `IEEE80211_MAX_AMPDU_BUF_HT` / `_HE` / `_EHT`
+/// (include/linux/ieee80211-ht.h): the recipient BA window cap by
+/// negotiated PHY. Linux iwlwifi passes the negotiated buffer size
+/// through with no driver cap (`mvm/mac80211.c`); mac80211 bounds it
+/// by these, so they are the whole admission policy here.
+pub const MAX_WINDOW_HT: u16 = 64;
+pub const MAX_WINDOW_HE: u16 = 256;
+pub const MAX_WINDOW_EHT: u16 = 1024;
+pub const MAX_WINDOW: u16 = MAX_WINDOW_EHT;
 pub const MAX_TIDS: usize = 8;
+/// `WLAN_EID_ADDBA_EXT` and its `IEEE80211_ADDBA_EXT_*` bits: an
+/// HE/EHT ADDBA carries this element; bits 7:5 are the buffer size's
+/// bits above the parameter field's low 10 (1024 is low 0, ext 1).
+const ADDBA_EXT_ID: u8 = 159;
+const ADDBA_EXT_NO_FRAG: u8 = 1 << 0;
+const ADDBA_EXT_BUF_SHIFT: u16 = 10;
+/// `WLAN_STATUS_INVALID_QOS_PARAM`: mac80211's answer to a window
+/// above the PHY cap (declined, never clamped).
+pub const STATUS_INVALID_QOS_PARAM: u16 = 38;
+
+/// The mac80211 `max_buf_size` for a peer with these negotiated PHY
+/// facts (`agg-rx.c::__ieee80211_start_rx_ba_session`).
+pub fn max_window(he: bool, eht: bool) -> u16 {
+    if eht {
+        MAX_WINDOW_EHT
+    } else if he {
+        MAX_WINDOW_HE
+    } else {
+        MAX_WINDOW_HT
+    }
+}
+
+/// Admit a parsed ADDBA request's window for a peer with these
+/// negotiated PHY facts, mac80211-style: the extension element's
+/// buffer-size bits count only for an EHT peer
+/// (`ieee80211_retrieve_addba_ext_data`), a request above the PHY cap
+/// is declined with `STATUS_INVALID_QOS_PARAM`, and a request of 0
+/// selects the cap. `Ok` is the session window.
+pub fn admit(window: u16, ext: Option<u8>, he: bool, eht: bool) -> Result<u16, u16> {
+    let cap = max_window(he, eht);
+    let requested = if eht {
+        window | u16::from(ext.unwrap_or(0) >> 5) << ADDBA_EXT_BUF_SHIFT
+    } else {
+        window
+    };
+    if requested > cap {
+        Err(STATUS_INVALID_QOS_PARAM)
+    } else if requested == 0 {
+        Ok(cap)
+    } else {
+        Ok(requested)
+    }
+}
 
 /// Qu API77 uses this exact compressed notification, not an inferred BA bitmap.
 /// Validate the complete envelope before the shared atomic prefix reclaimer.
@@ -77,10 +130,15 @@ pub enum Action {
     Add {
         token: u8,
         tid: u8,
+        /// The parameter field's low 10 buffer-size bits, unadmitted:
+        /// [`admit`] applies the PHY cap and extension bits.
         window: u16,
         ssn: u16,
         timeout: u16,
         immediate: bool,
+        /// The ADDBA Extension element's octet, when the request
+        /// carried a parseable one (HE/EHT peers).
+        ext: Option<u8>,
     },
     Delete {
         tid: u8,
@@ -92,24 +150,20 @@ pub fn action(bytes: &[u8]) -> Option<Action> {
         return None;
     }
     match *bytes.get(1)? {
-        0 if bytes.len() == 9 => {
+        0 if bytes.len() >= 9 => {
             let params = u16::from_le_bytes(bytes[3..5].try_into().ok()?);
             let seq = u16::from_le_bytes(bytes[7..9].try_into().ok()?);
             if seq & 15 != 0 {
                 return None;
             }
-            let requested = params >> 6;
             Some(Action::Add {
                 token: bytes[2],
                 tid: ((params >> 2) & 15) as u8,
-                window: if requested == 0 {
-                    MAX_WINDOW
-                } else {
-                    requested.min(MAX_WINDOW)
-                },
+                window: params >> 6,
                 ssn: seq >> 4,
                 timeout: u16::from_le_bytes(bytes[5..7].try_into().ok()?),
                 immediate: params & 2 != 0,
+                ext: addba_ext(&bytes[9..]),
             })
         }
         2 if bytes.len() == 6 => {
@@ -123,12 +177,61 @@ pub fn action(bytes: &[u8]) -> Option<Action> {
     }
 }
 
-pub fn add_response(token: u8, tid: u8, window: u16, timeout: u16, status: u16) -> [u8; 9] {
-    let mut body = [3, 1, token, 0, 0, 0, 0, 0, 0];
+/// `ieee80211_retrieve_addba_ext_data`'s element walk: the ADDBA
+/// Extension octet from the request's trailing elements (the last
+/// one wins), or `None` when there is none or the elements do not
+/// parse (an element running past the frame, or an ADDBA Extension
+/// shorter than its one octet: `ieee802_11_parse_elems`'
+/// `parse_error`, which mac80211 answers by ignoring the extension,
+/// not the request).
+fn addba_ext(mut ies: &[u8]) -> Option<u8> {
+    let mut data = None;
+    while !ies.is_empty() {
+        let id = *ies.first()?;
+        let len = usize::from(*ies.get(1)?);
+        let rest = &ies[2..];
+        let body = rest.get(..len)?;
+        if id == ADDBA_EXT_ID {
+            data = Some(*body.first()?);
+        }
+        ies = &rest[len..];
+    }
+    data
+}
+
+/// The ADDBA Response body. `ext` is the request's ADDBA Extension
+/// octet for an HE/EHT peer (`Some`, even when the request carried
+/// none: mac80211 appends the element to every HE response,
+/// `ieee80211_add_addbaext`), or `None` for an HT/VHT peer. The
+/// window's low 10 bits ride the parameter field and its bits above
+/// that the extension element, so 1024 encodes as low 0 + ext 1.
+/// No-Fragmentation is masked by the request's octet when it sent a
+/// non-zero one.
+pub fn add_response(
+    token: u8,
+    tid: u8,
+    window: u16,
+    timeout: u16,
+    status: u16,
+    ext: Option<u8>,
+) -> Vec<u8> {
+    let mut body = alloc::vec![3, 1, token, 0, 0, 0, 0, 0, 0];
     put16(&mut body, 3, status);
     // Clear A-MSDU support and require immediate BA.
-    put16(&mut body, 5, (window << 6) | ((tid as u16) << 2) | 2);
+    put16(
+        &mut body,
+        5,
+        ((window & 0x3ff) << 6) | ((tid as u16) << 2) | 2,
+    );
     put16(&mut body, 7, timeout);
+    if let Some(requested) = ext {
+        let mut data = ADDBA_EXT_NO_FRAG;
+        if requested != 0 {
+            data &= requested;
+        }
+        data |= ((window >> ADDBA_EXT_BUF_SHIFT) as u8) << 5;
+        body.extend_from_slice(&[ADDBA_EXT_ID, 1, data]);
+    }
     body
 }
 pub fn delete(tid: u8) -> [u8; 6] {
@@ -192,9 +295,13 @@ impl Window {
             size,
             start: ssn,
             head: ssn,
-            // Index by the 12-bit sequence modulo 64, not modulo a possibly
-            // non-power-of-two negotiated size (which aliases across wrap).
-            slots: (0..MAX_WINDOW).map(|_| None).collect(),
+            // Index by the 12-bit sequence modulo a power-of-two
+            // capacity covering the negotiated size, not modulo a
+            // possibly non-power-of-two size (which aliases across
+            // wrap). The capacity divides 4096, so a sequence keeps
+            // its slot across the wrap, and storage stays proportional
+            // to the admitted window rather than the EHT maximum.
+            slots: (0..size.next_power_of_two()).map(|_| None).collect(),
             last_rx: now,
             hole_since: None,
             retiring: false,
@@ -244,7 +351,7 @@ impl Window {
             return;
         }
         for _ in 0..distance {
-            if let Some(frame) = self.slots[self.head as usize % MAX_WINDOW as usize].take() {
+            if let Some(frame) = self.slots[self.head as usize % self.slots.len()].take() {
                 output.push(frame);
             }
             self.head = (self.head + 1) & 0xfff;
@@ -252,7 +359,7 @@ impl Window {
     }
     fn contiguous(&mut self, output: &mut Vec<Vec<u8>>) {
         for _ in 0..self.size {
-            if self.slots[self.head as usize % MAX_WINDOW as usize].is_none() {
+            if self.slots[self.head as usize % self.slots.len()].is_none() {
                 break;
             }
             self.advance((self.head + 1) & 0xfff, output);
@@ -294,7 +401,7 @@ impl Window {
         if delta(sn, self.head) >= self.size {
             self.advance(sn.wrapping_sub(self.size - 1) & 4095, &mut output);
         }
-        let slot = &mut self.slots[sn as usize % MAX_WINDOW as usize];
+        let slot = &mut self.slots[sn as usize % self.slots.len()];
         if slot.is_some() {
             return output;
         }
@@ -332,7 +439,7 @@ impl Window {
         }) {
             for offset in 0..self.size {
                 let sn = (self.head + offset) & 4095;
-                if self.slots[sn as usize % MAX_WINDOW as usize].is_some() {
+                if self.slots[sn as usize % self.slots.len()].is_some() {
                     return self.release(sn, now);
                 }
             }

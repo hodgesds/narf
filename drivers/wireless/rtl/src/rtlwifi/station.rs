@@ -917,8 +917,7 @@ impl State {
                 old.reorder.retire();
             }
         }
-        let Ok(mut reorder) = narf_wireless::reorder::Reorder::new(buf as u8, REORDER_TIMEOUT_NS)
-        else {
+        let Ok(mut reorder) = narf_wireless::reorder::Reorder::new(buf, REORDER_TIMEOUT_NS) else {
             return (STATUS_DECLINED, tid, buf);
         };
         if reorder.advance(ssn, now.saturating_mul(1_000_000)).is_err() {

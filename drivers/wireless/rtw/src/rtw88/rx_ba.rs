@@ -194,7 +194,8 @@ impl Table {
             return Ok(false);
         }
         let duplicate = prior.is_some_and(|s| s.request == r);
-        let mut reorder = Reorder::new(r.window, 100_000_000).map_err(|_| Error::State)?;
+        let mut reorder =
+            Reorder::new(u16::from(r.window), 100_000_000).map_err(|_| Error::State)?;
         let mut prefix = VecDeque::new();
         prefix
             .try_reserve(usize::from(r.window))

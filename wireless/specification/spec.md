@@ -2627,8 +2627,10 @@ completion or ordering proof.
 
 `reorder::Reorder<T>` supplies a bounded opaque native-MPDU sequence owner,
 independent of crypto, radio, policy and controlled-port authority. Construction
-requires window1..64 and a positive hole timeout. Its slots are heap allocated;
-no generic64-item stack array is formed. Offloaded RX BA has no notification
+requires window1..1024 (the mac80211 EHT maximum; HT/VHT 64 and HE 256
+admission caps are the driver's PHY policy, #2997) and a positive hole
+timeout. Its slots are heap allocated;
+no generic1024-item stack array is formed. Offloaded RX BA has no notification
 SSN, so the first native-admitted frame initializes the12-bit head, matching
 mac80211's auto_seq behavior. A separately validated native BAR may establish
 or advance the head through `advance(sequence, now_ns)`. The driver retains

@@ -20,12 +20,11 @@ use bundle::{Bundle, Partial, Raw};
 mod baid;
 
 const TIDS: usize = 8;
-/// Recipient BA window cap. Linux passes the negotiated buffer size
-/// through with no driver cap (`mvm/mac80211.c`); mac80211 bounds it
-/// by PHY (HT/VHT 64, HE 256, EHT 1024). This path accepts the full
-/// HT/VHT window, unified with the aggregation path's cap by
-/// construction; HE/EHT windows above 64 remain #2997.
-const WINDOW: u16 = super::super::aggregation::MAX_WINDOW;
+/// Released-bundle bound, scaled by the widest window this native
+/// path can admit. It negotiates HT/VHT/HE only (no EHT fact is
+/// retained in its profile), so its mac80211 cap is HE 256; the
+/// connection path owns EHT 1024 (#2997).
+const WINDOW: u16 = super::super::aggregation::MAX_WINDOW_HE;
 pub(super) const PIPELINE: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +36,10 @@ struct Request {
     timeout: u16,
     original_parameters: u16,
     nested: bool,
+    /// ADDBA Extension octet to answer with: `Some` for a negotiated
+    /// HE peer (the request's octet, or 0 when it sent none), `None`
+    /// for HT/VHT, matching `ieee80211_add_addbaext`.
+    ext: Option<u8>,
 }
 struct Session {
     request: Request,
@@ -51,7 +54,7 @@ struct Queue {
 }
 impl Queue {
     fn new(request: Request) -> Result<Self, &'static str> {
-        let mut reorder = Reorder::new(request.window as u8, 100_000_000)
+        let mut reorder = Reorder::new(request.window, 100_000_000)
             .map_err(|_| "MVM BA physical queue window")?;
         reorder
             .advance(request.ssn, now())
@@ -65,6 +68,10 @@ impl Queue {
 #[derive(Clone, Copy)]
 enum Work {
     Add(Request),
+    /// Answer an above-cap request with its decline status, leaving
+    /// any live session for the TID untouched (mac80211 declines
+    /// before it looks at the existing session).
+    Decline(Request, u16),
     Remove(u8, bool),
     RejectBar(u8),
 }
@@ -89,13 +96,14 @@ fn permission(enabled: bool) -> [u8; 48] {
     put16(&mut b, 2, if enabled { 0xfffe } else { 0xffff });
     b
 }
-fn response(request: Request, status: u16) -> [u8; 9] {
+fn response(request: Request, status: u16) -> Vec<u8> {
     let mut body = super::super::aggregation::add_response(
         request.token,
         request.tid,
         request.window,
         request.timeout,
         status,
+        request.ext,
     );
     // mac80211/agg-rx.c::ieee80211_send_addba_resp. Tag4 further
     // restricts this local ability to an explicitly requesting originator.
@@ -404,16 +412,30 @@ impl Owner {
                 ssn,
                 timeout,
                 immediate,
+                ext,
             }) if tid < 8 && immediate => {
+                // This native path negotiates no EHT, so the cap is
+                // HE 256 with a negotiated HE profile, else HT 64.
+                let he = self
+                    .power
+                    .phy
+                    .negotiated
+                    .is_some_and(|profile| profile.he.is_some());
+                let admitted = super::super::aggregation::admit(window, ext, he, false);
                 let request = Request {
                     token,
                     tid,
-                    window: window.min(WINDOW),
+                    window: admitted.unwrap_or(window),
                     ssn,
                     timeout,
                     original_parameters: u16::from_le_bytes([body[3], body[4]]),
                     nested: ba.nested_selected && body[3] & 1 != 0,
+                    ext: he.then(|| ext.unwrap_or(0)),
                 };
+                if let Err(status) = admitted {
+                    ba.work.push_back(Work::Decline(request, status));
+                    return true;
+                }
                 if let Some(s) = ba.sessions.iter().find(|s| s.request.tid == tid) {
                     // Exact retransmission may reuse its response. A changed
                     // agreement cannot replace live firmware/reorder ownership.
@@ -592,6 +614,10 @@ impl Owner {
                         self.ba_management(&response(request, 0), policy).await?;
                         self.check_link_power(&policy()?)?;
                         self.power.phy.ba.sessions[index].active = true;
+                    }
+                    Work::Decline(request, status) => {
+                        self.ba_management(&response(request, status), policy)
+                            .await?;
                     }
                     Work::Remove(tid, notify) => {
                         self.remove_ba_tid(tid, Some(&mut *policy)).await?;
