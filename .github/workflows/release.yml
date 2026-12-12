@@ -479,8 +479,9 @@ jobs:
           name: release-native-efi
           path: assets
       # The per-arch `.ko` sets built by the kernel job (issue #3126).
-      # Both arches build the same 18 file names (e.g.
-      # `narf_drivers_nvme.ko`), so they must NOT be merged into one
+      # Both arches build the same file names (e.g.
+      # `narf_drivers_nvme.ko`; aarch64 also builds rtl8139, which the
+      # x86_64 release config keeps built in), so they must NOT be merged into one
       # directory: the second download would silently overwrite the
       # first and only one arch would ship. Download each set into its
       # own directory, then stage it into assets/ as flat
@@ -500,8 +501,12 @@ jobs:
           shopt -s nullglob
           for arch in x86_64 aarch64; do
             files=(release-modules/"$arch"/*.ko)
-            [[ ${#files[@]} -eq 18 ]] || {
-              echo "expected 18 .ko files in release-modules-$arch, found ${#files[@]}" >&2
+            case "$arch" in
+              x86_64) want=18 ;;
+              aarch64) want=19 ;;
+            esac
+            [[ ${#files[@]} -eq $want ]] || {
+              echo "expected $want .ko files in release-modules-$arch, found ${#files[@]}" >&2
               exit 1
             }
             for f in "${files[@]}"; do
@@ -515,8 +520,8 @@ jobs:
             done
           done
           staged=(assets/*.ko)
-          [[ ${#staged[@]} -eq 36 ]] || {
-            echo "expected 36 staged .ko assets (18 per arch), found ${#staged[@]}" >&2
+          [[ ${#staged[@]} -eq 37 ]] || {
+            echo "expected 37 staged .ko assets (18 x86_64 + 19 aarch64), found ${#staged[@]}" >&2
             exit 1
           }
       - name: Write consolidated package checksums
