@@ -317,11 +317,32 @@ fn rdna4_pstates_use_board_base_game_and_live_dpm_tables() -> TestResult {
     assert!(!e.io.commands[before..]
         .iter()
         .any(|&(msg, arg)| msg == 0x1f && arg >> 16 == 2));
-    // GFXCLK DPM off: the boot gfx clock is the fallback.
+    // A fallback-derived table is not cached fill-once: once UCLK DPM
+    // runs, the next read re-derives the live table (Linux fills
+    // `pstate_table` from the live DPM tables at late-init).
+    e.io.enabled |= FEATURE_DPM_UCLK;
+    let p = run(e.read_pstates(None, Some(900))).unwrap();
+    assert_eq!((p.memory_standard, p.memory_peak), (1258, 1258));
+    // A `pp_dpm_*` soft-range pin does not invalidate the live table:
+    // Linux's pin store never repopulates `pstate_table`, so the next
+    // read serves the cache and sends no further pstate messages.
+    run(e.set_soft_range(2, 1000, 1000)).unwrap();
+    let commands = e.io.commands.len();
+    let p = run(e.read_pstates(None, None)).unwrap();
+    assert_eq!(
+        (p.gfx_standard, p.memory_standard, p.gfx_peak, p.memory_peak),
+        (2400, 1258, 2800, 1258)
+    );
+    assert_eq!(e.io.commands.len(), commands);
+    // GFXCLK DPM off: the boot gfx clock is the fallback, likewise
+    // uncached — DPM on, the live table replaces it.
     let (_pool, mut e) = pstate_engine();
     e.io.enabled &= !(1 << 1);
     let p = run(e.read_pstates(Some(700), Some(900))).unwrap();
     assert_eq!((p.gfx_standard, p.gfx_peak), (700, 700));
+    e.io.enabled |= 1 << 1;
+    let p = run(e.read_pstates(Some(700), Some(900))).unwrap();
+    assert_eq!((p.gfx_standard, p.gfx_peak), (2400, 2800));
     TestResult::Pass
 }
 kernel_test_in!(

@@ -715,26 +715,30 @@ impl<I: Io> Engine<I> {
             } else {
                 None
             };
+            let live = gfx_fallback.is_none() && memory_fallback.is_none();
             let gfx_max = self.pstate_max(PPCLK_GFXCLK, gfx_fallback).await?;
             let memory_peak = self.pstate_max(PPCLK_UCLK, memory_fallback).await?;
             // smu_v14_0_2_populate_umd_state_clk. DriverReportedClocks_t is
             // 28 bytes immediately before MsgLimits (combo offset 3976).
             let base = u32::from(u16_at(&self.board, 3948)); // BaseClockAc
             let game = u32::from(u16_at(&self.board, 3950)); // GameClockAc
-            Ok(crate::amdgpu_info_stats::Pstates {
-                gfx_standard: if base != 0 && base < gfx_max {
-                    base
-                } else {
-                    gfx_max
+            Ok((
+                crate::amdgpu_info_stats::Pstates {
+                    gfx_standard: if base != 0 && base < gfx_max {
+                        base
+                    } else {
+                        gfx_max
+                    },
+                    memory_standard: memory_peak,
+                    gfx_peak: if game != 0 && game < gfx_max {
+                        game
+                    } else {
+                        gfx_max
+                    },
+                    memory_peak,
                 },
-                memory_standard: memory_peak,
-                gfx_peak: if game != 0 && game < gfx_max {
-                    game
-                } else {
-                    gfx_max
-                },
-                memory_peak,
-            })
+                live,
+            ))
         }
         .await;
         if result == Err(Error::Invalid) {
@@ -742,8 +746,20 @@ impl<I: Io> Engine<I> {
         } else {
             self.end_runtime(resume, &result);
         }
-        self.pstates = result.ok();
-        result
+        // Linux fills `pstate_table` once at late-init, after DPM setup,
+        // from the live DPM tables. A table derived here from boot-clock
+        // fallbacks (a DPM feature still off) is not that table: serve it
+        // for this read but do not cache it fill-once, or the sensor
+        // would report boot clocks forever after DPM comes up. A
+        // soft-range pin does not invalidate a live table either —
+        // Linux's `pp_dpm_*` store never repopulates `pstate_table`,
+        // and the pin changes neither the board base/game clocks nor
+        // the DPM level frequencies the table is derived from.
+        self.pstates = match result {
+            Ok((pstates, true)) => Some(pstates),
+            _ => None,
+        };
+        result.map(|(pstates, _)| pstates)
     }
     fn begin_runtime(&mut self) -> Result<State, Error> {
         let resume = self.state;
