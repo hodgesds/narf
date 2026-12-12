@@ -403,7 +403,9 @@ three. The USB datapath exports (`narf_usb_*`) require `BusDevice`. Their
 `dev` is the token a USB probe received; every request is submitted, then
 optionally reported through a completion callback (task context, the
 module's domain) and collected with `narf_usb_poll`. `drivers/usb/ftdi` is the
-worked example: a USB-serial driver built entirely from completions. The block
+worked example: a USB-serial driver built entirely from completions.
+`drivers/usb/pl2303` is a second one, with a control-OUT data stage
+(`SET_LINE_CODING`). The block
 exports (`narf_blk_*`) require `BlockDevice`. A registered disk joins the
 block registry (`/dev/<name>`, partitions, filesystems). Each request runs
 synchronously: the kernel calls the module's

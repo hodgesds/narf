@@ -324,8 +324,8 @@ Each stage is independently reviewable and testable; we stop/reassess after any.
   backstop; normal delivery is waker-driven.
 - **ABI churn.** ~20 new CRC entries; every signature is a promise. Keep them
   primitive-only (handles + pointers + lengths), never a `repr(Rust)` type.
-- **Beyond the reference consumer.** e1000 (net), ftdi (USB) and nvme
-  (block) are the implemented runtime-load consumers. Other dual-build
+- **Beyond the reference consumer.** e1000 (net), ftdi and pl2303 (USB)
+  and nvme (block) are the implemented runtime-load consumers. Other dual-build
   drivers should add exports only as their concrete datapaths require them
   rather than widening this ABI speculatively.
 - **Perf.** Copy-mode DMA (A) is fine for bring-up/bulk-NIC but not for a
@@ -672,6 +672,13 @@ bulk-IN. In-kernel smokes (`drivers/usb/module-datapath`,
 bridge, retirement and the control-request lifecycle. The kernel-test VM
 never attaches its QEMU keyboard, so that lifecycle smoke runs against a
 synthesised slot and compares bytes only when a slot really answers.
+
+`pl2303.ko` (`drivers/usb/pl2303`) is a second consumer with the same
+shape: endpoint configuration, the PL2303 bring-up (vendor writes, then
+`SET_LINE_CODING` with its 7-byte OUT data stage and
+`SET_CONTROL_LINE_STATE`), and a module-backed `/dev/ttyUSB<N>` registered
+as serial family 2. QEMU has no PL2303 model, so it has no end-to-end
+smoke; CI builds it through the `nm -u` gate.
 
 ## Block datapath
 

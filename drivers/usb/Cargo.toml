@@ -46,6 +46,7 @@ narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-ctap2        = { path = "../../ctap2" }
 narf-crypto       = { path = "../../crypto" }
 narf-drivers-usb-ftdi = { path = "ftdi" }
+narf-drivers-usb-pl2303 = { path = "pl2303" }
 narf-drivers-usb-storage = { path = "storage" }
 
 [features]
@@ -55,6 +56,11 @@ kernel-test = ["narf-ctap2/kernel-test"]
 # the device falls through to the module's `narf_register_usb_driver` match.
 # Used by `cargo narf smoke ftdi-module-serial-smoke`; off in every normal build.
 ftdi-module-only = []
+# Leave Prolific PL2303 parts to a loadable `pl2303` module
+# (`narf-drivers-usb-pl2303`, `--features module`): the built-in serial
+# cascade skips the PL2303 family, so the device falls through to the
+# module's `narf_register_usb_driver` match. Off in every normal build.
+pl2303-module-only = []
 # Leave USB mass storage (BOT, 08/06/50) to `usb-storage.ko`: the built-in
 # binder skips it and does not register its class entry, so the stick falls
 # through to module matches. Used by `cargo narf smoke usb-storage-module-block-smoke`.
