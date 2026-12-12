@@ -1549,3 +1549,49 @@ kernel_test_in!(
     "drivers/wireless/mt7921/rx-ring-sizes",
     mcu_rx_rings_are_sized_as_linux_mt7921_dma_init
 );
+
+/// #2937 divergence 3: a frame spanning two descriptors (non-LAST
+/// then LAST) is reassembled like Linux `mt76_add_fragment`, even
+/// when the continuation completes in a later poll, instead of
+/// returning MalformedEvent and losing the link.
+fn mt76_rx_multi_descriptor_frame_reassembles() -> TestResult {
+    let (mut words, mut hw) = match rig() {
+        Ok(rig) => rig,
+        Err(_) => return TestResult::Fail("multi-descriptor fixture allocation"),
+    };
+    // 100-byte packet: RXD packet_len 100, split 64 + 36.
+    let mut packet = vec![0x5au8; 100];
+    packet[..4].copy_from_slice(&100u32.to_le_bytes());
+    let inject_segment =
+        |words: &mut [u32], hw: &Hardware, slot: usize, bytes: &[u8], last: bool| {
+            let ring = &hw.owner.storage.as_ref().unwrap().rx[2];
+            // SAFETY: fake device writes only to the owned descriptor buffer.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    ring.buffers[slot].cpu_mut_ptr::<u8>(),
+                    bytes.len(),
+                );
+            }
+            let ctrl = ((bytes.len() as u32) << 16) | DONE | if last { LAST } else { 0 };
+            ring.set_word(slot, 1, ctrl);
+            words[(ring.base + 12) as usize / 4] = ((slot + 1) % DEPTH) as u32;
+        };
+    inject_segment(&mut words, &hw, 0, &packet[..64], false);
+    if hw.receive_ring(2) != Ok(None) || hw.owner.storage.as_ref().unwrap().rx[2].index != 1 {
+        return TestResult::Fail("non-LAST segment was not retained as a partial frame");
+    }
+    inject_segment(&mut words, &hw, 1, &packet[64..], true);
+    match hw.receive_ring(2) {
+        Ok(Some(frame)) if frame == packet => {}
+        _ => return TestResult::Fail("multi-descriptor frame did not reassemble"),
+    }
+    if hw.owner.storage.as_ref().unwrap().rx[2].index != 2 {
+        return TestResult::Fail("reassembly left the ring index behind");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/rx",
+    mt76_rx_multi_descriptor_frame_reassembles
+);
