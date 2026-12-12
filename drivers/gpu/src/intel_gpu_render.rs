@@ -1710,12 +1710,16 @@ impl RenderFile {
             }
             abi::GEM_MADVISE => {
                 let mut request = read(user, arg, 12)?;
-                self.gem.object(u32_at(&request, 0))?;
+                let object = self.gem.object(u32_at(&request, 0))?;
                 if u32_at(&request, 4) > 1 {
                     return Err(FsError::InvalidData);
                 }
-                // Retaining DONTNEED storage is allowed; no fabricated purge.
-                put32(&mut request, 8, 1);
+                // i915_gem_madvise_ioctl: WILLNEED (0) / DONTNEED (1)
+                // recorded on the object; retained reports whether
+                // backing store survives (false once the purgeable
+                // shrinker has reclaimed a DONTNEED object).
+                let retained = object.madvise_purgeable(u32_at(&request, 4) == 1);
+                put32(&mut request, 8, u32::from(retained));
                 user.write(arg, &request)
             }
             abi::GEM_GET_APERTURE => {
