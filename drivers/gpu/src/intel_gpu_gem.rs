@@ -162,6 +162,9 @@ pub struct GemObject {
     system_ccs: Mutex<bool>,
     /// Published VM bindings naming this object (Linux xe_bo_is_vm_bound).
     vm_binds: core::sync::atomic::AtomicU32,
+    /// Purgeable state (Linux `bo->madv_purgeable` / i915 `obj->mm.madv`):
+    /// 0 WILLNEED, 1 DONTNEED, 2 PURGED. See [`GemObject::madvise_purgeable`].
+    purgeable: AtomicU8,
     /// `bo->pxp_key_instance`: the PXP key iteration a HWDRM object was
     /// created against (xe_pxp_key_assign); 0 for an unprotected object.
     pxp_key: core::sync::atomic::AtomicU32,
@@ -304,6 +307,7 @@ impl GemObject {
             no_compression: AtomicBool::new(false),
             system_ccs: Mutex::new(false),
             vm_binds: core::sync::atomic::AtomicU32::new(0),
+            purgeable: AtomicU8::new(0),
             pxp_key: core::sync::atomic::AtomicU32::new(0),
             size,
             offset,
@@ -443,6 +447,98 @@ impl GemObject {
         let _ = self
             .vm_binds
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+
+    /// `i915_gem_madvise_ioctl` / xe purgeable-state advice: record
+    /// WILLNEED (`dontneed` false) or DONTNEED and report whether the
+    /// backing store is retained. DONTNEED alone purges nothing — the
+    /// shrinker reclaims under
+    /// allocation pressure, as Linux's purgeable shrinker does — so a
+    /// DONTNEED object still reports retained until shrunk. A purged
+    /// object never regains storage: WILLNEED on it reports retained
+    /// false, permanently (Linux PURGED state).
+    pub(crate) fn madvise_purgeable(&self, dontneed: bool) -> bool {
+        let mut state = self.purgeable.load(Ordering::Acquire);
+        loop {
+            if state == 2 {
+                return false;
+            }
+            let next = u8::from(dontneed);
+            match self.purgeable.compare_exchange_weak(
+                state,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => state = actual,
+            }
+        }
+    }
+
+    pub(crate) fn is_purged(&self) -> bool {
+        self.purgeable.load(Ordering::Acquire) == 2
+    }
+
+    /// Shrinker purge of one DONTNEED object: free its system frames
+    /// and release its system-memory charge, returning the bytes
+    /// reclaimed (0 when ineligible). Eligible is deliberately narrow
+    /// — the scoped slice of Linux's shrinker, which also evicts VRAM
+    /// and swaps: system write-back frames only, not VM-bound, not
+    /// scanout, no CPU mmap alias, no PRIME attachment or pin, no
+    /// import, no USERPTR pins, no WC pages, and no reservation
+    /// fences. The caller additionally requires the handle table to
+    /// be the sole owner, so no job, VMA or mapping can hold the
+    /// frames being freed; a later bind or submit of the purged
+    /// object sees no pages, never freed frames.
+    fn shrink_purgeable(&self) -> u64 {
+        if self.purgeable.load(Ordering::Acquire) != 1
+            || self.vm_bound()
+            || self.scanout()
+            || self.is_imported()
+            || self.is_userptr()
+            || self.is_wc()
+            || self.private_staging
+            || cpu_mapping::has_active_aliases(self)
+        {
+            return 0;
+        }
+        {
+            let prime = self.prime.lock();
+            if prime.peer != 0 || prime.host != 0 || prime.pins != 0 {
+                return 0;
+            }
+        }
+        if self
+            .dma_buf
+            .resv
+            .snapshot()
+            .has_fences(dma_resv_usage_rw(true))
+        {
+            return 0;
+        }
+        let (frames, charged) = {
+            let mut backing = self.backing.lock();
+            if backing.vram.is_some()
+                || !backing.foreign.is_empty()
+                || backing.frames.is_empty()
+                || self.purgeable.load(Ordering::Acquire) != 1
+            {
+                return 0;
+            }
+            // Publish PURGED before the frames go: a concurrent
+            // WILLNEED must not report retained over freed storage.
+            self.purgeable.store(2, Ordering::Release);
+            let charged = core::mem::replace(&mut backing.charged, false);
+            (core::mem::take(&mut backing.frames), charged)
+        };
+        for frame in frames {
+            free_frame(frame);
+        }
+        if charged {
+            LIVE_BYTES.fetch_sub(self.size, Ordering::AcqRel);
+        }
+        self.size
     }
 
     /// Make device writes visible to CPU reads: CLFLUSH evicts any stale
@@ -1858,7 +1954,12 @@ impl GemState {
         }
         let mut handles = self.handles.lock();
         if !self.capacity(&handles, size) {
-            return Err(FsError::OutOfMemory);
+            // Allocation pressure: run this open's purgeable shrinker
+            // once, as Linux reclaim runs the BO shrinker, then retry.
+            Self::shrink_purgeable_locked(&mut handles);
+            if !self.capacity(&handles, size) {
+                return Err(FsError::OutOfMemory);
+            }
         }
         let next = handles.next.checked_add(1).ok_or(FsError::OutOfMemory)?;
         // Global uniqueness lets imported objects keep one stable mmap
@@ -2260,10 +2361,32 @@ impl GemState {
         Ok(handle)
     }
 
+    /// The purgeable shrinker over this open's objects: purge every
+    /// eligible DONTNEED object the handle table solely owns and
+    /// stop counting its storage against the file bound. Returns
+    /// bytes reclaimed. Scoped to one open; a global reclaim hook
+    /// and the xe MADVISE wiring are the remainder (issue #3510).
+    fn shrink_purgeable_locked(handles: &mut Handles) -> u64 {
+        let mut reclaimed = 0;
+        for object in handles.objects.values() {
+            if Arc::strong_count(object) != 1 {
+                continue;
+            }
+            let freed = object.shrink_purgeable();
+            if freed != 0 {
+                handles.bytes -= freed;
+                reclaimed += freed;
+            }
+        }
+        reclaimed
+    }
+
     pub fn close(&self, handle: u32) -> Result<(), FsError> {
         let mut handles = self.handles.lock();
         let object = handles.objects.remove(&handle).ok_or(FsError::NotFound)?;
-        handles.bytes -= object.size;
+        if !object.is_purged() {
+            handles.bytes -= object.size;
+        }
         // Other owners (VMA, VM, jobs) retain this backing independently.
         drop(handles);
         drop(object);
@@ -2543,6 +2666,41 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_gem",
         smoke_userptr_access_ok_linux_limits
+    );
+
+    /// Purgeable lifecycle: DONTNEED retains until the shrinker runs
+    /// under allocation pressure, then WILLNEED reports retained
+    /// false permanently and the reclaimed bytes admit a new object.
+    fn smoke_purgeable_shrinker_reclaims_dontneed() -> TestResult {
+        let gem = GemState::new();
+        let handle = gem.create(PAGE, |_, _| Ok(())).unwrap();
+        let object = gem.object(handle).unwrap();
+        assert!(object.madvise_purgeable(true));
+        assert!(object.madvise_purgeable(false));
+        assert!(object.madvise_purgeable(true));
+        // A second owner (this clone) keeps the shrinker off it.
+        {
+            let mut handles = gem.handles.lock();
+            assert_eq!(GemState::shrink_purgeable_locked(&mut handles), 0);
+        }
+        assert!(!object.is_purged());
+        drop(object);
+        {
+            let mut handles = gem.handles.lock();
+            assert_eq!(GemState::shrink_purgeable_locked(&mut handles), PAGE);
+            assert_eq!(handles.bytes, 0);
+        }
+        let object = gem.object(handle).unwrap();
+        assert!(object.is_purged());
+        assert!(!object.madvise_purgeable(false));
+        assert_eq!(object.pages().count(), 0);
+        drop(object);
+        gem.close(handle).unwrap();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_gem",
+        smoke_purgeable_shrinker_reclaims_dontneed
     );
 }
 
