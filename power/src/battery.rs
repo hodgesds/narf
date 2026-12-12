@@ -396,8 +396,17 @@ impl BatteryDevice {
     /// package; `Err` distinguishes missing (`MethodMissing`),
     /// present-but-broken evaluation (`EvalFailed`), and a
     /// malformed return (`NotAPackage` / `PackageTooShort`).
+    ///
+    /// On a platform the battery DMI table marks as shipping a `_BIX`
+    /// without its revision field (Linux `battery_bix_broken_package`,
+    /// [`crate::battery_quirks::BatteryQuirkPlatform::bix_broken_package`])
+    /// the package is decoded one field over.
     fn try_bix(&self) -> Result<BatteryInfo, BatteryError> {
-        decode_bix(&self.eval_info_method("._BIX")?)
+        let value = self.eval_info_method("._BIX")?;
+        if crate::battery_quirks::BatteryQuirkPlatform::boot().bix_broken_package() {
+            return decode_bix_without_revision(&value);
+        }
+        decode_bix(&value)
     }
 
     /// Try `_BIF` only (no fallback), mapping its 13 fields onto
@@ -578,6 +587,26 @@ pub fn decode_bix(v: &Value) -> Result<BatteryInfo, BatteryError> {
         battery_type: package_string(pkg, 18),
         oem_info: package_string(pkg, 19),
     })
+}
+
+/// Decode a `_BIX` package that lacks field 0 (the revision): its 19
+/// elements are `_BIX` fields 1..=19, and the revision reads 0. Linux
+/// decodes the NEC LZ750/LS's `_BIX` this way under the
+/// `battery_bix_broken_package` DMI quirk (`extract_package` from
+/// `extended_info_offsets + 1`, drivers/acpi/battery.c); see
+/// [`crate::battery_quirks`].
+pub fn decode_bix_without_revision(v: &Value) -> Result<BatteryInfo, BatteryError> {
+    let pkg = match v {
+        Value::Package(p) => p,
+        _ => return Err(BatteryError::NotAPackage),
+    };
+    if pkg.len() < 19 {
+        return Err(BatteryError::PackageTooShort);
+    }
+    let mut shifted = Vec::with_capacity(pkg.len() + 1);
+    shifted.push(Value::Integer(0));
+    shifted.extend(pkg.iter().cloned());
+    decode_bix(&Value::Package(shifted))
 }
 
 /// Decode a `_BIF` return Value into the `_BIX` shape. Public so
