@@ -1366,6 +1366,34 @@ impl AdvRxDescWb {
 const ADV_RXD_STAT_DD: u32 = 1 << 0;
 /// Bit 1 — End of Packet.
 const ADV_RXD_STAT_EOP: u32 = 1 << 1;
+/// Error bits 24..31 that mark a frame the MAC received damaged:
+/// CE (0x0100_0000) | SE (0x0200_0000) | SEQ (0x0400_0000) |
+/// CXE (0x1000_0000) | RXE (0x8000_0000). Linux: e1000_defines.h
+/// E1000_RXDEXT_ERR_FRAME_ERR_MASK, checked on the EOP descriptor
+/// by `igb_cleanup_headers`.
+const ADV_RXD_ERR_FRAME_ERR_MASK: u32 = 0x9700_0000;
+
+/// Drop verdict for one completed RX descriptor, with `discarding`
+/// the per-ring chain state carried between descriptors (and drain
+/// calls). Every frame must fit one RX buffer: a descriptor without
+/// EOP starts a discard that runs through the next EOP descriptor,
+/// so a frame that spilled into several buffers is dropped whole
+/// rather than delivered as separate frames (its later buffers are
+/// only payload bytes). Linux `igb_is_non_eop` chains such buffers
+/// into one skb; this driver hands the stack single buffers, so it
+/// drops the chain instead. A single-buffer frame with any frame
+/// error bit set is dropped like Linux `igb_cleanup_headers` does.
+fn rx_desc_dropped(discarding: &mut bool, desc: &AdvRxDescWb) -> bool {
+    if desc.status_error & ADV_RXD_STAT_EOP == 0 {
+        *discarding = true;
+        return true;
+    }
+    if *discarding {
+        *discarding = false;
+        return true;
+    }
+    desc.status_error & ADV_RXD_ERR_FRAME_ERR_MASK != 0
+}
 
 // ── TX advanced descriptor offload bits ─────────────────────────────
 
@@ -1795,6 +1823,12 @@ pub struct Igb {
     /// wait pumps RX again; returning from that nested pump avoids recursively
     /// taking `rx_head`/`rx_buf_pool` while the outer callback holds them.
     rx_draining: AtomicBool,
+    /// `true` while the RX paths are dropping the descriptors of a
+    /// frame that spilled across buffers ([`rx_desc_dropped`]).
+    /// Read and written only with `rx_head` held, so `Relaxed`
+    /// suffices; it persists across drain calls because a chain can
+    /// straddle one.
+    rx_discarding: AtomicBool,
     pub ready: bool,
     /// MSI-X table mapping when MSI-X is enabled.
     _msix: Option<MsixTable>,
@@ -2110,6 +2144,7 @@ impl Igb {
             recovering: AtomicBool::new(false),
             rx_head: IrqSafeSpinLock::new(0),
             rx_draining: AtomicBool::new(false),
+            rx_discarding: AtomicBool::new(false),
             ready: true,
             _msix: msix,
             irq_vector,
@@ -3436,7 +3471,12 @@ impl Igb {
             }
         }
         self.tx_state.lock().reset();
-        *self.rx_head.lock() = 0;
+        {
+            // A fresh ring holds no half-received chain.
+            let mut head = self.rx_head.lock();
+            *head = 0;
+            self.rx_discarding.store(false, Ordering::Relaxed);
+        }
         crate::publish::publish_link(self.ifname(), igb_link_sample(self));
         Ok(())
     }
@@ -3686,6 +3726,8 @@ impl Igb {
 
     /// Receive a single frame using the advanced RX descriptor format;
     /// returns the byte count copied into `out`, or 0 if none pending.
+    /// Descriptors the drop verdict rejects ([`rx_desc_dropped`]) are
+    /// re-armed and skipped on the way to the next good frame.
     pub fn rx(&self, out: &mut [u8]) -> usize {
         if !datapath_allowed(
             self.detached.load(Ordering::Acquire),
@@ -3694,38 +3736,54 @@ impl Igb {
             return 0;
         }
         let mut head = self.rx_head.lock();
-        let idx = *head as usize;
+        let mut idx = *head as usize;
         let ring_phys = self.rx_ring_buf.dma_addr().raw();
-        let desc_ptr = narf_memory::PhysAddr::new(ring_phys + (idx * 16) as u64)
-            .kernel_mut_ptr::<AdvRxDescWb>();
-        let Some(desc) = self.rx_completed_desc(idx) else {
-            return 0;
-        };
-        let len = (desc.length as usize).min(out.len()).min(FRAME_SIZE);
-        let slots = self.rx_buf_pool.lock();
-        let buf_phys = slots[idx].dma_addr().raw();
-        for (i, b) in out.iter_mut().enumerate().take(len) {
-            // SAFETY: `buf_phys` is the mapped DMA address of this RX
-            // slot's packet buffer; `i < len <= FRAME_SIZE`.
-            *b = unsafe { core::ptr::read_volatile(slots[idx].cpu_ptr_at::<u8>(i as u64)) };
+        // Chain-discard state, guarded by `rx_head` (held above).
+        let mut discarding = self.rx_discarding.load(Ordering::Relaxed);
+        let mut consumed = 0usize;
+        let mut len = 0usize;
+        while consumed < RX_RING_LEN {
+            let desc_ptr = narf_memory::PhysAddr::new(ring_phys + (idx * 16) as u64)
+                .kernel_mut_ptr::<AdvRxDescWb>();
+            let Some(desc) = self.rx_completed_desc(idx) else {
+                break;
+            };
+            let deliver = self.rx_deliver(&mut discarding, &desc);
+            let slots = self.rx_buf_pool.lock();
+            let buf_phys = slots[idx].dma_addr().raw();
+            if deliver {
+                len = (desc.length as usize).min(out.len()).min(FRAME_SIZE);
+                for (i, b) in out.iter_mut().enumerate().take(len) {
+                    // SAFETY: `buf_phys` is the mapped DMA address of this RX
+                    // slot's packet buffer; `i < len <= FRAME_SIZE`.
+                    *b = unsafe { core::ptr::read_volatile(slots[idx].cpu_ptr_at::<u8>(i as u64)) };
+                }
+            }
+            drop(slots);
+            let read_form = AdvRxDescRead {
+                pkt_addr: buf_phys,
+                hdr_addr: 0,
+            };
+            // SAFETY: mapped DMA; AdvRxDescRead is the same 16 bytes as
+            // AdvRxDescWb (the chip selects interpretation via SRRCTL).
+            unsafe {
+                core::ptr::write_volatile(desc_ptr as *mut AdvRxDescRead, read_form);
+            }
+            idx = (idx + 1) % RX_RING_LEN;
+            consumed += 1;
+            if deliver {
+                break;
+            }
         }
-        drop(slots);
-        let _ = ADV_RXD_STAT_EOP; // multi-buffer frames land in a follow-up.
-        let read_form = AdvRxDescRead {
-            pkt_addr: buf_phys,
-            hdr_addr: 0,
-        };
-        // SAFETY: mapped DMA; AdvRxDescRead is the same 16 bytes as
-        // AdvRxDescWb (the chip selects interpretation via SRRCTL).
-        unsafe {
-            core::ptr::write_volatile(desc_ptr as *mut AdvRxDescRead, read_form);
-        }
-        let next = ((idx + 1) % RX_RING_LEN) as u16;
-        *head = next;
-        compiler_fence(Ordering::SeqCst);
-        // SAFETY: mapped MMIO.
-        unsafe {
-            self.mmio.write32(REG_RDT, (idx % RX_RING_LEN) as u32);
+        self.rx_discarding.store(discarding, Ordering::Relaxed);
+        if consumed != 0 {
+            *head = idx as u16;
+            compiler_fence(Ordering::SeqCst);
+            // SAFETY: mapped MMIO; `previous_rx_slot(idx)` is the last
+            // descriptor re-armed above.
+            unsafe {
+                self.mmio.write32(REG_RDT, previous_rx_slot(idx) as u32);
+            }
         }
         len
     }
@@ -3743,6 +3801,11 @@ impl Igb {
     /// earlier split design (an owned-`Frame` batch drain racing an in-place
     /// single drain on the same ring), which left late single frames — e.g.
     /// a DNS-server ARP reply — undelivered.
+    ///
+    /// Descriptors the drop verdict rejects ([`rx_desc_dropped`]: every
+    /// buffer of a frame that spilled past one descriptor, and frames
+    /// with a frame-error bit) are re-armed and counted in the return
+    /// value like delivered ones, but `f` never sees them.
     fn rx_drain_in_place<F: FnMut(&mut [u8])>(&self, budget: usize, mut f: F) -> usize {
         if !datapath_allowed(
             self.detached.load(Ordering::Acquire),
@@ -3765,30 +3828,34 @@ impl Igb {
         let mut idx = *head as usize;
         let ring_phys = self.rx_ring_buf.dma_addr().raw();
         let mut drained = 0usize;
+        // Chain-discard state, guarded by `rx_head` (held above).
+        let mut discarding = self.rx_discarding.load(Ordering::Relaxed);
         while drained < limit {
             let desc_ptr = narf_memory::PhysAddr::new(ring_phys + (idx * 16) as u64)
                 .kernel_mut_ptr::<AdvRxDescWb>();
             let Some(desc) = self.rx_completed_desc(idx) else {
                 break;
             };
-            let len = (desc.length as usize).min(FRAME_SIZE);
+            let deliver = self.rx_deliver(&mut discarding, &desc);
             // Re-arm keeps the slot's own buffer address — the slot<->buffer
             // pairing is stable for the device's lifetime (set at probe).
             let buf_phys = {
                 let slots = self.rx_buf_pool.lock();
                 let buf_phys = slots[idx].dma_addr().raw();
-                // SAFETY: `slots[idx]` is this RX slot's packet buffer; the
-                // chip has completed it (DD set); `len <= FRAME_SIZE`. `f`
-                // may rewrite header bytes in the DMA page we own until the
-                // re-arm below.
-                let frame = unsafe {
-                    core::slice::from_raw_parts_mut(slots[idx].cpu_mut_ptr_at::<u8>(0), len)
-                };
-                f(frame);
-                self.stats.note_rx(len as u64);
+                if deliver {
+                    let len = (desc.length as usize).min(FRAME_SIZE);
+                    // SAFETY: `slots[idx]` is this RX slot's packet buffer; the
+                    // chip has completed it (DD set); `len <= FRAME_SIZE`. `f`
+                    // may rewrite header bytes in the DMA page we own until the
+                    // re-arm below.
+                    let frame = unsafe {
+                        core::slice::from_raw_parts_mut(slots[idx].cpu_mut_ptr_at::<u8>(0), len)
+                    };
+                    f(frame);
+                    self.stats.note_rx(len as u64);
+                }
                 buf_phys
             };
-            let _ = ADV_RXD_STAT_EOP; // multi-buffer frames land in a follow-up.
             let read_form = AdvRxDescRead {
                 pkt_addr: buf_phys,
                 hdr_addr: 0,
@@ -3802,6 +3869,7 @@ impl Igb {
             idx = (idx + 1) % RX_RING_LEN;
             drained += 1;
         }
+        self.rx_discarding.store(discarding, Ordering::Relaxed);
         if drained != 0 {
             *head = idx as u16;
             compiler_fence(Ordering::SeqCst);
@@ -3832,12 +3900,32 @@ impl Igb {
         let mut head = self.rx_head.lock();
         let mut idx = *head as usize;
         let ring_phys = self.rx_ring_buf.dma_addr().raw();
-        while frames.len() < limit {
+        // Chain-discard state, guarded by `rx_head` (held above).
+        let mut discarding = self.rx_discarding.load(Ordering::Relaxed);
+        // Descriptors handed back to the chip, delivered or dropped.
+        let mut consumed = 0usize;
+        while frames.len() < limit && consumed < RX_RING_LEN {
             let desc_ptr = narf_memory::PhysAddr::new(ring_phys + (idx * 16) as u64)
                 .kernel_mut_ptr::<AdvRxDescWb>();
             let Some(desc) = self.rx_completed_desc(idx) else {
                 break;
             };
+            if !self.rx_deliver(&mut discarding, &desc) {
+                // Dropped: re-arm the slot with its own buffer.
+                let buf_phys = self.rx_buf_pool.lock()[idx].dma_addr().raw();
+                let read_form = AdvRxDescRead {
+                    pkt_addr: buf_phys,
+                    hdr_addr: 0,
+                };
+                // SAFETY: mapped DMA; AdvRxDescRead is the same 16 bytes as
+                // AdvRxDescWb and `idx` is ring-bounded.
+                unsafe {
+                    core::ptr::write_volatile(desc_ptr as *mut AdvRxDescRead, read_form);
+                }
+                idx = (idx + 1) % RX_RING_LEN;
+                consumed += 1;
+                continue;
+            }
             let len = (desc.length as usize).min(FRAME_SIZE);
             let replacement = match alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0) {
                 Ok(replacement) => replacement,
@@ -3859,8 +3947,10 @@ impl Igb {
             }
             frames.push(Frame::new(filled, len as u32));
             idx = (idx + 1) % RX_RING_LEN;
+            consumed += 1;
         }
-        if !frames.is_empty() {
+        self.rx_discarding.store(discarding, Ordering::Relaxed);
+        if consumed != 0 {
             *head = idx as u16;
             compiler_fence(Ordering::SeqCst);
             // SAFETY: mapped MMIO; every descriptor through this slot has
@@ -3880,8 +3970,9 @@ impl Igb {
     }
 
     /// Drain one completed RX descriptor in place and hand the frame
-    /// bytes to `f` before re-arming the slot. Returns true iff a frame
-    /// was dispatched. This is the synchronous path the kernel-side TCP
+    /// bytes to `f` before re-arming the slot. Returns true iff a
+    /// descriptor was consumed (its frame dispatched, or dropped by
+    /// [`rx_desc_dropped`]). This is the synchronous path the kernel-side TCP
     /// stack's busy-wait (`install_rx_drain`) uses — it must not depend
     /// on the async RX pump getting CPU. Shares the single unified
     /// `rx_drain_in_place` drain with the async pump so the two never
@@ -3889,6 +3980,19 @@ impl Igb {
     /// `rx_recv_in_place`.
     pub fn rx_recv_in_place<F: FnMut(&mut [u8])>(&self, f: F) -> bool {
         self.rx_drain_in_place(1, f) != 0
+    }
+
+    /// Apply [`rx_desc_dropped`] to the completed descriptor `desc`,
+    /// counting a dropped frame once, on the descriptor that ends it
+    /// (Linux `rx_dropped`). Returns whether the buffer is delivered.
+    fn rx_deliver(&self, discarding: &mut bool, desc: &AdvRxDescWb) -> bool {
+        if !rx_desc_dropped(discarding, desc) {
+            return true;
+        }
+        if desc.status_error & ADV_RXD_STAT_EOP != 0 {
+            narf_net::iface::note_rx_drop(self.ifname(), 1);
+        }
+        false
     }
 
     /// The completed write-back of RX slot `idx`, or `None` while the chip
@@ -4879,6 +4983,7 @@ mod tests {
             recovering: AtomicBool::new(false),
             rx_head: IrqSafeSpinLock::new(0),
             rx_draining: AtomicBool::new(false),
+            rx_discarding: AtomicBool::new(false),
             ready: false,
             _msix: Some(__synth_msix_table(1)),
             irq_vector: None,
@@ -6447,6 +6552,7 @@ mod tests {
                 recovering: AtomicBool::new(false),
                 rx_head: IrqSafeSpinLock::new(0),
                 rx_draining: AtomicBool::new(false),
+                rx_discarding: AtomicBool::new(false),
                 ready: true,
                 _msix: None,
                 irq_vector: None,
@@ -6550,6 +6656,125 @@ mod tests {
             FIXTURE_MMIO.store(0, Ordering::Release);
         }
     }
+
+    /// Write RX slot `slot` of the fixture ring back as the chip
+    /// would: status/error (with DD), frame length, no VLAN.
+    fn fixture_rx_writeback(device: &Igb, slot: usize, status_error: u32, length: u16) {
+        let desc =
+            narf_memory::PhysAddr::new(device.rx_ring_buf.dma_addr().raw() + (slot * 16) as u64)
+                .kernel_mut_ptr::<AdvRxDescWb>();
+        // SAFETY: fixture-owned DMA ring; `slot < RX_RING_LEN`.
+        unsafe {
+            core::ptr::write_volatile(
+                desc,
+                AdvRxDescWb {
+                    lower: 0,
+                    status_error,
+                    length,
+                    vlan: 0,
+                },
+            );
+        }
+    }
+
+    /// RX drop verdict (Linux `igb_is_non_eop` + `igb_cleanup_headers`).
+    /// At MTU < 1002 SRRCTL.BSIZEPKT is 1 KiB, so a 1514-byte frame
+    /// spans two descriptors: DD without EOP (1024 bytes), then the
+    /// DD|EOP tail (490 bytes). Neither buffer is a frame of its own —
+    /// the tail is pure payload — so both are dropped, even when the
+    /// chain straddles two drain calls; frames with a frame-error bit
+    /// (E1000_RXDEXT_ERR_FRAME_ERR_MASK) are dropped too. Status bits
+    /// from e1000_defines.h: DD 0x01, EOP 0x02; CE 0x0100_0000,
+    /// SE 0x0200_0000, SEQ 0x0400_0000, CXE 0x1000_0000,
+    /// RXE 0x8000_0000; TCPE 0x2000_0000 is a checksum, not frame, error.
+    fn smoke_igb_rx_drops_non_eop_chains_and_frame_errors() -> TestResult {
+        const DD: u32 = 0x01;
+        const EOP: u32 = 0x02;
+        let wb = |status_error: u32| AdvRxDescWb {
+            lower: 0,
+            status_error,
+            length: 60,
+            vlan: 0,
+        };
+        for err in [
+            0x0100_0000,
+            0x0200_0000,
+            0x0400_0000,
+            0x1000_0000,
+            0x8000_0000,
+        ] {
+            if !super::rx_desc_dropped(&mut false, &wb(DD | EOP | err)) {
+                return TestResult::Fail("igb delivered a frame with a frame-error bit");
+            }
+        }
+        if super::rx_desc_dropped(&mut false, &wb(DD | EOP | 0x2000_0000)) {
+            return TestResult::Fail("igb dropped a frame for an L4 checksum error");
+        }
+
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        let delivered = core::cell::Cell::new(0usize);
+        let last_len = core::cell::Cell::new(0usize);
+        let drain = |device: &Igb| {
+            device.rx_drain_in_place(RX_RING_LEN, |frame: &mut [u8]| {
+                delivered.set(delivered.get() + 1);
+                last_len.set(frame.len());
+            })
+        };
+        fixture_rx_writeback(device, 0, DD, 1024);
+        fixture_rx_writeback(device, 1, DD | EOP, 490);
+        if drain(device) != 2 || *device.rx_head.lock() != 2 {
+            return TestResult::Fail("igb did not consume the two-descriptor frame");
+        }
+        if delivered.get() != 0 {
+            return TestResult::Fail("igb delivered a buffer of a two-descriptor frame");
+        }
+        // Both slots are back in read form on their own buffers.
+        for slot in 0..2 {
+            let buf = device.rx_buf_pool.lock()[slot].dma_addr().raw();
+            // SAFETY: fixture-owned DMA ring; slot bounded.
+            let (pkt, hdr) = unsafe {
+                (
+                    core::ptr::read_volatile(
+                        device.rx_ring_buf.cpu_ptr_at::<u64>(slot as u64 * 16),
+                    ),
+                    core::ptr::read_volatile(
+                        device.rx_ring_buf.cpu_ptr_at::<u64>(slot as u64 * 16 + 8),
+                    ),
+                )
+            };
+            if pkt != buf || hdr != 0 {
+                return TestResult::Fail("igb dropped RX slot was not re-armed");
+            }
+        }
+        // A chain split across two drain calls is still dropped whole.
+        fixture_rx_writeback(device, 2, DD, 1024);
+        drain(device);
+        fixture_rx_writeback(device, 3, DD | EOP, 490);
+        drain(device);
+        // A single-buffer frame with RXE set is dropped.
+        fixture_rx_writeback(device, 4, DD | EOP | 0x8000_0000, 60);
+        drain(device);
+        // A clean single-buffer frame after all that is delivered.
+        fixture_rx_writeback(device, 5, DD | EOP, 60);
+        drain(device);
+        if delivered.get() != 1 || last_len.get() != 60 {
+            return TestResult::Fail("igb RX verdict delivered the wrong descriptors");
+        }
+        // The copying `rx` path skips a dropped chain to the next frame.
+        fixture_rx_writeback(device, 6, DD, 1024);
+        fixture_rx_writeback(device, 7, DD | EOP, 490);
+        fixture_rx_writeback(device, 8, DD | EOP, 64);
+        let mut out = [0u8; 2048];
+        if device.rx(&mut out) != 64 || *device.rx_head.lock() != 9 {
+            return TestResult::Fail("igb rx() did not skip the dropped chain");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/igb",
+        smoke_igb_rx_drops_non_eop_chains_and_frame_errors
+    );
 
     fn smoke_igb_tx_timeout_recovery_fixture() -> TestResult {
         let fixture = TxTimeoutFixture::new();
