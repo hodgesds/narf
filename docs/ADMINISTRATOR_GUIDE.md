@@ -293,7 +293,9 @@ the installed package instead.
 
 Installed packages stage the set under `/usr/lib/narf/modules/<version>/`.
 The same per-architecture `.ko` files are published as flat files with
-the release assets. Load one by hand from that directory with the
+the release assets, named `<stem>-<arch>.ko` (for example
+`narf_drivers_nvme-x86_64.ko`) because both arches build the same
+names. Load one by hand from the package directory with the
 syscalls above; the usual rules apply — per-symbol CRCs are checked
 before any module code runs, `depends=` must already be live, and the
 domain rules above still hold. The release set is unsigned and the
