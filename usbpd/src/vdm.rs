@@ -12,7 +12,12 @@
 //!   Public VESA document.
 //!   <https://vesa.org/vesa-standards/>
 //!
-//! No GPL Linux `drivers/usb/typec/altmodes/` source consulted.
+//! Linux ref: `drivers/usb/typec/altmodes/displayport.c`
+//! (`dp_altmode_work`, `_vdm`, `_attention`, `_status_update`,
+//! `_configure`) and `include/linux/usb/typec_dp.h` (`DP_CMD_*`,
+//! `DP_CAP_*`, `DP_STATUS_*`, `DP_CONF_*`) for the command numbers,
+//! VDO bit layouts and the Enter -> Status Update -> Configure
+//! sequence below.
 //!
 //! ## VDM Header (USB-PD §6.4.4.1)
 //!
@@ -32,14 +37,20 @@
 //!
 //! ## DisplayPort Alt Mode (VESA DP Alt 2.0)
 //!
-//! DP uses SVID 0xFF01. After Enter Mode the partner exchanges:
+//! DP uses SVID 0xFF01. The vendor commands are
+//! `DP_CMD_STATUS_UPDATE = VDO_CMD_VENDOR(0) = 16` and
+//! `DP_CMD_CONFIGURE = VDO_CMD_VENDOR(1) = 17` — not Attention (6),
+//! which the partner uses to report status changes (HPD) unsolicited.
+//! After Enter Mode the DFP sends Status Update, then Configure:
 //!
-//! - DP_Status VDO (bit 0..2 = Port Connected, bit 3 = Power Low,
-//!   bit 4 = Enabled, bit 5 = Multi-Function, bit 6 = USB Configured,
-//!   bit 7 = Exit DP Mode, bit 8 = HPD State, bit 9 = HPD IRQ).
-//! - DP_Configure VDO (bit 0..1 = DP Config: 0=USB, 1=DFP_D, 2=UFP_D,
-//!   3=Reserved; bit 2..5 = DP Signaling Rate; bit 8..15 = Pin
-//!   Assignment bitmap).
+//! - DP_Status VDO (bits 0..1 = Connection, bit 2 = Power Low,
+//!   bit 3 = Enabled, bit 4 = Prefer Multi-Function, bit 5 = Switch
+//!   to USB, bit 6 = Exit DP Mode, bit 7 = HPD State, bit 8 = IRQ
+//!   HPD). There is no link-training-request bit in this VDO;
+//!   IRQ_HPD is the re-detect / retrain trigger.
+//! - DP_Configure VDO (bits 0..1 = Currently: 0=USB, 1=UFP_U as
+//!   DFP_D, 2=UFP_U as UFP_D; bits 2..5 = DP Signalling; bits 8..15 =
+//!   the single Pin Assignment bitmap field).
 
 use alloc::vec::Vec;
 
@@ -97,6 +108,10 @@ pub enum VdmCommand {
     EnterMode = 4,
     ExitMode = 5,
     Attention = 6,
+    /// `DP_CMD_STATUS_UPDATE` (`VDO_CMD_VENDOR(0)`), SVID 0xFF01 only.
+    DpStatusUpdate = 16,
+    /// `DP_CMD_CONFIGURE` (`VDO_CMD_VENDOR(1)`), SVID 0xFF01 only.
+    DpConfigure = 17,
 }
 
 impl VdmCommand {
@@ -108,6 +123,8 @@ impl VdmCommand {
             4 => Self::EnterMode,
             5 => Self::ExitMode,
             6 => Self::Attention,
+            16 => Self::DpStatusUpdate,
+            17 => Self::DpConfigure,
             _ => return None,
         })
     }
@@ -195,20 +212,55 @@ impl DpCapabilitiesVdo {
     pub fn ufp_d_pin_assignments(self) -> u8 {
         ((self.0 >> 16) & 0xFF) as u8
     }
+    /// `DP_CAP_PIN_ASSIGN_UFP_D`: the UFP_D pin set, swapping the two
+    /// fields for a plug (receptacle bit clear).
+    pub fn pin_assign_ufp_d(self) -> u8 {
+        if self.receptacle() {
+            self.ufp_d_pin_assignments()
+        } else {
+            self.dfp_d_pin_assignments()
+        }
+    }
+    /// `DP_CAP_PIN_ASSIGN_DFP_D`: the DFP_D pin set, plug-aware.
+    pub fn pin_assign_dfp_d(self) -> u8 {
+        if self.receptacle() {
+            self.dfp_d_pin_assignments()
+        } else {
+            self.ufp_d_pin_assignments()
+        }
+    }
+    /// `DP_CAP_UHBR_13_5_SUPPORT` (bit 26).
+    pub fn uhbr_13_5_support(self) -> bool {
+        (self.0 >> 26) & 0x1 != 0
+    }
+    /// `DP_CAP_CABLE_TYPE` (bits 29..28).
+    pub fn cable_type(self) -> u8 {
+        ((self.0 >> 28) & 0x3) as u8
+    }
+    /// `DP_CAP_DPAM_VERSION` (bit 30): DPAM 2.x capabilities present.
+    pub fn dpam_version(self) -> bool {
+        (self.0 >> 30) & 0x1 != 0
+    }
 }
+
+/// `DP_CAP_SIGNALLING_*` values of the capabilities signalling field
+/// (bits 5..2), also used in the Configure VDO.
+pub const DP_SIGNALLING_HBR3: u8 = 1;
+pub const DP_SIGNALLING_UHBR10: u8 = 2;
+pub const DP_SIGNALLING_UHBR20: u8 = 3;
 
 /// DP_Status VDO — sent by the UFP after Enter Mode and again on
 /// Attention to surface HPD changes.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DpStatusVdo {
-    pub port_connected: u8, // bits 0..1: 0=neither, 1=DFP_D connected, 2=UFP_D connected, 3=both
-    pub power_low: bool,    // bit 2 (Vbus low)
-    pub enabled: bool,      // bit 3
-    pub multi_function: bool, // bit 4
-    pub usb_configured: bool, // bit 5
-    pub exit_dp_mode: bool, // bit 6
-    pub hpd_state: bool,    // bit 7
-    pub hpd_irq: bool,      // bit 8
+    pub port_connected: u8,      // bits 0..1: 0=disabled, 1=DFP_D, 2=UFP_D, 3=both
+    pub power_low: bool,         // bit 2 (Vbus low)
+    pub enabled: bool,           // bit 3
+    pub prefer_multi_func: bool, // bit 4 (DP_STATUS_PREFER_MULTI_FUNC)
+    pub switch_to_usb: bool,     // bit 5 (DP_STATUS_SWITCH_TO_USB)
+    pub exit_dp_mode: bool,      // bit 6
+    pub hpd_state: bool,         // bit 7
+    pub hpd_irq: bool,           // bit 8
 }
 
 impl DpStatusVdo {
@@ -216,8 +268,8 @@ impl DpStatusVdo {
         (self.port_connected as u32 & 0x3)
             | ((self.power_low as u32) << 2)
             | ((self.enabled as u32) << 3)
-            | ((self.multi_function as u32) << 4)
-            | ((self.usb_configured as u32) << 5)
+            | ((self.prefer_multi_func as u32) << 4)
+            | ((self.switch_to_usb as u32) << 5)
             | ((self.exit_dp_mode as u32) << 6)
             | ((self.hpd_state as u32) << 7)
             | ((self.hpd_irq as u32) << 8)
@@ -228,8 +280,8 @@ impl DpStatusVdo {
             port_connected: (raw & 0x3) as u8,
             power_low: (raw >> 2) & 0x1 != 0,
             enabled: (raw >> 3) & 0x1 != 0,
-            multi_function: (raw >> 4) & 0x1 != 0,
-            usb_configured: (raw >> 5) & 0x1 != 0,
+            prefer_multi_func: (raw >> 4) & 0x1 != 0,
+            switch_to_usb: (raw >> 5) & 0x1 != 0,
             exit_dp_mode: (raw >> 6) & 0x1 != 0,
             hpd_state: (raw >> 7) & 0x1 != 0,
             hpd_irq: (raw >> 8) & 0x1 != 0,
@@ -249,48 +301,78 @@ pub enum DpPinAssignment {
     F = 0x20,
 }
 
-/// DP Configure VDO — sent by the DFP after evaluating Discover Modes.
-/// Tells the UFP how to enter DP mode.
+/// DP Configure VDO — sent by the DFP after Status Update.
+/// Linux `DP_CONF_*`: bits 0..1 currently, bits 2..5 signalling,
+/// bits 8..15 the single pin-assignment field
+/// (`DP_CONF_PIN_ASSIGNEMENT_MASK = GENMASK(15, 8)`); there is no
+/// second pin field at bits 23..16.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DpConfigureVdo {
-    /// 0=USB, 1=DFP_D, 2=UFP_D, 3=Reserved.
+    /// 0=USB, 1=UFP_U as DFP_D, 2=UFP_U as UFP_D.
     pub dp_config: u8,
-    /// Signalling rate bitmap (same encoding as Capabilities VDO).
+    /// Signalling value (same encoding as Capabilities VDO).
     pub signaling: u8,
-    /// DFP_D pin assignment bitmap (use one of `DpPinAssignment`).
-    pub dfp_d_pin: u8,
-    /// UFP_D pin assignment bitmap.
-    pub ufp_d_pin: u8,
+    /// Pin assignment bitmap, one `DpPinAssignment` bit.
+    pub pin_assignment: u8,
 }
 
 impl DpConfigureVdo {
     pub fn encode(&self) -> u32 {
         (self.dp_config as u32 & 0x3)
             | ((self.signaling as u32 & 0xF) << 2)
-            | ((self.dfp_d_pin as u32) << 8)
-            | ((self.ufp_d_pin as u32) << 16)
+            | ((self.pin_assignment as u32 & 0xFF) << 8)
     }
 
     pub fn decode(raw: u32) -> Self {
         Self {
             dp_config: (raw & 0x3) as u8,
             signaling: ((raw >> 2) & 0xF) as u8,
-            dfp_d_pin: ((raw >> 8) & 0xFF) as u8,
-            ufp_d_pin: ((raw >> 16) & 0xFF) as u8,
+            pin_assignment: ((raw >> 8) & 0xFF) as u8,
         }
     }
 
-    /// Build a "configure as DFP_D, pin assignment X, HBR3" VDO that
-    /// covers the laptop-as-display-source case (the platform is the
-    /// DFP and is driving an external monitor over USB-C).
+    /// Build a "UFP_U as DFP_D, pin assignment X, HBR3" VDO, the
+    /// configuration for a partner reporting `DP_STATUS_CON_DFP_D`.
     pub fn dfp_source(pin: DpPinAssignment) -> Self {
         Self {
-            dp_config: 1,   // DFP_D
-            signaling: 0x1, // HBR3 (the most universally-supported mode)
-            dfp_d_pin: pin as u8,
-            ufp_d_pin: 0,
+            dp_config: 1,
+            signaling: DP_SIGNALLING_HBR3,
+            pin_assignment: pin as u8,
         }
     }
+}
+
+/// `DP_PIN_ASSIGN_MULTI_FUNC_MASK` / `DP_PIN_ASSIGN_DP_ONLY_MASK`:
+/// B/D/F carry 2 DP lanes + USB SS, A/C/E carry 4 DP lanes.
+pub const DP_PIN_MULTI_FUNC_MASK: u8 =
+    DpPinAssignment::B as u8 | DpPinAssignment::D as u8 | DpPinAssignment::F as u8;
+pub const DP_PIN_DP_ONLY_MASK: u8 =
+    DpPinAssignment::A as u8 | DpPinAssignment::C as u8 | DpPinAssignment::E as u8;
+
+/// Pick the initial pin assignment from an advertised bitmap, as
+/// Linux `dp_altmode_configure` does: multi-function pins only when
+/// the partner prefers them (`DP_STATUS_PREFER_MULTI_FUNC`), else
+/// DP-only pins with C preferred. Linux leaves the filtered bitmap
+/// in the Configure VDO; this driver needs one pin for the GPU
+/// bridge, so within the filtered set it takes C > E > A or
+/// D > F > B. `None` when nothing usable is advertised — never
+/// configure a pin the partner did not offer.
+pub fn dp_select_pin(advertised: u8, prefer_multi_func: bool) -> Option<DpPinAssignment> {
+    let (set, order): (u8, &[DpPinAssignment]) =
+        if prefer_multi_func && advertised & DP_PIN_MULTI_FUNC_MASK != 0 {
+            (
+                advertised & DP_PIN_MULTI_FUNC_MASK,
+                &[DpPinAssignment::D, DpPinAssignment::F, DpPinAssignment::B],
+            )
+        } else if advertised & DP_PIN_DP_ONLY_MASK != 0 {
+            (
+                advertised & DP_PIN_DP_ONLY_MASK,
+                &[DpPinAssignment::C, DpPinAssignment::E, DpPinAssignment::A],
+            )
+        } else {
+            return None;
+        };
+    order.iter().copied().find(|pin| set & (*pin as u8) != 0)
 }
 
 // ── Builders for whole VDM messages ───────────────────────────────
@@ -322,10 +404,30 @@ pub fn build_enter_mode_req(svid: u16, mode_position: u8) -> Vec<u32> {
     alloc::vec![h.encode()]
 }
 
-/// Build a DP Configure REQ — VDM header on SVID 0xFF01 followed by
-/// the Configure VDO.
+/// Build an Exit Mode REQ for `svid` at `mode_position` (1..=6).
+pub fn build_exit_mode_req(svid: u16, mode_position: u8) -> Vec<u32> {
+    let mut h = VdmHeader::structured(svid, VdmCommand::ExitMode, CommandType::Req);
+    h.object_position = mode_position & 0x7;
+    alloc::vec![h.encode()]
+}
+
+/// Build a DP Status Update REQ (`DP_CMD_STATUS_UPDATE` = 16).
+/// Linux `dp_altmode_work` sends one VDO with value 1.
+pub fn build_dp_status_update_req(mode_position: u8) -> Vec<u32> {
+    let mut h = VdmHeader::structured(
+        SVID_DISPLAYPORT,
+        VdmCommand::DpStatusUpdate,
+        CommandType::Req,
+    );
+    h.object_position = mode_position & 0x7;
+    alloc::vec![h.encode(), 1]
+}
+
+/// Build a DP Configure REQ (`DP_CMD_CONFIGURE` = 17) — VDM header
+/// on SVID 0xFF01 followed by the Configure VDO. This is not an
+/// Attention VDM; Attention (6) is partner-initiated status.
 pub fn build_dp_configure_req(mode_position: u8, cfg: DpConfigureVdo) -> Vec<u32> {
-    let mut h = VdmHeader::structured(SVID_DISPLAYPORT, VdmCommand::Attention, CommandType::Req);
+    let mut h = VdmHeader::structured(SVID_DISPLAYPORT, VdmCommand::DpConfigure, CommandType::Req);
     h.object_position = mode_position & 0x7;
     alloc::vec![h.encode(), cfg.encode()]
 }
@@ -341,8 +443,13 @@ pub enum AltModeState {
     DiscoveringSvids,
     DiscoveringModes,
     EnteringMode,
+    /// Mode entered; Status Update sent, awaiting its ACK (or an
+    /// Attention carrying a usable status).
+    UpdatingStatus,
     ConfiguringDp,
     Active,
+    /// Exit Mode sent, awaiting its ACK.
+    ExitingMode,
     Failed,
 }
 
@@ -355,21 +462,43 @@ pub enum AltStepOutcome {
     Idle,
     /// Discovery completed with this DP configuration.
     Active(DpConfigureVdo),
+    /// Partner Attention while entered/active: HPD / IRQ_HPD status.
+    /// `irq_hpd_count` on the driver has already been updated.
+    Attention(DpStatusVdo),
+    /// Exit Mode completed; the mode is no longer entered.
+    Exited,
     /// Discovery failed (NAK / unsupported / timeout).
     Failed,
 }
 
-/// Bare-bones DP Alt-Mode discovery driver. The TCPM passes received
-/// VDOs in via [`feed_response`]; the state machine returns the next
-/// VDM frame to transmit.
+/// DP Alt-Mode discovery driver, initiator (DFP_U host) side,
+/// following Linux `displayport.c`: Discover Identity/SVIDs/Modes,
+/// Enter Mode, Status Update, status-driven Configure, then
+/// Attention for HPD changes and Exit Mode on request. The TCPM
+/// passes received VDOs in via [`feed_response`]; the state machine
+/// returns the next VDM frame to transmit.
+///
+/// Local (port) capabilities are not plumbed into this driver, so
+/// pin/signalling selection uses the partner's advertised sets
+/// alone, where Linux intersects port/partner/plug VDOs. That is a
+/// remainder, not a licence to configure unadvertised values.
 #[derive(Debug)]
 pub struct DpAltModeDriver {
     pub state: AltModeState,
     /// Position of the DP mode in the partner's mode list (1..=6).
     /// Set when Discover Modes ACKs.
     pub dp_mode_position: u8,
-    /// Caps reported by the UFP — used to pick a pin assignment.
+    /// Caps reported by the partner — used to pick a pin assignment.
     pub last_caps: Option<DpCapabilitiesVdo>,
+    /// Last Status VDO (Status Update ACK or Attention).
+    pub last_status: Option<DpStatusVdo>,
+    /// HPD level from the last status, once configured.
+    pub hpd: bool,
+    /// IRQ_HPD pulses counted while HPD was high, as Linux counts
+    /// them for the `irq_hpd` sysfs attribute.
+    pub irq_hpd_count: u32,
+    /// Configuration sent in Configure, until its ACK lands.
+    pub pending_cfg: Option<DpConfigureVdo>,
     /// Active configuration once we reach `Active`.
     pub active_cfg: Option<DpConfigureVdo>,
 }
@@ -386,6 +515,10 @@ impl DpAltModeDriver {
             state: AltModeState::Idle,
             dp_mode_position: 0,
             last_caps: None,
+            last_status: None,
+            hpd: false,
+            irq_hpd_count: 0,
+            pending_cfg: None,
             active_cfg: None,
         }
     }
@@ -396,50 +529,192 @@ impl DpAltModeDriver {
         AltStepOutcome::Transmit(build_discover_identity_req())
     }
 
+    /// Leave the mode: transmit Exit Mode. Valid once entered
+    /// (`UpdatingStatus` / `ConfiguringDp` / `Active`); elsewhere a
+    /// no-op returning `Idle`.
+    pub fn exit(&mut self) -> AltStepOutcome {
+        if matches!(
+            self.state,
+            AltModeState::UpdatingStatus | AltModeState::ConfiguringDp | AltModeState::Active
+        ) {
+            self.state = AltModeState::ExitingMode;
+            AltStepOutcome::Transmit(build_exit_mode_req(SVID_DISPLAYPORT, self.dp_mode_position))
+        } else {
+            AltStepOutcome::Idle
+        }
+    }
+
+    fn fail(&mut self) -> AltStepOutcome {
+        self.state = AltModeState::Failed;
+        self.pending_cfg = None;
+        AltStepOutcome::Failed
+    }
+
+    /// Record a status VDO and act on it, mirroring Linux
+    /// `dp_altmode_status_update`. `configured` is whether a DP
+    /// configuration is already in force.
+    fn on_status(&mut self, status: DpStatusVdo) -> AltStepOutcome {
+        self.last_status = Some(status);
+        let configured = self.active_cfg.is_some();
+        if status.exit_dp_mode || (configured && status.switch_to_usb) {
+            // Linux exits on EXIT_DP_MODE and reconfigures to USB on
+            // SWITCH_TO_USB, keeping the mode entered for sysfs
+            // reconfiguration. This driver has no such surface, so
+            // both leave the mode rather than strand it entered
+            // with no DP configuration.
+            return self.exit();
+        }
+        if !configured {
+            if status.port_connected == 0 {
+                // Nothing connected yet; wait for an Attention with
+                // a connection instead of configuring USB.
+                self.state = AltModeState::UpdatingStatus;
+                return AltStepOutcome::Idle;
+            }
+            return match self.configure_for(status) {
+                Some(cfg) => {
+                    self.pending_cfg = Some(cfg);
+                    self.state = AltModeState::ConfiguringDp;
+                    AltStepOutcome::Transmit(build_dp_configure_req(self.dp_mode_position, cfg))
+                }
+                None => self.exit(),
+            };
+        }
+        if status.hpd_state && status.hpd_irq {
+            self.irq_hpd_count += 1;
+        }
+        self.hpd = status.hpd_state;
+        AltStepOutcome::Attention(status)
+    }
+
+    /// The Configure VDO for a status connection, mirroring Linux
+    /// `dp_altmode_configure` on the partner side: connection
+    /// DFP_D configures UFP_U as DFP_D from the raw UFP_D pin
+    /// field; UFP_D/both configures UFP_U as UFP_D from the
+    /// receptacle-aware UFP_D pin set.
+    fn configure_for(&self, status: DpStatusVdo) -> Option<DpConfigureVdo> {
+        let caps = self.last_caps?;
+        let (dp_config, advertised) = match status.port_connected {
+            1 => (1, caps.ufp_d_pin_assignments()),
+            2 | 3 => (2, caps.pin_assign_ufp_d()),
+            _ => return None,
+        };
+        let pin = dp_select_pin(advertised, status.prefer_multi_func)?;
+        let signaling = caps.signaling();
+        if signaling == 0 {
+            return None;
+        }
+        Some(DpConfigureVdo {
+            dp_config,
+            signaling,
+            pin_assignment: pin as u8,
+        })
+    }
+
     /// Feed a partner response (header + VDOs) into the state machine.
     /// Returns the next action.
     pub fn feed_response(&mut self, vdos: &[u32]) -> AltStepOutcome {
         if vdos.is_empty() {
-            self.state = AltModeState::Failed;
-            return AltStepOutcome::Failed;
+            return self.fail();
         }
         let h = VdmHeader::decode(vdos[0]);
-        if h.command_type != CommandType::Ack {
-            self.state = AltModeState::Failed;
-            return AltStepOutcome::Failed;
+        if h.vdm_type != VdmType::Structured {
+            return self.fail();
         }
-        match (self.state, VdmCommand::from_u8(h.command)) {
+        let cmd = VdmCommand::from_u8(h.command);
+
+        // Attention is partner-initiated (REQ), not a response to a
+        // request of ours; it is only meaningful once entered.
+        if cmd == Some(VdmCommand::Attention) {
+            if h.svid != SVID_DISPLAYPORT || h.command_type != CommandType::Req {
+                // Another mode's Attention, or a malformed one: not
+                // ours to act on, and no reason to drop a live DP
+                // session over it.
+                return AltStepOutcome::Idle;
+            }
+            if !matches!(
+                self.state,
+                AltModeState::UpdatingStatus | AltModeState::ConfiguringDp | AltModeState::Active
+            ) || vdos.len() < 2
+            {
+                return AltStepOutcome::Idle;
+            }
+            return self.on_status(DpStatusVdo::decode(vdos[1]));
+        }
+
+        if h.command_type != CommandType::Ack {
+            // NAK/BUSY. Linux exits the mode on Status Update and
+            // Configure NAKs; discovery NAKs abort discovery.
+            return match (self.state, cmd) {
+                (AltModeState::UpdatingStatus, Some(VdmCommand::DpStatusUpdate))
+                | (AltModeState::ConfiguringDp, Some(VdmCommand::DpConfigure)) => {
+                    self.pending_cfg = None;
+                    self.exit()
+                }
+                (AltModeState::ExitingMode, Some(VdmCommand::ExitMode)) => {
+                    // Still entered; report the refusal by staying
+                    // Active (or failed if we never configured).
+                    self.state = if self.active_cfg.is_some() {
+                        AltModeState::Active
+                    } else {
+                        AltModeState::Failed
+                    };
+                    AltStepOutcome::Idle
+                }
+                _ => self.fail(),
+            };
+        }
+
+        // ACKs must come from the SVID the request went to.
+        let expected_svid = match cmd {
+            Some(VdmCommand::DiscoverIdentity) | Some(VdmCommand::DiscoverSvids) => SVID_PD,
+            _ => SVID_DISPLAYPORT,
+        };
+        if h.svid != expected_svid {
+            return self.fail();
+        }
+
+        match (self.state, cmd) {
             (AltModeState::DiscoveringIdentity, Some(VdmCommand::DiscoverIdentity)) => {
                 self.state = AltModeState::DiscoveringSvids;
                 AltStepOutcome::Transmit(build_discover_svids_req())
             }
             (AltModeState::DiscoveringSvids, Some(VdmCommand::DiscoverSvids)) => {
-                // Walk the response VDOs for a VESA DisplayPort SVID.
-                // Each VDO packs two 16-bit SVIDs (high then low,
-                // §6.4.4.2.4).
+                // Each VDO packs two 16-bit SVIDs (high then low);
+                // 0x0000 terminates the list.
                 let mut found_dp = false;
-                for v in &vdos[1..] {
-                    let hi = (*v >> 16) as u16;
-                    let lo = (*v & 0xFFFF) as u16;
-                    if hi == SVID_DISPLAYPORT || lo == SVID_DISPLAYPORT {
-                        found_dp = true;
-                        break;
+                'outer: for v in &vdos[1..] {
+                    for svid in [(*v >> 16) as u16, (*v & 0xFFFF) as u16] {
+                        if svid == 0 {
+                            break 'outer;
+                        }
+                        if svid == SVID_DISPLAYPORT {
+                            found_dp = true;
+                            break 'outer;
+                        }
                     }
                 }
                 if !found_dp {
-                    self.state = AltModeState::Failed;
-                    return AltStepOutcome::Failed;
+                    return self.fail();
                 }
                 self.state = AltModeState::DiscoveringModes;
                 AltStepOutcome::Transmit(build_discover_modes_req(SVID_DISPLAYPORT))
             }
             (AltModeState::DiscoveringModes, Some(VdmCommand::DiscoverModes)) => {
-                // Use the first reported DP-mode VDO as the active mode.
                 if vdos.len() < 2 {
-                    self.state = AltModeState::Failed;
-                    return AltStepOutcome::Failed;
+                    return self.fail();
                 }
-                self.last_caps = Some(DpCapabilitiesVdo(vdos[1]));
+                let caps = DpCapabilitiesVdo(vdos[1]);
+                // A valid capabilities VDO claims a capability and
+                // advertises a pin assignment for it (Linux
+                // dp_altmode_probe), plus a signalling value.
+                let capability = caps.port_capability();
+                let pins_ok = (capability & 1 == 0 || caps.pin_assign_ufp_d() != 0)
+                    && (capability & 2 == 0 || caps.pin_assign_dfp_d() != 0);
+                if capability == 0 || !pins_ok || caps.signaling() == 0 {
+                    return self.fail();
+                }
+                self.last_caps = Some(caps);
                 self.dp_mode_position = 1;
                 self.state = AltModeState::EnteringMode;
                 AltStepOutcome::Transmit(build_enter_mode_req(
@@ -448,43 +723,40 @@ impl DpAltModeDriver {
                 ))
             }
             (AltModeState::EnteringMode, Some(VdmCommand::EnterMode)) => {
-                // Pick a pin assignment from the UFP's DFP_D bitmap.
-                // VESA recommends preferring D (4-lane DP, no USB) >
-                // C (4-lane DP) > E (DP+USB sideband) for laptop use.
-                let caps = self
-                    .last_caps
-                    .map(|c| c.dfp_d_pin_assignments())
-                    .unwrap_or(DpPinAssignment::C as u8);
-                let pin = if caps & (DpPinAssignment::D as u8) != 0 {
-                    DpPinAssignment::D
-                } else if caps & (DpPinAssignment::C as u8) != 0 {
-                    DpPinAssignment::C
-                } else if caps & (DpPinAssignment::E as u8) != 0 {
-                    DpPinAssignment::E
-                } else {
-                    DpPinAssignment::C
-                };
-                let cfg = DpConfigureVdo::dfp_source(pin);
-                self.state = AltModeState::ConfiguringDp;
-                AltStepOutcome::Transmit(build_dp_configure_req(self.dp_mode_position, cfg))
+                self.state = AltModeState::UpdatingStatus;
+                AltStepOutcome::Transmit(build_dp_status_update_req(self.dp_mode_position))
             }
-            (AltModeState::ConfiguringDp, Some(VdmCommand::Attention)) => {
-                // Configure ACKs land as Attention because Configure is
-                // sent on the DP SVID and the peer responds with the
-                // current DP_Status.
+            (AltModeState::UpdatingStatus, Some(VdmCommand::DpStatusUpdate)) => {
                 if vdos.len() < 2 {
-                    self.state = AltModeState::Failed;
-                    return AltStepOutcome::Failed;
+                    return self.fail();
                 }
-                let cfg = DpConfigureVdo::decode(vdos[1]);
+                self.on_status(DpStatusVdo::decode(vdos[1]))
+            }
+            (AltModeState::ConfiguringDp, Some(VdmCommand::DpConfigure)) => {
+                let Some(cfg) = self.pending_cfg.take() else {
+                    return self.fail();
+                };
                 self.active_cfg = Some(cfg);
+                if let Some(status) = self.last_status {
+                    self.hpd = status.hpd_state;
+                    if status.hpd_state && status.hpd_irq {
+                        self.irq_hpd_count += 1;
+                    }
+                }
                 self.state = AltModeState::Active;
                 AltStepOutcome::Active(cfg)
             }
-            _ => {
-                self.state = AltModeState::Failed;
-                AltStepOutcome::Failed
+            (AltModeState::ExitingMode, Some(VdmCommand::ExitMode)) => {
+                self.active_cfg = None;
+                self.pending_cfg = None;
+                self.hpd = false;
+                self.state = AltModeState::Idle;
+                AltStepOutcome::Exited
             }
+            // A late or duplicate ACK while configured/exiting is
+            // not a reason to drop the session.
+            (AltModeState::Active, _) | (AltModeState::ExitingMode, _) => AltStepOutcome::Idle,
+            _ => self.fail(),
         }
     }
 }

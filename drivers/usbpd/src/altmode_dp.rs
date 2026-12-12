@@ -255,8 +255,21 @@ impl DpAltModePort {
             return Ok(DpAltStep::NotReady);
         }
 
-        // Special-case Idle: kick off discovery.
+        // Special-case Idle: kick off discovery. A GPU wiring left
+        // over from an exited mode must be torn down first, or the
+        // bridge would see a second entry over a live session.
         let mut sm = self.driver.lock();
+        if sm.state == AltModeState::Idle
+            && self.gpu_wiring_dispatched.load(Ordering::Acquire) != GPU_WIRING_IDLE
+        {
+            drop(sm);
+            if dp_gpu_bridge::notify_dp_exited(self.connector).is_err() {
+                return Ok(DpAltStep::NotReady);
+            }
+            self.gpu_wiring_dispatched
+                .store(GPU_WIRING_IDLE, Ordering::Release);
+            sm = self.driver.lock();
+        }
         if sm.state == AltModeState::Idle {
             let outcome = sm.start();
             drop(sm); // release before transmit (the trait isn't reentrant
@@ -266,24 +279,27 @@ impl DpAltModePort {
             }
             return Ok(DpAltStep::Advanced(self.driver.lock().state));
         }
-        if matches!(sm.state, AltModeState::Active) {
-            let cfg = sm
-                .active_cfg
-                .unwrap_or_else(|| DpConfigureVdo::dfp_source(narf_usbpd::vdm::DpPinAssignment::C));
-            drop(sm);
-            if self.gpu_wiring_dispatched.load(Ordering::Acquire) == GPU_WIRING_RETRY {
-                self.dispatch_to_gpu_bridge(&cfg);
-            }
-            return Ok(DpAltStep::Active(cfg));
-        }
         if matches!(sm.state, AltModeState::Failed) {
             return Ok(DpAltStep::Failed);
         }
         drop(sm);
 
-        // Pump one response if available.
+        // Pump one response if available. This also runs while
+        // Active: partner Attention VDMs (HPD / IRQ_HPD, exit and
+        // switch-to-USB requests) arrive unsolicited and must not
+        // sit in the RX FIFO until detach.
         let Some(vdos) = self.poll_vdm()? else {
-            return Ok(DpAltStep::Advanced(self.driver.lock().state));
+            let sm = self.driver.lock();
+            if sm.state == AltModeState::Active {
+                if let Some(cfg) = sm.active_cfg {
+                    drop(sm);
+                    if self.gpu_wiring_dispatched.load(Ordering::Acquire) == GPU_WIRING_RETRY {
+                        self.dispatch_to_gpu_bridge(&cfg);
+                    }
+                    return Ok(DpAltStep::Active(cfg));
+                }
+            }
+            return Ok(DpAltStep::Advanced(sm.state));
         };
         // Sanity-check the VDM header: structured + ACK we care about
         // (the inner SM enforces this too but a quick guard here gives
@@ -292,8 +308,10 @@ impl DpAltModePort {
         let _ = h.svid; // anchor — used by inner SM
 
         let mut sm = self.driver.lock();
+        let cfg_before = sm.active_cfg;
         let outcome = sm.feed_response(&vdos);
         let state = sm.state;
+        let active_cfg = sm.active_cfg;
         drop(sm);
         match outcome {
             AltStepOutcome::Transmit(out_vdos) => {
@@ -304,6 +322,40 @@ impl DpAltModePort {
             AltStepOutcome::Active(cfg) => {
                 self.dispatch_to_gpu_bridge(&cfg);
                 Ok(DpAltStep::Active(cfg))
+            }
+            AltStepOutcome::Attention(status) => {
+                // HPD / IRQ_HPD while configured. The bridge trait
+                // has no hotplug re-notify yet, so a rising HPD only
+                // re-drives a pending (RETRY) dispatch; an accepted
+                // session sees the sink-side IRQ through its own
+                // AUX/HPD path. Counted on the driver either way.
+                if status.hpd_state
+                    && self.gpu_wiring_dispatched.load(Ordering::Acquire) == GPU_WIRING_RETRY
+                {
+                    if let Some(cfg) = active_cfg {
+                        self.dispatch_to_gpu_bridge(&cfg);
+                    }
+                }
+                match active_cfg {
+                    Some(cfg) => Ok(DpAltStep::Active(cfg)),
+                    None => Ok(DpAltStep::Advanced(state)),
+                }
+            }
+            AltStepOutcome::Exited => {
+                if let Some(cfg) = cfg_before {
+                    let link = DpLinkConfig::from_vdo(self.connector, &cfg);
+                    self.typec.set_alt_mode(
+                        narf_drivers_extcon::typec::AltMode::DisplayPort(link.pin_assignment),
+                        false,
+                    );
+                }
+                if self.gpu_wiring_dispatched.load(Ordering::Acquire) != GPU_WIRING_IDLE
+                    && dp_gpu_bridge::notify_dp_exited(self.connector).is_ok()
+                {
+                    self.gpu_wiring_dispatched
+                        .store(GPU_WIRING_IDLE, Ordering::Release);
+                }
+                Ok(DpAltStep::Advanced(state))
             }
             AltStepOutcome::Failed => Ok(DpAltStep::Failed),
         }
@@ -446,9 +498,9 @@ pub fn spawn_discovery_task(p: Arc<DpAltModePort>, label: String) {
         loop {
             match p.step(&cap) {
                 Ok(DpAltStep::Active(_)) => {
-                    // Steady-state: just idle. A future HPD-IRQ handler
-                    // will re-poke us to re-discover.
-                    SleepUntil::new(Deadline::after_ms(100).as_instant()).await;
+                    // Steady-state: poll for partner Attention
+                    // (HPD / IRQ_HPD) VDMs.
+                    SleepUntil::new(Deadline::after_ms(10).as_instant()).await;
                 }
                 Ok(DpAltStep::Failed) => {
                     let _ = writeln!(
@@ -705,8 +757,8 @@ pub(crate) mod tests {
         if alt.state() != AltModeState::DiscoveringModes {
             return TestResult::Fail("SVIDs ACK didn't advance to DiscoveringModes");
         }
-        // Modes ACK with DP capabilities advertising pin D.
-        let caps_vdo = 0x3 | (0x1u32 << 2) | ((1u32 << 3) << 8);
+        // Modes ACK: UFP_D sink advertising pins C|D, HBR3.
+        let caps_vdo = 0x1 | (0x1u32 << 2) | (((1u32 << 2) | (1u32 << 3)) << 16);
         let modes_ack = alloc::vec![
             VdmHeader::structured(
                 SVID_DISPLAYPORT,
@@ -721,7 +773,7 @@ pub(crate) mod tests {
         if alt.state() != AltModeState::EnteringMode {
             return TestResult::Fail("Modes ACK didn't advance to EnteringMode");
         }
-        // EnterMode ACK.
+        // EnterMode ACK -> Status Update (cmd 16), not Configure.
         let enter_ack = alloc::vec![VdmHeader::structured(
             SVID_DISPLAYPORT,
             VdmCommand::EnterMode,
@@ -730,33 +782,64 @@ pub(crate) mod tests {
         .encode()];
         chip.enqueue_rx(vdm_frame(&enter_ack));
         let _ = alt.step(&cap).unwrap();
-        if alt.state() != AltModeState::ConfiguringDp {
-            return TestResult::Fail("EnterMode ACK didn't advance to ConfiguringDp");
+        if alt.state() != AltModeState::UpdatingStatus {
+            return TestResult::Fail("EnterMode ACK didn't advance to UpdatingStatus");
         }
-        // Configure ACK (arrives as Attention with DP_Status).
+        // Status Update ACK: DFP_D connected, HPD high, no
+        // multi-function preference -> Configure (cmd 17) pin C.
         let status = DpStatusVdo {
-            port_connected: 0b10,
+            port_connected: 0b01,
             power_low: false,
             enabled: true,
-            multi_function: false,
-            usb_configured: false,
+            prefer_multi_func: false,
+            switch_to_usb: false,
             exit_dp_mode: false,
             hpd_state: true,
             hpd_irq: false,
         };
-        let cfg_ack = alloc::vec![
-            VdmHeader::structured(SVID_DISPLAYPORT, VdmCommand::Attention, CommandType::Ack)
-                .encode(),
+        let status_ack = alloc::vec![
+            VdmHeader::structured(
+                SVID_DISPLAYPORT,
+                VdmCommand::DpStatusUpdate,
+                CommandType::Ack,
+            )
+            .encode(),
             status.encode(),
         ];
+        chip.enqueue_rx(vdm_frame(&status_ack));
+        let _ = alt.step(&cap).unwrap();
+        if alt.state() != AltModeState::ConfiguringDp {
+            return TestResult::Fail("Status ACK didn't advance to ConfiguringDp");
+        }
+        // Configure ACK (cmd 17) -> Active.
+        let cfg_ack = alloc::vec![VdmHeader::structured(
+            SVID_DISPLAYPORT,
+            VdmCommand::DpConfigure,
+            CommandType::Ack,
+        )
+        .encode()];
         chip.enqueue_rx(vdm_frame(&cfg_ack));
         let outcome = alt.step(&cap).unwrap();
         match outcome {
-            DpAltStep::Active(_) => {}
-            _ => return TestResult::Fail("Configure ACK didn't produce Active"),
+            DpAltStep::Active(cfg)
+                if cfg.pin_assignment == narf_usbpd::vdm::DpPinAssignment::C as u8 => {}
+            _ => return TestResult::Fail("Configure ACK didn't produce Active pin C"),
         }
         if alt.state() != AltModeState::Active {
             return TestResult::Fail("state didn't move to Active");
+        }
+        // Attention IRQ_HPD while Active is consumed, stays Active.
+        let mut irq_status = status;
+        irq_status.hpd_irq = true;
+        let attention = alloc::vec![
+            VdmHeader::structured(SVID_DISPLAYPORT, VdmCommand::Attention, CommandType::Req)
+                .encode(),
+            irq_status.encode(),
+        ];
+        chip.enqueue_rx(vdm_frame(&attention));
+        match alt.step(&cap) {
+            Ok(DpAltStep::Active(_)) if alt.state() == AltModeState::Active => {}
+            _ => return TestResult::Fail("Attention while Active should stay Active"),
         }
         if alt.active_cfg().is_none() {
             return TestResult::Fail("active_cfg() should be Some after Active");

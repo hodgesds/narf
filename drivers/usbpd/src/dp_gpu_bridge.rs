@@ -112,7 +112,7 @@ impl DpLinkConfig {
     /// Build a `DpLinkConfig` from the negotiated [`DpConfigureVdo`]
     /// produced by the DP Alt Mode state machine.
     pub fn from_vdo(connector: ConnectorId, cfg: &DpConfigureVdo) -> Self {
-        let pin_assignment = pin_from_dfp_d_bitmap(cfg.dfp_d_pin);
+        let pin_assignment = pin_from_pin_bitmap(cfg.pin_assignment);
         let lanes = lanes_for_pin(pin_assignment);
         // Multi-function pins are the even-numbered ones (B/D/F) per
         // §6.2.2 — they reserve two USB-SS lanes alongside the two
@@ -210,13 +210,13 @@ impl DpLinkCaps {
     }
 }
 
-/// Translate the `DpConfigureVdo.dfp_d_pin` bitmap to a single
+/// Translate the `DpConfigureVdo.pin_assignment` bitmap to a single
 /// `DpPinAssignment`. The Configure VDO carries exactly one bit set
 /// (the DFP picks one pin assignment from the UFP's offered set when
 /// it builds the Configure REQ — see `vdm::feed_response`'s
 /// `EnteringMode` branch). If the bitmap is malformed we conservatively
 /// fall back to pin C (4-lane DP only) — the universal default.
-fn pin_from_dfp_d_bitmap(bitmap: u8) -> DpPinAssignment {
+fn pin_from_pin_bitmap(bitmap: u8) -> DpPinAssignment {
     match bitmap {
         x if x == DpPinAssignment::A as u8 => DpPinAssignment::A,
         x if x == DpPinAssignment::B as u8 => DpPinAssignment::B,
@@ -539,10 +539,10 @@ pub(crate) mod tests {
     fn smoke_pin_from_dfp_d_bitmap_falls_back_on_garbage() -> TestResult {
         // 0xFF has every pin bit set — Configure VDOs from the DFP
         // should never carry that, but the bridge must not panic.
-        if super::pin_from_dfp_d_bitmap(0xFF) != DpPinAssignment::C {
+        if super::pin_from_pin_bitmap(0xFF) != DpPinAssignment::C {
             return TestResult::Fail("garbage bitmap should fall back to C");
         }
-        if super::pin_from_dfp_d_bitmap(0x00) != DpPinAssignment::C {
+        if super::pin_from_pin_bitmap(0x00) != DpPinAssignment::C {
             return TestResult::Fail("empty bitmap should fall back to C");
         }
         TestResult::Pass
