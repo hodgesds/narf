@@ -132,6 +132,9 @@ SECTIONS
 
     .boot : ALIGN(4K) {
         __boot_start = .;
+        /* The arm64 Image header (boot.S) must be the image's first 64 bytes:
+         * a loader reads it at offset 0 and branches there. */
+        KEEP(*(.boot.header))
         KEEP(*(.boot .boot.*))
         __boot_end = .;
     } :boot
@@ -304,6 +307,15 @@ SECTIONS
         QUAD(stack_top);
     } :data
 
+    /* Physical address of `boot_low_load` (boot.S), the word that says the
+     * loader placed the image below 1 GiB and the boot page tables map that
+     * board's layout. Read by `frame/src/aarch64/mod.rs::loaded_low`, for the
+     * same reason as `.ap_boot_syms`. */
+    .boot_load_syms : AT(ADDR(.boot_load_syms) - KIMAGE_VOFFSET) ALIGN(8) {
+        __boot_low_load = .;
+        QUAD(boot_low_load);
+    } :data
+
     /* `.bss` is LAST in this segment, deliberately.
      *
      * It is NOBITS, so it occupies no file bytes — but only if nothing with file
@@ -325,6 +337,8 @@ SECTIONS
         __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)
+        /* `_start` zeroes `.bss` 16 bytes at a time on an `Image` load. */
+        . = ALIGN(16);
         __bss_end = .;
         _end = .;
     } :data
@@ -332,6 +346,14 @@ SECTIONS
 
 
     __kernel_end = . - KIMAGE_VOFFSET;
+
+    /* arm64 Image header fields (boot.S `_narf_image_header`). The image
+     * occupies `[__kernel_start, __kernel_end)` once `.bss` is counted, which
+     * is what the header's image_size tells a loader to keep free. Only the
+     * part below `__narf_file_end` has bytes in a flat `Image`; `_start`
+     * zeroes the rest. */
+    __narf_image_size = __kernel_end - __kernel_start;
+    __narf_file_end = __bss_start - KIMAGE_VOFFSET;
 
     /* Physical end of `.text`. `boot.S` builds its L2 tables before the
      * MMU is on, so it can only compare *physical* addresses; doing the

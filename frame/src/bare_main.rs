@@ -44,7 +44,7 @@ use core::panic::PanicInfo;
 
 use narf_boot::{BootInfo, RawBootInfo};
 use narf_console::{self as console, UartKind};
-use narf_memory::{BumpAllocator, PhysAddr};
+use narf_memory::BumpAllocator;
 
 static mut RAW_BOOT_INFO: Option<RawBootInfo> = None;
 static mut BOOT_INFO: Option<BootInfo> = None;
@@ -873,12 +873,18 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     {
         // 16550A COM1 at I/O port 0x3F8 — hard-coded default. Real detection
         // lands with the ACPI/FDT parse in Wave 2.
-        console::early_init(PhysAddr::new(0x3F8), UartKind::Uart16550);
+        console::early_init(narf_memory::PhysAddr::new(0x3F8), UartKind::Uart16550);
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // PL011 at QEMU virt's MMIO base.
-        console::early_init(PhysAddr::new(0x0900_0000), UartKind::Pl011);
+        // The PL011 the devicetree names (the Pi 4's uart0 at 0xfe20_1000),
+        // or QEMU virt's at 0x0900_0000 when it names none the boot page
+        // tables map.
+        // SAFETY: boot CPU, boot identity map still installed, the loader's
+        // devicetree untouched.
+        let console_base =
+            unsafe { narf_boot::aarch64::select_console(&raw, crate::aarch64::loaded_low()) };
+        console::early_init(console_base, UartKind::Pl011);
 
         // Physical relocation must move the active BSP stack with the image.
         // Catch a stale direct-map alias before the source image is donated to
@@ -3469,8 +3475,21 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // online via narf_lib::smp::mark_online.
                 // SAFETY: memory + GIC + DTB-supplied topology
                 // already initialised above.
-                // SAFETY: Valid memory or trusted environment
-                let started = unsafe { aarch64::smp::start_aps() };
+                //
+                // Only with PSCI: without it (the Raspberry Pi 4 parks its
+                // secondaries in a spin table) a CPU_ON would trap to
+                // whatever sits at the conduit, and NARF does not release
+                // spin-table CPUs yet.
+                let started = if psci.present {
+                    // SAFETY: Valid memory or trusted environment
+                    unsafe { aarch64::smp::start_aps() }
+                } else {
+                    let _ = writeln!(
+                        console::Writer,
+                        "  smp: no PSCI; secondary CPUs left where the firmware parked them"
+                    );
+                    0
+                };
                 let _ = writeln!(
                     console::Writer,
                     "  smp: started {} AP(s); {} CPU(s) online",

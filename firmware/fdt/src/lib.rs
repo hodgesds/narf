@@ -55,6 +55,7 @@ pub struct ReservedRegion {
     pub reusable: bool,
 }
 
+pub mod console;
 pub mod dma;
 #[cfg(test)]
 mod host_test_shims;

@@ -10,6 +10,8 @@
 //! dispatch stubs (irq / sync_spx / sync_sp0 / serror / unimpl).
 
 core::arch::global_asm!(include_str!("boot.S"));
+// `narf_el2_to_el1`, which `boot.S` calls when the loader entered at EL2.
+core::arch::global_asm!(include_str!("el2.S"));
 core::arch::global_asm!(include_str!("vec.S"));
 // `AP_STACKS` holds one entry per possible CPU: the table is sized from
 // `MAX_CPUS` here rather than a count written into the assembly.
@@ -28,6 +30,26 @@ pub mod user;
 extern "C" {
     /// Linker symbol for the EL1 vector table base (from `vec.S`).
     static __narf_vector_table: u8;
+}
+
+/// Whether the loader placed the image below 1 GiB, which `boot.S` takes to
+/// mean a board with RAM in the first GiB and its peripherals in the fourth
+/// (the Raspberry Pi 4) rather than QEMU virt's MMIO-then-RAM layout. The
+/// boot page tables follow it: Normal at PA `0..0x4000_0000`, Device at
+/// `0xc000_0000..0x1_0000_0000`. Anything that picks an MMIO address before
+/// `ioremap` exists has to stay inside the window that is Device here.
+pub fn loaded_low() -> bool {
+    unsafe extern "C" {
+        static __boot_low_load: u64;
+    }
+    // SAFETY: a linker-populated word in the image (`.boot_load_syms` in
+    // build/linker/aarch64.ld), read-only.
+    let link = unsafe { core::ptr::addr_of!(__boot_low_load).read() };
+    // The flag lives in `.boot.data`; the image may have been relocated.
+    let phys = narf_memory::kaslr::image_link_phys(link);
+    // SAFETY: inside the kernel image, which the direct map covers; written
+    // once by `boot.S` before the MMU came up.
+    unsafe { core::ptr::read_volatile(narf_memory::PhysAddr::new(phys).kernel_ptr::<u64>()) != 0 }
 }
 
 /// Install the EL1 vector table by writing VBAR_EL1. After this call,
