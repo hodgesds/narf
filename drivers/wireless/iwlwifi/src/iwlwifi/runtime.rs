@@ -2556,6 +2556,62 @@ impl Hardware {
         self.poke_count
     }
 
+    /// Linux `iwl_trans_pcie_sync_nmi` (pcie/trans.c), run by
+    /// `iwl_trans_pcie_send_hcmd_sync` when a host command times out:
+    /// force a firmware NMI (`iwl_trans_force_nmi`), wait up to
+    /// `IWL_TRANS_NMI_TIMEOUT` (HZ / 4) for the firmware's SW_ERR
+    /// interrupt cause and clear it, then take the firmware-error path
+    /// (`iwl_trans_fw_error` -> `iwl_mvm_nic_error`): dump the error logs
+    /// unless the device is gone (`iwl_trans_is_dead`) and collect the
+    /// error time point (`iwl_fw_error_collect`). Linux masks interrupts
+    /// around the wait so its handler cannot consume the cause; here the
+    /// latched and fresh causes are taken together, which also discards
+    /// the others: the caller fails the transport next.
+    async fn sync_nmi(&mut self) {
+        use super::regs;
+        // iwl_trans_force_nmi, by family (22000 has no UMAC relocation).
+        match self.format {
+            rx_rfh::CompletionFormat::Qu => super::transport::prph_write(
+                &mut self.mmio,
+                regs::UREG_NIC_SET_NMI_DRIVER,
+                regs::NIC_SET_NMI_DRIVER_NMI_FROM_DRIVER,
+            ),
+            rx_rfh::CompletionFormat::Ax210 => super::transport::prph_write_ax210(
+                &mut self.mmio,
+                regs::UREG_DOORBELL_TO_ISR6 + regs::UMAC_PRPH_OFFSET,
+                regs::DOORBELL_TO_ISR6_NMI_BIT,
+            ),
+            rx_rfh::CompletionFormat::Bz => self
+                .mmio
+                .write(regs::CSR_DOORBELL_VECTOR, regs::DOORBELL_TO_ISR6_NMI_BIT),
+        }
+        // MSIX_HW_INT_CAUSES_REG_SW_ERR(_BZ) and _HW_ERR.
+        let sw_error: u32 = if self.format == rx_rfh::CompletionFormat::Bz {
+            1 << 5
+        } else {
+            1 << 25
+        };
+        let mut hw_error = false;
+        let mut dead = false;
+        let deadline = narf_time::Deadline::after_ms(250);
+        loop {
+            let causes = self.sx_causes();
+            if causes.fh == u32::MAX || causes.hw == u32::MAX {
+                dead = true;
+                break;
+            }
+            hw_error |= causes.hw & (1 << 29) != 0;
+            if causes.hw & sw_error != 0 || deadline.expired() {
+                break;
+            }
+            Self::sample_delay().await;
+        }
+        if !dead {
+            self.dump_error_logs();
+            self.debug_error_time_point(hw_error);
+        }
+    }
+
     /// The wire header's version comes from command-ID bits16..23, not the
     /// firmware's payload-layout lookup (Linux fw/api/cmdhdr.h and
     /// pcie/gen1_2/tx-gen2.c). Retained MVM link control uses WIDE_ID, version0.
@@ -2590,8 +2646,11 @@ impl Hardware {
         // (HOST_COMPLETE_TIMEOUT). After 200 ms with no response it pokes
         // PCI config space to wake the PCI link; without the poke a
         // sleeping link eats the whole deadline without ever seeing the
-        // command. Gap 1 of #3000 only: the timeout still fails the
-        // transport below (gap 2 is Daniel's call).
+        // command. On the final timeout it returns -ETIMEDOUT after
+        // `iwl_trans_pcie_sync_nmi`, whose `iwl_trans_fw_error` sets
+        // STATUS_FW_ERROR: every later host command fails (-EIO in
+        // `iwl_trans_send_cmd`) until the firmware restart. `failed` is
+        // that state here.
         let poke_deadline = narf_time::Deadline::after_ms(200);
         let mut poked = false;
         loop {
@@ -2609,6 +2668,7 @@ impl Hardware {
                 self.poke_pci_link();
             }
             if deadline.expired() {
+                self.sync_nmi().await;
                 self.failed = true; // pending DMA stays pinned until stop
                 return Err("firmware command timed out");
             }
