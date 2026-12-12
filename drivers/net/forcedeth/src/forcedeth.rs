@@ -57,18 +57,20 @@
 //! Linux's forcedeth distinguishes three cases (see `forcedeth.c`
 //! around line 5874):
 //!
-//! 1. `DEV_HAS_CORRECT_MACADDR` — modern parts already lay the MAC
-//!    out in big-endian-natural order in (MacAddrA, MacAddrB).
-//! 2. Older parts where bit 15 of `TransmitPoll`
-//!    (`MAC_ADDR_REV`) is set indicate the byte-ordering workaround
-//!    was already applied by the firmware.
-//! 3. Older parts where `MAC_ADDR_REV` is 0 hand back the MAC in
+//! 1. `DEV_HAS_CORRECT_MACADDR` — parts on that device-id list
+//!    (MCP61 onwards; see [`has_correct_macaddr`]) lay the MAC out in
+//!    natural order in (MacAddrA, MacAddrB), whatever `TransmitPoll`
+//!    says.
+//! 2. Other parts where bit 15 of `TransmitPoll` (`MAC_ADDR_REV`) is
+//!    set: an earlier driver already rewrote the address in natural
+//!    order.
+//! 3. Other parts where `MAC_ADDR_REV` is 0 hand back the MAC in
 //!    reversed order: byte 0 of the wire MAC lives in the
-//!    `MacAddrB >> 8` slot, etc.
+//!    `MacAddrB >> 8` slot, etc. The driver latches `MAC_ADDR_REV`.
 //!
-//! We replicate the three-way decode below. On real silicon the third
-//! path also wants us to write the corrected value back with
-//! `MAC_ADDR_REV` latched — `bring_up` does that.
+//! [`decode_mac`] replicates the three-way decode. Whatever the case,
+//! `bring_up` then writes the address back in natural order (Linux
+//! `nv_copy_mac_to_hw`, see [`mac_to_regs`]).
 //!
 //! ## Descriptor format (DESC_VER_2 — "ring_desc")
 //!
@@ -175,6 +177,78 @@ pub const SUPPORTED_DEVICE_IDS: &[u16] = &[
     NV_DEV_MCP77_3,
     NV_DEV_MCP77_4,
 ];
+
+/// Device ids Linux flags `DEV_HAS_CORRECT_MACADDR` (forcedeth.c
+/// `nv_pci_tbl`): MCP61, MCP65, MCP67, MCP73, MCP77, MCP79 and MCP89.
+/// These parts store the MAC in natural order regardless of
+/// `TRANSMIT_POLL_MAC_ADDR_REV`. MCP55 (0x0372/0x0373) and older are
+/// not on the list.
+const CORRECT_MACADDR_DEVICE_IDS: &[u16] = &[
+    0x03E5, 0x03E6, 0x03EE, 0x03EF, // MCP61
+    0x0450, 0x0451, 0x0452, 0x0453, // MCP65
+    0x054C, 0x054D, 0x054E, 0x054F, // MCP67
+    0x07DC, 0x07DD, 0x07DE, 0x07DF, // MCP73
+    0x0760, 0x0761, 0x0762, 0x0763, // MCP77
+    0x0AB0, 0x0AB1, 0x0AB2, 0x0AB3, // MCP79
+    0x0D7D, // MCP89
+];
+
+/// Whether `device_id` is a `DEV_HAS_CORRECT_MACADDR` part.
+pub fn has_correct_macaddr(device_id: u16) -> bool {
+    CORRECT_MACADDR_DEVICE_IDS.contains(&device_id)
+}
+
+/// The station address as read at probe, decoded per Linux
+/// forcedeth.c `nv_probe` (see the module doc): `mac` is the wire
+/// address; `latch_rev` is true in the reversed-order case, where the
+/// driver sets `TRANSMIT_POLL_MAC_ADDR_REV` to record that it has
+/// rewritten the address in natural order.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MacDecode {
+    pub mac: [u8; 6],
+    pub latch_rev: bool,
+}
+
+/// Decode (MacAddrA, MacAddrB) given the `TransmitPoll` value and
+/// whether the part is on the `DEV_HAS_CORRECT_MACADDR` list. Pure,
+/// so the three cases are pinned by a test.
+pub fn decode_mac(mac_a: u32, mac_b: u32, txpoll: u32, correct_macaddr: bool) -> MacDecode {
+    if correct_macaddr || txpoll & TRANSMIT_POLL_MAC_ADDR_REV != 0 {
+        // Already in natural order.
+        MacDecode {
+            mac: [
+                mac_a as u8,
+                (mac_a >> 8) as u8,
+                (mac_a >> 16) as u8,
+                (mac_a >> 24) as u8,
+                mac_b as u8,
+                (mac_b >> 8) as u8,
+            ],
+            latch_rev: false,
+        }
+    } else {
+        // Reversed: reverse to the correct order.
+        MacDecode {
+            mac: [
+                (mac_b >> 8) as u8,
+                mac_b as u8,
+                (mac_a >> 24) as u8,
+                (mac_a >> 16) as u8,
+                (mac_a >> 8) as u8,
+                mac_a as u8,
+            ],
+            latch_rev: true,
+        }
+    }
+}
+
+/// (MacAddrA, MacAddrB) for `mac` in natural order (Linux
+/// `nv_copy_mac_to_hw`).
+pub fn mac_to_regs(mac: &[u8; 6]) -> (u32, u32) {
+    let a = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
+    let b = u32::from(mac[4]) | (u32::from(mac[5]) << 8);
+    (a, b)
+}
 
 // ── Register offsets (Linux: `enum {...}` in forcedeth.c §"NvReg*") ──
 
@@ -804,53 +878,32 @@ impl ForcedethNic {
             let _ = mmio.read32(REG_TX_RX_CONTROL);
         }
 
-        // 2. Read MAC. Replicate forcedeth.c's three-way decode (see
-        //    the module doc-comment above). We can't tell at runtime
-        //    whether the part is on the `DEV_HAS_CORRECT_MACADDR`
-        //    list, so we trust the `TRANSMIT_POLL_MAC_ADDR_REV` bit
-        //    as the discriminator. The MCP6x/MCP7x families covered
-        //    by SUPPORTED_DEVICE_IDS already program this bit on POST.
+        // 2. Read MAC. Replicate forcedeth.c `nv_probe`'s three-way
+        //    decode (see the module doc-comment above): the
+        //    `DEV_HAS_CORRECT_MACADDR` device ids are natural order
+        //    whatever `TransmitPoll` says; otherwise the
+        //    `TRANSMIT_POLL_MAC_ADDR_REV` bit discriminates, and the
+        //    reversed case latches it. Then write the address back in
+        //    natural order (`nv_copy_mac_to_hw`), so the station
+        //    address the chip filters on matches the decoded MAC in
+        //    every case.
         // SAFETY: identity-mapped MMIO.
         let mac_a = unsafe { mmio.read32(REG_MAC_ADDR_A) };
         // SAFETY: same.
         let mac_b = unsafe { mmio.read32(REG_MAC_ADDR_B) };
         // SAFETY: same.
         let txpoll = unsafe { mmio.read32(REG_TRANSMIT_POLL) };
-        let mac = if txpoll & TRANSMIT_POLL_MAC_ADDR_REV != 0 {
-            [
-                mac_a as u8,
-                (mac_a >> 8) as u8,
-                (mac_a >> 16) as u8,
-                (mac_a >> 24) as u8,
-                mac_b as u8,
-                (mac_b >> 8) as u8,
-            ]
-        } else {
-            // Reversed-byte-order workaround case. Forcedeth.c also
-            // re-writes MacAddrA/B with the corrected layout + sets
-            // MAC_ADDR_REV; we do the same so the chip sees a stable
-            // MAC after the reset.
-            let m = [
-                (mac_b >> 8) as u8,
-                mac_b as u8,
-                (mac_a >> 24) as u8,
-                (mac_a >> 16) as u8,
-                (mac_a >> 8) as u8,
-                mac_a as u8,
-            ];
-            let new_a = (m[5] as u32)
-                | ((m[4] as u32) << 8)
-                | ((m[3] as u32) << 16)
-                | ((m[2] as u32) << 24);
-            let new_b = (m[1] as u32) | ((m[0] as u32) << 8);
-            // SAFETY: identity-mapped MMIO.
-            unsafe {
-                mmio.write32(REG_MAC_ADDR_A, new_a);
-                mmio.write32(REG_MAC_ADDR_B, new_b);
+        let decoded = decode_mac(mac_a, mac_b, txpoll, has_correct_macaddr(device.id.device));
+        let mac = decoded.mac;
+        let (new_a, new_b) = mac_to_regs(&mac);
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            if decoded.latch_rev {
                 mmio.write32(REG_TRANSMIT_POLL, txpoll | TRANSMIT_POLL_MAC_ADDR_REV);
             }
-            m
-        };
+            mmio.write32(REG_MAC_ADDR_A, new_a);
+            mmio.write32(REG_MAC_ADDR_B, new_b);
+        }
 
         // 3. Allocate descriptor rings + per-slot buffer pools.
         let tx_ring =
@@ -1501,14 +1554,13 @@ impl ForcedethNic {
         // 4. Reprogram the MII clock divider (bring-up step 4) and
         // the station address. The MAC reset may have cleared the
         // address registers, so rewrite the decoded MAC in natural
-        // order with MAC_ADDR_REV latched — the post-bring-up
-        // layout in both the correct-order and the reversed-order
-        // cases, so the write is idempotent.
-        let mac_a = (self.mac[0] as u32)
-            | ((self.mac[1] as u32) << 8)
-            | ((self.mac[2] as u32) << 16)
-            | ((self.mac[3] as u32) << 24);
-        let mac_b = (self.mac[4] as u32) | ((self.mac[5] as u32) << 8);
+        // order (`mac_to_regs`) — the layout bring-up writes in
+        // every case, so the write is idempotent — with
+        // MAC_ADDR_REV latched so a later decode reads it as
+        // natural order (`decode_mac` ignores the bit on
+        // DEV_HAS_CORRECT_MACADDR parts, so latching it there is
+        // harmless).
+        let (mac_a, mac_b) = mac_to_regs(&self.mac);
         // SAFETY: identity-mapped MMIO.
         unsafe {
             self.mmio.write32(REG_MII_SPEED, MIISPEED_DEFAULT);
@@ -2742,5 +2794,55 @@ mod tests {
     kernel_test_in!(
         "drivers/net/forcedeth",
         smoke_forcedeth_tx_timeout_recovery_fixture
+    );
+
+    /// MAC decode (Linux forcedeth.c `nv_probe`): the device-id list
+    /// decides first, then `MAC_ADDR_REV`; the address goes back in
+    /// natural order (`nv_copy_mac_to_hw`). The old decode trusted
+    /// `MAC_ADDR_REV` alone and byte-reversed the MAC of every
+    /// MCP6x/MCP7x part whose firmware left the bit clear.
+    fn smoke_forcedeth_mac_decode_matches_linux() -> TestResult {
+        let wire = [0x00, 0x1B, 0x2C, 0x3D, 0x4E, 0x5F];
+        let (nat_a, nat_b) = mac_to_regs(&wire);
+        if nat_a != 0x3D2C_1B00 || nat_b != 0x5F4E {
+            return TestResult::Fail("forcedeth natural MAC layout wrong");
+        }
+        // Reversed layout as an unfixed older part reports it.
+        let rev_a = 0x2C3D_4E5F;
+        let rev_b = 0x001B;
+        // 1. DEV_HAS_CORRECT_MACADDR: natural, REV bit ignored.
+        let d = decode_mac(nat_a, nat_b, 0, true);
+        if d.mac != wire || d.latch_rev {
+            return TestResult::Fail("forcedeth correct-MAC part decoded reversed");
+        }
+        // 2. Not on the list, MAC_ADDR_REV set: natural.
+        let d = decode_mac(nat_a, nat_b, TRANSMIT_POLL_MAC_ADDR_REV, false);
+        if d.mac != wire || d.latch_rev {
+            return TestResult::Fail("forcedeth MAC_ADDR_REV part decoded wrong");
+        }
+        // 3. Not on the list, MAC_ADDR_REV clear: reversed, latch.
+        let d = decode_mac(rev_a, rev_b, 0, false);
+        if d.mac != wire || !d.latch_rev {
+            return TestResult::Fail("forcedeth reversed-MAC part decoded wrong");
+        }
+        // The device-id table matches Linux's DEV_HAS_CORRECT_MACADDR.
+        for id in [
+            NV_DEV_MCP65_1,
+            NV_DEV_MCP67_4,
+            NV_DEV_MCP73_2,
+            NV_DEV_MCP77_3,
+        ] {
+            if !has_correct_macaddr(id) {
+                return TestResult::Fail("forcedeth MCP6x/7x id missing from correct-MAC table");
+            }
+        }
+        if has_correct_macaddr(NV_DEV_MCP55_1) || has_correct_macaddr(NV_DEV_MCP55_2) {
+            return TestResult::Fail("forcedeth MCP55 wrongly on the correct-MAC table");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/forcedeth",
+        smoke_forcedeth_mac_decode_matches_linux
     );
 }
