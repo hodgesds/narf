@@ -5183,6 +5183,66 @@ fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// Dual-build driver crates the kernel-test image stages uncompressed as
+/// `.ko` fixtures for the `modules/e2e` loadable-driver smokes:
+/// (package, guest path, name in the "unavailable" log line).
+///
+/// Together with [`COMPRESSED_DRIVER_MODULE_FIXTURES`] this is the single
+/// list of driver `.ko`s any kernel test loads. `cargo narf ci affected`
+/// reads it ([`kernel_test_driver_module_fixtures`]) to decide whether a
+/// module-only change must run the `modules/e2e` kernel tests, so a
+/// fixture added here is covered by that gate with no second edit.
+const RAW_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
+    (
+        "narf-drivers-net-e1000",
+        "lib/modules/narf_drivers_net_e1000.ko",
+        "e1000",
+    ),
+    // The igc/e1000 unload/reload pair smoke
+    // (`modules/e2e`: `e2e_igc_module_unload_and_reload`).
+    (
+        "narf-drivers-net-igc",
+        "lib/modules/narf_drivers_net_igc.ko",
+        "igc",
+    ),
+];
+
+/// Whole drivers as loadable modules for the `modules/e2e` registration
+/// smokes, staged as `lib/modules/test-fixtures/<guest>.ko.lz4`:
+/// (package, guest stem, name in the "unavailable" log line).
+const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
+    ("narf-drivers-gpu-intel", "intel_gpu", "Intel GPU"),
+    ("narf-drivers-net-realtek", "realtek", "RTL8125 module"),
+    ("narf-drivers-net-mlx4", "mlx4", "ConnectX-3 module"),
+    // The whole Atlantic driver (AQC1xx) over the KABI.
+    ("narf-drivers-net-aqc1xx", "aqc1xx", "AQC1xx module"),
+    // WCN6855 over the KABI.
+    ("narf-drivers-wireless-ath11k", "ath11k", "ath11k"),
+    // MT7921/MT7922 over the KABI.
+    ("narf-drivers-wireless-mt76", "mt76", "mt76"),
+    // QCA988X..QCA9377 over the KABI.
+    ("narf-drivers-wireless-ath10k", "ath10k", "ath10k"),
+    // Every chip owner over the KABI.
+    ("narf-drivers-wireless-ath9k", "ath9k", "ath9k"),
+    // The brcmfmac PCIe driver (module `brcm`).
+    ("narf-drivers-wireless-brcm", "brcmfmac", "brcmfmac"),
+    // RTL8821CU/RTL8822BU over the USB KABI.
+    ("narf-drivers-wireless-rtw", "rtw88", "rtw88"),
+    // The rtlwifi PCIe driver and rtl8xxxu (`modules/e2e/rtl`).
+    ("narf-drivers-wireless-rtl", "rtl", "rtl"),
+    // Sc / BE20x-BE21x over the KABI.
+    ("narf-drivers-wireless-iwlwifi", "iwlwifi", "iwlwifi"),
+];
+
+/// Every dual-build driver package whose `.ko` the kernel-test image stages
+/// as a `modules/e2e` fixture.
+pub(crate) fn kernel_test_driver_module_fixtures() -> impl Iterator<Item = &'static str> {
+    RAW_DRIVER_MODULE_FIXTURES
+        .iter()
+        .chain(COMPRESSED_DRIVER_MODULE_FIXTURES)
+        .map(|(package, _, _)| *package)
+}
+
 /// Build a dual-build driver crate as a loadable `.ko` (`--no-default-features
 /// --features module`) and return its bytes. Used to stage a real driver
 /// module into the guest for the loadable-driver e2e smoke.
@@ -7123,59 +7183,23 @@ fn run_boot(args: &BuildArgs, gate_exit: bool, timeout_secs: u64) -> Result<Boot
             Ok(bytes) => fixtures.push(("lib/modules/narf_module_rt_smoke.ko".into(), bytes)),
             Err(e) => println!("cargo narf: runtime smoke module unavailable ({e})"),
         }
-        // A real dual-build driver `.ko` for the loadable-driver e2e smoke.
-        match build_module_fixture("narf-drivers-net-e1000", args.arch, &root) {
-            Ok(bytes)
-                if !fixtures
-                    .iter()
-                    .any(|(name, _)| name == "lib/modules/narf_drivers_net_e1000.ko") =>
-            {
-                fixtures.push(("lib/modules/narf_drivers_net_e1000.ko".into(), bytes));
+        // Real dual-build driver `.ko`s for the loadable-driver e2e smokes
+        // (`modules/e2e`), staged uncompressed (`RAW_DRIVER_MODULE_FIXTURES`).
+        for (package, guest, what) in RAW_DRIVER_MODULE_FIXTURES {
+            match build_module_fixture(package, args.arch, &root) {
+                Ok(bytes) if !fixtures.iter().any(|(name, _)| name == guest) => {
+                    fixtures.push(((*guest).into(), bytes));
+                }
+                Ok(_) => {}
+                Err(e) => println!("cargo narf: {what} driver module unavailable ({e})"),
             }
-            Ok(_) => {}
-            Err(e) => println!("cargo narf: e1000 driver module unavailable ({e})"),
-        }
-        // The igc driver `.ko` for the igc/e1000 unload/reload pair smoke
-        // (`modules/e2e`: `e2e_igc_module_unload_and_reload`).
-        match build_module_fixture("narf-drivers-net-igc", args.arch, &root) {
-            Ok(bytes)
-                if !fixtures
-                    .iter()
-                    .any(|(name, _)| name == "lib/modules/narf_drivers_net_igc.ko") =>
-            {
-                fixtures.push(("lib/modules/narf_drivers_net_igc.ko".into(), bytes));
-            }
-            Ok(_) => {}
-            Err(e) => println!("cargo narf: igc driver module unavailable ({e})"),
         }
         // Whole drivers as loadable modules, for the `modules/e2e` registration
         // smokes. They are the bulk of the initramfs, which stays resident in
         // guest RAM for the whole boot, so they ride as `.ko.lz4` envelopes
         // (a quarter to a half of the raw size); the smokes decompress before
         // stamping the ABI hash (`stamp_fixture_abi`).
-        for (package, guest, what) in [
-            ("narf-drivers-gpu-intel", "intel_gpu", "Intel GPU"),
-            ("narf-drivers-net-realtek", "realtek", "RTL8125 module"),
-            ("narf-drivers-net-mlx4", "mlx4", "ConnectX-3 module"),
-            // The whole Atlantic driver (AQC1xx) over the KABI.
-            ("narf-drivers-net-aqc1xx", "aqc1xx", "AQC1xx module"),
-            // WCN6855 over the KABI.
-            ("narf-drivers-wireless-ath11k", "ath11k", "ath11k"),
-            // MT7921/MT7922 over the KABI.
-            ("narf-drivers-wireless-mt76", "mt76", "mt76"),
-            // QCA988X..QCA9377 over the KABI.
-            ("narf-drivers-wireless-ath10k", "ath10k", "ath10k"),
-            // Every chip owner over the KABI.
-            ("narf-drivers-wireless-ath9k", "ath9k", "ath9k"),
-            // The brcmfmac PCIe driver (module `brcm`).
-            ("narf-drivers-wireless-brcm", "brcmfmac", "brcmfmac"),
-            // RTL8821CU/RTL8822BU over the USB KABI.
-            ("narf-drivers-wireless-rtw", "rtw88", "rtw88"),
-            // The rtlwifi PCIe driver and rtl8xxxu (`modules/e2e/rtl`).
-            ("narf-drivers-wireless-rtl", "rtl", "rtl"),
-            // Sc / BE20x-BE21x over the KABI.
-            ("narf-drivers-wireless-iwlwifi", "iwlwifi", "iwlwifi"),
-        ] {
+        for (package, guest, what) in COMPRESSED_DRIVER_MODULE_FIXTURES {
             match build_compressed_module_fixture(package, args.arch, &root) {
                 Ok(bytes) => {
                     fixtures.push((format!("lib/modules/test-fixtures/{guest}.ko.lz4"), bytes))

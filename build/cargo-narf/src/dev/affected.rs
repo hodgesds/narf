@@ -211,6 +211,14 @@ pub struct Plan {
     /// nightly/manual/push runs (those force `full`), so the safety net
     /// and the main oracle always run the whole matrix.
     pub docs_only: bool,
+    /// Every non-doc changed file is compiled only into a dual-build
+    /// crate's loadable `.ko` (see [`ModuleOnlyMap`]) and the run is not
+    /// forced full: only the module tests run — `build-module`, clippy on
+    /// the changed crates, and the `modules/e2e` kernel tests when a
+    /// changed crate is a kernel-test `.ko` fixture. Host tests,
+    /// packaging, boot-smoke, the smokes and the feature matrix skip.
+    /// Never true on nightly/manual/push runs (those force `full`).
+    pub module_only: bool,
     pub reasons: Vec<String>,
     pub crates: BTreeSet<String>,
     pub changed_crates: BTreeSet<String>,
@@ -238,7 +246,7 @@ impl Plan {
     /// always-on ones.
     pub fn jobs(&self) -> Vec<String> {
         let mut jobs = vec!["fmt".to_string()];
-        if !self.docs_only {
+        if !self.docs_only && !self.module_only {
             jobs.push("host-tests".to_string());
         }
         let mut push = |cond: bool, name: &str| {
@@ -510,19 +518,591 @@ fn leaf_driver_tags(
     Some(tags)
 }
 
+/// The kernel-test subsystem that loads real driver `.ko` fixtures. A
+/// module-only change to a fixture crate runs exactly this subtree.
+const MODULE_E2E_TAG: &str = "modules/e2e";
+
+/// Source paths that only a loadable-module (`.ko`) build compiles, plus
+/// the dual-build crates the kernel-test image stages as `.ko` fixtures.
+///
+/// A dual-build driver crate (`builtin` + `module` features) links into the
+/// kernel with `builtin`; its `#[cfg(feature = "module")] mod …;` files
+/// (`module_probe.rs`, `iface_module.rs`, `platform/kabi.rs`, …) only exist
+/// in the `.ko`. A change confined to those files cannot alter the kernel
+/// image, so it needs the module tests (the `build-module` job, the
+/// changed crate's clippy, and `modules/e2e` when the crate is a fixture)
+/// and none of the boot / kernel-test / smoke jobs. Built by
+/// [`scan_module_only`]; `Default` is the empty map, which turns the
+/// module-only short-circuit off.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ModuleOnlyMap {
+    /// Repo-relative `.rs` files compiled only under `module`.
+    pub files: BTreeSet<String>,
+    /// Repo-relative directories (no trailing slash) whose `.rs` files are
+    /// all submodules of a module-only module.
+    pub dirs: BTreeSet<String>,
+    /// Crates whose `.ko` the kernel-test image stages for `modules/e2e`.
+    pub fixture_crates: BTreeSet<String>,
+}
+
+impl ModuleOnlyMap {
+    /// True when `rel` is a Rust source file only a `.ko` build compiles.
+    /// Non-`.rs` files (data, manifests, build scripts' inputs) never are.
+    fn covers(&self, rel: &str) -> bool {
+        rel.ends_with(".rs")
+            && (self.files.contains(rel)
+                || self.dirs.iter().any(|d| rel.starts_with(&format!("{d}/"))))
+    }
+}
+
+/// Dual-build crates whose `module` feature no workspace build of the
+/// kernel can switch on: the crate declares a `module` feature, is not a
+/// proc-macro crate, its own
+/// `default` does not reach it, and no workspace package enables it (or a
+/// feature of the crate that reaches it) through a dependency's
+/// `features = [...]` or a `dep/feature` feature entry. Anything else is
+/// left out, so its `module`-gated files are treated as shared code.
+fn dual_build_crates(json: &serde_json::Value) -> BTreeSet<String> {
+    let members: BTreeSet<&str> = json
+        .get("workspace_members")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let packages: Vec<&serde_json::Value> = json
+        .get("packages")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter(|p| {
+                    let id = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                    members.is_empty() || members.contains(id)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let str_of = |v: &serde_json::Value, k: &str| -> String {
+        v.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let features_of = |p: &serde_json::Value| -> BTreeMap<String, Vec<String>> {
+        p.get("features")
+            .and_then(|f| f.as_object())
+            .map(|o| {
+                o.iter()
+                    .map(|(k, v)| {
+                        let vals = v
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (k.clone(), vals)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // Per candidate: the crate's own features that (transitively) enable
+    // `module`, `module` included.
+    let mut candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for p in &packages {
+        let feats = features_of(p);
+        if !feats.contains_key("module") {
+            continue;
+        }
+        // A proc-macro crate's `module` feature selects host-side macro
+        // expansion that `cargo narf test host-test` exercises, not a `.ko`.
+        let proc_macro = p
+            .get("targets")
+            .and_then(|t| t.as_array())
+            .into_iter()
+            .flatten()
+            .flat_map(|t| {
+                t.get("kind")
+                    .and_then(|k| k.as_array())
+                    .into_iter()
+                    .flatten()
+            })
+            .any(|k| k.as_str() == Some("proc-macro"));
+        if proc_macro {
+            continue;
+        }
+        let reaches_module = |start: &str| {
+            let mut seen = BTreeSet::new();
+            let mut stack = vec![start.to_string()];
+            while let Some(f) = stack.pop() {
+                if f == "module" {
+                    return true;
+                }
+                if !seen.insert(f.clone()) {
+                    continue;
+                }
+                for v in feats.get(&f).into_iter().flatten() {
+                    if !v.contains('/') && !v.starts_with("dep:") {
+                        stack.push(v.clone());
+                    }
+                }
+            }
+            false
+        };
+        let enabling: BTreeSet<String> = feats
+            .keys()
+            .filter(|f| reaches_module(f))
+            .cloned()
+            .collect();
+        if enabling.contains("default") {
+            continue;
+        }
+        candidates.insert(str_of(p, "name"), enabling);
+    }
+
+    // Drop any candidate another workspace package switches `module` on for.
+    let mut excluded: BTreeSet<String> = BTreeSet::new();
+    for p in &packages {
+        let mut key_to_pkg: BTreeMap<String, String> = BTreeMap::new();
+        for d in p
+            .get("dependencies")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let name = str_of(d, "name");
+            let Some(enabling) = candidates.get(&name) else {
+                continue;
+            };
+            let key = d
+                .get("rename")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| name.clone());
+            key_to_pkg.insert(key, name.clone());
+            let dep_feats = d.get("features").and_then(|v| v.as_array());
+            if dep_feats
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str())
+                .any(|f| enabling.contains(f))
+            {
+                excluded.insert(name);
+            }
+        }
+        for vals in features_of(p).values() {
+            for v in vals {
+                let Some((dep, feat)) = v.split_once('/') else {
+                    continue;
+                };
+                let dep = dep.trim_end_matches('?');
+                if let Some(name) = key_to_pkg.get(dep) {
+                    if candidates[name].contains(feat) {
+                        excluded.insert(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    candidates
+        .into_keys()
+        .filter(|c| !excluded.contains(c))
+        .collect()
+}
+
+/// True when the `cfg` predicate `pred` (the tokens inside `cfg(...)`) can
+/// only hold with the `module` feature on: `feature = "module"`, or an
+/// `all(...)` with such a conjunct. `any`, `not` and everything else are
+/// treated as possibly-builtin.
+fn cfg_implies_module(pred: &[proc_macro2::TokenTree]) -> bool {
+    use proc_macro2::{Delimiter, TokenTree};
+    match pred {
+        [TokenTree::Ident(f), TokenTree::Punct(eq), TokenTree::Literal(lit)] => {
+            f == "feature" && eq.as_char() == '=' && lit.to_string() == "\"module\""
+        }
+        [TokenTree::Ident(all), TokenTree::Group(g)]
+            if all == "all" && g.delimiter() == Delimiter::Parenthesis =>
+        {
+            let tokens: Vec<TokenTree> = g.stream().into_iter().collect();
+            tokens
+                .split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
+                .any(cfg_implies_module)
+        }
+        _ => false,
+    }
+}
+
+/// One outer attribute (`#[...]` contents) gates its item on `module`.
+fn attr_implies_module(attr: &proc_macro2::Group) -> bool {
+    use proc_macro2::{Delimiter, TokenTree};
+    let tokens: Vec<TokenTree> = attr.stream().into_iter().collect();
+    match tokens.as_slice() {
+        [TokenTree::Ident(cfg), TokenTree::Group(g)]
+            if cfg == "cfg" && g.delimiter() == Delimiter::Parenthesis =>
+        {
+            let pred: Vec<TokenTree> = g.stream().into_iter().collect();
+            cfg_implies_module(&pred)
+        }
+        _ => false,
+    }
+}
+
+/// An attribute that can relocate a `mod` declaration's file (`path = …`,
+/// also inside `cfg_attr`). Such declarations are never trusted.
+fn attr_mentions_path(attr: &proc_macro2::Group) -> bool {
+    fn visit(stream: proc_macro2::TokenStream) -> bool {
+        stream.into_iter().any(|t| match t {
+            proc_macro2::TokenTree::Ident(i) => i == "path",
+            proc_macro2::TokenTree::Group(g) => visit(g.stream()),
+            _ => false,
+        })
+    }
+    visit(attr.stream())
+}
+
+/// What one source file's `mod` declarations say about its submodules.
+#[derive(Default)]
+struct ModDecls {
+    /// (module dir, name, gated on `module`) for file-backed declarations
+    /// at item level in the file or in its inline `mod { }` blocks.
+    items: Vec<(String, String, bool)>,
+    /// (module dir, name) for declarations seen anywhere else (inside a
+    /// macro or fn body, or carrying a `path` attribute): their files are
+    /// treated as shared, never as module-only.
+    other: Vec<(String, String)>,
+}
+
+/// Collect the `mod` declarations of one file. `mod_dir` is the directory
+/// that holds this module's file-backed submodules; `gated` is true inside
+/// a `module`-gated inline `mod { }`.
+fn collect_mod_decls(
+    tokens: proc_macro2::TokenStream,
+    mod_dir: &str,
+    gated: bool,
+    item_level: bool,
+    out: &mut ModDecls,
+) {
+    use proc_macro2::{Delimiter, TokenTree};
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut attrs: Vec<proc_macro2::Group> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                // `#[...]` outer attribute, or `#![...]` inner attribute.
+                match (tokens.get(i + 1), tokens.get(i + 2)) {
+                    (Some(TokenTree::Group(g)), _) if g.delimiter() == Delimiter::Bracket => {
+                        attrs.push(g.clone());
+                        i += 2;
+                        continue;
+                    }
+                    (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(g)))
+                        if bang.as_char() == '!' && g.delimiter() == Delimiter::Bracket =>
+                    {
+                        i += 3;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            TokenTree::Ident(id) if id == "pub" => {
+                // Visibility keeps the pending attributes; skip `(crate)`.
+                if let Some(TokenTree::Group(g)) = tokens.get(i + 1) {
+                    if g.delimiter() == Delimiter::Parenthesis {
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            TokenTree::Ident(id) if id == "mod" => {
+                if let Some(TokenTree::Ident(name)) = tokens.get(i + 1) {
+                    let name = name.to_string();
+                    let name = name.strip_prefix("r#").unwrap_or(&name).to_string();
+                    let child_gated = gated || attrs.iter().any(attr_implies_module);
+                    let relocated = attrs.iter().any(attr_mentions_path);
+                    let child_dir = format!("{mod_dir}/{name}");
+                    match tokens.get(i + 2) {
+                        Some(TokenTree::Punct(semi)) if semi.as_char() == ';' => {
+                            if item_level && !relocated {
+                                out.items.push((mod_dir.to_string(), name, child_gated));
+                            } else {
+                                out.other.push((mod_dir.to_string(), name));
+                            }
+                            attrs.clear();
+                            i += 3;
+                            continue;
+                        }
+                        Some(TokenTree::Group(body)) if body.delimiter() == Delimiter::Brace => {
+                            collect_mod_decls(
+                                body.stream(),
+                                &child_dir,
+                                child_gated,
+                                item_level && !relocated,
+                                out,
+                            );
+                            attrs.clear();
+                            i += 3;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TokenTree::Group(g) => {
+                // Any other group (fn / impl bodies, macro invocations): a
+                // `mod` in there is not a plain item of this module.
+                collect_mod_decls(g.stream(), mod_dir, gated, false, out);
+            }
+            _ => {}
+        }
+        attrs.clear();
+        i += 1;
+    }
+}
+
+/// Lexically normalize a repo-relative path (`a/./b/../c` → `a/c`).
+/// `None` if it climbs above the repository root.
+fn normalize_rel(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// String literals a source file uses to name another source file: `path =
+/// "…"` (in any attribute) and the first argument of `include!` /
+/// `include_str!` / `include_bytes!`.
+fn source_file_refs(tokens: proc_macro2::TokenStream, out: &mut Vec<String>) {
+    use proc_macro2::TokenTree;
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    for (i, t) in tokens.iter().enumerate() {
+        match t {
+            TokenTree::Ident(id) if id == "path" => {
+                if let (Some(TokenTree::Punct(eq)), Some(TokenTree::Literal(lit))) =
+                    (tokens.get(i + 1), tokens.get(i + 2))
+                {
+                    if eq.as_char() == '=' {
+                        if let Ok(s) = serde_json::from_str::<String>(&lit.to_string()) {
+                            out.push(s);
+                        }
+                    }
+                }
+            }
+            TokenTree::Ident(id)
+                if id == "include" || id == "include_str" || id == "include_bytes" =>
+            {
+                if let (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(g))) =
+                    (tokens.get(i + 1), tokens.get(i + 2))
+                {
+                    if bang.as_char() == '!' {
+                        if let Some(TokenTree::Literal(lit)) = g.stream().into_iter().next() {
+                            if let Ok(s) = serde_json::from_str::<String>(&lit.to_string()) {
+                                out.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+            TokenTree::Group(g) => source_file_refs(g.stream(), out),
+            _ => {}
+        }
+    }
+}
+
+/// Every tracked `.rs` file under `root` (skipping `target/` and dot dirs),
+/// repo-relative.
+fn workspace_rs_files(root: &Path) -> Result<Vec<String>> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+        for entry in std::fs::read_dir(dir).with_context(|| format!("scan {}", dir.display()))? {
+            let path = entry?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_dir() {
+                if name == "target" || name.starts_with('.') {
+                    continue;
+                }
+                walk(root, &path, out)?;
+            } else if name.ends_with(".rs") {
+                let rel = path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .context("non-UTF-8 source path")?;
+                out.push(rel.to_string());
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out)?;
+    Ok(out)
+}
+
+/// Build the [`ModuleOnlyMap`]: walk each dual-build crate's module tree
+/// from `src/lib.rs` and record the files and directories reachable only
+/// through a `module`-gated `mod` declaration.
+///
+/// Every doubt resolves to "shared" (the full closure runs): a file that
+/// is also declared without the gate (`#[cfg(feature = "builtin")] mod
+/// x;` beside `#[cfg(feature = "module")] mod x;`), declared inside a
+/// macro or function body, relocated with `#[path]`, or named by any
+/// `#[path]` / `include*!` anywhere in the tree is never module-only.
+pub fn scan_module_only(
+    root: &Path,
+    crates: &[CrateInfo],
+    dual_build: &BTreeSet<String>,
+    fixture_crates: &BTreeSet<String>,
+) -> Result<ModuleOnlyMap> {
+    let exists = |rel: &str| root.join(rel).is_file();
+    let mut gated_files: BTreeSet<String> = BTreeSet::new();
+    let mut gated_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut shared: BTreeSet<String> = BTreeSet::new();
+    let mut shared_dirs: BTreeSet<String> = BTreeSet::new();
+
+    for c in crates.iter().filter(|c| dual_build.contains(&c.name)) {
+        let lib = format!("{}/src/lib.rs", c.dir);
+        if !exists(&lib) {
+            continue;
+        }
+        // (file, dir holding its file-backed submodules)
+        let mut queue = vec![(lib, format!("{}/src", c.dir))];
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        while let Some((file, mod_dir)) = queue.pop() {
+            if !seen.insert(file.clone()) {
+                continue;
+            }
+            shared.insert(file.clone());
+            let text = std::fs::read_to_string(root.join(&file))
+                .with_context(|| format!("read {file}"))?;
+            let tokens: proc_macro2::TokenStream = text
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid Rust source {file}: {e}"))?;
+            let mut decls = ModDecls::default();
+            collect_mod_decls(tokens, &mod_dir, false, true, &mut decls);
+            for (dir, name, gated) in decls.items {
+                let flat = format!("{dir}/{name}.rs");
+                let nested = format!("{dir}/{name}/mod.rs");
+                let child_dir = format!("{dir}/{name}");
+                if gated {
+                    gated_files.insert(flat);
+                    gated_files.insert(nested);
+                    gated_dirs.insert(child_dir);
+                } else {
+                    shared_dirs.insert(child_dir.clone());
+                    for f in [flat, nested] {
+                        if exists(&f) {
+                            queue.push((f, child_dir.clone()));
+                        }
+                    }
+                }
+            }
+            for (dir, name) in decls.other {
+                shared.insert(format!("{dir}/{name}.rs"));
+                shared.insert(format!("{dir}/{name}/mod.rs"));
+                shared_dirs.insert(format!("{dir}/{name}"));
+            }
+        }
+    }
+
+    // Anything named by `#[path]` / `include*!` anywhere is shared. Resolve
+    // against the file's directory and, for `#[path]` in a non-`mod.rs`
+    // file's inline module, against `<dir>/<stem>` as well.
+    for file in workspace_rs_files(root)? {
+        let text =
+            std::fs::read_to_string(root.join(&file)).with_context(|| format!("read {file}"))?;
+        if !text.contains("path") && !text.contains("include") {
+            continue;
+        }
+        let Ok(tokens) = text.parse::<proc_macro2::TokenStream>() else {
+            continue;
+        };
+        let mut refs = Vec::new();
+        source_file_refs(tokens, &mut refs);
+        let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let stem_dir = file.strip_suffix(".rs").unwrap_or(&file);
+        for r in refs {
+            for base in [dir, stem_dir] {
+                if let Some(p) = normalize_rel(&format!("{base}/{r}")) {
+                    shared.insert(p);
+                }
+            }
+        }
+    }
+
+    let mut map = ModuleOnlyMap {
+        fixture_crates: fixture_crates.clone(),
+        ..Default::default()
+    };
+    // A gated directory that is also a shared module's directory (the
+    // same `mod x` declared with and without the gate) is not module-only.
+    map.dirs = gated_dirs
+        .into_iter()
+        .filter(|d| !shared_dirs.contains(d))
+        .collect();
+    map.files = gated_files
+        .into_iter()
+        .filter(|f| exists(f) && !shared.contains(f))
+        .collect();
+    // Drop directories holding any shared file: the subtree is not purely
+    // module-only. (A gated file *under* a shared module's directory, like
+    // `src/rtw88/usb_kabi.rs` below an ungated `rtw88`, is the normal case
+    // and stays.)
+    map.dirs
+        .retain(|d| !shared.iter().any(|f| f.starts_with(&format!("{d}/"))));
+    Ok(map)
+}
+
 /// The pure decision function. `tag_map` maps crate name → the kernel-test
 /// subsystem tags registered in that crate; `dir_tag_map` maps crate name
 /// → directory (relative to the crate dir) → the tags registered in that
 /// directory's subtree, used only for `DIR_NARROW_CRATES` narrowing.
 /// `leaf_map` is the parsed `driver-test-map.toml` (`Default` is the
 /// empty map, which disables leaf narrowing — that is what most tests
-/// pass); the real map is loaded by `affected_cmd`.
+/// pass); the real map is loaded by `affected_cmd`. This form passes the
+/// empty [`ModuleOnlyMap`] (no module-only short-circuit) and is what most
+/// tests call; `affected_cmd` calls [`plan_with_modules`].
+#[cfg(test)]
 pub fn plan(
     changed_files: &[String],
     crates: &[CrateInfo],
     tag_map: &BTreeMap<String, BTreeSet<String>>,
     dir_tag_map: &BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     leaf_map: &LeafDriverMap,
+    event: &str,
+    force_full: bool,
+) -> Plan {
+    plan_with_modules(
+        changed_files,
+        crates,
+        tag_map,
+        dir_tag_map,
+        leaf_map,
+        &ModuleOnlyMap::default(),
+        event,
+        force_full,
+    )
+}
+
+/// [`plan`] with the module-only map `affected_cmd` scans
+/// ([`scan_module_only`]). A diff confined to module-only files (plus
+/// docs) short-circuits to the module tests; see [`Plan::module_only`].
+#[allow(clippy::too_many_arguments)]
+pub fn plan_with_modules(
+    changed_files: &[String],
+    crates: &[CrateInfo],
+    tag_map: &BTreeMap<String, BTreeSet<String>>,
+    dir_tag_map: &BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    leaf_map: &LeafDriverMap,
+    module_map: &ModuleOnlyMap,
     event: &str,
     force_full: bool,
 ) -> Plan {
@@ -704,6 +1284,63 @@ pub fn plan(
         p.reasons.push("docs-only change — no test jobs run".into());
     }
 
+    // Module-only: every non-doc changed file is compiled only into a
+    // dual-build crate's loadable `.ko` (`ModuleOnlyMap`), so the kernel
+    // image is byte-for-byte unaffected and only the module tests run:
+    // `build-module` (ungated by this plan), clippy on the changed crates
+    // (computed above), and the `modules/e2e` kernel tests when a changed
+    // crate is one of the `.ko` fixtures they load. Never on a full run —
+    // `!p.full` keeps push/nightly/manual, `ci-full`, infra and hub
+    // changes on the whole matrix.
+    let module_files: Vec<&String> = changed_files
+        .iter()
+        .filter(|f| !is_ignorable_path(f))
+        .collect();
+    let universe: BTreeSet<String> = tag_map.values().flatten().cloned().collect();
+    let fixture_changed = p
+        .changed_crates
+        .iter()
+        .any(|c| module_map.fixture_crates.contains(c));
+    p.module_only = !p.full
+        && !p.docs_only
+        && !module_files.is_empty()
+        && module_files.iter().all(|f| module_map.covers(f))
+        // A fixture change needs `modules/e2e`; if the scanned universe
+        // has no such tests, fall through to the normal closure.
+        && (!fixture_changed || tag_selects_tests(MODULE_E2E_TAG, &universe));
+    if p.module_only {
+        p.reasons.push(format!(
+            "module-only change ({}) — module tests only{}",
+            p.changed_crates
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            if fixture_changed {
+                ", kernel-test narrowed to modules/e2e"
+            } else {
+                ""
+            }
+        ));
+        p.crates = p.changed_crates.clone();
+        p.run_uefi = false;
+        p.run_large_memory = false;
+        p.run_xapic = false;
+        p.run_virtio_mmio = false;
+        p.run_second_nic = false;
+        p.run_user_mode = false;
+        p.run_gpu_tests = false;
+        p.run_boot_smoke = false;
+        p.run_musl_demo = false;
+        p.run_net_smoke = false;
+        p.run_feature_matrix = false;
+        p.run_kernel_test = fixture_changed;
+        if fixture_changed {
+            p.subsystems = BTreeSet::from([MODULE_E2E_TAG.to_string()]);
+        }
+        return p;
+    }
+
     if p.full {
         p.crates = crates.iter().map(|c| c.name.clone()).collect();
         p.run_boot_smoke = true;
@@ -840,7 +1477,7 @@ fn embedded_input(path: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Load the workspace crate graph via `cargo metadata --no-deps`.
-fn load_workspace(root: &Path) -> Result<Vec<CrateInfo>> {
+fn load_metadata(root: &Path) -> Result<serde_json::Value> {
     let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .args(["metadata", "--format-version=1", "--no-deps"])
         .current_dir(root)
@@ -852,9 +1489,7 @@ fn load_workspace(root: &Path) -> Result<Vec<CrateInfo>> {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let json: serde_json::Value =
-        serde_json::from_slice(&out.stdout).context("parsing cargo metadata JSON")?;
-    workspace_crates(&json)
+    serde_json::from_slice(&out.stdout).context("parsing cargo metadata JSON")
 }
 
 fn workspace_crates(json: &serde_json::Value) -> Result<Vec<CrateInfo>> {
@@ -1078,7 +1713,7 @@ fn extract_tags(text: &str, out: &mut BTreeSet<String>) -> Result<()> {
 /// One schema for human-readable JSON and Actions outputs.
 fn plan_value(p: &Plan) -> serde_json::Value {
     serde_json::json!({
-        "full": p.full, "docs_only": p.docs_only,
+        "full": p.full, "docs_only": p.docs_only, "module_only": p.module_only,
         "reasons": p.reasons, "jobs": p.jobs(),
         "crates": p.crates, "changed_crates": p.changed_crates,
         "clippy_crates": p.clippy_crates, "host_clippy_crates": p.host_clippy_crates,
@@ -1124,7 +1759,8 @@ fn plan_to_github(p: &Plan) -> String {
 
 /// `cargo narf ci affected` entry point.
 pub fn affected_cmd(args: &AffectedArgs, root: &Path) -> Result<()> {
-    let crates = load_workspace(root)?;
+    let metadata = load_metadata(root)?;
+    let crates = workspace_crates(&metadata)?;
     let ((tag_map, dir_map), scan_failed) = match scan_test_tags(root, &crates) {
         Ok(maps) => (maps, false),
         Err(e) => {
@@ -1165,9 +1801,36 @@ pub fn affected_cmd(args: &AffectedArgs, root: &Path) -> Result<()> {
         }
     };
 
+    // A module-only scan failure only loses the module-only short-circuit
+    // (the empty map covers nothing), so it never under-selects.
+    let fixture_crates: BTreeSet<String> = crate::dev::kernel_test_driver_module_fixtures()
+        .map(String::from)
+        .collect();
+    let module_map = match scan_module_only(
+        root,
+        &crates,
+        &dual_build_crates(&metadata),
+        &fixture_crates,
+    ) {
+        Ok(map) => map,
+        Err(e) => {
+            eprintln!(
+                "cargo narf ci affected: module-only scan failed ({e:#}); no module-only narrowing"
+            );
+            ModuleOnlyMap::default()
+        }
+    };
+
     let force_full = args.force_full || diff_failed || scan_failed || map_failed;
-    let p = plan(
-        &changed, &crates, &tag_map, &dir_map, &leaf_map, &event, force_full,
+    let p = plan_with_modules(
+        &changed,
+        &crates,
+        &tag_map,
+        &dir_map,
+        &leaf_map,
+        &module_map,
+        &event,
+        force_full,
     );
 
     let github = args.github || matches!(args.format, OutputFormat::Github);
@@ -1826,7 +2489,8 @@ mod tests {
     fn shipped_driver_test_map_tags_match_tree() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let map = load_leaf_driver_map(&root).expect("driver-test-map.toml loads");
-        let crates = load_workspace(&root).expect("workspace loads");
+        let crates = workspace_crates(&load_metadata(&root).expect("metadata loads"))
+            .expect("workspace loads");
         let (tag_map, _dir_map) = scan_test_tags(&root, &crates).expect("tag scan succeeds");
         let universe: BTreeSet<String> = tag_map.values().flatten().cloned().collect();
         let mut stale: Vec<String> = Vec::new();
@@ -2412,5 +3076,464 @@ mod tests {
             !p.subsystems.contains("drivers/gpu/amdgpu"),
             "non-allowlisted crate must not narrow"
         );
+    }
+
+    // ── module-only short-circuit ─────────────────────────────────
+
+    /// Two dual-build driver crates under the frame: `fixture-drv` is a
+    /// kernel-test `.ko` fixture, `plain-drv` is not.
+    fn module_fixture() -> (
+        Vec<CrateInfo>,
+        BTreeMap<String, BTreeSet<String>>,
+        ModuleOnlyMap,
+    ) {
+        let crates = vec![
+            ci("narf-lib", "lib", &[]),
+            ci("narf-modules", "modules", &["narf-lib"]),
+            ci("fixture-drv", "drivers/fixture", &["narf-lib"]),
+            ci("plain-drv", "drivers/plain", &["narf-lib"]),
+            ci("narf-drivers", "drivers", &["fixture-drv", "plain-drv"]),
+            ci("narf-frame", "frame", &["narf-drivers", "narf-modules"]),
+        ];
+        let mut tags = BTreeMap::new();
+        tags.insert(
+            "narf-modules".to_string(),
+            strings(&["modules/e2e", "modules/e2e/wired", "modules/kabi"]),
+        );
+        tags.insert("plain-drv".to_string(), strings(&["drivers/plain"]));
+        tags.insert("fixture-drv".to_string(), strings(&["drivers/fixture"]));
+        tags.insert("narf-frame".to_string(), strings(&["frame"]));
+        let map = ModuleOnlyMap {
+            files: strings(&[
+                "drivers/fixture/src/module_probe.rs",
+                "drivers/plain/src/module_probe.rs",
+            ]),
+            dirs: strings(&["drivers/plain/src/module_probe"]),
+            fixture_crates: strings(&["fixture-drv"]),
+        };
+        (crates, tags, map)
+    }
+
+    fn module_plan(files: &[&str], event: &str, force_full: bool) -> Plan {
+        let (crates, tags, map) = module_fixture();
+        plan_with_modules(
+            &files.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+            &crates,
+            &tags,
+            &BTreeMap::new(),
+            &LeafDriverMap::default(),
+            &map,
+            event,
+            force_full,
+        )
+    }
+
+    fn only_module_jobs(p: &Plan) -> bool {
+        !p.full
+            && !p.docs_only
+            && !p.run_uefi
+            && !p.run_boot_smoke
+            && !p.run_gpu_tests
+            && !p.run_musl_demo
+            && !p.run_net_smoke
+            && !p.run_feature_matrix
+            && !p.run_large_memory
+            && !p.run_xapic
+            && !p.run_virtio_mmio
+            && !p.run_second_nic
+            && !p.run_user_mode
+    }
+
+    #[test]
+    fn module_only_change_runs_only_module_tests() {
+        // A non-fixture crate's `.ko`-only file (and a file in that
+        // module's directory, plus docs): build-module + clippy only.
+        let p = module_plan(
+            &[
+                "drivers/plain/src/module_probe.rs",
+                "drivers/plain/src/module_probe/ring.rs",
+                "drivers/plain/README.md",
+            ],
+            "pull_request",
+            false,
+        );
+        assert!(p.module_only, "{:?}", p.reasons);
+        assert!(only_module_jobs(&p));
+        assert!(!p.run_kernel_test, "no kernel test loads plain-drv.ko");
+        assert!(p.subsystems.is_empty());
+        assert_eq!(p.clippy_crates, strings(&["plain-drv"]));
+        assert_eq!(p.crates, strings(&["plain-drv"]));
+        assert_eq!(
+            p.jobs(),
+            vec!["fmt".to_string(), "clippy-kernel".to_string()]
+        );
+
+        // A kernel-test fixture crate: kernel-test narrowed to modules/e2e.
+        let p = module_plan(
+            &["drivers/fixture/src/module_probe.rs"],
+            "pull_request",
+            false,
+        );
+        assert!(p.module_only);
+        assert!(only_module_jobs(&p));
+        assert!(p.run_kernel_test);
+        assert_eq!(p.subsystems, strings(&["modules/e2e"]));
+        assert!(!p.jobs().contains(&"host-tests".to_string()));
+
+        // The GitHub output carries the flag the workflow gates on.
+        let outputs = plan_to_github(&p);
+        assert!(outputs.lines().any(|l| l == "module_only=true"));
+        assert!(outputs.lines().any(|l| l == "subsystems=modules/e2e"));
+    }
+
+    #[test]
+    fn module_only_never_covers_shared_or_full_runs() {
+        // One builtin file beside the `.ko`-only one: the normal closure.
+        let p = module_plan(
+            &[
+                "drivers/plain/src/module_probe.rs",
+                "drivers/plain/src/lib.rs",
+            ],
+            "pull_request",
+            false,
+        );
+        assert!(!p.module_only);
+        assert!(p.run_kernel_test && p.run_boot_smoke);
+
+        // A non-Rust file inside a module-only directory is not covered.
+        let p = module_plan(
+            &["drivers/plain/src/module_probe/table.bin"],
+            "pull_request",
+            false,
+        );
+        assert!(!p.module_only);
+
+        // A crate manifest is never module-only (features live there).
+        let p = module_plan(
+            &[
+                "drivers/plain/src/module_probe.rs",
+                "drivers/plain/Cargo.toml",
+            ],
+            "pull_request",
+            false,
+        );
+        assert!(!p.module_only);
+        assert!(p.run_feature_matrix);
+
+        // Infra rides along: full.
+        let p = module_plan(
+            &[
+                "drivers/plain/src/module_probe.rs",
+                ".github/workflows/ci.yml",
+            ],
+            "pull_request",
+            false,
+        );
+        assert!(p.full && !p.module_only);
+
+        // Docs alone stay docs-only, not module-only.
+        let p = module_plan(&["drivers/plain/README.md"], "pull_request", false);
+        assert!(p.docs_only && !p.module_only);
+
+        // Pushes, nightlies, manual runs and `ci-full` stay full.
+        for event in ["push", "schedule", "workflow_dispatch"] {
+            let p = module_plan(&["drivers/plain/src/module_probe.rs"], event, false);
+            assert!(p.full && !p.module_only, "{event} runs the full matrix");
+        }
+        let p = module_plan(&["drivers/plain/src/module_probe.rs"], "pull_request", true);
+        assert!(p.full && !p.module_only);
+
+        // The empty map (what `plan` passes) never short-circuits.
+        let (crates, tags, _) = module_fixture();
+        let p = plan(
+            &["drivers/plain/src/module_probe.rs".to_string()],
+            &crates,
+            &tags,
+            &BTreeMap::new(),
+            &LeafDriverMap::default(),
+            "pull_request",
+            false,
+        );
+        assert!(!p.module_only && p.run_kernel_test);
+    }
+
+    #[test]
+    fn module_only_fixture_without_e2e_tests_falls_through() {
+        // If the scanned universe has no `modules/e2e` test, a fixture
+        // change must not silently run nothing: take the normal closure.
+        let (crates, mut tags, map) = module_fixture();
+        tags.remove("narf-modules");
+        let p = plan_with_modules(
+            &["drivers/fixture/src/module_probe.rs".to_string()],
+            &crates,
+            &tags,
+            &BTreeMap::new(),
+            &LeafDriverMap::default(),
+            &map,
+            "pull_request",
+            false,
+        );
+        assert!(!p.module_only);
+        assert!(p.run_kernel_test && p.run_boot_smoke);
+    }
+
+    fn decls(src: &str) -> ModDecls {
+        let mut out = ModDecls::default();
+        collect_mod_decls(src.parse().unwrap(), "c/src", false, true, &mut out);
+        out
+    }
+
+    #[test]
+    fn mod_decl_gates_follow_cfg_semantics() {
+        let d = decls(
+            r#"
+            //! crate docs
+            #![no_std]
+            #[cfg(feature = "module")]
+            mod module_probe;
+            /// documented
+            #[cfg(all(test, feature = "module"))]
+            pub(crate) mod module_tests;
+            #[cfg(any(feature = "builtin", feature = "module"))]
+            mod either;
+            #[cfg(not(feature = "builtin"))]
+            mod not_builtin;
+            #[cfg_attr(feature = "module", allow(dead_code))]
+            mod hardware;
+            #[cfg(feature = "builtin")]
+            mod packet;
+            #[cfg(feature = "module")]
+            use foo::bar;
+            mod after_use;
+            #[cfg(feature = "module")]
+            mod inline { mod nested; }
+            "#,
+        );
+        let items: Vec<(String, String, bool)> = d.items;
+        let gated = |name: &str| {
+            items
+                .iter()
+                .find(|(_, n, _)| n == name)
+                .unwrap_or_else(|| panic!("{name} not found"))
+                .2
+        };
+        assert!(gated("module_probe"));
+        assert!(gated("module_tests"));
+        assert!(!gated("either"));
+        assert!(!gated("not_builtin"));
+        assert!(!gated("hardware"));
+        assert!(!gated("packet"));
+        assert!(
+            !gated("after_use"),
+            "a gated `use` must not leak onto the next item"
+        );
+        let nested = items.iter().find(|(_, n, _)| n == "nested").unwrap();
+        assert_eq!(nested.0, "c/src/inline");
+        assert!(nested.2, "children of a gated inline module are gated");
+        assert!(d.other.is_empty());
+    }
+
+    #[test]
+    fn mod_decls_in_macros_or_with_path_are_never_trusted() {
+        let d = decls(
+            r#"
+            #[cfg(feature = "module")]
+            #[path = "elsewhere.rs"]
+            mod relocated;
+            #[cfg(feature = "module")]
+            #[cfg_attr(test, path = "t.rs")]
+            mod maybe_relocated;
+            cfg_if::cfg_if! {
+                if #[cfg(feature = "module")] { mod in_macro; }
+            }
+            fn f() { mod in_fn; }
+            "#,
+        );
+        assert!(d.items.is_empty(), "{:?}", d.items);
+        let other: BTreeSet<String> = d.other.into_iter().map(|(_, n)| n).collect();
+        assert_eq!(
+            other,
+            strings(&["relocated", "maybe_relocated", "in_macro", "in_fn"])
+        );
+    }
+
+    /// Write `files` (repo-relative) under a fresh temp root.
+    fn temp_tree(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "narf-affected-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for (rel, text) in files {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn scan_marks_only_files_no_builtin_build_compiles() {
+        let root = temp_tree(
+            "scan",
+            &[
+                (
+                    "drv/src/lib.rs",
+                    r#"
+                    pub mod codec;
+                    #[cfg(feature = "module")] mod module_probe;
+                    #[cfg(feature = "builtin")] mod both;
+                    #[cfg(feature = "module")] mod both;
+                    #[cfg(feature = "module")] mod included;
+                    pub mod sub;
+                    "#,
+                ),
+                ("drv/src/codec.rs", ""),
+                ("drv/src/module_probe.rs", "mod ring;"),
+                ("drv/src/module_probe/ring.rs", ""),
+                ("drv/src/both.rs", ""),
+                ("drv/src/included.rs", ""),
+                ("drv/src/sub.rs", r#"#[cfg(feature = "module")] mod kabi;"#),
+                ("drv/src/sub/kabi.rs", ""),
+                // Another crate pulls a gated file in by path: shared.
+                (
+                    "other/src/lib.rs",
+                    r#"include!("../../drv/src/included.rs");"#,
+                ),
+                // Not a dual-build crate: never scanned for gates.
+                ("single/src/lib.rs", r#"#[cfg(feature = "module")] mod m;"#),
+                ("single/src/m.rs", ""),
+            ],
+        );
+        let crates = vec![
+            ci("drv", "drv", &[]),
+            ci("other", "other", &[]),
+            ci("single", "single", &[]),
+        ];
+        let map = scan_module_only(&root, &crates, &strings(&["drv"]), &strings(&["drv"])).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(map.covers("drv/src/module_probe.rs"));
+        assert!(map.covers("drv/src/module_probe/ring.rs"));
+        assert!(
+            map.covers("drv/src/sub/kabi.rs"),
+            "a gated file below an ungated module is module-only"
+        );
+        assert!(!map.covers("drv/src/lib.rs"));
+        assert!(!map.covers("drv/src/codec.rs"));
+        assert!(!map.covers("drv/src/sub.rs"));
+        assert!(
+            !map.covers("drv/src/both.rs"),
+            "declared ungated too, so the builtin build compiles it"
+        );
+        assert!(
+            !map.covers("drv/src/included.rs"),
+            "named by include! elsewhere"
+        );
+        assert!(!map.covers("single/src/m.rs"));
+        assert_eq!(map.fixture_crates, strings(&["drv"]));
+    }
+
+    #[test]
+    fn dual_build_crates_drop_any_crate_whose_module_feature_can_turn_on() {
+        let pkg = |id: &str, features: serde_json::Value, deps: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "name": id, "features": features, "dependencies": deps,
+                "targets": [{"kind": ["lib"]}],
+            })
+        };
+        let dual = serde_json::json!({"builtin": [], "module": [], "default": ["builtin"]});
+        let mut macro_pkg = pkg("macros", dual.clone(), serde_json::json!([]));
+        macro_pkg["targets"] = serde_json::json!([{"kind": ["proc-macro"]}]);
+        let json = serde_json::json!({
+            "workspace_members": [
+                "ok", "default-on", "via-dep", "via-feature", "via-alias",
+                "macros", "user",
+            ],
+            "packages": [
+                pkg("ok", dual.clone(), serde_json::json!([])),
+                pkg(
+                    "default-on",
+                    serde_json::json!({"module": [], "ko": ["module"], "default": ["ko"]}),
+                    serde_json::json!([]),
+                ),
+                pkg("via-dep", dual.clone(), serde_json::json!([])),
+                pkg(
+                    "via-feature",
+                    serde_json::json!({"module": [], "glue": ["module"]}),
+                    serde_json::json!([]),
+                ),
+                pkg("via-alias", dual.clone(), serde_json::json!([])),
+                macro_pkg,
+                pkg(
+                    "user",
+                    serde_json::json!({
+                        "x": ["vf?/glue"],
+                        "y": ["alias/module"],
+                    }),
+                    serde_json::json!([
+                        {"name": "ok", "features": []},
+                        {"name": "via-dep", "features": ["module"]},
+                        {"name": "via-feature", "rename": "vf", "features": []},
+                        {"name": "via-alias", "rename": "alias", "features": []},
+                    ]),
+                ),
+            ],
+        });
+        assert_eq!(dual_build_crates(&json), strings(&["ok"]));
+    }
+
+    #[test]
+    fn normalize_rel_resolves_dot_segments() {
+        assert_eq!(
+            normalize_rel("modules/src/../../drivers/gpu/src/ids.rs").as_deref(),
+            Some("drivers/gpu/src/ids.rs")
+        );
+        assert_eq!(normalize_rel("a/./b//c.rs").as_deref(), Some("a/b/c.rs"));
+        assert_eq!(normalize_rel("../outside.rs"), None);
+    }
+
+    /// The shipped tree: the scanner must find the known `.ko`-only files,
+    /// keep every builtin entry point out, and agree with the kernel-test
+    /// fixture list (every fixture is a dual-build workspace crate, so a
+    /// renamed fixture cannot silently drop out of the `modules/e2e` gate).
+    #[test]
+    fn shipped_module_only_map_matches_tree() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let metadata = load_metadata(&root).expect("metadata loads");
+        let crates = workspace_crates(&metadata).expect("workspace loads");
+        let dual = dual_build_crates(&metadata);
+        let fixtures: BTreeSet<String> = crate::dev::kernel_test_driver_module_fixtures()
+            .map(String::from)
+            .collect();
+        for f in &fixtures {
+            assert!(
+                dual.contains(f),
+                "kernel-test fixture {f} is not a dual-build crate"
+            );
+        }
+        let map = scan_module_only(&root, &crates, &dual, &fixtures).expect("scan succeeds");
+        for f in [
+            "drivers/usb/ftdi/src/module_probe.rs",
+            "drivers/net/e1000/src/module_probe.rs",
+            "drivers/wireless/rtw/src/rtw88/usb_kabi.rs",
+        ] {
+            assert!(map.covers(f), "{f} should be module-only");
+        }
+        for f in [
+            "drivers/usb/ftdi/src/lib.rs",
+            "drivers/usb/ftdi/src/codec.rs",
+            "drivers/net/e1000/src/lib.rs",
+            "drivers/net/igc/src/hardware.rs",
+            "modules/src/lib.rs",
+        ] {
+            assert!(!map.covers(f), "{f} is compiled into the kernel");
+        }
+        // Every covered file belongs to a dual-build crate.
+        for f in map.files.iter().chain(&map.dirs) {
+            let owner = file_to_crate(f, &crates).unwrap_or("<none>");
+            assert!(dual.contains(owner), "{f} owned by non-dual-build {owner}");
+        }
     }
 }
