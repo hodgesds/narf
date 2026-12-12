@@ -2115,6 +2115,8 @@ impl AddressSpace {
     /// called with no lock of this address space held, which moves it for
     /// every mapping (Linux migrates shmem folios through their mapping).
     /// Pages left because others map them (CowShared) are no failure.
+    /// A device mapping (`VM_PFNMAP`) covers its part of the range but has no
+    /// page to count or move (`vma_migratable`, `vm_normal_folio`).
     pub unsafe fn conform_range_to_nodes(
         &self,
         start: VirtAddr,

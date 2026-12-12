@@ -738,3 +738,59 @@ fn smoke_memory_conform_range_moves_shared_pages() -> TestResult {
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_conform_range_moves_shared_pages);
+
+/// `queue_pages_test_walk`: `mbind` walks a `VM_PFNMAP` VMA only for
+/// `MPOL_MF_STRICT`, and finds no folio there (`vm_normal_folio`), so a
+/// driver's pages on another node are neither counted (no `EIO`) nor moved,
+/// while the VMA still covers its part of the range.
+fn smoke_memory_conform_range_passes_over_pfn_mappings() -> TestResult {
+    const BASE: u64 = 0x0000_0080_03B0_0000;
+    let Ok(frame) = crate::alloc_frame() else {
+        return TestResult::Skip("no frames");
+    };
+    let frame = frame.start_address();
+    // SAFETY: narf-frame supplies the topology hook.
+    let node = unsafe { crate::frame::narf_phys_node(frame.raw()) };
+    let elsewhere = (0..crate::frame::MAX_NUMA_NODES).find(|n| *n != node);
+    let result = with_space(|space| {
+        let Some(elsewhere) = elsewhere else {
+            return Ok(());
+        };
+        // A driver's pages: `SHARED | LOCK_EXEMPT` without `PINNABLE_RAM`.
+        space
+            .map_region(Region {
+                base: VirtAddr::new(BASE),
+                len: PAGE,
+                perms: RW | RegionPerms::SHARED | RegionPerms::LOCK_EXEMPT,
+                phys: alloc::vec![frame].into(),
+            })
+            .map_err(|_| "map")?;
+        let asked = core::cell::Cell::new(0);
+        let mut mover = |_: VirtAddr, _: usize| {
+            asked.set(asked.get() + 1);
+            Ok(())
+        };
+        let target = 1u64 << elsewhere;
+        for do_move in [false, true] {
+            // SAFETY: the live fixture; nothing else changes it.
+            let misplaced = unsafe {
+                space.conform_range_to_nodes(va(BASE, 0), PAGE, target, do_move, true, &mut mover)
+            };
+            if misplaced != Ok(0) {
+                return Err("a page of a VM_PFNMAP mapping counted as misplaced");
+            }
+        }
+        if asked.get() != 0 {
+            return Err("a page of a VM_PFNMAP mapping was moved");
+        }
+        Ok(())
+    });
+    // SHARED regions borrow their frames; the test owns this one.
+    crate::free_frame(crate::PhysFrame::new(frame));
+    result
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "memory",
+    smoke_memory_conform_range_passes_over_pfn_mappings
+);
