@@ -11623,6 +11623,80 @@ kernel_test_in!(
     smoke_mt_apple_class_lookup_carries_apple_quirks
 );
 
+fn smoke_mt_generic_classes_carry_linux_bundles() -> TestResult {
+    use crate::hid_multitouch::{class_table_len, lookup_class, MtClass, MtQuirks};
+    // Issue #2800 slice: the generic/Win8 classes Linux carries
+    // between ConfidenceMinusOne and Apple, with their bundles
+    // (hid-multitouch.c:528-658 at v7.4-rc5).
+    if class_table_len() != 17 {
+        return TestResult::Fail("class table should carry 17 entries");
+    }
+    let dual = lookup_class(MtClass::DualInrangeContactId);
+    if !dual.quirks.contains(MtQuirks::VALID_IS_INRANGE)
+        || !dual.quirks.contains(MtQuirks::SLOT_IS_CONTACTID)
+        || dual.max_contacts != 2
+    {
+        return TestResult::Fail("DualInrangeContactId bundle wrong");
+    }
+    let dual_n = lookup_class(MtClass::DualInrangeContactNumber);
+    if !dual_n.quirks.contains(MtQuirks::SLOT_IS_CONTACTNUMBER) || dual_n.max_contacts != 2 {
+        return TestResult::Fail("DualInrangeContactNumber bundle wrong");
+    }
+    let inrange_n = lookup_class(MtClass::InrangeContactNumber);
+    if !inrange_n.quirks.contains(MtQuirks::VALID_IS_INRANGE)
+        || !inrange_n.quirks.contains(MtQuirks::SLOT_IS_CONTACTNUMBER)
+    {
+        return TestResult::Fail("InrangeContactNumber bundle wrong");
+    }
+    let force = lookup_class(MtClass::Win8ForceMultiInput);
+    if !force.quirks.contains(MtQuirks::FORCE_MULTI_INPUT)
+        || force.quirks.contains(MtQuirks::NOT_SEEN_MEANS_UP)
+    {
+        return TestResult::Fail("Win8ForceMultiInput bundle wrong");
+    }
+    let no_wake = lookup_class(MtClass::Win8DisableWakeup);
+    if !no_wake.quirks.contains(MtQuirks::DISABLE_WAKEUP) {
+        return TestResult::Fail("Win8DisableWakeup missing DISABLE_WAKEUP");
+    }
+    let no_sticky = lookup_class(MtClass::Win8NoStickyFingers);
+    if no_sticky.quirks.contains(MtQuirks::STICKY_FINGERS)
+        || !no_sticky.quirks.contains(MtQuirks::WIN8_PTP_BUTTONS)
+    {
+        return TestResult::Fail("Win8NoStickyFingers bundle wrong");
+    }
+    let keep = lookup_class(MtClass::Win8KeepLatencyOnClose);
+    if !keep.quirks.contains(MtQuirks::KEEP_LATENCY_ON_CLOSE) {
+        return TestResult::Fail("Win8KeepLatencyOnClose missing quirk");
+    }
+    // Quirk bits 24-26 exist with Linux values.
+    if MtQuirks::YOGABOOK9I.bits() != 1 << 24
+        || MtQuirks::KEEP_LATENCY_ON_CLOSE.bits() != 1 << 25
+        || MtQuirks::IGNORE_FEATURE_ID_MISMATCH.bits() != 1 << 26
+    {
+        return TestResult::Fail("quirk bits 24-26 wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_generic_classes_carry_linux_bundles
+);
+
+fn smoke_mt_attach_clamps_max_contacts_to_slot_table() -> TestResult {
+    use crate::hid_multitouch::{MtClass, __attach_synth_pad_for_test, MAX_SLOTS};
+    // Issue #2800: admission above MAX_SLOTS must clamp, not
+    // strand contacts in slots the pump cannot allocate.
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 32);
+    if dev.max_contacts != MAX_SLOTS as u8 {
+        return TestResult::Fail("max_contacts not clamped to MAX_SLOTS");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_attach_clamps_max_contacts_to_slot_table
+);
+
 fn smoke_mt_win8_class_defaults_to_five_contacts() -> TestResult {
     use crate::hid_mt_features::DEFAULT_MAX_CONTACTS;
     use crate::hid_multitouch::{MtClass, __attach_synth_pad_for_test};
