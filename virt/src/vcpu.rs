@@ -29,6 +29,7 @@ use crate::abi::{
 };
 use crate::clock::{StealTime, TscState};
 use crate::irq::PendingIrq;
+use crate::memslot::MemslotRegistry;
 
 /// Page size for the vCPU mmap area.
 pub const PAGE_SIZE: usize = 4096;
@@ -117,6 +118,31 @@ pub enum Exit {
         exception: u32,
         error_code: u32,
     },
+    /// Guest hypercall (`VMMCALL`/`VMCALL`). Linux
+    /// `kvm_run.hypercall`: `nr`, `args[6]`, `ret`,
+    /// `longmode`. Only `arg0..arg2` are carried by the
+    /// vendor dispatch today (RAX/RBX/RCX/RDX convention);
+    /// `args[3..6]` marshal as zero. The VMM writes `ret`
+    /// into the run page and the backend loads it into guest
+    /// RAX on the next entry.
+    Hypercall {
+        nr: u64,
+        args: [u64; 6],
+        longmode: bool,
+    },
+    /// The guest can accept an interrupt now (the VMM asked
+    /// via `request_interrupt_window`, or a pending vector
+    /// was waiting for IF=1).
+    IrqWindowOpen,
+    /// Emulation/internal failure the VMM cannot fix by
+    /// handling a device exit: Linux
+    /// `KVM_EXIT_INTERNAL_ERROR` with `suberror`
+    /// (`KVM_INTERNAL_ERROR_*`) and up to 16 data words.
+    InternalError {
+        suberror: u32,
+        data: [u64; 16],
+        ndata: u32,
+    },
     Unknown {
         hardware_exit_reason: u64,
     },
@@ -133,6 +159,9 @@ impl Exit {
             Exit::Intr => ExitReason::Intr,
             Exit::SystemEvent { .. } => ExitReason::SystemEvent,
             Exit::Exception { .. } => ExitReason::Exception,
+            Exit::Hypercall { .. } => ExitReason::Hypercall,
+            Exit::IrqWindowOpen => ExitReason::IrqWindowOpen,
+            Exit::InternalError { .. } => ExitReason::InternalError,
             Exit::Unknown { .. } => ExitReason::Unknown,
         }
     }
@@ -369,6 +398,15 @@ impl MsrState {
         Ok(())
     }
 
+    /// Iterate the MSRs the VMM has explicitly set. The
+    /// backend syncs exactly these into the vendor state on
+    /// entry; unset MSRs keep whatever the guest last wrote,
+    /// so a sync-in never clobbers guest state with a
+    /// default zero.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.values.iter().copied()
+    }
+
     /// Apply a GET/SET_MSRS batch with Linux semantics: process
     /// in order, stop at the first refusal, return how many
     /// succeeded. `entries` is mutated for GET.
@@ -454,11 +492,20 @@ pub fn filter_cpuid(entries: &mut Vec<KvmCpuidEntry2>) {
     }
 }
 
-/// Execution backend, implemented by the SVM/VMX lanes. The
-/// contract: run the guest until an exit the VMM must handle,
-/// honouring `vcpu.forced_exit` and pending interrupts.
+/// Execution backend, implemented by the SVM/VMX lanes
+/// (`crate::backend`). The contract: run the guest until an
+/// exit the VMM must handle, honouring `vcpu.forced_exit`
+/// and pending interrupts. `memslots` is the VM's current
+/// registry: the backend syncs its EPT/NPT leaves from it
+/// before entry (a slot installed, replaced or deleted
+/// since the last run takes effect on this entry, never
+/// mid-guest), and classifies second-level faults against
+/// it. The backend object is per-vCPU state (SLAT root,
+/// pin authority, vendor vCPU); the chardev bridge owns
+/// one per vCPU and passes it on every dispatch for that
+/// vCPU.
 pub trait VcpuBackend {
-    fn run(&mut self, vcpu: &mut Vcpu) -> KvmResult<Exit>;
+    fn run(&mut self, vcpu: &mut Vcpu, memslots: &MemslotRegistry) -> KvmResult<Exit>;
 }
 
 /// No backend installed: entry fails honestly.
@@ -466,7 +513,7 @@ pub trait VcpuBackend {
 pub struct NoBackend;
 
 impl VcpuBackend for NoBackend {
-    fn run(&mut self, _vcpu: &mut Vcpu) -> KvmResult<Exit> {
+    fn run(&mut self, _vcpu: &mut Vcpu, _memslots: &MemslotRegistry) -> KvmResult<Exit> {
         Err(Errno::Enosys)
     }
 }
@@ -601,12 +648,39 @@ impl Vcpu {
                 put_u32(&mut self.run_area, u, *exception);
                 put_u32(&mut self.run_area, u + 4, *error_code);
             }
+            Exit::Hypercall { nr, args, longmode } => {
+                // hypercall union (probe-verified offsets
+                // relative to the union): nr 0, args 8,
+                // ret 56, longmode 64.
+                put_u64(&mut self.run_area, u, *nr);
+                for (i, arg) in args.iter().enumerate() {
+                    put_u64(&mut self.run_area, u + 8 + i * 8, *arg);
+                }
+                // ret is written by the VMM; start from 0 so a
+                // VMM that ignores the exit returns 0, the
+                // Linux unknown-hypercall answer shape.
+                put_u64(&mut self.run_area, u + 56, 0);
+                self.run_area[u + 64] = u8::from(*longmode);
+            }
+            Exit::InternalError {
+                suberror,
+                data,
+                ndata,
+            } => {
+                // internal union: suberror 0, ndata 4, data 8.
+                put_u32(&mut self.run_area, u, *suberror);
+                let n = (*ndata).min(16);
+                put_u32(&mut self.run_area, u + 4, n);
+                for (i, word) in data.iter().take(n as usize).enumerate() {
+                    put_u64(&mut self.run_area, u + 8 + i * 8, *word);
+                }
+            }
             Exit::Unknown {
                 hardware_exit_reason,
             } => {
                 put_u64(&mut self.run_area, u, *hardware_exit_reason);
             }
-            Exit::Hlt | Exit::Shutdown | Exit::Intr => {}
+            Exit::Hlt | Exit::Shutdown | Exit::Intr | Exit::IrqWindowOpen => {}
         }
     }
 
@@ -623,6 +697,7 @@ impl Vcpu {
     pub fn run_once(
         &mut self,
         backend: &mut dyn VcpuBackend,
+        memslots: &MemslotRegistry,
         now_ns: u64,
     ) -> KvmResult<ExitReason> {
         if self.immediate_exit_requested() {
@@ -645,7 +720,7 @@ impl Vcpu {
         }
         self.thread_state = VcpuThreadState::RunningGuest;
         self.task_mode.enter_guest(now_ns);
-        let result = backend.run(self);
+        let result = backend.run(self, memslots);
         self.task_mode.leave_guest(now_ns);
         match result {
             Ok(exit) => {
@@ -688,7 +763,7 @@ mod tests {
     }
 
     impl VcpuBackend for FakeBackend {
-        fn run(&mut self, _vcpu: &mut Vcpu) -> KvmResult<Exit> {
+        fn run(&mut self, _vcpu: &mut Vcpu, _memslots: &MemslotRegistry) -> KvmResult<Exit> {
             Ok(self.exits.remove(0))
         }
     }
@@ -705,7 +780,10 @@ mod tests {
                 data: vec![b'X'],
             }],
         };
-        assert_eq!(vcpu.run_once(&mut backend, 100), Ok(ExitReason::Io));
+        assert_eq!(
+            vcpu.run_once(&mut backend, &MemslotRegistry::new(), 100),
+            Ok(ExitReason::Io)
+        );
         let page = &vcpu.run_area;
         assert_eq!(get_u32(page, 8), 2); // KVM_EXIT_IO
         assert_eq!(page[32], 1); // direction OUT
@@ -742,7 +820,10 @@ mod tests {
     fn no_backend_is_enosys_with_fail_entry_image() {
         let mut vcpu = Vcpu::new(3);
         let mut backend = NoBackend;
-        assert_eq!(vcpu.run_once(&mut backend, 0), Err(Errno::Enosys));
+        assert_eq!(
+            vcpu.run_once(&mut backend, &MemslotRegistry::new(), 0),
+            Err(Errno::Enosys)
+        );
         assert_eq!(get_u32(&vcpu.run_area, 8), 9); // FAIL_ENTRY
         assert_eq!(get_u32(&vcpu.run_area, 40), 3); // cpu id
     }
@@ -753,14 +834,23 @@ mod tests {
         let mut backend = FakeBackend {
             exits: vec![Exit::Hlt, Exit::Shutdown],
         };
-        assert_eq!(vcpu.run_once(&mut backend, 0), Ok(ExitReason::Hlt));
+        assert_eq!(
+            vcpu.run_once(&mut backend, &MemslotRegistry::new(), 0),
+            Ok(ExitReason::Hlt)
+        );
         assert_eq!(vcpu.thread_state, VcpuThreadState::BlockedHlt);
         // Re-running while halted with no pending irq re-reports
         // HLT without consuming a backend exit.
-        assert_eq!(vcpu.run_once(&mut backend, 0), Ok(ExitReason::Hlt));
+        assert_eq!(
+            vcpu.run_once(&mut backend, &MemslotRegistry::new(), 0),
+            Ok(ExitReason::Hlt)
+        );
         assert!(vcpu.inject(PendingIrq::Vector(0x41)));
         assert_eq!(vcpu.thread_state, VcpuThreadState::Runnable);
-        assert_eq!(vcpu.run_once(&mut backend, 0), Ok(ExitReason::Shutdown));
+        assert_eq!(
+            vcpu.run_once(&mut backend, &MemslotRegistry::new(), 0),
+            Ok(ExitReason::Shutdown)
+        );
     }
 
     #[test]
@@ -768,10 +858,16 @@ mod tests {
         let mut vcpu = Vcpu::new(0);
         let mut backend = FakeBackend { exits: vec![] };
         vcpu.request_forced_exit();
-        assert_eq!(vcpu.run_once(&mut backend, 0), Ok(ExitReason::Intr));
+        assert_eq!(
+            vcpu.run_once(&mut backend, &MemslotRegistry::new(), 0),
+            Ok(ExitReason::Intr)
+        );
         assert!(!vcpu.forced_exit);
         vcpu.run_area[RUN_IMMEDIATE_EXIT] = 1;
-        assert_eq!(vcpu.run_once(&mut backend, 0), Err(Errno::Eintr));
+        assert_eq!(
+            vcpu.run_once(&mut backend, &MemslotRegistry::new(), 0),
+            Err(Errno::Eintr)
+        );
         assert_eq!(get_u32(&vcpu.run_area, 8), 10); // KVM_EXIT_INTR
     }
 

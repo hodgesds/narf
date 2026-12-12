@@ -476,13 +476,21 @@ impl KvmHost {
         now_ns: u64,
     ) -> KvmResult<i64> {
         let vm = self.vm_mut(vm_id).ok_or(Errno::Einval)?;
-        let vcpu = vm.vcpu_mut(vcpu_id).ok_or(Errno::Einval)?;
+        // Split borrow: KVM_RUN hands the backend the VM's
+        // memslot registry alongside the vCPU.
+        let Vm {
+            memslots, vcpus, ..
+        } = vm;
+        let vcpu = vcpus
+            .iter_mut()
+            .find(|v| v.id == vcpu_id)
+            .ok_or(Errno::Einval)?;
         match cmd {
             KVM_RUN => {
                 if arg != 0 {
                     return Err(Errno::Einval);
                 }
-                match vcpu.run_once(backend, now_ns) {
+                match vcpu.run_once(backend, memslots, now_ns) {
                     Ok(_) => Ok(0),
                     Err(e) => Err(e),
                 }
