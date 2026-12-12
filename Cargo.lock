@@ -3556,6 +3556,7 @@ dependencies = [
  "narf-drivers-i2c",
  "narf-drivers-leds",
  "narf-drivers-platform",
+ "narf-drivers-spi",
  "narf-drivers-virtio",
  "narf-filesystem",
  "narf-firmware-smbios",
