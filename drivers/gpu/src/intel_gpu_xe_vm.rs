@@ -493,14 +493,16 @@ impl Bind {
         // and MADVISE_AUTORESET exist only where a mirror can: a fault-mode
         // VM of a USM device under narf.intel.svm=1 (vm_bind_ioctl_check_args
         // refuses a mirror without xe_vm_in_fault_mode or GPUSVM).
-        // DRM_XE_VM_BIND_FLAG_DECOMPRESS (BIT(4)) stays refused: no
-        // decompression owner runs before the bind publishes, so admitting
-        // it would silently bind still-compressed flat-CCS metadata.
+        // Bits 0..=4 are READONLY/IMMEDIATE/NULL/DUMPABLE/CHECK_PXP;
+        // CHECK_PXP's owner is the protected-object validation in
+        // intel_gpu_xe.rs. DRM_XE_VM_BIND_FLAG_DECOMPRESS is BIT(7),
+        // outside this mask, so it stays refused: no decompression owner
+        // runs before the bind publishes.
         let svm_flags = svm::BIND_FLAG_CPU_ADDR_MIRROR | svm::BIND_FLAG_MADVISE_AUTORESET;
         let supported = if vm.svm.is_some() {
-            0x0f | svm_flags
+            0x1f | svm_flags
         } else {
-            0x0f
+            0x1f
         };
         if flags & !supported != 0 || u32_at(wire, 48) != 0 || op > 4 {
             return Err(FsError::InvalidData);
@@ -985,9 +987,11 @@ mod tests {
         smoke_xe_vm_interval_split_replace_and_atomic_failure
     );
 
-    /// DRM_XE_VM_BIND_FLAG_DECOMPRESS (BIT(4)) is refused on every op:
+    /// DRM_XE_VM_BIND_FLAG_DECOMPRESS (BIT(7)) is refused on every op:
     /// no decompression owner runs before the bind publishes, so the
-    /// flag must never be silently ignored (issue #3484).
+    /// flag must never be silently ignored. BIT(4) is CHECK_PXP, whose
+    /// owner validates protected objects in intel_gpu_xe.rs, so a MAP
+    /// carrying it parses (issue #3484).
     fn smoke_xe_vm_bind_decompress_flag_refused() -> TestResult {
         let gem = GemState::new();
         let mut handle = 0;
@@ -1008,12 +1012,14 @@ mod tests {
             wire[44..48].copy_from_slice(&flags.to_le_bytes());
             wire
         };
-        // MAP without the flag binds; with DECOMPRESS it is EINVAL, as
-        // are UNMAP and MAP_USERPTR carrying it.
+        // MAP without flags binds, and with CHECK_PXP (BIT(4)) it still
+        // parses; with DECOMPRESS (BIT(7)) it is EINVAL, as are UNMAP
+        // and MAP_USERPTR carrying it.
         assert!(Bind::read(&wire(0, 0), &vm, &gem, platform).is_ok());
+        assert!(Bind::read(&wire(0, 1 << 4), &vm, &gem, platform).is_ok());
         for op in [0, 1, 2] {
             assert_eq!(
-                Bind::read(&wire(op, 1 << 4), &vm, &gem, platform).map(|_| ()),
+                Bind::read(&wire(op, 1 << 7), &vm, &gem, platform).map(|_| ()),
                 Err(FsError::InvalidData),
                 "op {op} with DECOMPRESS"
             );
