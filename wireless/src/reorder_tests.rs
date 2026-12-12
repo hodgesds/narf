@@ -68,15 +68,15 @@ fn smoke_reorder_all_windows_bound_full_reverse_burst_without_stack_arrays() -> 
             return TestResult::Fail("reorder window/first-native sequence binding");
         }
         let mut released = Vec::new();
-        for sequence in (101..=100 + u16::from(window)).rev() {
+        for sequence in (101..=100 + window).rev() {
             released.extend(r.push(sequence, 1, sequence).unwrap());
             if r.buffered() > usize::from(window) {
                 return TestResult::Fail("reorder storage exceeded negotiated window");
             }
         }
-        if released != (101..=100 + u16::from(window)).collect::<Vec<_>>()
+        if released != (101..=100 + window).collect::<Vec<_>>()
             || r.buffered() != 0
-            || r.head() != Some(101 + u16::from(window))
+            || r.head() != Some(101 + window)
         {
             return TestResult::Fail("reverse native burst did not release one ordered window");
         }

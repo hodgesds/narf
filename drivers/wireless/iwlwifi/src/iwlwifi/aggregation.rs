@@ -351,7 +351,8 @@ impl Window {
             return;
         }
         for _ in 0..distance {
-            if let Some(frame) = self.slots[self.head as usize % self.slots.len()].take() {
+            let index = self.head as usize % self.slots.len();
+            if let Some(frame) = self.slots[index].take() {
                 output.push(frame);
             }
             self.head = (self.head + 1) & 0xfff;
@@ -401,11 +402,11 @@ impl Window {
         if delta(sn, self.head) >= self.size {
             self.advance(sn.wrapping_sub(self.size - 1) & 4095, &mut output);
         }
-        let slot = &mut self.slots[sn as usize % self.slots.len()];
-        if slot.is_some() {
+        let index = sn as usize % self.slots.len();
+        if self.slots[index].is_some() {
             return output;
         }
-        *slot = Some(bytes.to_vec());
+        self.slots[index] = Some(bytes.to_vec());
         self.last_rx = now;
         self.advance((mpdu.reorder & 4095) as u16, &mut output);
         self.contiguous(&mut output);
