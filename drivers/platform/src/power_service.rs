@@ -217,7 +217,9 @@ pub(crate) fn power_info_to_acpi_info(info: &narf_power::battery::BatteryInfo) -
 /// `_BIX` first, `_BIF` fallback) and the live `_BST` read — the
 /// same path the sysfs bridge reads, so the snapshot and sysfs
 /// can no longer disagree about which method supplies the info
-/// (Refs #2725). The `power` info shape is converted to the
+/// (Refs #2725), corrected by the same battery quirks
+/// (`narf_power::battery_quirks`, #2744). The `power` info shape is
+/// converted to the
 /// `narf_acpi` shape the service's snapshot type carries (see
 /// [`power_info_to_acpi_info`]).
 ///
@@ -236,8 +238,15 @@ fn control_method_battery_snapshot(
     if !bat.present()? {
         return Err(BatteryError::NotPresent);
     }
-    let info = bat.info()?;
-    let status = bat.status()?;
+    let mut info = bat.info()?;
+    let mut status = bat.status()?;
+    // The battery DMI / firmware quirks, as the sysfs bridge renders
+    // them (Linux `acpi_battery_quirks` after a successful update).
+    narf_power::battery_quirks::apply(
+        &mut info,
+        &mut status,
+        narf_power::battery_quirks::BatteryQuirkPlatform::boot(),
+    );
     Ok((
         power_info_to_acpi_info(&info),
         BatteryState {

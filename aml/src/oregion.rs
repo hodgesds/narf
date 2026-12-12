@@ -492,6 +492,13 @@ unsafe fn io_out(_port: u16, _width_bytes: usize, _val: u64) {}
 const EC_CMD_READ: u8 = 0x80;
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const EC_CMD_WRITE: u8 = 0x81;
+/// `BE_EC = 0x82` — ACPI 6.5 §12.3.3. Burst-enable; the EC answers
+/// with the 0x90 acknowledgement in the data register (OBF set).
+#[allow(dead_code)] // x86_64-only port protocol
+const EC_CMD_BURST_ENABLE: u8 = 0x82;
+/// `BD_EC = 0x83` — ACPI 6.5 §12.3.4. Burst-disable; no data byte.
+#[allow(dead_code)] // x86_64-only port protocol
+const EC_CMD_BURST_DISABLE: u8 = 0x83;
 /// `RD_EC = 0x84` — ACPI 6.5 §12.3.5. Host asks EC "what event
 /// fired?" and the EC returns a single byte naming the _Qxx
 /// handler (e.g. 0x33 → invoke `_Q33` from the EC's AML scope).
@@ -503,6 +510,9 @@ const EC_CMD_QUERY: u8 = 0x84;
 const EC_SC_OBF: u8 = 0x01;
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const EC_SC_IBF: u8 = 0x02;
+/// `EC_SC_BURST` (bit 4 of status) — the EC is in burst mode.
+#[allow(dead_code)] // x86_64-only port protocol
+const EC_SC_BURST: u8 = 1 << 4;
 /// `EC_SC_SCI_EVT` (bit 5 of status) — set by the EC to signal
 /// that one or more _Qxx events are pending; cleared when the
 /// host issues EC_CMD_QUERY and drains the response.
@@ -531,7 +541,8 @@ pub fn ec_ports() -> Option<(u16, u16)> {
 // ── Shared EC transaction gate (issue #913) ───────────────────────
 //
 // ONE gate for every multi-step EC command stream in the tree:
-//   - this module's `ec_read_byte` / `ec_write_byte` / `ec_query`
+//   - this module's EmbeddedControl access units (`ec_read_unit` /
+//     `ec_write_unit`, the checked Field path) and `ec_query`
 //     (AML EmbeddedControl field access + the AML-side SCI drain),
 //   - the `ec` facade's `read_byte` / `write_byte` / `query` /
 //     `burst_enable` / `burst_disable`,
@@ -560,14 +571,18 @@ pub fn ec_ports() -> Option<(u16, u16)> {
 // Scope notes:
 // - Single port reads (`ec_status`, facade `status`) are NOT gated:
 //   one read is already atomic; there is no sequence to interleave.
-// - Burst-mode SPANNING sequences (BE_EC → N transactions → BD_EC)
-//   are NOT atomic under this gate: each transaction takes the gate
-//   separately. Burst has zero in-tree callers today; a future burst
-//   caller must hold the guard returned here across its whole
-//   sequence instead of acquiring per transaction.
-// - The gate is held for exactly one byte-transaction. Nothing that
-//   can re-enter EC runs while it is held: query-drain handlers and
-//   `_Qxx` methods run only after the query transaction returns.
+// - An EmbeddedControl OpRegion access unit is ONE span under this
+//   gate, as in Linux's `acpi_ec_space_handler` (drivers/acpi/ec.c):
+//   the gate is taken once for every byte of the unit, and a
+//   multi-byte unit (`bits > 8`) is bracketed by BE_EC … BD_EC
+//   ([`ec_unit_span`]). The strict checked Field path holds the gate
+//   the same way across a whole Field ([`ec_burst_span`]).
+// - The ec facade's standalone `burst_enable` / `burst_disable` take
+//   the gate per call, so a span built from them is not atomic; the
+//   OpRegion path above does not use them.
+// - Nothing that can re-enter EC runs while the gate is held:
+//   query-drain handlers and `_Qxx` methods run only after the query
+//   transaction returns.
 static EC_TXN_GATE: AtomicBool = AtomicBool::new(false);
 
 /// Whether every EC transaction also takes the ACPI global lock: the EC
@@ -690,12 +705,115 @@ fn ec_wait_obf_set() -> Result<(), FieldAccessError> {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn ec_read_byte(offset: u8) -> Result<u8, FieldAccessError> {
-    // Shared gate (#913): the whole command → address → data
-    // sequence must not interleave with any other EC transaction.
+/// One EmbeddedControl read access unit: `width` RD_EC transactions
+/// from EC offset `first`, run as a single gated (and, when multi-byte,
+/// burst) span. See [`ec_unit_span`].
+fn ec_read_unit(first: u64, width: usize) -> Result<u64, FieldAccessError> {
+    ec_unit_span(
+        width,
+        ec_burst_enable_under_gate,
+        ec_burst_disable_under_gate,
+        || ec_unit_read(first, width, ec_read_byte_under_gate),
+    )
+}
+
+/// One EmbeddedControl write access unit: `width` WR_EC transactions
+/// from EC offset `first`, as one span. See [`ec_unit_span`].
+fn ec_write_unit(first: u64, width: usize, val: u64) -> Result<(), FieldAccessError> {
+    ec_unit_span(
+        width,
+        ec_burst_enable_under_gate,
+        ec_burst_disable_under_gate,
+        || ec_unit_write(first, width, val, ec_write_byte_under_gate),
+    )
+}
+
+/// Run one EmbeddedControl access unit of `width` bytes as ONE span, as
+/// Linux's `acpi_ec_space_handler` (drivers/acpi/ec.c) does: the shared
+/// transaction gate (and the global lock, when the EC uses it) is taken
+/// once and held across every byte transaction of the unit, so no other
+/// EC command stream can slip between them, and a multi-byte unit is
+/// bracketed by burst-enable / burst-disable ([`ec_burst_span`]).
+///
+/// `burst_enable` / `burst_disable` / `body` run with the gate held and
+/// must not take it themselves. A gate (global-lock) timeout fails the
+/// access with [`FieldAccessError::Timeout`] (-ENODEV in Linux).
+pub(crate) fn ec_unit_span<T>(
+    width: usize,
+    burst_enable: impl FnOnce() -> Result<(), FieldAccessError>,
+    burst_disable: impl FnOnce() -> Result<(), FieldAccessError>,
+    body: impl FnOnce() -> Result<T, FieldAccessError>,
+) -> Result<T, FieldAccessError> {
     let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Timeout)?;
-    ec_read_byte_under_gate(offset)
+    ec_burst_span(width, burst_enable, burst_disable, body)
+}
+
+/// Bracket a `width`-byte EC span with burst mode when it is multi-byte
+/// (`bits > 8` in Linux's `acpi_ec_space_handler`): BE_EC before the
+/// first byte transaction, BD_EC after the last one — also when `body`
+/// fails part-way, so the EC never stays in burst mode. A single-byte
+/// span runs `body` alone. As in Linux, a burst-enable/-disable failure
+/// does not fail the access: burst only shortens the EC's response
+/// latency, and every byte transaction still polls IBF/OBF itself.
+///
+/// The caller holds the shared EC transaction gate across this call.
+pub(crate) fn ec_burst_span<R>(
+    width: usize,
+    burst_enable: impl FnOnce() -> Result<(), FieldAccessError>,
+    burst_disable: impl FnOnce() -> Result<(), FieldAccessError>,
+    body: impl FnOnce() -> R,
+) -> R {
+    let burst = width > 1;
+    if burst {
+        let _ = burst_enable();
+    }
+    let result = body();
+    if burst {
+        let _ = burst_disable();
+    }
+    result
+}
+
+/// BE_EC under the held gate (Linux `acpi_ec_burst_enable`): issue the
+/// command, then drain the EC's 0x90 acknowledgement so the next RD_EC
+/// does not mistake it for the byte it asked for.
+#[cfg(target_arch = "x86_64")]
+fn ec_burst_enable_under_gate() -> Result<(), FieldAccessError> {
+    let (data, cmd) = match *EC_PORTS.lock() {
+        Some(p) => p,
+        None => return Err(FieldAccessError::Unsupported),
+    };
+    ec_wait_ibf_clear()?;
+    // SAFETY: ports owned by EC driver path; established at boot.
+    unsafe {
+        io_out(cmd, 1, EC_CMD_BURST_ENABLE as u64);
+    }
+    ec_wait_obf_set()?;
+    // SAFETY: same. The value is the burst acknowledgement (0x90).
+    let _ack = unsafe { io_in(data, 1) };
+    Ok(())
+}
+
+/// BD_EC under the held gate (Linux `acpi_ec_burst_disable`): issued only
+/// while the status register reports burst mode.
+#[cfg(target_arch = "x86_64")]
+fn ec_burst_disable_under_gate() -> Result<(), FieldAccessError> {
+    let (_data, cmd) = match *EC_PORTS.lock() {
+        Some(p) => p,
+        None => return Err(FieldAccessError::Unsupported),
+    };
+    // SAFETY: ports owned by EC driver path; a status read has no
+    // side effects.
+    let status = unsafe { io_in(cmd, 1) } as u8;
+    if status & EC_SC_BURST == 0 {
+        return Ok(());
+    }
+    ec_wait_ibf_clear()?;
+    // SAFETY: same.
+    unsafe {
+        io_out(cmd, 1, EC_CMD_BURST_DISABLE as u64);
+    }
+    ec_wait_ibf_clear()
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -717,13 +835,6 @@ fn ec_read_byte_under_gate(offset: u8) -> Result<u8, FieldAccessError> {
     ec_wait_obf_set()?;
     // SAFETY: same.
     Ok(unsafe { io_in(data, 1) } as u8)
-}
-
-#[cfg(target_arch = "x86_64")]
-fn ec_write_byte(offset: u8, val: u8) -> Result<(), FieldAccessError> {
-    // Shared gate (#913): see ec_read_byte.
-    let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Timeout)?;
-    ec_write_byte_under_gate(offset, val)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -752,12 +863,22 @@ fn ec_write_byte_under_gate(offset: u8, val: u8) -> Result<(), FieldAccessError>
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn ec_read_byte(_offset: u8) -> Result<u8, FieldAccessError> {
+fn ec_read_byte_under_gate(_offset: u8) -> Result<u8, FieldAccessError> {
     Err(FieldAccessError::Unsupported)
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn ec_write_byte(_offset: u8, _val: u8) -> Result<(), FieldAccessError> {
+fn ec_write_byte_under_gate(_offset: u8, _val: u8) -> Result<(), FieldAccessError> {
+    Err(FieldAccessError::Unsupported)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn ec_burst_enable_under_gate() -> Result<(), FieldAccessError> {
+    Err(FieldAccessError::Unsupported)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn ec_burst_disable_under_gate() -> Result<(), FieldAccessError> {
     Err(FieldAccessError::Unsupported)
 }
 
@@ -791,7 +912,8 @@ pub fn ec_status() -> Result<u8, FieldAccessError> {
 /// "no more events"; the SCI handler stops draining at that point.
 #[cfg(target_arch = "x86_64")]
 pub fn ec_query() -> Result<u8, FieldAccessError> {
-    // Shared gate (#913): see ec_read_byte.
+    // Shared gate (#913): the command → data sequence must not
+    // interleave with any other EC transaction.
     let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Timeout)?;
     let (data, cmd) = match *EC_PORTS.lock() {
         Some(p) => p,
@@ -1356,7 +1478,9 @@ fn read_unit(
         // EC byte offsets fit in u8: `check_unit_bounds` above
         // already rejected any unit whose end exceeds the 256-byte
         // EC window, so `byte_offset + i` can never wrap (SEC-F5).
-        RegionSpace::EmbeddedCtl => ec_unit_read(byte_offset_in_region, width, ec_read_byte),
+        // The whole unit is one gated (burst, when multi-byte) span:
+        // see `ec_unit_span`.
+        RegionSpace::EmbeddedCtl => ec_read_unit(byte_offset_in_region, width),
         // GenericSerialBus: route to the registered dispatcher.
         // The dispatcher (typically drivers/i2c installed at
         // Stage::Device) walks region.path → parent device →
@@ -1453,7 +1577,8 @@ fn write_unit(
         // cast is in-range: `check_unit_bounds` rejected any
         // unit whose end exceeds the 256-byte EC window (SEC-F5).
         // A timed-out EC fails the write (see `ec_unit_write`).
-        RegionSpace::EmbeddedCtl => ec_unit_write(byte_offset_in_region, width, val, ec_write_byte),
+        // One gated (burst, when multi-byte) span, as for reads.
+        RegionSpace::EmbeddedCtl => ec_write_unit(byte_offset_in_region, width, val),
         RegionSpace::GenericSerialBus => {
             let _ = gsb_dispatch(
                 &region.path,

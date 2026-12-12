@@ -3654,7 +3654,8 @@ impl E1000 {
     // Linux order followed loosely (classic `e1000_suspend` →
     // `__e1000_shutdown`, `e1000_resume` in `e1000_main.c`): suspend
     // masks interrupts and stops the TX/RX DMA engines; resume
-    // restores the bring-up control words and unmasks. Deliberate
+    // restores the control words (RCTL as configured — MTU, VLAN
+    // filter, promiscuous — TCTL as at bring-up) and unmasks. Deliberate
     // NARF deltas, all documented here rather than silently
     // differing: (1) no PCI power-state transition — the bus layer
     // owns PCI config, this driver never power-gates the function;
@@ -3682,9 +3683,10 @@ impl E1000 {
         !detached && !suspended
     }
 
-    /// RCTL word for suspend/detach: the bring-up receive word with
-    /// EN cleared — receive DMA stopped, all filter/config bits kept
-    /// so resume restores exactly what bring-up programmed.
+    /// RCTL word for detach: receive DMA stopped (EN clear) on a
+    /// device that will not come back. Suspend does not use it: it
+    /// writes `E1000::rctl_config` with EN clear, so the runtime
+    /// promiscuous, VLAN-filter and MTU bits survive to resume.
     const RCTL_SUSPEND_OFF: u32 = RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC | RCTL_BSIZE_2K;
 
     /// TCTL word for suspend/detach: the bring-up transmit word with
@@ -3714,6 +3716,29 @@ impl E1000 {
         )
     }
 
+    /// The RCTL receive word (EN clear) rebuilt from the driver's
+    /// configuration, for every path that rewrites RCTL whole
+    /// (suspend, resume, recovery): the bring-up bits, BSIZE/LPE
+    /// from the programmed MTU, VFE while the VLAN filter holds a
+    /// VID, and the promiscuous bits (UPE|MPE) taken from `live` —
+    /// `set_promiscuous` keeps no shadow, so the caller passes the
+    /// RCTL value read before the register was lost or rewritten.
+    /// Linux rebuilds the same word in `e1000_configure`
+    /// (`e1000_set_rx_mode`, `e1000_restore_vlan`,
+    /// `e1000_setup_rctl` from the MTU).
+    fn rctl_config(&self, live: u32) -> u32 {
+        let vfe = if self.vlan_filter.lock().is_empty() {
+            0
+        } else {
+            RCTL_VFE
+        };
+        RCTL_BAM
+            | RCTL_SECRC
+            | rctl_bsize_lpe(*self.mtu.lock())
+            | vfe
+            | (live & (RCTL_UPE | RCTL_MPE))
+    }
+
     /// Suspend the device: mask interrupts, stop the TX/RX DMA
     /// engines, and publish link down. A second suspend is a no-op
     /// success; suspending a detached device fails. While suspended
@@ -3731,21 +3756,23 @@ impl E1000 {
         // The register program lives in `pm::suspend_plan` so
         // fixtures drive the exact conversation against a fake
         // bank (issue #793); the live path runs it via `MmioBank`.
-        // Suspend-off keeps the programmed BSIZE/LPE so resume
-        // restores the jumbo program, not the 1500 default.
-        pm::suspend_plan(
-            &mut pm::MmioBank::new(&self.mmio),
-            Self::RCTL_SUSPEND_OFF | rctl_bsize_lpe(*self.mtu.lock()),
-        );
+        // The suspend word is the configured RCTL with EN clear:
+        // BSIZE/LPE follow the programmed MTU, VFE the VLAN filter,
+        // and UPE/MPE stay as `set_promiscuous` left them, so resume
+        // finds the runtime receive mode in RCTL.
+        // SAFETY: identity-mapped MMIO; RCTL is a valid 32-bit register.
+        let live = unsafe { self.mmio.read32(REG_RCTL) };
+        pm::suspend_plan(&mut pm::MmioBank::new(&self.mmio), self.rctl_config(live));
         self.lsc_pending.store(false, Ordering::Release);
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
     }
 
-    /// Resume a suspended device: restore the bring-up RCTL/TCTL
-    /// words, re-arm the interrupt mask (only when a vector is
-    /// bound — polled devices keep the all-masked state bring-up
-    /// left them in), and republish link from live STATUS.
+    /// Resume a suspended device: restore the configured RCTL and
+    /// the bring-up TCTL words, re-arm the interrupt mask (only
+    /// when a vector is bound — polled devices keep the all-masked
+    /// state bring-up left them in), and republish link from live
+    /// STATUS.
     /// Resuming a running device is a no-op success; resuming a
     /// detached device fails. The rings were never torn down, so no
     /// descriptor re-priming is needed: RDT/RDH/TDT/TDH still point
@@ -3759,19 +3786,16 @@ impl E1000 {
         }
         // The register program lives in `pm::resume_plan` so
         // fixtures drive the exact conversation against a fake
-        // bank (issue #793); the words below are exactly the
-        // bring-up program (RCTL at bring-up step 7, TCTL at
-        // step 6), so resume cannot drift from bring-up — except the
-        // BSIZE/LPE bits, which follow the programmed MTU (issue
-        // #802) rather than the 1500 default.
+        // bank (issue #793). TCTL is the bring-up word (step 6);
+        // RCTL is the configured receive word plus EN — BSIZE/LPE
+        // from the programmed MTU (issue #802), VFE from the VLAN
+        // filter, and UPE/MPE as suspend saved them in RCTL, never
+        // forced on (bring-up filters; `set_promiscuous` opts in).
+        // SAFETY: identity-mapped MMIO; RCTL is a valid 32-bit register.
+        let live = unsafe { self.mmio.read32(REG_RCTL) };
         pm::resume_plan(
             &mut pm::MmioBank::new(&self.mmio),
-            RCTL_EN
-                | RCTL_BAM
-                | RCTL_UPE
-                | RCTL_MPE
-                | RCTL_SECRC
-                | rctl_bsize_lpe(*self.mtu.lock()),
+            RCTL_EN | self.rctl_config(live),
             self.irq_vector.is_some(),
         );
         self.suspended.store(false, Ordering::Release);
@@ -3853,8 +3877,10 @@ impl E1000 {
     /// TX-timeout recovery (Linux `e1000_tx_timeout` +
     /// `e1000e_reset` shape): stop the TX/RX units, master-reset
     /// the MAC, reprogram the rings and filters from the bring-up
-    /// values and the live shadows, and restart. The TX cursor is
-    /// reset — descriptors posted before the reset will never
+    /// values and the live shadows — RCTL rebuilt for the current
+    /// MTU, promiscuous mode and VLAN filter, VET + CTRL.VME
+    /// restored when VLAN mode was on — and restart. The TX cursor
+    /// is reset — descriptors posted before the reset will never
     /// complete — and their zero-copy buffers are returned to the
     /// pool. A reset that never self-clears leaves the device
     /// stopped and reports `Other`; a concurrent recovery reports
@@ -3875,11 +3901,20 @@ impl E1000 {
     }
 
     fn recover_inner(&self) -> Result<(), E1000Error> {
-        // Preserve runtime promiscuous acceptance: bring-up programs
-        // RCTL without UPE/MPE and `set_promiscuous` adds them later,
-        // so a bare bring-up word here would silently drop the mode.
+        // Preserve runtime receive state across the reset: bring-up
+        // programs RCTL without UPE/MPE and `set_promiscuous` adds
+        // them later, so the live RCTL feeds `rctl_config`, which
+        // also restores BSIZE/LPE (MTU) and VFE (VLAN filter).
+        // CTRL.RST clears CTRL.VME (and VET); keep whether VLAN
+        // tag strip/insert was on so it is restored with VET below.
         // SAFETY: identity-mapped MMIO.
-        let rctl_keep = unsafe { self.mmio.read32(REG_RCTL) } & (RCTL_UPE | RCTL_MPE);
+        let rctl_live = unsafe { self.mmio.read32(REG_RCTL) };
+        // SAFETY: identity-mapped MMIO.
+        let vme_live = unsafe { self.mmio.read32(REG_CTRL) } & CTRL_VME != 0;
+        // Linux `e1000_restore_vlan` re-enables VLAN mode whenever a
+        // VID is configured; `tx_send_vlan` may also have set VME
+        // with no VID filtered, which the live bit covers.
+        let vme = vme_live || !self.vlan_filter.lock().is_empty();
         // 1. Stop the TX/RX units and mask interrupts (suspend
         // words: EN clear, PSP/CT/COLD kept).
         // SAFETY: identity-mapped MMIO.
@@ -3978,16 +4013,21 @@ impl E1000 {
                     self.multicast_filter.lock().word(word),
                 );
             }
-            self.mmio.write32(
-                REG_RCTL,
-                RCTL_EN | RCTL_BAM | RCTL_SECRC | RCTL_BSIZE_2K | rctl_keep,
-            );
+            // VET before the enable bits (as `vlan_mode_enable`), so
+            // no frame is filtered or stripped against a stale
+            // ethertype.
+            if vme {
+                self.mmio.write32(REG_VET, VET_8021Q);
+            }
+            self.mmio
+                .write32(REG_RCTL, RCTL_EN | self.rctl_config(rctl_live));
             // Flow-control defaults (bring-up step 6b): thresholds
-            // zero, RFCE/TFCE clear.
+            // zero, RFCE/TFCE clear. CTRL.VME back on if it was.
             self.mmio.write32(REG_FCRTL, 0);
             self.mmio.write32(REG_FCRTH, 0);
-            let ctrl = self.mmio.read32(REG_CTRL);
-            self.mmio.write32(REG_CTRL, ctrl & !CTRL_FC_MASK);
+            let ctrl = self.mmio.read32(REG_CTRL) & !CTRL_FC_MASK;
+            self.mmio
+                .write32(REG_CTRL, if vme { ctrl | CTRL_VME } else { ctrl });
         }
         // 5. Set link up and re-enable interrupts (bring-up steps
         // 6 + 9; the ISR base is unchanged by the reset).
@@ -4095,9 +4135,11 @@ mod pm {
     /// write-1-to-clear; the ICR read drains any cause bits already
     /// latched), then stop the TX/RX DMA engines with the EN bits
     /// cleared and all filter/config bits kept, so resume restores
-    /// exactly what bring-up programmed. The caller passes the
-    /// RCTL word with the programmed BSIZE/LPE (issue #802), so
-    /// suspend preserves the jumbo program for resume.
+    /// the configured receive mode. The caller passes the
+    /// configured RCTL word with EN clear (`E1000::rctl_config`:
+    /// BSIZE/LPE for the programmed MTU, issue #802, plus the
+    /// VLAN-filter and promiscuous bits), so suspend preserves them
+    /// for resume.
     pub fn suspend_plan(bank: &mut impl RegBank, rctl: u32) {
         bank.write32(REG_IMC, !0u32);
         let _ = bank.read32(REG_ICR);
@@ -4105,13 +4147,14 @@ mod pm {
         bank.write32(REG_RCTL, rctl);
     }
 
-    /// Resume register program: restore the bring-up RCTL/TCTL
-    /// words, re-arm the interrupt mask only when a vector is bound
-    /// (polled devices keep the all-masked state bring-up left them
-    /// in), then sample live STATUS so the caller can republish link
-    /// from hardware rather than from a stale snapshot. The caller
-    /// passes the RCTL word with the programmed BSIZE/LPE
-    /// (issue #802) rather than the 1500 default.
+    /// Resume register program: restore the RCTL word and the
+    /// bring-up TCTL word, re-arm the interrupt mask only when a
+    /// vector is bound (polled devices keep the all-masked state
+    /// bring-up left them in), then sample live STATUS so the caller
+    /// can republish link from hardware rather than from a stale
+    /// snapshot. The caller passes the configured RCTL word with EN
+    /// set (`E1000::rctl_config`: the programmed MTU's BSIZE/LPE,
+    /// issue #802, VFE, and the UPE/MPE suspend saved).
     pub fn resume_plan(bank: &mut impl RegBank, rctl: u32, irq_bound: bool) -> u32 {
         bank.write32(REG_RCTL, rctl);
         bank.write32(
@@ -5716,11 +5759,13 @@ mod tests {
     kernel_test_in!("drivers/net/e1000", smoke_datapath_allowed_gate_matrix);
 
     fn smoke_suspend_words_preserve_bringup_config() -> TestResult {
-        // Suspend/detach words are the bring-up words with EN
-        // cleared — literals written out, not composed from the
-        // module's own constants, so a mistranscribed bit cannot
-        // pass its own test. RCTL bring-up = EN|BAM|UPE|MPE|SECRC
-        // (BSIZE_2K is 0); TCTL bring-up = EN|PSP|CT_15|COLD_63|RTLC.
+        // Stop words with EN cleared — literals written out, not
+        // composed from the module's own constants, so a
+        // mistranscribed bit cannot pass its own test. RCTL detach
+        // word = BAM|UPE|MPE|SECRC (BSIZE_2K is 0; live suspend
+        // rebuilds its word from `rctl_config` instead); TCTL
+        // suspend/detach word = bring-up EN|PSP|CT_15|COLD_63|RTLC
+        // minus EN.
         if super::E1000::RCTL_SUSPEND_OFF != 0x0400_8018 {
             return TestResult::Fail("e1000 RCTL suspend word drifted from bring-up minus EN");
         }
@@ -6538,6 +6583,73 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/e1000", smoke_tx_timeout_recovery_fixture);
+
+    fn smoke_recover_and_resume_keep_rx_config_fixture() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        // Runtime receive configuration: jumbo MTU, one filtered
+        // VID (VET + RCTL.VFE + CTRL.VME), promiscuous on.
+        if device.set_mtu(9000).is_err() || !device.vlan_filter_add(100) {
+            return TestResult::Fail("e1000 fixture could not configure MTU/VLAN");
+        }
+        device.set_promiscuous(true);
+        // CTRL.RST clears VET on silicon; the fake BAR models only
+        // the CTRL word, so drop VET here as the reset would.
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            device.mmio.write32(super::REG_VET, 0);
+        }
+        if device.recover().is_err() {
+            return TestResult::Fail("e1000 fixture recovery failed");
+        }
+        let want = super::RCTL_EN
+            | super::RCTL_BAM
+            | super::RCTL_SECRC
+            | super::RCTL_UPE
+            | super::RCTL_MPE
+            | super::RCTL_VFE
+            | super::rctl_bsize_lpe(9000);
+        // SAFETY: fixture-owned fake MMIO.
+        let (rctl, ctrl, vet) = unsafe {
+            (
+                device.mmio.read32(super::REG_RCTL),
+                device.mmio.read32(super::REG_CTRL),
+                device.mmio.read32(super::REG_VET),
+            )
+        };
+        if rctl != want {
+            return TestResult::Fail("e1000 recovery lost the MTU/VLAN/promiscuous RCTL bits");
+        }
+        if ctrl & super::CTRL_VME == 0 || vet != super::VET_8021Q {
+            return TestResult::Fail("e1000 recovery did not restore VET + CTRL.VME");
+        }
+        // Suspend/resume keeps filtering when promiscuous is off...
+        device.set_promiscuous(false);
+        if device.suspend().is_err() || device.resume().is_err() {
+            return TestResult::Fail("e1000 fixture suspend/resume failed");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        if unsafe { device.mmio.read32(super::REG_RCTL) }
+            != want & !(super::RCTL_UPE | super::RCTL_MPE)
+        {
+            return TestResult::Fail("e1000 resume forced promiscuous or lost RCTL config");
+        }
+        // ...and keeps promiscuous when it is on.
+        device.set_promiscuous(true);
+        if device.suspend().is_err() || device.resume().is_err() {
+            return TestResult::Fail("e1000 fixture suspend/resume failed");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        if unsafe { device.mmio.read32(super::REG_RCTL) } != want {
+            return TestResult::Fail("e1000 resume dropped promiscuous or RCTL config");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/e1000",
+        smoke_recover_and_resume_keep_rx_config_fixture
+    );
+
     fn smoke_e1000_pm_suspend_stops_dma() -> TestResult {
         // Bring-up state: DMA engines on, interrupts armed.
         let mut bank = FakeBank::new();
