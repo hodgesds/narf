@@ -2282,6 +2282,7 @@ dependencies = [
  "narf-crypto",
  "narf-drivers",
  "narf-drivers-extcon",
+ "narf-drivers-platform-system76-kbd",
  "narf-drivers-platform-thinkpad-led",
  "narf-drivers-tpm",
  "narf-filesystem",
@@ -2300,6 +2301,13 @@ dependencies = [
  "narf-time",
  "narf-tpm",
  "zeroize",
+]
+
+[[package]]
+name = "narf-drivers-platform-system76-kbd"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
 ]
 
 [[package]]

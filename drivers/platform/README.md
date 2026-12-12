@@ -66,3 +66,7 @@ gates in-tree test support. The crate is `no_std`.
 
 System-sleep submission, per-request completion and SCI wake composition are
 specified in [Platform power service and SCI wake](specification/power-service.md).
+
+The System76 keyboard backlight (`system76_acpi::kbd_backlight`) is a
+loadable module only, in `system76_kbd/`; see
+[System76 keyboard-backlight LED](specification/system76-kbd.md).

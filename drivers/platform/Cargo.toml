@@ -21,6 +21,9 @@ narf-memory       = { path = "../../memory" }
 narf-drivers      = { path = "../" }
 narf-drivers-extcon = { path = "../extcon" }
 narf-drivers-platform-thinkpad-led = { path = "thinkpad_led" }
+# HID and keyboard-backlight definitions shared with the System76 `.ko`
+# (`system76_acpi.rs` re-exports the HID; the LED itself is module-only).
+narf-drivers-platform-system76-kbd = { path = "system76_kbd" }
 narf-init         = { path = "../../init" }
 narf-tpm          = { path = "../../tpm" }
 narf-drivers-tpm  = { path = "../tpm" }

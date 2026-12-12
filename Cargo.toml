@@ -123,6 +123,7 @@ members = [
     "drivers/input",
     "drivers/graphics",
     "drivers/platform",
+    "drivers/platform/system76_kbd",
     "drivers/platform/thinkpad_led",
     "drivers/pwm-lpss",
     "drivers/soc/qcom",

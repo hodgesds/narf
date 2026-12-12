@@ -14,6 +14,11 @@
 //! Package fetch) extends this file to the full codec — the kernel
 //! side already decodes the full tree.
 //!
+//! Shared by path with `drivers/platform/system76_kbd` (its
+//! `lib.rs` includes this file as `quad`), so it stays free of
+//! dependencies and of panicking paths: no slicing, no indexing,
+//! only iterator copies over the caller's buffers.
+//!
 //! Layout (identical to `kabi_platform.rs`): 32-byte quads,
 //! pre-order traversal; bytes 0..4 tag (`u32` LE), bytes 4..8
 //! reserved (must be zero), bytes 8..16 Integer value (`u64` LE),
@@ -45,17 +50,21 @@ pub const MAX_PAYLOAD_BYTES: usize = 4096;
 /// `Err(())` when `quads` is too small. No payload bytes are
 /// produced — Integer nodes carry their value inline.
 pub fn encode_integer_args(args: &[u64], quads: &mut [u8]) -> Result<usize, ()> {
-    if args.len() > MAX_NODES || quads.len() < args.len() * QUAD_LEN {
+    if args.len() > MAX_NODES {
         return Err(());
     }
-    for (i, value) in args.iter().enumerate() {
-        let q = &mut quads[i * QUAD_LEN..(i + 1) * QUAD_LEN];
-        q[0..4].copy_from_slice(&TAG_INTEGER.to_le_bytes());
+    // At most `MAX_NODES` quads, so the product cannot overflow.
+    let total = args.len() * QUAD_LEN;
+    if quads.len() < total {
+        return Err(());
+    }
+    for (q, value) in quads.chunks_exact_mut(QUAD_LEN).zip(args.iter()) {
         // Bytes 4..8 stay zero (reserved); 16..24 and 24..32 stay
         // zero (no payload for an Integer node).
-        q[8..16].copy_from_slice(&value.to_le_bytes());
+        put_bytes(q, 0, &TAG_INTEGER.to_le_bytes());
+        put_bytes(q, 8, &value.to_le_bytes());
     }
-    Ok(args.len() * QUAD_LEN)
+    Ok(total)
 }
 
 /// Decode an Integer result from the kernel's single-buffer layout
@@ -68,11 +77,27 @@ pub fn decode_integer_result(out: &[u8]) -> Result<u64, ()> {
     if out.len() < QUAD_LEN {
         return Err(());
     }
-    let tag = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+    let tag = u32::from_le_bytes(take_bytes::<4>(out, 0));
     if tag != TAG_INTEGER {
         return Err(());
     }
-    Ok(u64::from_le_bytes([
-        out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15],
-    ]))
+    Ok(u64::from_le_bytes(take_bytes::<8>(out, 8)))
+}
+
+/// Copy `src` into `dst` starting at byte `at`, stopping at the end
+/// of `dst` (panic-free).
+fn put_bytes(dst: &mut [u8], at: usize, src: &[u8]) {
+    for (d, s) in dst.iter_mut().skip(at).zip(src.iter()) {
+        *d = *s;
+    }
+}
+
+/// Read `N` bytes of `src` starting at byte `at`; bytes past the end
+/// of `src` read as zero (panic-free; callers check the length first).
+fn take_bytes<const N: usize>(src: &[u8], at: usize) -> [u8; N] {
+    let mut bytes = [0u8; N];
+    for (d, s) in bytes.iter_mut().zip(src.iter().skip(at)) {
+        *d = *s;
+    }
+    bytes
 }

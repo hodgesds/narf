@@ -167,13 +167,13 @@ jobs:
   # entry) would ship silently until a human built one locally. This job
   # builds all eight `.ko` outputs on both kernel arches and fails if
   # any build — or the `nm -u` KSYMTAB gate inside `build-module` — fails.
-  # The same applies to the eight dual-build crates with real `.ko`
+  # The same applies to the nine dual-build crates with real `.ko`
   # datapaths outside wifi (e1000, igc, ixgbe, FTDI, CH341, USB mass
-  # storage, NVMe, virtio-blk), built by the second step below
-  # (issue #2860).
+  # storage, NVMe, virtio-blk, System76 keyboard backlight), built by
+  # the second step below (issue #2860).
   #
   # Gated on the lint gate like every other test job, and skipped on a
-  # docs-only diff (`docs_only`): sixteen `.ko` builds per arch is the
+  # docs-only diff (`docs_only`): seventeen `.ko` builds per arch is the
   # most expensive unconditional work in the workflow, and a
   # documentation change cannot break it. The job builds `.ko` outputs
   # only; it uploads no artifacts.
@@ -222,14 +222,14 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # The eight dual-build crates with real `.ko` datapaths outside wifi
+      # The nine dual-build crates with real `.ko` datapaths outside wifi
       # (issue #2860): e1000 + igc + ixgbe (net), FTDI + CH341 + USB mass
-      # storage (usb), NVMe and virtio-blk (storage). Same invocation as
-      # the wifi step; the `nm -u` KSYMTAB gate inside `build-module` is
-      # crate-agnostic (it reads the allowed set from
-      # `modules/src/kabi.rs` at build time), so no xtask change is needed
-      # to cover them.
-      - name: Build net/usb/storage crates as .ko
+      # storage (usb), NVMe and virtio-blk (storage), System76 keyboard
+      # backlight (platform). Same invocation as the wifi step; the
+      # `nm -u` KSYMTAB gate inside `build-module` is crate-agnostic (it
+      # reads the allowed set from `modules/src/kabi.rs` at build time),
+      # so no xtask change is needed to cover them.
+      - name: Build net/usb/storage/platform crates as .ko
         run: |
           set -euo pipefail
           for pkg in \
@@ -240,7 +240,8 @@ jobs:
             narf-drivers-usb-ch341 \
             narf-drivers-usb-storage \
             narf-drivers-nvme \
-            narf-drivers-virtio-blk; do
+            narf-drivers-virtio-blk \
+            narf-drivers-platform-system76-kbd; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \
               --package "$pkg" --no-default-features --features module
