@@ -114,7 +114,7 @@ impl Madvise {
             return Err(FsError::InvalidData);
         }
         let (value, pad, reserved) = (u32_at(wire, 32), u32_at(wire, 36), u64_at(wire, 40));
-        let advice = match u32_at(wire, 28) {
+        let advice: Result<Advice, FsError> = match u32_at(wire, 28) {
             ATTR_PREFERRED_LOC => {
                 let fd = value as i32;
                 let migration_policy = u16_at(wire, 36);
