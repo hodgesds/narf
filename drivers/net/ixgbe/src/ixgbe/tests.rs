@@ -4408,11 +4408,12 @@ fn smoke_ixgbe_tx_plan() -> TestResult {
     if desc.cmd_type_len & ADVTXD_DCMD_TSE == 0 || desc.cmd_type_len & ADVTXD_DCMD_VLE == 0 {
         return TestResult::Fail("vlan+tso plan desc bits wrong");
     }
-    // VLAN + csum without TSO: rejected.
+    // Checksum offload on a frame with no IP header: rejected
+    // (no context could place the checksum).
     let mut mc = TxMeta::with_csum(L4CsumKind::Tcp);
     mc.vlan_tag = Some(1);
     if tx_plan(0x5000, frame.len(), &frame, &mc).is_ok() {
-        return TestResult::Fail("vlan+csum plan accepted");
+        return TestResult::Fail("csum plan on a non-IP frame accepted");
     }
     // TSO with mss 0: rejected.
     if tx_plan(0x6000, tso_frame.len(), &tso_frame, &TxMeta::with_tso(0)).is_ok() {
@@ -4421,6 +4422,127 @@ fn smoke_ixgbe_tx_plan() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_tx_plan);
+
+/// Checksum offload without TSO must carry its own context
+/// descriptor (Linux `ixgbe_tx_csum`): MACLEN/IPLEN/L4T for the
+/// frame at hand, TXSM only on the data descriptor. Before the fix
+/// the plan had no context at all, so the hardware used whatever
+/// context the queue last loaded.
+fn smoke_ixgbe_tx_csum_context() -> TestResult {
+    use narf_net::{L4CsumKind, TxMeta};
+    let ctxt_type = ADVTXD_DCMD_DEXT | ADVTXD_DTYP_CTXT;
+    // IPv4/TCP: 14 eth + 20 IP + 20 TCP + 26 payload.
+    let mut v4 = alloc::vec![0u8; 80];
+    v4[12] = 0x08;
+    v4[13] = 0x00;
+    v4[14] = 0x45;
+    v4[14 + 9] = 6;
+    v4[14 + 20 + 12] = 0x50;
+    let (ctxt, desc) = match tx_plan(0x1000, v4.len(), &v4, &TxMeta::with_csum(L4CsumKind::Tcp)) {
+        Ok(x) => x,
+        Err(_) => return TestResult::Fail("ipv4/tcp csum plan rejected"),
+    };
+    let c = match ctxt {
+        Some(c) => c,
+        None => return TestResult::Fail("ipv4/tcp csum plan has no context"),
+    };
+    if c.vlan_macip_lens != 20u32 | (14u32 << 9) {
+        return TestResult::Fail("ipv4/tcp csum context MACLEN/IPLEN wrong");
+    }
+    if c.type_tucmd_mlhl != ctxt_type | ADVTXD_TUCMD_L4T_TCP {
+        return TestResult::Fail("ipv4/tcp csum context TUCMD wrong");
+    }
+    if c.mss_l4len_idx != 0 || c.seqnum_seed != 0 {
+        return TestResult::Fail("csum context must zero MSS/L4LEN");
+    }
+    if desc.olinfo != (80u32 << ADVTXD_PAYLEN_SHIFT) | ADVTXD_POPTS_TXSM {
+        return TestResult::Fail("csum data desc must set TXSM only");
+    }
+    if desc.cmd_type_len & (ADVTXD_DCMD_TSE | ADVTXD_DCMD_VLE) != 0 {
+        return TestResult::Fail("csum data desc has TSE/VLE");
+    }
+    // IPv4 options (IHL 6) + UDP + VLAN insertion: IPLEN 24,
+    // L4T UDP (0), MACLEN stays 14, tag in the context, VLE set.
+    let mut u = alloc::vec![0u8; 80];
+    u[12] = 0x08;
+    u[13] = 0x00;
+    u[14] = 0x46;
+    u[14 + 9] = 17;
+    let mut mu = TxMeta::with_csum(L4CsumKind::Udp);
+    mu.vlan_tag = Some(0x0123);
+    let (ctxt, desc) = match tx_plan(0x2000, u.len(), &u, &mu) {
+        Ok(x) => x,
+        Err(_) => return TestResult::Fail("vlan+udp csum plan rejected"),
+    };
+    let c = match ctxt {
+        Some(c) => c,
+        None => return TestResult::Fail("vlan+udp csum plan has no context"),
+    };
+    if c.vlan_macip_lens != 24u32 | (14u32 << 9) | (0x0123u32 << 16)
+        || c.type_tucmd_mlhl != ctxt_type
+        || desc.cmd_type_len & ADVTXD_DCMD_VLE == 0
+        || desc.olinfo & (ADVTXD_POPTS_TXSM | ADVTXD_POPTS_IXSM) != ADVTXD_POPTS_TXSM
+    {
+        return TestResult::Fail("vlan+udp csum plan wrong");
+    }
+    // In-band 802.1Q tag + IPv6/TCP: MACLEN 18, IPLEN 40.
+    let mut v6 = alloc::vec![0u8; 100];
+    v6[12] = 0x81;
+    v6[13] = 0x00;
+    v6[16] = 0x86;
+    v6[17] = 0xDD;
+    v6[18] = 0x60;
+    v6[18 + 6] = 6;
+    let (ctxt, _) = match tx_plan(0x3000, v6.len(), &v6, &TxMeta::with_csum(L4CsumKind::Tcp)) {
+        Ok(x) => x,
+        Err(_) => return TestResult::Fail("tagged ipv6/tcp csum plan rejected"),
+    };
+    match ctxt {
+        Some(c)
+            if c.vlan_macip_lens == 40u32 | (18u32 << 9)
+                && c.type_tucmd_mlhl == ctxt_type | ADVTXD_TUCMD_L4T_TCP => {}
+        _ => return TestResult::Fail("tagged ipv6/tcp csum context wrong"),
+    }
+    // Rejections: kind/protocol mismatch, SCTP, IPv4 fragment,
+    // IPv6 extension header, truncated L4 header.
+    if tx_plan(0x4000, v4.len(), &v4, &TxMeta::with_csum(L4CsumKind::Udp)).is_ok() {
+        return TestResult::Fail("udp csum on a tcp frame accepted");
+    }
+    let mut sctp = v4.clone();
+    sctp[14 + 9] = 132;
+    if tx_plan(
+        0x4000,
+        sctp.len(),
+        &sctp,
+        &TxMeta::with_csum(L4CsumKind::Sctp),
+    )
+    .is_ok()
+    {
+        return TestResult::Fail("sctp csum accepted");
+    }
+    let mut frag = v4.clone();
+    frag[14 + 6] = 0x20;
+    if tx_plan(
+        0x4000,
+        frag.len(),
+        &frag,
+        &TxMeta::with_csum(L4CsumKind::Tcp),
+    )
+    .is_ok()
+    {
+        return TestResult::Fail("csum on an ipv4 fragment accepted");
+    }
+    let mut ext = v6.clone();
+    ext[18 + 6] = 0;
+    if tx_plan(0x4000, ext.len(), &ext, &TxMeta::with_csum(L4CsumKind::Tcp)).is_ok() {
+        return TestResult::Fail("csum past an ipv6 extension header accepted");
+    }
+    if tx_plan(0x4000, 50, &v4[..50], &TxMeta::with_csum(L4CsumKind::Tcp)).is_ok() {
+        return TestResult::Fail("csum on a truncated tcp header accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_tx_csum_context);
 
 // ── Ethtool per-queue statistics (QPRC/QPTC, §13i) ──────────────
 
