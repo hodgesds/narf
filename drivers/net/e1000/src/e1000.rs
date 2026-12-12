@@ -4484,7 +4484,11 @@ async fn e1000_tx_pump(device: Arc<E1000>, mut tx_cons: Consumer<Frame, TX_RING_
 /// `e1000_tx_timeout` → `e1000_reset_task`).
 impl narf_net::watchdog::NetdevWatchdog for E1000 {
     /// A TX descriptor waited past `TX_TIMEOUT_NS` with link up, and the
-    /// device is attached, awake and not already recovering.
+    /// device is attached, awake and not already recovering. Completed
+    /// descriptors are reclaimed first: `posted_at` is otherwise cleared
+    /// only by the next enqueue, so a ring left idle after a burst would
+    /// read as wedged and trip a full MAC reset. Linux checks for a hang
+    /// the same way, inside `e1000_clean_tx_irq` after cleaning.
     fn tx_timed_out(&self, now: u64) -> bool {
         if self.detached.load(Ordering::Acquire)
             || self.suspended.load(Ordering::Acquire)
@@ -4496,7 +4500,9 @@ impl narf_net::watchdog::NetdevWatchdog for E1000 {
             return false;
         }
         let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
-        self.tx_state.lock().stalled(now, timeout)
+        let mut state = self.tx_state.lock();
+        self.reclaim_tx_locked(&mut state);
+        state.stalled(now, timeout)
     }
 
     /// Count the timeout and reset the transmit path (task context).
@@ -6534,6 +6540,27 @@ mod tests {
         let posted2 = device.tx_state.lock().cursor.posted_at[0];
         if device.check_tx_watchdog_at(posted2 + timeout) {
             return TestResult::Fail("e1000 watchdog re-fired inside the grace period");
+        }
+        // 4. Idle after the burst: the fresh post completed (DD set)
+        // and nothing enqueued since, so no enqueue path reclaimed it.
+        // Past the timeout the watchdog must reclaim it (the check
+        // above already does) rather than read the completed
+        // descriptor as a wedged ring (Linux checks for a hang inside
+        // `e1000_clean_tx_irq`, after cleaning).
+        if posted2 == 0 || !device.tx_desc_done(0) {
+            return TestResult::Fail("e1000 fixture TX post did not complete");
+        }
+        if device.check_tx_watchdog_at(posted2 + timeout + 1) {
+            return TestResult::Fail("e1000 watchdog reset an idle ring with completed TX");
+        }
+        if device.tx_resets() != 1 || device.tx_timeouts() != 1 {
+            return TestResult::Fail("e1000 watchdog counted a recovery on an idle ring");
+        }
+        {
+            let state = device.tx_state.lock();
+            if state.cursor.in_flight != 0 || state.cursor.posted_at[0] != 0 {
+                return TestResult::Fail("e1000 watchdog did not reclaim the completed TX");
+            }
         }
         TestResult::Pass
     }
