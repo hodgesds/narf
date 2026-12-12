@@ -894,7 +894,7 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
 // check) but cannot map an unknown stem to a manifest name, so it
 // excuses one unknown loaded name per unknown `modules_load`
 // entry. The exclusion smoke ignores unknown stems entirely. A
-// `--module-crate` entry for one of the six drivers below in a
+// `--module-crate` entry for one of the seven drivers below in a
 // build where that driver is ALSO built in (no `*-module-only`
 // hatch) trips the exclusion smoke: built-in + `.ko` for the same
 // driver is only sound with the hatch, which suppresses the
@@ -911,7 +911,7 @@ struct ModuleDriver {
     /// `lib/modules/narf_drivers_net_e1000.ko`.
     stem: &'static str,
     /// `Module::name()`: the crate's `narf_driver! { name: ... }`
-    /// manifest name — equal to the config key for all six.
+    /// manifest name — equal to the config key for all seven.
     module_name: &'static str,
     /// Built-in initcall names the driver registers when linked
     /// (`narf_init::registered_names`), from the facade register
@@ -922,14 +922,14 @@ struct ModuleDriver {
     builtin_names: &'static [&'static str],
 }
 
-/// The six valid `"m"` keys (translator authority:
+/// The seven valid `"m"` keys (translator authority:
 /// `configs::MODULE_CRATES` in `build/cargo-narf/src/dev/configs.rs`),
 /// as the census observes them. Stems grounded in
 /// `composition::module_guest_path` (package with `-` → `_` plus
 /// `.ko`); module names grounded in each crate's `narf_driver!`
-/// name (`e1000`, `igc`, `mlx4`, `aqc1xx`, `realtek`, `nvme`);
-/// built-in names grounded in the facade register sites and the
-/// `*_GROUP_NAMES` tables above. A key gains a row here exactly
+/// name (`e1000`, `igc`, `mlx4`, `aqc1xx`, `realtek`, `rtl8139`,
+/// `nvme`); built-in names grounded in the facade register sites
+/// and the `*_GROUP_NAMES` tables above. A key gains a row here exactly
 /// when it gains a row in `MODULE_CRATES` — never ahead of it.
 const MODULE_DRIVERS: &[ModuleDriver] = &[
     ModuleDriver {
@@ -966,6 +966,12 @@ const MODULE_DRIVERS: &[ModuleDriver] = &[
             "rtl8125-phy-firmware",
             "rtl8126-phy-firmware",
         ],
+    },
+    ModuleDriver {
+        group: "net",
+        stem: "narf_drivers_net_rtl8139",
+        module_name: "rtl8139",
+        builtin_names: &["rtl8139"],
     },
     ModuleDriver {
         group: "storage",

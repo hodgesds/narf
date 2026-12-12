@@ -3212,8 +3212,9 @@ fn _force_imports() -> String {
 }
 
 // The physical packet paths are exercised by the driver crates' host KABI
-// models. QEMU does not emulate these NICs: this test instead loads the actual
-// ET_REL artifacts, resolves their imports, invokes probe rejection and unloads.
+// models. QEMU does not emulate the RTL8125 or ConnectX-3, and the test VM
+// carries no RTL8139: this test instead loads the actual ET_REL artifacts,
+// resolves their imports, invokes probe rejection and unloads.
 fn e2e_wired_module_images() -> TestResult {
     use narf_bus::driver_match::{__module_thunk_for_test, count, register, registered};
     use narf_bus::{MatchKind, PciMatch};
@@ -3225,21 +3226,24 @@ fn e2e_wired_module_images() -> TestResult {
             }
         }
     }
-    for (name, vendor, matches) in [
+    for (name, matches) in [
         (
             "realtek",
-            0x10ec,
             &[
-                (0x8125, "rtl8125"),
-                (0x3000, "rtl8125b"),
-                (0x2502, "rtl8125-oem"),
+                (0x10ec, 0x8125, "rtl8125"),
+                (0x10ec, 0x3000, "rtl8125b"),
+                (0x10ec, 0x2502, "rtl8125-oem"),
             ][..],
         ),
         (
             "mlx4",
-            0x15b3,
-            &[(0x1003, "mlx4-connectx3"), (0x1007, "mlx4-connectx3-pro")][..],
+            &[
+                (0x15b3, 0x1003, "mlx4-connectx3"),
+                (0x15b3, 0x1007, "mlx4-connectx3-pro"),
+            ][..],
         ),
+        // The 8139too `rtl8139_pci_tbl` VID:DID rows, all under one name.
+        ("rtl8139", &RTL8139_MODULE_MATCHES[..]),
     ] {
         let Some(initramfs) = narf_initramfs::staged() else {
             return TestResult::Fail("wired module initramfs missing");
@@ -3268,7 +3272,7 @@ fn e2e_wired_module_images() -> TestResult {
             registered()
                 .into_iter()
                 .filter(|entry| {
-                    matches.iter().any(|&(device, driver)| {
+                    matches.iter().any(|&(vendor, device, driver)| {
                         entry.name == driver
                             && entry.kind == MatchKind::VendorDevice { vendor, device }
                     })
@@ -3283,7 +3287,7 @@ fn e2e_wired_module_images() -> TestResult {
             && module.domain == narf_lib::id::DomainId::DRIVER_2
             && *module.state.lock() == crate::lifecycle::ModuleState::Live;
         let claims = count() == before + matches.len() - saved.0.len()
-            && matches.iter().all(|&(id, _)| {
+            && matches.iter().all(|&(vendor, id, _)| {
                 __module_thunk_for_test(vendor, id).is_some_and(|probe| {
                     crate::call_in_module_context(module.id.0, || probe(0, 0)) == -19
                 })
@@ -3295,7 +3299,7 @@ fn e2e_wired_module_images() -> TestResult {
         let cleaned = count() == before - saved.0.len()
             && matches
                 .iter()
-                .all(|&(id, _)| __module_thunk_for_test(vendor, id).is_none());
+                .all(|&(vendor, id, _)| __module_thunk_for_test(vendor, id).is_none());
         drop(saved);
         if !live {
             return TestResult::Fail("wired module identity/domain mismatch");
@@ -3310,6 +3314,32 @@ fn e2e_wired_module_images() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/e2e/wired", e2e_wired_module_images);
+
+/// The VID:DID rows `rtl8139.ko` registers (Linux 8139too
+/// `rtl8139_pci_tbl`, without its three subsystem-only rows), all under
+/// the match name `rtl8139`.
+static RTL8139_MODULE_MATCHES: [(u16, u16, &str); 20] = [
+    (0x10ec, 0x8139, "rtl8139"),
+    (0x10ec, 0x8138, "rtl8139"),
+    (0x1113, 0x1211, "rtl8139"),
+    (0x1500, 0x1360, "rtl8139"),
+    (0x4033, 0x1360, "rtl8139"),
+    (0x1186, 0x1300, "rtl8139"),
+    (0x1186, 0x1340, "rtl8139"),
+    (0x13d1, 0xab06, "rtl8139"),
+    (0x1259, 0xa117, "rtl8139"),
+    (0x1259, 0xa11e, "rtl8139"),
+    (0x14ea, 0xab06, "rtl8139"),
+    (0x14ea, 0xab07, "rtl8139"),
+    (0x11db, 0x1234, "rtl8139"),
+    (0x1432, 0x9130, "rtl8139"),
+    (0x02ac, 0x1012, "rtl8139"),
+    (0x018a, 0x0106, "rtl8139"),
+    (0x126c, 0x1211, "rtl8139"),
+    (0x1743, 0x8139, "rtl8139"),
+    (0x021b, 0x8139, "rtl8139"),
+    (0x16ec, 0xab06, "rtl8139"),
+];
 
 /// The `aq_pci_tbl` ids `aqc1xx.ko` registers (Linux `aq_pci_func.c`).
 const AQC1XX_PCI_IDS: [u16; 25] = [

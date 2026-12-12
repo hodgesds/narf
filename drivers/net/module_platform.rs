@@ -69,6 +69,14 @@ mod module {
             pub fn narf_msix_enable(dev: u64) -> i32;
             pub fn narf_msix_claim(dev: u64, vector: *mut u16) -> i32;
             pub fn narf_irq_mask_on_entry(dev: u64, vector: u16, bar: u64, offset: u64) -> i32;
+            pub fn narf_pci_intx_bind(
+                dev: u64,
+                callback: usize,
+                cookie: u64,
+                out_vector: *mut u16,
+            ) -> i32;
+            pub fn narf_pci_intx_unmask(dev: u64) -> i32;
+            pub fn narf_pci_intx_release(dev: u64) -> i32;
             pub fn narf_spawn_irq_poller(
                 dev: u64,
                 vector: u16,
@@ -268,12 +276,32 @@ mod module {
     }
 
     pub fn alloc_dma(device: &BusDevice, len: usize) -> Result<DmaBuffer, ()> {
+        alloc_dma_masked(device, len, 64)
+    }
+
+    /// Coherent DMA whose whole bus range fits in `bits` address bits
+    /// (Linux `dma_set_mask(dev, DMA_BIT_MASK(bits))` before allocating),
+    /// for engines with narrower address registers than the host.
+    pub fn alloc_dma_masked(device: &BusDevice, len: usize, bits: u32) -> Result<DmaBuffer, ()> {
         let (mut cpu, mut bus, mut reserved) = (0, 0, 0);
         // SAFETY: writable outputs; KABI owns allocation and IOMMU mapping.
         let handle = unsafe {
-            ffi::narf_dma_alloc_mapped(device.token, len, 64, &mut cpu, &mut bus, &mut reserved)
+            ffi::narf_dma_alloc_mapped(device.token, len, bits, &mut cpu, &mut bus, &mut reserved)
         };
-        if handle == 0 || cpu == 0 || reserved < len {
+        if handle == 0 {
+            return Err(());
+        }
+        // Never hand out a mapping the device cannot address, whatever the
+        // allocator returned: the engine would silently truncate it.
+        let limit = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        let end = bus.checked_add((len as u64).saturating_sub(1));
+        if cpu == 0 || reserved < len || !matches!(end, Some(end) if end <= limit) {
+            // SAFETY: nothing has been told this address; it is unused.
+            let _ = unsafe { ffi::narf_dma_free(device.token, handle) };
             return Err(());
         }
         Ok(DmaBuffer {

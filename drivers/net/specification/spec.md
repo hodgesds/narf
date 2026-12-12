@@ -1040,6 +1040,39 @@ and bidirectional TCP on a physical port with Ethernet LSO enabled.
 Loadable-module qualification still requires cold boot, link negotiation,
 ARP/DHCP and bidirectional TCP/UDP on hardware.
 
+### Wired module bring-up (RTL8139)
+
+`narf-drivers-net-rtl8139` exposes `register() -> i32` and, under
+`--no-default-features --features module`, compiles
+`src/module_probe.rs` over `drivers/net/module_platform.rs`; the built-in
+`rtl8139.rs` path is unchanged. The facade feature
+`rtl8139-module-only` suppresses the built-in PCI registration. The
+module follows Linux `8139too.c`: it claims the 20 VID:DID rows of
+`rtl8139_pci_tbl`, maps BAR1, and programs the chip as
+`rtl8139_init_board`/`rtl8139_hw_start` do (RCR `0xff0e`: 64 KiB ring,
+unlimited FIFO/DMA bursts, own MAC + broadcast + multicast with MAR all
+ones; TCR `0x03000680`). The RX ring (64 KiB + 16 + 2048 bytes) and the
+four 2 KiB TX buffers are allocated with a 32-bit DMA mask through
+`alloc_dma_masked`, because RxBuf and TSAD0..3 are 32-bit registers.
+RCR.WRAP stays clear and frames crossing the ring end are copied modulo
+the ring size (`wrap_copy`). A bad RX header restarts the receiver as
+`rtl8139_rx_err` does (RE off/on, RCR and RxBuf rewritten, CAPR reset);
+an early-RX header whose copy does not finish within 20 ms is treated
+the same way. Runt TX frames are zero-padded to 60 bytes; TX aborts
+clear through `TxClearAbt` and underruns raise the early-TX threshold.
+Interrupts arrive through `narf_pci_intx_bind` (task-context callback,
+line masked until `narf_pci_intx_unmask`); RX is masked NAPI-style while
+work remains and the budgeted poller finishes it. RX cleaning is
+serialised between the interrupt callback and the poller, and a TX slot
+stalled for 6 s triggers a full chip restart and a TX queue reset. If
+INTx binding fails, the poller alone drives the device. Carrier comes
+from MSR.LINKB and speed/duplex from MSR, BMCR and the auto-negotiation
+result. Unload stops the chip, releases INTx and clears bus mastering;
+DMA buffers are released only when the chip is verifiably stopped.
+Host KABI-model coverage is `src/module_tests.rs`; the `modules/e2e/wired`
+kernel smoke loads the real `.ko`, checks its match rows and probe
+rejection, and unloads it.
+
 ## 4. Invariants & safety properties
 
 - Received frames are placed into buffers the driver domain *owns*; no
