@@ -43,10 +43,13 @@
 //!   (SMBus Block Read, count-led — exactly what
 //!   `smb_v2_block_read` wraps). v2 writes need the new
 //!   [`Smbus::write_block_data`] host op (SMBus Block Write).
-//!   v2 write chunks are capped at 31 data bytes so the echoed
-//!   command code keeps the block within the 32-byte SMBus
-//!   limit (the reference driver passes `len+1` with `len ≤ 32`,
-//!   which overruns the limit for a full 32-byte write).
+//!   v2 write chunks carry data bytes only, capped at the
+//!   32-byte SMBus block limit: Linux `rmi_smb_write_block`
+//!   (`rmi_smbus.c`) reaches `i2c_smbus_write_block_data(client,
+//!   commandcode, len, buf)` with the command code as the SMBus
+//!   command only and no echoed leading byte (issue #2785). The
+//!   mapping-table program write is the same shape: payload is
+//!   the 4-byte entry, command code `0x80+i` on the wire only.
 //!
 //! Binding: there is no ACPI enumeration for SMBus touchpads —
 //! Linux learns the address from psmouse platform data filled
@@ -333,13 +336,11 @@ impl<H: SmbusIo> SmbusRmiTransport<H> {
             flags,
         };
         // Program the device-side table: block write to
-        // 0x80+i with data [0x80+i, rmiaddr_lo, rmiaddr_hi,
-        // readcount, flags] — the command code is echoed as the
-        // first data byte, exactly as `smb_v2_block_write`
-        // builds it.
+        // 0x80+i with data [rmiaddr_lo, rmiaddr_hi, readcount,
+        // flags] — payload only, no echoed command code
+        // (issue #2785; Linux `i2c_smbus_write_block_data`).
         let cmd = RMI_SMB2_MAP_CMD_BASE + i as u8;
         let tx = [
-            cmd,
             (rmiaddr & 0xFF) as u8,
             (rmiaddr >> 8) as u8,
             bytecount,
@@ -377,15 +378,13 @@ impl<H: SmbusIo> SmbusRmiTransport<H> {
         let mut off = 0usize;
         let mut cur = addr;
         while off < src.len() {
-            // Cap data at 31 bytes: the echoed command code is
-            // the 32nd block byte (see the module docs).
-            let chunk_len = (src.len() - off).min(SMB_MAX_COUNT - 1);
+            // Data bytes only, capped at the 32-byte SMBus
+            // block limit — no echoed command code (issue
+            // #2785, see the module docs).
+            let chunk_len = (src.len() - off).min(SMB_MAX_COUNT);
             let cmd = self.v2_command_code(cur, chunk_len as u8, false)?;
-            let mut tx = alloc::vec![0u8; chunk_len + 1];
-            tx[0] = cmd;
-            tx[1..].copy_from_slice(&src[off..off + chunk_len]);
             self.io
-                .write_block_data(self.addr, cmd, &tx)
+                .write_block_data(self.addr, cmd, &src[off..off + chunk_len])
                 .map_err(map_smbus_error)?;
             off += chunk_len;
             cur = cur.wrapping_add(chunk_len as u16);

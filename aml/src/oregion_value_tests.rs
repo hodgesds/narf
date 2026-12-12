@@ -189,3 +189,100 @@ kernel_test_in!(
     "aml/field-value",
     ec_timeout_fails_the_access_not_a_zero_read
 );
+
+/// #2766: an EmbeddedControl access unit is ONE EC span, as in Linux's
+/// `acpi_ec_space_handler` (drivers/acpi/ec.c): the shared transaction
+/// gate is held across every byte transaction of the unit, a multi-byte
+/// unit (`bits > 8`) is bracketed by BE_EC … BD_EC — BD_EC also after a
+/// byte times out — and a single-byte unit issues no burst commands. A
+/// failed burst command does not fail the access.
+fn ec_multi_byte_unit_is_one_gated_burst_span() -> TestResult {
+    use core::cell::RefCell;
+
+    let gate_held = || try_acquire_ec_txn_gate().is_none();
+    let log: RefCell<Vec<(&str, u8, bool)>> = RefCell::new(Vec::new());
+    let record =
+        |what: &'static str, offset: u8| log.borrow_mut().push((what, offset, gate_held()));
+    let enable = || {
+        record("BE", 0);
+        Ok(())
+    };
+    let disable = || {
+        record("BD", 0);
+        Ok(())
+    };
+    let read = |offset: u8| {
+        record("RD", offset);
+        if offset == 0x31 {
+            Err(FieldAccessError::Timeout)
+        } else {
+            Ok(0xA0 | offset)
+        }
+    };
+
+    if ec_unit_span(2, enable, disable, || ec_unit_read(0x2E, 2, read)) != Ok(0xAF_AE) {
+        return TestResult::Fail("multi-byte EC unit misread");
+    }
+    if *log.borrow()
+        != [
+            ("BE", 0, true),
+            ("RD", 0x2E, true),
+            ("RD", 0x2F, true),
+            ("BD", 0, true),
+        ]
+    {
+        return TestResult::Fail("multi-byte EC unit was not one gated BE_EC..BD_EC span");
+    }
+    if gate_held() {
+        return TestResult::Fail("EC span leaked the transaction gate");
+    }
+
+    log.borrow_mut().clear();
+    if ec_unit_span(2, enable, disable, || ec_unit_read(0x30, 2, read))
+        != Err(FieldAccessError::Timeout)
+    {
+        return TestResult::Fail("timed-out byte inside a burst span read as data");
+    }
+    if *log.borrow()
+        != [
+            ("BE", 0, true),
+            ("RD", 0x30, true),
+            ("RD", 0x31, true),
+            ("BD", 0, true),
+        ]
+    {
+        return TestResult::Fail("timed-out EC span left burst mode enabled");
+    }
+
+    log.borrow_mut().clear();
+    if ec_unit_span(1, enable, disable, || ec_unit_read(0x2E, 1, read)) != Ok(0xAE) {
+        return TestResult::Fail("single-byte EC unit misread");
+    }
+    if *log.borrow() != [("RD", 0x2E, true)] {
+        return TestResult::Fail("single-byte EC unit issued burst commands");
+    }
+
+    let mut written = Vec::new();
+    let write = ec_unit_span(
+        2,
+        || Err(FieldAccessError::Timeout),
+        || Err(FieldAccessError::Timeout),
+        || {
+            ec_unit_write(0x40, 2, 0xBEEF, |offset, byte| {
+                written.push((offset, byte, gate_held()));
+                Ok(())
+            })
+        },
+    );
+    if write != Ok(()) || written != [(0x40, 0xEF, true), (0x41, 0xBE, true)] {
+        return TestResult::Fail("failed burst command failed a healthy EC write");
+    }
+    if gate_held() {
+        return TestResult::Fail("EC write span leaked the transaction gate");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "aml/field-value",
+    ec_multi_byte_unit_is_one_gated_burst_span
+);
