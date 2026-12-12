@@ -4149,8 +4149,10 @@ fn smoke_vmx_run_fixture_decode() -> TestResult {
     );
     // Exit decode: I/O out to serial, CPUID, RDMSR, EPT
     // violation, entry failure, triple fault.
-    let mut regs = GuestRegs::default();
-    regs.rax = b'V' as u64;
+    let mut regs = GuestRegs {
+        rax: b'V' as u64,
+        ..Default::default()
+    };
     let io = decode_exit(30, 0x3F8u64 << 16, 1, 5, 0, 0, &regs);
     check!(
         io.kind
@@ -4304,8 +4306,10 @@ fn smoke_vmx_payload_serial_hlt() -> TestResult {
     if RUNNING.swap(true, Ordering::AcqRel) {
         return TestResult::Skip("VMX payload already running on another CPU");
     }
+    // The field is never read directly: it sizes each static
+    // page to 4 KiB, and the pages are used through raw pointers.
     #[repr(align(4096))]
-    struct Page([u8; 4096]);
+    struct Page(#[allow(dead_code)] [u8; 4096]);
     static mut PAGES: [Page; 8] = [const { Page([0; 4096]) }; 8];
     let base = core::ptr::addr_of_mut!(PAGES) as *mut Page;
     let mut pages = [PinnedPage {

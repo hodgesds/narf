@@ -272,14 +272,14 @@ pub unsafe fn translate_kernel_va(va: u64) -> Option<u64> {
     if cr4 & CR4_LA57 != 0 {
         return None;
     }
-    Some(walk_page_tables(cr3, va, |entry_phys| {
+    walk_page_tables(cr3, va, |entry_phys| {
         // SAFETY: entry_phys is a page-table page reachable
         // through the direct map (offset published by narf-memory
         // before kernel tests run; identity before that, when the
         // kernel still runs on firmware/loader mappings where
         // phys is directly dereferenceable).
         unsafe { core::ptr::read_volatile(narf_lib::directmap::pv_ptr::<u64>(entry_phys)) }
-    })?)
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -1807,6 +1807,10 @@ impl Vcpu {
         }
         // SAFETY: VMCS current after exit.
         let read = |f: u32| -> Result<u64, VmxError> {
+            // SAFETY: VMCS current after exit (see above); `f` is
+            // always a valid VMCS field encoding from the call
+            // sites below, and a failed VMREAD is reported via
+            // the returned flags rather than faulting.
             let (value, flags) = unsafe { vmread(f) };
             if vmx_succeeded(flags) {
                 Ok(value)
@@ -1920,23 +1924,21 @@ impl Vcpu {
                     self.inject(inject_gp());
                     Flow::Resume
                 }
-                ExitKind::Other { basic }
-                    if matches!(
-                        basic,
+                ExitKind::Other {
+                    basic:
                         BasicExitReason::Vmclear
-                            | BasicExitReason::Vmlaunch
-                            | BasicExitReason::Vmptrld
-                            | BasicExitReason::Vmptrst
-                            | BasicExitReason::Vmread
-                            | BasicExitReason::Vmresume
-                            | BasicExitReason::Vmwrite
-                            | BasicExitReason::Vmxoff
-                            | BasicExitReason::Vmxon
-                            | BasicExitReason::Invept
-                            | BasicExitReason::Invvpid
-                            | BasicExitReason::Vmfunc
-                    ) =>
-                {
+                        | BasicExitReason::Vmlaunch
+                        | BasicExitReason::Vmptrld
+                        | BasicExitReason::Vmptrst
+                        | BasicExitReason::Vmread
+                        | BasicExitReason::Vmresume
+                        | BasicExitReason::Vmwrite
+                        | BasicExitReason::Vmxoff
+                        | BasicExitReason::Vmxon
+                        | BasicExitReason::Invept
+                        | BasicExitReason::Invvpid
+                        | BasicExitReason::Vmfunc,
+                } => {
                     // Nested VMX is off: guest VMX instructions
                     // see #UD, as on bare metal without VMX.
                     self.inject(inject_ud());
