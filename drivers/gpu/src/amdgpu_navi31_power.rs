@@ -420,6 +420,8 @@ pub(crate) async fn pp_dpm(clock: crate::amdgpu_pp_dpm::Clock) -> Result<String,
         Clock::Mclk => m.uclk_mhz,
         Clock::Fclk => m.fclk_current_mhz,
         Clock::Socclk => m.socclk_mhz,
+        Clock::Vclk => m.vclk_current_mhz,
+        Clock::Dclk => m.dclk_current_mhz,
     };
     Ok(crate::amdgpu_pp_dpm::format_levels(&levels, Some(current)))
 }

@@ -545,7 +545,22 @@ fn populate_card_node(
                 .unwrap_or_default()
         });
     }
-    {
+    if card.dpm_state().is_some() {
+        // Linux `power_dpm_state`: read-write, live on every open.
+        let show = card.clone();
+        let store = card.clone();
+        kobject_add_writable_attr(
+            &kobj,
+            "power_dpm_state",
+            move || format!("{}\n", show.dpm_state().unwrap_or_default()),
+            move |data: &[u8]| {
+                store.set_dpm_state(
+                    core::str::from_utf8(data)
+                        .map_err(|_| narf_filesystem::FsError::InvalidData)?,
+                )
+            },
+        );
+    } else {
         let ps = String::from(card.power_state());
         kobject_add_attr(&kobj, "power_dpm_state", move || format!("{}\n", ps));
     }

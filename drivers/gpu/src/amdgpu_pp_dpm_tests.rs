@@ -82,21 +82,55 @@ fn smoke_pp_dpm_resolve_pin_bounds_checks() -> TestResult {
 kernel_test_in!("drivers/gpu/pp_dpm", smoke_pp_dpm_resolve_pin_bounds_checks);
 
 fn smoke_pp_dpm_clock_names_and_ppclk_ids() -> TestResult {
-    // The PPCLK numbers are the shared SMU11/13/14 `PPCLK_e` indices;
-    // a wrong one would walk a different domain's table.
+    // The PPCLK numbers are the shared SMU11/13/14 `PPCLK_e` indices
+    // for the first four; VCLK_0/DCLK_0 (5/4) are SMU13/SMU14 only.
+    // A wrong one would walk a different domain's table.
     for (clock, name, ppclk) in [
         (Clock::Sclk, "pp_dpm_sclk", 0),
         (Clock::Mclk, "pp_dpm_mclk", 2),
         (Clock::Fclk, "pp_dpm_fclk", 3),
         (Clock::Socclk, "pp_dpm_socclk", 1),
+        (Clock::Vclk, "pp_dpm_vclk", 5),
+        (Clock::Dclk, "pp_dpm_dclk", 4),
     ] {
         if clock.name() != name || clock.ppclk() != ppclk || Clock::parse(name) != Some(clock) {
             return TestResult::Fail("clock name / PPCLK id mismatch");
         }
     }
-    if Clock::parse("pp_dpm_sclk\n").is_some() || Clock::parse("pp_dpm_vclk").is_some() {
+    if Clock::parse("pp_dpm_sclk\n").is_some() || Clock::parse("pp_dpm_pcie").is_some() {
         return TestResult::Fail("unknown names must not parse as a clock");
     }
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/pp_dpm", smoke_pp_dpm_clock_names_and_ppclk_ids);
+
+fn smoke_power_dpm_state_is_the_linux_user_state() -> TestResult {
+    // Linux `amdgpu_set_dpm_state` prefix-parses battery/balanced/
+    // performance and rejects the rest; the show reads the recorded
+    // state back. It is never a PCI D-state.
+    let saved = dpm_state();
+    for (text, want) in [
+        ("battery\n", DpmState::Battery),
+        ("balanced\n", DpmState::Balanced),
+        ("performance\n", DpmState::Performance),
+    ] {
+        if set_dpm_state(text).is_err() || dpm_state() != want || dpm_state().name() != text.trim()
+        {
+            return TestResult::Fail("power_dpm_state store/show mismatch");
+        }
+    }
+    for bad in ["", "D0\n", "auto\n", "batter\n"] {
+        if set_dpm_state(bad) != Err(FsError::InvalidData) {
+            return TestResult::Fail("a non-state power_dpm_state store must fail");
+        }
+    }
+    if dpm_state() != DpmState::Performance {
+        return TestResult::Fail("a rejected store must not move the state");
+    }
+    let _ = set_dpm_state(saved.name());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/pp_dpm",
+    smoke_power_dpm_state_is_the_linux_user_state
+);

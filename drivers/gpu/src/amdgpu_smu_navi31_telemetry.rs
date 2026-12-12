@@ -66,6 +66,8 @@ pub const THROTTLER_COUNT: usize = 22;
 const PPCLK_SOCCLK: usize = 1;
 const PPCLK_UCLK: usize = 2;
 const PPCLK_FCLK: usize = 3;
+const PPCLK_DCLK_0: usize = 4;
+const PPCLK_VCLK_0: usize = 5;
 const PPCLK_DCFCLK: usize = 11;
 const TEMP_EDGE: usize = 0;
 const TEMP_HOTSPOT: usize = 1;
@@ -189,6 +191,8 @@ pub struct Metrics {
     pub fclk_current_mhz: u32,
     pub socclk_mhz: u32,
     pub dcfclk_mhz: u32,
+    pub vclk_current_mhz: u32,
+    pub dclk_current_mhz: u32,
     /// Percent busy (`AverageGfxActivity`/`AverageUclkActivity`, and the
     /// hotter VCN engine).
     pub gfx_activity: u16,
@@ -252,6 +256,8 @@ impl Metrics {
             fclk_current_mhz: clock(PPCLK_FCLK),
             socclk_mhz: clock(PPCLK_SOCCLK),
             dcfclk_mhz: clock(PPCLK_DCFCLK),
+            vclk_current_mhz: clock(PPCLK_VCLK_0),
+            dclk_current_mhz: clock(PPCLK_DCLK_0),
             gfx_activity,
             mem_activity,
             vcn_activity: u16_at(b, VCN0_ACTIVITY).max(u16_at(b, VCN1_ACTIVITY)),

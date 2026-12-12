@@ -2495,6 +2495,12 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
     fn power_state(&self) -> &str {
         "D0"
     }
+    fn dpm_state(&self) -> Option<&'static str> {
+        Some(crate::amdgpu_pp_dpm::dpm_state().name())
+    }
+    fn set_dpm_state(&self, state: &str) -> Result<(), FsError> {
+        crate::amdgpu_pp_dpm::set_dpm_state(state)
+    }
     // Each native family reports its own last applied GFXCLK level.
     fn performance_level(&self) -> &'static str {
         if self.rdna4() {
@@ -2539,7 +2545,18 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
         crate::amdgpu_rdna2_power_controls::request_features(mask)
     }
     fn pp_dpm_names(&self) -> &'static [&'static str] {
-        if self.rdna2() || self.rdna3() || self.rdna4() {
+        if self.rdna3() || self.rdna4() {
+            // SMU13/SMU14 PPCLK_DCLK_0/VCLK_0 are grounded in Linux;
+            // SMU11's are not, so RDNA2 publishes no vclk/dclk.
+            &[
+                "pp_dpm_sclk",
+                "pp_dpm_mclk",
+                "pp_dpm_fclk",
+                "pp_dpm_socclk",
+                "pp_dpm_vclk",
+                "pp_dpm_dclk",
+            ]
+        } else if self.rdna2() {
             &["pp_dpm_sclk", "pp_dpm_mclk", "pp_dpm_fclk", "pp_dpm_socclk"]
         } else {
             &[]
