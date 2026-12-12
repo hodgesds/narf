@@ -3729,6 +3729,282 @@ fn smoke_vmx_caps_decode() -> TestResult {
 kernel_test_in!("arch/vmx", smoke_vmx_caps_decode);
 
 #[cfg(target_arch = "x86_64")]
+fn smoke_vmx_foundation_decode() -> TestResult {
+    use crate::x86_64::vmx::{
+        self, field, BasicExitReason, ControlCaps, ControlKind, CrAccessQualification, CrFixedBits,
+        EnableInputs, EnablePlan, EnableRefusal, EptViolationQualification, ExitReason,
+        FeatureControlState, IoQualification, MovDrQualification, RegionError, RegionHeader,
+        VmcsFieldEncoding, VmcsFieldType, VmcsFieldWidth, VmxBasic, VmxCapabilityMsrs,
+    };
+    macro_rules! check {
+        ($cond:expr, $msg:expr) => {
+            if !($cond) {
+                return TestResult::Fail($msg);
+            }
+        };
+    }
+    // CPUID + FEATURE_CONTROL states.
+    check!(vmx::cpuid_advertises_vmx(1 << 5), "VMX CPUID bit not seen");
+    check!(!vmx::cpuid_advertises_vmx(0), "VMX CPUID bit invented");
+    check!(
+        FeatureControlState::decode(0b101)
+            == FeatureControlState::LockedVmxEnabled {
+                vmxon_in_smx: false
+            },
+        "locked+enabled FEATURE_CONTROL misdecoded"
+    );
+    check!(
+        FeatureControlState::decode(0b001)
+            == FeatureControlState::LockedVmxDisabled {
+                vmxon_in_smx: false
+            },
+        "firmware-disabled FEATURE_CONTROL misdecoded"
+    );
+    check!(
+        FeatureControlState::decode(0b010).lock_with_vmx_enabled() == Some(0b111),
+        "unlock plan must preserve in-SMX bit and set lock+outside"
+    );
+    check!(
+        FeatureControlState::decode(0b101)
+            .lock_with_vmx_enabled()
+            .is_none(),
+        "locked FEATURE_CONTROL must not be rewritten"
+    );
+    // IA32_VMX_BASIC: revision 0x13, size 1280, memtype WB(6),
+    // dual-monitor + INS/OUTS info + true controls set.
+    let basic_raw =
+        0x13u64 | (1280u64 << 32) | (1u64 << 49) | (6u64 << 50) | (1u64 << 54) | (1u64 << 55);
+    let basic = VmxBasic::decode(basic_raw);
+    check!(
+        basic.revision_id == 0x13
+            && basic.vmcs_region_size == 1280
+            && basic.memory_type == vmx::VMCS_MEMORY_TYPE_WRITE_BACK
+            && basic.dual_monitor
+            && basic.ins_outs_exit_info
+            && basic.true_ctls
+            && !basic.physaddr_32bit
+            && basic.region_size_plausible(),
+        "IA32_VMX_BASIC misdecoded"
+    );
+    check!(
+        ControlKind::PinBased.msr(true) == vmx::MSR_IA32_VMX_TRUE_PINBASED_CTLS
+            && ControlKind::PinBased.msr(false) == vmx::MSR_IA32_VMX_PINBASED_CTLS
+            && ControlKind::SecondaryProcBased.msr(true)
+                == ControlKind::SecondaryProcBased.msr(false),
+        "TRUE/legacy control MSR selection wrong"
+    );
+    // Control caps: low half allowed-0, high half allowed-1.
+    // must-be-1 = bits 1,2,4 (pin default-1 class); may-be-1 adds 0,3,5,6,7.
+    let pin = ControlCaps::decode(0xFFu64 << 32 | !0x16u32 as u64);
+    check!(
+        pin.must_be_one == 0x16 && pin.may_be_one == 0xFF,
+        "control caps halves swapped"
+    );
+    check!(pin.adjust(0) == 0x16, "adjust must force must-be-1 bits");
+    check!(
+        pin.adjust(u32::MAX) == 0xFF,
+        "adjust must clear must-be-0 bits"
+    );
+    check!(
+        pin.allows(0x16) && !pin.allows(0) && !pin.allows(0x116),
+        "allows() wrong"
+    );
+    // Secondary features need primary activation too.
+    let caps = VmxCapabilityMsrs::from_raw(
+        basic_raw,
+        0,
+        ((vmx::proc_primary::ACTIVATE_SECONDARY_CONTROLS as u64) << 32) | u32::MAX as u64,
+        (((vmx::proc_secondary::ENABLE_EPT | vmx::proc_secondary::ENABLE_VPID) as u64) << 32)
+            | u32::MAX as u64,
+        0,
+        0,
+        // EPT/VPID cap: XO, walk-4, UC+WB, 2MiB+1GiB, INVEPT+A/D,
+        // single/all INVEPT, INVVPID + all four INVVPID types.
+        (1u64 << 0)
+            | (1u64 << 6)
+            | (1u64 << 8)
+            | (1u64 << 14)
+            | (1u64 << 16)
+            | (1u64 << 17)
+            | (1u64 << 20)
+            | (1u64 << 21)
+            | (1u64 << 25)
+            | (1u64 << 26)
+            | (1u64 << 32)
+            | (0xFu64 << 40),
+    );
+    check!(
+        caps.secondary_can_enable(vmx::proc_secondary::ENABLE_EPT)
+            && caps.secondary_can_enable(vmx::proc_secondary::ENABLE_VPID)
+            && !caps.secondary_can_enable(vmx::proc_secondary::UNRESTRICTED_GUEST),
+        "secondary control gating wrong"
+    );
+    check!(
+        caps.ept_vpid.execute_only_pages
+            && caps.ept_vpid.page_walk_length_4
+            && caps.ept_vpid.ept_memory_type_wb
+            && caps.ept_vpid.large_page_1gib
+            && caps.ept_vpid.ept_accessed_dirty
+            && caps.ept_vpid.invept_single_context
+            && !caps.ept_vpid.invept_individual_address
+            && caps.ept_vpid.invvpid_single_context_retain_globals,
+        "IA32_VMX_EPT_VPID_CAP misdecoded"
+    );
+    // VMCS field encodings round-trip and reject reserved shapes.
+    for (raw, ty, width) in [
+        (
+            field::VIRTUAL_PROCESSOR_ID,
+            VmcsFieldType::Control,
+            VmcsFieldWidth::Bits16,
+        ),
+        (
+            field::GUEST_CS_SELECTOR,
+            VmcsFieldType::GuestState,
+            VmcsFieldWidth::Bits16,
+        ),
+        (
+            field::HOST_RIP,
+            VmcsFieldType::HostState,
+            VmcsFieldWidth::Natural,
+        ),
+        (
+            field::VM_EXIT_REASON,
+            VmcsFieldType::ReadOnly,
+            VmcsFieldWidth::Bits32,
+        ),
+        (
+            field::EPT_POINTER,
+            VmcsFieldType::Control,
+            VmcsFieldWidth::Bits64,
+        ),
+        (
+            field::GUEST_RIP,
+            VmcsFieldType::GuestState,
+            VmcsFieldWidth::Natural,
+        ),
+    ] {
+        let enc = VmcsFieldEncoding::decode(raw);
+        check!(
+            enc.map(|e| (e.field_type, e.width, e.encode())) == Some((ty, width, raw)),
+            "VMCS field encoding round-trip failed"
+        );
+    }
+    check!(
+        VmcsFieldEncoding::decode(field::EPT_POINTER | 1).map(|e| e.access_high) == Some(true),
+        "64-bit high-access encoding rejected"
+    );
+    check!(
+        VmcsFieldEncoding::decode(field::GUEST_RIP | 1).is_none()
+            && VmcsFieldEncoding::decode(1 << 12).is_none()
+            && VmcsFieldEncoding::decode(1 << 15).is_none(),
+        "reserved VMCS encoding accepted"
+    );
+    // Region header + placement.
+    let header = RegionHeader::for_basic(basic);
+    check!(
+        header.first_dword() == 0x13
+            && RegionHeader::decode(0x8000_0013, 7)
+                == RegionHeader {
+                    revision_id: 0x13,
+                    shadow_vmcs: true,
+                    abort_indicator: 7
+                },
+        "VMCS region header misdecoded"
+    );
+    check!(
+        vmx::validate_region(basic, 0x10_0000, 4096).is_ok(),
+        "valid VMCS region refused"
+    );
+    check!(
+        vmx::validate_region(basic, 0x10_0001, 4096) == Err(RegionError::Misaligned)
+            && vmx::validate_region(basic, 0x10_0000, 512) == Err(RegionError::TooSmall),
+        "bad VMCS region placement accepted"
+    );
+    // Exit reasons + qualifications.
+    check!(
+        ExitReason::decode(48)
+            == ExitReason {
+                basic: BasicExitReason::EptViolation,
+                vm_entry_failure: false
+            }
+            && ExitReason::decode((1 << 31) | 33).vm_entry_failure
+            && BasicExitReason::decode(35) == BasicExitReason::Unknown(35),
+        "exit reason decode wrong"
+    );
+    // MOV from CR3 into RCX: cr=3, access_type=1 (MOV from CR),
+    // register=1 (RCX).
+    let cr = CrAccessQualification::decode(3 | (1 << 4) | (1 << 8));
+    check!(
+        cr.cr_number == 3 && cr.access_type == 1 && cr.register == 1,
+        "CR-access qualification misdecoded"
+    );
+    let dr = MovDrQualification::decode(7 | (1 << 4) | (2 << 8));
+    check!(
+        dr.dr_number == 7 && dr.from_dr && dr.register == 2,
+        "MOV-DR qualification wrong"
+    );
+    let io = IoQualification::decode(3 | (1 << 5) | (1 << 6) | (0x3F8u64 << 16));
+    check!(
+        io.access_size == 4 && io.immediate_port && io.input && io.port == 0x3F8,
+        "I/O qualification misdecoded"
+    );
+    let ept = EptViolationQualification::decode(0b1111_0101);
+    check!(
+        ept.read_access
+            && !ept.write_access
+            && ept.instruction_fetch
+            && ept.ept_writable
+            && ept.guest_linear_valid
+            && ept.linear_translation,
+        "EPT-violation qualification misdecoded"
+    );
+    // Enablement plan: fixed bits, VMXE, firmware refusal. No
+    // hardware state is touched by building a plan.
+    let fixed = CrFixedBits {
+        cr0_fixed0: (1 << 0) | (1 << 5) | (1u64 << 31),
+        cr0_fixed1: u64::MAX,
+        cr4_fixed0: 1 << 13,
+        cr4_fixed1: u64::MAX,
+    };
+    let inputs = EnableInputs {
+        cpuid_leaf1_ecx: 1 << 5,
+        feature_control_raw: 0b100,
+        basic,
+        fixed,
+        current_cr0: 0,
+        current_cr4: 0,
+        vmxon_region_phys: 0x20_0000,
+        vmxon_region_size: 4096,
+    };
+    let plan = EnablePlan::build(inputs);
+    check!(
+        plan.map(|p| (p.feature_control_write, p.planned_cr0, p.planned_cr4))
+            == Ok((Some(0b101), fixed.cr0_fixed0, vmx::CR4_VMXE)),
+        "enablement plan wrong"
+    );
+    check!(
+        EnablePlan::build(EnableInputs {
+            cpuid_leaf1_ecx: 0,
+            feature_control_raw: 0b101,
+            ..inputs
+        }) == Err(EnableRefusal::NotSupported)
+            && EnablePlan::build(EnableInputs {
+                feature_control_raw: 0b001,
+                ..inputs
+            }) == Err(EnableRefusal::FirmwareDisabled)
+            && EnablePlan::build(EnableInputs {
+                feature_control_raw: 0b101,
+                vmxon_region_phys: 0x20_0001,
+                ..inputs
+            }) == Err(EnableRefusal::BadVmxonRegion(RegionError::Misaligned)),
+        "enablement refusals wrong"
+    );
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/vmx", smoke_vmx_foundation_decode);
+
+#[cfg(target_arch = "x86_64")]
 fn smoke_svm_caps_decode() -> TestResult {
     use crate::x86_64::svm;
     let c = svm::caps();
