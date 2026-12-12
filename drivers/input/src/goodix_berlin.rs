@@ -1682,9 +1682,20 @@ pub mod tests {
         if power.ops() != POWER_ON_OPS {
             return TestResult::Fail("power-on op order wrong");
         }
+        // The mock captures every I2C write op, including the
+        // register-address write that precedes each read: dev-confirm
+        // write, dev-confirm read-back address, version address, then
+        // the IC-info address twice (length read + full read).
         let writes = bus.writes();
-        if writes.len() != 1 || writes[0] != dev_confirm_write() {
-            return TestResult::Fail("dev-confirm write bytes wrong");
+        let expect = [
+            dev_confirm_write(),
+            BERLIN_BOOTOPTION_ADDR.to_be_bytes().to_vec(),
+            GT9916_DATA.fw_version_info_addr.to_be_bytes().to_vec(),
+            GT9916_DATA.ic_info_addr.to_be_bytes().to_vec(),
+            GT9916_DATA.ic_info_addr.to_be_bytes().to_vec(),
+        ];
+        if writes != expect {
+            return TestResult::Fail("probe write sequence wrong");
         }
         TestResult::Pass
     }
@@ -2029,7 +2040,14 @@ pub mod tests {
         if !drain(&reader).is_empty() {
             return TestResult::Fail("zero-status IRQ reported events");
         }
-        if bus.writes().len() != writes_before {
+        // The event-head read itself captures one write op (the
+        // touch-data register address); a status clear would be a
+        // second write of address + 0x00. Exactly the read address
+        // and nothing else proves the status was left alone.
+        let writes = bus.writes();
+        if writes.len() != writes_before + 1
+            || writes.last() != Some(&FIXTURE_TOUCH_ADDR.to_be_bytes().to_vec())
+        {
             return TestResult::Fail("zero-status IRQ cleared status");
         }
         TestResult::Pass
