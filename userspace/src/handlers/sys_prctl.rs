@@ -496,6 +496,19 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
                 args.arg4,
             ));
         }
+        79 /* PR_RSEQ_SLICE_EXTENSION */ => {
+            // `kernel/sys.c`: arg4 and arg5 must be 0, then
+            // `rseq_slice_extension_prctl`, which a kernel without
+            // CONFIG_RSEQ_SLICE_EXTENSION answers -ENOTSUPP for every
+            // request. arm64 never has it (it needs GENERIC_ENTRY); NARF has
+            // the time-slice extension on neither architecture.
+            let errno = if args.arg3 != 0 || args.arg4 != 0 {
+                EINVAL
+            } else {
+                ENOTSUPP
+            };
+            ctx.set_return(errno_ret(errno));
+        }
         65 /* PR_SET_MDWE */ => {
             // `kernel/sys.c::prctl_set_mdwe`:
             //

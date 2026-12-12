@@ -922,6 +922,11 @@ pub enum AuxEntry { /* ... */ RseqFeatureSize(u64), RseqAlign(u64) }
   one CPU, the caller's included (a CPU id that is not online is a
   success), and otherwise interrupts every other online CPU; each runs
   `ipi_rseq` for its thread if it is in the caller's address space.
+- **Time-slice extension.** None, as with Linux's
+  `CONFIG_RSEQ_SLICE_EXTENSION=n` (default n; never on arm64): the
+  registration does not set `RSEQ_CS_FLAG_SLICE_EXT_AVAILABLE`,
+  `PR_RSEQ_SLICE_EXTENSION` is `EINVAL` with arg4 or arg5 set and
+  `ENOTSUPP` (524) otherwise, and `rseq_slice_yield` (471) is `ENOSYS`.
 - Linux shows no rseq field in `/proc/<pid>/status` or `sched`, nor does
   NARF.
 `SO_PEERSEC` and `SO_PEERPIDFD` report `ENOPROTOOPT` while NARF has no Linux

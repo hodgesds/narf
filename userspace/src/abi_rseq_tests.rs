@@ -476,3 +476,38 @@ fn smoke_abi_rseq_auxv_tags() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("syscall_abi/rseq", smoke_abi_rseq_auxv_tags);
+
+/// `PR_RSEQ_SLICE_EXTENSION` as a kernel without
+/// `CONFIG_RSEQ_SLICE_EXTENSION` answers it: `EINVAL` with arg4 or arg5 set,
+/// `ENOTSUPP` (524) for any request otherwise.
+fn smoke_abi_rseq_slice_extension_prctl() -> TestResult {
+    const PR_RSEQ_SLICE_EXTENSION: u64 = 79;
+    const ENOTSUPP: i64 = -524;
+    with_setup(|| {
+        let prctl = |a: [u64; 5]| {
+            call(
+                Syscall::Prctl.raw(),
+                SyscallArgs {
+                    arg0: a[0],
+                    arg1: a[1],
+                    arg2: a[2],
+                    arg3: a[3],
+                    arg4: a[4],
+                    ..Default::default()
+                },
+            )
+        };
+        for (get_set, arg3) in [(1, 0), (2, 1), (2, 0), (7, 0)] {
+            if prctl([PR_RSEQ_SLICE_EXTENSION, get_set, arg3, 0, 0]) != Some(ENOTSUPP) {
+                return Err("PR_RSEQ_SLICE_EXTENSION is ENOTSUPP without the extension");
+            }
+        }
+        if prctl([PR_RSEQ_SLICE_EXTENSION, 1, 0, 1, 0]) != Some(EINVAL)
+            || prctl([PR_RSEQ_SLICE_EXTENSION, 1, 0, 0, 1]) != Some(EINVAL)
+        {
+            return Err("PR_RSEQ_SLICE_EXTENSION with arg4 or arg5 is EINVAL");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/rseq", smoke_abi_rseq_slice_extension_prctl);
