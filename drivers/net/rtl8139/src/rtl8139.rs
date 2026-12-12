@@ -35,7 +35,7 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use alloc::sync::Arc;
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{alloc_coherent, alloc_coherent_masked, DmaBuffer};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -91,6 +91,13 @@ const RX_RING_BYTES: usize = 65536 + 16 + 1500;
 const TX_BUF_COUNT: usize = 4;
 const TX_BUF_BYTES: usize = 2048;
 
+/// Coherent DMA mask: RBSTART and TSAD0..3 are 32-bit registers
+/// with no high-dword companion, so the chip can only address the
+/// low 4 GiB (Linux 8139too has no `dma_set_mask` call and relies
+/// on the default 32-bit mask). Every buffer whose address the chip
+/// is given must lie below it.
+const RTL8139_DMA_MASK: u64 = 0xFFFF_FFFF;
+
 /// TX watchdog timeout (Linux `dev->watchdog_timeo` is 5 s by
 /// default, and e1000 / r8169 / tg3 use the same 5 s): a TX buffer
 /// posted longer ago than this with no TOK is a wedged ring, not
@@ -102,6 +109,8 @@ pub enum Rtl8139Error {
     BarMapFailed,
     ResetTimeout,
     QueueTooSmall,
+    /// No coherent DMA memory below `RTL8139_DMA_MASK` (4 GiB).
+    NoMemory,
     /// All four TX buffers are owned by the chip.
     TxBusy,
     /// Catch-all.
@@ -137,6 +146,28 @@ fn tx_stalled(posted_at: &[u64; TX_BUF_COUNT], now: u64, timeout: u64) -> bool {
     posted_at
         .iter()
         .any(|&posted| posted != 0 && now.saturating_sub(posted) > timeout)
+}
+
+/// Allocate a zeroed coherent DMA buffer the chip can address:
+/// every byte lies at or below [`RTL8139_DMA_MASK`] (Linux
+/// `dma_alloc_coherent` under the default 32-bit coherent mask).
+/// No such memory is `NoMemory`, failing probe — the old plain
+/// `alloc_coherent` could hand back a buffer above 4 GiB on a
+/// machine with RAM there (the default zone is then `Normal`), and
+/// the 32-bit register write silently truncated it, pointing the
+/// chip's DMA at unrelated memory.
+fn alloc_dma32(len: usize) -> Result<DmaBuffer, Rtl8139Error> {
+    alloc_coherent_masked(len, DomainId::DRIVER_0, RTL8139_DMA_MASK)
+        .map_err(|_| Rtl8139Error::NoMemory)
+}
+
+/// Low 32 bits of a buffer's bus address for RBSTART / TSADn. The
+/// buffer came from [`alloc_dma32`], so the high dword is zero and
+/// nothing is truncated.
+fn dma32_addr(buf: &DmaBuffer) -> u32 {
+    let addr = buf.dma_addr().raw();
+    debug_assert!(addr <= RTL8139_DMA_MASK, "rtl8139 DMA buffer above 4 GiB");
+    addr as u32
 }
 
 /// Software reset (bring-up steps 1–2): power on + take out of
@@ -180,12 +211,9 @@ fn program_rings(mmio: &MmioRegion, rx_ring: &DmaBuffer, tx_bufs: &[DmaBuffer; T
     // 5. Program RX buffer + TX descriptor base addresses.
     // SAFETY: identity-mapped MMIO.
     unsafe {
-        mmio.write32(REG_RBSTART, (rx_ring.dma_addr().raw() & 0xFFFF_FFFF) as u32);
+        mmio.write32(REG_RBSTART, dma32_addr(rx_ring));
         for (i, buf) in tx_bufs.iter().enumerate() {
-            mmio.write32(
-                REG_TSAD0 + (i as u64) * 4,
-                (buf.dma_addr().raw() & 0xFFFF_FFFF) as u32,
-            );
+            mmio.write32(REG_TSAD0 + (i as u64) * 4, dma32_addr(buf));
         }
     }
 
@@ -301,18 +329,15 @@ impl Rtl8139 {
             *b = unsafe { mmio.read8(REG_IDR0 + i as u64) };
         }
 
-        // 4. Allocate RX + TX buffers (alloc_coherent zero-fills).
-        let rx_ring = alloc_coherent(RX_RING_BYTES, DomainId::DRIVER_0)
-            .map_err(|_| Rtl8139Error::BarMapFailed)?;
+        // 4. Allocate RX + TX buffers below 4 GiB (RBSTART / TSADn
+        //    are 32-bit; see `alloc_dma32`, which zero-fills). No
+        //    such memory fails probe rather than truncating.
+        let rx_ring = alloc_dma32(RX_RING_BYTES)?;
         let tx_bufs: [DmaBuffer; TX_BUF_COUNT] = [
-            alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0)
-                .map_err(|_| Rtl8139Error::BarMapFailed)?,
-            alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0)
-                .map_err(|_| Rtl8139Error::BarMapFailed)?,
-            alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0)
-                .map_err(|_| Rtl8139Error::BarMapFailed)?,
-            alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0)
-                .map_err(|_| Rtl8139Error::BarMapFailed)?,
+            alloc_dma32(TX_BUF_BYTES)?,
+            alloc_dma32(TX_BUF_BYTES)?,
+            alloc_dma32(TX_BUF_BYTES)?,
+            alloc_dma32(TX_BUF_BYTES)?,
         ];
 
         // Bring-up steps 5–8: ring addresses + config + IRQ mask
@@ -973,6 +998,32 @@ mod tests {
     }
     kernel_test_in!("drivers/net/rtl8139", smoke_rtl8139_tx_stall_detection);
 
+    /// The RX ring and TX buffers bring-up allocates must sit wholly
+    /// below 4 GiB: RBSTART / TSADn are 32-bit, and the old plain
+    /// `alloc_coherent` could return a buffer above 4 GiB on a
+    /// machine with RAM there, which the register write truncated.
+    fn smoke_rtl8139_dma_buffers_below_4g() -> TestResult {
+        for len in [RX_RING_BYTES, TX_BUF_BYTES] {
+            let buf = match alloc_dma32(len) {
+                Ok(b) => b,
+                Err(_) => return TestResult::Fail("rtl8139 32-bit DMA allocation failed"),
+            };
+            let start = buf.dma_addr().raw();
+            let last = start + (buf.len() as u64 - 1);
+            if buf.len() < len {
+                return TestResult::Fail("rtl8139 DMA buffer shorter than requested");
+            }
+            if last > RTL8139_DMA_MASK {
+                return TestResult::Fail("rtl8139 DMA buffer extends above 4 GiB");
+            }
+            if u64::from(dma32_addr(&buf)) != start {
+                return TestResult::Fail("rtl8139 DMA register value truncated the address");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/rtl8139", smoke_rtl8139_dma_buffers_below_4g);
+
     /// Fake RTL8139 for the TX-timeout fixture: a 4 KiB MMIO
     /// backing page (registers top out at MSR 0x58) plus a
     /// sleep-pump that emulates the two hardware behaviours
@@ -1054,12 +1105,14 @@ mod tests {
                     csr.write32(REG_TSD0 + (i as u64) * 4, TSD_OWN);
                 }
             }
-            let rx_ring = alloc_coherent(RX_RING_BYTES, DomainId::DRIVER_0).unwrap();
+            // Rings below 4 GiB, as bring-up allocates them:
+            // recovery reprograms RBSTART / TSADn from these.
+            let rx_ring = alloc_dma32(RX_RING_BYTES).unwrap();
             let tx_bufs: [DmaBuffer; TX_BUF_COUNT] = [
-                alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0).unwrap(),
-                alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0).unwrap(),
-                alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0).unwrap(),
-                alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0).unwrap(),
+                alloc_dma32(TX_BUF_BYTES).unwrap(),
+                alloc_dma32(TX_BUF_BYTES).unwrap(),
+                alloc_dma32(TX_BUF_BYTES).unwrap(),
+                alloc_dma32(TX_BUF_BYTES).unwrap(),
             ];
             let (_rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
             let (tx_prod, _tx_cons) = channel::<Frame, TX_RING_N>();
