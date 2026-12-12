@@ -513,7 +513,7 @@ jobs:
           for arch in x86_64 aarch64; do
             case "$arch" in
               x86_64) want=18 ;;
-              aarch64) want=22 ;;
+              aarch64) want=23 ;;
             esac
             files=(release-modules/"$arch"/*.ko)
             [[ ${#files[@]} -eq $want ]] || {
@@ -531,8 +531,8 @@ jobs:
             done
           done
           staged=(assets/*.ko)
-          [[ ${#staged[@]} -eq 40 ]] || {
-            echo "expected 40 staged .ko assets (18 x86_64 + 22 aarch64), found ${#staged[@]}" >&2
+          [[ ${#staged[@]} -eq 41 ]] || {
+            echo "expected 41 staged .ko assets (18 x86_64 + 23 aarch64), found ${#staged[@]}" >&2
             exit 1
           }
       - name: Write consolidated package checksums

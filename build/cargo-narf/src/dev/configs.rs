@@ -1371,9 +1371,9 @@ mod tests {
     #[test]
     fn release_yml_publish_keeps_per_arch_ko_assets_distinct() {
         // Both arches build the same `.ko` file names (x86_64 18,
-        // aarch64 22 — `forcedeth`, `i40e`, `ixgbe` and `vmxnet3`
-        // are built in on x86_64), so the publish job must not merge
-        // `release-modules-x86_64` and
+        // aarch64 23 — `forcedeth`, `i40e`, `igb`, `ixgbe` and
+        // `vmxnet3` are built in on x86_64), so the publish job must
+        // not merge `release-modules-x86_64` and
         // `release-modules-aarch64` into one directory (the second
         // download overwrites the first and only one arch ships,
         // issue #3126). Pin the per-arch download dirs and the
@@ -1401,8 +1401,8 @@ mod tests {
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
         assert!(
-            stage.contains("-eq 40"),
-            "staging step must check 40 staged assets (18 x86_64 + 22 aarch64): {stage}"
+            stage.contains("-eq 41"),
+            "staging step must check 41 staged assets (18 x86_64 + 23 aarch64): {stage}"
         );
     }
 }
