@@ -138,14 +138,27 @@ kernel_test_in!(
 
 fn navi31_wakeup_accounting_counts_only_suspended_wakes() -> TestResult {
     let mut wake = WakeupAccounting::default();
-    if wake.wake_event(CardState::Active)
-        || wake.wakeup_count != 0
-        || !wake.wake_event(CardState::Suspending)
-        || wake.aborted_suspends != 1
-        || wake.wakeup_count != 0
-        || !wake.wake_event(CardState::RuntimeSuspended)
-        || wake.wakeup_count != 1
-    {
+    // Sequential checks: wake_event mutates the accounting, so each
+    // assertion must observe the state left by the preceding event.
+    if wake.wake_event(CardState::Active) {
+        return TestResult::Fail("navi31 wakeup accounting diverges");
+    }
+    if wake.wakeup_count != 0 {
+        return TestResult::Fail("navi31 wakeup accounting diverges");
+    }
+    if !wake.wake_event(CardState::Suspending) {
+        return TestResult::Fail("navi31 wakeup accounting diverges");
+    }
+    if wake.aborted_suspends != 1 {
+        return TestResult::Fail("navi31 wakeup accounting diverges");
+    }
+    if wake.wakeup_count != 0 {
+        return TestResult::Fail("navi31 wakeup accounting diverges");
+    }
+    if !wake.wake_event(CardState::RuntimeSuspended) {
+        return TestResult::Fail("navi31 wakeup accounting diverges");
+    }
+    if wake.wakeup_count != 1 {
         return TestResult::Fail("navi31 wakeup accounting diverges");
     }
     TestResult::Pass
