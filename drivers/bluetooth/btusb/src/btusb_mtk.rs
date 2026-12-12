@@ -522,13 +522,12 @@ pub(crate) async fn setup_mediatek(
     };
     // Name the failing phase: the transport error alone does not say
     // which setup step timed out (#2406).
-    let name = read_identity(&io, product_id).await.map_err(|error| {
+    let name = read_identity(&io, product_id).await.inspect_err(|error| {
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
             "  btusb-mtk: identity phase failed: {error:?}"
         );
-        error
     })?;
     let cap = btusb::firmware_cap(&name)
         .or_else(|| {
@@ -550,13 +549,12 @@ pub(crate) async fn setup_mediatek(
     let view = narf_firmware::view_of(&cap).map_err(|_| MtkError::FirmwareUnavailable)?;
     download_and_enable(&io, view.bytes)
         .await
-        .map_err(|error| {
+        .inspect_err(|error| {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,
                 "  btusb-mtk: download/enable phase failed: {error:?}"
             );
-            error
         })?;
     // WMT status/complete events may also be queued on the ordinary event
     // endpoint. Consume them before the generic HCI Reset conversation.
