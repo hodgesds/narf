@@ -213,12 +213,17 @@ pub struct Plan {
     pub docs_only: bool,
     /// Every non-doc changed file is compiled only into a dual-build
     /// crate's loadable `.ko` (see [`ModuleOnlyMap`]) and the run is not
-    /// forced full: only the module tests run — `build-module`, clippy on
-    /// the changed crates, and the `modules/e2e` kernel tests when a
-    /// changed crate is a kernel-test `.ko` fixture. Host tests,
-    /// packaging, boot-smoke, the smokes and the feature matrix skip.
+    /// forced full: only the touched modules' tests run — `build-module`
+    /// for the changed crates ([`Plan::module_crates`]), and the changed
+    /// fixture crates' own `modules/e2e/<name>` kernel tests. Host tests,
+    /// packaging, kernel-target clippy, boot-smoke, the smokes and the
+    /// feature matrix skip.
     /// Never true on nightly/manual/push runs (those force `full`).
     pub module_only: bool,
+    /// The crates whose `.ko` the `build-module` job builds: the changed
+    /// crates on a module-only run, empty (meaning every `.ko` it lists)
+    /// otherwise. Emitted as the `module_crates` output.
+    pub module_crates: BTreeSet<String>,
     pub reasons: Vec<String>,
     pub crates: BTreeSet<String>,
     pub changed_crates: BTreeSet<String>,
@@ -518,20 +523,24 @@ fn leaf_driver_tags(
     Some(tags)
 }
 
-/// The kernel-test subsystem that loads real driver `.ko` fixtures. A
-/// module-only change to a fixture crate runs exactly this subtree.
-const MODULE_E2E_TAG: &str = "modules/e2e";
+/// The kernel-test subtree that loads real driver `.ko` fixtures. A
+/// module-only change to a fixture crate runs that crate's own subsystems
+/// under it ([`ModuleOnlyMap::fixture_tests`]), or the whole subtree when
+/// a mapped subsystem selects no test.
+const MODULE_E2E_TAG: &str = crate::dev::MODULE_E2E_SUBSYSTEM;
 
 /// Source paths that only a loadable-module (`.ko`) build compiles, plus
-/// the dual-build crates the kernel-test image stages as `.ko` fixtures.
+/// the dual-build crates the kernel-test image stages as `.ko` fixtures
+/// and the kernel-test subsystems that load each one.
 ///
 /// A dual-build driver crate (`builtin` + `module` features) links into the
 /// kernel with `builtin`; its `#[cfg(feature = "module")] mod …;` files
 /// (`module_probe.rs`, `iface_module.rs`, `platform/kabi.rs`, …) only exist
 /// in the `.ko`. A change confined to those files cannot alter the kernel
-/// image, so it needs the module tests (the `build-module` job, the
-/// changed crate's clippy, and `modules/e2e` when the crate is a fixture)
-/// and none of the boot / kernel-test / smoke jobs. Built by
+/// image, so it needs only the module tests: the changed crates' `.ko`
+/// builds, and the changed fixture crates' own `modules/e2e/<name>`
+/// kernel tests — none of the boot / smoke jobs, and no kernel-target
+/// clippy (its `builtin` contexts never compile the changed files). Built by
 /// [`scan_module_only`]; `Default` is the empty map, which turns the
 /// module-only short-circuit off.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -541,8 +550,9 @@ pub struct ModuleOnlyMap {
     /// Repo-relative directories (no trailing slash) whose `.rs` files are
     /// all submodules of a module-only module.
     pub dirs: BTreeSet<String>,
-    /// Crates whose `.ko` the kernel-test image stages for `modules/e2e`.
-    pub fixture_crates: BTreeSet<String>,
+    /// Crates whose `.ko` the kernel-test image stages for `modules/e2e`,
+    /// each with the kernel-test subsystems whose smokes load it.
+    pub fixture_tests: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ModuleOnlyMap {
@@ -960,7 +970,7 @@ pub fn scan_module_only(
     root: &Path,
     crates: &[CrateInfo],
     dual_build: &BTreeSet<String>,
-    fixture_crates: &BTreeSet<String>,
+    fixture_tests: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<ModuleOnlyMap> {
     let exists = |rel: &str| root.join(rel).is_file();
     let mut gated_files: BTreeSet<String> = BTreeSet::new();
@@ -1039,7 +1049,7 @@ pub fn scan_module_only(
     }
 
     let mut map = ModuleOnlyMap {
-        fixture_crates: fixture_crates.clone(),
+        fixture_tests: fixture_tests.clone(),
         ..Default::default()
     };
     // A gated directory that is also a shared module's directory (the
@@ -1286,29 +1296,58 @@ pub fn plan_with_modules(
 
     // Module-only: every non-doc changed file is compiled only into a
     // dual-build crate's loadable `.ko` (`ModuleOnlyMap`), so the kernel
-    // image is byte-for-byte unaffected and only the module tests run:
-    // `build-module` (ungated by this plan), clippy on the changed crates
-    // (computed above), and the `modules/e2e` kernel tests when a changed
-    // crate is one of the `.ko` fixtures they load. Never on a full run —
-    // `!p.full` keeps push/nightly/manual, `ci-full`, infra and hub
-    // changes on the whole matrix.
+    // image is byte-for-byte unaffected and only the touched modules' tests
+    // run: `build-module` for the changed crates (`module_crates`), and the
+    // kernel tests that load a changed crate's `.ko` fixture — that
+    // fixture's own `modules/e2e/<name>` subsystems. Kernel-target clippy
+    // is dropped: it lints the `builtin` contexts, which never compile a
+    // module-only file, so its result cannot differ from main's. Never on
+    // a full run — `!p.full` keeps push/nightly/manual, `ci-full`, infra
+    // and hub changes on the whole matrix.
     let module_files: Vec<&String> = changed_files
         .iter()
         .filter(|f| !is_ignorable_path(f))
         .collect();
     let universe: BTreeSet<String> = tag_map.values().flatten().cloned().collect();
+    // The changed fixtures' kernel-test subsystems. A subsystem that
+    // selects no scanned test (a stale row) widens to all of
+    // `modules/e2e`, so a fixture is never left untested.
+    let fixture_subsystems: BTreeSet<String> = p
+        .changed_crates
+        .iter()
+        .filter_map(|c| module_map.fixture_tests.get(c))
+        .flatten()
+        .map(|t| {
+            if tag_selects_tests(t, &universe) {
+                t.clone()
+            } else {
+                MODULE_E2E_TAG.to_string()
+            }
+        })
+        .collect();
     let fixture_changed = p
         .changed_crates
         .iter()
-        .any(|c| module_map.fixture_crates.contains(c));
+        .any(|c| module_map.fixture_tests.contains_key(c));
     p.module_only = !p.full
         && !p.docs_only
         && !module_files.is_empty()
         && module_files.iter().all(|f| module_map.covers(f))
-        // A fixture change needs `modules/e2e`; if the scanned universe
-        // has no such tests, fall through to the normal closure.
+        // A fixture change needs its `modules/e2e` tests; if the scanned
+        // universe has none, fall through to the normal closure.
         && (!fixture_changed || tag_selects_tests(MODULE_E2E_TAG, &universe));
     if p.module_only {
+        // Collapse a subsystem whose parent is also selected: the guest
+        // prefix-matches, so the parent already runs it.
+        let subsystems: BTreeSet<String> = fixture_subsystems
+            .iter()
+            .filter(|t| {
+                !fixture_subsystems
+                    .iter()
+                    .any(|parent| *t != parent && t.starts_with(&format!("{parent}/")))
+            })
+            .cloned()
+            .collect();
         p.reasons.push(format!(
             "module-only change ({}) — module tests only{}",
             p.changed_crates
@@ -1317,12 +1356,18 @@ pub fn plan_with_modules(
                 .collect::<Vec<_>>()
                 .join(", "),
             if fixture_changed {
-                ", kernel-test narrowed to modules/e2e"
+                format!(
+                    ", kernel-test narrowed to {}",
+                    subsystems.iter().cloned().collect::<Vec<_>>().join(", ")
+                )
             } else {
-                ""
+                String::new()
             }
         ));
         p.crates = p.changed_crates.clone();
+        p.module_crates = p.changed_crates.clone();
+        p.clippy_crates.clear();
+        p.run_clippy = false;
         p.run_uefi = false;
         p.run_large_memory = false;
         p.run_xapic = false;
@@ -1335,9 +1380,11 @@ pub fn plan_with_modules(
         p.run_net_smoke = false;
         p.run_feature_matrix = false;
         p.run_kernel_test = fixture_changed;
-        if fixture_changed {
-            p.subsystems = BTreeSet::from([MODULE_E2E_TAG.to_string()]);
-        }
+        p.subsystems = if fixture_changed {
+            subsystems
+        } else {
+            BTreeSet::new()
+        };
         return p;
     }
 
@@ -1714,6 +1761,7 @@ fn extract_tags(text: &str, out: &mut BTreeSet<String>) -> Result<()> {
 fn plan_value(p: &Plan) -> serde_json::Value {
     serde_json::json!({
         "full": p.full, "docs_only": p.docs_only, "module_only": p.module_only,
+        "module_crates": p.module_crates,
         "reasons": p.reasons, "jobs": p.jobs(),
         "crates": p.crates, "changed_crates": p.changed_crates,
         "clippy_crates": p.clippy_crates, "host_clippy_crates": p.host_clippy_crates,
@@ -1753,6 +1801,20 @@ fn plan_to_github(p: &Plan) -> String {
                     .map(str::to_string)
                     .unwrap_or_else(|| v.to_string())
             )
+        })
+        .collect()
+}
+
+/// Every kernel-test `.ko` fixture crate with the subsystems whose smokes
+/// load it (`crate::dev::driver_module_fixture_tests`).
+fn shipped_fixture_tests() -> BTreeMap<String, BTreeSet<String>> {
+    crate::dev::kernel_test_driver_module_fixtures()
+        .map(|package| {
+            let tests = crate::dev::driver_module_fixture_tests(package)
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            (package.to_string(), tests)
         })
         .collect()
 }
@@ -1803,14 +1865,11 @@ pub fn affected_cmd(args: &AffectedArgs, root: &Path) -> Result<()> {
 
     // A module-only scan failure only loses the module-only short-circuit
     // (the empty map covers nothing), so it never under-selects.
-    let fixture_crates: BTreeSet<String> = crate::dev::kernel_test_driver_module_fixtures()
-        .map(String::from)
-        .collect();
     let module_map = match scan_module_only(
         root,
         &crates,
         &dual_build_crates(&metadata),
-        &fixture_crates,
+        &shipped_fixture_tests(),
     ) {
         Ok(map) => map,
         Err(e) => {
@@ -3080,8 +3139,10 @@ mod tests {
 
     // ── module-only short-circuit ─────────────────────────────────
 
-    /// Two dual-build driver crates under the frame: `fixture-drv` is a
-    /// kernel-test `.ko` fixture, `plain-drv` is not.
+    /// Three dual-build driver crates under the frame: `fixture-drv` is a
+    /// kernel-test `.ko` fixture loaded by `modules/e2e/wired`, `stale-drv`
+    /// a fixture whose mapped subsystem selects no test, `plain-drv` no
+    /// fixture.
     fn module_fixture() -> (
         Vec<CrateInfo>,
         BTreeMap<String, BTreeSet<String>>,
@@ -3092,7 +3153,12 @@ mod tests {
             ci("narf-modules", "modules", &["narf-lib"]),
             ci("fixture-drv", "drivers/fixture", &["narf-lib"]),
             ci("plain-drv", "drivers/plain", &["narf-lib"]),
-            ci("narf-drivers", "drivers", &["fixture-drv", "plain-drv"]),
+            ci("stale-drv", "drivers/stale", &["narf-lib"]),
+            ci(
+                "narf-drivers",
+                "drivers",
+                &["fixture-drv", "plain-drv", "stale-drv"],
+            ),
             ci("narf-frame", "frame", &["narf-drivers", "narf-modules"]),
         ];
         let mut tags = BTreeMap::new();
@@ -3107,11 +3173,21 @@ mod tests {
             files: strings(&[
                 "drivers/fixture/src/module_probe.rs",
                 "drivers/plain/src/module_probe.rs",
+                "drivers/stale/src/module_probe.rs",
             ]),
             dirs: strings(&["drivers/plain/src/module_probe"]),
-            fixture_crates: strings(&["fixture-drv"]),
+            fixture_tests: BTreeMap::from([
+                ("fixture-drv".to_string(), strings(&["modules/e2e/wired"])),
+                ("stale-drv".to_string(), strings(&["modules/e2e/gone"])),
+            ]),
         };
         (crates, tags, map)
+    }
+
+    fn fixture_map(rows: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
+        rows.iter()
+            .map(|(c, tests)| (c.to_string(), strings(tests)))
+            .collect()
     }
 
     fn module_plan(files: &[&str], event: &str, force_full: bool) -> Plan {
@@ -3147,7 +3223,9 @@ mod tests {
     #[test]
     fn module_only_change_runs_only_module_tests() {
         // A non-fixture crate's `.ko`-only file (and a file in that
-        // module's directory, plus docs): build-module + clippy only.
+        // module's directory, plus docs): that crate's `.ko` build only.
+        // Kernel-target clippy is dropped: its `builtin` contexts never
+        // compile the changed files.
         let p = module_plan(
             &[
                 "drivers/plain/src/module_probe.rs",
@@ -3161,14 +3239,13 @@ mod tests {
         assert!(only_module_jobs(&p));
         assert!(!p.run_kernel_test, "no kernel test loads plain-drv.ko");
         assert!(p.subsystems.is_empty());
-        assert_eq!(p.clippy_crates, strings(&["plain-drv"]));
+        assert!(!p.run_clippy && p.clippy_crates.is_empty());
         assert_eq!(p.crates, strings(&["plain-drv"]));
-        assert_eq!(
-            p.jobs(),
-            vec!["fmt".to_string(), "clippy-kernel".to_string()]
-        );
+        assert_eq!(p.module_crates, strings(&["plain-drv"]));
+        assert_eq!(p.jobs(), vec!["fmt".to_string()]);
 
-        // A kernel-test fixture crate: kernel-test narrowed to modules/e2e.
+        // A kernel-test fixture crate: only the subsystem that loads its
+        // `.ko`, not the rest of `modules/e2e`.
         let p = module_plan(
             &["drivers/fixture/src/module_probe.rs"],
             "pull_request",
@@ -3177,13 +3254,61 @@ mod tests {
         assert!(p.module_only);
         assert!(only_module_jobs(&p));
         assert!(p.run_kernel_test);
-        assert_eq!(p.subsystems, strings(&["modules/e2e"]));
-        assert!(!p.jobs().contains(&"host-tests".to_string()));
+        assert_eq!(p.subsystems, strings(&["modules/e2e/wired"]));
+        assert_eq!(p.module_crates, strings(&["fixture-drv"]));
+        assert_eq!(p.jobs(), vec!["fmt".to_string(), "kernel-test".to_string()]);
 
-        // The GitHub output carries the flag the workflow gates on.
+        // The GitHub outputs carry what the workflow gates on.
         let outputs = plan_to_github(&p);
         assert!(outputs.lines().any(|l| l == "module_only=true"));
-        assert!(outputs.lines().any(|l| l == "subsystems=modules/e2e"));
+        assert!(outputs.lines().any(|l| l == "subsystems=modules/e2e/wired"));
+        assert!(outputs
+            .lines()
+            .any(|l| l == r#"module_crates=["fixture-drv"]"#));
+        assert!(outputs.lines().any(|l| l == "run_clippy=false"));
+    }
+
+    #[test]
+    fn module_only_stale_fixture_subsystem_widens_to_all_module_e2e() {
+        // A fixture row whose subsystem selects no scanned test must not
+        // run nothing: it widens to the whole `modules/e2e` subtree.
+        let p = module_plan(
+            &["drivers/stale/src/module_probe.rs"],
+            "pull_request",
+            false,
+        );
+        assert!(p.module_only && p.run_kernel_test);
+        assert_eq!(p.subsystems, strings(&["modules/e2e"]));
+
+        // Beside a narrow one, the parent alone remains (it already
+        // prefix-selects the child).
+        let p = module_plan(
+            &[
+                "drivers/stale/src/module_probe.rs",
+                "drivers/fixture/src/module_probe.rs",
+            ],
+            "pull_request",
+            false,
+        );
+        assert!(p.module_only);
+        assert_eq!(p.subsystems, strings(&["modules/e2e"]));
+        assert_eq!(p.module_crates, strings(&["fixture-drv", "stale-drv"]));
+    }
+
+    #[test]
+    fn module_crates_is_empty_outside_module_only_runs() {
+        // An empty list is what tells `build-module` to build every `.ko`.
+        for files in [
+            &["drivers/plain/src/lib.rs"][..],
+            &["drivers/plain/README.md"][..],
+        ] {
+            let p = module_plan(files, "pull_request", false);
+            assert!(!p.module_only);
+            assert!(p.module_crates.is_empty());
+            assert!(plan_to_github(&p).lines().any(|l| l == "module_crates=[]"));
+        }
+        let p = module_plan(&["drivers/plain/src/module_probe.rs"], "push", false);
+        assert!(p.full && p.module_crates.is_empty());
     }
 
     #[test]
@@ -3411,7 +3536,13 @@ mod tests {
             ci("other", "other", &[]),
             ci("single", "single", &[]),
         ];
-        let map = scan_module_only(&root, &crates, &strings(&["drv"]), &strings(&["drv"])).unwrap();
+        let map = scan_module_only(
+            &root,
+            &crates,
+            &strings(&["drv"]),
+            &fixture_map(&[("drv", &["modules/e2e/drv"])]),
+        )
+        .unwrap();
         let _ = std::fs::remove_dir_all(&root);
 
         assert!(map.covers("drv/src/module_probe.rs"));
@@ -3432,7 +3563,10 @@ mod tests {
             "named by include! elsewhere"
         );
         assert!(!map.covers("single/src/m.rs"));
-        assert_eq!(map.fixture_crates, strings(&["drv"]));
+        assert_eq!(
+            map.fixture_tests,
+            fixture_map(&[("drv", &["modules/e2e/drv"])])
+        );
     }
 
     #[test]
@@ -3504,14 +3638,26 @@ mod tests {
         let metadata = load_metadata(&root).expect("metadata loads");
         let crates = workspace_crates(&metadata).expect("workspace loads");
         let dual = dual_build_crates(&metadata);
-        let fixtures: BTreeSet<String> = crate::dev::kernel_test_driver_module_fixtures()
-            .map(String::from)
-            .collect();
-        for f in &fixtures {
+        let fixtures = shipped_fixture_tests();
+        let (tag_map, _) = scan_test_tags(&root, &crates).expect("test tags scan");
+        let universe: BTreeSet<String> = tag_map.values().flatten().cloned().collect();
+        for (f, tests) in &fixtures {
             assert!(
                 dual.contains(f),
                 "kernel-test fixture {f} is not a dual-build crate"
             );
+            // Each fixture is narrowed to its own smokes, and each of those
+            // subsystems names real tests (else the planner widens it).
+            assert!(
+                !tests.contains(MODULE_E2E_TAG),
+                "fixture {f} has no DRIVER_MODULE_FIXTURE_TESTS row"
+            );
+            for t in tests {
+                assert!(
+                    tag_selects_tests(t, &universe),
+                    "fixture {f}'s subsystem {t} selects no kernel test"
+                );
+            }
         }
         let map = scan_module_only(&root, &crates, &dual, &fixtures).expect("scan succeeds");
         for f in [

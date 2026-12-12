@@ -5243,6 +5243,195 @@ pub(crate) fn kernel_test_driver_module_fixtures() -> impl Iterator<Item = &'sta
         .map(|(package, _, _)| *package)
 }
 
+/// The kernel-test subsystems whose smokes load each driver `.ko` fixture
+/// above: (package, subsystems). `cargo narf ci affected` runs only these
+/// for a module-only change to the package, and `run_boot` builds a
+/// fixture only when the boot's `test_subsystem=` filter can select one of
+/// them. A fixture with no row here falls back to all of
+/// [`MODULE_E2E_SUBSYSTEM`], so a new fixture is never under-tested; give
+/// it a row (and its smokes their own `modules/e2e/<name>` subsystem) to
+/// narrow it.
+const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
+    ("narf-drivers-net-e1000", &["modules/e2e/e1000"]),
+    ("narf-drivers-net-igc", &["modules/e2e/igc"]),
+    ("narf-drivers-gpu-intel", &["modules/e2e/intel-gpu"]),
+    ("narf-drivers-net-realtek", &["modules/e2e/wired"]),
+    ("narf-drivers-net-mlx4", &["modules/e2e/wired"]),
+    ("narf-drivers-net-aqc1xx", &["modules/e2e/aqc1xx"]),
+    ("narf-drivers-wireless-ath11k", &["modules/e2e/ath11k"]),
+    ("narf-drivers-wireless-mt76", &["modules/e2e/mt76"]),
+    ("narf-drivers-wireless-ath10k", &["modules/e2e/ath10k"]),
+    ("narf-drivers-wireless-ath9k", &["modules/e2e/ath9k"]),
+    ("narf-drivers-wireless-brcm", &["modules/e2e/brcmfmac"]),
+    ("narf-drivers-wireless-rtw", &["modules/e2e/rtw88"]),
+    ("narf-drivers-wireless-rtl", &["modules/e2e/rtl"]),
+    ("narf-drivers-wireless-iwlwifi", &["modules/e2e/iwlwifi"]),
+];
+
+/// The kernel-test subtree every driver `.ko` fixture smoke lives under.
+pub(crate) const MODULE_E2E_SUBSYSTEM: &str = "modules/e2e";
+
+/// The kernel-test subsystems whose smokes load `package`'s `.ko` fixture
+/// (see [`DRIVER_MODULE_FIXTURE_TESTS`]); all of [`MODULE_E2E_SUBSYSTEM`]
+/// when the package has no row.
+pub(crate) fn driver_module_fixture_tests(package: &str) -> &'static [&'static str] {
+    DRIVER_MODULE_FIXTURE_TESTS
+        .iter()
+        .find(|(p, _)| *p == package)
+        .map_or(&[MODULE_E2E_SUBSYSTEM], |(_, tests)| tests)
+}
+
+/// CI's module-only filter for `build build-module`: `CI_BUILD_MODULE_CRATES`
+/// is `cargo narf ci affected`'s `module_crates` output, a JSON array of
+/// the crates a module-only diff changed, or empty on every other run. The
+/// `build-module` job builds a fixed list of `.ko`s; with the filter set it
+/// builds only the ones the diff touched. Unset, empty or `[]` builds
+/// everything, so a missing output can only over-build.
+fn ci_build_module_selected(package: &str, filter: Option<&str>) -> Result<bool> {
+    let Some(filter) = filter.map(str::trim).filter(|f| !f.is_empty()) else {
+        return Ok(true);
+    };
+    let crates: Vec<String> = serde_json::from_str(filter)
+        .with_context(|| format!("CI_BUILD_MODULE_CRATES is not a JSON array: {filter:?}"))?;
+    Ok(crates.is_empty() || crates.iter().any(|c| c == package))
+}
+
+/// The include filters of the `test_subsystem=` entries on a QEMU append
+/// line (comma lists, merged); `None` when the line has none, which runs
+/// the whole suite.
+fn appended_test_subsystems(append: &str) -> Option<Vec<String>> {
+    let mut wanted: Option<Vec<String>> = None;
+    for word in append.split_whitespace() {
+        if let Some(list) = word.strip_prefix("test_subsystem=") {
+            wanted.get_or_insert_with(Vec::new).extend(
+                list.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+            );
+        }
+    }
+    wanted
+}
+
+/// True when a boot whose include filter is `wanted` (see
+/// [`appended_test_subsystems`]) can run a smoke under any of `tests`: a
+/// test subsystem and a filter overlap when either is the other or a
+/// `/`-boundary parent of it — the guest's prefix match one way, and a
+/// fallback fixture row (`modules/e2e`) under a narrower filter the other.
+/// No filter selects everything.
+fn fixture_selected(tests: &[&str], wanted: Option<&[String]>) -> bool {
+    let Some(wanted) = wanted else {
+        return true;
+    };
+    let under = |child: &str, parent: &str| {
+        child == parent
+            || (child.len() > parent.len()
+                && child.starts_with(parent)
+                && child.as_bytes()[parent.len()] == b'/')
+    };
+    tests
+        .iter()
+        .any(|t| wanted.iter().any(|w| under(t, w) || under(w, t)))
+}
+
+#[cfg(test)]
+mod driver_fixture_filter_tests {
+    use super::{
+        appended_test_subsystems, ci_build_module_selected, driver_module_fixture_tests,
+        fixture_selected, kernel_test_driver_module_fixtures, DRIVER_MODULE_FIXTURE_TESTS,
+        MODULE_E2E_SUBSYSTEM,
+    };
+
+    #[test]
+    fn every_fixture_row_names_a_fixture_under_module_e2e() {
+        let fixtures: Vec<&str> = kernel_test_driver_module_fixtures().collect();
+        for (package, tests) in DRIVER_MODULE_FIXTURE_TESTS {
+            assert!(fixtures.contains(package), "{package} is not a fixture");
+            assert!(!tests.is_empty(), "{package} lists no subsystem");
+            for t in *tests {
+                assert!(
+                    t.starts_with(&format!("{MODULE_E2E_SUBSYSTEM}/")),
+                    "{package}: {t} is not under {MODULE_E2E_SUBSYSTEM}"
+                );
+            }
+        }
+        // A fixture with no row falls back to the whole subtree.
+        assert_eq!(
+            driver_module_fixture_tests("not-a-fixture"),
+            &[MODULE_E2E_SUBSYSTEM]
+        );
+        assert_eq!(
+            driver_module_fixture_tests("narf-drivers-wireless-brcm"),
+            &["modules/e2e/brcmfmac"]
+        );
+    }
+
+    #[test]
+    fn append_line_filters_merge_and_ignore_excludes() {
+        assert_eq!(appended_test_subsystems(""), None);
+        assert_eq!(
+            appended_test_subsystems("console=ttyS0 test_subsystem_exclude=drivers/gpu"),
+            None
+        );
+        assert_eq!(
+            appended_test_subsystems("a=1 test_subsystem=modules/e2e/rtl,frame test_subsystem=net"),
+            Some(vec![
+                "modules/e2e/rtl".to_string(),
+                "frame".to_string(),
+                "net".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn fixtures_build_only_when_a_selected_test_can_load_them() {
+        let w = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let rtl = &["modules/e2e/rtl"][..];
+        // No filter: the whole suite, every fixture.
+        assert!(fixture_selected(rtl, None));
+        // The fixture's own subsystem, or any parent of it.
+        for f in [
+            &["modules/e2e/rtl"][..],
+            &["modules/e2e"],
+            &["modules"],
+            &["x", "modules/e2e"],
+        ] {
+            assert!(fixture_selected(rtl, Some(&w(f))), "{f:?}");
+        }
+        // Another driver's subsystem, a sibling prefix, or unrelated work.
+        for f in [
+            &["modules/e2e/rtw88"][..],
+            &["modules/e2e/rt"],
+            &["drivers/net"],
+            &["modules/kabi"],
+        ] {
+            assert!(!fixture_selected(rtl, Some(&w(f))), "{f:?}");
+        }
+        // A fallback row (whole subtree) under a narrower filter is kept:
+        // the narrow smokes may load it.
+        assert!(fixture_selected(
+            &[MODULE_E2E_SUBSYSTEM],
+            Some(&w(&["modules/e2e/wired"]))
+        ));
+        assert!(!fixture_selected(
+            &[MODULE_E2E_SUBSYSTEM],
+            Some(&w(&["drivers/gpu"]))
+        ));
+    }
+
+    #[test]
+    fn ci_build_module_filter_only_narrows_on_a_crate_list() {
+        let pkg = "narf-drivers-net-e1000";
+        for unset in [None, Some(""), Some("  "), Some("[]")] {
+            assert!(ci_build_module_selected(pkg, unset).unwrap(), "{unset:?}");
+        }
+        assert!(ci_build_module_selected(pkg, Some(r#"["narf-drivers-net-e1000"]"#)).unwrap());
+        assert!(!ci_build_module_selected(pkg, Some(r#"["narf-drivers-net-igc"]"#)).unwrap());
+        assert!(ci_build_module_selected(pkg, Some("narf-drivers-net-e1000")).is_err());
+    }
+}
+
 /// Build a dual-build driver crate as a loadable `.ko` (`--no-default-features
 /// --features module`) and return its bytes. Used to stage a real driver
 /// module into the guest for the loadable-driver e2e smoke.
@@ -7183,9 +7372,27 @@ fn run_boot(args: &BuildArgs, gate_exit: bool, timeout_secs: u64) -> Result<Boot
             Ok(bytes) => fixtures.push(("lib/modules/narf_module_rt_smoke.ko".into(), bytes)),
             Err(e) => println!("cargo narf: runtime smoke module unavailable ({e})"),
         }
+        // A driver fixture is built only when this boot's `test_subsystem=`
+        // filter can run a smoke that loads it (`DRIVER_MODULE_FIXTURE_TESTS`):
+        // each is a whole driver crate built for the module target, so a
+        // scoped run (a split group, a module-only PR's `modules/e2e/<name>`)
+        // skips the ones it never loads.
+        let wanted = std::env::var("XTASK_QEMU_APPEND")
+            .ok()
+            .and_then(|append| appended_test_subsystems(&append));
+        let needed = |package: &str, what: &str| {
+            let needed = fixture_selected(driver_module_fixture_tests(package), wanted.as_deref());
+            if !needed {
+                println!("cargo narf: {what} driver module not built (no selected test loads it)");
+            }
+            needed
+        };
         // Real dual-build driver `.ko`s for the loadable-driver e2e smokes
         // (`modules/e2e`), staged uncompressed (`RAW_DRIVER_MODULE_FIXTURES`).
         for (package, guest, what) in RAW_DRIVER_MODULE_FIXTURES {
+            if !needed(package, what) {
+                continue;
+            }
             match build_module_fixture(package, args.arch, &root) {
                 Ok(bytes) if !fixtures.iter().any(|(name, _)| name == guest) => {
                     fixtures.push(((*guest).into(), bytes));
@@ -7200,6 +7407,9 @@ fn run_boot(args: &BuildArgs, gate_exit: bool, timeout_secs: u64) -> Result<Boot
         // (a quarter to a half of the raw size); the smokes decompress before
         // stamping the ABI hash (`stamp_fixture_abi`).
         for (package, guest, what) in COMPRESSED_DRIVER_MODULE_FIXTURES {
+            if !needed(package, what) {
+                continue;
+            }
             match build_compressed_module_fixture(package, args.arch, &root) {
                 Ok(bytes) => {
                     fixtures.push((format!("lib/modules/test-fixtures/{guest}.ko.lz4"), bytes))
@@ -17670,6 +17880,16 @@ fn run_flat(cmd: Cmd) -> Result<()> {
         }
         Cmd::EfiImage(args) => efi_image::run(&args),
         Cmd::BuildModule(args) => {
+            if !ci_build_module_selected(
+                &args.package,
+                std::env::var("CI_BUILD_MODULE_CRATES").ok().as_deref(),
+            )? {
+                println!(
+                    "cargo narf build build-module: skipping {} (not changed by this module-only diff)",
+                    args.package
+                );
+                return Ok(());
+            }
             build_module(&args, &workspace_root()?)?;
             Ok(())
         }
