@@ -1120,6 +1120,14 @@ impl RtlNic {
             );
         }
         compiler_fence(Ordering::SeqCst);
+        // Post time for the watchdog (see `tx_stalled`), stamped under
+        // `tx_head` and before OWN is published: once the chip can see
+        // the descriptor it may complete it at once, and `reap_tx`
+        // (which clears the stamp under the same lock) must find the
+        // stamp already there. Stamped after the unlock, a reap that
+        // ran in between would leave a stale stamp on an idle slot and
+        // the watchdog would fire a false TX timeout 5 s later.
+        self.tx_posted_at.lock()[slot] = narf_time::now_cycles();
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
@@ -1131,8 +1139,6 @@ impl RtlNic {
         head_g.cur = head_g.cur.wrapping_add(1);
         let avail = RING_LEN - head_g.in_flight();
         drop(head_g);
-        // Post time for the watchdog (see `tx_stalled`).
-        self.tx_posted_at.lock()[slot] = narf_time::now_cycles();
         // `door_bell || stop_queue` (r8169_main.c:4608-4614): ring unless
         // the producer has more of the same burst coming, and always
         // when the ring is about to stop accepting posts.
