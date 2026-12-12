@@ -1731,38 +1731,46 @@ impl Hardware {
 
     /// Change the MTU (issue #802). Validates via the pure policy
     /// module first (EINVAL 22 outside 68..=9706), no-ops when the
-    /// MTU is unchanged, otherwise rewrites every queue's RX
-    /// context `rxmax` — disable → rewrite → enable per queue,
-    /// mirroring the bring-up configure/enable sequence — and then
+    /// MTU is unchanged, otherwise restarts every queue pair around
+    /// the new RX context `rxmax` — stop, clear the rings, rewrite
+    /// the contexts, enable (`QueuePair::restart_with_rx_frame`,
+    /// Linux `i40e_change_mtu` → `i40e_vsi_reinit_locked`) — and then
     /// stores the new MTU. The RX/TX pools are fixed at the
-    /// max-frame size, so no reallocation is needed. A queue whose
-    /// enable never reflects is EIO; the stored MTU is untouched
-    /// on any failure, so the next `set_mtu` retries the whole
-    /// program (and the recovery pump owns a wedged device).
+    /// max-frame size, so no reallocation is needed; packets still
+    /// queued for TX are dropped, as in Linux's down/up. A queue
+    /// that does not stop or restart leaves its pair in an unknown
+    /// state, so that fails the PF into the recovery pump (which
+    /// rebuilds every queue and keeps the stored per-queue limit)
+    /// and returns EIO; the stored MTU is untouched on any failure,
+    /// so the next `set_mtu` retries the whole program.
     pub fn set_mtu(&self, mtu: u32) -> Result<(), i32> {
         let program = mtu::mtu_transition(mtu).map_err(|e| e.0)?;
         if program.mtu == *self.mtu.lock() {
             return Ok(());
         }
-        // SAFETY: `self.csr` is this PF's mapped CSR window and the
-        // HMC backing page is published (same assertion as
-        // bring-up's configure/enable sequence).
-        unsafe {
-            for (index, queue) in self.queues.iter().enumerate() {
-                let mut pair = queue.lock();
-                pair.disable(&self.csr, self.base_queue);
-                if let Err(e) =
-                    pair.reconfigure_rx_frame(&self.hmc, index as u32, program.rx_frame as u16)
-                {
-                    // Best-effort re-enable so the queue is not left
-                    // disabled; the stored MTU is untouched below.
-                    let _ = pair.enable(&self.csr, self.base_queue);
-                    return Err(match e {
-                        I40eError::BadQueueIndex => 22, // EINVAL
-                        _ => 5,                         // EIO
-                    });
-                }
-                pair.enable(&self.csr, self.base_queue).map_err(|_| 5i32)?;
+        for (index, queue) in self.queues.iter().enumerate() {
+            let mut pair = queue.lock();
+            // SAFETY: `self.csr` is this PF's mapped CSR window, the
+            // HMC backing page is published, and these are the
+            // arguments bring-up's configure/enable sequence used.
+            let restarted = unsafe {
+                pair.restart_with_rx_frame(
+                    &self.csr,
+                    &self.hmc,
+                    index as u32,
+                    self.pf_id,
+                    self.vsi.qs_handle_0,
+                    self.base_queue,
+                    program.rx_frame as u16,
+                )
+            };
+            if let Err(e) = restarted {
+                drop(pair);
+                self.irq().fail();
+                return Err(match e {
+                    I40eError::BadQueueIndex => 22, // EINVAL
+                    _ => 5,                         // EIO
+                });
             }
         }
         *self.mtu.lock() = program.mtu;

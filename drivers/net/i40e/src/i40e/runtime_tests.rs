@@ -678,3 +678,71 @@ fn smoke_i40e_link_sample_media() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/i40e", smoke_i40e_link_sample_media);
+
+/// An MTU change restarts the rings, as Linux `i40e_change_mtu` →
+/// `i40e_vsi_reinit_locked` does (down cleans both rings to slot 0,
+/// up writes fresh contexts). Re-enabling the queues puts the device
+/// back at descriptor 0 (`QTX_HEAD = 0`, RX context head 0), so the
+/// software cursors and descriptors must start there too.
+fn smoke_i40e_set_mtu_restarts_rings() -> TestResult {
+    let mut fixture = Fixture::new(1, I40E_DEV_SFP_XL710);
+    let hw = fixture.hardware.as_mut().unwrap();
+    if hw.initialize(false).is_err() {
+        return TestResult::Fail("model PF initialization failed");
+    }
+    // Move both rings off slot 0: one TX submit, one RX completion.
+    let frame = crate::i40e::tests::tcp_packet(false, 16);
+    if hw.transmit(&frame).is_err() {
+        return TestResult::Fail("model PF refused a frame");
+    }
+    ring::runtime_tests::inject_rx(&hw.queues[0].lock(), &frame);
+    if hw.receive().is_none() {
+        return TestResult::Fail("model PF lost the injected frame");
+    }
+    let (posted, _, rx_next, _) = ring::runtime_tests::cursors(&hw.queues[0].lock());
+    if posted == 0 || rx_next != 1 {
+        return TestResult::Fail("fixture did not move the ring cursors");
+    }
+
+    if hw.set_mtu(9000).is_err() {
+        return TestResult::Fail("model PF refused MTU 9000");
+    }
+    let queue = hw.queues[0].lock();
+    let (tx_next, tx_clean, rx_next, rx_max) = ring::runtime_tests::cursors(&queue);
+    if (tx_next, tx_clean, rx_next) != (0, 0, 0) {
+        return TestResult::Fail("MTU change left the ring cursors off the device's slot 0");
+    }
+    if rx_max != 9022 {
+        return TestResult::Fail("MTU change did not move rxmax to MTU + 22");
+    }
+    let (addr, status, buffer) = ring::runtime_tests::rx_descriptor(&queue, 0);
+    if addr != buffer || status != 0 {
+        return TestResult::Fail("MTU change did not re-arm the completed RX slot");
+    }
+    drop(queue);
+    // SAFETY: fixture-owned MMIO; queue 0 registers.
+    let (tx_tail, rx_tail, tx_ena, rx_ena) = unsafe {
+        (
+            hw.csr.read32(ring::reg_qtx_tail(0)),
+            hw.csr.read32(ring::reg_qrx_tail(0)),
+            hw.csr.read32(ring::reg_qtx_ena(0)),
+            hw.csr.read32(ring::reg_qrx_ena(0)),
+        )
+    };
+    if tx_tail != 0 || rx_tail != ring::RX_TAIL_INIT as u32 || tx_ena != 5 || rx_ena != 5 {
+        return TestResult::Fail("MTU change did not restart the queues from slot 0");
+    }
+    if *hw.mtu.lock() != 9000 || hw.irq().failed() {
+        return TestResult::Fail("MTU change did not complete cleanly");
+    }
+    // The next frame is posted at slot 0, where the device now is.
+    if hw.transmit(&frame).is_err() {
+        return TestResult::Fail("model PF refused a frame after the MTU change");
+    }
+    // SAFETY: fixture-owned MMIO; queue 0 tail register.
+    if unsafe { hw.csr.read32(ring::reg_qtx_tail(0)) } != posted as u32 {
+        return TestResult::Fail("post-MTU TX did not start at slot 0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/i40e", smoke_i40e_set_mtu_restarts_rings);

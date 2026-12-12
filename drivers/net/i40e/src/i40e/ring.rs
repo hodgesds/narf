@@ -75,8 +75,8 @@ pub const DESC_BYTES: u64 = 16;
 pub const RING_BYTES: u64 = RING_LEN as u64 * DESC_BYTES + DESC_BYTES;
 /// RX buffer size per descriptor. Fixed at the family's max frame
 /// (issue #802): 9728 covers the 9728-byte max RX frame, so an MTU
-/// change never reallocates — it only rewrites the RX context's
-/// `rxmax`.
+/// change never reallocates — it only restarts the rings around a
+/// new RX context `rxmax`.
 pub const RX_BUF_BYTES: usize = super::mtu::RX_BUF_BYTES;
 /// Normal MTU TX copy-buffer size. Frames larger than this use the bounded
 /// large/TSO cache below. Fixed at the family's max frame (issue
@@ -361,7 +361,7 @@ pub struct QueuePair {
     rx_bufs: alloc::vec::Vec<DmaBuffer>,
     /// Largest frame the RX queue accepts (`rxmax` in the queue
     /// context), issue #802. Probe default `RX_MAX_FRAME` (1522);
-    /// `set_mtu` moves it via `reconfigure_rx_frame`, and
+    /// `set_mtu` moves it via `restart_with_rx_frame`, and
     /// `configure` re-applies it — so a recovery rebuild preserves
     /// the programmed MTU instead of shrinking back to 1500.
     rx_max_frame: u16,
@@ -569,30 +569,72 @@ impl QueuePair {
         Ok(())
     }
 
-    /// Rewrite only the RX queue context's `rxmax` (issue #802).
-    /// The caller disables the queue first (contexts may only be
-    /// rewritten while disabled) and re-enables after. `buf_bytes`
-    /// is unchanged — the pools are fixed at the max-frame size —
-    /// so only the acceptance limit moves. Stores the new limit in
-    /// `rx_max_frame` on success, so `configure` (bring-up and
-    /// recovery rebuild) and the RX drains keep following it. No
-    /// CSR access is needed: the context lives in the HMC backing
-    /// the device re-reads on enable.
-    pub fn reconfigure_rx_frame(
+    /// Restart both rings around a new RX frame limit (`rxmax`,
+    /// issue #802), as an MTU change must. Linux `i40e_change_mtu`
+    /// runs `i40e_vsi_reinit_locked`: `i40e_down` stops the rings and
+    /// `i40e_clean_tx_ring` / `i40e_clean_rx_ring` drop in-flight
+    /// buffers, clear the descriptors and zero `next_to_use` /
+    /// `next_to_clean`; `i40e_up` then writes fresh queue contexts
+    /// (`i40e_configure_tx_ring` / `i40e_configure_rx_ring`, head 0,
+    /// tails 0) and re-enables. Re-enabling with the old software
+    /// cursors instead would start the device at descriptor 0
+    /// (`enable` writes `QTX_HEAD = 0`, a fresh RX context has head 0)
+    /// while software kept posting and polling at its old slots:
+    /// already-sent TX descriptors go out again and the head
+    /// write-back trips `InvalidTxHead`, and RX waits on a slot the
+    /// device does not reach until it laps the ring.
+    ///
+    /// Sequence: disable both queues and confirm `QENA_STAT` dropped
+    /// (only then has the device stopped DMA on this pair), reset the
+    /// rings (`reset_after_quiesce`), rewrite both contexts with the
+    /// new limit (`configure`), enable. `rx_max_frame` moves only if
+    /// the contexts were written. Returns the number of submitted TX
+    /// packets whose completion the restart discarded. On `Err` the
+    /// pair may be left disabled; the caller fails the PF into the
+    /// recovery pump, which rebuilds every queue.
+    ///
+    /// # Safety
+    /// `csr` must be this PF's mapped BAR0, `hmc` its published HMC,
+    /// and `queue_index` / `pf_id` / `rdylist` / `base_queue` the
+    /// values bring-up configured this pair with.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn restart_with_rx_frame(
         &mut self,
+        csr: &MmioRegion,
         hmc: &LanHmc,
         queue_index: u32,
+        pf_id: u8,
+        rdylist: u16,
+        base_queue: u16,
         max_frame: u16,
-    ) -> Result<(), I40eError> {
-        let rx_ctx = pack_rx_context(RxQueueContext {
-            ring_phys: self.rx_ring_phys(),
-            qlen: RING_LEN,
-            buf_bytes: RX_BUF_BYTES as u16,
-            max_frame,
-        });
-        hmc.set_rx_context(queue_index, &rx_ctx)?;
-        self.rx_max_frame = max_frame;
-        Ok(())
+    ) -> Result<u64, I40eError> {
+        // SAFETY: caller-asserted mapped CSR window.
+        let (rx_ena, tx_ena) = unsafe {
+            self.disable(csr, base_queue);
+            (
+                csr.read32(reg_qrx_ena(self.pf_q)),
+                csr.read32(reg_qtx_ena(self.pf_q)),
+            )
+        };
+        if rx_ena & QENA_STAT != 0 {
+            return Err(I40eError::RxQueueEnableTimeout);
+        }
+        if tx_ena & QENA_STAT != 0 {
+            return Err(I40eError::TxQueueEnableTimeout);
+        }
+        // SAFETY: both queues of this pair report disabled, so the
+        // device no longer DMAs to or from its rings or buffers; the
+        // caller holds the pair's lock.
+        let dropped = unsafe { self.reset_after_quiesce() };
+        let old = core::mem::replace(&mut self.rx_max_frame, max_frame);
+        // SAFETY: caller-asserted CSR window, HMC and configuration.
+        if let Err(e) = unsafe { self.configure(csr, hmc, queue_index, pf_id, rdylist) } {
+            self.rx_max_frame = old;
+            return Err(e);
+        }
+        // SAFETY: caller-asserted mapped CSR window.
+        unsafe { self.enable(csr, base_queue)? };
+        Ok(dropped)
     }
 
     /// Enable both queues and wait for the device to acknowledge.
@@ -1132,6 +1174,29 @@ pub(super) mod runtime_tests {
                         .tx_ring
                         .cpu_ptr_at::<u64>(slot as u64 * DESC_BYTES + 8),
                 ),
+            )
+        }
+    }
+
+    /// `(tx_next, tx_clean, rx_next, rx_max_frame)` of a pair.
+    pub(in crate::i40e) fn cursors(queue: &QueuePair) -> (u16, u16, u16, u16) {
+        (
+            queue.tx_next,
+            queue.tx_clean,
+            queue.rx_next,
+            queue.rx_max_frame,
+        )
+    }
+
+    /// RX descriptor `slot` as `(qword0, qword1, buffer DMA address)`.
+    pub(in crate::i40e) fn rx_descriptor(queue: &QueuePair, slot: u16) -> (u64, u64, u64) {
+        let off = slot as u64 * DESC_BYTES;
+        // SAFETY: test slot bounded by RING_LEN.
+        unsafe {
+            (
+                core::ptr::read_volatile(queue.rx_ring.cpu_ptr_at::<u64>(off)),
+                core::ptr::read_volatile(queue.rx_ring.cpu_ptr_at::<u64>(off + 8)),
+                queue.rx_bufs[slot as usize].dma_addr().raw(),
             )
         }
     }
