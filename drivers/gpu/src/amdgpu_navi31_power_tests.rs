@@ -133,3 +133,35 @@ kernel_test_in!(
     "drivers/gpu/navi31-power",
     rdna3_dispatch_has_pp_dpm_controls
 );
+
+/// `pp_features` renders Linux's header plus the SMU13.0.0 map, and a
+/// write may only restate the running mask.
+fn navi31_pp_features_format_and_validate() -> TestResult {
+    let running = (1u64 << 1) | (1 << 24) | (1 << 47);
+    let text = format_features(running);
+    if !text.starts_with("features high: 0x00008000 low: 0x01000002\n") {
+        return TestResult::Fail("pp_features header");
+    }
+    if !text.contains("01. DPM_GFXCLK") || !text.contains("( 1) : enabled") {
+        return TestResult::Fail("pp_features enabled row");
+    }
+    if !text.contains("19. GFXOFF") || !text.contains("(19) : disabled") {
+        return TestResult::Fail("pp_features disabled row");
+    }
+    if text.lines().count() != 52 {
+        return TestResult::Fail("pp_features row count");
+    }
+    if validate_feature_mask(running, running).is_err()
+        || validate_feature_mask(running | (1 << 19), running)
+            != Err(FsError::OperationNotPermitted)
+        || validate_feature_mask(running & !(1 << 24), running)
+            != Err(FsError::OperationNotPermitted)
+    {
+        return TestResult::Fail("pp_features write validation");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi31-power",
+    navi31_pp_features_format_and_validate
+);

@@ -2519,8 +2519,15 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
         }
     }
     fn pp_features(&self) -> Option<String> {
-        self.rdna2()
-            .then(crate::amdgpu_rdna2_power_controls::features)
+        if self.rdna2() {
+            Some(crate::amdgpu_rdna2_power_controls::features())
+        } else if self.rdna3() {
+            // SMU13 running mask; empty until the ColdBoot SMU stage
+            // installs the owner (Navi32/33 skeleton included).
+            Some(crate::amdgpu_navi31_power::features())
+        } else {
+            None
+        }
     }
     fn power_profiles(&self) -> Option<String> {
         self.rdna4().then(crate::amdgpu_navi48_power::profiles)
@@ -2533,10 +2540,13 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
         }
     }
     fn set_pp_features(&self, mask: &str) -> Result<(), FsError> {
-        if !self.rdna2() {
-            return Err(FsError::Unsupported);
+        if self.rdna2() {
+            crate::amdgpu_rdna2_power_controls::request_features(mask)
+        } else if self.rdna3() {
+            crate::amdgpu_navi31_power::request_features(mask)
+        } else {
+            Err(FsError::Unsupported)
         }
-        crate::amdgpu_rdna2_power_controls::request_features(mask)
     }
     fn pp_dpm_names(&self) -> &'static [&'static str] {
         if self.rdna2() || self.rdna3() || self.rdna4() {
