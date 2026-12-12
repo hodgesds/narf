@@ -105,7 +105,7 @@ pub(crate) fn ring(
 ) -> Result<([u32; 256], usize), Error> {
     let mut words = [0; 256];
     let mut b = Pm4Builder::new(&mut words);
-    let build = (|| {
+    let build: Result<usize, crate::amdgpu_pm4::Pm4Error> = (|| {
         if graphics {
             b.context_control(0x8101_8003, 0)?;
         }
