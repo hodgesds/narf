@@ -978,6 +978,7 @@ impl<I: Io> Engine<I> {
             } else {
                 None
             };
+            let live = gfx_fallback.is_none() && memory_fallback.is_none();
             let gfx_peak = self.pstate_max(0, gfx_fallback).await?;
             let memory_peak = self.pstate_max(2, memory_fallback).await?;
             // sienna_cichlid_populate_umd_state_clk; *_UMD_PSTATE_PROFILING_*
@@ -988,12 +989,15 @@ impl<I: Io> Engine<I> {
                 (11, 0, 13) => (2200, 1000),
                 _ => return Err(Error::Unsupported),
             };
-            Ok(crate::amdgpu_info_stats::Pstates {
-                gfx_standard,
-                memory_standard,
-                gfx_peak,
-                memory_peak,
-            })
+            Ok((
+                crate::amdgpu_info_stats::Pstates {
+                    gfx_standard,
+                    memory_standard,
+                    gfx_peak,
+                    memory_peak,
+                },
+                live,
+            ))
         }
         .await;
         if matches!(result, Err(Error::Invalid | Error::Unsupported)) {
@@ -1002,8 +1006,15 @@ impl<I: Io> Engine<I> {
         } else {
             self.end_runtime(resume, &result);
         }
-        self.pstates = result.ok();
-        result
+        // As in the SMU14 owner: Linux fills `pstate_table` once from
+        // the live DPM tables, so a boot-clock-fallback table (DPM
+        // feature still off) is served for this read but not cached
+        // fill-once; a soft-range pin does not invalidate a live table.
+        self.pstates = match result {
+            Ok((pstates, true)) => Some(pstates),
+            _ => None,
+        };
+        result.map(|(pstates, _)| pstates)
     }
     /// A sensor query that timed out leaves its command in the mailbox:
     /// only the late acknowledgement releases it (`check_runtime_mailbox`).
