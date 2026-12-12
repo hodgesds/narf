@@ -87,8 +87,7 @@ pub struct RttEstimator {
     pub rto_ns: u64,
     /// True iff `sample` has been called at least once.
     pub valid: bool,
-    /// Number of back-to-back retransmits without a fresh ACK.
-    /// Doubled into RTO each time `back_off()` is called.
+    /// Number of timeout backoffs since the last usable RTT sample.
     pub backoff_count: u32,
 }
 
@@ -149,8 +148,14 @@ impl RttEstimator {
 
     /// Per-socket retry limit and Linux thin-stream linear-timeout mode.
     pub fn back_off_with_limit(&mut self, limit: u32, linear: bool) -> bool {
+        self.back_off_for_attempt(self.backoff_count.saturating_add(1), limit, linear)
+    }
+
+    /// An ACK of retransmitted data restores the connection's retry budget
+    /// even when Karn's rule prevents a new RTT sample and retains the backoff.
+    pub(super) fn back_off_for_attempt(&mut self, attempt: u32, limit: u32, linear: bool) -> bool {
         self.backoff_count = self.backoff_count.saturating_add(1);
-        if self.backoff_count > limit {
+        if attempt > limit {
             return false;
         }
         if !linear {

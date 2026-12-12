@@ -2235,6 +2235,48 @@ kernel_test_in!(
     smoke_tx_refused_rto_retransmission_is_not_an_attempt
 );
 
+// Every write here is acknowledged after one retransmission. Karn's rule
+// excludes those ACKs from RTT sampling, but all of them advance SND.UNA.
+fn smoke_ack_progress_renews_retransmit_budget() -> TestResult {
+    let local = [10, 0, 121, 1];
+    let port = 40_121;
+    let peer = reset("tcp-rob-progress", local);
+    let id = established(local, port, peer, 80);
+    let Some(arc) = lookup_tcb(id) else {
+        return TestResult::Fail("connection missing");
+    };
+    for index in 0..=crate::tcp::retransmit::MAX_RETRANSMITS {
+        if send(id, &[1]) != Ok(1) {
+            return TestResult::Fail("write failed after previous data was acknowledged");
+        }
+        arc.lock().retx_deadline_cycles = 1;
+        tick_retransmit(&arc);
+        let next_ack = 0x10000 + index + 1;
+        inject(Seg {
+            src: peer,
+            dst: local,
+            sport: 80,
+            dport: port,
+            seq: 0x20000,
+            ack: next_ack,
+            flags: FLAG_ACK,
+            window: 65535,
+            options: Vec::new(),
+            payload: &[],
+        });
+        if __with_tcb(id, |t| (t.state, t.snd_una)) != Some((TcpState::Established, next_ack)) {
+            return TestResult::Fail(
+                "separate acknowledged writes used up the connection retry budget",
+            );
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_ack_progress_renews_retransmit_budget
+);
+
 /// The hang this guards against: `ethtool -G/-L` gives the driver new queue
 /// objects while a connection stays bound to the old one. If the old flag
 /// reads "running" and the new queue refuses, the sender must not re-offer
