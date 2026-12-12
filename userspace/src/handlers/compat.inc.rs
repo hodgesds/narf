@@ -10013,14 +10013,32 @@ pub fn __test_clear_proc_image_mappings(task: u64) {
     }));
 }
 
+/// Whether the exec-image table is sorted by start and disjoint, so
+/// a range lookup can binary-search it ([`proc_image_mapping_for_range`]).
+fn image_mappings_indexed(mappings: &[ProcImageMapping]) -> bool {
+    mappings.windows(2).all(|pair| pair[0].end <= pair[1].start)
+}
+
 fn proc_image_mapping_for_range(
     mappings: &[ProcImageMapping],
+    indexed: bool,
     start: u64,
     end: u64,
 ) -> Option<(u64, u64, u64, alloc::string::String)> {
-    mappings
-        .iter()
-        .find(|mapping| mapping.start <= start && end <= mapping.end)
+    // `indexed` means sorted by start and disjoint (checked once per
+    // snapshot by the caller), so the only mapping that can contain
+    // the range is the last one starting at or before it — the same
+    // answer the linear scan gives, without scanning the whole exec
+    // image table for every VMA.
+    let found = if indexed {
+        let next = mappings.partition_point(|mapping| mapping.start <= start);
+        mappings[..next].last().filter(|mapping| end <= mapping.end)
+    } else {
+        mappings
+            .iter()
+            .find(|mapping| mapping.start <= start && end <= mapping.end)
+    };
+    found
         .and_then(|mapping| {
             let mut pathname = alloc::string::String::new();
             pathname.try_reserve_exact(mapping.pathname.len()).ok()?;
@@ -11243,7 +11261,36 @@ pub fn proc_task_info(
             // LINUX-GAP: `d_path` appends " (deleted)" once the dentry is
             // unlinked; NARF keeps no dentry state here, so an unlinked
             // mapped file still renders its original path.
-            let reader = current_task_id();
+            // The reader's root is invariant across the whole snapshot:
+            // resolve it once here instead of re-taking the fs-key and
+            // root-dir shard locks for every file-backed VMA, which made
+            // maps generation pay two spinlock acquisitions plus BTreeMap
+            // lookups per line.
+            let reader_root = reader_root_prefix(current_task_id());
+            // Whether the exec-image table can be binary-searched:
+            // sorted by start and disjoint, checked once per snapshot
+            // rather than linearly scanning the table per VMA.
+            let image_indexed = image_mappings
+                .as_deref()
+                .is_some_and(image_mappings_indexed);
+            // Keep maps on a metadata-only API. Neither NUMA policy nor
+            // any physical backing/COW refcount is consulted for it.
+            // The snapshot is taken before the append closure borrows
+            // `vmas`, so the vector can be reserved once for the whole
+            // snapshot instead of copying at every doubling.
+            enum RegionSnapshot {
+                Maps(alloc::vec::Vec<narf_memory::RegionMetadata>),
+                Numa(alloc::vec::Vec<narf_memory::NumaRegionSnapshot>),
+            }
+            let snapshot = if query == TaskInfoQuery::Maps {
+                RegionSnapshot::Maps(as_arc.regions_metadata_snapshot())
+            } else {
+                RegionSnapshot::Numa(as_arc.numa_regions_snapshot())
+            };
+            let _ = vmas.try_reserve(match &snapshot {
+                RegionSnapshot::Maps(regions) => regions.len(),
+                RegionSnapshot::Numa(regions) => regions.len(),
+            });
             let mut append_vma = |r: narf_memory::RegionMetadata,
                                   detail: Option<&narf_memory::NumaRegionSnapshot>| {
                 // Diagnostics must remain fallible under heap pressure.
@@ -11285,12 +11332,13 @@ pub fn proc_task_info(
                         file.inode,
                         file.pathname
                             .as_deref()
-                            .map(|path| strip_chroot_prefix(reader, path)),
+                            .map(|path| strip_root_prefix(reader_root.as_deref(), path)),
                     ))
                 });
                 let (file_offset, device, inode, pathname) = owned.unwrap_or_else(|| {
                     proc_image_mapping_for_range(
                         image_mappings.as_deref().map_or(&[], |m| m.as_slice()),
+                        image_indexed,
                         base,
                         end,
                     )
@@ -11323,23 +11371,24 @@ pub fn proc_task_info(
                     kernel_page_kb: r.kernel_page_kb,
                 });
             };
-            // Keep maps on a metadata-only API. Neither NUMA policy nor any
-            // physical backing/COW refcount is consulted for this query.
-            if query == TaskInfoQuery::Maps {
-                for r in as_arc.regions_metadata_snapshot() {
-                    append_vma(r, None);
+            match snapshot {
+                RegionSnapshot::Maps(regions) => {
+                    for r in regions {
+                        append_vma(r, None);
+                    }
                 }
-            } else {
-                for r in as_arc.numa_regions_snapshot() {
-                    append_vma(
-                        narf_memory::RegionMetadata {
-                            base: r.base,
-                            len: r.len,
-                            perms: r.perms,
-                            kernel_page_kb: r.kernel_page_kb,
-                        },
-                        Some(&r),
-                    );
+                RegionSnapshot::Numa(regions) => {
+                    for r in regions {
+                        append_vma(
+                            narf_memory::RegionMetadata {
+                                base: r.base,
+                                len: r.len,
+                                perms: r.perms,
+                                kernel_page_kb: r.kernel_page_kb,
+                            },
+                            Some(&r),
+                        );
+                    }
                 }
             }
         }
@@ -11839,24 +11888,36 @@ pub(crate) fn open_file_name(path: &str) -> alloc::string::String {
     alloc::format!("{}/{leaf}", dir.trim_end_matches('/'))
 }
 
+/// The chroot prefix `task`'s paths render relative to, if it has
+/// one other than the initial root. Resolved once by callers that
+/// strip it from many paths (maps generation), so the shard locks
+/// behind it are taken once per snapshot, not once per path.
+fn reader_root_prefix(task: u64) -> Option<alloc::string::String> {
+    task_map_get(&ROOT_DIR_TABLE, fs_key(task)).filter(|prefix| prefix != "/")
+}
+
+/// `path` rendered relative to a prefix from [`reader_root_prefix`];
+/// a path outside the prefix stays absolute.
+fn strip_root_prefix(prefix: Option<&str>, path: &str) -> alloc::string::String {
+    if let Some(prefix) = prefix {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return alloc::string::String::from("/");
+            }
+            if rest.starts_with('/') {
+                return alloc::string::String::from(rest);
+            }
+        }
+    }
+    alloc::string::String::from(path)
+}
+
 /// Strip the task's chroot prefix from a host-absolute path, yielding the
 /// path as the (possibly chrooted) task sees it. No-op for un-chrooted
 /// tasks. Used so `/proc/<pid>/fd/<n>` and similar surfaces report paths a
 /// chrooted process can actually re-open.
 fn strip_chroot_prefix(task: u64, path: &str) -> alloc::string::String {
-    if let Some(prefix) = task_map_get(&ROOT_DIR_TABLE, fs_key(task)) {
-        if prefix != "/" {
-            if let Some(rest) = path.strip_prefix(prefix.as_str()) {
-                if rest.is_empty() {
-                    return alloc::string::String::from("/");
-                }
-                if rest.starts_with('/') {
-                    return alloc::string::String::from(rest);
-                }
-            }
-        }
-    }
-    alloc::string::String::from(path)
+    strip_root_prefix(reader_root_prefix(task).as_deref(), path)
 }
 
 /// The pid of the init process, of the system and of every pid namespace.
