@@ -29,7 +29,8 @@ use alloc::sync::Arc;
 
 use narf_filesystem::sysfs::acpi_bus::{acpi_device_kobj, acpi_platform_device};
 use narf_filesystem::sysfs::class_glue::{class_device_with_parent, sysfs_create_link};
-use narf_filesystem::sysfs::{class_device_register, class_register, Kobject};
+use narf_filesystem::sysfs::{class_device_register, class_register, kobject_emit_uevent, Kobject};
+use narf_filesystem::uevent::UeventAction;
 
 /// `platform_driver.driver.name` of each driver.
 const BATTERY_DRIVER: &str = "acpi-battery";
@@ -56,6 +57,38 @@ pub(crate) fn battery_supply_dir(handle: &str, name: &str) -> Option<Arc<Kobject
     match acpi_device_kobj(handle) {
         Some(adev) => class_device_with_parent(&adev, "power_supply", name),
         None => parentless_supply(name),
+    }
+}
+
+/// `power_supply_unregister` of the battery supply `node` that
+/// [`battery_supply_dir`] placed for namespace object `handle`:
+/// `KOBJ_REMOVE`, the `/sys/class/power_supply` link, the directory, and
+/// the ACPI device's `power_supply` glue directory once it is empty
+/// (`device_del` → `cleanup_glue_dir`). Only `node` itself is removed: a
+/// directory of that name that is not `node` stays.
+pub(crate) fn battery_supply_dir_remove(handle: &str, node: &Arc<Kobject>) {
+    let name = node.name();
+    let holds = |dir: &Arc<Kobject>| {
+        dir.get_child(name)
+            .is_some_and(|child| Arc::ptr_eq(&child, node))
+    };
+    let class = class_register("power_supply");
+    if holds(&class) {
+        kobject_emit_uevent(node, UeventAction::Remove);
+        class.remove_child(name);
+        return;
+    }
+    let Some(adev) = acpi_device_kobj(handle) else {
+        return;
+    };
+    let Some(glue) = adev.get_child("power_supply").filter(holds) else {
+        return;
+    };
+    kobject_emit_uevent(node, UeventAction::Remove);
+    class.remove_symlink(name);
+    glue.remove_child(name);
+    if glue.child_names().is_empty() && glue.symlink_names().is_empty() {
+        adev.remove_child("power_supply");
     }
 }
 

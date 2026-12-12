@@ -81,8 +81,18 @@ impl AcpiBattery {
     }
 
     /// Evaluate `<path>._BST` and return the raw 4-tuple. `None` if
-    /// the method is missing or returned the wrong shape.
+    /// the method is missing or returned the wrong shape, and when
+    /// `_STA` does not report the battery installed: Linux reads a
+    /// battery's state only while it is present
+    /// (`acpi_battery_get_property`, drivers/acpi/battery.c), so a
+    /// pulled battery reads as unknown, never as its last state.
     fn read_bst(&self) -> Option<[u64; 4]> {
+        let bat = BatteryDevice {
+            path: self.path.clone(),
+        };
+        if bat.present() != Ok(true) {
+            return None;
+        }
         let mut method = self.path.clone();
         method.push_str("._BST");
         let v = evaluate_method(&method, &[]).ok()?;
@@ -135,6 +145,11 @@ impl PowerSource for AcpiBattery {
             None => return 0,
         };
         let remaining = bst[2];
+        if *self.full_capacity.lock() == 0 && *self.design_capacity.lock() == 0 {
+            // No info yet: the battery may have been absent at init and
+            // inserted since. Linux reads the info on (re-)insertion.
+            self.refresh_full_capacity();
+        }
         let mut full = *self.full_capacity.lock();
         if full == 0 {
             // Linux falls back to design capacity when the last-full
@@ -167,7 +182,8 @@ impl PowerSource for AcpiBattery {
 /// Stage::Subsys init. Scans the AML namespace for PNP0C0A
 /// (Control Method Battery) devices and registers a `PowerSource`
 /// for each. No-op when no batteries are present (desktop /
-/// virtual host without battery).
+/// virtual host without battery). A source whose battery `_STA`
+/// reports absent reads as unknown until the battery is inserted.
 pub fn init() {
     // The static-name set lets us keep `PowerSource::name -> &'static
     // str` while still exposing one slot per detected battery. Most

@@ -54,6 +54,13 @@ fields and a supported power unit; `_BIX` remains first with `_BIF` fallback.
 AC `_PSR` likewise requires an integer and preserves evaluation failure.
 
 The power-supply sysfs bridge publishes only enumerated batteries/adapters.
+A battery's supply exists only while `_STA` reports the battery installed
+(`acpi_battery_update`): every battery notify (and the resume re-read, which
+notifies) re-evaluates `_STA` in scheduler context, publishes the supply with
+an `add` uevent on insertion, unregisters it (hooks first, then a `remove`
+uevent, the class link, the directory and an empty `power_supply` glue
+directory) on removal, and changes nothing when `_STA` fails. The `_BTP`
+alarm is kept across a removal and programmed again on re-insertion.
 Each battery/adapter shares a one-second, reference-counted firmware snapshot;
 refresh evaluates AML outside every cache lock, and concurrent readers retain
 the preceding owned snapshot while one reader refreshes. Notifications
@@ -98,7 +105,7 @@ takes a label (exact or `_`-escaped) or a `kstrtol` integer and hands it to
 the extension; extension values join the battery's `uevent` with the bare,
 unescaped label, and a property whose read fails is left out. A duplicate
 extension name or property is EEXIST. `register_battery_sysfs` reports each
-battery to `battery_published(name, acpi_path, kobj)`, which creates its
+published battery supply to `battery_published(name, acpi_path, kobj)`, which creates its
 `extensions/` directory and runs the `subscribe_batteries` listeners (the
 platform crate's `battery_hook_register` registry);
 `battery_unpublished(name)` tells them before dropping the extensions. The
