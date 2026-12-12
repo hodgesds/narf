@@ -1507,3 +1507,51 @@ kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_bad_journal_inode_is_efscorrupted
 );
+
+/// A clean journal mounted read-only, then remounted read-write (the
+/// usual boot shape): the remount must start the journal. Without it
+/// `setup_super` clears `EXT4_VALID_FS`, `RECOVER` stays clear, and
+/// metadata writes go home in place, so a power cut tears metadata
+/// instead of leaving a log to replay.
+fn smoke_ext4_remount_read_write_starts_journal() -> TestResult {
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    let device = RamBlockDevice::from_image(512, image);
+    let Ok(volume) = run(Ext2Volume::mount_read_only(
+        device.clone(),
+        DomainId::DRIVER_0,
+    )) else {
+        return TestResult::Fail("read-only mount of a clean journal failed");
+    };
+    if volume.journaling() || incompat(&device.snapshot()) & 0x4 != 0 {
+        return TestResult::Fail("a clean read-only mount must not journal or set RECOVER");
+    }
+    if run(volume.remount_read_write()).is_err() {
+        return TestResult::Fail("remount read-write failed");
+    }
+    let img = device.snapshot();
+    if !volume.journaling() || incompat(&img) & 0x4 == 0 || sb_state(&img) & 1 == 0 {
+        return TestResult::Fail(
+            "remount read-write must journal, set RECOVER and keep EXT4_VALID_FS",
+        );
+    }
+    // A metadata write stays in the running transaction, off the device,
+    // until the commit checkpoints it.
+    let block = vec![0x5Au8; FS_BS];
+    if run(volume.write_block(120, &block)).is_err() {
+        return TestResult::Fail("journaled write failed");
+    }
+    if device.snapshot()[120 * FS_BS..121 * FS_BS] == block[..] {
+        return TestResult::Fail("a journaled write reached the device before its commit");
+    }
+    if run(volume.journal_commit()).is_err()
+        || device.snapshot()[120 * FS_BS..121 * FS_BS] != block[..]
+    {
+        return TestResult::Fail("the commit must checkpoint the journaled write");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_remount_read_write_starts_journal
+);
