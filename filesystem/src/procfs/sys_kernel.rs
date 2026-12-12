@@ -598,15 +598,22 @@ fn read_dmesg_restrict() -> String {
 /// * `1` — only to `CAP_SYSLOG` holders;
 /// * `2` — to nobody: every address reads as zero.
 ///
-/// The default is 2, not Linux's compiled-in 0. NARF's stated posture is that
-/// kernel layout is exposed only on request (`dmesg_restrict` is 1, the boot
-/// log carries no KASLR offset), so revealing addresses is an administrator's
-/// explicit `sysctl kernel.kptr_restrict=1` (or 0), not something a fresh
-/// boot does on its own.
+/// The default is 1: the value a Linux distribution boots with
+/// (systemd's `50-default.conf` sets `kernel.kptr_restrict=1` over the
+/// kernel's compiled-in 0), and NARF has no sysctl.d pass to apply it
+/// later. Root — a `CAP_SYSLOG` holder — sees real addresses, so
+/// `perf record -a` as root finds `_stext` in `/proc/kallsyms` and
+/// records its kernel reference relocation symbol instead of warning
+/// that the maps are restricted; an unprivileged reader still sees
+/// zeros, whatever `perf_event_paranoid` is. Booting at 2 (the previous
+/// default) hid addresses from root too, which no Linux configuration
+/// does by default and which breaks perf's kernel symbolisation
+/// outright; 2 remains available as an administrator's explicit
+/// `sysctl kernel.kptr_restrict=2`.
 pub(crate) static KPTR_RESTRICT: AtomicU32 = AtomicU32::new(KPTR_RESTRICT_DEFAULT);
 
 /// Boot value of [`KPTR_RESTRICT`].
-pub(crate) const KPTR_RESTRICT_DEFAULT: u32 = 2;
+pub(crate) const KPTR_RESTRICT_DEFAULT: u32 = 1;
 
 /// `CAP_SYS_ADMIN` (`include/uapi/linux/capability.h`).
 const CAP_SYS_ADMIN: u32 = 21;
@@ -1303,21 +1310,22 @@ kernel_test_in!(
     smoke_kernel_random_uuid_format
 );
 
-/// kptr_restrict boots at "2" (addresses hidden from everyone) and the file
-/// reports the live value.
-fn smoke_kernel_kptr_restrict_default_is_two() -> TestResult {
+/// kptr_restrict boots at "1" — the distribution default, under which a
+/// `CAP_SYSLOG` holder (root, so `perf record -a`) sees kernel addresses
+/// and everyone else sees zeros — and the file reports the live value.
+fn smoke_kernel_kptr_restrict_default_is_one() -> TestResult {
     register_all();
-    if KPTR_RESTRICT_DEFAULT != 2 || kptr_restrict() != KPTR_RESTRICT_DEFAULT {
-        return TestResult::Fail("kptr_restrict did not boot at 2");
+    if KPTR_RESTRICT_DEFAULT != 1 || kptr_restrict() != KPTR_RESTRICT_DEFAULT {
+        return TestResult::Fail("kptr_restrict did not boot at 1");
     }
     match read_sys("kernel/kptr_restrict") {
-        Some(s) if s == "2\n" => TestResult::Pass,
-        _ => TestResult::Fail("kptr_restrict file does not read 2"),
+        Some(s) if s == "1\n" => TestResult::Pass,
+        _ => TestResult::Fail("kptr_restrict file does not read 1"),
     }
 }
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
-    smoke_kernel_kptr_restrict_default_is_two
+    smoke_kernel_kptr_restrict_default_is_one
 );
 
 /// kptr_restrict is a real sysctl: 0644, CAP_SYS_ADMIN writes 0..=2 and the

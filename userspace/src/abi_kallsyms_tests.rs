@@ -92,7 +92,7 @@ struct RestorePolicy;
 impl Drop for RestorePolicy {
     fn drop(&mut self) {
         set_caps(ALL_CAPS);
-        let _ = write_kptr_restrict(b"2\n");
+        let _ = write_kptr_restrict(b"1\n");
     }
 }
 
@@ -137,12 +137,33 @@ kernel_test_in!(
     smoke_abi_kallsyms_show_value_follows_the_opener
 );
 
-/// The boot default hides every address from every reader, CAP_SYSLOG or
-/// not, and only CAP_SYS_ADMIN can change that.
+/// The boot default (1, the Linux distribution value) shows addresses to
+/// a CAP_SYSLOG opener — root, so `perf record -a` can record the kernel
+/// reference relocation symbol — and zeros to everyone else; 2 hides
+/// them from everyone, and only CAP_SYS_ADMIN can change the policy.
 fn smoke_abi_kallsyms_default_hides_and_sysctl_is_sysadmin() -> TestResult {
     with_setup(|| {
         let _restore = RestorePolicy;
-        // Default (2): zeros even for a fully privileged opener.
+        // Default (1): real addresses for a fully privileged opener...
+        let fd = open(KALLSYMS, O_RDONLY)?;
+        let v = addresses(&read_head(fd)?);
+        close(fd);
+        if v.is_empty() || v.contains(&0) {
+            return Err("boot kptr_restrict hid addresses from a CAP_SYSLOG reader");
+        }
+        // ...and zeros for an opener without CAP_SYSLOG.
+        set_caps(ALL_CAPS & !CAP_SYSLOG);
+        let fd = open(KALLSYMS, O_RDONLY)?;
+        let v = addresses(&read_head(fd)?);
+        close(fd);
+        set_caps(ALL_CAPS);
+        if v.is_empty() || v.iter().any(|&a| a != 0) {
+            return Err("boot kptr_restrict showed an address without CAP_SYSLOG");
+        }
+        // Explicit 2: zeros even for a fully privileged opener.
+        if write_kptr_restrict(b"2\n")? != 2 {
+            return Err("CAP_SYS_ADMIN write of kptr_restrict=2 failed");
+        }
         let fd = open(KALLSYMS, O_RDONLY)?;
         let v = addresses(&read_head(fd)?);
         close(fd);
