@@ -33,6 +33,7 @@ use alloc::string::String;
 use crate::chunk::{ChunkMap, ChunkProfile};
 use crate::format::{self, BtrfsKey, Superblock};
 use crate::inode::InodeItem;
+use crate::out_of_line::boxed;
 
 /// Selects which subvolume a `mount -t btrfs` request roots at.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2086,7 +2087,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         if self.sharing_checked.load(Ordering::Acquire) {
             return Ok(());
         }
-        let verdict = crate::rw_gate::check_sharing(self).await;
+        let verdict = boxed!(crate::rw_gate::check_sharing(self)).await;
         if let Err(why) = verdict {
             let mut refusal = self.rw_refusal.lock();
             if refusal.is_none() {
@@ -3330,11 +3331,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         verify_checksums: bool,
         subvol: Option<Subvol>,
     ) -> Result<Arc<Self>, FsError> {
-        let volume = Self::mount_opts(device, domain, verify_checksums).await?;
+        let volume = boxed!(Self::mount_opts(device, domain, verify_checksums)).await?;
         if let Some(sel) = subvol {
-            volume.switch_to_subvol(&sel).await?;
+            boxed!(volume.switch_to_subvol(&sel)).await?;
         }
-        volume.recover_orphans().await?;
+        boxed!(volume.recover_orphans()).await?;
         Ok(volume)
     }
 
@@ -3345,11 +3346,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         verify_checksums: bool,
         subvol: Option<Subvol>,
     ) -> Result<Arc<Self>, FsError> {
-        let volume = Self::mount_devices_opts(devices, domain, verify_checksums).await?;
+        let volume = boxed!(Self::mount_devices_opts(devices, domain, verify_checksums)).await?;
         if let Some(sel) = subvol {
-            volume.switch_to_subvol(&sel).await?;
+            boxed!(volume.switch_to_subvol(&sel)).await?;
         }
-        volume.recover_orphans().await?;
+        boxed!(volume.recover_orphans()).await?;
         Ok(volume)
     }
 
@@ -3365,8 +3366,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // reaches this. The commit waits for any running operation of
         // another mount (see `txn_gate`).
         {
-            let _op = self.begin_commit().await?;
-            crate::write::flush_batch(self).await?;
+            let _op = boxed!(self.begin_commit()).await?;
+            boxed!(crate::write::flush_batch(self)).await?;
         }
         // The resolution reads the root tree (and the trees on the path)
         // without the operation lock, as any reader does. Every commit
@@ -3382,19 +3383,17 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 let (id, root, level, flags) = match sel {
                     Subvol::Id(n) => {
                         let (bytenr, level, flags) =
-                            crate::roots::find_root_with_flags(self, root_tree, *n).await?;
+                            boxed!(crate::roots::find_root_with_flags(self, root_tree, *n)).await?;
                         (*n, bytenr, level, flags)
                     }
-                    Subvol::Name(path) => self.resolve_subvol_path(root_tree, path).await?,
+                    Subvol::Name(path) => boxed!(self.resolve_subvol_path(root_tree, path)).await?,
                 };
-                let inode = self
-                    .load_inode_in(root, format::FIRST_FREE_OBJECTID)
-                    .await?;
+                let inode = boxed!(self.load_inode_in(root, format::FIRST_FREE_OBJECTID)).await?;
                 // `mount_subvol` names the mount by the subvolume's own path,
                 // whatever selected it (`subvolid=`, the default subvolume, or
                 // a `subvol=` spelled with extra slashes). A filesystem whose
                 // backrefs cannot be walked keeps the spelling it was given.
-                let path = match self.subvol_path_of(root_tree, id).await {
+                let path = match boxed!(self.subvol_path_of(root_tree, id)).await {
                     Ok(path) => Some(path),
                     Err(_) => match sel {
                         Subvol::Name(path) => Some(alloc::format!("/{}", path.trim_matches('/'))),
@@ -3530,7 +3529,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         domain: DomainId,
         verify_checksums: bool,
     ) -> Result<Arc<Self>, FsError> {
-        Self::mount_devices_opts(alloc::vec![device], domain, verify_checksums).await
+        boxed!(Self::mount_devices_opts(
+            alloc::vec![device],
+            domain,
+            verify_checksums
+        ))
+        .await
     }
 
     /// Mount from an explicit member set, optionally disabling checksum
@@ -3540,7 +3544,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         domain: DomainId,
         verify_checksums: bool,
     ) -> Result<Arc<Self>, FsError> {
-        Self::mount_devices_with(input, domain, verify_checksums, false).await
+        boxed!(Self::mount_devices_with(
+            input,
+            domain,
+            verify_checksums,
+            false
+        ))
+        .await
     }
 
     /// [`Self::mount_devices_opts`] that never writes to any member (see
@@ -3551,7 +3561,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         domain: DomainId,
         verify_checksums: bool,
     ) -> Result<Arc<Self>, FsError> {
-        Self::mount_devices_with(input, domain, verify_checksums, true).await
+        boxed!(Self::mount_devices_with(
+            input,
+            domain,
+            verify_checksums,
+            true
+        ))
+        .await
     }
 
     async fn mount_devices_with(
@@ -3827,7 +3843,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
         // Complete the chunk map and locate the FS tree now that the volume can
         // read nodes.
-        volume.finish_mount().await?;
+        boxed!(volume.finish_mount()).await?;
         if !volume.core_read_only() {
             volume.start_commit_timer();
         }
@@ -4222,14 +4238,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     ) -> Result<Arc<Self>, FsError> {
         let volume = Self::new_view(core.clone(), read_only);
         if !read_only {
-            volume.ensure_sharing_checked().await?;
+            boxed!(volume.ensure_sharing_checked()).await?;
             volume.make_writable()?;
         }
-        volume.select_default_root().await?;
+        boxed!(volume.select_default_root()).await?;
         if let Some(selector) = &subvol {
-            volume.switch_to_subvol(selector).await?;
+            boxed!(volume.switch_to_subvol(selector)).await?;
         }
-        volume.recover_orphans().await?;
+        boxed!(volume.recover_orphans()).await?;
         Ok(volume)
     }
 
@@ -4379,12 +4395,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
         // 1. Collect every CHUNK_ITEM from the chunk tree and add it to the map.
         //    Chunk items are keyed (FIRST_CHUNK_TREE_OBJECTID, CHUNK_ITEM, logical).
-        let chunks = crate::btree::collect_for(
+        let chunks = boxed!(crate::btree::collect_for(
             self,
             chunk_root,
             format::FIRST_FREE_OBJECTID, // 256 == BTRFS_FIRST_CHUNK_TREE_OBJECTID
             format::CHUNK_ITEM_KEY,
-        )
+        ))
         .await?;
         {
             let mut g = self.state.lock();
@@ -4398,25 +4414,35 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         //     `btrfs_read_block_groups` does. Without the feature the items sit
         //     in the extent tree and are read lazily by the writer.
         if let crate::block_group::BgHome::BlockGroupTree { root, .. } =
-            crate::block_group::bg_home(self, root_tree).await?
+            boxed!(crate::block_group::bg_home(self, root_tree)).await?
         {
             let chunk_items: Vec<(u64, Vec<u8>)> = chunks
                 .iter()
                 .map(|(key, body)| (key.offset, body.clone()))
                 .collect();
-            crate::block_group::validate_block_groups(self, root, true, &chunk_items).await?;
+            boxed!(crate::block_group::validate_block_groups(
+                self,
+                root,
+                true,
+                &chunk_items
+            ))
+            .await?;
         }
 
         // 1c. Before anything can write (log replay below, the commit timer,
         //     any VFS operation): the read-write safety gate. A refusal makes
         //     this core read-only for its lifetime, and later read-write
         //     mounts of it are refused.
-        self.apply_rw_gate().await;
+        boxed!(self.apply_rw_gate()).await;
 
         // 2. Find the FS_TREE root item (5, ROOT_ITEM, *) in the root tree and
         //    extract its root node address + level.
-        let (fs_root, fs_level, fs_flags) =
-            crate::roots::find_root_with_flags(self, root_tree, format::FS_TREE_OBJECTID).await?;
+        let (fs_root, fs_level, fs_flags) = boxed!(crate::roots::find_root_with_flags(
+            self,
+            root_tree,
+            format::FS_TREE_OBJECTID
+        ))
+        .await?;
         self.select_subvol(format::FS_TREE_OBJECTID, fs_root, fs_level, fs_flags);
 
         // 2b. Replay a pending fsync tree-log (crash recovery) before anything
@@ -4440,11 +4466,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                  committed state until a read-write mount replays the log",
                 self.superblock().log_root
             );
-            return self.select_default_root().await;
+            return boxed!(self.select_default_root()).await;
         }
-        crate::write::log_replay::replay_log(self).await?;
-        self.select_default_root().await?;
-        self.recover_orphans().await
+        boxed!(crate::write::log_replay::replay_log(self)).await?;
+        boxed!(self.select_default_root()).await?;
+        boxed!(self.recover_orphans()).await
     }
 
     /// Root this mount at the top-level tree, cache its root inode, then honour
@@ -4457,7 +4483,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         let mut attempt = 0;
         loop {
             let (root_tree, _) = self.root_tree_root();
-            match self.select_default_root_from(root_tree).await {
+            match boxed!(self.select_default_root_from(root_tree)).await {
                 Err(FsError::InvalidData)
                     if attempt < 4 && self.root_tree_root().0 != root_tree =>
                 {
@@ -4469,21 +4495,28 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     }
 
     async fn select_default_root_from(self: &Arc<Self>, root_tree: u64) -> Result<(), FsError> {
-        let (fs_root, fs_level, fs_flags) =
-            crate::roots::find_root_with_flags(self, root_tree, format::FS_TREE_OBJECTID).await?;
+        let (fs_root, fs_level, fs_flags) = boxed!(crate::roots::find_root_with_flags(
+            self,
+            root_tree,
+            format::FS_TREE_OBJECTID
+        ))
+        .await?;
         self.select_subvol(format::FS_TREE_OBJECTID, fs_root, fs_level, fs_flags);
 
         // 3. Cache the root-directory inode so the synchronous `root()` path has
         //    it without I/O.
-        let root_inode = self.load_inode(format::FIRST_FREE_OBJECTID).await?;
+        let root_inode = boxed!(self.load_inode(format::FIRST_FREE_OBJECTID)).await?;
         self.view.lock().root_inode = Some(root_inode);
 
         // 4. Honor the on-disk default subvolume, if one is set to a subvolume
         //    other than FS_TREE (an explicit `subvolid=`/`subvol=` overrides this
         //    afterwards in `mount_subvol`).
-        if let Some(id) = self.default_subvol_id(root_tree).await? {
+        if let Some(id) = boxed!(self.default_subvol_id(root_tree)).await? {
             if id != format::FS_TREE_OBJECTID {
-                self.switch_to_subvol(&Subvol::Id(id)).await?;
+                // Named first: the future borrows the selector, so it cannot
+                // be a temporary inside the `boxed!` closure.
+                let selector = Subvol::Id(id);
+                boxed!(self.switch_to_subvol(&selector)).await?;
             }
         }
         Ok(())
