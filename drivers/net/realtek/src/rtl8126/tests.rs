@@ -19,7 +19,7 @@ use super::{
     INT32_ROK, INT32_TOK, PHYSTAT_1000BPSF, PHYSTAT_FULLDUP, PHYSTAT_LINKSTS, PHYSTAT_TBI_OR_5G,
     REG_IMR_8125, REG_INT_CFG0_8125, REG_ISR_8125, REG_TPPOLL_8125, RING_LEN, RTL_DEV_8126,
     RTL_DEV_8126_VAR, RTL_VENDOR, RXD_EOR, RXD_LEN_MASK, RXD_OWN, RX_BUF_LEN, RX_FETCH_DFLT_8125,
-    RX_PAUSE_SLOT_ON, TPPOLL_NPQ, TXD_EOR, TXD_FS, TXD_LS, TXD_OWN,
+    RX_PAUSE_SLOT_ON, TPPOLL_8125_NPQ, TXD_EOR, TXD_FS, TXD_LS, TXD_OWN,
 };
 
 // ── Smoke 1: PCI match table ──────────────────────────────────────────
@@ -264,8 +264,8 @@ fn smoke_rtl8126_register_offsets() -> TestResult {
     if REG_TPPOLL_8125 != 0x90 {
         return TestResult::Fail("TxPoll_8125 must be at 0x90");
     }
-    if TPPOLL_NPQ != 1 << 6 {
-        return TestResult::Fail("TPPOLL_NPQ must be bit 6");
+    if TPPOLL_8125_NPQ != 1 {
+        return TestResult::Fail("TxPoll_8125 doorbell must be BIT(0)");
     }
     if CR_RST != 1 << 4 {
         return TestResult::Fail("CR_RST not at bit 4");
@@ -699,6 +699,12 @@ fn smoke_rtl8126_tx_timeout_recovery_fixture() -> TestResult {
     //    the slot stays posted (`tx_head` advanced, stamp left).
     if device.transmit(&frame, &TxMeta::plain()) != Err(NicError::TxTimeout) {
         return TestResult::Fail("rtl8126 TX did not time out on a wedged ring");
+    }
+    // The post rang the 8125-family doorbell: a 16-bit BIT(0) write
+    // at TxPoll_8125, as Linux `rtl8169_doorbell` does.
+    // SAFETY: fixture-owned fake MMIO.
+    if unsafe { device.mmio.read16(super::REG_TPPOLL_8125) } != super::TPPOLL_8125_NPQ {
+        return TestResult::Fail("rtl8126 TX did not ring the TxPoll_8125 BIT(0) doorbell");
     }
     let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
     let posted = device.tx_posted_at.lock()[0];
