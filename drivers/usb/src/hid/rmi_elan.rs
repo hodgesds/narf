@@ -31,6 +31,11 @@
 //!   stashed until the 0x83 second-finger half completes the frame
 //!   (first present finger from the stashed report's record at
 //!   `+3`, second present finger from the 0x83 record at `+1`).
+//!   The stash is kept, not consumed (Linux never clears
+//!   `prev_report`), so a repeated 0x83 re-emits the pair, and the
+//!   32-byte 0x5D multi-finger report decodes on USB too — Linux
+//!   `elan_raw_event` dispatches it regardless of bus (issue
+//!   #2797).
 //! - **xHCI 1.2 §4.8.1** — DCI numbering (`IN = num*2 + 1`,
 //!   `OUT = num*2`), as already used by `ctap.rs`.
 //!
@@ -1025,8 +1030,9 @@ pub struct PumpState {
     evdev: MtEvdevState,
     /// (left, right, middle) button state of the last frame.
     last_buttons: (bool, bool, bool),
-    /// Stashed Elan 0x82 first-finger half, completed by the next
-    /// 0x83 second-finger half (Linux `elan_usb_report_input`).
+    /// Stashed Elan 0x82 first-finger half, completed by each
+    /// 0x83 second-finger half until the next 0x82 overwrites it
+    /// (Linux `prev_report`, never cleared — issue #2797).
     elan_prev_first: Option<[u8; elan::ELAN_INPUT_REPORT_SIZE]>,
 }
 
@@ -1426,10 +1432,10 @@ fn pump_elan_report(binding: &RmiElanBinding, max_y: u16, report: &[u8]) -> usiz
             if report.len() != elan::ELAN_INPUT_REPORT_SIZE {
                 return 0;
             }
-            let prev = {
-                let mut state = binding.pump.lock();
-                state.elan_prev_first.take()
-            };
+            // Linux never clears `prev_report`: a repeated 0x83
+            // re-emits the same pair until the next 0x82
+            // overwrites the stash (issue #2797).
+            let prev = binding.pump.lock().elan_prev_first;
             let Some(prev) = prev else {
                 return 0;
             };
@@ -1465,6 +1471,31 @@ fn pump_elan_report(binding: &RmiElanBinding, max_y: u16, report: &[u8]) -> usiz
             binding.pump.lock().emit_contacts(
                 &contacts,
                 Some(prev[2] & 0x01 != 0),
+                binding.x_range,
+                binding.y_range,
+                &binding.evdev_node,
+            )
+        }
+        elan::ELAN_MT_I2C => {
+            // Linux `elan_raw_event` handles the 32-byte 0x5D
+            // multi-finger report regardless of bus (issue
+            // #2797); `decode_i2c` gates on the exact size.
+            let Some(rep) = ElanReport::decode_i2c(report, max_y) else {
+                return 0;
+            };
+            let contacts: Vec<PumpContact> = rep
+                .fingers
+                .iter()
+                .map(|f| PumpContact {
+                    present: f.present,
+                    x: f.x as i32,
+                    y: f.y as i32,
+                    pressure: f.pressure as i32,
+                })
+                .collect();
+            binding.pump.lock().emit_contacts(
+                &contacts,
+                Some(rep.btn_left),
                 binding.x_range,
                 binding.y_range,
                 &binding.evdev_node,
@@ -4234,9 +4265,28 @@ pub(crate) mod tests {
         if downs != 2 {
             return TestResult::Fail("expected 2 Down TouchEvents from the MT pair");
         }
-        // A lone 0x83 with no stashed 0x82 must not emit.
-        if pump_report(&binding, &second) != 0 {
-            return TestResult::Fail("lone 0x83 must not emit");
+        // A repeated 0x83 replays the stashed pair: Linux never
+        // clears `prev_report`, so the same frame re-emits until
+        // the next 0x82 overwrites it (issue #2797).
+        if pump_report(&binding, &second) < 2 {
+            return TestResult::Fail("repeated 0x83 must replay the stashed pair");
+        }
+        // The 32-byte 0x5D multi-finger report decodes on USB
+        // too (Linux `elan_raw_event` is bus-agnostic, issue
+        // #2797): fingers 0+1 present (bits 3,4 of byte 1) plus
+        // the button bit, records packed from byte 2.
+        let mut mt_i2c = alloc::vec![0u8; elan::ELAN_I2C_REPORT_SIZE];
+        mt_i2c[0] = elan::ELAN_MT_I2C;
+        mt_i2c[1] = 0x19;
+        mt_i2c[2..7].copy_from_slice(&[0x14, 0x00, 0x78, 0x00, 0x80]);
+        mt_i2c[7..12].copy_from_slice(&[0x24, 0x00, 0x68, 0x00, 0x70]);
+        if pump_report(&binding, &mt_i2c) < 2 {
+            return TestResult::Fail("0x5D report must emit 2 contacts on USB");
+        }
+        // A wrong-size 0x5D is not a frame and must not emit.
+        let short: Vec<u8> = alloc::vec![elan::ELAN_MT_I2C, 0x19, 0, 0, 0, 0, 0, 0];
+        if pump_report(&binding, &short) != 0 {
+            return TestResult::Fail("short 0x5D must not emit");
         }
         ROUTER.unregister_device(binding.evdev_id);
         TestResult::Pass
