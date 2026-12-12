@@ -237,16 +237,23 @@ fn smoke_coredump_skips_dont_dump_mappings() -> TestResult {
         ..ring.clone()
     };
     let dont_dump = [(0x7000_0000, 4096)];
+    // `madvise(MADV_DONTDUMP)` sets the region's flag.
+    let advised = Region {
+        perms: P(ring.perms.0 | P::DONTDUMP.0),
+        ..ring.clone()
+    };
     let verdict = if vma_dump_size(&ring, 0xff, &[]) != 4096 {
         Some("a shared RAM mapping was not dumped without VM_DONTDUMP")
     } else if vma_dump_size(&ring, 0xff, &dont_dump) != 0 {
         Some("a VM_DONTDUMP mapping was dumped")
     } else if vma_dump_size(&after, 0xff, &dont_dump) != 4096 {
         Some("the mapping after a VM_DONTDUMP one was left out")
+    } else if vma_dump_size(&advised, 0xff, &[]) != 0 {
+        Some("a mapping with VM_DONTDUMP from madvise was dumped")
     } else {
         None
     };
-    drop((ring, after));
+    drop((ring, after, advised));
     narf_memory::free_frame(frame);
     verdict.map_or(TestResult::Pass, TestResult::Fail)
 }

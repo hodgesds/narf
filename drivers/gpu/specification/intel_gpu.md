@@ -7377,11 +7377,9 @@ splits and moves:
 - mprotect cannot add write or exec (EACCES).
 - mremap growth is EFAULT. DONTUNMAP and an `old_len` of 0 (a private
   duplicate) are EINVAL. Shrinking and same-size moves proceed.
-- With `dont_copy`, memory's fork hook withholds the owner row from the
-  child. `sys_fork` and the non-`CLONE_VM` clone then call
-  `mapped_file::finish_fork_address_space`, which punches the range from
-  the child's region copy before the child can run, as `dup_mmap` clears
-  the VMA. The punch frees no borrowed frame.
+- With `dont_copy` the region is `DONTCOPY`: `clone_for_fork` leaves it
+  out of the child, as `dup_mmap` clears the VMA, and memory's fork hook
+  withholds its owner row. No borrowed frame is freed.
 - Shared futex keying treats the range as private.
 
 **The OA buffer.** A request that passes the unchanged `xe_oa_mmap` checks

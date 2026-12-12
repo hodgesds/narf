@@ -822,9 +822,22 @@ unpopulatable page, or a range extending past a file's EOF fails with
 `ENOMEM` — `madvise` never raises the `SIGBUS` a touch past EOF would.
 `POPULATE_WRITE` resolves COW sharing in place so a successful return means
 the pages are writable; `POPULATE_READ` leaves COW sharing intact.
+`madvise(MADV_DONTFORK|DOFORK|WIPEONFORK|KEEPONFORK|DONTDUMP|DODUMP)` sets or
+clears the region's `DONTCOPY`, `WIPEONFORK` or `DONTDUMP` as
+`madvise_vma_behavior` does (memory's `madvise_vma_flags`): VMAs split where
+the flag changes, `EINVAL` at the first VMA that refuses (`DOFORK` and `DODUMP`
+on `VM_SPECIAL`, `DOFORK` on hugetlb, `WIPEONFORK` on a file's or a shared
+mapping) or whose split its driver or a huge page boundary refuses, `ENOMEM`
+for a hole once the rest is done, `EAGAIN` for a split without memory, and
+`EPERM` at a sealed read-only anonymous mapping for `DONTFORK` and
+`WIPEONFORK`, which are discards to `can_madvise_modify`. Fork leaves a
+`DONTCOPY` VMA out of the child with its owner row, its range policy and its
+part of a SysV attachment (`shm_open` runs for the VMAs the child got), and
+gives a `WIPEONFORK` one to the child without pages; a core dump writes no
+bytes of a `DONTDUMP` one; smaps prints `dc`, `wf` and `dd`.
 `madvise(2)` accepts unimplemented performance-only hints
-as no-ops, but unknown advice and semantic state controls such as DONTFORK or
-WIPEONFORK fail with `EINVAL` until their observable behavior exists.
+as no-ops, but unknown advice and semantic state controls such as REMOVE or
+COLLAPSE fail with `EINVAL` until their observable behavior exists.
 
 The Linux-compatibility syscall surface includes stored `prctl(2)` process
 state required by service managers and brokers. Capability-shaped controls
@@ -2142,7 +2155,8 @@ replacing `MAP_FIXED`, `shmat`, `brk` growth) starts without one; `mremap`
 carries a moved VMA's policies to the new place (`copy_vma` →
 `vma_dup_policy`), keeps the source's under `MREMAP_DONTUNMAP`, and gives
 the grown part of a VMA the policy of its old end (`vma_expand`); a fork
-child gets no policy of a `VM_DONTCOPY` mapping. Those changes are made under
+child gets no policy of a `VM_DONTCOPY` mapping, the others' from memory's fork
+hook under the parent's VMA transaction. Those changes are made under
 the VMA transaction of the change, or right after an `mmap` that publishes
 outside it. `mbind` leaves a range whose policy `mpol_equal` finds equal to
 the new one unchanged, which matters for a mapping that refuses splits:
@@ -2870,7 +2884,9 @@ rings set them all, as Linux `perf_mmap` and its `remap_pfn_range` do), and
 every other mapping leaves them clear. `VM_DONTEXPAND` and `VM_PFNMAP` give a
 shared mapping the same `mremap` refusals as a private PFN one. `VM_DONTDUMP`
 and `VM_IO` make the core dump's PT_LOAD for the mapping carry no bytes,
-whatever `coredump_filter` says (`vma_dump_size`). `/proc/<pid>/smaps` prints
+whatever `coredump_filter` says (`vma_dump_size`). `VM_DONTCOPY` and
+`VM_DONTDUMP` are also the region's own `DONTCOPY` and `DONTDUMP` from the
+`mmap` on, which fork, core dumps and smaps read. `/proc/<pid>/smaps` prints
 the flags (`pf io dc de dd`, and `sr rr hg nh` from the `madvise` bits an
 unsplittable row keeps), and keeps `sd` on a `VM_PFNMAP` mapping that
 `clear_refs` skipped.
@@ -2919,13 +2935,11 @@ its last change; every publication of a `no_split` row (an `mmap` of a file
 whose `mmap_vm_flags` set it) and every `mremap` that may move one take that
 lock around their VMA transaction.
 
-Memory's fork hook withholds a `dont_copy` owner row, and with it the
-mapping's lifetime owner, from the child and records the range. Every `clone_for_fork` caller that publishes a child
-(`sys_fork`, non-`CLONE_VM` clone) calls
-`mapped_file::finish_fork_address_space` before the child can run. It punches
-those ranges from the child's region copy, as `dup_mmap` clears the VMA; the
-punch frees no borrowed frame. A failure refuses the fork with ENOMEM, and a
-child dropped first discards its record.
+`clone_for_fork` leaves every `DONTCOPY` region out of the child, as
+`dup_mmap` clears the VMA, and tells memory's fork hook their ranges: the hook
+withholds the owner rows they cover, and with them the mappings' lifetime
+owners, from the child (a row partly covered keeps the rest), and the range
+policies there.
 
 Generic filesystem mappings that cannot expose page-cache frames retain one
 canonical fallback page per filesystem device, anchored file identity and offset, plus an

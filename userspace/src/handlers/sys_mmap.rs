@@ -7,6 +7,14 @@ use super::*;
 
 /// Build sparse VMA backing without routing allocation failure through
 /// `FromIterator`'s infallible `RegionBacking::push` path.
+/// The VMA flags among the `vm_flags` a driver's `mmap` sets: `VM_DONTCOPY`
+/// and `VM_DONTDUMP` are the VMA's own from here on, which splits keep and
+/// `madvise` may change.
+fn vm_flag_perms(vm_flags: narf_filesystem::MmapVmFlags) -> RegionPerms {
+    let flag = |set: bool, flag: RegionPerms| if set { flag } else { RegionPerms(0) };
+    flag(vm_flags.dont_copy, RegionPerms::DONTCOPY) | flag(vm_flags.dont_dump, RegionPerms::DONTDUMP)
+}
+
 /// `vma_is_shmem` of a shared mapping of `ops`.
 fn shmem_flag(ops: &dyn narf_filesystem::FileOps) -> RegionPerms {
     if ops.is_shmem() {
@@ -865,10 +873,18 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 };
                 // LOCK_EXEMPT is VM_SPECIAL: no mlock population, and a
                 // SHARED non-FILE_DEMAND VMA cannot grow by mremap (EFAULT).
+                // `VM_DONTDUMP`, and the provider's `VM_DONTCOPY`.
                 let region = Region {
                     base: VirtAddr::new(base),
                     len,
-                    perms: (perms | RegionPerms::SHARED | RegionPerms::LOCK_EXEMPT)
+                    perms: (perms
+                        | RegionPerms::SHARED
+                        | RegionPerms::LOCK_EXEMPT
+                        | vm_flag_perms(narf_filesystem::MmapVmFlags {
+                            dont_copy: pfn.dont_copy,
+                            dont_dump: true,
+                            ..narf_filesystem::MmapVmFlags::default()
+                        }))
                         .with_memory_type(memory_type),
                     phys,
                 };
@@ -1017,7 +1033,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         | RegionPerms::EXTERNAL_REFS
                         | RegionPerms::LOCK_EXEMPT
                         | if ops.mmap_is_ram() { RegionPerms::PINNABLE_RAM } else { RegionPerms(0) }
-                        | shmem_flag(&**ops))
+                        | shmem_flag(&**ops)
+                        | vm_flag_perms(vm_flags))
                         .with_memory_type(memory_type),
                     phys,
                 };

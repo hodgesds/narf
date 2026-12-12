@@ -645,12 +645,10 @@ fn smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand() -> TestResult {
                 return Err("mremap expanded or duplicated the PFN mapping");
             }
             // dup_mmap skips VM_DONTCOPY: the child has neither the VMA nor
-            // its owner, the parent keeps both. Memory's fork hook (installed
-            // at boot) withholds the owner; completion removes the region.
+            // its owner, the parent keeps both. Memory leaves the region out,
+            // and its fork hook (installed at boot) the owner.
             // SAFETY: paging is live; the child is an inactive copy.
             let child = unsafe { space.clone_for_fork() }.map_err(|_| "clone_for_fork failed")?;
-            crate::mapped_file::finish_fork_address_space(&child)
-                .map_err(|_| "fork completion failed")?;
             if child.lookup(VirtAddr::new(base)).is_some()
                 || crate::mapped_file::private_pfn_at(child.identity(), base)
                 || space.lookup(VirtAddr::new(base)).is_none()

@@ -1327,8 +1327,11 @@ stops there, a shared futex on it is `EFAULT` and `MADV_POPULATE_*` is
 and `MADV_PAGEOUT` `EINVAL` and refuses `mremap` growth like
 `VM_DONTEXPAND`; `VM_IO` leaves the contents out of a core dump. Linux
 `perf_mmap` sets all six. The syscall layer asks once, at `mmap`, and the
-mapping keeps the answer across moves; `/proc/<pid>/smaps` shows them
-(`dc de dd pf io`). The default sets nothing. Overlay forwards it. A private
+mapping keeps the answer across moves; `VM_DONTCOPY` and `VM_DONTDUMP` become
+the region's own flags (`memory/` `RegionPerms::DONTCOPY`, `DONTDUMP`), which
+fork and core dumps read and `madvise` changes later, as it does
+`VM_WIPEONFORK`. `/proc/<pid>/smaps` shows them (`dc de wf dd pf io`, `dc`,
+`wf` and `dd` from the region). The default sets nothing. Overlay forwards it. A private
 PFN mapping is always `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP` and
 takes `VM_DONTCOPY` from `PrivatePfnMap::dont_copy`. `procfs::ProcVma`
 carries a VMA's `MmapVmFlags` as `vm_flags` and the `madvise` flags the

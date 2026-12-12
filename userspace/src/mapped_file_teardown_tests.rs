@@ -260,7 +260,7 @@ fn smoke_fork_child_teardown_writes_nothing_inline() -> TestResult {
         // The parent writes through its mapping, then forks: the child
         // inherits the owner row and maps the same frame.
         dirty(phys);
-        fork_address_space(PARENT, CHILD);
+        fork_address_space(PARENT, CHILD, &[]);
         // The fork's own reference: the memory hook's plain retain. The
         // page already records that a writable mapping holds it.
         let _ = retain_shared_file_page(phys.raw());

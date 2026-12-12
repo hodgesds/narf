@@ -867,6 +867,16 @@ impl RegionPerms {
     /// keeps it only if both sides have it, and it never stands in a merge's
     /// way (VM_STICKY).
     pub const SOFT_CLEAN: RegionPerms;
+    /// Linux VM_DONTCOPY (bit 3): fork leaves the VMA out of the child.
+    /// madvise(MADV_DONTFORK / MADV_DOFORK), and a driver's mmap flags.
+    pub const DONTCOPY: RegionPerms;
+    /// Linux VM_WIPEONFORK (bit 4): the fork child gets the VMA without its
+    /// pages. madvise(MADV_WIPEONFORK / MADV_KEEPONFORK), private anonymous
+    /// memory only; the child keeps the flag.
+    pub const WIPEONFORK: RegionPerms;
+    /// Linux VM_DONTDUMP (bit 5): a core dump leaves the contents out.
+    /// madvise(MADV_DONTDUMP / MADV_DODUMP), and a driver's mmap flags.
+    pub const DONTDUMP: RegionPerms;
     /// Requested memory type, stored in bits 24..=26 outside PROT_MASK, so
     /// mprotect, VMA splits, mremap and fork preserve it. Zero = WriteBack.
     pub const fn memory_type(self) -> MemoryType;
@@ -1123,6 +1133,8 @@ impl AddressSpace {
     /// whose frames become newly shared are write-protected before return.
     /// Ordinary child leaves may remain absent and fault in from retained
     /// Region backing; huge mappings are copied and installed eagerly.
+    /// DONTCOPY VMAs (base-page or hugetlb) are left out; a WIPEONFORK VMA
+    /// comes with no page, swap entry or guard marker (`dup_mmap`).
     pub unsafe fn clone_for_fork(&self) -> Result<Self, AddressSpaceError>;
     /// Back one anonymous/file-demand page. An already-backed not-present
     /// fault fallibly reserves the rmap hash row and any alias capacity before
@@ -1341,6 +1353,21 @@ impl AddressSpace {
         -> Result<(), AddressSpaceError>;
     pub fn madvise_guard_remove(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
+    /// madvise(MADV_DONTFORK, DOFORK, WIPEONFORK, KEEPONFORK, DONTDUMP,
+    /// DODUMP): `madvise_walk_vmas` setting or clearing DONTCOPY, WIPEONFORK
+    /// or DONTDUMP, splitting the VMAs at the range's ends where the flag
+    /// changes (a hugetlb one only on a huge page boundary). The refusals of
+    /// `madvise_vma_behavior` (DOFORK on VM_SPECIAL or hugetlb, WIPEONFORK on
+    /// a file or shared VMA, DODUMP on VM_SPECIAL but hugetlb) and a split
+    /// that `unsplittable` (the driver's `may_split`) or a huge page boundary
+    /// refuses end the walk with `OutOfRange` (EINVAL) after the VMAs before;
+    /// a hole is `Unmapped` (ENOMEM) once the rest is done; a split without
+    /// memory is `AllocationFailed` (EAGAIN). `VmaFlagAdvice` is one of
+    /// DontFork, DoFork, WipeOnFork, KeepOnFork, DontDump, DoDump.
+    pub fn madvise_vma_flags(&self, base: VirtAddr, len: u64, advice: VmaFlagAdvice,
+        unsplittable: &[(u64, u64)]) -> Result<(), AddressSpaceError>;
+    /// The first gapless run of VMAs in `[lo, hi)`, clipped to it.
+    pub fn next_mapped_span(&self, lo: u64, hi: u64) -> Option<(u64, u64)>;
     /// Whether the page containing `va` carries a guard marker.
     pub fn is_guard_page(&self, va: VirtAddr) -> bool;
     /// Materialize only current regions intersecting a page-aligned user range.
@@ -1804,7 +1831,12 @@ impl AddressSpace {
 /// Callers that create SHARED mappings without EXTERNAL_REFS must either
 /// install this hook or guarantee that the backing intrinsically outlives all
 /// address-space aliases.
-pub fn install_address_space_fork_hook(fork: fn(parent_id: u64, child_id: u64));
+/// `dont_copy` is the `[base, end)` of every VMA the child did not get
+/// (VM_DONTCOPY), in address order: their owners, and the policies of their
+/// ranges, are not the child's either.
+pub fn install_address_space_fork_hook(
+    fork: fn(parent_id: u64, child_id: u64, dont_copy: &[(u64, u64)]),
+);
 /// Retire upper-layer VMA ownership after the final address-space reference
 /// has invalidated all leaves and released their backing.
 pub fn install_address_space_drop_hook(drop: fn(address_space_id: u64));
@@ -2419,6 +2451,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   leaf and cannot become the only owner before the copy is made, for the
   owners that move keep their references until afterwards. For shared memory it
   covers all of them, or the move is refused.
+- Fork leaves a DONTCOPY VMA out of the child and gives a WIPEONFORK one to it
+  with empty backing; neither is marked COW, retained, or write-protected in
+  the parent, and none of their swap entries or guard markers reach the child.
+  The fork hook gets the DONTCOPY spans, taken under the parent's VMA
+  transaction with the child's table, so the upper layer leaves out exactly
+  the owners and policies of the VMAs memory left out.
 - A private fork preserves each VMA's logical POSIX WRITE bit and marks it
   COW. Hardware leaves remain read-only while their backing-frame refcount is
   greater than one. Pinned writable private pages are instead copied for the

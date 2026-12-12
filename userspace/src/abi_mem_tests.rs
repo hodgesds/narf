@@ -1032,7 +1032,8 @@ fn smoke_abi_mem_mbind_ranges_inherited_by_forked_child() -> TestResult {
         }
 
         crate::handlers::drop_address_space_mbind_ranges(CHILD_SCOPE);
-        crate::handlers::fork_address_space_mbind_ranges(parent_scope, CHILD_SCOPE);
+        // The child got every VMA: no range stays behind.
+        crate::handlers::fork_address_space_mbind_ranges(parent_scope, CHILD_SCOPE, &[]);
         let child_ranges = crate::handlers::__test_mbind_range_count(CHILD_SCOPE);
         crate::handlers::drop_address_space_mbind_ranges(CHILD_SCOPE);
         if child_ranges != parent_ranges {
