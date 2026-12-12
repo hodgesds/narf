@@ -1832,7 +1832,7 @@ pub mod rseq {
     pub fn register(t: &TaskCputime, version: u8);    // has_rseq = version + force_update
     pub fn reset(t: &TaskCputime);                    // rseq_reset
     pub fn set(t: &TaskCputime, word: u8);            // rseq_fork's copy
-    pub fn membarrier_ipi();                          // ipi_rseq on this CPU
+    pub fn membarrier_ipi(mm: u64) -> u64;            // ipi_rseq on this CPU, a smp_call CallFn
 }
 pub mod mm_cid {
     pub const MM_CID_UNSET: u32; pub const MM_CID_ONCPU: u32; pub const MM_CID_TRANSIT: u32;
@@ -1860,7 +1860,10 @@ pub fn task_mm_cid(id: TaskId) -> Option<Arc<mm_cid::MmCid>>;
   `IDS_CHANGED` is set, a legacy one always gets both. `frame/` sets
   `USER_IRQ` at an interrupt or exception from user mode (not a system call
   or NMI). The return-to-user test is one load of the word and a bit test,
-  as Linux's `TIF_RSEQ`.
+  as Linux's `TIF_RSEQ`. `membarrier_ipi(mm)` is `ipi_rseq` for the running
+  task when it holds the concurrency ids at `mm` (they stand for its
+  address space); `membarrier(2)`'s `PRIVATE_EXPEDITED_RSEQ` runs it on its
+  target CPUs through `narf_lib::smp_call::call_on_many`.
 - **Concurrency ids.** Every live user task (the registry of
   `register_live_user_address_space`) is a user of its address space's
   `MmCid`, shared by every task in that space, from spawn to its slot's end

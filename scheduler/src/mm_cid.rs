@@ -134,7 +134,7 @@ impl TaskCid {
     }
 
     #[inline]
-    fn mm_ptr(&self) -> *const MmCid {
+    pub(crate) fn mm_ptr(&self) -> *const MmCid {
         self.mm.load(Ordering::Acquire)
     }
 }

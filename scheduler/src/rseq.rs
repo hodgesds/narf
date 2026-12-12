@@ -235,25 +235,37 @@ pub fn set(t: &TaskCputime, word: u8) {
     t.rseq.store(word);
 }
 
-/// `ipi_rseq` (`kernel/sched/membarrier.c`), on the CPU the IPI landed on:
-/// a V2 registration is handled as a switch would be, a legacy one is
-/// forced to update.
-pub fn membarrier_ipi() {
+/// `ipi_rseq` (`kernel/sched/membarrier.c`), on the CPU the IPI landed on,
+/// for the running task if it uses the concurrency ids at `mm` (an
+/// `Arc::as_ptr` of its address space's [`crate::mm_cid::MmCid`], which
+/// stands for the address space). Linux picks the CPUs whose
+/// `rq->curr->mm` is the caller's and then acts on whatever runs there;
+/// the check here, made when the IPI lands, leaves alone a task of another
+/// address space switched in meanwhile. A
+/// [`narf_lib::smp_call::CallFn`]; returns 0.
+pub fn membarrier_ipi(mm: u64) -> u64 {
     // The caller's stores are visible to the task before it resumes
     // (`smp_mb()` in `ipi_rseq`).
     core::sync::atomic::fence(Ordering::SeqCst);
-    narf_lib::sync::without_interrupts(|| {
-        with_current(|t| {
-            let ev = t.rseq.load();
-            if ev & HAS_V2 != 0 {
-                if ev & (USER_IRQ | IDS_CHANGED) != 0 {
-                    t.rseq.store(ev | SCHED_SWITCH);
-                }
-            } else if ev & HAS_V1 != 0 {
-                t.rseq.store(ev | IDS_CHANGED | SCHED_SWITCH);
-            }
-        })
-    });
+    narf_lib::sync::without_interrupts(|| with_current(|t| ipi_event(t, mm)));
+    0
+}
+
+/// `ipi_rseq`'s event for `t`, if it is in `mm`: a V2 registration is
+/// handled as a switch would be (`rseq_sched_switch_event`), a legacy one
+/// is forced to update. `t`'s own CPU with interrupts masked.
+fn ipi_event(t: &TaskCputime, mm: u64) {
+    if t.mm_cid.mm_ptr() as u64 != mm {
+        return;
+    }
+    let ev = t.rseq.load();
+    if ev & HAS_V2 != 0 {
+        if ev & (USER_IRQ | IDS_CHANGED) != 0 {
+            t.rseq.store(ev | SCHED_SWITCH);
+        }
+    } else if ev & HAS_V1 != 0 {
+        t.rseq.store(ev | IDS_CHANGED | SCHED_SWITCH);
+    }
 }
 
 /// Test-only: `t`'s word after a switch in.
@@ -299,4 +311,36 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("scheduler/rseq", smoke_rseq_switch_event_by_abi_version);
+
+    /// `ipi_rseq` acts only on a task of the address space the membarrier
+    /// names, as a switch would for V2 and as a forced update for legacy.
+    fn smoke_rseq_membarrier_ipi_event() -> TestResult {
+        use alloc::sync::Arc;
+        let t = Arc::new(TaskCputime::new());
+        let mm = crate::mm_cid::MmCid::new(narf_lib::cpumask::CpuMask::first_n(
+            narf_lib::percpu::MAX_CPUS,
+        ));
+        let other = crate::mm_cid::MmCid::new(narf_lib::cpumask::CpuMask::single(0));
+        crate::mm_cid::attach(&t, &mm);
+        let here = Arc::as_ptr(&mm) as u64;
+        let cases: [(u8, u64, u8); 5] = [
+            (HAS_V1, Arc::as_ptr(&other) as u64, HAS_V1),
+            (HAS_V1, here, HAS_V1 | IDS_CHANGED | SCHED_SWITCH),
+            (HAS_V2, here, HAS_V2),
+            (HAS_V2 | USER_IRQ, here, HAS_V2 | USER_IRQ | SCHED_SWITCH),
+            (0, here, 0),
+        ];
+        let mut outcome = TestResult::Pass;
+        for (word, target, want) in cases {
+            set(&t, word);
+            narf_lib::sync::without_interrupts(|| ipi_event(&t, target));
+            if t.rseq.load() != want {
+                outcome = TestResult::Fail("the membarrier event differs from ipi_rseq's");
+                break;
+            }
+        }
+        crate::mm_cid::detach(&t);
+        outcome
+    }
+    kernel_test_in!("scheduler/rseq", smoke_rseq_membarrier_ipi_event);
 }
