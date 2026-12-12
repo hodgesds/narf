@@ -29,13 +29,19 @@
 //!   (`narf_interrupts::wake::enable_irq_wake`) so an attention
 //!   interrupt during the suspend window latches a system wakeup.
 //!   A device that may not wake is never armed.
-//! - **Resume:** disarm the wake IRQ first, then `RESET` + re-init through the transport reset
-//!   entry point (`I2cHidDriver::reset_transport`, issue #2814:
-//!   RESET opcode 0x01, then poll the Input register for the
-//!   zero-length sentinel, exactly as `I2cHidDriver::reset` does;
-//!   re-read the HID descriptor; `SET_POWER(ON)` 0x08/0x00),
-//!   then the full MT mode restore (`mt_set_modes`, NORMAL + ALL,
-//!   issue #2801) — a RESET drops the modes, so without the
+//! - **Resume:** disarm the wake IRQ first, then wake the device
+//!   the way Linux `i2c_hid_core_resume` does (issue #2816): a
+//!   device with `I2C_HID_QUIRK_RESET_ON_RESUME` is `RESET` +
+//!   re-initialised through the transport reset entry point
+//!   (`I2cHidDriver::reset_transport`, issue #2814: RESET opcode
+//!   0x01, then poll the Input register for the zero-length
+//!   sentinel, exactly as `I2cHidDriver::reset` does; re-read the
+//!   HID descriptor; `SET_POWER(ON)` 0x08/0x00); every other
+//!   device only gets `SET_POWER(ON)`, so it keeps the state it
+//!   retained across suspend. Then, either way, the full MT mode
+//!   restore (`mt_set_modes`, NORMAL + ALL, issue #2801 — Linux
+//!   `mt_reset_resume`, which `i2c_hid_core_resume` runs on every
+//!   resume) — after a RESET the modes are gone, so without the
 //!   re-apply the touchpad falls back to legacy mouse-emulation
 //!   reporting.
 //!
@@ -66,7 +72,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::DeviceSuspendError;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture};
 
-use crate::i2c_hid::{HidDescriptor, I2cHidDriver, POWER_SLEEP};
+use crate::i2c_hid::{HidDescriptor, I2cHidDriver, POWER_ON, POWER_SLEEP};
 
 /// Wakeup-source configuration for one bound device (issue #2823).
 ///
@@ -535,27 +541,40 @@ async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> 
     Ok(())
 }
 
-/// Re-arm one device: RESET + re-init via the transport reset
-/// entry point (`I2cHidDriver::reset_transport`, issue #2814:
-/// RESET with bounded retry, descriptor re-read, SET_POWER(ON)),
-/// then the full MT mode restore (`mt_set_modes`, NORMAL + ALL,
-/// issue #2801) when the device had MT modes at probe time.
+/// Re-arm one device (Linux `i2c_hid_core_resume`,
+/// `drivers/hid/i2c-hid/i2c-hid-core.c`, v7.4-rc5, issue #2816):
 ///
-/// Whether resume RESETs at all is #2816's scope (Linux resets
-/// only on the RESET_ON_RESUME quirk): this path still RESETs
-/// unconditionally, it just goes through the reset entry point
-/// now, so #2816 can gate that one call later.
+/// - `I2C_HID_QUIRK_RESET_ON_RESUME` devices (any ALPS PID,
+///   Synaptics SYNA2393) are RESET + re-initialised via the
+///   transport reset entry point (`I2cHidDriver::reset_transport`,
+///   issue #2814: RESET with bounded retry, descriptor re-read,
+///   SET_POWER(ON)) — Linux's `i2c_hid_start_hwreset` +
+///   `i2c_hid_finish_hwreset` ("some ALPS touchpads generate IRQ
+///   storm without reset").
+/// - Every other device is only powered on — Linux's
+///   `i2c_hid_set_power(ihid, I2C_HID_PWR_ON)`: "Instead of
+///   resetting device, simply powers the device on." No RESET, no
+///   descriptor re-read; the device keeps what it retained across
+///   suspend. A failed SET_POWER(ON) fails the resume, as Linux
+///   returns that error.
+///
+/// Then, either way, the full MT mode restore (`mt_set_modes`,
+/// NORMAL + ALL, issue #2801) when the device had MT modes at
+/// probe time: Linux runs `hid_driver_reset_resume` →
+/// `mt_reset_resume` after both branches.
 ///
 /// Goodix 27c6:0d42 first waits 1500 ms before the wakeup (Linux
 /// `I2C_HID_QUIRK_DELAY_WAKEUP_AFTER_RESUME`,
 /// `i2c-hid-core.c:1851-1861`): "if we send wakeup too early, the
 /// device will never trigger input interrupts." The delay goes
-/// before the RESET — the wakeup — not after it. The 60 ms
-/// post-PWR_ON settle is already inside `set_power`, so it applies
-/// to the POWER_ON below without a second sleep here.
+/// before the wakeup (SET_POWER(ON), or RESET for a reset-on-resume
+/// device), not after it. 0d42 carries no `RESET_ON_RESUME`, so it
+/// is only powered on. The 60 ms post-PWR_ON settle is already
+/// inside `set_power`, so it applies to the POWER_ON below without
+/// a second sleep here.
 async fn resume_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
-    // Disarm before the RESET: the device is awake again, its IRQ
-    // is an ordinary IRQ now, and a RESET-time delivery must not
+    // Disarm before the wakeup: the device is awake again, its IRQ
+    // is an ordinary IRQ now, and a wakeup-time delivery must not
     // latch a stale wakeup. Linux disarms wake IRQs in
     // `dpm_resume_noirq`, before the device resume callbacks run.
     disarm_wake(device);
@@ -571,17 +590,36 @@ async fn resume_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
         device.hid_desc_register,
         device.descriptor,
     );
-    driver
-        .reset_transport(&crate::i2c_hid::RetryPolicy::default())
-        .await
-        .map_err(|_| DeviceSuspendError::DriverError)?;
+    let quirks = crate::i2c_hid_quirks::quirks_for(
+        device.descriptor.w_vendor_id,
+        device.descriptor.w_product_id,
+    );
+    if quirks.contains(crate::i2c_hid_quirks::I2cHidQuirks::RESET_ON_RESUME) {
+        driver
+            .reset_transport(&crate::i2c_hid::RetryPolicy::default())
+            .await
+            .map_err(|_| DeviceSuspendError::DriverError)?;
+    } else {
+        driver
+            .set_power(POWER_ON)
+            .await
+            .map_err(|_| DeviceSuspendError::DriverError)?;
+        // The device is started (the pump runs it); the snapshot
+        // handle only mirrors that so the mode restore's GET/SET
+        // pass the STARTED gate (issue #2814). `reset_transport`
+        // marks it started itself on the RESET branch.
+        driver.mark_started();
+    }
     if let Some(modes) = &device.mt_modes {
         // Full mode restore (Linux `mt_resume` / `mt_reset_resume`,
         // `hid-multitouch.c:2227-2246`): NORMAL latency, ALL
-        // reports. A RESET drops the device modes, so without this
-        // the pad falls back to legacy mouse-emulation reporting.
-        // A failed restore is an error, as the old single-mode
-        // restore was: resume must leave the modes applied.
+        // reports — on both branches, as Linux runs
+        // `hid_driver_reset_resume` after the reset and after the
+        // plain power-on alike. A RESET drops the device modes, so
+        // without this the pad falls back to legacy mouse-emulation
+        // reporting. A failed restore is an error, as the old
+        // single-mode restore was: resume must leave the modes
+        // applied.
         crate::hid_mt_features::set_modes(
             &modes.descriptor,
             &driver,
@@ -843,10 +881,24 @@ pub mod tests {
         smoke_i2c_hid_pm_suspend_applies_mt_modes_before_sleep
     );
 
-    fn smoke_i2c_hid_pm_resume_resets_powers_on_restores_mt_modes() -> TestResult {
-        // MT modes snapshot from the canonical PTP fixture (Device
-        // Mode Feature report ID 3, one body byte).
-        let Some(bus) = record_mock_device(Some(snapshot_from_ptp_blob())) else {
+    /// Synaptics SYNA2393 (`06cb:7a13`): a Linux
+    /// `I2C_HID_QUIRK_RESET_ON_RESUME` row, so its resume RESETs.
+    const SYNA2393_VID: u16 = 0x06cb;
+    const SYNA2393_PID: u16 = 0x7a13;
+
+    fn smoke_i2c_hid_pm_resume_reset_on_resume_quirk_resets_and_restores_mt_modes() -> TestResult {
+        // A RESET_ON_RESUME device (Linux `i2c_hid_core_resume`'s
+        // quirk branch) with an MT modes snapshot from the
+        // canonical PTP fixture (Device Mode Feature report ID 3,
+        // one body byte).
+        if !crate::i2c_hid_quirks::quirks_for(SYNA2393_VID, SYNA2393_PID)
+            .contains(crate::i2c_hid_quirks::I2cHidQuirks::RESET_ON_RESUME)
+        {
+            return TestResult::Fail("SYNA2393 fixture must carry RESET_ON_RESUME");
+        }
+        let Some(bus) =
+            record_mock_device_for(Some(snapshot_from_ptp_blob()), SYNA2393_VID, SYNA2393_PID)
+        else {
             return TestResult::Fail("setup descriptor read failed");
         };
         // RESET's sentinel poll reads the Input register; stage a
@@ -858,7 +910,7 @@ pub mod tests {
         // SETting it (read-modify-write), so stage that response
         // last.
         bus.stage_read(alloc::vec![0u8, 0u8]);
-        bus.stage_read(make_descriptor_bytes());
+        bus.stage_read(make_descriptor_bytes_for(SYNA2393_VID, SYNA2393_PID));
         bus.stage_read(get_feature_mode_response());
         let devices = __devices_for_test();
         let r = run(__resume_one_for_test(&devices[0]));
@@ -902,34 +954,116 @@ pub mod tests {
     }
     kernel_test_in!(
         "drivers/input/i2c-hid-pm",
-        smoke_i2c_hid_pm_resume_resets_powers_on_restores_mt_modes
+        smoke_i2c_hid_pm_resume_reset_on_resume_quirk_resets_and_restores_mt_modes
     );
 
-    fn smoke_i2c_hid_pm_resume_without_mt_modes_skips_restore() -> TestResult {
-        let Some(bus) = record_mock_device(None) else {
+    /// The RESET command frame: [cmd 0x0005 LE][data 0x00][opcode
+    /// 0x01]. Resume of a device without `RESET_ON_RESUME` must
+    /// never put it on the wire (issue #2816).
+    fn is_reset_frame(w: &[u8]) -> bool {
+        *w == [0x05u8, 0x00, 0x00, 0x01]
+    }
+
+    fn smoke_i2c_hid_pm_resume_without_reset_quirk_powers_on_and_restores_mt_modes() -> TestResult {
+        // Issue #2816: a device without RESET_ON_RESUME (the
+        // fixture is an Elan 04f3:3045 PTP pad, whose Linux row
+        // carries NO_WAKEUP_AFTER_RESET + BOGUS_IRQ only) is just
+        // powered on — Linux `i2c_hid_core_resume`'s
+        // `i2c_hid_set_power(ihid, I2C_HID_PWR_ON)` branch — and
+        // then gets the MT mode restore (`mt_reset_resume`). No
+        // RESET, no descriptor re-read: the mode GET is the first
+        // read the resume does, so only its response is staged.
+        if crate::i2c_hid_quirks::quirks_for(0x04F3, 0x3045)
+            .contains(crate::i2c_hid_quirks::I2cHidQuirks::RESET_ON_RESUME)
+        {
+            return TestResult::Fail("Elan fixture must not carry RESET_ON_RESUME");
+        }
+        let Some(bus) = record_mock_device(Some(snapshot_from_ptp_blob())) else {
+            return TestResult::Fail("setup descriptor read failed");
+        };
+        bus.stage_read(get_feature_mode_response());
+        let devices = __devices_for_test();
+        if run(__resume_one_for_test(&devices[0])).is_err() {
+            return TestResult::Fail("resume_one errored on a healthy mock bus");
+        }
+        let writes = bus.writes();
+        if writes.iter().any(|w| is_reset_frame(w.as_slice())) {
+            return TestResult::Fail("resume RESET a device without RESET_ON_RESUME");
+        }
+        // [0] desc-pointer (setup); [1] SET_POWER(ON)
+        // [05 00 00 08]; [2] GET_FEATURE(Device Mode);
+        // [3] SET_FEATURE(Device Mode).
+        if writes.len() != 4 {
+            return TestResult::Fail("expected desc + ON + GET + SET_FEATURE writes");
+        }
+        if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+            return TestResult::Fail("SET_POWER(ON) frame bytes wrong");
+        }
+        if writes[2] != alloc::vec![0x05, 0x00, 0x33, 0x02, 0x06, 0x00] {
+            return TestResult::Fail("GET_FEATURE(Device Mode) frame bytes wrong");
+        }
+        if writes[3] != alloc::vec![0x05, 0x00, 0x33, 0x03, 0x06, 0x00, 0x04, 0x00, 0x03, 0x03] {
+            return TestResult::Fail("MT mode SET_FEATURE(Device Mode) frame bytes wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid-pm",
+        smoke_i2c_hid_pm_resume_without_reset_quirk_powers_on_and_restores_mt_modes
+    );
+
+    fn smoke_i2c_hid_pm_resume_reset_on_resume_alps_wildcard_resets() -> TestResult {
+        // Any ALPS PID (Linux `USB_VENDOR_ID_ALPS_JP`, `HID_ANY_ID`
+        // row) carries RESET_ON_RESUME: a non-MT ALPS device is
+        // powered on, RESET and re-read, with no mode restore.
+        let Some(bus) = record_mock_device_for(None, 0x044e, 0x1234) else {
             return TestResult::Fail("setup descriptor read failed");
         };
         bus.stage_read(alloc::vec![0u8, 0u8]);
-        bus.stage_read(make_descriptor_bytes());
+        bus.stage_read(make_descriptor_bytes_for(0x044e, 0x1234));
         let devices = __devices_for_test();
         if run(__resume_one_for_test(&devices[0])).is_err() {
             return TestResult::Fail("resume_one errored on a healthy mock bus");
         }
         let writes = bus.writes();
         // desc-pointer + ON preamble + RESET + re-read; the
-        // trailing SET_POWER(ON) is a no-op after the preamble,
-        // and no GET/SET_FEATURE follows without MT modes.
+        // trailing SET_POWER(ON) is a no-op after the preamble.
         if writes.len() != 4 {
-            return TestResult::Fail("non-MT resume must not emit a SET_FEATURE write");
+            return TestResult::Fail("expected desc + ON + RESET + re-read writes");
         }
         if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
             return TestResult::Fail("SET_POWER(ON) preamble frame bytes wrong");
         }
-        if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
-            return TestResult::Fail("RESET frame bytes wrong");
+        if !is_reset_frame(&writes[2]) {
+            return TestResult::Fail("ALPS resume did not RESET");
         }
         if writes[3] != alloc::vec![0x01, 0x00] {
             return TestResult::Fail("reset_transport descriptor re-read pointer wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid-pm",
+        smoke_i2c_hid_pm_resume_reset_on_resume_alps_wildcard_resets
+    );
+
+    fn smoke_i2c_hid_pm_resume_without_mt_modes_skips_restore() -> TestResult {
+        let Some(bus) = record_mock_device(None) else {
+            return TestResult::Fail("setup descriptor read failed");
+        };
+        let devices = __devices_for_test();
+        if run(__resume_one_for_test(&devices[0])).is_err() {
+            return TestResult::Fail("resume_one errored on a healthy mock bus");
+        }
+        let writes = bus.writes();
+        // desc-pointer + SET_POWER(ON) only: no RESET (no
+        // RESET_ON_RESUME quirk), and no GET/SET_FEATURE follows
+        // without MT modes.
+        if writes.len() != 2 {
+            return TestResult::Fail("non-MT resume must emit only SET_POWER(ON)");
+        }
+        if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+            return TestResult::Fail("SET_POWER(ON) frame bytes wrong");
         }
         TestResult::Pass
     }
@@ -952,14 +1086,11 @@ pub mod tests {
     fn smoke_i2c_hid_pm_resume_powers_on_with_settle_delay() -> TestResult {
         // `set_power(POWER_ON)` sleeps POWER_ON_SETTLE_MS (60 ms,
         // Linux `i2c_hid_set_power`): a plain resume must take at
-        // least that long and still emit the SET_POWER(ON) preamble
-        // + RESET. The settle now happens in the reset preamble
-        // rather than in a trailing SET_POWER(ON).
+        // least that long and emit the SET_POWER(ON) — the only
+        // wire frame for a device without RESET_ON_RESUME.
         let Some(bus) = record_mock_device(None) else {
             return TestResult::Fail("setup descriptor read failed");
         };
-        bus.stage_read(alloc::vec![0u8, 0u8]);
-        bus.stage_read(make_descriptor_bytes());
         let devices = __devices_for_test();
         let start = narf_time::Instant::now();
         if run(__resume_one_for_test(&devices[0])).is_err() {
@@ -969,7 +1100,7 @@ pub mod tests {
             return TestResult::Fail("resume did not wait out the 60 ms PWR_ON settle");
         }
         let writes = bus.writes();
-        if writes.len() != 4 || writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+        if writes.len() != 2 || writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
             return TestResult::Fail("resume wire sequence wrong");
         }
         TestResult::Pass
@@ -982,10 +1113,12 @@ pub mod tests {
     fn smoke_i2c_hid_pm_resume_goodix_0d42_delays_wakeup() -> TestResult {
         // Goodix 27c6:0d42 (Linux
         // `I2C_HID_QUIRK_DELAY_WAKEUP_AFTER_RESUME`): resume waits
-        // 1500 ms BEFORE the wakeup — the RESET must still be the
-        // first wire frame after the wait, and the whole resume
-        // takes at least the quirk delay (plus the 60 ms PWR_ON
-        // settle inside `set_power`).
+        // 1500 ms BEFORE the wakeup, and the whole resume takes at
+        // least the quirk delay (plus the 60 ms PWR_ON settle
+        // inside `set_power`). 0d42 carries no RESET_ON_RESUME, so
+        // Linux never RESETs it on resume (issue #2816): the
+        // SET_POWER(ON) wakeup is the only wire frame after the
+        // wait.
         let Some(bus) = record_mock_device_for(
             None,
             crate::hid_goodix::GOODIX_VENDOR_ID,
@@ -993,11 +1126,6 @@ pub mod tests {
         ) else {
             return TestResult::Fail("setup descriptor read failed");
         };
-        bus.stage_read(alloc::vec![0u8, 0u8]);
-        bus.stage_read(make_descriptor_bytes_for(
-            crate::hid_goodix::GOODIX_VENDOR_ID,
-            crate::hid_goodix::GOODIX_0D42,
-        ));
         let devices = __devices_for_test();
         let start = narf_time::Instant::now();
         if run(__resume_one_for_test(&devices[0])).is_err() {
@@ -1007,14 +1135,14 @@ pub mod tests {
             return TestResult::Fail("0d42 resume did not wait out the 1500 ms wakeup delay");
         }
         let writes = bus.writes();
-        if writes.len() != 4 {
-            return TestResult::Fail("0d42 resume must emit ON + RESET + re-read");
+        if writes.iter().any(|w| is_reset_frame(w.as_slice())) {
+            return TestResult::Fail("0d42 resume must not RESET");
+        }
+        if writes.len() != 2 {
+            return TestResult::Fail("0d42 resume must emit only SET_POWER(ON)");
         }
         if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
-            return TestResult::Fail("SET_POWER(ON) preamble frame bytes wrong");
-        }
-        if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
-            return TestResult::Fail("RESET frame bytes wrong");
+            return TestResult::Fail("SET_POWER(ON) frame bytes wrong");
         }
         TestResult::Pass
     }
@@ -1076,8 +1204,6 @@ pub mod tests {
         if writes.len() != 2 || writes[1] != alloc::vec![0x05, 0x00, 0x01, 0x08] {
             return TestResult::Fail("suspend did not emit SET_POWER(SLEEP)");
         }
-        bus.stage_read(alloc::vec![0u8, 0u8]);
-        bus.stage_read(make_descriptor_bytes());
         if run(__resume_one_for_test(&devices[0])).is_err() {
             return TestResult::Fail("resume_one errored on a healthy mock bus");
         }
@@ -1209,7 +1335,7 @@ pub mod tests {
             may_wakeup: true,
             vector: Some(48),
         };
-        let Some(bus) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, wakeup) else {
+        let Some(_) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, wakeup) else {
             return TestResult::Fail("setup descriptor read failed");
         };
         let devices = __devices_for_test();
@@ -1221,8 +1347,6 @@ pub mod tests {
         if !narf_interrupts::wake::wake_armed(48) {
             return TestResult::Fail("double suspend did not leave the wake vector armed");
         }
-        bus.stage_read(alloc::vec![0u8, 0u8]);
-        bus.stage_read(make_descriptor_bytes());
         if run(__resume_one_for_test(&devices[0])).is_err() {
             return TestResult::Fail("resume_one errored on a healthy mock bus");
         }
@@ -1299,15 +1423,14 @@ pub mod tests {
         // End-to-end through the real registries: reset the
         // system-PM registry, register our hook, prepare via the
         // transition API, then resume — asserting the wire sees
-        // SLEEP then RESET + ON, and the transition reports
-        // success. Proves the hook is actually reachable from the
-        // suspend coordinator, not just callable directly.
+        // SLEEP then ON (no RESET: the fixture has no
+        // RESET_ON_RESUME quirk, issue #2816), and the transition
+        // reports success. Proves the hook is actually reachable
+        // from the suspend coordinator, not just callable directly.
         narf_power::system_pm::__reset_for_test();
         let Some(bus) = record_mock_device(None) else {
             return TestResult::Fail("setup descriptor read failed");
         };
-        bus.stage_read(alloc::vec![0u8, 0u8]);
-        bus.stage_read(make_descriptor_bytes());
         register_pm();
         if narf_power::system_pm::async_system_pm_count() != 1 {
             return TestResult::Fail("hook was not the only registered async hook");
@@ -1325,13 +1448,10 @@ pub mod tests {
             return TestResult::Fail("resume transition reported failures");
         }
         let writes = bus.writes();
-        if writes.len() != 5 {
-            return TestResult::Fail("resume did not emit ON + RESET + re-read after prepare");
+        if writes.len() != 3 {
+            return TestResult::Fail("resume did not emit exactly SET_POWER(ON) after prepare");
         }
-        if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x08]
-            || writes[3] != alloc::vec![0x05, 0x00, 0x00, 0x01]
-            || writes[4] != alloc::vec![0x01, 0x00]
-        {
+        if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
             return TestResult::Fail("resume wire sequence wrong");
         }
         TestResult::Pass

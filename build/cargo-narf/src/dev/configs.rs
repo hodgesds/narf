@@ -1352,4 +1352,40 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn release_yml_publish_keeps_per_arch_ko_assets_distinct() {
+        // Both arches build the same 18 `.ko` file names, so the
+        // publish job must not merge `release-modules-x86_64` and
+        // `release-modules-aarch64` into one directory (the second
+        // download overwrites the first and only one arch ships,
+        // issue #3126). Pin the per-arch download dirs and the
+        // `<stem>-<arch>.ko` staging step.
+        let root = workspace_root();
+        let text = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
+            .expect("read .github/workflows/release.yml");
+        assert!(
+            !text.contains("pattern: release-modules-*"),
+            "publish must not merge the per-arch .ko artifacts with a pattern download"
+        );
+        for arch in ["x86_64", "aarch64"] {
+            assert!(
+                text.contains(&format!("path: release-modules/{arch}")),
+                "publish must download release-modules-{arch} into its own directory"
+            );
+        }
+        let stage = release_yml_step(&text, "Stage per-arch .ko release assets");
+        assert!(
+            stage.contains("for arch in x86_64 aarch64"),
+            "staging step must cover both arches: {stage}"
+        );
+        assert!(
+            stage.contains(r#"dest="assets/$stem-$arch.ko""#),
+            "staging step must name assets <stem>-<arch>.ko: {stage}"
+        );
+        assert!(
+            stage.contains("-eq 36"),
+            "staging step must check 36 staged assets (18 per arch): {stage}"
+        );
+    }
 }

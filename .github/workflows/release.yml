@@ -479,13 +479,46 @@ jobs:
           name: release-native-efi
           path: assets
       # The per-arch `.ko` sets built by the kernel job (issue #3126).
-      # They land as flat files in assets/, so the consolidated
-      # SHA256SUMS step below covers them with no change.
+      # Both arches build the same 18 file names (e.g.
+      # `narf_drivers_nvme.ko`), so they must NOT be merged into one
+      # directory: the second download would silently overwrite the
+      # first and only one arch would ship. Download each set into its
+      # own directory, then stage it into assets/ as flat
+      # `<stem>-<arch>.ko` files so the consolidated SHA256SUMS step
+      # below covers them with no change.
       - uses: actions/download-artifact@v4
         with:
-          pattern: release-modules-*
-          path: assets
-          merge-multiple: true
+          name: release-modules-x86_64
+          path: release-modules/x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-modules-aarch64
+          path: release-modules/aarch64
+      - name: Stage per-arch .ko release assets
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for arch in x86_64 aarch64; do
+            files=(release-modules/"$arch"/*.ko)
+            [[ ${#files[@]} -eq 18 ]] || {
+              echo "expected 18 .ko files in release-modules-$arch, found ${#files[@]}" >&2
+              exit 1
+            }
+            for f in "${files[@]}"; do
+              stem="$(basename "$f" .ko)"
+              dest="assets/$stem-$arch.ko"
+              [[ ! -e "$dest" ]] || {
+                echo "release asset name collision: $dest" >&2
+                exit 1
+              }
+              cp "$f" "$dest"
+            done
+          done
+          staged=(assets/*.ko)
+          [[ ${#staged[@]} -eq 36 ]] || {
+            echo "expected 36 staged .ko assets (18 per arch), found ${#staged[@]}" >&2
+            exit 1
+          }
       - name: Write consolidated package checksums
         run: |
           cd assets

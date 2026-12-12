@@ -114,7 +114,8 @@ module`, `src/iwlwifi/module/`). The module claims every PCI ID of the
 built-in table and runs the same transport, firmware and Gen2/Gen3 station
 code: firmware boot, scan, association with the in-driver supplicant, the
 data path and link loss. It takes its regulatory domain from the kernel
-through the `narf_wireless_regdomain` KABI. AP, P2P, monitor, scheduled
+through the `narf_wireless_regdomain` KABI. AP, P2P, monitor injection
+(capture is carried, receive-only), scheduled
 scan, MLO further links, roaming, WoWLAN/D3, system PM and BIOS SAR/PPAG
 are built-in only.
 
