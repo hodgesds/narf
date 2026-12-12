@@ -22,7 +22,7 @@ use narf_io::{alloc_coherent, DmaBuffer};
 use narf_ipc::{channel, Consumer, Producer, TrySendError};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
+use narf_net::{Frame, L4CsumKind, TxMeta, RX_RING_N, TX_RING_N};
 
 use crate::ixgbe::queues::RegBank;
 use crate::ixgbe::rxdesc::{AdvRxDescRead, AdvRxDescWb, ADV_RXD_STAT_DD};
@@ -279,7 +279,6 @@ pub const ADVTXD_POPTS_TXSM: u32 = 0x0200;
 pub(crate) const ADVTXD_PAYLEN_SHIFT: u32 = 14;
 pub const ADVTXD_TUCMD_IPV4: u32 = 0x400;
 pub const ADVTXD_TUCMD_L4T_TCP: u32 = 0x800;
-#[allow(dead_code)]
 pub(crate) const ADVTXD_TUCMD_L4T_UDP: u32 = 0x000;
 pub(crate) const ADVTXD_L4LEN_SHIFT: u32 = 8;
 pub const ADVTXD_MSS_SHIFT: u32 = 16;
@@ -331,13 +330,18 @@ impl AdvTxDesc {
 // ── Descriptor offload helpers ───────────────────────────────────────
 
 impl AdvTxDesc {
-    /// Build a TX descriptor with IP + TCP/UDP checksum offload.
-    /// POPTS bits are set in `olinfo`; PAYLEN is also loaded there.
+    /// Build a TX data descriptor with TCP/UDP checksum offload.
+    /// Only POPTS.TXSM is set (Linux `ixgbe_tx_olinfo_status`: TXSM
+    /// for checksum offload, IXSM only for IPv4 TSO — the stack
+    /// fills the IPv4 header checksum itself); PAYLEN is the full
+    /// frame size. The hardware takes the checksum start/kind from
+    /// the context descriptor (`AdvTxCtxtDesc::new_csum`) that must
+    /// precede this descriptor.
     pub fn with_csum(addr: u64, len: u16) -> Self {
         AdvTxDesc {
             addr,
             cmd_type_len: Self::ctrl_word(len),
-            olinfo: ((len as u32) << ADVTXD_PAYLEN_SHIFT) | ADVTXD_POPTS_IXSM | ADVTXD_POPTS_TXSM,
+            olinfo: ((len as u32) << ADVTXD_PAYLEN_SHIFT) | ADVTXD_POPTS_TXSM,
         }
     }
 
@@ -385,6 +389,27 @@ impl AdvTxCtxtDesc {
             seqnum_seed: 0,
             type_tucmd_mlhl,
             mss_l4len_idx,
+        }
+    }
+
+    /// Build a checksum-offload context descriptor (Linux
+    /// `ixgbe_tx_csum`): MACLEN is the bytes before the IP header
+    /// (in-band tags included, a hardware-inserted tag excluded),
+    /// IPLEN the IP header length, TUCMD.L4T the transport
+    /// (`ADVTXD_TUCMD_L4T_TCP` / `ADVTXD_TUCMD_L4T_UDP`). Like Linux,
+    /// TUCMD.IPV4 is not set: it only matters for IXSM and TSO.
+    /// `vlan_tag` is the 802.1Q tag to insert when the data
+    /// descriptor carries VLE.
+    pub fn new_csum(mac_len: u8, ip_len: u8, l4t: u32, vlan_tag: Option<u16>) -> Self {
+        let mut vlan_macip_lens = (ip_len as u32) | ((mac_len as u32) << ADVTXD_MACLEN_SHIFT);
+        if let Some(tag) = vlan_tag {
+            vlan_macip_lens |= (tag as u32) << ADVTXD_VLAN_SHIFT;
+        }
+        AdvTxCtxtDesc {
+            vlan_macip_lens,
+            seqnum_seed: 0,
+            type_tucmd_mlhl: ADVTXD_DCMD_DEXT | ADVTXD_DTYP_CTXT | l4t,
+            mss_l4len_idx: 0,
         }
     }
 
@@ -467,20 +492,94 @@ pub(crate) fn parse_tso_headers(head: &[u8], total_len: usize) -> Result<TsoHead
     })
 }
 
+/// Parsed header layout for a checksum-offload frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CsumHeaders {
+    /// Bytes before the IP header (Ethernet + in-band VLAN tags).
+    pub mac_len: u8,
+    /// IP header length in bytes.
+    pub ip_len: u8,
+    /// TUCMD.L4T for the transport.
+    pub l4t: u32,
+}
+
+/// Parse the header layout the checksum context needs (Linux
+/// `ixgbe_tx_csum` takes it from `skb_network_offset` /
+/// `skb_checksum_start_offset`). Accepts Ethernet with up to two
+/// in-band 802.1Q/802.1ad tags, then IPv4 (unfragmented) or IPv6
+/// with TCP or UDP directly after the fixed header, matching
+/// `kind`. IPv6 extension headers, IPv4 fragments, other
+/// protocols and SCTP (no CRC32c offload here) are rejected
+/// rather than sent with the checksum at a guessed offset. `head`
+/// is the frame's leading bytes; `total_len` the full length.
+pub(crate) fn parse_csum_headers(
+    head: &[u8],
+    total_len: usize,
+    kind: L4CsumKind,
+) -> Result<CsumHeaders, IxgbeError> {
+    let bad = IxgbeError::Other("csum offload: unsupported or malformed headers");
+    let byte = |i: usize| head.get(i).copied().ok_or(bad);
+    let mut ip = 14;
+    let mut ether = u16::from_be_bytes([byte(12)?, byte(13)?]);
+    for _ in 0..2 {
+        if ether != 0x8100 && ether != 0x88A8 {
+            break;
+        }
+        ether = u16::from_be_bytes([byte(ip + 2)?, byte(ip + 3)?]);
+        ip += 4;
+    }
+    let (ip_len, proto) = match ether {
+        0x0800 => {
+            let v = byte(ip)?;
+            let ihl = (v & 0x0F) as usize * 4;
+            // MF or a non-zero fragment offset: the L4 checksum
+            // covers the whole datagram, not this fragment.
+            let frag = u16::from_be_bytes([byte(ip + 6)?, byte(ip + 7)?]) & 0x3FFF;
+            if v >> 4 != 4 || ihl < 20 || frag != 0 {
+                return Err(bad);
+            }
+            (ihl, byte(ip + 9)?)
+        }
+        0x86DD => {
+            if byte(ip)? >> 4 != 6 {
+                return Err(bad);
+            }
+            (40, byte(ip + 6)?)
+        }
+        _ => return Err(bad),
+    };
+    let (l4t, csum_end) = match (kind, proto) {
+        // TCP checksum field at offset 16.
+        (L4CsumKind::Tcp, 6) => (ADVTXD_TUCMD_L4T_TCP, 18),
+        // UDP checksum field at offset 6.
+        (L4CsumKind::Udp, 17) => (ADVTXD_TUCMD_L4T_UDP, 8),
+        _ => return Err(bad),
+    };
+    if total_len < ip + ip_len + csum_end {
+        return Err(bad);
+    }
+    Ok(CsumHeaders {
+        mac_len: ip as u8,
+        ip_len: ip_len as u8,
+        l4t,
+    })
+}
+
 /// Plan the descriptor pair for one transmit: optional context
-/// descriptor (TSO and/or VLAN insertion) + data descriptor.
+/// descriptor (TSO, checksum offload and/or VLAN insertion) +
+/// data descriptor.
 /// Callers enforce their own length bound first (`tx`: copy-buffer
 /// bound, `tx_frame`: per-descriptor bound); `frame_len` fits u16
 /// by construction of those bounds. `head` is the frame's leading
 /// bytes (see `parse_tso_headers`); `tx()` passes the whole frame,
 /// `tx_frame()` a stack copy of the header region.
 ///
-/// VLAN + checksum offload without TSO is rejected: the csum path
-/// programs no context descriptor, so a VLAN context with IPLEN 0
-/// would misplace the hardware checksum computation (datasheet
-/// Table 7.35: XSUM consumes MACLEN/IPLEN). VLAN + TSO is fine —
-/// TSO parsing fills the context. The csum path gaining header
-/// parsing is a follow-up (spec §13j).
+/// Checksum offload always gets its own context descriptor (Linux
+/// `ixgbe_tx_csum` emits one per frame): TXSM consumes the
+/// MACLEN/IPLEN/L4T of whatever context the queue holds
+/// (datasheet Table 7.35), so relying on the loaded one would
+/// checksum at the offsets of the last TSO/VLAN frame, or at the
+/// reset values.
 fn tx_plan(
     phys: u64,
     frame_len: usize,
@@ -492,17 +591,17 @@ fn tx_plan(
         Some(mss) => Some((mss, parse_tso_headers(head, frame_len)?)),
         None => None,
     };
-    if meta.vlan_tag.is_some() && meta.csum_l4.is_some() && meta.tso_mss.is_none() {
-        return Err(IxgbeError::Other(
-            "vlan insertion with checksum offload requires TSO",
-        ));
-    }
-    let ctxt = match (tso, meta.vlan_tag) {
-        (Some((mss, h)), tag) => Some(AdvTxCtxtDesc::new_tso_v4(
+    let csum = match (tso, meta.csum_l4) {
+        (None, Some(kind)) => Some(parse_csum_headers(head, frame_len, kind)?),
+        _ => None,
+    };
+    let ctxt = match (tso, csum, meta.vlan_tag) {
+        (Some((mss, h)), _, tag) => Some(AdvTxCtxtDesc::new_tso_v4(
             h.mac_len, h.ip_len, h.l4_len, mss, tag,
         )),
-        (None, Some(tag)) => Some(AdvTxCtxtDesc::new_vlan(tag)),
-        (None, None) => None,
+        (None, Some(c), tag) => Some(AdvTxCtxtDesc::new_csum(c.mac_len, c.ip_len, c.l4t, tag)),
+        (None, None, Some(tag)) => Some(AdvTxCtxtDesc::new_vlan(tag)),
+        (None, None, None) => None,
     };
     let len = frame_len as u16;
     let mut desc = if let Some((_, h)) = tso {
@@ -510,7 +609,7 @@ fn tx_plan(
         // §7.2.3.2.4: in TSO, PAYLEN defines the payload size).
         let hdr = h.mac_len as usize + h.ip_len as usize + h.l4_len as usize;
         AdvTxDesc::with_tso(phys, len, (frame_len - hdr) as u32)
-    } else if meta.csum_l4.is_some() {
+    } else if csum.is_some() {
         AdvTxDesc::with_csum(phys, len)
     } else {
         AdvTxDesc {
