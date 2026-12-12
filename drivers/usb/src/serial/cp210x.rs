@@ -46,7 +46,13 @@
 //!
 //! ## Linux references
 //!
-//! `drivers/usb/serial/cp210x.c` — GPL-2.0-or-later.
+//! `drivers/usb/serial/cp210x.c` — GPL-2.0-only.
+//!
+//! The wire constants, the VID/PID table and the IFC_ENABLE /
+//! SET_BAUDRATE / SET_MHS encoders now live in
+//! `narf_drivers_usb_cp210x::codec` (re-exported below), whose header
+//! carries the Linux attribution; the loadable `cp210x.ko` uses the same
+//! codec.
 //!
 //! Key symbols cited:
 //! - `REQTYPE_*`: cp210x.c l.333–336
@@ -64,100 +70,19 @@
 
 use super::{DataBits, FlowControl, ModemStatus, Parity, StopBits, UsbSerial};
 
-// ── bmRequestType values ──────────────────────────────────────────
-
-/// Host-to-device, vendor class, interface recipient.
-/// Linux: cp210x.c l.333 `REQTYPE_HOST_TO_INTERFACE`
-pub const REQTYPE_HOST_TO_INTERFACE: u8 = 0x41;
-
-/// Device-to-host, vendor class, interface recipient.
-/// Linux: cp210x.c l.334 `REQTYPE_INTERFACE_TO_HOST`
-pub const REQTYPE_INTERFACE_TO_HOST: u8 = 0xC1;
-
-// ── bRequest values ───────────────────────────────────────────────
-
-/// Enable / disable the UART.  wValue = UART_ENABLE / UART_DISABLE.
-/// Linux: cp210x.c l.339 `CP210X_IFC_ENABLE`
-pub const IFC_ENABLE: u8 = 0x00;
-
-/// Set baud-rate divisor (legacy path, pre-CP2102).
-/// Linux: cp210x.c l.340 `CP210X_SET_BAUDDIV`
-pub const SET_BAUDDIV: u8 = 0x01;
-
-/// Set line characteristics (data bits / parity / stop bits).
-/// Linux: cp210x.c l.342 `CP210X_SET_LINE_CTL`
-pub const SET_LINE_CTL: u8 = 0x03;
-
-/// Set modem handshake lines (DTR / RTS, with write-enable masks).
-/// Linux: cp210x.c l.346 `CP210X_SET_MHS`
-pub const SET_MHS: u8 = 0x07;
-
-/// Get modem status byte (CTS / DSR / RI / DCD).
-/// Linux: cp210x.c l.347 `CP210X_GET_MDMSTS`
-pub const GET_MDMSTS: u8 = 0x08;
-
-/// Set baud rate directly (full 32-bit Hz value).
-/// Linux: cp210x.c l.364 `CP210X_SET_BAUDRATE`
-pub const SET_BAUDRATE: u8 = 0x1E;
-
-/// Set/clear the break condition. AN571 §5.20 `SET_BREAK`:
-/// bmRequestType 0x41, wValue = break state ([`BREAK_ON`] /
-/// [`BREAK_OFF`]), wIndex = interface, no data stage.
-pub const SET_BREAK: u8 = 0x05;
-
-/// AN571 §5.20: `SET_BREAK` wValue that starts transmitting a break.
-pub const BREAK_ON: u16 = 0x0001;
-
-/// AN571 §5.20: `SET_BREAK` wValue that resets (clears) the break.
-pub const BREAK_OFF: u16 = 0x0000;
-
-// ── IFC_ENABLE wValue constants ───────────────────────────────────
-
-/// Enable the UART (`wValue` for `IFC_ENABLE`).
-/// Linux: cp210x.c l.368 `UART_ENABLE`
-pub const UART_ENABLE: u16 = 0x0001;
-
-/// Disable the UART.
-/// Linux: cp210x.c l.369 `UART_DISABLE`
-pub const UART_DISABLE: u16 = 0x0000;
-
-// ── SET_LINE_CTL bit fields ───────────────────────────────────────
-
-// Data bits — bits 11:8
-// Linux: cp210x.c l.375–380
-pub const BITS_DATA_MASK: u16 = 0x0F00;
-pub const BITS_DATA_5: u16 = 0x0500;
-pub const BITS_DATA_6: u16 = 0x0600;
-pub const BITS_DATA_7: u16 = 0x0700;
-pub const BITS_DATA_8: u16 = 0x0800;
-
-// Parity — bits 7:4
-// Linux: cp210x.c l.382–387
-pub const BITS_PARITY_NONE: u16 = 0x0000;
-pub const BITS_PARITY_ODD: u16 = 0x0010;
-pub const BITS_PARITY_EVEN: u16 = 0x0020;
-pub const BITS_PARITY_MARK: u16 = 0x0030;
-pub const BITS_PARITY_SPACE: u16 = 0x0040;
-
-// Stop bits — bits 3:0
-// Linux: cp210x.c l.389–392
-pub const BITS_STOP_1: u16 = 0x0000;
-pub const BITS_STOP_1_5: u16 = 0x0001;
-pub const BITS_STOP_2: u16 = 0x0002;
-
-// ── SET_MHS and GET_MDMSTS bit fields ─────────────────────────────
-
-// SET_MHS wValue bits — Linux: cp210x.c l.399–406
-pub const CONTROL_DTR: u16 = 0x0001;
-pub const CONTROL_RTS: u16 = 0x0002;
-pub const CONTROL_CTS: u16 = 0x0010;
-pub const CONTROL_DSR: u16 = 0x0020;
-pub const CONTROL_RING: u16 = 0x0040;
-pub const CONTROL_DCD: u16 = 0x0080;
-/// Write-enable bit for DTR: must be set to actually change DTR.
-pub const CONTROL_WRITE_DTR: u16 = 0x0100;
-/// Write-enable bit for RTS: must be set to actually change RTS.
-pub const CONTROL_WRITE_RTS: u16 = 0x0200;
+// Wire constants, the VID/PID table and the IFC_ENABLE / SET_BAUDRATE /
+// SET_MHS encoders live in the shared codec crate so the loadable `.ko`
+// uses the same values; re-exported here so existing paths keep resolving.
+pub use narf_drivers_usb_cp210x::codec::{
+    build_ifc_enable, build_set_baudrate, encode_modem_ctrl, setup_packet, BITS_DATA_5,
+    BITS_DATA_6, BITS_DATA_7, BITS_DATA_8, BITS_DATA_MASK, BITS_PARITY_EVEN, BITS_PARITY_MARK,
+    BITS_PARITY_NONE, BITS_PARITY_ODD, BITS_PARITY_SPACE, BITS_STOP_1, BITS_STOP_1_5, BITS_STOP_2,
+    BREAK_OFF, BREAK_ON, CONTROL_CTS, CONTROL_DCD, CONTROL_DSR, CONTROL_DTR, CONTROL_RING,
+    CONTROL_RTS, CONTROL_WRITE_DTR, CONTROL_WRITE_RTS, GET_MDMSTS, IFC_ENABLE, LINE_CTL_8N1, PIDS,
+    PID_CP2101, PID_CP2102, PID_CP2103, PID_CP2105, PID_CP2108, PID_EA80,
+    REQTYPE_HOST_TO_INTERFACE, REQTYPE_INTERFACE_TO_HOST, SET_BAUDDIV, SET_BAUDRATE, SET_BREAK,
+    SET_LINE_CTL, SET_MHS, UART_DISABLE, UART_ENABLE, VID_SILABS,
+};
 
 // ── Line-control encoding ─────────────────────────────────────────
 
@@ -187,28 +112,6 @@ pub fn encode_line_ctl(data_bits: DataBits, parity: Parity, stop_bits: StopBits)
     db | par | stop
 }
 
-// ── Baud rate control transfer builder ───────────────────────────
-
-/// Build the control transfer parameters for `SET_BAUDRATE`.
-///
-/// `SET_BAUDRATE` takes the baud rate directly as a 32-bit
-/// little-endian value in the data stage.
-///
-/// Returns `(bmRequestType, bRequest, wValue, wIndex, data[4])` for
-/// a control-out transfer.  `iface` is the USB interface number.
-///
-/// Linux: cp210x.c `cp210x_change_speed` l.1074
-/// `cp210x_write_u32_reg(port, CP210X_SET_BAUDRATE, baud)`
-pub fn build_set_baudrate(baud: u32, iface: u8) -> (u8, u8, u16, u16, [u8; 4]) {
-    (
-        REQTYPE_HOST_TO_INTERFACE,
-        SET_BAUDRATE,
-        0,
-        iface as u16,
-        baud.to_le_bytes(),
-    )
-}
-
 /// Build the control transfer parameters for `SET_LINE_CTL`.
 ///
 /// Returns `(bmRequestType, bRequest, wValue, wIndex, wLength)`.
@@ -230,37 +133,6 @@ pub fn build_set_line_ctl(
         iface as u16,
         0,
     )
-}
-
-/// Build the control transfer parameters for `IFC_ENABLE`.
-///
-/// Pass `UART_ENABLE` to enable or `UART_DISABLE` to disable.
-///
-/// Linux: cp210x.c `cp210x_open` l.781 /
-/// `cp210x_close` l.797
-pub fn build_ifc_enable(enable: bool, iface: u8) -> (u8, u8, u16, u16, u16) {
-    let v = if enable { UART_ENABLE } else { UART_DISABLE };
-    (REQTYPE_HOST_TO_INTERFACE, IFC_ENABLE, v, iface as u16, 0)
-}
-
-// ── Modem control encoding ────────────────────────────────────────
-
-/// Encode DTR / RTS state into the `wValue` for `SET_MHS`.
-///
-/// CONTROL_WRITE_DTR and CONTROL_WRITE_RTS must be set alongside the
-/// value bits so the chip actually updates the corresponding signal.
-///
-/// Linux: cp210x.c `cp210x_tiocmset_port` l.1336–1403.
-pub fn encode_modem_ctrl(dtr: bool, rts: bool) -> u16 {
-    let mut v: u16 = 0;
-    v |= CONTROL_WRITE_DTR | CONTROL_WRITE_RTS;
-    if dtr {
-        v |= CONTROL_DTR;
-    }
-    if rts {
-        v |= CONTROL_RTS;
-    }
-    v
 }
 
 // ── Modem status decode ───────────────────────────────────────────

@@ -46,6 +46,7 @@ narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-ctap2        = { path = "../../ctap2" }
 narf-crypto       = { path = "../../crypto" }
 narf-drivers-usb-ch341 = { path = "ch341" }
+narf-drivers-usb-cp210x = { path = "cp210x" }
 narf-drivers-usb-ftdi = { path = "ftdi" }
 narf-drivers-usb-storage = { path = "storage" }
 
@@ -61,6 +62,11 @@ ftdi-module-only = []
 # skips the CH341 family, so the device falls through to the module's
 # `narf_register_usb_driver` match. Off in every normal build.
 ch341-module-only = []
+# Leave Silicon Labs CP210x parts to a loadable `cp210x` module
+# (`narf-drivers-usb-cp210x`, `--features module`): the built-in serial
+# cascade skips the CP210x family, so the device falls through to the module's
+# `narf_register_usb_driver` match. Off in every normal build.
+cp210x-module-only = []
 # Leave USB mass storage (BOT, 08/06/50) to `usb-storage.ko`: the built-in
 # binder skips it and does not register its class entry, so the stick falls
 # through to module matches. Used by `cargo narf smoke usb-storage-module-block-smoke`.

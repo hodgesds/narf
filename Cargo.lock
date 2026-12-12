@@ -2699,6 +2699,7 @@ dependencies = [
  "narf-drivers-leds",
  "narf-drivers-sound",
  "narf-drivers-usb-ch341",
+ "narf-drivers-usb-cp210x",
  "narf-drivers-usb-ftdi",
  "narf-drivers-usb-storage",
  "narf-drivers-video",
@@ -2721,6 +2722,13 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-usb-ch341"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+]
+
+[[package]]
+name = "narf-drivers-usb-cp210x"
 version = "7.0.0"
 dependencies = [
  "narf-driver-macros",
