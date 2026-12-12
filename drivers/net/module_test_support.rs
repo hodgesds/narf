@@ -100,6 +100,13 @@ pub struct Model {
     pub mlx4_vep_steering: u8,
     pub mlx4_hash_collision: bool,
     pub mlx4_groups: BTreeMap<u32, Vec<u8>>,
+    /// BAR length reported by `narf_bar_len`; 0 means 1 MiB.
+    pub bar_len: u64,
+    /// Device model kept by a driver's own tests: called after every MMIO
+    /// write is stored, and before every MMIO read (`Some` overrides the
+    /// stored value).
+    pub write_hook: Option<fn(&mut Model, u64, u64, u32)>,
+    pub read_hook: Option<fn(&mut Model, u64, u64) -> Option<u32>>,
 }
 impl Model {
     pub fn reg(&self, bar: u64, off: u64) -> u32 {
@@ -496,13 +503,23 @@ extern "C" fn narf_bar_map_control(_: u64, bar: u8) -> u64 {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn narf_bar_len(_: u64, _: u64, len: *mut u64) -> i32 {
+    let bar_len = match MODEL.lock().unwrap().bar_len {
+        0 => 1024 * 1024,
+        len => len,
+    };
     // SAFETY: the KABI caller supplies a valid local output.
-    unsafe { len.write(1024 * 1024) };
+    unsafe { len.write(bar_len) };
     0
 }
 fn read(bar: u64, off: u64) -> u32 {
     let mut m = MODEL.lock().unwrap();
     assert_eq!(m.power_state, 0, "MMIO read in D3 at {off:x}");
+    let read_hook = m.read_hook;
+    if let Some(hook) = read_hook {
+        if let Some(value) = hook(&mut *m, bar, off) {
+            return value;
+        }
+    }
     if m.vendor == 0x10ec && off == 0x40 {
         // TxConfig's chip-identification bits are read-only on silicon.
         return (m.reg(bar, off) & !(0xfcf << 20)) | (m.rtl_xid << 20);
@@ -518,6 +535,11 @@ fn write(bar: u64, off: u64, value: u32, width: usize) {
     assert_eq!(m.power_state, 0, "MMIO write in D3 at {off:x}");
     let old = m.reg(bar, off);
     m.regs.insert((bar, off), value);
+    let write_hook = m.write_hook;
+    if let Some(hook) = write_hook {
+        hook(&mut *m, bar, off, value);
+        return;
+    }
     if m.vendor == 0x10ec {
         m.rtl_writes.push((off, value, width));
         if off == 0x37 && value & 0x10 != 0 && !m.stuck_reset {

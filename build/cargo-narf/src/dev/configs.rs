@@ -155,11 +155,14 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (6 of 25):
+/// Valid `"m"` keys (7 of 25):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `e1000` — the reference copy-mode datapath (753-line
 ///   `module_probe.rs`).
+/// * net `i40e` — PF reset, admin queue, LAN HMC and main-VSI
+///   bring-up with one queue pair over the module platform
+///   (`network::publish`, single-vector MSI-X).
 /// * net `igc` — 749-line `module_probe.rs`, TX/RX datapath.
 /// * net `mlx4` — ConnectX-3 bring-up over the KABI
 ///   (`Mlx4Eth::bring_up`, `network::publish`).
@@ -167,8 +170,8 @@ pub const STORAGE_KEYS: &[&str] = &[
 ///   `network::publish`).
 /// * storage `nvme` — polled NVMe host, publishes namespaces.
 ///
-/// NOT valid `"m"` (19 keys): every other net key (`atheros`,
-/// `bnxt`, `cxgb4`, `enic`, `forcedeth`, `i40e`, `igb`, `ixgbe`,
+/// NOT valid `"m"` (18 keys): every other net key (`atheros`,
+/// `bnxt`, `cxgb4`, `enic`, `forcedeth`, `igb`, `ixgbe`,
 /// `mlx5`, `rtl8139`, `tg3`, `vmxnet3`) and every storage-facade
 /// key (`ahci`, `megaraid`, `mpt3sas`, `rtsx`, `sdhci`,
 /// `smartpqi`, `vmd`). Each has a `module` feature and a
@@ -185,6 +188,7 @@ pub const STORAGE_KEYS: &[&str] = &[
 pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("net", "aqc1xx", "narf-drivers-net-aqc1xx"),
     ("net", "e1000", "narf-drivers-net-e1000"),
+    ("net", "i40e", "narf-drivers-net-i40e"),
     ("net", "igc", "narf-drivers-net-igc"),
     ("net", "mlx4", "narf-drivers-net-mlx4"),
     ("net", "realtek", "narf-drivers-net-realtek"),
@@ -807,7 +811,7 @@ mod tests {
             .features
             .iter()
             .any(|f| f.starts_with("narf-drivers-net/")));
-        assert_eq!(resolved.modules.len(), 5);
+        assert_eq!(resolved.modules.len(), 6);
         // Storage untouched: unspecified keys default "y".
         assert!(resolved.features.contains(&"drivers-storage".to_string()));
     }
@@ -1093,11 +1097,11 @@ mod tests {
         let root = workspace_root();
         let path = root.join("configs/release.toml");
         let config = load_file(&path).expect("configs/release.toml parses");
-        // Exactly the 6 valid `"m"` keys are `"m"`; every other key
-        // is `"y"`; nothing is `"n"`. `parse` fills unspecified keys
-        // from `all_yes`, so the maps are complete — the length
-        // checks pin that no key is missing from the file's
-        // effective set.
+        // Exactly 6 of the 7 valid `"m"` keys are `"m"` (i40e stays
+        // `"y"`); every other key is `"y"`; nothing is `"n"`.
+        // `parse` fills unspecified keys from `all_yes`, so the maps
+        // are complete — the length checks pin that no key is missing
+        // from the file's effective set.
         assert_eq!(config.net.len(), NET_KEYS.len(), "net keys complete");
         assert_eq!(
             config.storage.len(),
@@ -1246,7 +1250,7 @@ mod tests {
         let root = workspace_root();
         let text = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
             .expect("read .github/workflows/release.yml");
-        // The 6 `"m"` crates, from the translator's own authority
+        // The 7 `"m"` crates, from the translator's own authority
         // (`MODULE_CRATES`) — never a second hardcoded list.
         let module_packages: Vec<&str> = MODULE_CRATES
             .iter()
@@ -1257,9 +1261,9 @@ mod tests {
             .map(|(group, key, _)| module_crate_manifest(group, key))
             .collect();
 
-        // x86_64 efi-image: `--config release` supplies the 6, so
-        // the explicit `--module-crate` list holds exactly the 12
-        // keyless crates and none of the 6.
+        // x86_64 efi-image: `--config release` supplies its "m"
+        // crates, so the explicit `--module-crate` list holds exactly
+        // the 12 keyless crates and none of the 7 valid-"m" crates.
         let efi = release_yml_step(&text, "Build native EFI image (x86_64)");
         assert!(
             efi.contains("--config release"),
@@ -1289,7 +1293,7 @@ mod tests {
         }
 
         // x86_64 standalone step: exactly the same 12, as package
-        // names, and none of the 6 — building them twice (once
+        // names, and none of the 7 — building them twice (once
         // ABI-stamped, once not) would stage the non-ABI-stamped
         // copy into packages.
         let x86 = release_yml_step(&text, "Build .ko modules (x86_64)");
@@ -1312,11 +1316,12 @@ mod tests {
             );
         }
 
-        // aarch64 standalone step: still all 18 — the aarch64
-        // `image` build takes no `--config`
-        // (`build_aarch64_uefi_image` bails on any module
-        // composition), so its 6 config-key crates must still come
-        // from this step, non-ABI-stamped.
+        // aarch64 standalone step: all 19 — the aarch64 `image`
+        // build takes no `--config` (`build_aarch64_uefi_image`
+        // bails on any module composition), so every one of its 7
+        // config-key crates (i40e included, though
+        // `configs/release.toml` keeps it built in on x86_64) must
+        // still come from this step, non-ABI-stamped.
         let aarch64 = release_yml_step(&text, "Build .ko modules (aarch64)");
         assert!(
             !aarch64.contains("--config"),
@@ -1325,19 +1330,19 @@ mod tests {
         let aarch64_list = release_yml_list_items(aarch64);
         assert_eq!(
             aarch64_list.len(),
-            18,
+            19,
             "aarch64 standalone list: {aarch64_list:?}"
         );
-        let mut expected18: Vec<String> = RELEASE_KEYLESS_PACKAGES
+        let mut expected19: Vec<String> = RELEASE_KEYLESS_PACKAGES
             .iter()
             .map(|s| s.to_string())
             .chain(module_packages.iter().map(|s| s.to_string()))
             .collect();
-        expected18.sort();
+        expected19.sort();
         assert_eq!(
             sorted(aarch64_list.clone()),
-            expected18,
-            "aarch64 standalone list must be all 18 crates"
+            expected19,
+            "aarch64 standalone list must be all 19 crates"
         );
         for package in &module_packages {
             assert!(
@@ -1349,7 +1354,8 @@ mod tests {
 
     #[test]
     fn release_yml_publish_keeps_per_arch_ko_assets_distinct() {
-        // Both arches build the same 18 `.ko` file names, so the
+        // Both arches build the same 18 `.ko` file names (aarch64
+        // adds i40e, which x86_64 keeps built in), so the
         // publish job must not merge `release-modules-x86_64` and
         // `release-modules-aarch64` into one directory (the second
         // download overwrites the first and only one arch ships,
@@ -1378,8 +1384,8 @@ mod tests {
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
         assert!(
-            stage.contains("-eq 36"),
-            "staging step must check 36 staged assets (18 per arch): {stage}"
+            stage.contains("-eq 37"),
+            "staging step must check 37 staged assets (18 x86_64 + 19 aarch64): {stage}"
         );
     }
 }
