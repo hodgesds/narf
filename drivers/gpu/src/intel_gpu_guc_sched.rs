@@ -2119,9 +2119,15 @@ impl<A: BootAllocator> GuCScheduler<A> {
                         // OA NO_PREEMPT (issue #1774): while the override
                         // is live the preempt timeout is 0, matching the
                         // timeslice 0 the override holds on the context;
-                        // otherwise the engine-class default.
+                        // otherwise the engine-class default. An i915
+                        // HOLD_PREEMPTION pin carries the same hold on the
+                        // batch itself (intel_context_set_nopreempt).
                         let no_preempt =
-                            context.user.as_ref().is_some_and(|job| job.oa_no_preempt());
+                            context.user.as_ref().is_some_and(|job| job.oa_no_preempt())
+                                || context
+                                    .resident
+                                    .as_ref()
+                                    .is_some_and(|batch| batch.no_preempt());
                         policy_priority = Some(priority);
                         // xe_guc_submit.c init_policies + guc_klvs_abi.h:
                         // SLPM_GT_FREQUENCY key 0x2005, one value, COMPUTE

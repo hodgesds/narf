@@ -513,8 +513,7 @@ impl Namespaces {
     }
 
     /// Whether any open HOLD_PREEMPTION OA stream pins this context: the
-    /// execbuffer path's half of the `eb_oa_config` rule (the other half
-    /// is the ext_perf extension on the request itself).
+    /// execbuffer path's whole `intel_context_set_nopreempt` condition.
     fn oa_holds_preemption(&self, id: u32) -> bool {
         self.oa_hold_preempt.contains_key(&id)
     }
@@ -1144,8 +1143,7 @@ impl RenderFile {
         let wire = crate::intel_gpu_exec::ExecWire::read(user, arg, true)?;
         // Linux parses the execbuffer extensions
         // (parse_execbuf2_extensions) before the fence array and the
-        // object lookups.
-        let perf_ext = wire.perf_extension(user)?;
+        // object lookups; SyncRequest::read walks that chain.
         let sync = crate::intel_gpu_exec_sync::SyncRequest::read(
             user,
             wire.raw_request(),
@@ -1158,16 +1156,15 @@ impl RenderFile {
             namespaces.select(wire.context_id(), wire.ring(), info)?
         };
         let mut request = wire.resolve_ioctl(&self.gem, cmd, user, arg)?;
-        // Linux eb_oa_config: the request must not be preempted when the
-        // execbuffer carries the ext_perf extension on a context pinned by
-        // a HOLD_PREEMPTION OA stream. Either half alone does not hold
-        // preemption: an ext_perf on an unpinned context, or a pinned hold
-        // context submitting without the extension, both run normally.
-        if perf_ext.is_some()
-            && self
-                .namespaces
-                .lock()
-                .oa_holds_preemption(request.context_id)
+        // Linux i915_perf_enable_locked: a HOLD_PREEMPTION stream calls
+        // intel_context_set_nopreempt on the pinned context, so every
+        // submission from it holds preemption for the stream's lifetime.
+        // No per-execbuffer extension is involved (the proposed ext_perf
+        // never merged); the pin refcount is the whole condition.
+        if self
+            .namespaces
+            .lock()
+            .oa_holds_preemption(request.context_id)
         {
             request.no_preempt = true;
         }
