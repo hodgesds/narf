@@ -2638,7 +2638,9 @@ impl VirtioNetPci {
     //   controls, keep what the device already owns valid.
     // - detach_device() is FULL: gate, mask MSI-X, DEVICE RESET
     //   (status 0 clears DRIVER_OK and resets every queue
-    //   device-side — the real DMA stop), then take every queue
+    //   device-side — the real DMA stop, complete once the status
+    //   reads back 0; an unconfirmed reset leaks the controller
+    //   instead of freeing its DMA memory), then take every queue
     //   `Option` to `None` so no datapath method can touch a ring
     //   again. The reset MUST precede the controller drop: after
     //   detach the `Arc` is released and the DMA buffers are freed,
@@ -2730,15 +2732,20 @@ impl VirtioNetPci {
     }
 
     /// Device half of detach (the registry half lives in
-    /// `virtio_net_detach`): set the gate, mask MSI-X, DEVICE RESET,
-    /// take every queue handle to `None`. Idempotent: a second call
-    /// finds the gate already set and does nothing. Safe to call
-    /// with the controller still in `CONTROLLERS` (the free fn
-    /// tombstones first); the reset precedes any `Arc` drop, so the
-    /// device can never DMA into freed buffers.
-    pub fn detach_device(&self) {
+    /// `virtio_net_detach`): set the gate, mask MSI-X, DEVICE RESET
+    /// and wait for the device to report it, take every queue handle
+    /// to `None`. Idempotent: a second call finds the gate already set
+    /// and does nothing. Safe to call with the controller still in
+    /// `CONTROLLERS` (the free fn tombstones first).
+    ///
+    /// Returns whether the device confirmed the reset (device_status
+    /// read back 0). Only then may the caller free the rings and
+    /// buffers; on `false` the device may still own them, so the
+    /// caller must keep them alive. A repeated call returns `true`
+    /// (the first call already reported).
+    pub fn detach_device(&self) -> bool {
         if self.detached.swap(true, Ordering::AcqRel) {
-            return;
+            return true;
         }
         if let Some(table) = self.msix.lock().as_mut() {
             // SAFETY: caller owns the device's config space; datapath
@@ -2751,14 +2758,26 @@ impl VirtioNetPci {
         // writing into RX buffers the controller drop is about to
         // free. Queues are taken to `None` below so no software path
         // can touch a ring after this point either.
+        // The status write is posted: the reset is complete (and the
+        // device's in-flight DMA flushed) only once device_status
+        // reads back 0. Linux `vp_reset` (virtio_pci_modern.c) polls
+        // `vp_modern_get_status` after `vp_modern_set_status(0)`, and
+        // `virtnet_remove` -> `remove_vq_common` frees no buffer before
+        // that reset returns.
         // SAFETY: identity-mapped MMIO; caller owns the device.
         unsafe {
             self.common.write8(CC_DEVICE_STATUS, 0);
         }
+        let reset_done = narf_scheduler::responsive_spin_until(
+            // SAFETY: same.
+            || unsafe { self.common.read8(CC_DEVICE_STATUS) } == 0,
+            narf_time::Deadline::after_ms(1_000),
+        );
         for pair in &self.pairs {
             pair.rx_queue.lock().take();
             pair.tx_queue.lock().take();
         }
+        reset_done
     }
 
     /// `true` iff this controller negotiated F_CTRL_VQ and has a
@@ -5082,7 +5101,13 @@ pub fn virtio_net_detach(idx: usize) {
     let Some(device) = controller else {
         return;
     };
-    device.detach_device();
+    if !device.detach_device() {
+        // The device never confirmed the reset, so it may still DMA
+        // into the posted RX buffers and rings. Keep the controller
+        // (and every DMA page it owns) alive for good rather than free
+        // memory a device can still write.
+        core::mem::forget(Arc::clone(&device));
+    }
     let name: Option<alloc::string::String> = device.ifname.lock().as_ref().map(|s| s.clone());
     let Some(name) = name else {
         // Controller never reached registration (probe pushed it
@@ -5558,7 +5583,9 @@ mod tx_tests {
             unsafe {
                 dev.common.write8(CC_DEVICE_STATUS, 0xFF);
             }
-            dev.detach_device();
+            if !dev.detach_device() {
+                return Err("detach did not see the reset complete");
+            }
             // SAFETY: same RAM-backed region.
             if unsafe { dev.common.read8(CC_DEVICE_STATUS) } != 0 {
                 return Err("device status not reset by detach");
@@ -5579,7 +5606,9 @@ mod tx_tests {
                 return Err("resume accepted after detach");
             }
             // Second detach is a no-op, not a panic or double-reset.
-            dev.detach_device();
+            if !dev.detach_device() {
+                return Err("repeated detach reported an unconfirmed reset");
+            }
             Ok(())
         };
         match run() {
