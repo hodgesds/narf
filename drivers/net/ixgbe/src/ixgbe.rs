@@ -25,7 +25,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 
 use crate::ixgbe::queues::RegBank;
-use crate::ixgbe::rxdesc::{AdvRxDescRead, AdvRxDescWb, ADV_RXD_STAT_DD};
+use crate::ixgbe::rxdesc::{rx_accept, AdvRxDescRead, AdvRxDescWb, ADV_RXD_STAT_DD};
 
 pub mod aci;
 pub mod dcb;
@@ -467,6 +467,35 @@ pub(crate) fn parse_tso_headers(head: &[u8], total_len: usize) -> Result<TsoHead
     })
 }
 
+/// Write an MTU program to live queues: MAXFRS (the device-wide RX
+/// length limit) and per-queue SRRCTL (same full-word write
+/// bring-up/resume use). The pools are fixed at the max-frame size,
+/// so no queue disable is needed, but the order matters: while
+/// MAXFRS admits frames longer than BSIZEPKT, such a frame spills
+/// over several descriptors (dropped as a non-EOP chain by the RX
+/// paths). So when `raising`, SRRCTL grows first and MAXFRS
+/// follows; when lowering, MAXFRS shrinks first and SRRCTL follows.
+pub(crate) fn program_mtu_regs<B: RegBank>(
+    bank: &mut B,
+    num_rx: usize,
+    program: mtu::MtuProgram,
+    raising: bool,
+) {
+    if !raising {
+        bank.write32(vmdq::REG_MAXFRS, program.maxfrs);
+    }
+    for q in 0..num_rx {
+        let rxq = queues::rx_queue_regs(q).expect("validated queue count is in range");
+        bank.write32(
+            rxq.srrctl,
+            program.srrctl_bsize | SRRCTL_DESCTYPE_ADV_ONEBUF,
+        );
+    }
+    if raising {
+        bank.write32(vmdq::REG_MAXFRS, program.maxfrs);
+    }
+}
+
 /// Plan the descriptor pair for one transmit: optional context
 /// descriptor (TSO and/or VLAN insertion) + data descriptor.
 /// Callers enforce their own length bound first (`tx`: copy-buffer
@@ -617,9 +646,22 @@ pub(crate) struct RxQueueState {
     /// staying fixed — hence the lock (the RX pump mutates it).
     pub(crate) rx_slots: IrqSafeSpinLock<Vec<DmaBuffer>>,
     pub(crate) rx_head: IrqSafeSpinLock<u32>,
+    /// Dropping a non-EOP descriptor chain through its EOP
+    /// descriptor (see `rxdesc::rx_accept`). Read and written only
+    /// under `rx_head`; reset with it when the ring is rebuilt.
+    pub(crate) rx_discard: AtomicBool,
 }
 
 impl RxQueueState {
+    /// Whether the completed descriptor `desc` holds a frame to
+    /// deliver (`rxdesc::rx_accept`). Call with `rx_head` held.
+    fn accept_desc(&self, desc: &AdvRxDescWb) -> bool {
+        let mut discarding = self.rx_discard.load(Ordering::Relaxed);
+        let ok = rx_accept(&mut discarding, desc.status_error);
+        self.rx_discard.store(discarding, Ordering::Relaxed);
+        ok
+    }
+
     /// The completed write-back of RX slot `slot`, or `None` while
     /// hardware still owns it. DD-first, see [`AdvRxDescWb::sample`].
     fn completed_desc(&self, slot: usize) -> Option<AdvRxDescWb> {
@@ -1199,6 +1241,7 @@ impl Ixgbe {
                 rx_ring,
                 rx_slots: IrqSafeSpinLock::new(rx_pool),
                 rx_head: IrqSafeSpinLock::new(0),
+                rx_discard: AtomicBool::new(false),
             });
         }
         // Promiscuous + broadcast accept; master RX enable (global,
@@ -1618,10 +1661,7 @@ impl Ixgbe {
         };
         let ring_len = self.queue_config.ring_len;
         let mut head_g = queue.rx_head.lock();
-        let head = (*head_g) as usize;
-        let ring_phys = queue.rx_ring.dma_addr().raw();
-        let desc_addr = ring_phys + (head * 16) as u64;
-        let Some(desc) = queue.completed_desc(head) else {
+        let Some((head, desc)) = self.rx_next_accepted(q, queue, &mut head_g) else {
             return 0;
         };
         let len = (desc.length as usize).min(out.len()).min(RX_BUF_LEN);
@@ -1637,12 +1677,22 @@ impl Ixgbe {
                 )
             };
         }
-        let new_desc = AdvRxDescRead::new(buf_phys);
-        // SAFETY: same.
+        self.rx_rearm(q, queue, head);
+        *head_g = ((head + 1) % ring_len) as u32;
+        len
+    }
+
+    /// Re-arm RX slot `head` of queue `q` with the buffer it already
+    /// owns and give it back to the device (RDT). The caller holds
+    /// `rx_head` and advances it.
+    fn rx_rearm(&self, q: usize, queue: &RxQueueState, head: usize) {
+        let buf_phys = queue.rx_slots.lock()[head].dma_addr().raw();
+        let desc_addr = queue.rx_ring.dma_addr().raw() + (head * 16) as u64;
+        // SAFETY: identity-mapped DMA ring; `head < ring_len`.
         unsafe {
             core::ptr::write_volatile(
                 narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<AdvRxDescRead>(),
-                new_desc,
+                AdvRxDescRead::new(buf_phys),
             );
         }
         compiler_fence(Ordering::SeqCst);
@@ -1651,9 +1701,34 @@ impl Ixgbe {
         unsafe {
             self.mmio.write32(rxq.rdt, head as u32);
         }
-        let new_head = ((head + 1) % ring_len) as u32;
-        *head_g = new_head;
-        len
+    }
+
+    /// The next completed descriptor at `*head` that holds a frame
+    /// to deliver, or `None` when none is completed yet. Dropped
+    /// descriptors — a non-EOP chain through its EOP descriptor
+    /// (Linux `ixgbe_is_non_eop`) and EOP frames with a frame error
+    /// (`ixgbe_cleanup_headers`) — are consumed on the way: re-armed
+    /// with their own buffer and `*head` advanced past them. At most
+    /// one ring's worth is dropped per call, so a flood of bad
+    /// frames cannot pin the caller. The returned descriptor is not
+    /// consumed; `*head` still points at it.
+    fn rx_next_accepted(
+        &self,
+        q: usize,
+        queue: &RxQueueState,
+        head: &mut u32,
+    ) -> Option<(usize, AdvRxDescWb)> {
+        let ring_len = self.queue_config.ring_len;
+        for _ in 0..ring_len {
+            let slot = *head as usize;
+            let desc = queue.completed_desc(slot)?;
+            if queue.accept_desc(&desc) {
+                return Some((slot, desc));
+            }
+            self.rx_rearm(q, queue, slot);
+            *head = ((slot + 1) % ring_len) as u32;
+        }
+        None
     }
 
     /// Zero-copy receive (P-F) from queue 0: hand the descriptor's
@@ -1682,10 +1757,9 @@ impl Ixgbe {
         let queue = self.rx_queues.get(q)?;
         let ring_len = self.queue_config.ring_len;
         let mut head_g = queue.rx_head.lock();
-        let head = (*head_g) as usize;
+        let (head, desc) = self.rx_next_accepted(q, queue, &mut head_g)?;
         let ring_phys = queue.rx_ring.dma_addr().raw();
         let desc_addr = ring_phys + (head * 16) as u64;
-        let desc = queue.completed_desc(head)?;
         let len = (desc.length as usize).min(RX_BUF_LEN);
         let meta = desc.rx_meta();
         // Refill before handing the filled buffer up, so the device never sees
@@ -2651,6 +2725,7 @@ impl Ixgbe {
         }
         for q in self.rx_queues.iter() {
             *q.rx_head.lock() = 0;
+            q.rx_discard.store(false, Ordering::Relaxed);
         }
         // SAFETY: identity-mapped MMIO.
         let links = unsafe { self.mmio.read32(REG_LINKS) };
@@ -2981,6 +3056,7 @@ impl Ixgbe {
         }
         for q in self.rx_queues.iter() {
             *q.rx_head.lock() = 0;
+            q.rx_discard.store(false, Ordering::Relaxed);
         }
         // SAFETY: identity-mapped MMIO.
         let links = unsafe { self.mmio.read32(REG_LINKS) };
@@ -3181,22 +3257,16 @@ impl Ixgbe {
         Ok(())
     }
 
-    /// Program a validated MTU (issue #802): MAXFRS (the
-    /// device-wide RX length limit) first, then per-queue SRRCTL
-    /// (same full-word write bring-up/resume use). No queue
-    /// disable is needed: the pools are fixed at the max-frame
-    /// size, so a descriptor fetched with the old BSIZEPKT can
-    /// only under-fill its slot, never overrun it.
+    /// Program a validated MTU (issue #802) on the live queues; see
+    /// [`program_mtu_regs`] for the write order.
     fn program_mtu(&self, program: mtu::MtuProgram) {
-        let mut bank = queues::MmioBank::new(&self.mmio);
-        bank.write32(vmdq::REG_MAXFRS, program.maxfrs);
-        for q in 0..self.queue_config.num_rx {
-            let rxq = queues::rx_queue_regs(q).expect("validated queue count is in range");
-            bank.write32(
-                rxq.srrctl,
-                program.srrctl_bsize | SRRCTL_DESCTYPE_ADV_ONEBUF,
-            );
-        }
+        let raising = program.mtu > *self.mtu.lock();
+        program_mtu_regs(
+            &mut queues::MmioBank::new(&self.mmio),
+            self.queue_config.num_rx,
+            program,
+            raising,
+        );
     }
 
     /// Change the MTU (issue #802). Validates via the pure policy
