@@ -142,7 +142,7 @@ pub(in crate::iwlwifi) fn provisional_auth() -> AuthMethod {
         rsne: Some(Vec::new()),
         rsnxe: None,
         elements: Vec::new(),
-        ciphers: narf_wireless::rsn::Ciphers::LEGACY,
+        ciphers: Some(narf_wireless::rsn::Ciphers::LEGACY),
     }))
 }
 
