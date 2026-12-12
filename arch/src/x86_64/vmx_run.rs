@@ -879,7 +879,7 @@ pub unsafe fn build_single_page_ept(
         }
         let write_entry = |page: PinnedPage, value: u64| {
             // SAFETY: caller-asserted table page.
-            unsafe { core::ptr::write_volatile(page.virt as *mut u64, value) }
+            core::ptr::write_volatile(page.virt as *mut u64, value)
         };
         // Non-leaf entries: full RWX permission for the subtree,
         // memory-type bits reserved-zero.
@@ -1396,7 +1396,11 @@ pub fn filter_cpuid(leaf: u32, host: (u32, u32, u32, u32)) -> (u32, u32, u32, u3
 pub const fn entry_interruption_info(vector: u8, error_code: Option<u32>) -> (u32, u32) {
     let info =
         (1u32 << 31) | (3 << 8) | vector as u32 | if error_code.is_some() { 1 << 11 } else { 0 };
-    (info, error_code.unwrap_or(0))
+    let code = match error_code {
+        Some(code) => code,
+        None => 0,
+    };
+    (info, code)
 }
 
 /// #GP(0) injection for denied MSR/CR/DR access (Linux KVM

@@ -4151,7 +4151,7 @@ fn smoke_vmx_run_fixture_decode() -> TestResult {
     // violation, entry failure, triple fault.
     let mut regs = GuestRegs::default();
     regs.rax = b'V' as u64;
-    let io = decode_exit(30, (0x3F8u64 << 16), 1, 5, 0, 0, &regs);
+    let io = decode_exit(30, 0x3F8u64 << 16, 1, 5, 0, 0, &regs);
     check!(
         io.kind
             == ExitKind::Io {
