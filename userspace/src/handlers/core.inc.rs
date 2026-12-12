@@ -10691,6 +10691,26 @@ fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) ->
     mode(a) == narf_memory::MPOL_LOCAL || nodes(a) == nodes(b)
 }
 
+/// memory's VMA merge hook: two VMAs merge only if `mpol_equal` finds their
+/// range policies equal (`is_mergeable_vma`), so a new mapping next to a
+/// bound VMA stays a VMA of its own. Takes only `MBIND_TABLE`, a leaf. Two
+/// policies are compared over every node, not the caller's cpuset, which a
+/// region lock holder cannot ask for.
+fn mbind_vma_mergeable(address_space_id: u64, boundary: u64) -> bool {
+    if !custom_mempolicy_possible() {
+        return true;
+    }
+    let table = MBIND_TABLE.lock();
+    let Some(ranges) = table.as_ref().and_then(|m| m.get(&address_space_id)) else {
+        return true;
+    };
+    mpol_equal(
+        mbind_policy_at(ranges, boundary.saturating_sub(1)),
+        mbind_policy_at(ranges, boundary),
+        u64::MAX,
+    )
+}
+
 /// The range policy at `at` in `ranges`.
 fn mbind_policy_at(ranges: &[(u64, u64, StoredPolicy)], at: u64) -> Option<StoredPolicy> {
     ranges

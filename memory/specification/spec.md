@@ -2091,6 +2091,12 @@ impl AddressSpace {
     /// called with no lock of this address space held, which moves it for
     /// every mapping (Linux migrates shmem folios through their mapping).
     /// Pages left because others map them (CowShared) are no failure.
+    /// Split the VMA that `at` lies strictly inside, changing nothing else
+    /// (`split_vma` for `mbind_range`); a hugetlb VMA refuses off its huge
+    /// page boundary (OutOfRange). Caller holds the VMA transaction.
+    pub unsafe fn split_vma_locked(&self, at: u64) -> Result<(), AddressSpaceError>;
+    /// The start of the VMA, base-page or hugetlb, that `at` lies in.
+    pub fn vma_start(&self, at: u64) -> Option<u64>;
     /// A device mapping (`VM_PFNMAP`) covers its part of the range but has no
     /// page to count or move (`vma_migratable`, `vm_normal_folio`).
     pub unsafe fn conform_range_to_nodes(

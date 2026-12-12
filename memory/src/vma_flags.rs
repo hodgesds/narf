@@ -207,6 +207,61 @@ impl AddressSpace {
         }
     }
 
+    /// Split the VMA that `at` lies strictly inside at `at`, changing nothing
+    /// else: Linux `split_vma`, as `mbind_range` makes one where a range
+    /// policy starts or ends (`vma_modify_policy`). A hugetlb VMA refuses a
+    /// split off its huge page boundary (`hugetlb_vm_op_split`):
+    /// [`AddressSpaceError::OutOfRange`]. Nothing changes on an error, and
+    /// nothing needs to where `at` starts a VMA or lies in none.
+    ///
+    /// # Safety
+    /// The caller holds [`Self::with_vma_transaction`].
+    pub unsafe fn split_vma_locked(&self, at: u64) -> Result<(), AddressSpaceError> {
+        if at & 0xFFF != 0 {
+            return Err(AddressSpaceError::OutOfRange);
+        }
+        let mut huge = self.huge_regions.lock();
+        let mut regions = self.regions.lock();
+        if huge
+            .iter()
+            .any(|r| r.base.as_u64() < at && at < r.base.as_u64() + r.len)
+        {
+            return split_huge_region_at(&mut huge, at);
+        }
+        let split = match regions.containing(at) {
+            Some(region) if region.base.as_u64() < at => {
+                let end = region.base.as_u64().saturating_add(region.len);
+                super::prepare_region_split(region, at, end, region.perms)?
+            }
+            _ => return Ok(()),
+        };
+        regions.try_reserve_nodes(1)?;
+        // Allocation-free from here: removing the source supplies its index
+        // node, and the head's was reserved.
+        assert!(regions.remove(split.source_base).is_some());
+        if let Some(head) = split.head {
+            assert!(regions.insert_reserved(head).is_none());
+        }
+        assert!(regions.insert_reserved(split.middle).is_none());
+        Ok(())
+    }
+
+    /// The start of the VMA, base-page or hugetlb, that `at` lies in.
+    pub fn vma_start(&self, at: u64) -> Option<u64> {
+        let huge = self.huge_regions.lock();
+        if let Some(region) = huge
+            .iter()
+            .find(|r| r.base.as_u64() <= at && at < r.base.as_u64() + r.len)
+        {
+            return Some(region.base.as_u64());
+        }
+        drop(huge);
+        self.regions
+            .lock()
+            .containing(at)
+            .map(|region| region.base.as_u64())
+    }
+
     /// The first part of `[lo, hi)` that VMAs map without a gap, clipped to
     /// the range: `[start, end)`, which may span several VMAs, or `None` where
     /// nothing in the range is mapped.

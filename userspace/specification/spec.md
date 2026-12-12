@@ -2161,15 +2161,19 @@ the grown part of a VMA the policy of its old end (`vma_expand`); a fork
 child gets no policy of a `VM_DONTCOPY` mapping, the others' from memory's fork
 hook under the parent's VMA transaction. Those changes are made under
 the VMA transaction of the change, or right after an `mmap` that publishes
-outside it. `mbind` leaves a range whose policy `mpol_equal` finds equal to
-the new one unchanged, which matters for a mapping that refuses splits:
+outside it. `mbind` of a range with a hole is `EFAULT` before anything is
+bound (`queue_pages_range`). It splits the VMAs at the range's ends where the
+policy changes (`vma_modify_policy` → `split_vma`, memory's
+`split_vma_locked`; a hugetlb VMA refuses off its huge page boundary,
+`EINVAL`, the VMAs before it bound), so each policy is a VMA's: `mremap` of a
+range across a policy boundary is `EFAULT`, and memory's VMA merge hook keeps
+VMAs whose policies differ apart (`is_mergeable_vma`). `mbind` leaves a range
+whose policy `mpol_equal` finds equal to the new one unchanged, which matters for a mapping that refuses splits:
 `__mpol_equal` compares the mode, the mode flags, the home node, the user's
 nodemask under `MPOL_F_STATIC_NODES` or `MPOL_F_RELATIVE_NODES`, and, for
 every mode but `MPOL_LOCAL`, the nodes in use (the user's mask against the
 caller's cpuset, its first node for `MPOL_PREFERRED`); `MPOL_PREFERRED`
-without nodes is `MPOL_LOCAL`. Unlike Linux, `mbind` of a range with no
-mapping records a policy there (`EFAULT` in Linux); the next mapping made
-there drops it.
+without nodes is `MPOL_LOCAL`.
 `set_mempolicy_home_node(2)` updates the distance anchor of existing
 MPOL_BIND or MPOL_PREFERRED_MANY ranges and returns `ENOENT` when no
 eligible policy overlaps. As Linux's VMA walk, it stops with `EOPNOTSUPP` at
@@ -2177,6 +2181,8 @@ the first range with another policy, and with `EINVAL` at a mapping that
 refuses splits (a perf ring) that the range cuts and whose home node would
 change (`mbind_range`; see "Unsplittable mappings" in §3.2), the ranges
 before it changed; the check and the change run under the VMA transaction.
+It splits the VMAs at the range's ends whose home node it changes, as
+`mbind` does.
 `move_pages(2)` migrates registry-owned shared-memory base pages by replacing
 every live address-space alias under one rollback-capable transaction and
 committing the shared-object backing last. Device/DMA shared mappings remain
