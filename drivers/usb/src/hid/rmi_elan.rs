@@ -1391,8 +1391,22 @@ fn pump_elan_report(binding: &RmiElanBinding, max_y: u16, report: &[u8]) -> usiz
     // no-op when nothing moved.
     sync_elan_mute_led(binding);
     match report[0] {
-        elan::ELAN_SINGLE_FINGER => {
-            let Some(rep) = ElanReport::decode_usb_single_finger(report, max_y) else {
+        // Linux `elan_raw_event` (`hid-elan.c`) dispatches all
+        // four Elan report IDs on either bus with no bus check
+        // (issue #2851): 0x81/0x82/0x83 at 8 bytes and 0x5D at
+        // 32 bytes. The i2c pump already routes the USB-format
+        // IDs (#3059); this arm is the USB side of the same
+        // dispatch — a 32-byte 0x5D report here decodes through
+        // `elan_i2c_report_input`'s decoder instead of dropping.
+        // Each decoder enforces its own exact size, so a
+        // wrong-size report still emits nothing.
+        elan::ELAN_SINGLE_FINGER | elan::ELAN_MT_I2C => {
+            let decoded = if report[0] == elan::ELAN_MT_I2C {
+                ElanReport::decode_i2c(report, max_y)
+            } else {
+                ElanReport::decode_usb_single_finger(report, max_y)
+            };
+            let Some(rep) = decoded else {
                 return 0;
             };
             let contacts: Vec<PumpContact> = rep
@@ -4242,6 +4256,57 @@ pub(crate) mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/hid/rmi-elan", smoke_elan_mt_pair_pump);
+
+    /// Issue #2851: Linux `elan_raw_event` dispatches 0x5D (32
+    /// bytes) on either bus; the USB pump used to drop it. A
+    /// 32-byte 0x5D frame here must decode both fingers, and a
+    /// wrong-size 0x5D must still emit nothing.
+    fn smoke_elan_usb_pump_dispatches_i2c_format_0x5d() -> TestResult {
+        let params = ElanDeviceParams {
+            max_x: 0x1234,
+            max_y: 0x5678,
+            res_x_dots_per_mm: 43,
+            res_y_dots_per_mm: 22,
+        };
+        let binding = elan_binding_for_test(params);
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        // Wrong size first: an 8-byte 0x5D is not the 32-byte
+        // i2c-format report Linux dispatches — no emission.
+        let short: Vec<u8> = alloc::vec![0x5D, 0x19, 0x14, 0x00, 0x78, 0x00, 0x80, 0x00];
+        if pump_report(&binding, &short) != 0 {
+            return TestResult::Fail("wrong-size 0x5D must not emit");
+        }
+        // 32-byte 0x5D: fingers 0+1 present (bits 3,4) + button
+        // (bit 0) in data[1]; finger records at [2..7] and
+        // [7..12] (x=0x0100/0x0200), rest zero padding.
+        let mut report = alloc::vec![0u8; 32];
+        report[0] = 0x5D;
+        report[1] = 0x19;
+        report[2..7].copy_from_slice(&[0x14, 0x00, 0x78, 0x00, 0x80]);
+        report[7..12].copy_from_slice(&[0x24, 0x00, 0x68, 0x00, 0x70]);
+        if pump_report(&binding, &report) < 2 {
+            return TestResult::Fail("0x5D on USB must emit 2 contacts");
+        }
+        let mut downs = 0;
+        while let Some(t) = pop_touch() {
+            if t.state == TouchState::Down {
+                downs += 1;
+                if t.x == 0 || t.y == 0 {
+                    return TestResult::Fail("0x5D contact coordinates must be non-zero");
+                }
+            }
+        }
+        if downs != 2 {
+            return TestResult::Fail("expected 2 Down TouchEvents from 0x5D");
+        }
+        ROUTER.unregister_device(binding.evdev_id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_elan_usb_pump_dispatches_i2c_format_0x5d
+    );
 
     fn smoke_elan_caps_ledbit() -> TestResult {
         let params = ElanDeviceParams {
