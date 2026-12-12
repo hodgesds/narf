@@ -2137,6 +2137,24 @@ impl Rtl8127Nic {
                 crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
             let words = crate::features::v2_tso_words(info.ip, mss, info.offset, meta.vlan_tag)
                 .ok_or(NicError::UnsupportedOffload)?;
+            if info.ip == crate::features::IpVersion::V6 {
+                // Linux `rtl8169_tso_csum_v2` -> `tcp_v6_gso_csum_prep`:
+                // GTSENV6 wants payload_len 0 and the TCP checksum
+                // seeded with the zero-length pseudo-header, not the
+                // stack's full-length seed. Patch the slot copy only;
+                // the caller's frame stays untouched.
+                let patch = crate::features::ipv6_tso_csum_prep(frame, &info)
+                    .ok_or(NicError::UnsupportedOffload)?;
+                // SAFETY: `ipv6_tso_csum_prep` bounds every offset
+                // inside `frame`, which this slot's buffer now holds.
+                unsafe {
+                    for (off, value) in patch {
+                        self.tx_pool[slot]
+                            .cpu_mut_ptr_at::<u8>(off as u64)
+                            .write_volatile(value);
+                    }
+                }
+            }
             TxDesc::with_offload(phys as u32, (phys >> 32) as u32, frame.len() as u16, words)
         } else if let Some(kind) = meta.csum_l4 {
             let info =
