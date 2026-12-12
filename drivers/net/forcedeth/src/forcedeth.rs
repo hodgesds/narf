@@ -524,6 +524,99 @@ pub const RXD_AVAIL: u32 = 1 << 31;
 /// `0xFFFFFFFF ^ FLAG_MASK_V2 = 0x3FFF` per forcedeth.c).
 pub const DESC_LEN_MASK_V2: u32 = 0x3FFF;
 
+/// RX word1 error detail, valid when `RXD_ERROR` is set (forcedeth.c
+/// `NV_RX2_*`). `SUBTRACT1` asks the host to trim one byte off a
+/// framing-error frame; `ERROR4` is a length/type-field mismatch the
+/// host re-checks against the 802.3 header (`nv_getlen`).
+pub const NV_RX2_SUBTRACT1: u32 = 1 << 25;
+pub const NV_RX2_ERROR1: u32 = 1 << 18;
+pub const NV_RX2_ERROR2: u32 = 1 << 19;
+pub const NV_RX2_ERROR3: u32 = 1 << 20;
+pub const NV_RX2_ERROR4: u32 = 1 << 21;
+pub const NV_RX2_CRCERR: u32 = 1 << 22;
+pub const NV_RX2_OVERFLOW: u32 = 1 << 23;
+pub const NV_RX2_FRAMINGERR: u32 = 1 << 24;
+pub const NV_RX2_ERROR_MASK: u32 = NV_RX2_ERROR1
+    | NV_RX2_ERROR2
+    | NV_RX2_ERROR3
+    | NV_RX2_ERROR4
+    | NV_RX2_CRCERR
+    | NV_RX2_OVERFLOW
+    | NV_RX2_FRAMINGERR;
+
+/// Bytes of frame header [`rx_frame_len`] inspects: an 802.1Q-tagged
+/// Ethernet header (dst, src, TPID, TCI, inner type/length).
+const RX_HDR_PEEK: usize = 18;
+
+/// The 802.3 length re-check for an `NV_RX2_ERROR4` frame (Linux
+/// forcedeth.c `nv_getlen`): when the type/length field holds a
+/// length (<= 1500), trust it over the chip's count. Returns the
+/// frame length to deliver, or `None` to drop the frame. Linux adds
+/// `VLAN_HLEN` (4) for a tagged frame; the tagged header is 18 bytes
+/// (`VLAN_ETH_HLEN`), which is what the length field is relative to.
+fn rx_getlen(hdr: &[u8; RX_HDR_PEEK], datalen: usize) -> Option<usize> {
+    const ETH_P_8021Q: u16 = 0x8100;
+    const ETH_HLEN: usize = 14;
+    const VLAN_ETH_HLEN: usize = 18;
+    const ETH_DATA_LEN: usize = 1500;
+    const ETH_ZLEN: usize = 60;
+    let tpid = u16::from_be_bytes([hdr[12], hdr[13]]);
+    let (protolen, hdrlen) = if tpid == ETH_P_8021Q {
+        (
+            u16::from_be_bytes([hdr[16], hdr[17]]) as usize,
+            VLAN_ETH_HLEN,
+        )
+    } else {
+        (tpid as usize, ETH_HLEN)
+    };
+    if protolen > ETH_DATA_LEN {
+        // An EtherType, not a length: nothing to check.
+        return Some(datalen);
+    }
+    let protolen = protolen + hdrlen;
+    if datalen > ETH_ZLEN {
+        // More on the wire than the header says: trim the padding.
+        // Less: the frame is short — drop it.
+        (datalen >= protolen).then_some(protolen)
+    } else {
+        // Short frame: accept only if the header is short too.
+        (protolen <= ETH_ZLEN).then_some(datalen)
+    }
+}
+
+/// Decide what to deliver for a completed (AVAIL clear) DESC_VER_2
+/// RX descriptor, by Linux forcedeth.c `nv_rx_process` rules: a
+/// descriptor without `DESCRIPTOR_VALID` carries no frame; with
+/// `RXD_ERROR` set, a framing error is soft (trim one byte when
+/// `SUBTRACT1` asks), `ERROR4` is re-checked against the 802.3
+/// header ([`rx_getlen`]), and every other error is hard. Returns the
+/// frame length to deliver, or `None` to drop the descriptor. A zero
+/// length or one past the buffer is also dropped — there is no frame
+/// to hand up, and the buffer holds at most `RX_BUF_LEN` bytes.
+fn rx_frame_len(flaglen: u32, hdr: &[u8; RX_HDR_PEEK]) -> Option<usize> {
+    if flaglen & RXD_DESCRIPTOR_VALID == 0 {
+        return None;
+    }
+    let mut len = (flaglen & DESC_LEN_MASK_V2) as usize;
+    if flaglen & RXD_ERROR != 0 {
+        match flaglen & NV_RX2_ERROR_MASK {
+            NV_RX2_ERROR4 => len = rx_getlen(hdr, len)?,
+            // Framing errors are soft errors.
+            NV_RX2_FRAMINGERR => {
+                if flaglen & NV_RX2_SUBTRACT1 != 0 {
+                    len = len.saturating_sub(1);
+                }
+            }
+            // The rest are hard errors.
+            _ => return None,
+        }
+    }
+    if len == 0 || len > RX_BUF_LEN {
+        return None;
+    }
+    Some(len)
+}
+
 // TX checksum / TSO offload bits. Source: forcedeth.c NV_TX2_*.
 pub const NV_TX2_TSO: u32 = 1 << 28;
 pub const NV_TX2_TSO_SHIFT: u32 = 14;
@@ -695,6 +788,13 @@ pub struct ForcedethNic {
     rx_ring: DmaBuffer,
     rx_pool: alloc::vec::Vec<DmaBuffer>,
     rx_head: IrqSafeSpinLock<u32>,
+    /// RX descriptors dropped without delivery: no valid frame, a
+    /// hard receive error, or an impossible length (Linux counts
+    /// the hard errors in `rx_errors`).
+    rx_errors: AtomicU64,
+    /// Received frames dropped because the RX pump could not
+    /// allocate a buffer to hand them up in (Linux `rx_dropped`).
+    rx_dropped: AtomicU64,
     /// MAC address as decoded from MacAddrA/MacAddrB at bring-up.
     pub mac: [u8; 6],
     /// True when the PHY's BMSR.LinkStatus read 1 at bring-up. We
@@ -1004,6 +1104,8 @@ impl ForcedethNic {
             rx_ring,
             rx_pool,
             rx_head: IrqSafeSpinLock::new(0),
+            rx_errors: AtomicU64::new(0),
+            rx_dropped: AtomicU64::new(0),
             mac,
             link_up,
             phy_addr,
@@ -1149,60 +1251,87 @@ impl ForcedethNic {
     }
 
     /// Pop one received frame off the RX ring. Returns `Some(buf)`
-    /// when a descriptor's AVAIL bit reads 0 (chip handed it back)
-    /// and `None` when the head is still chip-owned — or while the
-    /// device is suspended.
+    /// — never empty — for the next descriptor the chip handed back
+    /// (AVAIL clear) that carries a deliverable frame, and `None`
+    /// when the head is still chip-owned, or while the device is
+    /// suspended. Completed descriptors with no valid frame or a
+    /// hard error are re-armed and skipped on the way, counted in
+    /// [`ForcedethNic::rx_errors`] (Linux `nv_rx_process`; see
+    /// `rx_frame_len`).
     pub fn receive(&self) -> Option<alloc::vec::Vec<u8>> {
         if self.suspended.load(Ordering::Acquire) {
             return None;
         }
         let mut head_g = self.rx_head.lock();
-        let slot = (*head_g) as usize % RING_LEN;
-        let ring_phys = self.rx_ring.dma_addr().raw();
-        let desc_addr = ring_phys + (slot * 8) as u64;
+        // At most one lap: every slot visited is re-armed (AVAIL
+        // set), so a second lap would only find chip-owned slots.
+        for _ in 0..RING_LEN {
+            let slot = (*head_g) as usize % RING_LEN;
+            let ring_phys = self.rx_ring.dma_addr().raw();
+            let desc_addr = ring_phys + (slot * 8) as u64;
 
-        // SAFETY: identity-mapped DMA ring.
-        let flaglen = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr + 4).kernel_ptr::<u32>())
-        };
-        if flaglen & RXD_AVAIL != 0 {
-            return None;
-        }
+            // SAFETY: identity-mapped DMA ring.
+            let flaglen = unsafe {
+                core::ptr::read_volatile(
+                    narf_memory::PhysAddr::new(desc_addr + 4).kernel_ptr::<u32>(),
+                )
+            };
+            if flaglen & RXD_AVAIL != 0 {
+                return None;
+            }
 
-        let len = (flaglen & DESC_LEN_MASK_V2) as usize;
-        let buf_phys = self.rx_pool[slot].dma_addr().raw();
+            let pool = &self.rx_pool[slot];
+            let mut hdr = [0u8; RX_HDR_PEEK];
+            for (i, b) in hdr.iter_mut().enumerate() {
+                // SAFETY: this slot's RX_BUF_LEN-byte coherent DMA
+                // buffer; `i < RX_HDR_PEEK < RX_BUF_LEN`.
+                *b = unsafe { core::ptr::read_volatile(pool.cpu_ptr_at::<u8>(i as u64)) };
+            }
+            let frame = rx_frame_len(flaglen, &hdr).map(|len| {
+                let mut out = alloc::vec::Vec::with_capacity(len);
+                for i in 0..len {
+                    // SAFETY: this slot's RX_BUF_LEN-byte coherent DMA
+                    // buffer; `rx_frame_len` bounds `len <= RX_BUF_LEN`.
+                    out.push(unsafe { core::ptr::read_volatile(pool.cpu_ptr_at::<u8>(i as u64)) });
+                }
+                out
+            });
+            if frame.is_none() {
+                self.rx_errors.fetch_add(1, Ordering::Relaxed);
+            }
 
-        let mut out = alloc::vec::Vec::with_capacity(len.min(RX_BUF_LEN));
-        if flaglen & RXD_DESCRIPTOR_VALID != 0 {
-            let copy_len = len.min(RX_BUF_LEN);
-            for i in 0..copy_len {
-                // SAFETY: `buf_phys` is the identity-mapped physical base
-                // of this slot's RX_BUF_LEN-byte DMA buffer; `i < copy_len
-                // <= RX_BUF_LEN`, so `buf_phys + i` stays inside that
-                // buffer and is a valid, aligned `u8` address to read.
-                // SAFETY: Valid MMIO bounds or trusted driver environment
-                out.push(unsafe {
-                    core::ptr::read_volatile(self.rx_pool[slot].cpu_ptr_at::<u8>(i as u64))
-                });
+            // Re-arm: hand the descriptor back to the chip.
+            let d = Desc {
+                buf: pool.dma_addr().raw() as u32,
+                flaglen: RXD_AVAIL | (RX_BUF_LEN as u32 & DESC_LEN_MASK_V2),
+            };
+            // SAFETY: identity-mapped DMA ring.
+            unsafe {
+                core::ptr::write_volatile(
+                    narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<Desc>(),
+                    d,
+                );
+            }
+            compiler_fence(Ordering::SeqCst);
+
+            *head_g = (*head_g + 1) % (RING_LEN as u32);
+            if frame.is_some() {
+                return frame;
             }
         }
+        None
+    }
 
-        // Re-arm: hand the descriptor back to the chip.
-        let d = Desc {
-            buf: buf_phys as u32,
-            flaglen: RXD_AVAIL | (RX_BUF_LEN as u32 & DESC_LEN_MASK_V2),
-        };
-        // SAFETY: identity-mapped DMA ring.
-        unsafe {
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<Desc>(),
-                d,
-            );
-        }
-        compiler_fence(Ordering::SeqCst);
+    /// RX descriptors dropped without delivery (no valid frame, a
+    /// hard receive error, or an impossible length).
+    pub fn rx_errors(&self) -> u64 {
+        self.rx_errors.load(Ordering::Relaxed)
+    }
 
-        *head_g = (*head_g + 1) % (RING_LEN as u32);
-        Some(out)
+    /// Received frames dropped for want of a buffer to hand them up
+    /// in (Linux `rx_dropped`).
+    pub fn rx_dropped(&self) -> u64 {
+        self.rx_dropped.load(Ordering::Relaxed)
     }
 
     /// Live carrier read: the same BMSR double-read
@@ -1831,8 +1960,15 @@ async fn forcedeth_rx_pump(device: Arc<ForcedethNic>, mut rx_prod: Producer<Fram
             );
         }
         if let Some(pkt) = device.receive() {
-            let dma_buf =
-                alloc_coherent(pkt.len(), DomainId::DRIVER_0).expect("Frame alloc failed");
+            // `receive` never returns an empty frame, but a buffer
+            // allocation can still fail under memory pressure: drop
+            // the frame and count it (Linux `rx_dropped`), never
+            // panic the pump.
+            let Ok(dma_buf) = alloc_coherent(pkt.len(), DomainId::DRIVER_0) else {
+                device.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                narf_scheduler::yield_now().await;
+                continue;
+            };
             let mut frame = Frame::new(dma_buf, pkt.len() as u32);
             frame.payload_mut().copy_from_slice(&pkt);
             // RX fan-out (issue #784), e1000's `dispatch_rx_frame`
@@ -2582,6 +2718,8 @@ mod tests {
                 rx_ring,
                 rx_pool,
                 rx_head: IrqSafeSpinLock::new(0),
+                rx_errors: AtomicU64::new(0),
+                rx_dropped: AtomicU64::new(0),
                 mac,
                 link_up: true,
                 phy_addr: 0,
@@ -2742,5 +2880,145 @@ mod tests {
     kernel_test_in!(
         "drivers/net/forcedeth",
         smoke_forcedeth_tx_timeout_recovery_fixture
+    );
+
+    /// RX descriptor decode (Linux forcedeth.c `nv_rx_process` +
+    /// `nv_getlen`), pure: which completed descriptors deliver a
+    /// frame and at what length.
+    fn smoke_forcedeth_rx_frame_len_rules() -> TestResult {
+        let ip = {
+            let mut h = [0u8; RX_HDR_PEEK];
+            h[12] = 0x08; // EtherType IPv4: not a length.
+            h
+        };
+        let valid = RXD_DESCRIPTOR_VALID;
+        // No DESCRIPTOR_VALID: nothing to deliver.
+        if rx_frame_len(64, &ip).is_some() {
+            return TestResult::Fail("forcedeth delivered a descriptor without DESCRIPTOR_VALID");
+        }
+        if rx_frame_len(valid | 64, &ip) != Some(64) {
+            return TestResult::Fail("forcedeth good frame length wrong");
+        }
+        // Zero / oversized lengths carry no deliverable frame.
+        if rx_frame_len(valid, &ip).is_some() {
+            return TestResult::Fail("forcedeth delivered a zero-length frame");
+        }
+        if rx_frame_len(valid | (RX_BUF_LEN as u32 + 1), &ip).is_some() {
+            return TestResult::Fail("forcedeth delivered a frame longer than its buffer");
+        }
+        // Hard errors drop; ERROR with no detail bit is hard too.
+        for e in [
+            NV_RX2_CRCERR,
+            NV_RX2_OVERFLOW,
+            NV_RX2_ERROR1,
+            NV_RX2_ERROR2,
+            NV_RX2_ERROR3,
+            0,
+            NV_RX2_CRCERR | NV_RX2_FRAMINGERR,
+        ] {
+            if rx_frame_len(valid | RXD_ERROR | e | 64, &ip).is_some() {
+                return TestResult::Fail("forcedeth delivered a hard-error frame");
+            }
+        }
+        // Framing error is soft; SUBTRACT1 trims one byte.
+        if rx_frame_len(valid | RXD_ERROR | NV_RX2_FRAMINGERR | 64, &ip) != Some(64) {
+            return TestResult::Fail("forcedeth dropped a soft framing-error frame");
+        }
+        let f = valid | RXD_ERROR | NV_RX2_FRAMINGERR | NV_RX2_SUBTRACT1 | 65;
+        if rx_frame_len(f, &ip) != Some(64) {
+            return TestResult::Fail("forcedeth ignored SUBTRACT1 on a framing error");
+        }
+        // ERROR4: re-check against an 802.3 length field.
+        let e4 = valid | RXD_ERROR | NV_RX2_ERROR4;
+        if rx_frame_len(e4 | 100, &ip) != Some(100) {
+            return TestResult::Fail("forcedeth ERROR4 with an EtherType not passed through");
+        }
+        let mut len_hdr = [0u8; RX_HDR_PEEK];
+        len_hdr[13] = 46; // 802.3 length 46: 60-byte frame.
+        if rx_frame_len(e4 | 64, &len_hdr) != Some(60) {
+            return TestResult::Fail("forcedeth ERROR4 padding not trimmed to the 802.3 length");
+        }
+        len_hdr[13] = 100; // Header claims more than the wire carried.
+        if rx_frame_len(e4 | 64, &len_hdr).is_some() {
+            return TestResult::Fail("forcedeth ERROR4 short frame delivered");
+        }
+        // Tagged: the length is relative to the 18-byte header.
+        let mut tagged = [0u8; RX_HDR_PEEK];
+        tagged[12] = 0x81;
+        tagged[17] = 46;
+        if rx_frame_len(e4 | 80, &tagged) != Some(64) {
+            return TestResult::Fail("forcedeth ERROR4 tagged length wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/forcedeth", smoke_forcedeth_rx_frame_len_rules);
+
+    /// Hand RX slot `slot` back from the "chip" with `flaglen` and a
+    /// recognisable payload.
+    fn complete_rx_slot(device: &ForcedethNic, slot: usize, flaglen: u32) {
+        let pool = &device.rx_pool[slot];
+        // SAFETY: fixture-owned coherent DMA ring + buffer; slot <
+        // RING_LEN, every byte offset < RX_BUF_LEN.
+        unsafe {
+            for i in 0..RX_BUF_LEN {
+                core::ptr::write_volatile(pool.cpu_mut_ptr_at::<u8>(i as u64), slot as u8);
+            }
+            core::ptr::write_volatile(
+                device.rx_ring.cpu_mut_ptr_at::<u32>((slot * 8 + 4) as u64),
+                flaglen,
+            );
+        }
+    }
+
+    /// The RX path skips (and re-arms) completed descriptors that
+    /// carry no deliverable frame instead of returning an empty
+    /// frame — the old `Some(vec![])` reached the pump's
+    /// `alloc_coherent(0)`, whose `expect` panicked — and never
+    /// delivers a hard-error frame.
+    fn smoke_forcedeth_rx_skips_invalid_descriptors() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        let valid = RXD_DESCRIPTOR_VALID;
+        complete_rx_slot(device, 0, 0); // no DESCRIPTOR_VALID
+        complete_rx_slot(device, 1, valid | RXD_ERROR | NV_RX2_CRCERR | 64);
+        complete_rx_slot(
+            device,
+            2,
+            valid | RXD_ERROR | NV_RX2_FRAMINGERR | NV_RX2_SUBTRACT1 | 61,
+        );
+        complete_rx_slot(device, 3, valid); // DESCRIPTOR_VALID, length 0
+        complete_rx_slot(device, 4, valid | 64);
+        match device.receive() {
+            Some(f) if f.len() == 60 && f.iter().all(|&b| b == 2) => {}
+            _ => return TestResult::Fail("forcedeth did not skip to the soft-error frame"),
+        }
+        match device.receive() {
+            Some(f) if f.len() == 64 && f.iter().all(|&b| b == 4) => {}
+            _ => return TestResult::Fail("forcedeth did not skip to the next good frame"),
+        }
+        if device.receive().is_some() {
+            return TestResult::Fail("forcedeth delivered from a chip-owned descriptor");
+        }
+        if device.rx_errors() != 3 {
+            return TestResult::Fail("forcedeth did not count the dropped RX descriptors");
+        }
+        // Every visited descriptor went back to the chip.
+        for slot in 0..5 {
+            // SAFETY: fixture-owned coherent DMA ring; slot < RING_LEN.
+            let fl = unsafe {
+                core::ptr::read_volatile(device.rx_ring.cpu_ptr_at::<u32>((slot * 8 + 4) as u64))
+            };
+            if fl & RXD_AVAIL == 0 {
+                return TestResult::Fail("forcedeth left a skipped RX descriptor host-owned");
+            }
+        }
+        if *device.rx_head.lock() != 5 {
+            return TestResult::Fail("forcedeth RX head not past the consumed descriptors");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/forcedeth",
+        smoke_forcedeth_rx_skips_invalid_descriptors
     );
 }
