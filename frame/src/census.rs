@@ -427,6 +427,50 @@ pub fn capture() {
 // head is the judge: if the census smoke fails there, this
 // correction is wrong, not the snapshot.
 //
+// CORRECTION (2026-12-08, merge #3173, tip a84b23b1): the
+// 2026-12-08 #3159 table predates the sysfs/debugfs feature merge
+// (#3173, 91 commits), so the fixture failed on the tip for baseline
+// reasons — subsys 176→181, device 35→39, late 95→100, fs 7→9,
+// early 2→3, arch 0→1. The table below is RE-DERIVED from the CI
+// habitat: the branch run's kernel-test x86_64 log (run 48203769727,
+// job 147969346740 — nine agreeing boots, byte-identical executed
+// composition)
+// plus the seven Subsys execution-time tail appends (unchanged;
+// the branch touches no tail registration site). The re-derivation
+// was cross-checked a second way before landing: the branch diff's
+// registration changes (18 `narf_init::register` lines) predict the
+// snapshot exactly — same per-stage counts and the same first
+// divergence per stage — so the table is derived from the boots and
+// confirmed by the diff, not hand-patched entry by entry. Per-stage
+// delta, all from #3173: early gains `dynamic-debug` (last; the
+// filesystem crate's register runs after initramfs); arch gains
+// `mce` (first Arch registration ever, x86_64-only); subsys gains
+// `i2c-dev` (before `i801-smbus`), `rtc-cmos` (before
+// `acpi-battery`), `acpi-wmi` (before `wmi-vendors`) and `devfreq`
+// (before `lps0`, first in power's run), and renames `think-lmi` →
+// `firmware-attributes` in place; fs gains `dynamic-debug-control`
+// and `debugfs-wakeup-sources` (first two of the filesystem run,
+// before `devfs-mount`); device gains `amd64-edac`, `igen6-edac`,
+// `intel-pmc-core` (before `amd-pmc`) and `intel-scu-ipc` (after
+// `thinkpad-led`); late gains `suspend-stats-debugfs` (before
+// `hibernate-resume`, first in power's run), `typec-usb-role-class`
+// (before `usbpd-ucsi-acpi`, first in usbpd's run), `mce-late`
+// (before `acpi-sbs`, first in platform's run) and `intel-pmc-mux`
+// (after `power-service-wiring`). Total is now 336.
+// CORRECTION (2026-12-09, tip 62bfa6c7, merges #3182, #3183, #3184):
+// the 2026-12-08 table predates four registrations that landed on
+// main after a84b23b, so the fixture would fail on the tip for
+// baseline reasons -- subsys 181->184, fs 9->10. Subsys gains
+// `drm-dp-aux-dev` (before `aspeed-pci`), `acpi-scan` (before
+// `smbus`) and `samsung-galaxybook` (before `acpi-thermal`,
+// x86_64-only); fs gains `debugfs-blk-mq` (after
+// `debugfs-wakeup-sources`). Each is inserted at its
+// registration-order position (bare_main call order plus
+// in-function order); the aarch64-only `rtc-pl031` is NOT added.
+// Total is now 340.
+// The aarch64 baseline is still `None` (see below); this
+// re-derivation covers x86_64 only.
+//
 // The recording is reality, not an ideal: on x86_64 the `arch` stage
 // is empty and `ipmi`, `itco_wdt`, and `usb-r8152` each register
 // twice at Subsys (pre-existing duplicate registrations; the census
@@ -442,10 +486,14 @@ pub fn capture() {
 
 #[cfg(target_arch = "x86_64")]
 const BASELINE_X86_64: [&[&str]; 8] = [
-    &["initramfs-stage", "luks-credential-provider"], // early: 2
-    &["dmi-scan"],                                    // core: 1
-    &["cpu-idle", "thermal-registry"],                // postcore: 2
-    &[],                                              // arch: 0
+    &[
+        "initramfs-stage",
+        "luks-credential-provider",
+        "dynamic-debug",
+    ], // early: 3
+    &["dmi-scan"],                     // core: 1
+    &["cpu-idle", "thermal-registry"], // postcore: 2
+    &["mce"],                          // arch: 1
     &[
         "modules-abi",
         "modules-initramfs-autoload",
@@ -500,6 +548,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "ath11k",
         "ath10k",
         "ath9k",
+        "i2c-dev",
         "i801-smbus",
         "piix4-smbus",
         "ahci",
@@ -527,6 +576,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb-msc",
         "usb-fp-lifecycle",
         "usb-xpad",
+        "usbcore-params",
         "xhci",
         "ehci",
         "ohci",
@@ -553,11 +603,14 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "alienware-wmi",
         "surface-acpi",
         "system76-acpi",
+        "acpi-scan",
         "smbus",
         "tpm",
         "acpi-ec",
+        "rtc-cmos",
         "acpi-battery",
         "acpi-ac-adapter",
+        "samsung-galaxybook",
         "acpi-thermal",
         "acpi-fan",
         "pwm-fan-dt",
@@ -573,9 +626,10 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "intel_vsec",
         "proc_thermal",
         "amd-aoac",
+        "acpi-wmi",
         "wmi-vendors",
         "laptop-vendor-drivers",
-        "think-lmi",
+        "firmware-attributes",
         "hwmon-k10temp",
         "hwmon-nct6775",
         "hwmon-it87",
@@ -592,6 +646,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "intel-spi-flash",
         "bochs-display",
         "amdgpu-pci",
+        "drm-dp-aux-dev",
         "aspeed-pci",
         "intel-gpu-pci",
         "qxl-gpu-pci",
@@ -605,6 +660,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "acp6-pci",
         "acp63-sdw-pci",
         "btintel-pcie",
+        "devfreq",
         "lps0",
         "s3-resume-hook",
         "cpu-pstate",
@@ -623,16 +679,19 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 176
+    ], // subsys: 184
     &[
         "modules-sysfs",
+        "dynamic-debug-control",
+        "debugfs-wakeup-sources",
+        "debugfs-blk-mq",
         "devfs-mount",
         "devshm-mount",
         "procfs-mount",
         "cgroupfs-mount",
         "proc-pressure",
         "firmware-scan-initramfs",
-    ], // fs: 7
+    ], // fs: 10
     &[
         "ath11k-ahb",
         "amd-fch-gpio",
@@ -642,9 +701,13 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "intel-vmd",
         "usb4-nhi",
         "fingerprint",
+        "amd64-edac",
+        "igen6-edac",
+        "intel-pmc-core",
         "amd-pmc",
         "amd-pmf",
         "thinkpad-led",
+        "intel-scu-ipc",
         "watchdog/itco",
         "backlight/acpi-video",
         "backlight/intel",
@@ -669,12 +732,13 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "pci-probe-all",
         "jc42",
         "spd5118",
-    ], // device: 35
+    ], // device: 39
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",
         "virtio-input-pump",
         "virtio-mem-config-pump",
+        "typec-usb-role-class",
         "usbpd-ucsi-acpi",
         "usbpd-tcpc-probe",
         "rtsx-card-poll",
@@ -685,8 +749,10 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb4-native-cm",
         "fat-bootlog",
         "btrfs-crash-check",
+        "mce-late",
         "acpi-sbs",
         "power-service-wiring",
+        "intel-pmc-mux",
         "rfkill-userspace",
         "wmi-userspace-surfaces",
         "hwmon-sysfs-bridge",
@@ -721,6 +787,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "bluetooth-devfs",
         "bluetooth-sysfs",
         "bluetooth-mgmt",
+        "suspend-stats-debugfs",
         "hibernate-resume",
         "hibernate-e2e",
         "power-monitor",
@@ -734,6 +801,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "acpi-battery-notify",
         "power-sysfs-bridge",
         "power-runtime-sysfs",
+        "reboot-sysfs",
         "pcie-aspm-param",
         "powercap-intel-rapl",
         "cpu-frequency-telemetry",
@@ -766,7 +834,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 95
+    ], // late: 100
 ];
 
 /// The recorded baseline for the running arch, if one has been
