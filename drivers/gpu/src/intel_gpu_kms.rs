@@ -1965,6 +1965,47 @@ pub(crate) async fn quiesce_for_legacy(bar: &narf_bus::MmioRegion) -> Result<(),
     result
 }
 
+/// Whether aborting a system-suspend quiesce may reopen KMS admission:
+/// only the admission [`Device::quiesce`] itself closed, and never over a
+/// failed owner or a reset-lost display (those reopen through recovery /
+/// the resume relight, which replaces the console witness).
+pub(crate) const fn quiesce_abort_reopens(blocked: bool, failed: bool, reset_lost: bool) -> bool {
+    blocked && !failed && !reset_lost
+}
+
+/// Undo [`quiesce_for_legacy`]'s admission close after a failed system
+/// suspend preparation or a failed resume relight. The coordinator does
+/// not resume a failing prepare hook, so without this the display stays
+/// blocked for the card's lifetime even though the function never lost
+/// power (prepare) or is back in D0 (resume). A panel the quiesce turned
+/// off stays recorded dark (`panel_off`): admission reopens over the
+/// honest dark state and `console_dpms`/a session lights it again, as a
+/// DPMS-off panel behaves in Linux. Returns whether admission reopened.
+pub(crate) async fn abort_quiesce_for_bar(bar: &narf_bus::MmioRegion) -> bool {
+    let Some(display) = display_for_bar(bar) else {
+        return false;
+    };
+    let mut state = display.state.lock().await;
+    if quiesce_abort_reopens(state.blocked, state.failed, display.platform.reset_lost()) {
+        state.blocked = false;
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether the owned panel's crtc is recorded dark for `bar` (the
+/// quiesce turned it off, or it was DPMS-off before it). The suspend
+/// rollback relights only a dark Nova panel; a quiesce that failed
+/// before darkening anything must not re-modeset a lit panel.
+pub(crate) async fn panel_dark_for_bar(bar: &narf_bus::MmioRegion) -> bool {
+    let Some(display) = display_for_bar(bar) else {
+        return false;
+    };
+    let panel_off = display.state.lock().await.panel_off;
+    panel_off
+}
+
 pub(crate) async fn recover_after_gt_reset(bar: &narf_bus::MmioRegion) -> Result<(), FsError> {
     crate::intel_gpu::retire_external_sst(bar).await?;
     crate::intel_gpu::retire_mtl_external(bar).await?;
