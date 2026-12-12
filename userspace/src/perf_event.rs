@@ -2629,6 +2629,33 @@ impl PerfEventFile {
             return;
         }
         if self.event_sched_in(cpu, leader_slot, now) {
+            // A leader going ACTIVE takes its already-enabled members with
+            // it (`group_sched_in`); scheduling the leader alone leaves a
+            // member enabled before it waiting for a pass that only visits
+            // inactive leaders.
+            if self.is_group_leader() {
+                let slot = self.sched.lock().slots[cpu];
+                let members = self.group_members.lock();
+                let mut failed = false;
+                for weak in members.iter() {
+                    let Some(file) = weak.upgrade() else {
+                        continue;
+                    };
+                    if let Some(event) = as_perf_event(&file) {
+                        failed = !event.event_sched_in(cpu, slot, now);
+                    }
+                    if failed {
+                        break;
+                    }
+                }
+                drop(members);
+                if !failed {
+                    return;
+                }
+                group_sched_out(self, cpu, false);
+                perf_mux_hrtimer_restart(cpu);
+                return;
+            }
             return;
         }
         if let Some(leader) = self.leader_event() {
@@ -5587,6 +5614,40 @@ fn event_active_on_cpu(event: &PerfEventFile, cpu: usize) -> bool {
     event.sched.lock().slots[cpu].is_some()
 }
 
+/// Whether `leader`'s group still needs scheduling in on `cpu`: the leader
+/// is not ACTIVE there, or an enabled slot member is not (see
+/// [`sched::group_needs_sched_in`]).
+fn group_needs_sched_in(leader: &PerfEventFile, cpu: usize, in_irq: bool) -> bool {
+    if !event_active_on_cpu(leader, cpu) {
+        return true;
+    }
+    let members = leader.group_members.lock();
+    let mut needs = false;
+    for weak in members.iter() {
+        let Some(file) = weak.upgrade() else {
+            continue;
+        };
+        if let Some(event) = as_perf_event(&file) {
+            needs |= sched::group_needs_sched_in(
+                true,
+                [(
+                    event.enabled.load(Ordering::Acquire)
+                        && event.is_slot_event()
+                        && sched::event_filter_match(event.target_cpu, &event.pmu_cpus(), cpu),
+                    event_active_on_cpu(event, cpu),
+                )],
+            );
+        }
+        if in_irq {
+            irq_put(cpu, file);
+        }
+        if needs {
+            break;
+        }
+    }
+    needs
+}
+
 /// Linux `group_sched_in`: the leader and its enabled siblings go on the PMU
 /// together or not at all (`group_error` schedules out what went on). An
 /// exclusive group needs a PMU no other group uses (`group_can_go_on`).
@@ -5749,7 +5810,7 @@ fn ctx_sched_pass(
         };
         if eligible(&event)
             && event.is_pinned()
-            && !event_active_on_cpu(&event, cpu)
+            && group_needs_sched_in(&event, cpu, in_irq)
             && !group_sched_in(&event, cpu, registry, in_irq)
             && !event.scheduling_error.swap(true, Ordering::AcqRel)
         {
@@ -5773,7 +5834,7 @@ fn ctx_sched_pass(
         };
         if eligible(&event) && !event.is_pinned() {
             flexible += 1;
-            waiting |= !event_active_on_cpu(&event, cpu);
+            waiting |= group_needs_sched_in(&event, cpu, in_irq);
             if anchor.is_none() {
                 anchor = Some(event);
                 continue;
@@ -5822,7 +5883,7 @@ fn ctx_sched_pass(
             if eligible(&event) && !event.is_pinned() {
                 let selected = sched::rotated_pass_selects(pass, ordinal, start);
                 ordinal += 1;
-                if selected && !event_active_on_cpu(&event, cpu) {
+                if selected && group_needs_sched_in(&event, cpu, in_irq) {
                     merge.visit(|| group_sched_in(&event, cpu, registry, in_irq));
                 }
             }
@@ -7588,4 +7649,30 @@ fn frequency_next_period_refuses_loss_gap_shrink() -> narf_kernel_test::TestResu
 narf_kernel_test::kernel_test_in!(
     "syscall_abi/perf",
     frequency_next_period_refuses_loss_gap_shrink
+);
+
+/// A group member enabled after its leader went ACTIVE on a CPU still needs
+/// a scheduling pass there; without one it counts exactly zero while its
+/// siblings count (the remote-CPU enable race behind the instructions=0
+/// report on AMD, where the Intel fixed-counter fix could not apply).
+fn group_member_enabled_after_leader_needs_sched_in() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    // Leader ACTIVE, one enabled member not yet on a counter: needs a pass.
+    if !sched::group_needs_sched_in(true, [(true, true), (true, false)]) {
+        return TestResult::Fail("enabled inactive member did not need sched-in");
+    }
+    // Leader ACTIVE and every enabled member ACTIVE: no pass needed, and a
+    // disabled member must not force one.
+    if sched::group_needs_sched_in(true, [(true, true), (false, false)]) {
+        return TestResult::Fail("fully scheduled group needed sched-in");
+    }
+    // Leader not ACTIVE: the group needs a pass whatever the members say.
+    if !sched::group_needs_sched_in(false, [(true, true)]) {
+        return TestResult::Fail("inactive leader did not need sched-in");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "syscall_abi/perf",
+    group_member_enabled_after_leader_needs_sched_in
 );

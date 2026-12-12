@@ -352,6 +352,24 @@ impl FlexibleSchedIn {
     }
 }
 
+/// Whether a group still needs a `group_sched_in` pass on a CPU: its leader
+/// is not ACTIVE there, or an enabled slot member is not. A member enabled
+/// after its leader went ACTIVE (the remote-CPU enable race: the mux pass
+/// that scheduled the leader ran before the member's enable ioctl) is
+/// otherwise never added, because later passes only visit inactive leaders
+/// and rotation is only deemed necessary for a waiting leader — the member
+/// then counts exactly zero while its siblings count. Each member is
+/// `(enabled slot event that may count here, ACTIVE here)`.
+pub(crate) fn group_needs_sched_in(
+    leader_active: bool,
+    members: impl IntoIterator<Item = (bool, bool)>,
+) -> bool {
+    !leader_active
+        || members
+            .into_iter()
+            .any(|(enabled, active)| enabled && !active)
+}
+
 /// Which ordinal a two-pass circular walk visits: pass 0 covers
 /// `[start, len)`, pass 1 `[0, start)`. This is the flexible-group order
 /// after `rotate_ctx` moved the first `start` groups to the tail, walked
