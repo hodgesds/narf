@@ -123,19 +123,8 @@ where
 /// `(address, size)`; `None` when the node or entry is missing or the
 /// address does not translate.
 pub fn node_reg(blob: &[u8], path: &str, index: usize) -> Option<(u64, u64)> {
-    let want = path.trim_end_matches('/');
-    if !want.starts_with('/') || want.len() < 2 {
-        return None;
-    }
     let mut segs = [""; MAX_PATH_DEPTH];
-    let mut n = 0usize;
-    for seg in want[1..].split('/') {
-        if n == MAX_PATH_DEPTH || seg.is_empty() {
-            return None;
-        }
-        segs[n] = seg;
-        n += 1;
-    }
+    let n = split_path(path, &mut segs)?;
     let mut out = None;
     walk_with_translation(blob, |p, props, cells, tr| {
         if out.is_some() || !p.matches(&segs[..n]) {
@@ -151,6 +140,25 @@ pub fn node_reg(blob: &[u8], path: &str, index: usize) -> Option<(u64, u64)> {
         out = Some(found);
     });
     out.flatten()
+}
+
+/// Split a full node path (`/soc/serial@7e201000`, a trailing `/` allowed)
+/// into its segments, for [`Path::matches`]. `None` for a relative path, the
+/// root itself, an empty segment, or more than `MAX_PATH_DEPTH` segments.
+pub(crate) fn split_path<'p>(path: &'p str, segs: &mut [&'p str; MAX_PATH_DEPTH]) -> Option<usize> {
+    let want = path.trim_end_matches('/');
+    if !want.starts_with('/') || want.len() < 2 {
+        return None;
+    }
+    let mut n = 0usize;
+    for seg in want[1..].split('/') {
+        if n == MAX_PATH_DEPTH || seg.is_empty() {
+            return None;
+        }
+        segs[n] = seg;
+        n += 1;
+    }
+    Some(n)
 }
 
 #[path = "translate_tests.rs"]
