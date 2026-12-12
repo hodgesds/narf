@@ -49,13 +49,17 @@
 //!   ([`take_probed_devices`]) for that follow-up to drive via
 //!   [`BerlinCore::handle_irq`]; the core starts with IRQs gated off
 //!   ([`BerlinCore::irq_enabled`]).
-//! - The SPI transport (`goodix_berlin_spi.c`) — same core, different
-//!   bus adapter. The GT9897 `A`-variant addresses are modelled
-//!   ([`GT9897_DATA`], selected via [`BerlinCore::probe_with_ic_data`]),
-//!   but Linux binds GT9897 over SPI only: `goodix_berlin_i2c.c` has
-//!   no `gt9897` I2C id or OF compatible, so neither does NARF's I2C
-//!   client probe. [`GT9897_OF_COMPATIBLE`] exists for the DT/SPI
-//!   follow-up (the binding yaml lists both compatibles).
+//! - DT probe for either bus. The SPI transport
+//!   (`goodix_berlin_spi.c`) is modelled ([`SpiBerlinBus`]: 0xF0/0xF1
+//!   flag + BE32 register + 0xFF dummy bytes on reads, mode 0,
+//!   regmap-style chunking against the controller's max transfer
+//!   size), and GT9897 selects via [`GT9897_DATA`] +
+//!   [`BerlinCore::probe_with_ic_data`], as Linux binds GT9897 over
+//!   SPI only. What is missing is the board glue: no DT matching
+//!   (`goodix,gt9897` / `goodix,gt9916`), no SPI client registry to
+//!   bind from, and no IRQ/reset/regulator wiring — the same
+//!   TLMM-GPIO + parent-bus + regulator-framework blockers as the
+//!   I2C DT path. Nothing probes over SPI in production yet.
 //! - Everything Linux itself does not implement for Berlin either:
 //!   ESD management, firmware update/flashing, config update/flashing,
 //!   stylus events (reported types are skipped, as in Linux), gesture
@@ -83,6 +87,7 @@ use core::fmt::Write as _;
 use async_trait::async_trait;
 use narf_drivers_gpio::{GpioController, GpioError};
 use narf_drivers_i2c::{I2cBus, I2cError, I2cOp};
+use narf_drivers_spi::{SpiBus, SpiError, SpiMode};
 use narf_input::evdev::{
     abs, bus, key, prop, DeviceCaps, DeviceId, DeviceNode, InputId, MtContactUpdate, MtEvdevState,
     ROUTER,
@@ -137,6 +142,20 @@ pub const BERLIN_IC_INFO_MAX_LEN: usize = 1024;
 /// I2C regmap chunk size (Linux `I2C_MAX_TRANSFER_SIZE` = 256).
 pub const BERLIN_I2C_MAX_TRANSFER_SIZE: usize = 256;
 
+/// SPI write flag byte (Linux `GOODIX_BERLIN_SPI_WRITE_FLAG`).
+pub const BERLIN_SPI_WRITE_FLAG: u8 = 0xF0;
+/// SPI read flag byte (Linux `GOODIX_BERLIN_SPI_READ_FLAG`).
+pub const BERLIN_SPI_READ_FLAG: u8 = 0xF1;
+/// SPI write prefix: flag + BE32 register (Linux
+/// `GOODIX_BERLIN_SPI_WRITE_PREFIX_LEN` = 1 + 4).
+pub const BERLIN_SPI_WRITE_PREFIX_LEN: usize = 5;
+/// SPI read dummy bytes, A variant / GT9897 (Linux
+/// `GOODIX_BERLIN_SPI_READ_DUMMY_LEN_A`).
+pub const BERLIN_SPI_READ_DUMMY_LEN_A: usize = 4;
+/// SPI read dummy bytes, D variant / GT9916 (Linux
+/// `GOODIX_BERLIN_SPI_READ_DUMMY_LEN_D`).
+pub const BERLIN_SPI_READ_DUMMY_LEN_D: usize = 3;
+
 // Event-header bits (Linux `goodix_berlin_core.c`).
 /// Status bit 7: touch event present.
 pub const BERLIN_TOUCH_EVENT_BIT: u8 = 1 << 7;
@@ -182,28 +201,41 @@ pub const BERLIN_AXIS_RES: i32 = 10;
 // ── Per-IC data (Linux `goodix_berlin.h` / `goodix_berlin_i2c.c`) ───
 
 /// Per-IC register addresses (Linux `struct goodix_berlin_ic_data`).
-/// Only the addresses the I2C core uses; the SPI-only
-/// `read_dummy_len` / `read_prefix_len` fields are not modelled.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BerlinIcData {
     /// Firmware-version info register address.
     pub fw_version_info_addr: u32,
     /// IC-info register address.
     pub ic_info_addr: u32,
+    /// SPI read dummy-byte count (Linux `read_dummy_len`); the read
+    /// prefix is flag + BE32 register + this many 0xFF bytes
+    /// (Linux `read_prefix_len` = 1 + 4 + dummy).
+    pub read_dummy_len: usize,
 }
 
-/// GT9916 data (Linux `gt9916_data`): the `D`-variant addresses.
+impl BerlinIcData {
+    /// SPI read prefix length (Linux `read_prefix_len`).
+    pub const fn read_prefix_len(&self) -> usize {
+        1 + 4 + self.read_dummy_len
+    }
+}
+
+/// GT9916 data (Linux `gt9916_data`): the `D`-variant addresses and
+/// 3 SPI read dummy bytes.
 pub const GT9916_DATA: BerlinIcData = BerlinIcData {
     fw_version_info_addr: 0x10014,
     ic_info_addr: 0x10070,
+    read_dummy_len: BERLIN_SPI_READ_DUMMY_LEN_D,
 };
 
 /// GT9897 data (Linux `gt9897_data` in `goodix_berlin_spi.c`): the
 /// `A`-variant addresses (`GOODIX_BERLIN_FW_VERSION_INFO_ADDR_A` /
-/// `GOODIX_BERLIN_IC_INFO_ADDR_A` in `goodix_berlin.h`).
+/// `GOODIX_BERLIN_IC_INFO_ADDR_A` in `goodix_berlin.h`) and 4 SPI
+/// read dummy bytes.
 pub const GT9897_DATA: BerlinIcData = BerlinIcData {
     fw_version_info_addr: 0x1000C,
     ic_info_addr: 0x10068,
+    read_dummy_len: BERLIN_SPI_READ_DUMMY_LEN_A,
 };
 
 // ── Errors ──────────────────────────────────────────────────────────
@@ -214,6 +246,8 @@ pub const GT9897_DATA: BerlinIcData = BerlinIcData {
 pub enum BerlinError {
     /// Underlying I2C transfer failed.
     Bus(I2cError),
+    /// Underlying SPI transfer failed.
+    Spi(SpiError),
     /// GPIO operation failed (reset line).
     Gpio(GpioError),
     /// Power operation failed (regulator enable / reset drive).
@@ -445,6 +479,11 @@ pub trait BerlinBus: Send + Sync + core::fmt::Debug {
     async fn raw_read(&mut self, reg: u32, buf: &mut [u8]) -> Result<(), BerlinError>;
     /// Write `data` starting at 32-bit register `reg`.
     async fn raw_write(&mut self, reg: u32, data: &[u8]) -> Result<(), BerlinError>;
+    /// evdev bustype for the input device (Linux passes the bus
+    /// driver's `input_id` into the core probe).
+    fn bustype(&self) -> u16 {
+        bus::I2C
+    }
 }
 
 /// Power + reset control (Linux `regulator_enable` / `regulator_disable`
@@ -546,6 +585,130 @@ impl BerlinBus for I2cBerlinBus {
         Ok(())
     }
 }
+
+// ── SPI transport (Linux `goodix_berlin_spi.c`) ─────────────────────
+
+/// Berlin over SPI: Linux's custom regmap bus. A read clocks out
+/// `0xF1 + BE32 register + 0xFF dummy bytes + padding` and the data
+/// arrives after the read prefix (flag + register + dummy, 8 bytes
+/// for GT9916/D, 9 for GT9897/A); a write clocks out
+/// `0xF0 + BE32 register + payload`. One full-duplex transfer per
+/// chunk, chip-select asserted per chunk, mode 0 / 8 bits per word
+/// (Linux `goodix_berlin_spi_probe` sets `SPI_MODE_0`).
+///
+/// Chunking mirrors Linux's regmap limits: payload per chunk is at
+/// most `max_transfer_size - prefix_len`, where Linux derives
+/// `max_transfer_size` from `spi_max_transfer_size(spi)`. NARF's
+/// [`SpiBus`] has no such query, so the board glue supplies it at
+/// construction; a value that leaves no payload room fails every
+/// access with [`SpiError::BufferTooLarge`] rather than truncating.
+///
+/// The clock frequency is board data in Linux (`spi-max-frequency`
+/// in DT) and is likewise supplied by the caller via
+/// [`SpiBerlinBus::setup`]; this transport does not invent one.
+#[derive(Debug)]
+pub struct SpiBerlinBus {
+    bus: Arc<dyn SpiBus>,
+    cs: u8,
+    ic_data: &'static BerlinIcData,
+    max_transfer_size: usize,
+}
+
+impl SpiBerlinBus {
+    /// Wrap a registered SPI bus + chip-select index + per-IC data +
+    /// the controller's max transfer size in bytes.
+    pub fn new(
+        bus: Arc<dyn SpiBus>,
+        cs: u8,
+        ic_data: &'static BerlinIcData,
+        max_transfer_size: usize,
+    ) -> Self {
+        Self {
+            bus,
+            cs,
+            ic_data,
+            max_transfer_size,
+        }
+    }
+
+    /// Program mode 0 and the board-supplied clock frequency
+    /// (Linux `spi_setup` after setting `SPI_MODE_0` /
+    /// `bits_per_word = 8`; NARF's trait is byte-oriented).
+    pub fn setup(&self, freq_hz: u32) -> Result<(), BerlinError> {
+        self.bus
+            .set_mode(SpiMode::Mode0)
+            .map_err(BerlinError::Spi)?;
+        self.bus.set_freq(freq_hz).map_err(BerlinError::Spi)?;
+        Ok(())
+    }
+
+    /// The underlying bus.
+    pub fn bus(&self) -> &Arc<dyn SpiBus> {
+        &self.bus
+    }
+
+    /// The chip-select index.
+    pub fn cs(&self) -> u8 {
+        self.cs
+    }
+
+    fn chunk_payload(&self, prefix_len: usize) -> Result<usize, BerlinError> {
+        self.max_transfer_size
+            .checked_sub(prefix_len)
+            .filter(|n| *n > 0)
+            .ok_or(BerlinError::Spi(SpiError::BufferTooLarge))
+    }
+}
+
+#[async_trait]
+impl BerlinBus for SpiBerlinBus {
+    fn bustype(&self) -> u16 {
+        bus::SPI
+    }
+
+    async fn raw_read(&mut self, reg: u32, buf: &mut [u8]) -> Result<(), BerlinError> {
+        let prefix_len = self.ic_data.read_prefix_len();
+        let chunk = self.chunk_payload(prefix_len)?;
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let n = (buf.len() - offset).min(chunk);
+            // Buffer format: 0xF1 + addr(4) + dummy(3/4) + data.
+            let mut frame = alloc::vec![0xFFu8; prefix_len + n];
+            frame[0] = BERLIN_SPI_READ_FLAG;
+            frame[1..5].copy_from_slice(&(reg + offset as u32).to_be_bytes());
+            let mut rx = alloc::vec![0u8; prefix_len + n];
+            self.bus.set_cs(self.cs).map_err(BerlinError::Spi)?;
+            self.bus
+                .transfer(&frame, &mut rx)
+                .map_err(BerlinError::Spi)?;
+            buf[offset..offset + n].copy_from_slice(&rx[prefix_len..]);
+            offset += n;
+        }
+        Ok(())
+    }
+
+    async fn raw_write(&mut self, reg: u32, data: &[u8]) -> Result<(), BerlinError> {
+        let chunk = self.chunk_payload(BERLIN_SPI_WRITE_PREFIX_LEN)?;
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let n = (data.len() - offset).min(chunk);
+            let mut frame = Vec::with_capacity(BERLIN_SPI_WRITE_PREFIX_LEN + n);
+            frame.push(BERLIN_SPI_WRITE_FLAG);
+            frame.extend_from_slice(&(reg + offset as u32).to_be_bytes());
+            frame.extend_from_slice(&data[offset..offset + n]);
+            self.bus.set_cs(self.cs).map_err(BerlinError::Spi)?;
+            self.bus
+                .transfer(&frame, &mut [])
+                .map_err(BerlinError::Spi)?;
+            offset += n;
+        }
+        Ok(())
+    }
+}
+
+/// Production Berlin SPI device type: SPI transport + fixed
+/// supplies. Nothing constructs it until the DT bind lands.
+pub type BerlinSpiDevice = BerlinCore<SpiBerlinBus, FixedSupplyPower>;
 
 // ── Power: fixed/always-on supplies ─────────────────────────────────
 
@@ -649,12 +812,20 @@ fn axis_max(size: u32) -> i32 {
 /// `input_mt_slot(dev, id)`), and the emitter synthesises releases
 /// for ids missing from a frame (Linux `INPUT_MT_DROP_UNUSED`).
 pub fn berlin_evdev_caps(config: &BerlinConfig) -> DeviceCaps {
+    berlin_evdev_caps_with_bus(config, bus::I2C)
+}
+
+/// [`berlin_evdev_caps`] with an explicit bustype: Linux's I2C
+/// driver passes `BUS_I2C`, the SPI driver `BUS_SPI`
+/// (`goodix_berlin_spi_input_id`); vendor/product stay unassigned
+/// either way.
+pub fn berlin_evdev_caps_with_bus(config: &BerlinConfig, bustype: u16) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
     caps.set_identity(
         BERLIN_INPUT_NAME,
         BERLIN_INPUT_PHYS,
         "",
-        InputId::new(bus::I2C, 0, 0, 0),
+        InputId::new(bustype, 0, 0, 0),
     );
     // Linux leaves vendor/product unassigned ("should probably be
     // updated from fw info"); 0/0/0 mirrors that.
@@ -856,7 +1027,7 @@ impl<B: BerlinBus, P: BerlinPower> BerlinCore<B, P> {
     async fn probe_inner(&mut self) -> Result<(), BerlinError> {
         self.read_version().await?;
         self.get_ic_info().await?;
-        let caps = berlin_evdev_caps(&self.config);
+        let caps = berlin_evdev_caps_with_bus(&self.config, self.bus.bustype());
         let (id, node) = ROUTER.register_device(caps);
         self.device_id = Some(id);
         self.sink = Some(BerlinEvdevSink::new(node));
@@ -2288,6 +2459,234 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/goodix-berlin", smoke_berlin_evdev_caps);
+
+    // ── SPI transport ───────────────────────────────────────────────
+
+    #[derive(Debug)]
+    struct MockSpiBus {
+        staged_rx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+        captured_tx: IrqSafeSpinLock<Vec<Vec<u8>>>,
+        cs_log: IrqSafeSpinLock<Vec<u8>>,
+        mode: IrqSafeSpinLock<Option<SpiMode>>,
+        freq: IrqSafeSpinLock<Option<u32>>,
+    }
+
+    impl MockSpiBus {
+        fn new() -> Self {
+            Self {
+                staged_rx: IrqSafeSpinLock::new(VecDeque::new()),
+                captured_tx: IrqSafeSpinLock::new(Vec::new()),
+                cs_log: IrqSafeSpinLock::new(Vec::new()),
+                mode: IrqSafeSpinLock::new(None),
+                freq: IrqSafeSpinLock::new(None),
+            }
+        }
+
+        fn stage_rx(&self, frame: Vec<u8>) {
+            self.staged_rx.lock().push_back(frame);
+        }
+
+        fn tx_frames(&self) -> Vec<Vec<u8>> {
+            self.captured_tx.lock().clone()
+        }
+    }
+
+    impl SpiBus for MockSpiBus {
+        fn transfer(&self, tx: &[u8], rx: &mut [u8]) -> Result<(), SpiError> {
+            self.captured_tx.lock().push(tx.to_vec());
+            if !rx.is_empty() {
+                let staged = self
+                    .staged_rx
+                    .lock()
+                    .pop_front()
+                    .unwrap_or_else(|| alloc::vec![0u8; rx.len()]);
+                let n = staged.len().min(rx.len());
+                rx[..n].copy_from_slice(&staged[..n]);
+            }
+            Ok(())
+        }
+
+        fn transfer_full_duplex(&self, tx: &mut [u8], rx: &mut [u8]) -> Result<(), SpiError> {
+            self.transfer(tx, rx)
+        }
+
+        fn set_mode(&self, mode: SpiMode) -> Result<(), SpiError> {
+            *self.mode.lock() = Some(mode);
+            Ok(())
+        }
+
+        fn set_freq(&self, hz: u32) -> Result<(), SpiError> {
+            *self.freq.lock() = Some(hz);
+            Ok(())
+        }
+
+        fn set_cs(&self, cs: u8) -> Result<(), SpiError> {
+            self.cs_log.lock().push(cs);
+            Ok(())
+        }
+
+        fn name(&self) -> &str {
+            "mock-spi"
+        }
+    }
+
+    /// Full SPI read rx frame: prefix garbage + payload.
+    fn spi_rx_frame(ic_data: &BerlinIcData, payload: &[u8]) -> Vec<u8> {
+        let mut frame = alloc::vec![0u8; ic_data.read_prefix_len()];
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn smoke_berlin_spi_framing_gt9897() -> TestResult {
+        // GT9897/A: read prefix is 1 + 4 + 4 dummy = 9 bytes.
+        if GT9897_DATA.read_prefix_len() != 9 || GT9916_DATA.read_prefix_len() != 8 {
+            return TestResult::Fail("SPI read prefix lengths wrong");
+        }
+        let bus = Arc::new(MockSpiBus::new());
+        bus.stage_rx(spi_rx_frame(&GT9897_DATA, &[1, 2, 3, 4]));
+        let dynbus: Arc<dyn SpiBus> = bus.clone();
+        let mut adapter = SpiBerlinBus::new(dynbus, 1, &GT9897_DATA, 4096);
+        if adapter.bustype() != bus::SPI {
+            return TestResult::Fail("SPI adapter bustype wrong");
+        }
+        let mut buf = [0u8; 4];
+        if run(adapter.raw_read(0x1000C, &mut buf)).is_err() || buf != [1, 2, 3, 4] {
+            return TestResult::Fail("SPI read payload wrong");
+        }
+        // TX: 0xF1 + BE32 addr + 0xFF dummy/padding to full length.
+        let mut expect_tx = alloc::vec![BERLIN_SPI_READ_FLAG, 0x00, 0x01, 0x00, 0x0C];
+        expect_tx.extend_from_slice(&[0xFFu8; 8]);
+        if bus.tx_frames() != [expect_tx] {
+            return TestResult::Fail("SPI read frame wrong");
+        }
+        if run(adapter.raw_write(0x10000, &[0xAA, 0xBB])).is_err() {
+            return TestResult::Fail("SPI write failed");
+        }
+        let expect_write = alloc::vec![BERLIN_SPI_WRITE_FLAG, 0x00, 0x01, 0x00, 0x00, 0xAA, 0xBB];
+        if bus.tx_frames().last() != Some(&expect_write) {
+            return TestResult::Fail("SPI write frame wrong");
+        }
+        if bus.cs_log.lock().as_slice() != [1, 1] {
+            return TestResult::Fail("SPI chip-select not asserted per transfer");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/goodix-berlin",
+        smoke_berlin_spi_framing_gt9897
+    );
+
+    fn smoke_berlin_spi_chunking() -> TestResult {
+        // Max transfer 16: GT9916 read prefix 8 => 8 payload/chunk;
+        // write prefix 5 => 11 payload/chunk (Linux regmap limits).
+        let bus = Arc::new(MockSpiBus::new());
+        let data: Vec<u8> = (0..20u8).collect();
+        for chunk in data.chunks(8) {
+            bus.stage_rx(spi_rx_frame(&GT9916_DATA, chunk));
+        }
+        let dynbus: Arc<dyn SpiBus> = bus.clone();
+        let mut adapter = SpiBerlinBus::new(dynbus, 0, &GT9916_DATA, 16);
+        let mut buf = [0u8; 20];
+        if run(adapter.raw_read(0x10070, &mut buf)).is_err() || buf[..] != data[..] {
+            return TestResult::Fail("chunked SPI read payload wrong");
+        }
+        let frames = bus.tx_frames();
+        if frames.len() != 3
+            || frames[0].len() != 16
+            || frames[2].len() != 12
+            || frames[1][1..5] != 0x10078u32.to_be_bytes()
+            || frames[2][1..5] != 0x10080u32.to_be_bytes()
+        {
+            return TestResult::Fail("chunked SPI read framing wrong");
+        }
+        if run(adapter.raw_write(0x10070, &alloc::vec![0xABu8; 25])).is_err() {
+            return TestResult::Fail("chunked SPI write failed");
+        }
+        let frames = bus.tx_frames();
+        if frames.len() != 6
+            || frames[3].len() != 16
+            || frames[5].len() != 5 + 3
+            || frames[4][1..5] != 0x1007Bu32.to_be_bytes()
+        {
+            return TestResult::Fail("chunked SPI write framing wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/goodix-berlin", smoke_berlin_spi_chunking);
+
+    fn smoke_berlin_spi_probe_gt9897() -> TestResult {
+        // Full core probe over SPI with GT9897/A data: dev-confirm,
+        // version at 0x1000C, IC info at 0x10068.
+        let bus = Arc::new(MockSpiBus::new());
+        bus.stage_rx(spi_rx_frame(
+            &GT9897_DATA,
+            &[BERLIN_DEV_CONFIRM_VAL; BERLIN_DEV_CONFIRM_LEN],
+        ));
+        bus.stage_rx(spi_rx_frame(&GT9897_DATA, &fw_version_fixture(7)));
+        let ic = ic_info_fixture(FIXTURE_TOUCH_ADDR);
+        bus.stage_rx(spi_rx_frame(&GT9897_DATA, &(ic.len() as u16).to_le_bytes()));
+        bus.stage_rx(spi_rx_frame(&GT9897_DATA, &ic));
+        let dynbus: Arc<dyn SpiBus> = bus.clone();
+        let adapter = SpiBerlinBus::new(dynbus, 0, &GT9897_DATA, 4096);
+        if adapter.setup(10_000_000).is_err() {
+            return TestResult::Fail("SPI setup failed");
+        }
+        if *bus.mode.lock() != Some(SpiMode::Mode0) || *bus.freq.lock() != Some(10_000_000) {
+            return TestResult::Fail("SPI setup did not program mode 0 / freq");
+        }
+        let core = match run(BerlinCore::probe_with_ic_data(
+            adapter,
+            MockPower::new(),
+            BerlinConfig::default(),
+            &GT9897_DATA,
+        )) {
+            Ok(c) => c,
+            Err(_) => return TestResult::Fail("GT9897 SPI probe failed"),
+        };
+        if core.touch_data_addr() != FIXTURE_TOUCH_ADDR || core.ic_data() != &GT9897_DATA {
+            return TestResult::Fail("GT9897 SPI probe stored wrong state");
+        }
+        // First TX frame is the dev-confirm write; version/IC-info
+        // reads address the A-variant registers.
+        let frames = bus.tx_frames();
+        let mut confirm = alloc::vec![BERLIN_SPI_WRITE_FLAG, 0x00, 0x01, 0x00, 0x00];
+        confirm.extend_from_slice(&[BERLIN_DEV_CONFIRM_VAL; BERLIN_DEV_CONFIRM_LEN]);
+        if frames.first() != Some(&confirm) {
+            return TestResult::Fail("SPI dev-confirm frame wrong");
+        }
+        let read_addrs: Vec<u32> = frames
+            .iter()
+            .filter(|f| f[0] == BERLIN_SPI_READ_FLAG)
+            .map(|f| u32::from_be_bytes([f[1], f[2], f[3], f[4]]))
+            .collect();
+        if read_addrs != [0x10000, 0x1000C, 0x10068, 0x10068] {
+            return TestResult::Fail("SPI probe read addresses wrong");
+        }
+        // Caps carry BUS_SPI for the SPI driver.
+        let caps = berlin_evdev_caps_with_bus(&BerlinConfig::default(), bus::SPI);
+        if caps.id.bustype != bus::SPI {
+            return TestResult::Fail("SPI caps bustype wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/goodix-berlin", smoke_berlin_spi_probe_gt9897);
+
+    fn smoke_berlin_spi_max_transfer_too_small() -> TestResult {
+        // A max transfer size that leaves no payload room must fail,
+        // not truncate (Linux regmap would refuse the config).
+        let bus = Arc::new(MockSpiBus::new());
+        let dynbus: Arc<dyn SpiBus> = bus.clone();
+        let mut adapter = SpiBerlinBus::new(dynbus, 0, &GT9897_DATA, 9);
+        let mut buf = [0u8; 4];
+        match run(adapter.raw_read(0x1000C, &mut buf)) {
+            Err(BerlinError::Spi(SpiError::BufferTooLarge)) => TestResult::Pass,
+            _ => TestResult::Fail("too-small max transfer not rejected"),
+        }
+    }
+    kernel_test_in!(
+        "drivers/input/goodix-berlin",
+        smoke_berlin_spi_max_transfer_too_small
+    );
 
     // ── Client bind path ────────────────────────────────────────────
 
