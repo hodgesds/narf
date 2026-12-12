@@ -884,7 +884,6 @@ pub struct SbsSubsystem<T: SbsTransport> {
     manager: ManagerKind,
     charger_info: Option<charger::SpecInfo>,
     batteries: Vec<SbsBattery<T>>,
-    last_rsoc: [Option<u8>; 4],
 }
 
 impl<T: SbsTransport> SbsSubsystem<T> {
@@ -998,7 +997,6 @@ pub fn discover<T: SbsTransport>(transport: Arc<T>, sbs_count: u8) -> SbsSubsyst
         manager,
         charger_info,
         batteries,
-        last_rsoc: [None; 4],
     }
 }
 
@@ -1039,24 +1037,14 @@ impl PowerSource for SbsPowerSource {
         PowerSourceType::Battery
     }
 
+    /// Live `RelativeStateOfCharge`. A failed read (a pulled pack, a
+    /// bus error) reads as 0, as the control-method battery source does
+    /// for a battery `_STA` reports absent: Linux derives SBS presence
+    /// from the read succeeding and reports an absent pack as having no
+    /// data (`acpi_battery_get_property`), never its last reading.
     fn capacity_percent(&self) -> u8 {
-        let mut guard = SUBSYSTEM.lock();
-        let Some(sub) = guard.as_mut() else {
-            return 0;
-        };
-        let fresh = sub
-            .batteries
-            .iter()
-            .find(|b| b.slot() == self.slot)
-            .and_then(|bat| bat.read_status().ok())
-            .map(|st| st.relative_state_of_charge);
-        match fresh {
-            Some(rsoc) => {
-                sub.last_rsoc[self.slot as usize] = Some(rsoc);
-                rsoc
-            }
-            None => sub.last_rsoc[self.slot as usize].unwrap_or(0),
-        }
+        self.live_status()
+            .map_or(0, |st| st.relative_state_of_charge)
     }
 
     fn is_charging(&self) -> bool {
