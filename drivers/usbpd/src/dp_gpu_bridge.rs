@@ -97,9 +97,12 @@ pub struct DpLinkConfig {
     pub lanes: u8,
     /// Pin assignment selected (A/B/C/D/E/F per VESA §6).
     pub pin_assignment: DpPinAssignment,
-    /// `signaling` nibble from the Configure VDO — RBR/HBR/HBR2/HBR3
-    /// bitmap (VESA DP Alt 2.0 §5.3). The GPU uses this to pick a
-    /// link rate; Stage-1 just forwards it.
+    /// `signaling` field from the Configure VDO (bits 5:2). It is an
+    /// enum, not a bitmap: Linux `include/linux/usb/typec_dp.h`
+    /// `DP_CONF_SIGNALLING_HBR3` = 1, `_UHBR10` = 2, `_UHBR20` = 3.
+    /// UHBR13.5 is a separate Configure bit (bit 26) this seam does
+    /// not carry yet, so a UHBR20 cap must not be read as proof of
+    /// UHBR13.5. Decode with [`DpLinkConfig::signaling_rate`].
     pub signaling: u8,
     /// Multi-function preferred — 2-lane DP + 2-lane USB 3.x.
     pub multi_function: bool,
@@ -124,6 +127,85 @@ impl DpLinkConfig {
             pin_assignment,
             signaling: cfg.signaling,
             multi_function,
+        }
+    }
+
+    /// The negotiated signalling ceiling, `None` for 0 / reserved
+    /// values (a legacy partner that never filled the field). `None`
+    /// means "no PD-derived cap known", never "unlimited": the GPU
+    /// still bounds training by source and sink (DPCD) caps.
+    pub const fn signaling_rate(&self) -> Option<DpSignaling> {
+        DpSignaling::from_configure(self.signaling)
+    }
+
+    /// Lane/rate caps this entry imposes on link training: lanes
+    /// from the pin assignment, per-lane rate from signalling.
+    pub const fn caps(&self) -> DpLinkCaps {
+        DpLinkCaps {
+            max_lanes: self.lanes,
+            max_rate_per_lane_mbps: match self.signaling_rate() {
+                Some(rate) => Some(rate.mbps_per_lane()),
+                None => None,
+            },
+        }
+    }
+}
+
+/// Configure-VDO signalling ceiling (`DP_CONF_SIGNALLING_*`).
+///
+/// This is the cable/partner ceiling negotiated over PD. It composes
+/// with, and never replaces, the source cap and the sink's DPCD cap:
+/// training takes the minimum of the three, as Linux's DP helper
+/// bounds a link by source, sink and cable.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DpSignaling {
+    /// `DP_CONF_SIGNALLING_HBR3`: 8.1 Gbit/s per lane.
+    Hbr3,
+    /// `DP_CONF_SIGNALLING_UHBR10`: 10 Gbit/s per lane.
+    Uhbr10,
+    /// `DP_CONF_SIGNALLING_UHBR20`: 20 Gbit/s per lane.
+    Uhbr20,
+}
+
+impl DpSignaling {
+    pub const fn from_configure(signaling: u8) -> Option<Self> {
+        match signaling {
+            1 => Some(Self::Hbr3),
+            2 => Some(Self::Uhbr10),
+            3 => Some(Self::Uhbr20),
+            _ => None,
+        }
+    }
+
+    /// Raw per-lane line rate. Payload bandwidth is lower (8b/10b
+    /// for HBR3, 128b/132b for UHBR) and is the training code's
+    /// accounting, not this seam's.
+    pub const fn mbps_per_lane(self) -> u32 {
+        match self {
+            Self::Hbr3 => 8_100,
+            Self::Uhbr10 => 10_000,
+            Self::Uhbr20 => 20_000,
+        }
+    }
+}
+
+/// What a DP Alt Mode entry caps link training at, before source and
+/// sink caps are applied.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DpLinkCaps {
+    /// 2 (multi-function pins B/D/F) or 4 (DP-only pins A/C/E).
+    pub max_lanes: u8,
+    /// Per-lane ceiling from signalling; `None` when unknown.
+    pub max_rate_per_lane_mbps: Option<u32>,
+}
+
+impl DpLinkCaps {
+    /// Raw aggregate line rate across the capped lanes, when the
+    /// signalling ceiling is known.
+    pub const fn aggregate_mbps(&self) -> Option<u32> {
+        match self.max_rate_per_lane_mbps {
+            Some(rate) => Some(rate * self.max_lanes as u32),
+            None => None,
         }
     }
 }
@@ -500,6 +582,55 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usbpd/dp-gpu-bridge",
         smoke_notify_dp_entered_dispatch_picks_owning_bridge
+    );
+
+    fn smoke_signaling_is_enum_not_bitmap() -> TestResult {
+        // DP_CONF_SIGNALLING_*: 1/2/3 are ceilings, so 3 is UHBR20
+        // alone, not HBR3|UHBR10; 0 and reserved values are unknown.
+        if DpSignaling::from_configure(1) != Some(DpSignaling::Hbr3)
+            || DpSignaling::from_configure(2) != Some(DpSignaling::Uhbr10)
+            || DpSignaling::from_configure(3) != Some(DpSignaling::Uhbr20)
+            || DpSignaling::from_configure(0).is_some()
+            || DpSignaling::from_configure(4).is_some()
+            || DpSignaling::from_configure(0xf).is_some()
+        {
+            return TestResult::Fail("signalling decode must follow DP_CONF_SIGNALLING_*");
+        }
+        if !(DpSignaling::Hbr3 < DpSignaling::Uhbr10 && DpSignaling::Uhbr10 < DpSignaling::Uhbr20) {
+            return TestResult::Fail("signalling ceilings must order by rate");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usbpd/dp-gpu-bridge",
+        smoke_signaling_is_enum_not_bitmap
+    );
+
+    fn smoke_link_caps_compose_pin_and_signaling() -> TestResult {
+        // Pin D (2 lanes + USB) at HBR3, pin C (4 lanes) at UHBR20:
+        // the aggregate is lanes x per-lane ceiling in both cases.
+        let mut vdo = DpConfigureVdo::dfp_source(DpPinAssignment::D);
+        let cfg = DpLinkConfig::from_vdo(ConnectorId(0), &vdo);
+        if cfg.caps().max_lanes != 2 || cfg.caps().aggregate_mbps() != Some(16_200) {
+            return TestResult::Fail("pin D HBR3 caps should be 2 x 8100");
+        }
+        vdo = DpConfigureVdo::dfp_source(DpPinAssignment::C);
+        vdo.signaling = 3;
+        let cfg = DpLinkConfig::from_vdo(ConnectorId(0), &vdo);
+        if cfg.caps().max_lanes != 4 || cfg.caps().aggregate_mbps() != Some(80_000) {
+            return TestResult::Fail("pin C UHBR20 caps should be 4 x 20000");
+        }
+        // Unknown signalling caps lanes only; it must not invent a rate.
+        vdo.signaling = 0;
+        let cfg = DpLinkConfig::from_vdo(ConnectorId(0), &vdo);
+        if cfg.caps().max_lanes != 4 || cfg.caps().aggregate_mbps().is_some() {
+            return TestResult::Fail("unknown signalling must leave the rate uncapped here");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usbpd/dp-gpu-bridge",
+        smoke_link_caps_compose_pin_and_signaling
     );
 
     fn smoke_register_bridge_replaces_same_name() -> TestResult {

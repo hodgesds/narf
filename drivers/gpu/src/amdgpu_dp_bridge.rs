@@ -53,9 +53,9 @@
 //!   primary display without pipe/encoder/connector binding. The
 //!   bridge records the resolved entry; the modeset stage consumes it.
 //! - No connector→sink identity map (see above).
-//! - No exit hook: the trait has no exit path, so a re-entry on the
-//!   same connector replaces the previous entry (same rule as the
-//!   Intel bridge's retained scanout).
+//! - Detach removes the recorded entry (`exit_dp_mode`), so the
+//!   modeset stage can never consume a link whose cable is gone;
+//!   a re-entry on the same connector replaces the previous entry.
 //!
 //! ## Errors
 //!
@@ -71,7 +71,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::fmt;
 
 use narf_drivers_usbpd::dp_gpu_bridge::{
-    self, ConnectorId, DpAltModeGpuBridge, DpBridgeError, DpLinkConfig,
+    self, ConnectorId, DpAltModeGpuBridge, DpBridgeError, DpLinkCaps, DpLinkConfig,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_usbpd::vdm::DpPinAssignment;
@@ -99,8 +99,13 @@ pub struct EnteredDpLink {
     pub lanes: u8,
     /// Pin assignment selected (A/B/C/D/E/F per VESA §6).
     pub pin_assignment: DpPinAssignment,
-    /// `signaling` nibble from the Configure VDO (RBR/HBR/HBR2/HBR3).
+    /// `signaling` field from the Configure VDO (`DP_CONF_SIGNALLING_*`).
     pub signaling: u8,
+    /// Lane/rate caps training must respect for this entry, derived
+    /// from the pin assignment and signalling. The modeset stage
+    /// composes these with source and sink (DPCD) caps; they do not
+    /// by themselves establish that the endpoint can train there.
+    pub caps: DpLinkCaps,
     /// Multi-function preferred — 2-lane DP + 2-lane USB 3.x.
     pub multi_function: bool,
     /// Resolved DMUB endpoint (see module docs for the rule).
@@ -148,6 +153,16 @@ struct EnteredTable {
 }
 
 impl EnteredTable {
+    /// Drop `connector`'s entry on detach. Returns whether one was
+    /// recorded; an unknown connector is not an error, because
+    /// `notify_dp_exited` delivers to every bridge and this bridge
+    /// may never have claimed the port.
+    fn remove(&mut self, connector: ConnectorId) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.connector != connector);
+        self.entries.len() != before
+    }
+
     fn record(&mut self, link: EnteredDpLink) {
         if let Some(entry) = self
             .entries
@@ -208,6 +223,7 @@ impl DpAltModeGpuBridge for AmdDpBridge {
             lanes: cfg.lanes,
             pin_assignment: cfg.pin_assignment,
             signaling: cfg.signaling,
+            caps: cfg.caps(),
             multi_function: cfg.multi_function,
             endpoint,
             ambiguous,
@@ -230,6 +246,20 @@ impl DpAltModeGpuBridge for AmdDpBridge {
             );
         }
         Ok(())
+    }
+
+    fn exit_dp_mode(&self, connector: ConnectorId) -> Result<(), DpBridgeError> {
+        self.exit(connector);
+        Ok(())
+    }
+}
+
+impl AmdDpBridge {
+    fn exit(&self, connector: ConnectorId) {
+        // No hardware session is retained yet, so removal cannot
+        // fail; once the modeset stage retains one, a refused stop
+        // must keep the entry (and report the error) instead.
+        let _ = ENTERED.lock().remove(connector);
     }
 }
 
@@ -323,6 +353,10 @@ pub mod tests {
             lanes: 4,
             pin_assignment: DpPinAssignment::C,
             signaling: 0,
+            caps: DpLinkCaps {
+                max_lanes: 4,
+                max_rate_per_lane_mbps: None,
+            },
             multi_function: false,
             endpoint: DpEndpoint::Native { instance: 0 },
             ambiguous: false,
@@ -349,6 +383,10 @@ pub mod tests {
             lanes: 4,
             pin_assignment: DpPinAssignment::C,
             signaling: 0,
+            caps: DpLinkCaps {
+                max_lanes: 4,
+                max_rate_per_lane_mbps: None,
+            },
             multi_function: false,
             endpoint: DpEndpoint::Tunnel { instance: 1 },
             ambiguous: false,
@@ -361,6 +399,47 @@ pub mod tests {
     kernel_test_in!(
         "drivers/gpu/amdgpu_dp_bridge",
         smoke_entered_table_replaces_on_reentry
+    );
+
+    fn smoke_detach_removes_only_its_entry_and_caps_derive() -> TestResult {
+        use narf_usbpd::vdm::{DpConfigureVdo, DpPinAssignment};
+        // Caps recorded for the modeset stage come from pin +
+        // signalling: pin D at UHBR10 is 2 lanes x 10000 Mbit/s.
+        let mut vdo = DpConfigureVdo::dfp_source(DpPinAssignment::D);
+        vdo.signaling = 2;
+        let cfg = DpLinkConfig::from_vdo(ConnectorId::from_index(0), &vdo);
+        if cfg.caps().aggregate_mbps() != Some(20_000) {
+            return TestResult::Fail("pin D UHBR10 caps should aggregate to 20000");
+        }
+        let mut table = EnteredTable::default();
+        for index in [0, 1] {
+            table.record(EnteredDpLink {
+                connector: ConnectorId::from_index(index),
+                lanes: cfg.lanes,
+                pin_assignment: cfg.pin_assignment,
+                signaling: cfg.signaling,
+                caps: cfg.caps(),
+                multi_function: cfg.multi_function,
+                endpoint: DpEndpoint::Native { instance: 0 },
+                ambiguous: false,
+            });
+        }
+        if !table.remove(ConnectorId::from_index(0)) {
+            return TestResult::Fail("detach should remove the recorded entry");
+        }
+        if table.entries.len() != 1 || table.entries[0].connector != ConnectorId::from_index(1) {
+            return TestResult::Fail("detach must not drop another connector's entry");
+        }
+        // notify_dp_exited reaches bridges that never claimed the
+        // port: removing an unknown connector is a no-op, not an error.
+        if table.remove(ConnectorId::from_index(0)) || table.entries.len() != 1 {
+            return TestResult::Fail("repeat detach should be a no-op");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu_dp_bridge",
+        smoke_detach_removes_only_its_entry_and_caps_derive
     );
 
     fn smoke_bridge_returns_no_such_connector_when_amd_unprobed() -> TestResult {

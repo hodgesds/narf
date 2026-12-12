@@ -15,6 +15,14 @@ exists to avoid competing with firmware for the same controller.
 
 ## 3. Public interface
 
+- `dp_gpu_bridge::DpLinkConfig::caps()` derives the training caps a DP
+  Alt Mode entry imposes: lanes from the pin assignment (A/C/E 4,
+  B/D/F 2) and the per-lane rate ceiling from the Configure signalling
+  enum (`DpSignaling`: 1 HBR3, 2 UHBR10, 3 UHBR20; 0/reserved is
+  unknown, not unlimited). UHBR13.5's separate Configure bit is not
+  carried yet. GPU bridges compose these caps with source and sink
+  (DPCD) caps; a bridge that records an entry removes it in
+  `exit_dp_mode` so detach cannot leave a stale link to consume.
 - `dp_gpu_bridge::DpAltModeGpuBridge::exit_dp_mode(ConnectorId)` stops a
   retained GPU session on detach; the default is a no-op for bridges without
   a retained owner. `notify_dp_exited` snapshots the registry, invokes every
