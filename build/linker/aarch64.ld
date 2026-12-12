@@ -295,6 +295,8 @@ SECTIONS
         __ap_boot_syms = .;
         QUAD(_ap_start);
         QUAD(AP_STACKS);
+        QUAD(_ap_spin_start);
+        QUAD(ap_spin_logical);
     } :data
 
     /* Physical bounds of the boot CPU's stack and its guard, as values the

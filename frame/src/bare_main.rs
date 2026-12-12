@@ -3476,19 +3476,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // SAFETY: memory + GIC + DTB-supplied topology
                 // already initialised above.
                 //
-                // Only with PSCI: without it (the Raspberry Pi 4 parks its
-                // secondaries in a spin table) a CPU_ON would trap to
-                // whatever sits at the conduit, and NARF does not release
-                // spin-table CPUs yet.
-                let started = if psci.present {
-                    // SAFETY: Valid memory or trusted environment
-                    unsafe { aarch64::smp::start_aps() }
-                } else {
-                    let _ = writeln!(
-                        console::Writer,
-                        "  smp: no PSCI; secondary CPUs left where the firmware parked them"
-                    );
-                    0
+                // Each secondary starts the way its `/cpus` node says: PSCI
+                // CPU_ON, or (the Raspberry Pi 4, which has no PSCI) a
+                // release from the firmware's spin table.
+                // SAFETY: memory, GIC and the boot identity map are up; the
+                // DTB was validated by boot/aarch64.
+                let started = unsafe {
+                    aarch64::smp::start_aps(psci.present, info.dtb_phys.map(|p| p.raw()))
                 };
                 let _ = writeln!(
                     console::Writer,

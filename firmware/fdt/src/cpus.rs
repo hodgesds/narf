@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! How the firmware wants each secondary CPU started, from `/cpus`.
+//!
+//! The arm64 CPU binding (`Documentation/devicetree/bindings/arm/cpus.yaml`)
+//! gives every `device_type = "cpu"` node an `enable-method`: `"psci"`, or
+//! `"spin-table"` with a `cpu-release-addr`, the 64-bit word the parked CPU
+//! polls and jumps through once it reads non-zero
+//! (`Documentation/arch/arm64/booting.rst`). QEMU virt and most server
+//! firmware use PSCI; the Raspberry Pi 3 and 4 firmware parks its
+//! secondaries in a spin table and has no `/psci` node at all.
+//!
+//! Nodes are matched by `reg`, the CPU's MPIDR affinity, compared under the
+//! same mask Linux uses (`MPIDR_HWID_BITMASK`): Aff3 and Aff2..Aff0.
+
+use crate::{walk_with_cells, PropIter};
+
+/// MPIDR affinity bits a `/cpus` `reg` carries (Aff3 at [39:32], Aff2..Aff0
+/// at [23:0]), as Linux `MPIDR_HWID_BITMASK`.
+pub const MPIDR_HWID_MASK: u64 = 0xff_00ff_ffff;
+
+/// A CPU node's `enable-method`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EnableMethod {
+    /// `"psci"`: started with PSCI `CPU_ON`.
+    Psci,
+    /// `"spin-table"`, with its `cpu-release-addr` when that is present,
+    /// 64 bits wide and non-zero.
+    SpinTable { release_addr: Option<u64> },
+    /// Some other method, or none: NARF cannot start it.
+    Other,
+}
+
+/// The `enable-method` of the `/cpus` node whose `reg` is `mpidr` (under
+/// [`MPIDR_HWID_MASK`]). `None` when no CPU node has that `reg`.
+pub fn enable_method(blob: &[u8], mpidr: u64) -> Option<EnableMethod> {
+    let want = mpidr & MPIDR_HWID_MASK;
+    let mut out = None;
+    walk_with_cells(blob, |path, props, cells| {
+        if out.is_some() || path.depth() != 2 || path.segment(0) != Some("cpus") {
+            return;
+        }
+        if !is_cpu(props) {
+            return;
+        }
+        let mut it = props;
+        let reg = it
+            .find(|&(name, _)| name == "reg")
+            .and_then(|(_, value)| reg_value(value, cells.address));
+        if reg.map(|r| r & MPIDR_HWID_MASK) == Some(want) {
+            out = Some(method_of(props));
+        }
+    });
+    out
+}
+
+fn is_cpu(mut props: PropIter<'_>) -> bool {
+    props.any(|(name, value)| name == "device_type" && first_string(value) == Some("cpu"))
+}
+
+/// A CPU `reg` of `cells` 32-bit cells (1 or 2 under the binding).
+fn reg_value(value: &[u8], cells: u32) -> Option<u64> {
+    let bytes = cells as usize * 4;
+    if !(4..=8).contains(&bytes) || value.len() < bytes {
+        return None;
+    }
+    Some(
+        value[..bytes]
+            .iter()
+            .fold(0u64, |acc, &b| (acc << 8) | b as u64),
+    )
+}
+
+fn method_of(props: PropIter<'_>) -> EnableMethod {
+    let mut method = None;
+    let mut release = None;
+    for (name, value) in props {
+        match name {
+            "enable-method" => method = first_string(value),
+            // Linux reads it with `of_property_read_u64`: exactly two cells.
+            "cpu-release-addr" if value.len() == 8 => {
+                let mut be = [0u8; 8];
+                be.copy_from_slice(value);
+                release = Some(u64::from_be_bytes(be)).filter(|&a| a != 0);
+            }
+            _ => {}
+        }
+    }
+    match method {
+        Some("psci") => EnableMethod::Psci,
+        Some("spin-table") => EnableMethod::SpinTable {
+            release_addr: release,
+        },
+        _ => EnableMethod::Other,
+    }
+}
+
+/// The first string of a string-list property.
+fn first_string(value: &[u8]) -> Option<&str> {
+    let end = value.iter().position(|&b| b == 0).unwrap_or(value.len());
+    core::str::from_utf8(&value[..end]).ok()
+}
+
+#[path = "cpus_tests.rs"]
+mod tests;
