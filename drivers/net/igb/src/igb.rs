@@ -1485,8 +1485,9 @@ struct TxRingCursor {
     /// as a wedged ring.
     posted_at: [u64; TX_RING_LEN],
     /// Ring epoch, advanced by [`TxRingCursor::reset`] on every
-    /// watchdog recovery. A ticket from an earlier epoch belongs to
-    /// a ring whose descriptors were discarded with the reset.
+    /// watchdog recovery and every resume. A ticket from an earlier
+    /// epoch belongs to a ring whose descriptors were discarded with
+    /// the reset.
     epoch: u64,
 }
 
@@ -3123,8 +3124,10 @@ impl Igb {
     }
 
     /// Resume a suspended device (Linux `igb_resume` order): clear
-    /// WUS, re-kick the PHY out of power-down, restore RCTL/TCTL,
-    /// re-run the queue-0 ENABLE handshake, unmask the MSI-X block,
+    /// WUS, re-kick the PHY out of power-down, rebuild the queue-0
+    /// rings (descriptor memory, base/length/head/tail registers and
+    /// the software cursors), restore RCTL/TCTL, re-run the queue-0
+    /// ENABLE handshake, unmask the MSI-X block,
     /// and republish link. Resuming a running device is a no-op
     /// success; resuming a detached device fails. A handshake that
     /// never reflects leaves the device suspended and reports
@@ -3150,16 +3153,61 @@ impl Igb {
         // to standard frames while the pools stay jumbo-sized.
         let vt_allocated = self.vt.lock().is_some();
         let program = mtu::mtu_transition(*self.mtu.lock()).expect("stored MTU is always in range");
+        // Rebuild the descriptor rings the plan reprograms (Linux
+        // `__igb_shutdown` -> `__igb_close` -> `igb_down` cleans both
+        // rings, and `igb_resume` -> `__igb_open` -> `igb_configure`
+        // sets them up again from slot 0): TX zeroed so a stale DD
+        // cannot pass for a fresh completion, every RX slot re-armed with
+        // its pool buffer, and the software cursors back at slot 0
+        // to match the head/tail the plan writes. The datapath gates
+        // stay closed (`suspended`) until the plan succeeds.
+        self.rebuild_ring_memory();
+        self.tx_state.lock().reset();
+        *self.rx_head.lock() = 0;
         pm::resume_plan(
             &pm::MmioBank::new(&self.mmio),
             self.irq_vector.is_some(),
             vt_allocated,
             &program,
+            pm::RingBases {
+                tx: self.tx_ring_buf.dma_addr().raw(),
+                rx: self.rx_ring_buf.dma_addr().raw(),
+            },
         )
         .map_err(|_| IgbError::QueueEnableTimeout)?;
         self.suspended.store(false, Ordering::Release);
         crate::publish::publish_link(self.ifname(), igb_link_sample(self));
         Ok(())
+    }
+
+    /// Zero the TX descriptor ring and re-arm every RX descriptor
+    /// with its slot's pool buffer (bring-up step 7 shape), for a
+    /// ring the device is about to be pointed at from slot 0.
+    fn rebuild_ring_memory(&self) {
+        // SAFETY: coherent DMA ring via the kernel direct map.
+        unsafe {
+            for i in 0..(TX_RING_LEN * 16) {
+                core::ptr::write_volatile(self.tx_ring_buf.cpu_mut_ptr_at::<u8>(i as u64), 0);
+            }
+        }
+        let rx_phys = self.rx_ring_buf.dma_addr().raw();
+        let pool = self.rx_buf_pool.lock();
+        for (i, buf) in pool.iter().enumerate().take(RX_RING_LEN) {
+            let desc = narf_memory::PhysAddr::new(rx_phys + (i * 16) as u64)
+                .kernel_mut_ptr::<AdvRxDescRead>();
+            // SAFETY: mapped DMA; slot bounded by the ring length.
+            unsafe {
+                core::ptr::write_volatile(
+                    desc,
+                    AdvRxDescRead {
+                        pkt_addr: buf.dma_addr().raw(),
+                        hdr_addr: 0,
+                    },
+                );
+            }
+        }
+        drop(pool);
+        compiler_fence(Ordering::SeqCst);
     }
 
     /// Program a validated MTU (issue #802): SRRCTL.BSIZEPKT and
@@ -4109,9 +4157,9 @@ impl crate::HwNic for IgbNic {
 // Deliberate deltas (unchanged from the methods above, spec §3):
 // no PCI power-state transition — the bus layer owns PCI config;
 // suspend arms WoL or stops DMA and powers the PHY down; resume
-// clears WUS, re-kicks the PHY (ANENABLE + ANRESTART), restores
-// RCTL/TCTL, re-runs the queue-0 ENABLE handshake, and unmasks
-// MSI-X. A handshake that never reflects leaves the device
+// clears WUS, re-kicks the PHY (ANENABLE + ANRESTART), reprograms
+// the queue-0 ring registers, restores RCTL/TCTL, re-runs the
+// queue-0 ENABLE handshake, and unmasks MSI-X. A handshake that never reflects leaves the device
 // suspended.
 mod pm {
     use super::mtu;
@@ -4125,9 +4173,16 @@ mod pm {
         RCTL_MPE, RCTL_SECRC, RCTL_SUSPEND_ARMED, RCTL_SUSPEND_OFF, RCTL_UPE, REG_CTRL, REG_EIAC,
         REG_EIAM, REG_EIMC, REG_EIMS, REG_EITR0, REG_GPIE, REG_IMC, REG_IMS, REG_IVAR0,
         REG_IVAR_MISC, REG_MDIC, REG_RCTL, REG_RLPML, REG_TCTL, REG_WUC, REG_WUFC, REG_WUS,
-        SRRCTL_BSIZEPKT_MASK, SRRCTL_DESCTYPE_ADV_ONEBUF, SRRCTL_DESCTYPE_MASK, TCTL_EN, TCTL_PSP,
-        TCTL_SUSPEND_OFF,
+        RX_RING_LEN, SRRCTL_BSIZEPKT_MASK, SRRCTL_DESCTYPE_ADV_ONEBUF, SRRCTL_DESCTYPE_MASK,
+        TCTL_EN, TCTL_PSP, TCTL_SUSPEND_OFF, TX_RING_LEN,
     };
+
+    /// Queue-0 descriptor ring DMA bases for [`resume_plan`].
+    #[derive(Clone, Copy, Debug)]
+    pub struct RingBases {
+        pub tx: u64,
+        pub rx: u64,
+    }
 
     /// Minimal register-bank abstraction so the register conversation
     /// can be exercised against a fake bank in fixtures and against
@@ -4214,9 +4269,12 @@ mod pm {
 
     /// Resume register program (Linux `igb_resume` order): clear
     /// WUS, re-kick the PHY out of power-down (ANENABLE +
-    /// ANRESTART, so the link re-negotiates), restore RCTL/TCTL,
-    /// re-run the queue-0 ENABLE handshake, then unmask the MSI-X
-    /// block (same program as bring-up step 9) — re-arming the
+    /// ANRESTART, so the link re-negotiates), reprogram the queue-0
+    /// rings from `rings` (base, length, head 0, TX tail 0, RX tail
+    /// one short of the ring: the caller zeroed the TX descriptors,
+    /// re-armed the RX ones and reset its cursors to match), restore
+    /// RCTL/TCTL, re-run the queue-0 ENABLE handshake, then unmask
+    /// the MSI-X block (same program as bring-up step 9) — re-arming the
     /// mailbox cause only when VT is allocated. A handshake that
     /// never reflects returns `Err` before any unmasking, so the
     /// caller leaves the device suspended. The MTU program
@@ -4229,12 +4287,31 @@ mod pm {
         irq_bound: bool,
         vt_allocated: bool,
         mtu: &mtu::MtuProgram,
+        rings: RingBases,
     ) -> Result<(), ()> {
         let q0 = queue_regs(0);
         bank.write32(REG_WUS, wus_clear_word());
         bank.write32(REG_WUC, 0);
         bank.write32(REG_WUFC, 0);
         phy_write(bank, PHY_BMCR, PHY_BMCR_ANENABLE | PHY_BMCR_ANRESTART);
+        // Rebuild the rings with both queues still disabled (Linux
+        // `igb_resume` -> `igb_reset` + `__igb_open` ->
+        // `igb_configure_tx_ring` / `igb_configure_rx_ring`): a D3
+        // transition can return the base, length, head and tail
+        // registers to their defaults, and a ring left as suspend
+        // found it would resume at stale head/tail positions against
+        // software cursors the caller has reset. Same program as
+        // bring-up and `recover`.
+        bank.write32(q0.tdbal, (rings.tx & 0xFFFF_FFFF) as u32);
+        bank.write32(q0.tdbah, (rings.tx >> 32) as u32);
+        bank.write32(q0.tdlen, (TX_RING_LEN * 16) as u32);
+        bank.write32(q0.tdh, 0);
+        bank.write32(q0.tdt, 0);
+        bank.write32(q0.rdbal, (rings.rx & 0xFFFF_FFFF) as u32);
+        bank.write32(q0.rdbah, (rings.rx >> 32) as u32);
+        bank.write32(q0.rdlen, (RX_RING_LEN * 16) as u32);
+        bank.write32(q0.rdh, 0);
+        bank.write32(q0.rdt, (RX_RING_LEN - 1) as u32);
         bank.write32(
             REG_RCTL,
             RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC | rctl_bsize(mtu.mtu),
@@ -6627,6 +6704,94 @@ mod tests {
     }
     kernel_test_in!("drivers/net/igb", smoke_igb_tx_timeout_recovery_fixture);
 
+    fn smoke_igb_resume_rebuilds_rings() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        let q0 = queue_regs(0);
+        let tx_phys = device.tx_ring_buf.dma_addr().raw();
+        let rx_phys = device.rx_ring_buf.dma_addr().raw();
+        // Traffic before suspend moves both software cursors off
+        // slot 0 and leaves completed (DD) descriptors in the ring.
+        FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
+        let frame = [0x5Au8; 64];
+        if device.tx(&frame, &TxMeta::plain()).is_err() {
+            return TestResult::Fail("igb fixture TX did not complete before suspend");
+        }
+        FIXTURE_COMPLETE_TX.store(false, Ordering::Release);
+        if device.tx_state.lock().next_to_use == 0 {
+            return TestResult::Fail("igb fixture TX did not advance the cursor");
+        }
+        *device.rx_head.lock() = 7;
+        if device.suspend(false).is_err() {
+            return TestResult::Fail("igb suspend failed");
+        }
+        // D3 can return the ring registers to their reset values.
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            for reg in [
+                q0.tdbal, q0.tdbah, q0.tdlen, q0.tdh, q0.tdt, q0.rdbal, q0.rdbah, q0.rdlen, q0.rdh,
+                q0.rdt,
+            ] {
+                device.mmio.write32(reg, 0);
+            }
+        }
+        if device.resume().is_err() {
+            return TestResult::Fail("igb resume failed");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let (tdbal, tdbah, tdlen, tdh, tdt, rdbal, rdbah, rdlen, rdh, rdt) = unsafe {
+            (
+                device.mmio.read32(q0.tdbal),
+                device.mmio.read32(q0.tdbah),
+                device.mmio.read32(q0.tdlen),
+                device.mmio.read32(q0.tdh),
+                device.mmio.read32(q0.tdt),
+                device.mmio.read32(q0.rdbal),
+                device.mmio.read32(q0.rdbah),
+                device.mmio.read32(q0.rdlen),
+                device.mmio.read32(q0.rdh),
+                device.mmio.read32(q0.rdt),
+            )
+        };
+        if (((tdbah as u64) << 32) | tdbal as u64) != tx_phys
+            || tdlen != (TX_RING_LEN * 16) as u32
+            || tdh != 0
+            || tdt != 0
+        {
+            return TestResult::Fail("igb resume did not reprogram the TX ring");
+        }
+        if (((rdbah as u64) << 32) | rdbal as u64) != rx_phys
+            || rdlen != (RX_RING_LEN * 16) as u32
+            || rdh != 0
+            || rdt != (RX_RING_LEN - 1) as u32
+        {
+            return TestResult::Fail("igb resume did not reprogram the RX ring");
+        }
+        {
+            let tx = device.tx_state.lock();
+            if tx.next_to_use != 0 || tx.next_to_clean != 0 || tx.in_flight != 0 {
+                return TestResult::Fail("igb resume left the TX cursor off slot 0");
+            }
+        }
+        if *device.rx_head.lock() != 0 {
+            return TestResult::Fail("igb resume left the RX head off slot 0");
+        }
+        // SAFETY: fixture-owned DMA ring, in bounds.
+        let tx_dd = unsafe { core::ptr::read_volatile(device.tx_ring_buf.cpu_ptr_at::<u8>(12)) };
+        if tx_dd & TXD_STAT_DD != 0 {
+            return TestResult::Fail("igb resume left a stale DD in the TX ring");
+        }
+        let pkt0 = device.rx_buf_pool.lock()[0].dma_addr().raw();
+        // SAFETY: fixture-owned DMA ring, in bounds.
+        let desc0 =
+            unsafe { core::ptr::read_volatile(device.rx_ring_buf.cpu_ptr_at::<AdvRxDescRead>(0)) };
+        if desc0.pkt_addr != pkt0 || desc0.hdr_addr != 0 {
+            return TestResult::Fail("igb resume did not re-arm the RX descriptors");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/igb", smoke_igb_resume_rebuilds_rings);
+
     /// STATUS decode fixture (issue #791). The words are built
     /// from the Intel 82576 datasheet §8.2.2 (STATUS 0x00008:
     /// FD bit 0, LU bit 1, SPEED bits 7:6 — 00b = 10 Mb/s,
@@ -6799,6 +6964,10 @@ mod tests {
     fn smoke_igb_pm_resume_renegotiates_and_unmasks() -> TestResult {
         let mtu = super::mtu::mtu_transition(super::mtu::STD_MTU)
             .expect("standard MTU is always in range");
+        let rings = super::pm::RingBases {
+            tx: 0x1_2345_6000,
+            rx: 0x7000,
+        };
         let bank = FakeBank::new();
         let none = super::WolFilters {
             link_change: false,
@@ -6812,7 +6981,7 @@ mod tests {
             &super::wol_suspend_program(none, false, false),
             super::rctl_bsize(super::mtu::STD_MTU),
         );
-        if super::pm::resume_plan(&bank, true, false, &mtu).is_err() {
+        if super::pm::resume_plan(&bank, true, false, &mtu, rings).is_err() {
             return TestResult::Fail("igb resume failed on a reflecting queue");
         }
         let q0 = super::queue_regs(0);
@@ -6827,6 +6996,22 @@ mod tests {
         // completion, so expect the completed-transaction word.
         if bank.value(super::REG_MDIC) != FakeBank::mdic_cmd(anrestart) | super::MDIC_READY {
             return TestResult::Fail("igb resume did not re-kick the PHY (AN restart)");
+        }
+        if bank.value(q0.tdbal) != 0x2345_6000
+            || bank.value(q0.tdbah) != 0x1
+            || bank.value(q0.tdlen) != (super::TX_RING_LEN * 16) as u32
+            || bank.value(q0.tdh) != 0
+            || bank.value(q0.tdt) != 0
+        {
+            return TestResult::Fail("igb resume did not reprogram the TX ring");
+        }
+        if bank.value(q0.rdbal) != 0x7000
+            || bank.value(q0.rdbah) != 0
+            || bank.value(q0.rdlen) != (super::RX_RING_LEN * 16) as u32
+            || bank.value(q0.rdh) != 0
+            || bank.value(q0.rdt) != (super::RX_RING_LEN - 1) as u32
+        {
+            return TestResult::Fail("igb resume did not reprogram the RX ring");
         }
         if bank.value(super::REG_RCTL) & super::RCTL_EN == 0
             || bank.value(super::REG_TCTL) & super::TCTL_EN == 0
@@ -6848,7 +7033,7 @@ mod tests {
             &super::wol_suspend_program(none, false, false),
             super::rctl_bsize(super::mtu::STD_MTU),
         );
-        if super::pm::resume_plan(&polled, false, false, &mtu).is_err()
+        if super::pm::resume_plan(&polled, false, false, &mtu, rings).is_err()
             || polled.value(super::REG_IMS) != 0
         {
             return TestResult::Fail("igb resume armed IMS on a polled device");
@@ -6860,7 +7045,7 @@ mod tests {
             &super::wol_suspend_program(none, false, false),
             super::rctl_bsize(super::mtu::STD_MTU),
         );
-        if super::pm::resume_plan(&vt, true, true, &mtu).is_err()
+        if super::pm::resume_plan(&vt, true, true, &mtu, rings).is_err()
             || vt.value(super::REG_IMS) != super::IMS_DEFAULT | super::IMS_VMMB
             || vt.value(super::vmdq::REG_MBVFIMR) != super::vmdq::MBVFIMR_ALL_VFS
         {
@@ -6875,7 +7060,7 @@ mod tests {
             &super::wol_suspend_program(none, false, false),
             super::rctl_bsize(super::mtu::STD_MTU),
         );
-        if super::pm::resume_plan(&stuck, true, false, &mtu).is_ok()
+        if super::pm::resume_plan(&stuck, true, false, &mtu, rings).is_ok()
             || stuck.value(super::REG_IMS) != 0
         {
             return TestResult::Fail("igb resume unmasked MSI-X with a stuck queue");
