@@ -284,13 +284,13 @@ impl VirtioBalloonPci {
         if !done {
             let mut g = lock.lock();
             if let Some(q) = g.as_mut() {
-                q.free_chain(head);
+                q.free_chain(head as u32);
             }
             return Err(VirtioPciError::CompletionTimeout);
         }
         let mut g = lock.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head);
+            q.free_chain(head as u32);
         }
         Ok(())
     }

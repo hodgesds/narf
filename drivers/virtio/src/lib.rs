@@ -41,6 +41,7 @@ pub mod vsock_pci;
 
 mod blk_mq_tests;
 mod e2e_tests;
+mod queue_tests;
 mod tests;
 
 /// Stage::Subsys initcalls — register every virtio-PCI driver with

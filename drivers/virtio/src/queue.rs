@@ -7,6 +7,7 @@
 //! Spec: VirtIO 1.2 §3.2.1 "Split Virtqueues".
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
 
+use alloc::vec::Vec;
 use core::sync::atomic::{compiler_fence, Ordering};
 use narf_memory::PAGE_SIZE;
 
@@ -113,6 +114,29 @@ impl VirtqueueLayout {
     }
 }
 
+/// Driver-side ownership state of one descriptor slot.
+///
+/// The descriptor table itself is device-writable DMA memory, so it
+/// cannot be the record of which descriptors are allocated: a hostile
+/// or buggy device can rewrite `flags`/`next` at will. This state
+/// lives in ordinary kernel memory the device cannot reach and is
+/// the authority `free_chain` validates against — the same role
+/// Linux's `desc_state[]` array plays in `detach_buf_split`
+/// (drivers/virtio/virtio_ring.c), extended with a head/member
+/// distinction so a device-supplied id naming the middle of a live
+/// chain is rejected instead of splicing the chain's tail onto the
+/// free list.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DescState {
+    /// On the free list (or leaked after a rejected free; never
+    /// reachable from `free_head` in that case).
+    Free,
+    /// Head descriptor of a chain built by `add_buffer`.
+    Head,
+    /// Non-head descriptor of a chain built by `add_buffer`.
+    Member,
+}
+
 /// A Virtqueue instance managing a single split virtqueue.
 #[derive(Debug)]
 pub struct Virtqueue {
@@ -125,6 +149,11 @@ pub struct Virtqueue {
     /// Free descriptors stack.
     free_head: Option<u16>,
     num_free: u16,
+
+    /// Per-descriptor ownership state (see [`DescState`]), indexed by
+    /// descriptor id, `layout.capacity` entries. Kernel memory only;
+    /// never written to the DMA descriptor table.
+    desc_state: Vec<DescState>,
 
     /// VIRTIO_RING_F_EVENT_IDX negotiated. When set, `needs_kick` consults the
     /// device-published `avail_event` (via `vring_need_event`) instead of the
@@ -205,6 +234,7 @@ impl Virtqueue {
             last_used_idx: 0,
             free_head: Some(0),
             num_free: layout.capacity,
+            desc_state: alloc::vec![DescState::Free; layout.capacity as usize],
             event_idx: false,
             last_notify_avail: 0,
             cb_suppressed: false,
@@ -240,63 +270,133 @@ impl Virtqueue {
 
     fn alloc_desc(&mut self) -> Option<u16> {
         let id = self.free_head?;
-        // SAFETY: `id` came from the free-list (free_head / a prior `next`
-        // link), so it is a valid descriptor index < capacity; the descriptor
-        // table is owned by this queue and `id` indexes within it.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        self.free_head = unsafe {
-            let next = (*self.desc_table().add(id as usize)).next;
+        // `free_head` is driver bookkeeping, but the `next` link it
+        // leads to lives in the device-writable descriptor table: a
+        // hostile device can rewrite a free descriptor's `next` to
+        // point out of the table or at a live descriptor, and the
+        // next allocation would follow it. Validate the link
+        // against kernel-side state before trusting it; on
+        // violation truncate the free list (leaking the remaining
+        // descriptors) rather than following a device-chosen index.
+        if self.desc_state[id as usize] != DescState::Free {
+            self.free_head = None;
+            self.num_free = 0;
+            return None;
+        }
+        // SAFETY: `id` is a free-list head recorded by the driver
+        // (< capacity, state Free), so it indexes a valid slot in
+        // this queue's descriptor table. `read_volatile`: the table
+        // is DMA memory the device can write.
+        let next = unsafe { core::ptr::read_volatile(self.desc_table().add(id as usize)).next };
+        self.free_head = if self.num_free > 1
+            && next < self.layout.capacity
+            && next != id
+            && self.desc_state[next as usize] == DescState::Free
+        {
+            Some(next)
+        } else {
             if self.num_free > 1 {
-                Some(next)
-            } else {
-                None
+                // Bogus link: the rest of the free list is
+                // unreachable from here. Account only for `id`.
+                self.num_free = 1;
             }
+            None
         };
         self.num_free -= 1;
         Some(id)
     }
 
-    pub fn free_chain(&mut self, head: u16) {
-        let first = head;
-        let mut last = head;
-        let mut count = 1;
-
-        // SAFETY: `last` is a descriptor index from a chain previously built
-        // by add_buffer, so it is < capacity and the table (owned by this
-        // queue) holds a valid VirtqDesc at that slot.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        while unsafe { (*self.desc_table().add(last as usize)).flags } & VIRTQ_DESC_F_NEXT != 0 {
-            // SAFETY: the NEXT flag just checked guarantees `.next` is a valid
-            // in-chain descriptor index < capacity, owned by this queue.
-            // SAFETY: Valid MMIO bounds or trusted driver environment
-            last = unsafe { (*self.desc_table().add(last as usize)).next };
+    /// Return a completed chain to the free list.
+    ///
+    /// `head` is typically the device-supplied `used.id`, i.e.
+    /// untrusted: it is taken as `u32` (the used-ring width) so an
+    /// out-of-range id cannot alias a live descriptor through
+    /// truncation. The whole chain is validated against
+    /// kernel-side [`DescState`] before anything is freed — head
+    /// in range and actually a chain head, every `next` link in
+    /// range and naming a member of a live chain, no descriptor
+    /// visited twice, walk bounded by `capacity` steps — so a
+    /// hostile device cannot walk the free list out of the table,
+    /// loop the drain path on a cyclic chain, double-free, or
+    /// splice the tail of a live chain by naming its middle.
+    /// This mirrors Linux `detach_buf_split`, which rejects
+    /// `head >= vring.num` and frees through its `desc_state[]`
+    /// array rather than trusting the table.
+    ///
+    /// Returns `false` (freeing nothing) on any violation; the
+    /// descriptors stay allocated, so a lying device can at worst
+    /// leak its own queue's descriptors, never corrupt the list.
+    pub fn free_chain(&mut self, head: u32) -> bool {
+        let capacity = self.layout.capacity;
+        if head >= capacity as u32 || self.desc_state[head as usize] != DescState::Head {
+            return false;
+        }
+        // Collect and validate the chain first; commit only once
+        // the full walk checks out. Capacity is at most 128
+        // (VirtqueueLayout::new fits the rings in one page), so a
+        // stack array covers every chain the layout admits; the
+        // step bound below rejects anything longer regardless.
+        let mut ids = [0u16; 128];
+        let mut count = 0usize;
+        let mut id = head as u16;
+        loop {
+            if count >= capacity as usize || count >= ids.len() {
+                return false;
+            }
+            if ids[..count].contains(&id) {
+                return false;
+            }
+            ids[count] = id;
             count += 1;
+            // SAFETY: `id` was range- and state-checked before
+            // being queued for this read (head above, `next` links
+            // below), so it indexes a valid slot in this queue's
+            // descriptor table. `read_volatile`: DMA memory the
+            // device can write; the values are validated, never
+            // trusted.
+            let desc = unsafe { core::ptr::read_volatile(self.desc_table().add(id as usize)) };
+            if desc.flags & VIRTQ_DESC_F_NEXT == 0 {
+                break;
+            }
+            let next = desc.next;
+            if next >= capacity || self.desc_state[next as usize] != DescState::Member {
+                return false;
+            }
+            id = next;
         }
-
-        // SAFETY: `last` is the chain tail (valid index < capacity); writing
-        // its `next` link to splice the chain back onto the free list only
-        // touches this queue's exclusively-owned descriptor table.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
+        let tail = ids[count - 1];
+        for &free_id in &ids[..count] {
+            self.desc_state[free_id as usize] = DescState::Free;
+        }
+        // SAFETY: `tail` is the validated chain tail (< capacity);
+        // splicing it onto the free list writes only this queue's
+        // descriptor table. `write_volatile`: DMA memory.
         unsafe {
-            (*self.desc_table().add(last as usize)).next = self.free_head.unwrap_or(0);
+            let tail_desc = self.desc_table().add(tail as usize);
+            let mut desc = core::ptr::read_volatile(tail_desc);
+            desc.next = self.free_head.unwrap_or(0);
+            core::ptr::write_volatile(tail_desc, desc);
         }
-        self.free_head = Some(first);
-        self.num_free += count;
+        self.free_head = Some(head as u16);
+        self.num_free += count as u16;
+        true
     }
 
     pub fn add_buffer(&mut self, descs: &[VirtqDesc]) -> Option<u16> {
-        if descs.len() as u16 > self.num_free {
+        if descs.is_empty() || descs.len() > self.num_free as usize {
             return None;
         }
 
-        let head = self.alloc_desc().unwrap();
+        let head = self.alloc_desc()?;
+        self.desc_state[head as usize] = DescState::Head;
         let mut curr = head;
         let table = self.desc_table();
 
         for (i, d) in descs.iter().enumerate() {
             let mut desc_val = *d;
             if i < descs.len() - 1 {
-                let next = self.alloc_desc().unwrap();
+                let next = self.alloc_desc()?;
+                self.desc_state[next as usize] = DescState::Member;
                 desc_val.flags |= VIRTQ_DESC_F_NEXT;
                 desc_val.next = next;
                 // SAFETY: `curr` is a descriptor index just returned by

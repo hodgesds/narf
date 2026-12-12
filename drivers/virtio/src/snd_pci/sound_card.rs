@@ -387,7 +387,7 @@ impl Tx {
             if status != VIRTIO_SND_S_OK {
                 self.failed = true;
             }
-            q.free_chain(m.head);
+            q.free_chain(m.head as u32);
             self.completed += m.frames;
             self.in_flight_frames -= m.frames;
         }
@@ -840,7 +840,7 @@ impl Rx {
                     && bytes as usize % self.frame_bytes == 0);
             if !valid {
                 self.failed = true;
-                q.free_chain(m.head);
+                q.free_chain(m.head as u32);
                 continue;
             }
             // Validated <= message_bytes above, so the widening cast is lossless.
@@ -850,7 +850,7 @@ impl Rx {
             // rather than silently dropping or overwriting samples.
             if self.read.len() + recorded > self.buffer_bytes {
                 self.failed = true;
-                q.free_chain(m.head);
+                q.free_chain(m.head as u32);
                 continue;
             }
             // SAFETY: the slot is driver-owned again, `recorded` was
@@ -862,7 +862,7 @@ impl Rx {
                 let bytes = core::slice::from_raw_parts(src, recorded);
                 self.read.extend(bytes.iter().copied());
             }
-            q.free_chain(m.head);
+            q.free_chain(m.head as u32);
             self.completed += (recorded / self.frame_bytes) as u64;
         }
     }
