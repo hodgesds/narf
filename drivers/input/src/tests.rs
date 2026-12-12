@@ -11604,6 +11604,80 @@ kernel_test_in!(
     smoke_mt_button1_press_emits_pointer_left
 );
 
+fn smoke_mt_class_pump_emits_btn_touch_and_tool_keys() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, btn, init_global_ring, pop_button};
+    init_global_ring(64);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 5);
+    // One finger down: BTN_TOUCH + BTN_TOOL_FINGER rising edges
+    // (issues #2804/#2808; Linux input_mt_sync_frame).
+    let f1 = __build_ptp_decoded_for_test(&[(1, true, 100, 200)], false);
+    let _ = dev.pump_ptp(&f1);
+    let b = match pop_button() {
+        Some(b) => b,
+        None => return TestResult::Fail("expected BTN_TOUCH press"),
+    };
+    if b.code != btn::BTN_TOUCH || !b.pressed {
+        return TestResult::Fail("first button edge must be BTN_TOUCH press");
+    }
+    let b = match pop_button() {
+        Some(b) => b,
+        None => return TestResult::Fail("expected BTN_TOOL_FINGER press"),
+    };
+    if b.code != btn::BTN_TOOL_FINGER || !b.pressed {
+        return TestResult::Fail("second button edge must be BTN_TOOL_FINGER press");
+    }
+    // Second finger: FINGER falls, DOUBLETAP rises, BTN_TOUCH held.
+    let f2 = __build_ptp_decoded_for_test(&[(1, true, 100, 200), (2, true, 300, 400)], true);
+    let _ = dev.pump_ptp(&f2);
+    let b = match pop_button() {
+        Some(b) => b,
+        None => return TestResult::Fail("expected BTN_TOOL_FINGER release"),
+    };
+    if b.code != btn::BTN_TOOL_FINGER || b.pressed {
+        return TestResult::Fail("BTN_TOOL_FINGER must fall at two fingers");
+    }
+    let b = match pop_button() {
+        Some(b) => b,
+        None => return TestResult::Fail("expected BTN_TOOL_DOUBLETAP press"),
+    };
+    if b.code != btn::BTN_TOOL_DOUBLETAP || !b.pressed {
+        return TestResult::Fail("BTN_TOOL_DOUBLETAP must rise at two fingers");
+    }
+    // release_contacts (reset/resume/unregister): both slots up,
+    // BTN_TOUCH + DOUBLETAP falling edges, button state reset.
+    if dev.release_contacts() != 2 {
+        return TestResult::Fail("release_contacts must release both contacts");
+    }
+    let b = match pop_button() {
+        Some(b) => b,
+        None => return TestResult::Fail("expected BTN_TOUCH release"),
+    };
+    if b.code != btn::BTN_TOUCH || b.pressed {
+        return TestResult::Fail("BTN_TOUCH must fall on release_contacts");
+    }
+    let b = match pop_button() {
+        Some(b) => b,
+        None => return TestResult::Fail("expected BTN_TOOL_DOUBLETAP release"),
+    };
+    if b.code != btn::BTN_TOOL_DOUBLETAP || b.pressed {
+        return TestResult::Fail("BTN_TOOL_DOUBLETAP must fall on release_contacts");
+    }
+    if !dev.snapshot_active_contacts().is_empty() {
+        return TestResult::Fail("slots must be empty after release_contacts");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_class_pump_emits_btn_touch_and_tool_keys
+);
+
 fn smoke_mt_apple_class_lookup_carries_apple_quirks() -> TestResult {
     use crate::hid_multitouch::{lookup_class, MtClass, MtQuirks};
     let e = lookup_class(MtClass::Apple);
