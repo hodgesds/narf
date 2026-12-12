@@ -106,13 +106,14 @@ mod tests;
 
 pub use address_space::{
     install_address_space_drop_hook, install_address_space_fork_hook,
-    install_file_batch_fault_hook, install_file_fault_hook, install_shared_frame_hooks,
-    install_shared_page_write_hooks, pagemap, with_address_space_shared_mapping_transaction,
-    with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult, ClearRefs,
-    FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
-    MemSizeStats, MmUser, MmapPlacement, MremapLimits, NumaRegionSnapshot, PageAccess, PageView,
-    Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
-    StackGrowthLimits, VmaFlagAdvice, ZapOutcome,
+    install_file_batch_fault_hook, install_file_fault_hook, install_pfn_mkwrite_hook,
+    install_shared_frame_hooks, install_shared_page_write_hooks, pagemap,
+    with_address_space_shared_mapping_transaction, with_shared_mapping_transaction, AddressSpace,
+    AddressSpaceError, BrkUpdateResult, ClearRefs, FileFaultError, FixedRelocationError,
+    FutureLockPolicy, HugeRegion, MappingReceipt, MemSizeStats, MmUser, MmapPlacement,
+    MremapLimits, NumaRegionSnapshot, PageAccess, PageView, Region, RegionMetadata, RegionPerms,
+    RemoteAccess, RemoteBuf, SharedMremapMode, StackGrowthLimits, VmaFlagAdvice, WriteFault,
+    ZapOutcome,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 pub use region_backing::PageMarks;

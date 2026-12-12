@@ -1679,6 +1679,9 @@ impl FileOps for OverlayFile {
     fn mmap_vm_flags(&self, offset: u64) -> crate::MmapVmFlags {
         self.active().mmap_vm_flags(offset)
     }
+    fn mmap_pfn_mkwrite(&self, offset: u64) -> Result<(), FsError> {
+        self.active().mmap_pfn_mkwrite(offset)
+    }
 
     fn mmap_fault(&self, offset: u64) -> Result<u64, FsError> {
         self.active().mmap_fault(offset)

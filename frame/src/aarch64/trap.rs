@@ -303,8 +303,8 @@ enum HealOutcome {
     /// Not recovered: no mapping, a protection violation, or an alignment
     /// fault — the SIGSEGV/SIGBUS(ADRALN) surface.
     Unhealed,
-    /// The address is mapped but its backing file refused the page
-    /// (`VM_FAULT_SIGBUS`): SIGBUS/BUS_ADRERR.
+    /// The address is mapped but its backing file refused the page, or its
+    /// driver the store (`VM_FAULT_SIGBUS`): SIGBUS/BUS_ADRERR.
     Bus,
 }
 
@@ -681,7 +681,16 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
                     // SAFETY: low-RAM identity map is live, frame allocator +
                     // COW refcount table initialised at boot; AS is the active
                     // user AS.
-                    unsafe { as_arc.resolve_write_fault(v) }
+                    match unsafe { as_arc.write_fault(v) } {
+                        narf_memory::WriteFault::Retry => true,
+                        // The mapping's driver refused the store
+                        // (`pfn_mkwrite`): SIGBUS, EFAULT for EL1.
+                        narf_memory::WriteFault::Bus => {
+                            bus = true;
+                            false
+                        }
+                        narf_memory::WriteFault::Refused => false,
+                    }
                 }
             };
             if healed {
