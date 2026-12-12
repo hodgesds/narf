@@ -2116,7 +2116,9 @@ the driver's station for every id of its built-in table, built into a `.ko`
   rekeying, BA maintenance, TX under queue credit or publication fences,
   beacon and policy loss as `DISCONNECTED`), disconnect, and a firmware
   restart before the next operation after any failure.
-- **Not carried (built-in only).** AP, P2P, monitor and virtual interfaces;
+- **Not carried (built-in only).** AP, P2P, monitor injection and virtual
+  interfaces (monitor capture is carried: `module/monitor.rs`, receive-only
+  listener over `narf_netif_monitor_*`);
   scheduled scan; MLO further links; roaming; WoWLAN/D3 and system PM; CQM
   events; checksum offload; BIOS SAR/PPAG (ACPI).
 - **Proof.** `modules/e2e/iwlwifi` loads the real `.ko`: relocations and
