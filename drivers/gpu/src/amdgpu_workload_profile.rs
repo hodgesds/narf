@@ -38,7 +38,7 @@
 //! | ASIC | SMU | Header | Id | Wired |
 //! | ---- | --- | ------ | -- | ----- |
 //! | Navi22 (Sienna Cichlid) | 11.0.7 | `smu_v11_0_7_ppsmc.h` | 0x22 | yes (`amdgpu_smu_navi22`) |
-//! | Navi31 | 13.0.0 | `smu_v13_0_0_ppsmc.h` | 0x24 | owner sender yes; live send waits for the GFX11 submitter |
+//! | Navi31 | 13.0.0 | `smu_v13_0_0_ppsmc.h` | 0x24 | yes (`amdgpu_smu_navi31`, GFX11 submitter hook) |
 //! | Navi32 | 13.0.10 | (shares the 13.0.0 map; Linux `amdgpu_smu.c` routes 13.0.10 to `smu_v13_0_0_set_ppt_funcs`) | 0x24 | no — see below |
 //! | Navi33 | 13.0.7 | `smu_v13_0_7_ppsmc.h` | 0x24 | no — see below |
 //! | Navi48 | 13.0.6 | `smu_v13_0_6_ppsmc.h` | none (0x24 is `EnterGfxoff`) | skipped |
@@ -47,12 +47,11 @@
 //! | Renoir | 12.0 | `smu_v12_0_ppsmc.h` | none | skipped |
 //! | Strix | 14.0.0 | `smu_v14_0_0_ppsmc.h` | none | skipped |
 //!
-//! The retained SMU13 owner (`amdgpu_smu_navi31`) now carries the
-//! Navi31 sender (`set_workload_mask`, 0x24), installed by the
-//! ColdBoot SMU stage. The live send still waits for the GFX11
-//! submitter to call it on first GFX use; Navi32 shares the profile
-//! but has no boot path yet, and Navi33's 13.0.7 layout is
-//! ungrounded, so neither is wired.
+//! The retained SMU13 owner (`amdgpu_smu_navi31`) carries the Navi31
+//! sender (`set_workload_mask`, 0x24), installed by the ColdBoot SMU
+//! stage, and the GFX11 submitter calls it on first GFX use (Navi31
+//! die only). Navi32 shares the profile but has no boot path yet, and
+//! Navi33's 13.0.7 layout is ungrounded, so neither is wired.
 //!
 //! This module holds only the shared, hardware-free part: the mask values
 //! and the [`WorkloadProfile`] state machine. The per-ASIC senders live
