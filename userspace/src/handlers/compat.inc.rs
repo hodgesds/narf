@@ -11272,7 +11272,7 @@ pub fn proc_task_info(
             // rather than linearly scanning the table per VMA.
             let image_indexed = image_mappings
                 .as_deref()
-                .is_some_and(image_mappings_indexed);
+                .is_some_and(|mappings| image_mappings_indexed(mappings));
             // Keep maps on a metadata-only API. Neither NUMA policy nor
             // any physical backing/COW refcount is consulted for it.
             // The snapshot is taken before the append closure borrows
