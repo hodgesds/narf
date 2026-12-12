@@ -1609,31 +1609,35 @@ impl XeFile {
             }
         }
     }
-    /// `xe_vm_madvise_ioctl`. The ioctl exists only while the backend
-    /// publishes GPUSVM (`narf.intel.svm=1`); otherwise, as an ioctl number
-    /// past the driver's table, it is EINVAL. An unknown VM is EINVAL
-    /// (`xe_vm_lookup`), checked before the arguments.
+    /// `xe_vm_madvise_ioctl`. Linux admits the ioctl on any VM, with or
+    /// without GPUSVM: buffer-VMA advice needs no CPU-address mirror, and
+    /// mirror advice reaches only mirror VMAs. An unknown VM is EINVAL
+    /// (`xe_vm_lookup`), checked before the arguments. Purgeable advice
+    /// reports retained storage through `retained_ptr` after the advice
+    /// applies, as `xe_madvise_purgeable_ret` copies it out last.
     async fn madvise(
         &self,
         info: &DeviceInfo,
         address: u64,
         user: &dyn IoctlContext,
     ) -> Result<(), FsError> {
-        use crate::intel_gpu_xe_vm::madvise::{apply, Madvise};
-        if !info
-            .backend
-            .as_ref()
-            .is_some_and(|backend| backend.cpu_addr_mirror())
-        {
-            return Err(FsError::InvalidData);
-        }
+        use crate::intel_gpu_xe_vm::madvise::{apply, Advice, Madvise};
         let wire = read(user, address, 64)?;
         let vm = self
             .vm(u32_at(&wire, 24))
             .map_err(|_| FsError::InvalidData)?;
         let advice = Madvise::parse(&wire, info.platform)?;
+        let retained_ptr = match advice.advice {
+            Advice::Purgeable { retained_ptr, .. } => Some(retained_ptr),
+            _ => None,
+        };
         let mut state = vm.state.lock().await;
-        apply(&vm, &mut state, &advice)
+        apply(&vm, &mut state, &advice)?;
+        drop(state);
+        if let Some(retained_ptr) = retained_ptr {
+            user.write(retained_ptr, &1u32.to_le_bytes())?;
+        }
+        Ok(())
     }
     /// One GPU page fault on `vm_id`, as the GuC reports it in a
     /// `REPORT_PAGE_FAULT_REQ_DESC` payload (`xe_guc_pagefault_handler`),
