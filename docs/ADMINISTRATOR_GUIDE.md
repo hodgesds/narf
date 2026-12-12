@@ -97,10 +97,10 @@ for the kernel being built; and the `.ko` is staged in the initramfs and
 autoloaded at boot via the embedded `modules_load=`, exactly as a
 release-shipped module loads. `"m"` is never a silent `"n"` or `"y"`.
 
-Only seven keys accept `"m"` today — net `aqc1xx`, `e1000`, `igc`,
+Only eight keys accept `"m"` today — net `aqc1xx`, `e1000`, `i40e`, `igc`,
 `ixgbe` (82599/X540 only; X550/X550EM/E610 stay built-in only), `mlx4`,
 `realtek`, and storage `nvme` — because only those have a dual-build crate
-with a real in-module datapath. `"m"` on any of the other 18 net/storage
+with a real in-module datapath. `"m"` on any of the other 17 net/storage
 keys is a hard error naming the driver: their module crates are
 registration-only and would refuse every device. GPU keys do not exist yet.
 
@@ -282,10 +282,10 @@ staged into the initramfs, and autoloaded at boot. The other 12 have no
 config keys yet, so they stay built in and their `.ko` files keep coming
 from a standalone `build-module` step. The aarch64 release image is not
 config-driven — its UEFI image path cannot stage modules yet — so it
-keeps the all-built-in kernel and builds its `.ko` files from the
-standalone step: the 18 plus `ixgbe` (82599/X540), whose module
-datapath is newer than `configs/release.toml`. On x86_64 `ixgbe` stays
-`"y"` in that file, so it is built in and ships no `.ko` there.
+keeps the all-built-in kernel and builds its `.ko` files in the standalone
+step: the same 18 plus `i40e` and `ixgbe` (82599/X540), which are valid
+`"m"` keys that `configs/release.toml` keeps built in on x86_64, so 20
+in all.
 
 On x86_64, the release EFI image carries the set in its initramfs and
 autoloads it at boot, so the drivers are live before PCI probing. That
@@ -305,7 +305,7 @@ domain rules above still hold. The release set is unsigned and the
 release image is built to permit unsigned modules. The initramfs copies
 are ABI-stamped for the release kernel. Of the packaged and asset copies,
 the 6 config-driven ones are stamped too (they are copied from the image
-build); the 12 from the standalone step on x86_64 — and all 18 on
+build); the 12 from the standalone step on x86_64 — and all 20 on
 aarch64 — are built without a `--kernel-abi` stamp, so whether the
 loader accepts those against the release kernel is first-tag
 verification.

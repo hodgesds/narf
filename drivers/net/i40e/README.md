@@ -10,8 +10,14 @@ set belongs to), `ring.rs`, `rss.rs`, `offload.rs` (checksum/TSO),
 ownership and PF recovery). The file notes verification against a
 Minisforum MS-03 carrying a dual-port X710.
 
-Dual-build: the built-in build compiles the real driver; the `.ko`
-build registers through the `narf_register_pci_driver` KSYMTAB export
-and is registration-only until the device datapath ABI lands.
+Dual-build: the built-in build compiles the real driver. The `.ko`
+build (`src/module_probe.rs`, `src/module_hw.rs`) is a single-queue-pair
+datapath over the device KABI and the shared module platform: PF reset
+(waiting out a global reset), its own admin queue, the LAN HMC in direct
+mode, the main VSI with TC0 mapped to one queue pair, one MSI-X vector or
+polling, queued TX with TX-queue and PF-rebuild recovery, link from
+firmware link events, and an exit-time quiesce before the DMA mappings
+are released. It compiles `i40e/hmc.rs`, `i40e/irq.rs` and `i40e/vsi.rs`
+from the built-in driver, so `i40e.ko` is licensed GPL-2.0-only.
 
 - Spec: [drivers/net specification](../specification/spec.md)
