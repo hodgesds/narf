@@ -98,10 +98,12 @@ mod cputime_tests;
 pub mod donation;
 pub mod eevdf;
 pub mod loadavg;
+pub mod mm_cid;
 pub mod numa;
 pub mod pelt;
 pub mod policy;
 pub mod priority;
+pub mod rseq;
 pub mod schedstat;
 pub mod stackful;
 pub mod steal;
@@ -681,15 +683,60 @@ impl Drop for NprocGuard {
 /// necessarily transient on SMP: a slot can be moving between queues or be
 /// locally owned by an executor. This registry is installed at user-task
 /// spawn, updated by exec, and removed only with the final slot drop.
-type LiveUserAddressSpaces = alloc::vec::Vec<(TaskId, Arc<AddressSpace>)>;
+///
+/// Each entry also carries the address space's concurrency ids
+/// (`mm->mm_cid`, [`mm_cid`]), which every entry naming the same address
+/// space shares, and the task's accounting record, whose own CID takes part
+/// in them from the registration to the removal (Linux `sched_mm_cid_fork`
+/// .. `sched_mm_cid_exit`, with exec as `before_execve` / `after_execve`).
+struct LiveUser {
+    id: TaskId,
+    space: Arc<AddressSpace>,
+    cid: Arc<mm_cid::MmCid>,
+    cputime: Option<Arc<cputime::TaskCputime>>,
+}
+
+type LiveUserAddressSpaces = alloc::vec::Vec<LiveUser>;
 static LIVE_USER_ADDRESS_SPACES: IrqSafeSpinLock<LiveUserAddressSpaces> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
+/// The concurrency ids of `space`: those of a live task that already uses
+/// it, or new ones for `id`'s affinity (`mm_init_cid`).
+fn mm_cid_of_space(
+    live: &[LiveUser],
+    space: &Arc<AddressSpace>,
+    allowed: narf_lib::cpumask::CpuMask,
+) -> Arc<mm_cid::MmCid> {
+    live.iter()
+        .find(|entry| Arc::ptr_eq(&entry.space, space))
+        .map(|entry| entry.cid.clone())
+        .unwrap_or_else(|| mm_cid::MmCid::new(allowed))
+}
+
+/// The CPUs `id` may run on, for a new address space's CIDs.
+fn mm_cid_allowed(id: TaskId) -> narf_lib::cpumask::CpuMask {
+    task_affinity(id).map_or_else(narf_lib::smp::online_bitmap, |set| set.mask())
+}
+
 fn register_live_user_address_space(id: TaskId, address_space: &Arc<AddressSpace>) {
     narf_memory::as_origin::note_owner(address_space, id.raw());
-    let mut live = LIVE_USER_ADDRESS_SPACES.lock();
-    debug_assert!(live.iter().all(|(existing, _)| *existing != id));
-    live.push((id, address_space.clone()));
+    let cputime = user_policy::user_task_cputime(id);
+    let allowed = mm_cid_allowed(id);
+    let cid = {
+        let mut live = LIVE_USER_ADDRESS_SPACES.lock();
+        debug_assert!(live.iter().all(|entry| entry.id != id));
+        let cid = mm_cid_of_space(&live, address_space, allowed);
+        live.push(LiveUser {
+            id,
+            space: address_space.clone(),
+            cid: cid.clone(),
+            cputime: cputime.clone(),
+        });
+        cid
+    };
+    if let Some(cputime) = cputime {
+        mm_cid::attach(&cputime, &cid);
+    }
 }
 
 /// Test-only: the synthetic user task `id` runs in `space`, until [`exit_mm`].
@@ -701,12 +748,19 @@ pub fn __test_register_user_address_space(id: TaskId, space: &Arc<AddressSpace>)
 
 fn replace_live_user_address_space(id: TaskId, address_space: &Arc<AddressSpace>) {
     narf_memory::as_origin::note_owner(address_space, id.raw());
-    if let Some((_, existing)) = LIVE_USER_ADDRESS_SPACES
-        .lock()
-        .iter_mut()
-        .find(|(existing, _)| *existing == id)
-    {
-        *existing = address_space.clone();
+    let allowed = mm_cid_allowed(id);
+    let moved = {
+        let mut live = LIVE_USER_ADDRESS_SPACES.lock();
+        let cid = mm_cid_of_space(&live, address_space, allowed);
+        live.iter_mut().find(|entry| entry.id == id).map(|entry| {
+            entry.space = address_space.clone();
+            entry.cid = cid.clone();
+            (entry.cputime.clone(), cid)
+        })
+    };
+    if let Some((Some(cputime), cid)) = moved {
+        mm_cid::detach(&cputime);
+        mm_cid::attach(&cputime, &cid);
     }
 }
 
@@ -714,8 +768,17 @@ fn live_user_address_space(id: TaskId) -> Option<Arc<AddressSpace>> {
     LIVE_USER_ADDRESS_SPACES
         .lock()
         .iter()
-        .find(|(existing, _)| *existing == id)
-        .map(|(_, address_space)| address_space.clone())
+        .find(|entry| entry.id == id)
+        .map(|entry| entry.space.clone())
+}
+
+/// The concurrency ids of live user task `id`'s address space.
+pub fn task_mm_cid(id: TaskId) -> Option<Arc<mm_cid::MmCid>> {
+    LIVE_USER_ADDRESS_SPACES
+        .lock()
+        .iter()
+        .find(|entry| entry.id == id)
+        .map(|entry| entry.cid.clone())
 }
 
 /// Remove `id`'s registry entry, returning the address space it named. The
@@ -723,9 +786,15 @@ fn live_user_address_space(id: TaskId) -> Option<Arc<AddressSpace>> {
 /// moved by exec in step with `scheduler_attach_user_task`, so whoever takes
 /// it out owns the matching detach.
 fn take_live_user_address_space(id: TaskId) -> Option<Arc<AddressSpace>> {
-    let mut live = LIVE_USER_ADDRESS_SPACES.lock();
-    let at = live.iter().position(|(existing, _)| *existing == id)?;
-    Some(live.swap_remove(at).1)
+    let entry = {
+        let mut live = LIVE_USER_ADDRESS_SPACES.lock();
+        let at = live.iter().position(|entry| entry.id == id)?;
+        live.swap_remove(at)
+    };
+    if let Some(cputime) = entry.cputime.as_ref() {
+        mm_cid::detach(cputime);
+    }
+    Some(entry.space)
 }
 
 /// Linux `mmput`: drop one user of `space`; the last one tears it down.
@@ -4684,7 +4753,13 @@ pub fn __reset_queues_for_test() {
         reset_parked_wakes(cpu);
         WAKE_PENDING[cpu].store(false, Ordering::Release);
     }
-    LIVE_USER_ADDRESS_SPACES.lock().clear();
+    let live = core::mem::take(&mut *LIVE_USER_ADDRESS_SPACES.lock());
+    for entry in &live {
+        if let Some(cputime) = entry.cputime.as_ref() {
+            mm_cid::detach(cputime);
+        }
+    }
+    drop(live);
     // Same for the per-task cap-table registry: slots dropped above
     // already unregistered via `Drop`, but a test that discards a
     // slot without dropping it (staged wake inbox, deferred exec
@@ -5025,6 +5100,10 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
             .fetch_add(1, Ordering::Release)
             .wrapping_add(1)
     };
+    // `mm_update_cpus_allowed`: its address space may now be used there too.
+    if let Some(cid) = task_mm_cid(id) {
+        mm_cid::update_cpus_allowed(&cid, allowed.mask());
+    }
 
     // If the task is queued, update and (when its old CPU is no longer
     // allowed) move it before it can dispatch again. At most one READY lock is
@@ -6993,8 +7072,8 @@ pub fn all_address_spaces() -> alloc::vec::Vec<Arc<AddressSpace>> {
             out.push(candidate);
         }
     };
-    for (_, address_space) in LIVE_USER_ADDRESS_SPACES.lock().iter() {
-        push_unique(address_space.clone());
+    for entry in LIVE_USER_ADDRESS_SPACES.lock().iter() {
+        push_unique(entry.space.clone());
     }
     for q in READY.iter() {
         let g = q.lock();

@@ -1765,6 +1765,82 @@ A sampler that missed windows folds them in bulk at the current count
 Linux never wakes a CPU for the sample at all. `narf_filesystem` starts it
 from a `Stage::Core` initcall, after clock calibration.
 
+### 3.4.3 Restartable-sequence events and concurrency ids (`rseq`, `mm_cid`)
+
+Linux v7.1 `task_struct::rseq.event` (`include/linux/rseq.h`,
+`rseq_types.h`) and `CONFIG_SCHED_MM_CID` (`kernel/sched/sched.h`,
+`core.c`). The registration itself and the work on the way back to user mode
+are `narf_userspace::rseq` (`userspace/` §3); the scheduler keeps the event
+word that work tests and the per-address-space CIDs it publishes.
+
+```rust
+pub mod rseq {
+    pub const SCHED_SWITCH: u8; pub const IDS_CHANGED: u8; pub const USER_IRQ: u8;
+    pub const EVENTS: u8;                   // the three above
+    pub const HAS_V1: u8; pub const HAS_V2: u8; pub const HAS_RSEQ: u8;
+    pub struct Events;                      // one per TaskCputime
+    impl Events { pub fn load(&self) -> u8; pub fn version(&self) -> u8; }
+    pub unsafe fn note_user_irq();          // trap entry from user, IRQs masked
+    pub fn current_events() -> u8;          // the running task's word (IRQs masked)
+    pub fn clear_current_events();          // rseq_event::events = 0
+    pub fn pending(t: &TaskCputime) -> bool;          // sched_switch set
+    pub fn take(t: &TaskCputime) -> u8;               // clears sched_switch|ids_changed
+    pub fn clear_events(t: &TaskCputime);
+    pub fn mm_cid_of(t: &TaskCputime) -> u32;         // task_mm_cid
+    pub fn force_update(t: &TaskCputime);             // rseq_force_update
+    pub fn register(t: &TaskCputime, version: u8);    // has_rseq = version + force_update
+    pub fn reset(t: &TaskCputime);                    // rseq_reset
+    pub fn set(t: &TaskCputime, word: u8);            // rseq_fork's copy
+    pub fn membarrier_ipi();                          // ipi_rseq on this CPU
+}
+pub mod mm_cid {
+    pub const MM_CID_UNSET: u32; pub const MM_CID_ONCPU: u32; pub const MM_CID_TRANSIT: u32;
+    pub struct TaskCid;                     // sched_mm_cid, one per TaskCputime
+    impl TaskCid { pub fn get(&self) -> u32; pub fn raw(&self) -> u32; pub fn active(&self) -> bool; }
+    pub struct MmCid;                       // mm_mm_cid + mm_cidmask
+    impl MmCid {
+        pub fn new(cpus_allowed: CpuMask) -> Arc<Self>;
+        pub fn mode(&self) -> (u32, u32);   // (mode, max_cids)
+        pub fn users(&self) -> u32;
+    }
+    pub fn attach(t: &Arc<TaskCputime>, mm: &Arc<MmCid>);  // sched_mm_cid_fork / after_execve
+    pub fn detach(t: &TaskCputime);                         // sched_mm_cid_exit / before_execve
+    pub fn update_cpus_allowed(mm: &MmCid, allowed: CpuMask); // mm_update_cpus_allowed
+}
+impl TaskCputime { pub fn rseq_events(&self) -> u8; pub fn mm_cid(&self) -> u32; }
+pub fn task_mm_cid(id: TaskId) -> Option<Arc<mm_cid::MmCid>>;
+```
+
+- **Events.** `transition` (§3.4.1) is the single switch point. When a task
+  arrives on a CPU it records that CPU (`__set_task_cpu`); a different CPU
+  than its last one sets `IDS_CHANGED`. If the CPU ran something else since
+  this task, or the task moved, the switch is `rseq_sched_switch_event`:
+  a V2 registration gets `SCHED_SWITCH` only when `USER_IRQ` or
+  `IDS_CHANGED` is set, a legacy one always gets both. `frame/` sets
+  `USER_IRQ` at an interrupt or exception from user mode (not a system call
+  or NMI). The return-to-user test is one load of the word and a bit test,
+  as Linux's `TIF_RSEQ`.
+- **Concurrency ids.** Every live user task (the registry of
+  `register_live_user_address_space`) is a user of its address space's
+  `MmCid`, shared by every task in that space, from spawn to its slot's end
+  or exit; exec detaches from the old space and attaches to the new. The
+  CIDs are Linux's: in task mode each user owns one from attach to detach;
+  with more users than `max_cids` (`min(users, allowed CPUs) * 5/4`, at most
+  the possible CPUs) the space is in CPU mode, and a thread takes the CID of
+  the CPU it is switched in on. A mode change marks CIDs still in use with
+  `MM_CID_TRANSIT`, and their holders drop them at their next switch-out. A
+  changed CID sets `IDS_CHANGED`. Affinity changes widen the space's CPU mask
+  (`mm_update_cpus_allowed`); a switch back to task mode that this makes due
+  runs synchronously in `set_task_affinity`, after its locks are released.
+- **Locking.** `transition` takes no CID lock for tasks outside any address
+  space's CIDs (kernel tasks, idle). Otherwise it holds the CPU's entry of
+  `mm_cid::CPU_LOCKS` across the publication of the new task and the CID
+  hand-over, and the arriving task's `TaskCid::pin` while it changes that
+  task's CPU. A fixup holds the address space's `mutex`, then one CPU lock at
+  a time and the pin of a task it examines. Order: `MmCid::mutex` →
+  `MmCid::lock` → one CPU lock → one task pin. No path holds two CPU locks.
+  All are `IrqSafeSpinLock`s; none is held across an await.
+
 ### 3.5 CPU hot-plug
 
 ```rust
@@ -1945,6 +2021,13 @@ contract.
   is zeroed before it enters the cache and is recycled only on the
   RCU-confirmed-dead path. An overflowed task is never resumed: outside
   kernel-test builds the report panics.
+- **A task's concurrency id is unique among the running threads of its
+  address space** (§3.4.3). It changes only where the task is switched in or
+  out, under the lock of that CPU, or by a fixup that holds the lock of the
+  task's CPU and the task's pin, so no CPU sees a CID that another running
+  thread of the same space also holds. The rseq event word is written only
+  by the CPU the task is current on, or is being installed on, with
+  interrupts masked, or by the creating task before the task can run.
 - **The raw-waker path reserves no `TaskSlot`-sized frame.** Helpers that move
   a `TaskSlot` (`try_activate_parked_local`, `try_sync_wake_affine`,
   `try_migrate_wakee_to`) stay out of line, so a wake that does not move a
