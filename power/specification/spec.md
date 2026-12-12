@@ -2905,6 +2905,16 @@ attributes convert the entire unsigned word (including 0xffff); this does
 not change the internal snapshot's unavailable-time convention. Optional
 registers are read on demand: a failed read returns EIO for that attribute
 and omits the corresponding uevent field, without rejecting the pack.
+Both capacity unit families are exposed, as Linux's SBS driver does:
+`charge_now`, `charge_full` and `charge_full_design` in µAh, and
+`energy_now`, `energy_full` and `energy_full_design` in µWh, read from the
+same registers (RemainingCapacity, FullChargeCapacity, DesignCapacity).
+Every live capacity read, these and the snapshot's remaining capacity,
+forces `BatteryMode.CAPACITY_MODE` to the family it reports, waits 1 ms
+after a switch, reads, and restores the pack's own mode, under the SBS
+subsystem lock; the mode is restored even when the read fails. The
+snapshot keeps the family the pack used at enumeration, so a later
+firmware flip of the mode never changes its units or scaling.
 
 The temperature providers are registered by the hwmon crate,
 not the platform composition: `narf-drivers-hwmon`'s
