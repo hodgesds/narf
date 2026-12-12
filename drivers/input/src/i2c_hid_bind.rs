@@ -1964,6 +1964,7 @@ async fn pump_task_inner(
                         x: f.x as i32,
                         y: f.y as i32,
                         pressure: f.pressure as i32,
+                        touch_major: Some(f.w_x.max(f.w_y) as i32),
                     })
                     .collect();
                 // Delivery gate (issue #2824, G39):
@@ -2543,6 +2544,7 @@ pub(crate) async fn pump_rmi_attn(
                         x: o.x as i32,
                         y: flip_y_axis(o.y as i32, max_y),
                         pressure: o.z as i32,
+                        touch_major: Some(o.w_x.max(o.w_y) as i32),
                     })
                     .collect();
                 state.pump_contacts(node, &contacts, buttons, probe.sensor_bounds());
@@ -2613,7 +2615,8 @@ pub(crate) async fn pump_rmi_attn(
                         present: f.present,
                         x: f.x as i32,
                         y: flip_y_axis(f.y as i32, max_y),
-                        pressure: 0,
+                        pressure: f.z as i32,
+                        touch_major: Some(f.w_x.max(f.w_y) as i32),
                     })
                     .collect();
                 state.pump_contacts(node, &contacts, buttons, probe.sensor_bounds());
