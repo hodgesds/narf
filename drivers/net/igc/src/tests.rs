@@ -1637,6 +1637,35 @@ fn smoke_igc_rings_independent_geometry() -> TestResult {
 }
 kernel_test_in!("drivers/net/igc", smoke_igc_rings_independent_geometry);
 
+/// Linux `igc_vlan_mode`: CTRL.VME follows `NETIF_F_HW_VLAN_CTAG_RX`.
+/// `configure_tables` turns stripping on for the queue receive path, which
+/// reinserts tags; the module copy datapath, which delivers buffers as
+/// received, turns it off again without disturbing the rest of CTRL.
+fn smoke_igc_vlan_mode_follows_rx_tag_handling() -> TestResult {
+    let m = Model::new();
+    m.write(0, 0x40);
+    hardware::configure_tables(&m, [2, 0, 0, 0, 0, 1], 1500, &[0x6d; 40], &[0; 128]);
+    check!(
+        m.value(0) == 0x40 | (1 << 30),
+        "configure_tables did not enable VLAN stripping for the queue path"
+    );
+    hardware::vlan_mode(&m, false);
+    check!(
+        m.value(0) == 0x40,
+        "VLAN stripping stayed on, or CTRL lost other bits, with tags kept in frame"
+    );
+    hardware::vlan_mode(&m, true);
+    check!(
+        m.value(0) == 0x40 | (1 << 30),
+        "VLAN stripping was not restored"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/igc",
+    smoke_igc_vlan_mode_follows_rx_tag_handling
+);
+
 fn smoke_igc_phy_policy_pause_eee_wake() -> TestResult {
     use narf_net::nic::{LinkSettings, Pause};
     let m = Model::new();

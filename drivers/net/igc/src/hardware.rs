@@ -635,8 +635,10 @@ pub(crate) fn configure_tables(
     r.write(0x2160, 0);
     r.write(0x2168, 0); // pause disabled
     r.write(0x5004, mtu + 14 + 4 + 4); // include one VLAN header and FCS
-                                       // Enable VME for TX VLAN insertion; RX reconstructs stripped VLANs.
-    r.write(0, r.read(0) | (1 << 30));
+
+    // CTRL.VME strips received VLAN tags into the descriptor; the queue
+    // receive path reinserts them. A datapath that does not must clear it.
+    vlan_mode(r, true);
     for (i, word) in key.chunks_exact(4).enumerate() {
         r.write(
             0x5c80 + i as u64 * 4,
@@ -663,6 +665,22 @@ pub(crate) fn configure_tables(
     let tctl = r.read(0x400) & !(2 | 0xff0 | 0x003ff000 | (1 << 22));
     r.write(0x400, tctl | 8 | (15 << 4) | (63 << 12) | (1 << 24));
     r.flush();
+}
+
+/// Linux `igc_vlan_mode`: CTRL.VME on exactly when the receive path takes
+/// stripped VLAN tags from the descriptor (`NETIF_F_HW_VLAN_CTAG_RX`).
+/// With it off the tag stays in the received frame.
+pub(crate) fn vlan_mode(r: &impl Registers, strip: bool) {
+    const CTRL_VME: u32 = 1 << 30;
+    let ctrl = r.read(0);
+    r.write(
+        0,
+        if strip {
+            ctrl | CTRL_VME
+        } else {
+            ctrl & !CTRL_VME
+        },
+    );
 }
 
 pub(crate) fn enable_data(r: &impl Registers) -> Result<(), IgcError> {
