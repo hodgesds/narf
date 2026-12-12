@@ -42,7 +42,10 @@ use alloc::vec::Vec;
 use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 
-use super::super::extent::{ExtentHeader, ExtentIndex, ExtentLeaf, EXT4_EXTENT_MAGIC};
+use super::super::extent::{
+    check_node, ExtentHeader, ExtentIndex, ExtentLeaf, NodeLimits, EXT4_EXTENT_MAGIC,
+    MAX_EXTENT_DEPTH, ROOT_MAX_ENTRIES,
+};
 use super::super::inode::Inode;
 use super::free_list::FreeList;
 use super::sb_state::ErrorSite;
@@ -53,9 +56,9 @@ const EXT_INIT_MAX_LEN: u16 = 32768;
 /// `EXT_UNWRITTEN_MAX_LEN`.
 const EXT_UNWRITTEN_MAX_LEN: u16 = EXT_INIT_MAX_LEN - 1;
 /// Root node capacity inside `i_block` (60 bytes - 12-byte header).
-const ROOT_MAX: u16 = 4;
+const ROOT_MAX: u16 = ROOT_MAX_ENTRIES;
 /// `EXT4_MAX_EXTENT_DEPTH`.
-const MAX_DEPTH: u16 = 5;
+const MAX_DEPTH: u16 = MAX_EXTENT_DEPTH;
 
 /// `EFSCORRUPTED`.
 fn corrupt() -> FsError {
@@ -230,6 +233,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         ((self.block_size() - 12) / 12) as u16
     }
 
+    /// The bounds [`check_node`] holds
+    /// every extent node of this volume to.
+    /// What `__ext4_ext_check` measures inode `ino`'s extent nodes against,
+    /// with the system zone as built at mount.
+    pub(super) fn extent_limits(&self, ino: u32) -> NodeLimits {
+        NodeLimits {
+            first_data: u64::from(self.superblock.first_data_block),
+            total: self.superblock.total_blocks(),
+            block_max: self.extent_block_max(),
+            zone: self.system_zone.lock().clone(),
+            ino,
+        }
+    }
+
     /// Write a non-root extent node with its `ext4_extent_tail` checksum.
     async fn write_extent_node(
         &self,
@@ -275,52 +292,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         parent_key: Option<u32>,
     ) -> Result<ExtentHeader, FsError> {
         let is_root = parent_key.is_none();
-        let hdr = ExtentHeader::parse(bytes).ok_or(FsError::Corrupted)?;
-        let cap = if is_root {
-            ROOT_MAX
-        } else {
-            self.extent_block_max()
-        };
-        if hdr.depth != depth
-            || depth > MAX_DEPTH
-            || hdr.max == 0
-            || hdr.max > cap
-            || hdr.entries > hdr.max
-            || (hdr.entries == 0 && depth > 0)
-        {
-            return Err(FsError::Corrupted);
-        }
-        let first_data = u64::from(self.superblock.first_data_block);
-        let total = self.superblock.total_blocks();
-        let inside = |start: u64, len: u64| {
-            start >= first_data && start.checked_add(len).is_some_and(|end| end <= total)
-        };
-        let mut next = 0u64;
-        let first = if hdr.is_leaf() {
-            let leaves = decode_leaves(bytes, &hdr)?;
-            for e in &leaves {
-                let (start, len) = (u64::from(e.logical), u64::from(e.len));
-                if len == 0 || start + len > 1 << 32 || start < next || !inside(e.physical, len) {
-                    return Err(FsError::Corrupted);
-                }
-                next = start + len;
-            }
-            leaves.first().map(|e| e.logical)
-        } else {
-            let indexes = decode_indexes(bytes, &hdr)?;
-            for idx in &indexes {
-                if u64::from(idx.logical) < next || !inside(idx.leaf, 1) {
-                    return Err(FsError::Corrupted);
-                }
-                next = u64::from(idx.logical) + 1;
-            }
-            indexes.first().map(|idx| idx.logical)
-        };
-        if let (Some(key), Some(first)) = (parent_key, first) {
-            if key != first {
-                return Err(FsError::Corrupted);
-            }
-        }
+        let hdr = check_node(bytes, depth, parent_key, &self.extent_limits(inode_no))
+            .ok_or(FsError::Corrupted)?;
         if !is_root
             && !metadata_csum::verify_extent_block_checksum(
                 &self.superblock,

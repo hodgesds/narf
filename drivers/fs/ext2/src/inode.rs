@@ -124,6 +124,11 @@ pub fn timestamp_ns(seconds: u32, extra: Option<TimeExtra>) -> u64 {
 /// ```
 #[derive(Debug, Copy, Clone)]
 pub struct Inode {
+    /// This inode's number, when known: set by `read_inode` and `iget`, 0
+    /// for an inode built in memory that has not been given one yet. Not
+    /// stored on disk. The extent read path needs it for the system-zone
+    /// owner check and the tail checksum seed (#2551).
+    pub ino: u32,
     /// `i_mode` — file type + permission bits.
     pub mode: u16,
     /// POSIX owner id (`i_uid` plus Linux `l_i_uid_high`).
@@ -216,6 +221,7 @@ impl Inode {
             *b = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
         }
         Some(Self {
+            ino: 0,
             mode,
             uid,
             size,
@@ -352,6 +358,7 @@ impl Inode {
     /// Build a fresh regular-file inode.
     pub fn new_regular(perms: u16) -> Self {
         Self {
+            ino: 0,
             mode: S_IFREG | (perms & 0o7777),
             uid: 0,
             size: 0,
@@ -384,6 +391,7 @@ impl Inode {
     /// Build a fresh directory inode.
     pub fn new_directory(perms: u16) -> Self {
         Self {
+            ino: 0,
             mode: S_IFDIR | (perms & 0o777),
             uid: 0,
             size: 0,
@@ -412,6 +420,7 @@ impl Inode {
     /// a data block for slow symlinks.
     pub fn new_symlink(perms: u16) -> Self {
         Self {
+            ino: 0,
             mode: S_IFLNK | (perms & 0o777),
             uid: 0,
             size: 0,
@@ -456,6 +465,7 @@ impl Inode {
             ctime_extra: None,
             mtime_extra: None,
             has_xattrs: false,
+            ino: 0,
         }
     }
 

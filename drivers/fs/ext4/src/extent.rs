@@ -20,8 +20,8 @@
 extern crate alloc;
 
 pub use narf_drivers_fs_ext2::extent::{
-    iter_leaf_extents, lookup_in_node, ExtentHeader, ExtentIndex, ExtentLeaf, LookupOutcome,
-    EXT4_EXTENT_MAGIC,
+    iter_leaf_extents, lookup_in_node, ExtentHeader, ExtentIndex, ExtentLeaf, ExtentWalk,
+    LookupOutcome, NodeLimits, ZoneRange, EXT4_EXTENT_MAGIC,
 };
 
 use alloc::vec::Vec;
@@ -316,38 +316,40 @@ pub fn empty_iblock_leaf() -> [u8; 60] {
     out
 }
 
-/// Helper: walk the extent tree top-down, supplying child-node
-/// fetches via callback, until we land at the leaf entry covering
-/// `logical_block`. Returns the physical block (with sparse-hole
-/// detection) or None.
+/// The extent tree's answer for one block was refused: a node failed
+/// `__ext4_ext_check`, a child could not be fetched, or the tree is
+/// deeper than an extent tree may be (EFSCORRUPTED).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorruptTree;
+
+/// Walk the extent tree top-down, supplying child-node fetches via
+/// callback, until we land at the leaf entry covering `logical_block`.
+/// Returns the physical block, or `None` for a hole. Each node is checked
+/// against `limits` first ([`ExtentWalk`]); a node that fails, or a child
+/// that cannot be fetched, is [`CorruptTree`] rather than a hole.
 ///
-/// Mirrors `fs/ext4/extents.c::ext4_ext_find_extent`.
+/// Mirrors `fs/ext4/extents.c::ext4_find_extent`.
 pub fn find_physical_for_logical(
     root_bytes: &[u8],
     logical_block: u32,
+    limits: NodeLimits,
     mut fetch_block: impl FnMut(u64) -> Option<Vec<u8>>,
-) -> Option<u64> {
+) -> Result<Option<u64>, CorruptTree> {
     let mut buf: Vec<u8> = root_bytes.to_vec();
-    // Depth-limit so a corrupt tree can't put us in an infinite descend.
+    let mut walk = ExtentWalk::new(limits);
+    // The root and at most five levels below it (`EXT4_MAX_EXTENT_DEPTH`);
+    // the walk also refuses any child at the wrong depth.
     for _ in 0..6 {
-        match lookup_in_node(&buf, logical_block) {
-            LookupOutcome::Mapped {
-                physical,
-                is_uninitialized,
-            } => {
-                if is_uninitialized {
-                    // Uninitialized extent — Linux returns zero data.
-                    // Caller treats `0` as "read zeros for this block".
-                    return Some(physical);
-                }
-                return Some(physical);
-            }
-            LookupOutcome::Hole => return None,
-            LookupOutcome::Corrupt => return None,
-            LookupOutcome::DeeperLookupRequired { child_block } => {
-                buf = fetch_block(child_block)?;
+        match walk.step(&buf, logical_block) {
+            // An uninitialized extent maps to its block too; the caller
+            // reads zeros for it.
+            LookupOutcome::Mapped { physical, .. } => return Ok(Some(physical)),
+            LookupOutcome::Hole => return Ok(None),
+            LookupOutcome::Corrupt => return Err(CorruptTree),
+            LookupOutcome::DeeperLookupRequired { child_block, .. } => {
+                buf = fetch_block(child_block).ok_or(CorruptTree)?;
             }
         }
     }
-    None
+    Err(CorruptTree)
 }

@@ -3810,7 +3810,9 @@ fn smoke_ext4_extent_index_returns_deeper_lookup() -> TestResult {
     buf[12..16].copy_from_slice(&0u32.to_le_bytes());
     buf[16..20].copy_from_slice(&99u32.to_le_bytes());
     match lookup_in_node(&buf, 50) {
-        LookupOutcome::DeeperLookupRequired { child_block: 99 } => TestResult::Pass,
+        LookupOutcome::DeeperLookupRequired {
+            child_block: 99, ..
+        } => TestResult::Pass,
         _ => TestResult::Fail("index node must yield DeeperLookupRequired"),
     }
 }
@@ -9897,4 +9899,291 @@ fn smoke_ext4_symlink_sizes_checked_like_ext4() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_symlink_sizes_checked_like_ext4
+);
+
+/// `build_ext4_extent_image_sized(b"hello", 128)` layout: inode 12's
+/// `i_block` (its extent root) and the file's data block.
+const EXT_FILE_IBLOCK: usize = 5 * 1024 + 11 * 128 + 40;
+const EXT_FILE_DATA_BLOCK: u32 = 10;
+/// A free block the extent fixtures below use as a child node.
+const EXT_CHILD_BLOCK: u32 = 40;
+
+/// Write an extent header at `off`.
+fn put_extent_header(img: &mut [u8], off: usize, entries: u16, max: u16, depth: u16) {
+    put_u16(img, off, 0xF30A);
+    put_u16(img, off + 2, entries);
+    put_u16(img, off + 4, max);
+    put_u16(img, off + 6, depth);
+}
+
+/// Write a leaf extent (`logical` → `physical` for `len`) at `off`.
+fn put_extent_leaf(img: &mut [u8], off: usize, logical: u32, len: u16, physical: u32) {
+    put_u32(img, off, logical);
+    put_u16(img, off + 4, len);
+    put_u16(img, off + 6, 0);
+    put_u32(img, off + 8, physical);
+}
+
+/// Write an index entry (`logical` → child block `leaf`) at `off`.
+fn put_extent_index(img: &mut [u8], off: usize, logical: u32, leaf: u32) {
+    put_u32(img, off, logical);
+    put_u32(img, off + 4, leaf);
+    put_u32(img, off + 8, 0);
+}
+
+/// Mount `img` and map logical block `logical` of inode 12.
+fn map_inode12_block(img: Vec<u8>, logical: u64) -> Result<u64, &'static str> {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return Err("mount failed"),
+    };
+    let inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(inode)) => inode,
+        _ => return Err("read_inode failed"),
+    };
+    match poll_once(volume.map_block(&inode, logical)) {
+        Some(Ok(physical)) => Ok(physical),
+        Some(Err(_)) => Err("map_block refused the tree"),
+        None => Err("map_block did not complete"),
+    }
+}
+
+/// Issue #2551 rows E1-E5: the read path checks each extent node the way
+/// `__ext4_ext_check` does before it maps a block through it. On main
+/// every case below mapped a block (or read as a hole) instead.
+fn smoke_ext4_extent_read_refuses_what_ext4_ext_check_refuses() -> TestResult {
+    let ib = EXT_FILE_IBLOCK;
+    let child = EXT_CHILD_BLOCK as usize * 1024;
+    let data = EXT_FILE_DATA_BLOCK;
+    let base = build_ext4_extent_image_sized(b"hello", 128);
+    if map_inode12_block(base.clone(), 0) != Ok(u64::from(data)) {
+        return TestResult::Fail("the uncorrupted fixture must map block 0");
+    }
+    type Corruption<'a> = (&'static str, u64, &'a dyn Fn(&mut [u8]));
+    let cases: [Corruption<'_>; 7] = [
+        ("eh_entries past eh_max must be refused", 0, &|img| {
+            put_extent_header(img, ib, 2, 1, 0);
+        }),
+        ("eh_max 0 must be refused", 0, &|img| {
+            put_extent_header(img, ib, 1, 0, 0);
+        }),
+        ("a zero-length extent must be refused", 0, &|img| {
+            put_extent_leaf(img, ib + 12, 0, 0, data);
+        }),
+        ("an extent past the filesystem must be refused", 0, &|img| {
+            put_extent_leaf(img, ib + 12, 0, 1, 100_000);
+        }),
+        ("overlapping extents must be refused", 0, &|img| {
+            put_extent_header(img, ib, 2, 4, 0);
+            put_extent_leaf(img, ib + 24, 0, 1, data);
+        }),
+        ("a child at the wrong depth must be refused", 0, &|img| {
+            put_extent_header(img, ib, 1, 4, 2);
+            put_extent_index(img, ib + 12, 0, EXT_CHILD_BLOCK);
+            put_extent_header(img, child, 1, 84, 0);
+            put_extent_leaf(img, child + 12, 0, 1, data);
+        }),
+        (
+            "a child whose first key isn't the parent's must be refused",
+            3,
+            &|img| {
+                put_extent_header(img, ib, 1, 4, 1);
+                put_extent_index(img, ib + 12, 0, EXT_CHILD_BLOCK);
+                put_extent_header(img, child, 1, 84, 0);
+                put_extent_leaf(img, child + 12, 3, 1, data);
+            },
+        ),
+    ];
+    for (why, logical, corrupt) in cases {
+        let mut img = base.clone();
+        corrupt(&mut img);
+        if map_inode12_block(img, logical).is_ok() {
+            return TestResult::Fail(why);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_extent_read_refuses_what_ext4_ext_check_refuses
+);
+
+/// The checked walk still maps what is valid: a depth-1 tree through a
+/// child block, and (issue #2551 row E3) an extent that ends exactly at
+/// 2^32, whose `ee_block + ee_len` overflowed u32 on main.
+fn smoke_ext4_extent_read_maps_valid_trees() -> TestResult {
+    let ib = EXT_FILE_IBLOCK;
+    let child = EXT_CHILD_BLOCK as usize * 1024;
+    let data = u64::from(EXT_FILE_DATA_BLOCK);
+    let mut indexed = build_ext4_extent_image_sized(b"hello", 128);
+    put_extent_header(&mut indexed, ib, 1, 4, 1);
+    put_extent_index(&mut indexed, ib + 12, 0, EXT_CHILD_BLOCK);
+    put_extent_header(&mut indexed, child, 1, 84, 0);
+    put_extent_leaf(&mut indexed, child + 12, 0, 1, EXT_FILE_DATA_BLOCK);
+    if map_inode12_block(indexed, 0) != Ok(data) {
+        return TestResult::Fail("a valid depth-1 tree must map through its child");
+    }
+    let mut last = build_ext4_extent_image_sized(b"hello", 128);
+    put_extent_leaf(&mut last, ib + 12, u32::MAX, 1, EXT_FILE_DATA_BLOCK);
+    if map_inode12_block(last, u64::from(u32::MAX)) != Ok(data) {
+        return TestResult::Fail("an extent ending at 2^32 must map its last block");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_extent_read_maps_valid_trees);
+
+/// Mount `img` and map logical block `logical` of inode 12, keeping the
+/// error.
+fn map_inode12(img: Vec<u8>, logical: u64) -> Option<Result<u64, narf_filesystem::FsError>> {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0))?.ok()?;
+    let inode = poll_once(volume.read_inode(12))?.ok()?;
+    poll_once(volume.map_block(&inode, logical))
+}
+
+/// Issue #2551 row E4: `ext4_inode_block_valid` keeps a mapping out of
+/// the system zone (block 1's superblock, the descriptor table at 2, the
+/// bitmaps at 3 and 4 and the inode table at 5..=8 in these fixtures) on
+/// both the extent and the indirect path, and `ext4_get_branch` refuses
+/// an indirect block holding any such pointer.
+fn smoke_ext4_block_maps_stay_out_of_the_system_zone() -> TestResult {
+    use narf_filesystem::FsError;
+
+    let ib = EXT_FILE_IBLOCK;
+    let child = EXT_CHILD_BLOCK as usize * 1024;
+    let data = EXT_FILE_DATA_BLOCK;
+    for (why, physical) in [
+        ("an extent onto the superblock must be refused", 1),
+        ("an extent onto the descriptor table must be refused", 2),
+        ("an extent onto a bitmap must be refused", 4),
+        ("an extent onto the inode table must be refused", 6),
+    ] {
+        let mut img = build_ext4_extent_image_sized(b"hello", 128);
+        put_extent_leaf(&mut img, ib + 12, 0, 1, physical);
+        if map_inode12(img, 0) != Some(Err(FsError::Corrupted)) {
+            return TestResult::Fail(why);
+        }
+    }
+    let mut img = build_ext4_extent_image_sized(b"hello", 128);
+    put_extent_header(&mut img, ib, 1, 4, 1);
+    put_extent_index(&mut img, ib + 12, 0, 5);
+    if map_inode12(img, 0) != Some(Err(FsError::Corrupted)) {
+        return TestResult::Fail("an index child inside the inode table must be refused");
+    }
+
+    // Block-mapped (ext2) inode 12: i_block[0] at byte 40, i_block[12] at 88.
+    const FILE: usize = 5 * 1024 + 11 * 128;
+    let mut img = build_ext2_image(b"hello");
+    put_u32(&mut img, FILE + 40, 5);
+    if map_inode12(img, 0) != Some(Err(FsError::Corrupted)) {
+        return TestResult::Fail("a direct block inside the inode table must be refused");
+    }
+    let mut good = build_ext2_image(b"hello");
+    put_u32(&mut good, FILE + 88, EXT_CHILD_BLOCK);
+    put_u32(&mut good, child, data);
+    if map_inode12(good.clone(), 12) != Some(Ok(u64::from(data))) {
+        return TestResult::Fail("a valid indirect block must map");
+    }
+    let mut bad = good;
+    put_u32(&mut bad, child + 4, 3);
+    if map_inode12(bad, 12) != Some(Err(FsError::Corrupted)) {
+        return TestResult::Fail("an indirect block holding a bitmap pointer must be refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_block_maps_stay_out_of_the_system_zone
+);
+
+/// `add_system_zone`: runs of one owner merge, metadata next to the
+/// journal stays separate, and journal blocks on top of metadata are
+/// EFSCORRUPTED.
+fn smoke_ext4_system_zone_add_merges_like_linux() -> TestResult {
+    use crate::extent::{zone_add, ZoneRange};
+    let mut zone = Vec::new();
+    for (start, count) in [(5u64, 4u64), (1, 2), (3, 1), (4, 1)] {
+        if zone_add(&mut zone, start, count, 0).is_none() {
+            return TestResult::Fail("metadata runs must merge");
+        }
+    }
+    if zone
+        != [ZoneRange {
+            start: 1,
+            count: 8,
+            ino: 0,
+        }]
+    {
+        return TestResult::Fail("touching metadata runs must become one");
+    }
+    if zone_add(&mut zone, 9, 3, 8).is_none() {
+        return TestResult::Fail("a journal run beside metadata must be added");
+    }
+    if zone.len() != 2
+        || zone[1]
+            != (ZoneRange {
+                start: 9,
+                count: 3,
+                ino: 8,
+            })
+    {
+        return TestResult::Fail("a journal run must not merge into metadata");
+    }
+    if zone_add(&mut zone, 8, 2, 8).is_some() {
+        return TestResult::Fail("journal blocks over metadata must be refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_system_zone_add_merges_like_linux
+);
+
+/// Issue #2551 row E6: below the root, each extent node's tail checksum
+/// is checked on read (`__ext4_ext_check`, EFSBADCRC).
+fn smoke_ext4_extent_read_checks_the_tail_checksum() -> TestResult {
+    use narf_filesystem::FsError;
+
+    let ib = EXT_FILE_IBLOCK;
+    let child = EXT_CHILD_BLOCK as usize * 1024;
+    let data = EXT_FILE_DATA_BLOCK;
+    let mut img = build_ext4_extent_image_sized(b"hello", 128);
+    put_extent_header(&mut img, ib, 1, 4, 1);
+    put_extent_index(&mut img, ib + 12, 0, EXT_CHILD_BLOCK);
+    put_extent_header(&mut img, child, 1, 84, 0);
+    put_extent_leaf(&mut img, child + 12, 0, 1, data);
+    if sign_ext4_metadata_csum_fixture(&mut img).is_err() {
+        return TestResult::Fail("could not sign metadata-csum fixture");
+    }
+    let Some(sb) = Superblock::parse(&img[1024..2048]) else {
+        return TestResult::Fail("fixture superblock did not parse");
+    };
+    if crate::metadata_csum::write_extent_block_checksum(&sb, 12, 0, &mut img[child..child + 1024])
+        .is_none()
+    {
+        return TestResult::Fail("could not checksum the child extent block");
+    }
+    if map_inode12(img.clone(), 0) != Some(Ok(u64::from(data))) {
+        return TestResult::Fail("a child with a good tail checksum must map");
+    }
+    img[child + 100] ^= 0x5a;
+    if map_inode12(img, 0) != Some(Err(FsError::BadChecksum)) {
+        return TestResult::Fail("a child with a bad tail checksum must be EFSBADCRC");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_extent_read_checks_the_tail_checksum
 );
