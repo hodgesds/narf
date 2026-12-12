@@ -512,7 +512,7 @@ fn e2e_load_to_live() -> TestResult {
 
     // /proc/modules line check.
     let snapshot = crate::registry::snapshot();
-    let proc = crate::proc_modules::render_all(&snapshot);
+    let proc = crate::proc_modules::render_all(&snapshot, true);
     if !proc.contains("e2e_load_to_live") {
         return TestResult::Fail("/proc/modules missing test module line");
     }
@@ -914,7 +914,7 @@ fn e2e_unload_cleans_proc_and_sys() -> TestResult {
 
     // /proc/modules and registry must be empty.
     let snapshot = crate::registry::snapshot();
-    let proc = crate::proc_modules::render_all(&snapshot);
+    let proc = crate::proc_modules::render_all(&snapshot, true);
     if proc.contains("e2e_cleanup") {
         return TestResult::Fail("/proc/modules still lists module after delete");
     }

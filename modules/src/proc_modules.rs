@@ -10,16 +10,33 @@
 //! ```text
 //! <name> <size> <refcount> <holder1,holder2,> <state> 0x<addr> [(<taint>)]
 //! ```
+//!
+//! The address column follows `/proc/kallsyms`' rule, as Linux's
+//! `modules_open` does ("We use the same logic as for /proc/kallsyms"):
+//! `kallsyms_show_value(file->f_cred)` is decided once, at open, against
+//! the opener's credentials, and a reader it refuses sees
+//! `0x0000000000000000` for every module. Printing the real base
+//! unconditionally — the previous behaviour — handed every unprivileged
+//! reader a kernel address the kallsyms policy was hiding.
 
+extern crate alloc;
+
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_filesystem::procfs::kallsyms::{kallsyms_show_value, CAP_SYSLOG};
+use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
+
 use crate::loader::Module;
 
 /// Render one module's `/proc/modules` line. No trailing newline.
-pub fn render_one(module: &Module) -> String {
+/// `show_value` is the opener's `kallsyms_show_value` answer: when it is
+/// false the address column is zero, exactly as `m_show` prints
+/// `m->private ? NULL : mod->mem[MOD_TEXT].base`.
+pub fn render_one(module: &Module, show_value: bool) -> String {
     let state_str = module.state.lock().as_str();
     let state_label = match state_str {
         "Live" => "Live",
@@ -50,17 +67,18 @@ pub fn render_one(module: &Module) -> String {
         module.refcount.snapshot(),
         holders,
         state_label,
-        module.base_addr(),
+        if show_value { module.base_addr() } else { 0 },
     )
 }
 
 /// Render every loaded module in the supplied list (the caller
 /// snapshots the registry first). One module per line, no trailing
-/// blank line.
-pub fn render_all(mods: &[Arc<Module>]) -> String {
+/// blank line. `show_value` is the opener's `kallsyms_show_value`
+/// answer, as in [`render_one`].
+pub fn render_all(mods: &[Arc<Module>], show_value: bool) -> String {
     let mut out = String::new();
     for m in mods {
-        out.push_str(&render_one(m));
+        out.push_str(&render_one(m, show_value));
         out.push('\n');
     }
     out
@@ -81,8 +99,74 @@ impl ProcModulesFile {
 
 impl narf_filesystem::procfs::ProcFile for ProcModulesFile {
     fn read(&self) -> Vec<u8> {
-        let mods = (self.snapshot)();
-        render_all(&mods).into_bytes()
+        // Only reachable by an in-kernel caller reading the registry
+        // entry without opening it; open(2) always goes through `open`
+        // below. Such a caller has no opener whose credentials could be
+        // asked, so it gets the refused reader's view: zeroed addresses.
+        render_all(&(self.snapshot)(), false).into_bytes()
+    }
+
+    fn open(&self, ino: u64, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        // `modules_open`: `m->private = kallsyms_show_value(file->f_cred)
+        // ? NULL : (void *)8ul`. This runs in the opener's context, so
+        // `caller_capable` is the opener's credential.
+        let show_value = kallsyms_show_value(|| narf_filesystem::caller_capable(CAP_SYSLOG));
+        Ok(Some(Arc::new(ProcModulesOpenFile {
+            ino,
+            snapshot: self.snapshot,
+            show_value,
+        })))
+    }
+}
+
+/// One open `/proc/modules`: the opener's `kallsyms_show_value` answer,
+/// fixed at open as Linux fixes `m->private` in `modules_open`.
+struct ProcModulesOpenFile {
+    ino: u64,
+    snapshot: fn() -> Vec<Arc<Module>>,
+    show_value: bool,
+}
+
+impl core::fmt::Debug for ProcModulesOpenFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProcModulesOpenFile")
+            .field("show_value", &self.show_value)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FileOps for ProcModulesOpenFile {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        // Regenerated per read, as the shared adapter did: the module
+        // list is short, and a module loaded between reads appearing in
+        // a later read is seq_file's behaviour on a live list too.
+        let body = render_all(&(self.snapshot)(), self.show_value).into_bytes();
+        Box::pin(async move {
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            if start >= body.len() {
+                return Ok(0);
+            }
+            let n = (body.len() - start).min(buf.len());
+            buf[..n].copy_from_slice(&body[start..start + n]);
+            Ok(n)
+        })
+    }
+    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async { Err(FsError::ReadOnly) })
+    }
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 0,
+            blocks: 0,
+            mode: Mode {
+                file_type: FileType::File,
+                perms: 0o444,
+            },
+            mtime_cycles: 0,
+        }
     }
 }
 

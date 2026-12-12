@@ -1301,7 +1301,7 @@ fn smoke_proc_modules_format() -> TestResult {
     crate::symbols::set_kernel_abi(0xD0);
     let m = arc_test_module("pm_fmt", 0xD0);
     let _ = crate::registry::insert_unique(m.clone());
-    let line = crate::proc_modules::render_one(&m);
+    let line = crate::proc_modules::render_one(&m, true);
     if line.contains("pm_fmt") && line.contains("0x") && line.contains("Loading") {
         TestResult::Pass
     } else {
@@ -1309,6 +1309,35 @@ fn smoke_proc_modules_format() -> TestResult {
     }
 }
 kernel_test_in!("modules/procfs", smoke_proc_modules_format);
+
+/// The address column follows `/proc/kallsyms`' rule (Linux
+/// `modules_open`): a reader `kallsyms_show_value` refuses sees
+/// `0x0000000000000000`, an allowed reader sees the real base. The
+/// test module's base is whatever the loader assigned, so the allowed
+/// line is checked against `base_addr` itself rather than a literal.
+fn smoke_proc_modules_address_follows_kallsyms_policy() -> TestResult {
+    crate::registry::__reset_for_test();
+    let m = arc_test_module("pm_addr", 0);
+    let shown = crate::proc_modules::render_one(&m, true);
+    let hidden = crate::proc_modules::render_one(&m, false);
+    crate::registry::__reset_for_test();
+    if !hidden.ends_with("0x0000000000000000") {
+        return TestResult::Fail("/proc/modules showed a base to a refused reader");
+    }
+    let expect = alloc::format!("0x{:016x}", m.base_addr());
+    if m.base_addr() != 0 && !shown.ends_with(&expect) {
+        return TestResult::Fail("/proc/modules hid the base from an allowed reader");
+    }
+    // Everything but the address column is identical either way.
+    if shown[..shown.len() - 18] != hidden[..hidden.len() - 18] {
+        return TestResult::Fail("/proc/modules lines differ beyond the address");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/procfs",
+    smoke_proc_modules_address_follows_kallsyms_policy
+);
 
 fn smoke_sysfs_refcnt_reads_count() -> TestResult {
     crate::registry::__reset_for_test();
@@ -1990,7 +2019,7 @@ fn smoke_proc_modules_holders_reflect_dependencies() -> TestResult {
     let _ = crate::registry::insert_unique(consumer);
 
     let holders = crate::registry::holders_of(provider_id);
-    let line = crate::proc_modules::render_one(&provider);
+    let line = crate::proc_modules::render_one(&provider, true);
     crate::registry::__reset_for_test();
 
     if holders.len() != 1 || holders[0] != "consumer" {
