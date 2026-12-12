@@ -49,7 +49,9 @@ fn add(h: &Harness, tid: u8, ssn: u16, window: u16) {
 fn start(h: &Harness, tid: u8, ssn: u16, window: u16) -> Result<(), &'static str> {
     add(h, tid, ssn, window);
     h.pump()?;
-    let expected = (window.min(64) << 6) | (u16::from(tid) << 2) | 2;
+    // This fixture negotiates HT, so its cap is 64 and every window
+    // requested here is admitted as-is (above-cap declines, #2997).
+    let expected = (window << 6) | (u16::from(tid) << 2) | 2;
     if !h
         .actor
         .lock()

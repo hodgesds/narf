@@ -10,7 +10,10 @@ use alloc::vec::Vec;
 
 const MASK: u16 = 4095;
 const HALF: usize = 2048;
-pub const MAX_WINDOW: u8 = 64;
+/// mac80211 `IEEE80211_MAX_AMPDU_BUF_EHT`: the widest recipient BA
+/// window (HT/VHT 64, HE 256, EHT 1024; the driver/peer PHY cap is
+/// admission policy, this type only bounds storage).
+pub const MAX_WINDOW: u16 = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -57,7 +60,7 @@ fn distance(sequence: u16, head: u16) -> usize {
 }
 
 impl<T> Reorder<T> {
-    pub fn new(window: u8, timeout_ns: u64) -> Result<Self, Error> {
+    pub fn new(window: u16, timeout_ns: u64) -> Result<Self, Error> {
         if !(1..=MAX_WINDOW).contains(&window) {
             return Err(Error::Window);
         }
@@ -77,8 +80,8 @@ impl<T> Reorder<T> {
             timeout_ns,
         })
     }
-    pub fn window(&self) -> u8 {
-        self.slots.len() as u8
+    pub fn window(&self) -> u16 {
+        self.slots.len() as u16
     }
     pub fn head(&self) -> Option<u16> {
         self.head_sequence
