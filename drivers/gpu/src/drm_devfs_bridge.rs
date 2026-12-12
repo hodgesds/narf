@@ -2439,6 +2439,37 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
     fn gpu_busy_available(&self) -> bool {
         true
     }
+    fn mem_busy_available(&self) -> bool {
+        // Only the RDNA3/RDNA4 metrics tables carry a decoded
+        // `AverageUclkActivity` today; other families get no file
+        // rather than a fabricated value.
+        self.rdna3() || self.rdna4()
+    }
+    fn mem_busy_percent(&self) -> Option<u32> {
+        // Linux `amdgpu_sysfs_get_mem_busy_percent`: a live metrics
+        // read, falling back to a fresh snapshot, never a fake zero.
+        if self.rdna4() {
+            if let Ok(m) = narf_filesystem::wait_sync(crate::amdgpu_navi48_power::read_metrics()) {
+                return Some(u32::from(m.mem_activity));
+            }
+            return fresh_busy(
+                crate::amdgpu_navi48_power::snapshot()
+                    .and_then(|s| s.metrics)
+                    .map(|(at, m)| (at, m.mem_activity)),
+            );
+        }
+        if self.rdna3() {
+            if let Ok(m) = narf_filesystem::wait_sync(crate::amdgpu_navi31_power::read_metrics()) {
+                return Some(u32::from(m.mem_activity));
+            }
+            return fresh_busy(
+                crate::amdgpu_navi31_power::snapshot()
+                    .and_then(|s| s.metrics)
+                    .map(|(at, m)| (at, m.mem_activity)),
+            );
+        }
+        None
+    }
     fn gpu_busy_percent(&self) -> Option<u32> {
         // A live metrics read, as Linux's getter takes it: the cached
         // snapshot only covers reads another reader already asked for,

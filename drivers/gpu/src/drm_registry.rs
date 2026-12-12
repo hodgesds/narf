@@ -66,6 +66,14 @@ pub trait DrmCard: Send + Sync {
     /// Linux ref: `amdgpu_sysfs_get_gpu_busy_percent`.
     fn gpu_busy_percent(&self) -> Option<u32>;
 
+    /// Current memory (UCLK) busy percentage (0-100), or `None` when
+    /// the driver cannot measure it. Linux ref:
+    /// `amdgpu_sysfs_get_mem_busy_percent` (the metrics table's
+    /// `AverageUclkActivity`).
+    fn mem_busy_percent(&self) -> Option<u32> {
+        None
+    }
+
     /// Current power state string, e.g. `"D0"`.
     ///
     /// Linux ref: `amdgpu_pm_info_read` → `power_dpm_state`.
@@ -108,6 +116,13 @@ pub trait DrmCard: Send + Sync {
     /// not freeze the first sample (or its absence) into the attribute.
     /// Defaults to `false`; amdgpu overrides it.
     fn gpu_busy_available(&self) -> bool {
+        false
+    }
+
+    /// Whether this card can ever report a memory busy percentage;
+    /// same publish-once reasoning as
+    /// [`DrmCard::gpu_busy_available`].
+    fn mem_busy_available(&self) -> bool {
         false
     }
 
