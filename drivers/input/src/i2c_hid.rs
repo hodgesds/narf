@@ -571,6 +571,23 @@ impl I2cHidDriver {
         Err(last_err)
     }
 
+    /// Post-reset wakeup (Linux `i2c_hid_finish_hwreset`,
+    /// `i2c-hid-core.c:506-529`): `SET_POWER(ON)` after RESET,
+    /// skipped entirely for `I2C_HID_QUIRK_NO_WAKEUP_AFTER_RESET`
+    /// devices (Elan, issue #2848 — "sending the wakeup after
+    /// reset actually breaks ELAN touchscreen controller").
+    /// The gate is explicit here rather than incidental: the
+    /// pre-reset preamble in [`Self::reset`] already records
+    /// `POWER_ON`, so today the same-state short-circuit in
+    /// [`Self::set_power`] would suppress the frame anyway, but
+    /// the quirk must keep holding if that ever changes.
+    pub async fn wakeup_after_reset(&self) -> Result<(), I2cHidError> {
+        if self.quirks().contains(I2cHidQuirks::NO_WAKEUP_AFTER_RESET) {
+            return Ok(());
+        }
+        self.set_power(POWER_ON).await
+    }
+
     /// `i2c_hid_reset` (`drivers/hid/i2c-hid/i2c-hid-core.c:1418`,
     /// issue #2814): the transport reset entry point — send
     /// `I2C_HID_CMD_RESET` with bounded retry, then re-run init
@@ -604,7 +621,7 @@ impl I2cHidDriver {
                 return Err(e);
             }
         };
-        if let Err(e) = self.set_power(POWER_ON).await {
+        if let Err(e) = self.wakeup_after_reset().await {
             let _ = writeln!(
                 narf_console::Writer,
                 "  i2c-hid: reset_transport SET_POWER(ON) failed ({:?}); continuing, device may stay asleep",
@@ -642,7 +659,7 @@ impl I2cHidDriver {
             self.mark_failed();
             return Err(e);
         }
-        if let Err(e) = self.set_power(POWER_ON).await {
+        if let Err(e) = self.wakeup_after_reset().await {
             let _ = writeln!(
                 narf_console::Writer,
                 "  i2c-hid: SET_POWER(ON) failed ({:?}); continuing, device may stay asleep",
