@@ -957,7 +957,7 @@ impl Layout {
                 // (Linux ships no gc_11_0_2 header; `gfxhub_v3_0.c`
                 // includes the 11.0.0 one and `gfxhub_v3_0_3.c` the
                 // 11.0.3 one, whose FB base/top sit 0x10 higher).
-                let (chip, fb_base_reg, fb_top_reg) = match kind {
+                let (chip, fb_base_reg, fb_top_reg): (_, u32, u32) = match kind {
                     Kind::Navi31 => (crate::amdgpu_rdna3::Rdna3Chip::Navi31, 0x1678, 0x1679),
                     Kind::Navi32 => (crate::amdgpu_rdna3::Rdna3Chip::Navi32, 0x1688, 0x1689),
                     _ => (crate::amdgpu_rdna3::Rdna3Chip::Navi33, 0x1678, 0x1679),
