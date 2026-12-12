@@ -43,7 +43,10 @@
 //!   `mt_reset_resume`, which `i2c_hid_core_resume` runs on every
 //!   resume) — after a RESET the modes are gone, so without the
 //!   re-apply the touchpad falls back to legacy mouse-emulation
-//!   reporting.
+//!   reporting. The vendor mode (RMI ATTN / Elan absolute, issue
+//!   #2818) is likewise re-established on resume, and suspend
+//!   skips `SET_POWER(SLEEP)` for `NO_SLEEP_ON_SUSPEND` devices
+//!   (issue #2816).
 //!
 //! State: the pump task owns its `I2cHidDriver` and this module
 //! never touches it. At probe time the pump records a snapshot
@@ -112,6 +115,22 @@ pub struct I2cHidWakeup {
 /// for touchpad/touchscreen devices — `None` for devices with no
 /// MT shape (keyboard-only / sensor / pen). `wakeup` is the
 /// probe-time wakeup-source configuration (issue #2823).
+/// Vendor mode a bound device was left in at probe time, to
+/// re-establish on resume (issue #2818): Linux
+/// `rmi_post_resume` (`rmi_driver.c`) re-issues ATTN mode and
+/// the Elan absolute-mode feature is re-sent after a reset
+/// (`elan_start_multitouch`). `None` for generic/MT devices,
+/// whose mode restore is the MT snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VendorMode {
+    #[default]
+    None,
+    /// Synaptics RMI4-over-HID: `RMI_MODE_ATTN_REPORTS`.
+    RmiAttn,
+    /// Elan vendor format: absolute multi-touch mode.
+    ElanAbsolute,
+}
+
 #[derive(Clone, Debug)]
 pub struct I2cHidPmDevice {
     bus: Arc<dyn I2cBus>,
@@ -119,6 +138,7 @@ pub struct I2cHidPmDevice {
     hid_desc_register: u16,
     descriptor: HidDescriptor,
     mt_modes: Option<MtModesSnapshot>,
+    vendor_mode: VendorMode,
     wakeup: I2cHidWakeup,
 }
 
@@ -234,6 +254,7 @@ static HOOK_REGISTERED: AtomicBool = AtomicBool::new(false);
 pub fn record_device(
     driver: &I2cHidDriver,
     mt_modes: Option<MtModesSnapshot>,
+    vendor_mode: VendorMode,
     wakeup: I2cHidWakeup,
 ) {
     let Some(descriptor) = driver.descriptor() else {
@@ -245,6 +266,7 @@ pub fn record_device(
         hid_desc_register: driver.hid_desc_register(),
         descriptor,
         mt_modes,
+        vendor_mode,
         wakeup,
     };
     let key = device.key();
@@ -530,10 +552,20 @@ async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> 
             );
         }
     }
-    driver
-        .set_power(POWER_SLEEP)
-        .await
-        .map_err(|_| DeviceSuspendError::DriverError)?;
+    // Linux `i2c_hid_core_suspend`: `I2C_HID_QUIRK_NO_SLEEP_ON_SUSPEND`
+    // devices (Cirque 0488:1063) are never sent SET_POWER(SLEEP)
+    // (issue #2816); the wake arming below still applies.
+    if !crate::i2c_hid_quirks::quirks_for(
+        device.descriptor.w_vendor_id,
+        device.descriptor.w_product_id,
+    )
+    .contains(crate::i2c_hid_quirks::I2cHidQuirks::NO_SLEEP_ON_SUSPEND)
+    {
+        driver
+            .set_power(POWER_SLEEP)
+            .await
+            .map_err(|_| DeviceSuspendError::DriverError)?;
+    }
     // Arm only after the quiesce succeeded: a failed SLEEP must
     // not leave a wake armed for a device the coordinator is
     // about to unwind.
@@ -609,6 +641,38 @@ async fn resume_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
         // pass the STARTED gate (issue #2814). `reset_transport`
         // marks it started itself on the RESET branch.
         driver.mark_started();
+    }
+    // Vendor mode re-establish (issue #2818): a RESET drops RMI
+    // ATTN / Elan absolute mode, and Linux re-issues it on
+    // resume regardless (`rmi_post_resume`). Best-effort logged,
+    // not fatal: the pump's own fallbacks (F$01 reset ATTN,
+    // mouse-report re-arm) recover a device that refuses here,
+    // and failing resume would leave the whole system
+    // transition wedged.
+    let vendor_result = match device.vendor_mode {
+        VendorMode::None => Ok(()),
+        VendorMode::RmiAttn => {
+            driver
+                .set_feature_report(
+                    crate::hid_rmi::RMI_SET_RMI_MODE_REPORT_ID,
+                    &[crate::hid_rmi::RMI_MODE_ATTN_REPORTS],
+                )
+                .await
+        }
+        VendorMode::ElanAbsolute => {
+            let abs_body = crate::hid_elan::encode_absolute_mode_feature();
+            driver
+                .set_feature_report(crate::hid_elan::ELAN_FEATURE_REPORT, &abs_body[1..])
+                .await
+        }
+    };
+    if let Err(e) = vendor_result {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  i2c-hid-pm: resume vendor mode re-apply failed ({:?}); pump fallback will re-arm",
+            e
+        );
     }
     if let Some(modes) = &device.mt_modes {
         // Full mode restore (Linux `mt_resume` / `mt_reset_resume`,
@@ -785,7 +849,7 @@ pub mod tests {
         // read returned.
         let bus_dyn2: Arc<dyn I2cBus> = bus.clone();
         let snapshot_driver = I2cHidDriver::from_descriptor(bus_dyn2, addr, 0x0001, desc);
-        record_device(&snapshot_driver, mt_modes, wakeup);
+        record_device(&snapshot_driver, mt_modes, VendorMode::None, wakeup);
         Some(bus)
     }
 
@@ -1072,6 +1136,85 @@ pub mod tests {
         smoke_i2c_hid_pm_resume_without_mt_modes_skips_restore
     );
 
+    fn smoke_i2c_hid_pm_suspend_no_sleep_quirk_skips_sleep() -> TestResult {
+        // Cirque 0488:1063 carries NO_SLEEP_ON_SUSPEND: suspend
+        // must not send SET_POWER(SLEEP) (issue #2816).
+        let Some(bus) = record_mock_device_for(None, 0x0488, 0x1063) else {
+            return TestResult::Fail("setup descriptor read failed");
+        };
+        let devices = __devices_for_test();
+        if run(__suspend_one_for_test(&devices[0])).is_err() {
+            return TestResult::Fail("suspend_one errored on a healthy mock bus");
+        }
+        // Only the setup descriptor-pointer write.
+        if bus.writes().len() != 1 {
+            return TestResult::Fail("NO_SLEEP_ON_SUSPEND suspend emitted a write");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid-pm",
+        smoke_i2c_hid_pm_suspend_no_sleep_quirk_skips_sleep
+    );
+
+    fn smoke_i2c_hid_pm_resume_reapplies_vendor_mode() -> TestResult {
+        // Issue #2818: resume re-establishes the vendor mode —
+        // RMI ATTN (feature 0x0F = 1) and Elan absolute (feature
+        // 0x0D magic body) — after the wakeup, before any MT
+        // restore. The fixture device (Elan 04f3:3045) carries
+        // no RESET_ON_RESUME, so the wakeup is SET_POWER(ON)
+        // only: no RESET, no descriptor re-read to stage.
+        for (vendor_mode, frame) in [
+            (
+                VendorMode::RmiAttn,
+                alloc::vec![0x05, 0x00, 0x3F, 0x03, 0x0F, 0x06, 0x00, 0x04, 0x00, 0x0F, 0x01],
+            ),
+            (
+                VendorMode::ElanAbsolute,
+                alloc::vec![
+                    0x05, 0x00, 0x3D, 0x03, 0x06, 0x00, 0x07, 0x00, 0x0D, 0x00, 0x03, 0x21, 0x00,
+                ],
+            ),
+        ] {
+            let Some(bus) = record_mock_device(None) else {
+                return TestResult::Fail("setup descriptor read failed");
+            };
+            // Re-record with the vendor mode, as the pump does
+            // after a successful vendor probe.
+            let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+            let driver = I2cHidDriver::from_descriptor(
+                bus_dyn,
+                0x2c,
+                0x0001,
+                HidDescriptor::parse(&make_descriptor_bytes()).unwrap(),
+            );
+            record_device(&driver, None, vendor_mode, I2cHidWakeup::default());
+            let devices = __devices_for_test();
+            if run(__resume_one_for_test(&devices[0])).is_err() {
+                return TestResult::Fail("resume_one errored on a healthy mock bus");
+            }
+            let writes = bus.writes();
+            // desc-pointer + SET_POWER(ON) + vendor mode SET.
+            if writes.iter().any(|w| is_reset_frame(w.as_slice())) {
+                return TestResult::Fail("vendor resume RESET a device without RESET_ON_RESUME");
+            }
+            if writes.len() != 3 {
+                return TestResult::Fail("vendor resume must emit desc + ON + mode SET");
+            }
+            if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+                return TestResult::Fail("SET_POWER(ON) frame bytes wrong");
+            }
+            if writes[2] != frame {
+                return TestResult::Fail("vendor mode SET_FEATURE frame bytes wrong");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid-pm",
+        smoke_i2c_hid_pm_resume_reapplies_vendor_mode
+    );
+
     /// Elapsed wall time of a resume in nanoseconds, measured on
     /// the TSC clock the sleeps themselves use
     /// (`Deadline::after_ms` → `ns_to_cycles`, `cycles_to_ns`
@@ -1167,7 +1310,7 @@ pub mod tests {
             0x0001,
             HidDescriptor::parse(&make_descriptor_bytes()).unwrap(),
         );
-        record_device(&driver, None, I2cHidWakeup::default());
+        record_device(&driver, None, VendorMode::None, I2cHidWakeup::default());
         if __device_count_for_test() != 1 {
             return TestResult::Fail("re-record duplicated the device entry");
         }
@@ -1269,7 +1412,7 @@ pub mod tests {
         }
         // Idempotent, and a re-probe records a fresh snapshot.
         forget_device(&bus_dyn, 0x2c);
-        record_device(&driver, None, I2cHidWakeup::default());
+        record_device(&driver, None, VendorMode::None, I2cHidWakeup::default());
         if __device_count_for_test() != 1 {
             return TestResult::Fail("re-probe after forget did not record the device");
         }
