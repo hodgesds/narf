@@ -1896,13 +1896,15 @@ pub enum SecurityConfig {
         password: Vec<u8>,
     },
     /// The supplicant runs in userspace (wpa_supplicant without the 4-way
-    /// handshake offload: WPA2/WPA3 with its own 4-way, 802.1X/EAP): the
-    /// driver associates with the RSN elements in
-    /// [`AssociateRequest::ie`], does not run its in-kernel supplicant or
-    /// rekey, hands EAPOL to userspace (control port) and transmits it
-    /// unencrypted until a pairwise key is in, takes keys from
-    /// [`WirelessNetIface::add_key`] and opens the port on
-    /// [`WirelessNetIface::set_port_authorized`].
+    /// handshake offload: WPA2/WPA3 with its own 4-way, 802.1X/EAP, or an
+    /// open WPS enrollee association): the driver associates with the
+    /// elements in [`AssociateRequest::ie`], does not run its in-kernel
+    /// supplicant or rekey, hands EAPOL to userspace (control port) and
+    /// transmits it unencrypted until a pairwise key is in, takes keys
+    /// from [`WirelessNetIface::add_key`] and opens the port on
+    /// [`WirelessNetIface::set_port_authorized`]. WPS itself is the
+    /// userspace SME's, as in Linux (hostap `src/wps/` runs M1-M8; the
+    /// kernel only carries the WPS element and EAP-WSC).
     External(ExternalSecurity),
 }
 
@@ -1913,7 +1915,9 @@ pub struct ExternalSecurity {
     /// `NL80211_ATTR_USE_MFP` = `NL80211_MFP_REQUIRED` (`sta->mfp`).
     pub use_mfp: bool,
     /// `NL80211_ATTR_PRIVACY` or an RSNE in the elements: the BSS is
-    /// protected.
+    /// protected. `false` is an unprotected external association (the
+    /// WPS enrollee's open association): no Privacy capability, no
+    /// ciphers, and the control port is the whole point.
     pub privacy: bool,
     pub control_port: ControlPort,
 }
@@ -1947,6 +1951,26 @@ impl Default for ControlPort {
             no_preauth: false,
         }
     }
+}
+
+/// Whether `ie` carries a well-formed WPS element (221, OUI `00:50:f2`,
+/// type 4; `WLAN_OUI_TYPE_MICROSOFT_WPS`, the only WPS constant Linux
+/// keeps in-kernel). A truncated element list is not a WPS element.
+pub fn wps_element(ie: &[u8]) -> bool {
+    let mut rest = ie;
+    while !rest.is_empty() {
+        let [id, len, tail @ ..] = rest else {
+            return false;
+        };
+        let Some(body) = tail.get(..usize::from(*len)) else {
+            return false;
+        };
+        if *id == 221 && body.starts_with(&[0x00, 0x50, 0xf2, 4]) {
+            return true;
+        }
+        rest = &tail[body.len()..];
+    }
+    false
 }
 
 /// `ETH_P_PAE`.

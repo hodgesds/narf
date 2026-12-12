@@ -706,8 +706,10 @@ legacy SoftMAC management plan extracted from MT76. It validates bounded AP
 IEs, SSID, supported/basic rates and Open or WPA2-PSK/CCMP negotiation, builds
 open-authentication and association requests, and binds responses to the
 local/AP addresses, transaction phase, status and AID. `SecurityMode` carries
-no PMK. `SecurityMode::External { mfp }` is an external supplicant's RSNA
-(`SecurityConfig::External`): it requires a protected (Privacy) BSS,
+no PMK. `SecurityMode::External { mfp, privacy }` is an external
+supplicant's association (`SecurityConfig::External`): `privacy` requires
+a protected (Privacy) BSS, and without it the plan joins an open BSS with
+no Privacy capability (the WPS enrollee association),
 negotiates no AKM or RSNE of its own (`akm()`/`rsn_body()` are `None`),
 takes its suites from `JoinOptions::ciphers` and `pmf()` from `mfp`
 (`NL80211_ATTR_USE_MFP`); `append_sme_ies` (`SmeRsna::External`) admits at
@@ -1978,7 +1980,11 @@ offloads (wpa_supplicant with `WPA_DRIVER_FLAGS_SME` passes no PMK yet, with
 userspace over AUTHENTICATE as on Linux. The external mode is:
 
 - **Association.** CONNECT with a protected network and neither PMK nor SAE
-  password (Open System auth only), or the AUTHENTICATE / ASSOCIATE pair,
+  password (Open System auth only), an open CONNECT carrying a WPS element
+  (221/`00:50:f2`/4; WPS is userspace-owned, as in Linux, so this becomes
+  an unprotected external association whose control port carries EAP-WSC
+  with no packet-type check), or the AUTHENTICATE / ASSOCIATE pair (a WPS
+  element there likewise),
   becomes `SecurityConfig::External(ExternalSecurity { use_mfp, privacy,
   control_port })` / `MlmeAssocRequest { control_port, privacy, .. }`; the
   supplicant's RSNE / RSNXE travel in the elements. With
