@@ -189,27 +189,24 @@ kernel_test_in!("drivers/net/i40e", smoke_i40e_register_offsets);
 // ── Response decoders ────────────────────────────────────────────────
 
 fn smoke_i40e_get_version_decode() -> TestResult {
-    // struct libie_aqc_get_ver: rom_ver:le32, fw_build:le32,
-    // fw_branch:u8, fw_major:u8, fw_minor:u8, fw_patch:u8,
-    // api_branch:u8, api_major:u8, api_minor:u8, api_patch:u8.
+    // struct i40e_aqc_get_version: rom_ver:le32, fw_build:le32,
+    // fw_major:le16, fw_minor:le16, api_major:le16, api_minor:le16.
+    // High bytes are set so a u8 (libie-layout) decode would fail.
     let mut p = [0u8; 16];
     p[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
     p[4..8].copy_from_slice(&0x0000_1234u32.to_le_bytes());
-    p[8] = 0; // fw_branch
-    p[9] = 9; // fw_major
-    p[10] = 5; // fw_minor
-    p[11] = 0; // fw_patch
-    p[12] = 0; // api_branch
-    p[13] = 1; // api_major
-    p[14] = 15; // api_minor
+    p[8..10].copy_from_slice(&0x0109u16.to_le_bytes()); // fw_major
+    p[10..12].copy_from_slice(&5u16.to_le_bytes()); // fw_minor
+    p[12..14].copy_from_slice(&1u16.to_le_bytes()); // api_major
+    p[14..16].copy_from_slice(&0x020fu16.to_le_bytes()); // api_minor
     let v = FirmwareVersion::parse(&p);
     if v.rom_version != 0xDEAD_BEEF || v.fw_build != 0x1234 {
         return TestResult::Fail("rom/build decoded wrong");
     }
-    if v.fw_major != 9 || v.fw_minor != 5 {
+    if v.fw_major != 0x0109 || v.fw_minor != 5 {
         return TestResult::Fail("firmware version decoded wrong");
     }
-    if v.api_major != 1 || v.api_minor != 15 {
+    if v.api_major != 1 || v.api_minor != 0x020f {
         return TestResult::Fail("API version decoded wrong");
     }
     TestResult::Pass

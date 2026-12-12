@@ -1097,16 +1097,19 @@ impl PhyConfig {
     }
 }
 
-/// Decoded `get_version` (0x0001) response — `struct
-/// libie_aqc_get_ver`.
+/// Decoded `get_version` (0x0001) response — i40e's `struct
+/// i40e_aqc_get_version` (i40e_adminq_cmd.h): `rom_ver` and
+/// `fw_build` as le32, then `fw_major`, `fw_minor`, `api_major` and
+/// `api_minor` as le16. (ice/libie's `libie_aqc_get_ver` packs u8
+/// branch/major/minor/patch fields instead; i40e firmware does not.)
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FirmwareVersion {
     pub rom_version: u32,
     pub fw_build: u32,
-    pub fw_major: u8,
-    pub fw_minor: u8,
-    pub api_major: u8,
-    pub api_minor: u8,
+    pub fw_major: u16,
+    pub fw_minor: u16,
+    pub api_major: u16,
+    pub api_minor: u16,
 }
 
 impl FirmwareVersion {
@@ -1116,10 +1119,10 @@ impl FirmwareVersion {
         Self {
             rom_version: u32::from_le_bytes([params[0], params[1], params[2], params[3]]),
             fw_build: u32::from_le_bytes([params[4], params[5], params[6], params[7]]),
-            fw_major: params[9],
-            fw_minor: params[10],
-            api_major: params[13],
-            api_minor: params[14],
+            fw_major: u16::from_le_bytes([params[8], params[9]]),
+            fw_minor: u16::from_le_bytes([params[10], params[11]]),
+            api_major: u16::from_le_bytes([params[12], params[13]]),
+            api_minor: u16::from_le_bytes([params[14], params[15]]),
         }
     }
 }
