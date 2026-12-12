@@ -12,286 +12,353 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/arch/x86/mm/tlb.c
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-11: the per-mm `perf_rdpmc_allowed` count is
-// kept by address-space identity, the switch hook stands in for
-// `switch_mm_irqs_off`, and the CPUs running an address space are found
-// through the scheduler instead of `mm_cpumask`.
+// kept by address-space identity in a table the switch hook reads without a
+// lock, the switch hook stands in for `switch_mm_irqs_off`, and the CPUs that
+// load or last decided for an address space stand in for `mm_cpumask`.
 
 //! `RDPMC` from user mode on x86: the core PMU's `pmu->event_mapped` and
-//! `pmu->event_unmapped`, and the CR4.PCE they govern.
+//! `pmu->event_unmapped`, the cpu PMU's `rdpmc` attribute, and the CR4.PCE
+//! they govern.
 //!
 //! Every mapping of a ring whose event reads its counter from user space
 //! (`PERF_EVENT_FLAG_USER_READ_CNT`) counts towards its address space's
-//! `perf_rdpmc_allowed`. While that is not zero, a CPU running the address
-//! space has CR4.PCE set, so `RDPMC` at CPL3 reads a counter instead of
-//! raising #GP: on the 0 -> 1 and 1 -> 0 transitions every CPU running it is
-//! interrupted to re-decide (`on_each_cpu_mask(mm_cpumask(mm),
-//! cr4_update_pce)`), and every task switch re-decides for the address space
-//! switched to (`cr4_update_pce_mm` in `switch_mm_irqs_off`), first zeroing
-//! the counters other events left (`perf_clear_dirty_counters`).
+//! `perf_rdpmc_allowed`. While that is not zero (or while the `rdpmc`
+//! attribute is 2), a CPU running the address space has CR4.PCE set, so
+//! `RDPMC` at CPL3 reads a counter instead of raising #GP.
+//!
+//! * A task switch to another address space re-decides
+//!   (`switch_mm_irqs_off` -> `cr4_update_pce_mm`), first zeroing the
+//!   counters other events left (`perf_clear_dirty_counters`). A switch
+//!   within one address space reads two per-CPU words and decides nothing,
+//!   as `switch_mm_irqs_off` does nothing when `prev == next`.
+//! * A count going 0 -> 1 or 1 -> 0 interrupts every CPU that has the
+//!   address space loaded or last decided for it, and waits for each to
+//!   re-decide (`on_each_cpu_mask(mm_cpumask(mm), cr4_update_pce, NULL, 1)`),
+//!   so no CPU keeps PCE for an address space whose count is zero.
+//!
+//! The counts live in an RCU-published table sorted by identity, so the
+//! switch path reads one with a QSBR pin and an atomic load instead of a
+//! lock, like `atomic_read(&mm->context.perf_rdpmc_allowed)`.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
 
 /// CR4.PCE: `RDPMC` is legal at any CPL (SDM Vol. 3 §2.5).
 const CR4_PCE: u64 = narf_arch::x86_64::cr::CR4_PCE;
 
-/// `mm->context.perf_rdpmc_allowed` of every address space where it is not
-/// zero, as (address-space identity, count).
-static ALLOWED: IrqSafeSpinLock<Vec<(u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
-/// `ALLOWED.len()`, for the switch hook's unlocked first look.
-static ALLOWED_MMS: AtomicUsize = AtomicUsize::new(0);
-/// Bumped, under `ALLOWED`, whenever a count drops to zero. An interrupt
-/// that set PCE for an address space whose count dropped meanwhile clears it
-/// again (see [`set_on_cpu`]).
-static DROPS: AtomicU64 = AtomicU64::new(0);
-/// The address space CR4.PCE is set for on each CPU, 0 while it is clear.
-static PCE_MM: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// `X86_USER_RDPMC_NEVER_ENABLE`: user `RDPMC` always faults.
+pub(super) const RDPMC_NEVER: u8 = 0;
+/// `X86_USER_RDPMC_CONDITIONAL_ENABLE`: allowed while the address space maps
+/// a user-read event's ring (the default).
+pub(super) const RDPMC_CONDITIONAL: u8 = 1;
+/// `X86_USER_RDPMC_ALWAYS_ENABLE`: allowed everywhere.
+pub(super) const RDPMC_ALWAYS: u8 = 2;
 
-/// `atomic_inc_return(&mm->context.perf_rdpmc_allowed) == 1`. A new entry
-/// must fit in `allowed`'s capacity.
-fn count_up(allowed: &mut Vec<(u64, u64)>, mm: u64) -> bool {
-    if let Some(entry) = allowed.iter_mut().find(|entry| entry.0 == mm) {
-        entry.1 += 1;
-        return false;
-    }
-    debug_assert!(allowed.len() < allowed.capacity());
-    allowed.push((mm, 1));
-    true
+/// `x86_pmu.attr_rdpmc`, the cpu PMU's `rdpmc` sysfs attribute.
+static MODE: AtomicU8 = AtomicU8::new(RDPMC_CONDITIONAL);
+
+/// One address space's `mm->context.perf_rdpmc_allowed`. Shared by every
+/// table that lists the address space, so a count changes in place.
+#[derive(Debug)]
+struct MmCount {
+    mm: u64,
+    allowed: AtomicU64,
 }
 
-/// `atomic_dec_and_test(&mm->context.perf_rdpmc_allowed)`.
-fn count_down(allowed: &mut Vec<(u64, u64)>, mm: u64) -> bool {
-    let Some(at) = allowed.iter().position(|entry| entry.0 == mm) else {
-        debug_assert!(false, "perf_rdpmc_allowed underflow");
-        return false;
-    };
-    allowed[at].1 -= 1;
-    if allowed[at].1 != 0 {
-        return false;
+/// The address spaces that have mapped a user-read ring and are still live,
+/// sorted by identity. Replaced as a whole (copy, then publish) when one is
+/// added or dies; the counts in it change in place.
+static TABLE: narf_rcu::Atomic<Vec<Arc<MmCount>>> = narf_rcu::Atomic::null();
+/// Address spaces whose count is not zero.
+static ALLOWED_MMS: AtomicUsize = AtomicUsize::new(0);
+/// The address space each CPU last decided CR4.PCE for (0 before its first
+/// decision). With the address space published as active there, the set of
+/// CPUs a count change must reach.
+static DECIDED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Where `mm` is, or would be inserted, in a table.
+fn position(table: &[Arc<MmCount>], mm: u64) -> Result<usize, usize> {
+    table.binary_search_by_key(&mm, |entry| entry.mm)
+}
+
+/// `table` with an entry for `mm` (a new one at count 0 if it had none).
+fn with_entry(table: &[Arc<MmCount>], mm: u64) -> Vec<Arc<MmCount>> {
+    let mut next = Vec::with_capacity(table.len() + 1);
+    next.extend(table.iter().cloned());
+    if let Err(at) = position(table, mm) {
+        next.insert(
+            at,
+            Arc::new(MmCount {
+                mm,
+                allowed: AtomicU64::new(0),
+            }),
+        );
     }
-    allowed.swap_remove(at);
-    true
+    next
+}
+
+/// `table` without `mm`'s entry.
+fn without_entry(table: &[Arc<MmCount>], mm: u64) -> Vec<Arc<MmCount>> {
+    table
+        .iter()
+        .filter(|entry| entry.mm != mm)
+        .cloned()
+        .collect()
+}
+
+/// Publish `make(current)` in place of the current table, unless `make`
+/// declines by returning `None`. Lock-free: a writer that loses a race
+/// rebuilds from the table that beat it.
+fn rebuild(make: impl Fn(&[Arc<MmCount>]) -> Option<Vec<Arc<MmCount>>>) {
+    loop {
+        let guard = narf_rcu::pin();
+        let current = TABLE.load(&guard);
+        let Some(next) = make(current.as_ref().map_or(&[][..], |table| &table[..])) else {
+            return;
+        };
+        if TABLE
+            .compare_and_set(current, narf_rcu::Owned::new(next), &guard)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// `mm`'s count, if the table lists it, for `f`.
+fn with_count<R>(mm: u64, f: impl FnOnce(&AtomicU64) -> R) -> Option<R> {
+    let guard = narf_rcu::pin();
+    let current = TABLE.load(&guard);
+    let table = current.as_ref()?;
+    let at = position(table, mm).ok()?;
+    Some(f(&table[at].allowed))
 }
 
 /// `x86_pmu_event_mapped` for a mapping of a user-read event's ring in the
 /// address space `mm`.
 pub(super) fn event_mapped(mm: u64) {
-    let (first, drops) = loop {
-        let mut allowed = ALLOWED.lock();
-        if allowed.len() < allowed.capacity() || allowed.iter().any(|entry| entry.0 == mm) {
-            let first = count_up(&mut allowed, mm);
-            ALLOWED_MMS.store(allowed.len(), Ordering::Release);
-            break (first, DROPS.load(Ordering::SeqCst));
+    loop {
+        // `atomic_inc_return(&mm->context.perf_rdpmc_allowed) == 1`.
+        if let Some(first) = with_count(mm, |count| count.fetch_add(1, Ordering::SeqCst) == 0) {
+            if first {
+                count_changed(mm, true);
+            }
+            return;
         }
-        // Grow outside the lock, which masks interrupts.
-        let want = allowed.len().saturating_mul(2).max(4);
-        drop(allowed);
-        let mut grown = Vec::with_capacity(want);
-        let mut allowed = ALLOWED.lock();
-        if grown.capacity() > allowed.len() {
-            grown.extend_from_slice(&allowed);
-            core::mem::swap(&mut *allowed, &mut grown);
-        }
-        drop(allowed);
-        drop(grown);
-    };
-    // Linux relies on mmap_lock to keep a second mapping in the same mm from
-    // returning to user space before the first one's IPIs set PCE. Deciding
-    // for this CPU on every mapping does that here.
-    update_local();
-    if first {
-        set_on_running_cpus(mm, drops);
+        // An address space maps its first ring: list it. `mm` is live (its
+        // task is mapping), so `mm_dropped` cannot remove it meanwhile.
+        rebuild(|table| position(table, mm).is_err().then(|| with_entry(table, mm)));
     }
 }
 
 /// `x86_pmu_event_unmapped`: the mapping in `mm` is gone.
 pub(super) fn event_unmapped(mm: u64) {
-    let last = {
-        let mut allowed = ALLOWED.lock();
-        let last = count_down(&mut allowed, mm);
-        if last {
-            DROPS.fetch_add(1, Ordering::SeqCst);
-        }
-        ALLOWED_MMS.store(allowed.len(), Ordering::Release);
-        last
-    };
-    if !last {
+    // `atomic_dec_and_test(&mm->context.perf_rdpmc_allowed)`. The entry is
+    // gone if the address space died first; that dropped the count already.
+    let last = with_count(mm, |count| {
+        count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok_and(|n| n == 1)
+    });
+    if last == Some(true) {
+        count_changed(mm, false);
+    }
+}
+
+/// The address space `mm` died: drop its entry. A ring mapping can outlive
+/// the address space's last translations by a few instructions of its
+/// teardown; a count still held then is dropped here instead.
+pub(super) fn mm_dropped(mm: u64) {
+    if with_count(mm, |_| ()).is_none() {
         return;
     }
-    // Every CPU that set PCE for `mm`. One deciding for it at this moment
-    // holds `ALLOWED`, and so stored `PCE_MM` before the count dropped; one
-    // that set it from an interrupt sees `DROPS` move.
-    for cpu in narf_lib::smp::online_bitmap().iter() {
-        if PCE_MM
-            .get(cpu)
-            .is_some_and(|set| set.load(Ordering::SeqCst) == mm)
-        {
-            let _ = narf_lib::smp_call::call_on_cpu(cpu as u32, clear_on_cpu, mm);
+    if with_count(mm, |count| count.swap(0, Ordering::SeqCst) != 0) == Some(true) {
+        count_changed(mm, false);
+    }
+    rebuild(|table| {
+        position(table, mm)
+            .is_ok()
+            .then(|| without_entry(table, mm))
+    });
+}
+
+/// `mm`'s count went 0 -> 1 (`up`) or 1 -> 0: have every CPU that loads it
+/// or last decided for it decide again, and wait for each. The count change
+/// was a SeqCst read-modify-write and each decision stores [`DECIDED`]
+/// (SeqCst) before reading the count, so a CPU this scan misses reads the
+/// new count itself. When the first count anywhere goes up, CPUs that took
+/// the shortcut in [`switch_in`] may have decided nothing, so all of them
+/// are asked.
+fn count_changed(mm: u64, up: bool) {
+    let everyone = if up {
+        let first = ALLOWED_MMS.fetch_add(1, Ordering::SeqCst) == 0;
+        if first {
+            super::refresh_switch_hold();
         }
+        first
+    } else {
+        if ALLOWED_MMS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            super::refresh_switch_hold();
+        }
+        false
+    };
+    for cpu in narf_lib::smp::online_bitmap().iter() {
+        let holds = everyone
+            || narf_scheduler::active_user_as_identity(cpu) == mm
+            || DECIDED
+                .get(cpu)
+                .is_some_and(|decided| decided.load(Ordering::SeqCst) == mm);
+        if holds {
+            update_on(cpu);
+        }
+    }
+}
+
+/// `on_each_cpu(cr4_update_pce, NULL, 1)`, for a change of the `rdpmc`
+/// attribute.
+fn update_everywhere() {
+    for cpu in narf_lib::smp::online_bitmap().iter() {
+        update_on(cpu);
+    }
+}
+
+/// Run `cr4_update_pce` on `cpu` and wait for it, as `wait == 1` does. A
+/// call that timed out is sent again: a CPU spinning with interrupts masked
+/// still serves calls from its lock-spin paths.
+fn update_on(cpu: usize) {
+    while let Err(narf_lib::smp_call::CallError::Timeout) =
+        narf_lib::smp_call::call_on_cpu(cpu as u32, update_on_cpu, 0)
+    {}
+}
+
+/// Whether some address space's count is not zero.
+pub(super) fn any_allowed() -> bool {
+    ALLOWED_MMS.load(Ordering::SeqCst) != 0
+}
+
+/// Whether no address space can have CR4.PCE now, so a switch need not
+/// decide. Unordered: a count or mode change that this misses interrupts
+/// every CPU after it lands (see [`count_changed`], [`set_mode`]).
+fn nothing_allowed() -> bool {
+    match MODE.load(Ordering::Relaxed) {
+        RDPMC_NEVER => true,
+        RDPMC_CONDITIONAL => ALLOWED_MMS.load(Ordering::Relaxed) == 0,
+        _ => false,
     }
 }
 
 /// A task switched in on this CPU (`switch_mm_irqs_off` ->
-/// `cr4_update_pce_mm`):
-/// PCE set or cleared for the address space this CPU runs now.
+/// `cr4_update_pce_mm`): decide again if the address space changed.
 pub(super) fn switch_in() {
     let cpu = narf_lib::percpu::current_cpu();
-    if ALLOWED_MMS.load(Ordering::Acquire) == 0
-        && PCE_MM
-            .get(cpu)
-            .is_none_or(|set| set.load(Ordering::Relaxed) == 0)
-    {
+    let Some(decided) = DECIDED.get(cpu) else {
+        return;
+    };
+    let mm = narf_scheduler::active_user_as_identity(cpu);
+    if mm == 0 || nothing_allowed() || decided.load(Ordering::Relaxed) == mm {
         return;
     }
-    update_local();
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: CPL0 with interrupts masked; `current_cpu` cannot change.
+        unsafe { decide(narf_lib::percpu::current_cpu(), mm) };
+    });
 }
 
-/// `execve` replaced the address space of the task on this CPU: the new one
-/// has no mapping yet, so PCE goes (`exec_mmap` -> `switch_mm_irqs_off`).
-pub(super) fn exec() {
-    let cpu = narf_lib::percpu::current_cpu();
-    if PCE_MM
-        .get(cpu)
-        .is_none_or(|set| set.load(Ordering::Relaxed) == 0)
+/// `execve` loaded the fresh address space `mm` on this CPU
+/// (`exec_mmap` -> `switch_mm_irqs_off`).
+pub(super) fn exec(mm: u64) {
+    if nothing_allowed()
+        && !narf_lib::sync::without_interrupts(|| {
+            // SAFETY: CPL0.
+            let cr4 = unsafe { narf_arch::x86_64::cr::read_cr4() };
+            cr4 & CR4_PCE != 0
+        })
     {
         return;
     }
     narf_lib::sync::without_interrupts(|| {
-        // SAFETY: CPL0 with interrupts masked on the CPU whose CR4 changes.
-        unsafe { set_pce(narf_lib::percpu::current_cpu(), 0) };
+        // SAFETY: CPL0 with interrupts masked; `current_cpu` cannot change.
+        unsafe { decide(narf_lib::percpu::current_cpu(), mm) };
     });
 }
 
-/// The identity of the address space this CPU runs, 0 for none.
-fn running_mm() -> u64 {
-    narf_scheduler::current_address_space().map_or(0, |space| space.identity())
-}
-
-/// `cr4_update_pce_mm(this_cpu_read(cpu_tlbstate.loaded_mm))`.
-fn update_local() {
-    let mm = running_mm();
-    let allowed = ALLOWED.lock();
-    let set = mm != 0 && allowed.iter().any(|entry| entry.0 == mm);
-    // SAFETY: CPL0; the lock masks interrupts, and holding it orders this
-    // decision against a count dropping to zero (see `event_unmapped`).
-    unsafe { set_pce(narf_lib::percpu::current_cpu(), if set { mm } else { 0 }) };
-    drop(allowed);
-}
-
-/// Interrupt every other CPU running `mm` to set PCE: the
-/// `on_each_cpu_mask(mm_cpumask(mm), cr4_update_pce, NULL, 1)` of a count
-/// going to 1. `drops` is [`DROPS`] when it did.
-fn set_on_running_cpus(mm: u64, drops: u64) {
-    let this = narf_lib::percpu::current_cpu();
-    for cpu in narf_lib::smp::online_bitmap().iter() {
-        if cpu == this {
-            continue;
-        }
-        let task = narf_scheduler::dbg_cpu_current_task(cpu);
-        if task == 0 {
-            continue;
-        }
-        let runs_mm = narf_scheduler::address_space_of_running(narf_scheduler::TaskId(task))
-            .is_some_and(|space| space.identity() == mm);
-        if !runs_mm {
-            continue;
-        }
-        let call = SetCall { task, mm, drops };
-        // A CPU that does not take the call decides at its next switch.
-        let _ =
-            narf_lib::smp_call::call_on_cpu(cpu as u32, set_on_cpu, &call as *const SetCall as u64);
-    }
-}
-
-/// What [`set_on_cpu`] is to do: set PCE for `mm` if `task` still runs
-/// there and no count dropped to zero since `drops`.
-struct SetCall {
-    task: u64,
-    mm: u64,
-    drops: u64,
-}
-
-/// `cr4_update_pce` on a CPU found running the address space.
-fn set_on_cpu(arg: u64) -> u64 {
-    // SAFETY: `set_on_running_cpus` passes the address of a `SetCall` it
-    // keeps alive until this call has returned or been withdrawn unrun.
-    let call = unsafe { &*(arg as *const SetCall) };
-    if narf_scheduler::current_task_id().raw() != call.task {
-        return 0;
-    }
+/// `cr4_update_pce`: decide again for the address space this CPU has
+/// loaded, or the one it last decided for while it has none published.
+/// A cross-CPU call: interrupts are masked, nothing here locks or allocates.
+fn update_on_cpu(_: u64) -> u64 {
     let cpu = narf_lib::percpu::current_cpu();
+    let mut mm = narf_scheduler::active_user_as_identity(cpu);
+    if mm == 0 {
+        mm = DECIDED
+            .get(cpu)
+            .map_or(0, |decided| decided.load(Ordering::Relaxed));
+    }
     // SAFETY: CPL0; cross-CPU calls run with interrupts masked.
-    unsafe { set_pce(cpu, call.mm) };
-    // `PCE_MM` was stored before this load and the dropper bumps `DROPS`
-    // before it reads `PCE_MM`: one of the two sees the other.
-    if DROPS.load(Ordering::SeqCst) != call.drops {
-        // SAFETY: as above. The next switch decides again.
-        unsafe { set_pce(cpu, 0) };
-    }
+    unsafe { decide(cpu, mm) };
     0
 }
 
-/// `cr4_update_pce` on a CPU that set PCE for an address space whose count
-/// has dropped to zero.
-fn clear_on_cpu(mm: u64) -> u64 {
-    let cpu = narf_lib::percpu::current_cpu();
-    if PCE_MM
-        .get(cpu)
-        .is_some_and(|set| set.load(Ordering::SeqCst) == mm)
-    {
-        // SAFETY: CPL0; cross-CPU calls run with interrupts masked.
-        unsafe { set_pce(cpu, 0) };
-    }
-    0
-}
-
-/// Set CR4.PCE for `mm` on `cpu`, or clear it for 0: the
-/// `cr4_set_bits_irqsoff(X86_CR4_PCE)` arm of `cr4_update_pce_mm`, after
-/// `perf_clear_dirty_counters` when the address space is a new one here,
-/// and its `cr4_clear_bits_irqsoff` arm.
+/// `cr4_update_pce_mm(mm)` on `cpu`: CR4.PCE set (after
+/// `perf_clear_dirty_counters`) when the `rdpmc` attribute is 2, or it is 1
+/// and `mm`'s count is not zero; cleared otherwise.
 ///
 /// # Safety
 /// CPL0 on `cpu`, with interrupts masked.
-unsafe fn set_pce(cpu: usize, mm: u64) {
-    let Some(slot) = PCE_MM.get(cpu) else {
+unsafe fn decide(cpu: usize, mm: u64) {
+    let Some(decided) = DECIDED.get(cpu) else {
         return;
+    };
+    // Store-then-load against a count change's update-then-scan.
+    decided.store(mm, Ordering::SeqCst);
+    let allowed = match MODE.load(Ordering::SeqCst) {
+        RDPMC_NEVER => false,
+        RDPMC_CONDITIONAL => {
+            ALLOWED_MMS.load(Ordering::SeqCst) != 0
+                && with_count(mm, |count| count.load(Ordering::SeqCst) != 0) == Some(true)
+        }
+        _ => true,
     };
     // SAFETY: CPL0 (caller).
     let cr4 = unsafe { narf_arch::x86_64::cr::read_cr4() };
-    if mm != 0 {
-        if slot.load(Ordering::Relaxed) != mm {
-            // SAFETY: CPL0 with interrupts masked (caller).
-            unsafe { narf_arch::x86_64::pmu::clear_dirty_counters() };
-        }
-        slot.store(mm, Ordering::SeqCst);
+    if allowed {
+        // SAFETY: CPL0 with interrupts masked (caller).
+        unsafe { narf_arch::x86_64::pmu::clear_dirty_counters() };
         if cr4 & CR4_PCE == 0 {
             // SAFETY: only PCE changes, a bit every x86-64 CPU defines; the
             // entry code's cached CR4 tests only PKS and PCIDE, which are
             // the same on every CPU.
             unsafe { narf_arch::x86_64::cr::write_cr4(cr4 | CR4_PCE) };
         }
-    } else {
-        if cr4 & CR4_PCE != 0 {
-            // SAFETY: as above.
-            unsafe { narf_arch::x86_64::cr::write_cr4(cr4 & !CR4_PCE) };
-        }
-        slot.store(0, Ordering::SeqCst);
+    } else if cr4 & CR4_PCE != 0 {
+        // SAFETY: as above.
+        unsafe { narf_arch::x86_64::cr::write_cr4(cr4 & !CR4_PCE) };
+    }
+}
+
+/// `x86_pmu.attr_rdpmc`.
+pub(super) fn mode() -> u8 {
+    MODE.load(Ordering::Acquire)
+}
+
+/// `set_attr_rdpmc` after its parsing: a new `rdpmc` value. Every CPU decides
+/// again when it changes (`on_each_cpu(cr4_update_pce, NULL, 1)`).
+pub(super) fn set_mode(mode: u8) {
+    // Concurrent writers need no `rdpmc_mutex`: each change asks every CPU,
+    // and each decision reads the value stored last.
+    if MODE.swap(mode, Ordering::SeqCst) != mode {
+        update_everywhere();
     }
 }
 
 /// `perf_rdpmc_allowed` of `mm`, for tests.
 pub(super) fn allowed_count(mm: u64) -> u64 {
-    ALLOWED
-        .lock()
-        .iter()
-        .find(|entry| entry.0 == mm)
-        .map_or(0, |entry| entry.1)
+    with_count(mm, |count| count.load(Ordering::SeqCst)).unwrap_or(0)
 }
 
-/// Whether CR4.PCE is set on this CPU, and for which address space this
-/// module set it. For tests.
+/// Whether CR4.PCE is set on this CPU, and the address space it last
+/// decided for. For tests.
 pub(super) fn local_pce() -> (bool, u64) {
     narf_lib::sync::without_interrupts(|| {
         let cpu = narf_lib::percpu::current_cpu();
@@ -299,75 +366,94 @@ pub(super) fn local_pce() -> (bool, u64) {
         let cr4 = unsafe { narf_arch::x86_64::cr::read_cr4() };
         (
             cr4 & CR4_PCE != 0,
-            PCE_MM.get(cpu).map_or(0, |set| set.load(Ordering::SeqCst)),
+            DECIDED
+                .get(cpu)
+                .map_or(0, |decided| decided.load(Ordering::SeqCst)),
         )
     })
 }
 
-/// Set (`mm != 0`) or clear PCE on this CPU directly, for tests.
-pub(super) fn set_local_pce(mm: u64) {
+/// Decide on this CPU as a switch to `mm` would, for tests.
+pub(super) fn decide_local(mm: u64) {
     narf_lib::sync::without_interrupts(|| {
         // SAFETY: CPL0 with interrupts masked on this CPU.
-        unsafe { set_pce(narf_lib::percpu::current_cpu(), mm) };
+        unsafe { decide(narf_lib::percpu::current_cpu(), mm) };
     });
 }
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-/// `perf_rdpmc_allowed` goes up with each mapping and down with each unmap,
-/// per address space, and its entry goes at zero.
-fn smoke_perf_rdpmc_allowed_counts() -> TestResult {
-    let mut allowed = Vec::with_capacity(4);
-    let ok = count_up(&mut allowed, 7)
-        && !count_up(&mut allowed, 7)
-        && count_up(&mut allowed, 9)
-        && !count_down(&mut allowed, 7)
-        && count_down(&mut allowed, 7)
-        && allowed == [(9, 1)]
-        && count_down(&mut allowed, 9)
-        && allowed.is_empty();
-    if !ok {
-        return TestResult::Fail("perf_rdpmc_allowed transitions");
+/// The table lists each address space once, sorted, shares an entry's count
+/// between the tables before and after a rebuild, and loses an entry only
+/// when its address space dies.
+fn smoke_perf_rdpmc_table() -> TestResult {
+    let one = with_entry(&[], 9);
+    let two = with_entry(&one, 7);
+    let same = with_entry(&two, 9);
+    if two.iter().map(|entry| entry.mm).collect::<Vec<_>>() != [7, 9] || same.len() != 2 {
+        return TestResult::Fail("table entries out of order or repeated");
+    }
+    two[1].allowed.fetch_add(1, Ordering::SeqCst);
+    if one[0].allowed.load(Ordering::SeqCst) != 1 || same[1].allowed.load(Ordering::SeqCst) != 1 {
+        return TestResult::Fail("a rebuild copied a count instead of sharing it");
+    }
+    let left = without_entry(&same, 9);
+    if left.len() != 1 || left[0].mm != 7 || position(&left, 9).is_ok() {
+        return TestResult::Fail("dropping an address space kept its entry");
     }
     TestResult::Pass
 }
-kernel_test_in!("userspace/perf_rdpmc", smoke_perf_rdpmc_allowed_counts);
+kernel_test_in!("userspace/perf_rdpmc", smoke_perf_rdpmc_table);
 
-/// CR4.PCE set for an address space stays while one of its mappings is
-/// left and goes with the last; a switch to, or an exec into, an address
-/// space with no mapping clears it.
+/// `perf_rdpmc_allowed` goes up with each mapping and down with each unmap;
+/// CR4.PCE decided for an address space stays while one of its mappings is
+/// left and goes with the last, from the interrupt the last unmap sends; a
+/// switch to or an exec into an address space with no mapping clears it;
+/// the entry goes with the address space.
 fn smoke_perf_rdpmc_pce_follows_mappings() -> TestResult {
-    // An identity no address space has: this CPU never runs it.
+    // An identity no address space has: this CPU never loads it.
     const MM: u64 = u64::MAX - 0x5ce;
+    const OTHER: u64 = MM - 1;
+    if mode() != RDPMC_CONDITIONAL {
+        return TestResult::Skip("rdpmc attribute is not 1");
+    }
     event_mapped(MM);
     event_mapped(MM);
     let counted = allowed_count(MM);
-    set_local_pce(MM);
+    decide_local(MM);
     let set = local_pce();
     event_unmapped(MM);
     let one_left = local_pce();
     event_unmapped(MM);
     let none_left = local_pce();
     let gone = allowed_count(MM);
-    set_local_pce(MM);
-    switch_in();
+    event_mapped(MM);
+    decide_local(MM);
+    decide_local(OTHER);
     let switched = local_pce();
-    set_local_pce(MM);
-    exec();
+    decide_local(MM);
+    exec(OTHER);
     let execed = local_pce();
+    mm_dropped(MM);
+    let dropped = with_count(MM, |_| ()).is_none() && allowed_count(MM) == 0;
+    let cleared = local_pce();
+    decide_local(0);
     if counted != 2 || gone != 0 {
         return TestResult::Fail("perf_rdpmc_allowed did not count the mappings");
     }
     if set != (true, MM) || one_left != (true, MM) {
         return TestResult::Fail("PCE did not stay while a mapping was left");
     }
-    if none_left != (false, 0) {
+    if none_left != (false, MM) {
         return TestResult::Fail("the last unmap left PCE set");
     }
-    if switched != (false, 0) || execed != (false, 0) {
+    if switched != (false, OTHER) || execed != (false, OTHER) {
         return TestResult::Fail(
             "PCE outlived a switch or exec to an address space without a ring",
         );
+    }
+    if !dropped || cleared.0 {
+        return TestResult::Fail("a dead address space kept its entry or PCE");
     }
     TestResult::Pass
 }
@@ -375,3 +461,30 @@ kernel_test_in!(
     "userspace/perf_rdpmc",
     smoke_perf_rdpmc_pce_follows_mappings
 );
+
+/// The `rdpmc` attribute: 0 clears PCE even for an address space with a
+/// ring, 2 sets it for one without, and 1 goes back to the count.
+fn smoke_perf_rdpmc_mode() -> TestResult {
+    const MM: u64 = u64::MAX - 0x5cf;
+    let before = mode();
+    if before != RDPMC_CONDITIONAL {
+        return TestResult::Skip("rdpmc attribute is not 1");
+    }
+    event_mapped(MM);
+    decide_local(MM);
+    set_mode(RDPMC_NEVER);
+    let never = local_pce().0;
+    event_unmapped(MM);
+    set_mode(RDPMC_ALWAYS);
+    let always = local_pce().0;
+    set_mode(RDPMC_CONDITIONAL);
+    decide_local(MM);
+    let conditional = local_pce().0;
+    mm_dropped(MM);
+    decide_local(0);
+    if never || !always || conditional {
+        return TestResult::Fail("CR4.PCE did not follow the rdpmc attribute");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/perf_rdpmc", smoke_perf_rdpmc_mode);

@@ -22,12 +22,12 @@ use super::*;
 use alloc::sync::Arc;
 use narf_filesystem::{FileOps, MmapBacking, POLL_HUP, POLL_IN, POLL_RDNORM};
 use narf_linux_perf_uapi::{
-    PerfEventAttr, PERF_ATTR_FLAG_AUX_OUTPUT, PERF_ATTR_FLAG_COMM, PERF_ATTR_FLAG_INHERIT,
-    PERF_ATTR_FLAG_PINNED, PERF_ATTR_FLAG_SAMPLE_ID_ALL, PERF_ATTR_FLAG_USE_CLOCKID,
-    PERF_ATTR_FLAG_WATERMARK, PERF_AUX_ACTION_PAUSE, PERF_AUX_ACTION_RESUME,
-    PERF_AUX_ACTION_START_PAUSED, PERF_COUNT_SW_DUMMY, PERF_FLAG_FD_NO_GROUP, PERF_FLAG_FD_OUTPUT,
-    PERF_RECORD_COMM, PERF_RECORD_EXIT, PERF_RECORD_FORK, PERF_SAMPLE_IP, PERF_SAMPLE_TIME,
-    PERF_TYPE_SOFTWARE,
+    PerfEventAttr, PERF_ATTR_FLAG_AUX_OUTPUT, PERF_ATTR_FLAG_COMM, PERF_ATTR_FLAG_DISABLED,
+    PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_PINNED, PERF_ATTR_FLAG_SAMPLE_ID_ALL,
+    PERF_ATTR_FLAG_USE_CLOCKID, PERF_ATTR_FLAG_WATERMARK, PERF_AUX_ACTION_PAUSE,
+    PERF_AUX_ACTION_RESUME, PERF_AUX_ACTION_START_PAUSED, PERF_COUNT_SW_DUMMY,
+    PERF_FLAG_FD_NO_GROUP, PERF_FLAG_FD_OUTPUT, PERF_RECORD_COMM, PERF_RECORD_EXIT,
+    PERF_RECORD_FORK, PERF_SAMPLE_IP, PERF_SAMPLE_TIME, PERF_TYPE_SOFTWARE,
 };
 
 const RING: usize = 2 * 4096;
@@ -565,6 +565,37 @@ fn smoke_abi_perf_sideband_by_cpu() -> TestResult {
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_sideband_by_cpu);
 
+/// `perf_iterate_ctx` skips an event below INACTIVE: a disabled (OFF) event
+/// takes no side-band record until it is enabled.
+fn smoke_abi_perf_sideband_needs_inactive() -> TestResult {
+    with_setup(|| {
+        const PERF_EVENT_IOC_ENABLE: u64 = 0x2400;
+        let comm = dummy(|attr| attr.flags = PERF_ATTR_FLAG_COMM | PERF_ATTR_FLAG_DISABLED);
+        let fd = open_fd(&comm, -1, -1, 0)?;
+        let ring = map(fd)?;
+        crate::perf_event::on_comm(FAKE_TASK, "off");
+        crate::perf_event::on_fork(FAKE_TASK, FAKE_TASK + 1, FAKE_TASK, FAKE_TASK + 1);
+        if head(&ring) != 0 {
+            return Err("a disabled event took a side-band record");
+        }
+        if call(
+            Syscall::Ioctl.raw(),
+            a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
+        ) != Some(0)
+        {
+            return Err("PERF_EVENT_IOC_ENABLE failed");
+        }
+        crate::perf_event::on_comm(FAKE_TASK, "on");
+        if word(&ring, 1, 0) as u32 != PERF_RECORD_COMM {
+            return Err("an enabled event did not take the COMM record");
+        }
+        drop(ring);
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_sideband_needs_inactive);
+
 /// `perf_mmap_close` takes the ring off under `event->mmap_mutex`. A last
 /// unmap that finds the mutex held leaves the close to its holder, which
 /// takes the ring off before it lets go.
@@ -599,3 +630,103 @@ kernel_test_in!(
     "syscall_abi/perf",
     smoke_abi_perf_last_unmap_under_mmap_mutex
 );
+
+/// `perf_poll` reads `event->rb` under `event->mmap_mutex`. A last unmap
+/// that is waiting for the mutex has not taken the ring off yet, so a poll
+/// that gets the mutex first still finds the ring; the close is done as
+/// that poll lets the mutex go.
+fn smoke_abi_perf_poll_under_mmap_mutex() -> TestResult {
+    with_setup(|| {
+        let fd = open_fd(&dummy(|_| {}), -1, -1, 0)?;
+        let ring = map(fd)?;
+        crate::perf_event::with_bare_mmap_mutex_for_test(fd, || drop(ring))
+            .ok_or("the event's mmap_mutex could not be taken")?;
+        if !crate::perf_event::own_ring_attached_for_test(fd) {
+            return Err("a last unmap took the ring off while another held mmap_mutex");
+        }
+        if poll(fd)? != 0 {
+            return Err("poll did not find the ring a waiting close had not taken off");
+        }
+        if crate::perf_event::own_ring_attached_for_test(fd) {
+            return Err("poll's unlock of mmap_mutex did not finish the waiting close");
+        }
+        if poll(fd)? != POLL_HUP {
+            return Err("an event whose ring was closed did not poll EPOLLHUP");
+        }
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_poll_under_mmap_mutex);
+
+/// `arch_perf_update_userpage`: the page carries the clock the event's
+/// times are kept in. `time_zero` plus the counter user space reads, scaled
+/// by `time_mult` / `time_shift`, is that clock, and `time_offset` is
+/// `time_zero` less the moment `time_enabled` / `time_running` were taken.
+/// `cap_user_time_zero` is cleared on x86 for an event with its own clock.
+fn smoke_abi_perf_userpage_time() -> TestResult {
+    with_setup(|| {
+        const CAP_USER_TIME: u64 = 1 << 3;
+        const CAP_USER_TIME_ZERO: u64 = 1 << 4;
+        const CAP_USER_TIME_SHORT: u64 = 1 << 5;
+        let calibrated = narf_time::cyc_to_ns_mult_shift() != (1, 0);
+        let before = narf_time::local_clock();
+        let fd = open_fd(&dummy(|_| {}), -1, -1, 0)?;
+        let ring = map(fd)?;
+        let word = |offset| {
+            crate::perf_event::user_page_word_for_test(fd, offset).ok_or("the user page is gone")
+        };
+        let caps = word(40)?;
+        if (caps & CAP_USER_TIME != 0) != calibrated {
+            return Err("cap_user_time does not say whether perf's clock can be read");
+        }
+        if calibrated {
+            let shape = word(48)?;
+            let shift = ((shape >> 16) & 0xffff) as u32;
+            let mult = (shape >> 32) as u32;
+            let (offset, zero) = (word(56)?, word(64)?);
+            let after = narf_time::local_clock();
+            if shift > 31 || caps & CAP_USER_TIME_ZERO == 0 {
+                return Err("the user page clock is not one Linux user space can use");
+            }
+            let counter = narf_time::user_counter_epoch().wrapping_add(narf_time::now_cycles());
+            let local = narf_time::local_clock();
+            let derived =
+                zero.wrapping_add(((u128::from(counter) * u128::from(mult)) >> shift) as u64);
+            // An interrupt may come between the two reads.
+            if derived.abs_diff(local) > 1_000_000 {
+                return Err("time_zero and the counter do not give perf's clock");
+            }
+            let taken = zero.wrapping_sub(offset);
+            if taken < before || taken > after {
+                return Err("time_offset is not time_zero less the page's time");
+            }
+            if cfg!(target_arch = "aarch64")
+                && (caps & CAP_USER_TIME_SHORT == 0 || word(88)? != u64::MAX)
+            {
+                return Err("arm64's user page lacks cap_user_time_short");
+            }
+        }
+        let own_clock = open_fd(
+            &dummy(|attr| {
+                attr.flags |= PERF_ATTR_FLAG_USE_CLOCKID;
+                attr.clockid = CLOCK_MONOTONIC;
+            }),
+            -1,
+            -1,
+            0,
+        )?;
+        let own_ring = map(own_clock)?;
+        let own_caps = crate::perf_event::user_page_word_for_test(own_clock, 40)
+            .ok_or("the user page is gone")?;
+        let want_zero = calibrated && cfg!(target_arch = "aarch64");
+        if (own_caps & CAP_USER_TIME_ZERO != 0) != want_zero {
+            return Err("cap_user_time_zero of an event with its own clock is not Linux's");
+        }
+        drop((ring, own_ring));
+        close(own_clock);
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_userpage_time);

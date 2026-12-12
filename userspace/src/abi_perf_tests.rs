@@ -427,7 +427,8 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             _ => return Err("perf_event_open accepted conflicting weight sample fields"),
         }
 
-        // PERF_FLAG_PID_CGROUP cannot be approximated as a normal pid event.
+        // PERF_FLAG_PID_CGROUP with cpu -1 is EINVAL before anything else
+        // looks at `pid` (perf_event_open).
         match call(
             Syscall::PerfEventOpen.raw(),
             SyscallArgs {
@@ -439,8 +440,8 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 ..SyscallArgs::default()
             },
         ) {
-            Some(EOPNOTSUPP) => {}
-            _ => return Err("perf_event_open(PID_CGROUP) did not return EOPNOTSUPP"),
+            Some(EINVAL) => {}
+            _ => return Err("perf_event_open(PID_CGROUP, cpu -1) did not return EINVAL"),
         }
 
         // Test 7: Size less than PERF_ATTR_SIZE_VER0 -> expect E2BIG (-7)
@@ -1492,6 +1493,130 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_event_open_validation);
+
+/// `perf_event_open` reports errors in Linux's order: what `perf_copy_attr`
+/// and the syscall check on the attr alone, then EMFILE from
+/// `get_unused_fd_flags`, then the group fd, the task and the event
+/// (`perf_event_alloc`). A failed open gives its descriptor back.
+fn smoke_abi_perf_event_open_error_order() -> TestResult {
+    with_setup(|| {
+        use narf_linux_perf_uapi::{
+            PERF_ATTR_FLAG_INHERIT_THREAD, PERF_FLAG_PID_CGROUP, PERF_SAMPLE_CGROUP,
+            PERF_SAMPLE_MAX,
+        };
+        let open = |attr: &PerfEventAttr, pid: i32, cpu: i32, group_fd: i32, flags: u64| {
+            call(
+                Syscall::PerfEventOpen.raw(),
+                SyscallArgs {
+                    arg0: attr as *const _ as u64,
+                    arg1: pid as u64,
+                    arg2: cpu as u64,
+                    arg3: group_fd as u64,
+                    arg4: flags,
+                    ..SyscallArgs::default()
+                },
+            )
+        };
+        let attr = PerfEventAttr {
+            type_: PERF_TYPE_SOFTWARE,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            config: PERF_COUNT_SW_DUMMY,
+            ..PerfEventAttr::default()
+        };
+
+        // perf_copy_attr's own checks.
+        let past_max = PerfEventAttr {
+            sample_type: PERF_SAMPLE_MAX,
+            ..attr
+        };
+        if open(&past_max, 0, -1, -1, 0) != Some(EINVAL) {
+            return Err("a sample_type bit past PERF_SAMPLE_MAX was not EINVAL");
+        }
+        let cgroup_sample = PerfEventAttr {
+            sample_type: PERF_SAMPLE_CGROUP,
+            ..attr
+        };
+        if open(&cgroup_sample, 0, -1, -1, 0) != Some(EINVAL) {
+            return Err("PERF_SAMPLE_CGROUP without a perf cgroup was not EINVAL");
+        }
+        let thread_only = PerfEventAttr {
+            flags: PERF_ATTR_FLAG_INHERIT_THREAD,
+            ..attr
+        };
+        if open(&thread_only, 0, -1, -1, 0) != Some(EINVAL) {
+            return Err("inherit_thread without inherit was not EINVAL");
+        }
+        let top_bit_period = PerfEventAttr {
+            sample_period_or_freq: 1 << 63,
+            sample_type: 1,
+            ..attr
+        };
+        if open(&top_bit_period, 0, -1, -1, 0) != Some(EINVAL) {
+            return Err("a sample period with bit 63 set was not EINVAL");
+        }
+        // The group fd before the task.
+        if open(&attr, 9999, -1, 9999, 0) != Some(EBADF) {
+            return Err("a bad group fd did not outrank a missing task");
+        }
+        // A cgroup event on a CPU: perf_cgroup_connect without
+        // CONFIG_CGROUP_PERF; the group fd still comes first.
+        if open(&attr, 0, 0, -1, PERF_FLAG_PID_CGROUP) != Some(EINVAL) {
+            return Err("a cgroup event was not EINVAL");
+        }
+        if open(&attr, 0, 0, 9999, PERF_FLAG_PID_CGROUP) != Some(EBADF) {
+            return Err("a cgroup event's bad group fd was not EBADF");
+        }
+
+        let probe_next = || -> Result<u32, &'static str> {
+            let fd = match open(&attr, 0, -1, -1, 0) {
+                Some(fd) if fd >= 0 => fd as u32,
+                _ => return Err("a valid perf_event_open failed"),
+            };
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            Ok(fd)
+        };
+        let next_before = probe_next()?;
+        let unsupported = PerfEventAttr {
+            type_: 0x7fff,
+            ..attr
+        };
+        if !matches!(open(&unsupported, 0, -1, -1, 0), Some(e) if e < 0 && e != EMFILE) {
+            return Err("an unknown PMU type was not refused");
+        }
+        if open(&attr, 9999, -1, -1, 0) != Some(ESRCH) {
+            return Err("a missing task was not ESRCH");
+        }
+        if probe_next()? != next_before {
+            return Err("a failed perf_event_open kept its descriptor");
+        }
+
+        // Out of descriptors: EMFILE before every lookup and event check, and
+        // after every attr check.
+        if !crate::handlers::__test_set_rlimit(FAKE_TASK, 7, next_before as u64, 4096) {
+            return Err("lower RLIMIT_NOFILE");
+        }
+        if open(&unsupported, 0, -1, -1, 0) != Some(EMFILE)
+            || open(&attr, 9999, -1, -1, 0) != Some(EMFILE)
+            || open(&attr, 0, -1, 9999, 0) != Some(EMFILE)
+            || open(&attr, 0, 9999, -1, 0) != Some(EMFILE)
+            || open(&attr, 0, 0, -1, PERF_FLAG_PID_CGROUP) != Some(EMFILE)
+            || open(&attr, -1, -1, -1, 0) != Some(EMFILE)
+        {
+            return Err("perf_event_open reported a later error before EMFILE");
+        }
+        if open(&past_max, 0, -1, -1, 0) != Some(EINVAL)
+            || open(&attr, 0, -1, -1, 1 << 30) != Some(EINVAL)
+            || open(&attr, 0, -1, -1, PERF_FLAG_PID_CGROUP) != Some(EINVAL)
+        {
+            return Err("perf_event_open reported EMFILE before an attr error");
+        }
+        if open(&attr, 0, -1, -1, 0) != Some(EMFILE) {
+            return Err("a valid perf_event_open past RLIMIT_NOFILE was not EMFILE");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_event_open_error_order);
 
 /// Seven software events count for real; two still do not.
 ///

@@ -528,6 +528,8 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                         inode: file.ino(),
                         pathname: Some(alloc::string::String::from(name)),
                         writable: false,
+                        // `execve` refused an interpreter on a noexec path.
+                        noexec: false,
                         _mount: interp_mount.take(),
                     });
                     // SAFETY: Live AS, well-separated `interp_bias`

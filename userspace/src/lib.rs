@@ -290,6 +290,9 @@ pub fn drop_mapped_file_address_space(address_space_id: u64) {
     // mapped here, so their owners, retired above, gave it back already;
     // this drops the count itself.
     locked_vm::drop_mm(address_space_id);
+    // So does `mm->context.perf_rdpmc_allowed`; the same owners gave back
+    // their counts with their mappings.
+    perf_event::address_space_dropped(address_space_id);
 }
 
 /// Clone file/device VMA ownership while memory still holds the parent's fork

@@ -208,6 +208,12 @@ pub fn all_address_spaces() -> Vec<Arc<AddressSpace>>;
 // under that cell's lock. `address_space_of_live` = queued, else running.
 pub fn address_space_of_running(id: TaskId) -> Option<Arc<AddressSpace>>;
 pub fn address_space_of_live(id: TaskId) -> Option<Arc<AddressSpace>>;
+/// `AddressSpace::identity` of the address space published in `cpu`'s
+/// active-AS cell (0: none), without its lock (Linux
+/// `cpu_tlbstate.loaded_mm`). Every guard of the cell stores it before the
+/// lock is released, so it changes only with the cell, and before any
+/// switch hook that runs for the published address space.
+pub fn active_user_as_identity(cpu: usize) -> u64;
 pub fn set_user_perf_switch_hook(hook: fn(task: u64, running: bool));
 pub unsafe fn set_current_user_context(context: *mut ());
 pub fn current_user_context() -> *mut ();

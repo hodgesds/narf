@@ -2036,7 +2036,9 @@ invalidated by one namespace's unmount is re-crossed by the others
 through the consult rather than by identity.
 
 `FsInstance::magic` is Linux's `sb->s_magic`, which `statfs` reports as
-`f_type`. The `super_magic` module holds Linux's values and `for_fs_type`,
+`f_type`. `super_magic::sb_noexec(magic)` is whether Linux marks that
+superblock `SB_I_NOEXEC` (procfs, sysfs, cgroup v1 and v2, mqueue), which
+`path_noexec` treats as a `noexec` mount. The `super_magic` module holds Linux's values and `for_fs_type`,
 the default, which maps a type name `name()` reports to its magic (NARF's
 `fat12`/`fat16`/`fat32` are `MSDOS_SUPER_MAGIC`; an unknown name is one of
 NARF's in-memory trees, `TMPFS_MAGIC`). A bind and a file bind answer
@@ -2412,6 +2414,9 @@ what the target had.
 
 ```rust
 pub struct SuperActive; // one per superblock, shared through Arc
+impl SuperActive {
+    pub fn sb_noexec(&self) -> bool; // SB_I_NOEXEC: super_magic::sb_noexec(fs.magic())
+}
 pub async fn sync_filesystem(fs: &Arc<dyn FsInstance>) -> Result<(), FsError>;
 pub async fn flush_deactivations();
 ```

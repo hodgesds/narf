@@ -1300,7 +1300,14 @@ pub fn dbg_park_census(tag: &str) {
                                 narf_filesystem::FileType::Dir => "dir",
                                 narf_filesystem::FileType::Symlink => "lnk",
                             };
-                            (k, e.ops.poll_readiness())
+                            // The cell's level where there is one: a
+                            // provider's poll may consume (perf's
+                            // `rb->poll`) or sleep (its `mmap_mutex`).
+                            let ready = e
+                                .ops
+                                .readiness()
+                                .map_or_else(|| e.ops.poll_readiness(), |cell| cell.mask());
+                            (k, ready)
                         })
                     })
                     .flatten()

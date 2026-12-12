@@ -603,6 +603,27 @@ requires a writable one (`EACCES` otherwise). Once admitted, the VMA retains
 that exact `FileOps` reference across descriptor close/reuse; lazy demand
 faults load its pages without re-running path DAC or substituting a reused fd.
 
+The checks follow `ksys_mmap_pgoff` and `do_mmap`: the offset, the
+descriptor and `MAP_HUGETLB`; the zero length; `READ_IMPLIES_EXEC`; the
+length's rounding; `get_unmapped_area` (the fixed address's range,
+alignment, floor and `MAP_FIXED_NOREPLACE`, or a free gap); `MAP_LOCKED`'s
+privilege and the lock limit (`mlock_future_ok`, `EAGAIN`); the mapping
+type (`EINVAL`; an anonymous mapping has no `MAP_SHARED_VALIDATE`); for a
+file, `MAP_SHARED_VALIDATE` with a flag outside `LEGACY_MAP_MASK`
+(`EOPNOTSUPP`; `MAP_SHARED` drops such flags), the access mode (`EACCES`),
+`path_noexec` with `PROT_EXEC` (`EPERM`), and `MAP_GROWSDOWN` (`EINVAL`,
+also for a shared anonymous mapping); then what the file refuses
+(`FileOps::validate_mmap`: memfd seals, a driver's own checks), a sealed
+range under a destructive `MAP_FIXED` (`EPERM`), and a cut of an
+unsplittable mapping (`EINVAL`). `path_noexec` holds for an `anon_inodefs`
+file (`FileOps::anon_name`, perf events among them), a `memfd_secret`
+file, a file on a superblock Linux marks `SB_I_NOEXEC` (procfs, sysfs,
+cgroupfs, mqueue: `SuperActive::sb_noexec`), and a file opened through a
+`noexec` mount. It also clears the mapping's `VM_MAYEXEC`
+(`MappingProvenance::noexec`): `mprotect` refuses `PROT_EXEC` on it with
+`EACCES`, and `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to a range holding
+such a mapping.
+
 File/device mapping publication holds the address-space transaction and that
 address space's owner bucket while it atomically retires overlapping owners
 and registers the new external owner. A `FILE_DEMAND` fault that observes
@@ -2566,8 +2587,22 @@ new event's records to the ring of the event `group_fd` names, as
 `PERF_EVENT_IOC_SET_OUTPUT` would before the fd exists (its refusals are
 `EINVAL`), and `PERF_FLAG_FD_NO_GROUP` keeps the new event out of that
 event's group; `group_fd` must still be a perf event (`EBADF`).
-`PERF_FLAG_PID_CGROUP` is `EOPNOTSUPP`. A member must inherit as its leader
-does (`EINVAL`). No NARF PMU has an AUX area: `aux_output` and
+NARF has no perf cgroup, so it answers as Linux built without
+`CONFIG_CGROUP_PERF`: `PERF_FLAG_PID_CGROUP` with `pid` or `cpu` -1 is
+`EINVAL` among the attr checks, and otherwise `EINVAL` where
+`perf_cgroup_connect` runs; `PERF_SAMPLE_CGROUP` is `EINVAL`. A member must
+inherit as its leader does (`EINVAL`).
+
+Errors come in Linux's order. First what `perf_copy_attr` and the syscall
+check on the attr alone (size, reserved words, `sample_type` past
+`PERF_SAMPLE_MAX`, `read_format`, the user registers and stack, the weight
+union, `inherit_thread` without `inherit`, `remove_on_exec` with
+`enable_on_exec`, `sigtrap` without `remove_on_exec`, the sample rate, a
+period with bit 63 set). Then the descriptor is reserved
+(`get_unused_fd_flags`, `EMFILE`), and the open installs at that number;
+every later failure gives it back. Then the group fd (`EBADF`), the task
+(`ESRCH`), a leader that inherits differently, the CPU, `sigtrap` without a
+task, and what the event's PMU refuses (`perf_event_alloc`). No NARF PMU has an AUX area: `aux_output` and
 `aux_start_paused` are `EOPNOTSUPP` (`perf_event_alloc` without
 `PERF_PMU_CAP_AUX_OUTPUT`/`AUX_PAUSE`), and `aux_sample_size`, `aux_pause`
 and `aux_resume` find no AUX event to use (`perf_get_aux_event`, `EINVAL`);
@@ -2638,11 +2673,17 @@ space's `pinned_vm` the rest, shown as `/proc/<pid>/status` `VmPin:`. While
 `kernel.perf_event_paranoid > -1`, a caller without `CAP_IPC_LOCK` whose
 `pinned_vm` would pass `RLIMIT_MEMLOCK` gets `EPERM` and nothing is charged.
 Admission and charge are one step under one lock. `mmap` of an event,
-`PERF_EVENT_IOC_SET_OUTPUT` on both of its events, and the close of the
+`PERF_EVENT_IOC_SET_OUTPUT` on both of its events, `poll` (`perf_poll`
+reads `event->rb` and takes `rb->poll` under it) and the close of the
 ring's last mapping hold the event's `mmap_mutex` (a sleeping lock, Linux
 `event->mmap_mutex`). That close runs under the VMA transaction's spinlock,
-where nothing may sleep, so it only tries the mutex; when it is held, the
-holder takes the ring off before it lets go. A later `mmap` of
+or wherever an address space's last reference drops, where nothing may
+sleep, so it only tries the mutex; when it is held, the holder takes the
+ring off before it lets go, as Linux's close waits for the mutex and then
+takes it off. Until then the ring is still the event's: a `poll` that
+holds the mutex finds it, as Linux's does while that close waits. The
+readiness level that wakeups publish without the mutex counts such a ring
+as gone. A later `mmap` of
 the event maps the same ring: the same size or `EINVAL`, and no charge (Linux
 since v6.14 charges every repeat again but gives back once; NARF keeps the
 pre-v6.14 behaviour). An event sent to another's ring with
@@ -2668,28 +2709,69 @@ and leaves it whole (see "Unsplittable mappings" in §3.2).
 
 The ring's first page is Linux's `struct perf_event_mmap_page`. A new ring
 gets `cap_bit0_is_deprecated` and `size` = 96 (`perf_event_init_userpage`);
-the page is rewritten under its `lock` sequence at enable, disable, reset,
+every rewrite carries the clock perf keeps its times in (`local_clock`), as
+`arch_perf_update_userpage` does once the counter is calibrated:
+`cap_user_time`, `time_mult` / `time_shift` (the counter's scale, a shift
+past 31 halved down as Linux does), `time_zero` (the clock at counter value
+0, `cap_user_time_zero`; on x86 not for an event with `use_clockid`), and
+`time_offset` = `time_zero` less the moment `time_enabled` / `time_running`
+were taken; on aarch64 also `cap_user_time_short` with `time_cycles` (the
+counter value where the clock is 0) and an all-ones `time_mask`. The page is
+rewritten under its `lock` sequence when context time starts for a mapped
+event (`event_update_userpage`: the task context switching in, whether or
+not the event's counter goes on), at enable, disable, reset,
 `mmap`, and whenever the event's counter goes on or off a CPU (Linux
 `x86_pmu_start` / `x86_pmu_del`), with the event's scheduling lock held so
 that no switch comes between the page and the counter it names. On x86_64 a
-core-PMU event has Linux's `PERF_EVENT_FLAG_USER_READ_CNT` (`attr_rdpmc` is
-Linux's default 1, and NARF has no PEBS): its page has `cap_user_rdpmc`,
+core-PMU event opened while the core PMU's `rdpmc` attribute is not 0 has
+Linux's `PERF_EVENT_FLAG_USER_READ_CNT`, decided once at open as
+`x86_pmu_event_init` does (NARF has no PEBS): its page has `cap_user_rdpmc`,
 `pmc_width` is the counter width (`x86_pmu.cntval_bits`, on every page), and
 while a counting event is ACTIVE, `index` is its `RDPMC` index plus one and
 `offset` is the folded count less the counter's raw value at its last fold
 (`event->count - hw.prev_count`); otherwise `index` is 0 and `offset` the
-count. Each `mmap` of such a ring is one VMA owner (`perf_mmap.rs`
+count. A topdown metric event's `index` is `INTEL_PMC_FIXED_RDPMC_METRICS`
+(bit 29) plus one with `offset` its count, and a topdown slots event's is
+fixed counter 3's with `offset` its count less the slots value its group
+saved (Linux sets no `prev_count` for either). A sampling event's page names
+no counter: NARF reloads it in the PMI without the page update
+`x86_perf_event_set_period` makes there. Each `mmap` of such a ring is one VMA owner (`perf_mmap.rs`
 `VmaRef`) whose making is `pmu->event_mapped` and whose drop, once its last
 piece is unmapped, is `pmu->event_unmapped` (`perf_rdpmc.rs`): they count
 the mapping address space's `perf_rdpmc_allowed`, and while that is not
 zero a CPU running the address space has CR4.PCE set, so user `RDPMC` reads
-the counter instead of faulting. On the 0 -> 1 change every other CPU whose
-running task is in the address space is interrupted to set it, on 1 -> 0
-every CPU that set it to clear it, and the switch hook decides again at
-every task switch (Linux `cr4_update_pce_mm` in `switch_mm_irqs_off`), as
-does `execve` once the new address space is live; setting PCE for an
-address space new to the CPU first zeroes the counters other events left
-there (`perf_clear_dirty_counters`). arm64 offers no user counter access
+the counter instead of faulting. The counts live in an RCU-published table
+sorted by address-space identity, each count an atomic shared by every
+version of the table; an entry goes when its address space is dropped.
+The switch hook reads the identity the scheduler publishes for the CPU's
+active address space (`narf_scheduler::active_user_as_identity`) and
+decides again only when it differs from the one the CPU last decided for
+(Linux `cr4_update_pce_mm` in `switch_mm_irqs_off`, which runs only when
+`prev != next`), as does `execve` for the new address space; a decision
+takes no lock. On a 0 -> 1 or 1 -> 0 change every CPU that has the address
+space published or last decided for it (`mm_cpumask`) is interrupted to
+decide again, and the change waits for each, so no CPU keeps PCE for an
+address space whose count is zero; the first count anywhere going up asks
+every CPU, since a switch with no count anywhere decides nothing. Setting
+PCE first zeroes the counters other events left (`perf_clear_dirty_counters`).
+While any count is held the switch hook stays on after the last event
+closes.
+
+Each core PMU's sysfs directory (`cpu`, or `cpu_core` and `cpu_atom`) has
+Linux's `rdpmc` attribute, mode 0600, which the filesystem crate serves
+through hooks userspace installs (`narf_filesystem::install_perf_rdpmc_hooks`,
+`set_attr_rdpmc` / `get_attr_rdpmc`): reading gives the mode and a newline;
+writing parses with `kstrtoul` base 0 (`EINVAL` for junk, `ERANGE` past 64
+bits) and refuses a value above 2 with `EINVAL`. 0 never allows `RDPMC`, 1
+allows it to an address space holding a mapped user-readable event, 2
+always; a change makes every CPU decide again. Events opened after a write
+of 0 have no `cap_user_rdpmc`; events opened before keep it. Where the
+counter can refuse user `RDPMC` by itself (Intel with
+`CPUID.(7,1):EAX[8]` and `CPUID.(0x23,0):EBX[2]`), a counter is put on with
+`RDPMC_USER_DISABLE` (event select bit 37, or bit 33 of the fixed counter's
+`IA32_FIXED_CTR_CTRL` field) unless the mode is 2, or the mode is 1 and the
+event belongs to a task (`intel_pmu_update_rdpmc_user_disable`). arm64
+offers no user counter access
 (`perf_user_access` is 0 and NARF has no such sysctl).
 
 On x86_64, sampled hardware events arm the owned GP counter for
@@ -2719,7 +2801,11 @@ system-wide hardware event.
 Committed exec, comm-change, fork/clone-process, mmap, and thread-exit paths
 emit Linux `PERF_RECORD_COMM`, `MMAP`/`MMAP2`, `FORK`, and `EXIT` records as
 `perf_iterate_sb` sends them: to the CPU-wide events of the CPU the record is
-made on and to the current task's events whose CPU is -1 or that CPU. `FORK`
+made on and to the current task's events whose CPU is -1 or that CPU, each
+only while its state is at least INACTIVE (`perf_iterate_ctx`): enabled, and
+not a pinned group in ERROR. `execve` enables its `enable_on_exec` events
+and removes its `remove_on_exec` ones before it makes the COMM and MMAP
+records (`perf_event_exec`). `FORK`
 and `EXIT` (one per exiting thread) go to every event that asked for COMM,
 MMAP, MMAP2, MMAP_DATA or TASK records (`perf_event_task_match`).
 Variable records are eight-byte aligned;
@@ -3084,7 +3170,11 @@ which the address space takes inside each change, so it holds
 a SysV mapping transaction and before the VMA transaction) from its check to
 its last change; every publication of a `no_split` row (an `mmap` of a file
 whose `mmap_vm_flags` set it) and every `mremap` that may move one take that
-lock around their VMA transaction.
+lock around their VMA transaction. A destructive `MAP_FIXED` holds the
+address space's SysV mapping transaction, a spinlock, only around its
+publication and the SysV attachment punch it commits, never while its backing
+is prepared (`mmap_shared_backing` may sleep: perf's takes the event's
+`mmap_mutex`; a huge backing is allocated and zeroed).
 
 Memory's fork hook withholds a `dont_copy` owner row, and with it the
 mapping's lifetime owner, from the child and records the range. Every `clone_for_fork` caller that publishes a child

@@ -34,6 +34,45 @@ fn try_raw_region_backing(
     Ok(backing)
 }
 
+/// Linux `path_noexec(&file->f_path)` for the file `fd` names: its mount is
+/// `noexec` (`MNT_NOEXEC`), or its superblock is (`SB_I_NOEXEC`). An
+/// `anon_inodefs` file (perf events, eventfd, io_uring, bpf maps) and a
+/// `memfd_secret` file are on such a superblock. A file opened by path is on
+/// the superblock its description holds ([`narf_filesystem::SuperActive`])
+/// and the mount it was opened through (`FileName::mount_id`); a mount no
+/// longer in the namespace is looked up by the file's path instead.
+fn mmap_path_noexec(ops: &dyn narf_filesystem::FileOps, fd: i32) -> bool {
+    if ops.anon_name().is_some() || ops.internal_name().as_deref() == Some("secretmem") {
+        return true;
+    }
+    let Some(description) = fd::with_table(current_task_id(), |table| table.description(fd as u32))
+        .flatten()
+    else {
+        return false;
+    };
+    if description
+        .mount_reference()
+        .is_some_and(|mount| mount.sb_noexec())
+    {
+        return true;
+    }
+    if !narf_filesystem::any_restricted_mounts() {
+        return false;
+    }
+    let Some(name) = description.name() else {
+        return false;
+    };
+    let mount_flags = name
+        .mount_id
+        .and_then(|id| match current_mount_namespace() {
+            Some(ns) => ns.mount_by_id(id),
+            None => narf_filesystem::registry().mount_by_id(id),
+        })
+        .map(|link| link.flags)
+        .or_else(|| name.path.starts_with('/').then(|| current_mount_flags_at(&name.path)));
+    mount_flags.is_some_and(|flags| flags & narf_filesystem::mnt_flags::NOEXEC != 0)
+}
+
 /// The lowest address a user `MAP_FIXED` (or `MREMAP_FIXED`) may name in
 /// `as_ref`: Linux's default `vm.mmap_min_addr` (64 KiB) in both layouts —
 /// `USER_FIXED_FLOOR` in a 64-bit one, `COMPAT32_MMAP_MIN_ADDR` in an IA-32
@@ -202,11 +241,21 @@ pub(crate) fn load_file_demand_page(
 
 /// Read `len` bytes of an fd starting at `offset` into a fresh buffer,
 /// zero-padding past EOF (the BSS tail of a file-backed segment).
+/// The SysV side of a destructive `MAP_FIXED`: the address space's SysV
+/// mapping transaction, and whose attachments a replacement punches.
+struct FixedShm {
+    as_key: u64,
+    lpid: u64,
+    transaction: Arc<narf_lib::sync::IrqSafeSpinLock<()>>,
+}
+
 /// Whether a destructive `MAP_FIXED` publication must ask `may_split` again
-/// under its VMA transaction, and where a refusal is recorded.
+/// under its VMA transaction, and where a refusal is recorded; and, for one,
+/// the SysV attachment index its publication changes.
 struct SplitCheck<'a> {
     destructive_fixed: bool,
     refused: &'a core::cell::Cell<bool>,
+    fixed_shm: Option<&'a FixedShm>,
 }
 
 /// Publish the mapping of `[base, base + len)` with `publish` under the VMA
@@ -215,23 +264,52 @@ struct SplitCheck<'a> {
 /// `EINVAL` (`check.refused`) if a CLONE_VM sibling mapped or moved one into
 /// the range's ends since the first check. On success the range's policies
 /// go, as the replaced VMAs' policies went with them and a new VMA has none.
+///
+/// The locks go in their documented order (`with_unsplittable_lock`): a
+/// destructive `MAP_FIXED`'s SysV mapping transaction, then, for a mapping
+/// that refuses splits (`no_split`), the unsplittable lock, then the VMA
+/// transaction. The SysV transaction is a spinlock, so it is taken here,
+/// around the publication and the SysV punch it commits, and never across
+/// the backing's preparation: a driver's `mmap_shared_backing` may sleep
+/// (perf's takes its `mmap_mutex`), and a huge backing is allocated and
+/// zeroed.
 fn publish_in_transaction<T>(
     as_ref: &AddressSpace,
     base: u64,
     len: u64,
     check: &SplitCheck<'_>,
+    no_split: bool,
     publish: impl FnOnce() -> Result<T, narf_memory::AddressSpaceError>,
 ) -> Result<T, narf_memory::AddressSpaceError> {
     let id = as_ref.identity();
-    as_ref.with_vma_transaction(|| {
-        if check.destructive_fixed && crate::mapped_file::split_refused(id, base, base + len) {
-            check.refused.set(true);
-            return Err(narf_memory::AddressSpaceError::Overlap);
+    let held = check.fixed_shm.map(|shm| shm.transaction.lock());
+    let transaction = || {
+        as_ref.with_vma_transaction(|| {
+            if check.destructive_fixed && crate::mapped_file::split_refused(id, base, base + len)
+            {
+                check.refused.set(true);
+                return Err(narf_memory::AddressSpaceError::Overlap);
+            }
+            let published = publish()?;
+            drop_mbind_range(id, base, len);
+            Ok(published)
+        })
+    };
+    let published = if no_split {
+        crate::mapped_file::with_unsplittable_lock(id, transaction)
+    } else {
+        transaction()
+    };
+    // `mapped_file::publish_current_mapping` (or the unowned helper) updated
+    // the file owner table under the VMA transaction; the independent SysV
+    // attachment index follows before the SysV transaction is let go.
+    if published.is_ok() {
+        if let Some(shm) = check.fixed_shm {
+            shm_record_fixed_punch(shm.as_key, base, base + len, shm.lpid);
         }
-        let published = publish()?;
-        drop_mbind_range(id, base, len);
-        Ok(published)
-    })
+    }
+    drop(held);
+    published
 }
 
 pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
@@ -260,6 +338,25 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     const MAP_FIXED_NOREPLACE: u32 = 0x0010_0000;
     const MAP_HUGE_SHIFT: u32 = 26;
     const MAP_HUGE_MASK: u32 = 0x3f;
+    const MAP_GROWSDOWN: u32 = 0x0100;
+    // include/linux/mman.h LEGACY_MAP_MASK: MAP_SHARED, MAP_PRIVATE,
+    // MAP_FIXED, MAP_ANONYMOUS, MAP_DENYWRITE, MAP_EXECUTABLE,
+    // MAP_UNINITIALIZED, MAP_GROWSDOWN, MAP_LOCKED, MAP_NORESERVE,
+    // MAP_POPULATE, MAP_NONBLOCK, MAP_STACK and MAP_HUGETLB.
+    const LEGACY_MAP_MASK: u32 = 0x01
+        | 0x02
+        | MAP_FIXED
+        | MAP_ANONYMOUS
+        | 0x0800
+        | 0x1000
+        | 0x0400_0000
+        | MAP_GROWSDOWN
+        | MAP_LOCKED
+        | 0x4000
+        | MAP_POPULATE
+        | MAP_NONBLOCK
+        | 0x0002_0000
+        | MAP_HUGETLB;
     // do_mmap: "force arch specific MAP_FIXED handling in get_unmapped_area".
     // MAP_FIXED_NOREPLACE is MAP_FIXED plus "fail instead of replacing"; used
     // to be ignored outright here, so a loader asking for an exact base got a
@@ -290,18 +387,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    // `mm/vma.c`: a MAP_FIXED that would replace a sealed mapping is -EPERM.
-    // Only the DESTRUCTIVE form — MAP_FIXED_NOREPLACE fails with -EEXIST on
-    // its own and never replaces anything, so it has nothing to defeat.
-    // This is the arm sealing exists for: "Modifying a VMA via
-    // mmap(MAP_FIXED)" is listed alongside munmap and mremap as an operation
-    // that can put different contents at an address the caller trusted.
-    if destructive_fixed
-        && handler_sys_mseal::range_is_sealed(as_ref.identity(), args.arg0, args.arg1)
-    {
-        ctx.set_return(errno_ret(EPERM));
-        return;
-    }
     // ksys_mmap_pgoff resolves a non-anonymous fd before huge-flag and
     // do_mmap length/address validation. Thus EBADF wins over a zero length or
     // malformed MAP_FIXED address (but not over the arch offset check above).
@@ -380,6 +465,39 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
+    // `path_noexec(&file->f_path)`, decided once for the mapping: it refuses
+    // `PROT_EXEC` below and clears the mapping's `VM_MAYEXEC`.
+    let noexec = file
+        .as_ref()
+        .is_some_and(|(ops, _)| mmap_path_noexec(&**ops, fd));
+    // `mm/mmap.c::do_mmap`:
+    //
+    // ```text
+    // /*
+    //  * Does the application expect PROT_READ to imply PROT_EXEC?
+    //  *
+    //  * (the exception is when the underlying filesystem is noexec
+    //  *  mounted, in which case we don't add PROT_EXEC.)
+    //  */
+    // if ((prot & PROT_READ) && (current->personality & READ_IMPLIES_EXEC))
+    //         if (!(file && path_noexec(&file->f_path)))
+    //                 prot |= PROT_EXEC;
+    // ```
+    //
+    // The personality flag was stored nowhere and consulted nowhere, so a
+    // task that asked for it got W^X-style protections anyway — and the
+    // ancient toolchains that need it (a missing PT_GNU_STACK, trampolines on
+    // the stack) fault instead of running. The noexec exception is kept: it is
+    // what stops this flag from turning every readable mapping of a
+    // non-executable object into an EPERM. A driver that never admits
+    // `PROT_EXEC` (`mmap_max_prot`, NARF's `VM_MAYEXEC` cleared by the
+    // driver) gets none either, rather than an EACCES from it.
+    let file_allows_exec = file.as_ref().is_none_or(|(ops, _)| {
+        !noexec && ops.mmap_max_prot(offset) & PROT_EXEC != 0
+    });
+    if prot & PROT_READ != 0 && current_personality() & READ_IMPLIES_EXEC != 0 && file_allows_exec {
+        prot |= PROT_EXEC;
+    }
     let len = match args.arg1.checked_add(page_size - 1) {
         Some(v) => v & !(page_size - 1),
         None => {
@@ -387,27 +505,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-
-    // Whether the backing object would allow an execute mapping at all —
-    // NARF's `path_noexec` (see the READ_IMPLIES_EXEC block below). Anonymous
-    // memory always would.
-    let mut file_allows_exec = true;
-    if let Some((ops, _)) = file.as_ref() {
-        file_allows_exec = ops.mmap_max_prot(offset) & PROT_EXEC != 0;
-        match ops.validate_mmap(offset, len as usize, prot, flags) {
-            Ok(adjusted) => {
-                if adjusted & 7 & !ops.mmap_max_prot(offset) != 0 {
-                    ctx.set_return(errno_ret(EACCES));
-                    return;
-                }
-                prot = adjusted;
-            }
-            Err(error) => {
-                ctx.set_return(errno_ret(copy_fs_errno(error)));
-                return;
-            }
-        }
-    }
 
     // do_mmap's `if ((pgoff + (len >> PAGE_SHIFT)) < pgoff) return -EOVERFLOW;`
     // has no reachable counterpart on this entry point: both x86_64 and
@@ -478,10 +575,61 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             return;
         }
     }
+    let map_type = flags & MAP_TYPE;
+    // __get_unmapped_area for a mapping with no fixed address.
+    //
+    // Destructive MAP_FIXED replacement is deferred until the requested
+    // mapping's semantic, backing, and lock-limit checks pass.
+    let defer_private_anonymous_placement = !fixed
+        && anonymous
+        && map_type == MAP_PRIVATE
+        && huge_size.is_none()
+        && !(flags & MAP_POPULATE != 0
+            && flags & MAP_NONBLOCK == 0
+            && (prot & 0b111) != 0);
+    // The ordinary lazy private-anonymous path selects and publishes a
+    // reusable Linux-style VMA gap atomically after its fallible backing
+    // metadata has been prepared. Every other no-hint mapping (file, shared,
+    // device, huge) prepares its backing for an exact base first, so it takes
+    // `get_unmapped_area`'s answer now and holds it until this call returns:
+    // published by then, or given back on any failure. The only ENOMEM is
+    // Linux's — no free gap of `len` in the window — however much the process
+    // mapped and unmapped before.
+    let placement = if fixed || defer_private_anonymous_placement {
+        None
+    } else {
+        match as_ref.place_mmap_va(len, page_size) {
+            Some(placement) => Some(placement),
+            None => {
+                ctx.set_return(errno_ret(ENOMEM));
+                return;
+            }
+        }
+    };
+    let mut base = match placement.as_ref() {
+        Some(placement) => placement.base(),
+        None if fixed => hint,
+        None => 0,
+    };
+
     let mlock_authority = current_mlock_authority();
     let explicit_lock = flags & MAP_LOCKED != 0;
     if explicit_lock && !can_do_mlock(mlock_authority) {
         ctx.set_return(errno_ret(EPERM));
+        return;
+    }
+    // `mlock_future_ok(mm, vm_flags & VM_LOCKED, len)`: MAP_LOCKED, or an
+    // `mlockall(MCL_FUTURE)` in `mm->def_flags`, past RLIMIT_MEMLOCK.
+    if as_ref
+        .check_locked_mapping_limit(
+            len,
+            explicit_lock,
+            mlock_authority.limit_bytes,
+            mlock_authority.bypass_limit,
+        )
+        .is_err()
+    {
+        ctx.set_return(errno_ret(EAGAIN));
         return;
     }
     // do_mmap's `switch (flags & MAP_TYPE)` — for both the file and the
@@ -506,13 +654,27 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // the failure would surface as memory never being reclaimed under
     // pressure, far from here. Implementing it means the reclaim path,
     // not this line.
-    let map_type = flags & MAP_TYPE;
-    if map_type != MAP_SHARED && map_type != MAP_PRIVATE && map_type != MAP_SHARED_VALIDATE {
+    //
+    // The anonymous arm has no MAP_SHARED_VALIDATE case, so an anonymous
+    // mapping of that type is EINVAL too.
+    let valid_type = match file {
+        Some(_) => matches!(map_type, MAP_SHARED | MAP_PRIVATE | MAP_SHARED_VALIDATE),
+        None => matches!(map_type, MAP_SHARED | MAP_PRIVATE),
+    };
+    if !valid_type {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
 
     if let Some((_, status_flags)) = file.as_ref() {
+        // `case MAP_SHARED_VALIDATE: if (flags & ~flags_mask) return
+        // -EOPNOTSUPP;`. MAP_SHARED drops what is not in LEGACY_MAP_MASK,
+        // and no NARF file has `FOP_MMAP_SYNC`. MAP_FIXED_NOREPLACE is not a
+        // legacy flag, so Linux refuses it here too.
+        if map_type == MAP_SHARED_VALIDATE && flags & !LEGACY_MAP_MASK != 0 {
+            ctx.set_return(errno_ret(EOPNOTSUPP));
+            return;
+        }
         let access_mode = *status_flags & crate::fd::O_ACCMODE;
         // Linux `do_mmap` first requires FMODE_WRITE for a shared writable
         // VMA, then falls through to require FMODE_READ for every file VMA.
@@ -528,6 +690,40 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         if access_mode != crate::fd::O_RDONLY && access_mode != crate::fd::O_RDWR {
             ctx.set_return(errno_ret(EACCES));
             return;
+        }
+        // "if (path_noexec(&file->f_path)) { if (vm_flags & VM_EXEC) return
+        // -EPERM; vm_flags &= ~VM_MAYEXEC; }"
+        if noexec && prot & PROT_EXEC != 0 {
+            ctx.set_return(errno_ret(EPERM));
+            return;
+        }
+        // "if (vm_flags & (VM_GROWSDOWN|VM_GROWSUP)) return -EINVAL;"
+        if flags & MAP_GROWSDOWN != 0 {
+            ctx.set_return(errno_ret(EINVAL));
+            return;
+        }
+    } else if map_type == MAP_SHARED && flags & MAP_GROWSDOWN != 0 {
+        // The anonymous `case MAP_SHARED`.
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+
+    // What the file itself refuses: `memfd_check_seals_mmap`, which follows
+    // the switch above, and a driver's own checks, which Linux makes in its
+    // `f_op->mmap` from `mmap_region`.
+    if let Some((ops, _)) = file.as_ref() {
+        match ops.validate_mmap(offset, len as usize, prot, flags) {
+            Ok(adjusted) => {
+                if adjusted & 7 & !ops.mmap_max_prot(offset) != 0 {
+                    ctx.set_return(errno_ret(EACCES));
+                    return;
+                }
+                prot = adjusted;
+            }
+            Err(error) => {
+                ctx.set_return(errno_ret(copy_fs_errno(error)));
+                return;
+            }
         }
     }
 
@@ -577,6 +773,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 })
                 .or_else(|| internal_file_path(&**ops)),
             writable: shared && fd_writable,
+            noexec,
             _mount: fd::with_table(current_task_id(), |table| table.description(fd as u32))
                 .flatten()
                 .and_then(|description| description.mount_reference()),
@@ -587,30 +784,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         .as_ref()
         .filter(|_| shared)
         .map(|(ops, _)| crate::mapped_file::SharedFutexIdentity::of(ops.as_ref()));
-
-    // `mm/mmap.c::do_mmap`:
-    //
-    // ```text
-    // /*
-    //  * Does the application expect PROT_READ to imply PROT_EXEC?
-    //  *
-    //  * (the exception is when the underlying filesystem is noexec
-    //  *  mounted, in which case we don't add PROT_EXEC.)
-    //  */
-    // if ((prot & PROT_READ) && (current->personality & READ_IMPLIES_EXEC))
-    //         if (!(file && path_noexec(&file->f_path)))
-    //                 prot |= PROT_EXEC;
-    // ```
-    //
-    // The personality flag was stored nowhere and consulted nowhere, so a
-    // task that asked for it got W^X-style protections anyway — and the
-    // ancient toolchains that need it (a missing PT_GNU_STACK, trampolines on
-    // the stack) fault instead of running. The noexec exception is kept: it is
-    // what stops this flag from turning every readable mapping of a
-    // non-executable object into an EACCES.
-    if prot & PROT_READ != 0 && current_personality() & READ_IMPLIES_EXEC != 0 && file_allows_exec {
-        prot |= PROT_EXEC;
-    }
 
     let pages = (len >> 12) as usize;
     let mut perms = perms_of_prot(prot);
@@ -627,59 +800,26 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         let lpid = task_to_pid_raw(task).unwrap_or(task);
         let as_key = shm_as_key(&as_ref);
         shm_register_as_owner(as_key, lpid);
-        (as_key, lpid, shm_mapping_transaction(as_key))
-    });
-    let _shm_guard = fixed_shm
-        .as_ref()
-        .map(|(_, _, transaction)| transaction.lock());
-
-    // Base selection. Destructive MAP_FIXED replacement is deferred until the
-    // requested mapping's semantic, backing, and lock-limit checks pass.
-    let defer_private_anonymous_placement = !fixed
-        && anonymous
-        && map_type == MAP_PRIVATE
-        && huge_size.is_none()
-        && !(flags & MAP_POPULATE != 0
-            && flags & MAP_NONBLOCK == 0
-            && (prot & 0b111) != 0);
-    // The ordinary lazy private-anonymous path selects and publishes a
-    // reusable Linux-style VMA gap atomically after its fallible backing
-    // metadata has been prepared. Every other no-hint mapping (file, shared,
-    // device, huge) prepares its backing for an exact base first, so it takes
-    // `get_unmapped_area`'s answer now and holds it until this call returns:
-    // published by then, or given back on any failure. The only ENOMEM is
-    // Linux's — no free gap of `len` in the window — however much the process
-    // mapped and unmapped before.
-    let placement = if fixed || defer_private_anonymous_placement {
-        None
-    } else {
-        match as_ref.place_mmap_va(len, page_size) {
-            Some(placement) => Some(placement),
-            None => {
-                ctx.set_return(errno_ret(ENOMEM));
-                return;
-            }
+        FixedShm {
+            as_key,
+            lpid,
+            transaction: shm_mapping_transaction(as_key),
         }
-    };
-    let mut base = match placement.as_ref() {
-        Some(placement) => placement.base(),
-        None if fixed => hint,
-        None => 0,
-    };
+    });
 
-    macro_rules! record_fixed_replacement_owner_committed {
-        () => {
-            if let Some((as_key, lpid, _)) = fixed_shm.as_ref() {
-                // `mapped_file::publish_current_mapping` updated the file
-                // owner table under the VMA transaction. Only the independent
-                // SysV attachment index remains to mirror here.
-                {
-                    shm_record_fixed_punch(*as_key, hint, hint + len, *lpid);
-                }
-            }
-        };
+    // `mm/vma.c`: a MAP_FIXED that would replace a sealed mapping is -EPERM
+    // (`vms_gather_munmap_vmas`, before it splits anything).
+    // Only the DESTRUCTIVE form — MAP_FIXED_NOREPLACE fails with -EEXIST on
+    // its own and never replaces anything, so it has nothing to defeat.
+    // This is the arm sealing exists for: "Modifying a VMA via
+    // mmap(MAP_FIXED)" is listed alongside munmap and mremap as an operation
+    // that can put different contents at an address the caller trusted.
+    if destructive_fixed
+        && handler_sys_mseal::range_is_sealed(as_ref.identity(), base, len)
+    {
+        ctx.set_return(errno_ret(EPERM));
+        return;
     }
-
     // `__mmap_region` → `vms_gather_munmap_vmas`: the mappings a destructive
     // MAP_FIXED replaces are split at its ends before the new mapping's
     // `f_op->mmap` runs, and a driver's `vm_ops->may_split` may refuse.
@@ -700,6 +840,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     let split_check = SplitCheck {
         destructive_fixed,
         refused: &refused_split,
+        fixed_shm: fixed_shm.as_ref(),
     };
     let publication_errno = |error: narf_memory::AddressSpaceError| {
         if refused_split.get() {
@@ -777,7 +918,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             }
         }
         let mut unpublished = Some(frames);
-        let mapped = publish_in_transaction(&as_ref, base, len, &split_check, || {
+        let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
             let frames = unpublished.take().unwrap_or_default();
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
@@ -812,10 +953,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             narf_memory::hugepage::free_hugepage(frame);
         }
         match mapped {
-            Ok(()) => {
-                record_fixed_replacement_owner_committed!();
-                ctx.set_return(SyscallReturn::ok(base));
-            }
+            Ok(()) => ctx.set_return(SyscallReturn::ok(base)),
             Err(error) => ctx.set_return(errno_ret(publication_errno(error))),
         }
         return;
@@ -872,7 +1010,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         .with_memory_type(memory_type),
                     phys,
                 };
-                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, || {
+                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
                     narf_memory::with_address_space_shared_mapping_transaction(
                         as_ref.identity(),
                         || {
@@ -943,7 +1081,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     ctx.set_return(errno_ret(publication_errno(error)));
                     return;
                 }
-                record_fixed_replacement_owner_committed!();
                 crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
                 ctx.set_return(SyscallReturn::ok(base));
                 return;
@@ -1022,7 +1159,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         .with_memory_type(memory_type),
                     phys,
                 };
-                let publish = || publish_in_transaction(&as_ref, base, len, &split_check, || {
+                // A mapping that refuses splits holds the lock `mprotect`
+                // checks for them under (`with_unsplittable_lock`).
+                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, vm_flags.no_split, || {
                     narf_memory::with_address_space_shared_mapping_transaction(
                         as_ref.identity(),
                         || {
@@ -1087,18 +1226,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         },
                     )
                 });
-                // A mapping that refuses splits holds the lock `mprotect`
-                // checks for them under (`with_unsplittable_lock`).
-                let mapped = if vm_flags.no_split {
-                    crate::mapped_file::with_unsplittable_lock(as_ref.identity(), publish)
-                } else {
-                    publish()
-                };
                 if let Err(error) = mapped {
                     ctx.set_return(errno_ret(publication_errno(error)));
                     return;
                 }
-                record_fixed_replacement_owner_committed!();
                 crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
                 ctx.set_return(SyscallReturn::ok(base));
                 return;
@@ -1149,7 +1280,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         backing
                     },
                 };
-                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, || {
+                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
                     narf_memory::with_address_space_shared_mapping_transaction(
                         as_ref.identity(),
                         || {
@@ -1200,7 +1331,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     ctx.set_return(errno_ret(publication_errno(error)));
                     return;
                 }
-                record_fixed_replacement_owner_committed!();
                 // No `materialize` call: every slot is unbacked, so it would
                 // install nothing. The PTEs arrive one demand fault at a time.
                 //
@@ -1246,18 +1376,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         None
     };
 
-    if as_ref
-        .check_locked_mapping_limit(
-            len,
-            explicit_lock,
-            mlock_authority.limit_bytes,
-            mlock_authority.bypass_limit,
-        )
-        .is_err()
-    {
-        ctx.set_return(errno_ret(EAGAIN));
-        return;
-    }
     let shared_file_fallback = !anonymous && flags & MAP_SHARED != 0;
     let private_file_fallback = !anonymous && map_type == MAP_PRIVATE;
     // Linux generic_file_mmap installs fault operations and obtains a
@@ -1488,7 +1606,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         let futex_identity = Some(futex_identity.unwrap_or_else(|| {
             crate::mapped_file::SharedFutexIdentity::of(ops.as_ref())
         }));
-        publish_in_transaction(&as_ref, base, len, &split_check, || {
+        publish_in_transaction(&as_ref, base, len, &split_check, false, || {
             narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {
                 crate::mapped_file::publish_current_mapping(
                     as_ref.identity(),
@@ -1558,7 +1676,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         })
         .map(|_| ())
     } else if let Some(ops) = private_file_ops.as_ref() {
-        publish_in_transaction(&as_ref, base, len, &split_check, || {
+        publish_in_transaction(&as_ref, base, len, &split_check, false, || {
                 crate::mapped_file::publish_current_mapping(
                     as_ref.identity(),
                     crate::mapped_file::MappingOwnerRegistration {
@@ -1625,7 +1743,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             })
             .map(|_| ())
     } else if fixed {
-        publish_in_transaction(&as_ref, base, len, &split_check, || {
+        publish_in_transaction(&as_ref, base, len, &split_check, false, || {
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
                 base,
@@ -1769,14 +1887,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // page-aligned range remains registered.
         let _ = unsafe { as_ref.materialize_range(VirtAddr::new(base), len) };
     }
-    if shared_file_ops.is_some() || private_file_ops.is_some() {
-        record_fixed_replacement_owner_committed!();
-    } else if fixed {
-        // The unowned publication helper already retired overlapping mapped
-        // file owners under the VMA transaction.
-        record_fixed_replacement_owner_committed!();
-    }
-
     crate::perf_event::on_mmap(
         current_task_id(),
         if anonymous { -1 } else { fd },
@@ -1967,6 +2077,22 @@ mod tests {
             arg4: u64::MAX,
             ..SyscallArgs::default()
         });
+        // The anonymous arm of do_mmap's switch has no MAP_SHARED_VALIDATE
+        // case, and its MAP_SHARED case refuses MAP_GROWSDOWN.
+        let anonymous_shared_validate = mmap_errno(SyscallArgs {
+            arg1: 0x1000,
+            arg2: 3,
+            arg3: 0x23, // MAP_SHARED_VALIDATE | MAP_ANONYMOUS
+            arg4: u64::MAX,
+            ..SyscallArgs::default()
+        });
+        let anonymous_shared_growsdown = mmap_errno(SyscallArgs {
+            arg1: 0x1000,
+            arg2: 3,
+            arg3: 0x121, // MAP_SHARED | MAP_ANONYMOUS | MAP_GROWSDOWN
+            arg4: u64::MAX,
+            ..SyscallArgs::default()
+        });
         *USER_AS.lock() = None;
 
         if unaligned_offset != Some(22)
@@ -1974,6 +2100,8 @@ mod tests {
             || zero_len_precedes_fixed_alignment != Some(22)
             || unaligned_fixed != Some(22)
             || below_security_floor != Some(1)
+            || anonymous_shared_validate != Some(22)
+            || anonymous_shared_growsdown != Some(22)
         {
             return TestResult::Fail("mmap validation errno/order diverged from Linux");
         }
@@ -2078,6 +2206,263 @@ mod tests {
     kernel_test_in!(
         "userspace",
         smoke_mmap_enforces_file_description_access_mode
+    );
+
+    /// A file on an `SB_I_NOEXEC` superblock, as every `anon_inodefs` file is.
+    struct NoexecFile;
+
+    impl FileOps for NoexecFile {
+        fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async move {
+                buf.fill(0);
+                Ok(buf.len())
+            })
+        }
+
+        fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async move { Ok(buf.len()) })
+        }
+
+        fn stat(&self) -> Stat {
+            Stat {
+                size: 4096,
+                blocks: 8,
+                mode: Mode::FILE_RW,
+                mtime_cycles: 0,
+            }
+        }
+
+        fn anon_name(&self) -> Option<&'static str> {
+            Some("[noexec-test]")
+        }
+    }
+
+    /// do_mmap's file switch, in its order: MAP_SHARED_VALIDATE's unknown
+    /// flags (EOPNOTSUPP), the access mode (EACCES), path_noexec (EPERM),
+    /// then MAP_GROWSDOWN (EINVAL). MAP_SHARED drops the flags it does not
+    /// know. A mapping of a noexec file may not gain PROT_EXEC later.
+    fn smoke_mmap_file_switch_order() -> TestResult {
+        const BASE: u64 = 0x0000_3880_0000_0000;
+        const MAP_SHARED: u64 = 0x01;
+        const MAP_PRIVATE: u64 = 0x02;
+        const MAP_SHARED_VALIDATE: u64 = 0x03;
+        const MAP_FIXED: u64 = 0x10;
+        const MAP_32BIT: u64 = 0x40;
+        const MAP_GROWSDOWN: u64 = 0x100;
+
+        // SAFETY: the test owns this user root until it removes every VMA
+        // below.
+        let aspace = match unsafe { AddressSpace::new_for_user() } {
+            Ok(aspace) => Arc::new(aspace),
+            Err(_) => return TestResult::Fail("new_for_user failed"),
+        };
+        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        install_address_space_lookup(address_space);
+        install_task_id_lookup(task);
+        CURRENT_TASK.store(TASK, Ordering::Relaxed);
+        crate::fd::__test_reset();
+
+        let plain = Arc::new(TestFile {
+            bytes: IrqSafeSpinLock::new(vec![0; 4096]),
+            writes: AtomicUsize::new(0),
+        });
+        let install = |ops: Arc<dyn FileOps>, status_flags| {
+            crate::fd::install(
+                TASK,
+                crate::fd::FdEntry {
+                    ops,
+                    offset: 0,
+                    flags: 0,
+                    status_flags,
+                },
+            )
+        };
+        let (Some(plain_rw), Some(noexec_rw), Some(noexec_wo)) = (
+            install(Arc::clone(&plain) as Arc<dyn FileOps>, crate::fd::O_RDWR),
+            install(Arc::new(NoexecFile), crate::fd::O_RDWR),
+            install(Arc::new(NoexecFile), crate::fd::O_WRONLY),
+        ) else {
+            crate::fd::__test_reset();
+            *USER_AS.lock() = None;
+            return TestResult::Fail("could not install test file descriptors");
+        };
+        let invoke = |fd: u32, prot: u64, flags: u64| {
+            let mut ctx = TestCtx {
+                args: SyscallArgs {
+                    arg0: BASE,
+                    arg1: 4096,
+                    arg2: prot,
+                    arg3: flags | MAP_FIXED,
+                    arg4: u64::from(fd),
+                    ..SyscallArgs::default()
+                },
+                ret: None,
+            };
+            sys_mmap(&mut ctx);
+            ctx.ret.map(|ret| {
+                if ret.status == SyscallReturn::OK && (ret.value as i64) < 0 {
+                    ret.value as i64
+                } else {
+                    0
+                }
+            })
+        };
+        let unmap = || {
+            let _ = aspace.unmap_region(VirtAddr::new(BASE));
+            crate::mapped_file::unmap_current(BASE);
+        };
+
+        let validate_unknown = invoke(plain_rw, 3, MAP_SHARED_VALIDATE | MAP_32BIT);
+        let validate_noreplace = invoke(plain_rw, 3, MAP_SHARED_VALIDATE | 0x0010_0000);
+        let shared_unknown = invoke(plain_rw, 3, MAP_SHARED | MAP_32BIT);
+        unmap();
+        let validate_before_access = invoke(noexec_wo, 3, MAP_SHARED_VALIDATE | MAP_32BIT);
+        let access_before_noexec = invoke(noexec_wo, 5, MAP_PRIVATE);
+        let noexec_private = invoke(noexec_rw, 5, MAP_PRIVATE);
+        let noexec_shared = invoke(noexec_rw, 4, MAP_SHARED);
+        let noexec_before_growsdown = invoke(noexec_rw, 5, MAP_PRIVATE | MAP_GROWSDOWN);
+        let growsdown = invoke(plain_rw, 1, MAP_PRIVATE | MAP_GROWSDOWN);
+        let noexec_read = invoke(noexec_rw, 1, MAP_PRIVATE);
+        let may_exec = crate::mapped_file::protection_allowed(aspace.identity(), BASE, 4096, 5);
+        let may_read = crate::mapped_file::protection_allowed(aspace.identity(), BASE, 4096, 1);
+        unmap();
+        crate::fd::__test_reset();
+        *USER_AS.lock() = None;
+
+        if validate_unknown != Some(-EOPNOTSUPP)
+            || validate_noreplace != Some(-EOPNOTSUPP)
+            || shared_unknown != Some(0)
+            || validate_before_access != Some(-EOPNOTSUPP)
+        {
+            return TestResult::Fail("MAP_SHARED_VALIDATE flag checking diverged from Linux");
+        }
+        if access_before_noexec != Some(-EACCES)
+            || noexec_private != Some(-EPERM)
+            || noexec_shared != Some(-EPERM)
+            || noexec_before_growsdown != Some(-EPERM)
+            || growsdown != Some(-EINVAL)
+        {
+            return TestResult::Fail("do_mmap's file checks ran out of Linux's order");
+        }
+        if noexec_read != Some(0) || may_exec || !may_read {
+            return TestResult::Fail("a noexec file mapping kept VM_MAYEXEC");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace", smoke_mmap_file_switch_order);
+
+    /// A shared mapping's backing as a driver's `f_op->mmap` prepares it,
+    /// noting whether the address space's SysV mapping transaction was free
+    /// while it ran.
+    struct SharedBackingProbe {
+        as_key: u64,
+        calls: AtomicUsize,
+        transaction_free: AtomicUsize,
+    }
+
+    impl FileOps for SharedBackingProbe {
+        fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::ReadOnly) })
+        }
+
+        fn stat(&self) -> Stat {
+            Stat {
+                size: 4096,
+                blocks: 8,
+                mode: Mode::FILE_RW,
+                mtime_cycles: 0,
+            }
+        }
+
+        fn mmap_shared_backing(
+            &self,
+            _offset: u64,
+            _len: usize,
+            _prot: u32,
+        ) -> Result<narf_filesystem::MmapBacking, FsError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if shm_mapping_transaction(self.as_key).try_lock().is_some() {
+                self.transaction_free.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(FsError::InvalidData)
+        }
+    }
+
+    /// `mmap_shared_backing` may sleep (perf's takes the event's
+    /// `mmap_mutex`), so a destructive `MAP_FIXED` does not hold the address
+    /// space's SysV mapping transaction, a spinlock, across it: that
+    /// transaction covers only the publication and the SysV punch.
+    fn smoke_mmap_fixed_shared_backing_outside_sysv_transaction() -> TestResult {
+        const BASE: u64 = 0x0000_3780_0000_0000;
+        const MAP_SHARED: u64 = 0x01;
+        const MAP_FIXED: u64 = 0x10;
+
+        // SAFETY: the test owns this user root and maps nothing it keeps.
+        let aspace = match unsafe { AddressSpace::new_for_user() } {
+            Ok(aspace) => Arc::new(aspace),
+            Err(_) => return TestResult::Fail("new_for_user failed"),
+        };
+        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        install_address_space_lookup(address_space);
+        install_task_id_lookup(task);
+        CURRENT_TASK.store(TASK, Ordering::Relaxed);
+        crate::fd::__test_reset();
+
+        let probe = Arc::new(SharedBackingProbe {
+            as_key: shm_as_key(&aspace),
+            calls: AtomicUsize::new(0),
+            transaction_free: AtomicUsize::new(0),
+        });
+        let Some(fd) = crate::fd::install(
+            TASK,
+            crate::fd::FdEntry {
+                ops: Arc::clone(&probe) as Arc<dyn FileOps>,
+                offset: 0,
+                flags: 0,
+                status_flags: crate::fd::O_RDWR,
+            },
+        ) else {
+            *USER_AS.lock() = None;
+            return TestResult::Fail("could not install the probe descriptor");
+        };
+        let mut ctx = TestCtx {
+            args: SyscallArgs {
+                arg0: BASE,
+                arg1: 4096,
+                arg2: 3,
+                arg3: MAP_SHARED | MAP_FIXED,
+                arg4: u64::from(fd),
+                ..SyscallArgs::default()
+            },
+            ret: None,
+        };
+        sys_mmap(&mut ctx);
+        let _ = aspace.unmap_region(VirtAddr::new(BASE));
+        crate::mapped_file::unmap_current(BASE);
+        crate::fd::__test_reset();
+        *USER_AS.lock() = None;
+
+        if probe.calls.load(Ordering::Relaxed) != 1 {
+            return TestResult::Fail("MAP_FIXED did not prepare the shared backing once");
+        }
+        if probe.transaction_free.load(Ordering::Relaxed) != 1 {
+            return TestResult::Fail("the SysV mapping transaction was held across the backing");
+        }
+        if !ctx
+            .ret
+            .is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value as i64 == -EINVAL)
+        {
+            return TestResult::Fail("the backing's refusal was not the mmap's EINVAL");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace",
+        smoke_mmap_fixed_shared_backing_outside_sysv_transaction
     );
 
     fn smoke_mmap_fixed_noreplace_is_non_destructive() -> TestResult {

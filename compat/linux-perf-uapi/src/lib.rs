@@ -6,7 +6,8 @@
 // - include/uapi/linux/perf_event.h (GPL-2.0-only WITH Linux-syscall-note)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/uapi/linux/perf_event.h
 //   Original authors: Linutronix GmbH, Thomas Gleixner, Red Hat, Inc., Ingo Molnar, Red Hat, Inc., Peter Zijlstra
-// Modified for NARF. Attribution updated 2026-12-04.
+// Modified for NARF, 2026-12-11: PERF_SAMPLE_MAX and
+// PERF_ATTR_FLAG_INHERIT_THREAD added. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 
 //! Linux perf-event userspace ABI.
@@ -85,6 +86,9 @@ pub const PERF_SAMPLE_CGROUP: u64 = 1 << 21;
 pub const PERF_SAMPLE_DATA_PAGE_SIZE: u64 = 1 << 22;
 pub const PERF_SAMPLE_CODE_PAGE_SIZE: u64 = 1 << 23;
 pub const PERF_SAMPLE_WEIGHT_STRUCT: u64 = 1 << 24;
+/// `PERF_SAMPLE_MAX`: one past the last sample bit (non-ABI; `perf_copy_attr`
+/// refuses any bit from here up).
+pub const PERF_SAMPLE_MAX: u64 = 1 << 25;
 
 pub const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1 << 0;
 pub const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 1 << 1;
@@ -121,6 +125,7 @@ pub const PERF_ATTR_FLAG_KSYMBOL: u64 = 1 << 29;
 pub const PERF_ATTR_FLAG_BPF_EVENT: u64 = 1 << 30;
 pub const PERF_ATTR_FLAG_AUX_OUTPUT: u64 = 1 << 31;
 pub const PERF_ATTR_FLAG_BUILD_ID: u64 = 1 << 34;
+pub const PERF_ATTR_FLAG_INHERIT_THREAD: u64 = 1 << 35;
 pub const PERF_ATTR_FLAG_REMOVE_ON_EXEC: u64 = 1 << 36;
 pub const PERF_ATTR_FLAG_SIGTRAP: u64 = 1 << 37;
 

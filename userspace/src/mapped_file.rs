@@ -606,6 +606,10 @@ pub(crate) struct MappingProvenance {
     /// shared mapping): stores through this mapping can dirty the file, so
     /// its open is one writeback can write through.
     pub(crate) writable: bool,
+    /// The file's path is `noexec` (`path_noexec`): Linux clears the
+    /// mapping's `VM_MAYEXEC`, so `mprotect` refuses `PROT_EXEC` on it with
+    /// `EACCES`.
+    pub(crate) noexec: bool,
     /// The reference `vma->vm_file`'s `f_path.mnt` holds on the mount the
     /// mapped descriptor was opened through. Shared by every split, move and
     /// fork copy of the mapping, so a lazily detached filesystem with a
@@ -950,6 +954,11 @@ pub(crate) fn protection_allowed(address_space_id: u64, base: u64, len: u64, pro
             // pages nothing will ever write back.
             let shared = !m.private_copy && m.pfn.is_none();
             if shared && prot & 2 != 0 && m.provenance.as_ref().is_some_and(|p| !p.writable) {
+                denied = true;
+            }
+            // Nor may it gain PROT_EXEC once `path_noexec` cleared
+            // `VM_MAYEXEC` at `mmap`.
+            if prot & 4 != 0 && m.provenance.as_ref().is_some_and(|p| p.noexec) {
                 denied = true;
             }
             (m.ops.clone(), m.file_offset + base.saturating_sub(m.base))

@@ -59,6 +59,20 @@ pub const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
 pub const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 pub const FUSE_CTL_SUPER_MAGIC: u64 = 0x6573_5543;
 
+/// Linux `SB_I_NOEXEC`: whether the superblock with `magic` is one Linux
+/// marks so, which `path_noexec` treats as a `noexec` mount for every path
+/// on it (`mmap` refuses `PROT_EXEC` with `EPERM` and clears `VM_MAYEXEC`,
+/// `execve` refuses with `EACCES`). Of the filesystems NARF mounts: procfs
+/// (`proc_fill_super`), sysfs and cgroup v1 and v2 (`kernfs_fill_super`) and
+/// mqueue (`mqueue_fill_super`). anon_inodefs, pidfs, nsfs and secretmem set
+/// it too; their files have no path to look up.
+pub const fn sb_noexec(magic: u64) -> bool {
+    matches!(
+        magic,
+        PROC_SUPER_MAGIC | SYSFS_MAGIC | CGROUP_SUPER_MAGIC | CGROUP2_SUPER_MAGIC | MQUEUE_MAGIC
+    )
+}
+
 /// The magic of the filesystem type named `name`.
 ///
 /// NARF names a FAT volume by its FAT width and a minix volume by its

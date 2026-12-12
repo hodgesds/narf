@@ -159,7 +159,32 @@ fn smoke_abi_perf_mmap_accounting_lifecycle() -> TestResult {
         if map_ring(fd, pages, MAP_PRIVATE) != Some(EINVAL) {
             return Err("a MAP_PRIVATE perf mapping was not EINVAL");
         }
+        // anon_inodefs is SB_I_NOEXEC: do_mmap's path_noexec refuses
+        // PROT_EXEC before perf_mmap sees the request, private or shared.
+        let map_exec = |flags: u64, prot: u64| {
+            call(
+                Syscall::Mmap.raw(),
+                SyscallArgs {
+                    arg0: 0,
+                    arg1: pages * PAGE,
+                    arg2: prot,
+                    arg3: flags,
+                    arg4: fd,
+                    arg5: 0,
+                },
+            )
+        };
+        if map_exec(MAP_PRIVATE, PROT_READ_WRITE | 4) != Some(EPERM)
+            || map_exec(MAP_SHARED, PROT_READ_WRITE | 4) != Some(EPERM)
+            || map_exec(MAP_SHARED, 4) != Some(EPERM)
+        {
+            return Err("PROT_EXEC of a perf event was not path_noexec's EPERM");
+        }
         let first = mapped(map_ring(fd, pages, MAP_SHARED), "perf ring mmap failed")?;
+        // path_noexec also cleared VM_MAYEXEC.
+        if call(Syscall::MProtect.raw(), a2(first as u64, PAGE, 5)) != Some(EACCES) {
+            return Err("mprotect(PROT_EXEC) of a perf ring was not EACCES");
+        }
         expect_charge(
             allowance,
             pages - allowance,
