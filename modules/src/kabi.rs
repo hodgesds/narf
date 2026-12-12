@@ -5453,9 +5453,7 @@ kernel_test_in!("modules/kabi", smoke_kabi_cpufreq_exports_require_cap);
 /// always unregisters on every exit path — a leaked type would
 /// poison the catalog for the rest of the boot.
 fn smoke_kabi_fs_register_roundtrip() -> TestResult {
-    use core::future::Future as _;
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use narf_filesystem::FsInstance as _;
     static MOUNTS: AtomicUsize = AtomicUsize::new(0);
     static UNMOUNTS: AtomicUsize = AtomicUsize::new(0);
     extern "C" fn mount(
@@ -5615,6 +5613,9 @@ fn smoke_kabi_fs_register_roundtrip() -> TestResult {
     if gone != -19 {
         return TestResult::Fail("second narf_fs_unregister was not -ENODEV");
     }
+    // The completed statfs future still borrows `fs`; drop it first
+    // so the instance can be killed and dropped below.
+    drop(statfs_fut);
     fs.kill_sb();
     drop(fs);
     if UNMOUNTS.load(Ordering::Relaxed) != 1
