@@ -14,10 +14,19 @@
 //! (Navi31) and 13.0.10 (Navi32) to the same
 //! `smu_v13_0_0_set_ppt_funcs`, so both dies share this profile
 //! (driver-IF 0x3d, one message/feature/table map). MP1 13.0.7
-//! (Navi33) has its own PPT functions and driver-IF header, which is
-//! not in the reference tree this lane grounded against, so the
-//! constructor refuses Navi33 rather than guessing its layout; its
-//! ColdBoot/PSP path does not exist yet either. Production activation
+//! (Navi33) has its own PPT functions (`smu_v13_0_7_ppt.c`) and
+//! driver-IF header (`smu13_driver_if_v13_0_7.h`): the header exists
+//! in Linux but was absent from the sparse reference tree this
+//! owner grounded against, so its metrics/PPTable/feature-bit
+//! layout is still ungrounded here and the constructor refuses
+//! Navi33 rather than guessing it. What is grounded: the PPSMC
+//! message map is identical to 13.0.0's for every message this
+//! owner sends (`smu_v13_0_7_ppsmc.h` vs `smu_v13_0_0_ppsmc.h`
+//! differ only in three 13.0.0-only ids this owner never sends:
+//! `Mode2Reset` 0x4f, `GetDebugData` 0x37, `DALNotPresent` 0x4e),
+//! including `SetWorkloadMask` 0x24. Its ColdBoot/PSP path does
+//! not exist yet either; fetching the driver-IF header into the
+//! reference tree is the unblock for the layout half. Production activation
 //! is Navi31 only (the one die whose ColdBoot executes); Navi32 is
 //! fixture-validated through the same engine and activates when its
 //! boot path lands.
@@ -179,7 +188,10 @@ pub struct PowerStatus {
 }
 /// Which SMU13 profile this owner speaks. Navi31 (13.0.0) and
 /// Navi32 (13.0.10) share Linux's `smu_v13_0_0` PPT functions;
-/// Navi33 (13.0.7) is refused until its driver-IF layout is grounded.
+/// Navi33 (13.0.7) is refused until its driver-IF layout
+/// (`smu13_driver_if_v13_0_7.h`, present in Linux, absent from the
+/// sparse reference tree) is grounded — its PPSMC message ids
+/// already match this owner's map (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variant {
     Navi31,
@@ -923,8 +935,8 @@ impl Smu {
     /// outstanding. This is not an attach/resume or firmware-reload
     /// path. Exclude legacy SMU helpers, and retain this owner after
     /// any failure or cancelled operation. Navi32 shares the profile
-    /// but has no ColdBoot/PSP path yet, and Navi33's 13.0.7 layout
-    /// is ungrounded, so both are refused here.
+    /// but has no ColdBoot/PSP path yet, and Navi33's 13.0.7
+    /// driver-IF layout is ungrounded, so both are refused here.
     pub unsafe fn after_upload(
         gpu: &AmdGpu,
         authority: Cap<BusDeviceCap, Write>,
