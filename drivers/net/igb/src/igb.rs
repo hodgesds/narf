@@ -4711,7 +4711,9 @@ async fn igb_tx_pump(device: Arc<Igb>, mut tx_cons: Consumer<Frame, TX_RING_N>) 
 /// `igb_tx_timeout` → `igb_reset_task`).
 impl narf_net::watchdog::NetdevWatchdog for Igb {
     /// A TX descriptor waited past `TX_TIMEOUT_NS` with link up, and the
-    /// device is attached, awake and not already recovering.
+    /// device is attached, awake and not already recovering. Completed
+    /// descriptors are reclaimed first, so only one still without DD
+    /// counts as stalled.
     fn tx_timed_out(&self, now: u64) -> bool {
         if self.detached.load(Ordering::Acquire)
             || self.suspended.load(Ordering::Acquire)
@@ -4723,7 +4725,15 @@ impl narf_net::watchdog::NetdevWatchdog for Igb {
             return false;
         }
         let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
-        self.tx_state.lock().stalled(now, timeout)
+        let mut state = self.tx_state.lock();
+        // A descriptor the chip completed after its sender stopped
+        // waiting (`wait_for_tx` timed out) is reclaimed only by the
+        // next post; without one its post time ages into a false
+        // stall and a full CTRL.RST recovery. Linux `igb_clean_tx_irq`
+        // reclaims on every poll, so its `dev_watchdog` sees only
+        // descriptors the hardware really has not completed.
+        self.reclaim_tx_locked(&mut state);
+        state.stalled(now, timeout)
     }
 
     /// Count the timeout and reset the transmit path (task context).
@@ -6341,6 +6351,47 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/igb", smoke_igb_tx_stall_pair_detection);
+
+    /// A frame whose `tx` wait gave up but which the chip completed
+    /// afterwards is not a stall: the watchdog reclaims it before
+    /// judging the ring, so no recovery fires (Linux
+    /// `igb_clean_tx_irq` runs before `dev_watchdog` could see it).
+    fn smoke_igb_tx_watchdog_reclaims_late_completion() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        let frame = [0xAAu8; 64];
+        // The fake device does not complete the descriptor in time,
+        // so the synchronous post times out and leaves it in flight.
+        if device.tx(&frame, &TxMeta::plain()).is_ok() {
+            return TestResult::Fail("igb TX completed against a wedged fake device");
+        }
+        let posted = device.tx_state.lock().posted_at[0];
+        if posted == 0 {
+            return TestResult::Fail("igb TX post did not stamp a post time");
+        }
+        // The chip completes it late: DD (status bit 0, byte 12 of
+        // the write-back) lands after the sender stopped waiting.
+        // SAFETY: fixture-owned coherent TX ring; slot 0 is in bounds.
+        unsafe {
+            let status = device.tx_ring_buf.cpu_mut_ptr_at::<u8>(12);
+            core::ptr::write_volatile(status, core::ptr::read_volatile(status) | 0x01);
+        }
+        let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
+        if device.check_tx_watchdog_at(posted + timeout + 1) {
+            return TestResult::Fail("igb watchdog fired on a completed descriptor");
+        }
+        if device.tx_timeouts() != 0 || device.tx_resets() != 0 {
+            return TestResult::Fail("igb watchdog recovered a ring that was not stalled");
+        }
+        if device.tx_state.lock().in_flight != 0 {
+            return TestResult::Fail("igb watchdog did not reclaim the completed descriptor");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/igb",
+        smoke_igb_tx_watchdog_reclaims_late_completion
+    );
 
     /// Fake I210 for the TX-timeout fixture: a 128 KiB MMIO backing
     /// page plus a sleep-pump that emulates the two hardware
