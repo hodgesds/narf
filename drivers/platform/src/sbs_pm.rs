@@ -91,7 +91,7 @@ mod tests {
     use super::super::{discover, ADDR_MANAGER_OR_SELECTOR, CMD_BATTERY_MODE, CMD_DEVICE_NAME};
     use super::super::{CMD_SELECTOR_INFO, CMD_SELECTOR_STATE, CMD_SERIAL_NUMBER};
     use super::*;
-    use alloc::{vec, vec::Vec};
+    use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
@@ -198,7 +198,7 @@ mod tests {
         let Some(sub) = enumerate(&bus) else {
             return TestResult::Fail("the TI pack did not enumerate");
         };
-        if suspend_packs(&sub).is_err() || bus.take_writes() != vec![SLEEP] {
+        if suspend_packs(&sub).is_err() || bus.take_writes() != [SLEEP] {
             return TestResult::Fail("a TI gauge must get exactly the SLEEP write on suspend");
         }
 
@@ -218,7 +218,7 @@ mod tests {
         };
         *bus.state.lock() = 0x0002;
         let select = (ADDR_MANAGER_OR_SELECTOR, CMD_SELECTOR_STATE, 0x2002);
-        if suspend_packs(&sub).is_err() || bus.take_writes() != vec![select, SLEEP] {
+        if suspend_packs(&sub).is_err() || bus.take_writes() != [select, SLEEP] {
             return TestResult::Fail("the SLEEP write must follow selection of the pack's slot");
         }
 
@@ -233,7 +233,7 @@ mod tests {
         let Some(sub) = enumerate(&bus) else {
             return TestResult::Fail("the TI pack did not enumerate");
         };
-        if suspend_packs(&sub).is_err() || bus.take_writes() != vec![SLEEP] {
+        if suspend_packs(&sub).is_err() || bus.take_writes() != [SLEEP] {
             return TestResult::Fail("an absent TI pack must not fail suspend");
         }
 
@@ -243,7 +243,7 @@ mod tests {
         let Some(sub) = enumerate(&bus) else {
             return TestResult::Fail("the TI pack did not enumerate");
         };
-        if suspend_packs(&sub).is_ok() || bus.take_writes() != vec![SLEEP] {
+        if suspend_packs(&sub).is_ok() || bus.take_writes() != [SLEEP] {
             return TestResult::Fail("a failed SLEEP write on a present pack must fail suspend");
         }
         TestResult::Pass
