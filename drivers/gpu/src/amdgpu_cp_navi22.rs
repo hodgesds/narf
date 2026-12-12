@@ -1961,7 +1961,6 @@ impl Gfx {
         vm: crate::amdgpu_navi22_submit::VmRef,
         context: u64,
         ibs: &[crate::amdgpu_navi22_submit::Ib],
-        user_fence: Option<(u64, u32)>,
     ) -> Result<u32, Error> {
         if self.engine.state != GfxState::Verified {
             return Err(Error::Busy);
@@ -1976,7 +1975,6 @@ impl Gfx {
                 vm,
                 context,
                 ibs,
-                user_fence,
             },
         )
     }

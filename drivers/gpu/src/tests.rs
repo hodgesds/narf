@@ -14660,6 +14660,26 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
         .ok()?;
         let fence_bo = u32::from_le_bytes(page[0..4].try_into().unwrap());
         let object = gem.object(fence_bo)?;
+        // RADV also maps its fence BO in the client's GPUVM. Retirement
+        // must still publish the ioctl ticket through the GEM object.
+        let mut fence_map = m;
+        fence_map[0..4].copy_from_slice(&fence_bo.to_le_bytes());
+        fence_map[12..16].copy_from_slice(
+            &(u::AMDGPU_VM_PAGE_READABLE | u::AMDGPU_VM_PAGE_WRITEABLE).to_le_bytes(),
+        );
+        fence_map[16..24].copy_from_slice(&(IB_VA + 4 * GPU_PAGE_SIZE).to_le_bytes());
+        fence_map[32..40].copy_from_slice(&GPU_PAGE_SIZE.to_le_bytes());
+        if vm::dispatch(
+            DRM_COMMAND_BASE + u::DRM_AMDGPU_GEM_VA,
+            fence_map.as_mut_ptr() as usize,
+            &state,
+            &gem,
+            None,
+        )
+        .is_err()
+        {
+            return Some("mapping the user fence in the client VM");
+        }
         let fenced =
             |offset: u32| cs_with(&[(u::AMDGPU_CHUNK_ID_FENCE, alloc::vec![fence_bo, offset])]);
         let mut first = fenced(16);
