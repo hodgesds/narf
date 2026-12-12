@@ -11222,40 +11222,14 @@ pub fn proc_task_info(
         .map(|as_arc| as_arc.stack_top())
         .filter(|&t| t != 0)
         .unwrap_or(crate::process::DEFAULT_USER_STACK_TOP);
-    // Comm name — from the task identity (written at exec time
-    // or via prctl(PR_SET_NAME)). Falls back to a "task-N"
-    // default when no name has been set.
-    let comm = proc_comm_of_task(thread).unwrap_or_else(|| {
-        if pid == 0 {
-            alloc::string::String::from("kernel")
-        } else {
-            alloc::format!("task-{}", pid)
-        }
-    });
-    // cmdline — argv preserved at exec time. Empty for bare-spawn
-    // tasks (initramfs init / shell) until their argv is recorded.
-    let cmdline = proc_argv_of(pid);
-    let memory_stats = as_arc
-        .as_ref()
-        .map(|as_arc| as_arc.memory_stats())
-        .unwrap_or_default();
-    // Loader image metadata is deliberately stored separately from the VM
-    // regions (the latter has no VFS-path dependency). Snapshot it once so
-    // maps rendering neither locks on every VMA nor exposes a half-updated
-    // exec image.
-    let with_vmas = matches!(query, TaskInfoQuery::Maps | TaskInfoQuery::Vmas);
-    let image_mappings = if with_vmas {
-        proc_image_mappings_snapshot(tid)
-    } else {
-        None
-    };
     // VMAs — walk the task's AS regions table. Linux's
     // /proc/[pid]/maps tags certain ranges with brackets ([heap], [stack]).
     use narf_filesystem::procfs::ProcVma;
     use narf_memory::RegionPerms;
     let mut vmas = alloc::vec::Vec::new();
-    if with_vmas {
+    if matches!(query, TaskInfoQuery::Maps | TaskInfoQuery::Vmas) {
         if let Some(as_arc) = &as_arc {
+            let image_mappings = proc_image_mappings_snapshot(tid);
             let start_brk = handler_sys_brk::brk_arena(as_arc).0;
             let stack_top = as_arc.stack_top();
             // Per-mmap file identity, carried by the file-owner rows so it
@@ -11263,9 +11237,7 @@ pub fn proc_task_info(
             // does. Consulted before the exec image table: an owner row is
             // authoritative for its range, while the exec table is never
             // retired by a later munmap.
-            let file_mappings = crate::mapped_file::file_provenance_snapshot(as_arc.identity());
-            // The driver `vm_flags` and kept `madvise` bits smaps shows.
-            let flagged_mappings = crate::mapped_file::vma_flags_snapshot(as_arc.identity());
+            let owners = crate::mapped_file::proc_mappings_snapshot(as_arc.identity());
             // `d_path` renders relative to the READER's root
             // (`current->fs->root`); a path outside it stays absolute.
             // LINUX-GAP: `d_path` appends " (deleted)" once the dentry is
@@ -11301,20 +11273,21 @@ pub fn proc_task_info(
                 // `show_map_vma`: `pgoff = vm_pgoff << PAGE_SHIFT` of the VMA's
                 // own start, so a VMA split off an owner row (mprotect) reports
                 // the offset of its first byte.
-                let owned = file_mappings
-                    .iter()
-                    .find(|m| m.base <= base && base - m.base < m.len)
-                    .map(|m| {
-                        (
-                            m.file_offset.saturating_add(base - m.base),
-                            m.provenance.device,
-                            m.provenance.inode,
-                            m.provenance
-                                .pathname
-                                .as_deref()
-                                .map(|path| strip_chroot_prefix(reader, path)),
-                        )
-                    });
+                // A protected subrange can split a VMA inside the same owner.
+                // Only the predecessor can contain its start; it may end in a gap.
+                let next = owners.partition_point(|owner| owner.base <= base);
+                let owner = owners[..next].last().filter(|o| base - o.base < o.len);
+                let owned = owner.and_then(|o| {
+                    let file = o.provenance.as_ref()?;
+                    Some((
+                        o.file_offset.saturating_add(base - o.base),
+                        file.device,
+                        file.inode,
+                        file.pathname
+                            .as_deref()
+                            .map(|path| strip_chroot_prefix(reader, path)),
+                    ))
+                });
                 let (file_offset, device, inode, pathname) = owned.unwrap_or_else(|| {
                     proc_image_mapping_for_range(
                         image_mappings.as_deref().map_or(&[], |m| m.as_slice()),
@@ -11326,14 +11299,11 @@ pub fn proc_task_info(
                         })
                         .unwrap_or((0, 0, 0, None))
                 });
-                let flags = flagged_mappings
-                    .iter()
-                    .find(|m| m.base <= base && base - m.base < m.len);
                 vmas.push(ProcVma {
                     start: base,
                     end,
-                    vm_flags: flags.map_or_else(Default::default, |m| m.vm_flags),
-                    advice: flags.map_or(0, |m| m.madvise),
+                    vm_flags: owner.map_or_else(Default::default, |m| m.vm_flags),
+                    advice: owner.map_or(0, |m| m.madvise),
                     readable: prot.contains(RegionPerms::READ),
                     writable: prot.contains(RegionPerms::WRITE),
                     executable: prot.contains(RegionPerms::EXEC),
@@ -11373,7 +11343,32 @@ pub fn proc_task_info(
                 }
             }
         }
+        return Some(ProcTaskInfo {
+            pid: visible_pid,
+            brk_top,
+            stack_top,
+            mm_identity: as_arc.as_ref().map_or(0, |space| space.identity()),
+            vmas,
+            ..Default::default()
+        });
     }
+    // Comm name — from the task identity (written at exec time
+    // or via prctl(PR_SET_NAME)). Falls back to a "task-N"
+    // default when no name has been set.
+    let comm = proc_comm_of_task(thread).unwrap_or_else(|| {
+        if pid == 0 {
+            alloc::string::String::from("kernel")
+        } else {
+            alloc::format!("task-{}", pid)
+        }
+    });
+    // cmdline — argv preserved at exec time. Empty for bare-spawn
+    // tasks (initramfs init / shell) until their argv is recorded.
+    let cmdline = proc_argv_of(pid);
+    let memory_stats = as_arc
+        .as_ref()
+        .map(|as_arc| as_arc.memory_stats())
+        .unwrap_or_default();
     let (tty_nr, tpgid) = proc_stat_tty(tid);
     // stat fields 4-6, 14, 22: parentage + CPU + start time. `tid` (hoisted
     // above) resolves the accounting tables (they key on TaskId); PARENT_OF

@@ -582,7 +582,7 @@ struct MappingOwner {
     /// ([`gup_refused_at`], [`first_pfn_map`]). A private PFN mapping is
     /// `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP`, with its own
     /// `dont_copy`. Splits and moves keep them; `/proc/<pid>/smaps` shows
-    /// them ([`vma_flags_snapshot`]).
+    /// them ([`proc_mappings_snapshot`]).
     vm_flags: narf_filesystem::MmapVmFlags,
     /// The `madvise` bits of a `no_split` row's VMA (`VM_SEQ_READ`,
     /// `VM_RAND_READ`, `VM_HUGEPAGE`, `VM_NOHUGEPAGE`): whether advice for
@@ -618,21 +618,20 @@ pub(crate) struct MappingProvenance {
     pub(crate) _mount: Option<Arc<narf_filesystem::SuperActive>>,
 }
 
-/// One file-owner row's provenance, as `/proc/<pid>/maps` needs it.
-pub(crate) struct FileMappingProvenance {
+/// One mmap owner's file identity and smaps attributes. The rows retain the
+/// order and disjoint ranges of the address space's owner table.
+pub(crate) struct ProcMapping {
     pub(crate) base: u64,
     pub(crate) len: u64,
-    /// File offset of `base`.
     pub(crate) file_offset: u64,
-    pub(crate) provenance: Arc<MappingProvenance>,
+    pub(crate) provenance: Option<Arc<MappingProvenance>>,
+    pub(crate) vm_flags: narf_filesystem::MmapVmFlags,
+    pub(crate) madvise: u8,
 }
 
-/// Snapshot the provenance-carrying file owners of an address space. The
-/// table lock is held only while the rows are copied (Arc clones, no
-/// FileOps calls). Fallible: procfs also runs on the fatal-fault diagnostic
-/// path, so an allocation failure yields an empty snapshot (the VMAs then
-/// render as unknown backing) instead of aborting the kernel.
-pub(crate) fn file_provenance_snapshot(address_space_id: u64) -> Vec<FileMappingProvenance> {
+/// Copy both kinds of procfs metadata under the same owner-table lock. An
+/// allocation failure on the fatal-diagnostic path leaves the backing unknown.
+pub(crate) fn proc_mappings_snapshot(address_space_id: u64) -> Vec<ProcMapping> {
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return Vec::new();
     };
@@ -641,50 +640,13 @@ pub(crate) fn file_provenance_snapshot(address_space_id: u64) -> Vec<FileMapping
     if snapshot.try_reserve_exact(owners.len()).is_err() {
         return Vec::new();
     }
-    snapshot.extend(owners.iter().filter_map(|mapping| {
-        Some(FileMappingProvenance {
-            base: mapping.base,
-            len: mapping.len,
-            file_offset: mapping.file_offset,
-            provenance: Arc::clone(mapping.provenance.as_ref()?),
-        })
-    }));
-    snapshot
-}
-
-/// The `vm_flags` and `madvise` bits of one owner row, for `show_smap_vma_flags`.
-pub(crate) struct VmaFlags {
-    pub(crate) base: u64,
-    pub(crate) len: u64,
-    pub(crate) vm_flags: narf_filesystem::MmapVmFlags,
-    /// `VM_SEQ_READ` (bit 0), `VM_RAND_READ` (1), `VM_HUGEPAGE` (2),
-    /// `VM_NOHUGEPAGE` (3); see [`MappingOwner::madvise`].
-    pub(crate) madvise: u8,
-}
-
-/// Snapshot the owner rows of an address space that carry driver
-/// `vm_flags` or `madvise` bits, in address order. Fallible like
-/// [`file_provenance_snapshot`]: an allocation failure yields no rows.
-pub(crate) fn vma_flags_snapshot(address_space_id: u64) -> Vec<VmaFlags> {
-    let Some(bucket) = existing_mapping_owners(address_space_id) else {
-        return Vec::new();
-    };
-    let owners = bucket.lock();
-    let flagged = |mapping: &&MappingOwner| {
-        mapping.vm_flags != narf_filesystem::MmapVmFlags::default() || mapping.madvise != 0
-    };
-    let mut snapshot = Vec::new();
-    if snapshot
-        .try_reserve_exact(owners.iter().filter(flagged).count())
-        .is_err()
-    {
-        return Vec::new();
-    }
-    snapshot.extend(owners.iter().filter(flagged).map(|mapping| VmaFlags {
-        base: mapping.base,
-        len: mapping.len,
-        vm_flags: mapping.vm_flags,
-        madvise: mapping.madvise,
+    snapshot.extend(owners.iter().map(|owner| ProcMapping {
+        base: owner.base,
+        len: owner.len,
+        file_offset: owner.file_offset,
+        provenance: owner.provenance.clone(),
+        vm_flags: owner.vm_flags,
+        madvise: owner.madvise,
     }));
     snapshot
 }
