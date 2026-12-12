@@ -467,6 +467,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let Some(jbd) = self.jbd.as_ref() else {
             return Ok(());
         };
+        // An aborted journal never runs again in this mount
+        // (`jbd2_journal_abort`): a remount read-write after an abort
+        // must fail, not fall back to writing metadata in place.
+        if jbd.aborted.load(Ordering::Acquire) {
+            return Err(FsError::Io(narf_block::BlockError::IOError));
+        }
         {
             let mut journal = jbd.journal.lock().await;
             journal

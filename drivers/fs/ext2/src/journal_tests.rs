@@ -1507,3 +1507,57 @@ kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_bad_journal_inode_is_efscorrupted
 );
+
+/// Mounted read-only, then remounted read-write — the boot path
+/// (`systemd-remount-fs`): the journal, loaded but never started by the
+/// read-only mount, must start at the remount, with `RECOVER` set and
+/// `EXT4_VALID_FS` kept, and metadata must go through the running
+/// transaction instead of straight to the device. Before the fix this
+/// mount wrote metadata in place for its whole life.
+fn smoke_ext4_remount_read_write_starts_the_journal() -> TestResult {
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    let device = RamBlockDevice::from_image(512, image);
+    let Ok(volume) = run(Ext2Volume::mount_read_only(
+        device.clone(),
+        DomainId::DRIVER_0,
+    )) else {
+        return TestResult::Fail("read-only mount failed");
+    };
+    if !volume.is_read_only() || volume.journaling() {
+        return TestResult::Fail("a read-only mount must not run the journal");
+    }
+    // `mount -o remount,rw`: SB_RDONLY cleared in the mask.
+    if run(volume.reconfigure_sb_async(0, narf_filesystem::sb_flags::RDONLY, "")).is_err() {
+        return TestResult::Fail("remount read-write failed");
+    }
+    if volume.is_read_only() || !volume.journaling() {
+        return TestResult::Fail("remount read-write must start the journal");
+    }
+    let img = device.snapshot();
+    if incompat(&img) & 0x4 == 0 {
+        return TestResult::Fail("a journaled read-write mount must set RECOVER");
+    }
+    if sb_state(&img) & 1 == 0 {
+        return TestResult::Fail("a journaled mount must keep EXT4_VALID_FS");
+    }
+    // A metadata write lands in the running transaction, not on the
+    // device, until the commit.
+    let block = vec![0x5au8; FS_BS];
+    if run(volume.write_block(120, &block)).is_err() {
+        return TestResult::Fail("metadata write after remount failed");
+    }
+    if device.snapshot()[120 * FS_BS..121 * FS_BS] == block[..] {
+        return TestResult::Fail("metadata reached the device before the commit");
+    }
+    if run(volume.journal_commit()).is_err()
+        || device.snapshot()[120 * FS_BS..121 * FS_BS] != block[..]
+    {
+        return TestResult::Fail("the commit must checkpoint the metadata home");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_remount_read_write_starts_the_journal
+);
