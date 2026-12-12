@@ -180,7 +180,7 @@ impl QueueVectorPlan {
     /// the allocation phase, not hidden in this constructor.
     pub const fn per_queue(queues: u8, table_entries: u16) -> Option<Self> {
         match Self::single(queues) {
-            Some(plan) if table_entries >= queues as u16 + 1 => Some(Self {
+            Some(plan) if table_entries > queues as u16 => Some(Self {
                 per_queue: true,
                 ..plan
             }),
