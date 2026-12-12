@@ -146,3 +146,80 @@ kernel_test_in!(
     "graphics/console",
     smoke_console_scroll_repaints_temporary_palette
 );
+
+fn smoke_console_set_reserved_keeps_newest_rows() -> TestResult {
+    let mut pixels = vec![SENTINEL; (STRIDE * HEIGHT) as usize];
+    let mut con = console(&mut pixels, Pixel32::WHITE);
+    con.write_bytes(b"AB\nCD\nEF");
+    // 3 rows -> 2: the oldest row falls off the top, the cursor stays
+    // at the end of the newest text, one row lower down the screen.
+    if con.set_reserved(GLYPH_H, 0) != (2, 2) {
+        return TestResult::Fail("header did not shrink the grid to 2 rows");
+    }
+    if &con.chars[..4] != b"CDEF" || con.cursor() != (2, 1) {
+        return TestResult::Fail("resize did not keep the newest rows");
+    }
+    // The first text row now starts below the pinned header.
+    let mut reference = vec![SENTINEL; (STRIDE * HEIGHT) as usize];
+    // SAFETY: the reference buffer outlives the framebuffer.
+    let mut fb = unsafe { Framebuffer::new(reference.as_mut_ptr(), WIDTH, HEIGHT, STRIDE) };
+    fb.draw_glyph_8x8(
+        0,
+        TOP_PX_OFFSET + GLYPH_H,
+        &font8x8::lookup(b'C'),
+        Pixel32::WHITE,
+        Pixel32::BLACK,
+    );
+    let y = (TOP_PX_OFFSET + GLYPH_H) as usize;
+    let row = |p: &[u32]| p[y * STRIDE as usize..(y + 8) * STRIDE as usize].to_vec();
+    drop(con);
+    if row(&pixels)[..8] != row(&reference)[..8] {
+        return TestResult::Fail("first text row not painted below the header");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "graphics/console",
+    smoke_console_set_reserved_keeps_newest_rows
+);
+
+fn smoke_console_footer_stays_free_of_text() -> TestResult {
+    let mut pixels = vec![SENTINEL; (STRIDE * HEIGHT) as usize];
+    let mut con = console(&mut pixels, Pixel32::WHITE);
+    // 24px of text below the top band; keep the bottom 16px free.
+    if con.set_reserved(0, 2 * GLYPH_H) != (2, 1) {
+        return TestResult::Fail("footer did not shrink the grid to 1 row");
+    }
+    con.write_bytes(b"AB\nCD\nEF\nGH");
+    drop(con);
+    let footer = &pixels[((HEIGHT - 2 * GLYPH_H) * STRIDE) as usize..];
+    let clear = footer.chunks(STRIDE as usize).all(|r| {
+        r[..WIDTH as usize]
+            .iter()
+            .all(|&p| p == Pixel32::BLACK.raw())
+    });
+    if !clear {
+        return TestResult::Fail("text or stale pixels in the footer band");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics/console", smoke_console_footer_stays_free_of_text);
+
+fn smoke_console_set_reserved_clamps_to_one_row() -> TestResult {
+    let mut pixels = vec![SENTINEL; (STRIDE * HEIGHT) as usize];
+    let mut con = console(&mut pixels, Pixel32::WHITE);
+    // Asking for more than the screen keeps one row: header trimmed,
+    // footer dropped, so the boot log never vanishes entirely.
+    if con.set_reserved(1000, 1000) != (2, 1) || con.footer_px() != 0 {
+        return TestResult::Fail("oversized reservation was not clamped to one row");
+    }
+    con.write_bytes(b"X");
+    if con.chars[0] != b'X' {
+        return TestResult::Fail("clamped console dropped text");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "graphics/console",
+    smoke_console_set_reserved_clamps_to_one_row
+);

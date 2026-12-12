@@ -1421,6 +1421,10 @@ pub fn register_initcalls() {
         // froze the whole executor's CPU. The atomic-snapshot
         // rewrite means this task can paint every 250 ms without
         // ever blocking init/shell.
+        //
+        // The panel owns the bottom of the screen from here on: keep
+        // the framebuffer console's text out of it.
+        narf_graphics::console::reserve_footer(status::RESERVED_BOTTOM_PX, status::PANEL_MIN_WIDTH);
         narf_scheduler::spawn_stackful(async move {
             loop {
                 // Suppress the kernel status panel while a userspace

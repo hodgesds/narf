@@ -604,7 +604,9 @@ fn try_install_early_fb_console(fb_info: narf_boot::info::FramebufferInfo) {
     let fb = unsafe { scanout.framebuffer() };
     let con = FbConsole::new(fb, Pixel32::NARF_FG, Pixel32::NARF_BG);
     let (cols, rows) = (con.cols(), con.rows());
-    narf_graphics::install_fb_console(con);
+    // The installed grid can be smaller: a registered status-panel
+    // footer shrinks it on install.
+    let (cols, rows) = narf_graphics::install_fb_console(con).unwrap_or((cols, rows));
     console::set_fb_hook(narf_graphics::console::write_bytes);
     console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
     let _ = writeln!(
@@ -4071,18 +4073,21 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // reachable; `framebuffer()` wraps that live mapping.
                 // SAFETY: Valid memory or trusted environment
                 let fb = unsafe { scanout.framebuffer() };
+                let (fb_w, fb_h) = (fb.width, fb.height);
                 let con = FbConsole::new(fb, Pixel32::NARF_FG, Pixel32::NARF_BG);
                 let (cols, rows) = (con.cols(), con.rows());
                 let backend = scanout.name();
-                narf_graphics::install_fb_console(con);
+                // The installed grid can be smaller: the status
+                // panel's footer shrinks it on install.
+                let (cols, rows) = narf_graphics::install_fb_console(con).unwrap_or((cols, rows));
                 console::set_fb_hook(narf_graphics::console::write_bytes);
                 console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
                 let _ = writeln!(
                     console::Writer,
                     "  splash: {}x{} {} framebuffer console installed \
                      ({} cols x {} rows of 8x8 glyphs)",
-                    cols * 8,
-                    rows * 8,
+                    fb_w,
+                    fb_h,
                     backend,
                     cols,
                     rows
@@ -5322,9 +5327,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         }
     }
 
-    // End-of-boot splash. Composes a one-screen "kernel up" panel
-    // through the framebuffer console: title bar + invariants + the
-    // arrow cursor centred over everything. Visible when QEMU runs
+    // End-of-boot splash. Pins a header to the top of the framebuffer
+    // console (title bar with the kernel's at-a-glance facts, then one
+    // sloth per CPU) and leaves the boot log scrolling below it. Visible when QEMU runs
     // with a display backend (`-display gtk` / `-vnc :1`); under
     // `-display none` it still paints into FB memory but isn't
     // rendered to a host window. On real hardware the panel lands on
@@ -5367,7 +5372,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         if narf_graphics::render_splash(&info) {
             let _ = writeln!(
                 console::Writer,
-                "  splash: end-of-boot panel composed ({} drivers, {} cpus, {} nodes)",
+                "  splash: end-of-boot header pinned ({} drivers, {} cpus, {} nodes)",
                 bound,
                 cpu_count,
                 numa_nodes
