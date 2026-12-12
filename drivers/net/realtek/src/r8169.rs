@@ -1194,7 +1194,7 @@ impl RtlNic {
     ///   offloaded (Linux drops TSO and software-segments; NARF has no
     ///   driver GSO, so the frame is refused — LINUX-GAP). v1 chips
     ///   segment IPv4 only (no TSO6 in Linux): IPv6 TSO is refused,
-    ///   and v1 chips advertise no TSO ([`offloads_for_program`]).
+    ///   while TSO stays advertised as Linux keeps `NETIF_F_TSO`.
     /// - L4 checksum: frames shorter than ETH_ZLEN, offsets beyond
     ///   TCPHO_MAX (v2), every VER_34 frame and every IPv6 frame on a
     ///   v1 chip (no NETIF_F_IPV6_CSUM there) are checksummed in
@@ -2075,11 +2075,11 @@ fn publish_controller(dev: &Arc<RtlNic>, index: usize) {
         }),
     );
     let initial = crate::features::mtu_transition(dev.mac_version, 1500)
-        .map(|p| offloads_for_program(p, dev.csum_v2))
+        .map(offloads_for_program)
         .unwrap_or(narf_net::OffloadCapabilities {
             tx_checksum: true,
             rx_checksum: true,
-            max_tso_bytes: if dev.csum_v2 { TX_BUF_LEN as u32 } else { 0 },
+            max_tso_bytes: TX_BUF_LEN as u32,
             vlan_insert: true,
         });
     narf_net::iface::set_offloads(name, initial);
@@ -2418,23 +2418,15 @@ pub struct Rtl8168Nic {
 /// `OffloadCapabilities` matching a validated MTU program: TX
 /// checksum + TSO follow the program; RX checksum and VLAN
 /// insertion are never touched by Linux's `fix_features` rules
-/// and stay advertised. TSO also needs a csum-v2 chip: the frame
-/// contract has one IPv4/IPv6 TSO capability, and the v1 engine
-/// segments IPv4 only (Linux sets `NETIF_F_TSO6` only when
-/// `rtl_chip_supports_csum_v2`). TX checksum stays advertised on v1
-/// chips: `tx_plan` finishes IPv6 checksums in software there.
-fn offloads_for_program(
-    program: crate::features::MtuProgram,
-    csum_v2: bool,
-) -> narf_net::OffloadCapabilities {
+/// and stay advertised. TSO and TX checksum stay advertised on
+/// csum-v1 chips too, as Linux keeps `NETIF_F_TSO` / `NETIF_F_IP_CSUM`
+/// there: `tx_plan` finishes IPv6 checksums in software and refuses
+/// IPv6 TSO, which the v1 engine cannot segment (no `NETIF_F_TSO6`).
+fn offloads_for_program(program: crate::features::MtuProgram) -> narf_net::OffloadCapabilities {
     narf_net::OffloadCapabilities {
         tx_checksum: program.tx_checksum,
         rx_checksum: true,
-        max_tso_bytes: if program.tso && csum_v2 {
-            TX_BUF_LEN as u32
-        } else {
-            0
-        },
+        max_tso_bytes: if program.tso { TX_BUF_LEN as u32 } else { 0 },
         vlan_insert: true,
     }
 }
@@ -2447,7 +2439,7 @@ fn offloads_for_program(
 fn current_tx_offloads(nic: &RtlNic) -> (bool, bool) {
     let mtu = *nic.mtu.lock();
     crate::features::mtu_transition(nic.mac_version, mtu)
-        .map(|p| (p.tx_checksum, p.tso && nic.csum_v2))
+        .map(|p| (p.tx_checksum, p.tso))
         .unwrap_or((false, false))
 }
 
@@ -2480,7 +2472,7 @@ impl narf_net::iface::DeviceControl for RtlMtuControl {
                 crate::features::mtu_transition(nic.mac_version, config.mtu).map_err(|_| EINVAL)?;
             nic.program_mtu(program);
             *nic.mtu.lock() = program.mtu;
-            narf_net::iface::set_offloads(self.name, offloads_for_program(program, nic.csum_v2));
+            narf_net::iface::set_offloads(self.name, offloads_for_program(program));
         }
         // ndo_set_mac_address (`rtl_set_mac_address`): the stack has
         // validated the address (`eth_prepare_mac_addr_change`); the
@@ -2545,14 +2537,15 @@ impl narf_net::Interface for Rtl8168Nic {
     }
     fn offloads(&self) -> narf_net::OffloadCapabilities {
         // The TSO byte cap is the TX slot buffer: a TSO packet is
-        // one frame copied into one slot. TSO is advertised on
-        // csum-v2 chips only (the v1 engine has no IPv6 TSO; see
-        // `offloads_for_program`). TX offload follows the
+        // one frame copied into one slot. (Whether the chip takes
+        // the v2 or v1 descriptor layout is a controller property,
+        // not an interface capability; v1 chips refuse IPv6 TSO in
+        // `tx_plan`, as Linux gives them no TSO6.) TX offload follows the
         // programmed MTU (#1276); RX checksum + VLAN insertion
         // are never withdrawn by the fix_features rules.
         let mtu = *self.nic.mtu.lock();
         crate::features::mtu_transition(self.nic.mac_version, mtu)
-            .map(|p| offloads_for_program(p, self.nic.csum_v2))
+            .map(offloads_for_program)
             .unwrap_or(narf_net::OffloadCapabilities {
                 tx_checksum: false,
                 rx_checksum: true,
@@ -3583,18 +3576,17 @@ mod tests {
         if field != want.to_be_bytes() || opts1 & v1_bits != 0 {
             return TestResult::Fail("r8169 v1 IPv6 csum frame was not finished in software");
         }
-        // Capabilities: TX checksum stays (software IPv6 fallback), TSO
-        // is withdrawn on v1 and kept on v2.
+        // Capabilities: like Linux (NETIF_F_TSO and IP_CSUM on v1),
+        // TX checksum and TSO stay advertised; IPv6 is handled above.
         let Ok(program) = crate::features::mtu_transition(Some(17), 1500) else {
             return TestResult::Fail("VER_17 rejected MTU 1500");
         };
-        let v1 = super::offloads_for_program(program, false);
-        let v2 = super::offloads_for_program(program, true);
-        if !v1.tx_checksum || v1.max_tso_bytes != 0 || v2.max_tso_bytes != TX_BUF_LEN as u32 {
-            return TestResult::Fail("r8169 v1 offload advertisement is not truthful");
+        let v1 = super::offloads_for_program(program);
+        if !v1.tx_checksum || v1.max_tso_bytes != TX_BUF_LEN as u32 {
+            return TestResult::Fail("r8169 v1 offload advertisement dropped TSO or csum");
         }
-        if super::current_tx_offloads(d) != (true, false) {
-            return TestResult::Fail("r8169 v1 caps still claim TSO");
+        if super::current_tx_offloads(d) != (true, true) {
+            return TestResult::Fail("r8169 v1 caps lost TSO");
         }
         TestResult::Pass
     }
