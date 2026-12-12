@@ -51,10 +51,17 @@ fn parentless_supply(name: &str) -> Option<Arc<Kobject>> {
 /// The `power_supply` device directory of the battery of namespace object
 /// `handle`, named `name`; `None` when the class already has another
 /// supply of that name (`power_supply_register` fails with `-EEXIST`).
+/// A battery with an ACPI device gets that device's wakeup source, as
+/// `acpi_battery_add` does once its supply is registered
+/// (`device_init_wakeup(&device->dev, 1)`).
 pub(crate) fn battery_supply_dir(handle: &str, name: &str) -> Option<Arc<Kobject>> {
     let _ = acpi_platform_device(handle, BATTERY_DRIVER);
     match acpi_device_kobj(handle) {
-        Some(adev) => class_device_with_parent(&adev, "power_supply", name),
+        Some(adev) => {
+            let dir = class_device_with_parent(&adev, "power_supply", name)?;
+            let _ = narf_bus::wakeup::acpi_device_init_wakeup(adev.name(), true);
+            Some(dir)
+        }
         None => parentless_supply(name),
     }
 }
@@ -76,6 +83,15 @@ pub(crate) fn thermal_zone_links(handle: &str, tz: &Kobject) {
     if let Some(adev) = acpi_device_kobj(handle) {
         sysfs_create_link(&adev, tz, "thermal_zone");
         sysfs_create_link(tz, &adev, "device");
+    }
+}
+
+/// `acpi_pm_wakeup_event(&battery->device->dev)` for the battery of
+/// namespace object `handle`. Nothing when the object has no ACPI device
+/// in sysfs, which [`battery_supply_dir`] gave no wakeup source.
+pub(crate) fn battery_wakeup_event(handle: &str) {
+    if let Some(adev) = acpi_device_kobj(handle) {
+        narf_bus::wakeup::acpi_pm_wakeup_event(adev.name());
     }
 }
 
