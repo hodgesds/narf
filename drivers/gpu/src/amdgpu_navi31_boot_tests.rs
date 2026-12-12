@@ -32,6 +32,7 @@ fn report() -> Report {
             source: 0xc00000000,
             destination: 0xc00001000,
         }),
+        ih_delivery: Some(ih::Delivery::Polling),
     }
 }
 struct FakeBoot {
@@ -120,16 +121,15 @@ kernel_test_in!(
 );
 
 fn navi31_boot_unavailable_stage_is_a_named_error_not_a_skip() -> TestResult {
-    // Every stage without an owner fails closed with its own name on it.
-    // A silent skip would let the sequence claim stages it never ran.
+    // Every stage without an executable owner fails closed with its own
+    // name on it. A silent skip would let the sequence claim stages it
+    // never ran.
     for stage in [
-        Stage::Ih,
-        Stage::Dcn,
         Stage::Cp,
         Stage::Sdma,
         Stage::Submitter,
         Stage::Vcn,
-        Stage::Thermal,
+        Stage::Dcn,
     ] {
         let error = Error::StageUnavailable(stage);
         if error == Error::Invalid || error == Error::Unsupported {
@@ -139,13 +139,80 @@ fn navi31_boot_unavailable_stage_is_a_named_error_not_a_skip() -> TestResult {
             return TestResult::Fail("unavailable Navi31 stage lost its stage name");
         }
     }
-    // The four stages this lane implements are exactly the ones before Ih.
-    if STAGES[..4] != [Stage::MemoryTraining, Stage::Psp, Stage::Smu, Stage::Gmc] {
-        return TestResult::Fail("executable Navi31 stages are not the first four in order");
+    // The six executable stages are exactly the first six, in Linux
+    // IP-init order: GMC before IH, IH before the thermal IRQ arm,
+    // both before the still-gated Cp stage.
+    if STAGES[..6]
+        != [
+            Stage::MemoryTraining,
+            Stage::Psp,
+            Stage::Smu,
+            Stage::Gmc,
+            Stage::Ih,
+            Stage::Thermal,
+        ]
+    {
+        return TestResult::Fail("executable Navi31 stages are not the first six in order");
+    }
+    if STAGES[6..]
+        != [
+            Stage::Cp,
+            Stage::Sdma,
+            Stage::Submitter,
+            Stage::Vcn,
+            Stage::Dcn,
+        ]
+    {
+        return TestResult::Fail("gated Navi31 stages are not Cp..Dcn in order");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/navi31",
     navi31_boot_unavailable_stage_is_a_named_error_not_a_skip
+);
+
+fn navi31_thermal_event_adapter_is_field_for_field() -> TestResult {
+    // An MP1 SMU-to-driver IV: the context word must survive the
+    // adapter untouched, or fan-abnormal handling reads garbage.
+    let iv = ih::Iv {
+        client: ih::source::client::MP1,
+        src: 0xfe,
+        ring_id: 0,
+        vmid: 0,
+        vmid_src: false,
+        timestamp: 0x1234_5678_9abc,
+        timestamp_src: true,
+        pasid: 7,
+        node_id: 1,
+        src_data: [8, 0, 0, 0],
+    };
+    let event = thermal_event(iv);
+    if event.ih_ring != 0
+        || event.vector.client != ih::source::client::MP1
+        || event.vector.source != 0xfe
+        || event.vector.data != [8, 0, 0, 0]
+        || event.vector.timestamp != iv.timestamp
+        || event.vector.pasid != 7
+        || event.vector.node != 1
+    {
+        return TestResult::Fail("thermal IV adapter reinterpreted a field");
+    }
+    // The subscribed sources are the thermal owner's four, distinct.
+    let sources = [
+        ih::source::THM_L2H,
+        ih::source::THM_H2L,
+        ih::source::SMUIO_GPIO19,
+        ih::source::MP1_SMU_TO_DRIVER,
+    ];
+    for (i, source) in sources.iter().enumerate() {
+        if sources[..i].contains(source) {
+            return TestResult::Fail("duplicate thermal IH source");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi31",
+    navi31_thermal_event_adapter_is_field_for_field
 );
