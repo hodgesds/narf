@@ -101,9 +101,23 @@ fn churn_every_class() -> Result<(), TestResult> {
 }
 
 /// Mixed-class, mixed-order churn returns its frames: once the executor's
-/// maintenance hook has run, every class is back at its baseline frame count
-/// plus at most a SLUB-sized empty-frame cache. Fails while freed frames are
-/// parked until a class's whole free pool passes a large watermark.
+/// maintenance drain has visited a class, it is back at its baseline frame
+/// count plus at most a SLUB-sized empty-frame cache. Fails while freed
+/// frames are parked until a class's whole free pool passes a large
+/// watermark.
+///
+/// Drain ownership (#2674): `drain_over_watermark` is gated on the global,
+/// consume-once `SLAB_WANTS_DRAIN` flag. Every CPU runs it between
+/// dispatches, so another CPU's tick routinely swaps the flag first and
+/// drains the classes itself, one by one; this CPU's calls then return
+/// without draining anything, and a smoke that checks right away reads
+/// classes that CPU has not reached yet. That interleaving is what CI hit
+/// even after the magazine pins were counted: class 0 (checked first) kept
+/// its frames on aarch64, and on x86_64, where 16 CPUs' magazines loosen
+/// the `frames` pin, the `empty_frames` pin caught the undrained class
+/// instead. The smoke therefore runs the drain's per-class step itself, on
+/// this CPU, immediately before reading each class: the drain is then known
+/// to have run, and other CPUs only have a moment to disturb the class.
 ///
 /// Determinism (#2674): the drain never flushes magazines, so a frame with
 /// any block parked in a per-CPU magazine stays partial and undetachable
@@ -123,12 +137,14 @@ fn smoke_slab_mixed_churn_returns_empty_frames() -> TestResult {
     if let Err(r) = churn_every_class() {
         return r;
     }
-    // The executor runs this between dispatches on every CPU; a few rounds
-    // stand in for a few ticks (each round has a bounded per-class budget).
-    for _ in 0..8 {
-        super::drain_over_watermark();
-    }
     for (c, &before) in base.iter().enumerate() {
+        // One visit has a bounded per-class budget; a few more stand in for
+        // the re-armed ticks that would finish a class the budget cut short.
+        for _ in 0..8 {
+            if !super::drain_class_over_watermark(c) {
+                break;
+            }
+        }
         let d = class_detail(c);
         if d.frames > before + MAX_EMPTY_CACHE + d.magazine_free + OTHER_CPU_LIVE_FRAMES {
             return TestResult::Fail(match c {
