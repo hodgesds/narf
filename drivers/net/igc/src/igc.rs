@@ -2496,14 +2496,8 @@ fn rx_napi_poll(
             // A native program (`igc_xdp_run_prog`) when one is installed;
             // else the interface's generic (`XDP_MODE_SKB`) program, which
             // the stack never runs for this driver's frames.
-            let (action, mut frame) = match xdp.as_ref() {
-                Some(prog) => {
-                    igc_xdp_run_prog_rss(prog, name, frame, rss.get(i).copied().unwrap_or(0))
-                }
-                None => xdp_run_on_frame(frame, |bytes| {
-                    narf_net::bypass::classifier::run_xdp(name, bytes)
-                }),
-            };
+            let (action, mut frame) =
+                rx_xdp_verdict(xdp.as_ref(), name, frame, rss.get(i).copied());
             if action == XdpAction::Tx {
                 // The transmit completion recycles it.
                 let sent = if xdp.is_some() {
@@ -2980,6 +2974,29 @@ pub(crate) fn igc_xdp_run_prog(
     frame: Frame,
 ) -> (narf_net::bypass::classifier::XdpAction, Frame) {
     igc_xdp_run_prog_rss(prog, name, frame, 0)
+}
+
+/// One cleaned frame's XDP verdict in `rx_napi_poll`. `rss` is the frame's
+/// entry from `Queue::take_xdp_rss`. On an AF_XDP zero-copy
+/// queue the native program already ran on the UMEM buffer, and a frame it
+/// passed was copied out for the stack (`igc_clean_rx_irq_zc` →
+/// `igc_construct_skb_zc`), marked `Some(None)`: it goes up as is, since
+/// Linux runs the program once per frame. Other frames run the native
+/// program ([`igc_xdp_run_prog_rss`]) or, without one, the interface's
+/// generic program.
+pub(crate) fn rx_xdp_verdict(
+    xdp: Option<&Arc<dyn XdpProgram>>,
+    name: &str,
+    frame: Frame,
+    rss: Option<Option<u8>>,
+) -> (narf_net::bypass::classifier::XdpAction, Frame) {
+    match (xdp, rss) {
+        (Some(_), Some(None)) => (narf_net::bypass::classifier::XdpAction::Pass, frame),
+        (Some(prog), rss) => igc_xdp_run_prog_rss(prog, name, frame, rss.flatten().unwrap_or(0)),
+        (None, _) => xdp_run_on_frame(frame, |bytes| {
+            narf_net::bypass::classifier::run_xdp(name, bytes)
+        }),
+    }
 }
 
 /// [`igc_xdp_run_prog`] for a frame whose descriptor reported RSS type
