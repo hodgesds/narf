@@ -59,6 +59,15 @@
 //! wired: the in-tree ICH SMBus host has no host-notify
 //! receiver, so polling is the v1 mechanism.
 //!
+//! Capacity units: `BatteryMode.CAPACITY_MODE` selects whether the
+//! capacity registers read in mA / mAh or 10 mW / 10 mWh, and
+//! firmware may flip it at any time. As Linux's
+//! `sbs_get_battery_capacity` does, every live capacity read forces
+//! the unit family it wants, reads, and restores the pack's mode
+//! (`read_capacity_word`). The shared snapshot keeps the family the
+//! pack used at enumeration; the per-pack sysfs node exposes both the
+//! `charge_*` and the `energy_*` properties.
+//!
 //! PEC (SMBus packet error checking) is not used, matching the
 //! default of other SBS host stacks; the ICH host driver does
 //! not expose PEC framing. The DesignWare I2C host is not wired
@@ -388,8 +397,11 @@ pub fn decode_block_string(payload: &[u8]) -> Result<String, SbsError> {
 /// raw 10 mW-unit values have already been multiplied by 10).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SbsInfo {
-    /// `BatteryMode.CAPACITY_MODE`: raw capacity/current units
-    /// were 10 mWh / 10 mW rather than mAh / mA.
+    /// `BatteryMode.CAPACITY_MODE` at enumeration: raw capacity/current
+    /// units were 10 mWh / 10 mW rather than mAh / mA. This fixes the
+    /// unit family reported here; live capacity reads force it (see
+    /// `read_capacity_word`), so a later firmware flip never makes
+    /// the scaling stale.
     pub capacity_in_10mw_units: bool,
     pub design_capacity: u32,
     pub full_charge_capacity: u32,
@@ -468,7 +480,8 @@ pub struct SbsStatus {
     pub current: i32,
     /// `RelativeStateOfCharge()` in percent, 0–100 (clamped, as Linux).
     pub relative_state_of_charge: u8,
-    /// `RemainingCapacity()` in the battery's capacity units.
+    /// `RemainingCapacity()`, read in the unit family of
+    /// `SbsInfo::capacity_in_10mw_units` whatever mode the pack is in.
     pub remaining_capacity: u32,
     /// `RunTimeToEmpty()` in minutes; `None` when the battery
     /// reports 0xFFFF (unavailable).
@@ -812,7 +825,10 @@ impl<T: SbsTransport> SbsBattery<T> {
         let rsoc = t
             .read_word(ADDR_BATTERY, CMD_RELATIVE_STATE_OF_CHARGE)?
             .min(100);
-        let remaining_capacity = t.read_word(ADDR_BATTERY, CMD_REMAINING_CAPACITY)? as u32;
+        // Force the unit family `info` reports in: firmware may have
+        // flipped CAPACITY_MODE since enumeration.
+        let remaining_capacity =
+            read_capacity_word(t, CMD_REMAINING_CAPACITY, self.info.capacity_in_10mw_units)? as u32;
         let rte = t.read_word(ADDR_BATTERY, CMD_RUN_TIME_TO_EMPTY)?;
         Ok(SbsStatus {
             status_word,
@@ -870,6 +886,48 @@ impl<T: SbsTransport> SbsBattery<T> {
 
 fn read_block_string<T: SbsTransport>(t: &T, cmd: u8) -> Result<String, SbsError> {
     decode_block_string(&t.read_block(ADDR_BATTERY, cmd)?)
+}
+
+/// Settle time after a `CAPACITY_MODE` switch, Linux
+/// `sbs_set_capacity_mode`'s `usleep_range(1000, 2000)` lower bound.
+const CAPACITY_MODE_SETTLE_US: u64 = 1000;
+
+/// Linux `sbs_set_capacity_mode` (drivers/power/supply/sbs-battery.c):
+/// put the pack answering at 0x0B into the requested unit family
+/// (`watts`: 10 mW / 10 mWh, otherwise mA / mAh), touching only
+/// `CAPACITY_MODE`, and return the family it was in. A switch is
+/// followed by the settle delay before any capacity register is read.
+fn set_capacity_mode<T: SbsTransport>(t: &T, watts: bool) -> Result<bool, SbsError> {
+    let mode = t.read_word(ADDR_BATTERY, CMD_BATTERY_MODE)?;
+    let was_watts = mode & battery_mode::CAPACITY_MODE != 0;
+    if was_watts != watts {
+        let next = if watts {
+            mode | battery_mode::CAPACITY_MODE
+        } else {
+            mode & !battery_mode::CAPACITY_MODE
+        };
+        t.write_word(ADDR_BATTERY, CMD_BATTERY_MODE, next)?;
+        let _ = narf_scheduler::responsive_spin_until(
+            || false,
+            narf_time::Deadline::after_us(CAPACITY_MODE_SETTLE_US),
+        );
+    }
+    Ok(was_watts)
+}
+
+/// Linux `sbs_get_battery_capacity`: read capacity register `cmd` of
+/// the pack answering at 0x0B in the requested unit family, whatever
+/// mode its firmware left it in, then restore that mode. Selection and
+/// serialisation (Linux's `mode_lock`) are the caller's: every caller
+/// holds the subsystem lock, or owns the transport during discovery.
+/// Unlike Linux, the mode is restored even when the read fails.
+fn read_capacity_word<T: SbsTransport>(t: &T, cmd: u8, watts: bool) -> Result<u16, SbsError> {
+    let was_watts = set_capacity_mode(t, watts)?;
+    let value = t.read_word(ADDR_BATTERY, cmd);
+    if was_watts != watts {
+        set_capacity_mode(t, was_watts)?;
+    }
+    value
 }
 
 // ── Subsystem discovery ─────────────────────────────────────────
@@ -1241,12 +1299,23 @@ mod tests {
     #[derive(Debug)]
     struct FakeBattery {
         words: Vec<(u8, u16)>,
+        /// Registers that answer differently while `CAPACITY_MODE` is
+        /// set (capacities in 10 mWh); `words` answers otherwise.
+        watt_words: Vec<(u8, u16)>,
         blocks: Vec<(u8, Vec<u8>)>,
     }
 
     impl FakeBattery {
         fn word(&self, cmd: u8) -> Option<u16> {
-            self.words.iter().find(|(c, _)| *c == cmd).map(|(_, v)| *v)
+            let lookup = |table: &[(u8, u16)], cmd: u8| {
+                table.iter().find(|(c, _)| *c == cmd).map(|(_, v)| *v)
+            };
+            let watts = lookup(self.words.as_slice(), CMD_BATTERY_MODE)
+                .is_some_and(|mode| mode & battery_mode::CAPACITY_MODE != 0);
+            watts
+                .then(|| lookup(self.watt_words.as_slice(), cmd))
+                .flatten()
+                .or_else(|| lookup(self.words.as_slice(), cmd))
         }
 
         fn block(&self, cmd: u8) -> Option<&[u8]> {
@@ -1497,6 +1566,7 @@ mod tests {
                 (CMD_MANUFACTURE_DATE, 22735),
                 (CMD_SERIAL_NUMBER, 0x1234),
             ],
+            watt_words: Vec::new(),
             blocks: vec![
                 (CMD_MANUFACTURER_NAME, block_string("SBS-IF")),
                 (CMD_DEVICE_NAME, block_string("NARFBOOK-1")),
@@ -1528,6 +1598,7 @@ mod tests {
                 (CMD_MANUFACTURE_DATE, 22735),
                 (CMD_SERIAL_NUMBER, 0x2345),
             ],
+            watt_words: Vec::new(),
             blocks: vec![
                 (CMD_MANUFACTURER_NAME, block_string("SBS-IF")),
                 (CMD_DEVICE_NAME, block_string("NARFBOOK-2")),
@@ -1683,6 +1754,88 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers-platform-sbs", smoke_sbs_capacity_mode_scaling);
+
+    /// Linux sbs_get_battery_capacity forces CAPACITY_MODE per read and
+    /// restores it (#2749): a firmware flip after enumeration must not
+    /// change the units of a live read, and both families stay readable.
+    fn smoke_sbs_capacity_mode_forced_per_read() -> TestResult {
+        let mut a = battery_a(); // mA mode at enumeration
+        a.watt_words = vec![
+            (CMD_REMAINING_CAPACITY, 3700),
+            (CMD_FULL_CHARGE_CAPACITY, 5900),
+            (CMD_DESIGN_CAPACITY, 6300),
+        ];
+        let bus = Arc::new(FakeBus::new(vec![Some(a)], None, None, None));
+        let sub = discover(bus.clone(), 0);
+        let t: &FakeBus = &bus;
+        let Some(bat) = sub.batteries().first() else {
+            return TestResult::Fail("battery must be discovered");
+        };
+        check!(!bat.info().capacity_in_10mw_units, "enumerated in mA mode");
+        let mode = |bus: &FakeBus| bus.read_word(ADDR_BATTERY, CMD_BATTERY_MODE);
+        let mode_writes = |bus: &FakeBus| {
+            bus.log()
+                .into_iter()
+                .filter(|e| {
+                    e.op == Op::WriteWord && e.addr == ADDR_BATTERY && e.cmd == CMD_BATTERY_MODE
+                })
+                .map(|e| e.value)
+                .collect::<Vec<_>>()
+        };
+
+        // A steady pack is not written to.
+        check!(
+            matches!(bat.read_status(), Ok(st) if st.remaining_capacity == 3068),
+            "remaining capacity read in mAh"
+        );
+        check!(
+            mode_writes(t).is_empty(),
+            "matching mode must not be rewritten"
+        );
+
+        // Firmware flips to 10 mWh units after enumeration.
+        bus.set_word(0, CMD_BATTERY_MODE, 0x8001);
+        let Ok(st) = bat.read_status() else {
+            return TestResult::Fail("status read after a mode flip failed");
+        };
+        check!(
+            st.remaining_capacity == 3068
+                && st.to_battery_state(bat.info()).remaining_capacity == 3068,
+            "a flipped mode must not leak 10 mWh units into the mAh snapshot"
+        );
+        check!(
+            mode(t) == Ok(0x8001) && mode_writes(t) == [0x0001, 0x8001],
+            "force mA for the read, then restore the firmware's mode"
+        );
+
+        // Both unit families come from the same registers.
+        for (cmd, mah, cwh) in [
+            (CMD_REMAINING_CAPACITY, 3068, 3700),
+            (CMD_FULL_CHARGE_CAPACITY, 4870, 5900),
+            (CMD_DESIGN_CAPACITY, 5200, 6300),
+        ] {
+            check!(
+                read_capacity_word(t, cmd, false) == Ok(mah)
+                    && read_capacity_word(t, cmd, true) == Ok(cwh),
+                "capacity register read in the wrong unit family"
+            );
+        }
+        check!(
+            mode(t) == Ok(0x8001),
+            "family reads leave the mode as found"
+        );
+
+        // A failed read still hands the pack back in its own mode.
+        check!(
+            read_capacity_word(t, CMD_AT_RATE, false).is_err() && mode(t) == Ok(0x8001),
+            "mode must be restored after a failed capacity read"
+        );
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers-platform-sbs",
+        smoke_sbs_capacity_mode_forced_per_read
+    );
 
     fn smoke_sbs_absent_battery_not_published() -> TestResult {
         let bus = Arc::new(FakeBus::new(vec![None], None, None, None));
