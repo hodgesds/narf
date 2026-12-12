@@ -13,14 +13,15 @@
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{
-    desc_buf_addr, is_supported_device, mac_is_invalid, name_for, set_desc_buf_addr, AqDesc,
-    AqError, AqOpcode, FirmwareVersion, I40ePhyType, LinkSpeed, LinkStatus, MacAddresses,
-    PhyAbilities, PhyConfig, AQC_LARGE_BUF_CHECK, AQLEN_ENABLE, AQ_BUF_BYTES, AQ_FLAG_BUF,
-    AQ_FLAG_DD, AQ_FLAG_ERR, AQ_FLAG_LB, AQ_FLAG_RD, AQ_RING_BYTES, AQ_RING_LEN, GLNVM_ULD_READY,
-    I40E_DEV_SFP_XL710, I40E_VENDOR, LINK_INFO_LINK_UP, LINK_INFO_MEDIA_AVAILABLE,
-    MAC_ADDR_LAN_VALID, PFGEN_CTRL_PFSWR, PHY_ABILITIES_RESP_LEN, PHY_ENABLE_AN, PHY_ENABLE_LINK,
-    PHY_FEC_AUTO, REG_GLGEN_RSTAT, REG_GLNVM_ULD, REG_PFGEN_CTRL, REG_PF_ARQBAL, REG_PF_ARQT,
-    REG_PF_ATQBAH, REG_PF_ATQBAL, REG_PF_ATQH, REG_PF_ATQLEN, REG_PF_ATQT, SUPPORTED_DEVICE_IDS,
+    desc_buf_addr, global_reset_budget_ms, is_supported_device, mac_is_invalid, name_for,
+    set_desc_buf_addr, AqDesc, AqError, AqOpcode, FirmwareVersion, I40ePhyType, LinkSpeed,
+    LinkStatus, MacAddresses, PhyAbilities, PhyConfig, AQC_LARGE_BUF_CHECK, AQLEN_ENABLE,
+    AQ_BUF_BYTES, AQ_FLAG_BUF, AQ_FLAG_DD, AQ_FLAG_ERR, AQ_FLAG_LB, AQ_FLAG_RD, AQ_RING_BYTES,
+    AQ_RING_LEN, GLGEN_RSTCTL_GRSTDEL_MASK, GLNVM_ULD_READY, I40E_DEV_SFP_XL710, I40E_VENDOR,
+    LINK_INFO_LINK_UP, LINK_INFO_MEDIA_AVAILABLE, MAC_ADDR_LAN_VALID, PFGEN_CTRL_PFSWR,
+    PHY_ABILITIES_RESP_LEN, PHY_ENABLE_AN, PHY_ENABLE_LINK, PHY_FEC_AUTO, REG_GLGEN_RSTAT,
+    REG_GLNVM_ULD, REG_PFGEN_CTRL, REG_PF_ARQBAL, REG_PF_ARQT, REG_PF_ATQBAH, REG_PF_ATQBAL,
+    REG_PF_ATQH, REG_PF_ATQLEN, REG_PF_ATQT, SUPPORTED_DEVICE_IDS,
 };
 
 // ── PCI match table ──────────────────────────────────────────────────
@@ -185,6 +186,25 @@ fn smoke_i40e_register_offsets() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/i40e", smoke_i40e_register_offsets);
+
+fn smoke_i40e_global_reset_budget() -> TestResult {
+    // Linux `i40e_pf_reset`: `GRSTDEL * 20` polls of `GLGEN_RSTAT`,
+    // `msleep(100)` apart, so 2 s per `GRSTDEL` unit and no other cap.
+    if global_reset_budget_ms(8) != 16_000 {
+        return TestResult::Fail("default GRSTDEL of 8 must wait 16 s");
+    }
+    if global_reset_budget_ms(1) != 2_000 {
+        return TestResult::Fail("GRSTDEL of 1 must wait 2 s");
+    }
+    if global_reset_budget_ms(GLGEN_RSTCTL_GRSTDEL_MASK) != 126_000 {
+        return TestResult::Fail("largest GRSTDEL must wait 126 s, uncapped");
+    }
+    if global_reset_budget_ms(0) != 100 {
+        return TestResult::Fail("GRSTDEL of 0 must still get one 100 ms look");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/i40e", smoke_i40e_global_reset_budget);
 
 // ── Response decoders ────────────────────────────────────────────────
 
