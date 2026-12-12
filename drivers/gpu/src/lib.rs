@@ -243,6 +243,8 @@ pub mod amdgpu_dcn32_dml;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dcn32_dsc;
 #[cfg(feature = "amdgpu")]
+pub mod amdgpu_dcn32_frl;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_dcn32_mst;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dcn32_uhbr;
