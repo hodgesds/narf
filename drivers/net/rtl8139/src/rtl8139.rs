@@ -71,7 +71,12 @@ const RCR_AAP: u32 = 1 << 0; // Accept All Packets
 const RCR_APM: u32 = 1 << 1; // Accept Physical Match
 const RCR_AM: u32 = 1 << 2; // Accept Multicast
 const RCR_AB: u32 = 1 << 3; // Accept Broadcast
-const RCR_WRAP: u32 = 1 << 7; // Wrap RX buffer
+/// WRAP (bit 7): when set, the chip keeps writing a packet past the
+/// ring end instead of wrapping to offset 0. The Programming Guide
+/// marks it invalid in 64 KB mode — the chip always wraps there — so
+/// Linux 8139too (`rtl8139_rx_config`, RX_BUF_IDX == 3) leaves
+/// `RxNoWrap` out of the 64 KB config, and so do we.
+const RCR_WRAP: u32 = 1 << 7;
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const RCR_RBLEN_8K: u32 = 0; // bits[12:11] = 0 → 8 KB + 16 byte WRAP
 const RCR_RBLEN_64K: u32 = 0b11 << 11; // bits[12:11] = 3 → 64 KB + 16
@@ -83,10 +88,15 @@ const TSD_TOK: u32 = 1 << 15; // Transmit OK
 // RX header (first 4 bytes of each packet in RX ring).
 const RX_OK: u16 = 1 << 0;
 
-// 64 KB + 16 byte slack for `RCR_RBLEN_64K`. Spec §3.4.4 mandates
-// the 16 byte tail — chip writes a partial header past the
-// 65536-byte limit when a packet wraps.
-const RX_RING_BYTES: usize = 65536 + 16 + 1500;
+// Ring length the chip cycles through in `RCR_RBLEN_64K` mode. In
+// 64 KB mode WRAP is invalid: a packet that runs past this offset
+// continues at offset 0, so the reader must copy it in two pieces
+// (Linux 8139too `wrap_copy`).
+const RX_BUF_LEN: usize = 65536;
+// Allocation for the 64 KB ring, with the guide's 16 byte tail plus
+// slack past it; the chip never writes packet data beyond
+// `RX_BUF_LEN` in 64 KB mode, so the slack is defensive only.
+const RX_RING_BYTES: usize = RX_BUF_LEN + 16 + 1500;
 // 4 TX buffers × 2 KiB max packet.
 const TX_BUF_COUNT: usize = 4;
 const TX_BUF_BYTES: usize = 2048;
@@ -190,13 +200,12 @@ fn program_rings(mmio: &MmioRegion, rx_ring: &DmaBuffer, tx_bufs: &[DmaBuffer; T
     }
 
     // 6. RX configuration: accept broadcast + physical match +
-    //    multicast + all-packets (promisc), wrap, 64 KB ring.
+    //    multicast + all-packets (promisc), 64 KB ring. No
+    //    `RCR_WRAP`: it is invalid in 64 KB mode (see its comment);
+    //    `Rtl8139::rx` copies a packet that wraps in two pieces.
     // SAFETY: same.
     unsafe {
-        mmio.write32(
-            REG_RCR,
-            RCR_AAP | RCR_APM | RCR_AM | RCR_AB | RCR_WRAP | RCR_RBLEN_64K,
-        );
+        mmio.write32(REG_RCR, RCR_AAP | RCR_APM | RCR_AM | RCR_AB | RCR_RBLEN_64K);
         // TX configuration: leave at default (chip auto-tunes).
         mmio.write32(REG_TCR, 0);
     }
@@ -213,6 +222,20 @@ fn program_rings(mmio: &MmioRegion, rx_ring: &DmaBuffer, tx_bufs: &[DmaBuffer; T
     // SAFETY: same.
     unsafe {
         mmio.write8(REG_CR, CR_TE | CR_RE);
+    }
+}
+
+/// Copy `out.len()` bytes out of the RX ring starting at ring offset
+/// `start`, wrapping to offset 0 at `RX_BUF_LEN` — the chip's 64 KB
+/// mode continues a packet at the ring start rather than past its
+/// end (Linux 8139too `wrap_copy`).
+fn rx_ring_copy(ring: &DmaBuffer, start: usize, out: &mut [u8]) {
+    for (i, b) in out.iter_mut().enumerate() {
+        let pos = (start + i) % RX_BUF_LEN;
+        // SAFETY: `pos < RX_BUF_LEN <= RX_RING_BYTES`, inside the
+        // ring allocation; identity-mapped coherent DMA memory the
+        // chip writes, read volatile.
+        *b = unsafe { core::ptr::read_volatile(ring.cpu_ptr_at::<u8>(pos as u64)) };
     }
 }
 
@@ -507,18 +530,16 @@ impl Rtl8139 {
 
         let mut off_lock = self.rx_offset.lock();
         let off = *off_lock;
-        let ring_phys = self.rx_ring.dma_addr().raw();
         // Each packet starts with a 4-byte header:
         //   +0 u16 status | +2 u16 length (incl. CRC)
+        // `off` is 4-byte aligned and below `RX_BUF_LEN`, so the
+        // header never straddles the ring end; only the payload can.
         // SAFETY: identity-mapped DMA.
         let status =
             unsafe { core::ptr::read_volatile(self.rx_ring.cpu_ptr_at::<u16>(off as u64)) };
         // SAFETY: same.
-        let len = unsafe {
-            core::ptr::read_volatile(
-                narf_memory::PhysAddr::new(ring_phys + (off + 2) as u64).kernel_ptr::<u16>(),
-            )
-        };
+        let len =
+            unsafe { core::ptr::read_volatile(self.rx_ring.cpu_ptr_at::<u16>((off + 2) as u64)) };
         if status & RX_OK == 0 || len < 4 || len as usize > 1518 + 4 {
             // Poisoned / corrupt — reset the ring.
             // SAFETY: identity-mapped MMIO.
@@ -532,23 +553,15 @@ impl Rtl8139 {
             *off_lock = 0;
             return 0;
         }
-        // Copy frame (excluding the 4-byte trailing CRC).
+        // Copy frame (excluding the 4-byte trailing CRC). In 64 KB
+        // mode a packet that runs past the ring end continues at
+        // offset 0 (Linux `wrap_copy`).
         let frame_len = (len as usize).saturating_sub(4);
         let copy = frame_len.min(out.len());
-        for (i, b) in out.iter_mut().enumerate().take(copy) {
-            // SAFETY: `ring_phys` is the identity-mapped DMA address of the RX
-            // ring; the frame payload starts at `off + 4` and `copy` is bounded
-            // by `frame_len`, so `off + 4 + i` stays within the mapped ring.
-            // SAFETY: Valid MMIO bounds or trusted driver environment
-            *b = unsafe {
-                core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(ring_phys + (off + 4 + i) as u64).kernel_ptr::<u8>(),
-                )
-            };
-        }
+        rx_ring_copy(&self.rx_ring, off + 4, &mut out[..copy]);
         // Advance: header (4) + payload (len) rounded up to 4 bytes.
         let advance = ((4 + len as usize) + 3) & !3;
-        let new_off = (off + advance) % 65536;
+        let new_off = (off + advance) % RX_BUF_LEN;
         *off_lock = new_off;
         // CAPR is read by chip - 0x10 (per RTL programming guide).
         // SAFETY: identity-mapped MMIO.
@@ -1154,4 +1167,66 @@ mod tests {
         "drivers/net/rtl8139",
         smoke_rtl8139_tx_timeout_recovery_fixture
     );
+
+    /// RX in 64 KB ring mode (Linux 8139too `wrap_copy`): WRAP is
+    /// invalid there, so the chip continues a packet that runs past
+    /// offset 65536 at offset 0. The ring config must not set WRAP,
+    /// and `rx` must reassemble the two pieces — the old linear copy
+    /// read the bytes past 65536 instead, corrupting the frame.
+    fn smoke_rtl8139_rx_wraps_at_ring_end() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        program_rings(&device.mmio, &device.rx_ring, &device.tx_bufs);
+        // SAFETY: fixture-owned fake MMIO.
+        let rcr = unsafe { device.mmio.read32(REG_RCR) };
+        if rcr & RCR_WRAP != 0 {
+            return TestResult::Fail("rtl8139 64 KB ring config sets the invalid WRAP bit");
+        }
+        if rcr & RCR_RBLEN_64K != RCR_RBLEN_64K {
+            return TestResult::Fail("rtl8139 ring config lost the 64 KB length");
+        }
+        // A 64-byte frame (+4 CRC) whose header sits 16 bytes before
+        // the ring end: 12 payload bytes fit, the rest are at 0.
+        let off = RX_BUF_LEN - 16;
+        let frame_len = 64usize;
+        let rx_len = (frame_len + 4) as u16;
+        let byte = |i: usize| (i as u8).wrapping_mul(7).wrapping_add(1);
+        // SAFETY: fixture-owned ring; every offset is inside the
+        // allocation. The slack past `RX_BUF_LEN` gets a poison
+        // pattern a linear read would pick up.
+        unsafe {
+            let ring = &device.rx_ring;
+            for i in RX_BUF_LEN..RX_RING_BYTES {
+                core::ptr::write_volatile(ring.cpu_mut_ptr_at::<u8>(i as u64), 0xEE);
+            }
+            core::ptr::write_volatile(ring.cpu_mut_ptr_at::<u16>(off as u64), RX_OK);
+            core::ptr::write_volatile(ring.cpu_mut_ptr_at::<u16>((off + 2) as u64), rx_len);
+            for i in 0..frame_len + 4 {
+                let pos = (off + 4 + i) % RX_BUF_LEN;
+                core::ptr::write_volatile(ring.cpu_mut_ptr_at::<u8>(pos as u64), byte(i));
+            }
+        }
+        *device.rx_offset.lock() = off;
+        // CR reads 0 in the fake: BUFE clear, a packet is waiting.
+        let mut out = [0u8; 2048];
+        let n = device.rx(&mut out);
+        if n != frame_len {
+            return TestResult::Fail("rtl8139 wrapped RX frame length wrong");
+        }
+        if (0..frame_len).any(|i| out[i] != byte(i)) {
+            return TestResult::Fail("rtl8139 RX frame straddling the ring end corrupted");
+        }
+        // Next packet: header (4) + 68 rounded to 4, modulo 64 KB.
+        let next = (off + 72) % RX_BUF_LEN;
+        if *device.rx_offset.lock() != next {
+            return TestResult::Fail("rtl8139 RX offset did not wrap to the ring start");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let capr = unsafe { device.mmio.read16(REG_CAPR) };
+        if capr != (next as u16).wrapping_sub(0x10) {
+            return TestResult::Fail("rtl8139 CAPR not advanced past the wrapped frame");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/rtl8139", smoke_rtl8139_rx_wraps_at_ring_end);
 }
