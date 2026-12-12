@@ -223,6 +223,11 @@ pub fn request_level(text: &str) -> Result<(), FsError> {
 pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     use crate::amdgpu_pp_dpm::Clock;
     let clock = Clock::parse(name).ok_or(FsError::InvalidData)?;
+    // SMU11 VCLK/DCLK PPCLK indices are unverified; refuse the pin
+    // rather than send a guessed PPCLK to PMFW.
+    if matches!(clock, Clock::Vclk | Clock::Dclk) {
+        return Err(FsError::Unsupported);
+    }
     let index = crate::amdgpu_pp_dpm::parse_level(text.as_bytes())?;
     if !ready() {
         return Err(FsError::NoDevice);
