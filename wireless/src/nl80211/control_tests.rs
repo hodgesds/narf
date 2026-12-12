@@ -2595,3 +2595,78 @@ kernel_test_in!(
     "wireless/nl80211",
     smoke_nl80211_driver_disconnect_matches_cfg80211_disconnected
 );
+
+/// WPS enrollee CONNECT classification: an open CONNECT whose only
+/// security-adjacent element is the WPS element (221 / `00:50:f2` / 4,
+/// hostap `wps_build_assoc_req_ie`) is an unprotected external
+/// association -- privacy false, control port retained -- so EAP-WSC
+/// reaches the userspace SME instead of being dropped with no owner.
+/// Without an external supplicant it stays Open (and the over-nl80211
+/// control port is refused, as before); a plain open CONNECT is
+/// unchanged; MFP on the open enrollee association is refused.
+fn smoke_nl80211_wps_enrollee_connect_classification() -> TestResult {
+    let wps: [u8; 22] = [
+        221, 20, 0x00, 0x50, 0xf2, 4, 0x10, 0x4a, 0x00, 0x01, 0x20, 0x10, 0x3a, 0x00, 0x01, 0x01,
+        0x10, 0x12, 0x00, 0x02, 0x00, 0x04,
+    ];
+    let build = |ie: Option<&[u8]>, mfp: bool| {
+        let mut bytes = Vec::new();
+        push_attr(&mut bytes, 52, b"wps-test");
+        push_attr(&mut bytes, 68, &[]); // CONTROL_PORT
+        push_attr(&mut bytes, 102, &crate::ETH_P_PAE.to_ne_bytes());
+        push_attr(&mut bytes, 204, &[]); // SOCKET_OWNER
+        push_attr(&mut bytes, 264, &[]); // CONTROL_PORT_OVER_NL80211
+        if mfp {
+            push_attr(&mut bytes, 66, &1u32.to_ne_bytes());
+        }
+        if let Some(ie) = ie {
+            push_attr(&mut bytes, 42, ie);
+        }
+        bytes
+    };
+    let external = ConnectCaps {
+        external: true,
+        control_port_over_nl80211: true,
+        ..ConnectCaps::default()
+    };
+    let parse =
+        |bytes: &[u8], caps| parse_operation_caps(CONNECT, &attributes(bytes).unwrap(), caps, 7);
+    match parse(&build(Some(&wps), false), external) {
+        Ok(Operation::Connect { cred, ie, .. })
+            if matches!(
+                &cred,
+                Credential::External(e)
+                    if !e.privacy
+                        && !e.use_mfp
+                        && e.control_port.enabled
+                        && e.control_port.over_nl80211
+            ) && cred.akm() == Akm::Open
+                && ie == wps => {}
+        _ => return TestResult::Fail("WPS enrollee CONNECT not unprotected external"),
+    }
+    if !matches!(
+        parse(&build(None, false), external),
+        Ok(Operation::Connect {
+            cred: Credential::Open,
+            ..
+        })
+    ) {
+        return TestResult::Fail("plain open CONNECT reclassified");
+    }
+    if parse(&build(Some(&wps), true), external).is_ok() {
+        return TestResult::Fail("MFP admitted on an open WPS enrollee CONNECT");
+    }
+    // No external supplicant: the WPS element alone creates no port,
+    // and asking for it over nl80211 is refused rather than dropped.
+    if !matches!(
+        parse(&build(Some(&wps), false), ConnectCaps::default()),
+        Err(EOPNOTSUPP)
+    ) {
+        return TestResult::Fail("WPS CONNECT without external supplicant not refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/nl80211",
+    smoke_nl80211_wps_enrollee_connect_classification
+);

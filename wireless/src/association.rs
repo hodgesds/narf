@@ -82,8 +82,11 @@ pub enum SecurityMode {
     /// negotiates no AKM and holds no RSNE of its own. `mfp` is
     /// `NL80211_ATTR_USE_MFP` (mac80211 `sta->mfp`); the data/BIP suites
     /// are the owner's `JoinOptions::ciphers` (from that RSNE).
+    /// `privacy` is the association's Privacy capability: `false` is the
+    /// open WPS enrollee association (no ciphers, WPS element as given).
     External {
         mfp: bool,
+        privacy: bool,
     },
 }
 
@@ -96,9 +99,10 @@ impl SecurityMode {
     pub fn is_sae(self) -> bool {
         matches!(self, Self::Wpa3Sae { .. })
     }
-    /// Any RSN-protected mode (Privacy bit, RSNE in the request).
+    /// Any RSN-protected mode (Privacy bit, RSNE in the request). An
+    /// unprotected external association carries no Privacy bit.
     pub fn is_rsn(self) -> bool {
-        !matches!(self, Self::Open)
+        !matches!(self, Self::Open | Self::External { privacy: false, .. })
     }
 }
 
@@ -1445,13 +1449,15 @@ impl JoinPlan {
                 }
                 None
             }
-            SecurityMode::External { mfp } => {
+            SecurityMode::External { mfp, privacy } => {
                 // ieee80211_mgd_assoc: the supplicant chose AKM and suites
                 // from this RSNE (or a WPA element, or none for WEP with
                 // NL80211_ATTR_PRIVACY); the owner only needs them
                 // installable. mac80211 sends whatever security elements
-                // the request carries on any Privacy BSS.
-                if bss.capability & 0x10 == 0 {
+                // the request carries on any Privacy BSS. An unprotected
+                // external association (WPS enrollee) joins an open BSS
+                // and sends no Privacy capability of its own.
+                if (bss.capability & 0x10 != 0) != privacy {
                     return Err(Error::UnsupportedSecurity);
                 }
                 wpa2 = Wpa2Profile {

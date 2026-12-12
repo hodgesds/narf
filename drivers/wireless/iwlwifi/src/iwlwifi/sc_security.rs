@@ -256,7 +256,7 @@ impl Profile {
         let mut profile = Self::negotiate(&open, own, &AuthMethod::Open, local)?;
         profile.akm = None;
         profile.pmf = join.security.use_mfp;
-        profile.ciphers = join.ciphers;
+        profile.ciphers = join.ciphers.unwrap_or(narf_wireless::rsn::Ciphers::LEGACY);
         profile.rsne = join.rsne.clone();
         profile.sae = None;
         profile.mld = None;

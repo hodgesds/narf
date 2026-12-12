@@ -62,8 +62,10 @@ pub struct Join {
     /// element) names (`cfg80211_crypto_settings` ciphers_pairwise[0] /
     /// cipher_group / the BIP suite, BIP-CMAC-128 when omitted). A WEP
     /// association (Privacy without either element) is WEP-40 here; its
-    /// keys' own lengths pick WEP-40 or WEP-104.
-    pub ciphers: Ciphers,
+    /// keys' own lengths pick WEP-40 or WEP-104. `None` is an
+    /// unprotected external association (WPS enrollee): no ciphers at
+    /// all, never WEP by default.
+    pub ciphers: Option<Ciphers>,
 }
 
 /// An RSNE's single pairwise suite and its group suite, with TKIP (and a
@@ -159,7 +161,7 @@ impl Join {
         if security.use_mfp && !mfpc {
             return Err("MFP required with an RSNE that is not MFP capable");
         }
-        if !installable(ciphers, mfpc, data, mgmt) {
+        if ciphers.is_some_and(|ciphers| !installable(ciphers, mfpc, data, mgmt)) {
             return Err("CONNECT RSNE cipher not installed by this firmware");
         }
         Ok(Self {
@@ -175,7 +177,8 @@ impl Join {
     /// HT/VHT/HE/EHT ("disabling HT/VHT/HE due to WEP/TKIP use",
     /// `ieee80211_mgd_assoc`).
     pub fn legacy(&self) -> bool {
-        super::security::legacy_cipher(self.ciphers.pairwise)
+        self.ciphers
+            .is_some_and(|ciphers| super::security::legacy_cipher(ciphers.pairwise))
     }
 }
 
@@ -186,28 +189,33 @@ fn security_ciphers(
     rsne: Option<&[u8]>,
     wpa: Option<Ciphers>,
     privacy: bool,
-) -> Result<(Ciphers, bool), &'static str> {
+) -> Result<(Option<Ciphers>, bool), &'static str> {
     Ok(match (rsne, wpa) {
         (Some(rsne), _) => {
             let rsn = RsnIe::decode_body(rsne).ok_or("invalid CONNECT RSNE")?;
             let ciphers = rsn_ciphers(&rsn).ok_or("CONNECT RSNE names no cipher set")?;
-            (ciphers, rsn.rsn_capabilities & RSN_CAP_MFP_CAPABLE != 0)
+            (
+                Some(ciphers),
+                rsn.rsn_capabilities & RSN_CAP_MFP_CAPABLE != 0,
+            )
         }
-        (None, Some(ciphers)) => (ciphers, false),
+        (None, Some(ciphers)) => (Some(ciphers), false),
         // WEP: NL80211_ATTR_PRIVACY without a security element
         // (wpa_supplicant's static or IEEE 802.1X dynamic WEP).
         (None, None) if privacy => {
             let wep = narf_wireless::rsn::CIPHER_WEP40;
             (
-                Ciphers {
+                Some(Ciphers {
                     pairwise: wep,
                     group: wep,
                     group_mgmt: narf_wireless::rsn::CIPHER_BIP_CMAC_128,
-                },
+                }),
                 false,
             )
         }
-        (None, None) => return Err("external supplicant CONNECT without security"),
+        // Unprotected external association (WPS enrollee): the WPS
+        // element and the control port, no ciphers.
+        (None, None) => (None, false),
     })
 }
 
@@ -233,7 +241,7 @@ pub fn station_ciphers(
     ie: &[u8],
     data: &[u8],
     mgmt: &[u8],
-) -> Result<Ciphers, &'static str> {
+) -> Result<Option<Ciphers>, &'static str> {
     let (mut rsne, mut wpa) = (None, None);
     let mut rest = ie;
     while let [id, len, tail @ ..] = rest {
@@ -248,7 +256,7 @@ pub fn station_ciphers(
         rest = &tail[body.len()..];
     }
     let (ciphers, mfpc) = security_ciphers(rsne, wpa, privacy)?;
-    if use_mfp && !mfpc || !installable(ciphers, mfpc, data, mgmt) {
+    if use_mfp && !mfpc || ciphers.is_some_and(|ciphers| !installable(ciphers, mfpc, data, mgmt)) {
         return Err("external cipher not installed by this firmware");
     }
     Ok(ciphers)

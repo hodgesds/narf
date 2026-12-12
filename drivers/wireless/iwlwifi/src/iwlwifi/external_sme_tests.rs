@@ -114,7 +114,7 @@ fn check_join_keeps_supplicant_elements() -> Result<(), &'static str> {
     if join.elements != expected {
         return Err("driver-owned elements not dropped or supplicant ones lost");
     }
-    let ciphers = join.ciphers;
+    let ciphers = join.ciphers.ok_or("external ciphers")?;
     if ciphers.pairwise != rsn::CIPHER_GCMP_256
         || ciphers.group != rsn::CIPHER_GCMP_256
         || ciphers.group_mgmt != rsn::CIPHER_BIP_CMAC_128
@@ -136,10 +136,17 @@ fn check_join_rejects_unsupported_requests() -> Result<(), &'static str> {
         48,
         &station_rsne(rsn::CIPHER_CCMP_128, rsn::CIPHER_CCMP_128, false),
     );
+    // An unprotected external association (WPS enrollee) is admitted
+    // with no ciphers; MFP on it is not.
     let mut open = security(true, false, false);
     open.privacy = false;
+    let join = Join::new(open, &[], &DATA, &MGMT).map_err(|_| "open external join")?;
+    if join.ciphers.is_some() || join.legacy() {
+        return Err("open external join invented ciphers");
+    }
+    open.use_mfp = true;
     if Join::new(open, &[], &DATA, &MGMT).is_ok() {
-        return Err("CONNECT without security admitted");
+        return Err("MFP admitted on an unprotected external join");
     }
     let mut twice = ccmp.clone();
     twice.extend_from_slice(&ccmp);
@@ -417,7 +424,10 @@ fn check_tkip_and_wep_joins_and_keys() -> Result<(), &'static str> {
         &EXTERNAL_DATA_CIPHERS,
         &MGMT,
     )?;
-    if !join.legacy() || join.ciphers.pairwise != rsn::CIPHER_TKIP || join.rsne.is_none() {
+    if !join.legacy()
+        || join.ciphers.map(|c| c.pairwise) != Some(rsn::CIPHER_TKIP)
+        || join.rsne.is_none()
+    {
         return Err("RSN TKIP join");
     }
     // Mixed mode: CCMP pairwise with a TKIP group stays HT-capable.
@@ -431,7 +441,7 @@ fn check_tkip_and_wep_joins_and_keys() -> Result<(), &'static str> {
         &EXTERNAL_DATA_CIPHERS,
         &MGMT,
     )?;
-    if join.legacy() || join.ciphers.group != rsn::CIPHER_TKIP {
+    if join.legacy() || join.ciphers.map(|c| c.group) != Some(rsn::CIPHER_TKIP) {
         return Err("mixed CCMP/TKIP join");
     }
     // WPA1: version 1, TKIP group, one TKIP pairwise, AKM PSK; sent as given.
@@ -520,4 +530,68 @@ fn smoke_iwl_ext_tkip_and_wep_joins_and_keys() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/external",
     smoke_iwl_ext_tkip_and_wep_joins_and_keys
+);
+
+/// The supplicant's WPS element for an enrollee (Re)Association Request,
+/// byte-exact from hostap `src/wps/wps_defs.h` (attribute ids are
+/// big-endian type/length): element 221, OUI `00:50:f2`, type 4
+/// (`WLAN_OUI_TYPE_MICROSOFT_WPS`), Version `0x104a` = `0x20`,
+/// Request Type `0x103a` = 1 (`WPS_REQ_ENROLLEE`), Device Password ID
+/// `0x1012` = 4 (`DEV_PW_PUSHBUTTON`). The driver carries these bytes
+/// opaquely; no UUID, PIN or credential is part of the fixture.
+const WPS_ASSOC_IE: [u8; 22] = [
+    221, 20, 0x00, 0x50, 0xf2, 4, 0x10, 0x4a, 0x00, 0x01, 0x20, 0x10, 0x3a, 0x00, 0x01, 0x01, 0x10,
+    0x12, 0x00, 0x02, 0x00, 0x04,
+];
+
+fn check_wps_open_enrollee_join_and_eap_wsc_port() -> Result<(), &'static str> {
+    // The enrollee association is open: External with privacy false,
+    // the WPS element rides `Join.elements` (driver-owned WMM beside it
+    // dropped), and no ciphers are invented -- in particular not WEP.
+    let mut ie = element(221, &[0x00, 0x50, 0xf2, 2, 0, 1, 0]);
+    ie.extend_from_slice(&WPS_ASSOC_IE);
+    let mut open = security(true, true, false);
+    open.privacy = false;
+    let join = Join::new(open, &ie, &DATA, &MGMT).map_err(|_| "open WPS join")?;
+    if join.elements != WPS_ASSOC_IE || join.rsne.is_some() || join.ciphers.is_some() {
+        return Err("open WPS join elements or ciphers");
+    }
+    if user_elements(&WPS_ASSOC_IE[..8]).is_ok() {
+        return Err("truncated WPS element admitted");
+    }
+    // EAP-WSC is EAPOL type 0 (EAP-Packet), not EAPOL-Key: an EAP
+    // Request, Expanded type 254, vendor `00:37:2a` (WFA), vendor type
+    // 1 (SimpleConfig), opcode 1 (`WSC_Start`), flags 0. The closed
+    // controlled port of the open association retains it for the owner
+    // (mac80211 `cfg80211_rx_control_port` has no packet-type check);
+    // ordinary data still does not pass.
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&STA);
+    frame.extend_from_slice(&AP);
+    frame.extend_from_slice(&0x888eu16.to_be_bytes());
+    frame.extend_from_slice(&[1, 0, 0, 14]);
+    frame.extend_from_slice(&[1, 1, 0, 14, 254, 0x00, 0x37, 0x2a]);
+    frame.extend_from_slice(&[0, 0, 0, 1, 1, 0]);
+    let mut port = Port::new(&open);
+    if port.open || port.receive(STA, frame.clone(), false).is_some() {
+        return Err("closed port delivered EAP-WSC on the data path");
+    }
+    if port
+        .receive(STA, ethernet(STA, AP, 0x0800), false)
+        .is_some()
+    {
+        return Err("closed port delivered data beside EAP-WSC");
+    }
+    let rx = port.take_rx();
+    if rx.len() != 1 || rx[0].ethernet != frame || !rx[0].unencrypted || !rx[0].to_owner {
+        return Err("EAP-WSC frame not retained for the owner");
+    }
+    Ok(())
+}
+fn smoke_iwl_ext_wps_open_enrollee_join_and_eap_wsc_port() -> TestResult {
+    outcome(check_wps_open_enrollee_join_and_eap_wsc_port())
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/external",
+    smoke_iwl_ext_wps_open_enrollee_join_and_eap_wsc_port
 );
