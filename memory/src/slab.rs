@@ -2096,6 +2096,15 @@ fn slab_reclaimable_count() -> usize {
 /// reclaim opportunity on every pass without allowing it to consume the
 /// entire target while other classes hold reclaimable frames.
 fn slab_shrink(target_pages: usize) -> usize {
+    slab_shrink_tallied(target_pages, &mut [0; N_CLASSES])
+}
+
+/// [`slab_shrink`], also adding the pages each class gave up in this call to
+/// `per_class[c]`. The tally counts only this call's own detaches, so a caller
+/// can see how the scan split its target across classes even while other CPUs
+/// grow or drain the same classes (their changes move `grown`, never this
+/// tally).
+fn slab_shrink_tallied(target_pages: usize, per_class: &mut [usize; N_CLASSES]) -> usize {
     if target_pages == 0 {
         return 0;
     }
@@ -2113,7 +2122,9 @@ fn slab_shrink(target_pages: usize) -> usize {
             let quota = remaining.saturating_add(classes_left - 1) / classes_left;
             // SAFETY: `c < N_CLASSES`; the central list holds only class `c`'s
             // blocks, and `quota` is no larger than the remaining page budget.
-            freed += unsafe { reclaim_class_frames(c, quota) };
+            let shed = unsafe { reclaim_class_frames(c, quota) };
+            per_class[c] += shed;
+            freed += shed;
             classes_left -= 1;
         }
         if freed == pass_start {
@@ -3410,6 +3421,8 @@ fn restore_parked_class_list(c: usize, mut parked: CentralList) {
 /// therefore take exactly one page from the 4 KiB class and one page (two
 /// blocks) from the 2 KiB class; any other distribution is unreachable unless
 /// the fair-share scan itself is broken, which is the assertion's point.
+/// Each class's share is counted by `slab_shrink_tallied` (see the comment at
+/// the measurement for why not by sampling `grown`).
 fn slab_shrinker_mixed_class_progress_scenario(
     smaller_layout: core::alloc::Layout,
     page_layout: core::alloc::Layout,
@@ -3459,18 +3472,24 @@ fn slab_shrinker_mixed_class_progress_scenario(
         unsafe { dealloc(*q, page_layout) };
     }
 
-    let smaller_before = CLASSES[SMALLER].grown.load(Ordering::Relaxed);
-    let page_before = CLASSES[PAGE_CLASS].grown.load(Ordering::Relaxed);
-    let freed_pages = slab_shrink(2);
-    let smaller_after = CLASSES[SMALLER].grown.load(Ordering::Relaxed);
-    let page_after = CLASSES[PAGE_CLASS].grown.load(Ordering::Relaxed);
+    // Each class's share is read from the shrinker's own per-class tally, not
+    // from `grown` sampled around the call: `grown` is shared with every CPU.
+    // The 64 + 64 frees above leave both classes far past `min_empty_frames`,
+    // so they set `SLAB_WANTS_DRAIN`, and another CPU's maintenance tick
+    // (`drain_over_watermark`) may detach more of these classes' empty frames
+    // while `slab_shrink` runs; an allocation that grows either class moves it
+    // the other way. Either lands between two `grown` samples and is not this
+    // call's work. The tally holds this call's detaches and nothing else.
+    let mut shed = [0usize; N_CLASSES];
+    let freed_pages = slab_shrink_tallied(2, &mut shed);
     if freed_pages != 2 {
         return TestResult::Fail("two-page slab target was not enforced exactly");
     }
-    if page_before.saturating_sub(page_after) != 1 {
+    if shed[PAGE_CLASS] != 1 {
         return TestResult::Fail("4 KiB class made no progress");
     }
-    if smaller_before.saturating_sub(smaller_after) != 2 {
+    // One 2 KiB-class page is two of its blocks.
+    if shed[SMALLER] != 1 {
         return TestResult::Fail("fair scan made no 2 KiB-class page progress");
     }
     TestResult::Pass
