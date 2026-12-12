@@ -1820,7 +1820,7 @@ fn e2e_driver_module_drives_device() -> TestResult {
     narf_bus::driver_match::__reset_for_test();
     TestResult::Pass
 }
-kernel_test_in!("modules/e2e", e2e_driver_module_drives_device);
+kernel_test_in!("modules/e2e/e1000", e2e_driver_module_drives_device);
 
 // ── Safe unload ─────────────────────────────────────────────────────
 //
@@ -2116,7 +2116,7 @@ fn e2e_driver_module_unload_and_reload() -> TestResult {
     }
     TestResult::Pass
 }
-kernel_test_in!("modules/e2e", e2e_driver_module_unload_and_reload);
+kernel_test_in!("modules/e2e/e1000", e2e_driver_module_unload_and_reload);
 
 /// igc's half of the pair: the same unload/reload/redrive shape as
 /// [`e2e_driver_module_unload_and_reload`], against `igc.ko` — the module
@@ -2289,7 +2289,7 @@ fn e2e_igc_module_unload_and_reload() -> TestResult {
     }
     TestResult::Pass
 }
-kernel_test_in!("modules/e2e", e2e_igc_module_unload_and_reload);
+kernel_test_in!("modules/e2e/igc", e2e_igc_module_unload_and_reload);
 
 /// Copy a staged fixture with `abi` written over its `kernel_abi=` placeholder.
 ///

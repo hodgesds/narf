@@ -52,11 +52,13 @@ jobs:
   # A module-only PR diff (every non-doc path a `.rs` file that only a
   # dual-build crate's loadable `.ko` compiles — its
   # `#[cfg(feature = "module")]` modules, e.g. `module_probe.rs`) sets
-  # `module_only` and runs only the module tests: `build-module`, clippy
-  # on the changed crates, and `kernel-test` narrowed to `modules/e2e`
-  # when the crate is a kernel-test `.ko` fixture. The kernel image is
-  # unchanged by such a diff, so host tests, packaging, boot-smoke and
-  # the smokes skip.
+  # `module_only` and runs only the touched modules' tests:
+  # `build-module` for the changed crates (`module_crates`), and
+  # `kernel-test` narrowed to the `modules/e2e/<name>` subsystems that
+  # load a changed crate's `.ko` fixture. The kernel image is unchanged
+  # by such a diff, so host tests, packaging, boot-smoke, the smokes and
+  # kernel-target clippy (whose `builtin` contexts never compile the
+  # changed files) skip.
   changes:
     name: compute affected
     runs-on: ubuntu-latest
@@ -64,6 +66,7 @@ jobs:
       full: ${{ steps.affected.outputs.full }}
       docs_only: ${{ steps.affected.outputs.docs_only }}
       module_only: ${{ steps.affected.outputs.module_only }}
+      module_crates: ${{ steps.affected.outputs.module_crates }}
       run_clippy: ${{ steps.affected.outputs.run_clippy }}
       clippy_arches: ${{ steps.affected.outputs.clippy_arches }}
       clippy_crates: ${{ steps.affected.outputs.clippy_crates }}
@@ -183,6 +186,12 @@ jobs:
       matrix:
         arch: [x86_64, aarch64]
     timeout-minutes: 30
+    # On a module-only diff, `cargo narf build build-module` skips every
+    # crate the diff did not change (`CI_BUILD_MODULE_CRATES`, the
+    # planner's `module_crates`), so only the touched `.ko`s build. Empty
+    # on every other run: every `.ko` below builds.
+    env:
+      CI_BUILD_MODULE_CRATES: ${{ needs.changes.outputs.module_only == 'true' && needs.changes.outputs.module_crates || '' }}
     steps:
       - uses: actions/checkout@v5
 
