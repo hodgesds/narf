@@ -510,6 +510,7 @@ fn register_submitter(
             watch: narf_lib::sync::IrqSafeSpinLock::new(watches),
             queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RINGS],
             gangs: narf_lib::sync::IrqSafeSpinLock::new(gangs::Ledger::new()),
+            gang_queue: gangs::GangQueue::new(),
             device_recovery: core::sync::atomic::AtomicBool::new(false),
             written: crate::amdgpu_cs::WrittenUserFences::new(),
             last_change: core::sync::atomic::AtomicU64::new(0),
@@ -1556,12 +1557,15 @@ struct Submitter {
     /// The emit path (OWNER + per-ring contexts) is per-ring.
     watch: narf_lib::sync::IrqSafeSpinLock<[crate::amdgpu_ring_watch::RingWatch; RINGS]>,
     /// Per-ring FIFO of jobs waiting to emit. One drainer per ring serves
-    /// its queue in order; `submit` only enqueues. (Gangs bypass this
-    /// queue: a gang spans two rings and its two tickets must be emitted
-    /// atomically in reservation order on both rings.)
+    /// its queue in order; `submit` only enqueues. Gangs have their own
+    /// FIFO (`gang_queue`): a gang spans two rings, so neither ring's
+    /// drainer can emit it alone.
     queues: [crate::amdgpu_cs::SubmitQueue; RINGS],
     /// Every unfinished graphics/compute gang and its aggregate leader.
     gangs: narf_lib::sync::IrqSafeSpinLock<gangs::Ledger>,
+    /// Gangs waiting to emit, served by one drainer in reservation
+    /// order; `submit` only reserves both tickets and enqueues.
+    gang_queue: gangs::GangQueue,
     /// This generation already asked for whole-device recovery.
     device_recovery: core::sync::atomic::AtomicBool,
     /// Tickets whose user fence the ring wrote at emit time (see
@@ -2269,13 +2273,48 @@ impl crate::amdgpu_cs::Submitter for Submitter {
         alloc::boxed::Box::pin(async move {
             use narf_filesystem::FsError;
             if let Some(pair) = gangs::plan(self, submission)? {
-                // Gangs span two rings and their two tickets must be
-                // emitted atomically in reservation order on both rings,
-                // which the per-ring FIFO cannot express: they keep the
-                // synchronous path, waiting for their dependencies here
-                // (unbounded, as the ioctl used to) before submitting.
-                crate::amdgpu_cs::wait_deps(self.card, deps, u64::MAX).await?;
-                return self.submit_gang(vm, submission, health, pair).await;
+                // Queue the gang like a single-ring job: reserve both
+                // constituent tickets now, return the leader, and let
+                // the gang drainer wait dependencies and ring space.
+                // The ioctl never serializes behind in-flight GPU work
+                // (Linux's scheduler queues the gang the same way).
+                if vm.geometry() != crate::amdgpu_vm::Geometry::GMC12 {
+                    return Err(FsError::InvalidData);
+                }
+                let leader = pair.leader;
+                let tickets = {
+                    let mut watches = self.watch.lock();
+                    let first = watches[0].reserve()?;
+                    match watches[1].reserve() {
+                        Ok(second) => [u64::from(first), (1 << 32) | u64::from(second)],
+                        Err(error) => {
+                            watches[0].unreserve(first);
+                            return Err(error);
+                        }
+                    }
+                };
+                let ticket = tickets[leader];
+                let deps = crate::amdgpu_cs::elide_ordered_deps(self.card, ticket, deps.to_vec());
+                let job = gangs::QueuedGang {
+                    vm: vm.clone(),
+                    submission: submission.clone(),
+                    health: health.clone(),
+                    deps,
+                    pair,
+                    tickets,
+                };
+                if self.gang_queue.push(job) {
+                    let Some(this) = SUBMITTER
+                        .lock()
+                        .clone()
+                        .filter(|s| s.generation == self.generation)
+                    else {
+                        self.fail_gang(tickets, FsError::NoDevice);
+                        return Err(FsError::NoDevice);
+                    };
+                    narf_scheduler::spawn(this.drain_gangs());
+                }
+                return Ok(ticket);
             }
             let first = submission.ibs.first().ok_or(FsError::InvalidData)?;
             let ring = self

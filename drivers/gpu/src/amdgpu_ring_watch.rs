@@ -107,17 +107,32 @@ impl RingWatch {
         now: u64,
     ) -> u32 {
         debug_assert!(self.reserved.contains(&ticket));
-        if self.pending.is_empty() {
+        self.reserved.retain(|t| *t != ticket);
+        // Pending stays in ticket order, not emission order: a gang and a
+        // single-ring job reserve tickets in one order and may emit in
+        // the other, and `progress` completes from the front — an
+        // out-of-order front would let a later ticket's completion retire
+        // an earlier job that has not run yet. Sorted insertion makes
+        // completion conservative: the front's physical fence is the
+        // latest-emitted of the two, so it passes only after both ran.
+        let at = self
+            .pending
+            .iter()
+            .position(|p| (p.ticket.wrapping_sub(ticket) as i32) > 0)
+            .unwrap_or(self.pending.len());
+        if at == 0 {
             self.front_since = now;
         }
-        self.reserved.retain(|t| *t != ticket);
-        self.pending.push_back(Pending {
-            ticket,
-            physical: Some(physical),
-            skipped: false,
-            job,
-            health,
-        });
+        self.pending.insert(
+            at,
+            Pending {
+                ticket,
+                physical: Some(physical),
+                skipped: false,
+                job,
+                health,
+            },
+        );
         ticket
     }
     pub fn busy(&self) -> bool {
@@ -582,5 +597,29 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/amdgpu_cs",
         ring_watch_reserved_ticket_waits_for_publication
+    );
+
+    fn ring_watch_out_of_order_emission_completes_in_ticket_order() -> TestResult {
+        // A gang constituent and a single-ring job reserve in one order
+        // and emit in the other: the later ticket's hardware fence
+        // passing must not complete the earlier ticket before it runs.
+        let health = Arc::new(Health::default());
+        let mut w = RingWatch::new();
+        let earlier = w.reserve().unwrap();
+        let later = w.reserve().unwrap();
+        // Later ticket emits first (physical 10), earlier second (11).
+        w.submitted(later, 10, job(1), health.clone(), 0);
+        w.submitted(earlier, 11, job(1), health, 0);
+        if w.progress(10, 1) != 0 {
+            return TestResult::Fail("later emission completed the earlier ticket early");
+        }
+        if w.progress(11, 2) != later || w.busy() {
+            return TestResult::Fail("both tickets must complete once both fences pass");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu_cs",
+        ring_watch_out_of_order_emission_completes_in_ticket_order
     );
 }
