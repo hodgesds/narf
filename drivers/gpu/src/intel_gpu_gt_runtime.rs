@@ -3868,6 +3868,25 @@ impl Owner {
         }
     }
 
+    /// Roll the display back after a failed system-sleep transition: the
+    /// coordinator does not resume a failing prepare hook, and a resume
+    /// whose relight failed still has to hand a usable device back.
+    /// Replay the AUX backlight intent, relight a Nova panel the quiesce
+    /// actually darkened (its relight replaces the console and reopens
+    /// KMS admission), then reopen any admission the quiesce closed that
+    /// the relight did not. A panel that stays dark is recorded dark;
+    /// admission reopens over that honest state.
+    async fn rollback_display_after_failed_sleep(&self) {
+        let _ = crate::intel_dpcd_bl::resume_for_bar(&self.pending.bar);
+        if let (DisplayOwner::NovaLakeOwned, Some(mode)) = (self.pending.display, self.pending.mode)
+        {
+            if crate::intel_gpu_kms::panel_dark_for_bar(&self.pending.bar).await {
+                let _ = crate::intel_gpu::relight_display(&mode);
+            }
+        }
+        crate::intel_gpu_kms::abort_quiesce_for_bar(&self.pending.bar).await;
+    }
+
     fn display_profile(&self) -> bool {
         self.profile == Ok(display_rpm::Profile::Display)
     }
@@ -4271,7 +4290,11 @@ impl narf_power::system_pm::AsyncSystemPm for Owner {
                 .await
                 .is_err()
             {
+                // The quiesce may already have closed KMS admission (and
+                // darkened a Nova panel) before the step that failed; no
+                // resume hook is coming for a failed prepare.
                 self.discard_vram_backups().await;
+                self.rollback_display_after_failed_sleep().await;
                 return Err(E::Busy);
             }
             // Serialize closing admission with the worker's ready-epoch
@@ -4281,7 +4304,7 @@ impl narf_power::system_pm::AsyncSystemPm for Owner {
                 drop(state);
                 self.discard_vram_backups().await;
                 // Failed prepare hooks are not resumed by the coordinator.
-                let _ = crate::intel_dpcd_bl::resume_for_bar(&self.pending.bar);
+                self.rollback_display_after_failed_sleep().await;
                 return Err(E::Busy);
             }
             self.close_controls();
@@ -4349,15 +4372,10 @@ impl narf_power::system_pm::AsyncSystemPm for Owner {
             drop(state);
             if result.is_err() {
                 // The function never lost power: VRAM still holds the data.
+                // The quiesce closed KMS admission (and darkened a Nova
+                // panel); roll both back, the function is still in D0.
                 self.discard_vram_backups().await;
-                let _ = crate::intel_dpcd_bl::resume_for_bar(&self.pending.bar);
-                // Nova's quiesce turned the panel off; the function is still
-                // in D0, so the resume relight lights it again in place.
-                if let (DisplayOwner::NovaLakeOwned, Some(mode)) =
-                    (self.pending.display, self.pending.mode)
-                {
-                    let _ = crate::intel_gpu::relight_display(&mode);
-                }
+                self.rollback_display_after_failed_sleep().await;
             } else if let Some(awake) = awake {
                 let old = self.system_awake.lock().replace(awake);
                 drop(old);
@@ -4384,8 +4402,24 @@ impl narf_power::system_pm::AsyncSystemPm for Owner {
                 narf_bus::pci::restore_config(&self.pending.cap, &self.pending.device, saved)
                     .map_err(|_| E::DriverError)?;
             }
-            if let Some(mode) = self.pending.mode {
-                crate::intel_gpu::relight_display(&mode).ok_or(E::DriverError)?;
+            // A failed relight leaves a dark panel, not a dead device:
+            // roll KMS admission back over the recorded dark state and
+            // still restart the GT, restore pinned VRAM and drop the
+            // system wakeref below, reporting the failure at the end.
+            // (PCI D0/config-restore failure above stays retryable as
+            // before: `suspended` and the saved config are retained.)
+            let relight_failed = self
+                .pending
+                .mode
+                .is_some_and(|mode| crate::intel_gpu::relight_display(&mode).is_none());
+            if relight_failed {
+                log(
+                    self.pending.index,
+                    "display relight failed after resume; GT restart continues, panel dark",
+                );
+                drop(state);
+                self.rollback_display_after_failed_sleep().await;
+                state = self.state.lock().await;
             }
             state.phase = Phase::Cold;
             state.lnl_flr = None;
@@ -4413,7 +4447,11 @@ impl narf_power::system_pm::AsyncSystemPm for Owner {
             // (the relit panel) keep holding the function as before.
             let awake = self.system_awake.lock().take();
             drop(awake);
-            Ok(())
+            if relight_failed {
+                Err(E::DriverError)
+            } else {
+                Ok(())
+            }
         })
     }
 }

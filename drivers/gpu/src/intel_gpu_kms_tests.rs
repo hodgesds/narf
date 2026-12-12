@@ -2231,6 +2231,22 @@ kernel_test_in!(
     smoke_kms_inherited_fetchers_block_arena_claim
 );
 
+/// A failed suspend preparation (or resume relight) reopens only the
+/// admission its own quiesce closed; a failed or reset-lost owner stays
+/// blocked for recovery, and an unblocked owner is untouched.
+fn smoke_kms_quiesce_abort_reopens_only_its_own_close() -> TestResult {
+    assert!(quiesce_abort_reopens(true, false, false));
+    assert!(!quiesce_abort_reopens(false, false, false));
+    assert!(!quiesce_abort_reopens(true, true, false));
+    assert!(!quiesce_abort_reopens(true, false, true));
+    assert!(!quiesce_abort_reopens(true, true, true));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_kms",
+    smoke_kms_quiesce_abort_reopens_only_its_own_close
+);
+
 #[path = "intel_gpu_color_kms_tests.rs"]
 mod color;
 #[path = "intel_gpu_gen12_legacy_kms_tests.rs"]
