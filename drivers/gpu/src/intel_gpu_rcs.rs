@@ -1499,14 +1499,34 @@ pub trait GpuBacking {
     fn host_frame(&self, _page: u32) -> Option<u64> {
         None
     }
-    /// Zero the whole allocation.
-    fn zero_fill(&self) {
-        let bytes = self.size_pages() as u64 * GTT_PAGE_SIZE;
-        let mut off = 0;
-        while off < bytes {
+    /// Zero `bytes` at `byte_off` (both dword-aligned, inside the
+    /// allocation). The default is the dword loop; the production
+    /// backing overrides it with a bulk fill, because its `write32` is
+    /// volatile and a per-job LRC image is 14 pages of it.
+    fn zero_range(&self, byte_off: u64, bytes: u64) {
+        let mut off = byte_off;
+        while off < byte_off + bytes {
             self.write32(off, 0);
             off += 4;
         }
+    }
+    /// Copy `bytes` from `src` at `src_off` into this backing at
+    /// `byte_off` (all dword-aligned, inside both allocations, which
+    /// must not overlap). Same bulk-override rationale as `zero_range`:
+    /// the golden-image copy on every submission is ~13 pages.
+    fn copy_range_from(&self, byte_off: u64, src: &Self, src_off: u64, bytes: u64)
+    where
+        Self: Sized,
+    {
+        let mut done = 0;
+        while done < bytes {
+            self.write32(byte_off + done, src.read32(src_off + done));
+            done += 4;
+        }
+    }
+    /// Zero the whole allocation.
+    fn zero_fill(&self) {
+        self.zero_range(0, self.size_pages() as u64 * GTT_PAGE_SIZE);
     }
 }
 
@@ -1621,6 +1641,50 @@ impl GpuBacking for FrameBacking {
     fn write32(&self, byte_off: u64, val: u32) {
         // SAFETY: same contract as `read32`.
         unsafe { core::ptr::write_volatile(self.dword_ptr(byte_off), val) }
+    }
+    fn zero_range(&self, byte_off: u64, bytes: u64) {
+        // Non-volatile bulk fill over the direct map, page by page (the
+        // frames are not contiguous). Callers publish with
+        // sync_for_device before the GPU or firmware reads the range,
+        // exactly as after the volatile dword loop this replaces; the
+        // bytes written are identical.
+        let mut done = 0;
+        while done < bytes {
+            let at = byte_off + done;
+            let chunk = (GTT_PAGE_SIZE - at % GTT_PAGE_SIZE).min(bytes - done);
+            // SAFETY: `at` is inside the allocation and `chunk` stays
+            // within its page, so the direct-map pointer plus chunk is
+            // inside the frame this backing owns.
+            unsafe {
+                core::ptr::write_bytes(self.dword_ptr(at) as *mut u8, 0, chunk as usize);
+            }
+            done += chunk;
+        }
+    }
+    fn copy_range_from(&self, byte_off: u64, src: &Self, src_off: u64, bytes: u64) {
+        // Non-volatile bulk copy, page by page on both sides; same
+        // publication contract as `zero_range`. The allocations are
+        // distinct (golden image into a fresh LRC image), so the ranges
+        // cannot overlap.
+        let mut done = 0;
+        while done < bytes {
+            let dst_at = byte_off + done;
+            let src_at = src_off + done;
+            let chunk = (GTT_PAGE_SIZE - dst_at % GTT_PAGE_SIZE)
+                .min(GTT_PAGE_SIZE - src_at % GTT_PAGE_SIZE)
+                .min(bytes - done);
+            // SAFETY: both offsets are inside their allocations and
+            // `chunk` stays within both pages; distinct allocations
+            // cannot overlap.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.dword_ptr(src_at) as *const u8,
+                    self.dword_ptr(dst_at) as *mut u8,
+                    chunk as usize,
+                );
+            }
+            done += chunk;
+        }
     }
 }
 
@@ -4477,6 +4541,43 @@ pub mod tests {
             mem_wr(&self.mem, byte_off, val)
         }
     }
+
+    fn smoke_bulk_zero_and_copy_range() -> TestResult {
+        // The bulk seam the per-job LRC build uses: a partial copy and a
+        // partial zero land exactly their ranges and nothing outside,
+        // across a page boundary on both sides.
+        let backing = |ggtt: u32, fill: u8| FakeBacking {
+            ggtt,
+            pages: 3,
+            mem: Rc::new(RefCell::new(alloc::vec![fill; 3 * 4096])),
+        };
+        let src = backing(0x1000, 0);
+        for i in 0..(3 * 1024) {
+            src.write32(i * 4, 0x5a00_0000 | i as u32);
+        }
+        let dst = backing(0x4000, 0xa5);
+        dst.copy_range_from(4096, &src, 4092, 8192);
+        dst.zero_range(2048, 4096);
+        for i in 0..(3 * 1024) {
+            let at = i * 4;
+            let expected: u32 = if (2048..6144).contains(&at) {
+                0
+            } else if (6144..12288).contains(&at) {
+                0x5a00_0000 | (((at - 4) / 4) as u32)
+            } else {
+                0xa5a5_a5a5
+            };
+            if dst.read32(at) != expected {
+                return TestResult::Fail("bulk range wrote outside its bounds");
+            }
+        }
+        dst.zero_fill();
+        if (0..(3 * 1024)).any(|i| dst.read32(i * 4) != 0) {
+            return TestResult::Fail("zero_fill left a nonzero dword");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/gpu/intel_gpu_rcs", smoke_bulk_zero_and_copy_range);
 
     /// Shared fake GGTT object store (GGTT offset -> backing
     /// bytes), shared between the fake arena and the fake

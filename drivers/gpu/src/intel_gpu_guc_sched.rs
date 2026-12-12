@@ -1393,9 +1393,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         ring.zero_fill();
         if golden_ready {
             let golden = &state_of(&r.engines, engine).golden;
-            for off in (REGS..u64::from(pages) * 4096).step_by(4) {
-                image.write32(off, golden.read32(off));
-            }
+            image.copy_range_from(REGS, golden, REGS, u64::from(pages) * 4096 - REGS);
             if let Some(user) = &user {
                 user.restore(&image);
             }
@@ -2756,9 +2754,12 @@ impl<A: BootAllocator> GuCScheduler<A> {
         }
         let golden = &state_of(&r.engines, engine).golden;
         golden.zero_fill();
-        for off in (REGS..u64::from(image.size_pages()) * 4096).step_by(4) {
-            golden.write32(off, image.read32(off));
-        }
+        golden.copy_range_from(
+            REGS,
+            image,
+            REGS,
+            u64::from(image.size_pages()) * 4096 - REGS,
+        );
         golden.write32(REGS + 3 * 4, 0x00090008);
         if self.platform.is_gen12() {
             golden.write32(REGS + 0x13 * 4, 0);
