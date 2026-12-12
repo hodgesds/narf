@@ -24,7 +24,9 @@
 //!   `_v4` / `_v6`, `alps_hw_init_v3` / `_rushmore_v3` / `_v4` /
 //!   `_v7` / `_ss4_v2` / `_dolphin_v1`, `alps_enter_command_mode`,
 //!   `alps_command_mode_read_reg` / `alps_command_mode_write_reg`,
-//!   `alps_rpt_cmd`, `alps_check_valid_firmware_id`.
+//!   `alps_rpt_cmd`, `alps_check_valid_firmware_id`,
+//!   `alps_get_status`, `alps_tap_mode`, `alps_hw_init_v1_v2`,
+//!   `alps_passthrough_mode_v2`, `alps_poll`.
 //! * `drivers/input/mouse/alps.h` (v6.6) — `ALPS_PROTO_V*`,
 //!   `struct alps_fields`, the `SS4_*_V2` coordinate macros,
 //!   `V7_PACKET_ID`, `MAX_TOUCHES`.
@@ -57,18 +59,15 @@
 //!
 //! Two grounding notes, recorded so a reviewer does not have to
 //! rediscover them:
-//! * The E6/E7/EC report wire here follows `alps.txt` literally
-//!   (`E8-E6-E6-E6-E9`, `E8-E7-E7-E7-E9`, `E8-EC-EC-EC-E9`) and
-//!   matches the fixture-pinned wire in PR #1676. The literal
-//!   Linux wire differs in one byte: `alps_rpt_cmd` sends
-//!   `SETRES` with argument `0x00` (`param[0] = 0` before
-//!   `ps2_command`), so the kernel actually puts
-//!   `E8-00-E6-E6-E6-E9` on the wire. The firmware keys off the
-//!   `SETRES` + 3x `SETSCALE` + `GETINFO` pattern, not the
-//!   resolution argument, and the reply semantics are identical
-//!   either way; if the literal kernel wire is preferred it is a
-//!   one-byte change in [`e6_report`], [`e7_report`] and
-//!   [`ec_report`].
+//! * The E6/E7/EC report wire here is the literal Linux
+//!   `alps_rpt_cmd` wire: `SETRES` with argument `0x00`
+//!   (`param[0] = 0` before `ps2_command`), the repeated command
+//!   three times, then `GETINFO` — `E8-00-E6-E6-E6-E9`,
+//!   `E8-00-E7-E7-E7-E9`, `E8-00-EC-EC-EC-E9`. `alps.txt` writes
+//!   these as `E8-E6-E6-E6-E9` (omitting the `SETRES` argument);
+//!   reading that literally as `SETRES(0xE6)` + two repeats puts
+//!   the first repeat in the argument slot, so the firmware sees
+//!   an out-of-range resolution and only two `SETSCALE`s.
 //! * V9 (`73-03-C8`) is deliberately NOT implemented: Linux
 //!   identifies it only to refuse it (`alps_identify` returns
 //!   `-EINVAL`, "Unsupported ALPS V9 touchpad"), and its packet
@@ -695,15 +694,20 @@ pub trait AlpsTransport {
     }
 }
 
-/// One `alps_rpt_cmd` report (Linux `alps.c`): `SETRES(arg)`,
-/// then the repeated command three times, then `GETINFO` for the
-/// 3 reply bytes. `arg` is the `SETRES` argument byte — per the
-/// module docs this follows `alps.txt` (`0xE6` / `0xE7` /
-/// `0xEC`), not the literal kernel `0x00`.
-fn report_cmd<T: AlpsTransport>(t: &mut T, arg: u8, repeated: u8) -> Option<[u8; 3]> {
-    let _ = t.send_param(CMD_SET_RES, arg);
-    let _ = t.send(repeated);
-    let _ = t.send(repeated);
+/// One `alps_rpt_cmd` report (Linux `alps.c`): the optional init
+/// command with a `0x00` argument (`param[0] = 0` — only
+/// `SETRES` is ever used, so the wire is `E8-00`), then the
+/// repeated command three times, then `GETINFO` for the 3 reply
+/// bytes. ACKs on the init and repeated commands are not checked
+/// (see [`AlpsTransport::send`]): only the `GETINFO` reply
+/// decides.
+fn rpt_cmd<T: AlpsTransport>(t: &mut T, init_command: Option<u8>, repeated: u8) -> Option<[u8; 3]> {
+    if let Some(cmd) = init_command {
+        let _ = t.send_param(cmd, 0x00);
+    }
+    for _ in 0..3 {
+        let _ = t.send(repeated);
+    }
     if !t.send(CMD_GET_INFO) {
         return None;
     }
@@ -714,30 +718,127 @@ fn report_cmd<T: AlpsTransport>(t: &mut T, arg: u8, repeated: u8) -> Option<[u8;
     Some(resp)
 }
 
-/// ALPS "E6 report" (`alps.txt`): wire `E8-E6-E6-E6-E9`, i.e.
-/// `SETRES(0xE6)`, `SETSCALE11`, `SETSCALE11`, `GETINFO`. An
-/// ALPS pad answers `00-00-0A` or `00-00-64` (bits 0–2 of the
-/// first byte are 1 when buttons are pressed).
+/// ALPS "E6 report" (Linux `alps_identify`): wire
+/// `E8-00-E6-E6-E6-E9`, i.e. `SETRES(0)`, `SETSCALE11` three
+/// times, `GETINFO`. An ALPS pad answers `00-00-0A` or
+/// `00-00-64` (bits 0–2 of the first byte are 1 when buttons are
+/// pressed).
 pub fn e6_report<T: AlpsTransport>(t: &mut T) -> Option<[u8; 3]> {
-    report_cmd(t, 0xE6, CMD_SET_SCALE11)
+    rpt_cmd(t, Some(CMD_SET_RES), CMD_SET_SCALE11)
 }
 
-/// ALPS "E7 report" (`alps.txt`): wire `E8-E7-E7-E7-E9`, i.e.
-/// `SETRES(0xE7)`, `SETSCALE21`, `SETSCALE21`, `GETINFO`. The
-/// reply is the model signature; v3/v4 pads answer `73-02-64`,
-/// newer pads `73-03-50` / `73-03-0A` — all start with `0x73`.
+/// ALPS "E7 report" (Linux `alps_identify`): wire
+/// `E8-00-E7-E7-E7-E9`, i.e. `SETRES(0)`, `SETSCALE21` three
+/// times, `GETINFO`. The reply is the model signature; v3/v4
+/// pads answer `73-02-64`, newer pads `73-03-50` / `73-03-0A` —
+/// all start with `0x73`.
 pub fn e7_report<T: AlpsTransport>(t: &mut T) -> Option<[u8; 3]> {
-    report_cmd(t, 0xE7, CMD_SET_SCALE21)
+    rpt_cmd(t, Some(CMD_SET_RES), CMD_SET_SCALE21)
 }
 
 /// ALPS "EC report" (Linux `alps_identify`): wire
-/// `E8-EC-EC-EC-E9`, i.e. `SETRES(0xEC)`, `RESET_WRAP`
+/// `E8-00-EC-EC-EC-E9`, i.e. `SETRES(0)`, `RESET_WRAP`
 /// (`0xEC`) three times, `GETINFO`. The reply is the firmware
 /// id (`88-07` + byte for v3/v4, `88-08` / `88-b*` / `88-c*`
 /// for the newer pads, `73...` for v5) — see
 /// [`valid_firmware_id`] and [`identify`].
 pub fn ec_report<T: AlpsTransport>(t: &mut T) -> Option<[u8; 3]> {
-    report_cmd(t, 0xEC, CMD_RESET_WRAP)
+    rpt_cmd(t, Some(CMD_SET_RES), CMD_RESET_WRAP)
+}
+
+/// ALPS status report (Linux `alps_get_status`): wire
+/// `F5-F5-F5-E9` — `alps_rpt_cmd` with no init command and
+/// `DISABLE` repeated. Returns the 3 status bytes; `None` when
+/// the pad does not answer the `GETINFO`.
+pub fn get_status<T: AlpsTransport>(t: &mut T) -> Option<[u8; 3]> {
+    rpt_cmd(t, None, CMD_DISABLE)
+}
+
+/// Hardware tapping on/off (Linux `alps_tap_mode`): `GETINFO`
+/// (3 reply bytes, discarded), `DISABLE` twice, then
+/// `SETRATE 0x0A` to enable or `SETRES 0x00` to disable, and a
+/// [`get_status`] read-back that must answer. Every command must
+/// be ACKed, as in Linux (`ps2_command` failures abort).
+pub fn tap_mode<T: AlpsTransport>(t: &mut T, enable: bool) -> bool {
+    let (cmd, arg) = if enable {
+        (CMD_SET_RATE, 0x0a)
+    } else {
+        (CMD_SET_RES, 0x00)
+    };
+    if !t.send(CMD_GET_INFO) {
+        return false;
+    }
+    let mut info = [0u8; 3];
+    if !t.recv_exact(&mut info) {
+        return false;
+    }
+    if !t.send(CMD_DISABLE) || !t.send(CMD_DISABLE) || !t.send_param(cmd, arg) {
+        return false;
+    }
+    get_status(t).is_some()
+}
+
+/// v1/v2 pass-through mode (Linux `alps_passthrough_mode_v2`):
+/// `SETSCALE21` (enable) or `SETSCALE11` (disable) three times,
+/// then `DISABLE`, each ACKed; then drain up to three stray
+/// bytes the pad may send (Linux `ps2_drain(ps2dev, 3, 100)`).
+pub fn passthrough_mode_v2<T: AlpsTransport>(t: &mut T, enable: bool) -> bool {
+    let cmd = if enable {
+        CMD_SET_SCALE21
+    } else {
+        CMD_SET_SCALE11
+    };
+    if !t.send(cmd) || !t.send(cmd) || !t.send(cmd) || !t.send(CMD_DISABLE) {
+        return false;
+    }
+    for _ in 0..3 {
+        if t.recv().is_none() {
+            break;
+        }
+    }
+    true
+}
+
+/// `POLL` (`0xEB`) for `buf.len()` reply bytes (Linux
+/// `ps2_command(.., PSMOUSE_CMD_POLL | (len << 8))`).
+fn poll_cmd<T: AlpsTransport>(t: &mut T, buf: &mut [u8]) -> bool {
+    t.send(CMD_POLL) && t.recv_exact(buf)
+}
+
+/// Poll the pad for its current motion packet (Linux
+/// `alps_poll`, used by the resync path): on an `ALPS_PASS`
+/// model, wrap the poll in pass-through mode; `POLL` for one
+/// [`AlpsProtocol::packet_len`]-byte packet, whose first byte
+/// must pass the model's `(b0 & mask0) == byte0` check. When the
+/// byte that lost sync (`badbyte`) looked like a trackstick
+/// packet (`(badbyte & 0xc8) == 0x08`) the trackstick is polled
+/// too, for 6 bytes over the start of the same buffer, exactly
+/// as Linux does. On success `packet` holds the polled bytes
+/// (the first `packet_len` are the packet to process).
+pub fn poll<T: AlpsTransport>(
+    t: &mut T,
+    protocol: AlpsProtocol,
+    badbyte: u8,
+    packet: &mut [u8; 8],
+) -> bool {
+    let len = protocol.packet_len();
+    let pass = protocol.flags & FLAG_PASS != 0;
+    let mut buf = [0u8; 8];
+    if pass {
+        let _ = passthrough_mode_v2(t, true);
+    }
+    let polled = poll_cmd(t, &mut buf[..len]);
+    if pass {
+        let _ = passthrough_mode_v2(t, false);
+    }
+    if !polled || !protocol.is_valid_first_byte(buf[0]) {
+        return false;
+    }
+    if (badbyte & 0xc8) == 0x08 && !poll_cmd(t, &mut buf[..6]) {
+        return false;
+    }
+    *packet = buf;
+    true
 }
 
 /// Identify an ALPS pad over the wire — Linux `alps_identify`:
@@ -775,16 +876,7 @@ pub fn probe_alps_with_id<T: AlpsTransport>(t: &mut T) -> Option<(AlpsProtocol, 
 /// the reply must be a valid firmware id
 /// ([`valid_firmware_id`]). Returns the 3 reply bytes.
 pub fn enter_command_mode<T: AlpsTransport>(t: &mut T) -> Option<[u8; 3]> {
-    let _ = t.send(CMD_RESET_WRAP);
-    let _ = t.send(CMD_RESET_WRAP);
-    let _ = t.send(CMD_RESET_WRAP);
-    if !t.send(CMD_GET_INFO) {
-        return None;
-    }
-    let mut resp = [0u8; 3];
-    if !t.recv_exact(&mut resp) {
-        return None;
-    }
+    let resp = rpt_cmd(t, None, CMD_RESET_WRAP)?;
     if !valid_firmware_id(&resp) {
         return None;
     }
@@ -1204,16 +1296,19 @@ pub fn absolute_mode_v8<T: AlpsTransport>(t: &mut T) -> bool {
 /// mode renders it unusable until reboot). The v3 Pinnacle
 /// path additionally performs the sensitivity register writes
 /// from `alps_hw_init_v3` (`0x0006` / `0x0007 |= 0x01`,
-/// `0x0144 → 0x04`, `0x0159 → 0x03`, `0x0163 = 0x03`,
-/// `0x0162 = 0x04`) and the Rushmore path the full
-/// `alps_hw_init_rushmore_v3` sequence, because those writes
-/// are part of the pads' absolute-mode bring-up, not tap
-/// configuration. Trackstick setup (`alps_setup_trackstick_v3`,
-/// the v6 passthrough extended mode) is NOT done here — it
-/// needs the trackstick presence probe and stays a follow-up.
+/// `0x0144 → 0x04`, `0x0159 → 0x03`, `0x0163` read then
+/// `= 0x03`, `0x0162` read then `= 0x04`) and the Rushmore
+/// path the full `alps_hw_init_rushmore_v3` sequence, because
+/// those writes are part of the pads' absolute-mode bring-up,
+/// not tap configuration. The v1/v2 path is the whole
+/// `alps_hw_init_v1_v2` (tapping + status read-back, the knock,
+/// `SETSTREAM`). Trackstick setup (`alps_setup_trackstick_v3`,
+/// the v6 passthrough extended mode, the v1/v2 `ALPS_PASS`
+/// bracket) is NOT done here — it needs the trackstick
+/// presence probe and stays a follow-up.
 pub fn enter_absolute_mode<T: AlpsTransport>(t: &mut T, version: AlpsVersion) -> bool {
     match version {
-        AlpsVersion::V1 | AlpsVersion::V2 => absolute_mode_v1_v2(t),
+        AlpsVersion::V1 | AlpsVersion::V2 => enter_absolute_mode_v1_v2(t),
         AlpsVersion::V3 => enter_absolute_mode_v3_pinnacle(t),
         AlpsVersion::V3Rushmore => enter_absolute_mode_v3_rushmore(t),
         AlpsVersion::V4 => enter_absolute_mode_v4(t),
@@ -1222,6 +1317,18 @@ pub fn enter_absolute_mode<T: AlpsTransport>(t: &mut T, version: AlpsVersion) ->
         AlpsVersion::V7 => enter_absolute_mode_v7(t),
         AlpsVersion::V8 => absolute_mode_v8(t),
     }
+}
+
+/// v1/v2 bring-up (Linux `alps_hw_init_v1_v2` minus the
+/// `ALPS_PASS` [`passthrough_mode_v2`] bracket — this entry
+/// point gets the version, not the model flags; see
+/// [`enter_absolute_mode`]): hardware tapping on with its status
+/// read-back ([`tap_mode`] / [`get_status`]), the
+/// [`absolute_mode_v1_v2`] knock, then `SETSTREAM` — the knock
+/// leaves the pad in poll (remote) mode, and "ALPS needs stream
+/// mode, otherwise it won't report any data".
+fn enter_absolute_mode_v1_v2<T: AlpsTransport>(t: &mut T) -> bool {
+    tap_mode(t, true) && absolute_mode_v1_v2(t) && t.send(CMD_SET_STREAM)
 }
 
 /// v3 Pinnacle bring-up (Linux `alps_hw_init_v3` minus the
@@ -1254,6 +1361,7 @@ fn enter_absolute_mode_v3_pinnacle<T: AlpsTransport>(t: &mut T) -> bool {
         if !write_current_reg(t, table, 0x03) {
             return None;
         }
+        read_reg(t, table, addr_command, 0x0163)?;
         if !write_reg(t, table, addr_command, 0x0163, 0x03) {
             return None;
         }
