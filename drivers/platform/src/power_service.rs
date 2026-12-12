@@ -298,12 +298,16 @@ pub fn init() {
     // what keeps the store's fail-closed shape honest — no
     // composition, no consumer, ENODEV.
     narf_power::sleep_request::set_sleep_request_hook(forward_sleep_request);
+    // A log line only, by design: Linux has no in-kernel low-battery
+    // warning or action. The hook fires at UPower's Critical level
+    // (discharging at or below 5%, AC offline); suspending or powering
+    // off at its Action level stays userspace policy.
     let _ = service::install_warning_hook(
         &cap,
         Arc::new(|| {
             let _ = writeln!(
                 narf_console::Writer,
-                "  power-service: WARNING: battery critical with AC offline — save your work"
+                "  power-service: WARNING: battery at or below 5% with AC offline — save your work"
             );
         }),
     );

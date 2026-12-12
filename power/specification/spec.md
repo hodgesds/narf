@@ -2870,7 +2870,27 @@ may evaluate AML — never invoked under the service lock), falls
 back to event-cached AC / lid state, drains the button-press
 counters into the snapshot exactly once, and edge-triggers the
 warning hook on a transition into `LaptopStateSnapshot::
-is_running_low_on_battery()` when policy enables it. The §3.3
+is_running_low_on_battery()` when policy enables it.
+
+Linux has no in-kernel low-battery warning: it exposes
+`capacity`, `capacity_level`, `alarm` and change uevents, and
+UPower's `up_daemon_compute_warning_level()` decides. NARF keeps a
+warning hook for its console, but its trigger follows UPower's
+default policy (`LaptopStateSnapshot::battery_warning_level()`):
+no warning unless the composite battery (all batteries folded
+together, charging if any charges) is discharging and the AC
+adapter is known to be offline — an unknown AC read is not "on
+battery" — then Low at or below 20%, Critical at or below 5% and
+Action at or below 2% of last-full capacity. A battery whose
+capacity is unknown counts as 5% when `_BST` sets CRITICAL, as
+UPower's `capacity_level` fallback does; otherwise the `_BST`
+CRITICAL bit (the firmware's `design_capacity_low`) plays no part.
+The hook fires once on reaching Critical and re-arms only when a
+snapshot shows AC online, the battery above 20%, or the battery
+gone, so a battery hovering at the threshold or a flapping state
+bit does not re-fire it. The hook only logs: the kernel takes no
+action at UPower's Action level, which stays userspace policy. The
+§3.3
 production-S3 arm/validated gates are unchanged: the service
 requests suspend, the core still decides.
 
@@ -2915,7 +2935,8 @@ error is logged for that slot and does not hide an otherwise readable pack.
 The platform battery provider behind `StateProviders.battery`
 returns a list of readable packs from one inventory. Its first entry
 supplies the primary info and state; subsequent entries populate
-`extra_batteries` and also participate in the critical-low warning.
+`extra_batteries` and are folded into the composite battery the
+critical-low warning reads.
 The composition root (`drivers/platform` power-service wiring)
 checks each ACPI control-method battery (`PNP0C0A`) for presence,
 preferring `BAT0` and otherwise ordering by full namespace path.
