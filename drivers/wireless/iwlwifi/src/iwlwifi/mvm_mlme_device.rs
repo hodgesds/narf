@@ -299,9 +299,11 @@ impl Device {
             return Err(WirelessError::NotSupported);
         }
         let channel = self.mlme_channel(req.frequency_mhz)?;
-        // `nl80211_crypto_settings`: a supplicant RSNE or WPA element, or
-        // Privacy without either (WEP), is an external-supplicant
-        // association; otherwise only an unprotected BSS associates.
+        // `nl80211_crypto_settings`: a supplicant RSNE or WPA element,
+        // Privacy without either (WEP), or a WPS element on an
+        // unprotected BSS (the enrollee association) is an
+        // external-supplicant association; otherwise only an
+        // unprotected BSS associates.
         let wpa = {
             let mut rest = req.ie.as_slice();
             let mut found = false;
@@ -314,18 +316,21 @@ impl Device {
             }
             found
         };
-        let security =
-            if super::super::sc_security::rsn_element(&req.ie).is_some() || wpa || req.privacy {
-                Some(ExternalSecurity {
-                    use_mfp: req.use_mfp,
-                    privacy: req.privacy,
-                    control_port: req.control_port,
-                })
-            } else if req.use_mfp {
-                return Err(WirelessError::InvalidArgs);
-            } else {
-                None
-            };
+        let security = if super::super::sc_security::rsn_element(&req.ie).is_some()
+            || wpa
+            || req.privacy
+            || narf_wireless::wps_element(&req.ie)
+        {
+            Some(ExternalSecurity {
+                use_mfp: req.use_mfp,
+                privacy: req.privacy,
+                control_port: req.control_port,
+            })
+        } else if req.use_mfp {
+            return Err(WirelessError::InvalidArgs);
+        } else {
+            None
+        };
         // A current association ends first, without a frame on air; a
         // Reassociation Request still names it.
         if let Some(current) = self.connected_bssid() {
@@ -472,6 +477,7 @@ impl Device {
                 let mode = match &assoc.security {
                     Some(security) => SecurityMode::External {
                         mfp: security.use_mfp,
+                        privacy: security.privacy,
                     },
                     None => SecurityMode::Open,
                 };

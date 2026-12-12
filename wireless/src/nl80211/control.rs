@@ -414,6 +414,9 @@ impl Credential {
             Credential::Open => Akm::Open,
             Credential::Psk(_) => Akm::Psk,
             Credential::Sae(_) => Akm::Sae,
+            // An unprotected external association (WPS enrollee) joins
+            // an open BSS; a protected one never does.
+            Credential::External(e) if !e.privacy => Akm::Open,
             Credential::External(_) => Akm::Rsn,
         }
     }
@@ -1359,17 +1362,31 @@ fn parse_operation_caps(
                     || attr(attrs, 42)
                         .map(elements)
                         .transpose()?
-                        .is_some_and(|ies| ies.iter().any(|(id, _)| *id == 48)))
+                        .is_some_and(|ies| ies.iter().any(|(id, _)| *id == 48))
+                    || crate::wps_element(attr(attrs, 42).unwrap_or(&[])))
             {
-                // No PMK / SAE password on a protected network: the
-                // supplicant runs the handshake. Open System only: SAE over
-                // CONNECT would need the external-auth flow.
-                if auth != 0 {
+                // No PMK / SAE password: the supplicant runs the
+                // handshake (protected network), or the WPS exchange on
+                // an open enrollee association -- WPS is userspace-owned
+                // (hostap M1-M8), so the kernel's job is carrying the
+                // WPS element into the Association Request and EAP-WSC
+                // over the control port, with no packet-type check.
+                // Privacy follows the request, never invented: an AKM or
+                // cipher attribute alone does not make the association
+                // WEP. Open System only: SAE over CONNECT would need the
+                // external-auth flow, and MFP needs a protected BSS.
+                let privacy = attr(attrs, 70).is_some()
+                    || u32_attr(attrs, 75)?.unwrap_or(0) != 0
+                    || attr(attrs, 42)
+                        .map(elements)
+                        .transpose()?
+                        .is_some_and(|ies| ies.iter().any(|(id, _)| *id == 48));
+                if auth != 0 || !privacy && mfp != 0 {
                     return Err(EOPNOTSUPP);
                 }
                 Credential::External(crate::ExternalSecurity {
                     use_mfp: mfp == 1,
-                    privacy: true,
+                    privacy,
                     control_port: port,
                 })
             } else {

@@ -36,6 +36,7 @@ impl Credential {
             },
             Credential::External(security) => SecurityMode::External {
                 mfp: security.use_mfp,
+                privacy: security.privacy,
             },
         }
     }
