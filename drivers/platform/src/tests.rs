@@ -120,6 +120,24 @@ kernel_test_in!(
     smoke_smbus_probe_accepts_smbus_device
 );
 
+fn smoke_smbus_pec_capability() -> TestResult {
+    // #2752: Linux i801 gives FEATURE_SMBUS_PEC to ICH4 and later
+    // only; the class match can also bind non-Intel SMBus functions,
+    // whose register files have no AUX_CTL, so they get no PEC.
+    use crate::smbus::{host_has_pec, SMBUS_ICH9_DEV, SMBUS_PCH_DEV, SMBUS_VENDOR};
+    if !host_has_pec(SMBUS_VENDOR, SMBUS_ICH9_DEV) || !host_has_pec(SMBUS_VENDOR, SMBUS_PCH_DEV) {
+        return TestResult::Fail("ICH9 / PCH SMBus hosts must check PEC in hardware");
+    }
+    if host_has_pec(SMBUS_VENDOR, 0x2483) || host_has_pec(SMBUS_VENDOR, 0x2413) {
+        return TestResult::Fail("ICH3 and older have no hardware PEC");
+    }
+    if host_has_pec(0x1022, SMBUS_ICH9_DEV) {
+        return TestResult::Fail("a non-Intel SMBus function must not get PEC");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/smbus", smoke_smbus_pec_capability);
+
 fn smoke_asus_wmi_fan_curve_interpolate() -> TestResult {
     let curve = crate::asus_wmi::FanCurve::new((40, 20), (60, 40), (75, 70), (90, 100));
     if curve.interpolate(30) != 20 {

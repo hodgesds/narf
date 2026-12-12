@@ -27,6 +27,8 @@
 //! | 0x05   | HST_D0    | u8    | Host Data 0                  |
 //! | 0x06   | HST_D1    | u8    | Host Data 1                  |
 //! | 0x07   | HOST_BLOCK_DB | u8 | Host Block Data Byte         |
+//! | 0x0C   | AUX_STS   | u8    | Auxiliary Status (ICH4+)     |
+//! | 0x0D   | AUX_CTL   | u8    | Auxiliary Control (ICH4+)    |
 //!
 //! HST_CNT bits: bit 6 = START, bits[4:2] = SMB_CMD_PROTOCOL.
 //!   000 = Quick     001 = Byte         010 = Byte Data
@@ -35,6 +37,20 @@
 //! HST_STS bits: bit 0 = HOST_BUSY, bit 1 = INTR (success), bit 2 =
 //!   DEV_ERR, bit 3 = BUS_ERR, bit 4 = FAILED, bit 7 = BYTE_DONE
 //!   (one block byte clocked in). Write-1-to-clear.
+//!
+//! ## Packet error checking (PEC)
+//!
+//! ICH4 and later append and check the SMBus PEC byte in hardware:
+//! AUX_CTL bit 0 (AAC, "automatically append CRC") turns it on for
+//! the next transaction, and a PEC mismatch on a read reports
+//! DEV_ERR with AUX_STS bit 0 (CRCE) set. This driver follows Linux
+//! `drivers/i2c/busses/i2c-i801.c` `i801_access`: the `*_pec`
+//! transactions set AAC only for a caller that asks for PEC on a host
+//! that has it, clear it on every other transaction and again after
+//! each PEC transaction, clear a stale CRCE before starting, and
+//! report a DEV_ERR with CRCE as [`SmbusError::PecError`] (i801's
+//! `-EBADMSG`) rather than as a NAK. On a host without PEC the
+//! request is ignored, as i801 ignores `I2C_CLIENT_PEC` there.
 
 extern crate alloc;
 
@@ -67,6 +83,18 @@ const SMB_XMIT_SLVA: u16 = 0x04;
 const SMB_HST_D0: u16 = 0x05;
 const SMB_HST_D1: u16 = 0x06;
 const SMB_HOST_BLOCK_DB: u16 = 0x07;
+/// Auxiliary Status (ICH4 and later; i801 `SMBAUXSTS`).
+const SMB_AUX_STS: u16 = 0x0C;
+/// Auxiliary Control (ICH4 and later; i801 `SMBAUXCTL`).
+const SMB_AUX_CTL: u16 = 0x0D;
+
+// AUX_STS / AUX_CTL bits.
+/// CRCE: the last read's PEC byte did not match (write-1-to-clear;
+/// i801 `SMBAUXSTS_CRCE`).
+const AUX_STS_CRCE: u8 = 1 << 0;
+/// AAC: append / check the PEC byte in hardware (i801
+/// `SMBAUXCTL_CRC`).
+const AUX_CTL_CRC: u8 = 1 << 0;
 
 // HST_STS bits.
 const STS_HOST_BUSY: u8 = 1 << 0;
@@ -99,12 +127,33 @@ pub enum SmbusError {
     BusError,
     Failed,
     Timeout,
+    /// The device answered but the PEC byte did not match the
+    /// transaction (DEV_ERR with AUX_STS.CRCE; Linux i801 returns
+    /// `-EBADMSG`).
+    PecError,
+}
+
+/// Intel SMBus hosts without hardware PEC: 82801AA (ICH), 82801AB
+/// (ICH0), 82801BA (ICH2) and 82801CA (ICH3). Linux i801 gives every
+/// later part `FEATURE_SMBUS_PEC` (`FEATURES_ICH4` and up).
+const NO_PEC_DEVS: [u16; 4] = [0x2413, 0x2423, 0x2443, 0x2483];
+
+/// Whether the SMBus function `vendor:device` checks PEC in hardware.
+/// Only Intel ICH4-and-later hosts do; the class match in
+/// [`register_pci_driver`] can bind other vendors' SMBus functions,
+/// whose register files have no AUX_CTL / AUX_STS at these offsets,
+/// so they never get PEC.
+pub fn host_has_pec(vendor: u16, device: u16) -> bool {
+    vendor == SMBUS_VENDOR && !NO_PEC_DEVS.contains(&device)
 }
 
 #[derive(Debug)]
 pub struct Smbus {
     /// IO-space base address (BAR4).
     io_base: u16,
+    /// The host appends and checks PEC in hardware
+    /// ([`host_has_pec`]).
+    pec_capable: bool,
 }
 
 impl Smbus {
@@ -122,7 +171,86 @@ impl Smbus {
         // `narf-bus::map_bar` path expects MMIO — for SMBus we
         // dig into device.bars directly.
         let io_base = io_bar4(device).ok_or(SmbusError::BarMissing)?;
-        Ok(Self { io_base })
+        let host = Self {
+            io_base,
+            pec_capable: host_has_pec(device.id.vendor, device.id.device),
+        };
+        if host.pec_capable {
+            // Firmware may leave AAC set; i801_probe clears it so
+            // only a caller that asks for PEC gets it.
+            // SAFETY: x86_64 PIO; SMBus IO window owned by us.
+            unsafe {
+                let ctl = pio_in8(io_base + SMB_AUX_CTL);
+                pio_out8(io_base + SMB_AUX_CTL, ctl & !AUX_CTL_CRC);
+            }
+        }
+        Ok(host)
+    }
+
+    /// Whether this host checks PEC in hardware. When it does not,
+    /// the `*_pec` transactions run without PEC.
+    pub fn supports_pec(&self) -> bool {
+        self.pec_capable
+    }
+
+    /// Wait for the host to go idle, then program AUX_CTL.AAC for
+    /// the next transaction as i801_access does: set when `pec` is
+    /// asked for on a PEC-capable host, cleared otherwise, after
+    /// clearing a stale CRCE (`i801_check_pre`). Returns whether the
+    /// transaction runs with PEC.
+    fn begin(&self, pec: bool) -> Result<bool, SmbusError> {
+        self.wait_idle()?;
+        if !self.pec_capable {
+            return Ok(false);
+        }
+        // SAFETY: x86_64 PIO; SMBus IO window owned by us, host idle.
+        unsafe {
+            let crce = pio_in8(self.io_base + SMB_AUX_STS) & AUX_STS_CRCE;
+            if crce != 0 {
+                pio_out8(self.io_base + SMB_AUX_STS, crce);
+            }
+            let ctl = pio_in8(self.io_base + SMB_AUX_CTL);
+            let ctl = if pec {
+                ctl | AUX_CTL_CRC
+            } else {
+                ctl & !AUX_CTL_CRC
+            };
+            pio_out8(self.io_base + SMB_AUX_CTL, ctl);
+        }
+        Ok(pec)
+    }
+
+    /// Close a transaction opened by [`Smbus::begin`]. A DEV_ERR
+    /// with CRCE set is a PEC mismatch, not a NAK
+    /// (`i801_check_post`), and CRCE is cleared; AAC is cleared
+    /// after a PEC transaction because some firmware dislikes it
+    /// left on across reboot or resume (i801_access).
+    fn finish<R>(&self, hwpec: bool, result: Result<R, SmbusError>) -> Result<R, SmbusError> {
+        if !self.pec_capable {
+            return result;
+        }
+        let result = match result {
+            Err(SmbusError::DeviceError) => {
+                // SAFETY: x86_64 PIO; SMBus IO window owned by us.
+                let crce = unsafe { pio_in8(self.io_base + SMB_AUX_STS) } & AUX_STS_CRCE;
+                if crce != 0 {
+                    // SAFETY: same.
+                    unsafe { pio_out8(self.io_base + SMB_AUX_STS, crce) };
+                    Err(SmbusError::PecError)
+                } else {
+                    Err(SmbusError::DeviceError)
+                }
+            }
+            other => other,
+        };
+        if hwpec {
+            // SAFETY: x86_64 PIO; SMBus IO window owned by us.
+            unsafe {
+                let ctl = pio_in8(self.io_base + SMB_AUX_CTL);
+                pio_out8(self.io_base + SMB_AUX_CTL, ctl & !AUX_CTL_CRC);
+            }
+        }
+        result
     }
 
     /// Wait for HOST_BUSY to clear, then clear status latches.
@@ -214,7 +342,7 @@ impl Smbus {
     /// SMBus protocol "Read Byte Data" (§16.x): sends START, addr +
     /// R/W=W, cmd, repeated START, addr + R/W=R, reads one byte.
     pub fn read_byte_data(&self, addr: u8, cmd: u8) -> Result<u8, SmbusError> {
-        self.wait_idle()?;
+        self.begin(false)?;
         // SAFETY: x86_64 PIO.
         unsafe {
             // bit 0 = read direction.
@@ -230,7 +358,7 @@ impl Smbus {
 
     /// Write one byte `value` at `cmd` on device `addr`.
     pub fn write_byte_data(&self, addr: u8, cmd: u8, value: u8) -> Result<(), SmbusError> {
-        self.wait_idle()?;
+        self.begin(false)?;
         // SAFETY: x86_64 PIO.
         unsafe {
             pio_out8(self.io_base + SMB_XMIT_SLVA, addr << 1);
@@ -244,7 +372,19 @@ impl Smbus {
 
     /// Read a 16-bit word at `cmd` from device `addr`.
     pub fn read_word_data(&self, addr: u8, cmd: u8) -> Result<u16, SmbusError> {
-        self.wait_idle()?;
+        self.read_word_data_pec(addr, cmd, false)
+    }
+
+    /// [`Smbus::read_word_data`], with the PEC byte read and checked
+    /// in hardware when `pec` is set and the host supports it (Linux
+    /// `I2C_CLIENT_PEC`). A mismatch is [`SmbusError::PecError`].
+    pub fn read_word_data_pec(&self, addr: u8, cmd: u8, pec: bool) -> Result<u16, SmbusError> {
+        let hwpec = self.begin(pec)?;
+        let result = self.read_word_xfer(addr, cmd);
+        self.finish(hwpec, result)
+    }
+
+    fn read_word_xfer(&self, addr: u8, cmd: u8) -> Result<u16, SmbusError> {
         // SAFETY: x86_64 PIO.
         unsafe {
             pio_out8(self.io_base + SMB_XMIT_SLVA, (addr << 1) | 1);
@@ -264,7 +404,24 @@ impl Smbus {
     /// SMBus protocol "Write Word Data": START, addr + W, cmd,
     /// data-low, data-high, STOP (low byte first on the wire).
     pub fn write_word_data(&self, addr: u8, cmd: u8, value: u16) -> Result<(), SmbusError> {
-        self.wait_idle()?;
+        self.write_word_data_pec(addr, cmd, value, false)
+    }
+
+    /// [`Smbus::write_word_data`], with the PEC byte appended in
+    /// hardware when `pec` is set and the host supports it.
+    pub fn write_word_data_pec(
+        &self,
+        addr: u8,
+        cmd: u8,
+        value: u16,
+        pec: bool,
+    ) -> Result<(), SmbusError> {
+        let hwpec = self.begin(pec)?;
+        let result = self.write_word_xfer(addr, cmd, value);
+        self.finish(hwpec, result)
+    }
+
+    fn write_word_xfer(&self, addr: u8, cmd: u8, value: u16) -> Result<(), SmbusError> {
         let [lo, hi] = value.to_le_bytes();
         // SAFETY: x86_64 PIO.
         unsafe {
@@ -289,7 +446,25 @@ impl Smbus {
     /// ([`SmbusError::Failed`]) — the caller never sees a partial
     /// or over-long block.
     pub fn read_block_data(&self, addr: u8, cmd: u8, buf: &mut [u8]) -> Result<usize, SmbusError> {
-        self.wait_idle()?;
+        self.read_block_data_pec(addr, cmd, buf, false)
+    }
+
+    /// [`Smbus::read_block_data`], with the PEC byte read and checked
+    /// in hardware when `pec` is set and the host supports it. A
+    /// mismatch is [`SmbusError::PecError`].
+    pub fn read_block_data_pec(
+        &self,
+        addr: u8,
+        cmd: u8,
+        buf: &mut [u8],
+        pec: bool,
+    ) -> Result<usize, SmbusError> {
+        let hwpec = self.begin(pec)?;
+        let result = self.read_block_xfer(addr, cmd, buf);
+        self.finish(hwpec, result)
+    }
+
+    fn read_block_xfer(&self, addr: u8, cmd: u8, buf: &mut [u8]) -> Result<usize, SmbusError> {
         // SAFETY: x86_64 PIO.
         unsafe {
             pio_out8(self.io_base + SMB_XMIT_SLVA, (addr << 1) | 1);
@@ -346,7 +521,8 @@ impl Smbus {
         if buf.is_empty() || buf.len() > 32 {
             return Err(SmbusError::Failed);
         }
-        self.wait_idle()?;
+        // i801 never uses PEC for I2C block transactions.
+        self.begin(false)?;
         // SAFETY: x86_64 PIO.
         unsafe {
             // R/#W clear even when reading; command in DAT1.
@@ -402,7 +578,7 @@ impl Smbus {
         if data.is_empty() || data.len() > 32 {
             return Err(SmbusError::Failed);
         }
-        self.wait_idle()?;
+        self.begin(false)?;
         // SAFETY: x86_64 PIO.
         unsafe {
             pio_out8(self.io_base + SMB_XMIT_SLVA, addr << 1);
