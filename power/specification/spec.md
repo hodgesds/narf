@@ -2190,8 +2190,10 @@ delay store `set_autosuspend_delay_nowait`: the policy and usage count change
 at once, the resume or idle check Linux runs inside the store is queued
 (`RPM_ASYNC`), so a store never runs a device callback. A PCI function with
 no owner shows a never-enabled device: `unsupported`, times 0, `control`
-"on" (`pci_pm_init` forbids); a store of "auto" is recorded and shown but has
-no effect (LINUX-GAP), and a later owner starts from its own policy. A
+"on" (`pci_pm_init` forbids); a store of "auto" is recorded and shown, and
+carries into the owner that registers later (`register` runs `allow` on it,
+dropping the probe's forbid reference), as Linux's `dev->power.runtime_auto`
+survives the bind — a driver that forbids after registering still wins. A
 driver that publishes its own policy files (the Intel GPU) claims the policy:
 the generic stores return EBUSY and its group replaces the generic files.
 

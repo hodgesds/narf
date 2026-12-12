@@ -29,7 +29,10 @@
 //! (`runtime_pm_pci::register_pci_device` and `driver_pm::register` do);
 //! a function without one reads as Linux shows a device whose runtime PM
 //! was never enabled — `runtime_status` "unsupported", times 0 — with
-//! `control` "on" (`pci_pm_init` forbids runtime PM). A function's
+//! `control` "on" (`pci_pm_init` forbids runtime PM), until userspace
+//! writes "auto": the recorded choice then carries into the owner that
+//! registers later, as `dev->power.runtime_auto` survives a bind. A
+//! function's
 //! `async` is its `power.async_suspend` in [`crate::device_pm`]: "enabled"
 //! from `pci_pm_init` unless a PCI fixup cleared it, and a store switches
 //! whether the device-PM fan-out suspends the function asynchronously.
@@ -166,11 +169,12 @@ impl RuntimePmSysfs for Unmanaged {
         RpmSysfsState::unmanaged(UNMANAGED_AUTO.lock().contains(&self.0))
     }
     fn set_runtime_auto(&self, auto: bool) -> Result<(), FsError> {
-        // LINUX-GAP: Linux keeps `runtime_auto` on a device whose runtime
-        // PM is disabled and acts on it once a driver enables runtime PM.
-        // NARF records the choice and shows it, but no owner exists to act
-        // on it: "auto" has no power effect, and an owner registering later
-        // starts from its own policy (`register` drops this).
+        // Linux keeps `runtime_auto` on a device whose runtime PM is
+        // disabled and acts on it once a driver enables runtime PM. No
+        // owner exists yet to act on it, so the choice is recorded here
+        // and carried into the owner that registers later (`register`
+        // runs `pm_runtime_allow` on it); until then "auto" has no power
+        // effect beyond what the files show.
         let mut list = UNMANAGED_AUTO.lock();
         list.retain(|a| *a != self.0);
         if auto {
@@ -342,6 +346,12 @@ static UNMANAGED_AUTO: IrqSafeSpinLock<Vec<BusAddr>> = IrqSafeSpinLock::new(Vec:
 
 /// Make `rpm` the runtime-PM owner the `power/` group of the bus device at
 /// `addr` shows, replacing an earlier one (a rebind).
+///
+/// A `power/control` write of "auto" made while the function had no owner
+/// carries into `rpm`, as Linux's `dev->power.runtime_auto` survives the
+/// bind: `pm_runtime_allow` drops the forbid reference a probe leaves
+/// held, so the file does not flip back to "on" with no user action. A
+/// driver that forbids after registering still wins.
 pub fn register(addr: BusAddr, rpm: &Arc<RuntimePmDevice>) {
     {
         let mut devices = DEVICES.lock();
@@ -352,7 +362,15 @@ pub fn register(addr: BusAddr, rpm: &Arc<RuntimePmDevice>) {
             driver_policy: false,
         });
     }
-    UNMANAGED_AUTO.lock().retain(|a| *a != addr);
+    let recorded_auto = {
+        let mut list = UNMANAGED_AUTO.lock();
+        let recorded = list.contains(&addr);
+        list.retain(|a| *a != addr);
+        recorded
+    };
+    if recorded_auto {
+        rpm.allow();
+    }
 }
 
 /// The driver publishing its own policy files for `rpm` owns `control`
