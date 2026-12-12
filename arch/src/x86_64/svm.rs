@@ -23,22 +23,24 @@
 //! headers named above; nothing here is invented, and anything
 //! not yet grounded is left out rather than guessed.
 //!
-//! Scope of this slice, honestly: feature detection, the VMCB
-//! layout with compile-time offset fixtures, intercept bit
-//! definitions, exit-code decode, ASID allocation, and the
-//! per-CPU enable sequence expressed as a pure plan that a
-//! later lane can execute. There is deliberately **no** VMRUN
-//! entry/exit path and no code that writes EFER.SVME or
-//! VM_HSAVE_PA yet — that step is untested on silicon until
-//! Daniel validates it on AMD hardware, so it does not ship
-//! disguised as working. NPT page-table wiring and the KVM
-//! userspace ABI belong to sibling lanes.
+//! Scope, honestly: feature detection, the VMCB layout with
+//! compile-time offset fixtures, intercept bit definitions,
+//! exit-code decode, ASID allocation, the per-CPU enable
+//! plan, and (P1) single-vCPU execution — VMCB construction,
+//! enable/disable execution, the VMRUN entry/exit loop, and
+//! exit dispatch for HLT/IO/MMIO/CPUID/MSR/VMMCALL/shutdown/
+//! interrupt-window. Execution is hardware-untested until
+//! Daniel validates it on AMD silicon; the payload fixture
+//! skips with a reason wherever SVM/NP is unavailable. NPT
+//! table building and the KVM userspace ABI belong to
+//! sibling lanes (#3438); this file consumes a built NPT
+//! root through a minimal interface.
 
 #![cfg(target_arch = "x86_64")]
 #![allow(dead_code)]
 
 use crate::x86_64::cpuid::cpuid;
-use crate::x86_64::msr::{rdmsr, IA32_EFER};
+use crate::x86_64::msr::{rdmsr, wrmsr, IA32_EFER};
 
 /// `MSR_VM_CR` — SVM control/lock MSR (APM Vol. 2 §15.4).
 pub const MSR_VM_CR: u32 = 0xC001_0114;
@@ -987,6 +989,12 @@ pub enum EnableError {
     /// Host save area physical address is not 4 KiB aligned
     /// (or is zero, which is never a valid allocation).
     HsaveMisaligned(u64),
+    /// `EFER.SVME` was already set: firmware or an outer
+    /// hypervisor owns SVM on this CPU.
+    AlreadyEnabled,
+    /// SVME did not stick after being written; enable was
+    /// rolled back.
+    SvmeNotSet,
 }
 
 /// Validated per-CPU enable steps, in execution order. A
@@ -1027,6 +1035,1454 @@ pub fn plan_enable(caps: &SvmCaps, hsave_pa: Option<u64>) -> Result<EnablePlan, 
         set_efer_svme: !caps.efer_svme,
     })
 }
+
+// ── P1 single-vCPU execution ───────────────────────────────────
+//
+// This section executes the foundation above: per-CPU enable,
+// VMCB construction for a long-mode guest, the VMRUN entry/exit
+// loop, and exit dispatch. Scope, honestly:
+//
+// - One vCPU, nested virtualization OFF (all SVM instructions
+//   intercept; VMMCALL is the hypercall, the rest inject #UD),
+//   no AVIC/APICv, no in-kernel irqchip, no migration state.
+// - The caller owns every physical page (VMCB, host VMCB, HSAVE,
+//   IOPM, MSRPM, NPT tables, guest RAM) and allocates them
+//   lazily on first use; nothing here allocates, and nothing
+//   runs at boot. That keeps the all-modules/lazy-use rule:
+//   enabling SVM is the first moment any of this state exists.
+// - NPT tables themselves belong to the EPT/NPT lane (#3438);
+//   here a built root is consumed through the minimal
+//   [`NptRoot`]/[`Memslot`] interface so the two slices meet
+//   without duplicating a page-table builder.
+// - Preemption is not solved: with host interrupts masked a
+//   guest that never exits holds the CPU. INTR intercepts and
+//   the VINTR interrupt window are wired so a scheduler can
+//   bound that later (preemption timer / IPI + exit request);
+//   the in-kernel payload fixture is bounded by construction.
+// - Speculation controls on entry/exit (IBRS/STIBP/SSBD, L1D
+//   flush policy) are a remainder: guest WRMSR to SPEC_CTRL is
+//   default-denied below, but host mitigation state is not yet
+//   saved/restored around VMRUN.
+// - Hardware-untested until Daniel runs the payload fixture on
+//   AMD silicon (or nested SVM); the fixture skips with a
+//   reason wherever SVM/NP is unavailable, never fake-passes.
+
+/// `int_ctl` bits (APM Table B-1; Linux `asm/svm.h` V_* masks).
+pub mod int_ctl {
+    /// Bits 0..3: virtual TPR.
+    pub const V_TPR_MASK: u32 = 0xF;
+    /// Bit 8: virtual interrupt pending.
+    pub const V_IRQ: u32 = 1 << 8;
+    /// Bit 9: guest GIF state (1 = guest interrupts unblocked
+    /// by GIF).
+    pub const V_GIF: u32 = 1 << 9;
+    /// Bit 11: virtual NMI pending.
+    pub const V_NMI_PENDING: u32 = 1 << 11;
+    /// Bit 12: virtual NMI blocking.
+    pub const V_NMI_BLOCKING: u32 = 1 << 12;
+    /// Bits 16..19: virtual interrupt priority.
+    pub const V_INTR_PRIO_SHIFT: u32 = 16;
+    pub const V_INTR_PRIO_MASK: u32 = 0xF << V_INTR_PRIO_SHIFT;
+    /// Bit 20: ignore V_TPR when delivering V_IRQ.
+    pub const V_IGN_TPR: u32 = 1 << 20;
+    /// Bit 24: virtual interrupt masking (host INTR masked
+    /// while in guest; AVIC-era, left clear here).
+    pub const V_INTR_MASKING: u32 = 1 << 24;
+    /// Bit 25: virtual GIF enable (VGIF feature).
+    pub const V_GIF_ENABLE: u32 = 1 << 25;
+    /// Bit 31: AVIC enable (left clear; no AVIC in P1).
+    pub const AVIC_ENABLE: u32 = 1 << 31;
+}
+
+/// Size of the I/O permission bitmap: one bit per port,
+/// 65536 ports (APM §15.5). Bit set = intercept.
+pub const IOPM_SIZE: usize = 12 * 1024;
+/// Size of the MSR permission bitmap (APM §15.5). Two bits
+/// per MSR (read, write) over three 8192-MSR ranges.
+pub const MSRPM_SIZE: usize = 8 * 1024;
+/// Default guest PAT: the architectural reset value
+/// (WB, WT, UC-, UC repeating), matching Linux `MSR_IA32_CR_PAT`
+/// reset state.
+pub const GUEST_PAT_DEFAULT: u64 = 0x0007_0406_0007_0406;
+/// Guest EFER for the long-mode payload profile: SCE, LME,
+/// LMA, NXE, and SVME. SVME is set so VMMCALL exits as a
+/// hypercall instead of #UD; nested stays off because every
+/// other SVM instruction intercepts and injects #UD.
+pub const GUEST_EFER_LONG_MODE: u64 = (1 << 0) | (1 << 8) | (1 << 10) | (1 << 11) | EFER_SVME;
+/// Guest CR0: PE, MP, ET, NE, WP, PG.
+pub const GUEST_CR0_LONG_MODE: u64 =
+    (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5) | (1 << 16) | (1 << 31);
+/// Guest CR4: PAE, OSFXSR, OSXMMEXCPT.
+pub const GUEST_CR4_LONG_MODE: u64 = (1 << 5) | (1 << 9) | (1 << 10);
+
+/// Segment attribute encodings (APM Table B-2 attribute field:
+/// type[3:0], S[4], DPL[6:5], P[7], AVL[8], L[9], D/B[10],
+/// G[11]).
+pub mod seg_attrib {
+    /// 64-bit code, execute/read/accessed, DPL 0, present,
+    /// L=1, D=0, G=1.
+    pub const CODE64: u16 = 0x0A9B;
+    /// Data, read/write/accessed, DPL 0, present, D/B=1, G=1.
+    pub const DATA: u16 = 0x0C93;
+    /// LDT descriptor type, present (Linux reset-state LDTR).
+    pub const LDT: u16 = 0x0082;
+    /// Busy 64-bit TSS type, present (Linux reset-state TR).
+    pub const TSS_BUSY: u16 = 0x008B;
+}
+
+/// Translate a kernel virtual address to physical on x86_64.
+///
+/// NARF x86_64 runs a low-4-GiB identity map (phys == virt for
+/// low RAM, `memory::KERNEL_PHYS_OFFSET == 0`) and maps the
+/// kernel image at `0xFFFF_FFFF_8000_0000 + phys`. Anything
+/// else returns `None` rather than guessing: handing the CPU
+/// a wrong VMCB/HSAVE physical address corrupts memory, so
+/// callers must treat `None` as "do not run".
+pub fn kernel_va_to_phys(va: u64) -> Option<u64> {
+    const KERNEL_VIRT_BASE: u64 = 0xFFFF_FFFF_8000_0000;
+    if va >= KERNEL_VIRT_BASE {
+        Some(va - KERNEL_VIRT_BASE)
+    } else if va < 0x1_0000_0000 {
+        Some(va)
+    } else {
+        None
+    }
+}
+
+fn page_aligned_nonzero(pa: u64) -> bool {
+    pa != 0 && pa & 0xFFF == 0
+}
+
+/// A built nested page-table root (nCR3 value), produced by
+/// the EPT/NPT builder lane (#3438) or, in the fixture, by
+/// hand. This is the whole interface between the slices: a
+/// 4-KiB-aligned physical address whose tables map the
+/// memslot's guest-physical range and nothing the guest must
+/// not reach. Validating that mapping is the builder's job;
+/// validating alignment is done here.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NptRoot {
+    root_pa: u64,
+}
+
+impl NptRoot {
+    pub fn new(root_pa: u64) -> Result<Self, BuildError> {
+        if !page_aligned_nonzero(root_pa) {
+            return Err(BuildError::NptRootMisaligned(root_pa));
+        }
+        Ok(Self { root_pa })
+    }
+
+    pub fn pa(&self) -> u64 {
+        self.root_pa
+    }
+}
+
+/// One pinned guest-physical memory slot backed by an NPT
+/// root. P1 has exactly one slot; the KVM ABI lane grows this
+/// into the memslot array. The slot range is what NPF
+/// dispatch uses to tell an MMIO hole (outside the slot,
+/// return to caller) from a fault inside RAM (a bug or a
+/// permission error, never silently emulated).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Memslot {
+    pub gpa_base: u64,
+    pub size: u64,
+    pub npt: NptRoot,
+}
+
+impl Memslot {
+    pub fn contains(&self, gpa: u64) -> bool {
+        gpa >= self.gpa_base && gpa < self.gpa_base.saturating_add(self.size)
+    }
+}
+
+/// Why a VMCB could not be built.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BuildError {
+    /// ASID 0 is the host's; a guest VMCB with ASID 0 is
+    /// invalid guest state.
+    AsidZero,
+    /// ASID at or above the hardware `n_asids`.
+    AsidOutOfRange {
+        asid: u32,
+        n_asids: u32,
+    },
+    IopmMisaligned(u64),
+    MsrpmMisaligned(u64),
+    NptRootMisaligned(u64),
+    /// NPT root supplied but the CPU has no NP feature.
+    NpUnsupported,
+    /// No NPT root and NP is present: P1 always runs with
+    /// nested paging so the guest can never reach host
+    /// physical memory through its own page tables.
+    NptRequired,
+}
+
+/// Inputs for [`build_vmcb`]: a long-mode guest at CPL 0 with
+/// its own page tables (`cr3_gpa` is a guest-physical address
+/// inside the memslot) under NPT.
+#[derive(Copy, Clone, Debug)]
+pub struct GuestConfig {
+    pub asid: u32,
+    pub entry_rip: u64,
+    pub entry_rsp: u64,
+    pub entry_rax: u64,
+    pub cr3_gpa: u64,
+    pub iopm_pa: u64,
+    pub msrpm_pa: u64,
+    pub npt: Option<NptRoot>,
+    pub tsc_offset: u64,
+}
+
+/// The default intercept set: default-deny where the guest
+/// could reach host state (IO/MSR bitmaps, DRs, CR8, SVM
+/// instructions, debug/perf instructions), exit on the events
+/// the run loop must see (INTR, NMI, INIT, HLT, CPUID,
+/// shutdown), and let ordinary guest execution (CR0/3/4
+/// writes, RDTSC, PAUSE, INVLPG) run in hardware.
+///
+/// Word-5 feature intercepts (INVLPGB, INVPCID, bus-lock,
+/// idle-HLT) are deliberately not set: setting an intercept
+/// bit for a feature the CPU does not advertise risks invalid
+/// guest state, and the foundation caps do not decode those
+/// features yet. Remainder: decode + gate them.
+pub fn default_intercepts() -> [u32; 6] {
+    let mut w = [0u32; 6];
+    // CR8 is the guest TPR; emulate it, never let it reach
+    // the host APIC.
+    intercept::set(&mut w, intercept::CR8_READ);
+    intercept::set(&mut w, intercept::CR8_WRITE);
+    // Debug registers are not in the VMCB save area (only
+    // DR6/DR7 are); intercept every DR access so the guest
+    // cannot observe or plant host breakpoints.
+    for dr in 0..8u32 {
+        intercept::set(&mut w, intercept::DR0_READ + dr);
+        intercept::set(&mut w, intercept::DR0_WRITE + dr);
+    }
+    for bit in [
+        intercept::INTR,
+        intercept::NMI,
+        intercept::INIT,
+        intercept::RDPMC,
+        intercept::CPUID,
+        intercept::INVD,
+        intercept::HLT,
+        intercept::INVLPGA,
+        intercept::IOIO_PROT,
+        intercept::MSR_PROT,
+        intercept::TASK_SWITCH,
+        intercept::FERR_FREEZE,
+        intercept::SHUTDOWN,
+        // Nested off: every SVM instruction exits. VMMCALL is
+        // the hypercall; the rest inject #UD in dispatch.
+        intercept::VMRUN,
+        intercept::VMMCALL,
+        intercept::VMLOAD,
+        intercept::VMSAVE,
+        intercept::STGI,
+        intercept::CLGI,
+        intercept::SKINIT,
+        intercept::RDTSCP,
+        intercept::ICEBP,
+        intercept::WBINVD,
+        intercept::MONITOR,
+        intercept::MWAIT,
+        intercept::MWAIT_COND,
+        intercept::XSETBV,
+        intercept::TRAP_EFER_WRITE,
+    ] {
+        intercept::set(&mut w, bit);
+    }
+    w
+}
+
+/// Initialize an IOPM to intercept every port. The caller
+/// clears bits only for ports it deliberately passes through;
+/// P1 passes through none (serial output is emulated from
+/// the IO exit, which is what makes the payload fixture
+/// observable).
+pub fn init_iopm_deny_all(iopm: &mut [u8; IOPM_SIZE]) {
+    iopm.fill(0xFF);
+}
+
+/// Byte/bit of `port` in the IOPM.
+pub fn iopm_bit(port: u16) -> (usize, u8) {
+    ((port / 8) as usize, 1u8 << (port % 8))
+}
+
+/// Initialize an MSRPM to intercept every MSR read and write.
+/// Emulation policy lives in dispatch (an allowlist), not in
+/// the bitmap, so a future MSR can never become reachable by
+/// forgetting a bitmap bit.
+pub fn init_msrpm_deny_all(msrpm: &mut [u8; MSRPM_SIZE]) {
+    msrpm.fill(0xFF);
+}
+
+/// Location of an MSR's permission bits in the MSRPM as
+/// (`u32` index, bit mask), or `None` for MSRs outside the
+/// three bitmap ranges (those accesses always exit when
+/// MSR_PROT intercepts, per APM §15.5; Linux
+/// `svm_msrpm_offset`). Ranges: 0x0000_0000..=0x0000_1FFF at
+/// byte 0, 0xC000_0000..=0xC000_1FFF at byte 0x800,
+/// 0xC001_0000..=0xC001_1FFF at byte 0x1000; two bits per MSR,
+/// read then write.
+pub fn msrpm_bit(msr: u32, write: bool) -> Option<(usize, u32)> {
+    let base_bytes = match msr {
+        0x0000_0000..=0x0000_1FFF => 0usize,
+        0xC000_0000..=0xC000_1FFF => 0x800,
+        0xC001_0000..=0xC001_1FFF => 0x1000,
+        _ => return None,
+    };
+    let index_in_range = (msr & 0x1FFF) as usize;
+    let word = base_bytes / 4 + index_in_range / 16;
+    let bit = 2 * (msr & 0xF) + u32::from(write);
+    Some((word, 1u32 << bit))
+}
+
+fn seg(selector: u16, attrib: u16, limit: u32, base: u64) -> VmcbSeg {
+    VmcbSeg {
+        selector,
+        attrib,
+        limit,
+        base,
+    }
+}
+
+/// Build a runnable long-mode guest VMCB from `cfg`.
+///
+/// The guest starts at CPL 0 with flat 64-bit segments, its
+/// own page tables at `cr3_gpa`, GIF unblocked, no pending
+/// event, clean bits zero (everything dirty, so the CPU
+/// reloads all state), and a full TLB flush on first entry.
+/// GDTR/IDTR point at guest-physical 0 with a 64-KiB limit
+/// (Linux reset state): the guest must install its own IDT
+/// before enabling interrupts, and an early exception
+/// triple-faults into a shutdown exit instead of wandering.
+pub fn build_vmcb(vmcb: &mut Vmcb, caps: &SvmCaps, cfg: &GuestConfig) -> Result<(), BuildError> {
+    if cfg.asid == 0 {
+        return Err(BuildError::AsidZero);
+    }
+    if cfg.asid >= caps.n_asids {
+        return Err(BuildError::AsidOutOfRange {
+            asid: cfg.asid,
+            n_asids: caps.n_asids,
+        });
+    }
+    if !page_aligned_nonzero(cfg.iopm_pa) {
+        return Err(BuildError::IopmMisaligned(cfg.iopm_pa));
+    }
+    if !page_aligned_nonzero(cfg.msrpm_pa) {
+        return Err(BuildError::MsrpmMisaligned(cfg.msrpm_pa));
+    }
+    match (cfg.npt, caps.np) {
+        (Some(_), false) => return Err(BuildError::NpUnsupported),
+        (None, true) => return Err(BuildError::NptRequired),
+        _ => {}
+    }
+
+    *vmcb = Vmcb::zeroed();
+    let ctl = &mut vmcb.control;
+    ctl.intercepts = default_intercepts();
+    ctl.iopm_base_pa = cfg.iopm_pa;
+    ctl.msrpm_base_pa = cfg.msrpm_pa;
+    ctl.tsc_offset = cfg.tsc_offset;
+    ctl.guest_asid = cfg.asid;
+    ctl.tlb_ctl = tlb_ctl::FLUSH_ALL_ASID;
+    ctl.int_ctl = int_ctl::V_GIF;
+    if let Some(npt) = cfg.npt {
+        ctl.misc_ctl = misc_ctl::NP_ENABLE;
+        ctl.nested_cr3 = npt.pa();
+    }
+    // clean = 0, event_inj = 0, exit fields = 0 from zeroed().
+
+    let save = &mut vmcb.save;
+    save.cs = seg(0x08, seg_attrib::CODE64, 0xFFFF_FFFF, 0);
+    save.ds = seg(0x10, seg_attrib::DATA, 0xFFFF_FFFF, 0);
+    save.es = seg(0x10, seg_attrib::DATA, 0xFFFF_FFFF, 0);
+    save.ss = seg(0x10, seg_attrib::DATA, 0xFFFF_FFFF, 0);
+    save.fs = seg(0x10, seg_attrib::DATA, 0xFFFF_FFFF, 0);
+    save.gs = seg(0x10, seg_attrib::DATA, 0xFFFF_FFFF, 0);
+    save.gdtr = seg(0, 0, 0xFFFF, 0);
+    save.idtr = seg(0, 0, 0xFFFF, 0);
+    save.ldtr = seg(0, seg_attrib::LDT, 0xFFFF, 0);
+    save.tr = seg(0, seg_attrib::TSS_BUSY, 0xFFFF, 0);
+    save.cpl = 0;
+    save.efer = GUEST_EFER_LONG_MODE;
+    save.cr4 = GUEST_CR4_LONG_MODE;
+    save.cr3 = cfg.cr3_gpa;
+    save.cr0 = GUEST_CR0_LONG_MODE;
+    save.dr7 = 0x400;
+    save.dr6 = 0xFFFF_0FF0;
+    save.rflags = 0x2;
+    save.rip = cfg.entry_rip;
+    save.rsp = cfg.entry_rsp;
+    save.rax = cfg.entry_rax;
+    save.g_pat = GUEST_PAT_DEFAULT;
+    Ok(())
+}
+
+// ── Per-CPU enable/disable execution ───────────────────────────
+
+/// State needed to undo [`enable_svm_on_this_cpu`] exactly.
+/// The caller keeps one per CPU, allocated lazily at first
+/// enable together with the HSAVE page; there is no boot-time
+/// or per-CPU eager state.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SvmEnableState {
+    pub hsave_pa: u64,
+    prev_hsave_pa: u64,
+    prev_efer: u64,
+    cleared_svmdis: bool,
+    active: bool,
+}
+
+/// Execute the foundation enable plan on this CPU: clear
+/// `VM_CR.SVMDIS` if needed and unlocked, program
+/// `MSR_VM_HSAVE_PA`, set `EFER.SVME`, verify the readback.
+///
+/// Refuses to steal the CPU if SVME is already set (firmware
+/// or an outer hypervisor owns SVM then; its HSAVE area is
+/// not ours to replace).
+///
+/// # Safety
+/// CPL 0. `hsave_pa` must be a 4-KiB-aligned physical page
+/// the caller owns exclusively for as long as SVM stays
+/// enabled on this CPU, mapped writable at its identity
+/// address. The caller must not migrate to another CPU
+/// between enable and disable.
+pub unsafe fn enable_svm_on_this_cpu(hsave_pa: u64) -> Result<SvmEnableState, EnableError> {
+    let caps = caps();
+    let plan = plan_enable(&caps, Some(hsave_pa))?;
+    if caps.efer_svme {
+        return Err(EnableError::AlreadyEnabled);
+    }
+    // SAFETY: SVM supported per caps, so VM_CR/VM_HSAVE_PA
+    // exist; CPL 0 per caller contract.
+    let (prev_hsave_pa, prev_efer) = unsafe { (rdmsr(MSR_VM_HSAVE_PA), rdmsr(IA32_EFER)) };
+    if plan.clear_svmdis {
+        // SAFETY: SVMDIS set but SVM_LOCK clear (plan_enable
+        // rejected the locked case), so clearing is legal.
+        unsafe {
+            let vm_cr = rdmsr(MSR_VM_CR);
+            wrmsr(MSR_VM_CR, vm_cr & !VM_CR_SVMDIS);
+        }
+    }
+    // SAFETY: HSAVE page ownership/alignment per contract;
+    // SVME is set only after HSAVE_PA is programmed, so a
+    // #VMEXIT can never land without a host save area.
+    unsafe {
+        wrmsr(MSR_VM_HSAVE_PA, plan.hsave_pa);
+        wrmsr(IA32_EFER, prev_efer | EFER_SVME);
+        if rdmsr(IA32_EFER) & EFER_SVME == 0 {
+            // Firmware vetoed despite the plan: restore and
+            // report rather than run half-enabled.
+            wrmsr(MSR_VM_HSAVE_PA, prev_hsave_pa);
+            if plan.clear_svmdis {
+                let vm_cr = rdmsr(MSR_VM_CR);
+                wrmsr(MSR_VM_CR, vm_cr | VM_CR_SVMDIS);
+            }
+            return Err(EnableError::SvmeNotSet);
+        }
+    }
+    Ok(SvmEnableState {
+        hsave_pa: plan.hsave_pa,
+        prev_hsave_pa,
+        prev_efer,
+        cleared_svmdis: plan.clear_svmdis,
+        active: true,
+    })
+}
+
+/// Undo [`enable_svm_on_this_cpu`] on this CPU: clear SVME
+/// (restoring the previous EFER), restore the previous
+/// HSAVE_PA, and re-disable SVM in VM_CR if enable cleared
+/// SVMDIS. No-op if already disabled.
+///
+/// # Safety
+/// Same CPU and CPL 0 as the matching enable; no guest may
+/// be running on this CPU.
+pub unsafe fn disable_svm_on_this_cpu(state: &mut SvmEnableState) {
+    if !state.active {
+        return;
+    }
+    state.active = false;
+    // SAFETY: reversing enable in the opposite order; SVME
+    // clears first so no SVM instruction can execute against
+    // a restored HSAVE area.
+    unsafe {
+        wrmsr(IA32_EFER, state.prev_efer);
+        wrmsr(MSR_VM_HSAVE_PA, state.prev_hsave_pa);
+        if state.cleared_svmdis {
+            let vm_cr = rdmsr(MSR_VM_CR);
+            wrmsr(MSR_VM_CR, vm_cr | VM_CR_SVMDIS);
+        }
+    }
+}
+
+// ── Guest register state and the VMRUN loop ────────────────────
+
+/// Guest general-purpose registers that live outside the
+/// VMCB. RAX/RSP/RIP are in the VMCB save area; everything
+/// else is swapped by the entry/exit assembly. Layout is
+/// `repr(C)` because the assembly addresses fields by offset
+/// (pinned by the asserts below).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct GuestRegs {
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    assert!(offset_of!(GuestRegs, rbx) == 0);
+    assert!(offset_of!(GuestRegs, rcx) == 8);
+    assert!(offset_of!(GuestRegs, rdx) == 16);
+    assert!(offset_of!(GuestRegs, rsi) == 24);
+    assert!(offset_of!(GuestRegs, rdi) == 32);
+    assert!(offset_of!(GuestRegs, rbp) == 40);
+    assert!(offset_of!(GuestRegs, r8) == 48);
+    assert!(offset_of!(GuestRegs, r9) == 56);
+    assert!(offset_of!(GuestRegs, r10) == 64);
+    assert!(offset_of!(GuestRegs, r11) == 72);
+    assert!(offset_of!(GuestRegs, r12) == 80);
+    assert!(offset_of!(GuestRegs, r13) == 88);
+    assert!(offset_of!(GuestRegs, r14) == 96);
+    assert!(offset_of!(GuestRegs, r15) == 104);
+};
+
+/// XSAVE areas swapped around VMRUN so guest SSE/AVX state
+/// cannot leak into or out of the host. Buffers must be
+/// 64-byte aligned and sized for their masks
+/// (`xsave::area_size_for_mask`); the guest area starts
+/// zeroed (XRSTOR init state). `host_mask` is the host's
+/// enabled-component mask (e.g. `xsave::task_xfeatures()`);
+/// zero means XSAVE is unavailable and no swap happens —
+/// only sound if the caller guarantees the guest cannot
+/// touch vector state, which P1's payload satisfies but a
+/// general guest would not.
+#[derive(Copy, Clone, Debug)]
+pub struct XsaveAreas {
+    pub host: *mut u8,
+    pub guest: *mut u8,
+    pub host_mask: u64,
+}
+
+/// Lifecycle of the single P1 vCPU. Transitions happen in
+/// [`dispatch_exit`]; `Halted` returns to `Ready` only via
+/// [`Vcpu::wake`] (interrupt injection is the caller's job),
+/// and `Shutdown`/`Faulted` are terminal until the VMCB is
+/// rebuilt.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VcpuState {
+    Ready,
+    Halted,
+    Shutdown,
+    Faulted,
+}
+
+/// The single P1 vCPU: page addresses, out-of-VMCB register
+/// state, and dispatch bookkeeping. The caller owns the
+/// VMCB page itself and passes `&mut Vmcb` to dispatch, so
+/// this struct never aliases it.
+#[derive(Debug)]
+pub struct Vcpu {
+    vmcb_pa: u64,
+    host_vmcb_pa: u64,
+    pub regs: GuestRegs,
+    pub state: VcpuState,
+    /// Guest CR8 (TPR), emulated; never reaches the host APIC.
+    pub cr8: u64,
+    /// Guest XCR0, validated on XSETBV against the host mask.
+    pub guest_xcr0: u64,
+    pub exit_count: u64,
+    nrip_save: bool,
+    decode_assists: bool,
+    pending_io: Option<IoExit>,
+    xsave: Option<XsaveAreas>,
+}
+
+impl Vcpu {
+    /// `vmcb_pa` is the guest VMCB page, `host_vmcb_pa` a
+    /// scratch page the entry/exit assembly uses to VMSAVE/
+    /// VMLOAD host FS/GS/TR/LDTR and syscall MSRs around the
+    /// guest. Both must be 4-KiB aligned physical pages the
+    /// caller owns. `caps` supplies the NRIP/decode-assist
+    /// facts dispatch needs to advance RIP.
+    pub fn new(
+        vmcb_pa: u64,
+        host_vmcb_pa: u64,
+        caps: &SvmCaps,
+        xsave: Option<XsaveAreas>,
+    ) -> Result<Self, BuildError> {
+        if !page_aligned_nonzero(vmcb_pa) {
+            return Err(BuildError::IopmMisaligned(vmcb_pa));
+        }
+        if !page_aligned_nonzero(host_vmcb_pa) {
+            return Err(BuildError::MsrpmMisaligned(host_vmcb_pa));
+        }
+        Ok(Self {
+            vmcb_pa,
+            host_vmcb_pa,
+            regs: GuestRegs::default(),
+            state: VcpuState::Ready,
+            cr8: 0,
+            guest_xcr0: 0b11, // x87 + SSE, the architectural minimum
+            exit_count: 0,
+            nrip_save: caps.nrip_save,
+            decode_assists: caps.decode_assists,
+            pending_io: None,
+            xsave,
+        })
+    }
+
+    /// Wake a halted vCPU back to `Ready`. Returns false if
+    /// it was not halted.
+    pub fn wake(&mut self) -> bool {
+        if self.state == VcpuState::Halted {
+            self.state = VcpuState::Ready;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Enter the guest once and return on the next #VMEXIT.
+    /// The caller then calls [`dispatch_exit`] with the same
+    /// VMCB. Does nothing unless the vCPU is `Ready`.
+    ///
+    /// Host state handling: FS/GS/TR/LDTR and the syscall
+    /// MSRs are VMSAVE/VMLOAD-swapped through the host VMCB
+    /// page; segments/CRs/EFER/RSP/RIP/RAX are restored by
+    /// the CPU from the HSAVE area; XSAVE state is swapped
+    /// when areas were supplied; guest XCR0 is loaded and
+    /// host XCR0 restored. DR0-DR3/DR5 are protected by the
+    /// DR intercepts, not swapped. SPEC_CTRL-class mitigation
+    /// MSRs are not yet swapped (see section header).
+    ///
+    /// # Safety
+    /// CPL 0, SVM enabled on this CPU via
+    /// [`enable_svm_on_this_cpu`], the VMCB page at
+    /// `vmcb_pa` built by [`build_vmcb`] (or equivalently
+    /// valid) and exclusively owned, guest RAM/NPT/IOPM/MSRPM
+    /// pages live and pinned, and the caller accepts that a
+    /// guest which never exits holds this CPU (mask host
+    /// interrupts only for bounded guests).
+    pub unsafe fn run_once(&mut self) {
+        if self.state != VcpuState::Ready {
+            return;
+        }
+        self.exit_count += 1;
+        let mut host_xcr0 = 0u64;
+        let xsave = self.xsave.filter(|x| x.host_mask != 0);
+        if let Some(x) = xsave {
+            // SAFETY: buffers/masks per XsaveAreas contract;
+            // host mask is a subset of current XCR0, guest
+            // XCR0 was validated against it on XSETBV.
+            unsafe {
+                host_xcr0 = crate::x86_64::xsave::read_xcr0();
+                crate::x86_64::xsave::xsave(x.host, x.host_mask);
+                crate::x86_64::xsave::write_xcr0(self.guest_xcr0);
+                crate::x86_64::xsave::xrstor(x.guest, self.guest_xcr0);
+            }
+        }
+        // SAFETY: VMCB/host-VMCB pages and enable state per
+        // caller contract. The assembly saves/restores host
+        // callee-saved registers itself, swaps guest GPRs
+        // through GuestRegs, and brackets VMRUN with
+        // CLGI/STGI so no host interrupt is recognized in the
+        // window where guest state is partially loaded.
+        unsafe {
+            core::arch::asm!(
+                "push rbx",
+                "push rbp",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                "push {regs}",
+                "push {vmcb}",
+                "push {host}",
+                // [rsp]=host_vmcb_pa, [rsp+8]=vmcb_pa,
+                // [rsp+16]=regs pointer.
+                "mov rax, [rsp]",
+                "vmsave rax",
+                "mov r11, [rsp + 16]",
+                "mov rbx, [r11]",
+                "mov rcx, [r11 + 8]",
+                "mov rdx, [r11 + 16]",
+                "mov rsi, [r11 + 24]",
+                "mov rdi, [r11 + 32]",
+                "mov rbp, [r11 + 40]",
+                "mov r8, [r11 + 48]",
+                "mov r9, [r11 + 56]",
+                "mov r10, [r11 + 64]",
+                "mov r12, [r11 + 80]",
+                "mov r13, [r11 + 88]",
+                "mov r14, [r11 + 96]",
+                "mov r15, [r11 + 104]",
+                "mov r11, [r11 + 72]",
+                "mov rax, [rsp + 8]",
+                "clgi",
+                "vmload rax",
+                "vmrun rax",
+                // #VMEXIT: host RAX/RSP/RIP restored from
+                // HSAVE, guest RAX saved into the VMCB.
+                "mov rax, [rsp + 8]",
+                "vmsave rax",
+                "mov rax, [rsp]",
+                "vmload rax",
+                "stgi",
+                "mov rax, [rsp + 16]",
+                "mov [rax], rbx",
+                "mov [rax + 8], rcx",
+                "mov [rax + 16], rdx",
+                "mov [rax + 24], rsi",
+                "mov [rax + 32], rdi",
+                "mov [rax + 40], rbp",
+                "mov [rax + 48], r8",
+                "mov [rax + 56], r9",
+                "mov [rax + 64], r10",
+                "mov [rax + 72], r11",
+                "mov [rax + 80], r12",
+                "mov [rax + 88], r13",
+                "mov [rax + 96], r14",
+                "mov [rax + 104], r15",
+                "add rsp, 24",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop rbp",
+                "pop rbx",
+                regs = in(reg) &mut self.regs as *mut GuestRegs,
+                vmcb = in(reg) self.vmcb_pa,
+                host = in(reg) self.host_vmcb_pa,
+                out("rax") _,
+                out("rcx") _,
+                out("rdx") _,
+                out("rsi") _,
+                out("rdi") _,
+                out("r8") _,
+                out("r9") _,
+                out("r10") _,
+                out("r11") _,
+            );
+        }
+        if let Some(x) = xsave {
+            // SAFETY: mirror of the entry swap; guest XCR0 is
+            // still loaded, so saving with it is exact.
+            unsafe {
+                crate::x86_64::xsave::xsave(x.guest, self.guest_xcr0);
+                crate::x86_64::xsave::write_xcr0(host_xcr0);
+                crate::x86_64::xsave::xrstor(x.host, x.host_mask);
+            }
+        }
+    }
+}
+
+// ── Event injection and the interrupt window ───────────────────
+
+/// Event types for the VMCB `event_inj` field (APM Table
+/// B-1; Linux `SVM_EVTINJ_TYPE_*`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EventType {
+    ExternalInterrupt = 0,
+    Nmi = 2,
+    Exception = 3,
+    SoftwareInterrupt = 4,
+}
+
+/// Queue an event for delivery on next VMRUN. Returns false
+/// (changing nothing) if an event is already pending — the
+/// caller must queue behind it, never overwrite, or a #GP
+/// can silently replace an interrupt.
+pub fn inject_event(vmcb: &mut Vmcb, vector: u8, ty: EventType, error_code: Option<u32>) -> bool {
+    let pending = vmcb.control.event_inj;
+    if pending & (1 << 31) != 0 {
+        return false;
+    }
+    let mut inj = u32::from(vector) | ((ty as u32) << 8) | (1 << 31);
+    if error_code.is_some() {
+        inj |= 1 << 11;
+    }
+    vmcb.control.event_inj = inj;
+    vmcb.control.event_inj_err = error_code.unwrap_or(0);
+    true
+}
+
+/// Inject #GP(0): the answer to a denied MSR access and
+/// other guest faults the host refuses to emulate.
+pub fn inject_gp(vmcb: &mut Vmcb) -> bool {
+    inject_event(vmcb, 13, EventType::Exception, Some(0))
+}
+
+/// Inject #UD: the answer to SVM/debug instructions with
+/// nested virtualization off.
+pub fn inject_ud(vmcb: &mut Vmcb) -> bool {
+    inject_event(vmcb, 6, EventType::Exception, None)
+}
+
+/// Ask for an interrupt-window exit: set the VINTR intercept
+/// and mark a virtual interrupt pending, so the CPU exits
+/// with `Vintr` as soon as the guest can accept an interrupt
+/// (IF=1, no interrupt shadow). Dispatch clears both and
+/// returns [`Exit::InterruptWindow`]; the caller then
+/// injects the real vector with [`inject_event`].
+pub fn request_interrupt_window(vmcb: &mut Vmcb) {
+    let mut w = vmcb.control.intercepts;
+    intercept::set(&mut w, intercept::VINTR);
+    vmcb.control.intercepts = w;
+    let ctl = vmcb.control.int_ctl;
+    vmcb.control.int_ctl = ctl | int_ctl::V_IRQ | int_ctl::V_IGN_TPR;
+}
+
+fn clear_interrupt_window(vmcb: &mut Vmcb) {
+    let mut w = vmcb.control.intercepts;
+    intercept::clear(&mut w, intercept::VINTR);
+    vmcb.control.intercepts = w;
+    let ctl = vmcb.control.int_ctl;
+    vmcb.control.int_ctl = ctl & !(int_ctl::V_IRQ | int_ctl::V_IGN_TPR);
+}
+
+// ── Filtered CPUID ─────────────────────────────────────────────
+
+/// Filtered guest CPUID policy (pure; `host` is the raw host
+/// result for the same leaf/subleaf). Whitelist, never
+/// blacklist: topology, SVM/VMX, and host-identifying leaves
+/// read as absent, the hypervisor bit is set, and a minimal
+/// hypervisor leaf identifies the host. Anything not listed
+/// returns zeros. Widening this table is a deliberate policy
+/// change, reviewed like the MSR allowlist.
+pub fn filter_cpuid(leaf: u32, subleaf: u32, host: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    // "AuthenticAMD" / "NarfKVM\0\0\0\0\0" vendor strings.
+    const AMD_EBX: u32 = 0x6874_7541;
+    const AMD_EDX: u32 = 0x6974_6E65;
+    const AMD_ECX: u32 = 0x444D_4163;
+    match (leaf, subleaf) {
+        (0, _) => (7, AMD_EBX, AMD_ECX, AMD_EDX),
+        (1, _) => {
+            // ECX whitelist: SSE3, PCLMULQDQ, SSSE3, FMA,
+            // CMPXCHG16B, SSE4.1, SSE4.2, MOVBE, POPCNT,
+            // AES, XSAVE, OSXSAVE, AVX, F16C, RDRAND.
+            // VMX/SMX and topology bits stay clear;
+            // hypervisor-present is set.
+            let ecx_mask: u32 = (1 << 0)
+                | (1 << 1)
+                | (1 << 9)
+                | (1 << 12)
+                | (1 << 13)
+                | (1 << 19)
+                | (1 << 20)
+                | (1 << 22)
+                | (1 << 23)
+                | (1 << 25)
+                | (1 << 26)
+                | (1 << 27)
+                | (1 << 28)
+                | (1 << 29)
+                | (1 << 30);
+            // EDX whitelist: FPU, VME, DE, PSE, TSC, MSR,
+            // PAE, MCE, CX8, APIC, SEP, MTRR, PGE, MCA,
+            // CMOV, PAT, PSE-36, CLFSH, MMX, FXSR, SSE,
+            // SSE2. HTT and thermal/topology bits clear.
+            let edx_mask: u32 = (1 << 0)
+                | (1 << 1)
+                | (1 << 2)
+                | (1 << 3)
+                | (1 << 4)
+                | (1 << 5)
+                | (1 << 6)
+                | (1 << 7)
+                | (1 << 8)
+                | (1 << 9)
+                | (1 << 11)
+                | (1 << 12)
+                | (1 << 13)
+                | (1 << 14)
+                | (1 << 15)
+                | (1 << 16)
+                | (1 << 17)
+                | (1 << 19)
+                | (1 << 23)
+                | (1 << 24)
+                | (1 << 25)
+                | (1 << 26);
+            (
+                host.0, // family/model/stepping
+                0,      // brand/CLFLUSH/APIC-ID: single vCPU 0
+                (host.2 & ecx_mask) | (1 << 31),
+                host.3 & edx_mask,
+            )
+        }
+        (7, 0) => {
+            // EBX whitelist: FSGSBASE, BMI1, AVX2, BMI2,
+            // RDSEED, ADX, SHA. SMAP/SMEP/UMIP and the rest
+            // stay clear until the guest state model covers
+            // them.
+            let ebx_mask: u32 =
+                (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 18) | (1 << 19) | (1 << 29);
+            (0, host.1 & ebx_mask, 0, 0)
+        }
+        (0x4000_0000, _) => (0x4000_0000, 0x6672_614E, 0x004D_564B, 0),
+        (0x8000_0000, _) => (0x8000_0008, AMD_EBX, AMD_ECX, AMD_EDX),
+        (0x8000_0001, _) => {
+            // ECX whitelist: LAHF/SAHF, LZCNT, PREFETCHW.
+            // SVM (bit 2) and topology extensions clear:
+            // nested is off and the guest must not see it.
+            let ecx_mask: u32 = (1 << 0) | (1 << 5) | (1 << 8);
+            // EDX whitelist: SYSCALL, NX, MMXEXT, FFXSR,
+            // RDTSCP, LM.
+            let edx_mask: u32 =
+                (1 << 11) | (1 << 20) | (1 << 22) | (1 << 25) | (1 << 27) | (1 << 29);
+            (0, 0, host.2 & ecx_mask, host.3 & edx_mask)
+        }
+        (0x8000_0008, _) => {
+            // Physical/virtual address sizes only; core count
+            // reads as one vCPU, feature EBX zeroed.
+            (host.0 & 0xFFFF, 0, 0, 0)
+        }
+        // 0x8000_000A (SVM features) and everything else:
+        // absent.
+        _ => (0, 0, 0, 0),
+    }
+}
+
+// ── Exit decode and dispatch ───────────────────────────────────
+
+/// Direction of an intercepted I/O access.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IoDirection {
+    In,
+    Out,
+}
+
+/// Decoded IOIO exit (APM §15.5 exit_info_1: type[0],
+/// REP[1], string[2], size one-hot[6:4], address size[9:7],
+/// segment[12:10], port[31:16]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IoExit {
+    pub port: u16,
+    pub direction: IoDirection,
+    /// Access size in bytes: 1, 2, or 4.
+    pub size: u8,
+    pub string: bool,
+    pub rep: bool,
+    /// Value written for `Out` (masked to `size`); zero for
+    /// `In` until the caller completes it.
+    pub value: u32,
+}
+
+pub fn decode_ioio(exit_info_1: u64, rax: u64) -> IoExit {
+    let direction = if exit_info_1 & 1 != 0 {
+        IoDirection::In
+    } else {
+        IoDirection::Out
+    };
+    let size = match (exit_info_1 >> 4) & 0x7 {
+        0b001 => 1,
+        0b010 => 2,
+        0b100 => 4,
+        _ => 1,
+    };
+    let mask = match size {
+        1 => 0xFF,
+        2 => 0xFFFF,
+        _ => 0xFFFF_FFFF,
+    };
+    IoExit {
+        port: (exit_info_1 >> 16) as u16,
+        direction,
+        size,
+        string: exit_info_1 & (1 << 2) != 0,
+        rep: exit_info_1 & (1 << 1) != 0,
+        value: if direction == IoDirection::Out {
+            (rax as u32) & mask
+        } else {
+            0
+        },
+    }
+}
+
+/// Decoded nested page fault (APM §15.5: exit_info_1 is the
+/// NPF error code in page-fault format, exit_info_2 the
+/// faulting guest-physical address).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NpfExit {
+    pub gpa: u64,
+    pub error_code: u64,
+    pub present: bool,
+    pub write: bool,
+    pub user: bool,
+    pub reserved_bit: bool,
+    pub insn_fetch: bool,
+}
+
+pub fn decode_npf(exit_info_1: u64, exit_info_2: u64) -> NpfExit {
+    NpfExit {
+        gpa: exit_info_2,
+        error_code: exit_info_1,
+        present: exit_info_1 & (1 << 0) != 0,
+        write: exit_info_1 & (1 << 1) != 0,
+        user: exit_info_1 & (1 << 2) != 0,
+        reserved_bit: exit_info_1 & (1 << 3) != 0,
+        insn_fetch: exit_info_1 & (1 << 4) != 0,
+    }
+}
+
+/// An exit the caller must handle before re-entering.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// Guest HLT; vCPU is `Halted` until woken. RIP already
+    /// advanced past the HLT.
+    Hlt,
+    /// Intercepted port I/O. For `In`, the caller supplies
+    /// the value via [`complete_io`]; for `Out` it consumes
+    /// `value` and still calls [`complete_io`] to advance.
+    Io(IoExit),
+    /// NPF outside the memslot: an MMIO access. P1 does not
+    /// decode the instruction; the caller emulates and calls
+    /// [`skip_instruction`], or treats it as fatal. RIP is
+    /// not advanced.
+    Mmio(NpfExit),
+    /// NPF inside the memslot: RAM faulted where the NPT
+    /// should have mapped it. A builder/host bug or a
+    /// permission violation; never emulated. RIP not
+    /// advanced, vCPU `Faulted`.
+    NpfInMemslot(NpfExit),
+    /// VMMCALL hypercall; RIP advanced. Number/args follow
+    /// the KVM convention (RAX, RBX, RCX, RDX) but no
+    /// hypercall numbers are assigned yet — the ABI lane
+    /// owns that table.
+    Hypercall {
+        nr: u64,
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+    },
+    /// Triple fault. Terminal.
+    Shutdown,
+    /// Host interrupt recognized; re-enter after the host
+    /// has handled it. RIP not advanced (the guest
+    /// instruction did not execute).
+    Intr,
+    /// INIT intercepted. Terminal for P1 (AP bring-up is a
+    /// P5 concern).
+    Init,
+    /// Interrupt window open (see
+    /// [`request_interrupt_window`]); inject, then re-enter.
+    InterruptWindow,
+    /// VMRUN refused the VMCB. A host bug; terminal.
+    InvalidGuestState,
+    /// Anything dispatch does not handle, preserved verbatim.
+    /// RIP not advanced.
+    Unhandled { reason: ExitReason, exit_code: u64 },
+}
+
+/// Result of [`dispatch_exit`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    /// Handled internally (CPUID, MSR allowlist, #UD/#GP
+    /// injection, CR8, XSETBV, RDTSCP); re-enter at once.
+    Reenter,
+    Exit(Exit),
+}
+
+/// Advance guest RIP past the intercepted instruction.
+/// Prefers NRIP, then decode-assist length, then the
+/// caller-known fixed length. Returns false when none is
+/// available — dispatch then surfaces `Unhandled` instead of
+/// guessing a length and corrupting guest state.
+fn advance_rip(vmcb: &mut Vmcb, vcpu: &Vcpu, fixed_len: Option<u64>) -> bool {
+    let rip = vmcb.save.rip;
+    let next_rip = vmcb.control.next_rip;
+    if vcpu.nrip_save && next_rip != 0 && next_rip != rip {
+        vmcb.save.rip = next_rip;
+        return true;
+    }
+    let insn_len = vmcb.control.insn_len;
+    if vcpu.decode_assists && insn_len > 0 {
+        vmcb.save.rip = rip + u64::from(insn_len);
+        return true;
+    }
+    match fixed_len {
+        Some(len) => {
+            vmcb.save.rip = rip + len;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Complete a pending [`Exit::Io`]: for `In`, merge
+/// `in_value` into guest RAX at the access size (byte/word
+/// IN preserves the upper bits, dword IN zero-extends);
+/// then advance RIP. Returns false if no IO is pending or
+/// the instruction length is unknown.
+pub fn complete_io(vmcb: &mut Vmcb, vcpu: &mut Vcpu, in_value: u32) -> bool {
+    let Some(io) = vcpu.pending_io.take() else {
+        return false;
+    };
+    if io.direction == IoDirection::In && !io.string {
+        let rax = vmcb.save.rax;
+        vmcb.save.rax = match io.size {
+            1 => (rax & !0xFF) | u64::from(in_value & 0xFF),
+            2 => (rax & !0xFFFF) | u64::from(in_value & 0xFFFF),
+            _ => u64::from(in_value),
+        };
+    }
+    advance_rip(vmcb, vcpu, None)
+}
+
+/// Advance RIP past an MMIO instruction the caller emulated
+/// (length from decode assists / NRIP only). Returns false
+/// when the length is unknown.
+pub fn skip_instruction(vmcb: &mut Vmcb, vcpu: &Vcpu) -> bool {
+    advance_rip(vmcb, vcpu, None)
+}
+
+fn canonical_address(addr: u64) -> bool {
+    // 48-bit canonical: bits 63:47 all equal bit 47. Wider
+    // LA57 guests are a later slice; rejecting non-canonical
+    // FS/GS bases matches the #GP the hardware would raise.
+    let top = addr >> 47;
+    top == 0 || top == 0x1_FFFF
+}
+
+/// MSR numbers the dispatch allowlist emulates. Everything
+/// else that reaches dispatch (the bitmap denies all) gets
+/// #GP. Constants from Linux `asm/msr-index.h`.
+mod guest_msr {
+    pub const TSC: u32 = 0x0000_0010;
+    pub const SYSENTER_CS: u32 = 0x0000_0174;
+    pub const SYSENTER_ESP: u32 = 0x0000_0175;
+    pub const SYSENTER_EIP: u32 = 0x0000_0176;
+    pub const PAT: u32 = 0x0000_0277;
+    pub const EFER: u32 = 0xC000_0080;
+    pub const STAR: u32 = 0xC000_0081;
+    pub const LSTAR: u32 = 0xC000_0082;
+    pub const CSTAR: u32 = 0xC000_0083;
+    pub const SFMASK: u32 = 0xC000_0084;
+    pub const FS_BASE: u32 = 0xC000_0100;
+    pub const GS_BASE: u32 = 0xC000_0101;
+    pub const KERNEL_GS_BASE: u32 = 0xC000_0102;
+}
+
+/// Emulate one intercepted RDMSR/WRMSR against VMCB save
+/// state. Returns true if handled (including #GP injection
+/// for denied MSRs); RIP advancement is the caller's job.
+fn emulate_msr(vmcb: &mut Vmcb, vcpu: &mut Vcpu, write: bool) -> bool {
+    let msr = vcpu.regs.rcx as u32;
+    let value_in = (vcpu.regs.rdx << 32) | (vmcb.save.rax & 0xFFFF_FFFF);
+    if !write {
+        let read_value = match msr {
+            guest_msr::TSC => Some(crate::x86_64::tsc::rdtsc()),
+            guest_msr::EFER => Some(vmcb.save.efer),
+            guest_msr::STAR => Some(vmcb.save.star),
+            guest_msr::LSTAR => Some(vmcb.save.lstar),
+            guest_msr::CSTAR => Some(vmcb.save.cstar),
+            guest_msr::SFMASK => Some(vmcb.save.sfmask),
+            guest_msr::FS_BASE => Some(vmcb.save.fs.base),
+            guest_msr::GS_BASE => Some(vmcb.save.gs.base),
+            guest_msr::KERNEL_GS_BASE => Some(vmcb.save.kernel_gs_base),
+            guest_msr::SYSENTER_CS => Some(vmcb.save.sysenter_cs),
+            guest_msr::SYSENTER_ESP => Some(vmcb.save.sysenter_esp),
+            guest_msr::SYSENTER_EIP => Some(vmcb.save.sysenter_eip),
+            guest_msr::PAT => Some(vmcb.save.g_pat),
+            _ => None,
+        };
+        match read_value {
+            Some(v) => {
+                vmcb.save.rax = v & 0xFFFF_FFFF;
+                vcpu.regs.rdx = v >> 32;
+            }
+            None => {
+                inject_gp(vmcb);
+            }
+        }
+        return true;
+    }
+    let accepted = match msr {
+        guest_msr::EFER => {
+            // Only SCE/NXE/SVME may change; LME/LMA are the
+            // guest's mode and reserved bits must stay clear,
+            // mirroring the #GP rules for WRMSR EFER. SVME
+            // clearing is allowed: VMMCALL then #UDs in the
+            // guest, which is the guest's own choice.
+            let allowed_change = (1 << 0) | (1 << 11) | EFER_SVME;
+            if value_in & !allowed_change == vmcb.save.efer & !allowed_change {
+                vmcb.save.efer = value_in;
+                true
+            } else {
+                false
+            }
+        }
+        guest_msr::STAR => {
+            vmcb.save.star = value_in;
+            true
+        }
+        guest_msr::LSTAR => {
+            vmcb.save.lstar = value_in;
+            true
+        }
+        guest_msr::CSTAR => {
+            vmcb.save.cstar = value_in;
+            true
+        }
+        guest_msr::SFMASK => {
+            vmcb.save.sfmask = value_in;
+            true
+        }
+        guest_msr::FS_BASE if canonical_address(value_in) => {
+            vmcb.save.fs.base = value_in;
+            true
+        }
+        guest_msr::GS_BASE if canonical_address(value_in) => {
+            vmcb.save.gs.base = value_in;
+            true
+        }
+        guest_msr::KERNEL_GS_BASE if canonical_address(value_in) => {
+            vmcb.save.kernel_gs_base = value_in;
+            true
+        }
+        guest_msr::SYSENTER_CS => {
+            vmcb.save.sysenter_cs = value_in & 0xFFFF;
+            true
+        }
+        guest_msr::SYSENTER_ESP => {
+            vmcb.save.sysenter_esp = value_in;
+            true
+        }
+        guest_msr::SYSENTER_EIP => {
+            vmcb.save.sysenter_eip = value_in;
+            true
+        }
+        guest_msr::PAT => {
+            vmcb.save.g_pat = value_in;
+            true
+        }
+        // Default-deny: denied writes (including TSC) and
+        // non-canonical bases.
+        _ => false,
+    };
+    if !accepted {
+        inject_gp(vmcb);
+    }
+    true
+}
+
+/// Decode and dispatch the exit recorded in the VMCB after
+/// [`Vcpu::run_once`]. `memslot` is the vCPU's single slot,
+/// used only to classify NPFs.
+///
+/// Guest-controlled fields (exit info, registers) are
+/// treated as untrusted input throughout: sizes are masked,
+/// MSR/CPUID policy is whitelist, and unknown exits surface
+/// verbatim instead of being emulated by guesswork.
+pub fn dispatch_exit(vmcb: &mut Vmcb, vcpu: &mut Vcpu, memslot: &Memslot) -> Dispatch {
+    let exit_code = vmcb.control.exit_code;
+    let info1 = vmcb.control.exit_info_1;
+    let info2 = vmcb.control.exit_info_2;
+    let reason = decode_exit(exit_code);
+    match reason {
+        ExitReason::Hlt => {
+            if !advance_rip(vmcb, vcpu, Some(1)) {
+                return Dispatch::Exit(Exit::Unhandled { reason, exit_code });
+            }
+            vcpu.state = VcpuState::Halted;
+            Dispatch::Exit(Exit::Hlt)
+        }
+        ExitReason::Ioio => {
+            let io = decode_ioio(info1, vmcb.save.rax);
+            vcpu.pending_io = Some(io);
+            Dispatch::Exit(Exit::Io(io))
+        }
+        ExitReason::Npf => {
+            let npf = decode_npf(info1, info2);
+            if memslot.contains(npf.gpa) {
+                vcpu.state = VcpuState::Faulted;
+                Dispatch::Exit(Exit::NpfInMemslot(npf))
+            } else {
+                Dispatch::Exit(Exit::Mmio(npf))
+            }
+        }
+        ExitReason::Cpuid => {
+            let leaf = vmcb.save.rax as u32;
+            let subleaf = vcpu.regs.rcx as u32;
+            // SAFETY: CPUID is unprivileged and defined for
+            // every leaf (unknown leaves return zeros/max).
+            let host = unsafe { cpuid(leaf, subleaf) };
+            let (eax, ebx, ecx, edx) = filter_cpuid(leaf, subleaf, host);
+            vmcb.save.rax = u64::from(eax);
+            vcpu.regs.rbx = u64::from(ebx);
+            vcpu.regs.rcx = u64::from(ecx);
+            vcpu.regs.rdx = u64::from(edx);
+            if advance_rip(vmcb, vcpu, Some(2)) {
+                Dispatch::Reenter
+            } else {
+                Dispatch::Exit(Exit::Unhandled { reason, exit_code })
+            }
+        }
+        ExitReason::Msr => {
+            let write = info1 & 1 != 0;
+            emulate_msr(vmcb, vcpu, write);
+            if advance_rip(vmcb, vcpu, Some(2)) {
+                Dispatch::Reenter
+            } else {
+                Dispatch::Exit(Exit::Unhandled { reason, exit_code })
+            }
+        }
+        ExitReason::Vmmcall => {
+            let exit = Exit::Hypercall {
+                nr: vmcb.save.rax,
+                arg0: vcpu.regs.rbx,
+                arg1: vcpu.regs.rcx,
+                arg2: vcpu.regs.rdx,
+            };
+            if advance_rip(vmcb, vcpu, Some(3)) {
+                Dispatch::Exit(exit)
+            } else {
+                Dispatch::Exit(Exit::Unhandled { reason, exit_code })
+            }
+        }
+        ExitReason::Shutdown => {
+            vcpu.state = VcpuState::Shutdown;
+            Dispatch::Exit(Exit::Shutdown)
+        }
+        ExitReason::Intr | ExitReason::Nmi => Dispatch::Exit(Exit::Intr),
+        ExitReason::Init => {
+            vcpu.state = VcpuState::Shutdown;
+            Dispatch::Exit(Exit::Init)
+        }
+        ExitReason::Vintr => {
+            clear_interrupt_window(vmcb);
+            Dispatch::Exit(Exit::InterruptWindow)
+        }
+        ExitReason::InvalidGuestState => {
+            vcpu.state = VcpuState::Faulted;
+            Dispatch::Exit(Exit::InvalidGuestState)
+        }
+        ExitReason::ReadCr(8) => {
+            vmcb.save.rax = vcpu.cr8;
+            if advance_rip(vmcb, vcpu, None) {
+                Dispatch::Reenter
+            } else {
+                Dispatch::Exit(Exit::Unhandled { reason, exit_code })
+            }
+        }
+        ExitReason::WriteCr(8) => {
+            // Guest TPR: only the low nibble is meaningful.
+            vcpu.cr8 = vmcb.save.rax & 0xF;
+            if advance_rip(vmcb, vcpu, None) {
+                Dispatch::Reenter
+            } else {
+                Dispatch::Exit(Exit::Unhandled { reason, exit_code })
+            }
+        }
+        ExitReason::Xsetbv => {
+            let index = vcpu.regs.rcx as u32;
+            let value = (vcpu.regs.rdx << 32) | (vmcb.save.rax & 0xFFFF_FFFF);
+            let host_mask = vcpu.xsave.map(|x| x.host_mask).unwrap_or(0b11);
+            // XCR0 rules: index 0 only, x87+SSE bits
+            // mandatory, nothing outside the host mask.
+            if index != 0 || value & 0b11 != 0b11 || value & !host_mask != 0 {
+                inject_gp(vmcb);
+            } else {
+                vcpu.guest_xcr0 = value;
+            }
+            if advance_rip(vmcb, vcpu, Some(3)) {
+                Dispatch::Reenter
+            } else {
+                Dispatch::Exit(Exit::Unhandled { reason, exit_code })
+            }
+        }
+        ExitReason::Rdtscp => {
+            let tsc = crate::x86_64::tsc::rdtsc();
+            vmcb.save.rax = tsc & 0xFFFF_FFFF;
+            vcpu.regs.rdx = tsc >> 32;
+            vcpu.regs.rcx = 0; // TSC_AUX: vCPU 0
+            if advance_rip(vmcb, vcpu, Some(3)) {
+                Dispatch::Reenter
+            } else {
+                Dispatch::Exit(Exit::Unhandled { reason, exit_code })
+            }
+        }
+        // Nested-off SVM instructions, debug/perf/cache
+        // instructions the guest has no business executing:
+        // #UD, exactly as if the feature were absent.
+        ExitReason::Vmrun
+        | ExitReason::Vmload
+        | ExitReason::Vmsave
+        | ExitReason::Stgi
+        | ExitReason::Clgi
+        | ExitReason::Skinit
+        | ExitReason::ReadDr(_)
+        | ExitReason::WriteDr(_)
+        | ExitReason::Invlpg
+        | ExitReason::Monitor
+        | ExitReason::Mwait
+        | ExitReason::Wbinvd => {
+            inject_ud(vmcb);
+            // Fixed lengths where the encoding is fixed
+            // (SVM/debug instructions are 0F 01 xx, WBINVD
+            // is 0F 09); DR/INVLPG moves are variable and
+            // need NRIP/decode assists.
+            let fixed_len = match reason {
+                ExitReason::Vmrun
+                | ExitReason::Vmload
+                | ExitReason::Vmsave
+                | ExitReason::Stgi
+                | ExitReason::Clgi
+                | ExitReason::Skinit
+                | ExitReason::Monitor
+                | ExitReason::Mwait => Some(3),
+                ExitReason::Wbinvd => Some(2),
+                _ => None,
+            };
+            if advance_rip(vmcb, vcpu, fixed_len) {
+                Dispatch::Reenter
+            } else {
+                // Without a length we cannot skip; surface it
+                // rather than re-execute forever. The #UD
+                // stays queued for whoever handles this.
+                Dispatch::Exit(Exit::Unhandled { reason, exit_code })
+            }
+        }
+        _ => Dispatch::Exit(Exit::Unhandled { reason, exit_code }),
+    }
+}
+
+/// Hand-rolled P1 payload: write `NARF\n` to the serial port
+/// (each OUT exits to the host), VMMCALL with the magic in
+/// EAX, HLT, and a spin if ever resumed. Position
+/// independent; expects flat long-mode segments and a stack.
+pub const PAYLOAD_MAGIC: u64 = 0x4E41_5246;
+pub const PAYLOAD_SERIAL_PORT: u16 = 0x3F8;
+pub const PAYLOAD_BYTES: &[u8] = &[
+    0x66, 0xBA, 0xF8, 0x03, // mov dx, 0x3f8
+    0xB0, b'N', 0xEE, // mov al, 'N'; out dx, al
+    0xB0, b'A', 0xEE, // mov al, 'A'; out dx, al
+    0xB0, b'R', 0xEE, // mov al, 'R'; out dx, al
+    0xB0, b'F', 0xEE, // mov al, 'F'; out dx, al
+    0xB0, b'\n', 0xEE, // mov al, '\n'; out dx, al
+    0xB8, 0x46, 0x52, 0x41, 0x4E, // mov eax, PAYLOAD_MAGIC
+    0x0F, 0x01, 0xD9, // vmmcall
+    0xF4, // hlt
+    0xEB, 0xFE, // jmp $
+];
 
 // ── Fixtures ───────────────────────────────────────────────────
 
@@ -1244,5 +2700,672 @@ pub mod tests {
     kernel_test_in!("arch/svm", smoke_svm_intercept_fixture);
     kernel_test_in!("arch/svm", smoke_svm_exit_decode_fixture);
     kernel_test_in!("arch/svm", smoke_svm_asid_allocator_fixture);
+
+    fn exec_caps() -> SvmCaps {
+        SvmCaps {
+            supported: true,
+            revision: 1,
+            n_asids: 512,
+            np: true,
+            nrip_save: true,
+            decode_assists: true,
+            ..SvmCaps::default()
+        }
+    }
+
+    fn exec_vmcb() -> (Vmcb, Vcpu, Memslot) {
+        let caps = exec_caps();
+        let npt = NptRoot::new(0x20_0000).unwrap();
+        let cfg = GuestConfig {
+            asid: 1,
+            entry_rip: 0x4000,
+            entry_rsp: 0x1_0000,
+            entry_rax: 0,
+            cr3_gpa: 0,
+            iopm_pa: 0x30_0000,
+            msrpm_pa: 0x31_0000,
+            npt: Some(npt),
+            tsc_offset: 0,
+        };
+        let mut vmcb = Vmcb::zeroed();
+        build_vmcb(&mut vmcb, &caps, &cfg).unwrap();
+        let vcpu = Vcpu::new(0x40_0000, 0x41_0000, &caps, None).unwrap();
+        let slot = Memslot {
+            gpa_base: 0,
+            size: 0x1_0000,
+            npt,
+        };
+        (vmcb, vcpu, slot)
+    }
+
+    fn smoke_svm_build_vmcb_fixture() -> TestResult {
+        let (vmcb, _vcpu, _slot) = exec_vmcb();
+        let ctl = &vmcb.control;
+        let asid = ctl.guest_asid;
+        let misc = ctl.misc_ctl;
+        let ncr3 = ctl.nested_cr3;
+        let int_ctl_v = ctl.int_ctl;
+        let tlb = ctl.tlb_ctl;
+        assert_eq!(asid, 1);
+        assert_eq!(misc, misc_ctl::NP_ENABLE);
+        assert_eq!(ncr3, 0x20_0000);
+        assert_eq!(int_ctl_v, int_ctl::V_GIF);
+        assert_eq!(tlb, tlb_ctl::FLUSH_ALL_ASID);
+        // Nested off + default-deny intercepts are set;
+        // ordinary execution intercepts are not.
+        let w = ctl.intercepts;
+        for bit in [
+            intercept::HLT,
+            intercept::IOIO_PROT,
+            intercept::MSR_PROT,
+            intercept::CPUID,
+            intercept::VMRUN,
+            intercept::VMMCALL,
+            intercept::SHUTDOWN,
+            intercept::INTR,
+            intercept::CR8_WRITE,
+            intercept::DR7_WRITE,
+        ] {
+            assert!(intercept::is_set(&w, bit), "bit {bit}");
+        }
+        for bit in [
+            intercept::CR3_WRITE,
+            intercept::RDTSC,
+            intercept::PAUSE,
+            intercept::SMI,
+            intercept::VINTR,
+        ] {
+            assert!(!intercept::is_set(&w, bit), "bit {bit}");
+        }
+        let save = &vmcb.save;
+        let (efer, cr0, cr4, rip, rsp, cpl) =
+            (save.efer, save.cr0, save.cr4, save.rip, save.rsp, save.cpl);
+        assert_eq!(efer, GUEST_EFER_LONG_MODE);
+        assert_eq!(cr0, GUEST_CR0_LONG_MODE);
+        assert_eq!(cr4, GUEST_CR4_LONG_MODE);
+        assert_eq!(rip, 0x4000);
+        assert_eq!(rsp, 0x1_0000);
+        assert_eq!(cpl, 0);
+        let cs_attrib = save.cs.attrib;
+        let ds_attrib = save.ds.attrib;
+        let tr_attrib = save.tr.attrib;
+        assert_eq!(cs_attrib, seg_attrib::CODE64);
+        assert_eq!(ds_attrib, seg_attrib::DATA);
+        assert_eq!(tr_attrib, seg_attrib::TSS_BUSY);
+
+        // Validation: every bad input is refused by name.
+        let caps = exec_caps();
+        let mut bad = GuestConfig {
+            asid: 0,
+            entry_rip: 0,
+            entry_rsp: 0,
+            entry_rax: 0,
+            cr3_gpa: 0,
+            iopm_pa: 0x30_0000,
+            msrpm_pa: 0x31_0000,
+            npt: Some(NptRoot::new(0x20_0000).unwrap()),
+            tsc_offset: 0,
+        };
+        let mut v = Vmcb::zeroed();
+        assert_eq!(build_vmcb(&mut v, &caps, &bad), Err(BuildError::AsidZero));
+        bad.asid = 512;
+        assert!(matches!(
+            build_vmcb(&mut v, &caps, &bad),
+            Err(BuildError::AsidOutOfRange { .. })
+        ));
+        bad.asid = 1;
+        bad.iopm_pa = 0x30_0800;
+        assert!(matches!(
+            build_vmcb(&mut v, &caps, &bad),
+            Err(BuildError::IopmMisaligned(_))
+        ));
+        bad.iopm_pa = 0x30_0000;
+        bad.npt = None;
+        assert_eq!(
+            build_vmcb(&mut v, &caps, &bad),
+            Err(BuildError::NptRequired)
+        );
+        let no_np = SvmCaps { np: false, ..caps };
+        bad.npt = Some(NptRoot::new(0x20_0000).unwrap());
+        assert_eq!(
+            build_vmcb(&mut v, &no_np, &bad),
+            Err(BuildError::NpUnsupported)
+        );
+        assert!(NptRoot::new(0).is_err());
+        assert!(NptRoot::new(0x1234).is_err());
+        TestResult::Pass
+    }
+
+    fn smoke_svm_bitmaps_fixture() -> TestResult {
+        let mut iopm = [0u8; IOPM_SIZE];
+        init_iopm_deny_all(&mut iopm);
+        assert!(iopm.iter().all(|b| *b == 0xFF));
+        let (byte, bit) = iopm_bit(PAYLOAD_SERIAL_PORT);
+        assert_eq!(byte, 0x3F8 / 8);
+        assert_eq!(bit, 1);
+        assert_eq!(iopm_bit(0xFFFF), (8191, 0x80));
+
+        let mut msrpm = [0u8; MSRPM_SIZE];
+        init_msrpm_deny_all(&mut msrpm);
+        assert!(msrpm.iter().all(|b| *b == 0xFF));
+        // EFER is in the second range; read/write are
+        // adjacent bits in the same u32.
+        let (word_r, mask_r) = msrpm_bit(guest_msr::EFER, false).unwrap();
+        let (word_w, mask_w) = msrpm_bit(guest_msr::EFER, true).unwrap();
+        assert_eq!(word_r, word_w);
+        assert_eq!(mask_w, mask_r << 1);
+        // Range bases: MSR 0 at word 0, 0xC000_0000 at byte
+        // 0x800 (word 0x200), 0xC001_0000 at byte 0x1000.
+        assert_eq!(msrpm_bit(0, false), Some((0, 1)));
+        assert_eq!(msrpm_bit(0xC000_0000, false), Some((0x200, 1)));
+        assert_eq!(msrpm_bit(0xC001_0000, true), Some((0x400, 2)));
+        // Outside every range: always exits, no bitmap bit.
+        assert_eq!(msrpm_bit(0x0000_2000, false), None);
+        assert_eq!(msrpm_bit(0xC002_0000, false), None);
+        assert_eq!(msrpm_bit(0xDEAD_BEEF, true), None);
+        TestResult::Pass
+    }
+
+    fn smoke_svm_cpuid_filter_fixture() -> TestResult {
+        let host = (0x00A2_0F12, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF);
+        let (eax, ebx, ecx, edx) = filter_cpuid(0, 0, host);
+        assert_eq!(eax, 7);
+        assert_eq!((ebx, ecx, edx), (0x6874_7541, 0x444D_4163, 0x6974_6E65));
+        let (_, ebx, ecx, edx) = filter_cpuid(1, 0, host);
+        assert_eq!(ebx, 0);
+        assert_ne!(ecx & (1 << 31), 0, "hypervisor bit set");
+        assert_eq!(ecx & (1 << 5), 0, "VMX hidden");
+        assert_eq!(edx & (1 << 28), 0, "HTT hidden");
+        assert_ne!(edx & (1 << 25), 0, "SSE kept");
+        // SVM leaf and SVM feature bit are hidden (nested off).
+        assert_eq!(filter_cpuid(0x8000_000A, 0, host), (0, 0, 0, 0));
+        let (_, _, ecx, edx) = filter_cpuid(0x8000_0001, 0, host);
+        assert_eq!(ecx & (1 << 2), 0, "SVM hidden");
+        assert_ne!(edx & (1 << 29), 0, "LM kept");
+        assert_ne!(edx & (1 << 20), 0, "NX kept");
+        let (eax, _, ecx, _) = filter_cpuid(0x8000_0008, 0, host);
+        assert_eq!(eax, 0x0F12);
+        assert_eq!(ecx, 0, "one vCPU");
+        assert_eq!(filter_cpuid(0x1234_5678, 0, host), (0, 0, 0, 0));
+        TestResult::Pass
+    }
+
+    fn smoke_svm_exit_dispatch_fixture() -> TestResult {
+        let (mut vmcb, mut vcpu, slot) = exec_vmcb();
+
+        // IO out: serial byte, then complete advances by NRIP.
+        vmcb.control.exit_code = 0x07B;
+        vmcb.control.exit_info_1 = (0x3F8 << 16) | (1 << 4); // out, size 1
+        vmcb.control.next_rip = 0x4007;
+        vmcb.save.rax = u64::from(b'N') | 0xFFFF_0000;
+        match dispatch_exit(&mut vmcb, &mut vcpu, &slot) {
+            Dispatch::Exit(Exit::Io(io)) => {
+                assert_eq!(io.port, 0x3F8);
+                assert_eq!(io.direction, IoDirection::Out);
+                assert_eq!(io.size, 1);
+                assert_eq!(io.value, u32::from(b'N'));
+            }
+            other => panic!("io dispatch: {other:?}"),
+        }
+        assert!(complete_io(&mut vmcb, &mut vcpu, 0));
+        let rip = vmcb.save.rip;
+        assert_eq!(rip, 0x4007);
+        assert!(!complete_io(&mut vmcb, &mut vcpu, 0));
+
+        // IO in: byte merge preserves upper RAX bits.
+        vmcb.control.exit_info_1 = (0x3FD << 16) | (1 << 4) | 1;
+        vmcb.control.next_rip = 0x400B;
+        vmcb.save.rax = 0xDEAD_BE00;
+        assert!(matches!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Exit(Exit::Io(_))
+        ));
+        assert!(complete_io(&mut vmcb, &mut vcpu, 0x60));
+        let rax = vmcb.save.rax;
+        assert_eq!(rax, 0xDEAD_BE60);
+
+        // CPUID: filtered, RIP += 2 without NRIP help.
+        vmcb.control.exit_code = 0x072;
+        vmcb.control.next_rip = 0;
+        vmcb.control.insn_len = 0;
+        vmcb.save.rip = 0x5000;
+        vmcb.save.rax = 0x8000_000A;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        let rax = vmcb.save.rax;
+        let rip = vmcb.save.rip;
+        assert_eq!(rax, 0);
+        assert_eq!(rip, 0x5002);
+
+        // MSR allowlist: read EFER; denied MSR injects #GP.
+        vmcb.control.exit_code = 0x07C;
+        vmcb.control.exit_info_1 = 0; // read
+        vcpu.regs.rcx = u64::from(guest_msr::EFER);
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        let rax = vmcb.save.rax;
+        assert_eq!(rax, GUEST_EFER_LONG_MODE & 0xFFFF_FFFF);
+        vcpu.regs.rcx = 0xC001_0114; // VM_CR: host state, denied
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        let inj = vmcb.control.event_inj;
+        assert_eq!(inj, 13 | (3 << 8) | (1 << 11) | (1 << 31));
+        let err = vmcb.control.event_inj_err;
+        assert_eq!(err, 0);
+        // A second injection refuses to overwrite the first.
+        assert!(!inject_ud(&mut vmcb));
+        vmcb.control.event_inj = 0;
+
+        // MSR write: FS_BASE canonical accepted, wild refused.
+        vmcb.control.exit_info_1 = 1; // write
+        vcpu.regs.rcx = u64::from(guest_msr::FS_BASE);
+        vmcb.save.rax = 0x1000;
+        vcpu.regs.rdx = 0x7FFF;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        let base = vmcb.save.fs.base;
+        assert_eq!(base, 0x7FFF_0000_1000);
+        vmcb.save.rax = 0;
+        vcpu.regs.rdx = 0x0001_0000; // non-canonical
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        let inj = vmcb.control.event_inj;
+        assert_eq!(inj & 0xFF, 13);
+        vmcb.control.event_inj = 0;
+
+        // VMMCALL hypercall exit.
+        vmcb.control.exit_code = 0x081;
+        vmcb.save.rip = 0x6000;
+        vmcb.save.rax = PAYLOAD_MAGIC;
+        vcpu.regs.rbx = 7;
+        match dispatch_exit(&mut vmcb, &mut vcpu, &slot) {
+            Dispatch::Exit(Exit::Hypercall { nr, arg0, .. }) => {
+                assert_eq!(nr, PAYLOAD_MAGIC);
+                assert_eq!(arg0, 7);
+            }
+            other => panic!("hypercall dispatch: {other:?}"),
+        }
+        let rip = vmcb.save.rip;
+        assert_eq!(rip, 0x6003);
+
+        // NPF inside the slot faults; outside is MMIO.
+        vmcb.control.exit_code = 0x400;
+        vmcb.control.exit_info_1 = 0b110; // write, user, not present
+        vmcb.control.exit_info_2 = 0x8000;
+        match dispatch_exit(&mut vmcb, &mut vcpu, &slot) {
+            Dispatch::Exit(Exit::NpfInMemslot(npf)) => {
+                assert_eq!(npf.gpa, 0x8000);
+                assert!(npf.write && npf.user && !npf.present);
+            }
+            other => panic!("npf dispatch: {other:?}"),
+        }
+        assert_eq!(vcpu.state, VcpuState::Faulted);
+        vcpu.state = VcpuState::Ready;
+        vmcb.control.exit_info_2 = 0xFED0_0000;
+        assert!(matches!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Exit(Exit::Mmio(_))
+        ));
+
+        // Interrupt window: request sets VINTR+V_IRQ, the
+        // Vintr exit clears both.
+        request_interrupt_window(&mut vmcb);
+        let w = vmcb.control.intercepts;
+        assert!(intercept::is_set(&w, intercept::VINTR));
+        let ctl = vmcb.control.int_ctl;
+        assert_ne!(ctl & int_ctl::V_IRQ, 0);
+        vmcb.control.exit_code = 0x064;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Exit(Exit::InterruptWindow)
+        );
+        let w = vmcb.control.intercepts;
+        assert!(!intercept::is_set(&w, intercept::VINTR));
+        let ctl = vmcb.control.int_ctl;
+        assert_eq!(ctl & int_ctl::V_IRQ, 0);
+
+        // Nested-off VMRUN injects #UD and skips via NRIP.
+        vmcb.control.exit_code = 0x080;
+        vmcb.save.rip = 0x7000;
+        vmcb.control.next_rip = 0x7003;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        let inj = vmcb.control.event_inj;
+        assert_eq!(inj & 0xFF, 6);
+        vmcb.control.event_inj = 0;
+
+        // HLT halts and advances; wake re-readies; shutdown
+        // and invalid state are terminal.
+        vmcb.control.exit_code = 0x078;
+        vmcb.control.next_rip = 0;
+        vmcb.save.rip = 0x8000;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Exit(Exit::Hlt)
+        );
+        assert_eq!(vcpu.state, VcpuState::Halted);
+        let rip = vmcb.save.rip;
+        assert_eq!(rip, 0x8001);
+        assert!(vcpu.wake());
+        assert_eq!(vcpu.state, VcpuState::Ready);
+        vmcb.control.exit_code = 0x07F;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Exit(Exit::Shutdown)
+        );
+        assert_eq!(vcpu.state, VcpuState::Shutdown);
+        vmcb.control.exit_code = u64::MAX;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Exit(Exit::InvalidGuestState)
+        );
+        assert_eq!(vcpu.state, VcpuState::Faulted);
+
+        // Unknown exits surface verbatim.
+        vmcb.control.exit_code = 0x1234;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Exit(Exit::Unhandled {
+                reason: ExitReason::Unknown(0x1234),
+                exit_code: 0x1234,
+            })
+        );
+        TestResult::Pass
+    }
+
+    fn smoke_svm_va_to_phys_fixture() -> TestResult {
+        assert_eq!(kernel_va_to_phys(0x20_0000), Some(0x20_0000));
+        assert_eq!(kernel_va_to_phys(0xFFFF_FFFF_8020_0000), Some(0x20_0000));
+        assert_eq!(kernel_va_to_phys(0x0000_7FFF_0000_0000), None);
+        assert_eq!(kernel_va_to_phys(0xFFFF_8000_0000_0000), None);
+        // Payload shape: serial setup, five OUTs, VMMCALL,
+        // HLT, spin.
+        assert_eq!(PAYLOAD_BYTES.len(), 30);
+        assert_eq!(&PAYLOAD_BYTES[0..4], &[0x66, 0xBA, 0xF8, 0x03]);
+        assert_eq!(PAYLOAD_BYTES.iter().filter(|b| **b == 0xEE).count(), 5);
+        assert_eq!(&PAYLOAD_BYTES[24..27], &[0x0F, 0x01, 0xD9]);
+        assert_eq!(PAYLOAD_BYTES[27], 0xF4);
+        TestResult::Pass
+    }
+
+    // ── In-kernel payload fixture ──────────────────────────────
+    //
+    // Runs PAYLOAD_BYTES as a real guest when SVM + NP are
+    // available (AMD silicon or nested SVM) and skips with a
+    // reason otherwise. Buffers are test-only statics,
+    // zeroed per run; production callers allocate lazily
+    // from the frame allocator instead. Guest RAM is 64 KiB
+    // at GPA 0: guest page tables at 0x0..0x4000 (identity,
+    // supervisor RW), payload at 0x4000, stack top 0x10000.
+    // The fixture NPT is hand-built here (four tables, 4-KiB
+    // leaves, P|W|U) precisely so this slice does not grow a
+    // second page-table builder next to the #3438 lane.
+
+    #[repr(align(4096))]
+    struct AlignedBuf<const N: usize>(core::cell::UnsafeCell<[u8; N]>);
+    // SAFETY: kernel tests run serially; the fixture zeroes
+    // and exclusively uses these buffers for one run.
+    unsafe impl<const N: usize> Sync for AlignedBuf<N> {}
+
+    impl<const N: usize> AlignedBuf<N> {
+        const fn new() -> Self {
+            Self(core::cell::UnsafeCell::new([0; N]))
+        }
+        fn ptr(&self) -> *mut u8 {
+            self.0.get() as *mut u8
+        }
+        fn phys(&self) -> Option<u64> {
+            kernel_va_to_phys(self.ptr() as u64)
+        }
+        fn zero(&self) {
+            // SAFETY: exclusive test use, N bytes valid.
+            unsafe { core::ptr::write_bytes(self.ptr(), 0, N) };
+        }
+    }
+
+    static SVM_TEST_VMCB: AlignedBuf<4096> = AlignedBuf::new();
+    static SVM_TEST_HOST_VMCB: AlignedBuf<4096> = AlignedBuf::new();
+    static SVM_TEST_HSAVE: AlignedBuf<4096> = AlignedBuf::new();
+    static SVM_TEST_IOPM: AlignedBuf<IOPM_SIZE> = AlignedBuf::new();
+    static SVM_TEST_MSRPM: AlignedBuf<MSRPM_SIZE> = AlignedBuf::new();
+    static SVM_TEST_NPT: AlignedBuf<{ 4 * 4096 }> = AlignedBuf::new();
+    static SVM_TEST_GUEST: AlignedBuf<{ 64 * 1024 }> = AlignedBuf::new();
+    static SVM_TEST_XSAVE_HOST: AlignedBuf<4096> = AlignedBuf::new();
+    static SVM_TEST_XSAVE_GUEST: AlignedBuf<4096> = AlignedBuf::new();
+
+    fn write_u64_at(base: *mut u8, offset: usize, value: u64) {
+        // SAFETY: caller guarantees offset+8 is inside the
+        // buffer; unaligned write is used so alignment of
+        // the guest layout never matters.
+        unsafe { core::ptr::write_unaligned(base.add(offset) as *mut u64, value) };
+    }
+
+    fn smoke_svm_payload_guest_fixture() -> TestResult {
+        let caps = caps();
+        if !caps.supported {
+            return TestResult::Skip("SVM not advertised on this CPU");
+        }
+        if caps.disabled && caps.locked {
+            return TestResult::Skip("SVM disabled and locked by firmware");
+        }
+        if !caps.np {
+            return TestResult::Skip("nested paging (NP) unavailable");
+        }
+        if caps.n_asids < 2 {
+            return TestResult::Skip("no guest ASIDs available");
+        }
+        if caps.efer_svme {
+            return TestResult::Skip("EFER.SVME already set; not ours to take");
+        }
+        let (Some(vmcb_pa), Some(host_vmcb_pa), Some(hsave_pa)) = (
+            SVM_TEST_VMCB.phys(),
+            SVM_TEST_HOST_VMCB.phys(),
+            SVM_TEST_HSAVE.phys(),
+        ) else {
+            return TestResult::Skip("cannot translate test buffers to physical");
+        };
+        let (Some(iopm_pa), Some(msrpm_pa), Some(npt_pa), Some(guest_pa)) = (
+            SVM_TEST_IOPM.phys(),
+            SVM_TEST_MSRPM.phys(),
+            SVM_TEST_NPT.phys(),
+            SVM_TEST_GUEST.phys(),
+        ) else {
+            return TestResult::Skip("cannot translate test buffers to physical");
+        };
+
+        SVM_TEST_VMCB.zero();
+        SVM_TEST_HOST_VMCB.zero();
+        SVM_TEST_HSAVE.zero();
+        SVM_TEST_IOPM.zero();
+        SVM_TEST_MSRPM.zero();
+        SVM_TEST_NPT.zero();
+        SVM_TEST_GUEST.zero();
+        SVM_TEST_XSAVE_HOST.zero();
+        SVM_TEST_XSAVE_GUEST.zero();
+
+        // IOPM/MSRPM: deny all; serial OUT exits to us.
+        // SAFETY: exclusive test buffers of exact size.
+        unsafe {
+            init_iopm_deny_all(&mut *(SVM_TEST_IOPM.ptr() as *mut [u8; IOPM_SIZE]));
+            init_msrpm_deny_all(&mut *(SVM_TEST_MSRPM.ptr() as *mut [u8; MSRPM_SIZE]));
+        }
+
+        // Fixture NPT: root -> PDPT -> PD -> PT, GPA
+        // 0..64KiB onto the guest buffer, P|W|U leaves
+        // (NPT leaves need the user bit for guest access).
+        const NPT_FLAGS: u64 = 0b111; // present | write | user
+        let npt = SVM_TEST_NPT.ptr();
+        write_u64_at(npt, 0, (npt_pa + 0x1000) | NPT_FLAGS);
+        write_u64_at(npt, 0x1000, (npt_pa + 0x2000) | NPT_FLAGS);
+        write_u64_at(npt, 0x2000, (npt_pa + 0x3000) | NPT_FLAGS);
+        for i in 0..16u64 {
+            write_u64_at(
+                npt,
+                0x3000 + (i as usize) * 8,
+                (guest_pa + i * 0x1000) | NPT_FLAGS,
+            );
+        }
+
+        // Guest page tables: identity GPA 0..64KiB,
+        // supervisor RW (U=0), payload page included.
+        const GUEST_FLAGS: u64 = 0b011; // present | write
+        let guest = SVM_TEST_GUEST.ptr();
+        write_u64_at(guest, 0, 0x1000 | GUEST_FLAGS);
+        write_u64_at(guest, 0x1000, 0x2000 | GUEST_FLAGS);
+        write_u64_at(guest, 0x2000, 0x3000 | GUEST_FLAGS);
+        for i in 0..16u64 {
+            write_u64_at(guest, 0x3000 + (i as usize) * 8, (i * 0x1000) | GUEST_FLAGS);
+        }
+        // SAFETY: payload fits the guest code page at 0x4000.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                PAYLOAD_BYTES.as_ptr(),
+                guest.add(0x4000),
+                PAYLOAD_BYTES.len(),
+            );
+        }
+
+        let mut asids = AsidAllocator::<16>::new(caps.n_asids);
+        let Some(asid) = asids.alloc() else {
+            return TestResult::Skip("ASID allocation failed");
+        };
+        let npt_root = match NptRoot::new(npt_pa) {
+            Ok(r) => r,
+            Err(_) => return TestResult::Fail("fixture NPT root misaligned"),
+        };
+        let cfg = GuestConfig {
+            asid,
+            entry_rip: 0x4000,
+            entry_rsp: 0x1_0000,
+            entry_rax: 0,
+            cr3_gpa: 0,
+            iopm_pa,
+            msrpm_pa,
+            npt: Some(npt_root),
+            tsc_offset: 0,
+        };
+        // SAFETY: exclusive test buffer, exactly one Vmcb.
+        let vmcb = unsafe { &mut *(SVM_TEST_VMCB.ptr() as *mut Vmcb) };
+        if build_vmcb(vmcb, &caps, &cfg).is_err() {
+            return TestResult::Fail("fixture VMCB build failed");
+        }
+        let xsave_mask = crate::x86_64::xsave::task_xfeatures();
+        let xsave = if xsave_mask != 0 {
+            Some(XsaveAreas {
+                host: SVM_TEST_XSAVE_HOST.ptr(),
+                guest: SVM_TEST_XSAVE_GUEST.ptr(),
+                host_mask: xsave_mask,
+            })
+        } else {
+            None
+        };
+        let mut vcpu = match Vcpu::new(vmcb_pa, host_vmcb_pa, &caps, xsave) {
+            Ok(v) => v,
+            Err(_) => return TestResult::Fail("fixture vCPU build failed"),
+        };
+        let slot = Memslot {
+            gpa_base: 0,
+            size: 0x1_0000,
+            npt: npt_root,
+        };
+
+        // Bounded run: host interrupts masked so the payload
+        // cannot be preempted mid-fixture; INTR exits (if
+        // any) simply re-enter. Every path disables SVM and
+        // restores IF before returning.
+        let if_was_enabled = crate::x86_64::asm::interrupts_enabled();
+        // SAFETY: CPL 0; HSAVE buffer exclusively ours.
+        let mut enable = match unsafe { enable_svm_on_this_cpu(hsave_pa) } {
+            Ok(s) => s,
+            Err(EnableError::AlreadyEnabled) => {
+                return TestResult::Skip("EFER.SVME already set");
+            }
+            Err(_) => return TestResult::Fail("SVM enable failed"),
+        };
+        // SAFETY: masking host interrupts for the bounded
+        // payload run; restored below on every path.
+        unsafe { crate::x86_64::asm::disable_interrupts() };
+
+        let mut serial = [0u8; 16];
+        let mut serial_len = 0usize;
+        let mut hypercall_seen = false;
+        let mut result = TestResult::Fail("payload exit budget exhausted");
+        for _ in 0..128 {
+            // SAFETY: SVM enabled above, VMCB/guest/NPT
+            // buffers live and exclusively ours, payload
+            // bounded and exit-dense by construction.
+            unsafe { vcpu.run_once() };
+            match dispatch_exit(vmcb, &mut vcpu, &slot) {
+                Dispatch::Reenter => {}
+                Dispatch::Exit(Exit::Io(io)) => {
+                    if io.port == PAYLOAD_SERIAL_PORT
+                        && io.direction == IoDirection::Out
+                        && io.size == 1
+                        && serial_len < serial.len()
+                    {
+                        serial[serial_len] = io.value as u8;
+                        serial_len += 1;
+                    }
+                    if !complete_io(vmcb, &mut vcpu, 0) {
+                        result = TestResult::Fail("payload IO completion failed");
+                        break;
+                    }
+                }
+                Dispatch::Exit(Exit::Hypercall { nr, .. }) => {
+                    hypercall_seen = nr == PAYLOAD_MAGIC;
+                }
+                Dispatch::Exit(Exit::Intr) => {}
+                Dispatch::Exit(Exit::Hlt) => {
+                    result = if &serial[..serial_len] == b"NARF\n" && hypercall_seen {
+                        TestResult::Pass
+                    } else {
+                        TestResult::Fail("payload output mismatch")
+                    };
+                    break;
+                }
+                Dispatch::Exit(Exit::Shutdown) => {
+                    result = TestResult::Fail("payload triple-faulted");
+                    break;
+                }
+                Dispatch::Exit(Exit::InvalidGuestState) => {
+                    result = TestResult::Fail("VMRUN refused fixture VMCB");
+                    break;
+                }
+                Dispatch::Exit(_) => {
+                    result = TestResult::Fail("payload unexpected exit");
+                    break;
+                }
+            }
+        }
+
+        // SAFETY: same CPU, no guest running; restore host
+        // state exactly, then the caller's interrupt flag.
+        unsafe {
+            disable_svm_on_this_cpu(&mut enable);
+            if if_was_enabled {
+                crate::x86_64::asm::enable_interrupts();
+            }
+        }
+        result
+    }
+
     kernel_test_in!("arch/svm", smoke_svm_enable_plan_fixture);
+    kernel_test_in!("arch/svm", smoke_svm_build_vmcb_fixture);
+    kernel_test_in!("arch/svm", smoke_svm_bitmaps_fixture);
+    kernel_test_in!("arch/svm", smoke_svm_cpuid_filter_fixture);
+    kernel_test_in!("arch/svm", smoke_svm_exit_dispatch_fixture);
+    kernel_test_in!("arch/svm", smoke_svm_va_to_phys_fixture);
+    kernel_test_in!("arch/svm", smoke_svm_payload_guest_fixture);
 }
