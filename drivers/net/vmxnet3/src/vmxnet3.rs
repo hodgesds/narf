@@ -296,6 +296,13 @@ pub struct Vmxnet3Nic {
     /// RX side so the pump and the syscall-context drain cannot
     /// interleave a completion walk with a refill.
     rx_state: IrqSafeSpinLock<RxState>,
+    /// Serialises the BAR1 `CMD` write/read-back pairs and the ECR
+    /// read-and-ack after bring-up (Linux `adapter->cmd_lock`), so a
+    /// `GET_LINK` from one poller cannot land between `reset`'s
+    /// `ACTIVATE_DEV` write and its status read, and two pollers
+    /// cannot both claim one queue-error event. Lock order:
+    /// `rx_state`, then `tx_state`, then this.
+    cmd_lock: IrqSafeSpinLock<()>,
     /// RX frame-ring producer. Held here until a consumer takes it
     /// via `Interface::rx_ring`; the pump mirrors frames into it
     /// only once a consumer has attached (see `rx_mirror_enabled`).
@@ -674,6 +681,7 @@ impl Vmxnet3Nic {
                     gen: 0,
                     link_resample_in: LINK_RESAMPLE_PASSES,
                 }),
+                cmd_lock: IrqSafeSpinLock::new(()),
                 rx_ipc_prod: IrqSafeSpinLock::new(None),
                 rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
                 tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
@@ -993,13 +1001,16 @@ impl Vmxnet3Nic {
 
     /// Re-sample link state from the device and republish on change.
     fn check_link_and_publish(&self) {
-        // SAFETY: identity-mapped MMIO; GET_LINK is a readback
-        // command (write CMD, read CMD).
-        unsafe {
-            self.vd.write32(REG_CMD, VMXNET3_CMD_GET_LINK);
-        }
-        // SAFETY: same.
-        let reply = unsafe { self.vd.read32(REG_CMD) };
+        let reply = {
+            let _cmd = self.cmd_lock.lock();
+            // SAFETY: identity-mapped MMIO; GET_LINK is a readback
+            // command (write CMD, read CMD).
+            unsafe {
+                self.vd.write32(REG_CMD, VMXNET3_CMD_GET_LINK);
+            }
+            // SAFETY: same.
+            unsafe { self.vd.read32(REG_CMD) }
+        };
         let sample = link_sample_from_get_link(reply);
         let prev_up = self.live_link_up.swap(sample.carrier, Ordering::AcqRel);
         let prev_speed = self
@@ -1015,28 +1026,33 @@ impl Vmxnet3Nic {
     /// ECR (Linux `vmxnet3_process_events` / `vmxnet3_ack_events`).
     /// With interrupts disabled this poll is the only event path until
     /// MSI-X lands. A periodic `GET_LINK` re-sample covers a lost
-    /// `ECR_LINK` event.
+    /// `ECR_LINK` event. A queue error (`ECR_TQERR`/`ECR_RQERR`)
+    /// means the device stopped that queue; it stays stopped until
+    /// the device is reset, so this recovers with [`Self::reset`].
     pub fn poll_events(&self) {
         let shared_ptr = self.shared.cpu_mut_ptr::<Vmxnet3DriverShared>();
-        // SAFETY: identity-mapped DMA; `ecr` is device-written.
-        let events = unsafe { core::ptr::read_volatile(&(*shared_ptr).ecr) };
-        let events = u32::from_le(events);
-        if events != 0 {
-            // SAFETY: identity-mapped MMIO; ECR is write-to-ack.
-            unsafe {
-                self.vd.write32(REG_ECR, events);
+        // Read and ack under `cmd_lock`: the ack clears the bits, so a
+        // concurrent poller that takes the lock next sees them gone
+        // and one event is handled once.
+        let events = {
+            let _cmd = self.cmd_lock.lock();
+            // SAFETY: identity-mapped DMA; `ecr` is device-written.
+            let events = u32::from_le(unsafe { core::ptr::read_volatile(&(*shared_ptr).ecr) });
+            if events != 0 {
+                // SAFETY: identity-mapped MMIO; ECR is write-to-ack.
+                unsafe {
+                    self.vd.write32(REG_ECR, events);
+                }
             }
+            events
+        };
+        if events != 0 {
             compiler_fence(Ordering::SeqCst);
             if events & VMXNET3_ECR_LINK != 0 {
                 self.check_link_and_publish();
             }
             if events & (VMXNET3_ECR_RQERR | VMXNET3_ECR_TQERR) != 0 {
-                // Queue error: the queue-status words in the
-                // queue-descriptor table carry the device's error
-                // code. A full recovery (`reset`) is a follow-up's
-                // job; count it here so the failure is visible
-                // instead of silent.
-                self.rx_drop.fetch_add(1, Ordering::Relaxed);
+                self.recover_from_queue_error();
             }
         }
         let mut state = self.rx_state.lock();
@@ -1046,6 +1062,65 @@ impl Vmxnet3Nic {
             self.check_link_and_publish();
         } else {
             state.link_resample_in -= 1;
+        }
+    }
+
+    /// Handle a queue-error event the way Linux
+    /// `vmxnet3_process_events` does: ask the device to refresh the
+    /// queue-status words (`VMXNET3_CMD_GET_QUEUE_STATUS`), report
+    /// each stopped queue's error code, then reset the device —
+    /// Linux schedules `vmxnet3_reset_work` (quiesce, reset,
+    /// activate), which is [`Self::reset`] here. Without it a stopped
+    /// queue never moves again.
+    fn recover_from_queue_error(&self) {
+        let (tx_status, rx_status) = {
+            let _cmd = self.cmd_lock.lock();
+            // SAFETY: identity-mapped MMIO; GET_QUEUE_STATUS only
+            // refreshes the status words in the queue-desc table.
+            unsafe {
+                self.vd.write32(REG_CMD, VMXNET3_CMD_GET_QUEUE_STATUS);
+            }
+            compiler_fence(Ordering::SeqCst);
+            // SAFETY: queue-desc page; the RxQueueDesc follows the
+            // TxQueueDesc immediately; `status` is device-written.
+            unsafe {
+                let txqd = self.queue_desc.cpu_ptr::<Vmxnet3TxQueueDesc>();
+                let rxqd = self
+                    .queue_desc
+                    .cpu_ptr_at::<Vmxnet3RxQueueDesc>(
+                        core::mem::size_of::<Vmxnet3TxQueueDesc>() as u64
+                    );
+                (
+                    core::ptr::read_volatile(&(*txqd).status),
+                    core::ptr::read_volatile(&(*rxqd).status),
+                )
+            }
+        };
+        for (queue, status) in [("tq[0]", tx_status), ("rq[0]", rx_status)] {
+            if status.stopped != 0 {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  vmxnet3 {}: {} error {:#x}",
+                    self.ifname(),
+                    queue,
+                    u32::from_le(status.error),
+                );
+            }
+        }
+        let _ = writeln!(
+            narf_console::Writer,
+            "  vmxnet3 {}: resetting",
+            self.ifname()
+        );
+        // SAFETY: the BARs and rings are this driver's; `reset` takes
+        // `rx_state`, `tx_state` and `cmd_lock` itself, so it cannot
+        // interleave with the datapath or another command.
+        if unsafe { self.reset() }.is_err() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  vmxnet3 {}: re-activate after reset failed",
+                self.ifname(),
+            );
         }
     }
 
@@ -1120,15 +1195,31 @@ impl Vmxnet3Nic {
     /// zero TX + both comp rings, refill the RX ring, reset every
     /// cursor — before re-activating.
     ///
+    /// The whole sequence runs under `rx_state`, `tx_state` and
+    /// `cmd_lock` (in that order, the datapath's own lock order), so
+    /// neither the RX drain, `transmit`/TX reclaim nor another
+    /// command can touch the rings or `CMD` half-way through.
+    ///
+    /// Interrupts stay as bring-up left them (`VMXNET3_IC_DISABLE_ALL`
+    /// in `intrConf.intrCtrl`): Linux `vmxnet3_activate_dev` re-enables
+    /// them via `vmxnet3_enable_all_intrs`, but this driver polls and
+    /// binds no vector, so an enabled device would raise interrupts
+    /// nothing handles.
+    ///
     /// Returns `Ok(())` on successful re-activate; `Err(ActivateFailed)`
     /// if the device rejects the activate after reset.
     ///
     /// # Safety
-    /// Caller must hold exclusive access to the BAR windows.
+    /// The BAR windows and DMA rings must still be live and owned by
+    /// this driver (the device has not been torn down).
     pub unsafe fn reset(&self) -> Result<(), Vmxnet3Error> {
+        let mut rx_state = self.rx_state.lock();
+        let mut tx_state = self.tx_state.lock();
+        let cmd = self.cmd_lock.lock();
+
         // Step 1: quiesce — stop host-side DMA into our rings.
-        // Safety: caller-asserted exclusive BAR access.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
+        // SAFETY: caller-asserted live BARs; the locks above exclude
+        // every other ring and `CMD` user.
         unsafe { self.quiesce_dev() };
 
         // Step 2: hard reset — returns device to power-on state.
@@ -1171,14 +1262,14 @@ impl Vmxnet3Nic {
         for i in 0..RX_RING_LEN {
             self.write_rx_desc(i as u32, VMXNET3_INIT_GEN);
         }
-        *self.tx_state.lock() = TxState {
+        *tx_state = TxState {
             head: 0,
             gen: VMXNET3_INIT_GEN,
             free: TX_RING_LEN as u32,
             comp_head: 0,
             comp_gen: VMXNET3_INIT_GEN,
         };
-        *self.rx_state.lock() = RxState {
+        *rx_state = RxState {
             comp_head: 0,
             comp_gen: VMXNET3_INIT_GEN,
             next2fill: 0,
@@ -1202,25 +1293,12 @@ impl Vmxnet3Nic {
         }
         // SAFETY: same.
         let status = unsafe { self.vd.read32(REG_CMD) };
+        drop(cmd);
+        drop(tx_state);
+        drop(rx_state);
         if status != 0 {
             return Err(Vmxnet3Error::ActivateFailed);
         }
-
-        // Re-enable interrupts: clear VMXNET3_IC_DISABLE_ALL from
-        // intrCtrl in DriverShared.devRead.intrConf.
-        // Linux: vmxnet3_activate_dev() → vmxnet3_enable_all_intrs():
-        //   shared->devRead.intrConf.intrCtrl &=
-        //       cpu_to_le32(~VMXNET3_IC_DISABLE_ALL);
-        // Must happen after ACTIVATE_DEV so the device sees the
-        // updated intrCtrl on its next shared-memory read.
-        let shared_ptr = self.shared.cpu_mut_ptr::<Vmxnet3DriverShared>();
-        // SAFETY: identity-mapped DMA; shared struct lifetime ≥ self.
-        unsafe {
-            let ctrl = (*shared_ptr).devRead.intrConf.intrCtrl;
-            (*shared_ptr).devRead.intrConf.intrCtrl =
-                (u32::from_le(ctrl) & !VMXNET3_IC_DISABLE_ALL).to_le();
-        }
-        compiler_fence(Ordering::SeqCst);
 
         // The link may have changed across the reset; re-sample and
         // republish rather than trusting the probe-time value.
