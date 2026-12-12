@@ -209,6 +209,24 @@ pub(crate) enum Placement<'a> {
     Vram(&'a Arc<crate::intel_gpu_vram::Vram>, bool),
 }
 
+/// Linux `__access_ok` for `i915_gem_userptr_ioctl`: the range end must
+/// not wrap and must not pass `TASK_SIZE_MAX` — `(1 << 47) - 4096` on
+/// x86_64 (4-level paging, `arch/x86/include/asm/uaccess_64.h`) and
+/// `1 << 48` on aarch64 (48-bit VA,
+/// `arch/arm64/include/asm/processor.h::TASK_SIZE_MAX` with
+/// `include/asm-generic/access_ok.h`), matching the DRM ioctl bridge
+/// and exec-sync copies. Null passes `access_ok` itself; the caller's
+/// alignment and nonzero-size checks refuse it for userptr.
+fn userptr_range_ok(user_ptr: u64, user_size: u64) -> bool {
+    #[cfg(not(target_arch = "aarch64"))]
+    const USER_VA_LIMIT: u64 = (1 << 47) - 4096;
+    #[cfg(target_arch = "aarch64")]
+    const USER_VA_LIMIT: u64 = 1 << 48;
+    user_ptr
+        .checked_add(user_size)
+        .is_some_and(|end| end <= USER_VA_LIMIT)
+}
+
 /// Charge `size` bytes to the system-memory bound for an object's lifetime,
 /// including after GEM_CLOSE while a VMA/VM/job still owns it. Closing
 /// handles cannot bypass this bound.
@@ -1921,12 +1939,7 @@ impl GemState {
         if (user_ptr | user_size) % PAGE != 0 || user_size == 0 {
             return Err(FsError::InvalidData);
         }
-        let end = user_ptr.checked_add(user_size).ok_or(FsError::BadAddress)?;
-        #[cfg(not(target_arch = "aarch64"))]
-        const USER_VA_LIMIT: u64 = (1 << 47) - 4096;
-        #[cfg(target_arch = "aarch64")]
-        const USER_VA_LIMIT: u64 = (1 << 48) - 4096;
-        if end > USER_VA_LIMIT {
+        if !userptr_range_ok(user_ptr, user_size) {
             return Err(FsError::BadAddress);
         }
         let handles = self.handles.lock();
@@ -2510,6 +2523,26 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_gem",
         smoke_reservations_conflicts_aliases_and_rollback
+    );
+
+    /// Userptr `access_ok` at Linux's per-arch boundary, spelled out
+    /// rather than derived from the helper: a range ending exactly on
+    /// `TASK_SIZE_MAX` is admitted, one page past it is EFAULT, and a
+    /// wrapping range is refused on both arches.
+    fn smoke_userptr_access_ok_linux_limits() -> TestResult {
+        #[cfg(not(target_arch = "aarch64"))]
+        const LIMIT: u64 = (1 << 47) - 4096;
+        #[cfg(target_arch = "aarch64")]
+        const LIMIT: u64 = 1 << 48;
+        assert!(userptr_range_ok(LIMIT - PAGE, PAGE));
+        assert!(!userptr_range_ok(LIMIT - PAGE + 1, PAGE));
+        assert!(userptr_range_ok(0, PAGE));
+        assert!(!userptr_range_ok(u64::MAX - PAGE + 1, PAGE));
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_gem",
+        smoke_userptr_access_ok_linux_limits
     );
 }
 
