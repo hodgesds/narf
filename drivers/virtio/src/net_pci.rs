@@ -667,9 +667,10 @@ pub struct VirtioNetPci {
     tx_uso: bool,
     /// True while the device's GUEST_CSUM receive offload is on: it was
     /// negotiated and XDP has not turned it off (`virtnet_xdp_set`). The
-    /// RX forwarder then enforces the DATA_VALID verdict (see
-    /// `rx_csum_deliver`); when false the device never reports
-    /// validity, so the forwarder delivers everything as before.
+    /// RX forwarder then completes NEEDS_CSUM frames and enforces the
+    /// DATA_VALID verdict on the rest (see `rx_csum_accept`); when false
+    /// the device never reports validity, so the forwarder delivers
+    /// everything as before.
     rx_guest_csum: AtomicBool,
     /// True when `VIRTIO_NET_F_CTRL_GUEST_OFFLOADS` was negotiated.
     has_ctrl_guest_offloads: bool,
@@ -3393,8 +3394,10 @@ impl VirtioNetPci {
 /// The rule, in order:
 /// 1. Device-verified (`DATA_VALID` set, `NEEDS_CSUM` clear — the two
 ///    are mutually exclusive per Linux `virtio_net_handle_csum_offload`)
-///    → deliver. A `NEEDS_CSUM` frame carries only a partial checksum
-///    the stack would have to complete, so it is NOT verified.
+///    → deliver. A `NEEDS_CSUM` frame carries only a partial checksum,
+///    so it is NOT verified here: the RX paths route it through
+///    [`rx_csum_accept`], which completes the checksum in software
+///    instead of asking this verdict.
 /// 2. Otherwise the frame is unverified. Drop it ONLY when it is
 ///    identifiably a checksummed transport segment: unfragmented (or
 ///    first-fragment) IPv4/IPv6 TCP, or IPv4/IPv6 UDP with a nonzero
@@ -3427,6 +3430,59 @@ impl VirtioNetPci {
 pub(crate) fn rx_csum_payload(buf: &[u8], rx_hdr_len: usize, payload_len: u32) -> &[u8] {
     let end = (rx_hdr_len + payload_len as usize).min(buf.len());
     buf.get(rx_hdr_len..end).unwrap_or(&[])
+}
+
+/// GUEST_CSUM RX gate for one received buffer `[header | frame]`, the form
+/// every RX path holds; returns whether to deliver the frame.
+///
+/// A `NEEDS_CSUM` frame (a partially checksummed packet — tap backends
+/// send them for host-local and VM-to-VM traffic, which never had its
+/// checksum computed) is completed in place by [`rx_csum_complete`] and
+/// delivered: Linux turns it into `CHECKSUM_PARTIAL`
+/// (`virtio_net_hdr_to_skb`), which the stack accepts as good. Dropping
+/// it, as before, lost every such TCP/UDP segment. Every other frame takes
+/// the [`rx_csum_deliver`] verdict on its payload.
+pub(crate) fn rx_csum_accept(buf: &mut [u8], rx_hdr_len: usize, payload_len: u32) -> bool {
+    let hdr_flags = buf.first().copied().unwrap_or(0);
+    if hdr_flags & VIRTIO_NET_HDR_F_NEEDS_CSUM == 0 {
+        return rx_csum_deliver(hdr_flags, rx_csum_payload(buf, rx_hdr_len, payload_len));
+    }
+    // csum_start / csum_offset: le16 at header bytes 6..8 / 8..10.
+    let (Some(start), Some(offset)) = (buf.get(6..8), buf.get(8..10)) else {
+        return false;
+    };
+    let csum_start = usize::from(u16::from_le_bytes([start[0], start[1]]));
+    let csum_offset = usize::from(u16::from_le_bytes([offset[0], offset[1]]));
+    let end = (rx_hdr_len + payload_len as usize).min(buf.len());
+    match buf.get_mut(rx_hdr_len..end) {
+        Some(frame) => rx_csum_complete(frame, csum_start, csum_offset),
+        None => false,
+    }
+}
+
+/// Complete a partial checksum in `frame` (the Ethernet frame, header
+/// stripped) — Linux `skb_checksum_help` on a `CHECKSUM_PARTIAL` skb. The
+/// field at `csum_start + csum_offset` holds the pseudo-header seed; the
+/// one's-complement sum of `frame[csum_start..]` with it in place, folded
+/// and complemented, is the full checksum. A result of 0 is stored as
+/// 0xffff (`CSUM_MANGLED_0`; equal in one's complement, and for UDP 0
+/// would mean "no checksum").
+///
+/// Returns false (drop) when the offsets are out of bounds, as
+/// `virtio_net_hdr_to_skb` rejects them via `skb_partial_csum_set`: the
+/// checksummed region must start past the smallest L2 + L3 header and the
+/// 2-byte field must lie inside the frame.
+pub(crate) fn rx_csum_complete(frame: &mut [u8], csum_start: usize, csum_offset: usize) -> bool {
+    let field = csum_start + csum_offset;
+    if csum_start < ETH_HDR_LEN + IPV4_MIN_HDR_LEN || field + 2 > frame.len() {
+        return false;
+    }
+    let csum = match narf_net::pkt::ip_checksum(&frame[csum_start..]) {
+        0 => 0xffff,
+        c => c,
+    };
+    frame[field..field + 2].copy_from_slice(&csum.to_be_bytes());
+    true
 }
 
 pub(crate) fn rx_csum_deliver(hdr_flags: u8, payload: &[u8]) -> bool {
@@ -3960,14 +4016,14 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                         // all checksummed traffic. Drops count via
                         // note_rx_drop like the ring-full path, and the
                         // buffer recycles exactly like an empty frame.
-                        if rx_guest_csum {
-                            let hdr_flags = buf.as_slice().first().copied().unwrap_or(0);
-                            let payload = rx_csum_payload(buf.as_slice(), rx_hdr_len, payload_len);
-                            if !rx_csum_deliver(hdr_flags, payload) {
-                                narf_net::iface::note_rx_drop(primary_iface_name(), 1);
-                                to_recycle = Some(buf);
-                                continue;
-                            }
+                        // A NEEDS_CSUM frame has its checksum completed
+                        // in place and delivers (`rx_csum_accept`).
+                        if rx_guest_csum
+                            && !rx_csum_accept(buf.as_mut_slice(), rx_hdr_len, payload_len)
+                        {
+                            narf_net::iface::note_rx_drop(primary_iface_name(), 1);
+                            to_recycle = Some(buf);
+                            continue;
                         }
                         // Tap: synchronously dispatch the payload through the iface
                         // RX handler. Only installed for the primary controller
@@ -4444,13 +4500,12 @@ impl VirtioNetPci {
         let end = (rx_hdr_len + payload_len as usize).min(buf.len());
         if payload_len != 0 {
             let mut deliver = true;
-            if self.rx_guest_csum() {
-                let hdr_flags = buf.as_slice().first().copied().unwrap_or(0);
-                let payload = rx_csum_payload(buf.as_slice(), rx_hdr_len, payload_len);
-                if !rx_csum_deliver(hdr_flags, payload) {
-                    narf_net::iface::note_rx_drop(primary_iface_name(), 1);
-                    deliver = false;
-                }
+            // A NEEDS_CSUM frame has its checksum completed in place and
+            // delivers (`rx_csum_accept`).
+            if self.rx_guest_csum() && !rx_csum_accept(buf.as_mut_slice(), rx_hdr_len, payload_len)
+            {
+                narf_net::iface::note_rx_drop(primary_iface_name(), 1);
+                deliver = false;
             }
             if deliver {
                 // `&mut`: as in the async pump, the program may rewrite header bytes in
@@ -6442,6 +6497,71 @@ mod tx_tests {
     kernel_test_in!(
         "drivers/virtio/net-pci",
         smoke_virtio_net_drain_enforces_guest_csum
+    );
+
+    /// A GUEST_CSUM `NEEDS_CSUM` TCP frame (partial checksum, as tap
+    /// sends host-local / VM-to-VM traffic) is delivered with its
+    /// checksum completed — Linux maps it to `CHECKSUM_PARTIAL` — rather
+    /// than dropped as unverified, through the drain's real take →
+    /// verdict → deliver path. The checksum itself is pinned by
+    /// `smoke_virtio_net_rx_needs_csum_completed`.
+    fn smoke_virtio_net_drain_completes_needs_csum() -> TestResult {
+        let run = || -> Result<(), &'static str> {
+            let fixture = RxFixture::new(12, true, VIRTIO_NET_HDR_F_NEEDS_CSUM)?;
+            // Header csum_start = 34 (TCP), csum_offset = 16; seed the
+            // TCP checksum field with the pseudo-header sum.
+            {
+                let mut bufs = fixture.dev.pairs[0].rx_buffers.lock();
+                let buf = bufs
+                    .iter_mut()
+                    .find_map(Option::as_mut)
+                    .ok_or("no posted buffer")?;
+                let slice = buf.as_mut_slice();
+                slice[6..8].copy_from_slice(&34u16.to_le_bytes());
+                slice[8..10].copy_from_slice(&16u16.to_le_bytes());
+                let seed = narf_net::pkt_tcp::ipv4_tcp_pseudo_seed(
+                    [192, 0, 2, 10],
+                    [198, 51, 100, 20],
+                    20,
+                );
+                slice[12 + 50..12 + 52].copy_from_slice(&seed.to_be_bytes());
+            }
+            let name = narf_net::iface::register_static(
+                "drain%d",
+                [0x02, 0, 0, 0, 0, 0x03],
+                super::vnet0_send_fn,
+            );
+            let prev = {
+                let mut g = super::PRIMARY_IFNAME.lock();
+                let prev = *g;
+                *g = Some(name);
+                prev
+            };
+            let _restore = RestorePrimaryName(prev);
+            let counters = |name: &str| {
+                narf_net::iface::snapshot_counters()
+                    .into_iter()
+                    .find(|s| s.name.as_str() == name)
+                    .ok_or("drain iface not registered")
+            };
+            let before = counters(name)?;
+            if !fixture.dev.drain_one_on(0) {
+                return Err("drain reported no frame");
+            }
+            let after = counters(name)?;
+            if after.rx_packets != before.rx_packets + 1 || after.rx_drop != before.rx_drop {
+                return Err("NEEDS_CSUM TCP frame was not delivered");
+            }
+            Ok(())
+        };
+        match run() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_drain_completes_needs_csum
     );
     kernel_test_in!(
         "drivers/virtio/net-pci",

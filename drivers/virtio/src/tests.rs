@@ -1212,6 +1212,68 @@ kernel_test_in!(
     smoke_virtio_net_rx_csum_hash_report_header
 );
 
+/// GUEST_CSUM `NEEDS_CSUM` frames (partial checksum, as tap sends for
+/// host-local / VM-to-VM traffic) are completed in software and
+/// delivered — Linux turns them into `CHECKSUM_PARTIAL` — instead of
+/// being dropped as unverified. The completed TCP checksum must verify
+/// against the pseudo-header; out-of-bounds `csum_start`/`csum_offset`
+/// drop, as `virtio_net_hdr_to_skb` rejects them.
+fn smoke_virtio_net_rx_needs_csum_completed() -> TestResult {
+    use crate::net_pci::{rx_csum_accept, VIRTIO_NET_HDR_F_NEEDS_CSUM};
+    use narf_net::pkt_tcp::{ipv4_pseudo_checksum, ipv4_tcp_pseudo_seed};
+
+    const SRC: [u8; 4] = [192, 0, 2, 10];
+    const DST: [u8; 4] = [198, 51, 100, 20];
+    // eth 14 + ip 20 + tcp 20 + 3 payload bytes (odd length exercises
+    // the trailing-byte pad of the one's-complement sum).
+    const FRAME: usize = 57;
+    const TCP: usize = 34;
+    let mut tcp4 = [0u8; FRAME];
+    virtio_test_ipv4_tcp_frame(&mut tcp4);
+    tcp4[FRAME - 3..].copy_from_slice(&[0xde, 0xad, 0xbe]);
+    // Partial checksum as the host leaves it: the folded pseudo-header
+    // sum in the TCP checksum field (`~tcp_v4_check(len, saddr, daddr, 0)`).
+    let seed = ipv4_tcp_pseudo_seed(SRC, DST, (FRAME - TCP) as u16);
+    tcp4[TCP + 16..TCP + 18].copy_from_slice(&seed.to_be_bytes());
+
+    for hdr_len in [12usize, 20] {
+        let build = |start: u16, offset: u16| {
+            let mut buf = [0u8; 20 + FRAME];
+            buf[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+            buf[6..8].copy_from_slice(&start.to_le_bytes());
+            buf[8..10].copy_from_slice(&offset.to_le_bytes());
+            buf[hdr_len..hdr_len + FRAME].copy_from_slice(&tcp4);
+            buf
+        };
+        let mut buf = build(TCP as u16, 16);
+        if !rx_csum_accept(&mut buf, hdr_len, FRAME as u32) {
+            return TestResult::Fail("NEEDS_CSUM TCPv4 dropped");
+        }
+        let segment = &buf[hdr_len + TCP..hdr_len + FRAME];
+        if ipv4_pseudo_checksum(SRC, DST, segment) != 0 {
+            return TestResult::Fail("completed TCP checksum does not verify");
+        }
+        if buf[hdr_len..hdr_len + TCP] != tcp4[..TCP] || segment[18..] != tcp4[TCP + 18..] {
+            return TestResult::Fail("completion touched bytes outside the checksum field");
+        }
+        // Checksum field past the end of the frame.
+        let mut buf = build(TCP as u16, (FRAME - TCP - 1) as u16);
+        if rx_csum_accept(&mut buf, hdr_len, FRAME as u32) {
+            return TestResult::Fail("NEEDS_CSUM with field past the frame delivered");
+        }
+        // csum_start inside the L2/L3 headers.
+        let mut buf = build(12, 16);
+        if rx_csum_accept(&mut buf, hdr_len, FRAME as u32) {
+            return TestResult::Fail("NEEDS_CSUM with csum_start in the headers delivered");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/net-pci",
+    smoke_virtio_net_rx_needs_csum_completed
+);
+
 fn smoke_virtio_net_pci_tx() -> TestResult {
     use crate::net_pci;
     use narf_bus::driver_match::__reset_for_test;
