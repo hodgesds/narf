@@ -152,6 +152,15 @@ fn slpc_policy_validates_userspace_and_fused_workaround_limits() -> TestResult {
     control.service_target(&mut firmware, 7, 2);
     assert_eq!(control.show("gt_min_freq_mhz"), "1250\n");
     assert_eq!(control.show("gt_RP0_freq_mhz"), "2850\n");
+    // Xe freq0 single-bound requests keep the other confirmed bound and
+    // still respect the fused/workaround limits.
+    assert_eq!(control.request_min_freq(1199), Err(FsError::InvalidData));
+    assert_eq!(control.request_max_freq(2134), Err(FsError::InvalidData));
+    assert!(control.request_max_freq(2000).is_ok());
+    control.service_target(&mut firmware, 7, 3);
+    firmware.ack();
+    control.service_target(&mut firmware, 7, 4);
+    assert_eq!(control.show("slpc_frequency_range"), "1250 2000\n");
     TestResult::Pass
 }
 kernel_test_in!(
