@@ -1637,6 +1637,60 @@ fn smoke_igc_rings_independent_geometry() -> TestResult {
 }
 kernel_test_in!("drivers/net/igc", smoke_igc_rings_independent_geometry);
 
+/// Linux `igc_tx_timeout` → reset: a stalled TX ring is flushed
+/// (`igc_disable_tx_ring_hw`: SWFLUSH with QUEUE_ENABLE clear) and
+/// reprogrammed empty and enabled (`igc_configure_tx_ring`), so the module
+/// datapath recovers instead of retiring the device. RX is not touched, and
+/// a queue that never re-enables reports the failure.
+fn smoke_igc_tx_ring_reset_recovers_stalled_ring() -> TestResult {
+    let m = Model::new();
+    hardware::queue_sized(&m, 0, 0x1000, 0x2000, 64, 256).unwrap();
+    // A live, stalled ring: one descriptor posted, never completed.
+    m.write(0xe028, m.value(0xe028) | (1 << 25));
+    m.write(0xc028, m.value(0xc028) | (1 << 25));
+    m.write(0xe010, 5);
+    m.write(0xe018, 6);
+    m.write(0xc018, 255);
+    let rx_before: Vec<u32> = (0..0x40).step_by(4).map(|o| m.value(0xc000 + o)).collect();
+    m.writes.borrow_mut().clear();
+    check!(
+        hardware::reset_tx_ring(&m, 0, 0x1000, 64).is_ok(),
+        "a stalled TX ring was not recovered"
+    );
+    check!(
+        m.writes
+            .borrow()
+            .first()
+            .is_some_and(|&(reg, value)| reg == 0xe028
+                && value & (1 << 26) != 0
+                && value & (1 << 25) == 0),
+        "the ring was not stopped with a software flush first"
+    );
+    check!(
+        m.value(0xe000) == 0x1000
+            && m.value(0xe008) == 1024
+            && m.value(0xe010) == 0
+            && m.value(0xe018) == 0
+            && m.value(0xe028) & (1 << 25) != 0,
+        "the TX ring was not reprogrammed empty and enabled"
+    );
+    let rx_after: Vec<u32> = (0..0x40).step_by(4).map(|o| m.value(0xc000 + o)).collect();
+    check!(
+        rx_before == rx_after && m.writes.borrow().iter().all(|&(reg, _)| reg >= 0xe000),
+        "a TX ring reset touched the receive ring"
+    );
+    m.stuck_queue.set(true);
+    check!(
+        hardware::reset_tx_ring(&m, 0, 0x1000, 64).is_err(),
+        "a queue that never re-enabled was reported recovered"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/igc",
+    smoke_igc_tx_ring_reset_recovers_stalled_ring
+);
+
 fn smoke_igc_phy_policy_pause_eee_wake() -> TestResult {
     use narf_net::nic::{LinkSettings, Pause};
     let m = Model::new();

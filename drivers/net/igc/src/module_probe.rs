@@ -350,7 +350,21 @@ fn transmit_frame_locked(state: &DeviceState, frame: &[u8]) -> i32 {
         )
     };
     if waited != 0 {
-        state.ready.store(false, Ordering::Release);
+        // Linux `igc_tx_timeout` never retires the device: it schedules
+        // `igc_reset_task`, which rebuilds the rings and brings the
+        // interface back. A missed completion (e.g. a frame queued while the
+        // link is still down) must not retire the device, whose RX callbacks
+        // would then stop for good. Flush and reprogram the TX ring empty;
+        // if that fails, keep the tail so the next timeout retries it.
+        let regs = ModuleRegisters { dev, bar };
+        if dma_address(dev, ring)
+            .and_then(|address| {
+                super::hardware::reset_tx_ring(&regs, 0, address, TX_RING_LEN).map_err(|_| -5)
+            })
+            .is_ok()
+        {
+            state.tx_tail.store(0, Ordering::Release);
+        }
         return waited;
     }
     state.tx_tail.store(next, Ordering::Release);
