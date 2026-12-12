@@ -7040,6 +7040,56 @@ fn smoke_abi_pathx_openat2_magiclinks_and_cached() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_pathx_openat2_magiclinks_and_cached);
 
+/// `ns_stages.c` stage 0 (no namespace): from a descriptor on `/`, a scoped
+/// walk that crosses into a mount succeeds under IN_ROOT, IN_ROOT with
+/// NO_MAGICLINKS and BENEATH, and only NO_XDEV refuses it. Entering procfs is
+/// not a magic-link jump, so NO_MAGICLINKS must not refuse `/proc` (it gave
+/// -ELOOP), while a real `/proc/self/fd/N` link still does.
+fn smoke_abi_pathx_openat2_scoped_crossing_and_proc() -> TestResult {
+    with_memfs("/o2x", "o2x", &[("f", b"hi")], || {
+        const O_PATH: u64 = 0o10000000;
+        const O_DIRECTORY: u64 = 0o200000;
+        const RESOLVE_NO_XDEV: u64 = 0x01;
+        const RESOLVE_BENEATH: u64 = 0x08;
+        const RESOLVE_IN_ROOT: u64 = 0x10;
+        let root = match openat2_at(AT_FDCWD, b"/\0", &openat2_how(O_PATH | O_DIRECTORY, 0, 0)) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("could not open / as a dirfd"),
+        };
+        let ok = |path: &[u8], resolve: u64| {
+            matches!(
+                openat2_at(root, path, &openat2_how(O_PATH, 0, resolve)),
+                Some(fd) if fd >= 0
+            )
+        };
+        if !ok(b"/o2x/f\0", RESOLVE_IN_ROOT)
+            || !ok(b"/o2x/f\0", RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)
+        {
+            return Err("IN_ROOT from / must cross into a mount");
+        }
+        if !ok(b"o2x/f\0", RESOLVE_BENEATH) {
+            return Err("BENEATH from / must cross into a mount");
+        }
+        if openat2_at(root, b"o2x/f\0", &openat2_how(O_PATH, 0, RESOLVE_NO_XDEV)) != Some(EXDEV) {
+            return Err("NO_XDEV must refuse crossing into a mount");
+        }
+        if ok(b"/proc\0", 0) && !ok(b"/proc\0", RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS) {
+            return Err("NO_MAGICLINKS must not refuse entering /proc");
+        }
+        if ok(b"/proc/self/fd/0\0", RESOLVE_IN_ROOT) {
+            let how = openat2_how(O_PATH, 0, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS);
+            if openat2_at(root, b"/proc/self/fd/0\0", &how) != Some(-40) {
+                return Err("NO_MAGICLINKS must still refuse a /proc/self/fd link with -ELOOP");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_pathx_openat2_scoped_crossing_and_proc
+);
+
 fn smoke_abi_pathx_renameat2_flags_and_empty_paths() -> TestResult {
     with_memfs("/p2_ren", "p2_ren", &[("f", b"hi")], || {
         let old = b"/p2_ren/f\0";

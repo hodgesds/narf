@@ -2886,6 +2886,10 @@ enum BwrapBuild {
     /// fresh tmpfs on its /dev with device binds, links, its own `shm` and a
     /// new devpts instance ([`bwrap_mount_dev`]).
     V0_13Dev,
+    /// Only the namespace setup and pivot_root of bubblewrap 0.13.1, then
+    /// the scoped `openat2` walks of `ns_stages.c` stage 4 over the old root
+    /// ([`bwrap_scoped_walk`]).
+    ScopedWalk,
 }
 
 /// Fail a replay step: name it, and log what the syscall returned.
@@ -3042,6 +3046,88 @@ fn bwrap_mount_tab(
     Ok(out)
 }
 
+/// `ns_stages.c` stage 4: after `unshare(NEWUSER|NEWNS)`, `MS_SLAVE|MS_REC`,
+/// a tmpfs on /tmp and `pivot_root("/tmp", "oldroot")`, scoped `openat2`
+/// walks from a descriptor on `/oldroot` that cross into the mounts below
+/// it (`/proc`, and the tmpfs at `/tmp`). Linux's walk reaches them through
+/// `nd->root`'s mount tree, so IN_ROOT, IN_ROOT|NO_MAGICLINKS and BENEATH
+/// succeed, and only NO_XDEV refuses the crossing (EXDEV).
+#[cfg(all(feature = "container", target_arch = "x86_64"))]
+fn bwrap_scoped_walk() -> Result<(), &'static str> {
+    const O_PATH: u64 = 0o10_000_000;
+    const O_RDONLY: u64 = 0;
+    const O_NOCTTY: u64 = 0o400;
+    const O_CLOEXEC: u64 = 0o2_000_000;
+    const EXDEV: i64 = -18;
+    const RESOLVE_NO_XDEV: u64 = 0x01;
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    const RESOLVE_IN_ROOT: u64 = 0x10;
+    let old = bwrap_fd(
+        "openat(/oldroot, O_PATH)",
+        Syscall::Openat.raw(),
+        a3(
+            AT_FDCWD,
+            c"/oldroot".as_ptr() as u64,
+            O_RDONLY | O_NOCTTY | O_CLOEXEC | O_PATH,
+            0,
+        ),
+    )?;
+    let probe = |step: &'static str,
+                 path: &core::ffi::CStr,
+                 resolve: u64,
+                 want_ok: Option<i64>|
+     -> Result<(), &'static str> {
+        let how = [O_PATH | O_CLOEXEC, 0u64, resolve];
+        let got = call(
+            Syscall::Openat2.raw(),
+            a3(old, path.as_ptr() as u64, how.as_ptr() as u64, 24),
+        );
+        let ok = match want_ok {
+            None => got.is_some_and(|fd| fd >= 0),
+            Some(errno) => got == Some(errno),
+        };
+        if let Some(fd) = got.filter(|fd| *fd >= 0) {
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        }
+        bwrap_step(step, got, ok).map(|_| ())
+    };
+    for (path, rel) in [
+        (c"/proc", c"proc"),
+        (c"/tmp", c"tmp"),
+        (c"/abi-bwrap-cwd", c"abi-bwrap-cwd"),
+    ] {
+        probe("IN_ROOT", path, RESOLVE_IN_ROOT, None)?;
+        probe(
+            "IN_ROOT|NO_MAGICLINKS",
+            path,
+            RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+            None,
+        )?;
+        probe("IN_ROOT, relative", rel, RESOLVE_IN_ROOT, None)?;
+        probe("BENEATH, relative", rel, RESOLVE_BENEATH, None)?;
+        probe("BENEATH, absolute", path, RESOLVE_BENEATH, Some(EXDEV))?;
+    }
+    probe("IN_ROOT, dotdot clamps", c"/../proc", RESOLVE_IN_ROOT, None)?;
+    probe("BENEATH, dotdot", c"..", RESOLVE_BENEATH, Some(EXDEV))?;
+    probe("NO_XDEV into /proc", c"proc", RESOLVE_NO_XDEV, Some(EXDEV))?;
+    probe("NO_XDEV into /tmp", c"tmp", RESOLVE_NO_XDEV, Some(EXDEV))?;
+    probe(
+        "IN_ROOT|NO_XDEV into /proc",
+        c"/proc",
+        RESOLVE_IN_ROOT | RESOLVE_NO_XDEV,
+        Some(EXDEV),
+    )?;
+    probe(
+        "NO_XDEV within the mount",
+        c"abi-bwrap-cwd",
+        RESOLVE_NO_XDEV,
+        None,
+    )?;
+    let _ = call(Syscall::Close.raw(), a0(old));
+    Ok(())
+}
+
 /// Replay one recorded bubblewrap sandbox setup as the clone child `child`,
 /// with `proc_fd` the `/proc` descriptor its parent opened before cloning.
 #[cfg(all(feature = "container", target_arch = "x86_64"))]
@@ -3146,8 +3232,12 @@ fn bwrap_replay(build: BwrapBuild, child: u64, proc_fd: u64) -> Result<(), &'sta
         a1(c"/tmp".as_ptr() as u64, c"oldroot".as_ptr() as u64),
     )?;
     bwrap_zero("chdir(/)", Syscall::Chdir.raw(), a0(c"/".as_ptr() as u64))?;
+    if build == BwrapBuild::ScopedWalk {
+        return bwrap_scoped_walk();
+    }
 
     match build {
+        BwrapBuild::ScopedWalk => {}
         BwrapBuild::V0_13 | BwrapBuild::V0_13Dev => {
             // Its own /proc, bound from the old root's.
             bwrap_zero(
@@ -4603,4 +4693,19 @@ fn smoke_abi_userns_setgroups_write_in_the_initial_namespace() -> TestResult {
 kernel_test_in!(
     "syscall_abi/userns-idmap",
     smoke_abi_userns_setgroups_write_in_the_initial_namespace
+);
+
+/// `ns_stages.c` stage 4 (bubblewrap 0.13.1's namespace setup and
+/// `pivot_root`), then scoped `openat2` walks from `/oldroot` into the
+/// mounts below it: IN_ROOT, IN_ROOT|NO_MAGICLINKS, BENEATH succeed and
+/// NO_XDEV alone refuses the crossing. Failed with EXDEV for every path on
+/// another mount, which stopped Steam's bwrap from binding anything.
+#[cfg(all(feature = "container", target_arch = "x86_64"))]
+fn smoke_abi_openat2_scoped_walk_after_pivot_root() -> TestResult {
+    with_bwrap_sandbox(BwrapBuild::ScopedWalk)
+}
+#[cfg(all(feature = "container", target_arch = "x86_64"))]
+kernel_test_in!(
+    "syscall_abi/userns-bwrap",
+    smoke_abi_openat2_scoped_walk_after_pivot_root
 );

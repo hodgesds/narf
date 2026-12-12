@@ -700,6 +700,48 @@ fn chroot_path_matches(task: u64, path: &str, visible: &str, descendants: bool) 
             && path.as_bytes().get(visible.len()) == Some(&b'/'))
 }
 
+/// Does the procfs path `path` (host-spelled, under `/proc`) traverse a
+/// magic link that `nd_jump_link` would follow? Linux refuses only those
+/// under `RESOLVE_NO_MAGICLINKS`: entering procfs, or walking its ordinary
+/// files and symlinks (`/proc/self`, `/proc/mounts`), is not a jump. A magic
+/// link is jumped when it is mid-path, or final and followed.
+///
+/// The magic links procfs carries: `<pid>/{fd,map_files}/N`, `<pid>/ns/NAME`
+/// and `<pid>/{root,cwd,exe}`, each also under `task/<tid>/`.
+fn proc_path_crosses_magic_link(task: u64, path: &str, follow_final: bool) -> bool {
+    let rel = match root_dir_prefix(task) {
+        Some(prefix) if prefix != "/" => path.strip_prefix(prefix.as_str()).unwrap_or(path),
+        _ => path,
+    };
+    let Some(rest) = rel.strip_prefix("/proc") else {
+        return false;
+    };
+    let comps: alloc::vec::Vec<&str> = rest
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    let Some((&owner, mut tail)) = comps.split_first() else {
+        return false;
+    };
+    let is_pid = owner == "self"
+        || owner == "thread-self"
+        || (!owner.is_empty() && owner.bytes().all(|b| b.is_ascii_digit()));
+    if !is_pid {
+        return false;
+    }
+    if let [first, tid, rest @ ..] = tail {
+        if *first == "task" && !tid.is_empty() && tid.bytes().all(|b| b.is_ascii_digit()) {
+            tail = rest;
+        }
+    }
+    let magic_at = match tail {
+        [dir, _, ..] if matches!(*dir, "fd" | "map_files" | "ns") => 1,
+        [leaf, ..] if matches!(*leaf, "root" | "cwd" | "exe") => 0,
+        _ => return false,
+    };
+    magic_at + 1 < tail.len() || follow_final
+}
+
 /// Turn a user-supplied path (absolute or relative to `task`'s cwd)
 /// into a normalized absolute path. Relative paths are joined onto the
 /// task's current working directory; `.`/`..` are collapsed.
@@ -836,6 +878,39 @@ fn dentry_under(dentry: &narf_filesystem::Dentry, root: &narf_filesystem::Dentry
         return true;
     }
     narf_filesystem::Dentry::d_path(dentry, root).is_some()
+}
+
+/// Is the directory `dir` on `mount` inside the scope root `root` (a
+/// (mount, dentry) pair in the caller's namespace)? Linux's walk reaches a
+/// result only through `nd->root`: `..` clamps there, and a mount crossing
+/// is followed down by `__follow_mount_rcu`, so a result on another mount
+/// is contained exactly when that mount hangs, through its recorded
+/// (mountpoint, parent) chain (`follow_up`), below the root's dentry on the
+/// root's mount. Dentry ancestry alone stops at the mount boundary.
+///
+/// `None` when the chain is not recorded back to the root's mount.
+fn scope_contains(
+    root: &FsPath,
+    mount: &narf_filesystem::MountLink,
+    dir: &alloc::sync::Arc<narf_filesystem::Dentry>,
+) -> Option<bool> {
+    let ns = current_mount_namespace();
+    let lookup = |id: u64| match &ns {
+        Some(ns) => ns.mount_by_id(id),
+        None => narf_filesystem::registry().mount_by_id(id),
+    };
+    let mut link = mount.clone();
+    let mut at = dir.clone();
+    for _ in 0..256 {
+        if link.id == root.mount_id {
+            return Some(dentry_under(&at, &root.dentry));
+        }
+        let up = link.mountpoint.clone()?;
+        let parent = lookup(link.parent?)?;
+        at = up;
+        link = parent;
+    }
+    None
 }
 
 /// The filesystem walker's scope flags for an in-flight `openat2`, if
@@ -1700,8 +1775,16 @@ fn resolve_vfs_symlink_path_impl(
             if sc.is_scoped() {
                 if resolved.fully_resolved {
                     if let Some(root_pin) = &sc.root_pin {
-                        if !dentry_under(&resolved.dir, &root_pin.dentry) {
-                            return Err(EXDEV);
+                        match scope_contains(root_pin, &resolved.mount, &resolved.dir) {
+                            Some(true) => {}
+                            Some(false) => return Err(EXDEV),
+                            // The mount chain is not recorded back to the
+                            // scope root's mount: judge by rendered path.
+                            None => {
+                                if !path_is_within(&resolved.host_path, &sc.root) {
+                                    return Err(EXDEV);
+                                }
+                            }
                         }
                     } else if !path_is_within(&resolved.host_path, &sc.root) {
                         return Err(EXDEV);

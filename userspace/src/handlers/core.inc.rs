@@ -2054,8 +2054,8 @@ fn open_impl_reserved(
     // ELOOP, matching the flag's sibling `RESOLVE_NO_SYMLINKS`: what the
     // caller hit was a link it asked not to traverse.
     if proc_magic_path
-        && follow_final
         && current_resolve_scope().is_some_and(|s| s.no_magiclinks)
+        && proc_path_crosses_magic_link(task, &path_owned, follow_final)
     {
         ctx.set_return(errno_ret(ELOOP)); // -ELOOP
         return;
