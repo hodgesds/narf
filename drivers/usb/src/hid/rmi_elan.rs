@@ -101,11 +101,14 @@
 //!   to 5 objects when the descriptor read fails.
 //! - The Elan mute LED (`HAS_LED`) is registered at bind time as
 //!   the `elan:red:mute` led-class device
-//!   ([`elan::register_mute_led`], issue #1720) and driven from
-//!   the pump, which syncs the evdev node's `LED_MUTE` bit to
-//!   hardware on state change. Linux only registers the
-//!   led-class device and never writes it at bind time, so no
-//!   LED write happens during probe.
+//!   ([`elan::register_mute_led_with_drive`], issue #1720) and
+//!   driven only from that device's `set_brightness` callback
+//!   (issue #2798), which issues the 0xBC Feature report through
+//!   the binding's transport on a mute-state change. Linux only
+//!   registers the led-class device and never writes it at bind
+//!   time, so no LED write happens during probe — and the pump
+//!   never touches the LED: an `EV_LED` write to the input device
+//!   never reaches hardware, matching Linux.
 
 extern crate alloc;
 
@@ -1337,59 +1340,58 @@ fn pump_rmi_report(
 
 /// Decode one Elan USB input report into contacts + button state,
 /// then emit. Returns the number of events pushed.
-/// Push the Elan touchpad node's mute-LED state to the device
-/// when it moved since the last successful send. Sync analogue
-/// of the i2c-HID pump's `sync_elan_mute_led`
-/// (`drivers/input/src/i2c_hid_bind.rs`): the input core owns
-/// the mute state (`EV_LED` `LED_MUTE` bit on the node's bitmap,
-/// written by userspace `EV_LED` writes or by the
-/// `elan:red:mute` LED class device); this diffs it against the
-/// last driven state and issues the 0xBC feature report only on
-/// change. A failed send leaves the driven state stale so the
-/// next report retries. Non-LED bindings never reach a send —
-/// their `ElanMuteLed` answers `None` to every decision.
+/// Build the led-class hardware-drive hook for a bound Elan
+/// touchpad (Linux `elan_mute_led_set_brigtness`,
+/// `hid-elan.c:411-445`; issue #2798). Installed on the
+/// `elan:red:mute` class device at bind time; the class device
+/// invokes it from `set_brightness` with the desired mute state,
+/// so the LED is driven only from that callback — never from the
+/// pump, and never from an `EV_LED` write to the input device.
 ///
-/// Runs in the supervisor's sync pump cycle. The transfer goes
-/// through `UsbHidIo::set_feature` → `block_on_spin`, the same
-/// bridge the bind path uses: the spinning variant cannot
-/// deadlock the executor (only the halting `block_on` panics in
-/// executor poll), and the send happens at most once per mute
-/// transition — a single short control transfer, never on the
-/// touch hot path.
-fn sync_elan_mute_led(binding: &RmiElanBinding) {
-    let RmiElanKind::Elan { io, .. } = &binding.kind else {
-        return;
-    };
-    let Some(on) = binding
-        .mute_led
-        .lock()
-        .pending_drive(elan::mute_from_led_bitmap(binding.evdev_node.led_state()))
-    else {
-        return;
-    };
-    // `ElanMuteLed::set_muted` is generic over `T: ElanHidIo`
-    // and cannot take the boxed `dyn` transport; use the
-    // pending-drive / mark-driven pair around the trait method
-    // directly — the same split `set_mute_led_for_slot` uses,
-    // and the same body `elan::set_mute_led` runs.
-    let body = elan::encode_mute_led(on);
-    if io.lock().set_feature(&body).is_ok() {
-        binding.mute_led.lock().mark_driven(on);
-    }
+/// The hook reuses the binding's `ElanMuteLed` state machine: it
+/// sends the 0xBC Feature report only when the desired state
+/// differs from the last successfully driven state, and records
+/// the drive only on success, so a failed send retries on the
+/// next brightness write. Non-LED bindings never reach a send —
+/// their `ElanMuteLed` answers `None` to every decision (and the
+/// bind path installs no hook for them at all).
+///
+/// Context: `set_brightness` runs in the LED core's synchronous
+/// contexts (workqueue sync work, sysfs write path — never inside
+/// executor poll), so the `UsbHidIo::set_feature` →
+/// `block_on_spin` bridge is safe here, the same bridge the bind
+/// path uses. The locks are taken sequentially, never nested —
+/// the same discipline the deleted pump sync used.
+fn mute_led_drive_hook(binding: &Arc<RmiElanBinding>) -> Arc<dyn Fn(bool) + Send + Sync> {
+    let binding = Arc::clone(binding);
+    Arc::new(move |on: bool| {
+        let Some(want) = binding.mute_led.lock().pending_drive(on) else {
+            return;
+        };
+        let RmiElanKind::Elan { io, .. } = &binding.kind else {
+            return;
+        };
+        // `elan::set_mute_led` is generic over `T: ElanHidIo`
+        // and cannot take the boxed `dyn` transport; use the
+        // pending-drive / mark-driven pair around the trait
+        // method directly — the same split the deleted pump sync
+        // used, and the same body `elan::set_mute_led` runs.
+        let body = elan::encode_mute_led(want);
+        if io.lock().set_feature(&body).is_ok() {
+            binding.mute_led.lock().mark_driven(want);
+        }
+    })
 }
 
 fn pump_elan_report(binding: &RmiElanBinding, max_y: u16, report: &[u8]) -> usize {
     if report.is_empty() {
         return 0;
     }
-    // Mute LED follows the node's LED_MUTE bit (issue #1720);
-    // a change since the last send issues the 0xBC feature
-    // report, a failure retries on the next Elan report. The
-    // sync runs on every non-empty Elan report regardless of
-    // whether it decodes — mute state is independent of the
-    // touch decode, and `pending_drive` makes the check a
-    // no-op when nothing moved.
-    sync_elan_mute_led(binding);
+    // The pump never touches the mute LED (issue #2798): Linux
+    // drives it only from the `elan:red:mute` led-class
+    // callback, and an `EV_LED` write to the input device never
+    // reaches hardware. The led-class drive hook installed at
+    // bind time owns the 0xBC Feature report.
     match report[0] {
         elan::ELAN_SINGLE_FINGER => {
             let Some(rep) = ElanReport::decode_usb_single_finger(report, max_y) else {
@@ -1544,9 +1546,8 @@ pub struct RmiElanBinding {
     pub pump: IrqSafeSpinLock<PumpState>,
     /// Mute-LED drive state (Elan `HAS_LED` bindings only; the
     /// state machine answers `NotPresent` on any other binding).
-    /// The pump syncs the evdev node's `LED_MUTE` bit through
-    /// this on every Elan report (issue #1720) — the sync
-    /// analogue of the i2c-HID pump's `sync_elan_mute_led`.
+    /// The led-class drive hook installed at bind time sends
+    /// through this (issue #2798); the pump never touches it.
     pub mute_led: IrqSafeSpinLock<elan::ElanMuteLed>,
     /// Normalisation ranges for the global-ring TouchEvents:
     /// RMI F$12 is full-range u16, F$11 is 12-bit; Elan uses the
@@ -1696,8 +1697,10 @@ fn rmi_caps_with(slots: usize, phys: Option<&PhysButtonMap>) -> DeviceCaps {
 /// `LED_MUTE` to the ledbit (mirrors
 /// `i2c_hid_touch::build_elan_caps`): the mute LED's userspace
 /// surface — evdev `EV_LED` writes and the `elan:red:mute`
-/// led-class device — both converge on that bit, which the pump
-/// syncs to hardware.
+/// led-class device — both converge on that bit. The bit is state
+/// only: the hardware drive runs from the led-class callback
+/// through the bind-time hook (issue #2798), never from the pump,
+/// so an `EV_LED` write never reaches hardware — matching Linux.
 fn elan_caps(params: &ElanDeviceParams, has_led: bool) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
     let x = AxisInfo {
@@ -2050,14 +2053,6 @@ async fn probe_and_register(
                 apply_identity(&mut caps, &id);
             }
             let (evdev_id, evdev_node) = ROUTER.register_device(caps);
-            if has_led {
-                // Publishes `/sys/class/leds/elan:red:mute/`;
-                // brightness writes land on the node's LED_MUTE
-                // bit, which the pump syncs to hardware below.
-                // Linux registers only, never writes at bind
-                // time — no LED write happens here (issue #1720).
-                elan::register_mute_led(evdev_node.clone());
-            }
             let binding = Arc::new(RmiElanBinding {
                 slot_id,
                 in_dci,
@@ -2075,6 +2070,18 @@ async fn probe_and_register(
                 evdev_id,
                 evdev_node,
             });
+            if has_led {
+                // Publishes `/sys/class/leds/elan:red:mute/`; the
+                // drive hook issues the 0xBC Feature report from
+                // the class device's `set_brightness` callback —
+                // the only hardware writer (issue #2798). Linux
+                // registers only, never writes at bind time — no
+                // LED write happens here (issue #1720).
+                elan::register_mute_led_with_drive(
+                    binding.evdev_node.clone(),
+                    mute_led_drive_hook(&binding),
+                );
+            }
             RMI_ELAN_DEVICES.of(xhci_dev.id()).lock().push(binding);
             ATTACHED_RMI_ELAN_COUNT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
             {
@@ -2199,8 +2206,9 @@ pub fn unregister_all_rmi_elan(controller: u8) {
 /// for the touch path.
 ///
 /// Direct-drive entry point: it sends unconditionally, without
-/// tracking driven state. The steady-state path is the pump's
-/// [`sync_elan_mute_led`], which sends only on a mute-state
+/// tracking driven state. The steady-state path is the led-class
+/// drive hook installed at bind time (see
+/// [`mute_led_drive_hook`]), which sends only on a mute-state
 /// change; this helper is for diagnostics and direct callers.
 pub fn set_mute_led_for_slot(controller: u8, slot_id: u8, on: bool) -> bool {
     let binding = {
@@ -2621,7 +2629,8 @@ pub(crate) mod tests {
     /// Set a node's mute bit the way `ElanMuteLedClass::
     /// set_brightness` does (same two dispatches): a userspace
     /// `EV_LED` write and a sysfs brightness write converge on
-    /// this bitmap, which the pump syncs to hardware.
+    /// this bitmap. The bitmap is state only — on the USB path
+    /// nothing syncs it to hardware (issue #2798).
     fn set_node_mute(node: &DeviceNode, on: bool) {
         let now = narf_time::monotonic_ns();
         let _ = node.dispatch(narf_input::evdev::EvdevEvent {
@@ -4454,6 +4463,7 @@ pub(crate) mod tests {
     );
 
     fn smoke_elan_mute_led_userspace_path() -> TestResult {
+        use narf_drivers_leds::LedDevice;
         let params = ElanDeviceParams {
             max_x: 0x1234,
             max_y: 0x5678,
@@ -4484,8 +4494,12 @@ pub(crate) mod tests {
             TestResult::Fail(msg)
         };
         // Register the led-class device exactly as the bind path
-        // does — proves registration composes with the USB node.
-        let _led = elan::register_mute_led(binding.evdev_node.clone());
+        // does — with the hardware-drive hook — proves
+        // registration composes with the USB node.
+        let led = elan::register_mute_led_with_drive(
+            binding.evdev_node.clone(),
+            mute_led_drive_hook(&binding),
+        );
         // 0x81 single-finger report (same bytes as
         // `smoke_elan_usb_single_finger_pump`).
         let report: Vec<u8> = alloc::vec![0x81, 0x00, 0x09, 0x14, 0x00, 0x78, 0x00, 0x80];
@@ -4497,12 +4511,23 @@ pub(crate) mod tests {
         if !sets.lock().is_empty() {
             return fail("pump must not write the LED while mute is clear");
         }
-        // Userspace mutes (EV_LED write / sysfs brightness 1):
-        // the next report drives the 0xBC mute SET_REPORT to
-        // the fake transport.
+        // Userspace mutes with a bare EV_LED write: the pump must
+        // NOT drive the LED (issue #2798) — in Linux an EV_LED
+        // write to the input device never reaches hardware; only
+        // the led-class callback writes it.
         set_node_mute(&binding.evdev_node, true);
         if pump_report(&binding, &report) < 1 {
-            return fail("Elan 0x81 pump pushed 0 events after mute");
+            return fail("Elan 0x81 pump pushed 0 events after EV_LED mute");
+        }
+        if !sets.lock().is_empty() {
+            return fail("pump must not drive the LED from the EV_LED bit");
+        }
+        // The led-class callback drives the 0xBC mute SET_REPORT
+        // to the fake transport immediately — no pump report
+        // needed.
+        led.set_brightness(1);
+        if led.brightness() != 1 {
+            return fail("led-class brightness must read back the set value");
         }
         let captured: Vec<Vec<u8>> = sets.lock().clone();
         if captured.len() != 1 {
@@ -4511,23 +4536,39 @@ pub(crate) mod tests {
         if captured[0] != elan::encode_mute_led(true) {
             return fail("mute SET_REPORT must be the 0xBC encode_mute_led(true) body");
         }
-        // No state change, no second write.
+        // No state change, no second write — neither a repeat
+        // pump report nor a repeat brightness write re-sends.
         if pump_report(&binding, &report) < 1 {
             return fail("Elan 0x81 pump pushed 0 events on repeat");
         }
         if sets.lock().len() != 1 {
             return fail("repeat pump with unchanged mute must not re-send");
         }
-        // Userspace unmutes: the next report drives the LED off.
-        set_node_mute(&binding.evdev_node, false);
-        if pump_report(&binding, &report) < 1 {
-            return fail("Elan 0x81 pump pushed 0 events after unmute");
+        led.set_brightness(1);
+        if sets.lock().len() != 1 {
+            return fail("repeat brightness write with unchanged mute must not re-send");
+        }
+        // Userspace unmutes through the led-class device: the
+        // callback drives the LED off at once.
+        led.set_brightness(0);
+        if led.brightness() != 0 {
+            return fail("led-class brightness must read back 0 after unmute");
         }
         if sets.lock().len() != 2 {
             return fail("unmute must drive exactly one more SET_REPORT");
         }
         if sets.lock()[1] != elan::encode_mute_led(false) {
             return fail("unmute SET_REPORT must be the 0xBC encode_mute_led(false) body");
+        }
+        // A bare EV_LED unmute leaves the hardware state alone
+        // too: the bit clears, the driven LED stays off, and no
+        // report is sent.
+        set_node_mute(&binding.evdev_node, false);
+        if pump_report(&binding, &report) < 1 {
+            return fail("Elan 0x81 pump pushed 0 events after EV_LED unmute");
+        }
+        if sets.lock().len() != 2 {
+            return fail("EV_LED unmute must not send a SET_REPORT");
         }
         // A non-LED binding never writes, even with the mute bit
         // set on its node.
