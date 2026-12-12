@@ -35,7 +35,12 @@
 //!
 //! ASIC coverage: Navi22 (SMU11), Navi31 (SMU13, installed by its
 //! ColdBoot SMU stage) and Navi48 (SMU14) have a live SMU owner to
-//! walk. Navi32/33 publish the files but answer -EBUSY until their
+//! walk. `pp_dpm_vclk`/`pp_dpm_dclk` publish only on Navi31/Navi48:
+//! Linux `smu13_driver_if.h` (dcn32) and `dcn401_smu14_driver_if.h`
+//! both number `PPCLK_DCLK_0 = 4`, `PPCLK_VCLK_0 = 5`, while the
+//! SMU11 indices are unverified in tree, so Navi22 neither publishes
+//! nor pins them rather than send a guessed PPCLK to PMFW.
+//! Navi32/33 publish the files but answer -EBUSY until their
 //! boot path installs an owner, and the APU has no DPM-table source
 //! wired, so it publishes no `pp_dpm_*` files — no fabricated levels.
 use alloc::{string::String, vec::Vec};
@@ -43,8 +48,9 @@ use core::fmt::Write;
 use narf_filesystem::FsError;
 
 /// One clock domain with a `pp_dpm_*` file. The PPCLK numbers are the
-/// `PPCLK_e` indices shared by SMU11/13/14 (0 GFXCLK, 1 SOCCLK, 2 UCLK,
-/// 3 FCLK), as the in-tree `PPCLK_*` constants already spell them.
+/// `PPCLK_e` indices shared by SMU11/13/14 for the first four
+/// (0 GFXCLK, 1 SOCCLK, 2 UCLK, 3 FCLK); VCLK/DCLK (5/4) are the
+/// SMU13/SMU14 `PPCLK_VCLK_0`/`PPCLK_DCLK_0` indices only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Clock {
     /// `pp_dpm_sclk`, GFXCLK.
@@ -55,11 +61,22 @@ pub enum Clock {
     Fclk,
     /// `pp_dpm_socclk`, SOCCLK.
     Socclk,
+    /// `pp_dpm_vclk`, VCLK_0 (SMU13/SMU14 only).
+    Vclk,
+    /// `pp_dpm_dclk`, DCLK_0 (SMU13/SMU14 only).
+    Dclk,
 }
 
 impl Clock {
     /// All domains, in the order Linux lists them.
-    pub const ALL: [Clock; 4] = [Clock::Sclk, Clock::Mclk, Clock::Fclk, Clock::Socclk];
+    pub const ALL: [Clock; 6] = [
+        Clock::Sclk,
+        Clock::Mclk,
+        Clock::Fclk,
+        Clock::Socclk,
+        Clock::Vclk,
+        Clock::Dclk,
+    ];
 
     /// The sysfs file name, without any directory.
     pub fn name(self) -> &'static str {
@@ -68,6 +85,8 @@ impl Clock {
             Clock::Mclk => "pp_dpm_mclk",
             Clock::Fclk => "pp_dpm_fclk",
             Clock::Socclk => "pp_dpm_socclk",
+            Clock::Vclk => "pp_dpm_vclk",
+            Clock::Dclk => "pp_dpm_dclk",
         }
     }
 
@@ -78,6 +97,8 @@ impl Clock {
             Clock::Socclk => 1,
             Clock::Mclk => 2,
             Clock::Fclk => 3,
+            Clock::Dclk => 4,
+            Clock::Vclk => 5,
         }
     }
 
@@ -153,6 +174,73 @@ pub fn resolve_pin(levels: &[u32], index: u32) -> Result<Pin, FsError> {
 /// The level list of one clock domain, as a `GetDpmFreqByIndex` walk
 /// returns it. Kept here so the per-ASIC readers share the shape.
 pub type Levels = Vec<u32>;
+
+/// Linux `power_dpm_state` (`amdgpu_get_dpm_state` /
+/// `amdgpu_set_dpm_state` in `amdgpu_pm.c`): a legacy user state,
+/// `battery` / `balanced` / `performance`, read-write. On the newer
+/// GPUs NARF drives the VBIOS provides no such power state and
+/// Linux's store changes nothing in hardware — it records the user
+/// state and the show reads it back. That recorded state is the
+/// whole semantics here too; it is not the PCI D-state, which the
+/// old frozen `"D0"` show conflated it with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DpmState {
+    Battery,
+    Balanced,
+    Performance,
+}
+
+impl DpmState {
+    pub fn name(self) -> &'static str {
+        match self {
+            DpmState::Battery => "battery",
+            DpmState::Balanced => "balanced",
+            DpmState::Performance => "performance",
+        }
+    }
+
+    /// Linux parses by prefix (`strncmp` against each name), so a
+    /// trailing newline — or anything else after the name — is
+    /// accepted; anything else is `-EINVAL`.
+    pub fn parse(text: &str) -> Option<DpmState> {
+        if text.starts_with("battery") {
+            Some(DpmState::Battery)
+        } else if text.starts_with("balanced") {
+            Some(DpmState::Balanced)
+        } else if text.starts_with("performance") {
+            Some(DpmState::Performance)
+        } else {
+            None
+        }
+    }
+}
+
+/// The recorded user state. Linux zero-initialises
+/// `adev->pm.dpm.user_state`, whose show falls through to
+/// `performance`, so that is the boot value. One amdgpu card owns
+/// the power controls in NARF, as with the other `pp_*` statics.
+static DPM_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(2);
+
+pub fn dpm_state() -> DpmState {
+    match DPM_STATE.load(core::sync::atomic::Ordering::Acquire) {
+        0 => DpmState::Battery,
+        1 => DpmState::Balanced,
+        _ => DpmState::Performance,
+    }
+}
+
+pub fn set_dpm_state(text: &str) -> Result<(), FsError> {
+    let state = DpmState::parse(text).ok_or(FsError::InvalidData)?;
+    DPM_STATE.store(
+        match state {
+            DpmState::Battery => 0,
+            DpmState::Balanced => 1,
+            DpmState::Performance => 2,
+        },
+        core::sync::atomic::Ordering::Release,
+    );
+    Ok(())
+}
 
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_pp_dpm_tests.rs"]
