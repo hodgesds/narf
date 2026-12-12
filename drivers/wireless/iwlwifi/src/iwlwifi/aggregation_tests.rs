@@ -246,11 +246,12 @@ fn smoke_block_ack_actions_and_firmware_commands() -> TestResult {
             ssn: 0x123,
             timeout: 100,
             immediate: true,
+            ext: None,
         })
     {
         return TestResult::Fail("ADDBA request wire decode");
     }
-    if add_response(9, 4, 64, 100, 0) != [3, 1, 9, 0, 0, 0x12, 0x10, 100, 0]
+    if add_response(9, 4, 64, 100, 0, None) != [3, 1, 9, 0, 0, 0x12, 0x10, 100, 0]
         || allocate(4, 0x123, 64) != [0, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0x23, 1, 64, 0]
         || remove(4) != [2, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
     {
@@ -270,6 +271,95 @@ fn smoke_block_ack_actions_and_firmware_commands() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/aggregation",
     smoke_block_ack_actions_and_firmware_commands
+);
+
+/// #2997: mac80211 PHY caps (HT 64 / HE 256 / EHT 1024), the ADDBA
+/// Extension buffer-size bits, and reorder storage at HE/EHT widths.
+/// Values worked from `agg-rx.c` admission/extension semantics.
+fn smoke_block_ack_he_eht_window_admission_and_extension() -> TestResult {
+    // Admission table: 0 selects the cap, at-cap is accepted,
+    // above-cap is declined INVALID_QOS_PARAM, never clamped.
+    for (window, ext, he, eht, expected) in [
+        (0, None, false, false, Ok(64)),
+        (64, None, false, false, Ok(64)),
+        (65, None, false, false, Err(38)),
+        (256, None, false, false, Err(38)),
+        (0, Some(1), true, false, Ok(256)),
+        (256, Some(1), true, false, Ok(256)),
+        (257, Some(1), true, false, Err(38)),
+        // Extension buffer bits count only for an EHT peer.
+        (0, Some(1 | 1 << 5), true, false, Ok(256)),
+        (0, Some(1 | 1 << 5), true, true, Ok(1024)),
+        (1023, Some(1), true, true, Ok(1023)),
+        (0, Some(1 | 2 << 5), true, true, Err(38)),
+        (512, Some(1 | 1 << 5), true, true, Err(38)),
+    ] {
+        if admit(window, ext, he, eht) != expected {
+            return TestResult::Fail("mac80211 BA window admission by PHY");
+        }
+    }
+    // Wire: an EHT request for 1024 is low bits 0 + extension bit 1;
+    // an HE response for 256 carries the extension element, and a
+    // request octet without No-Fragmentation masks it out.
+    let mut eht = alloc::vec![3, 0, 9, 0, 0, 100, 0, 0x30, 0x12];
+    put16(&mut eht, 3, (4 << 2) | 2);
+    eht.extend_from_slice(&[159, 1, 1 | 1 << 5]);
+    if action(&eht)
+        != Some(Action::Add {
+            token: 9,
+            tid: 4,
+            window: 0,
+            ssn: 0x123,
+            timeout: 100,
+            immediate: true,
+            ext: Some(1 | 1 << 5),
+        })
+    {
+        return TestResult::Fail("EHT ADDBA extension wire decode");
+    }
+    // Unparseable trailing elements ignore the extension, not the
+    // request (mac80211 parse_error); the last extension wins.
+    let mut bad = eht.clone();
+    bad.extend_from_slice(&[159, 4, 1]);
+    if !matches!(action(&bad), Some(Action::Add { ext: None, .. })) {
+        return TestResult::Fail("truncated ADDBA extension not ignored");
+    }
+    let mut twice = eht.clone();
+    twice.extend_from_slice(&[159, 1, 0]);
+    if !matches!(action(&twice), Some(Action::Add { ext: Some(0), .. })) {
+        return TestResult::Fail("last ADDBA extension does not win");
+    }
+    if add_response(9, 4, 1024, 100, 0, Some(1 | 1 << 5))
+        != [3, 1, 9, 0, 0, 0x12, 0, 100, 0, 159, 1, 1 | 1 << 5]
+        || add_response(9, 4, 256, 100, 0, Some(0))
+            != [3, 1, 9, 0, 0, 0x12, 0x40, 100, 0, 159, 1, 0]
+        || add_response(9, 4, 256, 100, 0, Some(1))
+            != [3, 1, 9, 0, 0, 0x12, 0x40, 100, 0, 159, 1, 1]
+    {
+        return TestResult::Fail("HE/EHT ADDBA response extension encoding");
+    }
+    // Reorder storage at HE and EHT widths: a frame at the far edge
+    // of the window is held behind the hole, then released by the
+    // firmware/BAR head; one past the edge slides the window.
+    for size in [256, 1024] {
+        let mut window = Window::new(3, 0, 1, 100, size, 0, 0).unwrap();
+        let edge = 100 + size - 1;
+        if !window.push(&packet(edge, 100, 2), 0).is_empty()
+            || window.push(&packet(100, 101, 1), 0).len() != 1
+            || window.release(edge + 1, 0).len() != 1
+            || window.head != edge + 1
+        {
+            return TestResult::Fail("HE/EHT-width RX BA reorder edge");
+        }
+    }
+    if Window::new(3, 0, 1, 100, 1025, 0, 0).is_ok() {
+        return TestResult::Fail("above-EHT RX BA window admitted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/aggregation",
+    smoke_block_ack_he_eht_window_admission_and_extension
 );
 
 fn smoke_rx_deaggregated_amsdu_pn_and_subframe_order() -> TestResult {

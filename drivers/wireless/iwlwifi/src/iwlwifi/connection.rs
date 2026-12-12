@@ -2538,64 +2538,91 @@ impl Connection {
                     ssn,
                     timeout,
                     immediate,
+                    ext,
                 }) => {
-                    let mut status = 37; // decline delayed BA and unsupported TIDs
+                    // Decline delayed BA and unsupported TIDs.
+                    let mut status = 37;
+                    // mac80211 PHY cap (#2997): EHT 1024, HE 256, else
+                    // HT/VHT 64, from this association's negotiated
+                    // facts; above-cap is declined, never clamped.
+                    let he = self.he.is_some();
+                    let eht = self.eht.is_some();
+                    let admitted = aggregation::admit(window, ext, he, eht);
+                    // The window a declined response echoes: the full
+                    // request, extension bits included for EHT.
+                    let requested = if eht {
+                        window | u16::from(ext.unwrap_or(0) >> 5) << 10
+                    } else {
+                        window
+                    };
+                    let window = admitted.unwrap_or(requested);
                     if immediate && (tid as usize) < self.rx_ba.len() && self.phy.mode != 0 {
-                        let existing = self.rx_ba[tid as usize].as_ref();
-                        if existing.is_some_and(|w| w.uncertain()) {
-                            return Err("RX BAID still owns uncertain response/removal");
-                        }
-                        if existing.is_some_and(|old| {
-                            old.token == token
-                                && old.start == ssn
-                                && old.size == window
-                                && old.timeout == timeout
-                        }) {
-                            status = 0; // retransmission: preserve buffered data/PN
+                        if let Err(declined) = admitted {
+                            status = declined;
                         } else {
-                            if existing.is_some() {
-                                self.stop_rx_ba(hw, tid).await?;
+                            let existing = self.rx_ba[tid as usize].as_ref();
+                            if existing.is_some_and(|w| w.uncertain()) {
+                                return Err("RX BAID still owns uncertain response/removal");
                             }
-                            // Allocate host storage before publishing the FW command.
-                            let mut states = Vec::with_capacity(1 + self.extra_rx.len());
-                            for _ in 0..=self.extra_rx.len() {
-                                let mut state = aggregation::Window::new(
-                                    0,
-                                    tid,
-                                    token,
-                                    ssn,
-                                    window,
-                                    timeout,
-                                    narf_time::now_cycles(),
-                                )?;
-                                state.reserve_response();
-                                states.push(state);
+                            if existing.is_some_and(|old| {
+                                old.token == token
+                                    && old.start == ssn
+                                    && old.size == window
+                                    && old.timeout == timeout
+                            }) {
+                                status = 0; // retransmission: preserve buffered data/PN
+                            } else {
+                                if existing.is_some() {
+                                    self.stop_rx_ba(hw, tid).await?;
+                                }
+                                // Allocate host storage before publishing the FW command.
+                                let mut states = Vec::with_capacity(1 + self.extra_rx.len());
+                                for _ in 0..=self.extra_rx.len() {
+                                    let mut state = aggregation::Window::new(
+                                        0,
+                                        tid,
+                                        token,
+                                        ssn,
+                                        window,
+                                        timeout,
+                                        narf_time::now_cycles(),
+                                    )?;
+                                    state.reserve_response();
+                                    states.push(state);
+                                }
+                                let response = hw
+                                    .command(5, 0x16, &aggregation::allocate(tid, ssn, window))
+                                    .await?;
+                                if response.payload.len() != 4 {
+                                    return Err("invalid BAID allocation response");
+                                }
+                                let baid =
+                                    u32::from_le_bytes(response.payload[..4].try_into().unwrap());
+                                if baid >= 32
+                                    || self
+                                        .rx_ba
+                                        .iter()
+                                        .flatten()
+                                        .any(|old| old.baid as u32 == baid)
+                                {
+                                    return Err("firmware reused/returned invalid BAID");
+                                }
+                                for (queue, mut state) in states.into_iter().enumerate() {
+                                    state.baid = baid as u8;
+                                    self.windows_for(queue)[tid as usize] = Some(state);
+                                }
+                                status = 0;
                             }
-                            let response = hw
-                                .command(5, 0x16, &aggregation::allocate(tid, ssn, window))
-                                .await?;
-                            if response.payload.len() != 4 {
-                                return Err("invalid BAID allocation response");
-                            }
-                            let baid =
-                                u32::from_le_bytes(response.payload[..4].try_into().unwrap());
-                            if baid >= 32
-                                || self
-                                    .rx_ba
-                                    .iter()
-                                    .flatten()
-                                    .any(|old| old.baid as u32 == baid)
-                            {
-                                return Err("firmware reused/returned invalid BAID");
-                            }
-                            for (queue, mut state) in states.into_iter().enumerate() {
-                                state.baid = baid as u8;
-                                self.windows_for(queue)[tid as usize] = Some(state);
-                            }
-                            status = 0;
                         }
                     }
-                    let response = aggregation::add_response(token, tid, window, timeout, status);
+                    let response = aggregation::add_response(
+                        token,
+                        tid,
+                        window,
+                        timeout,
+                        status,
+                        (he || eht).then(|| ext.unwrap_or(0)),
+                    );
                     self.service_power(hw).await?;
                     let frame = self.management(0xd0, &response);
                     hw.transmit(self.management_queue, &frame, 24, self.rate())

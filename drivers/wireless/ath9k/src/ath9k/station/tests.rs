@@ -374,9 +374,8 @@ impl Peer {
                 }
                 let window = self.tx_ba_window.min(requested);
                 if self.tx_ba_status == 0 && (1..=64).contains(&window) {
-                    let mut reorder =
-                        narf_wireless::reorder::Reorder::new(window as u8, 100_000_000)
-                            .map_err(|_| "AP BA window allocation")?;
+                    let mut reorder = narf_wireless::reorder::Reorder::new(window, 100_000_000)
+                        .map_err(|_| "AP BA window allocation")?;
                     reorder
                         .advance(u16::from_le_bytes([frame[31], frame[32]]) >> 4, 0)
                         .map_err(|_| "AP explicit native SSN")?;

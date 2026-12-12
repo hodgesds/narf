@@ -222,7 +222,7 @@ impl<T> Sessions<T> {
                 old.reorder.retire();
             }
         }
-        let Ok(mut reorder) = Reorder::new(buf as u8, REORDER_TIMEOUT_NS) else {
+        let Ok(mut reorder) = Reorder::new(buf, REORDER_TIMEOUT_NS) else {
             return (STATUS_DECLINED, tid, buf);
         };
         // head_seq_num = start_seq_num.

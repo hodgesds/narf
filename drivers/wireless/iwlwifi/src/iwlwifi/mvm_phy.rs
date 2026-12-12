@@ -644,7 +644,9 @@ impl super::Owner {
         if self.capture_ba_action(body) {
             return true;
         }
-        if body.len() != 9 || body[..2] != [3, 0] {
+        // An HE request carries the ADDBA Extension element past the
+        // 9-byte fixed part; it still earns its decline response.
+        if body.len() < 9 || body[..2] != [3, 0] {
             return true;
         }
         let parameters = u16::from_le_bytes([body[3], body[4]]);
@@ -661,7 +663,23 @@ impl super::Owner {
             .data
             .as_mut()
             .unwrap();
-        let response = [3, 1, body[2], 37, 0, ((tid << 2) | 2) as u8, 0, 0, 0];
+        let he = self
+            .power
+            .phy
+            .negotiated
+            .is_some_and(|profile| profile.he.is_some());
+        let ext = match super::super::aggregation::action(body) {
+            Some(super::super::aggregation::Action::Add { ext, .. }) => ext,
+            _ => None,
+        };
+        let response = super::super::aggregation::add_response(
+            body[2],
+            tid as u8,
+            0,
+            0,
+            37,
+            he.then(|| ext.unwrap_or(0)),
+        );
         let frame =
             super::super::frame_api::management(0xd0, local, peer, data.sequence, &response);
         data.sequence = data.sequence.wrapping_add(1) & 4095;

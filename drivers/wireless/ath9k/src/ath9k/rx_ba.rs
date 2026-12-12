@@ -342,7 +342,8 @@ impl<T> Owner<T> {
             return Err(Error::Busy);
         }
         let ticket = self.serial.checked_add(1).ok_or(Error::State)?;
-        let mut reorder = Reorder::new(agreement.window, HOLE_NS).map_err(|_| Error::Memory)?;
+        let mut reorder =
+            Reorder::new(u16::from(agreement.window), HOLE_NS).map_err(|_| Error::Memory)?;
         if !reorder
             .advance(agreement.ssn, now)
             .map_err(|_| Error::State)?
