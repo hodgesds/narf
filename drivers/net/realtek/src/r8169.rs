@@ -204,6 +204,8 @@ const RX_RUNT: u32 = 1 << 20;
 const RX_CRC: u32 = 1 << 19;
 /// `ETH_FCS_LEN`.
 const ETH_FCS_LEN: usize = 4;
+/// `ETH_HLEN`: an Ethernet header (two MACs + EtherType).
+const ETH_HLEN: usize = 14;
 
 /// Free-running TX ring cursors (Linux `cur_tx` / `dirty_tx`): slot =
 /// cursor % RING_LEN; `cur - dirty` frames are in flight.
@@ -238,9 +240,10 @@ enum RxDrop {
     Error { length: bool, crc: bool },
     /// Not both FirstFrag and LastFrag.
     Fragment,
-    /// Shorter than the FCS (or empty after stripping it): nothing to
-    /// deliver. Linux's unsigned `pkt_size` would underflow into a
-    /// failed allocation (`rx_dropped`); counted the same here.
+    /// Shorter than `ETH_HLEN + ETH_FCS_LEN`: not even an Ethernet
+    /// header once the FCS is stripped. Linux `rtl_rx` releases the
+    /// descriptor without delivering it; NARF also counts it in
+    /// `rx_dropped` so the drop stays visible.
     Runt,
 }
 
@@ -252,11 +255,13 @@ fn rx_drop_reason(status: u32) -> Option<RxDrop> {
             crc: status & RX_CRC != 0,
         });
     }
+    // `pkt_size < ETH_HLEN + ETH_FCS_LEN` is checked before the
+    // fragment test, as in `rtl_rx`.
+    if ((status & 0x3fff) as usize) < ETH_HLEN + ETH_FCS_LEN {
+        return Some(RxDrop::Runt);
+    }
     if status & (RXD_FS | RXD_LS) != (RXD_FS | RXD_LS) {
         return Some(RxDrop::Fragment);
-    }
-    if ((status & 0x3fff) as usize) <= ETH_FCS_LEN {
-        return Some(RxDrop::Runt);
     }
     None
 }
@@ -1277,7 +1282,8 @@ impl RtlNic {
     /// Linux `rtl_rx` (r8169_main.c:4764), per descriptor: stop at an
     /// OWN descriptor; drop `RxRES` error frames (counting
     /// `rx_errors`, `rx_length_errors` for RWT/RUNT, `rx_crc_errors`
-    /// for CRC — NARF has no `NETIF_F_RXALL`); strip the 4-byte FCS
+    /// for CRC — NARF has no `NETIF_F_RXALL`); drop runts shorter than
+    /// `ETH_HLEN + ETH_FCS_LEN`; strip the 4-byte FCS
     /// (no `NETIF_F_RXFCS`); drop any frame not both FirstFrag and
     /// LastFrag ("seen as a symptom of over-mtu sized frames",
     /// `rx_dropped` + `rx_length_errors`); then copy the frame out.
@@ -3282,7 +3288,8 @@ mod tests {
         // and the next good frame is delivered.
         fixture_rx_complete(d, 1, RES | CRC | FS | LS | 64, 64);
         fixture_rx_complete(d, 2, LS | 100, 100);
-        fixture_rx_complete(d, 3, FS | LS | 4, 4);
+        // 17 bytes: one short of ETH_HLEN + ETH_FCS_LEN.
+        fixture_rx_complete(d, 3, FS | LS | 17, 17);
         fixture_rx_complete(d, 4, FS | LS | PID_TCP | 70, 70);
         match d.receive_with_meta() {
             Some((pkt, csum)) if pkt.len() == 66 && csum == super::RxCsumResult::Ok => {}
@@ -3303,9 +3310,17 @@ mod tests {
         if d.receive_with_meta().is_some() {
             return TestResult::Fail("r8169 RX delivered a NIC-owned slot");
         }
-        // Pure rules: a 4-byte frame never reaches allocation.
-        if super::rx_classify(FS | LS | 4).is_some() || super::rx_classify(FS | LS | 5) != Some(1) {
+        // Pure rules: anything shorter than ETH_HLEN + ETH_FCS_LEN (18)
+        // never reaches allocation; 18 delivers a bare 14-byte header.
+        if super::rx_classify(FS | LS | 4).is_some()
+            || super::rx_classify(FS | LS | 17).is_some()
+            || super::rx_classify(FS | LS | 18) != Some(14)
+        {
             return TestResult::Fail("r8169 RX runt boundary mismatch");
+        }
+        // A runt is a runt before it is a fragment (rtl_rx's order).
+        if super::rx_drop_reason(LS | 10) != Some(super::RxDrop::Runt) {
+            return TestResult::Fail("r8169 RX runt/fragment check order mismatch");
         }
         TestResult::Pass
     }
