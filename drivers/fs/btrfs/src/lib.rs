@@ -51,6 +51,7 @@ pub mod interop;
 pub mod lzo;
 pub mod mount_opts;
 pub mod node;
+pub(crate) mod out_of_line;
 pub mod registry;
 pub(crate) mod repair;
 pub mod roots;
