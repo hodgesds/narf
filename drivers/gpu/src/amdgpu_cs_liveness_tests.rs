@@ -196,6 +196,55 @@ kernel_test_in!(
     cs_kernel_dependency_wait_refuses_terminal_card
 );
 
+fn cs_admission_rechecks_kernel_fences_after_releasing_placement() -> TestResult {
+    use core::task::{Context, Poll, Waker};
+
+    struct Fence(AtomicBool);
+    impl narf_filesystem::DrmFence for Fence {
+        fn is_signalled(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+        fn wait(&self, _: u64) -> bool {
+            self.is_signalled()
+        }
+    }
+
+    const CARD: u32 = 0xfeed_0417;
+    let vm = VmState::new();
+    let first = Arc::new(Fence(AtomicBool::new(false)));
+    let second = Arc::new(Fence(AtomicBool::new(false)));
+    vm.depend_on(alloc::vec![first.clone()]);
+    let mut admission =
+        core::pin::pin!(admit_submission(CARD, &vm, &[], narf_time::monotonic_ns()));
+    let mut cx = Context::from_waker(Waker::noop());
+    if admission.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("admission passed pending kernel work");
+    }
+    let Some(placement) = crate::amdgpu_gem::try_placement(CARD) else {
+        return TestResult::Fail("submission held placement while awaiting kernel work");
+    };
+    vm.depend_on(alloc::vec![second.clone()]);
+    first.0.store(true, Ordering::Release);
+    drop(placement);
+    crate::amdgpu_fence_navi22::notify_all();
+    if admission.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("admission missed kernel work published during its wait");
+    }
+    second.0.store(true, Ordering::Release);
+    crate::amdgpu_fence_navi22::notify_all();
+    let Poll::Ready(Ok(_held)) = admission.as_mut().poll(&mut cx) else {
+        return TestResult::Fail("admission did not resume after both fences completed");
+    };
+    if crate::amdgpu_gem::try_placement(CARD).is_some() {
+        return TestResult::Fail("admitted job lost placement exclusion before publication");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/fence-wait",
+    cs_admission_rechecks_kernel_fences_after_releasing_placement
+);
+
 /// A job fence exported to a sync_file reports the engine's signal time as
 /// its `dma_fence.timestamp` (`DrmFence::timestamp_ns`), which
 /// `SYNC_IOC_FILE_INFO` hands to clients, not the instant a client happened

@@ -1169,6 +1169,36 @@ async fn wait_kernel(
     Ok(())
 }
 
+/// Admit a job after kernel DMA on its listed and mapped buffers has retired.
+/// A relocation can publish a new fence whenever we drop placement admission.
+async fn admit_submission(
+    card: u32,
+    vm: &VmState,
+    objects: &[&Arc<crate::amdgpu_gem::GemObject>],
+    started: u64,
+) -> Result<crate::amdgpu_gem::PlacementGuard, FsError> {
+    loop {
+        let placement = crate::amdgpu_gem::lock_placement_live(card).await?;
+        let mut pending = vm.kernel_fences();
+        for object in objects {
+            pending.extend(
+                object
+                    .dma_buf()
+                    .resv
+                    .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel),
+            );
+        }
+        if pending.is_empty() {
+            return Ok(placement);
+        }
+        drop(placement);
+        if narf_time::monotonic_ns() >= started.saturating_add(5_000_000_000) {
+            return Err(FsError::TimedOut);
+        }
+        wait_kernel(card, pending, started).await?;
+    }
+}
+
 /// `AMDGPU_CS`, `AMDGPU_WAIT_CS`, `AMDGPU_GEM_WAIT_IDLE`,
 /// `AMDGPU_WAIT_FENCES` and `AMDGPU_FENCE_TO_HANDLE` on DRM card `card`.
 /// CS and WAIT_IDLE need a registered submitter (`Unsupported` without one
@@ -1358,85 +1388,30 @@ pub async fn dispatch_async(
         deps.extend(crate::drm::syncobj::to_drm_leaves(&fence));
     }
     // amdgpu_cs_sync_rings: implicit sync on each locked buffer's
-    // reservation — the listed BOs and the user fence BO — skipping fences
-    // of this address space's own jobs (AMDGPU_SYNC_NE_OWNER) and every
-    // fence on an EXPLICIT_SYNC buffer (AMDGPU_SYNC_EXPLICIT; there are no
-    // move fences here) except its KERNEL ones. A buffer the job does not list is not synced and
-    // gets no fence, as in Linux; VM_ALWAYS_VALID buffers share the root
-    // reservation, which holds only this space's jobs.
+    // reservation. The listed BOs and the user fence BO receive the job's
+    // write fence. AMDGPU_SYNC_NE_OWNER skips this VM's own job fences.
     let own = vm.owner();
     let locked: Vec<&Arc<crate::amdgpu_gem::GemObject>> = listed
         .iter()
         .chain(user_fence.as_ref().map(|(o, _, _)| o))
         .collect();
     for object in &locked {
-        // Kernel initialization must finish before user work can observe a
-        // fresh allocation. A stopped clear queue is not a successful fence.
-        for fence in object
-            .dma_buf()
-            .resv
-            .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel)
-        {
-            while !fence.is_signalled() {
-                if narf_time::monotonic_ns() >= started.saturating_add(5_000_000_000) {
-                    return Err(FsError::TimedOut);
-                }
-                crate::amdgpu_gem::ensure_placement_live(card)?;
-                nap().await;
-            }
-        }
-        // An EXPLICIT_SYNC buffer still waits for kernel work on it, as
-        // above (the kernel loop already settled those fences); a
-        // Bookkeep fence instead becomes a scheduler-side dependency of
-        // this job, waited for by its ring's drainer rather than here.
-        let usage = if object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_EXPLICIT_SYNC) != 0 {
-            narf_filesystem::dma_buf::DmaResvUsage::Kernel
-        } else {
-            narf_filesystem::dma_buf::DmaResvUsage::Bookkeep
-        };
-        let fences = object.dma_buf().resv.fences(usage);
-        for fence in fences {
-            if fence.owner() == Some(own) {
-                continue;
-            }
-            if usage == narf_filesystem::dma_buf::DmaResvUsage::Kernel {
-                while !fence.is_signalled() {
-                    crate::amdgpu_gem::ensure_placement_live(card)?;
-                    nap().await;
-                }
-            } else {
-                deps.push(fence);
-            }
+        // Explicit-sync buffers need only the kernel fences checked under
+        // placement admission below. Other foreign fences travel with the job.
+        if object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_EXPLICIT_SYNC) == 0 {
+            deps.extend(
+                object
+                    .dma_buf()
+                    .resv
+                    .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep)
+                    .into_iter()
+                    .filter(|fence| fence.owner() != Some(own)),
+            );
         }
     }
-    // Kernel work on buffers mapped in this space (a clear of fresh VRAM)
-    // lands before any job here runs, listed or not.
-    for fence in vm.kernel_fences() {
-        while !fence.is_signalled() {
-            if narf_time::monotonic_ns() >= started.saturating_add(5_000_000_000) {
-                return Err(FsError::TimedOut);
-            }
-            crate::amdgpu_gem::ensure_placement_live(card)?;
-            nap().await;
-        }
-    }
-    // Includes queue publication, note_job and reservation-fence attachment;
-    // a relocator must never miss a job between those operations. The
-    // dependencies travel with the job now; the drainer waits for them.
-    let _placement = crate::amdgpu_gem::lock_placement_live(card).await?;
-    // A cancelled relocation can leave kernel DMA alive after releasing the
-    // card gate. Re-sample move fences after admission, including BOs omitted
-    // from the list, before a new job can write their old backing.
-    let mut kernel = vm.kernel_fences();
-    for object in &locked {
-        kernel.extend(
-            object
-                .dma_buf()
-                .resv
-                .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel),
-        );
-    }
-    wait_kernel(card, kernel, started).await?;
+    // Hold admission from the final fence check through queue publication,
+    // note_job and reservation-fence attachment so a relocator sees the job.
+    let _placement = admit_submission(card, vm, &locked, started).await?;
     for object in &listed {
         let to_vram = object.preferred_domains() & u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM) != 0;
         if object.system() == to_vram && object.cpu_visible() {
