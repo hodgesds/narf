@@ -61,6 +61,7 @@ mod host_test_shims;
 pub mod nvmem;
 pub mod pci;
 mod tests;
+pub mod translate;
 pub mod writer;
 pub use dma::{
     default_shared_dma_pool, node_dma_coherence, pci_function_dma_pool,
@@ -68,6 +69,7 @@ pub use dma::{
 };
 pub use nvmem::{rmem_cell, NvmemError, RmemCell};
 pub use pci::{for_pci_function, memory_region_phandle, reserved_memory_region};
+pub use translate::{node_reg, walk_with_translation, Translator};
 
 fn be_u32(b: &[u8], off: usize) -> Option<u32> {
     if off + 4 > b.len() {
@@ -390,6 +392,16 @@ pub fn walk_with_cells<F>(blob: &[u8], mut f: F)
 where
     F: FnMut(&Path<'_>, PropIter<'_>, Cells),
 {
+    walk_impl(blob, |path, props, cells, _| f(path, props, cells));
+}
+
+/// The walker behind [`walk_with_cells`] and
+/// [`translate::walk_with_translation`]: also tracks every ancestor's
+/// `ranges` so the callback can translate `reg` addresses.
+pub(crate) fn walk_impl<F>(blob: &[u8], mut f: F)
+where
+    F: FnMut(&Path<'_>, PropIter<'_>, Cells, &translate::Translator<'_>),
+{
     let hdr = match parse_header(blob) {
         Some(h) => h,
         None => return,
@@ -411,6 +423,9 @@ where
     // cells_stack[depth] stores the cells defined by the node at current depth
     // for use by its children. Index 0 is reserved for Root's children.
     let mut cells_stack = [Cells::DEFAULT; MAX_PATH_DEPTH + 1];
+    // ranges_stack[i] is the `ranges` of the node whose cells sit in
+    // cells_stack[i] (index 0: the root).
+    let mut ranges_stack: [Option<&[u8]>; MAX_PATH_DEPTH + 1] = [None; MAX_PATH_DEPTH + 1];
 
     let mut cur = struct_start;
     while cur + 4 <= struct_end {
@@ -446,6 +461,7 @@ where
 
                 // The cells governing THIS node's children. Spec says NOT inherited.
                 let mut my_cells = Cells::DEFAULT;
+                let mut my_ranges = None;
                 let prop_scan = PropIter {
                     blob,
                     cur,
@@ -457,13 +473,17 @@ where
                         my_cells.address = u32::from_be_bytes([pval[0], pval[1], pval[2], pval[3]]);
                     } else if pname == "#size-cells" && pval.len() >= 4 {
                         my_cells.size = u32::from_be_bytes([pval[0], pval[1], pval[2], pval[3]]);
+                    } else if pname == "ranges" {
+                        my_ranges = Some(pval);
                     }
                 }
 
                 if is_root {
                     cells_stack[0] = my_cells;
+                    ranges_stack[0] = my_ranges;
                 } else {
                     cells_stack[depth as usize + 1] = my_cells;
+                    ranges_stack[depth as usize + 1] = my_ranges;
 
                     let n = name.len().min(slab.len() - total_len as usize);
                     slab[total_len as usize..total_len as usize + n].copy_from_slice(&name[..n]);
@@ -480,7 +500,11 @@ where
                         end: struct_end,
                         strings,
                     };
-                    f(&path, prop_iter, parent_cells);
+                    let translator = translate::Translator {
+                        cells: &cells_stack[..=depth as usize],
+                        ranges: &ranges_stack[..=depth as usize],
+                    };
+                    f(&path, prop_iter, parent_cells, &translator);
                     depth += 1;
                 }
 
