@@ -541,20 +541,18 @@ impl ExecRequest {
                     dumpable: true,
                 });
             }
-            for (i, phys) in entry.object.pages().enumerate() {
-                space
-                    .tables
-                    .as_mut()
-                    .expect("owned tables")
-                    .map_with_pat(
-                        &mut space.memory,
-                        entry.va + i as u64 * PAGE,
-                        phys,
-                        pat_index,
-                        entry.writable,
-                    )
-                    .map_err(map_error)?;
-            }
+            space
+                .tables
+                .as_mut()
+                .expect("owned tables")
+                .map_pages_with_pat(
+                    &mut space.memory,
+                    entry.va,
+                    entry.object.pages(),
+                    pat_index,
+                    entry.writable,
+                )
+                .map_err(map_error)?;
         }
         Ok(space)
     }
@@ -788,57 +786,69 @@ impl ResidentBatch {
         space
             .dumpable
             .extend(mappings.iter().filter(|m| m.dumpable).cloned());
+        // Residency dedup by object identity: a set, not a linear scan
+        // per mapping (O(n^2) at the mapping bound).
+        let mut resident: BTreeSet<usize> = BTreeSet::new();
         for mapping in mappings {
             if let Some(object) = &mapping.object {
-                if let Some((_, writable)) = space
+                if resident.insert(Arc::as_ptr(object) as usize) {
+                    space.objects.push((object.clone(), mapping.writable));
+                } else if let Some((_, writable)) = space
                     .objects
                     .iter_mut()
                     .find(|(old, _)| Arc::ptr_eq(old, object))
                 {
                     *writable |= mapping.writable;
-                } else {
-                    space.objects.push((object.clone(), mapping.writable));
                 }
-                let mut mapped = 0u64;
-                for (i, phys) in object
-                    .pages()
-                    .skip((mapping.offset / PAGE) as usize)
-                    .take((mapping.length / PAGE) as usize)
-                    .enumerate()
-                {
-                    mapped += 1;
-                    let tables = space.tables.as_mut().expect("owned tables");
-                    let va = mapping.va + i as u64 * PAGE;
-                    if object.is_vram() && object.vram_page_size() == 65536 {
-                        if i % 16 != 0 {
-                            continue;
+                let pages = || {
+                    object
+                        .pages()
+                        .skip((mapping.offset / PAGE) as usize)
+                        .take((mapping.length / PAGE) as usize)
+                };
+                let mapped = if object.is_vram() {
+                    let mut mapped = 0u64;
+                    for (i, phys) in pages().enumerate() {
+                        mapped += 1;
+                        let tables = space.tables.as_mut().expect("owned tables");
+                        let va = mapping.va + i as u64 * PAGE;
+                        if object.vram_page_size() == 65536 {
+                            if i % 16 != 0 {
+                                continue;
+                            }
+                            tables.map_device_64k_with_pat(
+                                &mut space.memory,
+                                va,
+                                phys,
+                                mapping.pat,
+                                mapping.writable,
+                            )
+                        } else {
+                            tables.map_device_with_pat(
+                                &mut space.memory,
+                                va,
+                                phys,
+                                mapping.pat,
+                                mapping.writable,
+                            )
                         }
-                        tables.map_device_64k_with_pat(
-                            &mut space.memory,
-                            va,
-                            phys,
-                            mapping.pat,
-                            mapping.writable,
-                        )
-                    } else if object.is_vram() {
-                        tables.map_device_with_pat(
-                            &mut space.memory,
-                            va,
-                            phys,
-                            mapping.pat,
-                            mapping.writable,
-                        )
-                    } else {
-                        tables.map_with_pat(
-                            &mut space.memory,
-                            va,
-                            phys,
-                            mapping.pat,
-                            mapping.writable,
-                        )
+                        .map_err(map_error)?;
                     }
-                    .map_err(map_error)?;
-                }
+                    mapped
+                } else {
+                    space
+                        .tables
+                        .as_mut()
+                        .expect("owned tables")
+                        .map_pages_with_pat(
+                            &mut space.memory,
+                            mapping.va,
+                            pages(),
+                            mapping.pat,
+                            mapping.writable,
+                        )
+                        .map_err(map_error)?
+                };
                 // A foreign import whose exporter moved since its pages were
                 // installed has none: never submit tables with holes. The
                 // exec maps it again and retries (`intel_gpu_prime`).
@@ -846,14 +856,17 @@ impl ResidentBatch {
                     return Err(FsError::WouldBlock);
                 }
             } else if !scratch {
-                for page in 0..mapping.length / PAGE {
-                    space
-                        .tables
-                        .as_mut()
-                        .expect("owned tables")
-                        .map_null(&mut space.memory, mapping.va + page * PAGE, mapping.pat)
-                        .map_err(map_error)?;
-                }
+                space
+                    .tables
+                    .as_mut()
+                    .expect("owned tables")
+                    .map_null_pages(
+                        &mut space.memory,
+                        mapping.va,
+                        mapping.length / PAGE,
+                        mapping.pat,
+                    )
+                    .map_err(map_error)?;
             }
         }
         if !space.within_dma_bits(platform) {

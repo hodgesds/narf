@@ -685,18 +685,9 @@ impl Ppgtt {
         Ok(true)
     }
 
-    fn map_encoded<M: PtMemory>(
-        &mut self,
-        mem: &mut M,
-        va: u64,
-        leaf: u64,
-    ) -> Result<(), PpgttError> {
-        if va >= PPGTT_VA_SIZE {
-            return Err(PpgttError::VaOutOfRange);
-        }
-        if va % GTT_PAGE_SIZE != 0 {
-            return Err(PpgttError::Unaligned);
-        }
+    /// Descend to the leaf table for `va`, creating intermediate tables
+    /// on first use. The caller validates `va` first.
+    fn descend<M: PtMemory>(&mut self, mem: &mut M, va: u64) -> Result<u64, PpgttError> {
         let idx = self.indices(va);
         let mut table = self.root;
         for (level, &index) in idx.iter().enumerate().take(self.leaf_level as usize) {
@@ -733,15 +724,118 @@ impl Ppgtt {
                 table = new_table;
             }
         }
-        let existing = mem.read_entry(table, idx[self.leaf_level as usize]);
+        Ok(table)
+    }
+
+    fn map_leaf<M: PtMemory>(
+        &mut self,
+        mem: &mut M,
+        table: u64,
+        va: u64,
+        leaf: u64,
+    ) -> Result<(), PpgttError> {
+        let index = self.indices(va)[self.leaf_level as usize];
+        let existing = mem.read_entry(table, index);
         if pte_present(existing)
             && (existing != self.empty(self.leaf_level) || self.nulls.contains(&va))
         {
             return Err(PpgttError::AlreadyMapped);
         }
-        mem.write_entry(table, idx[self.leaf_level as usize], leaf);
+        mem.write_entry(table, index, leaf);
         self.mapped += 1;
         Ok(())
+    }
+
+    fn map_encoded<M: PtMemory>(
+        &mut self,
+        mem: &mut M,
+        va: u64,
+        leaf: u64,
+    ) -> Result<(), PpgttError> {
+        if va >= PPGTT_VA_SIZE {
+            return Err(PpgttError::VaOutOfRange);
+        }
+        if va % GTT_PAGE_SIZE != 0 {
+            return Err(PpgttError::Unaligned);
+        }
+        let table = self.descend(mem, va)?;
+        self.map_leaf(mem, table, va, leaf)
+    }
+
+    /// Map consecutive pages starting at `va` in one pass, descending
+    /// once per leaf table instead of once per page (the exec table
+    /// build maps whole objects this way; Linux `xe_pt` stages binds
+    /// per table page). `leaves` yields each page's encoded leaf.
+    /// Unpublished-builder semantics: on error the pages before it stay
+    /// mapped and the caller drops the whole space, as the per-page
+    /// loops already did. Returns the number of pages mapped.
+    fn map_leaves<M: PtMemory>(
+        &mut self,
+        mem: &mut M,
+        va: u64,
+        leaves: impl Iterator<Item = Result<u64, PpgttError>>,
+        null: bool,
+    ) -> Result<u64, PpgttError> {
+        if va % GTT_PAGE_SIZE != 0 {
+            return Err(PpgttError::Unaligned);
+        }
+        let mut count = 0u64;
+        let mut table = 0u64;
+        let mut table_va = u64::MAX;
+        for leaf in leaves {
+            let page_va = va
+                .checked_add(count * GTT_PAGE_SIZE)
+                .filter(|end| *end < PPGTT_VA_SIZE)
+                .ok_or(PpgttError::VaOutOfRange)?;
+            let leaf = leaf?;
+            // One leaf table covers 512 pages; re-descend only when
+            // the run crosses into the next one.
+            if page_va & !(512 * GTT_PAGE_SIZE - 1) != table_va {
+                table = self.descend(mem, page_va)?;
+                table_va = page_va & !(512 * GTT_PAGE_SIZE - 1);
+            }
+            self.map_leaf(mem, table, page_va, leaf)?;
+            if null {
+                self.nulls.insert(page_va);
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// [`Self::map_with_pat`] for a run of consecutive pages at `va`;
+    /// see [`Self::map_leaves`] for the error semantics.
+    pub fn map_pages_with_pat<M: PtMemory>(
+        &mut self,
+        mem: &mut M,
+        va: u64,
+        pages: impl Iterator<Item = u64>,
+        pat_index: u8,
+        writable: bool,
+    ) -> Result<u64, PpgttError> {
+        let format = self.format;
+        self.map_leaves(
+            mem,
+            va,
+            pages.map(|phys| {
+                format
+                    .encode_ppgtt(phys, pat_index, writable)
+                    .map_err(PpgttError::from)
+            }),
+            false,
+        )
+    }
+
+    /// [`Self::map_null`] for `count` consecutive pages at `va`.
+    pub fn map_null_pages<M: PtMemory>(
+        &mut self,
+        mem: &mut M,
+        va: u64,
+        count: u64,
+        pat_index: u8,
+    ) -> Result<u64, PpgttError> {
+        let leaf = self.format.encode_ppgtt(0, pat_index, true)? | PTE_NULL;
+        self.map_leaves(mem, va, (0..count).map(|_| Ok(leaf)), true)
     }
 
     /// Remove the mapping at `va`, returning the physical page
@@ -1203,6 +1297,61 @@ pub mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_ppgtt",
         smoke_ppgtt_map_translate_roundtrip
+    );
+
+    /// Bulk mapping is byte-equivalent to the per-page loop across a
+    /// leaf-table boundary, with the same accounting and refusal.
+    fn smoke_ppgtt_bulk_map_matches_per_page() -> TestResult {
+        // Start 8 pages before a 2 MiB leaf-table boundary, run 600.
+        let va = (5u64 << 21) - 8 * 4096;
+        let pages: Vec<u64> = (0..600u64).map(|i| 0x20_0000 + i * 0x3000).collect();
+        let mut bulk_mem = FakePtMemory::new();
+        let mut bulk = Ppgtt::new(&mut bulk_mem).unwrap();
+        assert_eq!(
+            bulk.map_pages_with_pat(&mut bulk_mem, va, pages.iter().copied(), 1, true),
+            Ok(600)
+        );
+        let mut page_mem = FakePtMemory::new();
+        let mut per_page = Ppgtt::new(&mut page_mem).unwrap();
+        for (i, phys) in pages.iter().enumerate() {
+            per_page
+                .map_with_pat(&mut page_mem, va + i as u64 * 4096, *phys, 1, true)
+                .unwrap();
+        }
+        assert_eq!(bulk.table_pages(), per_page.table_pages());
+        assert_eq!(bulk.mapped_pages(), 600);
+        assert_eq!(bulk_mem.live_tables(), page_mem.live_tables());
+        for (i, phys) in pages.iter().enumerate() {
+            let at = va + i as u64 * 4096 + 0x42;
+            assert_eq!(
+                bulk.translate(&bulk_mem, at),
+                Ok(WalkOutcome::Mapped(phys + 0x42))
+            );
+            assert_eq!(
+                bulk.translate(&bulk_mem, at),
+                per_page.translate(&page_mem, at)
+            );
+        }
+        // Overlap refuses; a null run maps and translates as Null.
+        assert_eq!(
+            bulk.map_pages_with_pat(&mut bulk_mem, va, [0x9000].into_iter(), 1, true),
+            Err(PpgttError::AlreadyMapped)
+        );
+        let null_va = 9u64 << 21;
+        assert_eq!(bulk.map_null_pages(&mut bulk_mem, null_va, 3, 1), Ok(3));
+        assert_eq!(
+            bulk.translate(&bulk_mem, null_va + 4096),
+            Ok(WalkOutcome::Null)
+        );
+        bulk.teardown(&mut bulk_mem);
+        per_page.teardown(&mut page_mem);
+        assert_eq!(bulk_mem.live_tables(), 0);
+        assert_eq!(page_mem.live_tables(), 0);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_ppgtt",
+        smoke_ppgtt_bulk_map_matches_per_page
     );
 
     fn smoke_ppgtt_boundary_crossings() -> TestResult {
