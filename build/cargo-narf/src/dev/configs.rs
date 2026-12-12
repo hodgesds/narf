@@ -1353,7 +1353,8 @@ mod tests {
 
     #[test]
     fn release_yml_publish_keeps_per_arch_ko_assets_distinct() {
-        // Both arches build the same 18 `.ko` file names, so the
+        // Both arches build the same `.ko` file names (x86_64 18,
+        // aarch64 19 — `ixgbe` is built in on x86_64), so the
         // publish job must not merge `release-modules-x86_64` and
         // `release-modules-aarch64` into one directory (the second
         // download overwrites the first and only one arch ships,
@@ -1382,8 +1383,8 @@ mod tests {
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
         assert!(
-            stage.contains("-eq 36"),
-            "staging step must check 36 staged assets (18 per arch): {stage}"
+            stage.contains("-eq 37"),
+            "staging step must check 37 staged assets (18 x86_64 + 19 aarch64): {stage}"
         );
     }
 }
