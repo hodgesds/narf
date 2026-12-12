@@ -32,7 +32,8 @@
 //!   0x80FF  Config_Checksum (8-bit unsigned sum of 0x8047..0x80FE)
 //!   0x8100  Config_Fresh (write 1 to apply)
 //!   0x814E  Status byte (bit 7 buffer-status, bit 6 large-detect,
-//!                          bits 3..0 = number of touch points 0..5)
+//!                          bit 4 have-key per Linux, bits 3..0 =
+//!                          number of touch points)
 //!   0x814F  First touch point (8 bytes per point: track-id, X-LE,
 //!            Y-LE, size-LE, reserved)
 //! ```
@@ -46,8 +47,10 @@ pub const I2C_ADDR_PRIMARY: u8 = 0x5D;
 /// Alternate I²C 7-bit address (when INT pin is high at reset).
 pub const I2C_ADDR_SECONDARY: u8 = 0x14;
 
-/// Maximum simultaneous touch points reported by GT911.
-pub const MAX_TOUCH_POINTS: usize = 5;
+/// Maximum simultaneous touch points in the GT9xx family (Linux
+/// `GOODIX_MAX_CONTACTS`); a GT911 panel itself reports at most 5,
+/// but the driver configures up to 10 slots from the config block.
+pub const MAX_TOUCH_POINTS: usize = 10;
 
 // ── Register addresses (16-bit) ────────────────────────────────────
 
@@ -78,8 +81,11 @@ pub const CMD_SCREEN_OFF: u8 = 0x05;
 pub const STATUS_BUFFER_READY: u8 = 1 << 7;
 /// Bit 6: large-area touch detected.
 pub const STATUS_LARGE_DETECT: u8 = 1 << 6;
-/// Bit 5: HaveKey — capacitive button activity.
-pub const STATUS_HAVE_KEY: u8 = 1 << 5;
+/// Bit 4: HaveKey — capacitive button activity. Linux
+/// `GOODIX_HAVE_KEY = BIT(4)`; the programming guide transcription
+/// previously used here said bit 5. Following Linux (Daniel,
+/// 2026-12-11); hardware has not arbitrated.
+pub const STATUS_HAVE_KEY: u8 = 1 << 4;
 /// Low 4 bits: number of currently-tracked touch points.
 pub const STATUS_TOUCH_COUNT_MASK: u8 = 0x0F;
 
