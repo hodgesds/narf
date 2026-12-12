@@ -295,6 +295,16 @@ kernel IPC. CI checks both native-ring feature configurations.
   retain full-test fallbacks. Failed diffs or inventory scans also fall back.
   Embedded userspace images are build inputs to `narf-verification`, even
   though their manifests are outside the kernel workspace.
+  `module_only=true` marks a PR diff whose every non-doc path is a `.rs` file
+  that only a dual-build crate's loadable `.ko` compiles (a module reachable
+  solely through `#[cfg(feature = "module")]` / `all(feature = "module", …)`
+  `mod` declarations, and named by no `#[path]` or `include*!`). Such a diff
+  cannot change the kernel image, so it runs only the module tests:
+  `build-module`, clippy on the changed crates, and `kernel-test` narrowed to
+  `modules/e2e` when a changed crate is a kernel-test `.ko` fixture. Any doubt
+  (a gated file also declared ungated, a declaration inside a macro, a crate
+  whose `module` feature another package can switch on) leaves the path
+  shared, and full runs are never `module_only`.
   `--github` emits Actions outputs; the default is JSON. `changed_crates`
   contains direct workspace owners; `crates` contains affected test owners.
   `clippy_crates` and `host_clippy_crates` are JSON arrays of lint targets.
