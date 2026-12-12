@@ -725,7 +725,7 @@ impl Hardware {
     async fn reset_async(&self) -> Result<(), I40eError> {
         // SAFETY: BAR0 owned; all register offsets checked at probe.
         let grstdel = unsafe { self.csr.read32(REG_GLGEN_RSTCTL) } & GLGEN_RSTCTL_GRSTDEL_MASK;
-        let budget = (grstdel as u64 * 200).clamp(100, GLOBAL_RESET_MAX_MS);
+        let budget = global_reset_budget_ms(grstdel);
         let interval = narf_time::Deadline::after_ms(1).remaining_cycles();
         narf_time::poll_bit_async(
             // SAFETY: owned BAR0; status is read-only.
