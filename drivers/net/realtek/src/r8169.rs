@@ -1192,9 +1192,12 @@ impl RtlNic {
     ///   MSS alone in opts2 ([`crate::features::v2_tso_words_mss_only`]);
     ///   an offset beyond GTTCPHO_MAX or an MSS beyond 0x7ff cannot be
     ///   offloaded (Linux drops TSO and software-segments; NARF has no
-    ///   driver GSO, so the frame is refused — LINUX-GAP).
+    ///   driver GSO, so the frame is refused — LINUX-GAP). v1 chips
+    ///   segment IPv4 only (no TSO6 in Linux): IPv6 TSO is refused,
+    ///   and v1 chips advertise no TSO ([`offloads_for_program`]).
     /// - L4 checksum: frames shorter than ETH_ZLEN, offsets beyond
-    ///   TCPHO_MAX (v2) and every VER_34 frame are checksummed in
+    ///   TCPHO_MAX (v2), every VER_34 frame and every IPv6 frame on a
+    ///   v1 chip (no NETIF_F_IPV6_CSUM there) are checksummed in
     ///   software (`skb_checksum_help`) and sent without offload.
     /// - Plain frames carry only the VLAN insert field, padded to
     ///   `rtl_quirk_packet_padto`.
@@ -1212,8 +1215,12 @@ impl RtlNic {
                 crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
             let words = if self.csum_v2 {
                 crate::features::v2_tso_words_mss_only(info.ip, mss, info.offset, meta.vlan_tag)
-            } else {
+            } else if info.ip == crate::features::IpVersion::V4 {
                 crate::features::v1_tso_words(mss, meta.vlan_tag)
+            } else {
+                // The v1 engine parses IPv4 only (`rtl8169_tso_csum_v1`
+                // reads `ip_hdr`); Linux gives v1 chips no TSO6.
+                None
             }
             .ok_or(NicError::UnsupportedOffload)?;
             return Ok(TxPlan {
@@ -1225,12 +1232,19 @@ impl RtlNic {
         if let Some(kind) = meta.csum_l4 {
             let info =
                 crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
-            if crate::features::csum_needs_software(
-                frame.len(),
-                info.offset,
-                self.csum_v2,
-                self.ver(),
-            ) {
+            // v1 chips checksum IPv4 only (`rtl8169_tso_csum_v1` reads
+            // `ip_hdr`; Linux sets NETIF_F_IPV6_CSUM only on csum-v2
+            // chips), so an IPv6 frame there is finished in software,
+            // as Linux's stack does without that feature.
+            let v1_ipv6 = !self.csum_v2 && info.ip == crate::features::IpVersion::V6;
+            if v1_ipv6
+                || crate::features::csum_needs_software(
+                    frame.len(),
+                    info.offset,
+                    self.csum_v2,
+                    self.ver(),
+                )
+            {
                 let field = match kind {
                     narf_net::L4CsumKind::Tcp => info.offset as usize + 16,
                     narf_net::L4CsumKind::Udp => info.offset as usize + 6,
@@ -2061,11 +2075,11 @@ fn publish_controller(dev: &Arc<RtlNic>, index: usize) {
         }),
     );
     let initial = crate::features::mtu_transition(dev.mac_version, 1500)
-        .map(offloads_for_program)
+        .map(|p| offloads_for_program(p, dev.csum_v2))
         .unwrap_or(narf_net::OffloadCapabilities {
             tx_checksum: true,
             rx_checksum: true,
-            max_tso_bytes: TX_BUF_LEN as u32,
+            max_tso_bytes: if dev.csum_v2 { TX_BUF_LEN as u32 } else { 0 },
             vlan_insert: true,
         });
     narf_net::iface::set_offloads(name, initial);
@@ -2404,12 +2418,23 @@ pub struct Rtl8168Nic {
 /// `OffloadCapabilities` matching a validated MTU program: TX
 /// checksum + TSO follow the program; RX checksum and VLAN
 /// insertion are never touched by Linux's `fix_features` rules
-/// and stay advertised.
-fn offloads_for_program(program: crate::features::MtuProgram) -> narf_net::OffloadCapabilities {
+/// and stay advertised. TSO also needs a csum-v2 chip: the frame
+/// contract has one IPv4/IPv6 TSO capability, and the v1 engine
+/// segments IPv4 only (Linux sets `NETIF_F_TSO6` only when
+/// `rtl_chip_supports_csum_v2`). TX checksum stays advertised on v1
+/// chips: `tx_plan` finishes IPv6 checksums in software there.
+fn offloads_for_program(
+    program: crate::features::MtuProgram,
+    csum_v2: bool,
+) -> narf_net::OffloadCapabilities {
     narf_net::OffloadCapabilities {
         tx_checksum: program.tx_checksum,
         rx_checksum: true,
-        max_tso_bytes: if program.tso { TX_BUF_LEN as u32 } else { 0 },
+        max_tso_bytes: if program.tso && csum_v2 {
+            TX_BUF_LEN as u32
+        } else {
+            0
+        },
         vlan_insert: true,
     }
 }
@@ -2422,7 +2447,7 @@ fn offloads_for_program(program: crate::features::MtuProgram) -> narf_net::Offlo
 fn current_tx_offloads(nic: &RtlNic) -> (bool, bool) {
     let mtu = *nic.mtu.lock();
     crate::features::mtu_transition(nic.mac_version, mtu)
-        .map(|p| (p.tx_checksum, p.tso))
+        .map(|p| (p.tx_checksum, p.tso && nic.csum_v2))
         .unwrap_or((false, false))
 }
 
@@ -2455,7 +2480,7 @@ impl narf_net::iface::DeviceControl for RtlMtuControl {
                 crate::features::mtu_transition(nic.mac_version, config.mtu).map_err(|_| EINVAL)?;
             nic.program_mtu(program);
             *nic.mtu.lock() = program.mtu;
-            narf_net::iface::set_offloads(self.name, offloads_for_program(program));
+            narf_net::iface::set_offloads(self.name, offloads_for_program(program, nic.csum_v2));
         }
         // ndo_set_mac_address (`rtl_set_mac_address`): the stack has
         // validated the address (`eth_prepare_mac_addr_change`); the
@@ -2520,15 +2545,14 @@ impl narf_net::Interface for Rtl8168Nic {
     }
     fn offloads(&self) -> narf_net::OffloadCapabilities {
         // The TSO byte cap is the TX slot buffer: a TSO packet is
-        // one frame copied into one slot. (Whether the chip takes
-        // the v2 or v1 descriptor layout is a controller property,
-        // not an interface capability; Linux's TSO6-vs-TSO4 split
-        // follows the same version rule.) TX offload follows the
+        // one frame copied into one slot. TSO is advertised on
+        // csum-v2 chips only (the v1 engine has no IPv6 TSO; see
+        // `offloads_for_program`). TX offload follows the
         // programmed MTU (#1276); RX checksum + VLAN insertion
         // are never withdrawn by the fix_features rules.
         let mtu = *self.nic.mtu.lock();
         crate::features::mtu_transition(self.nic.mac_version, mtu)
-            .map(offloads_for_program)
+            .map(|p| offloads_for_program(p, self.nic.csum_v2))
             .unwrap_or(narf_net::OffloadCapabilities {
                 tx_checksum: false,
                 rx_checksum: true,
@@ -3406,7 +3430,7 @@ mod tests {
     }
 
     fn smoke_r8169_tx_offload_plan() -> TestResult {
-        use super::TxPlan;
+        use super::{NicError, TxPlan};
         let mut fixture = TxTimeoutFixture::new();
         fixture.device.mac_version = Some(51);
         fixture.device.csum_v2 = true;
@@ -3475,6 +3499,102 @@ mod tests {
         };
         if field == [0x12, 0x34] || opts2 & ((1 << 29) | (1 << 30)) != 0 {
             return TestResult::Fail("r8169 short csum frame was not finished in software");
+        }
+
+        // csum-v1 chip (VER_17): the engine parses IPv4 only
+        // (rtl8169_tso_csum_v1 reads ip_hdr; Linux sets IPV6_CSUM and
+        // TSO6 only when rtl_chip_supports_csum_v2).
+        fixture.device.mac_version = Some(17);
+        fixture.device.csum_v2 = false;
+        let d = &fixture.device;
+        // IPv6/TCP frame seeded by the stack for checksum offload.
+        let src = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let mut v6 = alloc::vec![0xabu8; 100];
+        v6[12] = 0x86;
+        v6[13] = 0xdd;
+        v6[14..54].fill(0);
+        v6[14] = 0x60;
+        v6[18..20].copy_from_slice(&46u16.to_be_bytes());
+        v6[20] = 6;
+        v6[22..38].copy_from_slice(&src);
+        v6[38..54].copy_from_slice(&dst);
+        v6[54..74].fill(0);
+        v6[54 + 12] = 0x50;
+        let seed = narf_net::pkt_ipv6::pseudo_seed(src, dst, 6, 46);
+        v6[54 + 16..54 + 18].copy_from_slice(&seed.to_be_bytes());
+        // Checksum: software path, no IP/TCP csum bits.
+        match d.tx_plan(&v6, &TxMeta::with_csum(narf_net::L4CsumKind::Tcp)) {
+            Ok(TxPlan {
+                words,
+                sw_csum: Some((narf_net::L4CsumKind::Tcp, 54)),
+                ..
+            }) if words.word0 == 0 && words.word1 == 0 => {}
+            _ => return TestResult::Fail("r8169 v1 IPv6 csum was not sent to software"),
+        }
+        // TSO: refused (no TSO6 on v1), while IPv4 keeps LSO.
+        if d.tx_plan(&v6, &TxMeta::with_tso(536)) != Err(NicError::UnsupportedOffload) {
+            return TestResult::Fail("r8169 v1 accepted IPv6 TSO");
+        }
+        match d.tx_plan(&ipv4_tcp_frame(200), &TxMeta::with_tso(536)) {
+            Ok(TxPlan { words, .. }) if words.word0 == crate::features::TD_LSO | (536 << 16) => {}
+            _ => return TestResult::Fail("r8169 v1 IPv4 TSO words mismatch"),
+        }
+        // IPv4 keeps the v1 hardware checksum (IP_CS | TCP_CS in opts1).
+        match d.tx_plan(
+            &ipv4_tcp_frame(100),
+            &TxMeta::with_csum(narf_net::L4CsumKind::Tcp),
+        ) {
+            Ok(TxPlan {
+                words,
+                sw_csum: None,
+                ..
+            }) if words.word0 == crate::features::TD0_IP_CS | crate::features::TD0_TCP_CS => {}
+            _ => return TestResult::Fail("r8169 v1 IPv4 hardware csum words mismatch"),
+        }
+        // End to end: the copy carries the finished checksum and opts1
+        // no v1 csum/LSO bits.
+        let slot = d.tx_head.lock().cur as usize % RING_LEN;
+        if d.transmit(&v6, &TxMeta::with_csum(narf_net::L4CsumKind::Tcp))
+            .is_err()
+        {
+            return TestResult::Fail("r8169 v1 IPv6 csum frame did not transmit");
+        }
+        // SAFETY: fixture-owned DMA memory.
+        let (field, opts1) = unsafe {
+            let b = d.tx_pool[slot].cpu_ptr_at::<u8>(0);
+            let field = [
+                core::ptr::read_volatile(b.add(54 + 16)),
+                core::ptr::read_volatile(b.add(54 + 17)),
+            ];
+            let desc = d.tx_ring.dma_addr().raw() + (slot * 16) as u64;
+            let opts1 =
+                core::ptr::read_volatile(narf_memory::PhysAddr::new(desc).kernel_ptr::<u32>());
+            (field, opts1)
+        };
+        let mut body = v6[54..].to_vec();
+        body[16] = 0;
+        body[17] = 0;
+        let want = narf_net::pkt_ipv6::pseudo_checksum(src, dst, 6, &body);
+        let v1_bits = crate::features::TD0_IP_CS
+            | crate::features::TD0_TCP_CS
+            | crate::features::TD0_UDP_CS
+            | crate::features::TD_LSO;
+        if field != want.to_be_bytes() || opts1 & v1_bits != 0 {
+            return TestResult::Fail("r8169 v1 IPv6 csum frame was not finished in software");
+        }
+        // Capabilities: TX checksum stays (software IPv6 fallback), TSO
+        // is withdrawn on v1 and kept on v2.
+        let Ok(program) = crate::features::mtu_transition(Some(17), 1500) else {
+            return TestResult::Fail("VER_17 rejected MTU 1500");
+        };
+        let v1 = super::offloads_for_program(program, false);
+        let v2 = super::offloads_for_program(program, true);
+        if !v1.tx_checksum || v1.max_tso_bytes != 0 || v2.max_tso_bytes != TX_BUF_LEN as u32 {
+            return TestResult::Fail("r8169 v1 offload advertisement is not truthful");
+        }
+        if super::current_tx_offloads(d) != (true, false) {
+            return TestResult::Fail("r8169 v1 caps still claim TSO");
         }
         TestResult::Pass
     }

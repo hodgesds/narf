@@ -1698,7 +1698,9 @@ pub fn sw_l4_checksum(frame: &mut [u8], kind: narf_net::L4CsumKind, tcpho: usize
 }
 
 /// Build the v1 checksum-offload words (word0 carries the csum
-/// bits on pre-csum-v2 chips). `None` for SCTP.
+/// bits on pre-csum-v2 chips). `None` for SCTP. IPv4 frames only:
+/// the v1 engine parses an IPv4 header (`rtl8169_tso_csum_v1`), so
+/// IPv6 checksums are finished in software on these chips.
 pub fn v1_csum_words(kind: narf_net::L4CsumKind, vlan: Option<u16>) -> Option<OffloadWords> {
     let l4 = match kind {
         narf_net::L4CsumKind::Tcp => TD0_TCP_CS,
@@ -1712,7 +1714,8 @@ pub fn v1_csum_words(kind: narf_net::L4CsumKind, vlan: Option<u16>) -> Option<Of
 }
 
 /// Build the v1 TSO words (word0: `LSO` + MSS). `None` when `mss`
-/// exceeds [`MSS_MAX`].
+/// exceeds [`MSS_MAX`]. IPv4 frames only, like [`v1_csum_words`]
+/// (Linux gives v1 chips no `NETIF_F_TSO6`).
 pub fn v1_tso_words(mss: u16, vlan: Option<u16>) -> Option<OffloadWords> {
     if mss > MSS_MAX {
         return None;
