@@ -101,15 +101,12 @@ pub mod mode {
 }
 
 /// Default max-contact value when neither the descriptor nor a
-/// `GET_FEATURE(Contact Count Maximum)` response provides one. The
-/// Microsoft PTP spec mandates ≥3, but 5 is the universal Stage-1
-/// landing zone — virtually every modern touchpad / touchscreen
-/// supports 5 simultaneous contacts. Linux uses
-/// `MT_DEFAULT_MAXCONTACT = 10` (`linux/drivers/hid/hid-multitouch.c:241`);
-/// we choose the smaller value because over-allocating slot state
-/// has higher cost in a no_std kernel than re-walking the table
-/// when a device legitimately exposes >5.
-pub const DEFAULT_MAX_CONTACTS: u8 = 5;
+/// `GET_FEATURE(Contact Count Maximum)` response provides one.
+/// Matches Linux `MT_DEFAULT_MAXCONTACT = 10`
+/// (`linux/drivers/hid/hid-multitouch.c:241`). NARF previously
+/// chose 5 to save slot state in a no_std kernel; reversed
+/// 2026-12-11 to match Linux (issue #2800).
+pub const DEFAULT_MAX_CONTACTS: u8 = 10;
 
 /// Microsoft PTP hard cap on `Contact Count Maximum` we'll honour
 /// from the wire. Linux uses `MT_MAX_MAXCONTACT = 250`

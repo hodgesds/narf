@@ -1249,6 +1249,37 @@ pub struct UsableRegion {
     pub len: u64,
 }
 
+/// Clip `regions` to the physical range below `limit`: a region wholly at or
+/// above `limit` is dropped, one straddling it is cut at `limit`, and empty
+/// results are left out. Returns the kept regions and the number of bytes
+/// dropped.
+///
+/// aarch64 uses this to keep the frame allocator inside the TTBR1 linear map
+/// (`[0, KERNEL_DIRECT_MAP_PHYS_END)`, a fixed window built by `boot.S`):
+/// [`PhysAddr::kernel_ptr`] cannot reach a frame above it, so donating one
+/// would fault on its first touch. Linux's arm64 `arm64_memblock_init`
+/// likewise removes from memblock the memory its linear region cannot cover,
+/// rather than hand it to the page allocator.
+pub fn clip_regions_below(regions: &[UsableRegion], limit: u64) -> (Vec<UsableRegion>, u64) {
+    let mut kept = Vec::with_capacity(regions.len());
+    let mut dropped = 0u64;
+    for r in regions {
+        let start = r.start.raw();
+        let end = start.saturating_add(r.len);
+        let kept_end = end.min(limit);
+        if start < kept_end {
+            kept.push(UsableRegion {
+                start: r.start,
+                len: kept_end - start,
+            });
+            dropped = dropped.saturating_add(end - kept_end);
+        } else {
+            dropped = dropped.saturating_add(end - start);
+        }
+    }
+    (kept, dropped)
+}
+
 /// Physical range carved out of the memory map for the bootstrap arena, as
 /// `(phys, len)`; `(0, 0)` when the fixed `.bss` array is big enough.
 static CARVE_PHYS: AtomicU64 = AtomicU64::new(0);
@@ -1356,8 +1387,18 @@ pub fn bootstrap_carve() -> Option<(u64, usize)> {
 /// - Must be called exactly once, before any `alloc_frame` / `free_frame`.
 /// - Each `UsableRegion` must be real, kernel-reachable physical RAM;
 ///   violating this hands out bogus frames that will fault on first
-///   touch.
+///   touch. On aarch64 the part of `usable` at or above the TTBR1 linear
+///   map's end ([`crate::addr::direct_map_phys_end`]) is not reachable and
+///   is dropped here (see [`clip_regions_below`]), so a map listing RAM
+///   above 2 GiB is still safe to pass.
 pub unsafe fn init_from_map(usable: &[UsableRegion], exclude: &[(u64, u64)]) {
+    // aarch64: the linear map is a fixed window, so RAM above it is never
+    // donated (the boot path already clips, and says how much it dropped;
+    // this keeps the allocator's own invariant for any other caller).
+    #[cfg(target_arch = "aarch64")]
+    let (in_window, _) = clip_regions_below(usable, crate::addr::direct_map_phys_end());
+    #[cfg(target_arch = "aarch64")]
+    let usable: &[UsableRegion] = &in_window;
     {
         let mut ranges = BOOT_MEMORY_RANGES.lock();
         ranges.clear();
@@ -1866,6 +1907,12 @@ pub unsafe fn online_memory_range(
         || len & (PAGE_SIZE - 1) != 0
         || start.raw().checked_add(len).is_none()
     {
+        return Err(MemoryHotplugError::InvalidRange);
+    }
+    // aarch64: a frame above the fixed TTBR1 linear map is unreachable
+    // through `kernel_ptr`, exactly as at boot (`init_from_map`).
+    #[cfg(target_arch = "aarch64")]
+    if start.raw() + len > crate::addr::direct_map_phys_end() {
         return Err(MemoryHotplugError::InvalidRange);
     }
     let first_frame = start.raw() >> PAGE_SHIFT;
@@ -2417,7 +2464,7 @@ pub fn phys_alloc_ceiling() -> u64 {
 /// [`EARLY_PHYS_CEILING`] (4 GiB — the pre-`init_mmu` identity map covers
 /// `[0, 4 GiB)`). Other arches: [`phys_alloc_ceiling`] unchanged — there is
 /// no ACPI production consumer there (aarch64 uses DT for PCIe) and the
-/// TTBR1 window covers installed RAM.
+/// TTBR1 window covers all managed RAM (`init_from_map` drops RAM above it).
 ///
 /// Fail-closed: 0 (nothing published yet — direct map not live and the
 /// early ceiling already released) rejects every table.

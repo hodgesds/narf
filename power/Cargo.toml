@@ -28,12 +28,14 @@ narf-aml          = { path = "../aml" }
 narf-interrupts   = { path = "../interrupts" }
 narf-event-bus    = { path = "../event_bus" }
 narf-filesystem   = { path = "../filesystem" }
+narf-firmware-smbios = { path = "../firmware/smbios" }
 narf-input        = { path = "../input" }
 narf-crypto       = { path = "../crypto" }
 narf-ctap2        = { path = "../ctap2" }
 narf-block        = { path = "../block" }
 narf-boot         = { path = "../boot" }
 narf-efi          = { path = "../efi" }
+narf-firmware-smbios = { path = "../firmware/smbios" }
 narf-drivers-tpm  = { path = "../drivers/tpm" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
 zeroize           = { version = "1", default-features = false, features = ["alloc"] }

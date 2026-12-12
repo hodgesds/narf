@@ -111,7 +111,8 @@ stays all built in and the aarch64 set ships in the packages and the
 release assets only.
 
 The same `.ko` files are published as flat per-architecture files with
-the release assets, and installed packages stage them under
+the release assets (named `<stem>-<arch>.ko`, for example
+`narf_drivers_nvme-x86_64.ko`), and installed packages stage them under
 `/usr/lib/narf/modules/<version>/`. Of those packaged and asset copies,
 the 6 config-driven ones are ABI-stamped (copied from the image build);
 the 12 from the standalone step on x86_64 — and all 18 on aarch64 — are

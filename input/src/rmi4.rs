@@ -287,12 +287,14 @@ impl F01DeviceStatus {
 /// ```text
 ///   byte 0  X position high byte
 ///   byte 1  Y position high byte
-///   byte 2  bits[7..4] = X position low 4 bits, bits[3..0] = Y position low 4 bits
-///   byte 3  Wx (touch width X)
-///   byte 4  Wy (touch width Y)
+///   byte 2  bits[3..0] = X position low 4 bits, bits[7..4] = Y position low 4 bits
+///   byte 3  bits[3..0] = Wx (touch width X), bits[7..4] = Wy (touch width Y)
+///   byte 4  Z (contact pressure)
 /// ```
 ///
-/// A finger is *present* if any of its 5 report bytes are non-zero.
+/// Linux `rmi_f11_abs_pos_process` (`drivers/input/rmi4/rmi_f11.c`):
+/// `x = (pos[0]<<4)|(pos[2]&0x0F)`, `y = (pos[1]<<4)|(pos[2]>>4)`,
+/// `wx = pos[3]&0x0F`, `wy = pos[3]>>4`, `z = pos[4]` (issue #2768).
 /// Position values are packed low/high to give 12-bit X/Y.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Finger {
@@ -301,6 +303,9 @@ pub struct Finger {
     pub y: u16,
     pub w_x: u8,
     pub w_y: u8,
+    /// Z: contact pressure (byte 4), reported as
+    /// `ABS_MT_PRESSURE` by both pumps (issue #2768).
+    pub z: u8,
 }
 
 impl Finger {
@@ -308,14 +313,15 @@ impl Finger {
 
     pub fn parse(buf: &[u8]) -> Self {
         let any = buf.iter().any(|b| *b != 0);
-        let x = ((buf[0] as u16) << 4) | ((buf[2] >> 4) as u16);
-        let y = ((buf[1] as u16) << 4) | ((buf[2] & 0x0F) as u16);
+        let x = ((buf[0] as u16) << 4) | ((buf[2] & 0x0F) as u16);
+        let y = ((buf[1] as u16) << 4) | ((buf[2] >> 4) as u16);
         Self {
             present: any,
             x,
             y,
-            w_x: buf[3],
-            w_y: buf[4],
+            w_x: buf[3] & 0x0F,
+            w_y: buf[3] >> 4,
+            z: buf[4],
         }
     }
 }
@@ -388,7 +394,11 @@ impl TouchpadReport {
         for f in 0..complete {
             let state_byte = buf[f / 4];
             let state = (state_byte >> ((f % 4) * 2)) & 0x03;
-            if state == 0 || state == 3 {
+            // Only state 1 (present, accurate) is a touch:
+            // Linux `rmi_f11_abs_pos_process` maps INACCURATE
+            // (2) to `RMI_2D_OBJECT_NONE`, like absent (0) and
+            // reserved (3) (issue #2769).
+            if state != 1 {
                 fingers.push(Finger::default());
             } else {
                 let report = &buf[report_off..report_off + Finger::REPORT_SIZE];

@@ -43,11 +43,15 @@
 //!   one battery abstraction regardless of transport.
 //!
 //! Failure discipline: a battery that NAKs its probe is simply
-//! absent. A battery that ACKs but returns implausible data
-//! (such as zero design capacity or a nonzero `BatteryStatus`
-//! error code) is rejected with
-//! [`SbsError::Garbage`] and never published — no value is ever
-//! fabricated to fill a gap.
+//! absent. Values a battery does return are published as read,
+//! as Linux's `drivers/power/supply/sbs-battery.c` does: zero
+//! capacities, temperature or voltage and a nonzero
+//! `BatteryStatus` error code do not hide the pack, a relative
+//! state of charge above 100 % is clamped to 100, and identity
+//! strings trust the SMBus block count. [`SbsError::Garbage`] is
+//! reserved for answers that cannot be decoded or attributed (an
+//! out-of-range block length, a selector routing to the wrong
+//! pack) — no value is ever fabricated to fill a gap.
 //!
 //! Polling: status changes are surfaced through the
 //! `narf_power::battery` notify fan-out (0x80 StatusChanged /
@@ -201,8 +205,9 @@ pub mod battery_status {
     pub const FULLY_CHARGED: u16 = 1 << 5;
     pub const FULLY_DISCHARGED: u16 = 1 << 4;
     /// Bits 0–3: error code of the most recent operation
-    /// (Appendix C; 0 = OK). A nonzero code means the battery
-    /// itself is reporting trouble — reads are refused.
+    /// (Appendix C; 0 = OK). It describes the previous SMBus
+    /// transaction, not the pack's data, so it is reported but
+    /// never grounds for refusing a read (Linux ignores it).
     pub const ERROR_CODE_MASK: u16 = 0x000F;
 }
 
@@ -502,9 +507,8 @@ impl SbsInfo {
 pub struct SbsStatus {
     /// Raw `BatteryStatus()` word.
     pub status_word: u16,
-    /// Error code field of the status word (bits 0–3); reads are
-    /// refused unless this is 0, so a returned status always has
-    /// `error_code == 0`.
+    /// Error code field of the status word (bits 0–3), as read.
+    /// Informational only: a nonzero code does not refuse the read.
     pub error_code: u8,
     /// `Temperature()` in 0.1 °K units.
     pub temperature_01k: u16,
@@ -772,9 +776,9 @@ impl<T: SbsTransport> SbsBattery<T> {
 
     /// Read the full static info set from the battery currently
     /// addressed at 0x0B (selection, if any, is the caller's
-    /// job). Validates the values a published battery must have:
-    /// nonzero design capacity, full-charge capacity and design
-    /// voltage, and well-formed block strings.
+    /// job). Like Linux, numeric values are taken as read — a
+    /// zero design or full-charge capacity or design voltage does
+    /// not hide the pack — and block strings trust the SMBus count.
     fn read_info(t: &T) -> Result<SbsInfo, SbsError> {
         let mode = t.read_word(ADDR_BATTERY, CMD_BATTERY_MODE)?;
         let capacity_in_10mw_units = mode & battery_mode::CAPACITY_MODE != 0;
@@ -782,18 +786,9 @@ impl<T: SbsTransport> SbsBattery<T> {
         let specification_info =
             SpecificationInfo::decode(t.read_word(ADDR_BATTERY, CMD_SPECIFICATION_INFO)?);
         let design_capacity = t.read_word(ADDR_BATTERY, CMD_DESIGN_CAPACITY)? as u32 * scale;
-        if design_capacity == 0 {
-            return Err(SbsError::Garbage("design capacity reads zero"));
-        }
         let full_charge_capacity =
             t.read_word(ADDR_BATTERY, CMD_FULL_CHARGE_CAPACITY)? as u32 * scale;
-        if full_charge_capacity == 0 {
-            return Err(SbsError::Garbage("full charge capacity reads zero"));
-        }
         let design_voltage_mv = t.read_word(ADDR_BATTERY, CMD_DESIGN_VOLTAGE)? as u32;
-        if design_voltage_mv == 0 {
-            return Err(SbsError::Garbage("design voltage reads zero"));
-        }
         let cycle_count = t.read_word(ADDR_BATTERY, CMD_CYCLE_COUNT)?;
         let serial_number = t.read_word(ADDR_BATTERY, CMD_SERIAL_NUMBER)?;
         let manufacture_date =
@@ -841,27 +836,17 @@ impl<T: SbsTransport> SbsBattery<T> {
         Ok(())
     }
 
-    /// Read and validate the dynamic state. Refuses (typed
-    /// `Garbage`) a nonzero status error code, or a zero temperature or voltage. A
-    /// state-of-charge above 100 % is clamped to 100, as Linux does.
+    /// Read the dynamic state. As in Linux's `sbs_get_property`,
+    /// values are reported as read: a nonzero status error code or
+    /// a zero temperature or voltage is not refused, and a
+    /// state-of-charge above 100 % is clamped to 100.
     pub fn read_status(&self) -> Result<SbsStatus, SbsError> {
         self.select_and_verify()?;
         let t = &*self.transport;
         let status_word = t.read_word(ADDR_BATTERY, CMD_BATTERY_STATUS)?;
         let error_code = (status_word & battery_status::ERROR_CODE_MASK) as u8;
-        if error_code != 0 {
-            return Err(SbsError::Garbage(
-                "battery status carries a nonzero error code",
-            ));
-        }
         let temperature_01k = t.read_word(ADDR_BATTERY, CMD_TEMPERATURE)?;
-        if temperature_01k == 0 {
-            return Err(SbsError::Garbage("temperature reads zero (0 K)"));
-        }
         let voltage_mv = t.read_word(ADDR_BATTERY, CMD_VOLTAGE)?;
-        if voltage_mv == 0 {
-            return Err(SbsError::Garbage("voltage reads zero"));
-        }
         let current = t.read_word(ADDR_BATTERY, CMD_CURRENT)? as i16 as i32;
         // Linux clamps rather than refuses: "the spec says [0,100]
         // but some batteries return >100" (`sbs_get_battery_property`,
@@ -1829,21 +1814,47 @@ mod tests {
         smoke_sbs_absent_battery_not_published
     );
 
-    fn smoke_sbs_garbage_design_capacity_rejected() -> TestResult {
+    fn smoke_sbs_zero_values_published() -> TestResult {
+        // Linux publishes whatever the pack reports; zeros do not
+        // hide it (#2736).
         let mut a = battery_a();
-        a.set_word(CMD_DESIGN_CAPACITY, 0);
+        for cmd in [
+            CMD_DESIGN_CAPACITY,
+            CMD_FULL_CHARGE_CAPACITY,
+            CMD_DESIGN_VOLTAGE,
+            CMD_TEMPERATURE,
+            CMD_VOLTAGE,
+        ] {
+            a.set_word(cmd, 0);
+        }
         let bus = Arc::new(FakeBus::new(vec![Some(a)], None, None, None));
         let sub = discover(bus, 0);
         check!(
-            sub.batteries().is_empty(),
-            "zero design capacity must be rejected, never published"
+            sub.batteries().len() == 1,
+            "zero capacities and design voltage must not hide the pack"
+        );
+        let bat = &sub.batteries()[0];
+        let info = bat.info();
+        check!(
+            info.design_capacity == 0
+                && info.full_charge_capacity == 0
+                && info.design_voltage_mv == 0,
+            "zero info values must be reported as read"
+        );
+        check!(
+            matches!(
+                bat.read_status(),
+                Ok(st) if st.temperature_01k == 0 && st.voltage_mv == 0
+            ),
+            "zero temperature and voltage must be reported as read"
+        );
+        check!(
+            bat.snapshot().is_some(),
+            "a pack reporting zeros still publishes a snapshot"
         );
         TestResult::Pass
     }
-    kernel_test_in!(
-        "drivers-platform-sbs",
-        smoke_sbs_garbage_design_capacity_rejected
-    );
+    kernel_test_in!("drivers-platform-sbs", smoke_sbs_zero_values_published);
 
     fn smoke_sbs_rsoc_above_100_clamped() -> TestResult {
         // Linux: `min(ret, 100)` — some batteries report >100.
@@ -1913,19 +1924,28 @@ mod tests {
         smoke_sbs_current_corrects_charge_state
     );
 
-    fn smoke_sbs_status_error_code_rejected() -> TestResult {
+    fn smoke_sbs_status_error_code_reported() -> TestResult {
+        // The error code describes the last SMBus command; Linux
+        // ignores it, so it must not refuse the status (#2736).
         let mut a = battery_a();
         a.set_word(CMD_BATTERY_STATUS, 0x00C7); // error code 7 = UnknownError
         let bus = Arc::new(FakeBus::new(vec![Some(a)], None, None, None));
         let sub = discover(bus, 0);
         check!(sub.batteries().len() == 1, "info alone is publishable");
         check!(
-            matches!(sub.batteries()[0].read_status(), Err(SbsError::Garbage(_))),
-            "nonzero status error code must be refused"
+            matches!(
+                sub.batteries()[0].read_status(),
+                Ok(st) if st.error_code == 7 && st.relative_state_of_charge == 63
+            ),
+            "nonzero status error code must be reported, not refused"
+        );
+        check!(
+            sub.batteries()[0].snapshot().is_some(),
+            "a nonzero error code still publishes a snapshot"
         );
         TestResult::Pass
     }
-    kernel_test_in!("drivers-platform-sbs", smoke_sbs_status_error_code_rejected);
+    kernel_test_in!("drivers-platform-sbs", smoke_sbs_status_error_code_reported);
 
     fn smoke_sbs_counted_block_strings() -> TestResult {
         check!(
