@@ -4,8 +4,11 @@
 
 //! AX210/Bz/Sc MSI-X routing and interrupt lifetime.
 //! Linux iwl-csr.h and pcie/gen1_2/trans.c: RX IVAR is separate from
-//! non-RX IVAR; bit 7 means NON_AUTO_CLEAR, not "valid". RX queue 0
-//! and non-RX table entries use slots 0/1, delivered to one host vector.
+//! non-RX IVAR; bit 7 means NON_AUTO_CLEAR, not "valid". Live routing
+//! is the single-vector layout (RX entry 0, non-RX entry 1, one host
+//! vector); [`QueueVectorPlan`] also carries the Linux per-queue
+//! layout for the #2998 programme, selected only once per-queue
+//! servicing exists.
 
 use super::transport::IwlMmio;
 #[cfg(feature = "builtin")]
@@ -58,17 +61,28 @@ pub fn program_default_causes(mmio: &mut impl IwlMmio) {
 }
 
 fn configure(mmio: &mut impl IwlMmio, bz: bool) {
+    // Queue 0 plus the non-RX causes, in today's single layout; the
+    // additional queues are routed by `program_additional_receive_queues`
+    // once their count is known.
+    let Some(plan) = QueueVectorPlan::single(1) else {
+        return;
+    };
     mask(mmio);
     mmio.write(CSR_MSIX_FH_INT_CAUSES_AD, u32::MAX);
     mmio.write(CSR_MSIX_HW_INT_CAUSES_AD, u32::MAX);
-    set_ivar(mmio, CSR_MSIX_RX_IVAR_AD_REG, 0, 0);
+    set_ivar(
+        mmio,
+        CSR_MSIX_RX_IVAR_AD_REG,
+        0,
+        plan.rx_entry(0).unwrap_or(0),
+    );
     for bit in [16, 17, 19, 21] {
-        set_ivar(mmio, CSR_MSIX_IVAR_AD_REG, bit - 16, 1);
+        set_ivar(mmio, CSR_MSIX_IVAR_AD_REG, bit - 16, plan.non_rx_entry());
     }
     let hw = HW_COMMON | (1 << if bz { 5 } else { 25 });
     for bit in 0..32 {
         if hw & (1 << bit) != 0 {
-            set_ivar(mmio, CSR_MSIX_IVAR_AD_REG, bit + 16, 1);
+            set_ivar(mmio, CSR_MSIX_IVAR_AD_REG, bit + 16, plan.non_rx_entry());
         }
     }
     mmio.write(CSR_MSIX_FH_INT_MASK_AD, !FH_ENABLED);
@@ -117,6 +131,148 @@ fn acknowledge(mmio: &mut impl IwlMmio) -> Causes {
         mmio.write(CSR_MSIX_AUTOMASK_ST_AD, 3);
     }
     causes
+}
+
+/// Hardware RX-queue ceiling: Linux `IWL_MAX_RX_HW_QUEUES`
+/// (`iwl-trans.h:278`). The FH cause mask carries one bit per queue.
+pub const MAX_RX_QUEUES: u8 = 16;
+
+/// Queue-to-MSI-X-entry plan for the per-queue programme (#2998).
+///
+/// Two layouts exist. `single` is today's live routing: every RX queue
+/// IVAR names entry 0, non-RX causes name entry 1, and both entries are
+/// programmed to one host vector. `per_queue` is the Linux layout
+/// (`pcie/trans.c` `iwl_pcie_set_interrupt_capa`): RX queue `q` names
+/// entry `q`, non-RX causes name the last entry (`queues`, Linux's
+/// `def_irq`), and every entry gets its own host vector, so
+/// `entry_count == host_vector_count == queues + 1`.
+///
+/// Live code constructs only `single` plans until per-queue servicing
+/// (per-queue pump tasks and a split state/dispatch path) exists:
+/// selecting `per_queue` while one pump serialises every queue would
+/// add IRQ surface for no parallelism. `per_queue`/`for_table` are the
+/// allocation foundation the later phases select from, fixture-tested
+/// here so the mapping is pinned before any handler depends on it.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct QueueVectorPlan {
+    queues: u8,
+    per_queue: bool,
+}
+
+impl QueueVectorPlan {
+    /// Today's layout for `queues` RX queues sharing one host vector.
+    pub const fn single(queues: u8) -> Option<Self> {
+        if queues == 0 || queues > MAX_RX_QUEUES {
+            None
+        } else {
+            Some(Self {
+                queues,
+                per_queue: false,
+            })
+        }
+    }
+
+    /// The Linux layout, only when the MSI-X table can hold one entry
+    /// per RX queue plus the non-RX entry. A short table is refused
+    /// here rather than silently sharing entries; whether a short
+    /// table shrinks the queue count (Linux derives `num_rxqs` from
+    /// the allocated vectors) or falls back to `single` is decided by
+    /// the allocation phase, not hidden in this constructor.
+    pub const fn per_queue(queues: u8, table_entries: u16) -> Option<Self> {
+        match Self::single(queues) {
+            Some(plan) if table_entries >= queues as u16 + 1 => Some(Self {
+                per_queue: true,
+                ..plan
+            }),
+            _ => None,
+        }
+    }
+
+    /// Per-queue when the table fits it, otherwise today's layout.
+    /// `None` only for a queue count outside `1..=MAX_RX_QUEUES`.
+    pub const fn for_table(queues: u8, table_entries: u16) -> Option<Self> {
+        match Self::per_queue(queues, table_entries) {
+            Some(plan) => Some(plan),
+            None => Self::single(queues),
+        }
+    }
+
+    pub const fn queues(self) -> u8 {
+        self.queues
+    }
+
+    pub const fn is_per_queue(self) -> bool {
+        self.per_queue
+    }
+
+    /// MSI-X table entries to reserve (`alloc_block` / KABI claims).
+    pub const fn entry_count(self) -> u16 {
+        if self.per_queue {
+            self.queues as u16 + 1
+        } else {
+            2
+        }
+    }
+
+    /// Distinct host vectors to allocate and install handlers on. The
+    /// single layout's two entries share one; per-queue entries each
+    /// need their own, or affinity retargeting one entry would move
+    /// another queue's delivery with it.
+    pub const fn host_vector_count(self) -> u16 {
+        if self.per_queue {
+            self.entry_count()
+        } else {
+            1
+        }
+    }
+
+    /// Table entry queue `queue`'s RX IVAR must name.
+    pub const fn rx_entry(self, queue: u8) -> Option<u8> {
+        if queue >= self.queues {
+            None
+        } else if self.per_queue {
+            Some(queue)
+        } else {
+            Some(0)
+        }
+    }
+
+    /// Table entry every non-RX IVAR must name (Linux `def_irq`).
+    pub const fn non_rx_entry(self) -> u8 {
+        if self.per_queue {
+            self.queues
+        } else {
+            1
+        }
+    }
+
+    /// CPU a queue's vector/pump pair spreads to: queue 0 (the
+    /// fallback/control queue) stays on CPU 0 and the RSS data queues
+    /// spread from CPU 1, wrapping when queues outnumber CPUs. This
+    /// is the affinity-hint candidate for the servicing phase; it
+    /// pins no task by itself.
+    pub const fn cpu_for_queue(self, queue: u8, online_cpus: u32) -> Option<u32> {
+        if queue >= self.queues || online_cpus == 0 {
+            None
+        } else {
+            Some(queue as u32 % online_cpus)
+        }
+    }
+}
+
+/// Route the additional RX queues (`1..queues`; queue 0 is routed by
+/// `configure`) per `plan`, unmask their FH causes, and rearm. Shared
+/// by the built-in and module interrupt owners so both builds program
+/// identical IVAR/mask state for a given plan.
+pub fn program_additional_receive_queues(mmio: &mut impl IwlMmio, plan: QueueVectorPlan) {
+    for queue in 1..plan.queues() {
+        if let Some(entry) = plan.rx_entry(queue) {
+            set_ivar(mmio, CSR_MSIX_RX_IVAR_AD_REG, queue, entry);
+        }
+    }
+    let receive = (1u32 << plan.queues()) - 1;
+    mmio.write(CSR_MSIX_FH_INT_MASK_AD, !(FH_ENABLED | receive));
+    mmio.write(CSR_MSIX_AUTOMASK_ST_AD, 3);
 }
 
 #[cfg(feature = "builtin")]
@@ -223,19 +379,12 @@ impl Interrupts {
     /// Additional RFH rings share the already retained RX MSI-X slot and
     /// host vector. This changes neither handler lifetime nor table ownership.
     pub(super) fn receive_queues(&mut self, count: u8) -> Result<(), &'static str> {
-        if !(1..=16).contains(&count) {
+        let Some(plan) = QueueVectorPlan::single(count) else {
             return Err("RFH interrupt queue count outside native mask");
-        }
+        };
         super::mmio::invoke(&self.cap, || {
             let mut state = self.shared.lock();
-            for queue in 1..count {
-                set_ivar(&mut state.mmio, CSR_MSIX_RX_IVAR_AD_REG, queue, 0);
-            }
-            let receive = (1u32 << count) - 1;
-            state
-                .mmio
-                .write(CSR_MSIX_FH_INT_MASK_AD, !(FH_ENABLED | receive));
-            state.mmio.write(CSR_MSIX_AUTOMASK_ST_AD, 3);
+            program_additional_receive_queues(&mut state.mmio, plan);
         })
         .map_err(|_| "Wi-Fi authority revoked")
     }
@@ -463,4 +612,99 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/wireless/iwlwifi/msix", smoke_msix_w1c_and_rearm);
+
+    fn smoke_msix_queue_vector_plan_mapping() -> TestResult {
+        // Out-of-range queue counts have no plan in either layout.
+        if QueueVectorPlan::single(0).is_some()
+            || QueueVectorPlan::single(MAX_RX_QUEUES + 1).is_some()
+            || QueueVectorPlan::for_table(0, 32).is_some()
+        {
+            return TestResult::Fail("queue-vector plan accepted an out-of-range queue count");
+        }
+        // Today's layout: 2 entries, 1 host vector, every queue on
+        // entry 0, non-RX on entry 1.
+        let Some(single) = QueueVectorPlan::single(4) else {
+            return TestResult::Fail("single plan refused 4 queues");
+        };
+        if single.is_per_queue()
+            || single.entry_count() != 2
+            || single.host_vector_count() != 1
+            || single.non_rx_entry() != 1
+            || (0..4).any(|queue| single.rx_entry(queue) != Some(0))
+            || single.rx_entry(4).is_some()
+        {
+            return TestResult::Fail("single queue-vector plan mapping differs from live routing");
+        }
+        // Linux layout needs queues + 1 entries; a table one short is
+        // refused, and for_table falls back to the single layout.
+        if QueueVectorPlan::per_queue(4, 4).is_some()
+            || QueueVectorPlan::for_table(4, 4) != Some(single)
+        {
+            return TestResult::Fail("short MSI-X table did not refuse/fall back");
+        }
+        let Some(per_queue) = QueueVectorPlan::per_queue(4, 5) else {
+            return TestResult::Fail("per-queue plan refused a fitting table");
+        };
+        if !per_queue.is_per_queue()
+            || per_queue.entry_count() != 5
+            || per_queue.host_vector_count() != 5
+            || per_queue.non_rx_entry() != 4
+            || (0..4).any(|queue| per_queue.rx_entry(queue) != Some(queue))
+            || per_queue.rx_entry(4).is_some()
+            || QueueVectorPlan::for_table(4, 5) != Some(per_queue)
+        {
+            return TestResult::Fail("per-queue plan mapping differs from the Linux layout");
+        }
+        // Spread: fallback queue on CPU 0, data queues from CPU 1,
+        // wrapping past the online count; no CPUs, no assignment.
+        let spread = [0, 1, 0, 1];
+        if (0..4).any(|queue| per_queue.cpu_for_queue(queue, 2) != Some(spread[usize::from(queue)]))
+            || per_queue.cpu_for_queue(4, 2).is_some()
+            || per_queue.cpu_for_queue(0, 0).is_some()
+        {
+            return TestResult::Fail("queue CPU spread differs from the pinned mapping");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/wireless/iwlwifi/msix",
+        smoke_msix_queue_vector_plan_mapping
+    );
+
+    fn smoke_msix_queue_vector_plan_ivar_fixture() -> TestResult {
+        // Per-queue plan over the register fixture: queue q's IVAR
+        // byte is entry q with NON_AUTO_CLEAR, FH mask unmasks the
+        // four queue causes, automask rearms as today.
+        let Some(plan) = QueueVectorPlan::per_queue(4, 5) else {
+            return TestResult::Fail("per-queue plan refused a fitting table");
+        };
+        let mut m = Mmio::default();
+        configure(&mut m, false);
+        program_additional_receive_queues(&mut m, plan);
+        if m.read(CSR_MSIX_RX_IVAR_AD_REG) != 0x8382_8180
+            || m.read(CSR_MSIX_FH_INT_MASK_AD) != !(FH_ENABLED | 0xf)
+            || m.read(CSR_MSIX_AUTOMASK_ST_AD) != 3
+        {
+            return TestResult::Fail("per-queue IVAR programming differs from the plan");
+        }
+        // The live single plan programs exactly today's bytes: every
+        // queue IVAR names entry 0.
+        let Some(single) = QueueVectorPlan::single(4) else {
+            return TestResult::Fail("single plan refused 4 queues");
+        };
+        let mut m = Mmio::default();
+        configure(&mut m, false);
+        program_additional_receive_queues(&mut m, single);
+        if m.read(CSR_MSIX_RX_IVAR_AD_REG) != 0x8080_8080
+            || m.read(CSR_MSIX_FH_INT_MASK_AD) != !(FH_ENABLED | 0xf)
+            || m.read(CSR_MSIX_AUTOMASK_ST_AD) != 3
+        {
+            return TestResult::Fail("single-plan IVAR programming changed live routing");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/wireless/iwlwifi/msix",
+        smoke_msix_queue_vector_plan_ivar_fixture
+    );
 }

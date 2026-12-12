@@ -18,8 +18,9 @@
 //! the callbacks only at device teardown, so a callback can run after the
 //! transport dropped its [`Interrupts`]; it then finds no owner and returns.
 
-use super::{acknowledge, configure, mask, set_ivar, Causes};
-use super::{CSR_MSIX_AUTOMASK_ST_AD, CSR_MSIX_FH_INT_MASK_AD, CSR_MSIX_RX_IVAR_AD_REG};
+use super::{
+    acknowledge, configure, mask, program_additional_receive_queues, Causes, QueueVectorPlan,
+};
 use crate::iwlwifi::module::device;
 use crate::iwlwifi::module::kernel::narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use crate::iwlwifi::module::kernel::narf_capabilities::{Cap, Write};
@@ -40,8 +41,6 @@ mod ffi {
         pub fn narf_irq_set_handler(dev: u64, vector: u16, callback: usize, cookie: u64) -> i32;
     }
 }
-
-const FH_ENABLED: u32 = 1 | (1 << 16) | (1 << 17) | (1 << 19) | (1 << 21);
 
 struct Shared {
     mmio: super::super::IwlMmioImpl,
@@ -139,19 +138,12 @@ impl Interrupts {
     }
     /// Additional RFH rings share the retained RX entry and vector.
     pub(in crate::iwlwifi) fn receive_queues(&mut self, count: u8) -> Result<(), &'static str> {
-        if !(1..=16).contains(&count) {
+        let Some(plan) = QueueVectorPlan::single(count) else {
             return Err("RFH interrupt queue count outside native mask");
-        }
+        };
         let mut shared = SHARED.lock();
         let state = shared.as_mut().ok_or("Wi-Fi interrupts released")?;
-        for queue in 1..count {
-            set_ivar(&mut state.mmio, CSR_MSIX_RX_IVAR_AD_REG, queue, 0);
-        }
-        let receive = (1u32 << count) - 1;
-        state
-            .mmio
-            .write(CSR_MSIX_FH_INT_MASK_AD, !(FH_ENABLED | receive));
-        state.mmio.write(CSR_MSIX_AUTOMASK_ST_AD, 3);
+        program_additional_receive_queues(&mut state.mmio, plan);
         Ok(())
     }
     /// Mask every cause at the device. The KABI vectors stay bound until
@@ -184,8 +176,6 @@ impl Drop for Interrupts {
         *SHARED.lock() = None;
     }
 }
-
-use super::super::transport::IwlMmio as _;
 
 /// Construct BEFORE inspecting rings, so a completion between drain and
 /// await cannot be lost: it counts the callbacks taken since construction.
