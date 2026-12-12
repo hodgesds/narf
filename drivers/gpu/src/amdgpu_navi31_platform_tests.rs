@@ -52,9 +52,22 @@ kernel_test_in!(
 fn stage_list_covers_the_programme_lanes_in_order() -> TestResult {
     if STAGES.len() != 11
         || STAGES[0] != Stage::MemoryTraining
-        || STAGES[STAGES.len() - 1] != Stage::Thermal
+        || STAGES[STAGES.len() - 1] != Stage::Dcn
     {
         return TestResult::Fail("skeleton stage list does not cover the lanes");
+    }
+    // Linux IP-init order: GMC before IH, thermal armed right after
+    // IH, engines after, DCN/DMUB last.
+    let position = |stage: Stage| STAGES.iter().position(|s| *s == stage).unwrap();
+    if !(position(Stage::Gmc) < position(Stage::Ih)
+        && position(Stage::Ih) < position(Stage::Thermal)
+        && position(Stage::Thermal) < position(Stage::Cp)
+        && position(Stage::Cp) < position(Stage::Sdma)
+        && position(Stage::Sdma) < position(Stage::Submitter)
+        && position(Stage::Submitter) < position(Stage::Vcn)
+        && position(Stage::Vcn) < position(Stage::Dcn))
+    {
+        return TestResult::Fail("stage list is not in Linux IP-init order");
     }
     for (i, stage) in STAGES.iter().enumerate() {
         if STAGES[..i].contains(stage) {
