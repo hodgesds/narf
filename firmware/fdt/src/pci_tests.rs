@@ -42,11 +42,17 @@ fn emit(s: &mut Vec<u8>, strings: &mut Vec<u8>, node: &TreeNode<'_>) {
 }
 
 pub fn build_tree(root: &[TreeNode<'_>]) -> Vec<u8> {
+    build_rooted(&[], root)
+}
+
+/// [`build_tree`] with properties on the root node itself (its
+/// `#address-cells` / `#size-cells`, say).
+pub fn build_rooted(root_props: &[(&str, &[u8])], root: &[TreeNode<'_>]) -> Vec<u8> {
     let mut s = Vec::new();
     let mut strings = Vec::new();
     let top = TreeNode {
         name: "",
-        props: &[],
+        props: root_props,
         children: root,
     };
     emit(&mut s, &mut strings, &top);

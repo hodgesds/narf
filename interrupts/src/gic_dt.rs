@@ -19,10 +19,12 @@
 //! | `arm,gic-v3`          | v3      | GICD        | GICR (all redistributors) |
 //!
 //! Further `reg` entries (GICH / GICV, extra redistributor regions) are
-//! ignored. Parent `ranges` are assumed to be identity — true for the
-//! QEMU `virt` root and for the Qualcomm `soc@0` nodes, which translate
-//! `<0 0 0 0xffffffff>`; a SoC that offsets its GIC through `ranges`
-//! needs translation added here first.
+//! ignored. Windows are translated through the parent buses' `ranges`
+//! (`fdt::Translator`, Linux `of_translate_address`): the Raspberry Pi 4
+//! GIC-400 sits at `0x40041000` on `/soc` and at `0xff841000` for the CPU.
+//! When translation fails (an ancestor without `ranges`, or no entry
+//! covering the window) the untranslated bus address is used, which is
+//! what this module did before translation existed.
 
 use narf_firmware_fdt as fdt;
 
@@ -100,7 +102,7 @@ pub fn detect(blob: &[u8]) -> Result<GicDescription, GicDetectError> {
         return Err(GicDetectError::BadBlob);
     }
     let mut out: Option<Result<GicDescription, GicDetectError>> = None;
-    fdt::walk_with_cells(blob, |_path, props, cells| {
+    fdt::walk_with_translation(blob, |_path, props, cells, tr| {
         if out.is_some() {
             return;
         }
@@ -130,7 +132,7 @@ pub fn detect(blob: &[u8]) -> Result<GicDescription, GicDetectError> {
         if fdt::node_status(props) == fdt::Status::Disabled {
             return;
         }
-        out = Some(describe(version, reg, cells, stride));
+        out = Some(describe(version, reg, cells, tr, stride));
     });
     out.unwrap_or(Err(GicDetectError::NotFound))
 }
@@ -139,6 +141,7 @@ fn describe(
     version: GicVersion,
     reg: Option<&[u8]>,
     cells: fdt::Cells,
+    tr: &fdt::Translator<'_>,
     stride: Option<u64>,
 ) -> Result<GicDescription, GicDetectError> {
     let missing = GicDetectError::MissingReg(version);
@@ -152,6 +155,8 @@ fn describe(
     if d_len == 0 || c_len == 0 {
         return Err(missing);
     }
+    let d_base = tr.translate(d_base).unwrap_or(d_base);
+    let c_base = tr.translate(c_base).unwrap_or(c_base);
     Ok(GicDescription {
         version,
         dist: MmioWindow {

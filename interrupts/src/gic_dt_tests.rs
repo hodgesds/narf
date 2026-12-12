@@ -312,3 +312,77 @@ fn smoke_gic_dt_missing_reg() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("interrupts", smoke_gic_dt_missing_reg);
+
+fn smoke_gic_dt_translates_soc_ranges() -> TestResult {
+    // Raspberry Pi 4 (BCM2711, Linux `bcm2711.dtsi`): the GIC-400 sits at
+    // `0x40041000` on `/soc`, whose third `ranges` entry maps
+    // `0x40000000` to CPU physical `0xff800000`.
+    let mut b = Blob::new();
+    b.cells("#address-cells", &[2]).cells("#size-cells", &[1]);
+    b.begin("soc")
+        .prop("compatible", b"simple-bus\0")
+        .cells("#address-cells", &[1])
+        .cells("#size-cells", &[1])
+        .cells(
+            "ranges",
+            &[
+                0x7e00_0000,
+                0,
+                0xfe00_0000,
+                0x0180_0000,
+                0x7c00_0000,
+                0,
+                0xfc00_0000,
+                0x0200_0000,
+                0x4000_0000,
+                0,
+                0xff80_0000,
+                0x0080_0000,
+            ],
+        );
+    b.begin("interrupt-controller@40041000")
+        .prop("compatible", b"arm,gic-400\0")
+        .prop("interrupt-controller", &[])
+        .cells(
+            "reg",
+            &[
+                0x4004_1000,
+                0x1000,
+                0x4004_2000,
+                0x2000,
+                0x4004_4000,
+                0x2000,
+                0x4004_6000,
+                0x2000,
+            ],
+        )
+        .end();
+    b.end();
+    let want = Ok(GicDescription {
+        version: GicVersion::V2,
+        dist: win(0xff84_1000, 0x1000),
+        cpu: win(0xff84_2000, 0x2000),
+        redist_stride: None,
+    });
+    if detect(&b.finish()) != want {
+        return TestResult::Fail("BCM2711 GIC-400 not translated through /soc ranges");
+    }
+
+    // An ancestor without `ranges` cannot be translated; the bus address
+    // is kept, as before translation support.
+    let mut b = virt_root();
+    b.begin("bus")
+        .cells("#address-cells", &[1])
+        .cells("#size-cells", &[1]);
+    b.begin("intc@1000")
+        .prop("compatible", b"arm,gic-400\0")
+        .cells("reg", &[0x1000, 0x1000, 0x2000, 0x2000])
+        .end();
+    b.end();
+    match detect(&b.finish()) {
+        Ok(d) if d.dist == win(0x1000, 0x1000) && d.cpu == win(0x2000, 0x2000) => {}
+        _ => return TestResult::Fail("untranslatable GIC must fall back to the bus address"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("interrupts", smoke_gic_dt_translates_soc_ranges);
