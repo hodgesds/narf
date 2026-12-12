@@ -110,6 +110,19 @@ pub(super) const ENTRIES: &[Entry] = &[
         visible: || true,
     },
     Entry {
+        name: "kvm",
+        file_type: FileType::Special,
+        file: || {
+            if crate::devfs_kvm::backend_present() {
+                Some(Arc::new(crate::devfs_kvm::KvmFile::system()))
+            } else {
+                None
+            }
+        },
+        directory: || None,
+        visible: || crate::devfs_kvm::backend_present(),
+    },
+    Entry {
         name: "random",
         file_type: FileType::Special,
         file: || Some(Arc::new(DevBlockingRandom)),

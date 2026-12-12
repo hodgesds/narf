@@ -54,17 +54,38 @@ behind a failed ioctl.
 
 ## Integration order
 
-1. #3544 merges (virt crate + dispatch).
+1. #3544 merges (virt crate + dispatch). Done.
 2. This module + `pub mod chardev;` in `virt/src/lib.rs`.
+   Done with the devfs registration slice (tracker #3436):
+   the module was orphan on main until then.
 3. fd-install primitive (above) + devfs entry + `FileOps`
    adapter in the filesystem/userspace layer; node visible
-   only with a registered backend.
+   only with a registered backend. Done in the same slice,
+   with a census correction: the fd-install primitive
+   already existed as `IoctlContext::install_file`
+   (implemented by the syscall layer for dma-buf export),
+   so no new hook was needed. The adapter is
+   `filesystem/src/devfs_kvm.rs`: node visible only when
+   `select_backend` succeeds over the SVM/VMX snapshots,
+   open gated on `CAP_SYS_ADMIN` through the filesystem
+   `caller_capable` hook, marshalling per the plans above,
+   install-failure rollback via `KvmHost::destroy_vm` /
+   `destroy_vcpu`.
 4. Minimal VMM runs the P1 payload through real syscalls.
+   Still blocked on the execution wiring below; the VMM
+   real path (#3554) fails honestly at the first unwired
+   step until then.
 
 ## Remainder
 
-fd-install hook, devfs registration, eventfd resolution for
+Vendor `VcpuBackend` wiring so `KVM_RUN` leaves the
+`NoBackend` `ENOSYS` stub (including per-VM locking: the
+adapter currently dispatches under one global host lock,
+sound only while dispatch cannot block), memslot pin
+validator holding real pins (`PinToken` carries none yet,
+so `KVM_SET_USER_MEMORY_REGION` is `ENOSYS`), frame-backed
+run area for `mmap_frames` (explicit `ENODEV` until then,
+never a private copy), eventfd resolution for
 irqfd/ioeventfd through the real fd table (hold a reference,
-not a bare fd number), HLT wait-queue sleeping in the bridge,
-memslot pin validator over `IoctlContext::pin_user_pages` +
-mmu interval notifier. Filed as the follow-up on #3546.
+not a bare fd number), HLT wait-queue sleeping in the bridge.
+Filed as the follow-up on #3546.

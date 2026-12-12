@@ -33,6 +33,7 @@ narf-efi          = { path = "../efi" }
 narf-firmware-smbios = { path = "../firmware/smbios" }
 narf-rcu          = { path = "../rcu" }
 narf-observability = { path = "../observability" }
+narf-virt          = { path = "../virt" }
 async-trait       = "0.1"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
