@@ -8,7 +8,7 @@ use super::*;
 /// Linux's waitid syscall wrapper writes a zero-result siginfo even when the
 /// internal wait returns an error. Consequently a faulting `infop` overrides
 /// EINVAL/EBADF/ECHILD/EAGAIN with EFAULT; wait4 does not have this behavior.
-fn waitid_set_error(ctx: &mut dyn TrapContext, infop: u64, errno: i64) {
+pub(super) fn waitid_set_error(ctx: &mut dyn TrapContext, infop: u64, errno: i64) {
     if infop != 0 {
         let empty = [0u8; 128];
         // SAFETY: copy_to_user validates the complete siginfo range.
@@ -127,20 +127,22 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
             let target = if id <= u32::MAX as i64 {
                 fd::with_table(current_task_id(), |t| {
                     let fd = id as u32;
-                    t.get(fd).and_then(|e| {
-                        e.ops
-                            .pidfd_target_pid()
-                            .map(|pid| (pid, t.status_flags(fd).unwrap_or(0)))
-                    })
+                    let state = crate::pidfd::state_of(&*t.get(fd)?.ops)?;
+                    Some((state, t.status_flags(fd).unwrap_or(0)))
                 })
                 .flatten()
             } else {
                 None
             };
             match target {
-                Some((p, status_flags)) => {
+                Some((state, status_flags)) => {
+                    // The child was reaped, and its number is another's now.
+                    if pidfd_task(&state).is_none() && pid_to_task_raw(state.pid).is_some() {
+                        waitid_set_error(ctx, infop, ECHILD);
+                        return;
+                    }
                     pidfd_nonblock = status_flags & fd::O_NONBLOCK != 0;
-                    p as i64
+                    state.pid as i64
                 }
                 // Bad fd, or an fd that isn't a pidfd: EBADF (Linux).
                 None => {
@@ -166,19 +168,15 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
         // Linux copies the optional rusage before siginfo for waitid. The
         // state-change has already been consumed (unless WNOWAIT), so EFAULT
         // affects only the return value, not event visibility.
-        if rusage_ptr != 0 {
-            let child_tid = pid_to_task_raw(child_pid).unwrap_or(child_pid);
-            let times = rusage_both_of_pid(child_pid);
-            if write_rusage(rusage_ptr, times, task_rss_bytes(child_tid) / 1024).is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-                return;
-            }
+        if rusage_ptr != 0 && write_rusage(rusage_ptr, &rusage_both_of_pid(child_pid)).is_err() {
+            ctx.set_return(errno_ret(EFAULT));
+            return;
         }
         if infop != 0 {
             // Report the child in the CALLER's namespace view, exactly like
             // the exit-reap arm below; the raw child_pid leaked an outer pid
             // to a containerized waiter (Linux pid_vnr on wo_stat).
-            let si = encode_waitid_siginfo(report_pid_to(parent, child_pid) as i64, status);
+            let si = encode_waitid_siginfo(parent, child_pid, status);
             // SAFETY: `infop` non-zero; copy_to_user range-validates the write.
             if unsafe { copy_to_user(infop, &si) }.is_err() {
                 ctx.set_return(errno_ret(EFAULT));
@@ -197,28 +195,23 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
     if let Some(entry) = reaped {
         let child_pid = entry.child_pid;
         let status = entry.status;
-        // WNOWAIT reads but does not consume the saved usage. A real reap
-        // charges the parent and removes the snapshot even if a later user
-        // copy faults, matching Linux's consume-before-copy ordering.
-        let (times, kb) = if peek {
-            let child_tid = pid_to_task_raw(child_pid).unwrap_or(child_pid);
-            (
-                rusage_both_of_pid(child_pid),
-                peek_exit_rusage(child_pid).unwrap_or_else(|| task_rss_bytes(child_tid) / 1024),
-            )
+        // WNOWAIT only reads the usage. A real reap charges the parent even
+        // if a later user copy faults, matching Linux's consume-before-copy
+        // ordering.
+        let rusage = if peek {
+            rusage_both_of_pid(child_pid)
         } else {
-            let times = account_reaped_child(parent, child_pid);
-            (times, take_exit_rusage(child_pid).unwrap_or(0))
+            account_reaped_child(parent, child_pid)
         };
         let mut copy_errno = None;
         if rusage_ptr != 0 {
-            if let Err(errno) = write_rusage(rusage_ptr, times, kb) {
+            if let Err(errno) = write_rusage(rusage_ptr, &rusage) {
                 copy_errno = Some(errno);
             }
         }
         if copy_errno.is_none() && infop != 0 {
             // Report the child in the caller's namespace view (si_pid).
-            let si = encode_waitid_siginfo(report_pid_to(parent, child_pid) as i64, status);
+            let si = encode_waitid_siginfo(parent, child_pid, WaitStatus::exited(status));
             // SAFETY: `infop` is the user `siginfo_t*` (non-zero); copy_to_user
             // range-validates the 128-byte write.
             if let Err(errno) = unsafe { copy_to_user(infop, &si) } {
@@ -262,7 +255,7 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
     // re-float the task after a wake that can never come — the strand is
     // unbounded, and invisible to the park-check heuristic because that path
     // does not tick `dbg_park_checks` either.
-    if !has_living_child(&parents, want_pid, want_pgid, options) {
+    if no_child_left(&parents, want_pid, want_pgid, options) {
         waitid_set_error(ctx, infop, ECHILD);
         return;
     }

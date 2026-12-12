@@ -4168,6 +4168,56 @@ impl ExecImage {
     }
 }
 
+/// The tracer's reports of an exec (`ptrace_report_exec`) for the running
+/// thread, which is about to start the new image at `entry` on the stack
+/// `sp`: the context it trapped through takes the registers `start_thread`
+/// gives the image, the reports show them, and what the tracer leaves in them
+/// is kept in the thread's saved state for the jump into the image. False if
+/// the context has no user frame to take them, and nothing was reported.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn report_exec_with_image(ctx: &mut dyn TrapContext, entry: u64, sp: u64, old_tid: u64) -> bool {
+    let mut state = narf_scheduler::UserState::default();
+    #[cfg(target_arch = "x86_64")]
+    {
+        // `start_thread_common`: the flags are X86_EFLAGS_IF, every other
+        // register 0.
+        state.rip = entry;
+        state.rsp = sp;
+        state.rflags = 0x202;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        state.pc = entry;
+        state.sp = sp;
+        state.spsr = narf_arch::aarch64::user_mode::USER_SPSR;
+    }
+    state.valid = 1;
+    // SAFETY: a whole, initialised `UserState` of this arch.
+    if !unsafe { ctx.load_user_state(core::ptr::addr_of!(state).cast()) } {
+        return false;
+    }
+    crate::ptrace::ptrace_report_exec(ctx, old_tid);
+    let task = current_task_id();
+    crate::user_task::with_user_task_ctx(task, |uctx| {
+        // SAFETY: the running thread's own context; `state` is a whole
+        // `UserState`.
+        unsafe { ctx.save_user_state(uctx.state.get() as *mut u8) }
+    })
+    .unwrap_or(false)
+}
+
+/// Test-only: [`report_exec_with_image`] for the running thread.
+#[doc(hidden)]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn __test_report_exec_with_image(
+    ctx: &mut dyn TrapContext,
+    entry: u64,
+    sp: u64,
+    old_tid: u64,
+) -> bool {
+    report_exec_with_image(ctx, entry, sp, old_tid)
+}
+
 /// The second half of execve, from `begin_new_exec` on: replace the program of
 /// the process whose only thread is `task`, the current task. With per-task
 /// kernel stacks this ends in the new image and does not return.
@@ -4185,6 +4235,14 @@ pub(crate) fn exec_commit(
         old_tid,
         new_task,
     } = image.unbox();
+    // `begin_new_exec`: syscall user dispatch does not outlive the program.
+    crate::sud::release_task(task);
+    // `flush_thread` → `flush_ptrace_hw_breakpoint`: nor do its hardware
+    // breakpoints.
+    #[cfg(target_arch = "x86_64")]
+    crate::ptrace::debugreg::flush_current(task);
+    #[cfg(not(target_arch = "x86_64"))]
+    crate::ptrace::hwdebug::flush_current(task);
     let argv_refs: alloc::vec::Vec<&str> = cur_argv.iter().map(|s| s.as_str()).collect();
     if new_task {
         if let Some(uctx) = crate::user_task::current_user_task() {
@@ -4255,16 +4313,12 @@ pub(crate) fn exec_commit(
     set_proc_exe_image(task, &cur_path, exe);
     set_proc_image_mappings(task, &new_proc.loaded_mappings, &cur_path);
 
-    // Tell the tracer the exec happened — the exec report AND the execve
-    // syscall-exit stop, in whichever order this tracer's options ask for.
-    // Placed after the point of no return and before the jump into the new
-    // image, matching where Linux's own reports sit. See `ptrace_report_exec`.
-    crate::ptrace::ptrace_report_exec(ctx, old_tid);
-
 
     // Step 5: swap the scheduler slot's AS Arc. Without this the
     // poll path's later activate() would still target the old AS
     // until the future's process.address_space update lands.
+    note_peak_memory(task);
+    crate::task::with_task_local(task, |t| t.numa.exec());
     let prev_slot_as = if new_task {
         narf_scheduler::adopt_address_space(
             narf_scheduler::TaskId(task),
@@ -4318,6 +4372,7 @@ pub(crate) fn exec_commit(
         drop(cur_path);
         narf_lib::sync::without_interrupts(|| {
             let _ = new_as.activate();
+            crate::perf_event::exec_mm_switched();
         // Publish the new CR3 so a later preempt/park resume re-activates the
         // post-execve AS (not the pre-execve one) — see set_current_user_cr3.
         #[cfg(target_arch = "x86_64")]
@@ -4401,9 +4456,32 @@ pub(crate) fn exec_commit(
         // (`/proc/narf/mm_orphans`).
         #[cfg(target_arch = "x86_64")]
         narf_scheduler::stackful::note_abandoned_stack();
+        // Tell the tracer the exec happened — the exec report AND the execve
+        // syscall-exit stop, in whichever order this tracer's options ask
+        // for — once the new image is in place, with its registers
+        // (`start_thread` comes before both on Linux), and start it with what
+        // the tracer left in them.
+        let traced = crate::ptrace::is_traced(task) && report_exec_with_image(ctx, entry, rsp, old_tid);
         let top = narf_scheduler::stackful::current_stackful_stack_top();
         // This jump skips the syscall return path and its CPU-time hook.
         narf_scheduler::cputime::user_enter();
+        if traced {
+            if let Some(uctx) = crate::user_task::current_user_task() {
+                // SAFETY: the task's own context, which holds the registers
+                // its tracer left; not on the stack the jump resets.
+                let state = unsafe { (*uctx).state.get() as *const narf_scheduler::UserState };
+                #[cfg(target_arch = "x86_64")]
+                if ia32 {
+                    // SAFETY: as below, in compatibility mode.
+                    unsafe {
+                        narf_arch::x86_64::user_mode::enter_user_mode_compat_resume_at_top(state, top)
+                    };
+                }
+                // SAFETY: new AS active; the state is the new image's, as the
+                // tracer left it; resets the kernel stack to this task's top.
+                unsafe { narf_scheduler::enter_user_mode_resume_at_top(state, top) };
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         if ia32 {
             // SAFETY: as below; the loader mapped entry/rsp below 4 GiB. CS =
@@ -4417,6 +4495,9 @@ pub(crate) fn exec_commit(
         // exception stack to this task's top and enters the new image.
         unsafe { narf_scheduler::enter_user_mode_at_top(entry, rsp, top) };
     }
+
+    // Tell the tracer the exec happened (see the own-stack path above).
+    crate::ptrace::ptrace_report_exec(ctx, old_tid);
 
     // Step 6: package the new image into an ExecRequest and
     // publish via the calling task's UserTaskCtx so the polling
@@ -7763,12 +7844,11 @@ pub(crate) fn __test_signal_hint_clear(task: u64) {
 }
 
 /// The return-to-user gate on `uctx`: false only when no signal, shared-set
-/// selection or group stop can need this thread's attention.
+/// selection, stop or trap can need this thread's attention. Whoever makes a
+/// stop or trap pending sets the hint (`crate::jobctl`).
 #[inline]
 fn signal_return_needs_work(uctx: &crate::user_task::UserTaskCtx) -> bool {
-    uctx.sigpending.load(Ordering::Acquire)
-        || uctx.signal_delivery_notified.load(Ordering::Acquire)
-        || group_stops_active()
+    uctx.sigpending.load(Ordering::Acquire) || uctx.signal_delivery_notified.load(Ordering::Acquire)
 }
 
 #[cfg(feature = "kernel-test")]
@@ -7813,12 +7893,13 @@ pub fn __test_signal_bucket_index(task: u64) -> usize {
 //
 // These accessors are what the syscall and /proc layers read:
 //
-// * `thread_cpu_times`  — RUSAGE_THREAD, CLOCK_THREAD_CPUTIME_ID,
-//   `/proc/<pid>/task/<tid>/stat`;
-// * `process_cpu_times` — RUSAGE_SELF, times(), CLOCK_PROCESS_CPUTIME_ID,
-//   `/proc/<pid>/stat` (Linux `thread_group_cputime_adjusted`);
-// * `children_cpu_times` — RUSAGE_CHILDREN, tms_cutime/cstime,
-//   `/proc/<pid>/stat` cutime/cstime;
+// * `thread_cpu_times` — CLOCK_THREAD_CPUTIME_ID;
+// * `process_cpu_times` — times(), CLOCK_PROCESS_CPUTIME_ID (Linux
+//   `thread_group_cputime_adjusted`);
+// * `children_cpu_times` — tms_cutime/cstime;
+// * `rusage_of_*` — getrusage and wait4, with the switches, faults, block
+//   I/O and peak memory;
+// * `proc_stat_usage` — `/proc/<pid>/stat` and `/proc/<pid>/task/<tid>/stat`;
 // * `account_reaped_child` — the `wait_task_zombie` fold.
 
 /// Task creation timestamp (monotonic ns) — /proc/[pid]/stat field 22
@@ -7862,11 +7943,107 @@ pub fn children_cpu_times(task: u64) -> narf_scheduler::TaskTimes {
     crate::task::process_cputime_of(task).map_or_else(Default::default, |group| group.children())
 }
 
+/// What `struct rusage` reports, before it is laid out for the user.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rusage {
+    pub(crate) usage: crate::proc_cpu_time::Usage,
+    pub(crate) read_bytes: u64,
+    pub(crate) write_bytes: u64,
+    /// `maxrss`.
+    pub(crate) peak_pages: u64,
+}
+
+impl Rusage {
+    /// `ru_utime` and `ru_stime`.
+    pub fn times(&self) -> narf_scheduler::TaskTimes {
+        self.usage.times
+    }
+}
+
+/// `get_mm_hiwater_rss` of the address space `task` has now, 0 for none.
+fn peak_resident_pages(task: u64) -> u64 {
+    let space = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task)).or_else(|| {
+        (task == current_task_id())
+            .then(narf_scheduler::current_address_space)
+            .flatten()
+    });
+    space.map_or(0, |space| space.memory_stats().peak_resident_pages)
+}
+
+/// `getrusage(RUSAGE_THREAD)`.
+fn rusage_of_thread(task: u64) -> Rusage {
+    let Some(thread) = crate::task::task_get(task) else {
+        return Rusage::default();
+    };
+    let (read_bytes, write_bytes) = thread.storage_io.bytes();
+    let (_, peak) = thread.process_cputime.group_usage();
+    Rusage {
+        usage: crate::proc_cpu_time::Usage::of_thread(&thread.cputime),
+        read_bytes,
+        write_bytes,
+        peak_pages: peak.max(peak_resident_pages(task)),
+    }
+}
+
+/// `getrusage(RUSAGE_SELF)` of the process `task` belongs to.
+fn rusage_of_process(task: u64) -> Rusage {
+    let Some(thread) = crate::task::task_get(task) else {
+        return Rusage::default();
+    };
+    let (read_bytes, write_bytes) = thread.io_group.storage.bytes();
+    let (usage, peak) = thread.process_cputime.group_usage();
+    Rusage {
+        usage,
+        read_bytes,
+        write_bytes,
+        peak_pages: peak.max(peak_resident_pages(task)),
+    }
+}
+
+/// `getrusage(RUSAGE_CHILDREN)` of the process `task` belongs to.
+fn rusage_of_children(task: u64) -> Rusage {
+    let Some(thread) = crate::task::task_get(task) else {
+        return Rusage::default();
+    };
+    let io = thread.io_group.children();
+    let (usage, peak_pages) = thread.process_cputime.children_usage();
+    Rusage {
+        usage,
+        read_bytes: io.read_bytes,
+        write_bytes: io.write_bytes,
+        peak_pages,
+    }
+}
+
 /// `RUSAGE_BOTH` of the process whose visible pid is `pid`: its group plus
 /// its reaped children — what `wait4` reports for it.
-fn rusage_both_of_pid(pid: u64) -> narf_scheduler::TaskTimes {
-    let tid = pid_to_task_raw(pid).unwrap_or(pid);
-    crate::task::process_cputime_of(tid).map_or_else(Default::default, |group| group.both())
+fn rusage_both_of_pid(pid: u64) -> Rusage {
+    let Some(thread) = leader_of_pid(pid) else {
+        return Rusage::default();
+    };
+    let io = thread.io_group.snapshot();
+    let (usage, peak) = thread.process_cputime.both_usage();
+    Rusage {
+        usage,
+        read_bytes: io.read_bytes,
+        write_bytes: io.write_bytes,
+        peak_pages: peak.max(peak_resident_pages(thread.tid)),
+    }
+}
+
+/// The task, perhaps a zombie, of the process whose visible pid is `pid`. Fork
+/// mints the two numbers separately. One without a pid of its own goes by its
+/// TaskId.
+fn leader_of_pid(pid: u64) -> Option<Arc<crate::task::Task>> {
+    crate::task::task_get(pid_to_task_raw(pid).unwrap_or(pid))
+}
+
+/// `task`'s process gives up its address space, whose peak counts for the
+/// process from then on (`setmax_mm_hiwater_rss(&sig->maxrss, mm)`).
+pub(crate) fn note_peak_memory(task: u64) {
+    if let Some(group) = crate::task::process_cputime_of(task) {
+        group.leave_address_space(peak_resident_pages(task));
+    }
 }
 
 /// Timer-trap-safe `(user_ns, kernel_ns)` for `task`. `None` on lock
@@ -7911,52 +8088,6 @@ pub fn __test_reset_children_times_for(task: u64) {
     }
 }
 
-// Exit-time rusage snapshot: `vm_kb` captured in the DYING task's own
-// context — the only point where its address space is still resolvable
-// (`current_address_space`); by reap time the scheduler slot that owned the
-// AS Arc is long dropped, so a reap-time `task_rss_bytes(child)` reads 0.
-// CPU time needs no snapshot: the zombie leader's `Task` keeps its thread
-// group's `ProcessCputime` until the reap reads it. Consumed (removed) at
-// reap by both the synchronous wait4 path and `finish_wait_child`; an orphan
-// that is never reaped leaks one small entry, same lifetime class as its
-// PENDING_EXITS record.
-static EXIT_RUSAGE: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u64>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Open the dying process's exit-rusage row for its parent's wait4. MUST run
-/// in the exiting task's own trap context. Keyed by the VISIBLE pid — the
-/// key wait4 reaps with. A CLONE_THREAD sibling's exit finds the row open
-/// and leaves it; the RSS half is filled ONCE, at the group-dead transition,
-/// while the final thread's address space is still alive.
-pub(crate) fn record_exit_rusage(_tid: u64, pid: u64) {
-    let mut g = EXIT_RUSAGE.lock();
-    g.get_or_insert_with(BTreeMap::new).entry(pid).or_insert(0);
-}
-
-/// Fill in the vm_kb of the exit-rusage snapshot for `pid` — called exactly
-/// once per process, on the group-dead transition inside
-/// `notify_task_exited`, while the last thread's address space is still
-/// resolvable.
-pub(crate) fn finalize_exit_rusage_vm(pid: u64, tid: u64) {
-    let vm_kb = task_rss_bytes(tid) / 1024;
-    let mut g = EXIT_RUSAGE.lock();
-    if let Some(e) = g.get_or_insert_with(BTreeMap::new).get_mut(&pid) {
-        *e = vm_kb;
-    }
-}
-
-fn take_exit_rusage(tid: u64) -> Option<u64> {
-    let mut g = EXIT_RUSAGE.lock();
-    g.as_mut().and_then(|m| m.remove(&tid))
-}
-
-fn peek_exit_rusage(tid: u64) -> Option<u64> {
-    EXIT_RUSAGE
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&tid).copied())
-}
-
 // Compatibility fallback for synthetic/non-executor waiters. Real tasks keep
 // this pointer in `UserTaskCtx` beside the other in-flight wait arguments,
 // avoiding one global ordered-map insert/remove on every blocking wait.
@@ -7992,73 +8123,67 @@ fn take_wait_rusage_ptr(parent: u64) -> u64 {
 }
 
 /// Reaping `child` (a visible pid) from the waiting task `parent` (a
-/// TaskId): Linux `wait_task_zombie` adds the child's thread-group times plus
-/// its own reaped-children totals to the parent's `cutime`/`cstime`. Returns
-/// that `RUSAGE_BOTH` sum for wait4/waitid's `struct rusage`. Call before the
-/// child's task is released.
-pub fn account_reaped_child(parent: u64, child: u64) -> narf_scheduler::TaskTimes {
-    // `child` is the VISIBLE pid (wait4's reap key); the CPU state hangs off
-    // the zombie leader's Task, found by TaskId. Fork mints the two
-    // separately, so translate first, like proc_task_info does.
+/// TaskId): Linux `wait_task_zombie` adds what the child's thread group used,
+/// and what its own reaped children did, to what the parent's children used.
+/// Returns that `RUSAGE_BOTH` sum for wait4/waitid's `struct rusage`. Call
+/// before the child's task is released.
+pub fn account_reaped_child(parent: u64, child: u64) -> Rusage {
     let both = rusage_both_of_pid(child);
-    if let (Some(parent), Some(child)) = (
-        crate::task::task_get(parent),
-        pid_to_task_raw(child).and_then(crate::task::task_get),
-    ) {
-        // wait_task_zombie folds the whole reaped group into the waiter's
-        // process-wide I/O, including I/O it inherited from reaped children.
-        if !Arc::ptr_eq(&parent.io_group, &child.io_group) {
-            parent.io_group.add_reaped_child(child.io_group.snapshot());
-        }
+    // `EXIT_TRACE`: a tracer took note of the exit, and the child's parent
+    // still has to reap it.
+    if HANDED_BACK.lock().contains_key(&child) {
+        return both;
     }
-    if let Some(group) = crate::task::process_cputime_of(parent) {
-        group.add_children(both);
+    let (Some(parent), Some(child)) = (crate::task::task_get(parent), leader_of_pid(child)) else {
+        return both;
+    };
+    if !Arc::ptr_eq(&parent.io_group, &child.io_group) {
+        parent.io_group.add_reaped_child(child.io_group.snapshot());
+        parent
+            .process_cputime
+            .add_children((both.usage, both.peak_pages));
     }
     both
 }
 
-/// Write a glibc `struct rusage` (18 i64s = 144 bytes) into user memory with
-/// `ru_utime`/`ru_stime` from `times` and `ru_maxrss` from `maxrss_kb`, every
-/// other field zero. Linux reports a failed wait4/waitid rusage copy as
-/// `EFAULT` after consuming the wait event, so callers must propagate this
-/// result rather than treating it as best-effort.
-fn write_rusage(out_ptr: u64, times: narf_scheduler::TaskTimes, maxrss_kb: u64) -> Result<(), u64> {
+/// Write a glibc `struct rusage` (18 i64s = 144 bytes) into user memory. The
+/// fields that Linux does not maintain are zero. Linux reports a failed
+/// wait4/waitid rusage copy as `EFAULT` after consuming the wait event, so
+/// callers must propagate this result rather than treating it as best-effort.
+fn write_rusage(out_ptr: u64, rusage: &Rusage) -> Result<(), u64> {
+    let usage = &rusage.usage;
+    let seconds = |ns: u64| ns / 1_000_000_000;
+    let microseconds = |ns: u64| ns % 1_000_000_000 / 1_000;
+    let words: [u64; RUSAGE_TOTAL_I64S] = [
+        seconds(usage.times.utime_ns),
+        microseconds(usage.times.utime_ns),
+        seconds(usage.times.stime_ns),
+        microseconds(usage.times.stime_ns),
+        // ru_maxrss, in KiB.
+        rusage.peak_pages * 4,
+        0, // ru_ixrss
+        0, // ru_idrss
+        0, // ru_isrss
+        usage.minor_faults,
+        usage.major_faults,
+        0, // ru_nswap
+        // ru_inblock, ru_oublock: in sectors (`task_io_get_inblock`).
+        rusage.read_bytes >> 9,
+        rusage.write_bytes >> 9,
+        0, // ru_msgsnd
+        0, // ru_msgrcv
+        0, // ru_nsignals
+        usage.voluntary_switches,
+        usage.involuntary_switches,
+    ];
     let mut kbuf = [0u8; RUSAGE_TOTAL_I64S * 8];
-    let timeval = |ns: u64| {
-        (
-            (ns / 1_000_000_000) as i64,
-            ((ns % 1_000_000_000) / 1_000) as i64,
-        )
-    };
-    let (usec_s, usec_us) = timeval(times.utime_ns);
-    let (ssec_s, ssec_us) = timeval(times.stime_ns);
-    kbuf[..8].copy_from_slice(&usec_s.to_ne_bytes()); // ru_utime.tv_sec
-    kbuf[8..16].copy_from_slice(&usec_us.to_ne_bytes()); // ru_utime.tv_usec
-    kbuf[16..24].copy_from_slice(&ssec_s.to_ne_bytes()); // ru_stime.tv_sec
-    kbuf[24..32].copy_from_slice(&ssec_us.to_ne_bytes()); // ru_stime.tv_usec
-    kbuf[32..40].copy_from_slice(&(maxrss_kb as i64).to_ne_bytes()); // ru_maxrss (KB)
+    for (bytes, word) in kbuf.chunks_exact_mut(8).zip(words) {
+        bytes.copy_from_slice(&word.to_ne_bytes());
+    }
     // SAFETY: `out_ptr` is the user `struct rusage` pointer (non-zero,
     // checked by the caller); copy_to_user range-validates and SMAP-brackets
     // the 144-byte write.
     unsafe { copy_to_user(out_ptr, &kbuf) }
-}
-
-/// Current resident bytes of `pid`'s address space — the `ru_maxrss` source.
-/// NARF does not yet retain a peak-RSS watermark, but the maintained resident
-/// page counter matches Linux's RSS units and is O(1); mapped virtual span is
-/// neither resident nor a valid approximation for `ru_maxrss`.
-fn task_rss_bytes(pid: u64) -> u64 {
-    let as_arc = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(pid)).or_else(|| {
-        if pid == current_task_id() {
-            narf_scheduler::current_address_space()
-        } else {
-            None
-        }
-    });
-    match as_arc {
-        Some(a) => a.memory_stats().resident_pages.saturating_mul(4096),
-        None => 0,
-    }
 }
 
 /// Queued-siginfo payloads for signals raised via rt_sigqueueinfo /
@@ -8088,6 +8213,7 @@ pub struct QueuedSiginfo {
     pub(crate) value: u64,
     /// `si_pid`, or a timer's `si_tid`.
     pub(crate) pid: u32,
+    pub(crate) uid: u32,
     pub(crate) extra: SiginfoExtra,
 }
 
@@ -8101,6 +8227,10 @@ pub(crate) enum SiginfoExtra {
     PollBand(u32),
     /// `si_overrun` of a POSIX timer's signal.
     TimerOverrun(u32),
+    /// The whole `kernel_siginfo` of a signal put back with the siginfo it
+    /// had (`send_signal_locked` of a siginfo from `ptrace_signal`), whatever
+    /// its layout.
+    Raw([u8; 48]),
 }
 
 impl QueuedSiginfo {
@@ -8109,8 +8239,24 @@ impl QueuedSiginfo {
             code,
             value,
             pid,
+            uid: 0,
             extra: SiginfoExtra::None,
         }
+    }
+
+    /// With the real user id of `task`, as the thread `to` sees it.
+    pub(crate) fn with_user_of(self, task: u64, to: u64) -> Self {
+        let uid = uid_to_user(to, read_uidgid(task).uid);
+        Self { uid, ..self }
+    }
+
+    fn sender_with(to: u64, code: i32) -> Self {
+        Self::from_task(current_task_id(), to, code)
+    }
+
+    fn from_task(task: u64, to: u64, code: i32) -> Self {
+        let pid = task_to_pid_raw(task).unwrap_or(task);
+        Self::generic(code, 0, report_pid_to(to, pid) as u32).with_user_of(task, to)
     }
 
     const fn sigpoll(code: i32, fd: i32, band: u32) -> Self {
@@ -8118,6 +8264,7 @@ impl QueuedSiginfo {
             code,
             value: fd as u32 as u64,
             pid: 0,
+            uid: 0,
             extra: SiginfoExtra::PollBand(band),
         }
     }
@@ -8128,6 +8275,7 @@ impl QueuedSiginfo {
             code: -2,
             value,
             pid: id,
+            uid: 0,
             extra: SiginfoExtra::TimerOverrun(overrun),
         }
     }
@@ -8144,11 +8292,22 @@ impl QueuedSiginfo {
     }
 
     /// `signum` with this siginfo, for the encoders that every way of taking a
-    /// signal shares. `None` is a signal sent without any: SI_USER.
+    /// signal shares. `None` is the signal of an interval timer, which cannot
+    /// queue one in its interrupt: SI_KERNEL, as `SEND_SIG_PRIV`.
     pub(crate) fn delivery(signum: u32, info: Option<Self>) -> SigDeliveryParams {
-        let info = info.unwrap_or(Self::generic(SI_USER, 0, 0));
+        let info = info.unwrap_or(Self::generic(SI_KERNEL, 0, 0));
+        if let SiginfoExtra::Raw(raw) = info.extra {
+            let mut params = SigDeliveryParams {
+                signum,
+                ..SigDeliveryParams::default()
+            };
+            let mut bytes = [0u8; 128];
+            bytes[..48].copy_from_slice(&raw);
+            params.set_siginfo_bytes(&bytes);
+            return params;
+        }
         let (si_pid, si_addr) = match info.extra {
-            SiginfoExtra::None => (info.pid, 0),
+            SiginfoExtra::None | SiginfoExtra::Raw(_) => (info.pid, 0),
             // The encoders take the band from `si_addr`.
             SiginfoExtra::PollBand(band) => (band, u64::from(band)),
             SiginfoExtra::TimerOverrun(overrun) => (info.pid, u64::from(overrun)),
@@ -8158,22 +8317,56 @@ impl QueuedSiginfo {
             si_code: info.code,
             si_value: info.value,
             si_pid,
+            si_uid: info.uid,
             si_addr,
             ..SigDeliveryParams::default()
         }
     }
 }
 /// What a sigwait consume yields: the delivered signum plus its queued payload
-/// (`None` = a bit set with no siginfo, i.e. a kill(2)-style SI_USER signal).
+/// (`None` = a bit set with no siginfo, by an interval timer).
 type SigwaitTaken = (u32, Option<QueuedSiginfo>);
-/// Each siginfo with its place in the order the set's signals were queued
-/// ([`PendingQueue::next_place`]).
-type SigqueueMap = BTreeMap<(u64, u32), alloc::collections::VecDeque<(u64, QueuedSiginfo)>>;
+/// A siginfo that waits to be taken with its signal (`struct sigqueue`).
+#[derive(Debug)]
+struct QueueEntry {
+    /// In the order in which the set's signals were queued
+    /// ([`PendingQueue::next_place`]).
+    place: u64,
+    info: QueuedSiginfo,
+    /// What it costs the user it was sent to. One that a tracer handed back
+    /// costs nothing, and neither does one that is `lost`.
+    _charge: Option<crate::ucounts::Charge>,
+    /// The user had no room for the siginfo. This stands for it until there is
+    /// one to take with the signal.
+    lost: bool,
+}
+
+type SigqueueMap = BTreeMap<(u64, u32), alloc::collections::VecDeque<QueueEntry>>;
+
+/// What became of a signal that was sent (`__send_signal_locked`).
+enum Sent {
+    /// It was pending already, and is not queued twice (`legacy_queue`).
+    Pending,
+    Raised {
+        /// Siginfos that wait in the set now.
+        depth: usize,
+        /// Nothing was pending in it before.
+        was_empty: bool,
+    },
+    /// The user has too much queued, and it is a signal that must not go without
+    /// its siginfo.
+    Full,
+}
 const SIGQUEUE_BUCKETS: usize = 64;
 
 #[repr(align(64))]
 struct SigqueueBucket {
     values: narf_lib::sync::IrqSafeSpinLock<Option<SigqueueMap>>,
+    /// What a signal raised without a siginfo from a timer interrupt costs its
+    /// user, while it is pending (`sigqueue_alloc` of a `SEND_SIG_PRIV` signal),
+    /// by pending set and signal. A row is made when a timer is set, so that the
+    /// interrupt allocates nothing. Taken with `values` held.
+    bare: narf_lib::sync::IrqSafeSpinLock<BTreeMap<(u64, u32), Option<crate::ucounts::Charge>>>,
     /// Changes under the lock.
     next_place: AtomicU64,
 }
@@ -8182,6 +8375,7 @@ impl SigqueueBucket {
     const fn new() -> Self {
         Self {
             values: narf_lib::sync::IrqSafeSpinLock::new(None),
+            bare: narf_lib::sync::IrqSafeSpinLock::new(BTreeMap::new()),
             // 0 is the front: `requeue_siginfo`.
             next_place: AtomicU64::new(1),
         }
@@ -8199,6 +8393,8 @@ fn sigqueue_bucket(task: u64) -> usize {
 fn sigqueue_clear() {
     for bucket in &SIGQUEUE_INFO {
         *bucket.values.lock() = Some(BTreeMap::new());
+        let bare = core::mem::take(&mut *bucket.bare.lock());
+        drop(bare);
     }
 }
 
@@ -8241,7 +8437,7 @@ impl PendingQueue {
     /// The place of the oldest siginfo a sender queued with `signum`.
     pub(crate) fn oldest(&self, signum: u32) -> Option<u64> {
         let queue = self.infos.as_ref()?.get(&(self.key, signum))?;
-        queue.front().map(|&(place, _)| place)
+        queue.front().map(|entry| entry.place)
     }
 
     /// How many siginfos wait in the set.
@@ -8269,25 +8465,113 @@ impl PendingQueue {
 
     pub(crate) fn clear(&self, signum: u32) {
         let _ = pending_signal_bits_update_existing(self.key, |slot| *slot &= !sig_bit(signum));
+        drop(self.take_bare(signum));
     }
 
-    /// Queue `info` and return how many the set holds now. Realtime signals
-    /// queue: `None` at the set's limit. A standard one replaces the siginfo
-    /// waiting for the same signal.
-    fn push(&mut self, signum: u32, info: QueuedSiginfo) -> Option<usize> {
-        let (key, place) = (self.key, self.next_place());
-        let map = self.infos.get_or_insert_with(BTreeMap::new);
-        // Across ALL of the set's signals: the per-process pending budget, like
-        // Linux's ucounts sigpending charge.
-        let queued: usize = map.range((key, 0)..=(key, 64)).map(|(_, q)| q.len()).sum();
-        if signum >= SIGRT_QUEUE_MIN && queued >= SIGQUEUE_MAX_PER_TASK {
-            return None;
+    /// Make room for the charge of `signum` raised from a timer interrupt
+    /// ([`Self::raise_bare`]).
+    pub(crate) fn reserve_bare(&self, signum: u32) {
+        let bucket = &SIGQUEUE_INFO[sigqueue_bucket(self.key)];
+        bucket.bare.lock().entry((self.key, signum)).or_insert(None);
+    }
+
+    /// [`Self::raise`] from a timer interrupt for a thread of `user`: unless it
+    /// is pending already, the signal counts for that user (`SigQ`) until it is
+    /// taken or discarded. Never allocates and never drops a reference.
+    pub(crate) fn raise_bare(
+        &self,
+        signum: u32,
+        user: impl FnOnce() -> Option<crate::ucounts::Ucounts>,
+    ) -> Option<bool> {
+        let (was_empty, was_set) = pending_signal_bits_update_existing(self.key, |slot| {
+            let was = *slot;
+            *slot |= sig_bit(signum);
+            (was == 0, was & sig_bit(signum) != 0)
+        })?;
+        if !was_set {
+            let bucket = &SIGQUEUE_INFO[sigqueue_bucket(self.key)];
+            let mut bare = bucket.bare.lock();
+            if let Some(slot @ None) = bare.get_mut(&(self.key, signum)) {
+                // The limit does not hold for the kernel's own signals.
+                *slot = user().and_then(|user| user.charge(crate::ucounts::Counted::Signals, None));
+            }
         }
-        let queue = map.entry((key, signum)).or_default();
-        let replaced = if signum < SIGRT_QUEUE_MIN { queue.len() } else { 0 };
-        queue.drain(..replaced);
-        queue.push_back((place, info));
-        Some(queued + 1 - replaced)
+        Some(was_empty)
+    }
+
+    /// The charge of a pending `signum` that was raised bare, which is taken now
+    /// or discarded.
+    #[must_use]
+    fn take_bare(&self, signum: u32) -> Option<crate::ucounts::Charge> {
+        let bucket = &SIGQUEUE_INFO[sigqueue_bucket(self.key)];
+        let mut bare = bucket.bare.lock();
+        bare.get_mut(&(self.key, signum)).and_then(Option::take)
+    }
+
+    /// `__send_signal_locked` from `legacy_queue` on: queue `info`, unless
+    /// `signum` is a standard signal that is pending already, and set the
+    /// pending bit. The bit and the siginfo change under one lock, so whoever
+    /// takes signals never sees one without the other.
+    ///
+    /// `user` is the one that the receiver belongs to and `limit` the receiver's
+    /// RLIMIT_SIGPENDING. A signal that finds no room is sent without its
+    /// siginfo, except a realtime signal that did not come from kill(2).
+    fn send(
+        &mut self,
+        signum: u32,
+        info: QueuedSiginfo,
+        from_kernel: bool,
+        user: &crate::ucounts::Ucounts,
+        limit: u64,
+    ) -> Sent {
+        let standard = signum < SIGRT_QUEUE_MIN;
+        if standard && signum != 9 && self.is_pending(signum) {
+            return Sent::Pending;
+        }
+        // "Skip useless siginfo allocation for SIGKILL".
+        if signum != 9 {
+            let limit = (!standard || info.code < 0).then_some(limit);
+            let charge = user.charge(crate::ucounts::Counted::Signals, limit);
+            let place = self.next_place();
+            if charge.is_some() {
+                let queue = self.queue_of(signum);
+                queue.retain(|entry| !entry.lost);
+                queue.push_back(QueueEntry {
+                    place,
+                    info,
+                    _charge: charge,
+                    lost: false,
+                });
+            } else if !standard && !from_kernel && info.code != SI_USER {
+                return Sent::Full;
+            } else if !self.is_pending(signum) {
+                self.queue_of(signum).push_back(QueueEntry {
+                    place,
+                    info: QueuedSiginfo::generic(SI_USER, 0, 0),
+                    _charge: None,
+                    lost: true,
+                });
+            }
+        }
+        let was_empty = self.set_bit(signum);
+        Sent::Raised {
+            depth: self.len(),
+            was_empty,
+        }
+    }
+
+    fn queue_of(&mut self, signum: u32) -> &mut alloc::collections::VecDeque<QueueEntry> {
+        let map = self.infos.get_or_insert_with(BTreeMap::new);
+        map.entry((self.key, signum)).or_default()
+    }
+
+    /// Set the pending bit and return whether the set was empty.
+    fn set_bit(&self, signum: u32) -> bool {
+        pending_signal_bits_update_or_init(self.key, |slot| {
+            let was_empty = *slot == 0;
+            set_pending_signal_bit(slot, signum);
+            was_empty
+        })
     }
 
     fn pop(&mut self, signum: u32) -> Option<QueuedSiginfo> {
@@ -8297,8 +8581,31 @@ impl PendingQueue {
         if queue.is_empty() {
             map.remove(&(self.key, signum));
         }
-        info.map(|(_, info)| info)
+        info.map(|entry| entry.info)
     }
+}
+
+/// `sig_get_ucounts` for a signal that `task` will get: `None` if its user has
+/// RLIMIT_SIGPENDING of them.
+pub(crate) fn charge_signal(task: u64) -> Option<crate::ucounts::Charge> {
+    let limit = read_rlimit(task, RLIMIT_SIGPENDING).map_or(RLIM_INFINITY, |limit| limit.cur);
+    let user = crate::cred::read(task, |cred| cred.ucounts.clone());
+    user.charge(crate::ucounts::Counted::Signals, Some(limit))
+}
+
+/// Send `signum` to pending set `key` for the thread `target`, which may be
+/// any of a process for its shared set.
+fn send_signal(key: u64, target: u64, signum: u32, info: GroupSigInfo) -> Sent {
+    let from_kernel = matches!(info, GroupSigInfo::Kernel);
+    let info = match info {
+        GroupSigInfo::Kernel => QueuedSiginfo::generic(SI_KERNEL, 0, 0),
+        GroupSigInfo::Sender(code) => QueuedSiginfo::sender_with(target, code),
+        GroupSigInfo::Queued(info) => info,
+    };
+    // Looked up without the set's lock. The charge itself is made under it.
+    let user = crate::cred::read(target, |cred| cred.ucounts.clone());
+    let limit = read_rlimit(target, RLIMIT_SIGPENDING).map_or(RLIM_INFINITY, |limit| limit.cur);
+    PendingQueue::lock(key).send(signum, info, from_kernel, &user, limit)
 }
 
 /// Move `from`'s private pending signals to `to`, which has none: they are the
@@ -8309,9 +8616,8 @@ pub(crate) fn exec_move_private_pending(from: u64, to: u64) {
         let bits = signal_bits_get(&SIGNAL_PENDING, from);
         let mut infos = alloc::vec::Vec::new();
         for signum in 1..=64 {
-            while let Some(info) = queue.pop(signum) {
-                infos.push((signum, info));
-            }
+            let waiting = queue.infos.as_mut().and_then(|map| map.remove(&(from, signum)));
+            infos.extend(waiting.map(|waiting| (signum, waiting)));
             queue.clear(signum);
         }
         (bits, infos)
@@ -8323,8 +8629,11 @@ pub(crate) fn exec_move_private_pending(from: u64, to: u64) {
     // locked. Nobody else takes from either: `from` does not return to user
     // mode, and `to` waits for it to be gone.
     let mut queue = PendingQueue::lock(to);
-    for (signum, info) in infos {
-        let _ = queue.push(signum, info);
+    for (signum, waiting) in infos {
+        for mut entry in waiting {
+            entry.place = queue.next_place();
+            queue.queue_of(signum).push_back(entry);
+        }
     }
     pending_signal_bits_update_or_init(to, |slot| *slot |= bits);
 }
@@ -8333,112 +8642,30 @@ pub(crate) fn exec_move_private_pending(from: u64, to: u64) {
 /// for its own use, but queueing is a property of the kernel range).
 const SIGRT_QUEUE_MIN: u32 = 32;
 
-/// Per-task cap on TOTAL queued signal payloads — the RLIMIT_SIGPENDING
-/// analogue (Linux defaults to a few thousand). Without a cap, a
-/// CPU-bound sigqueue(2) loop against a slower consumer (exactly
-/// stress-ng --sigrt's parent hammering 30 parked children) grows the
-/// kernel-heap FIFOs without bound; Linux callers already handle the
-/// EAGAIN this overflow produces.
-const SIGQUEUE_MAX_PER_TASK: usize = 4096;
-
-/// Record the `si_code` + `si_value` + sender `si_pid` carried by a
-/// queued signal. RT signals append (true queueing); standard signals
-/// replace (coalesce, latest payload wins — their pending bit collapses
-/// anyway). Returns `false` when the target's queue is at
-/// `SIGQUEUE_MAX_PER_TASK` (→ the sender surfaces -EAGAIN, Linux
-/// RLIMIT_SIGPENDING semantics); coalescing standard signals never fail.
-pub(crate) fn store_sigqueue_info(
-    task: u64,
-    signum: u32,
-    si_code: i32,
-    si_value: u64,
-    si_pid: u32,
-) -> bool {
-    store_sigqueue_info_depth(task, signum, si_code, si_value, si_pid).is_some()
-}
-
-/// Like [`store_sigqueue_info`], but returns the target's TOTAL queued-payload
-/// depth AFTER the insert (`None` when the per-task cap was already hit, i.e.
-/// the caller must surface -EAGAIN). The depth is computed from the same
-/// `range().sum()` the cap check already walks, so the sender-side
-/// back-pressure decision (see `sys_rt_sigqueueinfo`) reads it here instead of
-/// re-taking the bucket lock and re-scanning in a separate `sigqueue_depth`
-/// call — one lock round-trip per send instead of two.
-pub(crate) fn store_sigqueue_info_depth(
-    task: u64,
+/// Test hook: queue a signal with this siginfo in pending set `key` and tell
+/// nobody. Returns how many siginfos wait there, `None` if there was no room.
+#[doc(hidden)]
+pub(crate) fn __test_queue_signal(
+    key: u64,
     signum: u32,
     si_code: i32,
     si_value: u64,
     si_pid: u32,
 ) -> Option<usize> {
-    PendingQueue::lock(task).push(signum, QueuedSiginfo::generic(si_code, si_value, si_pid))
-}
-
-/// Put the siginfo of a signal its tracer handed back ahead of what was sent
-/// since: `ptrace_signal` delivers it there and then.
-pub(crate) fn requeue_siginfo(task: u64, signum: u32, info: QueuedSiginfo) {
-    let mut queue = PendingQueue::lock(task);
-    let map = queue.infos.get_or_insert_with(BTreeMap::new);
-    map.entry((task, signum)).or_default().push_front((0, info));
-}
-
-/// Atomically store `signum`'s payload for `task` AND set its
-/// `SIGNAL_PENDING` bit, holding the sigqueue bucket lock across BOTH so a
-/// concurrent sigwait consumer (which pops the payload and clears/re-arms the
-/// bit under the same bucket lock — see [`sigwait_take_locked`]) can never
-/// observe the pending bit set over an already-emptied queue.
-///
-/// Why this matters: the store and the pending-bit set live in two different
-/// sharded structures with independent locks. When they were updated in
-/// sequence (store, then a separate `raise_signal_pending`), a coalescing
-/// standard signal under a sigqueue flood could have its single slot popped by
-/// the consumer BETWEEN the store and the raise (the consumer was still awake
-/// on a prior send's bit); the trailing raise then stranded the bit over an
-/// empty queue, and the next `rt_sigtimedwait` delivered a spurious SI_USER
-/// `si_value=0` — which stress-ng --sigq reads as its termination sentinel and
-/// exits early. Linux avoids this because the whole send/dequeue runs under one
-/// `siglock`; this restores the same atomicity for the bit↔payload pair.
-///
-/// Lock order: SIGQUEUE bucket (outer) → SIGNAL_PENDING (inner). Every site
-/// that holds both nests this way; no path takes them in the reverse order.
-/// Returns `(post-insert depth, pending-was-empty)`, or `None` when the RT
-/// per-task cap is hit (caller surfaces -EAGAIN; the bit is NOT set).
-pub(crate) fn sigqueue_store_and_raise_bit(
-    task: u64,
-    signum: u32,
-    si_code: i32,
-    si_value: u64,
-    si_pid: u32,
-) -> Option<(usize, bool)> {
-    sigqueue_store_payload_and_raise_bit(
-        task,
-        signum,
-        QueuedSiginfo::generic(si_code, si_value, si_pid),
-    )
-}
-
-fn sigqueue_store_payload_and_raise_bit(
-    task: u64,
-    signum: u32,
-    payload: QueuedSiginfo,
-) -> Option<(usize, bool)> {
-    let mut queue = PendingQueue::lock(task);
-    let depth = queue.push(signum, payload)?;
-    // Set the pending bit while STILL holding the bucket lock (nested).
-    let was_empty = pending_signal_bits_update_or_init(task, |slot| {
-        let was_empty = *slot == 0;
-        set_pending_signal_bit(slot, signum);
-        was_empty
-    });
-    Some((depth, was_empty))
+    let info = QueuedSiginfo::generic(si_code, si_value, si_pid);
+    match send_signal(key, key, signum, GroupSigInfo::Queued(info)) {
+        Sent::Pending => Some(PendingQueue::lock(key).len()),
+        Sent::Raised { depth, .. } => Some(depth),
+        Sent::Full => None,
+    }
 }
 
 /// Consume one in-`set` pending signal for `task`, popping its queued payload
 /// and clearing (or re-arming, for a remaining RT instance) its pending bit —
 /// ALL under the sigqueue bucket lock, so the pop+bit-update is atomic against
-/// a racing [`sigqueue_store_and_raise_bit`]. Returns `(signum, payload)` where
-/// `payload` is `None` for a bit set with no queued siginfo (a kill(2)-style
-/// SI_USER standard signal); `None` overall when nothing in `set` is pending.
+/// a racing [`PendingQueue::send`]. Returns `(signum, payload)` where
+/// `payload` is `None` for a bit set with no queued siginfo (an interval
+/// timer's signal); `None` overall when nothing in `set` is pending.
 ///
 /// Lock order matches the sender: SIGQUEUE bucket (outer) → SIGNAL_PENDING
 /// (inner).
@@ -8464,6 +8691,10 @@ pub(crate) fn take_signal_at(key: u64, set: u64, now: Option<u64>) -> Option<Sig
         Turn::Bare => None,
         Turn::Sender => queue.pop(signum),
     };
+    let bare = match info {
+        None => queue.take_bare(signum),
+        Some(_) => None,
+    };
     // Still queued → keep the bit, so that the next wait gets the next one.
     // Under the lock, so a concurrent sender's store+set is fully ordered
     // against this.
@@ -8471,6 +8702,7 @@ pub(crate) fn take_signal_at(key: u64, set: u64, now: Option<u64>) -> Option<Sig
         queue.clear(signum);
     }
     drop(queue);
+    drop(bare);
     // After the bit was cleared: restarted before, ITIMER_REAL could expire and
     // have its new SIGALRM taken for the old one, and then nothing would restart
     // it again.
@@ -8532,6 +8764,10 @@ pub(crate) fn sigwait_should_wake(task: u64, set: u64) -> bool {
 }
 
 pub fn is_signal_pending(task_id: u64) -> bool {
+    if crate::jobctl::pending(task_id) {
+        // `signal_pending`: a stop or trap to take interrupts as a signal does.
+        return true;
+    }
     let pending = signal_pending_for_delivery(task_id);
     let mask = signal_bits_get(&SIGNAL_MASK, task_id);
     (pending & !mask) != 0
@@ -8546,18 +8782,27 @@ pub fn is_signal_pending(task_id: u64) -> bool {
 /// action. Keep `is_signal_pending` as the raw deliverability probe used by
 /// diagnostics and signal consumption; blocking waits use this filtered form.
 pub(crate) fn has_interrupting_signal(task_id: u64) -> bool {
+    if crate::jobctl::pending(task_id) {
+        // A stop or trap to take: the call is interrupted, and restarts once it
+        // is over (`signal_wake_up` from `task_set_jobctl_pending`).
+        return true;
+    }
     let pending = signal_pending_for_delivery(task_id);
     let mut deliverable = pending & !signal_mask_of(task_id);
+    if deliverable != 0 && crate::ptrace::is_traced(task_id) {
+        // Its tracer sees every signal, the ignored ones too.
+        return true;
+    }
     while deliverable != 0 {
         let signum = sig_from_bit(deliverable);
         deliverable &= !sig_bit(signum);
         let ignored = match sigaction_lookup_full(task_id, signum as usize) {
+            Some(action) if action.handler > 1 => false,
             Some(action) if action.handler == 1 => true, // SIG_IGN
-            Some(action) if action.handler == 0 => {
+            _ => {
                 default_signal_action(signum) == DefaultAction::Ignore
+                    || default_action_is_not_for(task_id, signum)
             }
-            Some(_) => false,
-            None => default_signal_action(signum) == DefaultAction::Ignore,
         };
         if !ignored {
             return true;
@@ -8847,6 +9092,19 @@ fn clear_suspend_saved_masks() {
     SUSPEND_SAVED_MASKS.store(0, Ordering::Release);
 }
 
+/// PTRACE_GETSIGMASK: the mask of `task`, or for a thread in sigsuspend, ppoll
+/// and the like the one that it goes back to (`saved_sigmask`).
+pub(crate) fn ptrace_sigmask(task: u64) -> u64 {
+    peek_suspend_saved_mask(task).unwrap_or_else(|| signal_mask_of(task))
+}
+
+/// PTRACE_SETSIGMASK: `task`'s mask is `mask` without SIGKILL and SIGSTOP, and
+/// it goes back to no other one (`clear_tsk_restore_sigmask`).
+pub(crate) fn ptrace_set_sigmask(task: u64, mask: u64) {
+    let _ = take_suspend_saved_mask(task);
+    set_signal_mask_for_task(task, mask);
+}
+
 /// Mask to place in the current thread's user signal frame. A suspended wait
 /// restores its original mask, rather than the temporary wait mask. Peek here:
 /// only a successfully installed frame consumes the suspend record.
@@ -9039,7 +9297,7 @@ fn smoke_shared_signal_selected_thread_and_consumers() -> narf_kernel_test::Test
         pending_signal_bits_update_or_init(tid, |_| {});
     }
     let alarm = sig_bit(14);
-    let _ = raise_group_signal(LEADER, 14, GroupSigInfo::None);
+    let _ = raise_group_signal(LEADER, 14, GroupSigInfo::Kernel);
     if signal_pending_of(SIBLING) & alarm == 0 {
         return TestResult::Fail("shared pending must remain visible to the sibling");
     }
@@ -9083,7 +9341,7 @@ fn smoke_shared_signal_selected_thread_and_consumers() -> narf_kernel_test::Test
         return TestResult::Fail("private pending was suppressed by shared selection");
     }
     clear_signal_pending(SIBLING, 10);
-    let _ = raise_group_signal(LEADER, 19, GroupSigInfo::None);
+    let _ = raise_group_signal(LEADER, 19, GroupSigInfo::Kernel);
     sibling.uctx.signal_delivery_notified.store(false, Ordering::Release);
     if !is_signal_pending(SIBLING) {
         return TestResult::Fail("unnotified sibling suppressed an uncatchable stop");
@@ -9143,11 +9401,6 @@ fn smoke_signal_return_gate_follows_writers() -> narf_kernel_test::TestResult {
     if __test_signal_hint(LEADER) != Some(true) {
         return TestResult::Fail("a new thread must check on its first return");
     }
-    if group_stops_active() {
-        // Another smoke left a stop assembling; the gate is conservatively
-        // open for everyone and the clear-state assertions cannot hold.
-        return TestResult::Skip("a group stop is in flight");
-    }
     quiet(LEADER);
     quiet(SIBLING);
     if needs(LEADER) || needs(SIBLING) {
@@ -9172,7 +9425,7 @@ fn smoke_signal_return_gate_follows_writers() -> narf_kernel_test::TestResult {
     clear_signal_pending(LEADER, 10);
     quiet(LEADER);
     // An ordinary shared signal opens only the selected thread's gate.
-    let _ = raise_group_signal(LEADER, 14, GroupSigInfo::None);
+    let _ = raise_group_signal(LEADER, 14, GroupSigInfo::Kernel);
     if !needs(LEADER) || needs(SIBLING) {
         return TestResult::Fail("a shared signal did not open only the selected thread");
     }
@@ -9180,17 +9433,28 @@ fn smoke_signal_return_gate_follows_writers() -> narf_kernel_test::TestResult {
     quiet(LEADER);
     quiet(SIBLING);
     // An unblockable shared signal is takeable by any thread: all open.
-    let _ = raise_group_signal(LEADER, 19, GroupSigInfo::None);
+    let _ = raise_group_signal(LEADER, 19, GroupSigInfo::Kernel);
     if !needs(LEADER) || !needs(SIBLING) {
         return TestResult::Fail("an unblockable group signal skipped a thread");
     }
     clear_pending_signal_bits(shared_pending_key(LEADER), sig_bit(19));
     quiet(LEADER);
     quiet(SIBLING);
-    // A job-control stop is taken at the next exit to user mode.
-    insert_task_stopped(SIBLING, 19);
+    // A stop that another thread started is taken at the next exit to user
+    // mode.
+    crate::jobctl::__test_reset(LEADER);
+    let _ = raise_group_signal(LEADER, 19, GroupSigInfo::Kernel);
+    flush_group_pending_signal(LEADER, 19);
+    quiet(LEADER);
+    quiet(SIBLING);
+    crate::jobctl::__test_update(LEADER, 0, crate::jobctl::STOP_DEQUEUED);
+    let turn = crate::jobctl::stop(LEADER, 19);
     let stopped = needs(SIBLING);
-    let _ = clear_task_stopped(SIBLING);
+    crate::jobctl::__test_reset(LEADER);
+    crate::jobctl::__test_reset(SIBLING);
+    if turn != (crate::jobctl::Turn::Sleep { last: false }) {
+        return TestResult::Fail("a stop signal did not stop the thread that took it");
+    }
     if !stopped {
         return TestResult::Fail("a job-control stop left the gate closed");
     }
@@ -9272,7 +9536,7 @@ fn smoke_sigsuspend_unblocks_shared_pending_signal() -> narf_kernel_test::TestRe
         .uctx
         .signal_delivery_notified
         .store(false, Ordering::Release);
-    let _ = raise_group_signal(LEADER, SIGCHLD, GroupSigInfo::None);
+    let _ = raise_group_signal(LEADER, SIGCHLD, GroupSigInfo::Kernel);
     if has_interrupting_signal(LEADER) {
         return TestResult::Fail("a blocked shared SIGCHLD must not interrupt");
     }
@@ -9339,9 +9603,21 @@ pub(crate) fn release_shared_pending(task: u64) {
     pending_signal_bits_remove(key);
     signal_bits_remove(&SIGNAL_READABLE_GEN, key);
     signal_bits_remove(&SIGNAL_RAISE_GEN, key);
-    if let Some(m) = SIGQUEUE_INFO[sigqueue_bucket(key)].values.lock().as_mut() {
+    let bucket = &SIGQUEUE_INFO[sigqueue_bucket(key)];
+    let mut values = bucket.values.lock();
+    if let Some(m) = values.as_mut() {
         m.retain(|&(k, _), _| k != key);
     }
+    let mut bare = alloc::vec::Vec::new();
+    bucket.bare.lock().retain(|&(k, _), charge| match k == key {
+        true => {
+            bare.push(charge.take());
+            false
+        }
+        false => true,
+    });
+    drop(values);
+    drop(bare);
 }
 
 /// Discard every pending instance of `signum` for `task`'s whole thread
@@ -9941,24 +10217,43 @@ fn task_state(task: u64) -> char {
     }
 }
 
-/// `/proc` stat fields 14-17 (`utime stime cutime cstime`) in USER_HZ
-/// ticks, as `fs/proc/array.c::do_task_stat` builds them: `whole` (the
-/// `/proc/<pid>/stat` view) sums the thread group, otherwise the one thread
-/// (`/proc/<pid>/task/<tid>/stat`); both report the group's reaped children.
-fn proc_stat_cpu_ticks(task: u64, whole: bool) -> (u64, u64, u64, u64) {
+/// What `/proc` stat says a process has used, as `fs/proc/array.c::do_task_stat`
+/// builds it: `whole` (the `/proc/<pid>/stat` view) sums the thread group,
+/// otherwise it is the one thread's (`/proc/<pid>/task/<tid>/stat`); both
+/// report the group's reaped children.
+struct ProcStatUsage {
+    /// Fields 14-17, in USER_HZ ticks.
+    utime_ticks: u64,
+    stime_ticks: u64,
+    cutime_ticks: u64,
+    cstime_ticks: u64,
+    faults: narf_filesystem::procfs::ProcFaults,
+}
+
+fn proc_stat_usage(task: u64, whole: bool) -> ProcStatUsage {
     use narf_scheduler::cputime::ns_to_clock_t;
-    let own = if whole {
-        process_cpu_times(task)
-    } else {
-        thread_cpu_times(task)
-    };
-    let children = children_cpu_times(task);
-    (
-        ns_to_clock_t(own.utime_ns),
-        ns_to_clock_t(own.stime_ns),
-        ns_to_clock_t(children.utime_ns),
-        ns_to_clock_t(children.stime_ns),
-    )
+    let (own, children) = crate::task::with_task_ref(task, |task| {
+        let group = &task.process_cputime;
+        let own = if whole {
+            group.group_usage().0
+        } else {
+            crate::proc_cpu_time::Usage::of_thread(&task.cputime)
+        };
+        (own, group.children_usage().0)
+    })
+    .unwrap_or_default();
+    ProcStatUsage {
+        utime_ticks: ns_to_clock_t(own.times.utime_ns),
+        stime_ticks: ns_to_clock_t(own.times.stime_ns),
+        cutime_ticks: ns_to_clock_t(children.times.utime_ns),
+        cstime_ticks: ns_to_clock_t(children.times.stime_ns),
+        faults: narf_filesystem::procfs::ProcFaults {
+            minor: own.minor_faults,
+            children_minor: children.minor_faults,
+            major: own.major_faults,
+            children_major: children.major_faults,
+        },
+    }
 }
 
 /// `/proc/<pid>/task/<tid>/stat` hook — the thread's own name and CPU time.
@@ -9966,13 +10261,14 @@ fn proc_stat_cpu_ticks(task: u64, whole: bool) -> (u64, u64, u64, u64) {
 pub fn proc_thread_stat(tid: u64) -> Option<narf_filesystem::procfs::ThreadStat> {
     let task = task_of_visible_tid(tid)?;
     let syscall = proc_task_syscall_frame(task);
-    let (utime_ticks, stime_ticks, _, _) = proc_stat_cpu_ticks(task, false);
+    let used = proc_stat_usage(task, false);
     Some(narf_filesystem::procfs::ThreadStat {
         wchan: proc_wchan_of_frame(syscall),
         syscall,
         comm: proc_comm_of_task(task).unwrap_or_else(|| alloc::format!("task-{tid}")),
-        utime_ticks,
-        stime_ticks,
+        utime_ticks: used.utime_ticks,
+        stime_ticks: used.stime_ticks,
+        faults: used.faults,
         state: task_state(task),
         tgid: task_to_pid_raw(task),
         processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(task)).unwrap_or(0),
@@ -10028,7 +10324,34 @@ fn proc_sched_snapshot_for_task(task: u64) -> narf_filesystem::procfs::ProcSched
     })
     .unwrap_or_default();
     let cpu = narf_scheduler::task_last_cpu(narf_scheduler::TaskId(task)).unwrap_or(0);
+    let (load, numa) = crate::task::with_task_ref(task, |t| (t.cputime.load(), t.numa.summary()))
+        .unwrap_or_default();
+    let space = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task));
     narf_filesystem::procfs::ProcSchedSnapshot {
+        load: narf_filesystem::procfs::ProcLoad {
+            load_sum: load.load_sum,
+            runnable_sum: load.runnable_sum,
+            util_sum: load.util_sum,
+            divider: load.divider(),
+            last_update_ns: load.updated_ns,
+            util_est: load.util_estimate(),
+        },
+        numa: narf_filesystem::procfs::ProcNuma {
+            scan_seq: space.map(|space| numa_scan_passes(space.identity())),
+            pages_migrated: numa.migrated,
+            preferred_node: numa.preferred,
+            total_faults: numa.total,
+            group: numa.group,
+            // Mostly there are none.
+            faults: match numa.total {
+                0 => alloc::vec::Vec::new(),
+                _ => numa.faults.to_vec(),
+            },
+            group_faults: match numa.group {
+                0 => alloc::vec::Vec::new(),
+                _ => numa.group_faults.to_vec(),
+            },
+        },
         comm: proc_comm_of_task(task).unwrap_or_else(|| alloc::format!("task-{task}")),
         run_ns: thread_cpu_times(task).total_ns(),
         exec_start_ns,
@@ -10789,8 +11112,7 @@ pub fn proc_task_info(
             .map(|space| space.memory_stats())
             .unwrap_or_default();
         let (tty_nr, tpgid) = proc_stat_tty(tid);
-        let (utime_ticks, stime_ticks, cutime_ticks, cstime_ticks) =
-            proc_stat_cpu_ticks(tid, true);
+        let used = proc_stat_usage(tid, true);
         const NS_PER_TICK: u64 = 10_000_000;
         return Some(ProcTaskInfo {
             pid: visible_pid,
@@ -10809,10 +11131,11 @@ pub fn proc_task_info(
             session: pgid_to_user(read_sid(tid)),
             tty_nr,
             tpgid,
-            utime_ticks,
-            stime_ticks,
-            cutime_ticks,
-            cstime_ticks,
+            utime_ticks: used.utime_ticks,
+            stime_ticks: used.stime_ticks,
+            cutime_ticks: used.cutime_ticks,
+            cstime_ticks: used.cstime_ticks,
+            faults: used.faults,
             num_threads: thread_group_live_count(pid),
             starttime_ticks: task_start_ns(tid) / NS_PER_TICK,
             vm_size_bytes: stats.mapped_bytes,
@@ -10878,6 +11201,8 @@ pub fn proc_task_info(
             // authoritative for its range, while the exec table is never
             // retired by a later munmap.
             let file_mappings = crate::mapped_file::file_provenance_snapshot(as_arc.identity());
+            // The driver `vm_flags` and kept `madvise` bits smaps shows.
+            let flagged_mappings = crate::mapped_file::vma_flags_snapshot(as_arc.identity());
             // `d_path` renders relative to the READER's root
             // (`current->fs->root`); a path outside it stays absolute.
             // LINUX-GAP: `d_path` appends " (deleted)" once the dentry is
@@ -10938,9 +11263,14 @@ pub fn proc_task_info(
                         })
                         .unwrap_or((0, 0, 0, None))
                 });
+                let flags = flagged_mappings
+                    .iter()
+                    .find(|m| m.base <= base && base - m.base < m.len);
                 vmas.push(ProcVma {
                     start: base,
                     end,
+                    vm_flags: flags.map_or_else(Default::default, |m| m.vm_flags),
+                    advice: flags.map_or(0, |m| m.madvise),
                     readable: prot.contains(RegionPerms::READ),
                     writable: prot.contains(RegionPerms::WRITE),
                     executable: prot.contains(RegionPerms::EXEC),
@@ -10990,7 +11320,7 @@ pub fn proc_task_info(
     let dispositions = sig_disposition_masks(thread);
     let ids = read_uidgid(thread);
     let (_, voluntary_switches, involuntary_switches) = crate::task::switch_counts(thread);
-    let (utime_ticks, stime_ticks, cutime_ticks, cstime_ticks) = proc_stat_cpu_ticks(tid, true);
+    let used = proc_stat_usage(tid, true);
     Some(ProcTaskInfo {
         // Report the pid the reader asked for (its namespace view), not the
         // outer ProcessId — stat field 1 must echo /proc/<N>.
@@ -11025,6 +11355,10 @@ pub fn proc_task_info(
         data_stack_bytes: memory_stats.data_stack_bytes,
         mm_identity: as_arc.as_ref().map_or(0, |space| space.identity()),
         locked_bytes: memory_stats.locked_bytes,
+        // `mm->pinned_vm << (PAGE_SHIFT - 10)` in `task_mem`.
+        pinned_bytes: as_arc.as_ref().map_or(0, |space| {
+            crate::locked_vm::pinned_vm(space.identity()).saturating_mul(4096)
+        }),
         data_bytes: memory_stats
             .data_stack_bytes
             .saturating_sub(memory_stats.stack_bytes),
@@ -11043,10 +11377,11 @@ pub fn proc_task_info(
         session: pgid_to_user(read_sid(tid)),
         tty_nr,
         tpgid,
-        utime_ticks,
-        stime_ticks,
-        cutime_ticks,
-        cstime_ticks,
+        utime_ticks: used.utime_ticks,
+        stime_ticks: used.stime_ticks,
+        cutime_ticks: used.cutime_ticks,
+        cstime_ticks: used.cstime_ticks,
+        faults: used.faults,
         starttime_ticks: task_start_ns(tid) / NS_PER_TICK,
         // Effective uid/gid from the task's credential — surfaced as
         // the status Uid:/Gid: lines. Defaults to 0/0 (root) for tasks that
@@ -11070,10 +11405,9 @@ pub fn proc_task_info(
         umask: umask_of(thread),
         sig_pending: signal_pending_private(thread),
         sig_shared_pending: signal_pending_shared(thread),
-        // LINUX-GAP: Linux counts what is queued for all processes of the real
-        // user. NARF limits each set on its own, so this is the thread's own
-        // and its process's.
-        sig_queued: crate::proc_task::queued_signals(thread),
+        sig_queued: crate::cred::read(thread, |cred| {
+            cred.ucounts.get(crate::ucounts::Counted::Signals) as u64
+        }),
         sig_queue_limit: rlimit_owner(tid).snapshot()[RLIMIT_SIGPENDING].cur,
         sig_blocked: signal_mask_of(thread),
         sig_ignored: dispositions.0,
@@ -11467,84 +11801,80 @@ fn strip_chroot_prefix(task: u64, path: &str) -> alloc::string::String {
     alloc::string::String::from(path)
 }
 
-/// Set the pending bit for `signum` on `task`. Used by Wave-73
-/// POSIX timer expiries to queue a signal without going through
-/// `sys_kill` (which expects a syscall trap frame). Mirrors the
-/// `*slot |= 1 << signum` step inside `sys_kill`.
-/// Record the sender's identity for a user-initiated signal (kill / tkill /
-/// tgkill) so the receiver's `signalfd` record and any `SA_SIGINFO` handler
-/// see `si_code == SI_USER` and `si_pid` = the sender's pid IN THE RECEIVER's
-/// pid namespace. Linux fills this unconditionally at `kernel/signal.c:1097`
-/// (`si_pid = task_tgid_nr_ns(current, task_active_pid_ns(t))`); NARF set only
-/// the pending bit, so every plain-kill receiver read `ssi_pid == 0` —
-/// indistinguishable from a kernel signal, which is what systemd PID 1's and
-/// udevd's signalfd dispatchers reject or misattribute. Standard signals
-/// coalesce, so this overwrites any prior queued instance (Linux does too).
-pub(crate) fn queue_sender_siginfo(target: u64, signum: u32, si_code: i32) {
-    queue_sender_siginfo_into(target, target, signum, si_code);
+/// The pid of the init process, of the system and of every pid namespace.
+pub(crate) const INIT_PID: u64 = 1;
+
+/// `sig_kernel_only`: no program can block, catch or ignore these.
+const fn kernel_only_signal(signum: u32) -> bool {
+    matches!(signum, 9 | 19)
 }
 
-/// Record the sender's siginfo for a signal pending in the set `key`
-/// (a task's private set or a group's shared set). `si_pid` is reported in
-/// `target`'s pid namespace.
-fn queue_sender_siginfo_into(key: u64, target: u64, signum: u32, si_code: i32) {
-    // SIGKILL and SIGSTOP cannot be caught, blocked, consumed by sigwait, or
-    // read through signalfd, so their sender payload is unobservable. Linux's
-    // SEND_SIG_NOINFO path likewise avoids allocating a queued siginfo for
-    // these forced default actions. Skipping it also prevents the permanent
-    // stale SIGSTOP payload that the default-stop arm cannot consume.
-    if matches!(signum, 9 | 19) {
-        return;
-    }
-    let sender = current_task_id();
-    let sender_outer = task_to_pid_raw(sender).unwrap_or(sender);
-    let si_pid = report_pid_to(target, sender_outer) as u32;
-    let _ = store_sigqueue_info(key, signum, si_code, 0, si_pid);
+/// `is_global_init`. A namespace's init has another pid outside.
+fn is_global_init(task: u64) -> bool {
+    task_to_pid_raw(task) == Some(INIT_PID)
+}
+
+/// Whether `task` is of a process with `SIGNAL_UNKILLABLE`.
+pub(crate) fn signal_unkillable(task: u64) -> bool {
+    crate::task::with_task_ref(task, |t| t.group_exec.unkillable.load(Ordering::Acquire))
+        .unwrap_or(false)
+}
+
+pub(crate) fn set_signal_unkillable(task: u64, unkillable: bool) {
+    crate::task::with_task_ref(task, |t| {
+        t.group_exec.unkillable.store(unkillable, Ordering::Release)
+    });
+}
+
+/// Init has no handler for `signum`, so it does not want it, and the default
+/// action is not for it. SIGKILL and SIGSTOP do not count: if one of them got
+/// as far as being pending, it is from the kernel or an ancestor namespace.
+fn default_action_is_not_for(task: u64, signum: u32) -> bool {
+    !kernel_only_signal(signum) && signal_unkillable(task)
 }
 
 /// Linux `sig_ignored()`: an unblocked signal with SIG_IGN or an implicit
-/// ignore/continue default is discarded at generation time. Blocked signals
-/// remain pending because the disposition can change before unblocking, and a
-/// tracer gets to observe otherwise-ignored signals.
-pub(crate) fn signal_ignored_at_generation(task: u64, signum: u32) -> bool {
-    // These forced-default signals cannot be blocked, caught, or ignored.
-    // Linux's masks and rt_sigaction path enforce those invariants at write
-    // time, so prepare_signal does not need any disposition lookup here.
-    if matches!(signum, 9 | 19) {
-        return false;
+/// ignore/continue default is discarded at generation time, and for init one
+/// that it has no handler for. Blocked signals remain pending because the
+/// disposition can change before unblocking, and a tracer gets to observe
+/// otherwise-ignored signals.
+///
+/// `force` says that SIGKILL and SIGSTOP are for the init of a pid namespace
+/// as well ([`GroupSigInfo::forces`]). The system's takes neither.
+pub(crate) fn signal_ignored_at_generation(task: u64, signum: u32, force: bool) -> bool {
+    if kernel_only_signal(signum) {
+        // A tracer may stop init, but not kill it.
+        return (is_global_init(task) || !force && signal_unkillable(task))
+            && (signum == 9 || !crate::ptrace::is_traced(task));
     }
     if signal_mask_of(task) & sig_bit(signum) != 0 {
         return false;
     }
-    let pid = task_to_pid_raw(task).unwrap_or(task);
-    if signum != 9 && crate::ptrace::is_task_traced(pid) {
+    if crate::ptrace::is_traced(task) {
         return false;
     }
     match sigaction_lookup_full(task, signum as usize) {
+        Some(action) if action.handler > 1 => false,
         Some(action) if action.handler == 1 => true,
-        Some(action) if action.handler == 0 => matches!(
-            default_signal_action(signum),
-            DefaultAction::Ignore | DefaultAction::Continue
-        ),
-        Some(_) => false,
-        None => matches!(
-            default_signal_action(signum),
-            DefaultAction::Ignore | DefaultAction::Continue
-        ),
+        _ => {
+            matches!(
+                default_signal_action(signum),
+                DefaultAction::Ignore | DefaultAction::Continue
+            ) || signal_unkillable(task)
+        }
     }
 }
 
-fn raise_signal_pending_inner(
-    task: u64,
-    signum: u32,
-    sender_si_code: Option<i32>,
-) {
+/// Send `signum` to the one thread `task` — Linux `send_signal_locked(sig, info,
+/// t, PIDTYPE_PID)`. Returns how many siginfos wait in its private set, or `None`
+/// if a realtime signal found no room (the sender reports -EAGAIN).
+pub(crate) fn raise_thread_signal(task: u64, signum: u32, info: GroupSigInfo) -> Option<usize> {
     // Reject signal 0: it's the POSIX null signal (existence probe), never a
     // real signal. Setting pending bit 0 would later be taken by the delivery
     // loop as a Terminate-default "signal 0". Bit-N-=-signal-N caps the
     // representable range at 63 (see SIGNAL_PENDING).
     if signum == 0 || signum > 64 {
-        return;
+        return Some(0);
     }
     // [PROBE] Name the SENDER of a termination signal aimed at a systemd
     // manager/helper or any task in the user-957 session cgroup — to find who
@@ -11581,7 +11911,7 @@ fn raise_signal_pending_inner(
     // Job-control stop/continue bookkeeping (SIGCONT resume + stop/cont
     // mutual cancellation) runs before the pending bit is set.
     let resumed_stopped_task = signal_stopcont_interaction(task, signum);
-    if signal_ignored_at_generation(task, signum) {
+    if signal_ignored_at_generation(task, signum, info.forces(task)) {
         // prepare_signal(SIGCONT) resumes stopped threads even when the signal
         // itself is then discarded. The ordinary notify path would have fired
         // this wake after setting the pending bit; preserve just the wake.
@@ -11592,22 +11922,45 @@ fn raise_signal_pending_inner(
                 narf_scheduler::stackful::note_urgent_wake_preempt(task);
             }
         }
-        return;
+        return Some(0);
     }
-    if let Some(si_code) = sender_si_code {
-        queue_sender_siginfo(task, signum, si_code);
-    }
-    let Some(was_empty) = pending_signal_bits_update(task, |slot| {
-        let was_empty = *slot == 0;
-        set_pending_signal_bit(slot, signum);
-        was_empty
-    }) else {
-        return;
+    post_thread_signal(task, signum, info, resumed_stopped_task)
+}
+
+/// End the thread `task` because its process exits or execs, or got a SIGKILL:
+/// `sigaddset(&t->pending.signal, SIGKILL)`. Whether the process would ignore a
+/// SIGKILL is not asked, for init may exit and exec like any other.
+pub(crate) fn zap_thread(task: u64) {
+    let resumed = signal_stopcont_interaction(task, 9);
+    let _ = post_thread_signal(task, 9, GroupSigInfo::Sender(SI_USER), resumed);
+}
+
+/// The part of [`raise_thread_signal`] for a signal that is not ignored.
+fn post_thread_signal(
+    task: u64,
+    signum: u32,
+    info: GroupSigInfo,
+    resumed_stopped_task: bool,
+) -> Option<usize> {
+    let raised = match send_signal(task, task, signum, info) {
+        Sent::Pending => None,
+        Sent::Full => return None,
+        Sent::Raised { depth, was_empty } => {
+            signal_raise_notify(task, signum, was_empty);
+            Some(depth)
+        }
     };
-    signal_raise_notify(task, signum, was_empty);
+    if signum == 9 {
+        // `complete_signal` / `zap_other_threads`: no stop or trap holds the
+        // thread any more.
+        crate::jobctl::killed(task);
+    }
+    let Some(depth) = raised else {
+        return Some(0);
+    };
     // On SMP the parent consuming CLD_CONTINUED and the resumed child can run
     // concurrently, so prefer the child on the sender's CPU when it is local.
-    // On UP this would overwrite push_stopcont_report's waiter-first hint and
+    // On UP this would overwrite notify_cldstop's waiter-first hint and
     // let the following stop replace the unconsumed continued state.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if resumed_stopped_task
@@ -11615,22 +11968,42 @@ fn raise_signal_pending_inner(
     {
         narf_scheduler::stackful::note_urgent_wake_preempt(task);
     }
+    Some(depth)
 }
 
+/// Send `signum` to the one thread `task` from the running one, which for a
+/// SIGPIPE or SIGXFSZ is the same: `send_sig(sig, t, 0)`.
 pub fn raise_signal_pending(task: u64, signum: u32) {
-    raise_signal_pending_inner(task, signum, None);
+    let _ = raise_thread_signal(task, signum, GroupSigInfo::Sender(SI_USER));
 }
 
-/// What a process-directed send records alongside the pending bit.
+/// Whom a signal comes from, for its siginfo.
 pub(crate) enum GroupSigInfo {
-    /// A kernel-generated signal with no sender payload (SIGCHLD's status is
-    /// reported through wait, SIGIO carries its own queued record, ...).
-    None,
-    /// `kill(2)`-shaped: `si_code` plus the sender's pid.
+    /// The kernel (`SEND_SIG_PRIV`): SI_KERNEL.
+    Kernel,
+    /// The running task: this `si_code` and its pid. With SI_USER also
+    /// `SEND_SIG_NOINFO`.
     Sender(i32),
     /// A queued payload (`sigqueue`/`rt_sigqueueinfo`/`pidfd_send_signal`
     /// with info, SIGIO band records).
     Queued(QueuedSiginfo),
+}
+
+impl GroupSigInfo {
+    /// The `force` of `send_signal_locked`: the init process of a pid namespace
+    /// gets a SIGKILL or SIGSTOP only from the kernel, or from a process that
+    /// its namespace does not have, which is one of an ancestor's.
+    fn forces(&self, target: u64) -> bool {
+        match self {
+            GroupSigInfo::Kernel => true,
+            GroupSigInfo::Queued(info) if info.code == SI_KERNEL => true,
+            GroupSigInfo::Sender(_) | GroupSigInfo::Queued(_) => {
+                let sender = current_task_id();
+                let pid = task_to_pid_raw(sender).unwrap_or(sender);
+                report_pid_to(target, pid) == 0
+            }
+        }
+    }
 }
 
 /// Send `signum` to the THREAD GROUP of `target` — Linux
@@ -11652,6 +12025,9 @@ pub(crate) fn raise_group_signal(target: u64, signum: u32, info: GroupSigInfo) -
         return Some(0);
     }
     if signum == 9 {
+        if signal_ignored_at_generation(target, 9, info.forces(target)) {
+            return Some(0);
+        }
         let pid = task_to_pid_raw(target).unwrap_or(target);
         let mut saw_target = false;
         for_each_group_member(pid, |t| {
@@ -11661,7 +12037,7 @@ pub(crate) fn raise_group_signal(target: u64, signum: u32, info: GroupSigInfo) -
                     task.state.load(Ordering::Acquire) == crate::task::TASK_RUNNING
                 })
             {
-                raise_signal_pending_inner(t, 9, Some(SI_USER));
+                zap_thread(t);
             }
             true
         });
@@ -11669,42 +12045,21 @@ pub(crate) fn raise_group_signal(target: u64, signum: u32, info: GroupSigInfo) -
         // the explicit target. Preserve the old guarantee without allocating a
         // temporary Vec on this OOM-critical SIGKILL path.
         if !saw_target {
-            raise_signal_pending_inner(target, 9, Some(SI_USER));
+            zap_thread(target);
         }
         return Some(0);
     }
     let resumed = signal_stopcont_interaction(target, signum);
-    if signal_ignored_at_generation(target, signum) {
+    if signal_ignored_at_generation(target, signum, info.forces(target)) {
         let _ = resumed; // the continue already woke every stopped thread
         return Some(0);
     }
     let key = shared_pending_key(target);
-    // `legacy_queue`: a standard (non-RT) signal already pending in the set
-    // is not queued again, and `complete_signal` does not run a second time.
-    if signum < SIGRT_QUEUE_MIN && signal_bits_get(&SIGNAL_PENDING, key) & sig_bit(signum) != 0 {
-        return Some(0);
-    }
-    let (depth, was_empty) = match info {
-        GroupSigInfo::Queued(payload) => sigqueue_store_payload_and_raise_bit(key, signum, payload)?,
-        GroupSigInfo::Sender(si_code) => {
-            if !matches!(signum, 9 | 19) {
-                queue_sender_siginfo_into(key, target, signum, si_code);
-            }
-            let was_empty = pending_signal_bits_update_or_init(key, |slot| {
-                let was_empty = *slot == 0;
-                set_pending_signal_bit(slot, signum);
-                was_empty
-            });
-            (0, was_empty)
-        }
-        GroupSigInfo::None => {
-            let was_empty = pending_signal_bits_update_or_init(key, |slot| {
-                let was_empty = *slot == 0;
-                set_pending_signal_bit(slot, signum);
-                was_empty
-            });
-            (0, was_empty)
-        }
+    let (depth, was_empty) = match send_signal(key, target, signum, info) {
+        // `complete_signal` does not run a second time.
+        Sent::Pending => return Some(0),
+        Sent::Raised { depth, was_empty } => (depth, was_empty),
+        Sent::Full => return None,
     };
     group_signal_notify(target, key, was_empty);
     complete_group_signal(target, signum);
@@ -11752,6 +12107,8 @@ fn group_signalfd_notify(target: u64) {
 
 /// `si_code` of a user-generated signal (`include/uapi/asm-generic/siginfo.h`).
 pub(crate) const SI_USER: i32 = 0;
+/// `si_code` of a signal that the kernel sends on its own account.
+pub(crate) const SI_KERNEL: i32 = 0x80;
 /// `si_code` of a `tkill(2)`/`tgkill(2)` signal. Linux `do_tkill` builds its
 /// siginfo with `prepare_kill_siginfo(sig, &info, PIDTYPE_PID)`, which picks
 /// SI_TKILL for a thread-directed send and SI_USER for `kill(2)`'s
@@ -11763,10 +12120,15 @@ pub(crate) const SI_USER: i32 = 0;
 pub(crate) const SI_TKILL: i32 = -6;
 
 
-/// Raise a thread-directed user signal from `tkill(2)`/`tgkill(2)` (siginfo
-/// `SI_TKILL` + sender pid).
-pub(crate) fn raise_tkill_signal_pending(task: u64, signum: u32) {
-    raise_signal_pending_inner(task, signum, Some(SI_TKILL));
+/// `do_send_specific` of `tkill(2)`/`tgkill(2)`, for the thread it found: check
+/// the permission, and send `signum` with `SI_TKILL` and the sender's pid. The
+/// null signal is only checked.
+pub(crate) fn tkill_thread(task: u64, signum: u32) -> Result<(), i64> {
+    check_kill_permission(current_task_id(), signum, task)?;
+    match raise_thread_signal(task, signum, GroupSigInfo::Sender(SI_TKILL)) {
+        Some(_) => Ok(()),
+        None => Err(EAGAIN),
+    }
 }
 
 /// Apply Linux's stop/continue pending-set cancellation and enqueue `signum`
@@ -11788,7 +12150,7 @@ fn set_pending_signal_bit(slot: &mut u64, signum: u32) {
 /// arrive while a first is still pending), and wake a parked task so an
 /// asynchronously raised signal (e.g. SIGALRM) is taken promptly rather than
 /// on the ~10 ms lost-wake backstop. Factored out so the atomic sigqueue send
-/// path ([`sigqueue_store_and_raise_bit`]) can set the pending bit UNDER the
+/// path ([`PendingQueue::send`]) can set the pending bit UNDER the
 /// sigqueue bucket lock and then run this notify OUTSIDE that lock (wakes and
 /// generation shards must not nest beneath it).
 fn signal_raise_notify(task: u64, signum: u32, was_empty: bool) {
@@ -11825,41 +12187,57 @@ pub fn deliver_signal_to_pgrp(pgrp: u64, signum: u32) -> bool {
     if pgrp == 0 || signum > 64 {
         return false;
     }
-    signal_pgrp(pgrp, signum, false)
+    let processes = pgrp_processes(pgrp);
+    for &(_, member) in &processes {
+        let _ = raise_group_signal(member, signum, GroupSigInfo::Kernel);
+    }
+    !processes.is_empty()
 }
 
-/// `kill(-pgid)`/`kill(0)` from userspace: like [`deliver_signal_to_pgrp`],
-/// but each process's siginfo names the sender (`SI_USER`).
-pub(crate) fn kill_pgrp_user(pgrp: u64, signum: u32) -> bool {
-    if pgrp == 0 || signum > 64 {
-        return false;
-    }
-    signal_pgrp(pgrp, signum, true)
+/// `__kill_pgrp_info` for `kill(-pgid)`/`kill(0)`: like
+/// [`deliver_signal_to_pgrp`], but to those processes that the caller may
+/// signal, and the siginfo names it (`SI_USER`).
+///
+/// "If group_send_sig_info() succeeds at least once ret becomes 0 and after that
+/// the code below has no effect. Otherwise we return the last err or -ESRCH if
+/// this process group is empty."
+pub(crate) fn kill_pgrp_user(pgrp: u64, signum: u32) -> Result<(), i64> {
+    kill_pgrp_info(pgrp, signum, None)
 }
 
-/// Linux `__kill_pgrp_info`: `group_send_sig_info` to every PROCESS in the
-/// group — one shared-pending send per thread group, however many of its
-/// threads the membership table lists.
-fn signal_pgrp(pgrp: u64, signum: u32, from_user: bool) -> bool {
-    let targets = pgrp_task_snapshot(pgrp);
-    if targets.is_empty() {
-        return false;
-    }
-    let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    for t in targets {
-        let group = process_state_key(t);
-        if seen.contains(&group) {
-            continue;
+/// [`kill_pgrp_user`] with the siginfo that the caller brought, if any.
+fn kill_pgrp_info(pgrp: u64, signum: u32, info: Option<ImportedSiginfo>) -> Result<(), i64> {
+    let sender = current_task_id();
+    let mut result = Err(ESRCH);
+    for (process, member) in pgrp_processes(pgrp) {
+        let sent = check_kill_permission(sender, signum, process).and_then(|()| {
+            let info = match info {
+                Some(info) => imported_for(member, signum, info),
+                None => GroupSigInfo::Sender(SI_USER),
+            };
+            // It queues nothing for the null signal.
+            raise_group_signal(member, signum, info)
+                .map(|_| ())
+                .ok_or(EAGAIN)
+        });
+        if result.is_err() {
+            result = sent;
         }
-        seen.push(group);
-        let info = if from_user {
-            GroupSigInfo::Sender(SI_USER)
-        } else {
-            GroupSigInfo::None
-        };
-        let _ = raise_group_signal(t, signum, info);
     }
-    true
+    result
+}
+
+/// Every process in the group once, however many of its threads the membership
+/// table lists: its leader, and the first of those.
+fn pgrp_processes(pgrp: u64) -> alloc::vec::Vec<(u64, u64)> {
+    let mut processes: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    for member in pgrp_task_snapshot(pgrp) {
+        let leader = process_state_key(member);
+        if !processes.iter().any(|&(seen, _)| seen == leader) {
+            processes.push((leader, member));
+        }
+    }
+    processes
 }
 
 /// Snapshot the live members of an internal process-group id. SIGIO's
@@ -11918,69 +12296,33 @@ pub(crate) fn raise_sigio_pending(
 ) {
     const SIGIO: u32 = 29;
     const SI_SIGIO: i32 = -5;
-    if group {
+    let send = |signum, info| {
+        if group {
+            raise_group_signal(task, signum, info)
+        } else {
+            raise_thread_signal(task, signum, info)
+        }
+    };
+    if configured_signal != 0 {
+        // Linux cannot expose POLL_IN..POLL_HUP as positive si_codes on signals
+        // that define their own positive code namespace: the values would be
+        // ambiguous (for example POLL_IN == CLD_EXITED). fs/fcntl.c therefore
+        // reports SI_SIGIO while retaining the SIGPOLL si_band/si_fd union.
         let signal_has_specific_codes =
             matches!(configured_signal, 4 | 5 | 7 | 8 | 11 | 17 | 29 | 31);
-        let queued = configured_signal != 0 && {
-            let si_code = if configured_signal != SIGIO && signal_has_specific_codes {
-                SI_SIGIO
-            } else {
-                poll_code
-            };
-            raise_group_signal(
-                task,
-                configured_signal,
-                GroupSigInfo::Queued(QueuedSiginfo::sigpoll(si_code, fd, poll_band)),
-            )
-            .is_some()
+        let si_code = if configured_signal != SIGIO && signal_has_specific_codes {
+            SI_SIGIO
+        } else {
+            poll_code
         };
-        if !queued {
-            // F_SETSIG 0, or the realtime queue is full: plain SI_KERNEL SIGIO.
-            let _ = raise_group_signal(
-                task,
-                SIGIO,
-                GroupSigInfo::Queued(QueuedSiginfo::generic(0x80, 0, 0)),
-            );
-        }
-        return;
-    }
-    if configured_signal == 0 {
-        signal_stopcont_interaction(task, SIGIO);
-        if let Some((_depth, was_empty)) =
-            sigqueue_store_and_raise_bit(task, SIGIO, 0x80, 0, 0)
-        {
-            signal_raise_notify(task, SIGIO, was_empty);
-        }
-        return;
-    }
-    // Linux cannot expose POLL_IN..POLL_HUP as positive si_codes on signals
-    // that define their own positive code namespace: the values would be
-    // ambiguous (for example POLL_IN == CLD_EXITED). fs/fcntl.c therefore
-    // reports SI_SIGIO while retaining the SIGPOLL si_band/si_fd union.
-    let signal_has_specific_codes = matches!(configured_signal, 4 | 5 | 7 | 8 | 11 | 17 | 29 | 31);
-    let si_code = if configured_signal != SIGIO && signal_has_specific_codes {
-        SI_SIGIO
-    } else {
-        poll_code
-    };
-    signal_stopcont_interaction(task, configured_signal);
-    match sigqueue_store_payload_and_raise_bit(
-        task,
-        configured_signal,
-        QueuedSiginfo::sigpoll(si_code, fd, poll_band),
-    ) {
-        Some((_depth, was_empty)) => signal_raise_notify(task, configured_signal, was_empty),
-        None => {
-            // Linux falls through to do_send_sig_info(SIGIO, SEND_SIG_PRIV)
-            // when the configured realtime signal cannot be queued.
-            signal_stopcont_interaction(task, SIGIO);
-            if let Some((_depth, was_empty)) =
-                sigqueue_store_and_raise_bit(task, SIGIO, 0x80, 0, 0)
-            {
-                signal_raise_notify(task, SIGIO, was_empty);
-            }
+        let info = GroupSigInfo::Queued(QueuedSiginfo::sigpoll(si_code, fd, poll_band));
+        if send(configured_signal, info).is_some() {
+            return;
         }
     }
+    // F_SETSIG 0, or the realtime queue is full: `do_send_sig_info(SIGIO,
+    // SEND_SIG_PRIV)`.
+    let _ = send(SIGIO, GroupSigInfo::Kernel);
 }
 
 /// Job-control check for a read/write on a controlling terminal by a
@@ -12039,6 +12381,12 @@ pub fn ensure_signal_pending_slot(task: u64) {
     // Process-directed timer signals (ITIMER_*, SIGEV_SIGNAL) are raised on the
     // group's shared set from IRQ context: seed those rows too.
     let shared = shared_pending_key(task);
+    let queue = PendingQueue::lock(shared);
+    // SIGALRM, SIGVTALRM and SIGPROF of the interval timers.
+    for signum in [14, 26, 27] {
+        queue.reserve_bare(signum);
+    }
+    drop(queue);
     let _ = pending_signal_bits_update(shared, |_| {});
     let _ = signal_bits_update(&SIGNAL_READABLE_GEN, shared, |_| {});
     let _ = signal_bits_update(&SIGNAL_RAISE_GEN, shared, |_| {});
@@ -12059,11 +12407,8 @@ pub fn raise_group_signal_irq(task: u64, signum: u32) -> bool {
         return false;
     }
     let key = shared_pending_key(task);
-    let Some(was_empty) = pending_signal_bits_update_existing(key, |slot| {
-        let was_empty = *slot == 0;
-        *slot |= sig_bit(signum);
-        was_empty
-    }) else {
+    let raised = PendingQueue::lock(key).raise_bare(signum, || crate::cred::ucounts_irq(task));
+    let Some(was_empty) = raised else {
         return false;
     };
     irq_signal_notify(task, key, false, signum, was_empty);
@@ -12267,13 +12612,18 @@ pub(crate) fn set_signal_mask_for_task(task: u64, mask: u64) -> u64 {
 /// siblings remain, one of them takes delivery. A fatal SIGKILL fans
 /// out to every live thread in the group (Linux group-kill).
 /// Returns false when no such process exists (→ ESRCH).
-fn kill_process(pid: u64, signum: u32) -> bool {
-    let Some(leader_tid) = pid_to_task_raw(pid) else {
-        return false;
-    };
-    let Some(leader) = crate::task::task_get(leader_tid) else {
-        return false;
-    };
+///
+/// Whoever sends it has the permission: the kernel, or a caller that
+/// [`check_kill_permission`] let through.
+fn kill_process(pid: u64, signum: u32, info: GroupSigInfo) -> bool {
+    send_to_process(pid, signum, info) != Err(ESRCH)
+}
+
+/// [`kill_process`] for a sender that has to hear that the target's signal
+/// queue is full: `EAGAIN`, or `ESRCH` without such a process.
+fn send_to_process(pid: u64, signum: u32, info: GroupSigInfo) -> Result<(), i64> {
+    let leader_tid = pid_to_task_raw(pid).ok_or(ESRCH)?;
+    let leader = crate::task::task_get(leader_tid).ok_or(ESRCH)?;
     let leader_state = leader.state.load(Ordering::Acquire);
     // `kill_pid_info` -> `group_send_sig_info(..., PIDTYPE_TGID)`: the signal
     // goes to the thread GROUP's shared pending set, addressed through a live
@@ -12289,10 +12639,129 @@ fn kill_process(pid: u64, signum: u32) -> bool {
     };
     let Some(target) = target else {
         // Signalling a zombie is a no-op success; anything else is gone.
-        return leader_state == crate::task::TASK_ZOMBIE;
+        return if leader_state == crate::task::TASK_ZOMBIE {
+            Ok(())
+        } else {
+            Err(ESRCH)
+        };
     };
-    let _ = raise_group_signal(target, signum, GroupSigInfo::Sender(SI_USER));
-    true
+    raise_group_signal(target, signum, info)
+        .map(|_| ())
+        .ok_or(EAGAIN)
+}
+
+/// Instead of a pidfd: the calling thread.
+const PIDFD_SELF_THREAD: i32 = -10000;
+
+/// `pid_task(pidfd_pid(file), PIDTYPE_PID)`: the task of a pidfd, until it is
+/// reaped. Its number may be in use again after that, and the pidfd stays with
+/// the old one.
+pub(crate) fn pidfd_task(state: &crate::pidfd::PidFdState) -> Option<u64> {
+    // 0 until clone has a task for the pidfd that it returns.
+    let minted_for = state.tid.load(Ordering::Acquire);
+    pid_to_task_raw(state.pid)
+        .or_else(|| linux_tid_to_task_raw(state.pid))
+        .filter(|&task| minted_for == 0 || minted_for == task)
+        .filter(|&task| task == current_task_id() || crate::task::task_get(task).is_some())
+}
+
+/// What a pidfd argument names: a `struct pid` and the kind of pidfd.
+pub(crate) struct PidfdTarget {
+    /// [`pidfd_task`].
+    pub task: Option<u64>,
+    /// The scheduler id that the task has or had. Unlike its number it is never
+    /// given to another one, and a process group is named by it.
+    pub leader_key: u64,
+    /// `PIDFD_THREAD`, or `PIDFD_SELF_THREAD`.
+    pub thread: bool,
+}
+
+/// The pidfd `pidfd` of `caller`, with the two that stand for the caller itself:
+/// `PIDFD_SELF_THREAD` and `PIDFD_SELF_THREAD_GROUP`. `EBADF` for what is none.
+pub(crate) fn pidfd_target(caller: u64, pidfd: i32) -> Result<PidfdTarget, i64> {
+    const PIDFD_SELF_THREAD_GROUP: i32 = -10001;
+    let own = |task: u64, thread| PidfdTarget {
+        task: Some(task),
+        leader_key: task,
+        thread,
+    };
+    match pidfd {
+        PIDFD_SELF_THREAD => return Ok(own(caller, true)),
+        PIDFD_SELF_THREAD_GROUP => return Ok(own(process_state_key(caller), false)),
+        _ => {}
+    }
+    let (state, flags) = fd::with_table(caller, |table| {
+        let state = crate::pidfd::state_of(&*table.get(pidfd as u32)?.ops)?;
+        Some((state, table.status_flags(pidfd as u32)?))
+    })
+    .flatten()
+    .ok_or(EBADF)?;
+    let task = pidfd_task(&state);
+    Ok(PidfdTarget {
+        task,
+        leader_key: task.unwrap_or_else(|| state.tid.load(Ordering::Acquire)),
+        thread: flags & crate::pidfd::PIDFD_THREAD != 0,
+    })
+}
+
+/// `pidfd_get_task`: the process that a pidfd names. One for a thread that does
+/// not lead its process names none, `ESRCH`, as one whose process is gone.
+pub(crate) fn pidfd_get_task(caller: u64, pidfd: i32) -> Result<u64, i64> {
+    let target = pidfd_target(caller, pidfd)?;
+    target
+        .task
+        .filter(|&task| pidfd == PIDFD_SELF_THREAD || process_state_key(task) == task)
+        .ok_or(ESRCH)
+}
+
+/// `group_send_sig_info` of `kill(2)`: send `signum` to the process of the
+/// thread `task`, if the caller may. The null signal is only checked.
+pub(crate) fn kill_process_of(task: u64, signum: u32) -> Result<(), i64> {
+    check_kill_permission(current_task_id(), signum, task)?;
+    let pid = task_to_pid_raw(task).unwrap_or(task);
+    if signum == 0 || kill_process(pid, signum, GroupSigInfo::Sender(SI_USER)) {
+        Ok(())
+    } else {
+        Err(ESRCH)
+    }
+}
+
+/// `CAP_KILL`: the permission to signal any process.
+pub(crate) const CAP_KILL: u32 = 5;
+
+const SIGCONT: u32 = 18;
+
+/// `check_kill_permission`: may a program send `signum` to the thread `target`?
+///
+/// `sender` is the task that sends it. A signal from the kernel itself
+/// (`SEND_SIG_PRIV`) needs no permission and does not come here. The number is
+/// looked at only now, so that a target which does not exist is -ESRCH before a
+/// bad number is -EINVAL.
+pub(crate) fn check_kill_permission(sender: u64, signum: u32, target: u64) -> Result<(), i64> {
+    if signum > 64 {
+        return Err(EINVAL);
+    }
+    if same_thread_group(sender, target) || kill_ok_by_cred(sender, target) {
+        return Ok(());
+    }
+    // A shell continues the jobs of its session, whoever they run as.
+    let session = |task| read_sid(process_state_key(task));
+    if signum == SIGCONT && session(sender) == session(target) {
+        return Ok(());
+    }
+    // One that was released meanwhile has no credentials to compare.
+    if !signal_target_exists(target) {
+        return Err(ESRCH);
+    }
+    Err(EPERM)
+}
+
+/// The effective user of `target` does not count: who starts a set-user-ID
+/// program may still signal it, and whom it acts for may not.
+fn kill_ok_by_cred(sender: u64, target: u64) -> bool {
+    let (sender_ids, ids) = (read_uidgid(sender), read_uidgid(target));
+    let owns = |uid| uid == ids.suid || uid == ids.uid;
+    owns(sender_ids.euid) || owns(sender_ids.uid) || task_capable_over(sender, target, CAP_KILL)
 }
 
 /// Does a signal target tid exist? A live task satisfies at least one
@@ -12371,6 +12840,7 @@ struct ImportedSiginfo {
     signo: u32,
     code: i32,
     pid: u32,
+    uid: u32,
     value: u64,
 }
 
@@ -12392,36 +12862,37 @@ fn import_queued_siginfo(info_ptr: u64) -> Result<ImportedSiginfo, u64> {
         // si_pid (offset 16 in the rt union) — musl/glibc `sigqueue` fill
         // getpid() here, and consumers reply to it.
         pid: u32::from_ne_bytes(b[16..20].try_into().unwrap()),
+        uid: u32::from_ne_bytes(b[20..24].try_into().unwrap()),
         value: u64::from_ne_bytes(b[24..32].try_into().unwrap()),
     })
 }
 
-/// Deliver an imported siginfo (sigqueue/rt_sigqueueinfo/rt_tgsigqueueinfo/
-/// pidfd_send_signal) to `target`: run the stop/cont bookkeeping, then
-/// atomically store the payload AND set the pending bit (so a racing sigwait
-/// consumer can never strand the bit over an emptied queue — see
-/// [`sigqueue_store_and_raise_bit`]), then run the raise notify (generation
-/// bumps + wake) outside the bucket lock. Returns the post-enqueue queue depth
-/// for sender back-pressure, or `None` when the RT per-task cap is hit (caller
-/// surfaces -EAGAIN; nothing was queued or raised).
-///
-/// Replaces the former `enqueue_imported_siginfo` + `raise_signal_pending`
-/// two-step, whose non-atomic gap between the store and the raise was the sigq
-/// spurious-`sival=0` bug.
+/// Deliver an imported siginfo (rt_tgsigqueueinfo, or pidfd_send_signal on a
+/// thread) to the thread `target`. Returns the post-enqueue queue depth for
+/// sender back-pressure, or `None` if there was no room for a realtime signal
+/// (-EAGAIN; nothing was sent).
 fn sigqueue_deliver_imported(target: u64, sig: u32, info: ImportedSiginfo) -> Option<usize> {
-    // Stop/cont mutual cancellation runs before the pending bit is set, exactly
-    // as in `raise_signal_pending` (a sigqueue may carry SIGSTOP/SIGCONT).
-    let resumed_stopped_task = signal_stopcont_interaction(target, sig);
-    let (depth, was_empty) =
-        sigqueue_store_and_raise_bit(target, sig, info.code, info.value, info.pid)?;
-    signal_raise_notify(target, sig, was_empty);
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if resumed_stopped_task
-        && prefer_resumed_child_handoff(&narf_scheduler::online_cpu_set().mask())
-    {
-        narf_scheduler::stackful::note_urgent_wake_preempt(target);
+    raise_thread_signal(target, sig, imported_for(target, sig, info))
+}
+
+/// `info` of the running task as the thread `target` is to see it
+/// (`send_signal_locked`): the user id is the sender's word, in the sender's
+/// namespace, and a sender that `target`'s pid namespace does not have has no
+/// pid there.
+fn imported_for(target: u64, sig: u32, info: ImportedSiginfo) -> GroupSigInfo {
+    let mut to = QueuedSiginfo::generic(info.code, info.value, info.pid);
+    if crate::syscall::siginfo_layout(sig, info.code).has_ids() {
+        let sender = current_task_id();
+        let uid = uid_from_user(sender, info.uid).unwrap_or(u32::MAX);
+        to.uid = uid_to_user(target, uid);
+        let pid = task_to_pid_raw(sender).unwrap_or(sender);
+        if report_pid_to(target, pid) == 0 {
+            to.pid = 0;
+        }
+    } else {
+        to.uid = info.uid;
     }
-    Some(depth)
+    GroupSigInfo::Queued(to)
 }
 
 /// Process-directed form of [`sigqueue_deliver_imported`]
@@ -12433,11 +12904,7 @@ fn sigqueue_deliver_imported_group(
     sig: u32,
     info: ImportedSiginfo,
 ) -> Option<usize> {
-    raise_group_signal(
-        target,
-        sig,
-        GroupSigInfo::Queued(QueuedSiginfo::generic(info.code, info.value, info.pid)),
-    )
+    raise_group_signal(target, sig, imported_for(target, sig, info))
 }
 
 #[inline]
@@ -12503,15 +12970,15 @@ const FUTEX_PRIVATE: u64 = 0x80;
 const FUTEX_CLOCK_REALTIME: u64 = 0x100;
 const FUTEX_OP_MASK: u64 = !(FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME);
 
-/// Convert Linux futex's optional `struct timespec *` to NARF's monotonic
-/// deadline. `FUTEX_WAIT` supplies a relative duration; `FUTEX_WAIT_BITSET`
-/// supplies an absolute deadline, using CLOCK_REALTIME only when requested.
+/// `futex_init_timeout`: when the wait with the optional `struct timespec *` of
+/// a futex call ends. `FUTEX_WAIT` supplies a relative duration; all others
+/// supply an absolute time, on CLOCK_REALTIME only when requested.
 fn futex_timeout_deadline(
     timeout_ptr: u64,
     absolute: bool,
     realtime: bool,
     time32: bool,
-) -> Result<Option<u64>, i64> {
+) -> Result<Option<SleepTarget>, i64> {
     if timeout_ptr == 0 {
         return Ok(None);
     }
@@ -12544,32 +13011,13 @@ fn futex_timeout_deadline(
     let requested = (seconds as u64)
         .saturating_mul(1_000_000_000)
         .saturating_add(nanoseconds as u64);
-    let monotonic_now = narf_scheduler::narf_time::monotonic_ns();
-    if !absolute {
-        return Ok(Some(monotonic_now.saturating_add(requested)));
-    }
-    if !realtime {
-        return Ok(Some(requested));
-    }
-    let wall_now = narf_scheduler::narf_time::now_wall().as_nanos();
-    let remaining = i128::from(requested).saturating_sub(wall_now);
-    let deadline = if remaining <= 0 {
-        monotonic_now
-    } else {
-        monotonic_now.saturating_add(u64::try_from(remaining).unwrap_or(u64::MAX))
-    };
-    // The wait's timer runs on the REALTIME base so a clock step moves it
-    // (`futex_setup_timer` with `CLOCK_REALTIME`).
-    if let Some(uc) = crate::user_task::current_user_task() {
-        // SAFETY: the running task's live ctx; atomics only.
-        crate::user_task::note_clock_park(
-            unsafe { &*uc },
-            narf_scheduler::narf_time::hrtimer::ClockId::Realtime,
-            deadline,
-            requested.max(1),
-        );
-    }
-    Ok(Some(deadline))
+    Ok(Some(match absolute {
+        true => SleepTarget::at(realtime, requested),
+        false => {
+            let now = narf_scheduler::narf_time::monotonic_ns();
+            SleepTarget::at(false, now.saturating_add(requested))
+        }
+    }))
 }
 
 /// Perform `FUTEX_WAKE_OP` (Linux `kernel/futex/core.c::futex_wake_op`).
@@ -12789,6 +13237,20 @@ pub(crate) fn get_futex_key(private: bool, uaddr: u64) -> Result<FutexKey, i64> 
     // The classic `futex(2)` ABI has no width or NUMA bits: it is always a
     // single 32-bit word with no node.
     get_futex_key_flags(private, uaddr, handler_sys_futex_wait::FUTEX2_SIZE_U32)
+}
+
+/// [`get_futex_key`] with FUTEX_WRITE, for a word that the kernel is going to
+/// write: `get_user_pages_fast` refuses a shared one in a read-only mapping.
+pub(crate) fn get_futex_key_write(private: bool, uaddr: u64) -> Result<FutexKey, i64> {
+    let key = get_futex_key(private, uaddr)?;
+    let mapping = match private {
+        true => None,
+        false => current_address_space().and_then(|mm| mm.page_backing(VirtAddr::new(uaddr))),
+    };
+    if mapping.is_some_and(|(perms, _)| !perms.contains(RegionPerms::WRITE)) {
+        return Err(EFAULT);
+    }
+    Ok(key)
 }
 
 /// `get_futex_key()` for the futex2 ABI, which can ask for NUMA and MPOL
@@ -13032,8 +13494,14 @@ pub(crate) fn futex_shared_key_in(
         if !perms.contains(narf_memory::RegionPerms::SHARED) {
             return Ok(mm_key());
         }
-        // `get_user_pages_fast` fails on an MADV_GUARD_INSTALL marker.
-        if space.is_guard_page(VirtAddr::new(uaddr)) {
+        // `get_user_pages_fast` fails on an MADV_GUARD_INSTALL marker, and
+        // on a `VM_IO | VM_PFNMAP` VMA (a perf ring): `check_vma_flags`.
+        // Only a device mapping's region can be one.
+        if space.is_guard_page(VirtAddr::new(uaddr))
+            || (perms.contains(narf_memory::RegionPerms::LOCK_EXEMPT)
+                && !perms.contains(narf_memory::RegionPerms::PINNABLE_RAM)
+                && crate::mapped_file::gup_refused_at(space.identity(), uaddr))
+        {
             return Err(EFAULT);
         }
         if let Some(key) = crate::mapped_file::shared_futex_key_at(space.identity(), uaddr) {
@@ -13301,26 +13769,44 @@ impl FutexQ {
     }
 }
 
-/// `FutexWaiter::slot` of a PI locker. Nothing looks one up by it.
+/// `FutexWaiter::slot` of a PI operation. Nothing looks one up by it.
 const FUTEX_PI_SLOT: u32 = u32::MAX;
 
 /// `FUTEX_BITSET_MATCH_ANY` — the bitset of every plain FUTEX_WAIT/WAKE.
 pub(crate) const FUTEX_BITSET_MATCH_ANY: u32 = 0xffff_ffff;
 
+/// Whether a queue entry belongs to one of the PI operations, which
+/// [`crate::futex_pi`] wakes. Every other operation fails with -EINVAL when it
+/// comes to such an entry, and so does a PI operation at one of the wrong kind.
+enum FutexPi {
+    /// A FUTEX_WAIT or the like.
+    None,
+    /// `futex_q::pi_state`: it waits for a PI futex.
+    Locker,
+    /// `futex_q::rt_waiter` and no `pi_state`: a FUTEX_WAIT_REQUEUE_PI that
+    /// waits on its first futex, for a FUTEX_CMP_REQUEUE_PI to move it.
+    Requeue(Arc<crate::futex_pi::RequeueWaiter>),
+}
+
 struct FutexWaiter {
     key: FutexKey,
+    /// The `prio` of `futex_q::list`, the other way round: the real-time
+    /// priority of the task when it began to wait, 0 for none
+    /// ([`crate::futex_pi::normal_priority`]).
+    priority: u8,
     tid: u64,
     slot: u32,
     waker: core::task::Waker,
     bitset: u32,
-    /// Linux's `futex_q.pi_state != NULL`: the entry of a FUTEX_LOCK_PI in
-    /// progress ([`crate::futex_pi`], which wakes it). It keeps the other futex
-    /// operations off a PI futex: they are -EINVAL on finding one.
-    pi: bool,
+    pi: FutexPi,
     q: Option<alloc::sync::Arc<FutexQ>>,
 }
 
 impl FutexWaiter {
+    fn is_pi(&self) -> bool {
+        !matches!(self.pi, FutexPi::None)
+    }
+
     fn mark_woken(&self) {
         if let Some(q) = &self.q {
             q.mark_woken((self.slot - 1) as usize);
@@ -13382,6 +13868,17 @@ impl FutexWaitQueue {
     const fn new() -> Self {
         Self { entries: futex_queue::Queue::new(), policy: None }
     }
+
+    /// `__futex_queue`: real-time tasks wait in front, by priority, and all
+    /// others behind them. Equals keep the order in which they came. What takes
+    /// waiters off the queue starts at the front and need not know. A change of
+    /// the task's priority does not move it.
+    fn queue(&mut self, waiter: FutexWaiter) -> futex_queue::Handle {
+        match waiter.priority {
+            0 => self.entries.push_back(waiter),
+            priority => self.entries.push_before(waiter, |other| other.priority < priority),
+        }
+    }
 }
 
 impl core::ops::Deref for FutexWaitQueue {
@@ -13427,7 +13924,7 @@ fn futex_waiter_info(waiter: &FutexWaiter) -> crate::futex_policy::FutexWaiterIn
     }
 }
 
-// Keep the FIFO scan in its caller; custom ranking must not add its call
+// Keep the plain scan in its caller; custom ranking must not add its call
 // frame and register spills to every ordinary single wake.
 #[inline(always)]
 fn futex_select_waiter(
@@ -13463,8 +13960,8 @@ fn futex_select_ranked_waiter(
 }
 
 /// Custom multi-wakes rank each eligible waiter once, then sort by rank and
-/// arrival position. This avoids repeated O(n) selection for each wake. The
-/// default FIFO path retains its one-pass scan and existing allocation shape.
+/// queue position. This avoids repeated O(n) selection for each wake. The
+/// default path retains its one-pass scan and existing allocation shape.
 #[inline(always)]
 fn futex_take_wake_waiters(
     queue: &mut FutexWaitQueue,
@@ -13491,7 +13988,7 @@ fn futex_take_ranked_waiters(
     n: u32,
     bitset: u32,
 ) -> (alloc::vec::Vec<FutexWaiter>, bool) {
-    if queue.iter().any(|(_, waiter)| waiter.key == key && waiter.pi) {
+    if queue.iter().any(|(_, waiter)| waiter.key == key && waiter.is_pi()) {
         return (alloc::vec::Vec::new(), true);
     }
     let mut ranked: alloc::vec::Vec<_> = queue.iter()
@@ -13597,9 +14094,10 @@ pub(crate) fn futex_register_waiter_key_bitset_gen(
     waker: core::task::Waker,
     bitset: u32,
 ) -> u64 {
+    let priority = crate::futex_pi::normal_priority(task_id);
     let mut queue = futex_wait_bucket(key).values.lock();
     // The legacy re-execute park identifies its registration by task rather
-    // than a saved handle. Refresh it in place, preserving arrival order.
+    // than a saved handle. Refresh it in place, preserving its position.
     let existing = queue.iter().find(|(_, w)| {
         w.key == key && w.tid == task_id && w.slot == FUTEX_PARK_SLOT
     }).map(|(handle, _)| handle);
@@ -13608,8 +14106,9 @@ pub(crate) fn futex_register_waiter_key_bitset_gen(
         waiter.waker = waker;
         waiter.bitset = bitset;
     } else {
-        queue.push_back(FutexWaiter {
-            key, tid: task_id, slot: FUTEX_PARK_SLOT, waker, bitset, pi: false, q: None,
+        queue.queue(FutexWaiter {
+            key, priority, tid: task_id, slot: FUTEX_PARK_SLOT, waker, bitset,
+            pi: FutexPi::None, q: None,
         });
     }
     // Still under the bucket lock: the generation as of the moment this
@@ -13651,7 +14150,8 @@ pub(crate) fn futex_waiter_count_key(key: FutexKey) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FutexTopWaiter {
     None,
-    /// A FUTEX_WAIT, on a word that PI operations are used on, too.
+    /// One without a PI state, on a word that PI operations are used on, too: a
+    /// FUTEX_WAIT, or a FUTEX_WAIT_REQUEUE_PI that has yet to be requeued.
     Plain,
     Pi,
 }
@@ -13662,31 +14162,103 @@ pub(crate) fn futex_top_waiter(key: FutexKey) -> FutexTopWaiter {
     let first = queue.iter().find(|(_, waiter)| waiter.key == key);
     match first {
         None => FutexTopWaiter::None,
-        Some((_, waiter)) if waiter.pi => FutexTopWaiter::Pi,
+        Some((_, waiter)) if matches!(waiter.pi, FutexPi::Locker) => FutexTopWaiter::Pi,
         Some(_) => FutexTopWaiter::Plain,
     }
 }
 
-/// `__futex_queue` for a FUTEX_LOCK_PI of `task`.
-pub(crate) fn futex_queue_pi(key: FutexKey, task: u64) {
-    futex_wait_bucket(key).values.lock().push_back(FutexWaiter {
+/// `__futex_queue` for a PI operation of `task`.
+fn futex_queue_pi_as(key: FutexKey, task: u64, pi: FutexPi) {
+    let waiter = FutexWaiter {
         key,
+        priority: crate::futex_pi::normal_priority(task),
         tid: task,
         slot: FUTEX_PI_SLOT,
         waker: core::task::Waker::noop().clone(),
         bitset: FUTEX_BITSET_MATCH_ANY,
-        pi: true,
+        pi,
         q: None,
-    });
+    };
+    futex_wait_bucket(key).values.lock().queue(waiter);
 }
 
-/// `futex_unqueue_pi`: undo [`futex_queue_pi`].
+/// [`futex_queue_pi_as`] for a `task` that waits for the PI futex `key`.
+pub(crate) fn futex_queue_pi(key: FutexKey, task: u64) {
+    futex_queue_pi_as(key, task, FutexPi::Locker);
+}
+
+/// [`futex_queue_pi_as`] for a FUTEX_WAIT_REQUEUE_PI on its first futex.
+pub(crate) fn futex_queue_requeue_pi(
+    key: FutexKey,
+    task: u64,
+    waiter: Arc<crate::futex_pi::RequeueWaiter>,
+) {
+    futex_queue_pi_as(key, task, FutexPi::Requeue(waiter));
+}
+
+fn futex_find_pi(queue: &FutexWaitQueue, key: FutexKey, task: u64) -> Option<futex_queue::Handle> {
+    let mut waiters = queue.iter();
+    let entry = waiters.find(|(_, w)| w.is_pi() && w.key == key && w.tid == task);
+    entry.map(|(handle, _)| handle)
+}
+
+/// `futex_unqueue_pi`: undo [`futex_queue_pi`] or [`futex_queue_requeue_pi`].
 pub(crate) fn futex_unqueue_pi(key: FutexKey, task: u64) {
     let mut queue = futex_wait_bucket(key).values.lock();
-    let entry = queue.iter().find(|(_, w)| w.pi && w.key == key && w.tid == task);
-    let handle = entry.map(|(handle, _)| handle);
-    if let Some(handle) = handle {
-        queue.remove(handle);
+    let handle = futex_find_pi(&queue, key, task);
+    let waiter = handle.and_then(|handle| queue.remove(handle));
+    drop(queue);
+    drop(waiter);
+}
+
+/// `requeue_futex`: the FUTEX_WAIT_REQUEUE_PI of `task` on `key` waits for the PI
+/// futex `key2` from now on. Nothing happens if the executor dropped it.
+pub(crate) fn futex_requeue_pi(key: FutexKey, key2: FutexKey, task: u64) {
+    let mut queue = futex_wait_bucket(key).values.lock();
+    let Some(handle) = futex_find_pi(&queue, key, task) else {
+        return;
+    };
+    let same_bucket = futex_bucket_index(key) == futex_bucket_index(key2);
+    let before = if same_bucket {
+        // As in [`futex_requeue_same_bucket`].
+        let waiter = queue.get_mut(handle).expect("futex queue link");
+        waiter.key = key2;
+        let before = core::mem::replace(&mut waiter.pi, FutexPi::Locker);
+        queue.renew_arrival(handle);
+        drop(queue);
+        before
+    } else {
+        let mut waiter = queue.remove(handle).expect("futex queue link");
+        drop(queue);
+        waiter.key = key2;
+        let before = core::mem::replace(&mut waiter.pi, FutexPi::Locker);
+        futex_wait_bucket(key2).values.lock().queue(waiter);
+        before
+    };
+    // Perhaps the last use of the [`RequeueWaiter`], so not under the lock.
+    //
+    // [`RequeueWaiter`]: crate::futex_pi::RequeueWaiter
+    drop(before);
+}
+
+/// How many waiters have arrived at `key`'s bucket so far.
+pub(crate) fn futex_arrivals(key: FutexKey) -> u64 {
+    futex_wait_bucket(key).values.lock().arrivals()
+}
+
+/// The next waiter that a FUTEX_CMP_REQUEUE_PI on `key` has to move, of those
+/// that were there at `arrivals` ([`futex_arrivals`]). `Err(EINVAL)` if that is
+/// not a FUTEX_WAIT_REQUEUE_PI on its first futex.
+pub(crate) fn futex_next_requeue_pi(
+    key: FutexKey,
+    arrivals: u64,
+) -> Result<Option<Arc<crate::futex_pi::RequeueWaiter>>, i64> {
+    let queue = futex_wait_bucket(key).values.lock();
+    let mut waiters = queue.iter();
+    match waiters.find(|(handle, w)| w.key == key && queue.arrived_by(*handle, arrivals)) {
+        None => Ok(None),
+        Some((_, FutexWaiter { pi: FutexPi::Requeue(waiter), .. })) => Ok(Some(waiter.clone())),
+        Some(_) => Err(EINVAL),
     }
 }
 
@@ -13703,7 +14275,8 @@ pub(crate) fn futex_wake_waiters_key_bitset(key: FutexKey, n: u32, bitset: u32) 
 }
 
 /// [`futex_wake_waiters_key_bitset`] for a system call: `Err(EINVAL)` if it came
-/// to a PI locker before it had woken `n`. Those it did wake stay woken.
+/// to a waiter of a PI operation before it had woken `n`. Those it did wake stay
+/// woken.
 pub(crate) fn futex_wake_checked(key: FutexKey, n: u32, bitset: u32) -> Result<usize, i64> {
     // Keep the single-wake path allocation-free. A bucket scan follows direct
     // slot links; once selected, removal is O(1), independent of task IDs.
@@ -13713,7 +14286,7 @@ pub(crate) fn futex_wake_checked(key: FutexKey, n: u32, bitset: u32) -> Result<u
             let Some(handle) = futex_select_waiter(&queue, key, bitset) else {
                 return Ok(0);
             };
-            if queue.get(handle).is_some_and(|waiter| waiter.pi) {
+            if queue.get(handle).is_some_and(|waiter| waiter.is_pi()) {
                 return Err(EINVAL);
             }
             futex_remove_woken(&mut queue, handle)
@@ -13750,7 +14323,8 @@ pub(crate) fn futex_wake_checked(key: FutexKey, n: u32, bitset: u32) -> Result<u
 pub(crate) fn futex_wake_one_key_spread(key: FutexKey) -> usize {
     let waiter = {
         let mut queue = futex_wait_bucket(key).values.lock();
-        let handle = futex_select_waiter(&queue, key, FUTEX_BITSET_MATCH_ANY);
+        let handle = futex_select_waiter(&queue, key, FUTEX_BITSET_MATCH_ANY)
+            .filter(|&handle| queue.get(handle).is_some_and(|waiter| !waiter.is_pi()));
         handle.and_then(|h| futex_remove_woken(&mut queue, h))
     };
     if let Some(waiter) = waiter {
@@ -13796,8 +14370,8 @@ fn futex_requeue_waiters(
     .unwrap_or((0, 0))
 }
 
-/// Take up to `n` waiters off `key`, and say whether a PI locker was in the way
-/// of more.
+/// Take up to `n` waiters off `key`, and say whether one of a PI operation was in
+/// the way of more.
 fn futex_take_waiters(
     queue: &mut FutexWaitQueue,
     key: FutexKey,
@@ -13810,7 +14384,7 @@ fn futex_take_waiters(
         let Some(handle) = next else { break };
         next = queue.next(handle);
         let waiter = queue.get(handle).expect("futex queue link");
-        if waiter.key == key && waiter.pi {
+        if waiter.key == key && waiter.is_pi() {
             return (movers, true);
         }
         if waiter.key == key && waiter.bitset & bitset != 0 {
@@ -13846,10 +14420,10 @@ fn futex_insert_waiters(
         waiter.key = key;
         let duplicate = futex_legacy_duplicate(queue, &waiter);
         let handle = if let Some(handle) = duplicate {
-            *queue.get_mut(handle).expect("legacy futex registration") = waiter;
+            futex_replace_duplicate(queue, handle, waiter);
             handle
         } else {
-            queue.push_back(waiter)
+            queue.queue(waiter)
         };
         futex_retarget_waiter(queue.get(handle).expect("futex queue link"), handle, &mut retarget);
     }
@@ -13871,8 +14445,19 @@ fn futex_legacy_duplicate(
     }).map(|(handle, _)| handle)
 }
 
+/// `waiter` takes the place of its task's other registration. That goes with the
+/// priority which it was queued by.
+fn futex_replace_duplicate(
+    queue: &mut FutexWaitQueue,
+    handle: futex_queue::Handle,
+    waiter: FutexWaiter,
+) {
+    let other = queue.get_mut(handle).expect("legacy futex registration");
+    *other = FutexWaiter { priority: other.priority, ..waiter };
+}
+
 /// Linux keeps a node in place when both keys hash to the same bucket.
-/// This also prevents requeue-to-self from rotating the FIFO.
+/// This also prevents requeue-to-self from rotating the queue.
 fn futex_requeue_same_bucket(
     queue: &mut FutexWaitQueue,
     key: FutexKey,
@@ -13889,7 +14474,7 @@ fn futex_requeue_same_bucket(
         if waiter.key != key {
             continue;
         }
-        if waiter.pi {
+        if waiter.is_pi() {
             return (moved, retarget, true);
         }
         // Find a destination duplicate before changing this entry's key,
@@ -13905,10 +14490,13 @@ fn futex_requeue_same_bucket(
         let target = if let Some(target) = duplicate {
             let mut waiter = queue.remove(handle).expect("futex queue link");
             waiter.key = key2;
-            *queue.get_mut(target).expect("legacy futex registration") = waiter;
+            futex_replace_duplicate(queue, target, waiter);
             target
         } else {
             queue.get_mut(handle).expect("futex queue link").key = key2;
+            if key != key2 {
+                queue.renew_arrival(handle);
+            }
             handle
         };
         futex_retarget_waiter(queue.get(target).expect("futex queue link"), target, &mut retarget);
@@ -13984,8 +14572,10 @@ pub(crate) fn futex_requeue_waiters_keyed(
             uc.futex_park_seq.fetch_add(1, Ordering::Release);
         });
     }
-    // "We should never be requeueing a futex_q with a pi_state, which is
-    // awaiting a futex_unlock_pi()." What was moved before it stays moved.
+    // "FUTEX_WAIT_REQUEUE_PI and FUTEX_CMP_REQUEUE_PI should always be paired
+    // with each other and no other futex ops. We should never be requeueing a
+    // futex_q with a pi_state, which is awaiting a futex_unlock_pi()." What was
+    // moved before it stays moved.
     if pi { Err(EINVAL) } else { Ok((woken, moved)) }
 }
 
@@ -14264,6 +14854,7 @@ fn futex_queue(
     bitset: u32,
     q: &alloc::sync::Arc<FutexQ>,
 ) {
+    let priority = crate::futex_pi::normal_priority(tid);
     let mut queue = futex_wait_bucket(key).values.lock();
     let mut location = q.location(idx).lock();
     assert_eq!(location.key, key);
@@ -14275,8 +14866,9 @@ fn futex_queue(
         return;
     }
     q.entry(idx).woken.store(false, Ordering::Relaxed);
-    location.handle = Some(queue.push_back(FutexWaiter {
-        key, tid, slot: idx as u32 + 1, waker, bitset, pi: false, q: Some(q.clone()),
+    location.handle = Some(queue.queue(FutexWaiter {
+        key, priority, tid, slot: idx as u32 + 1, waker, bitset, pi: FutexPi::None,
+        q: Some(q.clone()),
     }));
 }
 
@@ -14383,7 +14975,7 @@ fn futex_unqueue_multiple(q: &FutexQ, n: usize, tid: u64) -> Option<usize> {
 pub(crate) fn futex_block(
     ctx: &mut dyn TrapContext,
     words: &[FutexWaitWord],
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
 ) -> FutexBlock {
     // Fast-fail BEFORE the wait machinery: the setup loop below fails the
     // wait with the same errno when the first word already moved
@@ -14432,8 +15024,7 @@ pub(crate) fn futex_block(
         uc.futex_uaddr.store(0, Ordering::Release);
         uc.futex_namespace.store(0, Ordering::Release);
         // Before the first queue — see "Lost wakes" above.
-        uc.sleep_deadline_ns
-            .store(deadline.unwrap_or(u64::MAX), Ordering::Release);
+        park_until(uc, deadline);
         uc.futex_block_active.store(true, Ordering::Release);
         let mut queued = 0;
         let mut setup_errno = 0;
@@ -14472,9 +15063,7 @@ pub(crate) fn futex_block(
             finish(uc);
             return woken.map_or(FutexBlock::Errno(setup_errno), FutexBlock::Woken);
         }
-        let expired =
-            |d: Option<u64>| d.is_some_and(|d| narf_scheduler::narf_time::monotonic_ns() >= d);
-        if !expired(deadline) {
+        if !deadline.is_some_and(SleepTarget::passed) {
             // SAFETY: uctx is live for the trap round-trip; the own-stack
             // park returns here when the wait ends.
             unsafe {
@@ -14488,7 +15077,7 @@ pub(crate) fn futex_block(
         if let Some(idx) = woken {
             return FutexBlock::Woken(idx);
         }
-        if expired(deadline) {
+        if deadline.is_some_and(SleepTarget::passed) {
             return FutexBlock::Errno(ETIMEDOUT);
         }
         // `signal_pending(current)`. The raw pending set, not just the
@@ -14537,7 +15126,7 @@ pub(crate) fn futex_wait_legacy(
     uaddr: u64,
     key: FutexKey,
     val: u32,
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
     bitset: u32,
 ) {
     // Seqlock read: sample the wake generation BEFORE reading `*uaddr` (see
@@ -14552,8 +15141,7 @@ pub(crate) fn futex_wait_legacy(
         ctx.set_return(SyscallReturn::ok((-EAGAIN) as u64));
         return;
     }
-    let deadline = deadline.unwrap_or(u64::MAX);
-    if deadline <= narf_scheduler::narf_time::monotonic_ns() {
+    if deadline.is_some_and(SleepTarget::passed) {
         ctx.set_return(SyscallReturn::ok((-ETIMEDOUT) as u64));
         return;
     }
@@ -14572,7 +15160,7 @@ pub(crate) fn futex_wait_legacy(
             // A plain wait parks as a plain waiter: never a PI handoff
             // candidate, even on a PI word (Refs #2574).
             futex_park_publish(uc, uaddr, key, bitset);
-            uc.sleep_deadline_ns.store(deadline, Ordering::Release);
+            park_until(uc, deadline);
             ctx.save_user_state(uc.state.get() as *mut u8);
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
             if narf_scheduler::stackful::user_own_stack_enabled() {
@@ -14596,7 +15184,7 @@ pub(crate) fn futex_wait_one(
     uaddr: u64,
     key: FutexKey,
     val: u32,
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
     bitset: u32,
 ) -> bool {
     let word = FutexWaitWord {
@@ -14736,7 +15324,7 @@ pub const SYSCALL_NUM_NONE: u32 = u32::MAX;
 /// SA_RESTART" set. The check is keyed on `Syscall::from_raw` so a
 /// versioned wire number (top byte = version) still resolves to the
 /// canonical syscall.
-fn is_restartable_syscall(raw: u32) -> bool {
+pub(crate) fn is_restartable_syscall(raw: u32) -> bool {
     if raw == SYSCALL_NUM_NONE {
         return false;
     }
@@ -14824,9 +15412,12 @@ fn build_delivery_params(
         si_addr,
         si_value,
         si_pid,
-        // The caller stamps this after building: only the syscall-exit
-        // delivery path can know the frame is a restart-pending park.
+        // The caller stamps these after building: only an asynchronous signal
+        // has a sender, and only the syscall-exit delivery path can know the
+        // frame is a restart-pending park.
+        si_uid: 0,
         prerewound_syscall: false,
+        si_raw: None,
     }
 }
 
@@ -14885,6 +15476,44 @@ pub(crate) fn default_signal_delivery_restricted(
     restrict: u64,
     prerewound: bool,
 ) -> bool {
+    let at = signal_delivery_at(syscall_no, prerewound);
+    signal_delivery_with(ctx, syscall_no, restrict, prerewound, at)
+}
+
+/// Delivery on the return from system call `nr`, which has completed: a
+/// handler does not restart it, and a tracer that stops the thread here sees
+/// what it returned.
+#[inline]
+pub(crate) fn default_signal_delivery_after_syscall(ctx: &mut dyn TrapContext, nr: u32) -> bool {
+    let at = crate::ptrace::At::Returned(u64::from(nr));
+    signal_delivery_with(ctx, SYSCALL_NUM_NONE, u64::MAX, false, at)
+}
+
+/// Where the registers of a thread that stops on this return are: the
+/// register view its tracer gets.
+fn signal_delivery_at(syscall_no: u32, prerewound: bool) -> crate::ptrace::At {
+    if syscall_no == SYSCALL_NUM_NONE {
+        return crate::ptrace::At::User;
+    }
+    let nr = u64::from(syscall_no);
+    if !prerewound {
+        return crate::ptrace::At::Returned(nr);
+    }
+    let kind = crate::user_task::current_user_task().map_or(
+        crate::user_task::SYSCALL_RESTART_SYS,
+        // SAFETY: the in-flight task's poller-pinned ctx; atomic load.
+        |u| unsafe { (*u).syscall_restart_kind.load(Ordering::Acquire) },
+    );
+    crate::ptrace::At::Restart(nr, kind)
+}
+
+fn signal_delivery_with(
+    ctx: &mut dyn TrapContext,
+    syscall_no: u32,
+    restrict: u64,
+    prerewound: bool,
+    at: crate::ptrace::At,
+) -> bool {
     if !ctx.returning_to_user() {
         return false;
     }
@@ -14911,16 +15540,19 @@ pub(crate) fn default_signal_delivery_restricted(
         task.signal_delivery_notified.load(Ordering::Acquire)
             && task.signal_delivery_notified.swap(false, Ordering::AcqRel)
     }).unwrap_or(true);
-    // The common syscall-return case has no pending signals anywhere. Avoid
-    // resolving the current task and locking its sharded B-tree until a writer
-    // has published a non-empty pending bitmap.
-    if SIGNAL_PENDING_TASKS.load(Ordering::Acquire) == 0 && !group_stops_active() {
+    let task = current_task_id();
+    // The common syscall-return case has no pending signals anywhere and no
+    // stop to take part in. Avoid locking the task's sharded B-tree until a
+    // writer has published a non-empty pending bitmap.
+    if SIGNAL_PENDING_TASKS.load(Ordering::Acquire) == 0
+        && crate::jobctl::flags(task) & crate::jobctl::PENDING_MASK == 0
+        && !crate::jobctl::notify_pending(task)
+    {
         return false;
     }
-    let task = current_task_id();
     let selected = notified || signal_pending_private(task) & !signal_mask_of(task) != 0;
     let allowed = if selected { restrict } else { restrict & UNBLOCKABLE_MASK };
-    let delivered = default_signal_delivery_restricted_active(ctx, syscall_no, allowed, prerewound);
+    let delivered = signal_delivery_loop(ctx, syscall_no, allowed, prerewound, at);
     if let Some(ptr) = user {
         // SAFETY: as above; only atomic notification state is touched.
         let uctx = unsafe { &*ptr };
@@ -14930,63 +15562,135 @@ pub(crate) fn default_signal_delivery_restricted(
         }
         // `recalc_sigpending`: work this return did not finish — a second
         // pending signal, one held back by a sigwait reservation or by
-        // `restrict`, a stop still assembling — keeps the hint set.
-        if signal_pending_private(task) & !mask != 0 || task_job_stopped(task) {
+        // `restrict`, a stop or trap still to take — keeps the hint set.
+        if signal_pending_private(task) & !mask != 0 || crate::jobctl::pending(task) {
             uctx.sigpending.store(true, Ordering::Release);
         }
     }
     delivered
 }
 
+/// What the default action of a signal left to do.
+enum Dispatched {
+    /// The thread runs a handler or is gone: the return goes ahead.
+    Done,
+    /// The signal was dropped, or the thread stopped and went on: look for
+    /// more.
+    Again,
+}
+
+/// `get_signal`, the loop: the stops and traps the running thread has to take,
+/// then the signals it has to take, one after another, until one is for a
+/// handler or ends it. True if it did anything.
 #[inline(never)]
-fn default_signal_delivery_restricted_active(
+fn signal_delivery_loop(
     ctx: &mut dyn TrapContext,
     syscall_no: u32,
     restrict: u64,
     prerewound: bool,
+    at: crate::ptrace::At,
 ) -> bool {
     let task = current_task_id();
-
-    // `get_signal`: "Has this task already been marked for death?" — before
-    // anything is dequeued, so that no signal meant for the process is lost
-    // with a thread that an exec ends.
-    if crate::group_exec::condemned(task) {
-        exit_condemned_thread(ctx);
-        return true;
-    }
-
-    // A group stop (`do_signal_stop`) marked this thread stopped while it was
-    // running: stop here, at its exit to user mode, and count it toward the
-    // group's CLD_STOPPED report.
-    //
-    // Not when SIGKILL is pending: a fatal signal ends a stop (`get_signal`
-    // tests `fatal_signal_pending` before `do_signal_stop`), and it must be
-    // delivered here. Parking first and returning made a SIGSTOPped task
-    // that was blocked in a syscall immortal: SIGKILL woke it, its syscall
-    // re-executed, and every exit to user mode stopped it again before the
-    // SIGKILL could be taken — `kill -9` of a stopped process hung its
-    // parent's waitpid.
-    if task_job_stopped(task) && !task_fatal_signal_pending(task) {
-        group_stop_participate(task);
-        park_current_stopped(ctx);
-        if !task_fatal_signal_pending(task) {
+    let mut acted = false;
+    loop {
+        // `get_signal`: "Has this task already been marked for death?" — before
+        // anything is dequeued, so that no signal meant for the process is lost
+        // with a thread that an exec ends.
+        if crate::group_exec::condemned(task) {
+            exit_condemned_thread(ctx);
             return true;
         }
+        // `SIGNAL_CLD_MASK`: SIGCONT ended a stop of the process, and this
+        // thread tells the parent.
+        notify_continued(task);
+        // A fatal signal ends a stop and is taken before one (`get_signal`
+        // tests `fatal_signal_pending` first). Stopping first made a SIGSTOPped
+        // task that was blocked in a syscall immortal.
+        if !task_fatal_signal_pending(task) {
+            let state = crate::jobctl::flags(task);
+            if state & crate::jobctl::STOP_PENDING != 0 {
+                // `do_signal_stop(0)`: a stop of the process that another
+                // thread started.
+                match stop_current(ctx, task, 0) {
+                    StopTaken::Stopped => {
+                        acted = true;
+                        continue;
+                    }
+                    StopTaken::Stays => return true,
+                    StopTaken::Not => {}
+                }
+            }
+            if crate::jobctl::flags(task) & crate::jobctl::TRAP_MASK != 0 {
+                // `do_jobctl_trap`.
+                match crate::ptrace::jobctl_trap(ctx, at) {
+                    crate::ptrace::TrapEnd::NotTrapped => {}
+                    crate::ptrace::TrapEnd::Resumed => {
+                        acted = true;
+                        continue;
+                    }
+                    crate::ptrace::TrapEnd::Stays => return true,
+                }
+            }
+        }
+        // Private and group-shared pending together (`dequeue_signal` reads
+        // `tsk->pending`, then `signal->shared_pending`).
+        let Some((signum, src)) = pick_deliverable(task, restrict) else {
+            return acted;
+        };
+        // Own this exact instance before looking up its action or writing user
+        // memory. Selection above is only a hint: a sibling sigwait/signalfd may
+        // have consumed it in the meantime. The outer None means the hint went
+        // stale; an inner None is a real pending signal without queued siginfo.
+        // No queue or pending-set lock remains held across frame construction.
+        let Some((_, queued)) = sigwait_take_locked(src, sig_bit(signum)) else {
+            return acted;
+        };
+        acted = true;
+        if crate::jobctl::is_stop_signal(signum) {
+            // `JOBCTL_STOP_DEQUEUED`: a SIGCONT from here on takes it back.
+            crate::jobctl::dequeue_stop(task);
+        }
+        let mut signum = signum;
+        let mut traced_info = None;
+        if signum != 9 && crate::ptrace::is_traced(task) {
+            // `ptrace_signal`: the tracer sees it first, and may cancel it,
+            // change it or change its siginfo.
+            let info = ptrace_signal_siginfo(signum, queued);
+            match crate::ptrace::ptrace_signal(ctx, signum, info, src, at) {
+                crate::ptrace::Delivery::Cancelled => continue,
+                crate::ptrace::Delivery::Stays => return true,
+                crate::ptrace::Delivery::Deliver(signr, info) => {
+                    signum = signr;
+                    traced_info = Some(info);
+                }
+            }
+        }
+        let info = match traced_info {
+            Some(bytes) => {
+                let mut params = SigDeliveryParams {
+                    signum,
+                    ..SigDeliveryParams::default()
+                };
+                params.set_siginfo_bytes(&bytes);
+                params
+            }
+            None => QueuedSiginfo::delivery(signum, queued),
+        };
+        match dispatch_signal(ctx, task, signum, src, info, syscall_no, prerewound) {
+            Dispatched::Done => return true,
+            Dispatched::Again => continue,
+        }
     }
+}
 
-    // Private and group-shared pending together (`dequeue_signal` reads
-    // `tsk->pending`, then `signal->shared_pending`).
+/// `next_signal` for the running thread over what it may take now: not what it
+/// blocks, not what a sigwait of its waits for, but SIGKILL and SIGSTOP always.
+fn pick_deliverable(task: u64, restrict: u64) -> Option<(u32, u64)> {
     let pending = signal_pending_of(task);
     if pending == 0 {
-        return false;
+        return None;
     }
     let mask = signal_bits_get(&SIGNAL_MASK, task);
-    // `& !1`: bit 0 is the POSIX null signal and is NEVER deliverable. Send
-    // paths already refuse to set it (kill/tkill/tgkill/sigqueue treat sig 0
-    // as an existence probe), but mask it here too so a stray bit-0 raise can
-    // never be taken as "signal 0" → default-action Terminate.
-    // No null-signal bit in the N-1 convention (signal 0 has no bit),
-    // so no `& !1` guard is needed — every set bit is a real signal.
     // Linux `do_sigtimedwait` `real_blocked` semantics: while this task is
     // parked in / re-executing `rt_sigtimedwait` (`sigwait_set` armed), signals
     // in the waited set belong to the WAITER — `sigwait_take_locked`
@@ -15022,70 +15726,101 @@ fn default_signal_delivery_restricted_active(
     let kill_stop = sig_bit(9) | sig_bit(19);
     let allowed = (!mask & restrict & !sigwait_reserved) | (restrict & kill_stop);
     if pending & allowed == 0 {
-        return false;
+        return None;
     }
     // `src` is the set the signal is dequeued from: every consume below
     // (pending bit, queued payload) operates on that set, not blindly on the
     // thread's private one.
-    let Some((signum, src)) = next_deliverable(task, allowed) else {
-        return false;
-    };
-    if crate::ptrace::ptrace_intercept_signal(ctx, signum) {
-        // The tracer has resumed us from the signal-delivery stop. `get_signal`
-        // loops: a signal it injected on that resume (`ptrace_signal`'s
-        // return value) is delivered now, before the return to user mode —
-        // not at whatever kernel exit comes next. Delivered late, a re-
-        // injected signal a program raised at itself arrived only after the
-        // program had already moved past the point that depended on it.
-        let _ = default_signal_delivery_restricted_active(ctx, syscall_no, restrict, prerewound);
-        return true;
+    next_deliverable(task, allowed)
+}
+
+/// How [`stop_current`] went.
+enum StopTaken {
+    /// The thread stopped and has been continued.
+    Stopped,
+    /// It stays stopped: there is no stack to sleep on, as in the test harness.
+    Stays,
+    /// It did not stop: there was nothing to stop for any more, or it is traced
+    /// and has a trap pending instead, which the caller takes next.
+    Not,
+}
+
+/// `do_signal_stop(signum)` for the running thread, and with 0 for a stop of
+/// its process that it has pending: it stops, and tells the parent if it was
+/// the last thread to. A traced thread does not stop here: it has the trap of
+/// the stop pending, and returns to take it (`do_signal_stop` returns false,
+/// and `get_signal` goes on to `do_jobctl_trap`). Its STOP_PENDING stays until
+/// that trap, so treating the trap as a stop would only come back here.
+fn stop_current(ctx: &mut dyn TrapContext, task: u64, signum: u32) -> StopTaken {
+    match crate::jobctl::stop(task, signum) {
+        crate::jobctl::Turn::Nothing | crate::jobctl::Turn::Trap => StopTaken::Not,
+        crate::jobctl::Turn::Sleep { last } => {
+            if last {
+                notify_cldstop(task, None, CLD_STOPPED);
+            }
+            if crate::user_task::stop_sleep(ctx, crate::jobctl::STOPPED) {
+                StopTaken::Stopped
+            } else {
+                StopTaken::Stays
+            }
+        }
     }
+}
 
-    // Own this exact instance before looking up its action or writing user
-    // memory. Selection above is only a hint: a sibling sigwait/signalfd may
-    // have consumed it in the meantime. The outer None means the hint went
-    // stale; an inner None is a real pending signal without queued siginfo.
-    // No queue or pending-set lock remains held across frame construction.
-    let Some((_, queued)) = sigwait_take_locked(src, sig_bit(signum)) else {
-        return false;
-    };
-
+/// The action for `signum`, which the running thread `task` took from pending
+/// set `src` with `info`: a handler's frame, nothing, or the default action.
+fn dispatch_signal(
+    ctx: &mut dyn TrapContext,
+    task: u64,
+    signum: u32,
+    src: u64,
+    info: SigDeliveryParams,
+    syscall_no: u32,
+    prerewound: bool,
+) -> Dispatched {
     let action = match sigaction_lookup_full(task, signum as usize) {
         Some(a) => a,
+        None if default_action_is_not_for(task, signum) => {
+            // It was blocked when it was sent, or a tracer let it through.
+            purge_sigqueue(src, signum);
+            return Dispatched::Again;
+        }
         None => {
             // No user handler installed → POSIX default action.
             // The instance was already dequeued with its payload above.
             match default_signal_action(signum) {
-                DefaultAction::Ignore => {
-                    // Silently consumed (existing behaviour). Discard any
-                    // queued RT payloads too — each queued ignored instance
-                    // is "delivered" by being dropped (signal(7)).
+                DefaultAction::Ignore | DefaultAction::Continue => {
+                    // Silently consumed. Discard any queued RT payloads too —
+                    // each queued ignored instance is "delivered" by being
+                    // dropped (signal(7)). SIGCONT did its work when it was
+                    // sent (`prepare_signal`).
                     purge_sigqueue(src, signum);
+                    return Dispatched::Again;
                 }
                 DefaultAction::Terminate => {
                     terminate_current_task(ctx, task, signum, false);
                     // unreachable when a UserTaskFuture is in flight.
+                    return Dispatched::Done;
                 }
                 DefaultAction::CoreDump => {
                     terminate_current_task(ctx, task, signum, true);
                     // unreachable when a UserTaskFuture is in flight.
+                    return Dispatched::Done;
                 }
                 DefaultAction::Stop => {
-                    // Job control: actually stop the task (the pending bit
-                    // was cleared above). enter_stopped records the stopped
-                    // state, notifies the parent, and parks until SIGCONT.
-                    enter_stopped(ctx, task, signum);
-                    // No executor wired (kernel-test context): enter_stopped
-                    // returns without parking — fall through and consume.
-                }
-                DefaultAction::Continue => {
-                    // A SIGCONT with no handler. The actual resume of a
-                    // stopped task happens eagerly in the raise path
-                    // (signal_stopcont_interaction); here there is just
-                    // nothing left to do — consume it.
+                    // A stop from the terminal does not stop a process group
+                    // that nobody outside could continue. Checked before the
+                    // stop, as anything may have changed since the signal was
+                    // sent.
+                    if signum != 19 && is_current_pgrp_orphaned() {
+                        return Dispatched::Again;
+                    }
+                    return match stop_current(ctx, task, signum) {
+                        StopTaken::Stays => Dispatched::Done,
+                        StopTaken::Stopped | StopTaken::Not => Dispatched::Again,
+                    };
                 }
             }
-            return true;
         }
     };
     // SIG_IGN (handler == 1) is NOT a real handler: silently consume the
@@ -15097,15 +15832,28 @@ fn default_signal_delivery_restricted_active(
     if action.handler <= 1 {
         // SIG_IGN consumes every queued RT instance with the bit.
         purge_sigqueue(src, signum);
-        return true;
+        return Dispatched::Again;
     }
-    // Async signals: si_code = SI_USER (0), si_addr = 0 — unless this
-    // instance was queued by rt_sigqueueinfo/sigqueue, in which case
-    // honour the si_code (SI_QUEUE) + si_value owned by the atomic dequeue.
-    let info = QueuedSiginfo::delivery(signum, queued);
+    let _ = deliver_to_handler(ctx, task, signum, action, info, syscall_no, prerewound);
+    Dispatched::Done
+}
+
+/// `handle_signal`: build the frame of `action`'s handler for `signum` with
+/// `info`.
+fn deliver_to_handler(
+    ctx: &mut dyn TrapContext,
+    task: u64,
+    signum: u32,
+    action: SigAction,
+    info: SigDeliveryParams,
+    syscall_no: u32,
+    prerewound: bool,
+) -> bool {
+    // The siginfo it was sent with, or the one its tracer gave it.
     let mut params = build_delivery_params(
         task, action, signum, syscall_no, info.si_code, info.si_addr, info.si_value, info.si_pid,
     );
+    params.si_uid = info.si_uid;
     params.prerewound_syscall = prerewound;
     if prerewound {
         // The park's own restart errno refines the syscall-number table
@@ -15231,7 +15979,7 @@ fn force_signal_frame_fault(ctx: &mut dyn TrapContext, failed_signal: u32) -> bo
     if blocked {
         set_signal_mask_for_task(task, mask & !sig_bit(SIGSEGV));
     }
-    if sync_signal_hook().is_some_and(|hook| hook(ctx, 13, SyncFaultInfo { addr: 0, bus: false })) {
+    if sync_signal_hook().is_some_and(|hook| hook(ctx, 13, SyncFaultInfo::default())) {
         return true;
     }
     terminate_current_task(ctx, task, SIGSEGV, true);
@@ -15284,9 +16032,16 @@ pub fn vector_to_signum(vector: u64) -> Option<u32> {
         13 => Some(SIGSEGV), // #GP general protection
         14 => Some(SIGSEGV), // #PF page fault
         17 => Some(SIGBUS),  // #AC alignment check
+        SYNC_HW_BREAKPOINT => Some(SIGTRAP),
         _ => None,
     }
 }
+
+/// The sync-fault vector of an arm64 hardware breakpoint or watchpoint
+/// exception from EL0 (`ESR_ELx_EC_BREAKPT_LOW`, `ESR_ELx_EC_WATCHPT_LOW`):
+/// SIGTRAP `TRAP_HWBKPT` at its trigger address, the PC or the watched
+/// address. Not an x86 vector.
+pub const SYNC_HW_BREAKPOINT: u64 = 0x100;
 
 /// Per-fault payload the arch trap path hands to the sync-signal
 /// hook. Wave-58: `addr` is the faulting address (CR2 on x86_64
@@ -15301,6 +16056,9 @@ pub struct SyncFaultInfo {
     /// Delivered as SIGBUS / `BUS_ADRERR` rather than SIGSEGV — Linux
     /// `do_sigbus` for a `VM_FAULT_SIGBUS` user fault.
     pub bus: bool,
+    /// The protection key of the mapping, for a page fault that it caused:
+    /// SIGSEGV / `SEGV_PKUERR` with this as `si_pkey`.
+    pub pkey: Option<u8>,
 }
 
 /// Function-pointer hook the arch trap dispatcher calls for
@@ -15466,8 +16224,8 @@ fn dump_fatal_x86_address_space(fault_va: u64) {
 /// its marker faults `VM_FAULT_SIGSEGV`, which x86 `mm_fault_error` sends to
 /// `bad_area_nosemaphore` and arm64 `do_page_fault` reports as MAPERR.
 ///
-/// LINUX-GAP: a protection-key violation is `SEGV_PKUERR` (4) on Linux;
-/// NARF reports it as `SEGV_ACCERR`.
+/// A protection-key violation never gets here: the trap handler knows of it
+/// ([`SyncFaultInfo::pkey`]).
 pub(crate) fn page_fault_si_code(addr: u64) -> i32 {
     let va = narf_memory::VirtAddr::new(addr);
     let mapped = current_address_space()
@@ -15497,10 +16255,13 @@ impl Drop for FatalDiagnosticGuard {
 /// table above `dump_fatal_x86_address_space`).
 fn sync_fault_si(vector: u64, info: &SyncFaultInfo) -> (i32, u64) {
     match vector {
+        // The si_code of an x86 #DB is DR6's reason (`get_si_code`), which
+        // `default_sync_signal_delivery` puts in its place.
         1 => (2 /* TRAP_TRACE */, info.addr),
         // BUS_ADRERR (2): "nonexistent physical address" — the page is
         // mapped, but the file behind it could not supply it.
         14 if info.bus => (2, info.addr),
+        14 if info.pkey.is_some() => (4 /* SEGV_PKUERR */, info.addr),
         14 => (page_fault_si_code(info.addr), info.addr),
         13 => (0x80 /* SI_KERNEL */, info.addr),
         6 => (1 /* ILL_ILLOPC */, info.addr),
@@ -15508,12 +16269,37 @@ fn sync_fault_si(vector: u64, info: &SyncFaultInfo) -> (i32, u64) {
         0 => (1 /* FPE_INTDIV */, info.addr),
         4 => (2 /* FPE_INTOVF */, info.addr),
         3 => (1 /* TRAP_BRKPT */, info.addr),
+        SYNC_HW_BREAKPOINT => (4 /* TRAP_HWBKPT */, info.addr),
         // SI_KERNEL (0x80), not 0: a fault must keep a POSITIVE si_code so the
         // arch siginfo builder writes `si_addr` at the union offset 16 (a
         // non-positive code there means "user/queue-origin" → si_pid instead).
         _ => (0x80, info.addr),
     }
 }
+
+/// The debug exceptions arm64 takes from EL0 raise Linux's SIGTRAP: a step
+/// `TRAP_TRACE` (`do_el0_softstep`), a hardware breakpoint or watchpoint
+/// `TRAP_HWBKPT` (`ptrace_hbptriggered`), at the address the frame gives.
+fn smoke_sync_fault_debug_exceptions_are_sigtrap() -> narf_kernel_test::TestResult {
+    let info = SyncFaultInfo {
+        addr: 0x40_2000,
+        bus: false,
+        pkey: None,
+    };
+    if vector_to_signum(SYNC_HW_BREAKPOINT) != Some(SIGTRAP)
+        || sync_fault_si(SYNC_HW_BREAKPOINT, &info) != (4, 0x40_2000)
+    {
+        return narf_kernel_test::TestResult::Fail("a hardware breakpoint is not TRAP_HWBKPT");
+    }
+    if vector_to_signum(1) != Some(SIGTRAP) || sync_fault_si(1, &info) != (2, 0x40_2000) {
+        return narf_kernel_test::TestResult::Fail("a step is not TRAP_TRACE");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "userspace/signals",
+    smoke_sync_fault_debug_exceptions_are_sigtrap
+);
 
 /// The task a synchronous fault belongs to: Linux's `current`. A fault
 /// taken while this CPU runs a user task is that task's, whatever
@@ -15536,8 +16322,9 @@ fn sync_fault_task() -> u64 {
 /// forced signal is delivered to, or `None` for the default action. A
 /// blocked or ignored signal — or any, with `handler_exit` (Linux
 /// `HANDLER_EXIT`) — has its disposition reset to SIG_DFL and is
-/// unblocked, so the task cannot mask or ignore its way past it.
-fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Option<SigAction> {
+/// unblocked, so the task cannot mask or ignore its way past it. If nothing
+/// handles the signal, init has no protection left, unless it is debugged.
+pub(crate) fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Option<SigAction> {
     let bit = sig_bit(signum);
     let action = sigaction_lookup_full(task, signum as usize);
     let blocked = signal_mask_of(task) & bit != 0;
@@ -15552,6 +16339,9 @@ fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Option<SigAct
     if blocked {
         let _ = set_signal_mask_for_task(task, signal_mask_of(task) & !bit);
     }
+    if handler_exit || !crate::ptrace::is_traced(task) {
+        set_signal_unkillable(task, false);
+    }
     None
 }
 
@@ -15560,6 +16350,23 @@ pub fn default_sync_signal_delivery(
     vector: u64,
     info: SyncFaultInfo,
 ) -> bool {
+    // An x86 #DB says why it trapped in DR6, read first (`exc_debug_user`):
+    // a step, a hardware breakpoint, an icebp, or nothing that raises a
+    // signal.
+    #[cfg(target_arch = "x86_64")]
+    let db_code = if vector == 1 {
+        match crate::ptrace::debugreg::user_trap_now(ctx) {
+            Some(code) => Some(code),
+            None => return true,
+        }
+    } else {
+        None
+    };
+    #[cfg(target_arch = "x86_64")]
+    let sync_fault_si = |vector: u64, info: &SyncFaultInfo| {
+        let (code, addr) = sync_fault_si(vector, info);
+        (db_code.unwrap_or(code), addr)
+    };
     let signum = if vector == 14 && info.bus {
         SIGBUS
     } else {
@@ -15571,9 +16378,10 @@ pub fn default_sync_signal_delivery(
     // A tracer sees the fault's own siginfo at the signal-delivery stop
     // (PTRACE_GETSIGINFO): strace prints `--- SIGSEGV {si_code=SEGV_MAPERR,
     // si_addr=...} ---` from it.
+    let si_pkey = u64::from(info.pkey.unwrap_or(0));
     let ptrace_info = {
         let (code, addr) = sync_fault_si(vector, &info);
-        crate::handlers::ptrace_fault_siginfo(signum, code, addr, 0)
+        crate::handlers::ptrace_fault_siginfo(signum, code, addr, si_pkey)
     };
     let task = sync_fault_task();
     // `force_sig_fault` → `force_sig_info_to_task(.., HANDLER_CURRENT)`: a
@@ -15583,9 +16391,10 @@ pub fn default_sync_signal_delivery(
     // instruction for ever (SIG_IGN's handler value is 1: "delivering" it
     // jumped to address 1, which faulted again).
     let forced = force_sig_action(task, signum, false);
-    if crate::ptrace::ptrace_intercept_signal_info(ctx, signum, Some(ptrace_info)) {
-        return true;
-    }
+    let traced = match trace_forced_signal(ctx, task, signum, ptrace_info, crate::ptrace::At::User) {
+        ForcedTrace::Done => return true,
+        ForcedTrace::Deliver(info) => info,
+    };
     let action = match forced {
         Some(a) => a,
         None => {
@@ -15754,17 +16563,20 @@ pub fn default_sync_signal_delivery(
     let (si_code, si_addr) = sync_fault_si(vector, &info);
     // Synchronous: not a syscall trap, so restartable_syscall =
     // false (passed via SYSCALL_NUM_NONE to is_restartable_syscall).
-    // Synchronous faults carry si_addr, not a sigqueue sigval.
-    let params = build_delivery_params(
+    // Synchronous faults carry si_addr, and si_pkey in place of a sigqueue
+    // sigval.
+    let mut params = build_delivery_params(
         task,
         action,
         signum,
         SYSCALL_NUM_NONE,
         si_code,
         si_addr,
-        0,
+        si_pkey,
         0,
     );
+    // As its tracer may have changed it.
+    params.set_siginfo_bytes(&traced);
     let interrupted_rsp = ctx.user_rsp();
     let delivered = ctx.deliver_signal(&params);
     if delivered {
@@ -15795,12 +16607,13 @@ pub fn default_sync_signal_delivery(
 }
 
 /// The `last_siginfo` of a ptrace notification stop (`ptrace_do_notify`):
-/// `si_signo = SIGTRAP`, `si_code = exit_code` (`SIGTRAP | 0x80` for a
-/// TRACESYSGOOD syscall stop, `SIGTRAP | event << 8` for an event), `si_pid`
-/// and `si_uid` the stopping task's own, in its own namespaces.
-pub(crate) fn ptrace_notify_siginfo(task: u64, exit_code: u32) -> [u8; 128] {
+/// `si_signo = signr` (SIGTRAP, or the stop signal of a PTRACE_EVENT_STOP),
+/// `si_code = exit_code` (`SIGTRAP | 0x80` for a TRACESYSGOOD syscall stop,
+/// `SIGTRAP | event << 8` for an event), `si_pid` and `si_uid` the stopping
+/// task's own, in its own namespaces.
+pub(crate) fn ptrace_notify_siginfo(task: u64, signr: u32, exit_code: u32) -> [u8; 128] {
     let mut info = [0u8; 128];
-    info[0..4].copy_from_slice(&5i32.to_ne_bytes());
+    info[0..4].copy_from_slice(&(signr as i32).to_ne_bytes());
     info[8..12].copy_from_slice(&(exit_code as i32).to_ne_bytes());
     let tid = task_to_linux_tid_raw(task).unwrap_or(task);
     let pid = report_pid_to(task, tid) as u32;
@@ -15810,11 +16623,136 @@ pub(crate) fn ptrace_notify_siginfo(task: u64, exit_code: u32) -> [u8; 128] {
     info
 }
 
+/// `ptrace_signal`'s siginfo for a signal `signr` that the tracer of `task`
+/// resumed it with in place of the one it stopped at: SI_USER from the tracer,
+/// as `task` sees it.
+pub(crate) fn ptrace_injected_siginfo(task: u64, signr: u32) -> [u8; 128] {
+    let mut info = [0u8; 128];
+    info[0..4].copy_from_slice(&(signr as i32).to_ne_bytes());
+    info[8..12].copy_from_slice(&SI_USER.to_ne_bytes());
+    if let Some(tracer) = crate::ptrace::tracer_task_of(task) {
+        let tid = task_to_linux_tid_raw(tracer).unwrap_or(tracer);
+        let pid = report_pid_to(task, tid) as u32;
+        let uid = uid_to_user(task, read_uidgid(tracer).uid);
+        info[16..20].copy_from_slice(&pid.to_ne_bytes());
+        info[20..24].copy_from_slice(&uid.to_ne_bytes());
+    }
+    info
+}
+
+/// `send_signal_locked(signr, info, current, type)` of `ptrace_signal`: the
+/// signal that the tracer of the running thread `task` resumed it with waits,
+/// as it is blocked or a SIGKILL came first. Back in the pending set `src` it
+/// came from, `task`'s own or its process's.
+pub(crate) fn requeue_signal(task: u64, src: u64, signr: u32, info: &[u8; 128]) {
+    let mut params = SigDeliveryParams {
+        signum: signr,
+        ..SigDeliveryParams::default()
+    };
+    params.set_siginfo_bytes(info);
+    // All of it goes back: a fault's address and the members past it, the
+    // errno, any union a tracer chose. The fields are what the queue's own
+    // readers (sigqueue payload checks) look at.
+    let mut raw = [0u8; 48];
+    raw.copy_from_slice(&info[..48]);
+    // The sigqueue payload of a SIGPOLL is its band.
+    let pid = match crate::syscall::siginfo_layout(signr, params.si_code) {
+        crate::syscall::SiginfoLayout::Poll => params.si_addr as u32,
+        _ => params.si_pid,
+    };
+    let queued = QueuedSiginfo {
+        code: params.si_code,
+        value: params.si_value,
+        pid,
+        uid: params.si_uid,
+        extra: SiginfoExtra::Raw(raw),
+    };
+    if src == task {
+        let _ = raise_thread_signal(task, signr, GroupSigInfo::Queued(queued));
+    } else {
+        let _ = raise_group_signal(task, signr, GroupSigInfo::Queued(queued));
+    }
+}
+
+/// `sigaddset(&child->pending.signal, SIGSTOP)` of `ptrace_init_task`: the new
+/// thread `task` starts with `signum` pending, as if sent with no siginfo
+/// (`SI_USER` from pid 0).
+pub(crate) fn add_pending_signal(task: u64, signum: u32) {
+    let info = QueuedSiginfo::generic(SI_USER, 0, 0);
+    if let Sent::Raised { was_empty, .. } =
+        send_signal(task, task, signum, GroupSigInfo::Queued(info))
+    {
+        signal_raise_notify(task, signum, was_empty);
+    }
+}
+
+/// What the tracer made of a signal that the running thread takes at once,
+/// without queueing it: a CPU fault's or seccomp's.
+enum ForcedTrace {
+    /// Deliver it, with this siginfo.
+    Deliver([u8; 128]),
+    /// The tracer cancelled it, or replaced it and the other signal was taken.
+    Done,
+}
+
+/// `ptrace_signal` for the signal `signum` with `info`, which the running thread
+/// `task` takes at once; `at` is where its registers are.
+fn trace_forced_signal(
+    ctx: &mut dyn TrapContext,
+    task: u64,
+    signum: u32,
+    info: [u8; 128],
+    at: crate::ptrace::At,
+) -> ForcedTrace {
+    if !crate::ptrace::is_traced(task) {
+        return ForcedTrace::Deliver(info);
+    }
+    match crate::ptrace::ptrace_signal(ctx, signum, info, task, at) {
+        crate::ptrace::Delivery::Cancelled | crate::ptrace::Delivery::Stays => ForcedTrace::Done,
+        crate::ptrace::Delivery::Deliver(signr, info) if signr == signum => {
+            ForcedTrace::Deliver(info)
+        }
+        crate::ptrace::Delivery::Deliver(signr, info) => {
+            let mut params = SigDeliveryParams {
+                signum: signr,
+                ..SigDeliveryParams::default()
+            };
+            params.set_siginfo_bytes(&info);
+            let _ = dispatch_signal(ctx, task, signr, task, params, SYSCALL_NUM_NONE, false);
+            ForcedTrace::Done
+        }
+    }
+}
+
 /// The `last_siginfo` of a signal-delivery stop for `signum`: the siginfo the
 /// signal would have been delivered with, built from its already-dequeued
 /// payload. A queue snapshot is not ownership: another consumer may take it.
 pub(crate) fn ptrace_signal_siginfo(signum: u32, queued: Option<QueuedSiginfo>) -> [u8; 128] {
     QueuedSiginfo::delivery(signum, queued).siginfo_bytes()
+}
+
+/// PTRACE_PEEKSIGINFO's walk of `pending->list`: the siginfo of the `index`th
+/// signal queued in pending set `key`, oldest first, whether a sender or a
+/// timer queued it. A signal that is pending without its siginfo, as SIGKILL
+/// is, is not there.
+pub(crate) fn peek_queued_siginfo(key: u64, index: u64) -> Option<[u8; 128]> {
+    let queue = PendingQueue::lock(key);
+    let mut queued: alloc::vec::Vec<(u64, u32, QueuedSiginfo)> = queue
+        .infos
+        .as_ref()?
+        .range((key, 1)..=(key, 64))
+        .flat_map(|(&(_, signum), entries)| {
+            entries
+                .iter()
+                .filter(|entry| !entry.lost)
+                .map(move |entry| (entry.place, signum, entry.info))
+        })
+        .collect();
+    queued.extend(crate::posix_timer::queued_siginfos(&queue));
+    drop(queue);
+    queued.sort_unstable_by_key(|&(place, ..)| place);
+    let (_, signum, info) = *queued.get(usize::try_from(index).ok()?)?;
+    Some(ptrace_signal_siginfo(signum, Some(info)))
 }
 
 /// The `last_siginfo` of a synchronous fault's signal-delivery stop.
@@ -15831,7 +16769,9 @@ pub(crate) fn ptrace_fault_siginfo(signum: u32, si_code: i32, si_addr: u64, si_v
         si_addr,
         si_value,
         si_pid: 0,
+        si_uid: 0,
         prerewound_syscall: false,
+        si_raw: None,
     }
     .siginfo_bytes()
 }
@@ -15863,6 +16803,41 @@ pub(crate) fn task_is_exiting(task: u64) -> bool {
 ///
 /// The caller has already set the syscall's return value to its number
 /// (`syscall_rollback`).
+/// `force_sig_fault(SIGTRAP, code, addr)` for the running thread `task`, with
+/// `errno` in `si_errno` (`force_sig_ptrace_errno_trap`): a trap the kernel
+/// makes for a debugger, such as `user_single_step_report` at a stepped
+/// system call's exit or a hardware breakpoint. Like Linux's
+/// `force_sig_info_to_task`, a blocked or ignored SIGTRAP is unblocked and set
+/// to its default first. A `code` of 0 (`SI_USER`) has no address.
+pub(crate) fn force_sigtrap(task: u64, code: i32, errno: i32, addr: u64) {
+    const SIGTRAP: u32 = 5;
+    let mut raw = [0u8; 48];
+    raw[0..4].copy_from_slice(&(SIGTRAP as i32).to_ne_bytes());
+    raw[4..8].copy_from_slice(&errno.to_ne_bytes());
+    raw[8..12].copy_from_slice(&code.to_ne_bytes());
+    if code > 0 {
+        raw[16..24].copy_from_slice(&addr.to_ne_bytes());
+    }
+    force_sig_raw(task, SIGTRAP, &raw, false);
+}
+
+/// `force_sig_info_to_task(info, task, handler)` for the running thread
+/// `task`: queue `signum` with the whole `kernel_siginfo` `raw`, unblocked
+/// and not ignored; with `handler_exit` (`force_exit_sig`) its default action,
+/// whatever handler the thread has.
+pub(crate) fn force_sig_raw(task: u64, signum: u32, raw: &[u8; 48], handler_exit: bool) {
+    let _ = force_sig_action(task, signum, handler_exit);
+    let code = i32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let info = QueuedSiginfo {
+        code,
+        value: 0,
+        pid: 0,
+        uid: 0,
+        extra: SiginfoExtra::Raw(*raw),
+    };
+    let _ = raise_thread_signal(task, signum, GroupSigInfo::Queued(info));
+}
+
 pub(crate) fn force_sigsys_seccomp(
     ctx: &mut dyn TrapContext,
     task: u64,
@@ -15883,16 +16858,21 @@ pub(crate) fn force_sigsys_seccomp(
         si_pid: u32::from(data),
         ..Default::default()
     }.siginfo_bytes();
-    let Some(action) = force_sig_action(task, SIGSYS, force_coredump) else {
-        if crate::ptrace::ptrace_intercept_signal_info(ctx, SIGSYS, Some(ptrace_info)) {
-            return;
+    let action = force_sig_action(task, SIGSYS, force_coredump);
+    // A kill action's SIGSYS is `SA_IMMUTABLE`: its tracer does not see it.
+    let traced = if force_coredump {
+        ptrace_info
+    } else {
+        let at = crate::ptrace::At::Returned(u64::from(nr));
+        match trace_forced_signal(ctx, task, SIGSYS, ptrace_info, at) {
+            ForcedTrace::Done => return,
+            ForcedTrace::Deliver(info) => info,
         }
+    };
+    let Some(action) = action else {
         terminate_current_task(ctx, task, SIGSYS, true);
         return;
     };
-    if crate::ptrace::ptrace_intercept_signal_info(ctx, SIGSYS, Some(ptrace_info)) {
-        return;
-    }
     // SiginfoLayout::Sys carries `si_syscall` / `si_arch` in `si_value` (the
     // two ints at offsets 24 and 28) and `si_errno` in `si_pid`.
     let mut params = build_delivery_params(
@@ -15906,6 +16886,7 @@ pub(crate) fn force_sigsys_seccomp(
         u32::from(data),
     );
     params.restartable_syscall = false;
+    params.set_siginfo_bytes(&traced);
     let interrupted_rsp = ctx.user_rsp();
     if !ctx.deliver_signal(&params) {
         // The frame could not be placed (overflowed stack): `force_sigsegv`'s
@@ -15943,6 +16924,7 @@ const NSIG: usize = 65;
 
 /// Linux `sa_flags` bits NARF honours.
 pub const SA_NOCLDSTOP: u32 = 0x00_00_00_01;
+pub const SA_NOCLDWAIT: u32 = 0x00_00_00_02;
 pub const SA_NODEFER: u32 = 0x40_00_00_00;
 pub const SA_RESTART: u32 = 0x10_00_00_00;
 pub const SA_SIGINFO: u32 = 0x00_00_00_04;
@@ -17495,7 +18477,7 @@ pub fn maybe_deliver_signal_for_input(byte: u8) -> bool {
         return true;
     }
     // Fallback: no pgrp members resolved — deliver to the reader's process.
-    let _ = raise_group_signal(task, signum, GroupSigInfo::None);
+    let _ = raise_group_signal(task, signum, GroupSigInfo::Kernel);
     true
 }
 

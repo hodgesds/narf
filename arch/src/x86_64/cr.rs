@@ -81,6 +81,9 @@ pub const CR0_TS: u64 = 1 << 3;
 pub const CR0_NW: u64 = 1 << 29;
 /// CR0 bit: CD, cache disable (bit 30).
 pub const CR0_CD: u64 = 1 << 30;
+/// CR4 bit: PCE (bit 8). `RDPMC` is legal at any CPL while it is set
+/// (SDM Vol. 3 §2.5), not only at CPL0.
+pub const CR4_PCE: u64 = 1 << 8;
 /// CR4 bit: PGE (bit 7). Any write that changes it invalidates every TLB
 /// entry, global ones included, for every PCID (SDM Vol 3 §4.10.4.1).
 pub const CR4_PGE: u64 = 1 << 7;

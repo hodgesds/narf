@@ -506,3 +506,30 @@ fn smoke_acpi_cppc_feedback_ctrs() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/cpufreq_extra", smoke_acpi_cppc_feedback_ctrs);
+
+/// `amd_set_max_freq_ratio` on a CPU that has its capabilities in `_CPC` only.
+fn smoke_boost_ratio_from_cpc() -> TestResult {
+    let caps = |highest_perf: u64| PerfCaps {
+        highest_perf,
+        nominal_perf: 124,
+        lowest_perf: 20,
+        lowest_nonlinear_perf: 50,
+        guaranteed_perf: 0,
+        reference_perf: 124,
+        lowest_freq: 0,
+        nominal_freq: 0,
+    };
+    // A Zen 2, which says the same for all its cores or ranks them.
+    let zen2 = (0x17, 0x60);
+    if boost_and_nominal_perf_of(&[(1, caps(170)), (0, caps(170))], zen2) != Some((170, 124)) {
+        return TestResult::Fail("without a ranking it is what the CPU says");
+    }
+    if boost_and_nominal_perf_of(&[(1, caps(200)), (0, caps(170))], zen2) != Some((166, 124)) {
+        return TestResult::Fail("ranked cores have the value for preferred cores");
+    }
+    if boost_and_nominal_perf_of(&[(1, caps(170))], zen2).is_some() {
+        return TestResult::Fail("nothing is known of CPU 0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/cpufreq_extra", smoke_boost_ratio_from_cpc);

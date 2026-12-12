@@ -317,6 +317,17 @@ pub unsafe fn x86_64::pku::enable_current_cpu() -> bool;
 pub unsafe fn x86_64::pku::read() -> u32;
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn x86_64::pku::write(value: u32);
+/// The PKRU of a new program and of a signal handler: only key 0 is open.
+#[cfg(target_arch = "x86_64")]
+pub const x86_64::pku::INIT: u32 = 0x5555_5554;
+#[cfg(target_arch = "x86_64")]
+pub const fn x86_64::pku::allows(pkru: u32, key: u8, write: bool) -> bool;
+#[cfg(target_arch = "x86_64")]
+pub const fn x86_64::pku::with_rights(pkru: u32, key: u8, rights: u32) -> u32;
+/// All keys are open from `open` until `enter_handler`, which leaves `INIT`, or
+/// until it is dropped, which restores the interrupted program's value.
+#[cfg(target_arch = "x86_64")]
+pub struct x86_64::pku::HandlerKeys;
 
 /// Process PCIDs are independent of the PKS/PCID domain backend. Boot calls
 /// `enable_pcide` on every CPU, then closes the global gate after SMP discovery.
@@ -573,6 +584,19 @@ pub fn pmu::update_sampling_period(counter: &pmu::PmuCounter, period: u64);
 pub fn pmu::last_overflow_period(cpu: usize, counter: usize) -> u64; // counter = sample slot
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn pmu::handle_sampling_overflow_slots() -> u32; // GP bits 0-7, fixed N bit 8+N
+// The RDPMC index of a live counter (Linux `hwc->event_base_rdpmc`, and
+// `INTEL_PMC_FIXED_RDPMC_METRICS` for a PERF_METRICS field): GP N = N, fixed
+// N = N | 1 << 30, metrics = 1 << 30 | 1 << 29.
+#[cfg(target_arch = "x86_64")]
+pub const fn pmu::rdpmc_index(counter: &pmu::PmuCounter) -> u32;
+// Linux `perf_clear_dirty_counters`: `release` marks the counter it frees
+// dirty (`cpuc->dirty`); this zeroes the dirty counters of the current CPU no
+// event holds now. CPL0, interrupts masked.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn pmu::clear_dirty_counters();
+// CR4.PCE (bit 8): RDPMC legal at CPL3.
+#[cfg(target_arch = "x86_64")]
+pub const x86_64::cr::CR4_PCE: u64;
 
 // x86_64 hybrid core PMUs (Linux intel/core.c). pmu_hybrid: CorePmu
 // {Cpu, Core, Atom}, Topology/topology(), ResolveError, CounterClass,
@@ -749,6 +773,42 @@ pub mod cr {
     pub unsafe fn write_cr0(value: u64);
     pub unsafe fn set_task_switched();
     pub unsafe fn clear_task_switched();
+}
+
+/// User hardware breakpoints and block stepping (Linux `hw_breakpoint`,
+/// `arch_install_hw_breakpoint`, `exc_debug_user`, `local_db_save`): a task's
+/// DR0..DR3/DR7 and `DEBUGCTL.BTF`, armed by the scheduler while it runs.
+/// Every DR and MSR access is fenced on both sides.
+#[cfg(target_arch = "x86_64")]
+pub mod debugreg {
+    pub const DR6_RESERVED: u64; pub const DR_TRAP_BITS: u64; pub const DR_STEP: u64;
+    pub struct TaskDebug; // new, set_breakpoints, dr7, virtual_dr6,
+                          // set_virtual_dr6, note_triggered, blockstep,
+                          // set_blockstep, unsafe switch_in(cpu)
+    pub unsafe fn switch_out(cpu: usize);
+    pub fn armed() -> u64;
+    pub unsafe fn user_trap_cleared_btf();
+    pub unsafe fn read_reset_dr6() -> u64;
+    /// A kernel-mode #DB of an armed user breakpoint: its trap bits.
+    pub unsafe fn kernel_trap() -> Option<u64>;
+    pub const fn enabled(dr7: u64) -> u64;
+    /// DR7 clear for an NMI's duration when armed.
+    pub struct NmiGuard; // enter(), Drop
+}
+
+/// User software step, breakpoints and watchpoints (Linux
+/// `hw_breakpoint_control`, `enable_step_tsk`, `clear_os_lock`): a task's
+/// EL0-only DBGB/DBGW slots and `MDSCR_EL1.MDE`/`SS`, armed by the scheduler
+/// while it runs; `MDSCR_EL1.KDE` stays clear. Every system-register access is
+/// fenced on both sides.
+#[cfg(target_arch = "aarch64")]
+pub mod aarch64::debug {
+    pub const MAX_SLOTS: usize = 16;
+    /// (breakpoint slots, watchpoint slots, DebugVer) of ID_AA64DFR0_EL1.
+    pub fn slots() -> (usize, usize, u8);
+    pub struct TaskDebug; // new, set_step, step, set_slots(bps, wps),
+                          // unsafe switch_in(cpu)
+    pub unsafe fn switch_out(cpu: usize);
 }
 
 /// Page Attribute Table, mirroring Linux `pat_bp_init` / `pat_cpu_init` /

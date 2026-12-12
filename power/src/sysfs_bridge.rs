@@ -681,13 +681,17 @@ pub fn register_battery_sysfs(bat: BatteryDevice) {
 /// The supply is named after the adapter's ACPI device (`acpi_device_bid`,
 /// `acpi_ac_probe`), e.g. `ACAD`.
 pub fn register_ac_sysfs(adapter: AcAdapter) {
+    // Linux acpi_ac_probe checks _PSR before creating the power_supply.
+    // Keep this read for the initial cache; do not evaluate the EC twice.
+    let Ok(initial) = adapter.present() else {
+        return;
+    };
     let name = narf_aml::acpi_scan::acpi_device_bid(&adapter.path);
     let Some(kobj) = crate::acpi_supply_glue::ac_supply_dir(&adapter.path, &name) else {
         return;
     };
     kobject_add_attr(&kobj, "type", || "Mains\n".to_string());
-    let initial = adapter.present();
-    let cache = Arc::new(SupplyCache::new(initial));
+    let cache = Arc::new(SupplyCache::new(Ok(initial)));
     let read_adapter = adapter.clone();
     let read_cache = cache.clone();
     narf_filesystem::sysfs::kobject_add_fallible_attr(&kobj, "online", move || {
@@ -1729,6 +1733,20 @@ mod tests {
     );
 
     // ── AC supply naming follows the ACPI device name ───────────────
+
+    fn smoke_sysfs_ac_probe_requires_psr() -> TestResult {
+        // This synthetic path has neither an ACPI companion nor a _PSR.
+        // Before the probe gate it acquired a parentless power supply.
+        let class = class_register("power_supply");
+        register_ac_sysfs(AcAdapter {
+            path: "\\NARF.XP39".into(),
+        });
+        if class.get_child("XP39").is_some() || class.get_symlink("XP39").is_some() {
+            return TestResult::Fail("adapter without _PSR published a power supply");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/sysfs_bridge", smoke_sysfs_ac_probe_requires_psr);
 
     fn smoke_sysfs_ac_supply_name_is_device_bid() -> TestResult {
         use narf_aml::acpi_scan::acpi_device_bid;

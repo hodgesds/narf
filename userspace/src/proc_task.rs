@@ -15,7 +15,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU32, Ordering};
 
 use narf_filesystem::procfs::{ProcPriority, ProcTaskOps};
 use narf_filesystem::FsError;
@@ -39,8 +39,9 @@ const COREDUMP_FILTER_DEFAULT: u32 = 0x33;
 const COREDUMP_FILTER_BITS: u32 = 9;
 
 /// What a process is given through `/proc` and hands on to its children:
-/// `signal->oom_score_adj` and the dump filter of its `mm->flags`. Part of
-/// [`crate::group_exec::GroupExec`], which the threads share.
+/// `signal->oom_score_adj`, and from its `mm->flags` the dump filter and whether
+/// it may be dumped. Part of [`crate::group_exec::GroupExec`], which the threads
+/// share.
 #[derive(Debug)]
 pub(crate) struct ProcessSettings {
     oom_score_adj: AtomicI16,
@@ -48,6 +49,9 @@ pub(crate) struct ProcessSettings {
     /// that somebody with it wrote.
     oom_score_adj_min: AtomicI16,
     coredump_filter: AtomicU32,
+    /// `get_dumpable(mm) == SUID_DUMP_USER`. There is no `fs.suid_dumpable`, so
+    /// the only other value is SUID_DUMP_DISABLE.
+    dumpable: AtomicBool,
 }
 
 impl Default for ProcessSettings {
@@ -56,6 +60,7 @@ impl Default for ProcessSettings {
             oom_score_adj: AtomicI16::new(0),
             oom_score_adj_min: AtomicI16::new(0),
             coredump_filter: AtomicU32::new(COREDUMP_FILTER_DEFAULT),
+            dumpable: AtomicBool::new(true),
         }
     }
 }
@@ -72,6 +77,8 @@ impl ProcessSettings {
             other.coredump_filter.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        self.dumpable
+            .store(other.dumpable.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     fn set_oom_score_adj(&self, value: i16, minimum: bool) {
@@ -227,6 +234,27 @@ pub fn proc_set_coredump_filter(pid: u64, bits: u32) -> Result<(), FsError> {
     Ok(())
 }
 
+/// `get_dumpable(mm)`: may others of the same user look into the process?
+pub(crate) fn dumpable(task: u64) -> bool {
+    settings(task, |s| s.dumpable.load(Ordering::Acquire)).unwrap_or(true)
+}
+
+/// `set_dumpable` on the mm of `task`, so for every process that runs in it.
+pub(crate) fn set_dumpable(task: u64, dumpable: bool) {
+    if self::dumpable(task) == dumpable {
+        return;
+    }
+    set_dumpable_of_image(task, dumpable);
+    for other in processes_sharing_mm(task) {
+        set_dumpable_of_image(other, dumpable);
+    }
+}
+
+/// [`set_dumpable`] in an exec. The new mm is this process's alone.
+pub(crate) fn set_dumpable_of_image(task: u64, dumpable: bool) {
+    settings(task, |s| s.dumpable.store(dumpable, Ordering::Release));
+}
+
 /// `effective_prio`, with what a PI futex lends: `p->prio` and its parts.
 pub(crate) fn priority_of(task: u64) -> ProcPriority {
     /// `MAX_RT_PRIO` and `DEFAULT_PRIO`.
@@ -379,12 +407,4 @@ fn next_audit_session() -> u32 {
             return session;
         }
     }
-}
-
-/// Signals queued to `task` and its process, for `SigQ`.
-pub(crate) fn queued_signals(task: u64) -> u64 {
-    [task, crate::handlers::shared_pending_key(task)]
-        .into_iter()
-        .map(|key| crate::handlers::PendingQueue::lock(key).len() as u64)
-        .sum()
 }

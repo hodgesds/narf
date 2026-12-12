@@ -161,12 +161,9 @@ pub(crate) fn sys_reboot(ctx: &mut dyn TrapContext) {
 /// CAP_SYS_BOOT in its own user namespace, so without this the namespace
 /// check would be a way to power off the HOST.
 ///
-/// LINUX-GAP: Linux stashes the signal in `pid_ns->reboot` so
-/// `zap_pid_ns_processes()` can report it as the namespace init's exit code
-/// to whoever waits on it (that is how an outer supervisor learns "the
-/// container asked to restart" rather than "the container was killed"). NARF
-/// has no `zap_pid_ns_processes`, so the distinction between a requested
-/// restart and a requested power-off is lost: both arrive as the SIGKILL.
+/// [`zap_pid_ns_processes`] reports the signal in `pid_ns->reboot` as the end of
+/// the namespace's init to whoever waits for it. That is how a supervisor outside
+/// learns that the container asked to restart, or to stop.
 #[cfg(feature = "container")]
 fn reboot_pid_ns(ctx: &mut dyn TrapContext, cmd: u64) -> bool {
     const SIGKILL: u32 = 9;
@@ -182,9 +179,17 @@ fn reboot_pid_ns(ctx: &mut dyn TrapContext, cmd: u64) -> bool {
         ctx.set_return(errno_ret(EINVAL));
         return true;
     }
+    const SIGHUP: u32 = 1;
+    const SIGINT: u32 = 2;
+    let reboot = if matches!(cmd, CMD_RESTART | CMD_RESTART2) {
+        SIGHUP
+    } else {
+        SIGINT
+    };
+    pid_ns.reboot.store(reboot, Ordering::Release);
     // `pid_ns->child_reaper` — pid 1 as the namespace numbers it.
     if let Some(init_pid) = pid_ns.inner_to_outer(1) {
-        kill_process(init_pid, SIGKILL);
+        kill_process(init_pid, SIGKILL, GroupSigInfo::Kernel);
     }
     // `do_exit(0)`: this thread, with exit code 0 — not the reboot magic
     // that sits in arg0.

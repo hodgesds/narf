@@ -874,6 +874,14 @@ static FIXED_ALLOC_MASK: [AtomicU16; narf_lib::percpu::MAX_CPUS] =
 /// Bit N = PERF_METRICS field N is allocated.
 static METRIC_ALLOC_MASK: [AtomicU8; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU8::new(0) }; narf_lib::percpu::MAX_CPUS];
+/// Linux `cpuc->dirty`: counters an event has left since this CPU last
+/// zeroed them ([`clear_dirty_counters`]). Bit N is Linux index N: GP
+/// counter N, or fixed counter M at `INTEL_PMC_IDX_FIXED + M`.
+static DIRTY_MASK: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
+/// The dirty counters are AMD's (the MSR namespace [`clear_dirty_counters`]
+/// writes); set by the first AMD counter released.
+static DIRTY_AMD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Bit N = sampling slot N is armed for overflow interrupts.
 static SAMPLE_ARMED_MASK: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU32::new(0) }; narf_lib::percpu::MAX_CPUS];
@@ -1832,6 +1840,14 @@ pub unsafe fn release(counter: PmuCounter) {
     let cpu = narf_lib::percpu::current_cpu();
     debug_assert_eq!(counter.cpu as usize, cpu);
     disarm_sampling(&counter);
+    // x86_pmu_del: `__set_bit(event->hw.idx, cpuc->dirty)`. A metric field
+    // has no counter of its own to zero.
+    if counter.kind != CounterKind::Metric {
+        if counter.vendor == PmuVendor::Amd {
+            DIRTY_AMD.store(true, Ordering::Release);
+        }
+        DIRTY_MASK[cpu].fetch_or(1 << counter.idx, Ordering::AcqRel);
+    }
     // Write 0 to the event-select MSR to disable the counter.
     // wrmsr_or_gp is safe (probe-armed); no inner unsafe block needed.
     match counter.vendor {
@@ -1866,6 +1882,63 @@ pub unsafe fn release(counter: PmuCounter) {
             let _ = wrmsr_or_gp(amd_ctl_msr(counter.idx), 0);
             // Clear allocation bit.
             COUNTER_ALLOC_MASK[cpu].fetch_and(!(1 << counter.idx), Ordering::AcqRel);
+        }
+    }
+}
+
+/// The `RDPMC` index of a live counter: Linux `hwc->event_base_rdpmc`
+/// (`x86_assign_hw_event`), or `INTEL_PMC_FIXED_RDPMC_METRICS` for a
+/// PERF_METRICS field (`x86_pmu_event_idx`). A GP counter reads as its
+/// number (`x86_pmu_rdpmc_index`, which neither Intel nor AMD core PMUs
+/// override), a fixed counter N as `N | INTEL_PMC_FIXED_RDPMC_BASE`.
+pub const fn rdpmc_index(counter: &PmuCounter) -> u32 {
+    match counter.kind {
+        CounterKind::Gp => counter.idx as u32,
+        CounterKind::Fixed | CounterKind::Slots => {
+            (counter.idx.wrapping_sub(INTEL_PMC_IDX_FIXED) as u32) | INTEL_PMC_FIXED_RDPMC_BASE
+        }
+        CounterKind::Metric => INTEL_PMC_FIXED_RDPMC_METRICS,
+    }
+}
+
+/// Linux `INTEL_PMC_FIXED_RDPMC_BASE`: `RDPMC` ECX bit 30 selects a fixed
+/// counter.
+pub const INTEL_PMC_FIXED_RDPMC_BASE: u32 = 1 << 30;
+/// Linux `INTEL_PMC_FIXED_RDPMC_METRICS`: `RDPMC` of IA32_PERF_METRICS.
+pub const INTEL_PMC_FIXED_RDPMC_METRICS: u32 = INTEL_PMC_FIXED_RDPMC_BASE | (1 << 29);
+
+/// Linux `perf_clear_dirty_counters`: zero every counter an event left on
+/// this CPU that no event holds now, so that a task allowed to `RDPMC`
+/// (CR4.PCE) cannot read what another task's events counted. Counters held
+/// now stay as they are and stop being dirty.
+///
+/// # Safety
+/// CPL = 0, with interrupts masked so that no counter of this CPU is
+/// allocated or released meanwhile.
+pub unsafe fn clear_dirty_counters() {
+    let cpu = narf_lib::percpu::current_cpu();
+    let dirty = DIRTY_MASK[cpu].swap(0, Ordering::AcqRel);
+    if dirty == 0 {
+        return;
+    }
+    let held = u64::from(COUNTER_ALLOC_MASK[cpu].load(Ordering::Acquire))
+        | u64::from(FIXED_ALLOC_MASK[cpu].load(Ordering::Acquire)) << INTEL_PMC_IDX_FIXED;
+    let amd = DIRTY_AMD.load(Ordering::Acquire);
+    let mut stale = dirty & !held;
+    while stale != 0 {
+        let idx = stale.trailing_zeros() as u8;
+        stale &= stale - 1;
+        if amd {
+            let _ = wrmsr_or_gp(amd_ctr_msr(idx), 0);
+        } else if idx >= INTEL_PMC_IDX_FIXED {
+            let _ = wrmsr_or_gp(
+                MSR_PERF_FIXED_CTR_BASE + u32::from(idx - INTEL_PMC_IDX_FIXED),
+                0,
+            );
+        } else {
+            // A zero needs no full-width write: the legacy alias
+            // sign-extends bit 31.
+            write_pmc(idx, 0, false);
         }
     }
 }
@@ -2543,6 +2616,67 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("arch/x86_64/pmu", counter_delta_masks_width);
+
+    /// x86_pmu_event_idx: `RDPMC` reads GP counter N as N, fixed counter N as
+    /// `N | INTEL_PMC_FIXED_RDPMC_BASE`, a PERF_METRICS field as
+    /// `INTEL_PMC_FIXED_RDPMC_METRICS`.
+    fn rdpmc_index_matches_linux() -> TestResult {
+        if rdpmc_index(&counter(CounterKind::Gp, 3, 48)) != 3
+            || rdpmc_index(&counter(CounterKind::Fixed, INTEL_PMC_IDX_FIXED + 1, 48))
+                != 1 | (1 << 30)
+            || rdpmc_index(&counter(CounterKind::Slots, INTEL_PMC_IDX_FIXED_SLOTS, 48))
+                != 3 | (1 << 30)
+            || rdpmc_index(&counter(
+                CounterKind::Metric,
+                INTEL_PMC_IDX_METRIC_BASE + 1,
+                48,
+            )) != (1 << 30) | (1 << 29)
+        {
+            return TestResult::Fail("RDPMC index");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("arch/x86_64/pmu", rdpmc_index_matches_linux);
+
+    /// perf_clear_dirty_counters: a counter an event left is zeroed and one
+    /// held now is not, and neither is dirty afterwards. The values are
+    /// checked where the CPU has the counters (not under TCG).
+    fn dirty_counters_are_cleared() -> TestResult {
+        narf_lib::sync::without_interrupts(|| {
+            let cpu = narf_lib::percpu::current_cpu();
+            let held = COUNTER_ALLOC_MASK[cpu].load(Ordering::Acquire);
+            let mut free = (0..8u8).filter(|idx| held & (1 << idx) == 0);
+            let (Some(left), Some(kept)) = (free.next(), free.next()) else {
+                return TestResult::Pass;
+            };
+            let saved = DIRTY_MASK[cpu].swap((1 << left) | (1 << kept), Ordering::AcqRel);
+            COUNTER_ALLOC_MASK[cpu].fetch_or(1 << kept, Ordering::AcqRel);
+            let amd = DIRTY_AMD.load(Ordering::Acquire);
+            let msr = |idx: u8| {
+                if amd {
+                    amd_ctr_msr(idx)
+                } else {
+                    MSR_IA32_PMC_BASE + u32::from(idx)
+                }
+            };
+            let wrote = wrmsr_or_gp(msr(left), 5).is_ok() && wrmsr_or_gp(msr(kept), 7).is_ok();
+            // SAFETY: CPL0 with interrupts masked.
+            unsafe { clear_dirty_counters() };
+            let values = (rdmsr_or_gp(msr(left)), rdmsr_or_gp(msr(kept)));
+            let dirty = DIRTY_MASK[cpu].load(Ordering::Acquire);
+            let _ = wrmsr_or_gp(msr(kept), 0);
+            COUNTER_ALLOC_MASK[cpu].fetch_and(!(1 << kept), Ordering::AcqRel);
+            DIRTY_MASK[cpu].fetch_or(saved, Ordering::AcqRel);
+            if dirty != 0 {
+                return TestResult::Fail("dirty counters stayed dirty");
+            }
+            if wrote && values != (Ok(0), Ok(7)) {
+                return TestResult::Fail("the left counter kept its value or the held one lost it");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!("arch/x86_64/pmu", dirty_counters_are_cleared);
 
     /// __perf_sched_find_counter after intel_pmu_check_event_constraints:
     /// fixed counter first, GP constraint masks, pseudo-encodings fixed-only,

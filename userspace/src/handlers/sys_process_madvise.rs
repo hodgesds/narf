@@ -13,7 +13,7 @@ pub(crate) fn sys_process_madvise(ctx: &mut dyn TrapContext) {
     const MADV_DONTNEED: i32 = 4;
     const MADV_FREE: i32 = 8;
     let a = *ctx.args();
-    let pidfd = a.arg0 as u32;
+    let pidfd = a.arg0 as i32;
     let iovcnt = a.arg2 as usize;
     let advice = a.arg3 as i32;
     let flags = a.arg4 as u32;
@@ -30,20 +30,12 @@ pub(crate) fn sys_process_madvise(ctx: &mut dyn TrapContext) {
         return;
     };
     let task = current_task_id();
-    let Some(target_pid) = fd::with_table(task, |t| {
-        t.get(pidfd).and_then(|e| e.ops.pidfd_target_pid())
-    })
-    .flatten() else {
-        ctx.set_return(errno_ret(EBADF));
-        return;
-    };
-    // The pidfd is keyed by an outer id, never a scheduler TaskId; only a
-    // thread-group leader's pid names a TGID task.
-    let Some(target) = pid_to_task_raw(target_pid)
-        .filter(|&t| t == task || crate::task::task_get(t).is_some())
-    else {
-        ctx.set_return(errno_ret(ESRCH));
-        return;
+    let target = match pidfd_get_task(task, pidfd) {
+        Ok(target) => target,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
     };
     // LINUX-GAP: only the caller's own mm can be advised. Linux would go on
     // to mm_access / process_madvise_remote_valid / CAP_SYS_NICE for a

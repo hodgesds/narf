@@ -167,12 +167,19 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
     for i in 0..count {
         let off = i * 8;
         let va = u64::from_ne_bytes(page_bytes[off..off + 8].try_into().unwrap());
+        // A perf ring is `VM_IO | VM_PFNMAP`: `add_folio_for_migration`'s
+        // `vma_migratable` refuses it (`-EFAULT`, not a page `migrate_pages`
+        // failed), and `do_pages_stat_array`'s `folio_walk_start` finds no
+        // normal folio in it (`-ENOENT`).
+        let vm_flags = crate::mapped_file::vm_flags_at(as_ref.identity(), va);
         let status: i32 = if let Some(nodes) = node_bytes.as_mut() {
             let noff = i * 4;
             let target = i32::from_ne_bytes(nodes[noff..noff + 4].try_into().unwrap());
             if target < 0 || target as u32 >= numa_node_count() {
                 not_moved += 1;
                 -EINVAL as i32
+            } else if vm_flags.refuses_gup() {
+                -EFAULT as i32
             } else {
                 // SAFETY: the live current AS owns its root and backing list.
                 match unsafe { as_ref.migrate_page_to_node(VirtAddr::new(va), target as usize) } {
@@ -208,6 +215,8 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
                     }
                 }
             }
+        } else if vm_flags.pfn_map {
+            -ENOENT as i32
         } else {
             mapped_phys(&as_ref, va)
                 .map(|phys| numa_node_for_phys(phys) as i32)

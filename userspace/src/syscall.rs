@@ -109,6 +109,25 @@ pub trait TrapContext {
         false
     }
 
+    /// The reverse of [`Self::save_user_state`]: make the `UserState` at
+    /// `src` the user registers this context returns with (GPRs, the
+    /// instruction and stack pointers, the flags), and read the system-call
+    /// arguments from them again. A tracer changes a stopped thread's
+    /// registers in its saved state; this is how the change reaches the frame
+    /// the thread returns through, as Linux's tracer writes `pt_regs`.
+    /// Returns `false` where the context has no such frame, and then changes
+    /// nothing.
+    ///
+    /// The caller has checked what the registers may be: user-mode flags and
+    /// a user-mode `PSTATE`.
+    ///
+    /// # Safety
+    /// `src` must point at a readable, initialised `UserState` of the
+    /// calling arch.
+    unsafe fn load_user_state(&mut self, _src: *const u8) -> bool {
+        false
+    }
+
     /// True if the context is returning to user mode (CPL=3).
     fn returning_to_user(&self) -> bool {
         false
@@ -152,6 +171,21 @@ pub trait TrapContext {
         false
     }
 
+    /// The user FP/SIMD state this context returns with, where the trap
+    /// frame holds it (AArch64: Q0..Q31, then FPCR and FPSR as 64-bit
+    /// words, 528 bytes): what a tracer reads of a stopped thread. `false`
+    /// where it is not in the frame (x86_64 keeps it in the task's FPU area).
+    fn user_fp_state(&self, _out: &mut UserFpBytes) -> bool {
+        false
+    }
+
+    /// Make `src` (as [`TrapContext::user_fp_state`] gives it) the user
+    /// FP/SIMD state this context returns with: a tracer's write. `false`,
+    /// with nothing changed, where the frame holds none or is not a user one.
+    fn set_user_fp_state(&mut self, _src: &UserFpBytes) -> bool {
+        false
+    }
+
     /// Which i386 entry point an `in_ia32_syscall()` call came through, where
     /// one native handler serves several with different user layouts —
     /// Linux's `clock_gettime32` vs `clock_gettime`, or `fcntl64`'s
@@ -162,6 +196,13 @@ pub trait TrapContext {
         Ia32Abi::default()
     }
 }
+
+/// Bytes of the user FP/SIMD state a trap frame may hold
+/// ([`TrapContext::user_fp_state`]): AArch64's 32 Q registers, FPCR, FPSR.
+pub const USER_FP_BYTES: usize = 528;
+
+/// The user FP/SIMD state of [`TrapContext::user_fp_state`].
+pub type UserFpBytes = [u8; 528];
 
 /// Implement the [`TrapContext`] methods a wrapping context leaves alone by
 /// forwarding them to `self.$inner`: every method but `args`, `set_return`
@@ -204,6 +245,11 @@ macro_rules! forward_trap_context {
             // contract for `out`.
             unsafe { self.$inner.save_user_state(out) }
         }
+        unsafe fn load_user_state(&mut self, src: *const u8) -> bool {
+            // SAFETY: forwarded unchanged; the caller upholds the trait's
+            // contract for `src`.
+            unsafe { self.$inner.load_user_state(src) }
+        }
         fn returning_to_user(&self) -> bool {
             self.$inner.returning_to_user()
         }
@@ -221,6 +267,12 @@ macro_rules! forward_trap_context {
         }
         fn in_compat_mode(&self) -> bool {
             self.$inner.in_compat_mode()
+        }
+        fn user_fp_state(&self, out: &mut $crate::syscall::UserFpBytes) -> bool {
+            self.$inner.user_fp_state(out)
+        }
+        fn set_user_fp_state(&mut self, src: &$crate::syscall::UserFpBytes) -> bool {
+            self.$inner.set_user_fp_state(src)
         }
     };
 }
@@ -423,6 +475,9 @@ pub struct SigDeliveryParams {
     /// `si_addr` for fault codes (`si_code > 0`). 0 when unknown.
     /// For a timer's signal it is the timer id (`si_timerid`).
     pub si_pid: u32,
+    /// `si_uid`, the real user id of whoever `si_pid` is, where the siginfo has
+    /// the two ([`SiginfoLayout::has_ids`]).
+    pub si_uid: u32,
     /// `si_value` (the `sigval` union) for queued signals
     /// (`rt_sigqueueinfo` / `sigqueue`) and a timer's (`sigev_value`).
     /// 0 for everything else. The arch
@@ -440,6 +495,12 @@ pub struct SigDeliveryParams {
     /// `ERESTARTSYS` frame. Only the x86_64 syscall-instruction exit path
     /// sets this today.
     pub prerewound_syscall: bool,
+    /// The whole `kernel_siginfo` (48 bytes), when the signal carries one that
+    /// the fields above do not hold: one a tracer set or let through, or one
+    /// put back in the queue with it. It is copied as it is, every member of
+    /// its union (a fault's `si_addr_lsb`, `si_pkey`, bounds, perf data,
+    /// `si_errno`) kept, as Linux copies a siginfo.
+    pub si_raw: Option<[u8; 48]>,
 }
 
 impl SigDeliveryParams {
@@ -452,11 +513,26 @@ impl SigDeliveryParams {
     /// glibc's SIGSETXID handler dropped the request and hung `seteuid()`.
     pub fn siginfo_bytes(&self) -> [u8; 128] {
         let mut info = [0u8; 128];
+        if let Some(raw) = self.si_raw {
+            info[..48].copy_from_slice(&raw);
+            info[0..4].copy_from_slice(&(self.signum as i32).to_ne_bytes());
+            return info;
+        }
         info[0..4].copy_from_slice(&(self.signum as i32).to_ne_bytes());
         info[8..12].copy_from_slice(&self.si_code.to_ne_bytes());
-        match siginfo_layout(self.signum, self.si_code) {
+        let layout = siginfo_layout(self.signum, self.si_code);
+        if layout.has_ids() {
+            info[16..20].copy_from_slice(&self.si_pid.to_ne_bytes());
+            info[20..24].copy_from_slice(&self.si_uid.to_ne_bytes());
+        }
+        match layout {
             SiginfoLayout::Fault => {
                 info[16..24].copy_from_slice(&self.si_addr.to_ne_bytes());
+            }
+            // si_pkey @32 after the address. It comes in `si_value`.
+            SiginfoLayout::FaultPkuerr => {
+                info[16..24].copy_from_slice(&self.si_addr.to_ne_bytes());
+                info[32..36].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
             }
             // SIL_SYS: si_call_addr @16, si_syscall (int) @24, si_arch @28,
             // and the filter's data in si_errno @4. The delivery hook carries
@@ -472,18 +548,13 @@ impl SigDeliveryParams {
                 info[16..24].copy_from_slice(&self.si_addr.to_ne_bytes());
                 info[24..28].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
             }
-            // si_pid @16, si_uid @20 (0), si_status @24.
+            // si_status @24 after the ids.
             SiginfoLayout::Chld => {
-                info[16..20].copy_from_slice(&self.si_pid.to_ne_bytes());
                 info[24..28].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
             }
-            // SIL_KILL: si_pid @16, si_uid @20.
-            SiginfoLayout::Kill => {
-                info[16..20].copy_from_slice(&self.si_pid.to_ne_bytes());
-            }
-            // SIL_RT: si_pid @16, si_uid @20, si_value @24.
+            SiginfoLayout::Kill => {}
+            // si_value @24 after the ids.
             SiginfoLayout::Rt => {
-                info[16..20].copy_from_slice(&self.si_pid.to_ne_bytes());
                 info[24..32].copy_from_slice(&self.si_value.to_ne_bytes());
             }
             // SIL_TIMER: si_tid @16, si_overrun @20, si_value @24. The overrun
@@ -497,11 +568,60 @@ impl SigDeliveryParams {
         info
     }
 
+    /// The inverse of [`Self::siginfo_bytes`]: take `si_code` and the members of
+    /// the union from the user `siginfo_t` `info` of this `signum`, as a tracer
+    /// set it (`PTRACE_SETSIGINFO`) or `ptrace_signal` made it. The whole
+    /// `kernel_siginfo` is kept too ([`Self::si_raw`]), so that what the
+    /// handler, a sigwait or the tracer gets is that siginfo, byte for byte.
+    pub fn set_siginfo_bytes(&mut self, info: &[u8; 128]) {
+        let mut raw = [0u8; 48];
+        raw.copy_from_slice(&info[..48]);
+        self.si_raw = Some(raw);
+        let word =
+            |at: usize| u32::from_ne_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]]);
+        let quad = |at: usize| u64::from(word(at)) | (u64::from(word(at + 4)) << 32);
+        self.si_code = word(8) as i32;
+        self.si_pid = 0;
+        self.si_uid = 0;
+        self.si_addr = 0;
+        self.si_value = 0;
+        let layout = siginfo_layout(self.signum, self.si_code);
+        if layout.has_ids() {
+            self.si_pid = word(16);
+            self.si_uid = word(20);
+        }
+        match layout {
+            SiginfoLayout::Fault => self.si_addr = quad(16),
+            SiginfoLayout::FaultPkuerr => {
+                self.si_addr = quad(16);
+                self.si_value = u64::from(word(32));
+            }
+            SiginfoLayout::Sys => {
+                self.si_pid = word(4);
+                self.si_addr = quad(16);
+                self.si_value = quad(24);
+            }
+            SiginfoLayout::Poll => {
+                self.si_addr = quad(16);
+                self.si_value = u64::from(word(24));
+            }
+            SiginfoLayout::Chld => self.si_value = u64::from(word(24)),
+            SiginfoLayout::Kill => {}
+            SiginfoLayout::Rt => self.si_value = quad(24),
+            SiginfoLayout::Timer => {
+                self.si_pid = word(16);
+                self.si_addr = u64::from(word(20));
+                self.si_value = quad(24);
+            }
+        }
+    }
+
     /// The 128-byte `struct signalfd_siginfo` a signalfd read returns for this
     /// signal: Linux `signalfd_copyinfo` (fs/signalfd.c) copies the members
     /// of the `siginfo_layout` union into their fixed `ssi_*` slots.
     pub fn signalfd_siginfo_bytes(&self) -> [u8; 128] {
         const PID: usize = 12;
+        const UID: usize = 16;
         const FD: usize = 20;
         const TID: usize = 24;
         const BAND: usize = 28;
@@ -514,12 +634,14 @@ impl SigDeliveryParams {
         let mut ssi = [0u8; 128];
         ssi[0..4].copy_from_slice(&self.signum.to_ne_bytes());
         ssi[8..12].copy_from_slice(&self.si_code.to_ne_bytes());
-        match siginfo_layout(self.signum, self.si_code) {
-            SiginfoLayout::Kill => {
-                ssi[PID..PID + 4].copy_from_slice(&self.si_pid.to_ne_bytes());
-            }
+        let layout = siginfo_layout(self.signum, self.si_code);
+        if layout.has_ids() {
+            ssi[PID..PID + 4].copy_from_slice(&self.si_pid.to_ne_bytes());
+            ssi[UID..UID + 4].copy_from_slice(&self.si_uid.to_ne_bytes());
+        }
+        match layout {
+            SiginfoLayout::Kill => {}
             SiginfoLayout::Rt => {
-                ssi[PID..PID + 4].copy_from_slice(&self.si_pid.to_ne_bytes());
                 ssi[INT..INT + 4].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
                 ssi[PTR..PTR + 8].copy_from_slice(&self.si_value.to_ne_bytes());
             }
@@ -534,10 +656,9 @@ impl SigDeliveryParams {
                 ssi[FD..FD + 4].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
             }
             SiginfoLayout::Chld => {
-                ssi[PID..PID + 4].copy_from_slice(&self.si_pid.to_ne_bytes());
                 ssi[STATUS..STATUS + 4].copy_from_slice(&(self.si_value as u32).to_ne_bytes());
             }
-            SiginfoLayout::Fault => {
+            SiginfoLayout::Fault | SiginfoLayout::FaultPkuerr => {
                 ssi[ADDR..ADDR + 8].copy_from_slice(&self.si_addr.to_ne_bytes());
             }
             SiginfoLayout::Sys => {
@@ -561,9 +682,17 @@ pub enum SiginfoLayout {
     Timer,
     Poll,
     Fault,
+    FaultPkuerr,
     Chld,
     Rt,
     Sys,
+}
+
+impl SiginfoLayout {
+    /// `has_si_pid_and_uid`.
+    pub const fn has_ids(self) -> bool {
+        matches!(self, Self::Kill | Self::Chld | Self::Rt)
+    }
 }
 
 /// Linux `siginfo_layout` (kernel/signal.c). A positive `si_code` below
@@ -581,12 +710,14 @@ pub fn siginfo_layout(signum: u32, si_code: i32) -> SiginfoLayout {
     if si_code > SI_USER && si_code < SI_KERNEL {
         // (layout, NSIG* limit) per sig_sicodes[].
         let specific = match signum {
-            4 => Some((SiginfoLayout::Fault, 11)),  // SIGILL, NSIGILL
-            5 => Some((SiginfoLayout::Fault, 6)),   // SIGTRAP, NSIGTRAP
-            7 => Some((SiginfoLayout::Fault, 5)),   // SIGBUS, NSIGBUS
-            8 => Some((SiginfoLayout::Fault, 15)),  // SIGFPE, NSIGFPE
-            11 => Some((SiginfoLayout::Fault, 10)), // SIGSEGV, NSIGSEGV
-            17 => Some((SiginfoLayout::Chld, 6)),   // SIGCHLD, NSIGCHLD
+            4 => Some((SiginfoLayout::Fault, 11)), // SIGILL, NSIGILL
+            5 => Some((SiginfoLayout::Fault, 6)),  // SIGTRAP, NSIGTRAP
+            7 => Some((SiginfoLayout::Fault, 5)),  // SIGBUS, NSIGBUS
+            8 => Some((SiginfoLayout::Fault, 15)), // SIGFPE, NSIGFPE
+            // SIGSEGV: SEGV_PKUERR, NSIGSEGV
+            11 if si_code == 4 => Some((SiginfoLayout::FaultPkuerr, 4)),
+            11 => Some((SiginfoLayout::Fault, 10)),
+            17 => Some((SiginfoLayout::Chld, 6)), // SIGCHLD, NSIGCHLD
             29 => Some((SiginfoLayout::Poll, NSIGPOLL)),
             31 => Some((SiginfoLayout::Sys, 2)), // SIGSYS, NSIGSYS
             _ => None,
@@ -3675,7 +3806,7 @@ impl IoClass {
 /// `syscall_parked_restarting` is still set at entry only when the park
 /// rewound RIP onto the gate and no completion, signal or exec has moved the
 /// frame since (every exit path clears it then).
-fn reissued_after_park() -> bool {
+pub(crate) fn reissued_after_park() -> bool {
     crate::user_task::current_user_task().is_some_and(|u| {
         // SAFETY: the in-flight task's poller-pinned context; atomic load.
         unsafe { (*u).syscall_parked_restarting.load(Ordering::Acquire) }
@@ -3795,6 +3926,32 @@ pub fn kernel_syscall_entry(num: u32, ctx: &mut dyn TrapContext) {
     let table = unsafe { &*p };
     let version = syscall_version(num);
     let raw_n = syscall_number(num);
+    // `syscall_trace_enter`'s ptrace half, for an `svc` from user mode: the
+    // entry stop, after which the call is the one its tracer left.
+    #[cfg(target_arch = "aarch64")]
+    let entry_pc = ctx.rip();
+    #[cfg(target_arch = "aarch64")]
+    let raw_n = if ctx.returning_to_user() {
+        let reissued = crate::ptrace::any_tracees() && svc_reissued(entry_pc);
+        match crate::ptrace::syscall_entry(ctx, u64::from(raw_n), reissued) {
+            crate::ptrace::Entry::Run(nr) => match u32::try_from(nr) {
+                Ok(nr) => nr,
+                Err(_) => {
+                    ctx.set_return(SyscallReturn::not_implemented());
+                    svc_exit_work(ctx, raw_n, entry_pc);
+                    return;
+                }
+            },
+            crate::ptrace::Entry::Skip => {
+                svc_exit_work(ctx, raw_n, entry_pc);
+                return;
+            }
+        }
+    } else {
+        raw_n
+    };
+    #[cfg(target_arch = "aarch64")]
+    let traced_call = ctx.returning_to_user();
     // `__secure_computing` — before the table lookup, so a filter decides
     // unknown numbers too (see `kernel_syscall_entry_plain_with_state`). Only
     // for a syscall trapped from user mode: the kernel's own dispatches
@@ -3802,6 +3959,8 @@ pub fn kernel_syscall_entry(num: u32, ctx: &mut dyn TrapContext) {
     // made, as io_uring's work is not filtered on Linux.
     let raw_n = if ctx.returning_to_user() {
         let Some(nr) = crate::seccomp::secure_computing(ctx, raw_n) else {
+            #[cfg(target_arch = "aarch64")]
+            svc_exit_work(ctx, raw_n, entry_pc);
             return;
         };
         nr
@@ -3886,6 +4045,54 @@ pub fn kernel_syscall_entry(num: u32, ctx: &mut dyn TrapContext) {
         // a runtime that calls `io_uring_setup` and gets 0 concludes io_uring
         // is available and that 0 is its ring fd.
         ctx.set_return(SyscallReturn::not_implemented());
+    }
+    #[cfg(target_arch = "aarch64")]
+    if traced_call {
+        svc_exit_work(ctx, raw_n, entry_pc);
+    }
+}
+
+/// Whether the `svc` that returns to `entry_pc` runs again the call of one that
+/// parked there after its entry stop (`UserTaskCtx::ptrace_reissue_pc`).
+#[cfg(target_arch = "aarch64")]
+fn svc_reissued(entry_pc: u64) -> bool {
+    crate::user_task::current_user_task().is_some_and(|u| {
+        // SAFETY: the in-flight task's poller-pinned context; atomic swap.
+        unsafe { (*u).ptrace_reissue_pc.swap(0, Ordering::AcqRel) == entry_pc }
+    })
+}
+
+/// `syscall_exit_work`'s ptrace half for the `svc` call `nr` that returns to
+/// `entry_pc`: its exit stop. A call that parked and is rewound to run again
+/// has not returned, unless a signal interrupts it: its tracer then sees the
+/// restart errno, and its next run is a new call. Signal delivery follows in
+/// the frame.
+#[cfg(target_arch = "aarch64")]
+fn svc_exit_work(ctx: &mut dyn TrapContext, nr: u32, entry_pc: u64) {
+    if !crate::ptrace::any_tracees() || !ctx.returning_to_user() {
+        return;
+    }
+    let uctx = crate::user_task::current_user_task();
+    let restart_pending = syscall_frame_is_restart_pending(
+        entry_pc,
+        ctx.rip(),
+        uctx.is_some_and(|u| {
+            // SAFETY: the in-flight task's poller-pinned context; atomic load.
+            unsafe { (*u).syscall_parked_restarting.load(Ordering::Acquire) }
+        }),
+        4,
+    );
+    if !restart_pending {
+        crate::ptrace::syscall_exit(ctx, u64::from(nr), None);
+    } else if crate::handlers::has_interrupting_signal(crate::handlers::current_task_id()) {
+        let kind = uctx.map_or(crate::user_task::SYSCALL_RESTART_SYS, |u| {
+            // SAFETY: as above.
+            unsafe { (*u).syscall_restart_kind.load(Ordering::Acquire) }
+        });
+        crate::ptrace::syscall_exit(ctx, u64::from(nr), Some(kind));
+    } else if let Some(u) = uctx {
+        // SAFETY: as above; atomic store only.
+        unsafe { (*u).ptrace_reissue_pc.store(entry_pc, Ordering::Release) };
     }
 }
 
@@ -4746,14 +4953,44 @@ pub fn kernel_syscall_entry_plain_with_state(
     // SAFETY: Valid memory or trusted environment
     let table = unsafe { &*p };
     let mut ctx = ArgsOnlyCtx::new(*args, user_state);
-    // PTRACE_SYSCALL entry-stop: if this task is traced and armed, stop it
-    // BEFORE the syscall runs so the tracer can inspect orig_rax + args.
-    // This also covers unknown syscall numbers, as Linux does.
-    if !user_state.is_null() {
-        crate::ptrace::ptrace_syscall_stop(&mut ctx, true, num as u64);
+    let entry_rip = ctx.rip();
+    let in_syscall = if user_state.is_null() {
+        None
+    } else {
+        crate::user_task::current_user_task()
+    };
+    // `syscall_trace_enter` begins with syscall user dispatch, which turns
+    // the call into a SIGSYS before ptrace or seccomp sees it.
+    if !user_state.is_null() && crate::sud::dispatch(&mut ctx, u64::from(num), AUDIT_ARCH_X86_64) {
+        syscall_exit_work(&mut ctx, num, entry_rip, in_syscall);
+        return ctx.ret;
     }
+    // `syscall_trace_enter`: the PTRACE_SYSCALL entry stop comes before
+    // seccomp and before the call, unknown numbers included. The call made is
+    // the one the tracer left in `orig_ax`, with the arguments it left; -1,
+    // or a SIGKILL that came during the stop, makes none.
+    let num = if user_state.is_null() {
+        num
+    } else {
+        match crate::ptrace::syscall_entry(&mut ctx, u64::from(num), reissued_after_park()) {
+            crate::ptrace::Entry::Skip => {
+                syscall_exit_work(&mut ctx, num, entry_rip, in_syscall);
+                return ctx.ret;
+            }
+            crate::ptrace::Entry::Run(nr) => match u32::try_from(nr) {
+                Ok(nr) => nr,
+                // Not a number any table has: -ENOSYS (`do_syscall_64`).
+                Err(_) => {
+                    ctx.set_return(SyscallReturn::not_implemented());
+                    syscall_exit_work(&mut ctx, num, entry_rip, in_syscall);
+                    return ctx.ret;
+                }
+            },
+        }
+    };
     let effective_num = if !user_state.is_null() {
         let Some(nr) = crate::seccomp::secure_computing(&mut ctx, num) else {
+            syscall_exit_work(&mut ctx, num, entry_rip, in_syscall);
             return ctx.ret;
         };
         nr
@@ -4777,6 +5014,9 @@ pub fn kernel_syscall_entry_plain_with_state(
                 );
             }
             ctx.set_return(SyscallReturn::not_implemented());
+            if !user_state.is_null() {
+                syscall_exit_work(&mut ctx, effective_num, entry_rip, in_syscall);
+            }
             return ctx.ret;
         }
     };
@@ -4818,20 +5058,14 @@ pub fn kernel_syscall_entry_plain_with_state(
     // Entry RIP, to detect a handler that parked to RE-EXECUTE (rewinds RIP
     // by the 2-byte `syscall` width). Such a syscall has not completed, so it
     // must NOT fire an exit-stop — the re-issued syscall will trace again.
-    let entry_rip = ctx.rip();
     // `/proc/<pid>/stack` of a task inside this syscall that is not parked.
-    // The `in_syscall` pointer is resolved unconditionally: the exit path
-    // below also reads `syscall_parked_restarting` through it, which
-    // decides EINTR/SA_RESTART delivery for a parked syscall. Only the
-    // NUMBER stores are gated: they exist solely for the rare on-demand
-    // readers (`running_syscall`, the hung-task report), which arm the
-    // latch in `task::note_in_syscall_reader` before reading. While the
-    // latch is clear, every syscall skips both stores.
-    let in_syscall = if user_state.is_null() {
-        None
-    } else {
-        crate::user_task::current_user_task()
-    };
+    // The `in_syscall` pointer is resolved unconditionally (above): the exit
+    // path also reads `syscall_parked_restarting` through it, which decides
+    // EINTR/SA_RESTART delivery for a parked syscall. Only the NUMBER stores
+    // are gated: they exist solely for the rare on-demand readers
+    // (`running_syscall`, the hung-task report), which arm the latch in
+    // `task::note_in_syscall_reader` before reading. While the latch is
+    // clear, every syscall skips both stores.
     if crate::task::in_syscall_tracking_enabled() {
         if let Some(u) = in_syscall {
             // SAFETY: the in-flight task's poller-pinned ctx; atomic store only.
@@ -4928,19 +5162,6 @@ pub fn kernel_syscall_entry_plain_with_state(
             }
         }
     }
-    // PTRACE_SYSCALL exit-stop: after the syscall body, before returning to
-    // user, stop again so the tracer can read the return value (rax). The
-    // stop machinery re-uses the job-control park path, which mirrors 0 into
-    // the ret/rax slots while parked; snapshot the real return here and
-    // restore it after the tracee is resumed so the exit `sysretq` returns
-    // the syscall's actual value. Skip it when the handler rewound RIP for
-    // re-execution (an interrupted/blocking syscall that will re-run) so an
-    // exit-stop only ever pairs with a truly completed syscall.
-    if !user_state.is_null() && ctx.rip() == entry_rip {
-        let saved_ret = ctx.ret;
-        crate::ptrace::ptrace_syscall_stop(&mut ctx, false, effective_num as u64);
-        ctx.set_return(saved_ret);
-    }
     // Linux-compatible signal delivery on the `syscall`-instruction return
     // path. Musl tasks issue `syscall`, never `int 0x80`; Linux delivers
     // any pending, unblocked signal at EVERY kernel→user return (see
@@ -4970,37 +5191,7 @@ pub fn kernel_syscall_entry_plain_with_state(
     //    read / wait could ever observe EINTR from a handled signal
     //    (stress-ng --dup ran at 0.003x Linux on exactly this).
     if !user_state.is_null() {
-        let restart_pending = syscall_frame_is_restart_pending(
-            entry_rip,
-            ctx.rip(),
-            in_syscall.is_some_and(|u| {
-                // SAFETY: the in-flight task's poller-pinned ctx; atomic load.
-                unsafe {
-                    (*u).syscall_parked_restarting
-                        .load(core::sync::atomic::Ordering::Acquire)
-                }
-            }),
-            2,
-        );
-        if restart_pending {
-            crate::handlers::default_signal_delivery_restart_pending(&mut ctx, effective_num);
-        } else {
-            crate::default_signal_delivery(&mut ctx, crate::handlers::SYSCALL_NUM_NONE);
-        }
-        if ctx.rip() != entry_rip.wrapping_sub(2) {
-            // Completed, signal-directed, exec, or sigreturn frame: drop the
-            // marker so a later legitimate RIP change cannot be mistaken for
-            // a restart-pending park. In particular, wait4 parks without a RIP
-            // rewind; retaining its marker across rt_sigreturn used to add two
-            // bytes to the restored PC and enter a handler mid-instruction.
-            if let Some(u) = in_syscall {
-                // SAFETY: as above; atomic store only.
-                unsafe {
-                    (*u).syscall_parked_restarting
-                        .store(false, core::sync::atomic::Ordering::Release);
-                }
-            }
-        }
+        syscall_exit_work(&mut ctx, effective_num, entry_rip, in_syscall);
         // TIF_NEED_RESCHED-at-syscall-exit: the tick only preempts at CPL=3, so
         // a syscall-dense task (e.g. stress-ng --sigrt's tight sigqueue loop)
         // never yields and starves its CPU's siblings — the forked RT waiters
@@ -5021,6 +5212,73 @@ pub fn kernel_syscall_entry_plain_with_state(
         }
     }
     ctx.ret
+}
+
+/// `syscall_exit_to_user_mode_work` for the system call `nr` that entered at
+/// `entry_rip`: its ptrace exit stop, then signal delivery. A call that parked
+/// and is to run again (rewound to its instruction) has not returned, unless a
+/// signal or a stop interrupts it: its tracer then sees it return the restart
+/// errno, and its next run is a new call.
+/// `AUDIT_ARCH_X86_64`: `syscall_get_arch` of a call by the `syscall`
+/// instruction.
+const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+
+fn syscall_exit_work(
+    ctx: &mut ArgsOnlyCtx,
+    nr: u32,
+    entry_rip: u64,
+    in_syscall: Option<*mut crate::user_task::UserTaskCtx>,
+) {
+    // A dispatched call's ABI is the dispatcher's: no ptrace exit work.
+    let dispatched = crate::sud::take_on_dispatch();
+    let restart_pending = !dispatched
+        && syscall_frame_is_restart_pending(
+            entry_rip,
+            ctx.rip(),
+            in_syscall.is_some_and(|u| {
+                // SAFETY: the in-flight task's poller-pinned context; atomic load.
+                unsafe {
+                    (*u).syscall_parked_restarting
+                        .load(core::sync::atomic::Ordering::Acquire)
+                }
+            }),
+            2,
+        );
+    if dispatched {
+        crate::handlers::default_signal_delivery_after_syscall(ctx, nr);
+    } else if restart_pending {
+        if crate::ptrace::any_tracees()
+            && crate::handlers::has_interrupting_signal(crate::handlers::current_task_id())
+        {
+            let kind = in_syscall.map_or(crate::user_task::SYSCALL_RESTART_SYS, |u| {
+                // SAFETY: as above.
+                unsafe {
+                    (*u).syscall_restart_kind
+                        .load(core::sync::atomic::Ordering::Acquire)
+                }
+            });
+            crate::ptrace::syscall_exit(ctx, u64::from(nr), Some(kind));
+        }
+        crate::handlers::default_signal_delivery_restart_pending(ctx, nr);
+    } else {
+        // What the call returns is what the tracer leaves in `ax`.
+        crate::ptrace::syscall_exit(ctx, u64::from(nr), None);
+        crate::handlers::default_signal_delivery_after_syscall(ctx, nr);
+    }
+    if ctx.rip() != entry_rip.wrapping_sub(2) {
+        // Completed, signal-directed, exec, or sigreturn frame: drop the
+        // marker so a later legitimate RIP change cannot be mistaken for
+        // a restart-pending park. In particular, wait4 parks without a RIP
+        // rewind; retaining its marker across rt_sigreturn used to add two
+        // bytes to the restored PC and enter a handler mid-instruction.
+        if let Some(u) = in_syscall {
+            // SAFETY: as above; atomic store only.
+            unsafe {
+                (*u).syscall_parked_restarting
+                    .store(false, core::sync::atomic::Ordering::Release);
+            }
+        }
+    }
 }
 
 /// A restart-pending frame is identified by both the explicit park marker and
@@ -5166,6 +5424,45 @@ impl TrapContext for ArgsOnlyCtx {
             // RIP re-dispatches the same syscall).
             core::ptr::copy_nonoverlapping(self.user_state, out, 152);
         }
+        true
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn load_user_state(&mut self, src: *const u8) -> bool {
+        if self.user_state.is_null() || src.is_null() {
+            return false;
+        }
+        // SAFETY: `user_state` is the live kernel-stack snapshot the exit asm
+        // returns through; the caller guarantees `src` is a whole `UserState`.
+        let (state, src) = unsafe {
+            (
+                &mut *(self.user_state as *mut narf_scheduler::UserState),
+                &*(src as *const narf_scheduler::UserState),
+            )
+        };
+        // Linux's `FLAG_MASK`: the flags a tracer may change. IF, IOPL and
+        // the rest stay as the system call entered.
+        const USER_FLAGS: u64 = 0x0005_4DD5;
+        let valid = state.valid;
+        let flags = state.rflags;
+        *state = *src;
+        state.rflags = (src.rflags & USER_FLAGS) | (flags & !USER_FLAGS);
+        // `sysretq` loads rip from rcx and the flags from r11: a tracer that
+        // left them apart needs the full-register `iretq` exit, as Linux's
+        // `do_syscall_64` takes IRET when `cx != ip || r11 != flags`.
+        state.valid = if state.rcx != state.rip || state.r11 != state.rflags {
+            2
+        } else {
+            valid
+        };
+        self.args = SyscallArgs {
+            arg0: state.rdi,
+            arg1: state.rsi,
+            arg2: state.rdx,
+            arg3: state.r10,
+            arg4: state.r8,
+            arg5: state.r9,
+        };
         true
     }
 
@@ -5368,6 +5665,7 @@ mod sigframe {
             // SAFETY: CPL=0 with CR4.OSFXSR/OSXSAVE set; FPU ownership was
             // materialized just above.
             let fp = unsafe { layout::capture() };
+            let keys = narf_arch::x86_64::pku::HandlerKeys::open();
 
             let uctx = UContext {
                 // `frame_uc_flags`.
@@ -5432,6 +5730,7 @@ mod sigframe {
             if !ok {
                 return false;
             }
+            keys.enter_handler();
 
             state.rsp = new_rsp;
             state.rdi = params.signum as u64;

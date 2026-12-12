@@ -16,6 +16,9 @@ use crate::abi_test_support::*;
 
 // A block request bypasses the VFS character counters. Exercise the
 // production submitter lookup and both raw and guarded partition windows.
+// A read counts for the thread that submits it. A write does not: what
+// reaches the disk was counted when its pages were dirtied, and is mostly
+// submitted by somebody else.
 fn smoke_process_storage_io() -> TestResult {
     use alloc::sync::Arc;
     use narf_block::{BlockDeviceSync, BlockIoError};
@@ -78,17 +81,17 @@ fn smoke_process_storage_io() -> TestResult {
                     set_task(FAKE_TASK);
                     let after = group.snapshot();
                     if leader.storage_io.bytes() != (reader_before.0 + 8192, reader_before.1)
-                        || writer.storage_io.bytes() != (writer_before.0, writer_before.1 + 4096)
+                        || writer.storage_io.bytes() != writer_before
                     {
                         return Err("storage bytes charged to wrong submitting thread");
                     }
                     if after.read_bytes != before.read_bytes + 8192
-                        || after.write_bytes != before.write_bytes + 4096
+                        || after.write_bytes != before.write_bytes
                         || after.rchar != before.rchar
                         || after.wchar != before.wchar
                     {
                         return Err(
-                            "one completed storage transfer per process, independent of character I/O",
+                            "one storage transfer per process, independent of character I/O",
                         );
                     }
                 }
@@ -205,8 +208,7 @@ fn smoke_process_storage_io_through_ext2() -> TestResult {
             if after_read.read_bytes < before.read_bytes + n as u64 {
                 return Err("a cold file read did not charge read_bytes to the reader");
             }
-            // Write-through write: the data reaches the block device
-            // synchronously and charges the writer.
+            // The write dirties one page, which charges the writer.
             let payload = b"freshly written exact-content";
             let m = match crate::handlers::poll_io_to_completion(file.write(0, payload)) {
                 Some(Ok(m)) => m,
@@ -216,8 +218,8 @@ fn smoke_process_storage_io_through_ext2() -> TestResult {
                 return Err("short write");
             }
             let after_write = group.snapshot();
-            if after_write.write_bytes < after_read.write_bytes + payload.len() as u64 {
-                return Err("a file write did not charge write_bytes to the writer");
+            if after_write.write_bytes != after_read.write_bytes + 4096 {
+                return Err("a file write did not charge the page it dirtied to the writer");
             }
             // The written page stays cached: reading it back issues no
             // block transfer, so read_bytes does not move again.
@@ -1624,9 +1626,9 @@ kernel_test_in!("syscall_abi", smoke_abi_proc_pidfd_send_signal_badfd);
 
 fn smoke_abi_proc_pidfd_send_signal_flags_first() -> TestResult {
     with_setup(|| {
-        // NARF supports no pidfd signal-scope flags yet. Their rejection is the
+        // Two scopes at once are none. Their rejection is the
         // syscall wrapper's first check, ahead of fd, signal, and info errors.
-        match call(Syscall::PidfdSendSignal.raw(), a3(4242, 65, u64::MAX, 1)) {
+        match call(Syscall::PidfdSendSignal.raw(), a3(4242, 65, u64::MAX, 3)) {
             Some(v) if v == EINVAL => Ok(()),
             _ => Err("pidfd_send_signal flags must return -EINVAL first"),
         }
@@ -2047,6 +2049,13 @@ kernel_test_in!(
 fn smoke_abi_proc_job_control_resume_handoff_policy() -> TestResult {
     with_setup(|| {
         const CHILD: u64 = 0x6a35;
+        struct Release;
+        impl Drop for Release {
+            fn drop(&mut self) {
+                crate::task::release_task(CHILD);
+            }
+        }
+        let _release = Release;
         crate::handlers::register_pid_task_mapping(CHILD, CHILD);
         crate::handlers::__test_parent_of_set(CHILD, FAKE_TASK);
 

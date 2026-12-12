@@ -31,25 +31,28 @@
 //!   and set Control VF Enable + VF Memory Space Enable
 //!   (`sriov_enable`'s `ctrl |= VFE | MSE`).
 //!
-//! What it does NOT do (sequenced follow-ups, not silently
-//! dropped): VF enumeration — creating `BusDevice`s at the
-//! `virtfn_bus` / `virtfn_devfn` addresses and scanning them is a
-//! bus-enumeration lane (the pure geometry helpers are here for
-//! it); the 100 ms settle Linux does after setting VF Enable
-//! (`msleep(100)` before `sriov_add_vfs`) belongs with that lane,
-//! since nothing enumerates VFs yet; the 1 s settle after clearing
-//! VF Enable is likewise omitted (enable is called before any VF
-//! traffic exists); I/O-space VF BARs are refused
-//! (`IoBarUnsupported`) because NARF has no I/O-space allocator.
-//! The caller must remove enumerated VFs before `disable_sriov`,
-//! mirroring Linux's `sriov_disable` (which removes VFs first).
+//! VF enumeration (`vf_devices` / `enumerate_vfs`, issue #1568)
+//! creates one `BusDevice` per VF at the `virtfn_bus` /
+//! `virtfn_devfn` address and appends them to the bus registry,
+//! mirroring Linux `sriov_add_vfs`; `enumerate_vfs` performs the
+//! 100 ms settle Linux does after setting VF Enable
+//! (`msleep(100)` before `sriov_add_vfs`) before publishing them.
+//! The 1 s settle after clearing VF Enable is omitted (enable is
+//! called before any VF traffic exists); I/O-space VF BARs are
+//! refused (`IoBarUnsupported`) because NARF has no I/O-space
+//! allocator. The caller must remove enumerated VFs before
+//! `disable_sriov`, mirroring Linux's `sriov_disable` (which
+//! removes VFs first).
 
 use core::sync::atomic::{compiler_fence, Ordering};
 
 use narf_capabilities::{Cap, CapError, Read, Write};
 use narf_memory::PhysAddr;
 
-use crate::device::{BusDevice, BusKind};
+use alloc::vec::Vec;
+
+use crate::addr::{BusAddr, PcieAddr};
+use crate::device::{BusDevice, BusKind, DeviceId};
 use crate::pci_cap_ext::{find_cap, id, ExtCapError};
 use crate::registry::BusDeviceCap;
 
@@ -599,6 +602,139 @@ pub fn disable_sriov(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Resu
     Ok(())
 }
 
+/// One VF's slice of a programmed VF BAR window: the window base
+/// plus `vf_id * per_vf_size` (Linux sizes the VF BAR resource
+/// `per_vf * total` and each VF decodes its own slice).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VfBarWindow {
+    /// VF BAR index (0..6).
+    pub index: u8,
+    /// This VF's BAR base.
+    pub base: u64,
+    /// Size of this VF's slice.
+    pub size: u64,
+    /// 64-bit BAR (consumes the next slot).
+    pub is_64bit: bool,
+    /// Prefetchable.
+    pub prefetchable: bool,
+}
+
+/// An enumerated VF: its registry `BusDevice` plus the per-VF BAR
+/// windows a VF driver binds against (`BusDevice` itself carries
+/// no BAR layout).
+#[derive(Copy, Clone, Debug)]
+pub struct VfDevice {
+    /// VF index within the PF (0..num_vfs).
+    pub vf_id: u16,
+    /// Registry entry for this VF function.
+    pub device: BusDevice,
+    /// Per-VF BAR windows (`None` = unimplemented slot, or the
+    /// high half of a 64-bit BAR).
+    pub bars: [Option<VfBarWindow>; SRIOV_NUM_BARS],
+}
+
+/// Why VF enumeration refused. Kept separate from `SriovError` so
+/// existing exhaustive matches on that enum do not break.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VfEnumerateError {
+    /// PF isn't a PCIe transport (e.g. virtio-mmio).
+    NotPcie,
+    /// A VF's computed bus number exceeds 255 (Linux
+    /// `compute_max_vf_buses` refuses such geometry at enable).
+    AddressOverflow,
+}
+
+/// Build the `BusDevice` + BAR windows for every VF in `enabled`
+/// (Linux `sriov_add_vfs` / `pci_iov_add_virtfn`): the VF address
+/// is `virtfn_bus` / `virtfn_devfn` off the PF, its ECAM window is
+/// the PF's window rebased by the B/D/F offset delta (same
+/// segment), its vendor and class are the PF's and its device id
+/// is the SR-IOV VF Device ID. Pure: no registry or hardware
+/// access, so a fixture can pin the geometry and BAR assignment.
+pub fn vf_devices(
+    pf: &BusDevice,
+    enabled: &SriovEnabled,
+) -> Result<Vec<VfDevice>, VfEnumerateError> {
+    let (pf_addr, pf_cfg) = match pf.kind {
+        BusKind::Pcie { addr, cfg_phys } => (addr, cfg_phys),
+        BusKind::VirtioMmio { .. } => return Err(VfEnumerateError::NotPcie),
+    };
+    let pf_devfn = (pf_addr.device << 3) | (pf_addr.function & 0x7);
+    let mut out = Vec::new();
+    for vf_id in 0..enabled.num_vfs {
+        let bus = virtfn_bus(
+            pf_addr.bus,
+            pf_devfn,
+            enabled.vf_offset,
+            enabled.vf_stride,
+            vf_id,
+        );
+        if bus > 0xFF {
+            return Err(VfEnumerateError::AddressOverflow);
+        }
+        let devfn = virtfn_devfn(pf_devfn, enabled.vf_offset, enabled.vf_stride, vf_id);
+        let addr = PcieAddr::new(pf_addr.segment, bus as u8, devfn >> 3, devfn & 0x7);
+        let cfg_phys = PhysAddr::new(
+            pf_cfg
+                .raw()
+                .wrapping_sub(pf_addr.ecam_offset())
+                .wrapping_add(addr.ecam_offset()),
+        );
+        let mut bars: [Option<VfBarWindow>; SRIOV_NUM_BARS] = [None; SRIOV_NUM_BARS];
+        for (slot, bar) in bars.iter_mut().zip(enabled.vf_bars.iter()) {
+            if let Some(bar) = bar {
+                *slot = Some(VfBarWindow {
+                    index: bar.index,
+                    base: bar.base + (vf_id as u64) * bar.per_vf_size,
+                    size: bar.per_vf_size,
+                    is_64bit: bar.is_64bit,
+                    prefetchable: bar.prefetchable,
+                });
+            }
+        }
+        out.push(VfDevice {
+            vf_id,
+            device: BusDevice {
+                addr: BusAddr::Pcie(addr),
+                id: DeviceId {
+                    vendor: pf.id.vendor,
+                    device: enabled.vf_device_id,
+                    class: pf.id.class,
+                    subsystem_vendor: 0,
+                    subsystem_id: 0,
+                },
+                kind: BusKind::Pcie { addr, cfg_phys },
+            },
+            bars,
+        });
+    }
+    Ok(out)
+}
+
+/// Enumerate the VFs in `enabled` into the bus registry (Linux
+/// `sriov_add_vfs`): settle 100 ms after VF Enable before the VFs
+/// are visible, then append one `BusDevice` per VF so existing
+/// drivers can find them through `devices()`. Idempotent per
+/// address: a VF already in the registry is not appended twice.
+/// Returns every VF descriptor, including ones already present.
+pub fn enumerate_vfs(
+    pf: &BusDevice,
+    enabled: &SriovEnabled,
+) -> Result<Vec<VfDevice>, VfEnumerateError> {
+    let vfs = vf_devices(pf, enabled)?;
+    // Linux `sriov_enable`: msleep(100) after setting VF Enable,
+    // before `sriov_add_vfs` publishes the functions.
+    let _ = narf_scheduler::responsive_spin_until(|| false, narf_time::Deadline::after_ms(100));
+    let present = crate::registry::snapshot();
+    let fresh: Vec<BusDevice> = vfs
+        .iter()
+        .map(|vf| vf.device)
+        .filter(|dev| !present.iter().any(|p| p.addr == dev.addr))
+        .collect();
+    crate::registry::append_devices(fresh);
+    Ok(vfs)
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -909,4 +1045,135 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/sriov", smoke_sriov_enable_rejections);
+
+    fn pf_fixture(bus: u8, device: u8, function: u8) -> BusDevice {
+        let addr = PcieAddr::new(0, bus, device, function);
+        BusDevice {
+            addr: BusAddr::Pcie(addr),
+            id: DeviceId {
+                vendor: 0x8086,
+                device: 0x10C9,
+                class: 0x020000,
+                subsystem_vendor: 0,
+                subsystem_id: 0,
+            },
+            kind: BusKind::Pcie {
+                addr,
+                cfg_phys: PhysAddr::new(0xE000_0000 + addr.ecam_offset()),
+            },
+        }
+    }
+
+    fn enabled_fixture() -> SriovEnabled {
+        SriovEnabled {
+            num_vfs: 3,
+            vf_offset: 0x08,
+            vf_stride: 0x01,
+            vf_device_id: 0x10CA,
+            page_size: 0x1,
+            vf_bars: [
+                Some(VfBar {
+                    index: 0,
+                    base: 0xF000_0000,
+                    per_vf_size: 0x4000,
+                    is_64bit: true,
+                    prefetchable: false,
+                }),
+                None,
+                Some(VfBar {
+                    index: 2,
+                    base: 0xF100_0000,
+                    per_vf_size: 0x1000,
+                    is_64bit: false,
+                    prefetchable: true,
+                }),
+                None,
+                None,
+                None,
+            ],
+        }
+    }
+
+    fn smoke_sriov_vf_enumeration_geometry_and_bars() -> TestResult {
+        // PF at 02:00.0, offset 8, stride 1: VFs at 02:01.0,
+        // 02:01.1, 02:01.2 (devfn 0x08, 0x09, 0x0A).
+        let pf = pf_fixture(2, 0, 0);
+        let vfs = match vf_devices(&pf, &enabled_fixture()) {
+            Ok(v) => v,
+            Err(_) => return TestResult::Fail("VF enumeration refused valid geometry"),
+        };
+        if vfs.len() != 3 {
+            return TestResult::Fail("VF enumeration count drift");
+        }
+        for (i, vf) in vfs.iter().enumerate() {
+            let want = PcieAddr::new(0, 2, 1, i as u8);
+            if vf.vf_id != i as u16 || vf.device.addr != BusAddr::Pcie(want) {
+                return TestResult::Fail("VF address geometry drift");
+            }
+            if vf.device.id.vendor != 0x8086
+                || vf.device.id.device != 0x10CA
+                || vf.device.id.class != 0x020000
+            {
+                return TestResult::Fail("VF identity drift (vendor/VF-DID/class)");
+            }
+            let cfg = match vf.device.kind {
+                BusKind::Pcie { cfg_phys, .. } => cfg_phys.raw(),
+                BusKind::VirtioMmio { .. } => {
+                    return TestResult::Fail("VF kind is not PCIe");
+                }
+            };
+            if cfg != 0xE000_0000 + want.ecam_offset() {
+                return TestResult::Fail("VF ECAM window drift");
+            }
+            // BAR0 slice advances by per_vf_size per VF; BAR2 too.
+            match (vf.bars[0], vf.bars[1], vf.bars[2]) {
+                (Some(b0), None, Some(b2)) => {
+                    if b0.base != 0xF000_0000 + (i as u64) * 0x4000
+                        || b0.size != 0x4000
+                        || !b0.is_64bit
+                        || b2.base != 0xF100_0000 + (i as u64) * 0x1000
+                        || b2.size != 0x1000
+                        || !b2.prefetchable
+                    {
+                        return TestResult::Fail("VF BAR window assignment drift");
+                    }
+                }
+                _ => return TestResult::Fail("VF BAR slot shape drift"),
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/sriov", smoke_sriov_vf_enumeration_geometry_and_bars);
+
+    fn smoke_sriov_vf_enumeration_bus_carry_and_overflow() -> TestResult {
+        // PF at 00:1f.0 (devfn 0xF8), offset 8, stride 1: VF0 at
+        // 01:00.0, VF1 at 01:00.1 — the devfn addition carries
+        // into the bus number.
+        let pf = pf_fixture(0, 31, 0);
+        let mut enabled = enabled_fixture();
+        enabled.num_vfs = 2;
+        let vfs = match vf_devices(&pf, &enabled) {
+            Ok(v) => v,
+            Err(_) => return TestResult::Fail("VF bus-carry enumeration refused"),
+        };
+        if vfs[0].device.addr != BusAddr::Pcie(PcieAddr::new(0, 1, 0, 0))
+            || vfs[1].device.addr != BusAddr::Pcie(PcieAddr::new(0, 1, 0, 1))
+        {
+            return TestResult::Fail("VF bus-carry address drift");
+        }
+        // PF on the last bus with a carry past it: refused, not
+        // wrapped onto bus 0.
+        let pf = pf_fixture(0xFF, 31, 0);
+        if !matches!(
+            vf_devices(&pf, &enabled),
+            Err(VfEnumerateError::AddressOverflow)
+        ) {
+            return TestResult::Fail("VF bus overflow not refused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "bus/sriov",
+        smoke_sriov_vf_enumeration_bus_carry_and_overflow
+    );
 }

@@ -833,7 +833,9 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             user_tag: 0,
         };
         let completion = self.device.submit(req).await;
-        completion.result.map_err(FsError::Io)
+        completion.result.map_err(FsError::Io)?;
+        narf_block::stats::account_write(src.len() as u64);
+        Ok(())
     }
 
     /// `read_sector` variant usable before the `FatVolume` Arc

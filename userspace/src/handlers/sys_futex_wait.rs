@@ -80,7 +80,10 @@ pub(crate) fn futex2_flags_valid(flags: u64) -> bool {
 /// the clock id is checked BEFORE the timespec is read, so a bogus clockid
 /// with a faulting `timeout` pointer is -EINVAL, not -EFAULT. Returns
 /// `Ok(None)` when no timeout was supplied.
-pub(crate) fn futex2_deadline(timeout_ptr: u64, clockid: i32) -> Result<Option<u64>, i64> {
+pub(crate) fn futex2_deadline(
+    timeout_ptr: u64,
+    clockid: i32,
+) -> Result<Option<SleepTarget>, i64> {
     if timeout_ptr == 0 {
         return Ok(None);
     }

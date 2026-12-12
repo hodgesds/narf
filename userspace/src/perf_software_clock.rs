@@ -41,6 +41,8 @@ struct ClockTimer {
     task: AtomicU64,
     flags: u64,
     stack_bytes: usize,
+    /// `event->clock`.
+    perf_clock: PerfClock,
 }
 
 fn clock_expired(timer: &HrTimer) -> HrtimerRestart {
@@ -66,7 +68,13 @@ fn clock_expired(timer: &HrTimer) -> HrtimerRestart {
             clock.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL == 0
         }
     {
-        capture_clock_sample(cpu, clock.event_id, period, clock.stack_bytes);
+        capture_clock_sample(
+            cpu,
+            clock.event_id,
+            period,
+            clock.stack_bytes,
+            clock.perf_clock,
+        );
         queue_sample_drain(cpu);
     }
     timer.forward(narf_time::monotonic_ns(), period);
@@ -90,6 +98,8 @@ impl SoftwareClock {
     pub(super) fn new(id: u64, target: u64, attr: &PerfEventAttr) -> Self {
         let period = period(attr);
         let stack_bytes = user_stack_capture_bytes(attr);
+        // perf_event_open checked the clock before the event got here.
+        let perf_clock = PerfClock::for_event(attr).unwrap_or(PerfClock::Local);
         let mut timers = Vec::with_capacity(SAMPLE_CPU_SLOTS);
         for cpu in 0..SAMPLE_CPU_SLOTS {
             // Named-CPU starts require an existing base. Prepare it here,
@@ -106,6 +116,7 @@ impl SoftwareClock {
                 task: AtomicU64::new(u64::MAX),
                 flags: attr.flags,
                 stack_bytes,
+                perf_clock,
             });
         }
         Self {

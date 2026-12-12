@@ -367,10 +367,12 @@ fn smoke_rcu_retire_far_past_old_bucket_cap_reclaims_all() -> TestResult {
     if DROPS.load(Ordering::Relaxed) != 0 {
         return TestResult::Fail("a retired object was reclaimed before its grace period");
     }
-    if crate::qsbr::deferred_len_this_cpu() != N {
+    // At least: an interrupt may retire something on this CPU too.
+    if crate::qsbr::deferred_len_this_cpu() < N {
         return TestResult::Fail("the queue did not accept every retired object");
     }
     drop(reader);
+    let before = crate::qsbr::global_epoch();
     crate::sync();
     let dropped = DROPS.load(Ordering::Relaxed);
     if dropped != N {
@@ -381,7 +383,9 @@ fn smoke_rcu_retire_far_past_old_bucket_cap_reclaims_all() -> TestResult {
         }
         return TestResult::Fail("sync() did not reclaim every retired object");
     }
-    if crate::qsbr::deferred_len_this_cpu() != 0 {
+    // What was retired before the grace period is gone. What the wait itself
+    // retired, or an interrupt did, waits for the next one.
+    if crate::qsbr::__test_oldest_deferred_epoch_this_cpu().is_some_and(|epoch| epoch <= before) {
         return TestResult::Fail("the queue still holds reclaimed nodes");
     }
     if crate::qsbr::overflow_count_this_cpu() != 0 {

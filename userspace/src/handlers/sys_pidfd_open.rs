@@ -19,7 +19,7 @@ pub(crate) fn sys_pidfd_open(ctx: &mut dyn TrapContext) {
     // gets -EINVAL — distinct from the -ESRCH a valid-but-absent pid gets and
     // the -EMFILE an exhausted table gets.
     const PIDFD_NONBLOCK: u32 = 0o4000; // O_NONBLOCK
-    const PIDFD_THREAD: u32 = 0o200; // O_EXCL
+    use crate::pidfd::PIDFD_THREAD;
     if flags & !(PIDFD_NONBLOCK | PIDFD_THREAD) != 0 {
         ctx.set_return(errno_ret(EINVAL));
         return;
@@ -76,13 +76,10 @@ pub(crate) fn sys_pidfd_open(ctx: &mut dyn TrapContext) {
             offset: 0,
             // Linux `pidfd_create` opens the descriptor O_RDWR | O_CLOEXEC, so
             // the pidfd is close-on-exec; PIDFD_NONBLOCK maps to O_NONBLOCK on
-            // the description (visible via `fcntl(F_GETFL)`).
+            // the description (visible via `fcntl(F_GETFL)`), and
+            // `pidfs_alloc_file` keeps PIDFD_THREAD there too.
             flags: crate::fd::FD_CLOEXEC,
-            status_flags: if flags & PIDFD_NONBLOCK != 0 {
-                PIDFD_NONBLOCK
-            } else {
-                0
-            },
+            status_flags: flags,
         }) {
         Some(n) => n,
         None => {

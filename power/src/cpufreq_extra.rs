@@ -169,7 +169,7 @@ fn read_core_type() -> (bool, u8) {
 }
 
 /// `boot_cpu_data.{x86,x86_model}`: the displayed family and model.
-fn family_model() -> (u32, u32) {
+pub(crate) fn family_model() -> (u32, u32) {
     // SAFETY: CPUID leaf 1 exists on every x86_64 CPU.
     let sig = unsafe { core::arch::x86_64::__cpuid(1) }.eax;
     let base = (sig >> 8) & 0xf;
@@ -258,6 +258,34 @@ pub(crate) fn effective_highest_perf_known(cpu: usize) -> Result<u32, FsError> {
         htr_cores: HTR_CORES.load(Ordering::Relaxed),
         performance_core: AMD_TYPE[cpu].load(Ordering::Relaxed) == AMD_CPU_TYPE_PERFORMANCE,
     }))
+}
+
+/// `amd_get_boost_ratio_numerator(0)` and CPU 0's nominal perf, from CAP1 or, on
+/// a CPU without that register, from what `_CPC` points to.
+pub(crate) fn boost_and_nominal_perf() -> Option<(u64, u64)> {
+    if let Some(own) = cap1(0) {
+        let highest = effective_highest_perf_known(0).ok()?;
+        return Some((u64::from(highest), u64::from(own.nominal_perf())));
+    }
+    boost_and_nominal_perf_of(&cpc_perf_caps(), family_model())
+}
+
+fn boost_and_nominal_perf_of(
+    caps: &[(usize, PerfCaps)],
+    (family, model): (u32, u32),
+) -> Option<(u64, u64)> {
+    let (_, own) = caps.iter().find(|(cpu, _)| *cpu == 0)?;
+    let highest = own.highest_perf;
+    let highest = effective_highest_perf_for(HighestPerfInputs {
+        prefcore: caps.iter().any(|(_, caps)| caps.highest_perf != highest),
+        boost_numerator: highest as u32,
+        own: highest as u32,
+        family,
+        model,
+        htr_cores: HTR_CORES.load(Ordering::Relaxed),
+        performance_core: AMD_TYPE[0].load(Ordering::Relaxed) == AMD_CPU_TYPE_PERFORMANCE,
+    });
+    Some((u64::from(highest), own.nominal_perf))
 }
 
 // ── amd_pstate ─────────────────────────────────────────────────────

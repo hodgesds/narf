@@ -57,6 +57,8 @@ struct FuseReply {
 struct FuseReplySlot {
     reply: Option<FuseReply>,
     waker: Option<Waker>,
+    /// The caller got a signal (`FR_INTERRUPTED`).
+    interrupted: bool,
 }
 
 type PollState = (Arc<AtomicU32>, Arc<AtomicBool>);
@@ -73,6 +75,10 @@ pub type FuseRequestContextProvider = fn() -> FuseRequestContext;
 
 static REQUEST_CONTEXT_PROVIDER: AtomicUsize = AtomicUsize::new(0);
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+/// The low bit of a request's id names the FUSE_INTERRUPT for it
+/// (`fs/fuse/dev_uring_i.h`, `fs/fuse/fuse_dev_i.h`).
+const FUSE_INT_REQ_BIT: u64 = 1;
+const FUSE_REQ_ID_STEP: u64 = 2;
 const FUSE_DEFAULT_MAX_BACKGROUND: u32 = 12;
 const FUSE_DEFAULT_CONGESTION_THRESHOLD: u32 = FUSE_DEFAULT_MAX_BACKGROUND * 3 / 4;
 
@@ -110,6 +116,12 @@ pub struct FuseConnection {
     connection_id: u64,
     sysfs_registered: AtomicBool,
     pending: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    /// Requests that the daemon has and whose callers got a signal, to tell it
+    /// of before anything in `pending` (`fuse_iqueue::interrupts`). Nests inside
+    /// `replies`.
+    interrupts: IrqSafeSpinLock<VecDeque<u64>>,
+    /// The daemon does not implement FUSE_INTERRUPT (`fuse_conn::no_interrupt`).
+    no_interrupt: AtomicBool,
     /// `fuse_iqueue::waitq`: the daemon's `/dev/fuse` pollers and blocking
     /// readers sleep here; every enqueue onto `pending` and the disconnect
     /// wake it after the queue change is visible.
@@ -171,6 +183,8 @@ impl FuseConnection {
             connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             sysfs_registered: AtomicBool::new(false),
             pending: IrqSafeSpinLock::new(VecDeque::new()),
+            interrupts: IrqSafeSpinLock::new(VecDeque::new()),
+            no_interrupt: AtomicBool::new(false),
             request_wait: narf_lib::readiness::WaitQueue::new(),
             background_deferred: IrqSafeSpinLock::new(VecDeque::new()),
             background_active: IrqSafeSpinLock::new(BTreeSet::new()),
@@ -178,9 +192,7 @@ impl FuseConnection {
             delivered: IrqSafeSpinLock::new(BTreeSet::new()),
             poll_requests: IrqSafeSpinLock::new(BTreeMap::new()),
             poll_handles: IrqSafeSpinLock::new(BTreeMap::new()),
-            // Linux starts `unique` at 1 and only ever uses even values in
-            // some versions; any monotone non-zero sequence is spec-legal.
-            next_unique: AtomicU64::new(1),
+            next_unique: AtomicU64::new(FUSE_REQ_ID_STEP),
             connected: core::sync::atomic::AtomicBool::new(true),
             destroyed: AtomicBool::new(false),
             daemon_endpoints: AtomicUsize::new(1),
@@ -205,7 +217,8 @@ impl FuseConnection {
     }
 
     fn alloc_unique(&self) -> u64 {
-        self.next_unique.fetch_add(1, Ordering::Relaxed)
+        self.next_unique
+            .fetch_add(FUSE_REQ_ID_STEP, Ordering::Relaxed)
     }
 
     /// True until the daemon closes its `/dev/fuse` fd.
@@ -429,6 +442,7 @@ impl FuseConnection {
             waker.wake();
         }
         self.pending.lock().clear();
+        self.interrupts.lock().clear();
         self.delivered.lock().clear();
         self.background_deferred.lock().clear();
         self.background_active.lock().clear();
@@ -445,9 +459,8 @@ impl FuseConnection {
         {
             return;
         }
-        // DESTROY is forced during teardown in Linux. There is no caller
-        // left to await it here; unknown late replies are deliberately
-        // consumed by complete_reply, so no reply slot is leaked.
+        // DESTROY is forced during teardown in Linux. There is no caller left to
+        // await it here, so it has no reply slot.
         self.submit_noreply(FuseOpcode::Destroy, 0, &[]);
         self.backing_files.lock().clear();
     }
@@ -569,41 +582,122 @@ impl FuseConnection {
         removed
     }
 
+    /// The caller is gone without an answer.
     fn cancel_request(&self, unique: u64) {
-        self.replies.lock().remove(&unique);
-        let mut removed_pending = false;
-        self.pending.lock().retain(|request| {
-            let keep = pod_from_bytes::<FuseInHeader>(request)
-                .map(|header| header.unique != unique)
-                .unwrap_or(false);
-            removed_pending |= !keep;
-            keep
-        });
-        if !removed_pending && self.delivered.lock().remove(&unique) && self.is_connected() {
-            self.submit_noreply(
-                FuseOpcode::Interrupt,
-                0,
-                &pod_as_bytes(&FuseInterruptIn { unique }),
-            );
+        let slot = self.replies.lock().remove(&unique);
+        let told = slot.is_some_and(|slot| slot.interrupted);
+        if !self.remove_pending(unique)
+            && self.delivered.lock().remove(&unique)
+            && self.is_connected()
+            && !told
+        {
+            self.queue_interrupt(unique);
         }
+    }
+
+    /// `fuse_remove_pending_req`: take a request back that the daemon has not
+    /// read. Returns whether that worked.
+    fn remove_pending(&self, unique: u64) -> bool {
+        let mut pending = self.pending.lock();
+        let this = |request: &Vec<u8>| {
+            pod_from_bytes::<FuseInHeader>(request).is_some_and(|header| header.unique == unique)
+        };
+        match pending.iter().position(this) {
+            Some(at) => pending.remove(at).is_some(),
+            None => false,
+        }
+    }
+
+    /// `queue_interrupt`: tell the daemon that the caller of a request got a
+    /// signal.
+    fn queue_interrupt(&self, unique: u64) {
+        if self.no_interrupt.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut interrupts = self.interrupts.lock();
+            if interrupts.contains(&unique) {
+                return;
+            }
+            interrupts.push_back(unique);
+        }
+        self.request_wait.wake(POLL_IN);
+    }
+
+    /// The caller of request `unique` got a signal. The daemon is told now, or
+    /// when it reads the request.
+    fn interrupt(&self, unique: u64) {
+        match self.replies.lock().get_mut(&unique) {
+            Some(slot) => slot.interrupted = true,
+            None => return,
+        }
+        if self.delivered.lock().contains(&unique) {
+            self.interrupt_delivered(unique);
+        }
+    }
+
+    fn interrupt_delivered(&self, unique: u64) {
+        self.queue_interrupt(unique);
+        // Answered meanwhile (`FR_FINISHED`): `complete_reply` clears
+        // `delivered`, then `interrupts`, so one of the two sees the other.
+        if !self.delivered.lock().contains(&unique) {
+            self.interrupts.lock().retain(|&other| other != unique);
+        }
+    }
+
+    /// The daemon has the request whose header this is.
+    fn note_delivered(&self, header: &FuseInHeader) {
+        let opcode = header.opcode;
+        if [
+            FuseOpcode::Forget,
+            FuseOpcode::BatchForget,
+            FuseOpcode::Interrupt,
+            FuseOpcode::NotifyReply,
+        ]
+        .iter()
+        .any(|&unanswered| unanswered as u32 == opcode)
+        {
+            return;
+        }
+        self.delivered.lock().insert(header.unique);
+        let interrupted = |slot: &FuseReplySlot| slot.interrupted;
+        let told = self.replies.lock().get(&header.unique).map(interrupted);
+        if told == Some(true) {
+            self.queue_interrupt(header.unique);
+        }
+    }
+
+    /// `fuse_read_interrupt`.
+    fn take_interrupt(&self) -> Option<Vec<u8>> {
+        let unique = self.interrupts.lock().pop_front()?;
+        let mut request = pod_as_bytes(&FuseInHeader {
+            len: (core::mem::size_of::<FuseInHeader>() + core::mem::size_of::<FuseInterruptIn>())
+                as u32,
+            opcode: FuseOpcode::Interrupt as u32,
+            unique: unique | FUSE_INT_REQ_BIT,
+            ..FuseInHeader::default()
+        });
+        request.extend_from_slice(&pod_as_bytes(&FuseInterruptIn { unique }));
+        Some(request)
     }
 
     /// Daemon side: dequeue the next request bytes, if any. Non-blocking.
     pub fn dequeue_request(&self) -> Option<Vec<u8>> {
         let request = self.take_pending_request(usize::MAX).ok()??;
         if let Some(header) = pod_from_bytes::<FuseInHeader>(&request) {
-            if header.opcode != FuseOpcode::Interrupt as u32
-                && header.opcode != FuseOpcode::Forget as u32
-                && header.opcode != FuseOpcode::BatchForget as u32
-                && header.opcode != FuseOpcode::NotifyReply as u32
-            {
-                self.delivered.lock().insert(header.unique);
-            }
+            self.note_delivered(&header);
         }
         Some(request)
     }
 
     fn take_pending_request(&self, max_len: usize) -> Result<Option<Vec<u8>>, FsError> {
+        if let Some(request) = self.take_interrupt() {
+            return if request.len() > max_len {
+                Err(FsError::InvalidData)
+            } else {
+                Ok(Some(request))
+            };
+        }
         let mut pending = self.pending.lock();
         let Some(front) = pending.front() else {
             return Ok(None);
@@ -679,19 +773,14 @@ impl FuseConnection {
         let n = request.len();
         buf[..n].copy_from_slice(&request);
         if let Some(header) = pod_from_bytes::<FuseInHeader>(&request) {
-            if header.opcode != FuseOpcode::Interrupt as u32
-                && header.opcode != FuseOpcode::Forget as u32
-                && header.opcode != FuseOpcode::BatchForget as u32
-            {
-                self.delivered.lock().insert(header.unique);
-            }
+            self.note_delivered(&header);
         }
         Ok(Some(n))
     }
 
     /// True when a request is queued for the daemon to read.
     pub fn has_request(&self) -> bool {
-        !self.pending.lock().is_empty()
+        !self.pending.lock().is_empty() || !self.interrupts.lock().is_empty()
     }
 
     fn enqueue_notify_reply(&self, unique: u64, nodeid: u64, offset: u64, data: &[u8]) {
@@ -722,153 +811,198 @@ impl FuseConnection {
 
     /// Daemon side: complete the request identified by the reply's
     /// `fuse_out_header.unique`. `reply` is the full daemon write
-    /// (`fuse_out_header` + body). Returns the number of bytes consumed on
-    /// success, or `None` if the buffer is malformed / unknown `unique`.
-    pub fn complete_reply(&self, reply: &[u8]) -> Option<usize> {
-        let hdr: FuseOutHeader = pod_from_bytes(reply)?;
-        let hdr_len = core::mem::size_of::<FuseOutHeader>();
-        // `len` counts the header + body; clamp to what was actually
-        // supplied so a lying daemon can't make us read OOB.
-        let claimed = hdr.len as usize;
-        if claimed < hdr_len || claimed > reply.len() || hdr.error < -4095 {
-            return None;
+    /// (`fuse_out_header` + body). Returns its length.
+    ///
+    /// `fuse_dev_do_write`: EINVAL for a malformed write, ENOENT for an answer
+    /// to a request that the daemon does not have. It has answered it, or the
+    /// connection is gone.
+    pub fn complete_reply(&self, reply: &[u8]) -> Result<usize, FsError> {
+        /// `-ERESTARTSYS`, which no server may answer.
+        const FIRST_KERNEL_ERROR: i32 = 512;
+        let hdr: FuseOutHeader = pod_from_bytes(reply).ok_or(FsError::InvalidData)?;
+        if hdr.len as usize != reply.len() {
+            return Err(FsError::InvalidData);
         }
-        let body = reply[hdr_len..claimed].to_vec();
-        if hdr.unique == 0 && hdr.error == FUSE_NOTIFY_POLL {
-            let notify: FuseNotifyPollWakeupOut = pod_from_bytes(&body)?;
+        let body = &reply[core::mem::size_of::<FuseOutHeader>()..];
+        let taken = if hdr.unique == 0 {
+            self.notified(hdr.error, body)
+        } else if hdr.error <= -FIRST_KERNEL_ERROR || hdr.error > 0 {
+            None
+        } else {
+            let request = hdr.unique & !FUSE_INT_REQ_BIT;
+            if !self.is_connected() || !self.delivered.lock().contains(&request) {
+                return Err(FsError::NotFound);
+            }
+            if hdr.unique & FUSE_INT_REQ_BIT != 0 {
+                self.interrupt_answered(request, hdr.error, body)
+            } else {
+                // Of two answers at once, one finds nothing.
+                if !self.delivered.lock().remove(&request) {
+                    return Err(FsError::NotFound);
+                }
+                self.answered(request, hdr.error, body)
+            }
+        };
+        taken.map(|()| reply.len()).ok_or(FsError::InvalidData)
+    }
+
+    /// `fuse_notify`: a message of the daemon's own, with its kind. `None` if it
+    /// is malformed.
+    fn notified(&self, kind: i32, body: &[u8]) -> Option<()> {
+        if kind == FUSE_NOTIFY_POLL {
+            let notify: FuseNotifyPollWakeupOut = pod_from_bytes(body)?;
             if let Some((_, registered)) = self.poll_handles.lock().get(&notify.kh).cloned() {
                 registered.store(false, Ordering::Release);
             }
-            return Some(claimed);
+            return Some(());
         }
-        if hdr.unique == 0 {
-            let valid = match hdr.error {
-                FUSE_NOTIFY_INVAL_INODE => {
-                    let notify: FuseNotifyInvalInodeOut = pod_from_bytes(&body)?;
-                    notify.ino != 0 && body.len() == core::mem::size_of::<FuseNotifyInvalInodeOut>()
+        let valid = match kind {
+            FUSE_NOTIFY_INVAL_INODE => {
+                let notify: FuseNotifyInvalInodeOut = pod_from_bytes(body)?;
+                notify.ino != 0 && body.len() == core::mem::size_of::<FuseNotifyInvalInodeOut>()
+            }
+            FUSE_NOTIFY_INVAL_ENTRY => {
+                let notify: FuseNotifyInvalEntryOut = pod_from_bytes(body)?;
+                notify.parent != 0
+                    && notify.namelen != 0
+                    && body.len()
+                        == core::mem::size_of::<FuseNotifyInvalEntryOut>() + notify.namelen as usize
+            }
+            FUSE_NOTIFY_DELETE => {
+                let notify: FuseNotifyDeleteOut = pod_from_bytes(body)?;
+                notify.parent != 0
+                    && notify.child != 0
+                    && notify.namelen != 0
+                    && body.len()
+                        == core::mem::size_of::<FuseNotifyDeleteOut>() + notify.namelen as usize
+            }
+            FUSE_NOTIFY_STORE => {
+                let notify: FuseNotifyStoreOut = pod_from_bytes(body)?;
+                let header_len = core::mem::size_of::<FuseNotifyStoreOut>();
+                let valid = notify.nodeid != 0
+                    && notify.padding == 0
+                    && body.len() == header_len + notify.size as usize;
+                if valid {
+                    self.notify_cache
+                        .lock()
+                        .insert((notify.nodeid, notify.offset), body[header_len..].to_vec());
                 }
-                FUSE_NOTIFY_INVAL_ENTRY => {
-                    let notify: FuseNotifyInvalEntryOut = pod_from_bytes(&body)?;
-                    notify.parent != 0
-                        && notify.namelen != 0
-                        && body.len()
-                            == core::mem::size_of::<FuseNotifyInvalEntryOut>()
-                                + notify.namelen as usize
+                valid
+            }
+            FUSE_NOTIFY_RETRIEVE => {
+                let notify: FuseNotifyRetrieveOut = pod_from_bytes(body)?;
+                if notify.notify_unique == 0
+                    || notify.nodeid == 0
+                    || notify.padding != 0
+                    || body.len() != core::mem::size_of::<FuseNotifyRetrieveOut>()
+                {
+                    false
+                } else {
+                    let data = self
+                        .notify_cache
+                        .lock()
+                        .get(&(notify.nodeid, notify.offset))
+                        .cloned()
+                        .unwrap_or_default();
+                    let size = core::cmp::min(data.len(), notify.size as usize);
+                    self.enqueue_notify_reply(
+                        notify.notify_unique,
+                        notify.nodeid,
+                        notify.offset,
+                        &data[..size],
+                    );
+                    true
                 }
-                FUSE_NOTIFY_DELETE => {
-                    let notify: FuseNotifyDeleteOut = pod_from_bytes(&body)?;
-                    notify.parent != 0
-                        && notify.child != 0
-                        && notify.namelen != 0
-                        && body.len()
-                            == core::mem::size_of::<FuseNotifyDeleteOut>() + notify.namelen as usize
+            }
+            FUSE_NOTIFY_RESEND => body.is_empty(),
+            FUSE_NOTIFY_INC_EPOCH => {
+                if body.is_empty() {
+                    self.notify_epoch.fetch_add(1, Ordering::AcqRel);
+                    true
+                } else {
+                    false
                 }
-                FUSE_NOTIFY_STORE => {
-                    let notify: FuseNotifyStoreOut = pod_from_bytes(&body)?;
-                    let header_len = core::mem::size_of::<FuseNotifyStoreOut>();
-                    let valid = notify.nodeid != 0
-                        && notify.padding == 0
-                        && body.len() == header_len + notify.size as usize;
-                    if valid {
-                        self.notify_cache
-                            .lock()
-                            .insert((notify.nodeid, notify.offset), body[header_len..].to_vec());
+            }
+            FUSE_NOTIFY_PRUNE => {
+                let notify: FuseNotifyPruneOut = pod_from_bytes(body)?;
+                if body.len() != core::mem::size_of::<FuseNotifyPruneOut>()
+                    || notify.padding != 0
+                    || notify.spare != 0
+                {
+                    false
+                } else {
+                    let mut cache = self.notify_cache.lock();
+                    for _ in 0..notify.count {
+                        let Some(key) = cache.keys().next().copied() else {
+                            break;
+                        };
+                        cache.remove(&key);
                     }
-                    valid
+                    true
                 }
-                FUSE_NOTIFY_RETRIEVE => {
-                    let notify: FuseNotifyRetrieveOut = pod_from_bytes(&body)?;
-                    if notify.notify_unique == 0
-                        || notify.nodeid == 0
-                        || notify.padding != 0
-                        || body.len() != core::mem::size_of::<FuseNotifyRetrieveOut>()
-                    {
-                        false
-                    } else {
-                        let data = self
-                            .notify_cache
-                            .lock()
-                            .get(&(notify.nodeid, notify.offset))
-                            .cloned()
-                            .unwrap_or_default();
-                        let size = core::cmp::min(data.len(), notify.size as usize);
-                        self.enqueue_notify_reply(
-                            notify.notify_unique,
-                            notify.nodeid,
-                            notify.offset,
-                            &data[..size],
-                        );
-                        true
-                    }
-                }
-                FUSE_NOTIFY_RESEND => body.is_empty(),
-                FUSE_NOTIFY_INC_EPOCH => {
-                    if body.is_empty() {
-                        self.notify_epoch.fetch_add(1, Ordering::AcqRel);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                FUSE_NOTIFY_PRUNE => {
-                    let notify: FuseNotifyPruneOut = pod_from_bytes(&body)?;
-                    if body.len() != core::mem::size_of::<FuseNotifyPruneOut>()
-                        || notify.padding != 0
-                        || notify.spare != 0
-                    {
-                        false
-                    } else {
-                        let mut cache = self.notify_cache.lock();
-                        for _ in 0..notify.count {
-                            let Some(key) = cache.keys().next().copied() else {
-                                break;
-                            };
-                            cache.remove(&key);
-                        }
-                        true
-                    }
-                }
-                _ => false,
-            };
-            return valid.then_some(claimed);
+            }
+            _ => false,
+        };
+        valid.then_some(())
+    }
+
+    /// The daemon answered request `unique`. `None` if the answer is malformed:
+    /// its caller gets EIO.
+    fn answered(&self, unique: u64, error: i32, body: &[u8]) -> Option<()> {
+        const EIO: i32 = 5;
+        // Only a success has anything after the header.
+        let valid = error == 0 || body.is_empty();
+        let error = if valid { error } else { -EIO };
+        if self.complete_background(unique) {
+            return valid.then_some(());
         }
-        if hdr.error > 0 {
-            return None;
-        }
-        if self.complete_background(hdr.unique) {
-            self.delivered.lock().remove(&hdr.unique);
-            return Some(claimed);
-        }
-        if let Some((kh, readiness, registered)) = self.poll_requests.lock().remove(&hdr.unique) {
-            if hdr.error == 0 {
-                let out: FusePollOut = pod_from_bytes(&body)?;
+        if let Some((kh, readiness, registered)) = self.poll_requests.lock().remove(&unique) {
+            self.replies.lock().remove(&unique);
+            if error == 0 {
+                let out: FusePollOut = pod_from_bytes(body)?;
                 readiness.store(out.revents, Ordering::Release);
                 self.poll_handles.lock().insert(kh, (readiness, registered));
             }
-            self.replies.lock().remove(&hdr.unique);
-            self.delivered.lock().remove(&hdr.unique);
-            return Some(claimed);
+            return valid.then_some(());
         }
-        self.delivered.lock().remove(&hdr.unique);
         let mut g = self.replies.lock();
-        let wake = match g.get_mut(&hdr.unique) {
+        let wake = match g.get_mut(&unique) {
             Some(slot) if slot.reply.is_none() => {
                 slot.reply = Some(FuseReply {
-                    error: hdr.error,
-                    body,
+                    error,
+                    body: body.to_vec(),
                 });
+                if slot.interrupted {
+                    // It is too late to tell the daemon.
+                    self.interrupts.lock().retain(|&other| other != unique);
+                }
                 slot.waker.take()
             }
-            // Unknown or already-completed unique: drop it (a duplicate
-            // reply is not fatal), still report bytes consumed so the
-            // daemon's write loop advances.
+            // Nobody waits for it: a FUSE_DESTROY, or the caller left.
             _ => None,
         };
         drop(g);
         if let Some(waker) = wake {
             waker.wake();
         }
-        Some(claimed)
+        valid.then_some(())
+    }
+
+    /// The daemon answered a FUSE_INTERRUPT for request `unique`, which it need
+    /// not do: it has no such operation, or it has not seen the request yet and
+    /// wants to be told again.
+    fn interrupt_answered(&self, unique: u64, error: i32, body: &[u8]) -> Option<()> {
+        const EAGAIN: i32 = 11;
+        const ENOSYS: i32 = 38;
+        if !body.is_empty() {
+            return None;
+        }
+        if error == -ENOSYS {
+            self.no_interrupt.store(true, Ordering::Release);
+        } else if error == -EAGAIN {
+            self.interrupt_delivered(unique);
+        }
+        Some(())
     }
 
     /// Submit a request and await its reply. On success returns the reply
@@ -884,7 +1018,7 @@ impl FuseConnection {
             return Err(FsError::NotConnected);
         }
         let unique = self.submit(opcode, nodeid, &body);
-        let reply = self.await_reply(unique).await?;
+        let reply = self.await_reply(opcode, unique).await?;
         match reply.error {
             0 => Ok(reply.body),
             e => Err(errno_to_fs_error(e)),
@@ -908,7 +1042,7 @@ impl FuseConnection {
             return Err(FsError::NotConnected);
         }
         let unique = self.submit(opcode, nodeid, &body);
-        let reply = self.await_reply(unique).await?;
+        let reply = self.await_reply(opcode, unique).await?;
         match reply.error {
             0 => Ok(()),
             -38 => {
@@ -925,10 +1059,23 @@ impl FuseConnection {
             .await
     }
 
-    async fn await_reply(self: &Arc<Self>, unique: u64) -> Result<FuseReply, FsError> {
+    async fn await_reply(
+        self: &Arc<Self>,
+        opcode: FuseOpcode,
+        unique: u64,
+    ) -> Result<FuseReply, FsError> {
         let future = ReplyFuture {
             conn: Arc::clone(self),
             unique,
+            forced: matches!(
+                opcode,
+                FuseOpcode::Init
+                    | FuseOpcode::Flush
+                    | FuseOpcode::Release
+                    | FuseOpcode::ReleaseDir
+                    | FuseOpcode::Destroy
+            ),
+            signals: crate::killable::SignalWatch::new(),
         };
         let timeout_secs = self.request_timeout_secs();
         if timeout_secs == 0 {
@@ -963,16 +1110,23 @@ fn parse_connection_limit(data: &[u8]) -> Result<u32, FsError> {
 /// installs the caller's waker in the reply slot; daemon completion or
 /// disconnect takes and wakes it after publishing the result. Registration
 /// and result inspection share one lock, closing the lost-wakeup race.
+///
+/// A signal does not end the wait, but the daemon is told of it, and may answer
+/// `EINTR`. A fatal one takes the request back if the daemon has not read it
+/// (`request_wait_answer`).
 struct ReplyFuture {
     conn: Arc<FuseConnection>,
     unique: u64,
+    /// The daemon gets this one even if its caller is killed (`FR_FORCE`).
+    forced: bool,
+    signals: crate::killable::SignalWatch,
 }
 
 impl Drop for ReplyFuture {
     fn drop(&mut self) {
         // A cancelled VFS future must not leave an unreachable reply
-        // slot or unsent request behind. A late daemon reply is safely
-        // treated as unknown.
+        // slot or unsent request behind. A late answer of the daemon gets
+        // ENOENT.
         self.conn.cancel_request(self.unique);
     }
 }
@@ -984,29 +1138,30 @@ impl core::future::Future for ReplyFuture {
         self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Self::Output> {
-        let mut replies = self.conn.replies.lock();
+        let this = self.get_mut();
+        let mut replies = this.conn.replies.lock();
         if replies
-            .get(&self.unique)
+            .get(&this.unique)
             .and_then(|slot| slot.reply.as_ref())
             .is_some()
         {
             let slot = replies
-                .remove(&self.unique)
+                .remove(&this.unique)
                 .expect("observed FUSE reply slot disappeared under lock");
             return core::task::Poll::Ready(
                 slot.reply
                     .expect("observed completed FUSE reply disappeared under lock"),
             );
         }
-        if !self.conn.is_connected() {
-            replies.remove(&self.unique);
+        if !this.conn.is_connected() {
+            replies.remove(&this.unique);
             // Connection died with no reply — synthesize ENOTCONN.
             return core::task::Poll::Ready(FuseReply {
                 error: -(ENOTCONN as i32),
                 body: Vec::new(),
             });
         }
-        let Some(slot) = replies.get_mut(&self.unique) else {
+        let Some(slot) = replies.get_mut(&this.unique) else {
             // A connected request cannot normally lose its slot. Treat a
             // transport-side cancellation as a disconnected request instead
             // of parking forever on an event which can no longer arrive.
@@ -1022,9 +1177,28 @@ impl core::future::Future for ReplyFuture {
         {
             slot.waker = Some(cx.waker().clone());
         }
+        let told = slot.interrupted;
+        drop(replies);
+        this.signals.arm(cx.waker());
+        if !told && !this.conn.no_interrupt.load(Ordering::Acquire) {
+            if !this.signals.interrupted() {
+                this.signals.sleep_interruptible();
+                return core::task::Poll::Pending;
+            }
+            this.conn.interrupt(this.unique);
+        }
+        if !this.forced && this.signals.killed() && this.conn.remove_pending(this.unique) {
+            this.conn.replies.lock().remove(&this.unique);
+            return core::task::Poll::Ready(FuseReply {
+                error: -(EINTR as i32),
+                body: Vec::new(),
+            });
+        }
         core::task::Poll::Pending
     }
 }
+
+const EINTR: u32 = 4;
 
 /// Linux `ENOTCONN` — daemon went away mid-request.
 const ENOTCONN: u32 = 107;
@@ -1037,30 +1211,46 @@ const ENOTCONN: u32 = 107;
 /// callers here that need one key on `Unsupported`.
 fn errno_to_fs_error(neg_errno: i32) -> FsError {
     match -neg_errno {
-        1 => FsError::OperationNotPermitted,  // EPERM
-        2 => FsError::NotFound,               // ENOENT
-        3 => FsError::NoSuchProcess,          // ESRCH
-        4 => FsError::Interrupted,            // EINTR
-        9 => FsError::BadFd,                  // EBADF
-        12 => FsError::OutOfMemory,           // ENOMEM
-        14 => FsError::BadAddress,            // EFAULT
-        18 => FsError::CrossDevice,           // EXDEV
-        19 => FsError::NoDevice,              // ENODEV
-        27 => FsError::FileTooLarge,          // EFBIG
-        32 => FsError::BrokenPipe,            // EPIPE
-        40 => FsError::SymlinkLoop,           // ELOOP
-        107 => FsError::NotConnected,         // ENOTCONN
-        7 => FsError::ArgumentListTooLong,    // E2BIG
-        13 => FsError::PermissionDenied,      // EACCES
-        11 | 16 | 17 | 39 => FsError::Busy,   // EAGAIN / EBUSY / EEXIST / ENOTEMPTY
-        20 | 21 | 36 => FsError::InvalidPath, // ENOTDIR / EISDIR / ENAMETOOLONG
-        22 => FsError::InvalidData,           // EINVAL
-        35 => FsError::Deadlock,              // EDEADLK
-        37 => FsError::NoLocks,               // ENOLCK
-        28 => FsError::NoSpace,               // ENOSPC
-        122 => FsError::QuotaExceeded,        // EDQUOT
-        30 => FsError::ReadOnly,              // EROFS
-        95 => FsError::Unsupported,           // EOPNOTSUPP
+        1 => FsError::OperationNotPermitted, // EPERM
+        2 => FsError::NotFound,              // ENOENT
+        3 => FsError::NoSuchProcess,         // ESRCH
+        4 => FsError::Interrupted,           // EINTR
+        5 => FsError::Io(narf_block::BlockError::IOError),
+        6 => FsError::NoDeviceAddress,      // ENXIO
+        9 => FsError::BadFd,                // EBADF
+        12 => FsError::OutOfMemory,         // ENOMEM
+        14 => FsError::BadAddress,          // EFAULT
+        18 => FsError::CrossDevice,         // EXDEV
+        19 => FsError::NoDevice,            // ENODEV
+        27 => FsError::FileTooLarge,        // EFBIG
+        32 => FsError::BrokenPipe,          // EPIPE
+        40 => FsError::SymlinkLoop,         // ELOOP
+        107 => FsError::NotConnected,       // ENOTCONN
+        7 => FsError::ArgumentListTooLong,  // E2BIG
+        13 => FsError::PermissionDenied,    // EACCES
+        11 | 16 | 17 | 39 => FsError::Busy, // EAGAIN / EBUSY / EEXIST / ENOTEMPTY
+        20 => FsError::InvalidPath,         // ENOTDIR
+        21 => FsError::IsADirectory,        // EISDIR
+        25 => FsError::NotATty,             // ENOTTY
+        31 => FsError::TooManyLinks,        // EMLINK
+        34 => FsError::OutOfRange,          // ERANGE
+        36 => FsError::NameTooLong,         // ENAMETOOLONG
+        61 => FsError::NoData,              // ENODATA
+        71 => FsError::Protocol,            // EPROTO
+        74 => FsError::BadChecksum,         // EBADMSG
+        75 => FsError::Overflow,            // EOVERFLOW
+        110 => FsError::TransferTimedOut,   // ETIMEDOUT
+        113 => FsError::HostUnreachable,    // EHOSTUNREACH
+        117 => FsError::Corrupted,          // EUCLEAN
+        121 => FsError::RemoteIo,           // EREMOTEIO
+        125 => FsError::Canceled,           // ECANCELED
+        22 => FsError::InvalidData,         // EINVAL
+        35 => FsError::Deadlock,            // EDEADLK
+        37 => FsError::NoLocks,             // ENOLCK
+        28 => FsError::NoSpace,             // ENOSPC
+        122 => FsError::QuotaExceeded,      // EDQUOT
+        30 => FsError::ReadOnly,            // EROFS
+        95 => FsError::Unsupported,         // EOPNOTSUPP
         _ => FsError::Unsupported,
     }
 }
@@ -1150,12 +1340,7 @@ impl FileOps for DevFuse {
     /// Daemon write: parse a reply (`fuse_out_header` + body) and complete
     /// the matching in-flight request, waking its parked VFS caller.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            match self.conn.complete_reply(buf) {
-                Some(_consumed) => Ok(buf.len()),
-                None => Err(FsError::InvalidData),
-            }
-        })
+        Box::pin(async move { self.conn.complete_reply(buf) })
     }
 
     fn stat(&self) -> Stat {
@@ -1437,6 +1622,7 @@ impl FileOps for FuseFile {
                     break;
                 }
             }
+            narf_block::stats::account_write(written as u64);
             Ok(written)
         })
     }

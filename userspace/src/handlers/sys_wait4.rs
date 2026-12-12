@@ -91,16 +91,14 @@ pub(crate) fn sys_wait4(ctx: &mut dyn TrapContext) {
         if status_ptr != 0 {
             // SAFETY: `status_ptr` non-zero; copy_to_user range-validates
             // and SMAP-brackets the 4-byte write.
-            if unsafe { copy_to_user(status_ptr, &status.to_ne_bytes()) }.is_err() {
+            if unsafe { copy_to_user(status_ptr, &status.wstatus.to_ne_bytes()) }.is_err() {
                 ctx.set_return(errno_ret(EFAULT));
                 return;
             }
         }
         if rusage_ptr != 0 {
             // A stopped/continued child is live: `getrusage(p, RUSAGE_BOTH)`.
-            let child_tid = pid_to_task_raw(child).unwrap_or(child);
-            let times = rusage_both_of_pid(child);
-            if write_rusage(rusage_ptr, times, task_rss_bytes(child_tid) / 1024).is_err() {
+            if write_rusage(rusage_ptr, &rusage_both_of_pid(child)).is_err() {
                 ctx.set_return(errno_ret(EFAULT));
                 return;
             }
@@ -123,15 +121,12 @@ pub(crate) fn sys_wait4(ctx: &mut dyn TrapContext) {
                 copy_errno = Some(errno);
             }
         }
-        // Charge the reaped child's CPU time to the parent's children
+        // Charge what the reaped child used to the parent's children
         // accumulator (RUSAGE_CHILDREN / tms.cutime/cstime) and, if the
         // caller passed a `struct rusage*`, report it there.
-        let child_times = account_reaped_child(parent, reaped);
-        // Consume the child's exit-time snapshot even when the caller
-        // passed no rusage* — the entry must not outlive the reap.
-        let kb = take_exit_rusage(reaped).unwrap_or(0);
+        let rusage = account_reaped_child(parent, reaped);
         if copy_errno.is_none() && rusage_ptr != 0 {
-            if let Err(errno) = write_rusage(rusage_ptr, child_times, kb) {
+            if let Err(errno) = write_rusage(rusage_ptr, &rusage) {
                 copy_errno = Some(errno);
             }
         }
@@ -159,7 +154,7 @@ pub(crate) fn sys_wait4(ctx: &mut dyn TrapContext) {
     // semantics. Without this, a parent that has already reaped its last child
     // blocks forever (observed: stress-ng's parent `wait4(-1)` hanging after
     // its only worker exited, so the whole run never completes).
-    if !has_living_child(&parents, want_pid, want_pgid, options) {
+    if no_child_left(&parents, want_pid, want_pgid, options) {
         ctx.set_return(errno_ret(ECHILD));
         return;
     }
@@ -260,10 +255,9 @@ pub(crate) fn sys_wait4(ctx: &mut dyn TrapContext) {
                     copy_errno = Some(errno);
                 }
             }
-            let child_times = account_reaped_child(parent, child);
-            let kb = take_exit_rusage(child).unwrap_or(0);
+            let rusage = account_reaped_child(parent, child);
             if copy_errno.is_none() && rusage_ptr != 0 {
-                if let Err(errno) = write_rusage(rusage_ptr, child_times, kb) {
+                if let Err(errno) = write_rusage(rusage_ptr, &rusage) {
                     copy_errno = Some(errno);
                 }
             }

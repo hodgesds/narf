@@ -3873,6 +3873,7 @@ version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-capabilities",
+ "narf-crypto",
  "narf-kernel-test",
  "narf-lib",
  "narf-scheduler",

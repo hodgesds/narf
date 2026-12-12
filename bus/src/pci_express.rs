@@ -292,6 +292,43 @@ pub const fn link_control_update(cur: u16, clear: u16, set: u16) -> u16 {
     (cur & !clear) | set
 }
 
+/// Minimum post-FLR wait before the function may be touched again
+/// (PCIe Base §6.6.2: the function may discard requests for
+/// 100 ms; Linux `pcie_flr` msleeps this long before polling).
+pub const FLR_MIN_WAIT_MS: u64 = 100;
+/// Wedge threshold: a function still unresponsive this long after
+/// FLR was issued is reported as `FlrTimeout`.
+pub const FLR_POLL_TIMEOUT_MS: u64 = 200;
+
+/// Post-FLR poll decision for one observation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FlrPoll {
+    /// Still inside the minimum wait, or unresponsive but inside
+    /// the wedge threshold: keep waiting.
+    Wait,
+    /// Minimum wait elapsed and Vendor ID reads back: responsive.
+    Ready,
+    /// Wedge threshold reached with no Vendor ID readback.
+    Timeout,
+}
+
+/// Pure half of the post-FLR wait: readiness requires BOTH the
+/// §6.6.2 minimum wait to have elapsed AND a Vendor ID readback
+/// other than 0xFFFF (the all-ones value an unresponsive function
+/// returns). An immediate readback is `Wait`, never `Ready`.
+pub const fn flr_poll_decision(elapsed_ms: u64, vendor_id: u16) -> FlrPoll {
+    if elapsed_ms < FLR_MIN_WAIT_MS {
+        return FlrPoll::Wait;
+    }
+    if vendor_id != 0xFFFF {
+        return FlrPoll::Ready;
+    }
+    if elapsed_ms >= FLR_POLL_TIMEOUT_MS {
+        return FlrPoll::Timeout;
+    }
+    FlrPoll::Wait
+}
+
 /// Issue a Function-Level Reset (FLR) on `device`.
 ///
 /// Steps (PCIe base 5.0 §6.6.2):
@@ -325,27 +362,31 @@ pub fn function_level_reset(
     let _ = set_device_control(cap, device, 1 << 15)?;
 
     // 4. Bounded wait — 100 ms minimum per PCIe Base §6.6.2 (FLR
-    // completion); 200 ms wedge threshold. responsive_spin_until
-    // ticks sleep_pumps so cursor/FB stay alive across the
-    // post-FLR settle wait.
+    // completion); 200 ms wedge threshold. The minimum is a floor,
+    // not a target: a function whose Vendor ID reads back
+    // immediately is still inside its reset window and may discard
+    // requests, so readiness is never reported before
+    // `FLR_MIN_WAIT_MS` (Linux `pcie_flr` msleeps 100 ms before
+    // polling; `pci_reset::reset_flr` does the same).
+    // responsive_spin_until ticks sleep_pumps so cursor/FB stay
+    // alive across the post-FLR settle wait.
     let cfg_phys = pcie_cfg_phys(device)?;
-    let mut vid_back = false;
+    let issued_ns = narf_time::monotonic_ns();
+    let elapsed_ms = || narf_time::monotonic_ns().saturating_sub(issued_ns) / 1_000_000;
     let _ = narf_scheduler::responsive_spin_until(
         || {
             // SAFETY: identity-mapped ECAM; offset 0x00 = Vendor ID.
             let vid = unsafe { cfg_read16(cfg_phys, 0x00) };
-            if vid != 0xFFFF {
-                vid_back = true;
-                return true;
-            }
-            false
+            matches!(flr_poll_decision(elapsed_ms(), vid), FlrPoll::Ready)
         },
-        narf_time::Deadline::after_ms(200),
+        narf_time::Deadline::after_ms(FLR_POLL_TIMEOUT_MS),
     );
-    if vid_back {
-        return Ok(());
+    // SAFETY: same ECAM window; offset 0x00 = Vendor ID.
+    let vid = unsafe { cfg_read16(cfg_phys, 0x00) };
+    match flr_poll_decision(elapsed_ms(), vid) {
+        FlrPoll::Ready => Ok(()),
+        FlrPoll::Wait | FlrPoll::Timeout => Err(PcieCapError::FlrTimeout),
     }
-    Err(PcieCapError::FlrTimeout)
 }
 
 #[inline]
@@ -396,4 +437,57 @@ unsafe fn cfg_write16(cfg: PhysAddr, off: u64, value: u16) {
         };
     }
     compiler_fence(Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_flr_poll_enforces_minimum_wait() -> TestResult {
+        // An immediate Vendor ID readback is still inside the
+        // §6.6.2 reset window: never Ready before 100 ms.
+        if flr_poll_decision(0, 0x8086) != FlrPoll::Wait
+            || flr_poll_decision(99, 0x8086) != FlrPoll::Wait
+        {
+            return TestResult::Fail("FLR readiness reported inside the 100 ms minimum wait");
+        }
+        if flr_poll_decision(100, 0x8086) != FlrPoll::Ready
+            || flr_poll_decision(150, 0x8086) != FlrPoll::Ready
+        {
+            return TestResult::Fail("FLR readiness not reported after minimum wait + readback");
+        }
+        // No readback: Wait inside the wedge threshold, Timeout at it.
+        if flr_poll_decision(100, 0xFFFF) != FlrPoll::Wait
+            || flr_poll_decision(199, 0xFFFF) != FlrPoll::Wait
+            || flr_poll_decision(200, 0xFFFF) != FlrPoll::Timeout
+        {
+            return TestResult::Fail("FLR wedge-threshold decision drift");
+        }
+        if FLR_MIN_WAIT_MS != 100 || FLR_POLL_TIMEOUT_MS != 200 {
+            return TestResult::Fail("FLR wait constants drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_express", smoke_flr_poll_enforces_minimum_wait);
+
+    fn smoke_flr_supported_bit() -> TestResult {
+        let mut status = PcieStatus {
+            device_caps: 0,
+            device_control: 0,
+            device_status: 0,
+            link_caps: 0,
+            link_status: 0,
+        };
+        if status.flr_supported() {
+            return TestResult::Fail("FLR reported supported with Device Caps clear");
+        }
+        status.device_caps = 1 << 28;
+        if !status.flr_supported() {
+            return TestResult::Fail("FLR not reported supported with Device Caps bit 28 set");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_express", smoke_flr_supported_bit);
 }

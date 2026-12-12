@@ -1385,6 +1385,7 @@ impl PageCache {
             if let Some(bdi) = self.bdi.get() {
                 writeback::account_dirtied(bdi, newly);
             }
+            narf_block::stats::account_write((newly * PAGE_SIZE) as u64);
         }
         Some(newly)
     }

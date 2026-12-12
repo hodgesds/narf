@@ -290,7 +290,20 @@ impl PidFdFile {
     }
 }
 
+/// `PIDFD_THREAD` (`O_EXCL`), a status flag of the open pidfd: it stands for the
+/// thread, and not for the process.
+pub(crate) const PIDFD_THREAD: u32 = 0o200;
+
+/// `pidfd_pid(file)`: what the open file `ops` refers to, if it is a pidfd.
+pub(crate) fn state_of(ops: &dyn FileOps) -> Option<Arc<PidFdState>> {
+    Some(ops.as_any()?.downcast_ref::<PidFdFile>()?.state.clone())
+}
+
 impl FileOps for PidFdFile {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     fn ino(&self) -> u64 {
         self.state.ino
     }

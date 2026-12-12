@@ -491,6 +491,10 @@ pub struct UserTaskCtx {
     /// `hung_task_timeout_secs` while the task is still in such a park means
     /// it was never woken. Written only by the task itself.
     pub uninterruptible_parks: AtomicU64,
+    /// The wait this task is about to park in ends on any signal, so that park
+    /// is not one of `uninterruptible_parks`. Set by the future that it waits
+    /// for and taken by the park, both in the task itself.
+    pub sleeps_interruptible: core::sync::atomic::AtomicBool,
     /// The scheduling point (`cond_resched` caller) this task yielded at
     /// and is runnable from, as a `&'static Location` address; 0 otherwise.
     pub yield_site: core::sync::atomic::AtomicUsize,
@@ -645,6 +649,12 @@ pub struct UserTaskCtx {
     /// (a timed FUTEX_WAIT) stores its kind after `own_stack_block`, which
     /// resets it to the default on entry so it never outlives one park.
     pub syscall_restart_kind: AtomicU32,
+    /// AArch64: the return address of the `svc` whose call parked and waits to
+    /// run again, while its tracer has seen its entry and not its exit; 0
+    /// otherwise. The `svc` that comes back there is that call, not a new one
+    /// (the frame takes `syscall_parked_restarting` before it runs again).
+    #[cfg(target_arch = "aarch64")]
+    pub ptrace_reissue_pc: AtomicU64,
     /// Scheduler-owned wake handle retained for this task's lifetime.
     ///
     /// Wait-specific registries still provide precise readiness routing, but
@@ -666,12 +676,13 @@ pub struct UserTaskCtx {
     pub coarse_timeout:
         narf_lib::sync::IrqSafeSpinLock<Option<narf_scheduler::narf_time::timer::TimeoutHandle>>,
     /// `restart_block` of a timed FUTEX_WAIT interrupted by a signal: the
-    /// word it waited on and its ABSOLUTE monotonic deadline. Linux restarts
-    /// such a wait through `futex_wait_restart` with the stored expiry, so
-    /// the re-executed FUTEX_WAIT on the same word reuses it rather than
-    /// re-reading a relative timeout. Zero uaddr = no restart pending.
+    /// word it waited on and its ABSOLUTE expiry, on the clock that the
+    /// operation names. Linux restarts such a wait through
+    /// `futex_wait_restart` with the stored expiry, so the re-executed
+    /// FUTEX_WAIT on the same word reuses it rather than re-reading a
+    /// relative timeout. Zero uaddr = no restart pending.
     pub futex_restart_uaddr: AtomicU64,
-    pub futex_restart_deadline_ns: AtomicU64,
+    pub futex_restart_expires_ns: AtomicU64,
     /// `restart_block` of a RELATIVE nanosleep / clock_nanosleep a signal
     /// interrupted (`hrtimer_nanosleep_restart`): the request pointer that
     /// identifies the call and its ABSOLUTE monotonic expiry. When no handler
@@ -1036,7 +1047,7 @@ impl UserTaskCtx {
             &self.sock_progress_key,
             &self.fifo_open_pending_fd,
             &self.futex_restart_uaddr,
-            &self.futex_restart_deadline_ns,
+            &self.futex_restart_expires_ns,
             &self.nanosleep_restart_req,
             &self.nanosleep_restart_deadline_ns,
             &self.ppoll_timeout_ptr,
@@ -1178,6 +1189,7 @@ impl UserTaskCtx {
             in_syscall: core::sync::atomic::AtomicU32::new(0),
             park_site: core::sync::atomic::AtomicUsize::new(0),
             uninterruptible_parks: AtomicU64::new(0),
+            sleeps_interruptible: core::sync::atomic::AtomicBool::new(false),
             yield_site: core::sync::atomic::AtomicUsize::new(0),
             kernel_stack_top: AtomicU64::new(0),
             process: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
@@ -1197,12 +1209,14 @@ impl UserTaskCtx {
             fifo_open_pending_fd: AtomicU64::new(0),
             syscall_parked_restarting: AtomicBool::new(false),
             syscall_restart_kind: AtomicU32::new(SYSCALL_RESTART_SYS),
+            #[cfg(target_arch = "aarch64")]
+            ptrace_reissue_pc: AtomicU64::new(0),
             scheduler_waker: narf_lib::sync::IrqSafeSpinLock::new(None),
             signal_waker: narf_lib::sync::IrqSafeSpinLock::new(None),
             futex_wait_cache: narf_lib::sync::IrqSafeSpinLock::new(None),
             coarse_timeout: narf_lib::sync::IrqSafeSpinLock::new(None),
             futex_restart_uaddr: AtomicU64::new(0),
-            futex_restart_deadline_ns: AtomicU64::new(0),
+            futex_restart_expires_ns: AtomicU64::new(0),
             nanosleep_restart_req: AtomicU64::new(0),
             nanosleep_restart_deadline_ns: AtomicU64::new(0),
             ppoll_timeout_ptr: AtomicU64::new(0),
@@ -1719,10 +1733,7 @@ mod realtime_park_tests {
 /// resume that lands between the two is not lost.
 fn park_while_stopped(waker: &core::task::Waker) -> bool {
     let tp = crate::handlers::current_task_id();
-    let stopped = || {
-        (crate::handlers::is_task_stopped(tp) || crate::ptrace::is_task_ptrace_stopped(tp))
-            && (crate::handlers::signal_pending_bits(tp) & crate::handlers::sig_bit(9)) == 0
-    };
+    let stopped = || crate::handlers::is_task_stopped(tp);
     if !stopped() {
         return false;
     }
@@ -1762,52 +1773,13 @@ fn park_should_block(
         }
     }
 
-    // Job-control stop (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU): stay parked until
-    // SIGCONT clears the stopped flag; a pending SIGKILL still breaks through.
-    // SIGKILL is signal 9 → pending bit 8 (`sig_bit(9)`, the N-1 convention, see
-    // UNBLOCKABLE_MASK). The bare `1 << 9` this used to be is bit 9 = SIGUSR1,
-    // so a SIGKILL'd stopped task never woke to die until SIGCONT.
-    if crate::handlers::is_task_stopped(task_id)
-        && (crate::handlers::signal_pending_bits(task_id) & crate::handlers::sig_bit(9)) == 0
-    {
-        // A thread parked in a syscall has reached a stop point: count it
-        // toward its group's CLD_STOPPED report (no-op outside a group stop).
-        crate::handlers::group_stop_participate(task_id);
+    // A stop of the process or a trap (`stop_sleep` in the legacy model):
+    // parked until SIGCONT, the tracer or SIGKILL clears the flag and wakes the
+    // signal waker. Armed before the second look, so that a resume between the
+    // two is not lost.
+    if crate::handlers::is_task_stopped(task_id) {
         crate::handlers::register_signal_waker(task_id, waker.clone());
-        return true;
-    }
-
-    // Ptrace-stop: parked for the TRACER, and resumed only by it —
-    // PTRACE_CONT/SYSCALL/SINGLESTEP/DETACH clear the stopped flag and call
-    // `wake_signal`. SIGKILL still breaks through, as for a job-control stop.
-    //
-    // Register the waker BEFORE re-reading the flag: the same arm-then-recheck
-    // every other park below uses, and it matters more here than most.
-    // `enter_ptrace_stopped_inner` publishes the stop report to the tracer and
-    // only THEN parks, so a tracer routinely observes the stop and resumes the
-    // tracee before this loop has run once. With no arm of its own the tracee
-    // fell through to the generic deadline park, whose re-checked wake
-    // condition is "a deliverable signal is pending" — which a ptrace resume
-    // does not set — so that single `wake_signal` was dropped and the tracee
-    // stayed parked on its u64::MAX deadline forever. Linux closes the same
-    // window from the other side, with
-    // `wait_task_inactive(child, __TASK_TRACED|TASK_FROZEN)` in
-    // `ptrace_check_attach`, which holds the tracer until the tracee is really
-    // off the CPU.
-    //
-    // Symptom: `strace <cmd>` hung with its trace ending at
-    // "--- stopped by SIGSTOP ---". strace's startup handshake is TRACEME +
-    // raise(SIGSTOP) in the forked child so the tracer can set options before
-    // the execve; losing that one wake strands the child there. A
-    // PTRACE_SYSCALL stepping loop showed the other face of it, stops that
-    // never advanced to the next syscall. Both were intermittent, because both
-    // are a race.
-    if crate::ptrace::is_task_ptrace_stopped(task_id)
-        && (crate::handlers::signal_pending_bits(task_id) & crate::handlers::sig_bit(9)) == 0
-    {
-        crate::handlers::register_signal_waker(task_id, waker.clone());
-        if !crate::ptrace::is_task_ptrace_stopped(task_id) {
-            // Resumed in the check→register window.
+        if !crate::handlers::is_task_stopped(task_id) {
             crate::handlers::drop_signal_waker(task_id);
             uc.sleep_deadline_ns.store(0, Ordering::Release);
             return false;
@@ -2320,6 +2292,69 @@ pub(crate) fn own_stack_wait(
     }
 }
 
+/// Sleep in a stop, `TASK_STOPPED` or `TASK_TRACED`, until none of `flags`
+/// ([`crate::jobctl::STOPPED`], [`crate::jobctl::TRACED`]) is set for the
+/// running thread any more: SIGCONT, its tracer or SIGKILL ends it. Whoever
+/// clears the flag wakes the thread's signal waker, which is armed before each
+/// look. A freeze stops the thread here too.
+///
+/// On its own kernel stack the thread returns here when the stop is over. In
+/// the legacy model the stop parks the task and it goes back to user mode from
+/// its saved registers, without returning. False if there is no stack to sleep
+/// on, as in the test harness: the stop stays.
+#[track_caller]
+pub(crate) fn stop_sleep(ctx: &mut dyn crate::syscall::TrapContext, flags: u32) -> bool {
+    let task = crate::handlers::current_task_id();
+    let stopped = || crate::jobctl::flags(task) & flags != 0;
+    if !stopped() {
+        return true;
+    }
+    let Some(uctx) = current_user_task() else {
+        return false;
+    };
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if narf_scheduler::stackful::user_own_stack_enabled() {
+        let Some(waker) = narf_scheduler::stackful::current_stackful_waker() else {
+            return false;
+        };
+        loop {
+            refrigerator(uctx);
+            crate::handlers::register_signal_waker(task, waker.clone());
+            if !stopped() {
+                crate::handlers::drop_signal_waker(task);
+                return true;
+            }
+            // SAFETY: in kernel mode on this task's own stack, as
+            // `current_stackful_waker` showed; the context's fields are atomics.
+            unsafe {
+                (*uctx).park_site.store(
+                    core::panic::Location::caller() as *const _ as usize,
+                    Ordering::Relaxed,
+                );
+                (*uctx).parked_in_syscall.store(true, Ordering::Release);
+                narf_scheduler::stackful::yield_current_stackful();
+                (*uctx).parked_in_syscall.store(false, Ordering::Release);
+                (*uctx).park_site.store(0, Ordering::Relaxed);
+            }
+            // A resume by kernel_switch does not publish the task's context.
+            install_current(uctx);
+        }
+    }
+    let Some(hook) = yield_hook() else {
+        return false;
+    };
+    // SAFETY: the running task's own context. The hook hands the task to the
+    // executor, whose poll keeps it parked while it is stopped
+    // (`park_while_stopped`) and then resumes user mode from `state`.
+    unsafe {
+        let uc = &*uctx;
+        uc.sleep_deadline_ns.store(u64::MAX, Ordering::Release);
+        ctx.save_user_state(uc.state.get() as *mut u8);
+        *uc.exit_reason.get() = EXIT_REASON_YIELDED;
+        hook(uctx)
+    }
+}
+
 /// `__refrigerator`: park the current own-stack task in place while the
 /// freezer runs. Only [`narf_power::freezer::thaw_processes`] ends it; any
 /// other wake finds the task still frozen. A no-op outside a freeze or
@@ -2507,12 +2542,18 @@ pub fn notify_task_exited(pid: u64, tid: u64) {
         // address space and before the parent is told.
         narf_scheduler::exit_mm(narf_scheduler::TaskId(tid));
     }
+    if let Some(code) = crate::handlers::exit_code_of_system_init(pid, tid, group_dead) {
+        // There is nobody left to adopt orphans, to start anything or to shut
+        // the system down. The address space is still there for a dump. The
+        // kernel-test image has no init: pid 1 is the first process that a test
+        // happens to start.
+        if !cfg!(feature = "kernel-test") {
+            panic!("Attempted to kill init! exitcode={code:#010x}");
+        }
+    }
     if group_dead {
-        // Complete the wait4 rusage snapshot with the process's vm size —
-        // once per process, here, while the last thread's AS is still
-        // resolvable (per-thread `record_exit_rusage` records cpu only;
-        // the region walk is too expensive to run per sibling exit).
-        crate::handlers::finalize_exit_rusage_vm(pid, tid);
+        // `do_exit`, while the address space is still there.
+        crate::handlers::note_peak_memory(tid);
         let process = PROCESS_EXIT_OBSERVERS.lock().clone();
         for o in process.iter() {
             o(pid, tid);
@@ -2597,11 +2638,15 @@ pub fn __test_clear_execve_hook() {
 //
 // Mirror of the `BYTE_RING_WAKER` pattern in narf-input.
 
-/// fn(parent_id: u64, want_pid: i64, status_ptr: u64) -> i64
-///   Returns reaped child pid (> 0) if a matching entry was drained
-///   from the pending-exits queue, or 0 if the queue is empty.
-pub type WaitChildCheckFn =
-    fn(parent_id: u64, want_pid: i64, options: u32, out_status: *mut i32) -> i64;
+/// fn(parent_id: u64, want_pid: i64, options: u32, out_status) -> i64
+///   Returns the child pid (> 0) of a matching exit, stop, trap or continue,
+///   which it writes to `out_status`, or 0 if there is none.
+pub type WaitChildCheckFn = fn(
+    parent_id: u64,
+    want_pid: i64,
+    options: u32,
+    out_status: *mut crate::handlers::WaitStatus,
+) -> i64;
 
 static WAIT_CHILD_CHECK_FN: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -2617,7 +2662,7 @@ pub fn call_wait_child_check(
     parent_id: u64,
     want_pid: i64,
     options: u32,
-    out_status: *mut i32,
+    out_status: *mut crate::handlers::WaitStatus,
 ) -> i64 {
     let p = WAIT_CHILD_CHECK_FN.load(Ordering::Acquire);
     if p.is_null() {
@@ -2898,6 +2943,7 @@ pub fn install_user_task_hooks() {
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+    narf_lib::kstat::set_task_fault_hook(crate::task::count_current_faults);
     // Lets the scheduler's park-with-CPU-local-state report name the system
     // call the offending task is in.
     narf_scheduler::stackful::set_park_syscall_hook(crate::handlers::park_syscall_frame);
@@ -2986,11 +3032,6 @@ impl FpuArea {
     }
 }
 
-/// Bytes returned by Linux x86_64 `PTRACE_GETREGSET(NT_PRFPREG)`: the legacy
-/// FXSAVE image at the head of every standard XSAVE area.
-#[cfg(target_arch = "x86_64")]
-const LEGACY_FXSAVE_BYTES: usize = 512;
-
 /// User-task futures own their FPU areas, whereas ptrace resolves a stopped
 /// tracee by task id.  This small registry bridges those identities.  Its lock
 /// protects area lifetime against a concurrent future drop; ptrace itself has
@@ -3020,38 +3061,54 @@ fn unregister_task_fpu(task: u64, area: &FpuArea) {
     }
 }
 
-/// Snapshot the x86 legacy FPU regset for a ptrace-stopped task.  A task that
-/// has not reached its first user-mode entry has no published area yet; Linux
-/// reports architectural reset state for that case, which is the same state a
-/// newly-created NARF task will load on first use.
+/// Run `f` on the FPU area of the ptrace-stopped thread `task`: its standard
+/// XSAVE (or FXSAVE) image of `FPU_AREA_SIZE` bytes, which a tracer may read
+/// and write. None if the thread has no area. A thread in a ptrace stop is
+/// switched out, so its image is the current one (the switch saved it) and
+/// it loads what the area holds when it next uses FP/SIMD.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn ptrace_legacy_fpu(task: u64) -> [u8; LEGACY_FXSAVE_BYTES] {
-    let mut snapshot = [0u8; LEGACY_FXSAVE_BYTES];
-    snapshot[0] = 0x7f; // FCW = 0x037f
-    snapshot[1] = 0x03;
-    snapshot[24] = 0x80; // MXCSR = 0x1f80
-    snapshot[25] = 0x1f;
-
-    // Keep the registry lock through the copy. `UserTaskFuture::drop` removes
-    // this exact pointer under the same lock before the Box can be freed.
+pub(crate) fn with_task_fpu<R>(task: u64, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
     let registry = TASK_FPU_AREAS.lock();
-    if let Some(area) = registry
+    let area = registry
         .as_ref()
-        .and_then(|entries| entries.get(&task).copied())
-    {
-        // SAFETY: registration stores the address of the future-owned,
-        // 64-byte-aligned FPU_AREA_SIZE allocation. The registry lock pins
-        // that allocation against Drop for this copy; the first 512 bytes of
-        // a standard XSAVE image are the FXSAVE-compatible legacy region.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                area as *const u8,
-                snapshot.as_mut_ptr(),
-                LEGACY_FXSAVE_BYTES,
-            );
-        }
+        .and_then(|entries| entries.get(&task).copied())?;
+    // SAFETY: registration stores the address of the future-owned,
+    // FPU_AREA_SIZE-byte allocation, which the registry lock pins against
+    // Drop for this call. The thread is stopped and switched out, so no CPU
+    // saves into it meanwhile.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(area as *mut u8, narf_arch::x86_64::xsave::FPU_AREA_SIZE)
+    };
+    Some(f(bytes))
+}
+
+/// The running user thread's FP/SIMD state, as a standard XSAVE (or FXSAVE)
+/// image: its deferred image made live, then saved. For a core dump of the
+/// thread that dies. None outside a user thread.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn current_fpu_image() -> Option<alloc::vec::Vec<u8>> {
+    current_user_task()?;
+    let mut area = FpuArea::reset_boxed();
+    let _ = narf_scheduler::stackful::materialize_current_user_fpu();
+    // SAFETY: `area` is a live FPU_AREA_SIZE-byte, 64-byte-aligned image and
+    // CR4.OSXSAVE/OSFXSR is set on every CPU; the user state is live after
+    // the materialisation above (the kernel is soft-float).
+    unsafe {
+        narf_arch::x86_64::xsave::fpu_save(&mut *area as *mut FpuArea as *mut u8);
     }
-    snapshot
+    Some(area.0.to_vec())
+}
+
+/// Give `task` a reset FPU area for as long as `f` runs: a kernel test's
+/// thread has none.
+#[cfg(target_arch = "x86_64")]
+#[doc(hidden)]
+pub(crate) fn __test_with_task_fpu<R>(task: u64, f: impl FnOnce() -> R) -> R {
+    let area = FpuArea::reset_boxed();
+    register_task_fpu(task, &area);
+    let result = f();
+    unregister_task_fpu(task, &area);
+    result
 }
 
 /// Complete Linux's CLONE_CHILD_SETTID contract after the scheduler has made
@@ -3125,6 +3182,8 @@ pub struct UserTaskFuture {
     /// address space is active, immediately before its first userspace entry,
     /// matching Linux schedule_tail().
     set_child_tid: Option<u64>,
+    /// What its PKRU register starts with ([`narf_arch::x86_64::pku`]).
+    pkru: u32,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3166,6 +3225,7 @@ impl UserTaskFuture {
             sleep_handle: None,
             fpu,
             set_child_tid: None,
+            pkru: narf_arch::x86_64::pku::INIT,
         }
     }
 
@@ -3208,6 +3268,15 @@ impl UserTaskFuture {
             narf_arch::x86_64::xsave::fpu_save(&mut *fpu as *mut FpuArea as *mut u8);
         }
         register_task_fpu(task.tid, &fpu);
+        // `copy_thread`: "Clone current's PKRU value from hardware". It is not
+        // in the image: the scheduler switches PKRU by itself.
+        let pkru = if narf_arch::x86_64::pku::enabled() {
+            // SAFETY: kernel code, and CR4.PKE is set. The register is the
+            // calling parent's.
+            unsafe { narf_arch::x86_64::pku::read() }
+        } else {
+            narf_arch::x86_64::pku::INIT
+        };
         Self {
             process,
             task,
@@ -3220,6 +3289,7 @@ impl UserTaskFuture {
             sleep_handle: None,
             fpu,
             set_child_tid: None,
+            pkru,
         }
     }
 
@@ -3606,7 +3676,7 @@ impl core::future::Future for UserTaskFuture {
             // parent's TaskId (`current_task_id()`) into PARENT_OF and
             // PENDING_EXITS, so the lookup key must also be the TaskId.
             let task_pid = crate::handlers::current_task_id();
-            let mut child_status = 0i32;
+            let mut child_status = crate::handlers::WaitStatus::default();
             let reaped = call_wait_child_check(task_pid, want_pid, wait_options, &mut child_status);
             if reaped > 0 {
                 // Reap succeeded — write the wstatus (wait4) or
@@ -3647,7 +3717,7 @@ impl core::future::Future for UserTaskFuture {
                 // Double-check after registering (race: child exits
                 // between the reap check above and registering here).
                 register_wait_child_waker(task_pid, cx.waker().clone());
-                let mut child_status2 = 0i32;
+                let mut child_status2 = crate::handlers::WaitStatus::default();
                 let reaped2 =
                     call_wait_child_check(task_pid, want_pid, wait_options, &mut child_status2);
                 if reaped2 > 0 {
@@ -3917,6 +3987,7 @@ impl core::future::Future for UserTaskFuture {
             // this task's first FP/SIMD instruction; integer-only slices avoid
             // both XSAVE and XRSTOR.
             narf_scheduler::stackful::set_current_user_fpu(&*this.fpu as *const FpuArea as *mut u8);
+            narf_scheduler::stackful::set_current_user_pkru(this.pkru);
             narf_scheduler::stackful::arm_current_user_fpu();
             let top = narf_scheduler::stackful::current_stackful_stack_top();
             match this.state {
@@ -4141,6 +4212,7 @@ impl core::future::Future for UserTaskFuture {
                 #[cfg(feature = "native-ring")]
                 crate::handlers::native_exec_commit(&this.task);
                 this.process.address_space = req.new_as;
+                crate::perf_event::exec_mm_switched();
                 this.process.entry = crate::EntryPoint(narf_memory::VirtAddr::new(req.entry));
                 this.process.stack_top = narf_memory::VirtAddr::new(req.stack_top);
                 this.process.fs_base = req.fs_base;
@@ -4343,7 +4415,7 @@ impl core::future::Future for UserTaskFuture {
             // parent's TaskId (`current_task_id()`) into PARENT_OF and
             // PENDING_EXITS, so the lookup key must also be the TaskId.
             let task_pid = crate::handlers::current_task_id();
-            let mut child_status = 0i32;
+            let mut child_status = crate::handlers::WaitStatus::default();
             let reaped = call_wait_child_check(task_pid, want_pid, wait_options, &mut child_status);
             if reaped > 0 {
                 let is_waitid = this.task.uctx.wait_child_is_waitid.load(Ordering::Acquire);
@@ -4377,7 +4449,7 @@ impl core::future::Future for UserTaskFuture {
                     .store(false, Ordering::Release);
             } else {
                 register_wait_child_waker(task_pid, cx.waker().clone());
-                let mut child_status2 = 0i32;
+                let mut child_status2 = crate::handlers::WaitStatus::default();
                 let reaped2 =
                     call_wait_child_check(task_pid, want_pid, wait_options, &mut child_status2);
                 if reaped2 > 0 {
@@ -4645,6 +4717,7 @@ pub fn install_user_task_hooks() {
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+    narf_lib::kstat::set_task_fault_hook(crate::task::count_current_faults);
     narf_scheduler::stackful::set_park_syscall_hook(crate::handlers::park_syscall_frame);
     narf_scheduler::stackful::enable_user_own_stack();
 }

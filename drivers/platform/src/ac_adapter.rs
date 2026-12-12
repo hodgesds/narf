@@ -15,30 +15,25 @@
 //! `is_charging()` query so the answer reflects the live state
 //! when the user yanks the cable.
 
-use alloc::string::String;
 use alloc::sync::Arc;
 
-use narf_aml::eval::evaluate_method;
+use narf_power::ac::{self, AcAdapter as FirmwareAdapter};
 use narf_power::{register_source, PowerSource, PowerSourceType};
 
 #[derive(Debug)]
 pub struct AcAdapter {
     /// Fully-qualified namespace path of the adapter device, e.g.
     /// `"\\_SB.AC"`. `_PSR` is evaluated against `<path>._PSR`.
-    path: String,
+    firmware: FirmwareAdapter,
     name: &'static str,
 }
 
 impl AcAdapter {
-    fn new(path: String, name: &'static str) -> Self {
-        Self { path, name }
-    }
-
-    fn read_psr(&self) -> Option<u64> {
-        let mut method = self.path.clone();
-        method.push_str("._PSR");
-        let v = evaluate_method(&method, &[]).ok()?;
-        Some(v.as_integer())
+    fn probe(firmware: FirmwareAdapter, name: &'static str) -> Result<Self, ac::AcError> {
+        // Linux acpi_ac_probe reads the initial state before registering
+        // the supply. Ok(false) is a valid offline adapter, not an error.
+        firmware.present()?;
+        Ok(Self { firmware, name })
     }
 }
 
@@ -52,9 +47,10 @@ impl PowerSource for AcAdapter {
     /// matches the convention `power::list_sources` consumers
     /// already use for "is the wall power present?".
     fn capacity_percent(&self) -> u8 {
-        match self.read_psr() {
-            Some(v) if v != 0 => 100,
-            _ => 0,
+        if self.is_charging() {
+            100
+        } else {
+            0
         }
     }
 
@@ -64,7 +60,7 @@ impl PowerSource for AcAdapter {
     /// what `power-monitor` should display as `(charging)` when
     /// reporting any battery.
     fn is_charging(&self) -> bool {
-        matches!(self.read_psr(), Some(v) if v != 0)
+        self.firmware.present() == Ok(true)
     }
 
     fn name(&self) -> &'static str {
@@ -78,10 +74,40 @@ impl PowerSource for AcAdapter {
 /// bound, as `acpi_ac_probe` fails with `-ENODEV`.
 pub fn init() {
     const NAMES: &[&str] = &["AC0", "AC1", "AC2", "AC3"];
-    let devices = narf_power::ac::adapters();
-    for (i, dev) in devices.iter().enumerate() {
+    for (i, dev) in ac::adapters().into_iter().enumerate() {
         let name: &'static str = NAMES.get(i).copied().unwrap_or("ACX");
-        let ac = Arc::new(AcAdapter::new(dev.path.clone(), name));
-        register_source(ac);
+        if let Ok(ac) = AcAdapter::probe(dev, name) {
+            register_source(Arc::new(ac));
+        }
     }
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_ac_probe_requires_integer_psr() -> TestResult {
+        // SAFETY: serialized kernel-test namespace fixture; no firmware I/O.
+        let _scope = unsafe { narf_aml::__test_namespace_scope() };
+        // Method (_PSR, 0) { Return (Zero) } under a private device path.
+        if narf_aml::__parse_body_for_test(b"\x14\x08_PSR\x00\xa4\x00", "\\XOFF").is_err()
+            || narf_aml::__parse_body_for_test(b"\x14\x06_PSR\x00", "\\XVOI").is_err()
+        {
+            return TestResult::Fail("could not load _PSR probe fixtures");
+        }
+        let probe = |path: &str| AcAdapter::probe(FirmwareAdapter { path: path.into() }, "test");
+        match probe("\\XOFF") {
+            Ok(adapter) if !adapter.is_charging() => {}
+            _ => return TestResult::Fail("valid offline adapter refused or reported online"),
+        }
+        if probe("\\XVOI").is_ok() || probe("\\XMIS").is_ok() {
+            return TestResult::Fail("void or missing _PSR accepted as offline");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/platform/ac_adapter",
+        smoke_ac_probe_requires_integer_psr
+    );
 }

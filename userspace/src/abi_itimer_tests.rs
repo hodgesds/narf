@@ -13,7 +13,7 @@
 use crate::abi_test_support::*;
 use crate::abi_tid_lookup_tests::{with_groups, LEADER_TASK, OTHER_TASK, SIB_TASK};
 use crate::abi_time_tests::let_timers_run;
-use crate::abi_timer_signal_tests::take;
+use crate::abi_timer_signal_tests::{int, take};
 use crate::handlers::{__test_account_cpu_ns, __test_account_kernel_ns, sig_bit};
 use crate::posix_timer::{__test_timer_queued as queued, cpu_timer_tick as tick};
 
@@ -68,6 +68,13 @@ fn get(which: u64) -> Result<Value, &'static str> {
 fn charge(task: u64, user: u64, system: u64) {
     __test_account_cpu_ns(task, user);
     __test_account_kernel_ns(task, system);
+}
+
+/// Take `signum`, and say whether an interval timer sent it
+/// (`SEND_SIG_PRIV`).
+fn take_from_kernel(signum: u32) -> bool {
+    const SI_KERNEL: i32 = 0x80;
+    take(signum).is_some_and(|info| int(&info, 8) == SI_KERNEL)
 }
 
 fn pending(task: u64, signum: u32) -> bool {
@@ -162,7 +169,7 @@ fn smoke_abi_itimer_real_outlives_its_thread() -> TestResult {
             if !let_timers_run(500 * MS, || pending(LEADER_TASK, SIGALRM)) {
                 return Err("ITIMER_REAL stopped with the thread that set it");
             }
-            if take(SIGALRM).is_none() {
+            if !take_from_kernel(SIGALRM) {
                 return Err("another thread could not take the SIGALRM");
             }
         }
@@ -196,7 +203,7 @@ fn smoke_abi_itimer_value_of_a_stopped_timer() -> TestResult {
         // The thread that takes the signal need not be the one that set the
         // timer.
         set_task(SIB_TASK);
-        if take(SIGALRM).is_none() {
+        if !take_from_kernel(SIGALRM) {
             return Err("a sibling could not take the SIGALRM");
         }
         let (left, interval) = get(ITIMER_REAL)?;
@@ -244,9 +251,9 @@ fn smoke_abi_itimer_real_stops_while_ignored() -> TestResult {
         if let_timers_run(4 * PERIOD, raised) {
             return Err("a handler restarted the timer");
         }
-        let info = crate::handlers::GroupSigInfo::None;
+        let info = crate::handlers::GroupSigInfo::Kernel;
         let _ = crate::handlers::raise_group_signal(LEADER_TASK, SIGALRM, info);
-        if take(SIGALRM).is_none() {
+        if !take_from_kernel(SIGALRM) {
             return Err("the SIGALRM of a kill was not there");
         }
         if !let_timers_run(500 * MS, || pending(LEADER_TASK, SIGALRM)) {
@@ -299,14 +306,14 @@ fn smoke_abi_itimer_cpu_counts_all_threads() -> TestResult {
             return Err("ITIMER_VIRTUAL counts system time");
         }
         set_task(LEADER_TASK);
-        if take(SIGPROF).is_none() || get(ITIMER_PROF)? != (0, 0) {
+        if !take_from_kernel(SIGPROF) || get(ITIMER_PROF)? != (0, 0) {
             return Err("a sibling's tick did not expire ITIMER_PROF for the process");
         }
 
         charge(SIB_TASK, 14 * MS + TICK, 0);
         tick();
         set_task(SIB_TASK);
-        if take(SIGVTALRM).is_none() || pending(SIB_TASK, SIGPROF) {
+        if !take_from_kernel(SIGVTALRM) || pending(SIB_TASK, SIGPROF) {
             return Err("ITIMER_VIRTUAL does not count the user time of all threads");
         }
         Ok(())
@@ -329,7 +336,7 @@ fn smoke_abi_itimer_cpu_outlives_its_thread() -> TestResult {
         // Due at 11, 21 and 31 ms.
         for _ in 0..3 {
             tick();
-            if take(SIGPROF).is_none() {
+            if !take_from_kernel(SIGPROF) {
                 return Err("ITIMER_PROF lost a period of the thread that set it");
             }
         }

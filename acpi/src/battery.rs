@@ -144,17 +144,19 @@ pub struct BatteryState {
 }
 
 impl BatteryState {
-    /// Percent of `last_full_capacity` remaining, 0–100. Returns
-    /// `None` when either value is "unknown" (0xFFFFFFFF) or
-    /// `last_full_capacity` is zero (would divide-by-zero).
+    /// Percent remaining, rounded to the nearest whole percent and
+    /// capped at 100. Like Linux `acpi_battery_get_property`
+    /// (drivers/acpi/battery.c), prefer last-full capacity, then design.
+    /// With no usable denominator or an unknown reading, return `None`.
     pub fn percent_remaining(&self, info: &BatteryInfo) -> Option<u8> {
-        if self.remaining_capacity == 0xFFFF_FFFF
-            || info.last_full_capacity == 0
-            || info.last_full_capacity == 0xFFFF_FFFF
-        {
+        if self.remaining_capacity == u32::MAX {
             return None;
         }
-        let pct = (self.remaining_capacity as u64 * 100) / info.last_full_capacity as u64;
+        let full = [info.last_full_capacity, info.design_capacity]
+            .into_iter()
+            .find(|&capacity| capacity != 0 && capacity != u32::MAX)?;
+        let full = u64::from(full);
+        let pct = (u64::from(self.remaining_capacity) * 100 + full / 2) / full;
         Some(pct.min(100) as u8)
     }
 

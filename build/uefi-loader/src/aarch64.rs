@@ -112,6 +112,42 @@ const EMPTY_HOLE_FILL: HoleFill = HoleFill {
     len: 0,
 };
 
+/// Everything the post-ExitBootServices phase needs, copied out of
+/// `load_and_start`'s stack frame before the hole fills run.
+///
+/// The firmware stack the loader runs on can sit inside a load-span
+/// hole — on AAVMF it is in the BOOT_SERVICES_DATA hole at
+/// 0x476f2000-0x47713000, the same hole that holds firmware's L3
+/// page table — so the fills overwrite the live frame (locals,
+/// saved registers, return addresses) as they write kernel bytes
+/// over it. The post-EBS phase therefore runs on a loader-owned
+/// stack outside the span, reading this state from loader-owned
+/// pages outside the span; nothing it touches lives in a hole.
+struct PostEbsState {
+    entry: u64,
+    dtb: usize,
+    dtb_size: usize,
+    page_start: u64,
+    page_end: u64,
+    fills: [HoleFill; MAX_HOLE_FILLS],
+    fill_count: usize,
+    segments: [LoadSegment; MAX_PROGRAM_HEADERS],
+    segment_count: usize,
+    low_mmap: Option<(u64, usize)>,
+    systab: Option<u64>,
+    // Filled in after ExitBootServices, before the stack switch.
+    mmap_buffer: u64,
+    mmap_map_size: usize,
+    mmap_desc_size: usize,
+    mmap_desc_version: u32,
+}
+
+/// Stack for the post-EBS phase. Its frames are small (the fills and
+/// segment arrays live in `PostEbsState`, not on the stack); 64 KiB
+/// is generous headroom over the deepest call chain there
+/// (handoff writer included).
+const POST_EBS_STACK_SIZE: usize = 64 * 1024;
+
 #[repr(C)]
 struct KernelHashBinding {
     marker: [u8; 20],
@@ -180,6 +216,7 @@ enum LoadError {
     InvalidElf,
     UnsupportedElf,
     InvalidDtb,
+    UnsupportedFirmware,
     Arithmetic,
     Allocation,
 }
@@ -522,56 +559,173 @@ fn load_and_start() -> Result<(), LoadError> {
     #[cfg(target_os = "uefi")]
     crate::tpm::retrieve_eventlog("NARF UEFI loader", Some((page_start, page_end)));
 
+    // Build the loader's own identity page tables now, while boot
+    // services can allocate their pages. They are installed right
+    // after ExitBootServices, before the hole fills: firmware page
+    // tables live inside the load span's holes (the L3 table for the
+    // 0x476f2000 hole is that hole's first page on AAVMF), so filling
+    // a hole under firmware tables overwrites the tables still in
+    // use and the next fill page takes a translation fault in loader
+    // code before the kernel runs (#2099). Firmware also maps some
+    // hole pages read-only, which own tables sidestep entirely.
+    // EFI_MEMORY_ATTRIBUTE_PROTOCOL would be the firmware-mediated
+    // alternative, but AAVMF does not provide it.
+    let identity_tables = build_identity_tables(&map, page_start, page_end).inspect_err(|_| {
+        uefi::println!(
+            "NARF UEFI loader: cannot build identity page tables for load span {:#x}-{:#x}",
+            page_start,
+            page_end
+        );
+    })?;
+
+    // Package the post-EBS phase's state and stack outside the load
+    // span (see PostEbsState): the hole fills overwrite the firmware
+    // stack this frame lives on, so nothing after ExitBootServices
+    // may read this frame.
+    let post_ebs_pages = (core::mem::size_of::<PostEbsState>() + POST_EBS_STACK_SIZE)
+        .div_ceil(PAGE_SIZE as usize);
+    let post_ebs_base = allocate_outside_span(post_ebs_pages, page_start, page_end)?;
+    let post_ebs_state = post_ebs_base as *mut PostEbsState;
+    let post_ebs_stack_top = post_ebs_base + (post_ebs_pages as u64 * PAGE_SIZE);
+    // SAFETY: fresh LOADER_DATA allocation outside the span, sized
+    // for the state plus its stack, exclusively owned.
+    unsafe {
+        post_ebs_state.write(PostEbsState {
+            entry: elf.entry,
+            dtb,
+            dtb_size,
+            page_start,
+            page_end,
+            fills,
+            fill_count,
+            segments: elf.segments,
+            segment_count: elf.segment_count,
+            low_mmap,
+            systab: uefi::table::system_table_raw().map(|p| p.as_ptr() as u64),
+            mmap_buffer: 0,
+            mmap_map_size: 0,
+            mmap_desc_size: 0,
+            mmap_desc_version: 0,
+        });
+    }
+
     drop(kernel);
     drop(root);
     drop(protocol);
     // SAFETY: filesystem protocols and all pool-backed objects were dropped;
     // loaded pages and the firmware-owned DTB intentionally remain live.
     let memory_map = unsafe { boot::exit_boot_services(None) };
+    // Switch off the firmware tables before touching the span: see
+    // the identity-table build above. From here the loader and the
+    // kernel entry run under identity mappings the loader owns,
+    // until the kernel installs its own tables.
+    // SAFETY: tables were built and validated before EBS, identity-
+    // map all RAM in the snapshot map plus the load span, and no
+    // other CPU runs loader or kernel code yet.
+    unsafe { install_identity_tables(identity_tables) };
+    // Record the final map in the post-EBS state, then abandon this
+    // stack: the fills below overwrite the hole it lives in.
+    let meta = memory_map.meta();
+    // SAFETY: post_ebs_state is the loader-owned allocation above;
+    // the identity map covers it.
+    unsafe {
+        (*post_ebs_state).mmap_buffer = memory_map.buffer().as_ptr() as u64;
+        (*post_ebs_state).mmap_map_size = meta.map_size;
+        (*post_ebs_state).mmap_desc_size = meta.desc_size;
+        (*post_ebs_state).mmap_desc_version = meta.desc_version;
+    }
+    // The map buffer stays forgotten-alive so nothing frees pool
+    // memory after boot services are gone; the kernel reads the
+    // handed-over copy.
+    core::mem::forget(memory_map);
+    // SAFETY: post_ebs_stack_top is the top of the loader-owned
+    // stack in the same allocation, 16-byte aligned (page aligned),
+    // identity-mapped; post_ebs_phase never returns and reads only
+    // the state block, so abandoning this frame is sound.
+    unsafe { enter_post_ebs_phase(post_ebs_state, post_ebs_stack_top) }
+}
+
+/// Switch to the loader-owned stack and run [`post_ebs_phase`].
+///
+/// # Safety
+/// `state` and `stack_top` must be the state block and stack top
+/// from the allocation `load_and_start` made outside the load span,
+/// with the identity tables installed. Never returns.
+unsafe fn enter_post_ebs_phase(state: *mut PostEbsState, stack_top: u64) -> ! {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: see the function contract; the asm abandons the
+        // firmware stack (which the hole fills overwrite) and calls
+        // the phase entry with the state pointer in x0.
+        unsafe {
+            core::arch::asm!(
+                "mov sp, {stack_top}",
+                "blr {phase}",
+                "udf #0",
+                stack_top = in(reg) stack_top,
+                phase = in(reg) post_ebs_phase as usize,
+                in("x0") state,
+                options(noreturn)
+            )
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = stack_top;
+        // SAFETY: host test build; no stack switch exists to make.
+        unsafe { post_ebs_phase(state) }
+    }
+}
+
+/// The post-ExitBootServices phase, running on the loader-owned
+/// stack under the loader's identity tables: final-map handoff,
+/// hole fills, .bss zeroing, cache sync, kernel entry. Reads only
+/// `state` — the firmware stack frame it came from is overwritten
+/// by the fills.
+///
+/// # Safety
+/// `state` must point at the `PostEbsState` `load_and_start`
+/// populated, with boot services exited and identity tables live.
+unsafe fn post_ebs_phase(state: *mut PostEbsState) -> ! {
+    // SAFETY: per the function contract; the state block is
+    // exclusively owned and outlives the phase.
+    let state = unsafe { &*state };
     // The final memory map is the SetVirtualAddressMap input: hand its
     // address/size plus the system-table address to the kernel through
     // Linux's `/chosen` EFI properties, written into the relocated
     // DTB's slack. Best-effort — a failure here leaves the runtime
     // unavailable, exactly as on a device-tree-only boot; the kernel
     // boots either way.
-    let meta = memory_map.meta();
-    let mmap_start =
-        choose_mmap_start(memory_map.buffer().as_ptr() as u64, meta.map_size, low_mmap);
-    if mmap_start != memory_map.buffer().as_ptr() as u64 {
-        // SAFETY: `low_mmap` is a LOADER_DATA allocation of `capacity`
-        // bytes made before ExitBootServices and exclusively owned by
-        // this loader; the map buffer holds exactly `meta.map_size`
-        // bytes, and `choose_mmap_start` only returns the low address
-        // when the final map fits the reservation.
+    let mmap_start = choose_mmap_start(state.mmap_buffer, state.mmap_map_size, state.low_mmap);
+    if mmap_start != state.mmap_buffer {
+        // SAFETY: the low home is a LOADER_DATA allocation outside
+        // the load span, sized for the map by `choose_mmap_start`'s
+        // capacity check; the map buffer holds `mmap_map_size`
+        // bytes. The copy runs before the hole fills and .bss
+        // zeroing, neither of which can overwrite the low home.
         unsafe {
             ptr::copy_nonoverlapping(
-                memory_map.buffer().as_ptr(),
+                state.mmap_buffer as *const u8,
                 mmap_start as *mut u8,
-                meta.map_size,
+                state.mmap_map_size,
             );
         }
     }
-    // The copy runs before the hole fills and the .bss zeroing below,
-    // and the low home sits outside the load span, so neither can
-    // overwrite it. The original buffer stays forgotten-alive (as
-    // before) so nothing frees pool memory after boot services are
-    // gone; the kernel reads only the handed-over copy.
-    let systab = uefi::table::system_table_raw().map(|p| p.as_ptr() as u64);
-    core::mem::forget(memory_map);
-    if let Some(systab) = systab {
+    if let Some(systab) = state.systab {
         // Unreachable in practice (the map is tens of KiB); a
         // failure here just means no EFI handoff.
-        if let (Ok(mmap_size), Ok(desc_size)) =
-            (u32::try_from(meta.map_size), u32::try_from(meta.desc_size))
-        {
+        if let (Ok(mmap_size), Ok(desc_size)) = (
+            u32::try_from(state.mmap_map_size),
+            u32::try_from(state.mmap_desc_size),
+        ) {
             write_efi_handoff(
-                dtb,
-                dtb_size,
+                state.dtb,
+                state.dtb_size,
                 systab,
                 mmap_start,
                 mmap_size,
                 desc_size,
-                meta.desc_version,
+                state.mmap_desc_version,
             );
         }
     }
@@ -579,7 +733,7 @@ fn load_and_start() -> Result<(), LoadError> {
     // The staged hole bytes go in first: the staging buffers may sit inside
     // the .bss tail, so they are copied before the tail zeroing below wipes
     // them.
-    for fill in &fills[..fill_count] {
+    for fill in &state.fills[..state.fill_count] {
         // SAFETY: the staging buffer holds exactly `len` file bytes read
         // before ExitBootServices, and `dest` is inside the validated load
         // span, in pages the firmware has now released.
@@ -594,7 +748,7 @@ fn load_and_start() -> Result<(), LoadError> {
     // Validated as reclaimable before EBS; no diagnostics are possible here,
     // which is exactly why that check happens while console output still
     // works.
-    for segment in elf.segments() {
+    for segment in &state.segments[..state.segment_count] {
         let zero_len = segment.memory_size - segment.file_size;
         if zero_len == 0 {
             continue;
@@ -610,13 +764,21 @@ fn load_and_start() -> Result<(), LoadError> {
         };
     }
 
+    // The segment copies, hole fills, and .bss zeroing wrote kernel
+    // bytes through the data cache; clean them to the point of
+    // unification and invalidate the instruction cache so the entry
+    // fetch sees the loaded image, not stale firmware lines from the
+    // pages the holes used to hold.
+    // SAFETY: span is the validated load span, exclusively owned.
+    unsafe { sync_span_caches(state.page_start, state.page_end) };
+
     // The NARF aarch64 entry follows the Linux boot protocol: x0 is the
     // physical DTB address and execution begins at the ELF entry at EL1.
     // SAFETY: parse_program_headers required entry to be inside an executable PT_LOAD
     // segment copied to its declared physical address.
     let kernel_entry: extern "C" fn(usize) -> ! =
-        unsafe { core::mem::transmute(elf.entry as usize) };
-    kernel_entry(dtb)
+        unsafe { core::mem::transmute(state.entry as usize) };
+    kernel_entry(state.dtb)
 }
 
 fn parse_elf_header(bytes: &[u8], file_size: u64) -> Result<ElfHeader, LoadError> {
@@ -1272,6 +1434,308 @@ fn partition_load_span(
     Ok(partition)
 }
 
+/// `TCR_EL1.TG0` value for the 4 KiB granule.
+const TCR_TG0_4K: u64 = 0b00;
+/// Identity-map coverage cap: 256 GiB of 2 MiB blocks needs 256 L2
+/// table pages (1 MiB). The load span, loader, DTB, and final map
+/// all sit far below this on any machine the kernel's direct-map
+/// window supports; a span above it is refused, not truncated.
+const IDENTITY_MAP_MAX_GIB: u64 = 256;
+const BLOCK_SIZE: u64 = 2 * 1024 * 1024;
+const GIB_SIZE: u64 = 1024 * 1024 * 1024;
+
+/// First translation level for a `64 - T0SZ` bit virtual address at
+/// 4 KiB granule.
+const fn start_level(t0sz: u64) -> u32 {
+    let va_bits = 64 - t0sz;
+    if va_bits > 39 {
+        0
+    } else if va_bits > 30 {
+        1
+    } else if va_bits > 21 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Table pages needed to identity-map `gib` GiB with 2 MiB blocks
+/// under a root at `level0`: one root page, one L1 page when the
+/// root is L0, and one L2 page per GiB.
+const fn identity_table_pages(level0: u32, gib: u64) -> u64 {
+    match level0 {
+        0 => 2 + gib,
+        1 => 1 + gib,
+        _ => 1,
+    }
+}
+
+/// A 2 MiB block descriptor: identity-mapped, access flag set,
+/// inner-shareable. RAM blocks are normal write-back (MAIR index 0),
+/// writable and executable at EL1 — the span contains kernel code
+/// the entry fetch must reach and hole pages the fills must write,
+/// whatever attributes firmware chose. Non-RAM blocks are device
+/// nGnRnE (MAIR index 1), writable, execute-never, so early kernel
+/// MMIO access under these tables cannot be cached or speculated.
+const fn block_descriptor(phys: u64, ram: bool) -> u64 {
+    let base = phys | (1 << 10) | (0b11 << 8) | 0b01;
+    if ram {
+        base
+    } else {
+        base | (1 << 2) | (1 << 53) | (1 << 54)
+    }
+}
+
+/// Whether a snapshot-map entry is RAM the identity map should cover
+/// as normal memory. Everything else (MMIO, reserved, unusable,
+/// OEM/OS-loader ranges) maps as device.
+fn is_ram_type(ty: MemoryType) -> bool {
+    matches!(
+        ty,
+        MemoryType::CONVENTIONAL
+            | MemoryType::LOADER_CODE
+            | MemoryType::LOADER_DATA
+            | MemoryType::BOOT_SERVICES_CODE
+            | MemoryType::BOOT_SERVICES_DATA
+            | MemoryType::RUNTIME_SERVICES_CODE
+            | MemoryType::RUNTIME_SERVICES_DATA
+            | MemoryType::ACPI_RECLAIM
+            | MemoryType::ACPI_NON_VOLATILE
+            | MemoryType::PERSISTENT_MEMORY
+    )
+}
+
+/// Allocate `pages` LOADER_DATA pages outside `[page_start,
+/// page_end)`. AnyPages normally lands high in RAM; if it lands in
+/// the span's unclaimed .bss tail, leak that allocation and try
+/// again rather than freeing it for the next attempt to return.
+fn allocate_outside_span(pages: usize, page_start: u64, page_end: u64) -> Result<u64, LoadError> {
+    for _ in 0..8 {
+        let allocation =
+            boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
+                .map_err(|_| LoadError::Allocation)?;
+        let base = allocation.as_ptr() as u64;
+        let end = base + pages as u64 * PAGE_SIZE;
+        if end <= page_start || base >= page_end {
+            return Ok(base);
+        }
+    }
+    Err(LoadError::Allocation)
+}
+
+/// Build identity page tables covering the snapshot map plus the
+/// load span, in freshly allocated pages outside the span, and
+/// return the root table's physical address.
+///
+/// The firmware granule must be 4 KiB: the tables are built for the
+/// firmware's `T0SZ` so installing them changes no translation
+/// regime parameter except the table base, and a granule change
+/// mid-switch would interpret the old tables at the wrong granule.
+/// EDK2 AArch64 builds use 4 KiB; anything else is refused loudly
+/// here rather than faulting silently after ExitBootServices.
+fn build_identity_tables(
+    map: &impl MemoryMap,
+    page_start: u64,
+    page_end: u64,
+) -> Result<u64, LoadError> {
+    let tcr = read_tcr_el1();
+    if (tcr >> 14) & 0b11 != TCR_TG0_4K {
+        return Err(LoadError::UnsupportedFirmware);
+    }
+    let level0 = start_level(tcr & 0x3f);
+    if level0 > 2 {
+        return Err(LoadError::UnsupportedFirmware);
+    }
+    let mut max_end = page_end;
+    for descriptor in map.entries() {
+        let end = descriptor
+            .phys_start
+            .saturating_add(descriptor.page_count.saturating_mul(PAGE_SIZE));
+        max_end = max_end.max(end);
+    }
+    let gib = max_end.div_ceil(GIB_SIZE).max(1);
+    if gib > IDENTITY_MAP_MAX_GIB || (level0 == 2 && gib > 1) {
+        return Err(LoadError::UnsupportedFirmware);
+    }
+    let pages = usize::try_from(identity_table_pages(level0, gib))
+        .map_err(|_| LoadError::Arithmetic)?;
+    // The tables must survive the hole fills and .bss zeroing, so
+    // they cannot sit inside the load span.
+    let tables = allocate_outside_span(pages, page_start, page_end)?;
+    // SAFETY: `tables` is a fresh LOADER_DATA allocation of `pages`
+    // pages, exclusively owned, outside the load span.
+    let entries = unsafe { slice::from_raw_parts_mut(tables as *mut u64, pages * 512) };
+    entries.fill(0);
+    // L2 tables sit after the root (and L1) pages; fill every block.
+    let l2_offset = match level0 {
+        0 => 2,
+        1 => 1,
+        _ => 0,
+    };
+    for gib_index in 0..gib {
+        let l2 = &mut entries[(l2_offset + gib_index as usize) * 512..][..512];
+        for (block_index, entry) in l2.iter_mut().enumerate() {
+            let phys = gib_index * GIB_SIZE + block_index as u64 * BLOCK_SIZE;
+            let ram = map.entries().any(|descriptor| {
+                let end = descriptor
+                    .phys_start
+                    .saturating_add(descriptor.page_count.saturating_mul(PAGE_SIZE));
+                is_ram_type(descriptor.ty)
+                    && descriptor.phys_start < phys + BLOCK_SIZE
+                    && phys < end
+            }) || (phys < page_end && page_start < phys + BLOCK_SIZE);
+            *entry = block_descriptor(phys, ram);
+        }
+    }
+    if level0 == 2 {
+        return Ok(tables);
+    }
+    // L1 entries point at the L2 tables.
+    let l1_offset = if level0 == 0 { 1 } else { 0 };
+    for gib_index in 0..gib {
+        let l2_phys = tables + (l2_offset + gib_index as usize) as u64 * PAGE_SIZE;
+        entries[l1_offset * 512 + gib_index as usize] = l2_phys | 0b11;
+    }
+    if level0 == 0 {
+        entries[0] = (tables + PAGE_SIZE) | 0b11;
+    }
+    Ok(tables)
+}
+
+/// Install identity tables built by [`build_identity_tables`].
+///
+/// # Safety
+/// Boot services must be exited and `root` must be the table base
+/// `build_identity_tables` returned for this boot: identity-mapped
+/// RAM covering the loader, its stack, the DTB, the final map, and
+/// the load span, at the firmware's `T0SZ` and 4 KiB granule.
+unsafe fn install_identity_tables(root: u64) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // MAIR: index 0 normal write-back, index 1 device nGnRnE.
+        // TCR: keep firmware T0SZ/TG0/IPS, set inner-shareable
+        // write-back table walks, disable TTBR1 walks (the kernel
+        // installs its own high-half tables; nothing post-EBS may
+        // walk firmware's). SCTLR: clear WXN so the span's writable
+        // blocks stay executable for the kernel entry.
+        let tcr = (read_tcr_el1() & !(0b11 << 12 | 0b11 << 10 | 0b11 << 8))
+            | (0b11 << 12)
+            | (0b01 << 10)
+            | (0b01 << 8)
+            | (1 << 23);
+        // SAFETY: system-register writes installing the validated
+        // identity tables; barriers order the switch and the TLB
+        // invalidate drops every firmware-table translation.
+        // Secondary CPUs are parked by firmware and enter the
+        // kernel via PSCI with the MMU off.
+        unsafe {
+            core::arch::asm!(
+                "msr mair_el1, {mair}",
+                "msr tcr_el1, {tcr}",
+                "dsb ishst",
+                "msr ttbr0_el1, {root}",
+                "isb",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "isb",
+                "msr sctlr_el1, {sctlr}",
+                "isb",
+                mair = in(reg) 0xffu64,
+                tcr = in(reg) tcr,
+                root = in(reg) root,
+                // Read before the asm block: an `out(reg)` scratch
+                // here may be allocated to x30 and clobber the
+                // return address.
+                sctlr = in(reg) read_sctlr_el1() & !(1u64 << 19),
+                options(nostack)
+            )
+        };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = root;
+    }
+}
+
+/// Clean `[start, end)` from the data cache to the point of
+/// unification and invalidate the instruction cache.
+///
+/// # Safety
+/// `[start, end)` must be readable memory the caller owns.
+unsafe fn sync_span_caches(start: u64, end: u64) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ctr = read_ctr_el0();
+        // DminLine: log2 of the D-cache line size in 4-byte words.
+        let line = 4u64 << ((ctr >> 16) & 0xf);
+        let mut va = start & !(line - 1);
+        while va < end {
+            // SAFETY: cache maintenance on owned RAM; `dc cvau`
+            // cannot fault on a mapped address in the span.
+            unsafe {
+                core::arch::asm!("dc cvau, {va}", va = in(reg) va, options(nostack))
+            };
+            va += line;
+        }
+        // SAFETY: barriers and whole-I-cache invalidate; no memory
+        // operands.
+        unsafe {
+            core::arch::asm!(
+                "dsb ish",
+                "ic iallu",
+                "dsb ish",
+                "isb",
+                options(nostack)
+            )
+        };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (start, end);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn read_tcr_el1() -> u64 {
+    let value: u64;
+    // SAFETY: reading a system register; no memory operands.
+    unsafe {
+        core::arch::asm!("mrs {value}, tcr_el1", value = out(reg) value, options(nomem, nostack))
+    };
+    value
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn read_tcr_el1() -> u64 {
+    // Host test build: report the supported 4 KiB granule, 39-bit VA.
+    25
+}
+
+#[cfg(target_arch = "aarch64")]
+fn read_sctlr_el1() -> u64 {
+    let value: u64;
+    // SAFETY: reading a system register; no memory operands.
+    unsafe {
+        core::arch::asm!("mrs {value}, sctlr_el1", value = out(reg) value, options(nomem, nostack))
+    };
+    value
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn read_sctlr_el1() -> u64 {
+    0
+}
+
+#[cfg(target_arch = "aarch64")]
+fn read_ctr_el0() -> u64 {
+    let value: u64;
+    // SAFETY: reading a system register; no memory operands.
+    unsafe {
+        core::arch::asm!("mrs {value}, ctr_el0", value = out(reg) value, options(nomem, nostack))
+    };
+    value
+}
+
 /// Copy one hole-free piece of a segment's file-backed bytes to its
 /// physical address.
 fn copy_segment_piece(
@@ -1774,5 +2238,32 @@ mod tests {
             choose_mmap_start(0x1_0000_0000, 0x8000, Some((0x4000_0000, 0x8000))),
             0x4000_0000
         );
+    }
+
+    #[test]
+    fn identity_table_shape_matches_t0sz() {
+        // AAVMF: T0SZ=16 (48-bit VA) roots at L0; 39-bit roots at L1.
+        assert_eq!(start_level(16), 0);
+        assert_eq!(start_level(25), 1);
+        assert_eq!(start_level(34), 2);
+        assert_eq!(identity_table_pages(0, 1), 3);
+        assert_eq!(identity_table_pages(1, 4), 5);
+        assert_eq!(identity_table_pages(2, 1), 1);
+    }
+
+    #[test]
+    fn block_descriptors_are_identity_rw() {
+        // RAM block: AF, inner-shareable, AP=0 (RW EL1), AttrIndx 0,
+        // no execute-never bits — hole fills write it and the kernel
+        // entry fetches from it.
+        let ram = block_descriptor(0x4760_0000, true);
+        assert_eq!(ram & !0xfff, 0x4760_0000);
+        assert_eq!(ram & 0b11, 0b01);
+        assert_eq!(ram & (0b11 << 6), 0);
+        assert_eq!(ram & ((1 << 53) | (1 << 54)), 0);
+        // Device block: AttrIndx 1, PXN+UXN.
+        let dev = block_descriptor(0x0900_0000, false);
+        assert_eq!(dev & (0b111 << 2), 1 << 2);
+        assert_eq!(dev & ((1 << 53) | (1 << 54)), (1 << 53) | (1 << 54));
     }
 }

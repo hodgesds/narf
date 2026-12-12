@@ -60,7 +60,7 @@ pub(crate) fn sys_setfsuid(ctx: &mut dyn TrapContext) {
     // `if (!uid_eq(kuid, old->fsuid))` — an unchanged fsuid is not a write,
     // which matters because the write is what runs `cap_emulate_setxuid`.
     if permitted && new != old_fsuid {
-        crate::cred::update(task, |cred| {
+        crate::cred::commit(task, |cred| {
             cred.ids.fsuid = new;
             // `security_task_fix_setuid(new, old, LSM_SETID_FS)` ->
             // `cap_task_fix_setuid`: the LSM_SETID_FS arm moves the FS_SET

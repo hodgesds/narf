@@ -182,11 +182,10 @@ fn decode_sparse(sparse: &[u8]) -> Vec<u8> {
     img
 }
 
-/// Poll a future that completes synchronously on `RamBlockDevice` (its `submit`
-/// returns `Ready` after an in-memory copy), returning its output or `None`.
-fn poll_once<F: core::future::Future>(mut future: F) -> Option<F::Output> {
-    use core::pin::Pin;
-    use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+/// A waker that does nothing: the poll helpers below repoll unconditionally,
+/// so a wake has nowhere to go.
+fn noop_waker() -> core::task::Waker {
+    use core::task::{RawWaker, RawWakerVTable, Waker};
 
     fn raw_waker() -> RawWaker {
         unsafe fn clone(_: *const ()) -> RawWaker {
@@ -198,7 +197,33 @@ fn poll_once<F: core::future::Future>(mut future: F) -> Option<F::Output> {
     }
 
     // SAFETY: the no-op vtable never dereferences the null data pointer.
-    let waker = unsafe { Waker::from_raw(raw_waker()) };
+    unsafe { Waker::from_raw(raw_waker()) }
+}
+
+/// Poll a future exactly once, returning its output or `None` if it pends.
+/// For a caller waiting on another task, which must not hammer whatever
+/// lock the future's poll takes while that task needs it to make progress.
+fn poll_single<F: core::future::Future>(mut future: F) -> Option<F::Output> {
+    use core::pin::Pin;
+    use core::task::{Context, Poll};
+
+    let waker = noop_waker();
+    let mut context = Context::from_waker(&waker);
+    // SAFETY: `future` stays at this stack slot until dropped.
+    let mut pinned = unsafe { Pin::new_unchecked(&mut future) };
+    match pinned.as_mut().poll(&mut context) {
+        Poll::Ready(value) => Some(value),
+        Poll::Pending => None,
+    }
+}
+
+/// Poll a future that completes synchronously on `RamBlockDevice` (its `submit`
+/// returns `Ready` after an in-memory copy), returning its output or `None`.
+fn poll_once<F: core::future::Future>(mut future: F) -> Option<F::Output> {
+    use core::pin::Pin;
+    use core::task::{Context, Poll};
+
+    let waker = noop_waker();
     let mut context = Context::from_waker(&waker);
     // SAFETY: `future` stays at this stack slot until dropped.
     let mut pinned = unsafe { Pin::new_unchecked(&mut future) };
@@ -14413,6 +14438,8 @@ static HANDOFF_HOOKS: narf_filesystem::killable::KillHooks = narf_filesystem::ki
         owner => owner,
     },
     pending: |task| task != 0 && task == HANDOFF_KILLED.load(core::sync::atomic::Ordering::Acquire),
+    interrupted: |_| false,
+    interruptible: |_| {},
     arm: |_, _| {},
     disarm: |_| {},
     owner: || HANDOFF_OWNER.load(core::sync::atomic::Ordering::Acquire),

@@ -496,7 +496,7 @@ fn smoke_cputime_reaped_child_folds_into_cutime_cstime() -> TestResult {
     // The run's harness reset dropped the zombie's pid binding; wait4 reaps
     // through it.
     narf_userspace::handlers::register_pid_task_mapping(run.pid, run.tid);
-    let reaped = narf_userspace::handlers::account_reaped_child(PARENT_TID, run.pid);
+    let reaped = narf_userspace::handlers::account_reaped_child(PARENT_TID, run.pid).times();
     let children = narf_userspace::handlers::children_cpu_times(PARENT_TID);
     let own = narf_userspace::handlers::process_cpu_times(PARENT_TID);
     narf_userspace::task::release_task(run.tid);

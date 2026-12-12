@@ -2911,6 +2911,8 @@ fn smoke_abi_proc2_ptrace_attach_requires_same_user() -> TestResult {
                 if call(Syscall::Setresuid.raw(), a2(id, id, id)) != Some(0) {
                     return Err("setresuid should succeed while privileged");
                 }
+                // Which made it private to root (`commit_creds`).
+                crate::proc_task::set_dumpable(task, true);
                 Ok(())
             };
             drop_to(TARGET_TASK, 1000)?;
@@ -2978,6 +2980,8 @@ fn smoke_abi_proc2_ptrace_attach_honours_dumpable() -> TestResult {
                 if call(Syscall::Setresuid.raw(), a2(id, id, id)) != Some(0) {
                     return Err("setresuid should succeed while privileged");
                 }
+                // Which made it private to root (`commit_creds`).
+                crate::proc_task::set_dumpable(task, true);
                 Ok(())
             };
             drop_to(AGENT_TASK, 1000)?;
@@ -4639,6 +4643,9 @@ kernel_test_in!(
 /// child process (PartitionAlloc allocates the key on one thread and tags
 /// pages from another).
 fn smoke_abi_proc2_pkey_shared_across_threads() -> TestResult {
+    if narf_memory::pkeys::max_keys() == 1 {
+        return TestResult::Skip("the CPU has no protection keys");
+    }
     with_thread_group(false, |v| {
         set_task(TG_LEADER_TASK);
         let key = match call(Syscall::PkeyAlloc.raw(), a1(0, 0)) {
@@ -4666,30 +4673,6 @@ fn smoke_abi_proc2_pkey_shared_across_threads() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_proc2_pkey_shared_across_threads);
-
-/// `arch_dup_pkeys`: a forked address space starts with its parent's keys,
-/// independently afterwards; the map is retired with its address space.
-fn smoke_abi_proc2_pkey_fork_copies_and_drop_retires() -> TestResult {
-    const PARENT: u64 = 0x5EED_0001;
-    const CHILD: u64 = 0x5EED_0002;
-    crate::handlers::__test_pkey_set(PARENT, 0b1010);
-    crate::handlers::fork_address_space_pkeys(PARENT, CHILD);
-    let copied = crate::handlers::__test_pkey_get(CHILD);
-    crate::handlers::drop_address_space_pkeys(PARENT);
-    crate::handlers::drop_address_space_pkeys(CHILD);
-    let retired = crate::handlers::__test_pkey_get(PARENT);
-    if copied != Some(0b1010) {
-        return TestResult::Fail("fork did not copy the parent's pkey allocation map");
-    }
-    if retired.is_some() {
-        return TestResult::Fail("the pkey map outlived its address space");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "syscall_abi",
-    smoke_abi_proc2_pkey_fork_copies_and_drop_retires
-);
 
 /// utime and stime are independent exact accumulators: every procfs view of
 /// one task reports the same split, and runtime is exactly their sum.

@@ -349,7 +349,7 @@ fn smoke_abi_ipc_mq_notify_si_pid() -> TestResult {
         const R_PID: u64 = 0x7300_1000;
         const S_TASK: u64 = 0x7300_0001;
         const S_PID: u64 = 0x7300_1001;
-        const SIG: u64 = 40; // an RT signal, queued by store_sigqueue_info
+        const SIG: u64 = 40; // an RT signal, which queues
         const SI_MESGQ: i32 = -3;
         const VALUE: u64 = 0xDEAD_BEEF_0000_0042;
         let name = b"abi_mq_notify_sipid\0";

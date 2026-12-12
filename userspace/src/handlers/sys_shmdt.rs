@@ -99,11 +99,13 @@ pub(crate) fn sys_shmdt(ctx: &mut dyn TrapContext) {
             cursor = region_end;
         }
     }
-    for &(base, _) in &live_regions {
+    for &(base, len) in &live_regions {
         if as_ref.unmap_region(VirtAddr::new(base)).is_err() {
             ctx.set_return(errno_ret(EINVAL));
             return;
         }
+        // The closed VMA's policy goes with it.
+        drop_mbind_range(as_ref.identity(), base, len);
     }
     {
         let mut attachments = SHM_ATTACHMENTS.lock();

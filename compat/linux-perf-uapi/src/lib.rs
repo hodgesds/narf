@@ -115,11 +115,26 @@ pub const PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL: u64 = 1 << 21;
 pub const PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_USER: u64 = 1 << 22;
 pub const PERF_ATTR_FLAG_MMAP2: u64 = 1 << 23;
 pub const PERF_ATTR_FLAG_COMM_EXEC: u64 = 1 << 24;
+pub const PERF_ATTR_FLAG_USE_CLOCKID: u64 = 1 << 25;
+pub const PERF_ATTR_FLAG_WRITE_BACKWARD: u64 = 1 << 27;
 pub const PERF_ATTR_FLAG_KSYMBOL: u64 = 1 << 29;
 pub const PERF_ATTR_FLAG_BPF_EVENT: u64 = 1 << 30;
+pub const PERF_ATTR_FLAG_AUX_OUTPUT: u64 = 1 << 31;
 pub const PERF_ATTR_FLAG_BUILD_ID: u64 = 1 << 34;
 pub const PERF_ATTR_FLAG_REMOVE_ON_EXEC: u64 = 1 << 36;
 pub const PERF_ATTR_FLAG_SIGTRAP: u64 = 1 << 37;
+
+/// `perf_event_attr::aux_action` (the word Linux unions with
+/// `aux_start_paused`, `aux_pause`, `aux_resume` and `__reserved_3`).
+pub const PERF_AUX_ACTION_START_PAUSED: u32 = 1 << 0;
+pub const PERF_AUX_ACTION_PAUSE: u32 = 1 << 1;
+pub const PERF_AUX_ACTION_RESUME: u32 = 1 << 2;
+
+/// `perf_event_open` flags (`include/uapi/linux/perf_event.h`).
+pub const PERF_FLAG_FD_NO_GROUP: u64 = 1 << 0;
+pub const PERF_FLAG_FD_OUTPUT: u64 = 1 << 1;
+pub const PERF_FLAG_PID_CGROUP: u64 = 1 << 2;
+pub const PERF_FLAG_FD_CLOEXEC: u64 = 1 << 3;
 
 pub const PERF_ATTR_SIZE_VER0: u32 = 64;
 pub const PERF_ATTR_SIZE_VER1: u32 = 72;

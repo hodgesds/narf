@@ -250,14 +250,30 @@ fn deliver_fasync(wake: &FasyncWake) {
     if !state.enabled || state.owner == crate::fd::FasyncOwner::None {
         return;
     }
-    let readiness = description
-        .fasync_ops()
-        .map_or(0, |ops| ops.poll_readiness());
+    let ops = description.fasync_ops();
+    // A perf event says why it signals: `perf_event_wakeup` kills fasync
+    // with `event->pending_kill`, and not at all when that is 0. Taking it
+    // here also leaves `rb->poll` for the next poll, which reading the
+    // event's poll state would take.
+    let perf_kill = ops
+        .as_ref()
+        .and_then(|ops| crate::perf_event::take_pending_kill(ops.as_ref()));
+    let readiness = match perf_kill {
+        Some(_) => 0,
+        None => ops.map_or(0, |ops| ops.poll_readiness()),
+    };
     // Linux's send_sigio reason -> band_table mapping. The readiness callback
     // does not carry an event argument, so prefer the strongest currently
     // observable level and fall back to POLL_IN if an edge was consumed before
     // this deferred action ran.
-    let (poll_code, poll_band) = if readiness & narf_filesystem::POLL_ERR != 0 {
+    let (poll_code, poll_band) = if let Some(kill) = perf_kill {
+        match kill {
+            None => return,
+            Some(4) => (4, 0x008),
+            Some(6) => (6, 0x018),
+            Some(_) => (1, 0x041),
+        }
+    } else if readiness & narf_filesystem::POLL_ERR != 0 {
         (4, 0x008)
     } else if readiness & narf_filesystem::POLL_HUP != 0 {
         (6, 0x018)
@@ -594,6 +610,8 @@ fn try_record_lock(
         }
         // The server's own answer. EAGAIN arrives as `Busy`.
         Some(Err(narf_filesystem::FsError::Busy)) => return Err(EAGAIN),
+        // `fuse_setlk`: "locking is restartable".
+        Some(Err(narf_filesystem::FsError::Interrupted)) => return Ok(LockEnd::Interrupted),
         Some(Err(error)) => return Err(copy_fs_errno(error)),
     }
     // "Detect close/fcntl races and recover by zapping all POSIX locks
