@@ -623,7 +623,22 @@ pub struct Desc {
 }
 const _: () = assert!(core::mem::size_of::<Desc>() == 8);
 
+/// TX word1 length field for a `len`-byte buffer: the chip takes
+/// the byte count minus one (Linux forcedeth.c `nv_start_xmit`:
+/// `flaglen = (bcnt-1) | tx_flags`). A frame is at least one byte
+/// (`transmit` rejects empty frames).
+fn tx_len_field(len: u16) -> u32 {
+    u32::from(len).saturating_sub(1) & DESC_LEN_MASK_V2
+}
+
 impl Desc {
+    /// Single-buffer TX descriptor without offloads.
+    pub fn tx_plain(buf: u32, len: u16) -> Self {
+        Desc {
+            buf,
+            flaglen: TXD_VALID | TXD_LASTPACKET | tx_len_field(len),
+        }
+    }
     pub fn tx_with_csum(buf: u32, len: u16) -> Self {
         Desc {
             buf,
@@ -631,7 +646,7 @@ impl Desc {
                 | TXD_LASTPACKET
                 | NV_TX2_CHECKSUM_L3
                 | NV_TX2_CHECKSUM_L4
-                | (len as u32 & DESC_LEN_MASK_V2),
+                | tx_len_field(len),
         }
     }
     pub fn tx_with_tso(buf: u32, len: u16, mss: u16) -> Self {
@@ -645,7 +660,7 @@ impl Desc {
                 | TXD_LASTPACKET
                 | NV_TX2_TSO
                 | ((mss as u32) << NV_TX2_TSO_SHIFT)
-                | (len as u32 & DESC_LEN_MASK_V2),
+                | tx_len_field(len),
         }
     }
     pub fn rx_csum_result(&self) -> RxCsumResult {
@@ -1074,10 +1089,7 @@ impl ForcedethNic {
         } else if meta.csum_l4.is_some() {
             Desc::tx_with_csum(phys as u32, frame.len() as u16)
         } else {
-            Desc {
-                buf: phys as u32,
-                flaglen: TXD_VALID | TXD_LASTPACKET | (frame.len() as u32 & DESC_LEN_MASK_V2),
-            }
+            Desc::tx_plain(phys as u32, frame.len() as u16)
         };
         // Per forcedeth.c §"nv_start_xmit_optimized": write buf first,
         // fence, then flip flaglen (VALID + offload bits). The chip
@@ -2742,5 +2754,44 @@ mod tests {
     kernel_test_in!(
         "drivers/net/forcedeth",
         smoke_forcedeth_tx_timeout_recovery_fixture
+    );
+
+    /// The TX length field holds the byte count minus one (Linux
+    /// forcedeth.c `nv_start_xmit`: `(bcnt-1) | tx_flags`) in every
+    /// descriptor shape, and `transmit` writes it that way — the old
+    /// encoding wrote the full length, one byte too many.
+    fn smoke_forcedeth_tx_len_is_count_minus_one() -> TestResult {
+        let len_of = |d: Desc| d.flaglen & DESC_LEN_MASK_V2;
+        if len_of(Desc::tx_plain(0x1000, 64)) != 63 {
+            return TestResult::Fail("forcedeth plain TX length not count-1");
+        }
+        if len_of(Desc::tx_with_csum(0x1000, 1514)) != 1513 {
+            return TestResult::Fail("forcedeth csum TX length not count-1");
+        }
+        let tso = Desc::tx_with_tso(0x1000, 1514, 1460);
+        if len_of(tso) != 1513 || (tso.flaglen >> NV_TX2_TSO_SHIFT) & 0x3FFF != 1460 {
+            return TestResult::Fail("forcedeth TSO TX length/MSS encoding wrong");
+        }
+        if len_of(Desc::tx_plain(0x1000, 1)) != 0 {
+            return TestResult::Fail("forcedeth one-byte TX length not 0");
+        }
+        // Through the real post path: the fake chip completes the
+        // descriptor (clears VALID) and leaves the length field.
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
+        if device.transmit(&[0x5Au8; 60], &TxMeta::plain()).is_err() {
+            return TestResult::Fail("forcedeth TX post failed on the completing fixture");
+        }
+        // SAFETY: fixture-owned coherent DMA ring; slot 0.
+        let fl = unsafe { core::ptr::read_volatile(device.tx_ring.cpu_ptr_at::<u32>(4)) };
+        if fl & DESC_LEN_MASK_V2 != 59 {
+            return TestResult::Fail("forcedeth transmit wrote the full length, not count-1");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/forcedeth",
+        smoke_forcedeth_tx_len_is_count_minus_one
     );
 }
