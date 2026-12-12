@@ -2577,6 +2577,119 @@ kernel_test_in!(
     smoke_laptop_state_critical_low_on_battery_fires
 );
 
+/// The warning level follows UPower's `up_daemon_compute_warning_level`
+/// (default percentage policy), not the firmware's `_BST` CRITICAL bit
+/// alone (#2762).
+fn smoke_laptop_state_warning_level_follows_upower() -> TestResult {
+    use crate::laptop_state::{BatteryWarningLevel as Level, LaptopStateSnapshot};
+    use narf_acpi::ac_adapter::AcAdapterState;
+    use narf_acpi::battery::BatteryStatus;
+
+    let snap = |ac: Option<AcAdapterState>,
+                batteries: alloc::vec::Vec<(
+        narf_acpi::battery::BatteryInfo,
+        narf_acpi::battery::BatteryState,
+    )>| {
+        let mut batteries = batteries.into_iter();
+        let (battery_info, battery_state) = match batteries.next() {
+            Some((info, state)) => (Some(info), Some(state)),
+            None => (None, None),
+        };
+        LaptopStateSnapshot {
+            ac_adapter: ac,
+            battery_info,
+            battery_state,
+            extra_batteries: batteries.collect(),
+            ..Default::default()
+        }
+    };
+    let off = Some(AcAdapterState::Offline);
+    let one = |pct: u32, bit: bool| alloc::vec![service_test_battery_at(pct, bit)];
+
+    // The percentage ladder: Low 20 / Critical 5 / Action 2.
+    let ladder = [
+        (21, Level::None),
+        (20, Level::Low),
+        (6, Level::Low),
+        (5, Level::Critical),
+        (3, Level::Critical),
+        (2, Level::Action),
+    ];
+    for (pct, want) in ladder {
+        if snap(off, one(pct, false)).battery_warning_level() != want {
+            return TestResult::Fail(
+                "the warning level does not follow UPower's percentage ladder",
+            );
+        }
+    }
+    // The firmware's CRITICAL bit (design_capacity_low) does not make
+    // a 30% battery critical, and its absence does not hide a 4% one.
+    if snap(off, one(30, true)).is_running_low_on_battery() {
+        return TestResult::Fail("the _BST CRITICAL bit at 30% must not warn");
+    }
+    if !snap(off, one(4, false)).is_running_low_on_battery() {
+        return TestResult::Fail("a 4% discharging battery must warn without the CRITICAL bit");
+    }
+    // AC must be known offline: an unknown AC read is not on battery.
+    if snap(None, one(4, true)).battery_warning_level() != Level::None {
+        return TestResult::Fail("an unknown AC state must not count as on battery");
+    }
+    if snap(Some(AcAdapterState::Online), one(4, true)).battery_warning_level() != Level::None {
+        return TestResult::Fail("AC online must read no warning level");
+    }
+    // Not discharging: no warning, as UPower returns NONE.
+    let mut charging = one(4, true);
+    charging[0].1.status = BatteryStatus(BatteryStatus::CHARGING | BatteryStatus::CRITICAL);
+    if snap(off, charging).battery_warning_level() != Level::None {
+        return TestResult::Fail("a battery that is not discharging must read no warning level");
+    }
+    // Unknown capacity: UPower's capacity_level fallback reads a
+    // Critical level as 5%, and anything else as no warning.
+    let mut unknown = one(4, true);
+    unknown[0].1.remaining_capacity = u32::MAX;
+    if snap(off, unknown.clone()).battery_warning_level() != Level::Critical {
+        return TestResult::Fail("unknown capacity with the CRITICAL bit must read Critical");
+    }
+    unknown[0].1.status = BatteryStatus(BatteryStatus::DISCHARGING);
+    if snap(off, unknown).battery_warning_level() != Level::None {
+        return TestResult::Fail("unknown capacity without the CRITICAL bit must read no level");
+    }
+    // Several batteries fold into one composite: 50% + 4% is 27%.
+    let both = alloc::vec![
+        service_test_battery_at(50, false),
+        service_test_battery_at(4, true)
+    ];
+    if snap(off, both).battery_warning_level() != Level::None {
+        return TestResult::Fail("a 50% + 4% pair must read the 27% composite, no warning");
+    }
+    // A charging battery makes the composite charging.
+    let mut mixed = alloc::vec![
+        service_test_battery_at(3, true),
+        service_test_battery_at(3, true)
+    ];
+    mixed[1].1.status = BatteryStatus(BatteryStatus::CHARGING);
+    if snap(off, mixed).battery_warning_level() != Level::None {
+        return TestResult::Fail("a charging second battery must make the composite charging");
+    }
+    // Recovery needs positive evidence: AC online or above 20%.
+    if !snap(None, one(30, false)).has_recovered_from_low_battery() {
+        return TestResult::Fail("a battery above 20% must count as recovered");
+    }
+    if snap(None, one(10, false)).has_recovered_from_low_battery()
+        || snap(None, alloc::vec::Vec::new()).has_recovered_from_low_battery()
+    {
+        return TestResult::Fail("an unknown AC read at 10% must not count as recovered");
+    }
+    if !snap(Some(AcAdapterState::Online), one(3, true)).has_recovered_from_low_battery() {
+        return TestResult::Fail("AC online must count as recovered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/laptop_state",
+    smoke_laptop_state_warning_level_follows_upower
+);
+
 fn smoke_laptop_state_any_temp_above_fuses_cpu_and_gpu() -> TestResult {
     use crate::laptop_state::LaptopStateSnapshot;
     // Both sensors below threshold.
@@ -4313,15 +4426,33 @@ kernel_test_in!("power/orderly", smoke_orderly_sync_report_is_honest);
 
 // ── Power service (event → policy → action) ─────────────────────────
 
+/// A discharging test battery: `critical` reads 4% with the `_BST`
+/// CRITICAL bit set (UPower's Critical level), otherwise 50%.
 fn service_test_battery(
     critical: bool,
 ) -> (
     narf_acpi::battery::BatteryInfo,
     narf_acpi::battery::BatteryState,
 ) {
+    if critical {
+        service_test_battery_at(4, true)
+    } else {
+        service_test_battery_at(50, false)
+    }
+}
+
+/// A discharging mWh test battery at `pct` percent of a 100 mWh last
+/// full charge, with the `_BST` CRITICAL bit set iff `critical_bit`.
+fn service_test_battery_at(
+    pct: u32,
+    critical_bit: bool,
+) -> (
+    narf_acpi::battery::BatteryInfo,
+    narf_acpi::battery::BatteryState,
+) {
     use narf_acpi::battery::{BatteryInfo, BatteryState, BatteryStatus, BatteryTech, PowerUnit};
     let mut bits = BatteryStatus::DISCHARGING;
-    if critical {
+    if critical_bit {
         bits |= BatteryStatus::CRITICAL;
     }
     (
@@ -4341,7 +4472,7 @@ fn service_test_battery(
         BatteryState {
             status: BatteryStatus(bits),
             present_rate: 1_000,
-            remaining_capacity: 50,
+            remaining_capacity: pct,
             present_voltage_mv: 12_000,
         },
     )
@@ -4713,14 +4844,19 @@ fn smoke_power_service_reads_extra_batteries() -> TestResult {
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_acpi::ac_adapter::AcAdapterState;
 
-    // A healthy primary battery plus a critical second one must be
-    // visible in the snapshot and fire the critical warning (#2760).
+    // The second battery must be visible in the snapshot and count
+    // toward the critical warning (#2760). Like UPower's composite
+    // device, the batteries are folded together: a primary at 6% (only
+    // Low on its own) plus a second at 2% is 4% overall, Critical.
     service::__reset_for_test();
     let cap = bootstrap_power_authority();
     let providers = StateProviders {
         ac_adapter: Some(Arc::new(|| Some(AcAdapterState::Offline))),
         battery: Some(Arc::new(|| {
-            alloc::vec![service_test_battery(false), service_test_battery(true)]
+            alloc::vec![
+                service_test_battery_at(6, false),
+                service_test_battery_at(2, true)
+            ]
         })),
         ..Default::default()
     };
@@ -4740,17 +4876,104 @@ fn smoke_power_service_reads_extra_batteries() -> TestResult {
         return TestResult::Fail("snapshot did not carry the extra battery");
     }
     if snap.battery_state.is_none_or(|s| s.is_critical()) {
-        return TestResult::Fail("primary battery must be the healthy one");
+        return TestResult::Fail("primary battery must be the non-critical one");
+    }
+    let primary_only = crate::laptop_state::LaptopStateSnapshot {
+        extra_batteries: alloc::vec::Vec::new(),
+        ..snap.clone()
+    };
+    if primary_only.is_running_low_on_battery() {
+        return TestResult::Fail("a 6% primary alone must not be critical");
     }
     if !snap.is_running_low_on_battery() {
-        return TestResult::Fail("a critical second battery must count as running low");
+        return TestResult::Fail("the second battery must count toward running low");
     }
     if warnings.load(Ordering::Acquire) != 1 {
-        return TestResult::Fail("critical second battery did not fire the warning hook");
+        return TestResult::Fail("the composite critical battery did not fire the warning hook");
     }
     TestResult::Pass
 }
 kernel_test_in!("power/service", smoke_power_service_reads_extra_batteries);
+
+fn smoke_power_service_critical_warning_debounces() -> TestResult {
+    use crate::bootstrap_power_authority;
+    use crate::service::{self, StateProviders};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+    use narf_acpi::ac_adapter::AcAdapterState;
+
+    // The warning fires once per critical-low episode: hovering at the
+    // 5% threshold (with the firmware CRITICAL bit following it) or an
+    // unknown AC read must not re-fire it; only AC online or a battery
+    // back above 20% re-arms it (#2762).
+    service::__reset_for_test();
+    let cap = bootstrap_power_authority();
+    const AC_OFFLINE: u8 = 0;
+    const AC_ONLINE: u8 = 1;
+    const AC_UNKNOWN: u8 = 2;
+    let pct = Arc::new(AtomicU32::new(4));
+    let ac = Arc::new(AtomicU8::new(AC_OFFLINE));
+    let (p, a) = (pct.clone(), ac.clone());
+    let providers = StateProviders {
+        ac_adapter: Some(Arc::new(move || match a.load(Ordering::Acquire) {
+            AC_OFFLINE => Some(AcAdapterState::Offline),
+            AC_ONLINE => Some(AcAdapterState::Online),
+            _ => None,
+        })),
+        battery: Some(Arc::new(move || {
+            let pct = p.load(Ordering::Acquire);
+            alloc::vec![service_test_battery_at(pct, pct <= 5)]
+        })),
+        ..Default::default()
+    };
+    if service::register_state_providers(&cap, providers).is_err() {
+        return TestResult::Fail("register_state_providers rejected the bootstrap cap");
+    }
+    let warnings = Arc::new(AtomicU64::new(0));
+    let w = warnings.clone();
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        w.fetch_add(1, Ordering::AcqRel);
+    });
+    if service::install_warning_hook(&cap, hook).is_err() {
+        return TestResult::Fail("install_warning_hook rejected the bootstrap cap");
+    }
+    let step = |percent: u32, ac_state: u8| {
+        pct.store(percent, Ordering::Release);
+        ac.store(ac_state, Ordering::Release);
+        let _ = service::snapshot();
+        warnings.load(Ordering::Acquire)
+    };
+
+    if step(4, AC_OFFLINE) != 1 {
+        return TestResult::Fail("a 4% battery on AC offline did not fire the warning");
+    }
+    // Hovering 4 -> 6 -> 5 -> 6 -> 4: the CRITICAL bit flaps, still one episode.
+    for percent in [6, 5, 6, 4] {
+        if step(percent, AC_OFFLINE) != 1 {
+            return TestResult::Fail("a battery hovering at 5% re-fired the warning");
+        }
+    }
+    // An unknown AC read in between proves nothing.
+    if step(4, AC_UNKNOWN) != 1 || step(4, AC_OFFLINE) != 1 {
+        return TestResult::Fail("an unknown AC read re-armed the warning");
+    }
+    // Back above 20% ends the episode; the next drop fires again.
+    if step(25, AC_OFFLINE) != 1 || step(4, AC_OFFLINE) != 2 {
+        return TestResult::Fail("recovery above 20% did not re-arm the warning");
+    }
+    // AC online ends the episode too.
+    if step(4, AC_ONLINE) != 2 || step(4, AC_OFFLINE) != 3 {
+        return TestResult::Fail("AC online did not re-arm the warning");
+    }
+    if service::stats().warnings_fired != 3 {
+        return TestResult::Fail("warnings_fired does not count the three episodes");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/service",
+    smoke_power_service_critical_warning_debounces
+);
 
 fn smoke_power_monitor_poll_feeds_lid_close_to_policy() -> TestResult {
     use crate::bootstrap_power_authority;
