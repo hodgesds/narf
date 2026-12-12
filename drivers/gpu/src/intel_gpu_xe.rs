@@ -1274,10 +1274,10 @@ impl XeFile {
         } else {
             None
         };
+        // xe_vm_bind_ioctl imposes no num_binds cap: the bind array is
+        // allocation-bound (read() fails ENOMEM) and each op is checked
+        // against the VA space below.
         let count = u32_at(&wire, 20) as usize;
-        if count > 4096 {
-            return Err(FsError::InvalidData);
-        }
         let vector = if count == 0 {
             alloc::vec::Vec::new()
         } else if count == 1 {
@@ -1286,6 +1286,9 @@ impl XeFile {
             read(user, u64_at(&wire, 24), count * 80)?
         };
         let mut binds = alloc::vec::Vec::new();
+        binds
+            .try_reserve_exact(count)
+            .map_err(|_| FsError::OutOfMemory)?;
         let pxp = pxp_of(info);
         for op in vector.chunks_exact(80) {
             let bind = Bind::read(op, &vm, gem, info.platform)?;

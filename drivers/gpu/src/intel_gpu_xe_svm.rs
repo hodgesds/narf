@@ -61,15 +61,15 @@
 //!   stay in system memory on Battlemage too, and a PREFETCH to VRAM or an
 //!   atomic fault collects system pages (`xe_svm_range_needs_migrate_to_vram`
 //!   is false without a pagemap).
-//! - **Budget.** Populated ranges count against the job tables' 4096 entries
-//!   and 512 MiB (`ResidentBatch::from_vm`); a fault past either is ENOMEM.
+//! - **Budget.** Populated ranges count against the job tables' 512 MiB
+//!   (`ResidentBatch::from_vm`); a fault past it is ENOMEM.
 //!   PREFETCH probes CPU holes page by page, so one mirror PREFETCH spans at
 //!   most 512 MiB.
 //! - **Admission.** A mirror bind with a compressed PAT index, or with
 //!   `DRM_XE_VM_BIND_FLAG_NULL`, is refused (Linux admits both). There is no
 //!   `DRM_IOCTL_XE_MADVISE`, so `MADVISE_AUTORESET` is admitted and has
 //!   nothing to reset.
-use super::{State, Vm, MAX_MAPPINGS, MAX_VA, USERPTR_PIN_ROUNDS};
+use super::{State, Vm, MAX_VA, USERPTR_PIN_ROUNDS};
 use crate::{
     intel_gpu_exec::VmMapping, intel_gpu_gem::GemObject, intel_gpu_gt::GtPlatform,
     intel_gpu_render::DeviceInfo,
@@ -734,10 +734,7 @@ fn fault_locked(
         }
         return Ok((range.start, range.end));
     }
-    let (bytes, entries) = budget(state, vm.scratch, ranges);
-    if entries == 0 {
-        return Err(FsError::OutOfMemory);
-    }
+    let bytes = budget(state, vm.scratch, ranges);
     // drm_gpusvm_range_chunk_size: the largest chunk around the fault inside
     // the mirror VMA that overlaps no range (a 4 KiB chunk always qualifies)
     // and whose pages the CPU maps.
@@ -770,9 +767,10 @@ fn fault_locked(
     Err(FsError::InvalidData)
 }
 
-/// The job tables' remaining bytes and entries (`ResidentBatch::from_vm`
-/// caps both) after the published mappings and every SVM range.
-fn budget(state: &State, scratch: bool, ranges: &[Range]) -> (u64, usize) {
+/// The job tables' remaining bytes (`ResidentBatch::from_vm` caps them)
+/// after the published mappings and every SVM range. There is no entry
+/// cap, as in Linux: ranges are VA- and allocation-bound.
+fn budget(state: &State, scratch: bool, ranges: &[Range]) -> u64 {
     let mapped = state
         .mappings
         .iter()
@@ -780,10 +778,7 @@ fn budget(state: &State, scratch: bool, ranges: &[Range]) -> (u64, usize) {
         .map(|m| m.length)
         .chain(ranges.iter().map(|range| range.end - range.start))
         .fold(0u64, u64::saturating_add);
-    (
-        TABLE_BYTES.saturating_sub(mapped),
-        MAX_MAPPINGS.saturating_sub(state.mappings.len() + ranges.len()),
-    )
+    TABLE_BYTES.saturating_sub(mapped)
 }
 
 /// GPU page-fault reports (`xe_guc_pagefault.c`, `xe_pagefault.c`), decoded

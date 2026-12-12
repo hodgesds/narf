@@ -34,7 +34,7 @@
 //! - A running job keeps the tables it was built with, as for every other
 //!   invalidation (see `intel_gpu_xe_svm`): Linux's TLB invalidation of the
 //!   zapped range has no running table to apply to.
-use super::{pat_entry, svm::MirrorVma, State, Vm, MAX_MAPPINGS, MAX_VA};
+use super::{pat_entry, svm::MirrorVma, State, Vm, MAX_VA};
 use crate::{intel_gpu_exec::VmMapping, intel_gpu_gt::GtPlatform, intel_gpu_uapi::u32_at};
 use alloc::vec::Vec;
 use narf_filesystem::FsError;
@@ -318,9 +318,6 @@ pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<(), 
         Advice::Pat(pat) => advise_mappings(&mut mappings, start, end, pat)?,
     };
     let changed = advise_mirrors(&mut mirrors, start, end, advice.advice)?;
-    if mappings.len() + mirrors.len() > MAX_MAPPINGS {
-        return Err(FsError::OutOfMemory);
-    }
     if mappings_changed {
         mappings.sort_unstable_by_key(|m| m.va);
         state.publish(mappings);

@@ -22,8 +22,6 @@ use narf_memory::frame::{alloc_frame, free_frame, PhysFrame};
 const PAGE: u64 = 4096;
 const HANDLE_BASE: u32 = 0x4000_0000;
 const MMAP_BASE: u64 = 0x1000_0000_0000;
-const MAX_OBJECTS: usize = 4096;
-const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const STORAGE_SYSTEM: u8 = 0;
 const STORAGE_VRAM_VISIBLE: u8 = 1;
 const STORAGE_VRAM_GPU_ONLY: u8 = 2;
@@ -303,7 +301,7 @@ impl GemObject {
     }
 
     pub(crate) fn private_system(size: u64) -> Result<Arc<Self>, FsError> {
-        if size == 0 || size & 4095 != 0 || size > MAX_FILE_BYTES {
+        if size == 0 || size & 4095 != 0 {
             return Err(FsError::InvalidData);
         }
         let mut object = Self::allocate(size, 0)?;
@@ -1749,22 +1747,17 @@ impl GemState {
     /// Called only under handles, so published↔pending transfer and every
     /// other writer use the same admission order. Object retirement can only
     /// reduce pending totals, and never takes handles in the inverse order.
-    fn capacity(&self, handles: &Handles, size: u64) -> bool {
-        let slot = self.pending_budget.lock();
-        let (count, bytes) = slot.as_ref().map_or((0, 0), |budget| {
-            let totals = budget.totals.lock();
-            (totals.count, totals.bytes)
-        });
-        handles
-            .objects
-            .len()
-            .checked_add(count)
-            .is_some_and(|n| n < MAX_OBJECTS)
-            && handles
-                .bytes
-                .checked_add(bytes)
-                .and_then(|n| n.checked_add(size))
-                .is_some_and(|n| n <= MAX_FILE_BYTES)
+    /// Linux i915/xe impose no per-open object-count or byte cap: GEM
+    /// create rounds the size, refuses zero, and otherwise fails only on
+    /// allocation or region exhaustion (`i915_gem_create`,
+    /// `xe_bo_create`). The bounds that remain here are the global
+    /// system-memory charge in [`charge`] (NARF allocates eagerly and
+    /// has no shrinker to reclaim it), the VRAM pool, and handle
+    /// exhaustion. Pending small-BAR publications keep their accounting
+    /// so publication transfers exactly once, but it no longer gates
+    /// admission.
+    fn capacity(&self, _handles: &Handles, _size: u64) -> bool {
+        true
     }
     fn charge_pending(&self, size: u64) -> Result<PendingCharge, FsError> {
         // Allocate prospective metadata before taking any IRQ-safe guard.
@@ -1775,19 +1768,6 @@ impl GemState {
             slot.get_or_insert_with(|| prospective.clone()).clone()
         };
         let mut totals = budget.totals.lock();
-        if handles
-            .objects
-            .len()
-            .checked_add(totals.count)
-            .is_none_or(|n| n >= MAX_OBJECTS)
-            || handles
-                .bytes
-                .checked_add(totals.bytes)
-                .and_then(|n| n.checked_add(size))
-                .is_none_or(|n| n > MAX_FILE_BYTES)
-        {
-            return Err(FsError::OutOfMemory);
-        }
         totals.count += 1;
         totals.bytes += size;
         drop(totals);
@@ -1855,7 +1835,7 @@ impl GemState {
             return Err(FsError::Unsupported);
         }
         let size = size.checked_add(PAGE - 1).ok_or(FsError::InvalidData)? & !(PAGE - 1);
-        if size == 0 || size > MAX_FILE_BYTES {
+        if size == 0 {
             return Err(FsError::InvalidData);
         }
         let mut handles = self.handles.lock();
@@ -1938,7 +1918,7 @@ impl GemState {
         {
             return Err(FsError::InvalidData);
         }
-        if (user_ptr | user_size) % PAGE != 0 || user_size == 0 || user_size > MAX_FILE_BYTES {
+        if (user_ptr | user_size) % PAGE != 0 || user_size == 0 {
             return Err(FsError::InvalidData);
         }
         let end = user_ptr.checked_add(user_size).ok_or(FsError::BadAddress)?;
@@ -2036,7 +2016,7 @@ impl GemState {
             .checked_add(pool.page_size() - 1)
             .ok_or(FsError::InvalidData)?
             & !(pool.page_size() - 1);
-        if size == 0 || size > MAX_FILE_BYTES {
+        if size == 0 {
             return Err(FsError::InvalidData);
         }
         {
@@ -2509,6 +2489,22 @@ mod tests {
         writer.signal(Ok(()));
         assert_eq!(alias.busy(), 0);
         assert_eq!(alias.write(0, &[7]), Ok(()));
+        // Linux parity: no 4096-object or 256 MiB-per-open cap. A fresh
+        // open admits past both counts; an object past the global
+        // system-memory charge fails ENOMEM, not EINVAL.
+        let many = GemState::new();
+        let mut handles = Vec::new();
+        for _ in 0..4097 {
+            handles.push(many.create(PAGE, |_, _| Ok(())).unwrap());
+        }
+        assert_eq!(handles.len(), 4097);
+        for handle in handles {
+            many.close(handle).unwrap();
+        }
+        assert_eq!(
+            many.create(1 << 40, |_, _| Ok(())),
+            Err(FsError::OutOfMemory)
+        );
         TestResult::Pass
     }
     kernel_test_in!(

@@ -21,7 +21,6 @@ use crate::intel_gpu_gtt::PteFormat;
 use crate::intel_gpu_ppgtt::{FramePtMemory, Ppgtt, PpgttError, WalkOutcome};
 use crate::intel_gpu_uapi::{self as abi, u32_at, u64_at};
 
-const MAX_OBJECTS: usize = 4096;
 const VA_SIZE: u64 = 1 << 48;
 const PAGE: u64 = 4096;
 
@@ -150,7 +149,6 @@ impl ExecRequest {
         // The VM's `vm->total`: 64 GiB on EHL/JSL, 48 bits elsewhere.
         let va_size = platform.map_or(VA_SIZE, GtPlatform::ppgtt_va_size);
         if self.objects.is_empty()
-            || self.objects.len() > MAX_OBJECTS
             || self.objects.iter().any(|entry| {
                 entry.va < PAGE
                     || entry.va % PAGE != 0
@@ -264,15 +262,16 @@ impl ExecWire {
             && (u32_at(&request, 28) != 0 || u64_at(&request, 32) != 0);
         // "UXA submitting garbage DR4, fixing up": 0xffffffff counts as 0.
         let dr4 = u32_at(&request, 24);
-        // check_buffer_count refuses no buffers (NARF bounds the list at
-        // MAX_OBJECTS beside it), then i915_gem_check_execbuffer's illegal
+        // check_buffer_count refuses no buffers and counts past INT_MAX
+        // (its LUT bound; otherwise the list is allocation-bound), then
+        // i915_gem_check_execbuffer's illegal
         // flags, cliprects, DR1/DR4 and batch alignment. NARF also refuses
         // here what it cannot execute: relocations, and on the synchronous
         // kernel path fences. rsvd1's upper half is ignored, as
         // i915_gem_context_lookup takes a u32, and rsvd2 is read only by
         // the fence flags.
         if count == 0
-            || count > MAX_OBJECTS
+            || count > i32::MAX as usize
             || flags & !supported != 0
             || flags & abi::EXEC_NO_RELOC == 0
             || cliprects
@@ -282,7 +281,13 @@ impl ExecWire {
         {
             return Err(FsError::InvalidData);
         }
-        let mut objects = vec![0; count * 56];
+        // kvmalloc_array's fallible allocation: a huge count is ENOMEM,
+        // never an allocation-failure panic.
+        let mut objects = Vec::new();
+        objects
+            .try_reserve_exact(count * 56)
+            .map_err(|_| FsError::OutOfMemory)?;
+        objects.resize(count * 56, 0);
         user.read(u64_at(&request, 0), &mut objects)?;
         if flags & abi::EXEC_SECURE != 0 {
             return Err(FsError::NoDevice);
@@ -436,10 +441,15 @@ impl ExecWire {
         }
         // Detect overlap without sorting the original residency order: batch
         // selection is defined by the first/last element of that original list.
-        let mut ranges: Vec<_> = objects
-            .iter()
-            .map(|entry| (entry.va, entry.va + entry.object.size()))
-            .collect();
+        let mut ranges = Vec::new();
+        ranges
+            .try_reserve_exact(objects.len())
+            .map_err(|_| FsError::OutOfMemory)?;
+        ranges.extend(
+            objects
+                .iter()
+                .map(|entry| (entry.va, entry.va + entry.object.size())),
+        );
         ranges.sort_unstable();
         if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
             return Err(FsError::InvalidData);
@@ -681,9 +691,6 @@ impl ResidentBatch {
             _ if platform.is_headless_integrated() => (PteFormat::Xe2, 2, 2),
             _ => return Err(FsError::NotImplemented),
         };
-        if mappings.len() > 4096 {
-            return Err(FsError::OutOfMemory);
-        }
         let mut bytes = 0u64;
         for m in mappings {
             if m.va % PAGE != 0
@@ -1397,6 +1404,31 @@ pub mod tests {
             if batch.format() != expected {
                 return TestResult::Fail("platform must select its PTE format");
             }
+        }
+        // Linux parity: no 4096-mapping cap on a job's tables. Null
+        // mappings on a scratch VM map no pages, so this pins admission
+        // past the old bound without allocating leaf tables per page.
+        let mappings: Vec<VmMapping> = (0..4097u64)
+            .map(|i| VmMapping {
+                object: None,
+                va: 0x10_0000 + i * PAGE,
+                offset: 0,
+                length: PAGE,
+                writable: false,
+                pat: 0,
+                dumpable: false,
+            })
+            .collect();
+        if ResidentBatch::from_vm(
+            GtPlatform::Integrated(crate::intel_gpu::Generation::MeteorLake),
+            &mappings,
+            None,
+            true,
+            None,
+        )
+        .is_err()
+        {
+            return TestResult::Fail("from_vm refused past 4096 mappings");
         }
         TestResult::Pass
     }

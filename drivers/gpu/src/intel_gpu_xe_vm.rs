@@ -39,7 +39,6 @@ pub(crate) use crate::intel_gpu_xe_usm as usm;
 pub(crate) mod madvise;
 
 static NEXT_VM: AtomicU64 = AtomicU64::new(1);
-pub(crate) const MAX_MAPPINGS: usize = 4096;
 pub(crate) const MAX_VA: u64 = 1 << 48;
 /// `read_begin`/`read_retry` rounds for one USERPTR collection. Linux
 /// `drm_gpusvm_get_pages` retries until `HMM_RANGE_DEFAULT_TIMEOUT` and then
@@ -827,9 +826,6 @@ impl State {
                     svm::carve(&mut mirrors, bind.address, end, Some(svm_mapping))?;
                 }
             }
-            if mappings.len() + mirrors.len() > MAX_MAPPINGS {
-                return Err(FsError::OutOfMemory);
-            }
         }
         mappings.sort_unstable_by_key(|m| m.va);
         mirrors.sort_unstable_by_key(|vma| vma.start);
@@ -875,7 +871,13 @@ pub(crate) fn read(
     address
         .checked_add(count as u64)
         .ok_or(FsError::BadAddress)?;
-    let mut wire = alloc::vec![0; count];
+    // kvmalloc_array's fallible allocation (xe_vm_bind_ioctl): a huge
+    // bind count is ENOMEM, never an allocation-failure panic. Linux
+    // imposes no num_binds cap; VA space and allocation bound it.
+    let mut wire = Vec::new();
+    wire.try_reserve_exact(count)
+        .map_err(|_| FsError::OutOfMemory)?;
+    wire.resize(count, 0);
     user.read(address, &mut wire)?;
     Ok(wire)
 }
@@ -977,6 +979,34 @@ mod tests {
         gem.close(handle).unwrap();
         let mapped = state.prepare(&[all], true).unwrap();
         assert!(mapped.is_empty());
+        // Linux parity: no 4096-mapping cap on a VM. Null mappings on a
+        // scratch VM count no bytes against the job budget.
+        let binds: Vec<Bind> = (0..4097u64)
+            .map(|i| Bind {
+                object: None,
+                address: 0x10_0000 + i * 4096,
+                length: 4096,
+                op: 0,
+                mapping: Some(VmMapping {
+                    dumpable: false,
+                    object: None,
+                    va: 0x10_0000 + i * 4096,
+                    offset: 0,
+                    length: 4096,
+                    writable: false,
+                    pat: 0,
+                }),
+                userptr: None,
+                mirror: None,
+                prefetch_region: 0,
+                mirror_vma: None,
+            })
+            .collect();
+        let fresh = State {
+            mappings: Vec::new(),
+            active: Vec::new(),
+        };
+        assert_eq!(fresh.prepare(&binds, true).unwrap().len(), 4097);
         assert!(weak.upgrade().is_some());
         drop(state);
         assert!(weak.upgrade().is_none());
