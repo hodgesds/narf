@@ -84,6 +84,11 @@ pub const RX_BUF_BYTES: usize = super::mtu::RX_BUF_BYTES;
 /// takes the 64-deep small cache instead of starving the 4-deep
 /// large cache.
 const TX_SMALL_BUF_BYTES: usize = super::mtu::TX_BUF_BYTES;
+/// Shortest frame the device transmits correctly (Linux
+/// `I40E_MIN_TX_LEN`, `i40e_txrx.h`): `i40e_lan_xmit_frame` pads
+/// anything shorter with `skb_put_padto` ("hardware can't handle
+/// really short frames, hardware padding works beyond this point").
+pub const MIN_TX_LEN: usize = 17;
 /// Number of maximum-sized TSO packets that can be in flight on one 64-entry
 /// ring: a 64 KiB packet consumes sixteen data descriptors plus, at most, one
 /// context descriptor, so three fit before the mandatory one-slot gap. Four
@@ -698,7 +703,9 @@ impl QueuePair {
     /// No waiting occurs under the queue lock. `mtu` is the programmed
     /// MTU, threaded into `TxPlan::parse` (issue #802): the parse
     /// caps non-TSO frames at the MTU (VLAN-aware) and TSO segments
-    /// at the MTU, so there is no second cap here.
+    /// at the MTU, so there is no second cap here. A frame shorter
+    /// than [`MIN_TX_LEN`] is zero-padded to it in the copy, as Linux
+    /// `i40e_lan_xmit_frame` does.
     ///
     /// # Safety
     /// `csr` must be this PF's mapped BAR0 with this queue enabled.
@@ -711,9 +718,12 @@ impl QueuePair {
     ) -> Result<(), I40eError> {
         let plan = super::offload::TxPlan::parse(frame, meta, mtu)?;
         self.reclaim()?;
+        // Bytes handed to the device: the frame, zero-padded to the
+        // hardware minimum.
+        let tx_len = frame.len().max(MIN_TX_LEN);
         // 4-KiB chunks stay within i40e's 16-KiB buffer limit and DMA read
         // boundary restrictions. The entire header is in the first chunk.
-        let count = frame.len().div_ceil(4096) + usize::from(plan.context.is_some());
+        let count = tx_len.div_ceil(4096) + usize::from(plan.context.is_some());
         let free = (self.tx_clean + RING_LEN - self.tx_next - 1) % RING_LEN;
         if count > free as usize {
             return Err(I40eError::TxRingFull);
@@ -732,8 +742,10 @@ impl QueuePair {
                 TxCache::Large,
             )
         };
-        debug_assert!(buffer.len() >= frame.len());
+        debug_assert!(buffer.len() >= tx_len);
         buffer.as_mut_slice()[..frame.len()].copy_from_slice(frame);
+        // Cache buffers are reused: pad with zeros, not an earlier frame.
+        buffer.as_mut_slice()[frame.len()..tx_len].fill(0);
         plan.prepare(&mut buffer.as_mut_slice()[..frame.len()]);
         let mut slot = self.tx_next;
         if let Some((word0, word1)) = plan.context {
@@ -741,9 +753,9 @@ impl QueuePair {
             slot = (slot + 1) % RING_LEN;
         }
         let mut offset = 0;
-        while offset < frame.len() {
-            let len = (frame.len() - offset).min(4096);
-            let last = offset + len == frame.len();
+        while offset < tx_len {
+            let len = (tx_len - offset).min(4096);
+            let last = offset + len == tx_len;
             let command = plan.command
                 | TX_DESC_CMD_ICRC
                 | if last {
@@ -777,6 +789,9 @@ impl QueuePair {
     /// copy. On a ring-full (or pre-DMA error) the buffer is handed back in the
     /// `Err` so the caller can retry without losing it; on success ownership
     /// transfers to the ring. `mtu` is the programmed MTU (see `submit`).
+    /// A frame shorter than [`MIN_TX_LEN`] goes through `submit`'s
+    /// zero-padded copy instead (the caller's buffer need not have room
+    /// for the pad); on success its buffer is released at once.
     ///
     /// # Safety
     /// `csr` must be this PF's mapped BAR0 with this queue enabled.
@@ -791,6 +806,12 @@ impl QueuePair {
     ) -> Result<(), (I40eError, DmaBuffer)> {
         if offset + len > buffer.len() {
             return Err((I40eError::FrameTooLong, buffer));
+        }
+        if len < MIN_TX_LEN {
+            let mut short = [0u8; MIN_TX_LEN];
+            short[..len].copy_from_slice(&buffer.as_slice()[offset..offset + len]);
+            // SAFETY: forwarded from caller.
+            return unsafe { self.submit(csr, &short[..len], meta, mtu) }.map_err(|e| (e, buffer));
         }
         let plan = match super::offload::TxPlan::parse(
             &buffer.as_slice()[offset..offset + len],
@@ -1314,6 +1335,68 @@ pub(super) mod runtime_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/i40e", smoke_i40e_submit_frame_zero_copy);
+
+    /// Frames shorter than `I40E_MIN_TX_LEN` (17) are zero-padded to
+    /// it, on the copy path and on the zero-copy path (Linux
+    /// `i40e_lan_xmit_frame` -> `skb_put_padto`).
+    fn smoke_i40e_tx_pads_short_frames() -> TestResult {
+        let (_memory, csr) = fake_csr();
+        let mut queue = QueuePair::alloc(0).unwrap();
+        let bsz =
+            |queue: &QueuePair, slot: u16| (descriptor(queue, slot).1 >> 34 & 0x3fff) as usize;
+        // Dirty the LIFO cache's head buffer with a full-size frame.
+        // SAFETY: test-owned simulated queue.
+        unsafe {
+            queue
+                .submit(&csr, &[0xFF; 64], TxMeta::plain(), 1500)
+                .unwrap()
+        };
+        complete(&queue, 1);
+        queue.reclaim().unwrap();
+        // Copy path: 14 bytes go out as 17, the pad zeroed.
+        // SAFETY: test-owned simulated queue.
+        unsafe {
+            queue
+                .submit(&csr, &[0x11; 14], TxMeta::plain(), 1500)
+                .unwrap()
+        };
+        if bsz(&queue, 1) != MIN_TX_LEN {
+            return TestResult::Fail("short copy-path frame not padded to 17 bytes");
+        }
+        match &queue.tx_bufs[1] {
+            Some(b)
+                if b.buf.as_slice()[..14] == [0x11; 14] && b.buf.as_slice()[14..17] == [0; 3] => {}
+            _ => return TestResult::Fail("short copy-path frame pad not zeroed"),
+        }
+        // Zero-copy path: a 15-byte frame in a 15-byte buffer.
+        let mut own = alloc_coherent(15, DomainId::DRIVER_0).unwrap();
+        own.as_mut_slice()[..15].fill(0x22);
+        let own_phys = own.dma_addr().raw();
+        // SAFETY: test-owned simulated queue.
+        if unsafe { queue.submit_frame(&csr, own, 0, 15, TxMeta::plain(), 1500) }.is_err() {
+            return TestResult::Fail("short zero-copy frame rejected");
+        }
+        if bsz(&queue, 2) != MIN_TX_LEN || descriptor(&queue, 2).0 == own_phys {
+            return TestResult::Fail("short zero-copy frame not sent from a padded copy");
+        }
+        match &queue.tx_bufs[2] {
+            Some(b)
+                if b.buf.as_slice()[..15] == [0x22; 15] && b.buf.as_slice()[15..17] == [0; 2] => {}
+            _ => return TestResult::Fail("short zero-copy frame pad not zeroed"),
+        }
+        // A 17-byte frame and anything longer go out unpadded.
+        // SAFETY: test-owned simulated queue.
+        unsafe {
+            queue
+                .submit(&csr, &[0x33; 18], TxMeta::plain(), 1500)
+                .unwrap()
+        };
+        if bsz(&queue, 3) != 18 {
+            return TestResult::Fail("frame above the minimum was resized");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/i40e", smoke_i40e_tx_pads_short_frames);
 
     fn smoke_i40e_rx_fragment_discard_and_metadata() -> TestResult {
         let (_memory, csr) = fake_csr();

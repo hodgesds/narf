@@ -572,34 +572,49 @@ fn smoke_bus_acpi_notify_dispatch() -> TestResult {
 
     let _ = acpi_notify::dispatch_notify(NotifyEvent {
         acpi_handle: 0x4242,
-        kind: NotifyKind::Thermal,
+        kind: NotifyKind::InfoChange,
     });
-    let mut thermal_hits: u32 = 0;
+    let mut info_hits: u32 = 0;
     if let Ok(Some((_seq, ev))) = sub.try_next() {
-        if matches!(ev.kind, NotifyKind::Thermal) {
-            thermal_hits += 1;
+        if matches!(ev.kind, NotifyKind::InfoChange) {
+            info_hits += 1;
         }
     }
-    if thermal_hits != 1 {
-        return TestResult::Fail("Thermal notify did not reach subscriber");
+    if info_hits != 1 {
+        return TestResult::Fail("info-change notify did not reach subscriber");
     }
 
     let _ = acpi_notify::dispatch_notify(NotifyEvent {
         acpi_handle: 0x4242,
-        kind: NotifyKind::PowerSource,
+        kind: NotifyKind::StatusChange,
     });
-    let mut non_thermal_seen = false;
+    let mut status_seen = false;
     if let Ok(Some((_seq, ev))) = sub.try_next() {
-        if matches!(ev.kind, NotifyKind::PowerSource) {
-            non_thermal_seen = true;
+        if matches!(ev.kind, NotifyKind::StatusChange) {
+            status_seen = true;
         }
     }
-    if !non_thermal_seen {
-        return TestResult::Fail("non-thermal notify did not arrive");
+    if !status_seen {
+        return TestResult::Fail("status-change notify did not arrive");
     }
 
-    if NotifyKind::from_raw(0x82) != NotifyKind::Thermal {
-        return TestResult::Fail("NotifyKind::from_raw broke on 0x82");
+    // #2724: 0x80-0xFF are device-specific (ACPI 6.5 §5.6.6). 0x80 is
+    // a status change on any device (a battery's `_BST` as much as an
+    // AC adapter's `_PSR`), never an "AC plug/unplug" by itself, and
+    // 0x82 has no class-independent meaning, so it stays raw.
+    if NotifyKind::from_raw(0x80) != NotifyKind::StatusChange {
+        return TestResult::Fail("0x80 must classify as a device status change");
+    }
+    if NotifyKind::from_raw(0x81) != NotifyKind::InfoChange {
+        return TestResult::Fail("0x81 must classify as a device information change");
+    }
+    if NotifyKind::from_raw(0x82) != NotifyKind::Device(0x82) {
+        return TestResult::Fail("0x82 must stay a raw device-specific code");
+    }
+    for code in 0..=u8::MAX {
+        if NotifyKind::from_raw(code).raw() != code {
+            return TestResult::Fail("NotifyKind::from_raw/raw round-trip broken");
+        }
     }
     if NotifyKind::Device(0x77).raw() != 0x77 {
         return TestResult::Fail("NotifyKind::Device round-trip broken");

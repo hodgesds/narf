@@ -359,3 +359,67 @@ kernel_test_in!(
     "drivers/wireless/ath9k/descriptor",
     smoke_ath9k_two_chain_descriptor_chain_selection
 );
+
+fn smoke_ath9k_monitor_capture_decode() -> TestResult {
+    // One descriptor per frame class the promiscuous filter admits:
+    // beacon, probe request, ACK (control), other-BSS multicast data,
+    // QoS data (DMA pad removed), protected key-miss ciphertext.
+    let mut beacon = vec![0x5a; 60];
+    beacon[..2].copy_from_slice(&[0x80, 0]);
+    beacon[4..10].copy_from_slice(&[0xff; 6]);
+    beacon[10..16].copy_from_slice(&[2, 9, 9, 9, 9, 9]);
+    beacon[16..22].copy_from_slice(&[2, 9, 9, 9, 9, 9]);
+    let mut probe = vec![0x11; 40];
+    probe[..2].copy_from_slice(&[0x40, 0]);
+    probe[4..10].copy_from_slice(&[0xff; 6]);
+    let ack: Vec<u8> = vec![0xd4, 0, 0, 0, 2, 9, 9, 9, 9, 9];
+    let mut multicast = frame(80, true);
+    multicast[16..22].copy_from_slice(&[2, 8, 8, 8, 8, 8]);
+    let mut qos = vec![0x33; 60];
+    qos[..2].copy_from_slice(&[0x88, 0x02]);
+    qos[4..10].copy_from_slice(&[2, 7, 7, 7, 7, 7]);
+    let mut qos_dma = qos[..26].to_vec();
+    qos_dma.extend_from_slice(&[0, 0]);
+    qos_dma.extend_from_slice(&qos[26..]);
+    let mut protected = frame(100, false);
+    protected[1] = 0x42;
+    let cases: [(Vec<u8>, Vec<u8>, u32); 6] = [
+        (beacon.clone(), beacon, 3),
+        (probe.clone(), probe, 3),
+        (ack.clone(), ack, 3),
+        (multicast.clone(), multicast, 3 | (1 << 17) | (1 << 29)),
+        (qos_dma, qos, 3),
+        (protected.clone(), protected[..96].to_vec(), 0x8000_0001),
+    ];
+    for (dma, expected, status) in cases {
+        let mut payload = dma.clone();
+        if status != 0x8000_0001 {
+            payload.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        }
+        let mut words = match receive_descriptor(0x8000, 0) {
+            Ok(words) => words,
+            Err(_) => return TestResult::Fail("monitor RX descriptor"),
+        };
+        words[4] = 0x1b << 24;
+        words[5] = payload.len() as u32;
+        words[8] = 0xd8 << 24;
+        words[RX_DONE] = status;
+        match receive_monitor(&words, &payload) {
+            Ok(Some(mpdu)) if mpdu.bytes() == expected && mpdu.rssi == -40 => {}
+            _ => return TestResult::Fail("monitor capture changed or lost a raw frame"),
+        }
+        // FCS/PHY/MIC/decrypt errors are never captured.
+        for error in [4, 8, 0x10, 0x20, 0x40] {
+            let mut bad = words;
+            bad[RX_DONE] = 1 | error;
+            if !matches!(receive_monitor(&bad, &payload), Ok(None)) {
+                return TestResult::Fail("monitor captured an error frame");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/descriptor",
+    smoke_ath9k_monitor_capture_decode
+);

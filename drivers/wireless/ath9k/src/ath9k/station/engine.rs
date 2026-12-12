@@ -79,6 +79,7 @@ pub(in crate::ath9k) trait Engine {
     fn pair_delivery(&mut self) -> Result<Option<PairDelivery>, Error>;
     fn delivery(&mut self) -> Result<Option<Delivery>, Error>;
     fn receive(&mut self) -> Result<ReceiveStep, Error>;
+    fn set_monitor_filter(&mut self, monitor: bool) -> Result<(), Error>;
     fn enable_interrupts(&mut self) -> Result<bool, Error>;
     fn long_calibration(&mut self) -> Result<Option<i32>, Error>;
     /// One periodic MCI coexistence poll (`ar9003_mci_check_bt`); a
@@ -238,6 +239,9 @@ impl<P: Port> Engine for Packet<P> {
     }
     fn receive(&mut self) -> Result<ReceiveStep, Error> {
         Packet::receive(self)
+    }
+    fn set_monitor_filter(&mut self, monitor: bool) -> Result<(), Error> {
+        Packet::set_monitor_filter(self, monitor)
     }
     fn enable_interrupts(&mut self) -> Result<bool, Error> {
         Packet::enable_interrupts(self)
@@ -452,6 +456,9 @@ impl<P: Port> Engine for Dispatch<P> {
     }
     fn receive(&mut self) -> Result<ReceiveStep, Error> {
         dispatch!(self.receive())
+    }
+    fn set_monitor_filter(&mut self, monitor: bool) -> Result<(), Error> {
+        dispatch!(self.set_monitor_filter(monitor))
     }
     fn enable_interrupts(&mut self) -> Result<bool, Error> {
         dispatch!(self.enable_interrupts())

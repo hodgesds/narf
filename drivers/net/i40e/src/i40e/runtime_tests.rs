@@ -678,3 +678,125 @@ fn smoke_i40e_link_sample_media() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/i40e", smoke_i40e_link_sample_media);
+
+/// Drive `recovery` (a `recovery_pump`) and the firmware model until
+/// `device` publishes hardware generation `generation`.
+fn recover_to<F: Future>(
+    device: &I40eNic,
+    generation: u64,
+    recovery: &mut core::pin::Pin<&mut F>,
+    cx: &mut Context<'_>,
+) -> bool {
+    narf_scheduler::responsive_spin_until(
+        || {
+            pump();
+            let _ = recovery.as_mut().poll(cx);
+            device.recovery_status().generation == generation
+        },
+        narf_time::Deadline::after_ms(1000),
+    )
+}
+
+/// A resume whose queue re-enable fails (here: a fatal cause latched
+/// in ICR0) must fail the PF into recovery, and the rebuilt
+/// generation must come back unsuspended: before the fix the
+/// interface gate opened while `Hardware::suspended` stayed set, so
+/// the pumps idled forever and TX reported `DeviceFailed`. A
+/// generation rebuilt while the interface is still suspended stays
+/// gated by the interface until it resumes.
+fn smoke_i40e_failed_resume_recovers_unsuspended() -> TestResult {
+    let mut fixture = Fixture::new(4, I40E_DEV_SFP_XL710);
+    if fixture
+        .hardware
+        .as_mut()
+        .unwrap()
+        .initialize(false)
+        .is_err()
+    {
+        return TestResult::Fail("model PF initialization failed");
+    }
+    let csr = fixture.hardware.as_ref().unwrap().csr;
+    let (rx_prod, rx_cons) = channel();
+    let (tx_prod, _tx_cons) = channel();
+    let device = Arc::new(I40eNic::new(
+        fixture.hardware.take().unwrap(),
+        rx_cons,
+        tx_prod,
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut recovery = pin!(recovery_pump(device.clone()));
+    let packet = crate::i40e::tests::tcp_packet(false, 10);
+
+    // 1. Suspend, then resume into a fatal cause: resume_plan fails.
+    if device.suspend().is_err() {
+        return TestResult::Fail("model PF suspend failed");
+    }
+    // SAFETY: fixture-owned MMIO; ICR0 is in the CSR window.
+    unsafe {
+        csr.write32(irq::REG_PFINT_ICR0, interrupts::FATAL);
+    }
+    if device.resume().is_ok() {
+        return TestResult::Fail("resume over a fatal cause reported success");
+    }
+    {
+        let (hw, _) = device.lease().unwrap();
+        if !hw.irq().failed() {
+            return TestResult::Fail("failed resume did not fail the PF into recovery");
+        }
+    }
+    if !recover_to(&device, 1, &mut recovery, &mut cx) {
+        return TestResult::Fail("failed resume was not recovered");
+    }
+    {
+        let (hw, _) = device.lease().unwrap();
+        if hw.suspended() {
+            return TestResult::Fail("recovered generation stayed suspended");
+        }
+    }
+    if device.transmit(&packet).is_err() {
+        return TestResult::Fail("TX did not resume after the recovered resume");
+    }
+
+    // 2. Rebuild while the interface is suspended: the generation is
+    // live, but the interface gate keeps the queue pump idle until
+    // resume, which then succeeds.
+    if device.suspend().is_err() {
+        return TestResult::Fail("model PF second suspend failed");
+    }
+    device.lease().unwrap().0.irq().fail();
+    if !recover_to(&device, 2, &mut recovery, &mut cx) {
+        return TestResult::Fail("rebuild during suspend did not complete");
+    }
+    let delivery = Arc::new(IrqSafeSpinLock::new(rx_prod));
+    let mut consumer = device.rx_ipc_ring.lock().take().unwrap();
+    let mut worker = Box::pin(queue_pump(device.clone(), 0, delivery));
+    {
+        let (hw, _) = device.lease().unwrap();
+        if hw.suspended() {
+            return TestResult::Fail("rebuilt generation kept the suspend gate");
+        }
+        ring::runtime_tests::inject_rx(&hw.queues[0].lock(), &packet);
+    }
+    let _ = worker.as_mut().poll(&mut cx);
+    if !matches!(consumer.try_recv(), Ok(None)) {
+        return TestResult::Fail("queue pump delivered while the interface is suspended");
+    }
+    if device.resume().is_err() {
+        return TestResult::Fail("resume after a rebuild during suspend failed");
+    }
+    let delivered = narf_scheduler::responsive_spin_until(
+        || {
+            let _ = worker.as_mut().poll(&mut cx);
+            matches!(consumer.try_recv(), Ok(Some(_)))
+        },
+        narf_time::Deadline::after_ms(1000),
+    );
+    if !delivered {
+        return TestResult::Fail("queue pump did not deliver after resume");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/i40e",
+    smoke_i40e_failed_resume_recovers_unsuspended
+);

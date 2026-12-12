@@ -1212,6 +1212,68 @@ kernel_test_in!(
     smoke_virtio_net_rx_csum_hash_report_header
 );
 
+/// GUEST_CSUM `NEEDS_CSUM` frames (partial checksum, as tap sends for
+/// host-local / VM-to-VM traffic) are completed in software and
+/// delivered — Linux turns them into `CHECKSUM_PARTIAL` — instead of
+/// being dropped as unverified. The completed TCP checksum must verify
+/// against the pseudo-header; out-of-bounds `csum_start`/`csum_offset`
+/// drop, as `virtio_net_hdr_to_skb` rejects them.
+fn smoke_virtio_net_rx_needs_csum_completed() -> TestResult {
+    use crate::net_pci::{rx_csum_accept, VIRTIO_NET_HDR_F_NEEDS_CSUM};
+    use narf_net::pkt_tcp::{ipv4_pseudo_checksum, ipv4_tcp_pseudo_seed};
+
+    const SRC: [u8; 4] = [192, 0, 2, 10];
+    const DST: [u8; 4] = [198, 51, 100, 20];
+    // eth 14 + ip 20 + tcp 20 + 3 payload bytes (odd length exercises
+    // the trailing-byte pad of the one's-complement sum).
+    const FRAME: usize = 57;
+    const TCP: usize = 34;
+    let mut tcp4 = [0u8; FRAME];
+    virtio_test_ipv4_tcp_frame(&mut tcp4);
+    tcp4[FRAME - 3..].copy_from_slice(&[0xde, 0xad, 0xbe]);
+    // Partial checksum as the host leaves it: the folded pseudo-header
+    // sum in the TCP checksum field (`~tcp_v4_check(len, saddr, daddr, 0)`).
+    let seed = ipv4_tcp_pseudo_seed(SRC, DST, (FRAME - TCP) as u16);
+    tcp4[TCP + 16..TCP + 18].copy_from_slice(&seed.to_be_bytes());
+
+    for hdr_len in [12usize, 20] {
+        let build = |start: u16, offset: u16| {
+            let mut buf = [0u8; 20 + FRAME];
+            buf[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+            buf[6..8].copy_from_slice(&start.to_le_bytes());
+            buf[8..10].copy_from_slice(&offset.to_le_bytes());
+            buf[hdr_len..hdr_len + FRAME].copy_from_slice(&tcp4);
+            buf
+        };
+        let mut buf = build(TCP as u16, 16);
+        if !rx_csum_accept(&mut buf, hdr_len, FRAME as u32) {
+            return TestResult::Fail("NEEDS_CSUM TCPv4 dropped");
+        }
+        let segment = &buf[hdr_len + TCP..hdr_len + FRAME];
+        if ipv4_pseudo_checksum(SRC, DST, segment) != 0 {
+            return TestResult::Fail("completed TCP checksum does not verify");
+        }
+        if buf[hdr_len..hdr_len + TCP] != tcp4[..TCP] || segment[18..] != tcp4[TCP + 18..] {
+            return TestResult::Fail("completion touched bytes outside the checksum field");
+        }
+        // Checksum field past the end of the frame.
+        let mut buf = build(TCP as u16, (FRAME - TCP - 1) as u16);
+        if rx_csum_accept(&mut buf, hdr_len, FRAME as u32) {
+            return TestResult::Fail("NEEDS_CSUM with field past the frame delivered");
+        }
+        // csum_start inside the L2/L3 headers.
+        let mut buf = build(12, 16);
+        if rx_csum_accept(&mut buf, hdr_len, FRAME as u32) {
+            return TestResult::Fail("NEEDS_CSUM with csum_start in the headers delivered");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/net-pci",
+    smoke_virtio_net_rx_needs_csum_completed
+);
+
 fn smoke_virtio_net_pci_tx() -> TestResult {
     use crate::net_pci;
     use narf_bus::driver_match::__reset_for_test;
@@ -1239,13 +1301,14 @@ fn smoke_virtio_net_pci_tx() -> TestResult {
     }
     // Build a synthetic 64-byte frame in a fresh DMA buffer and
     // hand it to tx_dma. Fire-and-forget tx_dma takes the buffer BY
-    // VALUE and writes the 12-byte virtio-net header at offset 0, so
-    // the frame body lives at offset 12.
+    // VALUE and writes the virtio-net header at offset 0 (12 bytes,
+    // 20 with HASH_REPORT), so the frame body lives after it.
+    let h = net_pci::with_controller(|c| c.tx_hdr_len()).unwrap_or(12);
     let mut tx_buf =
         narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0).expect("alloc tx scratch");
     {
         let slice = tx_buf.as_mut_slice();
-        for (i, b) in slice[12 + 14..12 + 64].iter_mut().enumerate() {
+        for (i, b) in slice[h + 14..h + 64].iter_mut().enumerate() {
             *b = ((i + 14) as u8).wrapping_mul(0x3D);
         }
     }
@@ -1289,40 +1352,41 @@ fn smoke_virtio_net_pci_rx_arp() -> TestResult {
     let mut tx_dma =
         narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0).expect("alloc arp scratch");
     {
-        // Frame body lives at offset H=12 (tx_dma writes the 12-byte
-        // virtio-net header at offset 0 and takes the buffer by value).
-        const H: usize = 12;
+        // Frame body lives at offset h (tx_dma writes the virtio-net
+        // header at offset 0 — 12 bytes, 20 with HASH_REPORT — and
+        // takes the buffer by value).
+        let h = net_pci::with_controller(|c| c.tx_hdr_len()).unwrap_or(12);
         let f = tx_dma.as_mut_slice();
-        for b in f[H..H + 6].iter_mut() {
+        for b in f[h..h + 6].iter_mut() {
             *b = 0xFF;
         }
-        f[H + 6] = 0x52;
-        f[H + 7] = 0x54;
-        f[H + 8] = 0x00;
-        f[H + 9] = 0x12;
-        f[H + 10] = 0x34;
-        f[H + 11] = 0x57;
-        f[H + 12] = 0x08;
-        f[H + 13] = 0x06;
-        f[H + 14] = 0x00;
-        f[H + 15] = 0x01;
-        f[H + 16] = 0x08;
-        f[H + 17] = 0x00;
-        f[H + 18] = 6;
-        f[H + 19] = 4;
-        f[H + 20] = 0x00;
-        f[H + 21] = 0x01;
+        f[h + 6] = 0x52;
+        f[h + 7] = 0x54;
+        f[h + 8] = 0x00;
+        f[h + 9] = 0x12;
+        f[h + 10] = 0x34;
+        f[h + 11] = 0x57;
+        f[h + 12] = 0x08;
+        f[h + 13] = 0x06;
+        f[h + 14] = 0x00;
+        f[h + 15] = 0x01;
+        f[h + 16] = 0x08;
+        f[h + 17] = 0x00;
+        f[h + 18] = 6;
+        f[h + 19] = 4;
+        f[h + 20] = 0x00;
+        f[h + 21] = 0x01;
         for i in 0..6 {
-            f[H + 22 + i] = f[H + 6 + i];
+            f[h + 22 + i] = f[h + 6 + i];
         }
-        f[H + 28] = 10;
-        f[H + 29] = 0;
-        f[H + 30] = 2;
-        f[H + 31] = 15;
-        f[H + 38] = 10;
-        f[H + 39] = 0;
-        f[H + 40] = 2;
-        f[H + 41] = 2;
+        f[h + 28] = 10;
+        f[h + 29] = 0;
+        f[h + 30] = 2;
+        f[h + 31] = 15;
+        f[h + 38] = 10;
+        f[h + 39] = 0;
+        f[h + 40] = 2;
+        f[h + 41] = 2;
     }
     if !net_pci::with_controller(|c| c.tx_dma(tx_dma, 42))
         .map(|r| r.is_ok())
@@ -1830,12 +1894,14 @@ fn smoke_virtio_net_pci_mq_pairs_consistent() -> TestResult {
         return TestResult::Fail("primary-pair queue sizes zero");
     }
     // tx_dma_on(0) should accept a small frame even with MQ active.
-    // Frame body at offset 12 (tx_dma_on writes the 12-byte header).
+    // Frame body after the virtio-net header tx_dma_on writes (12
+    // bytes, 20 with HASH_REPORT).
+    let h = net_pci::with_controller(|c| c.tx_hdr_len()).unwrap_or(12);
     let mut buf =
         narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0).expect("alloc tx scratch");
     {
         let s = buf.as_mut_slice();
-        for (i, b) in s[12..12 + 64].iter_mut().enumerate() {
+        for (i, b) in s[h..h + 64].iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(0x17);
         }
     }

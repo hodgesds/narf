@@ -68,6 +68,21 @@ pub const ADV_RXD_STAT_PIF: u32 = 0x80;
 
 /// Advanced RX descriptor error bits (write-back `status_error`,
 /// high 12 bits, mask `0xfff00000`). Linux `ixgbe_type.h:2408-2426`.
+/// CRC error.
+pub const ADV_RXD_ERR_CE: u32 = 0x01000000;
+/// Length error.
+pub const ADV_RXD_ERR_LE: u32 = 0x02000000;
+/// Packet error (on 82599 also the IPsec invalid-protocol code).
+pub const ADV_RXD_ERR_PE: u32 = 0x08000000;
+/// Oversize error (on 82599 also the IPsec invalid-length code).
+pub const ADV_RXD_ERR_OSE: u32 = 0x10000000;
+/// Undersize error.
+pub const ADV_RXD_ERR_USE: u32 = 0x20000000;
+/// Errors that make the frame itself bad (Linux
+/// `IXGBE_RXDADV_ERR_FRAME_ERR_MASK`, `ixgbe_type.h:2520`): such a
+/// frame is dropped, not handed to the stack (`ixgbe_cleanup_headers`).
+pub const ADV_RXD_ERR_FRAME_ERR_MASK: u32 =
+    ADV_RXD_ERR_CE | ADV_RXD_ERR_LE | ADV_RXD_ERR_PE | ADV_RXD_ERR_OSE | ADV_RXD_ERR_USE;
 /// TCP/UDP checksum error.
 pub const ADV_RXD_ERR_TCPE: u32 = 0x40000000;
 /// IP header checksum error.
@@ -156,9 +171,9 @@ impl AdvRxDescWb {
     }
 
     /// End of packet: this descriptor holds the frame's tail.
-    /// (The driver uses single-descriptor frames only, so every
-    /// completed descriptor it consumes is also an EOP one; the
-    /// bit is exposed for the fixture, not branched on.)
+    /// The driver delivers single-descriptor frames only: a
+    /// descriptor without EOP starts a chain the RX paths drop
+    /// through its EOP descriptor (see [`rx_accept`]).
     pub const fn is_eop(&self) -> bool {
         self.status_error & ADV_RXD_STAT_EOP != 0
     }
@@ -191,4 +206,25 @@ impl AdvRxDescWb {
             ..Default::default()
         }
     }
+}
+
+/// Whether a completed descriptor holds a frame to deliver, given
+/// the queue's chain-discard state (Linux `ixgbe_is_non_eop` +
+/// `ixgbe_cleanup_headers`, for a driver that receives each frame
+/// into one buffer and never chains). A descriptor without EOP is
+/// part of a frame that spilled past its buffer: it and every
+/// descriptor up to and including the chain's EOP are dropped
+/// (`discarding` carries that across calls, as e1000's
+/// `discarding` does). An EOP frame carrying a frame error (CRC,
+/// length, packet, oversize, undersize) is dropped as well. Every
+/// dropped descriptor is still consumed and re-armed by the caller.
+pub fn rx_accept(discarding: &mut bool, status_error: u32) -> bool {
+    if status_error & ADV_RXD_STAT_EOP == 0 {
+        *discarding = true;
+        return false;
+    }
+    if core::mem::replace(discarding, false) {
+        return false;
+    }
+    status_error & ADV_RXD_ERR_FRAME_ERR_MASK == 0
 }

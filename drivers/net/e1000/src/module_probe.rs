@@ -45,6 +45,8 @@ const E1000_TDT: u64 = 0x3818;
 const E1000_RAL0: u64 = 0x5400;
 const E1000_RAH0: u64 = 0x5404;
 
+const RAH_AV: u32 = 1 << 31;
+
 const CTRL_SLU: u32 = 1 << 6;
 const CTRL_RST: u32 = 1 << 26;
 const TCTL_EN: u32 = 1 << 1;
@@ -81,7 +83,19 @@ struct DeviceState {
     tx_tail: AtomicU32,
     rx_head: AtomicU32,
     tx_busy: AtomicBool,
+    /// Held by the one `datapath_poll` running RX or a controller reset.
+    rx_busy: AtomicBool,
     ready: AtomicBool,
+    /// A TX descriptor never completed: the next `datapath_poll` resets
+    /// the controller and rebuilds the rings (Linux `e1000_tx_timeout`
+    /// scheduling `e1000_reset_task`).
+    reset_pending: AtomicBool,
+    /// MSI-X vector bound and IMS armed at probe; a reset re-arms it.
+    irq_armed: AtomicBool,
+    /// Receive address the probe read back after reset, restored after a
+    /// recovery reset (Linux `e1000_init_hw` -> `e1000_init_rx_addrs`).
+    ral: AtomicU32,
+    rah: AtomicU32,
     tx_bufs: [AtomicU64; TX_RING_LEN],
     tx_addrs: [AtomicU64; TX_RING_LEN],
     rx_bufs: [AtomicU64; RX_RING_LEN],
@@ -99,7 +113,12 @@ impl DeviceState {
             tx_tail: AtomicU32::new(0),
             rx_head: AtomicU32::new(0),
             tx_busy: AtomicBool::new(false),
+            rx_busy: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            reset_pending: AtomicBool::new(false),
+            irq_armed: AtomicBool::new(false),
+            ral: AtomicU32::new(0),
+            rah: AtomicU32::new(0),
             tx_bufs: [const { AtomicU64::new(0) }; TX_RING_LEN],
             tx_addrs: [const { AtomicU64::new(0) }; TX_RING_LEN],
             rx_bufs: [const { AtomicU64::new(0) }; RX_RING_LEN],
@@ -288,6 +307,19 @@ fn init_dma_rings(state: &DeviceState, dev: u64, bar: u64) -> Result<(), i32> {
         state.rx_addrs[slot].store(address, Ordering::Relaxed);
     }
 
+    program_rings(dev, bar, tx_ring_addr, rx_ring_addr)?;
+
+    state.tx_ring.store(tx_ring, Ordering::Relaxed);
+    state.rx_ring.store(rx_ring, Ordering::Relaxed);
+    state.tx_tail.store(0, Ordering::Relaxed);
+    state.rx_head.store(0, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Point the controller at the rings from slot 0 and enable both units
+/// (Linux `e1000_configure_tx`, `e1000_setup_rctl`, `e1000_configure_rx`).
+/// Shared by probe and the TX-timeout reset so both program the same rings.
+fn program_rings(dev: u64, bar: u64, tx_ring_addr: u64, rx_ring_addr: u64) -> Result<(), i32> {
     mmio_write(dev, bar, E1000_TDBAL, tx_ring_addr as u32)?;
     mmio_write(dev, bar, E1000_TDBAH, (tx_ring_addr >> 32) as u32)?;
     mmio_write(dev, bar, E1000_TDLEN, (TX_RING_LEN * DESC_LEN) as u32)?;
@@ -305,13 +337,117 @@ fn init_dma_rings(state: &DeviceState, dev: u64, bar: u64) -> Result<(), i32> {
         bar,
         E1000_RCTL,
         RCTL_EN | RCTL_UPE | RCTL_MPE | RCTL_BAM | RCTL_SECRC,
+    )
+}
+
+/// Recover from a TX descriptor that never completed (Linux
+/// `e1000_tx_timeout` -> `e1000_reset_task` -> `e1000_reinit_locked`:
+/// `e1000_down` stops both units and cleans the rings, `e1000_reset`
+/// resets the MAC, `e1000_up` reconfigures and refills them). Runs from
+/// `datapath_poll` with both `tx_busy` and `rx_busy` held, so no TX post or
+/// RX walk touches a ring while it is rebuilt. The persistent DMA buffers
+/// are kept; only descriptors, registers and cursors start over.
+fn reset_controller(state: &DeviceState, dev: u64, bar: u64) -> Result<(), i32> {
+    let tx_ring = state.tx_ring.load(Ordering::Acquire);
+    let rx_ring = state.rx_ring.load(Ordering::Acquire);
+    if tx_ring == 0 || rx_ring == 0 {
+        return Err(-19);
+    }
+    let tx_ring_addr = dma_address(dev, tx_ring)?;
+    let rx_ring_addr = dma_address(dev, rx_ring)?;
+
+    // Stop both units and give in-flight DMA its drain window before the
+    // reset, as `exit` does.
+    quiesce_device(dev, bar)?;
+    mmio_write(dev, bar, E1000_CTRL, CTRL_RST)?;
+    // SAFETY: CTRL.RST is the documented self-clearing reset bit.
+    let rc = unsafe { narf_mmio_wait32(dev, bar, E1000_CTRL, CTRL_RST, 0, 100_000_000) };
+    if rc != 0 {
+        return Err(-110);
+    }
+    mmio_write(dev, bar, E1000_IMC, u32::MAX)?;
+    let _ = mmio_read(dev, bar, E1000_ICR);
+    mmio_write(dev, bar, E1000_RAL0, state.ral.load(Ordering::Relaxed))?;
+    mmio_write(
+        dev,
+        bar,
+        E1000_RAH0,
+        state.rah.load(Ordering::Relaxed) | RAH_AV,
     )?;
 
-    state.tx_ring.store(tx_ring, Ordering::Relaxed);
-    state.rx_ring.store(rx_ring, Ordering::Relaxed);
+    // Clean the TX ring: no descriptor (and no stale DD) survives.
+    let empty = [0u8; DESC_LEN];
+    for slot in 0..TX_RING_LEN {
+        // SAFETY: the descriptor range lies inside the 4-KiB ring allocation.
+        if unsafe {
+            narf_dma_write(
+                dev,
+                tx_ring,
+                (slot * DESC_LEN) as u64,
+                empty.as_ptr(),
+                DESC_LEN,
+            )
+        } != 0
+        {
+            return Err(-5);
+        }
+    }
+    // Re-arm every RX descriptor with its slot's persistent buffer.
+    for (slot, address) in state.rx_addrs.iter().enumerate() {
+        let desc = rx_descriptor(address.load(Ordering::Relaxed));
+        // SAFETY: the descriptor range lies inside the 4-KiB ring allocation.
+        if unsafe {
+            narf_dma_write(
+                dev,
+                rx_ring,
+                (slot * DESC_LEN) as u64,
+                desc.as_ptr(),
+                DESC_LEN,
+            )
+        } != 0
+        {
+            return Err(-5);
+        }
+    }
     state.tx_tail.store(0, Ordering::Relaxed);
     state.rx_head.store(0, Ordering::Relaxed);
+    program_rings(dev, bar, tx_ring_addr, rx_ring_addr)?;
+
+    let ctrl = mmio_read(dev, bar, E1000_CTRL)?;
+    mmio_write(dev, bar, E1000_CTRL, ctrl | CTRL_SLU)?;
+    if state.irq_armed.load(Ordering::Acquire) {
+        mmio_write(dev, bar, E1000_IMS, IMS_DEFAULT)?;
+    }
     Ok(())
+}
+
+/// Run a pending TX-timeout reset if both datapath owners can be claimed;
+/// otherwise leave it pending for the next poll. The device stays not-ready
+/// (TX refused, RX not walked) until a reset succeeds. A failed reset
+/// returns its errno, which retires the periodic poller: the controller
+/// did not come back, as when Linux `e1000_reinit_locked` fails.
+fn service_reset(state: &DeviceState, dev: u64, bar: u64) -> i32 {
+    if state
+        .tx_busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return 0;
+    }
+    let rc = match reset_controller(state, dev, bar) {
+        Ok(()) => {
+            state.reset_pending.store(false, Ordering::Release);
+            state.ready.store(true, Ordering::Release);
+            log("e1000(.ko): TX timeout, controller reset and rings rebuilt\n");
+            0
+        }
+        Err(errno) => {
+            log("e1000(.ko): TX timeout reset failed; datapath stays down\n");
+            errno
+        }
+    };
+    state.tx_busy.store(false, Ordering::Release);
+    rc
 }
 
 fn transmit_frame(state: &DeviceState, frame: &[u8]) -> i32 {
@@ -324,6 +460,12 @@ fn transmit_frame(state: &DeviceState, frame: &[u8]) -> i32 {
         .is_err()
     {
         return -11; // -EAGAIN
+    }
+    // Re-check under `tx_busy`: a timeout or reset may have closed the
+    // datapath after the unlocked check above.
+    if !state.ready.load(Ordering::Acquire) {
+        state.tx_busy.store(false, Ordering::Release);
+        return -90;
     }
     let rc = transmit_frame_locked(state, frame);
     state.tx_busy.store(false, Ordering::Release);
@@ -368,6 +510,13 @@ fn transmit_frame_locked(state: &DeviceState, frame: &[u8]) -> i32 {
         )
     };
     if waited != 0 {
+        // The device holds a descriptor it never completed: close the
+        // datapath and hand recovery to the next `datapath_poll`, which
+        // resets the controller (Linux `e1000_tx_timeout` schedules
+        // `e1000_reset_task` instead of giving up on the interface).
+        // Flag before closing: a poll that sees the datapath closed then
+        // also sees the reset it owes, rather than retiring the poller.
+        state.reset_pending.store(true, Ordering::Release);
         state.ready.store(false, Ordering::Release);
         return waited;
     }
@@ -475,11 +624,40 @@ extern "C" fn datapath_poll(dev_token: u64) -> i32 {
     let Some(state) = device_state(dev_token) else {
         return -19;
     };
-    if !state.ready.load(Ordering::Acquire) || state.dev_token.load(Ordering::Acquire) != dev_token
-    {
+    if state.dev_token.load(Ordering::Acquire) != dev_token {
         return -19;
     }
+    // IRQ delivery and the periodic fallback share this callback; one walks
+    // the RX ring (or resets the controller) at a time.
+    if state
+        .rx_busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return 0;
+    }
+    let rc = datapath_poll_locked(state, dev_token);
+    state.rx_busy.store(false, Ordering::Release);
+    rc
+}
+
+fn datapath_poll_locked(state: &DeviceState, dev_token: u64) -> i32 {
     let bar = state.bar0.load(Ordering::Acquire);
+    if state.reset_pending.load(Ordering::Acquire) {
+        let rc = service_reset(state, dev_token, bar);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    if !state.ready.load(Ordering::Acquire) {
+        // A non-zero return retires the poller. While a reset is owed
+        // (still pending because TX held `tx_busy`) keep it alive.
+        return if state.reset_pending.load(Ordering::Acquire) {
+            0
+        } else {
+            -19
+        };
+    }
     // ICR is read-to-clear. IRQ delivery and periodic fallback share this
     // callback, so acknowledging here is safe for both modes.
     let _ = mmio_read(dev_token, bar, E1000_ICR);
@@ -537,6 +715,8 @@ extern "C" fn probe_c(dev_token: u64, _reserved: u64) -> i32 {
     if ral == 0 && (rah & 0xFFFF) == 0 {
         return -5;
     }
+    state.ral.store(ral, Ordering::Relaxed);
+    state.rah.store(rah, Ordering::Relaxed);
     let mac = [
         ral as u8,
         (ral >> 8) as u8,
@@ -669,6 +849,7 @@ extern "C" fn probe_c(dev_token: u64, _reserved: u64) -> i32 {
         if mmio_write(dev_token, bar0, E1000_IMS, IMS_DEFAULT).is_err() {
             return -5;
         }
+        state.irq_armed.store(true, Ordering::Release);
     } else if msix != -95 {
         return msix;
     }
