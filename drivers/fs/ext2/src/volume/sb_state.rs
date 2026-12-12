@@ -249,8 +249,23 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Serialized with the allocation counters' own superblock writes.
     pub(crate) async fn sb_update(&self, f: impl FnOnce(&mut [u8])) -> Result<(), FsError> {
         let _guard = self.allocation_lock.lock().await;
-        let mut bytes = [0u8; 1024];
-        self.read_byte_range(1024, &mut bytes).await?;
+        if self.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        // The device copy, not the running transaction's: the running
+        // superblock carries this transaction's free-count and orphan
+        // updates, and writing it home with FUA (as `fs_error` does
+        // mid-operation) would publish those counters before the
+        // bitmaps and descriptors they count are committed. A power
+        // cut before the commit then leaves free counts that disagree
+        // with the bitmaps -- an e2fsck repair -- even though the
+        // transaction itself was correctly discarded. Only the bytes
+        // this update changes go to the device; the same bytes are
+        // merged into the running copy (with its checksum refreshed)
+        // so the checkpoint cannot put the old state back.
+        let mut old = [0u8; 1024];
+        self.read_device(1024, &mut old).await?;
+        let mut bytes = old;
         f(&mut bytes);
         put_time(
             &mut bytes,
@@ -260,7 +275,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         );
         metadata_csum::write_superblock_checksum(&self.superblock, &mut bytes)
             .ok_or(FsError::InvalidData)?;
-        self.write_byte_range_fua(1024, &bytes).await?;
+        self.write_direct(1024, &bytes, true).await?;
+        self.patch_running_superblock(&old, &bytes);
         self.device.flush_result().await.map_err(FsError::Io)
     }
 

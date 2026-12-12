@@ -1507,3 +1507,62 @@ kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_bad_journal_inode_is_efscorrupted
 );
+
+/// `sb_update` (the `fs_error` record) writes the superblock to the
+/// device with FUA mid-transaction: it must not publish the running
+/// transaction's free counts before the bitmaps they count commit.
+/// A power cut before the commit would otherwise leave counts that
+/// disagree with the bitmaps for e2fsck to repair.
+fn smoke_ext4_sb_update_does_not_publish_running_counters() -> TestResult {
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    for bit in 0..28usize {
+        image[3 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    put_le32(&mut image, 1024 + 12, 100); // s_free_blocks_count
+    put_le16(&mut image, 2 * FS_BS + 12, 100); // bg_free_blocks_count
+    let device = RamBlockDevice::from_image(512, image);
+    let Ok(volume) = run(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    // Allocate a block: the running transaction's superblock now
+    // counts 99 free; the device still counts 100.
+    if run(volume.alloc_block()).is_err() {
+        return TestResult::Fail("allocation failed");
+    }
+    let free_blocks =
+        |img: &[u8]| u32::from_le_bytes(img[1024 + 12..1024 + 16].try_into().unwrap());
+    if free_blocks(&device.snapshot()) != 100 {
+        return TestResult::Fail("an uncommitted allocation must not reach the device");
+    }
+    run(volume.fs_error(crate::volume::sb_state::ErrorSite {
+        func: "smoke_test",
+        ino: 0,
+        block: 0,
+        errno: narf_lib::errno::EIO,
+    }));
+    let img = device.snapshot();
+    let error_count = u32::from_le_bytes(img[1024 + 0x194..1024 + 0x198].try_into().unwrap());
+    if error_count != 1 {
+        return TestResult::Fail("the error record must reach the device superblock");
+    }
+    if free_blocks(&img) != 100 {
+        return TestResult::Fail(
+            "sb_update published the running transaction's free count before its commit",
+        );
+    }
+    // The commit checkpoints the counter update, error record kept.
+    if run(volume.journal_commit()).is_err() {
+        return TestResult::Fail("commit failed");
+    }
+    let img = device.snapshot();
+    let error_count = u32::from_le_bytes(img[1024 + 0x194..1024 + 0x198].try_into().unwrap());
+    if free_blocks(&img) != 99 || error_count != 1 {
+        return TestResult::Fail("the commit must checkpoint counters and keep the error record");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_sb_update_does_not_publish_running_counters
+);

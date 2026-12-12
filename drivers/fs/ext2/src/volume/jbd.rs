@@ -266,31 +266,34 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(())
     }
 
-    /// A write that goes to the device directly (a superblock state change
-    /// with FUA) also lands in the running copy of the blocks it covers, so
-    /// the checkpoint cannot put back the bytes it replaced.
-    pub(crate) fn patch_running(&self, byte_off: u64, src: &[u8]) {
+    /// Merge a superblock update that went to the device with FUA
+    /// (`sb_state::sb_update`: `old` is the device copy it started
+    /// from, `new` what it wrote) into the running transaction's copy
+    /// of the superblock block: only the bytes the update changed, so
+    /// the transaction's own free-count and orphan updates survive,
+    /// and the running copy's checksum is refreshed over the merge.
+    pub(crate) fn patch_running_superblock(&self, old: &[u8], new: &[u8]) {
         let Some(jbd) = self.jbd.as_ref() else {
             return;
         };
         let bs = self.block_size() as u64;
+        let block = 1024 / bs;
+        let in_block = (1024 % bs) as usize;
         let mut running = jbd.running.lock();
-        if running.is_empty() {
+        let Some(copy) = running.get_mut(&block) else {
             return;
-        }
-        let mut cursor = 0usize;
-        while cursor < src.len() {
-            let abs = byte_off + cursor as u64;
-            let block = abs / bs;
-            let in_block = (abs % bs) as usize;
-            let take = (src.len() - cursor).min(bs as usize - in_block);
-            if let Some(copy) = running.get_mut(&block) {
-                let mut bytes = copy.to_vec();
-                bytes[in_block..in_block + take].copy_from_slice(&src[cursor..cursor + take]);
-                *copy = Arc::from(bytes);
+        };
+        let mut bytes = copy.to_vec();
+        for (i, (&was, &now)) in old.iter().zip(new.iter()).enumerate() {
+            if was != now {
+                bytes[in_block + i] = now;
             }
-            cursor += take;
         }
+        let _ = super::super::metadata_csum::write_superblock_checksum(
+            &self.superblock,
+            &mut bytes[in_block..in_block + 1024],
+        );
+        *copy = Arc::from(bytes);
     }
 
     /// Blocks `start..start + len` were freed in the running transaction:
@@ -387,6 +390,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         journal: &mut Journal,
         blocks: &[(u64, Arc<[u8]>)],
     ) -> Result<(), FsError> {
+        // Serialize against `sb_update`'s direct FUA superblock write
+        // (which takes `allocation_lock`): without this, an `fs_error`
+        // record could read the pre-checkpoint superblock and write
+        // it back over the checkpoint with stale free counts, or be
+        // overwritten by the checkpoint and lost. Lock order is the
+        // operations' own: `inode_update_lock` (held by the caller),
+        // then `allocation_lock`.
+        let _allocation = self.allocation_lock.lock().await;
         let jerr = |e: JournalError| match e {
             JournalError::NoMemory => FsError::OutOfMemory,
             JournalError::Corrupted => FsError::Corrupted,
