@@ -269,6 +269,48 @@ fn smoke_memory_discard_walk_errors_match_linux() -> TestResult {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_discard_walk_errors_match_linux);
 
+/// `can_madv_lru_vma`: `MADV_COLD` and `MADV_PAGEOUT` refuse a locked VMA with
+/// EINVAL, after doing the VMAs before it, and a hole with ENOMEM; the locked
+/// page stays resident.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_cold_and_pageout_refuse_locked_vmas() -> TestResult {
+    const BASE: u64 = 0x0000_0080_00B0_0000;
+    // [0,1) plain | [1,2) hole | [2,3) plain | [3,4) locked | [4,5) plain
+    let a = match faulted_space(BASE, 5) {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    let result = (|| {
+        if a.punch_fixed(va(BASE, 1), PAGE).is_err() || a.mlock_range(va(BASE, 3), PAGE).is_err() {
+            return Err("build the walk layout");
+        }
+        type Advice = fn(&AddressSpace, VirtAddr, u64) -> Result<(), AddressSpaceError>;
+        let advice: [Advice; 2] = [AddressSpace::madvise_cold, AddressSpace::madvise_pageout];
+        for advise in advice {
+            if advise(&a, va(BASE, 3), PAGE) != Err(AddressSpaceError::OutOfRange) {
+                return Err("MADV_COLD/MADV_PAGEOUT of a locked VMA was not EINVAL");
+            }
+            if advise(&a, va(BASE, 2), 3 * PAGE) != Err(AddressSpaceError::OutOfRange) {
+                return Err("MADV_COLD/MADV_PAGEOUT did not stop at a locked VMA");
+            }
+            if advise(&a, va(BASE, 0), 2 * PAGE) != Err(AddressSpaceError::Unmapped) {
+                return Err("MADV_COLD/MADV_PAGEOUT over a hole was not ENOMEM");
+            }
+            if backing(&a, va(BASE, 3)).raw() == 0 {
+                return Err("MADV_COLD/MADV_PAGEOUT took a locked page");
+            }
+        }
+        Ok(())
+    })();
+    core::mem::forget(a);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_cold_and_pageout_refuse_locked_vmas);
+
 /// `is_valid_guard_vma(vma, allow_locked)`: install refuses an mlocked VMA,
 /// remove accepts it. A populate (mlock after install) skips the guard.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
