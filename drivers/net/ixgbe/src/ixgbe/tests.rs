@@ -6542,6 +6542,45 @@ fn smoke_ixgbe_tx_timeout_recovery_fixture() -> TestResult {
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_tx_timeout_recovery_fixture);
 
+/// Recovery after CTRL.RST must restore MAXFRS for the stored MTU,
+/// as `resume` does: the reset returns MFS to its 1518-byte default,
+/// so a jumbo-MTU interface would drop every jumbo frame after a
+/// watchdog recovery.
+fn smoke_ixgbe_recover_restores_maxfrs() -> TestResult {
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    let program = match mtu::mtu_transition(9000) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("ixgbe MTU 9000 rejected"),
+    };
+    *device.mtu.lock() = 9000;
+    // The fake MMIO is plain RAM: seed MAXFRS with the 1518-byte
+    // MFS default a real CTRL.RST leaves behind.
+    // SAFETY: fixture-owned fake MMIO.
+    unsafe {
+        device.mmio.write32(super::vmdq::REG_MAXFRS, 1518 << 16);
+    }
+    if device.recover().is_err() {
+        return TestResult::Fail("ixgbe recovery failed on the fake device");
+    }
+    // SAFETY: fixture-owned fake MMIO.
+    let (maxfrs, srrctl) = unsafe {
+        let rxq = super::queues::rx_queue_regs(0).expect("queue 0 registers resolve");
+        (
+            device.mmio.read32(super::vmdq::REG_MAXFRS),
+            device.mmio.read32(rxq.srrctl),
+        )
+    };
+    if maxfrs != program.maxfrs {
+        return TestResult::Fail("ixgbe recovery left MAXFRS at the reset default");
+    }
+    if srrctl & 0x1F != program.srrctl_bsize {
+        return TestResult::Fail("ixgbe recovery left SRRCTL sized for the default MTU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_recover_restores_maxfrs);
+
 /// ATR fixture: two TX queues + two RX queues (the RSS>1 gate needs
 /// `num_rx > 1`), fake MMIO + DMA rings, descriptors completed by the
 /// shared `fixture_pump` once `FIXTURE_COMPLETE_TX` is set. Modeled on

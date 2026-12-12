@@ -2885,10 +2885,16 @@ impl Ixgbe {
                 .map(|q| q.rx_ring.dma_addr().raw())
                 .collect();
             let mut bank = queues::MmioBank::new(&self.mmio);
-            // Rebuild SRRCTL from the stored MTU (issue #802).
+            // Rebuild SRRCTL from the stored MTU (issue #802), then
+            // restore MAXFRS as `resume` does: CTRL.RST returned it
+            // to its 1518-byte default, which would drop every
+            // jumbo frame on a jumbo-MTU interface (Linux
+            // `ixgbe_reinit_locked` → `ixgbe_up` → `ixgbe_configure_rx`
+            // → `ixgbe_set_rx_buffer_len` rewrites MHADD.MFS).
             let program =
                 mtu::mtu_transition(*self.mtu.lock()).expect("stored MTU is always in range");
             self.rebuild_rings(&mut bank, &tx_bases, &rx_bases, program.srrctl_bsize)?;
+            bank.write32(vmdq::REG_MAXFRS, program.maxfrs);
         }
         // 8. Replay the recorded filter/feature state the reset
         // wiped. Order mirrors the runtime composition: VMDq first
