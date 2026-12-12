@@ -2962,10 +2962,14 @@ result into the same `(BatteryInfo, BatteryState)` pair,
 including the `CAPACITY_MODE` 10 mW scaling and the selector
 routing for multi-battery subsystems. Consumers of `snapshot()`
 see one battery abstraction regardless of which transport
-produced it. An SBS battery that fails validation (NAK,
-implausible values, a nonzero status error code, a malformed
-block string) is reported absent by the provider — never
-published with fabricated values.
+produced it. An SBS battery that does not answer (NAK) or whose
+answer cannot be decoded or attributed (an out-of-range SMBus block
+length, a selector routed to the wrong pack) is reported absent by
+the provider — never published with fabricated values. As in
+Linux's SBS driver, values a pack does return are published as read:
+zero capacities, temperature or voltage and a nonzero `BatteryStatus`
+error code do not hide it, a relative state of charge above 100 % is
+clamped to 100, and identity strings trust the SMBus block count.
 
 SBS snapshots and the per-slot charging query use the same charge state.
 A pack flagged fully charged is Full only at zero current; while current
