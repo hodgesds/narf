@@ -18781,21 +18781,23 @@ mod smbus_rmi_smokes {
                 .lock()
                 .push((OP_WRITE_BLOCK, cmd, data.to_vec()));
             if cmd >= 0x80 {
-                // Mapping-table write: [cmd, rmiaddr_lo,
-                // rmiaddr_hi, readcount, flags].
-                if data.len() != 5 || data[0] != cmd {
+                // Mapping-table write: payload only —
+                // [rmiaddr_lo, rmiaddr_hi, readcount, flags],
+                // no echoed command code (issue #2785).
+                if data.len() != 4 {
                     return Err(SmbusError::Failed);
                 }
-                let rmiaddr = u16::from_le_bytes([data[1], data[2]]);
-                self.map.lock()[(cmd - 0x80) as usize] = (rmiaddr, data[3]);
+                let rmiaddr = u16::from_le_bytes([data[0], data[1]]);
+                self.map.lock()[(cmd - 0x80) as usize] = (rmiaddr, data[2]);
                 return Ok(());
             }
-            // Data write: data[0] echoes the command code.
-            if cmd >= 8 || data.is_empty() || data[0] != cmd {
+            // Data write: payload bytes only, no echoed
+            // command code (issue #2785).
+            if cmd >= 8 || data.is_empty() {
                 return Err(SmbusError::Failed);
             }
             let (rmiaddr, _) = self.map.lock()[cmd as usize];
-            for (i, b) in data.iter().skip(1).enumerate() {
+            for (i, b) in data.iter().enumerate() {
                 self.write_mem(rmiaddr.wrapping_add(i as u16), *b);
             }
             Ok(())
@@ -18937,12 +18939,12 @@ mod smbus_rmi_smokes {
             return TestResult::Fail("image has no F$11");
         }
         // First mapping write programs slot 0 for the PDT read
-        // at 0xE9 (6 bytes): [0x80, 0xE9, 0x00, 0x06, 0x00] —
+        // at 0xE9 (6 bytes): payload [0xE9, 0x00, 0x06, 0x00] —
         // flags 0, because this is a read (Linux
         // `rmi_smb_get_command_code`).
         let writes = fake.writes.lock();
         if !writes.iter().any(|(op, cmd, data)| {
-            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0x80, 0xE9, 0x00, 0x06, 0x00]
+            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0xE9, 0x00, 0x06, 0x00]
         }) {
             return TestResult::Fail("first v2 mapping write wrong (read flags must be 0)");
         }
@@ -18990,23 +18992,20 @@ mod smbus_rmi_smokes {
         if back != [0xAA, 0xBB, 0xCC] {
             return TestResult::Fail("v2 write/read round trip mismatch");
         }
-        // The 3-byte write is one block write whose data echoes
-        // the command code first, then the payload.
+        // The 3-byte write is one block write whose data is
+        // the payload only — no echoed command code (#2785).
         let writes = fake.writes.lock();
         let data_writes: Vec<&(u8, u8, Vec<u8>)> = writes
             .iter()
             .filter(|(op, cmd, data)| {
-                *op == OP_WRITE_BLOCK
-                    && *cmd < 8
-                    && data.len() == 4
-                    && data[1..] == [0xAA, 0xBB, 0xCC]
+                *op == OP_WRITE_BLOCK && *cmd < 8 && data.as_slice() == [0xAA, 0xBB, 0xCC]
             })
             .collect();
         if data_writes.len() != 1 {
             return TestResult::Fail("v2 multi-byte write must be one block write");
         }
-        if data_writes[0].2[0] != data_writes[0].1 {
-            return TestResult::Fail("v2 block write must echo the command code first");
+        if data_writes[0].2.len() != 3 {
+            return TestResult::Fail("v2 block write must carry payload only");
         }
         // The write landed in the device image.
         if fake.mem.lock()[0x40..0x43] != [0xAA, 0xBB, 0xCC] {
@@ -19049,7 +19048,7 @@ mod smbus_rmi_smokes {
         }
         let writes = fake.writes.lock();
         if !writes.iter().any(|(op, cmd, data)| {
-            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0x80, 0xE9, 0x00, 0x06, 0x00]
+            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0xE9, 0x00, 0x06, 0x00]
         }) {
             return TestResult::Fail("v3 mapping write wrong (read flags must be 0)");
         }
@@ -19073,12 +19072,12 @@ mod smbus_rmi_smokes {
             return TestResult::Fail("v2 probe missed F$12");
         }
         // First mapping write programs slot 0 for the PDT read
-        // at 0xE9 (6 bytes): [0x80, 0xE9, 0x00, 0x06, 0x00] —
+        // at 0xE9 (6 bytes): payload [0xE9, 0x00, 0x06, 0x00] —
         // flags 0, because this is a read (Linux
         // `rmi_smb_get_command_code`).
         let writes = fake.writes.lock();
         if !writes.iter().any(|(op, cmd, data)| {
-            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0x80, 0xE9, 0x00, 0x06, 0x00]
+            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0xE9, 0x00, 0x06, 0x00]
         }) {
             return TestResult::Fail("first v2 mapping write wrong (read flags must be 0)");
         }
@@ -19128,14 +19127,14 @@ mod smbus_rmi_smokes {
         smoke_smbus_rmi_v2_mapping_table_and_block_read
     );
 
-    fn smoke_smbus_rmi_v2_write_chunks_at_31() -> TestResult {
+    fn smoke_smbus_rmi_v2_write_chunks_at_32() -> TestResult {
         let fake = FakeSmbus::new(synaptics_page0(), 0x01); // v2
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
             return TestResult::Fail("v2 probe_version failed");
         }
-        // 40 bytes → chunks of 31 + 9 (the echoed command code
-        // is the 32nd block byte).
+        // 40 bytes → chunks of 32 + 8 (payload only, capped at
+        // the 32-byte SMBus block limit, issue #2785).
         if t.write_block(0x03, &[0x55; 40]).is_err() {
             return TestResult::Fail("v2 write failed");
         }
@@ -19147,11 +19146,11 @@ mod smbus_rmi_smokes {
         if data_writes.len() != 2 {
             return TestResult::Fail("40-byte v2 write must be two block writes");
         }
-        if data_writes[0].2.len() != 32 || data_writes[1].2.len() != 10 {
-            return TestResult::Fail("v2 write chunks must be 32 and 10 bytes on the wire");
+        if data_writes[0].2.len() != 32 || data_writes[1].2.len() != 8 {
+            return TestResult::Fail("v2 write chunks must be 32 and 8 payload bytes");
         }
-        if data_writes[0].2[0] != data_writes[0].1 || data_writes[1].2[0] != data_writes[1].1 {
-            return TestResult::Fail("v2 block writes must echo the command code first");
+        if data_writes.iter().any(|w| w.2.iter().any(|b| *b != 0x55)) {
+            return TestResult::Fail("v2 block writes must carry payload only");
         }
         // Both chunks programmed mapping slots with flags WE
         // (0x01): writes — unlike reads — set the flag (Linux
@@ -19160,7 +19159,7 @@ mod smbus_rmi_smokes {
             .iter()
             .filter(|(op, cmd, _)| *op == OP_WRITE_BLOCK && *cmd >= 0x80)
             .collect();
-        if map_writes.len() != 2 || map_writes.iter().any(|w| w.2[4] != 0x01) {
+        if map_writes.len() != 2 || map_writes.iter().any(|w| w.2[3] != 0x01) {
             return TestResult::Fail("v2 write mapping entries must carry flags WE (0x01)");
         }
         drop(writes);
@@ -19173,7 +19172,7 @@ mod smbus_rmi_smokes {
     }
     kernel_test_in!(
         "drivers/input/smbus-rmi",
-        smoke_smbus_rmi_v2_write_chunks_at_31
+        smoke_smbus_rmi_v2_write_chunks_at_32
     );
 
     fn smoke_smbus_rmi_rejects_unknown_version() -> TestResult {
@@ -19354,7 +19353,7 @@ mod smbus_rmi_smokes {
             .iter()
             .filter(|(op, cmd, _)| *op == OP_WRITE_BLOCK && *cmd >= 0x80)
             .collect();
-        if map_writes.len() != 3 || map_writes.iter().any(|w| w.2[4] != 0x00) {
+        if map_writes.len() != 3 || map_writes.iter().any(|w| w.2[3] != 0x00) {
             return TestResult::Fail("descriptor mapping entries must carry flags 0 (reads)");
         }
         TestResult::Pass
@@ -19400,7 +19399,7 @@ mod smbus_rmi_smokes {
             .iter()
             .filter(|(op, cmd, _)| *op == OP_WRITE_BLOCK && *cmd >= 0x80)
             .collect();
-        if map_writes.len() != 2 || map_writes.iter().any(|w| w.2[4] != 0x00) {
+        if map_writes.len() != 2 || map_writes.iter().any(|w| w.2[3] != 0x00) {
             return TestResult::Fail("chunk mapping entries must carry flags 0 (reads)");
         }
         TestResult::Pass
@@ -20232,7 +20231,7 @@ mod smbus_rmi_smokes {
                 .lock()
                 .iter()
                 .filter(|(op, cmd, data)| {
-                    *op == OP_WRITE_BLOCK && *cmd < 8 && data.len() == 2 && data[1] == 0x01
+                    *op == OP_WRITE_BLOCK && *cmd < 8 && data.as_slice() == [0x01]
                 })
                 .count()
         };
