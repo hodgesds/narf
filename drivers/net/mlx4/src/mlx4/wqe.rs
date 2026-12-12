@@ -76,6 +76,63 @@ pub fn build_tx_wqe(
     w
 }
 
+/// LSO (TSO) send opcode. The HCA segments one WQE into many wire frames,
+/// replicating the inlined headers and stamping per-segment sequence /
+/// IP-id / checksums.
+pub const OPCODE_LSO: u32 = 0x0e;
+/// mlx4_en sets this bit alongside the LSO opcode in `owner_opcode`.
+pub const LSO_OPCODE_FLAG: u32 = 1 << 6;
+/// Fixed SQ stride for built-in sends. Four TXBBs fit Ethernet, a VLAN
+/// tag, the maximum IPv4 and TCP headers, and one payload descriptor.
+pub const MAX_WQE_LEN: usize = 4 * TXBB_SIZE;
+pub const MAX_LSO_HEADER: usize = MAX_WQE_LEN - CTRL_SEG_LEN - DATA_SEG_LEN - 4;
+
+/// Build an LSO (TSO) send WQE into a `MAX_WQE_LEN` buffer; returns the
+/// used length (a multiple of 16, the descriptor-size unit).
+///
+/// Layout: control segment, then the LSO segment (`mss_hdr_size` dword
+/// followed by the inlined L2+L3+L4 `header`, the pair padded up to 16),
+/// then one data segment naming the post-header payload at `payload_va`
+/// (`payload_lkey`, `payload_len`). The HCA replicates `header` for each
+/// `mss`-sized segment it cuts from the payload.
+///
+/// Reference: `mlx4_en_xmit` LSO path (`en_tx.c`).
+pub fn build_lso_wqe(
+    own: bool,
+    csum: bool,
+    mss: u16,
+    header: &[u8],
+    payload_va: u64,
+    payload_lkey: u32,
+    payload_len: u32,
+) -> ([u8; MAX_WQE_LEN], usize) {
+    let mut w = [0u8; MAX_WQE_LEN];
+    let hdr = header.len();
+    // ALIGN(hdr + 4, DS_SIZE=16): the LSO prefix is the 4-byte mss_hdr_size
+    // plus the inlined header, padded to a descriptor boundary.
+    let lso_seg = (hdr + 4).div_ceil(16) * 16;
+    let data_off = CTRL_SEG_LEN + lso_seg;
+    let wqe_len = data_off + DATA_SEG_LEN;
+    // Control segment.
+    let opcode = OPCODE_LSO | LSO_OPCODE_FLAG | if own { DESC_OWN } else { 0 };
+    wire::put_be32(&mut w, 0x00, opcode);
+    wire::put_u8(&mut w, 0x07, (wqe_len / 16) as u8);
+    let mut flags = CTRL_CQ_UPDATE | CTRL_SOLICITED;
+    if csum {
+        flags |= CTRL_IP_CSUM | CTRL_TCP_UDP_CSUM;
+    }
+    wire::put_be32(&mut w, 0x08, flags);
+    // LSO segment: mss in the high half, header size in the low half, then
+    // the header bytes copied inline.
+    wire::put_be32(&mut w, 0x10, (u32::from(mss) << 16) | hdr as u32);
+    w[0x14..0x14 + hdr].copy_from_slice(header);
+    // Data segment for the payload that follows the inlined header.
+    wire::put_be32(&mut w, data_off, payload_len);
+    wire::put_be32(&mut w, data_off + 4, payload_lkey);
+    wire::put_be64(&mut w, data_off + 8, payload_va);
+    (w, wqe_len)
+}
+
 /// The host value written (big-endian) to the send doorbell at
 /// `UAR + SEND_DOORBELL_UAR_OFFSET` to advance the send queue: the
 /// QP number left-shifted by 8.

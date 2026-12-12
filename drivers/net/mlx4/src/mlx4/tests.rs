@@ -111,6 +111,12 @@ fn smoke_mlx4_query_dev_cap_decode() -> TestResult {
     wire::put_be16(&mut mb, 0x88, 32); // eqc_entry_sz
     wire::put_be16(&mut mb, 0x90, 8); // mtt_entry_sz
     let dc = fw::decode_query_dev_cap(&mb);
+    check!(!dc.eth_lso, "advertised TSO without firmware support");
+    wire::put_be32(&mut mb, 0x44, 1 << 15);
+    check!(
+        fw::decode_query_dev_cap(&mb).eth_lso,
+        "Ethernet LSO flag missed"
+    );
     check!(dc.num_ports == 1, "num_ports wrong");
     check!(dc.log2_max_qps == 0x11, "max_qps wrong");
     check!(dc.qpc_entry_sz == 256, "qpc_entry_sz wrong");
@@ -515,6 +521,197 @@ fn smoke_mlx4_tx_wqe_tcp_udp_csum() -> TestResult {
     TestResult::Pass
 }
 
+fn smoke_mlx4_lso_wqe() -> TestResult {
+    // A 54-byte TCP/IPv4 header: lso_seg = ALIGN(54+4, 16) = 64, so the WQE
+    // is CTRL(16) + 64 + DATA(16) = 96 bytes (ds = 6), spanning two TXBBs.
+    let mut hdr = [0u8; 54];
+    for (i, b) in hdr.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let (w, len) = wqe::build_lso_wqe(true, true, 1448, &hdr, 0xcafe_0000, 0x1234, 60000);
+    check!(len == 96, "LSO WQE length wrong");
+    let oo = wqe::wqe_owner_opcode(&w);
+    check!(oo & wqe::DESC_OWN != 0, "owner bit not set");
+    check!(
+        oo & 0x7f == wqe::OPCODE_LSO | wqe::LSO_OPCODE_FLAG,
+        "LSO opcode/flag wrong"
+    );
+    check!(
+        wire::get_u8(&w, 0x07) == (96 / 16) as u8,
+        "ds (fence_size) wrong"
+    );
+    let flags = wqe::wqe_srcrb_flags(&w);
+    check!(
+        flags & wqe::CTRL_IP_CSUM != 0 && flags & wqe::CTRL_TCP_UDP_CSUM != 0,
+        "csum not requested"
+    );
+    check!(flags & wqe::CTRL_CQ_UPDATE != 0, "completion not requested");
+    // mss in the high half, header size in the low half.
+    check!(
+        wire::get_be32(&w, 0x10) == (1448u32 << 16) | 54,
+        "mss_hdr_size wrong"
+    );
+    check!(w[0x14..0x14 + 54] == hdr[..], "inlined header mismatch");
+    // Data segment at CTRL(16) + lso_seg(64) = 0x50.
+    check!(
+        wire::get_be32(&w, 0x50) == 60000,
+        "payload byte_count wrong"
+    );
+    check!(wire::get_be32(&w, 0x54) == 0x1234, "payload lkey wrong");
+    check!(
+        wire::get_be64(&w, 0x58) == 0xcafe_0000,
+        "payload addr wrong"
+    );
+    TestResult::Pass
+}
+
+// Exercise the TCP copy entry and the real SQ/CQ with RAM standing in for
+// the UAR and device queues. No hardware owns any of these buffers.
+fn smoke_mlx4_copy_tso() -> TestResult {
+    use narf_bus::{BarKind, BusAddr, BusDevice, BusKind, DeviceId, MmioRegion, PcieAddr};
+    use narf_memory::PhysAddr;
+    use narf_net::txq::{TxAccount, TxBackpressure, TxRefusal};
+    use narf_net::TxMeta;
+
+    const DEPTH: usize = 64;
+    let pci = PcieAddr::new(0, 0, 0, 0);
+    let device = BusDevice {
+        addr: BusAddr::Pcie(pci),
+        id: DeviceId {
+            vendor: MLX4_VENDOR,
+            device: MLX4_DEV_CX3,
+            class: 0x020000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: BusKind::Pcie {
+            addr: pci,
+            cfg_phys: PhysAddr::new(0),
+        },
+    };
+    let mut registers = [0u32; 8];
+    let bar = MmioRegion {
+        phys: PhysAddr::new(0),
+        virt: registers.as_mut_ptr() as u64,
+        len: 32,
+        kind: BarKind::Mmio32 {
+            prefetchable: false,
+        },
+    };
+    let (tx, _rx) = super::channel();
+    let mut dev = super::Mlx4Eth::new(&device, bar, bar, tx);
+    dev.dev_cap.log2_max_qp_sz = 6;
+    dev.dev_cap.log2_max_cq_sz = 7;
+    let allocate = |len| super::alloc_dma(&device, len).expect("mlx4 test DMA");
+    *dev.datapath.lock() = Some(super::DatapathState {
+        qp_number: 0x45,
+        cq_number: 1,
+        data_lkey: 0x1234,
+        wq: allocate(DEPTH * super::SQ_STRIDE),
+        cq_buf: allocate(2 * DEPTH * cq::CQE_SIZE),
+        _eq: allocate(4096),
+        db_rec: allocate(4096),
+        rx_pool: allocate(4096),
+        tx_pool: allocate(4096),
+        tx_slots: super::TxSlotPool::new(DEPTH),
+        tx_frames: (0..DEPTH).map(|_| None).collect(),
+        sq_prod: 0,
+        rx_prod: 0,
+        cq_cons: 0,
+    });
+    let result = (|| {
+        let mut bytes = alloc::vec![0u8; 65536];
+        // VLAN + IPv4 + a 60-byte TCP header. The inlined header crosses
+        // two TXBB boundaries in the WQE. The full length needs 17 bits.
+        wire::put_be16(&mut bytes, 12, 0x8100);
+        wire::put_be16(&mut bytes, 16, 0x0800);
+        bytes[18] = 0x45;
+        bytes[27] = 6;
+        bytes[50] = 15 << 4;
+        bytes[58..98].fill(1);
+        bytes[98..].fill(0xa5);
+        let meta = TxMeta::with_tso(1420);
+        check!(
+            dev.try_xmit_copy(0, &bytes, meta, None) == Err(TxRefusal::Dropped),
+            "accepted LSO on unsupported firmware"
+        );
+        dev.dev_cap.eth_lso = true;
+        check!(
+            dev.try_xmit_copy(0, &bytes, TxMeta::plain(), None) == Err(TxRefusal::Dropped),
+            "oversize plain SEND accepted"
+        );
+        let account = TxAccount::new(1, dev.tx_queue.clone());
+        for (index, len) in [65536, 1800].into_iter().enumerate() {
+            wire::put_be16(&mut bytes, 20, (len - 18) as u16);
+            let charge = account.charge(len as u32);
+            check!(
+                dev.try_xmit_copy(0, &bytes[..len], meta, Some(charge))
+                    .is_ok(),
+                "borrowed TSO frame dropped"
+            );
+            check!(u32::from_be(registers[5]) == 0x4500, "send doorbell");
+            check!(
+                dev.tx_queue.inflight_bytes() == len as u64 && account.queued() == len as u32,
+                "premature TX credit"
+            );
+            {
+                let guard = dev.datapath.lock();
+                let dp = guard.as_ref().unwrap();
+                let w = &dp.wq.as_slice()[index * super::SQ_STRIDE..];
+                check!(
+                    wire::get_be32(w, 0) == 0x4e && w[7] == 9,
+                    "copy path did not post LSO"
+                );
+                check!(
+                    wire::get_be32(w, 16) == (1420 << 16) | 98 && w[20..118] == bytes[..98],
+                    "LSO header or MSS lost"
+                );
+                let held = dp.tx_frames[index].as_ref().unwrap();
+                check!(
+                    wire::get_be32(w, 128) == (len - 98) as u32 && wire::get_be32(w, 132) == 0x1234,
+                    "payload count or lkey"
+                );
+                check!(
+                    wire::get_be64(w, 136) == held.buf().dma_addr_at(98).raw()
+                        && held.payload() == &bytes[..len],
+                    "payload DMA mapping"
+                );
+                // SAFETY: the test is the sole device-side writer of this CQ.
+                let cqe = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        dp.cq_buf
+                            .cpu_mut_ptr_at::<u8>((index * cq::CQE_SIZE) as u64),
+                        cq::CQE_SIZE,
+                    )
+                };
+                wire::put_be16(cqe, 24, index as u16);
+                cqe[31] = 0x40 | 0x0e;
+            }
+            check!(dev.drain_datapath(1) == 1, "completion not retired");
+            check!(
+                dev.tx_queue.inflight_bytes() == 0 && account.queued() == 0,
+                "completion byte accounting"
+            );
+        }
+        {
+            let _busy = super::Busy::enter(&dev.tx_busy).unwrap();
+            check!(
+                dev.try_xmit_copy(0, &bytes, meta, Some(account.charge(bytes.len() as u32)))
+                    == Err(TxRefusal::Busy)
+                    && account.queued() == 0
+                    && !dev.tx_queue.is_stopped(),
+                "busy copy stopped an empty SQ or retained the charge"
+            );
+        }
+        TestResult::Pass
+    })();
+    let dp = dev.datapath.lock().take().unwrap();
+    for dma in [dp.wq, dp.cq_buf, dp._eq, dp.db_rec, dp.rx_pool, dp.tx_pool] {
+        dma.free_completed();
+    }
+    result
+}
+
 fn smoke_mlx4_rx_cqe_tcp_csum_ok() -> TestResult {
     // A TCP RX completion with IP-OK and a folded checksum of 0xffff
     // reports the L4 checksum verified.
@@ -628,6 +825,8 @@ kernel_test_in!("drivers/net/mlx4", smoke_mlx4_set_port_general);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_mac_table_and_roundtrip);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_query_port_decode);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_tx_wqe_tcp_udp_csum);
+kernel_test_in!("drivers/net/mlx4", smoke_mlx4_lso_wqe);
+kernel_test_in!("drivers/net/mlx4", smoke_mlx4_copy_tso);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_rx_cqe_tcp_csum_ok);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_rx_cqe_udp_csum_ok);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_rx_wqe);
