@@ -145,10 +145,13 @@ paints it with `splash::paint_header`; all splash text is ASCII, since the
 8x8 font has no glyphs beyond it.
 
 `logo::blit` / `logo::blit_centered` copy a `Logo` (raw RGB565
-little-endian pixels, row-major, no header) opaque into a
-`Framebuffer`, clipping at the edges via `draw_pixel` — the blit
-never writes out of bounds, even on a framebuffer smaller than the
-logo. `logo::draw_cpu_tiles` draws one 64px `BOOT_TILE` per CPU at a
+little-endian pixels, row-major, no header) into a `Framebuffer`,
+skipping pixels equal to `logo::TRANSPARENT_KEY` and clipping at the
+edges via `draw_pixel` — the blit never writes out of bounds, even on
+a framebuffer smaller than the logo. `BOOT_TILE` is the lying sloth
+with the `narf` wordmark cut away and a transparent ground, 80x45, so
+it sits on the panel background like the Linux penguins.
+`logo::draw_cpu_tiles` draws one `BOOT_TILE` per CPU at a
 caller-chosen row, capped by `logo::tiles_that_fit`: tiles are never
 shrunk to squeeze more in and never wrapped to a second row. A
 count of 0 draws one tile, and a single tile is centered
