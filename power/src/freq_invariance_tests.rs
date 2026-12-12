@@ -89,3 +89,34 @@ fn smoke_freq_invariance_ratio() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/freq-invariance", smoke_freq_invariance_ratio);
+
+/// `cpu_samples`: what a CPU's tick kept is what `/proc/cpuinfo` reads, whole,
+/// and two threads of one core whose ticks counted alike read alike.
+fn smoke_freq_invariance_tick_sample() -> TestResult {
+    let first = Counters::new();
+    let sibling = Counters::new();
+    if first.sample().is_some() {
+        return TestResult::Fail("a CPU without a tick has no counts");
+    }
+    let tick = TickSample {
+        aperf: 5_210_000,
+        mperf: 4_700_000,
+        at: 1234,
+    };
+    first.publish(tick);
+    sibling.publish(tick);
+    if first.sample() != Some(tick) || sibling.sample() != first.sample() {
+        return TestResult::Fail("the counts of the last tick were not kept whole");
+    }
+    let next = TickSample {
+        aperf: 4_170_000,
+        mperf: 4_700_000,
+        at: 2234,
+    };
+    first.publish(next);
+    if first.sample() != Some(next) || first.seq.load(Ordering::Relaxed) & 1 != 0 {
+        return TestResult::Fail("a later tick did not replace the counts");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/freq-invariance", smoke_freq_invariance_tick_sample);
