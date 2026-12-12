@@ -14,7 +14,7 @@
 //! - lid transitions (`crate::lid`) → `service::on_lid_changed`
 //! - button presses (`crate::buttons`) → `service::on_*_button_press`
 //! - snapshot providers → live AML evaluation: battery `_BIX`-first
-//!   with `_BIF` fallback + `_BST` (PNP0C0A), AC `_PSR` (ACPI0003),
+//!   with `_BIF` fallback + `_BST` (PNP0C0A, MSHW0146), AC `_PSR` (ACPI0003),
 //!   the lid driver's cached state
 //! - action executor → `PowerAction::Suspend` runs the suspend core
 //!   with a freshly minted `Cap<Power, Invoke>` (this composition
@@ -36,7 +36,6 @@ use core::fmt::Write as _;
 
 use narf_acpi::ac_adapter::AcAdapterState;
 use narf_acpi::battery::{BatteryInfo, BatteryState, BatteryStatus, BatteryTech, PowerUnit};
-use narf_aml::find_all_devices_by_hid;
 use narf_capabilities::{Cap, Invoke};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::battery::{BatteryDevice, BatteryError};
@@ -107,9 +106,9 @@ static LAST_GOOD: IrqSafeSpinLock<alloc::vec::Vec<LastGood>> =
 /// Take one inventory per snapshot. Only use SBS when the platform has
 /// no control-method battery nodes, not when a known pack failed a read.
 fn battery_snapshot() -> alloc::vec::Vec<(BatteryInfo, BatteryState)> {
-    let paths = find_all_devices_by_hid("PNP0C0A")
+    let paths = narf_power::battery::enumerate()
         .into_iter()
-        .map(|dev| dev.path)
+        .map(|battery| battery.path)
         .collect();
     read_battery_inventory(
         paths,
@@ -299,12 +298,16 @@ pub fn init() {
     // what keeps the store's fail-closed shape honest — no
     // composition, no consumer, ENODEV.
     narf_power::sleep_request::set_sleep_request_hook(forward_sleep_request);
+    // A log line only, by design: Linux has no in-kernel low-battery
+    // warning or action. The hook fires at UPower's Critical level
+    // (discharging at or below 5%, AC offline); suspending or powering
+    // off at its Action level stays userspace policy.
     let _ = service::install_warning_hook(
         &cap,
         Arc::new(|| {
             let _ = writeln!(
                 narf_console::Writer,
-                "  power-service: WARNING: battery critical with AC offline — save your work"
+                "  power-service: WARNING: battery at or below 5% with AC offline — save your work"
             );
         }),
     );

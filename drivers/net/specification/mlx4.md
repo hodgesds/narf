@@ -68,17 +68,23 @@ at 0xc0, and page-size/MTT fields at 0xc8/0xcb/0xcc. The transition
 mailbox prefixes that context with eight bytes. The module model and
 wire tests check these Linux offsets independently of the encoder.
 
-One EQ, one CQ (shared TX+RX completions), one QP. TX: copy into a staging
-slot, post a `Send` WQE for a software-checksummed frame, ring
-the BAR2 send doorbell. RX: scatter WQEs into a pool; on a completion, read
-the CQE (byte count + IP/TCP/UDP checksum status), mirror a copy to the
-frame ring, deliver to the stack, repost the slot. `NicCaps::RX_CSUM` advertised; the RX checksum fast path marks `RxMeta::csum_l4` when
-the CQE reports an IP-OK TCP/UDP frame whose folded checksum is `0xffff`.
+The port has one EQ, a shared TX/RX CQ, and one QP. The built-in driver
+publishes a queue-local DMA pool to TCP. On ports with Ethernet LSO
+(`QUERY_DEV_CAP` flags bit 15, as in Linux `mlx4_en`), both owned and
+copied TCP super-frames use the same LSO submission path. The control
+segment requests checksum offload, the LSO prefix holds the MSS and inline
+headers, and the data segment points to the remaining payload. A CQE
+releases the buffer and returns the original byte count to BQL and the socket.
+The module copies ordinary sends into its staging slots.
+
+RX uses scatter WQEs into a pool. On completion, the driver delivers the
+frame and reposts the slot. It marks an IP-OK TCP/UDP frame with a folded
+checksum of `0xffff` as L4 checksum verified.
 
 The send and receive rings each target 1024 entries, capped by the
-firmware-reported QP depth and half the maximum shared CQ depth. At that
-size 991 one-block sends can be outstanding. The remaining 33 blocks
-provide the HCA's 2 KiB plus one block of prefetch headroom.
+firmware-reported QP depth and half the maximum shared CQ depth. The SQ
+retains 33 slots of prefetch headroom. Built-in slots hold a WQE of up to
+256 bytes, including VLAN and TCP options. Module slots are 64 bytes.
 Every raw Ethernet send sets bit 1 (SOLICITED) in `srcrb_flags` to inhibit
 InfiniBand ICRC generation. This applies to both plain and checksum-offloaded
 frames. Linux sets the bit in `mlx4_en_init_netdev`, and the
@@ -106,9 +112,24 @@ The kernel wire-format tests cover:
 - **RX CQE reports TCP and UDP L4 checksum verified** on the IP-OK /
   `0xffff` fast path; a partial checksum does not claim OK; a bad-FCS
   completion is flagged for drop.
+- Borrowed 65,536-byte and sub-2-KiB TSO submissions through the TX queue,
+  with a VLAN tag and maximum TCP header. A RAM-backed SQ, doorbell and CQ
+  exercise payload DMA, socket charge lifetime and BQL completion accounting.
 - TX staging-slot recycle; PCI match table.
 
-## Silicon validation (open)
+## Silicon validation
+
+On 2026-12-12 UTC, the built-in driver at `1c8be242b` brought up an
+MT27500 (`15b3:1003`, firmware 2.36.5000) with B0 steering and Ethernet
+LSO enabled. The gateway answered ARP on the Mellanox port. The local
+iperf3 server received 21.8 GiB in each of two 20-second, eight-stream TCP
+uploads. A separate single-stream, 1 GiB upload and an eight-second
+reverse transfer also completed. The interface TX drop and error counters
+stayed at zero across these checks. This exercise covered the built-in
+driver on this card. The MT27520 and loadable module still need hardware
+qualification.
+
+### Bring-up history
 
 The wire encodings are unit-validated, and the resource numbers are now
 derived from `QUERY_DEV_CAP` rather than hardcoded: with 4-KiB UAR pages,
@@ -149,15 +170,14 @@ writes and physical EQ reservations (`narf-boot-0005.log`) passed EQ/CQ
 creation, then failed `RST2INIT_QP` with `BadParam`. An audit against
 Linux's actual C struct found the old encoder assumed 28-byte address
 paths instead of 44, shifting the queue/translation fields. The corrected
-encoder passes a regression that fails on the old layout; physical QP
-acceptance and traffic still require validation.
+encoder passes a regression that fails on the old layout. At that point
+physical QP acceptance and traffic were still unverified.
 
 Boot 0010 activated the QP and port and recorded inbound traffic.
 The first reported TX error was a flushed request (syndrome `0x05`) at
 WQE 1. The disk log recorded at least 64 flushes and the gateway
-neighbour on the Mellanox interface entered FAILED. Bidirectional traffic
-and live TCP/UDP throughput still require a physical boot with the corrected
-SQ ownership and headroom. Runtime recovery from a QP fault would require
+neighbour on the Mellanox interface entered FAILED. That boot did not
+establish bidirectional traffic. Runtime recovery from a QP fault would require
 quiescing both directions, tearing down queues and restarting the port.
 
 On boot 0011 the physical Mellanox interface submitted 84 frames totaling
@@ -167,7 +187,8 @@ the Mellanox interface still failed. Linux on the same port reports
 `Steering Mode 1` (B0) and receives unicast gateway ARP replies. That boot
 of NARF used A0. The host module model checks exact unicast, broadcast,
 multicast, foreign-unicast rejection and both hash-collision cases. The B0
-path still needs a physical gateway reply and bidirectional traffic.
+path subsequently resolved the gateway and carried the TCP traffic
+described above.
 
 ## Module interface and bounded waits
 

@@ -4005,6 +4005,16 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             log.len()
                         );
                     }
+                    // Snapshot SecureBoot / SetupMode / db / dbx from
+                    // the firmware (#3103) so the Secure Boot policy —
+                    // including the self-update payload check — sees
+                    // the real platform state instead of "unknown".
+                    let sb_mode = secure_boot::snapshot_firmware_state();
+                    let _ = writeln!(
+                        console::Writer,
+                        "  secure-boot: firmware mode {}",
+                        sb_mode.as_str()
+                    );
                     let _ = writeln!(
                         console::Writer,
                         "  measured-boot: secure-boot enabled={}",

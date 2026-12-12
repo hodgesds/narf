@@ -235,6 +235,30 @@ The block layer requires one GPT ESP on that disk, FAT, and a nonzero
 PARTUUID unique across registered devices. `root-ro` keeps the ESP read-only.
 This concerns files on the ESP; it does not enable EFI runtime-variable writes.
 
+### Self-update boots: writing only the ESP
+
+A boot that stages a new NARF image on the machine's own ESP, but must not be
+able to write anything else, adds `narf.esp_rw=PARTUUID=<uuid>` to
+`narf.disks=boot-only` (or to `narf.disks=root-ro` when an installed root is
+mounted read-only). `<uuid>` is the ESP's GPT unique partition GUID, the
+`PARTUUID` that `blkid` or `lsblk -o NAME,PARTUUID` prints for it:
+
+```sh
+cargo narf build efi-image --cmdline \
+  'narf.disks=boot-only narf.esp_rw=PARTUUID=YOUR-ESP-PARTUUID console=ttyS0 console=tty0'
+```
+
+NARF then mounts exactly that ESP read-write at `/boot` (and `/mnt/boot`),
+and no other ESP. The partition must carry the EFI System Partition type
+GUID, hold FAT, and be the only registered device with that PARTUUID; a
+missing or refused ESP is reported on the console and nothing is made
+writable. The disk holding it, its other partitions, and every other disk
+stay read-only, and the grant is withdrawn for the rest of the boot if the
+partition goes away or a second device with the same PARTUUID appears. Under
+`narf.disks=root-rw` the argument is ignored (the root disk's verified ESP is
+already writable) and under `narf.disks=all` every disk is writable anyway.
+Write the staged image, then `fsync` it before publishing it.
+
 FAT file and directory sync report device flush errors. FAT still requires
 an absent target for rename: an updater using `rename`/`os.replace` over an
 existing image must account for that restriction. A rename-away/publish

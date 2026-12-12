@@ -148,9 +148,16 @@ pub struct PowerPolicy {
     /// KEY_POWER / orderly handling in [`crate::button`]. Defaults
     /// to [`ButtonAction::Ignore`] so the two paths never double-act.
     pub power_button: ButtonAction,
-    /// A snapshot that observes "critical battery, AC offline" (see
-    /// [`LaptopStateSnapshot::is_running_low_on_battery`]) fires the
-    /// warning hook, once per transition into that state.
+    /// A snapshot whose battery warning level is UPower's Critical or
+    /// worse (composite battery discharging at or below 5%, AC known
+    /// offline; see [`LaptopStateSnapshot::battery_warning_level`])
+    /// fires the warning hook, once per critical-low episode. The
+    /// episode ends only when a snapshot shows AC online or the
+    /// battery back above 20%
+    /// ([`LaptopStateSnapshot::has_recovered_from_low_battery`]).
+    /// The hook is a warning only: like Linux, the kernel takes no
+    /// action on a low battery — suspending, hibernating or powering
+    /// off at UPower's Action level is userspace policy.
     pub warn_on_critical_battery: bool,
 }
 
@@ -561,9 +568,10 @@ const BATTERY_FAILURES_BEFORE_CLEAR: u8 = 3;
 /// reported by exactly one snapshot, matching
 /// [`LaptopStateSnapshot`]'s "since the last drain" contract).
 ///
-/// Side effect, by design: if the fused state is "critical battery,
-/// AC offline" and policy enables it, the warning hook fires —
-/// once per transition into that state, not per snapshot.
+/// Side effect, by design: if the fused state reads UPower's Critical
+/// warning level or worse and policy enables it, the warning hook
+/// fires — once per critical-low episode, not per snapshot (see
+/// [`PowerPolicy::warn_on_critical_battery`]).
 pub fn snapshot() -> LaptopStateSnapshot {
     let (providers, cached_ac, cached_lid) = {
         let state = STATE.lock();
@@ -620,14 +628,22 @@ pub fn snapshot() -> LaptopStateSnapshot {
         } else {
             state.battery_failures = 0;
         }
-        // A transient battery read failure must not clear the latch
-        // (the next good read would re-fire the warning). Hold it until
-        // the failure persists, which reads as the battery being gone.
-        let hold_latch =
-            battery_provider_failed && state.battery_failures < BATTERY_FAILURES_BEFORE_CLEAR;
+        // A persistent battery read failure reads as the battery being
+        // gone, which ends the episode. A transient one (an EC timeout)
+        // proves nothing and holds the latch, or the next good read
+        // would re-fire the warning.
+        let battery_gone =
+            battery_provider_failed && state.battery_failures >= BATTERY_FAILURES_BEFORE_CLEAR;
         let fire = low && !state.low_battery_alerted && state.policy.warn_on_critical_battery;
-        if !hold_latch {
-            state.low_battery_alerted = low;
+        // Debounce: the latch sets on Critical but clears only on
+        // positive evidence the episode is over (AC online, battery
+        // above the Low threshold, or the battery gone). Hovering at
+        // the threshold, a flapping `_BST` bit or an unknown AC read
+        // between snapshots keeps it set.
+        if low {
+            state.low_battery_alerted = true;
+        } else if battery_gone || snap.has_recovered_from_low_battery() {
+            state.low_battery_alerted = false;
         }
         if fire {
             state.stats.warnings_fired += 1;

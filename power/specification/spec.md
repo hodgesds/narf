@@ -48,6 +48,11 @@ The shared snapshot cache and its lifetime are NARF policy. -->
 
 ## 3. Public interface
 
+`battery::enumerate()` lists every device whose `_HID` is one of
+`battery::BATTERY_HIDS` (`PNP0C0A`, and `MSHW0146` for the Surface Go 3),
+as Linux `battery_device_ids`; the sysfs bridge, the notify handlers and the
+platform battery all enumerate through it.
+
 `battery::BatteryDevice::present()` reads `_STA` bit 4; firmware evaluation
 and type failures remain errors. `_BIX`/`_BIF`/`_BST` require integer numeric
 fields and a supported power unit; `_BIX` remains first with `_BIF` fallback.
@@ -2865,7 +2870,27 @@ may evaluate AML — never invoked under the service lock), falls
 back to event-cached AC / lid state, drains the button-press
 counters into the snapshot exactly once, and edge-triggers the
 warning hook on a transition into `LaptopStateSnapshot::
-is_running_low_on_battery()` when policy enables it. The §3.3
+is_running_low_on_battery()` when policy enables it.
+
+Linux has no in-kernel low-battery warning: it exposes
+`capacity`, `capacity_level`, `alarm` and change uevents, and
+UPower's `up_daemon_compute_warning_level()` decides. NARF keeps a
+warning hook for its console, but its trigger follows UPower's
+default policy (`LaptopStateSnapshot::battery_warning_level()`):
+no warning unless the composite battery (all batteries folded
+together, charging if any charges) is discharging and the AC
+adapter is known to be offline — an unknown AC read is not "on
+battery" — then Low at or below 20%, Critical at or below 5% and
+Action at or below 2% of last-full capacity. A battery whose
+capacity is unknown counts as 5% when `_BST` sets CRITICAL, as
+UPower's `capacity_level` fallback does; otherwise the `_BST`
+CRITICAL bit (the firmware's `design_capacity_low`) plays no part.
+The hook fires once on reaching Critical and re-arms only when a
+snapshot shows AC online, the battery above 20%, or the battery
+gone, so a battery hovering at the threshold or a flapping state
+bit does not re-fire it. The hook only logs: the kernel takes no
+action at UPower's Action level, which stays userspace policy. The
+§3.3
 production-S3 arm/validated gates are unchanged: the service
 requests suspend, the core still decides.
 
@@ -2920,7 +2945,8 @@ error is logged for that slot and does not hide an otherwise readable pack.
 The platform battery provider behind `StateProviders.battery`
 returns a list of readable packs from one inventory. Its first entry
 supplies the primary info and state; subsequent entries populate
-`extra_batteries` and also participate in the critical-low warning.
+`extra_batteries` and are folded into the composite battery the
+critical-low warning reads.
 The composition root (`drivers/platform` power-service wiring)
 checks each ACPI control-method battery (`PNP0C0A`) for presence,
 preferring `BAT0` and otherwise ordering by full namespace path.
@@ -3011,6 +3037,17 @@ capabilities at discovery; `online`, `present` (battery present), `status`,
 Reserved levels/revisions are reported as `unknown`; unreadable live
 properties return an I/O error, not zero. Reading these files does not
 program the charger or select a battery.
+
+#### 3.7.3 SBS manager mains supply
+
+When a System Manager or standalone selector answers at 0x0A, the ACPI SBS
+driver also publishes Linux sbs-manager's mains supply as
+`/sys/class/power_supply/sbsm-0-000a` and as an `AcAdaptor` power source.
+`online` is `BatterySystemStateCont()` bit 0 (AC_PRESENT); `charge_type` is
+`N/A` when no `BatterySystemState()` CHARGE bit (4–7) is set, otherwise
+`Trickle`, or `Fast` when `sbs.ltc1760=1` declares an LTC1760 and its
+register 0x3c turbo bit (7) is set. Each read is live; a failed read returns
+an I/O error and is omitted from `uevent`, never reported as off-line.
 
 ## 4. Invariants & safety properties
 

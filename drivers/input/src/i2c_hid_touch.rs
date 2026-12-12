@@ -312,14 +312,23 @@ pub fn build_elan_caps(
 /// `REL_Y` when `report_rel`, no MT axes when `!report_abs`)
 /// plus the clickpad button; the pumps emit `REL_X`/`REL_Y`
 /// and `BTN_LEFT` only for such a device.
+///
+/// A device whose F$30 is disabled (`HAS_PHYS_BUTTONS`, issue
+/// #2781) gets no F$30 button and no `INPUT_PROP_BUTTONPAD`
+/// from here: its physical buttons come from the HID layer, and
+/// the bind path adds them with [`add_rmi_phys_button_caps`].
 pub fn build_rmi_caps(probe: &Rmi4DeviceProbe, identity: &DeviceCaps) -> DeviceCaps {
     if probe.f11_report_rel() {
         let mut caps = identity.clone();
         caps.add_rel(evrel::REL_X);
         caps.add_rel(evrel::REL_Y);
-        caps.add_key(evkey::BTN_LEFT);
+        if !probe.f30_gpio_disabled {
+            caps.add_key(evkey::BTN_LEFT);
+        }
         caps.add_prop(prop::POINTER);
-        caps.add_prop(prop::BUTTONPAD);
+        if !probe.f30_gpio_disabled {
+            caps.add_prop(prop::BUTTONPAD);
+        }
         return caps;
     }
     let mut caps = identity.clone();
@@ -359,6 +368,25 @@ pub fn build_rmi_caps(probe: &Rmi4DeviceProbe, identity: &DeviceCaps) -> DeviceC
         caps.add_prop(prop::BUTTONPAD);
     }
     caps
+}
+
+/// Advertise the HID-layer physical buttons of a
+/// `HAS_PHYS_BUTTONS` RMI device (issue #2781): Linux's hid-input
+/// maps each Button-page usage of the Mouse / Pointer collection
+/// onto the RMI input device (`hid-rmi.c` `rmi_input_mapping`), so
+/// the node carries exactly the buttons the descriptor declares —
+/// and no `INPUT_PROP_BUTTONPAD`, which only F$30 sets.
+pub fn add_rmi_phys_button_caps(caps: &mut DeviceCaps, buttons: &crate::hid_rmi::PhysButtonMap) {
+    let (left, right, middle) = buttons.declared_buttons();
+    if left {
+        caps.add_key(evkey::BTN_LEFT);
+    }
+    if right {
+        caps.add_key(evkey::BTN_RIGHT);
+    }
+    if middle {
+        caps.add_key(evkey::BTN_MIDDLE);
+    }
 }
 
 /// Maximum simultaneously tracked contacts. Modern touchscreens

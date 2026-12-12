@@ -1245,18 +1245,18 @@ fn smoke_elantech_v4_resolution_query() -> TestResult {
     }
     // Exact wire: Synaptics detect (4x SETRES(0) + GETINFO),
     // RESET_DIS before the ALPS try (Linux `psmouse_extensions`,
-    // tip #3045), ALPS E6 (SETRES(0xE6) + 2x SETSCALE11 +
-    // GETINFO), magic knock (RESET_DIS, DISABLE, 3x SETSCALE11,
-    // GETINFO), the sliced firmware-version query + GETINFO, the
+    // tip #3045), ALPS E6 (Linux `alps_rpt_cmd`: SETRES(0) + 3x
+    // SETSCALE11 + GETINFO), magic knock (RESET_DIS, DISABLE, 3x
+    // SETSCALE11, GETINFO), the sliced firmware-version query + GETINFO, the
     // v4 fast queries (0xF8, cmd, GETINFO: capabilities, sample,
     // resolution, firmware id), and the v4 register write for
     // absolute mode (0xF8, 0x00, 0xF8, 0x07, 0xF8, 0x00, 0xF8,
     // 0x01, SETSCALE11).
-    let want: [u8; 52] = [
-        0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x00, 0xE9, 0xF6, 0xE8, 0xE6, 0xE6, 0xE6, 0xE9,
-        0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9, 0xE6, 0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x01,
-        0xE9, 0xF8, 0x02, 0xE9, 0xF8, 0x03, 0xE9, 0xF8, 0x04, 0xE9, 0xF8, 0x00, 0xE9, 0xF8, 0x00,
-        0xF8, 0x07, 0xF8, 0x00, 0xF8, 0x01, 0xE6,
+    let want: [u8; 53] = [
+        0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x00, 0xE9, 0xF6, 0xE8, 0x00, 0xE6, 0xE6, 0xE6,
+        0xE9, 0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9, 0xE6, 0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x00, 0xE8,
+        0x01, 0xE9, 0xF8, 0x02, 0xE9, 0xF8, 0x03, 0xE9, 0xF8, 0x04, 0xE9, 0xF8, 0x00, 0xE9, 0xF8,
+        0x00, 0xF8, 0x07, 0xF8, 0x00, 0xF8, 0x01, 0xE6,
     ];
     if fake.sent != want {
         return TestResult::Fail("v4 negotiation wire sequence wrong");
@@ -9030,6 +9030,7 @@ fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
         bootloader_mode: false,
         pdt_properties: 0,
         f30_buttons: Default::default(),
+        f30_gpio_disabled: false,
         f11_sensor: None,
         f12_sensor: None,
         interrupt_map: map,
@@ -9045,6 +9046,16 @@ fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
     // F$34/F$03/F$1A/F$21 bits, no rel bits 7/9).
     if probe.enabled_irq_mask() != 0x541 {
         return TestResult::Fail("enabled_irq_mask must be 0x541");
+    }
+    // HAS_PHYS_BUTTONS (issue #2781, Linux `gpio_data.disable`):
+    // the F$30 source (bit 10) is never enabled, the rest of the
+    // mask is unchanged.
+    let disabled = Rmi4DeviceProbe {
+        f30_gpio_disabled: true,
+        ..probe.clone()
+    };
+    if disabled.enabled_irq_mask() != 0x141 {
+        return TestResult::Fail("disabled F$30 must drop bit 10 from enabled_irq_mask");
     }
     if probe.function_for_source(8) != Some(F12_2D_TOUCHPAD_NEXT) {
         return TestResult::Fail("function_for_source(8) must be F$12");
@@ -12986,6 +12997,114 @@ fn smoke_hid_rmi_clickpad_quirk_path() -> TestResult {
 }
 kernel_test_in!("drivers/input/hid-rmi", smoke_hid_rmi_clickpad_quirk_path);
 
+/// Razer-Blade-14-shaped Mouse collection (report id 1): two
+/// Button usages, 6 constant pad bits, relative X / Y bytes.
+fn phys_button_mouse_descriptor() -> &'static [u8] {
+    &[
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x02, // Usage (Mouse)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x01, //   Report ID (1)
+        0x09, 0x01, //   Usage (Pointer)
+        0xA1, 0x00, //   Collection (Physical)
+        0x05, 0x09, //     Usage Page (Button)
+        0x19, 0x01, //     Usage Minimum (1)
+        0x29, 0x02, //     Usage Maximum (2)
+        0x15, 0x00, //     Logical Minimum (0)
+        0x25, 0x01, //     Logical Maximum (1)
+        0x95, 0x02, //     Report Count (2)
+        0x75, 0x01, //     Report Size (1)
+        0x81, 0x02, //     Input (Data, Var, Abs)
+        0x95, 0x01, //     Report Count (1)
+        0x75, 0x06, //     Report Size (6)
+        0x81, 0x03, //     Input (Const) — padding
+        0x05, 0x01, //     Usage Page (Generic Desktop)
+        0x09, 0x30, //     Usage (X)
+        0x09, 0x31, //     Usage (Y)
+        0x15, 0x81, //     Logical Minimum (-127)
+        0x25, 0x7F, //     Logical Maximum (127)
+        0x75, 0x08, //     Report Size (8)
+        0x95, 0x02, //     Report Count (2)
+        0x81, 0x06, //     Input (Data, Var, Rel)
+        0xC0, //   End Collection
+        0xC0, // End Collection
+    ]
+}
+
+/// Issue #2781: a `HAS_PHYS_BUTTONS` RMI device takes its buttons
+/// from the HID Mouse collection (Linux `rmi_event` lets Button
+/// usages through to hid-input) — the map exists only with the
+/// quirk, decodes Button 1 / 2 to BTN_LEFT / BTN_RIGHT, and flags
+/// the ATTN-mode reset only for a non-zero X / Y, the way
+/// `rmi_event` schedules `reset_work`.
+fn smoke_hid_rmi_phys_buttons_from_hid_layer() -> TestResult {
+    use crate::hid_rmi::{DeviceQuirks, PhysButtonMap, PhysButtonReport};
+    use narf_input::evdev::{key, prop, EventType};
+    let desc = match narf_hid::parse(phys_button_mouse_descriptor()) {
+        Ok(d) => d,
+        Err(_) => return TestResult::Fail("mouse descriptor must parse"),
+    };
+    // No quirk → no HID-layer buttons (F$30 owns them).
+    if PhysButtonMap::for_quirks(DeviceQuirks::empty(), &desc).is_some() {
+        return TestResult::Fail("phys-button map must need HAS_PHYS_BUTTONS");
+    }
+    let Some(map) = PhysButtonMap::for_quirks(DeviceQuirks::HAS_PHYS_BUTTONS, &desc) else {
+        return TestResult::Fail("HAS_PHYS_BUTTONS + mouse buttons must yield a map");
+    };
+    if map.report_id() != 1 {
+        return TestResult::Fail("button report must be report id 1");
+    }
+    if map.declared_buttons() != (true, true, false) {
+        return TestResult::Fail("descriptor declares left + right only");
+    }
+    let want = |buttons, needs_reset| {
+        Some(PhysButtonReport {
+            buttons,
+            needs_reset,
+        })
+    };
+    if map.decode(&[0x01, 0x01, 0x00, 0x00]) != want((true, false, false), false) {
+        return TestResult::Fail("Button 1 must decode as BTN_LEFT, no reset");
+    }
+    if map.decode(&[0x01, 0x02, 0x00, 0x00]) != want((false, true, false), false) {
+        return TestResult::Fail("Button 2 must decode as BTN_RIGHT, no reset");
+    }
+    if map.decode(&[0x01, 0x00, 0x00, 0x00]) != want((false, false, false), false) {
+        return TestResult::Fail("all-released report must decode as no button");
+    }
+    // Non-zero motion: the device is in mouse emulation — Linux
+    // schedules the ATTN-mode reset.
+    if map.decode(&[0x01, 0x01, 0x05, 0x00]) != want((true, false, false), true) {
+        return TestResult::Fail("non-zero X must flag the ATTN reset");
+    }
+    // A short report is zero-padded (Linux `hid_report_raw_event`).
+    if map.decode(&[0x01, 0x03]) != want((true, true, false), false) {
+        return TestResult::Fail("short report must zero-pad, not drop");
+    }
+    // Other report ids (ATTN 0x0C) are not button reports.
+    if map
+        .decode(&[crate::hid_rmi::RMI_ATTN_REPORT_ID, 0x01, 0x00, 0x00])
+        .is_some()
+    {
+        return TestResult::Fail("ATTN report must not decode as a button report");
+    }
+    // Caps: exactly the declared buttons, no BUTTONPAD.
+    let mut caps = narf_input::evdev::DeviceCaps::new();
+    crate::i2c_hid_touch::add_rmi_phys_button_caps(&mut caps, &map);
+    if !caps.has(EventType::Key, key::BTN_LEFT)
+        || !caps.has(EventType::Key, key::BTN_RIGHT)
+        || caps.has(EventType::Key, key::BTN_MIDDLE)
+        || caps.has_prop(prop::BUTTONPAD)
+    {
+        return TestResult::Fail("phys-button caps must be BTN_LEFT + BTN_RIGHT, no BUTTONPAD");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-rmi",
+    smoke_hid_rmi_phys_buttons_from_hid_layer
+);
+
 fn smoke_hid_rmi_device_id_table_covers_canonical_vids() -> TestResult {
     use crate::hid_rmi::{
         match_device, DeviceQuirks, RMI_DEVICE_TABLE, USB_DEVICE_ID_RAZER_BLADE_14,
@@ -15892,6 +16011,49 @@ mod psmouse_smokes {
         smoke_i8042_mouse_resync_validates_polled_packet
     );
 
+    fn smoke_i8042_mouse_resync_polls_alps_packet() -> TestResult {
+        // An active ALPS pad resyncs through Linux `alps_poll`:
+        // POLL for one 6-byte packet whose first byte passes the
+        // model check, fed through the ALPS decoder — and the
+        // completed ALPS packet must count as the landed packet
+        // the resync waits for.
+        use crate::alps::ALPS_V3_PROTOCOL;
+        use crate::i8042_mouse;
+        use narf_input::{__reset_global_ring_for_test, init_global_ring};
+        init_global_ring(8);
+        __reset_global_ring_for_test();
+        i8042_mouse::__reset_for_test();
+        i8042_mouse::set_alps_protocol(ALPS_V3_PROTOCOL, [0x73, 0x02, 0x64]);
+        i8042_mouse::__set_initialized_for_test(true);
+        i8042_mouse::__set_recovery_state_for_test(PsmouseState::Resyncing);
+        let ok = super::i2c_hid_smokes::run_async(async move {
+            let mut fake = FakePs2::new(&[0x8f, 0x3e, 0x32, 0x01, 0x20, 0x3c]);
+            if !i8042_mouse::resync_with_transport(&mut fake).await {
+                return TestResult::Fail("ALPS resync with a valid polled packet must succeed");
+            }
+            if fake.sent.as_slice() != [0xF5, 0xEB, 0xF4] {
+                return TestResult::Fail("ALPS resync must send DISABLE, POLL, ENABLE");
+            }
+            if !fake.replies.is_empty() {
+                return TestResult::Fail("ALPS resync must consume the whole polled packet");
+            }
+            if i8042_mouse::recovery_state_for_test() != PsmouseState::Activated {
+                return TestResult::Fail("successful ALPS resync must return to Activated");
+            }
+            // A polled packet failing the model's first-byte
+            // check fails the resync.
+            i8042_mouse::__set_recovery_state_for_test(PsmouseState::Resyncing);
+            let mut fake = FakePs2::new(&[0x08, 0x3e, 0x32, 0x01, 0x20, 0x3c]);
+            if i8042_mouse::resync_with_transport(&mut fake).await {
+                return TestResult::Fail("ALPS resync must refuse a bad polled first byte");
+            }
+            TestResult::Pass
+        });
+        i8042_mouse::__reset_for_test();
+        ok
+    }
+    kernel_test_in!("drivers/input", smoke_i8042_mouse_resync_polls_alps_packet);
+
     fn smoke_i8042_mouse_resync_fails_on_short_poll() -> TestResult {
         use crate::i8042_mouse;
         use narf_input::{__reset_global_ring_for_test, init_global_ring};
@@ -16079,8 +16241,9 @@ mod psmouse_smokes {
         sent.push(0xE9);
         // RESET_DIS before the ALPS try (Linux `psmouse_extensions`).
         sent.push(0xF6);
-        // ALPS E6: SETRES(0xE6), SETSCALE11, SETSCALE11, GETINFO.
-        sent.extend_from_slice(&[0xE8, 0xE6, 0xE6, 0xE6, 0xE9]);
+        // ALPS E6 (Linux `alps_rpt_cmd`): SETRES(0), 3x
+        // SETSCALE11, GETINFO.
+        sent.extend_from_slice(&[0xE8, 0x00, 0xE6, 0xE6, 0xE6, 0xE9]);
         // Elantech magic knock: SETDEFAULTS, DISABLE, 3x
         // SETSCALE11, GETINFO.
         sent.extend_from_slice(&[0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9]);
@@ -16270,25 +16433,26 @@ mod psmouse_smokes {
         sent.push(0xE9);
         // RESET_DIS before the ALPS try (Linux `psmouse_extensions`).
         sent.push(0xF6);
-        // Boolean detect: E6, then E7.
-        sent.extend_from_slice(&[0xE8, 0xE6, 0xE6, 0xE6, 0xE9]);
-        sent.extend_from_slice(&[0xE8, 0xE7, 0xE7, 0xE7, 0xE9]);
+        // Boolean detect: E6, then E7 (each Linux `alps_rpt_cmd`:
+        // SETRES(0), the report byte 3x, GETINFO).
+        sent.extend_from_slice(&[0xE8, 0x00, 0xE6, 0xE6, 0xE6, 0xE9]);
+        sent.extend_from_slice(&[0xE8, 0x00, 0xE7, 0xE7, 0xE7, 0xE9]);
         // Full identify: E6, E7, EC, exit (EA).
-        sent.extend_from_slice(&[0xE8, 0xE6, 0xE6, 0xE6, 0xE9]);
-        sent.extend_from_slice(&[0xE8, 0xE7, 0xE7, 0xE7, 0xE9]);
-        sent.extend_from_slice(&[0xE8, 0xEC, 0xEC, 0xEC, 0xE9]);
+        sent.extend_from_slice(&[0xE8, 0x00, 0xE6, 0xE6, 0xE6, 0xE9]);
+        sent.extend_from_slice(&[0xE8, 0x00, 0xE7, 0xE7, 0xE7, 0xE9]);
+        sent.extend_from_slice(&[0xE8, 0x00, 0xEC, 0xEC, 0xEC, 0xE9]);
         sent.push(0xEA);
         sent
     }
 
     /// The v3 absolute-mode enable replies (command-mode entry +
-    /// the six register reads), copied from the
+    /// the seven register reads), copied from the
     /// `smoke_alps_enable_v3_wire` fixture — same transport, same
     /// sequence, so the negotiation fixture reuses it verbatim
     /// instead of re-deriving the nibble traffic.
-    const ALPS_V3_ENABLE_REPLIES: [u8; 21] = [
+    const ALPS_V3_ENABLE_REPLIES: [u8; 24] = [
         0x88, 0x07, 0x95, 0x00, 0x04, 0x00, 0x00, 0x06, 0x00, 0x00, 0x07, 0x00, 0x01, 0x44, 0x00,
-        0x01, 0x59, 0x00, 0x01, 0x62, 0x00,
+        0x01, 0x59, 0x00, 0x01, 0x63, 0x00, 0x01, 0x62, 0x00,
     ];
 
     fn smoke_psmouse_alps_negotiate_v3_absolute() -> TestResult {
@@ -20728,11 +20892,11 @@ mod alps_smokes {
             return TestResult::Fail("probe must return the v3 protocol");
         }
         // Wire: E6 report, E7 report, EC report, exit (EA).
-        // Per alps.txt the SETRES argument is the report
-        // byte itself (E6/E7/EC), not Linux's literal 0x00.
-        let want: [u8; 16] = [
-            0xe8, 0xe6, 0xe6, 0xe6, 0xe9, 0xe8, 0xe7, 0xe7, 0xe7, 0xe9, 0xe8, 0xec, 0xec, 0xec,
-            0xe9, 0xea,
+        // Each report is Linux `alps_rpt_cmd`: SETRES with a
+        // 0x00 argument, the report byte three times, GETINFO.
+        let want: [u8; 19] = [
+            0xe8, 0x00, 0xe6, 0xe6, 0xe6, 0xe9, 0xe8, 0x00, 0xe7, 0xe7, 0xe7, 0xe9, 0xe8, 0x00,
+            0xec, 0xec, 0xec, 0xe9, 0xea,
         ];
         if t.sent != want {
             return TestResult::Fail("probe wire bytes wrong");
@@ -20750,7 +20914,7 @@ mod alps_smokes {
         if probe_alps(&mut t).is_some() {
             return TestResult::Fail("bad E6 must reject");
         }
-        if t.sent != [0xe8, 0xe6, 0xe6, 0xe6, 0xe9] {
+        if t.sent != [0xe8, 0x00, 0xe6, 0xe6, 0xe6, 0xe9] {
             return TestResult::Fail("bad-E6 probe wire wrong");
         }
         // Good E6 but unidentifiable E7/EC: still rejected.
@@ -21722,16 +21886,133 @@ mod alps_smokes {
     kernel_test_in!("drivers/input/alps", smoke_alps_rejects_non_alps_packet);
 
     fn smoke_alps_enable_v1_v2_wire() -> TestResult {
-        let mut t = FakeAlpsTransport::new(&[]);
+        // Linux `alps_hw_init_v1_v2`: `alps_tap_mode(true)`
+        // (GETINFO, 2x DISABLE, SETRATE 0x0A, then the
+        // `alps_get_status` read-back F5-F5-F5-E9), the magic
+        // knock (4x DISABLE, ENABLE, SETPOLL), then SETSTREAM.
+        // Replies: the tap-mode GETINFO and the status report.
+        let mut t = FakeAlpsTransport::new(&[0x00, 0x00, 0x64, 0x0c, 0x00, 0x64]);
         if !enter_absolute_mode(&mut t, AlpsVersion::V1) {
             return TestResult::Fail("v1 enable failed");
         }
-        if t.sent != [0xf5, 0xf5, 0xf5, 0xf5, 0xf4, 0xf0] {
+        let want: [u8; 16] = [
+            0xe9, 0xf5, 0xf5, 0xf3, 0x0a, 0xf5, 0xf5, 0xf5, 0xe9, 0xf5, 0xf5, 0xf5, 0xf5, 0xf4,
+            0xf0, 0xea,
+        ];
+        if t.sent != want {
             return TestResult::Fail("v1/v2 enable wire wrong");
+        }
+        if !t.consumed_all() {
+            return TestResult::Fail("v1/v2 enable did not consume all replies");
+        }
+        // No status read-back: the bring-up fails before the
+        // knock, as Linux fails `alps_hw_init_v1_v2` when
+        // `alps_tap_mode` cannot read the status.
+        let mut t = FakeAlpsTransport::new(&[0x00, 0x00, 0x64]);
+        if enter_absolute_mode(&mut t, AlpsVersion::V2) {
+            return TestResult::Fail("v2 enable must fail without a status reply");
+        }
+        if t.sent != [0xe9, 0xf5, 0xf5, 0xf3, 0x0a, 0xf5, 0xf5, 0xf5, 0xe9] {
+            return TestResult::Fail("failed tap-mode status must stop before the knock");
         }
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/alps", smoke_alps_enable_v1_v2_wire);
+
+    fn smoke_alps_get_status_and_tap_mode_wire() -> TestResult {
+        // Linux `alps_get_status`: `alps_rpt_cmd(0, DISABLE)`,
+        // i.e. F5-F5-F5-E9 with no SETRES prefix.
+        let mut t = FakeAlpsTransport::new(&[0x0c, 0x00, 0x64]);
+        if get_status(&mut t) != Some([0x0c, 0x00, 0x64]) {
+            return TestResult::Fail("status report must return the GETINFO reply");
+        }
+        if t.sent != [0xf5, 0xf5, 0xf5, 0xe9] {
+            return TestResult::Fail("status report wire wrong");
+        }
+        let mut t = FakeAlpsTransport::new(&[0x0c]);
+        if get_status(&mut t).is_some() {
+            return TestResult::Fail("short status reply must fail");
+        }
+        // Linux `alps_tap_mode(false)`: GETINFO, 2x DISABLE,
+        // SETRES 0x00, then the status read-back.
+        let mut t = FakeAlpsTransport::new(&[0x00, 0x00, 0x64, 0x08, 0x00, 0x64]);
+        if !tap_mode(&mut t, false) {
+            return TestResult::Fail("tap mode off failed");
+        }
+        if t.sent != [0xe9, 0xf5, 0xf5, 0xe8, 0x00, 0xf5, 0xf5, 0xf5, 0xe9] {
+            return TestResult::Fail("tap mode off wire wrong");
+        }
+        if !t.consumed_all() {
+            return TestResult::Fail("tap mode did not consume all replies");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_get_status_and_tap_mode_wire
+    );
+
+    fn smoke_alps_poll_wire() -> TestResult {
+        // Linux `alps_poll`: POLL for one packet, first byte
+        // checked against the model.
+        let pkt = [0x8f, 0x3e, 0x32, 0x01, 0x20, 0x3c];
+        let mut t = FakeAlpsTransport::new(&pkt);
+        let mut packet = [0u8; 8];
+        if !poll(&mut t, ALPS_V3_PROTOCOL, 0x8f, &mut packet) {
+            return TestResult::Fail("v3 poll of a valid packet failed");
+        }
+        if t.sent != [0xeb] || packet[..6] != pkt || !t.consumed_all() {
+            return TestResult::Fail("v3 poll wire or packet wrong");
+        }
+        // A polled packet whose first byte fails the model
+        // check is refused.
+        let mut t = FakeAlpsTransport::new(&[0x08, 0x3e, 0x32, 0x01, 0x20, 0x3c]);
+        if poll(&mut t, ALPS_V3_PROTOCOL, 0x8f, &mut packet) {
+            return TestResult::Fail("poll must refuse a bad first byte");
+        }
+        // A short reply is refused.
+        let mut t = FakeAlpsTransport::new(&pkt[..3]);
+        if poll(&mut t, ALPS_V3_PROTOCOL, 0x8f, &mut packet) {
+            return TestResult::Fail("poll must refuse a short reply");
+        }
+        // The sync was lost on a trackstick-looking byte
+        // (`(badbyte & 0xc8) == 0x08`): the trackstick is polled
+        // for 6 more bytes over the start of the buffer.
+        let stick = [0x08, 0x01, 0x02, 0x03, 0x04, 0x05];
+        let mut replies = pkt.to_vec();
+        replies.extend_from_slice(&stick);
+        let mut t = FakeAlpsTransport::new(&replies);
+        if !poll(&mut t, ALPS_V3_PROTOCOL, 0x08, &mut packet) {
+            return TestResult::Fail("trackstick re-poll failed");
+        }
+        if t.sent != [0xeb, 0xeb] || packet[..6] != stick || !t.consumed_all() {
+            return TestResult::Fail("trackstick re-poll wire or packet wrong");
+        }
+        // An `ALPS_PASS` model wraps the poll in pass-through
+        // mode (`alps_passthrough_mode_v2`: 3x SETSCALE21 +
+        // DISABLE, then 3x SETSCALE11 + DISABLE), each followed
+        // by a drain of up to three stray bytes.
+        let pass = AlpsProtocol {
+            version: AlpsVersion::V2,
+            byte0: 0xf8,
+            mask0: 0xf8,
+            flags: FLAG_PASS,
+        };
+        let v2 = [0xf8, 0x5c, 0x58, 0x56, 0x3c, 0x1e];
+        let mut replies = vec![0xaa, 0xbb, 0xcc];
+        replies.extend_from_slice(&v2);
+        replies.extend_from_slice(&[0xdd, 0xee, 0xff]);
+        let mut t = FakeAlpsTransport::new(&replies);
+        if !poll(&mut t, pass, 0xf8, &mut packet) {
+            return TestResult::Fail("pass-through poll failed");
+        }
+        let want = [0xe7, 0xe7, 0xe7, 0xf5, 0xeb, 0xe6, 0xe6, 0xe6, 0xf5];
+        if t.sent != want || packet[..6] != v2 || !t.consumed_all() {
+            return TestResult::Fail("pass-through poll wire or packet wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_poll_wire);
 
     fn smoke_alps_enable_v5_wire() -> TestResult {
         let mut t = FakeAlpsTransport::new(&[]);
@@ -21789,10 +22070,13 @@ mod alps_smokes {
     fn smoke_alps_enable_v3_wire() -> TestResult {
         // Replies: command-mode entry (88-07-95), then the
         // GETINFO echo for each register read (0x0004, 0x0006,
-        // 0x0007, 0x0144, 0x0159, 0x0162) with value 0x00.
+        // 0x0007, 0x0144, 0x0159, 0x0163, 0x0162) with value
+        // 0x00. Linux `alps_hw_init_v3` reads 0x0163 before
+        // writing it: without that read the 0x0163 echo would
+        // answer the 0x0162 read and the bring-up would fail.
         let mut t = FakeAlpsTransport::new(&[
             0x88, 0x07, 0x95, 0x00, 0x04, 0x00, 0x00, 0x06, 0x00, 0x00, 0x07, 0x00, 0x01, 0x44,
-            0x00, 0x01, 0x59, 0x00, 0x01, 0x62, 0x00,
+            0x00, 0x01, 0x59, 0x00, 0x01, 0x63, 0x00, 0x01, 0x62, 0x00,
         ]);
         if !enter_absolute_mode(&mut t, AlpsVersion::V3) {
             return TestResult::Fail("v3 enable failed");
@@ -21984,7 +22268,7 @@ mod alps_smokes {
         ];
         replies.extend_from_slice(&[
             0x88, 0x07, 0x95, 0x00, 0x04, 0x00, 0x00, 0x06, 0x00, 0x00, 0x07, 0x00, 0x01, 0x44,
-            0x00, 0x01, 0x59, 0x00, 0x01, 0x62, 0x00,
+            0x00, 0x01, 0x59, 0x00, 0x01, 0x63, 0x00, 0x01, 0x62, 0x00,
         ]);
         let mut fake = FakePs2Alps(FakeAlpsTransport::new(&replies));
         let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);

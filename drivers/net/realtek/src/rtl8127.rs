@@ -172,7 +172,10 @@ pub(crate) const EEM_NORMAL: u8 = 0x00;
 pub(crate) const EEM_CONFIG_WRITE: u8 = 0xC0;
 
 // TPPoll doorbell.
-pub(crate) const TPPOLL_NPQ: u8 = 1 << 6;
+/// TxPoll_8125 normal-priority doorbell: the 8125 family is kicked
+/// with a 16-bit write of BIT(0) at 0x90, not the legacy NPQ (bit 6)
+/// byte at TxPoll 0x38 (Linux `rtl8169_doorbell`).
+pub(crate) const TPPOLL_8125_NPQ: u16 = 1;
 
 // TCR bits.
 pub(crate) const TCR_MXDMA_UNLIMITED: u32 = 0b111 << 8;
@@ -2183,7 +2186,7 @@ impl Rtl8127Nic {
 
         // Ring the TX doorbell at TxPoll_8125 (0x90).
         // SAFETY: identity-mapped MMIO.
-        unsafe { self.mmio.write8(REG_TPPOLL_8125, TPPOLL_NPQ) };
+        unsafe { self.mmio.write16(REG_TPPOLL_8125, TPPOLL_8125_NPQ) };
 
         *head_g = (*head_g + 1) % (RING_LEN as u32);
         drop(head_g);

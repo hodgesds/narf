@@ -68,9 +68,14 @@
 //! pack used at enumeration; the per-pack sysfs node exposes both the
 //! `charge_*` and the `energy_*` properties.
 //!
-//! PEC (SMBus packet error checking) is not used, matching the
-//! default of other SBS host stacks; the ICH host driver does
-//! not expose PEC framing. The DesignWare I2C host is not wired
+//! PEC (SMBus packet error checking) is negotiated per battery as
+//! Linux's `sbs_update_presence` does: `SpecificationInfo()` is read
+//! without PEC, and a battery whose version field is 3 ("1.1 with
+//! PEC") has every later transaction at 0x0B framed with PEC, which
+//! the ICH host appends and checks in hardware (`smbus::Smbus::*_pec`).
+//! Selector, manager and charger traffic never uses PEC, and a host
+//! without hardware PEC runs the same reads without it, as i801 does.
+//! The DesignWare I2C host is not wired
 //! as a transport here — ACPI0002 subsystems hang off the SMBus
 //! host by definition (ACPI §10.1); the [`SbsTransport`] seam is
 //! where an I2C-backed transport would attach.
@@ -78,6 +83,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_acpi::battery::{
     canonical_technology_name, BatteryInfo, BatteryState, BatteryStatus, BatteryTech, PowerUnit,
@@ -136,6 +142,11 @@ pub const CMD_MANUFACTURER_NAME: u8 = 0x20;
 pub const CMD_DEVICE_NAME: u8 = 0x21;
 pub const CMD_DEVICE_CHEMISTRY: u8 = 0x22;
 pub const CMD_MANUFACTURER_DATA: u8 = 0x23;
+
+/// `SpecificationInfo()` version field value for "Smart Battery Data
+/// Specification 1.1 with optional PEC support" (SBS Data
+/// Specification §5.1.25; Linux `SBS_VERSION_1_1_WITH_PEC`).
+pub const SPEC_VERSION_1_1_WITH_PEC: u8 = 3;
 
 /// `RunTimeToEmpty()` value meaning "not available" (the battery
 /// is charging, or cannot estimate).
@@ -253,13 +264,33 @@ pub trait SbsTransport {
     /// bytes that followed the on-wire count byte. For SBS identity
     /// strings the first returned byte is the first character.
     fn read_block(&self, addr: u8, cmd: u8) -> Result<Vec<u8>, SbsError>;
+    /// Frame every later transaction at [`ADDR_BATTERY`] with SMBus
+    /// PEC (`enabled`) or without it — the battery client's
+    /// `I2C_CLIENT_PEC` flag in Linux. Other addresses never use PEC.
+    /// A transport without PEC framing ignores the request, as i801
+    /// ignores `I2C_CLIENT_PEC` on a host without hardware PEC.
+    fn set_battery_pec(&self, enabled: bool) {
+        let _ = enabled;
+    }
 }
 
 /// Production transport over the platform crate's ICH SMBus host
-/// controller. Stateless: every call borrows the probed
-/// controller through `smbus::with_controller`.
+/// controller. Every call borrows the probed controller through
+/// `smbus::with_controller`; the only state is the battery
+/// address's PEC flag, kept in `ICH_BATTERY_PEC` because the one
+/// SMBus host has one 0x0B client.
 #[derive(Debug)]
 pub struct IchSmbusTransport;
+
+/// PEC flag for [`ADDR_BATTERY`] on the ICH host
+/// ([`SbsTransport::set_battery_pec`]). Set and used under the SBS
+/// subsystem lock, together with the slot selection it belongs to.
+static ICH_BATTERY_PEC: AtomicBool = AtomicBool::new(false);
+
+/// Whether a transaction at `addr` on the ICH host carries PEC.
+fn ich_pec(addr: u8) -> bool {
+    addr == ADDR_BATTERY && ICH_BATTERY_PEC.load(Ordering::Relaxed)
+}
 
 /// Linux drivers/power/supply/sbs-battery.c budgets one attempt plus
 /// i2c_retry_count; sbs-manager.c budgets three attempts total. NARF
@@ -277,7 +308,8 @@ fn retry_read<T>(addr: u8, mut read: impl FnMut() -> Result<T, SbsError>) -> Res
                     | SmbusError::DeviceError
                     | SmbusError::BusError
                     | SmbusError::Failed
-                    | SmbusError::Timeout,
+                    | SmbusError::Timeout
+                    | SmbusError::PecError,
                 ),
             ) => (),
             result => return result,
@@ -288,8 +320,9 @@ fn retry_read<T>(addr: u8, mut read: impl FnMut() -> Result<T, SbsError>) -> Res
 
 impl SbsTransport for IchSmbusTransport {
     fn read_word(&self, addr: u8, cmd: u8) -> Result<u16, SbsError> {
+        let pec = ich_pec(addr);
         retry_read(addr, || {
-            match crate::smbus::with_controller(|c| c.read_word_data(addr, cmd)) {
+            match crate::smbus::with_controller(|c| c.read_word_data_pec(addr, cmd, pec)) {
                 Some(r) => r.map_err(SbsError::from),
                 None => Err(SbsError::NoController),
             }
@@ -297,21 +330,28 @@ impl SbsTransport for IchSmbusTransport {
     }
 
     fn write_word(&self, addr: u8, cmd: u8, value: u16) -> Result<(), SbsError> {
-        match crate::smbus::with_controller(|c| c.write_word_data(addr, cmd, value)) {
+        let pec = ich_pec(addr);
+        match crate::smbus::with_controller(|c| c.write_word_data_pec(addr, cmd, value, pec)) {
             Some(r) => r.map_err(SbsError::from),
             None => Err(SbsError::NoController),
         }
     }
 
     fn read_block(&self, addr: u8, cmd: u8) -> Result<Vec<u8>, SbsError> {
+        let pec = ich_pec(addr);
         let mut buf = [0u8; 32];
         retry_read(addr, || {
-            match crate::smbus::with_controller(|c| c.read_block_data(addr, cmd, &mut buf)) {
+            match crate::smbus::with_controller(|c| c.read_block_data_pec(addr, cmd, &mut buf, pec))
+            {
                 Some(Ok(n)) => Ok(buf[..n].to_vec()),
                 Some(Err(e)) => Err(SbsError::from(e)),
                 None => Err(SbsError::NoController),
             }
         })
+    }
+
+    fn set_battery_pec(&self, enabled: bool) {
+        ICH_BATTERY_PEC.store(enabled, Ordering::Relaxed);
     }
 }
 
@@ -341,6 +381,12 @@ impl SpecificationInfo {
             v_scale: ((raw >> 8) & 0x0F) as u8,
             ip_scale: ((raw >> 12) & 0x0F) as u8,
         }
+    }
+
+    /// The battery implements SMBus PEC (version 3, "1.1 with PEC";
+    /// Linux `SBS_VERSION_1_1_WITH_PEC`).
+    pub fn supports_pec(&self) -> bool {
+        self.version == SPEC_VERSION_1_1_WITH_PEC
     }
 }
 
@@ -700,6 +746,9 @@ pub struct SbsBattery<T: SbsTransport> {
     transport: Arc<T>,
     slot: u8,
     selector: Option<SelectorKind>,
+    /// Transactions with this battery carry SMBus PEC
+    /// ([`negotiate_pec`]).
+    pec: bool,
     info: SbsInfo,
     last_status: Option<(u16, ChargeState)>,
 }
@@ -707,6 +756,11 @@ pub struct SbsBattery<T: SbsTransport> {
 impl<T: SbsTransport> SbsBattery<T> {
     pub fn slot(&self) -> u8 {
         self.slot
+    }
+
+    /// Whether this battery's transactions carry SMBus PEC.
+    pub fn pec(&self) -> bool {
+        self.pec
     }
 
     pub fn info(&self) -> &SbsInfo {
@@ -785,6 +839,9 @@ impl<T: SbsTransport> SbsBattery<T> {
     /// the driver would otherwise publish one battery's data
     /// under another slot's identity.
     fn select_and_verify(&self) -> Result<(), SbsError> {
+        // Every slot answers at 0x0B, so the PEC flag follows the
+        // battery being addressed, like Linux's per-client flag.
+        self.transport.set_battery_pec(self.pec);
         if let Some(kind) = self.selector {
             selector_select(&*self.transport, kind, self.slot)?;
             let serial = self.transport.read_word(ADDR_BATTERY, CMD_SERIAL_NUMBER)?;
@@ -930,6 +987,20 @@ fn read_capacity_word<T: SbsTransport>(t: &T, cmd: u8, watts: bool) -> Result<u1
     value
 }
 
+/// Decide PEC for the battery now answering at 0x0B, as Linux's
+/// `sbs_update_presence` does: read `SpecificationInfo()` without
+/// PEC and enable PEC only for version 3 ("1.1 with PEC"). A failed
+/// read falls back to no PEC. The transport is left set to the
+/// result, so the reads that follow use it.
+fn negotiate_pec<T: SbsTransport>(t: &T) -> bool {
+    t.set_battery_pec(false);
+    let pec = t
+        .read_word(ADDR_BATTERY, CMD_SPECIFICATION_INFO)
+        .is_ok_and(|raw| SpecificationInfo::decode(raw).supports_pec());
+    t.set_battery_pec(pec);
+    pec
+}
+
 // ── Subsystem discovery ─────────────────────────────────────────
 
 /// A discovered SBS subsystem: the batteries that probed and
@@ -1030,6 +1101,7 @@ pub fn discover<T: SbsTransport>(transport: Arc<T>, sbs_count: u8) -> SbsSubsyst
                 continue;
             }
         }
+        let pec = negotiate_pec(&*transport);
         let info = match SbsBattery::read_info(&*transport) {
             Ok(info) => info,
             Err(_) => continue,
@@ -1046,6 +1118,7 @@ pub fn discover<T: SbsTransport>(transport: Arc<T>, sbs_count: u8) -> SbsSubsyst
             transport: transport.clone(),
             slot,
             selector,
+            pec,
             info,
             last_status: None,
         });
@@ -1140,6 +1213,9 @@ pub fn snapshots() -> Vec<(BatteryInfo, BatteryState)> {
 #[path = "sbs_ac_poll.rs"]
 mod ac_poll;
 
+#[path = "sbs_manager_supply.rs"]
+mod manager_supply;
+
 /// Poll every discovered SBS battery, driving the notify
 /// fan-out. Returns how many batteries polled successfully.
 pub fn poll_all() -> usize {
@@ -1210,6 +1286,10 @@ pub fn init() {
     }
     if let Some(info) = sub.charger_info {
         charger::publish(&dev.path, info);
+    }
+    if manager_supply::has_manager(sub.manager()) {
+        let ltc1760 = manager_supply::ltc1760_requested(narf_boot::cmdline());
+        manager_supply::publish(&dev.path, ltc1760);
     }
     *SUBSYSTEM.lock() = Some(sub);
     if has_packs {
@@ -1294,6 +1374,8 @@ mod tests {
         /// Word read/written, or block payload length.
         value: u32,
         ok: bool,
+        /// The transaction was framed with PEC.
+        pec: bool,
     }
 
     #[derive(Debug)]
@@ -1351,10 +1433,28 @@ mod tests {
         selector: Option<FakeSelector>,
         manager_state: Option<u16>,
         charger_spec_info: Option<u16>,
+        /// PEC flag for 0x0B, as last set by the driver.
+        battery_pec: bool,
         log: Vec<LogEntry>,
     }
 
     impl FakeInner {
+        /// Whether a transaction at `addr` goes out with PEC.
+        fn pec(&self, addr: u8) -> bool {
+            addr == ADDR_BATTERY && self.battery_pec
+        }
+
+        /// A PEC transaction with a battery that does not implement
+        /// PEC (SpecificationInfo version other than 3) gets no PEC
+        /// byte back, so the host's check fails.
+        fn pec_mismatch(&self, addr: u8) -> bool {
+            self.pec(addr)
+                && self.routed_battery().is_some_and(|bat| {
+                    bat.word(CMD_SPECIFICATION_INFO)
+                        .is_none_or(|raw| !SpecificationInfo::decode(raw).supports_pec())
+                })
+        }
+
         /// SelectorState as the device composes it: OK_TO_USE
         /// bits track physical presence; USE_NEXT is whatever
         /// the host last wrote.
@@ -1410,6 +1510,9 @@ mod tests {
                     }
                     Err(SbsError::NotPresent)
                 }
+                ADDR_BATTERY if self.pec_mismatch(addr) => {
+                    Err(SbsError::Transport(SmbusError::PecError))
+                }
                 ADDR_BATTERY => match self.routed_battery() {
                     Some(bat) => bat
                         .word(cmd)
@@ -1421,6 +1524,9 @@ mod tests {
         }
 
         fn write_word(&mut self, addr: u8, cmd: u8, value: u16) -> Result<(), SbsError> {
+            if self.pec_mismatch(addr) {
+                return Err(SbsError::Transport(SmbusError::PecError));
+            }
             if (addr, cmd) == (ADDR_BATTERY, CMD_BATTERY_MODE) {
                 let slot = self.selector.as_ref().map_or(0, |s| s.routed);
                 let bat = self
@@ -1452,6 +1558,9 @@ mod tests {
             if addr != ADDR_BATTERY {
                 return Err(SbsError::NotPresent);
             }
+            if self.pec_mismatch(addr) {
+                return Err(SbsError::Transport(SmbusError::PecError));
+            }
             match self.routed_battery() {
                 Some(bat) => bat
                     .block(cmd)
@@ -1480,6 +1589,7 @@ mod tests {
                     selector,
                     manager_state,
                     charger_spec_info,
+                    battery_pec: false,
                     log: Vec::new(),
                 }),
             }
@@ -1502,12 +1612,14 @@ mod tests {
             let mut inner = self.inner.lock();
             let result = inner.read_word(addr, cmd);
             let value = result.as_ref().map(|v| *v as u32).unwrap_or(0);
+            let pec = inner.pec(addr);
             inner.log.push(LogEntry {
                 op: Op::ReadWord,
                 addr,
                 cmd,
                 value,
                 ok: result.is_ok(),
+                pec,
             });
             result
         }
@@ -1515,12 +1627,14 @@ mod tests {
         fn write_word(&self, addr: u8, cmd: u8, value: u16) -> Result<(), SbsError> {
             let mut inner = self.inner.lock();
             let result = inner.write_word(addr, cmd, value);
+            let pec = inner.pec(addr);
             inner.log.push(LogEntry {
                 op: Op::WriteWord,
                 addr,
                 cmd,
                 value: value as u32,
                 ok: result.is_ok(),
+                pec,
             });
             result
         }
@@ -1529,14 +1643,20 @@ mod tests {
             let mut inner = self.inner.lock();
             let result = inner.read_block(addr, cmd);
             let value = result.as_ref().map(|p| p.len() as u32).unwrap_or(0);
+            let pec = inner.pec(addr);
             inner.log.push(LogEntry {
                 op: Op::ReadBlock,
                 addr,
                 cmd,
                 value,
                 ok: result.is_ok(),
+                pec,
             });
             result
+        }
+
+        fn set_battery_pec(&self, enabled: bool) {
+            self.inner.lock().battery_pec = enabled;
         }
     }
 
@@ -1692,14 +1812,24 @@ mod tests {
         check!(bstate.remaining_capacity == 3068, "mapped remaining");
         check!(bstate.present_voltage_mv == 12345, "mapped voltage");
 
-        // Conversation shape: units come first (BatteryMode
-        // before any capacity is interpreted), and the Current
-        // read is pinned to the exact on-wire word for −1500 mA.
+        // Conversation shape: the PEC negotiation's
+        // SpecificationInfo read comes first (Linux
+        // `sbs_update_presence`), then units (BatteryMode before
+        // any capacity is interpreted), and the Current read is
+        // pinned to the exact on-wire word for −1500 mA.
         let log = bus.log();
-        let first_batt = log.iter().find(|e| e.addr == ADDR_BATTERY);
+        let mut batt = log.iter().filter(|e| e.addr == ADDR_BATTERY);
         check!(
-            matches!(first_batt, Some(e) if e.op == Op::ReadWord && e.cmd == CMD_BATTERY_MODE),
-            "first battery transaction must be the BatteryMode read"
+            matches!(batt.next(), Some(e) if e.op == Op::ReadWord && e.cmd == CMD_SPECIFICATION_INFO && !e.pec),
+            "first battery transaction must be the PEC-less SpecificationInfo read"
+        );
+        check!(
+            matches!(batt.next(), Some(e) if e.op == Op::ReadWord && e.cmd == CMD_BATTERY_MODE),
+            "second battery transaction must be the BatteryMode read"
+        );
+        check!(
+            !bat.pec() && !log.iter().any(|e| e.pec),
+            "a version 1 (1.1 without PEC) battery must never get PEC"
         );
         let cur = log
             .iter()
@@ -2340,4 +2470,102 @@ mod tests {
         "drivers-platform-sbs",
         smoke_sbs_system_manager_presented_battery
     );
+
+    /// Battery A as a "1.1 with PEC" part (SpecificationInfo
+    /// version 3, revision 1).
+    fn battery_a_pec() -> FakeBattery {
+        let mut a = battery_a();
+        a.set_word(CMD_SPECIFICATION_INFO, 0x0031);
+        a
+    }
+
+    fn smoke_sbs_pec_negotiated_per_battery() -> TestResult {
+        // Linux `sbs_update_presence` (#2752): SpecificationInfo is
+        // read without PEC, and only version 3 turns PEC on for the
+        // battery. The fake fails a PEC transaction with a pack
+        // that does not implement PEC, as a real host's check would.
+        check!(
+            SpecificationInfo::decode(0x0031).supports_pec()
+                && !SpecificationInfo::decode(0x0011).supports_pec()
+                && !SpecificationInfo::decode(0x0021).supports_pec(),
+            "only version 3 is 1.1 with PEC"
+        );
+
+        let bus = Arc::new(FakeBus::new(
+            vec![Some(battery_a_pec())],
+            None,
+            None,
+            Some(0x0000),
+        ));
+        let sub = discover(bus.clone(), 0);
+        check!(sub.batteries().len() == 1, "PEC battery published");
+        let bat = &sub.batteries()[0];
+        check!(bat.pec(), "a version 3 battery must use PEC");
+        check!(
+            bat.info().device_chemistry == "LION",
+            "identity strings read under PEC"
+        );
+        check!(
+            matches!(bat.read_status(), Ok(st) if st.remaining_capacity == 3068),
+            "status read under PEC"
+        );
+        let log = bus.log();
+        let mut batt = log.iter().filter(|e| e.addr == ADDR_BATTERY);
+        check!(
+            matches!(batt.next(), Some(e) if e.cmd == CMD_SPECIFICATION_INFO && !e.pec),
+            "the negotiation read goes without PEC"
+        );
+        check!(
+            batt.all(|e| e.pec && e.ok),
+            "every later battery transaction carries PEC"
+        );
+        check!(
+            !log.iter().any(|e| e.addr != ADDR_BATTERY && e.pec),
+            "charger traffic never carries PEC"
+        );
+
+        // Behind a selector the flag follows the addressed pack.
+        let bus = Arc::new(FakeBus::new(
+            vec![Some(battery_a_pec()), Some(battery_b())],
+            Some(FakeSelector {
+                info: 0x0023,
+                use_next: 0x1000,
+                routed: 0,
+                embedded: false,
+            }),
+            None,
+            None,
+        ));
+        let sub = discover(bus.clone(), 2);
+        let [a, b] = sub.batteries() else {
+            return TestResult::Fail("two batteries required");
+        };
+        check!(a.pec() && !b.pec(), "PEC follows each pack's version");
+        check!(
+            b.read_status().is_ok() && a.read_status().is_ok() && b.read_status().is_ok(),
+            "alternating status reads succeed"
+        );
+        let log = bus.log();
+        check!(
+            log.iter().filter(|e| e.addr == ADDR_BATTERY).all(|e| e.ok),
+            "no battery transaction went out with the other pack's flag"
+        );
+        check!(
+            !log.iter().any(|e| e.addr != ADDR_BATTERY && e.pec),
+            "selector traffic never carries PEC"
+        );
+        let remaining = |value: u32| {
+            log.iter()
+                .filter(|e| e.cmd == CMD_REMAINING_CAPACITY && e.value == value)
+                .map(|e| e.pec)
+                .collect::<Vec<_>>()
+        };
+        check!(remaining(3068) == [true], "pack A status read with PEC");
+        check!(
+            remaining(4000) == [false, false],
+            "pack B status reads without PEC"
+        );
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers-platform-sbs", smoke_sbs_pec_negotiated_per_battery);
 }

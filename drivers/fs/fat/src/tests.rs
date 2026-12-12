@@ -2527,3 +2527,8 @@ kernel_test_in!(
 
 #[path = "tests_io.rs"]
 mod io;
+
+// ── narf.esp_rw=: staging an EFI image on the machine's own ESP ─────
+
+#[path = "tests_esp_rw.rs"]
+mod esp_rw;

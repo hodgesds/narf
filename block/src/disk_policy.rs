@@ -18,6 +18,13 @@
 //! | `root-ro`   | nothing; the designated root may be mounted read-only       |
 //! | `root-rw`   | designated btrfs/ext4 root and its verified EFI partition   |
 //!
+//! `narf.esp_rw=PARTUUID=<uuid>` (under `boot-only` or `root-ro` only) adds
+//! exactly one GPT EFI System Partition to what is writable: the one whose
+//! GPT unique partition GUID is `<uuid>`, once it proves FAT and unique (see
+//! [`designate_esp`]). It is the dedicated allowance a self-update boot uses
+//! to stage a new EFI image on the machine's own ESP; its disk, its sibling
+//! partitions and every other disk stay read-only.
+//!
 //! `boot-only`:
 //! - The guard rejects every [`BlockDeviceSync::write`] with
 //!   [`BlockIoError::ReadOnly`] (logged once per device) unless the device's
@@ -41,8 +48,9 @@
 //!   its never-reused [`DevId`], never by name — passes writes. The whole
 //!   disk device and every other disk stay read-only. The root's unique,
 //!   verified GPT ESP is also writable; see `block/specification/spec.md` §3.5.
-//! - Under `root-ro` no guard ever passes a write; the distro path's tmpfs
-//!   overlay provides the writable view.
+//! - Under `root-ro` no guard passes a write (but the boot-log stick's and a
+//!   `narf.esp_rw=` ESP's); the distro path's tmpfs overlay provides the
+//!   writable view.
 //! - The designation is revoked for the rest of the boot (every write refused
 //!   again, banner printed) if the designated device is unregistered or
 //!   replaced, or another device carrying the same filesystem UUID appears.
@@ -77,6 +85,10 @@ mod esp;
 
 /// Kernel argument selecting the policy.
 pub const ARG: &str = "narf.disks";
+
+/// Kernel argument naming the EFI System Partition (`PARTUUID=<uuid>`) that
+/// `boot-only` / `root-ro` may write ([`designate_esp`]).
+pub const ESP_RW_ARG: &str = "narf.esp_rw";
 
 /// Which block devices may be written.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -223,8 +235,31 @@ pub fn init_from_cmdline() -> DiskPolicy {
             "; plus the boot-log USB stick partition once its /NARFLOG.ID matches narf.bootlog= (the log stick)",
         );
     }
+    let esp_rw = esp_rw_arg_text();
+    if let Some(note) = esp_rw_note(policy, esp_rw.as_deref()) {
+        line.push_str(&note);
+    }
     framed(&line);
     policy
+}
+
+/// What [`init_from_cmdline`]'s banner adds for `narf.esp_rw=` (`arg`: its
+/// single value, `None` when absent or repeated).
+pub fn esp_rw_note(policy: DiskPolicy, arg: Option<&str>) -> Option<String> {
+    let arg = arg?;
+    Some(match (policy, parse_esp_rw(arg)) {
+        (DiskPolicy::BootOnly | DiskPolicy::RootRo, Some(_)) => alloc::format!(
+            "; plus the EFI System Partition whose PARTUUID matches {ESP_RW_ARG}={arg} \
+             (once verified; nothing else on its disk)"
+        ),
+        (DiskPolicy::BootOnly | DiskPolicy::RootRo, None) => alloc::format!(
+            "; {ESP_RW_ARG}={arg} not understood (expected PARTUUID=<uuid>): no ESP is writable"
+        ),
+        (DiskPolicy::All | DiskPolicy::RootRw, _) => alloc::format!(
+            "; {ESP_RW_ARG}= is ignored under {ARG}={} (it applies to boot-only and root-ro)",
+            policy.as_str()
+        ),
+    })
 }
 
 /// The console line [`init_from_cmdline`] prints for the active policy.
@@ -462,6 +497,13 @@ pub enum PolicyError {
     AlreadyDesignated,
     /// An earlier designation was revoked; nothing is designated again.
     Revoked,
+    /// [`designate_esp`]: the active policy is not `boot-only` or `root-ro`,
+    /// or the command line has no single well-formed
+    /// `narf.esp_rw=PARTUUID=<uuid>`.
+    NoEspArg,
+    /// [`designate_esp`]: the device is not an unstacked GPT EFI System
+    /// Partition holding FAT.
+    NotAnEsp,
 }
 
 #[derive(Clone, Debug)]
@@ -505,6 +547,64 @@ pub fn root_uuid_arg() -> Option<[u8; 16]> {
         .strip_prefix("UUID=")
         .or_else(|| text.strip_prefix("uuid="))?;
     parse_uuid(uuid)
+}
+
+/// Test-only override of the command line's `narf.esp_rw=` value.
+static ESP_RW_ARG_OVERRIDE: IrqSafeSpinLock<Option<Option<String>>> = IrqSafeSpinLock::new(None);
+
+/// The single `narf.esp_rw=` value on the command line (`None` when absent
+/// or repeated).
+fn esp_rw_arg_text() -> Option<String> {
+    if let Some(over) = ESP_RW_ARG_OVERRIDE.lock().clone() {
+        return over;
+    }
+    let mut values = narf_boot::args().values(ESP_RW_ARG);
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    Some(String::from(first))
+}
+
+/// `PARTUUID=<uuid>` (prefix in either case) with a nonzero UUID.
+fn parse_esp_rw(text: &str) -> Option<[u8; 16]> {
+    let uuid = text
+        .strip_prefix("PARTUUID=")
+        .or_else(|| text.strip_prefix("partuuid="))?;
+    parse_uuid(uuid).filter(|id| *id != [0; 16])
+}
+
+/// The GPT unique partition GUID `narf.esp_rw=PARTUUID=` names, when the
+/// command line has exactly one well-formed, nonzero one and the active
+/// policy honours it (`boot-only` or `root-ro`).
+pub fn esp_rw_partuuid_arg() -> Option<[u8; 16]> {
+    if !matches!(policy(), DiskPolicy::BootOnly | DiskPolicy::RootRo) {
+        return None;
+    }
+    parse_esp_rw(&esp_rw_arg_text()?)
+}
+
+/// Test-only: replace the command line's `narf.esp_rw=` value (`Some(None)`
+/// = absent; `None` = use the real command line).
+#[doc(hidden)]
+pub fn __set_esp_rw_arg_for_test(value: Option<Option<&str>>) {
+    *ESP_RW_ARG_OVERRIDE.lock() = value.map(|v| v.map(String::from));
+}
+
+/// Designate the GPT EFI System Partition `device_name` as writable under
+/// `narf.esp_rw=PARTUUID=<uuid>` (`boot-only` / `root-ro` only).
+///
+/// ESP mounting calls this for the partition whose GPT unique GUID matched,
+/// before the FAT volume is constructed, so the mount sees a writable
+/// device. The partition must carry the ESP type GUID, not be a stacked
+/// view, hold FAT, and be the only registered device with that PARTUUID.
+/// Only its never-reused [`DevId`] becomes writable: not its disk, not its
+/// sibling partitions, not a view stacked on it. Removal, replacement, or a
+/// second device with the PARTUUID revokes it for the rest of the boot.
+/// Succeeds at most once per boot; calling it again for the designated
+/// partition is `Ok`.
+pub fn designate_esp(device_name: &str) -> Result<(), PolicyError> {
+    esp::designate_explicit(device_name)
 }
 
 /// Test-only: replace the command line's `root=` value (`Some(None)` = no
@@ -802,10 +902,12 @@ pub fn automount_allowed(device_name: &str) -> bool {
 pub fn write_allowed(device_name: &str) -> bool {
     match policy() {
         DiskPolicy::All => true,
-        DiskPolicy::BootOnly => is_boot_medium(device_name),
-        DiskPolicy::RootRo => {
-            entry_named(device_name).is_some_and(|e| log_stick_writable(e.dev_id))
+        DiskPolicy::BootOnly => {
+            is_boot_medium(device_name)
+                || entry_named(device_name).is_some_and(|e| esp::writable(e.dev_id))
         }
+        DiskPolicy::RootRo => entry_named(device_name)
+            .is_some_and(|e| log_stick_writable(e.dev_id) || esp::writable(e.dev_id)),
         DiskPolicy::RootRw => entry_named(device_name).is_some_and(|e| {
             dev_writable(e.dev_id)
                 || esp::writable(e.dev_id)
@@ -979,8 +1081,8 @@ impl PolicyGuard {
 fn permits_write(disk: DiskId, dev: DevId, write_parent: Option<DevId>) -> bool {
     match policy() {
         DiskPolicy::All => true,
-        DiskPolicy::BootOnly => disk_trusted(disk),
-        DiskPolicy::RootRo => log_stick_writable(dev),
+        DiskPolicy::BootOnly => disk_trusted(disk) || esp::writable(dev),
+        DiskPolicy::RootRo => log_stick_writable(dev) || esp::writable(dev),
         DiskPolicy::RootRw => {
             dev_writable(dev)
                 || esp::writable(dev)
