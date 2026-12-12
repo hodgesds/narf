@@ -2302,7 +2302,7 @@ offline, so it never silently moves only part of a domain. Linux has no
 per-domain control at all: its mitigation selection is a boot-time
 system-wide choice, and the only runtime granularity is per-task `prctl`.
 
-On x86 the CPU telemetry worker snapshots CPUID once on its owning CPU,
+On x86 a pinned power task snapshots CPUID once on its owning CPU,
 including identity, address widths, CLFLUSH size and Linux feature names.
 The long-mode flag supplies the x86-64 operating mode to `lscpu`. AVX-family
 flags require OSXSAVE and enabled XMM/YMM state. Unavailable address widths
@@ -2313,7 +2313,8 @@ CPU IDs. `install_cpu_frequency_hook(fn(u32) -> Option<u64>)` supplies cached
 per-CPU busy frequency in kHz; procfs formats `cpu MHz` with three decimal
 places. Unavailable/zero readings print `Unknown`, never an invented value.
 The provider must not wait, access hardware or issue remote CPU calls while
-serving proc reads. On x86 the power telemetry workers supply this hook.
+serving proc reads. On x86 power supplies this hook from the APERF/MPERF
+counts of each CPU's last scheduler tick.
 
 The procfs task-info hook takes a `TaskInfoQuery`: liveness, inode ownership
 and `comm` use `Identity` (pid/comm/effective uid/gid only, no mm, argv, fd or

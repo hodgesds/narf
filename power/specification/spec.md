@@ -286,23 +286,23 @@ registered state.
 ### 3.2 DVFS
 
 On x86, `cpu_frequency::start()` installs a read-only procfs frequency
-provider and starts a pinned telemetry worker on each online CPU, independent
-of governor availability. `current_khz(cpu)` returns a cached busy-frequency
-measurement or `None`. Workers sample CPUID-admitted APERF/MPERF counters
-every 100 ms using GP-safe reads with local IRQs masked. CPU base frequency
-comes from CPUID 16h or AMD P0, with calibrated invariant TSC as fallback;
-base frequency times delta APERF / delta MPERF yields kHz. TSC calibration
-separately governs sample age. No counter is
-reset and no performance-control register is written. Missing calibration,
-zero deltas, counter resets/read faults and samples older than 500 ms are
-unavailable. On APERF/MPERF-capable x86 systems,
+provider, independent of governor availability, and records each online CPU's
+CPUID on that CPU. `current_khz(cpu)` reports the CPU's busy frequency over
+its last scheduler tick, as Linux `arch_freq_get_on_cpu` does: the CPU base
+frequency (CPUID 16h or AMD P0, with calibrated invariant TSC as fallback)
+times delta APERF / delta MPERF of that tick. Every CPU reads its own counters
+in its tick (`freq_invariance`, `arch_scale_freq_tick`) with interrupts masked
+and keeps the counts under a sequence count; readers copy them and never read
+MSRs or wait for another CPU. The counts are kept whether or not the scheduler
+scales its load by them. No counter is reset and no performance-control
+register is written. Missing calibration, zero deltas, counter resets/read
+faults and counts older than 20 ms (`MAX_SAMPLE_AGE`, a CPU whose tick
+stopped) are unavailable. On APERF/MPERF-capable x86 systems,
 `/sys/devices/system/cpu/cpuN/cpufreq/scaling_cur_freq` exposes the same
-cached measurement in kHz and reads empty while unavailable. The pinned HWP
+measurement in kHz and reads empty while unavailable. The pinned HWP
 worker records its initial requested and observed IA32_HWP_REQUEST in the
-boot log, or reports its initialization or readback error. Proc and sysfs
-readers never read MSRs or wait for another CPU. Workers
-cover CPUs online at startup; bringing a later hotplugged CPU into telemetry
-is not implemented yet.
+boot log, or reports its initialization or readback error. The sysfs
+attribute covers CPUs online at startup.
 
 `freq_invariance::install()` tells the scheduler's load averages how fast each CPU
 ran (`narf_scheduler::pelt::set_frequency_hook`). In its tick a CPU reads its own
@@ -311,7 +311,8 @@ highest frequency (Linux `arch_scale_freq_tick`). That one is the turbo frequenc
 for four cores on Intel, or the base frequency without turbo (`no_turbo`). On AMD it
 is the middle between the nominal and the highest one, from CAP1 or from `_CPC`.
 Where this is not known, and on aarch64, every CPU counts as at its highest
-frequency. So it does, for good, after a read that failed or made no sense.
+frequency. So it does, for good, after a read that failed or made no sense; a
+read that failed also stops the counts kept for `/proc/cpuinfo`.
 
 Each logical CPU has a directory at `/sys/devices/system/cpu/cpufreq/policyN`.
 The `cpuN/cpufreq` symlink resolves to the same directory. It carries
