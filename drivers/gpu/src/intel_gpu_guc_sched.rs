@@ -5,8 +5,14 @@
 //!
 //! Linux reference: ~/git/linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
 //! MIT xe_guc_submit.c, xe_lrc.c, xe_guc_ads.c and their ABI headers.
-//! Scheduling acknowledgments are not job completion. Retirement additionally
-//! requires the GPU breadcrumb and exact saved ring head after deregistration.
+//! Scheduling acknowledgments are not job completion. The completion fence
+//! signals at the GPU breadcrumb, as in Linux xe (the ring's post-sync seqno
+//! store is the fence) and i915 (HWSP breadcrumb seqno): the batch and its
+//! flush have passed once every lane's breadcrumb is observed. Retirement
+//! additionally requires the exact saved ring head after deregistration and
+//! the final TLB ACK; state capture, backing reclamation and the user
+//! context's busy gate all stay at retirement, so signalling early admits no
+//! reuse of the context, its saved state or its tables.
 
 use crate::intel_gpu_error::{Capture, ContextInfo, ContextPhase, Contexts, Reason, Report};
 use crate::{
@@ -1820,6 +1826,22 @@ impl<A: BootAllocator> GuCScheduler<A> {
                         None => false,
                     };
                     if !joining {
+                        // Fence at breadcrumb (Linux xe/i915): every lane's
+                        // breadcrumb and the join are observed, so the job
+                        // is complete even though disable, deregistration
+                        // and the retire invalidation are still owed. A
+                        // hung, reset or killed job never signals here; it
+                        // keeps its Hang at retirement.
+                        if breadcrumb_fence_ready(
+                            context.primary_finished,
+                            context.parallel.as_ref().is_none_or(|group| {
+                                group.children.iter().all(|lane| lane.finished)
+                            }),
+                            joining,
+                            context.timed_out || context.reset || context.killed,
+                        ) {
+                            context.fence.signal(Ok(()));
+                        }
                         context.phase = Phase::Disable;
                         // Each LRC and any GPU join must finish. A payload
                         // breadcrumb never retires a child or pending join.
@@ -2826,6 +2848,21 @@ impl<A: BootAllocator> Drop for GuCScheduler<A> {
     }
 }
 
+/// Whether the completion fence may signal `Ok` at the breadcrumb: the
+/// primary lane and every parallel child have stored this job's stamp and
+/// no GPU join is still pending, and the job was not taken off its engine
+/// (timed out, reset by GuC, or killed) — those keep their `Hang` at
+/// retirement. Retirement itself (disable, deregister, retire invalidation,
+/// capture, reclamation) is unaffected either way.
+fn breadcrumb_fence_ready(
+    primary_finished: bool,
+    children_finished: bool,
+    joining: bool,
+    aborted: bool,
+) -> bool {
+    primary_finished && children_finished && !joining && !aborted
+}
+
 /// GUC_CONTEXT_POLICIES_KLV_ID_PREEMPTION_TIMEOUT. Every class uses NARF's
 /// 500 ms, except that xe_hw_engine.c::hw_engine_init_early raises class
 /// OTHER (GSCCS0) to at least 600 ms: a GSC shim reset may stall a request
@@ -3171,5 +3208,24 @@ mod identity_tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_guc_gt",
         smoke_identity_pool_full_wrap_and_failed_preview
+    );
+
+    fn smoke_breadcrumb_fence_ready_matrix() -> TestResult {
+        // Single lane, breadcrumb observed: signal before retirement.
+        assert!(breadcrumb_fence_ready(true, true, false, false));
+        // No breadcrumb yet, or a parallel child still running: no signal.
+        assert!(!breadcrumb_fence_ready(false, true, false, false));
+        assert!(!breadcrumb_fence_ready(true, false, false, false));
+        // A payload breadcrumb never completes a pending GPU join.
+        assert!(!breadcrumb_fence_ready(true, true, true, false));
+        // Timed out, reset or killed: Hang at retirement, never Ok here,
+        // even if a breadcrumb was observed on the way off the engine.
+        assert!(!breadcrumb_fence_ready(true, true, false, true));
+        assert!(!breadcrumb_fence_ready(false, false, true, true));
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_guc_gt",
+        smoke_breadcrumb_fence_ready_matrix
     );
 }
