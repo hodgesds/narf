@@ -19,9 +19,17 @@ and their tests in `link_tests.rs`, are GPL-2.0-only ports of Linux's
 ixgbe (spec §13m). The link task waits on an MSI-X vector carrying
 the link causes, falling back to a 250 ms poll.
 
-Dual-build: the built-in build compiles the real driver; the `.ko`
-build registers through the `narf_register_pci_driver` KSYMTAB export
-and is registration-only until the device datapath ABI lands.
+Dual-build: the built-in build compiles the real driver. The `.ko`
+build (`module_probe.rs`) drives the 82599 and X540: it registers
+their PCI ids through `narf_register_pci_driver`, maps BAR0, resets
+the MAC and brings the link up with the same `link.rs` / `sfp.rs` /
+`phy.rs` / `fc.rs` code (compiled through `module_hw.rs` with KABI
+time stand-ins), and runs one copy-mode TX/RX queue over the DMA and
+net ABIs, cleaned from one MSI-X vector and a 1 ms poller. X550,
+X550EM and E610 stay built-in only: they need the firmware PHY and
+admin-queue paths, which the module build does not carry. Host tests
+for the module live in `module_tests.rs` (`cargo test -p
+narf-drivers-net-ixgbe --no-default-features --features module`).
 
 - Spec: [`../specification/ixgbe.md`](../specification/ixgbe.md) ·
   [drivers/net specification](../specification/spec.md)

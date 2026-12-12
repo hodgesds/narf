@@ -214,8 +214,10 @@ release image is built from `configs/release.toml`, so 6 of the 18
 the image build itself — ABI-stamped for the release kernel, staged
 into the initramfs, autoloaded via `modules_load=` — and the other 12
 keep coming from a standalone `build-module` step. The aarch64 release
-image is not config-driven, so all 18 aarch64 `.ko` files come from the
-standalone step. The `"m"` value in a driver config is the same
+image is not config-driven, so all aarch64 `.ko` files come from the
+standalone step — the 18 plus `ixgbe` (82599/X540), which is a valid
+`"m"` key but stays `"y"` in `configs/release.toml`, so x86_64 builds it
+in and ships no ixgbe `.ko`. The `"m"` value in a driver config is the same
 mechanism for local/dev builds (on main since PR #2537; see the
 administrator guide's `"m"` section).
 

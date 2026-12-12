@@ -37,6 +37,7 @@
 //! single 16-queue set (see `rss.rs`). Queues 64..127 need DCB or
 //! virtualization modes and stay a sequenced follow-up.
 
+#[cfg(feature = "builtin")]
 use narf_bus::MmioRegion;
 
 /// Per-queue register-block stride (datasheet §8.2).
@@ -70,18 +71,22 @@ pub trait RegBank {
     }
 }
 
-/// [`RegBank`] over a real BAR0 mapping.
+/// [`RegBank`] over a real BAR0 mapping. Built-in only: the `module`
+/// build reaches BAR0 through the KABI MMIO calls instead.
+#[cfg(feature = "builtin")]
 #[derive(Debug)]
 pub struct MmioBank<'a> {
     mmio: &'a MmioRegion,
 }
 
+#[cfg(feature = "builtin")]
 impl<'a> MmioBank<'a> {
     pub fn new(mmio: &'a MmioRegion) -> Self {
         Self { mmio }
     }
 }
 
+#[cfg(feature = "builtin")]
 impl RegBank for MmioBank<'_> {
     fn read32(&self, offset: u64) -> u32 {
         // SAFETY: the driver owns BAR0 exclusively; the caller

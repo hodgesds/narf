@@ -5,9 +5,13 @@
 //! Intel 82599/X540 10GbE NIC — dual-build (built-in or loadable `.ko`).
 //!
 //! See `narf-drivers-net-e1000` for the reference pattern. The real driver in
-//! [`ixgbe`] compiles only for the built-in build; the `module` build registers
-//! through the `narf_register_pci_driver` KSYMTAB export (registration-only
-//! until the device datapath ABI lands).
+//! [`ixgbe`] compiles only for the built-in build. The `module` build binds
+//! the 82599 and X540 ids through the device C ABI and runs a copy-mode
+//! datapath (one TX and one RX queue, MSI-X or poller) on the same
+//! Linux-ported reset, SFP+/PHY link and flow-control code the built-in
+//! driver uses (`module_hw` includes those files). X550, X550EM and E610 stay
+//! built-in only: their link bring-up needs the firmware PHY and admin-queue
+//! paths the module ABI does not carry.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -24,6 +28,11 @@ pub use narf_drivers_net_core::*;
 #[cfg(feature = "builtin")]
 pub mod ixgbe;
 
+// The shared 82599/X540 hardware files, compiled for the module build. The
+// module datapath uses a part of them; the rest stays reachable for parity.
+#[cfg(feature = "module")]
+#[allow(dead_code)]
+mod module_hw;
 #[cfg(feature = "module")]
 mod module_probe;
 
@@ -31,12 +40,21 @@ narf_driver! {
     name: "ixgbe",
     module: {
         version: "0.1.0",
-        license: "GPL-2.0-or-later",
+        // The module build compiles the GPL-2.0-only Linux ports (`link.rs`,
+        // `sfp.rs`, `phy.rs`, `fc.rs`, through `module_hw.rs`), so the `.ko`
+        // as a whole is GPL-2.0-only.
+        license: "GPL-2.0-only",
         author: "narf",
         description: "Intel 82599/X540 10GbE NIC",
         target_domain: "net",
+        // The module build imports cap-gated KABI exports (DmaBuffer for
+        // the DMA ring/buffer calls, BusDevice for config reads, MSI-X, IRQ
+        // and poller, NetIface for the interface, RX and link); without this
+        // line the relocator refuses the load with CapMissing (#2876).
+        required_caps: "DmaBuffer:Write,BusDevice:Write,NetIface:Write",
     },
     register: do_register,
+    exit: module_probe::exit,
 }
 
 #[cfg(feature = "builtin")]
@@ -48,3 +66,6 @@ fn do_register() {
 fn do_register() {
     module_probe::register();
 }
+
+#[cfg(all(test, feature = "module"))]
+extern crate std;

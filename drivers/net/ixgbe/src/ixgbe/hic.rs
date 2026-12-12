@@ -60,6 +60,9 @@
 //! 200 ms semaphore phases) are Linux's.
 
 use super::queues::RegBank;
+// `module` build: KABI-backed stand-ins (see `module_hw.rs`).
+#[cfg(feature = "module")]
+use super::{narf_scheduler, narf_time};
 
 /// Manageability RAM base: the command block is written here
 /// (82599 §10.5.3: data RAM 0x15800–0x15EFF; X550 §8.2.2.20.5:
