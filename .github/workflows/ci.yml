@@ -155,9 +155,9 @@ jobs:
   # entry) would ship silently until a human built one locally. This job
   # builds all eight `.ko` outputs on both kernel arches and fails if
   # any build — or the `nm -u` KSYMTAB gate inside `build-module` — fails.
-  # The same applies to the five dual-build crates with real `.ko`
-  # datapaths outside wifi (e1000, igc, FTDI, USB mass storage, NVMe),
-  # built by the second step below (issue #2860).
+  # The same applies to the six dual-build crates with real `.ko`
+  # datapaths outside wifi (e1000, igc, FTDI, CP210x, USB mass storage,
+  # NVMe), built by the second step below (issue #2860).
   #
   # Gated on the lint gate like every other test job, and skipped on a
   # docs-only diff (`docs_only`): fourteen `.ko` builds per arch is the

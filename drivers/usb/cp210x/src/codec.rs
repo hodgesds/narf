@@ -176,7 +176,7 @@ pub const fn build_set_baudrate(baud: u32, iface: u8) -> (u8, u8, u16, u16, [u8;
 /// Pass `true` for `UART_ENABLE` or `false` for `UART_DISABLE`.
 /// Returns `(bmRequestType, bRequest, wValue, wIndex, wLength)`.
 ///
-/// Linux: cp210x.c `cp210x_open` l.782 / `cp210x_close` l.798
+/// Linux: cp210x.c `cp210x_open` l.782 / `cp210x_close` l.814
 pub const fn build_ifc_enable(enable: bool, iface: u8) -> (u8, u8, u16, u16, u16) {
     let v = if enable { UART_ENABLE } else { UART_DISABLE };
     (REQTYPE_HOST_TO_INTERFACE, IFC_ENABLE, v, iface as u16, 0)

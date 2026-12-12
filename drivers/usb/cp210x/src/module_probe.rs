@@ -36,8 +36,9 @@
 //!    prefix while event-insertion mode is off, its default); on every
 //!    writer kick or TX completion, move queued bytes to bulk-OUT.
 //!
-//! On unload, [`exit`] sends IFC_ENABLE (UART_DISABLE) to each bound port,
-//! as Linux `cp210x_close` does.
+//! On unload, [`exit`] sends IFC_ENABLE (UART_DISABLE) to each port whose
+//! UART it enabled, as Linux `cp210x_close` does (and as `cp210x_open`'s
+//! error path does when bring-up fails after the enable).
 //!
 //! A module build links ONLY KSYMTAB imports (cargo narf's `nm -u` gate), so
 //! there is no allocator here: device state is a fixed table of atomics.
@@ -165,6 +166,9 @@ struct Device {
     config_value: AtomicU32,
     /// `bInterfaceNumber` of the bound port: `wIndex` of every request.
     iface: AtomicU32,
+    /// IFC_ENABLE (UART_ENABLE) completed: unload must disable the UART,
+    /// even if a later bring-up step failed.
+    uart_enabled: AtomicBool,
     bulk_in: AtomicU32,
     bulk_out: AtomicU32,
     port: AtomicU32,
@@ -183,6 +187,7 @@ impl Device {
             stage: AtomicU32::new(0),
             config_value: AtomicU32::new(0),
             iface: AtomicU32::new(0),
+            uart_enabled: AtomicBool::new(false),
             bulk_in: AtomicU32::new(0),
             bulk_out: AtomicU32::new(0),
             port: AtomicU32::new(0),
@@ -323,6 +328,7 @@ extern "C" fn probe_c(dev_token: u64, _reserved: u64) -> i32 {
     dev.config_value
         .store(u32::from(config_value), Ordering::Relaxed);
     dev.iface.store(u32::from(iface), Ordering::Relaxed);
+    dev.uart_enabled.store(false, Ordering::Relaxed);
     dev.bulk_in.store(u32::from(bulk_in), Ordering::Relaxed);
     dev.bulk_out.store(u32::from(bulk_out), Ordering::Relaxed);
     dev.rx_urb.store(0, Ordering::Relaxed);
@@ -514,6 +520,9 @@ fn on_setup(dev: &Device, slot: usize) {
         dev.stage.store(ST_FAILED, Ordering::Release);
         log_num(b"cp210x: bring-up step ", u64::from(stage), b" failed\n");
         return;
+    }
+    if stage == ST_IFC_ENABLE {
+        dev.uart_enabled.store(true, Ordering::Release);
     }
     if stage < ST_MODEM {
         if submit_setup(dev, slot, stage + 1) != 0 {
@@ -727,8 +736,9 @@ pub fn register() {
 
 /// Module unload, before the kernel's bus-teardown sweep: stop reposting
 /// and disable each enabled UART (Linux `cp210x_close`: IFC_ENABLE with
-/// UART_DISABLE). The request is submitted without a completion; the sweep
-/// retires the context whether or not it has finished.
+/// UART_DISABLE), including one whose bring-up failed after the enable.
+/// The request is submitted without a completion; the sweep retires the
+/// context whether or not it has finished.
 pub fn exit() {
     for dev in DEVICES.iter() {
         let token = dev.token.load(Ordering::Acquire);
@@ -736,10 +746,8 @@ pub fn exit() {
             continue;
         }
         dev.lock();
-        let stage = dev.stage.load(Ordering::Acquire);
         dev.stage.store(ST_STOPPED, Ordering::Release);
-        // A stage past ST_IFC_ENABLE means the enable request completed.
-        if (ST_BAUD..=ST_RUNNING).contains(&stage) {
+        if dev.uart_enabled.load(Ordering::Acquire) {
             let (_, request, value, index, _) =
                 codec::build_ifc_enable(false, dev.iface.load(Ordering::Relaxed) as u8);
             if control_out(token, request, value, index, &[], 0, 0).is_err() {
