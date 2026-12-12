@@ -123,6 +123,10 @@ pub(crate) struct State {
     /// used when it is not `vdisplay` (display 30: `vtotal` minus the VRR
     /// guardband, `intel_vrr_compute_guardband`).
     pub(crate) vblank_start: [Option<u16>; PIPES],
+    /// Per pipe, `skl_wm_check_vblank`'s `crtc_state->wm_level_disabled`
+    /// for the computed watermarks (`None`: the pipe is not in the state).
+    /// Wa_14015648006's input for Panel Replay on display 14.
+    pub(crate) wm_level_disabled: [Option<bool>; PIPES],
 }
 
 /// Typed refusals and failures.
@@ -274,6 +278,7 @@ pub(crate) fn compute_ip_vblank(
     let mut max_port = 0u32;
     let mut phys = 0u16;
     let mut cursor_visible = [false; PIPES];
+    let mut wm_level_disabled = [None; PIPES];
     for (pipe, p) in request.pipes.iter().enumerate() {
         let Some(p) = p else { continue };
         if p.hdisplay == 0
@@ -324,14 +329,14 @@ pub(crate) fn compute_ip_vblank(
         {
             let mut all: Vec<&mut PlaneWm> = plane_wm.iter_mut().collect();
             all.push(&mut cursor_wm);
-            wm::check_vblank_dsc_scaler_ip(
+            wm_level_disabled[pipe] = Some(wm::check_vblank_dsc_scaler_ip(
                 prefill_ip(ip),
                 t,
                 latency,
                 &mut all,
                 p.dsc.is_some(),
                 p.scaler.is_some(),
-            )?;
+            )?);
         }
         let mut crtc_data_rate = 0u64;
         for (i, plane) in p.planes.iter().enumerate() {
@@ -359,6 +364,9 @@ pub(crate) fn compute_ip_vblank(
         });
         if let Some(slave) = p.bigjoiner_slave {
             let slave_idx = slave as usize;
+            // The joined slave scans the same planes at the same timing, so
+            // its vblank check (and Wa_14015648006 input) is the master's.
+            wm_level_disabled[slave_idx] = wm_level_disabled[pipe];
             inputs[slave_idx] = Some(PipeInput {
                 hdisplay: p.hdisplay / 2,
                 planes,
@@ -408,6 +416,7 @@ pub(crate) fn compute_ip_vblank(
         requests: request.pipes,
         ip,
         vblank_start,
+        wm_level_disabled,
     };
     // Every computed level must be representable in its register.
     if state.plane_registers().is_none() {
@@ -609,6 +618,10 @@ impl State {
         }
         let mut out = self.clone();
         out.requests = fresh.requests;
+        // The retiled primary's level-0 lines feed the same vblank check,
+        // so its wm_level_disabled is the fresh computation's; every other
+        // pipe recomputes identically.
+        out.wm_level_disabled = fresh.wm_level_disabled;
         alloc::sync::Arc::make_mut(&mut out.dbuf.pipes)[pipe].wm[0] = fresh.dbuf.pipes[pipe].wm[0];
         if out.plane_registers().is_none() {
             return Err(ResourceError::Unsupported);

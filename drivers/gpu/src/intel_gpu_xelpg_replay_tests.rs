@@ -469,9 +469,7 @@ kernel_test_in!(
 );
 
 /// Refusals: the option off writes nothing; a sink without replay gets no
-/// pre-training write; display 14 lacks the route pipe's Wa_14015648006
-/// input; display 20 DP needs a set context latency the lit route does not
-/// have. Each route still lights without replay.
+/// pre-training write. Each route still lights without replay.
 fn smoke_ext_replay_refusals_leave_the_route_lit() -> TestResult {
     use crate::intel_gpu_psr::panel_replay::Refusal;
     let cases = [
@@ -483,14 +481,10 @@ fn smoke_ext_replay_refusals_leave_the_route_lit() -> TestResult {
             Refusal::NoSinkSupport,
             false,
         ),
-        (DisplayIp::Xelpdp, true, true, Refusal::WmLevelUnknown, true),
-        (
-            DisplayIp::Xe2Lpd,
-            true,
-            true,
-            Refusal::SetContextLatency,
-            true,
-        ),
+        // The option off on display 14/20 also programs no set-context
+        // latency floor: the modeset value stays the VRR-TG one (0).
+        (DisplayIp::Xelpdp, false, true, Refusal::Disabled, false),
+        (DisplayIp::Xe2Lpd, false, true, Refusal::Disabled, false),
     ];
     for (ip, option, sink_replay, refusal, pretrain) in cases {
         let io = route_fake(sink_replay);
@@ -514,6 +508,9 @@ fn smoke_ext_replay_refusals_leave_the_route_lit() -> TestResult {
         if io.sink.borrow().pr_log != want
             || io.writes_to(DP2_B).iter().any(|v| v & PR_ENABLE != 0)
             || !io.writes_to(0x61860).is_empty()
+            // TRANS_SET_CONTEXT_LATENCY(B): no replay floor without the
+            // option, so only the VRR-TG value (0) is programmed.
+            || io.writes_to(0x6107c).iter().any(|v| *v != 0)
         {
             return TestResult::Fail("a refused replay programs no source register");
         }
@@ -526,6 +523,74 @@ fn smoke_ext_replay_refusals_leave_the_route_lit() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/intel_gpu_xelpg_external",
     smoke_ext_replay_refusals_leave_the_route_lit
+);
+
+/// Display 14 (Meteor/Arrow Lake) and display 20 (Lunar Lake) DP on Pipe B
+/// under the option: the modeset programs the one-line
+/// `_intel_psr_min_set_context_latency` floor (Wa_14015401596 on display
+/// 14, SRD_STATUS on display 20) at `TRANS_SET_CONTEXT_LATENCY(B)`, the
+/// route pipe's `wm_level_disabled` reaches Wa_14015648006's
+/// `CHICKEN_DCPR_1` write, replay enables and activates, and teardown
+/// disables it before the plane goes off.
+fn smoke_ext_replay_display14_20_route_lifecycle() -> TestResult {
+    for (ip, ver) in [(DisplayIp::Xelpdp, 14), (DisplayIp::Xe2Lpd, 20)] {
+        let io = route_fake(true);
+        let Some(mut service) = service_on(&io, ip, true) else {
+            return TestResult::Fail("the fixture must light the panel");
+        };
+        if !matches!(
+            service.handle(
+                &io,
+                tc2(MtlHpdKind::Connected(LiveMode::DpAlt)),
+                &mut fb_for
+            ),
+            ServiceOutcome::Activated { .. }
+        ) {
+            return TestResult::Fail("the TC2 route must light on Pipe B");
+        }
+        let (Some(replay), None) = service.panel_replay(0) else {
+            return TestResult::Fail("display 14/20 SST DP must run Panel Replay");
+        };
+        let config = replay.replay().config();
+        if config.display_ver != ver || config.pipe != 1 || config.su || config.edp {
+            return TestResult::Fail("replay must be full-frame DP on transcoder B");
+        }
+        if io.sink.borrow().pr_log != [(0x1b0, 0x01), (0x1b0, 0x3b), (0x1b1, 0x02), (0x11a, 0x00)]
+            || io.writes_to(MAN_TRK_B) != [CFF]
+            || io.writes_to(DP2_B) != [PR_ENABLE]
+        {
+            return TestResult::Fail("the sink and source enable must be Linux's");
+        }
+        // TRANS_SET_CONTEXT_LATENCY(B) = 1 line, programmed once by the
+        // modeset (program_timings), before the transcoder enabled.
+        if io.writes_to(0x6107c) != [1] || io.read32(0x6107c) != 1 {
+            return TestResult::Fail("the modeset must program the one-line SCL floor");
+        }
+        // Wa_14015648006: CHICKEN_DCPR_1's latency-reporting-removed bit
+        // for Pipe B follows the config's wm_level_disabled (display 14;
+        // cleared on display 20, where the WA does not apply).
+        // GEN8_CHICKEN_DCPR_1, LATENCY_REPORTING_REMOVED(PIPE_B) = BIT(24).
+        let dcpr = io.writes_to(0x46430);
+        let removed = 1 << 24;
+        if dcpr.len() != 1 || (dcpr[0] & removed != 0) != config.wm_level_disabled {
+            return TestResult::Fail("the WA bit must follow wm_level_disabled");
+        }
+        // Teardown: intel_psr_disable before the route's plane goes off.
+        io.writes.borrow_mut().clear();
+        if !service.teardown(&io) || service.panel_replay(0) != (None, None) {
+            return TestResult::Fail("teardown must disable replay and drop it");
+        }
+        let exit = io.first_write(|o, v| o == DP2_B && v == 0);
+        let plane_off = io.first_write(|o, v| o == 0x7_1180 && v & (1 << 31) == 0);
+        if !matches!((exit, plane_off), (Some(e), Some(p)) if e < p) {
+            return TestResult::Fail("replay must be disabled before the plane goes off");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_xelpg_external",
+    smoke_ext_replay_display14_20_route_lifecycle
 );
 
 /// An AS SDP v2 monitor (`DP_DPRX_FEATURE_ENUMERATION_LIST_CONT_1` = 0x05:

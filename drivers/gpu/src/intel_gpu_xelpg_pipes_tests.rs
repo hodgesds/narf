@@ -58,6 +58,7 @@ fn external(pipe: Pipe) -> ExternalPipe {
         scaler: None,
         min_hblank: 0,
         audio: false,
+        min_set_context_latency: 0,
     }
 }
 

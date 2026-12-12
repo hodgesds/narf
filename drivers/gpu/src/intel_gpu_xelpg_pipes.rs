@@ -128,6 +128,12 @@ pub(crate) struct ExternalPipe {
     /// `crtc_state->has_audio` (`narf.intel.hdmi14_ext=1`): the request's
     /// CDCLK floor takes `intel_audio_min_cdclk`.
     pub(crate) audio: bool,
+    /// The `TRANS_SET_CONTEXT_LATENCY` floor the modeset programs
+    /// (`intel_crtc_set_context_latency`): the Panel Replay minimum
+    /// (`_intel_psr_min_set_context_latency`) for a replay-opted SST DP
+    /// route, zero otherwise. The VRR timing generator's own value still
+    /// wins when it is higher.
+    pub(crate) min_set_context_latency: u32,
 }
 
 /// Typed pipe-owner failures.
@@ -451,6 +457,15 @@ impl Pipes {
         self.state.as_deref()
     }
 
+    /// `pipe`'s `wm_level_disabled` in the programmed state
+    /// (Wa_14015648006's input), `None` while the state does not carry
+    /// the pipe — never a guessed `false`.
+    pub(crate) fn wm_level_disabled(&self, pipe: Pipe) -> Option<bool> {
+        let state = self.state.as_deref()?;
+        state.requests[pipe as usize]?;
+        state.wm_level_disabled[pipe as usize]
+    }
+
     fn transition(
         &mut self,
         io: &(impl MmioWindow + ?Sized),
@@ -648,12 +663,17 @@ impl Pipes {
         let base = pipe.transcoder().base();
         // intel_set_transcoder_timings: the set-context-latency is
         // the VRR-TG value (1 while the TG runs on this CRTC's
-        // pipe, 0 otherwise — wa_14015401596 floor), not a
-        // hardcoded 0; the VRR guardband is computed against it.
+        // pipe, 0 otherwise), raised to the route's floor
+        // (intel_crtc_set_context_latency: a replay-opted SST DP
+        // route takes _intel_psr_min_set_context_latency — one line
+        // on display 14 by Wa_14015401596 and on display 20 DP,
+        // none on display 30); the VRR guardband is computed
+        // against the TG value.
         checked(
             io,
             base + TRANS_SET_CONTEXT_LATENCY_OFFSET,
-            crate::intel_gpu_vrr::set_context_latency_for_crtc(pipe as u32 + 1),
+            crate::intel_gpu_vrr::set_context_latency_for_crtc(pipe as u32 + 1)
+                .max(ext.min_set_context_latency),
         )?;
         // Display 35 has no TRANS_VSYNCSHIFT (intel_set_transcoder_timings).
         if !self.ip.is_display35() {
