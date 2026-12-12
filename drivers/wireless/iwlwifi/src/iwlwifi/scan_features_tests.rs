@@ -134,3 +134,40 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/scan",
     smoke_iwl_scan_common_probe_elements
 );
+
+fn smoke_iwl_scan_wps_probe_element() -> TestResult {
+    check(|| {
+        // The supplicant's WPS element for a PBC Probe Request, byte-exact
+        // from hostap `src/wps/wps_defs.h`: element 221, OUI `00:50:f2`,
+        // type 4, Version `0x104a` = `0x20`, Request Type `0x103a` = 0
+        // (`WPS_REQ_ENROLLEE_INFO`), Device Password ID `0x1012` = 4
+        // (`DEV_PW_PUSHBUTTON`). It reaches the probe template through the
+        // scan request's caller elements (`NL80211_ATTR_IE`, mac80211
+        // `ies->common_ies`) unchanged; the driver builds none of it.
+        let wps: [u8; 22] = [
+            221, 20, 0x00, 0x50, 0xf2, 4, 0x10, 0x4a, 0x00, 0x01, 0x20, 0x10, 0x3a, 0x00, 0x01,
+            0x00, 0x10, 0x12, 0x00, 0x02, 0x00, 0x04,
+        ];
+        let local = [2, 0, 0, 0, 0, 1];
+        let mut body = super::super::scan_api::active(14, 0, &[1, 36], &[true, true], local, &[])?;
+        let probe = probe_offset(14)?;
+        with_extra_ies(14, &mut body, &wps)?;
+        let read = |at: usize| u16::from_le_bytes([body[at], body[at + 1]]);
+        require(
+            read(probe + 18) == wps.len() as u16,
+            "WPS common segment descriptor",
+        )?;
+        let at = probe + 20 + usize::from(read(probe + 16));
+        require(body[at..at + wps.len()] == wps, "WPS probe element bytes")?;
+        // A truncated WPS element is refused, not spliced into the probe.
+        require(
+            with_extra_ies(14, &mut body, &wps[..8]).is_err(),
+            "truncated WPS probe element refused",
+        )?;
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/scan",
+    smoke_iwl_scan_wps_probe_element
+);
