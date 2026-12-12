@@ -51,7 +51,9 @@ use super::irq;
 use super::mci;
 use crate::ath9k::descriptor::{self, TxStatus as LegacyStatus, WORDS};
 use crate::ath9k::identity::{BringUpError, RegisterIo};
-use crate::ath9k::packet::{Delivery, Error, Phase, Port, ReceiveStep};
+use crate::ath9k::packet::{
+    Delivery, Error, Phase, Port, ReceiveStep, RX_FILTER_MONITOR, RX_FILTER_STATION,
+};
 #[cfg(feature = "module")]
 use crate::ath9k::platform::compat::narf_io;
 use crate::ath9k::station::ResetType;
@@ -364,6 +366,7 @@ pub(in crate::ath9k) struct Packet<P: Port> {
     /// engine is reached only through this lock.
     mci: SharedMciLink,
     ps: Option<alloc::sync::Arc<crate::ath9k::ps::Grant>>,
+    monitor: bool,
     ps_timers_valid: bool,
     ps_irq_created: bool,
 }
@@ -467,6 +470,7 @@ impl<P: Port> Packet<P> {
             peer: None,
             mci,
             ps: None,
+            monitor: false,
             ps_timers_valid: false,
             ps_irq_created: false,
         })
@@ -531,7 +535,34 @@ impl<P: Port> Packet<P> {
     /// and its physical re-proof.
     pub(in crate::ath9k) fn check_transmit(&self) -> Result<(), Error> {
         self.port.transmit_allowed()?;
+        if self.monitor && self.port.read(RX_FILTER)? != RX_FILTER_MONITOR {
+            return Err(Error::Descriptor);
+        }
         self.port.access(self.phase != Phase::Prepared, || Ok(()))
+    }
+    /// Switch the receive filter between the station and monitor profiles
+    /// (`ath9k_hw_setrxfilter`), verified by readback; capture decode
+    /// follows the same flag.
+    pub(in crate::ath9k) fn set_monitor_filter(&mut self, monitor: bool) -> Result<(), Error> {
+        if self.phase != Phase::Running || self.pending.is_some() {
+            return Err(Error::State);
+        }
+        if self.monitor == monitor {
+            return Ok(());
+        }
+        let filter = if monitor {
+            RX_FILTER_MONITOR
+        } else {
+            RX_FILTER_STATION
+        };
+        self.phase = Phase::Failed;
+        self.port.write(RX_FILTER, filter)?;
+        if self.port.read(RX_FILTER)? != filter {
+            return Err(Error::Descriptor);
+        }
+        self.monitor = monitor;
+        self.phase = Phase::Running;
+        Ok(())
     }
     /// `ath9k_bss_info_changed` BSSID/AID and slot time
     /// (`ath9k_hw_write_associd`, `ath9k_hw_setslottime` at the band's
@@ -824,9 +855,15 @@ impl<P: Port> Packet<P> {
                     let mut legacy = [0; WORDS];
                     legacy[4..9].copy_from_slice(&w[1..6]);
                     legacy[descriptor::RX_DONE] = w[11];
-                    match self.ps.as_ref() {
-                        Some(source) => descriptor::receive_legacy_ps(&legacy, &payload, source),
-                        None => descriptor::receive(&legacy, &payload),
+                    if self.monitor {
+                        descriptor::receive_monitor(&legacy, &payload)
+                    } else {
+                        match self.ps.as_ref() {
+                            Some(source) => {
+                                descriptor::receive_legacy_ps(&legacy, &payload, source)
+                            }
+                            None => descriptor::receive(&legacy, &payload),
+                        }
                     }
                     .map_err(|_| Error::Descriptor)?
                 };

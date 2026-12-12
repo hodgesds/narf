@@ -1404,6 +1404,34 @@ address, MCI state and uncertain DMA owned. Two source/model regressions
 cover actual counter decisions/chip controls, zero listen, ignored writes
 and independent P-cap revocation; they await validation.
 
+### 3.17 Monitor mode (passive capture, built-in)
+
+`WirelessModes::MONITOR` is advertised built-in only; the `.ko` netif
+bridge carries no monitor surface and never advertises it. The single
+netdev switches station/monitor down-only (`NL80211_CMD_SET_INTERFACE`
+refuses while administratively UP or associated), moving to the
+radiotap link layer (link type 803). `NL80211_ATTR_MNTR_FLAGS` accepts
+only CONTROL|OTHER_BSS; ACTIVE/injection, FCSFAIL, PLCPFAIL,
+COOK_FRAMES and SKIP_TX refuse, and no monitor TX hook is installed.
+A receive-only 20 MHz channel this radio's mask and current
+regulatory policy admit is retained while down (wider geometries
+refuse, never narrow); administrative UP cold-retunes through the
+§3.5 generation path if needed, programs the promiscuous
+`AR_RX_FILTER` profile (UCAST|MCAST|BCAST|CONTROL|BEACON|PROM|
+PROBEREQ, Linux `ath_calcrxfilter` for a monitor opmode) with
+readback, and only then begins the AF_PACKET capture generation.
+Capture is the exact MPDU minus FCS (QoS DMA pad removed) with
+radiotap frequency and measured signal only, published solely to
+AF_PACKET — never Ethernet/IP/XDP ingress or the station RX epoch.
+FCS/PHY/MIC/decrypt-error frames drop; protected key-miss ciphertext
+captures raw; A-MPDU subframes capture individually. DOWN, a mode
+switch or generation retirement ends the token and restores the
+station filter before station service; a selected monitor role
+blocks idle FULL_SLEEP (§3.11). Fixtures:
+`smoke_ath9k_monitor_capture_decode` (descriptor classes) and
+`smoke_ath9k_monitor_capture` (mode/channel/flags, filter receipts,
+multi-frame publication, DOWN fence). Hardware capture is untested.
+
 ## 4. Invariants
 
 - PCI parking is verified by command-register readback before BAR sizing: BME

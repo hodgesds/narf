@@ -611,6 +611,84 @@ pub(super) fn receive_ba(
 ) -> Result<Option<Mpdu>, Error> {
     receive_inner(words, payload, Some(profile), true, false)
 }
+
+/// Monitor capture decode (`recv.c::ath_rx_tasklet` feeding
+/// `ieee80211_rx`): the exact MPDU minus its FCS, for every frame type the
+/// promiscuous filter admits — control frames, other-BSS and multicast
+/// data, probe requests — with no station peer/key admission. FCS, PHY,
+/// MIC and decrypt errors are dropped (the FCSFAIL/PLCPFAIL monitor flags
+/// are not advertised); a protected key-miss frame is captured as the
+/// ciphertext it is, as mac80211's monitor sees it. A-MPDU subframes are
+/// captured individually. The two DMA pad octets ath9k inserts after a
+/// QoS header (`ath9k_cmn_padpos`) are not part of the MPDU and are
+/// removed; every other octet is preserved.
+pub(super) fn receive_monitor(words: &[u32; WORDS], payload: &[u8]) -> Result<Option<Mpdu>, Error> {
+    let status = words[RX_DONE];
+    if status & 1 == 0 {
+        return Ok(None);
+    }
+    let length = (words[5] & 0xfff) as usize;
+    if length > payload.len() || length > RX_BYTES {
+        return Err(Error::Length);
+    }
+    // Done, FrameOK, KeyMiss and the A-MPDU bits are the only status a
+    // captured frame may carry; every error bit drops it. `words[7]` bit2
+    // is refused exactly as the station path refuses it.
+    if status & !(0x8000_0003 | 0x2003_0000) != 0
+        || words[5] & 0x1000 != 0
+        || words[7] & 4 != 0
+        || length < 4
+    {
+        return Ok(None);
+    }
+    let code = (words[4] >> 24) as u8;
+    let rate = RATES
+        .iter()
+        .position(|&(_, value)| value == code)
+        .or_else(|| {
+            matches!(code, 0x1c..=0x1e)
+                .then(|| RATES.iter().position(|&(_, value)| value == code & !4))
+                .flatten()
+        })
+        .or_else(|| {
+            (0x80..=0x9f)
+                .contains(&code)
+                .then_some(12 + usize::from(code & 0x1f))
+        });
+    let Some(rate) = rate else {
+        return Ok(None);
+    };
+    let bytes = &payload[..length - 4];
+    let Some(header) = narf_wireless::monitor::header_len(bytes) else {
+        return Ok(None);
+    };
+    let fc = u16::from_le_bytes([bytes[0], bytes[1]]);
+    // Without FrameOK only a protected key-miss frame is a complete MPDU.
+    if status & 2 == 0 && (status & 0x8000_0000 == 0 || fc & 0x4000 == 0) {
+        return Ok(None);
+    }
+    let qos = fc & 0x008c == 0x0088;
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len())
+        .map_err(|_| Error::Length)?;
+    if qos && bytes.len() >= header + 2 {
+        copy.extend_from_slice(&bytes[..header]);
+        copy.extend_from_slice(&bytes[header + 2..]);
+    } else {
+        copy.extend_from_slice(bytes);
+    }
+    Ok(Some(Mpdu {
+        bytes: copy,
+        rate,
+        rssi: (words[8] >> 24) as i8,
+        stbc: words[7] & 8 != 0,
+        aggregation: Aggregation {
+            aggregate: status & (1 << 17) != 0,
+            more: status & (1 << 16) != 0,
+            first: status & (1 << 29) != 0,
+        },
+    }))
+}
 fn receive_inner(
     words: &[u32; WORDS],
     payload: &[u8],
