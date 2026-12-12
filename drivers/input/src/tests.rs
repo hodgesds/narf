@@ -6825,6 +6825,7 @@ mod i2c_hid_touch_smokes {
                     x: f.x as i32,
                     y: f.y as i32,
                     pressure: f.pressure as i32,
+                    touch_major: Some(f.w_x.max(f.w_y) as i32),
                 })
                 .collect();
             let mut state = crate::rmi4_core::Rmi4PumpState::new();
@@ -9276,16 +9277,18 @@ kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f01_extended_query_walk);
 fn smoke_rmi4_f11_finger_decode() -> TestResult {
     use narf_input::rmi4::{Finger, TouchpadReport};
     // One finger active. state-byte 0b01 → state=01 (present accurate)
-    // for finger 0. Finger record: x_hi=0x12, y_hi=0x34, packed_lo=0x56
-    // (x_lo=5, y_lo=6), w_x=7, w_y=8 → x = (0x12<<4)|5 = 0x125,
-    // y = (0x34<<4)|6 = 0x346.
+    // for finger 0. Finger record (issue #2768, Linux
+    // `rmi_f11_abs_pos_process`): x_hi=0x12, y_hi=0x34,
+    // packed_lo=0x65 (y_lo=6 in bits[7..4], x_lo=5 in bits[3..0]),
+    // widths byte 0x87 (w_y=8, w_x=7), z=0x40
+    // → x = (0x12<<4)|5 = 0x125, y = (0x34<<4)|6 = 0x346.
     let mut buf = [0u8; 1 + Finger::REPORT_SIZE];
     buf[0] = 0b01;
     buf[1] = 0x12;
     buf[2] = 0x34;
-    buf[3] = 0x56;
-    buf[4] = 7;
-    buf[5] = 8;
+    buf[3] = 0x65;
+    buf[4] = 0x87;
+    buf[5] = 0x40;
     let rep = match TouchpadReport::parse(&buf, 1) {
         Ok(r) => r,
         Err(_) => return TestResult::Fail("parse"),
@@ -9299,6 +9302,9 @@ fn smoke_rmi4_f11_finger_decode() -> TestResult {
     }
     if f.w_x != 7 || f.w_y != 8 {
         return TestResult::Fail("width decode");
+    }
+    if f.z != 0x40 {
+        return TestResult::Fail("pressure (z) decode");
     }
     TestResult::Pass
 }
@@ -10338,12 +10344,14 @@ fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
         x,
         y,
         pressure: 10,
+        touch_major: None,
     };
     let absent = Rmi4Contact {
         present: false,
         x: 0,
         y: 0,
         pressure: 0,
+        touch_major: None,
     };
     let no_pointer = |what: &'static str| -> Option<TestResult> {
         if pop_pointer().is_some() {
@@ -10469,6 +10477,7 @@ fn smoke_rmi4_pump_emits_mapped_buttons() -> TestResult {
         x: 100,
         y: 200,
         pressure: 10,
+        touch_major: None,
     };
     let drain = || {
         let mut events = alloc::vec::Vec::new();
@@ -10560,6 +10569,7 @@ fn smoke_rmi4_pump_twelve_contacts() -> TestResult {
         x: 100 + i as i32 * 10,
         y: 200,
         pressure: 10,
+        touch_major: None,
     });
     if pump.pump_contacts(None, &contacts, Some((false, false, false)), bounds) != 12 {
         return TestResult::Fail("12-contact frame must push 12 TouchEvents");
@@ -10638,12 +10648,14 @@ fn smoke_rmi4_pump_tracking_ids_fresh_after_release() -> TestResult {
         x,
         y,
         pressure: 10,
+        touch_major: None,
     };
     let absent = Rmi4Contact {
         present: false,
         x: 0,
         y: 0,
         pressure: 0,
+        touch_major: None,
     };
     let drain = || {
         let mut events = alloc::vec::Vec::new();
@@ -10792,12 +10804,14 @@ fn smoke_rmi4_pump_tracking_ids_wrap_at_trkid_max() -> TestResult {
         x: 100,
         y: 200,
         pressure: 10,
+        touch_major: None,
     };
     let absent = Rmi4Contact {
         present: false,
         x: 0,
         y: 0,
         pressure: 0,
+        touch_major: None,
     };
     let down_id = |pump: &mut Rmi4PumpState| -> Option<i32> {
         pump.pump_contacts(None, &[contact], Some((false, false, false)), bounds);
@@ -19843,8 +19857,8 @@ mod smbus_rmi_smokes {
             mem[off] = 0x10 + i as u8; // X high
             mem[off + 1] = 0x20 + i as u8; // Y high
             mem[off + 2] = 0x00; // low nibbles
-            mem[off + 3] = 0x04; // Wx
-            mem[off + 4] = 0x04; // Wy
+            mem[off + 3] = 0x44; // Wy<<4 | Wx
+            mem[off + 4] = 0x40; // z
         }
         mem[0x14] = status;
         mem[0x80] = 0xFF; // F$30: no buttons
