@@ -78,6 +78,13 @@ use narf_capabilities::{Cap, CapError, CapOp, Write};
 fn cp_fault(v: &ih::Vector) -> bool {
     v.client == 0x0a && matches!(v.source, 183..=185)
 }
+/// CP end-of-pipe completion (`GFX_11_0__SRCID__CP_EOP_INTERRUPT`, 181,
+/// irqsrcs_gfx_11_0_0.h): the job fence's RELEASE_MEM requested it
+/// (INT_SEL 2), so its arrival means a ring fence moved. Linux's
+/// `gfx_v11_0_eop_irq` signals the ring fence from exactly this vector.
+fn cp_eop(v: &ih::Vector) -> bool {
+    v.client == 0x0a && v.source == 181
+}
 /// SDMA engine 0's doorbell assignment index
 /// (`AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0`, via `soc21_init_doorbell_index`);
 /// the dword-space index is twice it (`sdma_v6_0.c`: `ring->doorbell_index =
@@ -1167,7 +1174,13 @@ impl PhoenixColdBoot {
     pub(crate) fn pump_clients(&mut self) -> Result<bool, Error> {
         let batch = self.ih.drain().map_err(Error::Interrupts)?;
         let mut fault = None;
+        // A completion (or a fault, or lost vectors that may have held
+        // one) moved a ring fence: wake fence waiters to re-sample now
+        // instead of at their poll cap. Notify after the drain so a
+        // woken waiter never races the ring state it samples.
+        let mut signaled = batch.lost;
         for event in batch.events() {
+            signaled |= cp_eop(&event.vector) || cp_fault(&event.vector);
             let v = event.vector;
             if cp_fault(&v) {
                 fault = Some(Error::ClientFault {
@@ -1190,6 +1203,9 @@ impl PhoenixColdBoot {
                     });
                 }
             }
+        }
+        if signaled {
+            crate::amdgpu_fence_navi22::notify_all();
         }
         if !batch.pending {
             crate::amdgpu_vmid::ih_drained();

@@ -340,7 +340,18 @@ fn start_service(epoch: u64, card: u32, engine: &Arc<submit::Navi31Submitter>) {
             if result == Ok(true) {
                 narf_scheduler::yield_now().await;
             } else {
-                narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
+                // Idle: park on the fence change sequence, capped at the
+                // old 1 ms poll so a lost notify still bounds staleness.
+                // Host IH interrupts stay disabled (the owner polls), so
+                // this cap is also the EOP discovery bound until the MSI
+                // route is enabled and hardware-validated.
+                // Captured after this pass's own poll_clients notify, so
+                // only a later submission/EOP wakes the park.
+                crate::amdgpu_fence_navi22::wait_change(
+                    crate::amdgpu_fence_navi22::change_sequence(),
+                    narf_time::monotonic_ns().saturating_add(1_000_000),
+                )
+                .await;
             }
         }
     });

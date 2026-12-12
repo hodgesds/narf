@@ -1020,8 +1020,11 @@ pub const CLIENT_VMIDS: (u8, u8) = (1, 7);
 /// Bound on waiting out the per-ring throttle or for an idle VMID before
 /// giving up with EBUSY.
 const THROTTLE_NS: u64 = 10_000_000_000; // linux: n/a (NARF policy)
-/// Interval between fence-writeback samples while waiting (polling is the
-/// only mandatory completion path until the IH v6 owner lands).
+/// Cap on one fence-wait park. Waiters park on
+/// `amdgpu_fence_navi22::wait_change`, so an IH EOP notify (or the Phoenix
+/// service loop's sample) wakes them as soon as completion is observed;
+/// this cap is only the lost-IRQ fallback that bounds how stale a sample
+/// can get, as Linux's fence wait is IRQ-driven with no poll at all.
 const POLL_NS: u64 = 1_000_000;
 /// How long a cached fence sample stays fresh without an interrupt: a lost
 /// IRQ must not leave a query stale forever. One fence poll interval.
@@ -1510,6 +1513,15 @@ impl Navi31Submitter {
         self.sample().map(|(_, vm)| vm)
     }
 
+    /// Park until the next fence notify or `POLL_NS` elapses, whichever is
+    /// first, never past `deadline_ns`. `observed` is the change sequence
+    /// captured before the caller's sample, so a notify that landed
+    /// between sampling and parking still wakes the wait immediately.
+    async fn park(observed: u64, deadline_ns: u64) {
+        let cap = deadline_ns.min(narf_time::monotonic_ns().saturating_add(POLL_NS));
+        crate::amdgpu_fence_navi22::wait_change(observed, cap).await;
+    }
+
     async fn wait_for(&self, ticket: u64, deadline_ns: u64) -> Result<bool, FsError> {
         // A ticket of another recovery epoch was abandoned by that
         // recovery; report done so waiters cannot wedge.
@@ -1517,6 +1529,7 @@ impl Navi31Submitter {
             return Ok(true);
         }
         loop {
+            let observed = crate::amdgpu_fence_navi22::change_sequence();
             if let Some(error) = self.jobs.lock().error(ticket) {
                 return Err(error);
             }
@@ -1535,7 +1548,7 @@ impl Navi31Submitter {
             if narf_time::monotonic_ns() >= deadline_ns {
                 return Ok(false);
             }
-            narf_time::SleepUntil::new(narf_time::Deadline::after_ns(POLL_NS).as_instant()).await;
+            Self::park(observed, deadline_ns).await;
         }
     }
 
@@ -1544,6 +1557,7 @@ impl Navi31Submitter {
     /// sequence is a ring sequence, not a scheduler ticket.
     async fn wait_hw(&self, ticket: u64, deadline_ns: u64) -> Result<bool, FsError> {
         loop {
+            let observed = crate::amdgpu_fence_navi22::change_sequence();
             let completed = self.progress().ok_or(FsError::NoDevice)?;
             if job_done(self.epoch, completed, ticket) {
                 return Ok(true);
@@ -1551,7 +1565,7 @@ impl Navi31Submitter {
             if narf_time::monotonic_ns() >= deadline_ns {
                 return Ok(false);
             }
-            narf_time::SleepUntil::new(narf_time::Deadline::after_ns(POLL_NS).as_instant()).await;
+            Self::park(observed, deadline_ns).await;
         }
     }
 
@@ -1721,6 +1735,7 @@ impl Navi31Submitter {
             .filter(|&address| address % 8 == 0)
             .map(|address| (address, index));
         loop {
+            let observed = crate::amdgpu_fence_navi22::change_sequence();
             // The admission permit is held only around one emit
             // attempt: a throttle or VMID wait must not park it.
             let _permit = self.admit(id).await?;
@@ -1749,8 +1764,7 @@ impl Navi31Submitter {
                 if narf_time::monotonic_ns() >= deadline {
                     return Err(FsError::Busy);
                 }
-                narf_time::SleepUntil::new(narf_time::Deadline::after_ns(POLL_NS).as_instant())
-                    .await;
+                Self::park(observed, deadline).await;
                 continue;
             };
             let result = {
@@ -1806,8 +1820,7 @@ impl Navi31Submitter {
                         return Err(FsError::Busy);
                     }
                     narf_scheduler::yield_now().await;
-                    narf_time::SleepUntil::new(narf_time::Deadline::after_ns(POLL_NS).as_instant())
-                        .await;
+                    Self::park(observed, deadline).await;
                 }
                 Err(error) => return Err(error.to_fs()),
             }
@@ -1939,6 +1952,10 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                 }
                 narf_scheduler::spawn(this.drain(id));
             }
+            // Wake the platform service loop (and any fence waiter) now
+            // instead of at its next idle tick: new work is the event it
+            // samples IH/fence state for.
+            crate::amdgpu_fence_navi22::notify_all();
             Ok(ticket)
         })
     }
