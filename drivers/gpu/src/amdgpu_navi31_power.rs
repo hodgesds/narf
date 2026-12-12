@@ -424,6 +424,131 @@ pub(crate) async fn pp_dpm(clock: crate::amdgpu_pp_dpm::Clock) -> Result<String,
     Ok(crate::amdgpu_pp_dpm::format_levels(&levels, Some(current)))
 }
 
+/// SMU13.0.0's PMFW feature map in bit order: the `FEA_MAP` entries of
+/// Linux `smu_v13_0_0_feature_mask_map` (`smu_v13_0_0_ppt.c`), whose
+/// bits are `FEATURE_*_BIT` in `smu13_driver_if_v13_0_0.h` (0..=49;
+/// 50 is EDC_PWRBRK, which the map does not name, and 51.. are spare).
+/// Navi32 shares this map (Linux routes MP1 13.0.10 to the same PPT
+/// functions); Navi33's 13.0.7 map is not grounded here and its
+/// skeleton has no SMU owner to read in any case.
+const FEATURE_NAMES: [(&str, u8); 50] = [
+    ("FW_DATA_READ", 0),
+    ("DPM_GFXCLK", 1),
+    ("DPM_GFX_POWER_OPTIMIZER", 2),
+    ("DPM_UCLK", 3),
+    ("DPM_FCLK", 4),
+    ("DPM_SOCCLK", 5),
+    ("DPM_MP0CLK", 6),
+    ("DPM_LINK", 7),
+    ("DPM_DCN", 8),
+    ("VMEMP_SCALING", 9),
+    ("VDDIO_MEM_SCALING", 10),
+    ("DS_GFXCLK", 11),
+    ("DS_SOCCLK", 12),
+    ("DS_FCLK", 13),
+    ("DS_LCLK", 14),
+    ("DS_DCFCLK", 15),
+    ("DS_UCLK", 16),
+    ("GFX_ULV", 17),
+    ("FW_DSTATE", 18),
+    ("GFXOFF", 19),
+    ("BACO", 20),
+    ("MM_DPM", 21),
+    ("SOC_MPCLK_DS", 22),
+    ("BACO_MPCLK_DS", 23),
+    ("THROTTLERS", 24),
+    ("SMARTSHIFT", 25),
+    ("GTHR", 26),
+    ("ACDC", 27),
+    ("VR0HOT", 28),
+    ("FW_CTF", 29),
+    ("FAN_CONTROL", 30),
+    ("GFX_DCS", 31),
+    ("GFX_READ_MARGIN", 32),
+    ("LED_DISPLAY", 33),
+    ("GFXCLK_SPREAD_SPECTRUM", 34),
+    ("OUT_OF_BAND_MONITOR", 35),
+    ("OPTIMIZED_VMIN", 36),
+    ("GFX_IMU", 37),
+    ("BOOT_TIME_CAL", 38),
+    ("GFX_PCC_DFLL", 39),
+    ("SOC_CG", 40),
+    ("DF_CSTATE", 41),
+    ("GFX_EDC", 42),
+    ("BOOT_POWER_OPT", 43),
+    ("CLOCK_POWER_DOWN_BYPASS", 44),
+    ("DS_VCN", 45),
+    ("BACO_CG", 46),
+    ("MEM_TEMP_READ", 47),
+    ("ATHUB_MMHUB_PG", 48),
+    ("SOC_PCC", 49),
+];
+
+/// Linux `smu_cmn_get_pp_feature_mask` output for `running`, in the
+/// same shape the RDNA2 owner renders (`amdgpu_rdna2_power_controls`).
+pub fn format_features(running: u64) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "features high: 0x{:08x} low: 0x{:08x}",
+        (running >> 32) as u32,
+        running as u32
+    );
+    out.push_str("No. Feature               Bit : State\n");
+    for (index, (name, bit)) in FEATURE_NAMES.iter().enumerate() {
+        let state = if running >> bit & 1 != 0 {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        let _ = writeln!(out, "{index:02}. {name:<20} ({bit:2}) : {state}");
+    }
+    out
+}
+
+/// A `pp_features` write may only restate the running mask. Linux
+/// enables/disables individual features through
+/// `Enable/DisableSmuFeaturesLow/High`; on RDNA3 no feature has a
+/// runtime owner yet (deep sleep, GFXOFF, BACO and hub power gating
+/// stay off until theirs exist, and the boot mask's protections must
+/// never drop), so any change is refused `-EPERM` rather than
+/// half-applied -- the same restriction shape the RDNA2 owner uses
+/// for bits no policy feature owns, here covering every bit.
+pub fn validate_feature_mask(mask: u64, running: u64) -> Result<(), FsError> {
+    if mask == running {
+        Ok(())
+    } else {
+        Err(FsError::OperationNotPermitted)
+    }
+}
+
+async fn running_features() -> Result<u64, FsError> {
+    gate(snapshot().as_ref()).map_err(smu_error)?;
+    let mut owner = smu::lock().await;
+    let smu = owner.as_mut().ok_or(FsError::Busy)?;
+    smu.running_features().await.map_err(smu_error)
+}
+
+/// `pp_features` show: the live PMFW running mask, read on demand as
+/// Linux's getter does. Empty until a live SMU13 owner answers (the
+/// Navi32/33 skeleton, or a Navi31 boot that failed before its SMU
+/// stage), never a fabricated mask.
+pub fn features() -> String {
+    match narf_filesystem::wait_sync(running_features()) {
+        Ok(running) => format_features(running),
+        Err(_) => String::new(),
+    }
+}
+
+/// `pp_features` store: a hex mask, validated against the live
+/// running mask (see [`validate_feature_mask`]).
+pub fn request_features(text: &str) -> Result<(), FsError> {
+    let mask = crate::amdgpu_rdna2_power_controls::parse_mask(text)?;
+    let running = narf_filesystem::wait_sync(running_features())?;
+    validate_feature_mask(mask, running)
+}
+
 /// Publish `/sys/class/hwmon/hwmon<N>` (first free N) named `amdgpu`,
 /// with `power1_cap` writable. Records the class index, for the
 /// device-directory node of the same device. The skeleton seed

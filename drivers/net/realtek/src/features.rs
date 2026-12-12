@@ -592,6 +592,90 @@ pub const ERI_POLL_US: u64 = 100;
 /// ERIAR completion poll count (see [`ERI_POLL_US`]).
 pub const ERI_POLL_COUNT: u64 = 100;
 
+// ── Pre-reset DMA quiesce (RTL8126 / RTL8127) ───────────────────────
+
+/// `MISC` register (r8169_main.c `MISC`).
+pub const REG_MISC: u64 = 0xF0;
+/// `MISC` `RXDV_GATED_EN`: gate the receive data path into the FIFO.
+pub const MISC_RXDV_GATED_EN: u32 = 1 << 19;
+/// `ChipCmd`.
+const REG_CHIP_CMD: u64 = 0x37;
+/// `ChipCmd` `StopReq`.
+const CHIP_CMD_STOP_REQ: u8 = 0x80;
+/// `IntrMask_8125` / `IntrStatus_8125`.
+const REG_IMR_8125: u64 = 0x38;
+const REG_ISR_8125: u64 = 0x3C;
+/// `RxConfig` and its accept bits (`RX_CONFIG_ACCEPT_MASK`).
+const REG_RX_CONFIG: u64 = 0x44;
+const RX_CONFIG_ACCEPT_MASK: u32 = 0x3F;
+/// `MCU` and its `RXTX_EMPTY` (`TX_EMPTY | RX_EMPTY`) bits.
+const REG_MCU: u64 = 0xD3;
+const MCU_RXTX_EMPTY: u8 = 0x30;
+/// `IntrMitigate`, whose bits 0x0103 report the second FIFO pair
+/// empty on the RTL8125 family (`rtl_rxtx_empty_cond_2`).
+const REG_INTR_MITIGATE: u64 = 0xE2;
+const INTR_MITIGATE_RXTX_EMPTY: u16 = 0x0103;
+
+/// The pre-reset half of Linux `rtl8169_cleanup` (r8169_main.c) for
+/// VER_63..LAST, which covers the RTL8126 (VER_70) and RTL8127
+/// (VER_80): mask and ack interrupts (`rtl8169_irq_mask_and_ack`),
+/// stop accepting frames (`rtl_rx_close`), gate RXDV and wait 2 ms
+/// (`rtl_enable_rxdvgate`), request a stop and wait for the TX/RX
+/// FIFOs to drain (`rtl_wait_txrx_fifo_empty`: `StopReq`, then
+/// `MCU` `RXTX_EMPTY` and `IntrMitigate` 0x0103, 42 x 100 us each),
+/// then the further 2 ms `rtl8169_cleanup` sleeps. The caller then
+/// issues the chip reset (`rtl_hw_reset`). As in Linux, FIFOs that
+/// never report empty do not stop the reset. The RXDV gate stays
+/// on until [`open_rxdv_gate`] (Linux `rtl_disable_rxdvgate` in
+/// `rtl_hw_start_8125_common`).
+///
+/// # Safety
+/// The caller owns the register window; the datapath is quiesced.
+pub unsafe fn quiesce_dma_8125b<R: RegFile>(regs: &mut R) {
+    // SAFETY: forwarded contract (every access below).
+    unsafe {
+        regs.write32(REG_IMR_8125, 0);
+        regs.write32(REG_ISR_8125, 0xFFFF_FFFF);
+        // rtl_pci_commit.
+        let _ = regs.read8(REG_CHIP_CMD);
+        let rcr = regs.read32(REG_RX_CONFIG);
+        regs.write32(REG_RX_CONFIG, rcr & !RX_CONFIG_ACCEPT_MASK);
+        let misc = regs.read32(REG_MISC);
+        regs.write32(REG_MISC, misc | MISC_RXDV_GATED_EN);
+    }
+    let _ = wait_us(2000, 1, || false);
+    // SAFETY: as above.
+    unsafe {
+        let cmd = regs.read8(REG_CHIP_CMD);
+        regs.write8(REG_CHIP_CMD, cmd | CHIP_CMD_STOP_REQ);
+    }
+    let r = &*regs;
+    let _ = wait_us(100, 42, || {
+        // SAFETY: as above.
+        let mcu = unsafe { r.read8(REG_MCU) };
+        (mcu & MCU_RXTX_EMPTY) == MCU_RXTX_EMPTY
+    });
+    let _ = wait_us(100, 42, || {
+        // SAFETY: as above.
+        let mitigate = unsafe { r.read16(REG_INTR_MITIGATE) };
+        (mitigate & INTR_MITIGATE_RXTX_EMPTY) == INTR_MITIGATE_RXTX_EMPTY
+    });
+    let _ = wait_us(2000, 1, || false);
+}
+
+/// Linux `rtl_disable_rxdvgate`: reopen the receive data path that
+/// [`quiesce_dma_8125b`] gated, once the rings are reprogrammed.
+///
+/// # Safety
+/// The caller owns the register window.
+pub unsafe fn open_rxdv_gate<R: RegFile>(regs: &mut R) {
+    // SAFETY: forwarded contract.
+    unsafe {
+        let misc = regs.read32(REG_MISC);
+        regs.write32(REG_MISC, misc & !MISC_RXDV_GATED_EN);
+    }
+}
+
 /// Wait up to `count * us` microseconds for `cond` — the window of
 /// Linux's `rtl_loop_wait(tp, c, us, count, high)` (r8169_main.c:893),
 /// through `narf_scheduler::responsive_spin_until` so the sleep
@@ -1637,6 +1721,47 @@ pub fn v2_tso_words_mss_only(
     })
 }
 
+/// Linux `tcp_v6_gso_csum_prep` (include/net/ip6_checksum.h), which
+/// `rtl8169_tso_csum_v2` (r8169_main.c) runs on every IPv6 GSO frame
+/// before setting `GTSENV6`: the giant-send engine rewrites the IPv6
+/// payload length and finishes the TCP checksum per segment, so it
+/// expects `payload_len` = 0 and the TCP checksum field seeded with
+/// the uncomplemented pseudo-header sum of the two addresses and
+/// `IPPROTO_TCP` over a zero length. NARF's stack seeds an IPv6 TSO
+/// frame like any checksum-offload frame (`pkt_ipv6::pseudo_seed`
+/// over the full TCP length, `payload_len` set), so the drivers apply
+/// this to their private DMA copy, never to the caller's frame.
+///
+/// Returns the four `(offset, byte)` writes for that copy, or `None`
+/// when `info` is not an IPv6 TCP frame whose fixed IPv6 header and
+/// 20-byte TCP header fit in `frame` (the TSO request is then refused).
+pub fn ipv6_tso_csum_prep(frame: &[u8], info: &TransportInfo) -> Option<[(usize, u8); 4]> {
+    let ip = usize::from(info.network_offset);
+    let tcp = usize::from(info.offset);
+    if info.ip != IpVersion::V6
+        || info.protocol != 6
+        || ip + 40 > frame.len()
+        || tcp + 20 > frame.len()
+    {
+        return None;
+    }
+    // `~csum_ipv6_magic(saddr, daddr, 0, IPPROTO_TCP, 0)`.
+    let mut sum = 6u32;
+    for pair in frame[ip + 8..ip + 40].chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let seed = (sum as u16).to_be_bytes();
+    Some([
+        (ip + 4, 0),
+        (ip + 5, 0),
+        (tcp + 16, seed[0]),
+        (tcp + 17, seed[1]),
+    ])
+}
+
 /// `ETH_ZLEN`: the shortest frame the chip may checksum.
 pub const ETH_ZLEN: usize = 60;
 
@@ -2588,6 +2713,59 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/realtek-features", smoke_features_offload_words);
+
+    fn smoke_features_ipv6_tso_csum_prep() -> TestResult {
+        // VLAN-tagged IPv6/TCP frame as the stack builds it for TSO:
+        // payload_len = full TCP length (1020), checksum = the
+        // full-length pseudo-header seed.
+        let src = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let mut f = alloc::vec![0u8; 18 + 40 + 1020];
+        f[12] = 0x81;
+        f[16] = 0x86;
+        f[17] = 0xDD;
+        f[18] = 0x60;
+        f[22..24].copy_from_slice(&1020u16.to_be_bytes());
+        f[24] = 6;
+        f[26..42].copy_from_slice(&src);
+        f[42..58].copy_from_slice(&dst);
+        f[58 + 12] = 0x50;
+        let full = narf_net::pkt_ipv6::pseudo_seed(src, dst, 6, 1020);
+        f[58 + 16..58 + 18].copy_from_slice(&full.to_be_bytes());
+        let Some(info) = parse_transport(&f) else {
+            return TestResult::Fail("tagged IPv6/TCP frame did not parse");
+        };
+        let Some(patch) = ipv6_tso_csum_prep(&f, &info) else {
+            return TestResult::Fail("IPv6 TSO prep refused a valid TCP frame");
+        };
+        for (off, value) in patch {
+            f[off] = value;
+        }
+        // tcp_v6_gso_csum_prep: payload_len 0, seed over a zero length.
+        let zero = narf_net::pkt_ipv6::pseudo_seed(src, dst, 6, 0);
+        if f[22..24] != [0, 0] || f[58 + 16..58 + 18] != zero.to_be_bytes() {
+            return TestResult::Fail("IPv6 TSO prep is not tcp_v6_gso_csum_prep");
+        }
+        // IPv4, UDP and a truncated TCP header are refused.
+        let mut v4 = alloc::vec![0u8; 100];
+        v4[12] = 0x08;
+        v4[14] = 0x45;
+        v4[23] = 6;
+        let mut udp = f.clone();
+        udp[24] = 17;
+        let short = &f[..58 + 18];
+        if parse_transport(&v4).is_some_and(|i| ipv6_tso_csum_prep(&v4, &i).is_some())
+            || parse_transport(&udp).is_some_and(|i| ipv6_tso_csum_prep(&udp, &i).is_some())
+            || parse_transport(short).is_some_and(|i| ipv6_tso_csum_prep(short, &i).is_some())
+        {
+            return TestResult::Fail("IPv6 TSO prep accepted a non-IPv6-TCP frame");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/realtek-features",
+        smoke_features_ipv6_tso_csum_prep
+    );
 
     fn smoke_features_sw_checksum_fallback() -> TestResult {
         // features_check: < ETH_ZLEN (60) loses HW csum on every chip;

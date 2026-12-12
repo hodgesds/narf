@@ -179,8 +179,10 @@ const VIRTIO_NET_F_MQ: u64 = 22;
 /// VirtIO 1.2 §5.1.3.1 — VIRTIO_NET_F_HASH_REPORT (bit 57). Device
 /// reports the RSS hash in the RX header (`virtio_net_hdr_v1_hash`:
 /// the 12-byte header + hash_value + hash_report + padding = 20
-/// bytes). Negotiated independently of F_RSS; the hash fields are
-/// device-written on RX only, so the TX header stays 12 bytes.
+/// bytes). Negotiated independently of F_RSS. The extended header is
+/// used in both directions (Linux `virtnet_probe` sets `vi->hdr_len`
+/// to `sizeof(struct virtio_net_hdr_v1_hash)` and `xmit_skb` pushes
+/// that many bytes); on TX the hash fields are zero.
 const VIRTIO_NET_F_HASH_REPORT: u64 = 57;
 /// VirtIO 1.2 §5.1.3.1 — VIRTIO_NET_F_RSS (bit 60). Device steers
 /// RX flows to queues per the RSS config sent via
@@ -354,10 +356,10 @@ const MAX_QUEUE_PAIRS: u16 = 4;
 /// virtio-net header (VirtIO 1.2 §5.1.6.1), 12 bytes: the
 /// `virtio_net_hdr_mrg_rxbuf` form. `num_buffers` is live on RX when
 /// VIRTIO_NET_F_MRG_RXBUF is negotiated (and ignored otherwise); on
-/// TX it is always 0 (Linux `virtio_net.c:3335` likewise). The RX
+/// TX it is always 0 (Linux `virtio_net.c:3335` likewise). The
 /// header is 12 bytes, or 20 with HASH_REPORT
-/// (`VIRTIO_NET_HDR_HASH_LEN`); see `rx_hdr_len`. The TX form is
-/// always 12 bytes (the hash fields are device-written on RX only).
+/// (`VIRTIO_NET_HDR_HASH_LEN`) in BOTH directions; see `rx_hdr_len`
+/// and `tx_hdr_len`. On TX the 8 hash bytes past this struct are zero.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct VirtioNetHdr {
@@ -443,7 +445,9 @@ const RX_MRG_MAX_BUFFERS: usize = 16;
 /// profile. It is deliberately the same 64 KiB order used by the TCP stack's
 /// existing e1000 profile, while still fitting one contiguous DMA buffer.
 const MAX_TX_TSO_FRAME: usize = 64 * 1024;
-const TX_BUF_LEN: usize = VIRTIO_NET_HDR_LEN + MAX_TX_TSO_FRAME;
+/// TX pool buffer: the largest virtio-net header (20 bytes with
+/// HASH_REPORT, see `tx_hdr_len`) + the largest frame.
+const TX_BUF_LEN: usize = VIRTIO_NET_HDR_HASH_LEN + MAX_TX_TSO_FRAME;
 
 /// Per-pair RX/TX virtqueue + descriptor-id → buffer slot table.
 /// With VIRTIO_NET_F_MQ the device exposes N of these as virtqueues
@@ -486,6 +490,12 @@ struct QueuePair {
     tx_qsize: u16,
     rx_notify_off: u16,
     tx_notify_off: u16,
+    /// Set while a merged-buffer RX take owns this pair's used ring
+    /// (Linux: NAPI's single poller per receive queue). A merged frame
+    /// spans several used entries polled one lock hold at a time, so a
+    /// second taker (the async pump vs. the `connect_wait` drain) must
+    /// not consume entries in between.
+    rx_merge_busy: AtomicBool,
 }
 
 impl QueuePair {
@@ -645,18 +655,19 @@ pub struct VirtioNetPci {
     /// itself stays as the fallback and still spreads TX.
     has_rss: bool,
     /// True when `VIRTIO_NET_F_HASH_REPORT` was negotiated
-    /// (requires F_CTRL_VQ). The RX header is then 20 bytes, not
-    /// 12 — see `rx_hdr_len`. The hash fields themselves are
-    /// parsed-and-skipped: no stack consumer reads them yet.
+    /// (requires F_CTRL_VQ). The header is then 20 bytes, not 12,
+    /// in both directions — see `rx_hdr_len` / `tx_hdr_len`. The RX
+    /// hash fields are parsed-and-skipped (no stack consumer reads
+    /// them yet); on TX they are zero.
     has_hash_report: bool,
     /// True when the RSS_CONFIG (or HASH_CONFIG, when only hash
     /// report was negotiated) command was accepted by the device.
     /// Diagnostic only: a refused config costs steering, never
     /// the device — all pairs still deliver to one Interface.
     rss_configured: bool,
-    /// RX header length in bytes: 20 with HASH_REPORT, else 12.
-    /// Drives RX descriptor lengths and both strip sites; the TX
-    /// header is always 12 bytes.
+    /// virtio-net header length in bytes: 20 with HASH_REPORT, else 12
+    /// (Linux `vi->hdr_len`). Drives RX descriptor lengths and both
+    /// strip sites, and is the TX header length too (`tx_hdr_len`).
     rx_hdr_len: usize,
     /// TX offloads actually negotiated with this device. The legacy interface
     /// advertises exactly this profile to TCP after registration; no caller can
@@ -667,9 +678,10 @@ pub struct VirtioNetPci {
     tx_uso: bool,
     /// True while the device's GUEST_CSUM receive offload is on: it was
     /// negotiated and XDP has not turned it off (`virtnet_xdp_set`). The
-    /// RX forwarder then enforces the DATA_VALID verdict (see
-    /// `rx_csum_deliver`); when false the device never reports
-    /// validity, so the forwarder delivers everything as before.
+    /// RX forwarder then completes NEEDS_CSUM frames and enforces the
+    /// DATA_VALID verdict on the rest (see `rx_csum_accept`); when false
+    /// the device never reports validity, so the forwarder delivers
+    /// everything as before.
     rx_guest_csum: AtomicBool,
     /// True when `VIRTIO_NET_F_CTRL_GUEST_OFFLOADS` was negotiated.
     has_ctrl_guest_offloads: bool,
@@ -930,6 +942,10 @@ pub(crate) fn build_hash_config(supported_hash_types: u32, key_size: u8) -> Opti
 /// endian by [`tx_header_for_frame`]; `to_ne_bytes` therefore preserves the
 /// intended byte sequence on both supported architectures without relying on
 /// a packed-struct pointer cast.
+///
+/// `dst` is the whole negotiated header (`tx_hdr_len` bytes): anything past
+/// the 12-byte base — the HASH_REPORT `hash_value`/`hash_report`/padding — is
+/// zeroed, as Linux `xmit_skb` leaves it in `virtio_net_hdr_v1_hash`.
 fn write_tx_header(dst: &mut [u8], hdr: VirtioNetHdr) {
     debug_assert!(dst.len() >= VIRTIO_NET_HDR_LEN);
     dst[0] = hdr.flags;
@@ -939,6 +955,7 @@ fn write_tx_header(dst: &mut [u8], hdr: VirtioNetHdr) {
     dst[6..8].copy_from_slice(&hdr.csum_start.to_ne_bytes());
     dst[8..10].copy_from_slice(&hdr.csum_offset.to_ne_bytes());
     dst[10..12].copy_from_slice(&hdr.num_buffers.to_ne_bytes());
+    dst[VIRTIO_NET_HDR_LEN..].fill(0);
 }
 
 fn malformed_tx() -> VirtioPciError {
@@ -1737,6 +1754,7 @@ impl VirtioNetPci {
                 tx_qsize,
                 rx_notify_off,
                 tx_notify_off,
+                rx_merge_busy: AtomicBool::new(false),
             });
         }
 
@@ -2222,7 +2240,8 @@ impl VirtioNetPci {
 
     /// Transmit a plain frame backed by a caller-owned `DmaBuffer`,
     /// fire-and-forget (Linux-style). The virtio-net header occupies
-    /// `buf[..VIRTIO_NET_HDR_LEN]`; the frame starts immediately after it.
+    /// `buf[..self.tx_hdr_len()]` (12 bytes, 20 with HASH_REPORT); the
+    /// frame starts immediately after it.
     /// The function takes the buffer by value and parks it in the selected
     /// queue's in-flight table until completion, so it never waits for device
     /// DMA and callers must not retain the buffer.
@@ -2235,8 +2254,9 @@ impl VirtioNetPci {
         // exactly pre-RSS behaviour, zero added cost. Frame body begins just
         // after the virtio header.
         let pair_idx = if self.flow_affine {
-            let end = (VIRTIO_NET_HDR_LEN + frame_len as usize).min(buf.len());
-            let frame = buf.as_slice().get(VIRTIO_NET_HDR_LEN..end).unwrap_or(&[]);
+            let hdr_len = self.tx_hdr_len();
+            let end = (hdr_len + frame_len as usize).min(buf.len());
+            let frame = buf.as_slice().get(hdr_len..end).unwrap_or(&[]);
             self.tx_pair_for_frame(frame)
         } else {
             self.next_tx_pair()
@@ -2283,8 +2303,12 @@ impl VirtioNetPci {
         if frame_len == 0 || frame_len > MAX_TX_TSO_FRAME {
             return Err(VirtioPciError::QueueTooSmall);
         }
-        // Total device-readable region: virtio header + frame body.
-        let total_len = VIRTIO_NET_HDR_LEN + frame_len;
+        // Total device-readable region: virtio header + frame body. The
+        // header is the negotiated length (20 bytes with HASH_REPORT): the
+        // device strips that many bytes from every TX buffer, so a 12-byte
+        // header would cost the frame its first 8 bytes.
+        let hdr_len = self.tx_hdr_len();
+        let total_len = hdr_len + frame_len;
         if total_len > buf.len() {
             return Err(VirtioPciError::QueueTooSmall);
         }
@@ -2295,12 +2319,12 @@ impl VirtioNetPci {
         {
             let slice = buf.as_mut_slice();
             let header = tx_header_for_frame(
-                &mut slice[VIRTIO_NET_HDR_LEN..total_len],
+                &mut slice[hdr_len..total_len],
                 meta,
                 self.tx_offload_profile(),
                 max_frame_for_mtu(self.mtu()),
             )?;
-            write_tx_header(&mut slice[..VIRTIO_NET_HDR_LEN], header);
+            write_tx_header(&mut slice[..hdr_len], header);
         }
         let buf_phys = buf.dma_addr().raw();
 
@@ -2493,6 +2517,13 @@ impl VirtioNetPci {
         self.rx_hdr_len
     }
 
+    /// TX header length in bytes: the same negotiated length as RX (20
+    /// with HASH_REPORT, else 12) — Linux uses one `vi->hdr_len` for both
+    /// directions. Every TX buffer carries the frame at this offset.
+    pub fn tx_hdr_len(&self) -> usize {
+        self.rx_hdr_len
+    }
+
     /// Whether mergeable RX buffers were negotiated with this device.
     pub fn mrg_rxbuf(&self) -> bool {
         self.mrg_rxbuf
@@ -2638,7 +2669,9 @@ impl VirtioNetPci {
     //   controls, keep what the device already owns valid.
     // - detach_device() is FULL: gate, mask MSI-X, DEVICE RESET
     //   (status 0 clears DRIVER_OK and resets every queue
-    //   device-side — the real DMA stop), then take every queue
+    //   device-side — the real DMA stop, complete once the status
+    //   reads back 0; an unconfirmed reset leaks the controller
+    //   instead of freeing its DMA memory), then take every queue
     //   `Option` to `None` so no datapath method can touch a ring
     //   again. The reset MUST precede the controller drop: after
     //   detach the `Arc` is released and the DMA buffers are freed,
@@ -2730,15 +2763,20 @@ impl VirtioNetPci {
     }
 
     /// Device half of detach (the registry half lives in
-    /// `virtio_net_detach`): set the gate, mask MSI-X, DEVICE RESET,
-    /// take every queue handle to `None`. Idempotent: a second call
-    /// finds the gate already set and does nothing. Safe to call
-    /// with the controller still in `CONTROLLERS` (the free fn
-    /// tombstones first); the reset precedes any `Arc` drop, so the
-    /// device can never DMA into freed buffers.
-    pub fn detach_device(&self) {
+    /// `virtio_net_detach`): set the gate, mask MSI-X, DEVICE RESET
+    /// and wait for the device to report it, take every queue handle
+    /// to `None`. Idempotent: a second call finds the gate already set
+    /// and does nothing. Safe to call with the controller still in
+    /// `CONTROLLERS` (the free fn tombstones first).
+    ///
+    /// Returns whether the device confirmed the reset (device_status
+    /// read back 0). Only then may the caller free the rings and
+    /// buffers; on `false` the device may still own them, so the
+    /// caller must keep them alive. A repeated call returns `true`
+    /// (the first call already reported).
+    pub fn detach_device(&self) -> bool {
         if self.detached.swap(true, Ordering::AcqRel) {
-            return;
+            return true;
         }
         if let Some(table) = self.msix.lock().as_mut() {
             // SAFETY: caller owns the device's config space; datapath
@@ -2751,14 +2789,26 @@ impl VirtioNetPci {
         // writing into RX buffers the controller drop is about to
         // free. Queues are taken to `None` below so no software path
         // can touch a ring after this point either.
+        // The status write is posted: the reset is complete (and the
+        // device's in-flight DMA flushed) only once device_status
+        // reads back 0. Linux `vp_reset` (virtio_pci_modern.c) polls
+        // `vp_modern_get_status` after `vp_modern_set_status(0)`, and
+        // `virtnet_remove` -> `remove_vq_common` frees no buffer before
+        // that reset returns.
         // SAFETY: identity-mapped MMIO; caller owns the device.
         unsafe {
             self.common.write8(CC_DEVICE_STATUS, 0);
         }
+        let reset_done = narf_scheduler::responsive_spin_until(
+            // SAFETY: same.
+            || unsafe { self.common.read8(CC_DEVICE_STATUS) } == 0,
+            narf_time::Deadline::after_ms(1_000),
+        );
         for pair in &self.pairs {
             pair.rx_queue.lock().take();
             pair.tx_queue.lock().take();
         }
+        reset_done
     }
 
     /// `true` iff this controller negotiated F_CTRL_VQ and has a
@@ -3030,7 +3080,21 @@ impl VirtioNetPci {
             return None;
         }
         if self.mrg_rxbuf {
-            self.rx_take_merged_on(pair_idx)
+            // One merged taker per pair (Linux `virtnet_poll` runs only
+            // under NAPI ownership of the receive queue). The async RX
+            // pump and the synchronous `vnet0_drain_fn` can both reach
+            // here for the same pair; interleaved, one would take the
+            // other's continuation entry as a frame head and both
+            // frames would be misparsed. A taker that finds the pair
+            // busy reports no frame, like a NAPI poll that is already
+            // scheduled elsewhere; the owner drains the ring.
+            let pair = self.pairs.get(pair_idx)?;
+            if pair.rx_merge_busy.swap(true, Ordering::Acquire) {
+                return None;
+            }
+            let taken = self.rx_take_merged_on(pair_idx);
+            pair.rx_merge_busy.store(false, Ordering::Release);
+            taken
         } else {
             self.rx_take_single_on(pair_idx)
         }
@@ -3393,8 +3457,10 @@ impl VirtioNetPci {
 /// The rule, in order:
 /// 1. Device-verified (`DATA_VALID` set, `NEEDS_CSUM` clear — the two
 ///    are mutually exclusive per Linux `virtio_net_handle_csum_offload`)
-///    → deliver. A `NEEDS_CSUM` frame carries only a partial checksum
-///    the stack would have to complete, so it is NOT verified.
+///    → deliver. A `NEEDS_CSUM` frame carries only a partial checksum,
+///    so it is NOT verified here: the RX paths route it through
+///    [`rx_csum_accept`], which completes the checksum in software
+///    instead of asking this verdict.
 /// 2. Otherwise the frame is unverified. Drop it ONLY when it is
 ///    identifiably a checksummed transport segment: unfragmented (or
 ///    first-fragment) IPv4/IPv6 TCP, or IPv4/IPv6 UDP with a nonzero
@@ -3427,6 +3493,59 @@ impl VirtioNetPci {
 pub(crate) fn rx_csum_payload(buf: &[u8], rx_hdr_len: usize, payload_len: u32) -> &[u8] {
     let end = (rx_hdr_len + payload_len as usize).min(buf.len());
     buf.get(rx_hdr_len..end).unwrap_or(&[])
+}
+
+/// GUEST_CSUM RX gate for one received buffer `[header | frame]`, the form
+/// every RX path holds; returns whether to deliver the frame.
+///
+/// A `NEEDS_CSUM` frame (a partially checksummed packet — tap backends
+/// send them for host-local and VM-to-VM traffic, which never had its
+/// checksum computed) is completed in place by [`rx_csum_complete`] and
+/// delivered: Linux turns it into `CHECKSUM_PARTIAL`
+/// (`virtio_net_hdr_to_skb`), which the stack accepts as good. Dropping
+/// it, as before, lost every such TCP/UDP segment. Every other frame takes
+/// the [`rx_csum_deliver`] verdict on its payload.
+pub(crate) fn rx_csum_accept(buf: &mut [u8], rx_hdr_len: usize, payload_len: u32) -> bool {
+    let hdr_flags = buf.first().copied().unwrap_or(0);
+    if hdr_flags & VIRTIO_NET_HDR_F_NEEDS_CSUM == 0 {
+        return rx_csum_deliver(hdr_flags, rx_csum_payload(buf, rx_hdr_len, payload_len));
+    }
+    // csum_start / csum_offset: le16 at header bytes 6..8 / 8..10.
+    let (Some(start), Some(offset)) = (buf.get(6..8), buf.get(8..10)) else {
+        return false;
+    };
+    let csum_start = usize::from(u16::from_le_bytes([start[0], start[1]]));
+    let csum_offset = usize::from(u16::from_le_bytes([offset[0], offset[1]]));
+    let end = (rx_hdr_len + payload_len as usize).min(buf.len());
+    match buf.get_mut(rx_hdr_len..end) {
+        Some(frame) => rx_csum_complete(frame, csum_start, csum_offset),
+        None => false,
+    }
+}
+
+/// Complete a partial checksum in `frame` (the Ethernet frame, header
+/// stripped) — Linux `skb_checksum_help` on a `CHECKSUM_PARTIAL` skb. The
+/// field at `csum_start + csum_offset` holds the pseudo-header seed; the
+/// one's-complement sum of `frame[csum_start..]` with it in place, folded
+/// and complemented, is the full checksum. A result of 0 is stored as
+/// 0xffff (`CSUM_MANGLED_0`; equal in one's complement, and for UDP 0
+/// would mean "no checksum").
+///
+/// Returns false (drop) when the offsets are out of bounds, as
+/// `virtio_net_hdr_to_skb` rejects them via `skb_partial_csum_set`: the
+/// checksummed region must start past the smallest L2 + L3 header and the
+/// 2-byte field must lie inside the frame.
+pub(crate) fn rx_csum_complete(frame: &mut [u8], csum_start: usize, csum_offset: usize) -> bool {
+    let field = csum_start + csum_offset;
+    if csum_start < ETH_HDR_LEN + IPV4_MIN_HDR_LEN || field + 2 > frame.len() {
+        return false;
+    }
+    let csum = match narf_net::pkt::ip_checksum(&frame[csum_start..]) {
+        0 => 0xffff,
+        c => c,
+    };
+    frame[field..field + 2].copy_from_slice(&csum.to_be_bytes());
+    true
 }
 
 pub(crate) fn rx_csum_deliver(hdr_flags: u8, payload: &[u8]) -> bool {
@@ -3748,22 +3867,24 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
         *PRIMARY_IFNAME.lock() = Some(name);
         // Opt into zero-copy TX with one recycler per TX pair. `tx_acquire`
         // records its selected queue in the frame, and the reaper returns the
-        // buffer to that same pair. `VIRTIO_NET_HDR_LEN` bytes of head-room
-        // are for the virtio-net header `tx_dma_on` writes in front.
-        if let Some((pools, flow_affine)) = with_at(idx, |c| {
+        // buffer to that same pair. `tx_hdr_len` bytes of head-room (20
+        // with HASH_REPORT) are for the virtio-net header `tx_dma_on`
+        // writes in front.
+        if let Some((pools, flow_affine, hdr_len)) = with_at(idx, |c| {
             (
                 c.pairs
                     .iter()
                     .map(|pair| Arc::clone(&pair.tx_pool))
                     .collect(),
                 c.flow_affine,
+                c.tx_hdr_len(),
             )
         }) {
             narf_net::iface::enable_zero_copy_tx_pools_with_affinity(
                 name,
                 vnet0_send_frame_zc,
                 pools,
-                VIRTIO_NET_HDR_LEN,
+                hdr_len,
                 flow_affine,
             );
         }
@@ -3960,14 +4081,14 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                         // all checksummed traffic. Drops count via
                         // note_rx_drop like the ring-full path, and the
                         // buffer recycles exactly like an empty frame.
-                        if rx_guest_csum {
-                            let hdr_flags = buf.as_slice().first().copied().unwrap_or(0);
-                            let payload = rx_csum_payload(buf.as_slice(), rx_hdr_len, payload_len);
-                            if !rx_csum_deliver(hdr_flags, payload) {
-                                narf_net::iface::note_rx_drop(primary_iface_name(), 1);
-                                to_recycle = Some(buf);
-                                continue;
-                            }
+                        // A NEEDS_CSUM frame has its checksum completed
+                        // in place and delivers (`rx_csum_accept`).
+                        if rx_guest_csum
+                            && !rx_csum_accept(buf.as_mut_slice(), rx_hdr_len, payload_len)
+                        {
+                            narf_net::iface::note_rx_drop(primary_iface_name(), 1);
+                            to_recycle = Some(buf);
+                            continue;
                         }
                         // Tap: synchronously dispatch the payload through the iface
                         // RX handler. Only installed for the primary controller
@@ -4221,9 +4342,11 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
             if plen == 0 || plen > MAX_TX_TSO_FRAME {
                 continue; // bad frame; drop it
             }
-            let (pair_idx, mut buf) = match with_at(idx, |c| {
+            let (pair_idx, hdr_len, mut buf) = match with_at(idx, |c| {
                 let pair_idx = c.tx_pair_for_frame(payload);
-                c.tx_buf_acquire_on(pair_idx).map(|buf| (pair_idx, buf))
+                let hdr_len = c.tx_hdr_len();
+                c.tx_buf_acquire_on(pair_idx)
+                    .map(|buf| (pair_idx, hdr_len, buf))
             })
             .flatten()
             {
@@ -4232,10 +4355,10 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
             };
             {
                 let slice = buf.as_mut_slice();
-                if slice.len() < VIRTIO_NET_HDR_LEN + plen {
+                if slice.len() < hdr_len + plen {
                     continue;
                 }
-                slice[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + plen].copy_from_slice(payload);
+                slice[hdr_len..hdr_len + plen].copy_from_slice(payload);
             }
             // tx_dma takes ownership of `buf` and keeps it alive until
             // the device completes; never wait, never drop early.
@@ -4284,19 +4407,21 @@ fn vnet0_send_fn(frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     };
     // Take a prepared TX buffer. An empty pool is backpressure; the send fails
     // rather than allocating from the page allocator on the frame path.
-    let (pair_idx, mut buf) = with_controller(|c| {
+    let (pair_idx, hdr_len, mut buf) = with_controller(|c| {
         let pair_idx = c.tx_pair_for_frame(frame);
-        c.tx_buf_acquire_on(pair_idx).map(|buf| (pair_idx, buf))
+        let hdr_len = c.tx_hdr_len();
+        c.tx_buf_acquire_on(pair_idx)
+            .map(|buf| (pair_idx, hdr_len, buf))
     })
     .flatten()
     .ok_or(())?;
     {
         let slice = buf.as_mut_slice();
-        if slice.len() < VIRTIO_NET_HDR_LEN + out_len {
+        if slice.len() < hdr_len + out_len {
             return Err(());
         }
         // Frame body follows the virtio header, which tx_dma writes here.
-        let dst = &mut slice[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + out_len];
+        let dst = &mut slice[hdr_len..hdr_len + out_len];
         match tag {
             Some(tag) => {
                 copy_frame_with_vlan(dst, frame, tag).ok_or(())?;
@@ -4328,13 +4453,14 @@ fn vnet0_send_fn(frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
 /// the layout `tx_dma_on` expects (body after the header space). So
 /// hand the buffer straight to that queue with no copy; the TX reaper recycles
 /// it back into the same queue-local pool on completion. Replaces the
-/// slice-into-`buf[VIRTIO_NET_HDR_LEN..]` memcpy `vnet0_send_fn` does.
+/// slice-into-`buf[tx_hdr_len..]` memcpy `vnet0_send_fn` does.
 fn vnet0_send_frame_zc(frame: narf_net::Frame, meta: narf_net::TxMeta) -> Result<(), ()> {
     let len = frame.len() as usize;
     if len == 0 || len > MAX_TX_TSO_FRAME {
         return Err(());
     }
-    // `tx_acquire` built this with `VIRTIO_NET_HDR_LEN` bytes of headroom, so
+    // `tx_acquire` built this with `tx_hdr_len` bytes of headroom (the
+    // value registered with `enable_zero_copy_tx_pools_with_affinity`), so
     // the body follows the header space at the front of `buf`.
     // Discard the offset/len view and give `tx_dma` the whole buffer.
     if meta.vlan_tag.is_none() {
@@ -4365,18 +4491,15 @@ fn vnet0_send_frame_zc(frame: narf_net::Frame, meta: narf_net::TxMeta) -> Result
     let (orig, off, _flen, queue) = frame.into_parts_with_offset_and_queue();
     let queue = queue as usize;
     let copy = with_controller(|c| {
+        let hdr_len = c.tx_hdr_len();
         let mut copy = c.tx_buf_acquire_on(queue)?;
         let done = (|| {
             let src = orig.as_slice().get((off as usize)..(off as usize + len))?;
             let slice = copy.as_mut_slice();
-            if slice.len() < VIRTIO_NET_HDR_LEN + new_len {
+            if slice.len() < hdr_len + new_len {
                 return None;
             }
-            copy_frame_with_vlan(
-                &mut slice[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + new_len],
-                src,
-                tag,
-            )
+            copy_frame_with_vlan(&mut slice[hdr_len..hdr_len + new_len], src, tag)
         })();
         match done {
             Some(_) => Some(copy),
@@ -4444,13 +4567,12 @@ impl VirtioNetPci {
         let end = (rx_hdr_len + payload_len as usize).min(buf.len());
         if payload_len != 0 {
             let mut deliver = true;
-            if self.rx_guest_csum() {
-                let hdr_flags = buf.as_slice().first().copied().unwrap_or(0);
-                let payload = rx_csum_payload(buf.as_slice(), rx_hdr_len, payload_len);
-                if !rx_csum_deliver(hdr_flags, payload) {
-                    narf_net::iface::note_rx_drop(primary_iface_name(), 1);
-                    deliver = false;
-                }
+            // A NEEDS_CSUM frame has its checksum completed in place and
+            // delivers (`rx_csum_accept`).
+            if self.rx_guest_csum() && !rx_csum_accept(buf.as_mut_slice(), rx_hdr_len, payload_len)
+            {
+                narf_net::iface::note_rx_drop(primary_iface_name(), 1);
+                deliver = false;
             }
             if deliver {
                 // `&mut`: as in the async pump, the program may rewrite header bytes in
@@ -4786,18 +4908,19 @@ impl VirtioNetPci {
         if flags & !narf_net::bypass::classifier::XDP_XMIT_FLUSH != 0 {
             return Err(EINVAL);
         }
+        let hdr_len = self.tx_hdr_len();
         let mut nxmit = 0;
         for frame in frames {
             let len = frame.len();
             let Some(mut buf) = self.tx_buf_acquire_on(pair) else {
                 break;
             };
-            if len == 0 || buf.len() < VIRTIO_NET_HDR_LEN + len {
+            if len == 0 || buf.len() < hdr_len + len {
                 self.tx_buf_release_on(pair, buf);
                 break;
             }
             {
-                let dst = &mut buf.as_mut_slice()[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + len];
+                let dst = &mut buf.as_mut_slice()[hdr_len..hdr_len + len];
                 let (head, mut rest) = dst.split_at_mut(frame.data.len());
                 head.copy_from_slice(frame.data);
                 for frag in frame.frags() {
@@ -5082,7 +5205,13 @@ pub fn virtio_net_detach(idx: usize) {
     let Some(device) = controller else {
         return;
     };
-    device.detach_device();
+    if !device.detach_device() {
+        // The device never confirmed the reset, so it may still DMA
+        // into the posted RX buffers and rings. Keep the controller
+        // (and every DMA page it owns) alive for good rather than free
+        // memory a device can still write.
+        core::mem::forget(Arc::clone(&device));
+    }
     let name: Option<alloc::string::String> = device.ifname.lock().as_ref().map(|s| s.clone());
     let Some(name) = name else {
         // Controller never reached registration (probe pushed it
@@ -5177,6 +5306,7 @@ mod tx_tests {
                     tx_qsize: QSIZE,
                     rx_notify_off: 2 * n,
                     tx_notify_off: 2 * n + 1,
+                    rx_merge_busy: AtomicBool::new(false),
                 });
                 layouts.push(layout);
             }
@@ -5558,7 +5688,9 @@ mod tx_tests {
             unsafe {
                 dev.common.write8(CC_DEVICE_STATUS, 0xFF);
             }
-            dev.detach_device();
+            if !dev.detach_device() {
+                return Err("detach did not see the reset complete");
+            }
             // SAFETY: same RAM-backed region.
             if unsafe { dev.common.read8(CC_DEVICE_STATUS) } != 0 {
                 return Err("device status not reset by detach");
@@ -5579,7 +5711,9 @@ mod tx_tests {
                 return Err("resume accepted after detach");
             }
             // Second detach is a no-op, not a panic or double-reset.
-            dev.detach_device();
+            if !dev.detach_device() {
+                return Err("repeated detach reported an unconfirmed reset");
+            }
             Ok(())
         };
         match run() {
@@ -5910,6 +6044,59 @@ mod tx_tests {
     kernel_test_in!(
         "drivers/virtio/net-pci",
         smoke_virtio_net_mrg_hash_reassembly
+    );
+
+    /// A merged take must not run while another merged take owns the
+    /// pair: it would consume the owner's continuation entries as a new
+    /// frame head. With the pair marked busy (a concurrent taker
+    /// mid-frame) the take reports nothing and leaves the used entry
+    /// and its parked buffer untouched; once the owner finishes, the
+    /// frame takes normally.
+    fn smoke_virtio_net_mrg_take_serialized() -> TestResult {
+        let run = || -> Result<(), &'static str> {
+            let mut fixture = RxFixture::new(12, false, 0)?;
+            fixture.dev.mrg_rxbuf = true;
+            // num_buffers = 1: the fixture's single completion is a
+            // whole merged frame.
+            let head = {
+                let mut bufs = fixture.dev.pairs[0].rx_buffers.lock();
+                let head = bufs
+                    .iter()
+                    .position(|b| b.is_some())
+                    .ok_or("no posted buffer")?;
+                let buf = bufs[head].as_mut().ok_or("posted buffer gone")?;
+                buf.as_mut_slice()[10..12].copy_from_slice(&1u16.to_le_bytes());
+                head
+            };
+            fixture.dev.pairs[0]
+                .rx_merge_busy
+                .store(true, Ordering::Release);
+            if fixture.dev.rx_take().is_some() {
+                return Err("merged take ran while another take owned the pair");
+            }
+            if fixture.dev.pairs[0].rx_buffers.lock()[head].is_none() {
+                return Err("blocked merged take consumed the used entry");
+            }
+            fixture.dev.pairs[0]
+                .rx_merge_busy
+                .store(false, Ordering::Release);
+            let (_, total) = fixture.dev.rx_take().ok_or("merged take failed")?;
+            if total != 12 + 54 {
+                return Err("merged take returned the wrong length");
+            }
+            if fixture.dev.pairs[0].rx_merge_busy.load(Ordering::Acquire) {
+                return Err("merged take left the pair marked busy");
+            }
+            Ok(())
+        };
+        match run() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_mrg_take_serialized
     );
 
     fn smoke_virtio_net_vlan_filter_gating() -> TestResult {
@@ -6294,6 +6481,7 @@ mod tx_tests {
                 tx_qsize: 0,
                 rx_notify_off: 0,
                 tx_notify_off: 1,
+                rx_merge_busy: AtomicBool::new(false),
             };
             let pairs = alloc::vec![pair];
             let dev = VirtioNetPci {
@@ -6442,6 +6630,71 @@ mod tx_tests {
     kernel_test_in!(
         "drivers/virtio/net-pci",
         smoke_virtio_net_drain_enforces_guest_csum
+    );
+
+    /// A GUEST_CSUM `NEEDS_CSUM` TCP frame (partial checksum, as tap
+    /// sends host-local / VM-to-VM traffic) is delivered with its
+    /// checksum completed — Linux maps it to `CHECKSUM_PARTIAL` — rather
+    /// than dropped as unverified, through the drain's real take →
+    /// verdict → deliver path. The checksum itself is pinned by
+    /// `smoke_virtio_net_rx_needs_csum_completed`.
+    fn smoke_virtio_net_drain_completes_needs_csum() -> TestResult {
+        let run = || -> Result<(), &'static str> {
+            let fixture = RxFixture::new(12, true, VIRTIO_NET_HDR_F_NEEDS_CSUM)?;
+            // Header csum_start = 34 (TCP), csum_offset = 16; seed the
+            // TCP checksum field with the pseudo-header sum.
+            {
+                let mut bufs = fixture.dev.pairs[0].rx_buffers.lock();
+                let buf = bufs
+                    .iter_mut()
+                    .find_map(Option::as_mut)
+                    .ok_or("no posted buffer")?;
+                let slice = buf.as_mut_slice();
+                slice[6..8].copy_from_slice(&34u16.to_le_bytes());
+                slice[8..10].copy_from_slice(&16u16.to_le_bytes());
+                let seed = narf_net::pkt_tcp::ipv4_tcp_pseudo_seed(
+                    [192, 0, 2, 10],
+                    [198, 51, 100, 20],
+                    20,
+                );
+                slice[12 + 50..12 + 52].copy_from_slice(&seed.to_be_bytes());
+            }
+            let name = narf_net::iface::register_static(
+                "drain%d",
+                [0x02, 0, 0, 0, 0, 0x03],
+                super::vnet0_send_fn,
+            );
+            let prev = {
+                let mut g = super::PRIMARY_IFNAME.lock();
+                let prev = *g;
+                *g = Some(name);
+                prev
+            };
+            let _restore = RestorePrimaryName(prev);
+            let counters = |name: &str| {
+                narf_net::iface::snapshot_counters()
+                    .into_iter()
+                    .find(|s| s.name.as_str() == name)
+                    .ok_or("drain iface not registered")
+            };
+            let before = counters(name)?;
+            if !fixture.dev.drain_one_on(0) {
+                return Err("drain reported no frame");
+            }
+            let after = counters(name)?;
+            if after.rx_packets != before.rx_packets + 1 || after.rx_drop != before.rx_drop {
+                return Err("NEEDS_CSUM TCP frame was not delivered");
+            }
+            Ok(())
+        };
+        match run() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_drain_completes_needs_csum
     );
     kernel_test_in!(
         "drivers/virtio/net-pci",
@@ -7377,6 +7630,93 @@ mod tx_tests {
     kernel_test_in!(
         "drivers/virtio/net-pci",
         smoke_virtio_net_xdp_xmit_follows_linux
+    );
+
+    /// With `VIRTIO_NET_F_HASH_REPORT` the TX header is the 20-byte
+    /// `virtio_net_hdr_v1_hash` (Linux `xmit_skb` pushes `vi->hdr_len`):
+    /// the device strips 20 bytes from every TX buffer, so both the stack
+    /// path (`tx_dma_on`) and `ndo_xdp_xmit` must place the frame at
+    /// offset 20 behind a header whose hash bytes 12..20 are zero.
+    fn smoke_virtio_net_hash_report_tx_header_is_20_bytes() -> TestResult {
+        use narf_net::bypass::classifier::{XdpAction, XDP_XMIT_FLUSH};
+        let run = || -> Result<(), &'static str> {
+            let mut fx = TxFixture::new()?;
+            fx.dev.has_hash_report = true;
+            fx.dev.rx_hdr_len = VIRTIO_NET_HDR_HASH_LEN;
+            let hdr = fx.dev.tx_hdr_len();
+            if hdr != VIRTIO_NET_HDR_HASH_LEN {
+                return Err("tx_hdr_len is not 20 under HASH_REPORT");
+            }
+            let bytes = [0x5au8; 60];
+            // Read the descriptor `n` entries past `before` and check the
+            // device-visible layout: [20-byte zero header | frame].
+            let check = |pair: usize, before: u16, n: u16| -> Result<(), &'static str> {
+                let layout = fx.layouts[pair];
+                let avail = narf_memory::PhysAddr::new(layout.avail_ring).kernel_ptr::<u16>();
+                let descs = narf_memory::PhysAddr::new(layout.desc_table).kernel_ptr::<VirtqDesc>();
+                let buffers = fx.dev.pairs[pair].tx_buffers.lock();
+                for i in 0..n {
+                    let slot = usize::from(before.wrapping_add(i) % QSIZE);
+                    // SAFETY: the fixture exclusively owns this aligned ring
+                    // page; the slot is masked to QSIZE.
+                    let (head, desc) = unsafe {
+                        let head = core::ptr::read_volatile(avail.add(2 + slot));
+                        (head, core::ptr::read_volatile(descs.add(usize::from(head))))
+                    };
+                    let buf = buffers[usize::from(head)]
+                        .as_ref()
+                        .ok_or("a TX frame has no owner")?;
+                    let data = buf.as_slice();
+                    if desc.len as usize != hdr + bytes.len() {
+                        return Err("TX descriptor does not cover the 20-byte header");
+                    }
+                    if data[..hdr].iter().any(|&b| b != 0) {
+                        return Err("TX header (hash bytes included) is not zero");
+                    }
+                    if data[hdr..hdr + bytes.len()] != bytes {
+                        return Err("TX frame is not at offset 20");
+                    }
+                }
+                Ok(())
+            };
+            let avail_idx = |pair: usize| {
+                let layout = fx.layouts[pair];
+                let avail = narf_memory::PhysAddr::new(layout.avail_ring).kernel_ptr::<u16>();
+                // SAFETY: the fixture exclusively owns this aligned ring page.
+                unsafe { core::ptr::read_volatile(avail.add(1)) }
+            };
+
+            // Stack path: stale bytes where the hash fields go must be
+            // overwritten with zeros.
+            let mut buf = fx.dev.tx_buf_acquire_on(0).ok_or("TX pool starved")?;
+            buf.as_mut_slice()[..hdr].fill(0xaa);
+            buf.as_mut_slice()[hdr..hdr + bytes.len()].copy_from_slice(&bytes);
+            let before = avail_idx(0);
+            fx.dev
+                .tx_dma_on(0, buf, bytes.len() as u32)
+                .map_err(|_| "tx_dma_on rejected the frame")?;
+            check(0, before, 1)?;
+
+            // XDP path.
+            fx.dev
+                .xdp_set(Some(xdp_info(XdpAction::Pass, false)))
+                .map_err(|_| "attach failed")?;
+            let pair = fx.dev.xdp_sq();
+            let frame = XdpFrame::linear(&bytes);
+            let before = avail_idx(pair);
+            if fx.dev.xdp_xmit(&[frame], XDP_XMIT_FLUSH) != Ok(1) {
+                return Err("ndo_xdp_xmit did not take the frame");
+            }
+            check(pair, before, 1)
+        };
+        match run() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_hash_report_tx_header_is_20_bytes
     );
 
     /// `receive_small_xdp` → `virtnet_xdp_handler` on the drain path: an

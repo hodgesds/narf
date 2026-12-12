@@ -1160,6 +1160,73 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
         }
         result
     }
+    /// Enter or leave promiscuous capture on a passive, unassociated
+    /// radio (`IEEE80211_CONF_MONITOR`): the packet owner's receive
+    /// filter and decode switch together. Association, scan and station
+    /// poll never run under the monitor filter; the interface layer
+    /// refuses them by mode, and this refuses a non-passive radio.
+    pub(super) fn set_monitor_filter(&mut self, monitor: bool) -> Result<(), Error> {
+        if self.phase() != Phase::Passive || self.peer.is_some() || self.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        let publication = self.publication.clone();
+        let _publication = publication.lock();
+        self.packet.set_monitor_filter(monitor).map_err(Error::from)
+    }
+    /// One capture service pass: radiotap+MPDU buffers for AF_PACKET,
+    /// with only the measured frequency and signal. Nothing is cached,
+    /// peer-admitted or delivered to the station epoch.
+    pub(super) fn poll_monitor(&mut self) -> Result<Vec<Vec<u8>>, Error> {
+        if self.service_held() {
+            return Err(Error::Busy);
+        }
+        if self.phase() != Phase::Passive || self.peer.is_some() {
+            return Err(Error::Busy);
+        }
+        let result = {
+            let publication = self.publication.clone();
+            let _publication = publication.lock();
+            self.packet
+                .sleep_service()
+                .and_then(|_| self.packet.periodic_service(false))
+                .map_err(Error::from)
+                .and_then(|_| self.packet.service_begin().map_err(Error::from))
+                .and_then(|_events| {
+                    let mut frames = Vec::new();
+                    for _ in 0..32 {
+                        let step = self.packet.receive()?;
+                        if !step.consumed {
+                            break;
+                        }
+                        if let Some(frame) = step.frame {
+                            let signal = (frame.rssi != i8::MIN).then(|| {
+                                (-95 + (self.noise + 112).max(0) + i16::from(frame.rssi))
+                                    .clamp(-127, 0) as i8
+                            });
+                            if let Ok(bytes) = narf_wireless::monitor::encode(
+                                frame.bytes(),
+                                narf_wireless::monitor::Metadata {
+                                    frequency_mhz: u32::from(self.frequency_mhz()),
+                                    signal_dbm: signal,
+                                },
+                            ) {
+                                frames.push(bytes);
+                            }
+                        }
+                    }
+                    Ok(frames)
+                })
+                .and_then(|frames| {
+                    self.packet.service_end()?;
+                    self.packet.periodic_service(false)?;
+                    Ok(frames)
+                })
+        };
+        if result.is_err() {
+            self.fail_or_queue_reset();
+        }
+        result
+    }
     fn restore_ps_inner(&mut self) -> Result<(), Error> {
         if self.ps_bound
             && self.ps.as_ref().is_some_and(super::ps::Owner::quiet)

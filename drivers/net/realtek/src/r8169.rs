@@ -204,6 +204,8 @@ const RX_RUNT: u32 = 1 << 20;
 const RX_CRC: u32 = 1 << 19;
 /// `ETH_FCS_LEN`.
 const ETH_FCS_LEN: usize = 4;
+/// `ETH_HLEN`: an Ethernet header (two MACs + EtherType).
+const ETH_HLEN: usize = 14;
 
 /// Free-running TX ring cursors (Linux `cur_tx` / `dirty_tx`): slot =
 /// cursor % RING_LEN; `cur - dirty` frames are in flight.
@@ -228,6 +230,9 @@ struct TxPlan {
     sw_csum: Option<(narf_net::L4CsumKind, usize)>,
     /// Zero-pad the frame to this length (0 = none).
     pad_to: usize,
+    /// IPv6 TSO header rewrite for the copy (`tcp_v6_gso_csum_prep`,
+    /// see [`crate::features::ipv6_tso_csum_prep`]).
+    v6_tso_prep: Option<[(usize, u8); 4]>,
 }
 
 /// Why `rtl_rx` drops a chip-returned descriptor.
@@ -238,9 +243,10 @@ enum RxDrop {
     Error { length: bool, crc: bool },
     /// Not both FirstFrag and LastFrag.
     Fragment,
-    /// Shorter than the FCS (or empty after stripping it): nothing to
-    /// deliver. Linux's unsigned `pkt_size` would underflow into a
-    /// failed allocation (`rx_dropped`); counted the same here.
+    /// Shorter than `ETH_HLEN + ETH_FCS_LEN`: not even an Ethernet
+    /// header once the FCS is stripped. Linux `rtl_rx` releases the
+    /// descriptor without delivering it; NARF also counts it in
+    /// `rx_dropped` so the drop stays visible.
     Runt,
 }
 
@@ -252,11 +258,13 @@ fn rx_drop_reason(status: u32) -> Option<RxDrop> {
             crc: status & RX_CRC != 0,
         });
     }
+    // `pkt_size < ETH_HLEN + ETH_FCS_LEN` is checked before the
+    // fragment test, as in `rtl_rx`.
+    if ((status & 0x3fff) as usize) < ETH_HLEN + ETH_FCS_LEN {
+        return Some(RxDrop::Runt);
+    }
     if status & (RXD_FS | RXD_LS) != (RXD_FS | RXD_LS) {
         return Some(RxDrop::Fragment);
-    }
-    if ((status & 0x3fff) as usize) <= ETH_FCS_LEN {
-        return Some(RxDrop::Runt);
     }
     None
 }
@@ -1092,6 +1100,13 @@ impl RtlNic {
         buf[..frame.len()].copy_from_slice(frame);
         // `__skb_put_padto`: zero pad (VER_34 quirk only).
         buf[frame.len()..].fill(0);
+        if let Some(patch) = plan.v6_tso_prep {
+            // `tcp_v6_gso_csum_prep` on the copy (`tx_plan` proved every
+            // offset lies inside `frame`); the caller's frame is untouched.
+            for (off, value) in patch {
+                buf[off] = value;
+            }
+        }
         if let Some((kind, tcpho)) = plan.sw_csum {
             // `skb_checksum_help` on the copy (the stack seeded the
             // pseudo-header sum; `tx_plan` proved the field fits).
@@ -1120,6 +1135,14 @@ impl RtlNic {
             );
         }
         compiler_fence(Ordering::SeqCst);
+        // Post time for the watchdog (see `tx_stalled`), stamped under
+        // `tx_head` and before OWN is published: once the chip can see
+        // the descriptor it may complete it at once, and `reap_tx`
+        // (which clears the stamp under the same lock) must find the
+        // stamp already there. Stamped after the unlock, a reap that
+        // ran in between would leave a stale stamp on an idle slot and
+        // the watchdog would fire a false TX timeout 5 s later.
+        self.tx_posted_at.lock()[slot] = narf_time::now_cycles();
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
@@ -1131,8 +1154,6 @@ impl RtlNic {
         head_g.cur = head_g.cur.wrapping_add(1);
         let avail = RING_LEN - head_g.in_flight();
         drop(head_g);
-        // Post time for the watchdog (see `tx_stalled`).
-        self.tx_posted_at.lock()[slot] = narf_time::now_cycles();
         // `door_bell || stop_queue` (r8169_main.c:4608-4614): ring unless
         // the producer has more of the same burst coming, and always
         // when the ring is about to stop accepting posts.
@@ -1192,7 +1213,9 @@ impl RtlNic {
     ///   MSS alone in opts2 ([`crate::features::v2_tso_words_mss_only`]);
     ///   an offset beyond GTTCPHO_MAX or an MSS beyond 0x7ff cannot be
     ///   offloaded (Linux drops TSO and software-segments; NARF has no
-    ///   driver GSO, so the frame is refused — LINUX-GAP).
+    ///   driver GSO, so the frame is refused — LINUX-GAP). An IPv6
+    ///   frame also gets `tcp_v6_gso_csum_prep` on the slot copy
+    ///   (`TxPlan::v6_tso_prep`); one that is not TCP is refused.
     /// - L4 checksum: frames shorter than ETH_ZLEN, offsets beyond
     ///   TCPHO_MAX (v2) and every VER_34 frame are checksummed in
     ///   software (`skb_checksum_help`) and sent without offload.
@@ -1216,10 +1239,19 @@ impl RtlNic {
                 crate::features::v1_tso_words(mss, meta.vlan_tag)
             }
             .ok_or(NicError::UnsupportedOffload)?;
+            let v6_tso_prep = if info.ip == crate::features::IpVersion::V6 {
+                Some(
+                    crate::features::ipv6_tso_csum_prep(frame, &info)
+                        .ok_or(NicError::UnsupportedOffload)?,
+                )
+            } else {
+                None
+            };
             return Ok(TxPlan {
                 words,
                 sw_csum: None,
                 pad_to: 0,
+                v6_tso_prep,
             });
         }
         if let Some(kind) = meta.csum_l4 {
@@ -1243,6 +1275,7 @@ impl RtlNic {
                     words: plain,
                     sw_csum: Some((kind, info.offset as usize)),
                     pad_to: crate::features::quirk_packet_padto(self.ver()),
+                    v6_tso_prep: None,
                 });
             }
             let words = if self.csum_v2 {
@@ -1255,12 +1288,14 @@ impl RtlNic {
                 words,
                 sw_csum: None,
                 pad_to: 0,
+                v6_tso_prep: None,
             });
         }
         Ok(TxPlan {
             words: plain,
             sw_csum: None,
             pad_to: crate::features::quirk_packet_padto(self.ver()),
+            v6_tso_prep: None,
         })
     }
 
@@ -1277,7 +1312,8 @@ impl RtlNic {
     /// Linux `rtl_rx` (r8169_main.c:4764), per descriptor: stop at an
     /// OWN descriptor; drop `RxRES` error frames (counting
     /// `rx_errors`, `rx_length_errors` for RWT/RUNT, `rx_crc_errors`
-    /// for CRC — NARF has no `NETIF_F_RXALL`); strip the 4-byte FCS
+    /// for CRC — NARF has no `NETIF_F_RXALL`); drop runts shorter than
+    /// `ETH_HLEN + ETH_FCS_LEN`; strip the 4-byte FCS
     /// (no `NETIF_F_RXFCS`); drop any frame not both FirstFrag and
     /// LastFrag ("seen as a symptom of over-mtu sized frames",
     /// `rx_dropped` + `rx_length_errors`); then copy the frame out.
@@ -3282,7 +3318,8 @@ mod tests {
         // and the next good frame is delivered.
         fixture_rx_complete(d, 1, RES | CRC | FS | LS | 64, 64);
         fixture_rx_complete(d, 2, LS | 100, 100);
-        fixture_rx_complete(d, 3, FS | LS | 4, 4);
+        // 17 bytes: one short of ETH_HLEN + ETH_FCS_LEN.
+        fixture_rx_complete(d, 3, FS | LS | 17, 17);
         fixture_rx_complete(d, 4, FS | LS | PID_TCP | 70, 70);
         match d.receive_with_meta() {
             Some((pkt, csum)) if pkt.len() == 66 && csum == super::RxCsumResult::Ok => {}
@@ -3303,9 +3340,17 @@ mod tests {
         if d.receive_with_meta().is_some() {
             return TestResult::Fail("r8169 RX delivered a NIC-owned slot");
         }
-        // Pure rules: a 4-byte frame never reaches allocation.
-        if super::rx_classify(FS | LS | 4).is_some() || super::rx_classify(FS | LS | 5) != Some(1) {
+        // Pure rules: anything shorter than ETH_HLEN + ETH_FCS_LEN (18)
+        // never reaches allocation; 18 delivers a bare 14-byte header.
+        if super::rx_classify(FS | LS | 4).is_some()
+            || super::rx_classify(FS | LS | 17).is_some()
+            || super::rx_classify(FS | LS | 18) != Some(14)
+        {
             return TestResult::Fail("r8169 RX runt boundary mismatch");
+        }
+        // A runt is a runt before it is a fragment (rtl_rx's order).
+        if super::rx_drop_reason(LS | 10) != Some(super::RxDrop::Runt) {
+            return TestResult::Fail("r8169 RX runt/fragment check order mismatch");
         }
         TestResult::Pass
     }
@@ -3406,27 +3451,51 @@ mod tests {
     }
 
     fn smoke_r8169_tx_offload_plan() -> TestResult {
-        use super::TxPlan;
+        use super::{NicError, TxPlan};
         let mut fixture = TxTimeoutFixture::new();
         fixture.device.mac_version = Some(51);
         fixture.device.csum_v2 = true;
         let d = &fixture.device;
         // IPv6 TSO, MSS 536 (Linux rtl8169_tso_csum_v2): opts1 = GTSENV6
         // (bit 25) | transport offset 54 << 18; opts2 = 536 << 18 only.
+        // The frame is built as the stack builds it: payload_len = the
+        // TCP length (146), checksum = the full-length pseudo seed.
+        let src = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
         let mut v6 = alloc::vec![0u8; 200];
         v6[12] = 0x86;
         v6[13] = 0xdd;
         v6[14] = 0x60;
+        v6[18..20].copy_from_slice(&146u16.to_be_bytes());
         v6[20] = 6;
+        v6[22..38].copy_from_slice(&src);
+        v6[38..54].copy_from_slice(&dst);
+        v6[54 + 12] = 0x50;
+        let full = narf_net::pkt_ipv6::pseudo_seed(src, dst, 6, 146);
+        v6[54 + 16..54 + 18].copy_from_slice(&full.to_be_bytes());
         match d.tx_plan(&v6, &TxMeta::with_tso(536)) {
             Ok(TxPlan {
                 words,
                 sw_csum: None,
+                v6_tso_prep: Some(_),
                 ..
             }) if words.word0 == (1 << 25) | (54 << 18) && words.word1 == 536 << 18 => {}
             _ => {
                 return TestResult::Fail("r8169 IPv6 TSO words are not Linux's (MSS only in opts2)")
             }
+        }
+        // IPv4 TSO needs no header rewrite.
+        match d.tx_plan(&ipv4_tcp_frame(200), &TxMeta::with_tso(536)) {
+            Ok(TxPlan {
+                v6_tso_prep: None, ..
+            }) => {}
+            _ => return TestResult::Fail("r8169 IPv4 TSO planned an IPv6 header rewrite"),
+        }
+        // IPv6 TSO of a non-TCP frame cannot be prepared: refused.
+        let mut v6_udp = v6.clone();
+        v6_udp[20] = 17;
+        if d.tx_plan(&v6_udp, &TxMeta::with_tso(536)) != Err(NicError::UnsupportedOffload) {
+            return TestResult::Fail("r8169 accepted IPv6 TSO of a UDP frame");
         }
         // A 54-byte TCP ACK: features_check withdraws HW csum below
         // ETH_ZLEN, so the driver finishes it in software.
@@ -3436,6 +3505,7 @@ mod tests {
                 words,
                 sw_csum: Some((narf_net::L4CsumKind::Tcp, 34)),
                 pad_to: 0,
+                v6_tso_prep: None,
             }) if words.word0 == 0 && words.word1 == 0 => {}
             _ => return TestResult::Fail("r8169 short-frame csum was not sent to software"),
         }
@@ -3475,6 +3545,34 @@ mod tests {
         };
         if field == [0x12, 0x34] || opts2 & ((1 << 29) | (1 << 30)) != 0 {
             return TestResult::Fail("r8169 short csum frame was not finished in software");
+        }
+        // End to end IPv6 TSO (tcp_v6_gso_csum_prep): the slot copy has
+        // payload_len 0 and the zero-length pseudo seed; the caller's
+        // frame keeps the stack's values.
+        let slot = d.tx_head.lock().cur as usize % RING_LEN;
+        if d.transmit(&v6, &TxMeta::with_tso(536)).is_err() {
+            return TestResult::Fail("r8169 IPv6 TSO frame did not transmit");
+        }
+        // SAFETY: fixture-owned DMA memory.
+        let (plen, csum) = unsafe {
+            let b = d.tx_pool[slot].cpu_ptr_at::<u8>(0);
+            (
+                [
+                    core::ptr::read_volatile(b.add(18)),
+                    core::ptr::read_volatile(b.add(19)),
+                ],
+                [
+                    core::ptr::read_volatile(b.add(54 + 16)),
+                    core::ptr::read_volatile(b.add(54 + 17)),
+                ],
+            )
+        };
+        let zero = narf_net::pkt_ipv6::pseudo_seed(src, dst, 6, 0);
+        if plen != [0, 0] || csum != zero.to_be_bytes() {
+            return TestResult::Fail("r8169 IPv6 TSO copy is not tcp_v6_gso_csum_prep'd");
+        }
+        if v6[18..20] != 146u16.to_be_bytes() || v6[54 + 16..54 + 18] != full.to_be_bytes() {
+            return TestResult::Fail("r8169 IPv6 TSO modified the caller's frame");
         }
         TestResult::Pass
     }

@@ -1255,3 +1255,98 @@ mod aggregate_tests;
 mod periodic_tests;
 #[path = "interface_ps_tests.rs"]
 mod ps_tests;
+
+fn smoke_ath9k_monitor_capture() -> TestResult {
+    let h = Harness::new(false);
+    let name = h.device.name();
+    // Down-only switch; ACTIVE/injection flags and a wrong channel refuse.
+    if h.device.set_iftype(6).is_ok() {
+        return TestResult::Fail("monitor switch accepted while administratively UP");
+    }
+    narf_net::iface::set_link_state(name, false);
+    if h.device.validate_monitor_flags(1 << 6).is_ok()
+        || h.device
+            .validate_monitor_flags((1 << 3) | (1 << 4))
+            .is_err()
+        || h.device.set_iftype(6).is_err()
+        || h.device.current_iftype() != 6
+        || !h
+            .device
+            .get_wireless_info()
+            .modes
+            .contains(narf_wireless::iface::WirelessModes::MONITOR)
+    {
+        return TestResult::Fail("down-only monitor switch or flag profile refused");
+    }
+    let channel = |frequency_mhz: u32, width: u32| narf_wireless::monitor::Channel {
+        frequency_mhz,
+        width,
+        center1_mhz: frequency_mhz,
+        center2_mhz: 0,
+    };
+    if h.device.set_monitor_channel(channel(5180, 1)).is_ok()
+        || h.device.set_monitor_channel(channel(2412, 2)).is_ok()
+        || h.device.set_monitor_channel(channel(2412, 1)).is_err()
+    {
+        return TestResult::Fail("monitor channel admission wrong");
+    }
+    // Injection and station operations refuse in monitor mode.
+    if h.device.enqueue(&[0; 60], Default::default()).is_ok() {
+        return TestResult::Fail("monitor injection accepted");
+    }
+    narf_net::iface::set_link_state(name, true);
+    h.device.drain();
+    if h.model.registers.borrow().get(&0x803c) != Some(&0x7f)
+        || !narf_net::iface::lookup(name).is_some_and(|entry| {
+            entry.carrier && entry.link_layer == narf_net::iface::LinkLayer::Ieee80211Radiotap
+        })
+    {
+        return TestResult::Fail("monitor UP did not program promiscuous filter/capture");
+    }
+    // Multi-frame capture: beacon, ACK, other-BSS multicast data. An
+    // FCS-error frame is dropped. Publication is AF_PACKET only, so the
+    // station RX ring stays empty while the interface counter advances.
+    let before = h.rx_count();
+    let mut beacon = vec![0x5a; 60];
+    beacon[..2].copy_from_slice(&[0x80, 0]);
+    beacon[4..10].copy_from_slice(&[0xff; 6]);
+    beacon[10..16].copy_from_slice(&[2, 9, 9, 9, 9, 9]);
+    beacon[16..22].copy_from_slice(&[2, 9, 9, 9, 9, 9]);
+    let ack: Vec<u8> = vec![0xd4, 0, 0, 0, 2, 9, 9, 9, 9, 9];
+    let mut multicast = vec![0x44; 80];
+    multicast[..2].copy_from_slice(&[8, 1]);
+    multicast[4..10].copy_from_slice(&[0xff; 6]);
+    multicast[10..16].copy_from_slice(&[2, 8, 8, 8, 8, 8]);
+    multicast[16..22].copy_from_slice(&[2, 8, 8, 8, 8, 8]);
+    for frame in [&beacon, &ack, &multicast] {
+        if h.model.inject(frame, 0).is_err() {
+            return TestResult::Fail("monitor fixture inject");
+        }
+    }
+    if h.model.inject(&beacon, 4).is_err() {
+        return TestResult::Fail("monitor fixture error inject");
+    }
+    h.pump();
+    if h.rx_count() != before + 3 || !h.received().is_empty() {
+        return TestResult::Fail("monitor capture did not publish exactly the valid frames");
+    }
+    // Generation fence: DOWN ends capture; later frames publish nothing.
+    narf_net::iface::set_link_state(name, false);
+    h.device.drain();
+    if h.model.registers.borrow().get(&0x803c) != Some(&0x17) {
+        return TestResult::Fail("monitor DOWN did not restore station filter");
+    }
+    let before = h.rx_count();
+    if h.model.inject(&beacon, 0).is_err() {
+        return TestResult::Fail("monitor fixture post-down inject");
+    }
+    h.pump();
+    if h.rx_count() != before {
+        return TestResult::Fail("capture survived administrative DOWN");
+    }
+    if h.device.set_iftype(2).is_err() || h.device.current_iftype() != 2 {
+        return TestResult::Fail("monitor exit to station refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/wireless/ath9k/device", smoke_ath9k_monitor_capture);

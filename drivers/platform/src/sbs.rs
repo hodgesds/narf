@@ -181,6 +181,10 @@ pub const SELECTOR_USE_NEXT_SHIFT: u32 = 12;
 pub mod battery_mode {
     /// The battery contains an internal charge controller.
     pub const INTERNAL_CHARGE_CONTROLLER: u16 = 1 << 0;
+    /// CONDITION_FLAG: the pack requests a conditioning
+    /// (calibration) cycle. Linux `sbs_bat_needs_calibration`
+    /// reports it as `POWER_SUPPLY_HEALTH_CALIBRATION_REQUIRED`.
+    pub const CONDITION_FLAG: u16 = 1 << 7;
     /// The internal charge controller is enabled.
     pub const CHARGE_CONTROLLER_ENABLED: u16 = 1 << 8;
     /// This is the primary battery in a multi-battery system.
@@ -1063,6 +1067,9 @@ pub fn discover<T: SbsTransport>(transport: Arc<T>, sbs_count: u8) -> SbsSubsyst
 #[path = "sbs_pack_supply.rs"]
 mod pack_supply;
 
+#[path = "sbs_pm.rs"]
+mod pm;
+
 static SUBSYSTEM: IrqSafeSpinLock<Option<SbsSubsystem<IchSmbusTransport>>> =
     IrqSafeSpinLock::new(None);
 
@@ -1218,9 +1225,17 @@ pub fn init() {
         let ltc1760 = manager_supply::ltc1760_requested(narf_boot::cmdline());
         manager_supply::publish(&dev.path, ltc1760);
     }
+    let ti_packs = sub
+        .batteries()
+        .iter()
+        .any(|bat| pm::is_ti_bq20zx5(&bat.info().device_name));
     *SUBSYSTEM.lock() = Some(sub);
     if has_packs {
         ac_poll::subscribe();
+    }
+    // Linux `sbs_suspend` puts TI bq20z65/bq20z75 gauges to sleep.
+    if ti_packs {
+        pm::register();
     }
 }
 

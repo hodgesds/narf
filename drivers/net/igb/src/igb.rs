@@ -1046,7 +1046,7 @@ const PHY_BMCR_PWRDOWN: u16 = 0x0800;
 /// RCTL word for a WoL-armed suspend: the bring-up receive value,
 /// kept so wake filtering still receives.
 const RCTL_SUSPEND_ARMED: u32 =
-    RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC | RCTL_BSIZE_2K;
+    RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_LPE | RCTL_SECRC | RCTL_BSIZE_2K;
 
 /// RCTL word for an unarmed suspend: receive DMA stopped.
 const RCTL_SUSPEND_OFF: u32 = RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC | RCTL_BSIZE_2K;
@@ -1131,6 +1131,12 @@ const TCTL_PSP: u32 = 1 << 3;
 const RCTL_EN: u32 = 1 << 1;
 const RCTL_UPE: u32 = 1 << 3; // Unicast promiscuous.
 const RCTL_MPE: u32 = 1 << 4; // Multicast promiscuous.
+/// Long packet enable (Linux `E1000_RCTL_LPE` 0x20). Without it the
+/// MAC drops every frame over 1522 bytes regardless of RLPML; Linux
+/// `igb_setup_rctl` sets it unconditionally and lets RLPML bound the
+/// accepted size, which is what every receive-enabled RCTL word here
+/// does too.
+const RCTL_LPE: u32 = 1 << 5;
 const RCTL_BAM: u32 = 1 << 15; // Broadcast accept.
 const RCTL_BSIZE_2K: u32 = 0; // bits[17:16] = 0 → 2 KiB
 const RCTL_BSIZE_16K: u32 = 0x3 << 16; // bits[17:16] = 3 → 16 KiB
@@ -1366,6 +1372,34 @@ impl AdvRxDescWb {
 const ADV_RXD_STAT_DD: u32 = 1 << 0;
 /// Bit 1 — End of Packet.
 const ADV_RXD_STAT_EOP: u32 = 1 << 1;
+/// Error bits 24..31 that mark a frame the MAC received damaged:
+/// CE (0x0100_0000) | SE (0x0200_0000) | SEQ (0x0400_0000) |
+/// CXE (0x1000_0000) | RXE (0x8000_0000). Linux: e1000_defines.h
+/// E1000_RXDEXT_ERR_FRAME_ERR_MASK, checked on the EOP descriptor
+/// by `igb_cleanup_headers`.
+const ADV_RXD_ERR_FRAME_ERR_MASK: u32 = 0x9700_0000;
+
+/// Drop verdict for one completed RX descriptor, with `discarding`
+/// the per-ring chain state carried between descriptors (and drain
+/// calls). Every frame must fit one RX buffer: a descriptor without
+/// EOP starts a discard that runs through the next EOP descriptor,
+/// so a frame that spilled into several buffers is dropped whole
+/// rather than delivered as separate frames (its later buffers are
+/// only payload bytes). Linux `igb_is_non_eop` chains such buffers
+/// into one skb; this driver hands the stack single buffers, so it
+/// drops the chain instead. A single-buffer frame with any frame
+/// error bit set is dropped like Linux `igb_cleanup_headers` does.
+fn rx_desc_dropped(discarding: &mut bool, desc: &AdvRxDescWb) -> bool {
+    if desc.status_error & ADV_RXD_STAT_EOP == 0 {
+        *discarding = true;
+        return true;
+    }
+    if *discarding {
+        *discarding = false;
+        return true;
+    }
+    desc.status_error & ADV_RXD_ERR_FRAME_ERR_MASK != 0
+}
 
 // ── TX advanced descriptor offload bits ─────────────────────────────
 
@@ -1373,6 +1407,10 @@ const ADV_RXD_STAT_EOP: u32 = 1 << 1;
 pub const ADVTXD_DTYP_DATA: u32 = 0x0030_0000;
 /// Advanced TX context descriptor type (bits[21:20] = 0b10).
 pub const ADVTXD_DTYP_CTXT: u32 = 0x0020_0000;
+/// VLE — VLAN packet enable (bit 30 of cmd_type_len): insert the
+/// context descriptor's VLAN tag. Linux: e1000_82575.h
+/// E1000_ADVTXD_DCMD_VLE = 0x40000000, set by `igb_tx_cmd_type`.
+pub const ADVTXD_DCMD_VLE: u32 = 1 << 30;
 pub const ADVTXD_DCMD_DEXT: u32 = 1 << 29;
 pub const ADVTXD_DCMD_RS: u32 = 1 << 27;
 pub const ADVTXD_DCMD_IFCS: u32 = 1 << 25;
@@ -1654,9 +1692,9 @@ impl AdvRxDescWb {
 impl AdvTxCtxtDesc {
     /// Build a VLAN-insertion context descriptor: the tag rides in
     /// bits[31:16] of `vlan_macip_lens` (Linux `IGB_TX_FLAGS_VLAN_MASK`
-    /// / `IGB_TX_FLAGS_VLAN_SHIFT`). The following data descriptor is
-    /// an ordinary data descriptor; the chip inserts the tag on the
-    /// wire. A combined TSO+VLAN descriptor ORs the tag into
+    /// / `IGB_TX_FLAGS_VLAN_SHIFT`). The following data descriptor
+    /// must set DCMD.VLE ([`ADVTXD_DCMD_VLE`]) for the chip to insert
+    /// the tag on the wire. A combined TSO+VLAN descriptor ORs the tag into
     /// [`AdvTxCtxtDesc::new_tso_v4`]'s `vlan_macip_lens`.
     pub fn new_vlan(tag: u16) -> Self {
         AdvTxCtxtDesc {
@@ -1795,6 +1833,12 @@ pub struct Igb {
     /// wait pumps RX again; returning from that nested pump avoids recursively
     /// taking `rx_head`/`rx_buf_pool` while the outer callback holds them.
     rx_draining: AtomicBool,
+    /// `true` while the RX paths are dropping the descriptors of a
+    /// frame that spilled across buffers ([`rx_desc_dropped`]).
+    /// Read and written only with `rx_head` held, so `Relaxed`
+    /// suffices; it persists across drain calls because a chain can
+    /// straddle one.
+    rx_discarding: AtomicBool,
     pub ready: bool,
     /// MSI-X table mapping when MSI-X is enabled.
     _msix: Option<MsixTable>,
@@ -2011,7 +2055,13 @@ impl Igb {
 
             mmio.write32(
                 REG_RCTL,
-                RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC | rctl_bsize(mtu::STD_MTU),
+                RCTL_EN
+                    | RCTL_BAM
+                    | RCTL_UPE
+                    | RCTL_MPE
+                    | RCTL_LPE
+                    | RCTL_SECRC
+                    | rctl_bsize(mtu::STD_MTU),
             );
 
             // RLPML — RX length limit for the programmed MTU (1522
@@ -2110,6 +2160,7 @@ impl Igb {
             recovering: AtomicBool::new(false),
             rx_head: IrqSafeSpinLock::new(0),
             rx_draining: AtomicBool::new(false),
+            rx_discarding: AtomicBool::new(false),
             ready: true,
             _msix: msix,
             irq_vector,
@@ -3165,7 +3216,9 @@ impl Igb {
     /// Program a validated MTU (issue #802): SRRCTL.BSIZEPKT and
     /// RLPML for the new frame size, RCTL.BSIZE via RMW (the
     /// BSIZE field is the `0x3 << 16` bits, i.e. `RCTL_BSIZE_16K`
-    /// doubles as the field mask). Queue 0 only, like bring-up.
+    /// doubles as the field mask) with RCTL.LPE kept set so RLPML,
+    /// not the 1522-byte legacy limit, bounds reception. Queue 0
+    /// only, like bring-up.
     /// Safe to call while suspended — resume re-applies the stored
     /// program from `self.mtu` unconditionally.
     fn program_mtu(&self, program: mtu::MtuProgram) {
@@ -3179,7 +3232,7 @@ impl Igb {
             srrctl |= SRRCTL_DESCTYPE_ADV_ONEBUF;
             self.mmio.write32(q0.srrctl, srrctl);
             let rctl = self.mmio.read32(REG_RCTL);
-            let rctl = (rctl & !RCTL_BSIZE_16K) | rctl_bsize(program.mtu);
+            let rctl = (rctl & !RCTL_BSIZE_16K) | RCTL_LPE | rctl_bsize(program.mtu);
             self.mmio.write32(REG_RCTL, rctl);
             self.mmio.write32(REG_RLPML, program.rx_frame);
         }
@@ -3246,7 +3299,8 @@ impl Igb {
     /// TX-timeout recovery (Linux `igb_tx_timeout` + `igb_reset`
     /// shape): stop the queue-0 DMA engines and the TX/RX units,
     /// master-reset the MAC, reprogram the rings and filters from
-    /// the bring-up values and the live shadows, and restart. The
+    /// the bring-up values, the stored MTU program and the live
+    /// shadows, and restart. The
     /// TX cursor is reset — descriptors posted before the reset
     /// will never complete. A reset that never self-clears reports
     /// `ResetTimeout`; a queue whose ENABLE never reflects reports
@@ -3358,8 +3412,12 @@ impl Igb {
             return Err(IgbError::QueueEnableTimeout);
         }
         // 5. Re-prime the RX descriptors from the pool and
-        // reprogram the RX ring + SRRCTL + RCTL + VET + VFTA
-        // (bring-up step 7), then the RX ENABLE handshake.
+        // reprogram the RX ring + SRRCTL + RCTL + RLPML + VET +
+        // VFTA (bring-up step 7), then the RX ENABLE handshake.
+        // CTRL.RST reset SRRCTL/RCTL/RLPML, so the buffer sizes and
+        // the length limit come from the stored MTU program (as on
+        // resume), not the bring-up default.
+        let program = mtu::mtu_transition(*self.mtu.lock()).expect("stored MTU is always in range");
         let rx_phys = self.rx_ring_buf.dma_addr().raw();
         {
             let pool = self.rx_buf_pool.lock();
@@ -3387,13 +3445,20 @@ impl Igb {
             self.mmio.write32(q0.rdt, (RX_RING_LEN - 1) as u32);
             let mut srrctl = self.mmio.read32(q0.srrctl);
             srrctl &= !(SRRCTL_BSIZEPKT_MASK | SRRCTL_DESCTYPE_MASK);
-            srrctl |= ((FRAME_SIZE as u32) >> SRRCTL_BSIZEPKT_SHIFT) & SRRCTL_BSIZEPKT_MASK;
+            srrctl |= program.srrctl_bsize & SRRCTL_BSIZEPKT_MASK;
             srrctl |= SRRCTL_DESCTYPE_ADV_ONEBUF;
             self.mmio.write32(q0.srrctl, srrctl);
             self.mmio.write32(
                 REG_RCTL,
-                RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC | RCTL_BSIZE_2K,
+                RCTL_EN
+                    | RCTL_BAM
+                    | RCTL_UPE
+                    | RCTL_MPE
+                    | RCTL_LPE
+                    | RCTL_SECRC
+                    | rctl_bsize(program.mtu),
             );
+            self.mmio.write32(REG_RLPML, program.rx_frame);
             self.mmio.write32(REG_VET, VET_8021Q);
             for word in 0..VFTA_WORDS {
                 self.mmio.write32(
@@ -3436,7 +3501,12 @@ impl Igb {
             }
         }
         self.tx_state.lock().reset();
-        *self.rx_head.lock() = 0;
+        {
+            // A fresh ring holds no half-received chain.
+            let mut head = self.rx_head.lock();
+            *head = 0;
+            self.rx_discarding.store(false, Ordering::Relaxed);
+        }
         crate::publish::publish_link(self.ifname(), igb_link_sample(self));
         Ok(())
     }
@@ -3620,8 +3690,8 @@ impl Igb {
     }
 
     /// Transmit a single Ethernet frame with VLAN insertion: a context
-    /// descriptor carrying the tag precedes the ordinary data
-    /// descriptor, and completion waits on the data descriptor's DD
+    /// descriptor carrying the tag precedes a data descriptor with
+    /// DCMD.VLE set, and completion waits on the data descriptor's DD
     /// (which also releases the context slot through reclaim). The
     /// plain path is untouched — only a frame that actually requests a
     /// tag takes the two-slot path.
@@ -3649,7 +3719,11 @@ impl Igb {
                         core::ptr::write_volatile(buffer.cpu_mut_ptr_at::<u8>(i as u64), *byte);
                     }
                 }
-                let descriptor = Self::tx_descriptor(buffer.dma_addr().raw(), frame.len());
+                let mut descriptor = Self::tx_descriptor(buffer.dma_addr().raw(), frame.len());
+                // DCMD.VLE makes the chip insert the context's tag (Linux
+                // `igb_tx_cmd_type`); without it the tag is ignored and
+                // the frame leaves untagged.
+                descriptor.cmd_type_len |= ADVTXD_DCMD_VLE;
                 self.post_tx_pair_locked(
                     &state,
                     ctx_ticket,
@@ -3686,6 +3760,8 @@ impl Igb {
 
     /// Receive a single frame using the advanced RX descriptor format;
     /// returns the byte count copied into `out`, or 0 if none pending.
+    /// Descriptors the drop verdict rejects ([`rx_desc_dropped`]) are
+    /// re-armed and skipped on the way to the next good frame.
     pub fn rx(&self, out: &mut [u8]) -> usize {
         if !datapath_allowed(
             self.detached.load(Ordering::Acquire),
@@ -3694,38 +3770,54 @@ impl Igb {
             return 0;
         }
         let mut head = self.rx_head.lock();
-        let idx = *head as usize;
+        let mut idx = *head as usize;
         let ring_phys = self.rx_ring_buf.dma_addr().raw();
-        let desc_ptr = narf_memory::PhysAddr::new(ring_phys + (idx * 16) as u64)
-            .kernel_mut_ptr::<AdvRxDescWb>();
-        let Some(desc) = self.rx_completed_desc(idx) else {
-            return 0;
-        };
-        let len = (desc.length as usize).min(out.len()).min(FRAME_SIZE);
-        let slots = self.rx_buf_pool.lock();
-        let buf_phys = slots[idx].dma_addr().raw();
-        for (i, b) in out.iter_mut().enumerate().take(len) {
-            // SAFETY: `buf_phys` is the mapped DMA address of this RX
-            // slot's packet buffer; `i < len <= FRAME_SIZE`.
-            *b = unsafe { core::ptr::read_volatile(slots[idx].cpu_ptr_at::<u8>(i as u64)) };
+        // Chain-discard state, guarded by `rx_head` (held above).
+        let mut discarding = self.rx_discarding.load(Ordering::Relaxed);
+        let mut consumed = 0usize;
+        let mut len = 0usize;
+        while consumed < RX_RING_LEN {
+            let desc_ptr = narf_memory::PhysAddr::new(ring_phys + (idx * 16) as u64)
+                .kernel_mut_ptr::<AdvRxDescWb>();
+            let Some(desc) = self.rx_completed_desc(idx) else {
+                break;
+            };
+            let deliver = self.rx_deliver(&mut discarding, &desc);
+            let slots = self.rx_buf_pool.lock();
+            let buf_phys = slots[idx].dma_addr().raw();
+            if deliver {
+                len = (desc.length as usize).min(out.len()).min(FRAME_SIZE);
+                for (i, b) in out.iter_mut().enumerate().take(len) {
+                    // SAFETY: `buf_phys` is the mapped DMA address of this RX
+                    // slot's packet buffer; `i < len <= FRAME_SIZE`.
+                    *b = unsafe { core::ptr::read_volatile(slots[idx].cpu_ptr_at::<u8>(i as u64)) };
+                }
+            }
+            drop(slots);
+            let read_form = AdvRxDescRead {
+                pkt_addr: buf_phys,
+                hdr_addr: 0,
+            };
+            // SAFETY: mapped DMA; AdvRxDescRead is the same 16 bytes as
+            // AdvRxDescWb (the chip selects interpretation via SRRCTL).
+            unsafe {
+                core::ptr::write_volatile(desc_ptr as *mut AdvRxDescRead, read_form);
+            }
+            idx = (idx + 1) % RX_RING_LEN;
+            consumed += 1;
+            if deliver {
+                break;
+            }
         }
-        drop(slots);
-        let _ = ADV_RXD_STAT_EOP; // multi-buffer frames land in a follow-up.
-        let read_form = AdvRxDescRead {
-            pkt_addr: buf_phys,
-            hdr_addr: 0,
-        };
-        // SAFETY: mapped DMA; AdvRxDescRead is the same 16 bytes as
-        // AdvRxDescWb (the chip selects interpretation via SRRCTL).
-        unsafe {
-            core::ptr::write_volatile(desc_ptr as *mut AdvRxDescRead, read_form);
-        }
-        let next = ((idx + 1) % RX_RING_LEN) as u16;
-        *head = next;
-        compiler_fence(Ordering::SeqCst);
-        // SAFETY: mapped MMIO.
-        unsafe {
-            self.mmio.write32(REG_RDT, (idx % RX_RING_LEN) as u32);
+        self.rx_discarding.store(discarding, Ordering::Relaxed);
+        if consumed != 0 {
+            *head = idx as u16;
+            compiler_fence(Ordering::SeqCst);
+            // SAFETY: mapped MMIO; `previous_rx_slot(idx)` is the last
+            // descriptor re-armed above.
+            unsafe {
+                self.mmio.write32(REG_RDT, previous_rx_slot(idx) as u32);
+            }
         }
         len
     }
@@ -3743,6 +3835,11 @@ impl Igb {
     /// earlier split design (an owned-`Frame` batch drain racing an in-place
     /// single drain on the same ring), which left late single frames — e.g.
     /// a DNS-server ARP reply — undelivered.
+    ///
+    /// Descriptors the drop verdict rejects ([`rx_desc_dropped`]: every
+    /// buffer of a frame that spilled past one descriptor, and frames
+    /// with a frame-error bit) are re-armed and counted in the return
+    /// value like delivered ones, but `f` never sees them.
     fn rx_drain_in_place<F: FnMut(&mut [u8])>(&self, budget: usize, mut f: F) -> usize {
         if !datapath_allowed(
             self.detached.load(Ordering::Acquire),
@@ -3765,30 +3862,34 @@ impl Igb {
         let mut idx = *head as usize;
         let ring_phys = self.rx_ring_buf.dma_addr().raw();
         let mut drained = 0usize;
+        // Chain-discard state, guarded by `rx_head` (held above).
+        let mut discarding = self.rx_discarding.load(Ordering::Relaxed);
         while drained < limit {
             let desc_ptr = narf_memory::PhysAddr::new(ring_phys + (idx * 16) as u64)
                 .kernel_mut_ptr::<AdvRxDescWb>();
             let Some(desc) = self.rx_completed_desc(idx) else {
                 break;
             };
-            let len = (desc.length as usize).min(FRAME_SIZE);
+            let deliver = self.rx_deliver(&mut discarding, &desc);
             // Re-arm keeps the slot's own buffer address — the slot<->buffer
             // pairing is stable for the device's lifetime (set at probe).
             let buf_phys = {
                 let slots = self.rx_buf_pool.lock();
                 let buf_phys = slots[idx].dma_addr().raw();
-                // SAFETY: `slots[idx]` is this RX slot's packet buffer; the
-                // chip has completed it (DD set); `len <= FRAME_SIZE`. `f`
-                // may rewrite header bytes in the DMA page we own until the
-                // re-arm below.
-                let frame = unsafe {
-                    core::slice::from_raw_parts_mut(slots[idx].cpu_mut_ptr_at::<u8>(0), len)
-                };
-                f(frame);
-                self.stats.note_rx(len as u64);
+                if deliver {
+                    let len = (desc.length as usize).min(FRAME_SIZE);
+                    // SAFETY: `slots[idx]` is this RX slot's packet buffer; the
+                    // chip has completed it (DD set); `len <= FRAME_SIZE`. `f`
+                    // may rewrite header bytes in the DMA page we own until the
+                    // re-arm below.
+                    let frame = unsafe {
+                        core::slice::from_raw_parts_mut(slots[idx].cpu_mut_ptr_at::<u8>(0), len)
+                    };
+                    f(frame);
+                    self.stats.note_rx(len as u64);
+                }
                 buf_phys
             };
-            let _ = ADV_RXD_STAT_EOP; // multi-buffer frames land in a follow-up.
             let read_form = AdvRxDescRead {
                 pkt_addr: buf_phys,
                 hdr_addr: 0,
@@ -3802,6 +3903,7 @@ impl Igb {
             idx = (idx + 1) % RX_RING_LEN;
             drained += 1;
         }
+        self.rx_discarding.store(discarding, Ordering::Relaxed);
         if drained != 0 {
             *head = idx as u16;
             compiler_fence(Ordering::SeqCst);
@@ -3832,12 +3934,32 @@ impl Igb {
         let mut head = self.rx_head.lock();
         let mut idx = *head as usize;
         let ring_phys = self.rx_ring_buf.dma_addr().raw();
-        while frames.len() < limit {
+        // Chain-discard state, guarded by `rx_head` (held above).
+        let mut discarding = self.rx_discarding.load(Ordering::Relaxed);
+        // Descriptors handed back to the chip, delivered or dropped.
+        let mut consumed = 0usize;
+        while frames.len() < limit && consumed < RX_RING_LEN {
             let desc_ptr = narf_memory::PhysAddr::new(ring_phys + (idx * 16) as u64)
                 .kernel_mut_ptr::<AdvRxDescWb>();
             let Some(desc) = self.rx_completed_desc(idx) else {
                 break;
             };
+            if !self.rx_deliver(&mut discarding, &desc) {
+                // Dropped: re-arm the slot with its own buffer.
+                let buf_phys = self.rx_buf_pool.lock()[idx].dma_addr().raw();
+                let read_form = AdvRxDescRead {
+                    pkt_addr: buf_phys,
+                    hdr_addr: 0,
+                };
+                // SAFETY: mapped DMA; AdvRxDescRead is the same 16 bytes as
+                // AdvRxDescWb and `idx` is ring-bounded.
+                unsafe {
+                    core::ptr::write_volatile(desc_ptr as *mut AdvRxDescRead, read_form);
+                }
+                idx = (idx + 1) % RX_RING_LEN;
+                consumed += 1;
+                continue;
+            }
             let len = (desc.length as usize).min(FRAME_SIZE);
             let replacement = match alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0) {
                 Ok(replacement) => replacement,
@@ -3859,8 +3981,10 @@ impl Igb {
             }
             frames.push(Frame::new(filled, len as u32));
             idx = (idx + 1) % RX_RING_LEN;
+            consumed += 1;
         }
-        if !frames.is_empty() {
+        self.rx_discarding.store(discarding, Ordering::Relaxed);
+        if consumed != 0 {
             *head = idx as u16;
             compiler_fence(Ordering::SeqCst);
             // SAFETY: mapped MMIO; every descriptor through this slot has
@@ -3880,8 +4004,9 @@ impl Igb {
     }
 
     /// Drain one completed RX descriptor in place and hand the frame
-    /// bytes to `f` before re-arming the slot. Returns true iff a frame
-    /// was dispatched. This is the synchronous path the kernel-side TCP
+    /// bytes to `f` before re-arming the slot. Returns true iff a
+    /// descriptor was consumed (its frame dispatched, or dropped by
+    /// [`rx_desc_dropped`]). This is the synchronous path the kernel-side TCP
     /// stack's busy-wait (`install_rx_drain`) uses — it must not depend
     /// on the async RX pump getting CPU. Shares the single unified
     /// `rx_drain_in_place` drain with the async pump so the two never
@@ -3889,6 +4014,19 @@ impl Igb {
     /// `rx_recv_in_place`.
     pub fn rx_recv_in_place<F: FnMut(&mut [u8])>(&self, f: F) -> bool {
         self.rx_drain_in_place(1, f) != 0
+    }
+
+    /// Apply [`rx_desc_dropped`] to the completed descriptor `desc`,
+    /// counting a dropped frame once, on the descriptor that ends it
+    /// (Linux `rx_dropped`). Returns whether the buffer is delivered.
+    fn rx_deliver(&self, discarding: &mut bool, desc: &AdvRxDescWb) -> bool {
+        if !rx_desc_dropped(discarding, desc) {
+            return true;
+        }
+        if desc.status_error & ADV_RXD_STAT_EOP != 0 {
+            narf_net::iface::note_rx_drop(self.ifname(), 1);
+        }
+        false
     }
 
     /// The completed write-back of RX slot `idx`, or `None` while the chip
@@ -4122,8 +4260,8 @@ mod pm {
         EITR_CNT_IGNR, EITR_START, GPIE_EIAME, GPIE_MULTIPLE_MSIX, GPIE_NSICR, GPIE_PBA,
         IMS_DEFAULT, IMS_VMMB, MDIC_OP_WRITE, MDIC_PHY_ADDR, MDIC_READY, MSIX_VECTOR0_MASK,
         PHY_BMCR, PHY_BMCR_ANENABLE, PHY_BMCR_ANRESTART, PHY_BMCR_PWRDOWN, RCTL_BAM, RCTL_EN,
-        RCTL_MPE, RCTL_SECRC, RCTL_SUSPEND_ARMED, RCTL_SUSPEND_OFF, RCTL_UPE, REG_CTRL, REG_EIAC,
-        REG_EIAM, REG_EIMC, REG_EIMS, REG_EITR0, REG_GPIE, REG_IMC, REG_IMS, REG_IVAR0,
+        RCTL_LPE, RCTL_MPE, RCTL_SECRC, RCTL_SUSPEND_ARMED, RCTL_SUSPEND_OFF, RCTL_UPE, REG_CTRL,
+        REG_EIAC, REG_EIAM, REG_EIMC, REG_EIMS, REG_EITR0, REG_GPIE, REG_IMC, REG_IMS, REG_IVAR0,
         REG_IVAR_MISC, REG_MDIC, REG_RCTL, REG_RLPML, REG_TCTL, REG_WUC, REG_WUFC, REG_WUS,
         SRRCTL_BSIZEPKT_MASK, SRRCTL_DESCTYPE_ADV_ONEBUF, SRRCTL_DESCTYPE_MASK, TCTL_EN, TCTL_PSP,
         TCTL_SUSPEND_OFF,
@@ -4237,7 +4375,7 @@ mod pm {
         phy_write(bank, PHY_BMCR, PHY_BMCR_ANENABLE | PHY_BMCR_ANRESTART);
         bank.write32(
             REG_RCTL,
-            RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC | rctl_bsize(mtu.mtu),
+            RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_LPE | RCTL_SECRC | rctl_bsize(mtu.mtu),
         );
         bank.write32(REG_TCTL, TCTL_EN | TCTL_PSP);
         let mut srrctl = bank.read32(q0.srrctl);
@@ -4711,7 +4849,9 @@ async fn igb_tx_pump(device: Arc<Igb>, mut tx_cons: Consumer<Frame, TX_RING_N>) 
 /// `igb_tx_timeout` → `igb_reset_task`).
 impl narf_net::watchdog::NetdevWatchdog for Igb {
     /// A TX descriptor waited past `TX_TIMEOUT_NS` with link up, and the
-    /// device is attached, awake and not already recovering.
+    /// device is attached, awake and not already recovering. Completed
+    /// descriptors are reclaimed first, so only one still without DD
+    /// counts as stalled.
     fn tx_timed_out(&self, now: u64) -> bool {
         if self.detached.load(Ordering::Acquire)
             || self.suspended.load(Ordering::Acquire)
@@ -4723,7 +4863,15 @@ impl narf_net::watchdog::NetdevWatchdog for Igb {
             return false;
         }
         let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
-        self.tx_state.lock().stalled(now, timeout)
+        let mut state = self.tx_state.lock();
+        // A descriptor the chip completed after its sender stopped
+        // waiting (`wait_for_tx` timed out) is reclaimed only by the
+        // next post; without one its post time ages into a false
+        // stall and a full CTRL.RST recovery. Linux `igb_clean_tx_irq`
+        // reclaims on every poll, so its `dev_watchdog` sees only
+        // descriptors the hardware really has not completed.
+        self.reclaim_tx_locked(&mut state);
+        state.stalled(now, timeout)
     }
 
     /// Count the timeout and reset the transmit path (task context).
@@ -4756,12 +4904,12 @@ mod tests {
         MRQC_ENABLE_VMDQ, MRQC_ENABLE_VMDQ_RSS_MQ, MRQC_FIELD_IPV4, MRQC_FIELD_IPV4_TCP,
         MRQC_FIELD_IPV4_UDP, MRQC_FIELD_IPV6, MRQC_FIELD_IPV6_TCP, MRQC_FIELD_IPV6_TCP_EX,
         MRQC_FIELD_IPV6_UDP, PHY_BMCR_PWRDOWN, QUEUE_ENABLE, RAH_AV, RCTL_BAM, RCTL_BSIZE_16K,
-        RCTL_EN, RCTL_MPE, RCTL_SECRC, RCTL_SUSPEND_ARMED, RCTL_SUSPEND_OFF, RCTL_UPE, REG_CTRL,
-        REG_EIAC, REG_EIAM, REG_EIMC, REG_EIMS, REG_EITR0, REG_ICR, REG_IMC, REG_IMS, REG_IVAR0,
-        REG_IVAR_MISC, REG_MRQC, REG_RAH0, REG_RAL0, REG_RDBAH, REG_RDBAL, REG_RDH, REG_RDLEN,
-        REG_RDT, REG_RETA_BASE, REG_RLPML, REG_RSSRK_BASE, REG_RXCSUM, REG_RXDCTL0, REG_SRRCTL_Q0,
-        REG_STATUS, REG_TDBAH, REG_TDBAL, REG_TDH, REG_TDLEN, REG_TDT, REG_TXDCTL0, REG_VET,
-        REG_VFTA_BASE, REG_WUC, REG_WUFC, REG_WUS, RETA_REGS, RETA_SIZE, RSS_KEY_SIZE,
+        RCTL_EN, RCTL_LPE, RCTL_MPE, RCTL_SECRC, RCTL_SUSPEND_ARMED, RCTL_SUSPEND_OFF, RCTL_UPE,
+        REG_CTRL, REG_EIAC, REG_EIAM, REG_EIMC, REG_EIMS, REG_EITR0, REG_ICR, REG_IMC, REG_IMS,
+        REG_IVAR0, REG_IVAR_MISC, REG_MRQC, REG_RAH0, REG_RAL0, REG_RDBAH, REG_RDBAL, REG_RDH,
+        REG_RDLEN, REG_RDT, REG_RETA_BASE, REG_RLPML, REG_RSSRK_BASE, REG_RXCSUM, REG_RXDCTL0,
+        REG_SRRCTL_Q0, REG_STATUS, REG_TDBAH, REG_TDBAL, REG_TDH, REG_TDLEN, REG_TDT, REG_TXDCTL0,
+        REG_VET, REG_VFTA_BASE, REG_WUC, REG_WUFC, REG_WUS, RETA_REGS, RETA_SIZE, RSS_KEY_SIZE,
         RXCSUM_CRCOFL, RXCSUM_PCSD, RX_RING_LEN, RX_RING_N, SRRCTL_BSIZEPKT_MASK,
         SRRCTL_DESCTYPE_ADV_ONEBUF, TCTL_EN, TCTL_PSP, TCTL_SUSPEND_OFF, TXD_STAT_DD,
         TX_CTXT_VLAN_MASK, TX_CTXT_VLAN_SHIFT, TX_RING_LEN, TX_RING_N, TX_RING_USABLE,
@@ -4879,6 +5027,7 @@ mod tests {
             recovering: AtomicBool::new(false),
             rx_head: IrqSafeSpinLock::new(0),
             rx_draining: AtomicBool::new(false),
+            rx_discarding: AtomicBool::new(false),
             ready: false,
             _msix: Some(__synth_msix_table(1)),
             irq_vector: None,
@@ -6094,6 +6243,39 @@ mod tests {
     }
     kernel_test_in!("drivers/net/igb", smoke_igb_vlan_tx_context_and_pair);
 
+    /// The data descriptor of a VLAN-insertion pair carries DCMD.VLE
+    /// (cmd_type_len bit 30, Linux `E1000_ADVTXD_DCMD_VLE` 0x4000_0000,
+    /// set by `igb_tx_cmd_type` for a tagged skb): without it the chip
+    /// ignores the context descriptor's tag and sends the frame
+    /// untagged.
+    fn smoke_igb_vlan_tx_data_desc_sets_vle() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
+        let mut meta = TxMeta::plain();
+        meta.vlan_tag = Some(100);
+        if device.tx(&[0xAAu8; 64], &meta).is_err() {
+            return TestResult::Fail("igb VLAN TX did not complete on the fake device");
+        }
+        // Fresh ring: context descriptor in slot 0, data in slot 1;
+        // cmd_type_len is the dword at byte 8 of the data descriptor.
+        // SAFETY: fixture-owned coherent TX ring; both offsets in slot 0/1.
+        let (ctx_vlan_macip, data_cmd) = unsafe {
+            (
+                core::ptr::read_volatile(device.tx_ring_buf.cpu_ptr_at::<u32>(0)),
+                core::ptr::read_volatile(device.tx_ring_buf.cpu_ptr_at::<u32>(16 + 8)),
+            )
+        };
+        if ctx_vlan_macip >> 16 != 100 {
+            return TestResult::Fail("igb VLAN TX context descriptor lost the tag");
+        }
+        if data_cmd & 0x4000_0000 == 0 {
+            return TestResult::Fail("igb VLAN TX data descriptor lacks DCMD.VLE");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/igb", smoke_igb_vlan_tx_data_desc_sets_vle);
+
     fn smoke_igb_wol_filters_and_registers() -> TestResult {
         if REG_WUC != 0x5800 || REG_WUFC != 0x5808 || REG_WUS != 0x5810 {
             return TestResult::Fail("igb WUC/WUFC/WUS register drift");
@@ -6253,7 +6435,7 @@ mod tests {
         }
         // Suspend words: armed keeps receive on for wake filtering;
         // unarmed stops receive DMA; transmit always stops (PSP kept).
-        if RCTL_SUSPEND_ARMED != RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC {
+        if RCTL_SUSPEND_ARMED != RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_LPE | RCTL_SECRC {
             return TestResult::Fail("igb armed-suspend RCTL drift");
         }
         if RCTL_SUSPEND_OFF & RCTL_EN != 0
@@ -6341,6 +6523,47 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/igb", smoke_igb_tx_stall_pair_detection);
+
+    /// A frame whose `tx` wait gave up but which the chip completed
+    /// afterwards is not a stall: the watchdog reclaims it before
+    /// judging the ring, so no recovery fires (Linux
+    /// `igb_clean_tx_irq` runs before `dev_watchdog` could see it).
+    fn smoke_igb_tx_watchdog_reclaims_late_completion() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        let frame = [0xAAu8; 64];
+        // The fake device does not complete the descriptor in time,
+        // so the synchronous post times out and leaves it in flight.
+        if device.tx(&frame, &TxMeta::plain()).is_ok() {
+            return TestResult::Fail("igb TX completed against a wedged fake device");
+        }
+        let posted = device.tx_state.lock().posted_at[0];
+        if posted == 0 {
+            return TestResult::Fail("igb TX post did not stamp a post time");
+        }
+        // The chip completes it late: DD (status bit 0, byte 12 of
+        // the write-back) lands after the sender stopped waiting.
+        // SAFETY: fixture-owned coherent TX ring; slot 0 is in bounds.
+        unsafe {
+            let status = device.tx_ring_buf.cpu_mut_ptr_at::<u8>(12);
+            core::ptr::write_volatile(status, core::ptr::read_volatile(status) | 0x01);
+        }
+        let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
+        if device.check_tx_watchdog_at(posted + timeout + 1) {
+            return TestResult::Fail("igb watchdog fired on a completed descriptor");
+        }
+        if device.tx_timeouts() != 0 || device.tx_resets() != 0 {
+            return TestResult::Fail("igb watchdog recovered a ring that was not stalled");
+        }
+        if device.tx_state.lock().in_flight != 0 {
+            return TestResult::Fail("igb watchdog did not reclaim the completed descriptor");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/igb",
+        smoke_igb_tx_watchdog_reclaims_late_completion
+    );
 
     /// Fake I210 for the TX-timeout fixture: a 128 KiB MMIO backing
     /// page plus a sleep-pump that emulates the two hardware
@@ -6447,6 +6670,7 @@ mod tests {
                 recovering: AtomicBool::new(false),
                 rx_head: IrqSafeSpinLock::new(0),
                 rx_draining: AtomicBool::new(false),
+                rx_discarding: AtomicBool::new(false),
                 ready: true,
                 _msix: None,
                 irq_vector: None,
@@ -6551,6 +6775,125 @@ mod tests {
         }
     }
 
+    /// Write RX slot `slot` of the fixture ring back as the chip
+    /// would: status/error (with DD), frame length, no VLAN.
+    fn fixture_rx_writeback(device: &Igb, slot: usize, status_error: u32, length: u16) {
+        let desc =
+            narf_memory::PhysAddr::new(device.rx_ring_buf.dma_addr().raw() + (slot * 16) as u64)
+                .kernel_mut_ptr::<AdvRxDescWb>();
+        // SAFETY: fixture-owned DMA ring; `slot < RX_RING_LEN`.
+        unsafe {
+            core::ptr::write_volatile(
+                desc,
+                AdvRxDescWb {
+                    lower: 0,
+                    status_error,
+                    length,
+                    vlan: 0,
+                },
+            );
+        }
+    }
+
+    /// RX drop verdict (Linux `igb_is_non_eop` + `igb_cleanup_headers`).
+    /// At MTU < 1002 SRRCTL.BSIZEPKT is 1 KiB, so a 1514-byte frame
+    /// spans two descriptors: DD without EOP (1024 bytes), then the
+    /// DD|EOP tail (490 bytes). Neither buffer is a frame of its own —
+    /// the tail is pure payload — so both are dropped, even when the
+    /// chain straddles two drain calls; frames with a frame-error bit
+    /// (E1000_RXDEXT_ERR_FRAME_ERR_MASK) are dropped too. Status bits
+    /// from e1000_defines.h: DD 0x01, EOP 0x02; CE 0x0100_0000,
+    /// SE 0x0200_0000, SEQ 0x0400_0000, CXE 0x1000_0000,
+    /// RXE 0x8000_0000; TCPE 0x2000_0000 is a checksum, not frame, error.
+    fn smoke_igb_rx_drops_non_eop_chains_and_frame_errors() -> TestResult {
+        const DD: u32 = 0x01;
+        const EOP: u32 = 0x02;
+        let wb = |status_error: u32| AdvRxDescWb {
+            lower: 0,
+            status_error,
+            length: 60,
+            vlan: 0,
+        };
+        for err in [
+            0x0100_0000,
+            0x0200_0000,
+            0x0400_0000,
+            0x1000_0000,
+            0x8000_0000,
+        ] {
+            if !super::rx_desc_dropped(&mut false, &wb(DD | EOP | err)) {
+                return TestResult::Fail("igb delivered a frame with a frame-error bit");
+            }
+        }
+        if super::rx_desc_dropped(&mut false, &wb(DD | EOP | 0x2000_0000)) {
+            return TestResult::Fail("igb dropped a frame for an L4 checksum error");
+        }
+
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        let delivered = core::cell::Cell::new(0usize);
+        let last_len = core::cell::Cell::new(0usize);
+        let drain = |device: &Igb| {
+            device.rx_drain_in_place(RX_RING_LEN, |frame: &mut [u8]| {
+                delivered.set(delivered.get() + 1);
+                last_len.set(frame.len());
+            })
+        };
+        fixture_rx_writeback(device, 0, DD, 1024);
+        fixture_rx_writeback(device, 1, DD | EOP, 490);
+        if drain(device) != 2 || *device.rx_head.lock() != 2 {
+            return TestResult::Fail("igb did not consume the two-descriptor frame");
+        }
+        if delivered.get() != 0 {
+            return TestResult::Fail("igb delivered a buffer of a two-descriptor frame");
+        }
+        // Both slots are back in read form on their own buffers.
+        for slot in 0..2 {
+            let buf = device.rx_buf_pool.lock()[slot].dma_addr().raw();
+            // SAFETY: fixture-owned DMA ring; slot bounded.
+            let (pkt, hdr) = unsafe {
+                (
+                    core::ptr::read_volatile(
+                        device.rx_ring_buf.cpu_ptr_at::<u64>(slot as u64 * 16),
+                    ),
+                    core::ptr::read_volatile(
+                        device.rx_ring_buf.cpu_ptr_at::<u64>(slot as u64 * 16 + 8),
+                    ),
+                )
+            };
+            if pkt != buf || hdr != 0 {
+                return TestResult::Fail("igb dropped RX slot was not re-armed");
+            }
+        }
+        // A chain split across two drain calls is still dropped whole.
+        fixture_rx_writeback(device, 2, DD, 1024);
+        drain(device);
+        fixture_rx_writeback(device, 3, DD | EOP, 490);
+        drain(device);
+        // A single-buffer frame with RXE set is dropped.
+        fixture_rx_writeback(device, 4, DD | EOP | 0x8000_0000, 60);
+        drain(device);
+        // A clean single-buffer frame after all that is delivered.
+        fixture_rx_writeback(device, 5, DD | EOP, 60);
+        drain(device);
+        if delivered.get() != 1 || last_len.get() != 60 {
+            return TestResult::Fail("igb RX verdict delivered the wrong descriptors");
+        }
+        // The copying `rx` path skips a dropped chain to the next frame.
+        fixture_rx_writeback(device, 6, DD, 1024);
+        fixture_rx_writeback(device, 7, DD | EOP, 490);
+        fixture_rx_writeback(device, 8, DD | EOP, 64);
+        let mut out = [0u8; 2048];
+        if device.rx(&mut out) != 64 || *device.rx_head.lock() != 9 {
+            return TestResult::Fail("igb rx() did not skip the dropped chain");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/igb",
+        smoke_igb_rx_drops_non_eop_chains_and_frame_errors
+    );
+
     fn smoke_igb_tx_timeout_recovery_fixture() -> TestResult {
         let fixture = TxTimeoutFixture::new();
         let device = &fixture.device;
@@ -6626,6 +6969,63 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/igb", smoke_igb_tx_timeout_recovery_fixture);
+
+    /// Jumbo receive program across set_mtu and recovery. RCTL.LPE
+    /// (bit 5, Linux `E1000_RCTL_LPE` 0x20) must be set or the MAC
+    /// drops every frame over 1522 bytes regardless of RLPML (Linux
+    /// `igb_setup_rctl` sets it unconditionally). CTRL.RST resets
+    /// SRRCTL/RCTL/RLPML, so recovery must re-apply the stored MTU
+    /// program: SRRCTL.BSIZEPKT ceil((9000 + 22) / 1024) = 9 and
+    /// RLPML 9022, not the 10 KiB pool size and the reset default.
+    fn smoke_igb_jumbo_rctl_lpe_and_recovery_mtu() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        let q0 = queue_regs(0);
+        if device.set_mtu(9000).is_err() {
+            return TestResult::Fail("igb set_mtu(9000) rejected");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let rctl = unsafe { device.mmio.read32(super::REG_RCTL) };
+        if rctl & 0x20 == 0 {
+            return TestResult::Fail("igb set_mtu(9000) left RCTL.LPE clear");
+        }
+        if rctl & RCTL_BSIZE_16K != RCTL_BSIZE_16K {
+            return TestResult::Fail("igb set_mtu(9000) left RCTL.BSIZE below 16K");
+        }
+        // The RAM-backed BAR does not model CTRL.RST clearing the
+        // receive registers, so stand in for the reset here.
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            device.mmio.write32(super::REG_RCTL, 0);
+            device.mmio.write32(REG_RLPML, 0);
+            device.mmio.write32(q0.srrctl, 0);
+        }
+        if device.recover().is_err() {
+            return TestResult::Fail("igb recovery failed on the fake device");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let (rctl, rlpml, srrctl) = unsafe {
+            (
+                device.mmio.read32(super::REG_RCTL),
+                device.mmio.read32(REG_RLPML),
+                device.mmio.read32(q0.srrctl),
+            )
+        };
+        if rctl & RCTL_EN == 0 || rctl & 0x20 == 0 {
+            return TestResult::Fail("igb recovery left RCTL.EN/LPE clear");
+        }
+        if rctl & RCTL_BSIZE_16K != RCTL_BSIZE_16K {
+            return TestResult::Fail("igb recovery dropped RCTL.BSIZE 16K at MTU 9000");
+        }
+        if rlpml != 9022 {
+            return TestResult::Fail("igb recovery did not restore RLPML for MTU 9000");
+        }
+        if srrctl & SRRCTL_BSIZEPKT_MASK != 9 || srrctl & SRRCTL_DESCTYPE_ADV_ONEBUF == 0 {
+            return TestResult::Fail("igb recovery did not restore SRRCTL for MTU 9000");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/igb", smoke_igb_jumbo_rctl_lpe_and_recovery_mtu);
 
     /// STATUS decode fixture (issue #791). The words are built
     /// from the Intel 82576 datasheet §8.2.2 (STATUS 0x00008:
@@ -6832,6 +7232,11 @@ mod tests {
             || bank.value(super::REG_TCTL) & super::TCTL_EN == 0
         {
             return TestResult::Fail("igb resume did not restore RCTL/TCTL");
+        }
+        // Long packet enable (Linux `igb_setup_rctl`): without it the
+        // MAC drops frames over 1522 bytes whatever RLPML says.
+        if bank.value(super::REG_RCTL) & 0x20 == 0 {
+            return TestResult::Fail("igb resume left RCTL.LPE clear");
         }
         if !super::queue_enable_reflected(bank.value(q0.txdctl))
             || !super::queue_enable_reflected(bank.value(q0.rxdctl))
