@@ -9,9 +9,12 @@
 //! `0x1500` extended-interrupt block). The functional delta vs igc is the igb
 //! reset's per-queue `TXDCTL`/`RXDCTL` ENABLE handshake.
 //!
-//! The real driver in [`igb`] compiles only for the built-in build; the
-//! `module` build registers through the `narf_register_pci_driver` KSYMTAB
-//! export (registration-only until the device datapath ABI lands).
+//! The real driver in [`igb`] compiles only for the built-in build. The
+//! `module` build (`module_probe`) re-implements the queue-0 bring-up and
+//! datapath over the device KABI and the shared module platform
+//! (`drivers/net/module_platform.rs`): reset, MAC, advanced-descriptor RX/TX
+//! rings, single-vector MSI-X (or polling), link reporting and an exit-time
+//! DMA quiesce.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -19,8 +22,11 @@
 
 use narf_driver_macros::narf_driver;
 
-#[cfg(feature = "builtin")]
 extern crate alloc;
+
+#[cfg(feature = "module")]
+#[path = "../../module_platform.rs"]
+pub(crate) mod platform;
 
 #[cfg(feature = "builtin")]
 pub use narf_drivers_net_core::*;
@@ -39,16 +45,30 @@ narf_driver! {
         author: "narf",
         description: "Intel I210/I211/82576/I350 1GbE NIC",
         target_domain: "net",
+        // The module imports cap-gated KABI exports: BusDevice (BAR, PCI
+        // command, MSI-X, pollers), NetIface (interface, queued TX, RX)
+        // and DmaBuffer (rings and packet buffers).
+        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write",
     },
-    register: do_register,
+    register: do_register => i32,
+    exit: module_probe::exit,
 }
 
 #[cfg(feature = "builtin")]
-fn do_register() {
+fn do_register() -> i32 {
     igb::register_pci_driver();
+    0
 }
 
 #[cfg(feature = "module")]
-fn do_register() {
-    module_probe::register();
+fn do_register() -> i32 {
+    module_probe::register()
 }
+
+#[cfg(all(test, feature = "module"))]
+extern crate std;
+#[cfg(all(test, feature = "module"))]
+#[path = "../../module_test_support.rs"]
+mod module_test_support;
+#[cfg(all(test, feature = "module"))]
+mod module_tests;

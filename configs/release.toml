@@ -3,7 +3,7 @@
 # (`cargo narf build efi-image --config release` in release.yml);
 # the aarch64 release image is NOT config-driven
 # (`build_aarch64_uefi_image` bails on any module composition),
-# so it keeps today's all-built-in shape with the fixed 18-crate
+# so it keeps today's all-built-in shape with the fixed 19-crate
 # standalone build-module step.
 #
 # Six keys are "m": those drivers stop being built in and ship as
@@ -11,10 +11,14 @@
 # for the release kernel, staged into the initramfs and autoloaded
 # via `modules_load=`. Everything else is "y" by the D2 default —
 # only the deviations are listed here — and nothing is "n".
-# These six are exactly the valid "m" keys from the lane-1 census
-# (dual-build crates with a real datapath); the other 12 crates in
-# the release `.ko` set have no config keys in lane 1 and stay
-# built in, with their `.ko` files from the fixed build-module step.
+# These six are the valid "m" keys from the lane-1 census
+# (dual-build crates with a real datapath). igb has since become a
+# valid "m" key too (a single-queue module port), but stays "y" here,
+# keeping the full built-in igb, until that switch is confirmed like
+# the D1 flag below; its `.ko` ships only in the aarch64 standalone
+# set. The other 12 crates in the release `.ko` set have no config
+# keys in lane 1 and stay built in, with their `.ko` files from the
+# fixed build-module step.
 #
 # D1 FLAG (needs Daniel's explicit confirmation before this lands):
 # the release kernel will no longer contain e1000, igc, aqc1xx,

@@ -268,3 +268,40 @@ shared `narf_drivers_net_core::phy` surface (issue #794).
 - **Spec union duty.** This file sits alongside
   `drivers/net/specification/spec.md`; whoever edits net spec
   structure next should cross-link it.
+
+## 6. Loadable module (`module_probe.rs`)
+
+The `module` build (`igb.ko`) is a separate, single-queue
+re-implementation over the device KABI and the shared module platform
+(`drivers/net/module_platform.rs`); it never links `igb.rs`. It registers
+the full built-in id table (§2 ids, same match names) and, per probed
+function:
+
+- maps BAR0 with memory decode only, quiesces and resets the MAC
+  (Linux `igb_reset_hw_82575`, `igb_disable_pcie_master`), waits
+  (best-effort, 10 ms) for the NVM auto-read (`EECD.AUTO_RD`, Linux
+  `igb_get_auto_rd_done`), reads the MAC from RAL0/RAH0, then enables
+  bus mastering;
+- programs the built-in link sequence (forced 1000/full + BMCR
+  autoneg restart), queue-0 TX (256 advanced data descriptors) and RX
+  (256 advanced one-buffer descriptors, 2 KiB buffers, LPE with
+  RLPML 1522), bumping RDT only after RXDCTL.ENABLE reflects;
+- leaves `CTRL.VME` clear, so tagged frames reach the stack unchanged;
+- uses one MSI-X vector for RX, TX and "other" causes with EIAM
+  auto-mask (polling if MSI-X is unavailable) and the kernel's queued-TX
+  contract (transmit only posts; FIFO completions from the poller or the
+  RX drain);
+- serializes RX cleaning between the poller and the RX drain (`rx_busy`)
+  and delivers frames after that claim is released;
+- recovers a TX hang (no completion for 5 s) by resetting the TX ring,
+  escalating to a MAC re-initialisation, and only then failing;
+- on unload drains PCIe mastering and clears bus mastering before it
+  releases the DMA mappings; anything that does not drain stays pinned.
+
+Not on the module path: multiple queues/RSS, VLAN offload and filters,
+checksum/TSO offloads, MTU changes, SR-IOV/VMDq, WoL/PM, EEE, PTP and
+ethtool control. The x86_64 release image keeps igb built in
+(`configs/release.toml`); the aarch64 release `.ko` set includes
+`igb.ko`. `igb = "m"` is valid in other configs, and the
+net facade's `igb-module-only` feature leaves the built-in driver linked
+but unregistered.
