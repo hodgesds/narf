@@ -178,9 +178,10 @@ jobs:
           components: rust-src llvm-tools-preview
       # ── Ship the .ko set in the EFI initramfs (issue #3126; Refs #1045) ──
       # The x86_64 release image is built from `configs/release.toml`
-      # (PR #2537's TOML config system; `"m"` wiring): the 6 valid
-      # `"m"` keys (net aqc1xx, e1000, igc, mlx4, realtek; storage
-      # nvme) are built as `.ko` by the efi-image invocation itself,
+      # (PR #2537's TOML config system; `"m"` wiring): the 6 `"m"`
+      # keys it selects (net aqc1xx, e1000, igc, mlx4, realtek; storage
+      # nvme; net i40e is also a valid `"m"` key but the release config
+      # keeps it built in) are built as `.ko` by the efi-image invocation itself,
       # ABI-stamped for the release kernel, staged into the initramfs
       # and autoloaded via `modules_load=`. The other 12 crates in
       # the release `.ko` set have no config keys in lane 1, so they
@@ -197,7 +198,7 @@ jobs:
       # `build_aarch64_uefi_image` bails on any module composition
       # ("aarch64 UEFI images do not yet carry an initramfs"), so the
       # aarch64 `.ko` set ships via the packages stage + publish
-      # artifact only, all 18 from the standalone step.
+      # artifact only, all 19 from the standalone step.
       - name: Build native EFI image (x86_64)
         run: |
           set -euo pipefail
@@ -241,8 +242,9 @@ jobs:
       # datapath since CI's list was fixed (#2860): thinkpad-led
       # and leds-audio-micmute (aqc1xx, mlx4 and realtek from that
       # list are now config-driven, so absent here on x86_64).
-      # The 28 registration-only crates (their `.ko` registers ids
-      # and then refuses every device, -ENOSYS/-ENODEV) are
+      # The 27 registration-only crates (their `.ko` registers ids
+      # and then refuses every device, -ENOSYS/-ENODEV) and i40e
+      # (real datapath, but built in on x86_64) are
       # deliberately NOT built here; GPU has no `module` feature at
       # all (#1027). `.ko` files land in
       # `target/<triple>/release/*.ko`; one artifact per arch, with
@@ -285,7 +287,7 @@ jobs:
       # stems, then fail loudly unless the union is exactly the 18
       # expected files. x86_64-only: aarch64 takes no --config
       # (`build_aarch64_uefi_image` bails on any module composition),
-      # so its 18 all come from its standalone step below.
+      # so its 19 all come from its standalone step below.
       - name: Union config-driven .ko files (x86_64)
         run: |
           set -euo pipefail
@@ -369,9 +371,11 @@ jobs:
             target/narf-x86_64.efi
             target/narf-frame-aarch64.efi-elf
             target/narf-uefi-aarch64/narf.efi
-      # The aarch64 step keeps all 18: the aarch64 `image` build
+      # The aarch64 step keeps all 19: the aarch64 `image` build
       # takes no `--config` (`build_aarch64_uefi_image` bails on any
-      # module composition), so its 6 config-key crates must still
+      # module composition), so its 7 config-key crates (the 6 the
+      # x86_64 release config selects as "m", plus i40e, a valid "m"
+      # key that configs/release.toml keeps built in) must still
       # come from this standalone step, non-ABI-stamped.
       - name: Build .ko modules (aarch64)
         run: |
@@ -386,6 +390,7 @@ jobs:
             narf-drivers-wireless-rtw \
             narf-drivers-wireless-rtl \
             narf-drivers-net-e1000 \
+            narf-drivers-net-i40e \
             narf-drivers-net-igc \
             narf-drivers-net-aqc1xx \
             narf-drivers-net-mlx4 \
@@ -478,10 +483,11 @@ jobs:
           path: assets
       # The per-arch `.ko` sets built by the kernel job (issue #3126).
       # Both arches build the same 18 file names (e.g.
-      # `narf_drivers_nvme.ko`), so they must NOT be merged into one
-      # directory: the second download would silently overwrite the
-      # first and only one arch would ship. Download each set into its
-      # own directory, then stage it into assets/ as flat
+      # `narf_drivers_nvme.ko`), and aarch64 adds a 19th (i40e, which
+      # the x86_64 release config keeps built in), so they must NOT be
+      # merged into one directory: the second download would silently
+      # overwrite the first and only one arch would ship. Download
+      # each set into its own directory, then stage it into assets/ as flat
       # `<stem>-<arch>.ko` files so the consolidated SHA256SUMS step
       # below covers them with no change.
       - uses: actions/download-artifact@v4
@@ -497,9 +503,13 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           for arch in x86_64 aarch64; do
+            case "$arch" in
+              x86_64) want=18 ;;
+              aarch64) want=19 ;;
+            esac
             files=(release-modules/"$arch"/*.ko)
-            [[ ${#files[@]} -eq 18 ]] || {
-              echo "expected 18 .ko files in release-modules-$arch, found ${#files[@]}" >&2
+            [[ ${#files[@]} -eq $want ]] || {
+              echo "expected $want .ko files in release-modules-$arch, found ${#files[@]}" >&2
               exit 1
             }
             for f in "${files[@]}"; do
@@ -513,8 +523,8 @@ jobs:
             done
           done
           staged=(assets/*.ko)
-          [[ ${#staged[@]} -eq 36 ]] || {
-            echo "expected 36 staged .ko assets (18 per arch), found ${#staged[@]}" >&2
+          [[ ${#staged[@]} -eq 37 ]] || {
+            echo "expected 37 staged .ko assets (18 x86_64 + 19 aarch64), found ${#staged[@]}" >&2
             exit 1
           }
       - name: Write consolidated package checksums
