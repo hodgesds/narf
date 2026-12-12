@@ -163,12 +163,8 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
             return;
         }
     };
-    // dup_mmap leaves VM_DONTCOPY VMAs out of the child (a dup failure there
-    // is ENOMEM too); the child is not yet runnable.
-    if crate::mapped_file::finish_fork_address_space(&child_as).is_err() {
-        ctx.set_return(errno_ret(ENOMEM));
-        return;
-    }
+    // dup_mmap leaves VM_DONTCOPY VMAs out of the child: `clone_for_fork`
+    // did not copy them, nor its fork hook their owners.
     // LAZY child materialize (Linux-style demand fork): do NOT eagerly install a
     // leaf PTE for every inherited base page. Each base page the child actually
     // touches demand-faults through `claim_demand_page`'s already-backed path,
@@ -280,12 +276,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // `notify_task_exited` passes `this.process.pid.raw()` (ProcessId), so the
     // key here must be ProcessId, not TaskId.
     parent_of_set(child_pid.raw(), parent_pid);
-    // The child's mm carries COPIES of the parent's mbind range policies,
-    // the way `dup_mmap` calls `vma_dup_policy` for every duplicated VMA.
-    crate::handlers::fork_address_space_mbind_ranges(
-        parent_as.identity(),
-        child_as.identity(),
-    );
+    // The child's mm got COPIES of the parent's mbind range policies from
+    // memory's fork hook, the way `dup_mmap` calls `vma_dup_policy` for every
+    // VMA it duplicates.
     let proc = crate::UserProcess {
         pid: child_pid,
         address_space: child_as.clone(),

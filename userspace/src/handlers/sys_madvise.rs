@@ -11,10 +11,16 @@ const MADV_SEQUENTIAL: i32 = 2;
 const MADV_WILLNEED: i32 = 3;
 const MADV_DONTNEED: i32 = 4;
 const MADV_FREE: i32 = 8;
+const MADV_DONTFORK: i32 = 10;
+const MADV_DOFORK: i32 = 11;
 const MADV_MERGEABLE: i32 = 12;
 const MADV_UNMERGEABLE: i32 = 13;
 const MADV_HUGEPAGE: i32 = 14;
 const MADV_NOHUGEPAGE: i32 = 15;
+const MADV_DONTDUMP: i32 = 16;
+const MADV_DODUMP: i32 = 17;
+const MADV_WIPEONFORK: i32 = 18;
+const MADV_KEEPONFORK: i32 = 19;
 const MADV_COLD: i32 = 20;
 const MADV_PAGEOUT: i32 = 21;
 const MADV_POPULATE_READ: i32 = 22;
@@ -104,12 +110,17 @@ pub(crate) fn madvise_should_skip(
             | MADV_POPULATE_WRITE
             | MADV_GUARD_INSTALL
             | MADV_GUARD_REMOVE
+            | MADV_DONTFORK
+            | MADV_DOFORK
+            | MADV_WIPEONFORK
+            | MADV_KEEPONFORK
+            | MADV_DONTDUMP
+            | MADV_DODUMP
     );
-    // DONTFORK/DOFORK, WIPEONFORK/KEEPONFORK, DONTDUMP/DODUMP,
-    // REMOVE, COLLAPSE, and unknown values have observable
-    // semantics beyond a hint. Fail explicitly until those state machines
-    // exist. LINUX-GAP: Linux accepts the named ones; only a genuinely
-    // unknown `advice` is EINVAL there.
+    // REMOVE, COLLAPSE, and unknown values have observable semantics beyond
+    // a hint. Fail explicitly until those state machines exist. LINUX-GAP:
+    // Linux accepts the named ones; only a genuinely unknown `advice` is
+    // EINVAL there.
     if !accepted {
         return Err(EINVAL);
     }
@@ -222,6 +233,52 @@ pub(crate) fn do_madvise(
             }
         }
         MADV_GUARD_REMOVE => as_ref.madvise_guard_remove(base, len).map_err(walk_errno),
+        // `madvise_update_vma` behaviours that set or clear `VM_DONTCOPY`,
+        // `VM_WIPEONFORK` or `VM_DONTDUMP` of every VMA in the range, split
+        // where the flag changes; `madvise_vma_behavior` refuses some VMAs
+        // (EINVAL). Fork and core dumps read the flags. `MADV_DONTFORK` and
+        // `MADV_WIPEONFORK` are discards to `can_madvise_modify` (a child
+        // would not get the contents), so a sealed read-only anonymous
+        // mapping ends them with EPERM, as for `MADV_DONTNEED`. A split
+        // without memory is EAGAIN.
+        MADV_DONTFORK | MADV_DOFORK | MADV_WIPEONFORK | MADV_KEEPONFORK | MADV_DONTDUMP
+        | MADV_DODUMP => {
+            use narf_memory::VmaFlagAdvice;
+            let flag_advice = match advice {
+                MADV_DONTFORK => VmaFlagAdvice::DontFork,
+                MADV_DOFORK => VmaFlagAdvice::DoFork,
+                MADV_WIPEONFORK => VmaFlagAdvice::WipeOnFork,
+                MADV_KEEPONFORK => VmaFlagAdvice::KeepOnFork,
+                MADV_DONTDUMP => VmaFlagAdvice::DontDump,
+                _ => VmaFlagAdvice::DoDump,
+            };
+            let stop = if matches!(advice, MADV_DONTFORK | MADV_WIPEONFORK) {
+                sealed_stop(as_ref, start, end)
+            } else {
+                end
+            };
+            let id = as_ref.identity();
+            // The mappings whose driver refuses a split, held in place from
+            // the check to the change.
+            let result = crate::mapped_file::with_unsplittable_lock(id, || {
+                let unsplittable: alloc::vec::Vec<(u64, u64)> =
+                    crate::mapped_file::unsplittable_cuts(id, start, stop)
+                        .into_iter()
+                        .flatten()
+                        .map(|cut| (cut.base, cut.base.saturating_add(cut.len)))
+                        .collect();
+                as_ref.madvise_vma_flags(base, stop - start, flag_advice, &unsplittable)
+            })
+            .map_err(|error| match error {
+                AddressSpaceError::AlignmentMismatch | AddressSpaceError::OutOfRange => EINVAL,
+                AddressSpaceError::AllocationFailed => EAGAIN,
+                _ => ENOMEM,
+            });
+            match result {
+                Ok(()) | Err(ENOMEM) if stop < end => Err(EPERM),
+                result => result,
+            }
+        }
         // `madvise_cold` / `madvise_pageout`: age, or reclaim now, the pages
         // that only this process maps. A locked, device (`VM_PFNMAP`, a perf
         // ring) or hugetlb mapping ends the walk with EINVAL (`can_madv_lru_vma`).

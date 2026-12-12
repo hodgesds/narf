@@ -568,9 +568,11 @@ struct MappingOwner {
     /// moves keep it.
     pfn: Option<narf_filesystem::PrivatePfnMap>,
     /// The driver's `vm_flags` and `may_split` refusal
-    /// (`FileOps::mmap_vm_flags`, perf rings): `VM_DONTCOPY` leaves the
-    /// mapping out of a fork child ([`fork_address_space`]), `VM_DONTDUMP`
-    /// out of a core dump ([`dont_dump_ranges`]), `VM_DONTEXPAND` refuses
+    /// (`FileOps::mmap_vm_flags`, perf rings): `VM_DONTCOPY` and
+    /// `VM_DONTDUMP` are the region's flags from the mmap on
+    /// (`RegionPerms::DONTCOPY`, `RegionPerms::DONTDUMP`, which fork, core
+    /// dumps and smaps read; [`fork_address_space`], [`dont_dump_ranges`]),
+    /// `VM_DONTEXPAND` refuses
     /// `mremap` growth and `MREMAP_DONTUNMAP` ([`dont_expand_at`]), and
     /// `no_split` refuses every operation that would cut the row
     /// ([`split_refused`]). `VM_IO | VM_PFNMAP` refuse `get_user_pages`
@@ -910,8 +912,6 @@ pub(crate) fn drop_address_space(address_space_id: u64) {
     drop(retired);
     // The space's recorded batches die with it (#737 step 2).
     drop_advice_records(address_space_id);
-    // A fork child dropped before `finish_fork_address_space` ran.
-    let _ = FORK_DONT_COPY.lock().remove(&address_space_id);
 }
 
 /// Device page restrictions survive fd close and VMA splitting. Resolve the
@@ -4776,27 +4776,35 @@ fn punch_locked(owners: &mut Vec<MappingOwner>, base: u64, len: u64) {
     }
 }
 
-pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
+/// Give a fork child the owner rows of the VMAs it got: every row of the
+/// parent's but those of `dont_copy`, the `[base, end)` of the `VM_DONTCOPY`
+/// VMAs, in address order, which memory left out of the child (`dup_mmap`
+/// clears them from the child's tree and opens none of them). A row only
+/// partly in one keeps the rest.
+pub(crate) fn fork_address_space(parent_id: u64, child_id: u64, dont_copy: &[(u64, u64)]) {
     if parent_id == child_id {
         return;
     }
     let Some(parent_bucket) = existing_mapping_owners(parent_id) else {
         return;
     };
-    let mut skipped = Vec::new();
-    let inherited: Vec<_> = parent_bucket
+    // `dont_copy` is sorted and its spans do not overlap; adjacent ones are
+    // one run here, so that a row over two of them is seen to be covered.
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for &(start, end) in dont_copy {
+        match runs.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => runs.push((start, end)),
+        }
+    }
+    let covered = |base: u64, len: u64| {
+        runs.iter()
+            .any(|&(start, end)| start <= base && base.saturating_add(len) <= end)
+    };
+    let mut inherited: Vec<_> = parent_bucket
         .lock()
         .iter()
-        .filter(|mapping| {
-            // mm/mmap.c::dup_mmap: a VM_DONTCOPY VMA is cleared from the
-            // child's tree and never duplicated. Its range is removed from
-            // the child's region copy by `finish_fork_address_space`.
-            let dont_copy = mapping.vm_flags.dont_copy;
-            if dont_copy {
-                skipped.push((mapping.base, mapping.len));
-            }
-            !dont_copy
-        })
+        .filter(|mapping| !covered(mapping.base, mapping.len))
         .map(|mapping| MappingOwner {
             mapper: mapping.mapper.for_space(child_id),
             base: mapping.base,
@@ -4813,53 +4821,16 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             writeback: mapping.writeback.clone(),
         })
         .collect();
+    // A row that a `VM_DONTCOPY` VMA covers part of: the child's has the
+    // rest.
+    for &(start, end) in &runs {
+        punch_locked(&mut inherited, start, end - start);
+    }
     mapping_owners(child_id).lock().extend(inherited);
     // Recorded batches are NOT inherited (#737 step 2): clear any the
     // child somehow already holds, so a parent's advise can never
     // install pages in the child's space.
     drop_advice_records(child_id);
-    if !skipped.is_empty() {
-        FORK_DONT_COPY.lock().insert(child_id, skipped);
-    }
-}
-
-/// The `VM_DONTCOPY` mappings of an address space, which a fork child does
-/// not get, nor their VMA policies (`dup_mmap` skips the VMA before
-/// `vma_dup_policy`).
-pub(crate) fn dont_copy_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
-    existing_mapping_owners(address_space_id).map_or_else(Vec::new, |bucket| {
-        bucket
-            .lock()
-            .iter()
-            .filter(|mapping| mapping.vm_flags.dont_copy)
-            .map(|mapping| (mapping.base, mapping.len))
-            .collect()
-    })
-}
-
-/// `VM_DONTCOPY` ranges a fork child's region copy still holds, keyed by the
-/// child's address-space identity. Memory's fork snapshot copies every
-/// region; [`fork_address_space`] (run from its fork hook while the child is
-/// unpublished) withholds their owners and records the ranges here.
-static FORK_DONT_COPY: IrqSafeSpinLock<BTreeMap<u64, Vec<(u64, u64)>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
-
-/// Complete a fork's address-space copy before the child can run: remove
-/// every `VM_DONTCOPY` region its owner row was withheld for, as
-/// `dup_mmap`'s `vma_iter_clear_gfp` does. The regions are borrowed device
-/// frames (`RegionPerms::SHARED`), so the punch frees nothing and the child,
-/// never scheduled yet, has no leaf to invalidate. Every `clone_for_fork`
-/// caller that publishes a child must call this; failure refuses the fork.
-pub(crate) fn finish_fork_address_space(
-    child: &narf_memory::AddressSpace,
-) -> Result<(), AddressSpaceError> {
-    let Some(ranges) = FORK_DONT_COPY.lock().remove(&child.identity()) else {
-        return Ok(());
-    };
-    for (base, len) in ranges {
-        child.punch_fixed(narf_memory::VirtAddr::new(base), len)?;
-    }
-    Ok(())
 }
 
 /// Whether the owner row covering `va` is a private PFN mapping. `mremap`
@@ -5513,12 +5484,12 @@ mod tests {
         // CLONE_VM creates another process identity but not another mm/VMA.
         // Treating that as fork used to duplicate PID-keyed rows and let one
         // sibling's MAP_FIXED/unmap leave the other's stale row behind.
-        fork_address_space(PARENT, PARENT);
+        fork_address_space(PARENT, PARENT, &[]);
         if owner_count(PARENT) != 1 {
             return TestResult::Fail("CLONE_VM duplicated an address-space owner");
         }
 
-        fork_address_space(PARENT, CHILD);
+        fork_address_space(PARENT, CHILD, &[]);
         if owner_count(CHILD) != 1 {
             return TestResult::Fail("fork did not inherit the mapping owner");
         }

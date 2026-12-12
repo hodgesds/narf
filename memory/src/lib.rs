@@ -112,7 +112,7 @@ pub use address_space::{
     FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
     MemSizeStats, MmUser, MmapPlacement, MremapLimits, NumaRegionSnapshot, PageAccess, PageView,
     Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
-    StackGrowthLimits, ZapOutcome,
+    StackGrowthLimits, VmaFlagAdvice, ZapOutcome,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 pub use region_backing::PageMarks;

@@ -10460,12 +10460,19 @@ fn mbind_scope() -> u64 {
 /// `CLONE_VM` does not come through here: it shares the parent's address
 /// space outright (`kernel/fork.c:1579`), so it shares the ranges already,
 /// which is exactly why they are keyed by address space rather than task.
-pub(crate) fn fork_address_space_mbind_ranges(parent_id: u64, child_id: u64) {
+///
+/// Memory's fork hook calls this while the parent's VMA transaction, which
+/// `mbind` changes the ranges under, is held. `dont_copy` are the
+/// `[base, end)` of the VMAs the child did not get (`VM_DONTCOPY`): `dup_mmap`
+/// skips them before `vma_dup_policy`, so their policies stay behind.
+pub(crate) fn fork_address_space_mbind_ranges(
+    parent_id: u64,
+    child_id: u64,
+    dont_copy: &[(u64, u64)],
+) {
     if parent_id == child_id || !custom_mempolicy_possible() {
         return;
     }
-    // `dup_mmap` duplicates no `VM_DONTCOPY` VMA, so no policy of one.
-    let dont_copy = crate::mapped_file::dont_copy_ranges(parent_id);
     let mut table = MBIND_TABLE.lock();
     let Some(map) = table.as_mut() else {
         return;
@@ -10473,8 +10480,8 @@ pub(crate) fn fork_address_space_mbind_ranges(parent_id: u64, child_id: u64) {
     let Some(mut inherited) = map.get(&parent_id).cloned() else {
         return;
     };
-    for (base, len) in dont_copy {
-        mbind_remove_range(&mut inherited, base, base.saturating_add(len));
+    for &(start, end) in dont_copy {
+        mbind_remove_range(&mut inherited, start, end);
     }
     map.insert(child_id, inherited);
 }
@@ -13488,11 +13495,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                 return;
             }
         };
-        // dup_mmap leaves VM_DONTCOPY VMAs out of the child.
-        if crate::mapped_file::finish_fork_address_space(&dup).is_err() {
-            ctx.set_return(errno_ret(ENOMEM));
-            return;
-        }
+        // dup_mmap leaves VM_DONTCOPY VMAs out of the child: `clone_for_fork`
+        // did not copy them.
         // Leave ordinary child leaves uninstalled, matching `sys_fork`'s lazy
         // COW path. The first child access demand-faults the already-retained
         // `Region::phys` frame as read-only and a later write splits it. This is
@@ -13833,15 +13837,10 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     if flags & CLONE_VFORK != 0 {
         vfork_wait_register(child_visible_pid, parent_pid);
     }
-    // Publish the remaining per-mm compatibility state before the child
-    // becomes runnable. File/device VMA owners were already cloned atomically
-    // by memory's fork hook while the parent VMA transaction was held.
-    if !share_vm {
-        // A child with its OWN mm carries copies of the parent's mbind range
-        // policies (`dup_mmap` -> `vma_dup_policy`). A CLONE_VM child shares
-        // the address space, and therefore the ranges, already.
-        fork_address_space_mbind_ranges(parent_as.identity(), child_as.identity());
-    }
+    // File/device VMA owners, and the mbind range policies of a child with
+    // its OWN mm (`dup_mmap` -> `vma_dup_policy`), were already cloned
+    // atomically by memory's fork hook while the parent VMA transaction was
+    // held. A CLONE_VM child shares the address space, and so the ranges.
 
     // CLONE_PIDFD: mint the shared exit-state BEFORE the child is spawned.
     // `pidfd::notify_exit` only flips entries that already exist in the
@@ -21626,11 +21625,10 @@ fn shm_fork_process(
         return;
     }
 
-    let inherited = {
+    let parent_attachments: alloc::vec::Vec<_> = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
-        let inherited: alloc::vec::Vec<_> = map
-            .as_slice(parent_key)
+        map.as_slice(parent_key)
             .iter()
             .flat_map(|((_, base), entries)| {
                 entries
@@ -21639,7 +21637,22 @@ fn shm_fork_process(
                     .map(|entry| (*base, entry))
                     .collect::<alloc::vec::Vec<_>>()
             })
-            .collect();
+            .collect()
+    };
+    // `dup_mmap` opens (`shm_open`) only the VMAs the child got, so none that
+    // `VM_DONTCOPY` kept out: the child's attachment is the part of the
+    // parent's it maps, and one it maps nothing of is no attachment. The
+    // mapping transaction held above keeps the parent's attachments as read.
+    let inherited: alloc::vec::Vec<_> = parent_attachments
+        .into_iter()
+        .filter_map(|(base, mut entry)| {
+            entry.fragments = shm_fragments_mapped(child_as, &entry.fragments);
+            (!entry.fragments.is_empty()).then_some((base, entry))
+        })
+        .collect();
+    {
+        let mut attachments = SHM_ATTACHMENTS.lock();
+        let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
         for (base, entry) in &inherited {
             if map
                 .try_push((child_key, *base), entry.clone())
@@ -21648,8 +21661,7 @@ fn shm_fork_process(
                 panic!("could not reserve inherited SysV attachment registry entry");
             }
         }
-        inherited
-    };
+    }
     let mut segments = SHM_SEGMENTS.lock();
     let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
     for (_, attachment) in inherited {
@@ -21657,6 +21669,21 @@ fn shm_fork_process(
             seg.nattch = seg.nattch.saturating_add(1);
         }
     }
+}
+
+/// The parts of `fragments`, `(base, len)` in address order, that `space`
+/// maps.
+fn shm_fragments_mapped(space: &AddressSpace, fragments: &[(u64, u64)]) -> alloc::vec::Vec<(u64, u64)> {
+    let mut mapped = alloc::vec::Vec::new();
+    for &(base, len) in fragments {
+        let end = base.saturating_add(len);
+        let mut cursor = base;
+        while let Some((start, stop)) = space.next_mapped_span(cursor, end) {
+            mapped.push((start, stop - start));
+            cursor = stop;
+        }
+    }
+    mapped
 }
 
 /// Process-exit half of Linux `exit_shm`: only the final process sharing an

@@ -49,6 +49,10 @@ mod shared_relocation;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[path = "swap_vm.rs"]
 mod swap_vm;
+#[path = "vma_flags.rs"]
+mod vma_flags;
+#[path = "vma_flags_tests.rs"]
+mod vma_flags_tests;
 use crate::region_backing::{PageMarks, RegionBacking};
 pub use device_revoke::{
     install_refault_wait, is_revoked as is_device_frame_revoked, revoke_device_frames,
@@ -65,6 +69,7 @@ pub(crate) use shared_relocation::{
     __shared_alias_census, __test_fail_shared_revocation_prepare_at,
 };
 pub use shared_relocation::{migrate_shared_frame, with_revoked_shared_frames};
+pub use vma_flags::VmaFlagAdvice;
 
 /// Serializes creation and replacement of externally-owned shared aliases.
 ///
@@ -97,7 +102,9 @@ static SHARED_FRAME_HOOKS: IrqSafeSpinLock<Option<SharedFrameHooks>> = IrqSafeSp
 type AddressSpaceDropHook = fn(u64);
 static ADDRESS_SPACE_DROP_HOOK: IrqSafeSpinLock<Option<AddressSpaceDropHook>> =
     IrqSafeSpinLock::new(None);
-type AddressSpaceForkHook = fn(u64, u64);
+/// Parent identity, child identity, and the `[base, end)` of every VMA that
+/// `VM_DONTCOPY` kept out of the child, in address order.
+type AddressSpaceForkHook = fn(u64, u64, &[(u64, u64)]);
 static ADDRESS_SPACE_FORK_HOOK: IrqSafeSpinLock<Option<AddressSpaceForkHook>> =
     IrqSafeSpinLock::new(None);
 /// Monotonic address-space incarnation allocator. Zero remains the lazy,
@@ -300,7 +307,9 @@ pub fn install_address_space_drop_hook(hook: AddressSpaceDropHook) {
 }
 
 /// Install the callback which clones upper-layer VMA ownership into a fork
-/// child while the parent's VMA transaction still excludes mutation.
+/// child while the parent's VMA transaction still excludes mutation. It is
+/// told which VMAs the child did not get (`VM_DONTCOPY`), whose owners it must
+/// not clone either.
 pub fn install_address_space_fork_hook(hook: AddressSpaceForkHook) {
     *ADDRESS_SPACE_FORK_HOOK.lock() = Some(hook);
 }
@@ -549,6 +558,24 @@ impl RegionPerms {
     pub const EXEC: RegionPerms = RegionPerms(1 << 0);
     pub const WRITE: RegionPerms = RegionPerms(1 << 1);
     pub const READ: RegionPerms = RegionPerms(1 << 2);
+
+    /// `VM_DONTCOPY`: a fork child does not get the mapping (`dup_mmap`).
+    /// `madvise(MADV_DONTFORK)` sets it and `MADV_DOFORK` clears it; a driver's
+    /// mapping comes with it when its `mmap` sets it (`FileOps::mmap_vm_flags`).
+    /// Bits 3 to 5 lie outside the prot bits and are preserved by VMA splits,
+    /// mprotect and mremap like the other internal flags.
+    pub const DONTCOPY: RegionPerms = RegionPerms(1 << 3);
+
+    /// `VM_WIPEONFORK`: a fork child gets the mapping without its pages, so
+    /// that it reads zeroes (`dup_mmap` runs no `copy_page_range` for it).
+    /// `madvise(MADV_WIPEONFORK)` sets it on private anonymous memory only.
+    /// The child's mapping keeps it.
+    pub const WIPEONFORK: RegionPerms = RegionPerms(1 << 4);
+
+    /// `VM_DONTDUMP`: a core dump leaves the mapping's contents out
+    /// (`vma_dump_size`). `madvise(MADV_DONTDUMP)` sets it, `MADV_DODUMP`
+    /// clears it, and a driver's mapping comes with it when its `mmap` sets it.
+    pub const DONTDUMP: RegionPerms = RegionPerms(1 << 5);
 
     /// Internal flag: this region is `mlock`'d and a future swap /
     /// page-reclaim pass must leave it alone. Plain `mlock` eagerly backs
@@ -15126,6 +15153,33 @@ impl AddressSpace {
         };
 
         for region in parent.iter() {
+            // `dup_mmap`: a `VM_DONTCOPY` VMA is left out of the child.
+            if region.perms.contains(RegionPerms::DONTCOPY) {
+                continue;
+            }
+            // `VM_WIPEONFORK` gets a clean slate in the child: the VMA, and
+            // none of its pages (no `copy_page_range`).
+            if region.perms.contains(RegionPerms::WIPEONFORK) {
+                if reserve_per_region && child_regions.try_reserve_nodes(1).is_err() {
+                    return Err(AddressSpaceError::AllocationFailed);
+                }
+                let mut phys = RegionBacking::new();
+                phys.resize(region.phys.len(), PhysAddr::new(0));
+                let mut perms = region.perms;
+                perms.0 &= !(RegionPerms::LOCKED.0 | RegionPerms::LOCK_ONFAULT.0);
+                let child_region = Region {
+                    base: region.base,
+                    len: region.len,
+                    perms,
+                    phys,
+                };
+                if reserve_per_region {
+                    assert!(child_regions.insert_reserved(child_region).is_none());
+                } else {
+                    child_regions.push_sorted_reserved(child_region);
+                }
+                continue;
+            }
             let mut phys = match region.phys.try_clone() {
                 Ok(phys) => phys,
                 Err(_) => {
@@ -15318,7 +15372,10 @@ impl AddressSpace {
             .try_reserve_exact(parent.swap_pages.len())
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
         for &va in &parent.swap_pages {
-            if child.containing(va).is_some() {
+            if child
+                .containing(va)
+                .is_some_and(|region| !region.perms.contains(RegionPerms::WIPEONFORK))
+            {
                 pages.push(VirtAddr::new(va));
             }
         }
@@ -16128,6 +16185,7 @@ impl AddressSpace {
         // Build the child's regions directly from the parent's, in one
         // fused retain/write-protect/publish pass — no intermediate
         // whole-address-space snapshot or side frame vector.
+        let dont_copy;
         {
             let mut g = self.regions.lock();
             g.for_each_mut(|r| {
@@ -16141,6 +16199,13 @@ impl AddressSpace {
                 // and stripping WRITE would silently fault the writer
                 // into a private copy that never reaches the device.
                 if r.perms.contains(RegionPerms::SHARED) {
+                    return;
+                }
+                // `VM_DONTCOPY` and `VM_WIPEONFORK` regions share no page with
+                // the child.
+                if r.perms.contains(RegionPerms::DONTCOPY)
+                    || r.perms.contains(RegionPerms::WIPEONFORK)
+                {
                     return;
                 }
                 // Private region: bump the COW refcount on every backing
@@ -16168,6 +16233,7 @@ impl AddressSpace {
             // failure path reserves per region so a chosen reservation can
             // fail mid-publication to prove prefix/suffix COW rollback.
             let mut child_regions = child.regions.lock();
+            dont_copy = Self::dont_copy_spans(&g, &parent_huge)?;
             if !fork_child_reserve_failure_injected {
                 child_regions.try_reserve_nodes(g.len())?;
             }
@@ -16185,9 +16251,13 @@ impl AddressSpace {
             // SAFETY: as above; the child's root is nobody's yet.
             unsafe { self.fork_swap_into(&mut g, child.root, &mut child_regions) }?;
             // `copy_page_range` copies guard PTE markers into the child. Only
-            // markers inside a region the child actually received carry over.
+            // markers inside a region the child actually received carry over,
+            // and none of a `VM_WIPEONFORK` one, which it does not copy.
             for &page in &g.guard_pages {
-                if child_regions.containing(page).is_some() {
+                if child_regions
+                    .containing(page)
+                    .is_some_and(|region| !region.perms.contains(RegionPerms::WIPEONFORK))
+                {
                     child_regions.guard_pages.insert(page);
                 }
             }
@@ -16207,7 +16277,7 @@ impl AddressSpace {
         // without the global hook lock or the IRQ-safe shared-owner shard.
         let fork_hook = *ADDRESS_SPACE_FORK_HOOK.lock();
         if let Some(fork_hook) = fork_hook {
-            fork_hook(self.identity(), child.identity());
+            fork_hook(self.identity(), child.identity(), &dont_copy);
         }
         child.protection_keys.copy_from(&self.protection_keys);
         drop(vma_guard);
@@ -16224,6 +16294,10 @@ impl AddressSpace {
         // from the fork. Alias the frames and take a reference to each, so the
         // first address space to exit releases rather than frees them.
         for region in &parent_huge {
+            // `dup_mmap` leaves a `VM_DONTCOPY` VMA out.
+            if region.perms.contains(RegionPerms::DONTCOPY) {
+                continue;
+            }
             if region.perms.contains(RegionPerms::SHARED) {
                 for frame in &region.frames {
                     crate::hugepage::retain_hugepage(*frame);

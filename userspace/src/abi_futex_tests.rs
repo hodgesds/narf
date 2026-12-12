@@ -316,7 +316,7 @@ fn smoke_abi_futex_shared_anon_follows_fork_not_va() -> TestResult {
             // mapping, its shared-op `get_futex_key` cannot resolve the
             // object, and the wake below misses for a harness-modelling
             // reason, not the semantics this test pins (#733).
-            crate::mapped_file::fork_address_space(parent.identity(), child.identity());
+            crate::mapped_file::fork_address_space(parent.identity(), child.identity(), &[]);
             let hits = queue(false, VA + 4, MATCH_ANY, TID)?;
             switch_to(&stranger);
             mmap(VA, 4096, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, u64::MAX)?;

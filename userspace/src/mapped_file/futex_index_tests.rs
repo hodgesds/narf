@@ -143,7 +143,7 @@ fn smoke_futex_key_split_reuse_fork_and_alias() -> TestResult {
         None,
     );
     let _ = shared_futex_key_at(PARENT, 0x2004);
-    fork_address_space(PARENT, CHILD);
+    fork_address_space(PARENT, CHILD, &[]);
     let _ = shared_futex_key_at(CHILD, 0x2004);
     punch(PARENT, 0x2000, 0x1000);
     if shared_futex_key_at(PARENT, 0x2004).is_some()
