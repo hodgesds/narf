@@ -19,7 +19,16 @@ backend, so the datapath + publication smoke runs under QEMU; the
 smoke skips when no vmxnet3 device is present.
 
 Dual-build: the built-in build compiles the real driver; the `.ko`
-build registers through the `narf_register_pci_driver` KSYMTAB export
-and is registration-only until the device datapath ABI lands.
+build (`--no-default-features --features module`) carries its own
+datapath in `src/module_probe.rs` over the device KABI
+(`drivers/net/module_platform.rs`), reusing `regs.rs` and `shared.rs`.
+It brings up one TX/RX queue pair (RX ring 1 only, copy mode, MTU
+1500, no offloads), uses one MSI-X vector with a 100-ms watchdog or
+falls back to the budgeted poller, publishes through
+`network::publish`, and resets the device on TQERR/RQERR events. The
+facade feature `narf-drivers-net/vmxnet3-module-only` keeps the
+built-in driver from claiming the device so an early-loaded
+`vmxnet3.ko` owns it. Host tests:
+`cargo test -p narf-drivers-net-vmxnet3 --no-default-features --features module`.
 
 - Spec: [drivers/net specification](../specification/spec.md)

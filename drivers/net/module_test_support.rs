@@ -4,7 +4,8 @@
 
 //! Host KABI/device model for the *compiled module* paths. Bus addresses are
 //! deliberately unrelated to CPU pointers. Register layouts are checked
-//! against Linux r8169_main.c / mlx4 (not driver encoder round trips).
+//! against Linux r8169_main.c / mlx4 / vmxnet3_defs.h (not driver encoder
+//! round trips).
 #![allow(dead_code)]
 extern crate std;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -100,6 +101,18 @@ pub struct Model {
     pub mlx4_vep_steering: u8,
     pub mlx4_hash_collision: bool,
     pub mlx4_groups: BTreeMap<u32, Vec<u8>>,
+    /// vmxnet3: every MMIO write as (BAR handle, offset, value), in order.
+    pub vmx_writes: Vec<(u64, u64, u32)>,
+    /// vmxnet3: `GET_LINK` reply (bit 0 carrier, bits 31:16 Mbps).
+    pub vmx_link: u32,
+    pub vmx_active: bool,
+    pub vmx_activations: usize,
+    pub vmx_fail_activate: bool,
+    /// vmxnet3 device-side ring cursors: (index, generation).
+    pub vmx_tx: (usize, u32),
+    pub vmx_tx_comp: (usize, u32),
+    pub vmx_rx: (usize, u32),
+    pub vmx_rx_comp: (usize, u32),
 }
 impl Model {
     pub fn reg(&self, bar: u64, off: u64) -> u32 {
@@ -141,6 +154,205 @@ impl Model {
         self.catas_words = 2;
         self.mlx4_vep_steering = 6;
         self.mlx4_hash_collision = true;
+    }
+    /// vmxnet3 with BAR0 (PT) at handle 1 and BAR1 (VD) at handle 2.
+    pub fn setup_vmxnet3(&mut self) {
+        self.vendor = 0x15ad;
+        self.device = 0x07b0;
+        self.auto_tx = true;
+        // VRRS / UVRS: revision 1 and UPT version 1 supported.
+        self.regs.insert((2, 0x00), 1);
+        self.regs.insert((2, 0x08), 1);
+        // MACL / MACH: 00:0c:29:12:34:56.
+        self.regs.insert((2, 0x28), 0x1229_0c00);
+        self.regs.insert((2, 0x30), 0x5634);
+        self.vmx_link = (10_000 << 16) | 1;
+    }
+    /// `Vmxnet3_DriverShared` bus address from DSAL/DSAH.
+    pub fn vmx_shared(&self) -> u64 {
+        u64::from(self.reg(2, 0x10)) | (u64::from(self.reg(2, 0x18)) << 32)
+    }
+    fn vmx_read64(&self, bus: u64) -> u64 {
+        // SAFETY: bus names a live model DMA allocation (ptr checks it).
+        u64::from_le(unsafe { self.ptr(bus).cast::<u64>().read_unaligned() })
+    }
+    fn vmx_read32(&self, bus: u64) -> u32 {
+        // SAFETY: bus names a live model DMA allocation (ptr checks it).
+        u32::from_le(unsafe { self.ptr(bus).cast::<u32>().read_unaligned() })
+    }
+    fn vmx_write32(&self, bus: u64, value: u32) {
+        // SAFETY: bus names a live model DMA allocation (ptr checks it).
+        unsafe { self.ptr(bus).cast::<u32>().write_unaligned(value.to_le()) }
+    }
+    /// vmxnet3_defs.h: `misc.queueDescPA` at shared + 40; each queue
+    /// descriptor is 256 bytes, TX first; `conf` starts 16 bytes in, with
+    /// the ring base addresses first and the completion ring third.
+    pub fn vmx_queue_desc(&self) -> u64 {
+        self.vmx_read64(self.vmx_shared() + 40)
+    }
+    pub fn vmx_tx_ring(&self) -> u64 {
+        self.vmx_read64(self.vmx_queue_desc() + 16)
+    }
+    pub fn vmx_tx_comp_ring(&self) -> u64 {
+        self.vmx_read64(self.vmx_queue_desc() + 32)
+    }
+    pub fn vmx_rx_ring(&self) -> u64 {
+        self.vmx_read64(self.vmx_queue_desc() + 256 + 16)
+    }
+    pub fn vmx_rx_comp_ring(&self) -> u64 {
+        self.vmx_read64(self.vmx_queue_desc() + 256 + 32)
+    }
+    /// `devRead.intrConf.intrCtrl` (shared + 108).
+    pub fn vmx_intr_ctrl(&self) -> u32 {
+        self.vmx_read32(self.vmx_shared() + 108)
+    }
+    /// Shared-area `ecr` (shared + 696).
+    pub fn vmx_ecr(&self) -> u32 {
+        self.vmx_read32(self.vmx_shared() + 696)
+    }
+    /// Post events the way the device does: OR them into the shared ECR.
+    pub fn vmx_raise(&mut self, events: u32) {
+        let ecr = self.vmx_shared() + 696;
+        let value = self.vmx_read32(ecr) | events;
+        self.vmx_write32(ecr, value);
+    }
+    /// Generation bit of every ring-1 RX descriptor (flags bit 31).
+    pub fn vmx_rx_gens(&self) -> Vec<u32> {
+        let ring = self.vmx_rx_ring();
+        (0..256)
+            .map(|slot| self.vmx_read32(ring + slot * 16 + 8) >> 31)
+            .collect()
+    }
+    /// Ring-1 descriptors the device could take now, walking from its own
+    /// cursor while the generation matches.
+    pub fn vmx_rx_available(&self) -> usize {
+        let gens = self.vmx_rx_gens();
+        let (mut slot, mut gen) = self.vmx_rx;
+        let mut count = 0;
+        while count < 256 && gens[slot] == gen {
+            count += 1;
+            slot += 1;
+            if slot == 256 {
+                slot = 0;
+                gen ^= 1;
+            }
+        }
+        count
+    }
+    fn vmx_advance(cursor: &mut (usize, u32)) {
+        cursor.0 += 1;
+        if cursor.0 == 256 {
+            cursor.0 = 0;
+            cursor.1 ^= 1;
+        }
+    }
+    /// The device side of ring 1: take the next descriptor if the driver
+    /// armed it, fill its buffer and post a single-buffer completion.
+    pub fn inject_vmx(&mut self, packet: &[u8], error: bool) -> bool {
+        if !self.vmx_active {
+            return false;
+        }
+        let desc = self.vmx_rx_ring() + self.vmx_rx.0 as u64 * 16;
+        let flags = self.vmx_read32(desc + 8);
+        if flags >> 31 != self.vmx_rx.1 {
+            return false;
+        }
+        assert_eq!((flags >> 14) & 1, 0, "ring 1 holds HEAD buffers");
+        assert!((flags & 0x3fff) as usize >= packet.len());
+        let buffer = self.vmx_read64(desc);
+        // SAFETY: the driver armed this live model DMA buffer for the device.
+        unsafe {
+            core::ptr::copy_nonoverlapping(packet.as_ptr(), self.ptr(buffer), packet.len());
+        }
+        let comp = self.vmx_rx_comp_ring() + self.vmx_rx_comp.0 as u64 * 16;
+        // rxdIdx, eop (14), sop (15), rqID 0; len and err (14); gen last.
+        self.vmx_write32(comp, self.vmx_rx.0 as u32 | (1 << 14) | (1 << 15));
+        self.vmx_write32(comp + 4, 0);
+        self.vmx_write32(comp + 8, packet.len() as u32 | (u32::from(error) << 14));
+        self.vmx_write32(comp + 12, self.vmx_rx_comp.1 << 31);
+        Self::vmx_advance(&mut self.vmx_rx);
+        Self::vmx_advance(&mut self.vmx_rx_comp);
+        true
+    }
+    /// The device side of the TX ring: send every descriptor the driver
+    /// handed over and post its completion.
+    pub fn complete_vmx_tx(&mut self) {
+        if !self.vmx_active {
+            return;
+        }
+        let (ring, comp_ring) = (self.vmx_tx_ring(), self.vmx_tx_comp_ring());
+        for _ in 0..256 {
+            let desc = ring + self.vmx_tx.0 as u64 * 16;
+            let dword2 = self.vmx_read32(desc + 8);
+            if (dword2 >> 14) & 1 != self.vmx_tx.1 {
+                break;
+            }
+            let dword3 = self.vmx_read32(desc + 12);
+            assert_eq!(dword3 & (3 << 12), 3 << 12, "EOP and CQ requested");
+            let buffer = self.vmx_read64(desc);
+            // SAFETY: the driver handed this live model DMA buffer over.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(self.ptr(buffer), (dword2 & 0x3fff) as usize)
+            }
+            .to_vec();
+            self.sent.push(bytes);
+            let comp = comp_ring + self.vmx_tx_comp.0 as u64 * 16;
+            self.vmx_write32(comp, self.vmx_tx.0 as u32);
+            self.vmx_write32(comp + 4, 0);
+            self.vmx_write32(comp + 8, 0);
+            self.vmx_write32(comp + 12, self.vmx_tx_comp.1 << 31);
+            Self::vmx_advance(&mut self.vmx_tx);
+            Self::vmx_advance(&mut self.vmx_tx_comp);
+        }
+    }
+    fn vmxnet3_write(&mut self, bar: u64, off: u64, value: u32) {
+        match (bar, off) {
+            (2, 0x20) => {
+                let result = match value {
+                    // ACTIVATE_DEV: the device validates the shared area and
+                    // starts every ring at index 0, VMXNET3_INIT_GEN.
+                    0xcafe_0000 => {
+                        let ok = !self.vmx_fail_activate
+                            && self.vmx_shared() != 0
+                            && self.vmx_read32(self.vmx_shared()) == 0xbabe_fee1
+                            && self.vmx_read32(self.vmx_shared() + 52) == 512;
+                        if ok {
+                            self.vmx_active = true;
+                            self.vmx_activations += 1;
+                            self.vmx_tx = (0, 1);
+                            self.vmx_tx_comp = (0, 1);
+                            self.vmx_rx = (0, 1);
+                            self.vmx_rx_comp = (0, 1);
+                        }
+                        u32::from(!ok)
+                    }
+                    // QUIESCE_DEV / RESET_DEV.
+                    0xcafe_0001 | 0xcafe_0002 => {
+                        self.vmx_active = false;
+                        0
+                    }
+                    // GET_QUEUE_STATUS: report the TX queue stopped.
+                    0xf00d_0000 => {
+                        let txq = self.vmx_queue_desc();
+                        self.vmx_write32(txq + 80, 1);
+                        self.vmx_write32(txq + 84, 0x42);
+                        0
+                    }
+                    0xf00d_0002 => self.vmx_link,
+                    _ => u32::MAX,
+                };
+                self.regs.insert((2, 0x20), result);
+            }
+            // ECR: acknowledged events leave the shared ECR.
+            (2, 0x40) => {
+                let ecr = self.vmx_shared() + 696;
+                let pending = self.vmx_read32(ecr) & !value;
+                self.vmx_write32(ecr, pending);
+            }
+            // TXPROD.
+            (1, 0x600) if self.auto_tx => self.complete_vmx_tx(),
+            _ => {}
+        }
     }
     fn mlx4_translation(&mut self, offset: u64) -> u64 {
         let virt = self.mtt_base + offset;
@@ -624,6 +836,9 @@ fn write(bar: u64, off: u64, value: u32, width: usize) {
         if off == 0x90 && width == 2 && value == 1 && m.auto_tx {
             m.complete_rtl(256);
         }
+    } else if m.vendor == 0x15ad {
+        m.vmx_writes.push((bar, off, value));
+        m.vmxnet3_write(bar, off, value);
     } else if bar == 1 && off == 0x80698 {
         m.hcr(value.swap_bytes());
     }

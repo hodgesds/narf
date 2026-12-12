@@ -951,7 +951,7 @@ Remainders: rtl8125/8126/8127 are still unwired (§3.2), and
 path — uncited in-tree, so it stays capped at the 9000 family
 envelope.
 
-### Wired module bring-up (RTL8125B / ConnectX-3)
+### Wired module bring-up (RTL8125B / ConnectX-3 / vmxnet3)
 
 `narf-drivers-net-realtek` and `narf-drivers-net-mlx4` expose
 `register() -> i32`; module initialization propagates errors. Both compile
@@ -1039,6 +1039,26 @@ lifetime limits. The built-in MT27500 driver has completed gateway ARP
 and bidirectional TCP on a physical port with Ethernet LSO enabled.
 Loadable-module qualification still requires cold boot, link negotiation,
 ARP/DHCP and bidirectional TCP/UDP on hardware.
+
+`narf-drivers-net-vmxnet3` also exposes `register() -> i32` and builds its
+module datapath (`module_probe.rs`) over the same platform shim, reusing
+the crate's register and shared-area layouts. Bring-up follows Linux
+`vmxnet3_probe_device` / `vmxnet3_activate_dev`: revision and UPT
+negotiation, one TX and one RX queue (ring 1 only, ring 2 unused), the
+driver-shared area published through DSAL/DSAH and ACTIVATE_DEV, then
+RXPROD and RXPROD2 written after activation. As in `vmxnet3_rq_init`,
+ring 1 is armed to size-1 and every refill keeps one slot unarmed, so the
+producer never catches the device's fill pointer. Completions must arrive
+in ring order; an out-of-order TX or RX completion schedules a full reset.
+ECR events follow `vmxnet3_process_events`: LINK re-reads `GET_LINK`, and
+TQERR/RQERR read the queue status and reset the device (quiesce, reset,
+reinitialise rings, re-activate) with host TX admissions quiesced. Device
+commands are serialised; RX cleaning is serialised between the poller and
+the synchronous RX drain. Interrupts use one MSI-X vector masked through
+IMR0 while draining, with the polled path as fallback. The facade hatch is
+`vmxnet3-module-only`. The module covers MTU 1500 copy-mode frames without
+offloads, multicast filtering or RSS; it has been exercised against the
+host device model only.
 
 ## 4. Invariants & safety properties
 
