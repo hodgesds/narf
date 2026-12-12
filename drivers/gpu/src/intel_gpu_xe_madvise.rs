@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! `DRM_IOCTL_XE_MADVISE` behind `narf.intel.svm=1`. MIT Linux 7.4-rc4
+//! `DRM_IOCTL_XE_MADVISE`. MIT Linux 7.4-rc4
 //! `xe_vm_madvise.c` (`xe_vm_madvise_ioctl`, `madvise_args_are_sane`,
 //! `madvise_preferred_mem_loc`, `madvise_atomic`, `madvise_pat_index`,
 //! `check_bo_args_are_sane`, `xe_vm_invalidate_madvise_range`), `xe_vm.c`
@@ -21,10 +21,12 @@
 //! service's `-EACCES` for `DRM_XE_ATOMIC_CPU` on a discrete device.
 //!
 //! Where NARF departs from Linux:
-//! - `DRM_XE_VMA_ATTR_PURGEABLE_STATE` is refused with EOPNOTSUPP: Xe objects
-//!   have no purgeable state or shrinker here (`xe_bo_madv_is_dontneed`), so
-//!   the DONTNEED/WILLNEED transitions and their `retained_ptr` report have
-//!   nothing to act on.
+//! - `DRM_XE_VMA_ATTR_PURGEABLE_STATE` is accepted and always reports
+//!   retained storage through `purge_state_val.retained_ptr`: Xe objects
+//!   have no shrinker here (`xe_bo_madv_is_dontneed` has no consumer), and
+//!   DONTNEED is a hint the kernel may decline, so retained=1 is truthful
+//!   and no purge is fabricated (the i915 GEM_MADVISE precedent in-tree).
+//!   `DRM_XE_QUERY_CONFIG_FLAG_HAS_PURGING_SUPPORT` stays unadvertised.
 //! - A compressed PAT index is refused, as for a mirror bind: no flat-CCS
 //!   state follows the advice. (`xe_device_is_l2_flush_optimized` needs
 //!   graphics 35; no NARF platform reaches it.)
@@ -71,6 +73,12 @@ pub(crate) enum Advice {
     },
     Atomic(u32),
     Pat(u8),
+    /// `DRM_XE_VMA_PURGEABLE_STATE_WILLNEED` (0) or `_DONTNEED` (1), and
+    /// the user pointer the retained report is written through.
+    Purgeable {
+        state: u32,
+        retained_ptr: u64,
+    },
 }
 
 /// A parsed `struct drm_xe_madvise`.
@@ -95,8 +103,7 @@ impl Madvise {
     /// (extensions 0, start 8, range 16, vm_id 24, type 28, the union at 32,
     /// reserved 48): start and range 4 KiB aligned and at least 4 KiB, then
     /// each type's fields, then `reserved` zero; EINVAL otherwise. The start
-    /// is uncanonicalized (`xe_device_uncanonicalize_addr`). A sane
-    /// PURGEABLE_STATE is EOPNOTSUPP (module notes).
+    /// is uncanonicalized (`xe_device_uncanonicalize_addr`).
     pub(crate) fn parse(wire: &[u8], platform: GtPlatform) -> Result<Self, FsError> {
         if wire.len() != 64 {
             return Err(FsError::InvalidData);
@@ -142,10 +149,15 @@ impl Madvise {
                 Ok(Advice::Pat(value as u8))
             }
             ATTR_PURGEABLE_STATE => {
+                // purge_state_val {val, pad, retained_ptr}: the qword at
+                // 40 is the retained report's user pointer, not reserved.
                 if value > PURGEABLE_STATE_DONTNEED || pad != 0 {
                     return Err(FsError::InvalidData);
                 }
-                Err(FsError::Unsupported)
+                Ok(Advice::Purgeable {
+                    state: value,
+                    retained_ptr: reserved,
+                })
             }
             _ => return Err(FsError::InvalidData),
         };
@@ -250,6 +262,9 @@ fn advise_mirrors(
             }
             Advice::Atomic(atomic) => advised.attr.atomic = atomic,
             Advice::Pat(pat) => advised.pat = pat,
+            // Purgeable state names buffer objects; a mirror VMA is
+            // unchanged advice and is skipped below.
+            Advice::Purgeable { .. } => {}
         }
         // skip_invalidation: the attribute already holds.
         if advised == vma {
@@ -314,7 +329,9 @@ pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<(), 
     let mappings_changed = match advice.advice {
         // madvise_preferred_mem_loc: "TODO: Extend attributes to bo based
         // vmas"; madvise_atomic: nothing NARF stores for a buffer VMA.
-        Advice::PreferredLoc { .. } | Advice::Atomic(_) => false,
+        // Purgeable advice retains storage (module notes), so no mapping
+        // changes and nothing is zapped.
+        Advice::PreferredLoc { .. } | Advice::Atomic(_) | Advice::Purgeable { .. } => false,
         Advice::Pat(pat) => advise_mappings(&mut mappings, start, end, pat)?,
     };
     let changed = advise_mirrors(&mut mirrors, start, end, advice.advice)?;

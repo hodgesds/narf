@@ -960,11 +960,17 @@ fn smoke_xe_madvise_args_split_zap_and_autoreset() -> TestResult {
     let mut reserved = madvise_wire(0x1000, 0x1000, 1, 1, 0, 0);
     put64(&mut reserved, 56, 1);
     assert_eq!(parse(reserved), Err(FsError::InvalidData));
-    // PURGEABLE_STATE: WILLNEED (0) or DONTNEED (1) with pad zero, then
-    // EOPNOTSUPP: NARF objects have no purgeable state.
+    // PURGEABLE_STATE: WILLNEED (0) or DONTNEED (1) with pad zero; the
+    // qword at 40 is purge_state_val.retained_ptr, not reserved.
     assert_eq!(parse(madvise_wire(0x1000, 0x1000, 3, 2, 0, 0)), Err(FsError::InvalidData));
     assert_eq!(parse(madvise_wire(0x1000, 0x1000, 3, 1, 1, 0)), Err(FsError::InvalidData));
-    assert_eq!(parse(madvise_wire(0x1000, 0x1000, 3, 1, 0, 0)), Err(FsError::Unsupported));
+    assert_eq!(
+        parse(madvise_wire(0x1000, 0x1000, 3, 1, 0, 0x4000)),
+        Ok(at(Advice::Purgeable {
+            state: 1,
+            retained_ptr: 0x4000
+        }))
+    );
     // xe_device_uncanonicalize_addr keeps the low 48 bits.
     assert_eq!(
         parse(madvise_wire(0xffff_8000_0000_0000, 0x1000, 1, 1, 0, 0)).map(|m| m.start),
@@ -1100,14 +1106,15 @@ kernel_test_in!(
     smoke_xe_madvise_args_split_zap_and_autoreset
 );
 
-/// DRM_IOCTL_XE_MADVISE exists only with GPUSVM published: with the option
-/// off it is EINVAL like any ioctl past the table, and with it an unknown VM
-/// is EINVAL (xe_vm_lookup) before the arguments. On Battlemage, Linux built
+/// DRM_IOCTL_XE_MADVISE is admitted with or without GPUSVM published
+/// (xe_vm_madvise_ioctl has no mirror gate); an unknown VM is EINVAL
+/// (xe_vm_lookup) before the arguments, and purgeable advice reports
+/// retained storage through retained_ptr. On Battlemage, Linux built
 /// without CONFIG_DRM_XE_PAGEMAP (drm_pagemap needs ZONE_DEVICE, which NARF
 /// lacks): a PREFETCH to VRAM and an atomic fault under DEVICE advice collect
 /// system pages, a preferred device is -ENOENT, and an atomic fault under
 /// DRM_XE_ATOMIC_CPU advice is xe_vma_need_vram_for_atomic's -EACCES.
-fn smoke_xe_madvise_option_off_and_battlemage_system_pages() -> TestResult {
+fn smoke_xe_madvise_without_svm_and_battlemage_system_pages() -> TestResult {
     use crate::intel_gpu_xe_vm::{
         madvise::{self, Advice, Madvise},
         svm::{Mirror, MirrorVma},
@@ -1146,9 +1153,15 @@ fn smoke_xe_madvise_option_off_and_battlemage_system_pages() -> TestResult {
             narf_scheduler::block_on_spin(file.dispatch_user(&info, xe::MADVISE, 64, user))
                 .expect("native ioctl handled")
         };
-        // No VMA in the range: nothing to advise.
-        let expected = if opted { Ok(0) } else { Err(FsError::InvalidData) };
-        assert_eq!(call(&user), expected, "{platform:?}");
+        // No VMA in the range: nothing to advise, with or without GPUSVM.
+        assert_eq!(call(&user), Ok(0), "{platform:?} opted={opted}");
+        // Purgeable DONTNEED reports retained storage at retained_ptr.
+        user.wire.store(4096, &0xdead_u32.to_le_bytes());
+        let mut purge = madvise_wire(0x10_0000, 0x1000, 3, 1, 0, 4096);
+        put32(&mut purge, 24, vm);
+        user.wire.store(64, &purge);
+        assert_eq!(call(&user), Ok(0), "{platform:?} purgeable");
+        assert_eq!(u32_at(&user.wire.load(4096, 4), 0), 1);
         // An unknown VM, and bad arguments on a known one.
         put32(&mut wire, 24, vm + 100);
         user.wire.store(64, &wire);
@@ -1233,5 +1246,5 @@ fn smoke_xe_madvise_option_off_and_battlemage_system_pages() -> TestResult {
 }
 kernel_test_in!(
     "drivers/gpu/intel_gpu_xe",
-    smoke_xe_madvise_option_off_and_battlemage_system_pages
+    smoke_xe_madvise_without_svm_and_battlemage_system_pages
 );
