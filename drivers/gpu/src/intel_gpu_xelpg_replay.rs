@@ -62,14 +62,19 @@
 //!   suspend or reset teardown) `intel_psr_disable` runs, as
 //!   `intel_ddi_disable_dp` does before the pipe goes off.
 //!
-//! Refused, typed ([`Refusal`]): the option off, MST, a sink without
-//! replay, DSC a sink cannot decode in replay, display 35 (not qualified),
-//! display 14 (Wa_14015648006 needs the route pipe's `wm_level_disabled`,
-//! which the Pipe B-D owner does not publish), and a lit transcoder whose
-//! set context latency is below `_intel_psr_min_set_context_latency`
-//! (display 20 DP needs one line; the route is lit without it). That
-//! leaves display 30 (Panther and Wildcat Lake). DC3CO is never allowed
-//! here (`HAS_DC3CO` is display 35+), so `psr2_dc3co_flush_locked` is inert.
+//! Display 14 and 20 run as display 30 does: the Pipe B-D owner publishes
+//! the route pipe's `wm_level_disabled` (Wa_14015648006's input) from the
+//! resource state it programmed, and the modeset programs the
+//! `_intel_psr_min_set_context_latency` floor for a replay-opted SST DP
+//! route ([`modeset_set_context_latency`]: one line on display 14 by
+//! Wa_14015401596 and on display 20 DP, none on display 30), as
+//! `intel_crtc_set_context_latency` does. Refused, typed ([`Refusal`]):
+//! the option off, MST, a sink without replay, DSC a sink cannot decode
+//! in replay, display 35 (not qualified), a route pipe whose
+//! `wm_level_disabled` the programmed state does not carry, and a lit
+//! transcoder whose set context latency is below the minimum (a route
+//! lit without the option, then enabled). DC3CO is never allowed here
+//! (`HAS_DC3CO` is display 35+), so `psr2_dc3co_flush_locked` is inert.
 
 extern crate alloc;
 
@@ -416,9 +421,14 @@ pub(crate) fn enable_route<M: MmioWindow + ?Sized>(
         as_sdp_v2: pr::as_sdp_needed(&mut aux, route.probe.caps.dpcd_rev, &caps),
         ..stream
     };
-    // Wa_14015648006 (display 14): the route pipe's wm_level_disabled is
-    // not published, so compute refuses WmLevelUnknown there.
-    let config = pr::compute(&caps, &stream, None)?;
+    // Wa_14015648006 (display 14): the route pipe's wm_level_disabled
+    // from the resource state the Pipe B-D owner programmed; a state
+    // that does not carry the pipe refuses WmLevelUnknown, never a
+    // guessed false.
+    let wm_level_disabled = route
+        .shared_pipes()
+        .and_then(|pipes| pipes.wm_level_disabled(route.pipe()));
+    let config = pr::compute(&caps, &stream, wm_level_disabled)?;
     // The set context latency the modeset would have programmed for a
     // replay stream (`intel_crtc_set_context_latency`), against the live one.
     let scl = io.read32(trans_set_context_latency(stream.pipe));
@@ -657,6 +667,20 @@ pub(crate) fn pretrain<A: crate::dp_aux::AuxChannel + ?Sized>(
         mst,
         PRETRAIN.load(Ordering::Acquire),
     )
+}
+
+/// The `TRANS_SET_CONTEXT_LATENCY` floor the modeset programs for the
+/// activation in progress (`intel_crtc_set_context_latency`): with the
+/// option decided on for an SST DP route, `_intel_psr_min_set_context_latency`
+/// for full-frame replay (selective fetch is not offered on these routes,
+/// so `sel_update` is false, as in [`stream_for`]; VRR is possible, as
+/// [`enable_route`] passes). MST and a route without the option take no
+/// floor, leaving the VRR timing generator's value alone.
+pub(crate) fn modeset_set_context_latency(display_ver: u16, mst: bool) -> u32 {
+    if mst || !PRETRAIN.load(Ordering::Acquire) {
+        return 0;
+    }
+    pr::min_set_context_latency(display_ver, false, true, false, true)
 }
 
 // ── The console's frontbuffer queue ───────────────────────────────

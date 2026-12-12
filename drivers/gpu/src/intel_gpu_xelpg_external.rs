@@ -867,6 +867,7 @@ pub(crate) fn external_pipe(
         scaler: None,
         min_hblank: 0,
         audio: false,
+        min_set_context_latency: 0,
     })
 }
 
@@ -2601,6 +2602,12 @@ fn activate_once<M: MmioWindow + ?Sized>(
         };
     }
     ext.audio = probe.audio.is_some();
+    // intel_crtc_set_context_latency: a replay-opted SST DP route's
+    // modeset programs _intel_psr_min_set_context_latency (one line on
+    // display 14/20, none on display 30); MST and a route without the
+    // option keep the VRR-TG value alone.
+    ext.min_set_context_latency =
+        replay::modeset_set_context_latency(probe.display_version(), probe.mst.is_some());
     // A 4:2:0 stream's 1:1 scaler joins the pipe's prefill term.
     if probe.output.ycbcr420 {
         ext.scaler = Some(crate::intel_gpu_modeset::ycbcr420_scaler(&probe.mode));
