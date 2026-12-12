@@ -346,9 +346,6 @@ pub struct Submitter {
     /// its queue in order; `submit` only enqueues.
     queues: [crate::amdgpu_cs::SubmitQueue; RING_IDS],
     jobs: IrqSafeSpinLock<jobs::Jobs>,
-    /// Tickets whose user fence the ring wrote at emit time (see
-    /// `amdgpu_cs::WrittenUserFences`).
-    written: crate::amdgpu_cs::WrittenUserFences,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
     /// and the monotonic instant of that sample: `progress()` returns the
     /// cached per-ring sequences without touching the device while neither
@@ -685,14 +682,9 @@ impl Submitter {
         if !fence_slot(id).is_some_and(|slot| self.reader.present(slot)) {
             return Err(FsError::InvalidData);
         }
-        // The ring writes the user fence after the job fence when the
-        // slot is 4-byte aligned; otherwise the CPU fallback writes on
-        // retire. The ticket index is this ring's, the sequence fills
-        // in at emit time.
-        let user_fence = submission
-            .user_fence_addr
-            .filter(|&address| address % 4 == 0)
-            .map(|address| (address, index));
+        // The IB runs in the client's VMID, but the outer ring runs in
+        // VMID 0. The common CS retirement path publishes the scheduler
+        // ticket through the retained GEM mapping after hardware completion.
         loop {
             // The admission permit is held only around one emit
             // attempt: a throttle or VMID wait must not park it.
@@ -754,7 +746,6 @@ impl Submitter {
                         vm_ref(&request, grant),
                         context,
                         &ibs,
-                        user_fence,
                     )
                 };
                 match result {
@@ -766,9 +757,6 @@ impl Submitter {
                             ticket,
                             ticket | (1 << 63),
                         );
-                        if user_fence.is_some() {
-                            self.written.note(ticket);
-                        }
                         self.jobs.lock().published(job.ticket, ticket, grant.vmid);
                         break;
                     }
@@ -856,9 +844,6 @@ impl crate::amdgpu_cs::Submitter for Submitter {
     }
     fn signal_time(&self, ticket: u64) -> Option<u64> {
         self.jobs.lock().signal_time(ticket)
-    }
-    fn user_fence_written(&self, ticket: u64) -> bool {
-        self.written.written(ticket)
     }
     fn submit<'a>(
         &'a self,
@@ -1229,7 +1214,6 @@ fn install(
         tickets: IrqSafeSpinLock::new([0; RING_IDS]),
         queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RING_IDS],
         jobs: IrqSafeSpinLock::new(jobs::Jobs::new(crate::amdgpu_fence_navi22::generation())),
-        written: crate::amdgpu_cs::WrittenUserFences::new(),
         last_change: core::sync::atomic::AtomicU64::new(0),
         sampled_at: core::sync::atomic::AtomicU64::new(0),
         workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),

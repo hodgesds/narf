@@ -288,7 +288,6 @@ fn vm_tables_live_in_vram_like_amdgpu_vm_pt_create() -> TestResult {
             fence: 0x1000,
             seq: 1,
             wptr: 0,
-            user_fence: None,
         },
     );
     // WRITE_DATA to GCVM_CONTEXT3_PAGE_TABLE_BASE_ADDR_LO32/HI32 (0x1667 + 6).

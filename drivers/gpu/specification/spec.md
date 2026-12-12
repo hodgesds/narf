@@ -12927,7 +12927,11 @@ SRBM write of the remapped `HDP_MEM_FLUSH_CNTL` at 0x7f000), then
 CONTEXT_CONTROL/FRAME_CONTROL on gfx, up to 16 IBs with the VMID,
 FRAME_CONTROL end on gfx, an HDP read-cache invalidate
 (`HDP_READ_CACHE_INVALIDATE` ← 1 by WRITE_DATA / SRBM_WRITE), the ring fence,
-and SWITCH_BUFFER on gfx. These engine commands are in addition to the CPU
+and SWITCH_BUFFER on gfx. The outer ring uses VMID 0. For
+`AMDGPU_CHUNK_ID_FENCE`, CS retains the validated GEM mapping and writes the
+scheduler ticket at the requested offset when the job retires. This applies
+also when the process mapped the fence buffer in its own GPU address space.
+These engine commands are in addition to the CPU
 HDP flush before the doorbell and the CPU invalidate before fence reads.
 Kernel SDMA jobs (`submit_kernel`, `KernelOp::{Fill, Copy}` for the RDNA2
 VRAM clear/upload/readback paths) carry the same HDP flush before and
