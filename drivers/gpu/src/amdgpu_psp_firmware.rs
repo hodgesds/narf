@@ -27,6 +27,18 @@ pub const PSP13_0_0_SOS_KICKER: &str = "amdgpu/psp_13_0_0_sos_kicker.bin";
 pub const PSP13_0_0_TA: &str = "amdgpu/psp_13_0_0_ta.bin";
 /// PSP 13.0.0 TA for an `amdgpu_is_kicker_fw` board.
 pub const PSP13_0_0_TA_KICKER: &str = "amdgpu/psp_13_0_0_ta_kicker.bin";
+/// PSP 13.0.10 (Navi32, MP0 13.0.10) SOS container. `psp_v13_0.c`
+/// `MODULE_FIRMWARE`; the `IP_VERSION(13, 0, 10)` arm of
+/// `psp_v13_0_init_microcode` takes SOS + TA, no TOC, and no kicker
+/// variant exists (`kicker_device_list` names no Navi32 board).
+pub const PSP13_0_10_SOS: &str = "amdgpu/psp_13_0_10_sos.bin";
+/// PSP 13.0.10 trusted application, loaded by `psp_init_ta_microcode`.
+pub const PSP13_0_10_TA: &str = "amdgpu/psp_13_0_10_ta.bin";
+/// PSP 13.0.7 (Navi33, MP0 13.0.7) SOS container. Same
+/// `psp_v13_0.c` SOS + TA arm; no kicker variant exists.
+pub const PSP13_0_7_SOS: &str = "amdgpu/psp_13_0_7_sos.bin";
+/// PSP 13.0.7 trusted application, loaded by `psp_init_ta_microcode`.
+pub const PSP13_0_7_TA: &str = "amdgpu/psp_13_0_7_ta.bin";
 pub const STAGING_SIZE: usize = 1024 * 1024; // linux: PSP_1_MEG
 const MAX_CONTAINER: usize = 8 * STAGING_SIZE; // linux: n/a (NARF bound)
 
@@ -81,10 +93,11 @@ impl<'a> Image<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         Self::parse_v1(bytes, [11, 0, 0, 0])
     }
-    /// Accept PSP 13.0.0 SOS containers: the same v1.0–v1.3 header layout
+    /// Accept PSP 13.0.x SOS containers (13.0.0/13.0.7/13.0.10): the same v1.0–v1.3 header layout
     /// Linux parses in `psp_init_sos_microcode` (`header_version_major == 1`
     /// selects the v1 path for every MP0 13.0.x part), with the common
-    /// header's IP version at 13.0.0 instead of 11.0.0. The container
+    /// header's IP version at 13.0 instead of 11.0 (the common header
+    /// carries major/minor only, so every 13.0.x revision shares it). The container
     /// layout is identical — only the IP version differs — so the v1
     /// parser is shared; `parse` still rejects a 13.0.0 blob and this
     /// still rejects an 11.0.0 one. Wired to the Navi31 PSP boot owner

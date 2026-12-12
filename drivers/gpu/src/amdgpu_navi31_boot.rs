@@ -144,8 +144,14 @@ impl Firmware {
         registry: &Cap<narf_firmware::FirmwareRegistry, Read>,
     ) -> Result<Self, Error> {
         let sos = sos::Firmware::open(gpu, registry).map_err(Error::Sos)?;
+        // SMU blob follows the SOS target's MP0 revision (base set;
+        // the kicker rule is not wired here, see `amdgpu_psp13`).
+        let set = sos
+            .psp13_revision()
+            .and_then(|rev| Psp13FirmwareSet::for_mp_revision(rev, false))
+            .ok_or(Error::Unsupported)?;
         let smc = registry
-            .invoke(OpenBlob(Psp13FirmwareSet::select(false).smu))
+            .invoke(OpenBlob(set.smu))
             .map_err(|_| Error::Revoked)??;
         let dmub_firmware = dmub::Firmware::open(gpu, registry).map_err(Error::Dmub)?;
         let _ = dmub_firmware.prepare_from_gpu(gpu).map_err(Error::Dmub)?;

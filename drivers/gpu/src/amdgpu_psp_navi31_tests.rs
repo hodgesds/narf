@@ -233,6 +233,51 @@ kernel_test_in!(
     psp_navi31_constructor_uses_gc1100_and_exact_ip_banks
 );
 
+/// Navi32/33 layouts: exact GC/MP0 pairing, per-die FB registers
+/// (GC 11.0.3 base/top at 0x1688/0x1689, GC 11.0.2 sharing the
+/// 11.0.0 offsets), and cross-die refusal.
+fn psp_rdna3_layouts_navi32_navi33() -> TestResult {
+    let mut regs = vec![0; 0x80000 / 4];
+    // Navi32: GC 11.0.3, MP0 13.0.10.
+    let mut g = gpu(&mut regs);
+    g.ip_blocks[0].revision = 10;
+    g.ip_blocks[3].revision = 3;
+    let layout = match rdna3_layout(&g) {
+        Ok(layout) => layout,
+        Err(_) => return TestResult::Fail("Navi32 layout refused"),
+    };
+    if layout.fb_base != (0x2000 + 0x1688) * 4
+        || layout.fb_top != (0x2000 + 0x1689) * 4
+        || layout.fb_offset != (0x2000 + 0x15a7) * 4
+    {
+        return TestResult::Fail("Navi32 FB registers wrong");
+    }
+    if Layout::resolve(&g, Kind::Navi31).is_ok() || Layout::resolve(&g, Kind::Navi33).is_ok() {
+        return TestResult::Fail("Navi32 entered a sibling kind");
+    }
+    // Navi33: GC 11.0.2, MP0 13.0.7, 11.0.0 FB offsets.
+    let mut g = gpu(&mut regs);
+    g.ip_blocks[0].revision = 7;
+    g.ip_blocks[3].revision = 2;
+    let layout = match rdna3_layout(&g) {
+        Ok(layout) => layout,
+        Err(_) => return TestResult::Fail("Navi33 layout refused"),
+    };
+    if layout.fb_base != (0x2000 + 0x1678) * 4 || layout.fb_top != (0x2000 + 0x1679) * 4 {
+        return TestResult::Fail("Navi33 FB registers wrong");
+    }
+    if Layout::resolve(&g, Kind::Navi31).is_ok() || Layout::resolve(&g, Kind::Navi32).is_ok() {
+        return TestResult::Fail("Navi33 entered a sibling kind");
+    }
+    // Mismatched pairing (GC 11.0.3 with MP0 13.0.7) refused.
+    g.ip_blocks[3].revision = 3;
+    if rdna3_layout(&g).is_ok() {
+        return TestResult::Fail("mismatched RDNA3 pairing accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/psp-ring", psp_rdna3_layouts_navi32_navi33);
+
 /// initialize() step 1, past `psp_dispatch_one`: ring create, LOAD_TOC,
 /// LOAD_IP_FW (SMU, `GFX_FW_TYPE_SMU` 18), SETUP_TMR — the exact
 /// dispatch the sync entry point fails closed on — through the model
