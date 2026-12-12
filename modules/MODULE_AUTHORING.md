@@ -431,6 +431,9 @@ every field. A module declares `required_caps=PlatformDriver:Write` in
 build registers through these exports, and `drivers/leds/audio_micmute`
 is a trigger-only module that reads the mic-mute feed with
 `narf_led_audio_mic_muted` (the one export in the family with no cap).
+`drivers/platform/system76_kbd` is the module-only ACPI LED example: it
+publishes `system76_acpi::kbd_backlight` and handles the firmware's
+keyboard hotkeys through the notify export, with no built-in LED.
 The cpufreq exports (`narf_register_cpufreq_driver` /
 `narf_unregister_cpufreq_driver`, `narf_rdmsr_safe`,
 `narf_wrmsr_safe`) require `CpufreqDriver` and let a module behave
