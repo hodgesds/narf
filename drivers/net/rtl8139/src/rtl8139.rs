@@ -90,6 +90,9 @@ const RX_RING_BYTES: usize = 65536 + 16 + 1500;
 // 4 TX buffers × 2 KiB max packet.
 const TX_BUF_COUNT: usize = 4;
 const TX_BUF_BYTES: usize = 2048;
+/// Minimum frame length without FCS (Linux `ETH_ZLEN`): runts are
+/// zero-padded to this before transmit.
+const ETH_ZLEN: usize = 60;
 
 /// TX watchdog timeout (Linux `dev->watchdog_timeo` is 5 s by
 /// default, and e1000 / r8169 / tg3 use the same 5 s): a TX buffer
@@ -356,9 +359,9 @@ impl Rtl8139 {
     }
 
     /// Transmit a single Ethernet frame on a free TX buffer. Polls
-    /// the OWN bit. Frame length must be ≤ `TX_BUF_BYTES` and ≥ 60
-    /// (the chip auto-pads runts to 60, but rejects < 60 in some
-    /// modes).
+    /// the OWN bit. Frame length must be ≤ `TX_BUF_BYTES`; a runt
+    /// is zero-padded to `ETH_ZLEN` (60) in the buffer before the
+    /// chip is handed the padded length.
     pub fn tx(&self, frame: &[u8]) -> Result<(), Rtl8139Error> {
         if frame.is_empty() || frame.len() > TX_BUF_BYTES {
             return Err(Rtl8139Error::QueueTooSmall);
@@ -391,14 +394,21 @@ impl Rtl8139 {
         if !free {
             return Err(Rtl8139Error::TxBusy);
         }
-        // SAFETY: identity-mapped DMA.
+        // Pad runts to ETH_ZLEN (60) bytes — the chip adds the 4-byte
+        // FCS. The pad must be zeros: the buffer still holds the
+        // previous frame sent from it, and handing the chip a 60-byte
+        // length over a shorter frame would put those stale bytes on
+        // the wire (Linux 8139too `rtl8139_start_xmit` memsets the
+        // buffer to ETH_ZLEN for a runt).
+        let len = frame.len().max(ETH_ZLEN);
+        // SAFETY: identity-mapped DMA; `len <= TX_BUF_BYTES` (checked
+        // above, and ETH_ZLEN < TX_BUF_BYTES).
         unsafe {
-            for (i, b) in frame.iter().enumerate() {
-                core::ptr::write_volatile(self.tx_bufs[idx].cpu_mut_ptr_at::<u8>(i as u64), *b);
+            for i in 0..len {
+                let b = frame.get(i).copied().unwrap_or(0);
+                core::ptr::write_volatile(self.tx_bufs[idx].cpu_mut_ptr_at::<u8>(i as u64), b);
             }
         }
-        // Pad runts to 60 bytes — the chip adds the 4-byte FCS.
-        let len = frame.len().max(60);
         // TSD: bits[12:0] = packet size. Writing this clears OWN
         // (chip claim).
         compiler_fence(Ordering::SeqCst);
@@ -1154,4 +1164,40 @@ mod tests {
         "drivers/net/rtl8139",
         smoke_rtl8139_tx_timeout_recovery_fixture
     );
+
+    /// A runt is padded to ETH_ZLEN with zeros, not with whatever the
+    /// TX buffer held from its previous frame (Linux 8139too
+    /// `rtl8139_start_xmit` memset): the old path copied only the
+    /// frame bytes and handed the chip a 60-byte length.
+    fn smoke_rtl8139_tx_runt_pad_is_zeroed() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        // Stale bytes from an earlier, longer frame in buffer 0.
+        // SAFETY: fixture-owned TX buffer, TX_BUF_BYTES long.
+        unsafe {
+            for i in 0..TX_BUF_BYTES {
+                core::ptr::write_volatile(device.tx_bufs[0].cpu_mut_ptr_at::<u8>(i as u64), 0xAA);
+            }
+        }
+        let runt = [0x55u8; 20];
+        if device.tx(&runt).is_err() {
+            return TestResult::Fail("rtl8139 runt TX post failed on a fresh ring");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let tsd = unsafe { device.mmio.read32(REG_TSD0) };
+        if tsd & 0x1FFF != ETH_ZLEN as u32 {
+            return TestResult::Fail("rtl8139 runt not padded to ETH_ZLEN");
+        }
+        for i in 0..ETH_ZLEN {
+            // SAFETY: fixture-owned TX buffer.
+            let b =
+                unsafe { core::ptr::read_volatile(device.tx_bufs[0].cpu_ptr_at::<u8>(i as u64)) };
+            let want = if i < runt.len() { 0x55 } else { 0 };
+            if b != want {
+                return TestResult::Fail("rtl8139 runt pad carries stale buffer bytes");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/rtl8139", smoke_rtl8139_tx_runt_pad_is_zeroed);
 }
