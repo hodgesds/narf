@@ -43,7 +43,10 @@
 //! never touches it. At probe time the pump records a snapshot
 //! (bus + slave address + descriptor-register address + the
 //! descriptor it read + the precomputed PTP mode report bytes)
-//! via [`record_device`]. The hooks rebuild a throwaway driver
+//! via [`record_device`], and forgets it via [`forget_device`] on
+//! every pump exit (issue #2821), so a given-up device is neither
+//! suspended nor resumed and leaves no stale snapshot behind for a
+//! later re-probe. The hooks rebuild a throwaway driver
 //! from the snapshot with `I2cHidDriver::from_descriptor` and
 //! drive it — no lock is held across an `.await`, and the pump
 //! keeps working with its own instance afterwards (its next
@@ -247,6 +250,31 @@ pub fn record_device(
     }
 }
 
+/// Drop one device's snapshot when its pump exits (issue #2821).
+///
+/// Linux `i2c_hid_remove` (`drivers/hid/i2c-hid/i2c-hid-core.c`)
+/// destroys the HID device and frees the driver data, so no PM
+/// state outlives the binding: the PM core never suspends or
+/// resumes an unbound device, and a later re-probe starts from
+/// nothing. NARF keeps the snapshot in [`PM_DEVICES`], so the pump
+/// must forget it on every exit — otherwise the suspend hook keeps
+/// sending SLEEP/RESET and MT mode-sets to a device that was given
+/// up on (a wedged device fails `prepare_suspend` and aborts system
+/// suspend), and a re-probe that fails before [`record_device`]
+/// leaves the old power/mode snapshot in place as if current.
+///
+/// Also drops the device's wakeup-event count and, if its wake
+/// vector is still armed (the pump died inside a suspend window),
+/// disarms it so the vector's wake depth stays balanced. Keyed by
+/// (bus name, slave address), like [`record_device`]; a no-op for
+/// a device that was never recorded.
+pub fn forget_device(bus: &Arc<dyn I2cBus>, addr: u8) {
+    let key = (alloc::string::String::from(bus.name()), addr);
+    PM_DEVICES.lock().retain(|d| d.key() != key);
+    WAKEUP_EVENTS.lock().retain(|(k, _)| *k != key);
+    disarm_wake_key(&key);
+}
+
 /// Register the "i2c-hid" async system-PM hook. Called once from
 /// `i2c_hid::register_initcalls`; idempotent.
 pub fn register_pm() {
@@ -379,9 +407,14 @@ fn arm_wake(device: &I2cHidPmDevice) {
 /// wakeup source, or a suspend that failed before arming) touches
 /// nothing, so a shared vector's depth stays balanced.
 fn disarm_wake(device: &I2cHidPmDevice) {
-    let key = device.key();
+    disarm_wake_key(&device.key());
+}
+
+/// [`disarm_wake`] by device key, for a device whose snapshot is
+/// being dropped ([`forget_device`]).
+fn disarm_wake_key(key: &(alloc::string::String, u8)) {
     let mut armed = WAKE_ARMED.lock();
-    let Some(pos) = armed.iter().position(|(k, _)| *k == key) else {
+    let Some(pos) = armed.iter().position(|(k, _)| k == key) else {
         return;
     };
     let (_, vector) = armed.swap_remove(pos);
@@ -1056,6 +1089,70 @@ pub mod tests {
     kernel_test_in!(
         "drivers/input/i2c-hid-pm",
         smoke_i2c_hid_pm_suspend_arms_wake_irq_and_resume_disarms
+    );
+
+    fn smoke_i2c_hid_pm_forget_device_drops_snapshot_and_disarms() -> TestResult {
+        // Issue #2821: a pump that gives up must leave no PM state
+        // behind (Linux `i2c_hid_remove` frees the driver data).
+        // Record a wakeup-capable device, count one input wakeup
+        // event, suspend it so its vector is armed (the pump died
+        // inside the suspend window), then forget it: the snapshot,
+        // the event count and the armed wake are all gone, so the
+        // suspend hook no longer drives the dead device and a
+        // re-probe starts from nothing.
+        let wakeup = I2cHidWakeup {
+            may_wakeup: true,
+            vector: Some(48),
+        };
+        let Some(bus) = record_mock_device_wakeup(None, 0x04F3, 0x3045, 0x2c, wakeup) else {
+            return TestResult::Fail("setup descriptor read failed");
+        };
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let driver = I2cHidDriver::from_descriptor(
+            bus_dyn.clone(),
+            0x2c,
+            0x0001,
+            HidDescriptor::parse(&make_descriptor_bytes()).unwrap(),
+        );
+        note_input_wakeup_event(&driver);
+        if __wakeup_event_count_for_test(&driver) != 1 {
+            return TestResult::Fail("input report did not count a wakeup event");
+        }
+        let devices = __devices_for_test();
+        if run(__suspend_one_for_test(&devices[0])).is_err() {
+            return TestResult::Fail("suspend_one errored on a healthy mock bus");
+        }
+        if !narf_interrupts::wake::wake_armed(48) {
+            return TestResult::Fail("suspend did not arm the wake vector");
+        }
+        // Another slave address on the same bus is another device:
+        // forgetting it must not touch this one.
+        forget_device(&bus_dyn, 0x2d);
+        if __device_count_for_test() != 1 || !narf_interrupts::wake::wake_armed(48) {
+            return TestResult::Fail("forgetting another address dropped this device");
+        }
+        forget_device(&bus_dyn, 0x2c);
+        if __device_count_for_test() != 0 {
+            return TestResult::Fail("PM snapshot survived forget_device");
+        }
+        if narf_interrupts::wake::wake_armed(48) {
+            return TestResult::Fail("forget_device left the wake vector armed");
+        }
+        if __wakeup_event_count_for_test(&driver) != 0 {
+            return TestResult::Fail("forget_device left the wakeup event count");
+        }
+        // Idempotent, and a re-probe records a fresh snapshot.
+        forget_device(&bus_dyn, 0x2c);
+        record_device(&driver, None, I2cHidWakeup::default());
+        if __device_count_for_test() != 1 {
+            return TestResult::Fail("re-probe after forget did not record the device");
+        }
+        __reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid-pm",
+        smoke_i2c_hid_pm_forget_device_drops_snapshot_and_disarms
     );
 
     fn smoke_i2c_hid_pm_suspend_does_not_arm_without_wakeup_source() -> TestResult {
