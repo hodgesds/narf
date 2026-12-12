@@ -216,7 +216,11 @@ fn outcome(r: Result<(), &'static str>) -> TestResult {
 ///   `_text`, with text, data, rodata and bss letters all present;
 /// * `_text` carries a function letter (`kallsyms__get_function_start`
 ///   ignores anything else) at the runtime `_text`, which is the lowest
-///   address; `_stext`, `_etext` and `_edata` are present and ordered;
+///   address; `_stext` carries a function letter too (`perf record`'s
+///   `find_symbol_cb` skips any other type when it looks up the kernel
+///   reference relocation symbol, and a zeroed or mistyped `_stext` is
+///   the "couldn't record kernel reference relocation symbol" warning);
+///   `_etext` and `_edata` are present and ordered;
 /// * the slide the table implies is the KASLR slide in force;
 /// * `kallsyms_probe_target` is listed under its `nm -C` name at its
 ///   runtime address, and `lookup` maps an address inside it back to it.
@@ -254,7 +258,7 @@ fn smoke_proc_kallsyms_format_order_and_addresses() -> TestResult {
             }
             match l.name {
                 "_text" => text = Some((l.addr, l.kind)),
-                "_stext" => stext = Some(l.addr),
+                "_stext" => stext = Some((l.addr, l.kind)),
                 "_etext" => etext = Some(l.addr),
                 "_edata" => edata = Some(l.addr),
                 PROBE => probe_line = Some((l.addr, l.kind)),
@@ -279,11 +283,14 @@ fn smoke_proc_kallsyms_format_order_and_addresses() -> TestResult {
         if first != Some(text) {
             return Err("_text is not the lowest address");
         }
-        let (stext, etext, edata) = (
+        let ((stext, stext_kind), etext, edata) = (
             stext.ok_or("no _stext")?,
             etext.ok_or("no _etext")?,
             edata.ok_or("no _edata")?,
         );
+        if !matches!(stext_kind, b'T' | b't') {
+            return Err("_stext is not a text symbol; perf skips it");
+        }
         if stext != text || etext <= text || edata <= etext {
             return Err("_stext/_etext/_edata are not ordered around _text");
         }

@@ -4064,9 +4064,14 @@ continue, any other offset re-renders from the start).
 
 `kernel.kptr_restrict` is a 0644 sysctl, `proc_dointvec_minmax_sysadmin`
 over `[0, 2]`: a write needs `CAP_SYS_ADMIN` (`EPERM` otherwise, whatever the
-file mode allowed) and anything else is `EINVAL`. It boots at **2**, not
-Linux's compiled-in 0: NARF exposes kernel layout only on an administrator's
-explicit request.
+file mode allowed) and anything else is `EINVAL`. It boots at **1**, the
+value Linux distributions apply over the kernel's compiled-in 0 (systemd's
+`50-default.conf`); NARF has no sysctl.d pass, so the boot value is the
+distribution value. A `CAP_SYSLOG` holder (root) sees addresses — `perf
+record -a` as root records its kernel reference relocation symbol from
+`_stext` instead of warning that the kernel address maps are restricted —
+and an unprivileged reader sees zeros. **2** (hidden from everyone) is an
+administrator's explicit setting, never the boot state.
 
 `ProcFile` gains a per-open hook, the analogue of `proc_ops::proc_open`:
 
