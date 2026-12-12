@@ -614,5 +614,11 @@ pub fn status_errno(status: u8) -> i32 {
 /// `vd<letter>` for disk `index` (Linux `virtblk_name_format` for the
 /// first 26 disks), or `None` past `vdz`.
 pub fn disk_name(index: u8) -> Option<[u8; 3]> {
-    (index < 26).then_some([b'v', b'd', b'a' + index])
+    // Not `then_some`: its argument is built even past `vdz`, where
+    // `b'a' + index` overflows.
+    if index < 26 {
+        Some([b'v', b'd', b'a' + index])
+    } else {
+        None
+    }
 }

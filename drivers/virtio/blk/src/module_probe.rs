@@ -611,20 +611,22 @@ fn bring_up(ctrl: &Controller, dev: u64) -> Result<Geometry, i32> {
     }
     let mapped = map_structures(dev)?;
     reset(mapped.common)?;
+    // `set_up` hands the device the ring addresses: keep the DMA pinned
+    // across teardown from before then until a reset proves the device let
+    // go of them (MODULE_AUTHORING.md, "Live DMA rings and unload"; the
+    // igc/e1000 protocol).
+    // SAFETY: kernel export; `dev` is this probe's live context.
+    rc(unsafe { narf_dma_retain_on_teardown(dev, 1) })?;
     let geometry = match set_up(ctrl, dev, &mapped) {
         Ok(geometry) => geometry,
         Err(err) => {
-            // Linux `virtio_dev_probe`: tell the device the driver gave up.
-            // It never reached DRIVER_OK, so it uses no ring.
+            // Linux `virtio_dev_probe`: tell the device the driver gave up,
+            // then take the ring addresses back before the DMA may go.
             let _ = mapped.common.add_status(VIRTIO_STATUS_FAILED);
+            let _ = reset_and_unpin(dev, mapped.common);
             return Err(err);
         }
     };
-    // From DRIVER_OK on the device may read the rings: keep the DMA pinned
-    // across teardown until exit proves the device reset (the igc/e1000
-    // protocol).
-    // SAFETY: kernel export; `dev` is this probe's live context.
-    rc(unsafe { narf_dma_retain_on_teardown(dev, 1) })?;
     if let Err(err) = mapped.common.add_status(VIRTIO_STATUS_DRIVER_OK) {
         quiesce(ctrl);
         return Err(err);
@@ -633,15 +635,24 @@ fn bring_up(ctrl: &Controller, dev: u64) -> Result<Geometry, i32> {
     Ok(geometry)
 }
 
+/// Reset the device and, once the reset is proven, release the DMA pin.
+/// Returns whether the device let go of the rings; if not, the DMA stays
+/// pinned.
+fn reset_and_unpin(dev: u64, common: Window) -> bool {
+    if reset(common).is_err() {
+        return false;
+    }
+    // SAFETY: the device is reset, so no master transaction can touch the
+    // buffers any more.
+    let _ = unsafe { narf_dma_retain_on_teardown(dev, 0) };
+    true
+}
+
 /// Reset a live device and, once the reset is proven, release the DMA pin.
 fn quiesce(ctrl: &Controller) {
     ctrl.ready.store(false, Ordering::Release);
-    let dev = ctrl.dev.load(Ordering::Acquire);
-    if reset(ctrl.common()).is_ok() {
+    if reset_and_unpin(ctrl.dev.load(Ordering::Acquire), ctrl.common()) {
         ctrl.live.store(false, Ordering::Release);
-        // SAFETY: the device is reset, so no master transaction can touch the
-        // buffers any more.
-        let _ = unsafe { narf_dma_retain_on_teardown(dev, 0) };
     }
 }
 

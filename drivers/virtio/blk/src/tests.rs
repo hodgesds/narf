@@ -466,4 +466,5 @@ fn disk_names() {
     assert_eq!(disk_name(0), Some(*b"vda"));
     assert_eq!(disk_name(25), Some(*b"vdz"));
     assert_eq!(disk_name(26), None);
+    assert_eq!(disk_name(u8::MAX), None);
 }
