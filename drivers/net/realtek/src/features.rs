@@ -1637,6 +1637,47 @@ pub fn v2_tso_words_mss_only(
     })
 }
 
+/// Linux `tcp_v6_gso_csum_prep` (include/net/ip6_checksum.h), which
+/// `rtl8169_tso_csum_v2` (r8169_main.c) runs on every IPv6 GSO frame
+/// before setting `GTSENV6`: the giant-send engine rewrites the IPv6
+/// payload length and finishes the TCP checksum per segment, so it
+/// expects `payload_len` = 0 and the TCP checksum field seeded with
+/// the uncomplemented pseudo-header sum of the two addresses and
+/// `IPPROTO_TCP` over a zero length. NARF's stack seeds an IPv6 TSO
+/// frame like any checksum-offload frame (`pkt_ipv6::pseudo_seed`
+/// over the full TCP length, `payload_len` set), so the drivers apply
+/// this to their private DMA copy, never to the caller's frame.
+///
+/// Returns the four `(offset, byte)` writes for that copy, or `None`
+/// when `info` is not an IPv6 TCP frame whose fixed IPv6 header and
+/// 20-byte TCP header fit in `frame` (the TSO request is then refused).
+pub fn ipv6_tso_csum_prep(frame: &[u8], info: &TransportInfo) -> Option<[(usize, u8); 4]> {
+    let ip = usize::from(info.network_offset);
+    let tcp = usize::from(info.offset);
+    if info.ip != IpVersion::V6
+        || info.protocol != 6
+        || ip + 40 > frame.len()
+        || tcp + 20 > frame.len()
+    {
+        return None;
+    }
+    // `~csum_ipv6_magic(saddr, daddr, 0, IPPROTO_TCP, 0)`.
+    let mut sum = 6u32;
+    for pair in frame[ip + 8..ip + 40].chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let seed = (sum as u16).to_be_bytes();
+    Some([
+        (ip + 4, 0),
+        (ip + 5, 0),
+        (tcp + 16, seed[0]),
+        (tcp + 17, seed[1]),
+    ])
+}
+
 /// `ETH_ZLEN`: the shortest frame the chip may checksum.
 pub const ETH_ZLEN: usize = 60;
 
@@ -2588,6 +2629,59 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/realtek-features", smoke_features_offload_words);
+
+    fn smoke_features_ipv6_tso_csum_prep() -> TestResult {
+        // VLAN-tagged IPv6/TCP frame as the stack builds it for TSO:
+        // payload_len = full TCP length (1020), checksum = the
+        // full-length pseudo-header seed.
+        let src = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let mut f = alloc::vec![0u8; 18 + 40 + 1020];
+        f[12] = 0x81;
+        f[16] = 0x86;
+        f[17] = 0xDD;
+        f[18] = 0x60;
+        f[22..24].copy_from_slice(&1020u16.to_be_bytes());
+        f[24] = 6;
+        f[26..42].copy_from_slice(&src);
+        f[42..58].copy_from_slice(&dst);
+        f[58 + 12] = 0x50;
+        let full = narf_net::pkt_ipv6::pseudo_seed(src, dst, 6, 1020);
+        f[58 + 16..58 + 18].copy_from_slice(&full.to_be_bytes());
+        let Some(info) = parse_transport(&f) else {
+            return TestResult::Fail("tagged IPv6/TCP frame did not parse");
+        };
+        let Some(patch) = ipv6_tso_csum_prep(&f, &info) else {
+            return TestResult::Fail("IPv6 TSO prep refused a valid TCP frame");
+        };
+        for (off, value) in patch {
+            f[off] = value;
+        }
+        // tcp_v6_gso_csum_prep: payload_len 0, seed over a zero length.
+        let zero = narf_net::pkt_ipv6::pseudo_seed(src, dst, 6, 0);
+        if f[22..24] != [0, 0] || f[58 + 16..58 + 18] != zero.to_be_bytes() {
+            return TestResult::Fail("IPv6 TSO prep is not tcp_v6_gso_csum_prep");
+        }
+        // IPv4, UDP and a truncated TCP header are refused.
+        let mut v4 = alloc::vec![0u8; 100];
+        v4[12] = 0x08;
+        v4[14] = 0x45;
+        v4[23] = 6;
+        let mut udp = f.clone();
+        udp[24] = 17;
+        let short = &f[..58 + 18];
+        if parse_transport(&v4).is_some_and(|i| ipv6_tso_csum_prep(&v4, &i).is_some())
+            || parse_transport(&udp).is_some_and(|i| ipv6_tso_csum_prep(&udp, &i).is_some())
+            || parse_transport(short).is_some_and(|i| ipv6_tso_csum_prep(short, &i).is_some())
+        {
+            return TestResult::Fail("IPv6 TSO prep accepted a non-IPv6-TCP frame");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/realtek-features",
+        smoke_features_ipv6_tso_csum_prep
+    );
 
     fn smoke_features_sw_checksum_fallback() -> TestResult {
         // features_check: < ETH_ZLEN (60) loses HW csum on every chip;
