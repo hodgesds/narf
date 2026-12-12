@@ -8,7 +8,10 @@
 //!
 //! Splits cleanly from `volume.rs` to keep the read-side / mount-side
 //! surface there from ballooning. All methods take `&Ext2Volume<B>`
-//! and drive the disk through the existing `read_inode` / `write_inode`
+//! and drive the disk through the existing `authoritative_inode` (the
+//! cached inode when a node is live — a deferred writeback inode is ahead
+//! of the disk copy, and starting from the disk copy would write the stale
+//! size/block map back over it) / `write_inode`
 //! / `write_inode_data` / `truncate_inode` helpers.
 //!
 //! Sources (post-relicense — NARF is GPL-2.0+ as of 2026-05-20):
@@ -997,7 +1000,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         gid: u32,
     ) -> Result<u32, FsError> {
         let _update = self.lock_inode_updates().await;
-        let mut parent_inode = self.read_inode(parent_inode_no).await?;
+        let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
             return Err(FsError::InvalidPath);
         }
@@ -1053,7 +1056,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let _update = self.lock_inode_updates().await;
         let now = Ext2Volume::<B>::now_secs();
         let bs = self.block_size();
-        let parent = self.read_inode(parent_inode_no).await?;
+        let parent = self.authoritative_inode(parent_inode_no).await?;
         if !parent.is_dir() {
             return Err(FsError::InvalidPath);
         }
@@ -1110,7 +1113,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         // Splice into the parent: the dirent is the commit. Before it, the
         // inode is cleared first, so nothing maps the block it frees.
-        let mut parent_inode = self.read_inode(parent_inode_no).await?;
+        let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if let Err(e) = self
             .dir_insert(
                 parent_inode_no,
@@ -1138,7 +1141,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     pub async fn dir_unlink(&self, parent_inode_no: u32, name: &[u8]) -> Result<(), FsError> {
         let _update = self.lock_inode_updates().await;
         let now = Ext2Volume::<B>::now_secs();
-        let mut parent_inode = self.read_inode(parent_inode_no).await?;
+        let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
             return Err(FsError::InvalidPath);
         }
@@ -1146,7 +1149,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .dir_delete(parent_inode_no, &mut parent_inode, name)
             .await?;
         // Drop the target's link count; if it reaches zero, free.
-        let mut target = self.read_inode(target_ino).await?;
+        let mut target = self.authoritative_inode(target_ino).await?;
         if target.is_dir() {
             // Caller should have used dir_rmdir for directories.
             // Restore the dirent to avoid corrupting the FS.
@@ -1181,7 +1184,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     pub async fn dir_rmdir(&self, parent_inode_no: u32, name: &[u8]) -> Result<(), FsError> {
         let _update = self.lock_inode_updates().await;
         let now = Ext2Volume::<B>::now_secs();
-        let mut parent_inode = self.read_inode(parent_inode_no).await?;
+        let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
             return Err(FsError::InvalidPath);
         }
@@ -1192,7 +1195,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if target_ino == 0 || name == b"." || name == b".." {
             return Err(FsError::InvalidPath);
         }
-        let mut target = self.read_inode(target_ino).await?;
+        let mut target = self.authoritative_inode(target_ino).await?;
         if !target.is_dir() {
             return Err(FsError::InvalidPath);
         }
@@ -1230,11 +1233,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ) -> Result<(), FsError> {
         let _update = self.lock_inode_updates().await;
         let now = Ext2Volume::<B>::now_secs();
-        let mut parent_inode = self.read_inode(parent_inode_no).await?;
+        let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
             return Err(FsError::InvalidPath);
         }
-        let mut target = self.read_inode(target_ino).await?;
+        let mut target = self.authoritative_inode(target_ino).await?;
         if target.is_dir() {
             return Err(FsError::InvalidPath);
         }
@@ -1295,21 +1298,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let _update = self.lock_inode_updates().await;
         let now = Ext2Volume::<B>::now_secs();
         // Look up the source so we know what to splice into the dest.
-        let old_parent = self.read_inode(old_parent_inode_no).await?;
+        let old_parent = self.authoritative_inode(old_parent_inode_no).await?;
         if !old_parent.is_dir() {
             return Err(FsError::InvalidPath);
         }
         let (target_ino, _ft) = self
             .dir_lookup(old_parent_inode_no, &old_parent, old_name)
             .await?;
-        let mut target = self.read_inode(target_ino).await?;
+        let mut target = self.authoritative_inode(target_ino).await?;
         let is_dir = target.is_dir();
 
         // RENAME_NOREPLACE: fail if the destination already exists.
         let new_parent_probe = if old_parent_inode_no == new_parent_inode_no {
             old_parent
         } else {
-            self.read_inode(new_parent_inode_no).await?
+            self.authoritative_inode(new_parent_inode_no).await?
         };
         if !new_parent_probe.is_dir() {
             return Err(FsError::InvalidPath);
@@ -1332,7 +1335,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 if victim_ino == target_ino {
                     return Ok(());
                 }
-                let victim_inode = self.read_inode(victim_ino).await?;
+                let victim_inode = self.authoritative_inode(victim_ino).await?;
                 // `ext4_rename`: a directory may only be replaced when it is
                 // empty (`ext4_empty_dir` → -ENOTEMPTY, which `rename_errno`
                 // maps from `Busy`). Checked before any dirent changes so a
@@ -1358,7 +1361,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // The new name: the victim's dirent repointed in place
         // (`ext4_setent`), so the name exists throughout and a crash leaves
         // it naming the old inode or the new one; or a new dirent.
-        let mut new_parent = self.read_inode(new_parent_inode_no).await?;
+        let mut new_parent = self.authoritative_inode(new_parent_inode_no).await?;
         if victim.is_some() {
             self.dir_setent(
                 new_parent_inode_no,
@@ -1381,8 +1384,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         target.touch_ctime(now);
         self.write_inode(target_ino, &target).await?;
         // Then the old name goes. Re-read: the insert may have changed the
-        // directory (old == new).
-        let mut old_parent = self.read_inode(old_parent_inode_no).await?;
+        // directory (old == new), and the write funnel kept the cached
+        // inode identical to what it wrote.
+        let mut old_parent = self.authoritative_inode(old_parent_inode_no).await?;
         self.dir_delete(old_parent_inode_no, &mut old_parent, old_name)
             .await?;
         old_parent.touch_ctime_mtime(now);
@@ -1419,18 +1423,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
             // `ext4_dec_count(old.dir)`, and `ext4_inc_count(new.dir)` unless
             // the directory replaced one (whose ".." link it takes over).
-            let mut op = self.read_inode(old_parent_inode_no).await?;
+            let mut op = self.authoritative_inode(old_parent_inode_no).await?;
             dec_count(&mut op);
             op.touch_ctime(now);
             self.write_inode(old_parent_inode_no, &op).await?;
             if !replaced {
-                let mut np = self.read_inode(new_parent_inode_no).await?;
+                let mut np = self.authoritative_inode(new_parent_inode_no).await?;
                 inc_count(&mut np);
                 self.write_inode(new_parent_inode_no, &np).await?;
             }
         }
         if old_parent_inode_no != new_parent_inode_no {
-            let mut np = self.read_inode(new_parent_inode_no).await?;
+            let mut np = self.authoritative_inode(new_parent_inode_no).await?;
             np.touch_ctime_mtime(now);
             self.write_inode(new_parent_inode_no, &np).await?;
         }
@@ -1441,7 +1445,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// of the first block, which for an indexed directory is the dx root:
     /// that block carries a `dx_tail` checksum, not a dirent tail.
     async fn set_dotdot(&self, dir_no: u32, parent: u32) -> Result<(), FsError> {
-        let dir = self.read_inode(dir_no).await?;
+        let dir = self.authoritative_inode(dir_no).await?;
         let phys = self.map_block(&dir, 0).await?;
         if phys == 0 {
             return Err(FsError::Corrupted);
@@ -1560,7 +1564,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         // The dirent is the commit; before it, the inode is cleared, then
         // a slow symlink's block is freed (it leaked before).
-        let mut parent_inode = self.read_inode(parent_inode_no).await?;
+        let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
             self.discard_new_inode(new_ino, slow_block).await;
             return Err(FsError::InvalidPath);

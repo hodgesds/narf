@@ -389,7 +389,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// Read an inode's attributes (`ext4_xattr_ibody_get` +
-    /// `ext4_xattr_block_get`).
+    /// `ext4_xattr_block_get`). The raw slot is read from disk for the
+    /// in-inode region and `i_file_acl` only: those fields change solely
+    /// through `xattr_store`, which writes them synchronously, so the
+    /// disk copy is current for them even when a deferred writeback inode
+    /// is ahead of disk in size and block map. Nothing else in the raw
+    /// slot may be trusted over the cached inode — `xattr_store` overlays
+    /// the authoritative inode before writing the slot back.
     pub(crate) async fn xattr_load(&self, inode_no: u32) -> Result<XattrState, FsError> {
         let raw_off = self.inode_slot_offset(inode_no)?;
         let mut raw = vec![0u8; self.superblock.inode_size_bytes()];
@@ -503,6 +509,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `sorted` search expects). `mode` replaces the permission bits of
     /// `i_mode` when given (ACL <-> mode coherence). The caller holds
     /// `inode_update_lock`.
+    ///
+    /// The slot written back is the raw disk slot (which carries the
+    /// in-inode region) overlaid with the authoritative inode: an
+    /// allocating write defers its inode to writeback, so the raw slot's
+    /// size, block map, link count and times can be stale, and writing
+    /// them back would roll the file back to before that write. The
+    /// merged inode is installed as the cached inode, as the
+    /// `write_inode` funnel does; callers must not refresh the cache
+    /// from disk afterwards.
     pub(crate) async fn xattr_store(
         &self,
         inode_no: u32,
@@ -513,6 +528,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !entries.is_empty() {
             self.ensure_ext_attr_feature().await?;
         }
+        // The authoritative inode: its `i_blocks` already counts the old
+        // xattr block (if any) and every deferred data allocation, so the
+        // block accounting below is a delta on it, never on the raw
+        // slot's stale count.
+        let mut inode = self.authoritative_inode(inode_no).await?;
         let spb = (self.block_size() / 512) as u32;
         // Fill the inode body in order; what does not fit goes to the block.
         let mut in_body: Vec<XEntry> = Vec::new();
@@ -548,7 +568,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 }
             }
         }
-        let mut blocks = le32(&st.raw, 28);
+        let mut blocks = inode.blocks;
         let mut block_no = st.block_no;
         if in_block.is_empty() {
             if block_no != 0 {
@@ -572,18 +592,31 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
             block_no = fresh;
         }
-        st.raw[28..32].copy_from_slice(&blocks.to_le_bytes());
+        inode.blocks = blocks;
+        inode.file_acl = block_no;
+        inode.has_xattrs = block_no != 0 || !in_body.is_empty();
+        if let Some(perms) = mode {
+            inode.mode = (inode.mode & 0xF000) | (perms & 0o7777);
+        }
+        inode.touch_ctime(Self::now_secs());
+        // Overlay the authoritative inode on the raw slot. `encode_into`
+        // writes neither `i_file_acl` nor the in-inode region, so the
+        // attribute bytes laid out above survive; `i_file_acl` is then
+        // written explicitly, as before.
+        inode.encode_into(&mut st.raw);
         st.raw[104..108].copy_from_slice(&(block_no as u32).to_le_bytes());
         st.raw[118..120].copy_from_slice(&((block_no >> 32) as u16).to_le_bytes());
-        if let Some(perms) = mode {
-            let m = le16(&st.raw, 0);
-            let m = (m & 0xF000) | (perms & 0o7777);
-            st.raw[0..2].copy_from_slice(&m.to_le_bytes());
-        }
-        let now = Self::now_secs();
-        st.raw[12..16].copy_from_slice(&now.to_le_bytes()); // i_ctime
         let _ = metadata_csum::write_inode_checksum(&self.superblock, inode_no, &mut st.raw);
-        self.write_byte_range(st.raw_off, &st.raw).await
+        self.write_byte_range(st.raw_off, &st.raw).await?;
+        // Keep the cached inode identical to what was just written, as
+        // the `write_inode` funnel does (root cache included).
+        if inode_no == super::super::EXT2_ROOT_INO {
+            *self.root_inode.lock() = Some(inode);
+        }
+        if let Some(node) = self.icache_get(inode_no) {
+            node.set_cached_inode(inode);
+        }
+        Ok(())
     }
 
     /// On inode deletion: release the xattr block (`ext4_xattr_delete_inode`).
