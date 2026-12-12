@@ -508,13 +508,14 @@ slow path only; a full table counts (`overflowed`) and does not track.
 watchdog scans it from a timer interrupt); a slot changing hands mid-read
 is skipped. Nothing is recorded until the scheduler installs `set_hooks`.
 
-### 3.13 Single-CPU function calls (`smp_call`)
+### 3.13 Cross-CPU function calls (`smp_call`)
 
 ```rust
 pub type CallFn = fn(u64) -> u64;
 pub enum CallError { Offline, Unavailable, Timeout }
 pub const PENDING_SPIN_LIMIT: u64;
 pub fn call_on_cpu(cpu: u32, func: CallFn, arg: u64) -> Result<u64, CallError>;
+pub fn call_on_many(targets: &CpuMask, func: CallFn, arg: u64) -> Result<(), CallError>;
 pub fn service_pending_calls();
 pub fn serviced_count() -> u64;
 ```
@@ -533,6 +534,15 @@ for. `func` runs in interrupt context, possibly on top of a lock spin, so it
 must not take locks, sleep or allocate. An offline or out-of-range target
 gives `Offline`. Before an interrupt controller wires the IPI, the answer is
 `Unavailable`.
+
+`call_on_many` is `smp_call_function_many(mask, func, info, 1)` over the
+online CPUs in `targets` (the caller's own CPU, if included, runs `func`
+inline). It reserves and publishes every target's mailbox, raises one IPI
+for all of them, and then waits for each, so the calls run in parallel. It
+never waits for a mailbox while it holds another: a target whose mailbox is
+taken is reserved only after the calls already published have completed.
+Offline targets are skipped; the first `Unavailable` or `Timeout` is
+returned after every other target has run.
 
 ### 3.14 Big-endian CRC-32 (`crc32`)
 

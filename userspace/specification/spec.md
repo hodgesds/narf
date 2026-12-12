@@ -913,6 +913,15 @@ pub enum AuxEntry { /* ... */ RseqFeatureSize(u64), RseqAlign(u64) }
   work never runs again).
 - **auxv.** `AT_RSEQ_FEATURE_SIZE` (27) is 33 and `AT_RSEQ_ALIGN` (28) 64,
   for native and IA-32 images.
+- **membarrier.** `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ` and
+  `MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ` are in the QUERY mask. The
+  registration sets `PRIVATE_EXPEDITED` (not its ready bit) with the rseq
+  pair, so `GET_REGISTRATIONS` reports both registration commands while
+  `PRIVATE_EXPEDITED` still answers `EPERM`. The command answers `EPERM`
+  unregistered, takes `MEMBARRIER_CMD_FLAG_CPU` (and no other flag) to name
+  one CPU, the caller's included (a CPU id that is not online is a
+  success), and otherwise interrupts every other online CPU; each runs
+  `ipi_rseq` for its thread if it is in the caller's address space.
 - Linux shows no rseq field in `/proc/<pid>/status` or `sched`, nor does
   NARF.
 `SO_PEERSEC` and `SO_PEERPIDFD` report `ENOPROTOOPT` while NARF has no Linux
