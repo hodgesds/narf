@@ -533,7 +533,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // block accounting below is a delta on it, never on the raw
         // slot's stale count.
         let mut inode = self.authoritative_inode(inode_no).await?;
-        let spb = (self.block_size() / 512) as u32;
+        let spb = (self.block_size() / 512) as u64;
         // Fill the inode body in order; what does not fit goes to the block.
         let mut in_body: Vec<XEntry> = Vec::new();
         let mut in_block: Vec<XEntry> = Vec::new();
