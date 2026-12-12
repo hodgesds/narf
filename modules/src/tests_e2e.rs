@@ -3211,9 +3211,28 @@ fn _force_imports() -> String {
     "ok".to_string()
 }
 
+/// The `pci_tbl` device ids `forcedeth.ko` registers (Linux
+/// `drivers/net/ethernet/nvidia/forcedeth.c`, vendor 0x10de).
+const FORCEDETH_MODULE_MATCHES: [(u16, &str); 40] = {
+    const IDS: [u16; 40] = [
+        0x01c3, 0x0066, 0x00d6, 0x0086, 0x008c, 0x00e6, 0x00df, 0x0056, 0x0057, 0x0037, 0x0038,
+        0x0268, 0x0269, 0x0372, 0x0373, 0x03e5, 0x03e6, 0x03ee, 0x03ef, 0x0450, 0x0451, 0x0452,
+        0x0453, 0x054c, 0x054d, 0x054e, 0x054f, 0x07dc, 0x07dd, 0x07de, 0x07df, 0x0760, 0x0761,
+        0x0762, 0x0763, 0x0ab0, 0x0ab1, 0x0ab2, 0x0ab3, 0x0d7d,
+    ];
+    let mut out = [(0u16, "forcedeth"); 40];
+    let mut i = 0;
+    while i < IDS.len() {
+        out[i].0 = IDS[i];
+        i += 1;
+    }
+    out
+};
+
 // The physical packet paths are exercised by the driver crates' host KABI
-// models. QEMU does not emulate these NICs: this test instead loads the actual
-// ET_REL artifacts, resolves their imports, invokes probe rejection and unloads.
+// models. QEMU does not emulate these NICs (RTL8125, ConnectX-3, nForce): this
+// test instead loads the actual ET_REL artifacts, resolves their imports,
+// invokes probe rejection and unloads.
 fn e2e_wired_module_images() -> TestResult {
     use narf_bus::driver_match::{__module_thunk_for_test, count, register, registered};
     use narf_bus::{MatchKind, PciMatch};
@@ -3240,6 +3259,8 @@ fn e2e_wired_module_images() -> TestResult {
             0x15b3,
             &[(0x1003, "mlx4-connectx3"), (0x1007, "mlx4-connectx3-pro")][..],
         ),
+        // Linux forcedeth `pci_tbl`, every row under one name.
+        ("forcedeth", 0x10de, &FORCEDETH_MODULE_MATCHES[..]),
     ] {
         let Some(initramfs) = narf_initramfs::staged() else {
             return TestResult::Fail("wired module initramfs missing");
