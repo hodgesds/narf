@@ -384,6 +384,8 @@ inherits it and exec replaces it. Interpreter/library ranges, later JIT
 mappings, and BSS beyond the last executable file byte do not enlarge this
 code span. Procfs `Maps` queries use address-space metadata snapshots, while
 only `Vmas` queries collect page residency, PSS, and NUMA policy details.
+Both queries read file identity and smaps flags from one sorted snapshot of
+the mmap owner table. They skip argv, file descriptor and credential snapshots.
 `mmap(2)` of a file records the same identity on the mapping's file-owner row
 (`mapped_file::MappingProvenance`: `st_dev`, `st_ino`, and the fd's recorded
 open path), so it follows munmap/MAP_FIXED splits, mremap and fork exactly as
