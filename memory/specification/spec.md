@@ -1453,9 +1453,10 @@ impl AddressSpace {
         &self,
         region: HugeRegion,
     ) -> Result<(), AddressSpaceError>;
-    /// Remove an exact huge mapping and return its backing to the pool.
+    /// Remove an exact huge mapping and return its backing to the pool;
+    /// the length it had.
     pub fn unmap_huge_region(&self, base: VirtAddr)
-        -> Result<(), AddressSpaceError>;
+        -> Result<u64, AddressSpaceError>;
     /// The page size of the hugetlb VMA containing `va`, if any
     /// (`huge_page_size(hstate_vma(vma))`; mremap's `align_hugetlb`).
     pub fn hugetlb_page_size_at(&self, va: VirtAddr) -> Option<u64>;

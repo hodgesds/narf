@@ -97,11 +97,12 @@ fn munmap_core(as_ref: &AddressSpace, base: u64, requested_len: u64) -> Result<u
 #[cfg(feature = "native-ring")]
 pub(crate) fn munmap_native_v1(as_ref: &AddressSpace, base: u64) -> Result<(), ()> {
     let base = VirtAddr::new(base);
-    match as_ref.unmap_region(base) {
-        // The closed VMA's policy goes with it.
-        Ok(region) => drop_mbind_range(as_ref.identity(), base.as_u64(), region.len),
+    let len = match as_ref.unmap_region(base) {
+        Ok(region) => region.len,
         Err(_) => as_ref.unmap_huge_region(base).map_err(|_| ())?,
-    }
+    };
+    // The closed VMA's policy goes with it, a hugetlb VMA's too.
+    drop_mbind_range(as_ref.identity(), base.as_u64(), len);
     crate::mapped_file::unmap_current(base.as_u64());
     // The mapping's dirty pages stay in the file cache (see sys_munmap).
     crate::mapped_file::unmapped();
@@ -202,6 +203,57 @@ pub(crate) fn sys_munmap(ctx: &mut dyn TrapContext) {
         Err(errno) => ctx.set_return(errno_ret(errno)),
     }
 }
+
+/// The native ring's base-only `munmap` closes a hugetlb VMA as it does a
+/// base-page one, and the VMA's range policy goes with it (`vma_close` →
+/// `mpol_put`).
+#[cfg(feature = "native-ring")]
+fn smoke_munmap_native_drops_hugetlb_policy() -> narf_kernel_test::TestResult {
+    use crate::abi_test_support::*;
+    const HUGE: u64 = 2 << 20;
+    const MAP_PRIVATE_ANONYMOUS_HUGETLB: u64 = 0x02 | 0x20 | 0x4_0000;
+    const MPOL_BIND: u64 = 2;
+    let mut no_huge_pages = false;
+    let result = with_setup(|| {
+        install_test_address_space()?;
+        let args = SyscallArgs {
+            arg0: 0,
+            arg1: HUGE,
+            arg2: 3,
+            arg3: MAP_PRIVATE_ANONYMOUS_HUGETLB,
+            arg4: u64::MAX,
+            arg5: 0,
+        };
+        let base = match call(Syscall::Mmap.raw(), args) {
+            Some(base) if base > 0 => base as u64,
+            _ => {
+                no_huge_pages = true;
+                return Ok(());
+            }
+        };
+        let node0 = 1u64;
+        let mbind = a4(base, HUGE, MPOL_BIND, &node0 as *const u64 as u64, 64);
+        let scope = crate::handlers::__test_mbind_scope();
+        let bound = || crate::handlers::__test_mbind_policy_at(scope, base).is_some();
+        if call(Syscall::Mbind.raw(), mbind) != Some(0) || !bound() {
+            return Err("mbind of a hugetlb VMA failed");
+        }
+        let space = current_address_space().ok_or("no test address space")?;
+        if munmap_native_v1(&space, base).is_err() {
+            return Err("the native munmap of a hugetlb VMA failed");
+        }
+        if bound() {
+            return Err("the native munmap left the hugetlb VMA's policy");
+        }
+        Ok(())
+    });
+    if no_huge_pages {
+        return narf_kernel_test::TestResult::Skip("no 2 MiB huge pages for MAP_HUGETLB");
+    }
+    result
+}
+#[cfg(feature = "native-ring")]
+narf_kernel_test::kernel_test_in!("syscall_abi", smoke_munmap_native_drops_hugetlb_policy);
 
 #[cfg(target_arch = "x86_64")]
 mod tests {

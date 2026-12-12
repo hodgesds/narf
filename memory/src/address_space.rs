@@ -6338,8 +6338,8 @@ impl AddressSpace {
     }
 
     /// Remove a huge region at exactly `base`, returning all backing to the
-    /// boot-reserved hugepage pool.
-    pub fn unmap_huge_region(&self, base: VirtAddr) -> Result<(), AddressSpaceError> {
+    /// boot-reserved hugepage pool. Returns the length it had.
+    pub fn unmap_huge_region(&self, base: VirtAddr) -> Result<u64, AddressSpaceError> {
         let _vma_guard = self.vma_transaction.lock();
         let region = {
             let mut huge = self.huge_regions.lock();
@@ -6368,7 +6368,7 @@ impl AddressSpace {
         for frame in region.frames {
             crate::hugepage::free_hugepage(frame);
         }
-        Ok(())
+        Ok(region.len)
     }
 
     /// Grow an existing region in place to `new_len` (the `mremap(2)`
