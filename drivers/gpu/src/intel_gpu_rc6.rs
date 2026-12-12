@@ -786,6 +786,37 @@ impl Rc6Residency {
     }
 }
 
+/// Residency accumulator scoped to one GT incarnation. The raw
+/// GEN6_GT_GFX_RC6 counter wraps every 2^32 * 1.28 us (~92 minutes), so
+/// publishing it directly makes residency run backwards; i915's
+/// `intel_rc6_residency_ns` accumulates wrap-safe deltas instead. A new
+/// user epoch is a fresh GT incarnation (reset/recovery), whose counter
+/// may restart, so the accumulator re-primes rather than folding the
+/// restart in as a wrap.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EpochResidency {
+    epoch: u64,
+    residency: Rc6Residency,
+}
+
+impl EpochResidency {
+    pub const fn new() -> Self {
+        Self {
+            epoch: 0,
+            residency: Rc6Residency::new(),
+        }
+    }
+
+    /// Fold one raw sample from `epoch`; returns monotonic residency ms.
+    pub fn update_ms(&mut self, epoch: u64, raw: u32) -> u64 {
+        if epoch != self.epoch {
+            self.epoch = epoch;
+            self.residency = Rc6Residency::new();
+        }
+        self.residency.update(raw) / 1_000_000
+    }
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 pub mod tests {
     //! Fixtures for the RC6 conversation. The fake is a
@@ -1504,6 +1535,23 @@ pub mod tests {
         // A stalled counter contributes nothing.
         if acc2.update(0x0000_0100) != expect {
             return TestResult::Fail("a repeated sample must not double-count");
+        }
+        // Epoch-scoped residency is monotonic across the counter wrap and
+        // re-primes on a fresh GT incarnation instead of folding a counter
+        // restart in as a wrap.
+        let mut epoch = EpochResidency::new();
+        if epoch.update_ms(1, 0xFFFF_0000) != 0 {
+            return TestResult::Fail("first epoch sample must prime");
+        }
+        // +0x20000 counts across the wrap = 167772160 ns = 167 ms.
+        if epoch.update_ms(1, 0x0001_0000) != 167 {
+            return TestResult::Fail("epoch residency must accumulate across wrap");
+        }
+        if epoch.update_ms(2, 0x0001_0000) != 0 {
+            return TestResult::Fail("new epoch must re-prime residency");
+        }
+        if epoch.update_ms(2, 0x0001_0000 + 781_250) != 1000 {
+            return TestResult::Fail("epoch residency must count from its prime");
         }
         TestResult::Pass
     }

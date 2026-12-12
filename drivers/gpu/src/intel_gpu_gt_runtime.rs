@@ -372,6 +372,7 @@ struct Backend {
     power_controls: Arc<crate::intel_gpu_power_controls::PowerControls>,
     ccs_control: Option<Arc<crate::intel_gpu_ccs_control::Control>>,
     usm: Option<Arc<crate::intel_gpu_xe_usm::Usm>>,
+    rc6_residency: IrqSafeSpinLock<crate::intel_gpu_rc6::EpochResidency>,
 }
 
 impl crate::intel_gpu_user::UserBackend for Backend {
@@ -1325,7 +1326,14 @@ impl crate::intel_gpu_user::UserBackend for Backend {
             .pending
             .window
             .read32(crate::intel_gpu_rc6::GEN6_GT_GFX_RC6);
-        (raw != u32::MAX).then_some((u64::from(raw) * 1280) / 1_000_000)
+        if raw == u32::MAX {
+            return None;
+        }
+        // The 32-bit counter wraps every ~92 minutes; publish the
+        // wrap-safe accumulated residency for this epoch, as i915's
+        // intel_rc6_residency_ns does, not the raw counter.
+        let epoch = self.epoch.load(Ordering::Acquire);
+        Some(self.rc6_residency.lock().update_ms(epoch, raw))
     }
     fn main_gt_act_freq_mhz(&self) -> Option<u32> {
         if self.epoch.load(Ordering::Acquire) == 0 {
@@ -1945,6 +1953,7 @@ pub(crate) fn start_pending() {
             power_controls: owner.power_controls.clone(),
             ccs_control: owner.ccs_control.clone(),
             usm: owner.usm.clone(),
+            rc6_residency: IrqSafeSpinLock::new(crate::intel_gpu_rc6::EpochResidency::new()),
         });
         if owner.pending.card.install_user_backend(backend).is_err() {
             log(
