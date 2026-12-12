@@ -1302,3 +1302,41 @@ kernel_test_in!(
     "drivers/net/rtl8127",
     smoke_rtl8127_tx_timeout_recovery_fixture
 );
+
+// ── TX: OWN checked before the slot buffer is touched ───────────────
+
+fn smoke_rtl8127_tx_own_slot_untouched() -> TestResult {
+    use super::{NicError, TxMeta};
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    // Slot 0 still device-owned (e.g. a timed-out post the head has
+    // wrapped back onto), its buffer holding that post's bytes.
+    // SAFETY: fixture-owned TX ring and slot buffer (TX_BUF_LEN
+    // bytes); every offset is in bounds.
+    unsafe {
+        for i in 0..128u64 {
+            device.tx_pool[0]
+                .cpu_mut_ptr_at::<u8>(i)
+                .write_volatile(0x5A);
+        }
+        device
+            .tx_ring
+            .cpu_mut_ptr_at::<u32>(0)
+            .write_volatile(TXD_OWN | TXD_FS | TXD_LS | 128);
+    }
+    if device.transmit(&[0xAAu8; 64], &TxMeta::plain()) != Err(NicError::TxRingFull) {
+        return TestResult::Fail("rtl8127 TX posted onto a device-owned slot");
+    }
+    for i in 0..128u64 {
+        // SAFETY: same buffer as above; i < TX_BUF_LEN.
+        let b = unsafe { device.tx_pool[0].cpu_ptr_at::<u8>(i).read_volatile() };
+        if b != 0x5A {
+            return TestResult::Fail("rtl8127 TX overwrote a device-owned slot buffer");
+        }
+    }
+    if *device.tx_head.lock() != 0 {
+        return TestResult::Fail("rtl8127 TX advanced the head past a device-owned slot");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/rtl8127", smoke_rtl8127_tx_own_slot_untouched);

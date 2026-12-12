@@ -993,12 +993,6 @@ impl Rtl8126Nic {
         let mut head_g = self.tx_head.lock();
         let slot = (*head_g) as usize % RING_LEN;
         let phys = self.tx_pool[slot].dma_addr().raw();
-        // SAFETY: identity-mapped DMA buffer.
-        unsafe {
-            for (i, b) in frame.iter().enumerate() {
-                core::ptr::write_volatile(self.tx_pool[slot].cpu_mut_ptr_at::<u8>(i as u64), *b);
-            }
-        }
         let ring_phys = self.tx_ring.dma_addr().raw();
         let desc_addr = ring_phys + (slot * 16) as u64;
 
@@ -1008,6 +1002,19 @@ impl Rtl8126Nic {
         };
         if cur_flags & TXD_OWN != 0 {
             return Err(NicError::TxRingFull);
+        }
+
+        // Copy only once the slot is CPU-owned: with OWN still set
+        // the device may be reading this buffer (e.g. a timed-out
+        // post the head has wrapped back onto). rtl8125 `transmit`
+        // checks OWN first too; Linux `rtl8169_start_xmit` never
+        // fills a slot its cur_tx/dirty_tx accounting shows in use.
+        // SAFETY: identity-mapped DMA buffer of TX_BUF_LEN bytes;
+        // `frame.len() <= TX_BUF_LEN` was checked above.
+        unsafe {
+            for (i, b) in frame.iter().enumerate() {
+                core::ptr::write_volatile(self.tx_pool[slot].cpu_mut_ptr_at::<u8>(i as u64), *b);
+            }
         }
 
         // Descriptor format from the offload request. VER_70 is
