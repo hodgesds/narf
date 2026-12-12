@@ -4,8 +4,8 @@
 
 //! Host KABI/device model for the *compiled module* paths. Bus addresses are
 //! deliberately unrelated to CPU pointers. Register layouts are checked
-//! against Linux r8169_main.c / mlx4 / vmxnet3_defs.h (not driver encoder
-//! round trips).
+//! against Linux r8169_main.c / mlx4 / igb / vmxnet3_defs.h (not
+//! driver encoder round trips).
 #![allow(dead_code)]
 extern crate std;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -125,6 +125,8 @@ pub struct Model {
     pub fd_tx_error: bool,
     pub fd_mac_resets: usize,
     pub fd_txrx_resets: usize,
+    pub pci_commands: Vec<(u16, u16)>,
+    pub igb_resets: usize,
     /// vmxnet3: every MMIO write as (BAR handle, offset, value), in order.
     pub vmx_writes: Vec<(u64, u64, u32)>,
     /// vmxnet3: `GET_LINK` reply (bit 0 carrier, bits 31:16 Mbps).
@@ -364,6 +366,100 @@ impl Model {
                     self.regs.insert((1, 0x194), data);
                 }
             }
+            _ => {}
+        }
+    }
+    /// An 82576 (igb) with link up at 1000/full and MAC 02:01:02:03:04:05
+    /// in receive address 0, as the NVM auto-load leaves it.
+    pub fn setup_igb(&mut self) {
+        self.vendor = 0x8086;
+        self.device = 0x10c9;
+        self.auto_tx = true;
+        // STATUS: FD | LU | SPEED_1000 (Linux e1000_defines.h).
+        self.regs.insert((1, 0x8), 0x83);
+        // EECD.AUTO_RD: the NVM auto-read after a reset has completed.
+        self.regs.insert((1, 0x10), 1 << 9);
+        self.regs.insert((1, 0x5400), 0x0302_0102);
+        self.regs.insert((1, 0x5404), 0x8000_0504);
+    }
+    /// Complete every TX descriptor between TDH and TDT the way the
+    /// controller writes back an advanced data descriptor (DD in STA).
+    pub fn complete_igb(&mut self) {
+        let ring = u64::from(self.reg(1, 0x3800)) | (u64::from(self.reg(1, 0x3804)) << 32);
+        let slots = (self.reg(1, 0x3808) / 16) as usize;
+        let tail = self.reg(1, 0x3818) as usize;
+        let mut head = self.reg(1, 0x3810) as usize;
+        // SAFETY: model owns the mapped coherent descriptor and payload memory.
+        unsafe {
+            while head != tail {
+                assert_ne!(self.reg(1, 0x3828) & (1 << 25), 0, "TX queue 0 disabled");
+                assert_ne!(self.reg(1, 0x400) & 2, 0, "TCTL.EN clear");
+                let d = self.ptr(ring).add(head * 16);
+                let addr = d.cast::<u64>().read_unaligned();
+                let cmd = d.add(8).cast::<u32>().read_unaligned();
+                let olinfo = d.add(12).cast::<u32>().read_unaligned();
+                // Linux igb_tx_cmd_type: DTYP_DATA | DEXT | IFCS, plus
+                // EOP | RS for a single-descriptor frame.
+                assert_eq!(cmd & 0xfff0_0000, 0x2b30_0000, "advanced data command");
+                let len = (cmd & 0xffff) as usize;
+                assert_eq!(olinfo >> 14, len as u32, "PAYLEN");
+                self.sent
+                    .push(core::slice::from_raw_parts(self.ptr(addr), len).to_vec());
+                d.add(12).cast::<u32>().write_unaligned(olinfo | 1);
+                head = (head + 1) % slots;
+            }
+        }
+        self.regs.insert((1, 0x3810), head as u32);
+    }
+    /// Receive `packet` into the descriptor at RDH with write-back
+    /// `status` (STATERR: DD = bit 0, EOP = bit 1, errors in 31:24).
+    pub fn inject_igb(&mut self, packet: &[u8], status: u32) {
+        assert_ne!(self.reg(1, 0x2828) & (1 << 25), 0, "RX queue 0 disabled");
+        assert_ne!(self.reg(1, 0x100) & 2, 0, "RCTL.EN clear");
+        let ring = u64::from(self.reg(1, 0x2800)) | (u64::from(self.reg(1, 0x2804)) << 32);
+        let slots = (self.reg(1, 0x2808) / 16) as usize;
+        let head = self.reg(1, 0x2810) as usize;
+        assert_ne!(
+            head as u32,
+            self.reg(1, 0x2818),
+            "no RX descriptor owned by the NIC"
+        );
+        // SAFETY: model owns these mapped, aligned DMA allocations.
+        unsafe {
+            let d = self.ptr(ring).add(head * 16);
+            let addr = d.cast::<u64>().read_unaligned();
+            assert_eq!(
+                d.add(8).cast::<u64>().read_unaligned(),
+                0,
+                "read format: hdr_addr 0"
+            );
+            core::ptr::copy_nonoverlapping(packet.as_ptr(), self.ptr(addr), packet.len());
+            // Write-back replaces the buffer address with RSS/packet info.
+            d.cast::<u64>().write_unaligned(0x0123_4567_0000_0011);
+            d.add(8).cast::<u32>().write_unaligned(status);
+            d.add(12).cast::<u16>().write_unaligned(packet.len() as u16);
+            d.add(14).cast::<u16>().write_unaligned(0);
+        }
+        self.regs.insert((1, 0x2810), ((head + 1) % slots) as u32);
+    }
+    fn igb_write(&mut self, bar: u64, off: u64, value: u32) {
+        if bar != 1 {
+            return;
+        }
+        match off {
+            // CTRL.RST: a global reset returns the queue, receive and
+            // transmit enables to their defaults and self-clears.
+            0 if value & (1 << 26) != 0 && !self.stuck_reset => {
+                self.igb_resets += 1;
+                self.regs.insert((1, 0), value & !((1 << 26) | (1 << 2)));
+                for reg in [0x100, 0x400, 0x2810, 0x2818, 0x2828, 0x3810, 0x3818, 0x3828] {
+                    self.regs.insert((1, reg), 0);
+                }
+            }
+            0x20 => {
+                self.regs.insert((1, off), value | (1 << 28));
+            }
+            0x3818 if self.auto_tx => self.complete_igb(),
             _ => {}
         }
     }
@@ -919,7 +1015,8 @@ extern "C" fn narf_dma_retain_on_teardown(_: u64, r: u32) -> i32 {
     0
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn narf_pci_command(_: u64, _: u16, set: u16, out: *mut u16) -> i32 {
+unsafe extern "C" fn narf_pci_command(_: u64, clear: u16, set: u16, out: *mut u16) -> i32 {
+    MODEL.lock().unwrap().pci_commands.push((clear, set));
     // SAFETY: this mock implements the KABI contract; the driver supplies live, aligned outputs and in-bounds buffers.
     unsafe {
         out.write(set);
@@ -956,6 +1053,10 @@ fn read(bar: u64, off: u64) -> u32 {
     if m.vendor == 0x10de && off == 0x130 {
         // UnknownSetupReg5 bit 31: the MAC came out of reset.
         return m.reg(bar, off) | (1 << 31);
+    }
+    if m.vendor == 0x8086 && bar == 1 && off == 0xc0 {
+        // ICR is clear-on-read.
+        return m.regs.insert((bar, off), 0).unwrap_or(0);
     }
     if m.vendor == 0x15b3 && bar == 1 && (0x90000..0x90100).contains(&off) {
         m.catas_reads += 1;
@@ -1081,6 +1182,8 @@ fn write(bar: u64, off: u64, value: u32, width: usize) {
         }
     } else if m.vendor == 0x10de {
         m.fd_write(off, value, old);
+    } else if m.vendor == 0x8086 {
+        m.igb_write(bar, off, value);
     } else if m.vendor == 0x15ad {
         m.vmx_writes.push((bar, off, value));
         m.vmxnet3_write(bar, off, value);

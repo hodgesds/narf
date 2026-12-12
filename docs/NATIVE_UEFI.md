@@ -108,15 +108,15 @@ root from NVMe depends on the nvme module autoloading before root
 mount. aarch64 release images carry no initramfs and autoload no
 modules; the aarch64 release image is not config-driven, so its kernel
 stays all built in and the aarch64 set (those 18 plus forcedeth,
-i40e, ixgbe and vmxnet3)
-ships in the packages and the release assets only.
+i40e, igb, ixgbe and vmxnet3) ships in the packages and the
+release assets only.
 
 The same `.ko` files are published as flat per-architecture files with
 the release assets (named `<stem>-<arch>.ko`, for example
 `narf_drivers_nvme-x86_64.ko`), and installed packages stage them under
 `/usr/lib/narf/modules/<version>/`. Of those packaged and asset copies,
 the 6 config-driven ones are ABI-stamped (copied from the image build);
-the 12 from the standalone step on x86_64 — and all 22 on aarch64 — are
+the 12 from the standalone step on x86_64 — and all 23 on aarch64 — are
 built without a `--kernel-abi` stamp, so whether the loader accepts
 those against the release kernel is first-tag verification, not yet
 proven.

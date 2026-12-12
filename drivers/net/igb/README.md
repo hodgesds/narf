@@ -10,8 +10,10 @@ enable. `igb/vmdq.rs` holds the SR-IOV/VMDq pool support, and the
 crate implements `HwNic`.
 
 Dual-build: the built-in build compiles the real driver; the `.ko`
-build registers through the `narf_register_pci_driver` KSYMTAB export
-and is registration-only until the device datapath ABI lands.
+build (`src/module_probe.rs`) is a single-queue datapath over the device
+KABI and the shared module platform — reset, MAC, queue-0 advanced RX/TX
+rings, one MSI-X vector or polling, queued TX with ring recovery, and an
+exit-time DMA quiesce. See §6 of the specification.
 
 - Spec: [`../specification/igb.md`](../specification/igb.md) ·
   [drivers/net specification](../specification/spec.md)
