@@ -347,6 +347,25 @@ fn smoke_battery_hook_thinkpad() -> TestResult {
         {
             return TestResult::Fail("charge_behaviour auto");
         }
+        // Firmware acknowledges but ignores both writes. The driver
+        // must not report success or use the requested values as bounds
+        // for the next store. Start and stop are still 40 and 100.
+        SLEPT_MS.store(0, Ordering::Release);
+        fw.stuck.store(true, Ordering::Release);
+        if bat.store("charge_start_threshold", "75") != Some(Err(eio()))
+            || bat.store("charge_stop_threshold", "60") != Some(Err(eio()))
+            || SLEPT_MS.load(Ordering::Acquire) != 1000
+        {
+            return TestResult::Fail(
+                "ignored threshold writes must retry read-back once then fail",
+            );
+        }
+        fw.stuck.store(false, Ordering::Release);
+        if bat.store("charge_control_start_threshold", "70") != Some(Ok(()))
+            || bat.show("charge_start_threshold").as_deref() != Ok("70\n")
+        {
+            return TestResult::Fail("ignored stop threshold poisoned the next start write");
+        }
         TestResult::Pass
     })();
     battery_hook_unregister(id);

@@ -297,6 +297,15 @@ readers never read MSRs or wait for another CPU. Workers
 cover CPUs online at startup; bringing a later hotplugged CPU into telemetry
 is not implemented yet.
 
+`freq_invariance::install()` tells the scheduler's load averages how fast each CPU
+ran (`narf_scheduler::pelt::set_frequency_hook`). In its tick a CPU reads its own
+APERF and MPERF, with interrupts masked, and reports their ratio to that of the
+highest frequency (Linux `arch_scale_freq_tick`). That one is the turbo frequency
+for four cores on Intel, or the base frequency without turbo (`no_turbo`). On AMD it
+is the middle between the nominal and the highest one, from CAP1 or from `_CPC`.
+Where this is not known, and on aarch64, every CPU counts as at its highest
+frequency. So it does, for good, after a read that failed or made no sense.
+
 Each logical CPU has a directory at `/sys/devices/system/cpu/cpufreq/policyN`.
 The `cpuN/cpufreq` symlink resolves to the same directory. It carries
 the measured frequency and the Linux cpufreq policy controls, registered by
@@ -2871,6 +2880,13 @@ than one `monitor::POLL_INTERVAL_MS`, and `None` otherwise —
 unknown, never a stale or fabricated value. A system on which
 nothing reads GPU sensors therefore has no `gpu_temp_mc`. Navi31's SMU throttling-interrupt counter is likewise not live counting: it will count (`amdgpu_navi31_thermal::Status::throttling`) once the platform run loop lands and drives `Monitor::handle`, but today no production caller of it exists and the counter stays zero — wired code awaiting its activator. Throttler start/stop transitions are not logged: Linux logs nothing on throttle interrupts for Navi22/31/48 and never logs a stop anywhere, so the gap stands as Linux parity — no transition logging and no periodic diffing.
 
+On ACPI SBS systems, the kernel boot option `sbs.disable_charger_broadcasts=1`
+requests that each discovered pack stop broadcasting charging current and
+voltage to the charger (BatteryMode bit 14). Use it only on platforms that
+manage charging without those broadcasts. By default the firmware setting
+is untouched; `=0` does not force broadcasts back on. A configuration
+error is logged for that slot and does not hide an otherwise readable pack.
+
 The platform battery provider behind `StateProviders.battery`
 returns a list of readable packs from one inventory. Its first entry
 supplies the primary info and state; subsequent entries populate
@@ -2899,6 +2915,17 @@ produced it. An SBS battery that fails validation (NAK,
 implausible values, a nonzero status error code, a malformed
 block string) is reported absent by the provider — never
 published with fabricated values.
+
+SBS snapshots and the per-slot charging query use the same charge state.
+A pack flagged fully charged is Full only at zero current; while current
+flows its sign determines direction. Other packs are idle at zero and
+otherwise follow the discharging flag. A change of effective charge
+state during polling notifies listeners even if the status word is unchanged.
+The optional `PowerSource::capacity_level() -> Option<BatteryCapacityLevel>`
+query returns `None` for unsupported sources or failed reads. An SBS pack
+returns Unknown until initialized, then Full if flagged fully charged,
+Critical if fully discharged or asserting its remaining-capacity alarm,
+and Normal otherwise. Capacity level does not change with current direction.
 
 #### 3.7.1 Power monitor — the periodic watcher (Refs #750)
 
@@ -2932,6 +2959,17 @@ suspends the machine on a poll. The latest snapshot is cached for
 `latest()` so diagnostics and the UI can read the last polled state
 without re-evaluating AML; the watcher owns the button-counter
 drain cadence.
+
+#### 3.7.2 SBS charger telemetry
+
+The ACPI SBS driver exposes a responding SBS charger as the read-only
+`/sys/class/power_supply/sbs-charger` mains supply independently of any
+battery pack. `sbs_revision` and `sbs_selector_support` describe the
+capabilities at discovery; `online`, `present` (battery present), `status`,
+`sbs_charger_level`, and `sbs_status_word` read the live charger status.
+Reserved levels/revisions are reported as `unknown`; unreadable live
+properties return an I/O error, not zero. Reading these files does not
+program the charger or select a battery.
 
 ## 4. Invariants & safety properties
 

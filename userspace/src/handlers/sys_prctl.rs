@@ -169,7 +169,8 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok(u64::from(issecure(task, SECURE_KEEP_CAPS))));
         }
         PR_SET_CHILD_SUBREAPER => {
-            modify_prctl(task, |s| s.child_subreaper = arg_a != 0);
+            // `signal->is_child_subreaper`: of the process, not the thread.
+            modify_prctl(process_state_key(task), |s| s.child_subreaper = arg_a != 0);
             ctx.set_return(SyscallReturn::ok(0));
         }
         PR_GET_CHILD_SUBREAPER => {
@@ -179,7 +180,7 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(fail);
                 return;
             }
-            let v = read_prctl(task).child_subreaper as i32;
+            let v = read_prctl(process_state_key(task)).child_subreaper as i32;
             // SAFETY: `arg_a` is the user int pointer (non-zero, checked);
             // copy_to_user range-validates and SMAP-brackets the 4-byte write.
             // SAFETY: Valid memory or trusted environment
@@ -207,12 +208,11 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(EINVAL));
                 return;
             }
-            modify_prctl(task, |s| s.dumpable = arg_a != 0);
+            crate::proc_task::set_dumpable(task, arg_a != 0);
             ctx.set_return(SyscallReturn::ok(0));
         }
         PR_GET_DUMPABLE => {
-            let s = read_prctl(task);
-            ctx.set_return(SyscallReturn::ok(s.dumpable as u64));
+            ctx.set_return(SyscallReturn::ok(crate::proc_task::dumpable(task) as u64));
         }
         PR_SET_NO_NEW_PRIVS => {
             // `kernel/sys.c` PR_SET_NO_NEW_PRIVS:
@@ -486,6 +486,15 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             // NARF has no transparent huge pages; the per-process toggle is a
             // no-op and GET reports 0 (not disabled / not applicable).
             ctx.set_return(SyscallReturn::ok(0));
+        }
+        59 /* PR_SET_SYSCALL_USER_DISPATCH */ => {
+            ctx.set_return(crate::sud::prctl(
+                current_task_id(),
+                arg_a,
+                arg_b,
+                args.arg3,
+                args.arg4,
+            ));
         }
         65 /* PR_SET_MDWE */ => {
             // `kernel/sys.c::prctl_set_mdwe`:

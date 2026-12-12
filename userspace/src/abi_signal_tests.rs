@@ -49,7 +49,7 @@ fn smoke_signal_handler_and_waiter_dequeue_distinct_instances() -> TestResult {
         }
         let source = crate::handlers::shared_pending_key(FAKE_TASK);
         for value in [11, 22] {
-            if crate::handlers::sigqueue_store_and_raise_bit(source, SIG, -1, value, 1).is_none() {
+            if crate::handlers::__test_queue_signal(source, SIG, -1, value, 1).is_none() {
                 return Err("cannot queue signal instance");
             }
         }
@@ -130,8 +130,7 @@ fn check_failed_signal_frame(signum: u32, block_and_ignore_segv: bool) -> TestRe
         let source = crate::handlers::shared_pending_key(FAKE_TASK);
         let values: &[u64] = if signum >= 32 { &[11, 22] } else { &[11] };
         for &value in values {
-            if crate::handlers::sigqueue_store_and_raise_bit(source, signum, -1, value, 1).is_none()
-            {
+            if crate::handlers::__test_queue_signal(source, signum, -1, value, 1).is_none() {
                 return Err("cannot queue failing-frame signal");
             }
         }
@@ -188,7 +187,7 @@ fn smoke_signal_ignored_queue_has_no_phantom_pending_bit() -> TestResult {
         }
         let source = crate::handlers::shared_pending_key(FAKE_TASK);
         for value in [11, 22] {
-            if crate::handlers::sigqueue_store_and_raise_bit(source, SIG, -1, value, 1).is_none() {
+            if crate::handlers::__test_queue_signal(source, SIG, -1, value, 1).is_none() {
                 return Err("cannot seed ignored queued signals");
             }
         }
@@ -216,19 +215,14 @@ fn smoke_signal_ptrace_owns_only_its_pending_instance() -> TestResult {
     impl Drop for Detach {
         fn drop(&mut self) {
             crate::ptrace::__test_set_tracer(FAKE_TASK, None);
-            if let Some(state) = crate::ptrace::PTRACE_STATE.lock().as_mut() {
-                state.stopped.remove(&FAKE_TASK);
-                state.stop_signal.remove(&FAKE_TASK);
-                state.stop_payload.remove(&FAKE_TASK);
-                state.last_siginfo.remove(&FAKE_TASK);
-            }
+            crate::jobctl::__test_reset(FAKE_TASK);
         }
     }
     with_setup(|| {
         const SIG: u32 = 38;
         let shared = crate::handlers::shared_pending_key(FAKE_TASK);
         for (source, value) in [(FAKE_TASK, 11), (shared, 22), (shared, 33)] {
-            if crate::handlers::sigqueue_store_and_raise_bit(source, SIG, -1, value, 1).is_none() {
+            if crate::handlers::__test_queue_signal(source, SIG, -1, value, 1).is_none() {
                 return Err("cannot queue ptrace regression signals");
             }
         }
@@ -238,17 +232,15 @@ fn smoke_signal_ptrace_owns_only_its_pending_instance() -> TestResult {
             args: SyscallArgs::default(),
             attempts: 0,
         };
-        if !crate::ptrace::ptrace_intercept_signal(&mut ctx, SIG) {
+        // `ptrace_signal`: the delivery takes one instance and stops with it.
+        // There is no stack to sleep on here, so the stop stays.
+        if !crate::default_signal_delivery(&mut ctx, crate::handlers::SYSCALL_NUM_NONE)
+            || !crate::ptrace::is_task_ptrace_stopped(FAKE_TASK)
+        {
             return Err("queued signal did not enter ptrace stop");
         }
-        let captured = {
-            let state = crate::ptrace::PTRACE_STATE.lock();
-            state
-                .as_ref()
-                .and_then(|state| state.last_siginfo.get(&FAKE_TASK))
-                .copied()
-        }
-        .ok_or("ptrace did not capture owned siginfo")?;
+        let captured = crate::ptrace::__test_last_siginfo(FAKE_TASK)
+            .ok_or("ptrace did not capture owned siginfo")?;
         if u64::from_ne_bytes(captured[24..32].try_into().unwrap()) != 11 {
             return Err("ptrace captured a different instance's payload");
         }
@@ -262,13 +254,26 @@ fn smoke_signal_ptrace_owns_only_its_pending_instance() -> TestResult {
         if crate::handlers::sigwait_take(FAKE_TASK, crate::handlers::sig_bit(SIG)).is_some() {
             return Err("ptrace stop left its consumed instance pending");
         }
+        crate::ptrace::__test_set_tracee_stopped(FAKE_TASK, false);
         // A synchronous fault has supplied siginfo and owns no queued send.
-        if crate::handlers::sigqueue_store_and_raise_bit(shared, 11, -1, 44, 1).is_none() {
+        if crate::handlers::__test_queue_signal(shared, 11, -1, 44, 1).is_none() {
             return Err("cannot queue signal alongside synchronous fault");
         }
-        let fault_info = crate::handlers::ptrace_fault_siginfo(11, 0x80, 0x1234, 0);
-        if !crate::ptrace::ptrace_intercept_signal_info(&mut ctx, 11, Some(fault_info)) {
+        let fault = crate::handlers::SyncFaultInfo {
+            addr: 0x1234,
+            ..Default::default()
+        };
+        if !crate::handlers::default_sync_signal_delivery(&mut ctx, 14, fault)
+            || !crate::ptrace::is_task_ptrace_stopped(FAKE_TASK)
+        {
             return Err("synchronous fault did not enter ptrace stop");
+        }
+        let captured = crate::ptrace::__test_last_siginfo(FAKE_TASK)
+            .ok_or("ptrace did not capture the fault's siginfo")?;
+        if captured[0..4] != 11i32.to_ne_bytes()
+            || u64::from_ne_bytes(captured[16..24].try_into().unwrap()) != 0x1234
+        {
+            return Err("the fault's stop did not carry the fault's siginfo");
         }
         let pending = crate::handlers::sigwait_take_locked(shared, crate::handlers::sig_bit(11))
             .and_then(|(_, info)| info.map(|info| info.value));
@@ -1322,6 +1327,9 @@ fn smoke_abi_signal_pidfd_send_signal_delivers_siginfo() -> TestResult {
         if u32::from_le_bytes(rec[12..16].try_into().unwrap()) != SENDER_PID {
             return Err("pidfd_send_signal dropped si_pid (ssi_pid != sender)");
         }
+        if rec[16..20] != si[20..24] {
+            return Err("pidfd_send_signal dropped si_uid (ssi_uid != sender's)");
+        }
         // ssi_int@44 / ssi_ptr@48 carry sigqueue's sival payload.
         if u64::from_le_bytes(rec[48..56].try_into().unwrap()) != SIVAL {
             return Err("pidfd_send_signal dropped si_value (ssi_ptr)");
@@ -2263,4 +2271,227 @@ fn smoke_abi_signal_page_fault_si_code_maperr_vs_accerr() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_signal_page_fault_si_code_maperr_vs_accerr
+);
+
+/// RLIMIT_SIGPENDING is for all that waits for one real user, in any process,
+/// and for POSIX timers. Past it a realtime signal is refused, unless it is from
+/// kill(2), and a standard one loses its siginfo (`__send_signal_locked`).
+fn smoke_abi_signal_rlimit_sigpending_is_per_user() -> TestResult {
+    use crate::abi_timer_signal_tests::{int, long, take};
+    use crate::handlers::{
+        __test_queue_signal, __test_set_fsids, __test_set_rlimit, __test_signal_reset,
+        take_sigqueue_info,
+    };
+    use crate::ucounts::{Counted, Ucounts};
+
+    const USER: u32 = 4330;
+    const OTHER: u64 = 0x7100_0021;
+    const RLIMIT_SIGPENDING: usize = 11;
+    const SIGUSR1: u32 = 10;
+    const RT: u32 = 40;
+    const SI_QUEUE: i32 = -1;
+
+    let queue = |signum: u32, value: u32| {
+        let info = sigqueue_siginfo(signum, SI_QUEUE, FAKE_TASK as u32, u64::from(value));
+        let args = a2(FAKE_TASK, u64::from(signum), info.as_ptr() as u64);
+        call(Syscall::RtSigqueueinfo.raw(), args)
+    };
+    let timer = || {
+        let mut id = [0i32; 1];
+        let created = call(Syscall::TimerCreate.raw(), a2(1, 0, id.as_mut_ptr() as u64));
+        (created, id[0] as u64)
+    };
+    with_setup(|| {
+        __test_set_fsids(FAKE_TASK, USER, USER);
+        __test_set_fsids(OTHER, USER, USER);
+        let user = Ucounts::of(0, USER, None);
+        let queued = || user.get(Counted::Signals);
+        if queued() != 0 || !__test_set_rlimit(FAKE_TASK, RLIMIT_SIGPENDING, 3, 3) {
+            return Err("the user does not start with nothing queued");
+        }
+        // One for another process, one timer, and one here make three.
+        if __test_queue_signal(OTHER, RT, SI_QUEUE, 1, 1).is_none() {
+            return Err("could not queue a signal for the other process");
+        }
+        let (created, id) = timer();
+        if created != Some(0) || queue(RT, 7) != Some(0) || queued() != 3 {
+            return Err("three things were not counted for the user");
+        }
+        if queue(RT, 8) != Some(EAGAIN) || timer().0 != Some(EAGAIN) || queued() != 3 {
+            return Err("a fourth was not refused with EAGAIN");
+        }
+        // kill(2) does not fail, and neither does a standard signal.
+        if call(Syscall::Kill.raw(), a1(FAKE_TASK, u64::from(RT + 1))) != Some(0)
+            || queue(SIGUSR1, 9) != Some(0)
+        {
+            return Err("a signal that may lose its siginfo was refused");
+        }
+        let first = take(RT).ok_or("the queued signal was lost")?;
+        if (int(&first, 8), long(&first, 24)) != (SI_QUEUE, 7) {
+            return Err("the queued signal has another siginfo");
+        }
+        let killed = take(RT + 1).ok_or("the signal from kill was lost")?;
+        let standard = take(SIGUSR1).ok_or("the standard signal was lost")?;
+        if [int(&killed, 8), int(&standard, 8)] != [0; 2] || long(&standard, 24) != 0 {
+            return Err("a signal without room kept its siginfo");
+        }
+        // What was taken makes room. A standard signal from kill needs none.
+        if queued() != 2 || queue(RT, 10) != Some(0) || queued() != 3 {
+            return Err("a signal that was taken still counts");
+        }
+        if call(Syscall::Kill.raw(), a1(FAKE_TASK, u64::from(SIGUSR1))) != Some(0) || queued() != 4
+        {
+            return Err("a standard signal from kill was not queued past the limit");
+        }
+        if call(Syscall::TimerDelete.raw(), a0(id)) != Some(0) || queued() != 3 {
+            return Err("a deleted timer still counts");
+        }
+        let _ = take_sigqueue_info(OTHER, RT);
+        __test_signal_reset();
+        if queued() != 0 {
+            return Err("something stayed in the user's count");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_signal_rlimit_sigpending_is_per_user
+);
+
+/// A signal that an interval timer raises in its interrupt counts for the user
+/// while it is pending, as Linux's `sigqueue_alloc` of a `SEND_SIG_PRIV` signal
+/// does, beyond RLIMIT_SIGPENDING too (`SigQ`).
+fn smoke_abi_signal_itimer_signal_counts_for_the_user() -> TestResult {
+    use crate::abi_timer_signal_tests::{int, take};
+    use crate::handlers::{
+        __test_set_fsids, __test_set_rlimit, __test_signal_reset, ensure_signal_pending_slot,
+        flush_group_pending_signal, raise_group_signal_irq, release_shared_pending,
+    };
+    use crate::ucounts::{Counted, Ucounts};
+    const USER: u32 = 4331;
+    const RLIMIT_SIGPENDING: usize = 11;
+    const SIGVTALRM: u32 = 26;
+    const SIGPROF: u32 = 27;
+    const SI_KERNEL: i32 = 0x80;
+    with_setup(|| {
+        __test_set_fsids(FAKE_TASK, USER, USER);
+        let user = Ucounts::of(0, USER, None);
+        let queued = || user.get(Counted::Signals);
+        if !__test_set_rlimit(FAKE_TASK, RLIMIT_SIGPENDING, 0, 0) {
+            return Err("could not set RLIMIT_SIGPENDING");
+        }
+        ensure_signal_pending_slot(FAKE_TASK);
+        if !raise_group_signal_irq(FAKE_TASK, SIGPROF) || queued() != 1 {
+            return Err("a pending SIGPROF of a timer does not count");
+        }
+        // Pending already, it is not sent again.
+        if !raise_group_signal_irq(FAKE_TASK, SIGPROF) || queued() != 1 {
+            return Err("a signal that was pending already counted twice");
+        }
+        let taken = take(SIGPROF).ok_or("SIGPROF was lost")?;
+        if int(&taken, 8) != SI_KERNEL || queued() != 0 {
+            return Err("a signal that was taken still counts");
+        }
+        if !raise_group_signal_irq(FAKE_TASK, SIGVTALRM) || queued() != 1 {
+            return Err("a pending SIGVTALRM of a timer does not count");
+        }
+        flush_group_pending_signal(FAKE_TASK, SIGVTALRM);
+        if queued() != 0 {
+            return Err("a signal that was discarded still counts");
+        }
+        if !raise_group_signal_irq(FAKE_TASK, SIGPROF) || queued() != 1 {
+            return Err("SIGPROF does not count again");
+        }
+        release_shared_pending(FAKE_TASK);
+        if queued() != 0 {
+            return Err("the signals of a process that is gone still count");
+        }
+        __test_signal_reset();
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_signal_itimer_signal_counts_for_the_user
+);
+
+/// A standard signal that is pending already is not sent again: the first
+/// siginfo stays (`legacy_queue`).
+fn smoke_abi_signal_pending_standard_signal_keeps_its_siginfo() -> TestResult {
+    use crate::abi_timer_signal_tests::{long, take};
+    with_setup(|| {
+        for value in [1u64, 2] {
+            let info = sigqueue_siginfo(12, -1, FAKE_TASK as u32, value);
+            let tid = FAKE_TASK;
+            let args = a3(tid, tid, 12, info.as_ptr() as u64);
+            if call(Syscall::RtTgsigqueueinfo.raw(), args) != Some(0) {
+                return Err("could not queue the signal");
+            }
+        }
+        if take(12).map(|info| long(&info, 24)) != Some(1) {
+            return Err("the signal does not have the siginfo it was first sent with");
+        }
+        if take(12).is_some() {
+            return Err("a standard signal was queued twice");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_signal_pending_standard_signal_keeps_its_siginfo
+);
+
+/// `si_uid` is the sender's real user id: of `kill`'s caller, what `sigqueue`'s
+/// caller put there, and a child's in SIGCHLD and `waitid`.
+fn smoke_abi_signal_siginfo_names_the_senders_user() -> TestResult {
+    use crate::abi_timer_signal_tests::{int, take};
+    use crate::handlers::{
+        encode_waitid_siginfo, sigchld_exit_info, QueuedSiginfo, WaitStatus, __test_set_fsids,
+    };
+    const USER: u32 = 4331;
+    const CHILD_USER: u32 = 4332;
+    const CHILD: u64 = 0x7100_0022;
+    const SIGUSR1: u32 = 10;
+    const SIGCHLD: u32 = 17;
+    with_setup(|| {
+        __test_set_fsids(FAKE_TASK, USER, USER);
+        __test_set_fsids(CHILD, CHILD_USER, CHILD_USER);
+        let uid = |info: &[u8]| int(info, 20) as u32;
+        if call(Syscall::Kill.raw(), a1(FAKE_TASK, u64::from(SIGUSR1))) != Some(0) {
+            return Err("kill failed");
+        }
+        if take(SIGUSR1).map(|info| uid(&info)) != Some(USER) {
+            return Err("a signal from kill does not name the caller's user");
+        }
+        let info = sigqueue_siginfo(SIGUSR1, -1, FAKE_TASK as u32, 0);
+        let args = a2(FAKE_TASK, u64::from(SIGUSR1), info.as_ptr() as u64);
+        if call(Syscall::RtSigqueueinfo.raw(), args) != Some(0) {
+            return Err("rt_sigqueueinfo failed");
+        }
+        if take(SIGUSR1).map(|info| uid(&info)) != Some(uid(&info)) {
+            return Err("sigqueue's si_uid was lost");
+        }
+        let exit = sigchld_exit_info(FAKE_TASK, CHILD, 0);
+        let exit = QueuedSiginfo::delivery(SIGCHLD, Some(exit));
+        if uid(&exit.siginfo_bytes()) != CHILD_USER
+            || int(&exit.signalfd_siginfo_bytes(), 16) as u32 != CHILD_USER
+        {
+            return Err("SIGCHLD does not name the child's user");
+        }
+        if uid(&encode_waitid_siginfo(
+            FAKE_TASK,
+            CHILD,
+            WaitStatus::exited(0),
+        )) != CHILD_USER
+        {
+            return Err("waitid does not name the child's user");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_signal_siginfo_names_the_senders_user
 );

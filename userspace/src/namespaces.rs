@@ -1424,6 +1424,9 @@ pub struct UserNamespace {
     /// Linux snapshots whether the parent had CAP_SETFCAP at creation. A
     /// descendant must not map parent uid 0 unless this was true.
     parent_could_setfcap: bool,
+    /// The owner's counts in the parent namespace, and the owner's limits when
+    /// the namespace was made.
+    above: Option<Arc<crate::ucounts::Above>>,
     inner: IrqSafeSpinLock<UserInner>,
 }
 
@@ -1467,6 +1470,7 @@ impl UserNamespace {
             owner_uid: 0,
             owner_gid: 0,
             parent_could_setfcap: true,
+            above: None,
             inner: IrqSafeSpinLock::new(UserInner {
                 uid_map: alloc::vec![IdMapEntry {
                     inner_start: 0,
@@ -1498,26 +1502,31 @@ impl UserNamespace {
     /// translates to the overflow id, which is the Linux behaviour and
     /// is the safe default (an unconfigured ns has no host authority).
     pub fn new_child(parent: Arc<UserNamespace>, owner_uid: u32) -> Arc<Self> {
-        Self::new_child_with_credentials(parent, owner_uid, owner_uid, false)
+        let limits = crate::ucounts::NO_LIMITS;
+        Self::new_child_with_credentials(parent, owner_uid, owner_uid, false, limits)
     }
 
     /// `create_user_ns()` with the creator's current credential context.
-    pub fn new_child_with_credentials(
+    pub(crate) fn new_child_with_credentials(
         parent: Arc<UserNamespace>,
         owner_uid: u32,
         owner_gid: u32,
         parent_could_setfcap: bool,
+        limits: crate::ucounts::Limits,
     ) -> Arc<Self> {
         // A user namespace's owner is its PARENT (`user_ns->parent`), which
         // is what makes the ownership chain walkable.
         let parent_id = parent.id();
         let setgroups_allowed = parent.setgroups_allowed();
+        let key = if parent.is_initial() { 0 } else { parent_id };
+        let owner = crate::ucounts::Ucounts::of(key, owner_uid, parent.above());
         let ns = Arc::new(Self {
             id: alloc_ns_id(),
             parent: Some(parent),
             owner_uid,
             owner_gid,
             parent_could_setfcap,
+            above: Some(Arc::new(crate::ucounts::Above { owner, limits })),
             inner: IrqSafeSpinLock::new(UserInner {
                 setgroups_allowed,
                 ..UserInner::default()
@@ -1545,6 +1554,10 @@ impl UserNamespace {
 
     pub fn is_initial(&self) -> bool {
         self.parent.is_none()
+    }
+
+    pub(crate) fn above(&self) -> Option<&Arc<crate::ucounts::Above>> {
+        self.above.as_ref()
     }
 
     /// Enclosing user namespace; `None` only for the initial one.
@@ -1947,6 +1960,7 @@ pub(crate) fn new_child_user_ns(
         owner_host_uid,
         owner_host_gid,
         parent_could_setfcap,
+        crate::handlers::user_ns_limits(task),
     )
 }
 

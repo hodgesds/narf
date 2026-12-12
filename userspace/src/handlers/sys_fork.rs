@@ -271,7 +271,6 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // `notify_task_exited` passes `this.process.pid.raw()` (ProcessId), so the
     // key here must be ProcessId, not TaskId.
     parent_of_set(child_pid.raw(), parent_pid);
-    fork_address_space_pkeys(parent_as.identity(), child_as.identity());
     // The child's mm carries COPIES of the parent's mbind range policies,
     // the way `dup_mmap` calls `vma_dup_policy` for every duplicated VMA.
     crate::handlers::fork_address_space_mbind_ranges(
@@ -468,6 +467,10 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     if vfork {
         crate::handlers::vfork_wait_register(child_pid.raw(), parent_pid);
     }
+    #[cfg(feature = "container")]
+    if pid_plan.is_closed() {
+        raise_group_signal(child_tid.raw(), 9, GroupSigInfo::Kernel);
+    }
     // All child-visible state is now installed, so it is safe for the child
     // to execute on another CPU.
     pending_child.spawn();
@@ -476,12 +479,15 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     #[cfg(not(feature = "container"))]
     let ret = child_pid.raw();
     ctx.set_return(SyscallReturn::ok(ret));
-    crate::ptrace::report_clone_event(ctx, ptrace_trace, child_tid.raw(), ret);
+    const FORK: u32 = Syscall::Fork.raw();
+    const VFORK: u32 = Syscall::Vfork.raw();
+    let nr = u64::from(if vfork { VFORK } else { FORK });
+    crate::ptrace::report_clone_event(ctx, ptrace_trace, child_tid.raw(), ret, nr);
     if vfork {
         crate::handlers::vfork_parent_wait(ctx, child_pid.raw(), parent_pid);
         // The child has committed exec or begun exit, which is the point at
         // which Linux wakes the vfork parent and reports VFORK_DONE.
-        crate::ptrace::report_vfork_done(ctx, child_tid.raw(), ret);
+        crate::ptrace::report_vfork_done(ctx, child_tid.raw(), ret, nr);
     }
 }
 

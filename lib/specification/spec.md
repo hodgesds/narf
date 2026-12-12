@@ -436,7 +436,16 @@ pub struct IoWait;  // block() on the waiting CPU, wake()/drop on any CPU
 pub struct IoWaitFuture<F>; // Pending polls are I/O wait
 pub fn nr_iowait(cpu: usize) -> u64;
 pub fn nr_iowait_total() -> u64;                    // /proc/stat procs_blocked
+pub fn account_fault(task: u64, major: bool);       // mm_account_fault
+pub fn account_populated(major: bool, faults: u64); // the same with no registers
+pub fn set_task_fault_hook(hook: fn(bool, u64));    // the task layer: min_flt, maj_flt
+pub fn faults() -> (u64, u64);                      // /proc/vmstat pgfault, pgmajfault
 ```
+
+`account_fault` is called once for each page fault that was resolved, by what
+resolved it. It counts for the CPU, for the calling task through the hook, and
+for perf if `task` is not 0. A fault is major if its page had to be read, or if
+it waited for another task to read it.
 
 Vector mapping: `TIMER` = timer-wheel expiry, `HRTIMER` = soft hrtimer expiry,
 `NET_RX` = a `WorkKind::SoftIrq` task poll, `SCHED` = a policy-requested

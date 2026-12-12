@@ -795,8 +795,9 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "pgdeactivate 0");
     let _ = writeln!(s, "pglazyfree 0");
     let _ = writeln!(s, "pglazyfreed 0");
-    let _ = writeln!(s, "pgfault 0");
-    let _ = writeln!(s, "pgmajfault 0");
+    let (faults, major_faults) = narf_lib::kstat::faults();
+    let _ = writeln!(s, "pgfault {faults}");
+    let _ = writeln!(s, "pgmajfault {major_faults}");
     let _ = writeln!(s, "pgrefill 0");
     let _ = writeln!(s, "pgreuse 0");
     let _ = writeln!(s, "pgsteal_kswapd 0");

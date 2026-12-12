@@ -415,7 +415,8 @@ pub fn sys_mq_timedsend(ctx: &mut dyn TrapContext) {
                                 SI_MESGQ,
                                 notification.value,
                                 si_pid,
-                            ),
+                            )
+                            .with_user_of(sender, receiver),
                         ),
                     );
                 }

@@ -18,14 +18,11 @@ pub(crate) fn sys_pidfd_getfd(ctx: &mut dyn TrapContext) {
         return;
     }
     let task = current_task_id();
-    let target_pid = match fd::with_table(task, |t| {
-        t.get(pidfd).and_then(|e| e.ops.pidfd_target_pid())
-    })
-    .flatten()
-    {
-        Some(p) => p,
-        None => {
-            ctx.set_return(errno_ret(EBADF)); // EBADF (not a pidfd)
+    // `pidfd_getfd` takes a real descriptor only: `fdget(pidfd)`.
+    let target = match i32::try_from(pidfd).map_or(Err(EBADF), |pidfd| pidfd_target(task, pidfd)) {
+        Ok(target) => target,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
             return;
         }
     };
@@ -33,10 +30,7 @@ pub(crate) fn sys_pidfd_getfd(ctx: &mut dyn TrapContext) {
     // task — a process pidfd's leader, or the thread a PIDFD_THREAD pidfd was
     // opened on. The pidfd holds an outer id, never a scheduler TaskId; one
     // that names no live task any more is -ESRCH.
-    let Some(target_tid) = pid_to_task_raw(target_pid)
-        .or_else(|| linux_tid_to_task_raw(target_pid))
-        .filter(|&t| t == task || crate::task::task_get(t).is_some())
-    else {
+    let Some(target_tid) = target.task else {
         ctx.set_return(errno_ret(ESRCH));
         return;
     };

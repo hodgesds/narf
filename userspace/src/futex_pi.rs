@@ -2,14 +2,20 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Linux reference (v7.1-rc5, ecd997b0189a): kernel/futex/pi.c,
-// kernel/futex/core.c (`exit_pi_state_list`), kernel/locking/rtmutex.c
-// (`task_blocks_on_rt_mutex`, `rt_mutex_adjust_prio_chain`).
+// kernel/futex/requeue.c, kernel/futex/core.c (`exit_pi_state_list`),
+// kernel/locking/rtmutex.c (`task_blocks_on_rt_mutex`,
+// `rt_mutex_adjust_prio_chain`), kernel/locking/rtmutex_api.c (the proxy locks).
 
-//! PI futexes: FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI.
+//! PI futexes: FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI, and the two
+//! with which a condition variable hands its waiters over to a PI mutex,
+//! FUTEX_WAIT_REQUEUE_PI and FUTEX_CMP_REQUEUE_PI.
 //!
 //! The word of a PI futex names its owner, so the kernel knows who to wait for:
 //! a waiter lends the owner its real-time priority, a circle of waiters is
-//! found (EDEADLK), and an owner that dies hands the lock to the first waiter.
+//! found (EDEADLK), and an owner that dies leaves the lock to the first waiter.
+//! That one, or the one that an unlock names in the word, still has to take it.
+//! Until it runs, a task of higher priority may come first (`rt_mutex_steal`),
+//! and then writes its own name.
 //!
 //! A [`PiFutex`] is Linux's `futex_pi_state` with the `rt_mutex` in it. It means
 //! something while at least one locker is attached, from the moment it found
@@ -22,13 +28,23 @@
 //! long to come in holds up nobody else. An exiting owner does not take it. It
 //! only gives the lock away ([`exit`]); the new owner then writes the word.
 //!
-//! Lock order: `word`, then `state`, then [`TaskPi::links`]. The scheduler's
-//! settings are changed under a lock that comes before `state`
-//! ([`rt_mutex_setprio`]).
+//! A FUTEX_WAIT_REQUEUE_PI ([`RequeueWaiter`]) says at once for which PI futex
+//! it will wait, and only `word` of that one lets anybody move it there
+//! ([`requeue`]). The waiter takes `word`, too, before it gives up. So it finds
+//! out whether it was moved, or even got the lock, and it needs none of the
+//! states in which Linux has waiter and requeue wait for each other
+//! (`Q_REQUEUE_PI_IN_PROGRESS`, `Q_REQUEUE_PI_WAIT`).
+//!
+//! Lock order: `word`, then `state`, then [`TaskPi::links`] and the waker of a
+//! [`RequeueWaiter`]. The scheduler's settings are changed under a lock that
+//! comes before `state` ([`rt_mutex_setprio`]). The bucket locks of the futex
+//! queue are taken on their own.
 
 use crate::handlers::{
-    cmpxchg_user_u32, current_task_id, futex_bucket_index, futex_queue_pi, futex_read_user_word,
-    futex_top_waiter, futex_unqueue_pi, poll_blocking, rt_mutex_setprio, rt_priority_of,
+    cmpxchg_user_u32, current_task_id, futex_arrivals, futex_bucket_index, futex_bump_counter_key,
+    futex_gen_key, futex_next_requeue_pi, futex_queue_pi, futex_queue_requeue_pi,
+    futex_read_user_word, futex_requeue_pi, futex_top_waiter, futex_unqueue_pi,
+    futex_wait_seqlock_read_key, poll_blocking, rt_mutex_setprio, rt_priority_of,
     task_of_visible_tid, tid_seen_by, FutexKey, FutexTopWaiter,
 };
 use crate::task::with_task_ref;
@@ -41,6 +57,8 @@ use narf_lib::errno::{EAGAIN, EDEADLK, EFAULT, EINVAL, EPERM, ESRCH};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 
+mod requeue_tests;
+
 const FUTEX_WAITERS: u32 = 0x8000_0000;
 const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
 const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
@@ -51,6 +69,8 @@ const MAX_LOCK_DEPTH: usize = 1024;
 pub(crate) struct TaskPi {
     /// `pi_lock`.
     links: IrqSafeSpinLock<Links>,
+    /// [`normal_priority`].
+    normal: AtomicU8,
     /// The highest real-time priority among the waiters for this task's locks,
     /// 0 for none.
     boost: AtomicU8,
@@ -64,6 +84,8 @@ struct Links {
     /// The futex that its FUTEX_LOCK_PI is attached to. While it is among the
     /// waiters there, this is `pi_blocked_on`.
     locking: Option<Arc<PiFutex>>,
+    /// Its FUTEX_WAIT_REQUEUE_PI.
+    requeue: Option<Arc<RequeueWaiter>>,
 }
 
 impl TaskPi {
@@ -73,10 +95,26 @@ impl TaskPi {
                 dead: false,
                 owned: Vec::new(),
                 locking: None,
+                requeue: None,
             }),
+            normal: AtomicU8::new(0),
             boost: AtomicU8::new(0),
         }
     }
+}
+
+/// `min(normal_prio, MAX_RT_PRIO)`, the other way round: the real-time priority
+/// that `task` asked for, not what it was lent, and 0 for none. Every futex wait
+/// is queued by it. For the current task this takes no lock.
+pub(crate) fn normal_priority(task: u64) -> u8 {
+    with_task_ref(task, |task| task.futex_pi.normal.load(Ordering::Acquire)).unwrap_or(0)
+}
+
+/// For those that record the scheduling policy of `task`.
+pub(crate) fn set_normal_priority(task: u64, priority: u8) {
+    with_task_ref(task, |task| {
+        task.futex_pi.normal.store(priority, Ordering::Release)
+    });
 }
 
 /// `None` if the task is gone.
@@ -136,13 +174,14 @@ struct PiFutex {
 
 struct State {
     /// The lockers that use this state (`futex_pi_state::refcount`). Each has an
-    /// entry in the futex queue, too, for FUTEX_WAKE and the like to find.
+    /// entry in the futex queue, too, for FUTEX_WAKE and the like to find. A
+    /// requeue in progress uses it as well.
     attached: usize,
     /// `futex_pi_state::owner`, whom the word names. None once it has died.
     owner: Option<u64>,
-    /// `rt_mutex_owner`. This is already the next one while `owner` has died
-    /// and the next one has not written the word yet. None only if nobody
-    /// waits.
+    /// `rt_mutex_owner`. It is another one than `owner` from the moment it took
+    /// the lock until it has written the word. None while the lock waits for
+    /// the first waiter to take it.
     holder: Option<u64>,
     /// By priority, and then in the order in which they came.
     waiters: Vec<Waiter>,
@@ -166,21 +205,42 @@ impl State {
         Some(self.waiters.remove(at))
     }
 
-    /// `rt_mutex_unlock`: the first waiter has the lock. The caller wakes it.
-    fn hand_over(&mut self) -> Option<Waiter> {
-        let first = self.waiters.first().map(|first| first.task);
-        self.hand_to(first)
+    /// `try_to_take_rt_mutex` for a task that is not among the waiters, which
+    /// has to have a higher priority than all of those.
+    fn try_take_new(&mut self, task: u64, priority: u8) -> bool {
+        let first = self.waiters.first();
+        let taken = self.holder.is_none() && first.is_none_or(|first| priority > first.priority);
+        if taken {
+            self.holder = Some(task);
+        }
+        taken
     }
 
-    fn hand_to(&mut self, next: Option<u64>) -> Option<Waiter> {
-        let next = next.and_then(|next| self.dequeue(next));
-        self.holder = next.as_ref().map(|next| next.task);
-        next
+    /// `try_to_take_rt_mutex` for a waiter. True as well if it has the lock.
+    fn try_take(&mut self, task: u64) -> bool {
+        let first = self.waiters.first().map(|first| first.task);
+        if self.holder.is_none() && first == Some(task) {
+            self.waiters.remove(0);
+            self.holder = Some(task);
+        }
+        self.holder == Some(task)
+    }
+
+    /// `rt_mutex_unlock`, if `task` has the lock. The caller wakes the first
+    /// waiter if it is its turn.
+    fn release(&mut self, task: u64) -> Option<Waker> {
+        self.holder = self.holder.filter(|&holder| holder != task);
+        self.turn()
+    }
+
+    fn turn(&self) -> Option<Waker> {
+        let first = self.waiters.first().filter(|_| self.holder.is_none())?;
+        first.waker.clone()
     }
 }
 
-fn wake(waiter: Option<Waiter>) {
-    if let Some(waker) = waiter.and_then(|waiter| waiter.waker) {
+fn wake(waker: Option<Waker>) {
+    if let Some(waker) = waker {
         waker.wake();
     }
 }
@@ -232,21 +292,33 @@ impl Drop for Handle {
 
 /// What [`PiFutex::lock_atomic`] achieved.
 enum Atomic {
+    /// The lock. There is a state only if the caller asked for one.
     Acquired,
+    /// A use of the state, with which the task can wait.
     Attached,
     /// Somebody changed the word. Start again.
     Changed,
 }
 
-fn read_word(uaddr: u64) -> Result<u32, i64> {
-    futex_read_user_word(uaddr).ok_or(EFAULT)
+/// Where the word of a PI futex is: an address in the current address space. User
+/// space may change it at any time.
+pub(crate) trait Word: Copy {
+    fn read(self) -> Result<u32, i64>;
+
+    /// `futex_cmpxchg_value_locked`: the value that was there.
+    fn cmpxchg(self, old: u32, new: u32) -> Result<u32, i64>;
 }
 
-/// `futex_cmpxchg_value_locked`: the value that was there.
-fn cmpxchg_word(uaddr: u64, old: u32, new: u32) -> Result<u32, i64> {
-    // SAFETY: `get_futex_key` accepted the address: aligned and in the user
-    // half. This is a system call of a task that has the address space.
-    unsafe { cmpxchg_user_u32(uaddr, old, new) }.map_err(|_| EFAULT)
+impl Word for u64 {
+    fn read(self) -> Result<u32, i64> {
+        futex_read_user_word(self).ok_or(EFAULT)
+    }
+
+    fn cmpxchg(self, old: u32, new: u32) -> Result<u32, i64> {
+        // SAFETY: `get_futex_key` accepted the address: aligned and in the user
+        // half. This is a system call of a task that has the address space.
+        unsafe { cmpxchg_user_u32(self, old, new) }.map_err(|_| EFAULT)
+    }
 }
 
 /// `task_pid_vnr`: the word's name for `task`.
@@ -288,31 +360,43 @@ impl PiFutex {
         }
     }
 
-    /// `futex_lock_pi_atomic`: take a free lock, or attach `task` to whoever
-    /// has it. `word` is held.
-    fn lock_atomic(self: &Arc<Self>, uaddr: u64, task: u64) -> Result<Atomic, i64> {
-        let uval = read_word(uaddr)?;
+    /// `futex_lock_pi_atomic`: take a free lock for `task`, or attach to whoever
+    /// has it. `word` is held. With `set_waiters` others are about to wait for a
+    /// lock that was free: the word says so, and there is a use of the state
+    /// then, too.
+    fn lock_atomic(
+        self: &Arc<Self>,
+        uaddr: impl Word,
+        task: u64,
+        set_waiters: bool,
+    ) -> Result<Atomic, i64> {
+        let uval = uaddr.read()?;
         let tid = vnr(task);
         if uval & FUTEX_TID_MASK == tid {
             return Err(EDEADLK);
         }
         if self.contended()? {
-            return self.attach_to_state(uaddr, uval, task);
+            return self.attach_to_state(uaddr, uval);
         }
         // "No waiter and user TID is 0": take it over, with a bit that says its
         // last owner died.
         let (newval, acquired) = match uval & FUTEX_TID_MASK {
+            0 if set_waiters => (uval & FUTEX_OWNER_DIED | tid | FUTEX_WAITERS, true),
             0 => (uval & FUTEX_OWNER_DIED | tid, true),
             // The owner's unlock has to come to the kernel from now on.
             _ => (uval | FUTEX_WAITERS, false),
         };
-        if cmpxchg_word(uaddr, uval, newval)? != uval {
+        if uaddr.cmpxchg(uval, newval)? != uval {
             return Ok(Atomic::Changed);
         }
         if acquired {
+            // A task that the executor dropped just now has died with the lock.
+            if set_waiters && !self.attach_first(task) {
+                self.state.lock().attached = 1;
+            }
             return Ok(Atomic::Acquired);
         }
-        self.attach_to_owner(uaddr, newval, task)
+        self.attach_to_owner(uaddr, newval)
     }
 
     /// `attach_to_pi_owner`, for the first locker.
@@ -320,14 +404,13 @@ impl PiFutex {
     /// Linux turns a locker away while the owner is on its way out, and has it
     /// wait for the end of that. Here it may attach as long as the owner has
     /// not given its locks away ([`exit`]), and then gets this one, too.
-    fn attach_to_owner(self: &Arc<Self>, uaddr: u64, uval: u32, task: u64) -> Result<Atomic, i64> {
+    fn attach_to_owner(self: &Arc<Self>, uaddr: impl Word, uval: u32) -> Result<Atomic, i64> {
         let owner = task_of_visible_tid(u64::from(uval & FUTEX_TID_MASK));
         if owner.is_some_and(|owner| self.attach_first(owner)) {
-            self.queue(task);
             return Ok(Atomic::Attached);
         }
         // `handle_exit_race`: the dying owner may have marked the word just now.
-        if read_word(uaddr)? != uval {
+        if uaddr.read()? != uval {
             return Ok(Atomic::Changed);
         }
         Err(ESRCH)
@@ -353,11 +436,11 @@ impl PiFutex {
 
     /// `attach_to_pi_state`, for a locker that finds others waiting. The word
     /// has to be in order.
-    fn attach_to_state(self: &Arc<Self>, uaddr: u64, uval: u32, task: u64) -> Result<Atomic, i64> {
+    fn attach_to_state(&self, uaddr: impl Word, uval: u32) -> Result<Atomic, i64> {
         // An exiting owner marks the word before it leaves the state. So if the
         // word is still the same after a look at the owner, they go together.
         let owner = self.state.lock().owner;
-        if read_word(uaddr)? != uval {
+        if uaddr.read()? != uval {
             return Ok(Atomic::Changed);
         }
         let tid = uval & FUTEX_TID_MASK;
@@ -376,38 +459,23 @@ impl PiFutex {
             return Ok(Atomic::Changed);
         }
         state.attached += 1;
-        drop(state);
-        self.queue(task);
         Ok(Atomic::Attached)
     }
 
+    /// `__futex_queue`, for a `task` that has a use of the state.
     fn queue(self: &Arc<Self>, task: u64) {
         with_links(task, |links| links.locking = Some(self.clone()));
         futex_queue_pi(self.key, task);
     }
 
-    /// `fixup_pi_owner`, for a locker that has the lock now: make the word name
-    /// it, unless the last owner's unlock did. `word` is held.
+    /// `fixup_pi_state_owner`: make the word name `task`, which has the lock now
+    /// or is about to take it, unless it does. `word` is held.
     fn fixup_owner(self: &Arc<Self>, uaddr: u64, task: u64) -> Result<(), i64> {
         let owner = self.state.lock().owner;
-        if owner == Some(task) {
-            return Ok(());
-        }
-        let mut named = vnr(task) | FUTEX_WAITERS;
-        if owner.is_none() {
-            named |= FUTEX_OWNER_DIED;
-        }
-        let write = || -> Result<(), i64> {
-            let mut uval = read_word(uaddr)?;
-            loop {
-                let seen = cmpxchg_word(uaddr, uval, uval & FUTEX_OWNER_DIED | named)?;
-                if seen == uval {
-                    return Ok(());
-                }
-                uval = seen;
-            }
+        let written = match owner == Some(task) {
+            true => Ok(()),
+            false => Self::write_owner(uaddr, task, owner.is_none()),
         };
-        let written = write();
         // Also if the word cannot be written: "At best we can make the kernel
         // state consistent but user state will be most likely hosed".
         let mut state = self.state.lock();
@@ -420,17 +488,90 @@ impl PiFutex {
         written
     }
 
+    fn write_owner(uaddr: u64, task: u64, died: bool) -> Result<(), i64> {
+        let mut named = vnr(task) | FUTEX_WAITERS;
+        if died {
+            named |= FUTEX_OWNER_DIED;
+        }
+        let mut uval = uaddr.read()?;
+        loop {
+            let seen = uaddr.cmpxchg(uval, uval & FUTEX_OWNER_DIED | named)?;
+            if seen == uval {
+                return Ok(());
+            }
+            uval = seen;
+        }
+    }
+
     /// `futex_unqueue_pi`: `task`'s call is over, and `state` with the last one:
     /// the word alone says who has the lock then.
-    fn detach(self: &Arc<Self>, mut state: IrqSafeSpinLockGuard<'_, State>, task: u64) {
+    fn detach(self: &Arc<Self>, state: IrqSafeSpinLockGuard<'_, State>, task: u64) {
+        self.put(state);
+        futex_unqueue_pi(self.key, task);
+        with_links(task, |links| links.locking = None);
+    }
+
+    /// `put_pi_state`.
+    fn put(self: &Arc<Self>, mut state: IrqSafeSpinLockGuard<'_, State>) {
         state.attached -= 1;
         if state.attached == 0 {
             self.set_owner(&mut state, None);
             state.holder = None;
         }
-        drop(state);
-        futex_unqueue_pi(self.key, task);
-        with_links(task, |links| links.locking = None);
+    }
+
+    fn is_held_by(&self, task: u64) -> bool {
+        self.state.lock().holder == Some(task)
+    }
+
+    /// The deadlock check of `task_blocks_on_rt_mutex`, for a `task` among the
+    /// waiters: whoever has the lock waits, perhaps through others, for a lock of
+    /// this task.
+    fn deadlocks(&self, task: u64) -> bool {
+        // The links are read one after the other, and a waiter may leave
+        // meanwhile. What was there before and after the same moment was there
+        // at that moment.
+        self.closes_circle(task) && self.closes_circle(task)
+    }
+
+    fn closes_circle(&self, task: u64) -> bool {
+        let mut holder = self.state.lock().holder;
+        for _ in 0..MAX_LOCK_DEPTH {
+            let Some(next) = holder else {
+                return false;
+            };
+            if next == task {
+                // Or it took the lock just now.
+                return !self.is_held_by(task);
+            }
+            let Some(futex) = with_links(next, |links| links.locking.clone()).flatten() else {
+                return false;
+            };
+            let state = futex.state.lock();
+            if !state.waiters.iter().any(|w| w.task == next) {
+                return false;
+            }
+            holder = state.holder;
+        }
+        // "Maximum lock depth reached".
+        true
+    }
+
+    /// Take `task`, which is gone, off this futex. If it had the lock, or was to
+    /// get it, the next one may take it.
+    fn abandon(self: &Arc<Self>, task: u64) {
+        let mut state = self.state.lock();
+        let left = state.dequeue(task);
+        if state.holder == Some(task) || state.owner == Some(task) {
+            self.set_owner(&mut state, None);
+        }
+        let next = state.release(task);
+        let holder = state.holder;
+        self.detach(state, task);
+        wake(next);
+        if left.is_some_and(|left| left.priority > 0) {
+            adjust_chain(holder);
+        }
     }
 }
 
@@ -448,21 +589,22 @@ pub(crate) fn lock(uaddr: u64, key: FutexKey, trylock: bool) -> Result<Option<Wa
     let futex = Handle::get(key);
     let word = loop {
         let word = futex.0.lock_word();
-        match futex.0.lock_atomic(uaddr, task)? {
+        match futex.0.lock_atomic(uaddr, task, false)? {
             Atomic::Acquired => return Ok(None),
-            Atomic::Attached => break word,
+            Atomic::Attached => {
+                futex.0.queue(task);
+                break word;
+            }
             Atomic::Changed => {}
         }
         drop(word);
         cond_resched();
     };
     let mut state = futex.0.state.lock();
-    // Read under the lock: [`requeue`] sees to every change after this.
+    // Read under the lock: [`reposition`] sees to every change after this.
     let priority = rt_priority_of(task);
-    let taken = state.holder.is_none();
-    if taken {
-        state.holder = Some(task);
-    } else if !trylock {
+    let taken = state.try_take_new(task, priority);
+    if !taken && !trylock {
         state.enqueue(Waiter {
             task,
             priority,
@@ -497,11 +639,12 @@ pub(crate) struct Waiting {
 }
 
 impl Waiting {
+    /// Whether it has the lock. It takes it if it is its turn.
     pub(crate) fn granted(&self) -> bool {
-        self.futex.0.state.lock().holder == Some(self.task)
+        self.futex.0.state.lock().try_take(self.task)
     }
 
-    /// Have `waker` called when the lock is granted.
+    /// Have `waker` called when it is its turn.
     pub(crate) fn arm(&self, waker: &Waker) {
         let mut state = self.futex.0.state.lock();
         if let Some(waiter) = state.waiters.iter_mut().find(|w| w.task == self.task) {
@@ -509,36 +652,9 @@ impl Waiting {
         }
     }
 
-    /// The deadlock check of `task_blocks_on_rt_mutex`: whoever has the lock
-    /// waits, perhaps through others, for a lock of this task.
+    /// Whether it would wait forever ([`PiFutex::deadlocks`]).
     pub(crate) fn deadlocks(&self) -> bool {
-        // The links are read one after the other, and a waiter may leave
-        // meanwhile. What was there before and after the same moment was there
-        // at that moment.
-        self.closes_circle() && self.closes_circle()
-    }
-
-    fn closes_circle(&self) -> bool {
-        let mut holder = self.futex.0.state.lock().holder;
-        for _ in 0..MAX_LOCK_DEPTH {
-            let Some(task) = holder else {
-                return false;
-            };
-            if task == self.task {
-                // Or the lock was granted just now.
-                return !self.granted();
-            }
-            let Some(next) = with_links(task, |links| links.locking.clone()).flatten() else {
-                return false;
-            };
-            let state = next.state.lock();
-            if !state.waiters.iter().any(|w| w.task == task) {
-                return false;
-            }
-            holder = state.holder;
-        }
-        // "Maximum lock depth reached".
-        true
+        self.futex.0.deadlocks(self.task)
     }
 
     /// The end of `futex_lock_pi`, however the wait ended: whether the lock was
@@ -546,18 +662,24 @@ impl Waiting {
     pub(crate) fn finish(self) -> Result<bool, i64> {
         let futex = &self.futex.0;
         let word = futex.lock_word();
-        // `rt_mutex_cleanup_proxy_lock`.
+        // `rt_mutex_cleanup_proxy_lock`: "do an unconditional try-lock". So if
+        // it is this one's turn, it does not leave without the lock.
         let mut state = futex.state.lock();
+        let granted = state.try_take(self.task);
         let left = state.dequeue(self.task);
-        if state.holder.is_none() {
-            state.holder = Some(self.task);
-        }
         let holder = state.holder;
+        // `fixup_pi_owner`: "if we didn't get the lock; check if anybody stole it
+        // from us. In that case, we need to fix up the uval to point to them". Or
+        // to the one that is about to.
+        let robbed = !granted && state.owner == Some(self.task);
+        let named = match robbed {
+            true => holder.or(state.waiters.first().map(|first| first.task)),
+            false => granted.then_some(self.task),
+        };
         drop(state);
-        let granted = holder == Some(self.task);
-        let result = match granted {
-            true => futex.fixup_owner(self.uaddr, self.task).map(|()| true),
-            false => Ok(false),
+        let result = match named {
+            Some(named) => futex.fixup_owner(self.uaddr, named).map(|()| granted),
+            None => Ok(false),
         };
         futex.detach(futex.state.lock(), self.task);
         drop(word);
@@ -568,17 +690,353 @@ impl Waiting {
     }
 }
 
+/// Where a FUTEX_WAIT_REQUEUE_PI is (`futex_q::requeue_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Place {
+    /// On its first futex.
+    First,
+    /// `Q_REQUEUE_PI_IGNORE`: it is leaving that, or the executor dropped it.
+    Gone,
+    /// `Q_REQUEUE_PI_DONE`: attached to the PI futex, as FUTEX_LOCK_PI is.
+    Moved,
+    /// `Q_REQUEUE_PI_LOCKED`: the word of the PI futex names it, and it has
+    /// nothing left to do.
+    Locked,
+}
+
+/// A FUTEX_WAIT_REQUEUE_PI, for those that move it (`futex_q` and its
+/// `rt_waiter`). Until then its entry in the futex queue has this.
+pub(crate) struct RequeueWaiter {
+    task: u64,
+    /// The futex that it waits on first.
+    key: FutexKey,
+    /// `requeue_pi_key`: the only one it can be moved to.
+    futex: Arc<PiFutex>,
+    /// Leaves [`Place::First`] once, and with `word` of `futex` held except by
+    /// [`forget_task`].
+    place: AtomicU8,
+    waker: IrqSafeSpinLock<Option<Waker>>,
+}
+
+impl RequeueWaiter {
+    fn place(&self) -> Place {
+        match self.place.load(Ordering::Acquire) {
+            place if place == Place::First as u8 => Place::First,
+            place if place == Place::Moved as u8 => Place::Moved,
+            place if place == Place::Locked as u8 => Place::Locked,
+            _ => Place::Gone,
+        }
+    }
+
+    /// False if it has left its first futex already.
+    fn leave_for(&self, place: Place) -> bool {
+        let (first, place) = (Place::First as u8, place as u8);
+        let swap = self
+            .place
+            .compare_exchange(first, place, Ordering::AcqRel, Ordering::Acquire);
+        swap.is_ok()
+    }
+
+    fn waker(&self) -> Option<Waker> {
+        self.waker.lock().clone()
+    }
+
+    /// The waker stays: a wake that comes too early must not be the last one.
+    fn wake(&self) {
+        if let Some(waker) = self.waker() {
+            waker.wake();
+        }
+    }
+}
+
+/// `futex_wait_requeue_pi` up to the point where it sleeps. The current task
+/// waits on `key`, whose word is at `uaddr`, if that still holds `val`, for a
+/// FUTEX_CMP_REQUEUE_PI to the PI futex `key2`, whose word it has at `uaddr2`.
+pub(crate) fn wait_requeue(
+    (uaddr, key): (u64, FutexKey),
+    val: u32,
+    (uaddr2, key2): (u64, FutexKey),
+) -> Result<RequeueWaiting, i64> {
+    let task = current_task_id();
+    let seen = futex_wait_seqlock_read_key(key, || futex_read_user_word(uaddr));
+    let (generation, word) = seen.ok_or(EFAULT)?;
+    if word != val {
+        return Err(EAGAIN);
+    }
+    if key == key2 {
+        return Err(EINVAL);
+    }
+    let futex = Handle::get(key2);
+    let waiter = Arc::new(RequeueWaiter {
+        task,
+        key,
+        futex: futex.0.clone(),
+        place: AtomicU8::new(Place::First as u8),
+        waker: IrqSafeSpinLock::new(None),
+    });
+    with_links(task, |links| links.requeue = Some(waiter.clone()));
+    futex_queue_requeue_pi(key, task, waiter.clone());
+    let waiting = RequeueWaiting {
+        waiter,
+        waiting: Waiting {
+            futex,
+            uaddr: uaddr2,
+            task,
+        },
+    };
+    // A requeue that was too early to find this waiter has changed the
+    // generation, and whoever asked for it the word before ("Lost wakes" in
+    // `futex_block`).
+    if futex_gen_key(key) != generation {
+        let word = uaddr.read();
+        // If another one did find it, the wait goes on there.
+        if word != Ok(val) && waiting.leave() {
+            with_links(task, |links| links.requeue = None);
+            return Err(word.err().unwrap_or(EAGAIN));
+        }
+    }
+    Ok(waiting)
+}
+
+/// The current task's FUTEX_WAIT_REQUEUE_PI.
+#[must_use = "a waiter has to be taken off the futexes again"]
+pub(crate) struct RequeueWaiting {
+    waiter: Arc<RequeueWaiter>,
+    /// The wait for the lock, once it was moved there.
+    waiting: Waiting,
+}
+
+/// How a FUTEX_WAIT_REQUEUE_PI ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequeueEnd {
+    /// With the lock.
+    Locked,
+    /// It waited for the lock in vain.
+    NotLocked,
+    /// Nobody requeued it.
+    NotMoved,
+}
+
+impl RequeueWaiting {
+    pub(crate) fn granted(&self) -> bool {
+        match self.waiter.place() {
+            Place::Locked => true,
+            Place::Moved => self.waiting.granted(),
+            // The lock may be this task's all the same: if it waits without
+            // having unlocked it.
+            Place::First | Place::Gone => false,
+        }
+    }
+
+    /// Have `waker` called when it may take the lock.
+    pub(crate) fn arm(&self, waker: &Waker) {
+        *self.waiter.waker.lock() = Some(waker.clone());
+        // If it was moved before, with another one.
+        self.waiting.arm(waker);
+    }
+
+    /// `futex_requeue_pi_wakeup_sync`: leave the first futex. False if the task
+    /// was moved or has the lock.
+    fn leave(&self) -> bool {
+        // After a requeue that may be moving it just now.
+        let _word = self.waiting.futex.0.lock_word();
+        let left = self.waiter.leave_for(Place::Gone);
+        if left {
+            futex_unqueue_pi(self.waiter.key, self.waiter.task);
+        }
+        left
+    }
+
+    /// The end of `futex_wait_requeue_pi`, however the wait ended.
+    pub(crate) fn finish(self) -> Result<RequeueEnd, i64> {
+        let task = self.waiter.task;
+        // Whoever gave it the lock may still be at work for others, and have
+        // `word`. That is no reason to wait.
+        let end = if self.waiter.place() != Place::Locked && self.leave() {
+            Ok(RequeueEnd::NotMoved)
+        } else if self.waiter.place() == Place::Locked {
+            Ok(RequeueEnd::Locked)
+        } else {
+            self.waiting.finish().map(|granted| match granted {
+                true => RequeueEnd::Locked,
+                false => RequeueEnd::NotLocked,
+            })
+        };
+        with_links(task, |links| links.requeue = None);
+        end
+    }
+}
+
+/// `futex_requeue` with `requeue_pi`. If the word at `uaddr` holds `cmpval`, move
+/// the first waiter on `key` and up to `nr_requeue` more to the PI futex `key2`,
+/// whose word is at `uaddr2`. The first one gets the lock if it is free.
+///
+/// "Return: >=0 - on success, the number of tasks requeued or woken". Except that
+/// it is 1 if the last one found the lock free at that moment: the result of
+/// `rt_mutex_start_proxy_lock` stays in Linux's `ret`.
+pub(crate) fn requeue(
+    (uaddr, key): (u64, FutexKey),
+    cmpval: u32,
+    (uaddr2, key2): (impl Word, FutexKey),
+    nr_requeue: usize,
+) -> Result<usize, i64> {
+    let futex = Handle::get(key2);
+    // For those that are about to wait ([`wait_requeue`]).
+    futex_bump_counter_key(key);
+    loop {
+        let word = futex.0.lock_word();
+        let moved = futex
+            .0
+            .requeue_from((uaddr, key), cmpval, uaddr2, nr_requeue)?;
+        drop(word);
+        if let Some(moved) = moved {
+            return Ok(moved);
+        }
+        cond_resched();
+    }
+}
+
+impl PiFutex {
+    /// An attempt at [`requeue`], with `word` held. `None` if somebody changed
+    /// the word at `uaddr2` meanwhile.
+    fn requeue_from(
+        self: &Arc<Self>,
+        (uaddr, key): (u64, FutexKey),
+        cmpval: u32,
+        uaddr2: impl Word,
+        nr_requeue: usize,
+    ) -> Result<Option<usize>, i64> {
+        // Those that wait at the moment of the comparison, and nobody later.
+        let mut arrivals = futex_arrivals(key);
+        loop {
+            if uaddr.read()? != cmpval {
+                return Err(EAGAIN);
+            }
+            let before = core::mem::replace(&mut arrivals, futex_arrivals(key));
+            if before == arrivals {
+                break;
+            }
+        }
+        // `futex_proxy_trylock_atomic`, which looks at the word even if nobody
+        // waits.
+        uaddr2.read()?;
+        let Some(first) = self.next_to_requeue(key, arrivals)? else {
+            return Ok(Some(0));
+        };
+        let mut moved = 0;
+        match self.lock_atomic(uaddr2, first.task, nr_requeue > 0)? {
+            Atomic::Changed => return Ok(None),
+            Atomic::Acquired => {
+                futex_unqueue_pi(key, first.task);
+                first.leave_for(Place::Locked);
+                first.wake();
+                moved = 1;
+                if nr_requeue == 0 {
+                    return Ok(Some(moved));
+                }
+            }
+            Atomic::Attached => {}
+        }
+        let mut last_took = false;
+        let result = loop {
+            // "Requeue nr_requeue waiters and possibly one more in the case of
+            // requeue_pi if we couldn't acquire the lock atomically."
+            if moved > nr_requeue {
+                break Ok(Some(moved));
+            }
+            match self.next_to_requeue(key, arrivals) {
+                Ok(None) => break Ok(Some(moved)),
+                Ok(Some(waiter)) => match self.requeue_one(&waiter) {
+                    Ok(Some(took)) => {
+                        moved += 1;
+                        last_took = took;
+                    }
+                    Ok(None) => {}
+                    Err(errno) => break Err(errno),
+                },
+                Err(errno) => break Err(errno),
+            }
+        };
+        // What was moved before an error stays moved.
+        self.put(self.state.lock());
+        result.map(|moved| moved.map(|moved| if last_took { 1 } else { moved }))
+    }
+
+    fn next_to_requeue(
+        &self,
+        key: FutexKey,
+        arrivals: u64,
+    ) -> Result<Option<Arc<RequeueWaiter>>, i64> {
+        match futex_next_requeue_pi(key, arrivals)? {
+            // "Ensure we requeue to the expected futex."
+            Some(waiter) if waiter.futex.key != self.key => Err(EINVAL),
+            waiter => Ok(waiter),
+        }
+    }
+
+    /// `rt_mutex_start_proxy_lock` and what comes after it: `waiter` waits for
+    /// this futex from now on, or took the lock if nobody has it and its priority
+    /// allows that. Returns which. `word` is held, and the caller has a use of the
+    /// state. `None` if the executor dropped the waiter.
+    fn requeue_one(self: &Arc<Self>, waiter: &RequeueWaiter) -> Result<Option<bool>, i64> {
+        let task = waiter.task;
+        let mut state = self.state.lock();
+        if state.holder == Some(task) {
+            return Err(EDEADLK);
+        }
+        state.attached += 1;
+        with_links(task, |links| links.locking = Some(self.clone()));
+        // As in [`lock`].
+        let priority = rt_priority_of(task);
+        let taken = state.try_take_new(task, priority);
+        if !taken {
+            state.enqueue(Waiter {
+                task,
+                priority,
+                waker: waiter.waker(),
+            });
+        }
+        let holder = state.holder;
+        drop(state);
+        if self.deadlocks(task) {
+            let mut state = self.state.lock();
+            // "Let the waiter sort it out" if it got the lock meanwhile.
+            if state.dequeue(task).is_some() {
+                self.detach(state, task);
+                if priority > 0 {
+                    adjust_chain(holder);
+                }
+                return Err(EDEADLK);
+            }
+        }
+        futex_requeue_pi(waiter.key, self.key, task);
+        if !waiter.leave_for(Place::Moved) {
+            self.abandon(task);
+            return Ok(None);
+        }
+        // Or its turn came before it could know that it was moved. Then that wake
+        // came to nothing.
+        if taken || self.state.lock().holder.is_none() {
+            waiter.wake();
+        } else if priority > 0 {
+            adjust_chain(holder);
+        }
+        Ok(Some(taken))
+    }
+}
+
 /// `futex_unlock_pi`.
 pub(crate) fn unlock(uaddr: u64, key: FutexKey) -> Result<(), i64> {
     let task = current_task_id();
     let tid = vnr(task);
-    if read_word(uaddr)? & FUTEX_TID_MASK != tid {
+    if uaddr.read()? & FUTEX_TID_MASK != tid {
         return Err(EPERM);
     }
     let futex = Handle::get(key);
     loop {
         let word = futex.0.lock_word();
-        let uval = read_word(uaddr)?;
+        let uval = uaddr.read()?;
         if uval & FUTEX_TID_MASK != tid {
             return Err(EPERM);
         }
@@ -594,7 +1052,7 @@ pub(crate) fn unlock(uaddr: u64, key: FutexKey) -> Result<(), i64> {
         let Some(next) = next else {
             // "We have no kernel internal state, i.e. no waiters in the
             // kernel." And "if uval has changed, let user space handle it".
-            return match cmpxchg_word(uaddr, uval, 0)? == uval {
+            return match uaddr.cmpxchg(uval, 0)? == uval {
                 true => Ok(()),
                 false => Err(EAGAIN),
             };
@@ -602,7 +1060,7 @@ pub(crate) fn unlock(uaddr: u64, key: FutexKey) -> Result<(), i64> {
         // `wake_futex_pi`: "The WAITERS bit is always kept enabled while there
         // is PI state around. We cleanup the owner died bit, because we are the
         // owner."
-        let seen = cmpxchg_word(uaddr, uval, FUTEX_WAITERS | vnr(next))?;
+        let seen = uaddr.cmpxchg(uval, FUTEX_WAITERS | vnr(next))?;
         if seen != uval {
             if seen & FUTEX_TID_MASK != uval {
                 return Err(EINVAL);
@@ -617,19 +1075,11 @@ pub(crate) fn unlock(uaddr: u64, key: FutexKey) -> Result<(), i64> {
         // executor dropped ([`forget_task`]), after which the word is wrong, as
         // after the death of an owner.
         let mut state = futex.0.state.lock();
-        let mut next = state.hand_to(Some(next));
-        let named = state.holder;
-        futex.0.set_owner(&mut state, named);
-        if named.is_none() {
-            next = state.hand_over();
-        }
-        let holder = state.holder;
-        let lends = state.waiters.first().is_some_and(|w| w.priority > 0);
+        let named = state.waiters.iter().any(|waiter| waiter.task == next);
+        futex.0.set_owner(&mut state, named.then_some(next));
+        let next = state.release(task);
+        let lent = state.waiters.first().is_some_and(|w| w.priority > 0);
         drop(state);
-        let lent = next.as_ref().is_some_and(|next| next.priority > 0);
-        if lends {
-            adjust_chain(holder);
-        }
         wake(next);
         if lent {
             adjust_chain(Some(task));
@@ -657,7 +1107,7 @@ pub(crate) fn release_owned(task: u64) {
             continue;
         }
         futex.set_owner(&mut state, None);
-        let next = state.hand_over();
+        let next = state.release(task);
         drop(state);
         wake(next);
     }
@@ -667,32 +1117,40 @@ pub(crate) fn release_owned(task: u64) {
 }
 
 /// [`exit`] for a task that the executor dropped, perhaps in the middle of
-/// FUTEX_LOCK_PI.
+/// FUTEX_LOCK_PI or FUTEX_WAIT_REQUEUE_PI.
 pub(crate) fn forget_task(task: u64) {
-    if let Some(futex) = with_links(task, |links| links.locking.take()).flatten() {
-        let mut state = futex.state.lock();
-        let mut next = None;
-        if state.dequeue(task).is_none() && state.holder == Some(task) {
-            futex.set_owner(&mut state, None);
-            next = state.hand_over();
+    let futex = match with_links(task, |links| links.requeue.take()).flatten() {
+        Some(waiter) => {
+            // A requeue that is moving it just now sees this and takes its part
+            // back ([`PiFutex::requeue_one`]).
+            if waiter.leave_for(Place::Gone) {
+                futex_unqueue_pi(waiter.key, task);
+            }
+            if waiter.place() == Place::Moved {
+                waiter.futex.abandon(task);
+            }
+            Some(waiter.futex.clone())
         }
-        futex.detach(state, task);
-        wake(next);
-        // The use that its call had.
-        drop(Handle(futex));
-    }
+        None => {
+            let futex = with_links(task, |links| links.locking.take()).flatten();
+            futex.inspect(|futex| futex.abandon(task))
+        }
+    };
+    // The use that its call had.
+    drop(futex.map(Handle));
     exit(task);
 }
 
 /// `rt_mutex_adjust_pi`: the priority of `task` is another one now. If it waits,
 /// its place in the queue and what it lends go by that.
 pub(crate) fn priority_changed(task: u64) {
-    adjust_chain(requeue(task));
+    adjust_chain(reposition(task));
 }
 
 /// Put `task` where its priority belongs among the waiters. If that changed
-/// anything, who has the lock.
-fn requeue(task: u64) -> Option<u64> {
+/// anything, who has the lock. If nobody has, it is perhaps another one's turn
+/// to take it.
+fn reposition(task: u64) -> Option<u64> {
     let futex = with_links(task, |links| links.locking.clone()).flatten()?;
     let mut state = futex.state.lock();
     // Read under the lock, so that the last one to get here has the latest.
@@ -701,10 +1159,15 @@ fn requeue(task: u64) -> Option<u64> {
     if state.waiters[at].priority == priority {
         return None;
     }
+    let first = state.waiters[0].task;
     let mut waiter = state.waiters.remove(at);
     waiter.priority = priority;
     state.enqueue(waiter);
-    state.holder
+    let next = state.turn().filter(|_| state.waiters[0].task != first);
+    let holder = state.holder;
+    drop(state);
+    wake(next);
+    holder
 }
 
 /// `rt_mutex_adjust_prio_chain`: the waiters for `task`'s locks changed, so its
@@ -718,6 +1181,6 @@ fn adjust_chain(task: Option<u64>) {
         if !rt_mutex_setprio(task) {
             return;
         }
-        next = requeue(task);
+        next = reposition(task);
     }
 }

@@ -625,6 +625,14 @@ static SYNC_WAIT_HOOKS: narf_filesystem::sync_wait::SyncWaitHooks =
 static KILL_HOOKS: narf_filesystem::killable::KillHooks = narf_filesystem::killable::KillHooks {
     current: crate::killable_wait::hook_current,
     pending: crate::killable_wait::hook_pending,
+    interrupted: has_interrupting_signal,
+    interruptible: |task| {
+        let _ = crate::task::with_task_ref(task, |t| {
+            t.uctx
+                .sleeps_interruptible
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        });
+    },
     arm: register_signal_waker,
     disarm: drop_signal_waker,
     owner: crate::killable_wait::hook_owner,
@@ -738,18 +746,26 @@ fn park_pending_future(caller: &'static core::panic::Location<'static>) -> bool 
     // A synchronous kernel wait: only the future's completion ends it, never
     // a signal — Linux's TASK_UNINTERRUPTIBLE (see `PARK_SITE_UNINTERRUPTIBLE`).
     // Counting it gives the hung-task detector its switch count; this task
-    // is the only writer, so a plain load + store is enough.
-    let parks = uc
-        .uninterruptible_parks
-        .load(core::sync::atomic::Ordering::Relaxed);
-    uc.uninterruptible_parks.store(
-        parks.wrapping_add(1),
-        core::sync::atomic::Ordering::Relaxed,
-    );
-    uc.park_site.store(
-        site | PARK_SITE_UNINTERRUPTIBLE,
-        core::sync::atomic::Ordering::Relaxed,
-    );
+    // is the only writer, so a plain load + store is enough. A future that
+    // signals do end says so before it returns
+    // (`narf_filesystem::killable::KillHooks::interruptible`).
+    let interruptible = uc
+        .sleeps_interruptible
+        .swap(false, core::sync::atomic::Ordering::Relaxed);
+    let kind = if interruptible {
+        0
+    } else {
+        let parks = uc
+            .uninterruptible_parks
+            .load(core::sync::atomic::Ordering::Relaxed);
+        uc.uninterruptible_parks.store(
+            parks.wrapping_add(1),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        PARK_SITE_UNINTERRUPTIBLE
+    };
+    uc.park_site
+        .store(site | kind, core::sync::atomic::Ordering::Relaxed);
     uc.parked_in_syscall
         .store(true, core::sync::atomic::Ordering::Release);
     // SAFETY: a current stackful task and its executor context were verified
@@ -1616,7 +1632,6 @@ pub fn init_per_task_state() {
     sid_init();
     ioprio_init();
     wait_init();
-    pkey_init();
     narf_filesystem::fuse_conn::install_request_context_provider(fuse_request_context);
     {
         ctty_init();
@@ -5693,10 +5708,7 @@ fn readlink_node(
 // AS.
 static MMAP_CURSOR: AtomicU64 = AtomicU64::new(0x0000_4080_0000_0000);
 
-/// Translate POSIX `PROT_*` bits into NARF region perms. `PROT_NONE`
-/// (a bare reservation) maps to a present READ region — NARF has no
-/// no-access mapping, and the reservation is typically overwritten by a
-/// later MAP_FIXED segment anyway.
+/// Translate POSIX `PROT_*` bits into NARF region perms.
 fn perms_of_prot(prot: u32) -> RegionPerms {
     const PROT_READ: u32 = 0x1;
     const PROT_WRITE: u32 = 0x2;
@@ -5711,13 +5723,23 @@ fn perms_of_prot(prot: u32) -> RegionPerms {
     if prot & PROT_EXEC != 0 {
         p = p | RegionPerms::EXEC;
     }
-    if !p.contains(RegionPerms::READ)
-        && !p.contains(RegionPerms::WRITE)
-        && !p.contains(RegionPerms::EXEC)
-    {
-        p = RegionPerms::READ;
-    }
     p
+}
+
+/// `execute_only_pkey`: the protection key for a mapping of the current address
+/// space that can only be executed, or 0 where there is none. The calling
+/// thread cannot read through it; the others of the process may have it open
+/// until they make such a mapping themselves, as on Linux.
+fn execute_only_pkey(aspace: &AddressSpace) -> u8 {
+    let Some(key) = aspace.protection_keys().execute_only_or_alloc() else {
+        return 0;
+    };
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::pku;
+        pku::set_current_rights(key, pku::DISABLE_ACCESS);
+    }
+    key
 }
 
 /// `sendfile(out_fd, in_fd, off*, count)` — copy up to `count` bytes
@@ -6596,7 +6618,13 @@ fn read_caps(task: u64) -> Caps {
 }
 
 fn write_caps(task: u64, caps: Caps) {
-    crate::cred::update(task, |cred| cred.caps = caps);
+    crate::cred::commit(task, |cred| cred.caps = caps);
+}
+
+/// What `commit_creds` does to a task that gets more or other rights.
+pub(crate) fn forget_trust(task: u64) {
+    crate::proc_task::set_dumpable(task, false);
+    modify_prctl(task, |s| s.pdeathsig = 0);
 }
 
 /// `kernel/capability.c::capable(cap)` — does the CURRENT task hold `cap`
@@ -6957,18 +6985,19 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
 /// a host-privileged task renice a process inside a container it has no
 /// authority over, and refuse a container's own root over its own processes.
 pub(crate) fn capable_over_task(target: u64, cap: u32) -> bool {
+    task_capable_over(current_task_id(), target, cap)
+}
+
+/// [`capable_over_task`] for another task than the caller.
+pub(crate) fn task_capable_over(task: u64, target: u64, cap: u32) -> bool {
     #[cfg(feature = "container")]
     {
-        task_ns_capable(
-            current_task_id(),
-            &crate::namespaces::current_user_ns(target),
-            cap,
-        )
+        task_ns_capable(task, &crate::namespaces::current_user_ns(target), cap)
     }
     #[cfg(not(feature = "container"))]
     {
         let _ = target;
-        task_capable(current_task_id(), cap)
+        task_capable(task, cap)
     }
 }
 
@@ -7308,7 +7337,7 @@ fn cap_emulate_setxuid(task: u64, caps: &mut Caps, old: UidGid, new: UidGid) {
 /// (`security_task_fix_setuid`): one new credential, so no other task ever
 /// sees the new ids with the old capabilities.
 fn change_uids(task: u64, change: impl FnOnce(&mut UidGid)) {
-    crate::cred::update(task, |cred| {
+    crate::cred::commit(task, |cred| {
         let old = cred.ids;
         change(&mut cred.ids);
         cap_emulate_setxuid(task, &mut cred.caps, old, cred.ids);
@@ -7932,8 +7961,8 @@ pub(crate) fn exec_commit_credentials(task: u64, cred: &ExecCred) {
         committed.ids = new;
         committed.caps = cred.caps;
     });
+    crate::proc_task::set_dumpable_of_image(task, dumpable);
     modify_prctl(task, |s| {
-        s.dumpable = dumpable;
         if clear_pdeath {
             s.pdeathsig = 0;
         }
@@ -8121,14 +8150,14 @@ pub fn __test_exec_credentials_result(task: u64, path: &str) -> Result<bool, i64
 /// dumpability step writes.
 #[doc(hidden)]
 pub fn __test_dumpable(task: u64) -> bool {
-    read_prctl(task).dumpable
+    crate::proc_task::dumpable(task)
 }
 
 /// Seed the flag for an explicit task, so a case can set up the
 /// "predecessor asked not to be dumpable" state without being that task.
 #[doc(hidden)]
 pub fn __test_set_dumpable_for_test(task: u64, dumpable: bool) {
-    modify_prctl(task, |s| s.dumpable = dumpable);
+    crate::proc_task::set_dumpable_of_image(task, dumpable);
 }
 
 /// `copy_creds`: the child starts with its parent's credential, the same
@@ -8201,9 +8230,9 @@ pub fn __test_caps_reset() {
 /// credential context.
 #[doc(hidden)]
 pub fn __test_set_uidgid_euid(task: u64, euid: u32) {
-    write_uidgid(task, |e| {
-        e.uid = euid;
-        e.euid = euid;
+    crate::cred::update(task, |cred| {
+        cred.ids.uid = euid;
+        cred.ids.euid = euid;
     });
 }
 
@@ -8274,7 +8303,7 @@ pub fn __test_uts_admin(task: u64) -> bool {
 /// authority somewhere it was never meant to reach.
 #[cfg(feature = "container")]
 pub(crate) fn set_cred_user_ns(task: u64, ns: Arc<crate::namespaces::UserNamespace>) {
-    crate::cred::update(task, |cred| {
+    crate::cred::commit(task, |cred| {
         cred.user_ns = Some(ns);
         cred.caps = Caps::boot();
     });
@@ -8284,16 +8313,15 @@ pub(crate) fn set_cred_user_ns(task: u64, ns: Arc<crate::namespaces::UserNamespa
 /// exercise an UNPRIVILEGED path (the default is [`Caps::boot`]).
 #[doc(hidden)]
 pub fn __test_set_caps(task: u64, effective: u64, permitted: u64) {
-    write_caps(
-        task,
-        Caps {
+    crate::cred::update(task, |cred| {
+        cred.caps = Caps {
             effective,
             permitted,
             inheritable: 0,
             bounding: CAP_FULL_SET,
             ambient: 0,
-        },
-    );
+        };
+    });
 }
 
 /// Data-element count for a capability version; None if unsupported.
@@ -8625,7 +8653,7 @@ fn xattr_errno(error: narf_filesystem::FsError) -> Option<i64> {
         FsError::Unsupported => return None,
         // `simple_xattr_set`: XATTR_CREATE on an existing attribute.
         FsError::Busy => XE_EXIST,
-        FsError::NotFound => XE_NODATA,
+        FsError::NotFound | FsError::NoData => XE_NODATA,
         // `xattr_permission`: `user.*` on an inode that is neither a
         // regular file nor a directory.
         FsError::OperationNotPermitted => XE_PERM,
@@ -8638,6 +8666,13 @@ fn xattr_errno(error: narf_filesystem::FsError) -> Option<i64> {
         FsError::ArgumentListTooLong => XE_2BIG,
         FsError::Corrupted => -EUCLEAN,
         FsError::BadChecksum => -EBADMSG,
+        // A FUSE server's own: a buffer that is too small, and the like.
+        FsError::OutOfRange
+        | FsError::NameTooLong
+        | FsError::OperationNotSupported
+        | FsError::NotConnected
+        | FsError::Interrupted
+        | FsError::OutOfMemory => -copy_fs_errno(error),
         _ => XE_IO,
     })
 }
@@ -9614,79 +9649,6 @@ pub(crate) fn utimes_read_timeval(tv_ptr: u64) -> Result<UtimesSpec, i64> {
     Ok(Some([(s0, u0 * 1_000), (s1, u1 * 1_000)]))
 }
 
-// ── pkey_alloc / pkey_free / pkey_mprotect ───────────────────────────
-//
-// Memory-protection keys. The allocation bitmap (keys 1..=15; key 0 is the
-// always-present default) belongs to the address space, as Linux's
-// `mm->context.pkey_allocation_map` does: every thread of a process sees the
-// keys any of them allocated, fork copies the map (`arch_dup_pkeys`), and
-// exec starts a new address space with only key 0. Keyed per thread, a key
-// allocated on one thread was EINVAL to `pkey_mprotect` on another, which
-// aborted every Chromium child process (PartitionAlloc / V8 thread
-// isolation allocate on one thread and tag pages on another).
-//
-// LINUX-GAP: the PKRU instruction state is saved/restored by the scheduler,
-// but these syscalls do not yet encode the selected key into user PTEs;
-// pkey_mprotect therefore applies the requested prot exactly like mprotect,
-// and an allocated key restricts nothing.
-
-/// Allocated-pkey bitmap per address space (bit k set ⇒ key k allocated).
-/// Keys are `AddressSpace::identity()`, or `PKEY_NO_MM | task` for a task
-/// with no address space installed (kernel-test fixtures only).
-static PKEY_TABLE: narf_lib::sync::IrqSafeSpinLock<Option<alloc::collections::BTreeMap<u64, u16>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Reset the per-task pkey bitmaps. Called from `init_per_task_state`
-/// (i.e. on every ABI-test `setup()`) so the table starts clean — without
-/// it, the `pkey_alloc_exhaust` test leaves FAKE_TASK's 15-key bitmap full
-/// and the positive alloc/free tests that run later in the same boot see
-/// -ENOSPC. Matches the per-subsystem reset discipline of every other
-/// per-task global.
-pub fn pkey_init() {
-    *PKEY_TABLE.lock() = None;
-}
-
-/// Disjoint key space for a task with no address space installed.
-const PKEY_NO_MM: u64 = 1 << 63;
-
-/// The `PKEY_TABLE` key the calling task's pkey syscalls use: its mm.
-pub(crate) fn pkey_mm_key() -> u64 {
-    current_address_space().map_or(PKEY_NO_MM | current_task_id(), |a| a.identity())
-}
-
-/// `arch_dup_pkeys`: a forked address space inherits its parent's allocated
-/// keys.
-pub fn fork_address_space_pkeys(parent_id: u64, child_id: u64) {
-    let mut g = PKEY_TABLE.lock();
-    if let Some(m) = g.as_mut() {
-        if let Some(bits) = m.get(&parent_id).copied() {
-            m.insert(child_id, bits);
-        }
-    }
-}
-
-/// Kernel-test seam: set the pkey bitmap of an address-space key.
-#[doc(hidden)]
-pub fn __test_pkey_set(mm: u64, bits: u16) {
-    PKEY_TABLE
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(mm, bits);
-}
-
-/// Kernel-test seam: read the pkey bitmap of an address-space key.
-#[doc(hidden)]
-pub fn __test_pkey_get(mm: u64) -> Option<u16> {
-    PKEY_TABLE.lock().as_ref().and_then(|m| m.get(&mm).copied())
-}
-
-/// The allocation map dies with its address space.
-pub fn drop_address_space_pkeys(address_space_id: u64) {
-    if let Some(m) = PKEY_TABLE.lock().as_mut() {
-        m.remove(&address_space_id);
-    }
-}
-
 // ── iovec / mm helpers shared by process_madvise and migrate_pages ───
 //
 // process_vm_readv / process_vm_writev live in `remote_vm.rs`.
@@ -9881,47 +9843,54 @@ static INTERLEAVE_INDEX_TABLE: narf_lib::sync::IrqSafeSpinLock<
 /// thread shares one. Keeping it per task made each thread of a process
 /// walk the same address space independently, so an N-thread process
 /// sampled the same pages N times over and no thread's progress advanced
-/// any other's.
+/// any other's. The number of passes it has made and who touched the sampled
+/// pages go with it.
 static NUMA_SCAN_CURSOR: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, u64>>,
+    Option<alloc::collections::BTreeMap<u64, crate::numa_faults::Scan>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
 
-/// When this task next samples a page, keyed by TASK.
+/// Change the scan of an address space, which starts at the floor.
+fn with_numa_scan<R>(scope: u64, f: impl FnOnce(&mut crate::numa_faults::Scan) -> R) -> R {
+    f(NUMA_SCAN_CURSOR
+        .lock()
+        .get_or_insert_with(alloc::collections::BTreeMap::new)
+        .entry(scope)
+        .or_insert(crate::numa_faults::Scan::at(
+            AddressSpace::USER_FIXED_FLOOR,
+        )))
+}
+
+/// When this task next samples a page (`p->node_stamp`), in ns of its CPU
+/// time, keyed by TASK. The period it adds each time is its
+/// `numa_scan_period` (`numa_faults::TaskNuma`).
 ///
 /// Linux's `p->numa_scan_period` / `p->node_stamp` really are per task —
 /// `init_numa_balancing` staggers a new thread's start against its
 /// siblings precisely so that threads sharing one mm do not all scan on
 /// the same tick. Pacing is per task; the position is not.
 static NUMA_BALANCE_TICKS: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, u16>>,
+    Option<alloc::collections::BTreeMap<u64, u64>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// The first scan is always delayed: a fresh mm gets
-/// `numa_next_scan = jiffies + scan_delay` and a new thread gets a
-/// `node_stamp` stagger. Only an explicit `mbind` asks to start promptly.
-const NUMA_TICKS_DELAYED: u16 = 0;
-const NUMA_TICKS_PROMPT: u16 = 255;
+/// `numa_next_scan = jiffies + scan_delay`, a new task starts with a
+/// `node_stamp` of 0 and waits a period, and a new thread gets a stagger on
+/// top. Only an explicit `mbind` asks to start promptly.
+const NUMA_TICKS_DELAYED: u64 = 0;
+const NUMA_TICKS_PROMPT: u64 = u64::MAX;
 
 fn ensure_numa_balance_state(task: u64) {
     NUMA_BALANCE_TICKS
         .lock()
         .get_or_insert_with(alloc::collections::BTreeMap::new)
         .insert(task, NUMA_TICKS_PROMPT);
-    // The cursor belongs to the address space, and a scope that has never
-    // been scanned starts at the floor.
-    NUMA_SCAN_CURSOR
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .entry(mbind_scope())
-        .or_insert(AddressSpace::USER_FIXED_FLOOR);
+    // The cursor belongs to the address space.
+    with_numa_scan(mbind_scope(), |_| ());
 }
 
 fn start_numa_balance_range(task: u64, cursor: u64) {
     ensure_numa_balance_state(task);
-    NUMA_SCAN_CURSOR
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(mbind_scope(), cursor & !0xFFF);
+    with_numa_scan(mbind_scope(), |scan| scan.cursor = cursor & !0xFFF);
 }
 
 /// Retire an address space's scan cursor, alongside its `mbind` ranges.
@@ -9985,16 +9954,78 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     let policy = resolve_policy(task, va);
     let allowed = narf_scheduler::task_mems_allowed(task);
     let targets = mpol_effective_nodemask(policy, allowed);
-    let local = numa_node_for_cpu(narf_lib::percpu::current_cpu() as u32) as usize;
-    if policy.mode & MPOL_F_NUMA_BALANCING != 0 && (targets >> local) & 1 != 0 {
+    let cpu = narf_lib::percpu::current_cpu() as u32;
+    let local = numa_node_for_cpu(cpu) as usize;
+    let node = || {
+        let (perms, phys) = as_ref.page_backing(page)?;
+        (phys.raw() != 0).then(|| (perms, numa_node_for_phys(phys.raw()) as usize))
+    };
+    let before = node();
+    // `numa_migrate_check` found the page misplaced.
+    let misplaced = policy.mode & MPOL_F_NUMA_BALANCING != 0
+        && (targets >> local) & 1 != 0
+        && before.is_some_and(|(_, node)| node != local);
+    if misplaced {
         // SAFETY: the sampled page belongs to the active address space and
         // remains resident/owned while its leaf is temporarily absent.
         let _ = unsafe { as_ref.migrate_page_to_node(page, local) };
+    }
+    if let (Some((_, before)), Some((perms, node))) = (before, node()) {
+        let scope = as_ref.identity();
+        let (last, passes) = with_numa_scan(scope, |scan| {
+            (scan.touch(page.as_u64(), task, cpu), scan.passes)
+        });
+        let rss_pages = as_ref.memory_stats().resident_pages;
+        let wait = crate::task::with_task_local(task, |t| {
+            let touch = crate::numa_faults::Touch {
+                node,
+                migrated: node != before,
+                last: last.map(|(task, _)| task),
+                running: last
+                    .map_or(0, |(_, cpu)| narf_scheduler::dbg_cpu_current_task(cpu as usize)),
+                passes,
+                writable: perms.contains(narf_memory::RegionPerms::WRITE),
+                cpu_node: local,
+                local: before == local,
+                migrate_failed: misplaced && node == before,
+                runtime_ns: t.cputime.sample().total_ns(),
+                exec_start_ns: t.cputime.exec_start_ns(),
+                load_sum: u64::from(t.cputime.load().load_sum),
+                rss_pages,
+            };
+            let visible = task_to_linux_tid_raw(task).unwrap_or(task);
+            t.numa.fault(task, visible, &touch, numa_nearest_with_cpus)
+        })
+        .flatten();
+        if let Some(period_ms) = wait {
+            let next = narf_scheduler::narf_time::monotonic_ns()
+                .saturating_add(u64::from(period_ms) * 1_000_000);
+            with_numa_scan(scope, |scan| scan.next_scan_ns = next);
+        }
     }
     // migrate_page_to_node's already-local fast path intentionally does not
     // rewrite a leaf. Always remap, also providing rollback after ENOMEM.
     // SAFETY: the hint record proves this active AS retains the page backing.
     unsafe { as_ref.remap_page(page) }.is_ok()
+}
+
+/// `mm->numa_scan_seq`.
+fn numa_scan_passes(scope: u64) -> u64 {
+    (NUMA_SCAN_CURSOR.lock().as_ref())
+        .and_then(|scans| scans.get(&scope))
+        .map_or(0, |scan| scan.passes)
+}
+
+/// `numa_nearest_node(node, N_CPU)`.
+fn numa_nearest_with_cpus(node: usize) -> usize {
+    extern "Rust" {
+        fn narf_node_distance(from: u32, to: u32) -> u32;
+    }
+    (0..narf_lib::smp::online_count())
+        .map(numa_node_for_cpu)
+        // SAFETY: narf-frame provides the `#[no_mangle]` definition.
+        .min_by_key(|&near| (near as usize != node, unsafe { narf_node_distance(node as u32, near) }))
+        .map_or(node, |near| near as usize)
 }
 
 /// Allocation-free periodic sampler called on timer return to user mode.
@@ -10017,22 +10048,40 @@ pub fn numa_balance_tick() {
     // check after it would have made the limit fire for almost nobody.
     rlimit_cpu_tick(current_task_id());
 
-    const SCAN_TICKS: u16 = 256;
     const SEARCH_BUDGET: usize = 16;
     let task = current_task_id();
     // Pacing is per task: this tick belongs to THIS thread, and a thread
     // with no entry is not being balanced at all.
+    if NUMA_BALANCE_TICKS
+        .lock()
+        .as_ref()
+        .is_none_or(|table| !table.contains_key(&task))
     {
+        return;
+    }
+    // `task_tick_numa`: by CPU time, so that busy threads drive the scan.
+    let Some((runtime, period_ms)) = crate::task::with_task_local(task, |t| {
+        (t.cputime.sample().total_ns(), t.numa.scan_period())
+    }) else {
+        return;
+    };
+    let first = {
         let mut table = NUMA_BALANCE_TICKS.lock();
-        let Some(ticks) = table.as_mut().and_then(|t| t.get_mut(&task)) else {
+        let Some(stamp) = table.as_mut().and_then(|t| t.get_mut(&task)) else {
             return;
         };
-        *ticks = ticks.saturating_add(1);
-        if *ticks < SCAN_TICKS {
+        let period = u64::from(period_ms) * 1_000_000;
+        if *stamp == NUMA_TICKS_PROMPT {
+            *stamp = runtime;
+            false
+        } else if runtime > stamp.saturating_add(period) {
+            let first = *stamp == NUMA_TICKS_DELAYED;
+            *stamp += period;
+            first
+        } else {
             return;
         }
-        *ticks = 0;
-    }
+    };
     // The position is per address space, so it has to be resolved from the
     // live AS rather than from the task — every CLONE_VM thread advances
     // one shared walk instead of each repeating it.
@@ -10040,17 +10089,38 @@ pub fn numa_balance_tick() {
         return;
     };
     let scope = as_ref.identity();
-    let cursor = NUMA_SCAN_CURSOR
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .get(&scope)
-        .copied()
-        .unwrap_or(AddressSpace::USER_FIXED_FLOOR);
-    let mut next = cursor;
+    let period_ms = match first {
+        true => {
+            let rss = as_ref.memory_stats().resident_pages;
+            crate::task::with_task_local(task, |t| t.numa.start_scan(rss)).unwrap_or(period_ms)
+        }
+        false => period_ms,
+    };
+    // `task_numa_work`: one thread of the address space per period.
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let due = with_numa_scan(scope, |scan| {
+        let due = now >= scan.next_scan_ns;
+        if due {
+            scan.next_scan_ns = now.saturating_add(u64::from(period_ms) * 1_000_000);
+        }
+        due
+    });
+    if !due {
+        return;
+    }
+    // "Delay this task enough that another task of this mm will likely win
+    // the next time around."
+    let tick_ns = 1_000_000_000 / narf_scheduler::narf_time::timer::HZ;
+    if let Some(stamp) = NUMA_BALANCE_TICKS.lock().as_mut().and_then(|t| t.get_mut(&task)) {
+        *stamp = stamp.saturating_add(2 * tick_ns);
+    }
+    let mut next = with_numa_scan(scope, |scan| scan.cursor);
     for _ in 0..SEARCH_BUDGET {
         let candidate = as_ref
             .next_numa_hint_candidate(VirtAddr::new(next))
             .or_else(|| {
+                // `reset_ptenuma_scan`.
+                with_numa_scan(scope, |scan| scan.passes += 1);
                 as_ref.next_numa_hint_candidate(VirtAddr::new(AddressSpace::USER_FIXED_FLOOR))
             });
         let Some(candidate) = candidate else {
@@ -10064,23 +10134,20 @@ pub fn numa_balance_tick() {
         // SAFETY: candidate was obtained from this live AS's resident table;
         // the method revalidates it under the region lock.
         if unsafe { as_ref.protect_numa_hint_page(candidate) }.unwrap_or(false) {
-            NUMA_SCAN_CURSOR
-                .lock()
-                .get_or_insert_with(alloc::collections::BTreeMap::new)
-                .insert(scope, next);
+            with_numa_scan(scope, |scan| scan.cursor = next);
             return;
         }
     }
-    NUMA_SCAN_CURSOR
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(scope, next);
+    with_numa_scan(scope, |scan| {
+        scan.cursor = next;
+        scan.next_scan_ns = 0;
+    });
     // Continue the bounded walk on the next tick until it reaches an
     // eligible policy range; the long interval begins only after a page has
     // actually been sampled. Pacing is this task's, so only this task
     // hurries — its siblings keep their own stagger.
-    if let Some(ticks) = NUMA_BALANCE_TICKS.lock().as_mut().and_then(|t| t.get_mut(&task)) {
-        *ticks = SCAN_TICKS - 1;
+    if let Some(stamp) = NUMA_BALANCE_TICKS.lock().as_mut().and_then(|t| t.get_mut(&task)) {
+        *stamp = NUMA_TICKS_PROMPT;
     }
 }
 
@@ -10159,13 +10226,18 @@ pub(crate) fn fork_address_space_mbind_ranges(parent_id: u64, child_id: u64) {
     if parent_id == child_id || !custom_mempolicy_possible() {
         return;
     }
+    // `dup_mmap` duplicates no `VM_DONTCOPY` VMA, so no policy of one.
+    let dont_copy = crate::mapped_file::dont_copy_ranges(parent_id);
     let mut table = MBIND_TABLE.lock();
     let Some(map) = table.as_mut() else {
         return;
     };
-    let Some(inherited) = map.get(&parent_id).cloned() else {
+    let Some(mut inherited) = map.get(&parent_id).cloned() else {
         return;
     };
+    for (base, len) in dont_copy {
+        mbind_remove_range(&mut inherited, base, base.saturating_add(len));
+    }
     map.insert(child_id, inherited);
 }
 
@@ -10264,6 +10336,27 @@ pub(crate) fn numa_fork(parent_task: u64, child_task: u64) {
             if map.contains_key(&parent_task) {
                 map.insert(child_task, NUMA_TICKS_DELAYED);
             }
+        }
+    }
+    let (Some(parent), Some(child)) = (
+        crate::task::task_get(parent_task),
+        crate::task::task_get(child_task),
+    ) else {
+        return;
+    };
+    if Arc::ptr_eq(&parent.process_cputime, &child.process_cputime) {
+        child.numa.start_thread(&parent.numa);
+        // `init_numa_balancing` of a new thread: stagger when scans start.
+        let users = thread_group_live_count(task_to_pid_raw(parent_task).unwrap_or(parent_task));
+        let rss = current_address_space().map_or(0, |space| space.memory_stats().resident_pages);
+        let tick_ns = 1_000_000_000 / narf_scheduler::narf_time::timer::HZ;
+        let delay = parent.numa.thread_delay_ns(users, rss, tick_ns);
+        if let Some(stamp) = NUMA_BALANCE_TICKS
+            .lock()
+            .as_mut()
+            .and_then(|m| m.get_mut(&child_task))
+        {
+            *stamp = delay;
         }
     }
 }
@@ -10376,7 +10469,7 @@ impl narf_filesystem::procfs::IoSource for ProcIoTarget {
 
     fn owners(&self) -> (u32, u32) {
         let Some(task) = self.live_task() else { return (0, 0) };
-        if !read_prctl(task.tid).dumpable {
+        if !crate::proc_task::dumpable(task.tid) {
             // fs/proc/base.c::task_dump_owner uses namespace root when mapped.
             return (
                 uid_from_user(task.tid, 0).unwrap_or(0),
@@ -10411,9 +10504,9 @@ pub fn __test_advance_interleave_index(task: u64) -> u64 {
     task_interleave_index(task, true)
 }
 
-/// Test accessor: `task`'s NUMA-balancing pacing counter.
+/// Test accessor: `task`'s NUMA-balancing `node_stamp`.
 #[doc(hidden)]
-pub fn __test_numa_balance_ticks(task: u64) -> Option<u16> {
+pub fn __test_numa_balance_ticks(task: u64) -> Option<u64> {
     NUMA_BALANCE_TICKS
         .lock()
         .as_ref()
@@ -10426,7 +10519,8 @@ pub fn __test_numa_scan_cursor(scope: u64) -> Option<u64> {
     NUMA_SCAN_CURSOR
         .lock()
         .as_ref()
-        .and_then(|m| m.get(&scope).copied())
+        .and_then(|m| m.get(&scope))
+        .map(|scan| scan.cursor)
 }
 
 /// Test accessor: the scope the scan cursor would be recorded under now.
@@ -10454,6 +10548,18 @@ pub fn __test_mbind_range_count(scope: u64) -> usize {
         .unwrap_or(0)
 }
 
+/// Test accessor: the mode (with flags) and nodemask of the range policy at
+/// `at` in `scope`.
+#[doc(hidden)]
+pub fn __test_mbind_policy_at(scope: u64, at: u64) -> Option<(u32, u64)> {
+    MBIND_TABLE
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&scope))
+        .and_then(|ranges| mbind_policy_at(ranges, at))
+        .map(|policy| (policy.mode, policy.nodemask))
+}
+
 /// Test accessor: the scope `mbind` would record under right now.
 #[doc(hidden)]
 pub fn __test_mbind_scope() -> u64 {
@@ -10479,6 +10585,155 @@ pub(crate) fn mempolicy_fork(parent_task: u64, child_task: u64) {
         return;
     };
     map.insert(child_task, inherited);
+}
+
+/// Linux's `__mpol_equal` for two range policies, `None` being a VMA with
+/// no `vm_policy` (`MPOL_DEFAULT`, which `mpol_equal` finds equal only to
+/// itself): the mode, the mode flags (`MPOL_F_STATIC_NODES`,
+/// `MPOL_F_RELATIVE_NODES`, `MPOL_F_NUMA_BALANCING`), the home node, the
+/// user's nodemask when a static or relative flag keeps it
+/// (`mpol_store_user_nodemask`), and the nodes the policy uses for every
+/// mode but `MPOL_LOCAL`. Those nodes are what `mpol_set_nodemask` makes of
+/// the user's mask against `allowed`, the caller's cpuset: one node for
+/// `MPOL_PREFERRED` (`mpol_new_preferred`), the mask otherwise. A
+/// `MPOL_PREFERRED` policy without nodes is `MPOL_LOCAL` (`mpol_new`).
+fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) -> bool {
+    let (a, b) = match (a, b) {
+        (None, None) => return true,
+        (Some(a), Some(b)) => (a, b),
+        _ => return false,
+    };
+    let mode = |policy: StoredPolicy| match policy.mode & !MPOL_MODE_FLAGS {
+        narf_memory::MPOL_PREFERRED if policy.nodemask == 0 => narf_memory::MPOL_LOCAL,
+        mode => mode,
+    };
+    let flags = |policy: StoredPolicy| policy.mode & MPOL_MODE_FLAGS;
+    if mode(a) != mode(b) || flags(a) != flags(b) || a.home_node != b.home_node {
+        return false;
+    }
+    if flags(a) & (MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES) != 0 && a.nodemask != b.nodemask {
+        return false;
+    }
+    let nodes = |policy: StoredPolicy| {
+        let nodes = mpol_effective_nodemask(policy, allowed);
+        if mode(policy) == narf_memory::MPOL_PREFERRED {
+            nodes & nodes.wrapping_neg()
+        } else {
+            nodes
+        }
+    };
+    mode(a) == narf_memory::MPOL_LOCAL || nodes(a) == nodes(b)
+}
+
+/// The range policy at `at` in `ranges`.
+fn mbind_policy_at(ranges: &[(u64, u64, StoredPolicy)], at: u64) -> Option<StoredPolicy> {
+    ranges
+        .iter()
+        .find(|&&(start, len, _)| at >= start && at - start < len)
+        .map(|&(_, _, policy)| policy)
+}
+
+/// Take `[start, end)` out of `ranges`, cutting the entries it overlaps.
+fn mbind_remove_range(ranges: &mut alloc::vec::Vec<(u64, u64, StoredPolicy)>, start: u64, end: u64) {
+    if !ranges
+        .iter()
+        .any(|&(range_start, len, _)| range_start < end && start < range_start.saturating_add(len))
+    {
+        return;
+    }
+    let old = core::mem::take(ranges);
+    for (range_start, len, policy) in old {
+        let range_end = range_start.saturating_add(len);
+        if range_start >= end || range_end <= start {
+            ranges.push((range_start, len, policy));
+            continue;
+        }
+        if range_start < start {
+            ranges.push((range_start, start - range_start, policy));
+        }
+        if range_end > end {
+            ranges.push((end, range_end - end, policy));
+        }
+    }
+}
+
+/// A VMA's policy goes with it (`vma_close` → `mpol_put`), and a new VMA has
+/// none: drop the range policies of `[base, base + len)` of an address space
+/// after an unmap, a replacing `MAP_FIXED` or `SHM_REMAP` mapping, or a new
+/// mapping there. The caller holds the VMA transaction where it can.
+pub(crate) fn drop_mbind_range(address_space_id: u64, base: u64, len: u64) {
+    if !custom_mempolicy_possible() || len == 0 {
+        return;
+    }
+    if let Some(ranges) = MBIND_TABLE
+        .lock()
+        .as_mut()
+        .and_then(|m| m.get_mut(&address_space_id))
+    {
+        mbind_remove_range(ranges, base, base.saturating_add(len));
+    }
+}
+
+/// The range policies through an `mremap` that made `[old_addr, old_addr +
+/// old_len)` into `[destination, destination + new_len)`, as Linux's VMA
+/// policies go: a shrink drops the tail's; growth in place extends the
+/// VMA, so the grown part takes the policy at the old end (`vma_expand`); a
+/// move copies the source's policies to the destination (`copy_vma` →
+/// `vma_dup_policy`), the grown part again taking the old end's, drops
+/// whatever the destination had (`do_munmap` of a `MREMAP_FIXED` target),
+/// and drops the source's unless `MREMAP_DONTUNMAP` keeps the source VMA or
+/// `old_len == 0` duplicated a shared one. The caller holds the VMA
+/// transaction.
+pub(crate) fn mremap_mbind_ranges(
+    address_space_id: u64,
+    old_addr: u64,
+    old_len: u64,
+    new_len: u64,
+    keep_source: bool,
+    destination: u64,
+) {
+    if !custom_mempolicy_possible() {
+        return;
+    }
+    let mut table = MBIND_TABLE.lock();
+    let Some(ranges) = table.as_mut().and_then(|m| m.get_mut(&address_space_id)) else {
+        return;
+    };
+    let old_end = old_addr.saturating_add(old_len);
+    // The policy of the VMA's last byte, which a grown VMA extends; that of
+    // the VMA at `old_addr` for a duplicated shared mapping.
+    let tail = mbind_policy_at(ranges, old_end.saturating_sub(1).max(old_addr));
+    if destination == old_addr {
+        if new_len < old_len {
+            mbind_remove_range(ranges, old_addr + new_len, old_end);
+        } else if new_len > old_len {
+            mbind_remove_range(ranges, old_end, old_addr + new_len);
+            if let Some(policy) = tail {
+                ranges.push((old_end, new_len - old_len, policy));
+            }
+        }
+    } else {
+        let kept = old_len.min(new_len);
+        let copied: alloc::vec::Vec<_> = ranges
+            .iter()
+            .filter_map(|&(start, len, policy)| {
+                let from = start.max(old_addr);
+                let to = start.saturating_add(len).min(old_addr + kept);
+                (from < to).then(|| (destination + (from - old_addr), to - from, policy))
+            })
+            .collect();
+        if !keep_source && old_len != 0 {
+            mbind_remove_range(ranges, old_addr, old_end);
+        }
+        mbind_remove_range(ranges, destination, destination.saturating_add(new_len));
+        ranges.extend(copied);
+        if new_len > kept {
+            if let Some(policy) = tail {
+                ranges.push((destination + kept, new_len - kept, policy));
+            }
+        }
+    }
+    ranges.sort_by_key(|&(start, _, _)| start);
 }
 
 /// Retire an address space's `mbind` range policies. Called from the same
@@ -11534,16 +11789,96 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 ///   - **EACCES (13)** — an MDWE refusal, or a JIT-gated transition (the
 ///     RW→RX flip or a W|X end state) the caller has no JIT capability for.
 ///   - **EINVAL (22)** — a split off a huge-page boundary
-///     (`mprotect_errno`).
+///     (`mprotect_errno`), or of a mapping whose driver refuses splits.
+///
+/// `do_mprotect_pkey` walks the range's VMAs in address order and stops at
+/// the first error, leaving the VMAs before it changed. That only shows here
+/// for a mapping whose driver's `vm_ops->may_split` refuses every split
+/// (`perf_mmap_may_split`): `mprotect_fixup` leaves such a VMA alone when its
+/// flags would not change, and otherwise its split is EINVAL after that VMA's
+/// own `VM_MAYWRITE` and MDWE checks and the change of the VMAs before it.
+///
+/// Linux makes those checks and changes under one `mmap_write_lock`. The
+/// address space takes its VMA transaction inside each change here, so the
+/// whole call holds [`crate::mapped_file::with_unsplittable_lock`] instead:
+/// a CLONE_VM sibling cannot map or move a perf ring into the range's ends
+/// between the check and the change that would cut it.
 fn mprotect_core(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
     len: u64,
     prot: u32,
+    key: Option<u8>,
 ) -> Result<(), i64> {
-    if !crate::mapped_file::protection_allowed(as_ref.identity(), base.as_u64(), len, prot) {
-        return Err(EACCES);
+    crate::mapped_file::with_unsplittable_lock(as_ref.identity(), || {
+        mprotect_unsplit(as_ref, base, len, prot, key)
+    })
+}
+
+/// [`mprotect_core`] with the address space's unsplittable mappings held in
+/// place.
+fn mprotect_unsplit(
+    as_ref: &Arc<AddressSpace>,
+    base: VirtAddr,
+    len: u64,
+    prot: u32,
+    key: Option<u8>,
+) -> Result<(), i64> {
+    let start = base.as_u64();
+    let end = start + len;
+    let cuts = crate::mapped_file::unsplittable_cuts(as_ref.identity(), start, end);
+    if cuts[0].is_none() {
+        return mprotect_apply(as_ref, base, len, prot, key);
     }
+    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
+    let task = current_task_id();
+    let mut next = start;
+    for cut in cuts.into_iter().flatten() {
+        let lo = cut.base.max(start);
+        let hi = cut.base.saturating_add(cut.len).min(end);
+        if next < lo {
+            mprotect_apply(as_ref, VirtAddr::new(next), lo - next, prot, key)?;
+        }
+        if !crate::mapped_file::protection_allowed(as_ref.identity(), lo, hi - lo, prot) {
+            return Err(EACCES);
+        }
+        let Some(old) = as_ref.perms_intersecting(VirtAddr::new(lo), hi - lo).first().copied()
+        else {
+            return Err(ENOMEM);
+        };
+        if mdwe_denies(task, old, perms.prot_only()) {
+            return Err(EACCES);
+        }
+        // `if (newflags == oldflags)`: the protection bits and, as
+        // `__arch_override_mprotect_pkey` picks it, the key.
+        let new_key = match key {
+            Some(key) => key,
+            None => {
+                let execute_only = execute_only.filter(|&key| key != 0);
+                if perms == RegionPerms::EXEC {
+                    execute_only.unwrap_or(old.pkey())
+                } else if old.prot_only() == RegionPerms::EXEC && execute_only == Some(old.pkey()) {
+                    0
+                } else {
+                    old.pkey()
+                }
+            }
+        };
+        if old.prot_only() != perms.prot_only() || new_key != old.pkey() {
+            return Err(EINVAL);
+        }
+        next = hi;
+    }
+    if next < end {
+        mprotect_apply(as_ref, VirtAddr::new(next), end - next, prot, key)?;
+    }
+    Ok(())
+}
+
+/// The `RegionPerms` of `mprotect`'s `prot` and the address space's
+/// execute-only key (allocated for a `PROT_EXEC`-only request without one,
+/// as `execute_only_pkey` does).
+fn mprotect_perms(as_ref: &Arc<AddressSpace>, prot: u32, key: Option<u8>) -> (RegionPerms, Option<u8>) {
     let mut perms = RegionPerms(0);
     if prot & 0b001 != 0 {
         perms = perms | RegionPerms::READ;
@@ -11554,6 +11889,27 @@ fn mprotect_core(
     if prot & 0b100 != 0 {
         perms = perms | RegionPerms::EXEC;
     }
+    let execute_only = if key.is_none() && perms == RegionPerms::EXEC {
+        Some(execute_only_pkey(as_ref))
+    } else {
+        as_ref.protection_keys().execute_only()
+    };
+    (perms, execute_only)
+}
+
+/// [`mprotect_core`] for a range no unsplittable mapping is cut by.
+fn mprotect_apply(
+    as_ref: &Arc<AddressSpace>,
+    base: VirtAddr,
+    len: u64,
+    prot: u32,
+    key: Option<u8>,
+) -> Result<(), i64> {
+    if !crate::mapped_file::protection_allowed(as_ref.identity(), base.as_u64(), len, prot) {
+        return Err(EACCES);
+    }
+    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
+    let protection = narf_memory::pkeys::Protection::from(perms).with_keys(key, execute_only);
     // Wave-66: the linux-compat `mprotect_range` rejects W|X and splits a
     // region cleanly when the request covers only a slice; the legacy
     // `change_perms_range` is whole-region only.
@@ -11620,7 +11976,7 @@ fn mprotect_core(
                     // No JIT capability for the RW→RX flip → EACCES.
                     return Err(EACCES);
                 };
-                narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, perms).map_err(|e| match e {
+                narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| match e {
                     // W^X / revoked capability: a policy denial, as MDWE's
                     // `error = -EACCES` (mm/mprotect.c).
                     narf_memory::wx::WxError::DenyWX
@@ -11631,7 +11987,7 @@ fn mprotect_core(
                 })
             }
             narf_memory::wx::WxTransition::Allow => {
-                as_ref.mprotect_range(base, len, perms).map_err(mprotect_errno)
+                as_ref.mprotect_range(base, len, protection).map_err(mprotect_errno)
             }
         }
     }
@@ -11743,8 +12099,6 @@ pub(crate) fn terminate_current_task(
     // own trap context (its user AS is still active for the user-memory
     // reads/writes), before any teardown.
     futex_exit_release(task);
-    // wait4 rusage snapshot — same in-context requirement (EXIT_RUSAGE).
-    record_exit_rusage(task, pid);
     // A fatal (default Terminate/CoreDump) signal kills the ENTIRE thread
     // group in Linux (get_signal -> do_group_exit), not just the faulting
     // thread. Zap every live sibling so a fault in ONE worker thread of a
@@ -11765,7 +12119,9 @@ pub(crate) fn terminate_current_task(
             let uc = &*uctx;
             ctx.save_user_state(uc.state.get() as *mut u8);
             if core_dumped {
-                crate::coredump::write_coredump(task, signum, &*uc.state.get());
+                let mut fp = [0u8; crate::syscall::USER_FP_BYTES];
+                let fp = ctx.user_fp_state(&mut fp).then_some(&fp);
+                crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp);
             }
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_EXITED;
             if narf_scheduler::stackful::user_own_stack_enabled() {
@@ -11790,7 +12146,9 @@ pub(crate) fn terminate_current_task(
             unsafe {
                 let uc = &*uctx;
                 ctx.save_user_state(uc.state.get() as *mut u8);
-                crate::coredump::write_coredump(task, signum, &*uc.state.get());
+                let mut fp = [0u8; crate::syscall::USER_FP_BYTES];
+                let fp = ctx.user_fp_state(&mut fp).then_some(&fp);
+                crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp);
             }
         }
     }
@@ -11820,7 +12178,7 @@ pub(crate) fn zap_thread_group(tid: u64, pid: u64) {
             .store(true, core::sync::atomic::Ordering::Release);
     }
     for s in live_siblings(tid, pid) {
-        raise_signal_pending(s, 9); // SIGKILL
+        zap_thread(s);
         signal_wake_up(s, true);
     }
 }
@@ -11844,7 +12202,7 @@ fn live_siblings(tid: u64, pid: u64) -> alloc::vec::Vec<u64> {
 pub(crate) fn zap_other_threads(tid: u64, pid: u64) {
     for s in live_siblings(tid, pid) {
         if signal_pending_private(s) & sig_bit(9) == 0 {
-            raise_signal_pending(s, 9);
+            zap_thread(s);
             signal_wake_up(s, true);
         }
     }
@@ -12672,6 +13030,9 @@ fn clone_parent_link(parent_task: u64, flags: u64, requested_signal: u8) -> Resu
     // Linux copy_process reuses current->real_parent and inherits the
     // caller's group-leader exit_signal. A namespace init has no reusable
     // parent and Linux rejects CLONE_PARENT with EINVAL.
+    if signal_unkillable(parent_task) {
+        return Err(EINVAL as u64);
+    }
     let parent_pid = task_to_pid_raw(parent_task).unwrap_or(parent_task);
     child_link_get(parent_pid).ok_or(EINVAL as u64)
 }
@@ -12999,6 +13360,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
             owner_host_uid,
             owner_host_gid,
             parent_could_setfcap,
+            user_ns_limits(parent_pid),
         ))
     } else {
         None
@@ -13206,7 +13568,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // becomes runnable. File/device VMA owners were already cloned atomically
     // by memory's fork hook while the parent VMA transaction was held.
     if !share_vm {
-        fork_address_space_pkeys(parent_as.identity(), child_as.identity());
         // A child with its OWN mm carries copies of the parent's mbind range
         // policies (`dup_mmap` -> `vma_dup_policy`). A CLONE_VM child shares
         // the address space, and therefore the ranges, already.
@@ -13224,7 +13585,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // spawn, on purpose). `set_tid` publishes the leader TaskId once the
         // child is spawned below; until then the `exited` flag alone drives
         // readiness, which the tiny mint→spawn window can only ever set true.
-        Some(crate::pidfd::mint_for(child_visible_pid, 0, true))
+        Some(crate::pidfd::mint_for(allocated_linux_id, 0, true))
     } else {
         None
     };
@@ -13238,7 +13599,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         let _ = writeln!(
             narf_console::Writer,
             "PIDFD-MINT child_visible_pid={}",
-            child_visible_pid
+            allocated_linux_id
         );
     }
 
@@ -13343,13 +13704,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     if flags & CLONE_CHILD_SETTID != 0 && ca.child_tid != 0 {
         pending_child.set_child_tid(ca.child_tid);
     }
-    // Only for a real process clone: for CLONE_THREAD the pidfd tracks the
-    // existing process leader, not this new thread, so leave it unresolved and
-    // let the `exited` cache drive it (unchanged from before pidfds grew a tid).
-    if !share_thread {
-        if let Some(st) = &pidfd_state {
-            st.set_tid(child_tid.raw());
-        }
+    if let Some(st) = &pidfd_state {
+        st.set_tid(child_tid.raw());
     }
 
     // Register the (visible-pid → TaskId) binding. For
@@ -13436,7 +13792,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                     ops: file,
                     offset: 0,
                     flags: crate::fd::FD_CLOEXEC,
-                    status_flags: 0,
+                    // "if (clone_flags & CLONE_THREAD) flags |= PIDFD_THREAD;"
+                    status_flags: if share_thread {
+                        crate::pidfd::PIDFD_THREAD
+                    } else {
+                        0
+                    },
                 },
             )])
         }) == Some(true);
@@ -13626,9 +13987,21 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // child can run; the parent's event stop after it is running.
     let ptrace_trace =
         crate::ptrace::attach_new_child(parent_pid, child_tid.raw(), flags, ca.exit_signal);
+    if share_thread {
+        // `task_join_group_stop`: a thread born into a stopping or stopped
+        // process stops with it.
+        crate::jobctl::join(parent_pid, child_tid.raw());
+    }
+    #[cfg(feature = "container")]
+    if pid_plan.is_closed() {
+        raise_group_signal(child_tid.raw(), 9, GroupSigInfo::Kernel);
+    }
     pending_child.spawn();
     ctx.set_return(SyscallReturn::ok(ret_val));
-    crate::ptrace::report_clone_event(ctx, ptrace_trace, child_tid.raw(), ret_val);
+    const CLONE: u32 = Syscall::Clone.raw();
+    const CLONE3: u32 = Syscall::Clone3.raw();
+    let nr = u64::from(if legacy { CLONE } else { CLONE3 });
+    crate::ptrace::report_clone_event(ctx, ptrace_trace, child_tid.raw(), ret_val, nr);
 
     // CLONE_VFORK: suspend the parent here until the child execs or exits
     // (Linux TASK_KILLABLE). The child holds the shared address space; letting
@@ -13642,7 +14015,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // `if (!wait_for_vfork_done(p, &vfork)) ptrace_event_pid(
         // PTRACE_EVENT_VFORK_DONE, pid);` — a no-op unless traced with
         // PTRACE_O_TRACEVFORKDONE.
-        crate::ptrace::report_vfork_done(ctx, child_tid.raw(), ret_val);
+        crate::ptrace::report_vfork_done(ctx, child_tid.raw(), ret_val, nr);
     }
 }
 
@@ -13843,60 +14216,40 @@ fn pending_exits_init() {
 
 // ── Job control: stop / continue ───────────────────────────────────
 //
-// A task hit by a STOP-class signal (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU)
-// whose default action is `Stop` parks itself (sleep_deadline_ns =
-// u64::MAX) and records its TaskId here with the stop signum. The
-// `UserTaskFuture::poll` loop consults `is_task_stopped` and keeps a
-// stopped task parked — never re-entering user mode — until SIGCONT
-// clears the entry and wakes it (SIGKILL also breaks through).
-//
-// The current stop signum lives directly in `Task::job_stop_signal`, matching
-// Linux's embedded task/signal state. This avoids an allocation and a shared
-// map lock on every SIGSTOP/SIGCONT transition.
+// The stops of a process and the traps of its threads are kept on the tasks
+// (`crate::jobctl`), as Linux keeps them in `signal_struct` and
+// `task_struct::jobctl`, and a wait looks there (`wait_task_stopped`,
+// `wait_task_continued`). What is kept here is only where a waiter is to look:
+// the children and tracees that a stop, a trap or a continue was reported for
+// (`do_notify_parent_cldstop`), so that a wait does not walk all of them.
 const JOB_CONTROL_SHARDS: usize = 64;
-
-/// Synthetic-test/non-executor fallback. Production tasks always have an
-/// embedded `job_stop_signal`; keeping the fallback separate prevents test tids
-/// from weakening the allocation-free runtime path.
-static TASK_STOPPED_FALLBACK: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u32>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
 
 #[inline]
 fn job_control_shard(id: u64) -> usize {
     id as usize & (JOB_CONTROL_SHARDS - 1)
 }
 
-/// One consumable job-control state. Linux stores stopped/continued state on
-/// the child (`group_exit_code` plus `SIGNAL_STOP_{STOPPED,CONTINUED}`), not in
-/// an event log: another transition before wait consumes the old state replaces
-/// it. Cache the wait-eligibility metadata at publication time so every
-/// wait4/waitid probe does not re-lock the ptrace and parent tables.
+/// A child, or a tracee, that a waiter is to look at.
 #[derive(Copy, Clone)]
 struct StopContEvent {
     child_pid: u64,
+    exit_signal: u8,
+    /// The waiter traces it: it sees the thread's traps, not the process's
+    /// stop.
+    ptraced: bool,
+    /// What to report for a child that has no task, which only tests make.
     wstatus: i32,
     is_continued: bool,
-    exit_signal: u8,
-    ptraced: bool,
 }
 
-/// Persistent per-child storage, analogous to Linux's fields embedded in
-/// `signal_struct`. Consuming an event clears the payload but retains the map
-/// node, so the next stop/continue does not allocate in the hot path.
+/// One per child and waiter. The node stays when the waiter has looked, so
+/// that the next report does not allocate.
 #[derive(Default)]
 struct StopContSlot {
     event: Option<StopContEvent>,
 }
 
-/// parent_pid → child_pid → current consumable job-control state.
-/// Unlike PENDING_EXITS these do NOT release the child PID — the child is
-/// alive, merely stopped or continued. `wstatus` is `(sig << 8) | 0x7f`
-/// for a stop (WIFSTOPPED) or `0xffff` for a continue (WIFCONTINUED).
-///
-/// Bounding this at one entry per child is both Linux-compatible and
-/// load-bearing for a fast producer such as stress-ng `wait`: an unbounded
-/// FIFO allocates on every transition and makes the waiter drain stale states
-/// which Linux would have overwritten.
+/// waiter → child pid → slot.
 type StopContMap = BTreeMap<u64, BTreeMap<u64, StopContSlot>>;
 
 #[repr(align(64))]
@@ -13916,7 +14269,6 @@ static PENDING_STOPCONT: [StopContShard; JOB_CONTROL_SHARDS] =
     [const { StopContShard::new() }; JOB_CONTROL_SHARDS];
 
 fn job_control_init() {
-    *TASK_STOPPED_FALLBACK.lock() = Some(BTreeMap::new());
     for shard in &PENDING_STOPCONT {
         *shard.map.lock() = Some(BTreeMap::new());
     }
@@ -13931,59 +14283,15 @@ const __WNOTHREAD: u32 = 0x2000_0000;
 const __WALL: u32 = 0x4000_0000;
 const __WCLONE: u32 = 0x8000_0000;
 const SIGCHLD: u8 = 17;
+/// SIGCHLD `si_code`s of stops.
+const CLD_TRAPPED: i32 = 4;
+const CLD_STOPPED: i32 = 5;
+const CLD_CONTINUED: i32 = 6;
 
-
-/// True if `task` is in a JOB-CONTROL stop (not a ptrace stop).
-pub(crate) fn task_job_stopped(task: u64) -> bool {
-    crate::task::with_task_local(task, |task| task.job_stop_signal.load(Ordering::Acquire) != 0)
-        .unwrap_or_else(|| {
-            TASK_STOPPED_FALLBACK
-                .lock()
-                .as_ref()
-                .is_some_and(|stopped| stopped.contains_key(&task))
-        })
-}
-
-/// True if `task` is currently job-control stopped.
+/// True if `task` is stopped: in a stop of its process (`TASK_STOPPED`) or in
+/// a trap (`TASK_TRACED`).
 pub fn is_task_stopped(task: u64) -> bool {
-    let job_stopped = crate::task::with_task_local(task, |task| {
-        task.job_stop_signal.load(Ordering::Acquire) != 0
-    })
-    .unwrap_or_else(|| {
-        TASK_STOPPED_FALLBACK
-            .lock()
-            .as_ref()
-            .is_some_and(|stopped| stopped.contains_key(&task))
-    });
-    let ptrace_stopped = crate::ptrace::is_task_ptrace_stopped(task);
-    job_stopped || ptrace_stopped
-}
-
-fn clear_task_stopped(task: u64) -> Option<u32> {
-    if let Some(old) = crate::task::with_task_local(task, |task| {
-        task.job_stop_signal.swap(0, Ordering::AcqRel)
-    }) {
-        return (old != 0).then_some(old);
-    }
-    TASK_STOPPED_FALLBACK
-        .lock()
-        .as_mut()
-        .and_then(|stopped| stopped.remove(&task))
-}
-
-fn insert_task_stopped(task: u64, signum: u32) -> bool {
-    if let Some(inserted) = crate::task::with_task_local(task, |task| {
-        let inserted = task.job_stop_signal.swap(signum, Ordering::AcqRel) == 0;
-        // The stop is taken at this thread's next exit to user mode.
-        task.uctx.sigpending.store(true, Ordering::Release);
-        inserted
-    }) {
-        return inserted;
-    }
-    TASK_STOPPED_FALLBACK
-        .lock()
-        .as_mut()
-        .is_some_and(|stopped| stopped.insert(task, signum).is_none())
+    crate::jobctl::flags(task) & (crate::jobctl::STOPPED | crate::jobctl::TRACED) != 0
 }
 
 #[inline]
@@ -14012,7 +14320,7 @@ pub(crate) fn clear_pending_signal_bits(task: u64, mask: u64) {
 /// from the wait status: CLD_DUMPED / CLD_KILLED carry the terminating
 /// signal in `si_status`, CLD_EXITED the exit code; `si_pid` is the child in
 /// the parent's pid namespace. `si_status` rides in the payload value.
-fn sigchld_exit_info(parent: u64, child_pid: u64, status: i32) -> QueuedSiginfo {
+pub(crate) fn sigchld_exit_info(parent: u64, child_pid: u64, status: i32) -> QueuedSiginfo {
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
     const CLD_DUMPED: i32 = 3;
@@ -14024,32 +14332,16 @@ fn sigchld_exit_info(parent: u64, child_pid: u64, status: i32) -> QueuedSiginfo 
         (CLD_EXITED, (status >> 8) & 0xff)
     };
     let pid = report_pid_to(parent, child_pid) as u32;
-    QueuedSiginfo::generic(code, si_status as u32 as u64, pid)
+    let info = QueuedSiginfo::generic(code, si_status as u32 as u64, pid);
+    info.with_user_of(task_of_child(child_pid), parent)
 }
 
-/// SIGCHLD siginfo for a stop/continue report, as Linux
-/// `do_notify_parent_cldstop` builds it: CLD_CONTINUED carries SIGCONT,
-/// CLD_STOPPED (group stop) or CLD_TRAPPED (a tracer's ptrace stop) the stop
-/// signal.
-fn sigchld_stopcont_info(
-    parent: u64,
-    child_pid: u64,
-    wstatus: i32,
-    is_continued: bool,
-    ptraced: bool,
-) -> QueuedSiginfo {
-    const CLD_TRAPPED: i32 = 4;
-    const CLD_STOPPED: i32 = 5;
-    const CLD_CONTINUED: i32 = 6;
-    let (code, si_status) = if is_continued {
-        (CLD_CONTINUED, 18) // SIGCONT
-    } else if ptraced {
-        (CLD_TRAPPED, (wstatus >> 8) & 0x7f)
-    } else {
-        (CLD_STOPPED, (wstatus >> 8) & 0x7f)
-    };
-    let pid = report_pid_to(parent, child_pid) as u32;
-    QueuedSiginfo::generic(code, si_status as u32 as u64, pid)
+/// The task of a child, or of a traced thread, that wait reports as `pid`. A
+/// zombie has one until it is released.
+fn task_of_child(pid: u64) -> u64 {
+    linux_tid_to_task_raw(pid)
+        .or_else(|| pid_to_task_raw(pid))
+        .unwrap_or(pid)
 }
 
 /// WIFSTOPPED-shaped wstatus carrying `sig` as WSTOPSIG.
@@ -14073,73 +14365,91 @@ fn get_wait_recipient(child_pid: u64) -> Option<(u64, bool, u8)> {
     }
 }
 
-/// Queue a stop/continue notification to `child_task`'s parent and
-/// nudge it: stage SIGCHLD and wake any blocking wait4. Does NOT
-/// release the child PID — the child is still alive.
-pub(crate) fn push_stopcont_report(child_task: u64, wstatus: i32, is_continued: bool) {
-    // WHICH pid the report names depends on who receives it —
-    // `do_notify_parent_cldstop` (kernel/signal.c):
-    //
-    //     if (for_ptracer) {
-    //             parent = tsk->parent;
-    //     } else {
-    //             tsk = tsk->group_leader;
-    //             parent = tsk->real_parent;
-    //     }
-    //     ...
-    //     info.si_pid = task_pid_nr_ns(tsk, task_active_pid_ns(parent));
-    //
-    // A report to the TRACER names the stopping THREAD; only a report to the
-    // real parent is rewritten to the group leader. Naming the leader
-    // unconditionally collapsed every thread of a group into one slot (the
-    // pending map is keyed parent -> child_pid), so attaching to an N-thread
-    // process produced exactly ONE stop report, filed under the leader's pid:
-    // the tracer's `waitpid(<worker tid>)` matched nothing and a
-    // `waitpid(-1)` loop got one report instead of N. `strace -p` attaches to
-    // every tid under /proc/<pid>/task and then waits for one stop each, so
-    // it hung in wait4 against any multithreaded process.
-    let tid = task_to_linux_tid_raw(child_task).unwrap_or(child_task);
-    let child_pid = if crate::ptrace::is_task_traced(tid) {
-        tid
-    } else {
-        task_to_pid_raw(child_task).unwrap_or(child_task)
-    };
-    push_stopcont_report_as(child_pid, wstatus, is_continued);
-}
-
-fn push_stopcont_report_as(child_pid: u64, wstatus: i32, is_continued: bool) {
-    let (parent, ptraced, exit_signal) = match get_wait_recipient(child_pid) {
-        Some(recipient) => recipient,
-        None => return,
-    };
-    let replaced = {
-        let mut g = PENDING_STOPCONT[job_control_shard(parent)].map.lock();
-        if let Some(m) = g.as_mut() {
-            let slot = m
-                .entry(parent)
-                .or_default()
-                .entry(child_pid)
-                .or_default();
-            let replaced = slot.event.is_some();
-            slot.event = Some(StopContEvent {
-                    child_pid,
-                    wstatus,
-                    is_continued,
-                    exit_signal,
-                    ptraced,
-                });
-            replaced
-        } else {
-            false
+/// `do_notify_parent_cldstop`: tell the parent of `task`'s process, or with
+/// `tracer` the tracer of the thread `task`, that it stopped, trapped or
+/// continued: `why` is CLD_STOPPED, CLD_TRAPPED or CLD_CONTINUED. A report to
+/// the tracer names the thread; one to the parent names the process.
+///
+/// The parent gets a SIGCHLD unless it ignores SIGCHLD or asked for none with
+/// SA_NOCLDSTOP, and its waits are woken either way.
+pub(crate) fn notify_cldstop(task: u64, tracer: Option<u64>, why: i32) {
+    let (parent, child_pid, ptraced) = match tracer {
+        Some(tracer) => (tracer, task_to_linux_tid_raw(task).unwrap_or(task), true),
+        None => {
+            let pid = task_to_pid_raw(task).unwrap_or(task);
+            let Some(parent) = parent_of_get(pid) else {
+                return;
+            };
+            (parent, pid, false)
         }
     };
-    // Linux do_notify_parent_cldstop() always publishes the waitable state and
-    // wakes wait4, but suppresses the SIGCHLD instance when the parent ignores
-    // SIGCHLD or selected SA_NOCLDSTOP. send_signal_locked() also drops an
-    // unblocked default-ignored SIGCHLD in prepare_signal(); retain it only
-    // when blocked (so sigpending/signalfd can observe it) or when a tracer may
-    // consume it. Avoiding a synthetic pending bit here is both observable
-    // Linux behavior and the common job-control fast path.
+    let exit_signal = child_link_get(child_pid).map_or(SIGCHLD, |link| link.exit_signal);
+    let trapped = crate::task::with_task_ref(task, |t| t.exit_code.load(Ordering::Acquire))
+        .unwrap_or(0) as u32;
+    let group = crate::jobctl::group_stop(task).code;
+    let (wstatus, si_status) = match why {
+        CLD_CONTINUED => (CONTINUED_WSTATUS, 18),
+        CLD_TRAPPED => (stopped_wstatus(trapped), trapped & 0x7f),
+        _ => (stopped_wstatus(group), group & 0x7f),
+    };
+    let event = StopContEvent {
+        child_pid,
+        exit_signal,
+        ptraced,
+        wstatus,
+        is_continued: why == CLD_CONTINUED,
+    };
+    publish_cldstop(parent, event, why, si_status, task);
+}
+
+/// `parent` is to look at the child of `event` in its next wait. True if it
+/// had not looked at the last one yet.
+fn stage_stopcont(parent: u64, event: StopContEvent) -> bool {
+    let mut g = PENDING_STOPCONT[job_control_shard(parent)].map.lock();
+    g.as_mut().is_some_and(|m| {
+        let slot = m.entry(parent).or_default().entry(event.child_pid).or_default();
+        let replaced = slot.event.is_some();
+        slot.event = Some(event);
+        replaced
+    })
+}
+
+/// The group stop of the process of `task` was completed by a trap that only
+/// its tracer heard of, a thread of the parent's own process: `ptrace_stop`
+/// sends the real parent its own CLD_STOPPED only when the tracer is another
+/// process. A wait of the parent still finds the process stopped, as
+/// `wait_task_stopped` looks at `SIGNAL_STOP_STOPPED` and not at a SIGCHLD;
+/// unless the parent's process traces the leader too, which hides the group
+/// stop from it (`wait_consider_task`).
+pub(crate) fn record_group_stop(task: u64) {
+    let pid = task_to_pid_raw(task).unwrap_or(task);
+    let Some(parent) = parent_of_get(pid) else {
+        return;
+    };
+    let leader = pid_to_task_raw(pid).unwrap_or(pid);
+    if crate::ptrace::tracer_task_of(leader).is_some_and(|tracer| same_thread_group(tracer, parent))
+    {
+        return;
+    }
+    let event = StopContEvent {
+        child_pid: pid,
+        exit_signal: child_link_get(pid).map_or(SIGCHLD, |link| link.exit_signal),
+        ptraced: false,
+        wstatus: stopped_wstatus(crate::jobctl::group_stop(task).code),
+        is_continued: false,
+    };
+    let _ = stage_stopcont(parent, event);
+    wake_wait_child_group(parent);
+}
+
+/// The second half of [`notify_cldstop`]: `parent` is to look at the child of
+/// `event`, and gets a SIGCHLD with `why` and `si_status` from `task`.
+fn publish_cldstop(parent: u64, event: StopContEvent, why: i32, si_status: u32, task: u64) {
+    let child_pid = event.child_pid;
+    let replaced = stage_stopcont(parent, event);
+    // `send_signal_locked` drops an unblocked default-ignored SIGCHLD in
+    // `prepare_signal`, unless a tracer may want it; keep it when blocked (so
+    // sigpending/signalfd can observe it) or traced.
     let action = sigaction_lookup_full(parent, SIGCHLD as usize);
     let explicitly_suppressed = action.is_some_and(|action| {
         action.handler == 1 || action.flags & SA_NOCLDSTOP != 0
@@ -14147,44 +14457,83 @@ fn push_stopcont_report_as(child_pid: u64, wstatus: i32, is_continued: bool) {
     let default_ignored = action.is_none_or(|action| action.handler == 0);
     let default_must_queue = default_ignored
         && (signal_mask_of(parent) & sig_bit(u32::from(SIGCHLD)) != 0
-            || crate::ptrace::is_task_traced(task_to_pid_raw(parent).unwrap_or(parent)));
-    let notify_sigchld = !explicitly_suppressed && (!default_ignored || default_must_queue);
-    if notify_sigchld {
-        // `do_notify_parent_cldstop` -> `__group_send_sig_info(SIGCHLD, &info,
-        // parent)`: the parent PROCESS's shared set. An already-pending
-        // SIGCHLD coalesces there without re-running the wake (`legacy_queue`,
-        // applied by the group raise); the wait queue below is still fired for
-        // every child-state publication.
-        let _ = raise_group_signal(
-            parent,
-            17,
-            GroupSigInfo::Queued(sigchld_stopcont_info(
-                parent,
-                child_pid,
-                wstatus,
-                is_continued,
-                ptraced,
-            )),
-        );
+            || crate::ptrace::is_traced(parent));
+    if !explicitly_suppressed && (!default_ignored || default_must_queue) {
+        // To the parent PROCESS's shared set (`PIDTYPE_TGID`).
+        let pid = report_pid_to(parent, child_pid) as u32;
+        let info = QueuedSiginfo::generic(why, u64::from(si_status), pid).with_user_of(task, parent);
+        let _ = raise_group_signal(parent, 17, GroupSigInfo::Queued(info));
     }
-    // The producer has lapped the waiter's single Linux-style state slot.
-    // Ask the ordinary executor path to cede at syscall exit so the consumer
-    // can drain it before another transition overwrites it. This is the same
-    // bounded cooperative backpressure used for full realtime-signal queues;
-    // unlike a direct handoff it never resumes another task inside this signal
-    // path and is therefore safe for both local and remote waiters.
+    // The producer has lapped the waiter's look at this child. Ask the
+    // ordinary executor path to cede at syscall exit so the consumer can catch
+    // up, the same bounded cooperative backpressure used for full realtime-
+    // signal queues.
     if replaced {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         narf_scheduler::stackful::request_syscall_backpressure_yield();
     }
     wake_wait_child_group(parent);
-    // A stop/continue publication is a synchronous producer→waiter handoff.
-    // If the parent is runnable on this CPU, select it at this syscall exit
-    // instead of merely yielding to an arbitrary peer. This is Linux's
-    // wakeup-preemption shape and prevents a SIGCONT/SIGSTOP producer from
-    // repeatedly overwriting the one-slot child state before wait consumes it.
+    // A synchronous producer→waiter handoff: if the parent is runnable on this
+    // CPU, select it at this syscall exit (Linux's wakeup-preemption shape).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     narf_scheduler::stackful::note_urgent_wake_preempt(parent);
+}
+
+/// The tracer `tracer` detached from the thread `child_pid`: it has nothing
+/// more to look at there.
+pub(crate) fn forget_trap_report(tracer: u64, child_pid: u64) {
+    let mut g = PENDING_STOPCONT[job_control_shard(tracer)].map.lock();
+    if let Some(slot) = g
+        .as_mut()
+        .and_then(|m| m.get_mut(&tracer))
+        .and_then(|states| states.get_mut(&child_pid))
+    {
+        if slot.event.is_some_and(|event| event.ptraced) {
+            slot.event = None;
+        }
+    }
+}
+
+/// What a wait reports of a stop, a trap or a continue.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaitStatus {
+    pub wstatus: i32,
+    /// The waiter traces the thread, and this is its trap: CLD_TRAPPED.
+    pub trapped: bool,
+}
+
+impl WaitStatus {
+    /// The status of an exit.
+    pub const fn exited(wstatus: i32) -> Self {
+        Self {
+            wstatus,
+            trapped: false,
+        }
+    }
+}
+
+/// `wait_task_stopped` and `wait_task_continued` for the thread or process of
+/// `task`: in the tracer's view its trap, in the parent's the stop of its
+/// process if the wait asked for stops; then a continue if it asked for that.
+/// `take` consumes what it reports.
+fn live_stopcont(task: u64, ptrace_view: bool, options: u32, take: bool) -> Option<WaitStatus> {
+    if ptrace_view || options & WUNTRACED != 0 {
+        let code = if ptrace_view {
+            crate::jobctl::trap_code(task, take)
+        } else {
+            crate::jobctl::stop_code(task, take)
+        };
+        if let Some(code) = code {
+            return Some(WaitStatus {
+                wstatus: stopped_wstatus(code),
+                trapped: ptrace_view,
+            });
+        }
+    }
+    (options & WCONTINUED != 0 && crate::jobctl::continued(task, take)).then_some(WaitStatus {
+        wstatus: CONTINUED_WSTATUS,
+        trapped: false,
+    })
 }
 
 /// Pop a matching stop/continue notification for `parent`, honouring
@@ -14310,6 +14659,7 @@ fn reap_pending_exit(
         let entry = q.remove(idx);
         drop(shard);
         if entry.ptraced {
+            TRACED_ZOMBIES.fetch_sub(1, Ordering::Relaxed);
             hand_back_traced_zombie(parents, entry);
         }
         return Some(entry);
@@ -14345,33 +14695,25 @@ static HANDED_BACK: narf_lib::sync::IrqSafeSpinLock<BTreeMap<u64, ()>> =
 /// the single notification it already had.
 fn hand_back_traced_zombie(reaper: &WaitParentIds, entry: PendingExit) {
     let child = entry.child_pid;
+    let _tasklist = TASKLIST.lock();
     let Some(link) = child_link_get(child) else {
         return;
     };
     if reaper.contains(link.parent) {
         return;
     }
+    // Set before the parent can wait for the child. `state = EXIT_DEAD` if the
+    // parent does not care: the tracer's reap then releases it.
     HANDED_BACK.lock().insert(child, ());
-    {
-        let mut g = PENDING_EXITS[pending_exit_shard(link.parent)].map.lock();
-        if let Some(m) = g.as_mut() {
-            m.entry(link.parent).or_default().push(PendingExit {
-                child_pid: child,
-                status: entry.status,
-                exit_signal: link.exit_signal,
-                ptraced: false,
-            });
-        }
+    let entry = PendingExit {
+        child_pid: child,
+        status: entry.status,
+        exit_signal: link.exit_signal,
+        ptraced: false,
+    };
+    if notify_parent_of_exit(link.parent, entry) {
+        HANDED_BACK.lock().remove(&child);
     }
-    if link.exit_signal != 0 {
-        let _ = raise_group_signal(
-            link.parent,
-            u32::from(link.exit_signal),
-            GroupSigInfo::Queued(sigchld_exit_info(link.parent, child, entry.status)),
-        );
-        // The raise wakes the parent's signal waiters and signalfds; no wake-all.
-    }
-    wake_wait_child_group(link.parent);
 }
 
 /// After a reap: was this zombie handed back to its real parent by
@@ -14381,24 +14723,28 @@ pub(crate) fn take_handed_back(child_pid: u64) -> bool {
     HANDED_BACK.lock().remove(&child_pid).is_some()
 }
 
+/// Test hook: as if a tracer had reaped `child_pid`.
+#[doc(hidden)]
+pub(crate) fn __test_mark_handed_back(child_pid: u64) {
+    HANDED_BACK.lock().insert(child_pid, ());
+}
+
 fn reap_stopcont(
     parents: &WaitParentIds,
     want: i64,
     want_pgid: u64,
     options: u32,
-) -> Option<(u64, i32)> {
-    let want_stop = options & WUNTRACED != 0;
-    let want_cont = options & WCONTINUED != 0;
+) -> Option<(u64, WaitStatus)> {
+    let take = options & WNOWAIT == 0;
     for owner in parents.iter() {
         let mut shard = PENDING_STOPCONT[job_control_shard(owner)].map.lock();
-        let Some(m) = shard.as_mut() else {
+        let Some(states) = shard.as_mut().and_then(|m| m.get_mut(&owner)) else {
             continue;
         };
-        let Some(states) = m.get_mut(&owner) else {
-            continue;
-        };
-        let Some(child_pid) = states.iter().find_map(|(&child_pid, slot)| {
-            let event = slot.event.as_ref()?;
+        for slot in states.values_mut() {
+            let Some(event) = slot.event else {
+                continue;
+            };
             if !wait_child_matches(
                 event.child_pid,
                 want,
@@ -14407,38 +14753,72 @@ fn reap_stopcont(
                 event.ptraced,
                 options,
             ) {
-                return None;
+                continue;
             }
-            if event.is_continued {
-                return want_cont.then_some(child_pid);
+            let task = task_of_child(event.child_pid);
+            if crate::task::with_task_ref(task, |_| ()).is_none() {
+                // No task to look at: the report as it was made.
+                let found = if event.is_continued {
+                    options & WCONTINUED != 0
+                } else {
+                    event.ptraced || options & WUNTRACED != 0
+                };
+                if !found {
+                    continue;
+                }
+                if take {
+                    slot.event = None;
+                }
+                return Some((
+                    event.child_pid,
+                    WaitStatus {
+                        wstatus: event.wstatus,
+                        trapped: event.ptraced && !event.is_continued,
+                    },
+                ));
             }
-            // A ptrace-stop is reported to the tracer's wait4
-            // unconditionally; WUNTRACED gates ordinary job-control stops.
-            (want_stop || event.ptraced).then_some(child_pid)
-        }) else {
-            continue;
-        };
-        let event = if options & WNOWAIT != 0 {
-            states.get(&child_pid)?.event?
-        } else {
-            states.get_mut(&child_pid)?.event.take()?
-        };
-        return Some((event.child_pid, event.wstatus));
+            let tracer = crate::ptrace::tracer_task_of(task);
+            let ptrace_view = if event.ptraced {
+                // A tracer that has let go of it since sees nothing.
+                if !tracer.is_some_and(|tracer| parents.contains(tracer)) {
+                    slot.event = None;
+                    continue;
+                }
+                true
+            } else {
+                // `wait_consider_task`: a child traced by its real parent's
+                // own process is waited for as a tracee.
+                tracer.is_some_and(|tracer| same_thread_group(tracer, owner))
+            };
+            if let Some(status) = live_stopcont(task, ptrace_view, options, take) {
+                return Some((event.child_pid, status));
+            }
+            if live_stopcont(task, ptrace_view, WUNTRACED | WCONTINUED, false).is_none() {
+                // Nothing there any more for any wait.
+                slot.event = None;
+            }
+        }
+    }
+    // `wait_consider_task` over the waiter's `ptraced` list: the continue is
+    // the process's (`wait_task_continued`), and the tracer of any of its
+    // threads takes it, not only the parent or the tracer of the leader that
+    // SIGCHLD told.
+    if options & WCONTINUED != 0 {
+        for key in crate::ptrace::tracees_of(|tracer| parents.contains(tracer)) {
+            if wait_child_matches(key, want, want_pgid, SIGCHLD, true, options)
+                && crate::jobctl::continued(task_of_child(key), take)
+            {
+                return Some((
+                    key,
+                    WaitStatus {
+                        wstatus: CONTINUED_WSTATUS,
+                        trapped: false,
+                    },
+                ));
+            }
+        }
     }
     None
-}
-
-/// Stop/continue mutual-cancellation and SIGCONT resume. Call
-/// whenever `signum` is about to become pending on `task`.
-///
-/// - SIGCONT (18): if `task` is currently stopped, clears the stopped state
-///   and reports WIFCONTINUED to the parent.
-///
-/// Pending-set mutual cancellation is folded into the same locked update that
-/// enqueues the new signal (`set_pending_signal_bit`), and the subsequent
-/// canonical raise-notify performs the one required wake.
-fn signal_stopcont_interaction(task: u64, signum: u32) -> bool {
-    group_stopcont_interaction(task, signum)
 }
 
 /// Live threads of `task`'s thread group (`task` itself included even when
@@ -14459,159 +14839,38 @@ pub(crate) fn live_group_members(task: u64) -> alloc::vec::Vec<u64> {
     members
 }
 
-/// Linux `prepare_signal`'s job-control half, which acts on the WHOLE thread
-/// group for every send (thread- or process-directed):
-///
-/// ```text
-/// if (sig_kernel_stop(sig)) {
-///         /* This is a stop signal.  Remove SIGCONT from all queues. */
-///         flush_sigqueue_mask(p, &flush, &signal->shared_pending);
-///         for_each_thread(p, t) flush_sigqueue_mask(p, &flush, &t->pending);
-/// } else if (sig == SIGCONT) {
-///         /* Remove all stop signals from all queues, wake all threads. */
-///         flush_sigqueue_mask(p, &flush, &signal->shared_pending);
-///         for_each_thread(p, t) {
-///                 flush_sigqueue_mask(p, &flush, &t->pending);
-///                 task_clear_jobctl_pending(t, JOBCTL_STOP_PENDING);
-///                 if (likely(!(t->ptrace & PT_SEIZED))) wake_up_state(t, __TASK_STOPPED);
-///                 ...
-///         }
-///         /* Notify the parent with CLD_CONTINUED if we were stopped. */
-/// }
-/// ```
-///
-/// Returns true when SIGCONT resumed a stopped group.
-fn group_stopcont_interaction(task: u64, signum: u32) -> bool {
-    const STOP_BITS: u64 = 0b1111u64 << 18; // SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU
+/// `prepare_signal`'s job-control half, for every send to the thread `task` or
+/// to its process, whether the signal is then ignored, blocked or handled: a
+/// stop signal takes back SIGCONT, and SIGCONT takes back the stop signals and
+/// ends a stop (`crate::jobctl::prepare_continue`). True if SIGCONT ended a
+/// stop or cut one short. The parent hears of it from the next thread of the
+/// process to look at its signals ([`notify_continued`]).
+fn signal_stopcont_interaction(task: u64, signum: u32) -> bool {
     match signum {
         19..=22 => {
-            for t in live_group_members(task) {
-                clear_pending_signal_bits(t, sig_bit(18));
-            }
-            clear_pending_signal_bits(shared_pending_key(task), sig_bit(18));
+            crate::jobctl::prepare_stop(task);
             false
         }
-        18 => {
-            let mut was_stopped = false;
-            let members = live_group_members(task);
-            for &t in &members {
-                clear_pending_signal_bits(t, STOP_BITS);
-                if clear_task_stopped(t).is_some() {
-                    was_stopped = true;
-                    wake_signal(t);
-                }
-            }
-            clear_pending_signal_bits(shared_pending_key(task), STOP_BITS);
-            // A group stop still being assembled is cancelled, not reported.
-            group_stop_cancel(task);
-            if was_stopped {
-                push_stopcont_report(task, CONTINUED_WSTATUS, true);
-            }
-            was_stopped
-        }
+        18 => crate::jobctl::prepare_continue(task) != crate::jobctl::Continued::Nothing,
         _ => false,
     }
 }
 
-/// An in-flight group stop (Linux `signal->group_stop_count` +
-/// `JOBCTL_STOP_PENDING`): the stop signal and the threads that have not yet
-/// reached a stop point. The parent's CLD_STOPPED is reported only when the
-/// LAST thread stops (`do_signal_stop` -> `do_notify_parent_cldstop`).
-struct GroupStop {
-    signum: u32,
-    remaining: alloc::collections::BTreeSet<u64>,
-}
-
-static GROUP_STOPS: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, GroupStop>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
-
-/// Number of group stops still waiting for threads. Lets the delivery fast
-/// path skip the stop check entirely when no stop is being assembled.
-static GROUP_STOPS_ACTIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-#[inline]
-pub(crate) fn group_stops_active() -> bool {
-    GROUP_STOPS_ACTIVE.load(Ordering::Acquire) != 0
-}
-
-/// Start a group stop for `task`'s thread group (Linux `do_signal_stop` on the
-/// first thread to dequeue a stop signal): mark every live thread stopped, then
-/// wake/kick the others so each reaches a stop point. Idempotent while a stop
-/// is already in flight.
-fn group_stop_begin(task: u64, signum: u32) {
-    let key = process_state_key(task);
-    let members = live_group_members(task);
-    let started = {
-        let mut g = GROUP_STOPS.lock();
-        match g.get_or_insert_with(BTreeMap::new).entry(key) {
-            alloc::collections::btree_map::Entry::Occupied(_) => false,
-            alloc::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(GroupStop {
-                    signum,
-                    remaining: members.iter().copied().collect(),
-                });
-                GROUP_STOPS_ACTIVE.fetch_add(1, Ordering::AcqRel);
-                true
-            }
-        }
+/// `get_signal`'s look at `SIGNAL_CLD_MASK`: SIGCONT ended a stop of the
+/// process of the running thread `task`, which tells the parent, and the
+/// tracer of the leader if that is not in the parent's process.
+pub(crate) fn notify_continued(task: u64) {
+    let Some(why) = crate::jobctl::take_notify(task) else {
+        return;
     };
-    if !started {
+    notify_cldstop(task, None, why);
+    let pid = task_to_pid_raw(task).unwrap_or(task);
+    let leader = pid_to_task_raw(pid).unwrap_or(task);
+    let Some(tracer) = crate::ptrace::tracer_task_of(leader) else {
         return;
-    }
-    for &t in &members {
-        let _ = insert_task_stopped(t, signum);
-    }
-    for &t in &members {
-        if t != task {
-            wake_signal(t);
-            narf_scheduler::kick_task(t);
-        }
-    }
-}
-
-/// `task` has reached a stop point. The last thread of an in-flight group
-/// stop notifies the parent (CLD_STOPPED with the stop signal).
-pub(crate) fn group_stop_participate(task: u64) {
-    if !group_stops_active() {
-        return;
-    }
-    let key = process_state_key(task);
-    let done = {
-        let mut g = GROUP_STOPS.lock();
-        let Some(map) = g.as_mut() else {
-            return;
-        };
-        let Some(stop) = map.get_mut(&key) else {
-            return;
-        };
-        stop.remaining.remove(&task);
-        if stop.remaining.is_empty() {
-            let signum = stop.signum;
-            map.remove(&key);
-            GROUP_STOPS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
-            Some(signum)
-        } else {
-            None
-        }
     };
-    if let Some(signum) = done {
-        push_stopcont_report(task, stopped_wstatus(signum), false);
-    }
-}
-
-/// A thread leaving the group (exit) no longer holds up an in-flight stop.
-pub(crate) fn group_stop_forget(task: u64) {
-    group_stop_participate(task);
-}
-
-pub(crate) fn group_stop_cancel(task: u64) {
-    if !group_stops_active() {
-        return;
-    }
-    let key = process_state_key(task);
-    let mut g = GROUP_STOPS.lock();
-    if g.as_mut().and_then(|m| m.remove(&key)).is_some() {
-        GROUP_STOPS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    if parent_of_get(pid).is_none_or(|parent| !same_thread_group(parent, tracer)) {
+        notify_cldstop(leader, Some(tracer), why);
     }
 }
 
@@ -14687,89 +14946,6 @@ pub(crate) fn retarget_shared_pending(task: u64, newly_unwanted: u64) {
             narf_scheduler::kick_task(t);
         }
     }
-}
-
-/// Put the current task into the job-control stopped state and park it
-/// until SIGCONT. Records the stop signum (for WSTOPSIG), cancels any
-/// pending SIGCONT, notifies the parent (wait4 WUNTRACED + SIGCHLD),
-/// then stashes an infinite deadline, saves the user frame, and longjmps back
-/// to the executor via the yield hook. The interrupted register file is
-/// preserved verbatim: a stop can be taken on any kernel-to-user return, not
-/// only at a syscall boundary, so manufacturing a return value here would
-/// corrupt a live user register (Linux's `do_signal_stop` does not do so).
-/// The poll loop keeps the task parked (is_task_stopped) until SIGCONT
-/// clears the entry and wakes it; the interrupted syscall then resumes
-/// returning 0. With no executor wired (kernel-test context) it returns
-/// without parking so the caller can consume the signal.
-fn enter_stopped(ctx: &mut dyn TrapContext, task: u64, signum: u32) {
-    // The stop signal was dequeued from whichever set held it (private or
-    // the group's shared set); clear both copies. A stop stops the WHOLE
-    // group (`do_signal_stop`), whether it was sent to the process or to one
-    // thread.
-    clear_pending_signal_bits(task, sig_bit(signum));
-    clear_pending_signal_bits(shared_pending_key(task), sig_bit(signum));
-    group_stop_begin(task, signum);
-    group_stop_participate(task);
-    park_current_stopped(ctx);
-}
-
-/// Park the current task in the job-control stopped state until SIGCONT
-/// clears it (`park_should_block`'s stopped branch keeps it parked).
-fn park_current_stopped(ctx: &mut dyn TrapContext) {
-    if let (Some(uctx), Some(hook)) = (
-        crate::user_task::current_user_task(),
-        crate::user_task::yield_hook(),
-    ) {
-        // SAFETY: `uctx` is the live per-task UserTaskCtx from
-        // current_user_task(); we hold the only reference while stashing
-        // the deadline and saving CPU state, then the yield hook hands the
-        // task to the executor (never returns).
-        unsafe {
-            let uc = &*uctx;
-            uc.sleep_deadline_ns
-                .store(u64::MAX, core::sync::atomic::Ordering::Release);
-            ctx.save_user_state(uc.state.get() as *mut u8);
-            *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
-            if narf_scheduler::stackful::user_own_stack_enabled() {
-                own_stack_block(ctx);
-                return;
-            }
-            hook(uctx);
-        }
-        // unreachable
-    }
-}
-
-/// Narrow signal delivery for the `syscall`-instruction return path:
-/// deliver ONLY a pending, unmasked, un-handled STOP-class signal
-/// (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) by stopping the task now.
-///
-/// NARF delivers ordinary (handled) signals lazily, at explicit yield
-/// points; the signal model and existing smokes rely on that timing, so
-/// this deliberately leaves handled signals alone. A STOP with no
-/// handler is different — a process cannot meaningfully defer being
-/// stopped — so it must take effect on syscall return, like Linux. The
-/// int 0x80 path already stops promptly via `default_signal_delivery`;
-/// this brings the `syscall` path (the one musl uses) to parity for the
-/// stop case only. May longjmp out via `enter_stopped` (never returns).
-pub fn deliver_pending_stop(ctx: &mut dyn TrapContext, _syscall_no: u32) -> bool {
-    if !ctx.returning_to_user() {
-        return false;
-    }
-    let task = current_task_id();
-    let mask = signal_mask_of(task);
-    let stop_bits = (0b1111u64 << 18) & signal_pending_bits(task) & !mask;
-    if stop_bits == 0 {
-        return false;
-    }
-    let signum = sig_from_bit(stop_bits);
-    // SIGSTOP can never be caught, but SIGTSTP/SIGTTIN/SIGTTOU can — if a
-    // user handler is installed, leave delivery to the normal lazy path.
-    if sigaction_lookup_full(task, signum as usize).is_some() {
-        return false;
-    }
-    enter_stopped(ctx, task, signum);
-    true
 }
 
 /// task_pid → wstatus staged by the signal-delivery path when a
@@ -14852,6 +15028,8 @@ pub fn wait_init() {
     crate::user_task::register_process_exit_observer(shm_process_exit);
     crate::user_task::register_process_exit_observer(shared_pending_process_exit);
     crate::user_task::register_process_exit_observer(release_exiting_process_mm);
+    #[cfg(feature = "container")]
+    crate::user_task::register_process_exit_observer(zap_pid_ns_processes);
     crate::user_task::register_process_exit_observer(on_child_exit);
     crate::user_task::register_wait_child_check(wait_child_check_fn);
     crate::user_task::wait_child_waker_init();
@@ -14941,8 +15119,9 @@ fn cgroup_exit_observer(pid: u64, _tid: u64) {
 #[cfg(feature = "cgroup")]
 fn cgroup_kill_hook(pid: u64) {
     if let Some(task) = pid_to_task_raw(pid) {
-        // cgroup v2 `cgroup.kill` kills whole processes.
-        let _ = raise_group_signal(task, 9, GroupSigInfo::None);
+        // cgroup v2 `cgroup.kill` kills whole processes. It is the writer who
+        // does (`send_sig(SIGKILL, task, 0)`), not the kernel.
+        let _ = raise_group_signal(task, 9, GroupSigInfo::Sender(SI_USER));
     }
 }
 
@@ -14953,7 +15132,7 @@ fn cgroup_kill_hook(pid: u64) {
 fn cgroup_freeze_hook(pid: u64, freeze: bool) {
     if let Some(task) = pid_to_task_raw(pid) {
         // Freeze/thaw the whole process: a group stop / group continue.
-        let _ = raise_group_signal(task, if freeze { 19 } else { 18 }, GroupSigInfo::None);
+        let _ = raise_group_signal(task, if freeze { 19 } else { 18 }, GroupSigInfo::Kernel);
     }
 }
 
@@ -15019,9 +15198,28 @@ pub(crate) fn stage_thread_exit_termination(pid: u64, tid: u64, status: i32) {
     }
 }
 
-fn take_pending_termination(task: u64) -> Option<i32> {
+pub(crate) fn take_pending_termination(task: u64) -> Option<i32> {
     let mut g = PENDING_TERMINATION.lock();
     g.as_mut().and_then(|m| m.remove(&task)).map(|t| t.status)
+}
+
+/// `is_global_init` in `do_exit`: the code that the system's init has exited
+/// with, if `tid` was the last thread of it (`group_dead`). That is the status of
+/// the process (`signal->group_exit_code`) or else what the thread passed to
+/// exit(2). The init of a pid namespace has another pid outside, and its exit is
+/// for [`zap_pid_ns_processes`].
+pub(crate) fn exit_code_of_system_init(pid: u64, tid: u64, group_dead: bool) -> Option<i32> {
+    if pid != INIT_PID || !group_dead {
+        return None;
+    }
+    let group = PENDING_TERMINATION
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&pid))
+        .filter(|t| t.group && t.status != 0)
+        .map(|t| t.status);
+    group.or_else(|| crate::task::with_task_ref(tid, |t| t.exit_code.load(Ordering::Acquire)))
+        .or(Some(0))
 }
 
 /// Stage a SIGKILL wstatus for a task the SCHEDULER destroyed without
@@ -15036,11 +15234,16 @@ pub(crate) fn stage_killed_termination(pid: u64) {
 /// is set: tries to drain one matching entry from the parent's pending-
 /// exits queue.
 ///
-/// Returns the reaped child pid (> 0) on success, or 0 if the queue
-/// holds no matching entry.  If `status_ptr != 0`, writes the POSIX
+/// Returns the reaped child pid (> 0) on success, 0 if the queue holds no
+/// matching entry, or -ECHILD if none can come any more.  If `status_ptr != 0`, writes the POSIX
 /// wstatus into the user-space pointer (same as `sys_wait4` does on the
 /// fast path).
-fn wait_child_check_fn(parent_id: u64, want_pid: i64, options: u32, out_status: *mut i32) -> i64 {
+fn wait_child_check_fn(
+    parent_id: u64,
+    want_pid: i64,
+    options: u32,
+    out_status: *mut WaitStatus,
+) -> i64 {
     // A process-group-scoped blocking wait (waitpid(0)/(-pgid)/P_PGID) stored
     // its TASK-space target pgid on the parked task's UserTaskCtx; the sync
     // paths pass it as an argument, but this poll-side reap re-derives it from
@@ -15064,8 +15267,8 @@ fn wait_child_check_fn(parent_id: u64, want_pid: i64, options: u32, out_status: 
     let parents = wait_parent_ids(parent_id, options);
     if let Some((child_pid, status)) = reap_stopcont(&parents, want_pid, want_pgid, options) {
         if !out_status.is_null() {
-            // SAFETY: `out_status` is a kernel-side `i32` slot owned by the
-            // poll routine's stack frame for the duration of this call.
+            // SAFETY: `out_status` is a kernel-side slot owned by the poll
+            // routine's stack frame for the duration of this call.
             unsafe {
                 *out_status = status;
             }
@@ -15084,10 +15287,10 @@ fn wait_child_check_fn(parent_id: u64, want_pid: i64, options: u32, out_status: 
         // which writes either the wait4 wstatus `int` or the waitid
         // `siginfo_t` into user space depending on which syscall parked.
         if !out_status.is_null() {
-            // SAFETY: `out_status` is a kernel-side `i32` slot owned by the
-            // poll routine's stack frame for the duration of this call.
+            // SAFETY: `out_status` is a kernel-side slot owned by the poll
+            // routine's stack frame for the duration of this call.
             unsafe {
-                *out_status = status;
+                *out_status = WaitStatus::exited(status);
             }
         }
         if peek {
@@ -15103,7 +15306,13 @@ fn wait_child_check_fn(parent_id: u64, want_pid: i64, options: u32, out_status: 
         // this outer PID through the waiter's still-live namespace binding.
         return child_pid as i64;
     }
-    0
+    // `do_wait`'s `notask_error`: the last child may be gone without a wait,
+    // if this process ignores SIGCHLD, or another thread waited for it.
+    if no_child_left(&parents, want_pid, want_pgid, options) {
+        -ECHILD
+    } else {
+        0
+    }
 }
 
 /// Write the result of a completed child reap into user space and
@@ -15117,8 +15326,9 @@ pub(crate) fn finish_wait_child(
     is_waitid: bool,
     options: u32,
     reaped: i64,
-    status: i32,
+    found: WaitStatus,
 ) -> u64 {
+    let status = found.wstatus;
     // Blocking wait4's rusage out-param: this runs AS THE PARENT on both
     // reap routes (the UserTaskFuture poll and own_stack_wait_child), so
     // the staged pointer + the child's exit-time snapshot meet here.
@@ -15131,39 +15341,19 @@ pub(crate) fn finish_wait_child(
     let child_pid = reaped as u64;
     let is_terminal = status != CONTINUED_WSTATUS && status & 0xff != 0x7f;
     let peek = options & WNOWAIT != 0;
-    // The child's CPU time is read from its still-registered zombie group
-    // (release is deferred to the caller); the exit snapshot holds its RSS.
-    let snap = if is_terminal && peek {
-        let child_tid = pid_to_task_raw(child_pid).unwrap_or(child_pid);
-        Some((
-            rusage_both_of_pid(child_pid),
-            peek_exit_rusage(child_pid).unwrap_or_else(|| task_rss_bytes(child_tid) / 1024),
-        ))
-    } else if is_terminal {
-        // A terminal reap must always consume the saved snapshot, even when
-        // this particular wait did not request rusage.
-        let kb = take_exit_rusage(child_pid).unwrap_or(0);
-        (rusage_ptr != 0).then(|| (rusage_both_of_pid(child_pid), kb))
-    } else if rusage_ptr != 0 {
-        let child_tid = pid_to_task_raw(child_pid).unwrap_or(child_pid);
-        Some((
-            rusage_both_of_pid(child_pid),
-            task_rss_bytes(child_tid) / 1024,
-        ))
-    } else {
-        // Stop/continue is not a reap and has no snapshot to clean up. Most
-        // waitpid calls pass no rusage pointer, so avoid cold accounting
-        // lookups on this job-control hot path.
-        None
+    // The child is still registered: its release is deferred to the caller.
+    // Most waitpid calls pass no rusage pointer.
+    let rusage = match rusage_ptr {
+        0 => Rusage::default(),
+        _ => rusage_both_of_pid(child_pid),
     };
     let reaped_visible = report_pid_to(parent, reaped as u64) as i64;
-    let (times, kb) = snap.unwrap_or_default();
     let result = if is_waitid {
         // Linux waitid copies rusage before siginfo.
-        if rusage_ptr != 0 && write_rusage(rusage_ptr, times, kb).is_err() {
+        if rusage_ptr != 0 && write_rusage(rusage_ptr, &rusage).is_err() {
             errno_ret(EFAULT).value
         } else if status_ptr != 0 {
-            let si = encode_waitid_siginfo(reaped_visible, status);
+            let si = encode_waitid_siginfo(parent, child_pid, found);
             // SAFETY: `status_ptr` is the user `siginfo_t*` (non-zero);
             // copy_to_user range-validates the 128-byte write.
             if unsafe { copy_to_user(status_ptr, &si) }.is_err() {
@@ -15185,7 +15375,7 @@ pub(crate) fn finish_wait_child(
         };
         let rusage_fault = !status_fault
             && rusage_ptr != 0
-            && write_rusage(rusage_ptr, times, kb).is_err();
+            && write_rusage(rusage_ptr, &rusage).is_err();
         if status_fault || rusage_fault {
             errno_ret(EFAULT).value
         } else {
@@ -15236,10 +15426,17 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
     let is_waitid = uc
         .wait_child_is_waitid
         .load(core::sync::atomic::Ordering::Acquire);
+    let abandon = |ctx: &mut dyn TrapContext| {
+        let _ = take_wait_rusage_ptr(parent);
+        uc.wait_child_pending
+            .store(false, core::sync::atomic::Ordering::Release);
+        let infop = if is_waitid { status_ptr } else { 0 };
+        handler_sys_waitid::waitid_set_error(ctx, infop, ECHILD);
+    };
     loop {
         // wait4 sleeps TASK_FREEZABLE: a freeze point before each check.
         crate::user_task::refrigerator(uctx);
-        let mut status = 0i32;
+        let mut status = WaitStatus::default();
         let reaped =
             crate::user_task::call_wait_child_check(parent, want_pid, options, &mut status);
         if reaped > 0 {
@@ -15248,6 +15445,9 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
                 .store(false, core::sync::atomic::Ordering::Release);
             ctx.set_return(SyscallReturn::ok(rax));
             return;
+        }
+        if reaped < 0 {
+            return abandon(ctx);
         }
         let waker = match narf_scheduler::stackful::current_stackful_waker() {
             Some(w) => w,
@@ -15278,7 +15478,7 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
         // kernel cause of the SMP chroot_run / stress-ng hang.
         crate::handlers::register_signal_waker(parent, waker);
         // Re-check after registering (a child may have exited in the window).
-        let mut status2 = 0i32;
+        let mut status2 = WaitStatus::default();
         let reaped2 =
             crate::user_task::call_wait_child_check(parent, want_pid, options, &mut status2);
         if reaped2 > 0 {
@@ -15288,6 +15488,10 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
                 .store(false, core::sync::atomic::Ordering::Release);
             ctx.set_return(SyscallReturn::ok(rax));
             return;
+        }
+        if reaped2 < 0 {
+            crate::user_task::drop_wait_child_waker(parent);
+            return abandon(ctx);
         }
         // A deliverable signal is pending — abandon the wait with EINTR. The
         // syscall-return path (the caller returns straight after this) runs
@@ -15360,18 +15564,6 @@ pub(crate) fn own_stack_block_until(ctx: &mut dyn TrapContext, completed: impl F
     own_stack_block_routed(ctx, true, completed);
 }
 
-/// [`own_stack_block`] for a ptrace stop. A stop is not a child-wait: it ends
-/// when the tracer resumes it (`PTRACE_CONT`/`SYSCALL` zero the park deadline
-/// and wake the task), which the wait-child loop never looks at. A
-/// `wait_child_pending` flag left set by a wait the stop interrupted would
-/// otherwise park the stopped tracee as a waiter that only a child event can
-/// wake, so `strace -p 1` froze PID 1 until strace exited. A syscall restarted
-/// after the stop re-arms its own wait state.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn own_stack_block_ptrace_stop(ctx: &mut dyn TrapContext) {
-    own_stack_block_routed(ctx, false, || false);
-}
-
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn own_stack_block_routed(ctx: &mut dyn TrapContext, allow_wait: bool, completed: impl Fn() -> bool) {
     let is_wait = allow_wait && crate::user_task::current_user_task().is_some_and(|uctx| {
@@ -15402,6 +15594,14 @@ fn own_stack_block_routed(ctx: &mut dyn TrapContext, allow_wait: bool, completed
     }
 }
 
+/// Have the park that is about to start end at `deadline`, if there is one.
+pub(crate) fn park_until(uc: &crate::user_task::UserTaskCtx, deadline: Option<SleepTarget>) {
+    match deadline {
+        Some(target) => target.park(uc),
+        None => uc.sleep_deadline_ns.store(u64::MAX, Ordering::Release),
+    }
+}
+
 /// How [`wait_event_interruptible`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitEnd {
@@ -15416,13 +15616,12 @@ pub(crate) enum WaitEnd {
 }
 
 /// `wait_event_interruptible_timeout`: sleep in the middle of a system call
-/// until `done`, until `deadline` (monotonic ns), or until a signal. `arm`
-/// stores the waker where whoever makes `done` true will fire it; it runs before
-/// the last check of `done`, so no wake is lost and no timer has to make up for
-/// one.
+/// until `done`, until `deadline`, or until a signal. `arm` stores the waker
+/// where whoever makes `done` true will fire it; it runs before the last check
+/// of `done`, so no wake is lost and no timer has to make up for one.
 pub(crate) fn wait_event_interruptible(
     ctx: &mut dyn TrapContext,
-    deadline: Option<u64>,
+    deadline: Option<SleepTarget>,
     done: impl Fn() -> bool,
     arm: impl Fn(&core::task::Waker),
 ) -> WaitEnd {
@@ -15431,7 +15630,7 @@ pub(crate) fn wait_event_interruptible(
         if done() {
             return WaitEnd::Done;
         }
-        if deadline.is_some_and(|at| at <= narf_scheduler::narf_time::monotonic_ns()) {
+        if deadline.is_some_and(SleepTarget::passed) {
             return WaitEnd::TimedOut;
         }
         // The raw pending set, as in [`futex_block`].
@@ -15451,7 +15650,7 @@ pub(crate) fn wait_event_interruptible(
             // Nothing that an earlier park waited for may end this one.
             uc.futex_uaddr.store(0, Ordering::Release);
             uc.futex_namespace.store(0, Ordering::Release);
-            uc.sleep_deadline_ns.store(deadline.unwrap_or(u64::MAX), Ordering::Release);
+            park_until(uc, deadline);
             ctx.save_user_state(uc.state.get() as *mut u8);
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -15468,11 +15667,6 @@ pub(crate) fn own_stack_block(_ctx: &mut dyn TrapContext) {
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn own_stack_block_until(_ctx: &mut dyn TrapContext, _completed: impl Fn() -> bool) {
-    unreachable!("own-stack is not supported on this architecture");
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(crate) fn own_stack_block_ptrace_stop(_ctx: &mut dyn TrapContext) {
     unreachable!("own-stack is not supported on this architecture");
 }
 
@@ -15698,23 +15892,25 @@ pub(crate) fn resume_parked_syscall_in_place(ctx: &mut dyn TrapContext) {
 }
 
 /// Encode a `siginfo_t` (128 bytes, x86_64/aarch64 layout) describing a
-/// child state change for `waitid(2)`. Fills si_signo = SIGCHLD,
-/// si_code (CLD_EXITED / CLD_KILLED / CLD_DUMPED), si_pid, si_uid (0),
-/// and si_status decoded from the POSIX wstatus.
-fn encode_waitid_siginfo(child_pid: i64, wstatus: i32) -> [u8; 128] {
+/// child state change for `waitid(2)` by `parent`. Fills si_signo = SIGCHLD,
+/// si_code (CLD_EXITED / CLD_KILLED / CLD_DUMPED / CLD_STOPPED / CLD_TRAPPED /
+/// CLD_CONTINUED), si_pid, si_uid, and si_status decoded from the POSIX
+/// wstatus: for a stop the whole code (`wait_task_stopped`), so that a tracer
+/// sees the event of a trap. The child is not released yet.
+pub(crate) fn encode_waitid_siginfo(parent: u64, child_pid: u64, found: WaitStatus) -> [u8; 128] {
     const SIGCHLD: i32 = 17;
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
     const CLD_DUMPED: i32 = 3;
-    const CLD_STOPPED: i32 = 5;
-    const CLD_CONTINUED: i32 = 6;
+    let wstatus = found.wstatus;
     let mut si = [0u8; 128];
     let (code, code_status) = if wstatus == CONTINUED_WSTATUS {
         // WIFCONTINUED: 0xffff. si_status = SIGCONT.
         (CLD_CONTINUED, 18)
     } else if wstatus & 0xff == 0x7f {
-        // WIFSTOPPED: low byte 0x7f, WSTOPSIG in bits 8..16.
-        (CLD_STOPPED, (wstatus >> 8) & 0xff)
+        // WIFSTOPPED: low byte 0x7f, the code from bit 8.
+        let code = if found.trapped { CLD_TRAPPED } else { CLD_STOPPED };
+        (code, (wstatus >> 8) & 0xffff)
     } else if wstatus & 0x7f == 0 {
         // WIFEXITED: low 7 bits zero; exit code in bits 8..16.
         (CLD_EXITED, (wstatus >> 8) & 0xff)
@@ -15732,7 +15928,9 @@ fn encode_waitid_siginfo(child_pid: i64, wstatus: i32) -> [u8; 128] {
     // @16, si_uid @20, si_status @24 on the LP64 siginfo layout.
     si[0..4].copy_from_slice(&SIGCHLD.to_ne_bytes());
     si[8..12].copy_from_slice(&code.to_ne_bytes());
-    si[16..20].copy_from_slice(&(child_pid as i32).to_ne_bytes());
+    si[16..20].copy_from_slice(&(report_pid_to(parent, child_pid) as i32).to_ne_bytes());
+    let uid = uid_to_user(parent, read_uidgid(task_of_child(child_pid)).uid);
+    si[20..24].copy_from_slice(&uid.to_ne_bytes());
     si[24..28].copy_from_slice(&code_status.to_ne_bytes());
     si
 }
@@ -15813,7 +16011,24 @@ pub fn __test_stage_stopcont(
     is_continued: bool,
 ) {
     parent_of_set(child, parent);
-    push_stopcont_report_as(child, wstatus, is_continued);
+    let Some((parent, ptraced, exit_signal)) = get_wait_recipient(child) else {
+        return;
+    };
+    let event = StopContEvent {
+        child_pid: child,
+        exit_signal,
+        ptraced,
+        wstatus,
+        is_continued,
+    };
+    let (why, si_status) = if is_continued {
+        (CLD_CONTINUED, 18)
+    } else if ptraced {
+        (CLD_TRAPPED, ((wstatus >> 8) & 0x7f) as u32)
+    } else {
+        (CLD_STOPPED, ((wstatus >> 8) & 0x7f) as u32)
+    };
+    publish_cldstop(parent, event, why, si_status, task_of_child(child));
 }
 
 /// Number of children with an unconsumed job-control state for `parent`.
@@ -15833,14 +16048,30 @@ pub fn __test_stopcont_state_count(parent: u64) -> usize {
 /// scheduler park path. Returns true only for the first insertion.
 #[doc(hidden)]
 pub fn __test_mark_task_stopped(task: u64, signum: u32) -> bool {
-    insert_task_stopped(task, signum)
+    if crate::task::task_get(task).is_none() {
+        let pid = task_to_pid_raw(task).unwrap_or(task);
+        let _ = crate::task::Task::new_registered(task, pid);
+    }
+    let newly = crate::jobctl::flags(task) & crate::jobctl::STOPPED == 0;
+    crate::jobctl::__test_update(task, 0, crate::jobctl::STOPPED);
+    crate::jobctl::__test_set_group(
+        task,
+        crate::jobctl::GroupStop {
+            stopped: true,
+            code: signum,
+            ..Default::default()
+        },
+    );
+    newly
 }
 
 /// Apply the production SIGCONT state transition. Returns true only when the
 /// task was actually stopped and a continued report was published.
 #[doc(hidden)]
 pub fn __test_continue_stopped_task(task: u64) -> bool {
-    signal_stopcont_interaction(task, 18)
+    let continued = signal_stopcont_interaction(task, 18);
+    notify_continued(task);
+    continued
 }
 
 /// Pure topology half of the resumed-child handoff policy.
@@ -16159,6 +16390,11 @@ fn release_task_tables(tid: u64) {
         None => release_process_tables(tid),
     }
     crate::seccomp::release_task(tid);
+    crate::sud::release_task(tid);
+    #[cfg(target_arch = "x86_64")]
+    crate::ptrace::debugreg::release(tid);
+    #[cfg(not(target_arch = "x86_64"))]
+    crate::ptrace::hwdebug::release(tid);
     if let Some(m) = NICE_TABLE.lock().as_mut() {
         if m.remove(&tid).is_some() {
             NICE_CUSTOM_ROWS.fetch_sub(1, Ordering::Release);
@@ -16191,9 +16427,6 @@ fn release_task_tables(tid: u64) {
     }
     // I/O counters are owned by Task and retire with its final reference.
     narf_scheduler::clear_task_mems_allowed(tid);
-    if let Some(m) = PKEY_TABLE.lock().as_mut() {
-        m.remove(&(PKEY_NO_MM | tid));
-    }
 
     // Task-owned /proc snapshots; release shared bytes after the owner lock.
     crate::proc_identity::clear(tid);
@@ -16267,36 +16500,132 @@ fn release_process_tables(tid: u64) {
     }
 }
 
-/// Orphan-handling half of exit: the dying task's children lose their
-/// parent. NARF's pid-1 is a stub that never waits, so Linux-style
-/// reparent-to-init would accumulate zombies forever; instead children
-/// are ORPHANIZED — their PARENT_OF rows drop, so their own exits take
-/// on_child_exit's no-parent branch and auto-release (equivalent to
-/// init running with SA_NOCLDWAIT). Children that ALREADY exited and
-/// sit unreaped in the dying parent's PENDING_EXITS queue are released
-/// here — before this existed they leaked their pid + Task forever and
-/// a parent-of-a-dead-parent chain could strand a wait4 sleeper.
-/// Nearest live ancestor of `dying` that volunteered as a child
-/// subreaper (PR_SET_CHILD_SUBREAPER) — the process that inherits the
-/// dying task's orphans, Linux `find_new_reaper` minus the init
-/// fallback (NARF has no reaping init; no subreaper = auto-release,
-/// the pre-subreaper behavior). Bounded walk: PARENT_OF chains are
-/// fork-depth, but a corrupt cycle must not wedge the exit path.
-fn find_child_subreaper(dying: u64) -> Option<u64> {
-    let mut cur_pid = task_to_pid_raw(dying).unwrap_or(dying);
-    for _ in 0..64 {
-        let parent = parent_of_get(cur_pid)?;
-        let parent_tid = pid_to_task_raw(parent).unwrap_or(parent);
-        if read_prctl(parent_tid).child_subreaper && signal_target_exists(parent_tid) {
-            return Some(parent_tid);
-        }
-        cur_pid = task_to_pid_raw(parent_tid).unwrap_or(parent_tid);
+/// `find_alive_thread`: the first thread of process `pid` but `dying` that is not
+/// exiting yet (`PF_EXITING`, NARF's TASK_ZOMBIE flip at the top of the exit path).
+/// An exiting one has run, or is about to run, its own reparenting; handing it
+/// children would strand them under a thread that never looks again.
+fn find_alive_thread(pid: u64, dying: u64) -> Option<u64> {
+    let alive = |task: u64| {
+        task != dying
+            && crate::task::task_get(task)
+                .is_some_and(|t| t.state.load(Ordering::Acquire) == crate::task::TASK_RUNNING)
+    };
+    pid_to_task_raw(pid)
+        .filter(|&leader| alive(leader))
+        .or_else(|| thread_group_members(pid).into_iter().find(|&task| alive(task)))
+}
+
+/// `pid_ns->child_reaper`: a thread of the init process of `task`'s pid
+/// namespace. None if init is exiting, or if there is none, as in tests.
+fn child_reaper(task: u64) -> Option<u64> {
+    #[cfg(feature = "container")]
+    let init = match crate::pid_ns::ns_of(task) {
+        Some(ns) => ns.inner_to_outer(INIT_PID)?,
+        None => INIT_PID,
+    };
+    #[cfg(not(feature = "container"))]
+    let init = INIT_PID;
+    find_alive_thread(init, task)
+}
+
+/// `task_pid(a)->level == task_pid(b)->level`, of a process and an ancestor.
+fn same_pid_ns(a: u64, b: u64) -> bool {
+    #[cfg(feature = "container")]
+    {
+        crate::pid_ns::current_pid_ns(a).id() == crate::pid_ns::current_pid_ns(b).id()
     }
-    // Fall back to PID 1 (init / systemd) if alive and not dying itself
-    if signal_target_exists(1) && dying != 1 {
-        Some(1)
-    } else {
-        None
+    #[cfg(not(feature = "container"))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+/// The part of `find_new_reaper` for a process without another thread: its
+/// nearest ancestor in its pid namespace that asked for orphans with
+/// PR_SET_CHILD_SUBREAPER, or else the namespace's init. With None nobody can
+/// wait for the children: the caller releases them as they exit.
+///
+/// The walk is bounded, for a cycle in the table must not wedge an exit.
+fn find_process_reaper(dying: u64) -> Option<u64> {
+    let mut pid = task_to_pid_raw(dying).unwrap_or(dying);
+    for _ in 0..4096 {
+        let Some(parent) = parent_of_get(pid) else {
+            break;
+        };
+        if !same_pid_ns(dying, parent) {
+            break;
+        }
+        pid = task_to_pid_raw(parent).unwrap_or(parent);
+        if read_prctl(process_state_key(parent)).child_subreaper {
+            if let Some(thread) = find_alive_thread(pid, dying) {
+                return Some(thread);
+            }
+        }
+    }
+    child_reaper(dying)
+}
+
+/// How many zombies wait for their tracer. An exiting thread without children only
+/// looks for some while there are any.
+static TRACED_ZOMBIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Put the zombie `entry` where a wait of `parent` finds it. With `may_autoreap`,
+/// a parent that ignores SIGCHLD or set SA_NOCLDWAIT does not get it: the child is
+/// nobody's any more, and the caller has to release it if this returns true.
+fn queue_zombie(parent: u64, entry: PendingExit, may_autoreap: bool) -> bool {
+    if may_autoreap && !entry.ptraced && entry.exit_signal == SIGCHLD {
+        let action = sigaction_lookup_full(parent, SIGCHLD as usize);
+        if action.is_some_and(|a| a.handler == 1 || a.flags & SA_NOCLDWAIT != 0) {
+            parent_of_remove(entry.child_pid);
+            return true;
+        }
+    }
+    if let Some(m) = PENDING_EXITS[pending_exit_shard(parent)].map.lock().as_mut() {
+        m.entry(parent).or_default().push(entry);
+        if entry.ptraced {
+            TRACED_ZOMBIES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    false
+}
+
+/// Send `parent` the exit signal of the zombie `entry`, and wake its waits. One
+/// that sleeps may find its child, or that no child is left.
+fn signal_parent_of_exit(parent: u64, entry: &PendingExit) {
+    // `do_notify_parent` -> `__send_signal_locked(sig, &info, tsk->parent,
+    // PIDTYPE_TGID)`: the exit signal goes to the parent PROCESS's shared
+    // pending set, and any of its threads that does not block it takes it
+    // (fish's worker threads block SIGCHLD; its main thread handles it).
+    // The group raise also runs the generation-time ignore rule
+    // (`prepare_signal`), and its notify fires every signalfd of the group
+    // (systemd reaps through a signalfd on its epoll set). It leaves a blocked
+    // signal pending, though, and an ignored SIGCHLD is not even sent.
+    let ignored = entry.exit_signal == SIGCHLD
+        && !entry.ptraced
+        && sigaction_lookup_full(parent, SIGCHLD as usize).is_some_and(|a| a.handler == 1);
+    if entry.exit_signal != 0 && !ignored {
+        let info = sigchld_exit_info(parent, entry.child_pid, entry.status);
+        let signum = u32::from(entry.exit_signal);
+        let _ = raise_group_signal(parent, signum, GroupSigInfo::Queued(info));
+    }
+    wake_wait_child_group(parent);
+}
+
+/// `do_notify_parent`, but for the pidfd: tell `parent` of the zombie `entry`.
+/// True if the parent does not care; then the caller has to release the child.
+/// `TASKLIST` is held, so a release must wait until it is not.
+fn notify_parent_of_exit(parent: u64, entry: PendingExit) -> bool {
+    let autoreap = queue_zombie(parent, entry, true);
+    signal_parent_of_exit(parent, &entry);
+    autoreap
+}
+
+/// `release_task` of children that nobody waits for.
+fn release_unwaited(children: &[u64]) {
+    for &child in children {
+        release_reaped_task(child);
+        crate::release_pid(crate::ProcessId(child));
     }
 }
 
@@ -16307,34 +16636,17 @@ pub fn __test_orphanize_children_of(parent_tid: u64) {
     orphanize_children_of(parent_tid);
 }
 
-/// Prefer another live thread in the dying task's thread group as the
-/// reparent target. Linux find_new_reaper does this before consulting
-/// subreapers or namespace init.
-fn find_thread_group_reaper(dying: u64) -> Option<u64> {
-    // `find_alive_thread`: the first thread not yet exiting (`PF_EXITING`,
-    // NARF's TASK_ZOMBIE flip at the top of the exit path). A sibling that is
-    // itself exiting has run, or is about to run, its own reparenting; handing
-    // it children would strand them under a thread that never looks again.
-    let alive = |task: u64| {
-        crate::task::task_get(task)
-            .is_some_and(|t| t.state.load(Ordering::Acquire) == crate::task::TASK_RUNNING)
-    };
-    let tgid = task_to_pid_raw(dying)?;
-    if let Some(leader) = pid_to_task_raw(tgid) {
-        if leader != dying && alive(leader) {
-            return Some(leader);
-        }
-    }
-    thread_group_members(tgid)
-        .into_iter()
-        .find(|&task| task != dying && alive(task))
-}
-
+/// `forget_original_parent`: find the children of an exiting thread another
+/// parent.
 fn orphanize_children_of(parent_tid: u64) {
+    if crate::ptrace::any_tracees() {
+        let _tasklist = TASKLIST.lock();
+        crate::ptrace::exit_ptrace(parent_tid);
+    }
     // A short-lived leaf is the dominant fork/clone case. Without this index
     // every exit scanned the global ChildLink map; stress-ng queues thousands
     // of clones before reaping, making teardown O(n²).
-    if parent_child_count(parent_tid) == 0 {
+    if parent_child_count(parent_tid) == 0 && TRACED_ZOMBIES.load(Ordering::Relaxed) == 0 {
         return;
     }
     // Releases of auto-reaped zombies run after the lock is dropped: dropping
@@ -16342,14 +16654,12 @@ fn orphanize_children_of(parent_tid: u64) {
     let release_after;
     {
     let _tasklist = TASKLIST.lock();
-    let thread_reaper = find_thread_group_reaper(parent_tid);
-    let reaper = thread_reaper.or_else(|| find_child_subreaper(parent_tid));
+    let thread_reaper =
+        task_to_pid_raw(parent_tid).and_then(|pid| find_alive_thread(pid, parent_tid));
+    let reaper = thread_reaper.or_else(|| find_process_reaper(parent_tid));
     release_after = move_children(parent_tid, reaper, thread_reaper.is_none(), true);
     }
-    for child_pid in release_after {
-        release_reaped_task(child_pid);
-        crate::release_pid(crate::ProcessId(child_pid));
-    }
+    release_unwaited(&release_after);
 }
 
 /// Make `reaper` the parent of every child of `parent_tid`, living or not yet
@@ -16368,49 +16678,61 @@ fn move_children(
     // Already-exited, never-reaped children move to the selected reaper. A
     // same-thread-group transfer preserves the clone exit signal; an external
     // reparent resets it to SIGCHLD, exactly like Linux reparent_leader.
-    let mut stale: alloc::vec::Vec<PendingExit> = {
+    let stale: alloc::vec::Vec<PendingExit> = {
         let mut g = PENDING_EXITS[pending_exit_shard(parent_tid)].map.lock();
         g.as_mut()
             .and_then(|m| m.remove(&parent_tid))
             .unwrap_or_default()
     };
-    match reaper {
-        Some(r) if !stale.is_empty() => {
-            for entry in &mut stale {
-                if reset_exit_signal {
-                    entry.exit_signal = SIGCHLD;
+    let mut moved = false;
+    for mut entry in stale {
+        let child = entry.child_pid;
+        if dying && entry.ptraced {
+            // `__ptrace_detach` of a zombie: it was the dying tracer's to look
+            // at first. Now its parent learns of it.
+            TRACED_ZOMBIES.fetch_sub(1, Ordering::Relaxed);
+            entry.ptraced = false;
+            let Some(link) = child_link_get(child) else {
+                // A thread, which has no parent.
+                if !take_handed_back(child) {
+                    release_after.push(child);
                 }
-                // A dying tracer's tracees are detached; an exec keeps them.
-                if dying {
-                    entry.ptraced = false;
+                continue;
+            };
+            entry.exit_signal = link.exit_signal;
+            if link.parent != parent_tid {
+                let dead = if same_thread_group(link.parent, parent_tid) {
+                    wake_wait_child_group(link.parent);
+                    queue_zombie(link.parent, entry, true)
+                } else {
+                    notify_parent_of_exit(link.parent, entry)
+                };
+                if dead {
+                    release_after.push(child);
                 }
-                parent_of_set_with_signal(entry.child_pid, r, entry.exit_signal);
-            }
-            if let Some(m) = PENDING_EXITS[pending_exit_shard(r)].map.lock().as_mut() {
-                m.entry(r).or_default().extend(stale.iter().copied());
-            }
-            // Threaded reparenting stays inside the same wait domain and does
-            // not generate a second SIGCHLD. External reapers are notified.
-            // Linux `reparent_leader` -> `do_notify_parent(p, p->exit_signal)`
-            // per zombie; a standard SIGCHLD coalesces, so the first names
-            // its child.
-            if reset_exit_signal {
-                for entry in &stale {
-                    let _ = raise_group_signal(
-                        r,
-                        17,
-                        GroupSigInfo::Queued(sigchld_exit_info(r, entry.child_pid, entry.status)),
-                    );
-                }
-            }
-            wake_wait_child_group(r);
-        }
-        _ => {
-            for entry in stale {
-                parent_of_remove(entry.child_pid);
-                release_after.push(entry.child_pid);
+                continue;
             }
         }
+        let Some(reaper) = reaper else {
+            parent_of_remove(child);
+            release_after.push(child);
+            continue;
+        };
+        if reset_exit_signal {
+            entry.exit_signal = SIGCHLD;
+        }
+        parent_of_set_with_signal(child, reaper, entry.exit_signal);
+        if !reset_exit_signal {
+            // Another thread of the same process can wait for it as before: no
+            // need to tell anyone.
+            let _ = queue_zombie(reaper, entry, false);
+            moved = true;
+        } else if notify_parent_of_exit(reaper, entry) {
+            release_after.push(child);
+        }
+    }
+    if let Some(reaper) = reaper.filter(|_| moved) {
+        wake_wait_child_group(reaper);
     }
 
     // Preserve queued stop/continue reports across reparenting too.
@@ -16445,10 +16767,11 @@ fn move_children(
     for child_pid in &children {
         let child_tid = pid_to_task_raw(*child_pid).unwrap_or(*child_pid);
         let sig = read_prctl(child_tid).pdeathsig;
-        if dying && sig != 0 {
-            // `group_send_sig_info(t->pdeath_signal, SEND_SIG_NOINFO, t,
-            // PIDTYPE_TGID)`.
-            let _ = raise_group_signal(child_tid, sig, GroupSigInfo::None);
+        // `group_send_sig_info(t->pdeath_signal, SEND_SIG_NOINFO, t,
+        // PIDTYPE_TGID)`: from the parent, which needs the permission for it.
+        if dying && sig != 0 && check_kill_permission(parent_tid, sig, child_tid).is_ok() {
+            let info = QueuedSiginfo::from_task(parent_tid, child_tid, SI_USER);
+            let _ = raise_group_signal(child_tid, sig, GroupSigInfo::Queued(info));
         }
     }
     match reaper {
@@ -16519,7 +16842,6 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     let polled = core::mem::take(&mut *to.poll_files.lock());
     let selected = to.select_park.lock().take();
     drop((polled, selected));
-    to.job_stop_signal.store(0, Ordering::Release);
     cred_fork(task, leader);
     ioprio_fork(task, leader, true);
     crate::fd::share(task, leader);
@@ -16531,6 +16853,7 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     });
     crate::seccomp::fork(task, leader);
     numa_fork(task, leader);
+    to.numa.take_over(&from.numa);
     mount_ns_inherit(task, leader);
     #[cfg(feature = "container")]
     crate::namespaces::inherit_into_child(task, leader);
@@ -16538,7 +16861,9 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     sigaction_share(task, leader);
     signal_mask_fork(task, leader);
     exec_move_private_pending(task, leader);
+    // The thread goes on as the leader, traced as it was, with its stops.
     crate::ptrace::exec_transfer(task_to_linux_tid_raw(task).unwrap_or(task), pid);
+    crate::jobctl::exec_transfer(task, leader);
     crate::perf_event::exec_transfer(task, leader);
     TRACED_THREAD_EXIT.lock().remove(&leader);
     // The leader's own exit(2) status is not the process's any more.
@@ -16663,6 +16988,38 @@ fn shared_pending_process_exit(pid: u64, tid: u64) {
 /// `on_child_exit`.
 fn release_exiting_process_mm(_pid: u64, tid: u64) {
     narf_scheduler::exit_mm(narf_scheduler::TaskId(tid));
+}
+
+/// `zap_pid_ns_processes`: if the process that ended is the init of a pid
+/// namespace, the whole namespace ends with it. Once the parent sees the end of
+/// init, nothing of a container runs any more.
+///
+/// The children of init are nobody's by now ([`find_process_reaper`] finds no
+/// init), so they leave no zombies. A zombie whose parent or tracer is outside of
+/// the namespace holds init up until it is waited for, as on Linux.
+#[cfg(feature = "container")]
+pub(crate) fn zap_pid_ns_processes(pid: u64, tid: u64) {
+    let Some(ns) = crate::pid_ns::ns_of(tid) else {
+        return;
+    };
+    if ns.inner_to_outer(INIT_PID) != Some(pid) {
+        return;
+    }
+    for other in ns.close() {
+        // A thread's pid finds no process. It gets the signal with its leader's.
+        if other != pid {
+            let _ = kill_process(other, 9, GroupSigInfo::Kernel);
+        }
+    }
+    ns.wait_for_others([pid, task_to_linux_tid_raw(tid).unwrap_or(pid)]);
+    // `current->signal->group_exit_code = pid_ns->reboot`
+    let reboot = ns.reboot.load(Ordering::Acquire);
+    if reboot != 0 {
+        if let Some(m) = PENDING_TERMINATION.lock().as_mut() {
+            let status = encode_signaled_status(reboot, false);
+            m.insert(pid, PendingTermination { status, group: true });
+        }
+    }
 }
 
 /// Test-only: run the AIO-context exit sweep for `tid` (the
@@ -16807,6 +17164,19 @@ fn has_living_child(
         .iter()
         .any(|candidate| crate::ptrace::is_tracer_of_any(candidate, want));
     traced_child
+}
+
+/// No child of `parents` can ever satisfy this wait, and none has: -ECHILD.
+///
+/// An exit takes the tracer's link away before it queues the zombie, so what looks
+/// like no child is looked at again under the lock that the exit holds.
+fn no_child_left(parents: &WaitParentIds, want: i64, want_pgid: u64, options: u32) -> bool {
+    if has_living_child(parents, want, want_pgid, options) {
+        return false;
+    }
+    let _tasklist = TASKLIST.lock();
+    !has_living_child(parents, want, want_pgid, options)
+        && reap_pending_exit(parents, want, want_pgid, options, true).is_none()
 }
 
 // ── ProcessId ↔ TaskId translation ────────────────────────────────
@@ -17171,24 +17541,13 @@ fn notify_tracer_of_thread_exit(pid: u64, tid: u64) {
     });
     crate::ptrace::release_process(linux_tid);
     HANDED_BACK.lock().insert(linux_tid, ());
-    {
-        let mut g = PENDING_EXITS[pending_exit_shard(tracer_task)].map.lock();
-        if let Some(m) = g.as_mut() {
-            m.entry(tracer_task).or_default().push(PendingExit {
-                child_pid: linux_tid,
-                status,
-                exit_signal: SIGCHLD,
-                ptraced: true,
-            });
-        }
-    }
-    let _ = raise_group_signal(
-        tracer_task,
-        u32::from(SIGCHLD),
-        GroupSigInfo::Queued(sigchld_exit_info(tracer_task, linux_tid, status)),
-    );
-    // The raise and `wake_wait_child_group` are the whole wake (no wake-all).
-    wake_wait_child_group(tracer_task);
+    let entry = PendingExit {
+        child_pid: linux_tid,
+        status,
+        exit_signal: SIGCHLD,
+        ptraced: true,
+    };
+    let _ = notify_parent_of_exit(tracer_task, entry);
 }
 
 /// Release a finished non-leader thread from the task registry. Linux does
@@ -17426,12 +17785,12 @@ fn on_thread_exit(_pid: u64, tid: u64) {
     crate::fd::detach_dropped(tid);
     // Linux `exit_signals`: an exiting thread no longer holds up a group stop,
     // and shared signals it could have taken go to a sibling
-    // (`retarget_shared_pending(tsk, ~blocked)`).
-    group_stop_forget(tid);
+    // (`retarget_shared_pending(tsk, ~blocked)`). If it was the last thread
+    // the stop waited for, the parent hears of the stop now.
+    if crate::jobctl::exit_signals(tid) {
+        notify_cldstop(tid, None, CLD_STOPPED);
+    }
     retarget_shared_pending(tid, !signal_mask_of(tid));
-    // Job control: clear the task-local state before the zombie can be reaped
-    // and its refcounted Task storage released.
-    let _ = clear_task_stopped(tid);
 }
 
 /// Translate an outer ProcessId into `observer_task`'s PID-namespace view for
@@ -17501,7 +17860,7 @@ pub(crate) fn proc_pid_to_tid(pid: u64) -> u64 {
 /// re-enter either path (a task or pid release) runs under it.
 static TASKLIST: narf_lib::sync::IrqSafeSpinLock<()> = narf_lib::sync::IrqSafeSpinLock::new(());
 
-fn on_child_exit(child_pid: u64, child_tid: u64) {
+pub(crate) fn on_child_exit(child_pid: u64, child_tid: u64) {
     // `child_tid` is consumed only by the cgroup-gated PIDFD-EXIT probe
     // below; keep it live for the no-cgroup build.
     #[cfg(not(feature = "cgroup"))]
@@ -17555,20 +17914,14 @@ fn on_child_exit(child_pid: u64, child_tid: u64) {
         natural_exit_signal
     };
     let status = take_pending_termination(child_pid).unwrap_or(0);
+    let entry = PendingExit {
+        child_pid,
+        status,
+        exit_signal,
+        ptraced,
+    };
     // (1) Reap entry — for wait4.
-    {
-        let mut g = PENDING_EXITS[pending_exit_shard(parent)].map.lock();
-        if let Some(m) = g.as_mut() {
-            m.entry(parent)
-                .or_insert_with(alloc::vec::Vec::new)
-                .push(PendingExit {
-                    child_pid,
-                    status,
-                    exit_signal,
-                    ptraced,
-                });
-        }
-    }
+    let autoreap = queue_zombie(parent, entry, true);
     // (1b) NOW that the reapable entry is published, notify pidfd watchers. This
     // MUST follow the PENDING_EXITS push (it does not precede it): a reaper woken
     // by this pidfd POLLIN — systemd watches pidfd_spawn children EPOLLONESHOT,
@@ -17599,29 +17952,12 @@ fn on_child_exit(child_pid: u64, child_tid: u64) {
     // (2) Deliver the clone-selected parent signal. An exit_signal of zero
     // deliberately sends no signal, while the zombie remains waitable via
     // __WCLONE. Linux do_notify_parent follows the same rule.
-    if exit_signal != 0 {
-        let signum = u32::from(exit_signal);
-        // `do_notify_parent` -> `__send_signal_locked(sig, &info, tsk->parent,
-        // PIDTYPE_TGID)`: the exit signal goes to the parent PROCESS's shared
-        // pending set, and any of its threads that does not block it takes it
-        // (fish's worker threads block SIGCHLD; its main thread handles it).
-        // The group raise also runs the generation-time ignore rule
-        // (`prepare_signal`), and its notify fires every signalfd of the group
-        // (systemd reaps through a signalfd on its epoll set).
-        let _ = raise_group_signal(
-            parent,
-            signum,
-            GroupSigInfo::Queued(sigchld_exit_info(parent, child_pid, status)),
-        );
-        // The raise is the whole wake: it fires the group's signal waiters and
-        // signalfds (Linux `do_notify_parent` wakes nothing else); a wake-all
-        // of every parked poller here ran on every child exit.
+    // (3) Wake any parent task parked in a blocking wait4.
+    signal_parent_of_exit(parent, &entry);
+    drop(tasklist);
+    if autoreap {
+        release_unwaited(&[child_pid]);
     }
-    // (3) Wake any parent task parked in a blocking wait4.  The waker
-    // was stored by `UserTaskFuture::poll` when it found the pending-
-    // exits queue empty.  Now that we've pushed an entry, fire the waker
-    // so the executor re-polls the parent and it can reap.
-    wake_wait_child_group(parent);
 }
 
 // ── Per-task pgid table ────────────────────────────────────────────
@@ -17772,6 +18108,12 @@ pub fn __test_sid_reset() {
     *SID_TABLE.lock() = Some(BTreeMap::new());
 }
 
+#[doc(hidden)]
+pub fn __test_set_sid(task: u64, sid: u64) {
+    let mut g = SID_TABLE.lock();
+    g.get_or_insert_with(BTreeMap::new).insert(task, sid);
+}
+
 fn read_sid(target: u64) -> u64 {
     let g = SID_TABLE.lock();
     g.as_ref()
@@ -17821,6 +18163,25 @@ fn session_of_pgrp(pgrp: u64) -> Option<u64> {
             (crate::task::task_get(pgrp).is_some() && read_pgid(pgrp) == pgrp)
                 .then(|| read_sid(pgrp))
         })
+}
+
+/// `is_current_pgrp_orphaned` → `will_become_orphaned_pgrp(task_pgrp(current),
+/// NULL)`: no process of the running thread's process group has a parent in
+/// another group of the same session, init's children aside. A stop signal
+/// from the terminal does not stop such a group: nobody could continue it.
+pub(crate) fn is_current_pgrp_orphaned() -> bool {
+    let pgrp = read_pgid(process_state_key(current_task_id()));
+    !pgrp_processes(pgrp).into_iter().any(|(process, _)| {
+        let pid = task_to_pid_raw(process).unwrap_or(process);
+        let Some(parent) = parent_of_get(pid) else {
+            return false;
+        };
+        if task_to_pid_raw(parent).unwrap_or(parent) == INIT_PID {
+            return false;
+        }
+        let parent = process_state_key(parent);
+        read_pgid(parent) != pgrp && read_sid(parent) == read_sid(process)
+    })
 }
 
 /// The session id of the current task, in the visible-pid space userspace
@@ -18137,7 +18498,7 @@ fn vt_signal_controller(task: u64, signum: u32) -> bool {
         return false;
     }
     if signum != 0 {
-        raise_signal_pending(task, signum);
+        let _ = raise_thread_signal(task, signum, GroupSigInfo::Kernel);
     }
     true
 }
@@ -18271,7 +18632,8 @@ pub fn __test_uidgid_reset() {
 /// Set a task's (fsuid, fsgid) — test hook for the DAC security smoke.
 #[doc(hidden)]
 pub fn __test_set_fsids(task: u64, fsuid: u32, fsgid: u32) {
-    write_uidgid(task, |e| {
+    crate::cred::update(task, |cred| {
+        let e = &mut cred.ids;
         e.uid = fsuid;
         e.gid = fsgid;
         e.euid = fsuid;
@@ -18365,7 +18727,7 @@ pub(crate) fn ptrace_may_access_mode(caller: u64, target: u64, creds: PtraceCred
     // The `ok:` label. Reached by EITHER route, so a same-user caller is
     // still refused a non-dumpable target — that is the whole point of the
     // flag, and it is why this is not folded into the branch above.
-    if !read_prctl(target).dumpable && !privileged {
+    if !crate::proc_task::dumpable(target) && !privileged {
         return false;
     }
     true
@@ -19155,7 +19517,7 @@ pub(crate) fn write_groups(task: u64, groups: alloc::vec::Vec<u32>) {
 
 /// Change ids that no capability follows; [`change_uids`] is for uids.
 fn write_uidgid(task: u64, change: impl FnOnce(&mut UidGid)) {
-    crate::cred::update(task, |cred| change(&mut cred.ids));
+    crate::cred::commit(task, |cred| change(&mut cred.ids));
 }
 
 /// Write `val` into each of the (up to three) user `u32` out-pointers
@@ -19274,6 +19636,8 @@ fn default_rlimits() -> [RLimitPair; RLIMIT_COUNT] {
         cur: nproc,
         max: nproc,
     };
+    // RLIMIT_SIGPENDING = 11: the same.
+    t[RLIMIT_SIGPENDING] = t[RLIMIT_NPROC];
     t
 }
 
@@ -19581,7 +19945,7 @@ pub(crate) fn coredump_identity(task: u64) -> CoredumpIdentity {
         gid: ids.gid,
         fsuid: ids.fsuid,
         fsgid: ids.fsgid,
-        dumpable: read_prctl(task).dumpable,
+        dumpable: crate::proc_task::dumpable(task),
     }
 }
 
@@ -19600,9 +19964,9 @@ pub fn realtime_watchdog_tick() {
     if limits.cur == RLIM_INFINITY { return; }
     let Some(pid) = task_to_pid_raw(task) else { return; };
     if limits.max != RLIM_INFINITY && runtime >= limits.max {
-        kill_process(pid, 9);
+        kill_process(pid, 9, GroupSigInfo::Kernel);
     } else if runtime >= limits.cur {
-        kill_process(pid, SIGXCPU);
+        kill_process(pid, SIGXCPU, GroupSigInfo::Kernel);
         let _ = update_rlimit_atomic(task, None, 15,
             Some(RLimitPair { cur: limits.cur.saturating_add(1_000_000).min(limits.max), max: limits.max }), true);
     }
@@ -19670,14 +20034,14 @@ fn rlimit_cpu_tick(task: u64) {
 
     // Hard limit: SIGKILL, and nothing further.
     if limits.max != RLIM_INFINITY && ptime >= limits.max.saturating_mul(NSEC_PER_SEC) {
-        kill_process(pid, 9); // SIGKILL
+        kill_process(pid, 9, GroupSigInfo::Kernel); // SIGKILL
         return;
     }
 
     if ptime < limits.cur.saturating_mul(NSEC_PER_SEC) {
         return;
     }
-    kill_process(pid, SIGXCPU);
+    kill_process(pid, SIGXCPU, GroupSigInfo::Kernel);
     // `sig->rlim[RLIMIT_CPU].rlim_cur = soft + 1` — re-arm for one second
     // later. This cannot violate the `cur <= max` invariant the setter
     // enforces: reaching here means `ptime < hardns` and `ptime >= softns`,
@@ -19700,72 +20064,45 @@ fn rlimit_cpu_tick(task: u64) {
 /// CAP_SYS_ADMIN exempts a task from RLIMIT_NPROC.
 pub(crate) const CAP_SYS_RESOURCE: u32 = 24;
 
-/// Linux's `UCOUNT_RLIMIT_NPROC` ucounts: tasks per REAL uid.
-///
-/// The count is not a separate truth that task creation, exit and set*uid
-/// must each remember to update — a missed decrement would wedge that uid's
-/// forks for the rest of the boot. It is a summary of the tasks' credentials,
-/// changed only where `crate::cred` replaces one or lets it go, and inside
-/// the lock that guards that task's reference.
-///
-/// Zombies count, as in Linux: a task leaves the count in `release_task`, not
-/// at exit, so a process that has exited but not been reaped still occupies a
-/// slot. Tasks that still have the credential init booted with are left out;
-/// root is exempt from the limit.
-///
-/// Sharded by uid; a fork's limit check takes one shard lock, never a scan
-/// of every task (with RLIMIT_NPROC finite by default, every unprivileged
-/// fork and clone checks it).
-const NPROC_UCOUNT_SHARDS: usize = 32;
-
-static NPROC_UCOUNTS: [narf_lib::sync::IrqSafeSpinLock<BTreeMap<u32, u64>>; NPROC_UCOUNT_SHARDS] =
-    [const { narf_lib::sync::IrqSafeSpinLock::new(BTreeMap::new()) }; NPROC_UCOUNT_SHARDS];
-
-fn nproc_ucount_shard(uid: u32) -> &'static narf_lib::sync::IrqSafeSpinLock<BTreeMap<u32, u64>> {
-    let hash = u64::from(uid).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59;
-    &NPROC_UCOUNTS[hash as usize & (NPROC_UCOUNT_SHARDS - 1)]
+/// What the user namespace that `task` makes may have in all:
+/// `create_user_ns`'s `set_userns_rlimit_max`.
+#[cfg(feature = "container")]
+pub(crate) fn user_ns_limits(task: u64) -> crate::ucounts::Limits {
+    let limit = |resource| {
+        let limit = read_rlimit(task, resource).map_or(RLIM_INFINITY, |limit| limit.cur);
+        i64::try_from(limit).unwrap_or(i64::MAX)
+    };
+    // `enforced_nproc_rlimit`.
+    let is_root = crate::cred::read(task, |cred| {
+        cred.ids.uid == 0 && cred.user_ns.as_ref().is_none_or(|ns| ns.is_initial())
+    });
+    [
+        if is_root { i64::MAX } else { limit(RLIMIT_NPROC) },
+        limit(RLIMIT_SIGPENDING),
+    ]
 }
 
-/// One task joined (`inc`) or left `uid`. Called with the lock on that task's
-/// credential held; the ucount shard lock nests inside it and is never held
-/// while taking a credential lock.
-pub(crate) fn nproc_ucount_adjust(uid: u32, inc: bool) {
-    let mut counts = nproc_ucount_shard(uid).lock();
-    if inc {
-        *counts.entry(uid).or_insert(0) += 1;
-    } else if let Some(count) = counts.get_mut(&uid) {
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(&uid);
-        }
-    }
-}
-
-/// Live tasks whose REAL uid is `uid`.
-fn nproc_count_for_uid(uid: u32) -> u64 {
-    nproc_ucount_shard(uid).lock().get(&uid).copied().unwrap_or(0)
-}
-
+/// Live tasks whose real uid is `uid`, in the initial user namespace. Zombies
+/// count until `release_task`; tasks with the credential that init booted with
+/// do not. `crate::cred` keeps the count where it replaces or lets go of a
+/// credential.
 #[doc(hidden)]
 pub(crate) fn __test_nproc_count(uid: u32) -> u64 {
-    nproc_count_for_uid(uid)
+    crate::ucounts::Ucounts::of(0, uid, None).get(crate::ucounts::Counted::Tasks) as u64
 }
 
-/// Whether `uid` is at or over its RLIMIT_NPROC, as
-/// `is_rlimit_overlimit` measures it for a task that is about to be added.
+/// Whether `task`'s user is over `task`'s RLIMIT_NPROC with `extra` more tasks, as
+/// `is_rlimit_overlimit` measures it.
 ///
 /// Linux increments the new task's ucount in `copy_creds` BEFORE testing
 /// `val > max`, so the count under test includes the task being created:
 /// a limit of N permits N tasks and the (N+1)-th attempt is the one that
 /// fails.
-fn nproc_over_limit(task: u64, uid: u32, extra: u64) -> bool {
-    let Some(limits) = read_rlimit(task, RLIMIT_NPROC) else {
-        return false;
-    };
-    if limits.cur == RLIM_INFINITY {
-        return false;
-    }
-    nproc_count_for_uid(uid).saturating_add(extra) > limits.cur
+fn nproc_over_limit(task: u64, extra: i64) -> bool {
+    let limit = read_rlimit(task, RLIMIT_NPROC).map_or(RLIM_INFINITY, |limit| limit.cur);
+    crate::cred::read(task, |cred| {
+        (cred.ucounts).is_over(crate::ucounts::Counted::Tasks, limit, extra)
+    })
 }
 
 /// `kernel/fork.c::copy_process`:
@@ -19788,7 +20125,7 @@ pub(crate) fn nproc_fork_would_exceed(task: u64) -> bool {
     if uid == 0 {
         return false;
     }
-    if !nproc_over_limit(task, uid, 1) {
+    if !nproc_over_limit(task, 1) {
         return false;
     }
     !capable(CAP_SYS_RESOURCE) && !capable(CAP_SYS_ADMIN)
@@ -19812,7 +20149,7 @@ static NPROC_EXCEEDED: narf_lib::sync::IrqSafeSpinLock<Option<alloc::collections
 /// the return value.
 pub(crate) fn flag_nproc_exceeded(task: u64) {
     let uid = read_uidgid(task).uid;
-    let exceeded = uid != 0 && nproc_over_limit(task, uid, 0);
+    let exceeded = uid != 0 && nproc_over_limit(task, 0);
     let mut g = NPROC_EXCEEDED.lock();
     let set = g.get_or_insert_with(alloc::collections::BTreeSet::new);
     if exceeded {
@@ -19838,7 +20175,7 @@ pub(crate) fn nproc_exceeded_blocks_exec(task: u64) -> bool {
         return false;
     }
     let uid = read_uidgid(task).uid;
-    if uid != 0 && nproc_over_limit(task, uid, 0) {
+    if uid != 0 && nproc_over_limit(task, 0) {
         return true;
     }
     if let Some(set) = NPROC_EXCEEDED.lock().as_mut() {
@@ -19874,11 +20211,17 @@ struct PrlimitTarget {
     owner: Option<alloc::sync::Arc<crate::task::Task>>,
 }
 
-fn current_mlock_authority() -> MlockAuthority {
-    let task = current_task_id();
-    let limit_bytes = read_rlimit(task, RLIMIT_MEMLOCK)
+/// `rlimit(RLIMIT_MEMLOCK)` of the calling task, in bytes: the soft limit the
+/// mlock paths and perf's ring-buffer accounting (`perf_mmap_calc_limits`)
+/// compare with.
+pub(crate) fn current_memlock_limit_bytes() -> u64 {
+    read_rlimit(current_task_id(), RLIMIT_MEMLOCK)
         .map(|limit| limit.cur)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn current_mlock_authority() -> MlockAuthority {
+    let limit_bytes = current_memlock_limit_bytes();
     // `capable(CAP_IPC_LOCK)` is exactly Linux `mm/mlock.c::can_do_mlock`'s
     // authority test and the bypass that lets a privileged task lock past
     // `RLIMIT_MEMLOCK`. The cap table is now trustworthy for this: `cap_capset`
@@ -20095,7 +20438,6 @@ const TASK_COMM_LEN: usize = 16;
 #[derive(Copy, Clone)]
 struct PrctlState {
     name: [u8; TASK_COMM_LEN],
-    dumpable: bool,
     no_new_privs: bool,
     /// PR_SET_PDEATHSIG: signal delivered to THIS task when its parent
     /// dies (0 = none). Not inherited by fork children — PRCTL_TABLE
@@ -20123,7 +20465,6 @@ impl Default for PrctlState {
     fn default() -> Self {
         Self {
             name: [0; TASK_COMM_LEN],
-            dumpable: true, // Linux default
             no_new_privs: false,
             pdeathsig: 0,
             child_subreaper: false,
@@ -20174,8 +20515,6 @@ pub(crate) fn task_set_no_new_privs(task: u64) {
 ///   workers would otherwise hand them the right to gain privilege again.
 /// - `securebits` is part of `struct cred`, which `copy_creds` copies (or
 ///   shares, for CLONE_THREAD).
-/// - dumpable is an `mm->flags` bit: `mm_init` copies the parent's
-///   (`mmf_init_flags(current->mm->flags)`), and a CLONE_VM child shares it.
 ///
 /// Not inherited: `pdeath_signal` (`p->pdeath_signal = 0`) and the
 /// `is_child_subreaper` bit of a new `signal_struct`; the name travels with
@@ -20185,7 +20524,7 @@ pub(crate) fn prctl_fork(parent: u64, child: u64) {
     // write. The table is a single global lock; the old `read_prctl` +
     // `modify_prctl` pair took it twice for one copy. The table-
     // uninitialised no-op (`modify_prctl`'s `None` guard) is preserved,
-    // and exactly the same three fields are copied — `name` travels with
+    // and exactly the same fields are copied — `name` travels with
     // `proc_identity_fork`, `pdeathsig` / `child_subreaper` are not
     // inherited, per the doc comment above.
     let mut g = PRCTL_TABLE.lock();
@@ -20196,14 +20535,13 @@ pub(crate) fn prctl_fork(parent: u64, child: u64) {
     let entry = m.entry(child).or_default();
     entry.no_new_privs = p.no_new_privs;
     entry.securebits = p.securebits;
-    entry.dumpable = p.dumpable;
 }
 
-/// `prctl_fork` copies exactly the three inherited fields — no_new_privs,
-/// securebits, dumpable — and NOT the name (which travels with
-/// `proc_identity_fork`), the parent-death signal, or the subreaper bit.
+/// `prctl_fork` copies exactly the two inherited fields — no_new_privs and
+/// securebits — and NOT the name (which travels with `proc_identity_fork`),
+/// the parent-death signal, or the subreaper bit.
 #[cfg(feature = "kernel-test")]
-fn smoke_prctl_fork_inherits_three_fields() -> narf_kernel_test::TestResult {
+fn smoke_prctl_fork_inherits_two_fields() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
 
     const PARENT: u64 = 0x9a00;
@@ -20213,16 +20551,15 @@ fn smoke_prctl_fork_inherits_three_fields() -> narf_kernel_test::TestResult {
     modify_prctl(PARENT, |s| {
         s.no_new_privs = true;
         s.securebits = 0b101;
-        s.dumpable = false;
         s.pdeathsig = 17;
         s.child_subreaper = true;
         s.name = *b"parent-name\0\0\0\0\0";
     });
     prctl_fork(PARENT, CHILD);
     let child = read_prctl(CHILD);
-    if !child.no_new_privs || child.securebits != 0b101 || child.dumpable {
+    if !child.no_new_privs || child.securebits != 0b101 {
         __test_prctl_reset();
-        return TestResult::Fail("fork did not inherit the three prctl fields");
+        return TestResult::Fail("fork did not inherit the two prctl fields");
     }
     if child.pdeathsig != 0 || child.child_subreaper || child.name != [0; TASK_COMM_LEN] {
         __test_prctl_reset();
@@ -20232,7 +20569,7 @@ fn smoke_prctl_fork_inherits_three_fields() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 #[cfg(feature = "kernel-test")]
-narf_kernel_test::kernel_test_in!("userspace", smoke_prctl_fork_inherits_three_fields);
+narf_kernel_test::kernel_test_in!("userspace", smoke_prctl_fork_inherits_two_fields);
 
 fn modify_prctl<F: FnOnce(&mut PrctlState)>(task: u64, f: F) -> bool {
     let mut g = PRCTL_TABLE.lock();
@@ -20504,9 +20841,8 @@ pub(crate) const CLK_TCK_HZ: u64 = 100;
 //
 // Linux's `struct rusage` is 16 fields after the leading two
 // timevals (each timeval is two i64s on x86_64), totaling 18 i64s
-// = 144 bytes. `write_rusage` fills ru_utime/ru_stime from the exact
-// CPU-time accounting and ru_maxrss, and zeroes the rest. The two-field
-// timeval layout matches what glibc's <sys/time.h> exposes.
+// = 144 bytes (`write_rusage`). The two-field timeval layout matches what
+// glibc's <sys/time.h> exposes.
 
 const RUSAGE_TIMEVAL_FIELDS: usize = 4; // ru_utime + ru_stime
 const RUSAGE_TAIL_FIELDS: usize = 14; // ru_maxrss .. ru_nivcsw

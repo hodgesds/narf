@@ -26,7 +26,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
 
 use crate::pid_idr::PidIdr;
 
@@ -79,6 +79,14 @@ pub struct PidNamespace {
     /// with EMPTY maps and mints inner ids from a watermark, which is the
     /// opposite of what the initial namespace does.
     identity: bool,
+    /// No pid is given out any more, for init is exiting: the opposite of
+    /// Linux's `PIDNS_ADDING`.
+    closed: AtomicBool,
+    /// The signal that init is to be seen to die of, after a reboot(2) in the
+    /// namespace (`pid_ns->reboot`). 0 if there was none.
+    pub(crate) reboot: AtomicU32,
+    /// Wakes init, which waits in `zap_pid_ns_processes` for the others to go.
+    zap_waker: IrqSafeSpinLock<Option<core::task::Waker>>,
 }
 
 impl Drop for PidNamespace {
@@ -119,6 +127,9 @@ impl PidNamespace {
             outer_to_inner: IrqSafeSpinLock::new(BTreeMap::new()),
             owner: IrqSafeSpinLock::new(owner),
             parent,
+            closed: AtomicBool::new(false),
+            reboot: AtomicU32::new(0),
+            zap_waker: IrqSafeSpinLock::new(None),
         });
         register(&ns, owner_id);
         ns
@@ -228,7 +239,8 @@ impl PidNamespace {
         // precedence: once the namespace's init has exited (Linux
         // `disable_pid_allocation`) the allocation is undone and the answer
         // is ENOMEM.
-        if self.had_pids.load(Ordering::Relaxed) && !init_alive {
+        let init_gone = self.had_pids.load(Ordering::Relaxed) && !init_alive;
+        if init_gone || self.closed.load(Ordering::Relaxed) {
             self.idr.lock().remove(inner);
             return Err(ENOMEM as u64);
         }
@@ -312,8 +324,54 @@ impl PidNamespace {
 
     /// Release `outer` from this namespace and every ancestor.
     pub fn release_outer(&self, outer: u64) {
-        let _allocation = PID_NS_ALLOC.lock();
-        self.release_chain_locked(outer);
+        {
+            let _allocation = PID_NS_ALLOC.lock();
+            self.release_chain_locked(outer);
+        }
+        self.wake_zapper();
+        let mut cursor = self.parent.as_ref();
+        while let Some(ns) = cursor {
+            ns.wake_zapper();
+            cursor = ns.parent.as_ref();
+        }
+    }
+
+    /// `free_pid`: "When all that is left in the pid namespace is the reaper wake
+    /// up the reaper." It may be two threads: the leader and the last one.
+    fn wake_zapper(&self) {
+        if !self.closed.load(Ordering::Acquire) || self.live_count() > 2 {
+            return;
+        }
+        let waker = self.zap_waker.lock().clone();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// `disable_pid_allocation`, and the pids that are there.
+    pub(crate) fn close(&self) -> Vec<u64> {
+        {
+            let _allocation = PID_NS_ALLOC.lock();
+            self.closed.store(true, Ordering::Relaxed);
+        }
+        // Pairs with the one in `PreparedPidClone::is_closed`.
+        fence(Ordering::SeqCst);
+        self.outer_to_inner.lock().keys().copied().collect()
+    }
+
+    /// Sleep until no pid is left but those in `own`. At once if there is no stack
+    /// to sleep on, as in tests.
+    pub(crate) fn wait_for_others(&self, own: [u64; 2]) {
+        let alone = || {
+            self.outer_to_inner
+                .lock()
+                .keys()
+                .all(|pid| own.contains(pid))
+        };
+        crate::user_task::own_stack_wait(false, alone, |waker| {
+            *self.zap_waker.lock() = Some(waker.clone());
+        });
+        drop(self.zap_waker.lock().take());
     }
 
     /// Number of currently-bound tasks in this namespace.
@@ -372,6 +430,9 @@ pub fn initial_pid_ns() -> &'static Arc<PidNamespace> {
             outer_to_inner: IrqSafeSpinLock::new(BTreeMap::new()),
             owner: IrqSafeSpinLock::new(None),
             parent: None,
+            closed: AtomicBool::new(false),
+            reboot: AtomicU32::new(0),
+            zap_waker: IrqSafeSpinLock::new(None),
         });
         register(&ns, 0);
         ns
@@ -464,13 +525,33 @@ impl PreparedPidClone {
     pub fn install(&self, child_task: u64) {
         if let Some(active) = &self.active {
             set_ns(child_task, active.clone());
+            if self.child_inner == crate::handlers::INIT_PID {
+                // The `is_child_reaper` case of `copy_process`.
+                crate::handlers::set_signal_unkillable(child_task, true);
+            }
         }
     }
 
+    /// The init of one of the namespaces began to exit while the child was made.
+    /// The SIGKILL for everybody may have missed it, so it needs its own. To be
+    /// asked once the child can be found by its pid.
+    pub(crate) fn is_closed(&self) -> bool {
+        // Either this sees the namespace closed, or init sees the child.
+        fence(Ordering::SeqCst);
+        self.bound
+            .iter()
+            .any(|ns| ns.closed.load(Ordering::Relaxed))
+    }
+
     pub fn rollback(self) {
-        let _allocation = PID_NS_ALLOC.lock();
-        for ns in self.bound.iter().rev() {
-            ns.release_outer_local_locked(self.outer);
+        {
+            let _allocation = PID_NS_ALLOC.lock();
+            for ns in self.bound.iter().rev() {
+                ns.release_outer_local_locked(self.outer);
+            }
+        }
+        for ns in &self.bound {
+            ns.wake_zapper();
         }
         crate::release_pid(crate::ProcessId(self.outer));
     }

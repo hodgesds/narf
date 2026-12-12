@@ -239,6 +239,11 @@ pub struct ProcTaskInfo {
     /// stressor parses it after every mlock (`stress_mlock_pages`), and
     /// real allocators read it to verify a lock took effect.
     pub locked_bytes: u64,
+    /// Linux `mm->pinned_vm` — the status `VmPin:` line: memory pinned for
+    /// the mm past what its user may lock. Perf ring buffers beyond
+    /// `kernel.perf_event_mlock_kb` are charged here
+    /// (`kernel/events/core.c::perf_mmap_account`).
+    pub pinned_bytes: u64,
     pub data_bytes: u64,
     pub stack_bytes: u64,
     /// Parent visible pid (0 = unknown/orphan).
@@ -265,6 +270,7 @@ pub struct ProcTaskInfo {
     /// (`signal_struct::cutime`/`cstime`, the same for every thread).
     pub cutime_ticks: u64,
     pub cstime_ticks: u64,
+    pub faults: ProcFaults,
     /// Creation time in USER_HZ ticks since boot — stat field 22; `ps`
     /// composes it with /proc/stat's btime for wall start times.
     pub starttime_ticks: u64,
@@ -447,6 +453,13 @@ pub struct ProcVma {
     pub resident_pages: u64,
     /// Hardware translation leaf size.
     pub kernel_page_kb: u64,
+    /// The driver's `vm_flags` for the VMA (`FileOps::mmap_vm_flags`, a
+    /// private PFN mapping's): smaps' `pf`, `io`, `dc`, `de` and `dd`.
+    pub vm_flags: crate::MmapVmFlags,
+    /// The `madvise` flags NARF keeps for the VMA: `VM_SEQ_READ` (bit 0),
+    /// `VM_RAND_READ` (1), `VM_HUGEPAGE` (2), `VM_NOHUGEPAGE` (3); smaps'
+    /// `sr`, `rr`, `hg` and `nh`.
+    pub advice: u8,
 }
 
 type CurrentPidFn = fn() -> u64;
@@ -668,6 +681,33 @@ pub(crate) fn task_info(pid: u64, query: TaskInfoQuery) -> Option<ProcTaskInfo> 
     f(pid, query)
 }
 
+/// `se.avg` of [`ProcSchedSnapshot`]: what the task did lately. Each average is
+/// its sum over `divider`, and that of the load is also weighted.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProcLoad {
+    pub load_sum: u32,
+    pub runnable_sum: u32,
+    pub util_sum: u32,
+    pub divider: u32,
+    pub last_update_ns: u64,
+    pub util_est: u32,
+}
+
+/// What NUMA balancing knows of the task.
+#[derive(Debug, Default, Clone)]
+pub struct ProcNuma {
+    /// `mm->numa_scan_seq`, if the task has an address space.
+    pub scan_seq: Option<u64>,
+    pub pages_migrated: u64,
+    pub preferred_node: Option<usize>,
+    pub total_faults: u64,
+    /// 0 for none.
+    pub group: u64,
+    /// Shared and private faults on each node: the task's, and its group's.
+    pub faults: Vec<[u64; 2]>,
+    pub group_faults: Vec<[u64; 2]>,
+}
+
 // ── Extended + writable per-pid hook types ──────────────────────
 
 type FdSnapshotFn = fn(u64, u32) -> Option<ProcFdSnapshot>;
@@ -710,6 +750,8 @@ pub struct ProcSchedSnapshot {
     /// `task_node()`, and how many nodes there are.
     pub node: usize,
     pub nodes: usize,
+    pub load: ProcLoad,
+    pub numa: ProcNuma,
     /// `sched_info.run_delay` — time runnable but waiting for a CPU, ns
     /// (`/proc/<pid>/schedstat`'s second field).
     pub wait_ns: u64,
@@ -770,6 +812,7 @@ pub struct ThreadStat {
     pub comm: String,
     pub utime_ticks: u64,
     pub stime_ticks: u64,
+    pub faults: ProcFaults,
     /// `fs/proc/array.c::task_state_array` letter for THIS thread. A stop is
     /// per-thread in Linux — a ptrace-stop above all, since a tracer stops one
     /// tid at a time — so a per-thread `stat` that borrowed the process's
@@ -789,6 +832,17 @@ pub struct ThreadStat {
     pub priority: ProcPriority,
 }
 type ThreadStatFn = fn(u64) -> Option<ThreadStat>;
+
+/// Page faults, by whether a page had to be read for them: of the process or
+/// the thread, as with the CPU times, and of reaped children. Stat fields 10
+/// to 13.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcFaults {
+    pub minor: u64,
+    pub children_minor: u64,
+    pub major: u64,
+    pub children_major: u64,
+}
 
 // ── /proc/<pid>/exe + cwd + root path hooks ─────────────────────
 //
@@ -4022,9 +4076,13 @@ fn render_stat(info: &ProcTaskInfo) -> String {
     }
     s.push(' ');
     put_decimal_signed(&mut s, info.tpgid);
-    // flags minflt cminflt majflt cmajflt
-    s.push_str(" 0 0 0 0 0");
+    // flags
+    s.push_str(" 0");
     for value in [
+        info.faults.minor,
+        info.faults.children_minor,
+        info.faults.major,
+        info.faults.children_major,
         info.utime_ticks,
         info.stime_ticks,
         info.cutime_ticks,
@@ -4071,7 +4129,7 @@ fn render_stat_reference(info: &ProcTaskInfo) -> String {
     let rss_pages = info.resident_pages;
     let num_threads = info.num_threads.max(1); // field 20; 0 → 1
     format!(
-        "{} ({}) {} {} {} {} {} {} 0 0 0 0 0 {} {} {} {} {} {} {} 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0\n",
+        "{} ({}) {} {} {} {} {} {} 0 {} {} {} {} {} {} {} {} {} {} {} 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0\n",
         info.pid,
         info.comm,
         info.state,
@@ -4080,6 +4138,10 @@ fn render_stat_reference(info: &ProcTaskInfo) -> String {
         info.session,
         info.tty_nr, // field 7
         info.tpgid,  // field 8
+        info.faults.minor,
+        info.faults.children_minor,
+        info.faults.major,
+        info.faults.children_major,
         info.utime_ticks,
         info.stime_ticks,
         info.cutime_ticks,
@@ -4195,8 +4257,9 @@ fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<Str
     )?;
     // `task_mem`, for a task that has an mm: zombies have none.
     //
-    // LINUX-GAP: `VmPin` is 0. io_uring's registered buffers are what Linux
-    // charges to `mm->pinned_vm`, and NARF charges them to nobody.
+    // `VmPin` is `mm->pinned_vm`: the perf ring buffers mapped past the user's
+    // `perf_event_mlock_kb` allowance. Linux charges io_uring's registered
+    // buffers there too; NARF has no io_uring.
     if info.mm_identity != 0 {
         let anon = info
             .resident_pages
@@ -4208,7 +4271,7 @@ fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<Str
             ("VmPeak", info.peak_vm_bytes.max(info.vm_size_bytes) / 1024),
             ("VmSize", info.vm_size_bytes / 1024),
             ("VmLck", info.locked_bytes / 1024),
-            ("VmPin", 0),
+            ("VmPin", info.pinned_bytes / 1024),
             (
                 "VmHWM",
                 info.peak_resident_pages.max(info.resident_pages) * 4,
@@ -5623,6 +5686,52 @@ fn smoke_smaps_pss_is_sharer_weighted() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs", smoke_smaps_pss_is_sharer_weighted);
 
+/// `show_smap_vma_flags` for a perf ring, a `VM_IO | VM_PFNMAP` mapping that
+/// `perf_mmap` makes `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP`: the flags
+/// print in the order of their bits, with `madvise`'s among them, and
+/// `clear_refs` (which skips a `VM_PFNMAP` VMA) leaves it soft-dirty.
+fn smoke_smaps_vm_flags_of_a_pfn_mapping() -> TestResult {
+    use narf_memory::RegionPerms;
+    let vma = ProcVma {
+        start: 0x1000,
+        end: 0x3000,
+        readable: true,
+        writable: true,
+        shared: true,
+        kernel_page_kb: 4,
+        vm_flags: crate::MmapVmFlags {
+            dont_copy: true,
+            dont_dump: true,
+            dont_expand: true,
+            no_split: true,
+            io: true,
+            pfn_map: true,
+        },
+        advice: 0b0101, // VM_SEQ_READ | VM_HUGEPAGE
+        ..ProcVma::default()
+    };
+    let smap = task_mmu::Smap {
+        vma: &vma,
+        perms: RegionPerms::READ
+            | RegionPerms::WRITE
+            | RegionPerms::SHARED
+            | RegionPerms::LOCK_EXEMPT
+            | RegionPerms::SOFT_CLEAN,
+        stats: narf_memory::MemSizeStats::default(),
+    };
+    let body = task_mmu::render_smaps(&[smap]);
+    let expected = if cfg!(target_arch = "x86_64") {
+        "VmFlags: rd wr sh mr mw me ms pf io sr dc de dd sd hg "
+    } else {
+        "VmFlags: rd wr sh mr mw me ms pf io sr dc de dd hg "
+    };
+    if body.lines().last() != Some(expected) {
+        return TestResult::Fail("smaps does not show a PFN mapping's flags as Linux does");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs", smoke_smaps_vm_flags_of_a_pfn_mapping);
+
 /// /proc/[pid]/stat now renders 52 real fields — ppid/pgrp/session
 /// (4-6), utime (14), starttime (22), vsize/rss (23-24) — instead of
 /// the pid/comm/state-plus-zeros stub. `ps`/`top` compose starttime
@@ -5653,6 +5762,7 @@ fn smoke_pid_stat_real_fields() -> TestResult {
             numa_node_pages: [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             resident_pages: 2,
             kernel_page_kb: 4,
+            ..ProcVma::default()
         }],
         vm_size_bytes: 8192,
         locked_bytes: 0,
@@ -5672,6 +5782,12 @@ fn smoke_pid_stat_real_fields() -> TestResult {
         stime_ticks: 9,
         cutime_ticks: 11,
         cstime_ticks: 13,
+        faults: ProcFaults {
+            minor: 14,
+            children_minor: 15,
+            major: 16,
+            children_major: 17,
+        },
         starttime_ticks: 6,
         uid: 0,
         gid: 0,
@@ -5720,6 +5836,9 @@ fn smoke_pid_stat_real_fields() -> TestResult {
     }
     if f[13] != "5" || f[14] != "9" {
         return TestResult::Fail("utime/stime must land in fields 14-15");
+    }
+    if f[9..13] != ["14", "15", "16", "17"] {
+        return TestResult::Fail("the fault counts must land in fields 10-13");
     }
     if f[15] != "11" || f[16] != "13" {
         return TestResult::Fail("cutime/cstime must land in fields 16-17");
@@ -5920,6 +6039,12 @@ fn smoke_pid_stat_fast_render_matches_reference() -> TestResult {
         info.stime_ticks = 9;
         info.cutime_ticks = 10;
         info.cstime_ticks = 99_999;
+        info.faults = ProcFaults {
+            minor: i * 1_000_003,
+            children_minor: 21,
+            major: u64::MAX - i,
+            children_major: i,
+        };
         info.num_threads = i; // 0 renders as 1
         info.starttime_ticks = 1_000_000_007;
         info.vm_size_bytes = 1 << (i * 9);
@@ -6002,7 +6127,8 @@ fn smoke_pid_status_has_uid_gid_ppid_lines() -> TestResult {
 kernel_test_in!("filesystem/procfs", smoke_pid_status_has_uid_gid_ppid_lines);
 
 /// Status memory fields use VMA extents/residency, never absolute virtual
-/// addresses such as brk_top or stack_top.
+/// addresses such as brk_top or stack_top. `VmPin` is the mm's pinned memory
+/// (`mm->pinned_vm`), not a constant.
 fn smoke_pid_status_memory_fields_use_vma_sizes() -> TestResult {
     let mut info = sample_info();
     info.brk_top = 0x7fff_ffff_0000;
@@ -6028,6 +6154,7 @@ fn smoke_pid_status_memory_fields_use_vma_sizes() -> TestResult {
     info.vm_size_bytes = 32 * 1024;
     info.resident_pages = 3;
     info.locked_bytes = 8 * 1024;
+    info.pinned_bytes = 12 * 1024;
     info.data_bytes = 16 * 1024;
     info.stack_bytes = 16 * 1024;
     info.shared_resident_pages = 2;
@@ -6044,6 +6171,7 @@ fn smoke_pid_status_memory_fields_use_vma_sizes() -> TestResult {
         "VmPeak:\t      40 kB",
         "VmSize:\t      32 kB",
         "VmLck:\t       8 kB",
+        "VmPin:\t      12 kB",
         "VmHWM:\t      16 kB",
         "VmRSS:\t      12 kB",
         "RssAnon:\t       4 kB",

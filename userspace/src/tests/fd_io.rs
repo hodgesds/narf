@@ -1904,18 +1904,17 @@ fn smoke_userspace_getrusage_writes_18_i64s() -> TestResult {
     if !matches!(ctx.ret, Some(r) if r.status == SyscallReturn::OK && r.value == 0) {
         return TestResult::Fail("getrusage did not return OK");
     }
-    // ru_utime (0-1), ru_stime (2-3, real since the kernel-time
-    // bracket landed), and ru_maxrss (4) may all be non-zero now;
-    // the 13 tail fields stay zero.
+    // Linux has no values for ru_ixrss, ru_idrss, ru_isrss (5-7), ru_nswap
+    // (10), ru_msgsnd, ru_msgrcv and ru_nsignals (13-15).
     if buf[0] < 0 || buf[1] < 0 {
         return TestResult::Fail("ru_utime negative");
     }
     if buf[2] < 0 || buf[3] < 0 || buf[4] < 0 {
         return TestResult::Fail("ru_stime/ru_maxrss negative");
     }
-    for &field in &buf[5..18] {
-        if field != 0 {
-            return TestResult::Fail("tail field of rusage was not zero");
+    for field in [5, 6, 7, 10, 13, 14, 15] {
+        if buf[field] != 0 {
+            return TestResult::Fail("a field of rusage without a value was not zero");
         }
     }
 

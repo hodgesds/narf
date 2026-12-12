@@ -21,6 +21,7 @@ pub mod cpu;
 pub mod cpu_validate;
 pub mod cpuid;
 pub mod cr;
+pub mod debugreg;
 pub mod errata;
 pub mod fred;
 pub mod hfi;

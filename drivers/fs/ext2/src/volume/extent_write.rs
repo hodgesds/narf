@@ -463,7 +463,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if entries.len() <= usize::from(leaf_max) {
             let len = path[leaf_i].bytes.len();
             path[leaf_i].bytes = leaf_node(len, leaf_max, &entries);
-            inode.blocks = inode.blocks.saturating_add(fresh_count * spb);
+            inode.blocks = inode.blocks.saturating_add(u64::from(fresh_count * spb));
             if leaf_i == 0 {
                 store_root(inode, &path[0].bytes);
                 return Ok(());
@@ -539,10 +539,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 }],
             );
             store_root(inode, &root);
-            inode.blocks = inode.blocks.saturating_add(spb);
+            inode.blocks = inode.blocks.saturating_add(u64::from(spb));
             if leaf_i == 0 {
                 // The caller's inode write commits.
-                inode.blocks = inode.blocks.saturating_add(fresh_count * spb);
+                inode.blocks = inode.blocks.saturating_add(u64::from(fresh_count * spb));
                 return Ok(());
             }
             // A deeper copy of the same tree: commit it on its own.
@@ -632,7 +632,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         inode.blocks = inode
             .blocks
-            .saturating_add((blocks.len() as u32 + fresh_count) * spb);
+            .saturating_add(u64::from((blocks.len() as u32 + fresh_count) * spb));
         let commit_block = path[at].block;
         let result = async {
             self.write_path_node(inode_no, inode, &mut path[at]).await?;

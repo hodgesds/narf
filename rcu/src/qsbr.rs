@@ -1020,6 +1020,34 @@ pub fn deferred_len_this_cpu() -> usize {
     })
 }
 
+/// The oldest epoch among the objects waiting on this CPU, or `None` when
+/// none is.
+///
+/// After a grace period every object retired before it must be gone. How
+/// many wait says nothing about that: an interrupt, or a destructor the wait
+/// itself ran (`run_offloaded_reclaim` runs other CPUs' too), may retire
+/// more on this CPU meanwhile, and those wait for the next grace period,
+/// as `synchronize_rcu` promises no more.
+#[doc(hidden)]
+pub fn __test_oldest_deferred_epoch_this_cpu() -> Option<u64> {
+    let cell = this_cpu();
+    // IRQ-masked: `defer_node` mutates this CPU's bucket from IRQ context.
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: IRQs masked → sole accessor of this CPU's own bucket, and
+        // every node on it is live until a drain detaches it.
+        unsafe {
+            let mut node = (*cell.bucket.get()).head;
+            let mut oldest: Option<u64> = None;
+            while !node.is_null() {
+                let epoch = (*node).epoch;
+                oldest = Some(oldest.map_or(epoch, |old| old.min(epoch)));
+                node = (*node).next;
+            }
+            oldest
+        }
+    })
+}
+
 /// Global epoch at this moment.
 pub fn global_epoch() -> u64 {
     GLOBAL_EPOCH.load(Ordering::Acquire)

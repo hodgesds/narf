@@ -147,8 +147,11 @@ pub struct Inode {
     pub dtime: u32,
     /// POSIX group owner id (`i_gid` plus Linux `l_i_gid_high`).
     pub gid: u32,
-    /// `i_blocks` — count of 512-byte sectors held by the file.
-    pub blocks: u32,
+    /// `i_blocks` — count of 512-byte sectors held by the file. `parse`
+    /// decodes only `i_blocks_lo`; the volume adds `i_blocks_high` and the
+    /// `EXT4_HUGE_FILE_FL` scaling (`ext4_inode_blocks`), which depend on
+    /// the superblock's `huge_file` feature.
+    pub blocks: u64,
     /// `i_links_count` (offset 26). Hard-link refcount.
     pub links_count: u16,
     /// `i_flags` (offset 32). Carries `I_FLAGS_INDEX` for HTREE dirs
@@ -197,7 +200,7 @@ impl Inode {
         let gid = u16::from_le_bytes([buf[24], buf[25]]) as u32
             | ((u16::from_le_bytes([buf[122], buf[123]]) as u32) << 16);
         let links_count = u16::from_le_bytes([buf[26], buf[27]]);
-        let blocks = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]);
+        let blocks = u64::from(u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]));
         let flags = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
         let generation = u32::from_le_bytes([buf[100], buf[101], buf[102], buf[103]]);
         let file_acl = u64::from(u32::from_le_bytes([buf[104], buf[105], buf[106], buf[107]]))
@@ -272,7 +275,7 @@ impl Inode {
             return false;
         }
         let ea_sectors = if self.file_acl != 0 {
-            block_size >> 9
+            u64::from(block_size >> 9)
         } else {
             0
         };
@@ -339,7 +342,9 @@ impl Inode {
         buf[20..24].copy_from_slice(&self.dtime.to_le_bytes());
         buf[24..26].copy_from_slice(&(self.gid as u16).to_le_bytes());
         buf[26..28].copy_from_slice(&self.links_count.to_le_bytes());
-        buf[28..32].copy_from_slice(&self.blocks.to_le_bytes());
+        // `i_blocks_lo` only; the volume's inode write stores the high half
+        // and `EXT4_HUGE_FILE_FL` (`ext4_inode_blocks_set`).
+        buf[28..32].copy_from_slice(&(self.blocks as u32).to_le_bytes());
         buf[32..36].copy_from_slice(&self.flags.to_le_bytes());
         buf[100..104].copy_from_slice(&self.generation.to_le_bytes());
         for i in 0..I_BLOCK_LEN {

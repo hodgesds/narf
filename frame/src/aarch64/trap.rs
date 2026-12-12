@@ -245,6 +245,12 @@ const EC_PC_ALIGN: u64 = 0b10_0010;
 const EC_SP_ALIGN: u64 = 0b10_0110;
 /// `ESR_ELx_EC_BRK64`: an AArch64 `BRK` instruction.
 const EC_BRK64: u64 = 0b11_1100;
+/// `ESR_ELx_EC_BREAKPT_LOW`: a hardware breakpoint, from EL0.
+const EC_BREAKPT_LOW: u64 = 0b11_0000;
+/// `ESR_ELx_EC_SOFTSTP_LOW`: a software step, from EL0.
+const EC_SOFTSTP_LOW: u64 = 0b11_0010;
+/// `ESR_ELx_EC_WATCHPT_LOW`: a watchpoint, from EL0.
+const EC_WATCHPT_LOW: u64 = 0b11_0100;
 /// DFSC/IFSC "alignment fault".
 const FSC_ALIGNMENT: u64 = 0b10_0001;
 
@@ -263,6 +269,12 @@ const FSC_ALIGNMENT: u64 = 0b10_0001;
 /// - UNKNOWN → `do_el0_undef`, BTI → `do_el0_bti`, ILL → `el0_inv` →
 ///   `bad_el0_sync`: SIGILL/ILL_ILLOPC at the PC → vector 6.
 /// - BRK64 → `do_el0_brk64`: SIGTRAP/TRAP_BRKPT at the PC → vector 3.
+/// - SOFTSTP_LOW → `single_step_handler`: SIGTRAP/TRAP_TRACE at the PC →
+///   vector 1.
+/// - BREAKPT_LOW / WATCHPT_LOW → `breakpoint_handler` / `do_watchpoint` and
+///   ptrace's `ptrace_hbptriggered`: SIGTRAP/TRAP_HWBKPT at the PC / FAR →
+///   `narf_userspace::SYNC_HW_BREAKPOINT`. Only a task's ptrace
+///   breakpoints, watchpoints and stepping arm these, all EL0-only.
 const fn el0_signal_route(ec: u64, esr: u64, far: u64, pc: u64, sp: u64) -> Option<(u64, u64)> {
     match ec {
         EC_DATA_ABORT_LOWER_EL | EC_INSTRUCTION_ABORT_LOWER_EL => {
@@ -276,6 +288,9 @@ const fn el0_signal_route(ec: u64, esr: u64, far: u64, pc: u64, sp: u64) -> Opti
         EC_SP_ALIGN => Some((17, sp)),
         EC_UNKNOWN | EC_BTI | EC_ILLEGAL_STATE => Some((6, pc)),
         EC_BRK64 => Some((3, pc)),
+        EC_SOFTSTP_LOW => Some((1, pc)),
+        EC_BREAKPT_LOW => Some((narf_userspace::SYNC_HW_BREAKPOINT, pc)),
+        EC_WATCHPT_LOW => Some((narf_userspace::SYNC_HW_BREAKPOINT, far)),
         _ => None,
     }
 }
@@ -439,9 +454,10 @@ fn dispatch_sync(frame: &mut TrapFrame) {
             }
         }
         el0_far = far;
-    } else if ec == EC_PC_ALIGN {
+    } else if ec == EC_PC_ALIGN || ec == EC_WATCHPT_LOW {
         // SAFETY: FAR_EL1 read at EL1 is always defined; for a PC alignment
-        // fault it holds the misaligned PC (`el0_pc`).
+        // fault it holds the misaligned PC (`el0_pc`), for a watchpoint the
+        // address the access was to.
         el0_far = unsafe { sysreg::read_far_el1() };
     }
 
@@ -464,6 +480,7 @@ fn dispatch_sync(frame: &mut TrapFrame) {
                 let info = narf_userspace::SyncFaultInfo {
                     addr,
                     bus: vector == 14 && el0_bus,
+                    pkey: None,
                 };
                 let mut ctx = Aarch64TrapContext::from_svc(frame);
                 if hook(&mut ctx, vector, info) {
@@ -599,10 +616,7 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
     if is_translation_fault {
         if narf_userspace::handlers::handle_numa_hint_fault(far) {
             // A NUMA hinting fault heals without I/O: a minor fault.
-            narf_lib::perf::note_sw_event(
-                narf_userspace::handlers::current_task_id(),
-                narf_lib::perf::SW_PAGE_FAULTS_MIN,
-            );
+            narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
             return HealOutcome::Healed;
         }
         if let Some(as_arc) = narf_userspace::active_user_as() {
@@ -634,9 +648,9 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
                 .is_ok()
                 {
                     // Stack growth heals without I/O: a minor fault.
-                    narf_lib::perf::note_sw_event(
+                    narf_lib::kstat::account_fault(
                         narf_userspace::handlers::current_task_id(),
-                        narf_lib::perf::SW_PAGE_FAULTS_MIN,
+                        false,
                     );
                     return HealOutcome::Healed;
                 }
@@ -655,9 +669,9 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
                 let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
                 if remap_ok {
                     // A COW split heals without I/O: a minor fault.
-                    narf_lib::perf::note_sw_event(
+                    narf_lib::kstat::account_fault(
                         narf_userspace::handlers::current_task_id(),
-                        narf_lib::perf::SW_PAGE_FAULTS_MIN,
+                        false,
                     );
                     return HealOutcome::Healed;
                 }
@@ -966,6 +980,65 @@ impl<'a> TrapContext for Aarch64TrapContext<'a> {
         // The vector entry saved this task's value alongside its GPRs.
         s.sp = f.sp_el0;
         s.valid = 1;
+        true
+    }
+
+    unsafe fn load_user_state(&mut self, src: *const u8) -> bool {
+        // The PSTATE bits a user frame may carry (Linux `valid_native_regs`
+        // past `SPSR_EL1_AARCH64_RES0_BITS`): NZCV, TCO, DIT, SS, SSBS and
+        // BTYPE. EL0t, AArch64 and D, A, I, F clear are kept whatever the
+        // state says.
+        const USER_PSTATE: u64 = 0xF320_1C00;
+        // A user frame only: a kernel one is not a thread's to change.
+        if (self.frame.spsr & 0xF) != 0 {
+            return false;
+        }
+        // SAFETY: the caller guarantees `src` is a whole, initialised
+        // `UserState` (the trait's contract).
+        let mut state = unsafe { *(src as *const narf_arch::aarch64::user_mode::UserState) };
+        state.spsr &= USER_PSTATE;
+        self.restore_user_state(&state);
+        self.args = SyscallArgs {
+            arg0: state.x[0],
+            arg1: state.x[1],
+            arg2: state.x[2],
+            arg3: state.x[3],
+            arg4: state.x[4],
+            arg5: state.x[5],
+        };
+        true
+    }
+
+    fn user_fp_state(&self, out: &mut narf_userspace::syscall::UserFpBytes) -> bool {
+        // A user frame only: a kernel one holds no thread's FP/SIMD state.
+        if (self.frame.spsr & 0xF) != 0 {
+            return false;
+        }
+        // SAFETY: `user_fp` is an initialised 528-byte `UserFpState`, which
+        // the vector entry saved and the return restores; `out` is as long.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.frame.user_fp.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+            );
+        }
+        true
+    }
+
+    fn set_user_fp_state(&mut self, src: &narf_userspace::syscall::UserFpBytes) -> bool {
+        if (self.frame.spsr & 0xF) != 0 {
+            return false;
+        }
+        // SAFETY: as above; every bit pattern of the Q registers, FPCR and
+        // FPSR is one the return may load (their RES0 bits are ignored).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                self.frame.user_fp.as_mut_ptr(),
+                src.len(),
+            );
+        }
         true
     }
 
@@ -1526,10 +1599,12 @@ fn smoke_aarch64_sa_restart_rewinds_elr() -> TestResult {
         altstack_size: 0,
         restartable_syscall: true,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     // Set SP_EL0 to the scratch buffer top so deliver_signal has a
@@ -1609,10 +1684,12 @@ fn smoke_aarch64_sa_onstack_uses_altstack() -> TestResult {
         altstack_size: altstack.len(),
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 0,
         si_addr: 0,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let prior_sp: u64;
@@ -1678,7 +1755,7 @@ fn smoke_aarch64_el0_exceptions_route_to_linux_signals() -> TestResult {
     const FSC_PERMISSION_L3: u64 = 0b00_1111;
     /// (exception class, ISS fault-status bits, expected route, what).
     type Case = (u64, u64, Option<(u64, u64)>, &'static str);
-    let cases: [Case; 11] = [
+    let cases: [Case; 14] = [
         (
             EC_DATA_ABORT_LOWER_EL,
             FSC_TRANSLATION_L3,
@@ -1714,6 +1791,19 @@ fn smoke_aarch64_el0_exceptions_route_to_linux_signals() -> TestResult {
             "illegal execution state",
         ),
         (EC_BRK64, 0, Some((3, PC)), "BRK"),
+        (EC_SOFTSTP_LOW, 0, Some((1, PC)), "software step"),
+        (
+            EC_BREAKPT_LOW,
+            0,
+            Some((narf_userspace::SYNC_HW_BREAKPOINT, PC)),
+            "breakpoint",
+        ),
+        (
+            EC_WATCHPT_LOW,
+            0,
+            Some((narf_userspace::SYNC_HW_BREAKPOINT, FAR)),
+            "watchpoint",
+        ),
         (EC_SVC_AARCH64, 0, None, "SVC (a syscall, not a fault)"),
     ];
     for (ec, iss, want, _what) in cases {
@@ -1749,10 +1839,12 @@ fn smoke_aarch64_sa_siginfo_sets_three_args() -> TestResult {
         altstack_size: 0,
         restartable_syscall: false,
         prerewound_syscall: false,
+        si_raw: None,
         si_code: 1, // SEGV_MAPERR
         si_addr: 0xDEAD_AAAA,
         si_value: 0,
         si_pid: 0,
+        si_uid: 0,
     };
 
     let prior_sp: u64;

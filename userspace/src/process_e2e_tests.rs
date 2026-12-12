@@ -72,6 +72,9 @@ impl TrapContext for StubCtx {
     fn set_return(&mut self, r: SyscallReturn) {
         self.ret = Some(r);
     }
+    fn pending_return(&self) -> Option<SyscallReturn> {
+        self.ret
+    }
     fn user_rsp(&self) -> u64 {
         0
     }
@@ -2324,9 +2327,10 @@ kernel_test_in!(
 //
 // Directly invokes the `wait_child_check_fn` callback registered by
 // `wait_init` to verify it:
-//   (A) returns 0 when the queue is empty,
+//   (A) returns 0 when the queue is empty and the child lives,
 //   (B) returns the child pid when the queue has a matching entry and
-//       drains it (so a second call returns 0 again).
+//       drains it,
+//   (C) returns -ECHILD when no child is left.
 //
 // Linux ref: kernel/exit.c::wait_consider_task.
 
@@ -2359,13 +2363,13 @@ fn smoke_wave37_wait_child_check_fn_contract() -> TestResult {
         teardown_process_state();
         return TestResult::Fail("check_fn should return child pid after exit");
     }
-    let _ = crate::handlers::finish_wait_child(0, false, 0, r1, 0);
+    let _ = crate::handlers::finish_wait_child(0, false, 0, r1, Default::default());
 
-    // (C) Queue was drained → second call returns 0.
+    // (C) Queue was drained, and no child is left → second call returns -ECHILD.
     let r2 = crate::user_task::call_wait_child_check(PARENT, -1, 0, core::ptr::null_mut());
-    if r2 != 0 {
+    if r2 != -10 {
         teardown_process_state();
-        return TestResult::Fail("check_fn should return 0 after queue was drained");
+        return TestResult::Fail("check_fn should return -ECHILD without a child");
     }
 
     teardown_process_state();
@@ -3560,13 +3564,13 @@ fn smoke_wave61_pid_recycled_after_reap() -> TestResult {
     install_task_id_lookup(lookup_task_shim);
     let r1 =
         crate::user_task::call_wait_child_check(PARENT, c1.raw() as i64, 0, core::ptr::null_mut());
-    let _ = crate::handlers::finish_wait_child(0, false, 0, r1, 0);
+    let _ = crate::handlers::finish_wait_child(0, false, 0, r1, Default::default());
     let r2 =
         crate::user_task::call_wait_child_check(PARENT, c2.raw() as i64, 0, core::ptr::null_mut());
-    let _ = crate::handlers::finish_wait_child(0, false, 0, r2, 0);
+    let _ = crate::handlers::finish_wait_child(0, false, 0, r2, Default::default());
     let r3 =
         crate::user_task::call_wait_child_check(PARENT, c3.raw() as i64, 0, core::ptr::null_mut());
-    let _ = crate::handlers::finish_wait_child(0, false, 0, r3, 0);
+    let _ = crate::handlers::finish_wait_child(0, false, 0, r3, Default::default());
 
     if r1 as u64 != c1.raw() || r2 as u64 != c2.raw() || r3 as u64 != c3.raw() {
         cleanup();
@@ -3618,10 +3622,10 @@ fn smoke_pid_after_reap_is_cyclic_not_lowest_free() -> TestResult {
     install_task_id_lookup(lookup_task_shim);
     let r1 =
         crate::user_task::call_wait_child_check(PARENT, c1.raw() as i64, 0, core::ptr::null_mut());
-    let _ = crate::handlers::finish_wait_child(0, false, 0, r1, 0);
+    let _ = crate::handlers::finish_wait_child(0, false, 0, r1, Default::default());
     let r2 =
         crate::user_task::call_wait_child_check(PARENT, c2.raw() as i64, 0, core::ptr::null_mut());
-    let _ = crate::handlers::finish_wait_child(0, false, 0, r2, 0);
+    let _ = crate::handlers::finish_wait_child(0, false, 0, r2, Default::default());
 
     let next = crate::alloc_pid();
     crate::release_pid(next);
@@ -5171,12 +5175,12 @@ kernel_test_in!("userspace/process", smoke_process_ptrace_e2e);
 // reads orig_rax (the syscall number) at entry and rax (the return
 // value) at exit via GETREGS/GETREGSET/PEEKUSER.
 //
-// This drives the state machine directly (the live musl entry hook needs
-// a real user frame + executor, which the kernel-test harness has not):
-// it verifies the Entry→Exit→None phase transitions, the SIGTRAP|0x80
-// stop signal under PTRACE_O_TRACESYSGOOD, orig_rax pinning at the exit
-// stop, and PEEKUSER/GETREGSET reads. With no executor wired the stop
-// records state and returns instead of parking, so we can assert on it.
+// This drives the hooks directly (the live musl entry hook needs a real
+// user frame + executor, which the kernel-test harness has not): it
+// verifies the entry and exit stops, the SIGTRAP|0x80 stop signal under
+// PTRACE_O_TRACESYSGOOD, -ENOSYS and orig_rax at the entry stop, the
+// result at the exit stop, and PEEKUSER/GETREGSET reads. With no executor
+// wired the stop stays instead of sleeping, so we can assert on it.
 #[cfg(target_arch = "x86_64")]
 fn smoke_process_ptrace_syscall_stop() -> TestResult {
     // Kernel stack buffers stand in for user buffers throughout this test
@@ -5193,22 +5197,6 @@ fn smoke_process_ptrace_syscall_stop() -> TestResult {
     // getpid syscall number on x86_64 Linux ABI (orig_rax at the stops).
     const SYS_GETPID: u64 = 39;
     const SIGTRAP: u32 = 5;
-
-    // A syscall-exit stop runs before the exit asm folds the result into the
-    // saved user frame.  It must therefore save the dispatcher's pending
-    // result, not an old frame value.  This is the own-stack regression that
-    // made traced waitpid(2) return zero while strace itself observed the
-    // correct child PID.
-    if syscall_stop_saved_rax(false, SYS_GETPID, Some(SyscallReturn::ok(PARENT)), Some(0))
-        != Some(PARENT)
-    {
-        return TestResult::Fail("ptrace exit stop saved a stale user-state rax");
-    }
-    if syscall_stop_saved_rax(true, SYS_GETPID, Some(SyscallReturn::ok(PARENT)), Some(0))
-        != Some(SYS_GETPID)
-    {
-        return TestResult::Fail("ptrace entry stop did not preserve the syscall number");
-    }
 
     crate::syscall::__test_clear_global();
     narf_scheduler::__reset_queues_for_test();
@@ -5315,9 +5303,9 @@ fn smoke_process_ptrace_syscall_stop() -> TestResult {
     };
     let mut s1 = arm(0);
     kernel_syscall_entry(Syscall::Ptrace.raw(), &mut s1);
-    if syscall_stop_phase(child_pid) != SyscallStopPhase::Entry {
+    if !__test_trace_syscalls(child_task_raw) || is_task_ptrace_stopped(child_task_raw) {
         cleanup();
-        return TestResult::Fail("PTRACE_SYSCALL did not arm entry phase");
+        return TestResult::Fail("PTRACE_SYSCALL did not resume with syscall stops");
     }
 
     // Simulate the tracee about to execute getpid: rax = SYS_GETPID.
@@ -5327,20 +5315,19 @@ fn smoke_process_ptrace_syscall_stop() -> TestResult {
     });
 
     // Drive the ENTRY stop as the child. No executor is wired, so the stop
-    // records state (stopped=true, orig_rax pinned, phase→Exit) and returns.
+    // stays, for the tracer to look at.
     LOOKUP_TASK.store(child_task_raw, Ordering::Relaxed);
     let mut cctx = StubCtx {
         args: SyscallArgs::default(),
         ret: None,
     };
-    ptrace_syscall_stop(&mut cctx, true, SYS_GETPID);
+    if syscall_entry(&mut cctx, SYS_GETPID, false) != crate::ptrace::Entry::Run(SYS_GETPID) {
+        cleanup();
+        return TestResult::Fail("the entry stop skipped the call");
+    }
     if !is_task_ptrace_stopped(child_task_raw) {
         cleanup();
         return TestResult::Fail("child not ptrace-stopped at syscall entry");
-    }
-    if syscall_stop_phase(child_pid) != SyscallStopPhase::Exit {
-        cleanup();
-        return TestResult::Fail("entry stop did not advance to exit phase");
     }
 
     // Tracer reaps the stop; wstatus WSTOPSIG must be SIGTRAP|0x80.
@@ -5386,55 +5373,54 @@ fn smoke_process_ptrace_syscall_stop() -> TestResult {
         cleanup();
         return TestResult::Fail("orig_rax at entry stop != getpid nr");
     }
+    // `syscall_enter_from_user_mode` has not run the call: rax is -ENOSYS.
+    if regs.rax != (-38i64) as u64 {
+        cleanup();
+        return TestResult::Fail("rax at entry stop is not -ENOSYS");
+    }
 
-    // PEEKUSER of orig_rax (offset 15*8 = 120) must also read the nr.
+    // PEEKUSER of orig_rax (offset 15*8 = 120) must also read the nr, which it
+    // stores at `data` and returns 0.
+    let mut word = 0u64;
     let mut pk = StubCtx {
         args: SyscallArgs {
             arg0: PTRACE_PEEKUSER,
             arg1: child_pid,
             arg2: 15 * 8,
+            arg3: &mut word as *mut u64 as u64,
             ..Default::default()
         },
         ret: None,
     };
     kernel_syscall_entry(Syscall::Ptrace.raw(), &mut pk);
-    if !matches!(pk.ret, Some(r) if r.status == SyscallReturn::OK && r.value == SYS_GETPID) {
+    if !matches!(pk.ret, Some(r) if r.status == SyscallReturn::OK && r.value == 0)
+        || word != SYS_GETPID
+    {
         cleanup();
         return TestResult::Fail("PTRACE_PEEKUSER orig_rax != getpid nr");
     }
 
-    // Resume toward the EXIT stop: PTRACE_SYSCALL re-arms the exit phase.
+    // Resume toward the EXIT stop.
     let mut s2 = arm(0);
     kernel_syscall_entry(Syscall::Ptrace.raw(), &mut s2);
     if is_task_ptrace_stopped(child_task_raw) {
         cleanup();
         return TestResult::Fail("child still stopped after PTRACE_SYSCALL resume");
     }
-    if syscall_stop_phase(child_pid) != SyscallStopPhase::Exit {
-        cleanup();
-        return TestResult::Fail("PTRACE_SYSCALL did not keep exit phase");
-    }
 
-    // Simulate the completed syscall: rax now holds the return value
-    // (getpid → child_pid). Drive the EXIT stop as the child.
+    // The completed syscall: the context holds the return value (getpid →
+    // child_pid), which the saved frame does not have yet. Drive the EXIT stop
+    // as the child.
     let ret_val = child_pid;
-    crate::user_task::with_user_task_ctx(child_task_raw, |uctx| {
-        // SAFETY: single-CPU test; child registered.
-        unsafe { (*uctx.state.get()).rax = ret_val };
-    });
     LOOKUP_TASK.store(child_task_raw, Ordering::Relaxed);
     let mut cctx2 = StubCtx {
         args: SyscallArgs::default(),
-        ret: None,
+        ret: Some(SyscallReturn::ok(ret_val)),
     };
-    ptrace_syscall_stop(&mut cctx2, false, SYS_GETPID);
+    syscall_exit(&mut cctx2, SYS_GETPID, None);
     if !is_task_ptrace_stopped(child_task_raw) {
         cleanup();
         return TestResult::Fail("child not stopped at syscall exit");
-    }
-    if syscall_stop_phase(child_pid) != SyscallStopPhase::None {
-        cleanup();
-        return TestResult::Fail("exit stop did not disarm syscall tracing");
     }
 
     // At the EXIT stop GETREGS must show rax == return value AND orig_rax
@@ -5508,7 +5494,7 @@ fn smoke_process_ptrace_syscall_stop() -> TestResult {
         cleanup();
         return TestResult::Fail("PTRACE_CONT failed");
     }
-    if syscall_stop_phase(child_pid) != SyscallStopPhase::None {
+    if __test_trace_syscalls(child_task_raw) {
         cleanup();
         return TestResult::Fail("PTRACE_CONT did not disarm syscall tracing");
     }
@@ -5651,7 +5637,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         // SAFETY: the child task is not enqueued-running in this stubbed
         // test context, so no other CPU touches its uctx.
         let state = unsafe { &*child_task.uctx.state.get() };
-        crate::coredump::write_coredump(child_task_raw, 11, state);
+        crate::coredump::write_coredump(child_task_raw, 11, state, None);
     }
     {
         let probe = crate::handlers::resolve_cwd_path(PARENT, "core");
@@ -5688,7 +5674,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         // SAFETY: the child task is not enqueued-running in this stubbed
         // test context, so no other CPU touches its uctx.
         let state = unsafe { &*child_task.uctx.state.get() };
-        crate::coredump::write_coredump(child_task_raw, 11, state);
+        crate::coredump::write_coredump(child_task_raw, 11, state, None);
         let restored = narf_filesystem::procfs::sys_kernel::set_core_pattern("core");
         let probe = crate::handlers::resolve_cwd_path(PARENT, "core");
         let wrote = crate::handlers::resolve_parent_dir_async(&probe)
@@ -5976,7 +5962,7 @@ fn smoke_waitid_child_exit_wakes_parked_parent() -> TestResult {
     crate::user_task::register_wait_child_waker(PARENT, wake_probe::waker());
 
     let verdict = (|| {
-        let mut status = 0i32;
+        let mut status = crate::handlers::WaitStatus::default();
         if crate::user_task::call_wait_child_check(PARENT, -1, 0, &mut status) != 0 {
             return Err("precondition: nothing should be reapable before the child exits");
         }
@@ -5993,12 +5979,12 @@ fn smoke_waitid_child_exit_wakes_parked_parent() -> TestResult {
         }
         // The wake is only useful if the re-check now finds the child: a
         // waker that fires onto an empty queue re-parks immediately.
-        let mut status = 0i32;
+        let mut status = crate::handlers::WaitStatus::default();
         let reaped = crate::user_task::call_wait_child_check(PARENT, -1, 0, &mut status);
         if reaped as u64 != CHILD {
             return Err("post-wake re-check did not report the exited child");
         }
-        if status != 5 << 8 {
+        if status.wstatus != 5 << 8 {
             return Err("post-wake re-check reported the wrong wstatus");
         }
         Ok(())

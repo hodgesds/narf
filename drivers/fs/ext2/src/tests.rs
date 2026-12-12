@@ -621,6 +621,7 @@ fn build_ext2_image(file_data: &[u8]) -> Vec<u8> {
     // Root directory inode (#2) sits at index 1 of the table.
     let root_off = itab_off + INODE_SIZE as usize;
     put_u16(&mut img, root_off, 0x4000 | 0o755); // S_IFDIR | 0755
+    put_u16(&mut img, root_off + 26, 2); // i_links_count
     put_u32(&mut img, root_off + 4, BS as u32); // size = 1 block
     put_u32(&mut img, root_off + 28, (BS / 512) as u32); // i_blocks
                                                          // i_block[0] = 9 (data block for the root dir)
@@ -629,6 +630,7 @@ fn build_ext2_image(file_data: &[u8]) -> Vec<u8> {
     // File inode (#12) at index 11.
     let file_off = itab_off + 11 * INODE_SIZE as usize;
     put_u16(&mut img, file_off, 0x8000 | 0o644); // S_IFREG | 0644
+    put_u16(&mut img, file_off + 26, 1); // i_links_count
     put_u32(&mut img, file_off + 4, file_data.len() as u32); // size
     put_u32(
         &mut img,
@@ -1983,6 +1985,7 @@ fn build_ext4_extent_image_sized(file_data: &[u8], inode_size: u16) -> Vec<u8> {
     // Root directory inode (#2) at table index 1 — extent → dir data (blk 9).
     let root_off = itab + inode_size as usize;
     put_u16(&mut img, root_off, 0x4000 | 0o755); // S_IFDIR | 0755
+    put_u16(&mut img, root_off + 26, 2); // i_links_count
     put_u32(&mut img, root_off + 4, BS as u32); // size = 1 block
     put_u32(&mut img, root_off + 28, (BS / 512) as u32); // i_blocks
     write_extent_root(&mut img, root_off, dir_blk as u32, 1, inode_size);
@@ -1990,6 +1993,7 @@ fn build_ext4_extent_image_sized(file_data: &[u8], inode_size: u16) -> Vec<u8> {
     // File inode (#12) at table index 11 — extent → file data (blk 10).
     let file_off = itab + 11 * inode_size as usize;
     put_u16(&mut img, file_off, 0x8000 | 0o644); // S_IFREG | 0644
+    put_u16(&mut img, file_off + 26, 1); // i_links_count
     put_u32(&mut img, file_off + 4, file_data.len() as u32);
     put_u32(
         &mut img,
@@ -2690,6 +2694,157 @@ fn smoke_ext4_metadata_csum_htree_insert_delete_survives_remount() -> TestResult
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_metadata_csum_htree_insert_delete_survives_remount
+);
+
+/// `dx_probe` refuses a root whose `limit` is not `dx_root_limit`
+/// (`ERR_BAD_DX_DIR`), and `ext4_readdir` then lists the directory
+/// linearly. Here the bad root also points at a leaf past the directory:
+/// trusting it would fail the listing, the linear fallback finds every
+/// name, and lookup (linear) still finds them too (#2554).
+fn smoke_ext4_htree_readdir_falls_back_on_a_bad_root_limit() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsInstance, DIR_POS_FIRST};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const BS: usize = 1024;
+    let mut image = match build_ext4_metadata_csum_htree_fixture() {
+        Ok(image) => image,
+        Err(error) => return TestResult::Fail(error),
+    };
+    // The fixture's root is block 9 (logical 0); entry zero's block word
+    // sits at byte 36. Point it at logical 5 (the directory has two
+    // blocks) and give the root a limit one short of `dx_root_limit`,
+    // re-signing it: `dx_probe` calls that a bad index (`ERR_BAD_DX_DIR`).
+    // A limit past `dx_root_limit` leaves no room for the `dx_tail`, which
+    // `ext4_dx_csum_verify` fails as EFSBADCRC instead.
+    let root = 9 * BS;
+    let (sb, generation) = {
+        let device = RamBlockDevice::from_image(512, image.clone());
+        let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(volume)) => volume,
+            _ => return TestResult::Fail("HTREE fixture did not mount"),
+        };
+        match poll_once(volume.read_inode(crate::EXT2_ROOT_INO)) {
+            Some(Ok(inode)) => (volume.superblock, inode.generation),
+            _ => return TestResult::Fail("root inode read failed"),
+        }
+    };
+    let limit = u16::from_le_bytes([image[root + 32], image[root + 33]]);
+    image[root + 32..root + 34].copy_from_slice(&(limit - 1).to_le_bytes());
+    image[root + 36..root + 40].copy_from_slice(&5u32.to_le_bytes());
+    if crate::metadata_csum::write_htree_block_checksum(
+        &sb,
+        crate::EXT2_ROOT_INO,
+        generation,
+        &mut image[root..root + BS],
+    )
+    .is_none()
+    {
+        return TestResult::Fail("no dx_tail checksum for the root");
+    }
+    let device = RamBlockDevice::from_image(512, image);
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("HTREE fixture did not mount"),
+    };
+    let dir = volume.root();
+    let names = match poll_once(dir.readdir_async(DIR_POS_FIRST, 64)) {
+        Some(Ok(entries)) => entries,
+        _ => return TestResult::Fail("a bad dx_root limit must fall back to a linear readdir"),
+    };
+    if !names.iter().any(|entry| entry.name == "data") {
+        return TestResult::Fail("the linear readdir fallback missed a name");
+    }
+    if !matches!(poll_once(dir.lookup_async("data")), Some(Ok(_))) {
+        return TestResult::Fail("lookup must still find names through a bad index");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_htree_readdir_falls_back_on_a_bad_root_limit
+);
+
+/// `ext4_dx_find_entry` falls back to a linear scan only for what
+/// `dx_probe` calls a bad index (`ERR_BAD_DX_DIR`). A well-formed index
+/// whose leaf lies past `i_size`, or whose root fails its `dx_tail`
+/// checksum, fails the lookup as `ext4_read_dirblock` fails it (#2554).
+fn smoke_ext4_htree_lookup_fails_on_a_bad_index_block() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const BS: usize = 1024;
+    let fixture = match build_ext4_metadata_csum_htree_fixture() {
+        Ok(image) => image,
+        Err(error) => return TestResult::Fail(error),
+    };
+    let root = 9 * BS;
+    let lookup = |image: alloc::vec::Vec<u8>| {
+        let device = RamBlockDevice::from_image(512, image);
+        let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(volume)) => volume,
+            _ => return None,
+        };
+        poll_once(volume.root().lookup_async("data")).map(|r| r.is_ok())
+    };
+    if lookup(fixture.clone()) != Some(true) {
+        return TestResult::Fail("the intact HTREE fixture must find its name");
+    }
+    // Every index entry points at logical block 5; the directory has two.
+    let mut past_size = fixture.clone();
+    let count = usize::from(u16::from_le_bytes([
+        past_size[root + 34],
+        past_size[root + 35],
+    ]));
+    for i in 0..count {
+        let at = root + 36 + 8 * i;
+        past_size[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+    }
+    let limit = usize::from(u16::from_le_bytes([
+        past_size[root + 32],
+        past_size[root + 33],
+    ]));
+    let tail = root + 32 + 8 * limit + 4;
+    // Keep the root's checksum good so only the leaf block is wrong.
+    {
+        let device = RamBlockDevice::from_image(512, fixture.clone());
+        let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(volume)) => volume,
+            _ => return TestResult::Fail("HTREE fixture did not mount"),
+        };
+        let dir = match poll_once(volume.read_inode(crate::EXT2_ROOT_INO)) {
+            Some(Ok(inode)) => inode,
+            _ => return TestResult::Fail("root inode read failed"),
+        };
+        if crate::metadata_csum::write_htree_block_checksum(
+            &volume.superblock,
+            crate::EXT2_ROOT_INO,
+            dir.generation,
+            &mut past_size[root..root + BS],
+        )
+        .is_none()
+        {
+            return TestResult::Fail("no dx_tail checksum for the root");
+        }
+    }
+    if lookup(past_size) != Some(false) {
+        return TestResult::Fail("a dx leaf past i_size must fail the lookup");
+    }
+    let mut bad_csum = fixture;
+    bad_csum[tail] ^= 0xff;
+    if lookup(bad_csum) != Some(false) {
+        return TestResult::Fail("a dx root with a bad checksum must fail the lookup");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_htree_lookup_fails_on_a_bad_index_block
 );
 
 /// `ext4_dx_readdir`: an indexed directory is read in hash order from hash
@@ -4850,7 +5005,7 @@ fn smoke_ext2_htree_root_decode() -> TestResult {
     block[DX_ROOT_INFO_OFF + 4] = hash_version::TEA;
     block[DX_ROOT_INFO_OFF + 5] = 8;
     // dx_head: limit, count.
-    block[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&10u16.to_le_bytes());
+    block[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&124u16.to_le_bytes());
     block[DX_ROOT_HEAD_OFF + 2..DX_ROOT_HEAD_OFF + 4].copy_from_slice(&3u16.to_le_bytes());
     // 3 entries: (0, 5), (0xA000_0000, 6), (0xC000_0000, 7).
     block[DX_ROOT_ENTRIES_OFF + 4..DX_ROOT_ENTRIES_OFF + 8].copy_from_slice(&5u32.to_le_bytes());
@@ -4861,14 +5016,14 @@ fn smoke_ext2_htree_root_decode() -> TestResult {
         .copy_from_slice(&0xC000_0000u32.to_le_bytes());
     block[DX_ROOT_ENTRIES_OFF + 20..DX_ROOT_ENTRIES_OFF + 24].copy_from_slice(&7u32.to_le_bytes());
 
-    let root = match DxRoot::parse(&block) {
+    let root = match DxRoot::parse(&block, 124) {
         Some(r) => r,
         None => return TestResult::Fail("DxRoot::parse failed"),
     };
     if root.hash_version != hash_version::TEA {
         return TestResult::Fail("hash_version mismatch");
     }
-    if root.count != 3 || root.limit != 10 {
+    if root.count != 3 || root.limit != 124 {
         return TestResult::Fail("count/limit mismatch");
     }
     if root.indirect_levels != 0 {
@@ -4906,7 +5061,7 @@ fn smoke_ext2_htree_lookup_chooses_correct_bucket() -> TestResult {
     block[21] = b'.';
     block[DX_ROOT_INFO_OFF + 4] = hash_version::TEA;
     block[DX_ROOT_INFO_OFF + 5] = 8;
-    block[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&10u16.to_le_bytes());
+    block[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&124u16.to_le_bytes());
     block[DX_ROOT_HEAD_OFF + 2..DX_ROOT_HEAD_OFF + 4].copy_from_slice(&3u16.to_le_bytes());
     // Sorted entries: (0, 5), (0x4000_0000, 6), (0x8000_0000, 7).
     block[DX_ROOT_ENTRIES_OFF + 4..DX_ROOT_ENTRIES_OFF + 8].copy_from_slice(&5u32.to_le_bytes());
@@ -4918,17 +5073,17 @@ fn smoke_ext2_htree_lookup_chooses_correct_bucket() -> TestResult {
     block[DX_ROOT_ENTRIES_OFF + 20..DX_ROOT_ENTRIES_OFF + 24].copy_from_slice(&7u32.to_le_bytes());
 
     // Target hash 0x3000_0000 → falls in bucket 0 (below 0x4000_0000) → block 5.
-    let e = dx_find_entry_root(&block, 0x3000_0000).unwrap();
+    let e = dx_find_entry_root(&block, 124, 0x3000_0000).unwrap();
     if e.block != 5 {
         return TestResult::Fail("hash 0x3 should land in bucket 0 (block 5)");
     }
     // Target hash 0x4000_0000 — exact match → bucket 1 (block 6).
-    let e = dx_find_entry_root(&block, 0x4000_0000).unwrap();
+    let e = dx_find_entry_root(&block, 124, 0x4000_0000).unwrap();
     if e.block != 6 {
         return TestResult::Fail("hash 0x4 exact should land in bucket 1 (block 6)");
     }
     // Target hash 0x9000_0000 → bucket 2 (block 7).
-    let e = dx_find_entry_root(&block, 0x9000_0000).unwrap();
+    let e = dx_find_entry_root(&block, 124, 0x9000_0000).unwrap();
     if e.block != 7 {
         return TestResult::Fail("hash 0x9 should land in bucket 2 (block 7)");
     }
@@ -5183,9 +5338,9 @@ fn smoke_ext4_dx_root_refuses_what_dx_probe_refuses() -> TestResult {
         b[DX_ROOT_INFO_OFF + 5] = 8;
         b[DX_ROOT_INFO_OFF + 6] = levels;
         b[DX_ROOT_INFO_OFF + 7] = flags;
-        b[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&123u16.to_le_bytes());
+        b[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&124u16.to_le_bytes());
         b[DX_ROOT_HEAD_OFF + 2..DX_ROOT_HEAD_OFF + 4].copy_from_slice(&1u16.to_le_bytes());
-        DxRoot::parse(&b).is_some()
+        DxRoot::parse(&b, 124).is_some()
     };
     for v in [V::LEGACY, V::HALF_MD4, V::TEA] {
         if !root(v, 0, 0) || !root(v, 1, 0) {
@@ -5203,6 +5358,24 @@ fn smoke_ext4_dx_root_refuses_what_dx_probe_refuses() -> TestResult {
     }
     if root(V::TEA, 0, 1) {
         return TestResult::Fail("unused_flags bit 0 is unimplemented in Linux");
+    }
+    // Issue #2554 row H2: the parser itself refuses a `limit` other than
+    // `dx_root_limit` ((1024 - 32) / 8 = 124, or 123 with the dx_tail).
+    if crate::htree::dx_root_limit(1024, false) != 124
+        || crate::htree::dx_root_limit(1024, true) != 123
+    {
+        return TestResult::Fail("dx_root_limit must match Linux");
+    }
+    let mut b = alloc::vec![0u8; 1024];
+    b[DX_ROOT_INFO_OFF + 4] = V::TEA;
+    b[DX_ROOT_INFO_OFF + 5] = 8;
+    b[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&123u16.to_le_bytes());
+    b[DX_ROOT_HEAD_OFF + 2..DX_ROOT_HEAD_OFF + 4].copy_from_slice(&1u16.to_le_bytes());
+    if DxRoot::parse(&b, 124).is_some() {
+        return TestResult::Fail("a root limit other than dx_root_limit must be refused");
+    }
+    if DxRoot::parse(&b, 123).is_none() {
+        return TestResult::Fail("a root limit equal to dx_root_limit must parse");
     }
     TestResult::Pass
 }
@@ -5709,6 +5882,49 @@ fn smoke_ext2_htree_collect_sorted_entries() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_htree_collect_sorted_entries);
 
+/// `dx_make_map` checks every live entry (`ext4_check_dir_entry`) before
+/// hashing its name: a leaf whose last entry claims a 200-byte name in a
+/// 12-byte record at the end of the block is corruption for the split,
+/// never a slice past the block (#2554).
+fn smoke_ext4_htree_split_refuses_name_past_record() -> TestResult {
+    use crate::htree::{collect_sorted_leaf_entries, hash_version, SplitError};
+
+    let bs = 1024usize;
+    let mut block = vec![0u8; bs];
+    // A live entry spanning all but the last 12 bytes.
+    block[0..4].copy_from_slice(&11u32.to_le_bytes());
+    block[4..6].copy_from_slice(&((bs - 12) as u16).to_le_bytes());
+    block[6] = 3;
+    block[7] = 1;
+    block[8..11].copy_from_slice(b"abc");
+    // The last record: rec_len 12, name_len 200.
+    let off = bs - 12;
+    block[off..off + 4].copy_from_slice(&12u32.to_le_bytes());
+    block[off + 4..off + 6].copy_from_slice(&12u16.to_le_bytes());
+    block[off + 6] = 200;
+    block[off + 7] = 1;
+    if !matches!(
+        collect_sorted_leaf_entries(&block, hash_version::TEA, &[0; 4]),
+        Err(SplitError::Corrupt)
+    ) {
+        return TestResult::Fail("a name longer than its record must be Corrupt");
+    }
+    // A misaligned record is the same corruption.
+    block[off + 6] = 2;
+    block[4..6].copy_from_slice(&((bs - 14) as u16).to_le_bytes());
+    if !matches!(
+        collect_sorted_leaf_entries(&block, hash_version::TEA, &[0; 4]),
+        Err(SplitError::Corrupt)
+    ) {
+        return TestResult::Fail("a rec_len that is not a multiple of 4 must be Corrupt");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_htree_split_refuses_name_past_record
+);
+
 // ─────────────────── Synchronous DirOps::lookup / lookup_dir ───────────────
 //
 // ext2 lookups are fundamentally async (inode + directory-block reads), but the
@@ -5731,6 +5947,8 @@ fn build_ext2_image_nested(deep_data: &[u8]) -> Vec<u8> {
     // ── inode 13: "sub" directory (table index 12), data block 11 ──
     let sub_off = itab_off + 12 * INODE_SIZE;
     put_u16(&mut img, sub_off, 0x4000 | 0o755); // S_IFDIR | 0755
+    put_u16(&mut img, sub_off + 26, 2); // i_links_count
+    put_u16(&mut img, itab_off + INODE_SIZE + 26, 3); // root: ., .. and sub's ..
     put_u32(&mut img, sub_off + 4, BS as u32); // size = 1 block
     put_u32(&mut img, sub_off + 28, (BS / 512) as u32); // i_blocks
     put_u32(&mut img, sub_off + 40, 11); // i_block[0] = 11
@@ -5738,6 +5956,7 @@ fn build_ext2_image_nested(deep_data: &[u8]) -> Vec<u8> {
     // ── inode 14: "deep" regular file (table index 13), data block 12 ──
     let deep_off = itab_off + 13 * INODE_SIZE;
     put_u16(&mut img, deep_off, 0x8000 | 0o644); // S_IFREG | 0644
+    put_u16(&mut img, deep_off + 26, 1); // i_links_count
     put_u32(&mut img, deep_off + 4, deep_data.len() as u32);
     put_u32(
         &mut img,
@@ -8861,14 +9080,13 @@ kernel_test_in!(
 );
 
 /// `ext4_inode_blocks` / `ext4_inode_blocks_set`. With huge_file, an inode
-/// whose `i_blocks` uses its high half (`l_i_blocks_high`, byte 116) or
-/// `HUGE_FILE_FL` holds 2 TiB or more, which NARF's 32-bit count cannot
-/// keep: rewriting it is EFBIG and leaves the high half alone. Without
+/// whose `i_blocks` uses its high half (`l_i_blocks_high`, byte 116) keeps
+/// it across a rewrite, since the count is 48 bits (#2553). Without
 /// huge_file Linux never reads those bits, and a write stores them as it
 /// does: zero.
 fn smoke_ext4_inode_blocks_high_half_follows_huge_file() -> TestResult {
     use narf_block::ram::RamBlockDevice;
-    use narf_filesystem::{FsError, FsInstance};
+    use narf_filesystem::FsInstance;
     use narf_lib::id::DomainId;
 
     use crate::volume::Ext2Volume;
@@ -8901,9 +9119,9 @@ fn smoke_ext4_inode_blocks_high_half_follows_huge_file() -> TestResult {
             u16::from_le_bytes([img[DATA_INODE + 116], img[DATA_INODE + 117]])
         };
         if huge_file {
-            if wrote != Some(Err(FsError::FileTooLarge)) || high != 1 {
+            if wrote != Some(Ok(4)) || high != 1 {
                 return TestResult::Fail(
-                    "an inode with a 48-bit i_blocks must refuse a rewrite with EFBIG",
+                    "with huge_file a rewrite must keep the 48-bit i_blocks high half",
                 );
             }
         } else if wrote != Some(Ok(4)) || high != 0 {
@@ -9265,6 +9483,422 @@ fn smoke_ext4_geometry_validator_accepts_valid() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_geometry_validator_accepts_valid
+);
+
+/// Mount `img` and read inode `ino` from it (issue #2553 fixtures).
+fn read_inode_from(img: Vec<u8>, ino: u32) -> Result<super::inode::Inode, &'static str> {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return Err("mount failed"),
+    };
+    match poll_once(volume.read_inode(ino)) {
+        Some(Ok(inode)) => Ok(inode),
+        Some(Err(_)) => Err("read_inode refused the inode"),
+        None => Err("read_inode did not complete"),
+    }
+}
+
+/// Issue #2553 row I1 (`ext4_isize`): `i_size_high` is part of the size
+/// only for regular files. On main a directory with garbage there got a
+/// size near 2^64, and lookup and readdir looped over that many blocks.
+fn smoke_ext4_inode_size_high_counts_only_for_regular_files() -> TestResult {
+    const ITAB: usize = 5 * 1024;
+    let mut img = build_ext2_image(b"hello");
+    put_u32(&mut img, ITAB + 128 + 108, 0xFFFF_FFFF); // root: i_size_high
+    put_u32(&mut img, ITAB + 11 * 128 + 108, 1); // inode 12: i_size_high
+    let root = match read_inode_from(img.clone(), super::EXT2_ROOT_INO) {
+        Ok(inode) => inode,
+        Err(why) => return TestResult::Fail(why),
+    };
+    if root.size != 1024 {
+        return TestResult::Fail("a directory's size must ignore i_size_high");
+    }
+    let file = match read_inode_from(img, 12) {
+        Ok(inode) => inode,
+        Err(why) => return TestResult::Fail(why),
+    };
+    if file.size != (1u64 << 32) + 5 {
+        return TestResult::Fail("a regular file's size must still use i_size_high");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_inode_size_high_counts_only_for_regular_files
+);
+
+/// Issue #2553 rows I2, I4 and I5: inodes `__ext4_iget` refuses as
+/// corrupt are refused by `read_inode` too.
+fn smoke_ext4_corrupt_inode_fields_rejected_like_iget() -> TestResult {
+    const ISIZE: usize = 256;
+    let file_off = 5 * 1024 + 11 * ISIZE;
+    let base = build_ext4_extent_image_sized(b"hello", ISIZE as u16);
+    if read_inode_from(base.clone(), 12).is_err() {
+        return TestResult::Fail("the uncorrupted fixture inode must read");
+    }
+    type Corruption<'a> = (&'static str, &'a dyn Fn(&mut [u8]));
+    let cases: [Corruption<'_>; 4] = [
+        ("an i_size past s_maxbytes must be refused", &|img| {
+            put_u32(img, file_off + 108, 0x1000); // 16 TiB
+        }),
+        (
+            "i_extra_isize past the inode size must be refused",
+            &|img| {
+                put_u16(img, file_off + 128, 132);
+            },
+        ),
+        (
+            "i_extra_isize not a multiple of 4 must be refused",
+            &|img| {
+                put_u16(img, file_off + 128, 30);
+            },
+        ),
+        ("inline data and extents together must be refused", &|img| {
+            put_u32(img, file_off + 32, 0x0008_0000 | 0x1000_0000);
+        }),
+    ];
+    for (why, corrupt) in cases {
+        let mut img = base.clone();
+        corrupt(&mut img);
+        if read_inode_from(img, 12).is_ok() {
+            return TestResult::Fail(why);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_corrupt_inode_fields_rejected_like_iget
+);
+
+/// Mount `img` (1 KiB-block fixtures) for the issue #2553 iget tests.
+fn mount_2553(
+    img: Vec<u8>,
+) -> Result<
+    alloc::sync::Arc<crate::volume::Ext2Volume<narf_block::ram::RamBlockDevice>>,
+    &'static str,
+> {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, img);
+    match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => Ok(v),
+        _ => Err("mount failed"),
+    }
+}
+
+/// Issue #2553 row I3: `__ext4_iget` refuses an inode with no links that
+/// nothing holds open (ESTALE, which `ext4_lookup` reports as
+/// EFSCORRUPTED), but orphan recovery still reads it.
+fn smoke_ext4_iget_refuses_an_unlinked_inode() -> TestResult {
+    const ITAB: usize = 5 * 1024;
+    let mut img = build_ext2_image(b"hello");
+    put_u16(&mut img, ITAB + 11 * 128 + 26, 1);
+    let volume = match mount_2553(img.clone()) {
+        Ok(v) => v,
+        Err(why) => return TestResult::Fail(why),
+    };
+    if !matches!(poll_once(volume.iget(12)), Some(Ok(_))) {
+        return TestResult::Fail("a linked inode must load");
+    }
+    put_u16(&mut img, ITAB + 11 * 128 + 26, 0);
+    let volume = match mount_2553(img.clone()) {
+        Ok(v) => v,
+        Err(why) => return TestResult::Fail(why),
+    };
+    if !matches!(
+        poll_once(volume.iget(12)),
+        Some(Err(narf_filesystem::FsError::Corrupted))
+    ) {
+        return TestResult::Fail("iget of an inode with no links must be Corrupted");
+    }
+    if read_inode_from(img.clone(), 12).is_err() {
+        return TestResult::Fail("read_inode (orphan recovery's path) must still read it");
+    }
+    // Linked, but `i_mode` 0: "bogus i_mode".
+    put_u16(&mut img, ITAB + 11 * 128 + 26, 1);
+    put_u16(&mut img, ITAB + 11 * 128, 0);
+    let volume = match mount_2553(img) {
+        Ok(v) => v,
+        Err(why) => return TestResult::Fail(why),
+    };
+    if !matches!(
+        poll_once(volume.iget(12)),
+        Some(Err(narf_filesystem::FsError::Corrupted))
+    ) {
+        return TestResult::Fail("iget of a linked inode with i_mode 0 must be Corrupted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_iget_refuses_an_unlinked_inode);
+
+/// Issue #2553 row I7 (`ext4_inode_blocks` / `ext4_inode_blocks_set`):
+/// with `huge_file`, `i_blocks` is 48 bits and `EXT4_HUGE_FILE_FL` counts
+/// filesystem blocks; without it offset 116 is not part of the count.
+fn smoke_ext4_inode_blocks_48_bit_under_huge_file() -> TestResult {
+    const ITAB: usize = 5 * 1024;
+    const FILE: usize = ITAB + 11 * 128;
+    const RO_COMPAT: usize = 1024 + 100;
+    const HUGE_FILE: u32 = 0x0008;
+    const HUGE_FILE_FL: u32 = 0x0004_0000;
+    let mut base = build_ext2_image(b"hello");
+    put_u32(&mut base, FILE + 28, 2);
+
+    // No huge_file: offset 116 (ext2's l_i_frag / l_i_fsize) is ignored.
+    let mut img = base.clone();
+    put_u16(&mut img, FILE + 116, 0x1234);
+    match read_inode_from(img, 12) {
+        Ok(inode) if inode.blocks == 2 => {}
+        Ok(_) => return TestResult::Fail("without huge_file only i_blocks_lo counts"),
+        Err(why) => return TestResult::Fail(why),
+    }
+
+    let ro = u32::from_le_bytes([
+        base[RO_COMPAT],
+        base[RO_COMPAT + 1],
+        base[RO_COMPAT + 2],
+        base[RO_COMPAT + 3],
+    ]);
+    let mut huge = base.clone();
+    put_u32(&mut huge, RO_COMPAT, ro | HUGE_FILE);
+
+    let mut img = huge.clone();
+    put_u16(&mut img, FILE + 116, 1);
+    match read_inode_from(img, 12) {
+        Ok(inode) if inode.blocks == (1u64 << 32) | 2 => {}
+        Ok(_) => return TestResult::Fail("huge_file must add i_blocks_high"),
+        Err(why) => return TestResult::Fail(why),
+    }
+    let mut img = huge.clone();
+    put_u32(&mut img, FILE + 32, HUGE_FILE_FL);
+    match read_inode_from(img, 12) {
+        // Two 1 KiB filesystem blocks are four sectors.
+        Ok(inode) if inode.blocks == 4 => {}
+        Ok(_) => return TestResult::Fail("HUGE_FILE_FL counts filesystem blocks"),
+        Err(why) => return TestResult::Fail(why),
+    }
+
+    // Writes store what ext4_inode_blocks_set stores, and read back.
+    let volume = match mount_2553(huge.clone()) {
+        Ok(v) => v,
+        Err(why) => return TestResult::Fail(why),
+    };
+    for (sectors, lo, hi, flag) in [
+        ((5u64 << 32) | 2, 2u32, 5u16, false),
+        (1u64 << 48, 0, 1 << 15, true),
+        (6, 6, 0, false),
+    ] {
+        let mut inode = match poll_once(volume.read_inode(12)) {
+            Some(Ok(i)) => i,
+            _ => return TestResult::Fail("read before write"),
+        };
+        inode.blocks = sectors;
+        if !matches!(poll_once(volume.write_inode(12, &inode)), Some(Ok(()))) {
+            return TestResult::Fail("a 48-bit i_blocks must be writable with huge_file");
+        }
+        let mut raw = [0u8; 128];
+        if !matches!(
+            poll_once(volume.read_byte_range(FILE as u64, &mut raw)),
+            Some(Ok(()))
+        ) {
+            return TestResult::Fail("read back the inode slot");
+        }
+        let got_lo = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
+        let got_hi = u16::from_le_bytes([raw[116], raw[117]]);
+        let got_flag = u32::from_le_bytes([raw[32], raw[33], raw[34], raw[35]]) & HUGE_FILE_FL != 0;
+        if (got_lo, got_hi, got_flag) != (lo, hi, flag) {
+            return TestResult::Fail("i_blocks stored differently from ext4_inode_blocks_set");
+        }
+        match poll_once(volume.read_inode(12)) {
+            Some(Ok(i)) if i.blocks == sectors => {}
+            _ => return TestResult::Fail("i_blocks must read back as written"),
+        }
+    }
+
+    // Without huge_file a count past 32 bits is EFBIG.
+    let volume = match mount_2553(base) {
+        Ok(v) => v,
+        Err(why) => return TestResult::Fail(why),
+    };
+    let mut inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("read before write"),
+    };
+    inode.blocks = 1u64 << 32;
+    if !matches!(
+        poll_once(volume.write_inode(12, &inode)),
+        Some(Err(narf_filesystem::FsError::FileTooLarge))
+    ) {
+        return TestResult::Fail("without huge_file a 33-bit i_blocks must be EFBIG");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_inode_blocks_48_bit_under_huge_file
+);
+
+/// Issue #2553 (`ext4_get_maxbytes`): a block-mapped inode is bounded by
+/// `s_bitmap_maxbytes` (what 12 direct + 3 indirect pointers address), an
+/// extent-mapped one by the larger `s_maxbytes`.
+fn smoke_ext4_block_mapped_size_bounded_by_bitmap_maxbytes() -> TestResult {
+    const FILE: usize = 5 * 1024 + 11 * 128;
+    // ext4_max_bitmap_size(10, false): (12 + 256 + 256^2 + 256^3) blocks.
+    const BITMAP_MAX: u64 = 16_843_020 << 10;
+    let base = build_ext2_image(b"hello");
+    let sized = |size: u64| {
+        let mut img = base.clone();
+        put_u32(&mut img, FILE + 4, size as u32);
+        put_u32(&mut img, FILE + 108, (size >> 32) as u32);
+        img
+    };
+    if read_inode_from(sized(BITMAP_MAX), 12).is_err() {
+        return TestResult::Fail("a block-mapped size of s_bitmap_maxbytes must read");
+    }
+    if read_inode_from(sized(BITMAP_MAX + 1), 12).is_ok() {
+        return TestResult::Fail("a block-mapped size past s_bitmap_maxbytes must be refused");
+    }
+    const ISIZE: usize = 256;
+    let ext_file = 5 * 1024 + 11 * ISIZE;
+    let mut img = build_ext4_extent_image_sized(b"hello", ISIZE as u16);
+    put_u32(&mut img, ext_file + 4, (BITMAP_MAX + 1) as u32);
+    put_u32(&mut img, ext_file + 108, ((BITMAP_MAX + 1) >> 32) as u32);
+    if read_inode_from(img, 12).is_err() {
+        return TestResult::Fail(
+            "an extent-mapped inode is bounded by s_maxbytes, not the bitmap bound",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_block_mapped_size_bounded_by_bitmap_maxbytes
+);
+
+/// Issue #2553 row M7 and `__ext4_iget`'s fast-symlink check: a fast
+/// symlink's `i_size` must be 1..=59 with a NUL right after the target; a
+/// slow symlink with no block 0 is corrupt, and its target is cut at
+/// `blocksize - 1` and at the first NUL (`nd_terminate_link`).
+fn smoke_ext4_symlink_sizes_checked_like_ext4() -> TestResult {
+    const FILE: usize = 5 * 1024 + 11 * 128;
+    let mut base = build_ext2_image(b"hello");
+    put_u32(&mut base, FILE + 28, 2);
+    put_u16(&mut base, FILE, 0xA000 | 0o777);
+
+    // Fast: i_blocks 0, target in i_block.
+    let fast = |size: u32, target: &[u8]| {
+        let mut img = base.clone();
+        put_u32(&mut img, FILE + 28, 0);
+        img[FILE + 40..FILE + 100].fill(0);
+        img[FILE + 40..FILE + 40 + target.len()].copy_from_slice(target);
+        put_u32(&mut img, FILE + 4, size);
+        img
+    };
+    let volume = match mount_2553(fast(6, b"target")) {
+        Ok(v) => v,
+        Err(why) => return TestResult::Fail(why),
+    };
+    match poll_once(volume.iget(12)) {
+        Some(Ok(node)) => {
+            let inode = match poll_once(volume.read_inode(12)) {
+                Some(Ok(i)) => i,
+                _ => return TestResult::Fail("read the fast symlink"),
+            };
+            let _ = node;
+            match poll_once(volume.read_symlink_target(&inode)) {
+                Some(Ok(t)) if t == b"target" => {}
+                _ => return TestResult::Fail("a valid fast symlink must read its target"),
+            }
+        }
+        _ => return TestResult::Fail("a valid fast symlink must load"),
+    }
+    for (why, img) in [
+        ("a fast symlink of size 0 must be refused", fast(0, b"")),
+        (
+            "a fast symlink of size 60 must be refused",
+            fast(60, &[b'a'; 60]),
+        ),
+        (
+            "a NUL inside a fast symlink must be refused",
+            fast(6, b"tar\0et"),
+        ),
+        (
+            "a fast symlink must end in NUL at i_size",
+            fast(3, b"target"),
+        ),
+    ] {
+        let volume = match mount_2553(img) {
+            Ok(v) => v,
+            Err(why) => return TestResult::Fail(why),
+        };
+        if !matches!(
+            poll_once(volume.iget(12)),
+            Some(Err(narf_filesystem::FsError::Corrupted))
+        ) {
+            return TestResult::Fail(why);
+        }
+    }
+
+    // Slow: i_blocks 2, target in block 10.
+    let mut slow = base.clone();
+    slow[10 * 1024..11 * 1024].fill(b'a');
+    put_u32(&mut slow, FILE + 4, 5000);
+    let volume = match mount_2553(slow.clone()) {
+        Ok(v) => v,
+        Err(why) => return TestResult::Fail(why),
+    };
+    let inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("read the slow symlink"),
+    };
+    match poll_once(volume.read_symlink_target(&inode)) {
+        Some(Ok(t)) if t.len() == 1023 && t.iter().all(|&b| b == b'a') => {}
+        _ => return TestResult::Fail("a slow symlink target is cut at blocksize - 1"),
+    }
+    let mut img = slow.clone();
+    img[10 * 1024 + 3] = 0;
+    let volume = match mount_2553(img) {
+        Ok(v) => v,
+        Err(why) => return TestResult::Fail(why),
+    };
+    let inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("read the slow symlink"),
+    };
+    match poll_once(volume.read_symlink_target(&inode)) {
+        Some(Ok(t)) if t == b"aaa" => {}
+        _ => return TestResult::Fail("a slow symlink target is cut at its first NUL"),
+    }
+    let mut img = slow;
+    put_u32(&mut img, FILE + 40, 0);
+    let volume = match mount_2553(img) {
+        Ok(v) => v,
+        Err(why) => return TestResult::Fail(why),
+    };
+    let inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("read the slow symlink"),
+    };
+    if !matches!(
+        poll_once(volume.read_symlink_target(&inode)),
+        Some(Err(narf_filesystem::FsError::Corrupted))
+    ) {
+        return TestResult::Fail("a slow symlink with no block 0 must be Corrupted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_symlink_sizes_checked_like_ext4
 );
 
 /// `build_ext4_extent_image_sized(b"hello", 128)` layout: inode 12's

@@ -98,6 +98,11 @@ impl ProcessIoGroup {
         total
     }
 
+    /// `sig->cinblock` and the like: what reaped children did.
+    pub(crate) fn children(&self) -> ProcessIo {
+        self.members.lock().children
+    }
+
     pub(crate) fn add_reaped_child(&self, child: ProcessIo) {
         self.members.lock().children.accumulate(child);
     }

@@ -199,7 +199,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let _ = volume;
         Stat {
             size: inode.size,
-            blocks: inode.blocks as u64,
+            blocks: inode.blocks,
             mode: Mode {
                 file_type: Self::inode_file_type(inode),
                 perms: inode.mode & 0o7777,
@@ -1164,7 +1164,12 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
             // concurrent metadata operation.
             let _update = self.volume.lock_inode_updates().await;
             let inode = self.load_inode().await?;
-            self.volume.write_inode(self.inode_no, &inode).await
+            self.volume.write_inode(self.inode_no, &inode).await?;
+            if !self.volume.journaling() {
+                // `mark_buffer_dirty` for the page of the inode table.
+                narf_block::stats::account_write(PAGE_SIZE as u64);
+            }
+            Ok(())
         })
     }
 

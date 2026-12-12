@@ -34,9 +34,8 @@
 use alloc::sync::Arc;
 use core::fmt::Write as _;
 
-use narf_acpi::ac_adapter::{decode_psr, AcAdapterState};
+use narf_acpi::ac_adapter::AcAdapterState;
 use narf_acpi::battery::{BatteryInfo, BatteryState, BatteryStatus, BatteryTech, PowerUnit};
-use narf_aml::eval::evaluate_method;
 use narf_aml::find_all_devices_by_hid;
 use narf_capabilities::{Cap, Invoke};
 use narf_power::battery::BatteryDevice;
@@ -208,9 +207,14 @@ fn control_method_battery_snapshot(
 
 /// First AC adapter's live state (`_PSR`).
 fn ac_snapshot() -> Option<AcAdapterState> {
-    let dev = find_all_devices_by_hid("ACPI0003").into_iter().next()?;
-    let v = evaluate_method(&alloc::format!("{}._PSR", dev.path), &[]).ok()?;
-    decode_psr(v.as_integer() as u32).ok()
+    // Use the strict, full-width _PSR read used at probe. An invalid
+    // method return is unknown, not a synthetic zero/offline reading.
+    let adapter = narf_power::ac::enumerate().into_iter().next()?;
+    Some(if adapter.present().ok()? {
+        AcAdapterState::Online
+    } else {
+        AcAdapterState::Offline
+    })
 }
 
 /// The (first) lid's cached state, mapped onto the `narf_acpi` type

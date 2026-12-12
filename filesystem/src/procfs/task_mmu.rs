@@ -241,6 +241,8 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
     let device = perms.contains(RegionPerms::LOCK_EXEMPT)
         && !perms.contains(RegionPerms::PINNABLE_RAM)
         && !perms.contains(RegionPerms::SYSV_SHM);
+    let vm_flags = smap.vma.vm_flags;
+    let advised = |bit: u8| smap.vma.advice & (1 << bit) != 0;
     out.push_str("VmFlags: ");
     for (name, set) in [
         ("rd", perms.contains(RegionPerms::READ)),
@@ -252,8 +254,13 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
         ("me", true),
         ("ms", shared),
         ("gd", perms.contains(RegionPerms::STACK_SEGMENT)),
-        ("pf", device),
+        ("pf", device || vm_flags.pfn_map),
         ("lo", perms.contains(RegionPerms::LOCKED)),
+        ("io", vm_flags.io),
+        ("sr", advised(0)),
+        ("rr", advised(1)),
+        ("dc", vm_flags.dont_copy),
+        ("de", vm_flags.dont_expand),
         ("lf", perms.contains(RegionPerms::LOCK_ONFAULT)),
         (
             "ac",
@@ -264,10 +271,16 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
             "bt",
             cfg!(target_arch = "aarch64") && perms.contains(RegionPerms::GUARDED),
         ),
+        ("dd", vm_flags.dont_dump),
+        // `clear_refs_test_walk` skips a `VM_PFNMAP` VMA, which so keeps the
+        // `VM_SOFTDIRTY` every new VMA gets.
         (
             "sd",
-            cfg!(target_arch = "x86_64") && !perms.contains(RegionPerms::SOFT_CLEAN),
+            cfg!(target_arch = "x86_64")
+                && (!perms.contains(RegionPerms::SOFT_CLEAN) || vm_flags.pfn_map),
         ),
+        ("hg", advised(2)),
+        ("nh", advised(3)),
         ("mg", perms.contains(RegionPerms::MERGEABLE)),
     ] {
         if set {
@@ -289,6 +302,9 @@ pub(super) fn render_smaps(smaps: &[Smap<'_>]) -> String {
         kb(&mut out, "MMUPageSize:", page_kb);
         show_smap(&mut out, &smap.stats, None);
         out.push_str("THPeligible:           0\n");
+        if narf_memory::pkeys::max_keys() > 1 {
+            let _ = writeln!(out, "ProtectionKey:  {:>8}", smap.perms.pkey());
+        }
         show_vma_flags(&mut out, smap);
     }
     out

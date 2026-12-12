@@ -12,6 +12,7 @@ pub mod cache_topology;
 pub mod cpu;
 pub mod cpu_facts;
 pub mod cpuid;
+pub mod debug;
 pub mod e0pd;
 pub mod ecv;
 pub mod ete;

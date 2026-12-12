@@ -54,3 +54,11 @@ systemd_ctx.md
 # Local notes
 /cachy.md
 /youtube.md
+
+# Hardware validation scratch (logs/scripts from NIC bring-up runs;
+# contain local network details, never commit)
+/eth1.log
+/speedtest.log
+/validate-eth1.sh
+/validate.log
+/errors.log

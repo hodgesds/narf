@@ -122,7 +122,7 @@ impl ProcessOomKiller {
                 let _ = crate::handlers::raise_group_signal(
                     candidate_tid,
                     SIGKILL,
-                    crate::handlers::GroupSigInfo::None,
+                    crate::handlers::GroupSigInfo::Kernel,
                 );
             }
             true

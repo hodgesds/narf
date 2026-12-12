@@ -172,7 +172,21 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         perms = perms | RegionPerms::EXEC;
     }
     let authority = current_mlock_authority();
+    let mut split_refused = false;
     let mapped = as_ref.with_vma_transaction(|| {
+        // SHM_REMAP is `do_mmap(MAP_FIXED)`: `vms_gather_munmap_vmas` splits
+        // what it replaces before `shm_mmap` runs, and a driver's
+        // `vm_ops->may_split` may refuse (`perf_mmap_may_split` always does).
+        if flg & SHM_REMAP != 0
+            && crate::mapped_file::split_refused(
+                as_ref.identity(),
+                base,
+                base.saturating_add(reserve_len),
+            )
+        {
+            split_refused = true;
+            return Err(narf_memory::AddressSpaceError::Overlap);
+        }
         narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {
             let mut frames_raw = alloc::vec::Vec::new();
             if !(vtable.frames)(handle, &mut frames_raw) {
@@ -196,11 +210,24 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
             // registry snapshot and alias publication.
             unsafe {
                 if flg & SHM_REMAP != 0 {
-                    as_ref.replace_shared_region_locked_limited(
-                        region,
-                        false,
-                        authority.limit_bytes,
-                        authority.bypass_limit,
+                    // What SHM_REMAP replaces is unmapped as `do_mmap`'s
+                    // MAP_FIXED unmaps it: a file mapping's owner row, and
+                    // with it the lifetime it holds (a perf ring's
+                    // `perf_mmap_close`), goes with its pages.
+                    crate::mapped_file::publish_current_unowned_mapping(
+                        as_ref.identity(),
+                        base,
+                        map_len,
+                        true,
+                        || {
+                            as_ref.replace_shared_region_locked_limited(
+                                region,
+                                false,
+                                authority.limit_bytes,
+                                authority.bypass_limit,
+                            )
+                        },
+                        |()| Ok(()),
                     )?;
                 } else {
                     as_ref.map_shared_region_locked_limited(
@@ -211,11 +238,19 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
                     )?;
                 }
             }
+            // A new VMA has no policy; what SHM_REMAP replaced took its
+            // own with it.
+            drop_mbind_range(as_ref.identity(), base, map_len);
             Ok(map_len)
         })
     });
     let map_len = match mapped {
         Ok(map_len) => map_len,
+        Err(_) if split_refused => {
+            shm_cancel_attach(object);
+            ctx.set_return(errno_ret(EINVAL));
+            return;
+        }
         Err(narf_memory::AddressSpaceError::Overlap) if flg & SHM_REMAP == 0 => {
             shm_cancel_attach(object);
             ctx.set_return(errno_ret(EINVAL));

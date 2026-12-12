@@ -42,6 +42,8 @@ pub mod devfreq;
 pub mod device_pm;
 pub mod driver_pm;
 pub mod freezer;
+#[cfg(target_arch = "x86_64")]
+pub mod freq_invariance;
 pub mod hibernate;
 pub mod laptop_state;
 pub mod lps0;
@@ -130,9 +132,23 @@ pub enum PowerSourceType {
     AcAdaptor,
 }
 
+/// Qualitative battery capacity, independent of charging direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryCapacityLevel {
+    Unknown,
+    Normal,
+    Critical,
+    Full,
+}
+
 pub trait PowerSource: Send + Sync {
     fn source_type(&self) -> PowerSourceType;
     fn capacity_percent(&self) -> u8;
+    /// None when unsupported or unreadable. Unknown is a successful
+    /// reading from a pack whose gauge is not yet initialized.
+    fn capacity_level(&self) -> Option<BatteryCapacityLevel> {
+        None
+    }
     fn is_charging(&self) -> bool;
     fn name(&self) -> &'static str;
 }
@@ -568,6 +584,16 @@ pub fn register_initcalls() {
         Err(cpufreq::CpuFreqError::NoBackend) => InitResult::NotPresent,
         Err(_) => InitResult::Ok,
     });
+    // After `cpufreq-init`, which reads the CPPC capabilities of AMD's CPUs.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(
+        Stage::Late,
+        "freq-invariance",
+        || match freq_invariance::install() {
+            true => InitResult::Ok,
+            false => InitResult::NotPresent,
+        },
+    );
     // Watchdog VFS bridge: sp5100_tco (AMD) + iTCO (Intel) exposed as
     // /dev/watchdog0, /dev/watchdog (compat alias), and
     // /sys/class/watchdog/watchdog<N>/ served by WatchdogSysFs.

@@ -397,15 +397,15 @@ fn smoke_cputime_switches_by_kind() -> TestResult {
         let mut seen = [(0, 0); 5];
         run(&task);
         seen[0] = task.switches();
-        task.note_depart(false);
+        task.note_depart(false, narf_time::now_cycles());
         seen[1] = task.switches();
         run(&other);
         run(&task);
         seen[2] = task.switches();
-        task.note_depart(true);
+        task.note_depart(true, narf_time::now_cycles());
         run(&task);
         seen[3] = task.switches();
-        task.note_depart(true);
+        task.note_depart(true, narf_time::now_cycles());
         run(&other);
         run(&task);
         seen[4] = task.switches();

@@ -386,7 +386,11 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     // SAFETY: caller contract; magic of a non-null pointer checked above.
     let dtb_phys = unsafe { locate_dtb(raw) };
 
-    const MAX_DTB_SIZE: usize = 2 * 1024 * 1024;
+    // AAVMF's DTB totalsize is 0x205000 (2 MiB plus slack EDK2
+    // reserves for fixups), so a 2 MiB cap silently drops the whole
+    // devicetree on the UEFI path and boot falls back to a guessed
+    // 128 MiB memory map (#2099). Match the UEFI loader's 4 MiB cap.
+    const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
     let dtb = match dtb_phys {
         // SAFETY: U-Boot places the DTB in identity-mapped RAM; the
         // parser caps firmware's totalsize at MAX_DTB_SIZE.

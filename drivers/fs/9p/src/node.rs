@@ -420,6 +420,7 @@ impl FileOps for NinepNode {
             let data = self.tread(self.fid, offset, chunk_size).await?;
             let n = core::cmp::min(data.len(), buf.len());
             buf[..n].copy_from_slice(&data[..n]);
+            narf_block::stats::account_read(n as u64);
             Ok(n)
         })
     }
@@ -446,6 +447,7 @@ impl FileOps for NinepNode {
                 }
                 total += written;
             }
+            narf_block::stats::account_write(total as u64);
             Ok(total)
         })
     }

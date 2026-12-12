@@ -569,9 +569,27 @@ struct MappingOwner {
     /// splits, moves and fork copy it without allocating.
     provenance: Option<Arc<MappingProvenance>>,
     /// A read-only private PFN mapping (`FileOps::mmap_private_pfn`): the
-    /// VMA is `VM_PFNMAP | VM_DONTEXPAND` without `VM_MAYSHARE`, and with
-    /// `dont_copy` also `VM_DONTCOPY`. Splits and moves keep it.
+    /// VMA is `VM_PFNMAP | VM_DONTEXPAND` without `VM_MAYSHARE`. Splits and
+    /// moves keep it.
     pfn: Option<narf_filesystem::PrivatePfnMap>,
+    /// The driver's `vm_flags` and `may_split` refusal
+    /// (`FileOps::mmap_vm_flags`, perf rings): `VM_DONTCOPY` leaves the
+    /// mapping out of a fork child ([`fork_address_space`]), `VM_DONTDUMP`
+    /// out of a core dump ([`dont_dump_ranges`]), `VM_DONTEXPAND` refuses
+    /// `mremap` growth and `MREMAP_DONTUNMAP` ([`dont_expand_at`]), and
+    /// `no_split` refuses every operation that would cut the row
+    /// ([`split_refused`]). `VM_IO | VM_PFNMAP` refuse `get_user_pages`
+    /// ([`gup_refused_at`], [`first_pfn_map`]). A private PFN mapping is
+    /// `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP`, with its own
+    /// `dont_copy`. Splits and moves keep them; `/proc/<pid>/smaps` shows
+    /// them ([`vma_flags_snapshot`]).
+    vm_flags: narf_filesystem::MmapVmFlags,
+    /// The `madvise` bits of a `no_split` row's VMA (`VM_SEQ_READ`,
+    /// `VM_RAND_READ`, `VM_HUGEPAGE`, `VM_NOHUGEPAGE`): whether advice for
+    /// part of it would change its flags, and so split it
+    /// ([`madvise_unsplittable`]). Kept only for `no_split` rows, which are
+    /// only ever advised whole.
+    madvise: u8,
 }
 
 /// The file identity Linux's `show_map_vma` prints for a VMA with a
@@ -630,11 +648,81 @@ pub(crate) fn file_provenance_snapshot(address_space_id: u64) -> Vec<FileMapping
     snapshot
 }
 
+/// The `vm_flags` and `madvise` bits of one owner row, for `show_smap_vma_flags`.
+pub(crate) struct VmaFlags {
+    pub(crate) base: u64,
+    pub(crate) len: u64,
+    pub(crate) vm_flags: narf_filesystem::MmapVmFlags,
+    /// `VM_SEQ_READ` (bit 0), `VM_RAND_READ` (1), `VM_HUGEPAGE` (2),
+    /// `VM_NOHUGEPAGE` (3); see [`MappingOwner::madvise`].
+    pub(crate) madvise: u8,
+}
+
+/// Snapshot the owner rows of an address space that carry driver
+/// `vm_flags` or `madvise` bits, in address order. Fallible like
+/// [`file_provenance_snapshot`]: an allocation failure yields no rows.
+pub(crate) fn vma_flags_snapshot(address_space_id: u64) -> Vec<VmaFlags> {
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return Vec::new();
+    };
+    let owners = bucket.lock();
+    let flagged = |mapping: &&MappingOwner| {
+        mapping.vm_flags != narf_filesystem::MmapVmFlags::default() || mapping.madvise != 0
+    };
+    let mut snapshot = Vec::new();
+    if snapshot
+        .try_reserve_exact(owners.iter().filter(flagged).count())
+        .is_err()
+    {
+        return Vec::new();
+    }
+    snapshot.extend(owners.iter().filter(flagged).map(|mapping| VmaFlags {
+        base: mapping.base,
+        len: mapping.len,
+        vm_flags: mapping.vm_flags,
+        madvise: mapping.madvise,
+    }));
+    snapshot
+}
+
+/// The driver `vm_flags` of the owner row covering `va`; none without one.
+pub(crate) fn vm_flags_at(address_space_id: u64, va: u64) -> narf_filesystem::MmapVmFlags {
+    existing_mapping_owners(address_space_id)
+        .and_then(|bucket| find_owner(&bucket.lock(), va).map(|mapping| mapping.vm_flags))
+        .unwrap_or_default()
+}
+
+/// Whether `get_user_pages` refuses the page at `va`: an owner row with
+/// `VM_IO | VM_PFNMAP` (`mm/gup.c::check_vma_flags`, `-EFAULT`).
+pub(crate) fn gup_refused_at(address_space_id: u64, va: u64) -> bool {
+    vm_flags_at(address_space_id, va).refuses_gup()
+}
+
+/// The first address of `[start, end)` an owner row covers whose VMA
+/// `select` picks by its `vm_flags`: where a VMA walk (`madvise_walk_vmas`,
+/// `__get_user_pages`) meets the first VMA that refuses it.
+pub(crate) fn first_pfn_map(
+    address_space_id: u64,
+    start: u64,
+    end: u64,
+    select: impl Fn(&narf_filesystem::MmapVmFlags) -> bool,
+) -> Option<u64> {
+    let bucket = existing_mapping_owners(address_space_id)?;
+    let owners = bucket.lock();
+    owners
+        .iter()
+        .filter(|mapping| mapping.base < end && start < mapping.base.saturating_add(mapping.len))
+        .find(|mapping| select(&mapping.vm_flags))
+        .map(|mapping| mapping.base.max(start))
+}
+
 type MappingOwners = Arc<MappingOwnerTable>;
 
 struct MappingOwnerTable {
     rows: IrqSafeSpinLock<Vec<MappingOwner>>,
     futex_view: futex_index::View,
+    /// See [`with_unsplittable_lock`]. Taken before the VMA transaction.
+    unsplittable: IrqSafeSpinLock<()>,
 }
 
 impl MappingOwnerTable {
@@ -642,6 +730,7 @@ impl MappingOwnerTable {
         Self {
             rows: IrqSafeSpinLock::new(Vec::new()),
             futex_view: futex_index::View::new(),
+            unsplittable: IrqSafeSpinLock::new(()),
         }
     }
 
@@ -896,6 +985,9 @@ pub(crate) struct MappingOwnerRegistration {
     pub(crate) zero_from: Option<u64>,
     /// See [`MappingOwner::provenance`]. Set by `mmap(2)`.
     pub(crate) provenance: Option<Arc<MappingProvenance>>,
+    /// See [`MappingOwner::vm_flags`]. A private PFN mapping's are set from
+    /// its `PrivatePfnMap` here.
+    pub(crate) vm_flags: narf_filesystem::MmapVmFlags,
 }
 
 pub(crate) fn publish_current_mapping(
@@ -908,7 +1000,9 @@ pub(crate) fn publish_current_mapping(
 }
 
 /// [`publish_current_mapping`] for a read-only private PFN VMA. The owner row
-/// carries `pfn` through splits and moves; fork honours its `dont_copy`.
+/// carries `pfn` through splits and moves, with `remap_pfn_range`'s
+/// `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP` and `pfn`'s
+/// `VM_DONTCOPY`.
 pub(crate) fn publish_current_pfn_mapping(
     address_space_id: u64,
     registration: MappingOwnerRegistration,
@@ -938,7 +1032,16 @@ fn publish_mapping_owner(
         replace,
         zero_from,
         provenance,
+        mut vm_flags,
     } = registration;
+    if let Some(pfn) = pfn {
+        // remap_pfn_range: `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP`.
+        vm_flags.dont_copy |= pfn.dont_copy;
+        vm_flags.dont_dump = true;
+        vm_flags.dont_expand = true;
+        vm_flags.io = true;
+        vm_flags.pfn_map = true;
+    }
     // Enrolled before the VMA is published: a truncate of this file that
     // runs from here on finds this address space and waits for the
     // publication instead of missing the mapping. Dropped again if the
@@ -970,6 +1073,8 @@ fn publish_mapping_owner(
             zero_from,
             provenance,
             pfn,
+            vm_flags,
+            madvise: 0,
         },
     );
     // Publication and owner registration are now atomic with respect to
@@ -2454,23 +2559,50 @@ fn register_writeback(
     WritebackRegistration::Recorded
 }
 
+/// Whether a file page has to be read for a fault, which makes it a major one
+/// (`VM_FAULT_MAJOR`, or `FAULT_FLAG_TRIED` if another task reads it).
+struct FillWatch {
+    /// The bytes the calling thread has read from disks, and how often it has
+    /// slept.
+    before: (u64, u64),
+}
+
+impl FillWatch {
+    fn now() -> (u64, u64) {
+        crate::task::with_task_local(crate::handlers::current_task_id(), |task| {
+            (task.storage_io.bytes().0, task.cputime.switches().0)
+        })
+        .unwrap_or_default()
+    }
+
+    fn start() -> Self {
+        Self {
+            before: Self::now(),
+        }
+    }
+
+    /// A page that is in memory is there without either.
+    fn was_read(&self) -> bool {
+        Self::now() != self.before
+    }
+}
+
+/// Count the file fault that this fill serves. `fault_task == 0` means batch
+/// prefetch (the `fault_around` window / a recorded batch) or a test: never a
+/// fault, so it counts nothing.
+#[inline]
+fn note_file_fault(task: u64, major: bool) {
+    if task != 0 {
+        narf_lib::kstat::account_fault(task, major);
+    }
+}
+
 /// Resolve one page for a demand fault, returning the frame and, for a
 /// generic shared fault, the [`FaultExpansion`] the caller may widen.
 /// Fill-only: this function never expands a window and never installs
 /// a leaf — it is the whole of what `demand_frame` did before
 /// fault-around existed, shared by the single-page hook and the batch
 /// fill hook.
-/// Count one minor/major file fault for the faulting task, if this fill
-/// serves a fault at all. `fault_task == 0` means batch prefetch (the
-/// `fault_around` window / a recorded batch) or a test — never a fault,
-/// counts nothing. Only the faulting page is counted; prefetch is not.
-#[inline]
-fn note_file_fault(task: u64, config: u64) {
-    if task != 0 {
-        narf_lib::perf::note_sw_event(task, config);
-    }
-}
-
 fn demand_frame_inner(
     address_space_id: u64,
     vaddr: u64,
@@ -2500,9 +2632,9 @@ fn demand_frame_inner(
         )
     };
     if private_copy {
+        let watch = FillWatch::start();
         let phys = crate::handlers::load_file_demand_page(&ops, offset).map_err(fault_error)?;
-        // A private-copy fill always reads the file: a major fault.
-        note_file_fault(fault_task, narf_lib::perf::SW_PAGE_FAULTS_MAJ);
+        note_file_fault(fault_task, watch.was_read());
         // `padzero()`: the bytes from an ELF segment's `p_filesz` to the end of
         // that page are `.bss` and must read as zero, not as whatever the file
         // holds there. Only this private copy is touched.
@@ -2535,13 +2667,13 @@ fn demand_frame_inner(
         // ends the park. The fill goes on without this task; the trap
         // handler finds the fatal signal pending when this fault fails and
         // delivers it instead of a SIGBUS.
+        let watch = FillWatch::start();
         return crate::killable_wait::mmap_fault(&ops, offset)
             .map_err(|_: crate::killable_wait::Killed| FileFaultError::Bus)?
             .ok_or(FileFaultError::Bus)?
             .map_err(fault_error)
             .map(|phys| {
-                // An I/O-backed provider fill reads the file: a major fault.
-                note_file_fault(fault_task, narf_lib::perf::SW_PAGE_FAULTS_MAJ);
+                note_file_fault(fault_task, watch.was_read());
                 (phys, None)
             });
     }
@@ -2554,16 +2686,11 @@ fn demand_frame_inner(
         return Err(FileFaultError::Bus);
     }
     let mut attempts = 0usize;
-    // Whether the loop below resolved the fault from the page cache
-    // (minor) rather than a file read (major). Set at the cache-hit
-    // break; the count itself lands once, at the success return below,
-    // so a stale fill re-read inside the loop never counts twice.
-    let mut cache_hit = false;
+    let watch = FillWatch::start();
     let (phys, publication, expected_generation) = loop {
         let changes_at_read = writeback::content_changes(ops.mmap_backing_identity());
         let expected_generation = ops.mmap_cache_generation();
         if let Some((phys, publication)) = reserve_cached_shared_file_pages(&ops, offset, 1) {
-            cache_hit = true;
             break (
                 *phys.first().ok_or(FileFaultError::NoMemory)?,
                 publication,
@@ -2601,6 +2728,7 @@ fn demand_frame_inner(
             );
         }
     };
+    let major = watch.was_read();
     let retained = if writable {
         retain_shared_file_page_writable(phys.raw())
     } else {
@@ -2644,16 +2772,7 @@ fn demand_frame_inner(
     // (`do_fault_around`, #734) — the expansion itself lives there,
     // never in this fill core.
     //
-    // A page-cache hit resolves the fault without I/O (minor); a file
-    // read resolves it with I/O (major). One fault, one count.
-    note_file_fault(
-        fault_task,
-        if cache_hit {
-            narf_lib::perf::SW_PAGE_FAULTS_MIN
-        } else {
-            narf_lib::perf::SW_PAGE_FAULTS_MAJ
-        },
-    );
+    note_file_fault(fault_task, major);
     Ok((
         phys.raw(),
         Some(FaultExpansion {
@@ -2663,6 +2782,27 @@ fn demand_frame_inner(
             offset,
         }),
     ))
+}
+
+/// Count the faults that Linux takes to populate pages. `populate` does it and
+/// returns how many pages came in, of a file or else of anonymous memory.
+pub(crate) fn account_populated(file: bool, populate: impl FnOnce() -> usize) {
+    let watch = FillWatch::start();
+    let pages = populate() as u64;
+    let read = file && watch.was_read();
+    let faults = match file {
+        // Each brings in the pages around it too.
+        true => pages.div_ceil(FAULT_AROUND_PAGES),
+        false => pages,
+    };
+    // The first one reads, and reads ahead for the rest.
+    let major = u64::from(read && faults != 0);
+    if major != 0 {
+        narf_lib::kstat::account_populated(true, major);
+    }
+    if faults > major {
+        narf_lib::kstat::account_populated(false, faults - major);
+    }
 }
 
 /// Linux's `fault_around_bytes` (64 KiB): the window one fault tries to
@@ -3419,6 +3559,14 @@ pub(crate) fn populate_range(
         };
         let seg_end = end.min(region.base.as_u64().saturating_add(region.len));
         let perms = region.perms;
+        // `__get_user_pages` under `FOLL_MADV_POPULATE`: a VMA
+        // `check_vma_flags` refuses, `VM_IO | VM_PFNMAP` (a perf ring)
+        // among them, is `EINVAL`.
+        if gup_refused_at(address_space_id, cur) {
+            note_populate_error(&mut first_error, PopulateError::Invalid);
+            cur = seg_end;
+            continue;
+        }
         if let Some(error) = populate_perm_error(perms, write) {
             note_populate_error(&mut first_error, error);
             cur = seg_end;
@@ -3435,11 +3583,14 @@ pub(crate) fn populate_range(
         // claim set taken atomically, fills outside the lock, each
         // page published through the single fault's own transaction,
         // so an installed page is indistinguishable from a faulted
-        // one. The count is deliberately discarded — step 4 decides.
-        // SAFETY: the caller's own space, live on this CPU in
-        // syscall context (see the contract above); the batch never
-        // serves a faulting page and cannot fail the caller.
-        let _ = unsafe { aspace.demand_alloc_range(VirtAddr::new(cur), (seg_end - cur) / 4096) };
+        // one. The count says nothing about errors — step 4 decides.
+        let file = perms.contains(RegionPerms::FILE_DEMAND);
+        account_populated(file, || {
+            // SAFETY: the caller's own space, live on this CPU in
+            // syscall context (see the contract above); the batch never
+            // serves a faulting page and cannot fail the caller.
+            unsafe { aspace.demand_alloc_range(VirtAddr::new(cur), (seg_end - cur) / 4096) }
+        });
         if write && perms.contains(RegionPerms::COW) {
             let mut va = cur;
             while va < seg_end {
@@ -4049,6 +4200,8 @@ fn register(
             zero_from: None,
             provenance: None,
             pfn: None,
+            vm_flags: narf_filesystem::MmapVmFlags::default(),
+            madvise: 0,
         },
     );
 }
@@ -4164,6 +4317,8 @@ fn prepare_aliases_locked(
             zero_from: mapping.zero_from,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
+            vm_flags: mapping.vm_flags,
+            madvise: mapping.madvise,
             writeback,
         });
     }
@@ -4300,6 +4455,8 @@ fn prepare_relocated_owners_locked(
             zero_from: mapping.zero_from,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
+            vm_flags: mapping.vm_flags,
+            madvise: mapping.madvise,
             writeback,
         });
     }
@@ -4398,6 +4555,8 @@ fn prepare_punch_suffixes_locked(
             zero_from: mapping.zero_from,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
+            vm_flags: mapping.vm_flags,
+            madvise: mapping.madvise,
             writeback,
         });
     }
@@ -4523,6 +4682,8 @@ fn punch_locked(owners: &mut Vec<MappingOwner>, base: u64, len: u64) {
                     zero_from: mapping.zero_from,
                     provenance: mapping.provenance.clone(),
                     pfn: mapping.pfn,
+                    vm_flags: mapping.vm_flags,
+                    madvise: mapping.madvise,
                     writeback: mapping.writeback.clone(),
                 };
                 if let Some(wb) = suffix.writeback.as_mut() {
@@ -4572,7 +4733,7 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             // mm/mmap.c::dup_mmap: a VM_DONTCOPY VMA is cleared from the
             // child's tree and never duplicated. Its range is removed from
             // the child's region copy by `finish_fork_address_space`.
-            let dont_copy = mapping.pfn.is_some_and(|pfn| pfn.dont_copy);
+            let dont_copy = mapping.vm_flags.dont_copy;
             if dont_copy {
                 skipped.push((mapping.base, mapping.len));
             }
@@ -4590,6 +4751,8 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             zero_from: mapping.zero_from,
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
+            vm_flags: mapping.vm_flags,
+            madvise: mapping.madvise,
             writeback: mapping.writeback.clone(),
         })
         .collect();
@@ -4601,6 +4764,20 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
     if !skipped.is_empty() {
         FORK_DONT_COPY.lock().insert(child_id, skipped);
     }
+}
+
+/// The `VM_DONTCOPY` mappings of an address space, which a fork child does
+/// not get, nor their VMA policies (`dup_mmap` skips the VMA before
+/// `vma_dup_policy`).
+pub(crate) fn dont_copy_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
+    existing_mapping_owners(address_space_id).map_or_else(Vec::new, |bucket| {
+        bucket
+            .lock()
+            .iter()
+            .filter(|mapping| mapping.vm_flags.dont_copy)
+            .map(|mapping| (mapping.base, mapping.len))
+            .collect()
+    })
 }
 
 /// `VM_DONTCOPY` ranges a fork child's region copy still holds, keyed by the
@@ -4629,7 +4806,7 @@ pub(crate) fn finish_fork_address_space(
 }
 
 /// Whether the owner row covering `va` is a private PFN mapping. `mremap`
-/// applies `check_prep_vma`'s private-VMA and `VM_DONTEXPAND` refusals to it.
+/// applies `check_prep_vma`'s private-VMA refusal to it.
 pub(crate) fn private_pfn_at(address_space_id: u64, va: u64) -> bool {
     existing_mapping_owners(address_space_id).is_some_and(|bucket| {
         bucket
@@ -4637,6 +4814,160 @@ pub(crate) fn private_pfn_at(address_space_id: u64, va: u64) -> bool {
             .iter()
             .any(|m| m.pfn.is_some() && m.base <= va && va - m.base < m.len)
     })
+}
+
+/// Whether the owner row covering `va` is `VM_DONTEXPAND` or `VM_PFNMAP` (a
+/// private PFN mapping, or a driver's through `FileOps::mmap_vm_flags`):
+/// `mremap`'s `check_prep_vma` refuses it `MREMAP_DONTUNMAP` and any growth.
+pub(crate) fn dont_expand_at(address_space_id: u64, va: u64) -> bool {
+    existing_mapping_owners(address_space_id).is_some_and(|bucket| {
+        find_owner(&bucket.lock(), va).is_some_and(|m| m.vm_flags.dont_expand || m.vm_flags.pfn_map)
+    })
+}
+
+/// The `VM_DONTDUMP` and `VM_IO` rows of an address space, as `(base, len)`
+/// in address order: `vma_dump_size` writes none of their contents.
+pub(crate) fn dont_dump_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
+    existing_mapping_owners(address_space_id).map_or_else(Vec::new, |bucket| {
+        bucket
+            .lock()
+            .iter()
+            .filter(|m| m.vm_flags.dont_dump || m.vm_flags.io)
+            .map(|m| (m.base, m.len))
+            .collect()
+    })
+}
+
+/// A `no_split` row an operation on `[start, end)` would cut in two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnsplittableCut {
+    pub(crate) base: u64,
+    pub(crate) len: u64,
+}
+
+/// The `no_split` rows (a driver `vm_ops->may_split` that refuses every
+/// address, as `perf_mmap_may_split` does) that `[start, end)` cuts: the row
+/// with `start` strictly inside it, then the one with `end`, in address
+/// order, the same row once. Linux meets them in that order walking the
+/// range's VMAs (`__split_vma` from `vms_gather_munmap_vmas` and
+/// `vma_modify`, `prep_move_vma`).
+pub(crate) fn unsplittable_cuts(
+    address_space_id: u64,
+    start: u64,
+    end: u64,
+) -> [Option<UnsplittableCut>; 2] {
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return [None, None];
+    };
+    let owners = bucket.lock();
+    let cut_at = |addr: u64| {
+        find_owner(&owners, addr)
+            .filter(|m| m.vm_flags.no_split && m.base < addr)
+            .map(|m| UnsplittableCut {
+                base: m.base,
+                len: m.len,
+            })
+    };
+    let first = cut_at(start);
+    let second = cut_at(end).filter(|cut| Some(*cut) != first);
+    match first {
+        Some(_) => [first, second],
+        None => [second, None],
+    }
+}
+
+/// Run `body` with the address space's `no_split` rows held in place.
+///
+/// Linux asks `vm_ops->may_split` and makes the split under one
+/// `mmap_write_lock`, so no VMA a refusal protects can arrive between the
+/// two. Most NARF operations ask under the VMA transaction they then make
+/// their change in (`munmap`, `MAP_FIXED`, `shmat(SHM_REMAP)`, `mremap`,
+/// `mbind`, `mseal`), and every `no_split` row is published or moved under
+/// one too. `mprotect` cannot: the address space takes that transaction
+/// itself, after the check. So `mprotect` holds this lock from its check to
+/// its last change, and `mmap` of a mapping that refuses splits and an
+/// `mremap` that may move one take it around their VMA transaction.
+///
+/// Order: a SysV mapping transaction, then this lock, then the VMA
+/// transaction.
+pub(crate) fn with_unsplittable_lock<R>(address_space_id: u64, body: impl FnOnce() -> R) -> R {
+    let owners = mapping_owners(address_space_id);
+    let _held = owners.unsplittable.lock();
+    body()
+}
+
+/// Retire the `no_split` rows wholly inside `[start, end)`, which a `brk`
+/// shrink just unmapped (`do_vmi_align_munmap` closes their VMAs: the last
+/// unmap of a perf ring is `perf_mmap_close`). The caller holds
+/// [`with_unsplittable_lock`] from before that unmap, so every such row in
+/// the range is one the unmap removed: none can be published or moved there
+/// meanwhile.
+pub(crate) fn retire_unsplittable_within(address_space_id: u64, start: u64, end: u64) {
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return;
+    };
+    let inside = |m: &MappingOwner| {
+        m.vm_flags.no_split && start <= m.base && m.base.saturating_add(m.len) <= end
+    };
+    let retired: Vec<MappingOwner> = {
+        let mut owners = bucket.lock_mut();
+        if !owners.iter().any(inside) {
+            return;
+        }
+        let (retired, kept) = core::mem::take(&mut *owners).into_iter().partition(inside);
+        *owners = kept;
+        retired
+    };
+    // Lifetimes (`perf_mmap_close`) drop outside the owner lock.
+    drop(retired);
+    scrub_advice_range(address_space_id, start, end - start);
+}
+
+/// Whether another holds the address space's [`with_unsplittable_lock`].
+pub(crate) fn unsplittable_lock_held_for_test(address_space_id: u64) -> bool {
+    existing_mapping_owners(address_space_id)
+        .is_some_and(|owners| owners.unsplittable.try_lock().is_none())
+}
+
+/// Whether an operation on `[start, end)` would cut a `no_split` row:
+/// `EINVAL` from `munmap`, `MAP_FIXED`, `shmat(SHM_REMAP)` and `mremap`.
+pub(crate) fn split_refused(address_space_id: u64, start: u64, end: u64) -> bool {
+    unsplittable_cuts(address_space_id, start, end)[0].is_some()
+}
+
+/// `madvise` behaviours that change a VMA's flags (`MADV_NORMAL`,
+/// `MADV_SEQUENTIAL`, `MADV_RANDOM`, `MADV_HUGEPAGE`, `MADV_NOHUGEPAGE`),
+/// applied as Linux's `madvise_walk_vmas` does to the `no_split` rows of
+/// `[start, end)`: in address order, each whole row takes `advise(flags)`,
+/// and the first row whose flags would change but that the range cuts
+/// refuses the split, leaving the rows before it changed. `Err` is that
+/// `EINVAL`.
+pub(crate) fn madvise_unsplittable(
+    address_space_id: u64,
+    start: u64,
+    end: u64,
+    advise: impl Fn(u8) -> u8,
+) -> Result<(), ()> {
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return Ok(());
+    };
+    let mut owners = bucket.lock();
+    // A row's madvise bits are no part of the futex view: no invalidation.
+    for mapping in owners.rows.iter_mut() {
+        let mapping_end = mapping.base.saturating_add(mapping.len);
+        if !mapping.vm_flags.no_split || mapping_end <= start || end <= mapping.base {
+            continue;
+        }
+        let advised = advise(mapping.madvise);
+        if advised == mapping.madvise {
+            continue;
+        }
+        if mapping.base < start || end < mapping_end {
+            return Err(());
+        }
+        mapping.madvise = advised;
+    }
+    Ok(())
 }
 
 fn owner_count(address_space_id: u64) -> usize {

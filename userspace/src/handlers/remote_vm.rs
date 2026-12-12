@@ -71,7 +71,7 @@ pub(crate) fn ptrace_access_vm(tracer: u64, tracee: u64, addr: u64, buf: RemoteB
     // CAP_SYS_PTRACE when it attached (`tsk->ptracer_cred`); NARF keeps no
     // attach-time credential snapshot, so the tracer's current capability
     // stands in for it.
-    if !read_prctl(tracee).dumpable && !task_capable(tracer, CAP_SYS_PTRACE) {
+    if !crate::proc_task::dumpable(tracee) && !task_capable(tracer, CAP_SYS_PTRACE) {
         return 0;
     }
     let access = RemoteAccess {

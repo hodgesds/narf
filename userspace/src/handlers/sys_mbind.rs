@@ -166,41 +166,58 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
     // Range policies live in the address space (Linux: `vma->vm_policy`),
     // so a CLONE_VM sibling sees this binding and it survives this thread.
     let scope = mbind_scope();
-    {
-        // Publish possibility before the table mutation. Readers may take the
-        // slow path before this binding is visible, but cannot skip it after
-        // mbind completes. The flag is intentionally never cleared.
-        CUSTOM_MEMPOLICY_POSSIBLE.store(true, core::sync::atomic::Ordering::Release);
-        let mut g = MBIND_TABLE.lock();
-        let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
-        let ranges = map.entry(scope).or_default();
-        let old = core::mem::take(ranges);
-        for (start, old_len, policy) in old {
-            let old_end = start.saturating_add(old_len);
-            if start >= end || old_end <= addr {
-                ranges.push((start, old_len, policy));
-                continue;
+    let new_policy = ((mode & !MPOL_MODE_FLAGS) != 0).then_some(StoredPolicy {
+        mode,
+        nodemask,
+        home_node: u32::MAX,
+    });
+    // Asked and bound under the VMA transaction, as Linux's `do_mbind` does
+    // both under `mmap_write_lock`: a CLONE_VM sibling cannot map a ring into
+    // the range's ends in between.
+    let bind = || {
+        // `mbind_range`, VMA by VMA in address order: one whose policy differs
+        // (`mpol_equal`) takes the new one, split at the range's ends. A driver's
+        // `vm_ops->may_split` can refuse (`perf_mmap_may_split` always does):
+        // `do_mbind` stops there with EINVAL, the VMAs before it bound.
+        let refused = crate::mapped_file::unsplittable_cuts(scope, addr, end)
+            .into_iter()
+            .flatten()
+            .find(|cut| {
+                let at = cut.base.max(addr);
+                let current = MBIND_TABLE
+                    .lock()
+                    .as_ref()
+                    .and_then(|m| m.get(&scope))
+                    .and_then(|ranges| mbind_policy_at(ranges, at));
+                !mpol_equal(current, new_policy, allowed)
+            });
+        let end = refused.map_or(end, |cut| cut.base.max(addr));
+        if addr < end {
+            // Publish possibility before the table mutation. Readers may take the
+            // slow path before this binding is visible, but cannot skip it after
+            // mbind completes. The flag is intentionally never cleared.
+            CUSTOM_MEMPOLICY_POSSIBLE.store(true, core::sync::atomic::Ordering::Release);
+            let mut g = MBIND_TABLE.lock();
+            let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
+            let ranges = map.entry(scope).or_default();
+            mbind_remove_range(ranges, addr, end);
+            if let Some(policy) = new_policy {
+                // MPOL_DEFAULT removes the range binding (Linux semantics).
+                ranges.push((addr, end - addr, policy));
             }
-            if start < addr {
-                ranges.push((start, addr - start, policy));
-            }
-            if old_end > end {
-                ranges.push((end, old_end - end, policy));
-            }
+            ranges.sort_by_key(|&(start, _, _)| start);
         }
-        if (mode & !MPOL_MODE_FLAGS) != 0 {
-            // MPOL_DEFAULT removes the range binding (Linux semantics).
-            ranges.push((
-                addr,
-                len,
-                StoredPolicy {
-                    mode,
-                    nodemask,
-                    home_node: u32::MAX,
-                },
-            ));
-        }
-        ranges.sort_by_key(|&(start, _, _)| start);
+        refused
+    };
+    let refused = match current_address_space() {
+        Some(space) => space.with_vma_transaction(bind),
+        None => bind(),
+    };
+    // `if (nr_failed && (flags & MPOL_MF_STRICT)) err = -EIO;` comes last
+    // and wins over the split's EINVAL.
+    if refused.is_some() && !strict_failed {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
     }
     if strict_failed {
         ctx.set_return(errno_ret(EIO));
