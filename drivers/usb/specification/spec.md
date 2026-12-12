@@ -877,6 +877,13 @@ also consult upstream Linux GPL sources.
   (`narf-drivers-usb-ftdi`). The FTDI wire codec (`serial::ftdi`'s request
   codes, divisors, modem-control encoding) is re-exported from that crate,
   so both builds program identical values.
+- Feature `ch341-module-only`: the serial cascade skips the CH341 family so
+  CH340/CH341 parts reach a loadable `ch341` module's match
+  (`narf-drivers-usb-ch341`, serial family code 0). The CH341 wire codec
+  (`serial::ch341`'s USB ids, request codes, register addresses, LCR bits,
+  baud divisor, modem-control encoding) is re-exported from that crate, so
+  both builds program identical values; the module runs the built-in
+  `open_plan` sequence at 115200 8N1.
 - Disconnect lifecycle: the supervisor polls connection state each cycle.
   A claimed root port (or bound hub downstream port) that leaves the
   connected set is detached via `attach::detach_slot`: class bindings are
