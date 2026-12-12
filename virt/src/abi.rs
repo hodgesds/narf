@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Linux KVM ioctl numbers, capability ids and the extended UAPI
+//! structs this lane adds.
+//!
+//! Provenance: `include/uapi/linux/kvm.h`,
+//! `arch/x86/include/uapi/asm/kvm.h` and
+//! `arch/x86/include/uapi/asm/kvm_para.h` in Linux, as documented
+//! in `Documentation/virt/kvm/api.rst`. Every number and layout
+//! below was verified against the system UAPI headers with a C
+//! `sizeof`/`offsetof`/ioctl-number probe before transcription
+//! (2026-12-12); the `const _` block at the bottom pins them.
+//!
+//! The core types (`kvm_regs`, `kvm_sregs`, `kvm_run`,
+//! `kvm_userspace_memory_region`) are owned by the
+//! `compat/linux-kvm-uapi` crate in PR #3465 and are deliberately
+//! NOT redefined here. This module carries only their ioctl
+//! numbers and wire sizes, which dispatch needs; the host layer
+//! marshals those structs as byte buffers at their Linux offsets
+//! until #3465 merges and the typed structs can be adopted.
+
+/// `KVM_API_VERSION`: the only version `KVM_GET_API_VERSION`
+/// may return for the stable ABI (api.rst §4.1).
+pub const KVM_API_VERSION: u32 = 12;
+/// Ioctl type byte for every KVM ioctl.
+pub const KVMIO: u32 = 0xAE;
+
+const IOC_NONE: u32 = 0;
+const IOC_WRITE: u32 = 1;
+const IOC_READ: u32 = 2;
+
+const fn ioc(dir: u32, nr: u32, size: u32) -> u32 {
+    (dir << 30) | (size << 16) | (KVMIO << 8) | nr
+}
+const fn io(nr: u32) -> u32 {
+    ioc(IOC_NONE, nr, 0)
+}
+const fn ior(nr: u32, size: u32) -> u32 {
+    ioc(IOC_READ, nr, size)
+}
+const fn iow(nr: u32, size: u32) -> u32 {
+    ioc(IOC_WRITE, nr, size)
+}
+const fn iowr(nr: u32, size: u32) -> u32 {
+    ioc(IOC_READ | IOC_WRITE, nr, size)
+}
+
+// Wire sizes of the core structs owned by #3465 (probe-verified).
+pub const KVM_USERSPACE_MEMORY_REGION_SIZE: usize = 32;
+pub const KVM_REGS_SIZE: usize = 144;
+pub const KVM_SREGS_SIZE: usize = 312;
+pub const KVM_RUN_SIZE: usize = 2352;
+
+// System ioctls (on the /dev/kvm fd).
+pub const KVM_GET_API_VERSION: u32 = io(0x00);
+pub const KVM_CREATE_VM: u32 = io(0x01);
+pub const KVM_GET_MSR_INDEX_LIST: u32 = iowr(0x02, 4);
+pub const KVM_CHECK_EXTENSION: u32 = io(0x03);
+pub const KVM_GET_VCPU_MMAP_SIZE: u32 = io(0x04);
+pub const KVM_GET_SUPPORTED_CPUID: u32 = iowr(0x05, 8);
+pub const KVM_GET_EMULATED_CPUID: u32 = iowr(0x09, 8);
+pub const KVM_GET_MSR_FEATURE_INDEX_LIST: u32 = iowr(0x0a, 8);
+
+// VM ioctls (on a VM fd).
+pub const KVM_CREATE_VCPU: u32 = io(0x41);
+pub const KVM_SET_USER_MEMORY_REGION: u32 = iow(0x46, KVM_USERSPACE_MEMORY_REGION_SIZE as u32);
+pub const KVM_CREATE_IRQCHIP: u32 = io(0x60);
+pub const KVM_IRQ_LINE: u32 = iow(0x61, 8);
+pub const KVM_SET_GSI_ROUTING: u32 = iow(0x6a, 8);
+pub const KVM_IRQFD: u32 = iow(0x76, 32);
+pub const KVM_IOEVENTFD: u32 = iow(0x79, 64);
+pub const KVM_SET_CLOCK: u32 = iow(0x7b, 48);
+pub const KVM_GET_CLOCK: u32 = ior(0x7c, 48);
+pub const KVM_SET_TSC_KHZ: u32 = io(0xa2);
+pub const KVM_GET_TSC_KHZ: u32 = io(0xa3);
+pub const KVM_SIGNAL_MSI: u32 = iow(0xa5, 32);
+
+// vCPU ioctls (on a vCPU fd).
+pub const KVM_RUN: u32 = io(0x80);
+pub const KVM_GET_REGS: u32 = ior(0x81, KVM_REGS_SIZE as u32);
+pub const KVM_SET_REGS: u32 = iow(0x82, KVM_REGS_SIZE as u32);
+pub const KVM_GET_SREGS: u32 = ior(0x83, KVM_SREGS_SIZE as u32);
+pub const KVM_SET_SREGS: u32 = iow(0x84, KVM_SREGS_SIZE as u32);
+pub const KVM_INTERRUPT: u32 = iow(0x86, 4);
+pub const KVM_GET_MSRS: u32 = iowr(0x88, 8);
+pub const KVM_SET_MSRS: u32 = iow(0x89, 8);
+pub const KVM_SET_CPUID2: u32 = iow(0x90, 8);
+pub const KVM_GET_CPUID2: u32 = iowr(0x91, 8);
+pub const KVM_GET_MP_STATE: u32 = ior(0x98, 4);
+pub const KVM_SET_MP_STATE: u32 = iow(0x99, 4);
+pub const KVM_NMI: u32 = io(0x9a);
+
+// Capability ids for KVM_CHECK_EXTENSION (api.rst §4.4). Only the
+// ids this lane reasons about are named; anything else answers 0.
+pub const KVM_CAP_IRQCHIP: u32 = 0;
+pub const KVM_CAP_HLT: u32 = 1;
+pub const KVM_CAP_USER_MEMORY: u32 = 3;
+pub const KVM_CAP_EXT_CPUID: u32 = 7;
+pub const KVM_CAP_CLOCKSOURCE: u32 = 8;
+pub const KVM_CAP_NR_VCPUS: u32 = 9;
+pub const KVM_CAP_NR_MEMSLOTS: u32 = 10;
+pub const KVM_CAP_PIT: u32 = 11;
+pub const KVM_CAP_MP_STATE: u32 = 14;
+pub const KVM_CAP_COALESCED_MMIO: u32 = 15;
+pub const KVM_CAP_DESTROY_MEMORY_REGION_WORKS: u32 = 21;
+pub const KVM_CAP_USER_NMI: u32 = 22;
+pub const KVM_CAP_IRQ_ROUTING: u32 = 25;
+pub const KVM_CAP_IRQFD: u32 = 32;
+pub const KVM_CAP_IOEVENTFD: u32 = 36;
+pub const KVM_CAP_ADJUST_CLOCK: u32 = 39;
+pub const KVM_CAP_TSC_CONTROL: u32 = 60;
+pub const KVM_CAP_GET_TSC_KHZ: u32 = 61;
+pub const KVM_CAP_MAX_VCPUS: u32 = 66;
+pub const KVM_CAP_SIGNAL_MSI: u32 = 77;
+pub const KVM_CAP_READONLY_MEM: u32 = 81;
+pub const KVM_CAP_IRQFD_RESAMPLE: u32 = 82;
+pub const KVM_CAP_IOEVENTFD_NO_LENGTH: u32 = 100;
+pub const KVM_CAP_CHECK_EXTENSION_VM: u32 = 105;
+
+// `kvm_userspace_memory_region.flags` bits.
+pub const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
+pub const KVM_MEM_READONLY: u32 = 1 << 1;
+pub const KVM_MEM_GUEST_MEMFD: u32 = 1 << 2;
+
+// `kvm_irqfd.flags` bits.
+pub const KVM_IRQFD_FLAG_DEASSIGN: u32 = 1 << 0;
+pub const KVM_IRQFD_FLAG_RESAMPLE: u32 = 1 << 1;
+
+// `kvm_ioeventfd.flags` bits (enum order in linux/kvm.h).
+pub const KVM_IOEVENTFD_FLAG_DATAMATCH: u32 = 1 << 0;
+pub const KVM_IOEVENTFD_FLAG_PIO: u32 = 1 << 1;
+pub const KVM_IOEVENTFD_FLAG_DEASSIGN: u32 = 1 << 2;
+pub const KVM_IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY: u32 = 1 << 3;
+pub const KVM_IOEVENTFD_FLAG_FAST_MMIO: u32 = 1 << 4;
+
+// GSI routing entry types.
+pub const KVM_IRQ_ROUTING_IRQCHIP: u32 = 1;
+pub const KVM_IRQ_ROUTING_MSI: u32 = 2;
+
+// `kvm_clock_data.flags` bits. (1 is deliberately unused in
+// Linux: CHECK_EXTENSION returned it before flags existed.)
+pub const KVM_CLOCK_TSC_STABLE: u32 = 2;
+pub const KVM_CLOCK_REALTIME: u32 = 1 << 2;
+pub const KVM_CLOCK_HOST_TSC: u32 = 1 << 3;
+
+// `kvm_cpuid_entry2.flags` bits. Linux spells the first one
+// SIGNIFCANT; keep the ABI name recognisable, fix the spelling.
+pub const KVM_CPUID_FLAG_SIGNIFICANT_INDEX: u32 = 1 << 0;
+pub const KVM_CPUID_FLAG_STATEFUL_FUNC: u32 = 1 << 1;
+pub const KVM_CPUID_FLAG_STATE_READ_NEXT: u32 = 1 << 2;
+
+// MP states (linux/kvm.h). Only RUNNABLE/HALTED are modelled in
+// this slice; the rest are named so validation can reject them
+// by value rather than by accident.
+pub const KVM_MP_STATE_RUNNABLE: u32 = 0;
+pub const KVM_MP_STATE_UNINITIALIZED: u32 = 1;
+pub const KVM_MP_STATE_INIT_RECEIVED: u32 = 2;
+pub const KVM_MP_STATE_HALTED: u32 = 3;
+pub const KVM_MP_STATE_SIPI_RECEIVED: u32 = 4;
+pub const KVM_MP_STATE_STOPPED: u32 = 5;
+
+// KVM paravirt MSRs (asm/kvm_para.h). The _NEW range is the
+// current ABI; the legacy 0x11/0x12 pair is deprecated in Linux
+// but guests still probe it, so both are recognised.
+pub const MSR_KVM_WALL_CLOCK: u32 = 0x11;
+pub const MSR_KVM_SYSTEM_TIME: u32 = 0x12;
+pub const MSR_KVM_WALL_CLOCK_NEW: u32 = 0x4b56_4d00;
+pub const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+pub const MSR_KVM_ASYNC_PF_EN: u32 = 0x4b56_4d02;
+pub const MSR_KVM_STEAL_TIME: u32 = 0x4b56_4d03;
+pub const MSR_KVM_PV_EOI_EN: u32 = 0x4b56_4d04;
+pub const MSR_KVM_POLL_CONTROL: u32 = 0x4b56_4d05;
+/// Bit 0 of a paravirt MSR value enables the feature; the rest
+/// of the value is the guest-physical address of the shared page.
+pub const KVM_MSR_ENABLED: u64 = 1;
+
+// CPUID hypervisor leaves and KVM feature bits (bit positions in
+// leaf 0x40000001 EAX, asm/kvm_para.h).
+pub const KVM_CPUID_SIGNATURE: u32 = 0x4000_0000;
+pub const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
+pub const KVM_FEATURE_CLOCKSOURCE: u32 = 1 << 0;
+pub const KVM_FEATURE_CLOCKSOURCE2: u32 = 1 << 3;
+pub const KVM_FEATURE_STEAL_TIME: u32 = 1 << 5;
+pub const KVM_FEATURE_PV_EOI: u32 = 1 << 6;
+pub const KVM_FEATURE_PV_UNHALT: u32 = 1 << 7;
+pub const KVM_FEATURE_PV_TLB_FLUSH: u32 = 1 << 9;
+pub const KVM_FEATURE_PV_SEND_IPI: u32 = 1 << 11;
+pub const KVM_FEATURE_POLL_CONTROL: u32 = 1 << 12;
+
+/// Features this host actually implements at the model layer:
+/// kvmclock (both MSR generations) and steal-time production.
+/// PV_EOI/PV_UNHALT/SEND_IPI/TLB_FLUSH need the execution backend
+/// and an in-kernel LAPIC story, so they are masked out of any
+/// guest CPUID a VMM tries to install — advertising them would
+/// make a Linux guest take paths that fault.
+pub const KVM_FEATURES_IMPLEMENTED: u32 =
+    KVM_FEATURE_CLOCKSOURCE | KVM_FEATURE_CLOCKSOURCE2 | KVM_FEATURE_STEAL_TIME;
+
+/// `struct kvm_interrupt` (4 bytes): vector to inject.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmInterrupt {
+    pub irq: u32,
+}
+
+/// `struct kvm_msr_entry` (16 bytes).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmMsrEntry {
+    pub index: u32,
+    pub reserved: u32,
+    pub data: u64,
+}
+
+/// `struct kvm_cpuid_entry2` (40 bytes).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmCpuidEntry2 {
+    pub function: u32,
+    pub index: u32,
+    pub flags: u32,
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+    pub padding: [u32; 3],
+}
+
+/// `struct kvm_irqfd` (32 bytes).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmIrqfd {
+    pub fd: u32,
+    pub gsi: u32,
+    pub flags: u32,
+    pub resamplefd: u32,
+    pub pad: [u8; 16],
+}
+
+/// `struct kvm_ioeventfd` (64 bytes).
+// NOTE: manual Default — array Default is capped at 32 elements
+// on the pinned toolchain, so deriving it fails on pad[36].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmIoeventfd {
+    pub datamatch: u64,
+    pub addr: u64,
+    pub len: u32,
+    pub fd: i32,
+    pub flags: u32,
+    pub pad: [u8; 36],
+}
+
+impl Default for KvmIoeventfd {
+    fn default() -> Self {
+        Self {
+            datamatch: 0,
+            addr: 0,
+            len: 0,
+            fd: 0,
+            flags: 0,
+            pad: [0; 36],
+        }
+    }
+}
+
+/// `struct kvm_irq_routing_entry` (48 bytes). The union is kept
+/// as raw words; `irq::RoutingEntry` decodes the two entry types
+/// x86 uses (irqchip pin, MSI).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmIrqRoutingEntry {
+    pub gsi: u32,
+    pub type_: u32,
+    pub flags: u32,
+    pub pad: u32,
+    pub u: [u32; 8],
+}
+
+/// `struct kvm_clock_data` (48 bytes).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmClockData {
+    pub clock: u64,
+    pub flags: u32,
+    pub pad0: u32,
+    pub realtime: u64,
+    pub host_tsc: u64,
+    pub pad: [u32; 4],
+}
+
+/// `struct kvm_irq_level` (8 bytes): GSI + level for IRQ_LINE.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmIrqLevel {
+    pub irq: u32,
+    pub level: u32,
+}
+
+/// `struct kvm_msi` (32 bytes) for KVM_SIGNAL_MSI.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmMsi {
+    pub address_lo: u32,
+    pub address_hi: u32,
+    pub data: u32,
+    pub flags: u32,
+    pub devid: u32,
+    pub pad: [u8; 12],
+}
+
+/// `struct kvm_mp_state` (4 bytes).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmMpState {
+    pub mp_state: u32,
+}
+
+// Layout + ioctl-number fixtures, probe-verified against the
+// system UAPI headers (see module header).
+const _: () = {
+    assert!(core::mem::size_of::<KvmInterrupt>() == 4);
+    assert!(core::mem::size_of::<KvmMsrEntry>() == 16);
+    assert!(core::mem::size_of::<KvmCpuidEntry2>() == 40);
+    assert!(core::mem::size_of::<KvmIrqfd>() == 32);
+    assert!(core::mem::size_of::<KvmIoeventfd>() == 64);
+    assert!(core::mem::size_of::<KvmIrqRoutingEntry>() == 48);
+    assert!(core::mem::size_of::<KvmClockData>() == 48);
+    assert!(core::mem::size_of::<KvmIrqLevel>() == 8);
+    assert!(core::mem::size_of::<KvmMsi>() == 32);
+    assert!(core::mem::size_of::<KvmMpState>() == 4);
+    assert!(KVM_GET_API_VERSION == 0xAE00);
+    assert!(KVM_CREATE_VM == 0xAE01);
+    assert!(KVM_GET_MSR_INDEX_LIST == 0xC004_AE02);
+    assert!(KVM_CHECK_EXTENSION == 0xAE03);
+    assert!(KVM_GET_VCPU_MMAP_SIZE == 0xAE04);
+    assert!(KVM_GET_SUPPORTED_CPUID == 0xC008_AE05);
+    assert!(KVM_CREATE_VCPU == 0xAE41);
+    assert!(KVM_SET_USER_MEMORY_REGION == 0x4020_AE46);
+    assert!(KVM_CREATE_IRQCHIP == 0xAE60);
+    assert!(KVM_IRQ_LINE == 0x4008_AE61);
+    assert!(KVM_SET_GSI_ROUTING == 0x4008_AE6A);
+    assert!(KVM_IRQFD == 0x4020_AE76);
+    assert!(KVM_IOEVENTFD == 0x4040_AE79);
+    assert!(KVM_SET_CLOCK == 0x4030_AE7B);
+    assert!(KVM_GET_CLOCK == 0x8030_AE7C);
+    assert!(KVM_SET_TSC_KHZ == 0xAEA2);
+    assert!(KVM_GET_TSC_KHZ == 0xAEA3);
+    assert!(KVM_SIGNAL_MSI == 0x4020_AEA5);
+    assert!(KVM_RUN == 0xAE80);
+    assert!(KVM_GET_REGS == 0x8090_AE81);
+    assert!(KVM_SET_REGS == 0x4090_AE82);
+    assert!(KVM_GET_SREGS == 0x8138_AE83);
+    assert!(KVM_SET_SREGS == 0x4138_AE84);
+    assert!(KVM_INTERRUPT == 0x4004_AE86);
+    assert!(KVM_GET_MSRS == 0xC008_AE88);
+    assert!(KVM_SET_MSRS == 0x4008_AE89);
+    assert!(KVM_SET_CPUID2 == 0x4008_AE90);
+    assert!(KVM_GET_CPUID2 == 0xC008_AE91);
+    assert!(KVM_GET_MP_STATE == 0x8004_AE98);
+    assert!(KVM_SET_MP_STATE == 0x4004_AE99);
+    assert!(KVM_NMI == 0xAE9A);
+};
+
+/// Errnos dispatch returns, as positive values; the chardev
+/// bridge negates them into the Linux syscall return convention.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Errno {
+    Eperm = 1,
+    Eintr = 4,
+    Eio = 5,
+    E2big = 7,
+    Enomem = 12,
+    Eacces = 13,
+    Efault = 14,
+    Eexist = 17,
+    Enodev = 19,
+    Einval = 22,
+    Enotty = 25,
+    Enospc = 28,
+    Enosys = 38,
+}
+
+impl Errno {
+    pub fn code(self) -> i32 {
+        self as i32
+    }
+}
+
+pub type KvmResult<T> = Result<T, Errno>;
+
+/// Little-endian field readers/writers for the byte-buffer
+/// marshalling the host layer does until #3465's typed structs
+/// land. Callers bounds-check the buffer first; these index
+/// directly and panic on a short buffer, which is a host-layer
+/// bug, not guest input (guest input is length-checked at
+/// dispatch before any field is read).
+pub fn get_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+pub fn get_u64(buf: &[u8], off: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&buf[off..off + 8]);
+    u64::from_le_bytes(b)
+}
+
+pub fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+pub fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_version_is_12() {
+        assert_eq!(KVM_API_VERSION, 12);
+    }
+
+    #[test]
+    fn implemented_features_are_a_subset_of_named_bits() {
+        let named = KVM_FEATURE_CLOCKSOURCE
+            | KVM_FEATURE_CLOCKSOURCE2
+            | KVM_FEATURE_STEAL_TIME
+            | KVM_FEATURE_PV_EOI
+            | KVM_FEATURE_PV_UNHALT
+            | KVM_FEATURE_PV_TLB_FLUSH
+            | KVM_FEATURE_PV_SEND_IPI
+            | KVM_FEATURE_POLL_CONTROL;
+        assert_eq!(KVM_FEATURES_IMPLEMENTED & !named, 0);
+        // The execution-backend features must stay masked out.
+        assert_eq!(KVM_FEATURES_IMPLEMENTED & KVM_FEATURE_PV_SEND_IPI, 0);
+        assert_eq!(KVM_FEATURES_IMPLEMENTED & KVM_FEATURE_PV_TLB_FLUSH, 0);
+    }
+}

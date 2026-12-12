@@ -190,6 +190,7 @@ members = [
     "modules/rt",
     "modules/rt-smoke",
     "modules/test-module",
+    "virt",
 ]
 # narf-testbin / userspace/init / userspace/shell are built out-of-
 # line by verification's build.rs (and by cargo narf's iso-boot path)

@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! narf-virt — KVM host support: the `/dev/kvm` userspace
+//! surface, vCPU thread model, and interrupt/timer foundations.
+//!
+//! Spec: `virt/specification/spec.md`. Programme:
+//! `~/workspace/queue/narf-kvm-programme-2026-12-11.md`,
+//! tracker #3436, this slice #3541.
+//!
+//! Placement (programme §2): root-mode authority cannot be
+//! confined by a protection domain, so this crate is TCB,
+//! owned like the memory domain manager, capability-gated at
+//! its API surface. Policy and device emulation stay in the
+//! userspace VMM. The crate is built-in behind the eventual
+//! config gate and allocates nothing until a VM is created
+//! (lazy-use rule): no VMXON regions, no EPT pools, no vCPU
+//! state at boot.
+//!
+//! What is here (P2/P3a foundations):
+//! - [`host`]: chardev model, capability-gated open, fd
+//!   hierarchy (system/vm/vcpu), ioctl dispatch toward Linux
+//!   ABI v12 parity, honest `KVM_CHECK_EXTENSION`.
+//! - [`memslot`]: `KVM_SET_USER_MEMORY_REGION` registry with
+//!   injected pin validation; frame/TCB memory can never be a
+//!   memslot.
+//! - [`vcpu`]: vCPU thread model (scheduler task mode bit,
+//!   forced-exit flag, HLT wait queue), `kvm_run` exit
+//!   marshalling, regs/sregs storage, default-deny MSRs,
+//!   CPUID2 filtering. Execution is behind
+//!   [`vcpu::VcpuBackend`], implemented by the SVM/VMX lanes;
+//!   with no backend, `KVM_RUN` is `ENOSYS` + `FAIL_ENTRY`.
+//! - [`irq`]: userspace-irqchip injection path —
+//!   `KVM_INTERRUPT`, irqfd/ioeventfd tables and matching, GSI
+//!   routing types.
+//! - [`clock`]: kvmclock pvclock page production,
+//!   steal-time production (guest half in
+//!   `memory/src/kvm_pv.rs`), TSC offset/scaling types.
+//! - [`abi`]: ioctl numbers, capability ids and the extended
+//!   UAPI structs. Core types (`kvm_regs`/`kvm_sregs`/
+//!   `kvm_run`/memory-region) are owned by
+//!   `compat/linux-kvm-uapi` (#3465) and are marshalled as
+//!   byte buffers here until that merges.
+//!
+//! What is NOT here: VMRUN/VMLAUNCH and exit handling
+//! (sibling lanes), EPT/NPT construction (#3465), in-kernel
+//! irqchip/PIT (P3b), devfs/chardev syscall wiring, eventfd
+//! subsystem hookup, hardware validation. Nothing in this
+//! crate has run a guest.
+
+#![no_std]
+#![deny(missing_debug_implementations)]
+
+extern crate alloc;
+
+pub mod abi;
+pub mod clock;
+pub mod host;
+pub mod irq;
+pub mod memslot;
+pub mod vcpu;
