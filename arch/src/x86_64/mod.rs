@@ -36,6 +36,7 @@ pub mod k10temp;
 pub mod kernel_ctx;
 pub mod keylocker;
 pub mod kpti;
+pub mod kvm_backend;
 pub mod lam;
 pub mod lass;
 pub mod lbr;
