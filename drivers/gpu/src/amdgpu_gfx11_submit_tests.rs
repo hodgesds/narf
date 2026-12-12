@@ -1360,3 +1360,35 @@ kernel_test_in!(
     "drivers/gpu/gfx11-submit",
     gfx11_queued_job_hold_survives_ring_progress
 );
+
+fn gfx11_fence_park_wakes_on_notify_not_poll_cap() -> TestResult {
+    use core::task::{Context, Waker};
+    // A park with a far deadline must stay pending until a fence notify
+    // (the IH EOP path), then resolve on the next poll — the wait no
+    // longer sleeps out a fixed 1 ms interval after completion.
+    let observed = crate::amdgpu_fence_navi22::change_sequence();
+    let deadline = narf_time::monotonic_ns().saturating_add(60_000_000_000);
+    let mut park = alloc::boxed::Box::pin(Navi31Submitter::park(observed, deadline));
+    let mut cx = Context::from_waker(Waker::noop());
+    if park.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("a fence park must wait for a notify or its cap");
+    }
+    crate::amdgpu_fence_navi22::notify_all();
+    if park.as_mut().poll(&mut cx).is_pending() {
+        return TestResult::Fail("a fence notify must wake the park at once");
+    }
+    // A notify that landed between the caller's sample and the park is
+    // not lost: the observed sequence is already stale, so the park
+    // resolves immediately.
+    let stale = crate::amdgpu_fence_navi22::change_sequence();
+    crate::amdgpu_fence_navi22::notify_all();
+    let mut park = alloc::boxed::Box::pin(Navi31Submitter::park(stale, deadline));
+    if park.as_mut().poll(&mut cx).is_pending() {
+        return TestResult::Fail("a notify before the park must not be lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx11-submit",
+    gfx11_fence_park_wakes_on_notify_not_poll_cap
+);
