@@ -183,6 +183,9 @@ crate::__mt_quirk_bitflags! {
         const DISABLE_WAKEUP           = 1 << 21;
         const ORIENTATION_INVERT       = 1 << 22;
         const APPLE_TOUCHBAR           = 1 << 23;
+        const YOGABOOK9I               = 1 << 24;
+        const KEEP_LATENCY_ON_CLOSE    = 1 << 25;
+        const IGNORE_FEATURE_ID_MISMATCH = 1 << 26;
     }
 }
 
@@ -196,9 +199,16 @@ pub enum MtClass {
     Confidence = 0x0003,
     ConfidenceContactId = 0x0004,
     ConfidenceMinusOne = 0x0005,
+    DualInrangeContactId = 0x0006,
+    DualInrangeContactNumber = 0x0007,
+    InrangeContactNumber = 0x0009,
     Nsmu = 0x000a,
     Win8 = 0x0012,
     ExportAllInputs = 0x0013,
+    Win8ForceMultiInput = 0x0015,
+    Win8DisableWakeup = 0x0016,
+    Win8NoStickyFingers = 0x0017,
+    Win8KeepLatencyOnClose = 0x0019,
     /// Win8 PTP, force multi-input, not-seen-means-up — Goodix
     /// GT7868Q (Linux `MT_CLS_WIN_8_FORCE_MULTI_INPUT_NSMU`).
     Win8ForceMultiInputNsmu = 0x0018,
@@ -326,6 +336,99 @@ const MT_CLASSES: &[MtClassEntry] = &[
                 | MtQuirks::WIN8_PTP_BUTTONS.bits()
                 | MtQuirks::FORCE_MULTI_INPUT.bits()
                 | MtQuirks::NOT_SEEN_MEANS_UP.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+    },
+    // MT_CLS_DUAL_INRANGE_CONTACTID — two contacts, validity is
+    // the in-range bit, slot is the contact id.
+    // Linux: hid-multitouch.c:528-534 (maxcontacts = 2).
+    MtClassEntry {
+        class: MtClass::DualInrangeContactId,
+        quirks: MtQuirks(MtQuirks::VALID_IS_INRANGE.bits() | MtQuirks::SLOT_IS_CONTACTID.bits()),
+        max_contacts: 2,
+        is_indirect: true,
+    },
+    // MT_CLS_DUAL_INRANGE_CONTACTNUMBER — as above, slot is the
+    // contact number. Linux: hid-multitouch.c:536-542.
+    MtClassEntry {
+        class: MtClass::DualInrangeContactNumber,
+        quirks: MtQuirks(
+            MtQuirks::VALID_IS_INRANGE.bits() | MtQuirks::SLOT_IS_CONTACTNUMBER.bits(),
+        ),
+        max_contacts: 2,
+        is_indirect: true,
+    },
+    // MT_CLS_INRANGE_CONTACTNUMBER.
+    // Linux: hid-multitouch.c:544-548.
+    MtClassEntry {
+        class: MtClass::InrangeContactNumber,
+        quirks: MtQuirks(
+            MtQuirks::VALID_IS_INRANGE.bits() | MtQuirks::SLOT_IS_CONTACTNUMBER.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+    },
+    // MT_CLS_WIN_8_FORCE_MULTI_INPUT — Win8 bundle plus
+    // FORCE_MULTI_INPUT. Linux: hid-multitouch.c:574-590.
+    MtClassEntry {
+        class: MtClass::Win8ForceMultiInput,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::STICKY_FINGERS.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits()
+                | MtQuirks::FORCE_MULTI_INPUT.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+    },
+    // MT_CLS_WIN_8_DISABLE_WAKEUP — Win8 bundle plus
+    // DISABLE_WAKEUP: suspend forces report-none even when the
+    // device may wake the system (consumed by i2c_hid_pm).
+    // Linux: hid-multitouch.c:610-626.
+    MtClassEntry {
+        class: MtClass::Win8DisableWakeup,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::STICKY_FINGERS.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits()
+                | MtQuirks::DISABLE_WAKEUP.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+    },
+    // MT_CLS_WIN_8_NO_STICKY_FINGERS — Win8 bundle without
+    // STICKY_FINGERS. Linux: hid-multitouch.c:628-640.
+    MtClassEntry {
+        class: MtClass::Win8NoStickyFingers,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+    },
+    // MT_CLS_WIN_8_KEEP_LATENCY_ON_CLOSE — Win8 bundle plus
+    // KEEP_LATENCY_ON_CLOSE. Linux: hid-multitouch.c:642-658.
+    MtClassEntry {
+        class: MtClass::Win8KeepLatencyOnClose,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::STICKY_FINGERS.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits()
+                | MtQuirks::KEEP_LATENCY_ON_CLOSE.bits(),
         ),
         max_contacts: 0,
         is_indirect: true,
@@ -989,6 +1092,14 @@ impl MtDevice {
         button_type: mt_features::ButtonType,
         profile: MtProfile,
     ) -> Arc<Self> {
+        // The slot table is the hard bound: a device admitted
+        // with more contacts than MAX_SLOTS could never use the
+        // excess slots (map_contact drops them), so clamp here
+        // rather than advertise capacity the pump cannot serve
+        // (issue #2800). Linux sizes its slot bitmap to
+        // maxcontacts instead; raising MAX_SLOTS is the
+        // follow-up if a >16-contact device is ever in scope.
+        let max_contacts = max_contacts.clamp(1, MAX_SLOTS as u8);
         let dev = Arc::new(MtDevice {
             shape,
             class,
