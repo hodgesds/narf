@@ -189,9 +189,12 @@ pub(super) fn prepare<A: BootAllocator>(
             image.zero_fill();
             ring.zero_fill();
             let golden = &state_of(&r.engines, lane.engine).golden;
-            for offset in (REGS..u64::from(image.size_pages()) * 4096).step_by(4) {
-                image.write32(offset, golden.read32(offset));
-            }
+            image.copy_range_from(
+                REGS,
+                golden,
+                REGS,
+                u64::from(image.size_pages()) * 4096 - REGS,
+            );
             spec.user.restore_lane(image, index + 1);
             image.write32(REGS + 3 * 4, 0x00090008);
             image.write32(REGS + 5 * 4, 0);
