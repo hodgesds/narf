@@ -160,7 +160,7 @@ fn with_pack<R>(
         .and_then(|sub| sub.batteries().iter().find(|b| b.slot() == slot))
         .ok_or(SbsError::NotPresent)?;
     bat.select_and_verify()?;
-    f(&*bat.transport)
+    f(&bat.transport)
 }
 
 fn read(slot: u8, command: u8) -> Result<u16, SbsError> {
