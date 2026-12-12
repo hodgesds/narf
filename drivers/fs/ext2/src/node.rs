@@ -782,10 +782,11 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         Some((start, end))
     }
 
-    /// `ext4_jbd2_inode_add_write`: blocks were allocated under data this
-    /// inode only has in its page cache. On a journaled volume the running
-    /// transaction now references them, so the data must reach the device
-    /// before it commits.
+    /// `ext4_jbd2_inode_add_write`: blocks were allocated, or an unwritten
+    /// extent converted, under data this inode only has in its page
+    /// cache. On a journaled volume the running transaction now
+    /// references them, so the data must reach the device before it
+    /// commits.
     fn queue_ordered(&self) {
         use core::sync::atomic::Ordering;
         if self.volume.journaling() && !self.ordered.swap(true, Ordering::AcqRel) {
@@ -978,7 +979,18 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             || inode.size != before.size
             || inode.ctime != before.ctime
             || inode.mtime != before.mtime;
-        if allocated {
+        if wrote > 0 {
+            // `data=ordered` at inode granularity: queue on every buffered
+            // write, not only an allocating one. Converting an unwritten
+            // extent in an external leaf block changes neither `i_blocks`
+            // nor the inode's root, so `allocated` misses it, yet the
+            // running transaction now makes the block's contents file
+            // data — committing it before the dirty page is written
+            // exposes the zero-fill (or stale bytes) after a crash,
+            // where Linux's `ext4_jbd2_inode_add_write` orders the data
+            // of every buffer the write allocated or converted. The
+            // queue is deduplicated per transaction, and the commit
+            // writes this inode's dirty pages either way once queued.
             self.queue_ordered();
         }
         // On a journaled volume the inode goes to the journal with the
