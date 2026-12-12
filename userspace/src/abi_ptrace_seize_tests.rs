@@ -1578,25 +1578,37 @@ kernel_test_in!("syscall_abi", smoke_abi_ptrace_step_over_a_syscall_traps);
 /// PTRACE_SECCOMP_GET_FILTER returns a filter's program as the thread gave it,
 /// counted from the oldest (`ENOENT` past the newest), and its length;
 /// PTRACE_SECCOMP_GET_METADATA its flags, in no fewer than 8 bytes
-/// (`EINVAL`). PTRACE_GET_RSEQ_CONFIGURATION is EIO, as on a kernel without
-/// rseq.
+/// (`EINVAL`). PTRACE_GET_RSEQ_CONFIGURATION gives the thread's rseq
+/// registration, in as many bytes as asked of its 24, and returns 24 (as a
+/// Linux host does).
 fn smoke_abi_ptrace_seccomp_filters_and_rseq() -> TestResult {
     use crate::ptrace::{
         PTRACE_GET_RSEQ_CONFIGURATION, PTRACE_SECCOMP_GET_FILTER, PTRACE_SECCOMP_GET_METADATA,
     };
+    const RSEQ_SIG: u64 = 0x5305_3053;
     // ld [0] (nr); ret ALLOW
     let prog: [u64; 2] = [
         0x20,
         0x06 | (u64::from(crate::seccomp::SECCOMP_RET_ALLOW) << 32),
     ];
+    // A legacy `struct rseq`, 32-byte aligned.
+    #[repr(C, align(32))]
+    struct Area([u8; 32]);
+    let area = core::cell::UnsafeCell::new(Area([0; 32]));
+    let area = &area;
+    let area_ptr = || area.get() as u64;
     let result = with_tracee(|| {
         set_task(SIB_TASK);
         let fprog: [u64; 2] = [2, prog.as_ptr() as u64];
         // seccomp(SECCOMP_SET_MODE_FILTER), as a thread with CAP_SYS_ADMIN.
         let attached = call(Syscall::Seccomp.raw(), a2(1, 0, fprog.as_ptr() as u64));
+        let registered = call(Syscall::Rseq.raw(), a3(area_ptr(), 32, 0, RSEQ_SIG));
         set_task(FAKE_TASK);
         if attached != Some(0) {
             return Err("the thread could not attach a filter");
+        }
+        if registered != Some(0) {
+            return Err("the thread could not register rseq");
         }
         trap_seized(0)?;
         let mut got = [0u64; 2];
@@ -1634,19 +1646,39 @@ fn smoke_abi_ptrace_seccomp_filters_and_rseq() -> TestResult {
         {
             return Err("PTRACE_SECCOMP_GET_METADATA did not give the filter's flags");
         }
-        let mut conf = [0u8; 24];
+        let mut conf = [0xFFu8; 32];
         if ptrace(
             PTRACE_GET_RSEQ_CONFIGURATION,
             SIB_TID,
-            24,
+            32,
             conf.as_mut_ptr() as u64,
-        ) != Some(EIO)
+        ) != Some(24)
         {
-            return Err("PTRACE_GET_RSEQ_CONFIGURATION is not EIO without rseq");
+            return Err("PTRACE_GET_RSEQ_CONFIGURATION does not return its size");
+        }
+        let mut want = [0u8; 24];
+        want[..8].copy_from_slice(&area_ptr().to_ne_bytes());
+        want[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        want[12..16].copy_from_slice(&(RSEQ_SIG as u32).to_ne_bytes());
+        if conf[..24] != want || conf[24..].iter().any(|&b| b != 0xFF) {
+            return Err("PTRACE_GET_RSEQ_CONFIGURATION gives pointer, size, signature, 0, 0");
+        }
+        let mut short = [0xFFu8; 24];
+        if ptrace(
+            PTRACE_GET_RSEQ_CONFIGURATION,
+            SIB_TID,
+            4,
+            short.as_mut_ptr() as u64,
+        ) != Some(24)
+            || short[..4] != want[..4]
+            || short[4..].iter().any(|&b| b != 0xFF)
+        {
+            return Err("a shorter PTRACE_GET_RSEQ_CONFIGURATION copies only what fits");
         }
         Ok(())
     });
     crate::seccomp::release_task(SIB_TASK);
+    crate::rseq::__test_reset(SIB_TASK);
     result
 }
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_seccomp_filters_and_rseq);

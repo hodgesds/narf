@@ -1851,8 +1851,9 @@ filter's program as it was given (filters counted from the oldest, `ENOENT`
 past the newest, `EINVAL` without filter mode) and `PTRACE_SECCOMP_GET_METADATA`
 its `filter_off` and `SECCOMP_FILTER_FLAG_LOG`, in at least 8 bytes; both need
 `CAP_SYS_ADMIN` and a tracer with no seccomp of its own (`EACCES`).
-`PTRACE_GET_RSEQ_CONFIGURATION` is `EIO`, as on a kernel without rseq, which
-NARF's `rseq(2)` (`ENOSYS`) is.
+`PTRACE_GET_RSEQ_CONFIGURATION` copies `min(addr, 24)` bytes of the thread's
+`struct ptrace_rseq_configuration` (area pointer, length, signature, flags 0,
+padding 0; all 0 without a registration) and returns 24.
 
 Syscall user dispatch (`prctl(PR_SET_SYSCALL_USER_DISPATCH)`, x86_64 only, as
 Linux has it only with the generic entry that arm64 does not use: `EINVAL`

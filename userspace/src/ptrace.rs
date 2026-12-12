@@ -2241,6 +2241,25 @@ fn check_ptrace_options(caller: u64, data: u64) -> Result<(), i64> {
     Ok(())
 }
 
+/// `ptrace_get_rseq_configuration`: the tracee's rseq registration as
+/// `struct ptrace_rseq_configuration` (`rseq_abi_pointer`, `rseq_abi_size`,
+/// `signature`, `flags` 0, padding), of which `min(addr, 24)` bytes are
+/// copied; the return is the structure's size whatever was copied.
+fn ptrace_get_rseq_configuration(task: u64, addr: u64, data: u64) -> SyscallReturn {
+    const SIZE: usize = 24;
+    let (ptr, len, sig) = crate::task::task_get(task).map_or((0, 0, 0), |t| t.rseq.config());
+    let mut conf = [0u8; SIZE];
+    conf[0..8].copy_from_slice(&ptr.to_ne_bytes());
+    conf[8..12].copy_from_slice(&len.to_ne_bytes());
+    conf[12..16].copy_from_slice(&sig.to_ne_bytes());
+    let n = core::cmp::min(addr, SIZE as u64) as usize;
+    // SAFETY: data is the tracer's user pointer, range-checked by the copy.
+    match unsafe { copy_to_user(data, &conf[..n]) } {
+        Ok(_) => ok(SIZE as u64),
+        Err(_) => errno_ret(EFAULT),
+    }
+}
+
 /// `ptrace_attach`, for PTRACE_ATTACH and PTRACE_SEIZE.
 fn ptrace_attach(caller: u64, task: u64, request: u64, addr: u64, flags: u64) -> SyscallReturn {
     let seize = request == PTRACE_SEIZE;
@@ -2564,9 +2583,7 @@ fn ptrace_request(
         PTRACE_SET_SYSCALL_INFO => ptrace_set_syscall_info(pid, addr, data),
         PTRACE_SECCOMP_GET_FILTER => crate::seccomp::get_filter(caller, task, addr, data),
         PTRACE_SECCOMP_GET_METADATA => crate::seccomp::get_metadata(caller, task, addr, data),
-        // NARF has no rseq (`rseq(2)` is ENOSYS, as with CONFIG_RSEQ=n), and
-        // such a kernel has no PTRACE_GET_RSEQ_CONFIGURATION either: EIO.
-        PTRACE_GET_RSEQ_CONFIGURATION => errno_ret(EIO),
+        PTRACE_GET_RSEQ_CONFIGURATION => ptrace_get_rseq_configuration(task, addr, data),
         PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG => {
             // `struct ptrace_sud_config` is all of `addr` bytes (`EINVAL`).
             if addr != crate::sud::SUD_CONFIG_SIZE || cfg!(not(target_arch = "x86_64")) {
