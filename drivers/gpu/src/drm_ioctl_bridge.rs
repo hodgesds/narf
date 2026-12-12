@@ -3409,11 +3409,10 @@ const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
 /// DRM_FORMAT_ARGB8888, which a CPU copy shows as XRGB8888.
 const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
 
-/// `(plane_id, crtc_index)` for the synthesised primary planes.
-fn synth_planes(card: &crate::drm::card::Card) -> alloc::vec::Vec<(u32, u32)> {
-    (0..card.crtcs.len() as u32)
-        .map(|i| (PLANE_ID_BASE + i, i))
-        .collect()
+/// Synthesized primary plane IDs are contiguous in CRTC order.
+fn primary_plane_index(card: &crate::drm::card::Card, plane: u32) -> Option<usize> {
+    let index = plane.checked_sub(PLANE_ID_BASE)? as usize;
+    (index < card.crtcs.len()).then_some(index)
 }
 
 /// DRM_IOCTL_MODE_GETPLANERESOURCES — `struct drm_mode_get_plane_res
@@ -3432,14 +3431,12 @@ fn handle_getplane_res(
     // The primaries, then a native card's overlay and cursor planes.
     let planes: Vec<u32> = {
         let card = mode_state.lock();
-        let planes: Vec<_> = synth_planes(&card).into_iter().map(|(id, _)| id).collect();
+        let planes = (0..card.crtcs.len() as u32).map(|index| PLANE_ID_BASE + index);
         #[cfg(feature = "amdgpu")]
         let planes = planes
-            .into_iter()
             .chain(crate::drm_native_planes::overlay_ids(&card))
-            .chain(crate::drm_native_planes::cursor_ids(&card))
-            .collect();
-        planes
+            .chain(crate::drm_native_planes::cursor_ids(&card));
+        planes.collect()
     };
     if plane_id_ptr != 0 && user_count as usize >= planes.len() {
         let mut buf: Vec<u8> = Vec::with_capacity(planes.len() * 4);
@@ -3471,11 +3468,8 @@ fn handle_getplane(
     let fmt_ptr = u64::from_le_bytes(out[24..32].try_into().unwrap());
     let (possible_crtcs, formats, bound) = {
         let card = mode_state.lock();
-        match synth_planes(&card)
-            .into_iter()
-            .find(|(id, _)| *id == plane_id)
-        {
-            Some((_, crtc_idx)) => (
+        match primary_plane_index(&card, plane_id) {
+            Some(crtc_idx) => (
                 1u32 << crtc_idx,
                 {
                     #[cfg(feature = "intel")]
@@ -4615,7 +4609,7 @@ fn set_property_object(
         let native = crate::drm_native_planes::plane_state(card, obj_id).is_some();
         #[cfg(not(feature = "amdgpu"))]
         let native = false;
-        native || synth_planes(card).iter().any(|(id, _)| *id == obj_id)
+        native || primary_plane_index(card, obj_id).is_some()
     };
     let found = [
         (DRM_MODE_OBJECT_CONNECTOR, card.connector(obj_id).is_ok()),
@@ -5413,13 +5407,10 @@ fn handle_obj_getproperties(
             }
             (props, values)
         } else if obj_type == DRM_MODE_OBJECT_PLANE {
-            let Some((_, crtc_idx)) = synth_planes(&card)
-                .into_iter()
-                .find(|(id, _)| *id == obj_id)
-            else {
+            let Some(crtc_idx) = primary_plane_index(&card, obj_id) else {
                 return Err(invalid_at(line!()));
             };
-            let crtc = &card.crtcs[crtc_idx as usize];
+            let crtc = &card.crtcs[crtc_idx];
             let fb = crtc.primary_fb.and_then(|id| card.framebuffer(id).ok());
             #[cfg(feature = "intel")]
             let fixed_intel_view = card.intel_display;
@@ -6135,7 +6126,6 @@ fn atomic_commit(
         // effective set here even when userspace submits only a plane object.
         // prepare_signaling() reserves one event for every CRTC in that
         // completed state, which is the common KWin page-flip request shape.
-        let synthesized_planes = synth_planes(&card);
         // TEST_ONLY is KWin's hottest probe path and never carries an event;
         // avoid allocating its bookkeeping vector unless signaling was
         // actually requested.
@@ -6228,12 +6218,8 @@ fn atomic_commit(
                     }
                 }
                 state.planes.push(plane);
-            } else if let Some((_, crtc_index)) = synthesized_planes
-                .iter()
-                .copied()
-                .find(|(id, _)| *id == object_id)
-            {
-                let crtc = &card.crtcs[crtc_index as usize];
+            } else if let Some(crtc_index) = primary_plane_index(&card, object_id) {
+                let crtc = &card.crtcs[crtc_index];
                 let old_crtc_id = crtc.primary_fb.map(|_| crtc.id);
                 if let (Some(crtc_ids), Some(crtc_id)) = (event_crtc_ids.as_mut(), old_crtc_id) {
                     if !crtc_ids.contains(&crtc_id) {
@@ -7908,10 +7894,7 @@ fn note_commit_milestones(
         card.native_planes
             .iter()
             .any(|p| p.id == id && p.primary_of.is_some())
-            || (synthesized_primaries(card)
-                && id
-                    .checked_sub(PLANE_ID_BASE)
-                    .is_some_and(|i| (i as usize) < card.crtcs.len()))
+            || (synthesized_primaries(card) && primary_plane_index(card, id).is_some())
     };
     let mut now = 0u8;
     if seen & MODESET == 0 {

@@ -1473,6 +1473,15 @@ struct PlacementState {
     gate: narf_lib::mutex::Mutex<()>,
     ready: narf_lib::readiness::Readiness,
 }
+impl PlacementState {
+    fn check_live(&self) -> Result<(), FsError> {
+        if self.ready.mask() != 0 {
+            Err(FsError::NoDevice)
+        } else {
+            Ok(())
+        }
+    }
+}
 fn placement_state(card: u32) -> Result<&'static PlacementState, FsError> {
     let mut states = PLACEMENT_STATES.lock();
     if let Some((_, state)) = states.iter().find(|(id, _)| *id == card) {
@@ -1506,11 +1515,7 @@ pub(crate) fn mark_placement_lost(card: u32) {
 }
 
 pub(crate) fn ensure_placement_live(card: u32) -> Result<(), FsError> {
-    if placement_state(card)?.ready.mask() != 0 {
-        Err(FsError::NoDevice)
-    } else {
-        Ok(())
-    }
+    placement_state(card)?.check_live()
 }
 
 struct PlacementLossWaiter {
@@ -1549,6 +1554,11 @@ pub(crate) async fn lock_placement(card: u32) -> PlacementGuard {
 /// Both waiter registrations are removed on success, refusal or cancellation.
 pub(crate) async fn lock_placement_live(card: u32) -> Result<PlacementGuard, FsError> {
     let state = placement_state(card)?;
+    // Only a caller that sleeps on the mutex needs a device-loss wakeup.
+    if let Some(held) = state.gate.try_lock_unqueued() {
+        state.check_live()?;
+        return Ok(PlacementGuard { card, _held: held });
+    }
     let waiter = PlacementLossWaiter {
         ready: &state.ready,
         id: NEXT_PLACEMENT_WAITER.fetch_add(1, Ordering::Relaxed),
@@ -1563,7 +1573,9 @@ pub(crate) async fn lock_placement_live(card: u32) -> Result<PlacementGuard, FsE
                 // Loss can race acquisition; never hand a client a guard
                 // whose reset has just been quarantined.
                 core::task::Poll::Ready(
-                    ensure_placement_live(card).map(|()| PlacementGuard { card, _held: held }),
+                    state
+                        .check_live()
+                        .map(|()| PlacementGuard { card, _held: held }),
                 )
             }
             core::task::Poll::Pending => core::task::Poll::Pending,
