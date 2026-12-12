@@ -9,12 +9,12 @@
 //! extension), so their boot behavior is unchanged: no device writes,
 //! no firmware loads, the inherited display left alone.
 //!
-//! The stages are the programme's lane order (tracker #2455); each
-//! parked owner fails closed in `run` until its lane lands. Until the
-//! first real stage exists, `run` returns the skeleton report and the
-//! inherited display is left alone — a Navi31 card boots exactly as it
-//! did before this module existed (GOP framebuffer), except the dispatch
-//! now reaches here instead of stopping inert after probe.
+//! The stages execute in Linux IP-init order (tracker #2455):
+//! MemoryTraining through Thermal run today; Cp, Sdma, Submitter,
+//! Vcn and Dcn fail closed in `run` until their prerequisites land
+//! (graphics firmware load, doorbells, verified kernel queues, the
+//! DCN executor), and the inherited GOP framebuffer is quarantined
+//! on that failure, as the handoff requires.
 //!
 //! Preparation is read-only for Navi32/33; for Navi31 it validates and
 //! copies every firmware blob and builds the VRAM inventory before
@@ -43,11 +43,23 @@ pub enum Error {
     Memory(vram::Error),
 }
 
-/// The bring-up stages, in the order the programme lands them. A stage
-/// names its tracker lane: PSP/SMU is lane 2, GMC lane 3, IH lane 4,
-/// DCN/DMUB lane 5, CP/RLC/MES lane 6, SDMA lane 7, submitter lane 8,
-/// VCN/JPEG lane 9, thermal/DPM lane 10. Memory training (GDDR6, as on
-/// Navi48's ColdBoot) runs first once lane 2's firmware exists.
+/// The bring-up stages, in execution order. A stage names its tracker
+/// lane: PSP/SMU is lane 2, GMC lane 3, IH lane 4, DCN/DMUB lane 5,
+/// CP/RLC/MES lane 6, SDMA lane 7, submitter lane 8, VCN/JPEG lane 9,
+/// thermal/DPM lane 10. Memory training (GDDR6, as on Navi48's
+/// ColdBoot) runs first once lane 2's firmware exists.
+///
+/// Execution order follows Linux's IP-init phases, not lane numbers:
+/// GMC completes before IH (the IH rings are reached through the VMID0
+/// system aperture), IH before every engine that raises IVs, and the
+/// SMU thermal IRQ state arms right after IH — in Linux it is SMU
+/// late-init (`smu_v13_0_set_irq_state`), independent of GFX, so a
+/// card whose CP stage still fails closed keeps thermal protection.
+/// CP, SDMA, the client submitter and VCN follow in Linux's
+/// gfx/sdma/vcn order, and DCN/DMUB starts last, as on Navi48's
+/// ColdBoot (`StartDmub` is its final stage): display takeover must
+/// not gate the engines, and the inherited GOP framebuffer stays up
+/// until the DCN executor exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     MemoryTraining,
@@ -55,12 +67,12 @@ pub enum Stage {
     Smu,
     Gmc,
     Ih,
-    Dcn,
+    Thermal,
     Cp,
     Sdma,
     Submitter,
     Vcn,
-    Thermal,
+    Dcn,
 }
 pub(crate) const STAGES: [Stage; 11] = [
     Stage::MemoryTraining,
@@ -68,12 +80,12 @@ pub(crate) const STAGES: [Stage; 11] = [
     Stage::Smu,
     Stage::Gmc,
     Stage::Ih,
-    Stage::Dcn,
+    Stage::Thermal,
     Stage::Cp,
     Stage::Sdma,
     Stage::Submitter,
     Stage::Vcn,
-    Stage::Thermal,
+    Stage::Dcn,
 ];
 
 /// What `run` reports. While the skeleton stands, `stages_completed` is 0
@@ -132,6 +144,19 @@ enum Owner {
 }
 
 static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
+
+/// The retained IH dispatch endpoint, once the ColdBoot Ih stage has
+/// enabled the rings. `None` for the Navi32/33 skeleton, before the
+/// Ih stage runs, and while `run` holds the owner. Subscribers claim
+/// one (client, source) route each; a terminal IH error reaches every
+/// waiter if the rings close.
+pub fn interrupts() -> Option<crate::amdgpu_ih_navi31::Handle> {
+    let owner = OWNER.try_lock()?;
+    match owner.as_ref()? {
+        Owner::Skeleton(_) => None,
+        Owner::ColdBoot(boot) => boot.interrupts(),
+    }
+}
 
 pub fn status() -> Status {
     match OWNER.try_lock() {
@@ -295,8 +320,9 @@ pub unsafe fn prepare(framebuffer: Option<GenericFb>) -> Result<Option<bool>, Er
         // Nothing the driver allocates lies past the BAR: every owner takes
         // CPU-visible memory from `pool`, so that range is all clients'.
         // The VRAM past the BAR has no owner yet: `ColdBoot` takes only the
-        // CPU-visible `pool`. The parked Mes/Ih lanes re-add the unmapped
-        // retention when they land (Navi48's `pin_vram` pattern).
+        // CPU-visible `pool` (the IH rings live there too). The Mes lane
+        // re-adds the unmapped retention when it lands (Navi48's
+        // `pin_vram` pattern).
         let pool = unsafe { plan.into_pool() }.map_err(Error::Memory)?;
         // SAFETY: inventory covers every inherited client and CPU framebuffer
         // writers are paused. Construction performs bounded reads, never writes.

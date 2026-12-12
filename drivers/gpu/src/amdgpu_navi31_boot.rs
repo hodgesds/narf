@@ -5,29 +5,36 @@
 //! Ordered, retained Navi31 cold-boot firmware ownership. No automatic probe
 //! writes: callers must establish exclusive GPU/VRAM ownership first.
 //!
-//! The skeleton order is the programme's lane order (tracker #2455):
-//! MemoryTraining, Psp, Smu, Gmc, then the five parked owners (Ih, Dcn,
-//! Cp, Sdma, Submitter, Vcn, Thermal). Stages 1-4 execute here; every
+//! Execution order is Linux's IP-init order (tracker #2455):
+//! MemoryTraining, Psp, Smu, Gmc, Ih, Thermal, then Cp, Sdma,
+//! Submitter, Vcn and Dcn. The first six stages execute here; every
 //! later stage fails closed with [`Error::StageUnavailable`] until its
-//! owner lane lands — never a silent skip. The PSP/SMU/GMC dependency
-//! order is honored (PSP/SMU before GMC, GMC before IH/SDMA), and the
-//! run quarantines the boot console on the first failing stage, as the
-//! framebuffer handoff requires.
+//! prerequisites land — never a silent skip. The PSP/SMU/GMC dependency
+//! order is honored (PSP/SMU before GMC, GMC before IH/SDMA), IH
+//! enables before the thermal IRQ state arms (SMU late-init in Linux,
+//! independent of GFX, so thermal protection is live even while the
+//! Cp stage still fails closed), and the run quarantines the boot
+//! console on the first failing stage, as the framebuffer handoff
+//! requires.
 //!
-//! What this file deliberately does NOT build: the GFX11 MES/RLC owner,
-//! the IH v6 rings, SDMA 6.0, the GFX11 submitter, VCN/JPEG 4.0 and
-//! Thermal/DPM as a boot stage (parked lanes 4, 6-10; the SMU13 runtime
-//! owner itself lands with the Smu stage and is installed live there, so
-//! hwmon/pp_dpm work even though the sequence then fails closed at Ih);
-//! the GFX11 RS64/Setup equivalents,
-//! a Navi31 MSI route and a faults monitor (no shared modules exist for
-//! any of them yet — only the GFX12/Navi48 ones). The DMUB firmware is
-//! retained as validated bytes; the live DMUB owner waits for the DCN
-//! executor lane (the shared `Prepared` borrows its image and VBIOS,
-//! so it cannot be retained here).
+//! What still gates Cp/Sdma/Submitter/Vcn/Dcn, exactly: no Navi31
+//! graphics firmware set type and no PSP `load_gfx` for GC 11.0.0
+//! (TOC, SDMA, PFP/ME/MEC, MES x3, RLC, VCN — tabled as `NAVI31_FW`
+//! in `amdgpu.rs`, never opened or uploaded here), so the CP/MES,
+//! SDMA and VCN engines have no firmware to execute; no BAR2 doorbell
+//! mapping is retained by this owner, so no kernel queue can be
+//! rung; and no verified kernel queues exist to hand the GFX11
+//! submitter or to register client SDMA entities against —
+//! registering either without them would advertise submission that
+//! cannot run. The DMUB firmware is retained as validated bytes; the
+//! live DMUB owner waits for the DCN executor lane (the shared
+//! `Prepared` borrows its image and VBIOS, so it cannot be retained
+//! here). Silicon-untested: no 7000-series card; fixture-validated
+//! sequencing only.
 use crate::{
     amdgpu::AmdGpu,
     amdgpu_dmub as dmub, amdgpu_gddr6 as training, amdgpu_gmc_navi31 as gmc,
+    amdgpu_ih_navi31 as ih,
     amdgpu_navi31_platform::{Skeleton, Stage, STAGES},
     amdgpu_navi31_power as power,
     amdgpu_psp13::Psp13FirmwareSet,
@@ -59,6 +66,8 @@ pub struct Report {
     pub next_stage: Option<Stage>,
     pub smu: Option<smu::SmuInfo>,
     pub aperture: Option<gmc::Aperture>,
+    /// How IH IVs reach the host once the Ih stage has run.
+    pub ih_delivery: Option<ih::Delivery>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,16 +78,18 @@ pub enum Error {
     Allocation,
     Revoked,
     DeviceGone,
-    /// A stage whose owner does not exist yet (IH v6, the DCN executor,
-    /// CP/RLC/MES, SDMA 6.0, the GFX11 submitter, VCN/JPEG 4.0,
-    /// Thermal): fail closed, never a silent skip. The stage's lane
-    /// owns the owner.
+    /// A stage whose prerequisites do not exist yet (CP/RLC/MES,
+    /// SDMA 6.0, the GFX11 submitter, VCN/JPEG 4.0, the DCN
+    /// executor — see the module docs for the exact blockers):
+    /// fail closed, never a silent skip.
     StageUnavailable(Stage),
     Training(training::Error),
     Sos(sos::Error),
     Psp(psp::Error),
     Smu(smu13::Error),
     Gmc(gmc::Error),
+    Ih(ih::Error),
+    Thermal(power::thermal::Error),
     Dmub(dmub::FirmwareError),
     Registry(narf_firmware::FirmwareError),
 }
@@ -187,10 +198,59 @@ impl<B: Backend> Sequence<B> {
             }
         }
         let report = self.backend.report().inspect_err(|&e| {
-            self.state = State::Failed(Stage::Thermal, e);
+            self.state = State::Failed(Stage::Dcn, e);
         })?;
         self.state = State::MemoryReady;
         Ok(report)
+    }
+}
+
+/// The thermal monitor consumes the shared IH vector shape; the
+/// Navi31 IH owner's decoded IV carries the same fields under its own
+/// names. Field-for-field, no reinterpretation.
+fn thermal_event(iv: ih::Iv) -> crate::amdgpu_ih7::Event {
+    crate::amdgpu_ih7::Event {
+        ih_ring: iv.ring_id,
+        vector: crate::amdgpu_ih7::Vector {
+            client: iv.client,
+            source: iv.src,
+            ring: iv.ring_id,
+            vmid: iv.vmid,
+            vmid_source: iv.vmid_src,
+            timestamp: iv.timestamp,
+            timestamp_source: iv.timestamp_src,
+            pasid: iv.pasid,
+            node: iv.node_id,
+            data: iv.src_data,
+        },
+    }
+}
+
+/// One task per thermal source, sharing the armed monitor. A terminal
+/// IH error (device loss, ring close) or a monitor failure ends the
+/// task; the outcomes defer to the power module's own tasks, never
+/// powering off from an IH call frame.
+fn spawn_thermal(monitor: power::thermal::Monitor, subscriptions: Vec<ih::Subscription>) {
+    let monitor = alloc::sync::Arc::new(narf_lib::mutex::Mutex::new(monitor));
+    for mut subscription in subscriptions {
+        let monitor = monitor.clone();
+        narf_scheduler::spawn(async move {
+            while let Ok(iv) = subscription.wait().await {
+                let outcome = {
+                    let mut monitor = monitor.lock().await;
+                    let threshold = monitor.threshold();
+                    match monitor.handle(thermal_event(iv)) {
+                        Ok(outcome) => (outcome, threshold),
+                        Err(_) => return,
+                    }
+                };
+                match outcome.0 {
+                    power::thermal::Outcome::SwCtf => power::thermal_alert(outcome.1),
+                    power::thermal::Outcome::HwCtf => power::hw_ctf_alert(),
+                    power::thermal::Outcome::Ignored => {}
+                }
+            }
+        });
     }
 }
 
@@ -198,6 +258,7 @@ impl<B: Backend> Sequence<B> {
 struct Hardware {
     chip: Rdna3Chip,
     gpu: AmdGpu,
+    pci: narf_bus::BusDevice,
     authority: Cap<BusDeviceCap, Write>,
     pool: Pool,
     firmware: Firmware,
@@ -205,7 +266,12 @@ struct Hardware {
     sos: Option<sos::Bootloader>,
     psp: Option<psp::Psp>,
     smu: Option<smu::SmuInfo>,
+    /// Board limits read by the Smu stage, for the Thermal stage's
+    /// monitor (its software-shutdown threshold comes from here).
+    limits: Option<smu13::Limits>,
     gmc: Option<gmc::Gmc>,
+    ih: Option<ih::Ih>,
+    ih_delivery: Option<ih::Delivery>,
 }
 impl Backend for Hardware {
     async fn step(&mut self, stage: Stage) -> Result<(), Error> {
@@ -276,7 +342,7 @@ impl Backend for Hardware {
                 // `smu_late_init`; the board default stands in if
                 // that one read is refused). Installation cannot wait
                 // for full boot success: the sequence still fails
-                // closed at Ih, and hwmon must be live by then.
+                // closed at Cp, and hwmon must be live by then.
                 // SAFETY: PSP has loaded SMU 13.0.0 above; constructor's
                 // exclusive device/pool ownership persists, no mailbox
                 // command is outstanding, and the owner is retained in
@@ -296,6 +362,7 @@ impl Backend for Hardware {
                     smu_version: versions.firmware,
                     driver_if_version: versions.interface,
                 });
+                self.limits = Some(limits);
                 smu13::install(owner).await;
                 power::start(power::Seed {
                     limits,
@@ -323,16 +390,60 @@ impl Backend for Hardware {
                 unsafe { self.gmc.as_mut().unwrap().prepare_client_contexts().await }
                     .map_err(Error::Gmc)?;
             }
-            // The five parked owners (lanes 4, 6-10) and the DCN executor
-            // (lane 5) have no owner to drive yet: fail closed with the
-            // stage named, never a silent skip.
-            Stage::Ih
-            | Stage::Dcn
-            | Stage::Cp
-            | Stage::Sdma
-            | Stage::Submitter
-            | Stage::Vcn
-            | Stage::Thermal => return Err(Error::StageUnavailable(stage)),
+            Stage::Ih => {
+                // The IH rings are reached through the GMC VMID0 system
+                // aperture; without it the owner must not program them.
+                let ready = self
+                    .gmc
+                    .as_ref()
+                    .is_some_and(|gmc| gmc.state().vmid0_ready());
+                if !ready {
+                    return Err(Error::Invalid);
+                }
+                // SAFETY: constructor's exclusive device/pool/PCI
+                // ownership persists; GMC VMID0 is ready above and no
+                // engine that raises IVs has been enabled yet.
+                self.ih = Some(
+                    unsafe { ih::Ih::new(&self.gpu, self.authority, &self.pool, self.pci) }
+                        .map_err(Error::Ih)?,
+                );
+                // SAFETY: same ownership; the owner is retained above
+                // before enabling, so a failed enable still quarantines
+                // the rings. Routing failure degrades to polling inside
+                // the owner, as Linux's irq init does.
+                let delivery =
+                    unsafe { self.ih.as_mut().unwrap().initialize().await }.map_err(Error::Ih)?;
+                self.ih_delivery = Some(delivery);
+            }
+            Stage::Thermal => {
+                // SMU late-init IRQ state, armed only with every source
+                // subscribed first so no IV the enable raises is
+                // dispatched to nobody (the Navi22 thermal pattern).
+                let handle = self.ih.as_ref().map(ih::Ih::handle).ok_or(Error::Invalid)?;
+                let mut subscriptions = Vec::new();
+                for source in [
+                    ih::source::THM_L2H,
+                    ih::source::THM_H2L,
+                    ih::source::SMUIO_GPIO19,
+                    ih::source::MP1_SMU_TO_DRIVER,
+                ] {
+                    subscriptions.push(handle.subscribe(source).map_err(Error::Ih)?);
+                }
+                let mut monitor =
+                    power::thermal::Monitor::new(&self.gpu, self.authority, self.limits)
+                        .ok_or(Error::Thermal(power::thermal::Error::Unsupported))?;
+                monitor.arm().map_err(Error::Thermal)?;
+                spawn_thermal(monitor, subscriptions);
+            }
+            // Cp/Sdma/Submitter/Vcn/Dcn have no executable owner yet:
+            // the graphics firmware set is never PSP-loaded, no BAR2
+            // doorbells or verified kernel queues exist, and the DCN
+            // executor is unbuilt (module docs). Fail closed with the
+            // stage named, never a silent skip and never a registered
+            // submitter or SDMA entity that cannot run.
+            Stage::Cp | Stage::Sdma | Stage::Submitter | Stage::Vcn | Stage::Dcn => {
+                return Err(Error::StageUnavailable(stage))
+            }
         }
         Ok(())
     }
@@ -343,6 +454,7 @@ impl Backend for Hardware {
             next_stage: None,
             smu: self.smu,
             aperture: self.gmc.as_ref().and_then(gmc::Gmc::aperture),
+            ih_delivery: self.ih_delivery,
         })
     }
 }
@@ -445,6 +557,7 @@ impl ColdBoot {
                 backend: Hardware {
                     chip,
                     gpu: saved,
+                    pci,
                     authority,
                     pool: pool.clone(),
                     firmware,
@@ -452,7 +565,10 @@ impl ColdBoot {
                     sos: None,
                     psp: None,
                     smu: None,
+                    limits: None,
                     gmc: None,
+                    ih: None,
+                    ih_delivery: None,
                 },
                 state: State::Prepared,
             }),
@@ -467,6 +583,11 @@ impl ColdBoot {
     /// ownership), for the platform status report.
     pub fn skeleton(&self) -> Skeleton {
         self.skeleton
+    }
+    /// IH dispatch endpoint, once the Ih stage has constructed the
+    /// owner. Waiters receive a terminal error if the rings close.
+    pub fn interrupts(&self) -> Option<ih::Handle> {
+        self.sequence.backend.ih.as_ref().map(ih::Ih::handle)
     }
     /// (stages completed, next stage) for the platform status report.
     pub fn progress(&self) -> (u8, Option<Stage>) {

@@ -321,9 +321,19 @@ pub mod source {
     pub const DCN_HPD: Source = s(client::DCE, 9);
     // linux-lit: 0x68=DCN_1_0__SRCID__DMCUB_OUTBOX_LOW_PRIORITY_READY_INT
     pub const DCN_DMUB_OUTBOX: Source = s(client::DCE, 0x68);
-    /// Thermal / SMU sources are ungrounded for SMU 13.0.0 (no smu_v13_0_0
-    /// or THM header in the ref set); lane 11 (thermal) owns them. Deliberately
-    /// absent here rather than guessed.
+    /// Thermal / SMU sources, grounded by the thermal owner
+    /// (`amdgpu_navi31_thermal`, Linux smu_v13_0.c): THM digital
+    /// thermometer low-to-high / high-to-low crossings, the ROM_SMUIO
+    /// GPIO19 hardware CTF, and the MP1 SMU-to-driver interrupt whose
+    /// first data word is the context.
+    // linux-lit: 0=THM_11_0__SRCID__THM_DIG_THERM_L2H
+    pub const THM_L2H: Source = s(client::THM, 0);
+    // linux-lit: 1=THM_11_0__SRCID__THM_DIG_THERM_H2L
+    pub const THM_H2L: Source = s(client::THM, 1);
+    // linux-lit: 83=SMUIO_11_0__SRCID__SMUIO_GPIO19
+    pub const SMUIO_GPIO19: Source = s(client::ROM_SMUIO, 83);
+    // linux-lit: 0xfe=SMU-to-driver source (smu_v13_0_irq_process)
+    pub const MP1_SMU_TO_DRIVER: Source = s(client::MP1, 0xfe);
     /// Vblank as amdgpu_dm uses it on DCN: OTG VSTARTUP (DC_D1_OTG_VSTARTUP + n).
     /// DCN 3.2 has 4 pipes, so only 0..3 are installed.
     pub const fn vblank(otg: u8) -> Option<Source> {
