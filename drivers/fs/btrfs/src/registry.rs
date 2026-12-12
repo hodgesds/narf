@@ -20,6 +20,8 @@
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
 
 use narf_block::{BlockDeviceSync, SyncBlock};
 use narf_driver_runtime::DomainId;
@@ -135,32 +137,73 @@ async fn mount_inner(
             if let Some(name) = &device_name {
                 core.note_device_name(name);
             }
-            return Box::pin(BtrfsVolume::mount_view(&core, subvol, read_only)).await;
+            return view_future(&core, subvol, read_only).await;
         }
     }
     let volume = if read_only {
-        let volume = Box::pin(BtrfsVolume::mount_devices_read_only(
-            devices,
-            DomainId::DRIVER_0,
-            true,
-        ))
-        .await?;
+        let volume = read_only_future(devices).await?;
         if let Some(selector) = &subvol {
-            Box::pin(volume.switch_to_subvol(selector)).await?;
+            switch_future(&volume, selector).await?;
         }
         volume
     } else {
-        Box::pin(BtrfsVolume::mount_subvol_devices(
-            devices,
-            DomainId::DRIVER_0,
-            true,
-            subvol,
-        ))
-        .await?
+        writable_future(devices, subvol).await?
     };
     if let Some(name) = &device_name {
         volume.core().note_device_name(name);
     }
     register(volume.core());
     Ok(volume)
+}
+
+// The mount's sub-futures are built here, out of line, and moved straight
+// into their boxes. Built in `mount_inner` they were stack temporaries of
+// its poll, which `mount`'s boxed await inlines: `registry::mount`'s state
+// machine frame reached 13.5 KiB in the GPU test build, over the 8 KiB
+// kernel stack-frame budget (build/frame-budget.txt).
+
+/// What a mount yields.
+type Mounted = Result<Arc<BtrfsVolume<SyncBlock>>, FsError>;
+
+/// Another view over the mounted instance `core`.
+#[inline(never)]
+fn view_future<'a>(
+    core: &'a Arc<VolCore<SyncBlock>>,
+    subvol: Option<Subvol>,
+    read_only: bool,
+) -> Pin<Box<impl Future<Output = Mounted> + 'a>> {
+    Box::pin(BtrfsVolume::mount_view(core, subvol, read_only))
+}
+
+/// A read-only mount of `devices` from disk.
+#[inline(never)]
+fn read_only_future(devices: Vec<Arc<SyncBlock>>) -> Pin<Box<impl Future<Output = Mounted>>> {
+    Box::pin(BtrfsVolume::mount_devices_read_only(
+        devices,
+        DomainId::DRIVER_0,
+        true,
+    ))
+}
+
+/// Re-root the read-only `volume` at `selector`.
+#[inline(never)]
+fn switch_future<'a>(
+    volume: &'a Arc<BtrfsVolume<SyncBlock>>,
+    selector: &'a Subvol,
+) -> Pin<Box<impl Future<Output = Result<(), FsError>> + 'a>> {
+    Box::pin(volume.switch_to_subvol(selector))
+}
+
+/// A read-write mount of `devices` (at `subvol`) from disk.
+#[inline(never)]
+fn writable_future(
+    devices: Vec<Arc<SyncBlock>>,
+    subvol: Option<Subvol>,
+) -> Pin<Box<impl Future<Output = Mounted>>> {
+    Box::pin(BtrfsVolume::mount_subvol_devices(
+        devices,
+        DomainId::DRIVER_0,
+        true,
+        subvol,
+    ))
 }
