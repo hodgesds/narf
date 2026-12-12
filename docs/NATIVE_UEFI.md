@@ -115,7 +115,7 @@ the release assets (named `<stem>-<arch>.ko`, for example
 `narf_drivers_nvme-x86_64.ko`), and installed packages stage them under
 `/usr/lib/narf/modules/<version>/`. Of those packaged and asset copies,
 the 6 config-driven ones are ABI-stamped (copied from the image build);
-the 12 from the standalone step on x86_64 — and all 18 on aarch64 — are
+the 12 from the standalone step on x86_64 — and all 19 on aarch64 — are
 built without a `--kernel-abi` stamp, so whether the loader accepts
 those against the release kernel is first-tag verification, not yet
 proven.

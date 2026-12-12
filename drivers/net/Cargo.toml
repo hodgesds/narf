@@ -91,6 +91,9 @@ igc-module-only = ["igc"]
 # Keep the aqc1xx implementation linked but leave its PCI ids unclaimed so an
 # early-loaded aqc1xx.ko can be the device's sole owner.
 aqc1xx-module-only = ["aqc1xx"]
+# Keep the vmxnet3 implementation linked but leave its PCI id unclaimed so an
+# early-loaded vmxnet3.ko can be the device's sole owner.
+vmxnet3-module-only = ["vmxnet3"]
 # Developer/CI QEMU profile: put the first registered NIC on SLIRP's static
 # 10.0.2.15/24 lease. Production networking remains userspace-configured.
 qemu-static-ipv4 = []

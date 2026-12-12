@@ -3240,6 +3240,7 @@ fn e2e_wired_module_images() -> TestResult {
             0x15b3,
             &[(0x1003, "mlx4-connectx3"), (0x1007, "mlx4-connectx3-pro")][..],
         ),
+        ("vmxnet3", 0x15ad, &[(0x07b0, "vmxnet3")][..]),
     ] {
         let Some(initramfs) = narf_initramfs::staged() else {
             return TestResult::Fail("wired module initramfs missing");
