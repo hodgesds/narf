@@ -661,7 +661,7 @@ kernel_test_in!("aml/e2e", e2e_aml_pci_config_opregion_fields);
 //   OperationRegion(\EBEC, EmbeddedCtl=3, 0, 256)
 //   Field(\EBEC, ByteAcc, NoLock, Preserve) { \EBR0, 8 }
 //
-// EmbeddedCtl reads route through ec_read_byte which calls ec_wait_ibf_clear.
+// EmbeddedCtl reads route through ec_read_unit which calls ec_wait_ibf_clear.
 // Without real EC ports configured the call returns Unsupported —
 // identical to the SystemIO case. We only verify registration here.
 

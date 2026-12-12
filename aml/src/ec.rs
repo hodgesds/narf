@@ -78,8 +78,9 @@ pub const CMD_RD_EC: u8 = 0x80;
 /// Write to EC memory.
 pub const CMD_WR_EC: u8 = 0x81;
 
-/// Burst-enable. Most firmware doesn't require this for one-byte
-/// transactions; reserved for future burst-mode handling.
+/// Burst-enable. The AML EmbeddedControl OpRegion path brackets every
+/// multi-byte access unit with BE_EC … BD_EC (see
+/// `oregion::ec_unit_span`), as Linux's `acpi_ec_space_handler` does.
 pub const CMD_BE_EC: u8 = 0x82;
 
 /// Burst-disable. Pair with `CMD_BE_EC`.
@@ -280,31 +281,34 @@ pub fn write_byte(offset: u8, value: u8) -> Result<(), EcError> {
     Ok(())
 }
 
-/// Issue burst-enable (BE_EC, 0x82). The EC enters a mode where
-/// status polling is reduced; the host follows up with multiple
-/// transactions and then issues [`burst_disable`]. Most firmware
-/// works fine without burst mode for one-byte transactions, so
-/// this is supplied for completeness.
+/// Issue burst-enable (BE_EC, 0x82) and drain the EC's 0x90
+/// acknowledgement (Linux `acpi_ec_burst_enable` reads it back), so a
+/// following RD_EC never returns the ack as its data byte.
+///
+/// This standalone call takes the shared gate for itself only, so a
+/// BE_EC → N transactions → BD_EC sequence built from it is NOT atomic
+/// against other EC users. The AML EmbeddedControl OpRegion path does
+/// not use it: it holds the gate across the whole burst span
+/// (`oregion::ec_unit_span`).
 pub fn burst_enable() -> Result<(), EcError> {
     // Shared gate (#913): this transaction alone is serialised.
-    // A BE_EC → N transactions → BD_EC burst SPAN is not atomic
-    // under per-transaction acquisition (see the gate docs); burst
-    // has zero in-tree callers, so no spanning sequence exists
-    // today.
     // A global-lock timeout fails the transaction (-ENODEV in Linux).
     let _gate = oregion::acquire_ec_txn_gate().map_err(|_| EcError::Timeout)?;
-    let (_data, cmd) = ports().ok_or(EcError::NotBound)?;
+    let (data, cmd) = ports().ok_or(EcError::NotBound)?;
     wait_ibf_clear(cmd)?;
     // SAFETY: ports validated by `init()`.
     unsafe {
         outb(cmd, CMD_BE_EC);
     }
-    // BE_EC response: EC writes 0x90 to data port + sets OBF.
-    // We don't drain it here; the next read transaction will.
+    // BE_EC response: the EC writes 0x90 to the data port and sets OBF.
+    wait_obf_set(cmd)?;
+    // SAFETY: see above. The value is the burst acknowledgement.
+    let _ack = unsafe { inb(data) };
     Ok(())
 }
 
-/// Issue burst-disable (BD_EC, 0x83). Pair with [`burst_enable`].
+/// Issue burst-disable (BD_EC, 0x83) and wait for the EC to consume
+/// it. Pair with [`burst_enable`]; same atomicity caveat.
 pub fn burst_disable() -> Result<(), EcError> {
     // Shared gate (#913): see burst_enable.
     // A global-lock timeout fails the transaction (-ENODEV in Linux).
@@ -315,7 +319,7 @@ pub fn burst_disable() -> Result<(), EcError> {
     unsafe {
         outb(cmd, CMD_BD_EC);
     }
-    Ok(())
+    wait_ibf_clear(cmd)
 }
 
 /// Issue a query (QR_EC, 0x84). Returns the next queued `_Qxx`
@@ -666,9 +670,8 @@ impl FakeEcIo {
     /// to the address phase, QR_EC delivers the next queued query
     /// (or 0) with OBF set and clears SCI_EVT once the queue is
     /// empty, BE_EC sets burst mode and stages the 0x90
-    /// acknowledgement with OBF set (per the `burst_enable`
-    /// documentation: the EC writes 0x90 and the next read
-    /// drains it), and BD_EC clears burst mode. Address drain
+    /// acknowledgement with OBF set (the EC writes 0x90 and
+    /// `burst_enable` drains it), and BD_EC clears burst mode. Address drain
     /// stages the addressed byte with OBF set for RD_EC, or
     /// moves WR_EC to the value phase; value drain stores it.
     /// Returns `false` when IBF is clear (nothing to drain),
