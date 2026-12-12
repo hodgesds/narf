@@ -11785,19 +11785,23 @@ kernel_test_in!(
     smoke_mt_attach_clamps_max_contacts_to_slot_table
 );
 
-fn smoke_mt_win8_class_defaults_to_five_contacts() -> TestResult {
+fn smoke_mt_win8_class_defaults_to_ten_contacts() -> TestResult {
     use crate::hid_mt_features::DEFAULT_MAX_CONTACTS;
     use crate::hid_multitouch::{MtClass, __attach_synth_pad_for_test};
+    // Linux MT_DEFAULT_MAXCONTACT = 10 (issue #2800).
+    if DEFAULT_MAX_CONTACTS != 10 {
+        return TestResult::Fail("DEFAULT_MAX_CONTACTS should match Linux 10");
+    }
     let dev = __attach_synth_pad_for_test(MtClass::Win8, 0);
     if dev.max_contacts != DEFAULT_MAX_CONTACTS {
-        return TestResult::Fail("Win8 attach should default max_contacts to 5");
+        return TestResult::Fail("Win8 attach should default max_contacts to 10");
     }
     Ok::<(), ()>(()).err().ok_or(()).err();
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/input/hid-multitouch",
-    smoke_mt_win8_class_defaults_to_five_contacts
+    smoke_mt_win8_class_defaults_to_ten_contacts
 );
 
 fn smoke_mt_touchscreen_emits_abs_x_y_without_slot_first() -> TestResult {
