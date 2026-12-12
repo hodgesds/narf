@@ -4006,6 +4006,69 @@ fn smoke_igc_xsk_queue_runs_native_program() -> TestResult {
 }
 kernel_test_in!("drivers/net/igc", smoke_igc_xsk_queue_runs_native_program);
 
+/// `igc_clean_rx_irq_zc` runs the native program once per frame: a frame it
+/// passed on a zero-copy queue is copied out for the stack
+/// (`igc_construct_skb_zc`) and must not meet the program again in the
+/// clean's dispatch, while a page-path frame still runs it there.
+fn smoke_igc_xsk_pass_runs_program_once() -> TestResult {
+    use narf_net::bypass::classifier::{XdpAction, XdpProgram};
+    use narf_net::bypass::{
+        umem::Umem,
+        xdp::{UmemSlot, XdpSocket},
+    };
+    let m = Model::new();
+    let q = Queue::new().unwrap();
+    let umem = Umem::register(4096 * 4, 4096).unwrap();
+    let mut parts = XdpSocket::create(umem.clone());
+    parts
+        .fill_prod
+        .try_send(
+            UmemSlot {
+                frame_idx: 0,
+                len: 0,
+            }
+            .pack(),
+        )
+        .unwrap();
+    // SAFETY: new queues have never reached hardware.
+    unsafe {
+        q.bind_xsk(Some(parts.socket.clone()));
+        q.reset_after_quiesce();
+    }
+    // Each run trims four bytes, so a second run shows in the length.
+    let pass: alloc::sync::Arc<dyn XdpProgram> =
+        alloc::sync::Arc::new(FixedXdp(XdpAction::Pass, 4));
+    inject(&q, 0, &tcp4(0), 3, 0, 0);
+    let (mut frames, _) = q.receive_xdp(&m, 0, 1500, 1, Some(&pass));
+    let rss = q.take_xdp_rss();
+    check!(
+        frames.len() == 1 && rss == [None],
+        "a zero-copy XDP_PASS frame was not marked as already run"
+    );
+    let (action, frame) = crate::igc::rx_xdp_verdict(
+        Some(&pass),
+        "igc-xsk-pass0",
+        frames.remove(0),
+        rss.first().copied(),
+    );
+    check!(
+        action == XdpAction::Pass && frame.len() == 50,
+        "the native program ran twice on a zero-copy XDP_PASS frame"
+    );
+    let (action, frame) = crate::igc::rx_xdp_verdict(
+        Some(&pass),
+        "igc-xsk-pass0",
+        dma_frame(&tcp4(0)),
+        Some(Some(1)),
+    );
+    check!(
+        action == XdpAction::Pass && frame.len() == 50,
+        "a page-path frame skipped the native program"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/igc", smoke_igc_xsk_pass_runs_program_once);
+
 /// `igc_xdp_metadata_ops` (igc_main.c): `igc_xdp_rx_hash` reports the RSS
 /// hash and `igc_xdp_rss_type[igc_rss_type(rx_desc)]` (type 1, TCP over
 /// IPv4, is `XDP_RSS_TYPE_L4_IPV4_TCP`; 10..15 are reserved,
