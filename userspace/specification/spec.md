@@ -1819,7 +1819,8 @@ components, `EINVAL`) and `NT_386_IOPERM` (`ENXIO`, no `set`:
 `EOPNOTSUPP`). An i386 thread's view has `user_regs_struct32` for
 `NT_PRSTATUS`, the i387 `NT_PRFPREG` (108 bytes, written whole),
 `NT_PRXFPREG`, `NT_X86_XSTATE`, `NT_386_TLS` and `NT_386_IOPERM`. A legacy
-region written must have an MXCSR the CPU has (`EINVAL`). PTRACE_GETFPREGS and
+region written must have an MXCSR the CPU has (`EINVAL`), and the
+`MXCSR_MASK` read is the CPU's (`mxcsr_feature_mask`). PTRACE_GETFPREGS and
 PTRACE_SETFPREGS are the 64-bit legacy region; PTRACE_GET_THREAD_AREA and
 PTRACE_SET_THREAD_AREA a TLS descriptor (`EIO` for a negative slot, `EINVAL`
 out of 12..14), which also sets the FS or GS base a selector names;

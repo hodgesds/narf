@@ -356,6 +356,38 @@ pub fn task_xfeatures() -> u64 {
     FPU_XSAVE_MASK.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// `mxcsr_feature_mask` (`fpu__init_system_mxcsr`): the MXCSR bits this CPU
+/// implements, which `FXSAVE` stores in the MXCSR_MASK field of a zeroed
+/// area, or `0xffbf` from a CPU that leaves the field 0. Read on the first
+/// call and kept (Linux reads it once, on the boot CPU).
+pub fn mxcsr_feature_mask() -> u32 {
+    static MASK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let known = MASK.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    #[repr(C, align(16))]
+    struct FxArea([u8; 512]);
+    let mut area = FxArea([0; 512]);
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: a 512-byte, 16-byte-aligned area on this stack; CR4.OSFXSR is
+    // set at boot before any task runs. FXSAVE only reads the FPU state.
+    unsafe {
+        core::arch::asm!(
+            "fxsave64 [{0}]",
+            in(reg) area.0.as_mut_ptr(),
+            options(nostack, preserves_flags)
+        );
+    }
+    compiler_fence(Ordering::SeqCst);
+    let mask = match u32::from_le_bytes([area.0[28], area.0[29], area.0[30], area.0[31]]) {
+        0 => 0x0000_ffbf,
+        mask => mask,
+    };
+    MASK.store(mask, Ordering::Relaxed);
+    mask
+}
+
 /// `(offset, size)` of component `n` (2..63) in the standard-format `XSAVE`
 /// image (`xstate_offsets[n]`, `xstate_sizes[n]`): CPUID.(0Dh,n).EBX and EAX.
 /// The legacy components are `(0, 160)` for x87 and `(160, 256)` for SSE.

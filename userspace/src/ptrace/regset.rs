@@ -159,11 +159,12 @@ mod x86 {
         )
     }
 
-    /// `mxcsr_feature_mask`: the MXCSR bits the CPU has, which an FXSAVE or
-    /// XSAVE of the image recorded (`0xffbf` if none did yet).
+    /// The MXCSR_MASK field of the image: what an FXSAVE or XSAVE of it
+    /// stored, or, for an image no save has written yet, the CPU's
+    /// (`mxcsr_feature_mask`, which `init_fpstate` holds in Linux).
     fn mxcsr_mask(area: &[u8]) -> u32 {
         match get_u32(area, 28) {
-            0 => 0xffbf,
+            0 => xsave::mxcsr_feature_mask(),
             mask => mask,
         }
     }
@@ -375,7 +376,7 @@ mod x86 {
             return Err(EINVAL);
         }
         crate::user_task::with_task_fpu(pid_to_tid(pid), |area| {
-            if get_u32(new, 24) & !mxcsr_mask(area) != 0 {
+            if get_u32(new, 24) & !xsave::mxcsr_feature_mask() != 0 {
                 return Err(EINVAL);
             }
             area[..FXSAVE_BYTES].copy_from_slice(new);
@@ -401,7 +402,7 @@ mod x86 {
         let mut pkru = None;
         crate::user_task::with_task_fpu(pid_to_tid(pid), |area| {
             if xfeatures & (FP | SSE | YMM) != 0 {
-                if get_u32(buf, 24) & !mxcsr_mask(area) != 0 {
+                if get_u32(buf, 24) & !xsave::mxcsr_feature_mask() != 0 {
                     return Err(EINVAL);
                 }
                 if xfeatures & FP == 0 {

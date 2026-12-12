@@ -885,6 +885,7 @@ pub mod xsave {
     /// instruction once at boot. XSAVEOPT is selected only when advertised;
     /// otherwise task images use XSAVE, with FXSAVE as the no-XSAVE fallback.
     pub unsafe fn init_task_fpu();
+    pub fn mxcsr_feature_mask() -> u32;   // FXSAVE's MXCSR_MASK, or 0xffbf
     pub unsafe fn fpu_save(buf: *mut u8);
     pub unsafe fn fpu_restore(buf: *const u8);
     /// Whether tasks may use AVX-512, and whether an image that `fpu_save`
