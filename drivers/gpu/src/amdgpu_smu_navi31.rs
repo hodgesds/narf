@@ -15,21 +15,18 @@
 //! `smu_v13_0_0_set_ppt_funcs`, so both dies share this profile
 //! (driver-IF 0x3d, one message/feature/table map). MP1 13.0.7
 //! (Navi33) has its own PPT functions (`smu_v13_0_7_ppt.c`) and
-//! driver-IF header (`smu13_driver_if_v13_0_7.h`): the header exists
-//! in Linux but was absent from the sparse reference tree this
-//! owner grounded against, so its metrics/PPTable/feature-bit
-//! layout is still ungrounded here and the constructor refuses
-//! Navi33 rather than guessing it. What is grounded: the PPSMC
-//! message map is identical to 13.0.0's for every message this
-//! owner sends (`smu_v13_0_7_ppsmc.h` vs `smu_v13_0_0_ppsmc.h`
-//! differ only in three 13.0.0-only ids this owner never sends:
-//! `Mode2Reset` 0x4f, `GetDebugData` 0x37, `DALNotPresent` 0x4e),
-//! including `SetWorkloadMask` 0x24. Its ColdBoot/PSP path does
-//! not exist yet either; fetching the driver-IF header into the
-//! reference tree is the unblock for the layout half. Production activation
-//! is Navi31 only (the one die whose ColdBoot executes); Navi32 is
-//! fixture-validated through the same engine and activates when its
-//! boot path lands.
+//! driver-IF header (`smu13_driver_if_v13_0_7.h`, driver-IF 0x35):
+//! grounded from the Linux tree (see `amdgpu_smu_navi31_telemetry`),
+//! its PPSMC ids, feature bits, metrics offsets and PPTable layout
+//! match this owner's map at every point it uses — the PPSMC maps
+//! (`smu_v13_0_7_ppsmc.h` vs `smu_v13_0_0_ppsmc.h`) differ only in
+//! three 13.0.0-only ids this owner never sends (`Mode2Reset` 0x4f,
+//! `GetDebugData` 0x37, `DALNotPresent` 0x4e), and
+//! `SetWorkloadMask` is 0x24 in both — so Navi33 is a variant of
+//! this owner, gated on reporting 0x35. Production activation is
+//! still Navi31 only (the one die whose ColdBoot executes);
+//! Navi32/33 are fixture-validated through the same engine and
+//! activate when their boot path lands.
 //!
 //! Boot policy is the restricted mask the other discrete owners use:
 //! GFX/UCLK/FCLK/SOCCLK/DCN DPM plus the autonomous protections the
@@ -183,28 +180,36 @@ pub struct PowerStatus {
     pub scpm: bool,
 }
 /// Which SMU13 profile this owner speaks. Navi31 (13.0.0) and
-/// Navi32 (13.0.10) share Linux's `smu_v13_0_0` PPT functions;
-/// Navi33 (13.0.7) is refused until its driver-IF layout
-/// (`smu13_driver_if_v13_0_7.h`, present in Linux, absent from the
-/// sparse reference tree) is grounded — its PPSMC message ids
-/// already match this owner's map (see the module docs).
+/// Navi32 (13.0.10) share Linux's `smu_v13_0_0` PPT functions and
+/// driver-IF 0x3d; Navi33 (13.0.7) speaks `smu_v13_0_7_ppt` at
+/// driver-IF 0x35 with the same decoded layout and PPSMC message
+/// ids (see module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variant {
     Navi31,
     Navi32,
+    Navi33,
 }
 impl Variant {
     pub fn of(chip: Rdna3Chip) -> Option<Self> {
         match chip {
             Rdna3Chip::Navi31 => Some(Self::Navi31),
             Rdna3Chip::Navi32 => Some(Self::Navi32),
-            Rdna3Chip::Navi33 => None,
+            Rdna3Chip::Navi33 => Some(Self::Navi33),
         }
     }
     pub const fn mp_version(self) -> (u8, u8, u8) {
         match self {
             Self::Navi31 => (13, 0, 0),
             Self::Navi32 => (13, 0, 10),
+            Self::Navi33 => (13, 0, 7),
+        }
+    }
+    /// The `GetDriverIfVersion` answer this variant must report.
+    pub const fn driver_interface(self) -> u32 {
+        match self {
+            Self::Navi31 | Self::Navi32 => telemetry::DRIVER_IF_VERSION,
+            Self::Navi33 => telemetry::DRIVER_IF_VERSION_13_0_7,
         }
     }
 }
@@ -479,7 +484,7 @@ impl<I: Io> Engine<I> {
             if interface == u32::MAX {
                 return Err(Error::DeviceGone);
             }
-            if !telemetry::driver_if_matches(interface) {
+            if interface != self.variant.driver_interface() {
                 return Err(Error::InterfaceMismatch(interface));
             }
             let firmware = self.command(GET_VERSION, 0).await?;
@@ -921,14 +926,15 @@ pub async fn take() -> Option<Smu> {
 }
 impl Smu {
     /// # Safety
-    /// Caller owns this physical Navi31's MP1/index/HDP/reset/PM
+    /// Caller owns this physical RDNA3 die's MP1/index/HDP/reset/PM
     /// controls and trained, exclusively free VRAM pool. PSP has
-    /// loaded SMU 13.0.0 for this cold boot with no mailbox command
-    /// outstanding. This is not an attach/resume or firmware-reload
-    /// path. Exclude legacy SMU helpers, and retain this owner after
-    /// any failure or cancelled operation. Navi32 shares the profile
-    /// but has no ColdBoot/PSP path yet, and Navi33's 13.0.7
-    /// driver-IF layout is ungrounded, so both are refused here.
+    /// loaded this die's SMU (13.0.0/13.0.10/13.0.7) for this cold
+    /// boot with no mailbox command outstanding. This is not an
+    /// attach/resume or firmware-reload path. Exclude legacy SMU
+    /// helpers, and retain this owner after any failure or
+    /// cancelled operation. Navi32/33 construct here; their
+    /// ColdBoot sequence does not execute yet, so production
+    /// activation remains Navi31 until that lane lands.
     pub unsafe fn after_upload(
         gpu: &AmdGpu,
         authority: Cap<BusDeviceCap, Write>,
@@ -936,9 +942,6 @@ impl Smu {
     ) -> Result<Self, Error> {
         let chip = Rdna3Chip::of(gpu).ok_or(Error::Unsupported)?;
         let variant = Variant::of(chip).ok_or(Error::Unsupported)?;
-        if chip != Rdna3Chip::Navi31 {
-            return Err(Error::Unsupported);
-        }
         crate::amdgpu_psp_ring::bank(gpu, discovery::HW_ID_GC, &[chip.gc_version()], 0, 0)
             .map_err(|_| Error::Unsupported)?;
         let base = crate::amdgpu_psp_ring::bank(
@@ -949,7 +952,7 @@ impl Smu {
             RESPONSE,
         )
         .map_err(|_| Error::Unsupported)?;
-        let layout = crate::amdgpu_psp_ring::navi31_layout(gpu).map_err(|_| Error::Unsupported)?;
+        let layout = crate::amdgpu_psp_ring::rdna3_layout(gpu).map_err(|_| Error::Unsupported)?;
         layout.validate_pool(gpu, &authority, pool).map_err(|e| {
             if e == crate::amdgpu_psp_ring::Error::Revoked {
                 Error::Revoked

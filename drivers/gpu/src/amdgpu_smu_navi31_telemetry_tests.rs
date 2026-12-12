@@ -110,7 +110,9 @@ fn navi31_smu130_metrics_decode_uses_1300_offsets_and_busy_15() -> TestResult {
     assert_eq!(m.gfx_mhz, 2450);
     assert_eq!(m.fclk_mhz, 1900);
     assert_eq!(m.mem_mhz, 2000);
-    assert!(Metrics::decode(&metrics_table()[..METRICS_INNER_BYTES - 1]).is_none());
+    assert!(Metrics::decode(&metrics_table()[..METRICS_INNER_BYTES_13_0_7 - 1]).is_none());
+    // The 13.0.7 inner struct is 240 bytes; decode accepts it.
+    assert!(Metrics::decode(&metrics_table()[..METRICS_INNER_BYTES_13_0_7]).is_some());
     assert!(Metrics::decode(&[]).is_none());
     assert_eq!(THROTTLERS.len(), THROTTLER_COUNT);
     assert_eq!(THROTTLERS[8], "temp-vr-soc");
@@ -118,6 +120,8 @@ fn navi31_smu130_metrics_decode_uses_1300_offsets_and_busy_15() -> TestResult {
     assert_eq!(THROTTLERS[21], "gfx-apcc-plus");
     assert!(driver_if_matches(0x3d));
     assert!(!driver_if_matches(0x3c));
+    assert!(driver_if_matches_13_0_7(0x35));
+    assert!(!driver_if_matches_13_0_7(0x3d));
     TestResult::Pass
 }
 kernel_test_in!(
