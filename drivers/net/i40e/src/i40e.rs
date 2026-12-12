@@ -1651,9 +1651,12 @@ impl Hardware {
     /// queue and re-arm interrupts via the `pm` plan, then open the
     /// datapath gate. Resuming a running PF is a no-op success. A
     /// queue whose `QENA_STAT` never follows the request, or a PF
-    /// whose cause register reports a fatal condition, leaves the
-    /// device suspended and reports the failure — the caller may
-    /// fail the PF into the recovery pump instead.
+    /// whose cause register reports a fatal condition, fails the PF
+    /// into the recovery pump (Linux rebuilds on resume,
+    /// `i40e_reset_and_rebuild`) and reports the failure: the
+    /// rebuild re-enables the queues and clears the gate
+    /// (`recover`). Left merely suspended, nothing would ever
+    /// reopen it once the interface's own gate opened.
     pub fn resume(&self) -> Result<(), I40eError> {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
@@ -1663,11 +1666,14 @@ impl Hardware {
         }
         let bank = pm::MmioBank::new(&self.csr);
         let queues: alloc::vec::Vec<u16> = (0..self.queues.len() as u16).collect();
-        pm::resume_plan(&bank, self.base_queue, &queues).map_err(|e| match e {
-            "tx queue enable timeout" => I40eError::TxQueueEnableTimeout,
-            "rx queue enable timeout" => I40eError::RxQueueEnableTimeout,
-            _ => I40eError::DeviceFailed,
-        })?;
+        if let Err(e) = pm::resume_plan(&bank, self.base_queue, &queues) {
+            self.irq().fail();
+            return Err(match e {
+                "tx queue enable timeout" => I40eError::TxQueueEnableTimeout,
+                "rx queue enable timeout" => I40eError::RxQueueEnableTimeout,
+                _ => I40eError::DeviceFailed,
+            });
+        }
         self.suspended.store(false, Ordering::Release);
         Ok(())
     }

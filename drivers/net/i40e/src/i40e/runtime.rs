@@ -526,8 +526,9 @@ async fn queue_pump(
         };
         // A suspended PF's queues are disabled and its interrupts
         // masked: idle here instead of re-arming a masked vector or
-        // draining a stopped ring (issue #793).
-        if hw.irq().failed() || hw.suspended() {
+        // draining a stopped ring (issue #793). The interface gate
+        // covers a generation rebuilt while the PF was suspended.
+        if hw.irq().failed() || hw.suspended() || device.suspended.load(Ordering::Acquire) {
             drop(hw);
             delay(10).await;
             continue;
@@ -631,8 +632,9 @@ async fn tx_pump(device: Arc<I40eNic>, mut tx: Consumer<Frame, TX_RING_N>) {
                 continue;
             };
             // A suspended PF's queues are disabled: idle here instead
-            // of submitting to a stopped ring (issue #793).
-            if hw.irq().failed() || hw.suspended() {
+            // of submitting to a stopped ring (issue #793), and stay
+            // idle on a generation rebuilt while the PF was suspended.
+            if hw.irq().failed() || hw.suspended() || device.suspended.load(Ordering::Acquire) {
                 drop(hw);
                 delay(10).await;
                 continue;
@@ -720,7 +722,13 @@ impl Hardware {
         *self.arq_ntc.lock() = 0;
         self.atq_busy.store(false, Ordering::Release);
         self.interrupts.as_mut().unwrap().reset_complete();
-        self.initialize(true)
+        self.initialize(true)?;
+        // The rebuild re-enabled every queue and re-armed interrupts,
+        // so this generation is no longer quiesced for suspend. A PF
+        // still suspended at the interface stays gated there
+        // (`I40eNic::suspended`, which the pumps also honor).
+        self.suspended.store(false, Ordering::Release);
+        Ok(())
     }
     async fn reset_async(&self) -> Result<(), I40eError> {
         // SAFETY: BAR0 owned; all register offsets checked at probe.
