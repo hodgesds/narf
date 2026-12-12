@@ -1005,6 +1005,9 @@ pub fn discover<T: SbsTransport>(transport: Arc<T>, sbs_count: u8) -> SbsSubsyst
 #[path = "sbs_pack_supply.rs"]
 mod pack_supply;
 
+#[path = "sbs_pm.rs"]
+mod pm;
+
 static SUBSYSTEM: IrqSafeSpinLock<Option<SbsSubsystem<IchSmbusTransport>>> =
     IrqSafeSpinLock::new(None);
 
@@ -1153,9 +1156,17 @@ pub fn init() {
     if let Some(info) = sub.charger_info {
         charger::publish(&dev.path, info);
     }
+    let ti_packs = sub
+        .batteries()
+        .iter()
+        .any(|bat| pm::is_ti_bq20zx5(&bat.info().device_name));
     *SUBSYSTEM.lock() = Some(sub);
     if has_packs {
         ac_poll::subscribe();
+    }
+    // Linux `sbs_suspend` puts TI bq20z65/bq20z75 gauges to sleep.
+    if ti_packs {
+        pm::register();
     }
 }
 
