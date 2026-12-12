@@ -1190,21 +1190,26 @@ pub struct EnablePlan {
     pub vmxon_region_header: RegionHeader,
 }
 
+/// Inputs to [`EnablePlan::build`]: the CPU/MSR state sampled by
+/// the caller plus the VMXON region placement.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct EnableInputs {
+    pub cpuid_leaf1_ecx: u32,
+    pub feature_control_raw: u64,
+    pub basic: VmxBasic,
+    pub fixed: CrFixedBits,
+    pub current_cr0: u64,
+    pub current_cr4: u64,
+    pub vmxon_region_phys: u64,
+    pub vmxon_region_size: u32,
+}
+
 impl EnablePlan {
-    pub const fn build(
-        cpuid_leaf1_ecx: u32,
-        feature_control_raw: u64,
-        basic: VmxBasic,
-        fixed: CrFixedBits,
-        current_cr0: u64,
-        current_cr4: u64,
-        vmxon_region_phys: u64,
-        vmxon_region_size: u32,
-    ) -> Result<Self, EnableRefusal> {
-        if !cpuid_advertises_vmx(cpuid_leaf1_ecx) {
+    pub const fn build(inputs: EnableInputs) -> Result<Self, EnableRefusal> {
+        if !cpuid_advertises_vmx(inputs.cpuid_leaf1_ecx) {
             return Err(EnableRefusal::NotSupported);
         }
-        let state = FeatureControlState::decode(feature_control_raw);
+        let state = FeatureControlState::decode(inputs.feature_control_raw);
         let feature_control_write = match state {
             FeatureControlState::LockedVmxDisabled { .. } => {
                 return Err(EnableRefusal::FirmwareDisabled);
@@ -1212,18 +1217,22 @@ impl EnablePlan {
             FeatureControlState::LockedVmxEnabled { .. } => None,
             FeatureControlState::Unlocked { .. } => state.lock_with_vmx_enabled(),
         };
-        if !fixed.consistent() || fixed.cr4_fixed1 & CR4_VMXE == 0 {
+        if !inputs.fixed.consistent() || inputs.fixed.cr4_fixed1 & CR4_VMXE == 0 {
             return Err(EnableRefusal::InconsistentFixedBits);
         }
-        if let Err(e) = validate_region(basic, vmxon_region_phys, vmxon_region_size) {
+        if let Err(e) = validate_region(
+            inputs.basic,
+            inputs.vmxon_region_phys,
+            inputs.vmxon_region_size,
+        ) {
             return Err(EnableRefusal::BadVmxonRegion(e));
         }
         Ok(Self {
             feature_control_write,
-            planned_cr0: fixed.planned_cr0(current_cr0),
-            planned_cr4: fixed.planned_cr4(current_cr4),
-            vmxon_region_phys,
-            vmxon_region_header: RegionHeader::for_basic(basic),
+            planned_cr0: inputs.fixed.planned_cr0(inputs.current_cr0),
+            planned_cr4: inputs.fixed.planned_cr4(inputs.current_cr4),
+            vmxon_region_phys: inputs.vmxon_region_phys,
+            vmxon_region_header: RegionHeader::for_basic(inputs.basic),
         })
     }
 }
