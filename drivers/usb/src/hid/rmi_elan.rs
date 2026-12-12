@@ -1507,31 +1507,6 @@ fn pump_elan_report(binding: &RmiElanBinding, max_y: u16, report: &[u8]) -> usiz
                 &binding.evdev_node,
             )
         }
-        elan::ELAN_MT_I2C => {
-            // Linux `elan_raw_event` handles the 32-byte 0x5D
-            // multi-finger report regardless of bus (issue
-            // #2797); `decode_i2c` gates on the exact size.
-            let Some(rep) = ElanReport::decode_i2c(report, max_y) else {
-                return 0;
-            };
-            let contacts: Vec<PumpContact> = rep
-                .fingers
-                .iter()
-                .map(|f| PumpContact {
-                    present: f.present,
-                    x: f.x as i32,
-                    y: f.y as i32,
-                    pressure: f.pressure as i32,
-                })
-                .collect();
-            binding.pump.lock().emit_contacts(
-                &contacts,
-                Some(rep.btn_left),
-                binding.x_range,
-                binding.y_range,
-                &binding.evdev_node,
-            )
-        }
         _ => 0,
     }
 }
