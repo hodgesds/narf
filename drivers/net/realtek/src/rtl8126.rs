@@ -1408,8 +1408,9 @@ impl Rtl8126Nic {
         self.recover().is_ok()
     }
 
-    /// Reset the controller and replay bring_up steps 5–8.
-    /// Synchronous (runs on the timer callback's task): the
+    /// Quiesce DMA (Linux `rtl8169_cleanup`: IRQs off, RX closed,
+    /// RXDV gated, FIFOs drained), reset the controller and replay
+    /// bring_up steps 5–8. Synchronous (runs on the timer callback's task): the
     /// datapath is stopped for the duration, `transmit` fails
     /// fast with `TxRingFull` while `recovering` is set, and
     /// the `tx_epoch` bump makes in-flight OWN polls report
@@ -1437,6 +1438,16 @@ impl Rtl8126Nic {
     }
 
     fn reset_work(&self) -> Result<(), NicError> {
+        // Linux `rtl_reset_work` -> `rtl8169_cleanup`: stop interrupts,
+        // close RX, gate RXDV and drain the TX/RX FIFOs before the chip
+        // reset, so the reset never lands on DMA still in flight.
+        // SAFETY: this controller owns BAR2; `recovering` gates the
+        // datapath while the reset runs.
+        unsafe {
+            let mut regs = crate::features::MmioRegs(&self.mmio);
+            crate::features::quiesce_dma_8125b(&mut regs);
+        }
+        // `rtl_hw_reset`.
         // SAFETY: identity-mapped MMIO.
         unsafe {
             self.mmio.write8(REG_CR, CR_RST);
@@ -1465,6 +1476,9 @@ impl Rtl8126Nic {
             let mut regs = crate::features::MmioRegs(&self.mmio);
             crate::features::apply_cplus(&mut regs, false, true);
             crate::features::apply_eee_txidle(&mut regs, 1500);
+            // Reopen what the quiesce gated (Linux
+            // `rtl_hw_start_8125_common` -> `rtl_disable_rxdvgate`).
+            crate::features::open_rxdv_gate(&mut regs);
             self.mmio.write8(REG_CR, CR_TE | CR_RE);
         }
         let tx_phys = self.tx_ring.dma_addr().raw();
