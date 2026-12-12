@@ -127,6 +127,10 @@ struct Ring {
     buffers: Vec<DmaBuffer>,
     index: usize,
     pending: bool,
+    /// Segments of a multi-descriptor RX frame received so far
+    /// (Linux `mt76_add_fragment`): non-empty only between a
+    /// non-LAST segment and its LAST continuation.
+    partial: Vec<u8>,
     base: u32,
     /// Descriptors in the ring (`q->ndesc`).
     depth: usize,
@@ -196,6 +200,7 @@ impl Ring {
             buffers,
             index: 0,
             pending: false,
+            partial: Vec::new(),
             base,
             depth,
         };
@@ -335,6 +340,7 @@ impl Storage {
         for ring in &mut self.rx {
             ring.index = 0;
             ring.pending = false;
+            ring.partial.clear();
             for slot in 0..ring.depth {
                 ring.arm_rx(slot);
             }
@@ -451,45 +457,88 @@ impl Hardware {
     }
     fn receive_ring(&mut self, which: usize) -> Result<Option<Vec<u8>>, Error> {
         self.check()?;
-        let storage = self.owner.storage.as_ref().ok_or(Error::Busy)?;
-        let ring = &storage.rx[which];
-        let depth = ring.depth;
-        let didx = self.read(ring.base + 12)? as usize;
-        if didx >= depth {
-            return Err(Error::Ring);
+        // A frame may span descriptors (Linux `mt76_add_fragment`):
+        // consume segments until LAST, retaining a partial frame in
+        // the ring when the continuation has not completed yet,
+        // instead of failing the link on a non-LAST segment (#2937).
+        loop {
+            let (base, depth, index, continuation) = {
+                let storage = self.owner.storage.as_ref().ok_or(Error::Busy)?;
+                let ring = &storage.rx[which];
+                (ring.base, ring.depth, ring.index, !ring.partial.is_empty())
+            };
+            let didx = self.read(base + 12)? as usize;
+            if didx >= depth {
+                return Err(Error::Ring);
+            }
+            if didx == index {
+                return Ok(None);
+            }
+            dma_barrier();
+            let (ctrl, segment) = {
+                let storage = self.owner.storage.as_ref().ok_or(Error::Busy)?;
+                let ring = &storage.rx[which];
+                let ctrl = ring.word(index, 1);
+                let len = ((ctrl >> 16) & 0x3fff) as usize;
+                // The first segment carries the RXD; a continuation
+                // may be arbitrarily short.
+                let min_len = if continuation { 1 } else { 8 };
+                if ctrl & DONE == 0 || !(min_len..=MAX_FRAME).contains(&len) {
+                    (ctrl, None)
+                } else {
+                    dma_barrier(); // payload writes precede observed DDONE
+                    let mut segment = vec![0u8; len];
+                    // SAFETY: completion/length verified; copy before
+                    // returning the buffer to DMA.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            ring.buffers[index].cpu_ptr::<u8>(),
+                            segment.as_mut_ptr(),
+                            len,
+                        )
+                    };
+                    (ctrl, Some(segment))
+                }
+            };
+            let Some(segment) = segment else {
+                if let Some(storage) = self.owner.storage.as_mut() {
+                    storage.rx[which].partial.clear();
+                }
+                return Err(Error::MalformedEvent);
+            };
+            let last = ctrl & LAST != 0;
+            let frame = {
+                let storage = self.owner.storage.as_mut().ok_or(Error::Busy)?;
+                let ring = &mut storage.rx[which];
+                ring.partial.extend_from_slice(&segment);
+                ring.arm_rx(index);
+                ring.index = (index + 1) % depth;
+                // The RXD packet length is a u16, so a longer
+                // reassembly can never be a valid frame.
+                if ring.partial.len() > u16::MAX as usize + MAX_FRAME {
+                    ring.partial.clear();
+                    return Err(Error::MalformedEvent);
+                }
+                if last {
+                    core::mem::take(&mut ring.partial)
+                } else {
+                    Vec::new()
+                }
+            };
+            dma_barrier();
+            self.write(base + 8, index as u32)?;
+            if !last {
+                continue;
+            }
+            let mut frame = frame;
+            let rxd = u32::from_le_bytes(frame[..4].try_into().map_err(|_| Error::MalformedEvent)?);
+            let packet_len = (rxd & 0xffff) as usize;
+            if !(8..=frame.len()).contains(&packet_len) {
+                return Err(Error::MalformedEvent);
+            }
+            frame.truncate(packet_len);
+            return Ok(Some(frame));
         }
-        if didx == ring.index {
-            return Ok(None);
-        }
-        dma_barrier();
-        let ctrl = ring.word(ring.index, 1);
-        let len = ((ctrl >> 16) & 0x3fff) as usize;
-        if ctrl & (DONE | LAST) != (DONE | LAST) || !(8..=MAX_FRAME).contains(&len) {
-            return Err(Error::MalformedEvent);
-        }
-        dma_barrier(); // device payload writes precede observed DDONE
-        let mut frame = vec![0u8; len];
-        // SAFETY: completion/length verified; copy before returning buffer to DMA.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                ring.buffers[ring.index].cpu_ptr::<u8>(),
-                frame.as_mut_ptr(),
-                len,
-            )
-        };
-        let rxd = u32::from_le_bytes(frame[..4].try_into().map_err(|_| Error::MalformedEvent)?);
-        let packet_len = (rxd & 0xffff) as usize;
-        if !(8..=len).contains(&packet_len) {
-            return Err(Error::MalformedEvent);
-        }
-        frame.truncate(packet_len);
-        let slot = ring.index;
-        ring.arm_rx(slot);
-        dma_barrier();
-        let base = ring.base;
-        self.write(base + 8, slot as u32)?;
-        self.owner.storage.as_mut().ok_or(Error::Busy)?.rx[which].index = (slot + 1) % depth;
-        Ok(Some(frame))
     }
     fn route_rx(&mut self, event: Option<bool>) -> Result<Option<CapturedData>, Error> {
         self.check()?;
