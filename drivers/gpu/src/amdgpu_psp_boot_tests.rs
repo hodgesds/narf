@@ -385,7 +385,7 @@ kernel_test_in!(
 fn psp13_gpu() -> crate::amdgpu::AmdGpu {
     crate::amdgpu_rdna3::tests::gpu()
 }
-fn psp13_profile_selects_navi31_sos_and_refuses_navi32_33() -> TestResult {
+fn psp13_profile_selects_each_rdna3_die_sos() -> TestResult {
     let gpu = psp13_gpu();
     let (target, base) = profile(&gpu).unwrap();
     if target != Target::Psp13_0_0 || base != 0 || target.name() != "amdgpu/psp_13_0_0_sos.bin" {
@@ -409,21 +409,33 @@ fn psp13_profile_selects_navi31_sos_and_refuses_navi32_33() -> TestResult {
     {
         return TestResult::Fail("PSP13 firmware not recognised as PSP13");
     }
-    // Navi31 selects the 13.0.0 SOS; Navi32 and Navi33 are refused.
+    // Each die selects its own SOS: 13.0.0/13.0.10/13.0.7.
     for profile_ in crate::amdgpu_rdna3::tests::Profile::ALL {
         let mut g = psp13_gpu();
         profile_.apply(&mut g);
-        match profile_.chip() {
+        let expected = match profile_.chip() {
             crate::amdgpu_rdna3::Rdna3Chip::Navi31 => {
-                if profile(&g) != Ok((Target::Psp13_0_0, 0)) {
-                    return TestResult::Fail("Navi31 did not select the PSP13 SOS");
-                }
+                (Target::Psp13_0_0, "amdgpu/psp_13_0_0_sos.bin")
             }
-            _ => {
-                if profile(&g).is_ok() {
-                    return TestResult::Fail("Navi32/33 accepted the PSP13 profile");
-                }
+            crate::amdgpu_rdna3::Rdna3Chip::Navi32 => {
+                (Target::Psp13_0_10, "amdgpu/psp_13_0_10_sos.bin")
             }
+            crate::amdgpu_rdna3::Rdna3Chip::Navi33 => {
+                (Target::Psp13_0_7, "amdgpu/psp_13_0_7_sos.bin")
+            }
+        };
+        match profile(&g) {
+            Ok((target, 0)) if target == expected.0 && target.name() == expected.1 => {}
+            _ => return TestResult::Fail("RDNA3 die did not select its PSP13 SOS"),
+        }
+        // A mismatched MP0 revision is refused, not driven as a sibling.
+        for b in &mut g.ip_blocks {
+            if b.hw_id == crate::amdgpu_discovery::HW_ID_MP0 {
+                b.revision = if b.revision == 7 { 10 } else { 7 };
+            }
+        }
+        if profile(&g).is_ok() {
+            return TestResult::Fail("mismatched GC/MP0 pairing accepted");
         }
     }
     // Cross-target load refused: a PSP13 Bootloader rejects PSP14 firmware.
@@ -447,7 +459,7 @@ fn psp13_profile_selects_navi31_sos_and_refuses_navi32_33() -> TestResult {
 }
 kernel_test_in!(
     "drivers/gpu/psp-boot",
-    psp13_profile_selects_navi31_sos_and_refuses_navi32_33
+    psp13_profile_selects_each_rdna3_die_sos
 );
 fn psp_sos_container_versions_and_boundaries() -> TestResult {
     for minor in 0..=3 {

@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Navi31 PMFW telemetry decoding: SMU 13.0.0 `SmuMetricsExternal_t` and the
+//! RDNA3 PMFW telemetry decoding: SMU 13.0.0/13.0.10/13.0.7
+//! `SmuMetricsExternal_t` and the
 //! thermal/fan/power limits of the firmware board table. Layout provenance is
 //! Linux smu13_driver_if_v13_0_0.h and smu_v13_0_0_pptable.h; decoding follows
 //! smu_v13_0_0_ppt.c and amdgpu_pm.c's hwmon units. Pure parsing; the retained
@@ -17,8 +18,19 @@
 /// `TABLE_SMU_METRICS`, `sizeof(SmuMetricsExternal_t)`.
 pub const METRICS_TABLE: u32 = 5;
 pub const METRICS_BYTES: usize = 392;
-/// `sizeof(SmuMetrics_t)`; the decode needs only the inner struct.
+/// `sizeof(SmuMetrics_t)` on 13.0.0/13.0.10; the decode needs only
+/// the inner struct.
 pub const METRICS_INNER_BYTES: usize = 244;
+/// `sizeof(SmuMetrics_t)` on 13.0.7 (Navi33): four bytes shorter —
+/// no `VmaxThrottlingPercentage`/`Padding1` after
+/// `ThrottlingPercentage[22]` — while `SmuMetricsExternal_t` stays
+/// 392 (its spare grows by one dword). Every field this decoder
+/// reads sits at or before `ThrottlingPercentage` (offset 154), at
+/// identical offsets in `smu13_driver_if_v13_0_7.h` and
+/// `smu13_driver_if_v13_0_0.h` (verified by offsetof on both
+/// headers, Linux 7.4-rc2), so one decode serves both; only the
+/// minimum-length gate differs, and it uses the smaller size.
+pub const METRICS_INNER_BYTES_13_0_7: usize = 240;
 /// `TABLE_DRIVER_INFO`, `sizeof(DriverInfoTable_t)`.
 pub const DRIVER_INFO_TABLE: u32 = 10;
 /// `TABLE_COMBO_PPTABLE`, `MP0_MP1_DATA_REGION_SIZE_COMBOPPTABLE`.
@@ -28,10 +40,28 @@ pub const COMBO_BYTES: usize = 0x4000;
 /// in `SmuVersion::from_driver_if`, whose enum the APU telemetry matches
 /// exhaustively — widening that enum is an integration remainder.
 pub const DRIVER_IF_VERSION: u32 = 0x3d;
+/// `SMU13_0_7_DRIVER_IF_VERSION`, smu13_driver_if_v13_0_7.h (Navi33).
+/// The header exists in Linux; it was absent from the sparse
+/// reference tree earlier lanes grounded against, which is why
+/// Navi33 was refused. Fetched from the Linux tree at 7.4-rc2
+/// (`drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/
+/// smu13_driver_if_v13_0_7.h`) for this grounding. Its feature bits
+/// match 13.0.0's at every bit this owner uses (only bit 51 differs:
+/// SPARE_51 vs BOMXCO_SVI3_PROG, neither allowed here), its
+/// PPTable/SkuTable sizes and decoded offsets match 13.0.0's
+/// (`smu_v13_0_7_pptable.h` is the 13.0.0 table renamed, format
+/// revision 15 both), and `SMU_13_0_7_BUSY_THRESHOLD` is 15, as
+/// 13.0.0's. PPTABLE_VERSION differs (0x27 vs 0x2b) inside
+/// SkuTable.Version, which this decoder does not gate on.
+pub const DRIVER_IF_VERSION_13_0_7: u32 = 0x35;
 
-/// `driver_if_version` is the SMU 13.0.0 interface (Navi31).
+/// `driver_if_version` is the SMU 13.0.0 interface (Navi31/32).
 pub fn driver_if_matches(version: u32) -> bool {
     version == DRIVER_IF_VERSION
+}
+/// The driver-IF a variant must report: 0x35 on Navi33, else 0x3d.
+pub fn driver_if_matches_13_0_7(version: u32) -> bool {
+    version == DRIVER_IF_VERSION_13_0_7
 }
 
 // offsetof(SmuMetrics_t, ...). CurrClock[PPCLK_e] is a u32 array.
@@ -203,7 +233,9 @@ impl Metrics {
     /// Decode a transferred `SmuMetrics_t`. `None` for a buffer shorter than
     /// the struct; the caller transfers `SmuMetricsExternal_t`.
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() < METRICS_INNER_BYTES {
+        // 240 is the smaller (13.0.7) inner size; every decoded
+        // field ends by offset 176 on both layouts.
+        if b.len() < METRICS_INNER_BYTES_13_0_7 {
             return None;
         }
         let temperature = |i: usize| i32::from(u16_at(b, TEMPERATURE + 2 * i)) * 1000;

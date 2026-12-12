@@ -327,8 +327,8 @@ pub fn navi3_device(did: u16) -> Option<&'static Navi3Device> {
 /// real blobs — except the Navi31 SKUs, whose tables are wired by the
 /// per-DID gate below: `NAVI31_FW` (PSP 13.0.0 / SMU 13.0.0) for
 /// 0x744C/0x7448/0x7449/0x744A/0x745E, and the kicker variant
-/// `NAVI31_W7900D_FW` for 0x744B. Navi32/33 stay on `UNAUDITED_FW`
-/// until their tables land; the per-DID (not per-die) gate keeps each
+/// `NAVI31_W7900D_FW` for 0x744B, `NAVI32_FW`/`NAVI33_FW` for the
+/// Navi32/33 SKUs; the per-DID (not per-die) gate keeps each
 /// table scoped to the DIDs its audit covers.
 fn navi3_chip_info(vid: u16, did: u16, device: &Navi3Device) -> ChipInfo {
     let (asic, fw_name) = match device.die {
@@ -352,11 +352,14 @@ fn navi3_chip_info(vid: u16, did: u16, device: &Navi3Device) -> ChipInfo {
     // `amdgpu_is_kicker_fw` (`amdgpu_ucode.c::kicker_device_list`),
     // which names exactly (0x744B, rev 0x00) — so 0x744B takes the
     // kicker table and the other four take the base table. 0x7446
-    // (USB function, excluded at probe time) keeps `UNAUDITED_FW`,
-    // and Navi32/33 keep `UNAUDITED_FW`.
+    // (USB function, excluded at probe time) keeps `UNAUDITED_FW`.
     let fw_list = match did {
         0x744B => NAVI31_W7900D_FW,
         0x7448 | 0x7449 | 0x744A | NAVI31 | 0x745E => NAVI31_FW,
+        // Navi32/33: Linux selects by GC/MP0 version, shared by
+        // every SKU of the die; no kicker board exists for either.
+        0x7460 | 0x7461 | 0x7470 | 0x747E => NAVI32_FW,
+        0x73F0 | 0x7480 | 0x7481 | 0x7483 | 0x7487 | 0x7489 | 0x748B | 0x7499 | 0x749F => NAVI33_FW,
         _ => UNAUDITED_FW,
     };
     ChipInfo {
@@ -908,6 +911,44 @@ static NAVI31_W7900D_FW: &[FwEntry] = &[
     FwEntry::ip_fw("amdgpu/vcn_4_0_0.bin"),
     FwEntry::ip_fw("amdgpu/dcn_3_2_0_dmcub.bin"),
     FwEntry::ta("amdgpu/psp_13_0_0_ta_kicker.bin"),
+];
+
+/// Navi32 (GC 11.0.3 / PSP 13.0.10 / SDMA 6.0.3 / VCN 4.0.0 /
+/// DCN 3.2.0): the `NAVI31_FW` shape with this die's blobs. No GC
+/// TOC entry: Linux's `MODULE_FIRMWARE` lists `gc_11_0_0_toc.bin`
+/// only (the TOC request is RLC-backdoor-autoload-only), and no
+/// `gc_11_0_3_toc.bin` is named anywhere in the tree. No SMU entry:
+/// `smu_13_0_10.bin` is PSP-loaded (`amdgpu_psp13::navi32`).
+static NAVI32_FW: &[FwEntry] = &[
+    FwEntry::ip_fw("amdgpu/sdma_6_0_3.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_3_pfp.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_3_me.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_3_mec.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_3_mes.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_3_mes_2.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_3_mes1.bin"),
+    // RLC last of the graphics firmwares, as in `NAVI31_FW`.
+    FwEntry::ip_fw("amdgpu/gc_11_0_3_rlc.bin"),
+    FwEntry::ip_fw("amdgpu/vcn_4_0_0.bin"),
+    FwEntry::ip_fw("amdgpu/dcn_3_2_0_dmcub.bin"),
+    FwEntry::ta("amdgpu/psp_13_0_10_ta.bin"),
+];
+
+/// Navi33 (GC 11.0.2 / PSP 13.0.7 / SDMA 6.0.2 / VCN 4.0.4 /
+/// DCN 3.2.1): same shape, no GC TOC (none named for 11.0.2), no
+/// SMU entry (`smu_13_0_7.bin` is PSP-loaded, `amdgpu_psp13::navi33`).
+static NAVI33_FW: &[FwEntry] = &[
+    FwEntry::ip_fw("amdgpu/sdma_6_0_2.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_2_pfp.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_2_me.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_2_mec.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_2_mes.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_2_mes_2.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_2_mes1.bin"),
+    FwEntry::ip_fw("amdgpu/gc_11_0_2_rlc.bin"),
+    FwEntry::ip_fw("amdgpu/vcn_4_0_4.bin"),
+    FwEntry::ip_fw("amdgpu/dcn_3_2_1_dmcub.bin"),
+    FwEntry::ta("amdgpu/psp_13_0_7_ta.bin"),
 ];
 
 /// Whether `name` is the RLC blob, which is what triggers the PSP's autoload.
@@ -3409,7 +3450,8 @@ impl AmdGpu {
 
     /// SMU driver-interface schema version this driver was
     /// compiled to talk to, per family. Renoir = SMU 12.0,
-    /// Phoenix = SMU 13.0.4, Navi3 = SMU 13.0.0. Other families
+    /// Phoenix = SMU 13.0.4, Navi3 = SMU 13.0.0/13.0.10 (0x3d) or
+    /// 13.0.7 (0x35, Navi33) by discovered MP1 revision. Other families
     /// don't have an SMU bring-up path in this scaffold. Strix
     /// is an explicit `None`: its SMU is 14.0.0 (driver-IF 0x07,
     /// grounded by the Strix SMU owner in `amdgpu_smu_strix` — the
@@ -3421,11 +3463,21 @@ impl AmdGpu {
     pub fn expected_smu_driver_if_version(&self) -> Option<u32> {
         use crate::amdgpu_smu::{
             SMU12_DRIVER_IF_VERSION, SMU_13_0_0_DRIVER_IF_VERSION, SMU_13_0_4_DRIVER_IF_VERSION,
+            SMU_13_0_7_DRIVER_IF_VERSION,
         };
         match self.chip.family {
             Family::Renoir => Some(SMU12_DRIVER_IF_VERSION),
             Family::Phoenix => Some(SMU_13_0_4_DRIVER_IF_VERSION),
-            Family::Navi3 => Some(SMU_13_0_0_DRIVER_IF_VERSION),
+            // Navi33's PMFW reports 0x35, not Navi31/32's 0x3d;
+            // pre-discovery (no MP1 block) keeps the family default.
+            Family::Navi3 => Some(
+                match amdgpu_discovery::find_ip(&self.ip_blocks, amdgpu_discovery::HW_ID_MP1, 0)
+                    .map(|b| (b.major, b.minor, b.revision))
+                {
+                    Some((13, 0, 7)) => SMU_13_0_7_DRIVER_IF_VERSION,
+                    _ => SMU_13_0_0_DRIVER_IF_VERSION,
+                },
+            ),
             Family::Strix => None,
             _ => None,
         }

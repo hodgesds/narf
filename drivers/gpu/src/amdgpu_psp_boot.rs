@@ -60,14 +60,19 @@ pub struct Firmware {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Rdna2(&'static crate::amdgpu_rdna2::Profile),
-    /// Navi31 only (GC 11.0.0, MP0 13.0.0). Navi32/33 are refused by the
-    /// `profile` guard: per-die scoping, their bring-up is a follow-up
-    /// lane, not a silent extension. The kicker variant is deliberately
-    /// absent: the `amdgpu_is_kicker_fw` rule for a Navi31 board is now
-    /// grounded (`amdgpu_psp13`: (0x744B, rev 0x00)), but no board is
-    /// wired to the kicker set here until the PSP-boot owner adds a
-    /// `Psp13_0_0Kicker` target selected by `is_kicker(did, revision)`.
+    /// Navi31 (GC 11.0.0, MP0 13.0.0). The kicker variant is
+    /// deliberately absent: the `amdgpu_is_kicker_fw` rule for a
+    /// Navi31 board is grounded (`amdgpu_psp13`: (0x744B, rev 0x00)),
+    /// but no board is wired to the kicker set here until the
+    /// PSP-boot owner adds a `Psp13_0_0Kicker` target selected by
+    /// `is_kicker(did, revision)`.
     Psp13_0_0,
+    /// Navi33 (GC 11.0.2, MP0 13.0.7): same `psp_v13_0` SOS+TA arm,
+    /// `psp_13_0_7_sos.bin`; no kicker variant exists.
+    Psp13_0_7,
+    /// Navi32 (GC 11.0.3, MP0 13.0.10): same arm,
+    /// `psp_13_0_10_sos.bin`; no kicker variant exists.
+    Psp13_0_10,
     Psp14_0_2,
     Psp14_0_3,
     /// MP0 14.0.3 on a kicker board (`amdgpu_is_kicker_fw`: AI PRO R9700
@@ -79,6 +84,8 @@ impl Target {
         match self {
             Self::Rdna2(chip) => chip.firmware.sos,
             Self::Psp13_0_0 => firmware::PSP13_0_0_SOS,
+            Self::Psp13_0_7 => firmware::PSP13_0_7_SOS,
+            Self::Psp13_0_10 => firmware::PSP13_0_10_SOS,
             Self::Psp14_0_2 => firmware::PSP14_0_2_SOS,
             Self::Psp14_0_3 => firmware::PSP14_0_3_SOS,
             Self::Psp14_0_3Kicker => firmware::PSP14_0_3_SOS_KICKER,
@@ -87,7 +94,7 @@ impl Target {
     fn parse(self, bytes: &[u8]) -> Result<Image<'_>, Error> {
         match self {
             Self::Rdna2(_) => Image::parse(bytes),
-            Self::Psp13_0_0 => Image::parse_psp13(bytes),
+            Self::Psp13_0_0 | Self::Psp13_0_7 | Self::Psp13_0_10 => Image::parse_psp13(bytes),
             Self::Psp14_0_2 | Self::Psp14_0_3 | Self::Psp14_0_3Kicker => Image::parse_psp14(bytes),
         }
         .map_err(Error::Image)
@@ -141,24 +148,22 @@ fn profile(gpu: &AmdGpu) -> Result<(Target, u64), Error> {
     let rdna2 = crate::amdgpu_rdna2::for_pci_id(gpu.chip.vid, gpu.chip.did);
     let version = (ip.major, ip.minor, ip.revision);
     let rdna2_psp;
-    let navi31_mp0;
+    let rdna3_mp0;
     let versions: &[(u8, u8, u8)] = if let Some(chip) = rdna2 {
         if version != chip.gc_version {
             return Err(Error::Unsupported);
         }
         rdna2_psp = [chip.psp_version];
         &rdna2_psp
-    } else if crate::amdgpu_rdna3::Rdna3Chip::of(gpu)
-        == Some(crate::amdgpu_rdna3::Rdna3Chip::Navi31)
-    {
-        // Navi31 only: GC 11.0.0 with MP0 13.0.0. Navi32/33 never reach
-        // this arm (`Rdna3Chip::of` must be exactly Navi31) and are
-        // refused by the match below, not admitted to the 13.0.0 target.
-        if version != (11, 0, 0) {
+    } else if let Some(chip) = crate::amdgpu_rdna3::Rdna3Chip::of(gpu) {
+        // Exact die pairing (amdgpu_rdna3): GC 11.0.0/MP0 13.0.0,
+        // 11.0.3/13.0.10, 11.0.2/13.0.7. A mismatched GC/MP0 pair is
+        // refused below, never admitted to a sibling die's target.
+        if version != chip.gc_version() {
             return Err(Error::Unsupported);
         }
-        navi31_mp0 = [(13, 0, 0)];
-        &navi31_mp0
+        rdna3_mp0 = [chip.ip_versions().mp];
+        &rdna3_mp0
     } else if crate::amdgpu_rdna4::Rdna4Chip::from_gc(version).is_some()
         && crate::amdgpu_rdna4::Rdna4Chip::of(gpu).is_some()
     {
@@ -183,6 +188,18 @@ fn profile(gpu: &AmdGpu) -> Result<(Target, u64), Error> {
                 == Some(crate::amdgpu_rdna3::Rdna3Chip::Navi31) =>
         {
             Target::Psp13_0_0
+        }
+        (None, 13, 0, 7)
+            if crate::amdgpu_rdna3::Rdna3Chip::of(gpu)
+                == Some(crate::amdgpu_rdna3::Rdna3Chip::Navi33) =>
+        {
+            Target::Psp13_0_7
+        }
+        (None, 13, 0, 10)
+            if crate::amdgpu_rdna3::Rdna3Chip::of(gpu)
+                == Some(crate::amdgpu_rdna3::Rdna3Chip::Navi32) =>
+        {
+            Target::Psp13_0_10
         }
         (None, 14, 0, 2) => Target::Psp14_0_2,
         (None, 14, 0, 3) if crate::amdgpu_rdna4::is_kicker(gpu.chip.did, gpu.chip.revision) => {
@@ -211,7 +228,20 @@ impl Firmware {
         )
     }
     pub(crate) fn is_psp13(&self) -> bool {
-        self.target == Target::Psp13_0_0
+        matches!(
+            self.target,
+            Target::Psp13_0_0 | Target::Psp13_0_7 | Target::Psp13_0_10
+        )
+    }
+    /// MP0 revision of a PSP13 target (0/7/10), for the firmware-set
+    /// selector (`Psp13FirmwareSet::for_mp_revision`).
+    pub(crate) fn psp13_revision(&self) -> Option<u8> {
+        match self.target {
+            Target::Psp13_0_0 => Some(0),
+            Target::Psp13_0_7 => Some(7),
+            Target::Psp13_0_10 => Some(10),
+            _ => None,
+        }
     }
     pub(crate) fn is_navi22(&self) -> bool {
         self.target == Target::Rdna2(&crate::amdgpu_rdna2::NAVI22)
