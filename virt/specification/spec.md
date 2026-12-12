@@ -1,0 +1,141 @@
+# virt — KVM host support specification
+
+Programme: `~/workspace/queue/narf-kvm-programme-2026-12-11.md`
+(tracker #3436). This slice: P2/P3a, issue #3541.
+Contract: Linux `Documentation/virt/kvm/api.rst`, API version 12.
+Constants and layouts are transcribed from the Linux UAPI
+headers (`linux/kvm.h`, `asm/kvm.h`, `asm/kvm_para.h`,
+`asm/pvclock-abi.h`) and probe-verified against the system
+headers; nothing is invented. Core UAPI types
+(`kvm_regs`, `kvm_sregs`, `kvm_run`,
+`kvm_userspace_memory_region`) are owned by
+`compat/linux-kvm-uapi` in PR #3465; this crate marshals them
+as byte buffers at their Linux offsets until #3465 merges,
+then adopts the typed structs. Hardware untested.
+
+## Placement and gating
+
+TCB crate, built-in, lazy: nothing allocates at boot; VM/vCPU
+state exists only after `KVM_CREATE_VM`/`KVM_CREATE_VCPU`.
+`/dev/kvm` open is capability-gated (decision D5, lane lean):
+the security layer mints a `KvmAccess` token for processes
+with VM-host authority; there is no world-rw fallback. If D5
+goes the other way, the gate is one check in `host.rs`.
+
+## fd hierarchy and dispatch rules
+
+System fd → VM fds → vCPU fds, as in Linux. Wrong fd kind:
+`EINVAL`. Unknown ioctl: `ENOTTY`. Known ioctl with no backend
+yet: `ENOSYS`. Short user buffer: `EFAULT`. Guest-controlled
+counts (MSR batch, CPUID entries, routing entries) are bounded
+before allocation.
+
+## Implemented (dispatch layer, fixture-validated)
+
+System: `GET_API_VERSION` (=12, arg must be 0), `CREATE_VM`
+(type 0 only), `CHECK_EXTENSION`, `GET_VCPU_MMAP_SIZE`
+(12288 = run + PIO + coalesced pages, Linux x86 layout),
+`GET_MSR_INDEX_LIST` / `GET_MSR_FEATURE_INDEX_LIST` (the
+default-deny allowlist; `E2BIG` + needed count when short),
+`GET_SUPPORTED_CPUID` / `GET_EMULATED_CPUID` (hypervisor
+leaves only until a backend supplies host CPUID filtering).
+
+VM: `CREATE_VCPU` (id < 128, duplicates `EEXIST`),
+`SET_USER_MEMORY_REGION` (slot < 128, alignment, overlap,
+replace, size-0 delete, readonly/dirty-log flags, guest-memfd
+refused, pin validation injected — frame/TCB ranges always
+refused; default validator is honest `ENOSYS` until the memory
+manager pin path is wired), `IRQ_LINE`, `SET_GSI_ROUTING`
+(irqchip + MSI entries; duplicate GSI refused — a deliberate
+deviation from Linux last-wins, revisit if a VMM depends on
+it), `IRQFD` / `IOEVENTFD` (assign/deassign tables and match
+rules), `SIGNAL_MSI` (queued; destination decoding needs the
+LAPIC model), `GET_CLOCK` / `SET_CLOCK`, `GET/SET_TSC_KHZ`
+(stored; applied scaling needs a backend), VM-fd
+`CHECK_EXTENSION`.
+
+vCPU: `RUN` (run-loop state machine + exit marshalling;
+`ENOSYS` + `FAIL_ENTRY` image with no backend, `-EINTR` on
+`immediate_exit`, `KVM_EXIT_INTR` on forced exit, HLT blocks
+until injection), `GET/SET_REGS`, `GET/SET_SREGS` (shallow
+architectural validation; full guest-state checks belong to
+the VMX/SVM lanes), `GET/SET_MSRS` (default-deny allowlist,
+Linux count-processed semantics, paravirt page registration),
+`SET_CPUID2` / `GET_CPUID2` (nested VMX/SVM stripped, KVM
+signature + implemented-feature mask forced), `INTERRUPT`
+(vector < 256), `NMI`, `GET/SET_MP_STATE` (RUNNABLE/HALTED
+only), `GET/SET_TSC_KHZ`.
+
+Exit marshalling covers IO (data at PIO page offset 4096),
+MMIO, HLT, SHUTDOWN, FAIL_ENTRY, INTR, SYSTEM_EVENT,
+EXCEPTION, UNKNOWN at Linux `kvm_run` offsets.
+
+## vCPU thread model
+
+A vCPU is a VMM thread. `TaskMode` is the scheduler task mode
+bit (guest vs host time charging); `forced_exit` is the
+preemption flag (scheduler sets + kicks; run loop returns
+`KVM_EXIT_INTR`); `BlockedHlt` is the HLT wait-queue state,
+woken by interrupt injection or forced exit. The chardev
+bridge owns actual sleeping; `run_once` never sleeps.
+
+## Interrupt and timer foundations (P3a)
+
+Userspace irqchip: VMM emulates LAPIC/IOAPIC/PIC, injects via
+`KVM_INTERRUPT`; irqfd binds eventfd→GSI, ioeventfd binds
+eventfd→PIO/MMIO address with optional datamatch (virtio
+notify); GSI routing resolves MSI routes to queued messages
+and records irqchip-route level state. Eventfd subsystem
+wiring (poll/wait queues) is the follow-up that calls
+`signal_irqfd` / `match_ioeventfd`.
+
+kvmclock: `pvclock_vcpu_time_info` + wall-clock production
+under the version seqlock protocol, `MSR_KVM_SYSTEM_TIME`
+(both generations) registration, steal-time production
+matching the guest half in `memory/src/kvm_pv.rs` (preempted
+byte, `KVM_VCPU_FLUSH_TLB` honoured on schedule-in), TSC
+offset/scaling types (`tsc_to_system_mul`/`tsc_shift` maths
+fixture-checked).
+
+## CHECK_EXTENSION honesty table
+
+Advertised (implemented above): `USER_MEMORY`, `EXT_CPUID`,
+`CLOCKSOURCE`, `ADJUST_CLOCK`, `MP_STATE`, `USER_NMI`,
+`DESTROY_MEMORY_REGION_WORKS`, `READONLY_MEM`,
+`CHECK_EXTENSION_VM`, `NR_VCPUS`/`MAX_VCPUS` = 128,
+`NR_MEMSLOTS` = 128.
+
+Not advertised (0), foundations notwithstanding: `IRQCHIP`,
+`PIT`, `HLT`, `COALESCED_MMIO`, `IRQ_ROUTING`, `IRQFD`,
+`IOEVENTFD`, `IOEVENTFD_NO_LENGTH`, `IRQFD_RESAMPLE`,
+`TSC_CONTROL`, `GET_TSC_KHZ`, `SIGNAL_MSI`, everything else.
+These flip only when guest-visible delivery works end to end.
+
+## Stubbed honest
+
+`CREATE_IRQCHIP` → `ENOSYS` (P3b in-kernel irqchip).
+`RUN` with no backend → `ENOSYS` + `FAIL_ENTRY`.
+Memslot pinning with the default validator → `ENOSYS`.
+MP states other than RUNNABLE/HALTED → `EINVAL`.
+Guest-memfd memslots, non-x86 routing entry types,
+virtio-ccw ioeventfd → `EINVAL`.
+
+## Path to first guest
+
+1. #3465 merges (EPT/NPT + core UAPI types); adopt typed
+   structs here, wire memslot registry → EPT/NPT builder.
+2. SVM or VMX execution lane implements `VcpuBackend`
+   (entry/exit, MSR/CPUID intercepts default-deny).
+3. Chardev bridge: devfs node, fd allocation, copy_from/to
+   user, mmap of the run area, HLT wait-queue sleeping,
+   eventfd hookup, memory-manager pin validator.
+4. Minimal VMM (own test program, then firecracker-class)
+   runs the P1 payload; then P3a userspace-irqchip Linux
+   guest to initramfs.
+
+## Decisions owed (Daniel)
+
+- D2 VMM target: firecracker-class subset first (lean) vs
+  QEMU parity first (reorders P3b irqchip/PIT earlier).
+- D5 `/dev/kvm` access: capability-gated (implemented, lean)
+  vs Linux-style group/world-rw.

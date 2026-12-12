@@ -1,0 +1,869 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! vCPU state, thread model and `kvm_run` exit marshalling.
+//!
+//! Thread model (programme §2): a vCPU is a thread of the VMM
+//! process. In `KVM_RUN` that thread becomes a guest-execution
+//! context — modelled here as a scheduler task mode bit
+//! ([`TaskMode`]) the scheduler can charge guest vs host time
+//! against, plus a forced-exit flag for preemption (the
+//! scheduler sets it and kicks the CPU; the run loop turns it
+//! into `KVM_EXIT_INTR` or an `-EINTR` return, matching Linux
+//! signal semantics) and a HLT wait queue (guest HLT blocks the
+//! VMM thread until an interrupt is injected).
+//!
+//! No guest execution happens in this module: the SVM/VMX
+//! execution loops are sibling lanes behind [`VcpuBackend`].
+//! With no backend installed, `KVM_RUN` fails honestly with
+//! `ENOSYS` and a `FAIL_ENTRY` exit image in the run page.
+
+use alloc::vec::Vec;
+
+use crate::abi::{
+    get_u64, put_u32, put_u64, Errno, KvmCpuidEntry2, KvmMsrEntry, KvmResult, KVM_CPUID_FEATURES,
+    KVM_CPUID_SIGNATURE, KVM_FEATURES_IMPLEMENTED, KVM_MSR_ENABLED, MSR_KVM_POLL_CONTROL,
+    MSR_KVM_PV_EOI_EN, MSR_KVM_STEAL_TIME, MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW,
+    MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
+};
+use crate::clock::{StealTime, TscState};
+use crate::irq::PendingIrq;
+
+/// Page size for the vCPU mmap area.
+pub const PAGE_SIZE: usize = 4096;
+/// `KVM_GET_VCPU_MMAP_SIZE` return: run page + PIO data page
+/// (`KVM_PIO_PAGE_OFFSET` 1) + coalesced-MMIO page (offset 2),
+/// matching the Linux x86 layout a VMM mmaps. Coalesced MMIO
+/// itself is not advertised; the page is reserved zeroed.
+pub const VCPU_MMAP_SIZE: usize = 3 * PAGE_SIZE;
+/// Offset of PIO data inside the mmap area.
+pub const PIO_DATA_OFFSET: usize = PAGE_SIZE;
+
+// kvm_run field offsets (linux/kvm.h, probe-verified; typed
+// struct owned by #3465).
+const RUN_REQUEST_INTERRUPT_WINDOW: usize = 0;
+const RUN_IMMEDIATE_EXIT: usize = 1;
+const RUN_EXIT_REASON: usize = 8;
+const RUN_READY_FOR_INTERRUPT: usize = 12;
+const RUN_IF_FLAG: usize = 13;
+const RUN_CR8: usize = 16;
+const RUN_APIC_BASE: usize = 24;
+const RUN_EXIT_UNION: usize = 32;
+
+// Exit reasons (linux/kvm.h). Host-side enum; the wire values
+// are the ABI.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ExitReason {
+    Unknown = 0,
+    Exception = 1,
+    Io = 2,
+    Hypercall = 3,
+    Debug = 4,
+    Hlt = 5,
+    Mmio = 6,
+    IrqWindowOpen = 7,
+    Shutdown = 8,
+    FailEntry = 9,
+    Intr = 10,
+    InternalError = 17,
+    SystemEvent = 24,
+}
+
+/// `KVM_EXIT_SYSTEM_EVENT` types (linux/kvm.h).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SystemEvent {
+    Shutdown = 1,
+    Reset = 2,
+    Crash = 3,
+    Wakeup = 4,
+    Suspend = 5,
+}
+
+/// One guest exit, as produced by a backend and marshalled into
+/// the run page for the VMM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Io {
+        direction_in: bool,
+        size: u8,
+        port: u16,
+        count: u32,
+        /// PIO data, placed at [`PIO_DATA_OFFSET`] in the mmap
+        /// area. For IN exits the VMM overwrites it and the
+        /// backend consumes it on the next entry.
+        data: Vec<u8>,
+    },
+    Mmio {
+        phys_addr: u64,
+        data: [u8; 8],
+        len: u32,
+        is_write: bool,
+    },
+    Hlt,
+    Shutdown,
+    FailEntry {
+        hardware_entry_failure_reason: u64,
+        cpu: u32,
+    },
+    Intr,
+    SystemEvent {
+        event: SystemEvent,
+        flags: u64,
+    },
+    Exception {
+        exception: u32,
+        error_code: u32,
+    },
+    Unknown {
+        hardware_exit_reason: u64,
+    },
+}
+
+impl Exit {
+    pub fn reason(&self) -> ExitReason {
+        match self {
+            Exit::Io { .. } => ExitReason::Io,
+            Exit::Mmio { .. } => ExitReason::Mmio,
+            Exit::Hlt => ExitReason::Hlt,
+            Exit::Shutdown => ExitReason::Shutdown,
+            Exit::FailEntry { .. } => ExitReason::FailEntry,
+            Exit::Intr => ExitReason::Intr,
+            Exit::SystemEvent { .. } => ExitReason::SystemEvent,
+            Exit::Exception { .. } => ExitReason::Exception,
+            Exit::Unknown { .. } => ExitReason::Unknown,
+        }
+    }
+}
+
+/// Scheduler task mode bit for a VMM thread. The scheduler
+/// crate consumes this shape when the chardev wiring lands:
+/// while `guest_execution` is set, the task's runtime is guest
+/// time (charged to the VM, steal-accounted on deschedule);
+/// exits flip it back to host time for device emulation.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskMode {
+    pub guest_execution: bool,
+    pub guest_ns: u64,
+    pub host_ns: u64,
+    entered_at_ns: Option<u64>,
+}
+
+impl TaskMode {
+    pub fn enter_guest(&mut self, now_ns: u64) {
+        self.leave_guest(now_ns);
+        self.guest_execution = true;
+        self.entered_at_ns = Some(now_ns);
+    }
+
+    pub fn leave_guest(&mut self, now_ns: u64) {
+        if let Some(entered) = self.entered_at_ns.take() {
+            let delta = now_ns.saturating_sub(entered);
+            if self.guest_execution {
+                self.guest_ns = self.guest_ns.wrapping_add(delta);
+            } else {
+                self.host_ns = self.host_ns.wrapping_add(delta);
+            }
+        }
+        self.guest_execution = false;
+        self.entered_at_ns = Some(now_ns);
+    }
+}
+
+/// vCPU thread states. `BlockedHlt` is the wait-queue state:
+/// the VMM thread sleeps in `KVM_RUN` until injection wakes it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VcpuThreadState {
+    Runnable,
+    RunningGuest,
+    BlockedHlt,
+    ExitedToUserspace,
+}
+
+/// General-purpose registers in `kvm_regs` wire order
+/// (rax..r15, rip, rflags — 18 u64s, 144 bytes). Stored as
+/// words until #3465's typed `KvmRegs` lands.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Regs {
+    pub words: [u64; 18],
+}
+
+impl Regs {
+    pub fn rip(&self) -> u64 {
+        self.words[16]
+    }
+    pub fn rflags(&self) -> u64 {
+        self.words[17]
+    }
+    pub fn write_to(&self, buf: &mut [u8]) {
+        for (i, w) in self.words.iter().enumerate() {
+            put_u64(buf, i * 8, *w);
+        }
+    }
+    pub fn read_from(buf: &[u8]) -> Self {
+        let mut words = [0u64; 18];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = get_u64(buf, i * 8);
+        }
+        Self { words }
+    }
+}
+
+/// Segment/control state as the 312-byte `kvm_sregs` image.
+/// Field offsets used for validation (probe-verified, #3465):
+/// gdt 192, idt 208, cr0 224, cr2 232, cr3 240, cr4 248,
+/// cr8 256, efer 264, apic_base 272.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Sregs {
+    pub image: [u8; 312],
+}
+
+impl Default for Sregs {
+    fn default() -> Self {
+        Self { image: [0; 312] }
+    }
+}
+
+impl Sregs {
+    pub fn cr0(&self) -> u64 {
+        get_u64(&self.image, 224)
+    }
+    pub fn cr3(&self) -> u64 {
+        get_u64(&self.image, 240)
+    }
+    pub fn cr4(&self) -> u64 {
+        get_u64(&self.image, 248)
+    }
+    pub fn efer(&self) -> u64 {
+        get_u64(&self.image, 264)
+    }
+
+    /// Validation a backend entry depends on. Reserved-bit
+    /// checking is deliberately shallow here — the VMX/SVM
+    /// lanes own the full guest-state checks their hardware
+    /// performs — but the combinations that are architecturally
+    /// impossible are refused now so a VMM bug surfaces at
+    /// SET_SREGS, not as a FAIL_ENTRY loop.
+    pub fn validate(&self) -> KvmResult<()> {
+        let cr0 = self.cr0();
+        let efer = self.efer();
+        // CR0.PG (bit 31) without CR0.PE (bit 0) is invalid.
+        if cr0 & (1 << 31) != 0 && cr0 & 1 == 0 {
+            return Err(Errno::Einval);
+        }
+        // EFER.LME (bit 8) requires paging to take effect;
+        // LMA (bit 10) is read-only status a VMM must not set
+        // inconsistently with LME.
+        if efer & (1 << 10) != 0 && efer & (1 << 8) == 0 {
+            return Err(Errno::Einval);
+        }
+        // CR3 must be page-aligned in its low bits when paging.
+        if cr0 & (1 << 31) != 0 && self.cr3() & 0xfff != 0 {
+            // Low 12 bits carry flags (PWT/PCD/PCID) on x86;
+            // only bits 3..11 outside PWT(3)/PCD(4) are reserved
+            // without PCID. Keep this to the flag bits Linux
+            // accepts.
+            if self.cr3() & 0xfe7 != 0 {
+                return Err(Errno::Einval);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// MSR allowlist: default-deny. Everything not listed here is
+/// refused by GET/SET_MSRS (Linux returns the count processed
+/// before the first refusal; dispatch preserves that). The list
+/// is the set a first Linux guest needs: paravirt clock/steal,
+/// syscall/segment bases, APIC base, PAT, sysenter, TSC, EFER.
+/// Host MSRs (power, thermal, speculation control, topology)
+/// are never guest-visible.
+pub const MSR_ALLOWLIST: &[u32] = &[
+    0x0000_0010, // IA32_TSC
+    0x0000_001b, // IA32_APIC_BASE
+    0x0000_0174, // IA32_SYSENTER_CS
+    0x0000_0175, // IA32_SYSENTER_ESP
+    0x0000_0176, // IA32_SYSENTER_EIP
+    0x0000_0277, // IA32_PAT
+    MSR_KVM_WALL_CLOCK,
+    MSR_KVM_SYSTEM_TIME,
+    0xc000_0080, // IA32_EFER
+    0xc000_0081, // IA32_STAR
+    0xc000_0082, // IA32_LSTAR
+    0xc000_0083, // IA32_CSTAR
+    0xc000_0084, // IA32_FMASK
+    0xc000_0100, // IA32_FS_BASE
+    0xc000_0101, // IA32_GS_BASE
+    0xc000_0102, // IA32_KERNEL_GS_BASE
+    MSR_KVM_WALL_CLOCK_NEW,
+    MSR_KVM_SYSTEM_TIME_NEW,
+    MSR_KVM_STEAL_TIME,
+    MSR_KVM_PV_EOI_EN,
+    MSR_KVM_POLL_CONTROL,
+];
+
+pub fn msr_allowed(index: u32) -> bool {
+    MSR_ALLOWLIST.contains(&index)
+}
+
+/// Registered paravirt page addresses (guest-physical, from the
+/// MSR values the guest/VMM wrote; bit 0 = enabled).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PvPages {
+    pub system_time_gpa: Option<u64>,
+    pub wall_clock_gpa: Option<u64>,
+    pub steal_time_gpa: Option<u64>,
+}
+
+fn pv_page_gpa(value: u64) -> Option<u64> {
+    if value & KVM_MSR_ENABLED != 0 {
+        Some(value & !KVM_MSR_ENABLED & !0xfff)
+    } else {
+        None
+    }
+}
+
+/// Per-vCPU MSR storage for the allowlisted set.
+#[derive(Clone, Debug, Default)]
+pub struct MsrState {
+    values: Vec<(u32, u64)>,
+    pub pv_pages: PvPages,
+}
+
+impl MsrState {
+    pub fn get(&self, index: u32) -> KvmResult<u64> {
+        if !msr_allowed(index) {
+            return Err(Errno::Einval);
+        }
+        Ok(self
+            .values
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, v)| *v)
+            .unwrap_or(0))
+    }
+
+    pub fn set(&mut self, index: u32, data: u64) -> KvmResult<()> {
+        if !msr_allowed(index) {
+            return Err(Errno::Einval);
+        }
+        match index {
+            MSR_KVM_SYSTEM_TIME | MSR_KVM_SYSTEM_TIME_NEW => {
+                self.pv_pages.system_time_gpa = pv_page_gpa(data);
+            }
+            MSR_KVM_WALL_CLOCK | MSR_KVM_WALL_CLOCK_NEW => {
+                self.pv_pages.wall_clock_gpa = pv_page_gpa(data);
+            }
+            MSR_KVM_STEAL_TIME => {
+                self.pv_pages.steal_time_gpa = pv_page_gpa(data);
+            }
+            _ => {}
+        }
+        if let Some(slot) = self.values.iter_mut().find(|(i, _)| *i == index) {
+            slot.1 = data;
+        } else {
+            self.values.push((index, data));
+        }
+        Ok(())
+    }
+
+    /// Apply a GET/SET_MSRS batch with Linux semantics: process
+    /// in order, stop at the first refusal, return how many
+    /// succeeded. `entries` is mutated for GET.
+    pub fn apply_batch(&mut self, entries: &mut [KvmMsrEntry], write: bool) -> usize {
+        let mut done = 0;
+        for entry in entries.iter_mut() {
+            let result = if write {
+                self.set(entry.index, entry.data)
+            } else {
+                match self.get(entry.index) {
+                    Ok(v) => {
+                        entry.data = v;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            if result.is_err() {
+                break;
+            }
+            done += 1;
+        }
+        done
+    }
+}
+
+/// Maximum CPUID entries a VMM may install (NARF limit).
+pub const MAX_CPUID_ENTRIES: usize = 80;
+
+/// Filter a VMM-supplied CPUID table before the guest sees it:
+/// - nested virtualization off: VMX (leaf 1 ECX.5) and SVM
+///   (0x80000001 ECX.2) stripped, SVM leaf 0x8000000A dropped;
+/// - hypervisor leaves forced to the KVM signature and the
+///   implemented-feature mask, whatever the VMM asked for —
+///   a guest must never be told about PV features the backend
+///   cannot honour.
+pub fn filter_cpuid(entries: &mut Vec<KvmCpuidEntry2>) {
+    entries.retain(|e| e.function != 0x8000_000a);
+    for e in entries.iter_mut() {
+        match e.function {
+            0x0000_0001 => {
+                e.ecx &= !(1 << 5); // VMX
+            }
+            0x8000_0001 => {
+                e.ecx &= !(1 << 2); // SVM
+            }
+            KVM_CPUID_SIGNATURE => {
+                // "KVMKVMKVM\0\0\0" in ebx/ecx/edx; eax = max
+                // hypervisor leaf.
+                e.eax = KVM_CPUID_FEATURES;
+                e.ebx = u32::from_le_bytes(*b"KVMK");
+                e.ecx = u32::from_le_bytes(*b"VMKV");
+                e.edx = u32::from_le_bytes(*b"M\0\0\0");
+            }
+            KVM_CPUID_FEATURES => {
+                e.eax &= KVM_FEATURES_IMPLEMENTED;
+                e.ebx = 0;
+                e.ecx = 0;
+                e.edx = 0;
+            }
+            _ => {}
+        }
+    }
+    // Ensure the hypervisor leaves exist even if the VMM did
+    // not supply them: a Linux guest probes them to find
+    // kvmclock/steal-time.
+    if !entries.iter().any(|e| e.function == KVM_CPUID_SIGNATURE) {
+        entries.push(KvmCpuidEntry2 {
+            function: KVM_CPUID_SIGNATURE,
+            eax: KVM_CPUID_FEATURES,
+            ebx: u32::from_le_bytes(*b"KVMK"),
+            ecx: u32::from_le_bytes(*b"VMKV"),
+            edx: u32::from_le_bytes(*b"M\0\0\0"),
+            ..Default::default()
+        });
+    }
+    if !entries.iter().any(|e| e.function == KVM_CPUID_FEATURES) {
+        entries.push(KvmCpuidEntry2 {
+            function: KVM_CPUID_FEATURES,
+            eax: KVM_FEATURES_IMPLEMENTED,
+            ..Default::default()
+        });
+    }
+}
+
+/// Execution backend, implemented by the SVM/VMX lanes. The
+/// contract: run the guest until an exit the VMM must handle,
+/// honouring `vcpu.forced_exit` and pending interrupts.
+pub trait VcpuBackend {
+    fn run(&mut self, vcpu: &mut Vcpu) -> KvmResult<Exit>;
+}
+
+/// No backend installed: entry fails honestly.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NoBackend;
+
+impl VcpuBackend for NoBackend {
+    fn run(&mut self, _vcpu: &mut Vcpu) -> KvmResult<Exit> {
+        Err(Errno::Enosys)
+    }
+}
+
+/// One vCPU: architectural state, thread state, run page.
+#[derive(Debug)]
+pub struct Vcpu {
+    pub id: u32,
+    pub regs: Regs,
+    pub sregs: Sregs,
+    pub msrs: MsrState,
+    pub cpuid: Vec<KvmCpuidEntry2>,
+    pub thread_state: VcpuThreadState,
+    pub task_mode: TaskMode,
+    /// Set by the scheduler (preemption) or another thread
+    /// (forced exit); checked before entry and by the backend
+    /// during execution.
+    pub forced_exit: bool,
+    pub pending: Vec<PendingIrq>,
+    pub steal: StealTime,
+    pub tsc: TscState,
+    /// The mmap area: run page + PIO page + coalesced page.
+    pub run_area: Vec<u8>,
+}
+
+impl Vcpu {
+    pub fn new(id: u32) -> Self {
+        Self {
+            id,
+            regs: Regs::default(),
+            sregs: Sregs::default(),
+            msrs: MsrState::default(),
+            cpuid: Vec::new(),
+            thread_state: VcpuThreadState::Runnable,
+            task_mode: TaskMode::default(),
+            forced_exit: false,
+            pending: Vec::new(),
+            steal: StealTime::default(),
+            tsc: TscState::default(),
+            run_area: alloc::vec![0; VCPU_MMAP_SIZE],
+        }
+    }
+
+    /// Queue an interrupt; wakes a halted vCPU (HLT wait queue).
+    /// Returns true if the vCPU was blocked and is now runnable
+    /// — the caller wakes the VMM thread.
+    pub fn inject(&mut self, irq: PendingIrq) -> bool {
+        self.pending.push(irq);
+        if self.thread_state == VcpuThreadState::BlockedHlt {
+            self.thread_state = VcpuThreadState::Runnable;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Request a forced exit (preemption / signal). The next
+    /// run-loop iteration returns `KVM_EXIT_INTR` instead of
+    /// entering the guest.
+    pub fn request_forced_exit(&mut self) {
+        self.forced_exit = true;
+        if self.thread_state == VcpuThreadState::BlockedHlt {
+            self.thread_state = VcpuThreadState::Runnable;
+        }
+    }
+
+    fn immediate_exit_requested(&self) -> bool {
+        self.run_area[RUN_IMMEDIATE_EXIT] != 0
+    }
+
+    /// Marshal an exit into the run page at Linux offsets.
+    pub fn marshal_exit(&mut self, exit: &Exit) {
+        // Clear the previous exit image (union + header outs).
+        for b in &mut self.run_area[RUN_EXIT_REASON..RUN_EXIT_UNION + 256] {
+            *b = 0;
+        }
+        put_u32(&mut self.run_area, RUN_EXIT_REASON, exit.reason() as u32);
+        self.run_area[RUN_READY_FOR_INTERRUPT] = u8::from(!self.pending.is_empty());
+        // if_flag: guest RFLAGS.IF (bit 9).
+        self.run_area[RUN_IF_FLAG] = u8::from(self.regs.rflags() & (1 << 9) != 0);
+        put_u64(&mut self.run_area, RUN_CR8, get_u64(&self.sregs.image, 256));
+        put_u64(
+            &mut self.run_area,
+            RUN_APIC_BASE,
+            get_u64(&self.sregs.image, 272),
+        );
+        let u = RUN_EXIT_UNION;
+        match exit {
+            Exit::Io {
+                direction_in,
+                size,
+                port,
+                count,
+                data,
+            } => {
+                // KVM_EXIT_IO_IN = 0, KVM_EXIT_IO_OUT = 1.
+                self.run_area[u] = u8::from(!*direction_in);
+                self.run_area[u + 1] = *size;
+                self.run_area[u + 2..u + 4].copy_from_slice(&port.to_le_bytes());
+                put_u32(&mut self.run_area, u + 4, *count);
+                put_u64(&mut self.run_area, u + 8, PIO_DATA_OFFSET as u64);
+                let n = data.len().min(PAGE_SIZE);
+                self.run_area[PIO_DATA_OFFSET..PIO_DATA_OFFSET + n].copy_from_slice(&data[..n]);
+            }
+            Exit::Mmio {
+                phys_addr,
+                data,
+                len,
+                is_write,
+            } => {
+                put_u64(&mut self.run_area, u, *phys_addr);
+                self.run_area[u + 8..u + 16].copy_from_slice(data);
+                put_u32(&mut self.run_area, u + 16, *len);
+                self.run_area[u + 20] = u8::from(*is_write);
+            }
+            Exit::FailEntry {
+                hardware_entry_failure_reason,
+                cpu,
+            } => {
+                put_u64(&mut self.run_area, u, *hardware_entry_failure_reason);
+                put_u32(&mut self.run_area, u + 8, *cpu);
+            }
+            Exit::SystemEvent { event, flags } => {
+                put_u32(&mut self.run_area, u, *event as u32);
+                put_u32(&mut self.run_area, u + 4, 1); // ndata
+                put_u64(&mut self.run_area, u + 8, *flags);
+            }
+            Exit::Exception {
+                exception,
+                error_code,
+            } => {
+                put_u32(&mut self.run_area, u, *exception);
+                put_u32(&mut self.run_area, u + 4, *error_code);
+            }
+            Exit::Unknown {
+                hardware_exit_reason,
+            } => {
+                put_u64(&mut self.run_area, u, *hardware_exit_reason);
+            }
+            Exit::Hlt | Exit::Shutdown | Exit::Intr => {}
+        }
+    }
+
+    /// One `KVM_RUN` iteration. Blocking behaviour (sleeping in
+    /// HLT, waiting out preemption) belongs to the chardev
+    /// bridge, which loops on the states returned here; this
+    /// function never sleeps, so it is fixture-testable.
+    ///
+    /// Returns the exit marshalled into the run page, or an
+    /// errno: `EINTR` for immediate_exit (Linux semantics: the
+    /// VMM sets `immediate_exit` from a signal handler and
+    /// KVM_RUN returns -EINTR), `ENOSYS` with a FAIL_ENTRY
+    /// image when no backend can enter the guest.
+    pub fn run_once(
+        &mut self,
+        backend: &mut dyn VcpuBackend,
+        now_ns: u64,
+    ) -> KvmResult<ExitReason> {
+        if self.immediate_exit_requested() {
+            self.marshal_exit(&Exit::Intr);
+            self.thread_state = VcpuThreadState::ExitedToUserspace;
+            return Err(Errno::Eintr);
+        }
+        if self.forced_exit {
+            self.forced_exit = false;
+            self.marshal_exit(&Exit::Intr);
+            self.thread_state = VcpuThreadState::ExitedToUserspace;
+            return Ok(ExitReason::Intr);
+        }
+        if self.thread_state == VcpuThreadState::BlockedHlt && self.pending.is_empty() {
+            // Still halted with nothing to wake for: report HLT
+            // again; the bridge sleeps on the wait queue rather
+            // than spinning here.
+            self.marshal_exit(&Exit::Hlt);
+            return Ok(ExitReason::Hlt);
+        }
+        self.thread_state = VcpuThreadState::RunningGuest;
+        self.task_mode.enter_guest(now_ns);
+        let result = backend.run(self);
+        self.task_mode.leave_guest(now_ns);
+        match result {
+            Ok(exit) => {
+                let reason = exit.reason();
+                self.thread_state = if reason == ExitReason::Hlt {
+                    VcpuThreadState::BlockedHlt
+                } else {
+                    VcpuThreadState::ExitedToUserspace
+                };
+                self.marshal_exit(&exit);
+                Ok(reason)
+            }
+            Err(e) => {
+                self.thread_state = VcpuThreadState::ExitedToUserspace;
+                self.marshal_exit(&Exit::FailEntry {
+                    hardware_entry_failure_reason: e.code() as u64,
+                    cpu: self.id,
+                });
+                Err(e)
+            }
+        }
+    }
+
+    /// `request_interrupt_window` from the run page: the VMM
+    /// wants an IRQ_WINDOW_OPEN exit when the guest can take an
+    /// interrupt. Recorded for the backend; not acted on here.
+    pub fn interrupt_window_requested(&self) -> bool {
+        self.run_area[RUN_REQUEST_INTERRUPT_WINDOW] != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::get_u32;
+    use alloc::vec;
+
+    struct FakeBackend {
+        exits: Vec<Exit>,
+    }
+
+    impl VcpuBackend for FakeBackend {
+        fn run(&mut self, _vcpu: &mut Vcpu) -> KvmResult<Exit> {
+            Ok(self.exits.remove(0))
+        }
+    }
+
+    #[test]
+    fn io_exit_marshalling_at_linux_offsets() {
+        let mut vcpu = Vcpu::new(0);
+        let mut backend = FakeBackend {
+            exits: vec![Exit::Io {
+                direction_in: false,
+                size: 1,
+                port: 0x3f8,
+                count: 1,
+                data: vec![b'X'],
+            }],
+        };
+        assert_eq!(vcpu.run_once(&mut backend, 100), Ok(ExitReason::Io));
+        let page = &vcpu.run_area;
+        assert_eq!(get_u32(page, 8), 2); // KVM_EXIT_IO
+        assert_eq!(page[32], 1); // direction OUT
+        assert_eq!(page[33], 1); // size
+        assert_eq!(u16::from_le_bytes([page[34], page[35]]), 0x3f8);
+        assert_eq!(get_u32(page, 36), 1); // count
+        assert_eq!(get_u64(page, 40), PIO_DATA_OFFSET as u64);
+        assert_eq!(page[PIO_DATA_OFFSET], b'X');
+    }
+
+    #[test]
+    fn mmio_and_system_event_marshalling() {
+        let mut vcpu = Vcpu::new(0);
+        vcpu.marshal_exit(&Exit::Mmio {
+            phys_addr: 0xfed0_0000,
+            data: [1, 2, 3, 4, 0, 0, 0, 0],
+            len: 4,
+            is_write: true,
+        });
+        assert_eq!(get_u32(&vcpu.run_area, 8), 6); // KVM_EXIT_MMIO
+        assert_eq!(get_u64(&vcpu.run_area, 32), 0xfed0_0000);
+        assert_eq!(&vcpu.run_area[40..44], &[1, 2, 3, 4]);
+        assert_eq!(get_u32(&vcpu.run_area, 48), 4);
+        assert_eq!(vcpu.run_area[52], 1);
+        vcpu.marshal_exit(&Exit::SystemEvent {
+            event: SystemEvent::Reset,
+            flags: 0,
+        });
+        assert_eq!(get_u32(&vcpu.run_area, 8), 24);
+        assert_eq!(get_u32(&vcpu.run_area, 32), 2);
+    }
+
+    #[test]
+    fn no_backend_is_enosys_with_fail_entry_image() {
+        let mut vcpu = Vcpu::new(3);
+        let mut backend = NoBackend;
+        assert_eq!(vcpu.run_once(&mut backend, 0), Err(Errno::Enosys));
+        assert_eq!(get_u32(&vcpu.run_area, 8), 9); // FAIL_ENTRY
+        assert_eq!(get_u32(&vcpu.run_area, 40), 3); // cpu id
+    }
+
+    #[test]
+    fn hlt_blocks_until_injection_wakes() {
+        let mut vcpu = Vcpu::new(0);
+        let mut backend = FakeBackend {
+            exits: vec![Exit::Hlt, Exit::Shutdown],
+        };
+        assert_eq!(vcpu.run_once(&mut backend, 0), Ok(ExitReason::Hlt));
+        assert_eq!(vcpu.thread_state, VcpuThreadState::BlockedHlt);
+        // Re-running while halted with no pending irq re-reports
+        // HLT without consuming a backend exit.
+        assert_eq!(vcpu.run_once(&mut backend, 0), Ok(ExitReason::Hlt));
+        assert!(vcpu.inject(PendingIrq::Vector(0x41)));
+        assert_eq!(vcpu.thread_state, VcpuThreadState::Runnable);
+        assert_eq!(vcpu.run_once(&mut backend, 0), Ok(ExitReason::Shutdown));
+    }
+
+    #[test]
+    fn forced_exit_and_immediate_exit() {
+        let mut vcpu = Vcpu::new(0);
+        let mut backend = FakeBackend { exits: vec![] };
+        vcpu.request_forced_exit();
+        assert_eq!(vcpu.run_once(&mut backend, 0), Ok(ExitReason::Intr));
+        assert!(!vcpu.forced_exit);
+        vcpu.run_area[RUN_IMMEDIATE_EXIT] = 1;
+        assert_eq!(vcpu.run_once(&mut backend, 0), Err(Errno::Eintr));
+        assert_eq!(get_u32(&vcpu.run_area, 8), 10); // KVM_EXIT_INTR
+    }
+
+    #[test]
+    fn msr_default_deny_and_batch_count_semantics() {
+        let mut msrs = MsrState::default();
+        let mut batch = vec![
+            KvmMsrEntry {
+                index: MSR_KVM_SYSTEM_TIME_NEW,
+                reserved: 0,
+                data: 0x1000 | KVM_MSR_ENABLED,
+            },
+            KvmMsrEntry {
+                index: 0x0000_019c, // IA32_THERM_STATUS: host-only
+                reserved: 0,
+                data: 0,
+            },
+            KvmMsrEntry {
+                index: 0xc000_0080,
+                reserved: 0,
+                data: 0xd01,
+            },
+        ];
+        // Stops at the denied MSR; the third is not applied.
+        assert_eq!(msrs.apply_batch(&mut batch, true), 1);
+        assert_eq!(msrs.pv_pages.system_time_gpa, Some(0x1000));
+        assert_eq!(msrs.get(0xc000_0080), Ok(0));
+        assert_eq!(msrs.get(0x19c), Err(Errno::Einval));
+        // Disabling via enable-bit clear unregisters the page.
+        msrs.set(MSR_KVM_SYSTEM_TIME_NEW, 0x1000).unwrap();
+        assert_eq!(msrs.pv_pages.system_time_gpa, None);
+    }
+
+    #[test]
+    fn cpuid_filter_strips_nested_and_forces_kvm_leaves() {
+        let mut entries = vec![
+            KvmCpuidEntry2 {
+                function: 1,
+                ecx: (1 << 5) | (1 << 31),
+                ..Default::default()
+            },
+            KvmCpuidEntry2 {
+                function: 0x8000_0001,
+                ecx: 1 << 2,
+                ..Default::default()
+            },
+            KvmCpuidEntry2 {
+                function: 0x8000_000a,
+                eax: 1,
+                ..Default::default()
+            },
+            KvmCpuidEntry2 {
+                function: KVM_CPUID_FEATURES,
+                eax: u32::MAX,
+                ..Default::default()
+            },
+        ];
+        filter_cpuid(&mut entries);
+        assert!(!entries.iter().any(|e| e.function == 0x8000_000a));
+        let leaf1 = entries.iter().find(|e| e.function == 1).unwrap();
+        assert_eq!(leaf1.ecx & (1 << 5), 0);
+        assert_ne!(leaf1.ecx & (1 << 31), 0);
+        let feat = entries
+            .iter()
+            .find(|e| e.function == KVM_CPUID_FEATURES)
+            .unwrap();
+        assert_eq!(feat.eax, KVM_FEATURES_IMPLEMENTED);
+        let sig = entries
+            .iter()
+            .find(|e| e.function == KVM_CPUID_SIGNATURE)
+            .unwrap();
+        assert_eq!(sig.ebx, u32::from_le_bytes(*b"KVMK"));
+    }
+
+    #[test]
+    fn sregs_validation() {
+        let mut s = Sregs::default();
+        put_u64(&mut s.image, 224, 1 << 31); // PG without PE
+        assert_eq!(s.validate(), Err(Errno::Einval));
+        put_u64(&mut s.image, 224, (1 << 31) | 1);
+        put_u64(&mut s.image, 240, 0x1000);
+        assert_eq!(s.validate(), Ok(()));
+        put_u64(&mut s.image, 264, 1 << 10); // LMA without LME
+        assert_eq!(s.validate(), Err(Errno::Einval));
+    }
+
+    #[test]
+    fn task_mode_charges_guest_vs_host() {
+        let mut mode = TaskMode::default();
+        mode.enter_guest(1_000);
+        mode.leave_guest(4_000);
+        assert_eq!(mode.guest_ns, 3_000);
+        assert!(!mode.guest_execution);
+    }
+}

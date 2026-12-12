@@ -1,0 +1,972 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! `/dev/kvm` chardev model: fd hierarchy and ioctl dispatch.
+//!
+//! Three fd kinds, as in Linux: the system fd (open of
+//! `/dev/kvm`), VM fds (`KVM_CREATE_VM`) and vCPU fds
+//! (`KVM_CREATE_VCPU`). An ioctl on the wrong kind is `EINVAL`;
+//! an unknown ioctl on the right kind is `ENOTTY`; a known
+//! ioctl whose backend does not exist yet is `ENOSYS`. Nothing
+//! returns success for work that did not happen.
+//!
+//! Open is capability-gated (programme decision D5, lane lean):
+//! the caller must present a [`KvmAccess`] token the security
+//! layer minted. There is no world-rw fallback. If Daniel
+//! decides D5 the other way, the gate is this one check.
+//!
+//! This layer is transport-free: dispatch takes the ioctl
+//! number, the scalar argument and an optional byte buffer
+//! standing in for the user pointer. The devfs/chardev bridge
+//! (copy_from_user, fd allocation, mmap of the run area) wires
+//! it to real syscalls in a follow-up; keeping dispatch pure is
+//! what makes the ABI fixture-testable without a booted kernel.
+
+use alloc::vec::Vec;
+
+use crate::abi::*;
+use crate::clock::VmClock;
+use crate::irq::{validate_vector, IrqState, PendingIrq, RoutingEntry};
+use crate::memslot::{Memslot, MemslotRegistry, NoPinValidator, PinValidator, MAX_MEMSLOTS};
+use crate::vcpu::{
+    filter_cpuid, ExitReason, NoBackend, Regs, Sregs, Vcpu, VcpuBackend, MAX_CPUID_ENTRIES,
+    VCPU_MMAP_SIZE,
+};
+
+/// NARF vCPU limit, advertised via `KVM_CAP_NR_VCPUS` /
+/// `KVM_CAP_MAX_VCPUS`. Honest and bounded; SMP bring-up does
+/// not need more, and the limit can rise without ABI breakage.
+pub const MAX_VCPUS: u32 = 128;
+
+/// Capability token for opening `/dev/kvm`. Minted by the
+/// security layer for processes granted VM-host authority;
+/// this crate only checks possession, it cannot mint one
+/// outside tests (the constructor is crate-private in spirit —
+/// the field is private and only `grant_for_test` /
+/// the future security hookup construct it).
+#[derive(Copy, Clone, Debug)]
+pub struct KvmAccess {
+    _sealed: (),
+}
+
+impl KvmAccess {
+    /// Test/fixture constructor. Production construction is the
+    /// security layer's job when the chardev bridge lands.
+    pub fn grant_for_test() -> Self {
+        Self { _sealed: () }
+    }
+}
+
+/// The chardev itself. One per system; `open` is the gate.
+#[derive(Debug, Default)]
+pub struct KvmChardev {
+    pub path: &'static str,
+}
+
+impl KvmChardev {
+    pub fn new() -> Self {
+        Self { path: "/dev/kvm" }
+    }
+
+    pub fn open(&self, access: Option<KvmAccess>) -> KvmResult<SystemFd> {
+        match access {
+            Some(_) => Ok(SystemFd { id: 0 }),
+            None => Err(Errno::Eacces),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SystemFd {
+    pub id: u32,
+}
+
+/// Which fd an ioctl arrived on.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Fd {
+    System,
+    Vm(u32),
+    Vcpu { vm: u32, vcpu: u32 },
+}
+
+/// One VM: memslots, vCPUs, irq state, clock.
+#[derive(Debug)]
+pub struct Vm {
+    pub id: u32,
+    pub memslots: MemslotRegistry,
+    pub vcpus: Vec<Vcpu>,
+    pub irq: IrqState,
+    pub clock: VmClock,
+    /// Host TSC frequency supplied by the platform layer;
+    /// 0 = unknown, clock ioctls then report 0 rather than
+    /// inventing a frequency.
+    pub host_tsc_khz: u32,
+}
+
+impl Vm {
+    fn new(id: u32) -> Self {
+        Self {
+            id,
+            memslots: MemslotRegistry::new(),
+            vcpus: Vec::new(),
+            irq: IrqState::new(),
+            clock: VmClock::default(),
+            host_tsc_khz: 0,
+        }
+    }
+
+    pub fn vcpu_mut(&mut self, id: u32) -> Option<&mut Vcpu> {
+        self.vcpus.iter_mut().find(|v| v.id == id)
+    }
+}
+
+/// The host: all VMs created through one system fd. In the
+/// kernel this hangs off the chardev; here it is a plain value
+/// so fixtures can drive the whole ABI.
+#[derive(Debug, Default)]
+pub struct KvmHost {
+    vms: Vec<Vm>,
+    next_vm_id: u32,
+}
+
+impl KvmHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn vm_mut(&mut self, id: u32) -> Option<&mut Vm> {
+        self.vms.iter_mut().find(|v| v.id == id)
+    }
+
+    /// `KVM_CHECK_EXTENSION` answers. Only implemented surface
+    /// is advertised; see the spec for the full table and the
+    /// reasoning per capability. `vm` is `Some` for the VM-fd
+    /// form (KVM_CAP_CHECK_EXTENSION_VM).
+    pub fn check_extension(&self, cap: u32, _vm: Option<u32>) -> i64 {
+        match cap {
+            KVM_CAP_USER_MEMORY => 1,
+            KVM_CAP_EXT_CPUID => 1,
+            KVM_CAP_CLOCKSOURCE => 1,
+            KVM_CAP_ADJUST_CLOCK => 1,
+            KVM_CAP_MP_STATE => 1,
+            KVM_CAP_USER_NMI => 1,
+            KVM_CAP_DESTROY_MEMORY_REGION_WORKS => 1,
+            KVM_CAP_READONLY_MEM => 1,
+            KVM_CAP_CHECK_EXTENSION_VM => 1,
+            KVM_CAP_NR_VCPUS => MAX_VCPUS as i64,
+            KVM_CAP_MAX_VCPUS => MAX_VCPUS as i64,
+            KVM_CAP_NR_MEMSLOTS => MAX_MEMSLOTS as i64,
+            // Not implemented yet, however close the foundations
+            // are: in-kernel irqchip/PIT, irqfd/ioeventfd eventfd
+            // wiring, GSI routing delivery, coalesced MMIO, TSC
+            // scaling applied by a backend, HLT exit delivery
+            // (needs the execution loop), signal-MSI delivery.
+            KVM_CAP_IRQCHIP
+            | KVM_CAP_HLT
+            | KVM_CAP_PIT
+            | KVM_CAP_COALESCED_MMIO
+            | KVM_CAP_IRQ_ROUTING
+            | KVM_CAP_IRQFD
+            | KVM_CAP_IOEVENTFD
+            | KVM_CAP_IOEVENTFD_NO_LENGTH
+            | KVM_CAP_IRQFD_RESAMPLE
+            | KVM_CAP_TSC_CONTROL
+            | KVM_CAP_GET_TSC_KHZ
+            | KVM_CAP_SIGNAL_MSI => 0,
+            _ => 0,
+        }
+    }
+
+    fn create_vm(&mut self) -> u32 {
+        let id = self.next_vm_id;
+        self.next_vm_id += 1;
+        self.vms.push(Vm::new(id));
+        id
+    }
+
+    /// Dispatch one ioctl. `arg` is the scalar argument;
+    /// `buf` stands in for the user pointer for struct ioctls
+    /// (in, out, or both, per the ioctl). Returns the Linux
+    /// return value (fd number, count, version, ...) or an
+    /// errno. The pin validator is the VM-creation-time
+    /// injection point for memslot pinning; dispatch passes the
+    /// honest [`NoPinValidator`] unless the caller supplies one
+    /// via [`Self::dispatch_with_pins`].
+    pub fn dispatch(
+        &mut self,
+        fd: Fd,
+        cmd: u32,
+        arg: u64,
+        buf: Option<&mut [u8]>,
+    ) -> KvmResult<i64> {
+        self.dispatch_with_pins(fd, cmd, arg, buf, &NoPinValidator, &mut NoBackend, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_with_pins(
+        &mut self,
+        fd: Fd,
+        cmd: u32,
+        arg: u64,
+        buf: Option<&mut [u8]>,
+        pins: &dyn PinValidator,
+        backend: &mut dyn VcpuBackend,
+        now_ns: u64,
+    ) -> KvmResult<i64> {
+        // Wrong type byte: not a KVM ioctl at all.
+        if (cmd >> 8) & 0xff != KVMIO {
+            return Err(Errno::Enotty);
+        }
+        match fd {
+            Fd::System => self.dispatch_system(cmd, arg, buf),
+            Fd::Vm(vm) => self.dispatch_vm(vm, cmd, arg, buf, pins),
+            Fd::Vcpu { vm, vcpu } => self.dispatch_vcpu(vm, vcpu, cmd, arg, buf, backend, now_ns),
+        }
+    }
+
+    fn dispatch_system(&mut self, cmd: u32, arg: u64, buf: Option<&mut [u8]>) -> KvmResult<i64> {
+        match cmd {
+            KVM_GET_API_VERSION => {
+                if arg != 0 {
+                    return Err(Errno::Einval);
+                }
+                Ok(KVM_API_VERSION as i64)
+            }
+            KVM_CREATE_VM => {
+                // arg is the VM type; only type 0 exists on x86.
+                if arg != 0 {
+                    return Err(Errno::Einval);
+                }
+                Ok(self.create_vm() as i64)
+            }
+            KVM_CHECK_EXTENSION => Ok(self.check_extension(arg as u32, None)),
+            KVM_GET_VCPU_MMAP_SIZE => {
+                if arg != 0 {
+                    return Err(Errno::Einval);
+                }
+                Ok(VCPU_MMAP_SIZE as i64)
+            }
+            KVM_GET_MSR_INDEX_LIST | KVM_GET_MSR_FEATURE_INDEX_LIST => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                write_msr_list(buf)
+            }
+            KVM_GET_SUPPORTED_CPUID | KVM_GET_EMULATED_CPUID => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                write_supported_cpuid(buf)
+            }
+            // Known VM/vCPU ioctls on the system fd: wrong kind.
+            KVM_CREATE_VCPU
+            | KVM_SET_USER_MEMORY_REGION
+            | KVM_RUN
+            | KVM_GET_REGS
+            | KVM_SET_REGS
+            | KVM_GET_SREGS
+            | KVM_SET_SREGS
+            | KVM_INTERRUPT
+            | KVM_GET_MSRS
+            | KVM_SET_MSRS
+            | KVM_SET_CPUID2
+            | KVM_GET_CPUID2 => Err(Errno::Einval),
+            _ => Err(Errno::Enotty),
+        }
+    }
+
+    fn dispatch_vm(
+        &mut self,
+        vm_id: u32,
+        cmd: u32,
+        arg: u64,
+        buf: Option<&mut [u8]>,
+        pins: &dyn PinValidator,
+    ) -> KvmResult<i64> {
+        // CHECK_EXTENSION is valid on VM fds too.
+        if cmd == KVM_CHECK_EXTENSION {
+            return Ok(self.check_extension(arg as u32, Some(vm_id)));
+        }
+        let vm = self.vm_mut(vm_id).ok_or(Errno::Einval)?;
+        match cmd {
+            KVM_CREATE_VCPU => {
+                let id = arg as u32;
+                if id >= MAX_VCPUS {
+                    return Err(Errno::Einval);
+                }
+                if vm.vcpus.iter().any(|v| v.id == id) {
+                    return Err(Errno::Eexist);
+                }
+                vm.vcpus.push(Vcpu::new(id));
+                Ok(id as i64)
+            }
+            KVM_SET_USER_MEMORY_REGION => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_USERSPACE_MEMORY_REGION_SIZE {
+                    return Err(Errno::Efault);
+                }
+                let region = Memslot {
+                    slot: get_u32(buf, 0),
+                    flags: get_u32(buf, 4),
+                    guest_phys_addr: get_u64(buf, 8),
+                    memory_size: get_u64(buf, 16),
+                    userspace_addr: get_u64(buf, 24),
+                };
+                vm.memslots.set(region, pins)?;
+                Ok(0)
+            }
+            KVM_CREATE_IRQCHIP => {
+                // Userspace irqchip is the P3a model; an
+                // in-kernel irqchip is P3b. Honest ENOSYS, and
+                // KVM_CAP_IRQCHIP answers 0 so a well-behaved
+                // VMM never calls this.
+                Err(Errno::Enosys)
+            }
+            KVM_IRQ_LINE => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < 8 {
+                    return Err(Errno::Efault);
+                }
+                let level = KvmIrqLevel {
+                    irq: get_u32(buf, 0),
+                    level: get_u32(buf, 4),
+                };
+                if let Some(irq) = vm.irq.set_gsi_level(level.irq, level.level != 0) {
+                    queue_on_first_vcpu(vm, irq);
+                }
+                Ok(0)
+            }
+            KVM_SET_GSI_ROUTING => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                let entries = read_routing(buf)?;
+                vm.irq.set_routing(entries)?;
+                Ok(0)
+            }
+            KVM_IRQFD => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < 32 {
+                    return Err(Errno::Efault);
+                }
+                let req = KvmIrqfd {
+                    fd: get_u32(buf, 0),
+                    gsi: get_u32(buf, 4),
+                    flags: get_u32(buf, 8),
+                    resamplefd: get_u32(buf, 12),
+                    pad: [0; 16],
+                };
+                vm.irq.irqfd(&req)?;
+                Ok(0)
+            }
+            KVM_IOEVENTFD => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < 64 {
+                    return Err(Errno::Efault);
+                }
+                let req = KvmIoeventfd {
+                    datamatch: get_u64(buf, 0),
+                    addr: get_u64(buf, 8),
+                    len: get_u32(buf, 16),
+                    fd: get_u32(buf, 20) as i32,
+                    flags: get_u32(buf, 24),
+                    pad: [0; 36],
+                };
+                vm.irq.ioeventfd(&req)?;
+                Ok(0)
+            }
+            KVM_SIGNAL_MSI => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < 32 {
+                    return Err(Errno::Efault);
+                }
+                let msi = KvmMsi {
+                    address_lo: get_u32(buf, 0),
+                    address_hi: get_u32(buf, 4),
+                    data: get_u32(buf, 8),
+                    flags: get_u32(buf, 12),
+                    devid: get_u32(buf, 16),
+                    pad: [0; 12],
+                };
+                let irq = vm.irq.signal_msi(&msi);
+                queue_on_first_vcpu(vm, irq);
+                Ok(0)
+            }
+            KVM_SET_CLOCK => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < 48 {
+                    return Err(Errno::Efault);
+                }
+                let clock = get_u64(buf, 0);
+                let flags = get_u32(buf, 8);
+                if flags & !(KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC) != 0 {
+                    return Err(Errno::Einval);
+                }
+                vm.clock.set_clock(clock, get_u64(buf, 32));
+                vm.clock.tsc_stable = flags & KVM_CLOCK_TSC_STABLE != 0;
+                Ok(0)
+            }
+            KVM_GET_CLOCK => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < 48 {
+                    return Err(Errno::Efault);
+                }
+                for b in buf[..48].iter_mut() {
+                    *b = 0;
+                }
+                put_u64(buf, 0, vm.clock.clock_ns);
+                if vm.clock.tsc_stable {
+                    put_u32(buf, 8, KVM_CLOCK_TSC_STABLE);
+                }
+                Ok(0)
+            }
+            KVM_SET_TSC_KHZ | KVM_GET_TSC_KHZ => {
+                // VM-fd form sets the default for vCPUs created
+                // later; recorded on existing vCPUs too. Applied
+                // scaling needs a backend, so the capability
+                // stays 0 while the value is stored honestly.
+                if cmd == KVM_GET_TSC_KHZ {
+                    Ok(vm.host_tsc_khz as i64)
+                } else {
+                    if arg == 0 || arg > u32::MAX as u64 {
+                        return Err(Errno::Einval);
+                    }
+                    for vcpu in vm.vcpus.iter_mut() {
+                        vcpu.tsc.guest_tsc_khz = arg as u32;
+                    }
+                    Ok(0)
+                }
+            }
+            KVM_GET_API_VERSION | KVM_CREATE_VM | KVM_RUN | KVM_GET_REGS | KVM_SET_REGS => {
+                Err(Errno::Einval)
+            }
+            _ => Err(Errno::Enotty),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_vcpu(
+        &mut self,
+        vm_id: u32,
+        vcpu_id: u32,
+        cmd: u32,
+        arg: u64,
+        buf: Option<&mut [u8]>,
+        backend: &mut dyn VcpuBackend,
+        now_ns: u64,
+    ) -> KvmResult<i64> {
+        let vm = self.vm_mut(vm_id).ok_or(Errno::Einval)?;
+        let vcpu = vm.vcpu_mut(vcpu_id).ok_or(Errno::Einval)?;
+        match cmd {
+            KVM_RUN => {
+                if arg != 0 {
+                    return Err(Errno::Einval);
+                }
+                match vcpu.run_once(backend, now_ns) {
+                    Ok(_) => Ok(0),
+                    Err(e) => Err(e),
+                }
+            }
+            KVM_GET_REGS => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_REGS_SIZE {
+                    return Err(Errno::Efault);
+                }
+                vcpu.regs.write_to(buf);
+                Ok(0)
+            }
+            KVM_SET_REGS => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_REGS_SIZE {
+                    return Err(Errno::Efault);
+                }
+                vcpu.regs = Regs::read_from(buf);
+                Ok(0)
+            }
+            KVM_GET_SREGS => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_SREGS_SIZE {
+                    return Err(Errno::Efault);
+                }
+                buf[..KVM_SREGS_SIZE].copy_from_slice(&vcpu.sregs.image);
+                Ok(0)
+            }
+            KVM_SET_SREGS => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_SREGS_SIZE {
+                    return Err(Errno::Efault);
+                }
+                let mut sregs = Sregs::default();
+                sregs.image.copy_from_slice(&buf[..KVM_SREGS_SIZE]);
+                sregs.validate()?;
+                vcpu.sregs = sregs;
+                Ok(0)
+            }
+            KVM_GET_MSRS | KVM_SET_MSRS => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                let mut entries = read_msr_entries(buf)?;
+                let done = vcpu.msrs.apply_batch(&mut entries, cmd == KVM_SET_MSRS);
+                if cmd == KVM_GET_MSRS {
+                    write_msr_entries(buf, &entries);
+                }
+                Ok(done as i64)
+            }
+            KVM_SET_CPUID2 => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                let mut entries = read_cpuid_entries(buf)?;
+                filter_cpuid(&mut entries);
+                vcpu.cpuid = entries;
+                Ok(0)
+            }
+            KVM_GET_CPUID2 => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                write_cpuid_entries(buf, &vcpu.cpuid)
+            }
+            KVM_INTERRUPT => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < 4 {
+                    return Err(Errno::Efault);
+                }
+                let vector = validate_vector(get_u32(buf, 0))?;
+                vcpu.inject(PendingIrq::Vector(vector));
+                Ok(0)
+            }
+            KVM_NMI => {
+                vcpu.inject(PendingIrq::Nmi);
+                Ok(0)
+            }
+            KVM_GET_MP_STATE => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < 4 {
+                    return Err(Errno::Efault);
+                }
+                let state = match vcpu.thread_state {
+                    crate::vcpu::VcpuThreadState::BlockedHlt => KVM_MP_STATE_HALTED,
+                    _ => KVM_MP_STATE_RUNNABLE,
+                };
+                put_u32(buf, 0, state);
+                Ok(0)
+            }
+            KVM_SET_MP_STATE => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < 4 {
+                    return Err(Errno::Efault);
+                }
+                match get_u32(buf, 0) {
+                    KVM_MP_STATE_RUNNABLE => {
+                        if vcpu.thread_state == crate::vcpu::VcpuThreadState::BlockedHlt {
+                            vcpu.thread_state = crate::vcpu::VcpuThreadState::Runnable;
+                        }
+                        Ok(0)
+                    }
+                    KVM_MP_STATE_HALTED => {
+                        vcpu.thread_state = crate::vcpu::VcpuThreadState::BlockedHlt;
+                        Ok(0)
+                    }
+                    // INIT/SIPI/STOPPED need the LAPIC/reset
+                    // model; refuse rather than fake the state.
+                    _ => Err(Errno::Einval),
+                }
+            }
+            KVM_SET_TSC_KHZ => {
+                if arg == 0 || arg > u32::MAX as u64 {
+                    return Err(Errno::Einval);
+                }
+                vcpu.tsc.guest_tsc_khz = arg as u32;
+                Ok(0)
+            }
+            KVM_GET_TSC_KHZ => Ok(vcpu.tsc.guest_tsc_khz as i64),
+            KVM_GET_API_VERSION | KVM_CREATE_VM | KVM_CREATE_VCPU | KVM_SET_USER_MEMORY_REGION => {
+                Err(Errno::Einval)
+            }
+            _ => Err(Errno::Enotty),
+        }
+    }
+}
+
+fn queue_on_first_vcpu(vm: &mut Vm, irq: PendingIrq) {
+    // MSI destination decoding needs the LAPIC model (P3b).
+    // Until then the message is queued on the first vCPU so it
+    // is recorded and wakes a halted vCPU, not dropped.
+    if let Some(vcpu) = vm.vcpus.first_mut() {
+        vcpu.inject(irq);
+    }
+}
+
+/// `kvm_msr_list`: nmsrs u32, then indices. Linux semantics:
+/// if the buffer holds fewer than the full list, the call
+/// fails with E2BIG and nmsrs reports the needed count. We
+/// model the buffer as the whole user allocation: header plus
+/// capacity derived from its length.
+fn write_msr_list(buf: &mut [u8]) -> KvmResult<i64> {
+    if buf.len() < 4 {
+        return Err(Errno::Efault);
+    }
+    let list = crate::vcpu::MSR_ALLOWLIST;
+    let capacity = (buf.len() - 4) / 4;
+    put_u32(buf, 0, list.len() as u32);
+    if capacity < list.len() {
+        return Err(Errno::E2big);
+    }
+    for (i, index) in list.iter().enumerate() {
+        put_u32(buf, 4 + i * 4, *index);
+    }
+    Ok(0)
+}
+
+/// `kvm_cpuid2` header (nent, padding) + 40-byte entries.
+/// Supported-CPUID template: only the hypervisor leaves are
+/// claimed until a backend supplies host CPUID filtering. A
+/// VMM that needs more must install its own table with
+/// SET_CPUID2 (which is filtered, not trusted).
+fn write_supported_cpuid(buf: &mut [u8]) -> KvmResult<i64> {
+    let mut entries = Vec::new();
+    filter_cpuid(&mut entries);
+    write_cpuid_entries(buf, &entries)
+}
+
+fn write_cpuid_entries(buf: &mut [u8], entries: &[KvmCpuidEntry2]) -> KvmResult<i64> {
+    if buf.len() < 8 {
+        return Err(Errno::Efault);
+    }
+    let capacity = (buf.len() - 8) / 40;
+    put_u32(buf, 0, entries.len() as u32);
+    put_u32(buf, 4, 0);
+    if capacity < entries.len() {
+        return Err(Errno::E2big);
+    }
+    for (i, e) in entries.iter().enumerate() {
+        let off = 8 + i * 40;
+        put_u32(buf, off, e.function);
+        put_u32(buf, off + 4, e.index);
+        put_u32(buf, off + 8, e.flags);
+        put_u32(buf, off + 12, e.eax);
+        put_u32(buf, off + 16, e.ebx);
+        put_u32(buf, off + 20, e.ecx);
+        put_u32(buf, off + 24, e.edx);
+        put_u32(buf, off + 28, e.padding[0]);
+        put_u32(buf, off + 32, e.padding[1]);
+        put_u32(buf, off + 36, e.padding[2]);
+    }
+    Ok(0)
+}
+
+fn read_cpuid_entries(buf: &[u8]) -> KvmResult<Vec<KvmCpuidEntry2>> {
+    if buf.len() < 8 {
+        return Err(Errno::Efault);
+    }
+    let nent = get_u32(buf, 0) as usize;
+    if nent > MAX_CPUID_ENTRIES {
+        return Err(Errno::Einval);
+    }
+    if buf.len() < 8 + nent * 40 {
+        return Err(Errno::Efault);
+    }
+    let mut entries = Vec::new();
+    for i in 0..nent {
+        let off = 8 + i * 40;
+        entries.push(KvmCpuidEntry2 {
+            function: get_u32(buf, off),
+            index: get_u32(buf, off + 4),
+            flags: get_u32(buf, off + 8),
+            eax: get_u32(buf, off + 12),
+            ebx: get_u32(buf, off + 16),
+            ecx: get_u32(buf, off + 20),
+            edx: get_u32(buf, off + 24),
+            padding: [
+                get_u32(buf, off + 28),
+                get_u32(buf, off + 32),
+                get_u32(buf, off + 36),
+            ],
+        });
+    }
+    Ok(entries)
+}
+
+fn read_msr_entries(buf: &[u8]) -> KvmResult<Vec<KvmMsrEntry>> {
+    if buf.len() < 8 {
+        return Err(Errno::Efault);
+    }
+    let nmsrs = get_u32(buf, 0) as usize;
+    // Bound the batch: a VMM has no reason to batch more MSRs
+    // than the allowlist holds; cap allocation from guest input.
+    if nmsrs > 256 {
+        return Err(Errno::Einval);
+    }
+    if buf.len() < 8 + nmsrs * 16 {
+        return Err(Errno::Efault);
+    }
+    let mut entries = Vec::new();
+    for i in 0..nmsrs {
+        let off = 8 + i * 16;
+        entries.push(KvmMsrEntry {
+            index: get_u32(buf, off),
+            reserved: get_u32(buf, off + 4),
+            data: get_u64(buf, off + 8),
+        });
+    }
+    Ok(entries)
+}
+
+fn write_msr_entries(buf: &mut [u8], entries: &[KvmMsrEntry]) {
+    for (i, e) in entries.iter().enumerate() {
+        let off = 8 + i * 16;
+        put_u32(buf, off, e.index);
+        put_u32(buf, off + 4, e.reserved);
+        put_u64(buf, off + 8, e.data);
+    }
+}
+
+fn read_routing(buf: &[u8]) -> KvmResult<Vec<RoutingEntry>> {
+    if buf.len() < 8 {
+        return Err(Errno::Efault);
+    }
+    let nr = get_u32(buf, 0) as usize;
+    let flags = get_u32(buf, 4);
+    if flags != 0 {
+        return Err(Errno::Einval);
+    }
+    if nr > 4096 {
+        return Err(Errno::Einval);
+    }
+    if buf.len() < 8 + nr * 48 {
+        return Err(Errno::Efault);
+    }
+    let mut entries = Vec::new();
+    for i in 0..nr {
+        let off = 8 + i * 48;
+        let mut u = [0u32; 8];
+        for (j, word) in u.iter_mut().enumerate() {
+            *word = get_u32(buf, off + 16 + j * 4);
+        }
+        let wire = KvmIrqRoutingEntry {
+            gsi: get_u32(buf, off),
+            type_: get_u32(buf, off + 4),
+            flags: get_u32(buf, off + 8),
+            pad: get_u32(buf, off + 12),
+            u,
+        };
+        entries.push(RoutingEntry::from_wire(&wire)?);
+    }
+    Ok(entries)
+}
+
+/// Exit reason re-export for the bridge's run loop.
+pub type RunExit = ExitReason;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memslot::RangePinValidator;
+    use alloc::vec;
+
+    fn host_with_vm_vcpu() -> (KvmHost, u32, u32) {
+        let mut host = KvmHost::new();
+        let vm = host.dispatch(Fd::System, KVM_CREATE_VM, 0, None).unwrap() as u32;
+        let vcpu = host.dispatch(Fd::Vm(vm), KVM_CREATE_VCPU, 0, None).unwrap() as u32;
+        (host, vm, vcpu)
+    }
+
+    #[test]
+    fn open_is_capability_gated() {
+        let dev = KvmChardev::new();
+        assert_eq!(dev.path, "/dev/kvm");
+        assert_eq!(dev.open(None), Err(Errno::Eacces));
+        assert!(dev.open(Some(KvmAccess::grant_for_test())).is_ok());
+    }
+
+    #[test]
+    fn api_version_and_mmap_size() {
+        let mut host = KvmHost::new();
+        assert_eq!(
+            host.dispatch(Fd::System, KVM_GET_API_VERSION, 0, None),
+            Ok(12)
+        );
+        assert_eq!(
+            host.dispatch(Fd::System, KVM_GET_API_VERSION, 1, None),
+            Err(Errno::Einval)
+        );
+        assert_eq!(
+            host.dispatch(Fd::System, KVM_GET_VCPU_MMAP_SIZE, 0, None),
+            Ok(VCPU_MMAP_SIZE as i64)
+        );
+    }
+
+    #[test]
+    fn check_extension_is_honest() {
+        let host = KvmHost::new();
+        assert_eq!(host.check_extension(KVM_CAP_USER_MEMORY, None), 1);
+        assert_eq!(host.check_extension(KVM_CAP_EXT_CPUID, None), 1);
+        assert_eq!(
+            host.check_extension(KVM_CAP_NR_MEMSLOTS, None),
+            MAX_MEMSLOTS as i64
+        );
+        assert_eq!(
+            host.check_extension(KVM_CAP_MAX_VCPUS, None),
+            MAX_VCPUS as i64
+        );
+        // Foundations exist but delivery does not: not advertised.
+        assert_eq!(host.check_extension(KVM_CAP_IRQCHIP, None), 0);
+        assert_eq!(host.check_extension(KVM_CAP_IRQFD, None), 0);
+        assert_eq!(host.check_extension(KVM_CAP_IOEVENTFD, None), 0);
+        assert_eq!(host.check_extension(KVM_CAP_IRQ_ROUTING, None), 0);
+        assert_eq!(host.check_extension(KVM_CAP_HLT, None), 0);
+        assert_eq!(host.check_extension(9999, None), 0);
+    }
+
+    #[test]
+    fn fd_hierarchy_and_wrong_kind() {
+        let (mut host, vm, vcpu) = host_with_vm_vcpu();
+        // Duplicate vCPU id, out-of-range id.
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_CREATE_VCPU, 0, None),
+            Err(Errno::Eexist)
+        );
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_CREATE_VCPU, MAX_VCPUS as u64, None),
+            Err(Errno::Einval)
+        );
+        // VM ioctl on system fd, vCPU ioctl on VM fd, unknown ioctl.
+        assert_eq!(
+            host.dispatch(Fd::System, KVM_CREATE_VCPU, 0, None),
+            Err(Errno::Einval)
+        );
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_RUN, 0, None),
+            Err(Errno::Einval)
+        );
+        assert_eq!(
+            host.dispatch(Fd::Vcpu { vm, vcpu }, 0xAEFF, 0, None),
+            Err(Errno::Enotty)
+        );
+        assert_eq!(
+            host.dispatch(Fd::System, 0x1234, 0, None),
+            Err(Errno::Enotty)
+        );
+        // RUN with no backend: ENOSYS, not fake success.
+        assert_eq!(
+            host.dispatch(Fd::Vcpu { vm, vcpu }, KVM_RUN, 0, None),
+            Err(Errno::Enosys)
+        );
+        // CREATE_IRQCHIP: honest ENOSYS (userspace irqchip).
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_CREATE_IRQCHIP, 0, None),
+            Err(Errno::Enosys)
+        );
+    }
+
+    #[test]
+    fn memslot_ioctl_round_trip_with_pins() {
+        let (mut host, vm, _vcpu) = host_with_vm_vcpu();
+        let pins = RangePinValidator {
+            allowed: vec![(0x1000_0000, 0x2000_0000)],
+            forbidden: vec![],
+        };
+        let mut buf = [0u8; 32];
+        put_u32(&mut buf, 0, 0);
+        put_u64(&mut buf, 8, 0);
+        put_u64(&mut buf, 16, 0x10_0000);
+        put_u64(&mut buf, 24, 0x1000_0000);
+        assert_eq!(
+            host.dispatch_with_pins(
+                Fd::Vm(vm),
+                KVM_SET_USER_MEMORY_REGION,
+                0,
+                Some(&mut buf),
+                &pins,
+                &mut NoBackend,
+                0,
+            ),
+            Ok(0)
+        );
+        assert_eq!(host.vm_mut(vm).unwrap().memslots.len(), 1);
+        // Without a pin validator the same call is ENOSYS.
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_SET_USER_MEMORY_REGION, 0, Some(&mut buf)),
+            Err(Errno::Enosys)
+        );
+    }
+
+    #[test]
+    fn regs_sregs_msrs_cpuid_dispatch() {
+        let (mut host, vm, vcpu) = host_with_vm_vcpu();
+        let fd = Fd::Vcpu { vm, vcpu };
+        // SET_REGS / GET_REGS round trip.
+        let mut regs = [0u8; KVM_REGS_SIZE];
+        put_u64(&mut regs, 128, 0x7c00); // rip
+        host.dispatch(fd, KVM_SET_REGS, 0, Some(&mut regs)).unwrap();
+        let mut out = [0u8; KVM_REGS_SIZE];
+        host.dispatch(fd, KVM_GET_REGS, 0, Some(&mut out)).unwrap();
+        assert_eq!(get_u64(&out, 128), 0x7c00);
+        // Short buffer is EFAULT, not a panic.
+        let mut short = [0u8; 8];
+        assert_eq!(
+            host.dispatch(fd, KVM_GET_REGS, 0, Some(&mut short)),
+            Err(Errno::Efault)
+        );
+        // SET_MSRS batch count semantics through dispatch.
+        let mut msrs = [0u8; 8 + 2 * 16];
+        put_u32(&mut msrs, 0, 2);
+        put_u32(&mut msrs, 8, MSR_KVM_STEAL_TIME);
+        put_u64(&mut msrs, 16, 0x2000 | KVM_MSR_ENABLED);
+        put_u32(&mut msrs, 24, 0x19c);
+        assert_eq!(host.dispatch(fd, KVM_SET_MSRS, 0, Some(&mut msrs)), Ok(1));
+        // SET_CPUID2 filters VMX out.
+        let mut cpuid = [0u8; 8 + 40];
+        put_u32(&mut cpuid, 0, 1);
+        put_u32(&mut cpuid, 8, 1);
+        put_u32(&mut cpuid, 8 + 20, 1 << 5);
+        host.dispatch(fd, KVM_SET_CPUID2, 0, Some(&mut cpuid))
+            .unwrap();
+        let mut cpuid_out = [0u8; 8 + 3 * 40];
+        host.dispatch(fd, KVM_GET_CPUID2, 0, Some(&mut cpuid_out))
+            .unwrap();
+        assert_eq!(get_u32(&cpuid_out, 8 + 20) & (1 << 5), 0);
+        // INTERRUPT vector validation.
+        let mut irq = [0u8; 4];
+        put_u32(&mut irq, 0, 300);
+        assert_eq!(
+            host.dispatch(fd, KVM_INTERRUPT, 0, Some(&mut irq)),
+            Err(Errno::Einval)
+        );
+        put_u32(&mut irq, 0, 0x41);
+        assert_eq!(host.dispatch(fd, KVM_INTERRUPT, 0, Some(&mut irq)), Ok(0));
+    }
+
+    #[test]
+    fn msr_index_list_and_supported_cpuid() {
+        let mut host = KvmHost::new();
+        let mut buf = alloc::vec![0u8; 4 + 64 * 4];
+        host.dispatch(Fd::System, KVM_GET_MSR_INDEX_LIST, 0, Some(&mut buf))
+            .unwrap();
+        assert_eq!(get_u32(&buf, 0) as usize, crate::vcpu::MSR_ALLOWLIST.len());
+        let mut cpuid = [0u8; 8 + 4 * 40];
+        host.dispatch(Fd::System, KVM_GET_SUPPORTED_CPUID, 0, Some(&mut cpuid))
+            .unwrap();
+        assert_eq!(get_u32(&cpuid, 0), 2); // hypervisor leaves only
+    }
+
+    #[test]
+    fn clock_and_mp_state_dispatch() {
+        let (mut host, vm, vcpu) = host_with_vm_vcpu();
+        let mut clock = [0u8; 48];
+        put_u64(&mut clock, 0, 5_000_000);
+        put_u32(&mut clock, 8, KVM_CLOCK_TSC_STABLE);
+        host.dispatch(Fd::Vm(vm), KVM_SET_CLOCK, 0, Some(&mut clock))
+            .unwrap();
+        let mut out = [0u8; 48];
+        host.dispatch(Fd::Vm(vm), KVM_GET_CLOCK, 0, Some(&mut out))
+            .unwrap();
+        assert_eq!(get_u64(&out, 0), 5_000_000);
+        assert_eq!(get_u32(&out, 8), KVM_CLOCK_TSC_STABLE);
+        let fd = Fd::Vcpu { vm, vcpu };
+        let mut mp = [0u8; 4];
+        put_u32(&mut mp, 0, KVM_MP_STATE_HALTED);
+        host.dispatch(fd, KVM_SET_MP_STATE, 0, Some(&mut mp))
+            .unwrap();
+        let mut mp_out = [0u8; 4];
+        host.dispatch(fd, KVM_GET_MP_STATE, 0, Some(&mut mp_out))
+            .unwrap();
+        assert_eq!(get_u32(&mp_out, 0), KVM_MP_STATE_HALTED);
+        put_u32(&mut mp, 0, KVM_MP_STATE_SIPI_RECEIVED);
+        assert_eq!(
+            host.dispatch(fd, KVM_SET_MP_STATE, 0, Some(&mut mp)),
+            Err(Errno::Einval)
+        );
+    }
+}

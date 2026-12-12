@@ -1,0 +1,15 @@
+[package]
+name = "narf-virt"
+description = "KVM host support: /dev/kvm ABI dispatch, vCPU thread model, irq/timer foundations (TCB crate)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "narf_virt"
+path = "src/lib.rs"
+
+[lints]
+workspace = true

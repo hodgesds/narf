@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! kvmclock + steal-time production and TSC offset/scaling.
+//!
+//! Guest half already exists: `memory/src/kvm_pv.rs` consumes
+//! steal time (version protocol, `preempted` byte CAS for
+//! PV_TLB_FLUSH) when NARF runs under KVM. This module is the
+//! host half of the same protocols, so a Linux guest — or NARF
+//! in NARF — sees the pages it expects:
+//!
+//! - `pvclock_vcpu_time_info` (32 bytes, packed; Linux
+//!   `arch/x86/include/asm/pvclock-abi.h`), registered by the
+//!   guest via `MSR_KVM_SYSTEM_TIME_NEW` (legacy
+//!   `MSR_KVM_SYSTEM_TIME` likewise), updated under the version
+//!   seqlock protocol: version odd while writing, even when
+//!   stable, guest retries on odd/changed.
+//! - `pvclock_wall_clock` (12 bytes) via `MSR_KVM_WALL_CLOCK_NEW`.
+//! - `struct kvm_steal_time` (64 bytes, `asm/kvm_para.h`) via
+//!   `MSR_KVM_STEAL_TIME`: host accumulates descheduled time in
+//!   `steal`, sets `KVM_VCPU_PREEMPTED` while the vCPU is out,
+//!   and honours the guest's `KVM_VCPU_FLUSH_TLB` CAS by
+//!   reporting it on the next schedule-in so the backend flushes
+//!   the guest TLB before entry.
+//!
+//! The pages themselves live in guest memory (memslots); this
+//! module produces the byte images and the update protocol. The
+//! backend copies them to the registered GPA on entry/exit and
+//! on clock updates. Nothing here reads a hardware clock: the
+//! caller supplies host TSC and system time, which keeps the
+//! maths fixture-testable.
+
+use crate::abi::{get_u32, get_u64, put_u32, put_u64};
+
+/// `PVCLOCK_TSC_STABLE_BIT`: guest may use the TSC as a stable
+/// clocksource (no migration to a different TSC frequency).
+pub const PVCLOCK_TSC_STABLE_BIT: u8 = 1 << 0;
+/// `PVCLOCK_GUEST_STOPPED`: guest was stopped (suspend); time
+/// may have jumped.
+pub const PVCLOCK_GUEST_STOPPED: u8 = 1 << 1;
+
+/// `kvm_steal_time.preempted` bits (asm/kvm_para.h), matching
+/// the guest-side constants in `memory/src/kvm_pv.rs`.
+pub const KVM_VCPU_PREEMPTED: u8 = 1 << 0;
+pub const KVM_VCPU_FLUSH_TLB: u8 = 1 << 1;
+
+/// `struct pvclock_vcpu_time_info` image (32 bytes, packed).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct PvclockVcpuTimeInfo {
+    pub version: u32,
+    pub pad0: u32,
+    pub tsc_timestamp: u64,
+    pub system_time: u64,
+    pub tsc_to_system_mul: u32,
+    pub tsc_shift: i8,
+    pub flags: u8,
+    pub pad: [u8; 2],
+}
+
+impl PvclockVcpuTimeInfo {
+    pub const SIZE: usize = 32;
+
+    pub fn write_to(&self, buf: &mut [u8]) {
+        put_u32(buf, 0, self.version);
+        put_u32(buf, 4, self.pad0);
+        put_u64(buf, 8, self.tsc_timestamp);
+        put_u64(buf, 16, self.system_time);
+        put_u32(buf, 24, self.tsc_to_system_mul);
+        buf[28] = self.tsc_shift as u8;
+        buf[29] = self.flags;
+        buf[30] = self.pad[0];
+        buf[31] = self.pad[1];
+    }
+
+    pub fn read_from(buf: &[u8]) -> Self {
+        Self {
+            version: get_u32(buf, 0),
+            pad0: get_u32(buf, 4),
+            tsc_timestamp: get_u64(buf, 8),
+            system_time: get_u64(buf, 16),
+            tsc_to_system_mul: get_u32(buf, 24),
+            tsc_shift: buf[28] as i8,
+            flags: buf[29],
+            pad: [buf[30], buf[31]],
+        }
+    }
+
+    /// Guest-side read, mirroring the Linux pvclock protocol:
+    /// system time at `tsc`, or `None` if the page was mid-update
+    /// (odd version) — the guest retries in that case.
+    pub fn system_time_at(&self, tsc: u64) -> Option<u64> {
+        if self.version & 1 != 0 {
+            return None;
+        }
+        let delta = tsc.wrapping_sub(self.tsc_timestamp);
+        let shifted = if self.tsc_shift >= 0 {
+            delta << self.tsc_shift
+        } else {
+            delta >> (-self.tsc_shift)
+        };
+        let ns = ((shifted as u128 * self.tsc_to_system_mul as u128) >> 32) as u64;
+        Some(self.system_time.wrapping_add(ns))
+    }
+}
+
+/// `struct pvclock_wall_clock` image (12 bytes, packed).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct PvclockWallClock {
+    pub version: u32,
+    pub sec: u32,
+    pub nsec: u32,
+}
+
+impl PvclockWallClock {
+    pub const SIZE: usize = 12;
+
+    pub fn write_to(&self, buf: &mut [u8]) {
+        put_u32(buf, 0, self.version);
+        put_u32(buf, 4, self.sec);
+        put_u32(buf, 8, self.nsec);
+    }
+}
+
+/// TSC frequency conversion for the pvclock page and for the
+/// backend's TSC scaling (VMCS TSC multiplier / AMD TSC ratio).
+///
+/// `tsc_to_system_mul`/`tsc_shift` follow the pvclock
+/// convention: `ns = ((tsc_delta shifted) * mul) >> 32`, with
+/// the shift chosen so `mul` keeps full 32-bit precision.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TscScaling {
+    pub tsc_to_system_mul: u32,
+    pub tsc_shift: i8,
+}
+
+impl TscScaling {
+    /// Scaling for a host TSC running at `tsc_khz`.
+    /// Returns `None` for a zero/absurd frequency rather than
+    /// producing a page that makes guest time run backwards.
+    pub fn from_tsc_khz(tsc_khz: u32) -> Option<Self> {
+        if tsc_khz == 0 {
+            return None;
+        }
+        // ns per tick = 1e6 / tsc_khz. We want
+        // (delta << shift) * mul >> 32 == delta * 1e6 / tsc_khz.
+        // mul is rounded up so exact tick counts (3 ticks at
+        // 3 GHz = 1 ns) do not floor to one less, and it is
+        // normalised into [2^30, 2^32): normalising further up
+        // would force the delta shift negative and lose low
+        // bits on small deltas for fast TSCs.
+        let mut shift: i32 = 0;
+        let mut mul: u128 = (1_000_000u128 << 32).div_ceil(tsc_khz as u128);
+        while mul >= (1u128 << 32) {
+            mul = (mul + 1) >> 1;
+            shift += 1;
+        }
+        while mul < (1u128 << 30) {
+            mul <<= 1;
+            shift -= 1;
+        }
+        if !(-32..32).contains(&shift) {
+            return None;
+        }
+        Some(Self {
+            tsc_to_system_mul: mul as u32,
+            // pvclock applies the shift to the delta before the
+            // multiply; normalising mul up by 2^k is compensated
+            // by shifting the delta down by k, which is exactly
+            // the `shift` accumulated above.
+            tsc_shift: shift as i8,
+        })
+    }
+
+    pub fn delta_ns(&self, tsc_delta: u64) -> u64 {
+        let shifted = if self.tsc_shift >= 0 {
+            tsc_delta << self.tsc_shift
+        } else {
+            tsc_delta >> (-self.tsc_shift)
+        };
+        ((shifted as u128 * self.tsc_to_system_mul as u128) >> 32) as u64
+    }
+}
+
+/// Per-vCPU TSC state the backend programs into VMCS/VMCB:
+/// guest TSC = scaled host TSC + offset. `KVM_SET_TSC_KHZ`
+/// sets the guest frequency; the offset is chosen so the guest
+/// TSC does not jump when the frequency changes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TscState {
+    /// Guest TSC frequency set by the VMM; 0 = host frequency.
+    pub guest_tsc_khz: u32,
+    /// Offset added after scaling (VMCS TSC offset / VMCB
+    /// tsc_offset).
+    pub offset: i64,
+}
+
+impl TscState {
+    pub fn set_guest_khz(&mut self, khz: u32, host_tsc: u64, guest_tsc_now: u64) {
+        // Rebase the offset so guest time is continuous across
+        // the frequency change. Scaling itself is the backend's
+        // multiplier; at this layer we record the request and
+        // the continuity offset in guest ticks.
+        self.offset = guest_tsc_now as i64 - host_tsc as i64;
+        self.guest_tsc_khz = khz;
+    }
+}
+
+/// Per-VM kvmclock state: the offset `KVM_SET_CLOCK` installs
+/// and the version counter every pvclock page shares.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VmClock {
+    /// Guest system time (ns) at `host_tsc_at_set`.
+    pub clock_ns: u64,
+    pub host_tsc_at_set: u64,
+    pub version: u32,
+    pub tsc_stable: bool,
+}
+
+impl VmClock {
+    pub fn set_clock(&mut self, clock_ns: u64, host_tsc: u64) {
+        self.clock_ns = clock_ns;
+        self.host_tsc_at_set = host_tsc;
+        // Bump by 2: version stays even in the stored image;
+        // the odd intermediate is produced during page writes.
+        self.version = self.version.wrapping_add(2);
+    }
+
+    pub fn clock_at(&self, host_tsc: u64, scaling: TscScaling) -> u64 {
+        let delta = host_tsc.wrapping_sub(self.host_tsc_at_set);
+        self.clock_ns.wrapping_add(scaling.delta_ns(delta))
+    }
+
+    /// Build the pvclock page image for one vCPU. The caller
+    /// writes it to the registered GPA under the version
+    /// protocol: first the same image with `version | 1`, a
+    /// barrier, then this image. [`Self::page_images`] returns
+    /// both so the ordering cannot be forgotten.
+    pub fn page_image(&self, host_tsc: u64, scaling: TscScaling) -> PvclockVcpuTimeInfo {
+        PvclockVcpuTimeInfo {
+            version: self.version,
+            pad0: 0,
+            tsc_timestamp: host_tsc,
+            system_time: self.clock_at(host_tsc, scaling),
+            tsc_to_system_mul: scaling.tsc_to_system_mul,
+            tsc_shift: scaling.tsc_shift,
+            flags: if self.tsc_stable {
+                PVCLOCK_TSC_STABLE_BIT
+            } else {
+                0
+            },
+            pad: [0; 2],
+        }
+    }
+
+    pub fn page_images(
+        &self,
+        host_tsc: u64,
+        scaling: TscScaling,
+    ) -> (PvclockVcpuTimeInfo, PvclockVcpuTimeInfo) {
+        let stable = self.page_image(host_tsc, scaling);
+        let mut updating = stable;
+        updating.version |= 1;
+        (updating, stable)
+    }
+}
+
+/// Host-side steal-time accounting for one vCPU. The byte image
+/// is `struct kvm_steal_time` (64 bytes); only the first 17
+/// bytes are defined, the rest is padding the guest must not
+/// interpret.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct StealTime {
+    pub steal_ns: u64,
+    pub version: u32,
+    pub preempted: u8,
+    /// Host timestamp (ns) when the vCPU was scheduled out.
+    descheduled_at_ns: Option<u64>,
+}
+
+impl StealTime {
+    pub const SIZE: usize = 64;
+
+    /// vCPU scheduled out: mark preempted so guest shootdowns
+    /// take the PV_TLB_FLUSH CAS path instead of IPI-ing a CPU
+    /// that is not running.
+    pub fn schedule_out(&mut self, now_ns: u64) {
+        self.preempted |= KVM_VCPU_PREEMPTED;
+        self.descheduled_at_ns = Some(now_ns);
+        self.version = self.version.wrapping_add(2);
+    }
+
+    /// vCPU scheduled back in. Returns `true` if the guest
+    /// requested a TLB flush while it was out
+    /// (`KVM_VCPU_FLUSH_TLB` set by the guest CAS, observed in
+    /// `guest_preempted_byte` read back from guest memory) —
+    /// the backend must flush the guest TLB before entry.
+    pub fn schedule_in(&mut self, now_ns: u64, guest_preempted_byte: u8) -> bool {
+        if let Some(out_at) = self.descheduled_at_ns.take() {
+            self.steal_ns = self.steal_ns.wrapping_add(now_ns.saturating_sub(out_at));
+        }
+        let flush_requested = guest_preempted_byte & KVM_VCPU_FLUSH_TLB != 0;
+        self.preempted = 0;
+        self.version = self.version.wrapping_add(2);
+        flush_requested
+    }
+
+    pub fn write_to(&self, buf: &mut [u8]) {
+        put_u64(buf, 0, self.steal_ns);
+        put_u32(buf, 8, self.version);
+        put_u32(buf, 12, 0); // flags
+        buf[16] = self.preempted;
+        for b in &mut buf[17..Self::SIZE] {
+            *b = 0;
+        }
+    }
+
+    pub fn read_from(buf: &[u8]) -> Self {
+        Self {
+            steal_ns: get_u64(buf, 0),
+            version: get_u32(buf, 8),
+            preempted: buf[16],
+            descheduled_at_ns: None,
+        }
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PvclockVcpuTimeInfo>() == 32);
+    assert!(core::mem::size_of::<PvclockWallClock>() == 12);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling_3ghz_is_one_third_ns_per_tick() {
+        // 3 GHz TSC: 3 ticks per ns.
+        let s = TscScaling::from_tsc_khz(3_000_000).unwrap();
+        assert_eq!(s.delta_ns(3_000_000), 1_000_000);
+        assert_eq!(s.delta_ns(3), 1);
+        assert_eq!(s.delta_ns(0), 0);
+    }
+
+    #[test]
+    fn scaling_rejects_zero_frequency() {
+        assert!(TscScaling::from_tsc_khz(0).is_none());
+    }
+
+    #[test]
+    fn pvclock_page_round_trip_and_guest_read() {
+        let scaling = TscScaling::from_tsc_khz(3_000_000).unwrap();
+        let mut clock = VmClock::default();
+        clock.set_clock(1_000_000_000, 3_000_000_000);
+        let (updating, stable) = clock.page_images(3_000_000_000, scaling);
+        assert_eq!(updating.version & 1, 1);
+        assert_eq!(stable.version & 1, 0);
+        // Mid-update page: guest must retry, not read torn time.
+        assert_eq!(updating.system_time_at(3_000_000_000), None);
+        // 3M ticks later = 1ms later.
+        assert_eq!(stable.system_time_at(3_003_000_000), Some(1_001_000_000));
+        let mut buf = [0u8; PvclockVcpuTimeInfo::SIZE];
+        stable.write_to(&mut buf);
+        assert_eq!(PvclockVcpuTimeInfo::read_from(&buf), stable);
+    }
+
+    #[test]
+    fn steal_time_accumulates_and_reports_flush_request() {
+        let mut st = StealTime::default();
+        st.schedule_out(1_000);
+        assert_eq!(st.preempted & KVM_VCPU_PREEMPTED, KVM_VCPU_PREEMPTED);
+        // Guest CAS-ed FLUSH_TLB into the byte while we were out.
+        let flush = st.schedule_in(4_500, KVM_VCPU_PREEMPTED | KVM_VCPU_FLUSH_TLB);
+        assert!(flush);
+        assert_eq!(st.steal_ns, 3_500);
+        assert_eq!(st.preempted, 0);
+        // Second deschedule without a flush request.
+        st.schedule_out(10_000);
+        assert!(!st.schedule_in(11_000, KVM_VCPU_PREEMPTED));
+        assert_eq!(st.steal_ns, 4_500);
+        let mut buf = [0xffu8; StealTime::SIZE];
+        st.write_to(&mut buf);
+        assert_eq!(StealTime::read_from(&buf).steal_ns, 4_500);
+        assert!(buf[17..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn tsc_frequency_change_keeps_guest_time_continuous() {
+        let mut tsc = TscState::default();
+        tsc.set_guest_khz(2_000_000, 9_000_000, 5_000_000);
+        assert_eq!(tsc.guest_tsc_khz, 2_000_000);
+        assert_eq!(tsc.offset, -4_000_000);
+    }
+}
