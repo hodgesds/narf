@@ -97,9 +97,10 @@ for the kernel being built; and the `.ko` is staged in the initramfs and
 autoloaded at boot via the embedded `modules_load=`, exactly as a
 release-shipped module loads. `"m"` is never a silent `"n"` or `"y"`.
 
-Only six keys accept `"m"` today — net `aqc1xx`, `e1000`, `igc`, `mlx4`,
+Only seven keys accept `"m"` today — net `aqc1xx`, `e1000`, `igc`,
+`ixgbe` (82599/X540 only; X550/X550EM/E610 stay built-in only), `mlx4`,
 `realtek`, and storage `nvme` — because only those have a dual-build crate
-with a real in-module datapath. `"m"` on any of the other 19 net/storage
+with a real in-module datapath. `"m"` on any of the other 18 net/storage
 keys is a hard error naming the driver: their module crates are
 registration-only and would refuse every device. GPU keys do not exist yet.
 
@@ -281,8 +282,10 @@ staged into the initramfs, and autoloaded at boot. The other 12 have no
 config keys yet, so they stay built in and their `.ko` files keep coming
 from a standalone `build-module` step. The aarch64 release image is not
 config-driven — its UEFI image path cannot stage modules yet — so it
-keeps the all-built-in kernel and all 18 `.ko` files from the standalone
-step.
+keeps the all-built-in kernel and builds its `.ko` files from the
+standalone step: the 18 plus `ixgbe` (82599/X540), whose module
+datapath is newer than `configs/release.toml`. On x86_64 `ixgbe` stays
+`"y"` in that file, so it is built in and ships no `.ko` there.
 
 On x86_64, the release EFI image carries the set in its initramfs and
 autoloads it at boot, so the drivers are live before PCI probing. That
