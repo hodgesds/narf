@@ -145,7 +145,7 @@ fn battery_notify(_target: &str, value: u64) {
     }
 }
 
-/// Route ACPI `Notify` on every `PNP0C0A` battery to the battery
+/// Route ACPI `Notify` on every battery ([`BATTERY_HIDS`]) to the battery
 /// fan-out, so EC `_Qxx` events reach the sysfs bridge's uevent path and
 /// every other [`subscribe`]r. Returns how many batteries were wired.
 /// Call once, after the namespace is loaded.
@@ -432,11 +432,17 @@ impl BatteryDevice {
     }
 }
 
-/// Enumerate every PNP0C0A device in the AML namespace. Empty on
-/// platforms with no batteries (desktop, VM).
+/// ACPI IDs the battery driver binds, as Linux `battery_device_ids`
+/// (drivers/acpi/battery.c): the Control Method Battery, and the
+/// Microsoft Surface Go 3 battery, whose `_HID` is `MSHW0146`.
+pub const BATTERY_HIDS: &[&str] = &["PNP0C0A", "MSHW0146"];
+
+/// Enumerate every battery device ([`BATTERY_HIDS`]) in the AML
+/// namespace. Empty on platforms with no batteries (desktop, VM).
 pub fn enumerate() -> Vec<BatteryDevice> {
-    find_all_devices_by_hid("PNP0C0A")
-        .into_iter()
+    BATTERY_HIDS
+        .iter()
+        .flat_map(|&hid| find_all_devices_by_hid(hid))
         .map(|n| BatteryDevice { path: n.path })
         .collect()
 }

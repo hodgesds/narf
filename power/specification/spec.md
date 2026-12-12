@@ -48,6 +48,11 @@ The shared snapshot cache and its lifetime are NARF policy. -->
 
 ## 3. Public interface
 
+`battery::enumerate()` lists every device whose `_HID` is one of
+`battery::BATTERY_HIDS` (`PNP0C0A`, and `MSHW0146` for the Surface Go 3),
+as Linux `battery_device_ids`; the sysfs bridge, the notify handlers and the
+platform battery all enumerate through it.
+
 `battery::BatteryDevice::present()` reads `_STA` bit 4; firmware evaluation
 and type failures remain errors. `_BIX`/`_BIF`/`_BST` require integer numeric
 fields and a supported power unit; `_BIX` remains first with `_BIF` fallback.
