@@ -43,14 +43,32 @@ fi
 }
 
 loader=$root/target/narf-uefi-aarch64/narf.efi
-dtb=$root/target/qemu-virt.dtb
-[[ -f $loader && -s $dtb ]] || {
+[[ -f $loader ]] || {
     echo "aarch64 packaged UEFI boot test requires the preceding iso-boot artifacts" >&2
     exit 1
 }
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/narf-package-aarch64-uefi.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+
+# The machine this test boots, shared by the device-tree dump below and
+# boot_image(), so the tree's /memory and /cpus always describe it. The
+# tree `cargo narf build iso-boot` leaves in target/ is named after the
+# guest size it was dumped for (target/qemu-virt-1024M.dtb under CI's
+# NARF_QEMU_MEM_MB), not this test's 512 MiB, so dump our own.
+machine="virt,gic-version=3,mte=on,highmem-ecam=off,acpi=off"
+dtb=$tmp/qemu-virt.dtb
+qemu-system-aarch64 \
+    -machine "$machine,dumpdtb=$dtb" \
+    -cpu max \
+    -smp 2 \
+    -m 512M \
+    -display none \
+    -no-reboot >/dev/null 2>&1 || true
+[[ -s $dtb ]] || {
+    echo "aarch64 packaged UEFI boot test could not dump the QEMU virt device tree" >&2
+    exit 1
+}
 
 packaging/build-release.sh \
     --version 0.0.0-aarch64-uefi-test \
@@ -84,7 +102,7 @@ mcopy -s -i "$tmp/esp.img@@1048576" "$tmp/esp/loader" ::/
 boot_image() {
     local image=$1 log=$2 timeout_secs=$3
     timeout "$timeout_secs" qemu-system-aarch64 \
-        -machine "virt,gic-version=3,mte=on,highmem-ecam=off,acpi=off,dtb=$dtb" \
+        -machine "$machine,dtb=$dtb" \
         -cpu max \
         -smp 2 \
         -m 512M \
