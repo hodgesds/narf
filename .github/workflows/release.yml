@@ -180,9 +180,9 @@ jobs:
       # The x86_64 release image is built from `configs/release.toml`
       # (PR #2537's TOML config system; `"m"` wiring): the 6 `"m"`
       # keys it selects (net aqc1xx, e1000, igc, mlx4, realtek; storage
-      # nvme; net forcedeth, i40e and ixgbe are also valid `"m"` keys
-      # but the release config keeps them built in) are built as `.ko`
-      # by the efi-image invocation itself,
+      # nvme; net forcedeth, i40e, ixgbe and vmxnet3 are also valid
+      # `"m"` keys but the release config keeps them built in) are
+      # built as `.ko` by the efi-image invocation itself,
       # ABI-stamped for the release kernel, staged into the initramfs
       # and autoloaded via `modules_load=`. The other 12 crates in
       # the release `.ko` set have no config keys in lane 1, so they
@@ -199,7 +199,7 @@ jobs:
       # `build_aarch64_uefi_image` bails on any module composition
       # ("aarch64 UEFI images do not yet carry an initramfs"), so the
       # aarch64 `.ko` set ships via the packages stage + publish
-      # artifact only, all 21 from the standalone step.
+      # artifact only, all 22 from the standalone step.
       - name: Build native EFI image (x86_64)
         run: |
           set -euo pipefail
@@ -243,10 +243,10 @@ jobs:
       # datapath since CI's list was fixed (#2860): thinkpad-led
       # and leds-audio-micmute (aqc1xx, mlx4 and realtek from that
       # list are now config-driven, so absent here on x86_64).
-      # The 25 registration-only crates (their `.ko` registers ids
+      # The 24 registration-only crates (their `.ko` registers ids
       # and then refuses every device, -ENOSYS/-ENODEV) and
-      # forcedeth, i40e and ixgbe (real datapaths, but built in on
-      # x86_64) are
+      # forcedeth, i40e, ixgbe and vmxnet3 (real datapaths, but
+      # built in on x86_64) are
       # deliberately NOT built here; GPU has no `module` feature at
       # all (#1027). `.ko` files land in
       # `target/<triple>/release/*.ko`; one artifact per arch, with
@@ -289,7 +289,7 @@ jobs:
       # stems, then fail loudly unless the union is exactly the 18
       # expected files. x86_64-only: aarch64 takes no --config
       # (`build_aarch64_uefi_image` bails on any module composition),
-      # so its 21 all come from its standalone step below.
+      # so its 22 all come from its standalone step below.
       - name: Union config-driven .ko files (x86_64)
         run: |
           set -euo pipefail
@@ -373,13 +373,13 @@ jobs:
             target/narf-x86_64.efi
             target/narf-frame-aarch64.efi-elf
             target/narf-uefi-aarch64/narf.efi
-      # The aarch64 step builds all 21 (the 12 keyless crates plus
+      # The aarch64 step builds all 22 (the 12 keyless crates plus
       # every valid "m" crate): the aarch64 `image` build takes no
       # `--config` (`build_aarch64_uefi_image` bails on any module
-      # composition), so its 9 config-key crates (the 6 release.toml
-      # `"m"` drivers plus forcedeth, i40e and ixgbe, valid `"m"` keys
-      # kept `"y"` there) must still come from this standalone step,
-      # non-ABI-stamped.
+      # composition), so its 10 config-key crates (the 6 release.toml
+      # `"m"` drivers plus forcedeth, i40e, ixgbe and vmxnet3, valid
+      # `"m"` keys kept `"y"` there) must still come from this
+      # standalone step, non-ABI-stamped.
       - name: Build .ko modules (aarch64)
         run: |
           set -euo pipefail
@@ -400,6 +400,7 @@ jobs:
             narf-drivers-net-aqc1xx \
             narf-drivers-net-mlx4 \
             narf-drivers-net-realtek \
+            narf-drivers-net-vmxnet3 \
             narf-drivers-nvme \
             narf-drivers-usb-ftdi \
             narf-drivers-usb-storage \
@@ -488,12 +489,12 @@ jobs:
           path: assets
       # The per-arch `.ko` sets built by the kernel job (issue #3126).
       # Both arches build the same file names (e.g.
-      # `narf_drivers_nvme.ko`; x86_64 18, aarch64 21 — forcedeth,
-      # i40e and ixgbe are built in on x86_64), so they must NOT be
-      # merged into one directory: the second download would
-      # silently overwrite the first and only one arch would ship.
-      # Download each set into its own directory, then stage it into
-      # assets/ as flat
+      # `narf_drivers_nvme.ko`; x86_64 18, aarch64 22 — forcedeth,
+      # i40e, ixgbe and vmxnet3 are built in on x86_64), so they
+      # must NOT be merged into one directory: the second download
+      # would silently overwrite the first and only one arch would
+      # ship. Download each set into its own directory, then stage
+      # it into assets/ as flat
       # `<stem>-<arch>.ko` files so the consolidated SHA256SUMS step
       # below covers them with no change.
       - uses: actions/download-artifact@v4
