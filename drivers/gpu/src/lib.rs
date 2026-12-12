@@ -577,6 +577,8 @@ pub mod amdgpu_navi31_platform;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_navi31_power;
 #[cfg(feature = "amdgpu")]
+#[cfg(feature = "amdgpu")]
+pub mod amdgpu_navi31_runtime_pm;
 pub mod amdgpu_navi48_boot;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_navi48_dispatch;
