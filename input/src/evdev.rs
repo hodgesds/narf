@@ -406,6 +406,7 @@ pub mod bus {
     pub const VIRTUAL: u16 = 0x06;
     pub const I8042: u16 = 0x11;
     pub const I2C: u16 = 0x18;
+    pub const SPI: u16 = 0x1C;
     /// `BUS_HOST`: devices on the host platform itself (ACPI buttons).
     pub const HOST: u16 = 0x19;
 }
