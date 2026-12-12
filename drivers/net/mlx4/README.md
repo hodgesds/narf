@@ -46,8 +46,9 @@ for ARP and TCP handshakes.
 Built-in by default; `--no-default-features --features module` builds the
 shared HCR/ICM/packet engine as a module, with per-device DMA/BAR grants,
 TX callback and RX/link poller. Both `15b3:1003` and `15b3:1007` register.
-`register() -> i32` propagates registration failure. This is a single-port,
-single-queue Ethernet bring-up implementation; it needs silicon validation.
+`register() -> i32` propagates registration failure. The built-in driver
+has carried TCP traffic in both directions on a single-port MT27500.
+Physical qualification of the loadable module remains open.
 
 Build with `cargo xtask build-module --package narf-drivers-net-mlx4
 --no-default-features --features module --out target/mlx4-bringup.ko`
@@ -73,6 +74,6 @@ mailboxes are freed. Warm rebind and unload/reload on hardware remain open.
 ownership, receive doorbells, missing completion, stale toggle and a failed
 required SET_PORT command. QEMU `modules/e2e/wired` loads/unloads the real
 `.ko` files and checks symbol resolution and invalid-token rejection. The
-`drivers/net/mlx4` tests also submit borrowed TSO frames to a RAM-backed SQ. QEMU has no ConnectX-3
-model, so these checks do not prove hardware bring-up or live traffic;
-see [`../specification/mlx4.md`](../specification/mlx4.md).
+`drivers/net/mlx4` tests also submit borrowed TSO frames to a RAM-backed SQ.
+For the physical card, firmware version and traffic checks, see the
+[silicon validation record](../specification/mlx4.md#silicon-validation).

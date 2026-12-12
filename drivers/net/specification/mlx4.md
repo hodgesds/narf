@@ -117,7 +117,19 @@ The kernel wire-format tests cover:
   exercise payload DMA, socket charge lifetime and BQL completion accounting.
 - TX staging-slot recycle; PCI match table.
 
-## Silicon validation (open)
+## Silicon validation
+
+On 2026-12-12 UTC, the built-in driver at `1c8be242b` brought up an
+MT27500 (`15b3:1003`, firmware 2.36.5000) with B0 steering and Ethernet
+LSO enabled. The gateway answered ARP on the Mellanox port. The local
+iperf3 server received 21.8 GiB in each of two 20-second, eight-stream TCP
+uploads. A separate single-stream, 1 GiB upload and an eight-second
+reverse transfer also completed. The interface TX drop and error counters
+stayed at zero across these checks. This exercise covered the built-in
+driver on this card. The MT27520 and loadable module still need hardware
+qualification.
+
+### Bring-up history
 
 The wire encodings are unit-validated, and the resource numbers are now
 derived from `QUERY_DEV_CAP` rather than hardcoded: with 4-KiB UAR pages,
@@ -158,15 +170,14 @@ writes and physical EQ reservations (`narf-boot-0005.log`) passed EQ/CQ
 creation, then failed `RST2INIT_QP` with `BadParam`. An audit against
 Linux's actual C struct found the old encoder assumed 28-byte address
 paths instead of 44, shifting the queue/translation fields. The corrected
-encoder passes a regression that fails on the old layout; physical QP
-acceptance and traffic still require validation.
+encoder passes a regression that fails on the old layout. At that point
+physical QP acceptance and traffic were still unverified.
 
 Boot 0010 activated the QP and port and recorded inbound traffic.
 The first reported TX error was a flushed request (syndrome `0x05`) at
 WQE 1. The disk log recorded at least 64 flushes and the gateway
-neighbour on the Mellanox interface entered FAILED. Bidirectional traffic
-and live TCP/UDP throughput still require a physical boot with the corrected
-SQ ownership and headroom. Runtime recovery from a QP fault would require
+neighbour on the Mellanox interface entered FAILED. That boot did not
+establish bidirectional traffic. Runtime recovery from a QP fault would require
 quiescing both directions, tearing down queues and restarting the port.
 
 On boot 0011 the physical Mellanox interface submitted 84 frames totaling
@@ -176,7 +187,8 @@ the Mellanox interface still failed. Linux on the same port reports
 `Steering Mode 1` (B0) and receives unicast gateway ARP replies. That boot
 of NARF used A0. The host module model checks exact unicast, broadcast,
 multicast, foreign-unicast rejection and both hash-collision cases. The B0
-path still needs a physical gateway reply and bidirectional traffic.
+path subsequently resolved the gateway and carried the TCP traffic
+described above.
 
 ## Module interface and bounded waits
 

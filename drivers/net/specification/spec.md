@@ -1035,10 +1035,10 @@ and multicast default rules are installed. Other hardware uses A0 steering.
 
 ConnectX-3 uses onboard flash firmware plus paged host context memory,
 not an external firmware file; see [mlx4](mlx4.md) for command and memory
-lifetime limits. These changes establish module packet paths and bounded
-software failures, not silicon qualification. Native module models and
-QEMU image loading are separate checks; cold boot, link negotiation,
-ARP/DHCP and bidirectional TCP/UDP on both physical ports remain required.
+lifetime limits. The built-in MT27500 driver has completed gateway ARP
+and bidirectional TCP on a physical port with Ethernet LSO enabled.
+Loadable-module qualification still requires cold boot, link negotiation,
+ARP/DHCP and bidirectional TCP/UDP on hardware.
 
 ## 4. Invariants & safety properties
 
