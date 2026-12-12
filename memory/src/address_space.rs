@@ -479,6 +479,24 @@ pub fn install_pfn_mkwrite_hook(hook: PfnMkwriteHook) -> Option<PfnMkwriteHook> 
     PFN_MKWRITE_HOOK.lock().replace(hook)
 }
 
+/// Whether the VMAs either side of `boundary` in the address space with the
+/// given identity may merge as far as what the layers above keep for them:
+/// Linux `is_mergeable_vma`'s `mpol_equal` of their range policies.
+type VmaMergeHook = fn(u64, u64) -> bool;
+static VMA_MERGE_HOOK: IrqSafeSpinLock<Option<VmaMergeHook>> = IrqSafeSpinLock::new(None);
+
+/// Install the hook that may keep two VMAs from merging (see
+/// [`VmaMergeHook`]). It is called with the region lock held, so it must take
+/// leaf locks only. Uninstalled, VMAs merge as their own state allows.
+pub fn install_vma_merge_hook(hook: VmaMergeHook) {
+    *VMA_MERGE_HOOK.lock() = Some(hook);
+}
+
+fn vma_merge_allowed(address_space_id: u64, boundary: u64) -> bool {
+    let hook = *VMA_MERGE_HOOK.lock();
+    hook.is_none_or(|hook| hook(address_space_id, boundary))
+}
+
 /// Ask the driver whether a store may reach `vaddr`. Must be called with
 /// **no** address-space lock held: the hook takes the mapping table's and the
 /// driver's locks.
@@ -2477,7 +2495,9 @@ impl RegionTable {
     /// anonymous VMA. No mapping fails merely because growing the destination
     /// backing vector cannot reserve memory; in that case the adjacent VMAs
     /// remain separate and semantically equivalent.
-    fn coalesce_anonymous_around(&mut self, base: u64) {
+    /// `mergeable(boundary)` may refuse a merge at either boundary for what the
+    /// layers above keep ([`install_vma_merge_hook`]).
+    fn coalesce_anonymous_around(&mut self, base: u64, mergeable: &dyn Fn(u64) -> bool) {
         let Some(current) = self.get(base) else {
             return;
         };
@@ -2493,10 +2513,13 @@ impl RegionTable {
             .filter(|(_, entry)| {
                 entry.region.base.as_u64().saturating_add(entry.region.len) == base
                     && Self::anonymous_merge_compatible(entry.region.perms, current_perms)
+                    && mergeable(base)
             })
             .map(|(predecessor_base, _)| predecessor_base);
         let successor_base = self.get(current_end).and_then(|successor| {
-            Self::anonymous_merge_compatible(current_perms, successor.perms).then_some(current_end)
+            (Self::anonymous_merge_compatible(current_perms, successor.perms)
+                && mergeable(current_end))
+            .then_some(current_end)
         });
         if predecessor_base.is_none() && successor_base.is_none() {
             return;
@@ -5271,7 +5294,9 @@ impl AddressSpace {
             self.map_region_inner(region, requested, Some((limit_bytes, bypass_limit)))?;
         self.regions
             .lock()
-            .coalesce_anonymous_around(receipt.base.as_u64());
+            .coalesce_anonymous_around(receipt.base.as_u64(), &|boundary| {
+                vma_merge_allowed(self.identity(), boundary)
+            });
         drop(vma_guard);
         if eager {
             self.populate_locked_range_best_effort(
@@ -5345,7 +5370,9 @@ impl AddressSpace {
             self.map_region_inner(region, requested, Some((limit_bytes, bypass_limit)))?;
         self.regions
             .lock()
-            .coalesce_anonymous_around(receipt.base.as_u64());
+            .coalesce_anonymous_around(receipt.base.as_u64(), &|boundary| {
+                vma_merge_allowed(self.identity(), boundary)
+            });
         drop(vma_guard);
         if eager {
             self.populate_locked_range_best_effort(
@@ -5480,7 +5507,9 @@ impl AddressSpace {
             self.map_region_inner(region, requested, Some((limit_bytes, bypass_limit)))?;
         self.regions
             .lock()
-            .coalesce_anonymous_around(receipt.base.as_u64());
+            .coalesce_anonymous_around(receipt.base.as_u64(), &|boundary| {
+                vma_merge_allowed(self.identity(), boundary)
+            });
         if eager {
             self.populate_locked_range_best_effort(
                 receipt.base.as_u64(),
@@ -5517,7 +5546,9 @@ impl AddressSpace {
         let (receipt, eager) = self.map_region_inner(region, requested, None)?;
         self.regions
             .lock()
-            .coalesce_anonymous_around(receipt.base.as_u64());
+            .coalesce_anonymous_around(receipt.base.as_u64(), &|boundary| {
+                vma_merge_allowed(self.identity(), boundary)
+            });
         if eager {
             self.populate_locked_range_best_effort(
                 receipt.base.as_u64(),
@@ -19298,7 +19329,7 @@ fn coalesce_preserving_placement(
         }
     }
     let before = resident_frame_placement(&table);
-    table.coalesce_anonymous_around(merge_base);
+    table.coalesce_anonymous_around(merge_base, &|_| true);
     if resident_frame_placement(&table) != before {
         return Err("coalescing moved a resident frame to a different virtual page");
     }
