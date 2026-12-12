@@ -3961,6 +3961,13 @@ vfat partitions on its disk. FAT reports the block guard's read-only state:
 the verified root-disk ESP is writable under `root-rw`; other FAT volumes
 and all ESPs under `root-ro` stay read-only (block §3.5).
 
+With `narf.esp_rw=PARTUUID=<uuid>` under `boot-only` or `root-ro`,
+`try_mount_efi_system_partition` considers only the ESP with that GPT unique
+GUID, calls `disk_policy::designate_esp` for it before building the FAT volume
+(a refusal is `RootMountError::Designate`), and mounts it read-write at `/boot`
+and `/mnt/boot`; no other ESP is mounted, and with no match it returns
+`RootMountError::SelectorNoMatch`.
+
 `root_mount::try_mount_efi_system_partition()` attaches one FAT filesystem at
 both NARF's `/boot` and `/mnt/boot`, which is visible as `/boot` to the installed
 CachyOS PID 1 rooted at `/mnt`. It does so only when the registered GPT
