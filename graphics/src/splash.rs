@@ -11,8 +11,8 @@
 //!   y=0    +---------------------------------------------------+
 //!          | NARF v7.0.0 (x86_64)    16 cpus  2 nodes  ...     |  title bar
 //!   y=24   +===================================================+  accent rule
-//!   y=34   [sloth][sloth][sloth] ...  one 64px tile per CPU
-//!   y=106  boot log (FbConsole text region, scrolls)
+//!   y=34   [sloth][sloth][sloth] ...  one 80x45 tile per CPU
+//!   y=87   boot log (FbConsole text region, scrolls)
 //!          ...
 //!          status panel (narf-fb, bottom band kept free of text)
 //! ```
@@ -64,7 +64,7 @@ const TITLE_MARGIN: u32 = 8;
 pub const TILE_ROW_TOP: u32 = TITLE_BAR_HEIGHT + ACCENT_HEIGHT + 8;
 /// Bottom of the pinned header: the tile row plus an 8px gap. The boot
 /// log scrolls from here down.
-pub const HEADER_BOTTOM: u32 = TILE_ROW_TOP + logo::TILE_SIZE + 8;
+pub const HEADER_BOTTOM: u32 = TILE_ROW_TOP + logo::TILE_HEIGHT + 8;
 
 /// What the pinned header shows, kept so a VT switch can repaint it
 /// after another scanout owner (a desktop compositor) drew over it.

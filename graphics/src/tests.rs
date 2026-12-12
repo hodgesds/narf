@@ -206,7 +206,7 @@ kernel_test_in!("graphics", smoke_splash_render_with_console_paints);
 fn smoke_splash_sloths_survive_the_boot_log() -> TestResult {
     use crate::{
         console::GLOBAL_FB_CONSOLE,
-        logo::{TILE_GAP, TILE_SIZE},
+        logo::{blit, BOOT_TILE, TILE_GAP, TILE_HEIGHT, TILE_WIDTH},
         render_splash,
         splash::{HEADER_BOTTOM, TILE_ROW_TOP},
         BootInfo, FbConsole, Framebuffer, Pixel32,
@@ -214,7 +214,13 @@ fn smoke_splash_sloths_survive_the_boot_log() -> TestResult {
     use alloc::vec;
     const W: u32 = 1024;
     const H: u32 = 400;
-    let cream = Pixel32::rgb(255, 247, 239).raw();
+    // What one tile looks like on the panel: the sloth over the
+    // background showing through its transparent ground.
+    let mut tile = vec![Pixel32::NARF_BG.raw(); (TILE_WIDTH * TILE_HEIGHT) as usize];
+    // SAFETY: backing buffer outlives the borrow.
+    let mut tfb =
+        unsafe { Framebuffer::new(tile.as_mut_ptr(), TILE_WIDTH, TILE_HEIGHT, TILE_WIDTH) };
+    blit(&mut tfb, &BOOT_TILE, 0, 0);
     let mut buf = vec![0u32; (W * H) as usize];
     // SAFETY: backing buffer outlives the console (reset below).
     let fb = unsafe { Framebuffer::new(buf.as_mut_ptr(), W, H, W) };
@@ -239,13 +245,16 @@ fn smoke_splash_sloths_survive_the_boot_log() -> TestResult {
         .as_ref()
         .map(|c| c.header_px())
         .unwrap_or(0);
-    // Tile corners are cream; check the top and bottom rows so a
+    // Every pixel of every tile must match the reference, so a
     // console clear of any text row through the tiles shows up.
     let header_intact = |buf: &[u32]| {
         let px = |x: u32, y: u32| buf[(y * W + x) as usize];
         (0..4u32).all(|i| {
-            let x = i * (TILE_SIZE + TILE_GAP);
-            px(x, TILE_ROW_TOP) == cream && px(x, TILE_ROW_TOP + TILE_SIZE - 1) == cream
+            let x0 = i * (TILE_WIDTH + TILE_GAP);
+            (0..TILE_HEIGHT).all(|y| {
+                (0..TILE_WIDTH)
+                    .all(|x| px(x0 + x, TILE_ROW_TOP + y) == tile[(y * TILE_WIDTH + x) as usize])
+            })
         }) && px(W - 1, 0) == Pixel32::rgb(0x20, 0x40, 0x80).raw()
     };
     let survived_log = header_intact(&buf);
@@ -940,13 +949,27 @@ fn smoke_graphics_logo_blit_copies_pixels() -> TestResult {
     let mut fb = unsafe { Framebuffer::new(ptr, 128, 128, 128) };
     blit(&mut fb, &BOOT_TILE, 32, 32);
     // Absolute anchors from the source art through the RGB565
-    // expansion in `logo::rgb565_to_pixel32`: the tile's cream
-    // ground at its corners, sloth brown at its centre.
-    if buf[32 * 128 + 32] != Pixel32::rgb(255, 247, 239).raw() {
-        return TestResult::Fail("tile corner not cream");
+    // expansion in `logo::rgb565_to_pixel32`: the tile's corner is
+    // transparent (the black underneath shows), its centre is sloth
+    // brown and the outline under the face is near-black.
+    if buf[32 * 128 + 32] != Pixel32::BLACK.raw() {
+        return TestResult::Fail("tile corner not transparent");
     }
-    if buf[(32 + 32) * 128 + (32 + 32)] != Pixel32::rgb(148, 93, 57).raw() {
+    if buf[(32 + 22) * 128 + (32 + 40)] != Pixel32::rgb(173, 113, 74).raw() {
         return TestResult::Fail("tile centre not sloth brown");
+    }
+    if buf[(32 + 20) * 128 + (32 + 20)] != Pixel32::rgb(24, 28, 33).raw() {
+        return TestResult::Fail("tile outline not near-black");
+    }
+    // Over a white ground the corner stays white: the key is skipped,
+    // not drawn as a colour.
+    let mut wbuf = vec![Pixel32::WHITE.raw(); 128 * 128];
+    let wptr = wbuf.as_mut_ptr();
+    // SAFETY: backing buffer outlives the borrow.
+    let mut wfb = unsafe { Framebuffer::new(wptr, 128, 128, 128) };
+    blit(&mut wfb, &BOOT_TILE, 32, 32);
+    if wbuf[32 * 128 + 32] != Pixel32::WHITE.raw() {
+        return TestResult::Fail("transparent pixel painted over white");
     }
     // Nothing outside the 64x64 tile was touched.
     if buf[0] != Pixel32::BLACK.raw() || buf[31 * 128 + 31] != Pixel32::BLACK.raw() {
@@ -970,15 +993,15 @@ kernel_test_in!("graphics", smoke_graphics_logo_blit_copies_pixels);
 
 fn smoke_graphics_logo_cpu_tiles() -> TestResult {
     use crate::{
-        logo::{draw_cpu_tiles, tiles_that_fit, TILE_GAP, TILE_SIZE},
+        logo::{draw_cpu_tiles, tiles_that_fit, TILE_GAP, TILE_HEIGHT, TILE_WIDTH},
         Framebuffer, Pixel32,
     };
     use alloc::vec;
-    if tiles_that_fit(1024) != 14 {
-        return TestResult::Fail("1024px should fit 14 tiles");
+    if tiles_that_fit(1024) != 11 {
+        return TestResult::Fail("1024px should fit 11 tiles");
     }
-    if tiles_that_fit(63) != 0 {
-        return TestResult::Fail("63px should fit 0 tiles");
+    if tiles_that_fit(TILE_WIDTH - 1) != 0 {
+        return TestResult::Fail("one pixel short of a tile should fit 0 tiles");
     }
     // 4 CPUs on a 1024-wide fb -> 4 tiles, left-aligned.
     let mut buf = vec![Pixel32::BLACK.raw(); 128 * 1024];
@@ -989,15 +1012,21 @@ fn smoke_graphics_logo_cpu_tiles() -> TestResult {
     if drawn != 4 {
         return TestResult::Fail("4 cpus should draw 4 tiles");
     }
-    // Tile corners are cream; the gaps between tiles stay background.
+    // Each tile's centre is sloth brown; the gaps between tiles stay
+    // background on every row.
+    let brown = Pixel32::rgb(173, 113, 74).raw();
     for i in 0..4u32 {
-        let x = i * (TILE_SIZE + TILE_GAP);
-        if buf[x as usize] != Pixel32::rgb(255, 247, 239).raw() {
-            return TestResult::Fail("tile corner not cream");
+        let x = i * (TILE_WIDTH + TILE_GAP) + 40;
+        if buf[(22 * 1024 + x) as usize] != brown {
+            return TestResult::Fail("tile centre not sloth brown");
         }
     }
-    if buf[TILE_SIZE as usize] != Pixel32::BLACK.raw() {
-        return TestResult::Fail("gap pixel painted");
+    for y in 0..TILE_HEIGHT {
+        for x in TILE_WIDTH..TILE_WIDTH + TILE_GAP {
+            if buf[(y * 1024 + x) as usize] != Pixel32::BLACK.raw() {
+                return TestResult::Fail("gap pixel painted");
+            }
+        }
     }
     // Unknown CPU count (0) draws exactly one tile.
     let mut buf1 = vec![Pixel32::BLACK.raw(); 128 * 1024];
@@ -1008,11 +1037,11 @@ fn smoke_graphics_logo_cpu_tiles() -> TestResult {
         return TestResult::Fail("0 cpus should draw 1 tile");
     }
     // One CPU: the single tile is centered, not cornered.
-    let centred_x = (1024 - TILE_SIZE) / 2;
-    if buf1[centred_x as usize] != Pixel32::rgb(255, 247, 239).raw() {
+    let centred_x = (1024 - TILE_WIDTH) / 2;
+    if buf1[(22 * 1024 + centred_x + 40) as usize] != brown {
         return TestResult::Fail("single tile not centered");
     }
-    if buf1[0] != Pixel32::BLACK.raw() {
+    if (0..TILE_HEIGHT).any(|y| buf1[(y * 1024 + 40) as usize] != Pixel32::BLACK.raw()) {
         return TestResult::Fail("single tile leaked to the corner");
     }
     TestResult::Pass
@@ -1056,9 +1085,47 @@ fn smoke_graphics_logo_tiles_cap_and_clip() -> TestResult {
     // SAFETY: backing buffer outlives the borrow.
     let mut cfb = unsafe { Framebuffer::new(cptr, 64, 64, 64) };
     blit(&mut cfb, &BOOT_TILE, 32, 32);
-    if clip[32 * 64 + 32] != Pixel32::rgb(255, 247, 239).raw() {
-        return TestResult::Fail("clipped blit corner wrong");
+    if clip[(32 + 20) * 64 + (32 + 20)] != Pixel32::rgb(24, 28, 33).raw() {
+        return TestResult::Fail("clipped blit pixel wrong");
     }
     TestResult::Pass
 }
 kernel_test_in!("graphics", smoke_graphics_logo_tiles_cap_and_clip);
+
+fn smoke_graphics_logo_many_cpus_stay_one_row() -> TestResult {
+    use crate::{
+        logo::{draw_cpu_tiles, tiles_that_fit, TILE_GAP, TILE_HEIGHT, TILE_WIDTH},
+        Framebuffer, Pixel32,
+    };
+    use alloc::vec;
+    // A 256-CPU box on a 1024x768 screen: the row caps at what fits
+    // on one line (the CPU count is in the title bar) and never wraps.
+    const W: u32 = 1024;
+    const H: u32 = 4 * TILE_HEIGHT;
+    let mut buf = vec![Pixel32::BLACK.raw(); (W * H) as usize];
+    let ptr = buf.as_mut_ptr();
+    // SAFETY: backing buffer outlives the borrow.
+    let mut fb = unsafe { Framebuffer::new(ptr, W, H, W) };
+    let fit = tiles_that_fit(W);
+    if draw_cpu_tiles(&mut fb, 256, 0) != fit || draw_cpu_tiles(&mut fb, u32::MAX, 0) != fit {
+        return TestResult::Fail("many cpus should cap at one row of tiles");
+    }
+    // Nothing below the one row was painted: no second row.
+    if buf[(TILE_HEIGHT * W) as usize..]
+        .iter()
+        .any(|&p| p != Pixel32::BLACK.raw())
+    {
+        return TestResult::Fail("tiles wrapped to a second row");
+    }
+    // And nothing past the last tile on the row itself.
+    let row_end = fit * TILE_WIDTH + (fit - 1) * TILE_GAP;
+    for y in 0..TILE_HEIGHT {
+        for x in row_end..W {
+            if buf[(y * W + x) as usize] != Pixel32::BLACK.raw() {
+                return TestResult::Fail("tile drawn past the last that fits");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics", smoke_graphics_logo_many_cpus_stay_one_row);
