@@ -1,0 +1,39 @@
+# virtio-blk over modern virtio-PCI — dual-build.
+#
+#   * `builtin` (default): the shared wire definitions (`defs`) and the pure
+#     transport/request logic (`codec`) only. The built-in driver stays in
+#     `narf-drivers-virtio` (`blk_pci` + `blk_mq`: MSI-X, the queued request
+#     table, partitions, sysfs), which re-exports `defs` so both builds program
+#     identical values.
+#   * `module`: `cargo narf build build-module --package narf-drivers-virtio-blk
+#     --no-default-features --features module`. A working loadable driver
+#     (`virtio_blk.ko`): it registers the virtio-blk PCI ids through
+#     `narf_register_pci_driver`, scans the virtio vendor capabilities with
+#     `narf_pci_config_read32`, runs one polled split virtqueue in module-owned
+#     DMA and publishes the disk with `narf_blk_register`.
+
+[package]
+name         = "narf-drivers-virtio-blk"
+description  = "virtio-blk over PCI — shared definitions built in, or a working loadable module."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_virtio_blk"
+path = "src/lib.rs"
+
+[features]
+default = ["builtin"]
+# The definitions and codec have no kernel dependencies, so neither build
+# pulls any.
+builtin = []
+module = []
+
+[dependencies]
+narf-driver-macros = { path = "../../../driver-macros" }
+
+[lints]
+workspace = true

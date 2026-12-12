@@ -33,6 +33,14 @@ narf-graphics     = { path = "../../graphics" }
 narf-init         = { path = "../../init" }
 narf-filesystem   = { path = "../../filesystem" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
+narf-drivers-virtio-blk = { path = "blk" }
+
+[features]
+# Leave virtio-blk PCI functions to the loadable `virtio_blk` module
+# (`narf-drivers-virtio-blk`, `--features module`): the `virtio-blk-pci`
+# initcall is not registered, so the device falls through to the module's
+# `narf_register_pci_driver` matches. Off in every normal build.
+virtio-blk-module-only = []
 
 [lints]
 workspace = true

@@ -635,14 +635,12 @@ impl<'a> Future for BlkRequestFuture<'a> {
     }
 }
 
-/// VirtIO Block Device Identification.
-pub const VIRTIO_ID_BLOCK: u32 = 2;
-
-/// Request types for virtio-blk.
-pub const VIRTIO_BLK_T_IN: u32 = 0;
-pub const VIRTIO_BLK_T_OUT: u32 = 1;
-pub const VIRTIO_BLK_T_FLUSH: u32 = 4;
-pub const VIRTIO_BLK_T_DISCARD: u32 = 11;
+// VirtIO Block Device Identification, request types and status bytes
+// (VirtIO 1.2 §5.2): shared with `virtio_blk.ko` (`narf-drivers-virtio-blk`).
+pub use narf_drivers_virtio_blk::defs::{
+    VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_DISCARD,
+    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_ID_BLOCK,
+};
 
 /// Request header for virtio-blk.
 /// VirtIO 1.2 §5.2.6.
@@ -656,7 +654,8 @@ pub struct VirtioBlkHeader {
     pub sector: u64,
 }
 
-/// Status byte for virtio-blk.
-pub const VIRTIO_BLK_S_OK: u8 = 0;
-pub const VIRTIO_BLK_S_IOERR: u8 = 1;
-pub const VIRTIO_BLK_S_UNSUPP: u8 = 2;
+// The module encodes the same header as two words.
+const _: () = assert!(
+    core::mem::size_of::<VirtioBlkHeader>()
+        == narf_drivers_virtio_blk::defs::VIRTIO_BLK_OUTHDR_LEN as usize
+);

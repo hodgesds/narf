@@ -49,6 +49,9 @@ mod tests;
 /// `register` function only adds entries.
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
+    // `virtio-blk-module-only` leaves virtio-blk to `virtio_blk.ko`
+    // (`narf-drivers-virtio-blk`).
+    #[cfg(not(feature = "virtio-blk-module-only"))]
     narf_init::register(Stage::Subsys, "virtio-blk-pci", || {
         blk_pci::register_pci_driver();
         InitResult::Ok
@@ -389,13 +392,11 @@ pub enum ProbeError {
 
 // ── Status and Features ─────────────────────────────────────────────
 
-pub const VIRTIO_STATUS_ACKNOWLEDGE: u32 = 1;
-pub const VIRTIO_STATUS_DRIVER: u32 = 2;
-pub const VIRTIO_STATUS_DRIVER_OK: u32 = 4;
-pub const VIRTIO_STATUS_FEATURES_OK: u32 = 8;
-pub const VIRTIO_STATUS_FAILED: u32 = 128;
-
-pub const VIRTIO_F_VERSION_1: u64 = 32;
+// Shared with `virtio_blk.ko` (`narf-drivers-virtio-blk`).
+pub use narf_drivers_virtio_blk::defs::{
+    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+    VIRTIO_STATUS_FAILED, VIRTIO_STATUS_FEATURES_OK,
+};
 
 // ── VirtioSkeletonDriver ────────────────────────────────────────────
 

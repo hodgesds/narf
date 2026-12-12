@@ -167,6 +167,15 @@ memory-window ownership and do not use this control-register path.
   overflow, and treats zero-sector writes as no-ops. It does not split a
   Btrfs metadata node into independent sector writes; `write_sector` delegates
   to the same request path.
+- **virtio-blk as a loadable module** (`blk/`, `narf-drivers-virtio-blk`,
+  Linux `virtio_blk.c` + `virtio_pci_modern.c`). The crate holds the
+  virtio-PCI, split-ring and virtio-blk definitions that this crate
+  re-exports, a host-tested codec, and `virtio_blk.ko`: a polled,
+  one-request-at-a-time driver on KSYMTAB exports only (queue 0, fixed
+  header → data → status chains, 64 KiB requests at most) that registers
+  `vd<letter>` through `narf_blk_register`. The `virtio-blk-module-only`
+  feature withdraws the built-in `virtio-blk-pci` initcall so the module
+  binds the device; the built-in driver stays the default.
 - VirtIO sound PCI queries PCM_INFO for every stream and registers the
   first viable output stream as playback device 0 and, when the device
   reports one, the first viable input stream as capture device 0 with
