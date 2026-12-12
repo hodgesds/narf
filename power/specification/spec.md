@@ -52,6 +52,11 @@ The shared snapshot cache and its lifetime are NARF policy. -->
 and type failures remain errors. `_BIX`/`_BIF`/`_BST` require integer numeric
 fields and a supported power unit; `_BIX` remains first with `_BIF` fallback.
 AC `_PSR` likewise requires an integer and preserves evaluation failure.
+AC carries Linux's `ac_dmi_table` quirks (`ac::quirks`, matched on the
+SMBIOS system vendor and product name): the Kodlix GK45 (`ac_only`) reads
+on-line without evaluating `_PSR`, and on the ThinkPad e530 an adapter
+`Notify` re-reads `_PSR` only after a one-second EC-settle delay, from a
+delayed work rather than inside the `_Qxx` that issued the `Notify`.
 
 The power-supply sysfs bridge publishes only enumerated batteries/adapters.
 A battery's supply exists only while `_STA` reports the battery installed

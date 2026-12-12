@@ -39,6 +39,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU64;
 
 use narf_aml::eval::evaluate_method_value;
 use narf_aml::{find_all_devices_by_hid, Value};
@@ -98,11 +99,18 @@ pub enum AcEvent {
 }
 
 impl AcAdapter {
+    /// The adapter's line state, as Linux's `acpi_ac_get_state`: on a
+    /// machine with the `ac_only` DMI quirk (see [`quirks`]) on-line
+    /// without evaluating `_PSR`, else [`Self::read_psr`].
+    pub fn present(&self) -> Result<bool, AcError> {
+        present_with(quirks(), || self.read_psr())
+    }
+
     /// Evaluate `<path>._PSR`. ACPI returns `Integer(0)` (off-line)
     /// or `Integer(1)` (on-line). Any non-zero value is on-line,
     /// matching Linux (drivers/acpi/ac.c reports the raw integer as
     /// `ONLINE`) and the other `_PSR` decoders in the tree.
-    pub fn present(&self) -> Result<bool, AcError> {
+    pub fn read_psr(&self) -> Result<bool, AcError> {
         let mut method = self.path.clone();
         method.push_str("._PSR");
         // `_PSR` must return an Integer: a void method fails closed
@@ -114,6 +122,124 @@ impl AcAdapter {
             _ => Err(AcError::InvalidValue),
         }
     }
+}
+
+/// Core of [`AcAdapter::present`]: `acpi_ac_get_state` reports on-line
+/// under `ac_only` before it would evaluate `_PSR`, so a missing or
+/// failing `_PSR` neither fails the probe nor reads as unknown there.
+fn present_with(
+    quirks: AcQuirks,
+    read: impl FnOnce() -> Result<bool, AcError>,
+) -> Result<bool, AcError> {
+    if quirks.ac_only {
+        return Ok(true);
+    }
+    read()
+}
+
+// ── DMI quirks ──────────────────────────────────────────────────────
+//
+// Linux `acpi_ac_init` runs `dmi_check_system(ac_dmi_table)` before it
+// registers the driver (drivers/acpi/ac.c, v7.4-rc5); each matching
+// row's callback sets one of two module-wide knobs. (Refs #2741.)
+
+/// The per-model AC quirks Linux's `ac_dmi_table` sets.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AcQuirks {
+    /// `ac_sleep_before_get_state_ms`: how long a `Notify` on the
+    /// adapter waits before `_PSR` is re-read. Firmware that notifies
+    /// first and then sleeps in its EC `_Qxx` handler before updating
+    /// the AC state would otherwise be read stale. 0: read at once.
+    pub sleep_before_get_state_ms: u32,
+    /// `ac_only`: the machine has no battery and its `_PSR` lies, so
+    /// the adapter is always on-line and `_PSR` is never evaluated.
+    pub ac_only: bool,
+}
+
+/// What a matching `ac_dmi_table` row's callback sets.
+#[derive(Copy, Clone, Debug)]
+enum AcDmiQuirk {
+    /// `ac_only_quirk`.
+    AcOnly,
+    /// `thinkpad_e530_quirk`: `ac_sleep_before_get_state_ms = n`.
+    SleepBeforeGetStateMs(u32),
+}
+
+/// One `dmi_system_id` row: `DMI_MATCH` (substring) on the system
+/// vendor, when given, and on the product name.
+#[derive(Debug)]
+struct AcDmiRow {
+    sys_vendor: Option<&'static str>,
+    product_name: &'static str,
+    quirk: AcDmiQuirk,
+}
+
+/// Linux `ac_dmi_table`, in its order.
+const AC_DMI_TABLE: &[AcDmiRow] = &[
+    // Kodlix GK45 returning incorrect state.
+    AcDmiRow {
+        sys_vendor: None,
+        product_name: "GK45",
+        quirk: AcDmiQuirk::AcOnly,
+    },
+    // Lenovo ThinkPad e530: its `_Qxx` notifies AC, then sleeps
+    // before updating the state `_PSR` reads.
+    AcDmiRow {
+        sys_vendor: Some("LENOVO"),
+        product_name: "32597CG",
+        quirk: AcDmiQuirk::SleepBeforeGetStateMs(1000),
+    },
+];
+
+/// `DMI_MATCH` in `dmi_matches`: the field exists and contains `substr`
+/// (`strstr`). A field the table lacks never matches.
+fn dmi_field_matches(field: Option<&[u8]>, substr: &str) -> bool {
+    let needle = substr.as_bytes();
+    field.is_some_and(|value| {
+        needle.is_empty() || value.windows(needle.len()).any(|window| window == needle)
+    })
+}
+
+/// `dmi_check_system(ac_dmi_table)` over the system vendor and product
+/// name: every matching row applies its quirk.
+fn quirks_for(sys_vendor: Option<&[u8]>, product_name: Option<&[u8]>) -> AcQuirks {
+    let mut quirks = AcQuirks::default();
+    for row in AC_DMI_TABLE {
+        let vendor_matches = row
+            .sys_vendor
+            .is_none_or(|vendor| dmi_field_matches(sys_vendor, vendor));
+        if !vendor_matches || !dmi_field_matches(product_name, row.product_name) {
+            continue;
+        }
+        match row.quirk {
+            AcDmiQuirk::AcOnly => quirks.ac_only = true,
+            AcDmiQuirk::SleepBeforeGetStateMs(ms) => quirks.sleep_before_get_state_ms = ms,
+        }
+    }
+    quirks
+}
+
+/// The quirks decided from the boot SMBIOS table, once it exists.
+static QUIRKS: IrqSafeSpinLock<Option<AcQuirks>> = IrqSafeSpinLock::new(None);
+
+/// This machine's AC quirks, from the SMBIOS system vendor and product
+/// name. Decided once the boot DMI scan has a table; with none (no
+/// SMBIOS, or asked before the scan) there are no quirks.
+pub fn quirks() -> AcQuirks {
+    if let Some(quirks) = *QUIRKS.lock() {
+        return quirks;
+    }
+    let Some(table) = narf_firmware_smbios::boot_table() else {
+        return AcQuirks::default();
+    };
+    // Decode with the lock dropped: it allocates, and the lock masks
+    // interrupts.
+    let ident = narf_firmware_smbios::DmiIdent::decode(table);
+    let quirks = quirks_for(
+        ident.get(narf_firmware_smbios::DmiField::SysVendor),
+        ident.get(narf_firmware_smbios::DmiField::ProductName),
+    );
+    *QUIRKS.lock().get_or_insert(quirks)
 }
 
 // ── Discovery ───────────────────────────────────────────────────────
@@ -411,9 +537,78 @@ fn fanout(event: &AcEvent) {
 
 /// `acpi_ac_notify`: every Notify on an AC adapter (status change 0x80,
 /// bus check, device check, or anything else — Linux falls through to the
-/// same refresh) re-reads `_PSR` and fans the result out.
+/// same refresh) re-reads `_PSR` and fans the result out. With the
+/// ThinkPad e530 quirk the read waits `ac_sleep_before_get_state_ms`
+/// for the EC to settle.
 fn ac_notify(_target: &str, _value: u64) {
+    notify_after_settle(quirks(), notify, schedule_settled_notify);
+}
+
+/// Core of [`ac_notify`]: read now, or hand the settle delay to `defer`.
+///
+/// Linux runs the notify handler from the `kacpi_notify` workqueue and
+/// `msleep`s there while the firmware's `_Qxx` — which issued the
+/// `Notify` — carries on and updates the AC state. NARF dispatches a
+/// `Notify` synchronously from inside that `_Qxx` evaluation, so
+/// sleeping here would hold the `_Qxx` back too and still read the
+/// stale state: the read is deferred to a work instead.
+fn notify_after_settle(quirks: AcQuirks, read_now: impl FnOnce(), defer: impl FnOnce(u32)) {
+    match quirks.sleep_before_get_state_ms {
+        0 => read_now(),
+        ms => defer(ms),
+    }
+}
+
+/// The deferred [`notify`] of an adapter `Notify` whose EC needs time to
+/// settle. Not deferrable: the read is due even on an idle CPU.
+static SETTLE_WORK: narf_scheduler::workqueue::DelayedWork =
+    narf_scheduler::workqueue::DelayedWork::new(
+        narf_scheduler::workqueue::WorkFn::Sync(settle_work_fn),
+        false,
+    );
+
+/// Latest jiffy at which a deferred notify's settle delay ends. A
+/// `Notify` that arrives while [`SETTLE_WORK`] is already queued cannot
+/// queue it again; the work reads it from here and re-reads once that
+/// `Notify` has settled too.
+static SETTLE_DUE: AtomicU64 = AtomicU64::new(0);
+
+fn schedule_settled_notify(ms: u32) {
+    let delay = narf_time::timer::msecs_to_jiffies(u64::from(ms));
+    SETTLE_DUE.fetch_max(
+        narf_time::timer::jiffies().saturating_add(delay),
+        core::sync::atomic::Ordering::AcqRel,
+    );
+    queue_settle_work(delay);
+}
+
+fn queue_settle_work(delay_jiffies: u64) {
+    // SAFETY: the delayed work is a static. Already queued: its pending
+    // run picks this delay up from `SETTLE_DUE`.
+    unsafe {
+        narf_scheduler::workqueue::queue_delayed_work(
+            narf_scheduler::workqueue::system_wq(),
+            &SETTLE_WORK,
+            delay_jiffies,
+        )
+    };
+}
+
+/// How long after `now` the settle work must run again so the `Notify`
+/// whose delay ends at `due` is read settled; `None` when it already is.
+fn settle_requeue_delay(due: u64, now: u64) -> Option<u64> {
+    due.checked_sub(now).filter(|&delay| delay > 0)
+}
+
+fn settle_work_fn(_: narf_scheduler::workqueue::WorkRef) {
+    // Load the deadline before reading: a `Notify` after this point
+    // queues the (no longer pending) work itself.
+    let due = SETTLE_DUE.load(core::sync::atomic::Ordering::Acquire);
+    let now = narf_time::timer::jiffies();
     notify();
+    if let Some(delay) = settle_requeue_delay(due, now) {
+        queue_settle_work(delay);
+    }
 }
 
 /// A battery status `Notify` (0x80) arrived: re-read the adapters and fan
@@ -669,4 +864,103 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/ac", smoke_ac_probe_drops_adapters_whose_psr_fails);
+
+    /// #2741: Linux `ac_dmi_table` — `DMI_MATCH` substrings, every
+    /// field the row names must match, and a missing field never does.
+    fn smoke_ac_dmi_quirk_table() -> TestResult {
+        let e530 = AcQuirks {
+            sleep_before_get_state_ms: 1000,
+            ac_only: false,
+        };
+        let gk45 = AcQuirks {
+            sleep_before_get_state_ms: 0,
+            ac_only: true,
+        };
+        if quirks_for(Some(b"LENOVO"), Some(b"32597CG")) != e530 {
+            return TestResult::Fail("ThinkPad e530 must wait 1 s before re-reading _PSR");
+        }
+        if quirks_for(Some(b"Kodlix"), Some(b"Kodlix GK45")) != gk45
+            || quirks_for(None, Some(b"GK45")) != gk45
+        {
+            return TestResult::Fail("Kodlix GK45 must be forced on-line");
+        }
+        let none = AcQuirks::default();
+        if quirks_for(Some(b"Dell Inc."), Some(b"32597CG")) != none
+            || quirks_for(Some(b"LENOVO"), None) != none
+            || quirks_for(None, None) != none
+            || quirks_for(Some(b"QEMU"), Some(b"Standard PC (Q35 + ICH9, 2009)")) != none
+        {
+            return TestResult::Fail("a machine outside ac_dmi_table must get no AC quirk");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/ac", smoke_ac_dmi_quirk_table);
+
+    /// #2741: `ac_only` reports on-line without evaluating `_PSR`, so the
+    /// adapter probes and reads on-line even when its `_PSR` fails.
+    fn smoke_ac_only_quirk_forces_online() -> TestResult {
+        let ac_only = AcQuirks {
+            sleep_before_get_state_ms: 0,
+            ac_only: true,
+        };
+        let evaluated = core::cell::Cell::new(false);
+        let lying = || -> Result<bool, AcError> {
+            evaluated.set(true);
+            Ok(false)
+        };
+        if present_with(ac_only, lying) != Ok(true) || evaluated.get() {
+            return TestResult::Fail("ac_only must report on-line without evaluating _PSR");
+        }
+        if present_with(AcQuirks::default(), || Ok(false)) != Ok(false)
+            || present_with(AcQuirks::default(), || Err(AcError::Timeout)) != Err(AcError::Timeout)
+        {
+            return TestResult::Fail("without a quirk _PSR must be read as is");
+        }
+        let found = alloc::vec![AcAdapter {
+            path: String::from("\\_SB.AC"),
+        }];
+        let probed = probe_with(found, |_| {
+            present_with(ac_only, || Err(AcError::MethodMissing))
+        });
+        if probed.len() != 1 {
+            return TestResult::Fail("ac_only adapter must probe even without _PSR");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/ac", smoke_ac_only_quirk_forces_online);
+
+    /// #2741: with `ac_sleep_before_get_state_ms` set, a `Notify` does
+    /// not read `_PSR` inline (inside the `_Qxx` that is still updating
+    /// it) but defers the read by the quirk's delay; without it the read
+    /// is immediate. A `Notify` that lands while the deferred read is
+    /// queued gets a second read once its own delay has passed.
+    fn smoke_ac_notify_waits_for_ec_settle() -> TestResult {
+        let e530 = AcQuirks {
+            sleep_before_get_state_ms: 1000,
+            ac_only: false,
+        };
+        let read = core::cell::Cell::new(false);
+        let deferred = core::cell::Cell::new(None);
+        notify_after_settle(e530, || read.set(true), |ms| deferred.set(Some(ms)));
+        if read.get() || deferred.get() != Some(1000) {
+            return TestResult::Fail("e530 Notify must defer the _PSR read by 1000 ms");
+        }
+        deferred.set(None);
+        notify_after_settle(
+            AcQuirks::default(),
+            || read.set(true),
+            |ms| deferred.set(Some(ms)),
+        );
+        if !read.get() || deferred.get().is_some() {
+            return TestResult::Fail("without the quirk a Notify must read _PSR at once");
+        }
+        if settle_requeue_delay(250, 100) != Some(150)
+            || settle_requeue_delay(100, 100).is_some()
+            || settle_requeue_delay(0, 100).is_some()
+        {
+            return TestResult::Fail("settle work must re-read only for a Notify not yet settled");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/ac", smoke_ac_notify_waits_for_ec_settle);
 }
