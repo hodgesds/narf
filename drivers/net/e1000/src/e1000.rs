@@ -662,13 +662,23 @@ const RCTL_MPE: u32 = 1 << 4; // Multicast Promiscuous
 /// 1500.
 const RCTL_LPE: u32 = 1 << 5;
 const RCTL_BAM: u32 = 1 << 15; // Broadcast Accept
-const RCTL_BSIZE_2K: u32 = 0 << 16; // Buffer Size = 2048
-/// Buffer Size = 16384 (RCTL.BSIZE field 11b; Linux
-/// `E1000_RCTL_BSIZE_16384`). The only step that holds a jumbo
-/// frame; see `crate::mtu`.
-const RCTL_BSIZE_16K: u32 = 0x3 << 16;
-/// RCTL.BSIZE field mask (bits 17:16).
-const RCTL_BSIZE_MASK: u32 = 0x3 << 16;
+const RCTL_BSIZE_2K: u32 = 0 << 16; // Buffer Size = 2048 (BSEX clear)
+/// Buffer Size Extension (8254x SDM §13.4.22; Linux
+/// `E1000_RCTL_BSEX` 0x0200_0000). Scales the BSIZE field by 16:
+/// with BSEX clear BSIZE 00/01/10/11 selects 2048/1024/512/256
+/// bytes, with BSEX set 01/10/11 selects 16384/8192/4096.
+const RCTL_BSEX: u32 = 1 << 25;
+/// Buffer Size = 16384: BSIZE 01b with BSEX set (Linux
+/// `E1000_RCTL_SZ_16384` 0x0001_0000, valid only with
+/// `E1000_RCTL_BSEX`). BSIZE 11b without BSEX would be 256-byte
+/// buffers. The only step that holds a jumbo frame; the RX
+/// buffers are `RX_BUF_LEN` (16384) bytes, so this step matches
+/// them. See `crate::mtu`.
+const RCTL_BSIZE_16K: u32 = RCTL_BSEX | (0x1 << 16);
+/// Every RCTL bit that selects the buffer size: the BSIZE field
+/// (bits 17:16) plus BSEX (bit 25). Cleared together before a new
+/// size is programmed so a stale BSEX cannot rescale the step.
+const RCTL_BSIZE_MASK: u32 = RCTL_BSEX | (0x3 << 16);
 // VLAN Filter Enable (8254x SDM §13.4.22). When set, a received
 // 802.1Q frame (type matches VET) is accepted only if its VID bit
 // is set in the VFTA; otherwise it is dropped (SDM §3.2.9).
@@ -758,6 +768,10 @@ const RX_RING_LEN: usize = 256;
 /// it the device may use at the *current* MTU (2K at 1500, 16K
 /// when jumbo), so the allocation never moves on an MTU change.
 const RX_BUF_LEN: usize = crate::mtu::RX_BUF_BYTES;
+// The jumbo RCTL step (`RCTL_BSIZE_16K`) tells the device each RX
+// buffer holds 16384 bytes; a smaller allocation would let it DMA
+// past the end of the buffer.
+const _: () = assert!(RX_BUF_LEN >= 16 * 1024);
 /// Maximum descriptors returned to hardware by one RX-pump pass. Batching the
 /// RDT doorbell avoids one MMIO write (and one QEMU VM exit) per Ethernet
 /// frame, while the finite budget prevents sustained RX from monopolising the
@@ -1443,6 +1457,11 @@ pub enum RxDropReason {
     /// `rx_csum::*_ERRORS` counters do not increment for these;
     /// the driver reports them via `note_rx_drop` instead.
     CsumFail,
+    /// The frame spilled across more than one RX buffer (a
+    /// descriptor without EOP). Every frame must fit one buffer;
+    /// see [`rx_chain_discard`]. Reported via `note_rx_drop`, once
+    /// per discarded frame (on the descriptor that ends the chain).
+    Fragmented,
 }
 
 /// Drop decision for one completed RX descriptor: CRC first (its own
@@ -1462,6 +1481,57 @@ pub fn rx_drop_reason(desc: &RxDesc) -> Option<RxDropReason> {
     None
 }
 
+/// Multi-descriptor chain verdict for one completed RX descriptor,
+/// with `discarding` the per-ring state carried between
+/// descriptors (and between drain calls). Returns `true` when
+/// `desc` must be dropped as part of a frame that used more than
+/// one buffer: a descriptor without EOP starts the discard, and
+/// every descriptor up to and including the next EOP is dropped
+/// with it, since the EOP descriptor is by definition only the
+/// frame's tail. Mirrors Linux `e1000_clean_rx_irq`
+/// (`adapter->discarding`) and e1000e `e1000_clean_rx_irq`
+/// (`FLAG2_IS_DISCARDING`). Checked before [`rx_drop_reason`]:
+/// a fragment's error and checksum bits describe only part of a
+/// frame.
+pub fn rx_chain_discard(discarding: &mut bool, desc: &RxDesc) -> bool {
+    let eop = desc.status & RXD_STAT_EOP != 0;
+    if !eop {
+        *discarding = true;
+    }
+    if !*discarding {
+        return false;
+    }
+    if eop {
+        *discarding = false;
+    }
+    true
+}
+
+/// What the RX paths do with one completed descriptor.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RxVerdict {
+    /// Hand the frame to the stack.
+    Deliver,
+    /// Drop the descriptor, reporting `Some(reason)` to the
+    /// counters. `None` is a non-final fragment of a discarded
+    /// chain: the frame is counted once, on its EOP tail.
+    Drop(Option<RxDropReason>),
+}
+
+/// Full RX verdict for one completed descriptor: the chain discard
+/// first ([`rx_chain_discard`]), then the single-buffer drop
+/// decision ([`rx_drop_reason`]). Both RX paths consult it.
+fn rx_verdict(discarding: &mut bool, desc: &RxDesc) -> RxVerdict {
+    if rx_chain_discard(discarding, desc) {
+        let tail = desc.status & RXD_STAT_EOP != 0;
+        return RxVerdict::Drop(tail.then_some(RxDropReason::Fragmented));
+    }
+    match rx_drop_reason(desc) {
+        Some(reason) => RxVerdict::Drop(Some(reason)),
+        None => RxVerdict::Deliver,
+    }
+}
+
 /// Report one RX-verdict drop to the stack counters, under `name` —
 /// the interface the frame arrived on.
 fn count_rx_drop(name: &str, reason: RxDropReason) {
@@ -1469,7 +1539,7 @@ fn count_rx_drop(name: &str, reason: RxDropReason) {
         RxDropReason::CrcError => {
             narf_net::iface::note_rx_crc_error(name, 1);
         }
-        RxDropReason::FrameError | RxDropReason::CsumFail => {
+        RxDropReason::FrameError | RxDropReason::CsumFail | RxDropReason::Fragmented => {
             narf_net::iface::note_rx_drop(name, 1);
         }
     }
@@ -2101,6 +2171,12 @@ pub struct E1000 {
     /// completion). The hardware writes to RDT and we lag behind
     /// reading at this index.
     rx_head: IrqSafeSpinLock<u32>,
+    /// `true` while the RX paths are dropping the descriptors of a
+    /// frame that spilled across buffers ([`rx_chain_discard`]).
+    /// Read and written only with `rx_head` held, so `Relaxed`
+    /// suffices; it persists across drain calls because a chain
+    /// can straddle one.
+    rx_discarding: AtomicBool,
     /// Shadow of the hardware VLAN filter table (VFTA). VLAN mode
     /// is opt-in: the first VID added programs VET + RCTL.VFE +
     /// CTRL.VME; the last VID removed clears RCTL.VFE (CTRL.VME
@@ -2617,6 +2693,7 @@ impl E1000 {
             rx_ring,
             rx_pool,
             rx_head: IrqSafeSpinLock::new(0),
+            rx_discarding: AtomicBool::new(false),
             vlan_filter: IrqSafeSpinLock::new(VlanFilter::new()),
             multicast_filter: IrqSafeSpinLock::new(MulticastFilter::new()),
             did: device.id.device,
@@ -3347,6 +3424,8 @@ impl E1000 {
         // Count, not head comparison: a full ring of drops wraps `head`
         // back to its start, which a comparison would misread as "none".
         let mut dropped = 0usize;
+        // Chain-discard state, guarded by `rx_head` (held above).
+        let mut discarding = self.rx_discarding.load(Ordering::Relaxed);
         loop {
             let desc_addr = ring_phys + (head * 16) as u64;
             let Some(desc) = self.rx_completed_desc(head) else {
@@ -3362,10 +3441,13 @@ impl E1000 {
                     }
                     *head_g = head as u32;
                 }
+                self.rx_discarding.store(discarding, Ordering::Relaxed);
                 return 0;
             };
-            if let Some(reason) = rx_drop_reason(&desc) {
-                count_rx_drop(self.ifname(), reason);
+            if let RxVerdict::Drop(reason) = rx_verdict(&mut discarding, &desc) {
+                if let Some(reason) = reason {
+                    count_rx_drop(self.ifname(), reason);
+                }
                 // Rearm the dropped descriptor from the pool's
                 // known address, never `desc.addr`: the descriptor
                 // is device-written, so its addr field is
@@ -3450,7 +3532,8 @@ impl E1000 {
                 self.mmio.write32(REG_RDT, head as u32);
             }
             *head_g = new_head;
-            let _ = RXD_STAT_EOP; // EOP-multi-descriptor frames land in a follow-up.
+            // A delivered frame ends any chain discard (`false` here).
+            self.rx_discarding.store(discarding, Ordering::Relaxed);
             return len;
         }
     }
@@ -3475,18 +3558,24 @@ impl E1000 {
         let ring_phys = self.rx_ring.dma_addr().raw();
         let mut drained = 0;
         let limit = budget.min(RX_RING_LEN);
+        // Chain-discard state, guarded by `rx_head` (held above).
+        let mut discarding = self.rx_discarding.load(Ordering::Relaxed);
         while drained < limit {
             let desc_addr = ring_phys + (head * 16) as u64;
             let Some(desc) = self.rx_completed_desc(head) else {
                 break;
             };
-            // Verdict gate: dropped frames are re-armed and counted
-            // below exactly like delivered ones (so `drained` still
-            // counts consumed descriptors and the single RDT doorbell
-            // hands them back), but `f` — and therefore the stack and
-            // the RX mirror — never sees them.
-            if let Some(reason) = rx_drop_reason(&desc) {
-                count_rx_drop(self.ifname(), reason);
+            // Verdict gate: dropped frames (including every
+            // descriptor of a multi-buffer chain) are re-armed and
+            // counted below exactly like delivered ones (so
+            // `drained` still counts consumed descriptors and the
+            // single RDT doorbell hands them back), but `f` — and
+            // therefore the stack and the RX mirror — never sees
+            // them.
+            if let RxVerdict::Drop(reason) = rx_verdict(&mut discarding, &desc) {
+                if let Some(reason) = reason {
+                    count_rx_drop(self.ifname(), reason);
+                }
             } else {
                 let len = (desc.length as usize).min(RX_BUF_LEN);
                 // Descriptor `head` is backed by `rx_pool[head]` at probe and
@@ -3553,6 +3642,7 @@ impl E1000 {
             head = (head + 1) % RX_RING_LEN;
             drained += 1;
         }
+        self.rx_discarding.store(discarding, Ordering::Relaxed);
         if drained != 0 {
             let last_rearmed = (head + RX_RING_LEN - 1) % RX_RING_LEN;
             compiler_fence(Ordering::SeqCst);
@@ -4018,7 +4108,12 @@ impl E1000 {
         for buf in owned.into_iter().flatten() {
             self.tx_zc_pool.release(buf);
         }
-        *self.rx_head.lock() = 0;
+        {
+            // A fresh ring holds no half-received chain.
+            let mut head = self.rx_head.lock();
+            *head = 0;
+            self.rx_discarding.store(false, Ordering::Relaxed);
+        }
         let status = self.read_status();
         crate::publish::publish_link(self.ifname(), link_sample_from_status(status));
         Ok(())
@@ -5967,6 +6062,50 @@ mod tests {
     }
     kernel_test_in!("drivers/net/e1000", smoke_rx_drop_reason_matrix);
 
+    fn smoke_rx_chain_discard_drops_through_eop() -> TestResult {
+        use super::{RxDropReason, RxVerdict};
+        // Status bits: DD 0x01, EOP 0x02; error CE 0x01. A frame
+        // that spilled into three buffers (two non-EOP descriptors,
+        // then the EOP tail) is dropped whole and counted once, on
+        // the tail; the next single-buffer frame is delivered and
+        // the one after it gets the ordinary verdict.
+        let seq: [(u8, u8, RxVerdict, bool); 6] = [
+            (0x01, 0x00, RxVerdict::Drop(None), true),
+            // A fragment's error bits do not override the chain.
+            (0x01, 0x01, RxVerdict::Drop(None), true),
+            (
+                0x03,
+                0x00,
+                RxVerdict::Drop(Some(RxDropReason::Fragmented)),
+                false,
+            ),
+            (0x03, 0x00, RxVerdict::Deliver, false),
+            (
+                0x03,
+                0x01,
+                RxVerdict::Drop(Some(RxDropReason::CrcError)),
+                false,
+            ),
+            (0x03, 0x00, RxVerdict::Deliver, false),
+        ];
+        let mut discarding = false;
+        for (status, errors, want, after) in seq {
+            let desc = super::RxDesc {
+                status,
+                errors,
+                ..Default::default()
+            };
+            if super::rx_verdict(&mut discarding, &desc) != want || discarding != after {
+                return TestResult::Fail("e1000 RX chain-discard sequence mismatch");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/e1000",
+        smoke_rx_chain_discard_drops_through_eop
+    );
+
     fn smoke_flow_control_resolve_table() -> TestResult {
         // Our advertisement: PAUSE set, ASM_DIR clear.
         let ours = super::ANAR_PAUSE;
@@ -6320,6 +6459,7 @@ mod tests {
                 rx_ring,
                 rx_pool,
                 rx_head: IrqSafeSpinLock::new(0),
+                rx_discarding: AtomicBool::new(false),
                 vlan_filter: IrqSafeSpinLock::new(VlanFilter::new()),
                 multicast_filter: IrqSafeSpinLock::new(MulticastFilter::new()),
                 // Fixture device: the fake BAR0 is an 8254x window,
@@ -6538,6 +6678,86 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/e1000", smoke_tx_timeout_recovery_fixture);
+
+    /// Post a device write-back into fixture RX slot `slot`: `len`
+    /// bytes of `fill` in its pool buffer, then the descriptor with
+    /// `status` (DD 0x01, EOP 0x02).
+    fn fixture_rx_writeback(device: &E1000, slot: usize, len: u16, status: u8, fill: u8) {
+        let buf = device.rx_pool[slot].cpu_mut_ptr_at::<u8>(0);
+        for i in 0..len as usize {
+            // SAFETY: fixture-owned 4 KiB pool buffer; `len` <= 64.
+            unsafe { core::ptr::write_volatile(buf.add(i), fill) };
+        }
+        let desc = RxDesc {
+            addr: device.rx_pool[slot].dma_addr().raw(),
+            length: len,
+            csum: 0,
+            status,
+            errors: 0,
+            special: 0,
+        };
+        // SAFETY: fixture-owned DMA ring; `slot < RX_RING_LEN`.
+        unsafe {
+            core::ptr::write_volatile(
+                device.rx_ring.cpu_mut_ptr_at::<RxDesc>((slot * 16) as u64),
+                desc,
+            );
+        }
+    }
+
+    fn smoke_rx_non_eop_chain_discarded_fixture() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        // A frame that spilled across three buffers (slots 0-2, EOP
+        // only on slot 2), then a single-buffer frame in slot 3.
+        fixture_rx_writeback(device, 0, 64, 0x01, 0x11);
+        fixture_rx_writeback(device, 1, 64, 0x01, 0x22);
+        fixture_rx_writeback(device, 2, 32, 0x03, 0x33);
+        fixture_rx_writeback(device, 3, 60, 0x03, 0x44);
+        let mut out = [0u8; 2048];
+        let len = device.rx_recv(&mut out);
+        if len != 60 || out[0] != 0x44 || out[59] != 0x44 {
+            return TestResult::Fail("e1000 rx_recv delivered a fragment of a non-EOP chain");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let rdt = unsafe { device.mmio.read32(super::REG_RDT) };
+        if *device.rx_head.lock() != 4 || rdt != 3 {
+            return TestResult::Fail("e1000 rx_recv did not consume the discarded chain");
+        }
+        if device.rx_discarding.load(Ordering::Relaxed) {
+            return TestResult::Fail("e1000 RX discard state outlived the chain's EOP");
+        }
+        // A chain that straddles two drain calls: the discard state
+        // persists, so the EOP tail seen by the second call is
+        // dropped too, and only the next frame is delivered.
+        let mut seen = alloc::vec::Vec::new();
+        fixture_rx_writeback(device, 4, 64, 0x01, 0x55);
+        if !device.rx_recv_in_place(|frame| seen.push((frame.len(), frame[0]))) {
+            return TestResult::Fail("e1000 in-place RX did not consume the chain head");
+        }
+        if !device.rx_discarding.load(Ordering::Relaxed) {
+            return TestResult::Fail("e1000 RX discard state lost between drain calls");
+        }
+        fixture_rx_writeback(device, 5, 32, 0x03, 0x66);
+        fixture_rx_writeback(device, 6, 60, 0x03, 0x77);
+        if !device.rx_recv_in_place(|frame| seen.push((frame.len(), frame[0])))
+            || !device.rx_recv_in_place(|frame| seen.push((frame.len(), frame[0])))
+        {
+            return TestResult::Fail("e1000 in-place RX did not consume the posted slots");
+        }
+        if seen.len() != 1 || seen[0] != (60, 0x77) {
+            return TestResult::Fail("e1000 in-place RX delivered a fragment of a non-EOP chain");
+        }
+        if device.rx_discarding.load(Ordering::Relaxed) || *device.rx_head.lock() != 7 {
+            return TestResult::Fail("e1000 in-place RX chain discard left stale state");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/e1000",
+        smoke_rx_non_eop_chain_discarded_fixture
+    );
+
     fn smoke_e1000_pm_suspend_stops_dma() -> TestResult {
         // Bring-up state: DMA engines on, interrupts armed.
         let mut bank = FakeBank::new();
@@ -6638,9 +6858,22 @@ mod tests {
             return TestResult::Fail("e1000 RCTL program not 16K+LPE at jumbo MTU");
         }
         // The 16K step covers the classic max frame; the LPE bit is
-        // bit 5 (Linux E1000_RCTL_LPE).
-        if super::RCTL_LPE != 1 << 5 || super::RCTL_BSIZE_16K != 0x3 << 16 {
-            return TestResult::Fail("e1000 RCTL LPE/BSIZE_16K constants drifted");
+        // bit 5 (Linux E1000_RCTL_LPE). 16384 is BSIZE 01b with BSEX
+        // set (Linux E1000_RCTL_SZ_16384 | E1000_RCTL_BSEX); BSIZE
+        // 11b without BSEX would program 256-byte buffers.
+        if super::RCTL_LPE != 1 << 5
+            || super::RCTL_BSEX != 0x0200_0000
+            || super::RCTL_BSIZE_16K != 0x0201_0000
+        {
+            return TestResult::Fail("e1000 RCTL LPE/BSEX/BSIZE_16K constants drifted");
+        }
+        // The size mask clears BSEX too, so a jumbo -> standard MTU
+        // change cannot leave BSEX set over the 2K step (BSIZE 00b
+        // with BSEX is a reserved encoding).
+        if super::RCTL_BSIZE_MASK & super::RCTL_BSIZE_16K != super::RCTL_BSIZE_16K
+            || super::RCTL_BSIZE_MASK != 0x0203_0000
+        {
+            return TestResult::Fail("e1000 RCTL BSIZE mask misses BSEX");
         }
         TestResult::Pass
     }

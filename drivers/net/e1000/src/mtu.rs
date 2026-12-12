@@ -34,9 +34,12 @@
 //!
 //! # Buffer sizing
 //!
-//! RCTL.BSIZE only offers 2048 / 1024 / 512 / 16384, so any jumbo MTU
-//! needs the 16K step: RX and TX buffers are 16384 bytes, sized for
-//! the family's largest frame (16128 classic). RCTL.LPE (bit 5) gates
+//! RCTL.BSIZE offers 2048 / 1024 / 512 / 256 bytes, or 16384 / 8192 /
+//! 4096 with RCTL.BSEX set, and every frame must fit one buffer, so
+//! any jumbo MTU needs the 16K step (BSIZE 01b + BSEX; Linux
+//! `E1000_RCTL_SZ_16384 | E1000_RCTL_BSEX`): RX and TX buffers are
+//! 16384 bytes, sized for the family's largest frame (16128 classic).
+//! RCTL.LPE (bit 5) gates
 //! long-packet acceptance on 8254x/e1000e alike; both the BSIZE step
 //! and LPE follow the *programmed* MTU, while the buffers stay fixed
 //! at the max — the same shape as igc's `MAX_MTU + 22` RX sizing and
