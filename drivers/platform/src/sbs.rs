@@ -1082,6 +1082,9 @@ pub fn snapshots() -> Vec<(BatteryInfo, BatteryState)> {
 #[path = "sbs_ac_poll.rs"]
 mod ac_poll;
 
+#[path = "sbs_manager_supply.rs"]
+mod manager_supply;
+
 /// Poll every discovered SBS battery, driving the notify
 /// fan-out. Returns how many batteries polled successfully.
 pub fn poll_all() -> usize {
@@ -1152,6 +1155,10 @@ pub fn init() {
     }
     if let Some(info) = sub.charger_info {
         charger::publish(&dev.path, info);
+    }
+    if manager_supply::has_manager(sub.manager()) {
+        let ltc1760 = manager_supply::ltc1760_requested(narf_boot::cmdline());
+        manager_supply::publish(&dev.path, ltc1760);
     }
     *SUBSYSTEM.lock() = Some(sub);
     if has_packs {

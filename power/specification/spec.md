@@ -3002,6 +3002,17 @@ Reserved levels/revisions are reported as `unknown`; unreadable live
 properties return an I/O error, not zero. Reading these files does not
 program the charger or select a battery.
 
+#### 3.7.3 SBS manager mains supply
+
+When a System Manager or standalone selector answers at 0x0A, the ACPI SBS
+driver also publishes Linux sbs-manager's mains supply as
+`/sys/class/power_supply/sbsm-0-000a` and as an `AcAdaptor` power source.
+`online` is `BatterySystemStateCont()` bit 0 (AC_PRESENT); `charge_type` is
+`N/A` when no `BatterySystemState()` CHARGE bit (4–7) is set, otherwise
+`Trickle`, or `Fast` when `sbs.ltc1760=1` declares an LTC1760 and its
+register 0x3c turbo bit (7) is set. Each read is live; a failed read returns
+an I/O error and is omitted from `uevent`, never reported as off-line.
+
 ## 4. Invariants & safety properties
 
 - Suspend never returns without either `WokeUp` or `Aborted`;
