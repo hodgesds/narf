@@ -258,7 +258,11 @@ pub trait SbsTransport {
     /// Frame every later transaction at [`ADDR_BATTERY`] with SMBus
     /// PEC (`enabled`) or without it — the battery client's
     /// `I2C_CLIENT_PEC` flag in Linux. Other addresses never use PEC.
-    fn set_battery_pec(&self, enabled: bool);
+    /// A transport without PEC framing ignores the request, as i801
+    /// ignores `I2C_CLIENT_PEC` on a host without hardware PEC.
+    fn set_battery_pec(&self, enabled: bool) {
+        let _ = enabled;
+    }
 }
 
 /// Production transport over the platform crate's ICH SMBus host
