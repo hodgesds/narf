@@ -66,10 +66,22 @@ pub trait DrmCard: Send + Sync {
     /// Linux ref: `amdgpu_sysfs_get_gpu_busy_percent`.
     fn gpu_busy_percent(&self) -> Option<u32>;
 
-    /// Current power state string, e.g. `"D0"`.
-    ///
-    /// Linux ref: `amdgpu_pm_info_read` → `power_dpm_state`.
+    /// Current PCI power state string, e.g. `"D0"`. Not
+    /// `power_dpm_state`: that file is the amdgpu legacy user state
+    /// below, and conflating the two froze it at `"D0"`.
     fn power_state(&self) -> &str;
+
+    /// Linux `power_dpm_state` show (`battery`/`balanced`/
+    /// `performance`), or `None` when the card has no such file.
+    /// Read live on every open, never frozen at registration.
+    fn dpm_state(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Linux `power_dpm_state` store.
+    fn set_dpm_state(&self, _state: &str) -> Result<(), narf_filesystem::FsError> {
+        Err(narf_filesystem::FsError::Unsupported)
+    }
 
     /// `power_dpm_force_performance_level` show. Linux ref:
     /// `amdgpu_get_power_dpm_force_performance_level`.

@@ -251,6 +251,11 @@ fn seed(limits: Option<Limits>, ppt_default_w: Option<u32>) {
 /// do for their measurements.
 pub(crate) async fn pp_dpm(clock: crate::amdgpu_pp_dpm::Clock) -> Result<String, FsError> {
     use crate::amdgpu_pp_dpm::Clock;
+    // SMU11 VCLK/DCLK PPCLK indices are unverified; never walk a
+    // guessed domain. Navi22 does not publish those files.
+    if matches!(clock, Clock::Vclk | Clock::Dclk) {
+        return Err(FsError::Unsupported);
+    }
     gate(snapshot().as_ref()).map_err(crate::amdgpu_info_stats::smu_error)?;
     let levels = crate::amdgpu_navi22_platform::dpm_levels(clock.ppclk())
         .await
@@ -261,6 +266,7 @@ pub(crate) async fn pp_dpm(clock: crate::amdgpu_pp_dpm::Clock) -> Result<String,
             Clock::Mclk => m.uclk_mhz,
             Clock::Fclk => m.fclk_current_mhz,
             Clock::Socclk => m.socclk_mhz,
+            Clock::Vclk | Clock::Dclk => 0,
         }),
         Ok(_) => None,
         Err(error) => return Err(crate::amdgpu_info_stats::smu_error(error)),
