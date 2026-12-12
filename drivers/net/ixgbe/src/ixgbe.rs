@@ -934,6 +934,12 @@ pub struct Ixgbe {
     pub dcb_cfg: IrqSafeSpinLock<Option<dcb::DcbConfig>>,
     /// Programmed VLAN filter, if `configure_vlan` ran.
     pub vlan_filter: IrqSafeSpinLock<Option<vlan::VlanFilter>>,
+    /// RX queues with VLAN stripping (RXDCTL.VME) on, bit `q` per
+    /// queue, as `set_vlan_strip` left them. A reset clears every
+    /// RXDCTL, so `recover` and `resume` replay it (Linux reapplies
+    /// `ixgbe_vlan_strip_enable` from `ixgbe_set_rx_mode` on every
+    /// `ixgbe_up`).
+    vlan_strip: IrqSafeSpinLock<u128>,
     /// Programmed VMDq config, if `configure_vmdq` ran.
     pub vmdq_cfg: IrqSafeSpinLock<Option<vmdq::VmdqConfig>>,
     /// Per-VF PF-side mailbox state, owned by the mailbox pump
@@ -1026,9 +1032,11 @@ pub struct Ixgbe {
     /// Controller resets performed by [`Ixgbe::recover`].
     tx_resets: AtomicU64,
     /// Set while [`Ixgbe::recover`] owns the reset sequence: TX
-    /// posts fail fast instead of racing the ring reprogram (a post
-    /// landing mid-reset could be zeroed with the stale ring or
-    /// never rung).
+    /// posts fail fast and RX receives return nothing instead of
+    /// racing the ring reprogram (a post landing mid-reset could be
+    /// zeroed with the stale ring or never rung). Both re-check it
+    /// under their ring lock, which `recover` takes once after
+    /// raising it.
     recovering: AtomicBool,
     /// TX ring epoch, advanced by [`Ixgbe::recover`] on every
     /// recovery. A `tx_on_queue` / `tx_frame_on_queue` whose DD
@@ -1505,6 +1513,7 @@ impl Ixgbe {
             rss_cfg: IrqSafeSpinLock::new(None),
             dcb_cfg: IrqSafeSpinLock::new(None),
             vlan_filter: IrqSafeSpinLock::new(None),
+            vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(vmdq::VfTable::new()),
             sriov: IrqSafeSpinLock::new(None),
@@ -1609,6 +1618,12 @@ impl Ixgbe {
         let mut released = Vec::new();
         // Persistent per-slot buffer (audit #4).
         let mut tail_g = queue.tx_tail.lock();
+        // Re-checked under the tail lock: `recover` takes this lock
+        // after raising the flag, so a post either finishes before
+        // the reset or never starts.
+        if self.recovering.load(Ordering::Acquire) {
+            return Err(IxgbeError::Other("ixgbe TX recovery in progress"));
+        }
         let slot = (*tail_g) as usize % ring_len;
         let phys = queue.tx_pool[slot].dma_addr().raw();
         // Pure descriptor planning (no I/O); safe under the tail lock.
@@ -1776,6 +1791,10 @@ impl Ixgbe {
         // tail lock so they drop after every lock is released.
         let mut released = Vec::new();
         let mut tail_g = queue.tx_tail.lock();
+        // Re-checked under the tail lock (see `tx_on_queue`).
+        if self.recovering.load(Ordering::Acquire) {
+            return Err(IxgbeError::Other("ixgbe TX recovery in progress"));
+        }
         let slot = (*tail_g) as usize % ring_len;
         let ring_phys = queue.tx_ring.dma_addr().raw();
         // Pure descriptor planning (no I/O); safe under the tail lock.
@@ -1893,6 +1912,11 @@ impl Ixgbe {
         };
         let ring_len = self.queue_config.ring_len;
         let mut head_g = queue.rx_head.lock();
+        // `recover` rebuilds the ring and resets the head under this
+        // lock: receive nothing while it owns the queue.
+        if self.recovering.load(Ordering::Acquire) {
+            return 0;
+        }
         let Some((head, desc)) = self.rx_next_accepted(q, queue, &mut head_g) else {
             return 0;
         };
@@ -1989,6 +2013,11 @@ impl Ixgbe {
         let queue = self.rx_queues.get(q)?;
         let ring_len = self.queue_config.ring_len;
         let mut head_g = queue.rx_head.lock();
+        // Receive nothing while `recover` owns the queue (see
+        // `rx_recv_on_queue`).
+        if self.recovering.load(Ordering::Acquire) {
+            return None;
+        }
         let (head, desc) = self.rx_next_accepted(q, queue, &mut head_g)?;
         let ring_phys = queue.rx_ring.dma_addr().raw();
         let desc_addr = ring_phys + (head * 16) as u64;
@@ -2922,6 +2951,9 @@ impl Ixgbe {
                 mtu::mtu_transition(*self.mtu.lock()).expect("stored MTU is always in range");
             self.rebuild_rings(&mut bank, &tx_bases, &rx_bases, program.srrctl_bsize)?;
             bank.write32(vmdq::REG_MAXFRS, program.maxfrs);
+            // A power transition can leave RXDCTL at its default,
+            // stripping off.
+            self.restore_vlan_strip(&mut bank);
         }
         // A power transition can return the MAC at its defaults:
         // have the link task redo the SFP+ / AUTOC / PHY setup.
@@ -3026,6 +3058,23 @@ impl Ixgbe {
         if self.link_busy.load(Ordering::SeqCst) {
             self.recovering.store(false, Ordering::Release);
             return Err(IxgbeError::Other("ixgbe link reconfiguration in progress"));
+        }
+        // Quiesce the datapath before touching the device (Linux
+        // `ixgbe_down`: `netif_tx_disable` takes every TX queue's
+        // lock and `napi_disable` waits out the RX poll before the
+        // rings are torn down). The TX posts and RX receives check
+        // `recovering` under their ring lock, so taking each lock
+        // once here waits out the one already inside — its
+        // descriptor and doorbell land before the reset — and every
+        // later one backs off until recovery ends. Without this a
+        // post that passed the early check could ring TDT against the
+        // rebuilt ring with a stale tail, and the RX pump could
+        // re-arm a slot or rewind RDT while the ring is rebuilt.
+        for q in self.tx_queues.iter() {
+            drop(q.tx_tail.lock());
+        }
+        for q in self.rx_queues.iter() {
+            drop(q.rx_head.lock());
         }
         // Advance the TX epoch before the reset: any `tx_on_queue`
         // / `tx_frame_on_queue` whose DD poll straddles the reset
@@ -3234,6 +3283,8 @@ impl Ixgbe {
             let mut bank = queues::MmioBank::new(&self.mmio);
             filter.apply(&mut bank);
         }
+        // The reset cleared RXDCTL.VME on every queue.
+        self.restore_vlan_strip(&mut queues::MmioBank::new(&self.mmio));
         if let Some(cfg) = &dcb {
             let mut bank = queues::MmioBank::new(&self.mmio);
             cfg.apply(&mut bank, self.did).map_err(|e| match e {
@@ -3509,15 +3560,36 @@ impl Ixgbe {
     }
 
     /// Enable/disable VLAN tag stripping (RXDCTL.VME) on RX queue `q`.
+    /// The setting is recorded, so a reset or resume restores it.
     pub fn set_vlan_strip(&self, q: usize, enable: bool) -> Result<(), IxgbeError> {
         let regs = queues::rx_queue_regs(q).ok_or(IxgbeError::Other("bad RX queue"))?;
+        let mut strip = self.vlan_strip.lock();
         let mut bank = queues::MmioBank::new(&self.mmio);
         if enable {
             bank.set_bits(regs.rxdctl, vlan::RXDCTL_VME);
+            *strip |= 1u128 << q;
         } else {
             bank.clear_bits(regs.rxdctl, vlan::RXDCTL_VME);
+            *strip &= !(1u128 << q);
         }
         Ok(())
+    }
+
+    /// Set RXDCTL.VME again on every queue `set_vlan_strip` turned it
+    /// on for, after a reset (or a power transition) returned RXDCTL
+    /// to its default with stripping off (Linux `ixgbe_set_rx_mode`
+    /// → `ixgbe_vlan_strip_enable` on `ixgbe_up`). Queues recorded
+    /// off are already off.
+    fn restore_vlan_strip(&self, bank: &mut queues::MmioBank<'_>) {
+        let strip = *self.vlan_strip.lock();
+        for q in 0..queues::MAX_RX_QUEUES {
+            if strip & (1u128 << q) == 0 {
+                continue;
+            }
+            if let Some(regs) = queues::rx_queue_regs(q) {
+                bank.set_bits(regs.rxdctl, vlan::RXDCTL_VME);
+            }
+        }
     }
 
     /// Program a validated MTU (issue #802) on the live queues; see

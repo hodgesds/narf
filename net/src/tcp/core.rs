@@ -3938,9 +3938,10 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             super::retransmit::MAX_RETRANSMITS
         };
         let thin = t.thin_linear_timeouts && t.flightsize <= t.cong.mss.saturating_mul(4);
-        let ok = t.rtt.back_off_with_limit(limit, thin);
+        let attempt = t.rto_count.saturating_add(1);
+        let ok = t.rtt.back_off_for_attempt(attempt, limit, thin);
         if ok {
-            t.rto_count = t.rto_count.saturating_add(1);
+            t.rto_count = attempt;
             let now = narf_scheduler::narf_time::now_cycles();
             let cpm = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
             let flight = t.flightsize;
@@ -5449,6 +5450,7 @@ fn handle_in_syn_sent(
     {
         let mut t = arc.lock();
         t.snd_una = hdr.acknowledgement;
+        t.rto_count = 0;
         t.irs = hdr.sequence;
         t.rcv_nxt = hdr.sequence.wrapping_add(1);
         // The handshake advertises the first window at this rcv_nxt.
@@ -5500,6 +5502,7 @@ fn handle_in_syn_received(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payl
             return;
         }
         t.snd_una = hdr.acknowledgement;
+        t.rto_count = 0;
         t.snd_wnd = (hdr.window as u32) << t.opts.peer_wscale;
         t.snd_wl1 = hdr.sequence;
         t.snd_wl2 = hdr.acknowledgement;

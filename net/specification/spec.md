@@ -2371,6 +2371,12 @@ neighbour table's periodic GC (`neigh_periodic_work`: every 15 s once the
 table holds `gc_thresh1` entries, drop FAILED entries and unused ones past
 `GC_STALETIME`). No sleep pump scans connections, queues or neighbours.
 
+A TCP connection's retransmission limit counts consecutive timeouts without
+an advancing acknowledgment. An ACK that advances `SND.UNA` renews the retry
+budget, including when it acknowledges retransmitted data. The backed-off
+timer interval remains in effect until a usable RTT measurement arrives
+(RFC 6298 §3 and §5).
+
 ### Receive batches
 
 `iface::rx_batch(name)` resolves the ingress device once per receive poll and

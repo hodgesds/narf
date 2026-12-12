@@ -5646,6 +5646,7 @@ impl SriovFixture {
             rss_cfg: IrqSafeSpinLock::new(None),
             dcb_cfg: IrqSafeSpinLock::new(None),
             vlan_filter: IrqSafeSpinLock::new(None),
+            vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
@@ -6492,6 +6493,7 @@ impl TxTimeoutFixture {
             rss_cfg: IrqSafeSpinLock::new(None),
             dcb_cfg: IrqSafeSpinLock::new(None),
             vlan_filter: IrqSafeSpinLock::new(None),
+            vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
@@ -6777,6 +6779,45 @@ kernel_test_in!(
     "drivers/net/ixgbe",
     smoke_ixgbe_tx_link_down_flush_releases_held_frame
 );
+/// VLAN stripping set with `set_vlan_strip` survives a recovery: the
+/// reset returns RXDCTL to its default with VME clear, and Linux
+/// reapplies `ixgbe_vlan_strip_enable` on every `ixgbe_up`.
+fn smoke_ixgbe_recover_restores_vlan_strip() -> TestResult {
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    let rxq = super::queues::rx_queue_regs(0).expect("queue 0 registers resolve");
+    if device.set_vlan_strip(0, true).is_err() {
+        return TestResult::Fail("ixgbe VLAN strip refused on queue 0");
+    }
+    // The fake MMIO is plain RAM: model the reset default (VME clear)
+    // a real CTRL.RST leaves in RXDCTL.
+    // SAFETY: fixture-owned fake MMIO.
+    unsafe {
+        let v = device.mmio.read32(rxq.rxdctl);
+        device
+            .mmio
+            .write32(rxq.rxdctl, v & !super::vlan::RXDCTL_VME);
+    }
+    if device.recover().is_err() {
+        return TestResult::Fail("ixgbe recovery failed on the fake device");
+    }
+    // SAFETY: fixture-owned fake MMIO.
+    let rxdctl = unsafe { device.mmio.read32(rxq.rxdctl) };
+    if rxdctl & super::vlan::RXDCTL_VME == 0 {
+        return TestResult::Fail("ixgbe recovery dropped VLAN stripping");
+    }
+    // Turned off, it stays off across the next recovery.
+    if device.set_vlan_strip(0, false).is_err() || device.recover().is_err() {
+        return TestResult::Fail("ixgbe VLAN strip disable or recovery failed");
+    }
+    // SAFETY: fixture-owned fake MMIO.
+    let rxdctl = unsafe { device.mmio.read32(rxq.rxdctl) };
+    if rxdctl & super::vlan::RXDCTL_VME != 0 {
+        return TestResult::Fail("ixgbe recovery re-enabled VLAN stripping turned off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_recover_restores_vlan_strip);
 
 /// Recovery after CTRL.RST must restore MAXFRS for the stored MTU,
 /// as `resume` does: the reset returns MFS to its 1518-byte default,
@@ -6816,6 +6857,43 @@ fn smoke_ixgbe_recover_restores_maxfrs() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_recover_restores_maxfrs);
+
+/// While `recover` owns the device the RX pump must not touch the ring
+/// it is rebuilding (Linux `ixgbe_down`: `napi_disable` before the
+/// rings are cleaned): a completed descriptor stays where it is, the
+/// head does not move, and the frame is received once recovery ends.
+fn smoke_ixgbe_rx_quiesced_during_recovery() -> TestResult {
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    let queue = &device.rx_queues[0];
+    // Hardware completed slot 0: DD | EOP, 64 bytes (write-back
+    // qword 1: status at bits 31:0, length at bits 47:32).
+    // SAFETY: fixture-owned coherent RX ring; slot 0 is in bounds.
+    unsafe {
+        let upper = u64::from(ADV_RXD_STAT_DD | ADV_RXD_STAT_EOP) | (64u64 << 32);
+        core::ptr::write_volatile(queue.rx_ring.cpu_mut_ptr_at::<u64>(8), upper.to_le());
+    }
+    device.recovering.store(true, Ordering::Release);
+    if device.rx_recv_frame().is_some() {
+        device.recovering.store(false, Ordering::Release);
+        return TestResult::Fail("ixgbe RX consumed a descriptor during recovery");
+    }
+    let mut out = [0u8; 128];
+    let copied = device.rx_recv(&mut out);
+    device.recovering.store(false, Ordering::Release);
+    if copied != 0 {
+        return TestResult::Fail("ixgbe copy RX consumed a descriptor during recovery");
+    }
+    if *queue.rx_head.lock() != 0 {
+        return TestResult::Fail("ixgbe RX head moved during recovery");
+    }
+    match device.rx_recv_frame() {
+        Some(frame) if frame.len() == 64 => {}
+        _ => return TestResult::Fail("ixgbe RX did not resume after recovery"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_rx_quiesced_during_recovery);
 
 /// Linux `ixgbe_is_non_eop` + `ixgbe_cleanup_headers` decision: a
 /// non-EOP descriptor starts a chain dropped through its EOP, and an
@@ -7054,6 +7132,7 @@ impl AtrFixture {
             rss_cfg: IrqSafeSpinLock::new(None),
             dcb_cfg: IrqSafeSpinLock::new(None),
             vlan_filter: IrqSafeSpinLock::new(None),
+            vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),

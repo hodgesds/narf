@@ -168,9 +168,9 @@ jobs:
   # builds all eight `.ko` outputs on both kernel arches and fails if
   # any build — or the `nm -u` KSYMTAB gate inside `build-module` — fails.
   # The same applies to the nine dual-build crates with real `.ko`
-  # datapaths outside wifi (e1000, igc, ixgbe, FTDI, CH341, USB mass
-  # storage, NVMe, virtio-blk, System76 keyboard backlight), built by
-  # the second step below (issue #2860).
+  # datapaths outside wifi (e1000, i40e, igc, ixgbe, FTDI, CH341, USB
+  # mass storage, NVMe, virtio-blk), built by the second step below
+  # (issue #2860).
   #
   # Gated on the lint gate like every other test job, and skipped on a
   # docs-only diff (`docs_only`): seventeen `.ko` builds per arch is the
@@ -223,17 +223,19 @@ jobs:
           done
 
       # The nine dual-build crates with real `.ko` datapaths outside wifi
-      # (issue #2860): e1000 + igc + ixgbe (net), FTDI + CH341 + USB mass
-      # storage (usb), NVMe and virtio-blk (storage), System76 keyboard
-      # backlight (platform). Same invocation as the wifi step; the
-      # `nm -u` KSYMTAB gate inside `build-module` is crate-agnostic (it
-      # reads the allowed set from `modules/src/kabi.rs` at build time),
-      # so no xtask change is needed to cover them.
-      - name: Build net/usb/storage/platform crates as .ko
+      # (issue #2860): e1000 + i40e + igc + ixgbe (net), FTDI + CH341 +
+      # USB mass storage (usb), NVMe and virtio-blk (storage). Same
+      # invocation as the wifi step; the `nm -u` KSYMTAB gate inside
+      # `build-module` is
+      # crate-agnostic (it reads the allowed set from
+      # `modules/src/kabi.rs` at build time), so no xtask change is needed
+      # to cover them.
+      - name: Build net/usb/storage crates as .ko
         run: |
           set -euo pipefail
           for pkg in \
             narf-drivers-net-e1000 \
+            narf-drivers-net-i40e \
             narf-drivers-net-igc \
             narf-drivers-net-ixgbe \
             narf-drivers-usb-ftdi \

@@ -1192,6 +1192,19 @@ fn smoke_abi_proc2_lightweight_queries_keep_identity_and_counters() -> TestResul
             .ok_or("stat query lost live PID")?;
         let cmdline = crate::handlers::proc_task_info(PID, TaskInfoQuery::Cmdline)
             .ok_or("cmdline query lost live PID")?;
+        for query in [TaskInfoQuery::Maps, TaskInfoQuery::Vmas] {
+            let maps =
+                crate::handlers::proc_task_info(PID, query).ok_or("maps query lost live PID")?;
+            if maps.pid != full.pid
+                || maps.mm_identity != full.mm_identity
+                || !maps.cmdline.is_empty()
+                || !maps.comm.is_empty()
+                || maps.num_threads != 0
+                || maps.fd_table_size != 0
+            {
+                return Err("maps query lost mm identity or built unrelated status metadata");
+            }
+        }
         let stat_fields = |i: &narf_filesystem::procfs::ProcTaskInfo| {
             [
                 i.pid,
