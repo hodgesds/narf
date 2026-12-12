@@ -416,6 +416,42 @@ pub const fn build_rx_desc(slot: usize, phys: u64, buf_size: u32) -> TxDesc {
     }
 }
 
+/// Hand a filled RX descriptor to the chip at `desc_addr` in the
+/// order Linux `rtl8169_mark_to_asic` uses: the buffer address and
+/// opts2 words first, a barrier (`dma_wmb`), and only then opts1 with
+/// OWN. A single 16-byte volatile store of the whole descriptor has
+/// no defined store order between its halves, so the chip could
+/// fetch OWN before the buffer address it guards.
+///
+/// # Safety
+/// `desc_addr` is the bus address of a 16-byte descriptor slot in an
+/// identity-mapped, host-owned (OWN clear or not yet enabled) RX ring.
+unsafe fn mark_rx_desc_to_asic(desc_addr: u64, d: TxDesc) {
+    // SAFETY: forwarded contract; each word lies inside the slot.
+    unsafe {
+        core::ptr::write_volatile(
+            narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
+            d.vlan,
+        );
+        core::ptr::write_volatile(
+            narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
+            d.addr_lo,
+        );
+        core::ptr::write_volatile(
+            narf_memory::PhysAddr::new(desc_addr + 12).kernel_mut_ptr::<u32>(),
+            d.addr_hi,
+        );
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    // SAFETY: same.
+    unsafe {
+        core::ptr::write_volatile(
+            narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<u32>(),
+            d.flags_len,
+        );
+    }
+}
+
 // ── RSS multi-ring helpers ────────────────────────────────────────
 // Linux's `RxDesc` union: in RSS mode (descriptor type
 // `DESC_TYPE_RSS`, set by `apply_rss`) a descriptor is NOT the
@@ -2340,13 +2376,9 @@ impl Rtl8127Nic {
             }
         } else {
             let d = build_rx_desc(slot, buf_phys, RX_BUF_LEN as u32);
-            // SAFETY: identity-mapped DMA ring; slot < RING_LEN.
-            unsafe {
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<TxDesc>(),
-                    d,
-                )
-            };
+            // SAFETY: identity-mapped DMA ring; slot < RING_LEN, just
+            // handed back (OWN clear).
+            unsafe { mark_rx_desc_to_asic(desc_addr, d) };
         }
         compiler_fence(Ordering::SeqCst);
 
@@ -2621,12 +2653,7 @@ impl Rtl8127Nic {
                 // SAFETY: identity-mapped DMA ring page; i <
                 // RING_LEN so the 16-byte descriptor slot lies
                 // inside the RING_BYTES alloc.
-                unsafe {
-                    core::ptr::write_volatile(
-                        narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<TxDesc>(),
-                        d,
-                    );
-                }
+                unsafe { mark_rx_desc_to_asic(desc_addr, d) };
             }
         }
     }
