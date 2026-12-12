@@ -29,24 +29,14 @@ use crate::{
     VIRTIO_STATUS_FEATURES_OK,
 };
 
-/// QEMU `virtio-blk-pci` modern device id. The modern transport
-/// formula is `0x1040 + virtio_device_id`; virtio-blk's type is 2
-/// (per VirtIO 1.2 §5.2), so the PCI device id is 0x1042.
-pub const VIRTIO_BLK_PCI_VENDOR: u16 = 0x1AF4;
-pub const VIRTIO_BLK_PCI_DEVICE: u16 = 0x1042;
-
-/// virtio-blk request types.
-pub const VIRTIO_BLK_T_IN: u32 = 0;
-pub const VIRTIO_BLK_T_OUT: u32 = 1;
-/// virtio-blk cache-flush request type (VirtIO 1.2 §5.2.6; mirrors
-/// `crate::blk::VIRTIO_BLK_T_FLUSH` — this file keeps its own copy
-/// by the same convention as T_IN/T_OUT above).
-pub const VIRTIO_BLK_T_FLUSH: u32 = 4;
-
-/// virtio-blk feature bit for cache-flush support (VirtIO 1.2
-/// §5.2.3). Negotiated when the device offers it; `flush_cache`
-/// issues T_FLUSH only then (#841).
-pub const VIRTIO_BLK_F_FLUSH: u64 = 9;
+// virtio-blk PCI ids (modern device 0x1042 = 0x1040 + virtio type 2),
+// request types (VirtIO 1.2 §5.2.6; `VIRTIO_BLK_T_FLUSH` issued only when
+// `VIRTIO_BLK_F_FLUSH` is negotiated, #841) and completion status: shared
+// with `virtio_blk.ko` (`narf-drivers-virtio-blk`).
+pub use narf_drivers_virtio_blk::defs::{
+    VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_PCI_DEVICE, VIRTIO_BLK_PCI_VENDOR, VIRTIO_BLK_S_OK,
+    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+};
 
 /// Max sectors per virtio-blk read round-trip. 128 × 512 B = 64 KiB, the
 /// size of one contiguous coherent payload (order-4 buddy block). Bounds
@@ -61,9 +51,6 @@ pub const MAX_READ_SECTORS: u16 = 8;
 /// descriptor, so this is a per-request DMA allocation bound, not a
 /// device limit (`seg_max` is not negotiated).
 pub const MAX_IO_SECTORS: u16 = 256;
-
-/// virtio-blk completion status.
-pub const VIRTIO_BLK_S_OK: u8 = 0;
 
 /// A bounded configuration snapshot, not a device-completion wait. Continual
 /// config changes leave capacity unknown instead of publishing a torn value.

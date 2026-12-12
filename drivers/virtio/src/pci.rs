@@ -47,8 +47,8 @@ use narf_bus::{map_bar_control, BusDevice, MmioRegion};
 use narf_memory::PhysAddr;
 
 /// Vendor-specific cap id (PCIe spec § 7.7.4) that virtio uses for
-/// its capability headers.
-pub const VIRTIO_PCI_CAP_VENDOR: u8 = 0x09;
+/// its capability headers; shared with `virtio_blk.ko`.
+pub use narf_drivers_virtio_blk::defs::VIRTIO_PCI_CAP_VENDOR;
 
 /// `cfg_type` discriminator values (VirtIO 1.2 §4.1.4).
 #[repr(u8)]
@@ -63,6 +63,16 @@ pub enum CfgType {
     /// a `shmid`. virtio-gpu uses shmid 0 as the host-visible blob window.
     SharedMemory = 8,
 }
+
+// `virtio_blk.ko` matches capabilities by the same values.
+const _: () = {
+    use narf_drivers_virtio_blk::defs as blk;
+    assert!(CfgType::Common as u8 == blk::VIRTIO_PCI_CAP_COMMON_CFG);
+    assert!(CfgType::Notify as u8 == blk::VIRTIO_PCI_CAP_NOTIFY_CFG);
+    assert!(CfgType::Isr as u8 == blk::VIRTIO_PCI_CAP_ISR_CFG);
+    assert!(CfgType::Device as u8 == blk::VIRTIO_PCI_CAP_DEVICE_CFG);
+    assert!(CfgType::PciCfg as u8 == blk::VIRTIO_PCI_CAP_PCI_CFG);
+};
 
 impl CfgType {
     pub fn from_raw(b: u8) -> Option<Self> {
@@ -449,22 +459,13 @@ pub unsafe fn map_cap(device: &BusDevice, cap: &VirtioCap) -> Result<VirtioRegio
 
 // ── Common Cfg register offsets ─────────────────────────────────────
 
-pub const CC_DEVICE_FEATURE_SELECT: u64 = 0x00;
-pub const CC_DEVICE_FEATURE: u64 = 0x04;
-pub const CC_DRIVER_FEATURE_SELECT: u64 = 0x08;
-pub const CC_DRIVER_FEATURE: u64 = 0x0C;
-pub const CC_MSIX_CONFIG: u64 = 0x10;
-pub const CC_NUM_QUEUES: u64 = 0x12;
-pub const CC_DEVICE_STATUS: u64 = 0x14;
-pub const CC_CONFIG_GENERATION: u64 = 0x15;
-pub const CC_QUEUE_SELECT: u64 = 0x16;
-pub const CC_QUEUE_SIZE: u64 = 0x18;
-pub const CC_QUEUE_MSIX_VECTOR: u64 = 0x1A;
-pub const CC_QUEUE_ENABLE: u64 = 0x1C;
-pub const CC_QUEUE_NOTIFY_OFF: u64 = 0x1E;
-pub const CC_QUEUE_DESC: u64 = 0x20;
-pub const CC_QUEUE_DRIVER: u64 = 0x28;
-pub const CC_QUEUE_DEVICE: u64 = 0x30;
+// Shared with `virtio_blk.ko` (`narf-drivers-virtio-blk`).
+pub use narf_drivers_virtio_blk::defs::{
+    CC_CONFIG_GENERATION, CC_DEVICE_FEATURE, CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS,
+    CC_DRIVER_FEATURE, CC_DRIVER_FEATURE_SELECT, CC_MSIX_CONFIG, CC_NUM_QUEUES, CC_QUEUE_DESC,
+    CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE, CC_QUEUE_MSIX_VECTOR, CC_QUEUE_NOTIFY_OFF,
+    CC_QUEUE_SELECT, CC_QUEUE_SIZE,
+};
 
 // ── MSI-X enablement (shared across virtio-PCI drivers) ────────────
 

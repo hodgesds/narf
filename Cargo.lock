@@ -2773,6 +2773,7 @@ dependencies = [
  "narf-drivers-leds",
  "narf-drivers-net-core",
  "narf-drivers-sound",
+ "narf-drivers-virtio-blk",
  "narf-filesystem",
  "narf-graphics",
  "narf-init",
@@ -2786,6 +2787,13 @@ dependencies = [
  "narf-net",
  "narf-scheduler",
  "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-virtio-blk"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
 ]
 
 [[package]]

@@ -416,7 +416,10 @@ The module never sees the caller's buffer. `drivers/nvme` (`module_probe.rs`)
 is the PCI worked example, a polled NVMe host; `drivers/usb/storage` is the
 USB one, BOT over bulk requests waited with `narf_usb_wait` (callback-less
 requests only; it polls the transfer inline, so a synchronous request
-callback never depends on another task running). The platform exports
+callback never depends on another task running). `drivers/virtio/blk`
+(`virtio_blk.ko`) is a second PCI example: one polled split virtqueue in
+module-owned DMA, with the virtio capabilities found through
+`narf_pci_config_read32`. The platform exports
 (`narf_register_acpi_driver`, `narf_aml_evaluate_method`, `narf_acpi_*`,
 `narf_led_*`) require `PlatformDriver` and let a module behave like an
 ACPI platform driver: register one driver per module against a HID list,
