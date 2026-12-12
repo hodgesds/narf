@@ -492,8 +492,12 @@ impl Bind {
         // valid operation that this VM does not implement. CPU_ADDR_MIRROR
         // and MADVISE_AUTORESET exist only where a mirror can: a fault-mode
         // VM of a USM device under narf.intel.svm=1 (vm_bind_ioctl_check_args
-        // refuses a mirror without xe_vm_in_fault_mode or GPUSVM). DECOMPRESS
-        // stays refused.
+        // refuses a mirror without xe_vm_in_fault_mode or GPUSVM).
+        // Bits 0..=4 are READONLY/IMMEDIATE/NULL/DUMPABLE/CHECK_PXP;
+        // CHECK_PXP's owner is the protected-object validation in
+        // intel_gpu_xe.rs. DRM_XE_VM_BIND_FLAG_DECOMPRESS is BIT(7),
+        // outside this mask, so it stays refused: no decompression owner
+        // runs before the bind publishes.
         let svm_flags = svm::BIND_FLAG_CPU_ADDR_MIRROR | svm::BIND_FLAG_MADVISE_AUTORESET;
         let supported = if vm.svm.is_some() {
             0x1f | svm_flags
@@ -981,5 +985,49 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_xe",
         smoke_xe_vm_interval_split_replace_and_atomic_failure
+    );
+
+    /// DRM_XE_VM_BIND_FLAG_DECOMPRESS (BIT(7)) is refused on every op:
+    /// no decompression owner runs before the bind publishes, so the
+    /// flag must never be silently ignored. BIT(4) is CHECK_PXP, whose
+    /// owner validates protected objects in intel_gpu_xe.rs, so a MAP
+    /// carrying it parses (issue #3484).
+    fn smoke_xe_vm_bind_decompress_flag_refused() -> TestResult {
+        let gem = GemState::new();
+        let mut handle = 0;
+        gem.create(4096, |h, _| {
+            handle = h;
+            Ok(())
+        })
+        .unwrap();
+        let vm = Vm::new(false, false, false).unwrap();
+        let platform = GtPlatform::Battlemage;
+        let wire = |op: u32, flags: u32| {
+            let mut wire = [0u8; 80];
+            wire[8..12].copy_from_slice(&handle.to_le_bytes());
+            wire[12..14].copy_from_slice(&2u16.to_le_bytes());
+            wire[24..32].copy_from_slice(&4096u64.to_le_bytes());
+            wire[32..40].copy_from_slice(&0x10000u64.to_le_bytes());
+            wire[40..44].copy_from_slice(&op.to_le_bytes());
+            wire[44..48].copy_from_slice(&flags.to_le_bytes());
+            wire
+        };
+        // MAP without flags binds, and with CHECK_PXP (BIT(4)) it still
+        // parses; with DECOMPRESS (BIT(7)) it is EINVAL, as are UNMAP
+        // and MAP_USERPTR carrying it.
+        assert!(Bind::read(&wire(0, 0), &vm, &gem, platform).is_ok());
+        assert!(Bind::read(&wire(0, 1 << 4), &vm, &gem, platform).is_ok());
+        for op in [0, 1, 2] {
+            assert_eq!(
+                Bind::read(&wire(op, 1 << 7), &vm, &gem, platform).map(|_| ()),
+                Err(FsError::InvalidData),
+                "op {op} with DECOMPRESS"
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_xe",
+        smoke_xe_vm_bind_decompress_flag_refused
     );
 }
