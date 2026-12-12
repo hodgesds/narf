@@ -41,8 +41,16 @@
 //! / noirq phase stops at that device and resumes the devices it already did
 //! (`dpm_suspend_late`'s `dpm_resume_early`, `dpm_suspend_noirq`'s
 //! `dpm_resume_noirq`), as `PMSG_RECOVER` for a freeze (`resume_event`).
-//! Every resume fan-out ends with every registered device's `complete`
-//! (`dpm_complete`). A wakeup pending before a device's `suspend` or
+//! Every resume fan-out ends with the `complete` of every device the
+//! transition prepared (`dpm_complete`). Before the suspend pass,
+//! `dpm_prepare` runs each device's `prepare`, parents first: a device
+//! that asks for direct-complete, is runtime-suspended and may not wake
+//! the system is left runtime-suspended across a sleep transition —
+//! its suspend, late, noirq and matching resume callbacks are skipped
+//! and only its `complete` runs, as Linux's `power.direct_complete`
+//! does. A device that does not direct-complete clears the flag on its
+//! superiors, so a bridge never skips while a child suspends. A wakeup
+//! pending before a device's `suspend` or
 //! `suspend_late` stops the pass there too (`device_suspend`'s and
 //! `device_suspend_late`'s `pm_wakeup_pending()`, `-EBUSY`), with no device at
 //! fault ([`FanoutReport::wakeup_pending`]).
@@ -102,6 +110,32 @@ pub type PmFn = fn() -> Result<(), DeviceSuspendError>;
 /// Handlers run on the boot CPU with interrupts gated — they MUST
 /// NOT schedule, sleep on the scheduler, or call back into power.
 pub trait DevicePmOps: Send + Sync {
+    /// `.prepare` (`dpm_prepare`): run parents first, before any
+    /// `suspend`. `Ok(true)` asks the core for direct-complete — leave
+    /// this device runtime-suspended across the sleep transition,
+    /// skipping its suspend and resume callbacks and running only
+    /// `complete`, which then owns re-enabling runtime PM or requesting
+    /// a runtime resume as Linux's `.complete` does. The core grants it
+    /// only on a sleep transition (never freeze or hibernation), only
+    /// while [`runtime_suspended`](Self::runtime_suspended) holds, and
+    /// never for a device that [`may_wakeup`](Self::may_wakeup), whose
+    /// wake configuration must not be left at its runtime setting. A
+    /// failure stops the transition before any device suspends; the
+    /// devices already prepared still get their `complete`.
+    fn prepare(&self) -> Result<bool, DevicePmError> {
+        Ok(false)
+    }
+    /// `pm_runtime_suspended(dev)`: the direct-complete gate the core
+    /// checks itself, as `device_prepare` does.
+    fn runtime_suspended(&self) -> bool {
+        false
+    }
+    /// `device_may_wakeup(dev)`: a wakeup-enabled device never
+    /// direct-completes, so its system-sleep wake configuration is
+    /// always programmed by its suspend callbacks.
+    fn may_wakeup(&self) -> bool {
+        false
+    }
     /// Quiesce the device. Called in reverse-registration order
     /// during S3 entry. A failure stops the pass at this device
     /// (`dpm_suspend`) and the device is not resumed afterwards, so a
@@ -181,10 +215,10 @@ pub trait DevicePmOps: Send + Sync {
         self.resume_early()
     }
     /// `.complete` (`dpm_complete` -> `device_complete`): the end of every
-    /// transition, after its resume pass, for every registered device
-    /// whether or not its suspend ran or succeeded, in reverse registration
-    /// order. It cannot fail. NARF has no `.prepare` phase, so every
-    /// registered device counts as prepared.
+    /// transition, after its resume pass, for every device the
+    /// transition prepared — direct-complete devices included, devices
+    /// after a failing `prepare` excluded — in reverse registration
+    /// order. It cannot fail.
     fn complete(&self) {}
 }
 /// The hibernation callbacks of a function-pointer registration
@@ -250,6 +284,10 @@ const HIBERNATE: Transition = Transition {
 const LATE: u8 = 1 << 0;
 const NOIRQ: u8 = 1 << 1;
 const SUSPENDED: u8 = 1 << 2;
+/// `dpm_prepared_list` membership: `prepare` ran and succeeded.
+const PREPARED: u8 = 1 << 3;
+/// `power.direct_complete`: left runtime-suspended across the sleep.
+const DIRECT: u8 = 1 << 4;
 
 /// Error variants returned from a `DevicePmOps` callback. Alias
 /// of [`DeviceSuspendError`] kept distinct so trait impls don't
@@ -332,6 +370,20 @@ impl DevicePmEntry {
         if let Some(ops) = self.ops.as_ref() {
             ops.complete();
         }
+    }
+    /// `device_prepare`: a fn-pointer registration has no `.prepare`
+    /// and never direct-completes.
+    fn prepare(&self) -> Result<bool, DeviceSuspendError> {
+        match self.ops.as_ref() {
+            Some(ops) => ops.prepare(),
+            None => Ok(false),
+        }
+    }
+    fn runtime_suspended(&self) -> bool {
+        self.ops.as_ref().is_some_and(|ops| ops.runtime_suspended())
+    }
+    fn may_wakeup(&self) -> bool {
+        self.ops.as_ref().is_some_and(|ops| ops.may_wakeup())
     }
     fn flags(&self) -> u8 {
         self.phases.load(core::sync::atomic::Ordering::Acquire)
@@ -698,6 +750,52 @@ fn wakeup_pending(report: &mut FanoutReport, bit: u8) -> bool {
     true
 }
 
+/// `dpm_prepare`: every device's `prepare`, parents and suppliers
+/// first (the `dpm_list` order [`dpm_async::build`] computes), stopping
+/// at the first failure — the devices after it are not prepared and get
+/// no `complete`. A successful prepare marks the device prepared; the
+/// direct-complete request is granted only on a sleep transition for a
+/// runtime-suspended device that may not wake the system, and a device
+/// that does not direct-complete clears the flag on its superiors
+/// (`dpm_clear_superiors_direct_complete`), so a bridge never skips
+/// while a child suspends. `false` when a prepare failed.
+fn prepare_transition(snap: &[DevicePmEntry], t: Transition, report: &mut FanoutReport) -> bool {
+    let graph = dpm_async::build(snap);
+    let sleep = t.suspend[0] == Phase::Suspend;
+    for (i, entry) in graph.entries.iter().enumerate() {
+        match entry.prepare() {
+            Ok(requested) => {
+                entry.set(PREPARED, true);
+                let direct = sleep && requested && entry.runtime_suspended() && !entry.may_wakeup();
+                entry.set(DIRECT, direct);
+                if !direct {
+                    for &j in &graph.superiors[i] {
+                        graph.entries[j].set(DIRECT, false);
+                    }
+                }
+            }
+            Err(result) => {
+                note(report, entry, Err(result));
+                crate::suspend_stats::dpm_save_failed_dev(&entry.name);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `dpm_complete`: the `complete` of every prepared device, children
+/// first, clearing the prepared and direct-complete flags so a second
+/// resume pass completes nothing.
+fn complete_prepared(snap: &[DevicePmEntry]) {
+    for entry in snap.iter().rev() {
+        if entry.flags() & PREPARED != 0 {
+            entry.complete();
+            entry.set(PREPARED | DIRECT, false);
+        }
+    }
+}
+
 fn suspend_transition(t: Transition) -> FanoutReport {
     if crate::pm_sync::pm_async_enabled() != 0 {
         if let Some(report) = dpm_async::suspend_transition(t) {
@@ -713,7 +811,11 @@ fn suspend_transition(t: Transition) -> FanoutReport {
     // A stale flag from an earlier transition that was never resumed is
     // cleared: every device starts this one from dpm_list.
     for entry in snap.iter() {
-        entry.set(SUSPENDED | LATE | NOIRQ, false);
+        entry.set(SUSPENDED | LATE | NOIRQ | PREPARED | DIRECT, false);
+    }
+    // dpm_prepare, parents first; a failure suspends nothing.
+    if !prepare_transition(&snap, t, &mut report) {
+        return report;
     }
     // dpm_suspend: children first (dpm_prepared_list.prev), stopping at the
     // first failure; the failing device is the report's last outcome
@@ -721,6 +823,11 @@ fn suspend_transition(t: Transition) -> FanoutReport {
     // power.is_suspended, so dpm_resume never resumes the failing one, nor
     // the devices after it, whose callbacks never ran.
     for entry in snap.iter().rev() {
+        // power.direct_complete: left runtime-suspended, no callbacks
+        // until complete.
+        if entry.flags() & DIRECT != 0 {
+            continue;
+        }
         if wakeup_pending(&mut report, SUSPENDED) {
             return report;
         }
@@ -795,10 +902,8 @@ fn resume_transition(t: Transition) -> FanoutReport {
     // dpm_resume: the devices whose suspend succeeded (device_resume's
     // power.is_suspended), parents first.
     resume_flagged(&snap, t.resume[2], SUSPENDED, &mut report);
-    // dpm_complete: every device, children first (dpm_prepared_list.prev).
-    for entry in snap.iter().rev() {
-        entry.complete();
-    }
+    // dpm_complete: every prepared device, children first.
+    complete_prepared(&snap);
     report
 }
 
@@ -816,7 +921,8 @@ pub fn hibernate_is_recovering() -> bool {
 /// `resume_noirq` (of the devices whose `suspend_noirq` ran), then every
 /// `resume_early` (whose `suspend_late` ran), then every `resume` (whose
 /// `suspend` ran and succeeded), each in **forward** registration order,
-/// then every device's `complete` in reverse order (`dpm_complete`).
+/// then every prepared device's `complete` in reverse order
+/// (`dpm_complete`). A direct-complete device runs only its `complete`.
 pub fn resume_all_devices() -> FanoutReport {
     resume_transition(SLEEP)
 }
@@ -976,8 +1082,8 @@ narf_kernel_test::kernel_test_in!("power", smoke_device_pm_phases_run_across_all
 /// devices after it are never called, `dpm_suspend_late` /
 /// `dpm_suspend_noirq` do not run, and `dpm_resume` resumes only the devices
 /// whose suspend succeeded (`device_resume`'s `power.is_suspended`), never
-/// the failing one; `dpm_complete` then reaches every device, children
-/// first. The same holds for the hibernation freeze / thaw and poweroff /
+/// the failing one; `dpm_complete` then reaches every prepared device,
+/// children first. The same holds for the hibernation freeze / thaw and poweroff /
 /// restore passes.
 fn smoke_device_pm_suspend_stops_at_first_failure() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
@@ -1087,9 +1193,11 @@ fn smoke_device_pm_suspend_stops_at_first_failure() -> narf_kernel_test::TestRes
         if core::mem::take(&mut *log.lock()) != expect {
             return TestResult::Fail("resume the suspended device, then complete every device");
         }
-        // Nothing is left suspended: another resume pass only completes.
+        // Nothing is left suspended or prepared: another resume pass
+        // runs no callback at all (dpm_complete reached the prepared
+        // devices once).
         let _ = resume();
-        if core::mem::take(&mut *log.lock()) != completes {
+        if !core::mem::take(&mut *log.lock()).is_empty() {
             return TestResult::Fail("a second resume pass must find nothing suspended");
         }
     }
@@ -1208,3 +1316,179 @@ narf_kernel_test::kernel_test_in!(
     "power",
     smoke_device_pm_unregister_drops_outside_registry_lock
 );
+
+/// Linux `dpm_prepare` / `power.direct_complete`: a runtime-suspended
+/// device that asks in `prepare` and may not wake the system runs no
+/// suspend or resume callback across sleep, only `complete`; an active
+/// device asking, and a wakeup-enabled device asking, suspend normally;
+/// a child that suspends clears its superior's direct-complete, so the
+/// bridge suspends too. Freeze never direct-completes. A failing
+/// `prepare` suspends nothing, prepares nothing after it, and only the
+/// devices prepared before it complete.
+fn smoke_device_pm_prepare_direct_complete() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    type Log = Arc<IrqSafeSpinLock<Vec<(&'static str, &'static str)>>>;
+    struct Dev {
+        name: &'static str,
+        log: Log,
+        direct: bool,
+        runtime_suspended: bool,
+        may_wakeup: bool,
+        fail_prepare: bool,
+    }
+    impl Dev {
+        fn note(&self, phase: &'static str) -> Result<(), DevicePmError> {
+            self.log.lock().push((self.name, phase));
+            Ok(())
+        }
+    }
+    impl DevicePmOps for Dev {
+        fn prepare(&self) -> Result<bool, DevicePmError> {
+            self.note("prepare")?;
+            if self.fail_prepare {
+                return Err(DevicePmError::Busy);
+            }
+            Ok(self.direct)
+        }
+        fn runtime_suspended(&self) -> bool {
+            self.runtime_suspended
+        }
+        fn may_wakeup(&self) -> bool {
+            self.may_wakeup
+        }
+        fn suspend(&self) -> Result<(), DevicePmError> {
+            self.note("suspend")
+        }
+        fn resume(&self) -> Result<(), DevicePmError> {
+            self.note("resume")
+        }
+        fn suspend_late(&self) -> Result<(), DevicePmError> {
+            self.note("suspend_late")
+        }
+        fn suspend_noirq(&self) -> Result<(), DevicePmError> {
+            self.note("suspend_noirq")
+        }
+        fn resume_noirq(&self) -> Result<(), DevicePmError> {
+            self.note("resume_noirq")
+        }
+        fn resume_early(&self) -> Result<(), DevicePmError> {
+            self.note("resume_early")
+        }
+        fn complete(&self) {
+            let _ = self.note("complete");
+        }
+    }
+    let _isolated = __test_isolate_registry();
+    let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+    let dev = |name, direct, runtime_suspended, may_wakeup| {
+        Arc::new(Dev {
+            name,
+            log: log.clone(),
+            direct,
+            runtime_suspended,
+            may_wakeup,
+            fail_prepare: false,
+        })
+    };
+    // bridge and gpu could both direct-complete; active asks while not
+    // runtime-suspended; wake asks while wakeup-enabled. Registration
+    // order is parents first; gpu's parent is bridge.
+    register_device_pm_ops("bridge", dev("bridge", true, true, false));
+    register_device_pm_ops("gpu", dev("gpu", true, true, false));
+    register_device_pm_ops("active", dev("active", true, false, false));
+    register_device_pm_ops("wake", dev("wake", true, true, true));
+    if !set_device_pm_parent("gpu", "bridge") {
+        return TestResult::Fail("gpu parent registration missing");
+    }
+    if !suspend_all_devices().ok()
+        || core::mem::take(&mut *log.lock())
+            != [
+                ("bridge", "prepare"),
+                ("gpu", "prepare"),
+                ("active", "prepare"),
+                ("wake", "prepare"),
+                ("wake", "suspend"),
+                ("active", "suspend"),
+                ("wake", "suspend_late"),
+                ("active", "suspend_late"),
+                ("wake", "suspend_noirq"),
+                ("active", "suspend_noirq"),
+            ]
+    {
+        return TestResult::Fail("direct-complete devices must skip every suspend phase");
+    }
+    if !resume_all_devices().ok()
+        || core::mem::take(&mut *log.lock())
+            != [
+                ("active", "resume_noirq"),
+                ("wake", "resume_noirq"),
+                ("active", "resume_early"),
+                ("wake", "resume_early"),
+                ("active", "resume"),
+                ("wake", "resume"),
+                ("wake", "complete"),
+                ("active", "complete"),
+                ("gpu", "complete"),
+                ("bridge", "complete"),
+            ]
+    {
+        return TestResult::Fail("direct-complete devices must run only complete");
+    }
+    // A child that suspends clears its superior: gpu stops asking, so
+    // bridge suspends and resumes with it.
+    register_device_pm_ops("gpu", dev("gpu", false, true, false));
+    if !set_device_pm_parent("gpu", "bridge") || !suspend_all_devices().ok() {
+        return TestResult::Fail("superior-clearing suspend failed");
+    }
+    let suspended = core::mem::take(&mut *log.lock());
+    if !suspended.contains(&("bridge", "suspend")) || !suspended.contains(&("gpu", "suspend")) {
+        return TestResult::Fail("a suspending child must clear its superior's direct-complete");
+    }
+    if !resume_all_devices().ok() {
+        return TestResult::Fail("superior-clearing resume failed");
+    }
+    let _ = core::mem::take(&mut *log.lock());
+    // Freeze is not a sleep transition: nothing direct-completes, every
+    // device freezes (freeze defaults to suspend here) and thaws.
+    register_device_pm_ops("gpu", dev("gpu", true, true, false));
+    if !set_device_pm_parent("gpu", "bridge") || !freeze_all_devices().ok() {
+        return TestResult::Fail("freeze failed");
+    }
+    let frozen = core::mem::take(&mut *log.lock());
+    for name in ["bridge", "gpu", "active", "wake"] {
+        if !frozen.contains(&(name, "suspend")) {
+            return TestResult::Fail("freeze must not direct-complete any device");
+        }
+    }
+    if !thaw_all_devices().ok() {
+        return TestResult::Fail("thaw failed");
+    }
+    let _ = core::mem::take(&mut *log.lock());
+    // A failing prepare: nothing suspends, nothing after it prepares,
+    // and only the device prepared before it completes.
+    let _isolated = __test_isolate_registry();
+    register_device_pm_ops("ok", dev("ok", false, false, false));
+    register_device_pm_ops(
+        "failing",
+        Arc::new(Dev {
+            name: "failing",
+            log: log.clone(),
+            direct: false,
+            runtime_suspended: false,
+            may_wakeup: false,
+            fail_prepare: true,
+        }),
+    );
+    register_device_pm_ops("later", dev("later", false, false, false));
+    let report = suspend_all_devices();
+    if report.failure_count != 1
+        || core::mem::take(&mut *log.lock()) != [("ok", "prepare"), ("failing", "prepare")]
+    {
+        return TestResult::Fail("a failing prepare must stop dpm_prepare");
+    }
+    if !resume_all_devices().ok() || core::mem::take(&mut *log.lock()) != [("ok", "complete")] {
+        return TestResult::Fail("only devices prepared before the failure complete");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("power", smoke_device_pm_prepare_direct_complete);

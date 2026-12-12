@@ -1271,6 +1271,21 @@ type PmResult = Result<(), DevicePmError>;
 /// has no `freeze_late`, `thaw_early` or `restore_early`, so those phases
 /// call nothing, the driver's included.
 impl DevicePmOps for PciSystemPm {
+    /// `pci_pm_prepare`'s generic half (`pm_generic_prepare`): the
+    /// driver's `.prepare` decides direct-complete; the core then
+    /// applies its runtime-suspended and may-wakeup gates below.
+    fn prepare(&self) -> Result<bool, DevicePmError> {
+        self.driver.prepare()
+    }
+    /// `pm_runtime_suspended(&dev->dev)`, as the runtime-PM owner
+    /// linked by `runtime_pm_pci::link_pci_dev_pm` reports it.
+    fn runtime_suspended(&self) -> bool {
+        self.pci.pm_runtime_suspended()
+    }
+    /// `device_may_wakeup(&dev->dev)`.
+    fn may_wakeup(&self) -> bool {
+        self.pci.device_may_wakeup()
+    }
     /// `pci_pm_suspend`: `skip_bus_pm` cleared, `state_saved` cleared (the
     /// device is runtime-resumed first in Linux), then the driver's
     /// `.suspend`.

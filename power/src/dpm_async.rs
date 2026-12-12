@@ -53,9 +53,9 @@ use narf_bus::{BusAddr, BusDevice};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    device_async_suspend_enabled, hibernate_is_recovering, note, set_hibernate_recovering,
-    stat_step, DevicePmEntry, DeviceSuspendError, FanoutReport, Phase, Transition, LATE, NOIRQ,
-    REGISTRY, SUSPENDED,
+    complete_prepared, device_async_suspend_enabled, hibernate_is_recovering, note,
+    prepare_transition, set_hibernate_recovering, stat_step, DevicePmEntry, DeviceSuspendError,
+    FanoutReport, Phase, Transition, DIRECT, LATE, NOIRQ, PREPARED, REGISTRY, SUSPENDED,
 };
 
 /// Most helper tasks one phase starts.
@@ -477,7 +477,8 @@ fn phase(
         .iter()
         .map(|e| {
             if suspend {
-                needs == 0 || e.flags() & needs != 0
+                // power.direct_complete: no suspend callbacks at all.
+                e.flags() & DIRECT == 0 && (needs == 0 || e.flags() & needs != 0)
             } else {
                 e.flags() & bit != 0
             }
@@ -524,7 +525,11 @@ pub(super) fn suspend_transition(t: Transition) -> Option<FanoutReport> {
         wakeup_pending: false,
     };
     for entry in &graph.entries {
-        entry.set(SUSPENDED | LATE | NOIRQ, false);
+        entry.set(SUSPENDED | LATE | NOIRQ | PREPARED | DIRECT, false);
+    }
+    // dpm_prepare, in order, before the async phases.
+    if !prepare_transition(&graph.entries, t, &mut report) {
+        return Some(report);
     }
     // dpm_suspend.
     if !phase(&graph, t.suspend[0], SUSPENDED, true, 0, true, &mut report) {
@@ -581,8 +586,6 @@ pub(super) fn resume_transition(t: Transition) -> Option<FanoutReport> {
     narf_bus::wakeup::device_wakeup_disarm_wake_irqs();
     resume_phase(&graph, t.resume[1], LATE, &mut report);
     resume_phase(&graph, t.resume[2], SUSPENDED, &mut report);
-    for entry in snap.iter().rev() {
-        entry.complete();
-    }
+    complete_prepared(&snap);
     Some(report)
 }

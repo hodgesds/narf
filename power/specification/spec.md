@@ -848,7 +848,10 @@ pub trait DevicePmOps: Send + Sync {
     fn freeze_noirq / poweroff_noirq { self.suspend_noirq() }
     fn thaw_noirq / restore_noirq { self.resume_noirq() }
     fn thaw_early / restore_early { self.resume_early() }
-    fn complete(&self) {}                // dpm_complete, every transition's end
+    fn prepare(&self) -> Result<bool, DevicePmError> { Ok(false) }  // dpm_prepare; true asks direct-complete
+    fn runtime_suspended(&self) -> bool { false }   // pm_runtime_suspended gate
+    fn may_wakeup(&self) -> bool { false }          // device_may_wakeup gate
+    fn complete(&self) {}                // dpm_complete, prepared devices only
 }
 pub struct HibernationFns { pub freeze: PmFn, pub thaw: PmFn, pub poweroff: PmFn, pub restore: PmFn }
 pub fn register_device_pm(name: &str, suspend: PmFn, resume: PmFn);
@@ -875,12 +878,26 @@ poweroff run the suspend, thaw and restore the resume. A
 `register_device_pm_hibernation` set replaces them; amdgpu's thaw, for
 one, resumes only while recovering.
 
-Each fan-out is Linux's three phases over every registered device: suspend
-side `dpm_suspend` (normal callback, reverse registration order), then
-`dpm_suspend_late`, then `dpm_suspend_noirq`; resume side `dpm_resume_noirq`,
-`dpm_resume_early`, then `dpm_resume` (forward), then `dpm_complete`: every
-registered device's `complete`, in reverse order, whatever its suspend did
-(no `prepare` phase exists, so every registered device counts as prepared).
+Each fan-out starts with `dpm_prepare`: every device's `prepare`, parents
+and suppliers first, stopping at the first failure (nothing suspends, the
+devices after it are not prepared). A device whose `prepare` asks for
+direct-complete is left runtime-suspended across a sleep transition —
+never freeze or hibernation — when it is runtime-suspended and may not
+wake the system (`power.direct_complete`): its suspend, late, noirq and
+matching resume callbacks are skipped and only its `complete` runs, which
+owns re-enabling runtime PM or requesting a runtime resume. A device that
+does not direct-complete clears the flag on its superiors, so a bridge
+never skips while a child suspends. `PciSystemPm` forwards the driver's
+`prepare` (`pm_generic_prepare`) and answers the two gates from
+`pm_runtime_suspended` / `device_may_wakeup`; no vendor driver opts in
+yet. Not modelled: `DPM_FLAG_NEVER_SKIP` / `SMART_PREPARE` /
+`SMART_SUSPEND`, `no_pm_callbacks`, and wakeup-path propagation beyond
+the may-wakeup gate. Then Linux's three phases over every registered
+device: suspend side `dpm_suspend` (normal callback, reverse registration
+order), then `dpm_suspend_late`, then `dpm_suspend_noirq`; resume side
+`dpm_resume_noirq`, `dpm_resume_early`, then `dpm_resume` (forward), then
+`dpm_complete`: every prepared device's `complete`, in reverse order,
+whatever its suspend did.
 As in `drivers/base/power/main.c`, a failing normal callback stops its pass
 at that device (`dpm_suspend`): the devices after it are not called, the
 late and noirq passes are skipped, and the failing device is the report's
@@ -2400,9 +2417,10 @@ secondary..subordinate buses D3cold (`__pci_bus_set_current_state`). A D3hot
 exit without No_Soft_Reset runs `pci_dev_wait(PCIE_RESET_READY_POLL_MS)`
 (Command register until not all-ones, 1/2/4… ms, `-ENOTTY`; failure leaves
 the function D3cold and `pci_power_up` `-EIO`); `PciSleepIo::read_command`
-defaults to ready. Not modelled: direct-complete / smart-suspend (no
-prepare phase in `device_pm`; `complete` forwards to the driver's alone),
-PTM, RRS Software Visibility and
+defaults to ready. Direct-complete is the `device_pm` prepare phase
+above; `PciSystemPm::complete` still forwards to the driver's alone (no
+`pci_dev_complete_resume`). Not modelled: smart-suspend, PTM, RRS
+Software Visibility and
 link retraining in `pci_dev_wait`, the poll list's bridge check,
 `pci_restore_bars`, and the PCIe parts of `pci_save_state`.
 
