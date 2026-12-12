@@ -1464,3 +1464,35 @@ kernel_test_in!(
     "drivers/gpu/gfx11-submit",
     gfx11_workload_hint_is_navi31_only_and_rolls_back_without_smu
 );
+
+/// The idle watch re-arms while a GFX job is queued or running, so a
+/// job outliving the idle timeout keeps the FULLSCREEN_3D mask; a
+/// compute job never holds the GFX profile, and once the GFX job
+/// leaves the ledger the watch may clear.
+fn gfx11_workload_idle_watch_rearms_while_gfx_job_pending() -> TestResult {
+    let backend = Arc::new(FixtureBackend::new());
+    let submitter = Navi31Submitter::new(0x9d31_0903, config(Gfx11Die::Navi31), backend);
+    if submitter.gfx_job_pending() {
+        return TestResult::Fail("an idle submitter reported a pending GFX job");
+    }
+    let health = Arc::new(Health::default());
+    let compute = submitter.alloc_ticket(1);
+    submitter.jobs.lock().queued(compute, &health);
+    if submitter.gfx_job_pending() {
+        return TestResult::Fail("a compute job held the GFX workload profile");
+    }
+    let gfx = submitter.alloc_ticket(0);
+    submitter.jobs.lock().queued(gfx, &health);
+    if !submitter.gfx_job_pending() {
+        return TestResult::Fail("a pending GFX job did not hold the workload profile");
+    }
+    submitter.jobs.lock().fail_queued(gfx, FsError::Canceled);
+    if submitter.gfx_job_pending() {
+        return TestResult::Fail("the profile stayed held after the GFX job left");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx11-submit",
+    gfx11_workload_idle_watch_rearms_while_gfx_job_pending
+);

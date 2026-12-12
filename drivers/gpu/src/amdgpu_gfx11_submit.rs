@@ -1344,6 +1344,25 @@ impl Navi31Submitter {
             }
         }
     }
+    /// Whether a GFX job is still queued or running, after sampling
+    /// completions so a just-retired job does not hold the profile.
+    /// The idle watch re-arms while this holds (Linux
+    /// `amdgpu_gfx_profile_idle_work_handler` clears only with no GFX
+    /// fence still emitted), so a job running past the idle timeout
+    /// keeps the FULLSCREEN_3D mask instead of dropping it mid-job.
+    /// A terminal ledger answers `false`: its pending entries are
+    /// quarantined, never retiring, and the watch must still reach
+    /// the clear instead of re-arming forever.
+    fn gfx_job_pending(&self) -> bool {
+        if self.progress().is_none() {
+            return false;
+        }
+        self.jobs
+            .lock()
+            .pending
+            .iter()
+            .any(|(ticket, _, _, _)| jobs_ring_id(*ticket) == 0)
+    }
     /// One bounded hang watcher for a published native queue lifetime.
     /// It observes normal writebacks first; a timeout wakes clients with
     /// errors but never supplies a physical-retirement receipt.
@@ -1886,8 +1905,10 @@ async fn send_workload_mask(mask: u32) -> Result<(), crate::amdgpu_smu_navi31::E
 }
 
 /// Linux `amdgpu_gfx_profile_idle_work_handler`: after
-/// `IDLE_TIMEOUT_MS` with no new GFX submission, clear the mask; a
-/// submission racing the clear re-sets it and the watch keeps running.
+/// `IDLE_TIMEOUT_MS` with no GFX job queued or running, clear the
+/// mask; while a GFX job is still pending the watch re-arms for
+/// another timeout, and a submission racing the clear re-sets the
+/// mask and the watch keeps running.
 /// A failed clear send retries after another timeout instead of
 /// dropping the period — the state machine still mirrors PMFW.
 /// Exits when the mask is clear or the submitter is gone (recovery).
@@ -1903,6 +1924,15 @@ async fn workload_idle_watch(epoch: u64) {
         let Some(submitter) = current().filter(|s| s.epoch == epoch) else {
             return;
         };
+        if submitter.gfx_job_pending() {
+            // A GFX fence is still emitted (or the job is queued
+            // behind its dependencies): Linux re-arms instead of
+            // clearing the profile under a running job. The state
+            // machine is untouched, so the generation check on the
+            // eventual clear still catches a submission that arrived
+            // meanwhile.
+            continue;
+        }
         let step = submitter.workload.lock().begin_clear();
         let generation = match step {
             ClearStep::Done => return,
