@@ -33,6 +33,24 @@ const LOG_BYTES: u32 = 0x115000; // state page + 16K crash + 64K events + 1M cap
 const POLICIES: u64 = 0x11dc;
 const SYSINFO: u64 = 0x123c;
 const WA_KLVS: u64 = 0x3000; // reserved ADS page, separate from register saves/private data
+/// `GUC_UM_QUEUE_SIZE` (`xe_guc_ads.c`): each UM hardware queue ring.
+const UM_QUEUE_BYTES: u32 = 0x1_0000;
+/// `GUC_UM_HW_QUEUE_MAX` (`xe_guc_fwif.h`): PAGE_FAULT,
+/// PAGE_FAULT_RESPONSE and ACCESS_COUNTER.
+const UM_QUEUES: u32 = 3;
+/// UM queue allocation in pages: the three 64 KiB rings rounded up to a
+/// power of two, as the iGPU ADS sizing rounds 192 KiB to 256 KiB, so
+/// one buddy block backs every `base_dpa`.
+const UM_PAGES: u32 = 64;
+/// `guc_ads.um_init_data` offset in the ADS (`xe_guc_fwif.h`, after
+/// `private_data` at 0x1094).
+const ADS_UM_INIT_DATA: u64 = 0x1098;
+/// Where `guc_um_init_params` sits in this ADS: past `guc_gt_system_info`
+/// (0x123c + 512 mapping + 64 masks + 64 generic = 0x14bc), clear of the
+/// register saves at 0x2000. Linux places it after `guc_engine_usage`,
+/// which this minimal ADS does not carry; the firmware reaches it only
+/// through `um_init_data`.
+const UM_INIT: u64 = 0x14c0;
 
 fn invalidate_guc_tlb(mmio: &impl MmioWindow, platform: GtPlatform) {
     crate::intel_gpu_ggtt_tlb::barrier(mmio);
@@ -303,6 +321,10 @@ struct Resources<A: BootAllocator> {
     /// GuC error-capture register lists (xe_guc_ads.c capture lists), in a
     /// separate GGTT allocation the ADS points at.
     capture: Option<A::Backing>,
+    /// UM fault queues (`xe_guc_ads.c` `guc_um_init_params` rings), in a
+    /// separate DMA-contiguous GGTT allocation the ADS points at, so an
+    /// ADS repopulate never zeroes a descriptor the GAM already wrote.
+    um_queues: Option<A::Backing>,
 }
 impl<A: BootAllocator> Resources<A> {
     fn free(mut self) {
@@ -311,6 +333,9 @@ impl<A: BootAllocator> Resources<A> {
         self.allocator.free(self.logs);
         if let Some(capture) = self.capture {
             self.allocator.free(capture);
+        }
+        if let Some(um_queues) = self.um_queues {
+            self.allocator.free(um_queues);
         }
         if let Some(huc) = self.huc {
             self.allocator.free(huc.backing);
@@ -377,6 +402,49 @@ impl<M: MmioWindow, A: BootAllocator> core::fmt::Debug for GuCBoot<M, A> {
             .field("platform", &self.platform)
             .field("state", &self.state)
             .finish_non_exhaustive()
+    }
+}
+
+/// The device-physical base of a UM queue backing, when its three rings
+/// are one DMA-contiguous run of host frames (`xe_bo_sg_is_contiguous`
+/// in `guc_ads_init`): the GAM writes fault descriptors through
+/// `base_dpa` without the GGTT, so a discontiguous backing must never
+/// be registered.
+fn um_dpa(backing: &impl GpuBacking) -> Option<u64> {
+    let base = backing.host_frame(0)?;
+    if base % u64::from(UM_QUEUE_BYTES) != 0 {
+        return None;
+    }
+    let ring_pages = UM_QUEUE_BYTES / PAGE;
+    (0..UM_QUEUES * ring_pages)
+        .all(|page| backing.host_frame(page) == Some(base + u64::from(page) * u64::from(PAGE)))
+        .then_some(base)
+}
+
+/// `guc_um_init_params` (`xe_guc_ads.c`): the page-response timeout is
+/// `GUC_PAGE_RES_TIMEOUT_US` (-1, wait forever), then one
+/// `guc_um_queue_params` per queue — `base_dpa`, `base_ggtt_address`,
+/// `size_in_bytes`, reserved zero — and `guc_ads.um_init_data` pointing
+/// at the params. Written only while the GuC is proven stopped.
+fn write_um_init(ads: &impl GpuBacking, ggtt: u32, dpa: u64) {
+    let base = ads.ggtt_offset();
+    ads.write32(ADS_UM_INIT_DATA, base + UM_INIT as u32);
+    // page_response_timeout_in_us: u64 -1, then rsvd[6].
+    ads.write32(UM_INIT, u32::MAX);
+    ads.write32(UM_INIT + 4, u32::MAX);
+    for offset in (8..32u64).step_by(4) {
+        ads.write32(UM_INIT + offset, 0);
+    }
+    for queue in 0..u64::from(UM_QUEUES) {
+        let params = UM_INIT + 32 + queue * 32;
+        let ring = queue * u64::from(UM_QUEUE_BYTES);
+        ads.write32(params, (dpa + ring) as u32);
+        ads.write32(params + 4, ((dpa + ring) >> 32) as u32);
+        ads.write32(params + 8, ggtt + ring as u32);
+        ads.write32(params + 12, UM_QUEUE_BYTES);
+        for offset in (16..32u64).step_by(4) {
+            ads.write32(params + offset, 0);
+        }
     }
 }
 
@@ -627,6 +695,7 @@ impl<M: MmioWindow, A: BootAllocator> GuCBoot<M, A> {
                 hwconfig: None,
                 huc,
                 capture: None,
+                um_queues: None,
             }),
             platform,
             role: GuCRole::Primary,
@@ -858,6 +927,7 @@ impl<M: MmioWindow, A: BootAllocator> GuCBoot<M, A> {
                 .into_iter()
                 .chain(r.huc.as_ref().map(|h| &h.backing))
                 .chain(r.hwconfig.as_ref().map(|h| &h.backing))
+                .chain(r.um_queues.as_ref())
                 .any(|old| {
                     u64::from(base)
                         < u64::from(old.ggtt_offset()) + u64::from(old.size_pages()) * 4096
@@ -876,6 +946,60 @@ impl<M: MmioWindow, A: BootAllocator> GuCBoot<M, A> {
         backing.zero_fill();
         r.capture = Some(backing);
         self.capture_lists = Some(lists);
+        Ok(())
+    }
+
+    /// Allocate the UM fault queues while the GuC runs, before the
+    /// submission reload, as `prepare_error_capture` does for the capture
+    /// lists: `guc_um_init_params` and `um_init_data` are written only
+    /// while the GuC is proven stopped (`poll`'s reload), as
+    /// `xe_guc_ads_populate`'s `guc_um_init_params`. Primary GuC of a
+    /// `has_usm` device only; idempotent once prepared. Without this the
+    /// firmware has nowhere to report a recoverable fault and SVM never
+    /// faults in hardware.
+    pub(crate) fn prepare_um_queues(&mut self) -> Result<(), BootError> {
+        if self.resources.um_queues.is_some() {
+            return Ok(());
+        }
+        if self.state != BootState::Ready
+            || self.role != GuCRole::Primary
+            || self.scheduling.is_some()
+            || !crate::intel_gpu_xe_vm::svm::has_usm(self.platform)
+        {
+            return Err(BootError::State);
+        }
+        self.awake()?;
+        let r = &mut *self.resources;
+        let backing = r
+            .allocator
+            .alloc_contiguous(UM_PAGES)
+            .map_err(BootError::Allocation)?;
+        let base = backing.ggtt_offset();
+        let checked = extent(&backing, UM_PAGES).and_then(|()| {
+            if um_dpa(&backing).is_none()
+                || [&r.image, &r.ads, &r.logs]
+                    .into_iter()
+                    .chain(r.huc.as_ref().map(|h| &h.backing))
+                    .chain(r.hwconfig.as_ref().map(|h| &h.backing))
+                    .chain(r.capture.as_ref())
+                    .any(|old| {
+                        u64::from(base)
+                            < u64::from(old.ggtt_offset()) + u64::from(old.size_pages()) * 4096
+                            && u64::from(old.ggtt_offset())
+                                < u64::from(base) + u64::from(UM_PAGES) * 4096
+                    })
+            {
+                Err(BootError::Address)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = checked {
+            r.allocator.free(backing);
+            return Err(error);
+        }
+        backing.zero_fill();
+        r.um_queues = Some(backing);
         Ok(())
     }
 
@@ -1163,6 +1287,9 @@ impl<M: MmioWindow, A: BootAllocator> GuCBoot<M, A> {
         if let Some(capture) = &r.capture {
             r.allocator.sync_for_device(capture)?;
         }
+        if let Some(um_queues) = &r.um_queues {
+            r.allocator.sync_for_device(um_queues)?;
+        }
         let mut params = [0u32; 14];
         params[0] = r.logs.ggtt_offset() | 0x3f5;
         if crate::intel_gpu_guc_log::stream::enabled() {
@@ -1346,6 +1473,7 @@ impl<M: MmioWindow, A: BootAllocator> GuCBoot<M, A> {
                             Some(&self.resources.logs),
                             self.resources.huc.as_ref().map(|h| &h.backing),
                             self.resources.capture.as_ref(),
+                            self.resources.um_queues.as_ref(),
                         ]
                         .map(|backing| {
                             backing.map(|backing| {
@@ -1461,6 +1589,16 @@ impl<M: MmioWindow, A: BootAllocator> GuCBoot<M, A> {
                                     1 << engine.physical_instance();
                             }
                             lists.write_ads(ads, backing, masks);
+                        }
+                        // guc_um_init_params, when the UM queues were
+                        // prepared: from here the firmware can report
+                        // recoverable faults for SVM to service.
+                        if let Some(backing) = &self.resources.um_queues {
+                            let Some(dpa) = um_dpa(backing) else {
+                                return Poll::Ready(Err(BootError::Address));
+                            };
+                            backing.zero_fill();
+                            write_um_init(ads, backing.ggtt_offset(), dpa);
                         }
                         self.state = BootState::Staged;
                         self.begin(now)?;
@@ -1945,6 +2083,10 @@ mod tests {
         fn coherent_for_device(&self) -> bool {
             self.coherent
         }
+        fn host_frame(&self, page: u32) -> Option<u64> {
+            // The model arena is one contiguous run from 0x2000_0000.
+            (page < self.size_pages()).then(|| u64::from(self.base) + u64::from(page) * 4096)
+        }
     }
     #[derive(Clone)]
     struct Arena(Rc<RefCell<Device>>);
@@ -1978,6 +2120,9 @@ mod tests {
                 coherent: device.coherent,
                 cpu_ready,
             })
+        }
+        fn alloc_contiguous(&mut self, pages: u32) -> Result<Backing, SubmitError> {
+            self.alloc(pages)
         }
         fn free(&mut self, backing: Backing) {
             let mut device = self.0.borrow_mut();
@@ -2292,6 +2437,45 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_gen12",
         smoke_gen12_media_ads_rejects_state_alias_before_any_header_write
+    );
+
+    fn smoke_um_init_params_wire_layout() -> TestResult {
+        // xe_guc_ads.c guc_um_init_params over a contiguous 256 KiB block:
+        // timeout -1, three 64 KiB queues at consecutive DPA/GGTT bases,
+        // um_init_data pointing at the params, reserved dwords zero.
+        let (_window, mut arena) = model();
+        let ads = arena.alloc(8).expect("ADS");
+        let queues = arena.alloc_contiguous(UM_PAGES).expect("UM queues");
+        let dpa = um_dpa(&queues).expect("contiguous model block");
+        assert_eq!(dpa, u64::from(queues.ggtt_offset()));
+        write_um_init(&ads, queues.ggtt_offset(), dpa);
+        assert_eq!(
+            ads.read32(ADS_UM_INIT_DATA),
+            ads.ggtt_offset() + UM_INIT as u32
+        );
+        assert_eq!(ads.read32(UM_INIT), u32::MAX);
+        assert_eq!(ads.read32(UM_INIT + 4), u32::MAX);
+        for queue in 0..u64::from(UM_QUEUES) {
+            let params = UM_INIT + 32 + queue * 32;
+            let ring = queue * u64::from(UM_QUEUE_BYTES);
+            assert_eq!(ads.read32(params), (dpa + ring) as u32);
+            assert_eq!(ads.read32(params + 4), ((dpa + ring) >> 32) as u32);
+            assert_eq!(ads.read32(params + 8), queues.ggtt_offset() + ring as u32);
+            assert_eq!(ads.read32(params + 12), UM_QUEUE_BYTES);
+            for offset in (16..32u64).step_by(4) {
+                assert_eq!(ads.read32(params + offset), 0);
+            }
+        }
+        // A backing too small for the three rings is not registrable.
+        assert_eq!(um_dpa(&ads), None);
+        arena.free(queues);
+        arena.free(ads);
+        assert_eq!(arena.live_allocations(), 0);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_guc_boot",
+        smoke_um_init_params_wire_layout
     );
 
     fn smoke_boot_workaround_wire_profiles() -> TestResult {

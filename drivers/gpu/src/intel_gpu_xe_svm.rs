@@ -30,9 +30,9 @@
 //!   collects through the creator's address space grabbed at VM creation
 //!   (`gpusvm->mm`, [`narf_filesystem::RemoteMm`]); the GT owner then writes
 //!   the result into the tables of the VM's running jobs, invalidates their
-//!   TLB and answers the GuC. The firmware delivers no fault yet: NARF
-//!   registers no UM queues (see `usm`). From the creator's own syscall,
-//!   `XeFile::service_page_fault` runs the same service, and EXEC refaults
+//!   TLB and answers the GuC. The firmware delivers faults through the
+//!   UM queues registered in the ADS (see `usm`). From the creator's own
+//!   syscall, `XeFile::service_page_fault` runs the same service, and EXEC refaults
 //!   invalidated ranges; from another process both are ENOSYS, as USERPTR
 //!   re-collection is. `DRM_XE_VM_BIND_OP_PREFETCH` over a mirror VMA
 //!   (`prefetch_ranges`) populates ranges ahead of any fault.
