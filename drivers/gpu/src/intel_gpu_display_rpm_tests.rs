@@ -84,7 +84,7 @@ impl RuntimePmOps for Owner {
                 lit: self.registry.lit(BAR),
                 ..Facts::default()
             });
-            if park_refusal(false, true, Ok(Profile::Display), None, display).is_some() {
+            if park_refusal(false, true, Ok(Profile::Display), display).is_some() {
                 self.refused.fetch_add(1, Ordering::Relaxed);
                 return Err(RpmError::Busy);
             }
@@ -329,41 +329,29 @@ fn smoke_display_rpm_park_admission_holds_and_system_memory_mappings() -> TestRe
     };
     assert_eq!(classify(all), Some(Hold::Kms));
     assert_eq!(classify(Facts::default()), None);
-    // An integrated function has no local memory: live CPU mappings of its
-    // system-memory objects are not an input and never refuse the park.
-    assert_eq!(park_refusal(false, true, display, None, None), None);
+    // Live CPU mappings of system-memory objects are not an input and
+    // never refuse the park; neither is allocated local memory, whose
+    // CPU mappings the park revokes and refaults across D3hot.
+    assert_eq!(park_refusal(false, true, display, None), None);
     assert_eq!(
-        park_refusal(false, true, display, None, Some(Hold::PipesLit(1))),
+        park_refusal(false, true, display, Some(Hold::PipesLit(1))),
         Some(ParkRefusal::Display(Hold::PipesLit(1)))
     );
-    // A discrete function refuses while local memory is allocated, and a
+    // A discrete function parks with local memory allocated, and a
     // display hold is no input there.
-    assert_eq!(
-        park_refusal(false, true, discrete, Some(4096), None),
-        Some(ParkRefusal::LocalMemory(4096))
-    );
-    assert_eq!(park_refusal(false, true, discrete, Some(0), None), None);
-    assert_eq!(
-        park_refusal(false, true, discrete, None, Some(Hold::Kms)),
-        None
-    );
+    assert_eq!(park_refusal(false, true, discrete, None), None);
+    assert_eq!(park_refusal(false, true, discrete, Some(Hold::Kms)), None);
     // System sleep, a non-running GT and a refused profile come first.
     assert_eq!(
-        park_refusal(true, true, display, None, None),
+        park_refusal(true, true, display, None),
         Some(ParkRefusal::SystemSuspend)
     );
     assert_eq!(
-        park_refusal(false, false, display, None, None),
+        park_refusal(false, false, display, None),
         Some(ParkRefusal::NotRunning)
     );
     assert_eq!(
-        park_refusal(
-            false,
-            true,
-            Err(ProfileRefusal::SmallBar),
-            Some(1),
-            Some(Hold::Kms)
-        ),
+        park_refusal(false, true, Err(ProfileRefusal::SmallBar), Some(Hold::Kms)),
         Some(ParkRefusal::Profile(ProfileRefusal::SmallBar))
     );
     TestResult::Pass
@@ -508,7 +496,6 @@ fn smoke_display_rpm_panel_off_parks_and_resume_keeps_the_panel_dark() -> TestRe
             false,
             true,
             Ok(Profile::Display),
-            None,
             classify(Facts {
                 lit: f.registry.lit(BAR),
                 ..Facts::default()

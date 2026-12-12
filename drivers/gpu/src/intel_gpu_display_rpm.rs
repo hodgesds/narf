@@ -186,7 +186,6 @@ pub(crate) fn hold(index: u32, bar: &narf_bus::MmioRegion) -> Option<Hold> {
 }
 
 /// Why a runtime park is refused.
-#[cfg_attr(not(any(test, feature = "kernel-test")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ParkRefusal {
     /// A system sleep owns the function.
@@ -195,21 +194,21 @@ pub(crate) enum ParkRefusal {
     NotRunning,
     /// The owner never allows runtime PM.
     Profile(ProfileRefusal),
-    /// Local-memory bytes are allocated: CPU BAR mappings of VRAM cannot be
-    /// revoked and refaulted here (see the module header for the API).
-    LocalMemory(u64),
     /// A display wakeref is held.
     Display(Hold),
 }
 
-/// The runtime-park admission. CPU mappings of system-memory objects are
-/// never an input: they stay valid across D3hot (`xe_bo.c`, module header).
-#[cfg_attr(not(any(test, feature = "kernel-test")), allow(dead_code))]
+/// The runtime-park admission, the one production park consults. Neither
+/// CPU mappings nor allocated local memory are inputs: system-memory
+/// mappings stay valid across D3hot (`xe_bo.c`, module header), and
+/// local memory is preserved by D3hot while its CPU mappings are
+/// revoked and refaulted (`xe_pm_runtime_suspend`'s vram_userfault
+/// release) — the park owner closes CPU access before stopping the GT
+/// and refuses there if the revocation cannot be taken.
 pub(crate) fn park_refusal(
     system_suspended: bool,
     running: bool,
     profile: Result<Profile, ProfileRefusal>,
-    local_used: Option<u64>,
     display: Option<Hold>,
 ) -> Option<ParkRefusal> {
     if system_suspended {
@@ -222,9 +221,6 @@ pub(crate) fn park_refusal(
         Ok(profile) => profile,
         Err(refusal) => return Some(ParkRefusal::Profile(refusal)),
     };
-    if let Some(used) = local_used.filter(|used| *used != 0) {
-        return Some(ParkRefusal::LocalMemory(used));
-    }
     if profile == Profile::Display {
         if let Some(hold) = display {
             return Some(ParkRefusal::Display(hold));

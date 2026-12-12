@@ -3841,10 +3841,13 @@ impl Owner {
             None
         };
         let local = self.pending.card.intel_vram_used();
-        if self.suspended.load(Ordering::Acquire)
-            || state.phase != Phase::Running
-            || !self.autosuspend_eligible()
-            || display.is_some()
+        if display_rpm::park_refusal(
+            self.suspended.load(Ordering::Acquire),
+            state.phase == Phase::Running,
+            self.profile,
+            display,
+        )
+        .is_some()
         {
             return Err(RpmError::Busy);
         }
