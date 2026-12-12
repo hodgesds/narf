@@ -329,10 +329,6 @@ impl ExecWire {
         request
     }
 
-    pub(crate) fn flags(&self) -> u64 {
-        u64_at(&self.request, 40)
-    }
-
     /// eb_lookup_vmas and the batch selection, after the fences.
     pub(crate) fn resolve(self, gem: &GemState) -> Result<ExecRequest, FsError> {
         let request = &self.request;
