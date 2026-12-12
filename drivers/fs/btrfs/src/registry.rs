@@ -17,7 +17,6 @@
 //! as some mount ([`BtrfsVolume`] view) of it does, and the next mount after
 //! the last one goes builds a fresh instance from disk.
 
-use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
@@ -28,6 +27,7 @@ use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::format;
+use crate::out_of_line::boxed;
 use crate::volume::{BtrfsVolume, Subvol, VolCore};
 
 /// One registered instance: its fsid and a non-owning reference.
@@ -93,10 +93,11 @@ pub async fn mount(
     read_only: bool,
 ) -> Result<Arc<BtrfsVolume<SyncBlock>>, FsError> {
     let what = alloc::format!("{subvol:?}");
-    // Boxed: a mount's sub-futures are large, and held inline they made this
-    // future and every frame that holds or polls it (`btrfs_factory`, the
-    // root and test mounts, `block_on`) tens of KiB deep.
-    let result = Box::pin(mount_inner(source, devices, subvol, read_only)).await;
+    // Boxed out of line: a mount's sub-futures are large, and held inline
+    // (or merely `Box::pin`ed, whose poll LLVM inlines into the caller)
+    // they made this future's poll frame 13,544 bytes, over the 8 KiB
+    // kernel stack-frame budget. See `crate::out_of_line`.
+    let result = boxed!(mount_inner(source, devices, subvol, read_only)).await;
     if let Err(error) = &result {
         use core::fmt::Write as _;
         let _ = writeln!(
@@ -135,22 +136,22 @@ async fn mount_inner(
             if let Some(name) = &device_name {
                 core.note_device_name(name);
             }
-            return Box::pin(BtrfsVolume::mount_view(&core, subvol, read_only)).await;
+            return boxed!(BtrfsVolume::mount_view(&core, subvol, read_only)).await;
         }
     }
     let volume = if read_only {
-        let volume = Box::pin(BtrfsVolume::mount_devices_read_only(
+        let volume = boxed!(BtrfsVolume::mount_devices_read_only(
             devices,
             DomainId::DRIVER_0,
             true,
         ))
         .await?;
         if let Some(selector) = &subvol {
-            Box::pin(volume.switch_to_subvol(selector)).await?;
+            boxed!(volume.switch_to_subvol(selector)).await?;
         }
         volume
     } else {
-        Box::pin(BtrfsVolume::mount_subvol_devices(
+        boxed!(BtrfsVolume::mount_subvol_devices(
             devices,
             DomainId::DRIVER_0,
             true,
