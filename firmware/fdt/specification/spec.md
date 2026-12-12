@@ -127,6 +127,23 @@ pub fn copy_memory_ranges(blob: &[u8], out: &mut [Reservation]) -> usize;
 /// at, copied into the caller's buffer (NUL-terminated).
 pub fn chosen_stdout_path(blob: &[u8], out: &mut [u8]) -> usize;
 
+/// One enabled `arm,pl011`, `reg` translated through parent
+/// `ranges` to a CPU physical base. `clock_hz` is the `uartclk`
+/// rate only when the tree states one (a `clock-frequency` on the
+/// node or its fixed-clock provider); a clock-controller provider
+/// yields `None`, never a guessed rate.
+pub struct console::Pl011Node { pub base: u64, pub size: u64, pub clock_hz: Option<u32> }
+
+/// The boot console PL011: the one `chosen.stdout-path` names
+/// (path or alias, `:options` ignored) when that is an enabled
+/// PL011, else the first enabled one.
+pub fn console::stdout_pl011_node(blob: &[u8]) -> Option<console::Pl011Node>;
+pub fn console::stdout_pl011(blob: &[u8]) -> Option<u64>;
+
+/// Every enabled `arm,pl011` in tree order, deduplicated by base,
+/// written into `out`; returns how many were written.
+pub fn console::pl011_nodes(blob: &[u8], out: &mut [console::Pl011Node]) -> usize;
+
 /// Decode `interrupts-extended`, or legacy `interrupts` when no
 /// extended property exists. Extended entries may target different
 /// interrupt-controller phandles and therefore different cell widths.

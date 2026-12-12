@@ -2392,6 +2392,7 @@ dependencies = [
  "narf-capabilities",
  "narf-console",
  "narf-drivers",
+ "narf-firmware-fdt",
  "narf-init",
  "narf-interrupts",
  "narf-kernel-test",

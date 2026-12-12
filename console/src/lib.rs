@@ -41,6 +41,27 @@ pub enum UartKind {
     Pl011,
 }
 
+/// PL011 baud divisors `(IBRD, FBRD)` for `baud` from a UARTCLK of
+/// `clock_hz`: the divisor is `clock_hz / (16 * baud)`, IBRD its
+/// integer part and FBRD the fraction in 64ths, rounded (ARM PrimeCell
+/// UART (PL011) TRM, baud rate generation; Linux `pl011`'s
+/// `pl011_set_termios` computes the same pair). `None` when the clock
+/// or baud is zero, or the integer part does not fit IBRD's 16 bits
+/// or is zero (a clock too slow for the baud).
+pub fn pl011_baud_divisors(clock_hz: u32, baud: u32) -> Option<(u32, u32)> {
+    if clock_hz == 0 || baud == 0 {
+        return None;
+    }
+    // Divisor in 64ths: clock_hz * 64 / (16 * baud), rounded.
+    let scaled = (u64::from(clock_hz) * 4 + u64::from(baud) / 2) / u64::from(baud);
+    let ibrd = scaled / 64;
+    let fbrd = scaled % 64;
+    if ibrd == 0 || ibrd > 0xffff {
+        return None;
+    }
+    Some((ibrd as u32, fbrd as u32))
+}
+
 /// Handoff flag state. The console stores this as an `AtomicUsize` so the
 /// (base pointer, selection) pair is observable coherently across a single
 /// `Acquire` load inside `write_str`.
@@ -84,6 +105,16 @@ static CONSOLE: Console = Console {
 /// (re-initialising the FIFO / line control); calling with a different
 /// `kind` panics because the whole console already committed to one UART.
 pub fn early_init(base: PhysAddr, kind: UartKind) {
+    early_init_with_clock(base, kind, None);
+}
+
+/// [`early_init`] with the UART's input clock in Hz, when the platform
+/// states one (the devicetree's fixed-clock `uartclk` on aarch64).
+/// The PL011 backend derives its baud divisors from it instead of
+/// assuming QEMU virt's 24 MHz; `None` keeps that assumption for a
+/// UART the firmware left disabled, and a UART the firmware already
+/// enabled keeps its line settings either way.
+pub fn early_init_with_clock(base: PhysAddr, kind: UartKind, clock_hz: Option<u32>) {
     // First caller records the kind; subsequent callers just re-init the
     // hardware. Kind mismatch panics (no valid reason to switch UARTs
     // mid-boot).
@@ -104,7 +135,7 @@ pub fn early_init(base: PhysAddr, kind: UartKind) {
     // programming is idempotent on the 16550A / PL011.
     // SAFETY: Valid memory or trusted environment
     unsafe {
-        backend::init(base.raw() as usize, kind);
+        backend::init(base.raw() as usize, kind, clock_hz);
     }
 }
 
@@ -1346,4 +1377,33 @@ macro_rules! klog {
             let _ = writeln!($crate::Writer, $($arg)*);
         }
     };
+}
+
+mod pl011_divisor_tests {
+    use super::pl011_baud_divisors;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_pl011_baud_divisors() -> TestResult {
+        // QEMU virt's 24 MHz UARTCLK: the pair the backend always
+        // programmed for 115200.
+        if pl011_baud_divisors(24_000_000, 115_200) != Some((13, 1)) {
+            return TestResult::Fail("24 MHz divisors for 115200");
+        }
+        // A 9.216 MHz fixed clock divides exactly.
+        if pl011_baud_divisors(9_216_000, 115_200) != Some((5, 0)) {
+            return TestResult::Fail("9.216 MHz divisors for 115200");
+        }
+        // Rounding carries into FBRD, not truncation.
+        if pl011_baud_divisors(54_000_000, 115_200) != Some((29, 19)) {
+            return TestResult::Fail("54 MHz divisors for 115200");
+        }
+        if pl011_baud_divisors(0, 115_200).is_some()
+            || pl011_baud_divisors(24_000_000, 0).is_some()
+            || pl011_baud_divisors(1_000_000, 115_200).is_some()
+        {
+            return TestResult::Fail("unusable clock/baud must refuse");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("console", smoke_pl011_baud_divisors);
 }
