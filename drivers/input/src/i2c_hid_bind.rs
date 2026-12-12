@@ -1215,6 +1215,10 @@ async fn pump_task_inner(
     let mut rmi_probe: Option<crate::rmi4_core::Rmi4DeviceProbe> = None;
     let mut rmi_node: Option<Arc<narf_input::evdev::DeviceNode>> = None;
     let mut rmi_state = crate::rmi4_core::Rmi4PumpState::new();
+    // HID-layer physical buttons of a `HAS_PHYS_BUTTONS` RMI
+    // device (issue #2781): `Some` only when the quirk is set and
+    // the descriptor declares Mouse / Pointer buttons.
+    let mut rmi_phys_buttons: Option<crate::hid_rmi::PhysButtonMap> = None;
     let mut elan_params: Option<crate::hid_elan::ElanDeviceParams> = None;
     let mut elan_node: Option<Arc<narf_input::evdev::DeviceNode>> = None;
     let mut elan_mute_led: Option<crate::hid_elan::ElanMuteLed> = None;
@@ -1269,10 +1273,20 @@ async fn pump_task_inner(
                             rmi_sizes.output_report_size,
                             rmi_sizes.input_report_size,
                         );
-                        let caps = crate::i2c_hid_touch::build_rmi_caps(
+                        let mut caps = crate::i2c_hid_touch::build_rmi_caps(
                             &probe,
                             &identity.caps("Touchpad", &hid_desc),
                         );
+                        // HAS_PHYS_BUTTONS (issue #2781): the probe
+                        // left F$30 disabled; the buttons are the
+                        // descriptor's Mouse / Pointer usages, on
+                        // this same node (Linux hid-input reports
+                        // them into the RMI input device).
+                        rmi_phys_buttons =
+                            crate::hid_rmi::PhysButtonMap::for_quirks(quirks, &parsed);
+                        if let Some(phys) = &rmi_phys_buttons {
+                            crate::i2c_hid_touch::add_rmi_phys_button_caps(&mut caps, phys);
+                        }
                         let (_id, node) = narf_input::evdev::ROUTER.register_device(caps);
                         // Size the pump's slot table to the advertised
                         // object/finger count (issue #2787): the old
@@ -2043,6 +2057,39 @@ async fn pump_task_inner(
                 }
             }
         }
+        // Physical buttons of a `HAS_PHYS_BUTTONS` RMI device
+        // (issue #2781, Linux `rmi_event`, `hid-rmi.c:419`): the
+        // Mouse / Pointer report's Button usages go to the RMI
+        // node — the device's only button source, F$30 being
+        // disabled — instead of re-arming ATTN mode. Linux
+        // schedules the ATTN-mode reset only when the report
+        // carries something other than buttons and a zero X / Y
+        // (`needs_reset`); that reset re-sets the mode and keeps
+        // the tracked contacts, as Linux's `rmi_reset_attn_mode`
+        // does, so a click never drops a finger that is still
+        // down. Same precedence as the re-arm below: a report a
+        // generic profile claimed already routed there.
+        if let (Some(session), Some(probe), Some(node), Some(phys)) =
+            (&mut rmi_session, &rmi_probe, &rmi_node, &rmi_phys_buttons)
+        {
+            if let Some(rep) = phys.decode(payload) {
+                // Delivery gate (issue #2824, G39): the button
+                // state still advances while the node is closed.
+                let evdev = evdev_open(node).then_some(node.as_ref());
+                if probe.f11_report_rel() {
+                    rmi_state.pump_rel(evdev, &[], Some(rep.buttons.0));
+                } else {
+                    rmi_state.pump_contacts(evdev, &[], Some(rep.buttons), probe.sensor_bounds());
+                }
+                if rep.needs_reset {
+                    session.invalidate_page_cache();
+                    let _ = session
+                        .set_mode(crate::hid_rmi::RMI_MODE_ATTN_REPORTS)
+                        .await;
+                }
+                continue;
+            }
+        }
         // Mouse-emulation fallback re-arm (issue #2792, Linux
         // `rmi_event`, `hid-rmi.c:419`): a device that fell out
         // of RMI mode sends report 0x01; re-enter ATTN mode.
@@ -2552,12 +2599,20 @@ pub(crate) async fn pump_rmi_attn(
 /// read failed) — the pump then holds the previous button state
 /// instead of synthesising a release. Lines the key map leaves
 /// reserved (LED lines, non-button GPIOs) contribute nothing.
+/// Always `None` when F$30 is disabled
+/// ([`crate::rmi4_core::Rmi4DeviceProbe::f30_gpio_disabled`]).
 async fn read_rmi_buttons(
     session: &mut crate::hid_rmi::HidRmiSession<'_>,
     probe: &crate::rmi4_core::Rmi4DeviceProbe,
     sources: u32,
 ) -> Option<(bool, bool, bool)> {
     use crate::rmi4_core::{decode_f30_buttons, F30_GPIO_LED};
+    // A disabled F$30 (`HAS_PHYS_BUTTONS`, issue #2781) is never
+    // read: the buttons come from the HID layer, and a read here
+    // would race them with a second BTN_LEFT source.
+    if probe.f30_gpio_disabled {
+        return None;
+    }
     let f30 = probe.f30.as_ref()?;
     if sources & probe.source_mask_for(F30_GPIO_LED) == 0 {
         return None;

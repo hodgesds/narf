@@ -1725,7 +1725,11 @@ pub fn apply_irq_mask(
     let mut serviced = probe.source_mask_for(F01_DEVICE_CONTROL);
     serviced |= probe.source_mask_for(F11_2D_TOUCHPAD);
     serviced |= probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
-    serviced |= probe.source_mask_for(F30_GPIO_LED);
+    // A disabled F$30 (issue #2781) is never enabled: Linux's
+    // `rmi_f30_config` returns before `set_irq_bits`.
+    if !probe.f30_gpio_disabled {
+        serviced |= probe.source_mask_for(F30_GPIO_LED);
+    }
     if serviced == 0 {
         return Ok(());
     }
@@ -1806,11 +1810,17 @@ pub fn configure_f12(
 /// `rmi_f30.c:298`). No F$30 function means nothing to
 /// program. Query/read/write errors propagate — the size is
 /// unknowable without the query, and a device that answered
-/// at probe and fails now is a real bus problem.
+/// at probe and fails now is a real bus problem. A disabled
+/// F$30 ([`Rmi4DeviceProbe::f30_gpio_disabled`], issue #2781)
+/// is not programmed either — Linux's `rmi_f30_config` returns
+/// at once when the function was never probed.
 pub fn configure_f30(
     transport: &mut dyn Rmi4Transport,
     probe: &Rmi4DeviceProbe,
 ) -> Result<(), TransportError> {
+    if probe.f30_gpio_disabled {
+        return Ok(());
+    }
     let Some(f30) = probe.f30.as_ref() else {
         return Ok(());
     };
@@ -2066,6 +2076,18 @@ pub struct Rmi4DeviceProbe {
     /// failed — the pump then emits no buttons rather than
     /// guessing from the raw bitmap.
     pub f30_buttons: F30ButtonMap,
+    /// Linux `gpio_data.disable` (issue #2781): set for a
+    /// `HAS_PHYS_BUTTONS` RMI-over-HID device (`hid-rmi.c:760`),
+    /// whose buttons come from the HID layer instead. The F$30
+    /// function stays in `table` / `f30`, but it is not probed
+    /// (`f30_gpio_count` 0, empty `f30_buttons`), not configured,
+    /// its interrupt source is neither enabled nor dispatched,
+    /// and its data register is never read — Linux's
+    /// `rmi_f30_probe` (`rmi_f30.c:374`) returns before mapping
+    /// a GPIO and `rmi_f30_config` (`:171`) never enables the
+    /// source. Always `false` on SMBus and on HID devices without
+    /// the quirk.
+    pub f30_gpio_disabled: bool,
     /// Decoded F$11 sensor limits (`None` when the device has
     /// no F$11 function or the query/control reads failed —
     /// consumers use the fallback values then).
@@ -2152,7 +2174,9 @@ impl Rmi4DeviceProbe {
     ///     NARF reports absolute only, so the rel bit stays
     ///     masked; rel-only parts are issue #2788.
     ///   * F$30 — whole mask (Linux sets `fn->irq_mask`
-    ///     unless `gpio_data.disable`, `rmi_f30.c:182-194`).
+    ///     unless `gpio_data.disable`, `rmi_f30.c:182-194`);
+    ///     nothing when [`Self::f30_gpio_disabled`] (issue
+    ///     #2781 — `rmi_f30_config` returns before enabling).
     ///   * Everything else — masked out. In particular F$54
     ///     never enables its sources (Linux clears them,
     ///     `rmi_f54.c:637`), and F$03/F$1A/F$21 have no NARF
@@ -2168,7 +2192,9 @@ impl Rmi4DeviceProbe {
         let mut mask = self.source_mask_for(F01_DEVICE_CONTROL);
         mask |= lowest_set_bit(self.source_mask_for(F11_2D_TOUCHPAD));
         mask |= lowest_set_bit(self.source_mask_for(F12_2D_TOUCHPAD_NEXT));
-        mask |= self.source_mask_for(F30_GPIO_LED);
+        if !self.f30_gpio_disabled {
+            mask |= self.source_mask_for(F30_GPIO_LED);
+        }
         mask
     }
 
@@ -2399,6 +2425,7 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
         pdt_properties: scan.pdt_properties,
         f30_gpio_count,
         f30_buttons,
+        f30_gpio_disabled: false,
         f11_sensor,
         f12_sensor,
         interrupt_map,

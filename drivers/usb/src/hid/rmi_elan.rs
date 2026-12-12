@@ -130,7 +130,10 @@ use narf_input_driver::{
     hid_elan::{
         self as elan, ElanBus, ElanDeviceParams, ElanFinger, ElanHidIo, ElanQuirks, ElanReport,
     },
-    hid_rmi::{self as rmi, clickpad_btn_left, AttnReport, DeviceQuirks, HidIo, HidRmiTransport},
+    hid_rmi::{
+        self as rmi, clickpad_btn_left, AttnReport, DeviceQuirks, HidIo, HidRmiTransport,
+        PhysButtonMap,
+    },
     rmi4_core::{
         decode_f11_sensor, decode_f12_data1, decode_f12_sensor, decode_f30_buttons, find_function,
         flip_y_axis, read_f01_product_info, scan_pdt, F01ProductInfo, F11SensorInfo, F12SensorInfo,
@@ -535,10 +538,12 @@ pub fn bring_up_rmi_transport<H: HidIo>(
         return Err(TransportError::Protocol);
     }
     // From here the device is in ATTN mode: every failure restores
-    // OFF before returning.
+    // OFF before returning. The transport's quirks decide whether
+    // F$30 is probed at all (`HAS_PHYS_BUTTONS`, issue #2781).
+    let quirks = transport.quirks();
     match transport
         .set_page(0)
-        .and_then(|()| RmiProbe::probe(transport))
+        .and_then(|()| RmiProbe::probe_with_quirks(transport, quirks))
     {
         Ok(probe) => Ok(probe),
         Err(e) => {
@@ -758,6 +763,13 @@ pub struct RmiProbe {
     /// `rmi_driver.c:1221`).
     pub pdt_properties: u8,
     pub f30_gpio_count: u8,
+    /// Linux `gpio_data.disable` (issue #2781): set for a
+    /// `HAS_PHYS_BUTTONS` device (`hid-rmi.c:760`). F$30 is then
+    /// not probed (`f30_gpio_count` 0) and its data register is
+    /// never read — the physical buttons come from the HID
+    /// layer ([`PhysButtonMap`]) instead. Mirrors
+    /// `rmi4_core::Rmi4DeviceProbe::f30_gpio_disabled`.
+    pub f30_gpio_disabled: bool,
     /// Decoded F$12 sensor limits (`None` when the device has
     /// no F$12 function). A decode failure fails the probe
     /// (issue #2778) — the pump never runs on placeholder
@@ -784,6 +796,18 @@ impl RmiProbe {
     /// transport propagate unchanged (the caller treats any
     /// error as "fall back to generic HID").
     pub fn probe(transport: &mut dyn Rmi4Transport) -> Result<Self, TransportError> {
+        Self::probe_with_quirks(transport, DeviceQuirks::empty())
+    }
+
+    /// [`Self::probe`] for a device with quirks `quirks`. A
+    /// `HAS_PHYS_BUTTONS` device (issue #2781) leaves F$30
+    /// disabled: no F$30 query read, no button source — Linux's
+    /// `rmi_f30_probe` returns before touching a register when
+    /// `gpio_data.disable` is set (`rmi_f30.c:374`).
+    pub fn probe_with_quirks(
+        transport: &mut dyn Rmi4Transport,
+        quirks: DeviceQuirks,
+    ) -> Result<Self, TransportError> {
         use core::fmt::Write as _;
         let scan = scan_pdt(transport)?;
         let table = scan.table;
@@ -803,9 +827,15 @@ impl RmiProbe {
         // F$30 GPIO/LED line count from its query registers (2
         // bytes at the query base). Defaults to 8 (one button byte)
         // when the function exists but the query read fails, and 0
-        // when there is no F$30 function at all.
-        let mut f30_gpio_count = if f30.is_some() { 8 } else { 0 };
-        if let Some(f30e) = &f30 {
+        // when there is no F$30 function at all — or when F$30
+        // is disabled (`HAS_PHYS_BUTTONS`, issue #2781).
+        let f30_gpio_disabled = quirks.contains(DeviceQuirks::HAS_PHYS_BUTTONS);
+        let mut f30_gpio_count = if f30.is_some() && !f30_gpio_disabled {
+            8
+        } else {
+            0
+        };
+        if let Some(f30e) = f30.as_ref().filter(|_| !f30_gpio_disabled) {
             let mut qbuf = [0u8; 2];
             if transport.read_block(f30e.query_addr(), &mut qbuf).is_ok() {
                 if let Ok(q) = F30Query::decode(&qbuf) {
@@ -850,6 +880,7 @@ impl RmiProbe {
             bootloader_mode: scan.bootloader_mode,
             pdt_properties: scan.pdt_properties,
             f30_gpio_count,
+            f30_gpio_disabled,
             f12_sensor,
             f11_sensor,
             interrupt_map,
@@ -914,12 +945,18 @@ impl RmiProbe {
 /// absent, silent, or the register read fails (the caller keeps
 /// the previous button state). One bit per GPIO, active-low —
 /// `decode_f30_buttons` inverts to "true = pressed" and the
-/// clickpad collapses bit 0 into BTN_LEFT.
+/// clickpad collapses bit 0 into BTN_LEFT. Always `None` when
+/// F$30 is disabled (`HAS_PHYS_BUTTONS`, issue #2781): the
+/// buttons then come from the HID layer, and reading F$30 here
+/// would add a second BTN_LEFT source.
 fn read_rmi_buttons(
     transport: &mut dyn Rmi4Transport,
     probe: &RmiProbe,
     sources: u8,
 ) -> Option<bool> {
+    if probe.f30_gpio_disabled {
+        return None;
+    }
     let f30 = probe.f30.as_ref()?;
     if sources & probe.source_mask_for(F30_GPIO_LED) == 0 {
         return None;
@@ -986,7 +1023,8 @@ pub struct PumpState {
     /// Next tracking id to issue (Linux `input_mt_new_trkid`).
     next_trkid: i32,
     evdev: MtEvdevState,
-    last_button: bool,
+    /// (left, right, middle) button state of the last frame.
+    last_buttons: (bool, bool, bool),
     /// Stashed Elan 0x82 first-finger half, completed by the next
     /// 0x83 second-finger half (Linux `elan_usb_report_input`).
     elan_prev_first: Option<[u8; elan::ELAN_INPUT_REPORT_SIZE]>,
@@ -1010,7 +1048,7 @@ impl PumpState {
             trkids: alloc::vec![None; slots],
             next_trkid: 0,
             evdev: MtEvdevState::new(slots),
-            last_button: false,
+            last_buttons: (false, false, false),
             elan_prev_first: None,
         }
     }
@@ -1047,6 +1085,31 @@ impl PumpState {
         &mut self,
         contacts: &[PumpContact],
         btn_left: Option<bool>,
+        x_range: (i32, i32),
+        y_range: (i32, i32),
+        node: &DeviceNode,
+    ) -> usize {
+        // Left-only sources (Elan, the F$30 clickpad collapse)
+        // leave right / middle as they were.
+        let buttons = btn_left.map(|left| (left, self.last_buttons.1, self.last_buttons.2));
+        self.emit_frame(contacts, buttons, x_range, y_range, node)
+    }
+
+    /// Emit a button-only frame: the (left, right, middle) state
+    /// of a `HAS_PHYS_BUTTONS` RMI device's HID-layer buttons
+    /// (issue #2781). Tracked contacts are left untouched; the
+    /// next touch frame carries `None` and holds this state.
+    /// Returns the number of `TouchEvent`s pushed (always 0).
+    pub fn emit_buttons(&mut self, buttons: (bool, bool, bool), node: &DeviceNode) -> usize {
+        self.emit_frame(&[], Some(buttons), (0, 0), (0, 0), node)
+    }
+
+    /// One frame: contacts plus the (left, right, middle) button
+    /// state (`None` holds the previous state).
+    fn emit_frame(
+        &mut self,
+        contacts: &[PumpContact],
+        buttons: Option<(bool, bool, bool)>,
         x_range: (i32, i32),
         y_range: (i32, i32),
         node: &DeviceNode,
@@ -1131,9 +1194,10 @@ impl PumpState {
         // `dispatch_frame` below; the global ring and the evdev
         // node carry no relative-pointer feed for these absolute
         // sensors (Linux parity, issue #2771).
-        let btn = btn_left.unwrap_or(self.last_button);
-        self.evdev.dispatch_frame(node, &updates, btn, false, false);
-        self.last_button = btn;
+        let btn = buttons.unwrap_or(self.last_buttons);
+        self.evdev
+            .dispatch_frame(node, &updates, btn.0, btn.1, btn.2);
+        self.last_buttons = btn;
         pushed
     }
 }
@@ -1421,6 +1485,12 @@ pub enum RmiElanKind {
     Rmi {
         probe: RmiProbe,
         transport: IrqSafeSpinLock<Box<dyn Rmi4Transport + Send + Sync>>,
+        /// HID-layer physical buttons (`HAS_PHYS_BUTTONS`, issue
+        /// #2781): `Some` only for a quirked device whose
+        /// descriptor declares Mouse / Pointer buttons. Its
+        /// reports carry the device's only button source — F$30
+        /// is disabled in `probe`.
+        phys_buttons: Option<PhysButtonMap>,
     },
     /// Elan HID: probe-time parameters + the backend (kept for
     /// the mute-LED control path; the pump itself is pure decode
@@ -1439,9 +1509,14 @@ pub enum RmiElanKind {
 impl fmt::Debug for RmiElanKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Rmi { probe, .. } => f
+            Self::Rmi {
+                probe,
+                phys_buttons,
+                ..
+            } => f
                 .debug_struct("Rmi")
                 .field("probe", probe)
+                .field("phys_buttons", phys_buttons)
                 .finish_non_exhaustive(),
             Self::Elan { params, quirks, .. } => f
                 .debug_struct("Elan")
@@ -1574,6 +1649,17 @@ fn add_touchpad_tools(caps: &mut DeviceCaps, max_slots: usize) {
 /// count ([`RmiProbe::sensor_slots`], issue #2787) — the caps must
 /// offer one slot per object the pump can track.
 fn rmi_caps(slots: usize) -> DeviceCaps {
+    rmi_caps_with(slots, None)
+}
+
+/// [`rmi_caps`] for a device that may carry HID-layer physical
+/// buttons. With `phys` (`HAS_PHYS_BUTTONS`, issue #2781) the
+/// node advertises exactly the buttons the descriptor's Mouse /
+/// Pointer collection declares and no `INPUT_PROP_BUTTONPAD`:
+/// F$30 is disabled, and BUTTONPAD comes only from F$30 in Linux
+/// (`rmi_f30_map_gpios`), while the HID buttons are mapped by
+/// hid-input (`hid-rmi.c` `rmi_input_mapping`).
+fn rmi_caps_with(slots: usize, phys: Option<&PhysButtonMap>) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
     add_mt_axes(&mut caps, slots, axis(0, 0xFFFF), axis(0, 0xFFFF));
     add_touchpad_tools(&mut caps, slots);
@@ -1584,9 +1670,25 @@ fn rmi_caps(slots: usize) -> DeviceCaps {
     caps.add_abs_info(abs::ABS_PRESSURE, axis(0, 255));
     caps.add_abs_info(abs::ABS_MT_PRESSURE, axis(0, 255));
     caps.add_key(evkey::BTN_TOUCH);
-    caps.add_key(evkey::BTN_LEFT);
     caps.add_prop(prop::POINTER);
-    caps.add_prop(prop::BUTTONPAD);
+    match phys {
+        Some(phys) => {
+            let (left, right, middle) = phys.declared_buttons();
+            if left {
+                caps.add_key(evkey::BTN_LEFT);
+            }
+            if right {
+                caps.add_key(evkey::BTN_RIGHT);
+            }
+            if middle {
+                caps.add_key(evkey::BTN_MIDDLE);
+            }
+        }
+        None => {
+            caps.add_key(evkey::BTN_LEFT);
+            caps.add_prop(prop::BUTTONPAD);
+        }
+    }
     caps
 }
 
@@ -1871,7 +1973,11 @@ async fn probe_and_register(
             // fallback in the caller never inherits a device left
             // in ATTN mode (issue #2794).
             let probe = bring_up_rmi_transport(&mut transport, parsed).map_err(|_| NOT_BOUND)?;
-            let mut caps = rmi_caps(probe.sensor_slots());
+            // HAS_PHYS_BUTTONS (issue #2781): the probe left F$30
+            // disabled; the buttons are the descriptor's Mouse /
+            // Pointer usages, reported on the same node.
+            let phys_buttons = PhysButtonMap::for_quirks(quirks, parsed);
+            let mut caps = rmi_caps_with(probe.sensor_slots(), phys_buttons.as_ref());
             if let Some(id) = resolve_usb_identity(
                 xhci_dev,
                 slot_id,
@@ -1895,6 +2001,7 @@ async fn probe_and_register(
                 kind: RmiElanKind::Rmi {
                     probe,
                     transport: IrqSafeSpinLock::new(Box::new(transport)),
+                    phys_buttons,
                 },
                 pump: IrqSafeSpinLock::new(PumpState::new_with_slots(pump_slots)),
                 mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(false)),
@@ -1999,7 +2106,23 @@ fn pump_report(binding: &RmiElanBinding, report: &[u8]) -> usize {
         return 0;
     }
     match &binding.kind {
-        RmiElanKind::Rmi { probe, transport } => pump_rmi_report(binding, probe, transport, report),
+        RmiElanKind::Rmi {
+            probe,
+            transport,
+            phys_buttons,
+        } => {
+            // Physical-button report of a `HAS_PHYS_BUTTONS`
+            // device (issue #2781, Linux `rmi_event`,
+            // `hid-rmi.c:419`): its Button usages reach the RMI
+            // node. Any other report is an ATTN candidate.
+            if let Some(rep) = phys_buttons.as_ref().and_then(|p| p.decode(report)) {
+                return binding
+                    .pump
+                    .lock()
+                    .emit_buttons(rep.buttons, &binding.evdev_node);
+            }
+            pump_rmi_report(binding, probe, transport, report)
+        }
         RmiElanKind::Elan { params, .. } => pump_elan_report(binding, params.max_y, report),
     }
 }
@@ -2402,10 +2525,21 @@ pub(crate) mod tests {
         probe: RmiProbe,
         transport: HidRmiTransport<FakeUsbHidIo>,
     ) -> Arc<RmiElanBinding> {
+        rmi_binding_for_test_with_phys(probe, transport, None)
+    }
+
+    /// [`rmi_binding_for_test`] with HID-layer physical buttons
+    /// (`HAS_PHYS_BUTTONS`, issue #2781), mirroring the
+    /// production bind path's caps + binding.
+    fn rmi_binding_for_test_with_phys(
+        probe: RmiProbe,
+        transport: HidRmiTransport<FakeUsbHidIo>,
+        phys_buttons: Option<PhysButtonMap>,
+    ) -> Arc<RmiElanBinding> {
         // Caps and pump sized to the advertised object count
         // (issue #2787), mirroring the production bind path.
         let pump_slots = probe.sensor_slots();
-        let caps = rmi_caps(pump_slots);
+        let caps = rmi_caps_with(pump_slots, phys_buttons.as_ref());
         let (evdev_id, evdev_node) = ROUTER.register_device(caps);
         Arc::new(RmiElanBinding {
             slot_id: 7,
@@ -2415,6 +2549,7 @@ pub(crate) mod tests {
             kind: RmiElanKind::Rmi {
                 probe,
                 transport: IrqSafeSpinLock::new(Box::new(transport)),
+                phys_buttons,
             },
             pump: IrqSafeSpinLock::new(PumpState::new_with_slots(pump_slots)),
             mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(false)),
@@ -3180,6 +3315,134 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/rmi-elan",
         smoke_rmi_attn_pump_emits_touch_events
+    );
+
+    /// Razer-Blade-14-shaped Mouse collection (report id 1): two
+    /// Button usages, 6 constant pad bits, relative X / Y bytes.
+    const PHYS_MOUSE_DESCRIPTOR: &[u8] = &[
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x02, // Usage (Mouse)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x01, //   Report ID (1)
+        0x09, 0x01, //   Usage (Pointer)
+        0xA1, 0x00, //   Collection (Physical)
+        0x05, 0x09, //     Usage Page (Button)
+        0x19, 0x01, //     Usage Minimum (1)
+        0x29, 0x02, //     Usage Maximum (2)
+        0x15, 0x00, //     Logical Minimum (0)
+        0x25, 0x01, //     Logical Maximum (1)
+        0x95, 0x02, //     Report Count (2)
+        0x75, 0x01, //     Report Size (1)
+        0x81, 0x02, //     Input (Data, Var, Abs)
+        0x95, 0x01, //     Report Count (1)
+        0x75, 0x06, //     Report Size (6)
+        0x81, 0x03, //     Input (Const) — padding
+        0x05, 0x01, //     Usage Page (Generic Desktop)
+        0x09, 0x30, //     Usage (X)
+        0x09, 0x31, //     Usage (Y)
+        0x15, 0x81, //     Logical Minimum (-127)
+        0x25, 0x7F, //     Logical Maximum (127)
+        0x75, 0x08, //     Report Size (8)
+        0x95, 0x02, //     Report Count (2)
+        0x81, 0x06, //     Input (Data, Var, Rel)
+        0xC0, //   End Collection
+        0xC0, // End Collection
+    ];
+
+    /// Issue #2781: a `HAS_PHYS_BUTTONS` device (Razer Blade 14)
+    /// never reads F$30 — Linux sets `gpio_data.disable` — and
+    /// takes BTN_LEFT / BTN_RIGHT from its HID Mouse report
+    /// instead. The fixture's F$30 data register reads all lines
+    /// low (every GPIO "pressed", active-low), so any F$30 read
+    /// would surface as a BTN_LEFT press: the old pump did exactly
+    /// that, a second BTN_LEFT source beside the HID buttons.
+    fn smoke_rmi_phys_buttons_quirk_skips_f30() -> TestResult {
+        use narf_input::evdev::EventType;
+        let mut page = rmi_page_image();
+        page[0xD0] = 0x00;
+        let fake = FakeUsbHidIo::new(page);
+        let mut transport = HidRmiTransport::new(fake, 19, DeviceQuirks::HAS_PHYS_BUTTONS);
+        if transport.set_mode(rmi::RMI_MODE_ATTN_REPORTS).is_err() {
+            return TestResult::Fail("set_mode failed over fake HID");
+        }
+        let quirks = transport.quirks();
+        let probe = match RmiProbe::probe_with_quirks(&mut transport, quirks) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("RMI probe failed over fake HID"),
+        };
+        // F$30 stays in the PDT but is disabled: no GPIO lines.
+        if probe.f30.is_none() || !probe.f30_gpio_disabled || probe.f30_gpio_count != 0 {
+            return TestResult::Fail("HAS_PHYS_BUTTONS must leave F$30 disabled");
+        }
+        let desc = match narf_hid::parse(PHYS_MOUSE_DESCRIPTOR) {
+            Ok(d) => d,
+            Err(_) => return TestResult::Fail("mouse descriptor must parse"),
+        };
+        let phys = PhysButtonMap::for_quirks(quirks, &desc);
+        if phys.is_none() {
+            return TestResult::Fail("quirked device must get a phys-button map");
+        }
+        let binding = rmi_binding_for_test_with_phys(probe, transport, phys);
+        let caps = &binding.evdev_node.caps;
+        if !caps.has(EventType::Key, evkey::BTN_LEFT)
+            || !caps.has(EventType::Key, evkey::BTN_RIGHT)
+            || caps.has_prop(prop::BUTTONPAD)
+        {
+            ROUTER.unregister_device(binding.evdev_id);
+            return TestResult::Fail("phys-button caps must be BTN_LEFT + BTN_RIGHT, no BUTTONPAD");
+        }
+        let Some(reader) = ROUTER.open_reader(binding.evdev_id) else {
+            ROUTER.unregister_device(binding.evdev_id);
+            return TestResult::Fail("evdev reader must open");
+        };
+        let fail = |msg: &'static str| {
+            ROUTER.unregister_device(binding.evdev_id);
+            TestResult::Fail(msg)
+        };
+        let key_events = || {
+            let mut out = Vec::new();
+            while let Some(ev) = reader.poll_event() {
+                if ev.type_ == EventType::Key
+                    && (ev.code == evkey::BTN_LEFT || ev.code == evkey::BTN_RIGHT)
+                {
+                    out.push((ev.code, ev.value));
+                }
+            }
+            out
+        };
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        // ATTN with the F$12 sources (bits 1-2) AND the F$30
+        // source (bit 3): the touch frame pumps, F$30 is not read.
+        let _ = pump_report(&binding, &[rmi::RMI_ATTN_REPORT_ID, 0x0E]);
+        if !key_events().is_empty() {
+            return fail("F$30 source must not produce a button on a phys-button device");
+        }
+        // HID Mouse report: Button 2 down → BTN_RIGHT.
+        let _ = pump_report(&binding, &[0x01, 0x02, 0x00, 0x00]);
+        if key_events() != [(evkey::BTN_RIGHT, 1)] {
+            return fail("HID Button 2 must press BTN_RIGHT");
+        }
+        // A touch frame between button reports holds the button.
+        let _ = pump_report(&binding, &[rmi::RMI_ATTN_REPORT_ID, 0x0E]);
+        if !key_events().is_empty() {
+            return fail("ATTN frame must hold the HID button state");
+        }
+        // Button 1 down, Button 2 up.
+        let _ = pump_report(&binding, &[0x01, 0x01, 0x00, 0x00]);
+        let ev = key_events();
+        if ev.len() != 2
+            || !ev.contains(&(evkey::BTN_LEFT, 1))
+            || !ev.contains(&(evkey::BTN_RIGHT, 0))
+        {
+            return fail("HID buttons must move to BTN_LEFT down, BTN_RIGHT up");
+        }
+        ROUTER.unregister_device(binding.evdev_id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_phys_buttons_quirk_skips_f30
     );
 
     fn smoke_rmi_attn_pump_flips_y() -> TestResult {
