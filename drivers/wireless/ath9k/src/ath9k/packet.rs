@@ -36,6 +36,11 @@ const DIAG: u64 = 0x8048;
 const RX_PARK: u32 = 0x0200_0020;
 /// `reg.h::AR_RX_FILTER`; `ath_stoprecv` clears it before RX DMA stop.
 const RX_FILTER: u64 = 0x803c;
+/// Station filter (`mac::peer_clocked`): UCAST|MCAST|BCAST|BEACON.
+pub(super) const RX_FILTER_STATION: u32 = 0x17;
+/// Monitor filter (`ath_calcrxfilter` for a monitor opmode with
+/// FIF_CONTROL): UCAST|MCAST|BCAST|CONTROL|BEACON|PROM|PROBEREQ.
+pub(super) const RX_FILTER_MONITOR: u32 = 0x7f;
 /// `reg.h::AR_PCU_MISC` with `AR_PCU_FORCE_QUIET_COLL | AR_PCU_CLEAR_VMF`.
 const PCU_MISC: u64 = 0x8120;
 const PCU_QUIET: u32 = 0x0004_0000 | 0x0100_0000;
@@ -464,6 +469,7 @@ pub(super) struct Packet<P: Port> {
     qos: Option<super::qos::Profile>,
     ba: bool,
     tx_ba: bool,
+    monitor: bool,
     reclaimed: bool,
     ps: Option<alloc::sync::Arc<super::ps::Grant>>,
     ps_irq_created: bool,
@@ -551,6 +557,7 @@ impl<P: Port> Packet<P> {
             qos: None,
             ba: false,
             tx_ba: false,
+            monitor: false,
             reclaimed: false,
             ps: None,
             ps_irq_created: false,
@@ -602,8 +609,13 @@ impl<P: Port> Packet<P> {
                 .ok_or(Error::Access)?
                 .readback(&self.port)?;
         }
-        if (self.ba || self.tx_ba)
-            && self.port.read(0x803c)? != 0x17 | if self.ba { 0x400 } else { 0 }
+        if (self.ba || self.tx_ba || self.monitor)
+            && self.port.read(0x803c)?
+                != (if self.monitor {
+                    RX_FILTER_MONITOR
+                } else {
+                    RX_FILTER_STATION
+                }) | if self.ba { 0x400 } else { 0 }
         {
             return Err(Error::Descriptor);
         }
@@ -1434,7 +1446,9 @@ impl<P: Port> Packet<P> {
             }
             storage.rx_bytes[slot].sync();
             let payload = storage.rx_bytes[slot].bytes(length)?;
-            let frame = if let Some(source) = &self.ps {
+            let frame = if self.monitor {
+                descriptor::receive_monitor(&words, &payload)
+            } else if let Some(source) = &self.ps {
                 descriptor::receive_ps(
                     &words,
                     &payload,
@@ -1478,6 +1492,31 @@ impl<P: Port> Packet<P> {
         }
         self.phase = Phase::Running;
         Ok(ReceiveStep { consumed, frame })
+    }
+    /// Switch the receive filter between the station and monitor profiles
+    /// (`ath9k_hw_setrxfilter`), verified by readback. Capture decode
+    /// follows the same flag, so a frame can never be station-admitted
+    /// under the promiscuous filter or captured under the station one.
+    pub(super) fn set_monitor_filter(&mut self, monitor: bool) -> Result<(), Error> {
+        if self.phase != Phase::Running || self.pending.is_some() || self.pair.is_some() {
+            return Err(Error::State);
+        }
+        if self.monitor == monitor {
+            return Ok(());
+        }
+        let filter = (if monitor {
+            RX_FILTER_MONITOR
+        } else {
+            RX_FILTER_STATION
+        }) | if self.ba { 0x400 } else { 0 };
+        self.phase = Phase::Failed;
+        self.port.write(RX_FILTER, filter)?;
+        if self.port.read(RX_FILTER)? != filter {
+            return Err(Error::Descriptor);
+        }
+        self.monitor = monitor;
+        self.phase = Phase::Running;
+        Ok(())
     }
     /// Program the Linux station interrupt mask and open MSI delivery once
     /// the rings run. Without an installed vector the owner stays polled.

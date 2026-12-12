@@ -207,6 +207,9 @@ impl<P: Port> station::Engine for Packet<P> {
     fn receive(&mut self) -> Result<ReceiveStep, Error> {
         Packet::receive(self)
     }
+    fn set_monitor_filter(&mut self, monitor: bool) -> Result<(), Error> {
+        Packet::set_monitor_filter(self, monitor)
+    }
     fn enable_interrupts(&mut self) -> Result<bool, Error> {
         Packet::enable_interrupts(self)
     }
