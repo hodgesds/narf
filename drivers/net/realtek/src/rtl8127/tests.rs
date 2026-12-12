@@ -23,7 +23,8 @@ use super::{
     PHY_CONFIG_TABLE_LEN, REG_IMR_8125, REG_INT_CFG0_8125, REG_INT_CFG1_8125, REG_ISR_8125,
     REG_RDSAR, REG_RDSAR_Q1_LOW, REG_TPPOLL_8125, RING_LEN, RSS_RX_TCPFAIL, RSS_RX_TCPT,
     RSS_RX_UDPFAIL, RSS_RX_UDPT, RTL_DEV_8127, RTL_VENDOR, RXD_EOR, RXD_LEN_MASK, RXD_LS, RXD_OWN,
-    RX_BUF_LEN, RX_FETCH_DFLT_8125, RX_PAUSE_SLOT_ON, TPPOLL_NPQ, TXD_EOR, TXD_FS, TXD_LS, TXD_OWN,
+    RX_BUF_LEN, RX_FETCH_DFLT_8125, RX_PAUSE_SLOT_ON, TPPOLL_8125_NPQ, TXD_EOR, TXD_FS, TXD_LS,
+    TXD_OWN,
 };
 
 // ── PCI match table ──────────────────────────────────────────────────
@@ -104,7 +105,7 @@ fn smoke_rtl8127_register_floor_matches_8125() -> TestResult {
     if REG_INT_CFG1_8125 != 0x7A {
         return TestResult::Fail("INT_CFG1_8125 offset wrong");
     }
-    if REG_TPPOLL_8125 != 0x90 || TPPOLL_NPQ != 1 << 6 {
+    if REG_TPPOLL_8125 != 0x90 || TPPOLL_8125_NPQ != 1 {
         return TestResult::Fail("TxPoll doorbell wrong");
     }
     TestResult::Pass
@@ -891,6 +892,89 @@ fn smoke_rtl8127_model() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/rtl8127", smoke_rtl8127_model);
+
+// ── TX doorbell ────────────────────────────────────────────────────
+
+fn smoke_rtl8127_tx_rings_txpoll_8125_doorbell() -> TestResult {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicU64};
+
+    use super::{
+        alloc_coherent, DomainId, IrqSafeSpinLock, MacVersion, MmioRegion, NicError, Rtl8127Nic,
+        TxMeta, RING_BYTES, TX_BUF_LEN,
+    };
+
+    // Fixture NIC over a zeroed 4 KiB fake BAR and one TX slot: the
+    // fake device never clears OWN, so `transmit` times out, but the
+    // doorbell it rang stays in the backing for the check below.
+    let mut mem = match alloc_coherent(4096, DomainId::DRIVER_0) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("fixture MMIO alloc failed"),
+    };
+    mem.as_mut_slice().fill(0);
+    let csr = MmioRegion {
+        phys: mem.phys_addr(),
+        virt: mem.as_mut_ptr() as u64,
+        len: mem.len() as u64,
+        kind: narf_bus::BarKind::Mmio32 {
+            prefetchable: false,
+        },
+    };
+    let mut tx_ring = match alloc_coherent(RING_BYTES, DomainId::DRIVER_0) {
+        Ok(r) => r,
+        Err(_) => return TestResult::Fail("fixture TX ring alloc failed"),
+    };
+    tx_ring.as_mut_slice().fill(0);
+    let tx_buf = match alloc_coherent(TX_BUF_LEN, DomainId::DRIVER_0) {
+        Ok(b) => b,
+        Err(_) => return TestResult::Fail("fixture TX buffer alloc failed"),
+    };
+    let nic = Arc::new(Rtl8127Nic {
+        mmio: csr,
+        tx_ring,
+        tx_pool: alloc::vec![tx_buf],
+        tx_head: IrqSafeSpinLock::new(0),
+        tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
+        tx_timeouts: AtomicU64::new(0),
+        tx_resets: AtomicU64::new(0),
+        recovering: AtomicBool::new(false),
+        tx_epoch: AtomicU64::new(0),
+        rx_queues: alloc::vec::Vec::new(),
+        rss_config: None,
+        mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+        mac_version: MacVersion::Ver80,
+        mtu: IrqSafeSpinLock::new(1500),
+        wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
+        link_up: true,
+        suspended: AtomicBool::new(false),
+        irq_vector: None,
+        irq_vectors: alloc::vec::Vec::new(),
+        msix: None,
+        addr: narf_bus::BusAddr::Mmio(mem.phys_addr()),
+        ifname: crate::publish::IfName::new(),
+        rx_ipc_ring: IrqSafeSpinLock::new(None),
+        tx_ipc_ring: IrqSafeSpinLock::new(None),
+        rx_mirror: IrqSafeSpinLock::new(None),
+    });
+    let frame = [0xAAu8; 64];
+    if nic.transmit(&frame, &TxMeta::plain()) != Err(NicError::TxTimeout) {
+        return TestResult::Fail("rtl8127 TX did not time out on a fake device");
+    }
+    // Linux `rtl8169_doorbell`: the 8125 family is kicked with a
+    // 16-bit BIT(0) write at TxPoll_8125, never the legacy NPQ bit.
+    // SAFETY: fixture-owned fake MMIO.
+    let doorbell = unsafe { nic.mmio.read16(REG_TPPOLL_8125) };
+    drop(nic);
+    drop(mem);
+    if doorbell != TPPOLL_8125_NPQ {
+        return TestResult::Fail("rtl8127 TX did not ring the TxPoll_8125 BIT(0) doorbell");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/rtl8127",
+    smoke_rtl8127_tx_rings_txpoll_8125_doorbell
+);
 
 // ── TX watchdog (issue #796) ─────────────────────────────────────────
 
