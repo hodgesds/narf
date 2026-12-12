@@ -97,6 +97,32 @@ fn slpc_policy_store_waits_for_owner_and_firmware_receipt() -> TestResult {
     control.service_target(&mut firmware, 7, 30);
     assert_eq!(control.show("slpc_frequency_range"), "400 1000\n");
     assert!(control.show("slpc_status").contains("Applied(1)"));
+    // Linux xe fixed-frequency request: max < min pins at min; each bound
+    // still has to lie inside the fused limits on its own.
+    assert_eq!(
+        control.request_range(FrequencyRange {
+            min_mhz: 1300,
+            max_mhz: 400
+        }),
+        Err(FsError::InvalidData)
+    );
+    assert_eq!(
+        control.request_range(FrequencyRange {
+            min_mhz: 1000,
+            max_mhz: 200
+        }),
+        Err(FsError::InvalidData)
+    );
+    assert!(control
+        .request_range(FrequencyRange {
+            min_mhz: 1000,
+            max_mhz: 400
+        })
+        .is_ok());
+    control.service_target(&mut firmware, 7, 40);
+    firmware.ack();
+    control.service_target(&mut firmware, 7, 50);
+    assert_eq!(control.show("slpc_frequency_range"), "1000 400\n");
     TestResult::Pass
 }
 kernel_test_in!(
@@ -111,7 +137,6 @@ fn slpc_policy_validates_userspace_and_fused_workaround_limits() -> TestResult {
         ("gt_max_freq_mhz", &b"4294967296"[..]),
         ("slpc_frequency_range", &b"400 900 extra"[..]),
         ("slpc_frequency_range", &b"400"[..]),
-        ("slpc_frequency_range", &b"900 400"[..]),
         ("slpc_frequency_range", &b"0 1200"[..]),
         ("gt_max_freq_mhz", &b"1300"[..]),
         ("slpc_power_profile", &b"turbo"[..]),

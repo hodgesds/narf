@@ -169,12 +169,16 @@ impl Limits {
     }
 
     pub(crate) fn validate(self, range: FrequencyRange) -> Result<(), SlpcError> {
-        if range.min_mhz < self.min_mhz
-            || range.max_mhz > self.max_mhz
-            || range.min_mhz > range.max_mhz
-            || rounded(range.min_mhz) < self.min_mhz
-            || rounded(range.max_mhz) > self.max_mhz
-        {
+        // Linux xe_guc_pc pc_set_min_freq/pc_set_max_freq check each bound
+        // only against the RPn-RP0 range (here the fused/workaround
+        // limits): max <= min is a fixed-frequency request at min, not an
+        // error. Each bound, raw and rounded to the SLPC encoding, must
+        // stay inside the limits on its own.
+        let bound = |mhz: u32| {
+            (self.min_mhz..=self.max_mhz).contains(&mhz)
+                && (self.min_mhz..=self.max_mhz).contains(&rounded(mhz))
+        };
+        if !bound(range.min_mhz) || !bound(range.max_mhz) {
             return Err(SlpcError::FrequencyRange);
         }
         Ok(())
