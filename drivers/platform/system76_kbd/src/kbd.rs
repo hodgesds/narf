@@ -2,7 +2,7 @@
 // Copyright (C) 2023 System76
 // Linux sources for portions of this file:
 // - drivers/platform/x86/system76_acpi.c (GPL-2.0-or-later)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/drivers/platform/x86/system76_acpi.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc6/drivers/platform/x86/system76_acpi.c
 //   Original authors: System76
 // Modified for NARF. Attribution updated 2026-12-12.
 
