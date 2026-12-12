@@ -778,3 +778,95 @@ kernel_test_in!(
     "drivers/net/rtl8126",
     smoke_rtl8126_tx_timeout_recovery_fixture
 );
+
+// ── RX descriptor validation (Linux `rtl_rx`) ───────────────────────
+
+/// Hand RX slot `slot` back to the CPU with status `flags_len`,
+/// its buffer filled with `slot`-tagged bytes, as the NIC would.
+fn fixture_complete_rx(device: &super::Rtl8126Nic, slot: usize, flags_len: u32) {
+    // SAFETY: fixture-owned RX buffer (RX_BUF_LEN bytes) and ring;
+    // slot < RING_LEN and every offset is in bounds.
+    unsafe {
+        for i in 0..128u64 {
+            device.rx_pool[slot]
+                .cpu_mut_ptr_at::<u8>(i)
+                .write_volatile((slot as u8) ^ (i as u8));
+        }
+        device
+            .rx_ring
+            .cpu_mut_ptr_at::<u32>((slot * 16) as u64)
+            .write_volatile(flags_len);
+    }
+}
+
+fn smoke_rtl8126_rx_rejects_invalid_descriptors() -> TestResult {
+    use super::{RXD_FS, RXD_LS, RXD_RES};
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    // Slot 0: LastFrag only (a fragment's tail) — consumed, never
+    // delivered.
+    fixture_complete_rx(device, 0, RXD_LS | 64);
+    // Slot 1: a whole 64-byte frame — delivered as 60 bytes, FCS
+    // stripped.
+    fixture_complete_rx(device, 1, RXD_FS | RXD_LS | 64);
+    // Slot 2: RxRES (error summary) — dropped.
+    fixture_complete_rx(device, 2, RXD_FS | RXD_LS | RXD_RES | 64);
+    // Slot 3: shorter than ETH_HLEN + ETH_FCS_LEN — dropped.
+    fixture_complete_rx(device, 3, RXD_FS | RXD_LS | 17);
+    // Slot 4: zero length with no frag bits — dropped.
+    fixture_complete_rx(device, 4, 0);
+    // Slot 5: the minimum accepted length — 14 bytes delivered.
+    fixture_complete_rx(device, 5, RXD_FS | RXD_LS | 18);
+
+    match device.receive_with_meta() {
+        Some((pkt, _)) if pkt.is_empty() => {}
+        _ => return TestResult::Fail("rtl8126 RX delivered a LastFrag-only descriptor"),
+    }
+    match device.receive_with_meta() {
+        Some((pkt, _)) => {
+            if pkt.len() != 60 {
+                return TestResult::Fail("rtl8126 RX did not strip the FCS from a 64-byte frame");
+            }
+            if pkt.iter().enumerate().any(|(i, b)| *b != (1 ^ i as u8)) {
+                return TestResult::Fail("rtl8126 RX copied the wrong bytes");
+            }
+        }
+        None => return TestResult::Fail("rtl8126 RX missed a completed FS|LS descriptor"),
+    }
+    for msg in [
+        "rtl8126 RX delivered an RxRES descriptor",
+        "rtl8126 RX delivered a runt descriptor",
+        "rtl8126 RX delivered a zero-length descriptor",
+    ] {
+        match device.receive_with_meta() {
+            Some((pkt, _)) if pkt.is_empty() => {}
+            _ => return TestResult::Fail(msg),
+        }
+    }
+    match device.receive_with_meta() {
+        Some((pkt, _)) if pkt.len() == 14 => {}
+        _ => return TestResult::Fail("rtl8126 RX rejected a minimum-length frame"),
+    }
+    // Slot 6 is still NIC-owned from the prime.
+    if device.receive_with_meta().is_some() {
+        return TestResult::Fail("rtl8126 RX consumed a NIC-owned descriptor");
+    }
+    // Every consumed descriptor, valid or not, went back to the NIC.
+    for slot in 0..6 {
+        // SAFETY: fixture-owned RX ring; slot < RING_LEN.
+        let flags = unsafe {
+            device
+                .rx_ring
+                .cpu_ptr_at::<u32>((slot * 16) as u64)
+                .read_volatile()
+        };
+        if flags & RXD_OWN == 0 {
+            return TestResult::Fail("rtl8126 RX did not rearm a consumed descriptor");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/rtl8126",
+    smoke_rtl8126_rx_rejects_invalid_descriptors
+);

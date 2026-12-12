@@ -991,6 +991,14 @@ struct TxTimeoutFixture {
 
 impl TxTimeoutFixture {
     fn new() -> Self {
+        // Two RX queues, so recovery must re-apply the RSS
+        // steering (not just the single-queue path).
+        Self::with_rx_queues(2)
+    }
+
+    /// Fixture with `queues` RX queues: RSS descriptor format when
+    /// `queues > 1`, the legacy format otherwise (bring-up's rule).
+    fn with_rx_queues(queues: usize) -> Self {
         use super::{
             alloc_coherent, channel, DomainId, Frame, IrqSafeSpinLock, MacVersion, MmioRegion,
             Rtl8127Nic, RxQueue, CR_RE, CR_TE, PHYSTAT_LINKSTS, REG_CR, REG_PHYSTAT, REG_RMS,
@@ -1017,10 +1025,8 @@ impl TxTimeoutFixture {
             narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
         }
         let tx_ring = alloc_coherent(RING_BYTES, DomainId::DRIVER_0).unwrap();
-        // Two RX queues, so recovery must re-apply the RSS
-        // steering (not just the single-queue path).
-        let mut rx_queues = alloc::vec::Vec::with_capacity(2);
-        for _ in 0..2 {
+        let mut rx_queues = alloc::vec::Vec::with_capacity(queues);
+        for _ in 0..queues {
             let ring = alloc_coherent(RING_BYTES, DomainId::DRIVER_0).unwrap();
             let mut pool = alloc::vec::Vec::with_capacity(RING_LEN);
             for _ in 0..RING_LEN {
@@ -1050,10 +1056,9 @@ impl TxTimeoutFixture {
             recovering: AtomicBool::new(false),
             tx_epoch: AtomicU64::new(0),
             rx_queues,
-            rss_config: Some(narf_net::rss::RssConfig::standard(
-                2,
-                crate::features::RSS_INDIR_ENTRIES,
-            )),
+            rss_config: (queues > 1).then(|| {
+                narf_net::rss::RssConfig::standard(queues, crate::features::RSS_INDIR_ENTRIES)
+            }),
             mac,
             mac_version: MacVersion::Ver80,
             mtu: IrqSafeSpinLock::new(1500),
@@ -1083,7 +1088,7 @@ impl TxTimeoutFixture {
             device.mmio.write32(REG_TNPDS + 4, (tx_phys >> 32) as u32);
         }
         for (q, rxq) in device.rx_queues.iter().enumerate() {
-            Rtl8127Nic::prime_rx_queue(rxq, true);
+            Rtl8127Nic::prime_rx_queue(rxq, queues > 1);
             let ring_phys = rxq.ring.dma_addr().raw();
             let base_reg = super::rx_queue_base_reg(q);
             // SAFETY: fixture-owned fake MMIO.
@@ -1217,4 +1222,122 @@ fn smoke_rtl8127_tx_timeout_recovery_fixture() -> TestResult {
 kernel_test_in!(
     "drivers/net/rtl8127",
     smoke_rtl8127_tx_timeout_recovery_fixture
+);
+
+// ── RX descriptor validation (Linux `rtl_rx`) ───────────────────────
+
+/// Hand RX `slot` of `rxq` back to the CPU with status `status` (word
+/// 0 in the legacy format, rss_opts1 in word 3 in the RSS format),
+/// its buffer filled with `slot`-tagged bytes, as the NIC would.
+fn fixture_complete_rx(rxq: &super::RxQueue, slot: usize, status: u32, rss: bool) {
+    let word = if rss { 12 } else { 0 };
+    // SAFETY: fixture-owned RX buffer (RX_BUF_LEN bytes) and ring;
+    // slot < RING_LEN and every offset is in bounds.
+    unsafe {
+        for i in 0..128u64 {
+            rxq.pool[slot]
+                .cpu_mut_ptr_at::<u8>(i)
+                .write_volatile((slot as u8) ^ (i as u8));
+        }
+        rxq.ring
+            .cpu_mut_ptr_at::<u32>((slot * 16 + word) as u64)
+            .write_volatile(status);
+    }
+}
+
+/// Feed queue `q` the same descriptor sequence in its format and
+/// check `receive_on_queue` delivers only the valid, FCS-stripped
+/// frames. `res` is the format's RxRES bit.
+fn check_rx_validation(
+    device: &super::Rtl8127Nic,
+    q: usize,
+    rss: bool,
+    res: u32,
+) -> Result<(), &'static str> {
+    use super::RXD_FS;
+    let rxq = &device.rx_queues[q];
+    // Slot 0: LastFrag only (a fragment's tail).
+    fixture_complete_rx(rxq, 0, RXD_LS | 64, rss);
+    // Slot 1: a whole 64-byte frame.
+    fixture_complete_rx(rxq, 1, RXD_FS | RXD_LS | 64, rss);
+    // Slot 2: the format's RxRES (error summary).
+    fixture_complete_rx(rxq, 2, RXD_FS | RXD_LS | res | 64, rss);
+    // Slot 3: shorter than ETH_HLEN + ETH_FCS_LEN.
+    fixture_complete_rx(rxq, 3, RXD_FS | RXD_LS | 17, rss);
+    // Slot 4: zero length with no frag bits.
+    fixture_complete_rx(rxq, 4, 0, rss);
+    // Slot 5: the minimum accepted length.
+    fixture_complete_rx(rxq, 5, RXD_FS | RXD_LS | 18, rss);
+
+    match device.receive_on_queue(q) {
+        Some((pkt, _, _)) if pkt.is_empty() => {}
+        _ => return Err("rtl8127 RX delivered a LastFrag-only descriptor"),
+    }
+    match device.receive_on_queue(q) {
+        Some((pkt, _, _)) => {
+            if pkt.len() != 60 {
+                return Err("rtl8127 RX did not strip the FCS from a 64-byte frame");
+            }
+            if pkt.iter().enumerate().any(|(i, b)| *b != (1 ^ i as u8)) {
+                return Err("rtl8127 RX copied the wrong bytes");
+            }
+        }
+        None => return Err("rtl8127 RX missed a completed FS|LS descriptor"),
+    }
+    for msg in [
+        "rtl8127 RX delivered an RxRES descriptor",
+        "rtl8127 RX delivered a runt descriptor",
+        "rtl8127 RX delivered a zero-length descriptor",
+    ] {
+        match device.receive_on_queue(q) {
+            Some((pkt, _, _)) if pkt.is_empty() => {}
+            _ => return Err(msg),
+        }
+    }
+    match device.receive_on_queue(q) {
+        Some((pkt, _, _)) if pkt.len() == 14 => {}
+        _ => return Err("rtl8127 RX rejected a minimum-length frame"),
+    }
+    // Slot 6 is still NIC-owned from the prime.
+    if device.receive_on_queue(q).is_some() {
+        return Err("rtl8127 RX consumed a NIC-owned descriptor");
+    }
+    // Every consumed descriptor, valid or not, went back to the NIC.
+    let word = if rss { 12 } else { 0 };
+    for slot in 0..6 {
+        // SAFETY: fixture-owned RX ring; slot < RING_LEN.
+        let status = unsafe {
+            rxq.ring
+                .cpu_ptr_at::<u32>((slot * 16 + word) as u64)
+                .read_volatile()
+        };
+        if status & RXD_OWN == 0 || status & RXD_LEN_MASK != RX_BUF_LEN as u32 {
+            return Err("rtl8127 RX did not rearm a consumed descriptor");
+        }
+    }
+    Ok(())
+}
+
+fn smoke_rtl8127_rx_rejects_invalid_descriptors() -> TestResult {
+    use super::{RSS_RX_RES, RXD_RES};
+    // Legacy (single-queue) format: RxRES is bit 21 in word 0.
+    {
+        let fixture = TxTimeoutFixture::with_rx_queues(1);
+        if let Err(msg) = check_rx_validation(&fixture.device, 0, false, RXD_RES) {
+            return TestResult::Fail(msg);
+        }
+    }
+    // RSS format: rss_opts1 in word 3, RxRES (`RX_RES_RSS`) is bit
+    // 22. Both queues validate.
+    let fixture = TxTimeoutFixture::with_rx_queues(2);
+    for q in 0..2 {
+        if let Err(msg) = check_rx_validation(&fixture.device, q, true, RSS_RX_RES) {
+            return TestResult::Fail(msg);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/rtl8127",
+    smoke_rtl8127_rx_rejects_invalid_descriptors
 );

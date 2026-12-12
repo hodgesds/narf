@@ -358,7 +358,12 @@ pub(crate) const TXD_LEN_MASK: u32 = 0xFFFF;
 // RX descriptor word0 flags.
 pub(crate) const RXD_OWN: u32 = 1 << 31;
 pub(crate) const RXD_EOR: u32 = 1 << 30;
+pub(crate) const RXD_FS: u32 = 1 << 29;
 pub(crate) const RXD_LS: u32 = 1 << 28;
+/// `RxRES`: receive error summary in the default descriptor format
+/// (Linux `RxRES`); the RSS format moves it to bit 22
+/// ([`RSS_RX_RES`]).
+pub(crate) const RXD_RES: u32 = 1 << 21;
 pub(crate) const RXD_LEN_MASK: u32 = 0x3FFF;
 
 /// RX buffer size. Linux sizes every RX buffer on this family to
@@ -434,6 +439,29 @@ pub(crate) const RSS_RX_TCPT: u32 = 1 << 18;
 pub(crate) const RSS_RX_UDPT: u32 = 1 << 19;
 pub(crate) const RSS_RX_TCPFAIL: u32 = 1 << 15;
 pub(crate) const RSS_RX_UDPFAIL: u32 = 1 << 16;
+/// RSS-format receive error summary in rss_opts1 (Linux
+/// `RX_RES_RSS`, bit 22, not the default format's bit 21).
+pub(crate) const RSS_RX_RES: u32 = 1 << 22;
+
+/// Bytes of a completed RX descriptor to hand up, or 0 to drop it
+/// (Linux `rtl_rx`): the format's RxRES bit set (`RX_RES_RSS` in
+/// the RSS format), a fragmented frame (FirstFrag and LastFrag not
+/// both set), or a length outside `ETH_HLEN + ETH_FCS_LEN ..=
+/// RX_BUF_LEN` drops; otherwise the length minus the 4-byte FCS
+/// that bits[13:0] include. FS/LS/length keep their positions in
+/// both formats.
+pub(crate) fn rx_copy_len(flags_len: u32, rss: bool) -> usize {
+    let res = if rss { RSS_RX_RES } else { RXD_RES };
+    let len = (flags_len & RXD_LEN_MASK) as usize;
+    if flags_len & (RXD_FS | RXD_LS) == (RXD_FS | RXD_LS)
+        && flags_len & res == 0
+        && (18..=RX_BUF_LEN).contains(&len)
+    {
+        len - 4
+    } else {
+        0
+    }
+}
 
 /// Linux's RSS queue-count rule (`rtl8169_set_rx_ring_num`):
 /// `rounddown_pow2(min(cpu_count, RSS_MAX_QUEUES))`, minimum 1.
@@ -2219,7 +2247,9 @@ impl Rtl8127Nic {
     /// Like [`Rtl8127Nic::receive`], plus the chip's RX checksum
     /// verification result decoded from the returned descriptor.
     /// Queue 0 in the current format (legacy when single-queue,
-    /// RSS format when multi-queue).
+    /// RSS format when multi-queue). Valid frames exclude the
+    /// four-byte FCS; an invalid consumed descriptor returns an
+    /// empty buffer (see [`Rtl8127Nic::receive_on_queue`]).
     pub fn receive_with_meta(&self) -> Option<(alloc::vec::Vec<u8>, RxCsumResult)> {
         if self.suspended.load(Ordering::Acquire) {
             return None;
@@ -2235,7 +2265,11 @@ impl Rtl8127Nic {
     /// steering work by the time the pump sees the frame (the
     /// queue identity IS the steering outcome), so pumps do not
     /// forward it; it is returned for diagnostics and future
-    /// stack use. Out-of-range `q` yields `None`.
+    /// stack use. Out-of-range `q` yields `None`. Valid frames
+    /// exclude the four-byte FCS. An invalid consumed descriptor
+    /// (error, fragment, runt) returns an empty buffer so bounded
+    /// callers can keep draining; it must not be sent to the
+    /// network stack.
     pub fn receive_on_queue(
         &self,
         q: usize,
@@ -2260,6 +2294,9 @@ impl Rtl8127Nic {
         if flags_len & RXD_OWN != 0 {
             return None;
         }
+        // Linux `rtl_rx` dma_rmb(): read nothing else from the
+        // descriptor or its buffer until OWN reads clear.
+        core::sync::atomic::fence(Ordering::Acquire);
 
         // Decode the RX checksum result now, before rearming
         // overwrites the descriptor. The RSS format uses its
@@ -2292,19 +2329,19 @@ impl Rtl8127Nic {
             None
         };
 
-        let len = (flags_len & RXD_LEN_MASK) as usize;
+        // Linux `rtl_rx` validation (see `rx_copy_len`): an invalid
+        // descriptor is consumed and rearmed, returning an empty
+        // buffer that callers must not deliver.
+        let copy_len = rx_copy_len(flags_len, rss);
         let buf_phys = rxq.pool[slot].dma_addr().raw();
 
-        let mut out = alloc::vec::Vec::with_capacity(len.min(RX_BUF_LEN));
-        if flags_len & RXD_LS != 0 {
-            let copy_len = len.min(RX_BUF_LEN);
-            for i in 0..copy_len {
-                // SAFETY: this slot's RX DMA buffer is RX_BUF_LEN bytes
-                // and `i < copy_len <= RX_BUF_LEN`.
-                out.push(unsafe {
-                    core::ptr::read_volatile(rxq.pool[slot].cpu_ptr_at::<u8>(i as u64))
-                });
-            }
+        let mut out = alloc::vec::Vec::with_capacity(copy_len);
+        for i in 0..copy_len {
+            // SAFETY: this slot's RX DMA buffer is RX_BUF_LEN bytes
+            // and `i < copy_len < RX_BUF_LEN`.
+            out.push(unsafe {
+                core::ptr::read_volatile(rxq.pool[slot].cpu_ptr_at::<u8>(i as u64))
+            });
         }
 
         // Rearm the descriptor.
@@ -3309,9 +3346,18 @@ async fn rtl8127_rx_pump(device: Arc<Rtl8127Nic>, queue: usize) {
                 }
             }
         }
-        if let Some((pkt, csum, _hash)) = device.receive_on_queue(queue) {
-            let dma_buf =
-                alloc_coherent(pkt.len(), DomainId::DRIVER_0).expect("Frame alloc failed");
+        // An empty buffer is a consumed invalid descriptor (Linux
+        // `release_descriptor`): nothing to deliver.
+        if let Some((pkt, csum, _hash)) = device
+            .receive_on_queue(queue)
+            .filter(|(pkt, _, _)| !pkt.is_empty())
+        {
+            // Allocation failure drops the frame (Linux `rtl_rx`
+            // counts `rx_dropped`); it must not panic the pump.
+            let Ok(dma_buf) = alloc_coherent(pkt.len(), DomainId::DRIVER_0) else {
+                narf_scheduler::yield_now().await;
+                continue;
+            };
             let mut frame = Frame::new(dma_buf, pkt.len() as u32);
             frame.payload_mut().copy_from_slice(&pkt);
             // RX checksum verification from the descriptor: only
