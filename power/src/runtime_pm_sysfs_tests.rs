@@ -204,18 +204,32 @@ fn runtime_pm_sysfs_unmanaged_registered_and_claimed() -> TestResult {
     {
         return TestResult::Fail("unmanaged control=auto not recorded");
     }
-    // An owner registers: its state is what the same files show now.
+    // An owner registers: its state is what the same files show now, and
+    // the recorded "auto" carries into it (Linux keeps
+    // `dev->power.runtime_auto` across the bind): the probe's forbid
+    // reference is dropped, so usage falls from 2 to the probe reference
+    // alone and the file does not flip back to "on".
     let env = ManualEnv::new();
     let dev = probed(&env);
     register(addr, &dev);
     if read(&power, "runtime_status") != "active\n"
-        || read(&power, "control") != "on\n"
-        || read(&power, "runtime_usage") != "2\n"
+        || read(&power, "control") != "auto\n"
+        || read(&power, "runtime_enabled") != "enabled\n"
+        || read(&power, "runtime_usage") != "1\n"
+        || !dev.state().runtime_auto
     {
         __forget_for_test(addr);
-        return TestResult::Fail("registered owner not resolved");
+        return TestResult::Fail("recorded control=auto did not carry into the owner");
     }
-    if write(&power, "control", "auto").is_err() || !dev.state().runtime_auto {
+    // The carried policy is the owner's now: "on" forbids and takes the
+    // reference back, "auto" allows again through the same files.
+    if write(&power, "control", "on").is_err()
+        || dev.state().runtime_auto
+        || read(&power, "runtime_usage") != "2\n"
+        || write(&power, "control", "auto").is_err()
+        || !dev.state().runtime_auto
+        || read(&power, "runtime_usage") != "1\n"
+    {
         __forget_for_test(addr);
         return TestResult::Fail("control store did not reach the owner");
     }
@@ -227,6 +241,24 @@ fn runtime_pm_sysfs_unmanaged_registered_and_claimed() -> TestResult {
     __forget_for_test(addr);
     if !claimed {
         return TestResult::Fail("claimed policy must refuse with EBUSY");
+    }
+    // With no recorded "auto", a registering owner keeps its own policy:
+    // forbidden, probe and forbid references both held.
+    let addr2 = BusAddr::Pcie(narf_bus::PcieAddr {
+        segment: 0xfffe,
+        bus: 0xfe,
+        device: 0x1f,
+        function: 6,
+    });
+    __forget_for_test(addr2);
+    let dev2 = probed(&env);
+    register(addr2, &dev2);
+    let untouched = read(&power, "control") == "auto\n"
+        && !dev2.state().runtime_auto
+        && dev2.state().usage_count == 2;
+    __forget_for_test(addr2);
+    if !untouched {
+        return TestResult::Fail("owner without a recorded auto must stay forbidden");
     }
     // A power/ directory that already carries a driver group is left alone.
     let driver = Kobject::new_root("power");
