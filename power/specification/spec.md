@@ -63,6 +63,19 @@ on-line without evaluating `_PSR`, and on the ThinkPad e530 an adapter
 `Notify` re-reads `_PSR` only after a one-second EC-settle delay, from a
 delayed work rather than inside the `_Qxx` that issued the `Notify`.
 
+`battery_quirks::apply` is Linux `acpi_battery_quirks`: after both the info
+and `_BST` reads succeed, the sysfs bridge and the power-service snapshot
+correct a percentage-reporting battery (last full 100, rate unknown: last full
+becomes the design capacity, remaining that percentage of it), the 2010/2011
+ThinkPad mAh/mWh unit switch (`LENOVO` + `ThinkPad*` product version and an
+SMBIOS type-22 design capacity ten times `_BIX`'s: design, last-full, warning
+and remaining rescaled by 10000/design voltage) and a degraded battery whose
+remaining capacity overshoots its last-full capacity (clamped). Detection runs
+on every reading against the raw firmware values, which the bridge keeps.
+The battery DMI table's NEC LZ750/LS entry decodes a `_BIX` without its
+revision field (`battery_bix_broken_package`). DMI identity comes from the
+boot SMBIOS table (`BatteryQuirkPlatform::boot`).
+
 The power-supply sysfs bridge publishes only enumerated batteries/adapters.
 A battery's supply exists only while `_STA` reports the battery installed
 (`acpi_battery_update`): every battery notify (and the resume re-read, which
