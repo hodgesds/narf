@@ -6400,8 +6400,8 @@ fn run_cmd(args: &BuildArgs) -> Result<()> {
 /// aarch64 `virt` guest RAM in MiB: `qemu_guest_mem_mb`, at most 1 GiB. The
 /// kernel's TTBR1 linear map is a single 1 GiB window at PA 0x4000_0000
 /// (`KERNEL_DIRECT_MAP_PHYS_END`, built in `frame/src/aarch64/boot.S`), and
-/// the frame allocator does not yet clip the DTB's memory to it: with 2 GiB
-/// the first frame above PA 0x8000_0000 faults on its first write.
+/// the frame allocator drops the DTB's memory above it, so a bigger guest
+/// would only hold RAM the kernel ignores.
 fn aarch64_guest_mem_mb() -> u64 {
     qemu_guest_mem_mb().min(1024)
 }
