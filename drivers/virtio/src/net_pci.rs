@@ -3009,7 +3009,7 @@ impl VirtioNetPci {
     /// contract. Otherwise the legacy single-buffer path, unchanged.
     ///
     /// Zero-copy: returns the actual `DmaBuffer` the device wrote into
-    /// + total bytes (including the virtio-net header: 12 bytes, or 20
+    /// plus total bytes (including the virtio-net header: 12 bytes, or 20
     /// with HASH_REPORT negotiated). A replacement from the pair's RX
     /// pool is posted for every consumed descriptor before returning,
     /// so the device always has a place to land the next frame.
