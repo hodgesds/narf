@@ -57,6 +57,7 @@ fn brk_core_limited(
     let (arena_base, arena_top) = brk_arena(as_ref);
     let before = as_ref.brk_top().max(arena_base);
     let mut lazy_pages = alloc::vec::Vec::new();
+    let id = as_ref.identity();
     loop {
         let update = |lazy_pages| {
             as_ref.update_brk_limited(
@@ -68,6 +69,15 @@ fn brk_core_limited(
                 address_space_limit_bytes,
                 memlock_limit_bytes,
                 bypass_memlock_limit,
+                // A shrink unmaps the tail as `munmap` does: the owner rows of
+                // the file mappings it closes or cuts go, or shrink, with them.
+                |base, len| {
+                    crate::mapped_file::publish_current_punch(id, base.as_u64(), len, || {
+                        // SAFETY: `update_brk_limited` calls this with the VMA
+                        // transaction held.
+                        unsafe { as_ref.punch_fixed_locked_for_syscall(base, len) }
+                    })
+                },
             )
         };
         let result = if new_break >= arena_base && new_break < as_ref.brk_top() {
@@ -107,13 +117,13 @@ fn brk_policies(as_ref: &AddressSpace, before: u64, after: u64) {
 }
 
 /// A `brk` shrink, which Linux makes with `do_vmi_align_munmap` of
-/// `[PAGE_ALIGN(brk), PAGE_ALIGN(mm->brk))` under `mmap_write_lock`: a
-/// mapping there whose `vm_ops->may_split` refuses (`perf_mmap_may_split`)
-/// and that the range cuts fails the call, which leaves the break where it
-/// was; one wholly inside is unmapped and closed. The address space makes
-/// the unmap in its own VMA transaction, so the check and the unmap hold
-/// [`crate::mapped_file::with_unsplittable_lock`] instead, and the closed
-/// mappings' owner rows go after it.
+/// `[PAGE_ALIGN(brk), PAGE_ALIGN(mm->brk))` under `mmap_write_lock`: a sealed
+/// mapping there (`vms_gather_munmap_vmas`), or one whose `vm_ops->may_split`
+/// refuses (`perf_mmap_may_split`) and that the range cuts, fails the call,
+/// which leaves the break where it was; the mappings there are unmapped and
+/// closed, or cut, with their owner rows (the unmap the update makes). The
+/// address space makes the unmap in its own VMA transaction, so the checks
+/// and the unmap hold [`crate::mapped_file::with_unsplittable_lock`] instead.
 fn brk_shrink(
     as_ref: &AddressSpace,
     new_break: u64,
@@ -125,15 +135,13 @@ fn brk_shrink(
         let new_end = new_break.saturating_add(0xFFF) & !0xFFF;
         let old_end = current.saturating_add(0xFFF) & !0xFFF;
         let unmaps = new_break < current && new_end < old_end;
-        if unmaps && crate::mapped_file::split_refused(id, new_end, old_end) {
+        if unmaps
+            && (handler_sys_mseal::range_is_sealed(id, new_end, old_end - new_end)
+                || crate::mapped_file::split_refused(id, new_end, old_end))
+        {
             return narf_memory::BrkUpdateResult::Complete(current);
         }
-        let result = update();
-        if unmaps && matches!(result, narf_memory::BrkUpdateResult::Complete(value) if value == new_break)
-        {
-            crate::mapped_file::retire_unsplittable_within(id, new_end, old_end);
-        }
-        result
+        update()
     })
 }
 

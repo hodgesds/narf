@@ -90,6 +90,75 @@ fn smoke_abi_mem_brk_shrink_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_mem_brk_shrink_neg);
 
+/// A `brk` shrink unmaps `[PAGE_ALIGN(brk), PAGE_ALIGN(mm->brk))` as `munmap`
+/// does (`do_vmi_align_munmap`): a file mapping placed in the heap with
+/// `MAP_FIXED` loses the part the shrink covers, and its owner row with it,
+/// while a sealed mapping there fails the shrink (`vms_gather_munmap_vmas`)
+/// and the break stays where it was.
+fn smoke_abi_mem_brk_shrink_unmaps_file_mappings() -> TestResult {
+    const PAGE: u64 = 4096;
+    const MAP_SHARED_FIXED: u64 = 0x01 | 0x10;
+    with_setup(|| {
+        with_mem_test_as(|as_ref| {
+            let brk = |to: u64| call(Syscall::Brk.raw(), a0(to)).map(|value| value as u64);
+            let base = brk(0).ok_or("brk(0) failed")?;
+            let top = base + 8 * PAGE;
+            if brk(top) != Some(top) {
+                return Err("brk growth failed");
+            }
+            let fd = match call(
+                Syscall::MemfdCreate.raw(),
+                a1(c"abi-brk".as_ptr() as u64, 0),
+            ) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("memfd_create failed"),
+            };
+            let result = (|| {
+                if call(Syscall::Ftruncate.raw(), a1(fd, 3 * PAGE)) != Some(0) {
+                    return Err("ftruncate of the memfd failed");
+                }
+                let at = base + 5 * PAGE;
+                let args = SyscallArgs {
+                    arg0: at,
+                    arg1: 3 * PAGE,
+                    arg2: 3,
+                    arg3: MAP_SHARED_FIXED,
+                    arg4: fd,
+                    arg5: 0,
+                };
+                if call(Syscall::Mmap.raw(), args) != Some(at as i64) {
+                    return Err("MAP_FIXED of the memfd in the heap failed");
+                }
+                let id = as_ref.identity();
+                if brk(base + 6 * PAGE) != Some(base + 6 * PAGE) {
+                    return Err("a brk shrink over a file mapping failed");
+                }
+                if crate::mapped_file::shared_file_at(id, at).is_none() {
+                    return Err("the part of the file mapping below the break went");
+                }
+                if crate::mapped_file::shared_file_at(id, at + PAGE).is_some()
+                    || crate::mapped_file::shared_file_at(id, at + 2 * PAGE).is_some()
+                {
+                    return Err("the brk shrink left the file mapping's owner row behind");
+                }
+                if call(Syscall::Mseal.raw(), a2(at, PAGE, 0)) != Some(0) {
+                    return Err("mseal of the file mapping failed");
+                }
+                if brk(base + 4 * PAGE) != Some(base + 6 * PAGE) {
+                    return Err("a brk shrink over a sealed mapping moved the break");
+                }
+                if crate::mapped_file::shared_file_at(id, at).is_none() {
+                    return Err("a refused brk shrink unmapped a sealed mapping");
+                }
+                Ok(())
+            })();
+            let _ = call(Syscall::Close.raw(), a0(fd));
+            result
+        })
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mem_brk_shrink_unmaps_file_mappings);
+
 // ── MemfdCreate (319) ────────────────────────────────────────────────
 // NARF shape: (name_ptr, name_len, flags). Returns a fresh fd (>=0) on
 // success, ok(-1) sentinel only if the fd table is exhausted.
