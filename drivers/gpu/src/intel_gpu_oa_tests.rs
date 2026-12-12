@@ -2464,72 +2464,43 @@ kernel_test_in!(
     smoke_i915_read_filters_foreign_context_reports
 );
 
-/// A 64-byte execbuffer2 request at 0x4000 with one object at 0x5000:
-/// `cliprects_ptr` at 0x6000 heads the extension chain when
-/// USE_EXTENSIONS is set, and is a plain zero otherwise.
-fn exec_wire_with_extensions(wire: &Wire, use_extensions: bool) -> crate::intel_gpu_exec::ExecWire {
-    let mut request = [0u8; 64];
-    put64(&mut request, 0, 0x5000);
-    put32(&mut request, 8, 1);
-    put64(
-        &mut request,
-        40,
-        crate::intel_gpu_uapi::EXEC_NO_RELOC
-            | if use_extensions {
-                crate::intel_gpu_uapi::EXEC_USE_EXTENSIONS
-            } else {
-                0
-            },
-    );
-    if use_extensions {
-        put64(&mut request, 32, 0x6000);
-    }
-    wire.put(0x4000, &request);
-    wire.put(0x5000, &[0u8; 56]);
-    crate::intel_gpu_exec::ExecWire::read(wire, 0x4000, true).unwrap()
-}
-
-/// One `i915_user_extension` head at `at`: 32-byte base (next, name,
-/// flags, rsvd) plus the ext_perf `flags` and `oa_format` words.
-fn perf_extension_wire(wire: &Wire, at: u64, next: u64, name: u32, flags: u64, oa_format: u64) {
+/// One `i915_user_extension` head at 0x6000 (32-byte base: next, name,
+/// flags, rsvd) plus two trailing words, and the 64-byte execbuffer2
+/// request whose cliprects_ptr heads it under USE_EXTENSIONS.
+fn extension_chain(wire: &Wire, name: u32) -> [u8; 64] {
     let mut ext = [0u8; 48];
-    put64(&mut ext, 0, next);
     put32(&mut ext, 8, name);
-    put64(&mut ext, 32, flags);
-    put64(&mut ext, 40, oa_format);
-    wire.put(at, &ext);
+    wire.put(0x6000, &ext);
+    let mut request = [0u8; 64];
+    put64(&mut request, 40, crate::intel_gpu_uapi::EXEC_USE_EXTENSIONS);
+    put64(&mut request, 32, 0x6000);
+    request
 }
 
-fn smoke_execbuffer_ext_perf_parses_oa_format() -> TestResult {
-    use crate::intel_gpu_uapi::EXECBUFFER_EXT_PERF;
+fn smoke_execbuffer_extension_table_is_timeline_fences_only() -> TestResult {
+    use crate::drm::syncobj::SyncObjTable;
+    use crate::intel_gpu_exec_sync::SyncRequest;
     let wire = Wire::new();
-    // A perf extension with a zero flags word yields its OA format.
-    perf_extension_wire(&wire, 0x6000, 0, EXECBUFFER_EXT_PERF, 0, 10);
-    let exec = exec_wire_with_extensions(&wire, true);
-    assert_eq!(exec.perf_extension(&wire), Ok(Some(10)));
-    // Without USE_EXTENSIONS the cliprects fields are clip rects, not
-    // extensions: no walk happens.
-    let exec = exec_wire_with_extensions(&wire, false);
-    assert_eq!(exec.perf_extension(&wire), Ok(None));
-    // An unknown extension name is rejected.
-    perf_extension_wire(&wire, 0x6000, 0, 99, 0, 10);
-    let exec = exec_wire_with_extensions(&wire, true);
-    assert_eq!(exec.perf_extension(&wire), Err(FsError::InvalidData));
-    // A second perf extension is rejected (Linux holds each extension
-    // at most once).
-    perf_extension_wire(&wire, 0x6000, 0x6040, EXECBUFFER_EXT_PERF, 0, 10);
-    perf_extension_wire(&wire, 0x6040, 0, EXECBUFFER_EXT_PERF, 0, 10);
-    let exec = exec_wire_with_extensions(&wire, true);
-    assert_eq!(exec.perf_extension(&wire), Err(FsError::InvalidData));
-    // A nonzero perf flags word is rejected (MBZ).
-    perf_extension_wire(&wire, 0x6000, 0, EXECBUFFER_EXT_PERF, 1, 10);
-    let exec = exec_wire_with_extensions(&wire, true);
-    assert_eq!(exec.perf_extension(&wire), Err(FsError::InvalidData));
+    let table = IrqSafeSpinLock::new(SyncObjTable::new());
+    // The proposed ext_perf (name 1) never merged into Linux: like every
+    // name outside execbuf_extensions[] it is -EINVAL, whatever trailing
+    // words a fictitious flags/oa_format layout would have read.
+    for name in [1, 2, 99] {
+        let request = extension_chain(&wire, name);
+        assert!(matches!(
+            SyncRequest::read(&wire, &request, &table),
+            Err(FsError::InvalidData)
+        ));
+    }
+    // TIMELINE_FENCES (0) with a zero fence_count is the one accepted
+    // extension and carries no dependencies.
+    let request = extension_chain(&wire, 0);
+    assert!(SyncRequest::read(&wire, &request, &table).is_ok());
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/intel_gpu_oa",
-    smoke_execbuffer_ext_perf_parses_oa_format
+    smoke_execbuffer_extension_table_is_timeline_fences_only
 );
 
 fn smoke_oa_exec_queue_oar_oac_streams() -> TestResult {

@@ -129,11 +129,10 @@ impl SyncRequest {
         };
         if extensions {
             // parse_execbuf2_extensions: i915_user_extensions over
-            // execbuf_extensions[] (TIMELINE_FENCES = 0, EXECBUFFER_EXT_PERF = 1).
+            // execbuf_extensions[], whose only entry is TIMELINE_FENCES = 0;
+            // every other name (including the never-merged ext_perf = 1)
+            // is -EINVAL.
             abi::user_extensions(user, pointer, |address, name| {
-                if name == abi::EXECBUFFER_EXT_PERF {
-                    return Ok(());
-                }
                 if name != abi::EXECBUFFER_EXT_TIMELINE_FENCES {
                     return Err(FsError::InvalidData);
                 }

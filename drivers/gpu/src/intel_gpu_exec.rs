@@ -50,10 +50,11 @@ pub struct ExecRequest {
     /// engine-map index before interpreting legacy-only selector flags.
     pub ring: u32,
     /// Linux `I915_REQUEST_NOPREEMPT` for this request: set by the
-    /// execbuffer path when the submission carries the ext_perf extension
-    /// on a context pinned by a HOLD_PREEMPTION OA stream. The scheduler
-    /// honors it at submit; submission is NotImplemented today, so the
-    /// flag is recorded here as the software-complete seam.
+    /// execbuffer path when an OA stream pinned this context with
+    /// HOLD_PREEMPTION (Linux `intel_context_set_nopreempt` at stream
+    /// enable; there is no per-execbuffer perf extension in the merged
+    /// ABI). Carried into the `ResidentBatch`; the scheduler honors it
+    /// in the GuC Policy preemption-timeout KLV.
     pub no_preempt: bool,
     pub batch_va: u64,
     pub batch_len: u64,
@@ -186,6 +187,7 @@ impl ExecRequest {
             space,
             format,
             platform,
+            no_preempt: self.no_preempt,
             address: self.batch_va,
             length: self.batch_len,
             user_fence: None,
@@ -327,66 +329,6 @@ impl ExecWire {
         request
     }
 
-    pub(crate) fn flags(&self) -> u64 {
-        u64_at(&self.request, 40)
-    }
-
-    /// With I915_EXEC_USE_EXTENSIONS set, the extension chain head; with
-    /// it clear, the DRI1 cliprects pointer. Only the extension path reads
-    /// it as a chain (see `perf_extension`).
-    pub(crate) fn cliprects_ptr(&self) -> u64 {
-        u64_at(&self.request, 32)
-    }
-
-    /// Linux `parse_execbuf2_extensions`: when I915_EXEC_USE_EXTENSIONS is
-    /// set, `cliprects_ptr` heads a chain of `i915_user_extension`
-    /// structs; walk it and return the OA format selector of the
-    /// `drm_i915_gem_execbuffer_ext_perf` extension, if present.
-    /// `EXECBUFFER_EXT_TIMELINE_FENCES` is skipped here and parsed by
-    /// `SyncRequest::read`; any other extension name is rejected, a second
-    /// perf extension is rejected (Linux requires the chain to hold each
-    /// extension at most once), and a nonzero perf `flags` word is
-    /// rejected (MBZ). Without USE_EXTENSIONS the cliprects fields are clip
-    /// rects, not extensions, and no walk happens. The caller applies the
-    /// HOLD_PREEMPTION rule to the returned selector; this function only
-    /// parses and validates it.
-    pub(crate) fn perf_extension(&self, user: &dyn IoctlContext) -> Result<Option<u64>, FsError> {
-        if self.flags() & abi::EXEC_USE_EXTENSIONS == 0 {
-            return Ok(None);
-        }
-        let mut perf: Option<u64> = None;
-        abi::user_extensions(user, self.cliprects_ptr(), |address, name| {
-            if name == abi::EXECBUFFER_EXT_TIMELINE_FENCES {
-                return Ok(());
-            }
-            if name != abi::EXECBUFFER_EXT_PERF {
-                return Err(FsError::InvalidData);
-            }
-            if perf.is_some() {
-                return Err(FsError::InvalidData);
-            }
-            let mut word = [0u8; 8];
-            user.read(
-                address
-                    .checked_add(abi::EXECBUFFER_EXT_PERF_FLAGS_OFF)
-                    .ok_or(FsError::BadAddress)?,
-                &mut word,
-            )?;
-            if u64::from_le_bytes(word) != 0 {
-                return Err(FsError::InvalidData);
-            }
-            user.read(
-                address
-                    .checked_add(abi::EXECBUFFER_EXT_PERF_OA_FORMAT_OFF)
-                    .ok_or(FsError::BadAddress)?,
-                &mut word,
-            )?;
-            perf = Some(u64::from_le_bytes(word));
-            Ok(())
-        })?;
-        Ok(perf)
-    }
-
     /// eb_lookup_vmas and the batch selection, after the fences.
     pub(crate) fn resolve(self, gem: &GemState) -> Result<ExecRequest, FsError> {
         let request = &self.request;
@@ -480,7 +422,7 @@ impl ExecWire {
             context_id: u64_at(request, 48) as u32,
             ring: (flags & (0x3f | abi::EXEC_BSD_MASK)) as u32,
             // Set by the execbuffer path after the HOLD_PREEMPTION check;
-            // resolution alone cannot see the extension or the namespace.
+            // resolution alone cannot see the pin namespace.
             no_preempt: false,
             batch_va: batch.va + start,
             batch_len,
@@ -575,6 +517,10 @@ pub struct ResidentBatch {
     space: AddressSpace,
     format: PteFormat,
     platform: Option<GtPlatform>,
+    /// HOLD_PREEMPTION hold on the submitting i915 context (see
+    /// `ExecRequest::no_preempt`); native Xe batches leave it clear and
+    /// carry the OA NO_PREEMPT override on the claimed queue instead.
+    no_preempt: bool,
     address: u64,
     length: u64,
     user_fence: Option<(u64, u64)>,
@@ -883,6 +829,7 @@ impl ResidentBatch {
             space,
             format,
             platform: Some(platform),
+            no_preempt: false,
             address: address.unwrap_or(0),
             length,
             user_fence,
@@ -1104,6 +1051,9 @@ impl ResidentBatch {
         Ok(changed)
     }
 
+    pub(crate) fn no_preempt(&self) -> bool {
+        self.no_preempt
+    }
     pub(crate) fn user_fence(&self) -> Option<(u64, u64)> {
         self.user_fence
     }
@@ -1403,6 +1353,9 @@ pub mod tests {
             };
             if batch.format() != expected {
                 return TestResult::Fail("platform must select its PTE format");
+            }
+            if batch.no_preempt() {
+                return TestResult::Fail("native Xe batch must not carry the i915 hold");
             }
         }
         // Linux parity: no 4096-mapping cap on a job's tables. Null
