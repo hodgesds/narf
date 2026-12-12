@@ -22,9 +22,10 @@ pub struct VirtqDesc {
     pub next: u16,
 }
 
-pub const VIRTQ_DESC_F_NEXT: u16 = 1;
-pub const VIRTQ_DESC_F_WRITE: u16 = 2;
-pub const VIRTQ_DESC_F_INDIRECT: u16 = 4;
+// Descriptor flags (VirtIO 1.2 §2.7.5): shared with `virtio_blk.ko`.
+pub use narf_drivers_virtio_blk::defs::{
+    VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
+};
 
 /// Used ring element.
 /// VirtIO 1.2 §3.2.1.3.

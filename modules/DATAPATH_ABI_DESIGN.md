@@ -753,6 +753,18 @@ transfer). `narf-drivers-usb/msc-module-only` steps the built-in binder
 aside. `usb-storage-module-block-smoke` proves it with the same
 write/read-back/image check as the NVMe smoke, over QEMU's `usb-storage`.
 
+`virtio_blk.ko` (`drivers/virtio/blk`, `narf-drivers-virtio-blk`) is a
+second PCI consumer. It finds the virtio common, notify and
+device-configuration structures with `narf_pci_config_read32`, maps their
+BARs with `narf_bar_map_control`, runs queue 0 as one split virtqueue in a
+module-owned DMA page (header → data → status chains, a 64 KiB data
+buffer), kicks the notify register and polls the used index with
+`narf_dma_wait8`; it publishes `vd<letter>` with the device's block size,
+read-only and volatile-cache flags. Exit resets the device before its DMA
+is released. `narf-drivers-virtio/virtio-blk-module-only` withdraws the
+built-in `virtio-blk-pci` initcall. It is built by CI's `build-module` job;
+there is no QEMU smoke for it yet.
+
 ## USB device poller and the regulatory domain
 
 Status: **implemented; `rtw88.ko` (`drivers/wireless/rtw`, RTL8821CU /

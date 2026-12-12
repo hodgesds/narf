@@ -46,6 +46,7 @@ members = [
     "drivers",
     "drivers/runtime",
     "drivers/virtio",
+    "drivers/virtio/blk",
     "block",
     "crypto",
     "net",
