@@ -1,0 +1,51 @@
+# system76-kbd — System76 ACPI keyboard-backlight LED, dual-build.
+#
+# The keyboard-backlight half of Linux `system76_acpi.c`
+# (`system76_acpi::kbd_backlight`, GKBL/SKBL or GKBB/SKBB on the
+# `17761776` device), in its own crate so it builds two ways from one
+# source, like `drivers/usb/ftdi/`:
+#
+#   * `builtin` (default): the shared definitions and the pure
+#     keyboard-backlight state machine only (`defs`, `kbd`). The
+#     built-in System76 driver (`narf-drivers-platform`,
+#     `system76_acpi.rs`) re-exports `defs::SYSTEM76_ACPI_HID` and keeps
+#     the battery thresholds; it registers no keyboard LED, so the
+#     built-in behaviour is unchanged.
+#   * `module`: built to a relocatable `.ko` via
+#     `cargo narf build build-module --package narf-drivers-platform-system76-kbd \
+#        --no-default-features --features module`. No kernel crates: the
+#     driver registers through the `narf_register_acpi_driver` /
+#     `narf_aml_evaluate_method` / `narf_acpi_register_notify_handler` /
+#     `narf_led_register` KSYMTAB exports, the same family as
+#     `drivers/platform/thinkpad_led`.
+
+[package]
+name         = "narf-drivers-platform-system76-kbd"
+description  = "System76 ACPI keyboard-backlight LED — shared state machine built in, or a working loadable module."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_platform_system76_kbd"
+path = "src/lib.rs"
+# rlib for the built-in facade dependency. The `.ko` build overrides this
+# to `staticlib` via `cargo narf build build-module`.
+
+[features]
+default = ["builtin"]
+# The shared code has no kernel dependencies, so neither build pulls any.
+builtin = []
+# Module: NO kernel crates. The only undefined symbols in the `.ko` are the
+# C-ABI KSYMTAB exports; `cargo narf build build-module`'s `nm -u` gate enforces that.
+module = []
+
+[dependencies]
+# Always present: a decl-macro crate with no object code of its own, so it is
+# safe to link into the `.ko`.
+narf-driver-macros = { path = "../../../driver-macros" }
+
+[lints]
+workspace = true
