@@ -1040,6 +1040,27 @@ and bidirectional TCP on a physical port with Ethernet LSO enabled.
 Loadable-module qualification still requires cold boot, link negotiation,
 ARP/DHCP and bidirectional TCP/UDP on hardware.
 
+### i40e loadable module
+
+`narf-drivers-net-i40e --no-default-features --features module` builds a
+single-queue `.ko` over `drivers/net/module_platform.rs`. It matches the
+built-in PCI id table, waits up to GRSTDEL x 20 x 100 ms for a pending global
+reset (skipping the PF software reset when one was in progress), then performs
+the PF reset, admin queue bring-up (32-entry ASQ/ARQ in coherent DMA), HMC
+direct-mode segment 0, main-VSI queue map, one TX/RX context pair, own-MAC
+and broadcast filters and AQ link status. The VSI, IRQ and HMC object-size
+helpers are compiled from the built-in sources; the AQ transport is a
+module-only shim. One MSI-X vector (entry 0) carries admin, fatal and queue
+causes; without MSI-X the module polls. TX frames are padded to
+`I40E_MIN_TX_LEN` (17) and completed by head write-back; RX uses 2 KiB
+single-buffer descriptors with MTU 1500 (1522-byte frames). RX cleaning is
+serialized between the poller and the synchronous drain callback. A TX
+timeout resets the TX queue in place; a fatal cause, AQ timeout or failed
+queue reset rebuilds the PF, and only a failed rebuild marks the device
+dead. RSS/multi-queue, offloads, VLAN, MTU changes, SR-IOV, DCB, PTP and PM
+are built-in only. The module is licensed GPL-2.0-only because it compiles
+GPL-2.0-only built-in files.
+
 ## 4. Invariants & safety properties
 
 - Received frames are placed into buffers the driver domain *owns*; no

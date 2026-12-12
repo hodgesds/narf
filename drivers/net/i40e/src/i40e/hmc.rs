@@ -68,10 +68,16 @@
 //! an exact inverse in [`read_ctx_field`] so the smokes can
 //! round-trip every field in the real tables.
 
+// The `module` build (`module_hw.rs`) compiles this file for its tables
+// and packer only; `LanHmc` below is the built-in `narf_io` backing.
+#[cfg(feature = "builtin")]
 use narf_bus::MmioRegion;
+#[cfg(feature = "builtin")]
 use narf_io::{alloc_coherent, DmaBuffer};
+#[cfg(feature = "builtin")]
 use narf_lib::id::DomainId;
 
+#[cfg(feature = "builtin")]
 use super::I40eError;
 
 // ── FPM geometry (i40e_lan_hmc.h) ───────────────────────────────────
@@ -509,6 +515,7 @@ pub struct HmcObject {
 
 /// The LAN HMC for one PF: a single direct-mode backing page plus the
 /// FPM placement of the TX and RX context classes.
+#[cfg(feature = "builtin")]
 #[derive(Debug)]
 pub struct LanHmc {
     /// Direct-mode SD backing page.
@@ -523,6 +530,7 @@ pub struct LanHmc {
     pub hmc_fn_id: u8,
 }
 
+#[cfg(feature = "builtin")]
 impl LanHmc {
     /// Size and allocate LAN objects without publishing DMA addresses.
     ///
