@@ -169,6 +169,31 @@ fn amd_perfmon_v2() -> bool {
     unsafe { cpuid(0x8000_0000, 0).0 >= 0x8000_0022 && cpuid(0x8000_0022, 0).0 & 1 != 0 }
 }
 
+/// The core PMC count a PerfMonV2 CPUID leaf reports: EBX[3:0]
+/// (`num_core_pmc`, Linux `amd_core_pmu_init`). A zero field is not a
+/// usable enumeration, so it falls back to the Family 17h/19h count; a
+/// larger field is capped at the counters NARF tracks. Allocating past
+/// the enumerated count programs a counter the CPU does not have, which
+/// reads back exactly zero while its siblings count.
+const fn amd_num_core_pmc(ebx: u32) -> u8 {
+    match (ebx & 0xf) as u8 {
+        0 => AMD_F17H_NUM_GP_COUNTERS,
+        n if n > AMD_F17H_NUM_GP_COUNTERS => AMD_F17H_NUM_GP_COUNTERS,
+        n => n,
+    }
+}
+
+/// The AMD core PMC count of this CPU: the PerfMonV2 enumeration when the
+/// leaf is present, else the Family 17h/19h count.
+fn amd_counter_count() -> u8 {
+    if amd_perfmon_v2() {
+        // SAFETY: `amd_perfmon_v2` checked the maximum extended leaf.
+        amd_num_core_pmc(unsafe { cpuid(0x8000_0022, 0).1 })
+    } else {
+        AMD_F17H_NUM_GP_COUNTERS
+    }
+}
+
 /// Derive the AMD event-select MSR address for GP counter `idx`.
 ///
 /// Layout: CTL0=0xC0010200, CTL1=0xC0010202, …
@@ -765,7 +790,7 @@ pub fn detect() -> Option<PmuBackend> {
         }
         Some(PmuBackend {
             vendor: PmuVendor::Amd,
-            n_counters: AMD_F17H_NUM_GP_COUNTERS,
+            n_counters: amd_counter_count(),
             counter_width: 48, // F17h counters are 48-bit
         })
     } else {
@@ -2377,6 +2402,21 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("arch/pmu", smoke_pmu_amd_msr_address);
+
+    fn amd_num_core_pmc_decodes_perfmon_v2_leaf() -> TestResult {
+        // EBX[3:0] is the count; unrelated EBX bits do not leak in, a zero
+        // field falls back, and an over-large field is capped.
+        let ok = amd_num_core_pmc(6) == 6
+            && amd_num_core_pmc(4) == 4
+            && amd_num_core_pmc(0xffff_fff4) == 4
+            && amd_num_core_pmc(0) == AMD_F17H_NUM_GP_COUNTERS
+            && amd_num_core_pmc(15) == AMD_F17H_NUM_GP_COUNTERS;
+        if !ok {
+            return TestResult::Fail("AMD PerfMonV2 counter count decode");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("arch/pmu", amd_num_core_pmc_decodes_perfmon_v2_leaf);
 
     // ── Test 3: PerfEvtSel encode (event + umask + cmask + flags) ─
 
