@@ -69,10 +69,12 @@ impl PowerSource for AcAdapter {
 }
 
 /// Stage::Subsys init. No-op when no `ACPI0003` device is present
-/// (desktop / virtual host without AC adapter telemetry).
+/// (desktop / virtual host without AC adapter telemetry). Registers only
+/// the adapters that probed: one whose `_PSR` fails at probe is not
+/// bound, as `acpi_ac_probe` fails with `-ENODEV`.
 pub fn init() {
     const NAMES: &[&str] = &["AC0", "AC1", "AC2", "AC3"];
-    for (i, dev) in ac::enumerate().into_iter().enumerate() {
+    for (i, dev) in ac::adapters().into_iter().enumerate() {
         let name: &'static str = NAMES.get(i).copied().unwrap_or("ACX");
         if let Ok(ac) = AcAdapter::probe(dev, name) {
             register_source(Arc::new(ac));

@@ -148,6 +148,14 @@ pub enum FieldAccessError {
     Unsupported,
     /// Field bit-length > 64. `read_field` returns `u64` only.
     TooWide,
+    /// An EmbeddedControl transaction did not complete in time: the
+    /// EC never cleared IBF / set OBF within `EC_TIMEOUT_MS`, or the
+    /// EC's global lock could not be taken. Linux's
+    /// `acpi_ec_space_handler` (drivers/acpi/ec.c) turns the
+    /// transaction's `-ETIME` into `AE_TIME`, which aborts the AML
+    /// method; this is that error, kept distinct from a missing EC
+    /// (`Unsupported`) so a transient EC stall is not a zero read.
+    Timeout,
 }
 
 // ── Static storage ────────────────────────────────────────────────────────────
@@ -658,7 +666,7 @@ fn ec_wait_ibf_clear() -> Result<(), FieldAccessError> {
     if done {
         Ok(())
     } else {
-        Err(FieldAccessError::Unsupported)
+        Err(FieldAccessError::Timeout)
     }
 }
 
@@ -678,7 +686,7 @@ fn ec_wait_obf_set() -> Result<(), FieldAccessError> {
     if done {
         Ok(())
     } else {
-        Err(FieldAccessError::Unsupported)
+        Err(FieldAccessError::Timeout)
     }
 }
 
@@ -686,7 +694,7 @@ fn ec_wait_obf_set() -> Result<(), FieldAccessError> {
 fn ec_read_byte(offset: u8) -> Result<u8, FieldAccessError> {
     // Shared gate (#913): the whole command → address → data
     // sequence must not interleave with any other EC transaction.
-    let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Unsupported)?;
+    let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Timeout)?;
     ec_read_byte_under_gate(offset)
 }
 
@@ -714,7 +722,7 @@ fn ec_read_byte_under_gate(offset: u8) -> Result<u8, FieldAccessError> {
 #[cfg(target_arch = "x86_64")]
 fn ec_write_byte(offset: u8, val: u8) -> Result<(), FieldAccessError> {
     // Shared gate (#913): see ec_read_byte.
-    let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Unsupported)?;
+    let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Timeout)?;
     ec_write_byte_under_gate(offset, val)
 }
 
@@ -784,7 +792,7 @@ pub fn ec_status() -> Result<u8, FieldAccessError> {
 #[cfg(target_arch = "x86_64")]
 pub fn ec_query() -> Result<u8, FieldAccessError> {
     // Shared gate (#913): see ec_read_byte.
-    let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Unsupported)?;
+    let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Timeout)?;
     let (data, cmd) = match *EC_PORTS.lock() {
         Some(p) => p,
         None => return Err(FieldAccessError::Unsupported),
@@ -1269,6 +1277,49 @@ fn check_unit_bounds(
     Ok(())
 }
 
+/// Assemble one EmbeddedControl access unit from `width` byte reads
+/// starting at EC offset `first`. An EC that times out fails the whole
+/// access with [`FieldAccessError::Timeout`], as Linux's
+/// `acpi_ec_space_handler` (drivers/acpi/ec.c) returns `AE_TIME` and the
+/// method aborts: a stalled EC must not read as a live zero. Any other
+/// byte failure — no EC discovered at boot, or a non-x86 build — keeps
+/// the legacy zero read so non-EC platforms keep working.
+pub(crate) fn ec_unit_read(
+    first: u64,
+    width: usize,
+    mut read_byte: impl FnMut(u8) -> Result<u8, FieldAccessError>,
+) -> Result<u64, FieldAccessError> {
+    let mut acc = 0u64;
+    for i in 0..width.min(8) {
+        let byte = match read_byte((first + i as u64) as u8) {
+            Ok(byte) => byte,
+            Err(FieldAccessError::Timeout) => return Err(FieldAccessError::Timeout),
+            Err(_) => 0,
+        };
+        acc |= (byte as u64) << (i * 8);
+    }
+    Ok(acc)
+}
+
+/// Write one EmbeddedControl access unit as `width` byte writes starting
+/// at EC offset `first`. Same contract as [`ec_unit_read`]: a timed-out
+/// EC fails the access (and stops the unit there); a missing EC is the
+/// legacy silent no-op.
+pub(crate) fn ec_unit_write(
+    first: u64,
+    width: usize,
+    val: u64,
+    mut write_byte: impl FnMut(u8, u8) -> Result<(), FieldAccessError>,
+) -> Result<(), FieldAccessError> {
+    for i in 0..width.min(8) {
+        let byte = ((val >> (i * 8)) & 0xff) as u8;
+        if write_byte((first + i as u64) as u8, byte) == Err(FieldAccessError::Timeout) {
+            return Err(FieldAccessError::Timeout);
+        }
+    }
+    Ok(())
+}
+
 fn read_unit(
     region: &OpRegionInfo,
     byte_offset_in_region: u64,
@@ -1299,22 +1350,13 @@ fn read_unit(
             None => Err(FieldAccessError::Unsupported),
         },
         // EC: drive the firmware command/data-port protocol.
-        // Returns 0 (instead of Unsupported) when EC ports
-        // weren't discovered at boot, so non-EC platforms keep
-        // working.
-        RegionSpace::EmbeddedCtl => {
-            // EC byte offsets fit in u8: `check_unit_bounds`
-            // above already rejected any unit whose end exceeds
-            // the 256-byte EC window, so `byte_offset + i` can
-            // never wrap here (SEC-F5).
-            let mut acc = 0u64;
-            for i in 0..width.min(8) {
-                let off = (byte_offset_in_region + i as u64) as u8;
-                let b = ec_read_byte(off).unwrap_or(0);
-                acc |= (b as u64) << (i * 8);
-            }
-            Ok(acc)
-        }
+        // Reads 0 (instead of Unsupported) when EC ports weren't
+        // discovered at boot, so non-EC platforms keep working; an
+        // EC that times out fails the access (see `ec_unit_read`).
+        // EC byte offsets fit in u8: `check_unit_bounds` above
+        // already rejected any unit whose end exceeds the 256-byte
+        // EC window, so `byte_offset + i` can never wrap (SEC-F5).
+        RegionSpace::EmbeddedCtl => ec_unit_read(byte_offset_in_region, width, ec_read_byte),
         // GenericSerialBus: route to the registered dispatcher.
         // The dispatcher (typically drivers/i2c installed at
         // Stage::Device) walks region.path → parent device →
@@ -1410,14 +1452,8 @@ fn write_unit(
         // EC writes — drive the WR_EC protocol. The `as u8`
         // cast is in-range: `check_unit_bounds` rejected any
         // unit whose end exceeds the 256-byte EC window (SEC-F5).
-        RegionSpace::EmbeddedCtl => {
-            for i in 0..width.min(8) {
-                let off = (byte_offset_in_region + i as u64) as u8;
-                let v = ((val >> (i * 8)) & 0xff) as u8;
-                let _ = ec_write_byte(off, v);
-            }
-            Ok(())
-        }
+        // A timed-out EC fails the write (see `ec_unit_write`).
+        RegionSpace::EmbeddedCtl => ec_unit_write(byte_offset_in_region, width, val, ec_write_byte),
         RegionSpace::GenericSerialBus => {
             let _ = gsb_dispatch(
                 &region.path,
