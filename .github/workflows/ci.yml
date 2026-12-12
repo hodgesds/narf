@@ -160,7 +160,7 @@ jobs:
   # built by the second step below (issue #2860).
   #
   # Gated on the lint gate like every other test job, and skipped on a
-  # docs-only diff (`docs_only`): thirteen `.ko` builds per arch is the
+  # docs-only diff (`docs_only`): fourteen `.ko` builds per arch is the
   # most expensive unconditional work in the workflow, and a
   # documentation change cannot break it. The job builds `.ko` outputs
   # only; it uploads no artifacts.
@@ -203,9 +203,9 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # The five dual-build crates with real `.ko` datapaths outside wifi
-      # (issue #2860): e1000 + igc (net), FTDI + USB mass storage (usb),
-      # NVMe (storage). Same invocation as the wifi step; the `nm -u`
+      # The six dual-build crates with real `.ko` datapaths outside wifi
+      # (issue #2860): e1000 + igc (net), FTDI + CP210x + USB mass storage
+      # (usb), NVMe (storage). Same invocation as the wifi step; the `nm -u`
       # KSYMTAB gate inside `build-module` is crate-agnostic (it reads
       # the allowed set from `modules/src/kabi.rs` at build time), so no
       # xtask change is needed to cover them.
@@ -215,6 +215,7 @@ jobs:
           for pkg in \
             narf-drivers-net-e1000 \
             narf-drivers-net-igc \
+            narf-drivers-usb-cp210x \
             narf-drivers-usb-ftdi \
             narf-drivers-usb-storage \
             narf-drivers-nvme; do

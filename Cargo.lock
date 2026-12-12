@@ -2689,6 +2689,7 @@ dependencies = [
  "narf-drivers-fingerprint",
  "narf-drivers-leds",
  "narf-drivers-sound",
+ "narf-drivers-usb-cp210x",
  "narf-drivers-usb-ftdi",
  "narf-drivers-usb-storage",
  "narf-drivers-video",
@@ -2707,6 +2708,13 @@ dependencies = [
  "narf-power",
  "narf-scheduler",
  "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-usb-cp210x"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
 ]
 
 [[package]]

@@ -146,12 +146,14 @@ static KNOWN_IDS: &[(u16, u16, ChipFamily)] = &[
     (0x067B, 0x0615, ChipFamily::Pl2303), // PL2303GE (HXN)
     // ── CP210x ───────────────────────────────────────────────────
     // Linux: cp210x.c id_table (Silicon Labs baseline PIDs)
-    (0x10C4, 0xEA60, ChipFamily::Cp210x), // CP2102 / CP2104
-    (0x10C4, 0xEA61, ChipFamily::Cp210x), // CP2101
-    (0x10C4, 0xEA63, ChipFamily::Cp210x), // CP2103
-    (0x10C4, 0xEA70, ChipFamily::Cp210x), // CP2105 dual
-    (0x10C4, 0xEA71, ChipFamily::Cp210x), // CP2108 quad
-    (0x10C4, 0xEA80, ChipFamily::Cp210x), // CP2109
+    // The ids are `narf_drivers_usb_cp210x::codec`'s (`cp210x::PIDS`),
+    // shared with the loadable `cp210x.ko`.
+    (cp210x::VID_SILABS, cp210x::PID_CP2102, ChipFamily::Cp210x), // CP2102 / CP2104
+    (cp210x::VID_SILABS, cp210x::PID_CP2101, ChipFamily::Cp210x), // CP2101
+    (cp210x::VID_SILABS, cp210x::PID_CP2103, ChipFamily::Cp210x), // CP2103
+    (cp210x::VID_SILABS, cp210x::PID_CP2105, ChipFamily::Cp210x), // CP2105 dual
+    (cp210x::VID_SILABS, cp210x::PID_CP2108, ChipFamily::Cp210x), // CP2108 quad
+    (cp210x::VID_SILABS, cp210x::PID_EA80, ChipFamily::Cp210x),   // CP2109
 ];
 
 /// Identify a device from its USB VID:PID.
