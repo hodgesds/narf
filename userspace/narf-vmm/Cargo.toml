@@ -1,0 +1,25 @@
+# Isolated workspace root — must NOT join the kernel workspace.
+# See userspace/init/Cargo.toml for the rationale.
+[workspace]
+
+[package]
+name         = "narf-vmm"
+description  = "NARF minimal VMM: run the payload guest (serial IO, VMMCALL, HLT) over /dev/kvm."
+version      = "7.0.0"
+edition      = "2021"
+rust-version = "1.85"
+license      = "GPL-2.0-or-later"
+
+[dependencies]
+narf-libc            = { path = "../../narf-libc" }
+narf-user-runtime    = { path = "../../user-runtime" }
+narf-vmm-core        = { path = "../vmm-core" }
+narf-linux-kvm-uapi  = { path = "../../compat/linux-kvm-uapi" }
+
+[[bin]]
+name = "narf-vmm"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"

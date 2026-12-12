@@ -1,0 +1,28 @@
+# Isolated workspace root — must NOT join the kernel workspace.
+# See userspace/init/Cargo.toml for the rationale. Pure logic
+# (no_std for the userspace target, std for `cargo test` on the
+# host), so it carries its own unit tests — run `cargo test` in
+# this directory. Same pattern as userspace/login-core.
+[workspace]
+
+[package]
+name         = "narf-vmm-core"
+description  = "Minimal VMM core: 16550 serial device model, KVM exit dispatch, payload loader (host-testable)."
+version      = "7.0.0"
+edition      = "2021"
+rust-version = "1.85"
+license      = "GPL-2.0-or-later"
+
+[lib]
+name = "vmm_core"
+path = "src/lib.rs"
+
+[dependencies]
+# The Linux /dev/kvm wire ABI types merged in #3465. A kernel-
+# workspace member, depended on by path exactly as getty depends
+# on narf-user-runtime.
+narf-linux-kvm-uapi = { path = "../../compat/linux-kvm-uapi" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
