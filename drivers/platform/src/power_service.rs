@@ -205,11 +205,11 @@ fn control_method_battery_snapshot(
     ))
 }
 
-/// First AC adapter's live state (`_PSR`).
+/// First probed AC adapter's live state (`_PSR`).
 fn ac_snapshot() -> Option<AcAdapterState> {
     // Use the strict, full-width _PSR read used at probe. An invalid
     // method return is unknown, not a synthetic zero/offline reading.
-    let adapter = narf_power::ac::enumerate().into_iter().next()?;
+    let adapter = narf_power::ac::adapters().into_iter().next()?;
     Some(if adapter.present().ok()? {
         AcAdapterState::Online
     } else {

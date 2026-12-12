@@ -369,7 +369,7 @@ impl Firmware for AmlFirmware {
     /// `power_supply_is_system_supplied`: online if any mains supply is;
     /// with no mains supply registered at all, assume a desktop on AC.
     fn on_ac(&mut self) -> bool {
-        let adapters = narf_power::ac::enumerate();
+        let adapters = narf_power::ac::adapters();
         adapters.is_empty() || adapters.iter().any(|a| matches!(a.present(), Ok(true)))
     }
 }
