@@ -3073,15 +3073,36 @@ fn bwrap_scoped_walk() -> Result<(), &'static str> {
             0,
         ),
     )?;
-    let probe = |step: &'static str,
-                 path: &core::ffi::CStr,
-                 resolve: u64,
-                 want_ok: Option<i64>|
+    let new_root = bwrap_fd(
+        "openat(/, O_PATH)",
+        Syscall::Openat.raw(),
+        a3(
+            AT_FDCWD,
+            c"/".as_ptr() as u64,
+            O_RDONLY | O_NOCTTY | O_CLOEXEC | O_PATH,
+            0,
+        ),
+    )?;
+    let on_mount = bwrap_fd(
+        "openat(/oldroot/tmp, O_PATH)",
+        Syscall::Openat.raw(),
+        a3(
+            AT_FDCWD,
+            c"/oldroot/tmp".as_ptr() as u64,
+            O_RDONLY | O_NOCTTY | O_CLOEXEC | O_PATH,
+            0,
+        ),
+    )?;
+    let probe_at = |dir: u64,
+                    step: &'static str,
+                    path: &core::ffi::CStr,
+                    resolve: u64,
+                    want_ok: Option<i64>|
      -> Result<(), &'static str> {
         let how = [O_PATH | O_CLOEXEC, 0u64, resolve];
         let got = call(
             Syscall::Openat2.raw(),
-            a3(old, path.as_ptr() as u64, how.as_ptr() as u64, 24),
+            a3(dir, path.as_ptr() as u64, how.as_ptr() as u64, 24),
         );
         let ok = match want_ok {
             None => got.is_some_and(|fd| fd >= 0),
@@ -3092,6 +3113,56 @@ fn bwrap_scoped_walk() -> Result<(), &'static str> {
         }
         bwrap_step(step, got, ok).map(|_| ())
     };
+    let probe = |step: &'static str,
+                 path: &core::ffi::CStr,
+                 resolve: u64,
+                 want_ok: Option<i64>|
+     -> Result<(), &'static str> { probe_at(old, step, path, resolve, want_ok) };
+    // Every row of `ns_stages.c 4 alt`: from the new root, the old root's
+    // mounts are below the dirfd.
+    probe_at(
+        new_root,
+        "from /: IN_ROOT",
+        c"/oldroot/proc",
+        RESOLVE_IN_ROOT,
+        None,
+    )?;
+    probe_at(
+        new_root,
+        "from /: BENEATH",
+        c"oldroot/proc",
+        RESOLVE_BENEATH,
+        None,
+    )?;
+    probe_at(
+        new_root,
+        "from /: IN_ROOT oldroot",
+        c"/oldroot",
+        RESOLVE_IN_ROOT,
+        None,
+    )?;
+    // From a dirfd that is itself a mount root, a name inside it.
+    probe_at(
+        on_mount,
+        "on a mount: IN_ROOT .",
+        c".",
+        RESOLVE_IN_ROOT,
+        None,
+    )?;
+    probe_at(
+        on_mount,
+        "on a mount: BENEATH ..",
+        c"..",
+        RESOLVE_BENEATH,
+        Some(EXDEV),
+    )?;
+    probe_at(
+        on_mount,
+        "on a mount: IN_ROOT /..",
+        c"/..",
+        RESOLVE_IN_ROOT,
+        None,
+    )?;
     for (path, rel) in [
         (c"/proc", c"proc"),
         (c"/tmp", c"tmp"),
@@ -3124,7 +3195,9 @@ fn bwrap_scoped_walk() -> Result<(), &'static str> {
         RESOLVE_NO_XDEV,
         None,
     )?;
-    let _ = call(Syscall::Close.raw(), a0(old));
+    for fd in [on_mount, new_root, old] {
+        let _ = call(Syscall::Close.raw(), a0(fd));
+    }
     Ok(())
 }
 

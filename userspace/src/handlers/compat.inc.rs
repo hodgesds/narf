@@ -870,47 +870,18 @@ fn render_dentry_dir(
     })
 }
 
-/// Is `dentry` the scope root, or under it? Dentry ancestry, not a
-/// string prefix: `/rootfoo` is not inside `/root`, and a renamed
-/// ancestor does not move the boundary.
-fn dentry_under(dentry: &narf_filesystem::Dentry, root: &narf_filesystem::Dentry) -> bool {
-    if core::ptr::eq(dentry, root) {
-        return true;
+/// `rel` such that `path` is `root` + `/` + `rel`, with `path` and `root`
+/// BOTH host-absolute: the component-wise form of [`path_is_within`].
+fn host_path_below<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    if !path_is_within(path, root) {
+        return None;
     }
-    narf_filesystem::Dentry::d_path(dentry, root).is_some()
-}
-
-/// Is the directory `dir` on `mount` inside the scope root `root` (a
-/// (mount, dentry) pair in the caller's namespace)? Linux's walk reaches a
-/// result only through `nd->root`: `..` clamps there, and a mount crossing
-/// is followed down by `__follow_mount_rcu`, so a result on another mount
-/// is contained exactly when that mount hangs, through its recorded
-/// (mountpoint, parent) chain (`follow_up`), below the root's dentry on the
-/// root's mount. Dentry ancestry alone stops at the mount boundary.
-///
-/// `None` when the chain is not recorded back to the root's mount.
-fn scope_contains(
-    root: &FsPath,
-    mount: &narf_filesystem::MountLink,
-    dir: &alloc::sync::Arc<narf_filesystem::Dentry>,
-) -> Option<bool> {
-    let ns = current_mount_namespace();
-    let lookup = |id: u64| match &ns {
-        Some(ns) => ns.mount_by_id(id),
-        None => narf_filesystem::registry().mount_by_id(id),
+    let rest = if root == "/" || root.is_empty() {
+        path
+    } else {
+        &path[root.trim_end_matches('/').len()..]
     };
-    let mut link = mount.clone();
-    let mut at = dir.clone();
-    for _ in 0..256 {
-        if link.id == root.mount_id {
-            return Some(dentry_under(&at, &root.dentry));
-        }
-        let up = link.mountpoint.clone()?;
-        let parent = lookup(link.parent?)?;
-        at = up;
-        link = parent;
-    }
-    None
+    Some(rest.trim_start_matches('/'))
 }
 
 /// The filesystem walker's scope flags for an in-flight `openat2`, if
@@ -930,6 +901,9 @@ fn pinned_scope_from(
         no_xdev: sc.no_xdev,
         xdev_mount: sc.xdev_mount,
         no_magiclinks: sc.no_magiclinks,
+        // Set by the scoped walk that starts at the scope root; the other
+        // walks are not bounded by it.
+        beneath: false,
         stop_at_exe,
     }
 }
@@ -1765,33 +1739,36 @@ fn resolve_vfs_symlink_path_impl(
     // the dirfd's mount. The string forms below apply only when the walk
     // did not fully resolve (a path that does not exist yet) or the scope
     // root has no dentry (a detached mount's dirfd).
+    // A scoped walk with a scope root pin (the dirfd's own mount and dentry)
+    // starts AT that root and is bounded by it, as Linux's `path_init` sets
+    // `nd->root` and the walk only ever moves from there: `..` stops at it
+    // (`follow_dotdot`), an absolute symlink restarts at it (`nd_jump_root`),
+    // and every mount it crosses is reached through the root. A result is
+    // then inside the scope by construction; there is nothing to judge
+    // afterwards, and no mountpoint dentry or recorded parent id is read.
+    let scoped_resolved = scope
+        .as_ref()
+        .filter(|sc| sc.is_scoped())
+        .and_then(|sc| {
+            let pin = sc.root_pin.as_ref()?;
+            // `expanded` and `sc.root` are both host-absolute; the walk
+            // below the root can only be what is below it.
+            let rel = host_path_below(&expanded, &sc.root)?;
+            let mut walker = pinned_scope_from(&scope, stat_exe);
+            walker.beneath = sc.beneath;
+            run_pinned_walk(pin.clone(), pin.clone(), rel, follow_final, walker)
+        });
+    let walked_from_root = scoped_resolved.is_some();
     let finish = |resolved: &PinnedResolved| -> Result<alloc::string::String, i64> {
         if let Some(sc) = scope.as_ref() {
-            // Checked AFTER expansion, which is what makes it cover
-            // symlink escapes and not just lexical `..` — a link pointing
-            // outside is indistinguishable from `../..` by the time the
-            // path is normalised, and both are the escape the flag
-            // exists to stop.
-            if sc.is_scoped() {
-                if resolved.fully_resolved {
-                    if let Some(root_pin) = &sc.root_pin {
-                        match scope_contains(root_pin, &resolved.mount, &resolved.dir) {
-                            Some(true) => {}
-                            Some(false) => return Err(EXDEV),
-                            // The mount chain is not recorded back to the
-                            // scope root's mount: judge by rendered path.
-                            None => {
-                                if !path_is_within(&resolved.host_path, &sc.root) {
-                                    return Err(EXDEV);
-                                }
-                            }
-                        }
-                    } else if !path_is_within(&resolved.host_path, &sc.root) {
-                        return Err(EXDEV);
-                    }
-                } else if !path_is_within(&resolved.host_path, &sc.root) {
-                    return Err(EXDEV);
-                }
+            // No scope root pin to walk from (a detached mount's dirfd, or
+            // a name the walk could not resolve): judge the rendered
+            // HOST path against the HOST path of the scope root.
+            if sc.is_scoped()
+                && !walked_from_root
+                && !path_is_within(&resolved.host_path, &sc.root)
+            {
+                return Err(EXDEV);
             }
         }
         Ok(resolved.host_path.clone())
@@ -1814,8 +1791,11 @@ fn resolve_vfs_symlink_path_impl(
     // expands symlinks inline from the global root pin, crosses mounts by
     // dentry, and reports magic/exe links instead of spelling them.
     let walker_scope = pinned_scope_from(&scope, stat_exe);
-    let Some(resolved) = resolve_host_pinned(task, &expanded, follow_final, walker_scope)
-    else {
+    let resolved = match scoped_resolved {
+        Some(resolved) => Some(resolved),
+        None => resolve_host_pinned(task, &expanded, follow_final, walker_scope),
+    };
+    let Some(resolved) = resolved else {
         // No pins yet, or a detached mount: the string funnel is the only
         // answer, and the fast path above already proved it needs no
         // expansion.

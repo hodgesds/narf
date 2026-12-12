@@ -7073,6 +7073,32 @@ fn smoke_abi_pathx_openat2_scoped_crossing_and_proc() -> TestResult {
         if openat2_at(root, b"o2x/f\0", &openat2_how(O_PATH, 0, RESOLVE_NO_XDEV)) != Some(EXDEV) {
             return Err("NO_XDEV must refuse crossing into a mount");
         }
+        // From a descriptor on the mount root itself the walk is bounded at
+        // that (mount, dentry): `..` stays under IN_ROOT, is -EXDEV under
+        // BENEATH, and a name inside it resolves in both.
+        let mount_dir = match openat2_at(
+            AT_FDCWD,
+            b"/o2x\0",
+            &openat2_how(O_PATH | O_DIRECTORY, 0, 0),
+        ) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("could not open /o2x as a dirfd"),
+        };
+        let ok_in = |path: &[u8], resolve: u64| {
+            matches!(
+                openat2_at(mount_dir, path, &openat2_how(O_PATH, 0, resolve)),
+                Some(fd) if fd >= 0
+            )
+        };
+        if !ok_in(b"/f\0", RESOLVE_IN_ROOT) || !ok_in(b"f\0", RESOLVE_BENEATH) {
+            return Err("a scoped walk from a mount root must reach its files");
+        }
+        if !ok_in(b"/../f\0", RESOLVE_IN_ROOT) {
+            return Err("IN_ROOT dotdot must clamp at the mount root");
+        }
+        if openat2_at(mount_dir, b"..\0", &openat2_how(O_PATH, 0, RESOLVE_BENEATH)) != Some(EXDEV) {
+            return Err("BENEATH dotdot at the mount root must be -EXDEV");
+        }
         if ok(b"/proc\0", 0) && !ok(b"/proc\0", RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS) {
             return Err("NO_MAGICLINKS must not refuse entering /proc");
         }

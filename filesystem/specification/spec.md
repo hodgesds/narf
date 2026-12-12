@@ -2005,7 +2005,10 @@ that mount's root (`mount_at_dentry`). Symlinks are followed inline
 `MNT_NOSYMFOLLOW` mount (`MountLink.flags`) or `RESOLVE_NO_SYMLINKS`
 stops the walk with `SymlinkLoop`, and `RESOLVE_NO_XDEV` stops it
 with `CrossDevice` on leaving the measured mount
-(`PinnedScope.xdev_mount`, defaulting to the start mount). Proc-fd
+(`PinnedScope.xdev_mount`, defaulting to the start mount). Under
+`PinnedScope.beneath` (`RESOLVE_BENEATH`) a `..` at the pinned root
+and an absolute symlink stop the walk with `CrossDevice` (`follow_dotdot`
+`in_root`, `nd_jump_root`). Proc-fd
 magic links stop the walk with `PinnedTarget::MagicLink` and
 `/proc/[pid]/exe` links with `PinnedTarget::ExeLink` (only when
 `PinnedScope.stop_at_exe` asks for it) instead of being spelled.
