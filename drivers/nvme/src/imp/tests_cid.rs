@@ -243,6 +243,110 @@ fn smoke_nvme_cid_stray_aer_no_poison() -> TestResult {
 }
 kernel_test_in!("drivers/nvme", smoke_nvme_cid_stray_aer_no_poison);
 
+fn smoke_nvme_aer_post_count_follows_aerl() -> TestResult {
+    // #1618: bring-up posts the controller's own AER limit. NVMe Base
+    // Spec 2.0c §5.2 + Identify Controller AERL (0's based): up to
+    // AERL + 1 AERs may be outstanding, so a controller reporting the
+    // recommended AERL = 3 gets 4 — the §5.2 floor the old fixed
+    // count of 3 never reached — clamped to the depth-8 admin queue's
+    // cap of 7 (depth - 1, one slot left for a non-AER command).
+    // QEMU's emulated controller keeps the count its smokes use.
+    use super::aer_post_count;
+    const REAL: (u16, u16) = (0x144d, 0xa808); // a Samsung NVMe SSD
+    const QEMU: (u16, u16) = (0x1B36, 0x0010);
+    let cases: [((u16, u16), u8, u8); 9] = [
+        (REAL, 0, 1),
+        (REAL, 1, 2),
+        (REAL, 3, 4),
+        (REAL, 5, 6),
+        (REAL, 6, 7),
+        (REAL, 7, 7),
+        (REAL, 255, 7),
+        (QEMU, 0, 3),
+        (QEMU, 3, 3),
+    ];
+    for ((vendor, device), aerl, want) in cases {
+        if aer_post_count(vendor, device, aerl) != want {
+            return TestResult::Fail("aer_post_count does not post min(AERL + 1, depth - 1)");
+        }
+    }
+    // Every AERL at or above the recommended 3 keeps ≥ 4 outstanding,
+    // and no AERL posts past the admin queue's cap.
+    for aerl in 0..=u8::MAX {
+        let n = aer_post_count(REAL.0, REAL.1, aerl);
+        if aerl >= 3 && n < 4 {
+            return TestResult::Fail("AERL >= 3 posts fewer than the spec floor of 4 AERs");
+        }
+        if n as u16 >= super::ADMIN_Q_DEPTH {
+            return TestResult::Fail("AER post count exceeds the admin queue's cap");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme", smoke_nvme_aer_post_count_follows_aerl);
+
+fn smoke_nvme_identify_parses_aerl() -> TestResult {
+    // AERL is byte 259 of the Identify Controller data structure
+    // (NVMe Base Spec 2.0c, Identify Controller: OACS 256..257, ACL
+    // 258, AERL 259, FRMW 260). Its neighbours carry different values,
+    // so reading an adjacent byte fails the check.
+    let Ok(page) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+        return TestResult::Fail("alloc_coherent failed");
+    };
+    let base = page.cpu_ptr::<u8>() as *mut u8;
+    // SAFETY: `page` is a live 4 KiB coherent page; every offset
+    // written is < 4096.
+    unsafe {
+        core::ptr::write_bytes(base, 0, 4096);
+        base.add(258).write_volatile(0x11); // ACL
+        base.add(259).write_volatile(0x07); // AERL
+        base.add(260).write_volatile(0x22); // FRMW
+        base.add(263).write_volatile(0x33); // NPSS
+    }
+    // SAFETY: a live 4 KiB coherent page nothing else writes.
+    let id = unsafe { super::parse_identify(&page) };
+    if id.aerl != 0x07 {
+        return TestResult::Fail("Identify Controller AERL not read from byte 259");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme", smoke_nvme_identify_parses_aerl);
+
+fn smoke_nvme_aer_post_caps_total_owed() -> TestResult {
+    // With bring-up posting up to the admin queue's full AER cap
+    // (#1618), a later `post_aer_commands` must not push the AERs
+    // owed past `ADMIN_Q_DEPTH - 1`: before the cap counted what was
+    // already outstanding, an 8th AER filled the depth-8 admin queue
+    // (the SQ tail wrapped onto the CQ head) and its CID fell out of
+    // the full `aer_cids` table.
+    let Some(mut fake) = fake_cid_controller() else {
+        return TestResult::Fail("fake CID controller setup failed");
+    };
+    let ctrl = &mut fake.ctrl;
+    let cap = super::AER_POST_COUNT;
+    if ctrl.post_aer_commands(cap).is_err() {
+        return TestResult::Fail("post_aer_commands failed");
+    }
+    if ctrl.aer_outstanding() != cap as usize || ctrl.admin_sq_occupancy() != cap as u16 {
+        return TestResult::Fail("the admin queue does not hold the full AER cap");
+    }
+    if ctrl.post_aer_commands(1).is_err() {
+        return TestResult::Fail("post_aer_commands failed at the cap");
+    }
+    if ctrl.aer_outstanding() != cap as usize {
+        return TestResult::Fail("AERs outstanding changed past the cap");
+    }
+    if ctrl.admin_sq_occupancy() != cap as u16 {
+        return TestResult::Fail("an AER was posted past depth - 1");
+    }
+    // Nothing completed: the drain is empty and the count unchanged.
+    if ctrl.drain_aer() != 0 || ctrl.aer_outstanding() != cap as usize {
+        return TestResult::Fail("an empty drain changed the AER count at the cap");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme", smoke_nvme_aer_post_caps_total_owed);
+
 fn smoke_nvme_cid_io_stray_dropped() -> TestResult {
     // The same matcher on an I/O queue: a stray completion at the
     // head (another submitter's late CQE — only reachable once
