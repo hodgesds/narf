@@ -92,6 +92,7 @@ pub mod tsc;
 pub mod uintr;
 pub mod user_mode;
 pub mod vmx;
+pub mod vmx_run;
 pub mod vtd;
 pub mod waitpkg;
 pub mod wrmsrns;

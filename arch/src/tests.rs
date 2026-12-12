@@ -4003,6 +4003,379 @@ fn smoke_vmx_foundation_decode() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/vmx", smoke_vmx_foundation_decode);
+#[cfg(target_arch = "x86_64")]
+fn smoke_vmx_run_fixture_decode() -> TestResult {
+    use crate::x86_64::vmx::{self, field, CrFixedBits, VmcsFieldEncoding, VmxCapabilityMsrs};
+    use crate::x86_64::vmx_run::{
+        self, build_vmcs_writes, compute_controls, decode_exit, default_flow, ept_entry,
+        eptp_value, filter_cpuid, guest_cr0, guest_cr4, inject_gp, inject_ud, next_state,
+        system_descriptor_base, walk_page_tables, ExitKind, Flow, GuestConfig, GuestRegs,
+        HostState, VcpuState, VmxError,
+    };
+    macro_rules! check {
+        ($cond:expr, $msg:expr) => {
+            if !($cond) {
+                return TestResult::Fail($msg);
+            }
+        };
+    }
+    // Synthetic capability MSRs: every control bit may be 1,
+    // none must be 1 (low half all-ones = allowed-0 everywhere).
+    let all_may = (u32::MAX as u64) << 32 | u32::MAX as u64;
+    let caps = VmxCapabilityMsrs::from_raw(
+        0x13 | (4096u64 << 32) | (6u64 << 50) | (1u64 << 55),
+        all_may,
+        all_may,
+        all_may,
+        all_may,
+        all_may,
+        (1u64 << 6) | (1u64 << 14),
+    );
+    let controls = match compute_controls(&caps) {
+        Ok(c) => c,
+        Err(_) => return TestResult::Fail("controls refused on permissive caps"),
+    };
+    check!(
+        controls.pin_based == vmx::pin::EXTERNAL_INTERRUPT_EXITING | vmx::pin::NMI_EXITING,
+        "pin-based controls wrong"
+    );
+    check!(
+        controls.secondary
+            & (vmx::proc_secondary::ENABLE_EPT
+                | vmx::proc_secondary::ENABLE_VPID
+                | vmx::proc_secondary::UNRESTRICTED_GUEST)
+            == vmx::proc_secondary::ENABLE_EPT
+                | vmx::proc_secondary::ENABLE_VPID
+                | vmx::proc_secondary::UNRESTRICTED_GUEST
+            && controls.secondary & vmx::proc_secondary::VMCS_SHADOWING == 0,
+        "secondary controls must enable EPT/VPID/unrestricted, nested off"
+    );
+    check!(
+        controls.primary & vmx::proc_primary::USE_MSR_BITMAPS != 0
+            && controls.primary & vmx::proc_primary::HLT_EXITING != 0
+            && controls.primary & vmx::proc_primary::UNCONDITIONAL_IO_EXITING != 0
+            && controls.primary & vmx::proc_primary::INTERRUPT_WINDOW_EXITING == 0,
+        "primary controls wrong (window exiting must start disarmed)"
+    );
+    check!(
+        controls.entry & vmx::entry_ctl::IA32E_MODE_GUEST == 0
+            && controls.entry & vmx::entry_ctl::LOAD_IA32_EFER != 0
+            && controls.exit & vmx::exit_ctl::HOST_ADDRESS_SPACE_SIZE != 0,
+        "entry/exit controls wrong"
+    );
+    // Missing EPT is a named refusal, not a downgrade.
+    let no_ept = VmxCapabilityMsrs::from_raw(
+        0x13 | (4096u64 << 32) | (6u64 << 50) | (1u64 << 55),
+        all_may,
+        all_may,
+        ((u32::MAX & !vmx::proc_secondary::ENABLE_EPT) as u64) << 32 | u32::MAX as u64,
+        all_may,
+        all_may,
+        0,
+    );
+    check!(
+        compute_controls(&no_ept) == Err(VmxError::MissingControl("EPT")),
+        "missing EPT must refuse by name"
+    );
+    // Guest CR0/CR4 fixed-bit shaping.
+    let fixed = CrFixedBits {
+        cr0_fixed0: (1 << 0) | (1 << 5) | (1u64 << 31),
+        cr0_fixed1: u64::MAX,
+        cr4_fixed0: vmx::CR4_VMXE,
+        cr4_fixed1: u64::MAX,
+    };
+    check!(
+        guest_cr0(fixed) == (1 << 0) | (1 << 3) | (1 << 5),
+        "guest CR0 must be PE|TS|NE with PG clear"
+    );
+    check!(
+        guest_cr4(fixed) == vmx::CR4_VMXE,
+        "guest CR4 field carries host VMXE (masked from guest)"
+    );
+    // VMCS write list: every encoding decodes, no duplicates,
+    // key fields exact.
+    let host = HostState {
+        cr0: 0x8000_0033,
+        cr3: 0x10_0000,
+        cr4: vmx::CR4_VMXE | (1 << 5),
+        cs_selector: 0x08,
+        ss_selector: 0x10,
+        tr_selector: 0x18,
+        gdtr_base: 0xFFFF_8000_0000_1000,
+        idtr_base: 0xFFFF_8000_0000_2000,
+        efer: 0xD01,
+        ..HostState::default()
+    };
+    let config = GuestConfig {
+        rip: 0,
+        rsp: 0x1000,
+        eptp: eptp_value(0x20_0000),
+        vpid: 1,
+    };
+    let writes = build_vmcs_writes(controls, fixed, &host, &config, 0x30_0000);
+    check!(writes.len > 64, "VMCS write list suspiciously short");
+    for (i, (f, _)) in writes.entries[..writes.len].iter().enumerate() {
+        check!(
+            VmcsFieldEncoding::decode(*f).is_some(),
+            "VMCS write with undecodable field encoding"
+        );
+        check!(
+            !writes.entries[..i].iter().any(|(g, _)| g == f),
+            "duplicate VMCS field write"
+        );
+    }
+    check!(
+        writes.get(field::EPT_POINTER) == Some(eptp_value(0x20_0000))
+            && writes.get(field::VIRTUAL_PROCESSOR_ID) == Some(1)
+            && writes.get(field::MSR_BITMAP_ADDRESS) == Some(0x30_0000)
+            && writes.get(field::VMCS_LINK_POINTER) == Some(u64::MAX)
+            && writes.get(field::GUEST_RIP) == Some(0)
+            && writes.get(field::GUEST_RFLAGS) == Some(0x2)
+            && writes.get(field::HOST_CR4) == Some(host.cr4)
+            && writes.get(field::CR4_GUEST_HOST_MASK) == Some(vmx::CR4_VMXE)
+            && writes.get(field::CR4_READ_SHADOW) == Some(0)
+            && writes.get(field::HOST_RIP).is_none()
+            && writes.get(field::HOST_RSP).is_none(),
+        "key VMCS fields wrong (host RSP/RIP belong to entry asm)"
+    );
+    // EPTP / EPT entry encoding.
+    check!(
+        eptp_value(0x20_0000) == 0x20_0000 | (3 << 3) | 6,
+        "EPTP encoding wrong"
+    );
+    check!(
+        ept_entry(0x40_0000, true, true, true, 6) == 0x40_0000 | 0b111 | (6 << 3) | (1 << 6),
+        "EPT leaf entry encoding wrong"
+    );
+    // Exit decode: I/O out to serial, CPUID, RDMSR, EPT
+    // violation, entry failure, triple fault.
+    let mut regs = GuestRegs {
+        rax: b'V' as u64,
+        ..Default::default()
+    };
+    let io = decode_exit(30, 0x3F8u64 << 16, 1, 5, 0, 0, &regs);
+    check!(
+        io.kind
+            == ExitKind::Io {
+                port: 0x3F8,
+                size: 1,
+                input: false,
+                value: b'V' as u64,
+                string: false,
+                rep: false,
+            },
+        "I/O exit decode wrong"
+    );
+    regs.rax = 1;
+    regs.rcx = 0;
+    check!(
+        decode_exit(10, 0, 2, 0, 0, 0, &regs).kind
+            == ExitKind::Cpuid {
+                leaf: 1,
+                subleaf: 0
+            },
+        "CPUID exit decode wrong"
+    );
+    regs.rcx = 0x3A;
+    check!(
+        decode_exit(31, 0, 2, 0, 0, 0, &regs).kind == ExitKind::Rdmsr { index: 0x3A },
+        "RDMSR exit decode wrong"
+    );
+    let ept = decode_exit(48, 0b101, 3, 0, 0xFEE0_0000, 0, &regs);
+    check!(
+        matches!(
+            ept.kind,
+            ExitKind::EptViolation {
+                guest_phys: 0xFEE0_0000,
+                ..
+            }
+        ) && default_flow(&ept.kind) == Flow::Resume,
+        "EPT violation decode wrong"
+    );
+    check!(
+        matches!(
+            decode_exit((1 << 31) | 33, 0, 0, 0, 0, 0, &regs).kind,
+            ExitKind::EntryFailure { .. }
+        ) && default_flow(&ExitKind::TripleFault) == Flow::Shutdown
+            && default_flow(&ExitKind::Hlt) == Flow::Halted
+            && default_flow(&ExitKind::ExternalInterrupt) == Flow::Interrupted,
+        "entry-failure / flow mapping wrong"
+    );
+    // CPUID filter hides VMX + hypervisor surface.
+    let filtered = filter_cpuid(1, (0, 0, (1 << 5) | (1 << 31) | (1 << 28), 0));
+    check!(
+        filtered.2 == (1 << 28),
+        "CPUID filter must clear VMX and hypervisor bits only"
+    );
+    check!(
+        filter_cpuid(0x4000_0000, (9, 9, 9, 9)) == (0, 0, 0, 0),
+        "hypervisor CPUID leaves must read zero"
+    );
+    // Injection encodings: #GP(0) and #UD.
+    check!(
+        inject_gp() == ((1 << 31) | (3 << 8) | (1 << 11) | 13, 0),
+        "#GP injection encoding wrong"
+    );
+    check!(
+        inject_ud() == ((1 << 31) | (3 << 8) | 6, 0),
+        "#UD injection encoding wrong"
+    );
+    // State transitions.
+    check!(
+        next_state(VcpuState::Created, Flow::Resume) == VcpuState::Running
+            && next_state(VcpuState::Running, Flow::Halted) == VcpuState::Halted
+            && next_state(VcpuState::Running, Flow::Shutdown) == VcpuState::Shutdown
+            && next_state(VcpuState::Running, Flow::Interrupted) == VcpuState::Running,
+        "vCPU state transitions wrong"
+    );
+    // Page-table walk over fake tables, incl. a 2 MiB leaf and a
+    // non-present entry. Tables at phys 0x1000/0x2000/0x3000/
+    // 0x4000; VA 0x40_1234 maps to frame 0x50_0000 + 0x234.
+    let walk = |va: u64| {
+        walk_page_tables(0x1000, va, |entry_phys| match entry_phys {
+            0x1000 => 0x2000 | 1,
+            0x2000 => 0x3000 | 1,
+            // PD index 2 (VA bits 29:21 = 2 for 0x40_xxxx):
+            // 2 MiB leaf at 0x40_0000 for the large-page check is
+            // a separate walk below; here PD[2] points at PT.
+            0x3010 => 0x4000 | 1,
+            // PT index 1 (VA 0x40_1234 >> 12 & 0x1FF = 1).
+            0x4008 => 0x50_0000 | 1,
+            _ => 0,
+        })
+    };
+    check!(
+        walk(0x40_1234) == Some(0x50_0234),
+        "4-level walk translation wrong"
+    );
+    check!(walk(0x80_0000).is_none(), "non-present walk must fail");
+    let large = walk_page_tables(0x1000, 0x40_1234, |entry_phys| match entry_phys {
+        0x1000 => 0x2000 | 1,
+        0x2000 => 0x3000 | 1,
+        0x3010 => 0x40_0000 | (1 << 7) | 1,
+        _ => 0,
+    });
+    check!(
+        large == Some(0x40_1234),
+        "2 MiB large-page walk translation wrong"
+    );
+    // TSS descriptor base extraction.
+    let mut desc = [0u8; 16];
+    desc[2] = 0x00;
+    desc[3] = 0x10;
+    desc[4] = 0x20;
+    desc[7] = 0x30;
+    desc[8] = 0x40;
+    check!(
+        system_descriptor_base(&desc) == 0x40_3020_1000,
+        "system descriptor base extraction wrong"
+    );
+    // Payload shape: ends HLT; jmp $, starts with the serial
+    // port load. The live run is the next test.
+    check!(
+        vmx_run::PAYLOAD.len() == 18 && vmx_run::PAYLOAD[0] == 0xBA && vmx_run::PAYLOAD[15] == 0xF4,
+        "payload bytes wrong"
+    );
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/vmx", smoke_vmx_run_fixture_decode);
+
+/// Live payload run: VMXON, VMCS, VMLAUNCH, serial I/O exits,
+/// HLT exit, VMXOFF. Skips with a reason when VMX is absent
+/// (including no nested VMX in CI), firmware-disabled, missing a
+/// required control, or already owned. Never fake-passes: a
+/// present-but-broken VMX path fails.
+#[cfg(target_arch = "x86_64")]
+fn smoke_vmx_payload_serial_hlt() -> TestResult {
+    use crate::x86_64::vmx_run::{
+        probe, run_payload, translate_kernel_va, PayloadPages, PinnedPage, Probe, VmxError,
+    };
+    use core::sync::atomic::{AtomicBool, Ordering};
+    match probe() {
+        Probe::NotSupported => {
+            return TestResult::Skip("VMX not advertised (no VMX / no nested VMX)");
+        }
+        Probe::FirmwareDisabled => {
+            return TestResult::Skip("VMX firmware-disabled (FEATURE_CONTROL locked off)");
+        }
+        Probe::Unlocked | Probe::Ready => {}
+    }
+    // One run at a time: the pages below are a single static set.
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return TestResult::Skip("VMX payload already running on another CPU");
+    }
+    // The field is never read directly: it sizes each static
+    // page to 4 KiB, and the pages are used through raw pointers.
+    #[repr(align(4096))]
+    struct Page(#[allow(dead_code)] [u8; 4096]);
+    static mut PAGES: [Page; 8] = [const { Page([0; 4096]) }; 8];
+    let base = core::ptr::addr_of_mut!(PAGES) as *mut Page;
+    let mut pages = [PinnedPage {
+        virt: core::ptr::null_mut(),
+        phys: 0,
+    }; 8];
+    for (i, slot) in pages.iter_mut().enumerate() {
+        // SAFETY: RUNNING guard gives this run exclusive use of
+        // the static pages; each is 4 KiB aligned by repr.
+        let virt = unsafe { base.add(i) } as *mut u8;
+        // SAFETY: CPL=0; static kernel pages are mapped.
+        match unsafe { translate_kernel_va(virt as u64) } {
+            Some(phys) if phys % 4096 == 0 => {
+                *slot = PinnedPage { virt, phys };
+            }
+            _ => {
+                RUNNING.store(false, Ordering::Release);
+                return TestResult::Skip(
+                    "cannot translate payload pages to phys (5-level paging?)",
+                );
+            }
+        }
+    }
+    let payload_pages = PayloadPages {
+        vmxon: pages[0],
+        vmcs: pages[1],
+        msr_bitmap: pages[2],
+        ept_pml4: pages[3],
+        ept_pdpt: pages[4],
+        ept_pd: pages[5],
+        ept_pt: pages[6],
+        guest_ram: pages[7],
+    };
+    // SAFETY: CPL=0, pages pinned by being static and exclusively
+    // held under RUNNING; run_payload masks interrupts for its
+    // bounded run so this thread cannot migrate with VMXON live.
+    let result = unsafe { run_payload(payload_pages) };
+    RUNNING.store(false, Ordering::Release);
+    match result {
+        Ok(outcome) => {
+            if &outcome.serial[..outcome.serial_len] == b"VMX\n" && outcome.exits >= 5 {
+                TestResult::Pass
+            } else {
+                TestResult::Fail("VMX payload serial output mismatch")
+            }
+        }
+        Err(VmxError::NotSupported) => {
+            TestResult::Skip("VMX not advertised (no VMX / no nested VMX)")
+        }
+        Err(VmxError::FirmwareDisabled) => {
+            TestResult::Skip("VMX firmware-disabled (FEATURE_CONTROL locked off)")
+        }
+        Err(VmxError::MissingControl(_)) => {
+            TestResult::Skip("VMX present but a required control is missing")
+        }
+        Err(VmxError::AlreadyEnabled) => {
+            TestResult::Skip("VMX already enabled by another owner on this CPU")
+        }
+        Err(VmxError::IncompatibleHostCr) => {
+            TestResult::Skip("VMX fixed-bit envelope would clear a host CR bit")
+        }
+        Err(_) => TestResult::Fail("VMX payload run failed (see vmx_run error)"),
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/vmx", smoke_vmx_payload_serial_hlt);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_svm_caps_decode() -> TestResult {
