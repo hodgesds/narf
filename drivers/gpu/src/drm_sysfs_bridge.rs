@@ -545,6 +545,17 @@ fn populate_card_node(
                 .unwrap_or_default()
         });
     }
+    // `mem_busy_percent` beside it, same live-read rule: Linux
+    // `amdgpu_sysfs_get_mem_busy_percent` reads the metrics table on
+    // every open; no measurement yet reads empty, never a fake zero.
+    if card.mem_busy_available() {
+        let show = card.clone();
+        kobject_add_attr(&kobj, "mem_busy_percent", move || {
+            show.mem_busy_percent()
+                .map(|pct| format!("{pct}\n"))
+                .unwrap_or_default()
+        });
+    }
     {
         let ps = String::from(card.power_state());
         kobject_add_attr(&kobj, "power_dpm_state", move || format!("{}\n", ps));
@@ -1244,6 +1255,16 @@ pub mod tests {
                     .fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             )
         }
+        fn mem_busy_available(&self) -> bool {
+            true
+        }
+        fn mem_busy_percent(&self) -> Option<u32> {
+            Some(
+                self.busy
+                    .load(core::sync::atomic::Ordering::Relaxed)
+                    .saturating_sub(1),
+            )
+        }
         fn power_state(&self) -> &str {
             "D0"
         }
@@ -1296,6 +1317,14 @@ pub mod tests {
             || minor.attr_show("gpu_busy_percent") != Some(String::from("43\n"))
         {
             return TestResult::Fail("gpu_busy_percent is not read live");
+        }
+        // mem_busy_percent is published beside it and read live too
+        // (the fixture derives it from the same advancing counter).
+        if minor.attr_show("mem_busy_percent") != Some(String::from("43\n"))
+            || minor.attr_show("gpu_busy_percent") != Some(String::from("44\n"))
+            || minor.attr_show("mem_busy_percent") != Some(String::from("44\n"))
+        {
+            return TestResult::Fail("mem_busy_percent is not read live");
         }
         if minor.attr_show("pp_dpm_sclk").is_some() {
             return TestResult::Fail("pp_dpm_sclk must not sit on the card node");
