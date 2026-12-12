@@ -233,7 +233,7 @@ impl<C: SlatCodec> SlatBuilder<C> {
             || gpa & (PAGE_SIZE - 1) != 0
             || hpa & (PAGE_SIZE - 1) != 0
             || len & (PAGE_SIZE - 1) != 0
-            || gpa.checked_add(len).map_or(true, |end| end > GPA_LIMIT)
+            || gpa.checked_add(len).is_none_or(|end| end > GPA_LIMIT)
         {
             return Err(SlatError::BadRange);
         }
