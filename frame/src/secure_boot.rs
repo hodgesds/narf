@@ -1189,11 +1189,12 @@ kernel_test_in!("frame/secure_boot", smoke_secure_boot_fingerprint_db_walk);
 fn make_signed_pe() -> Vec<u8> {
     let mut img = make_minimal_pe(true);
     let body_off = 0x180 + 8;
-    let mut der = alloc::vec::Vec::new();
-    der.push(0x30);
-    der.push((2 + OID_SPC_INDIRECT_DATA.len() + 2 + SHA256_DIGEST_SIZE) as u8);
-    der.push(0x06);
-    der.push(OID_SPC_INDIRECT_DATA.len() as u8);
+    let mut der = alloc::vec![
+        0x30,
+        (2 + OID_SPC_INDIRECT_DATA.len() + 2 + SHA256_DIGEST_SIZE) as u8,
+        0x06,
+        OID_SPC_INDIRECT_DATA.len() as u8,
+    ];
     der.extend_from_slice(OID_SPC_INDIRECT_DATA);
     der.push(0x04);
     der.push(SHA256_DIGEST_SIZE as u8);
