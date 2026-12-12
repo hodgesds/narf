@@ -9784,53 +9784,63 @@ impl VfsRegistry {
     /// shadows while path lookups land in the mount. So a mount on
     /// `covering` whose recorded mountpoint the dcache does not hold is
     /// matched by its identity within `covering` — its path — which is
-    /// the identity the path routing uses. The render is paid only when
-    /// `covering` has such a mount.
+    /// the identity the path routing uses. Render outside the registry lock
+    /// when an attachment in the walked subtree might need this fallback.
     pub fn mount_to_follow_down(&self, dentry: &Dentry, covering: &MountLink) -> Option<MountLink> {
-        let candidates: Vec<MountLink> = {
-            let q = self.inner.lock();
-            // Linux __lookup_mnt keys on both the covering mount and dentry.
-            // A pivot copy shares dentries with the original mount, including
-            // the root dentry on which an overmount may still be attached.
-            let at_dentry = |m: &Mount| {
-                m.mountpoint
-                    .as_ref()
-                    .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp), dentry))
-            };
-            if let Some(m) = q
+        let at_dentry = |m: &Mount| {
+            m.mountpoint
+                .as_ref()
+                .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp), dentry))
+        };
+        // A pivot copy shares dentries with its original tree. Linux's
+        // __lookup_mnt keys the direct hit on both the mount and the dentry.
+        let direct = |mounts: &[Mount]| {
+            mounts
                 .iter()
                 .rev()
                 .find(|m| m.parent == Some(covering.id) && at_dentry(m))
-            {
-                return Some(MountLink::from_mount(m));
-            }
-            q.iter()
-                .rev()
-                .filter(|m| {
-                    // A mount attached before its covering mount
-                    // existed records no parent; one copied from
-                    // another table may record a parent this table
-                    // does not hold. Either is matched by path when
-                    // it is the visible mount at its path — a mount
-                    // covered by a later ancestor mount is not.
-                    let parentage = m.parent == Some(covering.id)
-                        || m.parent
-                            .is_none_or(|parent| q.iter().all(|candidate| candidate.id != parent));
-                    let visible = m.parent == Some(covering.id)
-                        || covering_mount(&q, &m.path).is_some_and(|top| top.id == m.id);
-                    m.id != covering.id
-                        && parentage
-                        && visible
-                        && (at_dentry(m) || !m.mountpoint.as_ref().is_some_and(|mp| mp.is_cached()))
-                })
                 .map(MountLink::from_mount)
-                .collect()
         };
-        if candidates.is_empty() {
-            return None;
+        let path_candidate = |m: &Mount| {
+            m.id != covering.id
+                && (at_dentry(m) || !m.mountpoint.as_ref().is_some_and(|mp| mp.is_cached()))
+        };
+        {
+            let q = self.inner.lock();
+            if let Some(link) = direct(&q) {
+                return Some(link);
+            }
+            if !q
+                .iter()
+                .any(|m| path_candidate(m) && mount_covers_path(&covering.path, &m.path))
+            {
+                return None;
+            }
         }
         let host = render_in_mount(dentry, covering)?;
-        candidates.into_iter().find(|m| m.path == host)
+        let q = self.inner.lock();
+        // A mount could have been stacked while rendering the path.
+        if let Some(link) = direct(&q) {
+            return Some(link);
+        }
+        // An attachment made before its covering mount (or copied without
+        // its parent) can match by path only if still visible. There is
+        // just one visible mount at this path: test its parent once.
+        let orphan = covering_mount(&q, &host)
+            .filter(|m| {
+                m.path == host
+                    && m.parent
+                        .is_none_or(|parent| q.iter().all(|entry| entry.id != parent))
+            })
+            .map(|m| m.id);
+        q.iter()
+            .rev()
+            .find(|m| {
+                m.path == host
+                    && (m.parent == Some(covering.id) || Some(m.id) == orphan)
+                    && path_candidate(m)
+            })
+            .map(MountLink::from_mount)
     }
 
     /// Public form of [`Self::mount_link_by_id`] for the pinned walk
