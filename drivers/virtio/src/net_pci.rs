@@ -486,6 +486,12 @@ struct QueuePair {
     tx_qsize: u16,
     rx_notify_off: u16,
     tx_notify_off: u16,
+    /// Set while a merged-buffer RX take owns this pair's used ring
+    /// (Linux: NAPI's single poller per receive queue). A merged frame
+    /// spans several used entries polled one lock hold at a time, so a
+    /// second taker (the async pump vs. the `connect_wait` drain) must
+    /// not consume entries in between.
+    rx_merge_busy: AtomicBool,
 }
 
 impl QueuePair {
@@ -1737,6 +1743,7 @@ impl VirtioNetPci {
                 tx_qsize,
                 rx_notify_off,
                 tx_notify_off,
+                rx_merge_busy: AtomicBool::new(false),
             });
         }
 
@@ -3030,7 +3037,21 @@ impl VirtioNetPci {
             return None;
         }
         if self.mrg_rxbuf {
-            self.rx_take_merged_on(pair_idx)
+            // One merged taker per pair (Linux `virtnet_poll` runs only
+            // under NAPI ownership of the receive queue). The async RX
+            // pump and the synchronous `vnet0_drain_fn` can both reach
+            // here for the same pair; interleaved, one would take the
+            // other's continuation entry as a frame head and both
+            // frames would be misparsed. A taker that finds the pair
+            // busy reports no frame, like a NAPI poll that is already
+            // scheduled elsewhere; the owner drains the ring.
+            let pair = self.pairs.get(pair_idx)?;
+            if pair.rx_merge_busy.swap(true, Ordering::Acquire) {
+                return None;
+            }
+            let taken = self.rx_take_merged_on(pair_idx);
+            pair.rx_merge_busy.store(false, Ordering::Release);
+            taken
         } else {
             self.rx_take_single_on(pair_idx)
         }
@@ -5177,6 +5198,7 @@ mod tx_tests {
                     tx_qsize: QSIZE,
                     rx_notify_off: 2 * n,
                     tx_notify_off: 2 * n + 1,
+                    rx_merge_busy: AtomicBool::new(false),
                 });
                 layouts.push(layout);
             }
@@ -5912,6 +5934,59 @@ mod tx_tests {
         smoke_virtio_net_mrg_hash_reassembly
     );
 
+    /// A merged take must not run while another merged take owns the
+    /// pair: it would consume the owner's continuation entries as a new
+    /// frame head. With the pair marked busy (a concurrent taker
+    /// mid-frame) the take reports nothing and leaves the used entry
+    /// and its parked buffer untouched; once the owner finishes, the
+    /// frame takes normally.
+    fn smoke_virtio_net_mrg_take_serialized() -> TestResult {
+        let run = || -> Result<(), &'static str> {
+            let mut fixture = RxFixture::new(12, false, 0)?;
+            fixture.dev.mrg_rxbuf = true;
+            // num_buffers = 1: the fixture's single completion is a
+            // whole merged frame.
+            let head = {
+                let mut bufs = fixture.dev.pairs[0].rx_buffers.lock();
+                let head = bufs
+                    .iter()
+                    .position(|b| b.is_some())
+                    .ok_or("no posted buffer")?;
+                let buf = bufs[head].as_mut().ok_or("posted buffer gone")?;
+                buf.as_mut_slice()[10..12].copy_from_slice(&1u16.to_le_bytes());
+                head
+            };
+            fixture.dev.pairs[0]
+                .rx_merge_busy
+                .store(true, Ordering::Release);
+            if fixture.dev.rx_take().is_some() {
+                return Err("merged take ran while another take owned the pair");
+            }
+            if fixture.dev.pairs[0].rx_buffers.lock()[head].is_none() {
+                return Err("blocked merged take consumed the used entry");
+            }
+            fixture.dev.pairs[0]
+                .rx_merge_busy
+                .store(false, Ordering::Release);
+            let (_, total) = fixture.dev.rx_take().ok_or("merged take failed")?;
+            if total != 12 + 54 {
+                return Err("merged take returned the wrong length");
+            }
+            if fixture.dev.pairs[0].rx_merge_busy.load(Ordering::Acquire) {
+                return Err("merged take left the pair marked busy");
+            }
+            Ok(())
+        };
+        match run() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_mrg_take_serialized
+    );
+
     fn smoke_virtio_net_vlan_filter_gating() -> TestResult {
         let run = || -> Result<(), &'static str> {
             let fixture = TxFixture::new()?;
@@ -6294,6 +6369,7 @@ mod tx_tests {
                 tx_qsize: 0,
                 rx_notify_off: 0,
                 tx_notify_off: 1,
+                rx_merge_busy: AtomicBool::new(false),
             };
             let pairs = alloc::vec![pair];
             let dev = VirtioNetPci {
