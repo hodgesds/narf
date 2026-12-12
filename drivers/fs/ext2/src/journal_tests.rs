@@ -1555,3 +1555,35 @@ kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_remount_read_write_starts_journal
 );
+
+/// Blocks freed in the running transaction stay held until it
+/// commits, however their ranges nest: a single-block free inside a
+/// wider held range must not un-hold the wider range's tail, or the
+/// allocator could reuse a block the committed state still names.
+fn smoke_ext4_held_block_ranges_merge() -> TestResult {
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    let device = RamBlockDevice::from_image(512, image);
+    let Ok(volume) = run(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    if !volume.journaling() {
+        return TestResult::Fail("a read-write mount must journal");
+    }
+    volume.hold_blocks(100, 10);
+    volume.hold_blocks(105, 1);
+    volume.hold_blocks(110, 5);
+    for block in [100, 104, 105, 109, 110, 114] {
+        if !volume.block_held(block) {
+            return TestResult::Fail("a freed-in-transaction block must stay held");
+        }
+    }
+    if volume.block_held(99) || volume.block_held(115) {
+        return TestResult::Fail("blocks outside the held ranges must not be held");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_held_block_ranges_merge
+);
