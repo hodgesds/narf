@@ -488,6 +488,10 @@ pub(crate) struct Segs {
     pub(crate) pkru: u32,
     /// The thread runs in compatibility mode: `cs` is `__USER32_CS`.
     pub(crate) compat: bool,
+    /// The trap is inside an i386 system call, an `int 0x80` from either
+    /// mode: Linux `TS_COMPAT`, which `syscall_get_arch` and
+    /// `syscall_{get,set}_arguments` read.
+    pub(crate) ia32: bool,
     /// A tracer changed them.
     pub(crate) written: bool,
 }
@@ -516,6 +520,7 @@ impl Segs {
             fs: sel.fs,
             gs: sel.gs,
             compat: ctx.in_compat_mode(),
+            ia32: ctx.in_ia32_syscall(),
             written: false,
         }
     }
@@ -2751,12 +2756,13 @@ fn ptrace_get_syscall_info(pid: u64, user_size: u64, data: u64) -> SyscallReturn
     // `instruction_pointer`, `user_stack_pointer`, the return value, and
     // `syscall_get_arguments` (arm64 has the first in `orig_x0`, which is `x0`
     // until the call returns).
-    // An i386 thread's calls are `int 0x80`'s, with the arguments in ebx,
-    // ecx, edx, esi, edi and ebp (`syscall_get_arguments` under TS_COMPAT).
+    // An `int 0x80` call, a 64-bit thread's as much as an i386 thread's, is
+    // an i386 call, with the arguments in ebx, ecx, edx, esi, edi and ebp
+    // (`syscall_get_arch` and `syscall_get_arguments` under TS_COMPAT).
     #[cfg(target_arch = "x86_64")]
-    let compat = with_row(pid, |row| row.segs.compat).unwrap_or(false);
+    let ia32 = with_row(pid, |row| row.segs.ia32).unwrap_or(false);
     #[cfg(target_arch = "x86_64")]
-    let (arch, ip, sp, ret, args) = if compat {
+    let (arch, ip, sp, ret, args) = if ia32 {
         (
             AUDIT_ARCH_I386,
             regs.rip,
@@ -2889,8 +2895,9 @@ fn ptrace_set_syscall_info(pid: u64, user_size: u64, data: u64) -> SyscallReturn
             {
                 regs.orig_rax = nr;
                 if nr != u64::MAX {
-                    let compat = with_row(pid, |row| row.segs.compat).unwrap_or(false);
-                    let slots = if compat {
+                    // `syscall_set_arguments` under TS_COMPAT.
+                    let ia32 = with_row(pid, |row| row.segs.ia32).unwrap_or(false);
+                    let slots = if ia32 {
                         [
                             &mut regs.rbx,
                             &mut regs.rcx,
