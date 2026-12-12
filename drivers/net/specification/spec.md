@@ -1040,6 +1040,54 @@ and bidirectional TCP on a physical port with Ethernet LSO enabled.
 Loadable-module qualification still requires cold boot, link negotiation,
 ARP/DHCP and bidirectional TCP/UDP on hardware.
 
+### Wired module bring-up (forcedeth)
+
+`narf-drivers-net-forcedeth` exposes `register() -> i32` and, under
+`--no-default-features --features module`, compiles
+`src/module_probe.rs` over `drivers/net/module_platform.rs`; the built-in
+`forcedeth.rs` path is unchanged. The facade feature
+`forcedeth-module-only` suppresses the built-in PCI registration. The
+module follows Linux `forcedeth.c`: it claims all 40 `pci_tbl` device ids
+with their `driver_data` flags, maps the first memory BAR that covers the
+flag-derived register window, and runs `nv_probe` (MAC decode, power-up,
+management-unit semaphore, PHY scan, `phy_init` with the Marvell,
+Realtek, Cicada and Vitesse errata) and `nv_open` (MAC reset on
+`DEV_HAS_POWER_CNTRL` parts, ring setup, `nv_update_linkspeed`, engine
+start). The descriptor format follows the id flags: `DEV_HAS_HIGH_DMA`
+uses the 16-byte DESC_VER_3 descriptor with a 39-bit DMA mask, the others
+the 8-byte DESC_VER_2 (`DEV_HAS_LARGEDESC`) or DESC_VER_1 descriptor,
+whose single address word is 32 bits wide, so their rings and buffers
+are allocated below 4 GiB. The MAC is decoded as `nv_probe` does:
+`DEV_HAS_CORRECT_MACADDR` first, then the TransmitPoll `MAC_ADDR_REV`
+bit, else the reversed BIOS order (setting the bit); unload restores the
+original words (`nv_restore_mac_addr`). TX copies each frame into a
+per-slot bounce buffer and writes one descriptor with `flaglen` =
+`len - 1 | LASTPACKET | VALID`; `DEV_NEED_TX_LIMIT` parts keep at most 16
+frames in flight. Retry-count errors reseed the backoff generator
+(legacy or gear mode). RX keeps one descriptor unarmed (`nv_alloc_rx`),
+drops descriptors without `DESCRIPTORVALID` or with a hard error, resolves
+`ERROR4` through `nv_getlen` and framing errors through `SUBTRACT1`, and
+re-arms every consumed slot, rewriting the DESC_VER_3 address that the
+chip reuses for VLAN status. The receive filter is Linux's all-multicast
+mode. `DEV_HAS_MSI` parts take one MSI vector whose hard-IRQ mask is
+IrqMask (with the `nv_msi_workaround` toggle); the others are driven by
+the budgeted poller. RX cleaning is serialised between the poller and
+the stack's nested drain. Link comes from the MII link-change interrupt
+and the 3-second link timer, with `nv_update_linkspeed`'s slot time,
+deferral, watermark, half-duplex and pause programming. A TX descriptor
+not completed in 5 s, or `NVREG_IRQ_RECOVER_ERROR`, rebuilds both rings
+and restarts the engines (`nv_do_nic_poll` recovery) and resets the TX
+queue instead of failing the device. Unload stops the engines, restores
+the MAC and PHY, releases the semaphore, disables MSI and clears bus
+mastering; the receiver is not restarted (unlike `nv_close`), and DMA is
+released only when the engines are verifiably off and the management
+unit does not share the MAC. Not covered: checksum/TSO/VLAN offloads,
+statistics, WoL and power management, MSI-X, INTx, forced speed and
+ethtool paths, jumbo frames, the per-gear backoff seed tables and
+dynamic interrupt moderation. Host KABI-model coverage is
+`src/module_tests.rs`; the `modules/e2e/wired` kernel smoke loads the
+real `.ko`, checks its 40 match rows and probe rejection, and unloads it.
+
 ## 4. Invariants & safety properties
 
 - Received frames are placed into buffers the driver domain *owns*; no

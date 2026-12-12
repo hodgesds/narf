@@ -130,7 +130,7 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "tg3",
     #[cfg(feature = "vmxnet3")]
     "vmxnet3",
-    #[cfg(feature = "forcedeth")]
+    #[cfg(all(feature = "forcedeth", not(feature = "forcedeth-module-only")))]
     "forcedeth",
     #[cfg(feature = "bnxt")]
     "bnxt",
@@ -288,7 +288,7 @@ pub fn register_initcalls() {
         narf_drivers_net_vmxnet3::register();
         InitResult::Ok
     });
-    #[cfg(feature = "forcedeth")]
+    #[cfg(all(feature = "forcedeth", not(feature = "forcedeth-module-only")))]
     narf_init::register(Stage::Subsys, "forcedeth", || {
         narf_drivers_net_forcedeth::register();
         InitResult::Ok
