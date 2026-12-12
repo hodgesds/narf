@@ -738,7 +738,10 @@ Linux-compatible `brk(2)` likewise changes only the address-space break and
 its single anonymous heap VMA. Growth appends lazy zero-backed page slots and
 does not allocate, zero, or materialize resident frames in syscall context;
 first touch uses the ordinary user-reserve-aware demand-fault path. Shrink
-retires only the rounded tail. Validation, `RLIMIT_DATA`/`RLIMIT_AS` and
+unmaps only the rounded tail, as `munmap` does (`do_vmi_align_munmap`): a
+mapping placed there with `MAP_FIXED` goes, or is cut, with its owner row and
+range policy, and a sealed mapping there, or an unsplittable one the tail
+cuts, fails the shrink. Validation, `RLIMIT_DATA`/`RLIMIT_AS` and
 inherited-memory-lock admission, VMA mutation, and break publication share one
 address-space transaction, so CLONE_VM peers cannot publish a stale break.
 Requests below the arena base, a metadata-allocation or overlap failure, and a

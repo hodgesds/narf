@@ -1122,8 +1122,14 @@ impl AddressSpace {
     /// Serialize raw-break validation, Linux resource-limit admission, heap
     /// VMA mutation, and break publication against every CLONE_VM peer.
     /// `NeedPages` requests allocation-free lazy descriptors outside the
-    /// IRQ-safe transaction and guarantees no state was changed.
-    pub fn update_brk_limited(/* ... */) -> BrkUpdateResult;
+    /// IRQ-safe transaction and guarantees no state was changed. A shrink's
+    /// unmap of the rounded tail is the caller's `unmap(base, len)`, called
+    /// with the VMA transaction held, which makes it with
+    /// `punch_fixed_locked_for_syscall` inside its own bookkeeping of the
+    /// mappings there (`do_vmi_align_munmap`); its failure keeps the break.
+    pub fn update_brk_limited(
+        /* ..., */ unmap: impl FnOnce(VirtAddr, u64) -> Result<(), AddressSpaceError>,
+    ) -> BrkUpdateResult;
     /// Install this address space's architecture root for the current CPU.
     pub fn activate(&self) -> Result<(), AddressSpaceError>;
     /// Swap out the private anonymous pages of a run (Linux

@@ -9082,6 +9082,8 @@ fn smoke_memory_brk_shrink_punches_demand_paged() -> TestResult {
             u64::MAX,
             u64::MAX,
             true,
+            // SAFETY: `update_brk_limited` holds the VMA transaction.
+            |at, len| unsafe { a.punch_fixed_locked_for_syscall(at, len) },
         )
     };
     // Grow to 32 pages (O(1), no phys materialized).

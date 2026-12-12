@@ -4701,6 +4701,13 @@ impl AddressSpace {
     /// by the caller outside this IRQ-safe transaction; if a CLONE_VM peer
     /// changed the break after that preparation, `NeedPages` requests an exact
     /// retry without publishing partial state.
+    ///
+    /// A shrink unmaps `[PAGE_ALIGN(requested), PAGE_ALIGN(break))` with
+    /// `unmap(base, len)`, called with the VMA transaction held, as Linux's
+    /// `brk` does with `do_vmi_align_munmap`: it makes the unmap with
+    /// [`Self::punch_fixed_locked_for_syscall`], inside whatever its caller
+    /// keeps for the mappings there (their owner rows, as `munmap` does). Its
+    /// failure leaves the break where it was.
     #[allow(clippy::too_many_arguments)]
     pub fn update_brk_limited(
         &self,
@@ -4712,6 +4719,7 @@ impl AddressSpace {
         address_space_limit_bytes: u64,
         memlock_limit_bytes: u64,
         bypass_memlock_limit: bool,
+        unmap: impl FnOnce(VirtAddr, u64) -> Result<(), AddressSpaceError>,
     ) -> BrkUpdateResult {
         let vma_guard = self.vma_transaction.lock();
         let mut current = self.brk_top.load(core::sync::atomic::Ordering::Acquire);
@@ -4752,12 +4760,11 @@ impl AddressSpace {
                 let has_tail = regions.has_overlap(requested_aligned, current_aligned);
                 drop(regions);
                 if !has_tail
-                    || self
-                        .punch_fixed_locked(
-                            VirtAddr::new(requested_aligned),
-                            current_aligned - requested_aligned,
-                        )
-                        .is_err()
+                    || unmap(
+                        VirtAddr::new(requested_aligned),
+                        current_aligned - requested_aligned,
+                    )
+                    .is_err()
                 {
                     return BrkUpdateResult::Complete(current);
                 }
