@@ -37,6 +37,11 @@
 //! - [`clock`]: kvmclock pvclock page production,
 //!   steal-time production (guest half in
 //!   `memory/src/kvm_pv.rs`), TSC offset/scaling types.
+//! - [`chardev`]: the `/dev/kvm` bridge contract — node spec
+//!   (misc 10:232), capability-gated open, ioctl marshalling
+//!   plans, fd-creation rollback, run-area mmap validation.
+//!   The devfs `FileOps` adapter lives in
+//!   `filesystem/src/devfs_kvm.rs`.
 //! - [`abi`]: ioctl numbers, capability ids and the extended
 //!   UAPI structs. Core types (`kvm_regs`/`kvm_sregs`/
 //!   `kvm_run`/memory-region) are owned by
@@ -44,10 +49,12 @@
 //!   byte buffers here until that merges.
 //!
 //! What is NOT here: VMRUN/VMLAUNCH and exit handling
-//! (sibling lanes), EPT/NPT construction (#3465), in-kernel
-//! irqchip/PIT (P3b), devfs/chardev syscall wiring, eventfd
-//! subsystem hookup, hardware validation. Nothing in this
-//! crate has run a guest.
+//! (sibling lanes; `KVM_RUN` is `ENOSYS` until that wiring
+//! lands), EPT/NPT construction (#3465), in-kernel
+//! irqchip/PIT (P3b), eventfd subsystem hookup, hardware
+//! validation. The devfs node is registered by the
+//! filesystem adapter above, visible only with a selectable
+//! backend. Nothing in this crate has run a guest.
 
 #![no_std]
 #![deny(missing_debug_implementations)]
@@ -55,6 +62,7 @@
 extern crate alloc;
 
 pub mod abi;
+pub mod chardev;
 pub mod clock;
 pub mod host;
 pub mod irq;

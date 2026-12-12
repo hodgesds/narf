@@ -139,6 +139,31 @@ impl KvmHost {
         self.vms.iter_mut().find(|v| v.id == id)
     }
 
+    /// Destroy a VM and its vCPUs. The chardev bridge calls
+    /// this to roll back `KVM_CREATE_VM` when fd installation
+    /// fails, and it is the shape VM-fd close will take once
+    /// close reaches dispatch. Returns whether the VM
+    /// existed; ids are never reused, so a stale fd naming a
+    /// destroyed VM keeps answering the unknown-VM `EINVAL`.
+    pub fn destroy_vm(&mut self, id: u32) -> bool {
+        let before = self.vms.len();
+        self.vms.retain(|v| v.id != id);
+        self.vms.len() != before
+    }
+
+    /// Destroy one vCPU, the `KVM_CREATE_VCPU` install-failure
+    /// rollback. Returns whether it existed.
+    pub fn destroy_vcpu(&mut self, vm_id: u32, vcpu_id: u32) -> bool {
+        match self.vm_mut(vm_id) {
+            Some(vm) => {
+                let before = vm.vcpus.len();
+                vm.vcpus.retain(|v| v.id != vcpu_id);
+                vm.vcpus.len() != before
+            }
+            None => false,
+        }
+    }
+
     /// `KVM_CHECK_EXTENSION` answers. Only implemented surface
     /// is advertised; see the spec for the full table and the
     /// reasoning per capability. `vm` is `Some` for the VM-fd
@@ -848,6 +873,25 @@ mod tests {
             host.dispatch(Fd::Vm(vm), KVM_CREATE_IRQCHIP, 0, None),
             Err(Errno::Enosys)
         );
+    }
+
+    #[test]
+    fn destroy_rolls_back_creation() {
+        let (mut host, vm, vcpu) = host_with_vm_vcpu();
+        assert!(host.destroy_vcpu(vm, vcpu));
+        assert!(!host.destroy_vcpu(vm, vcpu));
+        // The id is free to create again after rollback.
+        assert_eq!(host.dispatch(Fd::Vm(vm), KVM_CREATE_VCPU, 0, None), Ok(0));
+        assert!(host.destroy_vm(vm));
+        assert!(!host.destroy_vm(vm));
+        // A stale fd naming the destroyed VM is EINVAL, and
+        // the next VM gets a fresh id, never the recycled one.
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_CREATE_VCPU, 0, None),
+            Err(Errno::Einval)
+        );
+        let next = host.dispatch(Fd::System, KVM_CREATE_VM, 0, None).unwrap();
+        assert_ne!(next, vm as i64);
     }
 
     #[test]
