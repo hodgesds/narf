@@ -182,6 +182,34 @@ impl PowerControls {
             Ok(Change::Range(range))
         })
     }
+    /// Xe `freq0/min_freq` store: one bound, the other stays confirmed.
+    pub fn request_min_freq(&self, min_mhz: u32) -> Result<u64, FsError> {
+        self.enqueue(|status| {
+            let range = FrequencyRange {
+                min_mhz,
+                ..status.range
+            };
+            status
+                .limits
+                .validate(range)
+                .map_err(|_| FsError::InvalidData)?;
+            Ok(Change::Range(range))
+        })
+    }
+    /// Xe `freq0/max_freq` store: one bound, the other stays confirmed.
+    pub fn request_max_freq(&self, max_mhz: u32) -> Result<u64, FsError> {
+        self.enqueue(|status| {
+            let range = FrequencyRange {
+                max_mhz,
+                ..status.range
+            };
+            status
+                .limits
+                .validate(range)
+                .map_err(|_| FsError::InvalidData)?;
+            Ok(Change::Range(range))
+        })
+    }
     pub fn request_profile(&self, profile: PowerProfile) -> Result<u64, FsError> {
         self.enqueue(|_| Ok(Change::Profile(profile)))
     }
