@@ -411,19 +411,15 @@ impl Backend for Hardware {
                 // before enabling, so a failed enable still quarantines
                 // the rings. Routing failure degrades to polling inside
                 // the owner, as Linux's irq init does.
-                let delivery = unsafe { self.ih.as_mut().unwrap().initialize().await }
-                    .map_err(Error::Ih)?;
+                let delivery =
+                    unsafe { self.ih.as_mut().unwrap().initialize().await }.map_err(Error::Ih)?;
                 self.ih_delivery = Some(delivery);
             }
             Stage::Thermal => {
                 // SMU late-init IRQ state, armed only with every source
                 // subscribed first so no IV the enable raises is
                 // dispatched to nobody (the Navi22 thermal pattern).
-                let handle = self
-                    .ih
-                    .as_ref()
-                    .map(ih::Ih::handle)
-                    .ok_or(Error::Invalid)?;
+                let handle = self.ih.as_ref().map(ih::Ih::handle).ok_or(Error::Invalid)?;
                 let mut subscriptions = Vec::new();
                 for source in [
                     ih::source::THM_L2H,
