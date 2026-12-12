@@ -23,6 +23,8 @@ struct MockBackend {
     slpc: Option<SlpcStatus>,
     rc6_ms: Option<u64>,
     act_freq_mhz: Option<u32>,
+    cur_freq_mhz: Option<u32>,
+    throttle: Option<u32>,
 }
 
 impl UserBackend for MockBackend {
@@ -57,6 +59,14 @@ impl UserBackend for MockBackend {
 
     fn media_gt_act_freq_mhz(&self) -> Option<u32> {
         self.act_freq_mhz
+    }
+
+    fn media_gt_cur_freq_mhz(&self) -> Option<u32> {
+        self.cur_freq_mhz
+    }
+
+    fn media_gt_throttle_reasons(&self) -> Option<u32> {
+        self.throttle
     }
 }
 
@@ -141,6 +151,8 @@ fn smoke_intel_media_gt_telemetry_from_backend() -> TestResult {
         slpc: None,
         rc6_ms: None,
         act_freq_mhz: None,
+        cur_freq_mhz: None,
+        throttle: None,
     };
     assert_eq!(MediaGtTelemetry::from_backend(&backend_empty), None);
 
@@ -150,6 +162,8 @@ fn smoke_intel_media_gt_telemetry_from_backend() -> TestResult {
         slpc: None,
         rc6_ms: Some(1234),
         act_freq_mhz: None,
+        cur_freq_mhz: None,
+        throttle: None,
     };
     let telem_fallback = MediaGtTelemetry::from_backend(&backend_fallback).expect("fallback telem");
     assert!(!telem_fallback.is_running);
@@ -168,10 +182,13 @@ fn smoke_intel_media_gt_telemetry_from_backend() -> TestResult {
         slpc: Some(sample_slpc_status()),
         rc6_ms: Some(9999),
         act_freq_mhz: None,
+        cur_freq_mhz: Some(1000),
+        throttle: Some(1 << 11),
     };
     let telem_active = MediaGtTelemetry::from_backend(&backend_active).expect("active telem");
     assert!(telem_active.is_running);
-    assert_eq!(telem_active.cur_freq_mhz, None);
+    assert_eq!(telem_active.cur_freq_mhz, Some(1000));
+    assert_eq!(telem_active.throttle_reasons, Some(1 << 11));
     assert_eq!(telem_active.act_freq_mhz, None);
     assert_eq!(telem_active.min_freq_mhz, Some(900));
     assert_eq!(telem_active.max_freq_mhz, Some(1150));
@@ -190,6 +207,8 @@ fn smoke_intel_media_gt_telemetry_from_backend() -> TestResult {
         slpc: Some(ps_slpc),
         rc6_ms: Some(500),
         act_freq_mhz: Some(0),
+        cur_freq_mhz: None,
+        throttle: None,
     };
     let telem_c6 = MediaGtTelemetry::from_backend(&backend_c6).expect("c6 telem");
     assert_eq!(telem_c6.power_profile, Some("power_saving"));
@@ -200,6 +219,8 @@ fn smoke_intel_media_gt_telemetry_from_backend() -> TestResult {
         slpc: Some(sample_slpc_status()),
         rc6_ms: Some(500),
         act_freq_mhz: Some(1050),
+        cur_freq_mhz: None,
+        throttle: None,
     };
     let telem_hw_act = MediaGtTelemetry::from_backend(&backend_hw_act).expect("hw_act telem");
     assert_eq!(telem_hw_act.act_freq_mhz, Some(1050));
@@ -216,6 +237,8 @@ fn smoke_intel_media_gt_sysfs_card_and_tile_attributes() -> TestResult {
         slpc: Some(sample_slpc_status()),
         rc6_ms: Some(54321),
         act_freq_mhz: Some(1050),
+        cur_freq_mhz: Some(1100),
+        throttle: Some(1 << 11),
     });
     let card_idx = register_drm_card(Arc::new(MockCard {
         backend: Some(backend),
@@ -228,7 +251,7 @@ fn smoke_intel_media_gt_sysfs_card_and_tile_attributes() -> TestResult {
 
     // Verify /sys/class/drm/card<N>/gt1/ attributes
     let gt1 = card_kobj.get_child("gt1").expect("gt1 child directory");
-    assert_eq!(gt1.attr_show("rps_cur_freq_mhz").as_deref(), Some(""));
+    assert_eq!(gt1.attr_show("rps_cur_freq_mhz").as_deref(), Some("1100\n"));
     assert_eq!(gt1.attr_show("rps_act_freq_mhz").as_deref(), Some("1050\n"));
     assert_eq!(
         gt1.attr_show("rc6_residency_ms").as_deref(),
@@ -238,6 +261,12 @@ fn smoke_intel_media_gt_sysfs_card_and_tile_attributes() -> TestResult {
     assert_eq!(gt1.attr_show("rc6pp_residency_ms").as_deref(), Some("0\n"));
     assert_eq!(gt1.attr_show("freq_factor_scale"), None);
     assert_eq!(gt1.attr_show("throttle_reasons"), None);
+    assert_eq!(
+        gt1.attr_show("throttle_reason_status").as_deref(),
+        Some("1\n")
+    );
+    assert_eq!(gt1.attr_show("throttle_reason_pl2").as_deref(), Some("1\n"));
+    assert_eq!(gt1.attr_show("throttle_reason_pl1").as_deref(), Some("0\n"));
     assert_eq!(gt1.attr_show("gt_min_freq_mhz").as_deref(), Some("900\n"));
     assert_eq!(gt1.attr_show("gt_max_freq_mhz").as_deref(), Some("1150\n"));
     assert_eq!(gt1.attr_show("gt_RP0_freq_mhz").as_deref(), Some("1150\n"));
@@ -255,7 +284,7 @@ fn smoke_intel_media_gt_sysfs_card_and_tile_attributes() -> TestResult {
     let freq0 = dev_gt1.get_child("freq0").expect("freq0 directory");
     let gtidle = dev_gt1.get_child("gtidle").expect("gtidle directory");
 
-    assert_eq!(freq0.attr_show("cur_freq").as_deref(), Some(""));
+    assert_eq!(freq0.attr_show("cur_freq").as_deref(), Some("1100\n"));
     assert_eq!(freq0.attr_show("act_freq").as_deref(), Some("1050\n"));
     assert_eq!(freq0.attr_show("min_freq").as_deref(), Some("900\n"));
     assert_eq!(freq0.attr_show("max_freq").as_deref(), Some("1150\n"));
@@ -270,6 +299,9 @@ fn smoke_intel_media_gt_sysfs_card_and_tile_attributes() -> TestResult {
     );
     assert_eq!(gtidle.attr_show("idle_status").as_deref(), Some("gt-c0\n"));
     assert_eq!(gtidle.attr_show("gt1-mc").as_deref(), Some("54321\n"));
+    let throttle = freq0.get_child("throttle").expect("throttle exists");
+    assert_eq!(throttle.attr_show("status").as_deref(), Some("1\n"));
+    assert_eq!(throttle.attr_show("reason_pl2").as_deref(), Some("1\n"));
 
     __reset_for_test();
     TestResult::Pass

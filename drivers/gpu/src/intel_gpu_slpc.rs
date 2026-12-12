@@ -76,6 +76,40 @@ pub struct Limits {
 pub(crate) fn decode(raw: u32) -> u32 {
     (raw * 50 + 1) / 3
 }
+
+/// Linux xe `RPNSWREQ` (regs/xe_gt_regs.h): the frequency GuC PC
+/// requested from PCODE, `REQ_RATIO_MASK` GENMASK(31, 23) in the same
+/// 16.67 MHz units `decode` converts (xe_guc_pc.c get_cur_freq, also
+/// i915's requested frequency). Through a media GT's GSI window this
+/// names GT1's copy, as xe_mmio_read32 adjusts it.
+pub(crate) const RPNSWREQ: u64 = 0xa008;
+/// Linux xe `GT0_PERF_LIMIT_REASONS` / `MTL_MEDIA_PERF_LIMIT_REASONS`
+/// (regs/xe_gt_regs.h, xe_gt_throttle.c). i915 creates the throttle
+/// sysfs only on Gen11+, where the register exists.
+pub(crate) const GT0_PERF_LIMIT_REASONS: u64 = 0x1381a8;
+pub(crate) const MTL_MEDIA_PERF_LIMIT_REASONS: u64 = 0x138030;
+/// `GT0_PERF_LIMIT_REASONS_MASK` and its reason bits (xe_gt_regs.h).
+pub(crate) const PERF_LIMIT_REASONS_MASK: u32 = 0xde3;
+pub(crate) const THROTTLE_PROCHOT: u32 = 1 << 0;
+pub(crate) const THROTTLE_THERMAL: u32 = 1 << 1;
+pub(crate) const THROTTLE_RATL: u32 = 1 << 5;
+pub(crate) const THROTTLE_VR_THERMALERT: u32 = 1 << 6;
+pub(crate) const THROTTLE_VR_TDC: u32 = 1 << 7;
+pub(crate) const THROTTLE_PL4: u32 = 1 << 8;
+pub(crate) const THROTTLE_PL1: u32 = 1 << 10;
+pub(crate) const THROTTLE_PL2: u32 = 1 << 11;
+
+/// Requested frequency from a raw `RPNSWREQ` read; absent on an
+/// all-ones read (no live GT), never invented.
+pub(crate) fn requested_freq_mhz(raw: u32) -> Option<u32> {
+    (raw != u32::MAX).then(|| decode((raw >> 23) & 0x1ff))
+}
+
+/// Masked throttle reasons from a raw perf-limit read; absent on an
+/// all-ones read.
+pub(crate) fn throttle_reasons(raw: u32) -> Option<u32> {
+    (raw != u32::MAX).then_some(raw & PERF_LIMIT_REASONS_MASK)
+}
 fn rounded(mhz: u32) -> u32 {
     decode((mhz * 3 + 25) / 50)
 }

@@ -22,6 +22,8 @@ struct MockBackend {
     slpc: Option<SlpcStatus>,
     rc6_ms: Option<u64>,
     act_mhz: Option<u32>,
+    cur_mhz: Option<u32>,
+    throttle: Option<u32>,
 }
 
 impl UserBackend for MockBackend {
@@ -52,6 +54,14 @@ impl UserBackend for MockBackend {
 
     fn main_gt_act_freq_mhz(&self) -> Option<u32> {
         self.act_mhz
+    }
+
+    fn main_gt_cur_freq_mhz(&self) -> Option<u32> {
+        self.cur_mhz
+    }
+
+    fn main_gt_throttle_reasons(&self) -> Option<u32> {
+        self.throttle
     }
 }
 
@@ -127,6 +137,9 @@ fn smoke_intel_main_gt_telemetry_live() -> TestResult {
         slpc: Some(sample_slpc_status()),
         rc6_ms: Some(4500),
         act_mhz: Some(950),
+        cur_mhz: Some(1000),
+        // PL1 + thermal, as GT0_PERF_LIMIT_REASONS masked.
+        throttle: Some((1 << 10) | (1 << 1)),
     });
 
     let card = Arc::new(MockCard {
@@ -142,13 +155,27 @@ fn smoke_intel_main_gt_telemetry_live() -> TestResult {
 
     // Verify /sys/class/drm/card<N>/gt/ attributes
     let gt = card_node.get_child("gt").expect("gt child exists");
-    assert_eq!(gt.attr_show("rps_cur_freq_mhz").as_deref(), Some(""));
+    assert_eq!(gt.attr_show("rps_cur_freq_mhz").as_deref(), Some("1000\n"));
     assert_eq!(gt.attr_show("rps_act_freq_mhz").as_deref(), Some("950\n"));
     assert_eq!(gt.attr_show("rc6_residency_ms").as_deref(), Some("4500\n"));
     assert_eq!(gt.attr_show("rc6p_residency_ms").as_deref(), Some("0\n"));
     assert_eq!(gt.attr_show("rc6pp_residency_ms").as_deref(), Some("0\n"));
     assert_eq!(gt.attr_show("freq_factor_scale"), None);
     assert_eq!(gt.attr_show("throttle_reasons"), None);
+    assert_eq!(
+        gt.attr_show("throttle_reason_status").as_deref(),
+        Some("1\n")
+    );
+    assert_eq!(gt.attr_show("throttle_reason_pl1").as_deref(), Some("1\n"));
+    assert_eq!(gt.attr_show("throttle_reason_pl2").as_deref(), Some("0\n"));
+    assert_eq!(
+        gt.attr_show("throttle_reason_thermal").as_deref(),
+        Some("1\n")
+    );
+    assert_eq!(
+        gt.attr_show("throttle_reason_prochot").as_deref(),
+        Some("0\n")
+    );
     assert_eq!(gt.attr_show("gt_min_freq_mhz").as_deref(), Some("400\n"));
     assert_eq!(gt.attr_show("gt_max_freq_mhz").as_deref(), Some("1200\n"));
     assert_eq!(gt.attr_show("gt_RP0_freq_mhz").as_deref(), Some("1400\n"));
@@ -158,7 +185,7 @@ fn smoke_intel_main_gt_telemetry_live() -> TestResult {
 
     // Verify /sys/class/drm/card<N>/gt0/ mirror
     let gt0 = card_node.get_child("gt0").expect("gt0 child exists");
-    assert_eq!(gt0.attr_show("rps_cur_freq_mhz").as_deref(), Some(""));
+    assert_eq!(gt0.attr_show("rps_cur_freq_mhz").as_deref(), Some("1000\n"));
     assert_eq!(gt0.attr_show("rc6_residency_ms").as_deref(), Some("4500\n"));
 
     // Verify Xe-style /device/tile0/gt0/
@@ -167,7 +194,7 @@ fn smoke_intel_main_gt_telemetry_live() -> TestResult {
     let freq0 = gt0_dev.get_child("freq0").expect("freq0 child exists");
     let gtidle = gt0_dev.get_child("gtidle").expect("gtidle child exists");
 
-    assert_eq!(freq0.attr_show("cur_freq").as_deref(), Some(""));
+    assert_eq!(freq0.attr_show("cur_freq").as_deref(), Some("1000\n"));
     assert_eq!(freq0.attr_show("act_freq").as_deref(), Some("950\n"));
     assert_eq!(freq0.attr_show("min_freq").as_deref(), Some("400\n"));
     assert_eq!(freq0.attr_show("max_freq").as_deref(), Some("1200\n"));
@@ -181,6 +208,10 @@ fn smoke_intel_main_gt_telemetry_live() -> TestResult {
     );
     assert_eq!(gtidle.attr_show("idle_status").as_deref(), Some("gt-c0\n"));
     assert_eq!(gtidle.attr_show("name").as_deref(), Some("gt0-rc6\n"));
+    let throttle = freq0.get_child("throttle").expect("throttle exists");
+    assert_eq!(throttle.attr_show("status").as_deref(), Some("1\n"));
+    assert_eq!(throttle.attr_show("reason_pl1").as_deref(), Some("1\n"));
+    assert_eq!(throttle.attr_show("reason_pl4").as_deref(), Some("0\n"));
 
     TestResult::Pass
 }
@@ -197,6 +228,8 @@ fn smoke_intel_main_gt_telemetry_offline_fallback() -> TestResult {
         slpc: None,
         rc6_ms: None,
         act_mhz: None,
+        cur_mhz: None,
+        throttle: None,
     });
 
     let card = Arc::new(MockCard {
@@ -223,6 +256,8 @@ fn smoke_intel_main_gt_telemetry_offline_fallback() -> TestResult {
         slpc: None,
         rc6_ms: Some(123),
         act_mhz: Some(0),
+        cur_mhz: None,
+        throttle: None,
     });
     let card_idx = register_drm_card(Arc::new(MockCard {
         backend: Some(backend),
@@ -249,6 +284,7 @@ fn smoke_intel_main_gt_telemetry_offline_fallback() -> TestResult {
         .and_then(|tile| tile.get_child("gt0"))
         .and_then(|gt0| gt0.get_child("freq0"))
         .expect("freq0 exists");
+    assert_eq!(gt.attr_show("throttle_reason_status").as_deref(), Some(""));
     assert_eq!(freq0.attr_show("power_profile").as_deref(), Some(""));
     assert_eq!(freq0.attr_show("rp0_freq").as_deref(), Some(""));
 

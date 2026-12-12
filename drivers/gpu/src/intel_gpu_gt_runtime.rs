@@ -1301,6 +1301,37 @@ impl crate::intel_gpu_user::UserBackend for Backend {
         }
         state.media_guc.as_ref().and_then(|guc| guc.act_freq_mhz())
     }
+    fn media_gt_cur_freq_mhz(&self) -> Option<u32> {
+        if self.epoch.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let owner = self.owner.upgrade()?;
+        if owner.suspended.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = owner.state.try_lock()?;
+        if state.phase != Phase::Running {
+            return None;
+        }
+        state.media_guc.as_ref().and_then(|guc| guc.cur_freq_mhz())
+    }
+    fn media_gt_throttle_reasons(&self) -> Option<u32> {
+        if self.epoch.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let owner = self.owner.upgrade()?;
+        if owner.suspended.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = owner.state.try_lock()?;
+        if state.phase != Phase::Running {
+            return None;
+        }
+        state
+            .media_guc
+            .as_ref()
+            .and_then(|guc| guc.throttle_reasons())
+    }
     fn main_gt_slpc_status(&self) -> Option<crate::intel_gpu_slpc::Status> {
         if self.epoch.load(Ordering::Acquire) == 0 {
             return None;
@@ -1365,6 +1396,45 @@ impl crate::intel_gpu_user::UserBackend for Backend {
             wp1 & 0x1ff
         };
         Some(crate::intel_gpu_slpc::decode(raw))
+    }
+    fn main_gt_cur_freq_mhz(&self) -> Option<u32> {
+        if self.epoch.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let owner = self.owner.upgrade()?;
+        if owner.suspended.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = owner.state.try_lock()?;
+        if state.phase != Phase::Running {
+            return None;
+        }
+        state.gt.as_ref()?;
+        crate::intel_gpu_slpc::requested_freq_mhz(
+            owner.pending.window.read32(crate::intel_gpu_slpc::RPNSWREQ),
+        )
+    }
+    fn main_gt_throttle_reasons(&self) -> Option<u32> {
+        // i915 creates throttle sysfs only on Gen11+: the perf-limit
+        // register does not exist on Gen9, so it reads empty there.
+        if self.platform.is_gen9() || self.epoch.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let owner = self.owner.upgrade()?;
+        if owner.suspended.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = owner.state.try_lock()?;
+        if state.phase != Phase::Running {
+            return None;
+        }
+        state.gt.as_ref()?;
+        crate::intel_gpu_slpc::throttle_reasons(
+            owner
+                .pending
+                .window
+                .read32(crate::intel_gpu_slpc::GT0_PERF_LIMIT_REASONS),
+        )
     }
     fn status(&self) -> Option<crate::intel_gpu_user::UserStatus> {
         let epoch = self.epoch.load(Ordering::Acquire);
