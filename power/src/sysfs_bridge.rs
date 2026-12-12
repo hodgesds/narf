@@ -45,7 +45,10 @@
 //! - Charge/current: µAh/µA for `power_unit == 1`, unsigned magnitudes.
 //! - Energy/power: µWh/µW for `power_unit == 0`.
 //! - Alarm: µWh (`alarm`, writable); the `_BTP` trip point in raw
-//!   capacity units, defaulting to `design_capacity_warning`.
+//!   capacity units, defaulting to `design_capacity_warning`. A battery
+//!   notify that finds the battery critical or at its alarm reports a
+//!   wakeup event on the battery's ACPI device, as Linux's
+//!   `acpi_battery_update` does.
 //! - Unknown ACPI values are device errors, never fabricated readings.
 //! - Temperature: milli-degrees C (`temp`, `trip_point_<i>_temp`)
 //! - Capacity: percentage 0..100 (`capacity`)
@@ -297,6 +300,31 @@ impl BatteryReading {
                 && info.design_capacity <= status.remaining_capacity)
     }
 
+    /// An alarm is present and `capacity_now <= alarm`: the
+    /// `capacity_level` Low test and half of the wakeup test.
+    fn at_alarm(&self, state: &crate::battery::BatteryStatus) -> bool {
+        self.alarm.is_some_and(|alarm| {
+            known_battery_value(state.remaining_capacity).is_ok()
+                && state.remaining_capacity <= alarm
+        })
+    }
+
+    /// Whether `acpi_battery_update` wakes the system for this reading
+    /// (`drivers/acpi/battery.c:1186-1188`, pinned v7.4-rc5 fe6ff8d5):
+    /// a present battery whose `_BST` reads critical, or whose remaining
+    /// capacity is at or below the alarm. A battery that is absent or
+    /// whose `_STA` / `_BST` failed returns from the update before the
+    /// test, so it never wakes.
+    fn wakes_system(&self) -> bool {
+        if !matches!(self.present, Ok(true)) {
+            return false;
+        }
+        let Ok(state) = &self.status else {
+            return false;
+        };
+        state.state.contains(BatteryStateBits::CRITICAL) || self.at_alarm(state)
+    }
+
     fn property(&self, name: &str) -> Result<String, narf_filesystem::FsError> {
         use narf_filesystem::FsError;
         if name == "type" {
@@ -344,10 +372,7 @@ impl BatteryReading {
                 // then NORMAL.
                 let text = if state.state.contains(BatteryStateBits::CRITICAL) {
                     "Critical"
-                } else if self.alarm.is_some_and(|alarm| {
-                    known_battery_value(state.remaining_capacity).is_ok()
-                        && state.remaining_capacity <= alarm
-                }) {
+                } else if self.at_alarm(state) {
                     "Low"
                 } else if self.charged() {
                     "Full"
@@ -564,6 +589,21 @@ impl BatterySupply {
     fn changed(self: &Arc<Self>) {
         self.cache.invalidate();
         self.queue_change();
+        self.queue_wakeup_check();
+    }
+
+    /// The end of `acpi_battery_update` on a battery notify
+    /// (`drivers/acpi/battery.c:1186-1188`): read the battery afresh
+    /// and, when it is critical or at its alarm, report a wakeup event
+    /// on its ACPI device (`acpi_pm_wakeup_event`). The read is AML, so
+    /// it runs in task context, never in the notify callback.
+    fn queue_wakeup_check(self: &Arc<Self>) {
+        let supply = self.clone();
+        narf_scheduler::spawn(async move {
+            if supply.reading().wakes_system() {
+                crate::acpi_supply_glue::battery_wakeup_event(&supply.bat.path);
+            }
+        });
     }
 
     fn queue_change(self: &Arc<Self>) {
@@ -1622,6 +1662,47 @@ mod tests {
     kernel_test_in!(
         "power/sysfs_bridge",
         smoke_sysfs_bat_critical_at_full_is_not_full
+    );
+
+    /// `acpi_battery_update` wakes the system for a critical battery or
+    /// one at or below its alarm, and for nothing else
+    /// (`drivers/acpi/battery.c:1186-1188`; #2734).
+    fn smoke_battery_wakes_on_critical_or_alarm() -> TestResult {
+        let mut reading = battery_reading_fixture(0);
+        if reading.wakes_system() {
+            return TestResult::Fail("a discharging battery with no alarm woke the system");
+        }
+        reading.alarm = Some(10_000);
+        if reading.wakes_system() {
+            return TestResult::Fail("a battery above its alarm woke the system");
+        }
+        reading.alarm = Some(23_500);
+        if !reading.wakes_system() {
+            return TestResult::Fail("a battery at its alarm did not wake the system");
+        }
+        reading.status.as_mut().unwrap().remaining_capacity = BATTERY_UNKNOWN;
+        if reading.wakes_system() {
+            return TestResult::Fail("an unknown capacity counted as below the alarm");
+        }
+        reading.alarm = None;
+        reading.status.as_mut().unwrap().state = BatteryStateBits::CRITICAL;
+        if !reading.wakes_system() {
+            return TestResult::Fail("a critical battery did not wake the system");
+        }
+        reading.present = Ok(false);
+        if reading.wakes_system() {
+            return TestResult::Fail("an absent battery woke the system");
+        }
+        reading.present = Ok(true);
+        reading.status = Err(crate::battery::BatteryError::MethodMissing);
+        if reading.wakes_system() {
+            return TestResult::Fail("a failed _BST woke the system");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_battery_wakes_on_critical_or_alarm
     );
     fn smoke_alarm_store_parses_microwatt_hours() -> TestResult {
         // Linux alarm_store: kstrtoul, then alarm = x / 1000.

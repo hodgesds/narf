@@ -8,9 +8,9 @@
 //! `include/linux/pm_wakeup.h` (`device_can_wakeup`, `device_may_wakeup`,
 //! `device_init_wakeup`).
 //!
-//! Per device ([`WakeupDevice`]: one of the bus registry, by [`BusAddr`], or a
-//! platform device on no bus, by name) this keeps Linux's
-//! `dev->power.can_wakeup` and the attached wakeup source
+//! Per device ([`WakeupDevice`]: one of the bus registry, by [`BusAddr`], a
+//! platform device on no bus, by name, or an ACPI device object, by name) this
+//! keeps Linux's `dev->power.can_wakeup` and the attached wakeup source
 //! (`dev->power.wakeup`) with its statistics ([`WakeupStats`],
 //! [`pm_wakeup_event`]), and serves the device's `power/wakeup*` sysfs
 //! attributes ([`wakeup_show`], [`wakeup_store`], `dpm_sysfs_wakeup_change`
@@ -73,6 +73,9 @@ pub enum WakeupDevice {
     Bus(BusAddr),
     /// A platform device that is on no bus, by its `dev_name`.
     Platform(&'static str),
+    /// An ACPI device object (`struct acpi_device`), by its `dev_name`
+    /// (e.g. `PNP0C0A:00`); see [`acpi_device_init_wakeup`].
+    Acpi(&'static str),
 }
 
 impl From<&BusDevice> for WakeupDevice {
@@ -230,6 +233,67 @@ pub fn platform_device_init_wakeup(name: &'static str) -> Result<WakeupDevice, W
     Ok(device)
 }
 
+/// The wakeup-capable ACPI device object named `name`, if one was made so.
+pub fn acpi_wakeup_device(name: &str) -> Option<WakeupDevice> {
+    TABLE.lock().iter().find_map(|(d, _)| match d {
+        WakeupDevice::Acpi(n) if *n == name => Some(*d),
+        _ => None,
+    })
+}
+
+/// `device_init_wakeup(&adev->dev, enable)` for the ACPI device object named
+/// `name` (its `dev_name`), as `acpi_battery_add` / `acpi_battery_remove`
+/// (`drivers/acpi/battery.c`) do. Linux keeps ACPI device objects out of the
+/// PM core (`device_set_pm_not_required`), so the device has no
+/// `power/wakeup*` files: its source shows only as
+/// `/sys/class/wakeup/wakeup<id>` and in `wakeup_sources`. Enabling a device
+/// that already has a source keeps that source, as the ACPI device object
+/// outlives the driver data built on it. Returns the device while it may
+/// wake, `None` after disabling.
+pub fn acpi_device_init_wakeup(name: &str, enable: bool) -> Option<WakeupDevice> {
+    if !enable {
+        let device = acpi_wakeup_device(name)?;
+        if flags(device).wakeup {
+            wakeup_source_sysfs(device, false);
+        }
+        update_flags(device, |f| {
+            detach_source(f);
+            f.can_wakeup = false;
+        });
+        return None;
+    }
+    if let Some(device) = acpi_wakeup_device(name) {
+        return Some(device);
+    }
+    // One name per ACPI device object, kept for as long as it can wake (a
+    // device disabled and enabled again leaks its name once more).
+    let name: &'static str =
+        alloc::boxed::Box::leak(alloc::string::String::from(name).into_boxed_str());
+    let device = WakeupDevice::Acpi(name);
+    if update_flags(device, |f| {
+        f.can_wakeup = true;
+        attach_source(f)
+    })
+    .is_ok()
+    {
+        wakeup_source_sysfs(device, true);
+    }
+    Some(device)
+}
+
+/// `acpi_pm_wakeup_event(&adev->dev)` for the ACPI device object named `name`:
+/// `pm_wakeup_dev_event(dev, 0, acpi_s2idle_wakeup())`. NARF runs no ACPI
+/// event handling inside the suspend-to-idle loop (there is no
+/// `acpi_s2idle_wake` window, so `acpi_s2idle_wakeup()` is always false) and
+/// the event is never hard: it ends a suspend only when userspace saved the
+/// wakeup count, as in Linux outside that window. Nothing for a device
+/// without a source.
+pub fn acpi_pm_wakeup_event(name: &str) {
+    if let Some(device) = acpi_wakeup_device(name) {
+        pm_wakeup_dev_event(device, 0, false);
+    }
+}
+
 /// `device_set_wakeup_enable` for a platform device.
 fn platform_device_set_wakeup_enable(device: WakeupDevice, enable: bool) {
     if enable {
@@ -277,7 +341,7 @@ fn ws_name(device: WakeupDevice) -> alloc::string::String {
             a.function
         ),
         WakeupDevice::Bus(other) => alloc::format!("{other:?}"),
-        WakeupDevice::Platform(name) => name.into(),
+        WakeupDevice::Platform(name) | WakeupDevice::Acpi(name) => name.into(),
     }
 }
 
