@@ -698,3 +698,167 @@ kernel_test_in!(
     "drivers/net/vmxnet3",
     smoke_vmxnet3_rx_comp_sample_never_mixes_occupants
 );
+
+// ── Queue-error recovery ────────────────────────────────────────────
+// A RAM-backed controller: both BARs and every ring are plain coherent
+// pages, so the test sees exactly what the driver wrote. CMD reads
+// back the last command written, so the fake "rejects" ACTIVATE_DEV;
+// everything up to it is still observable.
+
+struct FakeNic {
+    nic: vmxnet3::Vmxnet3Nic,
+    bar0: narf_driver_runtime::DmaBuffer,
+    bar1: narf_driver_runtime::DmaBuffer,
+}
+
+fn fake_bar(mem: &narf_driver_runtime::DmaBuffer) -> narf_driver_runtime::MmioRegion {
+    narf_driver_runtime::MmioRegion {
+        phys: mem.phys_addr(),
+        virt: mem.as_mut_ptr() as u64,
+        len: mem.len() as u64,
+        kind: narf_driver_runtime::BarKind::Mmio32 {
+            prefetchable: false,
+        },
+    }
+}
+
+fn fake_nic() -> Option<FakeNic> {
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+    use narf_driver_runtime::{alloc_coherent, DomainId, Lock};
+    let page = || alloc_coherent(0x1000, DomainId::DRIVER_0).ok();
+    let bar0 = page()?;
+    let bar1 = page()?;
+    let mut rx_buffers = alloc::vec::Vec::with_capacity(regs::RX_RING_LEN);
+    for _ in 0..regs::RX_RING_LEN {
+        rx_buffers.push(alloc_coherent(regs::RX_BUF_LEN, DomainId::DRIVER_0).ok()?);
+    }
+    let nic = vmxnet3::Vmxnet3Nic {
+        addr: narf_bus::BusAddr::Pcie(narf_bus::PcieAddr::new(0, 0x7f, 0, 0)),
+        ifname: crate::publish::IfName::new(),
+        pt: fake_bar(&bar0),
+        vd: fake_bar(&bar1),
+        shared: page()?,
+        tx_ring: alloc_coherent(regs::TX_RING_BYTES, DomainId::DRIVER_0).ok()?,
+        tx_comp_ring: alloc_coherent(regs::TX_COMP_RING_BYTES, DomainId::DRIVER_0).ok()?,
+        rx_ring1: alloc_coherent(regs::RX_RING_BYTES, DomainId::DRIVER_0).ok()?,
+        rx_ring2: alloc_coherent(regs::RX_RING_BYTES, DomainId::DRIVER_0).ok()?,
+        rx_comp_ring: alloc_coherent(regs::RX_COMP_RING_BYTES, DomainId::DRIVER_0).ok()?,
+        queue_desc: page()?,
+        rx_buffers,
+        tx_buffers: alloc::vec::Vec::new(),
+        tx_state: Lock::new(vmxnet3::TxState {
+            head: 7,
+            gen: 0,
+            free: 3,
+            comp_head: 5,
+            comp_gen: 0,
+        }),
+        rx_state: Lock::new(vmxnet3::RxState {
+            comp_head: 9,
+            comp_gen: 0,
+            next2fill: 12,
+            gen: 1,
+            link_resample_in: 5,
+        }),
+        cmd_lock: Lock::new(()),
+        rx_ipc_prod: Lock::new(None),
+        rx_ipc_ring: Lock::new(None),
+        tx_ipc_ring: Lock::new(None),
+        rx_mirror_enabled: AtomicBool::new(false),
+        live_link_up: AtomicBool::new(true),
+        live_link_speed_mbps: AtomicU32::new(1000),
+        tx_ok: AtomicU64::new(0),
+        tx_drop: AtomicU64::new(0),
+        rx_ok: AtomicU64::new(0),
+        rx_drop: AtomicU64::new(0),
+        revision: 1,
+        mac: [0x02, 0, 0, 0, 0, 1],
+        link_up: true,
+    };
+    Some(FakeNic { nic, bar0, bar1 })
+}
+
+fn smoke_vmxnet3_queue_error_resets_device() -> TestResult {
+    let Some(fake) = fake_nic() else {
+        return TestResult::Skip("no coherent memory for the fake vmxnet3");
+    };
+    let nic = &fake.nic;
+    let ds = nic.shared.cpu_mut_ptr::<shared::Vmxnet3DriverShared>();
+    // SAFETY: test-owned coherent pages; offsets inside each ring.
+    unsafe {
+        (*ds).devRead.intrConf.intrCtrl = regs::VMXNET3_IC_DISABLE_ALL.to_le();
+        // A posted TX descriptor and an RX completion from before the
+        // error, both carrying gen 1.
+        core::ptr::write_volatile(nic.tx_ring.cpu_mut_ptr_at::<u32>(7 * 16 + 8), 1 << 14);
+        core::ptr::write_volatile(nic.rx_comp_ring.cpu_mut_ptr_at::<u32>(9 * 16 + 12), 1 << 31);
+        // The device stopped the RX queue and raised RQERR.
+        let rxqd =
+            nic.queue_desc
+                .cpu_mut_ptr_at::<shared::Vmxnet3RxQueueDesc>(core::mem::size_of::<
+                    shared::Vmxnet3TxQueueDesc,
+                >() as u64);
+        (*rxqd).status.stopped = 1;
+        (*rxqd).status.error = 0x55u32.to_le();
+        (*ds).ecr = regs::VMXNET3_ECR_RQERR.to_le();
+    }
+
+    nic.poll_events();
+
+    // SAFETY: test-owned BAR pages.
+    let (ecr, cmd, dsal) = unsafe {
+        (
+            nic.vd.read32(regs::REG_ECR),
+            nic.vd.read32(regs::REG_CMD),
+            nic.vd.read32(regs::REG_DSAL),
+        )
+    };
+    if ecr != regs::VMXNET3_ECR_RQERR {
+        return TestResult::Fail("queue-error event was not acked");
+    }
+    if cmd != regs::VMXNET3_CMD_ACTIVATE_DEV {
+        return TestResult::Fail("queue error must end in ACTIVATE_DEV (vmxnet3_reset_work)");
+    }
+    if u64::from(dsal) != nic.shared.dma_addr().raw() & 0xFFFF_FFFF {
+        return TestResult::Fail("reset must re-publish DSAL");
+    }
+    let tx = *nic.tx_state.lock();
+    if tx.head != 0
+        || tx.free != regs::TX_RING_LEN as u32
+        || tx.gen != regs::VMXNET3_INIT_GEN
+        || tx.comp_head != 0
+        || tx.comp_gen != regs::VMXNET3_INIT_GEN
+    {
+        return TestResult::Fail("queue error left the TX cursors stale");
+    }
+    let rx = *nic.rx_state.lock();
+    if rx.comp_head != 0 || rx.comp_gen != regs::VMXNET3_INIT_GEN {
+        return TestResult::Fail("queue error left the RX completion cursor stale");
+    }
+    // SAFETY: test-owned coherent pages.
+    let (tx_desc, rx_comp, rx_desc, intr_ctrl) = unsafe {
+        (
+            core::ptr::read_volatile(nic.tx_ring.cpu_ptr_at::<u32>(7 * 16 + 8)),
+            core::ptr::read_volatile(nic.rx_comp_ring.cpu_ptr_at::<u32>(9 * 16 + 12)),
+            core::ptr::read_volatile(nic.rx_ring1.cpu_ptr_at::<shared::Vmxnet3RxDesc>(0)),
+            u32::from_le((*ds).devRead.intrConf.intrCtrl),
+        )
+    };
+    if tx_desc != 0 || rx_comp != 0 {
+        return TestResult::Fail("reset must clear stale TX descriptors and RX completions");
+    }
+    if u64::from_le(rx_desc.addr) != nic.rx_buffers[0].dma_addr().raw()
+        || u32::from_le(rx_desc.flags) >> 31 != regs::VMXNET3_INIT_GEN
+    {
+        return TestResult::Fail("reset must re-arm the RX ring for the gen-1 pass");
+    }
+    if intr_ctrl & regs::VMXNET3_IC_DISABLE_ALL == 0 {
+        return TestResult::Fail("reset must leave interrupts disabled: no vector is bound");
+    }
+    drop(fake.bar0);
+    drop(fake.bar1);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/vmxnet3",
+    smoke_vmxnet3_queue_error_resets_device
+);
