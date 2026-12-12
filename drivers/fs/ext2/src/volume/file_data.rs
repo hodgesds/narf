@@ -83,6 +83,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `page` that is still a hole, and convert an unwritten one. `inode`
     /// gains the blocks; the caller persists it. A block that is already
     /// mapped costs a lookup and no write.
+    ///
+    /// Returns whether any block was allocated or converted from
+    /// unwritten: either makes the running journal transaction reference
+    /// a block whose data is still only in the page cache, so the caller
+    /// owes the transaction an ordered-data entry (`data=ordered`). A
+    /// conversion alone changes neither `i_blocks` nor the in-inode root
+    /// when the extent lives in a leaf block, so the caller cannot infer
+    /// it from the inode.
     pub(crate) async fn alloc_file_page_blocks(
         &self,
         inode_no: u32,
@@ -90,16 +98,23 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         page: u64,
         lo: usize,
         hi: usize,
-    ) -> Result<(), FsError> {
+    ) -> Result<bool, FsError> {
         debug_assert!(lo <= hi && hi <= PAGE_SIZE);
         let bs = self.block_size() as u64;
         let page_start = page * PAGE_SIZE as u64;
         let first = (page_start + lo as u64) / bs;
         let end = (page_start + hi as u64).div_ceil(bs);
+        let mut ordered = false;
         for logical in first..end {
+            // A hole (nothing allocated) or an unwritten extent
+            // (allocated, but reads as a hole) both become a written
+            // mapping under buffered data.
+            if self.map_block(inode, logical).await? == 0 {
+                ordered = true;
+            }
             self.map_block_alloc(inode_no, inode, logical).await?;
         }
-        Ok(())
+        Ok(ordered)
     }
 
     /// `->writepage` for the byte range `[lo, hi)` of file page `page`:

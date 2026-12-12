@@ -390,14 +390,16 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// filesystem fails the write (ENOSPC) rather than its writeback. The
     /// caller holds `inode_update_lock` and persists `inode`.
     ///
-    /// Returns the bytes written; a failure after some progress reports the
-    /// progress (Linux returns a short write).
+    /// Returns the bytes written and whether any block was allocated or
+    /// converted from unwritten under them (the caller then owes the
+    /// journal transaction ordered data); a failure after some progress
+    /// reports the progress (Linux returns a short write).
     async fn write_file(
         &self,
         inode: &mut Inode,
         offset: u64,
         src: &[u8],
-    ) -> Result<usize, FsError> {
+    ) -> Result<(usize, bool), FsError> {
         let inode_no = self.inode_no;
         // `generic_write_checks_count`: at or past `s_maxbytes` is EFBIG, and
         // a write crossing it is cut short there.
@@ -409,6 +411,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             .len()
             .min((max - offset).min(usize::MAX as u64) as usize)];
         let mut done = 0usize;
+        let mut ordered = false;
         while done < src.len() {
             let pos = offset + done as u64;
             let page = pos / PAGE_SIZE as u64;
@@ -422,7 +425,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                     Ok(folio) if folio.published() => break folio,
                     Ok(_) => continue,
                     Err(error) if done == 0 => return Err(error),
-                    Err(_) => return Ok(done),
+                    Err(_) => return Ok((done, ordered)),
                 }
             };
             // Before the copy: a chunk whose blocks cannot be allocated
@@ -431,11 +434,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 .volume
                 .alloc_file_page_blocks(inode_no, inode, page, in_page, in_page + n)
                 .await;
-            if let Err(error) = allocated {
-                if done == 0 {
-                    return Err(error);
-                }
-                return Ok(done);
+            match allocated {
+                Ok(chunk_ordered) => ordered |= chunk_ordered,
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => return Ok((done, ordered)),
             }
             folio.write(in_page, &src[done..done + n]);
             self.mapping.mark_dirty(page);
@@ -449,7 +451,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             // could evict it and a fill would reread the blocks).
             self.set_cached_inode(*inode);
         }
-        Ok(done)
+        Ok((done, ordered))
     }
 
     /// `block_truncate_page` + `truncate_inode_partial_folio`: zero the
@@ -963,7 +965,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // -> `file_update_time`): even an in-place overwrite over blocks
         // the file already has, which changes neither size nor block map
         // and so used to leave the on-disk times stale.
-        let wrote = result.as_ref().map_or(0, |n| *n);
+        let wrote = result.as_ref().map_or(0, |(n, _)| *n);
         if wrote > 0 {
             inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
         }
@@ -978,7 +980,14 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             || inode.size != before.size
             || inode.ctime != before.ctime
             || inode.mtime != before.mtime;
-        if allocated {
+        // Allocation is visible in the inode; an unwritten conversion
+        // in a leaf block is not, and `write_file` reports it. Either
+        // way the transaction now references a block whose data is
+        // buffered, so the commit must write the data first
+        // (`data=ordered`): without this, a commit landing before
+        // writeback makes the converted extent durable over the zeroed
+        // block and the written bytes are lost to a power cut.
+        if allocated || result.as_ref().map_or(false, |(_, ordered)| *ordered) {
             self.queue_ordered();
         }
         // On a journaled volume the inode goes to the journal with the
@@ -1016,7 +1025,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             self.set_cached_inode(restored);
         }
         persisted?;
-        result
+        result.map(|(n, _)| n)
     }
 
     /// Walk `inode`'s directory records from byte offset `from`, calling
