@@ -96,6 +96,21 @@ pub const DX_NODE_ENTRIES_OFF: usize = 8;
 /// `dx_probe` requires `indirect_levels < 2`.
 pub const MAX_INDIRECT_LEVELS: u8 = 1;
 
+/// `dx_root_limit`: index entries that fit in a root block of
+/// `block_size` bytes after `.` (12), `..` (12), `dx_root_info` (8) and,
+/// with metadata_csum, the 8-byte `dx_tail`.
+pub const fn dx_root_limit(block_size: usize, metadata_csum: bool) -> u16 {
+    let tail = if metadata_csum { 8 } else { 0 };
+    ((block_size - 32 - tail) / 8) as u16
+}
+
+/// `dx_node_limit`: index entries in an interior node after its fake
+/// dirent (8) and, with metadata_csum, the `dx_tail`.
+pub const fn dx_node_limit(block_size: usize, metadata_csum: bool) -> u16 {
+    let tail = if metadata_csum { 8 } else { 0 };
+    ((block_size - 8 - tail) / 8) as u16
+}
+
 /// Decoded HTREE root metadata.
 #[derive(Debug, Clone, Copy)]
 pub struct DxRoot {
@@ -120,9 +135,10 @@ impl DxRoot {
     /// and SipHash needs casefold + encryption, which NARF never mounts),
     /// the unimplemented `unused_flags` bit 0, and a tree deeper than
     /// `ext4_dir_htree_level` allows without `largedir` (which NARF
-    /// refuses at mount): at most one level of dx nodes. `None` also for
-    /// a block too small or an `info_length` other than 8.
-    pub fn parse(block: &[u8]) -> Option<Self> {
+    /// refuses at mount): at most one level of dx nodes, and a `limit`
+    /// other than `root_limit` ([`dx_root_limit`] for the volume). `None`
+    /// also for a block too small or an `info_length` other than 8.
+    pub fn parse(block: &[u8], root_limit: u16) -> Option<Self> {
         if block.len() < DX_ROOT_ENTRIES_OFF {
             return None;
         }
@@ -143,7 +159,7 @@ impl DxRoot {
         }
         let limit = u16::from_le_bytes([block[DX_ROOT_HEAD_OFF], block[DX_ROOT_HEAD_OFF + 1]]);
         let count = u16::from_le_bytes([block[DX_ROOT_HEAD_OFF + 2], block[DX_ROOT_HEAD_OFF + 3]]);
-        if count == 0 || count > limit {
+        if limit != root_limit || count == 0 || count > limit {
             return None;
         }
         Some(Self {
@@ -210,8 +226,8 @@ pub fn dx_node_entry(block: &[u8], i: u16) -> Option<DxEntry> {
 /// 0 if `target` is below the first entry — entry 0's hash is
 /// conventionally unused but is always selected for below-range
 /// lookups so the walker descends *somewhere*.
-pub fn dx_find_entry_root(block: &[u8], target_hash: u32) -> Option<DxEntry> {
-    let root = DxRoot::parse(block)?;
+pub fn dx_find_entry_root(block: &[u8], root_limit: u16, target_hash: u32) -> Option<DxEntry> {
+    let root = DxRoot::parse(block, root_limit)?;
     let mut chosen = DxRoot::entry(block, 0)?;
     for i in 1..root.count {
         let e = DxRoot::entry(block, i)?;
@@ -855,7 +871,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return Ok(None);
         }
         let root = self.read_block_view(root_phys).await?.to_vec();
-        let Some(info) = DxRoot::parse(&root) else {
+        // `dx_probe`: a root it refuses, including one whose `limit` is not
+        // `dx_root_limit`, is a bad index (`ERR_BAD_DX_DIR`), and the
+        // listing falls back to linear.
+        let Some(info) = DxRoot::parse(&root, self.dx_root_limit()) else {
             return Ok(None);
         };
         // A root that parses as an index but fails its `dx_tail`
@@ -959,11 +978,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if block[0..4] != [0; 4] || usize::from(u16::from_le_bytes([block[4], block[5]])) != bs {
             return Ok(None);
         }
-        let Some((count, _)) = dx_node_head(&block) else {
+        let Some((count, limit)) = dx_node_head(&block) else {
             return Ok(None);
         };
         self.verify_dir_block_for_read(dir_no, dir, logical, &block)?;
-        if DX_NODE_ENTRIES_OFF + 8 * usize::from(count) > bs {
+        // `dx_probe`'s node check: `limit` must be `dx_node_limit`.
+        if limit != self.dx_node_limit() || DX_NODE_ENTRIES_OFF + 8 * usize::from(count) > bs {
             return Ok(None);
         }
         Ok(Some(DxLevel {

@@ -427,7 +427,7 @@ fn smoke_ext4_htree_root_decode_same_format() -> TestResult {
         .copy_from_slice(&0x8000_0000u32.to_le_bytes());
     block[DX_ROOT_ENTRIES_OFF + 20..DX_ROOT_ENTRIES_OFF + 24].copy_from_slice(&3u32.to_le_bytes());
 
-    let root = match DxRoot::parse(&block) {
+    let root = match DxRoot::parse(&block, 508) {
         Some(r) => r,
         None => return TestResult::Fail("dx_root parse failed"),
     };

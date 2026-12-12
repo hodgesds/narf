@@ -2692,6 +2692,157 @@ kernel_test_in!(
     smoke_ext4_metadata_csum_htree_insert_delete_survives_remount
 );
 
+/// `dx_probe` refuses a root whose `limit` is not `dx_root_limit`
+/// (`ERR_BAD_DX_DIR`), and `ext4_readdir` then lists the directory
+/// linearly. Here the bad root also points at a leaf past the directory:
+/// trusting it would fail the listing, the linear fallback finds every
+/// name, and lookup (linear) still finds them too (#2554).
+fn smoke_ext4_htree_readdir_falls_back_on_a_bad_root_limit() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsInstance, DIR_POS_FIRST};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const BS: usize = 1024;
+    let mut image = match build_ext4_metadata_csum_htree_fixture() {
+        Ok(image) => image,
+        Err(error) => return TestResult::Fail(error),
+    };
+    // The fixture's root is block 9 (logical 0); entry zero's block word
+    // sits at byte 36. Point it at logical 5 (the directory has two
+    // blocks) and give the root a limit one short of `dx_root_limit`,
+    // re-signing it: `dx_probe` calls that a bad index (`ERR_BAD_DX_DIR`).
+    // A limit past `dx_root_limit` leaves no room for the `dx_tail`, which
+    // `ext4_dx_csum_verify` fails as EFSBADCRC instead.
+    let root = 9 * BS;
+    let (sb, generation) = {
+        let device = RamBlockDevice::from_image(512, image.clone());
+        let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(volume)) => volume,
+            _ => return TestResult::Fail("HTREE fixture did not mount"),
+        };
+        match poll_once(volume.read_inode(crate::EXT2_ROOT_INO)) {
+            Some(Ok(inode)) => (volume.superblock, inode.generation),
+            _ => return TestResult::Fail("root inode read failed"),
+        }
+    };
+    let limit = u16::from_le_bytes([image[root + 32], image[root + 33]]);
+    image[root + 32..root + 34].copy_from_slice(&(limit - 1).to_le_bytes());
+    image[root + 36..root + 40].copy_from_slice(&5u32.to_le_bytes());
+    if crate::metadata_csum::write_htree_block_checksum(
+        &sb,
+        crate::EXT2_ROOT_INO,
+        generation,
+        &mut image[root..root + BS],
+    )
+    .is_none()
+    {
+        return TestResult::Fail("no dx_tail checksum for the root");
+    }
+    let device = RamBlockDevice::from_image(512, image);
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("HTREE fixture did not mount"),
+    };
+    let dir = volume.root();
+    let names = match poll_once(dir.readdir_async(DIR_POS_FIRST, 64)) {
+        Some(Ok(entries)) => entries,
+        _ => return TestResult::Fail("a bad dx_root limit must fall back to a linear readdir"),
+    };
+    if !names.iter().any(|entry| entry.name == "data") {
+        return TestResult::Fail("the linear readdir fallback missed a name");
+    }
+    if !matches!(poll_once(dir.lookup_async("data")), Some(Ok(_))) {
+        return TestResult::Fail("lookup must still find names through a bad index");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_htree_readdir_falls_back_on_a_bad_root_limit
+);
+
+/// `ext4_dx_find_entry` falls back to a linear scan only for what
+/// `dx_probe` calls a bad index (`ERR_BAD_DX_DIR`). A well-formed index
+/// whose leaf lies past `i_size`, or whose root fails its `dx_tail`
+/// checksum, fails the lookup as `ext4_read_dirblock` fails it (#2554).
+fn smoke_ext4_htree_lookup_fails_on_a_bad_index_block() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const BS: usize = 1024;
+    let fixture = match build_ext4_metadata_csum_htree_fixture() {
+        Ok(image) => image,
+        Err(error) => return TestResult::Fail(error),
+    };
+    let root = 9 * BS;
+    let lookup = |image: alloc::vec::Vec<u8>| {
+        let device = RamBlockDevice::from_image(512, image);
+        let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(volume)) => volume,
+            _ => return None,
+        };
+        poll_once(volume.root().lookup_async("data")).map(|r| r.is_ok())
+    };
+    if lookup(fixture.clone()) != Some(true) {
+        return TestResult::Fail("the intact HTREE fixture must find its name");
+    }
+    // Every index entry points at logical block 5; the directory has two.
+    let mut past_size = fixture.clone();
+    let count = usize::from(u16::from_le_bytes([
+        past_size[root + 34],
+        past_size[root + 35],
+    ]));
+    for i in 0..count {
+        let at = root + 36 + 8 * i;
+        past_size[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+    }
+    let limit = usize::from(u16::from_le_bytes([
+        past_size[root + 32],
+        past_size[root + 33],
+    ]));
+    let tail = root + 32 + 8 * limit + 4;
+    // Keep the root's checksum good so only the leaf block is wrong.
+    {
+        let device = RamBlockDevice::from_image(512, fixture.clone());
+        let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(volume)) => volume,
+            _ => return TestResult::Fail("HTREE fixture did not mount"),
+        };
+        let dir = match poll_once(volume.read_inode(crate::EXT2_ROOT_INO)) {
+            Some(Ok(inode)) => inode,
+            _ => return TestResult::Fail("root inode read failed"),
+        };
+        if crate::metadata_csum::write_htree_block_checksum(
+            &volume.superblock,
+            crate::EXT2_ROOT_INO,
+            dir.generation,
+            &mut past_size[root..root + BS],
+        )
+        .is_none()
+        {
+            return TestResult::Fail("no dx_tail checksum for the root");
+        }
+    }
+    if lookup(past_size) != Some(false) {
+        return TestResult::Fail("a dx leaf past i_size must fail the lookup");
+    }
+    let mut bad_csum = fixture;
+    bad_csum[tail] ^= 0xff;
+    if lookup(bad_csum) != Some(false) {
+        return TestResult::Fail("a dx root with a bad checksum must fail the lookup");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_htree_lookup_fails_on_a_bad_index_block
+);
+
 /// `ext4_dx_readdir`: an indexed directory is read in hash order from hash
 /// positions, so a leaf split between two reads — which moves the upper
 /// half of the leaf's hashes to a new block and packs the rest to the front
@@ -4848,7 +4999,7 @@ fn smoke_ext2_htree_root_decode() -> TestResult {
     block[DX_ROOT_INFO_OFF + 4] = hash_version::TEA;
     block[DX_ROOT_INFO_OFF + 5] = 8;
     // dx_head: limit, count.
-    block[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&10u16.to_le_bytes());
+    block[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&124u16.to_le_bytes());
     block[DX_ROOT_HEAD_OFF + 2..DX_ROOT_HEAD_OFF + 4].copy_from_slice(&3u16.to_le_bytes());
     // 3 entries: (0, 5), (0xA000_0000, 6), (0xC000_0000, 7).
     block[DX_ROOT_ENTRIES_OFF + 4..DX_ROOT_ENTRIES_OFF + 8].copy_from_slice(&5u32.to_le_bytes());
@@ -4859,14 +5010,14 @@ fn smoke_ext2_htree_root_decode() -> TestResult {
         .copy_from_slice(&0xC000_0000u32.to_le_bytes());
     block[DX_ROOT_ENTRIES_OFF + 20..DX_ROOT_ENTRIES_OFF + 24].copy_from_slice(&7u32.to_le_bytes());
 
-    let root = match DxRoot::parse(&block) {
+    let root = match DxRoot::parse(&block, 124) {
         Some(r) => r,
         None => return TestResult::Fail("DxRoot::parse failed"),
     };
     if root.hash_version != hash_version::TEA {
         return TestResult::Fail("hash_version mismatch");
     }
-    if root.count != 3 || root.limit != 10 {
+    if root.count != 3 || root.limit != 124 {
         return TestResult::Fail("count/limit mismatch");
     }
     if root.indirect_levels != 0 {
@@ -4904,7 +5055,7 @@ fn smoke_ext2_htree_lookup_chooses_correct_bucket() -> TestResult {
     block[21] = b'.';
     block[DX_ROOT_INFO_OFF + 4] = hash_version::TEA;
     block[DX_ROOT_INFO_OFF + 5] = 8;
-    block[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&10u16.to_le_bytes());
+    block[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&124u16.to_le_bytes());
     block[DX_ROOT_HEAD_OFF + 2..DX_ROOT_HEAD_OFF + 4].copy_from_slice(&3u16.to_le_bytes());
     // Sorted entries: (0, 5), (0x4000_0000, 6), (0x8000_0000, 7).
     block[DX_ROOT_ENTRIES_OFF + 4..DX_ROOT_ENTRIES_OFF + 8].copy_from_slice(&5u32.to_le_bytes());
@@ -4916,17 +5067,17 @@ fn smoke_ext2_htree_lookup_chooses_correct_bucket() -> TestResult {
     block[DX_ROOT_ENTRIES_OFF + 20..DX_ROOT_ENTRIES_OFF + 24].copy_from_slice(&7u32.to_le_bytes());
 
     // Target hash 0x3000_0000 → falls in bucket 0 (below 0x4000_0000) → block 5.
-    let e = dx_find_entry_root(&block, 0x3000_0000).unwrap();
+    let e = dx_find_entry_root(&block, 124, 0x3000_0000).unwrap();
     if e.block != 5 {
         return TestResult::Fail("hash 0x3 should land in bucket 0 (block 5)");
     }
     // Target hash 0x4000_0000 — exact match → bucket 1 (block 6).
-    let e = dx_find_entry_root(&block, 0x4000_0000).unwrap();
+    let e = dx_find_entry_root(&block, 124, 0x4000_0000).unwrap();
     if e.block != 6 {
         return TestResult::Fail("hash 0x4 exact should land in bucket 1 (block 6)");
     }
     // Target hash 0x9000_0000 → bucket 2 (block 7).
-    let e = dx_find_entry_root(&block, 0x9000_0000).unwrap();
+    let e = dx_find_entry_root(&block, 124, 0x9000_0000).unwrap();
     if e.block != 7 {
         return TestResult::Fail("hash 0x9 should land in bucket 2 (block 7)");
     }
@@ -5181,9 +5332,9 @@ fn smoke_ext4_dx_root_refuses_what_dx_probe_refuses() -> TestResult {
         b[DX_ROOT_INFO_OFF + 5] = 8;
         b[DX_ROOT_INFO_OFF + 6] = levels;
         b[DX_ROOT_INFO_OFF + 7] = flags;
-        b[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&123u16.to_le_bytes());
+        b[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&124u16.to_le_bytes());
         b[DX_ROOT_HEAD_OFF + 2..DX_ROOT_HEAD_OFF + 4].copy_from_slice(&1u16.to_le_bytes());
-        DxRoot::parse(&b).is_some()
+        DxRoot::parse(&b, 124).is_some()
     };
     for v in [V::LEGACY, V::HALF_MD4, V::TEA] {
         if !root(v, 0, 0) || !root(v, 1, 0) {
@@ -5201,6 +5352,24 @@ fn smoke_ext4_dx_root_refuses_what_dx_probe_refuses() -> TestResult {
     }
     if root(V::TEA, 0, 1) {
         return TestResult::Fail("unused_flags bit 0 is unimplemented in Linux");
+    }
+    // Issue #2554 row H2: the parser itself refuses a `limit` other than
+    // `dx_root_limit` ((1024 - 32) / 8 = 124, or 123 with the dx_tail).
+    if crate::htree::dx_root_limit(1024, false) != 124
+        || crate::htree::dx_root_limit(1024, true) != 123
+    {
+        return TestResult::Fail("dx_root_limit must match Linux");
+    }
+    let mut b = alloc::vec![0u8; 1024];
+    b[DX_ROOT_INFO_OFF + 4] = V::TEA;
+    b[DX_ROOT_INFO_OFF + 5] = 8;
+    b[DX_ROOT_HEAD_OFF..DX_ROOT_HEAD_OFF + 2].copy_from_slice(&123u16.to_le_bytes());
+    b[DX_ROOT_HEAD_OFF + 2..DX_ROOT_HEAD_OFF + 4].copy_from_slice(&1u16.to_le_bytes());
+    if DxRoot::parse(&b, 124).is_some() {
+        return TestResult::Fail("a root limit other than dx_root_limit must be refused");
+    }
+    if DxRoot::parse(&b, 123).is_none() {
+        return TestResult::Fail("a root limit equal to dx_root_limit must parse");
     }
     TestResult::Pass
 }
@@ -5706,6 +5875,49 @@ fn smoke_ext2_htree_collect_sorted_entries() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_htree_collect_sorted_entries);
+
+/// `dx_make_map` checks every live entry (`ext4_check_dir_entry`) before
+/// hashing its name: a leaf whose last entry claims a 200-byte name in a
+/// 12-byte record at the end of the block is corruption for the split,
+/// never a slice past the block (#2554).
+fn smoke_ext4_htree_split_refuses_name_past_record() -> TestResult {
+    use crate::htree::{collect_sorted_leaf_entries, hash_version, SplitError};
+
+    let bs = 1024usize;
+    let mut block = vec![0u8; bs];
+    // A live entry spanning all but the last 12 bytes.
+    block[0..4].copy_from_slice(&11u32.to_le_bytes());
+    block[4..6].copy_from_slice(&((bs - 12) as u16).to_le_bytes());
+    block[6] = 3;
+    block[7] = 1;
+    block[8..11].copy_from_slice(b"abc");
+    // The last record: rec_len 12, name_len 200.
+    let off = bs - 12;
+    block[off..off + 4].copy_from_slice(&12u32.to_le_bytes());
+    block[off + 4..off + 6].copy_from_slice(&12u16.to_le_bytes());
+    block[off + 6] = 200;
+    block[off + 7] = 1;
+    if !matches!(
+        collect_sorted_leaf_entries(&block, hash_version::TEA, &[0; 4]),
+        Err(SplitError::Corrupt)
+    ) {
+        return TestResult::Fail("a name longer than its record must be Corrupt");
+    }
+    // A misaligned record is the same corruption.
+    block[off + 6] = 2;
+    block[4..6].copy_from_slice(&((bs - 14) as u16).to_le_bytes());
+    if !matches!(
+        collect_sorted_leaf_entries(&block, hash_version::TEA, &[0; 4]),
+        Err(SplitError::Corrupt)
+    ) {
+        return TestResult::Fail("a rec_len that is not a multiple of 4 must be Corrupt");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_htree_split_refuses_name_past_record
+);
 
 // ─────────────────── Synchronous DirOps::lookup / lookup_dir ───────────────
 //

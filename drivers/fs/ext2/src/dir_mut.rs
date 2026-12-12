@@ -216,12 +216,35 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// Look up `name` in `parent_inode`, returning `(inode_no,
     /// file_type)`. Returns `NotFound` if the name is absent.
+    ///
+    /// An indexed directory's index is checked first, as Linux's
+    /// `ext4_dx_find_entry` checks it ([`Self::dx_probe_lookup`]): damage
+    /// `dx_probe` reports as `ERR_BAD_DX_DIR` is logged and the lookup
+    /// falls back to the linear scan, as Linux falls back; a failed index
+    /// block read, checksum, or a block outside the directory fails the
+    /// lookup. The scan itself stays linear, so every name is found
+    /// through a good index or a bad one.
     pub(crate) async fn dir_lookup(
         &self,
-        parent_no: u32,
+        dir_no: u32,
         parent_inode: &Inode,
         name: &[u8],
     ) -> Result<(u32, u8), FsError> {
+        if parent_inode.is_htree() && self.superblock.feature_compat & compat::DIR_INDEX != 0 {
+            match self.dx_probe_lookup(dir_no, parent_inode, name).await {
+                Ok(()) => {}
+                Err(DxLookupError::BadDxDir(why)) => {
+                    use core::fmt::Write as _;
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "EXT4-fs warning: inode #{}: {}; corrupt directory, running e2fsck is recommended",
+                        dir_no,
+                        why
+                    );
+                }
+                Err(DxLookupError::Fail(e)) => return Err(e),
+            }
+        }
         let size = parent_inode.size as usize;
         let block_size = self.block_size();
         let mut base = 0usize;
@@ -241,7 +264,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             // before it can match: a corrupt block is `Corrupted`
             // (EFSCORRUPTED) or `BadChecksum`, never a mis-walk to a
             // garbage name or an out-of-range inode.
-            self.verify_dir_block_for_read(parent_no, parent_inode, logical, &block)?;
+            self.verify_dir_block_for_read(dir_no, parent_inode, logical, &block)?;
             let buf = &block[..valid];
             let mut off = 0usize;
             while off < valid {
@@ -257,26 +280,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Err(FsError::NotFound)
     }
 
-    /// `dx_root_limit`: index entries that fit in the root block after
-    /// `.`, `..`, `dx_root_info` and (with metadata_csum) the `dx_tail`.
-    fn dx_root_limit(&self) -> u16 {
-        let tail = if self.superblock.has_metadata_csum() {
-            8
-        } else {
-            0
-        };
-        ((self.block_size() - 32 - tail) / 8) as u16
+    /// `dx_root_limit` for this volume ([`htree::dx_root_limit`]).
+    pub(crate) fn dx_root_limit(&self) -> u16 {
+        htree::dx_root_limit(self.block_size(), self.superblock.has_metadata_csum())
     }
 
-    /// `dx_node_limit`: index entries in an interior node after its fake
-    /// dirent and (with metadata_csum) the `dx_tail`.
-    fn dx_node_limit(&self) -> u16 {
-        let tail = if self.superblock.has_metadata_csum() {
-            8
-        } else {
-            0
-        };
-        ((self.block_size() - 8 - tail) / 8) as u16
+    /// `dx_node_limit` for this volume ([`htree::dx_node_limit`]).
+    pub(crate) fn dx_node_limit(&self) -> u16 {
+        htree::dx_node_limit(self.block_size(), self.superblock.has_metadata_csum())
     }
 
     /// Write an index block (root or node) with its `dx_tail` checksum.
@@ -326,10 +337,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         {
             return Err(FsError::BadChecksum);
         }
-        let info = DxRoot::parse(&root).ok_or(FsError::Corrupted)?;
-        if info.limit != self.dx_root_limit() {
-            return Err(FsError::Corrupted);
-        }
+        let info = DxRoot::parse(&root, self.dx_root_limit()).ok_or(FsError::Corrupted)?;
         let version =
             htree::lookup_hash_version(info.hash_version, self.superblock.hash_unsigned());
         let hash = htree::ext4fs_dirhash(name, version, &self.superblock.hash_seed)
@@ -382,6 +390,94 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return Err(FsError::Corrupted);
         }
         Ok((frames, hash, version))
+    }
+
+    /// `dx_probe` as `ext4_dx_find_entry` runs it for a lookup: walk the
+    /// index from the root to the leaf that would hold `name`. What Linux
+    /// reports as a bad index (`ERR_BAD_DX_DIR`: an unknown hash version,
+    /// unused flag, too many levels, a `limit` other than the computed
+    /// one, a `count` of zero or past the limit, a block that points back
+    /// up the walk) is [`DxLookupError::BadDxDir`], after which Linux falls
+    /// back to a linear scan. What `ext4_read_dirblock` fails (a block past
+    /// `i_size`, a hole, a dx node without its fake dirent, a `dx_tail`
+    /// checksum) fails the lookup.
+    pub(crate) async fn dx_probe_lookup(
+        &self,
+        dir_no: u32,
+        dir: &Inode,
+        name: &[u8],
+    ) -> Result<(), DxLookupError> {
+        let bs = self.block_size();
+        let dir_blocks = (dir.size as usize).div_ceil(bs) as u64;
+        let read_index = |logical: u64| async move {
+            if logical >= dir_blocks {
+                return Err(DxLookupError::Fail(FsError::Corrupted));
+            }
+            let phys = self
+                .map_block(dir, logical)
+                .await
+                .map_err(DxLookupError::Fail)?;
+            if phys == 0 {
+                return Err(DxLookupError::Fail(FsError::Corrupted));
+            }
+            let mut block = vec![0u8; bs];
+            self.read_block(phys, &mut block)
+                .await
+                .map_err(DxLookupError::Fail)?;
+            // A dx node opens with a fake dirent spanning the block
+            // ("directory leaf block found instead of index block").
+            if logical != 0 && usize::from(u16::from_le_bytes([block[4], block[5]])) != bs {
+                return Err(DxLookupError::Fail(FsError::Corrupted));
+            }
+            if self
+                .verify_htree_block_for_write(dir_no, dir, &block)
+                .is_err()
+            {
+                return Err(DxLookupError::Fail(FsError::BadChecksum));
+            }
+            Ok(block)
+        };
+        let root = read_index(0).await?;
+        let info = DxRoot::parse(&root, self.dx_root_limit())
+            .ok_or(DxLookupError::BadDxDir("bad dx root"))?;
+        let version =
+            htree::lookup_hash_version(info.hash_version, self.superblock.hash_unsigned());
+        let hash = htree::ext4fs_dirhash(name, version, &self.superblock.hash_seed)
+            .ok_or(DxLookupError::BadDxDir("unhashable name"))?
+            .hash;
+        let mut seen = [0u32; 1 + htree::MAX_INDIRECT_LEVELS as usize];
+        let mut block = root;
+        let mut entries = htree::DX_ROOT_ENTRIES_OFF;
+        let mut level = 0usize;
+        loop {
+            let at = dx::find(&block, entries, hash)
+                .ok_or(DxLookupError::BadDxDir("dx entry count beyond limit"))?;
+            let next = dx::block_of(&block, entries, at);
+            if seen[..=level].contains(&next) {
+                return Err(DxLookupError::BadDxDir("dx entry tree cycle"));
+            }
+            if level == usize::from(info.indirect_levels) {
+                // `ext4_read_dirblock(dir, block, DIRENT_HTREE)` of the leaf:
+                // inside the directory and not a hole.
+                if u64::from(next) >= dir_blocks
+                    || self
+                        .map_block(dir, u64::from(next))
+                        .await
+                        .map_err(DxLookupError::Fail)?
+                        == 0
+                {
+                    return Err(DxLookupError::Fail(FsError::Corrupted));
+                }
+                return Ok(());
+            }
+            level += 1;
+            seen[level] = next;
+            block = read_index(u64::from(next)).await?;
+            entries = htree::DX_NODE_ENTRIES_OFF;
+            if dx::limit(&block, entries) != self.dx_node_limit() {
+                return Err(DxLookupError::BadDxDir("dx node limit"));
+            }
+        }
     }
 
     /// Append one block to directory `dir` (`ext4_append`): map it, grow
@@ -824,7 +920,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             {
                 return Err(FsError::BadChecksum);
             }
-            DxRoot::parse(&root).ok_or(FsError::Corrupted)?;
+            DxRoot::parse(&root, self.dx_root_limit()).ok_or(FsError::Corrupted)?;
             1
         } else {
             0
@@ -1524,6 +1620,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.read_block(phys, &mut buf).await?;
         Ok(buf[..len.min(bs)].to_vec())
     }
+}
+
+/// How a lookup's `dx_probe` failed.
+#[derive(Debug)]
+pub(crate) enum DxLookupError {
+    /// `ERR_BAD_DX_DIR`: the index is damaged; Linux warns and falls back
+    /// to a linear scan.
+    BadDxDir(&'static str),
+    /// The lookup fails with this error.
+    Fail(FsError),
 }
 
 /// One level of a `dx_probe` walk: an index block (root or node), where its
