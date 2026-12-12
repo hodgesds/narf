@@ -19,6 +19,9 @@
 //!
 //! - [`message`] — PD message header + Power/Request Data Object
 //!   encode/decode.
+//! - [`extended`] — Extended Header codec, chunked-message
+//!   transport (sender + reassembler), and the EPR capabilities
+//!   PDO-list codec.
 //! - [`tcpc`] — `Tcpc` trait: register-level Type-C Port Controller
 //!   interface (CC pin status, transmit/receive PD frames, role
 //!   switch). Vendor TCPC drivers (FUSB302, TPS6598x) implement it.
@@ -31,6 +34,7 @@
 
 extern crate alloc;
 
+pub mod extended;
 pub mod message;
 pub mod sop_prime;
 pub mod tcpc;

@@ -1594,3 +1594,239 @@ fn smoke_sink_swap_initiate_paths() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("usbpd/tcpm", smoke_sink_swap_initiate_paths);
+
+// ── Extended messages / chunking / EPR capabilities ───────────────
+
+fn epr_caps_fixture() -> Vec<SourcePdo> {
+    // SPR 5 V + 20 V, then EPR 28 V / 36 V / 48 V Fixed and an EPR
+    // AVS APDO — positions 1,2 then 8..=11 once the caller pads
+    // the SPR list; here the codec only cares about order/count.
+    vec![
+        SourcePdo::Fixed {
+            voltage_mv: 5000,
+            max_current_ma: 3000,
+            epr_mode_capable: true,
+        },
+        SourcePdo::Fixed {
+            voltage_mv: 20000,
+            max_current_ma: 5000,
+            epr_mode_capable: false,
+        },
+        SourcePdo::Fixed {
+            voltage_mv: 28000,
+            max_current_ma: 5000,
+            epr_mode_capable: false,
+        },
+        SourcePdo::Fixed {
+            voltage_mv: 36000,
+            max_current_ma: 5000,
+            epr_mode_capable: false,
+        },
+        SourcePdo::Fixed {
+            voltage_mv: 48000,
+            max_current_ma: 5000,
+            epr_mode_capable: false,
+        },
+        SourcePdo::EprAvs {
+            max_voltage_mv: 48000,
+            min_voltage_mv: 15000,
+            pdp_w: 240,
+            peak_current: 0,
+        },
+    ]
+}
+
+fn smoke_extended_header_byte_pin() -> TestResult {
+    use crate::extended::{chunk_data_objects, ExtMsgType, ExtendedHeader};
+    // 44-byte block (11 PDOs), chunk 1: chunked bit 15, chunk
+    // number 1 at bits 11..=14, data size 44.
+    let h = ExtendedHeader::chunk(44, 1);
+    if h.encode() != 0x882C {
+        return TestResult::Fail("extended header chunk encode drift");
+    }
+    if ExtendedHeader::decode(0x882C) != h {
+        return TestResult::Fail("extended header round-trip mismatch");
+    }
+    // Request Chunk for chunk 2: request bit 10, number 2, size 0.
+    let r = ExtendedHeader::request(2);
+    if r.encode() != 0x9400 || ExtendedHeader::decode(0x9400) != r {
+        return TestResult::Fail("request-chunk header drift");
+    }
+    // Reserved bit 9 is ignored on decode, zero on encode.
+    if ExtendedHeader::decode(0x882C | (1 << 9)).encode() != 0x882C {
+        return TestResult::Fail("reserved bit 9 must not survive a round-trip");
+    }
+    if ExtMsgType::from_u8(0x11) != Some(ExtMsgType::EprSourceCapabilities)
+        || ExtMsgType::from_u8(0x12) != Some(ExtMsgType::EprSinkCapabilities)
+        || ExtMsgType::from_u8(0x00).is_some()
+        || ExtMsgType::from_u8(0x13).is_some()
+    {
+        return TestResult::Fail("extended message type table drift");
+    }
+    // Data Objects per chunk frame: full chunk 7, 18-byte tail 5,
+    // 9-byte block 3 (Linux count_chunked_data_objs).
+    if chunk_data_objects(26) != 7 || chunk_data_objects(18) != 5 || chunk_data_objects(9) != 3 {
+        return TestResult::Fail("chunk data-object count drift");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("usbpd/extended", smoke_extended_header_byte_pin);
+
+fn smoke_epr_capabilities_chunked_round_trip() -> TestResult {
+    use crate::extended::{
+        decode_epr_capabilities, encode_epr_capabilities, ChunkOutcome, ChunkReassembler,
+        ChunkSender, ExtMsgType,
+    };
+    let pdos = epr_caps_fixture();
+    let block = match encode_epr_capabilities(&pdos) {
+        Ok(b) => b,
+        Err(_) => return TestResult::Fail("EPR caps encode refused fixture"),
+    };
+    if block.len() != 24 {
+        return TestResult::Fail("6 PDOs must encode to 24 bytes");
+    }
+    // Pad to the full 11-position list: 44 bytes, two chunks
+    // (26 + 18).
+    let mut full = pdos.clone();
+    while full.len() < 11 {
+        full.push(pdos[1]);
+    }
+    let block = match encode_epr_capabilities(&full) {
+        Ok(b) if b.len() == 44 => b,
+        _ => return TestResult::Fail("11 PDOs must encode to 44 bytes"),
+    };
+    let sender = match ChunkSender::new(ExtMsgType::EprSourceCapabilities, block.clone()) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("chunk sender refused 44-byte block"),
+    };
+    if sender.chunk_count() != 2 {
+        return TestResult::Fail("44-byte block must travel in 2 chunks");
+    }
+    let mut rx = ChunkReassembler::new();
+    let c0 = match sender.chunk(0) {
+        Ok(c) => c,
+        Err(_) => return TestResult::Fail("chunk 0 refused"),
+    };
+    // Wire payload is zero-padded to the Data Object boundary.
+    let mut wire = c0.data.clone();
+    wire.resize(28, 0);
+    match rx.feed(sender.msg_type(), c0.header, &wire) {
+        Ok(ChunkOutcome::NeedChunk {
+            chunk_number: 1, ..
+        }) => {}
+        _ => return TestResult::Fail("chunk 0 must ask for chunk 1"),
+    }
+    if !rx.is_receiving() {
+        return TestResult::Fail("reassembler must hold partial block");
+    }
+    let c1 = match sender.chunk(1) {
+        Ok(c) => c,
+        Err(_) => return TestResult::Fail("chunk 1 refused"),
+    };
+    if c1.data.len() != 18 {
+        return TestResult::Fail("tail chunk must carry 18 bytes");
+    }
+    match rx.feed(sender.msg_type(), c1.header, &c1.data) {
+        Ok(ChunkOutcome::Complete { msg_type, data })
+            if msg_type == ExtMsgType::EprSourceCapabilities && data == block => {}
+        _ => return TestResult::Fail("reassembled block mismatch"),
+    }
+    if rx.is_receiving() {
+        return TestResult::Fail("reassembler must be idle after completion");
+    }
+    match decode_epr_capabilities(&block) {
+        Ok(back) if back == full => TestResult::Pass,
+        _ => TestResult::Fail("EPR caps PDO round-trip mismatch"),
+    }
+}
+kernel_test_in!("usbpd/extended", smoke_epr_capabilities_chunked_round_trip);
+
+fn smoke_chunk_reassembler_rejects_desync() -> TestResult {
+    use crate::extended::{
+        ChunkOutcome, ChunkReassembler, ChunkSender, ExtError, ExtMsgType, ExtendedHeader,
+    };
+    let block: Vec<u8> = (0..60u8).collect();
+    let sender = match ChunkSender::new(ExtMsgType::Status, block) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("sender refused 60-byte block"),
+    };
+    let c0 = sender.chunk(0).unwrap();
+    let c1 = sender.chunk(1).unwrap();
+    let mut rx = ChunkReassembler::new();
+    // Non-zero first chunk.
+    if rx.feed(ExtMsgType::Status, c1.header, &c1.data) != Err(ExtError::ChunkSequence) {
+        return TestResult::Fail("first chunk must be number 0");
+    }
+    // Unchunked and request-chunk frames are not data.
+    let mut unchunked = c0.header;
+    unchunked.chunked = false;
+    if rx.feed(ExtMsgType::Status, unchunked, &c0.data) != Err(ExtError::UnchunkedUnsupported) {
+        return TestResult::Fail("unchunked extended message must be refused");
+    }
+    if rx.feed(ExtMsgType::Status, ExtendedHeader::request(1), &[]) != Err(ExtError::RequestChunk) {
+        return TestResult::Fail("request-chunk frame must not feed the reassembler");
+    }
+    // Oversize / empty data size.
+    if rx.feed(ExtMsgType::Status, ExtendedHeader::chunk(261, 0), &c0.data)
+        != Err(ExtError::DataSize)
+        || rx.feed(ExtMsgType::Status, ExtendedHeader::chunk(0, 0), &[]) != Err(ExtError::DataSize)
+    {
+        return TestResult::Fail("data size bounds must be enforced");
+    }
+    // Short chunk payload.
+    if rx.feed(ExtMsgType::Status, c0.header, &c0.data[..10]) != Err(ExtError::ShortChunk) {
+        return TestResult::Fail("short chunk must be refused");
+    }
+    // Good chunk 0, then a duplicate chunk 0 and a mismatched type:
+    // both reset the reassembler, so chunk 1 alone then fails.
+    match rx.feed(ExtMsgType::Status, c0.header, &c0.data) {
+        Ok(ChunkOutcome::NeedChunk {
+            chunk_number: 1, ..
+        }) => {}
+        _ => return TestResult::Fail("chunk 0 must ask for chunk 1"),
+    }
+    if rx.feed(ExtMsgType::Status, c0.header, &c0.data) != Err(ExtError::ChunkSequence) {
+        return TestResult::Fail("duplicate chunk must be refused");
+    }
+    if rx.is_receiving() {
+        return TestResult::Fail("error must reset the reassembler");
+    }
+    match rx.feed(ExtMsgType::Status, c0.header, &c0.data) {
+        Ok(ChunkOutcome::NeedChunk { .. }) => {}
+        _ => return TestResult::Fail("fresh chunk 0 after reset must be accepted"),
+    }
+    if rx.feed(ExtMsgType::PpsStatus, c1.header, &c1.data) != Err(ExtError::ChunkMismatch) {
+        return TestResult::Fail("message-type splice must be refused");
+    }
+    // Sender refuses requests past the end and oversize blocks.
+    if sender.chunk(3) != Err(ExtError::RequestChunk) {
+        return TestResult::Fail("chunk past end must be refused");
+    }
+    if ChunkSender::new(ExtMsgType::Status, Vec::new()).is_ok()
+        || ChunkSender::new(ExtMsgType::Status, vec![0u8; 261]).is_ok()
+    {
+        return TestResult::Fail("sender must enforce data-size bounds");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("usbpd/extended", smoke_chunk_reassembler_rejects_desync);
+
+fn smoke_epr_capabilities_count_bounds() -> TestResult {
+    use crate::extended::{decode_epr_capabilities, encode_epr_capabilities, ExtError};
+    let pdos = epr_caps_fixture();
+    if encode_epr_capabilities(&[]) != Err(ExtError::PdoCount) {
+        return TestResult::Fail("empty EPR caps must be refused");
+    }
+    let twelve = vec![pdos[0]; 12];
+    if encode_epr_capabilities(&twelve) != Err(ExtError::PdoCount) {
+        return TestResult::Fail("12 PDOs exceed EPR positions 1..=11");
+    }
+    if decode_epr_capabilities(&[0u8; 6]) != Err(ExtError::PdoCount)
+        || decode_epr_capabilities(&[]) != Err(ExtError::PdoCount)
+        || decode_epr_capabilities(&[0u8; 48]) != Err(ExtError::PdoCount)
+    {
+        return TestResult::Fail("decode must enforce whole-PDO count bounds");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("usbpd/extended", smoke_epr_capabilities_count_bounds);

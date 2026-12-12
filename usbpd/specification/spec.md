@@ -93,6 +93,22 @@ point.**
     decoded `CableIdentity` to policy and connection-manager
     layers.
 
+- **`extended`** — Extended Header codec (§6.2.1.2 table 6-3:
+  Data Size bits 0..=8, Request Chunk bit 10, Chunk Number bits
+  11..=14, Chunked bit 15; the layout of Linux's `PD_EXT_HDR`),
+  the extended message type table (§6.5 table 6-48, incl.
+  EPR_Source_Capabilities 0x11 / EPR_Sink_Capabilities 0x12),
+  chunked transport (26-byte chunks, 260-byte block cap, sender
+  serving chunks by number, reassembler enforcing in-order chunks
+  with one message type and Data Size and resetting on any
+  desync), and the EPR capabilities PDO-list codec (positions
+  1..=11, little-endian PDOs). Chunked only, matching Linux tcpm:
+  an unchunked Extended message is refused for the caller to
+  answer Not_Supported. TCPM wiring — sending EPR capabilities
+  after EPR entry and answering Request Chunk in the policy
+  engine — is the follow-up; the transport is fixture-validated
+  only, no hardware exercised.
+
 ### Out of scope (deliberate)
 - Thunderbolt Alt Mode (Intel-specific spec, not in this crate's
   scope).
