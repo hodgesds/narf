@@ -1587,3 +1587,131 @@ kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_held_block_ranges_merge
 );
+
+/// A device that holds writes at or past a byte offset until released,
+/// so a data write can be kept in flight while a commit runs.
+struct GatedDataRam {
+    inner: Arc<RamBlockDevice>,
+    hold_from: core::sync::atomic::AtomicU64,
+    held: core::sync::atomic::AtomicBool,
+}
+
+impl BlockDevice for GatedDataRam {
+    fn logical_block_size(&self) -> u32 {
+        self.inner.logical_block_size()
+    }
+    fn physical_block_size(&self) -> u32 {
+        self.inner.physical_block_size()
+    }
+    fn capacity_blocks(&self) -> u64 {
+        self.inner.capacity_blocks()
+    }
+    fn supports(&self, f: BlockFeature) -> bool {
+        self.inner.supports(f)
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn submit(&self, req: BlockRequest) -> BlockCompletion {
+        use core::sync::atomic::Ordering;
+        let byte = req.lba * u64::from(self.inner.logical_block_size());
+        if matches!(req.op, BlockOp::Write { .. }) && byte >= self.hold_from.load(Ordering::Acquire)
+        {
+            self.held.store(true, Ordering::Release);
+            // Park until the test releases the gate (it polls this
+            // future again after clearing `hold_from`).
+            core::future::pending::<()>().await;
+        }
+        self.inner.submit(req).await
+    }
+    async fn flush(&self) {}
+    async fn discard(&self, _r: LbaRange) {}
+    async fn cancel(&self, _tag: u64) -> CancelResult {
+        CancelResult::NotFound
+    }
+}
+
+/// Poll `fut` once; `Some(output)` when it completed.
+fn poll_once<F: core::future::Future>(fut: &mut core::pin::Pin<Box<F>>) -> Option<F::Output> {
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    match fut.as_mut().poll(&mut cx) {
+        core::task::Poll::Ready(v) => Some(v),
+        core::task::Poll::Pending => None,
+    }
+}
+
+/// `data=ordered`: a commit must wait for an ordered inode's data
+/// write that is already in flight (under writeback, no longer dirty),
+/// not only write the pages still dirty. Without the wait the commit
+/// checkpoints a block map whose data has not reached the device.
+fn smoke_ext4_ordered_commit_waits_inflight_data() -> TestResult {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use narf_filesystem::{DirOps, FileOps};
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    // Make allocation possible: blocks 0..28 (superblock, descriptors,
+    // bitmaps, inode table, root dir, journal) and inodes 1..11 used,
+    // with free counts the allocator will trust.
+    for bit in 0..28usize {
+        image[3 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    for bit in 0..11usize {
+        image[4 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    put_le32(&mut image, 1024 + 12, 100); // s_free_blocks_count
+    put_le32(&mut image, 1024 + 16, 21); // s_free_inodes_count
+    put_le16(&mut image, 2 * FS_BS + 12, 100); // bg_free_blocks_count
+    put_le16(&mut image, 2 * FS_BS + 14, 21); // bg_free_inodes_count
+    let ram = RamBlockDevice::from_image(512, image);
+    let device = Arc::new(GatedDataRam {
+        inner: ram.clone(),
+        hold_from: AtomicU64::new(u64::MAX),
+        held: AtomicBool::new(false),
+    });
+    let Ok(volume) = run(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let Ok(file) = run(root.create("ordered")) else {
+        return TestResult::Fail("create failed");
+    };
+    if run(file.write(0, b"ordered-data")).is_err() {
+        return TestResult::Fail("allocating write failed");
+    }
+    // Hold the file's data block (the first free block, 28) at the
+    // device, then start writeback: the folio goes under writeback
+    // and its write parks in flight, unlocked.
+    device.hold_from.store(28 * FS_BS as u64, Ordering::Release);
+    let mut writeback = alloc::boxed::Box::pin(file.sync_file_range(0, u64::MAX, 2));
+    if poll_once(&mut writeback).is_some() || !device.held.load(Ordering::Acquire) {
+        return TestResult::Fail("the data write must be in flight at the gate");
+    }
+    // The commit must not complete while that write is in flight.
+    let mut commit = alloc::boxed::Box::pin(async {
+        let _update = volume.lock_inode_updates().await;
+        volume.journal_commit().await
+    });
+    if poll_once(&mut commit).is_some() {
+        return TestResult::Fail(
+            "the commit checkpointed metadata before its ordered data reached the device",
+        );
+    }
+    // Release the gate: writeback finishes, then the commit may.
+    device.hold_from.store(u64::MAX, Ordering::Release);
+    if run(writeback).is_err() {
+        return TestResult::Fail("writeback failed after the gate opened");
+    }
+    match run(commit) {
+        Ok(()) => {}
+        Err(_) => return TestResult::Fail("commit failed after the data landed"),
+    }
+    if &ram.snapshot()[28 * FS_BS..28 * FS_BS + 12] != b"ordered-data" {
+        return TestResult::Fail("the ordered data must be on the device after the commit");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_ordered_commit_waits_inflight_data
+);
