@@ -40,7 +40,7 @@
 //! | 0x0414  | MAC_ADDR_0_LOW    | MAC[2..5] (lower 32 bits)         |
 //! | 0x044c  | MAC_MI_COM        | MII (PHY) command/data            |
 //! | 0x0450  | MAC_MI_STAT       | MII status                        |
-//! | 0x0454  | MAC_MI_MODE       | MII clock divider                 |
+//! | 0x0454  | MAC_MI_MODE       | MII interface mode / auto-poll    |
 //! | 0x6800  | GRC_MODE          | Global cfg — endian / stackup     |
 //! | 0x6804  | GRC_MISC_CFG      | Core-clock reset (self-clearing)  |
 //!
@@ -173,12 +173,25 @@ const MI_COM_PHY_ADDR_SHIFT: u32 = 21;
 const MI_COM_REG_ADDR_SHIFT: u32 = 16;
 const MI_COM_DATA_MASK: u32 = 0x0000_FFFF;
 
-// MAC_MI_MODE (0x0454) — MII clock divider. Bit 11 = AUTO_POLL.
-// Per Linux: divider 0x1F (decimal 31) → ~2.5 MHz MDC at 80 MHz
-// MAC clock, comfortably under the IEEE 802.3 MDC max (2.5 MHz).
-#[allow(dead_code)] // Stage 2 — read_phy fast path will toggle this off
+// MAC_MI_MODE (0x0454) — MII interface mode (`tg3.h`): bit 0
+// CLK_10MHZ, bit 1 SHORT_PREAMBLE, bit 4 AUTO_POLL. With AUTO_POLL
+// set the MAC polls the PHY itself and software MI_COM accesses race
+// it, so Linux clears it before driving MDIO (`tg3_mdio_start`,
+// `__tg3_readphy`).
 const MAC_MI_MODE_AUTO_POLL: u32 = 0x0000_0010;
-const MAC_MI_MODE_DEFAULT_CLK: u32 = 0x0000_001F;
+/// `MAC_MI_MODE_500KHZ_CONST` — Linux's `tp->mi_mode` on chips with a
+/// CPMU.
+const MAC_MI_MODE_500KHZ_CONST: u32 = 0x0000_8000;
+/// `MAC_MI_MODE_BASE` — Linux's `tp->mi_mode` on every other chip.
+const MAC_MI_MODE_BASE: u32 = 0x000C_0000;
+/// `MISC_HOST_CTRL_CHIPREV_SHIFT`: the chip revision id sits in
+/// MISC_HOST_CTRL[31:16]; its top nibble is the ASIC revision
+/// (`tg3_asic_rev` = `pci_chip_rev_id >> 12`).
+const MISC_HOST_CTRL_CHIPREV_SHIFT: u32 = 16;
+/// `ASIC_REV_USE_PROD_ID_REG` — the chip reports its ASIC revision in
+/// the product-id register instead. Linux `tg3_detect_asic_rev`:
+/// every such device has a CPMU (`CPMU_PRESENT`).
+const ASIC_REV_USE_PROD_ID_REG: u32 = 0x0F;
 
 // MII (Clause 22) standard register addresses + bit positions used
 // here. Same shape as Linux `<linux/mii.h>`. We only need BMSR to
@@ -220,11 +233,13 @@ const PHY_ADDR_INTERNAL: u8 = 0x01;
 ///   BMCR write would be an invented constant.
 mod pm {
     use super::{
-        GRC_MISC_CFG_CORECLK_RESET, GRC_MODE_HOST_SENDBDS, GRC_MODE_HOST_STACKUP,
-        GRC_MODE_INT_ON_MAC_ATTN, MAC_MI_MODE_DEFAULT_CLK, MISC_HOST_CTRL_CLKREG_RW,
-        MISC_HOST_CTRL_INDIR_ACCESS, MISC_HOST_CTRL_PCISTATE_RW, MISC_HOST_CTRL_TAGGED_STATUS,
-        REG_GRC_MISC_CFG, REG_GRC_MODE, REG_HOSTCC_STATUS_BLK_HOST_ADDR, REG_MAC_MI_MODE,
-        REG_MAILBOX_SNDHOST_PROD_IDX_0, REG_MISC_HOST_CTRL, TG3_64BIT_REG_LOW,
+        ASIC_REV_USE_PROD_ID_REG, GRC_MISC_CFG_CORECLK_RESET, GRC_MODE_HOST_SENDBDS,
+        GRC_MODE_HOST_STACKUP, GRC_MODE_INT_ON_MAC_ATTN, MAC_MI_MODE_500KHZ_CONST,
+        MAC_MI_MODE_AUTO_POLL, MAC_MI_MODE_BASE, MISC_HOST_CTRL_CHIPREV_SHIFT,
+        MISC_HOST_CTRL_CLKREG_RW, MISC_HOST_CTRL_INDIR_ACCESS, MISC_HOST_CTRL_PCISTATE_RW,
+        MISC_HOST_CTRL_TAGGED_STATUS, REG_GRC_MISC_CFG, REG_GRC_MODE,
+        REG_HOSTCC_STATUS_BLK_HOST_ADDR, REG_MAC_MI_MODE, REG_MAILBOX_SNDHOST_PROD_IDX_0,
+        REG_MISC_HOST_CTRL, TG3_64BIT_REG_LOW,
     };
     use narf_bus::MmioRegion;
 
@@ -285,6 +300,24 @@ mod pm {
         GRC_MODE_HOST_STACKUP | GRC_MODE_HOST_SENDBDS | GRC_MODE_INT_ON_MAC_ATTN
     }
 
+    /// The `MAC_MI_MODE` word `chip_reset` programs, from the
+    /// `MISC_HOST_CTRL` value (its chip-revision field is read-only).
+    /// Linux `tg3_get_invariants` sets `tp->mi_mode` to
+    /// `MAC_MI_MODE_500KHZ_CONST` when `CPMU_PRESENT` — set by
+    /// `tg3_detect_asic_rev` for every chip whose ASIC revision reads
+    /// `ASIC_REV_USE_PROD_ID_REG` — and to `MAC_MI_MODE_BASE`
+    /// otherwise; `tg3_mdio_start` then writes it with AUTO_POLL
+    /// cleared so `read_phy`'s MI_COM accesses own the MII bus.
+    pub const fn mi_mode_word(misc_host_ctrl: u32) -> u32 {
+        let asic_rev = (misc_host_ctrl >> MISC_HOST_CTRL_CHIPREV_SHIFT) >> 12;
+        let mode = if asic_rev == ASIC_REV_USE_PROD_ID_REG {
+            MAC_MI_MODE_500KHZ_CONST
+        } else {
+            MAC_MI_MODE_BASE
+        };
+        mode & !MAC_MI_MODE_AUTO_POLL
+    }
+
     /// Chip-reset register program — the exact sequence
     /// `Tg3Nic::chip_reset` ran at bring-up:
     /// 1. Program MISC_HOST_CTRL to a known-good state.
@@ -294,13 +327,14 @@ mod pm {
     /// 4. Re-program MISC_HOST_CTRL (the reset clears the
     ///    indirect-access bit on some 575X parts).
     /// 5. Program GRC_MODE (host stackup).
-    /// 6. Program the MII clock divider, then settle ~1 ms before
-    ///    the MI bus is stable.
+    /// 6. Program MAC_MI_MODE ([`mi_mode_word`], auto-poll off), then
+    ///    settle ~1 ms before the MI bus is stable.
     ///
     /// Returns whether the core-clock reset bit cleared in time.
     /// The post-reset programming runs regardless — a timed-out
     /// reset still leaves the host-side registers programmed.
     pub fn chip_reset_plan(bank: &impl RegBank) -> bool {
+        let mi_mode = mi_mode_word(bank.read32(REG_MISC_HOST_CTRL));
         let misc_host = misc_host_ctrl_word();
         bank.write32(REG_MISC_HOST_CTRL, misc_host);
         bank.write32(REG_GRC_MISC_CFG, GRC_MISC_CFG_CORECLK_RESET);
@@ -309,7 +343,7 @@ mod pm {
         });
         bank.write32(REG_MISC_HOST_CTRL, misc_host);
         bank.write32(REG_GRC_MODE, grc_mode_word());
-        bank.write32(REG_MAC_MI_MODE, MAC_MI_MODE_DEFAULT_CLK);
+        bank.write32(REG_MAC_MI_MODE, mi_mode);
         bank.delay(1_000);
         cleared
     }
@@ -428,8 +462,10 @@ mod pm {
             if bank.read32(REG_GRC_MODE) != grc_mode_word() {
                 return TestResult::Fail("tg3 reset plan did not program GRC_MODE");
             }
-            if bank.read32(REG_MAC_MI_MODE) != MAC_MI_MODE_DEFAULT_CLK {
-                return TestResult::Fail("tg3 reset plan did not program MAC_MI_MODE");
+            // A pre-CPMU chip (ASIC rev field 0 in the fake) gets
+            // Linux's `MAC_MI_MODE_BASE`, auto-poll off.
+            if bank.read32(REG_MAC_MI_MODE) != MAC_MI_MODE_BASE {
+                return TestResult::Fail("tg3 reset plan did not program MAC_MI_MODE_BASE");
             }
             if bank.read32(REG_GRC_MISC_CFG) & GRC_MISC_CFG_CORECLK_RESET != 0 {
                 return TestResult::Fail("tg3 reset plan left the core-clock reset bit set");
@@ -444,6 +480,30 @@ mod pm {
             TestResult::Pass
         }
         kernel_test_in!("drivers/net/tg3", smoke_tg3_pm_chip_reset_plan_reprograms);
+
+        fn smoke_tg3_pm_mi_mode_matches_linux() -> TestResult {
+            // A chip whose ASIC revision reads USE_PROD_ID_REG has a
+            // CPMU: Linux programs MAC_MI_MODE_500KHZ_CONST.
+            let bank = FakeBank::new(false);
+            bank.write32(REG_MISC_HOST_CTRL, ASIC_REV_USE_PROD_ID_REG << 28);
+            let _ = chip_reset_plan(&bank);
+            if bank.get(REG_MAC_MI_MODE) != MAC_MI_MODE_500KHZ_CONST {
+                return TestResult::Fail("tg3 CPMU chip did not get MAC_MI_MODE_500KHZ_CONST");
+            }
+            // A BCM5750-family chip (chip rev 0x4001, ASIC rev 4).
+            if mi_mode_word(0x4001 << 16) != MAC_MI_MODE_BASE {
+                return TestResult::Fail("tg3 pre-CPMU chip did not get MAC_MI_MODE_BASE");
+            }
+            // Never auto-poll: software MI_COM reads would race the
+            // MAC's own PHY polling.
+            for misc in [0, 0x4001 << 16, 0xF000_0000] {
+                if mi_mode_word(misc) & MAC_MI_MODE_AUTO_POLL != 0 {
+                    return TestResult::Fail("tg3 MI mode turns on auto-poll");
+                }
+            }
+            TestResult::Pass
+        }
+        kernel_test_in!("drivers/net/tg3", smoke_tg3_pm_mi_mode_matches_linux);
 
         fn smoke_tg3_pm_chip_reset_plan_timeout_fails_closed() -> TestResult {
             let bank = FakeBank::new(true);
