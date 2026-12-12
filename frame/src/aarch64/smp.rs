@@ -2,7 +2,13 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! aarch64 SMP bring-up via PSCI.
+//! aarch64 SMP bring-up via PSCI or a spin table.
+//!
+//! Each secondary is started the way its `/cpus` node's `enable-method`
+//! says (`narf_firmware_fdt::cpus`): PSCI `CPU_ON`, or, for firmware that
+//! parks its secondaries in a spin table (the Raspberry Pi 3 and 4), a
+//! write of the entry address to its `cpu-release-addr` followed by `SEV`,
+//! as Linux `smp_spin_table.c` does.
 //!
 //! `cpu_on(target_aff, entry, context)` issues a `CPU_ON` through
 //! `narf_arch::aarch64::psci`, which dispatches on the conduit the
@@ -47,32 +53,50 @@ const AP_STACK_PAGES: u64 = 1 << AP_STACK_ORDER;
 //
 // See `.ap_boot_syms` in `build/linker/aarch64.ld`.
 unsafe extern "C" {
-    static __ap_boot_syms: [u64; 2];
+    static __ap_boot_syms: [u64; 4];
+}
+
+/// Link-time physical address `index` of `.ap_boot_syms`, converted to
+/// where the running image is: `_ap_start`, `AP_STACKS`, `_ap_spin_start`,
+/// `ap_spin_logical`.
+#[inline]
+fn ap_boot_sym(index: usize) -> u64 {
+    // SAFETY: a linker-populated word inside the image, read-only.
+    let link_phys = unsafe { core::ptr::addr_of!(__ap_boot_syms).read()[index] };
+    narf_memory::kaslr::image_link_phys(link_phys)
 }
 
 /// Physical address of the AP trampoline entry (`_ap_start`).
 #[inline]
 fn ap_entry_phys() -> u64 {
-    // SAFETY: a linker-populated word inside the image, read-only.
-    let link_phys = unsafe { core::ptr::addr_of!(__ap_boot_syms).read()[0] };
     // The linker recorded where `_ap_start` was LINKED. If the image was
     // physically relocated, the copy is what runs and the original is still
     // sitting there looking valid, so an AP sent to the link-time address boots
     // against stale page tables and never checks in.
-    narf_memory::kaslr::image_link_phys(link_phys)
+    ap_boot_sym(0)
 }
 
 /// Physical address of the per-CPU stack-top table (`AP_STACKS`,
 /// `[u64; MAX_CPUS]` in `.boot.data`).
 #[inline]
 fn ap_stacks_phys() -> u64 {
-    // SAFETY: a linker-populated word inside the image, read-only.
-    let link_phys = unsafe { core::ptr::addr_of!(__ap_boot_syms).read()[1] };
     // Same conversion as the entry point, and it has to match: the BSP fills
     // this table through its kernel VA (so, the copy) while the AP reads it by
     // physical address. Converting only one of the two would have them
     // disagreeing about where the stacks are.
-    narf_memory::kaslr::image_link_phys(link_phys)
+    ap_boot_sym(1)
+}
+
+/// Physical address of the spin-table entry (`_ap_spin_start`).
+#[inline]
+fn ap_spin_entry_phys() -> u64 {
+    ap_boot_sym(2)
+}
+
+/// Physical address of `ap_spin_logical`, the id `_ap_spin_start` reads.
+#[inline]
+fn ap_spin_logical_phys() -> u64 {
+    ap_boot_sym(3)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -125,9 +149,85 @@ pub unsafe fn cpu_on(target_aff: u64, entry: u64, context: u64) -> Result<(), Ps
     map_psci_status(status as i64)
 }
 
+/// Upper bound on the DTB read for the `/cpus` lookup (as `psci.rs`).
+const MAX_DTB_BYTES: usize = 2 * 1024 * 1024;
+
+/// How one secondary is started.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum StartMethod {
+    /// PSCI `CPU_ON`.
+    Psci,
+    /// Write `_ap_spin_start` to this `cpu-release-addr` and `SEV`.
+    SpinTable(u64),
+}
+
+/// The start method for the CPU with MPIDR `mpidr`, or why there is none.
+///
+/// A `spin-table` node is released through its table even when PSCI is
+/// present; everything else uses PSCI when the firmware has it, which is
+/// what every CPU did before spin tables were supported.
+fn start_method(
+    method: Option<narf_firmware_fdt::cpus::EnableMethod>,
+    psci_present: bool,
+) -> Result<StartMethod, &'static str> {
+    use narf_firmware_fdt::cpus::EnableMethod;
+    match method {
+        Some(EnableMethod::SpinTable {
+            release_addr: Some(addr),
+        }) => Ok(StartMethod::SpinTable(addr)),
+        Some(EnableMethod::SpinTable { release_addr: None }) => {
+            Err("spin-table without a usable cpu-release-addr")
+        }
+        _ if psci_present => Ok(StartMethod::Psci),
+        _ => Err("no PSCI and no spin table"),
+    }
+}
+
+/// Release a CPU parked in a spin table: tell `_ap_spin_start` which
+/// logical id it is, then write its entry address to `release_addr` and
+/// send an event (Linux `smp_spin_table_cpu_prepare`).
+///
+/// # Safety
+/// `release_addr` is the CPU's `cpu-release-addr` from the DT, inside the
+/// direct map; the boot identity map is still live; the previous CPU has
+/// already read `ap_spin_logical` (the caller waits for each AP in turn).
+unsafe fn spin_table_release(logical: u32, release_addr: u64) {
+    let id = ap_spin_logical_phys() as *mut u64;
+    // SAFETY: `ap_spin_logical` is a u64 in `.boot.data`, identity-mapped
+    // during bring-up, and only the BSP writes it.
+    unsafe { id.write_volatile(u64::from(logical)) };
+    // The released CPU reads it with its MMU, and so its caches, off.
+    // SAFETY: the word just written is mapped.
+    unsafe { narf_arch::aarch64::cache::clean_inval_to_poc(id as usize, 8) };
+
+    let release = narf_lib::directmap::pv_ptr::<u64>(release_addr);
+    // SAFETY: the caller's contract. The boot protocol defines the word as
+    // little-endian, which is NARF's byte order.
+    unsafe { release.write_volatile(ap_spin_entry_phys()) };
+    // SAFETY: as above; the parked CPU polls it uncached.
+    unsafe { narf_arch::aarch64::cache::clean_inval_to_poc(release as usize, 8) };
+    // SAFETY: `SEV` only signals an event; the clean above ended in `DSB SY`.
+    unsafe { core::arch::asm!("sev", options(nomem, nostack, preserves_flags)) };
+}
+
+/// Spin until `logical` marks itself online, or give up.
+fn wait_online(logical: u32) -> bool {
+    let mut spins = 0u32;
+    while !narf_lib::smp::is_online(logical) {
+        spins += 1;
+        if spins > 10_000_000 {
+            let _ = writeln!(Writer, "  smp: AP {} never reported online", logical);
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
 /// Bring up every AP advertised by `narf_lib::smp::cpu_count()`.
-/// Each AP gets a freshly-allocated stack and is started via
-/// PSCI `CPU_ON` with its logical id as the PSCI context.
+/// Each AP gets a freshly-allocated stack and is started the way its
+/// `/cpus` node says: released from its spin table, or PSCI `CPU_ON` with
+/// its logical id as the PSCI context when the firmware has PSCI.
 ///
 /// Returns the number of APs that successfully marked themselves
 /// online within the per-AP timeout.
@@ -137,14 +237,39 @@ pub unsafe fn cpu_on(target_aff: u64, entry: u64, context: u64) -> Result<(), Ps
 /// - The kernel's TTBR0 / TTBR1 page tables (`l0_lo` / `l0_hi`) are
 ///   set up + reachable identity-mapped.
 /// - GIC distributor is up.
-pub unsafe fn start_aps() -> u32 {
+/// - `dtb_phys`, when given, is the DTB `boot::aarch64` validated.
+pub unsafe fn start_aps(psci_present: bool, dtb_phys: Option<u64>) -> u32 {
     let total = narf_lib::smp::cpu_count();
     if total <= 1 {
         return 0;
     }
+    // SAFETY: the caller's contract; `discover` caps the read.
+    let blob =
+        dtb_phys.and_then(|p| unsafe { narf_firmware_fdt::discover(p as usize, MAX_DTB_BYTES) });
 
     let mut started = 0u32;
     for logical in 1..total {
+        // Target: the MPIDR discovery recorded for this logical id from
+        // the devicetree `/cpus` `reg` (QEMU virt with GICv3 numbers CPU n
+        // as Aff1 = n / 16, Aff0 = n % 16, so CPU 16 is 0x100). Without
+        // one, the logical id itself, as before: right for Aff0-only
+        // layouts of up to 16 CPUs.
+        let target_aff = narf_arch::aarch64::cpu::mpidr_aff_of(logical)
+            .map_or(u64::from(logical), narf_arch::aarch64::cpu::mpidr_of_aff);
+
+        let method = blob.and_then(|b| narf_firmware_fdt::cpus::enable_method(b, target_aff));
+        let start = match start_method(method, psci_present) {
+            Ok(start) => start,
+            Err(why) => {
+                let _ = writeln!(
+                    Writer,
+                    "  smp: AP aff={:#x} left parked: {}",
+                    target_aff, why
+                );
+                continue;
+            }
+        };
+
         // Allocate one contiguous stack block. The AP starts with the MMU off,
         // so AP_STACKS carries its physical top; smp_entry.S rebases the empty
         // stack to the high direct map immediately after enabling the MMU.
@@ -159,24 +284,13 @@ pub unsafe fn start_aps() -> u32 {
         // SAFETY: the table is `[u64; MAX_CPUS]` in `.boot.data`, still
         // identity-mapped at this point in bring-up, `logical < total <=
         // MAX_CPUS`, and the BSP inside this call is its only writer.
-        unsafe {
-            (ap_stacks_phys() as *mut u64)
-                .add(logical as usize)
-                .write(stack_top);
-        }
+        let slot = unsafe { (ap_stacks_phys() as *mut u64).add(logical as usize) };
+        // SAFETY: as above.
+        unsafe { slot.write(stack_top) };
+        // A spin-table CPU reads it with its caches off.
+        // SAFETY: the slot just written is mapped.
+        unsafe { narf_arch::aarch64::cache::clean_inval_to_poc(slot as usize, 8) };
         compiler_fence(Ordering::SeqCst);
-
-        // Target: the MPIDR discovery recorded for this logical id from
-        // the devicetree `/cpus` `reg` (QEMU virt with GICv3 numbers CPU n
-        // as Aff1 = n / 16, Aff0 = n % 16, so CPU 16 is 0x100). Without
-        // one, the logical id itself, as before: right for Aff0-only
-        // layouts of up to 16 CPUs.
-        let target_aff = narf_arch::aarch64::cpu::mpidr_aff_of(logical)
-            .map_or(u64::from(logical), narf_arch::aarch64::cpu::mpidr_of_aff);
-
-        // Entry address: physical pointer to _ap_start (which lives
-        // in .text, identity-mapped at low PA).
-        let entry = ap_entry_phys();
 
         // Map this AP's GIC redistributor from the BSP, before the AP runs.
         // The AP would otherwise have to `ioremap` its own frame inside
@@ -186,39 +300,84 @@ pub unsafe fn start_aps() -> u32 {
         // start, rather than pre-mapping all MAX_CPUS frames.
         narf_interrupts::aarch64::gic::remap_mmio(logical);
 
-        // SAFETY: PSCI CPU_ON on the selected conduit; arguments
-        // well-formed.
-        match unsafe { cpu_on(target_aff, entry, logical as u64) } {
-            Ok(()) => {
-                let _ = writeln!(
-                    Writer,
-                    "  smp: PSCI CPU_ON aff={:#x} entry={:#x} ok",
-                    target_aff, entry
-                );
-                // Wait briefly for the AP to mark itself online.
-                let mut spins = 0u32;
-                while !narf_lib::smp::is_online(logical) {
-                    spins += 1;
-                    if spins > 10_000_000 {
-                        let _ = writeln!(Writer, "  smp: AP {} never reported online", logical);
-                        break;
+        let released = match start {
+            StartMethod::Psci => {
+                // Entry address: physical pointer to _ap_start (which lives
+                // in .text, identity-mapped at low PA).
+                let entry = ap_entry_phys();
+                // SAFETY: PSCI CPU_ON on the selected conduit; arguments
+                // well-formed.
+                match unsafe { cpu_on(target_aff, entry, logical as u64) } {
+                    Ok(()) => {
+                        let _ = writeln!(
+                            Writer,
+                            "  smp: PSCI CPU_ON aff={:#x} entry={:#x} ok",
+                            target_aff, entry
+                        );
+                        true
                     }
-                    core::hint::spin_loop();
-                }
-                if narf_lib::smp::is_online(logical) {
-                    started += 1;
+                    Err(e) => {
+                        let _ = writeln!(
+                            Writer,
+                            "  smp: PSCI CPU_ON aff={:#x} failed: {:?}",
+                            target_aff, e
+                        );
+                        false
+                    }
                 }
             }
-            Err(e) => {
+            StartMethod::SpinTable(release_addr) => {
+                // SAFETY: `release_addr` came from this CPU's DT node, the
+                // identity map is live, and the previous AP is online.
+                unsafe { spin_table_release(logical, release_addr) };
                 let _ = writeln!(
                     Writer,
-                    "  smp: PSCI CPU_ON aff={:#x} failed: {:?}",
-                    target_aff, e
+                    "  smp: spin-table release aff={:#x} addr={:#x} entry={:#x}",
+                    target_aff,
+                    release_addr,
+                    ap_spin_entry_phys()
                 );
+                true
             }
+        };
+        if released && wait_online(logical) {
+            started += 1;
         }
     }
     started
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use super::{start_method, StartMethod};
+    use narf_firmware_fdt::cpus::EnableMethod;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_smp_start_method() -> TestResult {
+        let spin = Some(EnableMethod::SpinTable {
+            release_addr: Some(0xd8),
+        });
+        if start_method(spin, false) != Ok(StartMethod::SpinTable(0xd8)) {
+            return TestResult::Fail("spin table without PSCI");
+        }
+        if start_method(spin, true) != Ok(StartMethod::SpinTable(0xd8)) {
+            return TestResult::Fail("a spin-table node is released through its table");
+        }
+        let no_addr = Some(EnableMethod::SpinTable { release_addr: None });
+        if start_method(no_addr, true).is_ok() {
+            return TestResult::Fail("spin table without a release address");
+        }
+        for method in [Some(EnableMethod::Psci), Some(EnableMethod::Other), None] {
+            if start_method(method, true) != Ok(StartMethod::Psci) {
+                return TestResult::Fail("PSCI stays the method whenever it is present");
+            }
+            if start_method(method, false).is_ok() {
+                return TestResult::Fail("no PSCI and no spin table");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("frame/smp", smoke_smp_start_method);
 }
 
 /// Per-AP entry from `smp_entry.S`. Runs in EL1 with the MMU on
