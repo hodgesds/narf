@@ -7,13 +7,29 @@
 //! Stage-4 structural shape. The platform firmware delivers Notify
 //! events to the kernel via ACPI (e.g. battery state change,
 //! power-button press, hot-plug, thermal) through the interpreter's
-//! `Notify` method. NARF routes these onto the
-//! `acpi.notify` event-bus topic; subscribers attach via
+//! `Notify` method. This module offers an `acpi.notify` event-bus
+//! topic for them; subscribers attach via
 //! `event_bus::lookup_topic::<NotifyEvent>` and consume async.
 //!
-//! Without an ACPI interpreter linked in (a Stage-4+ piece),
-//! `dispatch_notify()` is called by test code to prove the publish
-//! shape; production wiring comes when the interpreter lands.
+//! Nothing publishes on the topic in production yet: AML `Notify`
+//! reaches the per-device handlers registered with
+//! `narf_aml::sync::register_notify_handler` (the battery and AC
+//! drivers in `narf-power` among them), as Linux's
+//! `acpi_install_notify_handler` does. `dispatch_notify()` is called
+//! by test code to prove the publish shape.
+//!
+//! # Notify values
+//!
+//! ACPI 6.5 §5.6.6 keeps 0x00-0x7F for values that mean the same on
+//! every device; 0x80-0xFF are device-specific, and their meaning
+//! depends on the class of the device notified. 0x80 is a status
+//! change on a battery (Linux `ACPI_BATTERY_NOTIFY_STATUS`), an AC
+//! adapter (`ACPI_AC_NOTIFY_STATUS`), a thermal zone (temperature) or
+//! a processor (`_PPC`). Since an event carries no
+//! device class, the topic names those codes by their generic shape
+//! ([`NotifyKind::StatusChange`], [`NotifyKind::InfoChange`]) or
+//! carries them raw ([`NotifyKind::Device`]); a subscriber resolves
+//! the meaning from the handle it was notified on (#2724).
 //!
 //! Migration note (Phase 1 hard cutover): the previous
 //! `Vec<Box<dyn Fn(&NotifyEvent)>>` callback list + spinlock was
@@ -42,10 +58,11 @@ impl CapType for AcpiNotify {
 }
 
 /// ACPI notify value — 8-bit per ACPI spec. Named variants cover
-/// the fixed device classes; `Device(u8)` carries device-specific
-/// codes verbatim. The Rust enum's discriminant layout is the
-/// compiler's choice; the bit-level mapping to/from the ACPI byte
-/// is in `from_raw` / `raw`.
+/// the generic codes (0x00-0x03) and the two device-specific codes
+/// whose shape is the same in every class (0x80 status, 0x81
+/// information); `Device(u8)` carries every other code verbatim. The
+/// Rust enum's discriminant layout is the compiler's choice; the
+/// bit-level mapping to/from the ACPI byte is in `from_raw` / `raw`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NotifyKind {
     /// 0x00 — Bus Check (device configuration may have changed).
@@ -56,13 +73,18 @@ pub enum NotifyKind {
     DeviceWake,
     /// 0x03 — Eject Request (user pressed eject).
     EjectRequest,
-    /// 0x80 — Power-source change (AC plug/unplug).
-    PowerSource,
-    /// 0x81 — Battery information change.
-    BatteryInfo,
-    /// 0x82 — Thermal-zone threshold crossed.
-    Thermal,
-    /// Fallback for device-class-specific notify codes.
+    /// 0x80 — device-specific status change: a battery's `_BST`
+    /// (charging, discharging, capacity), an AC adapter's `_PSR`, a
+    /// thermal zone's temperature, a processor's `_PPC`. Not an AC
+    /// plug/unplug unless the handle is an AC adapter.
+    StatusChange,
+    /// 0x81 — device-specific information change: a battery's
+    /// `_BIX`/`_BIF` (e.g. a pack swap), a thermal zone's trip points.
+    InfoChange,
+    /// Every other code, verbatim: the further generic codes (0x04
+    /// onward, e.g. 0x06 power fault, 0x0B shutdown request) and the
+    /// device-specific 0x82-0xFF — 0x82 is a battery's maintenance
+    /// data but a thermal zone's device lists, for instance.
     Device(u8),
 }
 
@@ -73,9 +95,8 @@ impl NotifyKind {
             0x01 => NotifyKind::DeviceCheck,
             0x02 => NotifyKind::DeviceWake,
             0x03 => NotifyKind::EjectRequest,
-            0x80 => NotifyKind::PowerSource,
-            0x81 => NotifyKind::BatteryInfo,
-            0x82 => NotifyKind::Thermal,
+            0x80 => NotifyKind::StatusChange,
+            0x81 => NotifyKind::InfoChange,
             c => NotifyKind::Device(c),
         }
     }
@@ -86,9 +107,8 @@ impl NotifyKind {
             NotifyKind::DeviceCheck => 0x01,
             NotifyKind::DeviceWake => 0x02,
             NotifyKind::EjectRequest => 0x03,
-            NotifyKind::PowerSource => 0x80,
-            NotifyKind::BatteryInfo => 0x81,
-            NotifyKind::Thermal => 0x82,
+            NotifyKind::StatusChange => 0x80,
+            NotifyKind::InfoChange => 0x81,
             NotifyKind::Device(c) => *c,
         }
     }
@@ -170,8 +190,9 @@ pub fn subscribe(reg: &Cap<TopicRegistry, Read>) -> Result<Subscriber<NotifyEven
     }
 }
 
-/// Publish a synthetic notify event. Production callers come from
-/// the ACPI interpreter; tests can call directly.
+/// Publish a notify event on the topic. No production caller yet (AML
+/// `Notify` goes to the registered per-device handlers); tests call it
+/// directly.
 pub fn dispatch_notify(ev: NotifyEvent) -> Result<(), NotifyError> {
     let g = PUBLISHER.lock();
     let p = g.as_ref().ok_or(NotifyError::NotInitialised)?;
