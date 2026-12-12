@@ -2972,18 +2972,6 @@ impl VirtioNetPci {
         self.rx_take_on(0)
     }
 
-    /// Take ownership of one device-filled RX frame from the given
-    /// pair. Zero-copy: returns the actual `DmaBuffer` the device
-    /// wrote into + total bytes (including the virtio-net header:
-    /// 12 bytes, or 20 with HASH_REPORT negotiated). Allocates a
-    /// replacement buffer and re-posts it in the avail ring before
-    /// returning so the device always has a place to land the next
-    /// frame.
-    ///
-    /// Returns `None` if the pair index is out of range, the used
-    /// ring is empty, or the replacement allocation fails (in which
-    /// case the original stays in place — the device-filled buffer
-    /// is not surrendered until the refill is guaranteed).
     /// Arm this RX pair's used-ring interrupt and report whether a completion is
     /// ALREADY pending — the `virtqueue_enable_cb` re-check a forwarder runs
     /// right before it parks, so a suppressed/coalesced RX interrupt can't
@@ -3020,11 +3008,20 @@ impl VirtioNetPci {
     /// before return so forwarders keep their one-frame-per-take
     /// contract. Otherwise the legacy single-buffer path, unchanged.
     ///
+    /// Zero-copy: returns the actual `DmaBuffer` the device wrote into
+    /// plus total bytes (including the virtio-net header: 12 bytes, or 20
+    /// with HASH_REPORT negotiated). A replacement from the pair's RX
+    /// pool is posted for every consumed descriptor before returning,
+    /// so the device always has a place to land the next frame.
+    ///
     /// Returns `None` if the pair index is out of range, the used
-    /// ring is empty, a replacement allocation fails on the first
-    /// segment, or a merged frame fails shape validation (dropped
-    /// fail-closed after draining all its used entries so the ring
-    /// stays in sync).
+    /// ring is empty, or the frame is dropped: a merged frame failing
+    /// shape validation, or an empty RX pool. A dropped frame's
+    /// buffers are posted back to the ring (or returned to the pool),
+    /// never stranded: Linux likewise decouples consuming a used
+    /// buffer from refilling the ring (`receive_buf` vs.
+    /// `try_fill_recv`), so an allocation failure costs a frame, not a
+    /// ring slot.
     pub fn rx_take_on(&self, pair_idx: usize) -> Option<(DmaBuffer, u32)> {
         if self.datapath_gated() {
             return None;
@@ -3037,8 +3034,7 @@ impl VirtioNetPci {
     }
 
     /// Legacy single-buffer take (MRG_RXBUF not negotiated). The
-    /// pre-merge body, unchanged except that the datapath gate now
-    /// lives in the `rx_take_on` dispatcher above.
+    /// datapath gate lives in the `rx_take_on` dispatcher above.
     fn rx_take_single_on(&self, pair_idx: usize) -> Option<(DmaBuffer, u32)> {
         let pair = self.pairs.get(pair_idx)?;
         let elem = {
@@ -3054,27 +3050,33 @@ impl VirtioNetPci {
             return None;
         }
         let head = id as u16;
-        // Allocate the replacement up front. If we can't, we leave
-        // the device-filled buffer parked in its slot and return
-        // None — better than handing the stack a frame and losing
-        // the refill slot.
-        let replacement = self.rx_buf_acquire_on(pair_idx)?;
-        let rep_phys = replacement.dma_addr().raw();
-        // Now swap: take the original out of its slot, free the
-        // descriptor chain, post the replacement, stash it under
-        // its new head index.
+        // Take the device-filled buffer out of its slot.
         let original = {
             let mut bufs = pair.rx_buffers.lock();
             bufs.get_mut(head as usize).and_then(|s| s.take())?
         };
+        // The used entry is consumed, so this descriptor must go back
+        // to the device now whatever happens. With no replacement in
+        // the pool, drop the frame and post the device-filled buffer
+        // itself back — parking it in its slot would strand the
+        // descriptor (never reposted) and the buffer, shrinking the
+        // ring by one per empty-pool take until RX died.
+        let Some(replacement) = self.rx_buf_acquire_on(pair_idx) else {
+            self.rx_repost_dropped(pair_idx, pair, head, original);
+            return None;
+        };
+        let rep_phys = replacement.dma_addr().raw();
+        // Now swap: free the descriptor chain, post the replacement,
+        // stash it under its new head index.
         let new_head = {
             let mut g = pair.rx_queue.lock();
             let q = match g.as_mut() {
                 Some(q) => q,
                 None => {
                     // Queue vanished — return the original to its
-                    // slot so we don't lose it.
+                    // slot and the replacement to the pool.
                     pair.rx_buffers.lock()[head as usize] = Some(original);
+                    pair.rx_pool.release(replacement);
                     return None;
                 }
             };
@@ -3088,11 +3090,11 @@ impl VirtioNetPci {
             match q.add_buffer(&descs) {
                 Some(h) => h,
                 None => {
-                    // Refill failed: device is one descriptor down
-                    // until the next caller frees one. Return the
-                    // original anyway — the stack already drained
-                    // it logically.
-                    drop(replacement);
+                    // Refill failed (free_chain rejected a forged
+                    // head): device is one descriptor down. Return the
+                    // original anyway — the stack already drained it
+                    // logically — and keep the replacement pooled.
+                    pair.rx_pool.release(replacement);
                     return Some((original, len));
                 }
             }
@@ -3103,11 +3105,14 @@ impl VirtioNetPci {
     }
 
     /// Post `replacement` for the consumed descriptor `head` on `pair`
-    /// and park it in the slot table. Returns false only when the
-    /// queue vanished (detach); the caller restores its buffer and
-    /// bails. A full ring (add_buffer None) drops the replacement
-    /// and returns true — the ring is one descriptor down, like the
-    /// single path's refill-failure arm, but the frame still stands.
+    /// and park it in the slot table. `replacement` may be a pool
+    /// buffer or the consumed buffer itself (`rx_repost_dropped`).
+    /// Returns false only when the queue vanished (detach); the
+    /// replacement is then freed with it. A full ring (add_buffer
+    /// None, e.g. a forged head free_chain rejected) returns the
+    /// replacement to the pool and returns true — the ring is one
+    /// descriptor down, like the single path's refill-failure arm,
+    /// but the frame still stands.
     /// Lock order matches the single path: queue lock, then slot lock.
     fn rx_refill_segment(&self, pair: &QueuePair, head: u16, replacement: DmaBuffer) -> bool {
         let rep_phys = replacement.dma_addr().raw();
@@ -3132,9 +3137,42 @@ impl VirtioNetPci {
                 true
             }
             None => {
-                drop(replacement);
+                pair.rx_pool.release(replacement);
                 true
             }
+        }
+    }
+
+    /// Drop a received frame because the pair's RX pool had no
+    /// replacement, posting the consumed buffer `buf` itself back at
+    /// `head` so the ring keeps every descriptor. The drop is counted
+    /// (`rx_dropped`) and the device notified: the caller reports
+    /// `None` (no frame), so the forwarder would not otherwise kick
+    /// for the reposted buffer.
+    fn rx_repost_dropped(&self, pair_idx: usize, pair: &QueuePair, head: u16, buf: DmaBuffer) {
+        if !self.rx_refill_segment(pair, head, buf) {
+            return;
+        }
+        self.rx_note_dropped();
+        self.rx_notify(pair_idx);
+    }
+
+    /// Count one dropped RX frame on this controller's interface.
+    fn rx_note_dropped(&self) {
+        if let Some(name) = self.ifname.lock().as_deref() {
+            narf_net::iface::note_rx_drop(name, 1);
+        }
+    }
+
+    /// Return up to `n` buffers to `pair_idx`'s RX pool, freshly
+    /// allocated (bounded by the pool's cap). For a forwarder that
+    /// handed `n` pool buffers to a consumer that frees rather than
+    /// recycles them (the secondary controllers' channel delivery) —
+    /// the Linux model of allocating a fresh page per refill. Called
+    /// once per drain round, outside every queue lock.
+    pub fn rx_pool_refill_on(&self, pair_idx: usize, n: usize) {
+        if let Some(pair) = self.pairs.get(pair_idx) {
+            let _ = pair.rx_pool.prefill(n);
         }
     }
 
@@ -3160,9 +3198,9 @@ impl VirtioNetPci {
     fn rx_take_merged_on(&self, pair_idx: usize) -> Option<(DmaBuffer, u32)> {
         let pair = self.pairs.get(pair_idx)?;
         // Segment 0: same swap discipline as the single path — poll,
-        // acquire the replacement BEFORE surrendering the filled
-        // buffer, so an empty pool parks the buffer (used entry
-        // consumed) instead of losing the refill slot.
+        // take the filled buffer, and post a replacement for its
+        // descriptor; with the pool empty, the filled buffer itself
+        // goes back and the frame is dropped (never parked).
         let (head0, len0) = {
             let mut g = pair.rx_queue.lock();
             g.as_mut()?.poll_used()?
@@ -3175,7 +3213,6 @@ impl VirtioNetPci {
             return None;
         }
         let head0 = head0 as u16;
-        let replacement0 = self.rx_buf_acquire_on(pair_idx)?;
         let buf0 = {
             let mut bufs = pair.rx_buffers.lock();
             bufs.get_mut(head0 as usize).and_then(|s| s.take())?
@@ -3188,6 +3225,47 @@ impl VirtioNetPci {
             .get(..VIRTIO_NET_HDR_LEN)
             .and_then(mrg_num_buffers)
             .unwrap_or(0) as usize;
+        let Some(replacement0) = self.rx_buf_acquire_on(pair_idx) else {
+            // Empty pool: drop the frame. Segment 0 goes straight
+            // back to the ring, and so does every continuation — they
+            // must still be consumed, or they would be misparsed as
+            // the next frame's head (Linux `receive_mergeable`'s
+            // error path drains `num_buf` the same way).
+            if !self.rx_refill_segment(pair, head0, buf0) {
+                return None;
+            }
+            for _ in 1..num_buffers.min(RX_MRG_MAX_BUFFERS) {
+                let entry = {
+                    let mut g = pair.rx_queue.lock();
+                    g.as_mut().and_then(|q| q.poll_used())
+                };
+                let Some((head, _)) = entry else {
+                    break;
+                };
+                let buf = if head > u16::MAX as u32 {
+                    None
+                } else {
+                    let mut bufs = pair.rx_buffers.lock();
+                    bufs.get_mut(head as usize).and_then(|s| s.take())
+                };
+                match buf {
+                    Some(buf) => {
+                        let _ = self.rx_refill_segment(pair, head as u16, buf);
+                    }
+                    None => {
+                        // No parked buffer: free the descriptor (a
+                        // forged id is rejected by free_chain).
+                        let mut g = pair.rx_queue.lock();
+                        if let Some(q) = g.as_mut() {
+                            q.free_chain(head);
+                        }
+                    }
+                }
+            }
+            self.rx_note_dropped();
+            self.rx_notify(pair_idx);
+            return None;
+        };
         // Post segment 0's replacement now (mirrors the single path).
         if !self.rx_refill_segment(pair, head0, replacement0) {
             // Queue vanished mid-take: restore and bail (detach is
@@ -3240,30 +3318,30 @@ impl VirtioNetPci {
             if buf.len() < len as usize {
                 // Used length exceeds its buffer: corrupt entry.
                 // Still refill the descriptor, mark short, keep the
-                // buffer for release at drop time.
-                if let Some(rep) = self.rx_buf_acquire_on(pair_idx) {
-                    let _ = self.rx_refill_segment(pair, head, rep);
-                } else {
-                    let mut g = pair.rx_queue.lock();
-                    if let Some(q) = g.as_mut() {
-                        q.free_chain(head as u32);
+                // buffer for release at drop time — or, with the pool
+                // empty, post the buffer itself back.
+                match self.rx_buf_acquire_on(pair_idx) {
+                    Some(rep) => {
+                        let _ = self.rx_refill_segment(pair, head, rep);
+                        segments.push((buf, 0));
+                    }
+                    None => {
+                        let _ = self.rx_refill_segment(pair, head, buf);
                     }
                 }
-                segments.push((buf, 0));
                 short = true;
                 continue;
             }
-            // Refill this segment (a failed acquire shrinks the ring
-            // by one, like the single path's refill-failure arm —
-            // the frame still delivers; the ring is not wedged).
-            if let Some(rep) = self.rx_buf_acquire_on(pair_idx) {
-                let _ = self.rx_refill_segment(pair, head, rep);
-            } else {
-                let mut g = pair.rx_queue.lock();
-                if let Some(q) = g.as_mut() {
-                    q.free_chain(head as u32);
-                }
-            }
+            // Refill this segment. With the pool empty the segment's
+            // own buffer goes back to the ring and the frame is
+            // dropped: freeing the descriptor without reposting it
+            // would shrink the ring by one for good.
+            let Some(rep) = self.rx_buf_acquire_on(pair_idx) else {
+                let _ = self.rx_refill_segment(pair, head, buf);
+                short = true;
+                continue;
+            };
+            let _ = self.rx_refill_segment(pair, head, rep);
             cont_lens.push(len as usize);
             segments.push((buf, len as usize));
         }
@@ -3285,6 +3363,11 @@ impl VirtioNetPci {
                 pair.rx_pool.release(buf);
             }
             pair.rx_pool.release(buf0);
+            // Every consumed descriptor was refilled above, but the
+            // forwarder sees `None` (no frame) and would not kick for
+            // those buffers.
+            self.rx_note_dropped();
+            self.rx_notify(pair_idx);
             return None;
         };
         if num_buffers == 1 {
@@ -3314,6 +3397,10 @@ impl VirtioNetPci {
                     pair.rx_pool.release(buf);
                 }
                 pair.rx_pool.release(buf0);
+                // As on the shape-drop path: the refills are posted but
+                // the forwarder sees `None` and would not kick for them.
+                self.rx_note_dropped();
+                self.rx_notify(pair_idx);
                 return None;
             }
         };
@@ -3323,6 +3410,8 @@ impl VirtioNetPci {
                 pair.rx_pool.release(buf);
             }
             pair.rx_pool.release(buf0);
+            self.rx_note_dropped();
+            self.rx_notify(pair_idx);
             return None;
         }
         {
@@ -3918,6 +4007,11 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                     // NEXT take's `with_at` so recycling adds no extra CONTROLLERS
                     // lock on the per-frame hot path (flushed after the drain loop).
                     let mut to_recycle: Option<DmaBuffer> = None;
+                    // RX pool buffers handed to the channel consumer this
+                    // round (secondary controllers): it frees them instead
+                    // of recycling, so the pool is topped back up after the
+                    // drain or it would run dry and starve every refill.
+                    let mut handed_off = 0usize;
                     loop {
                         let taken = match with_at(idx, |c| {
                             if let Some(b) = to_recycle.take() {
@@ -4031,18 +4125,21 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                                 None => return,
                             };
                             match prod.try_send(frame) {
-                                Ok(()) => {}
+                                Ok(()) => handed_off += 1,
                                 Err(narf_ipc::TrySendError::Closed(_)) => {
                                     *g = None;
                                     return;
                                 }
-                                Err(narf_ipc::TrySendError::Full(_)) => {
+                                Err(narf_ipc::TrySendError::Full(frame)) => {
                                     // The driver→stack ring is full: the stack
-                                    // isn't draining fast enough. Frame is
-                                    // dropped on scope exit — count it so the
-                                    // loss is observable (rx_dropped) instead
-                                    // of silent.
+                                    // isn't draining fast enough. Drop the
+                                    // frame but keep its buffer: recycle it
+                                    // into the RX pool (next take's with_at)
+                                    // instead of freeing it. Count the drop so
+                                    // the loss is observable (rx_dropped)
+                                    // instead of silent.
                                     narf_net::iface::note_rx_drop(primary_iface_name(), 1);
+                                    to_recycle = Some(frame.into_parts().0);
                                 }
                             }
                         }
@@ -4052,6 +4149,13 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                     // round has no next take — release it here (≤1 with_at/round).
                     if let Some(b) = to_recycle.take() {
                         with_at(idx, |c| c.rx_buf_release_on(pair_idx, b));
+                    }
+                    // Replace the pool buffers the channel consumer kept
+                    // (and will free) — Linux allocates a fresh page per
+                    // refill; here once per round, outside the per-frame
+                    // locks, bounded by the pool's cap.
+                    if handed_off != 0 {
+                        with_at(idx, |c| c.rx_pool_refill_on(pair_idx, handed_off));
                     }
                     // `virtnet_poll`: one kick of the XDP send queue for the
                     // round's XDP_TX frames.
@@ -6475,6 +6579,147 @@ mod tx_tests {
     kernel_test_in!(
         "drivers/virtio/net-pci",
         smoke_virtio_net_rx_recycle_drops_oversized
+    );
+
+    /// An empty RX pool must cost a frame, never a ring slot: Linux
+    /// decouples consuming a used buffer from refilling the ring
+    /// (`receive_buf` vs. `try_fill_recv`). A take that finds no
+    /// replacement drops the frame and posts the consumed buffer(s)
+    /// straight back — the merged path draining its continuations too
+    /// — so once the pool recovers RX resumes with every descriptor
+    /// still posted. Before the fix the buffer was parked in its slot
+    /// with its descriptor never reposted (single, merged segment 0) or
+    /// freed without a repost (merged continuation): the ring shrank
+    /// by one per empty-pool take until RX died.
+    fn smoke_virtio_net_rx_empty_pool_reposts() -> TestResult {
+        fn snapshot(f: &RxFixture) -> Result<(u16, u16, u16, u16), &'static str> {
+            f.dev.pairs[0]
+                .rx_queue
+                .lock()
+                .as_ref()
+                .map(|q| q.diagnostic_snapshot())
+                .ok_or("no rx queue")
+        }
+        // Fake device: complete the posted avail entries from avail
+        // index `from` on, one used entry per `(len, num_buffers)`,
+        // writing `num_buffers` into the parked buffer's header when
+        // given. Fails if an avail entry names no parked buffer.
+        fn complete(
+            f: &RxFixture,
+            from: u16,
+            seg: &[(u32, Option<u16>)],
+        ) -> Result<(), &'static str> {
+            let layout = VirtqueueLayout::new(QSIZE, f.dev.pairs[0]._rx_q_buf.phys_addr().raw())
+                .ok_or("RX layout")?;
+            let avail = narf_memory::PhysAddr::new(layout.avail_ring).kernel_ptr::<u16>();
+            let used = narf_memory::PhysAddr::new(f.rx_used).kernel_mut_ptr::<u16>();
+            for (i, &(len, nb)) in seg.iter().enumerate() {
+                let slot = usize::from(from.wrapping_add(i as u16) % QSIZE);
+                // SAFETY: the fixture exclusively owns this aligned ring
+                // page; the slot is masked to QSIZE.
+                let head = unsafe { core::ptr::read_volatile(avail.add(2 + slot)) };
+                {
+                    let mut bufs = f.dev.pairs[0].rx_buffers.lock();
+                    let buf = bufs
+                        .get_mut(usize::from(head))
+                        .and_then(Option::as_mut)
+                        .ok_or("posted descriptor has no parked buffer")?;
+                    if let Some(nb) = nb {
+                        buf.as_mut_slice()[10..12].copy_from_slice(&nb.to_le_bytes());
+                    }
+                }
+                // SAFETY: as above.
+                unsafe {
+                    core::ptr::write_volatile(
+                        used.add(2 + slot * 4).cast::<VirtqUsedElem>(),
+                        VirtqUsedElem {
+                            id: u32::from(head),
+                            len,
+                        },
+                    );
+                }
+            }
+            // SAFETY: as above; `used + 1` is the used ring's idx.
+            unsafe {
+                crate::queue::virtio_wmb();
+                core::ptr::write_volatile(used.add(1), from.wrapping_add(seg.len() as u16));
+            }
+            Ok(())
+        }
+        fn case(mrg: bool) -> Result<(), &'static str> {
+            let mut f = RxFixture::new(12, false, 0)?;
+            f.dev.mrg_rxbuf = mrg;
+            let frame_len = (12 + 54) as u32;
+            if mrg {
+                // Turn the fixture's completion into a two-buffer
+                // merged frame: post a continuation and complete both.
+                let buf_b = f.dev.pairs[0]
+                    .rx_pool
+                    .try_acquire()
+                    .ok_or("RX pool starved")?;
+                let head_b = {
+                    let mut g = f.dev.pairs[0].rx_queue.lock();
+                    let q = g.as_mut().ok_or("no rx queue")?;
+                    q.add_buffer(&[VirtqDesc {
+                        addr: buf_b.dma_addr().raw(),
+                        len: (12 + MAX_RX_FRAME_PAYLOAD) as u32,
+                        flags: VIRTQ_DESC_F_WRITE,
+                        next: 0,
+                    }])
+                    .ok_or("RX post failed")?
+                };
+                f.dev.pairs[0].rx_buffers.lock()[usize::from(head_b)] = Some(buf_b);
+                complete(&f, 0, &[(frame_len, Some(2)), (50, None)])?;
+            }
+            // Drain the pool: the next take finds no replacement.
+            let mut held = Vec::new();
+            while let Some(b) = f.dev.pairs[0].rx_pool.try_acquire() {
+                held.push(b);
+            }
+            let (avail0, _, _, free0) = snapshot(&f)?;
+            if f.dev.rx_take_on(0).is_some() {
+                return Err("took a frame with no replacement buffer");
+            }
+            let (avail1, last_used, dev_used, free1) = snapshot(&f)?;
+            let segs: u16 = if mrg { 2 } else { 1 };
+            if last_used != dev_used {
+                return Err("dropped frame's used entries not all consumed");
+            }
+            if avail1 != avail0.wrapping_add(segs) {
+                return Err("consumed buffer(s) not posted back to the ring");
+            }
+            if free1 != free0 {
+                return Err("empty-pool take leaked ring descriptors");
+            }
+            // The device lands the next frame in a reposted buffer; with
+            // the pool restored, RX resumes.
+            complete(&f, dev_used, &[(frame_len, Some(1))])?;
+            for b in held {
+                f.dev.pairs[0].rx_pool.release(b);
+            }
+            let (buf, len) = f.dev.rx_take_on(0).ok_or("RX did not resume")?;
+            if len != frame_len {
+                return Err("resumed frame has the wrong length");
+            }
+            f.dev.rx_buf_release_on(0, buf);
+            let (_, _, _, free2) = snapshot(&f)?;
+            if free2 != free0 {
+                return Err("replacement not posted after recovery");
+            }
+            Ok(())
+        }
+        let run = || -> Result<(), &'static str> {
+            case(false)?;
+            case(true)
+        };
+        match run() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_rx_empty_pool_reposts
     );
 
     /// Per-pair MSI-X, live-device readback (gap 10): on the real
