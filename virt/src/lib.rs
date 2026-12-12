@@ -41,7 +41,10 @@
 //!   (misc 10:232), capability-gated open, ioctl marshalling
 //!   plans, fd-creation rollback, run-area mmap validation.
 //!   The devfs `FileOps` adapter lives in
-//!   `filesystem/src/devfs_kvm.rs`.
+//!   `filesystem/src/devfs_kvm.rs` and installs VM/vCPU fds
+//!   reserve-first (`IoctlContext::reserve_fd` +
+//!   `ReservedFd::install` with `INSTALL_O_RDWR`, #3546), so
+//!   `EMFILE` is reported before dispatch creates anything.
 //! - [`abi`]: ioctl numbers, capability ids and the extended
 //!   UAPI structs. Core types (`kvm_regs`/`kvm_sregs`/
 //!   `kvm_run`/memory-region) are owned by

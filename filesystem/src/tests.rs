@@ -8997,3 +8997,194 @@ kernel_test_in!(
     "filesystem/pinned_walk",
     smoke_pinned_walk_mount_attached_before_covering_root
 );
+
+// Fd-install primitive (`IoctlContext::reserve_fd` +
+// `ReservedFd::install`, the `get_unused_fd_flags`/`fd_install`/
+// `put_unused_fd` trio), exercised in the `KVM_CREATE_VM` shape:
+// reserve first so `EMFILE` precedes creation, create the object,
+// install it `O_RDWR | O_CLOEXEC`. The model context implements only
+// `reserve_fd`, so the one-step `install_file_flags` default
+// composition is what runs. The real table is `userspace/src/fd.rs`;
+// this pins the trait contract a bridge driver codes against.
+fn smoke_ioctl_reserve_fd_create_vm_shape() -> TestResult {
+    use crate::{
+        FileOps, FsError, FsFuture, IoctlContext, ReservedFd, Stat, INSTALL_O_ACCMODE,
+        INSTALL_O_RDWR,
+    };
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    struct VmFile;
+    impl FileOps for VmFile {
+        fn read<'a>(&'a self, _o: u64, _b: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::InvalidData) })
+        }
+        fn write<'a>(&'a self, _o: u64, _b: &'a [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::InvalidData) })
+        }
+        fn stat(&self) -> Stat {
+            Stat {
+                size: 0,
+                blocks: 0,
+                mode: crate::Mode::FILE_RW,
+                mtime_cycles: 0,
+            }
+        }
+        fn anon_name(&self) -> Option<&'static str> {
+            Some("kvm-vm")
+        }
+    }
+
+    #[derive(Default)]
+    struct Table {
+        // (cloexec, status_flags) per installed descriptor.
+        slots: Vec<Option<(bool, u32)>>,
+        reserved: Vec<bool>,
+        limit: usize,
+        created: usize,
+    }
+    struct Model {
+        table: Arc<IrqSafeSpinLock<Table>>,
+    }
+    struct ModelReservation {
+        table: Arc<IrqSafeSpinLock<Table>>,
+        fd: usize,
+        cloexec: bool,
+        active: bool,
+    }
+    impl core::fmt::Debug for ModelReservation {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("ModelReservation")
+                .field("fd", &self.fd)
+                .finish_non_exhaustive()
+        }
+    }
+    impl ReservedFd for ModelReservation {
+        fn fd(&self) -> i32 {
+            self.fd as i32
+        }
+        fn install(
+            mut self: Box<Self>,
+            _file: Arc<dyn FileOps>,
+            status_flags: u32,
+        ) -> Result<i32, FsError> {
+            crate::validate_install_status_flags(status_flags)?;
+            let mut table = self.table.lock();
+            if table.slots.get(self.fd).is_some_and(Option::is_some) {
+                return Err(FsError::TooManyOpenFiles);
+            }
+            while table.slots.len() <= self.fd {
+                table.slots.push(None);
+            }
+            table.slots[self.fd] = Some((self.cloexec, status_flags));
+            table.reserved[self.fd] = false;
+            self.active = false;
+            Ok(self.fd as i32)
+        }
+    }
+    impl Drop for ModelReservation {
+        fn drop(&mut self) {
+            if self.active {
+                self.table.lock().reserved[self.fd] = false;
+            }
+        }
+    }
+    impl IoctlContext for Model {
+        fn read(&self, _: u64, _: &mut [u8]) -> Result<(), FsError> {
+            Err(FsError::BadAddress)
+        }
+        fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+            Err(FsError::BadAddress)
+        }
+        fn nonblocking(&self) -> bool {
+            false
+        }
+        fn reserve_fd(&self, cloexec: bool) -> Result<Box<dyn ReservedFd>, FsError> {
+            let mut table = self.table.lock();
+            let fd = (0..table.limit)
+                .find(|&fd| {
+                    table.slots.get(fd).is_none_or(Option::is_none)
+                        && !table.reserved.get(fd).copied().unwrap_or(false)
+                })
+                .ok_or(FsError::TooManyOpenFiles)?;
+            while table.reserved.len() <= fd {
+                table.reserved.push(false);
+            }
+            table.reserved[fd] = true;
+            Ok(Box::new(ModelReservation {
+                table: self.table.clone(),
+                fd,
+                cloexec,
+                active: true,
+            }))
+        }
+    }
+
+    // stdio occupies 0..=2; the limit leaves exactly one descriptor.
+    let table = Arc::new(IrqSafeSpinLock::new(Table {
+        slots: alloc::vec![Some((false, 0)), Some((false, 0)), Some((false, 0))],
+        reserved: Vec::new(),
+        limit: 4,
+        created: 0,
+    }));
+    let ctx = Model {
+        table: table.clone(),
+    };
+
+    // CREATE_VM shape: reserve, create, install O_RDWR|O_CLOEXEC.
+    let create_vm = |ctx: &Model| -> Result<i32, FsError> {
+        let reservation = ctx.reserve_fd(true)?;
+        ctx.table.lock().created += 1;
+        reservation.install(Arc::new(VmFile), INSTALL_O_RDWR)
+    };
+    if create_vm(&ctx) != Ok(3) {
+        return TestResult::Fail("CREATE_VM shape did not install at lowest free fd 3");
+    }
+    {
+        let table = table.lock();
+        if table.slots[3] != Some((true, INSTALL_O_RDWR)) || table.created != 1 {
+            return TestResult::Fail("installed VM fd lost cloexec/O_RDWR");
+        }
+    }
+    // Table full: EMFILE, and reserve-first means no VM was created
+    // behind the failed ioctl (no orphan to roll back).
+    if create_vm(&ctx) != Err(FsError::TooManyOpenFiles) {
+        return TestResult::Fail("full table was not EMFILE");
+    }
+    if table.lock().created != 1 {
+        return TestResult::Fail("EMFILE created an orphan VM");
+    }
+    // One-step form agrees, and invalid status flags are EINVAL
+    // before any number is consumed: O_PATH and access mode 3.
+    table.lock().limit = 6;
+    if ctx.install_file_flags(Arc::new(VmFile), true, 0o10000000) != Err(FsError::InvalidData)
+        || ctx.install_file_flags(Arc::new(VmFile), true, INSTALL_O_ACCMODE)
+            != Err(FsError::InvalidData)
+    {
+        return TestResult::Fail("invalid install status flags were not EINVAL");
+    }
+    if ctx.install_file_flags(Arc::new(VmFile), false, INSTALL_O_RDWR) != Ok(4) {
+        return TestResult::Fail("install_file_flags did not reuse lowest free fd 4");
+    }
+    // Rollback: a dropped reservation (put_unused_fd) releases its
+    // number for lowest-free reuse.
+    let reservation = match ctx.reserve_fd(true) {
+        Ok(reservation) => reservation,
+        Err(_) => return TestResult::Fail("reserve after install failed"),
+    };
+    if reservation.fd() != 5 {
+        return TestResult::Fail("reservation was not lowest free fd 5");
+    }
+    drop(reservation);
+    match ctx.reserve_fd(true) {
+        Ok(reservation) if reservation.fd() == 5 => {}
+        _ => return TestResult::Fail("put_unused_fd did not release fd 5 for reuse"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/fd-install",
+    smoke_ioctl_reserve_fd_create_vm_shape
+);

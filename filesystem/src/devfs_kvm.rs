@@ -27,13 +27,17 @@
 //! - Ioctl marshalling per `chardev::marshal_plan`: scalar,
 //!   struct copy-in/out, variable-length header-then-entries
 //!   (count capped before allocation), fd-creating, and
-//!   `KVM_RUN`. `KVM_CREATE_VM`/`KVM_CREATE_VCPU` install the
-//!   new anon-inode fd (`kvm-vm`/`kvm-vcpu`) through
-//!   `IoctlContext::install_file` — the primitive the #3552
-//!   census missed, already implemented by the syscall layer
-//!   for dma-buf export — with the modelled rollback: if
-//!   install fails, the just-created VM/vCPU is destroyed, so
-//!   no orphan VM leaks behind a failed ioctl.
+//!   `KVM_RUN`. `KVM_CREATE_VM`/`KVM_CREATE_VCPU` reserve the
+//!   descriptor first (`IoctlContext::reserve_fd`, Linux
+//!   `get_unused_fd_flags`), so a full fd table answers
+//!   `EMFILE` (`FsError::TooManyOpenFiles`) before dispatch
+//!   creates anything; the new anon-inode fd
+//!   (`kvm-vm`/`kvm-vcpu`) is then published at the reserved
+//!   number with `INSTALL_O_RDWR` + `O_CLOEXEC` (Linux
+//!   `anon_inode_getfd`). The modelled rollback covers the
+//!   reserve-to-install window: if install fails, the
+//!   just-created VM/vCPU is destroyed, so no orphan VM
+//!   leaks behind a failed ioctl.
 //! - `read`/`write` refuse with `EINVAL` (Linux defines
 //!   neither on any KVM fd); run-area mmap validation and the
 //!   RW-never-exec `mmap_max_prot` cap follow the model.
@@ -72,7 +76,9 @@ use narf_virt::chardev::{
 };
 use narf_virt::host::{Fd as HostFd, KvmHost};
 
-use crate::{caller_capable, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
+use crate::{
+    caller_capable, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, INSTALL_O_RDWR,
+};
 
 /// Linux `CAP_SYS_ADMIN` (`include/linux/capability.h`), the
 /// D5 access token for opening `/dev/kvm`. See module docs.
@@ -210,6 +216,19 @@ impl KvmFile {
         check_user_ptr(arg, plan).map_err(map_errno)?;
         match plan {
             MarshalPlan::CreatesFd(new_kind) => {
+                // Reserve first (Linux `get_unused_fd_flags`
+                // before `kvm_create_vm`): a full fd table is
+                // EMFILE with nothing created. Dropping the
+                // reservation on any error below is
+                // `put_unused_fd`.
+                let reservation = context.reserve_fd(true)?;
+                let destroy = |host: &IrqSafeSpinLock<Option<KvmHost>>, id: u32| {
+                    with_host(host, |h| match new_kind {
+                        FdKind::Vm => h.destroy_vm(id),
+                        FdKind::Vcpu => h.destroy_vcpu(self.vm, id),
+                        FdKind::System => false,
+                    });
+                };
                 let id = with_host(host, |h| h.dispatch(self.host_fd(), cmd, arg, None))
                     .map_err(map_errno)?;
                 let id = u32::try_from(id).map_err(|_| FsError::InvalidData)?;
@@ -217,21 +236,22 @@ impl KvmFile {
                     FdKind::Vm => KvmFile::vm(id),
                     FdKind::Vcpu => KvmFile::vcpu(self.vm, id),
                     // marshal_plan only creates VM/vCPU fds.
-                    FdKind::System => return Err(FsError::InvalidData),
+                    FdKind::System => {
+                        destroy(host, id);
+                        return Err(FsError::InvalidData);
+                    }
                 };
-                // Linux installs both anon fds O_CLOEXEC.
-                match context.install_file(Arc::new(file), true) {
+                // Linux installs both anon fds O_RDWR|O_CLOEXEC
+                // (`anon_inode_getfd`); cloexec was captured at
+                // reserve time.
+                match reservation.install(Arc::new(file), INSTALL_O_RDWR) {
                     Ok(fd) => u64::try_from(fd).map_err(|_| FsError::InvalidData),
                     Err(error) => {
                         // Rollback contract (#3552): a failed
                         // install destroys the object, so the
                         // VMM's fd limit cannot leak VMs it
                         // can never name.
-                        with_host(host, |h| match new_kind {
-                            FdKind::Vm => h.destroy_vm(id),
-                            FdKind::Vcpu => h.destroy_vcpu(self.vm, id),
-                            FdKind::System => false,
-                        });
+                        destroy(host, id);
                         Err(error)
                     }
                 }
@@ -383,21 +403,66 @@ mod tests {
         MAP_PRIVATE, MAP_SHARED, PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE,
     };
 
-    /// Fake user memory + fd installer for marshalling
+    /// Fake user memory + fd reservation for marshalling
     /// fixtures. `user` is the byte window at `arg` base 0.
+    /// `installed` records `(anon_name, cloexec, status_flags)`
+    /// per published fd.
     struct TestContext {
         user: IrqSafeSpinLock<Vec<u8>>,
+        reserve_fails: bool,
         install_fails: bool,
-        installed: IrqSafeSpinLock<Vec<Option<&'static str>>>,
+        installed: Arc<IrqSafeSpinLock<Vec<(Option<&'static str>, bool, u32)>>>,
     }
 
     impl TestContext {
         fn new(user_len: usize, install_fails: bool) -> Self {
             Self {
                 user: IrqSafeSpinLock::new(alloc::vec![0u8; user_len]),
+                reserve_fails: false,
                 install_fails,
-                installed: IrqSafeSpinLock::new(Vec::new()),
+                installed: Arc::new(IrqSafeSpinLock::new(Vec::new())),
             }
+        }
+
+        fn reserve_fails(user_len: usize) -> Self {
+            Self {
+                reserve_fails: true,
+                ..Self::new(user_len, false)
+            }
+        }
+    }
+
+    struct TestReserved {
+        cloexec: bool,
+        install_fails: bool,
+        installed: Arc<IrqSafeSpinLock<Vec<(Option<&'static str>, bool, u32)>>>,
+    }
+
+    impl core::fmt::Debug for TestReserved {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("TestReserved")
+                .field("cloexec", &self.cloexec)
+                .finish()
+        }
+    }
+
+    impl crate::ReservedFd for TestReserved {
+        fn fd(&self) -> i32 {
+            42
+        }
+
+        fn install(
+            self: Box<Self>,
+            file: Arc<dyn FileOps>,
+            status_flags: u32,
+        ) -> Result<i32, FsError> {
+            if self.install_fails {
+                return Err(FsError::OutOfMemory);
+            }
+            self.installed
+                .lock()
+                .push((file.anon_name(), self.cloexec, status_flags));
+            Ok(42)
         }
     }
 
@@ -426,12 +491,15 @@ mod tests {
             false
         }
 
-        fn install_file(&self, file: Arc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
-            if self.install_fails {
-                return Err(FsError::OutOfMemory);
+        fn reserve_fd(&self, cloexec: bool) -> Result<Box<dyn crate::ReservedFd>, FsError> {
+            if self.reserve_fails {
+                return Err(FsError::TooManyOpenFiles);
             }
-            self.installed.lock().push(file.anon_name());
-            Ok(42)
+            Ok(Box::new(TestReserved {
+                cloexec,
+                install_fails: self.install_fails,
+                installed: Arc::clone(&self.installed),
+            }))
         }
     }
 
@@ -514,7 +582,12 @@ mod tests {
         // CREATE_VM installs a kvm-vm anon fd and returns its
         // number, not the internal VM id.
         assert_eq!(system.dispatch_ioctl(&host, KVM_CREATE_VM, 0, &ctx), Ok(42));
-        assert_eq!(*ctx.installed.lock(), alloc::vec![Some("kvm-vm")]);
+        // Reserve-first install: O_CLOEXEC captured at reserve,
+        // O_RDWR status flags at install (Linux anon-inode fd).
+        assert_eq!(
+            *ctx.installed.lock(),
+            alloc::vec![(Some("kvm-vm"), true, INSTALL_O_RDWR)]
+        );
         // The VM is id 0 in a fresh host; CREATE_VCPU on it
         // installs kvm-vcpu, and RUN is honest ENOSYS with no
         // execution backend wired.
@@ -545,6 +618,25 @@ mod tests {
         );
         // The created VM (id 0) was destroyed: naming it now
         // is the dispatch layer's unknown-VM EINVAL.
+        let ok_ctx = TestContext::new(4096, false);
+        assert_eq!(
+            KvmFile::vm(0).dispatch_ioctl(&host, KVM_CREATE_VCPU, 0, &ok_ctx),
+            Err(FsError::InvalidData)
+        );
+    }
+
+    #[test]
+    fn fd_reserve_failure_is_emfile_and_creates_nothing() {
+        let host = isolated_host();
+        let ctx = TestContext::reserve_fails(4096);
+        // EMFILE is reported before dispatch: no VM exists
+        // afterwards, so naming VM id 0 is unknown-VM EINVAL
+        // and nothing was installed.
+        assert_eq!(
+            KvmFile::system().dispatch_ioctl(&host, KVM_CREATE_VM, 0, &ctx),
+            Err(FsError::TooManyOpenFiles)
+        );
+        assert!(ctx.installed.lock().is_empty());
         let ok_ctx = TestContext::new(4096, false);
         assert_eq!(
             KvmFile::vm(0).dispatch_ioctl(&host, KVM_CREATE_VCPU, 0, &ok_ctx),

@@ -91,6 +91,54 @@ impl narf_filesystem::RemoteMm for GrabbedMm {
     }
 }
 
+/// A descriptor reserved for a driver ioctl
+/// ([`narf_filesystem::IoctlContext::reserve_fd`]): Linux
+/// `get_unused_fd_flags` held across object creation, published by
+/// [`narf_filesystem::ReservedFd::install`] (`fd_install`), released
+/// by dropping (`put_unused_fd`). `cloexec` is captured at reserve
+/// time, as `alloc_fd` records it in the fdtable's close-on-exec
+/// bitmap before the file exists.
+struct ReservedDeviceFd {
+    reservation: fd::FdReservation,
+    cloexec: bool,
+}
+
+impl core::fmt::Debug for ReservedDeviceFd {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReservedDeviceFd")
+            .field("fd", &self.reservation.fd())
+            .field("cloexec", &self.cloexec)
+            .finish()
+    }
+}
+
+impl narf_filesystem::ReservedFd for ReservedDeviceFd {
+    fn fd(&self) -> i32 {
+        self.reservation.fd() as i32
+    }
+
+    fn install(
+        self: Box<Self>,
+        file: Arc<dyn narf_filesystem::FileOps>,
+        status_flags: u32,
+    ) -> Result<i32, narf_filesystem::FsError> {
+        narf_filesystem::validate_install_status_flags(status_flags)?;
+        let flags = if self.cloexec { fd::FD_CLOEXEC } else { 0 };
+        self.reservation
+            .install(fd::FdEntry {
+                ops: file,
+                offset: 0,
+                flags,
+                status_flags,
+            })
+            .map(|n| n as i32)
+            // The reservation was ours and the slot unpublished, so a
+            // refusal here means the table went away under us; there
+            // is no descriptor to report and nothing was installed.
+            .ok_or(narf_filesystem::FsError::TooManyOpenFiles)
+    }
+}
+
 struct DeviceIoctlContext {
     nonblocking: bool,
     /// The descriptor's access mode allows writing (`FMODE_WRITE`).
@@ -233,6 +281,31 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         file: Arc<dyn narf_filesystem::FileOps>,
         cloexec: bool,
     ) -> Result<i32, narf_filesystem::FsError> {
+        self.install_file_flags(file, cloexec, narf_filesystem::INSTALL_O_RDONLY)
+    }
+
+    fn reserve_fd(
+        &self,
+        cloexec: bool,
+    ) -> Result<Box<dyn narf_filesystem::ReservedFd>, narf_filesystem::FsError> {
+        // `get_unused_fd_flags(cloexec ? O_CLOEXEC : 0)`: the number is
+        // secured (lowest free, below RLIMIT_NOFILE) before the driver
+        // creates anything, so EMFILE cannot orphan a created object.
+        let reservation =
+            fd::reserve(current_task_id()).ok_or(narf_filesystem::FsError::TooManyOpenFiles)?;
+        Ok(Box::new(ReservedDeviceFd {
+            reservation,
+            cloexec,
+        }))
+    }
+
+    fn install_file_flags(
+        &self,
+        file: Arc<dyn narf_filesystem::FileOps>,
+        cloexec: bool,
+        status_flags: u32,
+    ) -> Result<i32, narf_filesystem::FsError> {
+        narf_filesystem::validate_install_status_flags(status_flags)?;
         let flags = if cloexec { crate::fd::FD_CLOEXEC } else { 0 };
         crate::fd::install(
             current_task_id(),
@@ -240,11 +313,14 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
                 ops: file,
                 offset: 0,
                 flags,
-                status_flags: 0,
+                status_flags,
             },
         )
         .map(|n| n as i32)
-        .ok_or(narf_filesystem::FsError::OutOfMemory)
+        // `fd::install` is `get_unused_fd_flags` + `fd_install` in one
+        // step; its only failure is a full table. That is EMFILE, as
+        // every fd-creating syscall reports it — not ENOMEM.
+        .ok_or(narf_filesystem::FsError::TooManyOpenFiles)
     }
 
     fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn narf_filesystem::DrmFence>>> {
