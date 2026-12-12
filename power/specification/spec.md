@@ -2937,7 +2937,11 @@ The optional `PowerSource::capacity_level() -> Option<BatteryCapacityLevel>`
 query returns `None` for unsupported sources or failed reads. An SBS pack
 returns Unknown until initialized, then Full if flagged fully charged,
 Critical if fully discharged or asserting its remaining-capacity alarm,
-and Normal otherwise. Capacity level does not change with current direction.
+Low when measured capacity is at or below a nonzero alarm threshold, and
+Normal otherwise. Capacity level does not change with current direction.
+The SBS service snapshot sets the critical status bit only for a
+fully discharged pack: neither crossing the numerical threshold nor an
+alarm notification alone trips the service's critical-warning policy.
 
 #### 3.7.1 Power monitor — the periodic watcher (Refs #750)
 
