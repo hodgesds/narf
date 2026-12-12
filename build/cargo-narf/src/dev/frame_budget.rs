@@ -30,6 +30,46 @@ pub const BUDGET: u64 = 8 * 1024;
 /// another instruction that happen to look like `sub $imm32,%rsp`).
 const MAX_PLAUSIBLE: u64 = 4 << 20;
 
+/// Whether `imm` can be a real `sub $imm,%rsp` prologue adjustment. The
+/// compiler keeps `%rsp` 8-byte aligned at every adjustment (16 in practice),
+/// so an unaligned immediate is bytes of another instruction that happen to
+/// contain the `sub` encoding — e.g. inside a `movabs` immediate or a
+/// displacement. Counting one reported a trivial lock-and-store function
+/// (`ath11k::runtime::Shared::set_rts_threshold`) as a 4,016,159-byte frame:
+/// the odd immediate alone proved the match was not a prologue.
+fn plausible_adjustment(imm: u64) -> bool {
+    imm <= MAX_PLAUSIBLE && imm % 8 == 0
+}
+
+/// Frame bytes in a function's first bytes: the sum of its prologue's
+/// `sub $imm,%rsp` adjustments (the stack-probe sequence for frames past a
+/// page is a run of them). The scan is a byte-pattern match, not a decode,
+/// so matches that cannot be a real adjustment are dropped
+/// ([`plausible_adjustment`]; for the imm8 form, a value with the sign bit
+/// set sign-extends negative — that is an `add`, never a frame allocation).
+fn frame_of(code: &[u8]) -> u64 {
+    let mut frame = 0u64;
+    let mut at = 0;
+    while at + 4 <= code.len() {
+        if code[at..at + 3] == [0x48, 0x81, 0xEC] && at + 7 <= code.len() {
+            let imm = u64::from(u32_at(code, at + 3));
+            if plausible_adjustment(imm) {
+                frame += imm;
+            }
+            at += 7;
+        } else if code[at..at + 3] == [0x48, 0x83, 0xEC] {
+            let imm = u64::from(code[at + 3]);
+            if imm < 0x80 && plausible_adjustment(imm) {
+                frame += imm;
+            }
+            at += 4;
+        } else {
+            at += 1;
+        }
+    }
+    frame
+}
+
 fn u16_at(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes(b[off..off + 2].try_into().unwrap())
 }
@@ -156,22 +196,7 @@ pub fn frames(elf: &Path) -> Result<BTreeMap<String, u64>> {
                 continue;
             }
             let code = &b[code..(code + fsize.min(256)).min(b.len())];
-            let mut frame = 0u64;
-            let mut at = 0;
-            while at + 4 <= code.len() {
-                if code[at..at + 3] == [0x48, 0x81, 0xEC] && at + 7 <= code.len() {
-                    let imm = u64::from(u32_at(code, at + 3));
-                    if imm <= MAX_PLAUSIBLE {
-                        frame += imm;
-                    }
-                    at += 7;
-                } else if code[at..at + 3] == [0x48, 0x83, 0xEC] {
-                    frame += u64::from(code[at + 3]);
-                    at += 4;
-                } else {
-                    at += 1;
-                }
-            }
+            let frame = frame_of(code);
             let entry = out.entry(name).or_insert(0);
             *entry = (*entry).max(frame);
         }
@@ -309,4 +334,46 @@ pub fn check(elf: &Path, list: &Path) -> Result<()> {
         over.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame_of;
+
+    #[test]
+    fn counts_prologue_adjustments() {
+        // push %rbp; mov %rsp,%rbp; sub $0x28,%rsp; sub $0x1000,%rsp (probe)
+        let code = [
+            0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x81, 0xEC, 0x00, 0x10, 0x00,
+            0x00,
+        ];
+        assert_eq!(frame_of(&code), 0x28 + 0x1000);
+    }
+
+    #[test]
+    fn ignores_unaligned_immediate_misdecode() {
+        // Bytes of another instruction containing the `sub $imm32,%rsp`
+        // encoding with an odd immediate (the ath11k set_rts_threshold
+        // false positive: 4,016,159 = 0x3d_481f). No real prologue
+        // adjustment is unaligned, so this counts for nothing; the real
+        // imm8 adjustment after it still counts.
+        let mut code = vec![0x48, 0x81, 0xEC];
+        code.extend_from_slice(&4_016_159u32.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x18]);
+        assert_eq!(frame_of(&code), 0x18);
+    }
+
+    #[test]
+    fn ignores_negative_imm8() {
+        // sub $0x80,%rsp sign-extends to -128: an add, not an allocation.
+        assert_eq!(frame_of(&[0x48, 0x83, 0xEC, 0x80]), 0);
+        assert_eq!(frame_of(&[0x48, 0x83, 0xEC, 0xF8]), 0);
+    }
+
+    #[test]
+    fn ignores_oversized_immediate() {
+        let mut code = vec![0x48, 0x81, 0xEC];
+        code.extend_from_slice(&(8u32 << 20).to_le_bytes());
+        assert_eq!(frame_of(&code), 0);
+    }
 }
