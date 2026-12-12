@@ -592,6 +592,90 @@ pub const ERI_POLL_US: u64 = 100;
 /// ERIAR completion poll count (see [`ERI_POLL_US`]).
 pub const ERI_POLL_COUNT: u64 = 100;
 
+// ── Pre-reset DMA quiesce (RTL8126 / RTL8127) ───────────────────────
+
+/// `MISC` register (r8169_main.c `MISC`).
+pub const REG_MISC: u64 = 0xF0;
+/// `MISC` `RXDV_GATED_EN`: gate the receive data path into the FIFO.
+pub const MISC_RXDV_GATED_EN: u32 = 1 << 19;
+/// `ChipCmd`.
+const REG_CHIP_CMD: u64 = 0x37;
+/// `ChipCmd` `StopReq`.
+const CHIP_CMD_STOP_REQ: u8 = 0x80;
+/// `IntrMask_8125` / `IntrStatus_8125`.
+const REG_IMR_8125: u64 = 0x38;
+const REG_ISR_8125: u64 = 0x3C;
+/// `RxConfig` and its accept bits (`RX_CONFIG_ACCEPT_MASK`).
+const REG_RX_CONFIG: u64 = 0x44;
+const RX_CONFIG_ACCEPT_MASK: u32 = 0x3F;
+/// `MCU` and its `RXTX_EMPTY` (`TX_EMPTY | RX_EMPTY`) bits.
+const REG_MCU: u64 = 0xD3;
+const MCU_RXTX_EMPTY: u8 = 0x30;
+/// `IntrMitigate`, whose bits 0x0103 report the second FIFO pair
+/// empty on the RTL8125 family (`rtl_rxtx_empty_cond_2`).
+const REG_INTR_MITIGATE: u64 = 0xE2;
+const INTR_MITIGATE_RXTX_EMPTY: u16 = 0x0103;
+
+/// The pre-reset half of Linux `rtl8169_cleanup` (r8169_main.c) for
+/// VER_63..LAST, which covers the RTL8126 (VER_70) and RTL8127
+/// (VER_80): mask and ack interrupts (`rtl8169_irq_mask_and_ack`),
+/// stop accepting frames (`rtl_rx_close`), gate RXDV and wait 2 ms
+/// (`rtl_enable_rxdvgate`), request a stop and wait for the TX/RX
+/// FIFOs to drain (`rtl_wait_txrx_fifo_empty`: `StopReq`, then
+/// `MCU` `RXTX_EMPTY` and `IntrMitigate` 0x0103, 42 x 100 us each),
+/// then the further 2 ms `rtl8169_cleanup` sleeps. The caller then
+/// issues the chip reset (`rtl_hw_reset`). As in Linux, FIFOs that
+/// never report empty do not stop the reset. The RXDV gate stays
+/// on until [`open_rxdv_gate`] (Linux `rtl_disable_rxdvgate` in
+/// `rtl_hw_start_8125_common`).
+///
+/// # Safety
+/// The caller owns the register window; the datapath is quiesced.
+pub unsafe fn quiesce_dma_8125b<R: RegFile>(regs: &mut R) {
+    // SAFETY: forwarded contract (every access below).
+    unsafe {
+        regs.write32(REG_IMR_8125, 0);
+        regs.write32(REG_ISR_8125, 0xFFFF_FFFF);
+        // rtl_pci_commit.
+        let _ = regs.read8(REG_CHIP_CMD);
+        let rcr = regs.read32(REG_RX_CONFIG);
+        regs.write32(REG_RX_CONFIG, rcr & !RX_CONFIG_ACCEPT_MASK);
+        let misc = regs.read32(REG_MISC);
+        regs.write32(REG_MISC, misc | MISC_RXDV_GATED_EN);
+    }
+    let _ = wait_us(2000, 1, || false);
+    // SAFETY: as above.
+    unsafe {
+        let cmd = regs.read8(REG_CHIP_CMD);
+        regs.write8(REG_CHIP_CMD, cmd | CHIP_CMD_STOP_REQ);
+    }
+    let r = &*regs;
+    let _ = wait_us(100, 42, || {
+        // SAFETY: as above.
+        let mcu = unsafe { r.read8(REG_MCU) };
+        (mcu & MCU_RXTX_EMPTY) == MCU_RXTX_EMPTY
+    });
+    let _ = wait_us(100, 42, || {
+        // SAFETY: as above.
+        let mitigate = unsafe { r.read16(REG_INTR_MITIGATE) };
+        (mitigate & INTR_MITIGATE_RXTX_EMPTY) == INTR_MITIGATE_RXTX_EMPTY
+    });
+    let _ = wait_us(2000, 1, || false);
+}
+
+/// Linux `rtl_disable_rxdvgate`: reopen the receive data path that
+/// [`quiesce_dma_8125b`] gated, once the rings are reprogrammed.
+///
+/// # Safety
+/// The caller owns the register window.
+pub unsafe fn open_rxdv_gate<R: RegFile>(regs: &mut R) {
+    // SAFETY: forwarded contract.
+    unsafe {
+        let misc = regs.read32(REG_MISC);
+        regs.write32(REG_MISC, misc & !MISC_RXDV_GATED_EN);
+    }
+}
+
 /// Wait up to `count * us` microseconds for `cond` — the window of
 /// Linux's `rtl_loop_wait(tp, c, us, count, high)` (r8169_main.c:893),
 /// through `narf_scheduler::responsive_spin_until` so the sleep

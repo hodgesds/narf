@@ -537,6 +537,10 @@ kernel_test_in!("drivers/net/rtl8126", smoke_rtl8126_tx_stall_detection);
 static FIXTURE_MMIO: AtomicU64 = AtomicU64::new(0);
 static FIXTURE_COMPLETE_TX: AtomicBool = AtomicBool::new(false);
 static FIXTURE_PUMP_REGISTERED: AtomicBool = AtomicBool::new(false);
+/// Whether the fake saw the RXDV gate (MISC 0xF0 bit 19) on when it
+/// completed a CR.RST: Linux `rtl8169_cleanup` gates RXDV and drains
+/// the FIFOs before every chip reset.
+static FIXTURE_RESET_RXDV_GATED: AtomicBool = AtomicBool::new(false);
 
 fn fixture_pump() {
     let base = FIXTURE_MMIO.load(Ordering::Acquire);
@@ -549,6 +553,8 @@ fn fixture_pump() {
     unsafe {
         let cr = core::ptr::read_volatile((base + super::REG_CR) as *const u8);
         if cr & super::CR_RST != 0 {
+            let misc = core::ptr::read_volatile((base + 0xF0) as *const u32);
+            FIXTURE_RESET_RXDV_GATED.store(misc & (1 << 19) != 0, Ordering::Release);
             core::ptr::write_volatile((base + super::REG_CR) as *mut u8, cr & !super::CR_RST);
         }
         if FIXTURE_COMPLETE_TX.load(Ordering::Acquire) {
@@ -602,6 +608,7 @@ impl TxTimeoutFixture {
         unsafe {
             csr.write8(REG_PHYSTAT, PHYSTAT_LINKSTS);
         }
+        FIXTURE_RESET_RXDV_GATED.store(false, Ordering::Release);
         FIXTURE_MMIO.store(csr.virt, Ordering::Release);
         if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
             narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
@@ -760,6 +767,15 @@ fn smoke_rtl8126_tx_timeout_recovery_fixture() -> TestResult {
         if rcr & RX_PAUSE_SLOT_ON == 0 {
             return TestResult::Fail("rtl8126 recovery dropped RX_PAUSE_SLOT_ON from RCR");
         }
+        // The RXDV gate the pre-reset quiesce set is open again.
+        if device.mmio.read32(0xF0) & (1 << 19) != 0 {
+            return TestResult::Fail("rtl8126 recovery left the RXDV gate closed");
+        }
+    }
+    // The chip reset ran only after RX DMA was gated (Linux
+    // `rtl8169_cleanup` before `rtl_hw_reset`).
+    if !FIXTURE_RESET_RXDV_GATED.load(Ordering::Acquire) {
+        return TestResult::Fail("rtl8126 recovery reset the chip with RX DMA ungated");
     }
     if tx_stalled(&device.tx_posted_at.lock(), posted + timeout + 1, timeout) {
         return TestResult::Fail("rtl8126 TX stall survived the recovery");
