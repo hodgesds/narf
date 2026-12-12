@@ -1501,7 +1501,10 @@ impl AddressSpace {
     pub fn mem_size_stats(&self, region: &RegionMetadata) -> MemSizeStats;
     /// `/proc/<pid>/clear_refs`: forget which pages were touched (all,
     /// anonymous, file), which were written (soft-dirty), or the peak RSS.
-    /// Soft-dirty does nothing on aarch64, as on arm64 Linux.
+    /// Soft-dirty does nothing on aarch64, as on arm64 Linux. The pages of a
+    /// device mapping (`VM_PFNMAP`: LOCK_EXEMPT without PINNABLE_RAM) are
+    /// left alone (`clear_refs_test_walk`); soft-dirty makes it SOFT_CLEAN
+    /// like every mapping (`clear_refs_write`).
     pub fn clear_refs(&self, what: ClearRefs);
     /// Non-owning (base, len, perms) records for maps. Copies no backing
     /// vectors and performs no page, refcount, or NUMA walk. Allocation and

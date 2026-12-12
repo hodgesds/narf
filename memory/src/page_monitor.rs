@@ -18,7 +18,9 @@
 
 use alloc::vec::Vec;
 
-use super::{is_device_page, shared_page_dirty, AddressSpace, RegionMetadata, RegionPerms};
+use super::{
+    is_device_mapping, is_device_page, shared_page_dirty, AddressSpace, RegionMetadata, RegionPerms,
+};
 use crate::region_backing::PageMarks;
 use crate::{PhysAddr, VirtAddr};
 
@@ -431,8 +433,13 @@ impl AddressSpace {
         for region in &regions {
             let file = region.perms.contains(RegionPerms::SHARED)
                 || region.perms.contains(RegionPerms::FILE_DEMAND);
-            // `clear_refs_test_walk`: by the kind of mapping.
-            if what == ClearRefs::Anonymous && file || what == ClearRefs::Mapped && !file {
+            // `clear_refs_test_walk`: never the pages of a `VM_PFNMAP` VMA
+            // (whose `VM_SOFTDIRTY` "4" has cleared all the same), then by the
+            // kind of mapping.
+            if is_device_mapping(region.perms)
+                || what == ClearRefs::Anonymous && file
+                || what == ClearRefs::Mapped && !file
+            {
                 continue;
             }
             let end = region.base.as_u64().saturating_add(region.len);
@@ -479,7 +486,8 @@ impl AddressSpace {
         regions.for_each_overlapping(lo, hi, |region| {
             let base = region.base.as_u64();
             let perms = region.perms;
-            if soft_dirty && !perms.contains(RegionPerms::SOFT_CLEAN) {
+            // `VM_PFNMAP` (a mapping that came since the snapshot).
+            if is_device_mapping(perms) || soft_dirty && !perms.contains(RegionPerms::SOFT_CLEAN) {
                 return;
             }
             let first = (lo.saturating_sub(base) / PAGE) as usize;
