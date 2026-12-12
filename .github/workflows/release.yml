@@ -197,7 +197,7 @@ jobs:
       # `build_aarch64_uefi_image` bails on any module composition
       # ("aarch64 UEFI images do not yet carry an initramfs"), so the
       # aarch64 `.ko` set ships via the packages stage + publish
-      # artifact only, all 18 from the standalone step.
+      # artifact only, all 19 from the standalone step.
       - name: Build native EFI image (x86_64)
         run: |
           set -euo pipefail
@@ -285,7 +285,7 @@ jobs:
       # stems, then fail loudly unless the union is exactly the 18
       # expected files. x86_64-only: aarch64 takes no --config
       # (`build_aarch64_uefi_image` bails on any module composition),
-      # so its 18 all come from its standalone step below.
+      # so its 19 all come from its standalone step below.
       - name: Union config-driven .ko files (x86_64)
         run: |
           set -euo pipefail
@@ -369,9 +369,11 @@ jobs:
             target/narf-x86_64.efi
             target/narf-frame-aarch64.efi-elf
             target/narf-uefi-aarch64/narf.efi
-      # The aarch64 step keeps all 18: the aarch64 `image` build
+      # The aarch64 step keeps all 19: the aarch64 `image` build
       # takes no `--config` (`build_aarch64_uefi_image` bails on any
-      # module composition), so its 6 config-key crates must still
+      # module composition), so its 7 config-key crates (the 6 the
+      # x86_64 release config selects as "m", plus igb, a valid "m"
+      # key that configs/release.toml keeps built in) must still
       # come from this standalone step, non-ABI-stamped.
       - name: Build .ko modules (aarch64)
         run: |
@@ -386,6 +388,7 @@ jobs:
             narf-drivers-wireless-rtw \
             narf-drivers-wireless-rtl \
             narf-drivers-net-e1000 \
+            narf-drivers-net-igb \
             narf-drivers-net-igc \
             narf-drivers-net-aqc1xx \
             narf-drivers-net-mlx4 \
@@ -477,8 +480,9 @@ jobs:
           name: release-native-efi
           path: assets
       # The per-arch `.ko` sets built by the kernel job (issue #3126).
-      # Both arches build the same 18 file names (e.g.
-      # `narf_drivers_nvme.ko`), so they must NOT be merged into one
+      # Both arches build the same file names (e.g.
+      # `narf_drivers_nvme.ko`; aarch64 also builds igb, which the
+      # x86_64 release config keeps built in), so they must NOT be merged into one
       # directory: the second download would silently overwrite the
       # first and only one arch would ship. Download each set into its
       # own directory, then stage it into assets/ as flat
@@ -498,8 +502,12 @@ jobs:
           shopt -s nullglob
           for arch in x86_64 aarch64; do
             files=(release-modules/"$arch"/*.ko)
-            [[ ${#files[@]} -eq 18 ]] || {
-              echo "expected 18 .ko files in release-modules-$arch, found ${#files[@]}" >&2
+            case "$arch" in
+              x86_64) want=18 ;;
+              aarch64) want=19 ;;
+            esac
+            [[ ${#files[@]} -eq $want ]] || {
+              echo "expected $want .ko files in release-modules-$arch, found ${#files[@]}" >&2
               exit 1
             }
             for f in "${files[@]}"; do
@@ -513,8 +521,8 @@ jobs:
             done
           done
           staged=(assets/*.ko)
-          [[ ${#staged[@]} -eq 36 ]] || {
-            echo "expected 36 staged .ko assets (18 per arch), found ${#staged[@]}" >&2
+          [[ ${#staged[@]} -eq 37 ]] || {
+            echo "expected 37 staged .ko assets (18 x86_64 + 19 aarch64), found ${#staged[@]}" >&2
             exit 1
           }
       - name: Write consolidated package checksums

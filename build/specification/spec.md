@@ -102,8 +102,8 @@ kernel IPC. CI checks both native-ring feature configurations.
   in: the same invocation runs `build-module` for the driver's
   module crate, stamped with the ABI of the kernel being built,
   stages the `.ko` in the composition's module set, and autoloads
-  it via the embedded `modules_load=` (design §5.6). Only six
-  keys accept `"m"` — net `aqc1xx`, `e1000`, `igc`, `mlx4`,
+  it via the embedded `modules_load=` (design §5.6). Only seven
+  keys accept `"m"` — net `aqc1xx`, `e1000`, `igb`, `igc`, `mlx4`,
   `realtek`, and storage `nvme`; `"m"` on any other net/storage
   key is a hard error naming the driver, because its module crate
   has no real datapath. `auto` is reserved for the lane-5
