@@ -638,8 +638,8 @@ kernel_test_in!("event_bus", e2e_audit_subscribe_rejects_non_kernel);
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum MirrorNotifyKind {
-    BatteryInfo = 0x81,
-    PowerSource = 0x80,
+    InfoChange = 0x81,
+    StatusChange = 0x80,
 }
 
 /// Mirror of `bus::acpi_notify::NotifyEvent`.
@@ -677,11 +677,11 @@ fn e2e_acpi_notify_migrated_shape() -> TestResult {
     // Publish two events — mirrors what dispatch_notify() does.
     let ev1 = MirrorNotifyEvent {
         acpi_handle: 0xABCD_0001,
-        kind: MirrorNotifyKind::BatteryInfo,
+        kind: MirrorNotifyKind::InfoChange,
     };
     let ev2 = MirrorNotifyEvent {
         acpi_handle: 0xABCD_0002,
-        kind: MirrorNotifyKind::PowerSource,
+        kind: MirrorNotifyKind::StatusChange,
     };
     if publisher.publish(ev1).is_err() {
         return TestResult::Fail("publish ev1 failed");
