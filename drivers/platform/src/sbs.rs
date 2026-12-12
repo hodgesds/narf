@@ -166,6 +166,10 @@ pub const SELECTOR_USE_NEXT_SHIFT: u32 = 12;
 pub mod battery_mode {
     /// The battery contains an internal charge controller.
     pub const INTERNAL_CHARGE_CONTROLLER: u16 = 1 << 0;
+    /// CONDITION_FLAG: the pack requests a conditioning
+    /// (calibration) cycle. Linux `sbs_bat_needs_calibration`
+    /// reports it as `POWER_SUPPLY_HEALTH_CALIBRATION_REQUIRED`.
+    pub const CONDITION_FLAG: u16 = 1 << 7;
     /// The internal charge controller is enabled.
     pub const CHARGE_CONTROLLER_ENABLED: u16 = 1 << 8;
     /// This is the primary battery in a multi-battery system.
