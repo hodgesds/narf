@@ -40,7 +40,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::task::{Poll, Waker};
 use narf_drivers::{Driver, DriverEnv, DriverFuture};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -457,21 +457,60 @@ static SUBSCRIBERS: IrqSafeSpinLock<Vec<PlatformSubscriber>> = IrqSafeSpinLock::
 /// SCI dispatch counters. Useful for tests + diagnostics.
 static SCI_FIRES: AtomicU64 = AtomicU64::new(0);
 static EC_QUERIES: AtomicU64 = AtomicU64::new(0);
-/// Drain passes that hit [`EC_EVENTS_PER_PASS`] while the EC still
-/// reported `SCI_EVT` and were re-armed for another pass.
+/// Drain passes that stopped while the EC still reported `SCI_EVT`
+/// and were re-armed for another pass.
 static EC_DRAIN_REARMS: AtomicU64 = AtomicU64::new(0);
 /// `EC_QUERY` transactions that timed out (IBF/OBF never settled).
 static EC_QUERY_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+/// Drain passes the storm guard gave up on with `SCI_EVT` still set:
+/// events the EC had queued that this pass could not fetch.
+static EC_EVENTS_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Times the periodic resync found `SCI_EVT` set with no drain queued
+/// and queued one.
+static EC_RESYNCS: AtomicU64 = AtomicU64::new(0);
+/// Consecutive drain passes that ended with `SCI_EVT` still set but
+/// fetched no event (query timeout or query byte 0). Reset by any pass
+/// that makes progress or finds `SCI_EVT` clear.
+static EC_STALLED_PASSES: AtomicU32 = AtomicU32::new(0);
 
 /// Events processed per drain pass before yielding back to the
-/// executor; a pass that fills this while `SCI_EVT` is still set
-/// re-arms itself rather than relying on another SCI.
+/// executor. Whenever a pass stops — at this bound, on query byte 0 or
+/// on a timeout — `SCI_EVT` is re-checked and the pass re-armed if
+/// events remain, rather than relying on another SCI.
 const EC_EVENTS_PER_PASS: usize = 16;
 
-/// Times a drain pass was cut off at the per-pass bound with events
-/// still pending, and re-armed (diagnostics).
+/// Consecutive no-progress re-arms allowed before the storm guard stops
+/// re-arming and leaves the EC to the slow periodic resync. Same value
+/// as Linux's `ec_storm_threshold` (drivers/acpi/ec.c), which masks the
+/// EC GPE and falls back to polling once it is exceeded.
+const EC_STORM_THRESHOLD: u32 = 8;
+
+/// Period of the `SCI_EVT` resync poll: an event whose SCI was lost
+/// (the GPE latch was W1C-cleared, or the storm guard gave up) is
+/// picked up within this long.
+const EC_RESYNC_MS: u64 = 1000;
+
+/// While the storm guard is tripped the resync re-arms only every this
+/// many periods, so a wedged EC costs one bounded query pass per
+/// `EC_RESYNC_MS * EC_STORM_RESYNC_PERIODS`, not one per second.
+const EC_STORM_RESYNC_PERIODS: u32 = 16;
+
+/// Times a drain pass stopped with events still pending and was
+/// re-armed (diagnostics).
 pub fn ec_drain_rearms() -> u64 {
     EC_DRAIN_REARMS.load(Ordering::Acquire)
+}
+
+/// Drain passes the storm guard abandoned with `SCI_EVT` still set
+/// (diagnostics). Each one left at least one queued EC event unfetched
+/// until the periodic resync retries it.
+pub fn ec_events_dropped() -> u64 {
+    EC_EVENTS_DROPPED.load(Ordering::Acquire)
+}
+
+/// Drains the periodic `SCI_EVT` resync queued (diagnostics).
+pub fn ec_resyncs() -> u64 {
+    EC_RESYNCS.load(Ordering::Acquire)
 }
 
 /// `EC_QUERY` timeouts seen so far (diagnostics). A timeout means an
@@ -719,22 +758,21 @@ fn handle_ec_gpe(gpe_num: u32) {
     // them between SCI deliveries (e.g. user mashes Fn-volume).
     // Each pass is bounded at `EC_EVENTS_PER_PASS`. The ISR has
     // already W1C-cleared the GPE status bit, so no further SCI
-    // arrives for events still queued: a pass that fills its bound
-    // while the EC still reports `SCI_EVT` re-arms itself instead of
-    // leaving them stranded (Linux loops while events remain,
-    // `acpi_ec_event_processor`, drivers/acpi/ec.c).
+    // arrives for events still queued: whenever a pass stops — at the
+    // bound, on query byte 0 or on a timeout — `SCI_EVT` is re-checked
+    // and the pass re-armed while events remain (Linux loops while
+    // events remain and re-examines `SCI_EVT` once they run out,
+    // `acpi_ec_event_handler` / `advance_transaction`,
+    // drivers/acpi/ec.c). See `resync_after_pass` for the storm guard.
     //
     // Runs from `sci_drain_task` (task context, never the SCI ISR), so
     // it is safe — and the point of `probed_ec` — that the up-to-200 ms
     // IBF/OBF waits inside `query` happen with interrupts enabled and
     // no `GLOBAL_EC` lock held.
     let ec_node = narf_aml::find_device_by_hid("PNP0C09");
-    for processed in 0..=EC_EVENTS_PER_PASS {
-        if processed == EC_EVENTS_PER_PASS {
-            rearm_if_sci_pending(gpe_num);
-            break;
-        }
-        let Some(ec) = probed_ec() else { break };
+    let mut processed = 0;
+    while processed < EC_EVENTS_PER_PASS {
+        let Some(ec) = probed_ec() else { return };
         let query = match ec.query() {
             Some(q) if q != 0 => q,
             Some(_) => break,
@@ -743,6 +781,7 @@ fn handle_ec_gpe(gpe_num: u32) {
                 break;
             }
         };
+        processed += 1;
         EC_QUERIES.fetch_add(1, Ordering::Release);
         notify(PlatformEvent::EcQuery(query));
 
@@ -760,20 +799,119 @@ fn handle_ec_gpe(gpe_num: u32) {
             let _ = narf_aml::eval::evaluate_method(&path, &[]);
         }
     }
+    resync_after_pass(gpe_num, processed);
 }
 
-/// After a full drain pass: if the EC still asserts `SCI_EVT`, mark the
-/// EC's GPE pending again and wake the drain task for another pass.
-fn rearm_if_sci_pending(gpe_num: u32) {
+/// What to do once a drain pass has stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassVerdict {
+    /// `SCI_EVT` is clear: nothing left queued.
+    Idle,
+    /// Events remain: queue another pass now.
+    Rearm,
+    /// Events remain but the last `EC_STORM_THRESHOLD` re-arms fetched
+    /// nothing: stop re-arming, count the drop, and leave the EC to the
+    /// periodic resync.
+    Drop,
+}
+
+/// The storm guard. `stalled` is the count of consecutive no-progress
+/// passes so far, `processed` the events this pass fetched, `sci_evt`
+/// the EC's `SCI_EVT` after the pass. Returns the new `stalled` count
+/// and the verdict. A pass that fetched events always re-arms while
+/// `SCI_EVT` is set (Linux keeps processing while events remain); only
+/// passes that fetch nothing — a timing-out or wedged EC whose
+/// `SCI_EVT` never clears — are bounded, so they cannot spin the drain
+/// task forever.
+fn pass_verdict(stalled: u32, processed: usize, sci_evt: bool) -> (u32, PassVerdict) {
+    if !sci_evt {
+        return (0, PassVerdict::Idle);
+    }
+    if processed > 0 {
+        return (0, PassVerdict::Rearm);
+    }
+    let stalled = stalled.saturating_add(1);
+    if stalled <= EC_STORM_THRESHOLD {
+        (stalled, PassVerdict::Rearm)
+    } else {
+        (stalled, PassVerdict::Drop)
+    }
+}
+
+/// After a drain pass: re-check the EC's `SCI_EVT` and, if events are
+/// still queued, mark the EC's GPE pending again so the drain task runs
+/// another pass — subject to the storm guard ([`pass_verdict`]).
+fn resync_after_pass(gpe_num: u32, processed: usize) {
     let Some(ec) = probed_ec() else { return };
-    if !ec.sci_pending() || gpe_num >= 128 {
+    let sci_evt = ec.sci_pending();
+    let (stalled, verdict) = pass_verdict(
+        EC_STALLED_PASSES.load(Ordering::Acquire),
+        processed,
+        sci_evt,
+    );
+    EC_STALLED_PASSES.store(stalled, Ordering::Release);
+    match verdict {
+        PassVerdict::Idle => {}
+        PassVerdict::Rearm => {
+            EC_DRAIN_REARMS.fetch_add(1, Ordering::Release);
+            queue_ec_gpe(gpe_num);
+        }
+        PassVerdict::Drop => {
+            EC_EVENTS_DROPPED.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+/// Mark `gpe_num` pending for `sci_drain_task` and wake it, as the SCI
+/// ISR would.
+fn queue_ec_gpe(gpe_num: u32) {
+    if gpe_num >= 128 {
         return;
     }
-    EC_DRAIN_REARMS.fetch_add(1, Ordering::Release);
     PENDING_GPES[(gpe_num / 64) as usize].fetch_or(1 << (gpe_num % 64), Ordering::Release);
     let w = SCI_DRAIN_WAKER.lock().clone();
     if let Some(w) = w {
         w.wake_by_ref();
+    }
+}
+
+/// True when `gpe_num` is already queued for `sci_drain_task`.
+fn ec_gpe_queued(gpe_num: u32) -> bool {
+    gpe_num < 128
+        && PENDING_GPES[(gpe_num / 64) as usize].load(Ordering::Acquire) & (1 << (gpe_num % 64))
+            != 0
+}
+
+/// Whether resync period number `period` should look at `SCI_EVT`: every
+/// period normally, every `EC_STORM_RESYNC_PERIODS`-th while the storm
+/// guard is tripped (`stalled` past `EC_STORM_THRESHOLD`).
+fn resync_due(period: u32, stalled: u32) -> bool {
+    stalled <= EC_STORM_THRESHOLD || period % EC_STORM_RESYNC_PERIODS == 0
+}
+
+/// Periodic `SCI_EVT` resync for the EC on `gpe_num`. The EC's GPE is
+/// W1C-cleared in the ISR, so an event queued while no SCI is delivered
+/// (a lost edge, a query that timed out, a storm the guard gave up on)
+/// would otherwise sit in the EC until some unrelated SCI. Like Linux's
+/// polling fallback for a misbehaving EC GPE, this re-reads the status
+/// register and queues a drain whenever `SCI_EVT` is set and none is
+/// queued. Spawned once by `init_sci` when the EC has a GPE.
+async fn ec_resync_task(gpe_num: u32) {
+    let mut period: u32 = 0;
+    loop {
+        narf_time::sleep_ms(EC_RESYNC_MS).await;
+        period = period.wrapping_add(1);
+        if !resync_due(period, EC_STALLED_PASSES.load(Ordering::Acquire)) {
+            continue;
+        }
+        if ec_gpe_queued(gpe_num) {
+            continue;
+        }
+        let Some(ec) = probed_ec() else { continue };
+        if ec.sci_pending() {
+            EC_RESYNCS.fetch_add(1, Ordering::Release);
+            queue_ec_gpe(gpe_num);
+        }
     }
 }
 
@@ -1034,6 +1172,9 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         // AML evaluation, notify() calls, and format! happen here in
         // task context (AllocContext::Sleepable is valid).
         narf_scheduler::spawn(sci_drain_task());
+        if let Some(b) = ec_gpe_bit {
+            narf_scheduler::spawn(ec_resync_task(b as u32));
+        }
         crate::acpi_interrupts::publish();
     }
 }
@@ -1069,6 +1210,82 @@ mod region_connection_tests {
         TestResult::Pass
     }
     kernel_test_in!("platform/ec", smoke_ec_reg_connection_scope);
+}
+
+#[cfg(feature = "kernel-test")]
+mod drain_resync_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// #2765: a drain pass that stops with `SCI_EVT` still set re-arms
+    /// whatever stopped it — the per-pass bound, query byte 0 or a
+    /// timeout — not only at the bound, and a pass that finds `SCI_EVT`
+    /// clear goes idle and resets the storm count.
+    fn smoke_ec_drain_rearms_whenever_sci_evt_remains() -> TestResult {
+        if pass_verdict(0, EC_EVENTS_PER_PASS, true) != (0, PassVerdict::Rearm) {
+            return TestResult::Fail("a full pass with SCI_EVT set must re-arm");
+        }
+        if pass_verdict(0, 3, true) != (0, PassVerdict::Rearm) {
+            return TestResult::Fail("a short pass with SCI_EVT set must re-arm");
+        }
+        if pass_verdict(0, 0, true) != (1, PassVerdict::Rearm) {
+            return TestResult::Fail("a timed-out pass with SCI_EVT set must re-arm");
+        }
+        if pass_verdict(5, 0, false) != (0, PassVerdict::Idle)
+            || pass_verdict(0, EC_EVENTS_PER_PASS, false) != (0, PassVerdict::Idle)
+        {
+            return TestResult::Fail("SCI_EVT clear must end the drain and reset the guard");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "platform/ec",
+        smoke_ec_drain_rearms_whenever_sci_evt_remains
+    );
+
+    /// #2765: a stuck `SCI_EVT` with no event fetched re-arms
+    /// `EC_STORM_THRESHOLD` times (Linux `ec_storm_threshold`), then
+    /// the guard drops; any pass that fetches an event resets it.
+    fn smoke_ec_drain_storm_guard() -> TestResult {
+        let mut stalled = 0;
+        for _ in 0..EC_STORM_THRESHOLD {
+            let (next, verdict) = pass_verdict(stalled, 0, true);
+            if verdict != PassVerdict::Rearm {
+                return TestResult::Fail("storm guard tripped before the threshold");
+            }
+            stalled = next;
+        }
+        let (next, verdict) = pass_verdict(stalled, 0, true);
+        if verdict != PassVerdict::Drop || next != EC_STORM_THRESHOLD + 1 {
+            return TestResult::Fail("storm guard must drop past the threshold");
+        }
+        if pass_verdict(next, 1, true) != (0, PassVerdict::Rearm) {
+            return TestResult::Fail("progress must reset the storm guard");
+        }
+        if pass_verdict(u32::MAX, 0, true) != (u32::MAX, PassVerdict::Drop) {
+            return TestResult::Fail("stall count must saturate");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("platform/ec", smoke_ec_drain_storm_guard);
+
+    /// #2765: the periodic resync looks at `SCI_EVT` every period, and
+    /// only every `EC_STORM_RESYNC_PERIODS`-th while the guard is
+    /// tripped, so a wedged EC is not queried every second.
+    fn smoke_ec_periodic_resync() -> TestResult {
+        if !(1..=EC_STORM_RESYNC_PERIODS * 2).all(|p| resync_due(p, EC_STORM_THRESHOLD)) {
+            return TestResult::Fail("resync must run every period while not tripped");
+        }
+        let tripped = EC_STORM_THRESHOLD + 1;
+        let due = (1..=EC_STORM_RESYNC_PERIODS * 2)
+            .filter(|&p| resync_due(p, tripped))
+            .count();
+        if due != 2 || !resync_due(EC_STORM_RESYNC_PERIODS, tripped) {
+            return TestResult::Fail("a tripped guard must back the resync off");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("platform/ec", smoke_ec_periodic_resync);
 }
 
 #[cfg(feature = "kernel-test")]
