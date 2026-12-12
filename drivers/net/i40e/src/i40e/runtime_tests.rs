@@ -89,8 +89,10 @@ impl Firmware {
             let buf = core::slice::from_raw_parts_mut(self.buffers[slot], AQ_BUF_BYTES);
             match d.opcode {
                 0x0001 => {
-                    d.params[9] = 6;
-                    d.params[13] = 1;
+                    // i40e_aqc_get_version: le16 fw_major at 8,
+                    // api_major at 12, api_minor at 14.
+                    d.params[8] = 6;
+                    d.params[12] = 1;
                     d.params[14] = 15;
                 }
                 0x0107 => {
