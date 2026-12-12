@@ -41,6 +41,8 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use narf_input::evdev::key::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+
+use crate::rmi4_platform::RmiDevicePlatformData;
 use narf_input::{
     evdev::{dispatch_pointer_to_node, key, DeviceNode, MtContactUpdate, MtEvdevState},
     mt::{MT_TOOL_FINGER, TRKID_MAX},
@@ -2104,6 +2106,11 @@ pub struct Rmi4DeviceProbe {
     /// function, and the functions NARF knows total under a
     /// dozen sources).
     pub interrupt_map: Vec<(u8, u32)>,
+    /// Per-model / per-platform configuration (issue #2780):
+    /// Linux `rmi_device_platform_data`, filled from DT/ACPI
+    /// properties where a transport has a firmware node, else
+    /// the laptop default. See `crate::rmi4_platform`.
+    pub platform: RmiDevicePlatformData,
 }
 
 impl Rmi4DeviceProbe {
@@ -2216,7 +2223,30 @@ impl Rmi4DeviceProbe {
     /// sensor reports absolute — the pumps keep the absolute
     /// parse for all of those, as before.
     pub fn f11_report_rel(&self) -> bool {
-        self.f11_sensor.map(|s| s.report_rel()).unwrap_or(false)
+        // `syna,disable-report-mask` BIT(0) forces absolute
+        // reporting off (Linux `rmi_f11_initialize`); a sensor
+        // with relative reporting then reports relative.
+        self.f11_sensor
+            .map(|s| s.has_rel && (!s.has_abs || !self.platform.sensor.report_abs_allowed()))
+            .unwrap_or(false)
+    }
+
+    /// Apply the platform `axis_align` to one raw contact
+    /// (Linux `rmi_2d_sensor_abs_process`, issue #2780). With
+    /// the laptop default this is exactly the old
+    /// [`flip_y_axis`] against the sensor maximum (#2789).
+    pub fn align_contact(&self, x: i32, y: i32) -> (i32, i32) {
+        let (max_x, max_y) = self.sensor_axis_maxima();
+        self.platform
+            .sensor
+            .axis_align
+            .apply(x, y, max_x as i32, max_y as i32)
+    }
+
+    /// Reset wait for this device: `syna,reset-delay-ms` when
+    /// the firmware set it, else [`RMI_DEFAULT_RESET_DELAY_MS`].
+    pub fn reset_delay_ms(&self) -> u64 {
+        self.platform.reset_delay_or(RMI_DEFAULT_RESET_DELAY_MS)
     }
 
     /// Maximum F$12 objects the sensor reports (same
@@ -2267,11 +2297,16 @@ impl Rmi4DeviceProbe {
     /// Axis ranges the shared pump normalises contacts against.
     pub fn sensor_bounds(&self) -> Rmi4PumpBounds {
         let (max_x, max_y) = self.sensor_axis_maxima();
+        let (x_min, x_max, y_min, y_max) = self
+            .platform
+            .sensor
+            .axis_align
+            .bounds(max_x as i32, max_y as i32);
         Rmi4PumpBounds {
-            x_min: 0,
-            x_max: max_x as i32,
-            y_min: 0,
-            y_max: max_y as i32,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
         }
     }
 }
@@ -2322,6 +2357,16 @@ pub fn build_interrupt_map(table: &[PdtEntry]) -> Vec<(u8, u32)> {
 /// mode is flagged on the probe, not failed — Linux warns and
 /// continues (`rmi_driver.c:1092`).
 pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe, TransportError> {
+    probe_device_with_platform(transport, RmiDevicePlatformData::laptop_default())
+}
+
+/// [`probe_device`] with explicit platform data — the entry a
+/// transport with a firmware node uses after
+/// `RmiDevicePlatformData::from_properties` (issue #2780).
+pub fn probe_device_with_platform(
+    transport: &mut dyn Rmi4Transport,
+    platform: RmiDevicePlatformData,
+) -> Result<Rmi4DeviceProbe, TransportError> {
     let scan = scan_pdt(transport)?;
     let table = scan.table;
     let f01 = find_function(&table, F01_DEVICE_CONTROL)
@@ -2429,6 +2474,7 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
         f11_sensor,
         f12_sensor,
         interrupt_map,
+        platform,
     })
 }
 

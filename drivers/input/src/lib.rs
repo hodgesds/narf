@@ -43,6 +43,7 @@ pub mod psmouse;
 #[cfg(target_arch = "x86_64")]
 pub mod psmouse_quirks;
 pub mod rmi4_core;
+pub mod rmi4_platform;
 pub mod smbus_rmi;
 pub mod smbus_rmi_attn;
 pub mod wacom;

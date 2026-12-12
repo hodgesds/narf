@@ -9035,6 +9035,7 @@ fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
         f11_sensor: None,
         f12_sensor: None,
         interrupt_map: map,
+        platform: Default::default(),
     };
     if probe.irq_source_count() != 11 {
         return TestResult::Fail("irq_source_count must be 11");
@@ -26966,3 +26967,177 @@ fn smoke_synaptics_cr48_agm_takes_full_mt() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input", smoke_synaptics_cr48_agm_takes_full_mt);
+
+// ── RMI4 platform data from DT/ACPI properties (#2780) ──────
+
+fn smoke_rmi4_platform_absent_properties_keep_laptop_default() -> TestResult {
+    use crate::rmi4_platform::{NoProperties, RmiDevicePlatformData};
+    let base = RmiDevicePlatformData::laptop_default();
+    // No firmware node at all (the ACPI laptop case today):
+    // absent properties keep the base, flip_y included.
+    match RmiDevicePlatformData::from_properties(&NoProperties, &NoProperties, &NoProperties, base)
+    {
+        Ok(cfg) if cfg == base && cfg.sensor.axis_align.flip_y => {}
+        _ => return TestResult::Fail("absent properties must keep the laptop default"),
+    }
+    // Empty tables are the same absent case.
+    let empty: &[(&str, crate::rmi4_platform::RmiProperty)] = &[];
+    match RmiDevicePlatformData::from_single_source(&empty, base) {
+        Ok(cfg) if cfg == base => TestResult::Pass,
+        _ => TestResult::Fail("empty property table must keep the base"),
+    }
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_platform_absent_properties_keep_laptop_default
+);
+
+fn smoke_rmi4_platform_present_properties_drive_config() -> TestResult {
+    use crate::rmi4_platform::{RmiDevicePlatformData, RmiProperty, RmiSensorType};
+    // DT shape: device node, F$01 child, F$12 child.
+    let device: &[(&str, RmiProperty)] = &[
+        ("syna,reset-delay-ms", RmiProperty::U32(250)),
+        ("syna,startup-delay-ms", RmiProperty::U32(100)),
+    ];
+    let f01: &[(&str, RmiProperty)] = &[
+        ("syna,nosleep-mode", RmiProperty::U32(2)),
+        ("syna,doze-interval-ms", RmiProperty::U32(30)),
+    ];
+    let sensor: &[(&str, RmiProperty)] = &[
+        ("touchscreen-inverted-x", RmiProperty::Bool(true)),
+        ("touchscreen-swapped-x-y", RmiProperty::Bool(true)),
+        ("syna,clip-x-low", RmiProperty::U32(10)),
+        ("syna,clip-x-high", RmiProperty::U32(900)),
+        ("syna,offset-y", RmiProperty::U32(5)),
+        ("syna,sensor-type", RmiProperty::U32(2)),
+        ("touchscreen-x-mm", RmiProperty::U32(100)),
+        ("touchscreen-y-mm", RmiProperty::U32(60)),
+        ("syna,disable-report-mask", RmiProperty::U32(1)),
+        ("syna,rezero-wait-ms", RmiProperty::U32(40)),
+    ];
+    let cfg = match RmiDevicePlatformData::from_properties(
+        &device,
+        &f01,
+        &sensor,
+        RmiDevicePlatformData::laptop_default(),
+    ) {
+        Ok(cfg) => cfg,
+        Err(_) => return TestResult::Fail("valid property set must parse"),
+    };
+    let a = cfg.sensor.axis_align;
+    if cfg.reset_delay_ms != Some(250)
+        || cfg.reset_delay_or(100) != 250
+        || cfg.startup_delay_ms != Some(100)
+        || cfg.f01.nosleep_mode != Some(2)
+        || cfg.f01.doze_interval_ms != Some(30)
+        || !a.flip_x
+        || !a.flip_y
+        || !a.swap_axes
+        || a.clip_x_low != 10
+        || a.clip_x_high != 900
+        || a.offset_y != 5
+        || cfg.sensor.sensor_type != RmiSensorType::Touchpad
+        || cfg.sensor.rezero_wait_ms != Some(40)
+        || cfg.sensor.report_abs_allowed()
+    {
+        return TestResult::Fail("present properties must drive the config");
+    }
+    // Resolution: 2000 units / 100 mm = 20, 1200 / 60 = 20.
+    if cfg.sensor.resolution(2000, 1200) != (Some(20), Some(20)) {
+        return TestResult::Fail("x_mm/y_mm must yield units-per-mm resolution");
+    }
+    // Axis order (Linux abs_process): flip x (1000-100=900),
+    // flip y (500-50=450), swap -> (450, 900), clip x to
+    // [10, 900], offset y +5 -> (450, 905).
+    if a.apply(100, 50, 1000, 500) != (450, 905) {
+        return TestResult::Fail("axis_align must apply flip/swap/clip/offset in Linux order");
+    }
+    // Bounds: swapped maxima, clip window, offset shift.
+    if a.bounds(1000, 500) != (10, 900, 5, 1005) {
+        return TestResult::Fail("axis_align bounds must follow clip/swap/offset");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_platform_present_properties_drive_config
+);
+
+fn smoke_rmi4_platform_malformed_properties_rejected() -> TestResult {
+    use crate::rmi4_platform::{RmiDevicePlatformData, RmiPlatformError, RmiProperty};
+    let base = RmiDevicePlatformData::laptop_default();
+    let cases: &[(&[(&str, RmiProperty)], RmiPlatformError)] = &[
+        // Undecodable value.
+        (
+            &[("syna,clip-x-low", RmiProperty::Malformed)],
+            RmiPlatformError::Malformed("syna,clip-x-low"),
+        ),
+        // Boolean shape where a u32 is required.
+        (
+            &[("syna,rezero-wait-ms", RmiProperty::Bool(true))],
+            RmiPlatformError::Malformed("syna,rezero-wait-ms"),
+        ),
+        // Binding enum violations.
+        (
+            &[("syna,sensor-type", RmiProperty::U32(3))],
+            RmiPlatformError::InvalidValue("syna,sensor-type"),
+        ),
+        (
+            &[("syna,nosleep-mode", RmiProperty::U32(9))],
+            RmiPlatformError::InvalidValue("syna,nosleep-mode"),
+        ),
+        // Past the signed platform-data field: invalid, not wrapped.
+        (
+            &[("syna,offset-x", RmiProperty::U32(u32::MAX))],
+            RmiPlatformError::InvalidValue("syna,offset-x"),
+        ),
+    ];
+    for (table, want) in cases {
+        match RmiDevicePlatformData::from_single_source(table, base) {
+            Err(e) if e == *want => {}
+            _ => return TestResult::Fail("malformed property must reject the set"),
+        }
+    }
+    // ACPI `_DSD` integer boolean: 1 sets, 0 clears the base flip_y.
+    let on: &[(&str, RmiProperty)] = &[("touchscreen-inverted-y", RmiProperty::U32(1))];
+    let off: &[(&str, RmiProperty)] = &[("touchscreen-inverted-y", RmiProperty::U32(0))];
+    match (
+        RmiDevicePlatformData::from_single_source(&on, base),
+        RmiDevicePlatformData::from_single_source(&off, base),
+    ) {
+        (Ok(a), Ok(b)) if a.sensor.axis_align.flip_y && !b.sensor.axis_align.flip_y => {
+            TestResult::Pass
+        }
+        _ => TestResult::Fail("integer booleans must set/clear like _DSD values"),
+    }
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_platform_malformed_properties_rejected
+);
+
+fn smoke_rmi4_platform_laptop_default_matches_old_flip() -> TestResult {
+    use crate::rmi4_core::flip_y_axis;
+    use crate::rmi4_platform::RmiDevicePlatformData;
+    // The default every bound device runs on must reproduce
+    // the pre-#2780 behaviour exactly: flip_y only, bounds
+    // 0..=max, abs reporting allowed, core reset delay.
+    let cfg = RmiDevicePlatformData::laptop_default();
+    for (x, y) in [(0, 0), (100, 50), (1000, 500)] {
+        if cfg.sensor.axis_align.apply(x, y, 1000, 500) != (x, flip_y_axis(y, 500)) {
+            return TestResult::Fail("laptop default must equal the old flip_y_axis");
+        }
+    }
+    if cfg.sensor.axis_align.bounds(1000, 500) != (0, 1000, 0, 500)
+        || !cfg.sensor.report_abs_allowed()
+        || cfg.reset_delay_or(100) != 100
+        || cfg.sensor.resolution(1000, 500) != (None, None)
+    {
+        return TestResult::Fail("laptop default bounds/mask/delay must match pre-#2780");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_platform_laptop_default_matches_old_flip
+);
