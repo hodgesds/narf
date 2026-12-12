@@ -53,7 +53,8 @@
 //! `narf_power::battery` notify fan-out (0x80 StatusChanged /
 //! CapacityLow), driven from [`SbsBattery::poll`], which the
 //! snapshot path invokes opportunistically — the same effective
-//! cadence as the control-method `_BST` path. The spec's event
+//! cadence as the control-method `_BST` path. AC notifications also
+//! schedule a one-second delayed poll of every pack. The spec's event
 //! path (SMBus Alarm Notify → EC SCI, ACPI §10.1.1) is not
 //! wired: the in-tree ICH SMBus host has no host-notify
 //! receiver, so polling is the v1 mechanism.
@@ -1074,6 +1075,9 @@ pub fn snapshots() -> Vec<(BatteryInfo, BatteryState)> {
         .collect()
 }
 
+#[path = "sbs_ac_poll.rs"]
+mod ac_poll;
+
 /// Poll every discovered SBS battery, driving the notify
 /// fan-out. Returns how many batteries polled successfully.
 pub fn poll_all() -> usize {
@@ -1124,6 +1128,7 @@ pub fn init() {
     let sub = discover(Arc::new(IchSmbusTransport), sbs_count);
     let disable = disable_charger_broadcasts_requested(narf_boot::cmdline());
     const NAMES: &[&str] = &["SBS0", "SBS1", "SBS2", "SBS3"];
+    let has_packs = !sub.batteries().is_empty();
     for bat in sub.batteries() {
         if let Err(error) = bat.configure_charger_broadcasts(disable) {
             // An optional configuration failure does not invalidate telemetry.
@@ -1144,6 +1149,9 @@ pub fn init() {
         charger::publish(&dev.path, info);
     }
     *SUBSYSTEM.lock() = Some(sub);
+    if has_packs {
+        ac_poll::subscribe();
+    }
 }
 
 // ── Fixtures ────────────────────────────────────────────────────
