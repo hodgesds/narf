@@ -97,16 +97,16 @@ for the kernel being built; and the `.ko` is staged in the initramfs and
 autoloaded at boot via the embedded `modules_load=`, exactly as a
 release-shipped module loads. `"m"` is never a silent `"n"` or `"y"`.
 
-Only six keys accept `"m"` today — net `aqc1xx`, `e1000`, `igc`, `mlx4`,
-`realtek`, and storage `nvme` — because only those have a dual-build crate
-with a real in-module datapath. `"m"` on any of the other 19 net/storage
-keys is a hard error naming the driver: their module crates are
+Only seven keys accept `"m"` today — net `aqc1xx`, `e1000`, `igc`, `mlx4`,
+`realtek`, `rtl8139`, and storage `nvme` — because only those have a
+dual-build crate with a real in-module datapath. `"m"` on any of the other
+18 net/storage keys is a hard error naming the driver: their module crates are
 registration-only and would refuse every device. GPU keys do not exist yet.
 
 When a driver is `"m"` while its group still has `"y"` siblings, the
 built-in crate does not claim the device: the `*-module-only` feature (or
 its equivalent) is engaged for that driver — `e1000`, `mlx4`, `realtek`
-(RTL8125 only), `nvme`, plus `igc` and `aqc1xx` — so the early-loaded
+(RTL8125 only), `nvme`, plus `igc`, `aqc1xx` and `rtl8139` — so the early-loaded
 `.ko` owns the device. A raw `--features` flag cannot turn an `"m"`
 driver back into a built-in; the module set comes from the TOML only.
 
@@ -281,8 +281,9 @@ staged into the initramfs, and autoloaded at boot. The other 12 have no
 config keys yet, so they stay built in and their `.ko` files keep coming
 from a standalone `build-module` step. The aarch64 release image is not
 config-driven — its UEFI image path cannot stage modules yet — so it
-keeps the all-built-in kernel and all 18 `.ko` files from the standalone
-step.
+keeps the all-built-in kernel and takes its `.ko` files from the
+standalone step: the 18 plus wired rtl8139, which `configs/release.toml`
+keeps built in on x86_64 and so is not in the x86_64 set.
 
 On x86_64, the release EFI image carries the set in its initramfs and
 autoloads it at boot, so the drivers are live before PCI probing. That
