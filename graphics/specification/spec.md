@@ -64,9 +64,12 @@ adapter that calls into the dedicated EDID parser.
   installed console), redrawing every cell from the RAM character grid
   without scrolling or moving the cursor — the previous scanout owner's
   pixels are overwritten, so they cannot linger as ghost text.
-- Cursor compositor + boot splash: the end-of-boot panel paints one
-  sloth tile per CPU across the top of the body (Tux-style, capped at
-  what fits across the framebuffer width; a single tile is centered),
+- Cursor compositor + boot splash: the end-of-boot splash pins a header
+  (title bar, then one sloth tile per CPU, Tux-style, capped at what fits
+  across the framebuffer width; a single tile is centered) above the
+  console's text region, so the boot log keeps scrolling below it and
+  can never paint over the sloths; the status panel's bottom band is kept
+  free of console text the same way,
   and the virtio-gpu early splash paints the orange-circle logo
   centered. Artwork is decoded at authoring time from
   `graphics/assets/narf-sloth-grid.png` into raw RGB565 blobs
@@ -125,6 +128,21 @@ whole text region from its character grid (`FbConsole::repaint_all`); it is
 the VT-switch repaint hook the boot path installs, and a no-op when no
 console is installed. `repaint_all` paints every cell with the current
 palette, clears a pending scroll repaint, and leaves the cursor where it was.
+
+`FbConsole::set_reserved(header_px, footer_px)` pins a header below the
+32px top band (`console::TOP_BAND_PX`) and keeps a footer at the bottom
+free of text, shrinking the text grid to the rows that fit between them.
+The newest text is kept (rows that no longer fit fall off the top, as if
+scrolled), the new text region is repainted from the grid, and bands the
+console gives up are cleared once and then belong to the caller. A
+request that would leave no row is clamped (footer dropped first, then the
+header trimmed) so at least one row survives. `console::reserve_footer(px,
+min_width)` registers a bottom panel's band: the installed console shrinks
+at once and every later `install_fb_console` applies it, except on
+framebuffers narrower than `min_width`. `splash::render` pins
+`splash::HEADER_BOTTOM` (title bar + accent rule + sloth row) this way and
+paints it with `splash::paint_header`; all splash text is ASCII, since the
+8x8 font has no glyphs beyond it.
 
 `logo::blit` / `logo::blit_centered` copy a `Logo` (raw RGB565
 little-endian pixels, row-major, no header) opaque into a

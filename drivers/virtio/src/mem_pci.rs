@@ -369,7 +369,7 @@ impl VirtioMemPci {
         {
             let mut queue = self.queue.lock();
             if let Some(virtqueue) = queue.as_mut() {
-                virtqueue.free_chain(head);
+                virtqueue.free_chain(head as u32);
             }
         }
         if !done {

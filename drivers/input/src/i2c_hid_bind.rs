@@ -231,6 +231,21 @@ impl Default for BoundNodes {
     }
 }
 
+/// Release everything one I2C-HID binding left behind when its
+/// pump exits (issue #2821): unregister every evdev node in
+/// `bound` — keyboard/consumer, PTP, touchscreen, pen and the
+/// RMI/Elan vendor touchpad node alike — and drop the device's PM
+/// snapshot (`i2c_hid_pm::forget_device`), so no stale node keeps
+/// accepting input and no stale power/mode snapshot is suspended,
+/// resumed or read as current by a later re-probe. Linux
+/// `i2c_hid_remove` (`drivers/hid/i2c-hid/i2c-hid-core.c`) does the
+/// same in one step: `hid_destroy_device` unregisters every input
+/// device and the driver data is freed. Idempotent.
+pub fn release_device(bound: &mut BoundNodes, bus: &Arc<dyn I2cBus>, addr: u8) {
+    bound.unregister_all();
+    crate::i2c_hid_pm::forget_device(bus, addr);
+}
+
 /// ACPI paths with a live pump task. `bind_all()` is re-runnable
 /// (it is the re-bind entry point after a pump gives up), so a
 /// second run must not spawn a duplicate pump for a device whose
@@ -969,9 +984,12 @@ async fn sync_leds_on_wake(
 /// Lifecycle teardown lives here, not in the inner pump: on any
 /// exit the GPIO wake entry and the bound-path record are removed
 /// so a later `bind_all()` re-run can re-bind the device fresh.
-/// (Evdev nodes are unregistered by the inner pump's give-up arm —
-/// the only exit that runs after nodes exist; every earlier exit
-/// happens before registration.)
+/// Every evdev node the inner pump registered — the RMI/Elan
+/// vendor touchpad node included — is owned by `bound`, and
+/// [`release_device`] unregisters them all and drops the device's
+/// PM snapshot on every exit (issue #2821), as Linux
+/// `i2c_hid_remove` destroys the HID device (and with it every
+/// input device) and frees the driver data.
 async fn pump_task(
     path: String,
     identity: I2cHidIdentity,
@@ -987,6 +1005,11 @@ async fn pump_task(
     // bookkeeping below.
     register_led_pump_wake(wake);
     let client = identity.client.clone();
+    // The PM snapshot is keyed by (bus, slave address); keep both
+    // so the teardown can forget it after the driver is gone.
+    let pm_bus = driver.bus().clone();
+    let pm_addr = driver.addr();
+    let mut bound = BoundNodes::new();
     pump_task_inner(
         path.clone(),
         identity,
@@ -994,8 +1017,10 @@ async fn pump_task(
         wake,
         gpio_line.as_ref(),
         wakeup,
+        &mut bound,
     )
     .await;
+    release_device(&mut bound, &pm_bus, pm_addr);
     remove_led_pump_wake(wake);
     drop(gpio_line);
     if let Some(pin) = gpio_pin {
@@ -1013,6 +1038,7 @@ async fn pump_task_inner(
     wake: &'static GpioWake,
     gpio_line: Option<&GpioIrqLine>,
     wakeup: crate::i2c_hid_pm::I2cHidWakeup,
+    bound: &mut BoundNodes,
 ) {
     // Bounded bring-up (issue #771): descriptor + RESET with
     // retry/backoff + POWER_ON. A device that cannot RESET after
@@ -1287,7 +1313,9 @@ async fn pump_task_inner(
                         if let Some(phys) = &rmi_phys_buttons {
                             crate::i2c_hid_touch::add_rmi_phys_button_caps(&mut caps, phys);
                         }
-                        let (_id, node) = narf_input::evdev::ROUTER.register_device(caps);
+                        // Owned by `bound` (issue #2821) so every
+                        // pump exit unregisters it with the rest.
+                        let node = bound.register(caps);
                         // Size the pump's slot table to the advertised
                         // object/finger count (issue #2787): the old
                         // fixed 10-slot table silently dropped contacts
@@ -1349,7 +1377,9 @@ async fn pump_task_inner(
                     &identity.caps("Touchpad", &hid_desc),
                     elan_has_led,
                 );
-                let (_id, node) = narf_input::evdev::ROUTER.register_device(caps);
+                // Owned by `bound` (issue #2821) so every pump
+                // exit unregisters it with the rest.
+                let node = bound.register(caps);
                 if elan_has_led {
                     // Publishes /sys/class/leds/elan:red:mute/;
                     // brightness writes land on the node's LED_MUTE
@@ -1388,10 +1418,11 @@ async fn pump_task_inner(
     // Register an evdev device node for the keyboard (and, if present,
     // the consumer row) so EV_KEY events reach `/dev/input/event*`
     // consumers — the same path the i8042 PS/2 driver uses. Every
-    // node is owned by `bound`: if the pump later gives up on a
-    // wedged device, `bound.unregister_all()` removes them all
-    // (issue #771).
-    let mut bound = BoundNodes::new();
+    // node is owned by `bound` (the RMI/Elan vendor node above
+    // too): if the pump later gives up on a wedged device,
+    // `bound.unregister_all()` removes them all (issue #771), and
+    // the outer `pump_task` releases them on every other exit
+    // (issue #2821).
     let kbd_node = if keyboard.is_some() || consumer.is_some() {
         let mut caps = crate::i2c_hid_keyboard::build_keyboard_caps();
         if consumer.is_some() {
@@ -2938,6 +2969,102 @@ pub mod tests {
     kernel_test_in!(
         "drivers/input",
         smoke_bound_nodes_unregister_removes_router_and_sysfs
+    );
+
+    // ── Issue #2821: give-up releases vendor nodes + PM snapshot ──
+    //
+    // The RMI/Elan vendor touchpad node used to be registered
+    // straight on the router with its id discarded, and the PM
+    // snapshot had no removal path, so a pump that gave up left a
+    // live touchpad node and a stale power/mode snapshot behind.
+    // `release_device` is the pump's exit teardown: it must remove
+    // every node `BoundNodes` owns and forget the PM snapshot.
+
+    /// Bus that answers every transfer: the teardown never touches
+    /// the wire, it only needs a bus name to key the PM snapshot.
+    #[derive(Debug)]
+    struct ReleaseTestBus;
+
+    #[async_trait::async_trait]
+    impl I2cBus for ReleaseTestBus {
+        async fn transfer(
+            &self,
+            _addr: u8,
+            _ops: &mut [narf_drivers_i2c::I2cOp<'_>],
+        ) -> Result<(), narf_drivers_i2c::I2cError> {
+            Ok(())
+        }
+        fn name(&self) -> &str {
+            "i2c-hid-release-test"
+        }
+    }
+
+    fn smoke_release_device_drops_vendor_node_and_pm_snapshot() -> TestResult {
+        use narf_input::evdev::{DeviceCaps, InputId, ROUTER};
+        crate::i2c_hid_bind::__reset_for_test();
+        crate::i2c_hid_pm::__reset_for_test();
+        narf_filesystem::sysfs::__reset_for_test();
+        narf_filesystem::sysfs::populate_input_class();
+
+        // The probe-time PM snapshot of a Synaptics RMI4-over-HID
+        // touchpad, recorded the way the pump records it.
+        let bus: Arc<dyn I2cBus> = Arc::new(ReleaseTestBus);
+        let descriptor = crate::i2c_hid::HidDescriptor {
+            w_hid_desc_length: crate::i2c_hid::HID_DESC_LENGTH as u16,
+            bcd_version: 0x0100,
+            w_report_desc_length: 100,
+            w_report_desc_register: 0x0002,
+            w_input_register: 0x0003,
+            w_max_input_length: 32,
+            w_output_register: 0x0004,
+            w_max_output_length: 32,
+            w_command_register: 0x0005,
+            w_data_register: 0x0006,
+            w_vendor_id: 0x06CB,
+            w_product_id: 0x7E7E,
+            w_version_id: 0x0001,
+        };
+        let driver =
+            I2cHidDriver::from_descriptor(bus.clone(), 0x2c, DEFAULT_HID_DESC_REGISTER, descriptor);
+        crate::i2c_hid_pm::record_device(&driver, None, crate::i2c_hid_pm::I2cHidWakeup::default());
+        if crate::i2c_hid_pm::__device_count_for_test() != 1 {
+            return TestResult::Fail("PM snapshot was not recorded");
+        }
+
+        // The vendor touchpad node, registered through `BoundNodes`
+        // exactly as the RMI/Elan branches of the pump now do.
+        let mut bound = BoundNodes::new();
+        let mut caps = DeviceCaps::new();
+        caps.set_identity(
+            "test RMI4 touchpad",
+            "i2c-TEST/input0",
+            "",
+            InputId::new(narf_input::evdev::bus::I2C, 0x06CB, 0x7E7E, 0x0001),
+        );
+        caps.add_key(0x110); // BTN_LEFT
+        let node = bound.register(caps);
+        let Some(&id) = bound.ids().first() else {
+            return TestResult::Fail("vendor node id was not recorded");
+        };
+        if ROUTER.caps(id).is_none() || !node.is_alive() {
+            return TestResult::Fail("vendor node missing from the router");
+        }
+
+        // The give-up exit.
+        release_device(&mut bound, &bus, 0x2c);
+        if ROUTER.caps(id).is_some() || ROUTER.device_ids().contains(&id) || node.is_alive() {
+            return TestResult::Fail("vendor node still registered after give-up");
+        }
+        if crate::i2c_hid_pm::__device_count_for_test() != 0 {
+            return TestResult::Fail("stale PM snapshot survived give-up");
+        }
+        // Idempotent: a second release is a no-op.
+        release_device(&mut bound, &bus, 0x2c);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input",
+        smoke_release_device_drops_vendor_node_and_pm_snapshot
     );
 
     // ── Issue #2799: MT class driver attach ──────────────────────

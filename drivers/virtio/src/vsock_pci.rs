@@ -489,7 +489,7 @@ impl VirtioVsockPci {
         }
         let mut g = self.tx_queue.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head);
+            q.free_chain(head as u32);
         }
         let _ = buf;
         Ok(())
@@ -544,7 +544,7 @@ impl VirtioVsockPci {
         }];
         let mut g = self.rx_queue.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(id as u16);
+            q.free_chain(id);
             let _ = q.add_buffer(&descs);
         }
         drop(g);
@@ -571,7 +571,7 @@ impl VirtioVsockPci {
             if let Some((id, _)) = elem {
                 let mut g = self.ev_queue.lock();
                 if let Some(q) = g.as_mut() {
-                    q.free_chain(id as u16);
+                    q.free_chain(id);
                 }
                 n += 1;
             } else {

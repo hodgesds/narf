@@ -653,7 +653,7 @@ impl VirtioIommuPci {
         };
         let mut g = self.requestq.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head);
+            q.free_chain(head as u32);
         }
         Ok(status)
     }
@@ -711,7 +711,7 @@ impl VirtioIommuPci {
             if let Some((id, _)) = elem {
                 let mut g = self.eventq.lock();
                 if let Some(q) = g.as_mut() {
-                    q.free_chain(id as u16);
+                    q.free_chain(id);
                 }
                 n += 1;
             } else {

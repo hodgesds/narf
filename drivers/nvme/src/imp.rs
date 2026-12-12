@@ -426,13 +426,42 @@ const _: () = assert!(ADMIN_Q_DEPTH as usize * 64 <= 4096);
 const _: () = assert!(ADMIN_Q_DEPTH as usize * 16 <= 4096);
 const _: () = assert!(ADMIN_Q_DEPTH > 4);
 
-/// AERs posted at bring-up (#928): 3, leaving one admin SQ slot free
+/// Most AERs the host keeps outstanding (#928, #1618): the admin
+/// queue's AER cap, `depth - 1` = 7, leaving one admin SQ slot free
 /// for a non-AER admin command (see [`Controller::post_aer_commands`]).
-/// NVMe Base Spec 2.0c §5.2 recommends ≥4 outstanding; the admin
-/// depth is 8 (#1618), so the queue could host 7 — the count stays
-/// 3 because QEMU reports AERL=0 yet accepts only 3 and returns
-/// "Cmd Limit Exceeded" on the 4th.
-const AER_POST_COUNT: u8 = 3;
+/// Bring-up posts the controller's own limit, AERL + 1, clamped to
+/// this cap (see [`aer_post_count`]): NVMe Base Spec 2.0c §5.2 has
+/// the host keep up to AERL + 1 AERs outstanding, and a controller
+/// at the recommended AERL ≥ 3 gets ≥ 4.
+const AER_POST_COUNT: u8 = (ADMIN_Q_DEPTH - 1) as u8;
+const _: () = assert!(AER_POST_COUNT >= 4);
+// The per-queue AER tables (`Queue::aer_cids`, `Queue::stray_aer`)
+// are sized `ADMIN_Q_DEPTH - 1`: they hold every AER the cap allows.
+const _: () = assert!((AER_POST_COUNT as u16) < ADMIN_Q_DEPTH);
+
+/// QEMU's emulated NVMe controller (PCI 1b36:0010).
+const QEMU_NVME: (u16, u16) = (0x1B36, 0x0010);
+
+/// AERs posted at bring-up on QEMU's emulated NVMe: 3, the count the
+/// QEMU-based smokes were written against (QEMU returns "Asynchronous
+/// Event Request Limit Exceeded" for AERs past the ones it accepts).
+/// Kept out of the AERL + 1 rule so those smokes stay deterministic;
+/// real silicon gets [`aer_post_count`]'s full §5.2 count.
+const QEMU_AER_POST_COUNT: u8 = 3;
+
+/// AERs to post at bring-up for the controller `vendor:device` that
+/// reported `aerl` (Identify Controller byte 259, a 0's based limit).
+/// NVMe Base Spec 2.0c §5.2: at most AERL + 1 may be outstanding —
+/// more complete at once with "Asynchronous Event Request Limit
+/// Exceeded" — so post exactly that many, clamped to the admin
+/// queue's cap [`AER_POST_COUNT`]. QEMU keeps
+/// [`QEMU_AER_POST_COUNT`].
+fn aer_post_count(vendor: u16, device: u16, aerl: u8) -> u8 {
+    if (vendor, device) == QEMU_NVME {
+        return QEMU_AER_POST_COUNT;
+    }
+    (aerl as u16 + 1).min(AER_POST_COUNT as u16) as u8
+}
 
 /// I/O queue depth for this controller: `CAP.MQES + 1` clamped to Linux's
 /// `io_queue_depth` (see [`mq::io_queue_depth`]); one page's worth (64
@@ -723,10 +752,11 @@ impl Queue {
     }
 
     /// Record `cid` as an outstanding AER on this queue. Silent
-    /// no-op when the table is full: callers cap posts at
-    /// `ADMIN_Q_DEPTH - 1`, so this only fires if a burst
-    /// over-posts — the untracked completion is then dropped
-    /// rather than stashed, never misrouted.
+    /// no-op when the table is full: [`Controller::post_aer_commands`]
+    /// caps the AERs owed (tracked + stashed) at `ADMIN_Q_DEPTH - 1`
+    /// and the drain reposts one per completion it takes, so the
+    /// table cannot fill — were it to, the untracked completion is
+    /// dropped rather than stashed, never misrouted.
     fn track_aer_cid(&mut self, cid: u16) {
         if (self.aer_cids_len as usize) < self.aer_cids.len() {
             self.aer_cids[self.aer_cids_len as usize] = cid;
@@ -1010,6 +1040,11 @@ pub struct IdentifyController {
     /// Dataset Management command, bit 3 = the Write Zeroes command
     /// (see [`ONCS_DATASET_MGMT`] / [`ONCS_WRITE_ZEROES`]).
     pub oncs: u16,
+    /// Asynchronous Event Request Limit (byte 259): the most AERs
+    /// the controller takes outstanding at once, minus one (0's
+    /// based, NVMe Base Spec 2.0c §5.2). Sizes bring-up's AER post
+    /// (see [`aer_post_count`]).
+    pub aerl: u8,
 }
 
 /// ONCS bit 2: the controller supports the Dataset Management
@@ -1913,9 +1948,12 @@ impl Controller {
         // on change events; `Queue::submit_raw_ms` is CID-aware so
         // a stray AER completion can never be mistaken for an admin
         // command's CQE while the slots are outstanding.
+        //
+        // The count is the controller's own AERL + 1 (§5.2), clamped
+        // to the admin queue's cap — see `aer_post_count`.
         let _ = self
             .set_features_async_event_config(admin::AEC_SMART_HEALTH | admin::AEC_NS_ATTR_CHANGED);
-        let _ = self.post_aer_commands(AER_POST_COUNT);
+        let _ = self.post_aer_commands(aer_post_count(device.id.vendor, device.id.device, id.aerl));
         self.dead = false;
         Ok(())
     }
@@ -3081,11 +3119,18 @@ impl Controller {
     // ── Admin: Async Event Request (AER) ──────────────────────────────
 
     /// Post `count` Async Event Request commands into the admin queue.
-    /// Per NVMe Base Spec 2.0c §5.2 the host should maintain at least
-    /// AERL+1 in-flight AER slots (spec recommends ≥4). This call
+    /// Per NVMe Base Spec 2.0c §5.2 the controller takes up to
+    /// AERL+1 outstanding AERs (spec recommends AERL ≥ 3, i.e. ≥4);
+    /// bring-up posts that many (see [`aer_post_count`]). This call
     /// posts up to `count` AERs in a single burst; completions will
     /// arrive asynchronously — the caller is responsible for draining
     /// the admin CQ and reposting after each completion.
+    ///
+    /// The cap is on the total the queue owes: AERs already
+    /// outstanding plus completions stashed for the drain to repost
+    /// never exceed `ADMIN_Q_DEPTH - 1` (= [`AER_POST_COUNT`]), so
+    /// the AER tables (`aer_cids`, `stray_aer`) can never overflow
+    /// and one SQ slot always stays free for a non-AER command.
     ///
     /// In NARF's polled-admin-queue model the AER slots are posted
     /// then immediately retrieved with `wait_cqe`; this is a smoke-
@@ -3101,9 +3146,13 @@ impl Controller {
         let bar0 = self.bar0_region.as_ref().ok_or(NvmeError::NotReady)?;
 
         // ADMIN_Q_DEPTH is 8; posting more AERs than free slots would
-        // deadlock the polled path. Cap at depth - 1 so there's always
-        // room for a non-AER admin command to slip through.
-        let cap = (ADMIN_Q_DEPTH - 1).min(count as u16) as u8;
+        // deadlock the polled path. Cap the total owed at depth - 1
+        // so there's always room for a non-AER admin command to slip
+        // through: a stashed completion counts, since the drain
+        // reposts one AER for it.
+        let owed = admin.aer_cids_len as u16 + admin.stray_aer_len as u16;
+        let room = (ADMIN_Q_DEPTH - 1).saturating_sub(owed);
+        let cap = room.min(count as u16);
         for _ in 0..cap {
             post_one_aer(admin, bar0);
         }
@@ -3242,9 +3291,10 @@ impl Controller {
     /// Admin SQ occupancy: posted SQEs whose CQEs have not yet been
     /// consumed — `(sq_tail - cq_head) mod depth`. AERs posted via
     /// [`Self::post_aer_commands`] count here until [`Self::drain_aer`]
-    /// consumes their completions. Exposed for tests: the AER smoke
-    /// asserts the occupancy rises by exactly the spec §5.2 floor (4)
-    /// after posting 4 AERs, proving the admin queue holds them.
+    /// consumes their completions. Exposed for tests: the QEMU AER
+    /// smoke asserts the occupancy rises by exactly the spec §5.2
+    /// floor (4) after posting 4 AERs on top of bring-up's 3,
+    /// proving the admin queue holds 7 at once.
     pub fn admin_sq_occupancy(&self) -> u16 {
         match &self.admin {
             Some(a) => (a.sq_tail + a.depth - a.cq_head) % a.depth,
@@ -4232,6 +4282,9 @@ unsafe fn parse_identify(buf: &DmaBuffer) -> IdentifyController {
         vwc: unsafe { core::ptr::read_volatile(base.add(525)) },
         // Not bytes 256..258: those are OACS, the optional ADMIN commands.
         oncs: read_u16(520),
+        // SAFETY: byte 259 of the same page (after OACS 256..258 and
+        // ACL 258).
+        aerl: unsafe { core::ptr::read_volatile(base.add(259)) },
     }
 }
 

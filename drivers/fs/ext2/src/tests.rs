@@ -3544,6 +3544,209 @@ fn smoke_ext4_xattr_rejects_like_linux() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_xattr_rejects_like_linux);
 
+/// An allocating write defers its inode to writeback, so the cached inode
+/// is ahead of the disk copy. Directory mutations on that file must start
+/// from the cached inode: rename/link/unlink used to mutate the stale
+/// disk copy and write it back, rolling size and block map back to before
+/// the write (the #3293 sibling in `dir_mut.rs`).
+fn smoke_ext4_dir_mut_after_deferred_write_keeps_size_and_data() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    let device = RamBlockDevice::from_image(512, build_ext4_extent_image_sized(b"seed", 256));
+    let (volume, file) = match mount_ext4_data(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    // Allocating write past the first block: size and extents exist only
+    // in the cached inode until writeback.
+    if !matches!(poll_once(file.write(1024, &[0xa5; 2048])), Some(Ok(2048))) {
+        return TestResult::Fail("allocating write failed");
+    }
+    let root = volume.root();
+    if !matches!(poll_once(root.rename("data", "moved")), Some(Ok(()))) {
+        return TestResult::Fail("rename after a deferred write failed");
+    }
+    if !matches!(poll_once(root.link("moved", "alias")), Some(Ok(()))) {
+        return TestResult::Fail("link after a deferred write failed");
+    }
+    if !matches!(poll_once(root.unlink("moved")), Some(Ok(()))) {
+        return TestResult::Fail("unlink after a deferred write failed");
+    }
+    if file.stat().size != 3072 {
+        return TestResult::Fail("a directory mutation rolled the cached size back");
+    }
+    if !matches!(poll_once(root.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("syncfs failed");
+    }
+    drop((file, root, volume));
+    let volume = match poll_once(crate::volume::Ext2Volume::mount(
+        device,
+        narf_lib::id::DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("volume did not remount"),
+    };
+    let file = match poll_once(volume.root().lookup_async("alias")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("the surviving link did not resolve after remount"),
+    };
+    if file.stat().size != 3072 {
+        return TestResult::Fail("size after rename/link/unlink and remount is wrong");
+    }
+    let mut got = vec![0u8; 3072];
+    let mut at = 0usize;
+    while at < got.len() {
+        match poll_once(file.read(at as u64, &mut got[at..])) {
+            Some(Ok(0)) | None => break,
+            Some(Ok(n)) => at += n,
+            Some(Err(_)) => return TestResult::Fail("reading after remount failed"),
+        }
+    }
+    let mut want = vec![0u8; 3072];
+    want[..4].copy_from_slice(b"seed");
+    want[1024..].fill(0xa5);
+    if got != want {
+        return TestResult::Fail("contents after rename/link/unlink and remount differ");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_dir_mut_after_deferred_write_keeps_size_and_data
+);
+
+/// `setxattr`/`removexattr` after an allocating (deferred-inode) write:
+/// `xattr_store` used to write the raw disk slot back over the deferred
+/// size/extent root, and the cache was then refreshed from that stale
+/// slot. The external-block set, a second deferred write, the block's
+/// removal and an in-inode set must all keep size, data and `i_blocks`
+/// accounting exact.
+fn smoke_ext4_xattr_after_deferred_write_keeps_size_and_data() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    let device = RamBlockDevice::from_image(512, build_ext4_extent_image_sized(b"seed", 256));
+    let (volume, file) = match mount_ext4_data(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let before = count_used_blocks(&device.snapshot());
+    if !matches!(poll_once(file.write(1024, &[0xa5; 2048])), Some(Ok(2048))) {
+        return TestResult::Fail("allocating write failed");
+    }
+    // 300 bytes does not fit the 256-byte inode body: external block.
+    let big = vec![0x5a; 300];
+    if !matches!(poll_once(file.set_xattr("user.big", &big, 0)), Some(Ok(()))) {
+        return TestResult::Fail("setxattr after a deferred write failed");
+    }
+    if file.stat().size != 3072 {
+        return TestResult::Fail("setxattr rolled the cached size back");
+    }
+    if poll_once(file.get_xattr("user.big")).and_then(Result::ok) != Some(big) {
+        return TestResult::Fail("the stored xattr did not read back");
+    }
+    if !matches!(poll_once(file.write(3072, &[0x3c; 1024])), Some(Ok(1024))) {
+        return TestResult::Fail("second allocating write failed");
+    }
+    if !matches!(poll_once(file.remove_xattr("user.big")), Some(Ok(()))) {
+        return TestResult::Fail("removexattr after a deferred write failed");
+    }
+    if !matches!(
+        poll_once(file.set_xattr("user.small", b"v", 0)),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("in-inode setxattr failed");
+    }
+    if file.stat().size != 4096 {
+        return TestResult::Fail("xattr removal rolled the cached size back");
+    }
+    let root = volume.root();
+    if !matches!(poll_once(root.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("syncfs failed");
+    }
+    drop((file, root, volume));
+    // Three data blocks were allocated; the xattr block came back.
+    if count_used_blocks(&device.snapshot()) != before + 3 {
+        return TestResult::Fail("block accounting after deferred writes and xattr churn is wrong");
+    }
+    let (_volume, file) = match mount_ext4_data(device) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("volume with xattrs did not remount"),
+    };
+    if file.stat().size != 4096 {
+        return TestResult::Fail("size after xattr churn and remount is wrong");
+    }
+    let mut got = vec![0u8; 4096];
+    let mut at = 0usize;
+    while at < got.len() {
+        match poll_once(file.read(at as u64, &mut got[at..])) {
+            Some(Ok(0)) | None => break,
+            Some(Ok(n)) => at += n,
+            Some(Err(_)) => return TestResult::Fail("reading after remount failed"),
+        }
+    }
+    let mut want = vec![0u8; 4096];
+    want[..4].copy_from_slice(b"seed");
+    want[1024..3072].fill(0xa5);
+    want[3072..].fill(0x3c);
+    if got != want {
+        return TestResult::Fail("contents after xattr churn and remount differ");
+    }
+    if poll_once(file.get_xattr("user.small")).and_then(Result::ok) != Some(b"v".to_vec())
+        || !matches!(
+            poll_once(file.get_xattr("user.big")),
+            Some(Err(FsError::NotFound))
+        )
+    {
+        return TestResult::Fail("xattr set after remount is wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_xattr_after_deferred_write_keeps_size_and_data
+);
+
+/// A write after unlink defers its inode again; when the last reference
+/// drops, eviction must free the block map that write allocated, not the
+/// stale disk copy the orphan release used to re-read.
+fn smoke_ext4_write_after_unlink_frees_deferred_blocks() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    let device = RamBlockDevice::from_image(512, build_ext4_extent_image(b"seed"));
+    let (volume, file) = match mount_ext4_data(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let before = count_used_blocks(&device.snapshot());
+    let root = volume.root();
+    if !matches!(poll_once(root.unlink("data")), Some(Ok(()))) {
+        return TestResult::Fail("unlink of the open file failed");
+    }
+    if !matches!(poll_once(file.write(1024, &[0xa5; 2048])), Some(Ok(2048))) {
+        return TestResult::Fail("allocating write after unlink failed");
+    }
+    drop(file);
+    // A fresh create drains the orphan queue under the update lock, ahead
+    // of any writeback of the deferred inode; syncfs settles the rest.
+    let fresh = match poll_once(root.create("fresh")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("create after the last reference failed"),
+    };
+    drop(fresh);
+    if !matches!(poll_once(root.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("syncfs failed");
+    }
+    // The seed block and both deferred blocks are back; `fresh` is empty.
+    if count_used_blocks(&device.snapshot()) != before - 1 {
+        return TestResult::Fail("eviction leaked the deferred allocation");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_write_after_unlink_frees_deferred_blocks
+);
+
 fn smoke_ext2_read_partial_offset() -> TestResult {
     // Read from a non-zero offset in the middle of the data block to
     // exercise the (logical block, in-block byte) split inside

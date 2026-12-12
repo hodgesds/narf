@@ -131,6 +131,7 @@ fn smoke_power_acpi_supply_parents() -> TestResult {
     })();
     class.remove_symlink("NARFTB1");
     class.remove_symlink("NARFTA0");
+    let _ = narf_bus::wakeup::acpi_device_init_wakeup(&name, false);
     adev.remove_child("power_supply");
     if let Some(pdev) = &pdev {
         pdev.remove_child("power_supply");
@@ -139,6 +140,72 @@ fn smoke_power_acpi_supply_parents() -> TestResult {
     result(r)
 }
 kernel_test_in!("power/acpi_supply_glue", smoke_power_acpi_supply_parents);
+
+/// The battery's ACPI device gets a wakeup source with the battery's
+/// supply (`acpi_battery_add`: `device_init_wakeup(&device->dev, 1)`),
+/// named after the device and linked to it from `/sys/class/wakeup`, and
+/// a battery wakeup (`acpi_pm_wakeup_event`) is one event of that source
+/// (#2734). Disabling it takes the source away again.
+fn smoke_power_acpi_battery_wakeup_source() -> TestResult {
+    use narf_bus::wakeup;
+    let Some((name, handle)) = free_acpi_device() else {
+        return TestResult::Pass;
+    };
+    if wakeup::acpi_wakeup_device(&name).is_some() {
+        // Some other driver made it a wakeup source; leave it alone.
+        return TestResult::Pass;
+    }
+    let Some(adev) = acpi_device_kobj(&handle) else {
+        return TestResult::Fail("scanned device has no directory");
+    };
+    let class = class_register("power_supply");
+    // No source, no event: nothing to count and nothing to panic on.
+    battery_wakeup_event(&handle);
+    let bat = battery_supply_dir(&handle, "NARFTB2");
+    let pdev = acpi_primary_physical_node(&handle);
+    let r = (|| {
+        bat.as_ref().ok_or("battery supply refused")?;
+        let device =
+            wakeup::acpi_wakeup_device(&name).ok_or("battery ACPI device has no wakeup source")?;
+        let (id, ws_name) = wakeup::wakeup_source(device).ok_or("no source attached")?;
+        check(ws_name == name, "source not named after the ACPI device")?;
+        if let Some(node) = dir_at(&format!("/sys/class/wakeup/wakeup{id}")) {
+            check(
+                node.get_symlink("device") == Some(format!("../../../bus/acpi/devices/{name}")),
+                "wakeup class device link",
+            )?;
+        }
+        check(
+            wakeup::acpi_device_init_wakeup(&name, true) == Some(device)
+                && wakeup::wakeup_source(device).map(|(i, _)| i) == Some(id),
+            "a second init replaced the source",
+        )?;
+        let before = wakeup::wakeup_stats(device).map_or(0, |s| s.event_count);
+        battery_wakeup_event(&handle);
+        check(
+            wakeup::wakeup_stats(device).is_some_and(|s| s.event_count == before + 1 && !s.active),
+            "battery wakeup is not one event of the source",
+        )?;
+        check(
+            wakeup::acpi_device_init_wakeup(&name, false).is_none()
+                && wakeup::acpi_wakeup_device(&name).is_none()
+                && wakeup::wakeup_source(device).is_none(),
+            "disabling kept the source",
+        )?;
+        Ok(())
+    })();
+    let _ = wakeup::acpi_device_init_wakeup(&name, false);
+    class.remove_symlink("NARFTB2");
+    adev.remove_child("power_supply");
+    if let Some(pdev) = &pdev {
+        remove_platform_device(pdev, &name);
+    }
+    result(r)
+}
+kernel_test_in!(
+    "power/acpi_supply_glue",
+    smoke_power_acpi_battery_wakeup_source
+);
 
 /// Undo `class_device_virtual("thermal", name)`.
 fn remove_virtual_thermal(name: &str) {

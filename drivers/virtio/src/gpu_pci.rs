@@ -936,7 +936,7 @@ impl VirtioGpuPci {
             // recycle it regardless.
             drop(slots);
             if let Some(q) = self.ctrl_q.lock().as_mut() {
-                q.free_chain(id as u16);
+                q.free_chain(id);
             }
             return;
         };
@@ -954,7 +954,7 @@ impl VirtioGpuPci {
             fence.signal();
         }
         if let Some(q) = self.ctrl_q.lock().as_mut() {
-            q.free_chain(id as u16);
+            q.free_chain(id);
         }
     }
 
@@ -1661,7 +1661,7 @@ impl VirtioGpuPci {
         }
         let mut g = self.ctrl_q.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head);
+            q.free_chain(head as u32);
         }
         Ok(())
     }

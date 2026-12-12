@@ -1811,15 +1811,17 @@ fn smoke_admin_get_set_features_power_qemu() -> TestResult {
 kernel_test_in!("drivers/nvme", smoke_admin_get_set_features_power_qemu);
 
 fn smoke_admin_aer_post_qemu() -> TestResult {
-    // End-to-end: bring-up posts the AERs itself (#928) — 3 outstanding —
-    // and the controller stays coherent with them outstanding: the admin
-    // queue's CID-aware submit must not mistake a (future) AER
-    // completion for an admin command's CQE.
+    // End-to-end: bring-up posts the AERs itself (#928) — on QEMU
+    // `QEMU_AER_POST_COUNT` (3) outstanding; real silicon gets AERL+1
+    // clamped to the admin queue's cap (#1618, `aer_post_count`, unit
+    // tested in `tests_cid`) — and the controller stays coherent with
+    // them outstanding: the admin queue's CID-aware submit must not
+    // mistake a (future) AER completion for an admin command's CQE.
     //
-    // NVMe Base Spec 2.0c §5.2: hosts SHOULD keep at least AERL+1
+    // NVMe Base Spec 2.0c §5.2: the controller takes up to AERL+1
     // AER requests outstanding, and the spec-recommended floor is ≥4.
-    // QEMU reports AERL=0 yet accepts up to 3 before returning "Cmd
-    // Limit Exceeded" on the 4th, so the controller may land a stray
+    // QEMU completes AERs past the ones it accepts with "Asynchronous
+    // Event Request Limit Exceeded", so the controller may land a stray
     // error completion in the admin CQ. The fixture proves the admin
     // queue holds 4 more AERs at once by asserting the SQ occupancy
     // rises by exactly 4 after posting them on top of bring-up's 3;
@@ -1857,10 +1859,10 @@ fn smoke_admin_aer_post_qemu() -> TestResult {
     if ctrl.bring_up(&dev_cap).is_err() {
         return TestResult::Fail("bring_up failed");
     }
-    // Bring-up posted the AERs: 3 outstanding (QEMU accepts 3,
-    // rejects the 4th — posting one more here would be the 4th).
-    if ctrl.aer_outstanding() != 3 {
-        return TestResult::Fail("bring_up should post 3 AERs");
+    // Bring-up posted the AERs: QEMU keeps `QEMU_AER_POST_COUNT` (3)
+    // outstanding.
+    if ctrl.aer_outstanding() != super::QEMU_AER_POST_COUNT as usize {
+        return TestResult::Fail("bring_up should post QEMU_AER_POST_COUNT AERs on QEMU");
     }
     if ctrl.create_io_queue().is_err() {
         return TestResult::Fail("create_io_queue failed");
@@ -1881,11 +1883,11 @@ fn smoke_admin_aer_post_qemu() -> TestResult {
     if ctrl.drain_aer() != 0 {
         return TestResult::Fail("drain_aer returned non-zero with no events");
     }
-    if ctrl.aer_outstanding() != 3 {
+    if ctrl.aer_outstanding() != super::QEMU_AER_POST_COUNT as usize {
         return TestResult::Fail("AER count changed across an empty drain");
     }
     // Spec §5.2 floor: 4 more AERs outstanding at once, on top of
-    // bring-up's 3.
+    // bring-up's 3 — the admin queue's full cap (`AER_POST_COUNT`, 7).
     let before = ctrl.admin_sq_occupancy();
     if ctrl.post_aer_commands(4).is_err() {
         return TestResult::Fail("post_aer_commands failed");

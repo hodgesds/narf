@@ -495,7 +495,7 @@ impl QueuePair {
     fn reclaim_tx(&self, q: &mut Virtqueue, bufs: &mut [Option<DmaBuffer>]) -> bool {
         let mut freed_any = false;
         while let Some((head, _)) = q.poll_used() {
-            q.free_chain(head as u16);
+            q.free_chain(head);
             if let Some(buf) = bufs.get_mut(head as usize).and_then(Option::take) {
                 self.tx_pool.release(buf);
             }
@@ -2856,7 +2856,7 @@ impl VirtioNetPci {
         if !done {
             return Err(VirtioPciError::QueueTooSmall);
         }
-        g.q.free_chain(head);
+        g.q.free_chain(head as u32);
         // SAFETY: device wrote the ack byte before publishing the
         // used-ring entry; identity-mapped read.
         // SAFETY: Valid MMIO bounds or trusted driver environment
@@ -3047,6 +3047,12 @@ impl VirtioNetPci {
             q.poll_used()
         };
         let (id, len) = elem?;
+        // Used-ring ids are device-written le32; an id past the
+        // descriptor-index range must not alias a live slot
+        // through truncation (#1287).
+        if id > u16::MAX as u32 {
+            return None;
+        }
         let head = id as u16;
         // Allocate the replacement up front. If we can't, we leave
         // the device-filled buffer parked in its slot and return
@@ -3072,7 +3078,7 @@ impl VirtioNetPci {
                     return None;
                 }
             };
-            q.free_chain(head);
+            q.free_chain(head as u32);
             let descs = [VirtqDesc {
                 addr: rep_phys,
                 len: (self.rx_hdr_len + MAX_RX_FRAME_PAYLOAD) as u32,
@@ -3109,7 +3115,7 @@ impl VirtioNetPci {
         let Some(q) = g.as_mut() else {
             return false;
         };
-        q.free_chain(head);
+        q.free_chain(head as u32);
         // Same posted length as probe posting, the single-path
         // refill, and the RxFixture: the runtime header plus one
         // max payload. (Previously MAX_RX_FRAME, i.e. 12 + 1518,
@@ -3162,8 +3168,12 @@ impl VirtioNetPci {
             g.as_mut()?.poll_used()?
         };
         // `poll_used` reports the used-ring elem id (le32), but
-        // descriptor indices are u16 — same conversion as the
-        // single path (`let head = id as u16`).
+        // descriptor indices are u16. Reject ids past that range
+        // instead of aliasing a live slot through truncation
+        // (#1287); the consumed entry drops the frame.
+        if head0 > u16::MAX as u32 {
+            return None;
+        }
         let head0 = head0 as u16;
         let replacement0 = self.rx_buf_acquire_on(pair_idx)?;
         let buf0 = {
@@ -3205,9 +3215,15 @@ impl VirtioNetPci {
                 short = true;
                 break;
             };
-            // See segment 0: used-ring ids are le32, indices are u16.
+            // See segment 0: used-ring ids are le32, indices are
+            // u16. An out-of-range id takes the no-buffer path
+            // below (free_chain rejects it) rather than aliasing
+            // a live slot through truncation (#1287).
+            let raw_head = head;
             let head = head as u16;
-            let buf = {
+            let buf = if raw_head > u16::MAX as u32 {
+                None
+            } else {
                 let mut bufs = pair.rx_buffers.lock();
                 bufs.get_mut(head as usize).and_then(|s| s.take())
             };
@@ -3216,7 +3232,7 @@ impl VirtioNetPci {
                 // descriptor, mark short, keep draining for sync.
                 let mut g = pair.rx_queue.lock();
                 if let Some(q) = g.as_mut() {
-                    q.free_chain(head);
+                    q.free_chain(raw_head);
                 }
                 short = true;
                 continue;
@@ -3230,7 +3246,7 @@ impl VirtioNetPci {
                 } else {
                     let mut g = pair.rx_queue.lock();
                     if let Some(q) = g.as_mut() {
-                        q.free_chain(head);
+                        q.free_chain(head as u32);
                     }
                 }
                 segments.push((buf, 0));
@@ -3245,7 +3261,7 @@ impl VirtioNetPci {
             } else {
                 let mut g = pair.rx_queue.lock();
                 if let Some(q) = g.as_mut() {
-                    q.free_chain(head);
+                    q.free_chain(head as u32);
                 }
             }
             cont_lens.push(len as usize);
