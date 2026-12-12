@@ -58,6 +58,48 @@ distribution entry as the default, and select NARF once. If it fails, return to
 the distribution entry rather than clearing keys from an unverified recovery
 environment.
 
+## Self-update on Secure Boot machines
+
+Published NARF EFI payloads are unsigned, so a self-update from within NARF
+must not stage one on firmware that enforces Secure Boot: the firmware would
+refuse the new boot entry. NARF reads `SecureBoot` and `SetupMode` (plus `db`
+and `dbx`) through EFI runtime services at boot and logs
+`secure-boot: firmware mode <mode>`; the same variables are visible in
+efivarfs. Before the updater writes anything to the ESP or to NVRAM it checks
+the payload (`check_update_payload` in `frame/src/secure_boot.rs`):
+
+| Firmware                                   | Unsigned payload | Signed payload      |
+|--------------------------------------------|------------------|---------------------|
+| Secure Boot off (`SecureBoot` 0 or absent) | proceed          | proceed             |
+| Setup Mode (`SetupMode` 1)                 | proceed          | proceed             |
+| Secure Boot enforcing                      | refuse           | proceed, unverified |
+| State unreadable                           | refuse           | proceed, unverified |
+
+A refusal is a loud error and nothing is written to the ESP, `Boot####`,
+`BootOrder`, or `BootNext`. Where a signature is required, a payload whose
+Authenticode signature is malformed, or whose image hash is listed in `dbx`, is
+refused too.
+
+NARF can tell whether a payload carries an Authenticode signature, but it
+cannot verify that signature against `db`: that needs the signer's certificate
+chain and public-key verification, which the kernel does not implement. A
+signed payload is therefore staged only as a one-shot `BootNext` test boot and
+promoted into `BootOrder` after it has booted, so if the firmware rejects the
+signature the next boot falls back to the previous entry.
+
+To update a Secure Boot machine, sign the payload with a key already enrolled
+in `db`. With an existing `sbctl` policy, either keep updating from the
+installed distribution (`sudo narf-uefi install --sign-with-sbctl` re-signs
+every package upgrade, as above), or sign the downloaded release image from
+that distribution before handing it to the NARF updater:
+
+```sh
+sudo sbctl sign --output narf-x86_64.signed.efi narf-x86_64.efi
+sudo sbctl verify narf-x86_64.signed.efi
+```
+
+The NARF updater never signs, creates, or enrolls keys.
+
 ## Build a distribution-signed package
 
 Distributions can sign while producing a package. Both key and certificate are

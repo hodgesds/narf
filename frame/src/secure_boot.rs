@@ -40,6 +40,12 @@
 //!    then `narf_measure::measure_with_type` to extend the image
 //!    into the supplied PCR with `EV_EFI_BOOT_SERVICES_APPLICATION`.
 //!
+//! 4. `check_update_payload()` — the self-update policy: refuse an
+//!    unsigned EFI payload on Secure-Boot-enforcing firmware before
+//!    anything is written to the ESP or NVRAM (`decide_update` is the
+//!    pure decision, `classify_payload` the PE signature probe,
+//!    `snapshot_firmware_state` the boot-time variable read).
+//!
 //! ## Sources
 //!
 //! - **PE/COFF Specification**, rev 8.3, Microsoft, §3.4 (Optional
@@ -81,8 +87,11 @@ pub enum SecureBootError {
     /// The image's optional-header magic is neither PE32 (`0x10b`)
     /// nor PE32+ (`0x20b`).
     BadOptionalHeader,
-    /// Security data directory missing, zero-length, or out of bounds.
+    /// Security data directory empty (`VirtualAddress` or `Size` is
+    /// zero): the image carries no Authenticode signature.
     NoSignature,
+    /// Security data directory points outside the image.
+    BadSecurityDirectory,
     /// `WIN_CERTIFICATE` header malformed (length too small, type
     /// not PKCS#7, revision not 0x0200).
     BadCertificate,
@@ -106,18 +115,18 @@ pub enum SecureBootError {
 
 // ── Secure-Boot state (UEFI variable cache) ───────────────────────
 //
-// In a production wiring, these come from the UEFI runtime-services
-// surface (`GetVariable("SecureBoot", &EFI_GLOBAL_VARIABLE, ...)`).
-// Tier-1 of NARF doesn't yet wire RT services after ExitBootServices,
-// so the bootloader is responsible for snapshotting these into a
-// kernel-readable region pre-ExitBootServices and the kernel reads
-// them through `install_state` at boot.
+// These come from the UEFI runtime-services surface
+// (`GetVariable("SecureBoot", &EFI_GLOBAL_VARIABLE, ...)`):
+// `snapshot_firmware_state` reads them through
+// `narf_efi::runtime::read_secure_boot_state` once the runtime table
+// is live (the `measured-boot` Stage::Late initcall) and stages them
+// with `install_state`.
 //
-// Until that wiring lands, the kernel boots with `STATE = None`,
-// `verify_pe` returns `NoPlatformKeys`, and `enabled()` returns
-// false — bring-up builds wave it through via the `firmware-allow-
-// unsigned` feature surface in `narf-firmware`. Production builds
-// will refuse to load unsigned firmware once `STATE` is populated.
+// On a boot without EFI runtime services `STATE` stays `None`:
+// `verify_pe` waves images through, `enabled()` returns false, and
+// `mode()` reports `Unknown`, which the self-update payload policy
+// treats as enforcing. Bring-up builds wave firmware through via the
+// `firmware-allow-unsigned` feature surface in `narf-firmware`.
 
 /// Decoded state of the platform's Secure Boot policy.
 #[derive(Debug, Default, Clone)]
@@ -152,15 +161,115 @@ pub fn state() -> Option<SecureBootState> {
     STATE.lock().clone()
 }
 
-/// `true` iff Secure Boot is enforcing (`SecureBoot == 1` AND
-/// `SetupMode == 0`). Per UEFI 2.10 §32.3, both conditions must hold
-/// — `SetupMode == 1` puts the platform in user-mode-bypass for
-/// PK enrollment, so a signing decision shouldn't be enforced.
+/// `true` iff Secure Boot is enforcing (`SecureBoot != 0` AND
+/// `SetupMode != 1`, see [`SecureBootMode::from_values`]). Per UEFI
+/// 2.10 §32.3, both conditions must hold — `SetupMode == 1` puts the
+/// platform in user-mode-bypass for PK enrollment, so a signing
+/// decision shouldn't be enforced.
 pub fn enabled() -> bool {
-    match state() {
-        Some(s) => s.secure_boot == 1 && s.setup_mode == 0,
-        None => false,
+    mode() == SecureBootMode::Enforcing
+}
+
+/// Platform Secure Boot mode, classified the way Linux classifies it
+/// (`enum efi_secureboot_mode` from `efi_get_secureboot_mode`,
+/// `drivers/firmware/efi/libstub/secureboot.c`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SecureBootMode {
+    /// The firmware variables could not be read: no EFI runtime
+    /// services (non-EFI boot, or the runtime was disabled after a
+    /// firmware fault), not yet snapshotted, or a variable read
+    /// failed. Policy treats this like [`Self::Enforcing`].
+    Unknown,
+    /// `SecureBoot` is 0, or absent (firmware without Secure Boot
+    /// support — Linux reports `efi_secureboot_mode_disabled` for
+    /// `EFI_NOT_FOUND`).
+    Disabled,
+    /// `SetupMode == 1`: no Platform Key enrolled, so the firmware
+    /// does not authenticate images.
+    Setup,
+    /// `SecureBoot != 0` and `SetupMode != 1`: the firmware refuses
+    /// any image whose signature it cannot verify against `db`.
+    Enforcing,
+}
+
+impl SecureBootMode {
+    /// Classify the raw first bytes of the `SecureBoot` and
+    /// `SetupMode` variables. Same order as Linux: `secboot == 0`
+    /// is disabled, then `setupmode == 1` is not enforcing, every
+    /// other combination enforces.
+    pub fn from_values(secure_boot: u8, setup_mode: u8) -> Self {
+        match (secure_boot, setup_mode) {
+            (0, _) => Self::Disabled,
+            (_, 1) => Self::Setup,
+            _ => Self::Enforcing,
+        }
     }
+
+    /// Short lowercase name for logs and error messages.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Disabled => "disabled",
+            Self::Setup => "setup-mode",
+            Self::Enforcing => "enforcing",
+        }
+    }
+}
+
+/// Mode of the cached Secure Boot state ([`SecureBootMode::Unknown`]
+/// until [`snapshot_firmware_state`] or [`install_state`] ran).
+pub fn mode() -> SecureBootMode {
+    match STATE.lock().as_ref() {
+        Some(s) => SecureBootMode::from_values(s.secure_boot, s.setup_mode),
+        None => SecureBootMode::Unknown,
+    }
+}
+
+/// Read `SecureBoot` / `SetupMode` / `db` / `dbx` from the firmware
+/// through EFI runtime services
+/// ([`narf_efi::runtime::read_secure_boot_state`]) and stage them
+/// with [`install_state`]; returns the resulting [`mode`].
+///
+/// Called once from a NARF boot after the runtime table is live, in
+/// task context (never from an interrupt handler).
+/// A firmware with no `SecureBoot` variable (`EFI_NOT_FOUND`) does
+/// not support Secure Boot and is staged as `SecureBoot = 0`, as
+/// Linux does; any other read failure leaves the state unstaged
+/// ([`SecureBootMode::Unknown`]). The same variables are visible to
+/// userspace through efivarfs
+/// (`SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c`).
+pub fn snapshot_firmware_state() -> SecureBootMode {
+    if !narf_efi::runtime::is_available() {
+        return mode();
+    }
+    // SAFETY: the runtime table is installed and validated
+    // (`is_available`); the caller runs in task context, never in an
+    // interrupt, and every firmware call funnels through the
+    // registered runtime-call environment, which serialises them the
+    // same way efivarfs relies on.
+    let snapshot = unsafe { narf_efi::runtime::read_secure_boot_state() };
+    match snapshot {
+        Some((secure_boot, setup_mode, db, dbx)) => install_state(SecureBootState {
+            secure_boot,
+            setup_mode,
+            db,
+            dbx,
+        }),
+        None => {
+            // SAFETY: as above — a read-only GetVariable through the
+            // validated runtime table.
+            let probe = unsafe {
+                narf_efi::runtime::get_variable(
+                    "SecureBoot",
+                    &narf_efi::variable::EFI_GLOBAL_VARIABLE,
+                )
+            };
+            if matches!(probe, Err(narf_efi::runtime::EFI_NOT_FOUND)) {
+                install_state(SecureBootState::default());
+            }
+        }
+    }
+    mode()
 }
 
 #[doc(hidden)]
@@ -239,7 +348,8 @@ pub fn parse_pe_security_dir(image: &[u8]) -> Result<PeSecurityDirectory, Secure
     };
     let sec_entry = data_dir_off + SECURITY_DIR_INDEX * 8;
     if sec_entry + 8 > image.len() {
-        return Err(SecureBootError::NoSignature);
+        // Optional header truncated before the Security entry.
+        return Err(SecureBootError::BadOptionalHeader);
     }
     let offset = u32::from_le_bytes([
         image[sec_entry],
@@ -257,7 +367,7 @@ pub fn parse_pe_security_dir(image: &[u8]) -> Result<PeSecurityDirectory, Secure
         return Err(SecureBootError::NoSignature);
     }
     if (offset as usize) + (size as usize) > image.len() {
-        return Err(SecureBootError::NoSignature);
+        return Err(SecureBootError::BadSecurityDirectory);
     }
     if image_size_off + 4 > image.len() {
         return Err(SecureBootError::BadOptionalHeader);
@@ -593,7 +703,7 @@ pub fn verify_pe(image: &[u8]) -> Result<(), SecureBootError> {
             return Ok(());
         }
     };
-    if !(st.secure_boot == 1 && st.setup_mode == 0) {
+    if SecureBootMode::from_values(st.secure_boot, st.setup_mode) != SecureBootMode::Enforcing {
         // Secure Boot disabled or platform unprovisioned — accept.
         return Ok(());
     }
@@ -647,6 +757,181 @@ pub async fn measure_and_verify(
     )
     .await;
     verify_pe(image)
+}
+
+// ── Self-update payload policy (#3103) ───────────────────────────
+//
+// Published NARF artifacts are unsigned by design: the project holds
+// no Secure Boot key (docs/SECURE_BOOT.md). A self-update that stages
+// an unsigned EFI payload on Secure-Boot-enforcing firmware writes a
+// boot entry the firmware will refuse to start. The updater asks
+// `check_update_payload` BEFORE it writes anything to the ESP or to
+// NVRAM (`Boot####` / `BootOrder` / `BootNext`) and aborts on
+// `Refuse`, printing `RefuseReason::message`.
+//
+// | firmware mode         | unsigned payload | signed payload        |
+// |-----------------------|------------------|-----------------------|
+// | Disabled              | Allow            | Allow                 |
+// | Setup (SetupMode = 1) | Allow            | Allow                 |
+// | Enforcing             | Refuse           | Allow (unverified)    |
+// | Unknown               | Refuse           | Allow (unverified)    |
+//
+// A signature that is malformed or whose image hash is listed in
+// `dbx` is refused wherever a signature is required (Enforcing /
+// Unknown). NARF cannot check a signature against `db`: the signer's
+// X.509 chain and RSA signature need a certificate and public-key
+// verifier the kernel does not have, and `db` normally holds
+// certificates, not image hashes. A signed payload is therefore only
+// "signed, not verified" — the firmware stays the final arbiter, and
+// the updater must stage it as a one-shot `BootNext` test boot and
+// promote it into `BootOrder` only after it booted, so a payload the
+// firmware rejects falls back to the previous entry.
+
+/// What an update payload carries, as far as NARF can tell without a
+/// certificate verifier.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PayloadSignature {
+    /// Well-formed PE/COFF image whose Security data directory
+    /// (`IMAGE_DIRECTORY_ENTRY_SECURITY`) is empty.
+    Unsigned,
+    /// The Security directory holds a `WIN_CERTIFICATE` of type
+    /// `WIN_CERT_TYPE_PKCS_SIGNED_DATA` whose PKCS#7 body parses as an
+    /// Authenticode `SpcIndirectDataContent` with a SHA-256 digest.
+    /// The signer is NOT verified against `db`.
+    Signed,
+    /// Signed, but the image's Authenticode SHA-256 is listed in `dbx`.
+    Revoked,
+    /// Not a PE/COFF image, or the signature region is malformed.
+    Malformed(SecureBootError),
+}
+
+/// Classify `image` (a PE/COFF EFI executable) for the update policy.
+/// `dbx` is the platform's encoded `EFI_SIGNATURE_LIST` chain (empty
+/// when unknown); only its SHA-256 image-hash entries are consulted.
+pub fn classify_payload(image: &[u8], dbx: &[u8]) -> PayloadSignature {
+    let sec = match parse_pe_security_dir(image) {
+        Ok(sec) => sec,
+        Err(SecureBootError::NoSignature) => return PayloadSignature::Unsigned,
+        Err(e) => return PayloadSignature::Malformed(e),
+    };
+    let start = sec.offset as usize;
+    let cert_region = &image[start..start + sec.size as usize];
+    let pkcs7 = match parse_win_certificate(cert_region) {
+        Ok((_hdr, body)) => body,
+        Err(e) => return PayloadSignature::Malformed(e),
+    };
+    if let Err(e) = parse_authenticode(pkcs7) {
+        return PayloadSignature::Malformed(e);
+    }
+    if !dbx.is_empty() && fingerprint_in_signature_db(dbx, &authenticode_hash(image, &sec)) {
+        return PayloadSignature::Revoked;
+    }
+    PayloadSignature::Signed
+}
+
+/// Why an update payload may be staged.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AllowReason {
+    /// Secure Boot is off: the firmware boots any image.
+    SecureBootDisabled,
+    /// The platform is in Setup Mode: the firmware boots any image.
+    SetupMode,
+    /// A signature is required and present, but NARF cannot verify it
+    /// against `db`; the firmware decides at the test boot.
+    SignedUnverified,
+}
+
+/// Why an update payload must not be staged.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RefuseReason {
+    /// Secure Boot is enforcing and the payload is unsigned.
+    UnsignedOnEnforcing,
+    /// The Secure Boot state could not be read and the payload is
+    /// unsigned, so it may be unbootable.
+    UnsignedStateUnknown,
+    /// The payload's image hash is revoked in `dbx`.
+    Revoked,
+    /// The payload is not a PE/COFF image or its signature is malformed.
+    Malformed(SecureBootError),
+}
+
+impl RefuseReason {
+    /// The error the updater prints before exiting without writes.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::UnsignedOnEnforcing => {
+                "refusing unsigned update payload: UEFI Secure Boot is enforcing and the \
+                 firmware would refuse to boot it; nothing was written to the ESP or NVRAM. \
+                 Sign the payload with a key enrolled in db (for example `sbctl sign`, see \
+                 docs/SECURE_BOOT.md) or update from the installed distribution with \
+                 `narf-uefi install --sign-with-sbctl`"
+            }
+            Self::UnsignedStateUnknown => {
+                "refusing unsigned update payload: the UEFI Secure Boot state could not be \
+                 read, so the firmware may refuse to boot it; nothing was written to the ESP \
+                 or NVRAM. Sign the payload with a key enrolled in db (for example `sbctl \
+                 sign`, see docs/SECURE_BOOT.md)"
+            }
+            Self::Revoked => {
+                "refusing update payload: its image hash is revoked in the UEFI dbx; nothing \
+                 was written to the ESP or NVRAM"
+            }
+            Self::Malformed(_) => {
+                "refusing update payload: it is not a PE/COFF image or its Authenticode \
+                 signature is malformed; nothing was written to the ESP or NVRAM"
+            }
+        }
+    }
+}
+
+/// Outcome of the Secure Boot check on an update payload.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UpdateDecision {
+    Allow(AllowReason),
+    Refuse(RefuseReason),
+}
+
+/// Pure policy: may a payload with signature state `payload` be
+/// staged on firmware in `mode`? See the table above.
+pub fn decide_update(mode: SecureBootMode, payload: PayloadSignature) -> UpdateDecision {
+    match mode {
+        SecureBootMode::Disabled => UpdateDecision::Allow(AllowReason::SecureBootDisabled),
+        SecureBootMode::Setup => UpdateDecision::Allow(AllowReason::SetupMode),
+        SecureBootMode::Enforcing | SecureBootMode::Unknown => match payload {
+            PayloadSignature::Signed => UpdateDecision::Allow(AllowReason::SignedUnverified),
+            PayloadSignature::Unsigned if mode == SecureBootMode::Enforcing => {
+                UpdateDecision::Refuse(RefuseReason::UnsignedOnEnforcing)
+            }
+            PayloadSignature::Unsigned => {
+                UpdateDecision::Refuse(RefuseReason::UnsignedStateUnknown)
+            }
+            PayloadSignature::Revoked => UpdateDecision::Refuse(RefuseReason::Revoked),
+            PayloadSignature::Malformed(e) => UpdateDecision::Refuse(RefuseReason::Malformed(e)),
+        },
+    }
+}
+
+/// [`decide_update`] for `image` against a given Secure Boot state
+/// (`None` = not snapshotted, i.e. [`SecureBootMode::Unknown`]).
+pub fn check_update_payload_with(state: Option<&SecureBootState>, image: &[u8]) -> UpdateDecision {
+    let (mode, dbx) = match state {
+        Some(s) => (
+            SecureBootMode::from_values(s.secure_boot, s.setup_mode),
+            s.dbx.as_slice(),
+        ),
+        None => (SecureBootMode::Unknown, &[][..]),
+    };
+    decide_update(mode, classify_payload(image, dbx))
+}
+
+/// Secure Boot check for a self-update payload against the state
+/// [`snapshot_firmware_state`] read at boot. Call it before writing
+/// anything to the ESP or NVRAM; on `Refuse` write nothing and report
+/// [`RefuseReason::message`].
+#[allow(dead_code)] // consumer: the `narf update` orchestrator (#3102)
+pub fn check_update_payload(image: &[u8]) -> UpdateDecision {
+    // Clone the state rather than hash the image under the IRQ-safe lock.
+    check_update_payload_with(state().as_ref(), image)
 }
 
 // ── Smokes ─────────────────────────────────────────────────────────
@@ -895,3 +1180,211 @@ fn smoke_secure_boot_fingerprint_db_walk() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("frame/secure_boot", smoke_secure_boot_fingerprint_db_walk);
+
+// ── Self-update payload policy smokes (#3103) ─────────────────────
+
+/// `make_minimal_pe(true)` with an Authenticode PKCS#7 body in its
+/// `WIN_CERTIFICATE`: `SEQUENCE { OID spcIndirectDataContent,
+/// OCTET STRING digest }`, the shape `parse_authenticode` accepts.
+fn make_signed_pe() -> Vec<u8> {
+    let mut img = make_minimal_pe(true);
+    let body_off = 0x180 + 8;
+    let mut der = alloc::vec::Vec::new();
+    der.push(0x30);
+    der.push((2 + OID_SPC_INDIRECT_DATA.len() + 2 + SHA256_DIGEST_SIZE) as u8);
+    der.push(0x06);
+    der.push(OID_SPC_INDIRECT_DATA.len() as u8);
+    der.extend_from_slice(OID_SPC_INDIRECT_DATA);
+    der.push(0x04);
+    der.push(SHA256_DIGEST_SIZE as u8);
+    der.extend_from_slice(&[0x5Au8; SHA256_DIGEST_SIZE]);
+    img[body_off..body_off + der.len()].copy_from_slice(&der);
+    img
+}
+
+/// One `EFI_SIGNATURE_LIST` of SHA-256 entries (dbx fixture).
+fn sha256_signature_list(entries: &[[u8; SHA256_DIGEST_SIZE]]) -> Vec<u8> {
+    let entry_size: u32 = 16 + SHA256_DIGEST_SIZE as u32;
+    let list_size: u32 = 28 + entry_size * entries.len() as u32;
+    let mut buf = alloc::vec::Vec::new();
+    buf.extend_from_slice(&EFI_CERT_SHA256_GUID.0);
+    buf.extend_from_slice(&list_size.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&entry_size.to_le_bytes());
+    for e in entries {
+        buf.extend_from_slice(&[0u8; 16]);
+        buf.extend_from_slice(e);
+    }
+    buf
+}
+
+fn smoke_secure_boot_mode_from_values() -> TestResult {
+    let cases = [
+        (0u8, 0u8, SecureBootMode::Disabled),
+        (0, 1, SecureBootMode::Disabled),
+        (1, 1, SecureBootMode::Setup),
+        (1, 0, SecureBootMode::Enforcing),
+        // Linux treats any non-zero SecureBoot / non-1 SetupMode as
+        // enforcing; so does NARF (fail closed on odd values).
+        (2, 0, SecureBootMode::Enforcing),
+        (1, 2, SecureBootMode::Enforcing),
+    ];
+    for (sb, sm, want) in cases {
+        if SecureBootMode::from_values(sb, sm) != want {
+            return TestResult::Fail("SecureBoot/SetupMode classified wrongly");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("frame/secure_boot", smoke_secure_boot_mode_from_values);
+
+fn smoke_secure_boot_classify_update_payload() -> TestResult {
+    if classify_payload(&make_minimal_pe(false), &[]) != PayloadSignature::Unsigned {
+        return TestResult::Fail("empty security directory must classify as Unsigned");
+    }
+    let signed = make_signed_pe();
+    if classify_payload(&signed, &[]) != PayloadSignature::Signed {
+        return TestResult::Fail("Authenticode-signed fixture must classify as Signed");
+    }
+    // WIN_CERTIFICATE present but its body is not Authenticode.
+    if classify_payload(&make_minimal_pe(true), &[])
+        != PayloadSignature::Malformed(SecureBootError::BadPkcs7)
+    {
+        return TestResult::Fail("zeroed PKCS#7 body must classify as Malformed(BadPkcs7)");
+    }
+    // Security directory pointing past the end of the image.
+    let mut oob = make_minimal_pe(true);
+    let sec_dir_entry = 0x58 + 0x70 + SECURITY_DIR_INDEX * 8;
+    oob[sec_dir_entry + 4..sec_dir_entry + 8].copy_from_slice(&0x1000u32.to_le_bytes());
+    if classify_payload(&oob, &[])
+        != PayloadSignature::Malformed(SecureBootError::BadSecurityDirectory)
+    {
+        return TestResult::Fail("out-of-bounds security directory must be Malformed");
+    }
+    // Not a PE at all.
+    if classify_payload(&[0u8; 0x100], &[]) != PayloadSignature::Malformed(SecureBootError::NotPe) {
+        return TestResult::Fail("non-PE payload must classify as Malformed(NotPe)");
+    }
+    // dbx listing the image's Authenticode hash revokes it; an
+    // unrelated dbx entry does not.
+    let sec = match parse_pe_security_dir(&signed) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("signed fixture security directory"),
+    };
+    let revoked = sha256_signature_list(&[authenticode_hash(&signed, &sec)]);
+    if classify_payload(&signed, &revoked) != PayloadSignature::Revoked {
+        return TestResult::Fail("image hash in dbx must classify as Revoked");
+    }
+    let other = sha256_signature_list(&[[0x77u8; SHA256_DIGEST_SIZE]]);
+    if classify_payload(&signed, &other) != PayloadSignature::Signed {
+        return TestResult::Fail("unrelated dbx entry must not revoke");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "frame/secure_boot",
+    smoke_secure_boot_classify_update_payload
+);
+
+/// Full fixture matrix: firmware mode (off / setup / enforcing /
+/// unreadable) × payload (unsigned / signed), through the same
+/// state-taking entry point the updater uses.
+fn smoke_secure_boot_update_decision_matrix() -> TestResult {
+    let fixture = |secure_boot: u8, setup_mode: u8| SecureBootState {
+        secure_boot,
+        setup_mode,
+        db: alloc::vec::Vec::new(),
+        dbx: alloc::vec::Vec::new(),
+    };
+    let off = fixture(0, 0);
+    let setup = fixture(1, 1);
+    let enforcing = fixture(1, 0);
+    let unsigned = make_minimal_pe(false);
+    let signed = make_signed_pe();
+
+    let allow = UpdateDecision::Allow;
+    let refuse = UpdateDecision::Refuse;
+    let cases: [(Option<&SecureBootState>, &[u8], UpdateDecision); 8] = [
+        (
+            Some(&off),
+            unsigned.as_slice(),
+            allow(AllowReason::SecureBootDisabled),
+        ),
+        (
+            Some(&off),
+            signed.as_slice(),
+            allow(AllowReason::SecureBootDisabled),
+        ),
+        (
+            Some(&setup),
+            unsigned.as_slice(),
+            allow(AllowReason::SetupMode),
+        ),
+        (
+            Some(&setup),
+            signed.as_slice(),
+            allow(AllowReason::SetupMode),
+        ),
+        (
+            Some(&enforcing),
+            unsigned.as_slice(),
+            refuse(RefuseReason::UnsignedOnEnforcing),
+        ),
+        (
+            Some(&enforcing),
+            signed.as_slice(),
+            allow(AllowReason::SignedUnverified),
+        ),
+        (
+            None,
+            unsigned.as_slice(),
+            refuse(RefuseReason::UnsignedStateUnknown),
+        ),
+        (
+            None,
+            signed.as_slice(),
+            allow(AllowReason::SignedUnverified),
+        ),
+    ];
+    for (state, image, want) in cases {
+        if check_update_payload_with(state, image) != want {
+            return TestResult::Fail("Secure Boot update decision matrix mismatch");
+        }
+    }
+
+    // Revoked and malformed payloads are refused only where a
+    // signature is required.
+    let sec = match parse_pe_security_dir(&signed) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("signed fixture security directory"),
+    };
+    let mut enforcing_dbx = fixture(1, 0);
+    enforcing_dbx.dbx = sha256_signature_list(&[authenticode_hash(&signed, &sec)]);
+    if check_update_payload_with(Some(&enforcing_dbx), &signed) != refuse(RefuseReason::Revoked) {
+        return TestResult::Fail("dbx-revoked payload must be refused on enforcing firmware");
+    }
+    let mut off_dbx = fixture(0, 0);
+    off_dbx.dbx = enforcing_dbx.dbx.clone();
+    if check_update_payload_with(Some(&off_dbx), &signed) != allow(AllowReason::SecureBootDisabled)
+    {
+        return TestResult::Fail("Secure Boot off must not consult dbx");
+    }
+    if decide_update(
+        SecureBootMode::Enforcing,
+        PayloadSignature::Malformed(SecureBootError::BadPkcs7),
+    ) != refuse(RefuseReason::Malformed(SecureBootError::BadPkcs7))
+    {
+        return TestResult::Fail("malformed signature must be refused on enforcing firmware");
+    }
+
+    // The refusal is loud and points at the local-signing path.
+    let msg = RefuseReason::UnsignedOnEnforcing.message();
+    if !msg.contains("sbctl") || !msg.contains("nothing was written") {
+        return TestResult::Fail("unsigned-on-enforcing message must name sbctl and no-write");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "frame/secure_boot",
+    smoke_secure_boot_update_decision_matrix
+);
