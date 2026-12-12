@@ -324,8 +324,8 @@ Each stage is independently reviewable and testable; we stop/reassess after any.
   backstop; normal delivery is waker-driven.
 - **ABI churn.** ~20 new CRC entries; every signature is a promise. Keep them
   primitive-only (handles + pointers + lengths), never a `repr(Rust)` type.
-- **Beyond the reference consumer.** e1000 (net), ftdi (USB) and nvme
-  (block) are the implemented runtime-load consumers. Other dual-build
+- **Beyond the reference consumer.** e1000 (net), ftdi and ch341 (USB) and
+  nvme (block) are the implemented runtime-load consumers. Other dual-build
   drivers should add exports only as their concrete datapaths require them
   rather than widening this ABI speculatively.
 - **Perf.** Copy-mode DMA (A) is fine for bring-up/bulk-NIC but not for a

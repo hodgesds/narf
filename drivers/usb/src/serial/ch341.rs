@@ -45,7 +45,11 @@
 //!
 //! ## Linux references
 //!
-//! `drivers/usb/serial/ch341.c` — GPL-2.0-or-later.
+//! `drivers/usb/serial/ch341.c` — GPL-2.0-only.
+//!
+//! The wire codec (constants, divisor, modem-control word, USB ids) now
+//! lives in `narf-drivers-usb-ch341`'s `codec` module, which carries the
+//! Linux attribution; it is re-exported below unchanged.
 //!
 //! Key symbols cited (line numbers in Linux 6.15-rc):
 //! - `CH341_REQ_WRITE_REG` (l.56), `CH341_REQ_MODEM_CTRL` (l.58)
@@ -56,166 +60,17 @@
 
 use super::{DataBits, FlowControl, ModemStatus, Parity, StopBits, UsbSerial};
 
-// ── Register/request constants ────────────────────────────────────
-
-/// Write register request (`bRequest`). Encodes reg in `wValue`,
-/// data in `wIndex`.
-/// Linux: ch341.c `CH341_REQ_WRITE_REG` (l.56)
-pub const REQ_WRITE_REG: u8 = 0x9A;
-
-/// Read register request.
-/// Linux: ch341.c `CH341_REQ_READ_REG` (l.57)
-pub const REQ_READ_REG: u8 = 0x95;
-
-/// Serial port init request.
-/// Linux: ch341.c `CH341_REQ_SERIAL_INIT` (l.58)
-pub const REQ_SERIAL_INIT: u8 = 0xA1;
-
-/// Modem control request (`bRequest`). Active-low DTR/RTS in `wValue`.
-/// Linux: ch341.c `CH341_REQ_MODEM_CTRL` (l.58 — actually 0xA4)
-pub const REQ_MODEM_CTRL: u8 = 0xA4;
-
-/// `bmRequestType` for host-to-device vendor-class interface requests.
-pub const RT_HOST_TO_DEV_VENDOR: u8 = 0x40;
-
-/// `bmRequestType` for device-to-host vendor-class interface requests.
-pub const RT_DEV_TO_HOST_VENDOR: u8 = 0xC0;
-
-// Baud-rate register addresses written via `REQ_WRITE_REG`.
-// Each `wValue` selects which register pair to write.
-/// High prescaler register address in `wValue`.
-/// Linux: ch341.c `ch341_set_baudrate_lcr` l.267 → wValue = 0x1312
-pub const REG_BAUD_HIGH: u16 = 0x1312;
-/// Low divisor register address in `wValue`.
-/// Linux: ch341.c l.282 → wValue = 0x0F2C
-pub const REG_BAUD_LOW: u16 = 0x0F2C;
-
-/// Line-control register address.
-/// Linux: ch341.c l.282 → wValue = 0x2518
-pub const REG_LCR: u16 = 0x2518;
-
-// ── LCR bit definitions ───────────────────────────────────────────
-
-/// Enable receiver (LCR bit 7).
-/// Linux: ch341.c `CH341_LCR_ENABLE_RX` (l.70)
-pub const LCR_ENABLE_RX: u8 = 0x80;
-/// Enable transmitter (LCR bit 6).
-/// Linux: ch341.c `CH341_LCR_ENABLE_TX` (l.71)
-pub const LCR_ENABLE_TX: u8 = 0x40;
-/// Mark/space parity (LCR bit 5).
-/// Linux: ch341.c `CH341_LCR_MARK_SPACE` (l.72)
-pub const LCR_MARK_SPACE: u8 = 0x20;
-/// Even parity (LCR bit 4).
-/// Linux: ch341.c `CH341_LCR_PAR_EVEN` (l.73)
-pub const LCR_PAR_EVEN: u8 = 0x10;
-/// Parity enable (LCR bit 3).
-/// Linux: ch341.c `CH341_LCR_ENABLE_PAR` (l.74)
-pub const LCR_ENABLE_PAR: u8 = 0x08;
-/// 2 stop bits (LCR bit 2); cleared = 1 stop bit.
-/// Linux: ch341.c `CH341_LCR_STOP_BITS_2` (l.75)
-pub const LCR_STOP_BITS_2: u8 = 0x04;
-/// Data bits: 8 = CS8 (bits 1:0 = 0b11).
-/// Linux: ch341.c `CH341_LCR_CS8` (l.76)
-pub const LCR_CS8: u8 = 0x03;
-/// Data bits: 7 (bits 1:0 = 0b10).
-/// Linux: ch341.c `CH341_LCR_CS7` (l.77)
-pub const LCR_CS7: u8 = 0x02;
-/// Data bits: 6 (bits 1:0 = 0b01).
-/// Linux: ch341.c `CH341_LCR_CS6` (l.78)
-pub const LCR_CS6: u8 = 0x01;
-/// Data bits: 5 (bits 1:0 = 0b00).
-/// Linux: ch341.c `CH341_LCR_CS5` (l.79)
-pub const LCR_CS5: u8 = 0x00;
-
-// ── Clock constants ───────────────────────────────────────────────
-
-/// Base crystal frequency: 48 MHz.
-/// Linux: ch341.c `CH341_CLKRATE` (l.154)
-pub const CLKRATE: u32 = 48_000_000;
-
-/// Minimum acceptable baud rate ≈ 46 bps (ps=0, fact=0, div=256×2).
-pub const MIN_BPS: u32 = 46;
-/// Maximum baud rate = 48_000_000 / (2^(12-3*3-0) * 2) = 2_000_000.
-pub const MAX_BPS: u32 = 2_000_000;
-
-/// Per-`ps` minimum rates where using `fact=1` is still possible.
-/// Linux: ch341.c `ch341_min_rates` (l.158–163).
-/// Rate must exceed `ch341_min_rates[ps]` to use `ps`.
-static MIN_RATES: [u32; 4] = [
-    // ps=0: CLK_DIV(0,1) * 512 = 2^11 * 512 = clk/512/512 ≈ 183
-    CLKRATE / (1 << 11) / 512,
-    // ps=1: CLK_DIV(1,1) * 512 = 2^8 * 512
-    CLKRATE / (1 << 8) / 512,
-    // ps=2: CLK_DIV(2,1) * 512 = 2^5 * 512
-    CLKRATE / (1 << 5) / 512,
-    // ps=3: CLK_DIV(3,1) * 512 = 2^2 * 512
-    CLKRATE / (1 << 2) / 512,
-];
-
-// ── Divisor calculation ───────────────────────────────────────────
-
-/// Compute the packed 16-bit divisor word for the given baud rate.
-///
-/// Returns `(div_high_word, div_low_byte)` where:
-/// - `div_high_word` is written to `wIndex` of `REG_BAUD_HIGH`
-/// - `div_low_byte`  is the low byte of `wIndex` for `REG_BAUD_LOW`
-///
-/// Mirrors `ch341_get_divisor` in Linux ch341.c (l.179–241).
-///
-/// Returns `None` for unsupported rates (out of [MIN_BPS, MAX_BPS]).
-pub fn calc_divisor(baud: u32) -> Option<u16> {
-    let baud = baud.clamp(MIN_BPS, MAX_BPS);
-
-    // Find the highest prescaler ps such that baud > MIN_RATES[ps].
-    let mut ps: i32 = 3;
-    while ps >= 0 {
-        if baud > MIN_RATES[ps as usize] {
-            break;
-        }
-        ps -= 1;
-    }
-    if ps < 0 {
-        return None;
-    }
-    let ps = ps as u32;
-
-    // Start with fact=1 (higher base clock).
-    let mut fact: u32 = 1;
-    // CLK_DIV(ps, fact) = 1 << (12 - 3*ps - fact)
-    let mut clk_div: u32 = 1u32 << (12 - 3 * ps - fact);
-    let mut div = CLKRATE / (clk_div * baud);
-
-    // Fall back to fact=0 if div is outside [9, 255].
-    if !(9..=255).contains(&div) {
-        div /= 2;
-        clk_div *= 2;
-        fact = 0;
-    }
-
-    if div < 2 {
-        return None;
-    }
-
-    // Round to closer divisor.
-    // Linux: l.226-228
-    let actual_lo = 16 * CLKRATE / (clk_div * div).max(1);
-    let actual_hi = 16 * CLKRATE / (clk_div * (div + 1)).max(1);
-    let target = 16 * baud;
-    if actual_lo.saturating_sub(target) >= target.saturating_sub(actual_hi) {
-        div += 1;
-    }
-
-    // Prefer lower base clock (fact=0) if div is even.
-    // Linux: l.231-234
-    if fact == 1 && div % 2 == 0 {
-        div /= 2;
-        fact = 0;
-    }
-
-    // Pack: bits 15:8 = (0x100 - div), bits 3:2 = fact, bits 1:0 = ps
-    let word = (((0x100u32.wrapping_sub(div)) & 0xFF) << 8) | (fact << 2) | ps;
-    Some(word as u16)
-}
+// USB ids, request codes, register addresses, LCR bits, the baud divisor
+// and the modem-control encoder live in the shared codec crate so the
+// loadable `.ko` uses the same values; re-exported here so existing paths
+// keep resolving.
+pub use narf_drivers_usb_ch341::codec::{
+    baud_control_words, calc_divisor, encode_modem_ctrl, lcr_write, CLKRATE, IDS, ID_CH340,
+    ID_CH340K, ID_CH341, ID_CH341_ALT, LCR_8N1, LCR_CS5, LCR_CS6, LCR_CS7, LCR_CS8, LCR_ENABLE_PAR,
+    LCR_ENABLE_RX, LCR_ENABLE_TX, LCR_MARK_SPACE, LCR_PAR_EVEN, LCR_STOP_BITS_2, MAX_BPS, MIN_BPS,
+    REG_BAUD_HIGH, REG_BAUD_LOW, REG_LCR, REQ_MODEM_CTRL, REQ_READ_REG, REQ_SERIAL_INIT,
+    REQ_WRITE_REG, RT_DEV_TO_HOST_VENDOR, RT_HOST_TO_DEV_VENDOR,
+};
 
 // ── LCR encoding ─────────────────────────────────────────────────
 
@@ -262,31 +117,12 @@ pub fn encode_lcr(data_bits: DataBits, parity: Parity, stop_bits: StopBits) -> u
 
 // ── Control-transfer packet builders ─────────────────────────────
 
-/// Build the two `wValue`/`wIndex` pairs for a baud-rate write.
-///
-/// Returns `[(reg_addr, data_word), (reg_addr, data_word)]` where
-/// each tuple is `(wValue, wIndex)` for a `REQ_WRITE_REG` control
-/// transfer.  Returns `None` if `baud` is not achievable.
-///
-/// Linux: ch341_set_baudrate_lcr l.253–291 — two
-/// `CH341_REQ_WRITE_REG` calls with `wValue=0x1312` / `wValue=0x0F2C`.
-pub fn baud_control_words(baud: u32) -> Option<[(u16, u16); 2]> {
-    let div_word = calc_divisor(baud)?;
-    // High prescaler register: wIndex = divisor word
-    // Low divisor register: wIndex = low byte of divisor | 0x0030
-    //   (Linux l.268: val | 0x0030 — keep bits 5:4 set; they enable
-    //    the baud generator in the chip's internal state machine.)
-    let low_byte = (div_word & 0xFF) | 0x30;
-    Some([(REG_BAUD_HIGH, div_word), (REG_BAUD_LOW, low_byte)])
-}
-
 /// Build the `(wValue, wIndex)` pair for a line-control write.
 ///
 /// `wIndex` packs the LCR byte in bits 15:8 and 0 in bits 7:0.
 /// Linux: ch341_set_baudrate_lcr l.282 → wValue=0x2518, wIndex=lcr<<8
 pub fn lcr_control_word(data_bits: DataBits, parity: Parity, stop_bits: StopBits) -> (u16, u16) {
-    let lcr = encode_lcr(data_bits, parity, stop_bits);
-    (REG_LCR, (lcr as u16) << 8)
+    lcr_write(encode_lcr(data_bits, parity, stop_bits))
 }
 
 // ── Modem-status decode ───────────────────────────────────────────
@@ -401,23 +237,6 @@ impl UsbSerial for Ch341State {
     }
 }
 
-/// Encode the modem-control `wValue` for `REQ_MODEM_CTRL`.
-///
-/// The CH341 uses active-low logic: clear DTR bit → DTR asserted.
-/// Linux: ch341.c l.292 → `ch341_control_out(dev, REQ_MODEM_CTRL, ~control, 0)`
-/// where `control` has bit 5 = DTR, bit 6 = RTS.
-pub fn encode_modem_ctrl(dtr: bool, rts: bool) -> u16 {
-    let mut control: u16 = 0;
-    if dtr {
-        control |= 1 << 5;
-    }
-    if rts {
-        control |= 1 << 6;
-    }
-    // Active-low: invert the low 8 bits.
-    (!control) & 0xFF
-}
-
 // ── Tests ─────────────────────────────────────────────────────────
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -469,6 +288,11 @@ pub mod tests {
         }
         if lcr & LCR_ENABLE_PAR != 0 {
             return TestResult::Fail("parity should not be set for 8N1");
+        }
+        // The loadable `.ko` programs the codec's 8N1 constant; it must be
+        // the byte the built-in encoder produces.
+        if lcr != LCR_8N1 {
+            return TestResult::Fail("codec LCR_8N1 differs from encode_lcr(8N1)");
         }
         TestResult::Pass
     }

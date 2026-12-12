@@ -45,6 +45,7 @@ narf-filesystem   = { path = "../../filesystem" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-ctap2        = { path = "../../ctap2" }
 narf-crypto       = { path = "../../crypto" }
+narf-drivers-usb-ch341 = { path = "ch341" }
 narf-drivers-usb-ftdi = { path = "ftdi" }
 narf-drivers-usb-storage = { path = "storage" }
 
@@ -55,6 +56,11 @@ kernel-test = ["narf-ctap2/kernel-test"]
 # the device falls through to the module's `narf_register_usb_driver` match.
 # Used by `cargo narf smoke ftdi-module-serial-smoke`; off in every normal build.
 ftdi-module-only = []
+# Leave WCH CH340/CH341 parts to a loadable `ch341` module
+# (`narf-drivers-usb-ch341`, `--features module`): the built-in serial cascade
+# skips the CH341 family, so the device falls through to the module's
+# `narf_register_usb_driver` match. Off in every normal build.
+ch341-module-only = []
 # Leave USB mass storage (BOT, 08/06/50) to `usb-storage.ko`: the built-in
 # binder skips it and does not register its class entry, so the stick falls
 # through to module matches. Used by `cargo narf smoke usb-storage-module-block-smoke`.

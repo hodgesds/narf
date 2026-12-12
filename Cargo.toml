@@ -173,6 +173,7 @@ members = [
     "drivers/wwan",
     "drivers/wwan/core",
     "drivers/wwan/cdc-mbim",
+    "drivers/usb/ch341",
     "drivers/usb/ftdi",
     "drivers/usb/storage",
     "drivers/sdio",

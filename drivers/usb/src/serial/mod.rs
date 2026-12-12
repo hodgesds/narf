@@ -122,11 +122,18 @@ pub enum ChipFamily {
 /// - cp210x: `id_table` in `drivers/usb/serial/cp210x.c`
 static KNOWN_IDS: &[(u16, u16, ChipFamily)] = &[
     // ── CH341 ────────────────────────────────────────────────────
-    // Linux: ch341.c id_table
-    (0x1A86, 0x7523, ChipFamily::Ch341), // CH340
-    (0x1A86, 0x5523, ChipFamily::Ch341), // CH341
-    (0x1A86, 0x7522, ChipFamily::Ch341), // CH340K
-    (0x4348, 0x5523, ChipFamily::Ch341), // CH341 alt VID
+    // Linux: ch341.c id_table. The pairs (CH340 1A86:7523, CH341
+    // 1A86:5523, CH340K 1A86:7522, CH341 alt VID 4348:5523) live in the
+    // shared codec (`narf-drivers-usb-ch341`), which the loadable `.ko`
+    // matches on.
+    (ch341::ID_CH340.0, ch341::ID_CH340.1, ChipFamily::Ch341),
+    (ch341::ID_CH341.0, ch341::ID_CH341.1, ChipFamily::Ch341),
+    (ch341::ID_CH340K.0, ch341::ID_CH340K.1, ChipFamily::Ch341),
+    (
+        ch341::ID_CH341_ALT.0,
+        ch341::ID_CH341_ALT.1,
+        ChipFamily::Ch341,
+    ),
     // ── FTDI ─────────────────────────────────────────────────────
     // Linux: ftdi_sio.c id_table_combined (subset — most common)
     (0x0403, 0x6001, ChipFamily::Ftdi), // FT232R
