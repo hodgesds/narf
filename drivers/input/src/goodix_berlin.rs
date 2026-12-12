@@ -49,9 +49,13 @@
 //!   ([`take_probed_devices`]) for that follow-up to drive via
 //!   [`BerlinCore::handle_irq`]; the core starts with IRQs gated off
 //!   ([`BerlinCore::irq_enabled`]).
-//! - GT9897 (the `A`-variant addresses) and the SPI transport
-//!   (`goodix_berlin_spi.c`) — same core, different `BerlinIcData` /
-//!   bus adapter.
+//! - The SPI transport (`goodix_berlin_spi.c`) — same core, different
+//!   bus adapter. The GT9897 `A`-variant addresses are modelled
+//!   ([`GT9897_DATA`], selected via [`BerlinCore::probe_with_ic_data`]),
+//!   but Linux binds GT9897 over SPI only: `goodix_berlin_i2c.c` has
+//!   no `gt9897` I2C id or OF compatible, so neither does NARF's I2C
+//!   client probe. [`GT9897_OF_COMPATIBLE`] exists for the DT/SPI
+//!   follow-up (the binding yaml lists both compatibles).
 //! - Everything Linux itself does not implement for Berlin either:
 //!   ESD management, firmware update/flashing, config update/flashing,
 //!   stylus events (reported types are skipped, as in Linux), gesture
@@ -93,6 +97,10 @@ use narf_lib::sync::IrqSafeSpinLock;
 pub const BERLIN_I2C_KIND: &str = "gt9916";
 /// Devicetree compatible (Linux `goodix_berlin_i2c_of_match`).
 pub const BERLIN_OF_COMPATIBLE: &str = "goodix,gt9916";
+/// GT9897 devicetree compatible (`goodix,gt9916.yaml` enum). Linux's
+/// I2C driver does not claim it — GT9897 boards are SPI — so this is
+/// for the DT/SPI follow-up, not an I2C client kind.
+pub const GT9897_OF_COMPATIBLE: &str = "goodix,gt9897";
 
 // ── Protocol constants (Linux `goodix_berlin_core.c` / `.h`) ───────
 
@@ -188,6 +196,14 @@ pub struct BerlinIcData {
 pub const GT9916_DATA: BerlinIcData = BerlinIcData {
     fw_version_info_addr: 0x10014,
     ic_info_addr: 0x10070,
+};
+
+/// GT9897 data (Linux `gt9897_data` in `goodix_berlin_spi.c`): the
+/// `A`-variant addresses (`GOODIX_BERLIN_FW_VERSION_INFO_ADDR_A` /
+/// `GOODIX_BERLIN_IC_INFO_ADDR_A` in `goodix_berlin.h`).
+pub const GT9897_DATA: BerlinIcData = BerlinIcData {
+    fw_version_info_addr: 0x1000C,
+    ic_info_addr: 0x10068,
 };
 
 // ── Errors ──────────────────────────────────────────────────────────
@@ -802,10 +818,23 @@ impl<B: BerlinBus, P: BerlinPower> BerlinCore<B, P> {
     /// directly. IRQs start gated off — the pump follow-up enables
     /// them once it binds the interrupt line.
     pub async fn probe(bus: B, power: P, config: BerlinConfig) -> Result<Self, BerlinError> {
+        Self::probe_with_ic_data(bus, power, config, &GT9916_DATA).await
+    }
+
+    /// [`Self::probe`] with explicit per-IC data — Linux's
+    /// `device_get_match_data` selection (`gt9916_data` over I2C,
+    /// `gt9897_data` over SPI/DT). The transport and power model are
+    /// unchanged; only the version / IC-info register addresses move.
+    pub async fn probe_with_ic_data(
+        bus: B,
+        power: P,
+        config: BerlinConfig,
+        ic_data: &'static BerlinIcData,
+    ) -> Result<Self, BerlinError> {
         let mut core = Self {
             bus,
             power,
-            ic_data: &GT9916_DATA,
+            ic_data,
             config,
             fw_version: None,
             touch_data_addr: 0,
@@ -1080,6 +1109,11 @@ impl<B: BerlinBus, P: BerlinPower> BerlinCore<B, P> {
     /// Whether the device is powered on.
     pub fn powered(&self) -> bool {
         self.powered
+    }
+
+    /// Per-IC data this device probed with.
+    pub fn ic_data(&self) -> &'static BerlinIcData {
+        self.ic_data
     }
 
     /// Firmware version read at probe, if any.
@@ -1655,6 +1689,50 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/goodix-berlin", smoke_berlin_probe_happy_path);
+
+    fn smoke_berlin_probe_gt9897_a_variant_addresses() -> TestResult {
+        // GT9897 (Berlin-A): probe must read the version block at
+        // 0x1000C and the IC info at 0x10068 (Linux
+        // `GOODIX_BERLIN_*_ADDR_A`), never the GT9916 D addresses.
+        // Address writes ride the mock bus as 4-byte BE frames.
+        if GT9897_DATA.fw_version_info_addr != 0x1000C || GT9897_DATA.ic_info_addr != 0x10068 {
+            return TestResult::Fail("GT9897 A-variant addresses wrong");
+        }
+        if GT9897_OF_COMPATIBLE != "goodix,gt9897" {
+            return TestResult::Fail("GT9897 OF compatible wrong");
+        }
+        let bus = Arc::new(MockBus::new());
+        stage_probe_reads(&bus);
+        let dynbus: Arc<dyn I2cBus> = bus.clone();
+        let core = match run(BerlinCore::probe_with_ic_data(
+            I2cBerlinBus::new(dynbus, 0x5d),
+            MockPower::new(),
+            BerlinConfig::default(),
+            &GT9897_DATA,
+        )) {
+            Ok(c) => c,
+            Err(_) => return TestResult::Fail("GT9897 probe failed on valid fixture"),
+        };
+        if core.ic_data() != &GT9897_DATA || core.touch_data_addr() != FIXTURE_TOUCH_ADDR {
+            return TestResult::Fail("GT9897 probe stored wrong ic data / touch addr");
+        }
+        let writes = bus.writes();
+        for addr in [0x1000Cu32, 0x10068] {
+            if !writes.contains(&addr.to_be_bytes().to_vec()) {
+                return TestResult::Fail("GT9897 probe never addressed an A-variant register");
+            }
+        }
+        for addr in [0x10014u32, 0x10070] {
+            if writes.contains(&addr.to_be_bytes().to_vec()) {
+                return TestResult::Fail("GT9897 probe addressed a GT9916 D-variant register");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/goodix-berlin",
+        smoke_berlin_probe_gt9897_a_variant_addresses
+    );
 
     fn smoke_berlin_probe_bus_failure() -> TestResult {
         let bus = Arc::new(MockBus::new());
