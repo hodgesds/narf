@@ -72,7 +72,7 @@ static UART_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// `base` must be reachable at the I/O-port boundary; the
 /// scratch-register probe is side-effect-free for the rest of
 /// the system. No concurrent caller modifies the same port.
-pub unsafe fn init(base: usize, kind: UartKind) {
+pub unsafe fn init(base: usize, kind: UartKind, _clock_hz: Option<u32>) {
     debug_assert_eq!(
         kind,
         UartKind::Uart16550,

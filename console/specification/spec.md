@@ -25,6 +25,17 @@ format. Later: kernel-facing `log` / `tracing` integration.
 /// for legacy 0x3F8 UART).
 pub fn early_init(base: PhysAddr, uart: UartKind);
 
+/// `early_init` with the UART input clock in Hz when the platform
+/// states one (aarch64: the devicetree's fixed-clock `uartclk`).
+/// The PL011 backend derives baud divisors from it; `None` keeps
+/// the QEMU virt 24 MHz assumption for a UART firmware left
+/// disabled, and a firmware-enabled UART keeps its line settings.
+pub fn early_init_with_clock(base: PhysAddr, uart: UartKind, clock_hz: Option<u32>);
+
+/// PL011 `(IBRD, FBRD)` for `baud` from `clock_hz`; `None` when
+/// either is zero or the divisor does not fit.
+pub fn pl011_baud_divisors(clock_hz: u32, baud: u32) -> Option<(u32, u32)>;
+
 /// Called by `memory/` during MMU bring-up, *after* it has mapped
 /// the UART's physical range into the kernel virtual address space
 /// but *before* the final `CR3` write (x86_64) or `SCTLR_EL1.M=1`

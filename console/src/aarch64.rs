@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! PL011 UART backend for aarch64 (QEMU `virt` at 0x0900_0000 by default).
+//! PL011 UART backend for aarch64. The base comes from the devicetree
+//! (`boot::aarch64::select_console`); QEMU `virt`'s 0x0900_0000 is only
+//! the fallback when the tree names none the boot map covers.
 //!
 //! Register layout (offsets from MMIO base):
 //!   0x000: DR      — data
@@ -29,18 +31,25 @@ const CR_UARTEN: u32 = 1 << 0;
 const CR_TXE: u32 = 1 << 8;
 const CR_RXE: u32 = 1 << 9;
 
-/// Initialise PL011 to 8N1, 115200 baud assuming a 24 MHz UARTCLK (QEMU virt).
+/// Initialise PL011 to 8N1, 115200 baud.
 ///
 /// A UART the firmware already enabled is left at its line settings, only
-/// making sure TX and RX are on: the divisors depend on a UARTCLK only the
-/// firmware knows (the Raspberry Pi's is 48 MHz, so 24 MHz divisors would
-/// halve the baud rate). Linux's `pl011` earlycon never reprograms the line
-/// either. QEMU resets the PL011 with UARTEN clear, so it still gets the
-/// full sequence below.
+/// making sure TX and RX are on: the divisors depend on a UARTCLK the
+/// devicetree may not state (the Raspberry Pi 4's is not 24 MHz and its
+/// exact rate is unresolved, so reprogramming from an assumed clock
+/// would garble the baud rate). Linux's `pl011` earlycon never
+/// reprograms the line either.
+///
+/// A UART left disabled gets the full sequence, with divisors derived
+/// from `clock_hz` when the tree states one. Without a stated clock
+/// the QEMU `virt` 24 MHz assumption stands — QEMU resets its PL011
+/// with UARTEN clear and states no other rate in older trees, and it
+/// is the only target that reaches this path without firmware having
+/// configured the UART first.
 ///
 /// # Safety
 /// `base` points at a PL011 MMIO register block the CPU can reach.
-pub unsafe fn init(base: usize, kind: UartKind) {
+pub unsafe fn init(base: usize, kind: UartKind, clock_hz: Option<u32>) {
     debug_assert_eq!(kind, UartKind::Pl011);
     // SAFETY: MMIO read of CR, and a write that only sets TXE|RXE on an
     // enabled UART.
@@ -51,12 +60,15 @@ pub unsafe fn init(base: usize, kind: UartKind) {
             return;
         }
     }
+    let (ibrd, fbrd) = clock_hz
+        .and_then(|hz| super::pl011_baud_divisors(hz, 115_200))
+        // QEMU virt fallback: 24 MHz / (16 * 115200) = 13.02.
+        .unwrap_or((13, 1));
     // SAFETY: PL011 programming sequence — disable, program divisors, enable.
     unsafe {
         write_u32((base + CR) as *mut u32, 0); // disable UART
-                                               // 24 MHz / (16 * 115200) = 13.02; ibrd=13, fbrd = round(0.02*64) = 1.
-        write_u32((base + IBRD) as *mut u32, 13);
-        write_u32((base + FBRD) as *mut u32, 1);
+        write_u32((base + IBRD) as *mut u32, ibrd);
+        write_u32((base + FBRD) as *mut u32, fbrd);
         write_u32((base + LCR_H) as *mut u32, (1 << 4) | (0b11 << 5)); // FIFO, 8 bits
         write_u32((base + CR) as *mut u32, (1 << 9) | (1 << 8) | 1); // RXE|TXE|UARTEN
     }

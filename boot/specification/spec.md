@@ -96,6 +96,7 @@ pub struct BootInfo {         // post-validation, trusted
     pub cmdline: &'static str,
     pub uart_phys: PhysAddr,  // for console::early_init
     pub uart_virt: VirtAddr,  // for console::remap_to_virtual (set by memory/ during MMU bringup)
+    pub uart_clock_hz: Option<u32>, // console UART clock when the platform states one; None = unstated, never invented
 }
 
 pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError>;

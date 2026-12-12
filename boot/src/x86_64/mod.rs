@@ -284,6 +284,7 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         cmdline: cmdline(),
         uart_phys: PhysAddr::new(UART_DEFAULT_PORT as u64),
         uart_virt: VirtAddr::new(UART_DEFAULT_PORT as u64), // pre-MMU identity
+        uart_clock_hz: None,
         dtb_phys: None,
         acpi_rsdp_phys: rsdp,
         initramfs,

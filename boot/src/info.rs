@@ -61,6 +61,12 @@ pub struct BootInfo {
     /// UART pre-MMU); Wave 2's MMU bring-up replaces this with the real
     /// kernel-virtual mapping.
     pub uart_virt: VirtAddr,
+    /// Input clock of the console UART in Hz, when the platform states
+    /// one (aarch64: the devicetree's fixed-clock `uartclk`, or QEMU
+    /// virt's 24 MHz on the fallback base). `None` when it does not —
+    /// the Pi 4's tree states no UART rate, and none is invented; the
+    /// firmware's line settings stand.
+    pub uart_clock_hz: Option<u32>,
     /// Physical address of the device tree blob (aarch64) or 0 on
     /// x86_64. Subsystems that need DTB-described topology (PCIe host
     /// bridge, etc.) walk this directly.

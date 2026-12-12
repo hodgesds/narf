@@ -882,9 +882,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         // tables map.
         // SAFETY: boot CPU, boot identity map still installed, the loader's
         // devicetree untouched.
-        let console_base =
+        let (console_base, console_clock_hz) =
             unsafe { narf_boot::aarch64::select_console(&raw, crate::aarch64::loaded_low()) };
-        console::early_init(console_base, UartKind::Pl011);
+        console::early_init_with_clock(console_base, UartKind::Pl011, console_clock_hz);
 
         // Physical relocation must move the active BSP stack with the image.
         // Catch a stale direct-map alias before the source image is donated to
