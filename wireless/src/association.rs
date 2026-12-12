@@ -102,10 +102,7 @@ impl SecurityMode {
     /// Any RSN-protected mode (Privacy bit, RSNE in the request). An
     /// unprotected external association carries no Privacy bit.
     pub fn is_rsn(self) -> bool {
-        match self {
-            Self::Open | Self::External { privacy: false, .. } => false,
-            _ => true,
-        }
+        !matches!(self, Self::Open | Self::External { privacy: false, .. })
     }
 }
 
