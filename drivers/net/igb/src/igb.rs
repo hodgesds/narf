@@ -1785,9 +1785,11 @@ pub struct Igb {
     suspended: AtomicBool,
     detached: AtomicBool,
     /// Set while [`Igb::recover`] owns the reset sequence: TX posts
-    /// fail fast instead of racing the ring reprogram (the fresh
-    /// ring's TDT is re-zeroed by recovery, so a post landing
-    /// mid-reset would be silently dropped).
+    /// fail fast and the RX drains take nothing instead of racing the
+    /// ring reprogram (the fresh ring's TDT is re-zeroed by recovery,
+    /// so a post landing mid-reset would be silently dropped). Both
+    /// re-check it under their ring lock (`tx_state` / `rx_head`),
+    /// which `recover` takes once after raising it.
     recovering: AtomicBool,
     rx_head: IrqSafeSpinLock<u16>,
     /// Reject nested/concurrent drains while an RX callback owns the current
@@ -3261,6 +3263,20 @@ impl Igb {
         if self.recovering.swap(true, Ordering::AcqRel) {
             return Err(IgbError::Other("igb TX recovery already in progress"));
         }
+        // Quiesce the datapath before touching the device (Linux
+        // `igb_down`: `netif_tx_disable` takes the TX queue lock and
+        // `napi_disable` waits out the RX poll before the rings are
+        // cleaned and the MAC reset). TX posting and the RX drains
+        // check `recovering` under `tx_state` / `rx_head`, so taking
+        // each lock once here waits out the one already inside — its
+        // descriptor and doorbell land before the reset — and every
+        // later one backs off until recovery ends. Without this a TX
+        // post still spinning for ring space could ring TDT with its
+        // stale cursor against the zeroed, reprogrammed ring, and the
+        // RX drain could re-arm slots and move RDT under the rebuild
+        // (or run nested in this reset's own spin-waits).
+        drop(self.tx_state.lock());
+        drop(self.rx_head.lock());
         let result = self.recover_inner();
         self.recovering.store(false, Ordering::Release);
         if result.is_ok() {
@@ -3584,9 +3600,17 @@ impl Igb {
             return Err(IgbError::UnsupportedOffload);
         }
         let mut ticket = None;
+        let mut quiesced = false;
         let posted = narf_scheduler::responsive_spin_until(
             || {
                 let mut state = self.tx_state.lock();
+                // Re-checked under the ring lock on every try: `recover`
+                // takes this lock after raising the flag, so a post
+                // either lands before the reset or never.
+                if self.recovering.load(Ordering::Acquire) {
+                    quiesced = true;
+                    return true;
+                }
                 self.reclaim_tx_locked(&mut state);
                 let Some(reserved) = state.reserve() else {
                     return false;
@@ -3606,6 +3630,9 @@ impl Igb {
             },
             narf_time::Deadline::after_ms(250),
         );
+        if quiesced {
+            return Err(IgbError::Other("igb TX recovery in progress"));
+        }
         if !posted {
             self.stats.note_tx_error();
             return Err(IgbError::TxTimeout);
@@ -3633,9 +3660,15 @@ impl Igb {
             return Err(IgbError::QueueTooSmall);
         }
         let mut data_ticket = None;
+        let mut quiesced = false;
         let posted = narf_scheduler::responsive_spin_until(
             || {
                 let mut state = self.tx_state.lock();
+                // Re-checked under the ring lock (see `tx`).
+                if self.recovering.load(Ordering::Acquire) {
+                    quiesced = true;
+                    return true;
+                }
                 self.reclaim_tx_locked(&mut state);
                 let Some((ctx_ticket, data)) = state.reserve_pair() else {
                     return false;
@@ -3662,6 +3695,9 @@ impl Igb {
             },
             narf_time::Deadline::after_ms(250),
         );
+        if quiesced {
+            return Err(IgbError::Other("igb TX recovery in progress"));
+        }
         if !posted {
             self.stats.note_tx_error();
             return Err(IgbError::TxTimeout);
@@ -3694,6 +3730,12 @@ impl Igb {
             return 0;
         }
         let mut head = self.rx_head.lock();
+        // `recover` rebuilds the ring and resets the head: receive
+        // nothing while it owns the device (it takes this lock once
+        // after raising the flag).
+        if self.recovering.load(Ordering::Acquire) {
+            return 0;
+        }
         let idx = *head as usize;
         let ring_phys = self.rx_ring_buf.dma_addr().raw();
         let desc_ptr = narf_memory::PhysAddr::new(ring_phys + (idx * 16) as u64)
@@ -3762,6 +3804,12 @@ impl Igb {
             return 0;
         }
         let mut head = self.rx_head.lock();
+        // Drain nothing while `recover` owns the ring (see `rx`).
+        let limit = if self.recovering.load(Ordering::Acquire) {
+            0
+        } else {
+            limit
+        };
         let mut idx = *head as usize;
         let ring_phys = self.rx_ring_buf.dma_addr().raw();
         let mut drained = 0usize;
@@ -3830,6 +3878,12 @@ impl Igb {
             return frames;
         }
         let mut head = self.rx_head.lock();
+        // Drain nothing while `recover` owns the ring (see `rx`).
+        let limit = if self.recovering.load(Ordering::Acquire) {
+            0
+        } else {
+            limit
+        };
         let mut idx = *head as usize;
         let ring_phys = self.rx_ring_buf.dma_addr().raw();
         while frames.len() < limit {
@@ -3909,7 +3963,12 @@ impl Igb {
     }
 
     /// Whether queue 0 has a completed descriptor at the software head.
+    /// False while `recover` owns the ring, whose drains take nothing
+    /// then, so the NAPI loop waits instead of polling it.
     fn rx_has_pending(&self) -> bool {
+        if self.recovering.load(Ordering::Acquire) {
+            return false;
+        }
         let idx = *self.rx_head.lock() as usize;
         // SAFETY: coherent RX ring; `idx < RX_RING_LEN`. The status/error
         // dword (with DD) sits at byte 8 of the slot and is the only field
@@ -6626,6 +6685,44 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/igb", smoke_igb_tx_timeout_recovery_fixture);
+
+    /// While `recover` owns the device the RX drains must not touch
+    /// the ring it is rebuilding (Linux `igb_down`: `napi_disable`
+    /// before the rings are cleaned and the MAC reset): a completed
+    /// descriptor stays put, the head does not move, the NAPI loop
+    /// sees nothing pending, and the frame is received once recovery
+    /// ends.
+    fn smoke_igb_rx_quiesced_during_recovery() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        // Hardware completed slot 0: DD | EOP, 64 bytes (write-back
+        // qword 1: status/error at bits 31:0, length at bits 47:32).
+        // SAFETY: fixture-owned coherent RX ring; slot 0 is in bounds.
+        unsafe {
+            let upper = u64::from(super::ADV_RXD_STAT_DD | super::ADV_RXD_STAT_EOP) | (64u64 << 32);
+            core::ptr::write_volatile(device.rx_ring_buf.cpu_mut_ptr_at::<u64>(8), upper.to_le());
+        }
+        device.recovering.store(true, Ordering::Release);
+        let mut out = [0u8; 128];
+        let copied = device.rx(&mut out);
+        let drained = device.rx_drain_in_place(4, |_| {});
+        let pending = device.rx_has_pending();
+        device.recovering.store(false, Ordering::Release);
+        if copied != 0 || drained != 0 {
+            return TestResult::Fail("igb RX consumed a descriptor during recovery");
+        }
+        if pending {
+            return TestResult::Fail("igb RX reported work while recovery owns the ring");
+        }
+        if *device.rx_head.lock() != 0 {
+            return TestResult::Fail("igb RX head moved during recovery");
+        }
+        if device.rx(&mut out) != 64 {
+            return TestResult::Fail("igb RX did not resume after recovery");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/igb", smoke_igb_rx_quiesced_during_recovery);
 
     /// STATUS decode fixture (issue #791). The words are built
     /// from the Intel 82576 datasheet §8.2.2 (STATUS 0x00008:
