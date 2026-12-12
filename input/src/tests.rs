@@ -718,8 +718,8 @@ fn smoke_goodix_addresses_and_constants() -> TestResult {
     if I2C_ADDR_SECONDARY != 0x14 {
         return TestResult::Fail("secondary I²C addr = 0x14");
     }
-    if MAX_TOUCH_POINTS != 5 {
-        return TestResult::Fail("GT911 reports up to 5 simultaneous touches");
+    if MAX_TOUCH_POINTS != 10 {
+        return TestResult::Fail("GT9xx family reports up to 10 simultaneous touches");
     }
     if REG_STATUS != 0x814E {
         return TestResult::Fail("status register = 0x814E");
@@ -769,10 +769,10 @@ kernel_test_in!(
 
 fn smoke_goodix_coord_report_rejects_overflow() -> TestResult {
     use crate::goodix::{CoordReport, GoodixError};
-    let buf = [0xFFu8; 64]; // status byte low nibble = 0xF (15) > 5
+    let buf = [0xFFu8; 64]; // status byte low nibble = 0xF (15) > 10
     match CoordReport::parse(&buf) {
         Err(GoodixError::BadCount) => TestResult::Pass,
-        _ => TestResult::Fail("touch count > 5 must be rejected"),
+        _ => TestResult::Fail("touch count > 10 must be rejected"),
     }
 }
 kernel_test_in!("input/goodix", smoke_goodix_coord_report_rejects_overflow);
