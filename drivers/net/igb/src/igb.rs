@@ -1373,6 +1373,10 @@ const ADV_RXD_STAT_EOP: u32 = 1 << 1;
 pub const ADVTXD_DTYP_DATA: u32 = 0x0030_0000;
 /// Advanced TX context descriptor type (bits[21:20] = 0b10).
 pub const ADVTXD_DTYP_CTXT: u32 = 0x0020_0000;
+/// VLE — VLAN packet enable (bit 30 of cmd_type_len): insert the
+/// context descriptor's VLAN tag. Linux: e1000_82575.h
+/// E1000_ADVTXD_DCMD_VLE = 0x40000000, set by `igb_tx_cmd_type`.
+pub const ADVTXD_DCMD_VLE: u32 = 1 << 30;
 pub const ADVTXD_DCMD_DEXT: u32 = 1 << 29;
 pub const ADVTXD_DCMD_RS: u32 = 1 << 27;
 pub const ADVTXD_DCMD_IFCS: u32 = 1 << 25;
@@ -1654,9 +1658,9 @@ impl AdvRxDescWb {
 impl AdvTxCtxtDesc {
     /// Build a VLAN-insertion context descriptor: the tag rides in
     /// bits[31:16] of `vlan_macip_lens` (Linux `IGB_TX_FLAGS_VLAN_MASK`
-    /// / `IGB_TX_FLAGS_VLAN_SHIFT`). The following data descriptor is
-    /// an ordinary data descriptor; the chip inserts the tag on the
-    /// wire. A combined TSO+VLAN descriptor ORs the tag into
+    /// / `IGB_TX_FLAGS_VLAN_SHIFT`). The following data descriptor
+    /// must set DCMD.VLE ([`ADVTXD_DCMD_VLE`]) for the chip to insert
+    /// the tag on the wire. A combined TSO+VLAN descriptor ORs the tag into
     /// [`AdvTxCtxtDesc::new_tso_v4`]'s `vlan_macip_lens`.
     pub fn new_vlan(tag: u16) -> Self {
         AdvTxCtxtDesc {
@@ -3620,8 +3624,8 @@ impl Igb {
     }
 
     /// Transmit a single Ethernet frame with VLAN insertion: a context
-    /// descriptor carrying the tag precedes the ordinary data
-    /// descriptor, and completion waits on the data descriptor's DD
+    /// descriptor carrying the tag precedes a data descriptor with
+    /// DCMD.VLE set, and completion waits on the data descriptor's DD
     /// (which also releases the context slot through reclaim). The
     /// plain path is untouched — only a frame that actually requests a
     /// tag takes the two-slot path.
@@ -3649,7 +3653,11 @@ impl Igb {
                         core::ptr::write_volatile(buffer.cpu_mut_ptr_at::<u8>(i as u64), *byte);
                     }
                 }
-                let descriptor = Self::tx_descriptor(buffer.dma_addr().raw(), frame.len());
+                let mut descriptor = Self::tx_descriptor(buffer.dma_addr().raw(), frame.len());
+                // DCMD.VLE makes the chip insert the context's tag (Linux
+                // `igb_tx_cmd_type`); without it the tag is ignored and
+                // the frame leaves untagged.
+                descriptor.cmd_type_len |= ADVTXD_DCMD_VLE;
                 self.post_tx_pair_locked(
                     &state,
                     ctx_ticket,
@@ -6093,6 +6101,39 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/igb", smoke_igb_vlan_tx_context_and_pair);
+
+    /// The data descriptor of a VLAN-insertion pair carries DCMD.VLE
+    /// (cmd_type_len bit 30, Linux `E1000_ADVTXD_DCMD_VLE` 0x4000_0000,
+    /// set by `igb_tx_cmd_type` for a tagged skb): without it the chip
+    /// ignores the context descriptor's tag and sends the frame
+    /// untagged.
+    fn smoke_igb_vlan_tx_data_desc_sets_vle() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
+        let mut meta = TxMeta::plain();
+        meta.vlan_tag = Some(100);
+        if device.tx(&[0xAAu8; 64], &meta).is_err() {
+            return TestResult::Fail("igb VLAN TX did not complete on the fake device");
+        }
+        // Fresh ring: context descriptor in slot 0, data in slot 1;
+        // cmd_type_len is the dword at byte 8 of the data descriptor.
+        // SAFETY: fixture-owned coherent TX ring; both offsets in slot 0/1.
+        let (ctx_vlan_macip, data_cmd) = unsafe {
+            (
+                core::ptr::read_volatile(device.tx_ring_buf.cpu_ptr_at::<u32>(0)),
+                core::ptr::read_volatile(device.tx_ring_buf.cpu_ptr_at::<u32>(16 + 8)),
+            )
+        };
+        if ctx_vlan_macip >> 16 != 100 {
+            return TestResult::Fail("igb VLAN TX context descriptor lost the tag");
+        }
+        if data_cmd & 0x4000_0000 == 0 {
+            return TestResult::Fail("igb VLAN TX data descriptor lacks DCMD.VLE");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/igb", smoke_igb_vlan_tx_data_desc_sets_vle);
 
     fn smoke_igb_wol_filters_and_registers() -> TestResult {
         if REG_WUC != 0x5800 || REG_WUFC != 0x5808 || REG_WUS != 0x5810 {
