@@ -139,6 +139,16 @@ pub trait UserBackend: core::fmt::Debug + Send + Sync {
     fn media_gt_act_freq_mhz(&self) -> Option<u32> {
         None
     }
+    /// GuC-PC-requested frequency in MHz for GT1 (`RPNSWREQ`, Linux xe
+    /// cur_freq). Default: no source, reads empty.
+    fn media_gt_cur_freq_mhz(&self) -> Option<u32> {
+        None
+    }
+    /// Masked perf-limit throttle reasons for GT1
+    /// (`MTL_MEDIA_PERF_LIMIT_REASONS`). Default: no source.
+    fn media_gt_throttle_reasons(&self) -> Option<u32> {
+        None
+    }
     /// Confirmed SLPC status (limits, range, profile) for the main graphics GT (GT0).
     fn main_gt_slpc_status(&self) -> Option<crate::intel_gpu_slpc::Status> {
         None
@@ -149,6 +159,16 @@ pub trait UserBackend: core::fmt::Debug + Send + Sync {
     }
     /// Actual measured CAGF operating frequency in MHz for the main graphics GT (GT0).
     fn main_gt_act_freq_mhz(&self) -> Option<u32> {
+        None
+    }
+    /// GuC-PC-requested frequency in MHz for GT0 (`RPNSWREQ`, Linux xe
+    /// cur_freq / i915 rps_cur_freq_mhz). Default: no source.
+    fn main_gt_cur_freq_mhz(&self) -> Option<u32> {
+        None
+    }
+    /// Masked perf-limit throttle reasons for GT0
+    /// (`GT0_PERF_LIMIT_REASONS`, Gen11+). Default: no source.
+    fn main_gt_throttle_reasons(&self) -> Option<u32> {
         None
     }
     /// Cached physical automatic global-reset availability for this live user

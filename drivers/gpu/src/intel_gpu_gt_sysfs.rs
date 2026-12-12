@@ -27,12 +27,15 @@
 //!   - `gtidle/name`: "gt0-rc6\n"
 //!
 //! Values with no live source read empty rather than invented: Linux xe's
-//! `cur_freq` is the frequency GuC PC requested from PCODE and `act_freq`
-//! the PCODE-resolved frequency (xe_gt_freq.c), and i915's
-//! `rps_cur_freq_mhz` is the requested frequency, so the SLPC range
-//! minimum is neither, and absent SLPC status there are no fused caps to
-//! publish. No requested-frequency source exists yet, so cur reads empty;
-//! act publishes only the measured CAGF readout.
+//! `cur_freq` is the frequency GuC PC requested from PCODE (`RPNSWREQ`,
+//! xe_guc_pc.c) and `act_freq` the PCODE-resolved frequency
+//! (xe_gt_freq.c), and i915's `rps_cur_freq_mhz` is the requested
+//! frequency, so the SLPC range minimum is neither, and absent SLPC
+//! status there are no fused caps to publish. Throttle reasons come
+//! from `GT0_PERF_LIMIT_REASONS` (xe_gt_throttle.c; i915
+//! `throttle_reason_*`, Gen11+ only) as `freq0/throttle/*` and
+//! `throttle_reason_*`; where the register has no source they read
+//! empty, never a constant zero.
 
 use alloc::{format, string::String, sync::Arc};
 use narf_filesystem::{
@@ -47,6 +50,7 @@ use crate::intel_gpu_user::UserBackend;
 pub struct MainGtTelemetry {
     pub cur_freq_mhz: Option<u32>,
     pub act_freq_mhz: Option<u32>,
+    pub throttle_reasons: Option<u32>,
     pub rc6_residency_ms: Option<u64>,
     pub min_freq_mhz: Option<u32>,
     pub max_freq_mhz: Option<u32>,
@@ -85,8 +89,9 @@ impl MainGtTelemetry {
             None => (None, None, None),
         };
         Some(Self {
-            cur_freq_mhz: None,
+            cur_freq_mhz: backend.main_gt_cur_freq_mhz(),
             act_freq_mhz,
+            throttle_reasons: backend.main_gt_throttle_reasons(),
             rc6_residency_ms: rc6_ms,
             min_freq_mhz: range.map(|r| r.min_mhz),
             max_freq_mhz: range.map(|r| r.max_mhz),
@@ -98,6 +103,56 @@ impl MainGtTelemetry {
             idle_status,
         })
     }
+}
+
+/// Linux throttle reason bits in sysfs order (xe_gt_throttle.c
+/// `freq0/throttle/*`, i915 `throttle_reason_*`): each attribute is
+/// 0/1, empty where the perf-limit register has no source.
+pub(crate) const THROTTLE_ATTRS: [(&str, &str, u32); 8] = [
+    (
+        "throttle_reason_pl1",
+        "reason_pl1",
+        crate::intel_gpu_slpc::THROTTLE_PL1,
+    ),
+    (
+        "throttle_reason_pl2",
+        "reason_pl2",
+        crate::intel_gpu_slpc::THROTTLE_PL2,
+    ),
+    (
+        "throttle_reason_pl4",
+        "reason_pl4",
+        crate::intel_gpu_slpc::THROTTLE_PL4,
+    ),
+    (
+        "throttle_reason_thermal",
+        "reason_thermal",
+        crate::intel_gpu_slpc::THROTTLE_THERMAL,
+    ),
+    (
+        "throttle_reason_prochot",
+        "reason_prochot",
+        crate::intel_gpu_slpc::THROTTLE_PROCHOT,
+    ),
+    (
+        "throttle_reason_ratl",
+        "reason_ratl",
+        crate::intel_gpu_slpc::THROTTLE_RATL,
+    ),
+    (
+        "throttle_reason_vr_thermalert",
+        "reason_vr_thermalert",
+        crate::intel_gpu_slpc::THROTTLE_VR_THERMALERT,
+    ),
+    (
+        "throttle_reason_vr_tdc",
+        "reason_vr_tdc",
+        crate::intel_gpu_slpc::THROTTLE_VR_TDC,
+    ),
+];
+
+pub(crate) fn throttle_bool(reasons: Option<u32>, mask: u32) -> String {
+    reasons.map_or_else(String::new, |r| format!("{}\n", u32::from(r & mask != 0)))
 }
 
 /// Populate GT0 telemetry attributes on the card's sysfs nodes.
@@ -188,6 +243,19 @@ pub(crate) fn populate_card(
                 },
             )
         });
+        let r = resolve;
+        kobject_add_attr(&gt_kobj, "throttle_reason_status", move || {
+            throttle_bool(
+                r().and_then(|t| t.throttle_reasons),
+                crate::intel_gpu_slpc::PERF_LIMIT_REASONS_MASK,
+            )
+        });
+        for (name, _, mask) in THROTTLE_ATTRS {
+            let r = resolve;
+            kobject_add_attr(&gt_kobj, name, move || {
+                throttle_bool(r().and_then(|t| t.throttle_reasons), mask)
+            });
+        }
     }
 
     // 2) If dev_node is present: /sys/class/drm/card<N>/device/tile0/gt0/
@@ -296,6 +364,21 @@ pub(crate) fn populate_card(
                 Ok(())
             },
         );
+
+        let throttle = get_or_create_child(&freq0, "throttle");
+        let r = resolve;
+        kobject_add_attr(&throttle, "status", move || {
+            throttle_bool(
+                r().and_then(|t| t.throttle_reasons),
+                crate::intel_gpu_slpc::PERF_LIMIT_REASONS_MASK,
+            )
+        });
+        for (_, name, mask) in THROTTLE_ATTRS {
+            let r = resolve;
+            kobject_add_attr(&throttle, name, move || {
+                throttle_bool(r().and_then(|t| t.throttle_reasons), mask)
+            });
+        }
 
         let r = resolve;
         kobject_add_attr(&gtidle, "idle_residency_ms", move || {

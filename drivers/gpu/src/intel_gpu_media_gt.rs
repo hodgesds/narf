@@ -1421,6 +1421,26 @@ impl<M: MmioWindow + Clone, A: crate::intel_gpu_guc_boot::BootAllocator + Clone>
         (raw != u32::MAX).then_some(crate::intel_gpu_slpc::decode(raw & 0x1ff))
     }
 
+    /// GT1's GuC-PC-requested frequency in MHz (`RPNSWREQ` through the
+    /// GSI window, Linux xe cur_freq) while GT1 is published.
+    pub(crate) fn cur_freq_mhz(&self) -> Option<u32> {
+        self.publication()?;
+        crate::intel_gpu_slpc::requested_freq_mhz(
+            self.media.read32(crate::intel_gpu_slpc::RPNSWREQ),
+        )
+    }
+
+    /// GT1's masked perf-limit throttle reasons
+    /// (`MTL_MEDIA_PERF_LIMIT_REASONS`, xe_gt_throttle.c) while GT1 is
+    /// published.
+    pub(crate) fn throttle_reasons(&self) -> Option<u32> {
+        self.publication()?;
+        crate::intel_gpu_slpc::throttle_reasons(
+            self.media
+                .read32(crate::intel_gpu_slpc::MTL_MEDIA_PERF_LIMIT_REASONS),
+        )
+    }
+
     /// Advance start, scheduling or stop by one bounded step.
     pub(crate) fn poll(
         &mut self,

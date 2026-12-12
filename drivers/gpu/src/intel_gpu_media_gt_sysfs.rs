@@ -27,13 +27,17 @@
 //!   - `gtidle/gt1-mc`: MC6 residency in ms
 //!
 //! Values with no live source read empty rather than invented, as on GT0:
-//! cur is the GuC-PC-requested frequency and act the PCODE-resolved one
-//! (Linux xe_gt_freq.c), so the SLPC range minimum is neither, and absent
-//! SLPC status there are no fused media caps to publish.
+//! cur is the GuC-PC-requested frequency (`RPNSWREQ` through GT1's GSI
+//! window) and act the PCODE-resolved one (Linux xe_gt_freq.c), so the
+//! SLPC range minimum is neither, and absent SLPC status there are no
+//! fused media caps to publish. Throttle reasons come from
+//! `MTL_MEDIA_PERF_LIMIT_REASONS` (xe_gt_throttle.c) as
+//! `freq0/throttle/*` and `throttle_reason_*`.
 
 use alloc::{format, string::String, sync::Arc};
 use narf_filesystem::sysfs::{get_or_create_child, kobject_add_attr, Kobject};
 
+use crate::intel_gpu_gt_sysfs::{throttle_bool, THROTTLE_ATTRS};
 use crate::intel_gpu_user::UserBackend;
 
 /// Telemetry metrics snapshot for the standalone Media GT (GT1).
@@ -41,6 +45,7 @@ use crate::intel_gpu_user::UserBackend;
 pub struct MediaGtTelemetry {
     pub cur_freq_mhz: Option<u32>,
     pub act_freq_mhz: Option<u32>,
+    pub throttle_reasons: Option<u32>,
     pub rc6_residency_ms: Option<u64>,
     pub min_freq_mhz: Option<u32>,
     pub max_freq_mhz: Option<u32>,
@@ -76,8 +81,9 @@ impl MediaGtTelemetry {
             None => (None, None, None),
         };
         Some(Self {
-            cur_freq_mhz: None,
+            cur_freq_mhz: backend.media_gt_cur_freq_mhz(),
             act_freq_mhz,
+            throttle_reasons: backend.media_gt_throttle_reasons(),
             rc6_residency_ms: rc6_ms,
             min_freq_mhz: range.map(|r| r.min_mhz),
             max_freq_mhz: range.map(|r| r.max_mhz),
@@ -209,6 +215,21 @@ pub(crate) fn populate_card(
             })
         });
     }
+    {
+        let r = resolve;
+        kobject_add_attr(&gt1_kobj, "throttle_reason_status", move || {
+            throttle_bool(
+                r().and_then(|t| t.throttle_reasons),
+                crate::intel_gpu_slpc::PERF_LIMIT_REASONS_MASK,
+            )
+        });
+        for (name, _, mask) in THROTTLE_ATTRS {
+            let r = resolve;
+            kobject_add_attr(&gt1_kobj, name, move || {
+                throttle_bool(r().and_then(|t| t.throttle_reasons), mask)
+            });
+        }
+    }
 
     // 2) If dev_node is present: /sys/class/drm/card<N>/device/tile0/gt1/
     if let Some(dev) = dev_node {
@@ -273,6 +294,21 @@ pub(crate) fn populate_card(
                     .map_or_else(String::new, |v| format!("{v}\n"))
             })
         });
+
+        let throttle = get_or_create_child(&freq0, "throttle");
+        let r = resolve;
+        kobject_add_attr(&throttle, "status", move || {
+            throttle_bool(
+                r().and_then(|t| t.throttle_reasons),
+                crate::intel_gpu_slpc::PERF_LIMIT_REASONS_MASK,
+            )
+        });
+        for (_, name, mask) in THROTTLE_ATTRS {
+            let r = resolve;
+            kobject_add_attr(&throttle, name, move || {
+                throttle_bool(r().and_then(|t| t.throttle_reasons), mask)
+            });
+        }
 
         kobject_add_attr(&gtidle, "name", move || "gt1-mc\n".into());
         let r = resolve;
