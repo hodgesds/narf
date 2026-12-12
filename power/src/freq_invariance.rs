@@ -13,7 +13,8 @@
 // instead of by a resume hook.
 
 //! How fast each CPU ran since its last tick, for the load averages of the
-//! scheduler (`arch_scale_freq_tick`).
+//! scheduler (`arch_scale_freq_tick`) and for `/proc/cpuinfo`
+//! (`arch_freq_get_on_cpu`, through [`crate::cpu_frequency`]).
 //!
 //! APERF counts at the frequency that the CPU has and MPERF at its base
 //! frequency, both only while it is not idle. What the highest frequency is
@@ -22,7 +23,7 @@
 //! the nominal and the highest one on AMD. A machine that does not say counts as
 //! always at its highest frequency.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_arch::x86_64::cpuid::cpuid;
 use narf_arch::x86_64::msr::{rdmsr, rdmsr_or_gp, rdmsr_or_gp_nested};
@@ -47,22 +48,91 @@ const FULL: u64 = 1 << SHIFT;
 static TURBO_RATIO: AtomicU64 = AtomicU64::new(0);
 static TURBO_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// What a CPU's counters were at its last tick. Only the CPU itself uses it, with
-/// interrupts masked.
+/// What a CPU's counters were at its last tick, and how far they went in it
+/// (`cpu_samples`). Only the CPU itself writes, with interrupts masked. Other
+/// CPUs read the last tick's counts under `seq`, as Linux's
+/// `arch_freq_get_on_cpu` does.
 #[repr(align(64))]
 struct Counters {
     seen: AtomicBool,
     aperf: AtomicU64,
     mperf: AtomicU64,
+    /// Odd while the counts below are written.
+    seq: AtomicU32,
+    acnt: AtomicU64,
+    mcnt: AtomicU64,
+    /// When the counts were taken, in TSC cycles. 0 before the first.
+    at: AtomicU64,
 }
 
-static COUNTERS: [Counters; MAX_CPUS] = [const {
-    Counters {
-        seen: AtomicBool::new(false),
-        aperf: AtomicU64::new(0),
-        mperf: AtomicU64::new(0),
+impl Counters {
+    const fn new() -> Self {
+        Self {
+            seen: AtomicBool::new(false),
+            aperf: AtomicU64::new(0),
+            mperf: AtomicU64::new(0),
+            seq: AtomicU32::new(0),
+            acnt: AtomicU64::new(0),
+            mcnt: AtomicU64::new(0),
+            at: AtomicU64::new(0),
+        }
     }
-}; MAX_CPUS];
+
+    /// Keep the counts of the tick at cycle `at`. Only the CPU itself, with
+    /// interrupts masked.
+    fn publish(&self, sample: TickSample) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.acnt.store(sample.aperf, Ordering::Relaxed);
+        self.mcnt.store(sample.mperf, Ordering::Relaxed);
+        self.at.store(sample.at, Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// The counts of the last tick, never half of one and half of another.
+    fn sample(&self) -> Option<TickSample> {
+        loop {
+            let seq = self.seq.load(Ordering::Acquire);
+            if seq & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let sample = TickSample {
+                aperf: self.acnt.load(Ordering::Relaxed),
+                mperf: self.mcnt.load(Ordering::Relaxed),
+                at: self.at.load(Ordering::Relaxed),
+            };
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == seq {
+                return (sample.at != 0).then_some(sample);
+            }
+        }
+    }
+}
+
+static COUNTERS: [Counters; MAX_CPUS] = [const { Counters::new() }; MAX_CPUS];
+
+/// Whether APERF and MPERF can be read. A read that faulted turns this off for
+/// good (Linux clears `X86_FEATURE_APERFMPERF`'s use).
+static READABLE: AtomicBool = AtomicBool::new(true);
+
+/// How far APERF and MPERF went in one tick of a CPU, and when it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TickSample {
+    pub(crate) aperf: u64,
+    pub(crate) mperf: u64,
+    /// TSC cycles.
+    pub(crate) at: u64,
+}
+
+/// How far APERF and MPERF went in the last tick of `cpu` (`cpu_samples`, for
+/// `arch_freq_get_on_cpu`). `None` before its second tick. Every CPU reads its
+/// own counters over its own tick, so the two threads of a core agree as their
+/// counters do, whatever else runs on them.
+pub(crate) fn last_tick(cpu: usize) -> Option<TickSample> {
+    COUNTERS.get(cpu)?.sample()
+}
 
 /// `arch_set_max_freq_ratio`: without turbo the base frequency is the highest.
 pub(crate) fn set_turbo_disabled(disabled: bool) {
@@ -80,12 +150,12 @@ fn scale(aperf: u64, mperf: u64, max_ratio: u64) -> Option<u32> {
     }
 }
 
-/// [`narf_scheduler::pelt::set_frequency_hook`]: in the tick of `cpu`.
-fn measure(cpu: usize) -> Option<u32> {
-    let turbo = TURBO_RATIO.load(Ordering::Relaxed);
-    if turbo == 0 {
-        // `disable_freq_invariance_workfn` sets every CPU back.
-        return Some(FULL as u32);
+/// `arch_scale_freq_tick`: how far APERF and MPERF went since the last tick of
+/// `cpu`, also kept for [`last_tick`]. `None` at the first tick, after the
+/// counters went back, or when they cannot be read.
+fn tick_counts(cpu: usize) -> Option<(u64, u64)> {
+    if !READABLE.load(Ordering::Relaxed) {
+        return None;
     }
     let last = COUNTERS.get(cpu)?;
     let (aperf, mperf) = if last.seen.load(Ordering::Relaxed) {
@@ -94,8 +164,9 @@ fn measure(cpu: usize) -> Option<u32> {
     } else {
         let read = (rdmsr_or_gp_nested(MSR_APERF), rdmsr_or_gp_nested(MSR_MPERF));
         let (Ok(aperf), Ok(mperf)) = read else {
+            READABLE.store(false, Ordering::Relaxed);
             TURBO_RATIO.store(0, Ordering::Relaxed);
-            return Some(FULL as u32);
+            return None;
         };
         (aperf, mperf)
     };
@@ -107,11 +178,31 @@ fn measure(cpu: usize) -> Option<u32> {
     if !last.seen.swap(true, Ordering::Relaxed) || aperf < before.0 || mperf < before.1 {
         return None;
     }
+    let counts = (aperf - before.0, mperf - before.1);
+    last.publish(TickSample {
+        aperf: counts.0,
+        mperf: counts.1,
+        at: narf_time::now_cycles(),
+    });
+    Some(counts)
+}
+
+/// [`narf_scheduler::pelt::set_frequency_hook`]: in the tick of `cpu`.
+fn measure(cpu: usize) -> Option<u32> {
+    // The counts are kept for `/proc/cpuinfo` even when the scheduler does
+    // not scale by them, as `arch_scale_freq_tick` keeps them.
+    let counts = tick_counts(cpu);
+    let turbo = TURBO_RATIO.load(Ordering::Relaxed);
+    if turbo == 0 {
+        // `disable_freq_invariance_workfn` sets every CPU back.
+        return Some(FULL as u32);
+    }
+    let (aperf, mperf) = counts?;
     let max_ratio = match TURBO_DISABLED.load(Ordering::Relaxed) {
         true => FULL,
         false => turbo,
     };
-    let scale = scale(aperf - before.0, mperf - before.1, max_ratio);
+    let scale = scale(aperf, mperf, max_ratio);
     if scale.is_none() {
         // "Scheduler frequency invariance went wobbly, disabling!"
         TURBO_RATIO.store(0, Ordering::Relaxed);
@@ -202,12 +293,14 @@ pub fn install() -> bool {
     } else {
         None
     };
-    let Some(ratio) = ratio.filter(|&ratio| ratio != 0) else {
-        return false;
-    };
-    TURBO_RATIO.store(ratio, Ordering::Relaxed);
+    let ratio = ratio.filter(|&ratio| ratio != 0);
+    if let Some(ratio) = ratio {
+        TURBO_RATIO.store(ratio, Ordering::Relaxed);
+    }
+    // Every tick reads the counters, for `/proc/cpuinfo`, even when the
+    // highest frequency is not known and nothing is scaled.
     narf_scheduler::pelt::set_frequency_hook(measure);
-    true
+    ratio.is_some()
 }
 
 #[cfg(feature = "kernel-test")]
