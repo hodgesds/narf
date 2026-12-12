@@ -480,6 +480,53 @@ pub(crate) fn queue_sized(
     Ok(())
 }
 
+/// Recover one live transmit ring whose completion never arrived, leaving
+/// every receive register alone. Linux `igc_disable_tx_ring_hw` clears
+/// TXDCTL.QUEUE_ENABLE with SWFLUSH set, then `igc_configure_tx_ring`
+/// reprograms the ring empty (base, length, head = tail = 0) with the queue
+/// enabled again. Unlike Linux, wait for the queue to report stopped before
+/// rewriting its head, as [`queue_sized`] does. The caller restarts its
+/// software tail at slot 0 only after this succeeds.
+pub(crate) fn reset_tx_ring(
+    r: &impl Registers,
+    q: usize,
+    tx: u64,
+    count: usize,
+) -> Result<(), IgcError> {
+    if q >= 4 || tx & 127 != 0 || !(64..=4096).contains(&count) || count % 8 != 0 {
+        return Err(IgcError::Other("invalid DMA ring geometry"));
+    }
+    let base = 0xe000 + q as u64 * 0x40;
+    let txdctl = base + 0x28;
+    r.write(txdctl, (r.read(txdctl) & !(1 << 25)) | (1 << 26));
+    r.flush();
+    poll(r, txdctl, 1 << 25, 0)?;
+    r.write(txdctl, 0);
+    r.write(base, tx as u32);
+    r.write(base + 4, (tx >> 32) as u32);
+    r.write(base + 8, (count * 16) as u32);
+    r.write(base + 0x10, 0);
+    r.write(base + 0x18, 0);
+    r.write(base + 0x38, 0);
+    r.write(base + 0x3c, 0);
+    r.flush();
+    for (register, expected) in [
+        (base, tx as u32),
+        (base + 4, (tx >> 32) as u32),
+        (base + 8, (count * 16) as u32),
+        (base + 0x10, 0),
+        (base + 0x18, 0),
+    ] {
+        if r.read(register) != expected {
+            return Err(IgcError::Other("TX ring reset readback failed"));
+        }
+    }
+    // The thresholds `queue_sized` programs, now with QUEUE_ENABLE.
+    r.write(txdctl, 8 | (1 << 8) | (1 << 25));
+    r.flush();
+    poll(r, txdctl, 1 << 25, 1 << 25)
+}
+
 /// Activate already prepared, retained rings and installed interrupt routes.
 /// The callback grants and verifies PCI bus mastering under current authority.
 /// Linux igc_configure enables TCTL/RCTL before configuring live queues. Do
