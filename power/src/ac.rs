@@ -64,6 +64,24 @@ pub enum AcError {
     EvalFailed,
     /// `_PSR` must return an integer, never a fabricated zero.
     InvalidValue,
+    /// `_PSR` aborted because its EC read timed out (ACPICA `AE_TIME`):
+    /// transient, unlike the errors above — the adapter is fine and the
+    /// next read may succeed. Callers report the state as unknown and keep
+    /// their cached line state, as Linux's `acpi_ac_get_state` does
+    /// (Refs #2745).
+    Timeout,
+}
+
+impl AcError {
+    /// Classify a failed `_PSR` evaluation: missing method, EC timeout,
+    /// or a present method that failed for another reason.
+    pub fn from_aml(error: narf_aml::AmlError) -> Self {
+        match error {
+            narf_aml::AmlError::MethodNotFound => Self::MethodMissing,
+            narf_aml::AmlError::Timeout => Self::Timeout,
+            _ => Self::EvalFailed,
+        }
+    }
 }
 
 /// AC line transition event. Carried to subscribers via [`notify`].
@@ -90,10 +108,7 @@ impl AcAdapter {
         // `_PSR` must return an Integer: a void method fails closed
         // with `NoReturnValue` instead of reading as a fabricated
         // 0 (off-line).
-        let value = evaluate_method_value(&method, &[]).map_err(|error| match error {
-            narf_aml::AmlError::MethodNotFound => AcError::MethodMissing,
-            _ => AcError::EvalFailed,
-        })?;
+        let value = evaluate_method_value(&method, &[]).map_err(AcError::from_aml)?;
         match value {
             Value::Integer(value) => Ok(value != 0),
             _ => Err(AcError::InvalidValue),
@@ -437,6 +452,21 @@ mod tests {
     use super::*;
     use core::sync::atomic::{AtomicU32, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// #2745: a timed-out `_PSR` is its own error, not a missing method
+    /// or a generic failure.
+    fn smoke_ac_psr_error_taxonomy() -> TestResult {
+        use narf_aml::AmlError;
+        if AcError::from_aml(AmlError::MethodNotFound) != AcError::MethodMissing
+            || AcError::from_aml(AmlError::Timeout) != AcError::Timeout
+            || AcError::from_aml(AmlError::FieldAccess) != AcError::EvalFailed
+            || AcError::from_aml(AmlError::NoReturnValue) != AcError::EvalFailed
+        {
+            return TestResult::Fail("_PSR AML error collapsed into the wrong AcError");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/ac", smoke_ac_psr_error_taxonomy);
 
     fn smoke_ac_psr_presence_decode() -> TestResult {
         // Drive notify_with directly — bypasses _PSR by definition.
