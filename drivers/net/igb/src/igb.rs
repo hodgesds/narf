@@ -1046,7 +1046,7 @@ const PHY_BMCR_PWRDOWN: u16 = 0x0800;
 /// RCTL word for a WoL-armed suspend: the bring-up receive value,
 /// kept so wake filtering still receives.
 const RCTL_SUSPEND_ARMED: u32 =
-    RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC | RCTL_BSIZE_2K;
+    RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_LPE | RCTL_SECRC | RCTL_BSIZE_2K;
 
 /// RCTL word for an unarmed suspend: receive DMA stopped.
 const RCTL_SUSPEND_OFF: u32 = RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC | RCTL_BSIZE_2K;
@@ -1131,6 +1131,12 @@ const TCTL_PSP: u32 = 1 << 3;
 const RCTL_EN: u32 = 1 << 1;
 const RCTL_UPE: u32 = 1 << 3; // Unicast promiscuous.
 const RCTL_MPE: u32 = 1 << 4; // Multicast promiscuous.
+/// Long packet enable (Linux `E1000_RCTL_LPE` 0x20). Without it the
+/// MAC drops every frame over 1522 bytes regardless of RLPML; Linux
+/// `igb_setup_rctl` sets it unconditionally and lets RLPML bound the
+/// accepted size, which is what every receive-enabled RCTL word here
+/// does too.
+const RCTL_LPE: u32 = 1 << 5;
 const RCTL_BAM: u32 = 1 << 15; // Broadcast accept.
 const RCTL_BSIZE_2K: u32 = 0; // bits[17:16] = 0 → 2 KiB
 const RCTL_BSIZE_16K: u32 = 0x3 << 16; // bits[17:16] = 3 → 16 KiB
@@ -2011,7 +2017,13 @@ impl Igb {
 
             mmio.write32(
                 REG_RCTL,
-                RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC | rctl_bsize(mtu::STD_MTU),
+                RCTL_EN
+                    | RCTL_BAM
+                    | RCTL_UPE
+                    | RCTL_MPE
+                    | RCTL_LPE
+                    | RCTL_SECRC
+                    | rctl_bsize(mtu::STD_MTU),
             );
 
             // RLPML — RX length limit for the programmed MTU (1522
@@ -3165,7 +3177,9 @@ impl Igb {
     /// Program a validated MTU (issue #802): SRRCTL.BSIZEPKT and
     /// RLPML for the new frame size, RCTL.BSIZE via RMW (the
     /// BSIZE field is the `0x3 << 16` bits, i.e. `RCTL_BSIZE_16K`
-    /// doubles as the field mask). Queue 0 only, like bring-up.
+    /// doubles as the field mask) with RCTL.LPE kept set so RLPML,
+    /// not the 1522-byte legacy limit, bounds reception. Queue 0
+    /// only, like bring-up.
     /// Safe to call while suspended — resume re-applies the stored
     /// program from `self.mtu` unconditionally.
     fn program_mtu(&self, program: mtu::MtuProgram) {
@@ -3179,7 +3193,7 @@ impl Igb {
             srrctl |= SRRCTL_DESCTYPE_ADV_ONEBUF;
             self.mmio.write32(q0.srrctl, srrctl);
             let rctl = self.mmio.read32(REG_RCTL);
-            let rctl = (rctl & !RCTL_BSIZE_16K) | rctl_bsize(program.mtu);
+            let rctl = (rctl & !RCTL_BSIZE_16K) | RCTL_LPE | rctl_bsize(program.mtu);
             self.mmio.write32(REG_RCTL, rctl);
             self.mmio.write32(REG_RLPML, program.rx_frame);
         }
@@ -3246,7 +3260,8 @@ impl Igb {
     /// TX-timeout recovery (Linux `igb_tx_timeout` + `igb_reset`
     /// shape): stop the queue-0 DMA engines and the TX/RX units,
     /// master-reset the MAC, reprogram the rings and filters from
-    /// the bring-up values and the live shadows, and restart. The
+    /// the bring-up values, the stored MTU program and the live
+    /// shadows, and restart. The
     /// TX cursor is reset — descriptors posted before the reset
     /// will never complete. A reset that never self-clears reports
     /// `ResetTimeout`; a queue whose ENABLE never reflects reports
@@ -3358,8 +3373,12 @@ impl Igb {
             return Err(IgbError::QueueEnableTimeout);
         }
         // 5. Re-prime the RX descriptors from the pool and
-        // reprogram the RX ring + SRRCTL + RCTL + VET + VFTA
-        // (bring-up step 7), then the RX ENABLE handshake.
+        // reprogram the RX ring + SRRCTL + RCTL + RLPML + VET +
+        // VFTA (bring-up step 7), then the RX ENABLE handshake.
+        // CTRL.RST reset SRRCTL/RCTL/RLPML, so the buffer sizes and
+        // the length limit come from the stored MTU program (as on
+        // resume), not the bring-up default.
+        let program = mtu::mtu_transition(*self.mtu.lock()).expect("stored MTU is always in range");
         let rx_phys = self.rx_ring_buf.dma_addr().raw();
         {
             let pool = self.rx_buf_pool.lock();
@@ -3387,13 +3406,20 @@ impl Igb {
             self.mmio.write32(q0.rdt, (RX_RING_LEN - 1) as u32);
             let mut srrctl = self.mmio.read32(q0.srrctl);
             srrctl &= !(SRRCTL_BSIZEPKT_MASK | SRRCTL_DESCTYPE_MASK);
-            srrctl |= ((FRAME_SIZE as u32) >> SRRCTL_BSIZEPKT_SHIFT) & SRRCTL_BSIZEPKT_MASK;
+            srrctl |= program.srrctl_bsize & SRRCTL_BSIZEPKT_MASK;
             srrctl |= SRRCTL_DESCTYPE_ADV_ONEBUF;
             self.mmio.write32(q0.srrctl, srrctl);
             self.mmio.write32(
                 REG_RCTL,
-                RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC | RCTL_BSIZE_2K,
+                RCTL_EN
+                    | RCTL_BAM
+                    | RCTL_UPE
+                    | RCTL_MPE
+                    | RCTL_LPE
+                    | RCTL_SECRC
+                    | rctl_bsize(program.mtu),
             );
+            self.mmio.write32(REG_RLPML, program.rx_frame);
             self.mmio.write32(REG_VET, VET_8021Q);
             for word in 0..VFTA_WORDS {
                 self.mmio.write32(
@@ -4122,8 +4148,8 @@ mod pm {
         EITR_CNT_IGNR, EITR_START, GPIE_EIAME, GPIE_MULTIPLE_MSIX, GPIE_NSICR, GPIE_PBA,
         IMS_DEFAULT, IMS_VMMB, MDIC_OP_WRITE, MDIC_PHY_ADDR, MDIC_READY, MSIX_VECTOR0_MASK,
         PHY_BMCR, PHY_BMCR_ANENABLE, PHY_BMCR_ANRESTART, PHY_BMCR_PWRDOWN, RCTL_BAM, RCTL_EN,
-        RCTL_MPE, RCTL_SECRC, RCTL_SUSPEND_ARMED, RCTL_SUSPEND_OFF, RCTL_UPE, REG_CTRL, REG_EIAC,
-        REG_EIAM, REG_EIMC, REG_EIMS, REG_EITR0, REG_GPIE, REG_IMC, REG_IMS, REG_IVAR0,
+        RCTL_LPE, RCTL_MPE, RCTL_SECRC, RCTL_SUSPEND_ARMED, RCTL_SUSPEND_OFF, RCTL_UPE, REG_CTRL,
+        REG_EIAC, REG_EIAM, REG_EIMC, REG_EIMS, REG_EITR0, REG_GPIE, REG_IMC, REG_IMS, REG_IVAR0,
         REG_IVAR_MISC, REG_MDIC, REG_RCTL, REG_RLPML, REG_TCTL, REG_WUC, REG_WUFC, REG_WUS,
         SRRCTL_BSIZEPKT_MASK, SRRCTL_DESCTYPE_ADV_ONEBUF, SRRCTL_DESCTYPE_MASK, TCTL_EN, TCTL_PSP,
         TCTL_SUSPEND_OFF,
@@ -4237,7 +4263,7 @@ mod pm {
         phy_write(bank, PHY_BMCR, PHY_BMCR_ANENABLE | PHY_BMCR_ANRESTART);
         bank.write32(
             REG_RCTL,
-            RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC | rctl_bsize(mtu.mtu),
+            RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_LPE | RCTL_SECRC | rctl_bsize(mtu.mtu),
         );
         bank.write32(REG_TCTL, TCTL_EN | TCTL_PSP);
         let mut srrctl = bank.read32(q0.srrctl);
@@ -4756,12 +4782,12 @@ mod tests {
         MRQC_ENABLE_VMDQ, MRQC_ENABLE_VMDQ_RSS_MQ, MRQC_FIELD_IPV4, MRQC_FIELD_IPV4_TCP,
         MRQC_FIELD_IPV4_UDP, MRQC_FIELD_IPV6, MRQC_FIELD_IPV6_TCP, MRQC_FIELD_IPV6_TCP_EX,
         MRQC_FIELD_IPV6_UDP, PHY_BMCR_PWRDOWN, QUEUE_ENABLE, RAH_AV, RCTL_BAM, RCTL_BSIZE_16K,
-        RCTL_EN, RCTL_MPE, RCTL_SECRC, RCTL_SUSPEND_ARMED, RCTL_SUSPEND_OFF, RCTL_UPE, REG_CTRL,
-        REG_EIAC, REG_EIAM, REG_EIMC, REG_EIMS, REG_EITR0, REG_ICR, REG_IMC, REG_IMS, REG_IVAR0,
-        REG_IVAR_MISC, REG_MRQC, REG_RAH0, REG_RAL0, REG_RDBAH, REG_RDBAL, REG_RDH, REG_RDLEN,
-        REG_RDT, REG_RETA_BASE, REG_RLPML, REG_RSSRK_BASE, REG_RXCSUM, REG_RXDCTL0, REG_SRRCTL_Q0,
-        REG_STATUS, REG_TDBAH, REG_TDBAL, REG_TDH, REG_TDLEN, REG_TDT, REG_TXDCTL0, REG_VET,
-        REG_VFTA_BASE, REG_WUC, REG_WUFC, REG_WUS, RETA_REGS, RETA_SIZE, RSS_KEY_SIZE,
+        RCTL_EN, RCTL_LPE, RCTL_MPE, RCTL_SECRC, RCTL_SUSPEND_ARMED, RCTL_SUSPEND_OFF, RCTL_UPE,
+        REG_CTRL, REG_EIAC, REG_EIAM, REG_EIMC, REG_EIMS, REG_EITR0, REG_ICR, REG_IMC, REG_IMS,
+        REG_IVAR0, REG_IVAR_MISC, REG_MRQC, REG_RAH0, REG_RAL0, REG_RDBAH, REG_RDBAL, REG_RDH,
+        REG_RDLEN, REG_RDT, REG_RETA_BASE, REG_RLPML, REG_RSSRK_BASE, REG_RXCSUM, REG_RXDCTL0,
+        REG_SRRCTL_Q0, REG_STATUS, REG_TDBAH, REG_TDBAL, REG_TDH, REG_TDLEN, REG_TDT, REG_TXDCTL0,
+        REG_VET, REG_VFTA_BASE, REG_WUC, REG_WUFC, REG_WUS, RETA_REGS, RETA_SIZE, RSS_KEY_SIZE,
         RXCSUM_CRCOFL, RXCSUM_PCSD, RX_RING_LEN, RX_RING_N, SRRCTL_BSIZEPKT_MASK,
         SRRCTL_DESCTYPE_ADV_ONEBUF, TCTL_EN, TCTL_PSP, TCTL_SUSPEND_OFF, TXD_STAT_DD,
         TX_CTXT_VLAN_MASK, TX_CTXT_VLAN_SHIFT, TX_RING_LEN, TX_RING_N, TX_RING_USABLE,
@@ -6253,7 +6279,7 @@ mod tests {
         }
         // Suspend words: armed keeps receive on for wake filtering;
         // unarmed stops receive DMA; transmit always stops (PSP kept).
-        if RCTL_SUSPEND_ARMED != RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_SECRC {
+        if RCTL_SUSPEND_ARMED != RCTL_EN | RCTL_BAM | RCTL_UPE | RCTL_MPE | RCTL_LPE | RCTL_SECRC {
             return TestResult::Fail("igb armed-suspend RCTL drift");
         }
         if RCTL_SUSPEND_OFF & RCTL_EN != 0
@@ -6627,6 +6653,63 @@ mod tests {
     }
     kernel_test_in!("drivers/net/igb", smoke_igb_tx_timeout_recovery_fixture);
 
+    /// Jumbo receive program across set_mtu and recovery. RCTL.LPE
+    /// (bit 5, Linux `E1000_RCTL_LPE` 0x20) must be set or the MAC
+    /// drops every frame over 1522 bytes regardless of RLPML (Linux
+    /// `igb_setup_rctl` sets it unconditionally). CTRL.RST resets
+    /// SRRCTL/RCTL/RLPML, so recovery must re-apply the stored MTU
+    /// program: SRRCTL.BSIZEPKT ceil((9000 + 22) / 1024) = 9 and
+    /// RLPML 9022, not the 10 KiB pool size and the reset default.
+    fn smoke_igb_jumbo_rctl_lpe_and_recovery_mtu() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        let q0 = queue_regs(0);
+        if device.set_mtu(9000).is_err() {
+            return TestResult::Fail("igb set_mtu(9000) rejected");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let rctl = unsafe { device.mmio.read32(super::REG_RCTL) };
+        if rctl & 0x20 == 0 {
+            return TestResult::Fail("igb set_mtu(9000) left RCTL.LPE clear");
+        }
+        if rctl & RCTL_BSIZE_16K != RCTL_BSIZE_16K {
+            return TestResult::Fail("igb set_mtu(9000) left RCTL.BSIZE below 16K");
+        }
+        // The RAM-backed BAR does not model CTRL.RST clearing the
+        // receive registers, so stand in for the reset here.
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            device.mmio.write32(super::REG_RCTL, 0);
+            device.mmio.write32(REG_RLPML, 0);
+            device.mmio.write32(q0.srrctl, 0);
+        }
+        if device.recover().is_err() {
+            return TestResult::Fail("igb recovery failed on the fake device");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let (rctl, rlpml, srrctl) = unsafe {
+            (
+                device.mmio.read32(super::REG_RCTL),
+                device.mmio.read32(REG_RLPML),
+                device.mmio.read32(q0.srrctl),
+            )
+        };
+        if rctl & RCTL_EN == 0 || rctl & 0x20 == 0 {
+            return TestResult::Fail("igb recovery left RCTL.EN/LPE clear");
+        }
+        if rctl & RCTL_BSIZE_16K != RCTL_BSIZE_16K {
+            return TestResult::Fail("igb recovery dropped RCTL.BSIZE 16K at MTU 9000");
+        }
+        if rlpml != 9022 {
+            return TestResult::Fail("igb recovery did not restore RLPML for MTU 9000");
+        }
+        if srrctl & SRRCTL_BSIZEPKT_MASK != 9 || srrctl & SRRCTL_DESCTYPE_ADV_ONEBUF == 0 {
+            return TestResult::Fail("igb recovery did not restore SRRCTL for MTU 9000");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/igb", smoke_igb_jumbo_rctl_lpe_and_recovery_mtu);
+
     /// STATUS decode fixture (issue #791). The words are built
     /// from the Intel 82576 datasheet §8.2.2 (STATUS 0x00008:
     /// FD bit 0, LU bit 1, SPEED bits 7:6 — 00b = 10 Mb/s,
@@ -6832,6 +6915,11 @@ mod tests {
             || bank.value(super::REG_TCTL) & super::TCTL_EN == 0
         {
             return TestResult::Fail("igb resume did not restore RCTL/TCTL");
+        }
+        // Long packet enable (Linux `igb_setup_rctl`): without it the
+        // MAC drops frames over 1522 bytes whatever RLPML says.
+        if bank.value(super::REG_RCTL) & 0x20 == 0 {
+            return TestResult::Fail("igb resume left RCTL.LPE clear");
         }
         if !super::queue_enable_reflected(bank.value(q0.txdctl))
             || !super::queue_enable_reflected(bank.value(q0.rxdctl))
