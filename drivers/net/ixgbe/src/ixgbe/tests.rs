@@ -5504,6 +5504,7 @@ impl SriovFixture {
                 tx_pool,
                 tx_tail: IrqSafeSpinLock::new(0),
                 tx_posted_at: IrqSafeSpinLock::new(alloc::vec![0u64; ring_len]),
+                tx_holds: IrqSafeSpinLock::new(super::TxSlotHold::table(ring_len)),
                 atr_count: core::sync::atomic::AtomicU32::new(0),
             }],
             rx_queues: alloc::vec![RxQueueState {
@@ -6191,9 +6192,9 @@ kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_fcoe_rx_classify);
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::{
-    mtu, program_rx_queue, program_tx_queue, tx_note_completed, tx_stalled, Ixgbe, RxQueueState,
-    TxQueueState, ADVTXD_STAT_DD, FCTRL_BAM, FCTRL_MPE, FCTRL_UPE, LINKS_UP, RAH_AV, REG_CTRL,
-    REG_FCTRL, REG_LINKS, REG_RAH0, REG_RAL0, REG_RXCTRL, RXCTRL_RXEN, TX_TIMEOUT_NS,
+    mtu, program_rx_queue, program_tx_queue, tx_note_completed, tx_stalled, Ixgbe, IxgbeError,
+    RxQueueState, TxQueueState, ADVTXD_STAT_DD, FCTRL_BAM, FCTRL_MPE, FCTRL_UPE, LINKS_UP, RAH_AV,
+    REG_CTRL, REG_FCTRL, REG_LINKS, REG_RAH0, REG_RAL0, REG_RXCTRL, RXCTRL_RXEN, TX_TIMEOUT_NS,
 };
 use narf_bus::MmioRegion;
 use narf_io::{alloc_coherent, DmaBuffer};
@@ -6348,6 +6349,7 @@ impl TxTimeoutFixture {
                 tx_pool,
                 tx_tail: IrqSafeSpinLock::new(0),
                 tx_posted_at: IrqSafeSpinLock::new(alloc::vec![0u64; ring_len]),
+                tx_holds: IrqSafeSpinLock::new(super::TxSlotHold::table(ring_len)),
                 atr_count: core::sync::atomic::AtomicU32::new(0),
             }],
             rx_queues: alloc::vec![RxQueueState {
@@ -6542,6 +6544,116 @@ fn smoke_ixgbe_tx_timeout_recovery_fixture() -> TestResult {
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_tx_timeout_recovery_fixture);
 
+/// A post whose DD poll gave up still owns its descriptor: the ring
+/// refuses a post that would lap it, and takes the post again once
+/// hardware completed the oldest one (Linux `ixgbe_maybe_stop_tx` /
+/// `ixgbe_clean_tx_irq`, `IXGBE_DESC_UNUSED` keeping one slot free).
+fn smoke_ixgbe_tx_ring_full_never_laps() -> TestResult {
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    let queue = &device.tx_queues[0];
+    let ring_len = device.queue_config.ring_len;
+    let last = ring_len - 1;
+    // Every slot but the last holds an outstanding one-descriptor
+    // post (DD clear: the fixture ring is zeroed and the fake device
+    // completes nothing), and the tail sits on the last slot.
+    {
+        let mut tail = queue.tx_tail.lock();
+        let mut posted = queue.tx_posted_at.lock();
+        let mut holds = queue.tx_holds.lock();
+        for (slot, (stamp, hold)) in posted
+            .iter_mut()
+            .zip(holds.iter_mut())
+            .enumerate()
+            .take(last)
+        {
+            *stamp = 1 + slot as u64;
+            hold.descs = 1;
+        }
+        *tail = last as u32;
+    }
+    let frame = [0xAAu8; 64];
+    if device.tx(&frame, &TxMeta::plain()) != Err(IxgbeError::Other("ixgbe TX ring full")) {
+        return TestResult::Fail("ixgbe TX posted onto a ring with no free descriptor");
+    }
+    if queue.tx_posted_at.lock()[last] != 0 || *queue.tx_tail.lock() != last as u32 {
+        return TestResult::Fail("ixgbe refused TX still moved the ring");
+    }
+    // Hardware completes the oldest post late (DD, status bit 0 at
+    // byte 12 of the write-back): the next post reclaims it and fits.
+    // SAFETY: fixture-owned coherent TX ring; slot 0 is in bounds.
+    unsafe {
+        let status = queue.tx_ring.cpu_mut_ptr_at::<u32>(12);
+        core::ptr::write_volatile(status, core::ptr::read_volatile(status) | ADVTXD_STAT_DD);
+    }
+    // The fake device still completes nothing, so the post times out.
+    if device.tx(&frame, &TxMeta::plain()) != Err(IxgbeError::TxTimeout) {
+        return TestResult::Fail("ixgbe TX not posted after the oldest descriptor completed");
+    }
+    if queue.tx_posted_at.lock()[0] != 0 {
+        return TestResult::Fail("ixgbe TX did not reclaim the late-completed descriptor");
+    }
+    if queue.tx_posted_at.lock()[last] == 0 || *queue.tx_tail.lock() != 0 {
+        return TestResult::Fail("ixgbe TX post was not placed on the free slot");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_tx_ring_full_never_laps);
+
+/// A zero-copy frame whose DD poll gave up stays held on the ring
+/// (the descriptor still points at its buffer); losing the link with
+/// it outstanding makes the watchdog reset at once to flush it, not
+/// counted as a TX timeout (Linux `ixgbe_watchdog_flush_tx`), the
+/// reset releases the frame (`ixgbe_clean_tx_ring`), and no TX is
+/// posted while the link stays down.
+fn smoke_ixgbe_tx_link_down_flush_releases_held_frame() -> TestResult {
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    let buf = alloc_coherent(4096, DomainId::DRIVER_0).unwrap();
+    if device.tx_frame(Frame::new(buf, 64)) != Err(IxgbeError::TxTimeout) {
+        return TestResult::Fail("ixgbe zero-copy TX completed against a wedged fake device");
+    }
+    let posted = device.tx_queues[0].tx_posted_at.lock()[0];
+    if posted == 0 {
+        return TestResult::Fail("ixgbe zero-copy TX post did not stamp a post time");
+    }
+    if device.tx_queues[0].tx_holds.lock()[0].frame.is_none() {
+        return TestResult::Fail("ixgbe dropped a frame the device may still read");
+    }
+    // Link lost (LINKS_UP clear): well inside the TX timeout, the
+    // outstanding descriptor is flushed by a reset.
+    // SAFETY: fixture-owned fake MMIO.
+    unsafe {
+        device.mmio.write32(REG_LINKS, 0);
+    }
+    if !device.check_tx_watchdog_at(posted + 1) {
+        return TestResult::Fail("ixgbe watchdog did not flush TX work after link loss");
+    }
+    if device.tx_resets() != 1 || device.tx_timeouts() != 0 {
+        return TestResult::Fail("ixgbe link-down flush was miscounted");
+    }
+    if device.tx_queues[0].tx_posted_at.lock()[0] != 0 {
+        return TestResult::Fail("ixgbe link-down flush left the post outstanding");
+    }
+    if device.tx_queues[0].tx_holds.lock()[0].frame.is_some() {
+        return TestResult::Fail("ixgbe reset did not release the held frame");
+    }
+    // Nothing is posted while the link is down, so nothing is left
+    // for another flush.
+    let frame = [0xAAu8; 64];
+    if device.tx(&frame, &TxMeta::plain()) != Err(IxgbeError::Other("ixgbe link down")) {
+        return TestResult::Fail("ixgbe TX posted with the link down");
+    }
+    if device.check_tx_watchdog_at(posted + 2) {
+        return TestResult::Fail("ixgbe watchdog reset again with nothing outstanding");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/ixgbe",
+    smoke_ixgbe_tx_link_down_flush_releases_held_frame
+);
+
 /// ATR fixture: two TX queues + two RX queues (the RSS>1 gate needs
 /// `num_rx > 1`), fake MMIO + DMA rings, descriptors completed by the
 /// shared `fixture_pump` once `FIXTURE_COMPLETE_TX` is set. Modeled on
@@ -6596,6 +6708,7 @@ impl AtrFixture {
                 tx_pool,
                 tx_tail: IrqSafeSpinLock::new(0),
                 tx_posted_at: IrqSafeSpinLock::new(alloc::vec![0u64; ring_len]),
+                tx_holds: IrqSafeSpinLock::new(super::TxSlotHold::table(ring_len)),
                 atr_count: core::sync::atomic::AtomicU32::new(0),
             });
             let rx_ring = alloc_coherent(ring_bytes, DomainId::DRIVER_0).unwrap();
