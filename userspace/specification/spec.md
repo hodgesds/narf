@@ -2511,7 +2511,12 @@ dies with it; a core dump leaves its contents out whatever `coredump_filter`
 says; `mremap` growth is `EFAULT` and `MREMAP_DONTUNMAP` `EINVAL`; and any
 `munmap`, `mprotect`, `mremap`, `madvise`, `mbind`, `mseal`,
 `shmat(SHM_REMAP)` or `MAP_FIXED` `mmap` that would cut it in two is `EINVAL`
-and leaves it whole (see "Unsplittable mappings" in §3.2).
+and leaves it whole (see "Unsplittable mappings" in §3.2). Its pages are
+mapped read-only (`map_range`) and the first store to each is put to the
+event (`MmapVmFlags::pfn_mkwrite`, `FileOps::mmap_pfn_mkwrite`): the first
+page, the user page, becomes writable, and a store to any other page of a
+writable ring or of its AUX area is SIGBUS/BUS_ADRERR, `EFAULT` when the
+kernel stores there for a syscall (`perf_mmap_pfn_mkwrite`).
 
 The ring's first page is Linux's `struct perf_event_mmap_page`. A new ring
 gets `cap_bit0_is_deprecated` and `size` = 96 (`perf_event_init_userpage`);

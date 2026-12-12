@@ -1083,6 +1083,11 @@ pub struct MmapVmFlags {
     /// `can_madv_lru_vma`, `EINVAL`), and no growth by `mremap`
     /// (`mm/mremap.c::check_prep_vma`, as [`Self::dont_expand`]).
     pub pfn_map: bool,
+    /// `vm_ops->pfn_mkwrite`: the first store to each page of the mapping is
+    /// put to [`FileOps::mmap_pfn_mkwrite`] before it reaches the page, so the
+    /// pages are mapped read-only until then (`mm/mmap.c::vma_wants_writenotify`,
+    /// `mm/memory.c::wp_pfn_shared`).
+    pub pfn_mkwrite: bool,
 }
 
 impl MmapVmFlags {
@@ -2345,6 +2350,17 @@ pub trait FileOps: Send + Sync {
     /// The default sets nothing.
     fn mmap_vm_flags(&self, _offset: u64) -> MmapVmFlags {
         MmapVmFlags::default()
+    }
+
+    /// `vm_ops->pfn_mkwrite` of a mapping whose [`Self::mmap_vm_flags`] set
+    /// `pfn_mkwrite`: the first store to the page at file `offset` is about to
+    /// happen. An error is `VM_FAULT_SIGBUS`: SIGBUS for a store of the user,
+    /// `EFAULT` for the kernel's (`copy_to_user`). Linux `perf_mmap_pfn_mkwrite`
+    /// lets only the ring's first page, its user page, be written. Called from
+    /// the fault path with no address-space lock held; it must not wait. The
+    /// default allows every store.
+    fn mmap_pfn_mkwrite(&self, _offset: u64) -> Result<(), FsError> {
+        Ok(())
     }
 
     /// Called after shared device PTEs and their lifetime owner are published,

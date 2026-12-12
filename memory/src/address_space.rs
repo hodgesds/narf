@@ -36,6 +36,8 @@ pub use demand_wait::{install_demand_page_wait_hook, DemandPageWait, DemandPageW
 mod ksm_vm;
 #[path = "page_monitor.rs"]
 mod page_monitor;
+#[path = "pfn_mkwrite_tests.rs"]
+mod pfn_mkwrite_tests;
 #[path = "private_file_tests.rs"]
 mod private_file_tests;
 #[path = "region_index.rs"]
@@ -461,6 +463,45 @@ pub fn install_file_fault_hook(hook: FileFaultHook) -> Option<FileFaultHook> {
     FILE_FAULT_HOOK.lock().replace(hook)
 }
 
+/// Asks the driver of a [`RegionPerms::PFN_MKWRITE`] mapping whether a store
+/// may reach the page at a (page-aligned) user VA of the address space with
+/// the given identity: Linux `vm_ops->pfn_mkwrite`. `false` is
+/// `VM_FAULT_SIGBUS`.
+type PfnMkwriteHook = fn(u64, u64) -> bool;
+static PFN_MKWRITE_HOOK: IrqSafeSpinLock<Option<PfnMkwriteHook>> = IrqSafeSpinLock::new(None);
+
+/// Install the `pfn_mkwrite` callback for [`RegionPerms::PFN_MKWRITE`]
+/// regions, returning whatever it displaced. As
+/// [`install_file_fault_hook`]: only the syscall layer creates such a region,
+/// and it installs this on the same path. Uninstalled, every store is let
+/// through.
+pub fn install_pfn_mkwrite_hook(hook: PfnMkwriteHook) -> Option<PfnMkwriteHook> {
+    PFN_MKWRITE_HOOK.lock().replace(hook)
+}
+
+/// Ask the driver whether a store may reach `vaddr`. Must be called with
+/// **no** address-space lock held: the hook takes the mapping table's and the
+/// driver's locks.
+fn pfn_mkwrite_allowed(address_space_id: u64, vaddr: u64) -> bool {
+    let hook = *PFN_MKWRITE_HOOK.lock();
+    hook.is_none_or(|hook| hook(address_space_id, vaddr))
+}
+
+/// What a store that a present leaf did not allow comes to
+/// ([`AddressSpace::write_fault`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WriteFault {
+    /// Resolved: run the store again.
+    Retry,
+    /// The mapping does not allow it, or there is no memory for a copy:
+    /// SIGSEGV, or EFAULT for the kernel's own access.
+    Refused,
+    /// The mapping's driver refused it (`vm_ops->pfn_mkwrite` gave
+    /// `VM_FAULT_SIGBUS`): SIGBUS/BUS_ADRERR, or EFAULT for the kernel's own
+    /// access (`kernelmode_fixup_or_oops`).
+    Bus,
+}
+
 /// Ask the backing file for the frame at `vaddr` in `address_space_id`. Must
 /// be called with **no** address-space lock held — the hook re-enters the
 /// filesystem, which allocates, takes its own locks, and (for a BPF arena)
@@ -576,6 +617,15 @@ impl RegionPerms {
     /// (`vma_dump_size`). `madvise(MADV_DONTDUMP)` sets it, `MADV_DODUMP`
     /// clears it, and a driver's mapping comes with it when its `mmap` sets it.
     pub const DONTDUMP: RegionPerms = RegionPerms(1 << 5);
+
+    /// The mapping's driver hears of the first store to each of its pages
+    /// (`vm_ops->pfn_mkwrite`, which makes `vma_wants_writenotify` true): a
+    /// page that has not been stored to is mapped read-only whatever the
+    /// mapping allows, and the store that faults on it is put to the hook
+    /// installed with [`install_pfn_mkwrite_hook`] first (`wp_pfn_shared`).
+    /// A refusal is `VM_FAULT_SIGBUS`. The page counts as written from then
+    /// on, as the dirty leaf `finish_mkwrite_fault` makes does.
+    pub const PFN_MKWRITE: RegionPerms = RegionPerms(1 << 6);
 
     /// Internal flag: this region is `mlock`'d and a future swap /
     /// page-reclaim pass must leave it alone. Plain `mlock` eagerly backs
@@ -978,6 +1028,14 @@ fn needs_soft_dirty_wp(perms: RegionPerms, marks: PageMarks, phys: PhysAddr) -> 
         && !is_device_page(perms, phys)
 }
 
+/// A page of a [`RegionPerms::PFN_MKWRITE`] mapping that no store has reached:
+/// its driver has to hear of the first one, so no leaf of it lets one through
+/// (`vma_wants_writenotify` with `vm_ops->pfn_mkwrite`).
+#[inline]
+fn awaits_pfn_mkwrite(perms: RegionPerms, marks: PageMarks) -> bool {
+    perms.contains(RegionPerms::PFN_MKWRITE) && !marks.contains(PageMarks::DIRTY)
+}
+
 /// Whether a demand fill may map the zero page ([`crate::frame::zero_page`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ZeroPage {
@@ -1077,8 +1135,11 @@ fn leaf_for_access(
     access: PageAccess,
 ) -> (crate::paging::PtFlags, PageMarks) {
     let stores = access.stores(perms);
-    let writable = user_page_writable(perms, phys)
-        || stores && is_external_shared(perms) && shared_page_write_notify(phys);
+    // A page whose driver has not heard of a store yet is mapped read-only:
+    // the store faults again, and `write_fault` asks the driver first.
+    let writable = !awaits_pfn_mkwrite(perms, marks)
+        && (user_page_writable(perms, phys)
+            || stores && is_external_shared(perms) && shared_page_write_notify(phys));
     // `fault_dirty_shared_page`: a store faults a shmem page in, which has no
     // write notification to learn of it later.
     if stores && writable && vma_is_shmem(perms) {
@@ -3087,7 +3148,7 @@ fn user_leaf_flags(
     // lets a store through (on aarch64 not even by way of DBM): the store
     // copies the page.
     let writable = writable && !copied_on_store(perms, phys);
-    if writable && !needs_soft_dirty_wp(perms, marks, phys) {
+    if writable && !needs_soft_dirty_wp(perms, marks, phys) && !awaits_pfn_mkwrite(perms, marks) {
         flags |= PtFlags::WRITABLE;
     }
     if marks.contains(PageMarks::YOUNG) {
@@ -3144,7 +3205,7 @@ fn user_leaf_flags(
     // lets a store through (on aarch64 not even by way of DBM): the store
     // copies the page.
     let writable = writable && !copied_on_store(perms, phys);
-    if writable && !needs_soft_dirty_wp(perms, marks, phys) {
+    if writable && !needs_soft_dirty_wp(perms, marks, phys) && !awaits_pfn_mkwrite(perms, marks) {
         flags = flags | PtFlags::DBM;
     }
     if marks.contains(PageMarks::DIRTY) {
@@ -17425,31 +17486,91 @@ impl AddressSpace {
     }
 
     /// Resolve a store that a present leaf did not allow: Linux `do_wp_page`.
-    /// `true`: run it again. `false`: the mapping does not allow it either, or
-    /// there is no memory for a copy.
+    /// `true`: run it again. `false`: the mapping or its driver does not allow
+    /// it either, or there is no memory for a copy ([`Self::write_fault`]).
     ///
     /// # Safety
     /// As [`Self::cow_split_on_write`] and [`Self::remap_page`].
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub unsafe fn resolve_write_fault(&self, vaddr: VirtAddr) -> bool {
         // SAFETY: forwarded.
+        unsafe { self.write_fault(vaddr) == WriteFault::Retry }
+    }
+
+    /// [`Self::resolve_write_fault`], saying why a store is not resolved: a
+    /// [`RegionPerms::PFN_MKWRITE`] mapping's driver hears of the first store
+    /// to a page before its leaf lets one through (`wp_pfn_shared`), and its
+    /// refusal is [`WriteFault::Bus`]. Both trap handlers call this.
+    ///
+    /// # Safety
+    /// As [`Self::cow_split_on_write`] and [`Self::remap_page`].
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub unsafe fn write_fault(&self, vaddr: VirtAddr) -> WriteFault {
+        if !self.pfn_mkwrite(vaddr) {
+            return WriteFault::Bus;
+        }
+        // SAFETY: forwarded.
         if unsafe { self.cow_split_on_write(vaddr) }.is_err() {
-            return false;
+            return WriteFault::Refused;
         }
         // SAFETY: forwarded.
         if unsafe { self.remap_page(vaddr, PageAccess::Write) }.is_ok() {
-            return true;
+            return WriteFault::Retry;
         }
         // The page went away after the fault, to swap or for good (Linux:
         // "!pte_same", return 0). The next one finds no leaf and brings it
         // back.
         let v = vaddr.as_u64() & !0xFFF;
         let regions = self.regions.lock();
-        regions.containing(v).is_some_and(|region| {
+        let gone = regions.containing(v).is_some_and(|region| {
             let index = ((v - region.base.as_u64()) >> 12) as usize;
             region.perms.contains(RegionPerms::WRITE)
                 && (!region.has_backing(index) || regions.swap_pages.contains(&v))
-        })
+        });
+        if gone {
+            WriteFault::Retry
+        } else {
+            WriteFault::Refused
+        }
+    }
+
+    /// `wp_pfn_shared`: the first store to a page of a writable
+    /// [`RegionPerms::PFN_MKWRITE`] mapping is put to its driver, with no lock
+    /// of this address space held. `false`: the driver refused it. Once it
+    /// agrees the page is dirty, if the region still maps the frame it asked
+    /// about (`finish_mkwrite_fault`'s `pte_same`), so its leaf may let stores
+    /// through; any other page is left to the rest of the fault.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn pfn_mkwrite(&self, vaddr: VirtAddr) -> bool {
+        let v = vaddr.as_u64() & !0xFFF;
+        let asked = {
+            let regions = self.regions.lock();
+            let Some(region) = regions.containing(v) else {
+                return true;
+            };
+            let index = ((v - region.base.as_u64()) >> 12) as usize;
+            if !region.perms.contains(RegionPerms::WRITE)
+                || !awaits_pfn_mkwrite(region.perms, region.phys.marks(index))
+            {
+                return true;
+            }
+            region.backing_at(index)
+        };
+        if asked.raw() == 0 {
+            return true;
+        }
+        if !pfn_mkwrite_allowed(self.identity(), v) {
+            return false;
+        }
+        let regions = self.regions.lock();
+        if let Some(region) = regions.containing(v) {
+            let index = ((v - region.base.as_u64()) >> 12) as usize;
+            if region.perms.contains(RegionPerms::PFN_MKWRITE) && region.backing_at(index) == asked
+            {
+                region.phys.add_marks(index, PageMarks::DIRTY);
+            }
+        }
+        true
     }
 
     /// Resolve an access flag fault, or the write permission fault of the first

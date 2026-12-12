@@ -929,6 +929,7 @@ pub trait FileOps {
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
     fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags; // default: none set
+    fn mmap_pfn_mkwrite(&self, offset: u64) -> Result<(), FsError>; // default Ok
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
     fn is_shmem(&self) -> bool;                       // default false
@@ -1313,7 +1314,7 @@ exec and exclude them from `mmap_max_prot`; the syscall layer returns ENODEV
 otherwise. The default `None` keeps the generic private-file path.
 `mmap_vm_flags` returns the `vm_flags` a driver `f_op->mmap` sets on a
 `MAP_SHARED` mapping of `mmap_backing`, as `MmapVmFlags { dont_copy,
-dont_dump, dont_expand, no_split, io, pfn_map }`: `VM_DONTCOPY` (a fork child
+dont_dump, dont_expand, no_split, io, pfn_map, pfn_mkwrite }`: `VM_DONTCOPY` (a fork child
 inherits neither the mapping nor its lifetime owner), `VM_DONTDUMP` (a core
 dump leaves its contents out whatever `coredump_filter` says),
 `VM_DONTEXPAND` (`mremap` growth is `EFAULT`, `MREMAP_DONTUNMAP` `EINVAL`), a
@@ -1326,7 +1327,14 @@ stops there, a shared futex on it is `EFAULT` and `MADV_POPULATE_*` is
 `EINVAL`; `VM_PFNMAP` also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD`
 and `MADV_PAGEOUT` `EINVAL` and refuses `mremap` growth like
 `VM_DONTEXPAND`; `VM_IO` leaves the contents out of a core dump. Linux
-`perf_mmap` sets all six. The syscall layer asks once, at `mmap`, and the
+`perf_mmap` sets all six. `pfn_mkwrite` says the driver has a
+`vm_ops->pfn_mkwrite`: the mapping's pages are read-only until a store faults
+on each, which `mmap_pfn_mkwrite(offset)` is asked about first, with no
+address-space lock held; an error is `VM_FAULT_SIGBUS` (SIGBUS for the user,
+`EFAULT` for a kernel copy), and an answered page stays writable
+(`wp_pfn_shared`). Perf rings set it and let only offset 0, the user page, be
+written (`perf_mmap_pfn_mkwrite`); the default `mmap_pfn_mkwrite` allows every
+store. The syscall layer asks once, at `mmap`, and the
 mapping keeps the answer across moves; `VM_DONTCOPY` and `VM_DONTDUMP` become
 the region's own flags (`memory/` `RegionPerms::DONTCOPY`, `DONTDUMP`), which
 fork and core dumps read and `madvise` changes later, as it does

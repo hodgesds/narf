@@ -877,6 +877,11 @@ impl RegionPerms {
     /// Linux VM_DONTDUMP (bit 5): a core dump leaves the contents out.
     /// madvise(MADV_DONTDUMP / MADV_DODUMP), and a driver's mmap flags.
     pub const DONTDUMP: RegionPerms;
+    /// Linux vm_ops->pfn_mkwrite (bit 6): a page no store has reached is
+    /// mapped read-only whatever the mapping allows; the store that faults is
+    /// put to the hook of install_pfn_mkwrite_hook first (wp_pfn_shared),
+    /// whose refusal is SIGBUS, and the page is dirty, and writable, after.
+    pub const PFN_MKWRITE: RegionPerms;
     /// Requested memory type, stored in bits 24..=26 outside PROT_MASK, so
     /// mprotect, VMA splits, mremap and fork preserve it. Zero = WriteBack.
     pub const fn memory_type(self) -> MemoryType;
@@ -1283,9 +1288,17 @@ impl AddressSpace {
         pages: u64,
     ) -> usize;
     /// Resolve a store that a present leaf did not allow (`do_wp_page`): COW,
-    /// the write notification of a file's page, soft-dirty tracking. `true`:
-    /// run it again. Both trap handlers call this.
+    /// the write notification of a file's page, soft-dirty tracking, a
+    /// driver's `pfn_mkwrite`. `true`: run it again.
     pub unsafe fn resolve_write_fault(&self, vaddr: VirtAddr) -> bool;
+    /// The same, saying why not: `Retry`, `Refused` (SIGSEGV) or `Bus` (a
+    /// PFN_MKWRITE mapping's driver refused the first store to the page,
+    /// `VM_FAULT_SIGBUS`: SIGBUS, EFAULT for a kernel access). The driver is
+    /// asked with no lock of the address space held, through
+    /// `install_pfn_mkwrite_hook(fn(address_space_id: u64, vaddr: u64) ->
+    /// bool)`; uninstalled, it allows every store. Both trap handlers call
+    /// this.
+    pub unsafe fn write_fault(&self, vaddr: VirtAddr) -> WriteFault;
     /// Rebuild the leaf of one page for `access` from what the region says now
     /// (`wp_page_reuse`, `do_numa_page`). A leaf of the same frame is changed in
     /// place and keeps its state.

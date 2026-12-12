@@ -689,6 +689,23 @@ pub(crate) fn vm_flags_at(address_space_id: u64, va: u64) -> narf_filesystem::Mm
         .unwrap_or_default()
 }
 
+/// memory's `pfn_mkwrite` hook (Linux `wp_pfn_shared`): the first store to
+/// page `va` of a mapping whose driver has `vm_ops->pfn_mkwrite` is put to the
+/// driver with the page's file offset. `false` is `VM_FAULT_SIGBUS`. A page no
+/// owner row covers is let through: an unmap raced the fault, and memory finds
+/// the page gone when it maps it.
+pub(crate) fn pfn_mkwrite(address_space_id: u64, va: u64) -> bool {
+    let asked = existing_mapping_owners(address_space_id).and_then(|bucket| {
+        find_owner(&bucket.lock(), va).map(|mapping| {
+            (
+                Arc::clone(&mapping.ops),
+                mapping.file_offset + (va - mapping.base),
+            )
+        })
+    });
+    asked.is_none_or(|(ops, offset)| ops.mmap_pfn_mkwrite(offset).is_ok())
+}
+
 /// Whether `get_user_pages` refuses the page at `va`: an owner row with
 /// `VM_IO | VM_PFNMAP` (`mm/gup.c::check_vma_flags`, `-EFAULT`).
 pub(crate) fn gup_refused_at(address_space_id: u64, va: u64) -> bool {

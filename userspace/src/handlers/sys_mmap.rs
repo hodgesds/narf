@@ -12,7 +12,9 @@ use super::*;
 /// `madvise` may change.
 fn vm_flag_perms(vm_flags: narf_filesystem::MmapVmFlags) -> RegionPerms {
     let flag = |set: bool, flag: RegionPerms| if set { flag } else { RegionPerms(0) };
-    flag(vm_flags.dont_copy, RegionPerms::DONTCOPY) | flag(vm_flags.dont_dump, RegionPerms::DONTDUMP)
+    flag(vm_flags.dont_copy, RegionPerms::DONTCOPY)
+        | flag(vm_flags.dont_dump, RegionPerms::DONTDUMP)
+        | flag(vm_flags.pfn_mkwrite, RegionPerms::PFN_MKWRITE)
 }
 
 /// `vma_is_shmem` of a shared mapping of `ops`.
@@ -992,6 +994,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 crate::mapped_file::revoke_device_frames,
             );
             crate::mapped_file::install_device_refault_wait();
+            narf_memory::install_pfn_mkwrite_hook(crate::mapped_file::pfn_mkwrite);
             let backing = match ops.mmap_shared_backing(offset, len as usize, prot) {
                 Ok(backing) => Some(backing),
                 Err(narf_filesystem::FsError::Unsupported) => None,

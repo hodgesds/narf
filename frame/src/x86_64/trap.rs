@@ -2221,9 +2221,10 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // existing diagnostic still fires on genuine bugs.
     //
     // `file_fault_bus`: the demand fault hit a mapped file page the file
-    // refused (`VM_FAULT_SIGBUS` — past EOF, out of space, I/O error). The
-    // address IS mapped, so this is SIGBUS/BUS_ADRERR for the user, not
-    // SIGSEGV, and never a stack-growth candidate.
+    // refused (`VM_FAULT_SIGBUS` — past EOF, out of space, I/O error), or a
+    // store the mapping's driver refused (`pfn_mkwrite`). The address IS
+    // mapped, so this is SIGBUS/BUS_ADRERR for the user, not SIGSEGV, and
+    // never a stack-growth candidate.
     let mut file_fault_bus = false;
     // The protection key that the access violated.
     let mut refusing_key = None;
@@ -2481,13 +2482,20 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // allocator + COW refcount table are
                 // initialised at boot. AS is the active user AS by
                 // construction (cr2 in user half + active_user_as).
-                if unsafe { as_arc.resolve_write_fault(v) } {
-                    // A COW split heals without I/O: a minor fault.
-                    narf_lib::kstat::account_fault(
-                        narf_userspace::handlers::current_task_id(),
-                        false,
-                    );
-                    return;
+                match unsafe { as_arc.write_fault(v) } {
+                    narf_memory::WriteFault::Retry => {
+                        // A COW split heals without I/O: a minor fault.
+                        narf_lib::kstat::account_fault(
+                            narf_userspace::handlers::current_task_id(),
+                            false,
+                        );
+                        return;
+                    }
+                    // The mapping's driver refused the store
+                    // (`pfn_mkwrite`): SIGBUS for the user, the probe's
+                    // EFAULT for a kernel access.
+                    narf_memory::WriteFault::Bus => file_fault_bus = true,
+                    narf_memory::WriteFault::Refused => {}
                 }
             }
         }
