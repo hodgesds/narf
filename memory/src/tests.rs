@@ -12021,6 +12021,13 @@ fn smoke_kaslr_random_u64_is_live() -> TestResult {
     ) {
         return TestResult::Fail("EntropySource not one of the documented variants");
     }
+    // RNDR is an ARMv8.5 register: a core without FEAT_RNG must get the
+    // timer mix, never an RNDR read (which would be an undefined
+    // instruction there).
+    #[cfg(target_arch = "aarch64")]
+    if sa == EntropySource::Rndr && !narf_arch::aarch64::rndr::supported() {
+        return TestResult::Fail("random_u64 used RNDR on a core without FEAT_RNG");
+    }
     TestResult::Pass
 }
 kernel_test_in!("memory/kaslr", smoke_kaslr_random_u64_is_live);

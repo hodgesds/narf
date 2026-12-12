@@ -687,16 +687,20 @@ fn try_rdseed_x86() -> Option<u64> {
 #[inline]
 fn try_rndr_aarch64() -> Option<u64> {
     use core::arch::asm;
-    // FEAT_RNG (8.5+). Reads RNDR / RNDRRS through MRS. NZCV.Z=1
-    // means a value was returned; NZCV.Z=0 (with V=0) means the
-    // RNG isn't ready.
+    // FEAT_RNG (8.5+). Reads RNDR through MRS. NZCV.Z=0 means a value
+    // was returned; NZCV.Z=1 means the RNG isn't ready. A core without
+    // FEAT_RNG (every ARMv8.0 part, e.g. the Pi 4's Cortex-A72) takes
+    // an undefined-instruction exception on the MRS, so check
+    // ID_AA64ISAR0_EL1.RNDR first and fall back to the timer mix.
+    if !narf_arch::aarch64::rndr::supported() {
+        return None;
+    }
     for _ in 0..RAND_RETRIES {
         let v: u64;
         let nzcv: u64;
-        // SAFETY: MRS RNDR_EL0 / RNDRRS_EL0 is a v8.5+ encoding;
-        // unsupported parts #UD. The boot security-init gates on
-        // ID_AA64ISAR0_EL1.RNDR != 0 before calling this. The
-        // assembler raw encoding works on any v8 toolchain.
+        // SAFETY: MRS RNDR_EL0 is a v8.5+ encoding; the
+        // ID_AA64ISAR0_EL1.RNDR check above keeps it off parts that
+        // lack it. The raw encoding assembles on any v8 toolchain.
         // SAFETY: Valid memory or trusted environment
         unsafe {
             asm!(
