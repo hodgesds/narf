@@ -56,6 +56,9 @@ struct DeviceState {
     tx_tail: AtomicU32,
     rx_head: AtomicU32,
     tx_busy: AtomicBool,
+    /// One RX cleaner at a time: the MSI-X callback and the periodic poller
+    /// are separate executor tasks that can run on two CPUs at once.
+    rx_busy: AtomicBool,
     ready: AtomicBool,
     tx_bufs: [AtomicU64; TX_RING_LEN],
     tx_addrs: [AtomicU64; TX_RING_LEN],
@@ -74,6 +77,7 @@ impl DeviceState {
             tx_tail: AtomicU32::new(0),
             rx_head: AtomicU32::new(0),
             tx_busy: AtomicBool::new(false),
+            rx_busy: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             tx_bufs: [const { AtomicU64::new(0) }; TX_RING_LEN],
             tx_addrs: [const { AtomicU64::new(0) }; TX_RING_LEN],
@@ -461,11 +465,27 @@ extern "C" fn datapath_poll(dev_token: u64) -> i32 {
     {
         return -19;
     }
+    // The MSI-X callback and the periodic poller both enter here, from
+    // independent executor tasks. `poll_receive` owns `rx_head` and the RX
+    // descriptors, so two concurrent cleaners would deliver the same frame
+    // twice and race the re-arm/RDT writes. Linux gets this exclusion from
+    // NAPI (`napi_schedule` → one `igc_poll` per ring). A caller that finds
+    // the ring busy returns 0 so its pump stays live; the running cleaner or
+    // the next poller tick picks up whatever it leaves.
+    if state
+        .rx_busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return 0;
+    }
     let bar = state.bar0.load(Ordering::Acquire);
     // ICR is read-to-clear. IRQ delivery and periodic fallback share this
     // callback, so acknowledging here is safe for both modes.
     let _ = mmio_read(dev_token, bar, IGC_ICR);
-    poll_receive(state, dev_token, bar)
+    let rc = poll_receive(state, dev_token, bar);
+    state.rx_busy.store(false, Ordering::Release);
+    rc
 }
 
 /// C-ABI probe thunk. Brings the I225/I226 up through opaque kernel handles and
