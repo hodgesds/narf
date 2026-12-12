@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Phoenix PSP13, discrete RDNA2 PSP11, Navi31 PSP13.0.0 and Navi48 PSP14
+//! Phoenix PSP13, discrete RDNA2 PSP11, RDNA3 PSP13.0.0/7/10 and Navi48 PSP14
 //! GPCOM rings. Wire layouts and sequencing follow Linux psp_gfx_if.h,
 //! psp_v{11_0,13_0,13_0_4,14_0}.c, amdgpu_psp.c, nbio_v2_3.c, gfxhub_v2_1.c
 //! and hdp_v5_0.c.
@@ -572,10 +572,21 @@ enum Kind {
     /// TOC) stays refused for this kind.
     ///
     /// Per-die parameters use the corrected pairing (Navi31 GC 11.0.0,
-    /// Navi32 GC 11.0.3, Navi33 GC 11.0.2): the layout gates the GC bank
-    /// on exactly (11, 0, 0), so a Navi32/33 die is refused here, never
-    /// silently driven as Navi31.
+    /// Navi32 GC 11.0.3, Navi33 GC 11.0.2): each kind's layout gates
+    /// the GC/MP0 banks on exactly its die's versions, so no die is
+    /// silently driven as a sibling.
     Navi31,
+    /// PSP 13.0.10 (Navi32, GC 11.0.3): generic `psp_v13_0`, MP0
+    /// C2PMSG on `_BASE_IDX` 0 (`mp_13_0_0_offset.h` is the only
+    /// MP 13.0.x header Linux ships for these dies; `soc21.c` and
+    /// `smu_v13_0_7_ppt.c` include it for 13.0.7/13.0.10 too).
+    /// NOT PMFW-centralized (`psp_check_pmfw_centralized_cstate_
+    /// management` lists 13.0.0/2/7, not 13.0.10): SETUP_TMR runs
+    /// before the SMC load, unlike Navi31/33.
+    Navi32,
+    /// PSP 13.0.7 (Navi33, GC 11.0.2): generic `psp_v13_0`, MP0
+    /// `_BASE_IDX` 0 as above, PMFW-centralized like Navi31.
+    Navi33,
     Navi48(u8),
 }
 impl Kind {
@@ -935,30 +946,39 @@ impl Layout {
                 let dcn = bank(gpu, discovery::HW_ID_DCN, &[(3, 1, 2)], 2, 0x477)?;
                 (mp0, nbio, dcn + 0x475 * 4, dcn + 0x476 * 4, dcn + 0x477 * 4)
             }
-            Kind::Navi31 => {
-                // MP0 13.0.0 on `_BASE_IDX` 0 (`psp_v13_0.c`,
-                // `soc21.c:477,1023`); GC 11.0.0 on index 0 — the
-                // corrected die pairing, so Navi32 (11.0.3) and Navi33
-                // (11.0.2) are refused by the exact-version gate, never
-                // driven as Navi31. The NBIO bank is resolved without a
-                // version gate (see `nbio_bank_ungated`); the HDP bank
-                // and the invalidate rule come from the shared tail
-                // below, as for Phoenix. FB location registers are
-                // GC 11.0.0's (`gc_11_0_0_offset.h`, all BASE_IDX 0).
-                if gpu.chip.did != crate::amdgpu::NAVI31 {
+            Kind::Navi31 | Kind::Navi32 | Kind::Navi33 => {
+                // MP0 13.0.0/7/10 on `_BASE_IDX` 0 (`psp_v13_0.c`,
+                // `soc21.c`); GC on index 0, exact die pairing gated
+                // per kind. The NBIO bank is resolved without a
+                // version gate (see `nbio_bank_ungated`); the HDP
+                // bank and invalidate rule come from the shared tail
+                // below, as for Phoenix. FB location registers:
+                // GC 11.0.0 and 11.0.2 share `gc_11_0_0_offset.h`
+                // (Linux ships no gc_11_0_2 header; `gfxhub_v3_0.c`
+                // includes the 11.0.0 one and `gfxhub_v3_0_3.c` the
+                // 11.0.3 one, whose FB base/top sit 0x10 higher).
+                let (chip, fb_base_reg, fb_top_reg): (_, u32, u32) = match kind {
+                    Kind::Navi31 => (crate::amdgpu_rdna3::Rdna3Chip::Navi31, 0x1678, 0x1679),
+                    Kind::Navi32 => (crate::amdgpu_rdna3::Rdna3Chip::Navi32, 0x1688, 0x1689),
+                    _ => (crate::amdgpu_rdna3::Rdna3Chip::Navi33, 0x1678, 0x1679),
+                };
+                if crate::amdgpu_rdna3::Rdna3Chip::of(gpu) != Some(chip) {
                     return Err(Error::Unsupported);
                 }
-                let mp0 = bank(gpu, discovery::HW_ID_MP0, &[(13, 0, 0)], 0, SOS)?;
+                let mp0 = bank(gpu, discovery::HW_ID_MP0, &[chip.ip_versions().mp], 0, SOS)?;
                 let nbio = nbio_bank_ungated(gpu)?;
-                // linux-lit: 0x1679=regGCMC_VM_FB_LOCATION_TOP
-                let gc = bank(gpu, discovery::HW_ID_GC, &[(11, 0, 0)], 0, 0x1679)?;
+                let gc = bank(
+                    gpu,
+                    discovery::HW_ID_GC,
+                    &[chip.gc_version()],
+                    0,
+                    fb_top_reg,
+                )?;
                 (
                     mp0,
                     nbio,
-                    // linux-lit: 0x1678=regGCMC_VM_FB_LOCATION_BASE
-                    gc + 0x1678 * 4,
-                    // linux-lit: 0x1679=regGCMC_VM_FB_LOCATION_TOP
-                    gc + 0x1679 * 4,
+                    gc + u64::from(fb_base_reg) * 4,
+                    gc + u64::from(fb_top_reg) * 4,
                     // linux-lit: 0x15a7=regGCMC_VM_FB_OFFSET
                     gc + 0x15a7 * 4,
                 )
@@ -1110,6 +1130,18 @@ pub(crate) fn navi48_layout(gpu: &AmdGpu) -> Result<Layout, Error> {
 /// access. Navi32/33 are refused by the `Kind::Navi31` arm itself.
 pub(crate) fn navi31_layout(gpu: &AmdGpu) -> Result<Layout, Error> {
     Layout::resolve(gpu, Kind::Navi31)
+}
+/// The discovered RDNA3 die's PSP13 layout (Navi31/32/33), for the
+/// SMU owner and any caller that serves all three dies. A non-RDNA3
+/// or mismatched die is refused, never resolved as a sibling.
+pub(crate) fn rdna3_layout(gpu: &AmdGpu) -> Result<Layout, Error> {
+    let kind = match crate::amdgpu_rdna3::Rdna3Chip::of(gpu) {
+        Some(crate::amdgpu_rdna3::Rdna3Chip::Navi31) => Kind::Navi31,
+        Some(crate::amdgpu_rdna3::Rdna3Chip::Navi32) => Kind::Navi32,
+        Some(crate::amdgpu_rdna3::Rdna3Chip::Navi33) => Kind::Navi33,
+        None => return Err(Error::Unsupported),
+    };
+    Layout::resolve(gpu, kind)
 }
 /// One IP version's register window, for a caller whose register ids are only
 /// valid on some of the versions an IP reports.
@@ -1340,6 +1372,27 @@ impl Psp {
         // SAFETY: caller supplies the complete exclusive ownership contract.
         unsafe { Self::with_kind(gpu, authority, pool, Kind::Navi31) }
     }
+    /// Claim the discovered RDNA3 die's PSP13 ring (Navi31/32/33)
+    /// after SOS bootstrap. Selection is the exact GC/MP0 pairing
+    /// (`Rdna3Chip::of` plus the layout gates); the SOS bootstrap is
+    /// `amdgpu_psp_boot`'s matching 13.0.0/7/10 target.
+    ///
+    /// # Safety
+    /// `new_navi31`'s exclusive ownership contract applies.
+    pub unsafe fn new_rdna3(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        pool: &Pool,
+    ) -> Result<Self, Error> {
+        let kind = match crate::amdgpu_rdna3::Rdna3Chip::of(gpu) {
+            Some(crate::amdgpu_rdna3::Rdna3Chip::Navi31) => Kind::Navi31,
+            Some(crate::amdgpu_rdna3::Rdna3Chip::Navi32) => Kind::Navi32,
+            Some(crate::amdgpu_rdna3::Rdna3Chip::Navi33) => Kind::Navi33,
+            None => return Err(Error::Unsupported),
+        };
+        // SAFETY: caller supplies the complete exclusive ownership contract.
+        unsafe { Self::with_kind(gpu, authority, pool, kind) }
+    }
     /// Claim the Navi22 PSP11 ring after SOS bootstrap (or verified resident SOS).
     /// Validates GMC10 GPU VRAM addresses against the caller's BAR0 pool.
     ///
@@ -1483,6 +1536,22 @@ impl Psp {
             return Err(Error::Invalid);
         }
         self.session.init_tmr(Some(toc)).await
+    }
+    /// RDNA3 TMR reservation from the SOS container's embedded TOC.
+    /// Navi31/33 are PMFW-centralized: reserve only, SETUP_TMR runs
+    /// inside `load_smc_rdna3` after PMFW. Navi32 (13.0.10) is not
+    /// centralized in Linux, so its SETUP_TMR runs here, before the
+    /// SMC load. A container with no embedded TOC fails closed: no
+    /// default-TMR entry is grounded for PSP 13.0.x discrete.
+    pub async fn setup_tmr_rdna3(&mut self, toc: &[u8]) -> Result<(), Error> {
+        if toc.is_empty() {
+            return Err(Error::Invalid);
+        }
+        match self.kind {
+            Kind::Navi31 | Kind::Navi33 => self.session.init_tmr(Some(toc)).await,
+            Kind::Navi32 => self.session.setup_tmr_payload(Some(toc)).await,
+            _ => Err(Error::Unsupported),
+        }
     }
     /// `psp_tmr_init`: LOAD_TOC from the validated SOS container's embedded
     /// TOC (or PSP11's 4 MiB default) and reserve the TMR. MP0 11.0.11 has
@@ -1654,6 +1723,20 @@ impl Psp {
             return Err(Error::Unsupported);
         }
         self.session.load_smc_centralized(smc).await
+    }
+    /// Load the RDNA3 die's SMU microcode (`smu_13_0_0/7/10.bin`,
+    /// PSP-loaded, never MP1-mailbox-loaded) after
+    /// `setup_tmr_rdna3`. Navi31/33 take the centralized order
+    /// (SMC, then SETUP_TMR); Navi32's TMR is already set up, so
+    /// this is the plain SMC LOAD_IP_FW. Completion means PSP
+    /// accepted the upload (and TMR setup where centralized); use
+    /// the SMU handshake for runtime responsiveness.
+    pub async fn load_smc_rdna3(&mut self, smc: &[u8]) -> Result<(), Error> {
+        match self.kind {
+            Kind::Navi31 | Kind::Navi33 => self.session.load_smc_centralized(smc).await,
+            Kind::Navi32 => self.session.load_smc(smc).await,
+            _ => Err(Error::Unsupported),
+        }
     }
     /// Load Navi22 SMC once during cold boot, after LOAD_TOC/TMR reservation
     /// and before other IP firmware, then SETUP_TMR (psp_hw_start's

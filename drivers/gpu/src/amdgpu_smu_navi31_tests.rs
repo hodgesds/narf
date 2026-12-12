@@ -432,6 +432,34 @@ async fn navi32_smu_same_profile_async() -> TestResult {
     TestResult::Pass
 }
 
+fn navi33_smu_13_0_7_profile() -> TestResult {
+    run(navi33_smu_13_0_7_profile_async())
+}
+kernel_test_in!("drivers/gpu/navi31-smu", navi33_smu_13_0_7_profile);
+async fn navi33_smu_13_0_7_profile_async() -> TestResult {
+    // Navi33 PMFW reports driver-IF 0x35; the same engine boots it,
+    // and 0x3d (Navi31/32) is refused on this variant and vice versa.
+    let mut e = engine(Variant::Navi33);
+    e.io.interface = 0x35;
+    check!(boot(&mut e).await.is_ok(), "navi33 boot");
+    check!(e.state == State::PowerReady, "navi33 ready");
+    check!(e.read_metrics().await.is_ok(), "navi33 metrics");
+    let mut e = engine(Variant::Navi33);
+    check!(
+        e.verify().await == Err(Error::InterfaceMismatch(0x3d)),
+        "navi33 refuses 13.0.0 driver-if"
+    );
+    let mut e = engine(Variant::Navi31);
+    e.io.interface = 0x35;
+    check!(
+        e.verify().await == Err(Error::InterfaceMismatch(0x35)),
+        "navi31 refuses 13.0.7 driver-if"
+    );
+    check!(Variant::Navi33.mp_version() == (13, 0, 7), "navi33 mp");
+    check!(Variant::Navi33.driver_interface() == 0x35, "navi33 if");
+    TestResult::Pass
+}
+
 fn navi31_smu_board_validation() -> TestResult {
     run(navi31_smu_board_validation_async())
 }

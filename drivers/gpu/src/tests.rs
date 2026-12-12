@@ -6854,6 +6854,24 @@ fn smoke_amdgpu_psp13_firmware_set() -> TestResult {
     {
         return TestResult::Fail("base PSP 13.0.0 set names wrong");
     }
+    // Navi32/33 sets and the MP-revision selector.
+    let n32 = Psp13FirmwareSet::navi32();
+    if n32.sos != "amdgpu/psp_13_0_10_sos.bin"
+        || n32.ta != "amdgpu/psp_13_0_10_ta.bin"
+        || n32.smu != "amdgpu/smu_13_0_10.bin"
+        || Psp13FirmwareSet::for_mp_revision(10, false) != Some(n32)
+    {
+        return TestResult::Fail("Navi32 PSP 13.0.10 set names wrong");
+    }
+    let n33 = Psp13FirmwareSet::navi33();
+    if n33.sos != "amdgpu/psp_13_0_7_sos.bin"
+        || n33.ta != "amdgpu/psp_13_0_7_ta.bin"
+        || n33.smu != "amdgpu/smu_13_0_7.bin"
+        || Psp13FirmwareSet::for_mp_revision(7, true) != Some(n33)
+        || Psp13FirmwareSet::for_mp_revision(4, false).is_some()
+    {
+        return TestResult::Fail("Navi33 PSP 13.0.7 set names wrong");
+    }
     let kicker = Psp13FirmwareSet::select(true);
     if kicker.sos != "amdgpu/psp_13_0_0_sos_kicker.bin"
         || kicker.ta != "amdgpu/psp_13_0_0_ta_kicker.bin"
@@ -6977,8 +6995,8 @@ kernel_test_in!("drivers/gpu/amdgpu", smoke_amdgpu_navi31_fw_table);
 /// base table — Linux selects these blobs by GC 11.0.0 IP version, not
 /// by board id — while 0x744B (Pro W7900D, the only Navi31 entry in
 /// Linux's `kicker_device_list`, rev 0x00) gets the kicker table,
-/// identical except RLC + TA. Navi32/33 and the 0x7446 USB function
-/// stay on the empty `UNAUDITED_FW` placeholder.
+/// identical except RLC + TA. Navi32/33 get their die tables; the
+/// 0x7446 USB function stays on the empty `UNAUDITED_FW` placeholder.
 #[cfg(feature = "amdgpu")]
 fn smoke_amdgpu_navi31_sku_fw_tables() -> TestResult {
     use crate::amdgpu::{AMD_VENDOR, NAVI31, SMU_LOAD_PMFW_MP1};
@@ -7039,14 +7057,26 @@ fn smoke_amdgpu_navi31_sku_fw_tables() -> TestResult {
             return TestResult::Fail("kicker blobs must not be in a non-kicker Navi31 table");
         }
     }
-    // Navi32/33 and the USB function stay unaudited.
-    for did in [0x7446u16, 0x747E, 0x7480] {
-        let chip = match crate::amdgpu::__test_chip_info_for_pci_id(AMD_VENDOR, did) {
-            Some(chip) => chip,
-            None => return TestResult::Fail("Navi3 DID must be in the probe table"),
-        };
-        if !chip.fw_list.is_empty() {
-            return TestResult::Fail("Navi32/33 and the USB function stay on UNAUDITED_FW");
+    // The USB function stays unaudited; Navi32/33 take die tables.
+    let chip = crate::amdgpu::__test_chip_info_for_pci_id(AMD_VENDOR, 0x7446)
+        .expect("Navi3 DID must be in the probe table");
+    if !chip.fw_list.is_empty() {
+        return TestResult::Fail("USB function stays on UNAUDITED_FW");
+    }
+    for (did, ta) in [
+        (0x747Eu16, "amdgpu/psp_13_0_10_ta.bin"),
+        (0x7480, "amdgpu/psp_13_0_7_ta.bin"),
+    ] {
+        let chip = crate::amdgpu::__test_chip_info_for_pci_id(AMD_VENDOR, did)
+            .expect("Navi3 DID must be in the probe table");
+        let list = chip.fw_list;
+        if list.len() != 11
+            || list[10].name != ta
+            || list[10].cmd != PSP_CMD_LOAD_TA
+            || list.iter().any(|e| e.cmd == SMU_LOAD_PMFW_MP1)
+            || list.iter().any(|e| e.name.contains("kicker"))
+        {
+            return TestResult::Fail("Navi32/33 fw table wrong");
         }
     }
     TestResult::Pass

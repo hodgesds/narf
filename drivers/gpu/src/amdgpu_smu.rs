@@ -765,7 +765,8 @@ pub fn send_message_void<M: SmuMmio>(
 // Values per Linux:
 //   smu_v12_0.h:        SMU12_DRIVER_IF_VERSION   (Renoir / Lucienne / Cezanne)
 //   smu_v13_0_4.h:      SMU_13_0_4_DRIVER_IF_VERSION (Phoenix / HawkPoint1)
-//   smu13_driver_if_v13_0_0.h: SMU_13_0_0_DRIVER_IF_VERSION (Navi31/32/33 discrete)
+//   smu13_driver_if_v13_0_0.h: SMU_13_0_0_DRIVER_IF_VERSION (Navi31/32 discrete)
+//   smu13_driver_if_v13_0_7.h: SMU13_0_7_DRIVER_IF_VERSION (Navi33 discrete)
 //   smu_v14_0_0_ppt.c:  SMU14_DRIVER_IF_VERSION_SMU_V14_0_0 (Strix Point, MP1 14.0.0)
 //   smu_v14_0_0_ppt.c:  SMU14_DRIVER_IF_VERSION_SMU_V14_0_1 (Strix Halo, MP1 14.0.1)
 
@@ -782,6 +783,10 @@ pub const SMU_13_0_4_DRIVER_IF_VERSION: u32 = 0x07;
 /// carries 0x07 for Phoenix above — the Phoenix value predates that bump
 /// and is NOT changed here; it needs its own lane + CI verdict.
 pub const SMU_13_0_0_DRIVER_IF_VERSION: u32 = 0x3D;
+/// Navi33 SMU 13.0.7 driver-IF (`#define SMU13_0_7_DRIVER_IF_VERSION
+/// 0x35`, smu13_driver_if_v13_0_7.h, Linux 7.4-rc2). Navi31/32
+/// report 0x3d above; the two must not be conflated.
+pub const SMU_13_0_7_DRIVER_IF_VERSION: u32 = 0x35;
 /// Strix Point (SMU 14.0.0). Matches Linux
 /// `drivers/gpu/drm/amd/pm/swsmu/smu14/smu_v14_0_0_ppt.c:68`
 /// (`#define SMU14_DRIVER_IF_VERSION_SMU_V14_0_0 0x7`, Linux 7.4-rc2),
