@@ -590,14 +590,95 @@ pub(crate) struct TxQueueState {
     /// Cycle counter at which each TX slot was posted (`0` = no
     /// descriptor outstanding), indexed by descriptor slot. The
     /// watchdog treats an aged entry as a wedged ring. Stamped by
-    /// `tx_on_queue` / `tx_frame_on_queue` after the TDT doorbell,
-    /// cleared when the slot's DD bit sets.
+    /// `tx_on_queue` / `tx_frame_on_queue` under the tail lock once
+    /// the TDT doorbell has rung, cleared when the slot's DD bit
+    /// sets (by the poster, or by the next post's reclaim when the
+    /// poster had already given up), and by recovery.
     pub(crate) tx_posted_at: IrqSafeSpinLock<Vec<u64>>,
+    /// What each outstanding post holds until hardware is done with
+    /// it, indexed like `tx_posted_at` by its data-descriptor slot
+    /// (Linux `struct ixgbe_tx_buffer`). Lock order: `tx_tail`, then
+    /// `tx_posted_at`, then this.
+    pub(crate) tx_holds: IrqSafeSpinLock<Vec<TxSlotHold>>,
     /// ATR sample counter (Linux `ring->atr_count`): incremented on
     /// every TX frame while ATR sampling is enabled, reset when a
     /// sample is taken. Per queue — the sample decision and the
     /// filter's queue binding both belong to the transmitting queue.
     pub(crate) atr_count: AtomicU32,
+}
+
+/// One outstanding TX post's hold on the ring (Linux
+/// `ixgbe_tx_buffer`: `next_to_watch` + `skb`). Meaningful while the
+/// slot's `tx_posted_at` stamp is set.
+#[derive(Default)]
+pub(crate) struct TxSlotHold {
+    /// Descriptors the post occupies, ending at this slot: 1, or 2
+    /// with a context descriptor in front.
+    pub(crate) descs: u8,
+    /// A zero-copy frame whose DD poll gave up: the descriptor still
+    /// points at its buffer, so the buffer stays alive until hardware
+    /// completes the descriptor or a reset stops the queue (Linux
+    /// keeps the skb until `ixgbe_clean_tx_irq` / `ixgbe_clean_tx_ring`).
+    pub(crate) frame: Option<Frame>,
+}
+
+impl TxSlotHold {
+    /// An empty hold table for a ring of `ring_len` descriptors.
+    pub(crate) fn table(ring_len: usize) -> Vec<Self> {
+        (0..ring_len).map(|_| Self::default()).collect()
+    }
+}
+
+impl TxQueueState {
+    /// True once hardware wrote back DD on data descriptor `slot`
+    /// (advanced write-back: status in olinfo, byte 12).
+    fn desc_done(&self, slot: usize) -> bool {
+        // SAFETY: coherent TX ring mapped for the queue's lifetime;
+        // `slot < ring_len` at every caller, so the aligned dword lies
+        // inside descriptor `slot`.
+        let status = u32::from_le(unsafe {
+            core::ptr::read_volatile(self.tx_ring.cpu_ptr_at::<u32>((slot * 16 + 12) as u64))
+        });
+        status & ADVTXD_STAT_DD != 0
+    }
+
+    /// Linux `ixgbe_clean_tx_irq` + `ixgbe_maybe_stop_tx` for the
+    /// synchronous ring, run under `tx_tail` before a post writes a
+    /// descriptor or a buffer. Clears the post time of every post
+    /// hardware completed after its sender stopped waiting, moves
+    /// into `released` each held frame hardware is done with (the
+    /// caller drops them once its locks are gone), and reports
+    /// whether `needed` more descriptors fit. Hardware completes a
+    /// queue's descriptors in order, so the posts still outstanding
+    /// are the newest, ending just before the tail; the new post fits
+    /// when it and they leave one descriptor free
+    /// (`IXGBE_DESC_UNUSED`: the tail must never lap the head, or it
+    /// would overwrite descriptors and buffers hardware still owns).
+    fn reclaim_for_post(&self, needed: usize, released: &mut Vec<Frame>) -> bool {
+        let mut posted = self.tx_posted_at.lock();
+        let mut holds = self.tx_holds.lock();
+        let mut in_flight = 0usize;
+        for (slot, (stamp, hold)) in posted.iter_mut().zip(holds.iter_mut()).enumerate() {
+            if *stamp != 0 && !self.desc_done(slot) {
+                in_flight += usize::from(hold.descs);
+                continue;
+            }
+            *stamp = 0;
+            if let Some(frame) = hold.frame.take() {
+                released.push(frame);
+            }
+        }
+        in_flight + needed < posted.len()
+    }
+
+    /// True while a post is outstanding: stamped and DD still clear.
+    fn tx_pending(&self) -> bool {
+        self.tx_posted_at
+            .lock()
+            .iter()
+            .enumerate()
+            .any(|(slot, &stamp)| stamp != 0 && !self.desc_done(slot))
+    }
 }
 
 impl core::fmt::Debug for TxQueueState {
@@ -1155,6 +1236,7 @@ impl Ixgbe {
                 tx_pool,
                 tx_tail: IrqSafeSpinLock::new(0),
                 tx_posted_at: IrqSafeSpinLock::new(alloc::vec![0u64; ring_len]),
+                tx_holds: IrqSafeSpinLock::new(TxSlotHold::table(ring_len)),
                 atr_count: AtomicU32::new(0),
             });
         }
@@ -1335,6 +1417,20 @@ impl Ixgbe {
         self.tx_on_queue(0, frame, meta)
     }
 
+    /// Refuse a post while LINKS reports the link down. With the link
+    /// lost the controller stops TX DMA, so a post would only age on
+    /// the ring; Linux stops transmitting at `netif_carrier_off` and
+    /// resets once to flush what was already queued
+    /// (`ixgbe_watchdog_flush_tx`, see the `tx_timed_out` watchdog). The
+    /// gate keeps that flush to one reset per link loss instead of
+    /// one per watchdog period while the stack keeps sending.
+    fn tx_link_gate(&self) -> Result<(), IxgbeError> {
+        if self.read_links() & LINKS_UP == 0 {
+            return Err(IxgbeError::Other("ixgbe link down"));
+        }
+        Ok(())
+    }
+
     /// Transmit a single frame on TX queue `q`, polling the
     /// descriptor's DD bit. `q` must be a configured TX queue.
     pub fn tx_on_queue(&self, q: usize, frame: &[u8], meta: &TxMeta) -> Result<(), IxgbeError> {
@@ -1346,6 +1442,7 @@ impl Ixgbe {
         if self.recovering.load(Ordering::Acquire) {
             return Err(IxgbeError::Other("ixgbe TX recovery in progress"));
         }
+        self.tx_link_gate()?;
         let queue = self
             .tx_queues
             .get(q)
@@ -1365,25 +1462,37 @@ impl Ixgbe {
             return Err(IxgbeError::FrameTooLong);
         }
         let ring_len = self.queue_config.ring_len;
+        // Frames reclaimed from completed posts; declared before the
+        // tail lock so they drop after every lock is released.
+        let mut released = Vec::new();
         // Persistent per-slot buffer (audit #4).
         let mut tail_g = queue.tx_tail.lock();
         let slot = (*tail_g) as usize % ring_len;
         let phys = queue.tx_pool[slot].dma_addr().raw();
-        // SAFETY: identity-mapped DMA buffer; bounds-checked above
-        // (len <= 4096 = advertised TSO bound for TSO, <= MTU frame
-        // otherwise).
-        unsafe {
-            for (i, b) in frame.iter().enumerate() {
-                core::ptr::write_volatile(queue.tx_pool[slot].cpu_mut_ptr_at::<u8>(i as u64), *b);
-            }
-        }
         // Pure descriptor planning (no I/O); safe under the tail lock.
+        // It reads the caller's bytes, not the slot buffer, so it runs
+        // before the ring-space check that guards the buffer copy.
         let (ctxt, desc) = tx_plan(phys, frame.len(), frame, meta)?;
         let ring_phys = queue.tx_ring.dma_addr().raw();
         // Context first (if any), then the data descriptor; the tail
         // advances past both. DD is polled on the data descriptor
         // only (context descriptors carry no DD write-back).
         let has_ctxt = ctxt.is_some();
+        let used = 1 + has_ctxt as u32;
+        // A post whose DD poll gave up still owns its descriptors and
+        // its slot buffer: never lap it (`ixgbe_maybe_stop_tx`).
+        if !queue.reclaim_for_post(used as usize, &mut released) {
+            return Err(IxgbeError::Other("ixgbe TX ring full"));
+        }
+        // SAFETY: identity-mapped DMA buffer; bounds-checked above
+        // (len <= 4096 = advertised TSO bound for TSO, <= MTU frame
+        // otherwise); no outstanding descriptor points at it (the
+        // ring-space check above).
+        unsafe {
+            for (i, b) in frame.iter().enumerate() {
+                core::ptr::write_volatile(queue.tx_pool[slot].cpu_mut_ptr_at::<u8>(i as u64), *b);
+            }
+        }
         let data_slot = if has_ctxt {
             (slot + 1) % ring_len
         } else {
@@ -1404,7 +1513,6 @@ impl Ixgbe {
                 desc,
             );
         }
-        let used = 1 + has_ctxt as u32;
         let next_tail = (*tail_g + used) % (ring_len as u32);
         compiler_fence(Ordering::SeqCst);
         let txq = queues::tx_queue_regs(q).expect("validated queue count is in range");
@@ -1412,15 +1520,18 @@ impl Ixgbe {
         unsafe {
             self.mmio.write32(txq.tdt, next_tail);
         }
-        *tail_g = next_tail;
-        drop(tail_g);
-
         // Post time for the watchdog (see `tx_stalled`): stamped
         // once the TDT doorbell has rung, on the data descriptor's
         // slot (a context descriptor, when present, occupies the
-        // tail slot and carries no DD write-back).
+        // tail slot and carries no DD write-back). Stamped, with the
+        // post's descriptor count, under the tail lock so the next
+        // post's ring-space check counts it.
         let stamped = narf_time::now_cycles();
         queue.tx_posted_at.lock()[data_slot] = stamped;
+        queue.tx_holds.lock()[data_slot].descs = used as u8;
+        *tail_g = next_tail;
+        drop(tail_g);
+
         // TX epoch at post time: if a watchdog recovery resets the
         // ring while this poll runs, a later frame's DD on the
         // reused slot can read set — the epoch check below keeps
@@ -1465,16 +1576,18 @@ impl Ixgbe {
     /// frame's `TxMeta` (TSO / checksum offload / VLAN
     /// insertion). TSO frames run to `TX_TSO_MAX_TX_FRAME` (the
     /// per-descriptor data length); non-TSO frames keep the 1518 cap.
-    /// ixgbe TX is synchronous (polls DD), so the device is done the
-    /// moment this returns and the caller may drop or recycle the
-    /// buffer immediately. See [`Self::tx_frame_on_queue`].
-    pub fn tx_frame(&self, frame: &Frame) -> Result<(), IxgbeError> {
+    /// ixgbe TX is synchronous (polls DD), so the frame is consumed:
+    /// dropped once the device completed it, or, when the DD poll
+    /// gives up, held on the ring until the descriptor completes or a
+    /// reset stops the queue, since the device may still read its
+    /// buffer. See [`Self::tx_frame_on_queue`].
+    pub fn tx_frame(&self, frame: Frame) -> Result<(), IxgbeError> {
         self.tx_frame_on_queue(0, frame)
     }
 
     /// Zero-copy transmit (P-F) on TX queue `q`. `q` must be a
     /// configured TX queue.
-    pub fn tx_frame_on_queue(&self, q: usize, frame: &Frame) -> Result<(), IxgbeError> {
+    pub fn tx_frame_on_queue(&self, q: usize, frame: Frame) -> Result<(), IxgbeError> {
         if *self.quiesced.lock() {
             return Err(IxgbeError::Other("device quiesced"));
         }
@@ -1483,6 +1596,7 @@ impl Ixgbe {
         if self.recovering.load(Ordering::Acquire) {
             return Err(IxgbeError::Other("ixgbe TX recovery in progress"));
         }
+        self.tx_link_gate()?;
         let queue = self
             .tx_queues
             .get(q)
@@ -1516,6 +1630,9 @@ impl Ixgbe {
                 *slot = core::ptr::read_volatile(base.add(i));
             }
         }
+        // Frames reclaimed from completed posts; declared before the
+        // tail lock so they drop after every lock is released.
+        let mut released = Vec::new();
         let mut tail_g = queue.tx_tail.lock();
         let slot = (*tail_g) as usize % ring_len;
         let ring_phys = queue.tx_ring.dma_addr().raw();
@@ -1525,6 +1642,11 @@ impl Ixgbe {
         // advances past both. DD is polled on the data descriptor
         // only (context descriptors carry no DD write-back).
         let has_ctxt = ctxt.is_some();
+        let used = 1 + has_ctxt as u32;
+        // Never lap a post hardware still owns (see `tx_on_queue`).
+        if !queue.reclaim_for_post(used as usize, &mut released) {
+            return Err(IxgbeError::Other("ixgbe TX ring full"));
+        }
         let data_slot = if has_ctxt {
             (slot + 1) % ring_len
         } else {
@@ -1545,7 +1667,6 @@ impl Ixgbe {
                 desc,
             );
         }
-        let used = 1 + has_ctxt as u32;
         let next_tail = (*tail_g + used) % (ring_len as u32);
         compiler_fence(Ordering::SeqCst);
         let txq = queues::tx_queue_regs(q).expect("validated queue count is in range");
@@ -1553,14 +1674,15 @@ impl Ixgbe {
         unsafe {
             self.mmio.write32(txq.tdt, next_tail);
         }
+        // Post time for the watchdog (see `tx_on_queue`): stamped
+        // under the tail lock once the TDT doorbell has rung, on the
+        // data descriptor's slot.
+        let stamped = narf_time::now_cycles();
+        queue.tx_posted_at.lock()[data_slot] = stamped;
+        queue.tx_holds.lock()[data_slot].descs = used as u8;
         *tail_g = next_tail;
         drop(tail_g);
 
-        // Post time for the watchdog (see `tx_on_queue`): stamped
-        // once the TDT doorbell has rung, on the data descriptor's
-        // slot.
-        let stamped = narf_time::now_cycles();
-        queue.tx_posted_at.lock()[data_slot] = stamped;
         // TX epoch at post time (see `tx_on_queue`): a reset during
         // the DD poll must not report as a completion.
         let epoch = self.tx_epoch.load(Ordering::Acquire);
@@ -1572,6 +1694,17 @@ impl Ixgbe {
             narf_time::Deadline::after_ms(250),
         );
         if !done {
+            // The descriptor still points at the frame's buffer and
+            // hardware may read it at any time: hold the frame on the
+            // ring until the descriptor completes or a reset stops
+            // the queue (Linux leaves the skb on its `tx_buffer` for
+            // `ixgbe_clean_tx_irq` / `ixgbe_clean_tx_ring`). A stamp
+            // that moved on was reclaimed after DD or cleared by a
+            // reset, so the buffer is free to go.
+            let posted = queue.tx_posted_at.lock();
+            if posted[data_slot] == stamped {
+                queue.tx_holds.lock()[data_slot].frame = Some(frame);
+            }
             return Err(IxgbeError::TxTimeout);
         }
         // A reset during the poll zeroes the ring, so a later
@@ -2643,12 +2776,10 @@ impl Ixgbe {
         // stays quiesced rather than resuming with a silently
         // missing filter set.
         self.fdir_restore()?;
-        // 4. Reset the pump cursors to the rebuilt state, then
-        // unquiesce last, so no pump runs against a half-rebuilt
-        // ring.
-        for q in self.tx_queues.iter() {
-            *q.tx_tail.lock() = 0;
-        }
+        // 4. Reset the pump cursors to the rebuilt state (no TX
+        // post outstanding on the zeroed rings), then unquiesce last,
+        // so no pump runs against a half-rebuilt ring.
+        self.clear_tx_rings();
         for q in self.rx_queues.iter() {
             *q.rx_head.lock() = 0;
         }
@@ -2678,8 +2809,17 @@ impl Ixgbe {
         if !self.tx_timed_out(now) {
             return false;
         }
-        self.tx_timeouts.fetch_add(1, Ordering::Relaxed);
+        self.note_tx_timeout();
         self.recover().is_ok()
+    }
+
+    /// Count a watchdog recovery as a TX timeout unless it is the
+    /// link-down flush: Linux's `ixgbe_watchdog_flush_tx` requests
+    /// its reset without touching `tx_timeout_count`.
+    fn note_tx_timeout(&self) {
+        if self.read_links() & LINKS_UP != 0 {
+            self.tx_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// TX-timeout recovery (Linux `ixgbe_tx_timeout` +
@@ -2975,10 +3115,7 @@ impl Ixgbe {
         // 10. Reset the pump cursors to the rebuilt state, clear
         // every post time, and refresh + republish link from live
         // LINKS (resume step 4, plus the publish).
-        for q in self.tx_queues.iter() {
-            *q.tx_tail.lock() = 0;
-            q.tx_posted_at.lock().fill(0);
-        }
+        self.clear_tx_rings();
         for q in self.rx_queues.iter() {
             *q.rx_head.lock() = 0;
         }
@@ -2987,6 +3124,27 @@ impl Ixgbe {
         self.note_links(links);
         crate::publish::publish_link(self.ifname(), ixgbe_link_sample(links));
         Ok(())
+    }
+
+    /// Empty every TX queue's software state once its ring was
+    /// stopped and rebuilt (`recover`, `resume`): tail at 0, no post
+    /// outstanding, and every held zero-copy frame released, since
+    /// hardware reads none of them any more (Linux
+    /// `ixgbe_clean_tx_ring`). The frames drop after the locks.
+    fn clear_tx_rings(&self) {
+        let mut released = Vec::new();
+        for q in self.tx_queues.iter() {
+            let mut tail = q.tx_tail.lock();
+            *tail = 0;
+            q.tx_posted_at.lock().fill(0);
+            for hold in q.tx_holds.lock().iter_mut() {
+                if let Some(frame) = hold.frame.take() {
+                    released.push(frame);
+                }
+            }
+            drop(tail);
+        }
+        drop(released);
     }
 
     /// `pm::resume_rebuild_plan` with the MAC-wide datapath bits
@@ -4074,7 +4232,7 @@ async fn ixgbe_tx_pump(device: Arc<Ixgbe>, q: usize, mut tx_cons: Consumer<Frame
     // the TxMeta the stack set, instead of copying the payload into a per-slot
     // buffer and forcing plain metadata.
     while let Ok(frame) = tx_cons.recv().await {
-        let _ = device.tx_frame_on_queue(q, &frame);
+        let _ = device.tx_frame_on_queue(q, frame);
     }
 }
 
@@ -4095,13 +4253,17 @@ async fn ixgbe_mailbox_pump(device: Arc<Ixgbe>) {
 /// `ixgbe_tx_timeout` → `ixgbe_reset_subtask`).
 impl narf_net::watchdog::NetdevWatchdog for Ixgbe {
     /// A TX descriptor on any queue waited past `TX_TIMEOUT_NS` with link
-    /// up, and the device is neither quiesced nor already recovering.
+    /// up, or, with the link down, any TX descriptor is still
+    /// outstanding (Linux `ixgbe_watchdog_flush_tx`: the controller
+    /// stops DMA on link loss, so queued TX work never completes and
+    /// only a reset frees its descriptors and buffers); and the device
+    /// is neither quiesced nor already recovering.
     fn tx_timed_out(&self, now: u64) -> bool {
         if *self.quiesced.lock() || self.recovering.load(Ordering::Acquire) {
             return false;
         }
         if self.read_links() & LINKS_UP == 0 {
-            return false;
+            return self.tx_queues.iter().any(TxQueueState::tx_pending);
         }
         let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
         self.tx_queues
@@ -4111,7 +4273,7 @@ impl narf_net::watchdog::NetdevWatchdog for Ixgbe {
 
     /// Count the timeout and reset the transmit path (task context).
     fn tx_timeout(&self) {
-        self.tx_timeouts.fetch_add(1, Ordering::Relaxed);
+        self.note_tx_timeout();
         let _ = self.recover();
     }
 }
