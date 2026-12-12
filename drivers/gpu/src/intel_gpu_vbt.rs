@@ -492,6 +492,42 @@ impl ChildDevice {
             (self.raw[23] >> 6) + 1
         }
     }
+    /// `child.iboost` (196+): the I_boost override enable
+    /// (flags_1 bit 3, beside lane_reversal/lspcon/hpd_invert).
+    pub fn iboost(&self) -> bool {
+        self.version >= 196 && self.raw[23] & (1 << 3) != 0
+    }
+    /// `intel_bios_dp_boost_level`: the VBT (e)DP I_boost
+    /// level, 0 without the override. The nibble at byte 37
+    /// (`dp_iboost_level`, the byte before `dp_max_link_rate`
+    /// at 38) translates through Linux's `translate_iboost`
+    /// mapping {1, 3, 7}; an out-of-range nibble is 0.
+    pub fn dp_boost_level(&self) -> u8 {
+        if self.iboost() {
+            translate_iboost(self.raw[37] & 0xF)
+        } else {
+            0
+        }
+    }
+    /// `intel_bios_hdmi_boost_level`: the HDMI half of the
+    /// same byte (`hdmi_iboost_level`).
+    pub fn hdmi_boost_level(&self) -> u8 {
+        if self.iboost() {
+            translate_iboost(self.raw[37] >> 4)
+        } else {
+            0
+        }
+    }
+}
+
+/// Linux `translate_iboost`: VBT nibble to I_boost value.
+const fn translate_iboost(val: u8) -> u8 {
+    match val {
+        0 => 1,
+        1 => 3,
+        2 => 7,
+        _ => 0,
+    }
 }
 
 /// `dvo_port_type`.
@@ -1858,6 +1894,86 @@ pub fn gen9_lp() -> Gen9LpVbt {
     *GEN9_LP_VBT.lock()
 }
 
+/// One Gen9 port's VBT signal facts: the DP/HDMI I_boost
+/// levels (`intel_bios_dp_boost_level` /
+/// `intel_bios_hdmi_boost_level`, consumed by
+/// `skl_ddi_set_iboost` and the `DDI_BUF_BALANCE_LEG_ENABLE`
+/// bit) and the HDMI level shift (`intel_bios_hdmi_level_shift`,
+/// consumed by `intel_ddi_hdmi_level`). All clear/`None`
+/// without a VBT child for the port, as in Linux.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gen9PortSignal {
+    pub dp_boost: u8,
+    pub hdmi_boost: u8,
+    pub hdmi_level_shift: Option<u8>,
+}
+
+/// Gen9's per-port VBT signal facts, ports A-E.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gen9SignalVbt {
+    pub ports: [Gen9PortSignal; 5],
+}
+
+impl Gen9SignalVbt {
+    /// The first child per port, as `parse_ddi_port` keeps it
+    /// (the Gen9 LP projection's rule). Display 9 for the
+    /// level-shift gate.
+    pub fn from_vbt(vbt: &Vbt) -> Self {
+        let mut out = Self::default();
+        let mut seen = [false; 5];
+        for child in vbt.children() {
+            let port = match child.dvo_port() {
+                dvo_port::DPA => 0,
+                dvo_port::HDMIB | dvo_port::DPB => 1,
+                dvo_port::HDMIC | dvo_port::DPC => 2,
+                dvo_port::HDMID | dvo_port::DPD => 3,
+                dvo_port::HDMIE | dvo_port::DPE => 4,
+                _ => continue,
+            };
+            if seen[port] {
+                continue;
+            }
+            seen[port] = true;
+            out.ports[port] = Gen9PortSignal {
+                dp_boost: child.dp_boost_level(),
+                hdmi_boost: child.hdmi_boost_level(),
+                hdmi_level_shift: child.hdmi_level_shift(9),
+            };
+        }
+        out
+    }
+}
+
+static GEN9_SIGNAL_VBT: narf_lib::sync::IrqSafeSpinLock<Gen9SignalVbt> =
+    narf_lib::sync::IrqSafeSpinLock::new(Gen9SignalVbt {
+        ports: [Gen9PortSignal {
+            dp_boost: 0,
+            hdmi_boost: 0,
+            hdmi_level_shift: None,
+        }; 5],
+    });
+
+/// Install `facts` as the probe would (tests only); returns
+/// the previous facts so a fixture can restore them.
+#[cfg(any(test, feature = "kernel-test"))]
+pub fn install_gen9_signal_for_test(facts: Gen9SignalVbt) -> Gen9SignalVbt {
+    let mut slot = GEN9_SIGNAL_VBT.lock();
+    let previous = *slot;
+    *slot = facts;
+    previous
+}
+
+/// The installed Gen9 signal facts for `port` (0 = DDI A ..
+/// 4 = DDI E; all clear without a VBT, as in Linux).
+pub fn gen9_signal(port: usize) -> Gen9PortSignal {
+    GEN9_SIGNAL_VBT
+        .lock()
+        .ports
+        .get(port)
+        .copied()
+        .unwrap_or_default()
+}
+
 /// `intel_bios_get_vbt` for an integrated part: the ACPI OpRegion named by
 /// `asls` (PCI config 0xFC), RVDA first, then mailbox #4. `None` leaves
 /// every consumer on its `init_vbt_missing_defaults` behaviour.
@@ -2032,6 +2148,14 @@ pub fn install_for_probe(
         crate::intel_gpu_gen12_combo_phy::VbtEdpSignal::Missing,
         |(vbt, _)| crate::intel_gpu_gen12_combo_phy::VbtEdpSignal::from_vbt(vbt),
     ));
+    // Gen9 (not LP: `has_iboost` is DISPLAY_VER 9 && !broxton):
+    // the per-port DP/HDMI boost levels and HDMI level shift
+    // the SKL modeset consumes; without a VBT all stay clear.
+    if generation == Generation::Skylake {
+        *GEN9_SIGNAL_VBT.lock() = found.as_ref().map_or(Gen9SignalVbt::default(), |(vbt, _)| {
+            Gen9SignalVbt::from_vbt(vbt)
+        });
+    }
     // Gen9 LP: the DDI B/C hotplug sense inversion and the panel's
     // backlight controller; without a VBT both stay at Linux's defaults.
     if generation == Generation::Broxton {
@@ -2076,11 +2200,12 @@ pub fn install_for_probe(
         (Generation::MeteorLake | Generation::LunarLake | Generation::PantherLake, None) => {
             install_mtl_port_policy(MtlPortPolicy::NO_VBT)
         }
-        // Gen11: no Gen12 DDC overrides exist (the external
-        // DDC overrides are a Gen12 construct, Lane 8); the
-        // VRR + eDP-signal installs above already ran, so the
-        // install counts with or without a VBT.
-        (Generation::IceLake, _) => true,
+        // Gen11/Gen9: no Gen12 DDC overrides exist (the
+        // external DDC overrides are a Gen12 construct,
+        // Lane 8); the VRR + eDP-signal (and Gen9 signal)
+        // installs above already ran, so the install counts
+        // with or without a VBT.
+        (Generation::IceLake | Generation::Skylake, _) => true,
         (_, Some((vbt, _))) => match gen12 {
             Some(family) => {
                 install_gen12_ddc(Gen12DdcOverrides::from_vbt(vbt, family));

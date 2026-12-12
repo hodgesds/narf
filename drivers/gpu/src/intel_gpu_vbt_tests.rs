@@ -514,6 +514,73 @@ kernel_test_in!(
     vbt_child_support_flags_follow_versions
 );
 
+fn vbt_gen9_boost_levels_and_signal_projection() -> TestResult {
+    use device_type::*;
+    // I_boost override on DDI B: flags_1 bit 3, dp nibble 1
+    // (-> 3), hdmi nibble 2 (-> 7) at byte 37, HDMI level
+    // shift 5 at byte 7.
+    let child = Child::new(DP_DUAL_MODE, dvo_port::DPB)
+        .byte(23, 1 << 3)
+        .byte(37, (2 << 4) | 1)
+        .byte(7, 5);
+    let c = ChildDevice::from_raw(&child.raw, 250);
+    if !c.iboost() || c.dp_boost_level() != 3 || c.hdmi_boost_level() != 7 {
+        return TestResult::Fail("boost nibbles must translate {1,3,7}");
+    }
+    // Below BDB 196, or without the enable bit, no override.
+    if ChildDevice::from_raw(&child.raw, 195).dp_boost_level() != 0
+        || ChildDevice::from_raw(&Child::new(DP, dvo_port::DPB).byte(37, 0x11).raw, 250)
+            .hdmi_boost_level()
+            != 0
+    {
+        return TestResult::Fail("boost needs BDB 196+ and the iboost flag");
+    }
+    // Out-of-range nibbles translate to 0 (table entry rules).
+    let bad = ChildDevice::from_raw(
+        &Child::new(DP, dvo_port::DPB)
+            .byte(23, 1 << 3)
+            .byte(37, 0xF3)
+            .raw,
+        250,
+    );
+    if bad.dp_boost_level() != 0 || bad.hdmi_boost_level() != 0 {
+        return TestResult::Fail("out-of-range boost nibbles must be 0");
+    }
+    // The per-port projection: first child per port wins,
+    // ports without a child stay clear.
+    let vbt = Vbt::parse(
+        &VbtImage::new(250)
+            .block(
+                block::GENERAL_DEFINITIONS,
+                general_definitions(
+                    44,
+                    &[
+                        child,
+                        Child::new(HDMI, dvo_port::HDMIB).byte(7, 9),
+                        Child::new(EDP, dvo_port::DPA),
+                    ],
+                ),
+            )
+            .build(),
+    )
+    .unwrap();
+    let signal = Gen9SignalVbt::from_vbt(&vbt);
+    if signal.ports[1].dp_boost != 3
+        || signal.ports[1].hdmi_boost != 7
+        || signal.ports[1].hdmi_level_shift != Some(5)
+        || signal.ports[0].dp_boost != 0
+        || signal.ports[0].hdmi_level_shift != Some(0)
+        || signal.ports[2] != Gen9PortSignal::default()
+    {
+        return TestResult::Fail("Gen9 signal projection must be first-child per port");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_vbt",
+    vbt_gen9_boost_levels_and_signal_projection
+);
+
 fn vbt_platform_tables_match_linux() -> TestResult {
     use VbtPlatform::*;
     // Port masks (intel_display_device.c).

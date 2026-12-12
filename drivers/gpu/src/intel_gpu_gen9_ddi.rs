@@ -114,8 +114,9 @@
 //! ## Not in this module (remainders)
 //!
 //! - The VBT inputs (`edp_low_vswing`, the HDMI level shift,
-//!   the DP/HDMI boost levels) are caller inputs until the
-//!   modeset plumbs `intel_gpu_vbt` through.
+//!   the DP/HDMI boost levels) arrive as caller inputs; the
+//!   modeset plumbs them from `intel_gpu_vbt`'s installed
+//!   facts (#3488).
 //! - The DP link-training loop that picks `level` per lane
 //!   (`intel_ddi_dp_voltage_max`, the training state
 //!   machine) is Lane 5 modeset work; this module programs

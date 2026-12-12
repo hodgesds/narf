@@ -2181,9 +2181,10 @@ impl<'a, M: MmioWindow + ?Sized> Modeset<'a, M> {
     /// entry (`skl_ddi_set_iboost` — Linux
     /// `hsw_set_signal_levels` runs the I_boost step for HDMI,
     /// then returns: "HDMI ignores the rest"), and the Wa
-    /// #1143 training-override pulse. VBT inputs are caller
-    /// inputs until the modeset plumbs `intel_gpu_vbt`
-    /// through, so the table's default level and boost rule.
+    /// #1143 training-override pulse. The level is the VBT
+    /// HDMI level shift when the board carries one
+    /// (`intel_ddi_hdmi_level`), else the table default; the
+    /// boost is the VBT HDMI boost level (#3488).
     fn program_hdmi_levels_gen9(&mut self) -> Result<(), ModesetError> {
         use crate::intel_gpu_gen11_ddi::Output;
         use crate::intel_gpu_gen9_ddi::{
@@ -2199,11 +2200,12 @@ impl<'a, M: MmioWindow + ?Sized> Modeset<'a, M> {
         }
         let (platform, sku, _) = self.gen9_dp_inputs()?;
         let table = select_table(platform, sku, Output::Hdmi, false);
-        let level = hdmi_level(None);
-        if !program_hdmi_buffer(self.mmio, self.ddi, table, level, false) {
+        let signal = crate::intel_gpu_vbt::gen9_signal(self.ddi as usize);
+        let level = hdmi_level(signal.hdmi_level_shift);
+        if !program_hdmi_buffer(self.mmio, self.ddi, table, level, signal.hdmi_boost != 0) {
             return Err(ModesetError::UnsupportedGeneration);
         }
-        if !set_iboost_for_level(self.mmio, self.ddi, table, level, 0, false) {
+        if !set_iboost_for_level(self.mmio, self.ddi, table, level, signal.hdmi_boost, false) {
             return Err(ModesetError::UnsupportedGeneration);
         }
         if !wa1143_training_override_pulse(self.mmio, self.ddi) {
@@ -2562,9 +2564,8 @@ impl<'a, M: MmioWindow + ?Sized> Modeset<'a, M> {
     /// Program the (0, 0) levels for training at `rate`:
     /// the whole BUF_TRANS table (`hsw_prepare_dp_ddi_buffers`,
     /// capped by `dp_entry_count`), the level-0 I_boost
-    /// (`skl_ddi_set_iboost`, VBT boost 0 — the VBT boost
-    /// levels are caller inputs, not plumbed yet, so the
-    /// table entry's `i_boost` rules), then `DP_TP_CTL`
+    /// (`skl_ddi_set_iboost` at the VBT DP boost level,
+    /// #3488), then `DP_TP_CTL`
     /// with pattern 1 (ENABLE | ENHANCED_FRAME |
     /// SCRAMBLE_DISABLE, pattern field 0 = PAT1).
     fn gen9_prepare_dp(&self, _rate: LinkRate, lanes: u8) -> Result<(), ModesetError> {
@@ -2585,13 +2586,12 @@ impl<'a, M: MmioWindow + ?Sized> Modeset<'a, M> {
         let output = if is_edp { Output::Edp } else { Output::Dp };
         let table = select_table(platform, sku, output, self.edp_low_vswing);
         let count = dp_entry_count(self.ddi, table.len());
-        // No VBT DP boost plumbed yet (Lane 4 remainder):
-        // the balance-leg-enable bit stays clear.
-        program_dp_buffers(self.mmio, self.ddi, table, count, false);
+        let signal = crate::intel_gpu_vbt::gen9_signal(self.ddi as usize);
+        program_dp_buffers(self.mmio, self.ddi, table, count, signal.dp_boost != 0);
         // Port A with 4 lanes mirrors the boost to port E
         // (`skl_ddi_set_iboost`'s `PORT_A && max_lanes == 4`).
         let also_port_e = self.ddi == Ddi::A && lanes == 4;
-        set_iboost_for_level(self.mmio, self.ddi, table, 0, 0, also_port_e);
+        set_iboost_for_level(self.mmio, self.ddi, table, 0, signal.dp_boost, also_port_e);
         self.enable_dp_tp_ctl_gen9();
         Ok(())
     }
@@ -2650,7 +2650,15 @@ impl<'a, M: MmioWindow + ?Sized> Modeset<'a, M> {
         let (swing, pre) = levels[0];
         let level = preset_index(swing, pre);
         let also_port_e = self.ddi == Ddi::A && lanes == 4;
-        set_iboost_for_level(self.mmio, self.ddi, table, level, 0, also_port_e);
+        let signal = crate::intel_gpu_vbt::gen9_signal(self.ddi as usize);
+        set_iboost_for_level(
+            self.mmio,
+            self.ddi,
+            table,
+            level,
+            signal.dp_boost,
+            also_port_e,
+        );
         let off = self.ddi.base() + crate::intel_gpu_ddi::DDI_BUF_CTL_OFFSET;
         let cur = self.mmio.read32(off);
         self.mmio
@@ -7597,6 +7605,69 @@ pub mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_modeset",
         smoke_gen9_hdmi_ddi_b_full_run
+    );
+
+    /// Gen9 VBT signal facts (#3488): the DP boost level on
+    /// DDI A and the HDMI level shift + boost on DDI B reach
+    /// the BUF_TRANS / I_boost programming.
+    fn smoke_gen9_vbt_boost_and_hdmi_shift() -> TestResult {
+        use crate::intel_gpu::{ChipInfo, Generation};
+        use crate::intel_gpu_gen9_ddi::{ddi_buf_trans_hi, ddi_buf_trans_lo, DISPIO_CR_TX_BMU_CR0};
+        use crate::intel_gpu_vbt::{install_gen9_signal_for_test, Gen9PortSignal, Gen9SignalVbt};
+        let mut facts = Gen9SignalVbt::default();
+        facts.ports[0].dp_boost = 3;
+        facts.ports[1] = Gen9PortSignal {
+            dp_boost: 0,
+            hdmi_boost: 7,
+            hdmi_level_shift: Some(5),
+        };
+        let previous = install_gen9_signal_for_test(facts);
+        crate::intel_gpu_gen9_dmc::set_gen9_dmc_loaded_for_test(true);
+        // eDP panel run on DDI A with DP boost 3.
+        let chip = ChipInfo {
+            vid: 0x8086,
+            did: 0x1912,
+            generation: Generation::Skylake,
+            asic: "skylake",
+        };
+        let sink = ScriptedSinkMmio::new(1 << 29);
+        let dp_run = modeset_display_for_chip(&sink, chip, &fb_1080p(), None);
+        // HDMI run on DDI B with level shift 5, boost 7.
+        let mmio = ScriptedSinkMmio::new(0);
+        let mut ms = Modeset::for_pipe(&mmio, Ddi::B, Pipe::A);
+        ms.set_gen9_platform(crate::intel_gpu_gt::Gen9Platform::Skylake);
+        ms.set_gen9_sku_family(crate::intel_gpu_gen9_ddi::SkuFamily::Desktop);
+        let hdmi_run = ms.modeset_hdmi(&fb_1080p(), &mode_1080p60(), false, false);
+        install_gen9_signal_for_test(previous);
+        crate::intel_gpu_gen9_dmc::set_gen9_dmc_loaded_for_test(false);
+        if dp_run.is_err() || hdmi_run.is_err() {
+            return TestResult::Fail("Gen9 runs with VBT signal facts must succeed");
+        }
+        // DP: balance-leg-enable (bit 31) on the BUF_TRANS
+        // entries, I_boost 3 on port A mirrored to port E
+        // (3 << 8 | 3 << 20).
+        if sink.writes_to(ddi_buf_trans_lo(Ddi::A, 0)) != [0x8000_2016] {
+            return TestResult::Fail("DP boost must set the balance-leg bit on BUF_TRANS");
+        }
+        if sink.writes_to(DISPIO_CR_TX_BMU_CR0).last() != Some(&0x0030_0300) {
+            return TestResult::Fail("DP boost 3 must land on ports A and E");
+        }
+        // HDMI: shift-5 entry (0x00004013 / 0x88) at index 9
+        // with the balance-leg bit, I_boost 7 on port B
+        // (7 << 11).
+        if mmio.writes_to(ddi_buf_trans_lo(Ddi::B, 9)) != [0x8000_4013]
+            || mmio.writes_to(ddi_buf_trans_hi(Ddi::B, 9)) != [0x88]
+        {
+            return TestResult::Fail("HDMI level shift 5 entry must program at index 9");
+        }
+        if mmio.writes_to(DISPIO_CR_TX_BMU_CR0) != [0x3800] {
+            return TestResult::Fail("HDMI boost 7 must land on port B");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_modeset",
+        smoke_gen9_vbt_boost_and_hdmi_shift
     );
 
     /// Gemini Lake YCbCr 4:2:0 on DDI B: 2160p60 at a 297 MHz TMDS clock,
