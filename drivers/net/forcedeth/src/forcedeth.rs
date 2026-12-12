@@ -111,6 +111,7 @@ use narf_driver_runtime::{
     alloc_coherent, map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId,
     Lock as IrqSafeSpinLock, MmioRegion, Write,
 };
+use narf_io::alloc_coherent_masked;
 use narf_ipc::{channel, Consumer, Producer};
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 
@@ -552,6 +553,25 @@ pub const BMSR_LINK_UP: u16 = 1 << 2;
 /// allocation comfortably) and is plenty for a Stage-2 driver.
 pub const RING_LEN: usize = 64;
 
+/// Coherent DMA mask for everything the chip is given an address
+/// of. DESC_VER_2 descriptors carry a 32-bit buffer pointer (`Desc::buf`)
+/// and the DESC_VER_2 ring setup programs only the low ring-base
+/// registers (Linux `setup_hw_rings` writes the `*_HIGH` companions
+/// only for DESC_VER_3), so rings and frame buffers must sit below
+/// 4 GiB. Linux reaches the same place through the default 32-bit
+/// DMA mask, raised only for DESC_VER_3 (`nv_probe`, DEV_HAS_HIGH_DMA).
+pub const DMA_MASK_DESC_V2: u64 = 0xFFFF_FFFF;
+
+/// Allocate a zeroed coherent DMA buffer the chip can address under
+/// DESC_VER_2 (every byte at or below [`DMA_MASK_DESC_V2`]). No such
+/// memory is `NoMemory`, failing probe: a plain `alloc_coherent` may
+/// return memory above 4 GiB on a machine with RAM there, and the
+/// `as u32` descriptor / ring-base writes would silently truncate it,
+/// pointing the chip's DMA at unrelated memory.
+fn alloc_dma32(len: usize) -> Result<DmaBuffer, NicError> {
+    alloc_coherent_masked(len, DomainId::DRIVER_0, DMA_MASK_DESC_V2).map_err(|_| NicError::NoMemory)
+}
+
 /// RX buffer size. nForce datasheet-equivalent (forcedeth.c
 /// `RX_NIC_BUFSIZE`) is `RX_HEADERS + max-mtu`; we settle on a flat
 /// 2 KiB which holds a 1518-byte Ethernet frame + chip-emitted
@@ -852,20 +872,18 @@ impl ForcedethNic {
             m
         };
 
-        // 3. Allocate descriptor rings + per-slot buffer pools.
-        let tx_ring =
-            alloc_coherent(RING_LEN * 8, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
-        let rx_ring =
-            alloc_coherent(RING_LEN * 8, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
+        // 3. Allocate descriptor rings + per-slot buffer pools, all
+        //    below 4 GiB (DESC_VER_2 carries 32-bit addresses; see
+        //    `alloc_dma32`). No such memory fails probe.
+        let tx_ring = alloc_dma32(RING_LEN * 8)?;
+        let rx_ring = alloc_dma32(RING_LEN * 8)?;
         let mut rx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
         for _ in 0..RING_LEN {
-            rx_pool.push(
-                alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?,
-            );
+            rx_pool.push(alloc_dma32(RX_BUF_LEN)?);
         }
         let mut tx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
         for _ in 0..RING_LEN {
-            tx_pool.push(alloc_coherent(2048, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?);
+            tx_pool.push(alloc_dma32(2048)?);
         }
 
         // 4. Program MIISpeed before any MII transaction (the chip
@@ -925,7 +943,9 @@ impl ForcedethNic {
         //    reads physical 32-bit addresses out of TxRingPhysAddr /
         //    RxRingPhysAddr; on parts with the *_HIGH companion
         //    registers we still write 0 there because DESC_VER_2
-        //    descriptors only carry a 32-bit buffer pointer (`buf`).
+        //    descriptors only carry a 32-bit buffer pointer (`buf`) —
+        //    the rings came from `alloc_dma32`, so the high dword is
+        //    0 and the low write truncates nothing.
         let tx_phys = tx_ring.dma_addr().raw();
         let rx_phys = rx_ring.dma_addr().raw();
         // SAFETY: identity-mapped MMIO.
@@ -2474,6 +2494,31 @@ mod tests {
     }
     kernel_test_in!("drivers/net/forcedeth", smoke_forcedeth_tx_stall_detection);
 
+    /// Every buffer whose address goes into a DESC_VER_2 descriptor
+    /// or a ring-base register must end below 4 GiB: the old plain
+    /// `alloc_coherent` could return memory above 4 GiB on a machine
+    /// with RAM there, which the `as u32` writes truncated.
+    fn smoke_forcedeth_dma_buffers_below_4g() -> TestResult {
+        for len in [RING_LEN * 8, RX_BUF_LEN, 2048] {
+            let buf = match alloc_dma32(len) {
+                Ok(b) => b,
+                Err(_) => return TestResult::Fail("forcedeth 32-bit DMA allocation failed"),
+            };
+            if buf.len() < len {
+                return TestResult::Fail("forcedeth DMA buffer shorter than requested");
+            }
+            let last = buf.dma_addr().raw() + (buf.len() as u64 - 1);
+            if last > DMA_MASK_DESC_V2 {
+                return TestResult::Fail("forcedeth DMA buffer extends above 4 GiB");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/forcedeth",
+        smoke_forcedeth_dma_buffers_below_4g
+    );
+
     /// Fake nForce MAC for the TX-timeout fixture: a 4 KiB MMIO
     /// backing page plus a sleep-pump that emulates the two
     /// hardware behaviours recovery depends on — `MacReset`
@@ -2556,15 +2601,17 @@ mod tests {
             if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
                 narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
             }
-            let tx_ring = alloc_coherent(RING_LEN * 8, DomainId::DRIVER_0).unwrap();
-            let rx_ring = alloc_coherent(RING_LEN * 8, DomainId::DRIVER_0).unwrap();
+            // Rings and pools below 4 GiB, as bring-up allocates
+            // them (DESC_VER_2 carries 32-bit addresses).
+            let tx_ring = alloc_dma32(RING_LEN * 8).unwrap();
+            let rx_ring = alloc_dma32(RING_LEN * 8).unwrap();
             let mut rx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
             for _ in 0..RING_LEN {
-                rx_pool.push(alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0).unwrap());
+                rx_pool.push(alloc_dma32(RX_BUF_LEN).unwrap());
             }
             let mut tx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
             for _ in 0..RING_LEN {
-                tx_pool.push(alloc_coherent(2048, DomainId::DRIVER_0).unwrap());
+                tx_pool.push(alloc_dma32(2048).unwrap());
             }
             let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
             let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
