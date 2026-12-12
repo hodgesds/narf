@@ -5646,6 +5646,7 @@ impl SriovFixture {
             rss_cfg: IrqSafeSpinLock::new(None),
             dcb_cfg: IrqSafeSpinLock::new(None),
             vlan_filter: IrqSafeSpinLock::new(None),
+            vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
@@ -6492,6 +6493,7 @@ impl TxTimeoutFixture {
             rss_cfg: IrqSafeSpinLock::new(None),
             dcb_cfg: IrqSafeSpinLock::new(None),
             vlan_filter: IrqSafeSpinLock::new(None),
+            vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
@@ -6777,6 +6779,45 @@ kernel_test_in!(
     "drivers/net/ixgbe",
     smoke_ixgbe_tx_link_down_flush_releases_held_frame
 );
+/// VLAN stripping set with `set_vlan_strip` survives a recovery: the
+/// reset returns RXDCTL to its default with VME clear, and Linux
+/// reapplies `ixgbe_vlan_strip_enable` on every `ixgbe_up`.
+fn smoke_ixgbe_recover_restores_vlan_strip() -> TestResult {
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    let rxq = super::queues::rx_queue_regs(0).expect("queue 0 registers resolve");
+    if device.set_vlan_strip(0, true).is_err() {
+        return TestResult::Fail("ixgbe VLAN strip refused on queue 0");
+    }
+    // The fake MMIO is plain RAM: model the reset default (VME clear)
+    // a real CTRL.RST leaves in RXDCTL.
+    // SAFETY: fixture-owned fake MMIO.
+    unsafe {
+        let v = device.mmio.read32(rxq.rxdctl);
+        device
+            .mmio
+            .write32(rxq.rxdctl, v & !super::vlan::RXDCTL_VME);
+    }
+    if device.recover().is_err() {
+        return TestResult::Fail("ixgbe recovery failed on the fake device");
+    }
+    // SAFETY: fixture-owned fake MMIO.
+    let rxdctl = unsafe { device.mmio.read32(rxq.rxdctl) };
+    if rxdctl & super::vlan::RXDCTL_VME == 0 {
+        return TestResult::Fail("ixgbe recovery dropped VLAN stripping");
+    }
+    // Turned off, it stays off across the next recovery.
+    if device.set_vlan_strip(0, false).is_err() || device.recover().is_err() {
+        return TestResult::Fail("ixgbe VLAN strip disable or recovery failed");
+    }
+    // SAFETY: fixture-owned fake MMIO.
+    let rxdctl = unsafe { device.mmio.read32(rxq.rxdctl) };
+    if rxdctl & super::vlan::RXDCTL_VME != 0 {
+        return TestResult::Fail("ixgbe recovery re-enabled VLAN stripping turned off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_recover_restores_vlan_strip);
 
 /// Recovery after CTRL.RST must restore MAXFRS for the stored MTU,
 /// as `resume` does: the reset returns MFS to its 1518-byte default,
@@ -7054,6 +7095,7 @@ impl AtrFixture {
             rss_cfg: IrqSafeSpinLock::new(None),
             dcb_cfg: IrqSafeSpinLock::new(None),
             vlan_filter: IrqSafeSpinLock::new(None),
+            vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
