@@ -2761,6 +2761,34 @@ impl<'a, M: MmioWindow + ?Sized> Modeset<'a, M> {
         }
     }
 
+    /// Whether a combo-PHY training result with HOBL active
+    /// earns Linux's non-HOBL retry at the requested
+    /// configuration. The HOBL table is only selected at or
+    /// below HBR2, so a settle at HBR2 from an HBR3 request
+    /// (same lanes) is a HOBL success, not a failure; every
+    /// other below-request settle walked past a failed
+    /// HOBL-rate attempt. AUX failures are not training
+    /// failures.
+    fn hobl_retry_needed(
+        result: &Result<crate::dp_link_training::TrainedLink, crate::dp_link_training::LinkError>,
+        initial_rate: crate::dp_link_training::LinkRate,
+        lanes: u8,
+    ) -> bool {
+        use crate::dp_link_training::{LinkError, LinkRate};
+        match result {
+            Err(LinkError::CrFailed(_) | LinkError::EqFailed(_)) => true,
+            Err(_) => false,
+            Ok(trained) => {
+                let below_request =
+                    trained.rate.rate_kbps() < initial_rate.rate_kbps() || trained.lanes < lanes;
+                let hobl_attempt_failed = initial_rate != LinkRate::Hbr3
+                    || trained.rate.rate_kbps() < LinkRate::Hbr2.rate_kbps()
+                    || trained.lanes < lanes;
+                below_request && hobl_attempt_failed
+            }
+        }
+    }
+
     /// Run the DP link-training state machine over our AUX
     /// channel. Wraps [`dp_link_training::train_link`] with our
     /// IntelAux transport. Picks rate + lane count from the mode
@@ -2896,47 +2924,80 @@ impl<'a, M: MmioWindow + ?Sized> Modeset<'a, M> {
             // programmer runs with the ICL tables and the
             // port-based DP_TP_CTL (`ComboPhy::new_gen11`); the
             // HOBL bit never reaches it (no HOBL table on ICL).
-            let phy = match self.gen11_platform {
-                Some(platform) => crate::intel_gpu_gen12_combo_phy::ComboPhy::new_gen11(
-                    self.ddi,
-                    platform,
-                    self.ddi == Ddi::A,
-                    self.edp_low_vswing,
-                )?
-                .with_gen11_dpll(self.gen11_dpll),
-                None => crate::intel_gpu_gen12_combo_phy::ComboPhy::new(
-                    self.ddi,
-                    self.gen12_family,
-                    self.tgl_uy,
-                    self.ddi == Ddi::A,
-                    self.edp_hobl,
-                    self.edp_low_vswing,
-                )?
-                .with_rkl_pll(self.rkl_dpll.map(|idx| (idx, self.rkl_dpll_shared))),
-            };
-            phy.prepare(
-                self.mmio,
-                self.transcoder(),
-                to_pll_rate(initial_rate),
-                lanes,
-            )?;
-            let mut failure = None;
-            let mut aux = training::TrainingAux::new(
-                aux,
-                training::State::new(to_pll_rate(initial_rate), lanes),
-                |state: &training::State, change| {
-                    phy.training_update(self.mmio, self.transcoder(), state, change)
-                        .map_err(|error| {
-                            failure = Some(error);
-                            AuxError::Nacked
-                        })
-                },
-            );
-            let result = train_link(&mut aux, initial_rate, lanes, |_us| core::hint::spin_loop());
-            if let Some(error) = failure {
-                return Err(error);
+            // HOBL (Gen12 eDP only; Gen11 has no HOBL table):
+            // Linux retries a training failure with HOBL active
+            // without the HOBL table and without first reducing
+            // the rate or lane count (`hobl_failed` /
+            // `use_edp_hobl`). The ladder inside `train_link`
+            // has already walked its fallbacks by the time it
+            // returns, so the retry condition is: CR/EQ failure,
+            // or a settle below the requested configuration that
+            // a HOBL-rate attempt failed on the way to
+            // ([`Self::hobl_retry_needed`]). The retry retrains once
+            // at the requested rate/lanes with the non-HOBL
+            // table; `mark_hobl_failed` keeps later modesets
+            // off HOBL too. AUX and source-programming failures
+            // are not training failures and never retry.
+            let mut hobl = self.gen11_platform.is_none() && self.ddi == Ddi::A && self.edp_hobl;
+            let mut hobl_retried = false;
+            loop {
+                let phy = match self.gen11_platform {
+                    Some(platform) => crate::intel_gpu_gen12_combo_phy::ComboPhy::new_gen11(
+                        self.ddi,
+                        platform,
+                        self.ddi == Ddi::A,
+                        self.edp_low_vswing,
+                    )?
+                    .with_gen11_dpll(self.gen11_dpll),
+                    None => crate::intel_gpu_gen12_combo_phy::ComboPhy::new(
+                        self.ddi,
+                        self.gen12_family,
+                        self.tgl_uy,
+                        self.ddi == Ddi::A,
+                        hobl,
+                        self.edp_low_vswing,
+                    )?
+                    .with_rkl_pll(self.rkl_dpll.map(|idx| (idx, self.rkl_dpll_shared))),
+                };
+                if hobl_retried {
+                    // The ladder retuned the DPLL to the settled
+                    // (or last-attempted) rate; bring it back to
+                    // the requested link clock before retraining,
+                    // as a fresh Linux modeset retry would.
+                    phy.retune_dpll(self.mmio, self.transcoder(), to_pll_rate(initial_rate))?;
+                }
+                phy.prepare(
+                    self.mmio,
+                    self.transcoder(),
+                    to_pll_rate(initial_rate),
+                    lanes,
+                )?;
+                let mut failure = None;
+                let mut aux = training::TrainingAux::new(
+                    IntelAux::new(self.mmio, self.ddi),
+                    training::State::new(to_pll_rate(initial_rate), lanes),
+                    |state: &training::State, change| {
+                        phy.training_update(self.mmio, self.transcoder(), state, change)
+                            .map_err(|error| {
+                                failure = Some(error);
+                                AuxError::Nacked
+                            })
+                    },
+                );
+                let result =
+                    train_link(&mut aux, initial_rate, lanes, |_us| core::hint::spin_loop());
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                if hobl && Self::hobl_retry_needed(&result, initial_rate, lanes) {
+                    crate::intel_gpu_gen12_combo_phy::mark_hobl_failed();
+                    self.edp_hobl = false;
+                    hobl = false;
+                    hobl_retried = true;
+                    continue;
+                }
+                break result;
             }
-            result
         };
         match result {
             Ok(trained) => {
@@ -8251,6 +8312,57 @@ pub mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_modeset",
         smoke_modeset_fallback_retunes_combo_dpll
+    );
+
+    fn smoke_modeset_hobl_failure_retries_without_hobl() -> TestResult {
+        // HOBL panel whose first CR attempt fails: the ladder
+        // settles at HBR with the HOBL table, which is exactly
+        // the settle Linux refuses — it marks `hobl_failed` and
+        // retries the requested HBR2 without HOBL instead of
+        // keeping the reduced link.
+        use crate::intel_gpu_gen12_combo_phy::{install_vbt, installed_edp_signal, VbtEdpSignal};
+        let previous = installed_edp_signal();
+        install_vbt(VbtEdpSignal::Present {
+            hobl: true,
+            low_vswing: false,
+        });
+        let mmio = ScriptedSinkMmio::new(1 << 29);
+        mmio.sink.borrow_mut().fail_cr_attempts = 1;
+        let mut ms = Modeset::new(&mmio, Ddi::A);
+        ms.set_edp_hobl(true);
+        let run = ms.modeset(&fb_1080p(), None);
+        let sticky = installed_edp_signal();
+        install_vbt(previous);
+        if run.is_err() {
+            return TestResult::Fail("HOBL failure must retry without HOBL and succeed");
+        }
+        // HBR2 CR fails, HBR trains (TPS2), then the non-HOBL
+        // retry retrains HBR2 (TPS3) at the requested rate.
+        if mmio.sink.borrow().pattern_history != alloc::vec![1u8, 0, 1, 2, 0, 1, 3, 0] {
+            return TestResult::Fail("HOBL retry must retrain at the requested rate");
+        }
+        // CL_DW10 carried the HOBL override during the first
+        // ladder and ends cleared by the non-HOBL retry.
+        let cl_dw10 = mmio.writes_to(0x162000 + 0x28);
+        if !cl_dw10.contains(&0xCu32) || cl_dw10.last() != Some(&0) {
+            return TestResult::Fail("CL_DW10 override must set under HOBL, clear after retry");
+        }
+        // The DPLL followed the ladder down to HBR and the
+        // retry brought it back to the HBR2 row (CFGCR1 is the
+        // rate witness, as in the fallback fixture).
+        let cfgcr1 = crate::intel_gpu_pll::dpll_cfgcr1(crate::intel_gpu_pll::DPLL_CFGCR0_DPLL0);
+        if mmio.writes_to(cfgcr1) != alloc::vec![0x4B, 0x8B, 0x4B] {
+            return TestResult::Fail("HOBL retry must retune the DPLL to the requested rate");
+        }
+        // `hobl_failed` is sticky for later modesets.
+        if sticky.hobl() {
+            return TestResult::Fail("hobl_failed must stay set after the retry");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_modeset",
+        smoke_modeset_hobl_failure_retries_without_hobl
     );
 
     fn smoke_modeset_uy_window_selects_uy_hbr2_table() -> TestResult {

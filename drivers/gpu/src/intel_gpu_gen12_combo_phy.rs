@@ -55,13 +55,16 @@
 //! the trained configuration on every path before the DDI
 //! buffer enables.
 //!
-//! Remainder (Linux `intel_dp_link_training.c`): when link training
-//! fails with HOBL active, Linux sets `hobl_failed` and retries
-//! without the HOBL table (`use_edp_hobl` checks it). NARF's
-//! training loop has no such retry — a HOBL panel that fails
-//! training retries with the same table, and a fallback to the
-//! non-HOBL table needs a `hobl_failed` bit on the training
-//! state, which does not exist yet.
+//! HOBL failure (Linux `intel_dp_link_training.c`): when link
+//! training fails with HOBL active, Linux sets `hobl_failed`
+//! and retries without the HOBL table (`use_edp_hobl` checks
+//! it), without first reducing the link rate or lane count.
+//! The modeset's combo training branch does the same: a CR/EQ
+//! failure, or a settle below the requested rate/lanes that a
+//! HOBL-rate attempt failed on the way to, marks the sticky
+//! [`mark_hobl_failed`] bit and retrains once at the requested
+//! configuration with the non-HOBL table; later modesets read
+//! the installed signal with HOBL already cleared.
 use crate::intel_gpu_aux::MmioWindow;
 use crate::intel_gpu_ddi::Ddi;
 use crate::intel_gpu_gt::{Gen11Platform, Gen12Platform};
@@ -569,15 +572,41 @@ impl VbtEdpSignal {
 static VBT_EDP_SIGNAL: narf_lib::sync::IrqSafeSpinLock<VbtEdpSignal> =
     narf_lib::sync::IrqSafeSpinLock::new(VbtEdpSignal::Missing);
 
+/// Linux `intel_dp->hobl_failed`: set when link training fails
+/// with the HOBL table active, so `use_edp_hobl` never selects
+/// it again for this panel. Sticky until the next probe install
+/// (a fresh VBT projection is a fresh encoder lifetime).
+static HOBL_FAILED: narf_lib::sync::IrqSafeSpinLock<bool> =
+    narf_lib::sync::IrqSafeSpinLock::new(false);
+
 /// Install the probe's VBT facts ([`VbtEdpSignal::Missing`]
-/// without a VBT).
+/// without a VBT). Clears any sticky `hobl_failed`.
 pub fn install_vbt(vbt: VbtEdpSignal) {
+    *HOBL_FAILED.lock() = false;
     *VBT_EDP_SIGNAL.lock() = vbt;
 }
 
-/// The installed VBT facts.
+/// Record a HOBL link-training failure (`hobl_failed`): the
+/// installed signal reports HOBL clear from now on.
+pub fn mark_hobl_failed() {
+    *HOBL_FAILED.lock() = true;
+}
+
+/// The installed VBT facts, with HOBL cleared once
+/// [`mark_hobl_failed`] has run (Linux `use_edp_hobl`).
 pub fn installed_edp_signal() -> VbtEdpSignal {
-    *VBT_EDP_SIGNAL.lock()
+    let signal = *VBT_EDP_SIGNAL.lock();
+    if *HOBL_FAILED.lock() {
+        match signal {
+            VbtEdpSignal::Present { low_vswing, .. } => VbtEdpSignal::Present {
+                hobl: false,
+                low_vswing,
+            },
+            missing => missing,
+        }
+    } else {
+        signal
+    }
 }
 
 // ── Register map (`display/intel_combo_phy_regs.h`) ──────────
@@ -731,8 +760,9 @@ pub struct ComboPhy {
     is_edp: bool,
     /// eDP HOBL (VBT `panel.edp.hobl`, parsed in
     /// `intel_gpu_vbt`; `tgl_get_combo_buf_trans_edp`'s
-    /// `use_edp_hobl` — the VBT bit, without Linux's
-    /// `hobl_failed` retry; see the module note).
+    /// `use_edp_hobl` — the VBT bit, cleared by the modeset's
+    /// `hobl_failed` retry after a training failure; see the
+    /// module note).
     hobl: bool,
     /// eDP low-vswing (VBT `panel.edp.low_vswing`, parsed in
     /// `intel_gpu_vbt`; `tgl_get_combo_buf_trans_edp`'s
@@ -1227,7 +1257,7 @@ impl ComboPhy {
     /// does not latch them as programmed bits (the running
     /// `program_dpll_coeffs` never waits on a clear, so it
     /// never needed the strip).
-    fn retune_dpll(
+    pub(crate) fn retune_dpll(
         self,
         io: &(impl MmioWindow + ?Sized),
         trans: crate::intel_gpu_pipes::Transcoder,
@@ -1918,12 +1948,21 @@ mod tests {
             low_vswing: false,
         });
         let got = installed_edp_signal();
+        // `hobl_failed` is sticky: the installed signal reports
+        // HOBL clear (low-vswing untouched) until a reinstall.
+        mark_hobl_failed();
+        let failed = installed_edp_signal();
         install_vbt(previous);
         let want = VbtEdpSignal::Present {
             hobl: true,
             low_vswing: false,
         };
         if installed_edp_signal() != previous
+            || failed
+                != (VbtEdpSignal::Present {
+                    hobl: false,
+                    low_vswing: false,
+                })
             || got != want
             || !got.hobl()
             || got.low_vswing()

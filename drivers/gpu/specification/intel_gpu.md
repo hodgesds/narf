@@ -778,9 +778,10 @@ DDI A / eDP, single pipe):
   BDB 173+), `modeset_display_family` hands them to the
   modeset, and the combo PHY selects the HOBL / low-vswing
   eDP tables (`tgl_get_combo_buf_trans_edp`) with the CL_DW10
-  override on HOBL. Remainder: Linux retries without HOBL
-  after a training failure with HOBL active (`hobl_failed`);
-  NARF has no such retry yet. The same callback retunes the
+  override on HOBL. A training failure with HOBL active
+  retries without HOBL at the requested rate/lanes, as Linux
+  does (`hobl_failed`, sticky in the installed eDP signal;
+  #3487). The same callback retunes the
   DPLL mid-training when the fallback ladder opens a retry
   attempt at a lower rate (pattern 1 after a dirty Configure):
   the DDI buffer and `DP_TP_CTL` stop, the DPLL is disabled
