@@ -8277,6 +8277,45 @@ kernel_test_in!(
     smoke_pinned_walk_follows_down_to_the_topmost_overmount
 );
 
+/// Bubblewrap stacks a temporary root over an already-mounted tmpfs and
+/// pivots into it. The old tmpfs remains under put_old with its own files.
+fn smoke_pinned_walk_pivot_preserves_the_covered_mount() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, _)) = pinned_walk_ns("pivot-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let lower = Arc::new(MemFs::with_seeds("pivot-lower", &[("original", b"")]));
+    let upper = Arc::new(MemFs::with_seeds("pivot-upper", &[]));
+    if !matches!(
+        poll_once_resolve(upper.root().mkdir("oldroot")),
+        Some(Ok(_))
+    ) || ns.mount_arc(&auth, "/dir", lower).is_err()
+        || ns.mount_arc(&auth, "/dir", upper).is_err()
+        || ns.attach_old_root("/", "/dir", "/dir/oldroot").is_err()
+    {
+        return TestResult::Fail("could not set up the pivot over a mounted directory");
+    }
+    let Some(root) = ns.mount_id_at("/dir").and_then(|id| ns.mount_by_id(id)) else {
+        return TestResult::Fail("new root disappeared");
+    };
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "oldroot/dir/original")
+    else {
+        return TestResult::Fail("walk into the old mount did not complete");
+    };
+    if ns.mount_id_at("/dir/oldroot/dir") != Some(walk.mount.id)
+        || !matches!(walk.target, Some(PinnedTarget::Leaf { ref name }) if name == "original")
+    {
+        return TestResult::Fail("old root's directory crossed into the new root's overmount");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_pivot_preserves_the_covered_mount
+);
+
 fn smoke_pinned_walk_dotdot_from_a_mount_root_lands_beside_its_mountpoint() -> TestResult {
     use crate::{bootstrap_mount_authority, Dentry, FsInstance, MemFs, PinnedTarget};
     use alloc::sync::Arc;

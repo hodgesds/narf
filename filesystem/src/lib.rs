@@ -9789,11 +9789,19 @@ impl VfsRegistry {
     pub fn mount_to_follow_down(&self, dentry: &Dentry, covering: &MountLink) -> Option<MountLink> {
         let candidates: Vec<MountLink> = {
             let q = self.inner.lock();
-            if let Some(m) = q.iter().rev().find(|m| {
+            // Linux __lookup_mnt keys on both the covering mount and dentry.
+            // A pivot copy shares dentries with the original mount, including
+            // the root dentry on which an overmount may still be attached.
+            let at_dentry = |m: &Mount| {
                 m.mountpoint
                     .as_ref()
                     .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp), dentry))
-            }) {
+            };
+            if let Some(m) = q
+                .iter()
+                .rev()
+                .find(|m| m.parent == Some(covering.id) && at_dentry(m))
+            {
                 return Some(MountLink::from_mount(m));
             }
             q.iter()
@@ -9810,7 +9818,10 @@ impl VfsRegistry {
                             .is_none_or(|parent| q.iter().all(|candidate| candidate.id != parent));
                     let visible = m.parent == Some(covering.id)
                         || covering_mount(&q, &m.path).is_some_and(|top| top.id == m.id);
-                    parentage && visible && !m.mountpoint.as_ref().is_some_and(|mp| mp.is_cached())
+                    m.id != covering.id
+                        && parentage
+                        && visible
+                        && (at_dentry(m) || !m.mountpoint.as_ref().is_some_and(|mp| mp.is_cached()))
                 })
                 .map(MountLink::from_mount)
                 .collect()
