@@ -39,13 +39,16 @@
 //!   retires, invalidates the GPU TLB for the range (`send_tlb_inval_ppgtt`,
 //!   page-selective by ASID) and only then answers the GuC
 //!   (`guc_ack_fault`). A failed service answers at once.
-//! - **Not delivered by firmware yet.** The GuC reports recoverable faults
-//!   only through the UM queues of `guc_um_init_params` (`xe_guc_ads.c`),
-//!   which need 192 KiB of DMA-contiguous memory (`guc_ads_init` checks
-//!   `xe_bo_sg_is_contiguous`; the iGPU rounds it to 256 KiB). NARF's GuC
-//!   arena hands out discontiguous host frames, so its ADS has no
-//!   `um_init_data` and no hardware fault reaches this queue: every path
-//!   below runs, and is checked, against the native GuC model.
+//! - **Delivered by firmware.** The GuC reports recoverable faults only
+//!   through the UM queues of `guc_um_init_params` (`xe_guc_ads.c`): three
+//!   64 KiB rings (PAGE_FAULT, PAGE_FAULT_RESPONSE, ACCESS_COUNTER) in
+//!   DMA-contiguous memory (`guc_ads_init` checks
+//!   `xe_bo_sg_is_contiguous`; the iGPU rounds 192 KiB to 256 KiB). When
+//!   USM is published, the GT owner allocates that block contiguously
+//!   from the GuC arena and the scheduling reload writes
+//!   `um_init_data`/`guc_um_init_params` into the ADS while the GuC is
+//!   proven stopped, in a separate allocation an ADS repopulate cannot
+//!   zero. Hardware delivery is untested on silicon.
 use crate::intel_gpu_exec::VmMapping;
 use crate::intel_gpu_xe_vm::{
     svm::{self, guc::PageFault},

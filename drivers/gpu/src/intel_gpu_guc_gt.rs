@@ -2462,6 +2462,12 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
                     .enable_engine(parts.boot.window())
                     .map_err(GtError::Scheduling)?;
                 let ads = scheduler.ads();
+                if self.usm.is_some() {
+                    // Register the UM fault queues in the ADS the reload
+                    // populates, or the firmware cannot report the
+                    // recoverable faults the USM service answers.
+                    parts.boot.prepare_um_queues().map_err(GtError::Boot)?;
+                }
                 parts
                     .boot
                     .begin_scheduling(ads, now)

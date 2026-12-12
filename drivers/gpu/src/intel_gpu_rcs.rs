@@ -1517,6 +1517,15 @@ pub trait GpuAllocator {
     type Backing: GpuBacking;
     /// Allocate `pages` 4 KiB pages, zero-filled.
     fn alloc(&mut self, pages: u32) -> Result<Self::Backing, SubmitError>;
+    /// Allocate `pages` (a power of two) physically contiguous, naturally
+    /// aligned 4 KiB pages, zero-filled: the DMA-contiguous backing
+    /// `xe_guc_ads.c` requires for the UM fault queues, whose
+    /// `base_dpa` the GAM walks without the GGTT. Allocators that cannot
+    /// promise contiguity refuse, as a non-contiguous ADS BO fails
+    /// `guc_ads_init`'s `xe_bo_sg_is_contiguous` check.
+    fn alloc_contiguous(&mut self, _pages: u32) -> Result<Self::Backing, SubmitError> {
+        Err(SubmitError::OutOfMemory)
+    }
     /// Release an allocation back to the arena.
     fn free(&mut self, backing: Self::Backing);
     /// Live allocation count.
@@ -1545,6 +1554,9 @@ pub struct FrameBacking {
     frames: Vec<narf_memory::frame::PhysFrame>,
     coherent: bool,
     mapped: bool,
+    /// Buddy order when `frames` is one contiguous block from
+    /// `alloc_pages`, to be returned with `free_pages` as a block.
+    order: Option<u8>,
 }
 
 impl core::fmt::Debug for FrameBacking {
@@ -1655,6 +1667,8 @@ struct RetainedRange {
     ggtt: u32,
     pages: u32,
     frames: Vec<narf_memory::frame::PhysFrame>,
+    /// Buddy order of a contiguous block, as `FrameBacking::order`.
+    order: Option<u8>,
 }
 
 impl core::fmt::Debug for GgttArena {
@@ -1964,10 +1978,8 @@ impl GgttArena {
     }
 }
 
-impl GpuAllocator for GgttArena {
-    type Backing = FrameBacking;
-
-    fn alloc(&mut self, pages: u32) -> Result<FrameBacking, SubmitError> {
+impl GgttArena {
+    fn alloc_inner(&mut self, pages: u32, contiguous: bool) -> Result<FrameBacking, SubmitError> {
         if self.retired {
             return Err(SubmitError::NoEngine);
         }
@@ -2003,16 +2015,42 @@ impl GpuAllocator for GgttArena {
             return Err(SubmitError::OutOfMemory);
         }
         // Secure the frames before carving the block, so a frame
-        // failure leaves the arena untouched.
+        // failure leaves the arena untouched. A contiguous request
+        // takes one buddy block (`alloc_pages`), never a run of
+        // order-0 frames that merely happens to line up.
+        let order = if contiguous {
+            if !pages.is_power_of_two() {
+                return Err(SubmitError::OutOfMemory);
+            }
+            Some(pages.trailing_zeros() as u8)
+        } else {
+            None
+        };
         let mut frames = Vec::with_capacity(pages as usize);
-        for _ in 0..pages {
-            match narf_memory::frame::alloc_frame() {
-                Ok(f) => frames.push(f),
-                Err(_) => {
-                    for f in frames.drain(..) {
-                        narf_memory::frame::free_frame(f);
+        match order {
+            Some(order) => match narf_memory::frame::alloc_pages(order) {
+                Ok(base) => {
+                    for page in 0..u64::from(pages) {
+                        frames.push(narf_memory::frame::PhysFrame::new(
+                            narf_memory::PhysAddr::new(
+                                base.start_address().raw() + page * GTT_PAGE_SIZE,
+                            ),
+                        ));
                     }
-                    return Err(SubmitError::OutOfMemory);
+                }
+                Err(_) => return Err(SubmitError::OutOfMemory),
+            },
+            None => {
+                for _ in 0..pages {
+                    match narf_memory::frame::alloc_frame() {
+                        Ok(f) => frames.push(f),
+                        Err(_) => {
+                            for f in frames.drain(..) {
+                                narf_memory::frame::free_frame(f);
+                            }
+                            return Err(SubmitError::OutOfMemory);
+                        }
+                    }
                 }
             }
         }
@@ -2020,9 +2058,7 @@ impl GpuAllocator for GgttArena {
             .iter()
             .any(|f| self.encode_pte(f.start_address().raw()).is_err())
         {
-            for frame in frames {
-                narf_memory::frame::free_frame(frame);
-            }
+            release_frames(frames, order);
             return Err(SubmitError::OutOfMemory);
         }
         if len == pages {
@@ -2036,6 +2072,7 @@ impl GpuAllocator for GgttArena {
             frames,
             coherent: self.policy.is_some() && cfg!(target_arch = "x86_64"),
             mapped: self.authority.is_none() || self.policy.is_some(),
+            order,
         };
         self.live_ranges.insert(off, pages);
         self.live += 1;
@@ -2072,7 +2109,7 @@ impl GpuAllocator for GgttArena {
     /// scheduler observes the covering TLB_INVALIDATION_DONE, or until that
     /// GuC's reset is proven. A range that never had live PTEs has nothing to
     /// invalidate. After whole-arena retirement the reset already covers it.
-    fn free(&mut self, backing: FrameBacking) {
+    fn free_inner(&mut self, backing: FrameBacking) {
         let published = backing.mapped && !self.retired;
         if published {
             let cleared = self.cleared_pte();
@@ -2091,6 +2128,7 @@ impl GpuAllocator for GgttArena {
             ggtt: backing.ggtt,
             pages: backing.pages,
             frames: backing.frames,
+            order: backing.order,
         };
         if !published {
             self.release(range);
@@ -2107,6 +2145,43 @@ impl GpuAllocator for GgttArena {
     }
     fn live_pages(&self) -> u32 {
         self.live_pages
+    }
+}
+
+impl GpuAllocator for GgttArena {
+    type Backing = FrameBacking;
+
+    fn alloc(&mut self, pages: u32) -> Result<FrameBacking, SubmitError> {
+        self.alloc_inner(pages, false)
+    }
+    fn alloc_contiguous(&mut self, pages: u32) -> Result<FrameBacking, SubmitError> {
+        self.alloc_inner(pages, true)
+    }
+    fn free(&mut self, backing: FrameBacking) {
+        self.free_inner(backing)
+    }
+    fn live_allocations(&self) -> usize {
+        self.live
+    }
+    fn live_pages(&self) -> u32 {
+        self.live_pages
+    }
+}
+
+/// Return frames secured by `alloc_inner`: a contiguous block goes back
+/// to the buddy allocator whole (`free_pages`), never page by page.
+fn release_frames(frames: Vec<narf_memory::frame::PhysFrame>, order: Option<u8>) {
+    match order {
+        Some(order) => {
+            if let Some(base) = frames.first() {
+                narf_memory::frame::free_pages(*base, order);
+            }
+        }
+        None => {
+            for frame in frames {
+                narf_memory::frame::free_frame(frame);
+            }
+        }
     }
 }
 
@@ -2155,9 +2230,7 @@ impl GgttArena {
     /// Return a range whose clear every GuC has invalidated: its frames to
     /// the frame allocator and its GGTT pages to the free list.
     fn release(&mut self, range: RetainedRange) {
-        for f in range.frames {
-            narf_memory::frame::free_frame(f);
-        }
+        release_frames(range.frames, range.order);
         self.live -= 1;
         self.live_pages -= range.pages;
         self.live_ranges.remove(&range.ggtt);
@@ -2396,6 +2469,9 @@ impl GpuAllocator for SharedArena {
 
     fn alloc(&mut self, pages: u32) -> Result<FrameBacking, SubmitError> {
         self.inner.lock().alloc(pages)
+    }
+    fn alloc_contiguous(&mut self, pages: u32) -> Result<FrameBacking, SubmitError> {
+        self.inner.lock().alloc_contiguous(pages)
     }
     fn free(&mut self, backing: FrameBacking) {
         self.inner.lock().free(backing)
