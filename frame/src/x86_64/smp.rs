@@ -258,6 +258,9 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     //     to see THIS CPU's preempted byte. Signature/feature-gated no-op
     //     elsewhere; the frame allocator is live well before APs start.
     narf_memory::kvm_pv::register_steal_time_current_cpu();
+    // 1d. KVM kvmclock registration for this vCPU (#3549): the
+    //     per-CPU pvclock area, feature-gated no-op off KVM.
+    narf_memory::kvm_pv::register_kvmclock_current_cpu();
 
     // Speculation controls are per-CPU state. Apply the protected policy
     // here before this AP can run scheduler work.

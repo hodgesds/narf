@@ -32,6 +32,20 @@
 //! [`register_steal_time_current_cpu`] during its own bring-up. The
 //! hypercall instruction is vendor-specific (`vmmcall` on AMD, `vmcall` on
 //! Intel); using the wrong one raises #UD, so [`detect`] records the vendor.
+//!
+//! The same detection also gates the kvmclock guest side (issue #3549):
+//! `KVM_FEATURE_CLOCKSOURCE`/`CLOCKSOURCE2` select the legacy or new
+//! system-time/wall-clock MSRs (Linux `kvmclock_init` rule), each CPU
+//! registers a `pvclock_vcpu_time_info` area via
+//! [`register_kvmclock_current_cpu`], and [`kvmclock_system_time_ns`] /
+//! [`kvmclock_wall_clock`] read them under the pvclock version protocol.
+//! This is the consumer half of the protocol whose host production is
+//! #3544; it is not yet registered as a `time/` clocksource — callers
+//! get an honest `None` until the host has filled the page. All MSR
+//! numbers, feature bits and struct layouts are Linux's
+//! (`arch/x86/include/uapi/asm/kvm_para.h`,
+//! `arch/x86/include/asm/pvclock-abi.h`,
+//! Documentation/virt/kvm/x86/msr.rst), never invented.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -45,12 +59,28 @@ const KVM_SIG_EBX: u32 = u32::from_le_bytes(*b"KVMK");
 const KVM_SIG_ECX: u32 = u32::from_le_bytes(*b"VMKV");
 const KVM_SIG_EDX: u32 = u32::from_le_bytes(*b"M\0\0\0");
 
+const KVM_FEATURE_CLOCKSOURCE: u32 = 1 << 0;
+const KVM_FEATURE_CLOCKSOURCE2: u32 = 1 << 3;
 const KVM_FEATURE_STEAL_TIME: u32 = 1 << 5;
 const KVM_FEATURE_PV_TLB_FLUSH: u32 = 1 << 9;
 const KVM_FEATURE_PV_SEND_IPI: u32 = 1 << 11;
 
 const MSR_KVM_STEAL_TIME: u32 = 0x4b56_4d03;
 const KVM_MSR_ENABLED: u64 = 1;
+
+/// kvmclock MSRs (Linux `asm/kvm_para.h`): the new set, gated by
+/// `KVM_FEATURE_CLOCKSOURCE2`, and the deprecated legacy pair gated
+/// by `KVM_FEATURE_CLOCKSOURCE`. System-time registration is
+/// `phys | KVM_MSR_ENABLED`; wall-clock registration is the bare
+/// physical address (its effect is global despite being an MSR).
+const MSR_KVM_WALL_CLOCK_NEW: u32 = 0x4b56_4d00;
+const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+const MSR_KVM_WALL_CLOCK: u32 = 0x11;
+const MSR_KVM_SYSTEM_TIME: u32 = 0x12;
+/// Feature bit 24: the `flags` field of `pvclock_vcpu_time_info`
+/// is meaningful (Linux `KVM_FEATURE_CLOCKSOURCE_STABLE_BIT`).
+/// Without it, guest code must ignore `flags` entirely.
+const KVM_FEATURE_CLOCKSOURCE_STABLE_BIT: u32 = 1 << 24;
 
 const KVM_HC_SEND_IPI: u64 = 10;
 
@@ -67,6 +97,12 @@ static SEND_IPI_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SEND_IPI_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static TLB_FLUSH_FEATURE: AtomicBool = AtomicBool::new(false);
 static STEAL_TIME_FEATURE: AtomicBool = AtomicBool::new(false);
+static CLOCK_FEATURE: AtomicBool = AtomicBool::new(false);
+static CLOCK_STABLE_FEATURE: AtomicBool = AtomicBool::new(false);
+/// Selected kvmclock MSRs, 0 when no clock feature was advertised
+/// (writing MSR 0 would #GP; every registration checks first).
+static SYSTEM_TIME_MSR: AtomicU32 = AtomicU32::new(0);
+static WALL_CLOCK_MSR: AtomicU32 = AtomicU32::new(0);
 /// `vmmcall` (AMD) vs `vmcall` (Intel) — the wrong one is #UD.
 static USE_VMMCALL: AtomicBool = AtomicBool::new(false);
 
@@ -74,6 +110,15 @@ static USE_VMMCALL: AtomicBool = AtomicBool::new(false);
 /// this CPU has not (yet) registered. The frame outlives the boot (never
 /// freed), so a reader holding a stale non-zero VA is always safe.
 static STEAL_TIME_VA: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Per-CPU pvclock area, same lifetime contract as
+/// [`STEAL_TIME_VA`]: a never-freed frame, 0 until registered.
+static PVCLOCK_VA: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// The single global wall-clock area (VA and physical address;
+/// the physical address is re-written to the MSR on each read,
+/// mirroring Linux `kvm_get_wallclock`, so the host refreshes it).
+static WALL_CLOCK_VA: AtomicU64 = AtomicU64::new(0);
+static WALL_CLOCK_PHYS: AtomicU64 = AtomicU64::new(0);
 
 /// One KVM hypercall, Linux `kvm_hypercall4` ABI: nr in rax, args in
 /// rbx/rcx/rdx/rsi, result in rax (negative = -errno).
@@ -159,6 +204,18 @@ pub fn detect() -> (bool, bool) {
     // way.)
     SEND_IPI_SUPPORTED.store(send_ipi_supported, Ordering::Release);
     STEAL_TIME_FEATURE.store(steal, Ordering::Release);
+    // kvmclock MSR selection, Linux `kvmclock_init`: the new MSR
+    // set when CLOCKSOURCE2 is advertised, the legacy pair when
+    // only CLOCKSOURCE is, no clock otherwise.
+    if let Some((system_msr, wall_msr)) = select_clock_msrs(features) {
+        SYSTEM_TIME_MSR.store(system_msr, Ordering::Release);
+        WALL_CLOCK_MSR.store(wall_msr, Ordering::Release);
+        CLOCK_FEATURE.store(true, Ordering::Release);
+    }
+    CLOCK_STABLE_FEATURE.store(
+        features & KVM_FEATURE_CLOCKSOURCE_STABLE_BIT != 0,
+        Ordering::Release,
+    );
     TLB_FLUSH_FEATURE.store(tlb && steal, Ordering::Release);
     (send_ipi_supported, tlb && steal)
 }
@@ -348,9 +405,332 @@ pub fn steal_time_ns(cpu: usize) -> Option<u64> {
     None
 }
 
+// ── kvmclock / pvclock guest side ─────────────────────────────────
+
+/// `struct pvclock_vcpu_time_info` (Linux
+/// `arch/x86/include/asm/pvclock-abi.h`, 32 bytes, packed in C;
+/// the field order makes the natural repr(C) layout identical).
+/// The host fills it periodically after registration; `version`
+/// is odd while an update is in flight.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct PvclockVcpuTimeInfo {
+    pub version: u32,
+    pub pad0: u32,
+    pub tsc_timestamp: u64,
+    pub system_time: u64,
+    pub tsc_to_system_mul: u32,
+    pub tsc_shift: i8,
+    pub flags: u8,
+    pub pad: [u8; 2],
+}
+
+/// `struct pvclock_wall_clock` (12 bytes): wall-clock epoch at
+/// the moment `system_time` was 0; add the current system time
+/// to get the time of day (see [`pvclock_wall_clock`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct PvclockWallClock {
+    pub version: u32,
+    pub sec: u32,
+    pub nsec: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PvclockVcpuTimeInfo>() == 32);
+    assert!(core::mem::offset_of!(PvclockVcpuTimeInfo, tsc_timestamp) == 8);
+    assert!(core::mem::offset_of!(PvclockVcpuTimeInfo, system_time) == 16);
+    assert!(core::mem::offset_of!(PvclockVcpuTimeInfo, tsc_to_system_mul) == 24);
+    assert!(core::mem::offset_of!(PvclockVcpuTimeInfo, tsc_shift) == 28);
+    assert!(core::mem::offset_of!(PvclockVcpuTimeInfo, flags) == 29);
+    assert!(core::mem::size_of::<PvclockWallClock>() == 12);
+    assert!(core::mem::offset_of!(PvclockWallClock, sec) == 4);
+    assert!(core::mem::offset_of!(PvclockWallClock, nsec) == 8);
+};
+
+/// `pvclock_vcpu_time_info.flags` bit 0 (`PVCLOCK_TSC_STABLE_BIT`):
+/// time measured across vCPUs is monotonic. Only meaningful when
+/// the host advertised `KVM_FEATURE_CLOCKSOURCE_STABLE_BIT`.
+pub const PVCLOCK_TSC_STABLE_BIT: u8 = 1 << 0;
+/// `flags` bit 1 (`PVCLOCK_GUEST_STOPPED`): the guest was paused
+/// by the host; time may have jumped.
+pub const PVCLOCK_GUEST_STOPPED: u8 = 1 << 1;
+
+/// Select the kvmclock MSR pair from the CPUID feature bitmap,
+/// Linux `kvmclock_init` rule. Returns `(system_time_msr,
+/// wall_clock_msr)`, or `None` when neither clock feature is
+/// advertised. Pure — fixture-tested.
+pub fn select_clock_msrs(features: u32) -> Option<(u32, u32)> {
+    if features & KVM_FEATURE_CLOCKSOURCE2 != 0 {
+        Some((MSR_KVM_SYSTEM_TIME_NEW, MSR_KVM_WALL_CLOCK_NEW))
+    } else if features & KVM_FEATURE_CLOCKSOURCE != 0 {
+        Some((MSR_KVM_SYSTEM_TIME, MSR_KVM_WALL_CLOCK))
+    } else {
+        None
+    }
+}
+
+/// Scale a TSC delta to nanoseconds, Linux `pvclock_scale_delta`:
+/// shift the delta by `tsc_shift`, then multiply by
+/// `tsc_to_system_mul` and take the high 32 bits. The shift is
+/// clamped to the width of the delta — a host writing a shift
+/// outside ±63 has produced a page no guest could use, and
+/// saturating beats wrapping time backwards. Pure.
+pub fn pvclock_scale_delta(delta: u64, mul: u32, shift: i8) -> u64 {
+    let shifted = if shift < 0 {
+        delta >> u32::from(shift.unsigned_abs()).min(63)
+    } else {
+        delta << u32::try_from(shift).unwrap_or(0).min(63)
+    };
+    ((u128::from(shifted) * u128::from(mul)) >> 32) as u64
+}
+
+/// System time (host monotonic nanoseconds, including sleep) at
+/// TSC value `tsc`, from one pvclock snapshot bracketed by the
+/// version reads `info.version` and `version_after`. `None`
+/// when the snapshot was torn (odd or changed version) or the
+/// host has not filled the page yet (`tsc_to_system_mul == 0`,
+/// the freshly-registered all-zero state). Pure.
+pub fn pvclock_system_time(
+    info: &PvclockVcpuTimeInfo,
+    version_after: u32,
+    tsc: u64,
+) -> Option<u64> {
+    if info.version & 1 != 0 || info.version != version_after || info.tsc_to_system_mul == 0 {
+        return None;
+    }
+    let delta = tsc.wrapping_sub(info.tsc_timestamp);
+    let ns = pvclock_scale_delta(delta, info.tsc_to_system_mul, info.tsc_shift);
+    Some(info.system_time.wrapping_add(ns))
+}
+
+/// Wall-clock time of day `(sec, nsec)` from a wall-clock
+/// snapshot plus the current system time, Linux
+/// `pvclock_read_wallclock` shape. `None` on a torn snapshot or
+/// a host-written `nsec` outside `[0, 1e9)`. Pure.
+pub fn pvclock_wall_clock(
+    wall: &PvclockWallClock,
+    version_after: u32,
+    system_time_ns: u64,
+) -> Option<(u64, u32)> {
+    if wall.version & 1 != 0 || wall.version != version_after || wall.nsec >= 1_000_000_000 {
+        return None;
+    }
+    let sec = u64::from(wall.sec) + system_time_ns / 1_000_000_000;
+    let nsec = u64::from(wall.nsec) + system_time_ns % 1_000_000_000;
+    Some((sec + nsec / 1_000_000_000, (nsec % 1_000_000_000) as u32))
+}
+
+/// Whether the host guarantees cross-vCPU monotonic pvclock
+/// time: the stable feature bit was advertised *and* this page
+/// carries `PVCLOCK_TSC_STABLE_BIT`. Without the feature bit the
+/// flags field must be ignored (Linux `kvmclock` rule). Pure.
+pub fn pvclock_tsc_stable(info: &PvclockVcpuTimeInfo, features: u32) -> bool {
+    features & KVM_FEATURE_CLOCKSOURCE_STABLE_BIT != 0 && info.flags & PVCLOCK_TSC_STABLE_BIT != 0
+}
+
+/// Whether [`detect`] found a kvmclock feature and selected MSRs.
+pub fn kvmclock_available() -> bool {
+    CLOCK_FEATURE.load(Ordering::Acquire)
+}
+
+/// Register this CPU's pvclock area with the host. Called once
+/// per CPU during bring-up, beside
+/// [`register_steal_time_current_cpu`]. No-op without the feature.
+pub fn register_kvmclock_current_cpu() {
+    if !CLOCK_FEATURE.load(Ordering::Acquire) {
+        return;
+    }
+    let cpu = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
+    if PVCLOCK_VA[cpu].load(Ordering::Acquire) != 0 {
+        return;
+    }
+    // Whole frame per CPU, same rationale as steal time: the
+    // host writes the area through a pinned gfn.
+    let Ok(frame) = crate::frame::alloc_frame() else {
+        return;
+    };
+    let phys = frame.start_address();
+    let va = phys.kernel_mut_ptr::<u8>();
+    // SAFETY: freshly allocated, exclusively owned frame in the direct map.
+    unsafe { core::ptr::write_bytes(va, 0, 4096) };
+    PVCLOCK_VA[cpu].store(va as u64, Ordering::Release);
+    let msr = SYSTEM_TIME_MSR.load(Ordering::Acquire);
+    if msr == 0 || narf_arch::x86_64::msr::wrmsr_or_gp(msr, phys.raw() | KVM_MSR_ENABLED).is_err() {
+        PVCLOCK_VA[cpu].store(0, Ordering::Release);
+    }
+}
+
+/// Register the global wall-clock area. BSP bring-up, beside the
+/// BSP's [`register_kvmclock_current_cpu`]; idempotent. The MSR
+/// write carries the bare physical address (no enable bit) and
+/// its effect is global, per Documentation/virt/kvm/x86/msr.rst.
+pub fn register_wall_clock() {
+    if !CLOCK_FEATURE.load(Ordering::Acquire) || WALL_CLOCK_VA.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let Ok(frame) = crate::frame::alloc_frame() else {
+        return;
+    };
+    let phys = frame.start_address();
+    let va = phys.kernel_mut_ptr::<u8>();
+    // SAFETY: freshly allocated, exclusively owned frame in the direct map.
+    unsafe { core::ptr::write_bytes(va, 0, 4096) };
+    WALL_CLOCK_VA.store(va as u64, Ordering::Release);
+    WALL_CLOCK_PHYS.store(phys.raw(), Ordering::Release);
+    let msr = WALL_CLOCK_MSR.load(Ordering::Acquire);
+    if msr == 0 || narf_arch::x86_64::msr::wrmsr_or_gp(msr, phys.raw()).is_err() {
+        WALL_CLOCK_VA.store(0, Ordering::Release);
+        WALL_CLOCK_PHYS.store(0, Ordering::Release);
+    }
+}
+
+/// One bracketed pvclock snapshot for `cpu`, retrying while the
+/// host update is in flight. Field offsets are the ABI offsets
+/// asserted above; each field is read through an atomic of its
+/// ABI width, as in [`steal_time_ns`].
+fn snapshot_pvclock(cpu: usize) -> Option<(PvclockVcpuTimeInfo, u32)> {
+    let va = PVCLOCK_VA[cpu].load(Ordering::Acquire);
+    if va == 0 {
+        return None;
+    }
+    let base = va as usize;
+    // SAFETY: `va` is the direct-map address of a never-freed
+    // frame holding the 32-byte pvclock struct; offsets are the
+    // ABI offsets, each read at its ABI width.
+    let version = unsafe { &*(base as *const AtomicU32) };
+    // SAFETY: same frame; tsc_timestamp at offset 8.
+    let tsc_timestamp = unsafe { &*((base + 8) as *const AtomicU64) };
+    // SAFETY: same frame; system_time at offset 16.
+    let system_time = unsafe { &*((base + 16) as *const AtomicU64) };
+    // SAFETY: same frame; tsc_to_system_mul at offset 24.
+    let mul = unsafe { &*((base + 24) as *const AtomicU32) };
+    // SAFETY: same frame; tsc_shift/flags bytes at offsets 28/29.
+    let shift = unsafe { &*((base + 28) as *const AtomicU8) };
+    // SAFETY: same frame; flags byte at offset 29.
+    let flags = unsafe { &*((base + 29) as *const AtomicU8) };
+    for _ in 0..128 {
+        let version_before = version.load(Ordering::Acquire);
+        if version_before & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let info = PvclockVcpuTimeInfo {
+            version: version_before,
+            pad0: 0,
+            tsc_timestamp: tsc_timestamp.load(Ordering::Relaxed),
+            system_time: system_time.load(Ordering::Relaxed),
+            tsc_to_system_mul: mul.load(Ordering::Relaxed),
+            tsc_shift: shift.load(Ordering::Relaxed) as i8,
+            flags: flags.load(Ordering::Relaxed),
+            pad: [0; 2],
+        };
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let version_after = version.load(Ordering::Acquire);
+        if version_before == version_after {
+            return Some((info, version_after));
+        }
+    }
+    None
+}
+
+fn read_tsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: RDTSC is unprivileged at CPL0 and always available
+    // on x86_64; it reads the same TSC the pvclock page's
+    // tsc_timestamp is expressed in.
+    unsafe {
+        core::arch::asm!(
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack),
+        );
+    }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+/// Host monotonic time in nanoseconds (including sleep) from
+/// this CPU's pvclock page, or `None` when kvmclock is absent,
+/// unregistered, or not yet filled by the host.
+pub fn kvmclock_system_time_ns() -> Option<u64> {
+    if !CLOCK_FEATURE.load(Ordering::Acquire) {
+        return None;
+    }
+    let cpu = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
+    let (info, version_after) = snapshot_pvclock(cpu)?;
+    pvclock_system_time(&info, version_after, read_tsc())
+}
+
+/// Whether the host guarantees cross-vCPU monotonic pvclock
+/// time on this CPU's page (see [`pvclock_tsc_stable`]).
+pub fn kvmclock_tsc_stable() -> bool {
+    if !CLOCK_STABLE_FEATURE.load(Ordering::Acquire) {
+        return false;
+    }
+    let cpu = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
+    match snapshot_pvclock(cpu) {
+        Some((info, _)) => info.flags & PVCLOCK_TSC_STABLE_BIT != 0,
+        None => false,
+    }
+}
+
+/// Wall-clock time of day `(sec, nsec)` since the Unix epoch,
+/// or `None` when kvmclock or the wall-clock area is absent.
+/// Re-writes the wall-clock MSR before reading, mirroring Linux
+/// `kvm_get_wallclock`, so the host refreshes the area first.
+pub fn kvmclock_wall_clock() -> Option<(u64, u32)> {
+    if !CLOCK_FEATURE.load(Ordering::Acquire) {
+        return None;
+    }
+    let va = WALL_CLOCK_VA.load(Ordering::Acquire);
+    let phys = WALL_CLOCK_PHYS.load(Ordering::Acquire);
+    let msr = WALL_CLOCK_MSR.load(Ordering::Acquire);
+    if va == 0 || msr == 0 {
+        return None;
+    }
+    // A failed refresh leaves the previous contents readable;
+    // the version protocol still guards the snapshot.
+    let _ = narf_arch::x86_64::msr::wrmsr_or_gp(msr, phys);
+    let base = va as usize;
+    // SAFETY: never-freed frame holding the 12-byte wall-clock
+    // struct; fields read at ABI widths/offsets.
+    let version = unsafe { &*(base as *const AtomicU32) };
+    // SAFETY: same frame; sec at offset 4.
+    let sec = unsafe { &*((base + 4) as *const AtomicU32) };
+    // SAFETY: same frame; nsec at offset 8.
+    let nsec = unsafe { &*((base + 8) as *const AtomicU32) };
+    let system_time_ns = kvmclock_system_time_ns()?;
+    for _ in 0..128 {
+        let version_before = version.load(Ordering::Acquire);
+        if version_before & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let wall = PvclockWallClock {
+            version: version_before,
+            sec: sec.load(Ordering::Relaxed),
+            nsec: nsec.load(Ordering::Relaxed),
+        };
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let version_after = version.load(Ordering::Acquire);
+        if let Some(now) = pvclock_wall_clock(&wall, version_after, system_time_ns) {
+            return Some(now);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{steal_counter_delta, validate_steal_snapshot};
+    use super::{
+        pvclock_scale_delta, pvclock_system_time, pvclock_tsc_stable, pvclock_wall_clock,
+        select_clock_msrs, steal_counter_delta, validate_steal_snapshot, PvclockVcpuTimeInfo,
+        PvclockWallClock, KVM_FEATURE_CLOCKSOURCE, KVM_FEATURE_CLOCKSOURCE2,
+        KVM_FEATURE_CLOCKSOURCE_STABLE_BIT, MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW,
+        MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW, PVCLOCK_TSC_STABLE_BIT,
+    };
 
     #[test]
     fn snapshot_stable_even_version_is_valid() {
@@ -382,6 +762,106 @@ mod tests {
     #[test]
     fn delta_no_progress_is_zero() {
         assert_eq!(steal_counter_delta(42, 42), 0);
+    }
+
+    #[test]
+    fn clock_msr_selection_linux_rule() {
+        // CLOCKSOURCE2 wins over CLOCKSOURCE; legacy only with
+        // CLOCKSOURCE alone; neither means no clock.
+        assert_eq!(
+            select_clock_msrs(KVM_FEATURE_CLOCKSOURCE2 | KVM_FEATURE_CLOCKSOURCE),
+            Some((MSR_KVM_SYSTEM_TIME_NEW, MSR_KVM_WALL_CLOCK_NEW))
+        );
+        assert_eq!(
+            select_clock_msrs(KVM_FEATURE_CLOCKSOURCE),
+            Some((MSR_KVM_SYSTEM_TIME, MSR_KVM_WALL_CLOCK))
+        );
+        assert_eq!(select_clock_msrs(0), None);
+        // The MSR numbers themselves, from Linux asm/kvm_para.h.
+        assert_eq!(MSR_KVM_WALL_CLOCK_NEW, 0x4b56_4d00);
+        assert_eq!(MSR_KVM_SYSTEM_TIME_NEW, 0x4b56_4d01);
+        assert_eq!(MSR_KVM_WALL_CLOCK, 0x11);
+        assert_eq!(MSR_KVM_SYSTEM_TIME, 0x12);
+    }
+
+    #[test]
+    fn pvclock_scaling() {
+        // mul = 2^32 would be 1 ns/tick; as u32 the closest
+        // full-scale value halves the delta.
+        assert_eq!(pvclock_scale_delta(1000, 0x8000_0000, 0), 500);
+        // Positive shift pre-scales the delta (host TSC slower
+        // than the mul resolution), negative shift post-scales.
+        assert_eq!(pvclock_scale_delta(1000, 0x8000_0000, 1), 1000);
+        assert_eq!(pvclock_scale_delta(1000, 0x8000_0000, -1), 250);
+        assert_eq!(pvclock_scale_delta(0, 0xFFFF_FFFF, 0), 0);
+    }
+
+    fn filled_info() -> PvclockVcpuTimeInfo {
+        PvclockVcpuTimeInfo {
+            version: 4,
+            pad0: 0,
+            tsc_timestamp: 1_000_000,
+            system_time: 5_000_000_000,
+            tsc_to_system_mul: 0x8000_0000,
+            tsc_shift: 0,
+            flags: PVCLOCK_TSC_STABLE_BIT,
+            pad: [0; 2],
+        }
+    }
+
+    #[test]
+    fn pvclock_system_time_snapshot_rules() {
+        let info = filled_info();
+        // 2000 ticks at 0.5 ns/tick = 1000 ns past system_time.
+        assert_eq!(
+            pvclock_system_time(&info, 4, 1_002_000),
+            Some(5_000_001_000)
+        );
+        // Torn snapshots: version changed, or odd (in flight).
+        assert_eq!(pvclock_system_time(&info, 6, 1_002_000), None);
+        let mut odd = info;
+        odd.version = 5;
+        assert_eq!(pvclock_system_time(&odd, 5, 1_002_000), None);
+        // Freshly registered page the host has not filled yet.
+        assert_eq!(
+            pvclock_system_time(&PvclockVcpuTimeInfo::default(), 0, 123),
+            None
+        );
+    }
+
+    #[test]
+    fn pvclock_wall_clock_combination() {
+        let wall = PvclockWallClock {
+            version: 2,
+            sec: 1_700_000_000,
+            nsec: 900_000_000,
+        };
+        // +0.2 s of system time carries into the next second.
+        assert_eq!(
+            pvclock_wall_clock(&wall, 2, 200_000_000),
+            Some((1_700_000_001, 100_000_000))
+        );
+        assert_eq!(pvclock_wall_clock(&wall, 4, 0), None);
+        let mut bad = wall;
+        bad.nsec = 1_000_000_000;
+        assert_eq!(pvclock_wall_clock(&bad, 2, 0), None);
+    }
+
+    #[test]
+    fn pvclock_stable_requires_feature_bit() {
+        let info = filled_info();
+        assert!(pvclock_tsc_stable(
+            &info,
+            KVM_FEATURE_CLOCKSOURCE_STABLE_BIT
+        ));
+        // Flags set but feature bit absent: ignore flags.
+        assert!(!pvclock_tsc_stable(&info, 0));
+        let mut unstable = info;
+        unstable.flags = 0;
+        assert!(!pvclock_tsc_stable(
+            &unstable,
+            KVM_FEATURE_CLOCKSOURCE_STABLE_BIT
+        ));
     }
 
     #[test]
