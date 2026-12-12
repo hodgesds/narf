@@ -442,11 +442,11 @@ fn smoke_vmxnet3_ring_gen_flips_on_wrap() -> TestResult {
     if vmxnet3::ring_advance(255, 256) != (0, true) {
         return TestResult::Fail("ring_advance must wrap at 255 with wrapped=true");
     }
-    // Walk a full RX refill pass: start (next2fill=0, gen=0) — the
+    // Walk a full RX refill pass: start (next2fill=255, gen=1) — the
     // post-initial-fill state — and advance 256 slots. The gen must
-    // flip exactly once, at the wrap, ending at (0, 1).
-    let mut next2fill: u32 = 0;
-    let mut gen: u32 = 0;
+    // flip exactly once, at the wrap, ending at (255, 0).
+    let mut next2fill: u32 = vmxnet3::RX_INITIAL_FILL;
+    let mut gen: u32 = regs::VMXNET3_INIT_GEN;
     let mut flips = 0;
     for _ in 0..256 {
         let (next, wrapped) = vmxnet3::ring_advance(next2fill, 256);
@@ -456,12 +456,83 @@ fn smoke_vmxnet3_ring_gen_flips_on_wrap() -> TestResult {
             flips += 1;
         }
     }
-    if next2fill != 0 || gen != 1 || flips != 1 {
+    if next2fill != 255 || gen != 0 || flips != 1 {
         return TestResult::Fail("refill pass must flip gen exactly once");
     }
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/vmxnet3", smoke_vmxnet3_ring_gen_flips_on_wrap);
+
+// ── RX producer gap ─────────────────────────────────────────────────
+// Model ring 1 against a device that pops a descriptor exactly when
+// its gen matches the ring gen (QEMU `vmxnet3_get_next_head_rx_descr`)
+// and that reads the producer index the driver writes to RXPROD
+// (`vmxnet3_activate_dev`, `vmxnet3_rq_rx_complete`). After the
+// initial fill and every refill, the producer index must count
+// exactly the armed slots ahead of the device: a full ring whose
+// producer wraps onto the consumer index reads as empty.
+
+fn smoke_vmxnet3_rx_producer_keeps_one_slot_gap() -> TestResult {
+    const LEN: usize = regs::RX_RING_LEN;
+    let init = regs::VMXNET3_INIT_GEN;
+    // Descriptor gens as the driver wrote them; zeroed ring = gen 0.
+    let mut desc = [0u32; LEN];
+    for d in desc.iter_mut().take(vmxnet3::RX_INITIAL_FILL as usize) {
+        *d = init;
+    }
+    let (mut next2fill, mut gen) = (vmxnet3::RX_INITIAL_FILL, init);
+    let (mut dev_idx, mut dev_gen) = (0u32, init);
+    // Slots the device would pop before stalling.
+    let armed = |desc: &[u32; LEN], mut idx: u32, mut g: u32| {
+        let mut n = 0u32;
+        while n < LEN as u32 && desc[idx as usize] == g {
+            n += 1;
+            let (next, wrapped) = vmxnet3::ring_advance(idx, LEN as u32);
+            idx = next;
+            if wrapped {
+                g = vmxnet3::flip_gen(g);
+            }
+        }
+        n
+    };
+    let pending = |prod: u32, cons: u32| (prod + LEN as u32 - cons) % LEN as u32;
+    if armed(&desc, dev_idx, dev_gen) != pending(next2fill, dev_idx) || next2fill == dev_idx {
+        return TestResult::Fail("initial RXPROD must count the armed slots, not wrap to empty");
+    }
+    // Device bursts of varying size, each completion refilled in order.
+    for round in 0..600u32 {
+        let burst = 1 + round % 7;
+        for _ in 0..burst {
+            if desc[dev_idx as usize] != dev_gen {
+                break;
+            }
+            let idx = dev_idx;
+            let (next, wrapped) = vmxnet3::ring_advance(dev_idx, LEN as u32);
+            dev_idx = next;
+            if wrapped {
+                dev_gen = vmxnet3::flip_gen(dev_gen);
+            }
+            (next2fill, gen) = vmxnet3::rx_refill_until(next2fill, gen, idx, |slot, g| {
+                desc[slot as usize] = g;
+            });
+        }
+        let ready = armed(&desc, dev_idx, dev_gen);
+        if ready == 0 {
+            return TestResult::Fail("refill starved the device");
+        }
+        if ready != pending(next2fill, dev_idx) {
+            return TestResult::Fail("RXPROD no longer counts the armed slots");
+        }
+        if ready > vmxnet3::RX_INITIAL_FILL {
+            return TestResult::Fail("refill closed the one-slot gap");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/vmxnet3",
+    smoke_vmxnet3_rx_producer_keeps_one_slot_gap
+);
 
 fn smoke_vmxnet3_tx_gen_publish() -> TestResult {
     // The SOP publish protocol (`vmxnet3_drv.c::vmxnet3_map_pkt` +

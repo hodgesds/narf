@@ -63,9 +63,12 @@
 //! descriptor availability is carried by the generation bits alone
 //! (QEMU `vmxnet3_pop_next_tx_descr` / `vmxnet3_get_next_head_rx_descr`
 //! pop a descriptor exactly when its gen equals the ring's current
-//! gen). RXPROD is rung only when the queue-descriptor control word
-//! `updateRxProd` is set by the device (Linux `vmxnet3_rq_rx_complete`);
-//! QEMU never sets it, and Linux never writes RXPROD at init either.
+//! gen). Ring 1 is filled one slot short of full, and the producer
+//! indices are written to `RXPROD`/`RXPROD2` once after every
+//! `ACTIVATE_DEV` (Linux `vmxnet3_activate_dev`); after that RXPROD
+//! is rung only when the queue-descriptor control word
+//! `updateRxProd` is set by the device (Linux
+//! `vmxnet3_rq_rx_complete`). QEMU never sets it.
 //!
 //! ## Reference
 //!
@@ -148,6 +151,49 @@ pub const fn ring_advance(idx: u32, len: u32) -> (u32, bool) {
     }
 }
 
+/// Ring-1 descriptors armed by the initial fill: every slot but the
+/// last. One slot is always held back so the producer index the
+/// driver writes to `RXPROD` never equals the device's consumer index
+/// on a full ring — equal indices mean "empty" to a device that
+/// tracks the producer register (Linux `vmxnet3_rq_init` fills
+/// `rx_ring[0].size - 1` buffers through `vmxnet3_rq_alloc_rx_buf`,
+/// and `vmxnet3_cmd_ring_desc_avail` keeps the same one-slot gap on
+/// every refill).
+pub const RX_INITIAL_FILL: u32 = RX_RING_LEN as u32 - 1;
+
+/// Re-arm ring-1 slots from `next2fill` up to, but not including,
+/// `stop` — the slot of the completion just processed — calling
+/// `arm(slot, gen)` for each and flipping `gen` when the cursor
+/// wraps. Returns the new `(next2fill, gen)`.
+///
+/// Stopping short of the completed slot preserves the one-slot gap
+/// of [`RX_INITIAL_FILL`]: the slot at `next2fill` is never armed for
+/// the device's current pass, so `next2fill` written to `RXPROD` is
+/// always ahead of the device's consumer index unless the ring is
+/// empty (Linux `vmxnet3_rq_rx_complete` refills
+/// `vmxnet3_cmd_ring_desc_avail` slots after setting
+/// `next2comp = idx`). Slots the device skipped before `stop` are
+/// re-armed on the way (Linux's out-of-order refill).
+pub fn rx_refill_until(
+    mut next2fill: u32,
+    mut gen: u32,
+    stop: u32,
+    mut arm: impl FnMut(u32, u32),
+) -> (u32, u32) {
+    for _ in 0..RX_RING_LEN {
+        if next2fill == stop {
+            break;
+        }
+        arm(next2fill, gen);
+        let (next, wrapped) = ring_advance(next2fill, RX_RING_LEN as u32);
+        next2fill = next;
+        if wrapped {
+            gen = flip_gen(gen);
+        }
+    }
+    (next2fill, gen)
+}
+
 /// The gen a staged TX descriptor carries before publication.
 /// `vmxnet3_drv.c::vmxnet3_map_pkt` writes the SOP desc with
 /// "the previous gen bit" (`tq->tx_ring.gen ^ 0x1`) so the device
@@ -226,14 +272,15 @@ struct RxState {
     comp_head: u32,
     /// Generation the next RX completion is expected to carry.
     comp_gen: u32,
-    /// Next ring-1 slot to refill.
+    /// Next ring-1 slot to refill. Never armed for the device's
+    /// current pass (see `RX_INITIAL_FILL`); starts at
+    /// `RX_INITIAL_FILL`, the slot the initial fill held back.
     next2fill: u32,
     /// Generation stamped on the next refilled RX descriptor. Starts
-    /// at 0, not 1: the initial fill already spent the gen-1 pass
-    /// (all 256 slots stamped 1 at bring-up), so the first refill
-    /// belongs to the device's second pass, which expects gen 0
-    /// (Linux `vmxnet3_rq_alloc_rx_buf` leaves `ring->gen` flipped
-    /// after the full initial fill for the same reason).
+    /// at `VMXNET3_INIT_GEN`: the initial fill stops one slot short of
+    /// the wrap, so the first refill (the held-back last slot) still
+    /// belongs to the device's gen-1 pass, and the gen flips when
+    /// `next2fill` wraps (Linux `vmxnet3_cmd_ring_adv_next2fill`).
     gen: u32,
     /// Pump passes until the next periodic `GET_LINK` re-sample.
     link_resample_in: u32,
@@ -461,20 +508,17 @@ impl Vmxnet3Nic {
         //    head-buffer of every incoming frame into the slot whose
         //    GEN bit matches the driver's current GEN; once consumed,
         //    the device flips its GEN and writes a comp-ring entry.
-        //    Stage 2: gen = 1 on every initial slot (per
+        //    Stage 2: gen = 1 on every armed initial slot (per
         //    `VMXNET3_INIT_GEN`).
-        for (i, buf) in rx_buffers.iter().enumerate().take(RX_RING_LEN) {
+        for (i, buf) in rx_buffers.iter().enumerate().take(RX_INITIAL_FILL as usize) {
             let buf_pa = buf.dma_addr().raw();
-            // len in low 14 bits, btype HEAD (=0), gen=1 — the whole
-            // ring is offered at once. The refill generation starts
-            // at 0 (`RxState::gen`): the initial fill already spent
-            // the gen-1 pass, so the first refill belongs to the
-            // device's second pass. Unlike Linux
-            // (`vmxnet3_rq_alloc_rx_buf` leaves the last slot
-            // unready so `next2fill != next2comp` distinguishes full
-            // from empty), no slot is held back here: our refill is
-            // driven by completions, never by comparing cursors, so
-            // no gap is needed to disambiguate.
+            // len in low 14 bits, btype HEAD (=0), gen=1. Every slot
+            // but the last is offered (`RX_INITIAL_FILL`, like Linux
+            // `vmxnet3_rq_init`): the last stays zeroed (gen 0, not
+            // ready for the gen-1 pass) so the producer index written
+            // to RXPROD below (255) differs from the device's
+            // consumer index (0); a full 256-slot fill would make it
+            // wrap to 0 and read as an empty ring.
             let desc = Vmxnet3RxDesc {
                 addr: buf_pa.to_le(),
                 flags: rx_desc_flags(RX_BUF_LEN as u32, VMXNET3_RXD_BTYPE_HEAD, VMXNET3_INIT_GEN)
@@ -622,17 +666,20 @@ impl Vmxnet3Nic {
         let initial_sample = link_sample_from_get_link(link_reply);
         let link_up = initial_sample.carrier;
 
-        // 14. No RX producer doorbell write at init. The device
-        //     starts from the generation bits (QEMU
-        //     `vmxnet3_get_next_head_rx_descr` pops a descriptor
-        //     exactly when its gen equals the ring's current gen),
-        //     and Linux never writes RXPROD at init either — it
-        //     rings it only when the queue-descriptor control word
-        //     `updateRxProd` is set by the device
-        //     (`vmxnet3_rq_rx_complete`). QEMU never sets it.
-        //     `pt` is still owned here; the TX doorbell is rung by
-        //     `transmit` and the RX doorbell by the drain, when the
-        //     device asks for it.
+        // 14. Publish the RX producer indices, exactly once after
+        //     ACTIVATE_DEV, as Linux `vmxnet3_activate_dev` does:
+        //     ring 1 holds `RX_INITIAL_FILL` armed slots, ring 2
+        //     none (this lane never posts BODY buffers, so its
+        //     producer stays at 0). QEMU keys on the generation bits
+        //     alone, but a device that tracks the producer register
+        //     sees no buffers until it is written. Afterwards the
+        //     drain rings RXPROD only when the device sets
+        //     `updateRxProd` (`vmxnet3_rq_rx_complete`).
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            pt.write32(REG_RXPROD, RX_INITIAL_FILL);
+            pt.write32(REG_RXPROD2, 0);
+        }
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
 
@@ -670,8 +717,8 @@ impl Vmxnet3Nic {
                 rx_state: IrqSafeSpinLock::new(RxState {
                     comp_head: 0,
                     comp_gen: VMXNET3_INIT_GEN,
-                    next2fill: 0,
-                    gen: 0,
+                    next2fill: RX_INITIAL_FILL,
+                    gen: VMXNET3_INIT_GEN,
                     link_resample_in: LINK_RESAMPLE_PASSES,
                 }),
                 rx_ipc_prod: IrqSafeSpinLock::new(None),
@@ -951,23 +998,17 @@ impl Vmxnet3Nic {
                 } else {
                     self.rx_drop.fetch_add(1, Ordering::Relaxed);
                 }
-                // Refill in `next2fill` order through `idx`, stamping
-                // the current refill gen and flipping it on wrap.
-                // In-order completions make this exactly one slot;
-                // the loop only exists for descriptors the device
-                // skipped (Linux's out-of-order refill path).
-                loop {
-                    let cur = state.next2fill;
-                    self.write_rx_desc(cur, state.gen);
-                    let (next, wrapped) = ring_advance(cur, RX_RING_LEN as u32);
-                    state.next2fill = next;
-                    if wrapped {
-                        state.gen = flip_gen(state.gen);
-                    }
-                    if cur == idx {
-                        break;
-                    }
-                }
+                // Refill in `next2fill` order up to, not including,
+                // `idx`: the just-completed slot becomes the held-back
+                // gap (`rx_refill_until`). In-order completions make
+                // this exactly one slot; more only for descriptors
+                // the device skipped (Linux's out-of-order refill).
+                let (next2fill, gen) =
+                    rx_refill_until(state.next2fill, state.gen, idx, |slot, gen| {
+                        self.write_rx_desc(slot, gen)
+                    });
+                state.next2fill = next2fill;
+                state.gen = gen;
             } else {
                 // Bogus completion index from faulty hardware: count
                 // it and move on without touching any ring slot.
@@ -1139,8 +1180,8 @@ impl Vmxnet3Nic {
         // Step 2b: re-init the rings. Zero the TX ring (a stale desc
         // with gen 1 would be re-fetched as fresh) and both comp
         // rings (a stale completion with gen 1 would be misread as
-        // new), refill the RX ring, and reset every cursor to its
-        // bring-up value.
+        // new), refill the RX ring one slot short of full, and reset
+        // every cursor to its bring-up value.
         // SAFETY: identity-mapped DMA pages owned by this driver.
         unsafe {
             for i in 0..TX_RING_LEN {
@@ -1168,8 +1209,15 @@ impl Vmxnet3Nic {
                 );
             }
         }
-        for i in 0..RX_RING_LEN {
-            self.write_rx_desc(i as u32, VMXNET3_INIT_GEN);
+        // The held-back last slot must not look ready to the
+        // restarted gen-1 pass, whatever gen it carried before.
+        for i in 0..RX_RING_LEN as u32 {
+            let gen = if i < RX_INITIAL_FILL {
+                VMXNET3_INIT_GEN
+            } else {
+                flip_gen(VMXNET3_INIT_GEN)
+            };
+            self.write_rx_desc(i, gen);
         }
         *self.tx_state.lock() = TxState {
             head: 0,
@@ -1181,8 +1229,8 @@ impl Vmxnet3Nic {
         *self.rx_state.lock() = RxState {
             comp_head: 0,
             comp_gen: VMXNET3_INIT_GEN,
-            next2fill: 0,
-            gen: 0,
+            next2fill: RX_INITIAL_FILL,
+            gen: VMXNET3_INIT_GEN,
             link_resample_in: LINK_RESAMPLE_PASSES,
         };
 
@@ -1204,6 +1252,14 @@ impl Vmxnet3Nic {
         let status = unsafe { self.vd.read32(REG_CMD) };
         if status != 0 {
             return Err(Vmxnet3Error::ActivateFailed);
+        }
+
+        // Re-publish the RX producer indices for the refilled rings,
+        // as bring-up does (Linux `vmxnet3_activate_dev`).
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            self.pt.write32(REG_RXPROD, RX_INITIAL_FILL);
+            self.pt.write32(REG_RXPROD2, 0);
         }
 
         // Re-enable interrupts: clear VMXNET3_IC_DISABLE_ALL from
