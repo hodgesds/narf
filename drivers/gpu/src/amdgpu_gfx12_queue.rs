@@ -140,6 +140,10 @@ pub(crate) struct PreparedGang {
     wptr: [u64; 2],
     sequence: [u32; 2],
     words: [[u32; 256]; 2],
+    /// Dwords of each slot that must be written: the frame plus its NOP
+    /// header. The NOP count covers the rest of the slot, whose stale
+    /// contents the CP skips without decoding.
+    lens: [usize; 2],
 }
 impl PreparedGang {
     pub(crate) fn sequences(&self) -> [u32; 2] {
@@ -199,7 +203,7 @@ fn job_packets(
     nbio: u32,
     fence: u64,
     seq: u32,
-) -> Result<[u32; 256], Error> {
+) -> Result<([u32; 256], usize), Error> {
     let gfx = pipe == Pipe::Graphics;
     use crate::amdgpu_pm4::Pm4Builder;
     if !(1..16).contains(&job.vmid)
@@ -213,7 +217,7 @@ fn job_packets(
     }
     let mut words = [0u32; 256];
     let mut b = Pm4Builder::new(&mut words);
-    let built = (|| {
+    let built: Result<usize, crate::amdgpu_pm4::Pm4Error> = (|| {
         if job.flush {
             // amdgpu_vm_flush's pipeline sync: the ring's previous job must
             // finish before the context moves (gfx_v12_0_ring_emit_pipeline_sync
@@ -276,24 +280,28 @@ fn job_packets(
             b.release_mem_fence(address, ticket, true, false)?;
         }
         let used = b.words().len();
-        b.nop(256 - used - 1)
+        b.nop(256 - used - 1)?;
+        // Only the frame and the NOP header need writing; the NOP count
+        // covers the remaining slot dwords.
+        Ok((used + 1).min(256))
     })();
-    built.map_err(|_| Error::Invalid)?;
-    Ok(words)
+    let len = built.map_err(|_| Error::Invalid)?;
+    Ok((words, len))
 }
 /// A slot that only writes `seq` to `fence` (the job frame's RELEASE_MEM),
 /// padded with one NOP.
-fn fence_packets(fence: u64, seq: u32) -> Result<[u32; 256], Error> {
+fn fence_packets(fence: u64, seq: u32) -> Result<([u32; 256], usize), Error> {
     use crate::amdgpu_pm4::Pm4Builder;
     let mut words = [0u32; 256];
     let mut b = Pm4Builder::new(&mut words);
-    let built = (|| {
+    let built: Result<usize, crate::amdgpu_pm4::Pm4Error> = (|| {
         b.release_mem_fence(fence, u64::from(seq), false, true)?;
         let used = b.words().len();
-        b.nop(256 - used - 1)
+        b.nop(256 - used - 1)?;
+        Ok((used + 1).min(256))
     })();
-    built.map_err(|_| Error::Invalid)?;
-    Ok(words)
+    let len = built.map_err(|_| Error::Invalid)?;
+    Ok((words, len))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Proof {
@@ -802,8 +810,9 @@ impl<I: Io> Engine<I> {
         let wptr = self.job_wptr;
         let sequence = self.job_seq.map(|s| s.wrapping_add(1));
         let mut words = [[0; 256]; 2];
+        let mut lens = [0; 2];
         for (i, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
-            words[i] = job_packets(
+            (words[i], lens[i]) = job_packets(
                 pipe,
                 jobs[i],
                 (l.gc / 4) as u32,
@@ -829,6 +838,7 @@ impl<I: Io> Engine<I> {
             wptr,
             sequence,
             words,
+            lens,
         })
     }
     /// Stage both admitted slots, then release follower before leader.
@@ -860,7 +870,11 @@ impl<I: Io> Engine<I> {
             for pipe in [Pipe::Graphics, Pipe::Compute] {
                 let i = pipe.index();
                 let slot = pipe.base() + prepared.wptr[i] % RING_DWORDS * 4;
-                for (w, word) in prepared.words[i].iter().copied().enumerate() {
+                for (w, word) in prepared.words[i][..prepared.lens[i]]
+                    .iter()
+                    .copied()
+                    .enumerate()
+                {
                     io.memory_write(map, slot + w as u64 * 4, word);
                 }
             }
@@ -892,7 +906,7 @@ impl<I: Io> Engine<I> {
     fn submit_slot(
         &mut self,
         pipe: Pipe,
-        build: impl FnOnce(u64, u32) -> Result<[u32; 256], Error>,
+        build: impl FnOnce(u64, u32) -> Result<([u32; 256], usize), Error>,
     ) -> Result<u32, Error> {
         if self.state != State::InterruptVerified {
             return Err(Error::Busy);
@@ -902,7 +916,7 @@ impl<I: Io> Engine<I> {
     fn publish_slot(
         &mut self,
         pipe: Pipe,
-        build: impl FnOnce(u64, u32) -> Result<[u32; 256], Error>,
+        build: impl FnOnce(u64, u32) -> Result<([u32; 256], usize), Error>,
     ) -> Result<u32, Error> {
         let l = self.layout;
         let map = self.memory.mapping();
@@ -911,7 +925,7 @@ impl<I: Io> Engine<I> {
         let wptr = self.job_wptr[i];
         let seq = self.job_seq[i].wrapping_add(1);
         let fence = self.memory.address() + base + JOB_FENCE;
-        let words = build(fence, seq)?;
+        let (words, len) = build(fence, seq)?;
         self.access(|io| {
             flush(io, l)?;
             let rptr = u64::from(io.memory_read(map, base + RPTR));
@@ -921,7 +935,7 @@ impl<I: Io> Engine<I> {
                 return Err(Error::Busy);
             }
             let slot = base + wptr % RING_DWORDS * 4;
-            for (w, word) in words.into_iter().enumerate() {
+            for (w, word) in words[..len].iter().copied().enumerate() {
                 io.memory_write(map, slot + w as u64 * 4, word);
             }
             let next = wptr + JOB_DWORDS;
