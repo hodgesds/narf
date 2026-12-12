@@ -2896,8 +2896,10 @@ whatever `coredump_filter` says (`vma_dump_size`). `VM_DONTCOPY` and
 `VM_DONTDUMP` are also the region's own `DONTCOPY` and `DONTDUMP` from the
 `mmap` on, which fork, core dumps and smaps read. `/proc/<pid>/smaps` prints
 the flags (`pf io dc de dd`, and `sr rr hg nh` from the `madvise` bits an
-unsplittable row keeps), and keeps `sd` on a `VM_PFNMAP` mapping that
-`clear_refs` skipped.
+unsplittable row keeps). `clear_refs` leaves the pages of a `VM_PFNMAP`
+mapping alone, neither aging them nor write-protecting them
+(`clear_refs_test_walk`), and "4" clears its `sd` as every VMA's
+(`clear_refs_write`).
 
 `VM_IO | VM_PFNMAP` rows refuse `get_user_pages`, as `check_vma_flags` does.
 Remote access stops at their first page: ptrace's PEEK/POKE and

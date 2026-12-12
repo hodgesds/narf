@@ -209,6 +209,64 @@ fn smoke_memory_clear_refs_by_kind() -> TestResult {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_clear_refs_by_kind);
 
+/// `clear_refs_test_walk` skips a `VM_PFNMAP` VMA: no `clear_refs` ages its
+/// pages or write-protects them for soft-dirty tracking, though "4" clears its
+/// `VM_SOFTDIRTY` as every VMA's (`clear_refs_write`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_clear_refs_skips_pfn_mappings() -> TestResult {
+    use crate::paging::leaf_flags_at;
+    const BASE: u64 = 0x0000_0080_0150_0000;
+    let Ok(frame) = crate::alloc_frame() else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let frame = frame.start_address();
+    let result = with_space(|space| {
+        // A driver's pages: `SHARED | LOCK_EXEMPT` without `PINNABLE_RAM`.
+        space
+            .map_region(Region {
+                base: VirtAddr::new(BASE),
+                len: PAGE,
+                perms: RW | RegionPerms::SHARED | RegionPerms::LOCK_EXEMPT,
+                phys: alloc::vec![frame].into(),
+            })
+            .map_err(|_| "map")?;
+        // SAFETY: the test owns the root, and the frame outlives the space.
+        unsafe { space.materialize() }.map_err(|_| "materialize")?;
+        if !store_fault(space, VirtAddr::new(BASE)) {
+            return Err("a store to the driver's page was refused");
+        }
+        // SAFETY: `space` keeps its root alive.
+        let leaf =
+            || unsafe { leaf_flags_at(space.root, VirtAddr::new(BASE)) }.map(|(flags, _)| flags);
+        if !leaf().is_some_and(|flags| flags.young() && flags.writable()) {
+            return Err("the stored-to page is not young and writable");
+        }
+        space.clear_refs(ClearRefs::All);
+        if !leaf().is_some_and(|flags| flags.young()) {
+            return Err("clear_refs aged a page of a VM_PFNMAP mapping");
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            space.clear_refs(ClearRefs::SoftDirty);
+            if !leaf().is_some_and(|flags| flags.writable()) {
+                return Err("clear_refs write-protected a page of a VM_PFNMAP mapping");
+            }
+            let soft_clean = space.regions_metadata_snapshot().iter().any(|region| {
+                region.base.as_u64() == BASE && region.perms.contains(RegionPerms::SOFT_CLEAN)
+            });
+            if !soft_clean {
+                return Err("clear_refs 4 left a VM_PFNMAP mapping's VM_SOFTDIRTY");
+            }
+        }
+        Ok(())
+    });
+    // SHARED regions borrow their frames; the test owns this one.
+    crate::free_frame(crate::PhysFrame::new(frame));
+    result
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_memory_clear_refs_skips_pfn_mappings);
+
 /// `smaps_page_accumulate`: a page that two processes map counts half for each,
 /// and is shared until one of them writes.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

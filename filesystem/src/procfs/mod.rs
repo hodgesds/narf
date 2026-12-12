@@ -5688,8 +5688,9 @@ kernel_test_in!("filesystem/procfs", smoke_smaps_pss_is_sharer_weighted);
 
 /// `show_smap_vma_flags` for a perf ring, a `VM_IO | VM_PFNMAP` mapping that
 /// `perf_mmap` makes `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP`: the flags
-/// print in the order of their bits, with `madvise`'s among them, and
-/// `clear_refs` (which skips a `VM_PFNMAP` VMA) leaves it soft-dirty.
+/// print in the order of their bits, with `madvise`'s among them, and "4" to
+/// `clear_refs` clears its `VM_SOFTDIRTY` as any VMA's, though it skips its
+/// pages (`clear_refs_write`, `clear_refs_test_walk`).
 fn smoke_smaps_vm_flags_of_a_pfn_mapping() -> TestResult {
     use narf_memory::RegionPerms;
     let vma = ProcVma {
@@ -5723,12 +5724,7 @@ fn smoke_smaps_vm_flags_of_a_pfn_mapping() -> TestResult {
         stats: narf_memory::MemSizeStats::default(),
     };
     let body = task_mmu::render_smaps(&[smap]);
-    let expected = if cfg!(target_arch = "x86_64") {
-        "VmFlags: rd wr sh mr mw me ms pf io sr dc de dd sd hg "
-    } else {
-        "VmFlags: rd wr sh mr mw me ms pf io sr dc de dd hg "
-    };
-    if body.lines().last() != Some(expected) {
+    if body.lines().last() != Some("VmFlags: rd wr sh mr mw me ms pf io sr dc de dd hg ") {
         return TestResult::Fail("smaps does not show a PFN mapping's flags as Linux does");
     }
     TestResult::Pass
