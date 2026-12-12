@@ -261,7 +261,7 @@ pub unsafe fn restore(
         return Err(RestoreError::Fault);
     }
     // MXCSR (bytes 24..28): Linux masks with mxcsr_feature_mask.
-    let mxcsr = get_u32(&img.bytes, 24) & 0xffff;
+    let mxcsr = get_u32(&img.bytes, 24) & crate::x86_64::xsave::mxcsr_feature_mask();
     put_u32(&mut img.bytes, 24, mxcsr);
 
     let xstate = sig_xstate().and_then(|(mask, size)| {

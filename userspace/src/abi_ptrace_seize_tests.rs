@@ -1856,6 +1856,12 @@ fn smoke_abi_ptrace_fp_regsets() -> TestResult {
             {
                 return Err("PTRACE_GETFPREGS did not give the initial FCW and MXCSR");
             }
+            // MXCSR_MASK is the CPU's (FXSAVE's), which always has the
+            // exception masks and rounding control.
+            let feature = xsave::mxcsr_feature_mask();
+            if fx[28..32] != feature.to_ne_bytes() || feature & 0x7f80 != 0x7f80 {
+                return Err("PTRACE_GETFPREGS did not give the CPU's MXCSR_MASK");
+            }
             fx[0..2].copy_from_slice(&0x027fu16.to_ne_bytes());
             fx[160..176].copy_from_slice(&[0xab; 16]);
             if ptrace(PTRACE_SETFPREGS, SIB_TID, 0, fx.as_ptr() as u64) != Some(0) {
