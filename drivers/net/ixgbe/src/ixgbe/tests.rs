@@ -5510,6 +5510,7 @@ impl SriovFixture {
                 rx_ring,
                 rx_slots: IrqSafeSpinLock::new(rx_pool),
                 rx_head: IrqSafeSpinLock::new(0),
+                rx_discard: AtomicBool::new(false),
             }],
             rx_mirror: IrqSafeSpinLock::new(rx_prod),
             mac,
@@ -6354,6 +6355,7 @@ impl TxTimeoutFixture {
                 rx_ring,
                 rx_slots: IrqSafeSpinLock::new(rx_pool),
                 rx_head: IrqSafeSpinLock::new(0),
+                rx_discard: AtomicBool::new(false),
             }],
             rx_mirror: IrqSafeSpinLock::new(rx_prod),
             mac,
@@ -6542,6 +6544,155 @@ fn smoke_ixgbe_tx_timeout_recovery_fixture() -> TestResult {
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_tx_timeout_recovery_fixture);
 
+/// Linux `ixgbe_is_non_eop` + `ixgbe_cleanup_headers` decision: a
+/// non-EOP descriptor starts a chain dropped through its EOP, and an
+/// EOP frame with a frame error is dropped.
+fn smoke_ixgbe_rx_accept_decision() -> TestResult {
+    use super::rxdesc::{rx_accept, ADV_RXD_ERR_CE, ADV_RXD_ERR_FRAME_ERR_MASK};
+    let eop = ADV_RXD_STAT_DD | ADV_RXD_STAT_EOP;
+    let mut discarding = false;
+    if !rx_accept(&mut discarding, eop) || discarding {
+        return TestResult::Fail("ixgbe good EOP frame dropped");
+    }
+    // Checksum errors are a checksum verdict, not a frame error.
+    if !rx_accept(&mut discarding, eop | ADV_RXD_ERR_TCPE | ADV_RXD_ERR_IPE) {
+        return TestResult::Fail("ixgbe checksum-error frame dropped");
+    }
+    if rx_accept(&mut discarding, ADV_RXD_STAT_DD) || !discarding {
+        return TestResult::Fail("ixgbe non-EOP descriptor accepted");
+    }
+    if rx_accept(&mut discarding, ADV_RXD_STAT_DD) || !discarding {
+        return TestResult::Fail("ixgbe chain middle accepted");
+    }
+    if rx_accept(&mut discarding, eop) || discarding {
+        return TestResult::Fail("ixgbe chain tail accepted or discard not cleared");
+    }
+    if rx_accept(&mut discarding, eop | ADV_RXD_ERR_CE) || discarding {
+        return TestResult::Fail("ixgbe CRC-error frame accepted");
+    }
+    if ADV_RXD_ERR_FRAME_ERR_MASK != 0x3B00_0000 {
+        return TestResult::Fail("ixgbe frame-error mask drifted from Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_rx_accept_decision);
+
+/// Write a completed write-back descriptor into RX slot `slot`.
+fn fixture_rx_complete(device: &Ixgbe, slot: usize, status_error: u32, length: u16) {
+    let ring = device.rx_queues[0].rx_ring.dma_addr().raw();
+    let wb = AdvRxDescWb {
+        status_error,
+        length,
+        ..Default::default()
+    };
+    // SAFETY: fixture-owned DMA ring; `slot < ring_len`.
+    unsafe {
+        core::ptr::write_volatile(
+            narf_memory::PhysAddr::new(ring + (slot * 16) as u64).kernel_mut_ptr::<AdvRxDescWb>(),
+            wb,
+        );
+    }
+}
+
+/// The RX paths drop non-EOP chains through their EOP descriptor and
+/// frames with frame errors, consuming and re-arming each dropped
+/// descriptor, and deliver the next good frame. Before the fix the
+/// first non-EOP fragment was handed up as a frame.
+fn smoke_ixgbe_rx_drops_chains_and_frame_errors() -> TestResult {
+    use super::rxdesc::{ADV_RXD_ERR_CE, ADV_RXD_ERR_USE};
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    let eop = ADV_RXD_STAT_DD | ADV_RXD_STAT_EOP;
+    // 0: non-EOP head, 1: the chain's EOP tail, 2: CRC error,
+    // 3: good 60-byte frame.
+    fixture_rx_complete(device, 0, ADV_RXD_STAT_DD, 2048);
+    fixture_rx_complete(device, 1, eop, 100);
+    fixture_rx_complete(device, 2, eop | ADV_RXD_ERR_CE, 64);
+    fixture_rx_complete(device, 3, eop, 60);
+    let frame = match device.rx_recv_frame() {
+        Some(f) => f,
+        None => return TestResult::Fail("ixgbe good frame behind dropped ones not delivered"),
+    };
+    if frame.len() != 60 {
+        return TestResult::Fail("ixgbe delivered a dropped descriptor's frame");
+    }
+    if *device.rx_queues[0].rx_head.lock() != 4 {
+        return TestResult::Fail("ixgbe RX head not past the delivered frame");
+    }
+    if device.rx_queues[0].rx_discard.load(Ordering::Relaxed) {
+        return TestResult::Fail("ixgbe chain discard state left set");
+    }
+    // Dropped slots went back to the device with their own buffers.
+    {
+        let ring = device.rx_queues[0].rx_ring.dma_addr().raw();
+        let slots = device.rx_queues[0].rx_slots.lock();
+        for (i, buf) in slots.iter().enumerate().take(3) {
+            // SAFETY: fixture-owned DMA ring.
+            let armed = unsafe {
+                core::ptr::read_volatile(
+                    narf_memory::PhysAddr::new(ring + (i * 16) as u64)
+                        .kernel_ptr::<super::rxdesc::AdvRxDescRead>(),
+                )
+            };
+            if armed.pkt_addr != buf.dma_addr().raw() || armed.hdr_addr != 0 {
+                return TestResult::Fail("ixgbe dropped RX slot not re-armed");
+            }
+        }
+    }
+    if device.rx_recv_frame().is_some() {
+        return TestResult::Fail("ixgbe RX delivered a frame from an armed slot");
+    }
+    // Copy path: an undersize-error frame is dropped, the next
+    // good one is copied out.
+    fixture_rx_complete(device, 4, eop | ADV_RXD_ERR_USE, 40);
+    fixture_rx_complete(device, 5, eop, 42);
+    let mut out = [0u8; 128];
+    if device.rx_recv(&mut out) != 42 {
+        return TestResult::Fail("ixgbe copy RX did not skip the frame-error descriptor");
+    }
+    if *device.rx_queues[0].rx_head.lock() != 6 {
+        return TestResult::Fail("ixgbe copy RX head not past the delivered frame");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/ixgbe",
+    smoke_ixgbe_rx_drops_chains_and_frame_errors
+);
+
+/// Live MTU change write order: growing the MTU must grow SRRCTL
+/// before MAXFRS admits the longer frames; shrinking it must shrink
+/// MAXFRS first.
+fn smoke_ixgbe_program_mtu_order() -> TestResult {
+    struct Log(alloc::vec::Vec<u64>);
+    impl super::queues::RegBank for Log {
+        fn read32(&self, _offset: u64) -> u32 {
+            0
+        }
+        fn write32(&mut self, offset: u64, _value: u32) {
+            self.0.push(offset);
+        }
+    }
+    let (Ok(jumbo), Ok(standard)) = (mtu::mtu_transition(9000), mtu::mtu_transition(1500)) else {
+        return TestResult::Fail("ixgbe MTU program rejected");
+    };
+    let srrctl0 = super::queues::rx_queue_regs(0)
+        .expect("queue 0 registers resolve")
+        .srrctl;
+    let mut up = Log(alloc::vec::Vec::new());
+    super::program_mtu_regs(&mut up, 2, jumbo, true);
+    if up.0.len() != 3 || up.0[0] != srrctl0 || up.0[2] != super::vmdq::REG_MAXFRS {
+        return TestResult::Fail("ixgbe raised MAXFRS before SRRCTL");
+    }
+    let mut down = Log(alloc::vec::Vec::new());
+    super::program_mtu_regs(&mut down, 2, standard, false);
+    if down.0.len() != 3 || down.0[0] != super::vmdq::REG_MAXFRS || down.0[1] != srrctl0 {
+        return TestResult::Fail("ixgbe lowered SRRCTL before MAXFRS");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_program_mtu_order);
+
 /// ATR fixture: two TX queues + two RX queues (the RSS>1 gate needs
 /// `num_rx > 1`), fake MMIO + DMA rings, descriptors completed by the
 /// shared `fixture_pump` once `FIXTURE_COMPLETE_TX` is set. Modeled on
@@ -6608,6 +6759,7 @@ impl AtrFixture {
                 rx_ring,
                 rx_slots: IrqSafeSpinLock::new(rx_pool),
                 rx_head: IrqSafeSpinLock::new(0),
+                rx_discard: AtomicBool::new(false),
             });
         }
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
