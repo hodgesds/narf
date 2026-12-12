@@ -2043,9 +2043,10 @@ outputs; see §12.7.
   src 4096×4096, max dst 4096×4096; `calculate_max_scale`
   non-YUV 3.0× both axes (0x30000−1), YUV semiplanar 2.0×
   (0x20000−1); NV12 scaler mode `SKL_PS_SCALER_MODE_NV12`.
-- VBT boost levels are unplumbed caller inputs (Lane 4
-  remainder): `dp_boost` is false for first light and the
-  VBT boost level is not consumed.
+- VBT boost levels and the HDMI level shift are plumbed
+  (#3488): per-port facts installed at probe from the child
+  devices (BDB 196+ iboost flag, nibbles translated {1,3,7})
+  feed `dp_boost`/`hdmi_boost` and `intel_ddi_hdmi_level`.
 
 ### 12.7 Gen9 external outputs (Lane 8)
 
