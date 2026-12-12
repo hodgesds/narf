@@ -9030,6 +9030,7 @@ fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
         bootloader_mode: false,
         pdt_properties: 0,
         f30_buttons: Default::default(),
+        f30_gpio_disabled: false,
         f11_sensor: None,
         f12_sensor: None,
         interrupt_map: map,
@@ -9045,6 +9046,16 @@ fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
     // F$34/F$03/F$1A/F$21 bits, no rel bits 7/9).
     if probe.enabled_irq_mask() != 0x541 {
         return TestResult::Fail("enabled_irq_mask must be 0x541");
+    }
+    // HAS_PHYS_BUTTONS (issue #2781, Linux `gpio_data.disable`):
+    // the F$30 source (bit 10) is never enabled, the rest of the
+    // mask is unchanged.
+    let disabled = Rmi4DeviceProbe {
+        f30_gpio_disabled: true,
+        ..probe.clone()
+    };
+    if disabled.enabled_irq_mask() != 0x141 {
+        return TestResult::Fail("disabled F$30 must drop bit 10 from enabled_irq_mask");
     }
     if probe.function_for_source(8) != Some(F12_2D_TOUCHPAD_NEXT) {
         return TestResult::Fail("function_for_source(8) must be F$12");
@@ -12985,6 +12996,114 @@ fn smoke_hid_rmi_clickpad_quirk_path() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/hid-rmi", smoke_hid_rmi_clickpad_quirk_path);
+
+/// Razer-Blade-14-shaped Mouse collection (report id 1): two
+/// Button usages, 6 constant pad bits, relative X / Y bytes.
+fn phys_button_mouse_descriptor() -> &'static [u8] {
+    &[
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x02, // Usage (Mouse)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x01, //   Report ID (1)
+        0x09, 0x01, //   Usage (Pointer)
+        0xA1, 0x00, //   Collection (Physical)
+        0x05, 0x09, //     Usage Page (Button)
+        0x19, 0x01, //     Usage Minimum (1)
+        0x29, 0x02, //     Usage Maximum (2)
+        0x15, 0x00, //     Logical Minimum (0)
+        0x25, 0x01, //     Logical Maximum (1)
+        0x95, 0x02, //     Report Count (2)
+        0x75, 0x01, //     Report Size (1)
+        0x81, 0x02, //     Input (Data, Var, Abs)
+        0x95, 0x01, //     Report Count (1)
+        0x75, 0x06, //     Report Size (6)
+        0x81, 0x03, //     Input (Const) — padding
+        0x05, 0x01, //     Usage Page (Generic Desktop)
+        0x09, 0x30, //     Usage (X)
+        0x09, 0x31, //     Usage (Y)
+        0x15, 0x81, //     Logical Minimum (-127)
+        0x25, 0x7F, //     Logical Maximum (127)
+        0x75, 0x08, //     Report Size (8)
+        0x95, 0x02, //     Report Count (2)
+        0x81, 0x06, //     Input (Data, Var, Rel)
+        0xC0, //   End Collection
+        0xC0, // End Collection
+    ]
+}
+
+/// Issue #2781: a `HAS_PHYS_BUTTONS` RMI device takes its buttons
+/// from the HID Mouse collection (Linux `rmi_event` lets Button
+/// usages through to hid-input) — the map exists only with the
+/// quirk, decodes Button 1 / 2 to BTN_LEFT / BTN_RIGHT, and flags
+/// the ATTN-mode reset only for a non-zero X / Y, the way
+/// `rmi_event` schedules `reset_work`.
+fn smoke_hid_rmi_phys_buttons_from_hid_layer() -> TestResult {
+    use crate::hid_rmi::{DeviceQuirks, PhysButtonMap, PhysButtonReport};
+    use narf_input::evdev::{key, prop, EventType};
+    let desc = match narf_hid::parse(phys_button_mouse_descriptor()) {
+        Ok(d) => d,
+        Err(_) => return TestResult::Fail("mouse descriptor must parse"),
+    };
+    // No quirk → no HID-layer buttons (F$30 owns them).
+    if PhysButtonMap::for_quirks(DeviceQuirks::empty(), &desc).is_some() {
+        return TestResult::Fail("phys-button map must need HAS_PHYS_BUTTONS");
+    }
+    let Some(map) = PhysButtonMap::for_quirks(DeviceQuirks::HAS_PHYS_BUTTONS, &desc) else {
+        return TestResult::Fail("HAS_PHYS_BUTTONS + mouse buttons must yield a map");
+    };
+    if map.report_id() != 1 {
+        return TestResult::Fail("button report must be report id 1");
+    }
+    if map.declared_buttons() != (true, true, false) {
+        return TestResult::Fail("descriptor declares left + right only");
+    }
+    let want = |buttons, needs_reset| {
+        Some(PhysButtonReport {
+            buttons,
+            needs_reset,
+        })
+    };
+    if map.decode(&[0x01, 0x01, 0x00, 0x00]) != want((true, false, false), false) {
+        return TestResult::Fail("Button 1 must decode as BTN_LEFT, no reset");
+    }
+    if map.decode(&[0x01, 0x02, 0x00, 0x00]) != want((false, true, false), false) {
+        return TestResult::Fail("Button 2 must decode as BTN_RIGHT, no reset");
+    }
+    if map.decode(&[0x01, 0x00, 0x00, 0x00]) != want((false, false, false), false) {
+        return TestResult::Fail("all-released report must decode as no button");
+    }
+    // Non-zero motion: the device is in mouse emulation — Linux
+    // schedules the ATTN-mode reset.
+    if map.decode(&[0x01, 0x01, 0x05, 0x00]) != want((true, false, false), true) {
+        return TestResult::Fail("non-zero X must flag the ATTN reset");
+    }
+    // A short report is zero-padded (Linux `hid_report_raw_event`).
+    if map.decode(&[0x01, 0x03]) != want((true, true, false), false) {
+        return TestResult::Fail("short report must zero-pad, not drop");
+    }
+    // Other report ids (ATTN 0x0C) are not button reports.
+    if map
+        .decode(&[crate::hid_rmi::RMI_ATTN_REPORT_ID, 0x01, 0x00, 0x00])
+        .is_some()
+    {
+        return TestResult::Fail("ATTN report must not decode as a button report");
+    }
+    // Caps: exactly the declared buttons, no BUTTONPAD.
+    let mut caps = narf_input::evdev::DeviceCaps::new();
+    crate::i2c_hid_touch::add_rmi_phys_button_caps(&mut caps, &map);
+    if !caps.has(EventType::Key, key::BTN_LEFT)
+        || !caps.has(EventType::Key, key::BTN_RIGHT)
+        || caps.has(EventType::Key, key::BTN_MIDDLE)
+        || caps.has_prop(prop::BUTTONPAD)
+    {
+        return TestResult::Fail("phys-button caps must be BTN_LEFT + BTN_RIGHT, no BUTTONPAD");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-rmi",
+    smoke_hid_rmi_phys_buttons_from_hid_layer
+);
 
 fn smoke_hid_rmi_device_id_table_covers_canonical_vids() -> TestResult {
     use crate::hid_rmi::{

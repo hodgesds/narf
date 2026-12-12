@@ -870,6 +870,260 @@ pub fn clickpad_btn_left(f30_bitmap: u32) -> bool {
     (f30_bitmap & 1) != 0
 }
 
+// ── Physical buttons through the HID layer (issue #2781) ─────────────
+//
+// Linux, `drivers/hid/hid-rmi.c` (master `d06ce6f1`):
+//   * `rmi_probe` (`:760-761`) sets `rmi_hid_pdata.gpio_data.disable
+//     = true` for a `RMI_DEVICE_HAS_PHYS_BUTTONS` device, so
+//     `rmi_f30_probe` (`rmi_f30.c:374`) returns before mapping any
+//     GPIO and `rmi_f30_config` (`:171`) never enables the F$30
+//     interrupt source — F$30 reports nothing.
+//   * `rmi_input_mapping` (`:560`) lets the Button-page usages of
+//     the HID collections through to hid-input (every other usage
+//     of an RMI device is ignored), and `rmi_event` (`:419`)
+//     returns 0 for a Button usage in a Generic Desktop Mouse /
+//     Pointer application, so hid-input reports it on the same
+//     input device the RMI sensor reports into: Button 1 →
+//     BTN_LEFT, 2 → BTN_RIGHT, 3 → BTN_MIDDLE
+//     (`hidinput_configure_usage`, `BTN_MOUSE + n`).
+//   * The same `rmi_event` drops an X / Y usage whose value is 0
+//     and schedules `reset_work` (re-enter ATTN mode) for any other
+//     usage of that application — a non-zero X / Y means the device
+//     fell back to mouse emulation.
+//
+// [`PhysButtonMap`] is the descriptor-derived half of that: it
+// finds the Mouse / Pointer application input fields, decodes the
+// buttons out of a report, and says whether Linux would have
+// scheduled the ATTN-mode reset for it. Buttons past the third
+// (BTN_SIDE, BTN_EXTRA, …) are not decoded: the shared touchpad
+// pumps carry left / right / middle only.
+
+/// One pressed / declared state per pointer button, in
+/// (left, right, middle) order — the tuple the shared pumps emit.
+pub type PointerButtonState = (bool, bool, bool);
+
+/// The HID-layer physical buttons of a `HAS_PHYS_BUTTONS` RMI
+/// device: the Generic Desktop Mouse / Pointer application input
+/// fields of the one report that carries Button-page usages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhysButtonMap {
+    report_id: u8,
+    /// Body length (bytes, report-id prefix excluded) the
+    /// descriptor declares for the report. A shorter wire report
+    /// is zero-padded the way Linux `hid_report_raw_event` does.
+    body_len: usize,
+    /// Non-constant input fields of the report whose
+    /// application is Generic Desktop Mouse or Pointer.
+    fields: Vec<narf_hid::descriptor::Field>,
+    /// Which of (left, right, middle) the descriptor declares.
+    declared: PointerButtonState,
+}
+
+/// One decoded physical-button report.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhysButtonReport {
+    /// (left, right, middle) pressed state.
+    pub buttons: PointerButtonState,
+    /// True when Linux `rmi_event` would have scheduled its ATTN
+    /// mode reset for this report: some usage of the application
+    /// other than a Button or a zero X / Y was reported.
+    pub needs_reset: bool,
+}
+
+/// Usage of element `index` of a variable field: the
+/// `Usage Minimum` range when the field declares one (clamped at
+/// `Usage Maximum`), else the explicit usage list, whose last
+/// entry repeats for the remaining elements (Linux
+/// `hid_add_field`, `hid-core.c`).
+fn phys_field_usage(field: &narf_hid::descriptor::Field, index: usize) -> Option<(u16, u16)> {
+    if let Some((page, min)) = field.usage_min {
+        let max = field.usage_max.map(|(_, m)| m).unwrap_or(u16::MAX);
+        // Clamped at `max` (a `u16`), so the cast cannot truncate.
+        let id = (min as usize).saturating_add(index).min(max as usize) as u16;
+        return Some((page, id));
+    }
+    let last = field.usages.len().checked_sub(1)?;
+    field.usages.get(index.min(last)).copied()
+}
+
+/// Button-page usage → (left, right, middle) index, `None` for
+/// any other usage (Linux `BTN_MOUSE + (usage - 1)`).
+fn phys_button_index(usage: (u16, u16)) -> Option<usize> {
+    use narf_hid::usage::button;
+    if usage.0 != button::PAGE {
+        return None;
+    }
+    match usage.1 {
+        button::PRIMARY => Some(0),
+        button::SECONDARY => Some(1),
+        button::TERTIARY => Some(2),
+        _ => None,
+    }
+}
+
+fn set_button(state: &mut PointerButtonState, index: usize) {
+    match index {
+        0 => state.0 = true,
+        1 => state.1 = true,
+        2 => state.2 = true,
+        _ => {}
+    }
+}
+
+impl PhysButtonMap {
+    /// Build the map from the device's parsed report descriptor.
+    /// Returns `None` when no Generic Desktop Mouse / Pointer
+    /// application declares a Button-page input — the device
+    /// then has no HID-layer buttons to report — or when the
+    /// descriptor uses no report ids: every RMI report (0x0C
+    /// ATTN, 0x0B read data, …) is id-prefixed, so an id-less
+    /// descriptor is not an RMI device, and without an id the
+    /// button report could not be told apart from ATTN.
+    pub fn from_descriptor(desc: &ReportDescriptor) -> Option<Self> {
+        use narf_hid::descriptor::FieldFlags;
+        use narf_hid::usage::{button, generic_desktop};
+        if !desc.has_report_ids {
+            return None;
+        }
+        let is_pointer_app = |f: &narf_hid::descriptor::Field| {
+            matches!(
+                f.collection_path.first(),
+                Some(&(generic_desktop::PAGE, generic_desktop::MOUSE))
+                    | Some(&(generic_desktop::PAGE, generic_desktop::POINTER))
+            )
+        };
+        let is_data_input = |f: &narf_hid::descriptor::Field| {
+            f.kind == FieldKind::Input && !f.flags.contains(FieldFlags::CONSTANT)
+        };
+        let has_button_usage = |f: &narf_hid::descriptor::Field| {
+            f.usages.iter().any(|u| u.0 == button::PAGE)
+                || f.usage_min.is_some_and(|u| u.0 == button::PAGE)
+        };
+        let report_id = desc
+            .fields
+            .iter()
+            .find(|&f| is_data_input(f) && is_pointer_app(f) && has_button_usage(f))?
+            .report_id;
+        let fields: Vec<narf_hid::descriptor::Field> = desc
+            .fields
+            .iter()
+            .filter(|&f| f.report_id == report_id && is_data_input(f) && is_pointer_app(f))
+            .cloned()
+            .collect();
+        let mut declared = (false, false, false);
+        for f in &fields {
+            if f.flags.contains(FieldFlags::VARIABLE) {
+                for i in 0..f.report_count as usize {
+                    if let Some(idx) = phys_field_usage(f, i).and_then(phys_button_index) {
+                        set_button(&mut declared, idx);
+                    }
+                }
+            } else {
+                // Array field: every usage it can report.
+                for u in &f.usages {
+                    if let Some(idx) = phys_button_index(*u) {
+                        set_button(&mut declared, idx);
+                    }
+                }
+                if let (Some((page, lo)), Some((_, hi))) = (f.usage_min, f.usage_max) {
+                    for id in lo..=hi.min(button::TERTIARY) {
+                        if let Some(idx) = phys_button_index((page, id)) {
+                            set_button(&mut declared, idx);
+                        }
+                    }
+                }
+            }
+        }
+        let body_len = desc
+            .report_body_bits(report_id, FieldKind::Input)
+            .div_ceil(8) as usize;
+        Some(Self {
+            report_id,
+            body_len,
+            fields,
+            declared,
+        })
+    }
+
+    /// The map for a device with quirks `quirks`: `Some` only for
+    /// a `HAS_PHYS_BUTTONS` device whose descriptor declares
+    /// pointer buttons. Every other RMI device takes its buttons
+    /// from F$30.
+    pub fn for_quirks(quirks: DeviceQuirks, desc: &ReportDescriptor) -> Option<Self> {
+        if !quirks.contains(DeviceQuirks::HAS_PHYS_BUTTONS) {
+            return None;
+        }
+        Self::from_descriptor(desc)
+    }
+
+    /// Report id of the button report.
+    pub fn report_id(&self) -> u8 {
+        self.report_id
+    }
+
+    /// Which of (left, right, middle) the descriptor declares —
+    /// the keys the evdev node advertises for this device.
+    pub fn declared_buttons(&self) -> PointerButtonState {
+        self.declared
+    }
+
+    /// Decode one raw input report. `None` when the report is not
+    /// this map's button report (other report id) or a field
+    /// cannot be extracted.
+    pub fn decode(&self, report: &[u8]) -> Option<PhysButtonReport> {
+        use narf_hid::descriptor::FieldFlags;
+        use narf_hid::usage::generic_desktop;
+        if report.first() != Some(&self.report_id) {
+            return None;
+        }
+        let body = &report[1..];
+        // Linux `hid_report_raw_event` zero-pads a short report.
+        let mut padded: Vec<u8> = Vec::new();
+        let body = if body.len() < self.body_len {
+            padded.resize(self.body_len, 0);
+            padded[..body.len()].copy_from_slice(body);
+            &padded[..]
+        } else {
+            body
+        };
+        let mut out = PhysButtonReport::default();
+        for f in &self.fields {
+            if f.flags.contains(FieldFlags::VARIABLE) {
+                let values = narf_hid::report::extract(f, body).ok()?;
+                for (i, v) in values.iter().enumerate() {
+                    let Some(usage) = phys_field_usage(f, i) else {
+                        continue;
+                    };
+                    if usage.0 == narf_hid::usage::button::PAGE {
+                        if *v != 0 {
+                            if let Some(idx) = phys_button_index(usage) {
+                                set_button(&mut out.buttons, idx);
+                            }
+                        }
+                        continue;
+                    }
+                    let is_xy = usage == (generic_desktop::PAGE, generic_desktop::X)
+                        || usage == (generic_desktop::PAGE, generic_desktop::Y);
+                    if !is_xy || *v != 0 {
+                        out.needs_reset = true;
+                    }
+                }
+            } else {
+                for usage in narf_hid::report::array_active_usages(f, body).ok()? {
+                    if usage.0 == narf_hid::usage::button::PAGE {
+                        if let Some(idx) = phys_button_index(usage) {
+                            set_button(&mut out.buttons, idx);
+                        }
+                    } else {
+                        out.needs_reset = true;
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
 // ── Async RMI4-over-HID session (I2C-HID bind path) ────────────────
 //
 // The synchronous [`HidRmiTransport`] covers transports whose
@@ -1270,7 +1524,9 @@ impl<'d> HidRmiSession<'d> {
         let mut serviced = probe.source_mask_for(F01_DEVICE_CONTROL);
         serviced |= probe.source_mask_for(F11_2D_TOUCHPAD);
         serviced |= probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
-        serviced |= probe.source_mask_for(F30_GPIO_LED);
+        if !probe.f30_gpio_disabled {
+            serviced |= probe.source_mask_for(F30_GPIO_LED);
+        }
         if serviced == 0 {
             return Ok(());
         }
@@ -1322,6 +1578,9 @@ impl<'d> HidRmiSession<'d> {
 
     /// Async mirror of `crate::rmi4_core::configure_f30`.
     async fn configure_f30(&mut self, probe: &Rmi4DeviceProbe) -> Result<(), TransportError> {
+        if probe.f30_gpio_disabled {
+            return Ok(());
+        }
         let Some(f30) = probe.f30.as_ref() else {
             return Ok(());
         };
@@ -1484,9 +1743,20 @@ impl<'d> HidRmiSession<'d> {
         // probe in `rmi4_core::probe_device`. A failed control
         // read falls back to an empty map (no buttons) rather
         // than guessing from the raw bitmap.
-        let mut f30_gpio_count = if f30.is_some() { 8 } else { 0 };
+        //
+        // A `HAS_PHYS_BUTTONS` device (issue #2781) skips all of
+        // it: Linux sets `gpio_data.disable` (`hid-rmi.c:760`)
+        // and `rmi_f30_probe` returns before touching a register,
+        // so F$30 maps no button and the HID layer reports the
+        // physical buttons instead (`PhysButtonMap`).
+        let f30_gpio_disabled = self.quirks.contains(DeviceQuirks::HAS_PHYS_BUTTONS);
+        let mut f30_gpio_count = if f30.is_some() && !f30_gpio_disabled {
+            8
+        } else {
+            0
+        };
         let mut f30_buttons = F30ButtonMap::default();
-        if let Some(f30e) = &f30 {
+        if let Some(f30e) = f30.as_ref().filter(|_| !f30_gpio_disabled) {
             let mut qbuf = [0u8; 2];
             if self.read_block(f30e.query_addr(), &mut qbuf).await.is_ok() {
                 if let Ok(q) = F30Query::decode(&qbuf) {
@@ -1554,6 +1824,7 @@ impl<'d> HidRmiSession<'d> {
             pdt_properties,
             f30_gpio_count,
             f30_buttons,
+            f30_gpio_disabled,
             f11_sensor,
             f12_sensor,
             interrupt_map,
