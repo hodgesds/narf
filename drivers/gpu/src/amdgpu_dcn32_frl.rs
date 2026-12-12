@@ -43,8 +43,8 @@ use crate::amdgpu_dcn_profile::Profile;
 use crate::amdgpu_dml::Timing;
 use crate::amdgpu_frl_cap::{FrlAudio, FrlCap};
 use crate::amdgpu_navi22_modeset::Error;
-use crate::amdgpu_navi48_modeset::{frl_carries, frl_dsc_link, frl_link, FrlDscStream};
-pub use crate::amdgpu_navi48_modeset::{FrlRate, HdmiCaps};
+use crate::amdgpu_navi48_boot::{frl_carries, frl_dsc_link, frl_link, FrlDscStream};
+pub use crate::amdgpu_navi48_boot::{FrlRate, HdmiCaps};
 
 /// Slices one DCN 3.2 DSC engine takes at most
 /// (`dsc2_validate_stream`, via [`crate::amdgpu_dcn32_dsc`]).
