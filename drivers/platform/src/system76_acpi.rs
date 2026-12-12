@@ -13,7 +13,10 @@ extern crate alloc;
 
 use narf_aml::find_all_devices_by_hid;
 
-pub const SYSTEM76_ACPI_HID: &str = "17761776";
+/// The System76 ACPI HID, shared with the keyboard-backlight `.ko`
+/// (`narf-drivers-platform-system76-kbd`), which owns the
+/// `system76_acpi::kbd_backlight` LED.
+pub use narf_drivers_platform_system76_kbd::defs::SYSTEM76_ACPI_HID;
 
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};

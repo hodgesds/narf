@@ -242,7 +242,8 @@ jobs:
             narf-drivers-usb-ch341 \
             narf-drivers-usb-storage \
             narf-drivers-nvme \
-            narf-drivers-virtio-blk; do
+            narf-drivers-virtio-blk \
+            narf-drivers-platform-system76-kbd; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \
               --package "$pkg" --no-default-features --features module
