@@ -1647,12 +1647,8 @@ fn add_touchpad_tools(caps: &mut DeviceCaps, max_slots: usize) {
 /// bits the I2C-HID PTP caps carry — libinput classifies BUTTONPAD
 /// devices as touchpads). `slots` is the probe's advertised object
 /// count ([`RmiProbe::sensor_slots`], issue #2787) — the caps must
-/// offer one slot per object the pump can track.
-fn rmi_caps(slots: usize) -> DeviceCaps {
-    rmi_caps_with(slots, None)
-}
-
-/// [`rmi_caps`] for a device that may carry HID-layer physical
+/// offer one slot per object the pump can track. `phys` covers a
+/// device that may carry HID-layer physical
 /// buttons. With `phys` (`HAS_PHYS_BUTTONS`, issue #2781) the
 /// node advertises exactly the buttons the descriptor's Mouse /
 /// Pointer collection declares and no `INPUT_PROP_BUTTONPAD`:
@@ -4301,7 +4297,7 @@ pub(crate) mod tests {
         // A 2-slot RMI device declares FINGER + DOUBLETAP only
         // (Linux gates TRIPLETAP/QUADTAP/QUINTTAP on the slot
         // count); a 5-slot device declares all five.
-        let two = rmi_caps(2);
+        let two = rmi_caps_with(2, None);
         if !two.has(EventType::Key, btn::BTN_TOOL_FINGER)
             || !two.has(EventType::Key, btn::BTN_TOOL_DOUBLETAP)
             || two.has(EventType::Key, btn::BTN_TOOL_TRIPLETAP)
@@ -4311,7 +4307,7 @@ pub(crate) mod tests {
         if two.abs_info(abs::ABS_MT_TOOL_TYPE).map(|a| a.max) != Some(mt::MT_TOOL_MAX) {
             return TestResult::Fail("rmi caps must declare ABS_MT_TOOL_TYPE 0..=MT_TOOL_MAX");
         }
-        let five = rmi_caps(5);
+        let five = rmi_caps_with(5, None);
         for code in [
             btn::BTN_TOOL_TRIPLETAP,
             btn::BTN_TOOL_QUADTAP,
