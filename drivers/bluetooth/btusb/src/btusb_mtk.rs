@@ -348,7 +348,24 @@ async fn wmt_sync(io: &impl MtkUsb, op: u8, flag: u8, data: &[u8]) -> Result<u8,
     let deadline = narf_time::Deadline::after_ms(5_500);
     loop {
         let mut raw = [0u8; 64];
-        let len = io.control_in(WMT_REPLY, &mut raw).await?;
+        // A reply poll whose status stage NAKs past the xHCI stage
+        // bound (250 ms, far below Linux's 5000 ms USB_CTRL_GET_TIMEOUT)
+        // is the same "ROM has not answered yet" as an empty reply:
+        // re-issue the idempotent IN poll until this loop's own
+        // deadline instead of failing setup on the first slow stage
+        // (#2406). The command OUT above is not retried — its data
+        // stage may already have executed.
+        let len = match io.control_in(WMT_REPLY, &mut raw).await {
+            Ok(len) => len,
+            Err(MtkError::Transport(BtUsbError::CommandTransfer)) => {
+                if deadline.expired() {
+                    return Err(MtkError::Transport(BtUsbError::EventTimeout));
+                }
+                io.delay_us(500).await;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if len > raw.len() {
             return Err(MtkError::WmtEvent);
         }
@@ -503,7 +520,16 @@ pub(crate) async fn setup_mediatek(
         generation,
         interface,
     };
-    let name = read_identity(&io, product_id).await?;
+    // Name the failing phase: the transport error alone does not say
+    // which setup step timed out (#2406).
+    let name = read_identity(&io, product_id).await.map_err(|error| {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  btusb-mtk: identity phase failed: {error:?}"
+        );
+        error
+    })?;
     let cap = btusb::firmware_cap(&name)
         .or_else(|| {
             if product_id == 0x3604 || name.contains("7925") {
@@ -522,7 +548,16 @@ pub(crate) async fn setup_mediatek(
             MtkError::FirmwareUnavailable
         })?;
     let view = narf_firmware::view_of(&cap).map_err(|_| MtkError::FirmwareUnavailable)?;
-    download_and_enable(&io, view.bytes).await?;
+    download_and_enable(&io, view.bytes)
+        .await
+        .map_err(|error| {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  btusb-mtk: download/enable phase failed: {error:?}"
+            );
+            error
+        })?;
     // WMT status/complete events may also be queued on the ordinary event
     // endpoint. Consume them before the generic HCI Reset conversation.
     btusb::drain_pending_events(xhci, slot_id, event_dci, 50).await;

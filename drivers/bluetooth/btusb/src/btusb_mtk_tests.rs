@@ -12,6 +12,8 @@ struct Replay {
     reads: IrqSafeSpinLock<VecDeque<(UsbRequest, Vec<u8>)>>,
     writes: IrqSafeSpinLock<Vec<(UsbRequest, Vec<u8>)>>,
     delays: IrqSafeSpinLock<Vec<u64>>,
+    /// Leading `control_in` calls that fail as a stage timeout does.
+    read_failures: IrqSafeSpinLock<usize>,
 }
 impl Replay {
     fn new(reads: Vec<(UsbRequest, Vec<u8>)>) -> Self {
@@ -19,6 +21,7 @@ impl Replay {
             reads: IrqSafeSpinLock::new(reads.into()),
             writes: IrqSafeSpinLock::new(Vec::new()),
             delays: IrqSafeSpinLock::new(Vec::new()),
+            read_failures: IrqSafeSpinLock::new(0),
         }
     }
 }
@@ -28,6 +31,13 @@ impl MtkUsb for Replay {
         request: UsbRequest,
         out: &'a mut [u8],
     ) -> Result<usize, MtkError> {
+        {
+            let mut failures = self.read_failures.lock();
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(MtkError::Transport(BtUsbError::CommandTransfer));
+            }
+        }
         let (expected, bytes) = self.reads.lock().pop_front().ok_or(MtkError::WmtEvent)?;
         if request != expected || bytes.len() > out.len() {
             return Err(MtkError::WmtEvent);
@@ -203,4 +213,24 @@ fn smoke_mtk_usb_patch_progress_has_bounded_attempts() -> TestResult {
 kernel_test_in!(
     "drivers/usb/btusb/mediatek",
     smoke_mtk_usb_patch_progress_has_bounded_attempts
+);
+
+/// #2406: a WMT reply poll whose status stage outlasts the xHCI
+/// stage bound is retried until the WMT deadline, like an empty
+/// reply, instead of failing setup on the first slow stage.
+fn smoke_mtk_usb_wmt_reply_poll_retries_stage_timeout() -> TestResult {
+    let io = Replay::new(vec![response(1, 2), response(6, 0)]);
+    *io.read_failures.lock() = 2;
+    if narf_scheduler::block_on_spin(download_and_enable(&io, &image())).is_err()
+        || !io.reads.lock().is_empty()
+        || io.delays.lock().as_slice() != [500, 500]
+        || io.writes.lock().len() != 3
+    {
+        return TestResult::Fail("slow WMT reply stage failed setup instead of re-polling");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/btusb/mediatek",
+    smoke_mtk_usb_wmt_reply_poll_retries_stage_timeout
 );
