@@ -1920,55 +1920,73 @@ pub fn drain_over_watermark() {
         return;
     }
     let mut still_over = false;
-    for (c, class) in CLASSES.iter().enumerate() {
-        let bpf = blocks_per_frame(c);
-        let high = SLAB_RETAIN_FRAMES_HIGH.saturating_mul(bpf);
-        let low = SLAB_RETAIN_FRAMES_LOW.saturating_mul(bpf);
-        let keep = min_empty_frames(c);
-        // Shed this class in `reclaim_class_frames`-sized batches, capped at
-        // `SLAB_DRAIN_FRAMES_PER_TICK` so one tick can't monopolise the
-        // executor; if the budget runs out with work left, re-arm so the next
-        // tick continues. Tracked empty frames above `keep` are always
-        // released (each batch is O(frames) — the tracked list hands them over
-        // without a search). The free-block watermark only adds a scan of
-        // legacy frames; a zero-progress batch ends this class's visit and
-        // waits for the next dealloc spill to re-flag it.
-        let mut shed = 0usize;
-        loop {
-            let (empty, legacy) = empty_and_legacy(c);
-            let excess = empty.saturating_sub(keep);
-            let cf = class.central_free.load(Ordering::Relaxed);
-            let legacy_want = if legacy != 0 && cf > high {
-                cf.saturating_sub(low) / bpf
-            } else {
-                0
-            };
-            let want = excess.max(legacy_want);
-            if want == 0 {
-                break;
-            }
-            let target = want
-                .min(SLAB_RECLAIM_BATCH_FRAMES)
-                .min(SLAB_DRAIN_FRAMES_PER_TICK - shed);
-            if target == 0 {
-                still_over = true;
-                break;
-            }
-            // Keep the class's `min_partial` cache unless a legacy scan is
-            // what is wanted; the keep bound is re-checked under the class
-            // lock, since another CPU may be draining this class too.
-            let keep_now = if legacy_want > excess { 0 } else { keep };
-            // SAFETY: `c < N_CLASSES`; the central list holds only class `c`'s
-            // blocks. Called from the sleepable maintenance context per the doc.
-            let freed = unsafe { reclaim_class_frames_keeping(c, target, keep_now) };
-            shed += freed;
-            if freed == 0 {
-                break;
-            }
-        }
+    for c in 0..N_CLASSES {
+        still_over |= drain_class_over_watermark(c);
     }
     if still_over {
         SLAB_WANTS_DRAIN.store(true, Ordering::Relaxed);
+    }
+}
+
+/// One size class's share of a [`drain_over_watermark`] visit: release its
+/// tracked empty frames beyond [`min_empty_frames`], and scan legacy FIFO
+/// frames once it parks more than `SLAB_RETAIN_FRAMES_HIGH` frames of free
+/// blocks. Returns true when the per-visit budget
+/// (`SLAB_DRAIN_FRAMES_PER_TICK`) ran out with work left.
+///
+/// Not gated on `SLAB_WANTS_DRAIN`: the flag is consumed by whichever CPU's
+/// maintenance tick swaps it first, so a caller that must know the class has
+/// been drained (the retention smoke) runs this directly instead of hoping
+/// its own `drain_over_watermark` call won the flag.
+///
+/// Same context contract as [`drain_over_watermark`]: sleepable, lock-free,
+/// never from inside an allocator call (it calls the buddy).
+fn drain_class_over_watermark(c: usize) -> bool {
+    let class = &CLASSES[c];
+    let bpf = blocks_per_frame(c);
+    let high = SLAB_RETAIN_FRAMES_HIGH.saturating_mul(bpf);
+    let low = SLAB_RETAIN_FRAMES_LOW.saturating_mul(bpf);
+    let keep = min_empty_frames(c);
+    // Shed this class in `reclaim_class_frames`-sized batches, capped at
+    // `SLAB_DRAIN_FRAMES_PER_TICK` so one tick can't monopolise the
+    // executor; if the budget runs out with work left, report it so the
+    // caller re-arms and the next tick continues. Tracked empty frames above
+    // `keep` are always released (each batch is O(frames) — the tracked list
+    // hands them over without a search). The free-block watermark only adds
+    // a scan of legacy frames; a zero-progress batch ends this class's visit
+    // and waits for the next dealloc spill to re-flag it.
+    let mut shed = 0usize;
+    loop {
+        let (empty, legacy) = empty_and_legacy(c);
+        let excess = empty.saturating_sub(keep);
+        let cf = class.central_free.load(Ordering::Relaxed);
+        let legacy_want = if legacy != 0 && cf > high {
+            cf.saturating_sub(low) / bpf
+        } else {
+            0
+        };
+        let want = excess.max(legacy_want);
+        if want == 0 {
+            return false;
+        }
+        let target = want
+            .min(SLAB_RECLAIM_BATCH_FRAMES)
+            .min(SLAB_DRAIN_FRAMES_PER_TICK - shed);
+        if target == 0 {
+            return true;
+        }
+        // Keep the class's `min_partial` cache unless a legacy scan is
+        // what is wanted; the keep bound is re-checked under the class
+        // lock, since another CPU may be draining this class too.
+        let keep_now = if legacy_want > excess { 0 } else { keep };
+        // SAFETY: `CLASSES[c]` indexed above, so `c < N_CLASSES`; the central
+        // list holds only class `c`'s blocks. Called from the sleepable
+        // maintenance context per the doc.
+        let freed = unsafe { reclaim_class_frames_keeping(c, target, keep_now) };
+        shed += freed;
+        if freed == 0 {
+            return false;
+        }
     }
 }
 
