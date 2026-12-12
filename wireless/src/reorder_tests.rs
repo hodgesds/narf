@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 fn smoke_reorder_rejects_invalid_window_timeout_and_non12bit_sequence() -> TestResult {
-    for window in [0, 65, 255] {
+    for window in [0, 1025, 4095] {
         if !matches!(Reorder::<u16>::new(window, 100), Err(Error::Window)) {
             return TestResult::Fail("invalid RX BA window allocated an owner");
         }
@@ -60,21 +60,23 @@ kernel_test_in!(
 );
 
 fn smoke_reorder_all_windows_bound_full_reverse_burst_without_stack_arrays() -> TestResult {
-    for window in 1..=64 {
+    // Every HT window, plus the HE/EHT widths and their neighbours:
+    // 256 and 1024 are the mac80211 HE/EHT maxima (#2997).
+    for window in (1..=64).chain([65, 255, 256, 511, 512, 1023, 1024]) {
         let mut r = Reorder::new(window, 1000).unwrap();
         if r.window() != window || r.push(100, 0, 100).unwrap() != [100] {
             return TestResult::Fail("reorder window/first-native sequence binding");
         }
         let mut released = Vec::new();
-        for sequence in (101..=100 + u16::from(window)).rev() {
+        for sequence in (101..=100 + window).rev() {
             released.extend(r.push(sequence, 1, sequence).unwrap());
             if r.buffered() > usize::from(window) {
                 return TestResult::Fail("reorder storage exceeded negotiated window");
             }
         }
-        if released != (101..=100 + u16::from(window)).collect::<Vec<_>>()
+        if released != (101..=100 + window).collect::<Vec<_>>()
             || r.buffered() != 0
-            || r.head() != Some(101 + u16::from(window))
+            || r.head() != Some(101 + window)
         {
             return TestResult::Fail("reverse native burst did not release one ordered window");
         }

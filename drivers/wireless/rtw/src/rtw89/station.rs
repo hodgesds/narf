@@ -1957,7 +1957,7 @@ impl State {
                         .await;
                     if result.is_ok() {
                         let mut reorder = narf_wireless::reorder::Reorder::new(
-                            buf as u8,
+                            buf,
                             super::block_ack::REORDER_TIMEOUT_NS,
                         )
                         .map_err(|_| Error::State)?;
