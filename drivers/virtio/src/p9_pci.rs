@@ -339,7 +339,7 @@ impl VirtioP9Pci {
         }
         let mut g = self.requestq.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head);
+            q.free_chain(head as u32);
         }
         Ok(out)
     }

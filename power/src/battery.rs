@@ -53,10 +53,16 @@
 //!   can no longer disagree about which method a battery has.
 //!   (Refs #2725; the old hard cutover — "No `_BIF` fallback" —
 //!   is gone.)
-//! - **EC degrades gracefully.** Some platforms put battery telemetry
-//!   in EC space; if the sibling `narf_aml::ec` module isn't ready,
-//!   `status()` may surface `MethodMissing` until the EC opregion
-//!   is wired in. Tests don't depend on the live EC.
+//! - **EC timeouts are their own error.** Some platforms put battery
+//!   telemetry in EC space. A `_BST` / `_BIX` / `_BIF` / `_STA` / `_BTP`
+//!   whose EC transaction times out fails with `Timeout` — distinct
+//!   from a missing method (`MethodMissing`), a broken one
+//!   (`EvalFailed`), a malformed return (`NotAPackage` /
+//!   `PackageTooShort` / `InvalidField`) and an empty slot
+//!   (`NotPresent`) — and only `Timeout` is transient: callers keep
+//!   their last good reading across it, as Linux's
+//!   `acpi_battery_update` keeps the old state (Refs #2745). Tests
+//!   don't depend on the live EC.
 //!
 //! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
 //! drivers/acpi/battery.c::{acpi_battery_get_info,acpi_battery_get_state,
@@ -320,6 +326,40 @@ pub enum BatteryError {
     EvalFailed,
     /// A mandatory integer has the wrong type or an unsupported unit.
     InvalidField,
+    /// The evaluation aborted because an OpRegion access timed out —
+    /// in practice an EC transaction ([`AmlError::Timeout`], ACPICA
+    /// `AE_TIME`). Unlike every other error here this one is
+    /// transient: the method and the battery are fine and the next
+    /// read may succeed, so callers keep their last good reading
+    /// (Linux `acpi_battery_update` returns the error and keeps the
+    /// old state, drivers/acpi/battery.c). See [`Self::is_transient`].
+    Timeout,
+    /// `_STA` reports no battery installed in the slot (bit 4 clear):
+    /// there is nothing to read, as opposed to a method that is
+    /// missing or broken.
+    NotPresent,
+}
+
+impl BatteryError {
+    /// Whether a later read may succeed with nothing else changing —
+    /// only an AML timeout. A caller holding a previous good reading
+    /// keeps it across a transient error and drops it on any other
+    /// (missing method, malformed return, battery removed).
+    pub const fn is_transient(self) -> bool {
+        matches!(self, Self::Timeout)
+    }
+
+    /// Classify a failed AML evaluation of a battery method: absent
+    /// (`MethodMissing`), timed out (`Timeout`), or present but
+    /// broken (`EvalFailed`). Malformed returns are classified by the
+    /// decoders instead.
+    pub fn from_aml(error: AmlError) -> Self {
+        match error {
+            AmlError::MethodNotFound => Self::MethodMissing,
+            AmlError::Timeout => Self::Timeout,
+            _ => Self::EvalFailed,
+        }
+    }
 }
 
 /// Which ACPI method supplied a [`BatteryInfo`].
@@ -340,18 +380,16 @@ pub enum BatteryInfoSource {
 impl BatteryDevice {
     /// Evaluate one info method (`._BIX` or `._BIF`) and return its
     /// raw package value. A missing method maps to
-    /// `MethodMissing`; any other evaluation failure maps to
-    /// `EvalFailed` so the two stay distinguishable.
+    /// `MethodMissing`, an EC timeout to `Timeout`, and any other
+    /// evaluation failure to `EvalFailed`, so the three stay
+    /// distinguishable (see [`BatteryError::from_aml`]).
     fn eval_info_method(&self, method: &str) -> Result<Value, BatteryError> {
         let mut path = self.path.clone();
         path.push_str(method);
         // The method must return a Package: a void method fails
         // closed with `NoReturnValue` instead of reading as a
         // fabricated zero (then a bogus decode).
-        evaluate_method_value(&path, &[]).map_err(|e| match e {
-            AmlError::MethodNotFound => BatteryError::MethodMissing,
-            _ => BatteryError::EvalFailed,
-        })
+        evaluate_method_value(&path, &[]).map_err(BatteryError::from_aml)
     }
 
     /// Try `_BIX` only (no fallback). `Ok` on a well-formed
@@ -395,11 +433,15 @@ impl BatteryDevice {
     }
 
     /// ACPI battery presence is `_STA` bit 4, distinct from device presence
-    /// (bit 0). An evaluation error must not fabricate an installed battery.
+    /// (bit 0). An evaluation error must not fabricate an installed battery;
+    /// a timed-out `_STA` is `Timeout`, every other failure `EvalFailed`.
     pub fn present(&self) -> Result<bool, BatteryError> {
         narf_aml::device_status(&self.path)
             .map(|status| status & 0x10 != 0)
-            .map_err(|_| BatteryError::EvalFailed)
+            .map_err(|error| match error {
+                AmlError::Timeout => BatteryError::Timeout,
+                _ => BatteryError::EvalFailed,
+            })
     }
 
     /// Evaluate `<path>._BST` and decode the 4-tuple.
@@ -408,10 +450,7 @@ impl BatteryDevice {
         method.push_str("._BST");
         // `_BST` must return a 4-tuple: a void method fails closed
         // instead of reading as a fabricated zero (dead battery).
-        let v = evaluate_method_value(&method, &[]).map_err(|error| match error {
-            AmlError::MethodNotFound => BatteryError::MethodMissing,
-            _ => BatteryError::EvalFailed,
-        })?;
+        let v = evaluate_method_value(&method, &[]).map_err(BatteryError::from_aml)?;
         decode_bst(&v)
     }
 
@@ -422,13 +461,14 @@ impl BatteryDevice {
     /// trip point. The argument is in the same unit as `_BST.remaining_capacity`
     /// (mAh or mWh depending on `_BIX.power_unit`). Returns `MethodMissing`
     /// on firmware that doesn't implement `_BTP` (desktops; some embedded
-    /// platforms).
+    /// platforms), `Timeout` when the EC write timed out, and `EvalFailed`
+    /// when the method exists but failed.
     pub fn set_trip(&self, capacity: u64) -> Result<(), BatteryError> {
         let mut method = self.path.clone();
         method.push_str("._BTP");
         evaluate_method(&method, &[Value::Integer(capacity)])
             .map(|_| ())
-            .map_err(|_| BatteryError::MethodMissing)
+            .map_err(BatteryError::from_aml)
     }
 }
 
@@ -450,7 +490,11 @@ pub fn enumerate() -> Vec<BatteryDevice> {
 /// other than `MethodMissing`) is the diagnostic that wins — the
 /// firmware *has* a `_BIX` and it is unusable; a missing `_BIX`
 /// defers to the `_BIF` error instead, so a broken `_BIF` on a
-/// `_BIF`-only firmware is not hidden behind `MethodMissing`.
+/// `_BIF`-only firmware is not hidden behind `MethodMissing`. A
+/// timed-out `_BIF` is reported as such even behind a broken `_BIX`:
+/// the fallback read may succeed next time, so the failure is
+/// transient (#2745). A timed-out `_BIX` still falls back to `_BIF`,
+/// as Linux falls back on any `_BIX` evaluation failure.
 fn resolve_info(
     bix: Result<BatteryInfo, BatteryError>,
     bif: impl FnOnce() -> Result<BatteryInfo, BatteryError>,
@@ -459,11 +503,13 @@ fn resolve_info(
         Ok(info) => Ok((info, BatteryInfoSource::Bix)),
         Err(bix_err) => match bif() {
             Ok(info) => Ok((info, BatteryInfoSource::Bif)),
-            Err(bif_err) => Err(if bix_err == BatteryError::MethodMissing {
-                bif_err
-            } else {
-                bix_err
-            }),
+            Err(bif_err) => Err(
+                if bix_err == BatteryError::MethodMissing || bif_err.is_transient() {
+                    bif_err
+                } else {
+                    bix_err
+                },
+            ),
         },
     }
 }
@@ -1084,6 +1130,79 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/battery", smoke_battery_info_fallback_selection);
+
+    /// #2745: every AML failure used to read as `MethodMissing` (or
+    /// `None`), so an EC timeout looked like a missing method. The
+    /// taxonomy keeps missing, timed out, broken and absent apart, and
+    /// only a timeout is transient.
+    fn smoke_battery_error_taxonomy_keeps_timeout_distinct() -> TestResult {
+        if BatteryError::from_aml(AmlError::MethodNotFound) != BatteryError::MethodMissing
+            || BatteryError::from_aml(AmlError::Timeout) != BatteryError::Timeout
+            || BatteryError::from_aml(AmlError::FieldAccess) != BatteryError::EvalFailed
+            || BatteryError::from_aml(AmlError::NoReturnValue) != BatteryError::EvalFailed
+        {
+            return TestResult::Fail("battery AML error collapsed into the wrong class");
+        }
+        for error in [
+            BatteryError::NotAPackage,
+            BatteryError::PackageTooShort,
+            BatteryError::MethodMissing,
+            BatteryError::EvalFailed,
+            BatteryError::InvalidField,
+            BatteryError::NotPresent,
+        ] {
+            if error.is_transient() {
+                return TestResult::Fail("a permanent battery error read as transient");
+            }
+        }
+        if !BatteryError::Timeout.is_transient() {
+            return TestResult::Fail("an EC timeout must be transient");
+        }
+        let bif = || {
+            decode_bif(&Value::Package(vec![
+                Value::Integer(1),
+                Value::Integer(4_000),
+                Value::Integer(3_800),
+                Value::Integer(1),
+                Value::Integer(11_100),
+                Value::Integer(400),
+                Value::Integer(200),
+                Value::Integer(10),
+                Value::Integer(10),
+                Value::String("M".to_string()),
+                Value::String("S".to_string()),
+                Value::String("LION".to_string()),
+                Value::String("OEM".to_string()),
+            ]))
+        };
+        // A timed-out _BIX still falls back to _BIF, as Linux does.
+        match resolve_info(Err(BatteryError::Timeout), bif) {
+            Ok((_, BatteryInfoSource::Bif)) => {}
+            _ => return TestResult::Fail("timed-out _BIX did not fall back to _BIF"),
+        }
+        // A timeout is never masked: not by a missing _BIF, not by a
+        // broken _BIX.
+        if resolve_info(Err(BatteryError::Timeout), || {
+            Err(BatteryError::MethodMissing)
+        })
+        .err()
+            != Some(BatteryError::Timeout)
+            || resolve_info(Err(BatteryError::EvalFailed), || Err(BatteryError::Timeout)).err()
+                != Some(BatteryError::Timeout)
+            || resolve_info(Err(BatteryError::MethodMissing), || {
+                Err(BatteryError::Timeout)
+            })
+            .err()
+                != Some(BatteryError::Timeout)
+        {
+            return TestResult::Fail("an info-path EC timeout was reported as a permanent error");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/battery",
+        smoke_battery_error_taxonomy_keeps_timeout_distinct
+    );
 
     fn smoke_battery_decode_rejects_short_pkg() -> TestResult {
         let pkg = Value::Package(vec![Value::Integer(0), Value::Integer(0)]);

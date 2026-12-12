@@ -838,7 +838,7 @@ impl VirtioSoundPci {
         }
         let mut g = self.control_q.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head);
+            q.free_chain(head as u32);
         }
         Ok(status)
     }
@@ -1121,7 +1121,7 @@ impl VirtioSoundPci {
         };
         let mut g = self.control_q.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head);
+            q.free_chain(head as u32);
         }
         if status != VIRTIO_SND_S_OK {
             return Err(VirtioPciError::DeviceRejectedFeatures);
@@ -1194,7 +1194,7 @@ impl VirtioSoundPci {
             let Some(q) = g.as_mut() else {
                 continue;
             };
-            q.free_chain(id as u16);
+            q.free_chain(id);
             let desc = VirtqDesc {
                 addr: event_phys + slot as u64 * 8,
                 len: 8,
@@ -1370,7 +1370,7 @@ impl VirtioSoundPci {
         };
         let mut g = self.tx_q.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head);
+            q.free_chain(head as u32);
         }
         if status != VIRTIO_SND_S_OK {
             return Err(VirtioPciError::DeviceRejectedFeatures);

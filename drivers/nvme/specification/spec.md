@@ -346,10 +346,11 @@ multipath / fabrics (defer).
   was bypassed, not completed — the data path runs on immutable
   `IoPath` snapshots published by the gate holder instead. Bring-up enables Async Event
   Configuration (SMART/health + namespace-attribute-changed, FID
-  0x0B) and posts 3 AERs (§5.2 recommends ≥4; the depth-8 admin
-  queue could host 7 — see §8.4 — but QEMU accepts only 3 before
-  returning "Cmd Limit Exceeded" on the 4th, so 3 is the posted
-  count — see §10). The admin
+  0x0B) and posts the controller's own AER limit, AERL + 1
+  (Identify Controller byte 259), clamped to the depth-8 admin
+  queue's cap of 7 — ≥4 on any controller at the recommended
+  AERL ≥ 3 (§5.2; see §8.4). QEMU's emulated controller (1b36:0010)
+  keeps 3, the count its smokes are written against. The admin
   submit path is CID-aware: a stray AER completion at the CQ head
   is stashed (`Queue::stray_aer`) for `drain_aer_events`, never
   mistaken for the awaited command's CQE. A Stage::Late supervisor
@@ -571,6 +572,20 @@ arithmetic changes; the AER smoke asserts the queue holds 4 AERs at
 once. The I/O queue depth stays 4 — only the admin queue needs the
 AER headroom.
 
+**Posted count.** Bring-up posts `aer_post_count(vendor, device,
+AERL)` = min(AERL + 1, `AER_POST_COUNT`), where `AER_POST_COUNT` =
+`depth - 1` = 7 and AERL is Identify Controller byte 259 (0's based):
+exactly the controller's limit, so no AER completes with
+"Asynchronous Event Request Limit Exceeded", and ≥4 whenever
+AERL ≥ 3. QEMU's emulated controller (1b36:0010) is quirked to
+`QEMU_AER_POST_COUNT` = 3 so the QEMU smokes stay deterministic.
+`post_aer_commands` caps the AERs *owed* — CIDs tracked in
+`aer_cids` plus completions stashed in `stray_aer`, which the drain
+reposts — at `depth - 1`, not each call's count, so a later post on
+top of a full bring-up can neither fill the admin queue nor overflow
+either table (both sized `depth - 1`). The drain's per-pass bound of
+`depth - 1` therefore covers every AER owed.
+
 ## 9. ABI versioning
 
 `narf-drivers-nvme` exports its `Controller` type opaquely
@@ -583,14 +598,10 @@ NVMe-specific public API beyond that.
 
 ## 10. Open questions
 
-- **AER posted count vs §5.2 floor (#928 remainder).** Bring-up
-  posts 3 AERs (`AER_POST_COUNT`); NVMe Base Spec 2.0c §5.2
-  recommends ≥4 outstanding. The admin-depth half is resolved:
-  #1618 raised `ADMIN_Q_DEPTH` to 8 (§8.4), so the queue could
-  host 7. The count stays 3 because QEMU reports AERL=0 yet
-  accepts only 3 and returns "Cmd Limit Exceeded" on the 4th;
-  raising the posted count toward `depth - 1` is a follow-up for
-  silicon that accepts more.
+- **AER posted count vs §5.2 floor (#928 remainder) — resolved,
+  see §8.4 (#1618).** Bring-up posts AERL + 1 clamped to
+  `depth - 1` = 7 (≥4 at the recommended AERL ≥ 3); only QEMU's
+  emulated controller keeps 3.
 - **Concurrent async I/O (#928 remainder) — delivered, see §10.1.**
   The per-queue CID waiter table is the per-tag `CmdSlot` + waker
   (`imp/mq.rs`), `BlockDevice::submit` already routes through the

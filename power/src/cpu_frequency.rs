@@ -4,68 +4,56 @@
 
 //! Read-only CPU frequency telemetry for `/proc/cpuinfo`.
 //!
-//! Like Linux `arch/x86/kernel/cpu/aperfmperf.c`, report the CPU reference
-//! clock times delta APERF / delta MPERF: busy frequency, excluding
-//! idle time. Governor requests and the invariant TSC alone are not current
-//! CPU frequency. Pinned workers sample MSRs; proc readers only copy a cache.
+//! Like Linux `arch_freq_get_on_cpu` (`arch/x86/kernel/cpu/aperfmperf.c`),
+//! report the CPU reference clock times delta APERF / delta MPERF over the
+//! CPU's last scheduler tick: busy frequency, excluding idle time. Each CPU
+//! reads its own counters in its tick ([`crate::freq_invariance`]), so every
+//! figure covers about a millisecond of that CPU's busy time, and the threads
+//! of one core report the frequency they share over windows that differ by
+//! at most a tick, not over 100 ms windows each in a phase of its own.
+//! Governor requests and the invariant TSC alone are not current CPU
+//! frequency. Proc readers only copy the counts of the last tick.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use narf_arch::x86_64::{cpuid::cpuid, msr::rdmsr_or_gp, tsc};
-use narf_lib::sync::{without_interrupts, IrqSafeSpinLock};
+use narf_arch::x86_64::{cpuid::cpuid, tsc};
+use narf_lib::sync::without_interrupts;
 
-const MSR_MPERF: u32 = 0xe7;
-const MSR_APERF: u32 = 0xe8;
-const SAMPLE_MS: u64 = 100;
-const MAX_SAMPLE_AGE_MS: u64 = 500;
+use crate::freq_invariance::TickSample;
+
+/// `MAX_SAMPLE_AGE`: `HZ / 50` jiffies, 20 ms. An older sample means that the
+/// CPU's tick stopped (idle) or that its counters could not be read.
+const MAX_SAMPLE_AGE_MS: u64 = 1000 / 50;
 static STARTED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Copy, Debug)]
-struct Counters {
-    aperf: u64,
-    mperf: u64,
-    at: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Sample {
-    khz: u64,
-    at: u64,
-}
-
-static SAMPLES: [IrqSafeSpinLock<Option<Sample>>; narf_lib::percpu::MAX_CPUS] =
-    [const { IrqSafeSpinLock::new(None) }; narf_lib::percpu::MAX_CPUS];
-
-/// Latest measured busy frequency in kHz; unavailable before two samples,
-/// after a counter reset/read failure, or after 500 ms without an update.
-/// No MSR, remote call, allocation or wait occurs in the reader.
+/// Busy frequency in kHz over the last tick of `cpu`; unavailable before its
+/// second tick, after a counter reset/read failure, or while its tick is
+/// stopped (no tick in the last 20 ms). No MSR, remote call, allocation or
+/// wait occurs in the reader.
 pub fn current_khz(cpu: u32) -> Option<u64> {
     if !narf_lib::smp::is_online(cpu) {
         return None;
     }
-    let sample = *SAMPLES.get(cpu as usize)?.lock();
-    fresh_khz(sample, narf_time::now_cycles(), tsc::frequency_hz())
+    let sample = crate::freq_invariance::last_tick(cpu as usize);
+    let sample = fresh(sample, narf_time::now_cycles(), tsc::frequency_hz())?;
+    measured_khz(sample, reference_khz()?)
 }
 
-fn fresh_khz(sample: Option<Sample>, now: u64, clock_hz: u64) -> Option<u64> {
+/// The sample, if it was taken within [`MAX_SAMPLE_AGE_MS`] of `now`. The
+/// TSCs of two CPUs may differ by a little, so a sample a little ahead of
+/// `now` is as good.
+fn fresh(sample: Option<TickSample>, now: u64, clock_hz: u64) -> Option<TickSample> {
     let sample = sample?;
-    let age = now.checked_sub(sample.at)?;
     let max_age = clock_hz.checked_mul(MAX_SAMPLE_AGE_MS)? / 1000;
-    (clock_hz != 0 && age <= max_age).then_some(sample.khz)
+    (clock_hz != 0 && now.abs_diff(sample.at) <= max_age).then_some(sample)
 }
 
-fn measured_khz(previous: Counters, current: Counters, reference_hz: u64) -> Option<Sample> {
-    // A wrap/reset must reseed instead of looking like a huge boost. A real
-    // 64-bit counter wrap takes many decades at normal CPU clock rates.
-    let aperf = current.aperf.checked_sub(previous.aperf)?;
-    let mperf = current.mperf.checked_sub(previous.mperf)?;
-    if reference_hz == 0 || aperf == 0 || mperf == 0 || current.at <= previous.at {
+/// `cpu_khz * acnt / mcnt`.
+fn measured_khz(sample: TickSample, reference_khz: u64) -> Option<u64> {
+    if reference_khz == 0 || sample.aperf == 0 || sample.mperf == 0 {
         return None;
     }
-    let khz = u64::try_from((reference_hz as u128 * aperf as u128) / mperf as u128 / 1000).ok()?;
-    (khz != 0).then_some(Sample {
-        khz,
-        at: current.at,
-    })
+    let khz = u128::from(reference_khz) * u128::from(sample.aperf) / u128::from(sample.mperf);
+    u64::try_from(khz).ok().filter(|&khz| khz != 0)
 }
 
 fn supported() -> bool {
@@ -101,8 +89,8 @@ static REFERENCE_KHZ_COMPUTED: AtomicBool = AtomicBool::new(false);
 /// Cached reference frequency in kHz (CPUID 0x16 base / AMD P0 /
 /// invariant-TSC fallback) — the nominal anchor for the Linux
 /// `cppc_perf_to_khz` conversion. `None` when no reference is
-/// available. Safe to call from initcall context; the underlying
-/// probe is the same one the telemetry workers use.
+/// available. Safe to call from initcall context; it is also the
+/// `cpu_khz` that `/proc/cpuinfo` scales tick counts by.
 pub fn reference_khz() -> Option<u64> {
     if REFERENCE_KHZ_COMPUTED.load(Ordering::Acquire) {
         let khz = REFERENCE_KHZ.load(Ordering::Acquire);
@@ -130,53 +118,13 @@ pub fn __reset_reference_khz_for_test() {
     REFERENCE_KHZ_COMPUTED.store(false, Ordering::Release);
 }
 
-fn read_counters(cpu: usize) -> Option<Counters> {
-    // Keep the GP-recovery probe and both CPU-local counter reads together.
-    // This region is bounded and does not hold a cache lock or await.
-    without_interrupts(|| {
-        if narf_lib::percpu::current_cpu() != cpu {
-            return None;
-        }
-        Some(Counters {
-            aperf: rdmsr_or_gp(MSR_APERF).ok()?,
-            mperf: rdmsr_or_gp(MSR_MPERF).ok()?,
-            at: narf_time::now_cycles(),
-        })
-    })
-}
-
-async fn worker(cpu: usize) {
+// The per-CPU fields of `/proc/cpuinfo` come from CPUID on that CPU.
+async fn record_cpu_info() {
     narf_filesystem::procfs::record_current_cpu_info();
-    if !supported() {
-        return;
-    }
-    let Some(reference_hz) = reference_hz() else {
-        return;
-    };
-    let Some(mut previous) = read_counters(cpu) else {
-        return;
-    };
-    loop {
-        // Deferrable: Linux samples APERF/MPERF from the tick of a CPU that
-        // runs (`arch_scale_freq_tick`), never waking an idle one for it.
-        let expires = narf_time::timer::jiffies() + narf_time::timer::msecs_to_jiffies(SAMPLE_MS);
-        narf_time::sleep_until_jiffies(expires, narf_time::timer::TIMER_DEFERRABLE).await;
-        if !narf_lib::smp::is_online(cpu as u32) {
-            *SAMPLES[cpu].lock() = None;
-            return;
-        }
-        let Some(current) = read_counters(cpu) else {
-            *SAMPLES[cpu].lock() = None;
-            return;
-        };
-        let sample = measured_khz(previous, current, reference_hz);
-        previous = current;
-        *SAMPLES[cpu].lock() = sample;
-    }
 }
 
 // Register once on the BSP, so creating the shared CPU hierarchy cannot
-// race another telemetry worker. The read itself is local cache access.
+// race another CPU. The read itself is local cache access.
 fn install_sysfs_reader(
     cpu_dir: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>,
     cpu: u32,
@@ -189,14 +137,17 @@ fn install_sysfs_reader(
     });
 }
 
-/// Install the proc reader and start read-only telemetry independently of
-/// whether a writable HWP/CPPC governor backend was admitted.
+/// Install the proc reader independently of whether a writable HWP/CPPC
+/// governor backend was admitted. The counts it reads are taken in every
+/// CPU's tick once [`crate::freq_invariance::install`] ran.
 pub fn start() {
     narf_filesystem::procfs::install_cpu_frequency_hook(current_khz);
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
     narf_filesystem::procfs::record_current_cpu_info();
+    // Probe the reference once here, so that readers only copy the cache.
+    let _ = reference_khz();
     let cpu_dir = supported().then(|| {
         use narf_filesystem::sysfs::{get_or_create_child, get_root};
         let devices = get_or_create_child(&get_root(), "devices");
@@ -213,7 +164,7 @@ pub fn start() {
         let mut spec = narf_scheduler::TaskSpec::unthrottled();
         spec.affinity =
             narf_scheduler::Affinity::pinned(narf_scheduler::affinity::CpuId(cpu as u32));
-        narf_scheduler::spawn_with_spec(worker(cpu), spec);
+        narf_scheduler::spawn_with_spec(record_cpu_info(), spec);
     }
 }
 
@@ -248,24 +199,16 @@ mod tests {
     );
 
     fn smoke_frequency_uses_busy_counter_deltas() -> TestResult {
-        let previous = Counters {
-            aperf: 100,
-            mperf: 200,
-            at: 1,
-        };
-        // A 4.7 GHz reference with boost at 120%, then a slower 50% sample.
-        // Elapsed wall time differs; idle time must not dilute busy MHz.
+        // A 4.7 GHz reference with boost at 120%, then a slower 50% tick.
+        // When the tick was does not matter; idle time must not dilute busy
+        // MHz.
         for (aperf, mperf, at, expected) in [
             (1200, 1000, 10, 5_640_000),
             (500, 1000, 1_000_000, 2_350_000),
             (1000, 1000, 20, 4_700_000),
         ] {
-            let current = Counters {
-                aperf: 100 + aperf,
-                mperf: 200 + mperf,
-                at,
-            };
-            if measured_khz(previous, current, 4_700_000_000).map(|s| s.khz) != Some(expected) {
+            let sample = TickSample { aperf, mperf, at };
+            if measured_khz(sample, 4_700_000) != Some(expected) {
                 return TestResult::Fail(
                     "frequency used totals, wall time or requested performance",
                 );
@@ -276,59 +219,34 @@ mod tests {
     kernel_test_in!("power/frequency", smoke_frequency_uses_busy_counter_deltas);
 
     fn smoke_frequency_rejects_invalid_and_stale_samples() -> TestResult {
-        let previous = Counters {
-            aperf: 100,
-            mperf: 200,
-            at: 10,
-        };
-        for current in [
-            Counters {
-                aperf: 100,
-                mperf: 300,
+        for (aperf, mperf) in [(0, 100), (100, 0), (u64::MAX, 1), (1, 4_700_001)] {
+            let sample = TickSample {
+                aperf,
+                mperf,
                 at: 20,
-            },
-            Counters {
-                aperf: 200,
-                mperf: 200,
-                at: 20,
-            },
-            Counters {
-                aperf: 99,
-                mperf: 300,
-                at: 20,
-            },
-            Counters {
-                aperf: 200,
-                mperf: 199,
-                at: 20,
-            },
-            Counters {
-                aperf: 200,
-                mperf: 300,
-                at: 10,
-            },
-        ] {
-            if measured_khz(previous, current, 4_700_000_000).is_some() {
+            };
+            if measured_khz(sample, 4_700_000).is_some() {
                 return TestResult::Fail("invalid frequency sample accepted");
             }
         }
-        let current = Counters {
+        let sample = TickSample {
             aperf: 200,
             mperf: 300,
-            at: 20,
+            at: 100,
         };
-        if measured_khz(previous, current, 0).is_some() {
+        if measured_khz(sample, 0).is_some() {
             return TestResult::Fail("uncalibrated reference reported a frequency");
         }
-        let sample = Some(Sample {
-            khz: 5_640_000,
-            at: 100,
-        });
-        if fresh_khz(sample, 600, 1000) != Some(5_640_000)
-            || fresh_khz(sample, 601, 1000).is_some()
-            || fresh_khz(sample, 99, 1000).is_some()
-            || fresh_khz(sample, 100, 0).is_some()
-            || fresh_khz(None, 100, 1000).is_some()
+        // A 1 kHz clock: Linux's MAX_SAMPLE_AGE of 20 ms is 20 cycles. A
+        // sample as old as the 100 ms of a timer of its own is stale.
+        let fresh_at = |now, clock_hz| fresh(Some(sample), now, clock_hz);
+        if fresh_at(120, 1000) != Some(sample)
+            || fresh_at(80, 1000) != Some(sample)
+            || fresh_at(121, 1000).is_some()
+            || fresh_at(200, 1000).is_some()
+            || fresh_at(79, 1000).is_some()
+            || fresh_at(100, 0).is_some()
+            || fresh(None, 100, 1000).is_some()
         {
             return TestResult::Fail("stale or absent frequency exposed");
         }
@@ -338,4 +256,40 @@ mod tests {
         "power/frequency",
         smoke_frequency_rejects_invalid_and_stale_samples
     );
+
+    // `/proc/cpuinfo` reports for a CPU the counts of its own last tick, the
+    // ones the scheduler scales its load by, not a sample of its own.
+    fn smoke_frequency_reports_last_tick() -> TestResult {
+        if !supported() {
+            return TestResult::Skip("no APERF/MPERF on this CPU");
+        }
+        let clock_hz = tsc::frequency_hz();
+        if clock_hz == 0 {
+            return TestResult::Skip("TSC not calibrated");
+        }
+        // Run for a few ticks, so that this CPU has counts of a recent one.
+        let until = narf_time::now_cycles().saturating_add(clock_hz / 50);
+        while narf_time::now_cycles() < until {
+            core::hint::spin_loop();
+        }
+        // The tick of this CPU cannot change the counts while it is masked.
+        without_interrupts(|| {
+            let cpu = narf_lib::percpu::current_cpu();
+            let Some(sample) = crate::freq_invariance::last_tick(cpu) else {
+                return TestResult::Skip("this CPU keeps no tick counts");
+            };
+            let now = narf_time::now_cycles();
+            if now.saturating_sub(sample.at) > clock_hz / 100 {
+                return TestResult::Skip("the tick of this CPU is stopped");
+            }
+            let Some(reference) = reference_khz() else {
+                return TestResult::Skip("no reference frequency");
+            };
+            if current_khz(cpu as u32) != measured_khz(sample, reference) {
+                return TestResult::Fail("cpu MHz is not that of the CPU's last tick");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!("power/frequency", smoke_frequency_reports_last_tick);
 }

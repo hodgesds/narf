@@ -20,15 +20,6 @@ fn counters(vol: &Vol) -> (u64, u64) {
     (stats.commits.load(Relaxed), stats.log_syncs.load(Relaxed))
 }
 
-/// `(transactions committed, log syncs)` across two mounts of one device.
-/// Each mount is its own volume with its own commit stats, so a guard
-/// against "an fsync committed instead of logging" has to sum both.
-fn total_counters(a: &Vol, b: &Vol) -> (u64, u64) {
-    let (c0, s0) = counters(a);
-    let (c1, s1) = counters(b);
-    (c0 + c1, s0 + s1)
-}
-
 /// The primary superblock's `log_root` on the device.
 fn log_root(device: &WritableSparseDevice) -> u64 {
     format::le64(
@@ -1024,11 +1015,20 @@ fn replays_logs_in_two_subvolumes() -> Result<(), &'static str> {
     let model_b = pattern(9000, 22);
     put(&a, 0, &model_a)?;
     put(&b, 0, &model_b)?;
-    let (commits, syncs) = total_counters(&vol, &home);
+    // The commit stats are the core's, so both views count into one set:
+    // summing the two views would count every commit and log sync twice.
+    if !core::ptr::eq(vol.commit_stats(), home.commit_stats()) {
+        return Err("the two views do not share their core's commit stats");
+    }
+    let (commits, syncs) = counters(&vol);
     fsync(&a)?;
     fsync(&b)?;
-    if total_counters(&vol, &home) != (commits, syncs + 2) || log_root(&device) == 0 {
-        return Err("fsync in one subvolume committed or dropped the other's log");
+    let (commits_after, syncs_after) = counters(&vol);
+    if commits_after != commits {
+        return Err("fsync in one subvolume committed instead of logging");
+    }
+    if syncs_after != syncs + 2 || log_root(&device) == 0 {
+        return Err("fsync in one subvolume dropped the other's log");
     }
     let crashed = after_crash(&device)?;
     holds(&crashed, &lookup(&crashed, "in-root.bin")?, &model_a)?;

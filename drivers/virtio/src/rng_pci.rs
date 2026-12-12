@@ -261,7 +261,7 @@ impl VirtioRngPci {
         }
         let mut g = self.queue.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head);
+            q.free_chain(head as u32);
         }
         let _ = buf;
         Ok(n)

@@ -100,6 +100,7 @@ fn fake_controller(oncs: u16, nsze: u64, cqe0_status: u16) -> Option<FakeCtrl> {
         rtd3e: 0,
         vwc: 0,
         oncs,
+        aerl: 0,
     });
     ctrl.primary_nsid = 1;
     ctrl.lba_bytes = 512;

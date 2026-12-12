@@ -502,7 +502,7 @@ impl BlkQueue {
             while let Some((id, _len)) = q.poll_used() {
                 n += 1;
                 let head = id as u16;
-                q.free_chain(head);
+                q.free_chain(id);
                 let Some(slot) = self.inflight.lock().remove(&head) else {
                     continue;
                 };

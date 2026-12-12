@@ -355,7 +355,7 @@ impl VirtioScsiPci {
         }
         let mut g = self.cmdq.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head);
+            q.free_chain(head as u32);
         }
         Ok((decoded, data_in))
     }
@@ -443,7 +443,7 @@ impl VirtioScsiPci {
         };
         let mut g = self.ctrlq.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head);
+            q.free_chain(head as u32);
         }
         Ok(response)
     }

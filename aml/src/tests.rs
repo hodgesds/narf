@@ -111,6 +111,7 @@ fn smoke_aml_synthetic_scope_and_name() -> TestResult {
                 crate::AmlError::NameNotFound => "name not found",
                 crate::AmlError::TypeMismatch => "type mismatch",
                 crate::AmlError::TableLoad => "table load refused",
+                crate::AmlError::Timeout => "timed out",
             })
         }
     };
@@ -1210,6 +1211,9 @@ fn smoke_aml_oregion_sysmem_dword_field() -> TestResult {
         Err(crate::oregion::FieldAccessError::Unsupported) => {
             TestResult::Fail("read_field returned Unsupported for SystemMemory")
         }
+        Err(crate::oregion::FieldAccessError::Timeout) => {
+            TestResult::Fail("read_field timed out for SystemMemory")
+        }
     }
 }
 kernel_test_in!("aml", smoke_aml_oregion_sysmem_dword_field);
@@ -1279,6 +1283,7 @@ fn smoke_aml_oregion_bit_fields() -> TestResult {
             crate::oregion::FieldAccessError::NoRegion => TestResult::Fail("region not registered"),
             crate::oregion::FieldAccessError::TooWide => TestResult::Fail("field TooWide"),
             crate::oregion::FieldAccessError::Unsupported => TestResult::Fail("Unsupported"),
+            crate::oregion::FieldAccessError::Timeout => TestResult::Fail("Timeout"),
         },
         _ => TestResult::Fail("unexpected field value (not 0 or 1)"),
     }
@@ -1405,6 +1410,7 @@ fn smoke_aml_oregion_pci_config_resolves() -> TestResult {
         }
         Err(crate::oregion::FieldAccessError::NoRegion) => TestResult::Fail("RGNT region missing"),
         Err(crate::oregion::FieldAccessError::TooWide) => TestResult::Fail("B0RT TooWide"),
+        Err(crate::oregion::FieldAccessError::Timeout) => TestResult::Fail("B0RT Timeout"),
     }
 }
 kernel_test_in!("aml", smoke_aml_oregion_pci_config_resolves);
@@ -1637,6 +1643,9 @@ fn sec1300_pci_config_field_past_length_rejected() -> TestResult {
         }
         Err(crate::oregion::FieldAccessError::TooWide) => {
             return TestResult::Fail("escaping field TooWide");
+        }
+        Err(crate::oregion::FieldAccessError::Timeout) => {
+            return TestResult::Fail("escaping PciConfig field timed out");
         }
     }
     if crate::oregion::write_field("\\S13D.S13Y", 1)

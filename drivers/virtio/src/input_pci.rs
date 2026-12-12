@@ -931,7 +931,7 @@ impl VirtioInputPci {
             // best-effort drain — keeps the descriptor table free
             // even when LED writes happen in a tight burst.
             while let Some((id, _)) = queues.status_q.poll_used() {
-                queues.status_q.free_chain(id as u16);
+                queues.status_q.free_chain(id);
             }
             queues
                 .status_q
@@ -1337,7 +1337,7 @@ impl VirtioInputPci {
                 flags: VIRTQ_DESC_F_WRITE,
                 next: 0,
             }];
-            queues.event_q.free_chain(head);
+            queues.event_q.free_chain(head as u32);
             let _ = queues.event_q.add_buffer(&descs);
         }
         if count > 0 {

@@ -2097,8 +2097,7 @@ fn eval_term_arg_inner(
                     // a dead field indistinguishable from a live
                     // zero.
                     crate::NodeKind::Field => Object::from_value(
-                        crate::oregion::read_field_value(&node.path)
-                            .map_err(|_| AmlError::FieldAccess)?,
+                        crate::oregion::read_field_value(&node.path).map_err(AmlError::from)?,
                     )?,
                     _ => {
                         if node.value.is_none() {
@@ -2350,7 +2349,7 @@ fn named_object(path: &str) -> Result<Value, AmlError> {
         let value = match node.kind {
             NodeKind::Field => {
                 return Object::from_value(
-                    crate::oregion::read_field_value(path).map_err(|_| AmlError::FieldAccess)?,
+                    crate::oregion::read_field_value(path).map_err(AmlError::from)?,
                 )
             }
             NodeKind::BufferField => return buffer_field_value(&node),
@@ -2372,8 +2371,9 @@ fn named_object(path: &str) -> Result<Value, AmlError> {
 fn store_named_object(path: &str, value: Value) -> Result<(), AmlError> {
     let node = crate::find_node(path).ok_or(AmlError::NameNotFound)?;
     match node.kind {
-        NodeKind::Field => crate::oregion::write_field(path, value.resolve()?.as_integer())
-            .map_err(|_| AmlError::FieldAccess),
+        NodeKind::Field => {
+            crate::oregion::write_field(path, value.resolve()?.as_integer()).map_err(AmlError::from)
+        }
         NodeKind::BufferField => {
             let field = node.buffer_field.ok_or(AmlError::TypeMismatch)?;
             if let Some(bytes) = crate::bound_field_buffer(&field) {
