@@ -102,7 +102,7 @@ use narf_input::evdev::{DeviceId, DeviceNode};
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::i2c_hid::{I2cHidDriver, I2cHidError, RetryPolicy, POWER_ON};
+use crate::i2c_hid::{I2cHidDriver, I2cHidError, RetryPolicy};
 
 /// Default HID descriptor register used when `_DSM` evaluation is
 /// unavailable. The Microsoft spec leaves this device-defined; AMD
@@ -1531,6 +1531,15 @@ async fn pump_task_inner(
         mt_probe.as_ref().map(|(_, input_mode, class)| {
             crate::i2c_hid_pm::MtModesSnapshot::from_probe(&parsed, *input_mode, *class)
         }),
+        // Vendor mode for resume re-apply (issue #2818): set
+        // only when the vendor probe actually bound.
+        if rmi_session.is_some() {
+            crate::i2c_hid_pm::VendorMode::RmiAttn
+        } else if elan_params.is_some() {
+            crate::i2c_hid_pm::VendorMode::ElanAbsolute
+        } else {
+            crate::i2c_hid_pm::VendorMode::None
+        },
         wakeup,
     );
 
@@ -1754,13 +1763,48 @@ async fn pump_task_inner(
                                 // SET_POWER is best-effort (same as
                                 // `bring_up`): some devices ignore it
                                 // and still report.
-                                if let Err(e) = driver.set_power(POWER_ON).await {
+                                if let Err(e) = driver.wakeup_after_reset().await {
                                     let _ = writeln!(
                                         narf_console::Writer,
                                         "  i2c-hid-pump: {}: RESET/re-bind SET_POWER(ON) failed ({:?}); continuing",
                                         path,
                                         e
                                     );
+                                }
+                                // A RESET drops the device mode
+                                // (issue #2820): re-establish it
+                                // here, not just on resume —
+                                // RMI ATTN + function config (the
+                                // F$01-reset recovery shape), Elan
+                                // absolute mode, and the MT modes.
+                                // Best-effort: the pump fallbacks
+                                // (F$01 ATTN, mouse-report re-arm)
+                                // recover a refusal.
+                                if let (Some(session), Some(probe)) = (&mut rmi_session, &rmi_probe)
+                                {
+                                    session.invalidate_page_cache();
+                                    let _ = session
+                                        .set_mode(crate::hid_rmi::RMI_MODE_ATTN_REPORTS)
+                                        .await;
+                                    let _ = session.configure_functions(probe).await;
+                                } else if elan_params.is_some() {
+                                    let abs_body = crate::hid_elan::encode_absolute_mode_feature();
+                                    let _ = driver
+                                        .set_feature_report(
+                                            crate::hid_elan::ELAN_FEATURE_REPORT,
+                                            &abs_body[1..],
+                                        )
+                                        .await;
+                                }
+                                if let Some((_, input_mode, class)) = &mt_probe {
+                                    let _ = apply_mt_feature_modes(
+                                        &driver,
+                                        &parsed,
+                                        &path,
+                                        *class,
+                                        *input_mode,
+                                    )
+                                    .await;
                                 }
                                 let _ = writeln!(
                                     narf_console::Writer,
@@ -3029,7 +3073,12 @@ pub mod tests {
         };
         let driver =
             I2cHidDriver::from_descriptor(bus.clone(), 0x2c, DEFAULT_HID_DESC_REGISTER, descriptor);
-        crate::i2c_hid_pm::record_device(&driver, None, crate::i2c_hid_pm::I2cHidWakeup::default());
+        crate::i2c_hid_pm::record_device(
+            &driver,
+            None,
+            crate::i2c_hid_pm::VendorMode::None,
+            crate::i2c_hid_pm::I2cHidWakeup::default(),
+        );
         if crate::i2c_hid_pm::__device_count_for_test() != 1 {
             return TestResult::Fail("PM snapshot was not recorded");
         }

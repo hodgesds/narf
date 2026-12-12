@@ -47,14 +47,11 @@
 //! - `NO_IRQ_AFTER_RESET`, `BAD_INPUT_SIZE`, `BOGUS_IRQ` — wired
 //!   here, in [`crate::i2c_hid::I2cHidDriver::reset`] /
 //!   `read_input_report`.
-//! - `NO_WAKEUP_AFTER_RESET` — no separate consumer, by
-//!   construction: NARF's `reset()` powers the device on *before*
-//!   RESET (Linux `i2c_hid_start_hwreset`), and the #2814
-//!   same-state short-circuit in `set_power` means the post-reset
-//!   wakeup Linux skips for this quirk is never sent in the first
-//!   place. If that short-circuit ever goes away, the quirk must
-//!   gate the post-reset `SET_POWER(ON)` in `reset_transport` /
-//!   `bring_up`.
+//! - `NO_WAKEUP_AFTER_RESET` — wired in
+//!   [`crate::i2c_hid::I2cHidDriver::wakeup_after_reset`]
+//!   (issue #2848), the post-reset wakeup every reset path
+//!   (`reset_transport`, `bring_up`, pump recovery) goes
+//!   through.
 //! - `DELAY_WAKEUP_AFTER_RESUME` — wired in
 //!   [`crate::i2c_hid_pm`] via
 //!   [`crate::hid_goodix::needs_delayed_wakeup_after_resume`],
@@ -63,11 +60,13 @@
 //!   path (issue #2816, Linux `i2c_hid_core_resume`): only a
 //!   device with this quirk is RESET on resume; every other
 //!   device just gets `SET_POWER(ON)`.
-//! - `NO_SLEEP_ON_SUSPEND`, `RE_POWER_ON` — table rows present so
-//!   the lookup is complete, but their behaviour lives on the
-//!   suspend/probe paths owned by issue #2815; they are not
-//!   consumed yet and must not be silently dropped from the table
-//!   when that lane lands.
+//! - `NO_SLEEP_ON_SUSPEND` — wired in [`crate::i2c_hid_pm`]'s
+//!   suspend path (issue #2816): suspend skips
+//!   `SET_POWER(SLEEP)` for it.
+//! - `RE_POWER_ON` — table row present so the lookup is
+//!   complete, but its behaviour lives on the probe path; it is
+//!   not consumed yet and must not be silently dropped from the
+//!   table when that lane lands.
 
 /// `HID_ANY_ID` (`include/linux/hid.h`): wildcard product ID —
 /// the quirk applies to every product of the vendor.
