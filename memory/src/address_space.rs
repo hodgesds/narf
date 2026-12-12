@@ -17250,6 +17250,11 @@ impl AddressSpace {
     /// space held and answers [`AddressSpaceError::CowShared`] for a page it
     /// leaves because others map it.
     ///
+    /// A device mapping (`VM_PFNMAP`) has no page to check or move: Linux
+    /// skips it for a move (`vma_migratable`) and finds no folio in it for
+    /// `MPOL_MF_STRICT` (`vm_normal_folio`), so it never counts, though it
+    /// covers its part of the range.
+    ///
     /// # Safety
     /// Same address-space and direct-map prerequisites as
     /// [`Self::migrate_page_to_node`].
@@ -17296,11 +17301,19 @@ impl AddressSpace {
                 if lo >= hi {
                     continue;
                 }
+                // `vma_migratable`, and `vm_normal_folio` NULL for `VM_PFNMAP`.
+                if is_device_mapping(region.perms) {
+                    continue;
+                }
                 let first = ((lo - rbase) >> 12) as usize;
                 let last = ((hi - rbase + 4095) >> 12) as usize;
                 for (idx, &phys) in region.phys.indexed_range(first, last) {
-                    // `vm_normal_folio`: the zero page is passed over.
-                    if phys.raw() == 0 || crate::frame::is_zero_page(phys) {
+                    // `vm_normal_folio`: the zero page and a device's frame
+                    // are passed over.
+                    if phys.raw() == 0
+                        || crate::frame::is_zero_page(phys)
+                        || is_device_page(region.perms, phys)
+                    {
                         continue;
                     }
                     // SAFETY: narf-frame supplies the topology hook.
