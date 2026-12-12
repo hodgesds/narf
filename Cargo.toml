@@ -145,6 +145,7 @@ members = [
     "shmem",
     "compat/relibc",
     "compat/linux-perf-uapi",
+    "compat/linux-kvm-uapi",
     "compat/win",
     "compat/win-rt",
     "firmware",
