@@ -143,8 +143,10 @@ struct Rx {
     alloc_failed: u64,
     /// The RSS type (`igc_rss_type(rx_desc)`) of each frame the last clean
     /// under a native program returned, in order: what `igc_xdp_rx_hash`
-    /// reads off the descriptor behind the `xdp_buff`.
-    xdp_rss: Vec<u8>,
+    /// reads off the descriptor behind the `xdp_buff`. `None` marks a frame
+    /// the program already ran on in its UMEM buffer and passed
+    /// (`igc_clean_rx_irq_zc` → `igc_construct_skb_zc`): it is the stack's.
+    xdp_rss: Vec<Option<u8>>,
 }
 
 #[derive(Debug)]
@@ -1055,8 +1057,9 @@ impl Queue {
 
     /// Budget counts descriptors, including corrupt and incomplete packets.
     /// The RSS types of the frames the last clean under a native program
-    /// returned ([`Self::receive_xdp`]), in frame order.
-    pub(crate) fn take_xdp_rss(&self) -> Vec<u8> {
+    /// returned ([`Self::receive_xdp`]), in frame order; `None` for a frame
+    /// that program already passed on an AF_XDP zero-copy queue.
+    pub(crate) fn take_xdp_rss(&self) -> Vec<Option<u8>> {
         core::mem::take(&mut self.rx.lock().xdp_rss)
     }
 
@@ -1246,7 +1249,7 @@ impl Queue {
                         frame.set_rx_meta(metadata);
                         if valid_received(&frame, mtu) {
                             if xdp.is_some() {
-                                rx.xdp_rss.push((wb.info & 0xF) as u8);
+                                rx.xdp_rss.push(Some((wb.info & 0xF) as u8));
                             }
                             frames.push(frame);
                         } else {
@@ -1294,7 +1297,7 @@ impl Queue {
                                     .map(|t| t.saturating_sub(super::ptp::rx_latency(r.read(8))));
                                 frame.set_rx_meta(metadata);
                                 if xdp.is_some() {
-                                    rx.xdp_rss.push((wb.info & 0xF) as u8);
+                                    rx.xdp_rss.push(Some((wb.info & 0xF) as u8));
                                 }
                                 frames.push(frame);
                             } else {
@@ -1349,6 +1352,9 @@ impl Queue {
                 // skb for the stack; the UMEM buffer goes back
                 // (`xsk_buff_free`).
                 XdpAction::Pass => {
+                    // The program has run on this frame; the copy is marked
+                    // so the clean's dispatch does not run it a second time.
+                    let mut passed = false;
                     match self.rx_pool.try_acquire() {
                         Some(buf) => {
                             // SAFETY: completed unique lease, CPU owned until
@@ -1366,6 +1372,7 @@ impl Queue {
                                 Frame::with_offset_on_queue(buf, 0, len as u32, q as u16);
                             frame.set_rx_meta(rx_metadata(status, hash));
                             frames.push(frame);
+                            passed = true;
                         }
                         None => {
                             self.rx.lock().alloc_failed += 1;
@@ -1373,6 +1380,9 @@ impl Queue {
                         }
                     }
                     let mut rx = self.rx.lock();
+                    if passed {
+                        rx.xdp_rss.push(None);
+                    }
                     if rx.xsk.as_ref().is_some_and(|s| Arc::ptr_eq(s, &socket)) {
                         rx.recycled.push_back(lease);
                     }
