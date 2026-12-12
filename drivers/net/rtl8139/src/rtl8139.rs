@@ -35,7 +35,7 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use alloc::sync::Arc;
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{alloc_coherent, alloc_coherent_masked, DmaBuffer};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -83,6 +83,25 @@ const TSD_TOK: u32 = 1 << 15; // Transmit OK
 // RX header (first 4 bytes of each packet in RX ring).
 const RX_OK: u16 = 1 << 0;
 
+/// RX configuration written at bring-up and rewritten by the RX
+/// error reset: accept broadcast + physical match + multicast +
+/// all-packets (promisc), wrap, 64 KB ring.
+const RX_CONFIG: u32 = RCR_AAP | RCR_APM | RCR_AM | RCR_AB | RCR_WRAP | RCR_RBLEN_64K;
+
+/// Largest RX header length (frame + 4-byte CRC) accepted: Linux
+/// 8139too `MAX_ETH_FRAME_SIZE + 4` (1792 + 4). Anything longer means
+/// the reader is lost in the ring.
+const RX_MAX_LEN: u16 = 1792 + 4;
+/// Smallest RX header length accepted (Linux `rx_size < 8` check).
+const RX_MIN_LEN: u16 = 8;
+/// RX header length the chip reports while it is still copying the
+/// packet from its FIFO into the ring (early RX; Linux `0xfff0`).
+const RX_EARLY_LEN: u16 = 0xFFF0;
+/// How long a packet may sit in the early-RX state before the FIFO
+/// is declared hung and the receiver reset (Linux
+/// `fifo_copy_timeout`: two jiffies, 20 ms at HZ = 100).
+const RX_FIFO_COPY_TIMEOUT_NS: u64 = 20_000_000;
+
 // 64 KB + 16 byte slack for `RCR_RBLEN_64K`. Spec §3.4.4 mandates
 // the 16 byte tail — chip writes a partial header past the
 // 65536-byte limit when a packet wraps.
@@ -90,6 +109,13 @@ const RX_RING_BYTES: usize = 65536 + 16 + 1500;
 // 4 TX buffers × 2 KiB max packet.
 const TX_BUF_COUNT: usize = 4;
 const TX_BUF_BYTES: usize = 2048;
+
+/// Coherent DMA mask: RBSTART and TSAD0..3 are 32-bit registers
+/// with no high-dword companion, so the chip can only address the
+/// low 4 GiB (Linux 8139too has no `dma_set_mask` call and relies
+/// on the default 32-bit mask). Every buffer whose address the chip
+/// is given must lie below it.
+const RTL8139_DMA_MASK: u64 = 0xFFFF_FFFF;
 
 /// TX watchdog timeout (Linux `dev->watchdog_timeo` is 5 s by
 /// default, and e1000 / r8169 / tg3 use the same 5 s): a TX buffer
@@ -102,6 +128,8 @@ pub enum Rtl8139Error {
     BarMapFailed,
     ResetTimeout,
     QueueTooSmall,
+    /// No coherent DMA memory below `RTL8139_DMA_MASK` (4 GiB).
+    NoMemory,
     /// All four TX buffers are owned by the chip.
     TxBusy,
     /// Catch-all.
@@ -137,6 +165,28 @@ fn tx_stalled(posted_at: &[u64; TX_BUF_COUNT], now: u64, timeout: u64) -> bool {
     posted_at
         .iter()
         .any(|&posted| posted != 0 && now.saturating_sub(posted) > timeout)
+}
+
+/// Allocate a zeroed coherent DMA buffer the chip can address:
+/// every byte lies at or below [`RTL8139_DMA_MASK`] (Linux
+/// `dma_alloc_coherent` under the default 32-bit coherent mask).
+/// No such memory is `NoMemory`, failing probe — the old plain
+/// `alloc_coherent` could hand back a buffer above 4 GiB on a
+/// machine with RAM there (the default zone is then `Normal`), and
+/// the 32-bit register write silently truncated it, pointing the
+/// chip's DMA at unrelated memory.
+fn alloc_dma32(len: usize) -> Result<DmaBuffer, Rtl8139Error> {
+    alloc_coherent_masked(len, DomainId::DRIVER_0, RTL8139_DMA_MASK)
+        .map_err(|_| Rtl8139Error::NoMemory)
+}
+
+/// Low 32 bits of a buffer's bus address for RBSTART / TSADn. The
+/// buffer came from [`alloc_dma32`], so the high dword is zero and
+/// nothing is truncated.
+fn dma32_addr(buf: &DmaBuffer) -> u32 {
+    let addr = buf.dma_addr().raw();
+    debug_assert!(addr <= RTL8139_DMA_MASK, "rtl8139 DMA buffer above 4 GiB");
+    addr as u32
 }
 
 /// Software reset (bring-up steps 1–2): power on + take out of
@@ -180,23 +230,16 @@ fn program_rings(mmio: &MmioRegion, rx_ring: &DmaBuffer, tx_bufs: &[DmaBuffer; T
     // 5. Program RX buffer + TX descriptor base addresses.
     // SAFETY: identity-mapped MMIO.
     unsafe {
-        mmio.write32(REG_RBSTART, (rx_ring.dma_addr().raw() & 0xFFFF_FFFF) as u32);
+        mmio.write32(REG_RBSTART, dma32_addr(rx_ring));
         for (i, buf) in tx_bufs.iter().enumerate() {
-            mmio.write32(
-                REG_TSAD0 + (i as u64) * 4,
-                (buf.dma_addr().raw() & 0xFFFF_FFFF) as u32,
-            );
+            mmio.write32(REG_TSAD0 + (i as u64) * 4, dma32_addr(buf));
         }
     }
 
-    // 6. RX configuration: accept broadcast + physical match +
-    //    multicast + all-packets (promisc), wrap, 64 KB ring.
+    // 6. RX configuration (see `RX_CONFIG`).
     // SAFETY: same.
     unsafe {
-        mmio.write32(
-            REG_RCR,
-            RCR_AAP | RCR_APM | RCR_AM | RCR_AB | RCR_WRAP | RCR_RBLEN_64K,
-        );
+        mmio.write32(REG_RCR, RX_CONFIG);
         // TX configuration: leave at default (chip auto-tunes).
         mmio.write32(REG_TCR, 0);
     }
@@ -216,6 +259,25 @@ fn program_rings(mmio: &MmioRegion, rx_ring: &DmaBuffer, tx_bufs: &[DmaBuffer; T
     }
 }
 
+/// Reset the receiver after a bad RX header (Linux 8139too
+/// `rtl8139_rx_err`): toggle CR.RE off and back on, then rewrite the
+/// RX config and ring start — toggling RE (and, in QEMU's model, the
+/// RCR write) returns the chip's ring pointers to offset 0, so the
+/// config the receiver runs with and the reader's offset must be
+/// re-established together. CAPR is set to match a reader at offset
+/// 0. The caller resets its read offset to 0.
+fn rx_err_reset(mmio: &MmioRegion, rx_ring: &DmaBuffer) {
+    // SAFETY: identity-mapped MMIO.
+    unsafe {
+        let cr = mmio.read8(REG_CR);
+        mmio.write8(REG_CR, cr & !CR_RE);
+        mmio.write8(REG_CR, cr | CR_TE | CR_RE);
+        mmio.write32(REG_RCR, RX_CONFIG);
+        mmio.write32(REG_RBSTART, (rx_ring.dma_addr().raw() & 0xFFFF_FFFF) as u32);
+        mmio.write16(REG_CAPR, 0u16.wrapping_sub(0x10));
+    }
+}
+
 pub struct Rtl8139 {
     mmio: MmioRegion,
     mac: [u8; 6],
@@ -223,6 +285,10 @@ pub struct Rtl8139 {
     tx_bufs: [DmaBuffer; TX_BUF_COUNT],
     /// Read offset into the cyclic RX ring.
     rx_offset: IrqSafeSpinLock<usize>,
+    /// Cycle-stamp at which the packet at the read offset was first
+    /// seen still in early RX (`RX_EARLY_LEN`), `0` when none
+    /// (Linux `fifo_copy_timeout`).
+    rx_early_since: AtomicU64,
     /// Round-robin index for the next TX descriptor.
     tx_index: IrqSafeSpinLock<usize>,
     /// Cycle-stamp of the TX post occupying each TX buffer (`0` =
@@ -301,18 +367,15 @@ impl Rtl8139 {
             *b = unsafe { mmio.read8(REG_IDR0 + i as u64) };
         }
 
-        // 4. Allocate RX + TX buffers (alloc_coherent zero-fills).
-        let rx_ring = alloc_coherent(RX_RING_BYTES, DomainId::DRIVER_0)
-            .map_err(|_| Rtl8139Error::BarMapFailed)?;
+        // 4. Allocate RX + TX buffers below 4 GiB (RBSTART / TSADn
+        //    are 32-bit; see `alloc_dma32`, which zero-fills). No
+        //    such memory fails probe rather than truncating.
+        let rx_ring = alloc_dma32(RX_RING_BYTES)?;
         let tx_bufs: [DmaBuffer; TX_BUF_COUNT] = [
-            alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0)
-                .map_err(|_| Rtl8139Error::BarMapFailed)?,
-            alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0)
-                .map_err(|_| Rtl8139Error::BarMapFailed)?,
-            alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0)
-                .map_err(|_| Rtl8139Error::BarMapFailed)?,
-            alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0)
-                .map_err(|_| Rtl8139Error::BarMapFailed)?,
+            alloc_dma32(TX_BUF_BYTES)?,
+            alloc_dma32(TX_BUF_BYTES)?,
+            alloc_dma32(TX_BUF_BYTES)?,
+            alloc_dma32(TX_BUF_BYTES)?,
         ];
 
         // Bring-up steps 5–8: ring addresses + config + IRQ mask
@@ -329,6 +392,7 @@ impl Rtl8139 {
             rx_ring,
             tx_bufs,
             rx_offset: IrqSafeSpinLock::new(0),
+            rx_early_since: AtomicU64::new(0),
             tx_index: IrqSafeSpinLock::new(0),
             tx_posted_at: IrqSafeSpinLock::new([0; TX_BUF_COUNT]),
             recovering: AtomicBool::new(false),
@@ -490,6 +554,7 @@ impl Rtl8139 {
         // are free and their post times are void.
         *self.tx_index.lock() = 0;
         *self.rx_offset.lock() = 0;
+        self.rx_early_since.store(0, Ordering::Relaxed);
         self.tx_posted_at.lock().fill(0);
         Ok(())
     }
@@ -497,8 +562,16 @@ impl Rtl8139 {
     /// Drain one frame from the RX ring into `out`. Returns the
     /// number of bytes copied (excluding the 4-byte RX header +
     /// the trailing 4-byte FCS the chip strips for us when
-    /// configured), or 0 if the ring is empty.
+    /// configured), or 0 if the ring is empty, the next packet is
+    /// still being copied in (early RX), or a bad header reset the
+    /// receiver.
     pub fn rx(&self, out: &mut [u8]) -> usize {
+        self.rx_at(out, narf_time::now_cycles())
+    }
+
+    /// [`Rtl8139::rx`] at cycle time `now` (the early-RX timeout
+    /// clock), so the fixture can age a stuck FIFO copy.
+    fn rx_at(&self, out: &mut [u8], now: u64) -> usize {
         // SAFETY: identity-mapped MMIO.
         let cr = unsafe { self.mmio.read8(REG_CR) };
         if cr & CR_BUFE != 0 {
@@ -519,16 +592,31 @@ impl Rtl8139 {
                 narf_memory::PhysAddr::new(ring_phys + (off + 2) as u64).kernel_ptr::<u16>(),
             )
         };
-        if status & RX_OK == 0 || len < 4 || len as usize > 1518 + 4 {
-            // Poisoned / corrupt — reset the ring.
-            // SAFETY: identity-mapped MMIO.
-            unsafe {
-                self.mmio.write8(REG_CR, CR_TE);
+        // Early RX: the chip is still copying this packet from its
+        // FIFO. Leave it for the next poll; a copy that never
+        // finishes is a hung FIFO and resets the receiver (Linux
+        // `rtl8139_rx`: `rx_size == 0xfff0`, `fifo_copy_timeout`).
+        if len == RX_EARLY_LEN {
+            let since = self.rx_early_since.load(Ordering::Relaxed);
+            if since == 0 {
+                self.rx_early_since.store(now.max(1), Ordering::Relaxed);
+                return 0;
             }
-            // SAFETY: same.
-            unsafe {
-                self.mmio.write8(REG_CR, CR_TE | CR_RE);
+            let timeout = narf_time::ns_to_cycles(RX_FIFO_COPY_TIMEOUT_NS);
+            if now.saturating_sub(since) <= timeout {
+                return 0;
             }
+            self.rx_early_since.store(0, Ordering::Relaxed);
+            rx_err_reset(&self.mmio, &self.rx_ring);
+            *off_lock = 0;
+            return 0;
+        }
+        self.rx_early_since.store(0, Ordering::Relaxed);
+        if status & RX_OK == 0 || !(RX_MIN_LEN..=RX_MAX_LEN).contains(&len) {
+            // Lost in the ring or a receive error: reset the
+            // receiver and restart reading at offset 0 (Linux
+            // `rtl8139_rx_err`).
+            rx_err_reset(&self.mmio, &self.rx_ring);
             *off_lock = 0;
             return 0;
         }
@@ -973,6 +1061,32 @@ mod tests {
     }
     kernel_test_in!("drivers/net/rtl8139", smoke_rtl8139_tx_stall_detection);
 
+    /// The RX ring and TX buffers bring-up allocates must sit wholly
+    /// below 4 GiB: RBSTART / TSADn are 32-bit, and the old plain
+    /// `alloc_coherent` could return a buffer above 4 GiB on a
+    /// machine with RAM there, which the register write truncated.
+    fn smoke_rtl8139_dma_buffers_below_4g() -> TestResult {
+        for len in [RX_RING_BYTES, TX_BUF_BYTES] {
+            let buf = match alloc_dma32(len) {
+                Ok(b) => b,
+                Err(_) => return TestResult::Fail("rtl8139 32-bit DMA allocation failed"),
+            };
+            let start = buf.dma_addr().raw();
+            let last = start + (buf.len() as u64 - 1);
+            if buf.len() < len {
+                return TestResult::Fail("rtl8139 DMA buffer shorter than requested");
+            }
+            if last > RTL8139_DMA_MASK {
+                return TestResult::Fail("rtl8139 DMA buffer extends above 4 GiB");
+            }
+            if u64::from(dma32_addr(&buf)) != start {
+                return TestResult::Fail("rtl8139 DMA register value truncated the address");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/rtl8139", smoke_rtl8139_dma_buffers_below_4g);
+
     /// Fake RTL8139 for the TX-timeout fixture: a 4 KiB MMIO
     /// backing page (registers top out at MSR 0x58) plus a
     /// sleep-pump that emulates the two hardware behaviours
@@ -1054,12 +1168,14 @@ mod tests {
                     csr.write32(REG_TSD0 + (i as u64) * 4, TSD_OWN);
                 }
             }
-            let rx_ring = alloc_coherent(RX_RING_BYTES, DomainId::DRIVER_0).unwrap();
+            // Rings below 4 GiB, as bring-up allocates them:
+            // recovery reprograms RBSTART / TSADn from these.
+            let rx_ring = alloc_dma32(RX_RING_BYTES).unwrap();
             let tx_bufs: [DmaBuffer; TX_BUF_COUNT] = [
-                alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0).unwrap(),
-                alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0).unwrap(),
-                alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0).unwrap(),
-                alloc_coherent(TX_BUF_BYTES, DomainId::DRIVER_0).unwrap(),
+                alloc_dma32(TX_BUF_BYTES).unwrap(),
+                alloc_dma32(TX_BUF_BYTES).unwrap(),
+                alloc_dma32(TX_BUF_BYTES).unwrap(),
+                alloc_dma32(TX_BUF_BYTES).unwrap(),
             ];
             let (_rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
             let (tx_prod, _tx_cons) = channel::<Frame, TX_RING_N>();
@@ -1069,6 +1185,7 @@ mod tests {
                 rx_ring,
                 tx_bufs,
                 rx_offset: IrqSafeSpinLock::new(0),
+                rx_early_since: AtomicU64::new(0),
                 tx_index: IrqSafeSpinLock::new(0),
                 tx_posted_at: IrqSafeSpinLock::new([0; TX_BUF_COUNT]),
                 recovering: AtomicBool::new(false),
@@ -1154,4 +1271,103 @@ mod tests {
         "drivers/net/rtl8139",
         smoke_rtl8139_tx_timeout_recovery_fixture
     );
+
+    /// Write an RX header (`status`, `len`) at ring offset `off`.
+    fn put_rx_header(device: &Rtl8139, off: usize, status: u16, len: u16) {
+        // SAFETY: fixture-owned ring; `off + 4` is inside it.
+        unsafe {
+            core::ptr::write_volatile(device.rx_ring.cpu_mut_ptr_at::<u16>(off as u64), status);
+            core::ptr::write_volatile(device.rx_ring.cpu_mut_ptr_at::<u16>((off + 2) as u64), len);
+        }
+    }
+
+    /// Scribble RCR / RBSTART / CAPR so the error reset has to
+    /// rewrite them, and mark RX enabled.
+    fn scribble_rx_regs(device: &Rtl8139) {
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            device.mmio.write32(REG_RCR, 0);
+            device.mmio.write32(REG_RBSTART, 0);
+            device.mmio.write16(REG_CAPR, 0x1234);
+            device.mmio.write8(REG_CR, CR_TE | CR_RE);
+        }
+    }
+
+    /// The RX config, ring start and CAPR the error reset must
+    /// leave behind, with TX and RX enabled.
+    fn rx_regs_reset(device: &Rtl8139) -> bool {
+        let ring = (device.rx_ring.dma_addr().raw() & 0xFFFF_FFFF) as u32;
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            device.mmio.read32(REG_RCR) == RX_CONFIG
+                && device.mmio.read32(REG_RBSTART) == ring
+                && device.mmio.read16(REG_CAPR) == 0xFFF0
+                && device.mmio.read8(REG_CR) & (CR_TE | CR_RE) == CR_TE | CR_RE
+        }
+    }
+
+    /// RX error reset (Linux 8139too `rtl8139_rx_err`): a bad header
+    /// must restart the receiver with its config and ring start
+    /// rewritten and the read offset at 0 — the old path only
+    /// toggled CR.RE, leaving the chip and the reader out of step.
+    /// Also pins the accepted length range (8..=1796) and the
+    /// early-RX (0xFFF0) wait-then-reset rule.
+    fn smoke_rtl8139_rx_err_resets_receiver() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        let mut out = [0u8; 2048];
+
+        // 1. Bad status (RX_OK clear) mid-ring.
+        scribble_rx_regs(device);
+        put_rx_header(device, 0x400, 0, 64);
+        *device.rx_offset.lock() = 0x400;
+        if device.rx_at(&mut out, 1_000) != 0 {
+            return TestResult::Fail("rtl8139 delivered a frame with RX_OK clear");
+        }
+        if *device.rx_offset.lock() != 0 || !rx_regs_reset(device) {
+            return TestResult::Fail("rtl8139 RX error did not rewrite RCR/RBSTART/CAPR");
+        }
+
+        // 2. Impossible length (lost in the ring).
+        scribble_rx_regs(device);
+        put_rx_header(device, 0x800, RX_OK, RX_MAX_LEN + 1);
+        *device.rx_offset.lock() = 0x800;
+        if device.rx_at(&mut out, 1_000) != 0
+            || *device.rx_offset.lock() != 0
+            || !rx_regs_reset(device)
+        {
+            return TestResult::Fail("rtl8139 oversized RX header did not reset the receiver");
+        }
+
+        // 3. A long but legal frame (1600 + CRC) is delivered.
+        put_rx_header(device, 0, RX_OK, 1604);
+        *device.rx_offset.lock() = 0;
+        if device.rx_at(&mut out, 1_000) != 1600 {
+            return TestResult::Fail("rtl8139 dropped a frame within MAX_ETH_FRAME_SIZE");
+        }
+
+        // 4. Early RX: wait without resetting, then reset once the
+        // FIFO copy has hung past the timeout.
+        scribble_rx_regs(device);
+        put_rx_header(device, 0xC00, 0, RX_EARLY_LEN);
+        *device.rx_offset.lock() = 0xC00;
+        let t0 = 10_000u64;
+        let timeout = narf_time::ns_to_cycles(RX_FIFO_COPY_TIMEOUT_NS);
+        if device.rx_at(&mut out, t0) != 0 || device.rx_at(&mut out, t0 + timeout) != 0 {
+            return TestResult::Fail("rtl8139 early-RX packet was delivered");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let rcr = unsafe { device.mmio.read32(REG_RCR) };
+        if *device.rx_offset.lock() != 0xC00 || rcr != 0 {
+            return TestResult::Fail("rtl8139 reset the receiver during an early-RX copy");
+        }
+        if device.rx_at(&mut out, t0 + timeout + 1) != 0
+            || *device.rx_offset.lock() != 0
+            || !rx_regs_reset(device)
+        {
+            return TestResult::Fail("rtl8139 hung early-RX FIFO did not reset the receiver");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/rtl8139", smoke_rtl8139_rx_err_resets_receiver);
 }

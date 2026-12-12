@@ -1020,7 +1020,12 @@ pub fn pick_counter(
 ) -> Result<(CounterKind, u8), PmuError> {
     match class {
         CounterClass::Counter { .. } => {
-            let (gp, fixed) = schedulable(class, inv.gp_mask, inv.fixed_mask);
+            // Fixed counter 0 is reserved for the boot by the scheduler's
+            // retired-instruction clock (`scheduler/src/instructions.rs`);
+            // perf events must never allocate, zero, or disable it. An
+            // event whose constraint names it (INST_RETIRED) counts on a
+            // GP counter instead, as its constraint allows.
+            let (gp, fixed) = schedulable(class, inv.gp_mask, inv.fixed_mask & !1);
             if gp == 0 && fixed.is_none() {
                 return Err(PmuError::UnsupportedEvent);
             }
@@ -1948,6 +1953,8 @@ pub unsafe fn release(counter: PmuCounter) {
         }
         PmuVendor::Amd => {
             if amd_perfmon_v2() {
+                // Same lock as program_counter's global-ctl RMW.
+                let _state = CPU_PMU_STATE[cpu].lock();
                 // SAFETY: current-CPU PerfMonV2 global control bank.
                 let ctl = unsafe { rdmsr(MSR_AMD64_PERF_CNTR_GLOBAL_CTL) };
                 let _ = wrmsr_or_gp(MSR_AMD64_PERF_CNTR_GLOBAL_CTL, ctl & !(1 << counter.idx));
@@ -2164,6 +2171,11 @@ unsafe fn program_counter(idx: u8, sel: PerfEvtSel, vendor: PmuVendor) {
             let _ = wrmsr_or_gp(amd_ctl_msr(idx), encoded);
             if amd_perfmon_v2() {
                 // PerfMonV2 gates each programmed PMC through GlobalCtl.
+                // The read-modify-write takes the per-CPU PMU lock, as
+                // Intel's fixed-ctrl updates do: an unlocked RMW racing a
+                // mux-timer allocation/release on this CPU can clear
+                // another counter's global enable bit and stop it.
+                let _state = CPU_PMU_STATE[narf_lib::percpu::current_cpu()].lock();
                 // SAFETY: the enumerated global-control MSR is current-CPU.
                 let ctl = unsafe { rdmsr(MSR_AMD64_PERF_CNTR_GLOBAL_CTL) };
                 let _ = wrmsr_or_gp(MSR_AMD64_PERF_CNTR_GLOBAL_CTL, ctl | (1 << idx));
@@ -2837,11 +2849,18 @@ pub mod tests {
         };
         let class = |pmu, evtsel| constraint_class(ADL_MODEL, pmu, evtsel);
         let cycles = class(CorePmu::Core, 0x003c);
+        let instructions = class(CorePmu::Core, 0x00c0);
         let ref_pseudo = class(CorePmu::Core, 0x0300);
         let mem = class(CorePmu::Core, 0x81d0);
         let slots = class(CorePmu::Core, 0x0400);
         let metric = class(CorePmu::Core, 0x8200);
-        let ok = pick_counter(cycles, &core, 0, 0, 0) == Ok((CounterKind::Fixed, 33))
+        // INST_RETIRED never takes fixed counter 0 (the scheduler's
+        // reserved instruction clock); it falls back to a GP counter.
+        let ok = pick_counter(instructions, &core, 0, 0, 0) == Ok((CounterKind::Gp, 0))
+            && pick_counter(instructions, &atom, 0, 0, 0) == Ok((CounterKind::Gp, 0))
+            && pick_counter(class(CorePmu::Core, 0x0100), &core, 0, 0, 0)
+                == Err(PmuError::UnsupportedEvent)
+            && pick_counter(cycles, &core, 0, 0, 0) == Ok((CounterKind::Fixed, 33))
             && pick_counter(cycles, &core, 0x01, 0x2, 0) == Ok((CounterKind::Gp, 1))
             && pick_counter(cycles, &core, 0xff, 0x2, 0) == Err(PmuError::NoFreeCounter)
             && pick_counter(ref_pseudo, &core, 0, 0, 0) == Ok((CounterKind::Fixed, 34))

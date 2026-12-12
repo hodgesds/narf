@@ -581,9 +581,28 @@ pub const AQ_RING_ALIGN: usize = 4096;
 
 /// `I40E_ASQ_CMD_TIMEOUT` is 250 ms in Linux. Same budget here.
 pub const AQ_CMD_TIMEOUT_MS: u64 = 250;
-/// Upper bound on waiting out a global reset. Linux computes this
-/// from `GLGEN_RSTCTL.GRSTDEL` and caps it at ~16 s.
-pub const GLOBAL_RESET_MAX_MS: u64 = 16_000;
+/// Poll interval Linux `i40e_pf_reset` uses while waiting out a
+/// global reset (`msleep(100)` per `GLGEN_RSTAT` read).
+pub const GLOBAL_RESET_POLL_MS: u64 = 100;
+/// Floor on the global-reset wait so a `GRSTDEL` of 0 still gets one
+/// look at `GLGEN_RSTAT` (Linux skips the poll loop entirely there).
+pub const GLOBAL_RESET_MIN_MS: u64 = 100;
+
+/// Budget for waiting out a global reset, from `GLGEN_RSTCTL.GRSTDEL`
+/// (100 ms units). Linux `i40e_pf_reset` polls `GLGEN_RSTAT`
+/// `GRSTDEL * 20` times with `msleep(100)` between reads, i.e.
+/// `GRSTDEL * 2 s`: 16 s for the default `GRSTDEL` of 8, which is the
+/// "16 secs max" its comment refers to. There is no separate cap; the
+/// 6-bit field bounds it at 126 s.
+pub const fn global_reset_budget_ms(grstdel: u32) -> u64 {
+    let polls = (grstdel & GLGEN_RSTCTL_GRSTDEL_MASK) as u64 * 20;
+    let budget = polls * GLOBAL_RESET_POLL_MS;
+    if budget < GLOBAL_RESET_MIN_MS {
+        GLOBAL_RESET_MIN_MS
+    } else {
+        budget
+    }
+}
 /// Budget for `GLNVM_ULD` to report core + global done. Linux polls
 /// `I40E_PF_RESET_WAIT_COUNT` (200) times at ~10 ms.
 pub const NVM_READY_MAX_MS: u64 = 2_000;
@@ -1651,9 +1670,12 @@ impl Hardware {
     /// queue and re-arm interrupts via the `pm` plan, then open the
     /// datapath gate. Resuming a running PF is a no-op success. A
     /// queue whose `QENA_STAT` never follows the request, or a PF
-    /// whose cause register reports a fatal condition, leaves the
-    /// device suspended and reports the failure — the caller may
-    /// fail the PF into the recovery pump instead.
+    /// whose cause register reports a fatal condition, fails the PF
+    /// into the recovery pump (Linux rebuilds on resume,
+    /// `i40e_reset_and_rebuild`) and reports the failure: the
+    /// rebuild re-enables the queues and clears the gate
+    /// (`recover`). Left merely suspended, nothing would ever
+    /// reopen it once the interface's own gate opened.
     pub fn resume(&self) -> Result<(), I40eError> {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
@@ -1663,11 +1685,14 @@ impl Hardware {
         }
         let bank = pm::MmioBank::new(&self.csr);
         let queues: alloc::vec::Vec<u16> = (0..self.queues.len() as u16).collect();
-        pm::resume_plan(&bank, self.base_queue, &queues).map_err(|e| match e {
-            "tx queue enable timeout" => I40eError::TxQueueEnableTimeout,
-            "rx queue enable timeout" => I40eError::RxQueueEnableTimeout,
-            _ => I40eError::DeviceFailed,
-        })?;
+        if let Err(e) = pm::resume_plan(&bank, self.base_queue, &queues) {
+            self.irq().fail();
+            return Err(match e {
+                "tx queue enable timeout" => I40eError::TxQueueEnableTimeout,
+                "rx queue enable timeout" => I40eError::RxQueueEnableTimeout,
+                _ => I40eError::DeviceFailed,
+            });
+        }
         self.suspended.store(false, Ordering::Release);
         Ok(())
     }
@@ -1786,13 +1811,12 @@ impl Hardware {
     /// `csr` must be this PF's mapped BAR0 and cover every offset
     /// touched here.
     unsafe fn pf_reset(csr: &MmioRegion) -> Result<(), I40eError> {
-        // Linux derives the budget from `GRSTDEL` (100 ms units,
-        // times 20 for its 100 ms poll). We read the same field so
-        // the wait scales with the part, but cap it at the same
-        // ~16 s ceiling.
+        // Linux derives the budget from `GRSTDEL`: `GRSTDEL * 20`
+        // polls of `GLGEN_RSTAT`, 100 ms apart. See
+        // `global_reset_budget_ms`.
         // SAFETY: caller-asserted mapped CSR window.
         let grstdel = unsafe { csr.read32(REG_GLGEN_RSTCTL) } & GLGEN_RSTCTL_GRSTDEL_MASK;
-        let global_budget_ms = ((grstdel as u64) * 100 * 2).clamp(100, GLOBAL_RESET_MAX_MS);
+        let global_budget_ms = global_reset_budget_ms(grstdel);
 
         let global_idle = narf_scheduler::responsive_spin_until(
             // SAFETY: same.

@@ -470,10 +470,12 @@ kernel_test_in!("input/rmi4", smoke_rmi4_f01_device_control_byte_pack);
 
 fn smoke_rmi4_finger_position_packing() -> TestResult {
     use crate::rmi4::Finger;
-    // X = 0xABC (12 bits), Y = 0x123, w_x = 0x07, w_y = 0x05.
-    // X high byte = 0xAB; X low nibble = 0xC -> goes into byte2[7..4].
-    // Y high byte = 0x12; Y low nibble = 0x3 -> goes into byte2[3..0].
-    let buf = [0xAB, 0x12, 0xC3, 0x07, 0x05];
+    // X = 0xABC (12 bits), Y = 0x123, w_x = 0x07, w_y = 0x05,
+    // z = 0x80 (issue #2768, Linux `rmi_f11_abs_pos_process`).
+    // X high byte = 0xAB; X low nibble = 0xC -> byte2[3..0].
+    // Y high byte = 0x12; Y low nibble = 0x3 -> byte2[7..4].
+    // byte3 = Wy<<4 | Wx = 0x57; byte4 = z.
+    let buf = [0xAB, 0x12, 0x3C, 0x57, 0x80];
     let f = Finger::parse(&buf);
     if f.x != 0xABC {
         return TestResult::Fail("X 12-bit packing wrong");
@@ -483,6 +485,9 @@ fn smoke_rmi4_finger_position_packing() -> TestResult {
     }
     if f.w_x != 0x07 || f.w_y != 0x05 {
         return TestResult::Fail("touch widths lost");
+    }
+    if f.z != 0x80 {
+        return TestResult::Fail("pressure (z) lost");
     }
     if !f.present {
         return TestResult::Fail("non-zero report should mark finger present");
@@ -499,12 +504,12 @@ fn smoke_rmi4_touchpad_report_two_fingers() -> TestResult {
     //   byte 0 = 0x10 (X high)
     //   byte 1 = 0x20 (Y high)
     //   byte 2 = 0x00 (low nibbles)
-    //   byte 3 = 0x04 (Wx)
-    //   byte 4 = 0x04 (Wy)
+    //   byte 3 = 0x44 (Wy<<4 | Wx)
+    //   byte 4 = 0x00 (z)
     // Finger 1 report: all zeros
     let buf = [
         0x01, // state byte
-        0x10, 0x20, 0x00, 0x04, 0x04, // finger 0
+        0x10, 0x20, 0x00, 0x44, 0x00, // finger 0
         0, 0, 0, 0, 0, // finger 1 (all zero)
     ];
     let r = TouchpadReport::parse(&buf, 2).expect("parse");
@@ -524,6 +529,28 @@ fn smoke_rmi4_touchpad_report_two_fingers() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("input/rmi4", smoke_rmi4_touchpad_report_two_fingers);
+
+fn smoke_rmi4_touchpad_report_inaccurate_dropped() -> TestResult {
+    use crate::rmi4::TouchpadReport;
+    // Issue #2769: state 2 (INACCURATE) is not a touch — Linux
+    // `rmi_f11_abs_pos_process` maps it to `RMI_2D_OBJECT_NONE`.
+    // Finger 0 state=2, finger 1 state=1 (present accurate):
+    // state byte = 0b0110. Both carry identical report bytes;
+    // only finger 1 may surface.
+    let buf = [
+        0b0110, 0x10, 0x20, 0x00, 0x44, 0x40, // finger 0 (inaccurate)
+        0x10, 0x20, 0x00, 0x44, 0x40, // finger 1 (accurate)
+    ];
+    let r = TouchpadReport::parse(&buf, 2).expect("parse");
+    if r.fingers[0].present {
+        return TestResult::Fail("INACCURATE finger must be dropped");
+    }
+    if !r.fingers[1].present || r.fingers[1].z != 0x40 {
+        return TestResult::Fail("accurate finger must surface with z");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("input/rmi4", smoke_rmi4_touchpad_report_inaccurate_dropped);
 
 fn smoke_rmi4_touchpad_report_rejects_short_buffer() -> TestResult {
     use crate::rmi4::{Rmi4Error, TouchpadReport};
@@ -559,7 +586,7 @@ fn smoke_rmi4_touchpad_report_truncated_clamps_to_complete_fingers() -> TestResu
     // (`rmi_f11_finger_handler`: `abs_fingers = size / 5`).
     // 26-byte frame: 2 state bytes, fingers 0–3 complete,
     // finger 4 present in the state bits but missing its
-    // last (Wy) byte.
+    // last (z) byte.
     let mut buf = [0u8; 26];
     buf[0] = 0x55; // fingers 0–3: state 01 (present) each
     buf[1] = 0x01; // finger 4: state 01 (present)
@@ -568,8 +595,8 @@ fn smoke_rmi4_touchpad_report_truncated_clamps_to_complete_fingers() -> TestResu
         buf[off] = 0x10 + i as u8; // X high
         buf[off + 1] = 0x20 + i as u8; // Y high
         buf[off + 2] = 0x00; // low nibbles
-        buf[off + 3] = 0x04; // Wx
-        buf[off + 4] = 0x04; // Wy
+        buf[off + 3] = 0x44; // Wy<<4 | Wx
+        buf[off + 4] = 0x40; // z
     }
     // Finger 4's truncated block: first 4 bytes only.
     buf[22] = 0x14;
@@ -596,7 +623,7 @@ fn smoke_rmi4_touchpad_report_truncated_clamps_to_complete_fingers() -> TestResu
     // The full 27-byte frame parses all 5 fingers.
     let mut full = [0u8; 27];
     full[..26].copy_from_slice(&buf);
-    full[26] = 0x04; // finger 4 Wy
+    full[26] = 0x40; // finger 4 z
     let r = match TouchpadReport::parse(&full, 5) {
         Ok(r) => r,
         Err(_) => return TestResult::Fail("full frame must parse"),

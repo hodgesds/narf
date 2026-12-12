@@ -432,9 +432,10 @@ fn smoke_command_timeout_poke_then_fails_transport() -> TestResult {
     {
         let mut operation = core::pin::pin!(hardware.command(1, 0x0d, &[0x5a; 4]));
         // No response is ever injected: drive the wait to its 2000 ms
-        // deadline. The poke must have fired exactly once on the way, and
-        // the timeout must still fail the transport (gap 2 of #3000,
-        // Daniel's call — unchanged by the poke).
+        // deadline. The poke must have fired exactly once on the way; the
+        // timeout forces a firmware NMI (Linux `iwl_trans_pcie_sync_nmi`,
+        // up to 250 ms waiting for SW_ERR) and fails the transport, the
+        // STATUS_FW_ERROR that fails every later Linux host command.
         let deadline = narf_time::Deadline::after_ms(3000);
         loop {
             if let core::task::Poll::Ready(result) = poll(operation.as_mut()) {
@@ -461,9 +462,78 @@ fn smoke_command_timeout_poke_then_fails_transport() -> TestResult {
     if !hardware.is_failed() {
         return TestResult::Fail("timed-out command did not fail the transport");
     }
+    // The RAM model is Bz: iwl_trans_force_nmi rings CSR_DOORBELL_VECTOR.
+    if hardware.mmio.read(regs::CSR_DOORBELL_VECTOR) != regs::DOORBELL_TO_ISR6_NMI_BIT {
+        return TestResult::Fail("timed-out command did not force a firmware NMI");
+    }
+    // STATUS_FW_ERROR: the next host command fails without being sent.
+    if !matches!(
+        narf_scheduler::block_on_spin(hardware.command(1, 0x0d, &[0x5a; 4])),
+        Err("Wi-Fi transport failed")
+    ) {
+        return TestResult::Fail("transport accepted a command after the timeout");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/runtime",
     smoke_command_timeout_poke_then_fails_transport
+);
+
+/// Linux `iwl_trans_force_nmi` by family, then `iwl_trans_pcie_sync_nmi`'s
+/// wait: a latched SW_ERR cause (`MSIX_HW_INT_CAUSES_REG_SW_ERR`, `_BZ` on
+/// Bz) ends it at once; without one it waits.
+fn smoke_command_timeout_nmi_by_family() -> TestResult {
+    use crate::iwlwifi::iwl_msix::CSR_MSIX_HW_INT_CAUSES_AD;
+    let families = [
+        (rx_rfh::CompletionFormat::Qu, 1u32 << 25),
+        (rx_rfh::CompletionFormat::Ax210, 1 << 25),
+        (rx_rfh::CompletionFormat::Bz, 1 << 5),
+    ];
+    for (format, sw_error) in families {
+        let Ok((mut hardware, mut firmware)) = super::model::create_for_format(false, format)
+        else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
+        // Without SW_ERR the wait yields (bounded by 250 ms).
+        {
+            let mut nmi = core::pin::pin!(hardware.sync_nmi());
+            if !poll(nmi.as_mut()).is_pending() {
+                return TestResult::Fail("NMI wait ended without a SW_ERR cause");
+            }
+        }
+        firmware.register(CSR_MSIX_HW_INT_CAUSES_AD, sw_error);
+        {
+            let mut nmi = core::pin::pin!(hardware.sync_nmi());
+            if !poll(nmi.as_mut()).is_ready() {
+                return TestResult::Fail("NMI wait ignored the firmware SW_ERR cause");
+            }
+        }
+        let rang = match format {
+            rx_rfh::CompletionFormat::Qu => {
+                hardware.mmio.read(regs::HBUS_TARG_PRPH_WADDR)
+                    == (regs::UREG_NIC_SET_NMI_DRIVER & 0x000f_ffff) | (3 << 24)
+                    && hardware.mmio.read(regs::HBUS_TARG_PRPH_WDAT)
+                        == regs::NIC_SET_NMI_DRIVER_NMI_FROM_DRIVER
+            }
+            rx_rfh::CompletionFormat::Ax210 => {
+                hardware.mmio.read(regs::HBUS_TARG_PRPH_WADDR)
+                    == ((regs::UREG_DOORBELL_TO_ISR6 + regs::UMAC_PRPH_OFFSET) & 0x00ff_ffff)
+                        | (3 << 24)
+                    && hardware.mmio.read(regs::HBUS_TARG_PRPH_WDAT)
+                        == regs::DOORBELL_TO_ISR6_NMI_BIT
+            }
+            rx_rfh::CompletionFormat::Bz => {
+                hardware.mmio.read(regs::CSR_DOORBELL_VECTOR) == regs::DOORBELL_TO_ISR6_NMI_BIT
+            }
+        };
+        if !rang {
+            return TestResult::Fail("forced NMI used the wrong family register");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/runtime",
+    smoke_command_timeout_nmi_by_family
 );

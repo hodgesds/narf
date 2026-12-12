@@ -2338,6 +2338,17 @@ pub mod tests {
             (regs::PRPH_LMPM_CHICK, 0x00A0_1FF8, "LMPM_CHICK"),
             (regs::PRPH_RELEASE_CPU_RESET, 0x300C, "RELEASE_CPU_RESET"),
             (regs::IWL_ALIVE_STATUS_OK, 0xCAFE, "IWL_ALIVE_STATUS_OK"),
+            (
+                regs::UREG_NIC_SET_NMI_DRIVER,
+                0x00A0_5C10,
+                "UREG_NIC_SET_NMI_DRIVER",
+            ),
+            (
+                regs::NIC_SET_NMI_DRIVER_NMI_FROM_DRIVER,
+                1 << 24,
+                "UREG_NIC_SET_NMI_DRIVER_NMI_FROM_DRIVER",
+            ),
+            (regs::CSR_DOORBELL_VECTOR, 0x130, "CSR_DOORBELL_VECTOR"),
         ];
         for (ours, linux, sym) in pinned {
             let _ = sym;

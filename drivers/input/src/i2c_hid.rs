@@ -581,8 +581,9 @@ impl I2cHidDriver {
     /// I/O is refused with `DeviceDead` until a later
     /// `bring_up` / `reset_transport` succeeds.
     ///
-    /// This is the entry point the resume path (and, later, the
-    /// #2816 quirk gate) drives: it replaces the old
+    /// This is the entry point the resume path drives for a
+    /// `RESET_ON_RESUME` device (issue #2816; every other device
+    /// is only powered on): it replaces the old
     /// reset-then-power-on inline sequence with one call whose
     /// state transitions are explicit. It does NOT restore
     /// device mode (PTP / Elan absolute / RMI session) — callers
@@ -1121,8 +1122,9 @@ pub fn register_initcalls() {
         3000,
     );
     // System-PM hook for the devices the bind pass records
-    // (SET_POWER SLEEP on prepare, RESET + POWER_ON + PTP mode
-    // restore on resume). The hook is a no-op over an empty
+    // (SET_POWER SLEEP on prepare; on resume POWER_ON — RESET
+    // first only for RESET_ON_RESUME devices — + PTP mode
+    // restore). The hook is a no-op over an empty
     // device list until a pump records its device; see
     // `i2c_hid_pm`.
     crate::i2c_hid_pm::register_pm();

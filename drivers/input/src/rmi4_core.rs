@@ -2481,6 +2481,10 @@ pub struct Rmi4Contact {
     pub x: i32,
     pub y: i32,
     pub pressure: i32,
+    /// Touch major (`ABS_MT_TOUCH_MAJOR`): `max(wx, wy)` when
+    /// the sensor reports contact widths (F$11/F$12, Linux
+    /// `rmi_2d_sensor_abs_process`), `None` when it does not.
+    pub touch_major: Option<i32>,
 }
 
 /// Axis ranges the shared pump normalises contacts against.
@@ -2627,7 +2631,7 @@ impl Rmi4PumpState {
                     x: c.x,
                     y: c.y,
                     pressure: Some(c.pressure),
-                    touch_major: None,
+                    touch_major: c.touch_major,
                     distance: None,
                     tool_type: Some(MT_TOOL_FINGER),
                 });

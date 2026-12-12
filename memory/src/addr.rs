@@ -341,6 +341,10 @@ pub fn direct_map_live() -> bool {
 /// not RAM — no caller buffer lives there, and the range check plus
 /// `is_valloc_ptr` in callers such as `direct_frames` keep non-RAM
 /// VAs out, exactly as the x86_64 side relies on its VA layout.
+///
+/// RAM at or above this bound is unreachable, so it is never given to the
+/// frame allocator: `init_from_map` (and the boot path before it) clip the
+/// usable map here, and `online_memory_range` refuses a range past it.
 #[cfg(target_arch = "aarch64")]
 pub const KERNEL_DIRECT_MAP_PHYS_END: u64 = 0x8000_0000;
 

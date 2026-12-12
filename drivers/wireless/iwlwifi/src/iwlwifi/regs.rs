@@ -231,6 +231,16 @@ pub const UMAC_PRPH_OFFSET: u32 = 0x0030_0000;
 /// NMI for crash diagnostics.
 pub const UREG_DOORBELL_TO_ISR6: u32 = 0x00A0_5C04;
 pub const DOORBELL_TO_ISR6_NMI_BIT: u32 = 1 << 0;
+/// 9000/22000 (Qu) driver NMI request, a UMAC peripheral with no
+/// relocation on those families. Linux `UREG_NIC_SET_NMI_DRIVER` and
+/// `UREG_NIC_SET_NMI_DRIVER_NMI_FROM_DRIVER` (`iwl-prph.h`), written by
+/// `iwl_trans_force_nmi`.
+pub const UREG_NIC_SET_NMI_DRIVER: u32 = 0x00A0_5C10;
+pub const NIC_SET_NMI_DRIVER_NMI_FROM_DRIVER: u32 = 1 << 24;
+/// Bz and later ring the NMI doorbell through this CSR instead of the
+/// UMAC peripheral. Linux `CSR_DOORBELL_VECTOR` (`iwl-csr.h`), written
+/// with `UREG_DOORBELL_TO_ISR6_NMI_BIT` by `iwl_trans_force_nmi`.
+pub const CSR_DOORBELL_VECTOR: u32 = 0x130;
 
 // ── PRPH — indirect access through HBUS_TARG_* registers ──────────
 

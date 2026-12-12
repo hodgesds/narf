@@ -31,6 +31,7 @@ pub mod alarmtimer;
 #[cfg(target_arch = "x86_64")]
 pub mod amd_pstate;
 pub mod battery;
+pub mod battery_quirks;
 pub mod button;
 #[cfg(target_arch = "x86_64")]
 pub mod cpu_frequency;

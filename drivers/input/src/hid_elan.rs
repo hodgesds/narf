@@ -588,11 +588,16 @@ pub fn set_mute_led<T: ElanHidIo>(io: &mut T, on: bool) -> Result<(), TransportE
 // `LED_MUTE` (0x07) on the Elan evdev node — owned by
 // `narf_input::evdev::DeviceNode` and written by userspace EV_LED
 // writes, by the `elan:red:mute` LED class device below, or by the
-// trigger engine. The i2c-HID pump polls that bitmap after every
-// Elan report (the tree's established pattern for pump-owned
-// producers; see `sync_kbd_leds`) and issues the 0xBC Feature
-// report only when the mute state moved since the last
-// successful send.
+// trigger engine. Who turns that bitmap into a 0xBC Feature
+// report depends on the transport: on USB the led-class
+// `set_brightness` callback drives the hardware directly through
+// a bind-time hook (Linux `elan_mute_led_set_brigtness` parity,
+// issue #2798), so no pump ever polls the bitmap there; on
+// i2c-HID the pump polls that bitmap after every Elan report (the
+// tree's established pattern for pump-owned producers; see
+// `sync_kbd_leds`) and issues the report only when the mute state
+// moved since the last successful send. That i2c-HID pump sync is
+// the audit's §9 G42 item, a separate issue.
 
 /// LED class name for the Elan mute LED (Linux
 /// `elan_init_mute_led()`, `hid-elan.c:451`).
@@ -720,19 +725,46 @@ pub fn mute_from_led_bitmap(led_bitmap: u16) -> bool {
 /// `set_brightness` dispatches an `EV_LED` / `LED_MUTE` event to
 /// the bound evdev node, so the input core stays the single source
 /// of mute state: a sysfs brightness write and a userspace evdev
-/// `EV_LED` write converge on the same bitmap, and the i2c-HID
-/// pump (the only task that can issue the async feature report)
-/// polls that bitmap and drives the hardware. The trigger is
-/// `Trigger::AudioMute` (Linux `default_trigger = "audio-mute"`,
-/// `hid-elan.c:452`): the trigger engine drives `set_brightness`
-/// from the mixer Master Playback Switch, so the LED follows
-/// mixer mute automatically. A manual brightness write still
-/// lands on the same bitmap, but the engine re-asserts the mixer
-/// state on its next 100 ms tick — the trigger owns the LED,
+/// `EV_LED` write converge on the same bitmap. What drives the
+/// hardware from that point depends on the transport, because the
+/// class device itself owns no transport:
+///
+/// - USB (`drivers/usb/src/hid/rmi_elan.rs`): the bind path
+///   installs a hardware-drive hook
+///   ([`ElanMuteLedClass::with_hardware_drive`]) that issues the
+///   0xBC Feature report through the binding's transport, so the
+///   LED is driven only from this callback — Linux parity
+///   (`elan_mute_led_set_brigtness`, `hid-elan.c:411-445`). An
+///   `EV_LED` write to the input device then never reaches
+///   hardware: nothing polls the bitmap on the USB path (issue
+///   #2798).
+/// - I2C-HID (`drivers/input/src/i2c_hid_bind.rs`): no hook is
+///   installed, and the pump (the only task that can issue the
+///   async feature report) polls the bitmap after every Elan
+///   report and drives the hardware. That pump sync is the
+///   audit's §9 G42 item, a separate issue — not this device's
+///   concern.
+///
+/// The trigger is `Trigger::AudioMute` (Linux `default_trigger =
+/// "audio-mute"`, `hid-elan.c:452`): the trigger engine drives
+/// `set_brightness` from the mixer Master Playback Switch, so the
+/// LED follows mixer mute automatically. A manual brightness write
+/// still lands on the same bitmap, but the engine re-asserts the
+/// mixer state on its next 100 ms tick — the trigger owns the LED,
 /// matching Linux.
 pub struct ElanMuteLedClass {
     node: Arc<DeviceNode>,
     trigger: IrqSafeSpinLock<Trigger>,
+    /// Optional direct hardware drive, installed by the USB bind
+    /// path (Linux `elan_mute_led_set_brigtness`): invoked from
+    /// `set_brightness` with the desired mute state. `None` on
+    /// the i2c-HID path, where the pump owns the drive instead.
+    /// The hook must be safe to call from the synchronous
+    /// `LedDevice::set_brightness` contexts (LED workqueue sync
+    /// work and the sysfs write path — never inside executor
+    /// poll), which is the same safety class the USB pump's
+    /// `block_on_spin`-backed `set_feature` call already ran in.
+    drive: Option<Arc<dyn Fn(bool) + Send + Sync>>,
 }
 
 impl ElanMuteLedClass {
@@ -743,7 +775,18 @@ impl ElanMuteLedClass {
         Self {
             node,
             trigger: IrqSafeSpinLock::new(Trigger::AudioMute),
+            drive: None,
         }
+    }
+
+    /// Install the direct hardware drive invoked from
+    /// `set_brightness` (USB bind path only; see the struct docs).
+    /// The hook receives the desired mute state and drives the
+    /// 0xBC Feature report itself, deduplicating against the last
+    /// successfully driven state the way the old pump sync did.
+    pub fn with_hardware_drive(mut self, drive: Arc<dyn Fn(bool) + Send + Sync>) -> Self {
+        self.drive = Some(drive);
+        self
     }
 }
 
@@ -781,6 +824,16 @@ impl LedDevice for ElanMuteLedClass {
             value,
         });
         let _ = self.node.dispatch(EvdevEvent::syn_report(now));
+        // Drive the hardware when a transport hook is installed
+        // (USB path): this callback is the only hardware writer,
+        // matching Linux `elan_mute_led_set_brigtness`. The hook
+        // deduplicates against the last driven state and records
+        // success itself, so a failed send retries on the next
+        // brightness write. With no hook (i2c-HID path) the pump
+        // owns the drive and this is a bitmap-only update.
+        if let Some(drive) = &self.drive {
+            drive(level != 0);
+        }
     }
 
     fn current_trigger(&self) -> Trigger {
@@ -800,6 +853,21 @@ impl LedDevice for ElanMuteLedClass {
 /// registered device.
 pub fn register_mute_led(node: Arc<DeviceNode>) -> Arc<ElanMuteLedClass> {
     let dev = Arc::new(ElanMuteLedClass::new(node));
+    register_led(dev.clone());
+    dev
+}
+
+/// Register the mute LED class device with a direct hardware
+/// drive hook (USB bind path; issue #2798). The hook is invoked
+/// from `set_brightness` with the desired mute state and issues
+/// the 0xBC Feature report through the binding's transport —
+/// Linux `elan_mute_led_set_brigtness` parity. Same registration
+/// semantics as [`register_mute_led`].
+pub fn register_mute_led_with_drive(
+    node: Arc<DeviceNode>,
+    drive: Arc<dyn Fn(bool) + Send + Sync>,
+) -> Arc<ElanMuteLedClass> {
+    let dev = Arc::new(ElanMuteLedClass::new(node).with_hardware_drive(drive));
     register_led(dev.clone());
     dev
 }

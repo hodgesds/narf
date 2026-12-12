@@ -549,3 +549,41 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/protocol",
     smoke_negotiated_legacy_rates_and_tlc
 );
+
+fn smoke_mpdu_rejects_frame_shorter_than_80211_hdrlen() -> TestResult {
+    // v3 envelope (64-octet prefix), good status, frame at [64..].
+    let envelope = |fc: [u8; 2], len: usize| {
+        let mut bytes = vec![0; 64 + len];
+        bytes[..2].copy_from_slice(&(len as u16).to_le_bytes());
+        boot_context::put32(&mut bytes, 12, 3);
+        bytes[64..66].copy_from_slice(&fc);
+        bytes
+    };
+    // Data (24), QoS data (26), QoS+Order (30), WDS QoS+Order (36),
+    // management (24), RTS (16): one octet short must drop, exact passes.
+    for (fc, hdrlen) in [
+        ([0x08, 0x00], 24),
+        ([0x88, 0x00], 26),
+        ([0x88, 0x80], 30),
+        ([0x88, 0x83], 36),
+        ([0x80, 0x00], 24),
+        ([0xb4, 0x00], 16),
+    ] {
+        if scan_api::mpdu(&envelope(fc, hdrlen - 1)).is_some()
+            || scan_api::mpdu(&envelope(fc, hdrlen)).is_none()
+        {
+            return TestResult::Fail("MPDU hdrlen floor");
+        }
+    }
+    // ACK/CTS keep the 10-octet floor.
+    if scan_api::mpdu(&envelope([0xd4, 0x00], 10)).is_none()
+        || scan_api::mpdu(&envelope([0xc4, 0x00], 10)).is_none()
+    {
+        return TestResult::Fail("ACK/CTS hdrlen floor");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/protocol",
+    smoke_mpdu_rejects_frame_shorter_than_80211_hdrlen
+);

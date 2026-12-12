@@ -191,3 +191,98 @@ kernel_test_in!(
     "drivers/virtio/queue",
     smoke_virtqueue_alloc_rejects_forged_freelist_link
 );
+
+/// Publish `avail_event` the way the device does: the trailing u16 of
+/// the used ring, after `flags`, `idx` and `CAPACITY` used elements.
+fn set_avail_event(buf: &DmaBuffer, value: u16) -> bool {
+    let Some(layout) = VirtqueueLayout::new(CAPACITY, buf.dma_addr().raw()) else {
+        return false;
+    };
+    let used = narf_memory::PhysAddr::new(layout.used_ring).kernel_mut_ptr::<u16>();
+    // SAFETY: the used ring lies inside the DMA page `buf` owns and is
+    // sized for CAPACITY elements plus the trailing avail_event u16.
+    unsafe { core::ptr::write_volatile(used.add(2 + CAPACITY as usize * 4), value) }
+    true
+}
+
+/// One single-descriptor buffer through the ring: post it, optionally
+/// run the kick check, then complete it (the device's side, done
+/// here by freeing the chain) so the queue never fills.
+fn cycle(q: &mut Virtqueue, check: bool) -> Option<bool> {
+    let head = q.add_buffer(&[desc()])?;
+    let kick = check && q.needs_kick();
+    q.free_chain(head as u32).then_some(kick)
+}
+
+/// EVENT_IDX kick window across a u16 wrap (Linux
+/// `virtqueue_kick_prepare_split`): `old_idx` must be the avail index
+/// at the previous check, not at the previous kick. With the old
+/// "last kick" bookkeeping, 65534 un-kicked adds wrap the window down
+/// to one entry and the `avail_event` the device then publishes is
+/// missed, so the queue stalls once it fills.
+fn smoke_virtqueue_event_idx_window_survives_wrap() -> TestResult {
+    let Some((buf, mut q)) = make_queue() else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    q.set_event_idx(true);
+    // Device idle, wants a kick at avail index 0: the first add kicks.
+    if !set_avail_event(&buf, 0) {
+        return TestResult::Fail("layout");
+    }
+    if cycle(&mut q, true) != Some(true) {
+        return TestResult::Fail("first add did not kick at avail_event 0");
+    }
+    // Device busy-polling, never asking again: 65534 adds, each
+    // checked, none of which crosses avail_event 0. avail_idx ends at
+    // 65535.
+    for _ in 0..65534u32 {
+        match cycle(&mut q, true) {
+            Some(false) => {}
+            Some(true) => return TestResult::Fail("kick while avail_event not crossed"),
+            None => return TestResult::Fail("busy-poll cycle failed"),
+        }
+    }
+    // Device goes idle and asks for a kick at the next entry (65535).
+    // A burst of three adds crosses it; the check must kick.
+    set_avail_event(&buf, 65535);
+    let mut heads = [0u16; 3];
+    for h in heads.iter_mut() {
+        let Some(head) = q.add_buffer(&[desc()]) else {
+            return TestResult::Fail("burst add failed");
+        };
+        *h = head;
+    }
+    if !q.needs_kick() {
+        return TestResult::Fail("missed avail_event after u16 wrap (stale old_idx)");
+    }
+    for h in heads {
+        if !q.free_chain(h as u32) {
+            return TestResult::Fail("burst free failed");
+        }
+    }
+    // A window of 65535 unchecked adds cannot be expressed in u16:
+    // the next check must kick even though avail_event sits on the one
+    // u16 index those adds did not publish (avail_idx runs 2..=0 mod
+    // 65536, so 1 is outside) — Linux kicks at
+    // `num_added == (1 << 16) - 1`.
+    set_avail_event(&buf, 1);
+    for _ in 0..65535u32 {
+        if cycle(&mut q, false).is_none() {
+            return TestResult::Fail("unchecked cycle failed");
+        }
+    }
+    if !q.needs_kick() {
+        return TestResult::Fail("no forced kick after 65535 unchecked adds");
+    }
+    // The forced check closed the window: with the device busy again
+    // (avail_event behind), one more add must not kick.
+    set_avail_event(&buf, 0);
+    if cycle(&mut q, true) != Some(false) {
+        return TestResult::Fail("kick after forced kick without crossing avail_event");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/queue",
+    smoke_virtqueue_event_idx_window_survives_wrap
+);

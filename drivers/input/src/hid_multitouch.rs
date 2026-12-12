@@ -125,8 +125,8 @@ use narf_hid::ptp::{self, DecodedReport as PtpDecoded, PtpProfile};
 use narf_hid::touchscreen::{self, DecodedTouchReport, TouchscreenProfile};
 use narf_hid::usage::digitizer;
 use narf_input::{
-    abs, push_global, AbsoluteEvent, InputEvent, PointerButtons, PointerEvent, TouchEvent,
-    TouchState,
+    abs, btn, push_global, AbsoluteEvent, ButtonEvent, InputEvent, PointerButtons, PointerEvent,
+    TouchEvent, TouchState,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_time::timer::{self as wheel, TimerList, TimerRef};
@@ -183,6 +183,9 @@ crate::__mt_quirk_bitflags! {
         const DISABLE_WAKEUP           = 1 << 21;
         const ORIENTATION_INVERT       = 1 << 22;
         const APPLE_TOUCHBAR           = 1 << 23;
+        const YOGABOOK9I               = 1 << 24;
+        const KEEP_LATENCY_ON_CLOSE    = 1 << 25;
+        const IGNORE_FEATURE_ID_MISMATCH = 1 << 26;
     }
 }
 
@@ -196,9 +199,16 @@ pub enum MtClass {
     Confidence = 0x0003,
     ConfidenceContactId = 0x0004,
     ConfidenceMinusOne = 0x0005,
+    DualInrangeContactId = 0x0006,
+    DualInrangeContactNumber = 0x0007,
+    InrangeContactNumber = 0x0009,
     Nsmu = 0x000a,
     Win8 = 0x0012,
     ExportAllInputs = 0x0013,
+    Win8ForceMultiInput = 0x0015,
+    Win8DisableWakeup = 0x0016,
+    Win8NoStickyFingers = 0x0017,
+    Win8KeepLatencyOnClose = 0x0019,
     /// Win8 PTP, force multi-input, not-seen-means-up — Goodix
     /// GT7868Q (Linux `MT_CLS_WIN_8_FORCE_MULTI_INPUT_NSMU`).
     Win8ForceMultiInputNsmu = 0x0018,
@@ -330,6 +340,99 @@ const MT_CLASSES: &[MtClassEntry] = &[
         max_contacts: 0,
         is_indirect: true,
     },
+    // MT_CLS_DUAL_INRANGE_CONTACTID — two contacts, validity is
+    // the in-range bit, slot is the contact id.
+    // Linux: hid-multitouch.c:528-534 (maxcontacts = 2).
+    MtClassEntry {
+        class: MtClass::DualInrangeContactId,
+        quirks: MtQuirks(MtQuirks::VALID_IS_INRANGE.bits() | MtQuirks::SLOT_IS_CONTACTID.bits()),
+        max_contacts: 2,
+        is_indirect: true,
+    },
+    // MT_CLS_DUAL_INRANGE_CONTACTNUMBER — as above, slot is the
+    // contact number. Linux: hid-multitouch.c:536-542.
+    MtClassEntry {
+        class: MtClass::DualInrangeContactNumber,
+        quirks: MtQuirks(
+            MtQuirks::VALID_IS_INRANGE.bits() | MtQuirks::SLOT_IS_CONTACTNUMBER.bits(),
+        ),
+        max_contacts: 2,
+        is_indirect: true,
+    },
+    // MT_CLS_INRANGE_CONTACTNUMBER.
+    // Linux: hid-multitouch.c:544-548.
+    MtClassEntry {
+        class: MtClass::InrangeContactNumber,
+        quirks: MtQuirks(
+            MtQuirks::VALID_IS_INRANGE.bits() | MtQuirks::SLOT_IS_CONTACTNUMBER.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+    },
+    // MT_CLS_WIN_8_FORCE_MULTI_INPUT — Win8 bundle plus
+    // FORCE_MULTI_INPUT. Linux: hid-multitouch.c:574-590.
+    MtClassEntry {
+        class: MtClass::Win8ForceMultiInput,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::STICKY_FINGERS.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits()
+                | MtQuirks::FORCE_MULTI_INPUT.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+    },
+    // MT_CLS_WIN_8_DISABLE_WAKEUP — Win8 bundle plus
+    // DISABLE_WAKEUP: suspend forces report-none even when the
+    // device may wake the system (consumed by i2c_hid_pm).
+    // Linux: hid-multitouch.c:610-626.
+    MtClassEntry {
+        class: MtClass::Win8DisableWakeup,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::STICKY_FINGERS.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits()
+                | MtQuirks::DISABLE_WAKEUP.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+    },
+    // MT_CLS_WIN_8_NO_STICKY_FINGERS — Win8 bundle without
+    // STICKY_FINGERS. Linux: hid-multitouch.c:628-640.
+    MtClassEntry {
+        class: MtClass::Win8NoStickyFingers,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+    },
+    // MT_CLS_WIN_8_KEEP_LATENCY_ON_CLOSE — Win8 bundle plus
+    // KEEP_LATENCY_ON_CLOSE. Linux: hid-multitouch.c:642-658.
+    MtClassEntry {
+        class: MtClass::Win8KeepLatencyOnClose,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::STICKY_FINGERS.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits()
+                | MtQuirks::KEEP_LATENCY_ON_CLOSE.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+    },
     // MT_CLS_APPLE_TOUCHBAR — Apple Magic Trackpad 2 / Touch Bar.
     // Linux: hid-multitouch.c:434-439.
     MtClassEntry {
@@ -382,6 +485,10 @@ pub struct MtPumpState {
     /// descriptor exposes Button 2.
     #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
     last_right: bool,
+    /// Live-contact count at the last frame sync — the
+    /// `BTN_TOUCH` / `BTN_TOOL_*` edge diff (Linux
+    /// `input_mt_sync_frame` derives both from slot activity).
+    last_finger_count: u8,
     /// Multi-packet frame accumulator for the PTP pump: buffers
     /// contacts across reports sharing one Scan Time until the
     /// frame is complete (Linux `mt_touch_report` num_received /
@@ -412,6 +519,7 @@ impl MtPumpState {
             }; MAX_SLOTS],
             last_left: false,
             last_right: false,
+            last_finger_count: 0,
             accum_ptp: FrameAccumulator::new(),
             accum_screen: FrameAccumulator::new(),
             last_frame_scan_time: None,
@@ -989,6 +1097,14 @@ impl MtDevice {
         button_type: mt_features::ButtonType,
         profile: MtProfile,
     ) -> Arc<Self> {
+        // The slot table is the hard bound: a device admitted
+        // with more contacts than MAX_SLOTS could never use the
+        // excess slots (map_contact drops them), so clamp here
+        // rather than advertise capacity the pump cannot serve
+        // (issue #2800). Linux sizes its slot bitmap to
+        // maxcontacts instead; raising MAX_SLOTS is the
+        // follow-up if a >16-contact device is ever in scope.
+        let max_contacts = max_contacts.clamp(1, MAX_SLOTS as u8);
         let dev = Arc::new(MtDevice {
             shape,
             class,
@@ -1162,6 +1278,20 @@ impl MtDevice {
     /// per held slot on the global ring. Returns the number of
     /// contacts released.
     pub(crate) fn expire_sticky_fingers(&self) -> usize {
+        self.release_contacts()
+    }
+
+    /// Release every held contact and reset button/tool state
+    /// (Linux `mt_release_contacts` + the `left_button_state = 0`
+    /// reset in `mt_sync_frame`, `hid-multitouch.c:2073`/`:2010`
+    /// at v7.4-rc5). The reset/resume and unregister paths call
+    /// this so contacts the firmware dropped across a reset do
+    /// not stay allocated and a button held at suspend does not
+    /// stick (issues #2804/#2805/#2806). Emits one `Up` per held
+    /// slot, a buttons-released `PointerEvent` when a button was
+    /// down, and the `BTN_TOUCH`/`BTN_TOOL_*` falling edges.
+    /// Returns the number of contacts released.
+    pub fn release_contacts(&self) -> usize {
         let mut st = self.state.lock();
         let held: Vec<(u8, u8)> = st
             .slots
@@ -1175,6 +1305,17 @@ impl MtDevice {
             st.release(cid);
             released += 1;
         }
+        if st.last_left || st.last_right {
+            let _ = push_global(InputEvent::Pointer(PointerEvent {
+                dx: 0,
+                dy: 0,
+                buttons: PointerButtons::EMPTY,
+            }));
+            st.last_left = false;
+            st.last_right = false;
+            MT_BUTTON_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
+        }
+        emit_tool_keys(&mut st, self.shape == MtShape::TouchPad);
         released
     }
 
@@ -1398,6 +1539,8 @@ fn emit_ptp_frame(
         emitted += 1;
     }
 
+    emitted += emit_tool_keys(state, true);
+
     // One completed frame = one logical report.
     MT_REPORTS_DECODED.fetch_add(1, Ordering::Relaxed);
     emitted
@@ -1526,8 +1669,65 @@ fn emit_screen_frame(
         }
     }
 
+    emitted += emit_tool_keys(state, false);
+
     // One completed frame = one logical report.
     MT_REPORTS_DECODED.fetch_add(1, Ordering::Relaxed);
+    emitted
+}
+
+/// `BTN_TOUCH` + `BTN_TOOL_FINGER`..`BTN_TOOL_QUINTTAP` edges
+/// from live-slot activity (Linux `input_mt_sync_frame`,
+/// `drivers/input/input-mt.c`; issues #2804/#2808). The evdev
+/// emitter already derives the same keys for its node
+/// (`MtEvdevState::dispatch_frame`); this is the class pump's
+/// global-ring half, which previously emitted neither. Tool
+/// keys are touchpad-only (a touchscreen declares `BTN_TOUCH`
+/// but no finger-count keys); more than five live contacts
+/// reports no tool key, matching the evdev emitter. Returns
+/// the number of events pushed.
+fn emit_tool_keys(state: &mut MtPumpState, touchpad: bool) -> usize {
+    let count = state
+        .slots
+        .iter()
+        .filter(|s| s.contact_id.is_some())
+        .count();
+    let prev = state.last_finger_count as usize;
+    if count == prev {
+        return 0;
+    }
+    state.last_finger_count = count.min(u8::MAX as usize) as u8;
+    let mut emitted = 0usize;
+    if (count > 0) != (prev > 0) {
+        let _ = push_global(InputEvent::Button(ButtonEvent {
+            code: btn::BTN_TOUCH,
+            pressed: count > 0,
+        }));
+        MT_BUTTON_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
+        emitted += 1;
+    }
+    if touchpad {
+        for (at, code) in [
+            btn::BTN_TOOL_FINGER,
+            btn::BTN_TOOL_DOUBLETAP,
+            btn::BTN_TOOL_TRIPLETAP,
+            btn::BTN_TOOL_QUADTAP,
+            btn::BTN_TOOL_QUINTTAP,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let down = count == at + 1;
+            if down != (prev == at + 1) {
+                let _ = push_global(InputEvent::Button(ButtonEvent {
+                    code,
+                    pressed: down,
+                }));
+                MT_BUTTON_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
+                emitted += 1;
+            }
+        }
+    }
     emitted
 }
 

@@ -289,6 +289,14 @@ fn mpdu_layout(bytes: &[u8], prefix: usize, energy_offset: usize) -> Option<Mpdu
     if status & 3 != 3 || len < 10 || len > bytes.len() - prefix {
         return None;
     }
+    // Linux `iwl_mvm_rx_rx_mpdu` drops `len < ieee80211_hdrlen(fc)`
+    // (mvm/rxmq.c); the 10-octet floor above is only the shortest
+    // control header (ACK/CTS). A data/management frame shorter than
+    // its own header is malformed and must not reach downstream
+    // parsers that index address/sequence/QoS fields.
+    if len < ieee80211_hdrlen(&bytes[prefix..prefix + len]) {
+        return None;
+    }
     let energy_a = bytes[energy_offset];
     let energy_b = bytes[energy_offset + 1];
     let energy = match (energy_a, energy_b) {
@@ -313,6 +321,36 @@ fn mpdu_layout(bytes: &[u8], prefix: usize, energy_offset: usize) -> Option<Mpdu
         amsdu_last: bytes[4] & 0x80 != 0,
         rada: true,
     })
+}
+
+/// `ieee80211_hdrlen` (Linux `include/linux/ieee80211.h`): header
+/// length from frame control alone. Caller guarantees >= 10 octets.
+fn ieee80211_hdrlen(frame: &[u8]) -> usize {
+    let fc = u16::from_le_bytes([frame[0], frame[1]]);
+    // IEEE80211_FCTL_FTYPE / _STYPE.
+    match (fc >> 2) & 0x3 {
+        // Control: ACK (0xD) and CTS (0xC) are 10, the rest 16.
+        1 => {
+            if matches!((fc >> 4) & 0xf, 0xc | 0xd) {
+                10
+            } else {
+                16
+            }
+        }
+        // Data: 24, +6 for Addr4 (ToDS+FromDS), +2 QoS, +4 HT control
+        // (Order bit with QoS).
+        2 => {
+            24 + if fc & 0x0300 == 0x0300 { 6 } else { 0 }
+                + if fc & 0x0080 != 0 {
+                    2 + if fc & 0x8000 != 0 { 4 } else { 0 }
+                } else {
+                    0
+                }
+        }
+        // Management (and reserved, treated as management by Linux's
+        // default arm via the 24-octet base).
+        _ => 24,
+    }
 }
 
 /// Add band-specific PHY capabilities to active probe templates. Direct

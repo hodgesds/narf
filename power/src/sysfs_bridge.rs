@@ -296,6 +296,29 @@ impl BatteryReading {
         self
     }
 
+    /// This reading as the properties see it: the firmware info and
+    /// state with the battery quirks applied
+    /// ([`crate::battery_quirks::apply`]; Linux runs
+    /// `acpi_battery_quirks` after every successful update, before any
+    /// property or the wakeup test reads the values). The reading
+    /// itself keeps the raw firmware values, so a part kept across a
+    /// transient failure ([`Self::keep_last_good`]) is never adjusted
+    /// twice, and the `_BTP` alarm default stays the raw warning
+    /// capacity, as Linux's `acpi_battery_init_alarm` runs before the
+    /// quirks. With either read failed nothing is adjusted: Linux's
+    /// update returns before the quirks.
+    fn quirked(&self) -> Self {
+        let mut view = self.clone();
+        if let (Ok(info), Ok(status)) = (view.info.as_mut(), view.status.as_mut()) {
+            crate::battery_quirks::apply(
+                info,
+                status,
+                crate::battery_quirks::BatteryQuirkPlatform::boot(),
+            );
+        }
+        view
+    }
+
     fn unit(&self) -> Option<u8> {
         self.info
             .as_ref()
@@ -345,13 +368,21 @@ impl BatteryReading {
         if !matches!(self.present, Ok(true)) {
             return false;
         }
-        let Ok(state) = &self.status else {
+        let view = self.quirked();
+        let Ok(state) = &view.status else {
             return false;
         };
-        state.state.contains(BatteryStateBits::CRITICAL) || self.at_alarm(state)
+        state.state.contains(BatteryStateBits::CRITICAL) || view.at_alarm(state)
     }
 
+    /// One property's sysfs text, from the quirk-corrected values
+    /// ([`Self::quirked`]).
     fn property(&self, name: &str) -> Result<String, narf_filesystem::FsError> {
+        self.quirked().render(name)
+    }
+
+    /// [`Self::property`] on a reading that is already quirk-corrected.
+    fn render(&self, name: &str) -> Result<String, narf_filesystem::FsError> {
         use narf_filesystem::FsError;
         if name == "type" {
             return Ok("Battery\n".to_string());
@@ -463,8 +494,9 @@ impl BatteryReading {
             Some(1) => BATTERY_CHARGE,
             _ => &[],
         };
+        let view = self.quirked();
         for property in BATTERY_COMMON.iter().chain(unit) {
-            if let Ok(value) = self.property(property) {
+            if let Ok(value) = view.render(property) {
                 let value: String = value
                     .trim_end_matches('\n')
                     .chars()
@@ -1691,6 +1723,54 @@ mod tests {
     kernel_test_in!(
         "power/sysfs_bridge",
         smoke_sysfs_bat_critical_at_full_is_not_full
+    );
+
+    /// #2744: the battery quirks reach the sysfs properties and the
+    /// uevent, while the reading keeps the raw firmware values. Neither
+    /// quirk here depends on DMI, so the test is platform independent.
+    fn smoke_sysfs_bat_quirks_reach_properties() -> TestResult {
+        // Degraded battery (47 Wh last full, 50 Wh design) reporting
+        // its design capacity as remaining on a full charge.
+        let mut reading = battery_reading_fixture(0);
+        reading.status = Ok(crate::battery::BatteryStatus {
+            state: BatteryStateBits::from_bits_truncate(0),
+            present_rate: 0,
+            remaining_capacity: 50_000,
+            present_voltage: 12_000,
+        });
+        if reading.property("energy_now").ok().as_deref() != Some("47000000\n")
+            || reading.property("capacity").ok().as_deref() != Some("100\n")
+            || reading.property("status").ok().as_deref() != Some("Full\n")
+        {
+            return TestResult::Fail("degraded battery not clamped to its last-full capacity");
+        }
+        if reading.status.as_ref().map(|s| s.remaining_capacity) != Ok(50_000) {
+            return TestResult::Fail("rendering adjusted the raw firmware reading");
+        }
+        // Percentage battery: last full 100, rate unknown, 57 remaining.
+        if let Ok(info) = reading.info.as_mut() {
+            info.last_full_charge = 100;
+        }
+        reading.status = Ok(crate::battery::BatteryStatus {
+            state: BatteryStateBits::DISCHARGING,
+            present_rate: BATTERY_UNKNOWN,
+            remaining_capacity: 57,
+            present_voltage: 11_200,
+        });
+        if reading.property("energy_full").ok().as_deref() != Some("50000000\n")
+            || reading.property("energy_now").ok().as_deref() != Some("28500000\n")
+            || reading.property("capacity").ok().as_deref() != Some("57\n")
+            || !reading
+                .uevent("BAT0")
+                .contains("POWER_SUPPLY_ENERGY_NOW=28500000\n")
+        {
+            return TestResult::Fail("percentage battery not rescaled to its design capacity");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_sysfs_bat_quirks_reach_properties
     );
 
     /// `acpi_battery_update` wakes the system for a critical battery or

@@ -59,11 +59,15 @@
 //!   [`crate::i2c_hid_pm`] via
 //!   [`crate::hid_goodix::needs_delayed_wakeup_after_resume`],
 //!   which delegates to this table.
-//! - `RESET_ON_RESUME`, `NO_SLEEP_ON_SUSPEND`, `RE_POWER_ON` —
-//!   table rows present so the lookup is complete, but their
-//!   behaviour lives on the suspend/resume/probe paths owned by
-//!   issues #2815/#2816; they are not consumed yet and must not
-//!   be silently dropped from the table when those lanes land.
+//! - `RESET_ON_RESUME` — wired in [`crate::i2c_hid_pm`]'s resume
+//!   path (issue #2816, Linux `i2c_hid_core_resume`): only a
+//!   device with this quirk is RESET on resume; every other
+//!   device just gets `SET_POWER(ON)`.
+//! - `NO_SLEEP_ON_SUSPEND`, `RE_POWER_ON` — table rows present so
+//!   the lookup is complete, but their behaviour lives on the
+//!   suspend/probe paths owned by issue #2815; they are not
+//!   consumed yet and must not be silently dropped from the table
+//!   when that lane lands.
 
 /// `HID_ANY_ID` (`include/linux/hid.h`): wildcard product ID —
 /// the quirk applies to every product of the vendor.

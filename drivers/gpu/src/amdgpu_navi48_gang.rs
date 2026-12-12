@@ -56,6 +56,101 @@ pub(super) fn plan(engine: &dyn Engine, submission: &Submission) -> Result<Optio
         leader: *rings.last().ok_or(FsError::InvalidData)? as usize,
     }))
 }
+/// One gang waiting for the gang drainer: both constituent tickets were
+/// reserved at queue time and the leader already returned to the ioctl,
+/// exactly as a single-ring job's ticket is. The drainer waits the
+/// dependencies and emits; the ioctl never waits for ring space.
+pub(super) struct QueuedGang {
+    pub vm: crate::amdgpu_vm::VmState,
+    pub submission: Submission,
+    pub health: Arc<Health>,
+    pub deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    pub pair: Pair,
+    pub tickets: [u64; 2],
+}
+impl core::fmt::Debug for QueuedGang {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("QueuedGang")
+            .field("tickets", &self.tickets)
+            .field("leader", &self.pair.leader)
+            .finish()
+    }
+}
+
+/// The gang FIFO (Linux's scheduler queue for a gang entity): one
+/// drainer serves it in order, so gangs emit in reservation order on
+/// both rings. Mirrors `amdgpu_cs::SubmitQueue`'s drainer protocol.
+#[derive(Debug)]
+pub(super) struct GangQueue {
+    jobs: narf_lib::sync::IrqSafeSpinLock<alloc::collections::VecDeque<QueuedGang>>,
+    draining: core::sync::atomic::AtomicBool,
+}
+impl GangQueue {
+    pub(super) const fn new() -> Self {
+        Self {
+            jobs: narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::VecDeque::new()),
+            draining: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    /// Push `job`; true when no drainer is serving and the caller must
+    /// spawn one.
+    pub(super) fn push(&self, job: QueuedGang) -> bool {
+        let mut jobs = self.jobs.lock();
+        jobs.push_back(job);
+        !self
+            .draining
+            .swap(true, core::sync::atomic::Ordering::AcqRel)
+    }
+    pub(super) fn pop(&self) -> Option<QueuedGang> {
+        self.jobs.lock().pop_front()
+    }
+    fn push_front(&self, job: QueuedGang) {
+        self.jobs.lock().push_front(job);
+    }
+    /// Stand the drainer down; true only when provably empty.
+    pub(super) fn stand_down(&self) -> bool {
+        let jobs = self.jobs.lock();
+        if jobs.is_empty() {
+            self.draining
+                .store(false, core::sync::atomic::Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// A popped gang the drainer owns: dropping the drainer future before
+/// emission puts the gang back at the head instead of losing it (and
+/// stranding its reserved tickets). Disarm once emitted or failed.
+pub(super) struct RequeueGangOnDrop<'a> {
+    queue: &'a GangQueue,
+    job: Option<QueuedGang>,
+}
+impl<'a> RequeueGangOnDrop<'a> {
+    pub(super) fn new(queue: &'a GangQueue, job: QueuedGang) -> Self {
+        Self {
+            queue,
+            job: Some(job),
+        }
+    }
+    pub(super) fn job(&self) -> &QueuedGang {
+        self.job
+            .as_ref()
+            .expect("a live guard always holds its gang")
+    }
+    pub(super) fn disarm(mut self) {
+        self.job.take();
+    }
+}
+impl Drop for RequeueGangOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            self.queue.push_front(job);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Gang {
     tickets: [u64; 2],
@@ -135,14 +230,6 @@ impl Submitter {
     pub(super) fn complete(&self, completed: [u32; RINGS], ticket: u64) -> bool {
         self.gangs.lock().done(completed, ticket)
     }
-    /// Abandon a gang attempt's reserved tickets (its jobs never
-    /// published), so the next publication does not consume them.
-    fn unreserve_tickets(&self, tickets: [u64; 2]) {
-        let mut watches = self.watch.lock();
-        for (ring, ticket) in tickets.iter().enumerate() {
-            watches[ring].unreserve(*ticket as u32);
-        }
-    }
     /// Stop every ledger and persist errors for already-finished leaders.
     /// A failed constituent is never replayed independently of its peer.
     pub(super) fn stop_all(&self) {
@@ -152,17 +239,77 @@ impl Submitter {
             gangs.stop(&mut watches);
         }
     }
+    /// A queued gang failed before emission: record the error on both
+    /// constituent tickets and abandon their reservations, so waiters
+    /// see the failure and the next publication does not consume them.
+    pub(super) fn fail_gang(&self, tickets: [u64; 2], error: FsError) {
+        let mut watches = self.watch.lock();
+        for (ring, ticket) in tickets.iter().enumerate() {
+            watches[ring].fail_ticket(*ticket as u32, error);
+            watches[ring].unreserve(*ticket as u32);
+        }
+    }
+    /// Serve the gang queue until it empties: wait each gang's
+    /// dependencies (bounded, as the single-ring drainers do), emit it,
+    /// and record any pre-emission failure on both tickets.
+    pub(super) async fn drain_gangs(self: Arc<Self>) {
+        loop {
+            let Some(popped) = self.gang_queue.pop() else {
+                if self.gang_queue.stand_down() {
+                    return;
+                }
+                continue;
+            };
+            let guard = RequeueGangOnDrop::new(&self.gang_queue, popped);
+            let job = guard.job();
+            let tickets = job.tickets;
+            let failed = if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+                job.health.mark_canceled();
+                Some(FsError::Canceled)
+            } else if let Some(error) = job.health.error() {
+                Some(error)
+            } else if let Err(error) =
+                crate::amdgpu_cs::wait_deps(self.card, &job.deps, crate::amdgpu_cs::dep_deadline())
+                    .await
+            {
+                Some(error)
+            } else {
+                // Pair is not Copy (its IB buckets are Vecs); rebuild the
+                // buckets for the emit from the queued job's own copy by
+                // cloning the small per-ring IB lists.
+                let pair = Pair {
+                    ibs: [job.pair.ibs[0].clone(), job.pair.ibs[1].clone()],
+                    leader: job.pair.leader,
+                };
+                self.submit_gang(&job.vm, &job.submission, &job.health, pair, tickets)
+                    .await
+                    .err()
+            };
+            if let Some(error) = failed {
+                self.fail_gang(tickets, error);
+            }
+            guard.disarm();
+        }
+    }
     pub(super) fn abort_gangs(&self, reason: &'static str) {
         self.stop_all();
         self.request_device_recovery(reason);
     }
+    /// Emit one queued gang whose constituent `tickets` were reserved at
+    /// queue time. Runs in the gang drainer, never the ioctl: Busy
+    /// (VMID unavailable, full ring) parks on the fence change sequence
+    /// instead of serializing the submitting CPU behind the GPU. An
+    /// error is pre-publication only; the caller records it on both
+    /// tickets. A publication failure keeps the accepted receipt, as
+    /// before.
     pub(super) async fn submit_gang(
         &self,
         vm: &crate::amdgpu_vm::VmState,
         submission: &Submission,
         health: &Arc<Health>,
         pair: Pair,
-    ) -> Result<u64, FsError> {
+        tickets: [u64; 2],
+    ) -> Result<(), FsError> {
         if vm.geometry() != crate::amdgpu_vm::Geometry::GMC12 {
             return Err(FsError::InvalidData);
         }
@@ -195,6 +342,7 @@ impl Submitter {
         let deadline =
             narf_time::monotonic_ns().saturating_add(crate::amdgpu_ring_watch::JOB_TIMEOUT_NS);
         loop {
+            let observed = crate::amdgpu_fence_navi22::change_sequence();
             // Sample progress WITHOUT the owner: a stale sample is
             // conservative for VMID reuse, and a fence sample on these
             // rings must never block another ring's emit.
@@ -222,19 +370,15 @@ impl Submitter {
                     }
                 }
             }
+            // A partial publication must be able to stop every ledger
+            // and persist completed leaders without allocating afterward.
             let error_slots = self.gangs.lock().0.len() + 1;
-            let tickets = {
+            {
                 let mut watches = self.watch.lock();
-                // A partial publication must be able to stop every ledger
-                // and persist completed leaders without allocating afterward.
                 for watch in watches.iter_mut() {
                     watch.reserve_errors(error_slots)?;
                 }
-                [
-                    u64::from(watches[0].reserve()?),
-                    (1 << 32) | u64::from(watches[1].reserve()?),
-                ]
-            };
+            }
             // Private tentative VMID state; a refusal never changes live
             // grants or LUT/flush ordering. Concurrent GC12 flushes of the
             // same root/PASID follow normal VmidManager rules on each ring.
@@ -274,30 +418,25 @@ impl Submitter {
                 Ok(prepared) => prepared,
                 Err(queues::Error::Busy) => {
                     drop(owner);
-                    // The retry reserves fresh tickets next iteration;
-                    // abandon this iteration's, so they are not consumed
-                    // by a later publication.
-                    self.unreserve_tickets(tickets);
                     if narf_time::monotonic_ns() >= deadline {
                         return Err(FsError::Busy);
                     }
-                    narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant())
-                        .await;
+                    // Park until a completion notify (the interrupt
+                    // worker) or the old 100 us retry cap, whichever is
+                    // first; the reserved tickets are kept across retries
+                    // so ticket order is reservation order.
+                    let cap = deadline.min(narf_time::monotonic_ns().saturating_add(100_000));
+                    crate::amdgpu_fence_navi22::wait_change(observed, cap).await;
                     continue;
                 }
                 Err(queues::Error::Invalid) => {
-                    self.unreserve_tickets(tickets);
                     return Err(FsError::InvalidData);
                 }
                 Err(_) => {
-                    self.unreserve_tickets(tickets);
                     return Err(FsError::NoDevice);
                 }
             };
-            if let Err(error) = self.gangs.lock().reserve() {
-                self.unreserve_tickets(tickets);
-                return Err(error);
-            }
+            self.gangs.lock().reserve()?;
             let physical = prepared.sequences();
             // Register every receipt and the aggregate before the FIRST
             // possible WPTR write. No await separates receipts from publication.
@@ -332,7 +471,7 @@ impl Submitter {
                 // Asynchronous device error, with the accepted aggregate
                 // receipt. Generic CS must still attach BO/syncobj fences.
             }
-            return Ok(tickets[pair.leader]);
+            return Ok(());
         }
     }
 }

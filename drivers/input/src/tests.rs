@@ -6825,6 +6825,7 @@ mod i2c_hid_touch_smokes {
                     x: f.x as i32,
                     y: f.y as i32,
                     pressure: f.pressure as i32,
+                    touch_major: Some(f.w_x.max(f.w_y) as i32),
                 })
                 .collect();
             let mut state = crate::rmi4_core::Rmi4PumpState::new();
@@ -9276,16 +9277,18 @@ kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f01_extended_query_walk);
 fn smoke_rmi4_f11_finger_decode() -> TestResult {
     use narf_input::rmi4::{Finger, TouchpadReport};
     // One finger active. state-byte 0b01 → state=01 (present accurate)
-    // for finger 0. Finger record: x_hi=0x12, y_hi=0x34, packed_lo=0x56
-    // (x_lo=5, y_lo=6), w_x=7, w_y=8 → x = (0x12<<4)|5 = 0x125,
-    // y = (0x34<<4)|6 = 0x346.
+    // for finger 0. Finger record (issue #2768, Linux
+    // `rmi_f11_abs_pos_process`): x_hi=0x12, y_hi=0x34,
+    // packed_lo=0x65 (y_lo=6 in bits[7..4], x_lo=5 in bits[3..0]),
+    // widths byte 0x87 (w_y=8, w_x=7), z=0x40
+    // → x = (0x12<<4)|5 = 0x125, y = (0x34<<4)|6 = 0x346.
     let mut buf = [0u8; 1 + Finger::REPORT_SIZE];
     buf[0] = 0b01;
     buf[1] = 0x12;
     buf[2] = 0x34;
-    buf[3] = 0x56;
-    buf[4] = 7;
-    buf[5] = 8;
+    buf[3] = 0x65;
+    buf[4] = 0x87;
+    buf[5] = 0x40;
     let rep = match TouchpadReport::parse(&buf, 1) {
         Ok(r) => r,
         Err(_) => return TestResult::Fail("parse"),
@@ -9299,6 +9302,9 @@ fn smoke_rmi4_f11_finger_decode() -> TestResult {
     }
     if f.w_x != 7 || f.w_y != 8 {
         return TestResult::Fail("width decode");
+    }
+    if f.z != 0x40 {
+        return TestResult::Fail("pressure (z) decode");
     }
     TestResult::Pass
 }
@@ -10338,12 +10344,14 @@ fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
         x,
         y,
         pressure: 10,
+        touch_major: None,
     };
     let absent = Rmi4Contact {
         present: false,
         x: 0,
         y: 0,
         pressure: 0,
+        touch_major: None,
     };
     let no_pointer = |what: &'static str| -> Option<TestResult> {
         if pop_pointer().is_some() {
@@ -10469,6 +10477,7 @@ fn smoke_rmi4_pump_emits_mapped_buttons() -> TestResult {
         x: 100,
         y: 200,
         pressure: 10,
+        touch_major: None,
     };
     let drain = || {
         let mut events = alloc::vec::Vec::new();
@@ -10560,6 +10569,7 @@ fn smoke_rmi4_pump_twelve_contacts() -> TestResult {
         x: 100 + i as i32 * 10,
         y: 200,
         pressure: 10,
+        touch_major: None,
     });
     if pump.pump_contacts(None, &contacts, Some((false, false, false)), bounds) != 12 {
         return TestResult::Fail("12-contact frame must push 12 TouchEvents");
@@ -10638,12 +10648,14 @@ fn smoke_rmi4_pump_tracking_ids_fresh_after_release() -> TestResult {
         x,
         y,
         pressure: 10,
+        touch_major: None,
     };
     let absent = Rmi4Contact {
         present: false,
         x: 0,
         y: 0,
         pressure: 0,
+        touch_major: None,
     };
     let drain = || {
         let mut events = alloc::vec::Vec::new();
@@ -10792,12 +10804,14 @@ fn smoke_rmi4_pump_tracking_ids_wrap_at_trkid_max() -> TestResult {
         x: 100,
         y: 200,
         pressure: 10,
+        touch_major: None,
     };
     let absent = Rmi4Contact {
         present: false,
         x: 0,
         y: 0,
         pressure: 0,
+        touch_major: None,
     };
     let down_id = |pump: &mut Rmi4PumpState| -> Option<i32> {
         pump.pump_contacts(None, &[contact], Some((false, false, false)), bounds);
@@ -11604,6 +11618,80 @@ kernel_test_in!(
     smoke_mt_button1_press_emits_pointer_left
 );
 
+fn smoke_mt_class_pump_emits_btn_touch_and_tool_keys() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, btn, init_global_ring, pop_button};
+    init_global_ring(64);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 5);
+    // One finger down: BTN_TOUCH + BTN_TOOL_FINGER rising edges
+    // (issues #2804/#2808; Linux input_mt_sync_frame).
+    let f1 = __build_ptp_decoded_for_test(&[(1, true, 100, 200)], false);
+    let _ = dev.pump_ptp(&f1);
+    let b = match pop_button() {
+        Some(b) => b,
+        None => return TestResult::Fail("expected BTN_TOUCH press"),
+    };
+    if b.code != btn::BTN_TOUCH || !b.pressed {
+        return TestResult::Fail("first button edge must be BTN_TOUCH press");
+    }
+    let b = match pop_button() {
+        Some(b) => b,
+        None => return TestResult::Fail("expected BTN_TOOL_FINGER press"),
+    };
+    if b.code != btn::BTN_TOOL_FINGER || !b.pressed {
+        return TestResult::Fail("second button edge must be BTN_TOOL_FINGER press");
+    }
+    // Second finger: FINGER falls, DOUBLETAP rises, BTN_TOUCH held.
+    let f2 = __build_ptp_decoded_for_test(&[(1, true, 100, 200), (2, true, 300, 400)], true);
+    let _ = dev.pump_ptp(&f2);
+    let b = match pop_button() {
+        Some(b) => b,
+        None => return TestResult::Fail("expected BTN_TOOL_FINGER release"),
+    };
+    if b.code != btn::BTN_TOOL_FINGER || b.pressed {
+        return TestResult::Fail("BTN_TOOL_FINGER must fall at two fingers");
+    }
+    let b = match pop_button() {
+        Some(b) => b,
+        None => return TestResult::Fail("expected BTN_TOOL_DOUBLETAP press"),
+    };
+    if b.code != btn::BTN_TOOL_DOUBLETAP || !b.pressed {
+        return TestResult::Fail("BTN_TOOL_DOUBLETAP must rise at two fingers");
+    }
+    // release_contacts (reset/resume/unregister): both slots up,
+    // BTN_TOUCH + DOUBLETAP falling edges, button state reset.
+    if dev.release_contacts() != 2 {
+        return TestResult::Fail("release_contacts must release both contacts");
+    }
+    let b = match pop_button() {
+        Some(b) => b,
+        None => return TestResult::Fail("expected BTN_TOUCH release"),
+    };
+    if b.code != btn::BTN_TOUCH || b.pressed {
+        return TestResult::Fail("BTN_TOUCH must fall on release_contacts");
+    }
+    let b = match pop_button() {
+        Some(b) => b,
+        None => return TestResult::Fail("expected BTN_TOOL_DOUBLETAP release"),
+    };
+    if b.code != btn::BTN_TOOL_DOUBLETAP || b.pressed {
+        return TestResult::Fail("BTN_TOOL_DOUBLETAP must fall on release_contacts");
+    }
+    if !dev.snapshot_active_contacts().is_empty() {
+        return TestResult::Fail("slots must be empty after release_contacts");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_class_pump_emits_btn_touch_and_tool_keys
+);
+
 fn smoke_mt_apple_class_lookup_carries_apple_quirks() -> TestResult {
     use crate::hid_multitouch::{lookup_class, MtClass, MtQuirks};
     let e = lookup_class(MtClass::Apple);
@@ -11623,19 +11711,97 @@ kernel_test_in!(
     smoke_mt_apple_class_lookup_carries_apple_quirks
 );
 
-fn smoke_mt_win8_class_defaults_to_five_contacts() -> TestResult {
+fn smoke_mt_generic_classes_carry_linux_bundles() -> TestResult {
+    use crate::hid_multitouch::{class_table_len, lookup_class, MtClass, MtQuirks};
+    // Issue #2800 slice: the generic/Win8 classes Linux carries
+    // between ConfidenceMinusOne and Apple, with their bundles
+    // (hid-multitouch.c:528-658 at v7.4-rc5).
+    if class_table_len() != 17 {
+        return TestResult::Fail("class table should carry 17 entries");
+    }
+    let dual = lookup_class(MtClass::DualInrangeContactId);
+    if !dual.quirks.contains(MtQuirks::VALID_IS_INRANGE)
+        || !dual.quirks.contains(MtQuirks::SLOT_IS_CONTACTID)
+        || dual.max_contacts != 2
+    {
+        return TestResult::Fail("DualInrangeContactId bundle wrong");
+    }
+    let dual_n = lookup_class(MtClass::DualInrangeContactNumber);
+    if !dual_n.quirks.contains(MtQuirks::SLOT_IS_CONTACTNUMBER) || dual_n.max_contacts != 2 {
+        return TestResult::Fail("DualInrangeContactNumber bundle wrong");
+    }
+    let inrange_n = lookup_class(MtClass::InrangeContactNumber);
+    if !inrange_n.quirks.contains(MtQuirks::VALID_IS_INRANGE)
+        || !inrange_n.quirks.contains(MtQuirks::SLOT_IS_CONTACTNUMBER)
+    {
+        return TestResult::Fail("InrangeContactNumber bundle wrong");
+    }
+    let force = lookup_class(MtClass::Win8ForceMultiInput);
+    if !force.quirks.contains(MtQuirks::FORCE_MULTI_INPUT)
+        || force.quirks.contains(MtQuirks::NOT_SEEN_MEANS_UP)
+    {
+        return TestResult::Fail("Win8ForceMultiInput bundle wrong");
+    }
+    let no_wake = lookup_class(MtClass::Win8DisableWakeup);
+    if !no_wake.quirks.contains(MtQuirks::DISABLE_WAKEUP) {
+        return TestResult::Fail("Win8DisableWakeup missing DISABLE_WAKEUP");
+    }
+    let no_sticky = lookup_class(MtClass::Win8NoStickyFingers);
+    if no_sticky.quirks.contains(MtQuirks::STICKY_FINGERS)
+        || !no_sticky.quirks.contains(MtQuirks::WIN8_PTP_BUTTONS)
+    {
+        return TestResult::Fail("Win8NoStickyFingers bundle wrong");
+    }
+    let keep = lookup_class(MtClass::Win8KeepLatencyOnClose);
+    if !keep.quirks.contains(MtQuirks::KEEP_LATENCY_ON_CLOSE) {
+        return TestResult::Fail("Win8KeepLatencyOnClose missing quirk");
+    }
+    // Quirk bits 24-26 exist with Linux values.
+    if MtQuirks::YOGABOOK9I.bits() != 1 << 24
+        || MtQuirks::KEEP_LATENCY_ON_CLOSE.bits() != 1 << 25
+        || MtQuirks::IGNORE_FEATURE_ID_MISMATCH.bits() != 1 << 26
+    {
+        return TestResult::Fail("quirk bits 24-26 wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_generic_classes_carry_linux_bundles
+);
+
+fn smoke_mt_attach_clamps_max_contacts_to_slot_table() -> TestResult {
+    use crate::hid_multitouch::{MtClass, __attach_synth_pad_for_test, MAX_SLOTS};
+    // Issue #2800: admission above MAX_SLOTS must clamp, not
+    // strand contacts in slots the pump cannot allocate.
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 32);
+    if dev.max_contacts != MAX_SLOTS as u8 {
+        return TestResult::Fail("max_contacts not clamped to MAX_SLOTS");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_attach_clamps_max_contacts_to_slot_table
+);
+
+fn smoke_mt_win8_class_defaults_to_ten_contacts() -> TestResult {
     use crate::hid_mt_features::DEFAULT_MAX_CONTACTS;
     use crate::hid_multitouch::{MtClass, __attach_synth_pad_for_test};
+    // Linux MT_DEFAULT_MAXCONTACT = 10 (issue #2800).
+    if DEFAULT_MAX_CONTACTS != 10 {
+        return TestResult::Fail("DEFAULT_MAX_CONTACTS should match Linux 10");
+    }
     let dev = __attach_synth_pad_for_test(MtClass::Win8, 0);
     if dev.max_contacts != DEFAULT_MAX_CONTACTS {
-        return TestResult::Fail("Win8 attach should default max_contacts to 5");
+        return TestResult::Fail("Win8 attach should default max_contacts to 10");
     }
     Ok::<(), ()>(()).err().ok_or(()).err();
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/input/hid-multitouch",
-    smoke_mt_win8_class_defaults_to_five_contacts
+    smoke_mt_win8_class_defaults_to_ten_contacts
 );
 
 fn smoke_mt_touchscreen_emits_abs_x_y_without_slot_first() -> TestResult {
@@ -16370,11 +16536,16 @@ mod psmouse_smokes {
     fn smoke_psmouse_synaptics_detect_knock() -> TestResult {
         // Synaptics pad in relative mode: GETINFO answers [?, 0x47, ?],
         // then it also answers the IntelliMouse knock (pads emulate
-        // IMPS in relative mode — Linux records Synaptics hardware
-        // AND negotiates the wheel protocol).
-        let replies = [
-            0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0xAA, 0x00, 0x03, 0x00, 0x03,
-        ];
+        // IMPS in relative mode — NARF records Synaptics hardware
+        // AND negotiates the wheel protocol as the relative-mode
+        // fallback; absolute enablement is the caller's next step).
+        // No Elantech magic-knock reply is queued: under Linux
+        // first-match-wins order (`psmouse_extensions` returns from
+        // `synaptics_init` before ALPS/Elantech/TrackPoint are
+        // tried, issue #2832) the knock must never be sent, so a
+        // device answering both the Synaptics and Elantech knocks
+        // negotiates as Synaptics.
+        let replies = [0x00, 0x47, 0x00, 0xAA, 0x00, 0x03, 0x00, 0x03];
         let mut fake = FakePs2::new(&replies);
         let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Synaptics {
@@ -16383,16 +16554,83 @@ mod psmouse_smokes {
         if proto != PsmouseProtocol::IntelliMouse {
             return TestResult::Fail("Synaptics pad must still negotiate IntelliMouse wheel");
         }
-        // ALPS must NOT be probed once Synaptics matched (the ALPS
-        // E6 knock would confuse the pad — Linux skips it too).
-        // Elantech IS still probed after a Synaptics match (Linux
-        // keeps probing vendor protocols until one claims the
-        // device); the pad fails its magic knock.
+        if elantech_info().is_some() {
+            return TestResult::Fail("Synaptics claim must not leave Elantech info behind");
+        }
+        // ALPS, Elantech, and TrackPoint must NOT be probed once
+        // Synaptics matched (first-match-wins, Linux order).
         let mut want: Vec<u8> = Vec::new();
         for _ in 0..4 {
             want.extend_from_slice(&[0xE8, 0x00]);
         }
         want.push(0xE9);
+        // RESET_DIS, then the full reset, before the wheel knocks.
+        want.push(0xF6);
+        want.push(0xFF);
+        want.extend_from_slice(&set_rate(200));
+        want.extend_from_slice(&set_rate(100));
+        want.extend_from_slice(&set_rate(80));
+        want.push(0xF2);
+        want.extend_from_slice(&set_rate(200));
+        want.extend_from_slice(&set_rate(200));
+        want.extend_from_slice(&set_rate(80));
+        want.push(0xF2);
+        want.extend_from_slice(&set_rate(200));
+        want.extend_from_slice(&set_rate(100));
+        want.extend_from_slice(&set_rate(80));
+        want.push(0xF2);
+        if fake.sent != want {
+            return TestResult::Fail(
+                "Synaptics wire sequence wrong (ALPS/Elantech/TrackPoint must be skipped)",
+            );
+        }
+        if fake
+            .sent
+            .windows(6)
+            .any(|w| w == [0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9])
+            || fake.sent.contains(&0xE1)
+        {
+            return TestResult::Fail("Elantech/TrackPoint probe ran after a Synaptics claim");
+        }
+        if !fake.replies.is_empty() {
+            return TestResult::Fail("Synaptics negotiate did not consume all replies");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_synaptics_detect_knock
+    );
+
+    fn smoke_psmouse_alps_enable_fail_falls_through_to_elantech() -> TestResult {
+        // First-match-wins must not over-claim: an ALPS pad that
+        // detects (E6 + E7) but whose identify fails (EC report
+        // matches no model) has not claimed the device, so the
+        // Elantech and TrackPoint probes still run after it — the
+        // Linux `alps_init` failure path in `psmouse_extensions`.
+        // Here both fail too, and the pad stays a relative mouse
+        // with ALPS hardware recorded for the name/fallback.
+        let replies = [
+            0x00, 0x00, 0x00, // Synaptics GETINFO: no
+            0x00, 0x00, 0x0A, // ALPS detect E6
+            0x73, 0x02, 0x64, // ALPS detect E7
+            0x00, 0x00, 0x0A, // identify E6
+            0x73, 0x02, 0x64, // identify E7
+            0x00, 0x00, 0x00, // identify EC: no known model
+            0x00, 0x00, 0x00, // Elantech magic knock: no
+            0xAA, 0x00, // reset BAT + ID
+            0x03, 0x00, 0x03, // wheel GETIDs: IntelliMouse
+        ];
+        let mut fake = FakePs2::new(&replies);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
+        if hw != PsmouseHardware::Alps || proto != PsmouseProtocol::IntelliMouse {
+            return TestResult::Fail("failed ALPS enablement must stay a relative ALPS mouse");
+        }
+        if alps_info().is_some() || elantech_info().is_some() {
+            return TestResult::Fail("failed enablement must not leave vendor info behind");
+        }
+        let mut want = alps_negotiate_prefix_sent();
+        // Elantech magic knock, then TrackPoint secondary ID.
         want.extend_from_slice(&[0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9]);
         want.push(0xE1);
         // RESET_DIS, then the full reset, before the wheel knocks.
@@ -16411,13 +16649,16 @@ mod psmouse_smokes {
         want.extend_from_slice(&set_rate(80));
         want.push(0xF2);
         if fake.sent != want {
-            return TestResult::Fail("Synaptics wire sequence wrong (ALPS must be skipped)");
+            return TestResult::Fail("ALPS-fail fall-through wire sequence wrong");
+        }
+        if !fake.replies.is_empty() {
+            return TestResult::Fail("ALPS-fail negotiate did not consume all replies");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/input/psmouse",
-        smoke_psmouse_synaptics_detect_knock
+        smoke_psmouse_alps_enable_fail_falls_through_to_elantech
     );
 
     /// Wire prefix shared by every ALPS negotiation fixture: the
@@ -18781,21 +19022,23 @@ mod smbus_rmi_smokes {
                 .lock()
                 .push((OP_WRITE_BLOCK, cmd, data.to_vec()));
             if cmd >= 0x80 {
-                // Mapping-table write: [cmd, rmiaddr_lo,
-                // rmiaddr_hi, readcount, flags].
-                if data.len() != 5 || data[0] != cmd {
+                // Mapping-table write: payload only —
+                // [rmiaddr_lo, rmiaddr_hi, readcount, flags],
+                // no echoed command code (issue #2785).
+                if data.len() != 4 {
                     return Err(SmbusError::Failed);
                 }
-                let rmiaddr = u16::from_le_bytes([data[1], data[2]]);
-                self.map.lock()[(cmd - 0x80) as usize] = (rmiaddr, data[3]);
+                let rmiaddr = u16::from_le_bytes([data[0], data[1]]);
+                self.map.lock()[(cmd - 0x80) as usize] = (rmiaddr, data[2]);
                 return Ok(());
             }
-            // Data write: data[0] echoes the command code.
-            if cmd >= 8 || data.is_empty() || data[0] != cmd {
+            // Data write: payload bytes only, no echoed
+            // command code (issue #2785).
+            if cmd >= 8 || data.is_empty() {
                 return Err(SmbusError::Failed);
             }
             let (rmiaddr, _) = self.map.lock()[cmd as usize];
-            for (i, b) in data.iter().skip(1).enumerate() {
+            for (i, b) in data.iter().enumerate() {
                 self.write_mem(rmiaddr.wrapping_add(i as u16), *b);
             }
             Ok(())
@@ -18937,12 +19180,12 @@ mod smbus_rmi_smokes {
             return TestResult::Fail("image has no F$11");
         }
         // First mapping write programs slot 0 for the PDT read
-        // at 0xE9 (6 bytes): [0x80, 0xE9, 0x00, 0x06, 0x00] —
+        // at 0xE9 (6 bytes): payload [0xE9, 0x00, 0x06, 0x00] —
         // flags 0, because this is a read (Linux
         // `rmi_smb_get_command_code`).
         let writes = fake.writes.lock();
         if !writes.iter().any(|(op, cmd, data)| {
-            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0x80, 0xE9, 0x00, 0x06, 0x00]
+            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0xE9, 0x00, 0x06, 0x00]
         }) {
             return TestResult::Fail("first v2 mapping write wrong (read flags must be 0)");
         }
@@ -18990,23 +19233,20 @@ mod smbus_rmi_smokes {
         if back != [0xAA, 0xBB, 0xCC] {
             return TestResult::Fail("v2 write/read round trip mismatch");
         }
-        // The 3-byte write is one block write whose data echoes
-        // the command code first, then the payload.
+        // The 3-byte write is one block write whose data is
+        // the payload only — no echoed command code (#2785).
         let writes = fake.writes.lock();
         let data_writes: Vec<&(u8, u8, Vec<u8>)> = writes
             .iter()
             .filter(|(op, cmd, data)| {
-                *op == OP_WRITE_BLOCK
-                    && *cmd < 8
-                    && data.len() == 4
-                    && data[1..] == [0xAA, 0xBB, 0xCC]
+                *op == OP_WRITE_BLOCK && *cmd < 8 && data.as_slice() == [0xAA, 0xBB, 0xCC]
             })
             .collect();
         if data_writes.len() != 1 {
             return TestResult::Fail("v2 multi-byte write must be one block write");
         }
-        if data_writes[0].2[0] != data_writes[0].1 {
-            return TestResult::Fail("v2 block write must echo the command code first");
+        if data_writes[0].2.len() != 3 {
+            return TestResult::Fail("v2 block write must carry payload only");
         }
         // The write landed in the device image.
         if fake.mem.lock()[0x40..0x43] != [0xAA, 0xBB, 0xCC] {
@@ -19049,7 +19289,7 @@ mod smbus_rmi_smokes {
         }
         let writes = fake.writes.lock();
         if !writes.iter().any(|(op, cmd, data)| {
-            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0x80, 0xE9, 0x00, 0x06, 0x00]
+            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0xE9, 0x00, 0x06, 0x00]
         }) {
             return TestResult::Fail("v3 mapping write wrong (read flags must be 0)");
         }
@@ -19073,12 +19313,12 @@ mod smbus_rmi_smokes {
             return TestResult::Fail("v2 probe missed F$12");
         }
         // First mapping write programs slot 0 for the PDT read
-        // at 0xE9 (6 bytes): [0x80, 0xE9, 0x00, 0x06, 0x00] —
+        // at 0xE9 (6 bytes): payload [0xE9, 0x00, 0x06, 0x00] —
         // flags 0, because this is a read (Linux
         // `rmi_smb_get_command_code`).
         let writes = fake.writes.lock();
         if !writes.iter().any(|(op, cmd, data)| {
-            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0x80, 0xE9, 0x00, 0x06, 0x00]
+            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0xE9, 0x00, 0x06, 0x00]
         }) {
             return TestResult::Fail("first v2 mapping write wrong (read flags must be 0)");
         }
@@ -19128,14 +19368,14 @@ mod smbus_rmi_smokes {
         smoke_smbus_rmi_v2_mapping_table_and_block_read
     );
 
-    fn smoke_smbus_rmi_v2_write_chunks_at_31() -> TestResult {
+    fn smoke_smbus_rmi_v2_write_chunks_at_32() -> TestResult {
         let fake = FakeSmbus::new(synaptics_page0(), 0x01); // v2
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
             return TestResult::Fail("v2 probe_version failed");
         }
-        // 40 bytes → chunks of 31 + 9 (the echoed command code
-        // is the 32nd block byte).
+        // 40 bytes → chunks of 32 + 8 (payload only, capped at
+        // the 32-byte SMBus block limit, issue #2785).
         if t.write_block(0x03, &[0x55; 40]).is_err() {
             return TestResult::Fail("v2 write failed");
         }
@@ -19147,11 +19387,11 @@ mod smbus_rmi_smokes {
         if data_writes.len() != 2 {
             return TestResult::Fail("40-byte v2 write must be two block writes");
         }
-        if data_writes[0].2.len() != 32 || data_writes[1].2.len() != 10 {
-            return TestResult::Fail("v2 write chunks must be 32 and 10 bytes on the wire");
+        if data_writes[0].2.len() != 32 || data_writes[1].2.len() != 8 {
+            return TestResult::Fail("v2 write chunks must be 32 and 8 payload bytes");
         }
-        if data_writes[0].2[0] != data_writes[0].1 || data_writes[1].2[0] != data_writes[1].1 {
-            return TestResult::Fail("v2 block writes must echo the command code first");
+        if data_writes.iter().any(|w| w.2.iter().any(|b| *b != 0x55)) {
+            return TestResult::Fail("v2 block writes must carry payload only");
         }
         // Both chunks programmed mapping slots with flags WE
         // (0x01): writes — unlike reads — set the flag (Linux
@@ -19160,7 +19400,7 @@ mod smbus_rmi_smokes {
             .iter()
             .filter(|(op, cmd, _)| *op == OP_WRITE_BLOCK && *cmd >= 0x80)
             .collect();
-        if map_writes.len() != 2 || map_writes.iter().any(|w| w.2[4] != 0x01) {
+        if map_writes.len() != 2 || map_writes.iter().any(|w| w.2[3] != 0x01) {
             return TestResult::Fail("v2 write mapping entries must carry flags WE (0x01)");
         }
         drop(writes);
@@ -19173,7 +19413,7 @@ mod smbus_rmi_smokes {
     }
     kernel_test_in!(
         "drivers/input/smbus-rmi",
-        smoke_smbus_rmi_v2_write_chunks_at_31
+        smoke_smbus_rmi_v2_write_chunks_at_32
     );
 
     fn smoke_smbus_rmi_rejects_unknown_version() -> TestResult {
@@ -19354,7 +19594,7 @@ mod smbus_rmi_smokes {
             .iter()
             .filter(|(op, cmd, _)| *op == OP_WRITE_BLOCK && *cmd >= 0x80)
             .collect();
-        if map_writes.len() != 3 || map_writes.iter().any(|w| w.2[4] != 0x00) {
+        if map_writes.len() != 3 || map_writes.iter().any(|w| w.2[3] != 0x00) {
             return TestResult::Fail("descriptor mapping entries must carry flags 0 (reads)");
         }
         TestResult::Pass
@@ -19400,7 +19640,7 @@ mod smbus_rmi_smokes {
             .iter()
             .filter(|(op, cmd, _)| *op == OP_WRITE_BLOCK && *cmd >= 0x80)
             .collect();
-        if map_writes.len() != 2 || map_writes.iter().any(|w| w.2[4] != 0x00) {
+        if map_writes.len() != 2 || map_writes.iter().any(|w| w.2[3] != 0x00) {
             return TestResult::Fail("chunk mapping entries must carry flags 0 (reads)");
         }
         TestResult::Pass
@@ -19843,8 +20083,8 @@ mod smbus_rmi_smokes {
             mem[off] = 0x10 + i as u8; // X high
             mem[off + 1] = 0x20 + i as u8; // Y high
             mem[off + 2] = 0x00; // low nibbles
-            mem[off + 3] = 0x04; // Wx
-            mem[off + 4] = 0x04; // Wy
+            mem[off + 3] = 0x44; // Wy<<4 | Wx
+            mem[off + 4] = 0x40; // z
         }
         mem[0x14] = status;
         mem[0x80] = 0xFF; // F$30: no buttons
@@ -20232,7 +20472,7 @@ mod smbus_rmi_smokes {
                 .lock()
                 .iter()
                 .filter(|(op, cmd, data)| {
-                    *op == OP_WRITE_BLOCK && *cmd < 8 && data.len() == 2 && data[1] == 0x01
+                    *op == OP_WRITE_BLOCK && *cmd < 8 && data.as_slice() == [0x01]
                 })
                 .count()
         };

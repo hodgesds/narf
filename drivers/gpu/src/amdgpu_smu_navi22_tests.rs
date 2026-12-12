@@ -1311,6 +1311,11 @@ fn rdna2_pstates_use_profile_clocks_and_live_dpm_endpoints() -> TestResult {
         let p = run(e.read_pstates(Some(600), Some(900))).unwrap();
         assert_eq!((p.gfx_peak, p.memory_peak), (600, 900));
         assert_eq!(e.state, State::PowerReady);
+        // A fallback-derived table is not cached fill-once: DPM on, the
+        // live table replaces the boot clocks on the next read.
+        e.io.running |= DPM;
+        let p = run(e.read_pstates(Some(600), Some(900))).unwrap();
+        assert_eq!((p.gfx_peak, p.memory_peak), (2600, 1000));
     }
     TestResult::Pass
 }

@@ -5,24 +5,38 @@
 //! Nonblocking EC gate admission for strict firmware receipts. The actual
 //! transaction body remains the same bounded EC command/address/data path.
 
-#[cfg(target_arch = "x86_64")]
-pub(super) fn read_byte(offset: u8) -> Result<u8, super::FieldAccessError> {
-    let _gate = super::try_acquire_ec_txn_gate().ok_or(super::FieldAccessError::Unsupported)?;
+use super::{FieldAccessError, OpRegionInfo, RegionSpace};
+
+/// Run one strict Field access as a single EC span when `region` is
+/// EmbeddedControl: the shared transaction gate is admitted ONCE
+/// (nonblocking; contention fails with `Unsupported`) and held across
+/// every byte of the Field, and a multi-byte Field is bracketed by
+/// burst-enable / burst-disable, as Linux's `acpi_ec_space_handler` does
+/// for one access. Any other region space runs `body` unchanged. The
+/// EmbeddedControl byte accessors below must only run inside `body`.
+pub(super) fn span<T>(
+    region: &OpRegionInfo,
+    bytes: usize,
+    body: impl FnOnce() -> Result<T, FieldAccessError>,
+) -> Result<T, FieldAccessError> {
+    if region.space != RegionSpace::EmbeddedCtl {
+        return body();
+    }
+    let _gate = super::try_acquire_ec_txn_gate().ok_or(FieldAccessError::Unsupported)?;
+    super::ec_burst_span(
+        bytes,
+        super::ec_burst_enable_under_gate,
+        super::ec_burst_disable_under_gate,
+        body,
+    )
+}
+
+/// One RD_EC transaction inside a [`span`] (the gate is already held).
+pub(super) fn read_byte(offset: u8) -> Result<u8, FieldAccessError> {
     super::ec_read_byte_under_gate(offset)
 }
 
-#[cfg(target_arch = "x86_64")]
-pub(super) fn write_byte(offset: u8, value: u8) -> Result<(), super::FieldAccessError> {
-    let _gate = super::try_acquire_ec_txn_gate().ok_or(super::FieldAccessError::Unsupported)?;
+/// One WR_EC transaction inside a [`span`] (the gate is already held).
+pub(super) fn write_byte(offset: u8, value: u8) -> Result<(), FieldAccessError> {
     super::ec_write_byte_under_gate(offset, value)
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(super) fn read_byte(_offset: u8) -> Result<u8, super::FieldAccessError> {
-    Err(super::FieldAccessError::Unsupported)
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(super) fn write_byte(_offset: u8, _value: u8) -> Result<(), super::FieldAccessError> {
-    Err(super::FieldAccessError::Unsupported)
 }

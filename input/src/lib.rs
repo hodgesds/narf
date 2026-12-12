@@ -693,8 +693,10 @@ pub mod btn {
     pub const BTN_TOOL_LENS: u16 = 0x147;
     pub const BTN_TOOL_QUINTTAP: u16 = 0x148;
     pub const BTN_STYLUS3: u16 = 0x149;
-    // 0x14A = BTN_TOUCH — surfaced through MT slot 0 contact, not
-    // through ButtonEvent. Listed here as a reminder.
+    /// Contact present on the surface (Linux `BTN_TOUCH`): the
+    /// class pump derives it from any-active-slot state and
+    /// reports it through `ButtonEvent` (issues #2804/#2808).
+    pub const BTN_TOUCH: u16 = 0x14A;
     pub const BTN_STYLUS: u16 = 0x14B;
     pub const BTN_STYLUS2: u16 = 0x14C;
     pub const BTN_TOOL_DOUBLETAP: u16 = 0x14D;

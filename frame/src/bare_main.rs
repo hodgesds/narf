@@ -1817,6 +1817,26 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     len: r.len,
                 })
                 .collect();
+            // aarch64: the TTBR1 linear map is a fixed window ending at
+            // `direct_map_phys_end` (2 GiB), so RAM above it cannot be
+            // reached through `kernel_ptr`. Drop it here, before the
+            // hugepage and KASAN carves below place anything in it, and
+            // say how much was left out (Linux's arm64 memblock init also
+            // drops memory its linear region cannot cover).
+            #[cfg(target_arch = "aarch64")]
+            let regions = {
+                let limit = narf_memory::direct_map_phys_end();
+                let (kept, dropped) = narf_memory::frame::clip_regions_below(&regions, limit);
+                if dropped != 0 {
+                    let _ = writeln!(
+                        console::Writer,
+                        "  memory: ignoring {} MiB of RAM at or above {:#x} (outside the linear map)",
+                        dropped / (1024 * 1024),
+                        limit
+                    );
+                }
+                kept
+            };
 
             // Hugepage pre-reservation: parse cmdline `hugepages_2m=N`
             // and `hugepages_1g=N`; carve naturally-aligned chunks

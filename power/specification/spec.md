@@ -57,6 +57,24 @@ platform battery all enumerate through it.
 and type failures remain errors. `_BIX`/`_BIF`/`_BST` require integer numeric
 fields and a supported power unit; `_BIX` remains first with `_BIF` fallback.
 AC `_PSR` likewise requires an integer and preserves evaluation failure.
+AC carries Linux's `ac_dmi_table` quirks (`ac::quirks`, matched on the
+SMBIOS system vendor and product name): the Kodlix GK45 (`ac_only`) reads
+on-line without evaluating `_PSR`, and on the ThinkPad e530 an adapter
+`Notify` re-reads `_PSR` only after a one-second EC-settle delay, from a
+delayed work rather than inside the `_Qxx` that issued the `Notify`.
+
+`battery_quirks::apply` is Linux `acpi_battery_quirks`: after both the info
+and `_BST` reads succeed, the sysfs bridge and the power-service snapshot
+correct a percentage-reporting battery (last full 100, rate unknown: last full
+becomes the design capacity, remaining that percentage of it), the 2010/2011
+ThinkPad mAh/mWh unit switch (`LENOVO` + `ThinkPad*` product version and an
+SMBIOS type-22 design capacity ten times `_BIX`'s: design, last-full, warning
+and remaining rescaled by 10000/design voltage) and a degraded battery whose
+remaining capacity overshoots its last-full capacity (clamped). Detection runs
+on every reading against the raw firmware values, which the bridge keeps.
+The battery DMI table's NEC LZ750/LS entry decodes a `_BIX` without its
+revision field (`battery_bix_broken_package`). DMI identity comes from the
+boot SMBIOS table (`BatteryQuirkPlatform::boot`).
 
 The power-supply sysfs bridge publishes only enumerated batteries/adapters.
 A battery's supply exists only while `_STA` reports the battery installed
@@ -2957,10 +2975,14 @@ result into the same `(BatteryInfo, BatteryState)` pair,
 including the `CAPACITY_MODE` 10 mW scaling and the selector
 routing for multi-battery subsystems. Consumers of `snapshot()`
 see one battery abstraction regardless of which transport
-produced it. An SBS battery that fails validation (NAK,
-implausible values, a nonzero status error code, a malformed
-block string) is reported absent by the provider — never
-published with fabricated values.
+produced it. An SBS battery that does not answer (NAK) or whose
+answer cannot be decoded or attributed (an out-of-range SMBus block
+length, a selector routed to the wrong pack) is reported absent by
+the provider — never published with fabricated values. As in
+Linux's SBS driver, values a pack does return are published as read:
+zero capacities, temperature or voltage and a nonzero `BatteryStatus`
+error code do not hide it, a relative state of charge above 100 % is
+clamped to 100, and identity strings trust the SMBus block count.
 
 SBS snapshots and the per-slot charging query use the same charge state.
 A pack flagged fully charged is Full only at zero current; while current

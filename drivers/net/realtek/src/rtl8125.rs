@@ -1491,30 +1491,17 @@ impl RtlNic {
             }
         }
 
-        if let Some(info) =
-            transport.filter(|i| meta.tso_mss.is_some() && i.ip == crate::features::IpVersion::V6)
+        if let Some(patch) = transport
+            .filter(|_| meta.tso_mss.is_some())
+            .and_then(|info| crate::features::ipv6_tso_csum_prep(frame, &info))
         {
             // Linux tcp_v6_gso_csum_prep: zero IPv6 payload length and
             // seed TCP with the zero-length pseudo-header (addresses + TCP).
             // Modify the private DMA copy, never the caller's borrowed frame.
-            let ip = usize::from(info.network_offset);
-            let tcp = usize::from(info.offset);
-            let mut sum = 6u32;
-            for pair in frame[ip + 8..ip + 40].chunks_exact(2) {
-                sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
-            }
-            while sum >> 16 != 0 {
-                sum = (sum & 0xffff) + (sum >> 16);
-            }
-            let seed = (sum as u16).to_be_bytes();
-            // SAFETY: transport validation bounds both headers in this slot.
+            // SAFETY: `ipv6_tso_csum_prep` bounds every offset inside
+            // `frame`, which this slot's buffer now holds.
             unsafe {
-                for (off, value) in [
-                    (ip + 4, 0),
-                    (ip + 5, 0),
-                    (tcp + 16, seed[0]),
-                    (tcp + 17, seed[1]),
-                ] {
+                for (off, value) in patch {
                     self.tx_pool[slot]
                         .cpu_mut_ptr_at::<u8>(off as u64)
                         .write_volatile(value);

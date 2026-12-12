@@ -18959,3 +18959,79 @@ kernel_test_in!(
     "memory",
     smoke_memory_sparse_backing_fork_split_move_discard
 );
+
+/// aarch64's TTBR1 linear map is a fixed window ending at 2 GiB, so RAM the
+/// memory map lists above it must never reach the frame allocator: a frame
+/// there faults on its first touch through `kernel_ptr` (#3093). The clip
+/// keeps what lies below the limit, cuts a straddling region at it, drops
+/// what lies wholly above, and counts every dropped byte. On aarch64 the live
+/// allocator must also manage nothing past the window.
+fn smoke_memory_clip_regions_below_linear_map() -> TestResult {
+    use crate::frame::{clip_regions_below, UsableRegion};
+    use crate::PhysAddr;
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    let limit = 2 * GIB;
+    let map = [
+        // Wholly below: kept as is.
+        UsableRegion {
+            start: PhysAddr::new(GIB),
+            len: 512 * MIB,
+        },
+        // Straddles the limit: cut to the 256 MiB below it.
+        UsableRegion {
+            start: PhysAddr::new(limit - 256 * MIB),
+            len: 768 * MIB,
+        },
+        // Starts exactly at the limit: dropped.
+        UsableRegion {
+            start: PhysAddr::new(limit),
+            len: 4 * MIB,
+        },
+        // Wholly above: dropped.
+        UsableRegion {
+            start: PhysAddr::new(4 * GIB),
+            len: 2 * GIB,
+        },
+        // Empty: left out, drops nothing.
+        UsableRegion {
+            start: PhysAddr::new(GIB),
+            len: 0,
+        },
+    ];
+    let (kept, dropped) = clip_regions_below(&map, limit);
+    if kept.len() != 2 {
+        return TestResult::Fail("clip kept the wrong number of regions");
+    }
+    if kept[0].start.raw() != GIB || kept[0].len != 512 * MIB {
+        return TestResult::Fail("clip changed a region wholly below the limit");
+    }
+    if kept[1].start.raw() != limit - 256 * MIB || kept[1].len != 256 * MIB {
+        return TestResult::Fail("clip did not cut a straddling region at the limit");
+    }
+    if kept.iter().any(|r| r.start.raw() + r.len > limit) {
+        return TestResult::Fail("clip kept RAM at or above the limit");
+    }
+    if dropped != 512 * MIB + 4 * MIB + 2 * GIB {
+        return TestResult::Fail("clip miscounted the dropped bytes");
+    }
+    // A region whose end overflows is clipped, not wrapped.
+    let (kept, _) = clip_regions_below(
+        &[UsableRegion {
+            start: PhysAddr::new(GIB),
+            len: u64::MAX,
+        }],
+        limit,
+    );
+    if kept.len() != 1 || kept[0].len != GIB {
+        return TestResult::Fail("clip mishandled a region whose end overflows");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if crate::frame::managed_phys_end() > crate::addr::KERNEL_DIRECT_MAP_PHYS_END {
+        return TestResult::Fail("allocator manages RAM past the aarch64 linear map");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_memory_clip_regions_below_linear_map);

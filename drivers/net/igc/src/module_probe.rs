@@ -271,6 +271,11 @@ fn init_dma_rings(state: &DeviceState, dev: u64, bar: u64) -> Result<(), i32> {
     let regs = ModuleRegisters { dev, bar };
     let mac = super::hardware::read_mac(&regs).map_err(|_| -5)?;
     super::hardware::configure_tables(&regs, mac, 1500, &[0x6d; 40], &[0; 128]);
+    // This copy datapath delivers the buffer as received and never reads the
+    // descriptor's VLAN field, and the interface it registers advertises no
+    // RX VLAN offload. Keep tags in the frame (Linux `igc_vlan_mode` without
+    // `NETIF_F_HW_VLAN_CTAG_RX`) instead of letting CTRL.VME drop them.
+    super::hardware::vlan_mode(&regs, false);
     super::hardware::queue_sized(
         &regs,
         0,

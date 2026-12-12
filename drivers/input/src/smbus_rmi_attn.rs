@@ -439,6 +439,7 @@ pub fn service_attn(
                         x: o.x as i32,
                         y: flip_y_axis(o.y as i32, max_y),
                         pressure: o.z as i32,
+                        touch_major: Some(o.w_x.max(o.w_y) as i32),
                     })
                     .collect();
                 return Ok(state.pump_contacts(node, &contacts, buttons, probe.sensor_bounds()));
@@ -512,7 +513,8 @@ pub fn service_attn(
                             present: f.present,
                             x: f.x as i32,
                             y: flip_y_axis(f.y as i32, max_y),
-                            pressure: 0,
+                            pressure: f.z as i32,
+                            touch_major: Some(f.w_x.max(f.w_y) as i32),
                         })
                         .collect();
                     return Ok(state.pump_contacts(

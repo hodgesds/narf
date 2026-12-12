@@ -30,6 +30,9 @@ enum ReceivePoint {
 }
 #[cfg(feature = "kernel-test")]
 type ReceiveHook = Arc<dyn Fn(ReceivePoint) + Send + Sync>;
+#[path = "interface_monitor.rs"]
+pub(super) mod monitor;
+use monitor::MonitorState;
 struct State {
     rx: narf_ipc::Producer<Frame, RX_RING_N>,
     tx: narf_ipc::Consumer<Frame, TX_RING_N>,
@@ -108,10 +111,11 @@ pub(super) struct Device<P: Port, E: Environment, K: Engine = Packet<P>> {
     seat: Option<(Arc<Seat>, u64)>,
     /// Copied scan output only; never an association/key/calibration authority.
     scan_ies: IrqSafeSpinLock<Vec<([u8; 6], Vec<u8>)>>,
-    name: String,
+    pub(super) monitor: Arc<MonitorState>,
+    pub(super) name: String,
     own: [u8; 6],
     admitted: AtomicBool,
-    closed: Arc<AtomicBool>,
+    pub(super) closed: Arc<AtomicBool>,
     publication: Arc<IrqSafeSpinLock<()>>,
     manual: Option<Arc<super::ar9003::antenna::manual::Latch>>,
     up: AtomicBool,
@@ -146,6 +150,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
     for Device<P, E, K>
 {
     fn close(&self) {
+        self.monitor.close_capture();
         let _publication = self.publication.lock();
         self.closed.store(true, Ordering::Release);
         self.publish_link(None);
@@ -158,13 +163,14 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
     /// A standalone generation owning its own name and rings.
     #[cfg(any(test, feature = "kernel-test"))]
     pub(super) fn new(name: &str, radio: Arc<Mutex<Radio<P, E, K>>>) -> Result<Self, Error> {
-        Self::with(name, radio, Rings::new(), None)
+        Self::with(name, radio, Rings::new(), None, MonitorState::new())
     }
     fn with(
         name: &str,
         radio: Arc<Mutex<Radio<P, E, K>>>,
         rings: Arc<Rings>,
         seat: Option<(Arc<Seat>, u64)>,
+        monitor: Arc<MonitorState>,
     ) -> Result<Self, Error> {
         let (own, closed, publication, manual) = {
             let owner = radio.try_lock().ok_or(Error::Busy)?;
@@ -179,6 +185,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
             radio,
             rings,
             seat,
+            monitor,
             scan_ies: IrqSafeSpinLock::new(Vec::new()),
             name: name.into(),
             own,
@@ -249,7 +256,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
             self.publish_link(None);
         }
     }
-    fn start(&self, radio: &mut Radio<P, E, K>) -> Result<(), Error> {
+    pub(super) fn start(&self, radio: &mut Radio<P, E, K>) -> Result<(), Error> {
         if !self.admitted.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
             return Err(Error::State);
         }
@@ -461,7 +468,9 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         }
     }
     pub(super) fn enqueue(&self, bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
-        if self.closed.load(Ordering::Acquire)
+        // Monitor injection is not implemented; radiotap TX is dropped.
+        if self.monitor.is_monitor()
+            || self.closed.load(Ordering::Acquire)
             || !self.current()
             || !self.up.load(Ordering::Acquire)
             || !station::admitted(bytes, self.own)
@@ -683,6 +692,13 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         }
     }
     pub(super) fn drain(&self) -> bool {
+        if self.monitor.is_monitor() {
+            #[cfg(feature = "builtin")]
+            return self.drain_monitor();
+            #[cfg(not(feature = "builtin"))]
+            return false;
+        }
+        self.restore_station_filter();
         let (epoch, frames) = self.progress();
         let progress = !frames.is_empty();
         // Stack dispatch can synchronously send ARP/ND; both async guards are
@@ -864,7 +880,12 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
                 }
                 bands
             },
-            modes: WirelessModes::STATION,
+            modes: WirelessModes::STATION
+                | if cfg!(feature = "builtin") {
+                    WirelessModes::MONITOR
+                } else {
+                    WirelessModes::empty()
+                },
             hw_caps: HwCaps {
                 ht_supported: self
                     .radio
@@ -877,7 +898,29 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
             },
         }
     }
+    #[cfg(feature = "builtin")]
+    fn current_iftype(&self) -> u32 {
+        self.monitor_mode()
+    }
+    #[cfg(feature = "builtin")]
+    fn set_iftype(&self, mode: u32) -> Result<(), WirelessError> {
+        self.set_monitor_iftype(mode)
+    }
+    #[cfg(feature = "builtin")]
+    fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
+        MonitorState::validate_flags(flags)
+    }
+    #[cfg(feature = "builtin")]
+    fn set_monitor_channel(
+        &self,
+        channel: narf_wireless::monitor::Channel,
+    ) -> Result<(), WirelessError> {
+        Device::set_monitor_channel(self, channel)
+    }
     async fn scan(&self, request: ScanRequest) -> Result<Vec<BssInfo>, WirelessError> {
+        if self.monitor.is_monitor() {
+            return Err(WirelessError::NotSupported);
+        }
         scan_dwell(&request)?;
         let (original, mask) = {
             let radio = self.radio.lock().await;
@@ -937,9 +980,15 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         Ok(output)
     }
     async fn associate(&self, request: AssociateRequest) -> Result<(), WirelessError> {
+        if self.monitor.is_monitor() {
+            return Err(WirelessError::NotSupported);
+        }
         self.associate_inner(request, false).await
     }
     async fn disassociate(&self) -> Result<(), WirelessError> {
+        if self.monitor.is_monitor() {
+            return Ok(());
+        }
         self.close();
         let mut radio = self.radio.lock().await;
         {
@@ -950,6 +999,9 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         radio.stop().map_err(wireless)
     }
     async fn set_config(&self, config: WirelessConfig) -> Result<(), WirelessError> {
+        if self.monitor.is_monitor() {
+            return Err(WirelessError::NotSupported);
+        }
         if config.tx_power_dbm.is_some() {
             return Err(WirelessError::NotSupported);
         }
@@ -1039,7 +1091,7 @@ async fn discover(
     }
     Ok(())
 }
-fn permitted(frequency: u16) -> bool {
+pub(super) fn permitted(frequency: u16) -> bool {
     crate::ath9k::platform::regdb::snapshot().is_some_and(|domain| {
         // Dual-band span rule (DFS / NO_IR / indoor refuse); a 5 GHz
         // frequency is only reachable through an AR9280 mask.
@@ -1157,6 +1209,7 @@ pub(super) struct Netdev<P: Port, E: Environment, K: Engine = Packet<P>> {
     info: IrqSafeSpinLock<Option<narf_wireless::WirelessIfaceInfo>>,
     /// Scan IEs gathered by the generation(s) a scan ran on.
     scan_ies: IrqSafeSpinLock<Vec<([u8; 6], Vec<u8>)>>,
+    pub(super) monitor: Arc<MonitorState>,
     removed: AtomicBool,
     activity: Option<Activity>,
     /// Control requests in flight and the end of the last one: the
@@ -1198,6 +1251,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
             current: IrqSafeSpinLock::new(None),
             info: IrqSafeSpinLock::new(None),
             scan_ies: IrqSafeSpinLock::new(Vec::new()),
+            monitor: MonitorState::new(),
             removed: AtomicBool::new(false),
             activity,
             busy: AtomicU64::new(0),
@@ -1206,7 +1260,10 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
     }
     /// No control request is in flight and none ended within `ns`.
     pub(super) fn quiet_for(&self, ns: u64) -> bool {
-        self.busy.load(Ordering::Acquire) == 0
+        // A selected monitor role never parks in idle FULL_SLEEP: the
+        // synchronous mode switch cannot wake a sleeping generation.
+        !self.monitor.is_monitor()
+            && self.busy.load(Ordering::Acquire) == 0
             && narf_time::monotonic_ns().saturating_sub(self.quiet_since.load(Ordering::Acquire))
                 >= ns
     }
@@ -1248,6 +1305,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
                 radio,
                 self.rings.clone(),
                 Some((self.seat.clone(), token)),
+                self.monitor.clone(),
             )?);
             if device.own != self.own {
                 self.seat.advance();
@@ -1399,7 +1457,12 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
                 base_name: self.name.into(),
                 base_mac: self.own,
                 bands: Vec::new(),
-                modes: narf_wireless::iface::WirelessModes::STATION,
+                modes: narf_wireless::iface::WirelessModes::STATION
+                    | if cfg!(feature = "builtin") {
+                        narf_wireless::iface::WirelessModes::MONITOR
+                    } else {
+                        narf_wireless::iface::WirelessModes::empty()
+                    },
                 hw_caps: narf_wireless::iface::HwCaps {
                     ht_supported: false,
                     vht_supported: false,
@@ -1410,7 +1473,33 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
             copy_info,
         )
     }
+    #[cfg(feature = "builtin")]
+    fn current_iftype(&self) -> u32 {
+        self.monitor_mode()
+    }
+    #[cfg(feature = "builtin")]
+    fn set_iftype(&self, mode: u32) -> Result<(), WirelessError> {
+        self.generation()
+            .ok_or(WirelessError::Busy)?
+            .set_monitor_iftype(mode)
+    }
+    #[cfg(feature = "builtin")]
+    fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
+        MonitorState::validate_flags(flags)
+    }
+    #[cfg(feature = "builtin")]
+    fn set_monitor_channel(
+        &self,
+        channel: narf_wireless::monitor::Channel,
+    ) -> Result<(), WirelessError> {
+        self.generation()
+            .ok_or(WirelessError::Busy)?
+            .set_monitor_channel(channel)
+    }
     async fn scan(&self, request: ScanRequest) -> Result<Vec<BssInfo>, WirelessError> {
+        if self.monitor.is_monitor() {
+            return Err(WirelessError::NotSupported);
+        }
         let (device, _busy, _wake) = self.control().await?;
         // The generation the scan started on gathers every visited
         // channel's IEs, including those of retune successors.
@@ -1427,6 +1516,9 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         Ok(list)
     }
     async fn associate(&self, request: AssociateRequest) -> Result<(), WirelessError> {
+        if self.monitor.is_monitor() {
+            return Err(WirelessError::NotSupported);
+        }
         let (device, _busy, _wake) = self.control().await?;
         device.associate(request).await
     }
@@ -1437,6 +1529,9 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         }
     }
     async fn set_config(&self, config: WirelessConfig) -> Result<(), WirelessError> {
+        if self.monitor.is_monitor() {
+            return Err(WirelessError::NotSupported);
+        }
         let (device, _busy, _wake) = self.control().await?;
         device.set_config(config).await
     }
@@ -1530,6 +1625,12 @@ pub(super) fn publish(radio: super::RetainedRadio) -> Result<Arc<Native>, Error>
             // Snapshot before servicing so a vector raised mid-pass is seen.
             let signal = worker.radio.try_lock().and_then(|r| r.interrupt());
             let seen = signal.as_ref().map(|s| s.count());
+            #[cfg(feature = "builtin")]
+            if let Some(transition) = worker.monitor_transition() {
+                // Cold retune to the selected monitor channel; the
+                // successor generation resumes capture from shared state.
+                let _ = transition.await;
+            }
             worker.drain();
             if worker.closed.load(Ordering::Acquire) || !worker.current() {
                 // One more pass already stopped and parked the radio.

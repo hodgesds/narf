@@ -161,9 +161,14 @@ pub struct Virtqueue {
     /// VM-exits under load (each notify is a VM-exit to QEMU; on the SLIRP
     /// backend that host crossing dominates the feed cost).
     event_idx: bool,
-    /// The `avail_idx` value at the last notification the driver sent —
-    /// `old_idx` for `vring_need_event`.
-    last_notify_avail: u16,
+    /// Buffers published to the avail ring since the last `needs_kick`
+    /// check — Linux `vq->num_added`. `needs_kick` derives `old_idx` for
+    /// `vring_need_event` as `avail_idx - num_added` and resets it on every
+    /// check (kick or not), so the window it tests is exactly the adds the
+    /// device has not been asked about yet. Saturates: at `u16::MAX` adds the
+    /// u16 window can no longer represent the span, so the next check kicks
+    /// unconditionally (Linux kicks from `virtqueue_add_split` at that count).
+    num_added: u32,
     /// NAPI: while set, `poll_used` does NOT re-arm `used_event` per consume, so
     /// used-ring interrupts stay suppressed (the driver is sustained-polling and
     /// does not need them). Pushed far ahead by `disable_used_cb`; cleared +
@@ -236,7 +241,7 @@ impl Virtqueue {
             num_free: layout.capacity,
             desc_state: alloc::vec![DescState::Free; layout.capacity as usize],
             event_idx: false,
-            last_notify_avail: 0,
+            num_added: 0,
             cb_suppressed: false,
         }
     }
@@ -449,6 +454,7 @@ impl Virtqueue {
             self.avail_idx = self.avail_idx.wrapping_add(1);
             core::ptr::write_volatile(self.avail_base().add(1), self.avail_idx);
         }
+        self.num_added = self.num_added.saturating_add(1);
 
         Some(head)
     }
@@ -483,12 +489,24 @@ impl Virtqueue {
     /// In VIRTIO 1.0 (without EVENT_IDX), this is checked via the `used` ring's
     /// flags. If `VIRTQ_USED_F_NO_NOTIFY` (bit 0) is set, the device is actively
     /// processing the queue and does not need a kick.
+    ///
+    /// Linux `virtqueue_kick_prepare_split`: every call closes the window of
+    /// adds it tests, whether or not it asks for a kick, so the caller must
+    /// notify when this returns true.
     pub fn needs_kick(&mut self) -> bool {
         // Full barrier: our prior `avail_idx` store (in `submit`) must be
         // visible to the device before we load its notification state, or the
         // store→load reorder x86 permits lets us read stale state and skip a
         // kick the device needed. Requires a real hardware fence.
         virtio_mb();
+        let added = core::mem::take(&mut self.num_added);
+        // `u16::MAX` adds since the last check: `new - old` no longer fits the
+        // u16 window `vring_need_event` compares in, so it could miss the
+        // device's `avail_event`. Kick unconditionally, as Linux does from
+        // `virtqueue_add_split` when `num_added` reaches `(1 << 16) - 1`.
+        if added >= u32::from(u16::MAX) {
+            return true;
+        }
         if self.event_idx {
             // EVENT_IDX: the device publishes `avail_event` (the avail index it
             // wants a kick at) in the last u16 of the used ring. Notify only
@@ -500,13 +518,14 @@ impl Virtqueue {
             // the trailing avail_event u16 by VirtqueueLayout::new.
             let avail_event =
                 unsafe { core::ptr::read_volatile(self.used_base().add(2 + cap * 4)) };
+            // `old_idx` is the avail index at the previous check, not at the
+            // previous kick: a stale `old_idx` that falls 65536+ adds behind
+            // wraps the u16 window down to the last few adds, so an
+            // `avail_event` the device published earlier in the batch is
+            // never seen and the queue stalls once it fills.
             let new_idx = self.avail_idx;
-            let old_idx = self.last_notify_avail;
-            let need = vring_need_event(avail_event, new_idx, old_idx);
-            if need {
-                self.last_notify_avail = new_idx;
-            }
-            return need;
+            let old_idx = new_idx.wrapping_sub(added as u16);
+            return vring_need_event(avail_event, new_idx, old_idx);
         }
         // VIRTIO 1.0 fallback: the coarse VIRTQ_USED_F_NO_NOTIFY flag.
         // SAFETY: used ring is identity-mapped DMA; offset +0 = flags.

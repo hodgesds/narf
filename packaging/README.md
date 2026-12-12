@@ -227,8 +227,11 @@ aarch64 all 18 come from the standalone step. The packages job passes
 them to `build-release.sh --modules-dir`, which stages them under
 `/usr/lib/narf/modules/<version>/` in every package format and fails
 the build if the directory is missing or empty. The publish job
-downloads the sets into the release assets as flat files, covered by
-the consolidated `SHA256SUMS`.
+downloads each arch's set into its own directory and stages it into
+the release assets as flat `<stem>-<arch>.ko` files (for example
+`narf_drivers_nvme-x86_64.ko` and `narf_drivers_nvme-aarch64.ko`, since
+both arches build the same file names), covered by the consolidated
+`SHA256SUMS`.
 
 The x86_64 release EFI image also carries the set in its initramfs and
 autoloads it (`modules_load=` in the embedded command line); mounting

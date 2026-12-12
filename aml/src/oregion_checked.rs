@@ -98,10 +98,14 @@ fn write_byte(region: &OpRegionInfo, address: u64, value: u8) -> Result<(), Fiel
 /// invalid extents, mapping failures and EC transaction errors propagate.
 pub fn read_field_checked(path: &str) -> Result<u64, FieldAccessError> {
     let (field, region, address, bytes) = field(path)?;
-    let mut raw = 0u128;
-    for index in 0..bytes {
-        raw |= u128::from(read_byte(&region, address + index as u64)?) << (index * 8);
-    }
+    // An EmbeddedControl Field is one gated (burst, when multi-byte) span.
+    let raw = super::ec_checked::span(&region, bytes, || {
+        let mut raw = 0u128;
+        for index in 0..bytes {
+            raw |= u128::from(read_byte(&region, address + index as u64)?) << (index * 8);
+        }
+        Ok(raw)
+    })?;
     let mask = (1u128 << field.bit_length) - 1;
     Ok(((raw >> (field.bit_offset % 8)) & mask) as u64)
 }
@@ -113,17 +117,20 @@ pub fn write_field_checked(path: &str, value: u64) -> Result<(), FieldAccessErro
     let (field, region, address, bytes) = field(path)?;
     let mask = ((1u128 << field.bit_length) - 1) << (field.bit_offset % 8);
     let value = u128::from(value) << (field.bit_offset % 8);
-    for index in 0..bytes {
-        let byte_mask = (mask >> (index * 8)) as u8;
-        let old = match field.update_rule {
-            _ if byte_mask == u8::MAX => 0,
-            0 => read_byte(&region, address + index as u64)?,
-            1 => u8::MAX,
-            2 => 0,
-            _ => return Err(FieldAccessError::Unsupported),
-        };
-        let next = (old & !byte_mask) | (((value >> (index * 8)) as u8) & byte_mask);
-        write_byte(&region, address + index as u64, next)?;
-    }
-    Ok(())
+    // One EC span for the whole read-modify-write, as for reads.
+    super::ec_checked::span(&region, bytes, || {
+        for index in 0..bytes {
+            let byte_mask = (mask >> (index * 8)) as u8;
+            let old = match field.update_rule {
+                _ if byte_mask == u8::MAX => 0,
+                0 => read_byte(&region, address + index as u64)?,
+                1 => u8::MAX,
+                2 => 0,
+                _ => return Err(FieldAccessError::Unsupported),
+            };
+            let next = (old & !byte_mask) | (((value >> (index * 8)) as u8) & byte_mask);
+            write_byte(&region, address + index as u64, next)?;
+        }
+        Ok(())
+    })
 }

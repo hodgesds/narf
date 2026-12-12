@@ -13,22 +13,24 @@
 //! blobs match a fresh regeneration byte-for-byte.
 //!
 //! Two assets:
-//! * `BOOT_TILE` — the "lying" sloth quadrant, 64x64. One tile per
-//!   online CPU, Tux-style, tiled left-to-right across the top of
-//!   the end-of-boot panel (`splash::render`). `BootInfo::cpu_count`
-//!   drives the count.
+//! * `BOOT_TILE` — the "lying" sloth, 80x45, with the `narf` wordmark
+//!   cut away and its ground transparent. One tile per online CPU,
+//!   Tux-style, tiled left-to-right across the top of the end-of-boot
+//!   panel (`splash::render`). `BootInfo::cpu_count` drives the count.
 //! * `SPLASH_CIRCLE` — the orange-circle quadrant, 256x256. Single
 //!   centered logo for the virtio-gpu early splash, where no CPU
 //!   count is in play yet.
 //!
-//! Blits are opaque: the tile keeps its cream ground and the circle
-//! its black ground. There is no colour key — keying out the cream
-//! would eat the sloth's cream face (near-identical colour), and the
-//! black `narf` wordmark needs a light ground to stay legible on the
-//! dark panel. The opaque tiles read as deliberate stickers.
+//! Transparency is a colour key, not alpha: pixels equal to
+//! `TRANSPARENT_KEY` are skipped by the blit, so the tile's sloth sits
+//! straight on the panel background the way the Linux penguins do.
+//! The key is applied at authoring time (the generator cuts the sloth
+//! out by flood fill from the edges, so its enclosed cream face is
+//! kept), and the circle, whose black ground is part of the art,
+//! carries no key pixels at all.
 //!
 //! Cost: the blit is one pass of per-pixel volatile writes, the same
-//! shape as `Framebuffer::fill_row_unchecked` — once at boot, ~8 KiB
+//! shape as `Framebuffer::fill_row_unchecked` — once at boot, ~7 KiB
 //! per tile and 128 KiB for the circle, the same order as a dozen
 //! console lines the boot already pays.
 
@@ -43,10 +45,10 @@ pub struct Logo {
     pub pixels: &'static [u8],
 }
 
-/// Per-CPU tile: the lying sloth, 64x64. 8,192 bytes.
+/// Per-CPU tile: the lying sloth, text-free, 80x45. 7,200 bytes.
 pub const BOOT_TILE: Logo = Logo {
-    width: 64,
-    height: 64,
+    width: TILE_WIDTH,
+    height: TILE_HEIGHT,
     pixels: include_bytes!("../assets/boot-tile.rgb565"),
 };
 
@@ -57,10 +59,15 @@ pub const SPLASH_CIRCLE: Logo = Logo {
     pixels: include_bytes!("../assets/splash-circle.rgb565"),
 };
 
-/// Side of one CPU tile, in pixels. Tux-scale: large enough that the
-/// sloth still reads (verified by rendering the 64px tile on the host),
-/// small enough that a 1024-wide framebuffer fits 14 of them.
-pub const TILE_SIZE: u32 = 64;
+/// Width of one CPU tile, in pixels. Tux-scale (the Linux penguin is
+/// 80 wide): large enough that the sloth's face reads, small enough
+/// that a 1024-wide framebuffer fits 11 of them.
+pub const TILE_WIDTH: u32 = 80;
+/// Height of one CPU tile, in pixels: the lying sloth's aspect.
+pub const TILE_HEIGHT: u32 = 45;
+/// RGB565 colour key for transparent pixels (magenta). The blit skips
+/// them. `gen_boot_logo.py` writes it and keeps every art pixel off it.
+pub const TRANSPARENT_KEY: u16 = 0xF81F;
 /// Gap between adjacent tiles, in pixels.
 pub const TILE_GAP: u32 = 8;
 
@@ -77,15 +84,16 @@ pub const fn rgb565_to_pixel32(v: u16) -> Pixel32 {
     Pixel32::rgb(r, g, b)
 }
 
-fn pixel_at(logo: &Logo, x: u32, y: u32) -> Pixel32 {
+fn raw_at(logo: &Logo, x: u32, y: u32) -> u16 {
     debug_assert!(x < logo.width && y < logo.height);
     let off = ((y * logo.width + x) * 2) as usize;
     let lo = logo.pixels[off] as u16;
     let hi = logo.pixels[off + 1] as u16;
-    rgb565_to_pixel32(lo | (hi << 8))
+    lo | (hi << 8)
 }
 
-/// Blit `logo` opaque at (`x0`, `y0`). Pixels landing outside the
+/// Blit `logo` at (`x0`, `y0`), skipping `TRANSPARENT_KEY` pixels so
+/// whatever is underneath shows through. Pixels landing outside the
 /// framebuffer are dropped by `draw_pixel` — the blit never writes
 /// out of bounds, even on a framebuffer smaller than the logo.
 pub fn blit(fb: &mut Framebuffer, logo: &Logo, x0: u32, y0: u32) {
@@ -97,7 +105,10 @@ pub fn blit(fb: &mut Framebuffer, logo: &Logo, x0: u32, y0: u32) {
     }
     for y in 0..logo.height {
         for x in 0..logo.width {
-            fb.draw_pixel(x0 + x, y0 + y, pixel_at(logo, x, y));
+            let v = raw_at(logo, x, y);
+            if v != TRANSPARENT_KEY {
+                fb.draw_pixel(x0 + x, y0 + y, rgb565_to_pixel32(v));
+            }
         }
     }
 }
@@ -111,14 +122,14 @@ pub fn blit_centered(fb: &mut Framebuffer, logo: &Logo) {
     blit(fb, logo, x0, y0);
 }
 
-/// How many 64px tiles fit across a framebuffer `width` pixels wide,
+/// How many tiles fit across a framebuffer `width` pixels wide,
 /// laid out left-to-right with an 8px gap between tiles (no trailing
 /// gap after the last tile). Zero when not even one tile fits.
 pub const fn tiles_that_fit(fb_width: u32) -> u32 {
-    if fb_width < TILE_SIZE {
+    if fb_width < TILE_WIDTH {
         return 0;
     }
-    (fb_width + TILE_GAP) / (TILE_SIZE + TILE_GAP)
+    (fb_width + TILE_GAP) / (TILE_WIDTH + TILE_GAP)
 }
 
 /// Draw one sloth tile per CPU in a row at vertical offset `y`, and
@@ -128,7 +139,7 @@ pub const fn tiles_that_fit(fb_width: u32) -> u32 {
 /// across the framebuffer width — tiles are never shrunk to squeeze
 /// more in, and never wrapped to a second row. An unknown count
 /// (`cpu_count == 0`) draws one tile. A single tile is centered
-/// horizontally (a lone 64px tile in the corner reads as a rendering
+/// horizontally (a lone tile in the corner reads as a rendering
 /// bug); two or more start at the left edge, Tux-style.
 pub fn draw_cpu_tiles(fb: &mut Framebuffer, cpu_count: u32, y: u32) -> u32 {
     let want = cpu_count.max(1);
@@ -136,9 +147,9 @@ pub fn draw_cpu_tiles(fb: &mut Framebuffer, cpu_count: u32, y: u32) -> u32 {
     if count == 0 {
         return 0;
     }
-    let row_width = count * TILE_SIZE + (count - 1) * TILE_GAP;
+    let row_width = count * TILE_WIDTH + (count - 1) * TILE_GAP;
     let x0 = if count == 1 {
-        fb.width.saturating_sub(TILE_SIZE) / 2
+        fb.width.saturating_sub(TILE_WIDTH) / 2
     } else {
         0
     };
@@ -146,7 +157,7 @@ pub fn draw_cpu_tiles(fb: &mut Framebuffer, cpu_count: u32, y: u32) -> u32 {
     // tile's x-range is in bounds; `blit` still clips defensively.
     debug_assert!(x0 + row_width <= fb.width);
     for i in 0..count {
-        blit(fb, &BOOT_TILE, x0 + i * (TILE_SIZE + TILE_GAP), y);
+        blit(fb, &BOOT_TILE, x0 + i * (TILE_WIDTH + TILE_GAP), y);
     }
     count
 }

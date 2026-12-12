@@ -295,6 +295,23 @@ kernel IPC. CI checks both native-ring feature configurations.
   retain full-test fallbacks. Failed diffs or inventory scans also fall back.
   Embedded userspace images are build inputs to `narf-verification`, even
   though their manifests are outside the kernel workspace.
+  `module_only=true` marks a PR diff whose every non-doc path is a `.rs` file
+  that only a dual-build crate's loadable `.ko` compiles (a module reachable
+  solely through `#[cfg(feature = "module")]` / `all(feature = "module", …)`
+  `mod` declarations, and named by no `#[path]` or `include*!`). Such a diff
+  cannot change the kernel image, so it runs only the touched modules' tests:
+  `build-module` for the changed crates only (`module_crates`, passed to
+  `cargo narf build build-module` as `CI_BUILD_MODULE_CRATES`), and
+  `kernel-test` narrowed to the `modules/e2e/<name>` subsystems whose smokes
+  load a changed crate's `.ko` fixture (`DRIVER_MODULE_FIXTURE_TESTS` in
+  `dev.rs`; a fixture with no row, or a row naming no test, runs all of
+  `modules/e2e`). Every kernel-test boot likewise builds a driver `.ko`
+  fixture only when its `test_subsystem=` filter can select a smoke that
+  loads it. Kernel-target clippy is skipped: its `builtin` contexts never
+  compile a module-only file. Any doubt
+  (a gated file also declared ungated, a declaration inside a macro, a crate
+  whose `module` feature another package can switch on) leaves the path
+  shared, and full runs are never `module_only`.
   `--github` emits Actions outputs; the default is JSON. `changed_crates`
   contains direct workspace owners; `crates` contains affected test owners.
   `clippy_crates` and `host_clippy_crates` are JSON arrays of lint targets.

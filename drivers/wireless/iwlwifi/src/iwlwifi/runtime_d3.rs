@@ -258,10 +258,11 @@ impl Hardware {
         }
     }
 
-    /// The handshake consumes the interrupt causes itself. Without an
+    /// The handshake (and the forced-NMI wait after a command timeout,
+    /// `sync_nmi`) consumes the interrupt causes itself. Without an
     /// installed MSI-X owner (only the RAM model) the latched cause
     /// registers are read and acknowledged directly.
-    fn sx_causes(&mut self) -> super::super::iwl_msix::Causes {
+    pub(super) fn sx_causes(&mut self) -> super::super::iwl_msix::Causes {
         if let Some(interrupts) = &self.interrupts {
             return interrupts.take_causes();
         }
