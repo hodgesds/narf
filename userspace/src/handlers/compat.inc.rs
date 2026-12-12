@@ -16698,7 +16698,7 @@ pub(crate) fn ptrace_notify_siginfo(task: u64, signr: u32, exit_code: u32) -> [u
     let mut info = [0u8; 128];
     info[0..4].copy_from_slice(&(signr as i32).to_ne_bytes());
     info[8..12].copy_from_slice(&(exit_code as i32).to_ne_bytes());
-    let tid = task_to_linux_tid_raw(task).unwrap_or(task);
+    let tid = crate::ptrace::tid_to_pid(task);
     let pid = report_pid_to(task, tid) as u32;
     let uid = uid_to_user(task, read_uidgid(task).uid);
     info[16..20].copy_from_slice(&pid.to_ne_bytes());

@@ -643,7 +643,9 @@ fn pid_to_tid(pid: u64) -> u64 {
         .unwrap_or(pid)
 }
 
-fn tid_to_pid(tid: u64) -> u64 {
+/// The thread id `task` goes by in wait and ptrace: the tid of a non-leader,
+/// the pid of a leader (never the scheduler TaskId).
+pub(crate) fn tid_to_pid(tid: u64) -> u64 {
     crate::handlers::task_to_linux_tid_raw(tid)
         .or_else(|| crate::handlers::task_to_pid_raw(tid))
         .unwrap_or(tid)

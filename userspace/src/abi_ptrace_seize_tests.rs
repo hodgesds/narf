@@ -22,7 +22,7 @@ use crate::ptrace::{
     PTRACE_ATTACH, PTRACE_CONT, PTRACE_GETEVENTMSG, PTRACE_GETSIGINFO, PTRACE_GETSIGMASK,
     PTRACE_GET_SYSCALL_INFO, PTRACE_INTERRUPT, PTRACE_LISTEN, PTRACE_O_EXITKILL,
     PTRACE_O_TRACESYSGOOD, PTRACE_PEEKSIGINFO, PTRACE_PEEKSIGINFO_SHARED, PTRACE_SEIZE,
-    PTRACE_SETSIGINFO, PTRACE_SETSIGMASK, PTRACE_SINGLESTEP, PTRACE_SYSCALL,
+    PTRACE_SETSIGINFO, PTRACE_SETSIGMASK, PTRACE_SINGLESTEP, PTRACE_SYSCALL, PTRACE_TRACEME,
 };
 
 const SIGKILL: u32 = 9;
@@ -362,6 +362,72 @@ fn smoke_abi_ptrace_attach_reports_group_stop_the_old_way() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_ptrace_attach_reports_group_stop_the_old_way
+);
+
+/// strace's startup probe (`sysinfo_probe.c`): a process makes its parent its
+/// tracer with PTRACE_TRACEME and raises SIGSTOP at itself. The signal is a
+/// signal-delivery stop, which the tracer's wait reports without WUNTRACED, by
+/// the pid of the process (`do_notify_parent_cldstop`'s `task_pid_vnr`), not by
+/// the id the scheduler knows its leader by. The tracer then asks for system
+/// call stops, sees the entry and exit of one, and the process exits.
+fn smoke_abi_ptrace_traceme_sigstop_is_a_signal_delivery_stop() -> TestResult {
+    const PTRACE_SETOPTIONS: u64 = 0x4200;
+    const NR: u64 = 80; // chdir
+    with_tracee(|| {
+        // The leader is the tracee: its pid is not its task id.
+        set_task(LEADER_TASK);
+        let traced = ptrace(PTRACE_TRACEME, 0, 0, 0);
+        let raised = kill(GROUP_PID, SIGSTOP);
+        set_task(FAKE_TASK);
+        if traced != Some(0) {
+            return Err("PTRACE_TRACEME failed");
+        }
+        if !raised || !run(LEADER_TASK) || !crate::ptrace::is_task_ptrace_stopped(LEADER_TASK) {
+            return Err("the SIGSTOP of a PTRACE_TRACEME process is not a trap");
+        }
+        // No WUNTRACED, and the report names the pid.
+        if wait(GROUP_PID, 0) != (Some(GROUP_PID as i64), stopped(SIGSTOP)) {
+            return Err("wait did not report the signal-delivery stop of PTRACE_TRACEME");
+        }
+        if word(&siginfo(GROUP_PID)?, 0) != SIGSTOP as i32 {
+            return Err("the signal-delivery stop has another signal");
+        }
+        if ptrace(PTRACE_SETOPTIONS, GROUP_PID, 0, PTRACE_O_TRACESYSGOOD) != Some(0)
+            || ptrace(PTRACE_SYSCALL, GROUP_PID, 0, 0) != Some(0)
+        {
+            return Err("the tracer could not ask for system call stops");
+        }
+        // The thread leaves the trap with the SIGSTOP cancelled.
+        set_task(LEADER_TASK);
+        let _ = crate::ptrace::__test_leave_trap(&mut Frame::default());
+        let entry = crate::ptrace::syscall_entry(&mut Frame::default(), NR, false);
+        set_task(FAKE_TASK);
+        if entry != crate::ptrace::Entry::Run(NR)
+            || !crate::ptrace::is_task_ptrace_stopped(LEADER_TASK)
+        {
+            return Err("the thread did not stop at the entry of its system call");
+        }
+        if wait(GROUP_PID, 0) != (Some(GROUP_PID as i64), stopped(SIGTRAP | 0x80)) {
+            return Err("the entry stop is not SIGTRAP|0x80");
+        }
+        if ptrace(PTRACE_SYSCALL, GROUP_PID, 0, 0) != Some(0) {
+            return Err("the tracer could not resume the entry stop");
+        }
+        set_task(LEADER_TASK);
+        let _ = crate::ptrace::__test_leave_trap(&mut Frame::default());
+        crate::ptrace::syscall_exit(&mut Frame::default(), NR, None);
+        set_task(FAKE_TASK);
+        if !crate::ptrace::is_task_ptrace_stopped(LEADER_TASK)
+            || wait(GROUP_PID, 0) != (Some(GROUP_PID as i64), stopped(SIGTRAP | 0x80))
+        {
+            return Err("the exit stop is not SIGTRAP|0x80");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ptrace_traceme_sigstop_is_a_signal_delivery_stop
 );
 
 /// `__ptrace_detach` when the tracer exits: a tracee seized with
