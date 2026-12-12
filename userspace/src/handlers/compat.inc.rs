@@ -700,6 +700,48 @@ fn chroot_path_matches(task: u64, path: &str, visible: &str, descendants: bool) 
             && path.as_bytes().get(visible.len()) == Some(&b'/'))
 }
 
+/// Does the procfs path `path` (host-spelled, under `/proc`) traverse a
+/// magic link that `nd_jump_link` would follow? Linux refuses only those
+/// under `RESOLVE_NO_MAGICLINKS`: entering procfs, or walking its ordinary
+/// files and symlinks (`/proc/self`, `/proc/mounts`), is not a jump. A magic
+/// link is jumped when it is mid-path, or final and followed.
+///
+/// The magic links procfs carries: `<pid>/{fd,map_files}/N`, `<pid>/ns/NAME`
+/// and `<pid>/{root,cwd,exe}`, each also under `task/<tid>/`.
+fn proc_path_crosses_magic_link(task: u64, path: &str, follow_final: bool) -> bool {
+    let rel = match root_dir_prefix(task) {
+        Some(prefix) if prefix != "/" => path.strip_prefix(prefix.as_str()).unwrap_or(path),
+        _ => path,
+    };
+    let Some(rest) = rel.strip_prefix("/proc") else {
+        return false;
+    };
+    let comps: alloc::vec::Vec<&str> = rest
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    let Some((&owner, mut tail)) = comps.split_first() else {
+        return false;
+    };
+    let is_pid = owner == "self"
+        || owner == "thread-self"
+        || (!owner.is_empty() && owner.bytes().all(|b| b.is_ascii_digit()));
+    if !is_pid {
+        return false;
+    }
+    if let [first, tid, rest @ ..] = tail {
+        if *first == "task" && !tid.is_empty() && tid.bytes().all(|b| b.is_ascii_digit()) {
+            tail = rest;
+        }
+    }
+    let magic_at = match tail {
+        [dir, _, ..] if matches!(*dir, "fd" | "map_files" | "ns") => 1,
+        [leaf, ..] if matches!(*leaf, "root" | "cwd" | "exe") => 0,
+        _ => return false,
+    };
+    magic_at + 1 < tail.len() || follow_final
+}
+
 /// Turn a user-supplied path (absolute or relative to `task`'s cwd)
 /// into a normalized absolute path. Relative paths are joined onto the
 /// task's current working directory; `.`/`..` are collapsed.
@@ -828,14 +870,18 @@ fn render_dentry_dir(
     })
 }
 
-/// Is `dentry` the scope root, or under it? Dentry ancestry, not a
-/// string prefix: `/rootfoo` is not inside `/root`, and a renamed
-/// ancestor does not move the boundary.
-fn dentry_under(dentry: &narf_filesystem::Dentry, root: &narf_filesystem::Dentry) -> bool {
-    if core::ptr::eq(dentry, root) {
-        return true;
+/// `rel` such that `path` is `root` + `/` + `rel`, with `path` and `root`
+/// BOTH host-absolute: the component-wise form of [`path_is_within`].
+fn host_path_below<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    if !path_is_within(path, root) {
+        return None;
     }
-    narf_filesystem::Dentry::d_path(dentry, root).is_some()
+    let rest = if root == "/" || root.is_empty() {
+        path
+    } else {
+        &path[root.trim_end_matches('/').len()..]
+    };
+    Some(rest.trim_start_matches('/'))
 }
 
 /// The filesystem walker's scope flags for an in-flight `openat2`, if
@@ -855,6 +901,9 @@ fn pinned_scope_from(
         no_xdev: sc.no_xdev,
         xdev_mount: sc.xdev_mount,
         no_magiclinks: sc.no_magiclinks,
+        // Set by the scoped walk that starts at the scope root; the other
+        // walks are not bounded by it.
+        beneath: false,
         stop_at_exe,
     }
 }
@@ -1690,25 +1739,36 @@ fn resolve_vfs_symlink_path_impl(
     // the dirfd's mount. The string forms below apply only when the walk
     // did not fully resolve (a path that does not exist yet) or the scope
     // root has no dentry (a detached mount's dirfd).
+    // A scoped walk with a scope root pin (the dirfd's own mount and dentry)
+    // starts AT that root and is bounded by it, as Linux's `path_init` sets
+    // `nd->root` and the walk only ever moves from there: `..` stops at it
+    // (`follow_dotdot`), an absolute symlink restarts at it (`nd_jump_root`),
+    // and every mount it crosses is reached through the root. A result is
+    // then inside the scope by construction; there is nothing to judge
+    // afterwards, and no mountpoint dentry or recorded parent id is read.
+    let scoped_resolved = scope
+        .as_ref()
+        .filter(|sc| sc.is_scoped())
+        .and_then(|sc| {
+            let pin = sc.root_pin.as_ref()?;
+            // `expanded` and `sc.root` are both host-absolute; the walk
+            // below the root can only be what is below it.
+            let rel = host_path_below(&expanded, &sc.root)?;
+            let mut walker = pinned_scope_from(&scope, stat_exe);
+            walker.beneath = sc.beneath;
+            run_pinned_walk(pin.clone(), pin.clone(), rel, follow_final, walker)
+        });
+    let walked_from_root = scoped_resolved.is_some();
     let finish = |resolved: &PinnedResolved| -> Result<alloc::string::String, i64> {
         if let Some(sc) = scope.as_ref() {
-            // Checked AFTER expansion, which is what makes it cover
-            // symlink escapes and not just lexical `..` — a link pointing
-            // outside is indistinguishable from `../..` by the time the
-            // path is normalised, and both are the escape the flag
-            // exists to stop.
-            if sc.is_scoped() {
-                if resolved.fully_resolved {
-                    if let Some(root_pin) = &sc.root_pin {
-                        if !dentry_under(&resolved.dir, &root_pin.dentry) {
-                            return Err(EXDEV);
-                        }
-                    } else if !path_is_within(&resolved.host_path, &sc.root) {
-                        return Err(EXDEV);
-                    }
-                } else if !path_is_within(&resolved.host_path, &sc.root) {
-                    return Err(EXDEV);
-                }
+            // No scope root pin to walk from (a detached mount's dirfd, or
+            // a name the walk could not resolve): judge the rendered
+            // HOST path against the HOST path of the scope root.
+            if sc.is_scoped()
+                && !walked_from_root
+                && !path_is_within(&resolved.host_path, &sc.root)
+            {
+                return Err(EXDEV);
             }
         }
         Ok(resolved.host_path.clone())
@@ -1731,8 +1791,11 @@ fn resolve_vfs_symlink_path_impl(
     // expands symlinks inline from the global root pin, crosses mounts by
     // dentry, and reports magic/exe links instead of spelling them.
     let walker_scope = pinned_scope_from(&scope, stat_exe);
-    let Some(resolved) = resolve_host_pinned(task, &expanded, follow_final, walker_scope)
-    else {
+    let resolved = match scoped_resolved {
+        Some(resolved) => Some(resolved),
+        None => resolve_host_pinned(task, &expanded, follow_final, walker_scope),
+    };
+    let Some(resolved) = resolved else {
         // No pins yet, or a detached mount: the string funnel is the only
         // answer, and the fast path above already proved it needs no
         // expansion.
@@ -16615,7 +16678,7 @@ pub(crate) fn ptrace_notify_siginfo(task: u64, signr: u32, exit_code: u32) -> [u
     let mut info = [0u8; 128];
     info[0..4].copy_from_slice(&(signr as i32).to_ne_bytes());
     info[8..12].copy_from_slice(&(exit_code as i32).to_ne_bytes());
-    let tid = task_to_linux_tid_raw(task).unwrap_or(task);
+    let tid = crate::ptrace::tid_to_pid(task);
     let pid = report_pid_to(task, tid) as u32;
     let uid = uid_to_user(task, read_uidgid(task).uid);
     info[16..20].copy_from_slice(&pid.to_ne_bytes());

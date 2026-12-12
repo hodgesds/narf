@@ -4478,6 +4478,11 @@ pub struct PinnedScope {
     /// `RESOLVE_NO_MAGICLINKS` — a proc-fd magic link stops the walk
     /// instead of jumping to the fd's file.
     pub no_magiclinks: bool,
+    /// `RESOLVE_BENEATH` — the walk may not leave the pinned root: a `..`
+    /// at it (`follow_dotdot`'s `in_root`) and an absolute symlink
+    /// (`nd_jump_root`) stop it with `CrossDevice` (`-EXDEV`), where
+    /// otherwise `..` stays and the link restarts at the root.
+    pub beneath: bool,
     /// Stop AT a final `/proc/[pid]/exe` link instead of following it,
     /// so the caller can run the `ptrace_may_access` check on the link
     /// node itself (the stat retry's `stat_exe` mode).
@@ -5025,7 +5030,18 @@ pub fn resolve_pinned_async<'a>(
                 let mut follow_ups = 0;
                 loop {
                     if core::ptr::eq(Arc::as_ptr(&current), Arc::as_ptr(&pinned_root.dentry)) {
-                        // No-op at the pinned root (POSIX).
+                        // No-op at the pinned root (POSIX) — unless the
+                        // walk is `RESOLVE_BENEATH`, which refuses it.
+                        if scope.beneath {
+                            remaining.push_front(alloc::borrow::Cow::Borrowed(".."));
+                            return outcome(
+                                current,
+                                current_mount,
+                                remaining,
+                                Some(FsError::CrossDevice),
+                                None,
+                            );
+                        }
                     } else if let Some((parent, mount)) = parent_chain.pop() {
                         current = parent;
                         current_mount = mount;
@@ -6038,6 +6054,17 @@ pub fn resolve_pinned_async<'a>(
                     );
                 }
                 let absolute = target.starts_with('/');
+                if absolute && scope.beneath {
+                    // `nd_jump_root`: -EXDEV under LOOKUP_BENEATH.
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(
+                        current,
+                        current_mount,
+                        remaining,
+                        Some(FsError::CrossDevice),
+                        None,
+                    );
+                }
                 if absolute {
                     // Restart from the pinned root for absolute targets.
                     parent_chain.clear();
@@ -9762,11 +9789,19 @@ impl VfsRegistry {
     pub fn mount_to_follow_down(&self, dentry: &Dentry, covering: &MountLink) -> Option<MountLink> {
         let candidates: Vec<MountLink> = {
             let q = self.inner.lock();
-            if let Some(m) = q.iter().rev().find(|m| {
+            // Linux __lookup_mnt keys on both the covering mount and dentry.
+            // A pivot copy shares dentries with the original mount, including
+            // the root dentry on which an overmount may still be attached.
+            let at_dentry = |m: &Mount| {
                 m.mountpoint
                     .as_ref()
                     .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp), dentry))
-            }) {
+            };
+            if let Some(m) = q
+                .iter()
+                .rev()
+                .find(|m| m.parent == Some(covering.id) && at_dentry(m))
+            {
                 return Some(MountLink::from_mount(m));
             }
             q.iter()
@@ -9783,7 +9818,10 @@ impl VfsRegistry {
                             .is_none_or(|parent| q.iter().all(|candidate| candidate.id != parent));
                     let visible = m.parent == Some(covering.id)
                         || covering_mount(&q, &m.path).is_some_and(|top| top.id == m.id);
-                    parentage && visible && !m.mountpoint.as_ref().is_some_and(|mp| mp.is_cached())
+                    m.id != covering.id
+                        && parentage
+                        && visible
+                        && (at_dentry(m) || !m.mountpoint.as_ref().is_some_and(|mp| mp.is_cached()))
                 })
                 .map(MountLink::from_mount)
                 .collect()

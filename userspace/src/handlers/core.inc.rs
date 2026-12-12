@@ -2054,8 +2054,8 @@ fn open_impl_reserved(
     // ELOOP, matching the flag's sibling `RESOLVE_NO_SYMLINKS`: what the
     // caller hit was a link it asked not to traverse.
     if proc_magic_path
-        && follow_final
         && current_resolve_scope().is_some_and(|s| s.no_magiclinks)
+        && proc_path_crosses_magic_link(task, &path_owned, follow_final)
     {
         ctx.set_return(errno_ret(ELOOP)); // -ELOOP
         return;
@@ -14374,7 +14374,7 @@ fn get_wait_recipient(child_pid: u64) -> Option<(u64, bool, u8)> {
 /// SA_NOCLDSTOP, and its waits are woken either way.
 pub(crate) fn notify_cldstop(task: u64, tracer: Option<u64>, why: i32) {
     let (parent, child_pid, ptraced) = match tracer {
-        Some(tracer) => (tracer, task_to_linux_tid_raw(task).unwrap_or(task), true),
+        Some(tracer) => (tracer, crate::ptrace::tid_to_pid(task), true),
         None => {
             let pid = task_to_pid_raw(task).unwrap_or(task);
             let Some(parent) = parent_of_get(pid) else {

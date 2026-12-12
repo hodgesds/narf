@@ -2000,12 +2000,19 @@ and is a no-op at the pinned root; at a mount root it follows up to
 the mountpoint dentry (`MountLink.mountpoint`) and re-seeds the chain
 from the covering mount (`mount_by_id(parent)`), and past a detached
 mount root it is a no-op. Reaching a mountpoint dentry switches to
-that mount's root (`mount_at_dentry`). Symlinks are followed inline
+that mount's root (`mount_to_follow_down`). The attachment is identified by
+both the covering mount and the mountpoint dentry. After a pivot, a copy
+of the covered tmpfs reached under `put_old` therefore still exposes its
+original contents even when the new root is stacked on the same dentry
+in the original tree. Symlinks are followed inline
 (40-hop cap, absolute targets restart at the pinned root); a
 `MNT_NOSYMFOLLOW` mount (`MountLink.flags`) or `RESOLVE_NO_SYMLINKS`
 stops the walk with `SymlinkLoop`, and `RESOLVE_NO_XDEV` stops it
 with `CrossDevice` on leaving the measured mount
-(`PinnedScope.xdev_mount`, defaulting to the start mount). Proc-fd
+(`PinnedScope.xdev_mount`, defaulting to the start mount). Under
+`PinnedScope.beneath` (`RESOLVE_BENEATH`) a `..` at the pinned root
+and an absolute symlink stop the walk with `CrossDevice` (`follow_dotdot`
+`in_root`, `nd_jump_root`). Proc-fd
 magic links stop the walk with `PinnedTarget::MagicLink` and
 `/proc/[pid]/exe` links with `PinnedTarget::ExeLink` (only when
 `PinnedScope.stop_at_exe` asks for it) instead of being spelled.

@@ -297,9 +297,8 @@ fn build_scope(task: u64, dirfd: u64, resolve: u64, path: &str) -> Result<Resolv
         return Err(EXDEV);
     }
     const AT_FDCWD: i32 = -100;
-    let root = if dirfd as u32 as i32 == AT_FDCWD {
-        cwd_of(task)
-    } else {
+    let is_cwd = dirfd as u32 as i32 == AT_FDCWD;
+    if !is_cwd {
         // `path_init`'s relative arm: `if (fd_empty(f)) return -EBADF;`
         // then `if (*s && !d_can_lookup(dentry)) return -ENOTDIR;`. A
         // regular-file dirfd used to pass here (it has a path), so the
@@ -314,38 +313,58 @@ fn build_scope(task: u64, dirfd: u64, resolve: u64, path: &str) -> Result<Resolv
             Some(false) => return Err(ENOTDIR),
             Some(true) => {}
         }
-        fd_path_for_task(task, dirfd as u32).ok_or(EBADF)?
-    };
-    // The dentry half of the scope root (Refs #3177): the dirfd's
-    // recorded dentry — resolved through the pinned walk from the global
-    // root, since L5 has not recorded the dentry at open time yet — or
-    // the pwd pin for `AT_FDCWD`. `None` leaves the string `root` checks
-    // in place (a detached mount's dirfd).
-    let pin = if dirfd as u32 as i32 == AT_FDCWD {
-        pwd_pin(task)
+    }
+    // The scope root is the dirfd's own (mount, dentry) in the caller's
+    // namespace (`nd->root` for LOOKUP_IN_ROOT, the start of the walk for
+    // LOOKUP_BENEATH), for `AT_FDCWD` the pwd pin. NARF does not record the
+    // dentry on the open file (L5), so it is derived with exactly the walk
+    // `resolve_at_path` anchors the dirfd's name with: the recorded host
+    // path, walked through the pinned walk from the task root. The pair and
+    // the host path that spells it come from that one walk, so they cannot
+    // disagree.
+    let fd_host = if is_cwd {
+        None
     } else {
         crate::mqueue::fd_path(task, dirfd as u32)
-            .and_then(|host| {
-                resolve_host_pinned(
-                    task,
-                    &host,
-                    true,
-                    narf_filesystem::PinnedScope::default(),
-                )
-            })
-            .and_then(|resolved| {
-                resolved.target_dentry().map(|dentry| FsPath {
-                    dentry,
-                    mount_id: resolved.mount_id,
-                    active: mount_active_at(task, &resolved.host_path),
-                })
-            })
+    };
+    let (pin, host_root) = match &fd_host {
+        None if is_cwd => (pwd_pin(task), apply_chroot(&cwd_of(task))),
+        // A directory descriptor with no recorded name (a detached
+        // mount): no dentry to pin, the string checks apply.
+        None => (
+            None,
+            apply_chroot(&fd_path_for_task(task, dirfd as u32).ok_or(EBADF)?),
+        ),
+        Some(host) => {
+            let resolved = resolve_host_pinned(
+                task,
+                host,
+                true,
+                narf_filesystem::PinnedScope::default(),
+            );
+            match resolved {
+                Some(resolved) => {
+                    let pin = resolved.target_dentry().map(|dentry| FsPath {
+                        dentry,
+                        mount_id: resolved.mount_id,
+                        active: mount_active_at(task, &resolved.host_path),
+                    });
+                    match pin {
+                        Some(pin) => (Some(pin), resolved.host_path),
+                        None => (None, host.clone()),
+                    }
+                }
+                // The recorded name is host-absolute already: the string
+                // checks compare host paths with host paths.
+                None => (None, host.clone()),
+            }
+        }
     };
     if xdev_from_dirfd {
         scope.xdev_mount = pin.as_ref().map(|pin| pin.mount_id);
     }
     if scoped {
-        scope.root = apply_chroot(&root);
+        scope.root = host_root;
         scope.root_pin = pin;
     }
     Ok(scope)
