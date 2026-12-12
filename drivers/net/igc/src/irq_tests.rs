@@ -6,7 +6,7 @@
 
 use crate::{
     hardware::Registers,
-    igc::{isr_rearm_mask, service_vector},
+    igc::{irq_enable, irq_resume, isr_rearm_mask, service_vector},
 };
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -50,6 +50,44 @@ fn smoke_igc_admin_vector_rearms_itself() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/igc", smoke_igc_admin_vector_rearms_itself);
+
+fn smoke_igc_irq_enable_unmasks_every_route() -> TestResult {
+    // An abandoned stop (a packet operation outlived the quiescence wait)
+    // returns to RUNNING without `start`. Queue vectors EIAM masked while
+    // their pumps saw CHANGING must be unmasked there, as `igc_irq_enable`
+    // does: every routed vector in EIMS, then the other causes in IMS.
+    let r = Recorder(RefCell::new(Vec::new()));
+    irq_enable(&r, 5);
+    if r.0.borrow().as_slice()
+        != [
+            (true, 0x1524, 0x1f),
+            (true, 0x1508, crate::igc::IMS_MSIX_OTHER),
+        ]
+    {
+        return TestResult::Fail("not every routed MSI-X vector was unmasked");
+    }
+    // The abandoned stop also fires each vector once (EICS), so a pump
+    // whose interrupt arrived while it could not poll cleans its ring now.
+    let resumed = Recorder(RefCell::new(Vec::new()));
+    irq_resume(&resumed, 5);
+    if resumed.0.borrow().as_slice()
+        != [
+            (true, 0x1524, 0x1f),
+            (true, 0x1508, crate::igc::IMS_MSIX_OTHER),
+            (true, 0x1520, 0x1f),
+        ]
+    {
+        return TestResult::Fail("an abandoned stop did not unmask and kick every vector");
+    }
+    let polled = Recorder(RefCell::new(Vec::new()));
+    irq_enable(&polled, 0);
+    irq_resume(&polled, 0);
+    if !polled.0.borrow().is_empty() {
+        return TestResult::Fail("a polled device without MSI-X routes wrote a mask");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/igc", smoke_igc_irq_enable_unmasks_every_route);
 
 fn smoke_igc_receive_coalescing_is_enabled_at_probe() -> TestResult {
     // Linux igc reports `generic-receive-offload: on` and feeds

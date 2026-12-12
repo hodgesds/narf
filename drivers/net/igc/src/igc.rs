@@ -520,6 +520,26 @@ pub const fn isr_rearm_mask(index: u8) -> u32 {
         0
     }
 }
+/// Linux `igc_irq_enable` (MSI-X): unmask the `vectors` routed MSI-X
+/// vectors in EIMS and the link/other causes in IMS. A device with no
+/// routes polls and has nothing to unmask.
+pub(crate) fn irq_enable(r: &impl Registers, vectors: usize) {
+    if vectors == 0 {
+        return;
+    }
+    r.write(0x1524, (1u32 << vectors) - 1);
+    r.write(0x1508, IMS_MSIX_OTHER);
+}
+/// [`irq_enable`], then fire every routed vector once through EICS (as
+/// Linux `igc_tx_timeout` kicks its rings): a pump whose interrupt was
+/// consumed while it could not poll would otherwise leave the frames that
+/// interrupt announced in the ring until the next one arrives.
+pub(crate) fn irq_resume(r: &impl Registers, vectors: usize) {
+    irq_enable(r, vectors);
+    if vectors != 0 {
+        r.write(0x1520, (1u32 << vectors) - 1);
+    }
+}
 /// Acknowledge one MSI-X vector: clear the legacy causes (ICR is
 /// clear-on-read under GPIE.NSICR), then restore the EIMS bits this
 /// handler owns.
@@ -929,6 +949,13 @@ impl Igc {
             .map_err(|_| IgcError::Other("controller busy"))?;
         if !self.hw.wait(100_000, || self.quiescent()) {
             self.state.store(RUNNING, Ordering::Release);
+            // EIAM masked each queue vector as it fired. A pump that ran
+            // while the state read CHANGING found its queue unavailable and
+            // ended without `igc_ring_irq_enable` (`rx_napi_done`), so its
+            // vector stays masked and nothing wakes that pump again. A
+            // completed stop leaves this to `start` (`configure_interrupts`);
+            // an abandoned one must unmask the vectors itself.
+            irq_resume(&self.hw, self.irq_routes.len());
             return Err(IgcError::Other("active packet operation"));
         }
         if let Err(error) = hardware::quiesce(&self.hw, self.queues().len()) {
@@ -1171,8 +1198,7 @@ impl Igc {
         let mask = (1u32 << self.irq_routes.len()) - 1;
         self.hw.write(0x152c, mask);
         self.hw.write(0x1530, mask);
-        self.hw.write(0x1524, mask);
-        self.hw.write(0x1508, IMS_MSIX_OTHER);
+        irq_enable(&self.hw, self.irq_routes.len());
     }
     pub fn mac(&self) -> [u8; 6] {
         self.config.lock().mac
