@@ -1074,7 +1074,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         } else {
             self.alloc_block().await.inspect(|&b| {
                 new_inode.block[0] = b as u32;
-                new_inode.blocks = bs as u32 / 512;
+                new_inode.blocks = bs as u64 / 512;
             })
         };
         let data_block = match first_block {
@@ -1532,7 +1532,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             } else {
                 self.alloc_block().await.inspect(|&b| {
                     new_inode.block[0] = b as u32;
-                    new_inode.blocks = bs as u32 / 512;
+                    new_inode.blocks = bs as u64 / 512;
                 })
             };
             let data_block = match first_block {
@@ -1611,14 +1611,22 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // block 0 through `ext4_bread`). Reading it as a pointer returned
         // garbage for every link target longer than 60 bytes on a
         // Linux-made ext4 volume.
+        //
+        // `ext4_get_link`: a slow symlink with no block 0 is corrupt ("bad
+        // symlink"), and the target is cut where `nd_terminate_link` cuts
+        // it: at `i_size`, at most `blocksize - 1` bytes (an `i_size` past
+        // that is not refused, Linux truncates), and at the first NUL,
+        // since the VFS reads it as a C string.
         let bs = self.block_size();
         let phys = self.map_block(inode, 0).await?;
         if phys == 0 {
-            return Ok(Vec::new());
+            return Err(FsError::Corrupted);
         }
         let mut buf = vec![0u8; bs];
         self.read_block(phys, &mut buf).await?;
-        Ok(buf[..len.min(bs)].to_vec())
+        let target = &buf[..len.min(bs - 1)];
+        let end = target.iter().position(|&b| b == 0).unwrap_or(target.len());
+        Ok(target[..end].to_vec())
     }
 }
 
