@@ -97,7 +97,12 @@ pub(crate) fn ib(code: u64, output: u64, engines: u8, salt: u32) -> Result<[u32;
     Ok(words)
 }
 
-pub(crate) fn ring(ib: u64, fence: u64, seq: u32, graphics: bool) -> Result<[u32; 256], Error> {
+pub(crate) fn ring(
+    ib: u64,
+    fence: u64,
+    seq: u32,
+    graphics: bool,
+) -> Result<([u32; 256], usize), Error> {
     let mut words = [0; 256];
     let mut b = Pm4Builder::new(&mut words);
     let build = (|| {
@@ -112,8 +117,11 @@ pub(crate) fn ring(ib: u64, fence: u64, seq: u32, graphics: bool) -> Result<[u32
         }
         b.release_mem_fence(fence, u64::from(seq), false, true)?;
         let used = b.words().len();
-        b.nop(256 - used - 1)
+        b.nop(256 - used - 1)?;
+        // Only the frame and the NOP header need writing; the NOP count
+        // covers the remaining slot dwords.
+        Ok((used + 1).min(256))
     })();
-    build.map_err(|_| Error::Invalid)?;
-    Ok(words)
+    let len = build.map_err(|_| Error::Invalid)?;
+    Ok((words, len))
 }

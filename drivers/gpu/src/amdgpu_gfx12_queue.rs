@@ -217,7 +217,7 @@ fn job_packets(
     }
     let mut words = [0u32; 256];
     let mut b = Pm4Builder::new(&mut words);
-    let built = (|| {
+    let built: Result<usize, crate::amdgpu_pm4::Pm4Error> = (|| {
         if job.flush {
             // amdgpu_vm_flush's pipeline sync: the ring's previous job must
             // finish before the context moves (gfx_v12_0_ring_emit_pipeline_sync
@@ -294,7 +294,7 @@ fn fence_packets(fence: u64, seq: u32) -> Result<([u32; 256], usize), Error> {
     use crate::amdgpu_pm4::Pm4Builder;
     let mut words = [0u32; 256];
     let mut b = Pm4Builder::new(&mut words);
-    let built = (|| {
+    let built: Result<usize, crate::amdgpu_pm4::Pm4Error> = (|| {
         b.release_mem_fence(fence, u64::from(seq), false, true)?;
         let used = b.words().len();
         b.nop(256 - used - 1)?;
