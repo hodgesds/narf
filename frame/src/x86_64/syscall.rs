@@ -461,11 +461,15 @@ extern "C" fn dispatch_syscall(
     // `sysretq` land in USER mode and fault THERE (#PF, CS=user), which routes
     // through the normal user-fault → SIGSEGV path: the process dies cleanly and
     // the kernel survives. The return value is unchanged.
-    state.rip = sysret_safe_rip(state.rip);
-
+    //
+    // After the return-to-user work below, which may move RIP to an rseq
+    // abort handler or a signal handler.
+    //
     // SAFETY: the dispatcher has completed on the current task's stack, with
-    // no locks held. Both SYSRET and the sigreturn IRET tail retain masked IRQs.
-    unsafe { narf_scheduler::stackful::finish_user_return() };
+    // no locks held; `state` is this call's live snapshot. It returns with
+    // IRQs masked, and both SYSRET and the sigreturn IRET tail keep them so.
+    let ret = unsafe { narf_userspace::syscall_exit_to_user_mode(state as *mut _ as *mut u8, ret) };
+    state.rip = sysret_safe_rip(state.rip);
 
     // rt_sigreturn resumes an *interrupted* user context whose rcx/r11 are
     // live registers of the interrupted code — but `sysretq` architecturally

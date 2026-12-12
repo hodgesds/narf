@@ -1760,8 +1760,8 @@ kernel_test_in!(
 
 /// Limits, randomness, CPU affinity and identity:
 ///
-///   * `prlimit64` (340) and `getrandom` (355) pass through; `rseq` (386)
-///     is -ENOSYS, which glibc takes as "no rseq";
+///   * `prlimit64` (340), `getrandom` (355) and `rseq` (386) pass through:
+///     an i386 registration writes the same `struct rseq` and unregisters;
 ///   * `sched_getaffinity` (242) takes a length that is a multiple of
 ///     `sizeof(compat_ulong_t)` = 4 (`compat_sys_sched_getaffinity`);
 ///   * `getresuid32` (209) passes through, and the 16-bit `getuid` (24)
@@ -1789,8 +1789,15 @@ fn smoke_compat32_table_limits_affinity_and_arch_prctl() -> TestResult {
         if call32(355, [base + 0x200, 16, 0, 0, 0, 0]) != 16 {
             return Err("i386 getrandom failed");
         }
-        if call32(386, [base + 0x300, 32, 0, 0x5305_3053, 0, 0]) != ENOSYS {
-            return Err("i386 rseq must be -ENOSYS");
+        let registered = call32(386, [base + 0x300, 32, 0, 0x5305_3053, 0, 0]);
+        let cpu_id = get_user(base + 0x304, 4);
+        let unregistered = call32(386, [base + 0x300, 32, 1, 0x5305_3053, 0, 0]);
+        crate::rseq::__test_reset(FAKE_TASK);
+        if registered != 0 || cpu_id? != [0xFF; 4] {
+            return Err("an i386 rseq registration initialises cpu_id to -1");
+        }
+        if unregistered != 0 {
+            return Err("an i386 rseq unregistration succeeds");
         }
         let native_len8 = call(
             Syscall::SchedGetaffinity.raw(),

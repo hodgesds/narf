@@ -214,6 +214,8 @@ pub fn setup() {
     if crate::task::task_get(FAKE_TASK).is_none() {
         let _ = crate::task::Task::new_registered(FAKE_TASK, FAKE_TASK);
     }
+    // Every case starts without an rseq registration: the task is shared.
+    crate::rseq::__test_reset(FAKE_TASK);
 }
 
 pub fn teardown() {

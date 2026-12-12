@@ -1314,7 +1314,7 @@ fn publish_current_task(task: &alloc::sync::Arc<crate::task::Task>) {
 }
 
 #[inline]
-fn current_task_owner_ptr() -> *const crate::task::Task {
+pub(crate) fn current_task_owner_ptr() -> *const crate::task::Task {
     narf_scheduler::stackful::current_user_context().cast()
 }
 
@@ -3897,6 +3897,11 @@ impl core::future::Future for UserTaskFuture {
         // task's mm. Taking the slot makes a fault one-shot as well: put_user
         // failure does not make clone fail and is not retried.
         complete_set_child_tid(&mut this.set_child_tid, &this.task);
+        // `ret_from_fork`'s return to user mode: a fork child that kept its
+        // rseq registration has its ids written before it runs.
+        if matches!(this.state, TaskState::Running) {
+            crate::rseq::first_entry(&this.task, this.task.uctx.state.get());
+        }
         // The segment state the task starts with (`UserProcess::segs`: empty
         // for a fresh image, the parent's for fork/clone): TLS descriptors
         // and DS/ES/FS/GS, before the FS/GS bases below since a selector load
@@ -4557,6 +4562,11 @@ impl core::future::Future for UserTaskFuture {
         // Linux schedule_tail performs this only after switching to the new
         // task's mm. Faults are ignored and the slot is never retried.
         complete_set_child_tid(&mut this.set_child_tid, &this.task);
+        // `ret_from_fork`'s return to user mode: a fork child that kept its
+        // rseq registration has its ids written before it runs.
+        if matches!(this.state, TaskState::Running) {
+            crate::rseq::first_entry(&this.task, this.task.uctx.state.get());
+        }
 
         // Program an explicit per-task TPIDR_EL0 after activating the task AS.
         // `process.fs_base` now carries a kernel-staged variant-I thread

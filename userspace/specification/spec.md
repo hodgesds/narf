@@ -910,9 +910,69 @@ control the architecture does not have returns `ENODEV`.
   branch line reads `always disabled` where STIBP is on, `always enabled`
   where it is not. On aarch64 it reads `unknown`, as on Linux, whose arm64
   `arch_prctl_spec_ctrl_get` returns `-ENODEV` for that control.
-`rseq(2)` returns `ENOSYS` until the kernel maintains the registered ABI area
-and performs critical-section aborts across preemption and CPU migration;
-returning success without those semantics is forbidden on preemptive SMP.
+`rseq(2)` is Linux v7.1's (`crate::rseq`, `kernel/rseq.c`):
+
+```rust
+pub mod rseq {
+    pub const ORIG_RSEQ_SIZE: u32 = 32;
+    pub const RSEQ_FEATURE_SIZE: u32 = 33;   // AT_RSEQ_FEATURE_SIZE
+    pub const RSEQ_ALIGN: u32 = 64;          // AT_RSEQ_ALIGN
+    pub const RSEQ_FLAG_UNREGISTER: u32 = 1;
+    pub const RSEQ_FLAG_SLICE_EXT_DEFAULT_ON: u32 = 2;
+    pub struct Ids { pub cpu: u32, pub node: u32, pub cid: u32 }
+    pub unsafe fn exit_to_user_mode(ctx: &mut dyn TrapContext); // frame/, every return to user
+    pub fn signal_frame_ip(ip: u64) -> u64;   // frame/, every signal frame builder
+}
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn syscall_exit_to_user_mode(user_state: *mut u8, ret: SyscallReturn) -> SyscallReturn;
+pub enum AuxEntry { /* ... */ RseqFeatureSize(u64), RseqAlign(u64) }
+```
+
+- **Registration.** `rseq(rseq, len, flags, sig)` per thread, with Linux's
+  rules: `RSEQ_FLAG_UNREGISTER` with any other flag, another area or length,
+  or no registration is `EINVAL`, another signature `EPERM`; unregistering
+  writes `cpu_id_start = 0, cpu_id = -1, node_id = mm_cid = 0` (a fault is
+  `EFAULT` and SIGSEGV). Registering: flags other than
+  `RSEQ_FLAG_SLICE_EXT_DEFAULT_ON` are `EINVAL`; while registered, another
+  area or length is `EINVAL`, another signature `EPERM`, else `EBUSY`; a
+  length below 32, a 32-byte area not 32-byte aligned, or a longer one below
+  `RSEQ_FEATURE_SIZE` or not `RSEQ_ALIGN` aligned is `EINVAL`; a range
+  outside user space is `EFAULT`. It writes `rseq_cs = 0`, `flags`, both cpu
+  ids `-1`, node and mm_cid 0. An area longer than 32 bytes is the V2 ABI
+  (both architectures have `GENERIC_IRQ_ENTRY`). The i386 call is the same
+  call (`TASK_SIZE` is then the IA-32 limit).
+- **Return to user mode.** `frame/` calls `exit_to_user_mode` (on x86_64
+  `syscall`-instruction returns through `syscall_exit_to_user_mode`) where it
+  used to call `stackful::finish_user_return`, which it now runs in a loop
+  with the rseq work until neither has any; it returns with interrupts
+  masked. With nothing pending the work is one load and a bit test of the
+  scheduler's event word (`scheduler/` §3.4.3). When the task was switched
+  (V2: after an interrupt or exception from user mode, or when its CPU or
+  concurrency id changed; legacy: always) it writes `cpu_id_start`, `cpu_id`,
+  `node_id` and `mm_cid`, a V2 area's read-only fields first having to hold
+  what the kernel last wrote; then, after an interrupt or exception, an ip
+  inside the critical section that `rseq_cs` describes moves to its
+  `abort_ip` and `rseq_cs` is cleared (outside, it is only cleared). x86_64
+  first takes Linux's `GENERIC_ENTRY` inline path (no id change: only the
+  section); aarch64 has the slow path only. A fault, a descriptor or abort
+  handler at or above `TASK_SIZE`, an abort handler below 4 or not preceded
+  by the signature, or a changed V2 field is SIGSEGV (`force_sig`), delivered
+  before the task runs again. A fork child does the same work at its first
+  entry, where a failure queues the SIGSEGV.
+- **Signals.** Every signal frame builder passes the interrupted address
+  through `signal_frame_ip` after the restart fixup (`rseq_signal_deliver`):
+  V2 after an interrupt or exception, legacy always, which also forces a
+  legacy registration's ids to be written again. A failure keeps the frame
+  as built and is followed by `force_sigsegv(sig)`.
+- **Lifetime.** fork keeps the registration, its cached ids and its events;
+  `CLONE_VM` (threads, vfork) starts the child unregistered; exec
+  unregisters; an exec that fails after `bprm_execve` would have begun
+  forces an id update. Exit leaves it, as Linux does (its return-to-user
+  work never runs again).
+- **auxv.** `AT_RSEQ_FEATURE_SIZE` (27) is 33 and `AT_RSEQ_ALIGN` (28) 64,
+  for native and IA-32 images.
+- Linux shows no rseq field in `/proc/<pid>/status` or `sched`, nor does
+  NARF.
 `SO_PEERSEC` and `SO_PEERPIDFD` report `ENOPROTOOPT` while NARF has no Linux
 Security Module label provider or retained peer pidfd; the compatibility layer
 never fabricates security identity. Supplementary groups are stored per task,
@@ -4098,7 +4158,7 @@ prlimit64 passes through; sched_getaffinity accepts a length in 4-byte
 `compat_ulong_t` units and copies `min(len, cpumask_size())`; the 16-bit
 getuid/getgid/geteuid/getegid go through `high2lowuid` (65534 for an id
 past 16 bits); arch_prctl serves the CPUID and XSTATE-permission options
-and answers EINVAL for the rest; rseq is -ENOSYS.
+and answers EINVAL for the rest; rseq passes through.
 
 **Exec.** An i386 `execve` (11) / `execveat` (358) reads argv and envp as
 arrays of 32-bit pointers (`copy_user_strarr` with `compat` from

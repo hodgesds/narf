@@ -108,6 +108,7 @@ mod resctrl;
 mod rlimit;
 mod robust_list;
 mod rps_files;
+pub mod rseq;
 pub mod seccomp;
 pub mod select;
 pub mod socket;
@@ -234,6 +235,7 @@ mod abi_readdir_tests;
 mod abi_record_lock_tests;
 mod abi_remount_tests;
 mod abi_robust_list_tests;
+mod abi_rseq_tests;
 mod abi_sched_tests;
 mod abi_signal_tests;
 mod abi_socket_errno_tests;
@@ -346,6 +348,8 @@ pub use process::{
     DEFAULT_USER_STACK_BASE, DEFAULT_USER_STACK_BYTES, DEFAULT_USER_STACK_RESERVED,
     DEFAULT_USER_STACK_TOP,
 };
+#[cfg(target_arch = "x86_64")]
+pub use syscall::syscall_exit_to_user_mode;
 pub use syscall::{
     install_global, kernel_syscall_entry, kernel_syscall_entry_plain,
     kernel_syscall_entry_plain_with_state, syscall_number, syscall_pack, syscall_version,
@@ -831,6 +835,12 @@ pub enum AuxEntry {
     /// AT_MINSIGSTKSZ — the smallest usable `sigaltstack` size, which
     /// glibc uses for its dynamic MINSIGSTKSZ/SIGSTKSZ.
     MinSigStkSz(u64),
+    /// AT_RSEQ_FEATURE_SIZE — `offsetof(struct rseq, end)`: how much of
+    /// `struct rseq` the kernel knows. glibc registers that much.
+    RseqFeatureSize(u64),
+    /// AT_RSEQ_ALIGN — the alignment `rseq(2)` requires of an area that
+    /// large.
+    RseqAlign(u64),
 }
 
 impl AuxEntry {
@@ -858,6 +868,8 @@ impl AuxEntry {
             AuxEntry::Clktck(_) => 17,
             AuxEntry::Hwcap2(_) => 26,
             AuxEntry::MinSigStkSz(_) => 51,
+            AuxEntry::RseqFeatureSize(_) => 27,
+            AuxEntry::RseqAlign(_) => 28,
         }
     }
 }

@@ -403,6 +403,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     personality_fork(parent_pid, child_tid.raw());
     prctl_fork(parent_pid, child_tid.raw());
     crate::seccomp::fork(parent_pid, child_tid.raw());
+    // `rseq_fork`: a vfork child shares the address space and starts
+    // unregistered; a fork child keeps the registration.
+    crate::rseq::fork(parent_pid, child_tid.raw(), vfork);
     // `copy_process` duplicates the task mempolicy for every child, and
     // carries the interleave cursor and the NUMA-balancing pacing with it.
     // One fused call: a single mempolicy gate check, then one pass over the

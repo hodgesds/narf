@@ -1636,21 +1636,6 @@ fn smoke_abi_sched_get_robust_list_bad_head_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_sched_get_robust_list_bad_head_neg);
 
-// ── rseq(rseq*, len, flags, sig) ────────────────────────────────────
-// NARF does not implement restartable-sequence registration or migration
-// aborts. Report ENOSYS so libc uses its non-rseq fallback instead of trusting
-// an ABI area the kernel never maintains.
-
-fn smoke_abi_sched_rseq_unimplemented() -> TestResult {
-    with_setup(
-        || match call(Syscall::Rseq.raw(), a3(0xBEEF_0000, 32, 0, 0x53053053)) {
-            Some(ENOSYS) => Ok(()),
-            _ => Err("unimplemented rseq must return -ENOSYS"),
-        },
-    )
-}
-kernel_test_in!("syscall_abi", smoke_abi_sched_rseq_unimplemented);
-
 // ── sched_yield() ───────────────────────────────────────────────────
 // Returns ok(0) whether or not another runnable task exists; no error path (no
 // signal pending for FAKE_TASK in the harness). The sole-runnable fast path is

@@ -31,13 +31,17 @@ pub extern "C" fn rust_aarch64_irq(frame: &mut TrapFrame) {
         // SAFETY: IRQ entry masked interrupts; hard-IRQ accounting of this
         // entry begins inside `dispatch_irq`, after this transition.
         unsafe { narf_scheduler::cputime::user_exit_irqs_off() };
+        // SAFETY: as above; `arm64_enter_from_user_mode` notes the entry
+        // for rseq (`rseq_note_user_irq_entry`).
+        unsafe { narf_scheduler::rseq::note_user_irq() };
     }
     dispatch_irq(frame);
     if frame.spsr & 0xF == 0 {
+        let mut ctx = Aarch64TrapContext::from_svc(frame);
         // SAFETY: dispatch has dropped IRQ guards/locks on the task stack;
         // the vector restore keeps IRQs masked until eret restores user state.
-        unsafe { narf_scheduler::stackful::finish_user_return() };
-        // SAFETY: finish_user_return returns with IRQs masked and the vector
+        unsafe { narf_userspace::rseq::exit_to_user_mode(&mut ctx) };
+        // SAFETY: exit_to_user_mode returns with IRQs masked and the vector
         // restore keeps them masked until eret.
         unsafe { narf_scheduler::cputime::user_enter_irqs_off() };
     }
@@ -333,11 +337,22 @@ const fn abort_is_translation_fault(fsc: u64) -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_aarch64_sync_dispatch(frame: &mut TrapFrame) {
+    if frame.spsr & 0xF == 0 {
+        // SAFETY: ESR_EL1 read at EL1 is always defined.
+        let ec = (unsafe { sysreg::read_esr_el1() } >> 26) & 0x3F;
+        if ec != EC_SVC_AARCH64 {
+            // SAFETY: exception entry masked IRQs and nothing has run since
+            // the vector. An exception other than SVC from EL0 is
+            // `arm64_enter_from_user_mode`, which notes it for rseq.
+            unsafe { narf_scheduler::rseq::note_user_irq() };
+        }
+    }
     dispatch_sync(frame);
     if frame.spsr & 0xF == 0 {
+        let mut ctx = Aarch64TrapContext::from_svc(frame);
         // SAFETY: dispatch has dropped IRQ guards/locks on the task stack;
         // the vector restore keeps IRQs masked until eret restores user state.
-        unsafe { narf_scheduler::stackful::finish_user_return() };
+        unsafe { narf_userspace::rseq::exit_to_user_mode(&mut ctx) };
     }
 }
 
@@ -1156,6 +1171,9 @@ impl<'a> TrapContext for Aarch64TrapContext<'a> {
         } else {
             self.frame.elr
         };
+        // `handle_signal` → `rseq_signal_deliver`: an interrupted critical
+        // section resumes at its abort handler after the signal.
+        let saved_pc = narf_userspace::rseq::signal_frame_ip(saved_pc);
 
         if want_siginfo {
             let siginfo_vaddr = new_sp + 8;

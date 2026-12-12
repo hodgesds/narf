@@ -43,6 +43,22 @@ pub(super) fn deliver(
     params: &SigDeliveryParams,
     fp: &UserFpState,
 ) -> bool {
+    // `handle_signal`: the restart fixup (`do_signal`), then
+    // `rseq_signal_deliver`, before anything about the frame is decided.
+    let mut saved = *state;
+    let restart = params.flags & SA_RESTART != 0 && params.restartable_syscall;
+    if params.prerewound_syscall {
+        if !restart {
+            saved.pc = saved.pc.wrapping_add(4);
+            saved.x[0] = (-4i64) as u64;
+        }
+    } else if restart && saved.x[0] == (-4i64) as u64 {
+        saved.pc = saved.pc.wrapping_sub(4);
+        saved.x[..6].copy_from_slice(&[
+            args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5,
+        ]);
+    }
+    saved.pc = narf_userspace::rseq::signal_frame_ip(saved.pc);
     let mut bytes = [0u8; FRAME_SIZE];
     let alternate = params.flags & SA_ONSTACK != 0 && params.altstack_sp != 0;
     let top = if alternate {
@@ -63,19 +79,6 @@ pub(super) fn deliver(
         || (alternate && base < params.altstack_sp)
     {
         return false;
-    }
-    let mut saved = *state;
-    let restart = params.flags & SA_RESTART != 0 && params.restartable_syscall;
-    if params.prerewound_syscall {
-        if !restart {
-            saved.pc = saved.pc.wrapping_add(4);
-            saved.x[0] = (-4i64) as u64;
-        }
-    } else if restart && saved.x[0] == (-4i64) as u64 {
-        saved.pc = saved.pc.wrapping_sub(4);
-        saved.x[..6].copy_from_slice(&[
-            args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5,
-        ]);
     }
     bytes[..UC].copy_from_slice(&params.siginfo_bytes());
     put64(&mut bytes, UC + 16, params.altstack_sp);

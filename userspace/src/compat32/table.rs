@@ -519,13 +519,10 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) -> Option<Syscall> {
         // `compat_ulong_t` (the native handler checks `in_ia32_syscall`).
         SCHED_GETAFFINITY => forward_sx(ctx, Syscall::SchedGetaffinity, 0b1),
         ARCH_PRCTL => sys_arch_prctl(ctx),
-        // NARF has no IA-32 rseq ABI (a `struct rseq` registered from compat
-        // mode needs the 32-bit `rseq_cs` handling); -ENOSYS is what a kernel
-        // without CONFIG_RSEQ answers, and glibc then runs without rseq.
-        RSEQ => {
-            ctx.set_return(SyscallReturn::not_implemented());
-            None
-        }
+        // kernel/rseq.c: i386 has no compat wrapper. `struct rseq` and
+        // `struct rseq_cs` have the same layout in both ABIs (their pointers
+        // are `__u64`), and the limits are the IA-32 `TASK_SIZE`.
+        RSEQ => forward(ctx, Syscall::Rseq),
         // kernel/fork.c, kernel/sched/syscalls.c, kernel/signal.c
         SET_TID_ADDRESS => forward(ctx, Syscall::SetTidAddress),
         SCHED_YIELD => forward(ctx, Syscall::Yield),
