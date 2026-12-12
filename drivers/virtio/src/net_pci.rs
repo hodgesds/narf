@@ -1411,10 +1411,26 @@ impl VirtioNetPci {
         let notify = unsafe { map_cap(device, &caps.notify) }?;
         let notify_off_multiplier = caps.notify.notify_off_multiplier;
 
-        // Reset + ACK + DRIVER.
+        // Reset, wait for the device to acknowledge it, then ACK +
+        // DRIVER. The VirtIO PCI common-config driver requirements say
+        // that after writing 0 to device_status the driver must wait
+        // for a read of it to return 0 before reinitializing the
+        // device; Linux `vp_reset` (virtio_pci_modern.c) does this by
+        // polling `vp_modern_get_status` after `vp_modern_set_status(0)`.
+        // A device still resetting could otherwise drop or mix the
+        // ACKNOWLEDGE write and the feature negotiation that follows.
+        // SAFETY: identity-mapped MMIO.
+        unsafe { common.write8(CC_DEVICE_STATUS, 0) };
+        let reset_done = narf_scheduler::responsive_spin_until(
+            // SAFETY: identity-mapped MMIO.
+            || unsafe { common.read8(CC_DEVICE_STATUS) } == 0,
+            narf_time::Deadline::after_ms(1_000),
+        );
+        if !reset_done {
+            return Err(VirtioPciError::CompletionTimeout);
+        }
         // SAFETY: identity-mapped MMIO.
         unsafe {
-            common.write8(CC_DEVICE_STATUS, 0);
             common.write8(CC_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE as u8);
             common.write8(
                 CC_DEVICE_STATUS,
