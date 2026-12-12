@@ -2421,8 +2421,8 @@ pub(crate) async fn pump_rmi_attn(
     node: Option<&narf_input::evdev::DeviceNode>,
 ) {
     use crate::rmi4_core::{
-        decode_f12_data1, f12_packed_object_count, find_function, flip_y_axis, F01DeviceStatus,
-        Rmi4Contact, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE,
+        decode_f12_data1, f12_packed_object_count, find_function, F01DeviceStatus, Rmi4Contact,
+        F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE,
     };
     use narf_input::rmi4::{F11RelReport, TouchpadReport};
 
@@ -2486,13 +2486,12 @@ pub(crate) async fn pump_rmi_attn(
     // #2788) — same projection as the SMBus pump.
     let btn_left = buttons.map(|(left, _, _)| left);
 
-    // Linux `flip_y` (issue #2789): the flip axis is the decoded
-    // sensor maximum — the same bounds the pump normalises
-    // against. Flipped here, at contact construction, not in the
-    // shared pump: the Elan caller shares that pump and its
-    // contacts arrive already flipped from the Elan decoder.
-    let bounds = probe.sensor_bounds();
-    let max_y = bounds.y_max;
+    // Axis alignment (issues #2789, #2780): the probe's
+    // platform data carries Linux's `axis_align` — `flip_y`
+    // set by the laptop default, the rest property-driven —
+    // applied here, at contact construction, not in the shared
+    // pump: the Elan caller shares that pump and its contacts
+    // arrive already flipped from the Elan decoder.
 
     // F$12 (modern 2D sensor) takes precedence — a device never
     // exposes both F$11 and F$12 as its touch sensor.
@@ -2539,12 +2538,15 @@ pub(crate) async fn pump_rmi_attn(
             if let Some(objs) = decoded {
                 let contacts: Vec<Rmi4Contact> = objs
                     .iter()
-                    .map(|o| Rmi4Contact {
-                        present: o.present && o.is_touching_finger(),
-                        x: o.x as i32,
-                        y: flip_y_axis(o.y as i32, max_y),
-                        pressure: o.z as i32,
-                        touch_major: Some(o.w_x.max(o.w_y) as i32),
+                    .map(|o| {
+                        let (x, y) = probe.align_contact(o.x as i32, o.y as i32);
+                        Rmi4Contact {
+                            present: o.present && o.is_touching_finger(),
+                            x,
+                            y,
+                            pressure: o.z as i32,
+                            touch_major: Some(o.w_x.max(o.w_y) as i32),
+                        }
                     })
                     .collect();
                 state.pump_contacts(node, &contacts, buttons, probe.sensor_bounds());
@@ -2611,12 +2613,15 @@ pub(crate) async fn pump_rmi_attn(
                 let contacts: Vec<Rmi4Contact> = rep
                     .fingers
                     .iter()
-                    .map(|f| Rmi4Contact {
-                        present: f.present,
-                        x: f.x as i32,
-                        y: flip_y_axis(f.y as i32, max_y),
-                        pressure: f.z as i32,
-                        touch_major: Some(f.w_x.max(f.w_y) as i32),
+                    .map(|f| {
+                        let (x, y) = probe.align_contact(f.x as i32, f.y as i32);
+                        Rmi4Contact {
+                            present: f.present,
+                            x,
+                            y,
+                            pressure: f.z as i32,
+                            touch_major: Some(f.w_x.max(f.w_y) as i32),
+                        }
                     })
                     .collect();
                 state.pump_contacts(node, &contacts, buttons, probe.sensor_bounds());
