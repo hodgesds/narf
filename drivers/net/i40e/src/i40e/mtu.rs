@@ -23,8 +23,9 @@
 //!
 //! Buffer sizing is fixed-at-max at probe: RX buffers and TX small
 //! caches allocate 9728-byte slots once, so an MTU change never
-//! reallocates — it only rewrites the RX queue contexts' `rxmax`
-//! (queue disable → context rewrite → enable), then stores the MTU.
+//! reallocates — it restarts each queue pair around the new RX
+//! context `rxmax` (disable → clear the rings → rewrite the contexts
+//! → enable, Linux's down/up), then stores the MTU.
 //! Memory cost: 64 RX slots × (9728 − 2048) ≈ 480 KiB + 64 TX small
 //! slots × (9728 − 2048) ≈ 480 KiB per queue pair (~1 MiB).
 
