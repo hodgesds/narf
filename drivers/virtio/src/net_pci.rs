@@ -179,8 +179,10 @@ const VIRTIO_NET_F_MQ: u64 = 22;
 /// VirtIO 1.2 §5.1.3.1 — VIRTIO_NET_F_HASH_REPORT (bit 57). Device
 /// reports the RSS hash in the RX header (`virtio_net_hdr_v1_hash`:
 /// the 12-byte header + hash_value + hash_report + padding = 20
-/// bytes). Negotiated independently of F_RSS; the hash fields are
-/// device-written on RX only, so the TX header stays 12 bytes.
+/// bytes). Negotiated independently of F_RSS. The extended header is
+/// used in both directions (Linux `virtnet_probe` sets `vi->hdr_len`
+/// to `sizeof(struct virtio_net_hdr_v1_hash)` and `xmit_skb` pushes
+/// that many bytes); on TX the hash fields are zero.
 const VIRTIO_NET_F_HASH_REPORT: u64 = 57;
 /// VirtIO 1.2 §5.1.3.1 — VIRTIO_NET_F_RSS (bit 60). Device steers
 /// RX flows to queues per the RSS config sent via
@@ -354,10 +356,10 @@ const MAX_QUEUE_PAIRS: u16 = 4;
 /// virtio-net header (VirtIO 1.2 §5.1.6.1), 12 bytes: the
 /// `virtio_net_hdr_mrg_rxbuf` form. `num_buffers` is live on RX when
 /// VIRTIO_NET_F_MRG_RXBUF is negotiated (and ignored otherwise); on
-/// TX it is always 0 (Linux `virtio_net.c:3335` likewise). The RX
+/// TX it is always 0 (Linux `virtio_net.c:3335` likewise). The
 /// header is 12 bytes, or 20 with HASH_REPORT
-/// (`VIRTIO_NET_HDR_HASH_LEN`); see `rx_hdr_len`. The TX form is
-/// always 12 bytes (the hash fields are device-written on RX only).
+/// (`VIRTIO_NET_HDR_HASH_LEN`) in BOTH directions; see `rx_hdr_len`
+/// and `tx_hdr_len`. On TX the 8 hash bytes past this struct are zero.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct VirtioNetHdr {
@@ -443,7 +445,9 @@ const RX_MRG_MAX_BUFFERS: usize = 16;
 /// profile. It is deliberately the same 64 KiB order used by the TCP stack's
 /// existing e1000 profile, while still fitting one contiguous DMA buffer.
 const MAX_TX_TSO_FRAME: usize = 64 * 1024;
-const TX_BUF_LEN: usize = VIRTIO_NET_HDR_LEN + MAX_TX_TSO_FRAME;
+/// TX pool buffer: the largest virtio-net header (20 bytes with
+/// HASH_REPORT, see `tx_hdr_len`) + the largest frame.
+const TX_BUF_LEN: usize = VIRTIO_NET_HDR_HASH_LEN + MAX_TX_TSO_FRAME;
 
 /// Per-pair RX/TX virtqueue + descriptor-id → buffer slot table.
 /// With VIRTIO_NET_F_MQ the device exposes N of these as virtqueues
@@ -645,18 +649,19 @@ pub struct VirtioNetPci {
     /// itself stays as the fallback and still spreads TX.
     has_rss: bool,
     /// True when `VIRTIO_NET_F_HASH_REPORT` was negotiated
-    /// (requires F_CTRL_VQ). The RX header is then 20 bytes, not
-    /// 12 — see `rx_hdr_len`. The hash fields themselves are
-    /// parsed-and-skipped: no stack consumer reads them yet.
+    /// (requires F_CTRL_VQ). The header is then 20 bytes, not 12,
+    /// in both directions — see `rx_hdr_len` / `tx_hdr_len`. The RX
+    /// hash fields are parsed-and-skipped (no stack consumer reads
+    /// them yet); on TX they are zero.
     has_hash_report: bool,
     /// True when the RSS_CONFIG (or HASH_CONFIG, when only hash
     /// report was negotiated) command was accepted by the device.
     /// Diagnostic only: a refused config costs steering, never
     /// the device — all pairs still deliver to one Interface.
     rss_configured: bool,
-    /// RX header length in bytes: 20 with HASH_REPORT, else 12.
-    /// Drives RX descriptor lengths and both strip sites; the TX
-    /// header is always 12 bytes.
+    /// virtio-net header length in bytes: 20 with HASH_REPORT, else 12
+    /// (Linux `vi->hdr_len`). Drives RX descriptor lengths and both
+    /// strip sites, and is the TX header length too (`tx_hdr_len`).
     rx_hdr_len: usize,
     /// TX offloads actually negotiated with this device. The legacy interface
     /// advertises exactly this profile to TCP after registration; no caller can
@@ -930,6 +935,10 @@ pub(crate) fn build_hash_config(supported_hash_types: u32, key_size: u8) -> Opti
 /// endian by [`tx_header_for_frame`]; `to_ne_bytes` therefore preserves the
 /// intended byte sequence on both supported architectures without relying on
 /// a packed-struct pointer cast.
+///
+/// `dst` is the whole negotiated header (`tx_hdr_len` bytes): anything past
+/// the 12-byte base — the HASH_REPORT `hash_value`/`hash_report`/padding — is
+/// zeroed, as Linux `xmit_skb` leaves it in `virtio_net_hdr_v1_hash`.
 fn write_tx_header(dst: &mut [u8], hdr: VirtioNetHdr) {
     debug_assert!(dst.len() >= VIRTIO_NET_HDR_LEN);
     dst[0] = hdr.flags;
@@ -939,6 +948,7 @@ fn write_tx_header(dst: &mut [u8], hdr: VirtioNetHdr) {
     dst[6..8].copy_from_slice(&hdr.csum_start.to_ne_bytes());
     dst[8..10].copy_from_slice(&hdr.csum_offset.to_ne_bytes());
     dst[10..12].copy_from_slice(&hdr.num_buffers.to_ne_bytes());
+    dst[VIRTIO_NET_HDR_LEN..].fill(0);
 }
 
 fn malformed_tx() -> VirtioPciError {
@@ -2222,7 +2232,8 @@ impl VirtioNetPci {
 
     /// Transmit a plain frame backed by a caller-owned `DmaBuffer`,
     /// fire-and-forget (Linux-style). The virtio-net header occupies
-    /// `buf[..VIRTIO_NET_HDR_LEN]`; the frame starts immediately after it.
+    /// `buf[..self.tx_hdr_len()]` (12 bytes, 20 with HASH_REPORT); the
+    /// frame starts immediately after it.
     /// The function takes the buffer by value and parks it in the selected
     /// queue's in-flight table until completion, so it never waits for device
     /// DMA and callers must not retain the buffer.
@@ -2235,8 +2246,9 @@ impl VirtioNetPci {
         // exactly pre-RSS behaviour, zero added cost. Frame body begins just
         // after the virtio header.
         let pair_idx = if self.flow_affine {
-            let end = (VIRTIO_NET_HDR_LEN + frame_len as usize).min(buf.len());
-            let frame = buf.as_slice().get(VIRTIO_NET_HDR_LEN..end).unwrap_or(&[]);
+            let hdr_len = self.tx_hdr_len();
+            let end = (hdr_len + frame_len as usize).min(buf.len());
+            let frame = buf.as_slice().get(hdr_len..end).unwrap_or(&[]);
             self.tx_pair_for_frame(frame)
         } else {
             self.next_tx_pair()
@@ -2283,8 +2295,12 @@ impl VirtioNetPci {
         if frame_len == 0 || frame_len > MAX_TX_TSO_FRAME {
             return Err(VirtioPciError::QueueTooSmall);
         }
-        // Total device-readable region: virtio header + frame body.
-        let total_len = VIRTIO_NET_HDR_LEN + frame_len;
+        // Total device-readable region: virtio header + frame body. The
+        // header is the negotiated length (20 bytes with HASH_REPORT): the
+        // device strips that many bytes from every TX buffer, so a 12-byte
+        // header would cost the frame its first 8 bytes.
+        let hdr_len = self.tx_hdr_len();
+        let total_len = hdr_len + frame_len;
         if total_len > buf.len() {
             return Err(VirtioPciError::QueueTooSmall);
         }
@@ -2295,12 +2311,12 @@ impl VirtioNetPci {
         {
             let slice = buf.as_mut_slice();
             let header = tx_header_for_frame(
-                &mut slice[VIRTIO_NET_HDR_LEN..total_len],
+                &mut slice[hdr_len..total_len],
                 meta,
                 self.tx_offload_profile(),
                 max_frame_for_mtu(self.mtu()),
             )?;
-            write_tx_header(&mut slice[..VIRTIO_NET_HDR_LEN], header);
+            write_tx_header(&mut slice[..hdr_len], header);
         }
         let buf_phys = buf.dma_addr().raw();
 
@@ -2490,6 +2506,13 @@ impl VirtioNetPci {
 
     /// RX header length in bytes: 20 with HASH_REPORT, else 12.
     pub fn rx_hdr_len(&self) -> usize {
+        self.rx_hdr_len
+    }
+
+    /// TX header length in bytes: the same negotiated length as RX (20
+    /// with HASH_REPORT, else 12) — Linux uses one `vi->hdr_len` for both
+    /// directions. Every TX buffer carries the frame at this offset.
+    pub fn tx_hdr_len(&self) -> usize {
         self.rx_hdr_len
     }
 
@@ -3748,22 +3771,24 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
         *PRIMARY_IFNAME.lock() = Some(name);
         // Opt into zero-copy TX with one recycler per TX pair. `tx_acquire`
         // records its selected queue in the frame, and the reaper returns the
-        // buffer to that same pair. `VIRTIO_NET_HDR_LEN` bytes of head-room
-        // are for the virtio-net header `tx_dma_on` writes in front.
-        if let Some((pools, flow_affine)) = with_at(idx, |c| {
+        // buffer to that same pair. `tx_hdr_len` bytes of head-room (20
+        // with HASH_REPORT) are for the virtio-net header `tx_dma_on`
+        // writes in front.
+        if let Some((pools, flow_affine, hdr_len)) = with_at(idx, |c| {
             (
                 c.pairs
                     .iter()
                     .map(|pair| Arc::clone(&pair.tx_pool))
                     .collect(),
                 c.flow_affine,
+                c.tx_hdr_len(),
             )
         }) {
             narf_net::iface::enable_zero_copy_tx_pools_with_affinity(
                 name,
                 vnet0_send_frame_zc,
                 pools,
-                VIRTIO_NET_HDR_LEN,
+                hdr_len,
                 flow_affine,
             );
         }
@@ -4221,9 +4246,11 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
             if plen == 0 || plen > MAX_TX_TSO_FRAME {
                 continue; // bad frame; drop it
             }
-            let (pair_idx, mut buf) = match with_at(idx, |c| {
+            let (pair_idx, hdr_len, mut buf) = match with_at(idx, |c| {
                 let pair_idx = c.tx_pair_for_frame(payload);
-                c.tx_buf_acquire_on(pair_idx).map(|buf| (pair_idx, buf))
+                let hdr_len = c.tx_hdr_len();
+                c.tx_buf_acquire_on(pair_idx)
+                    .map(|buf| (pair_idx, hdr_len, buf))
             })
             .flatten()
             {
@@ -4232,10 +4259,10 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
             };
             {
                 let slice = buf.as_mut_slice();
-                if slice.len() < VIRTIO_NET_HDR_LEN + plen {
+                if slice.len() < hdr_len + plen {
                     continue;
                 }
-                slice[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + plen].copy_from_slice(payload);
+                slice[hdr_len..hdr_len + plen].copy_from_slice(payload);
             }
             // tx_dma takes ownership of `buf` and keeps it alive until
             // the device completes; never wait, never drop early.
@@ -4284,19 +4311,21 @@ fn vnet0_send_fn(frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     };
     // Take a prepared TX buffer. An empty pool is backpressure; the send fails
     // rather than allocating from the page allocator on the frame path.
-    let (pair_idx, mut buf) = with_controller(|c| {
+    let (pair_idx, hdr_len, mut buf) = with_controller(|c| {
         let pair_idx = c.tx_pair_for_frame(frame);
-        c.tx_buf_acquire_on(pair_idx).map(|buf| (pair_idx, buf))
+        let hdr_len = c.tx_hdr_len();
+        c.tx_buf_acquire_on(pair_idx)
+            .map(|buf| (pair_idx, hdr_len, buf))
     })
     .flatten()
     .ok_or(())?;
     {
         let slice = buf.as_mut_slice();
-        if slice.len() < VIRTIO_NET_HDR_LEN + out_len {
+        if slice.len() < hdr_len + out_len {
             return Err(());
         }
         // Frame body follows the virtio header, which tx_dma writes here.
-        let dst = &mut slice[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + out_len];
+        let dst = &mut slice[hdr_len..hdr_len + out_len];
         match tag {
             Some(tag) => {
                 copy_frame_with_vlan(dst, frame, tag).ok_or(())?;
@@ -4328,13 +4357,14 @@ fn vnet0_send_fn(frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
 /// the layout `tx_dma_on` expects (body after the header space). So
 /// hand the buffer straight to that queue with no copy; the TX reaper recycles
 /// it back into the same queue-local pool on completion. Replaces the
-/// slice-into-`buf[VIRTIO_NET_HDR_LEN..]` memcpy `vnet0_send_fn` does.
+/// slice-into-`buf[tx_hdr_len..]` memcpy `vnet0_send_fn` does.
 fn vnet0_send_frame_zc(frame: narf_net::Frame, meta: narf_net::TxMeta) -> Result<(), ()> {
     let len = frame.len() as usize;
     if len == 0 || len > MAX_TX_TSO_FRAME {
         return Err(());
     }
-    // `tx_acquire` built this with `VIRTIO_NET_HDR_LEN` bytes of headroom, so
+    // `tx_acquire` built this with `tx_hdr_len` bytes of headroom (the
+    // value registered with `enable_zero_copy_tx_pools_with_affinity`), so
     // the body follows the header space at the front of `buf`.
     // Discard the offset/len view and give `tx_dma` the whole buffer.
     if meta.vlan_tag.is_none() {
@@ -4365,18 +4395,15 @@ fn vnet0_send_frame_zc(frame: narf_net::Frame, meta: narf_net::TxMeta) -> Result
     let (orig, off, _flen, queue) = frame.into_parts_with_offset_and_queue();
     let queue = queue as usize;
     let copy = with_controller(|c| {
+        let hdr_len = c.tx_hdr_len();
         let mut copy = c.tx_buf_acquire_on(queue)?;
         let done = (|| {
             let src = orig.as_slice().get((off as usize)..(off as usize + len))?;
             let slice = copy.as_mut_slice();
-            if slice.len() < VIRTIO_NET_HDR_LEN + new_len {
+            if slice.len() < hdr_len + new_len {
                 return None;
             }
-            copy_frame_with_vlan(
-                &mut slice[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + new_len],
-                src,
-                tag,
-            )
+            copy_frame_with_vlan(&mut slice[hdr_len..hdr_len + new_len], src, tag)
         })();
         match done {
             Some(_) => Some(copy),
@@ -4786,18 +4813,19 @@ impl VirtioNetPci {
         if flags & !narf_net::bypass::classifier::XDP_XMIT_FLUSH != 0 {
             return Err(EINVAL);
         }
+        let hdr_len = self.tx_hdr_len();
         let mut nxmit = 0;
         for frame in frames {
             let len = frame.len();
             let Some(mut buf) = self.tx_buf_acquire_on(pair) else {
                 break;
             };
-            if len == 0 || buf.len() < VIRTIO_NET_HDR_LEN + len {
+            if len == 0 || buf.len() < hdr_len + len {
                 self.tx_buf_release_on(pair, buf);
                 break;
             }
             {
-                let dst = &mut buf.as_mut_slice()[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + len];
+                let dst = &mut buf.as_mut_slice()[hdr_len..hdr_len + len];
                 let (head, mut rest) = dst.split_at_mut(frame.data.len());
                 head.copy_from_slice(frame.data);
                 for frag in frame.frags() {
@@ -7377,6 +7405,93 @@ mod tx_tests {
     kernel_test_in!(
         "drivers/virtio/net-pci",
         smoke_virtio_net_xdp_xmit_follows_linux
+    );
+
+    /// With `VIRTIO_NET_F_HASH_REPORT` the TX header is the 20-byte
+    /// `virtio_net_hdr_v1_hash` (Linux `xmit_skb` pushes `vi->hdr_len`):
+    /// the device strips 20 bytes from every TX buffer, so both the stack
+    /// path (`tx_dma_on`) and `ndo_xdp_xmit` must place the frame at
+    /// offset 20 behind a header whose hash bytes 12..20 are zero.
+    fn smoke_virtio_net_hash_report_tx_header_is_20_bytes() -> TestResult {
+        use narf_net::bypass::classifier::{XdpAction, XDP_XMIT_FLUSH};
+        let run = || -> Result<(), &'static str> {
+            let mut fx = TxFixture::new()?;
+            fx.dev.has_hash_report = true;
+            fx.dev.rx_hdr_len = VIRTIO_NET_HDR_HASH_LEN;
+            let hdr = fx.dev.tx_hdr_len();
+            if hdr != VIRTIO_NET_HDR_HASH_LEN {
+                return Err("tx_hdr_len is not 20 under HASH_REPORT");
+            }
+            let bytes = [0x5au8; 60];
+            // Read the descriptor `n` entries past `before` and check the
+            // device-visible layout: [20-byte zero header | frame].
+            let check = |pair: usize, before: u16, n: u16| -> Result<(), &'static str> {
+                let layout = fx.layouts[pair];
+                let avail = narf_memory::PhysAddr::new(layout.avail_ring).kernel_ptr::<u16>();
+                let descs = narf_memory::PhysAddr::new(layout.desc_table).kernel_ptr::<VirtqDesc>();
+                let buffers = fx.dev.pairs[pair].tx_buffers.lock();
+                for i in 0..n {
+                    let slot = usize::from(before.wrapping_add(i) % QSIZE);
+                    // SAFETY: the fixture exclusively owns this aligned ring
+                    // page; the slot is masked to QSIZE.
+                    let (head, desc) = unsafe {
+                        let head = core::ptr::read_volatile(avail.add(2 + slot));
+                        (head, core::ptr::read_volatile(descs.add(usize::from(head))))
+                    };
+                    let buf = buffers[usize::from(head)]
+                        .as_ref()
+                        .ok_or("a TX frame has no owner")?;
+                    let data = buf.as_slice();
+                    if desc.len as usize != hdr + bytes.len() {
+                        return Err("TX descriptor does not cover the 20-byte header");
+                    }
+                    if data[..hdr].iter().any(|&b| b != 0) {
+                        return Err("TX header (hash bytes included) is not zero");
+                    }
+                    if data[hdr..hdr + bytes.len()] != bytes {
+                        return Err("TX frame is not at offset 20");
+                    }
+                }
+                Ok(())
+            };
+            let avail_idx = |pair: usize| {
+                let layout = fx.layouts[pair];
+                let avail = narf_memory::PhysAddr::new(layout.avail_ring).kernel_ptr::<u16>();
+                // SAFETY: the fixture exclusively owns this aligned ring page.
+                unsafe { core::ptr::read_volatile(avail.add(1)) }
+            };
+
+            // Stack path: stale bytes where the hash fields go must be
+            // overwritten with zeros.
+            let mut buf = fx.dev.tx_buf_acquire_on(0).ok_or("TX pool starved")?;
+            buf.as_mut_slice()[..hdr].fill(0xaa);
+            buf.as_mut_slice()[hdr..hdr + bytes.len()].copy_from_slice(&bytes);
+            let before = avail_idx(0);
+            fx.dev
+                .tx_dma_on(0, buf, bytes.len() as u32)
+                .map_err(|_| "tx_dma_on rejected the frame")?;
+            check(0, before, 1)?;
+
+            // XDP path.
+            fx.dev
+                .xdp_set(Some(xdp_info(XdpAction::Pass, false)))
+                .map_err(|_| "attach failed")?;
+            let pair = fx.dev.xdp_sq();
+            let frame = XdpFrame::linear(&bytes);
+            let before = avail_idx(pair);
+            if fx.dev.xdp_xmit(&[frame], XDP_XMIT_FLUSH) != Ok(1) {
+                return Err("ndo_xdp_xmit did not take the frame");
+            }
+            check(pair, before, 1)
+        };
+        match run() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_hash_report_tx_header_is_20_bytes
     );
 
     /// `receive_small_xdp` → `virtnet_xdp_handler` on the drain path: an
