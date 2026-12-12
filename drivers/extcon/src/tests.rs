@@ -223,8 +223,8 @@ fn smoke_dp_status_update_decode() -> TestResult {
         return TestResult::Fail("enabled bit should be set");
     }
     // USB Configured bit (bit 5) is clear.
-    if status.usb_configured {
-        return TestResult::Fail("usb_configured should be clear");
+    if status.switch_to_usb {
+        return TestResult::Fail("switch_to_usb should be clear");
     }
     TestResult::Pass
 }
@@ -248,10 +248,10 @@ fn smoke_pin_assignment_c_encode() -> TestResult {
     if cfg.dp_config != 1 {
         return TestResult::Fail("DpConfigureVdo dp_config should be DFP_D (1)");
     }
-    // dfp_d_pin encodes the selected pin assignment.
-    // dfp_source(C) stores DpPinAssign::C as a byte in dfp_d_pin.
-    if cfg.dfp_d_pin != (DpPinAssign::C as u8) {
-        return TestResult::Fail("dfp_d_pin should encode DpPinAssign::C");
+    // pin_assignment encodes the selected pin assignment.
+    // dfp_source(C) stores DpPinAssign::C as a byte in pin_assignment.
+    if cfg.pin_assignment != (DpPinAssign::C as u8) {
+        return TestResult::Fail("pin_assignment should encode DpPinAssign::C");
     }
     // Lane count for C must be 4.
     if dp_lane_count(DpPinAssign::C) != 4 {

@@ -62,10 +62,14 @@ point.**
   is renegotiated from scratch. Data role and VConn-supplier flags
   are port-level properties carried across a swap.
 - **`vdm`** — VDM header codec (USB-PD §6.4.4), DiscoverIdentity /
-  DiscoverSVIDs / DiscoverModes / EnterMode / Attention builders.
-  DP_Capabilities / DP_Status / DP_Configure VDO codecs (VESA DP
-  Alt 2.0). `DpAltModeDriver` walks the full alt-mode discovery
-  sequence end-to-end and lands a working DP configuration.
+  DiscoverSVIDs / DiscoverModes / EnterMode / ExitMode / Attention
+  builders plus the DP vendor commands Status Update (16) and
+  Configure (17). DP_Capabilities / DP_Status / DP_Configure VDO
+  codecs (VESA DP Alt 2.0, Linux `typec_dp.h` layouts).
+  `DpAltModeDriver` walks Enter → Status Update → status-driven
+  Configure (pin C/D/E selection, multi-function preference),
+  handles Attention HPD/IRQ_HPD and exit/switch-to-USB requests,
+  and exits the mode on Configure/Status NAK.
   `Usb4EntryDriver` walks Discover Identity → Enter_USB (§6.4.9)
   for USB4 entry, keying on the UFP VDO1 USB4 capability bit, and
   `build_usb4_identity_ack` answers Discover Identity as a

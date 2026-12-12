@@ -725,151 +725,328 @@ kernel_test_in!("usbpd/vdm", smoke_vdm_header_round_trip);
 fn smoke_dp_status_vdo_round_trip() -> TestResult {
     use crate::vdm::DpStatusVdo;
     let s = DpStatusVdo {
-        port_connected: 0b10, // UFP_D connected
+        port_connected: 0b01, // DFP_D connected
         power_low: false,
         enabled: true,
-        multi_function: true,
-        usb_configured: false,
+        prefer_multi_func: true,
+        switch_to_usb: false,
         exit_dp_mode: false,
         hpd_state: true,
-        hpd_irq: false,
+        hpd_irq: true,
     };
     let raw = s.encode();
-    let back = DpStatusVdo::decode(raw);
-    if back != s {
+    if DpStatusVdo::decode(raw) != s {
         return TestResult::Fail("DP_Status VDO round-trip mismatch");
     }
-    if (raw >> 7) & 0x1 != 1 {
-        return TestResult::Fail("HPD State bit position drift");
+    // Linux DP_STATUS_*: prefer-multi-func bit 4, HPD bit 7, IRQ bit 8.
+    if raw != 0b01 | (1 << 3) | (1 << 4) | (1 << 7) | (1 << 8) {
+        return TestResult::Fail("DP_Status bit positions drift");
     }
     TestResult::Pass
 }
 kernel_test_in!("usbpd/vdm", smoke_dp_status_vdo_round_trip);
 
 fn smoke_dp_configure_vdo_round_trip() -> TestResult {
-    use crate::vdm::{DpConfigureVdo, DpPinAssignment};
+    use crate::vdm::{build_dp_configure_req, build_dp_status_update_req, build_exit_mode_req};
+    use crate::vdm::{DpConfigureVdo, DpPinAssignment, VdmHeader, SVID_DISPLAYPORT};
     let cfg = DpConfigureVdo::dfp_source(DpPinAssignment::D);
     let raw = cfg.encode();
-    let back = DpConfigureVdo::decode(raw);
-    if back != cfg {
+    if DpConfigureVdo::decode(raw) != cfg || cfg.dp_config != 1 {
         return TestResult::Fail("DP Configure VDO round-trip mismatch");
     }
-    if back.dp_config != 1 {
-        return TestResult::Fail("DFP_D config code drift (want 1)");
+    // Single pin field at bits 15..8; nothing at bits 23..16.
+    if raw != 1 | (1 << 2) | ((DpPinAssignment::D as u32) << 8) {
+        return TestResult::Fail("DP Configure VDO layout drift");
     }
-    if back.dfp_d_pin != DpPinAssignment::D as u8 {
-        return TestResult::Fail("Pin assignment D not set in DFP_D field");
+    // Vendor commands: Status Update 16, Configure 17, Exit 5 —
+    // Configure is not Attention (6).
+    let status_req = build_dp_status_update_req(1);
+    let configure_req = build_dp_configure_req(1, cfg);
+    let exit_req = build_exit_mode_req(SVID_DISPLAYPORT, 1);
+    for (frame, want_cmd) in [(&status_req, 16u8), (&configure_req, 17), (&exit_req, 5)] {
+        let h = VdmHeader::decode(frame[0]);
+        if h.svid != SVID_DISPLAYPORT || h.command != want_cmd || h.object_position != 1 {
+            return TestResult::Fail("DP vendor command number drift");
+        }
+    }
+    if status_req.len() != 2 || status_req[1] != 1 || configure_req[1] != raw {
+        return TestResult::Fail("DP Status/Configure request VDO drift");
     }
     TestResult::Pass
 }
 kernel_test_in!("usbpd/vdm", smoke_dp_configure_vdo_round_trip);
 
+fn smoke_dp_pin_selection_linux_preference() -> TestResult {
+    use crate::vdm::{dp_select_pin, DpPinAssignment};
+    let cde = DpPinAssignment::C as u8 | DpPinAssignment::D as u8 | DpPinAssignment::E as u8;
+    // No multi-function preference: 4-lane C wins over 2-lane D.
+    if dp_select_pin(cde, false) != Some(DpPinAssignment::C) {
+        return TestResult::Fail("pin C should win without multi-func preference");
+    }
+    // Prefer-multi-func: D wins.
+    if dp_select_pin(cde, true) != Some(DpPinAssignment::D) {
+        return TestResult::Fail("pin D should win with multi-func preference");
+    }
+    // E-only and D-only partners get what they advertised.
+    if dp_select_pin(DpPinAssignment::E as u8, false) != Some(DpPinAssignment::E)
+        || dp_select_pin(DpPinAssignment::D as u8, false) != Some(DpPinAssignment::D)
+    {
+        return TestResult::Fail("single advertised pin not selected");
+    }
+    // Nothing advertised: no pin, never an invented C.
+    if dp_select_pin(0, false).is_some() || dp_select_pin(0, true).is_some() {
+        return TestResult::Fail("empty pin bitmap must select nothing");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("usbpd/vdm", smoke_dp_pin_selection_linux_preference);
+
+/// Drive a driver to `UpdatingStatus` with a UFP_D sink advertising
+/// pins C|D in its UFP_D field and HBR3 signalling.
+fn dp_driver_at_status_update() -> Option<crate::vdm::DpAltModeDriver> {
+    use crate::vdm::{
+        AltModeState, AltStepOutcome, CommandType, DpAltModeDriver, VdmCommand, VdmHeader,
+        SVID_DISPLAYPORT, SVID_PD,
+    };
+    let mut drv = DpAltModeDriver::new();
+    let _ = drv.start();
+    let ack = |svid, cmd| alloc::vec![VdmHeader::structured(svid, cmd, CommandType::Ack).encode()];
+    let _ = drv.feed_response(&ack(SVID_PD, VdmCommand::DiscoverIdentity));
+    let mut svids = ack(SVID_PD, VdmCommand::DiscoverSvids);
+    svids.push((SVID_DISPLAYPORT as u32) << 16);
+    let _ = drv.feed_response(&svids);
+    // Capability UFP_D (1), signalling HBR3 (1<<2), UFP_D pins C|D.
+    let caps: u32 = 1 | (1 << 2) | (((1u32 << 2) | (1u32 << 3)) << 16);
+    let mut modes = ack(SVID_DISPLAYPORT, VdmCommand::DiscoverModes);
+    modes.push(caps);
+    match drv.feed_response(&modes) {
+        AltStepOutcome::Transmit(_) if drv.state == AltModeState::EnteringMode => {}
+        _ => return None,
+    }
+    match drv.feed_response(&ack(SVID_DISPLAYPORT, VdmCommand::EnterMode)) {
+        AltStepOutcome::Transmit(frame)
+            if drv.state == AltModeState::UpdatingStatus
+                && VdmHeader::decode(frame[0]).command == 16 => {}
+        _ => return None,
+    }
+    Some(drv)
+}
+
 fn smoke_dp_alt_mode_discovery_full_walk() -> TestResult {
     use crate::vdm::{
-        build_discover_identity_req, AltModeState, AltStepOutcome, CommandType, DpAltModeDriver,
-        DpCapabilitiesVdo, DpStatusVdo, VdmCommand, VdmHeader, SVID_DISPLAYPORT, SVID_PD,
+        AltModeState, AltStepOutcome, CommandType, DpPinAssignment, DpStatusVdo, VdmCommand,
+        VdmHeader, SVID_DISPLAYPORT,
     };
-
-    let mut drv = DpAltModeDriver::new();
-    let kick = drv.start();
-    match kick {
-        AltStepOutcome::Transmit(v) if v == build_discover_identity_req() => {}
-        _ => return TestResult::Fail("start() should kick Discover Identity"),
-    }
-    if drv.state != AltModeState::DiscoveringIdentity {
-        return TestResult::Fail("state didn't move to DiscoveringIdentity");
-    }
-
-    // Identity ACK — single header, no VDOs needed for our walker.
-    let id_ack =
-        alloc::vec![
-            VdmHeader::structured(SVID_PD, VdmCommand::DiscoverIdentity, CommandType::Ack).encode()
-        ];
-    match drv.feed_response(&id_ack) {
-        AltStepOutcome::Transmit(_) => {}
-        _ => return TestResult::Fail("Identity ACK should kick Discover SVIDs"),
-    }
-    if drv.state != AltModeState::DiscoveringSvids {
-        return TestResult::Fail("state didn't move to DiscoveringSvids");
-    }
-
-    // SVIDs ACK — header + a VDO listing DisplayPort SVID in the high half.
-    let svid_pack = (SVID_DISPLAYPORT as u32) << 16;
-    let svids_ack = alloc::vec![
-        VdmHeader::structured(SVID_PD, VdmCommand::DiscoverSvids, CommandType::Ack).encode(),
-        svid_pack,
-    ];
-    match drv.feed_response(&svids_ack) {
-        AltStepOutcome::Transmit(_) => {}
-        _ => return TestResult::Fail("SVIDs ACK should kick Discover Modes"),
-    }
-    if drv.state != AltModeState::DiscoveringModes {
-        return TestResult::Fail("state didn't move to DiscoveringModes");
-    }
-
-    // Modes ACK — header + a Capabilities VDO advertising pin D for DFP_D.
-    let caps = (DpCapabilitiesVdo(0).0)
-        | 0x3 // both UFP_D + DFP_D capable
-        | (0x1 << 2) // HBR3 signalling
-        | ((1u32 << 3) << 8); // DFP_D pin assignment D
-    let modes_ack = alloc::vec![
-        VdmHeader::structured(
-            SVID_DISPLAYPORT,
-            VdmCommand::DiscoverModes,
-            CommandType::Ack
-        )
-        .encode(),
-        caps,
-    ];
-    match drv.feed_response(&modes_ack) {
-        AltStepOutcome::Transmit(_) => {}
-        _ => return TestResult::Fail("Modes ACK should kick EnterMode"),
-    }
-    if drv.state != AltModeState::EnteringMode {
-        return TestResult::Fail("state didn't move to EnteringMode");
-    }
-
-    // EnterMode ACK — header only.
-    let enter_ack = alloc::vec![VdmHeader::structured(
-        SVID_DISPLAYPORT,
-        VdmCommand::EnterMode,
-        CommandType::Ack
-    )
-    .encode()];
-    match drv.feed_response(&enter_ack) {
-        AltStepOutcome::Transmit(_) => {}
-        _ => return TestResult::Fail("EnterMode ACK should kick Configure"),
-    }
-    if drv.state != AltModeState::ConfiguringDp {
-        return TestResult::Fail("state didn't move to ConfiguringDp");
-    }
-
-    // Configure ACK arrives as Attention with the live DP_Status as
-    // a VDO (per VESA DP Alt 2.0).
+    let Some(mut drv) = dp_driver_at_status_update() else {
+        return TestResult::Fail("walk did not reach Status Update");
+    };
+    // Status ACK: DFP_D connected, enabled, HPD high, no
+    // multi-function preference -> Configure pin C, cmd 17.
     let status = DpStatusVdo {
-        port_connected: 0b10,
+        port_connected: 0b01,
         power_low: false,
         enabled: true,
-        multi_function: false,
-        usb_configured: false,
+        prefer_multi_func: false,
+        switch_to_usb: false,
         exit_dp_mode: false,
         hpd_state: true,
         hpd_irq: false,
     };
-    let cfg_ack = alloc::vec![
-        VdmHeader::structured(SVID_DISPLAYPORT, VdmCommand::Attention, CommandType::Ack).encode(),
+    let status_ack = alloc::vec![
+        VdmHeader::structured(
+            SVID_DISPLAYPORT,
+            VdmCommand::DpStatusUpdate,
+            CommandType::Ack
+        )
+        .encode(),
         status.encode(),
     ];
-    match drv.feed_response(&cfg_ack) {
-        AltStepOutcome::Active(_) => {}
-        _ => return TestResult::Fail("Configure ACK should produce Active outcome"),
+    match drv.feed_response(&status_ack) {
+        AltStepOutcome::Transmit(frame) => {
+            let h = VdmHeader::decode(frame[0]);
+            if h.command != 17 || drv.state != AltModeState::ConfiguringDp {
+                return TestResult::Fail("Status ACK should kick Configure (cmd 17)");
+            }
+            let cfg = crate::vdm::DpConfigureVdo::decode(frame[1]);
+            if cfg.pin_assignment != DpPinAssignment::C as u8 || cfg.dp_config != 1 {
+                return TestResult::Fail("Configure should pick pin C for DFP_D connection");
+            }
+        }
+        _ => return TestResult::Fail("Status ACK should transmit Configure"),
     }
-    if drv.state != AltModeState::Active {
-        return TestResult::Fail("state didn't move to Active");
+    // Configure ACK (cmd 17, not Attention) -> Active.
+    let cfg_ack = alloc::vec![VdmHeader::structured(
+        SVID_DISPLAYPORT,
+        VdmCommand::DpConfigure,
+        CommandType::Ack
+    )
+    .encode()];
+    match drv.feed_response(&cfg_ack) {
+        AltStepOutcome::Active(cfg) if cfg.pin_assignment == DpPinAssignment::C as u8 => {}
+        _ => return TestResult::Fail("Configure ACK should produce Active"),
+    }
+    if drv.state != AltModeState::Active || !drv.hpd {
+        return TestResult::Fail("state/HPD not Active after Configure ACK");
+    }
+    // Attention with IRQ_HPD while HPD high counts one pulse.
+    let mut irq = status;
+    irq.hpd_irq = true;
+    let attention = alloc::vec![
+        VdmHeader::structured(SVID_DISPLAYPORT, VdmCommand::Attention, CommandType::Req).encode(),
+        irq.encode(),
+    ];
+    match drv.feed_response(&attention) {
+        AltStepOutcome::Attention(s) if s.hpd_irq && drv.irq_hpd_count == 1 => {}
+        _ => return TestResult::Fail("Attention IRQ_HPD not counted"),
+    }
+    // Explicit exit: Exit Mode REQ, ACK -> Idle/Exited.
+    match drv.exit() {
+        AltStepOutcome::Transmit(frame)
+            if VdmHeader::decode(frame[0]).command == 5
+                && drv.state == AltModeState::ExitingMode => {}
+        _ => return TestResult::Fail("exit() should transmit Exit Mode"),
+    }
+    let exit_ack = alloc::vec![VdmHeader::structured(
+        SVID_DISPLAYPORT,
+        VdmCommand::ExitMode,
+        CommandType::Ack
+    )
+    .encode()];
+    match drv.feed_response(&exit_ack) {
+        AltStepOutcome::Exited if drv.state == AltModeState::Idle && drv.active_cfg.is_none() => {}
+        _ => return TestResult::Fail("Exit ACK should land Idle/Exited"),
     }
     TestResult::Pass
 }
 kernel_test_in!("usbpd/vdm", smoke_dp_alt_mode_discovery_full_walk);
+
+fn smoke_dp_alt_mode_nak_and_attention_exit() -> TestResult {
+    use crate::vdm::{
+        AltModeState, AltStepOutcome, CommandType, DpStatusVdo, VdmCommand, VdmHeader,
+        SVID_DISPLAYPORT,
+    };
+    // Configure NAK -> Exit Mode, not a stranded entered mode.
+    let Some(mut drv) = dp_driver_at_status_update() else {
+        return TestResult::Fail("walk did not reach Status Update");
+    };
+    let status = DpStatusVdo {
+        port_connected: 0b01,
+        enabled: true,
+        prefer_multi_func: true,
+        hpd_state: true,
+        ..DpStatusVdo::default()
+    };
+    let status_ack = alloc::vec![
+        VdmHeader::structured(
+            SVID_DISPLAYPORT,
+            VdmCommand::DpStatusUpdate,
+            CommandType::Ack
+        )
+        .encode(),
+        status.encode(),
+    ];
+    match drv.feed_response(&status_ack) {
+        AltStepOutcome::Transmit(frame) => {
+            // Prefer-multi-func status picks pin D.
+            let cfg = crate::vdm::DpConfigureVdo::decode(frame[1]);
+            if cfg.pin_assignment != crate::vdm::DpPinAssignment::D as u8 {
+                return TestResult::Fail("prefer-multi-func should configure pin D");
+            }
+        }
+        _ => return TestResult::Fail("Status ACK should transmit Configure"),
+    }
+    let cfg_nak = alloc::vec![VdmHeader::structured(
+        SVID_DISPLAYPORT,
+        VdmCommand::DpConfigure,
+        CommandType::Nak
+    )
+    .encode()];
+    match drv.feed_response(&cfg_nak) {
+        AltStepOutcome::Transmit(frame)
+            if VdmHeader::decode(frame[0]).command == 5
+                && drv.state == AltModeState::ExitingMode => {}
+        _ => return TestResult::Fail("Configure NAK should transmit Exit Mode"),
+    }
+
+    // Status Update NAK -> Exit Mode (Linux dp_altmode_vdm).
+    let Some(mut drv) = dp_driver_at_status_update() else {
+        return TestResult::Fail("walk did not reach Status Update");
+    };
+    let status_nak = alloc::vec![VdmHeader::structured(
+        SVID_DISPLAYPORT,
+        VdmCommand::DpStatusUpdate,
+        CommandType::Nak
+    )
+    .encode()];
+    match drv.feed_response(&status_nak) {
+        AltStepOutcome::Transmit(frame)
+            if VdmHeader::decode(frame[0]).command == 5
+                && drv.state == AltModeState::ExitingMode => {}
+        _ => return TestResult::Fail("Status NAK should transmit Exit Mode"),
+    }
+
+    // Attention requesting exit while awaiting status -> Exit Mode.
+    let Some(mut drv) = dp_driver_at_status_update() else {
+        return TestResult::Fail("walk did not reach Status Update");
+    };
+    let exit_status = DpStatusVdo {
+        exit_dp_mode: true,
+        ..DpStatusVdo::default()
+    };
+    let attention = alloc::vec![
+        VdmHeader::structured(SVID_DISPLAYPORT, VdmCommand::Attention, CommandType::Req).encode(),
+        exit_status.encode(),
+    ];
+    match drv.feed_response(&attention) {
+        AltStepOutcome::Transmit(frame)
+            if VdmHeader::decode(frame[0]).command == 5
+                && drv.state == AltModeState::ExitingMode => {}
+        _ => return TestResult::Fail("Attention exit request should transmit Exit Mode"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("usbpd/vdm", smoke_dp_alt_mode_nak_and_attention_exit);
+
+fn smoke_dp_alt_mode_rejects_wrong_svid_and_bad_caps() -> TestResult {
+    use crate::vdm::{
+        AltModeState, AltStepOutcome, CommandType, DpAltModeDriver, VdmCommand, VdmHeader,
+        SVID_DISPLAYPORT, SVID_PD,
+    };
+    // Identity ACK on the DP SVID must not advance discovery.
+    let mut drv = DpAltModeDriver::new();
+    let _ = drv.start();
+    let wrong = alloc::vec![VdmHeader::structured(
+        SVID_DISPLAYPORT,
+        VdmCommand::DiscoverIdentity,
+        CommandType::Ack
+    )
+    .encode()];
+    match drv.feed_response(&wrong) {
+        AltStepOutcome::Failed if drv.state == AltModeState::Failed => {}
+        _ => return TestResult::Fail("wrong-SVID ACK should fail discovery"),
+    }
+    // SVID list terminated before the DP SVID: not found.
+    let mut drv = DpAltModeDriver::new();
+    let _ = drv.start();
+    let id_ack =
+        alloc::vec![
+            VdmHeader::structured(SVID_PD, VdmCommand::DiscoverIdentity, CommandType::Ack).encode()
+        ];
+    let _ = drv.feed_response(&id_ack);
+    let svids_ack = alloc::vec![
+        VdmHeader::structured(SVID_PD, VdmCommand::DiscoverSvids, CommandType::Ack).encode(),
+        (SVID_DISPLAYPORT as u32), // low half, after a 0x0000 terminator
+    ];
+    match drv.feed_response(&svids_ack) {
+        AltStepOutcome::Failed => {}
+        _ => return TestResult::Fail("SVID after terminator must not count"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "usbpd/vdm",
+    smoke_dp_alt_mode_rejects_wrong_svid_and_bad_caps
+);
 
 fn smoke_dp_alt_mode_nak_aborts() -> TestResult {
     use crate::vdm::{
