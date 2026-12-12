@@ -757,17 +757,18 @@ impl GfxContext {
         // SAFETY: forwarded queue ownership; read pointer is this queue's
         // own coherent writeback. Full-ring refusal leaves its wptr intact.
         let pad = (256 - ((self.ring.wptr() + words.len() as u64) & 255)) & 255;
-        let mut frame = Vec::with_capacity(words.len() + pad as usize);
-        frame.extend_from_slice(words);
-        if pad != 0 {
-            // gfx_v11_ring_insert_nop; align_mask 0xff on both GC11 queues.
-            frame.push(if pad == 1 {
+        // gfx_v11_ring_insert_nop; align_mask 0xff on both GC11 queues.
+        // Only the NOP header is written: its count covers the padding
+        // body, which the CP skips without decoding, so the body dwords
+        // are never stored (and no frame Vec is allocated per job).
+        let nop_header = (pad != 0).then(|| {
+            if pad == 1 {
                 crate::amdgpu_ring::NOP_DW
             } else {
                 crate::amdgpu_pm4_defs::packet3(crate::amdgpu_pm4_defs::PACKET3_NOP, pad as u32 - 2)
-            });
-            frame.resize(words.len() + pad as usize, crate::amdgpu_ring::NOP_DW);
-        }
+            }
+        });
+        let total_dw = words.len() + pad as usize;
         // SAFETY: exclusive verified queue and current authority as above;
         // one space check covers payload and padding before any wptr advance.
         unsafe {
@@ -782,9 +783,10 @@ impl GfxContext {
                 self.ring.wptr(),
                 consumer,
                 self.ring.capacity_dw(),
-                frame.len(),
+                total_dw,
             )?;
-            self.ring.submit(&frame, consumer)?;
+            self.ring
+                .submit_padded(words, nop_header, total_dw, consumer)?;
             self.commit(bar2);
         }
         Ok(())
@@ -1731,17 +1733,18 @@ impl ComputeContext {
         // SAFETY: forwarded queue ownership; read pointer is this queue's
         // own coherent writeback. Full-ring refusal leaves its wptr intact.
         let pad = (256 - ((self.ring.wptr() + words.len() as u64) & 255)) & 255;
-        let mut frame = Vec::with_capacity(words.len() + pad as usize);
-        frame.extend_from_slice(words);
-        if pad != 0 {
-            // gfx_v11_ring_insert_nop; align_mask 0xff on both GC11 queues.
-            frame.push(if pad == 1 {
+        // gfx_v11_ring_insert_nop; align_mask 0xff on both GC11 queues.
+        // Only the NOP header is written: its count covers the padding
+        // body, which the CP skips without decoding, so the body dwords
+        // are never stored (and no frame Vec is allocated per job).
+        let nop_header = (pad != 0).then(|| {
+            if pad == 1 {
                 crate::amdgpu_ring::NOP_DW
             } else {
                 crate::amdgpu_pm4_defs::packet3(crate::amdgpu_pm4_defs::PACKET3_NOP, pad as u32 - 2)
-            });
-            frame.resize(words.len() + pad as usize, crate::amdgpu_ring::NOP_DW);
-        }
+            }
+        });
+        let total_dw = words.len() + pad as usize;
         // SAFETY: exclusive verified queue and current authority as above;
         // one space check covers payload and padding before any wptr advance.
         unsafe {
@@ -1756,9 +1759,10 @@ impl ComputeContext {
                 self.ring.wptr(),
                 consumer,
                 self.ring.capacity_dw(),
-                frame.len(),
+                total_dw,
             )?;
-            self.ring.submit(&frame, consumer)?;
+            self.ring
+                .submit_padded(words, nop_header, total_dw, consumer)?;
             self.commit(bar2);
         }
         Ok(())
@@ -2242,5 +2246,52 @@ mod boot_probe_tests {
     kernel_test_in!(
         "drivers/gpu/phoenix-boot",
         gc11_boot_probes_use_padded_release_fences
+    );
+
+    fn gc11_emit_writes_frame_and_nop_header_not_padding_body() -> TestResult {
+        let bar =
+            narf_driver_runtime::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+                .unwrap();
+        let map = narf_driver_runtime::MmioRegion {
+            phys: narf_memory::PhysAddr::new(bar.dma_addr().raw()),
+            virt: bar.cpu_mut_ptr_at::<u8>(0) as u64,
+            len: 4096,
+            kind: narf_bus::BarKind::Mmio64 {
+                prefetchable: false,
+            },
+        };
+        let mut gfx = GfxContext::new_gc11(
+            crate::amdgpu_ring::doorbell_assignment::GFX_RING0,
+            &Allocator::Coherent,
+        )
+        .unwrap();
+        // Fill the whole ring with a sentinel and report it consumed, so
+        // the next padded emit wraps over sentinel dwords: its padding
+        // body must keep the sentinel (the NOP count covers it), while
+        // WPTR still advances by the full 256-dword fetch granule.
+        // SAFETY: inert, exclusively owned fixture ring.
+        unsafe {
+            for _ in 0..8 {
+                gfx.ring.submit(&[0x5eed_5eed; 256], 0).unwrap();
+            }
+            core::ptr::write_volatile(gfx.wb.cpu_mut_ptr_at::<u32>(WB_RPTR_OFFSET), 2048);
+            gfx.emit_packets(&[0xc0001000, 0], &map).unwrap();
+        }
+        // SAFETY: fixture-owned ring slots.
+        let (frame0, nop, body) = unsafe { (gfx.ring.peek(0), gfx.ring.peek(2), gfx.ring.peek(3)) };
+        if gfx.ring.wptr() != 2304
+            || frame0 != 0xc0001000
+            || nop != crate::amdgpu_pm4_defs::packet3(crate::amdgpu_pm4_defs::PACKET3_NOP, 252)
+        {
+            return TestResult::Fail("padded emit must land frame + NOP header at the granule");
+        }
+        if body != 0x5eed_5eed {
+            return TestResult::Fail("padded emit rewrote the NOP padding body");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/phoenix-boot",
+        gc11_emit_writes_frame_and_nop_header_not_padding_body
     );
 }

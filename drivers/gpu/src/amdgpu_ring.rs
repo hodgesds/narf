@@ -403,6 +403,51 @@ impl Ring {
         Ok(self.wptr_dw)
     }
 
+    /// Append `packet` plus one NOP header dword, advancing `wptr` by
+    /// `total_dw` (packet + header + the padding the NOP count covers).
+    /// The padding body is never written: the CP skips it by count, so
+    /// stale ring contents under the NOP are never decoded. This is the
+    /// per-job emit path — writing the body would cost up to a fetch
+    /// granule of volatile stores per submission for dwords nobody reads.
+    /// `nop_header` must be a NOP packet whose length field covers
+    /// `total_dw - packet.len()` dwords including itself; the caller
+    /// (the ring-funcs owner) builds it, as Linux's `insert_nop` does.
+    ///
+    /// # Safety
+    /// As [`Ring::submit`]; the caller has already admitted `total_dw`
+    /// against the consumer pointer.
+    pub unsafe fn submit_padded(
+        &mut self,
+        packet: &[u32],
+        nop_header: Option<u32>,
+        total_dw: usize,
+        rptr_dw: u64,
+    ) -> Result<u64, RingError> {
+        if total_dw > self.capacity_dw
+            || total_dw < packet.len() + usize::from(nop_header.is_some())
+        {
+            return Err(RingError::TooLarge);
+        }
+        if total_dw as u64 > self.free_dw(rptr_dw) {
+            return Err(RingError::Full);
+        }
+        for &w in packet {
+            // SAFETY: room checked above.
+            unsafe { self.put(w) };
+        }
+        if let Some(header) = nop_header {
+            // SAFETY: room checked above.
+            unsafe { self.put(header) };
+        }
+        // Skip the NOP body without writing it.
+        self.wptr_dw = self
+            .wptr_dw
+            .wrapping_add((total_dw - packet.len() - usize::from(nop_header.is_some())) as u64);
+        // The dwords must be visible before the doorbell announces them.
+        compiler_fence(Ordering::SeqCst);
+        Ok(self.wptr_dw)
+    }
+
     /// The value this engine's doorbell carries for the current `wptr`.
     pub fn doorbell_payload(&self) -> u64 {
         doorbell_payload_for(self.kind, self.wptr_dw)

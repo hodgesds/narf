@@ -1141,8 +1141,8 @@ fn gfx12_job_packets_write_the_user_fence_after_the_job_fence() -> TestResult {
         user_fence: Some((0xc_0000_1000, 7)),
         ..Job::new(3, 0x42, 0x1_0000_8001, &[(0x2_0000_1000, 64)]).unwrap()
     };
-    let words = match job_packets(Pipe::Graphics, job, gc, oss, nbio, 0x8_0000_5000, 7) {
-        Ok(words) => words,
+    let (words, len) = match job_packets(Pipe::Graphics, job, gc, oss, nbio, 0x8_0000_5000, 7) {
+        Ok(slot) => slot,
         Err(_) => return TestResult::Fail("a well-formed gfx job was refused"),
     };
     let job_fence = [
@@ -1174,6 +1174,14 @@ fn gfx12_job_packets_write_the_user_fence_after_the_job_fence() -> TestResult {
     if at_user <= at_job {
         return TestResult::Fail("the user fence was not written after the job fence");
     }
+    // Only the frame plus its NOP header is written to the ring: the NOP
+    // at words[len - 1] covers every remaining slot dword by count, so
+    // publishing must not write the padding body.
+    let nop = words[len - 1];
+    let nop_len = ((nop >> 16) & 0x3fff) as usize + 2;
+    if len >= 256 || nop >> 30 != 3 || (nop >> 8) & 0xff != 0x10 || len - 1 + nop_len != 256 {
+        return TestResult::Fail("the slot length must end at a NOP covering the slot");
+    }
     let plain = match job_packets(
         Pipe::Graphics,
         Job {
@@ -1186,7 +1194,7 @@ fn gfx12_job_packets_write_the_user_fence_after_the_job_fence() -> TestResult {
         0x8_0000_5000,
         7,
     ) {
-        Ok(words) => words,
+        Ok((words, _)) => words,
         Err(_) => return TestResult::Fail("a well-formed gfx job was refused"),
     };
     if plain.windows(8).any(|w| w == user_fence) {
