@@ -2125,8 +2125,64 @@ struct ProcPidFile {
     /// every MADV_FREE advice roll (~500 reads per bogo-op), turned procfs
     /// rendering into the entire benchmark.
     rendered: narf_lib::sync::IrqSafeSpinLock<Option<String>>,
+    /// The in-progress `maps` pass, rendered incrementally: see
+    /// [`MapsPass`]. Only the maps field uses it; the other fields keep
+    /// the whole-body `rendered` cache above.
+    maps_pass: narf_lib::sync::IrqSafeSpinLock<Option<MapsPass>>,
     /// For the files that show memory.
     mm: task_ops::BoundMm,
+}
+
+/// One traversal of `/proc/<pid>/maps`, in Linux's `seq_file` shape
+/// (`fs/proc/task_mmu.c`: `m_start`/`m_next`/`m_show` over the VMA list,
+/// filling a bounded buffer per read). The VMA snapshot is taken once
+/// per pass, but lines are rendered only as far as the reader has
+/// asked: a read returns partial data promptly instead of formatting
+/// every VMA of a many-mapping process before the first byte, and a
+/// continuation read resumes the rendering where the last one stopped.
+/// Rewinding to offset 0 starts a fresh pass with a fresh snapshot, as
+/// `seq_lseek` to 0 restarts the traversal.
+struct MapsPass {
+    vmas: Vec<ProcVma>,
+    /// First VMA not yet rendered into `rendered`.
+    next: usize,
+    rendered: String,
+}
+
+impl MapsPass {
+    fn new(vmas: Vec<ProcVma>) -> Self {
+        Self {
+            vmas,
+            next: 0,
+            rendered: String::new(),
+        }
+    }
+
+    /// Render lines until at least `want` bytes are available or the
+    /// snapshot is exhausted — `seq_read`'s buffer fill. The work is
+    /// bounded by what the reader asked for (plus one line), never by
+    /// the process's whole VMA count.
+    fn fill(&mut self, want: usize) {
+        // Reserve for this fill up front, capped so a far-out pread
+        // offset cannot demand a huge allocation before any line is
+        // rendered; growth past the cap stays amortized.
+        let target = want.min(self.rendered.len().saturating_add(64 * 1024));
+        if self.rendered.capacity() < target {
+            let _ = self.rendered.try_reserve(target - self.rendered.len());
+        }
+        while self.rendered.len() < want {
+            let Some(vma) = self.vmas.get(self.next) else {
+                break;
+            };
+            write_maps_line(&mut self.rendered, vma);
+            self.next += 1;
+        }
+        if !self.vmas.is_empty() && self.next == self.vmas.len() {
+            // Fully rendered: the snapshot (and its pathname strings)
+            // has no further use in this pass.
+            self.vmas = Vec::new();
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2150,8 +2206,39 @@ impl ProcPidFile {
             field,
             ino,
             rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
+            maps_pass: narf_lib::sync::IrqSafeSpinLock::new(None),
             mm: task_ops::BoundMm::new(),
         }
+    }
+
+    /// `/proc/<pid>/maps` and `/proc/<pid>/task/<tid>/maps`: one
+    /// [`MapsPass`] per traversal. An offset-0 read snapshots the VMAs
+    /// and renders only enough lines to fill the reader's buffer; a
+    /// continuation read resumes rendering from the cached snapshot.
+    /// Neither pays whole-file generation before returning data.
+    fn read_maps(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let want = (offset as usize).saturating_add(buf.len());
+        if offset > 0 {
+            if let Some(pass) = self.maps_pass.lock().as_mut() {
+                pass.fill(want);
+                return slice_read(pass.rendered.as_bytes(), offset, buf);
+            }
+        }
+        let info = task_info(self.pid, TaskInfoQuery::Maps).ok_or(FsError::NoSuchProcess)?;
+        // Asked after the state was read: what another mm showed, the
+        // one of a program it has executed since, is not passed on.
+        if !self.mm.still(self.task) {
+            *self.maps_pass.lock() = None;
+            return Ok(0);
+        }
+        let mut pass = MapsPass::new(info.vmas);
+        pass.fill(want);
+        let read = slice_read(pass.rendered.as_bytes(), offset, buf);
+        *self.maps_pass.lock() = Some(pass);
+        read
     }
 
     /// `proc_maps_open` and its siblings in `fs/proc/task_mmu.c`.
@@ -2248,6 +2335,9 @@ impl FileOps for ProcPidFile {
         let pid = self.pid;
         let field = self.field;
         Box::pin(async move {
+            if field == PidField::Maps {
+                return self.read_maps(offset, buf);
+            }
             // Continuation reads serve the pass's cached rendering; only an
             // offset-0 read (a fresh pass) regenerates. See the `rendered`
             // field for why this matters.
@@ -4428,6 +4518,10 @@ fn render_maps(info: &ProcTaskInfo) -> String {
     // space when the pathname is empty: Crashpad's DelimitedFileReader
     // consumes the inode with `GetDelim(' ')`, exactly as it does on Linux.
     let mut s = String::new();
+    // One line is at least the fixed-width prefix plus its newline;
+    // reserving for it up front keeps a many-VMA render from copying
+    // the growing string at every doubling.
+    let _ = s.try_reserve(info.vmas.len().saturating_mul(80));
     for v in info.vmas.iter() {
         write_maps_line(&mut s, v);
     }
@@ -4583,6 +4677,83 @@ fn smoke_maps_pathname_newline_is_octal_escaped() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs",
     smoke_maps_pathname_newline_is_octal_escaped
+);
+
+/// A maps pass renders only as far as the reader asked (Linux
+/// `seq_file` partial reads): filling for a small first buffer must
+/// not render the whole file, and resuming in odd-sized chunks must
+/// reproduce the full rendering byte for byte, EOF included.
+fn smoke_maps_pass_partial_reads_match_full_render() -> TestResult {
+    let mut vmas = Vec::new();
+    for i in 0..64u64 {
+        let start = 0x1000_0000 + i * 0x2_0000;
+        vmas.push(ProcVma {
+            start,
+            end: start + 0x1_0000,
+            readable: true,
+            writable: i % 2 == 0,
+            executable: i % 3 == 0,
+            shared: i % 5 == 0,
+            file_offset: i * 0x1000,
+            device: if i % 4 == 0 { (8 << 8) | 19 } else { 0 },
+            inode: if i % 4 == 0 { 1000 + i } else { 0 },
+            pathname: (i % 4 == 0).then(|| format!("/usr/lib/libfixture{i}.so")),
+            label: if i == 63 { "[stack]" } else { "" },
+            ..ProcVma::default()
+        });
+    }
+    let info = ProcTaskInfo {
+        vmas: vmas.clone(),
+        ..sample_task_info()
+    };
+    let full = render_maps(&info);
+    let mut pass = MapsPass::new(vmas);
+    // The first small fill renders a prefix, not the whole file.
+    pass.fill(16);
+    if pass.next == 0 || pass.next >= 64 || pass.rendered.len() >= full.len() {
+        return TestResult::Fail("maps pass rendered the whole file for a 16-byte fill");
+    }
+    if !full.starts_with(pass.rendered.as_str()) {
+        return TestResult::Fail("maps pass prefix diverged from the full rendering");
+    }
+    // Resume in odd-sized chunks through EOF; the concatenation is
+    // the full rendering, and the read past the end is 0.
+    let mut got = String::new();
+    let mut offset = 0usize;
+    for chunk in [1usize, 7, 4096, 13, 64, 3, 8192, 31] {
+        let mut buf = alloc::vec![0u8; chunk];
+        pass.fill(offset.saturating_add(chunk));
+        let Ok(n) = slice_read(pass.rendered.as_bytes(), offset as u64, &mut buf) else {
+            return TestResult::Fail("maps pass chunk read failed");
+        };
+        got.push_str(core::str::from_utf8(&buf[..n]).unwrap_or(""));
+        offset += n;
+        if n == 0 {
+            break;
+        }
+    }
+    while offset < full.len() {
+        let mut buf = alloc::vec![0u8; 997];
+        pass.fill(offset.saturating_add(buf.len()));
+        let Ok(n) = slice_read(pass.rendered.as_bytes(), offset as u64, &mut buf) else {
+            return TestResult::Fail("maps pass resume read failed");
+        };
+        if n == 0 {
+            return TestResult::Fail("maps pass hit EOF before the full rendering");
+        }
+        got.push_str(core::str::from_utf8(&buf[..n]).unwrap_or(""));
+        offset += n;
+    }
+    let mut buf = [0u8; 8];
+    pass.fill(offset.saturating_add(buf.len()));
+    if got != full || slice_read(pass.rendered.as_bytes(), offset as u64, &mut buf) != Ok(0) {
+        return TestResult::Fail("maps pass chunks did not reproduce the full rendering");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs",
+    smoke_maps_pass_partial_reads_match_full_render
 );
 
 fn render_numa_maps(info: &ProcTaskInfo) -> String {
