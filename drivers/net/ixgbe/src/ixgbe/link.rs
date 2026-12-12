@@ -63,6 +63,12 @@
 
 use core::future::Future;
 
+// The `module` build links no kernel crates: these two names then
+// resolve to the KABI-backed stand-ins in `module_hw.rs`, which keep
+// the signatures this file uses. The built-in build is unchanged.
+#[cfg(feature = "module")]
+use super::{narf_scheduler, narf_time};
+
 use super::fc;
 use super::hic;
 use super::phy;
