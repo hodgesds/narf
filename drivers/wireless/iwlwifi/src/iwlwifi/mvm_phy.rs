@@ -793,11 +793,10 @@ impl super::Owner {
         );
         // An external supplicant chose its suites in its own RSNE or WPA
         // element, or WEP by Privacy alone (`cfg80211_crypto_settings`);
-        // they must be installable here.
+        // they must be installable here. An unprotected external
+        // association (WPS enrollee) has no suites.
         let external = match security {
-            SecurityMode::External { .. } => {
-                Some(self.external_station_ciphers(security, elements)?)
-            }
+            SecurityMode::External { .. } => self.external_station_ciphers(security, elements)?,
             _ => None,
         };
         let options = match chosen.map(|(ciphers, _)| ciphers).or(external) {
@@ -827,10 +826,10 @@ impl super::Owner {
         &self,
         security: SecurityMode,
         elements: &[u8],
-    ) -> Result<narf_wireless::rsn::Ciphers, &'static str> {
+    ) -> Result<Option<narf_wireless::rsn::Ciphers>, &'static str> {
         let (data, mgmt) = self.security.external_ciphers();
         super::super::external_sme::station_ciphers(
-            true,
+            matches!(security, SecurityMode::External { privacy: true, .. }),
             security_mfp(security),
             elements,
             data,
@@ -848,7 +847,7 @@ impl super::Owner {
         matches!(security, SecurityMode::External { .. })
             && self
                 .external_station_ciphers(security, elements)
-                .is_ok_and(|c| super::super::security::legacy_cipher(c.pairwise))
+                .is_ok_and(|c| c.is_some_and(|c| super::super::security::legacy_cipher(c.pairwise)))
     }
     pub(in crate::iwlwifi) fn select_station_offer(
         &mut self,
@@ -1264,5 +1263,5 @@ impl super::Owner {
 
 /// `NL80211_ATTR_USE_MFP` of an external-supplicant join.
 fn security_mfp(security: SecurityMode) -> bool {
-    matches!(security, SecurityMode::External { mfp: true })
+    matches!(security, SecurityMode::External { mfp: true, .. })
 }

@@ -578,7 +578,13 @@ impl Connection {
             .map(|(plan, role)| hw.install_p2p_client(plan, role))
             .transpose()?;
         hw.prepare_receive_queues().await?;
-        let secure = !matches!(auth, AuthMethod::Open);
+        // Privacy follows the request: an open WPS enrollee association
+        // is external but unprotected.
+        let secure = match auth {
+            AuthMethod::Open => false,
+            AuthMethod::External(join) => join.security.privacy,
+            _ => true,
+        };
         let (mut profile, mut six) = match six_preflight {
             Some((profile, six)) => (profile, Some(six)),
             None => (

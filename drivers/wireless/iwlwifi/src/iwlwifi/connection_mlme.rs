@@ -142,7 +142,7 @@ pub(in crate::iwlwifi) fn provisional_auth() -> AuthMethod {
         rsne: Some(Vec::new()),
         rsnxe: None,
         elements: Vec::new(),
-        ciphers: narf_wireless::rsn::Ciphers::LEGACY,
+        ciphers: Some(narf_wireless::rsn::Ciphers::LEGACY),
     }))
 }
 
@@ -184,10 +184,11 @@ pub(in crate::iwlwifi) fn leave_frame(
 }
 
 /// The ASSOCIATE request's security (`nl80211_crypto_settings`, USE_MFP):
-/// a supplicant RSNE or WPA element, or Privacy without either (WEP), makes
-/// an external-supplicant association; otherwise only an unprotected BSS
-/// associates, with the supplicant's other elements appended
-/// (`assoc_data->ie`).
+/// a supplicant RSNE or WPA element, Privacy without either (WEP), or a
+/// WPS element on an unprotected BSS (the enrollee association, whose
+/// EAP-WSC needs the control port) makes an external-supplicant
+/// association; otherwise only an unprotected BSS associates, with the
+/// supplicant's other elements appended (`assoc_data->ie`).
 pub(in crate::iwlwifi) fn assoc_auth(
     security: narf_wireless::ExternalSecurity,
     ie: &[u8],
@@ -204,7 +205,11 @@ pub(in crate::iwlwifi) fn assoc_auth(
         }
         found
     };
-    if super::super::sc_security::rsn_element(ie).is_some() || wpa || security.privacy {
+    if super::super::sc_security::rsn_element(ie).is_some()
+        || wpa
+        || security.privacy
+        || narf_wireless::wps_element(ie)
+    {
         let join = external_sme::Join::new(
             security,
             ie,
@@ -267,9 +272,9 @@ impl Prepared {
         match auth {
             AuthMethod::External(join) => {
                 self.profile.pmf = join.security.use_mfp;
-                self.profile.ciphers = join.ciphers;
+                self.profile.ciphers = join.ciphers.unwrap_or(narf_wireless::rsn::Ciphers::LEGACY);
                 self.profile.rsne = join.rsne.clone();
-                self.secure = true;
+                self.secure = join.security.privacy;
             }
             _ => {
                 self.profile.pmf = false;

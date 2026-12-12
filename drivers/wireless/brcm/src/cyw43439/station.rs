@@ -597,6 +597,9 @@ impl<R: Fullmac> Station<R> {
                 Some(narf_wireless::rsn::AKM_SAE)
             }
             // Host-supplicant fallback: the caller's RSNE selects the AKM.
+            // An unprotected external association (WPS enrollee) has no
+            // AKM; its control port still delivers EAP-WSC.
+            SecurityConfig::External(e) if !self.firmware_roaming && !e.privacy => None,
             SecurityConfig::External(_) if !self.firmware_roaming => {
                 Some(external::akm(&request.ie)?)
             }
@@ -674,7 +677,7 @@ impl<R: Fullmac> Station<R> {
             // before joining. Pin the firmware offload to this driver's
             // single negotiated PSK/CCMP profile even on a mixed-mode AP.
             let mut wpa_ie = Vec::new();
-            if host_supplicant {
+            if host_supplicant && akm.is_some() {
                 // The supplicant's own RSNE (PMKIDs included), as Linux.
                 wpa_ie.extend_from_slice(external::rsne(&request.ie).ok_or(Error::Unsupported)?);
             } else if secure {

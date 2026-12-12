@@ -44,7 +44,10 @@ fn protected_bss_with(akm: u8) -> Bss {
 fn smoke_shared_join_external_rsna_goes_out_as_given() -> TestResult {
     let ciphers = rsn::Ciphers::LEGACY;
     let options = JoinOptions::default().with_ciphers(ciphers);
-    let mode = SecurityMode::External { mfp: true };
+    let mode = SecurityMode::External {
+        mfp: true,
+        privacy: true,
+    };
     let Ok(mut plan) =
         JoinPlan::prepare_with_options(&protected_bss(), OWN, b"narf", mode, None, options)
     else {
@@ -92,7 +95,10 @@ kernel_test_in!(
 );
 
 fn smoke_shared_join_external_rsna_admission() -> TestResult {
-    let mode = SecurityMode::External { mfp: false };
+    let mode = SecurityMode::External {
+        mfp: false,
+        privacy: true,
+    };
     let mut open = protected_bss();
     open.capability = 1;
     open.information_elements.truncate(12);
@@ -139,7 +145,10 @@ kernel_test_in!(
 fn smoke_shared_join_external_wep_and_wpa() -> TestResult {
     let mut wep = protected_bss();
     wep.information_elements.truncate(12);
-    let mode = SecurityMode::External { mfp: false };
+    let mode = SecurityMode::External {
+        mfp: false,
+        privacy: true,
+    };
     let Ok(mut plan) = JoinPlan::prepare(&wep, OWN, b"narf", mode) else {
         return TestResult::Fail("external join refused on a WEP BSS");
     };
@@ -193,7 +202,10 @@ kernel_test_in!(
 /// skips its own authentication and returns the association request; the
 /// in-driver PSK/SAE plans keep theirs, and the phase is enforced.
 fn smoke_shared_join_external_authentication() -> TestResult {
-    let mode = SecurityMode::External { mfp: false };
+    let mode = SecurityMode::External {
+        mfp: false,
+        privacy: true,
+    };
     let Ok(mut plan) = JoinPlan::prepare(&protected_bss(), OWN, b"narf", mode) else {
         return TestResult::Fail("external plan refused");
     };
@@ -240,4 +252,60 @@ fn smoke_shared_join_external_authentication() -> TestResult {
 kernel_test_in!(
     "wireless/association",
     smoke_shared_join_external_authentication
+);
+
+/// The open WPS enrollee association through the shared plan: External
+/// with `privacy: false` joins an open BSS, sends no Privacy capability
+/// and carries the supplicant's WPS element as given; the same mode on
+/// a protected BSS, and a protected external mode on an open BSS, are
+/// refused.
+fn smoke_shared_join_external_open_wps_enrollee() -> TestResult {
+    let mut open = protected_bss();
+    open.capability = 1;
+    open.information_elements.truncate(12);
+    let mode = SecurityMode::External {
+        mfp: false,
+        privacy: false,
+    };
+    let Ok(mut plan) = JoinPlan::prepare(&open, OWN, b"narf", mode) else {
+        return TestResult::Fail("open external (WPS enrollee) plan refused");
+    };
+    if plan.pmf() || plan.akm().is_some() || plan.rsn_body().is_some() {
+        return TestResult::Fail("open external plan negotiated security");
+    }
+    // WPS element (221 / 00:50:f2 / 4), Version + Request Type enrollee,
+    // as hostap builds it; carried opaquely.
+    let wps = [
+        221, 14, 0x00, 0x50, 0xf2, 4, 0x10, 0x4a, 0x00, 0x01, 0x20, 0x10, 0x3a, 0x00, 0x01, 0x01,
+    ];
+    if plan.append_sme_ies(&wps).is_err() {
+        return TestResult::Fail("WPS element refused by the open external plan");
+    }
+    if plan.start_authentication().is_err() {
+        return TestResult::Fail("open external plan refused authentication");
+    }
+    let mut response = management(0xb0, AP, OWN);
+    response[16..22].copy_from_slice(&AP);
+    response.extend_from_slice(&[0, 0, 2, 0, 0, 0]);
+    let Some(assoc) = plan
+        .authentication_response(&response)
+        .ok()
+        .flatten()
+        .map(<[u8]>::to_vec)
+    else {
+        return TestResult::Fail("open external plan built no association request");
+    };
+    if u16::from_le_bytes([assoc[24], assoc[25]]) & 0x10 != 0
+        || !assoc.windows(wps.len()).any(|w| w == wps.as_slice())
+    {
+        return TestResult::Fail("open external request: Privacy set or WPS element lost");
+    }
+    if JoinPlan::prepare(&protected_bss(), OWN, b"narf", mode).is_ok() {
+        return TestResult::Fail("open external plan admitted on a protected BSS");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/association",
+    smoke_shared_join_external_open_wps_enrollee
 );
