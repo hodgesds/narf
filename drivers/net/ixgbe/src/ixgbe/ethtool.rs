@@ -19,8 +19,9 @@
 //! as lifetime totals.
 //!
 //! Honest offload advertisement (what the paths actually honor
-//! today): TX checksum offload, yes (`tx()` builds `with_csum`
-//! from `TxMeta::csum_l4`); RX checksum, yes — the advanced
+//! today): TX checksum offload, yes (`tx()` builds a checksum
+//! context descriptor plus a `with_csum` data descriptor from
+//! `TxMeta::csum_l4`, TCP/UDP over IPv4/IPv6); RX checksum, yes — the advanced
 //! write-back descriptor's status/error bits are decoded
 //! conservatively into `RxMeta` (§13k) and `rx_checksum` is
 //! claimed; TSO, yes with a bound (`tx()` accepts TSO
@@ -29,9 +30,8 @@
 //! per-descriptor data length — the advertised bound is the
 //! conservative send-path one); VLAN insertion, yes (`TxMeta::
 //! vlan_tag` rides the context descriptor + VLE on the data
-//! descriptor). VLAN + checksum offload without TSO is rejected
-//! (the csum path programs no context — see spec §13j). The
-//! snapshot reports exactly this set.
+//! descriptor, with or without checksum offload). The snapshot
+//! reports exactly this set.
 
 use super::queues::RegBank;
 

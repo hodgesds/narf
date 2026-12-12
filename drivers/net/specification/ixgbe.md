@@ -346,8 +346,8 @@ checksum IS claimed (advanced write-back status/error bits
 decoded conservatively into `RxMeta`, §13k); TSO claims the `tx()` bound (4096 bytes;
 `tx_frame()` runs to 16384, see §13j); VLAN insertion IS
 claimed (`TxMeta::vlan_tag` rides the context descriptor +
-VLE). VLAN + checksum offload without TSO is rejected, not
-advertised (see §13j).
+VLE). Checksum offload without TSO carries its own context
+descriptor (see §13j), so VLAN + checksum offload is supported.
 
 ## 13j. TX VLAN insertion + TSO frame-cap fix (#1269)
 
@@ -388,11 +388,20 @@ Advertisement: `caps()` adds `NicCaps::TSO` unconditionally
 meaning. Probe `set_offloads` is `tx_checksum: true`,
 `max_tso_bytes: 4096`, `vlan_insert: true`.
 
-Rejected, not silently mis-sent: TSO with mss 0; VLAN +
-checksum offload without TSO (the csum path programs no
-context, so a VLAN context with IPLEN 0 would misplace the
-hardware checksum computation); TSO on a tagged or non-IPv4
-frame; IPv6 TSO (v4-only context constructor).
+Checksum offload without TSO (Linux `ixgbe_tx_csum`):
+`parse_csum_headers` finds MACLEN (Ethernet plus up to two
+in-band tags; a hardware-inserted tag is not counted), IPLEN
+(IPv4 IHL or the 40-byte IPv6 header) and the transport, and
+every such frame gets a context descriptor with TUCMD.L4T
+TCP/UDP (and the VLAN tag when inserting). The data descriptor
+sets POPTS.TXSM only; IXSM is reserved for IPv4 TSO, as in
+Linux `ixgbe_tx_olinfo_status`.
+
+Rejected, not silently mis-sent: TSO with mss 0; checksum
+offload on SCTP, on an IPv4 fragment, past an IPv6 extension
+header, or with a protocol that does not match
+`TxMeta::csum_l4`; TSO on a tagged or non-IPv4 frame; IPv6 TSO
+(v4-only context constructor).
 
 Grounding: Linux ixgbe @ cbbddb6 — VLE
 `ixgbe_type.h:2962`, tag bits `ixgbe.h:166,169` +
@@ -1264,14 +1273,6 @@ Per the v0.1 exclusion list, still open after this stream:
 - Multi-descriptor TSO scatter for frames above 16384 bytes, and
   `tx()` copy-buffer growth for larger `tx()` TSO (the advertised
   bound is the `tx()` one until then).
-- VLAN + checksum offload without TSO (the csum path needs
-  header parsing + a context descriptor before it can carry a
-  VLAN context).
-- Csum-path context stickiness: after a TSO/VLAN frame, a later
-  csum-only frame reuses the stale context. Harmless per the
-  datasheet (non-TSE frames ignore MSS/L4LEN; no VLE means no
-  insertion), but documented here until a csum-path context is
-  added.
 - X540/X550 descriptor-format re-grounding against their own
   datasheets (this lane's descriptor grounding is 82599 rev.
   2.0 + Linux, which programs the same format across parts).
