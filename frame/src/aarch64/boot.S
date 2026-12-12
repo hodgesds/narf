@@ -6,12 +6,68 @@
  * NARF aarch64 boot stub.
  */
 
+/* ── arm64 Image header ─────────────────────────────────────────────────
+ *
+ * The first 64 bytes of the image, in the layout Linux documents in
+ * Documentation/arch/arm64/booting.rst, so a loader that takes a flat `Image`
+ * (the Raspberry Pi firmware, U-Boot `booti`, QEMU `-kernel` given a raw
+ * binary) knows where to put NARF and how much room it needs. An ELF load
+ * ignores it: QEMU's ELF path enters at `_start` through `e_entry`.
+ *
+ *   code0        `b _start`, the instruction a loader branches to
+ *   text_offset  0x80000: loaded at a 2 MiB aligned base plus this, which on
+ *                QEMU virt (RAM at 0x4000_0000) is exactly the link address,
+ *                so that path needs no copy
+ *   image_size   everything the image occupies, `.bss` included, so the
+ *                loader keeps the DTB and initrd clear of it
+ *   flags        0xa: little-endian, 4 KiB pages, base anywhere in RAM
+ *
+ * Anywhere else (the Pi loads at 0x80000) `_start` copies the image to its
+ * link address before using any absolute address, see `.Lload`.
+ *
+ * Kept in its own section so the linker script can put it first in `.boot`. */
+.section .boot.header, "ax"
+.global _narf_image_header
+_narf_image_header:
+    b    _start                         /* code0 */
+    .long 0                             /* code1 */
+    .quad 0x80000                       /* text_offset */
+    .quad __narf_image_size             /* image_size */
+    .quad 0xa                           /* flags */
+    .quad 0                             /* res2 */
+    .quad 0                             /* res3 */
+    .quad 0                             /* res4 */
+    .byte 0x41, 0x52, 0x4d, 0x64        /* magic "ARM\x64" */
+    .long 0                             /* res5 (PE header offset) */
+
 .section .boot, "ax"
 .global _start
 .type _start, @function
 _start:
     /* Save the incoming DTB pointer. */
     mov x19, x0
+
+    /* ── Entry at EL2 ─────────────────────────────────────────────────────
+     *
+     * The boot protocol allows it, and the Pi firmware and QEMU raspi4b do it.
+     * The drop to EL1 happens at `.Lphys_done` (`narf_el2_to_el1`, el2.S);
+     * what has to happen HERE is giving SCTLR_EL1 a known value, because its
+     * reset value is UNKNOWN and the next test reads its M bit to tell a UEFI
+     * entry (EL1, firmware MMU on) from a plain one. Same value el2.S writes,
+     * see NARF_SCTLR_EL1_MMU_OFF there. An EL2 entry with the EL2 MMU on is
+     * not supported, as in el2.S: park. */
+    mrs  x0, CurrentEL
+    cmp  x0, #(2 << 2)
+    b.ne .Lentry_el1
+    mrs  x0, sctlr_el2
+    tbz  x0, #0, 1f
+2:  wfe
+    b    2b
+1:  movz x0, #0x0838
+    movk x0, #0x30d5, lsl #16           /* 0x30d50838 */
+    msr  sctlr_el1, x0
+    isb
+.Lentry_el1:
 
     /* ── Physical relocation ────────────────────────────────────────────
      *
@@ -52,7 +108,130 @@ _start:
                                          * have x21 set, including the two that
                                          * decline below */
     mrs  x0, sctlr_el1
-    tbnz x0, #0, .Lphys_done            /* SCTLR_EL1.M: MMU already on */
+    tbnz x0, #0, .Lphys_done            /* SCTLR_EL1.M: MMU already on. The
+                                         * UEFI loader placed the ELF at its
+                                         * link address, so the load copy
+                                         * below is skipped too. */
+
+    /* ── Load relocation ─────────────────────────────────────────────────
+     *
+     * Everything from here on, and every absolute address in the image,
+     * assumes the image sits at its link address (`__kernel_start`). An ELF
+     * load and an `Image` load on QEMU virt put it there; the Pi firmware and
+     * QEMU raspi4b put it at 0x80000. So when the two differ, copy the
+     * file-backed part of the image to the link address, zero `.bss` and
+     * continue in the copy. Linux needs no such copy because it runs
+     * position-independent until its MMU is on; NARF's stub uses `ldr =`
+     * literals that hold link-time addresses (see below), so moving it first
+     * is the smaller change.
+     *
+     * The loader places the image at a 2 MiB aligned base plus text_offset,
+     * so source and destination are either equal or at least 2 MiB apart,
+     * which is what makes the two-step copy safe: the first `.Lload_head`
+     * bytes (this code) go to the link address on their own, then the copy
+     * of the whole image runs from THERE. Rewriting the running code with
+     * identical bytes is harmless; rewriting it with the bytes 2 MiB further
+     * on, which a forward copy running from the source would do whenever the
+     * image sits less than its own size above the link address, is not.
+     *
+     * `.bss` is zeroed on every path that reaches this, not only after a copy:
+     * an `Image` placed at the link address by a real loader leaves whatever
+     * was in RAM there, and QEMU's ELF loader zeroing it already makes the
+     * second pass merely redundant. The MMU is off, so the stores reach
+     * memory; the range is then invalidated to the PoC so no line a firmware
+     * left in the cache can shadow them once caching is on, as Linux does
+     * for everything its head.S writes with the MMU off. */
+    adrp x0, _narf_image_header         /* where the loader put us */
+    add  x0, x0, #:lo12:_narf_image_header
+    ldr  x1, =__kernel_start            /* where we are linked */
+    cmp  x0, x1
+    b.eq .Lload_bss
+
+    /* Step 1: the head, from the image start up to `.Lload_head_end`. */
+    ldr  x2, =.Lload_head_end
+    sub  x2, x2, x1
+    mov  x3, x0
+    mov  x4, x1
+    add  x5, x0, x2
+1:  ldp  x6, x7, [x3], #16
+    stp  x6, x7, [x4], #16
+    cmp  x3, x5
+    b.lo 1b
+    dsb  sy
+    ic   iallu
+    dsb  sy
+    isb
+    ldr  x3, =.Lload_bulk               /* the copy's, at its link address */
+    br   x3
+.Lload_bulk:
+    /* Step 2: the whole file-backed image, running from the copy. x0 is the
+     * source, x1 the destination, x2 the length rounded to 16. */
+    ldr  x2, =__narf_file_end
+    sub  x2, x2, x1
+    add  x2, x2, #15
+    and  x2, x2, #0xFFFFFFFFFFFFFFF0
+    cmp  x0, x1
+    b.hi 3f
+    /* Source below destination: copy downwards, so an overlap reads every
+     * source word before the copy overwrites it. */
+    add  x3, x0, x2
+    add  x4, x1, x2
+1:  ldp  x6, x7, [x3, #-16]!
+    stp  x6, x7, [x4, #-16]!
+    cmp  x3, x0
+    b.hi 1b
+    b    4f
+3:  /* Source above destination: upwards. */
+    mov  x3, x0
+    mov  x4, x1
+    add  x5, x0, x2
+1:  ldp  x6, x7, [x3], #16
+    stp  x6, x7, [x4], #16
+    cmp  x3, x5
+    b.lo 1b
+4:
+    /* Loaded below 1 GiB: RAM exists there, which the page-table build below
+     * maps differently (see `boot_low_load`). The word is in the copy, and a
+     * physical relocation further down copies it along with the rest. */
+    mov  x3, #0x40000000
+    cmp  x0, x3
+    b.hs .Lload_bss
+    adrp x3, boot_low_load
+    mov  x4, #1
+    str  x4, [x3, #:lo12:boot_low_load]
+    b    .Lload_bss
+    /* The literals every `ldr =` above loads, inside the head: `.Lload_bulk`
+     * runs from the copy before the bulk copy has reached the rest of `.boot`,
+     * where the assembler would otherwise put them. */
+    .ltorg
+.Lload_head_end:
+
+.Lload_bss:
+    ldr  x3, =__narf_file_end
+    ldr  x4, =__kernel_end
+1:  cmp  x3, x4
+    b.hs 2f
+    stp  xzr, xzr, [x3], #16
+    b    1b
+2:
+    /* Invalidate the whole image to the PoC, by the smallest D-cache line
+     * (CTR_EL0.DminLine, words log2). */
+    mrs  x5, ctr_el0
+    ubfx x5, x5, #16, #4
+    mov  x6, #4
+    lsl  x6, x6, x5                     /* line size in bytes */
+    sub  x7, x6, #1
+    ldr  x3, =__kernel_start
+    bic  x3, x3, x7
+    ldr  x4, =__kernel_end
+1:  dc   ivac, x3
+    add  x3, x3, x6
+    cmp  x3, x4
+    b.lo 1b
+    dsb  sy
+    ic   iallu
+    dsb  sy
+    isb
 
     ldr  x21, =KASLR_PHYS_FIXED
     cbnz x21, .Lphys_go                 /* pinned: use it verbatim */
@@ -87,6 +266,11 @@ _start:
     add  x0, x0, x21
     br   x0
 .Lphys_done:
+
+    /* Entered at EL2: drop to EL1 now, before the EL1 setup below, because
+     * the drop rewrites SCTLR_EL1. A plain `ret` at EL1. No stack: none is
+     * set up yet, and `narf_el2_to_el1` needs none. */
+    bl   narf_el2_to_el1
 
     /* Enable FP/SIMD access at EL1 (CPACR_EL1.FPEN = 0b11, bits 21:20).
      *
@@ -340,6 +524,36 @@ _start:
     mov  x5, #0x60
     orr  x1, x1, x5, lsl #48    /* PXN (53) | UXN (54) */
     str  x1, [x0, #(0 * 8)]
+
+    /* ── A board with RAM below 1 GiB ────────────────────────────────────
+     *
+     * Everything above describes QEMU virt, whose first GiB is MMIO. When the
+     * loader put the image below 1 GiB (`boot_low_load`), the first GiB is
+     * RAM instead: on the Pi 4 it holds the DTB the firmware passed, which the
+     * Rust side parses through `hi_L1[0]`, and a Device mapping would make
+     * every unaligned access to it fault. Its peripherals (the PL011, the
+     * GIC-400) sit at 0xfc00_0000..0xffff_ffff, in the fourth GiB. So in both
+     * halves: the first GiB becomes Normal, the fourth GiB Device, both
+     * PXN|UXN. RAM in the first GiB is still kept out of the allocator
+     * (`boot/src/aarch64/mod.rs`); it is mapped here to be read. */
+    adrp x3, boot_low_load
+    ldr  x3, [x3, #:lo12:boot_low_load]
+    cbz  x3, 1f
+    mov  x5, #0x60
+    mov  x1, #0x401             /* valid block, AttrIndx=0 (Normal), PA 0x0 */
+    orr  x1, x1, x5, lsl #48    /* PXN | UXN */
+    mov  x2, #0x405             /* valid block, AttrIndx=1 (Device) */
+    movk x2, #0xc000, lsl #16   /* PA 0xc000_0000 */
+    orr  x2, x2, x5, lsl #48    /* PXN | UXN */
+    adrp x0, l1_lo
+    add  x0, x0, #:lo12:l1_lo
+    str  x1, [x0, #(0 * 8)]
+    str  x2, [x0, #(3 * 8)]
+    adrp x0, l1_hi
+    add  x0, x0, #:lo12:l1_hi
+    str  x1, [x0, #(0 * 8)]
+    str  x2, [x0, #(3 * 8)]
+1:
 
     /* ── Demote both 1 GiB RAM blocks to 2 MiB, NX outside kernel text ──
      *
@@ -1186,4 +1400,16 @@ fdt_floor:         .quad 0
  * window. Not zeroed at boot: its value comes from the file. */
 .global kaslr_slide_override
 kaslr_slide_override: .quad 0
+
+/* 1 when the loader placed the image below 1 GiB, set by the load relocation
+ * in `_start`. That proves RAM below 1 GiB, which QEMU virt does not have:
+ * its first GiB is MMIO, mapped Device by `lo_L1[0]` / `hi_L1[0]`. On a board
+ * like the Pi 4 the first GiB is RAM (holding the DTB the firmware passed)
+ * and the peripherals sit at 0xfc00_0000 and up, in the fourth GiB, so the
+ * page-table build maps the first GiB Normal and the fourth Device instead.
+ * Read from Rust through `__boot_low_load` (build/linker/aarch64.ld). Not
+ * zeroed at boot: its file value is 0, and only the load path writes it. */
+.global boot_low_load
+.align 3
+boot_low_load: .quad 0
 

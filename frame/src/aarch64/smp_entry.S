@@ -26,6 +26,12 @@ _ap_start:
     /* Save logical CPU id (passed in x0 by PSCI as context id). */
     mov  x19, x0
 
+    /* PSCI CPU_ON enters the AP at the caller's highest EL, which is EL2
+     * when the firmware runs NARF under a hypervisor-capable boot (QEMU
+     * virt with virtualization=on). Drop to EL1 the same way the BSP does
+     * (el2.S); at EL1 this is a plain return. Clobbers x0-x2, no stack. */
+    bl   narf_el2_to_el1
+
     /* Enable FP/SIMD at EL1 (CPACR_EL1.FPEN). Without this Rust's
      * SIMD-emitting code traps. Mirrors boot.S. */
     mrs  x0, cpacr_el1

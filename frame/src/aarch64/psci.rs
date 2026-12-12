@@ -8,11 +8,14 @@
 //! bring-up: it reads the `/psci` node's `method` property
 //! (`"hvc"` / `"smc"`, per the `arm,psci` devicetree binding),
 //! programs the conduit in `narf_arch::aarch64::psci`, then runs
-//! PSCI_VERSION / PSCI_FEATURES negotiation there. No DTB, no
-//! `/psci` node, or an unknown method all fall back to HVC — the
-//! QEMU virt conduit — and the outcome is reported, never silently
-//! assumed. `start_aps` (and everything after it) then issues
-//! CPU_ON through the selected conduit.
+//! PSCI_VERSION / PSCI_FEATURES negotiation there. No DTB, or a
+//! `/psci` node with a missing or unknown method, fall back to HVC —
+//! the QEMU virt conduit — and the outcome is reported, never
+//! silently assumed. A DTB with no `/psci` node at all (the
+//! Raspberry Pi 4, which starts its secondaries from a spin table)
+//! records PSCI as absent without trapping, as Linux `psci_dt_init`
+//! does. `start_aps` (and everything after it) then issues CPU_ON
+//! through the selected conduit.
 
 use narf_arch::aarch64::psci::{self, Conduit, InitReport};
 
@@ -24,14 +27,21 @@ const MAX_DTB_BYTES: usize = 2 * 1024 * 1024;
 /// property. `None` when the blob has no `/psci` node or its
 /// `method` is missing/unknown; the caller falls back to HVC.
 pub fn conduit_from_dtb(blob: &[u8]) -> Option<Conduit> {
+    psci_node(blob).flatten()
+}
+
+/// `None` when `blob` has no `/psci` node; `Some(conduit)` otherwise, the
+/// inner value as [`conduit_from_dtb`] describes.
+fn psci_node(blob: &[u8]) -> Option<Option<Conduit>> {
     // Map to `Conduit` (Copy) inside the closure: the `&str` that
     // `prop_str` returns is tied to the walk callback's arguments
     // and cannot escape it (E0521).
     let mut found = None;
     narf_firmware_fdt::walk_nodes(blob, |path, props| {
         if found.is_none() && path.matches(&["psci"]) {
-            found =
-                narf_firmware_fdt::prop_str(props, "method").and_then(psci::conduit_from_method);
+            found = Some(
+                narf_firmware_fdt::prop_str(props, "method").and_then(psci::conduit_from_method),
+            );
         }
     });
     found
@@ -63,10 +73,15 @@ pub unsafe fn init_from_dtb(dtb_phys: Option<u64>) -> PsciBootReport {
     // read at MAX_DTB_BYTES.
     let blob =
         dtb_phys.and_then(|p| unsafe { narf_firmware_fdt::discover(p as usize, MAX_DTB_BYTES) });
-    let found = blob.and_then(conduit_from_dtb);
+    let node = blob.map(psci_node);
+    let found = node.flatten().flatten();
     let conduit = found.unwrap_or(Conduit::Hvc);
     psci::set_conduit(conduit);
-    let negotiated: InitReport = psci::init();
+    let negotiated: InitReport = if node == Some(None) {
+        psci::set_absent()
+    } else {
+        psci::init()
+    };
     PsciBootReport {
         conduit,
         method_found: found.is_some(),
@@ -162,6 +177,17 @@ mod tests {
         }
         if conduit_from_dtb(&[]).is_some() || conduit_from_dtb(&[0u8; 64]).is_some() {
             return TestResult::Fail("garbage blob selected a conduit");
+        }
+        // A node without a usable method still says PSCI exists; no node
+        // at all (Raspberry Pi 4: spin table) is what `init_from_dtb`
+        // records as absent without trapping.
+        let (blob, len) = build_dtb(None);
+        if psci_node(&blob[..len]) != Some(None) {
+            return TestResult::Fail("/psci without method not seen as a node");
+        }
+        let no_psci = narf_firmware_fdt::pci::tests::build_tree(&[]);
+        if psci_node(&no_psci).is_some() {
+            return TestResult::Fail("tree without /psci reported a node");
         }
         TestResult::Pass
     }

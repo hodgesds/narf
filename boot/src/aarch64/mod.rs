@@ -21,6 +21,85 @@ pub const DTB_MAGIC_BE: u32 = 0xd00d_feed;
 /// QEMU `virt` machine's PL011 base MMIO address.
 pub const PL011_QEMU_VIRT: u64 = 0x0900_0000;
 
+/// Lowest physical address handed to the allocator. The boot page tables map
+/// RAM for the kernel from 0x4000_0000 (`lo_L1[1]` / `hi_L1[1]` in boot.S),
+/// which is where QEMU virt's RAM starts. A board with RAM below that (the
+/// Raspberry Pi 4 has its first bank at 0) gets it mapped so its DTB can be
+/// read, but not managed: the firmware's DTB, spin tables and the original
+/// `Image` copy live there, and nothing yet accounts for them.
+pub const RAM_FLOOR: u64 = 0x4000_0000;
+
+/// Base of the high-VA Device window `boot.S` maps (`hi_L1[0]`, and on a
+/// low-loaded board `hi_L1[3]`): `phys | KERNEL_PHYS_OFFSET`.
+const DEVICE_WINDOW_VIRT: u64 = 0xFFFF_FF80_0000_0000;
+
+/// Physical base of the boot console's PL011. Starts at QEMU virt's and is
+/// replaced by [`select_console`]; [`uart_putc`] and [`parse_raw`] read it.
+static CONSOLE_PHYS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(PL011_QEMU_VIRT);
+
+/// Whether the boot page tables map `base` as Device memory. QEMU virt's
+/// layout maps the first GiB Device; a board the loader put below 1 GiB
+/// (`low_board`, see `frame::aarch64::loaded_low`) has RAM there and its
+/// MMIO in the fourth GiB instead. Nothing else is mapped until `ioremap`.
+pub fn boot_device_window(base: u64, low_board: bool) -> bool {
+    if low_board {
+        (0xC000_0000..0x1_0000_0000).contains(&base)
+    } else {
+        base < RAM_FLOOR
+    }
+}
+
+/// Pick the boot console from the devicetree: the PL011 `/chosen`
+/// `stdout-path` names, or failing that the first enabled one
+/// ([`narf_firmware_fdt::console::stdout_pl011`]), as long as the boot page
+/// tables map it Device ([`boot_device_window`]). Otherwise QEMU virt's
+/// [`PL011_QEMU_VIRT`], which is what NARF always used. Records the choice
+/// for [`parse_raw`] and returns it.
+///
+/// # Safety
+/// As [`locate_dtb`]: called on the boot CPU before the boot identity map is
+/// dropped, with the devicetree the loader passed still in place.
+pub unsafe fn select_console(raw: &RawBootInfo, low_board: bool) -> PhysAddr {
+    const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
+    // SAFETY: caller contract.
+    let blob = unsafe { locate_dtb(raw) }
+        // SAFETY: the loader's devicetree, readable through the boot map; the
+        // parser checks the magic and caps the size.
+        .and_then(|p| unsafe { narf_firmware_fdt::discover(p.raw() as usize, MAX_DTB_SIZE) });
+    let base = blob
+        .and_then(narf_firmware_fdt::console::stdout_pl011)
+        .filter(|&b| boot_device_window(b, low_board))
+        .unwrap_or(PL011_QEMU_VIRT);
+    CONSOLE_PHYS.store(base, core::sync::atomic::Ordering::Relaxed);
+    PhysAddr::new(base)
+}
+
+fn console_phys() -> u64 {
+    CONSOLE_PHYS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Drop the part of each `/memory` range below [`RAM_FLOOR`], compacting
+/// the survivors to the front. Returns how many remain.
+fn clip_to_ram_floor(memory: &mut [Reservation]) -> usize {
+    let mut kept = 0;
+    let mut i = 0;
+    while i < memory.len() {
+        let r = memory[i];
+        let end = r.addr.saturating_add(r.size);
+        let start = r.addr.max(RAM_FLOOR);
+        if end > start {
+            memory[kept] = Reservation {
+                addr: start,
+                size: end - start,
+            };
+            kept += 1;
+        }
+        i += 1;
+    }
+    kept
+}
+
 /// Maximum number of normalized memory regions handed to the framekernel.
 pub const MAX_MEM_REGIONS: usize = 16;
 
@@ -176,7 +255,7 @@ const PL011_FR_TXFF: u32 = 1 << 5;
 ///
 /// The poll is generously bounded: a draining FIFO clears in a
 /// handful of iterations, and the bound exists only so a platform
-/// where the UART is not really at [`PL011_QEMU_VIRT`] cannot hang
+/// where the UART is not really at the chosen address cannot hang
 /// boot forever to deliver a warning — dropping the tail of the
 /// warning beats never booting.
 fn uart_putc(byte: u8) {
@@ -193,7 +272,7 @@ fn uart_putc(byte: u8) {
     // `kernel_ptr` for the DTB in the same flow — so this route is
     // valid at store time on the boot path and in every later
     // context that can call `store_cmdline`.
-    let uart = PhysAddr::new(PL011_QEMU_VIRT);
+    let uart = PhysAddr::new(console_phys());
     let fr = uart.kernel_ptr::<u32>().wrapping_byte_add(0x18);
     let dr = uart.kernel_mut_ptr::<u32>().wrapping_byte_add(0x00);
     for _ in 0..100_000 {
@@ -428,6 +507,7 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         // subtract both reservation mechanisms plus the DTB and initrd.
         let mut memory = [Reservation::default(); MAX_MEM_REGIONS];
         let memory_len = narf_firmware_fdt::copy_memory_ranges(blob, &mut memory);
+        let memory_len = clip_to_ram_floor(&mut memory[..memory_len]);
         let mut reservations = [Reservation::default(); MAX_MEM_REGIONS * 2];
         let mut reservation_len =
             match narf_firmware_fdt::copy_reservations(blob, &mut reservations) {
@@ -629,14 +709,16 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     Ok(BootInfo {
         memory_map: regions,
         cmdline,
-        uart_phys: PhysAddr::new(PL011_QEMU_VIRT),
+        uart_phys: PhysAddr::new(console_phys()),
         // High-VA alias: TTBR1's hi_L1[0] (installed by boot.S)
         // maps PA 0x00000000-0x40000000 → VA 0xFFFFFF80_00000000
-        // -0xFFFFFF80_40000000 as Device memory. After the boot
-        // identity TTBR0 is swapped for a user task's private
-        // root, the kernel keeps reaching the UART through this
-        // high-VA window.
-        uart_virt: VirtAddr::new(0xFFFF_FF80_0000_0000 | PL011_QEMU_VIRT),
+        // -0xFFFFFF80_40000000 as Device memory, or on a board the
+        // loader put below 1 GiB hi_L1[3] maps 0xc000_0000 up
+        // (`select_console` only picks inside whichever applies).
+        // After the boot identity TTBR0 is swapped for a user task's
+        // private root, the kernel keeps reaching the UART through
+        // this high-VA window.
+        uart_virt: VirtAddr::new(DEVICE_WINDOW_VIRT | console_phys()),
         dtb_phys,
         // ACPI-preferred with DT fallback (#3222): the RSDP address
         // the EFI configuration table published, if any. `None` on
@@ -1021,4 +1103,41 @@ mod tests {
         "boot/aarch64",
         smoke_aarch64_cmdline_store_keeps_long_bootargs
     );
+
+    /// `/memory` below `RAM_FLOOR` stays out of the allocator: a Pi 4's
+    /// first bank is cut to its part above the floor, a range wholly below
+    /// it goes, and QEMU virt's RAM is untouched.
+    fn smoke_aarch64_memory_clipped_to_ram_floor() -> TestResult {
+        let r = |addr, size| Reservation { addr, size };
+        let mut pi = [
+            r(0, 0x8000_0000),
+            r(0, 0x3b40_0000),
+            r(0x1_0000_0000, 0x1000),
+        ];
+        let n = clip_to_ram_floor(&mut pi);
+        if n != 2 || pi[0] != r(0x4000_0000, 0x4000_0000) || pi[1] != r(0x1_0000_0000, 0x1000) {
+            return TestResult::Fail("low bank not clipped to the floor");
+        }
+        let mut virt = [r(0x4000_0000, 0x4000_0000)];
+        if clip_to_ram_floor(&mut virt) != 1 || virt[0] != r(0x4000_0000, 0x4000_0000) {
+            return TestResult::Fail("RAM at the floor was changed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/aarch64", smoke_aarch64_memory_clipped_to_ram_floor);
+
+    /// The early console stays inside the Device window the boot page
+    /// tables map for the board's layout.
+    fn smoke_aarch64_console_window() -> TestResult {
+        let ok = boot_device_window(PL011_QEMU_VIRT, false)
+            && !boot_device_window(0xfe20_1000, false)
+            && boot_device_window(0xfe20_1000, true)
+            && !boot_device_window(PL011_QEMU_VIRT, true)
+            && !boot_device_window(0x4000_0000, false);
+        if !ok {
+            return TestResult::Fail("console address accepted outside the Device window");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/aarch64", smoke_aarch64_console_window);
 }

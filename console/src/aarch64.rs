@@ -25,12 +25,32 @@ const CR: usize = 0x030;
 const FR_TXFF: u32 = 1 << 5;
 const FR_RXFE: u32 = 1 << 4;
 
+const CR_UARTEN: u32 = 1 << 0;
+const CR_TXE: u32 = 1 << 8;
+const CR_RXE: u32 = 1 << 9;
+
 /// Initialise PL011 to 8N1, 115200 baud assuming a 24 MHz UARTCLK (QEMU virt).
+///
+/// A UART the firmware already enabled is left at its line settings, only
+/// making sure TX and RX are on: the divisors depend on a UARTCLK only the
+/// firmware knows (the Raspberry Pi's is 48 MHz, so 24 MHz divisors would
+/// halve the baud rate). Linux's `pl011` earlycon never reprograms the line
+/// either. QEMU resets the PL011 with UARTEN clear, so it still gets the
+/// full sequence below.
 ///
 /// # Safety
 /// `base` points at a PL011 MMIO register block the CPU can reach.
 pub unsafe fn init(base: usize, kind: UartKind) {
     debug_assert_eq!(kind, UartKind::Pl011);
+    // SAFETY: MMIO read of CR, and a write that only sets TXE|RXE on an
+    // enabled UART.
+    unsafe {
+        let cr = read_u32((base + CR) as *const u32);
+        if cr & CR_UARTEN != 0 {
+            write_u32((base + CR) as *mut u32, cr | CR_TXE | CR_RXE);
+            return;
+        }
+    }
     // SAFETY: PL011 programming sequence — disable, program divisors, enable.
     unsafe {
         write_u32((base + CR) as *mut u32, 0); // disable UART

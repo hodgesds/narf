@@ -245,9 +245,16 @@ fn dispatch(fn_id: u32, a1: u64, a2: u64, a3: u64) -> [u64; 4] {
 }
 
 /// PSCI version: returns `(major, minor)` per §5.2.4.
+///
+/// Bit 31 of a PSCI version is zero, so a negative return is a status, not
+/// a version: `NOT_SUPPORTED` from an EL2 stub or SMCCC firmware with no
+/// PSCI behind the conduit. That reads as `(0, 0)`, "absent".
 pub fn version() -> (u16, u16) {
     let r = dispatch(PSCI_VERSION, 0, 0, 0);
     let v = r[0] as u32;
+    if v & (1 << 31) != 0 {
+        return (0, 0);
+    }
     ((v >> 16) as u16, (v & 0xFFFF) as u16)
 }
 
@@ -444,6 +451,18 @@ pub fn init() -> InitReport {
     NEGOTIATED_FEATURES.store(feats, Ordering::Release);
     CPU_SUSPEND_FEATURE.store(suspend_feature, Ordering::Release);
     NEGOTIATED_PRESENT.store(1, Ordering::Release);
+    report()
+}
+
+/// Record PSCI as absent without trapping to firmware: the devicetree has
+/// no `/psci` node (Linux `psci_dt_init` likewise never probes then), so
+/// there may be nothing at the conduit to answer. Returns the same report
+/// shape as [`init`].
+pub fn set_absent() -> InitReport {
+    NEGOTIATED_VERSION.store(0, Ordering::Release);
+    NEGOTIATED_FEATURES.store(0, Ordering::Release);
+    CPU_SUSPEND_FEATURE.store(0, Ordering::Release);
+    NEGOTIATED_PRESENT.store(2, Ordering::Release);
     report()
 }
 
