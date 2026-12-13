@@ -2074,6 +2074,15 @@ userspace over AUTHENTICATE as on Linux. The external mode is:
   preserves the associated firmware transport; absent WoW disconnects and
   cold-cycles the interface. `GET_WOWLAN` therefore reports configuration,
   not a promise that the platform is currently asleep.
+  At resume the driver reports why it woke with
+  `nl80211::report_wowlan_wakeup(name, Option<&WowlanWakeup>)`
+  (`cfg80211_report_wowlan_wakeup`): a `SET_WOWLAN` multicast on "mlme"
+  carrying `NL80211_ATTR_WOWLAN_TRIGGERS` (disconnect, magic packet,
+  pattern index, GTK-rekey failure, EAP identity request, four-way
+  handshake, rfkill release, the wakeup packet in 802.3 or 802.11 form,
+  and net-detect results); a `None` report is Linux's NULL wakeup and
+  carries no triggers attribute. Module drivers report the same record
+  over the `WIFI` host's `OP_WOWLAN_WAKEUP` (`ext::WOWLAN`).
   `wowlan_net_detect_limits() -> Option<SchedScanSupport>` supplies the
   family's NET_DETECT SSID, IE, match, frequency and scan-plan bounds for
   both GET_WIPHY and SET_WOWLAN parsing. These bounds grant no capability:

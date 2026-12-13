@@ -190,3 +190,26 @@ kernel_test_in!(
     "drivers/wireless/rtw89",
     smoke_rtw89_wow_h2c_bodies_reason_and_aoac
 );
+
+/// cfg80211 wake-report mapping: pattern index carries through; an
+/// unknown reason is the NULL report.
+fn smoke_rtw89_wow_cfg80211_wakeup_mapping() -> TestResult {
+    let pattern = WakeReport {
+        pattern_index: Some(3),
+        ..WakeReport::default()
+    }
+    .cfg80211();
+    let unknown = WakeReport {
+        unknown: Some(0x7f),
+        ..WakeReport::default()
+    }
+    .cfg80211();
+    if !pattern.as_ref().is_some_and(|w| w.pattern_idx == Some(3)) || unknown.is_some() {
+        return TestResult::Fail("rtw89 cfg80211 wake mapping");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/wow",
+    smoke_rtw89_wow_cfg80211_wakeup_mapping
+);

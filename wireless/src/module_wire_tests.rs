@@ -417,6 +417,47 @@ fn smoke_module_wire_rfkill_record() -> TestResult {
 }
 kernel_test_in!("wireless/module-wire", smoke_module_wire_rfkill_record);
 
+/// `OP_WOWLAN_WAKEUP`: the NULL report, a pattern wake with its packet
+/// and a net-detect match round-trip; malformed records are refused.
+fn smoke_module_wire_wowlan_wakeup_record() -> TestResult {
+    if encode_wowlan_wakeup(None).as_deref() != Some(&[0u8; 4][..])
+        || decode_wowlan_wakeup(&[0, 0, 0, 0]) != Ok(None)
+    {
+        return TestResult::Fail("NULL WoWLAN wakeup record wrong");
+    }
+    let wakeup = crate::WowlanWakeup {
+        disconnect: true,
+        rfkill_release: true,
+        pattern_idx: Some(2),
+        packet: alloc::vec![0xc0, 0, 1],
+        packet_80211: true,
+        net_detect: Some(alloc::vec![crate::WowlanNetDetectMatch {
+            ssid: b"home".to_vec(),
+            frequencies_mhz: alloc::vec![2412],
+        }]),
+        ..Default::default()
+    };
+    let Some(record) = encode_wowlan_wakeup(Some(&wakeup)) else {
+        return TestResult::Fail("WoWLAN wakeup not encoded");
+    };
+    if decode_wowlan_wakeup(&record) != Ok(Some(wakeup)) {
+        return TestResult::Fail("WoWLAN wakeup did not round-trip");
+    }
+    let mut bad = record.clone();
+    bad[1] |= 0x40;
+    if decode_wowlan_wakeup(&bad).is_ok()
+        || decode_wowlan_wakeup(&record[..record.len() - 1]).is_ok()
+        || decode_wowlan_wakeup(&[1, 0, 0, 0]).is_ok()
+    {
+        return TestResult::Fail("malformed WoWLAN wakeup accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-wire",
+    smoke_module_wire_wowlan_wakeup_record
+);
+
 fn sched_request() -> crate::SchedScanRequest {
     crate::NetDetectConfig {
         probe_ssids: alloc::vec![b"narf".to_vec(), Vec::new()],

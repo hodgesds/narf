@@ -1411,9 +1411,11 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         0
     }
     fn wowlan_support(&self) -> Option<narf_wireless::WowlanSupport> {
+        super::ar9300_owner::note_wowlan_netdev(self.name);
         super::ar9300_owner::wowlan_support()
     }
     fn set_wowlan(&self, config: Option<narf_wireless::WowlanConfig>) -> Result<(), i32> {
+        super::ar9300_owner::note_wowlan_netdev(self.name);
         super::ar9300_owner::set_wowlan(config)
     }
     fn wowlan_config(&self) -> Option<narf_wireless::WowlanConfig> {
@@ -1447,6 +1449,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         self.generation()?.scan_information_elements(peer)
     }
     fn get_wireless_info(&self) -> narf_wireless::WirelessIfaceInfo {
+        super::ar9300_owner::note_wowlan_netdev(self.name);
         if let Some(device) = self.generation() {
             let info = device.get_wireless_info();
             *self.info.lock() = Some(copy_info(&info));

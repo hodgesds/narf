@@ -328,9 +328,8 @@ pub(super) mod h2c {
 }
 
 /// cfg80211 `struct cfg80211_wowlan_wakeup` subset rtw88 reports
-/// (`rtw_wow_show_wakeup_reason`). Like iwlwifi (§3.80), the shared
-/// contract has no `ieee80211_report_wowlan_wakeup` event, so this is a
-/// driver accessor.
+/// (`rtw_wow_show_wakeup_reason`), reported to userspace at resume via
+/// [`WakeReport::cfg80211`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WakeReport {
     pub disconnect: bool,
@@ -342,6 +341,24 @@ pub struct WakeReport {
     /// `REG_WOWLAN_WAKE_REASON` value that maps to no trigger (Linux
     /// reports a NULL wakeup).
     pub unknown: Option<u8>,
+}
+
+impl WakeReport {
+    /// The cfg80211 wake report (`cfg80211_report_wowlan_wakeup`);
+    /// `None` is the NULL report for a reason mapping to no trigger.
+    pub fn cfg80211(&self) -> Option<narf_wireless::WowlanWakeup> {
+        if self.unknown.is_some() {
+            return None;
+        }
+        Some(narf_wireless::WowlanWakeup {
+            disconnect: self.disconnect,
+            magic_packet: self.magic_packet,
+            gtk_rekey_failure: self.gtk_rekey_failure,
+            pattern_idx: self.pattern_index.map(u32::from),
+            net_detect: self.net_detect.then(alloc::vec::Vec::new),
+            ..Default::default()
+        })
+    }
 }
 
 /// `enum rtw_wake_reason` → report, exactly as `rtw_wow_show_wakeup_reason`.

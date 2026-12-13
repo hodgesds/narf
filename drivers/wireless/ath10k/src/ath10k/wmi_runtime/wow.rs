@@ -531,9 +531,10 @@ pub(in crate::ath10k) fn nlo_config_stop(vdev: u32) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// `struct wmi_wow_ev_arg` plus the event's raw `wow_packet_buffer` (the
-/// shared contract has no `ieee80211_report_wowlan_wakeup`; Linux ath10k
-/// only logs the reason and never decodes the buffer, so neither does NARF).
+/// `struct wmi_wow_ev_arg` plus the event's raw `wow_packet_buffer`.
+/// Linux ath10k only logs the reason and never decodes the buffer;
+/// NARF reports the reason to cfg80211 ([`WakeReport::cfg80211`]) and
+/// likewise leaves the buffer's format unclaimed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WakeReport {
     pub vdev: u32,
@@ -567,6 +568,30 @@ impl WakeReport {
             self.reason,
             Self::AP_ASSOC_LOST | Self::DEAUTH_RECVD | Self::DISASSOC_RECVD | Self::CSA_EVENT
         )
+    }
+    /// The cfg80211 wake report for this reason
+    /// (`cfg80211_report_wowlan_wakeup`); `None` is the NULL report for
+    /// UNSPECIFIED and reasons with no trigger. The firmware names no
+    /// pattern index, so a pattern wake carries the packet alone.
+    pub fn cfg80211(&self) -> Option<narf_wireless::WowlanWakeup> {
+        let mut wakeup = narf_wireless::WowlanWakeup::default();
+        match self.reason {
+            Self::NLOD => wakeup.net_detect = Some(alloc::vec::Vec::new()),
+            Self::AP_ASSOC_LOST
+            | Self::DEAUTH_RECVD
+            | Self::DISASSOC_RECVD
+            | Self::CSA_EVENT => wakeup.disconnect = true,
+            Self::GTK_HS_ERR => wakeup.gtk_rekey_failure = true,
+            Self::EAP_REQ => wakeup.eap_identity_request = true,
+            Self::FOURWAY_HS_RECV => wakeup.four_way_handshake = true,
+            Self::PATTERN_MATCH_FOUND => wakeup.packet = self.packet.clone(),
+            Self::RECV_MAGIC_PATTERN => {
+                wakeup.magic_packet = true;
+                wakeup.packet = self.packet.clone();
+            }
+            _ => return None,
+        }
+        Some(wakeup)
     }
     /// The host association cannot be assumed current: a disconnect-class
     /// wake or a firmware-observed key handshake NARF does not offload.

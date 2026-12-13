@@ -535,8 +535,8 @@ static LAST_WAKE: IrqSafeSpinLock<Option<super::wmi_runtime::wow::WakeReport>> =
     IrqSafeSpinLock::new(None);
 
 /// The firmware wake report of the last WoWLAN resume (`None` when that
-/// resume never received `WOW_WAKEUP_HOST`). The shared contract has no
-/// `ieee80211_report_wowlan_wakeup` event, so this is a driver accessor.
+/// resume never received `WOW_WAKEUP_HOST`); the cfg80211 form was
+/// already reported to userspace at resume.
 #[cfg(feature = "builtin")]
 pub fn last_wowlan_wakeup() -> Option<super::wmi_runtime::wow::WakeReport> {
     LAST_WAKE.lock().clone()

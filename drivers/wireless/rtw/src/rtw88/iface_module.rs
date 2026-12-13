@@ -180,6 +180,17 @@ pub(crate) fn disconnected(name: &str, reason: u16, from_ap: bool) {
     }
 }
 
+/// The WoWLAN wake reason (`cfg80211_report_wowlan_wakeup`); no wiphy
+/// host exists for this module, so the reason is logged.
+pub(crate) fn wowlan_wakeup(
+    name: &str,
+    wakeup: Option<&super::platform::narf_wireless::WowlanWakeup>,
+) {
+    if name == SHELL_NAME {
+        log(format_args!("WoWLAN wakeup: {wakeup:?}"));
+    }
+}
+
 /// Provisioning reached `StationReady`: start the parameter-driven SME.
 pub(super) fn station_ready() {
     let Some(n) = NETDEV.lock().clone() else {

@@ -1308,6 +1308,10 @@ impl Radio {
             }
         };
         let replay = resumed.rekey_replay;
+        // cfg80211_report_wowlan_wakeup to the family host.
+        if let Some((opcode, record)) = wowlan::wowlan_wakeup(&resumed.report) {
+            let _ = self.report(opcode, &record);
+        }
         self.wowlan.set_wakeup_report(Some(resumed.report));
         if !resumed.keep {
             state.hardware.fail();

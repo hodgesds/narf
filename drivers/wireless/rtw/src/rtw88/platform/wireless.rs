@@ -131,6 +131,11 @@ pub mod nl80211 {
     pub fn notify_disconnect(name: &str, reason: u16, from_ap: bool) {
         crate::rtw88::iface_module::disconnected(name, reason, from_ap);
     }
+    /// The WoWLAN wake reason (`cfg80211_report_wowlan_wakeup`); the
+    /// USB module has no wiphy host to report to, so it logs.
+    pub fn report_wowlan_wakeup(name: &str, wakeup: Option<&::narf_wireless::WowlanWakeup>) {
+        crate::rtw88::iface_module::wowlan_wakeup(name, wakeup);
+    }
 }
 
 /// The wiphy registry: the module netdev is the one registration.

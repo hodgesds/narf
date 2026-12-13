@@ -126,6 +126,11 @@ impl Device {
         self.wowlan.in_d3.store(false, Ordering::Release);
         match result {
             Ok((report, keep)) => {
+                // cfg80211_report_wowlan_wakeup (net-detect results).
+                narf_wireless::nl80211::report_wowlan_wakeup(
+                    self.name(),
+                    report.cfg80211().as_ref(),
+                );
                 *self.wowlan.wakeup.lock() = Some(report);
                 if !keep {
                     state.hardware.fail();

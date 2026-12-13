@@ -371,6 +371,16 @@ pub(in crate::ath9k) struct KeepAlive {
 pub(in crate::ath9k) struct Wakeup {
     /// Decoded wake reason (`AH_WOW_*` trigger bits).
     pub status: u32,
+    /// Lowest user-pattern slot that matched, as the cfg80211 pattern
+    /// index (hardware slot minus the two disassociate/deauthenticate
+    /// slots); `None` when no user pattern matched. Linux's
+    /// `ath9k_hw_wow_wakeup` collapses this into
+    /// `AH_WOW_USER_PATTERN_EN`; the slot bits are in the same status
+    /// registers, so NARF keeps the index for the cfg80211 report.
+    pub pattern_idx: Option<u32>,
+    /// A disassociate/deauthenticate pattern (slot 0/1) matched: a
+    /// cfg80211 disconnect wake.
+    pub disconnect_pattern: bool,
     /// A 9462/9565/9485 part came out of WoW sleep with
     /// `AR_DC_TSF2_ENABLE` clear: the generic-timer owner must restart
     /// TSF2 (`hw.c::ath9k_hw_gen_timer_start_tsf2`, only when a TSF2
@@ -380,6 +390,25 @@ pub(in crate::ath9k) struct Wakeup {
     /// power-save (`ath9k_hw_configpcipowersave(ah, false)`, the owner's
     /// `ar9003::serdes::configure`).
     pub restore_pcie_powersave: bool,
+}
+
+impl Wakeup {
+    /// The cfg80211 wake report (`cfg80211_report_wowlan_wakeup`);
+    /// `None` is the NULL report when no trigger fired. Link-change and
+    /// beacon-miss are the disconnect trigger's hardware halves, as
+    /// `ath9k_wow_map_triggers` arms them.
+    pub(in crate::ath9k) fn cfg80211(&self) -> Option<narf_wireless::WowlanWakeup> {
+        if self.status == 0 {
+            return None;
+        }
+        Some(narf_wireless::WowlanWakeup {
+            disconnect: self.disconnect_pattern
+                || self.status & (AH_WOW_LINK_CHANGE | AH_WOW_BEACON_MISS) != 0,
+            magic_packet: self.status & AH_WOW_MAGIC_PATTERN_EN != 0,
+            pattern_idx: self.pattern_idx,
+            ..Default::default()
+        })
+    }
 }
 
 /// `hw.h::struct ath9k_hw_wow`: the programmed WoW event masks and the
@@ -481,6 +510,7 @@ impl Wow {
         revision: &Revision,
     ) -> Result<Wakeup, BringUpError> {
         let mut status = 0;
+        let mut pattern_slot: Option<u32> = None;
         let raw = io.read32(AR_WOW_PATTERN);
         if raw == u32::MAX {
             return Err(BringUpError::DeviceGone);
@@ -492,6 +522,10 @@ impl Wow {
             }
             if value & AR_WOW_PATTERN_FOUND_MASK != 0 {
                 status |= AH_WOW_USER_PATTERN_EN;
+                pattern_slot = Some(
+                    ((value & AR_WOW_PATTERN_FOUND_MASK) >> AR_WOW_PAT_FOUND_SHIFT)
+                        .trailing_zeros(),
+                );
             }
             if value & AR_WOW_KEEP_ALIVE_FAIL != 0 {
                 status |= AH_WOW_LINK_CHANGE;
@@ -507,6 +541,13 @@ impl Wow {
         value = wow_status2(raw2) & self.event_mask2;
         if value & AR_WOW_PATTERN_FOUND_MASK != 0 {
             status |= AH_WOW_USER_PATTERN_EN;
+            if pattern_slot.is_none() {
+                pattern_slot = Some(
+                    MAX_NUM_PATTERN_LEGACY as u32
+                        + ((value & AR_WOW_PATTERN_FOUND_MASK) >> AR_WOW_PAT_FOUND_SHIFT)
+                            .trailing_zeros(),
+                );
+            }
         }
         // Set and clear `WOW_PME_CLEAR` so the chip can generate the next
         // WoW signal; clear the D1/D3 power-state bits.
@@ -539,6 +580,8 @@ impl Wow {
         self.event_mask2 = 0;
         Ok(Wakeup {
             status,
+            pattern_idx: pattern_slot.and_then(|slot| slot.checked_sub(2)),
+            disconnect_pattern: matches!(pattern_slot, Some(0 | 1)),
             tsf2_restart,
             restore_pcie_powersave: revision.pcie,
         })

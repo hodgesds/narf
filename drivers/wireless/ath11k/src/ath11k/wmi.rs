@@ -5075,8 +5075,9 @@ pub fn decode_install_key_compl(payload: &[u8]) -> Result<InstallKeyCompl, WmiEr
 
 /// `struct wmi_tlv_wow_event_info`, carried by
 /// `WMI_WOW_WAKEUP_HOST_EVENTID`.  ath11k uses the event as the completion
-/// for `WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID`; it logs the reason but does not
-/// synthesize a mac80211 wake report.
+/// for `WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID`; Linux logs the reason but
+/// does not synthesize a mac80211 wake report — NARF reports it to
+/// cfg80211 ([`WowWakeup::cfg80211`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WowWakeup {
     pub vdev_id: u32,
@@ -5084,6 +5085,28 @@ pub struct WowWakeup {
     /// `enum wmi_wow_wake_reason`, retained verbatim for diagnostics.
     pub reason: u32,
     pub data_len: u32,
+}
+
+impl WowWakeup {
+    /// The cfg80211 wake report for `enum wmi_wow_wake_reason` (the
+    /// ath10k mapping of the same enum); `None` is the NULL report for
+    /// UNSPECIFIED (0xffffffff) and reasons with no trigger. The event
+    /// names no pattern index and its byte array is not retained, so a
+    /// pattern wake reports no index.
+    pub fn cfg80211(&self) -> Option<narf_wireless::WowlanWakeup> {
+        let mut wakeup = narf_wireless::WowlanWakeup::default();
+        match self.reason {
+            0 => wakeup.net_detect = Some(Vec::new()), // NLOD
+            1 | 3 | 4 | 13 => wakeup.disconnect = true, // AP_ASSOC_LOST/DEAUTH/DISASSOC/CSA
+            5 => wakeup.gtk_rekey_failure = true,      // GTK_HS_ERR
+            6 => wakeup.eap_identity_request = true,   // EAP_REQ
+            7 => wakeup.four_way_handshake = true,     // FOURWAY_HS_RECV
+            9 => {}                                    // PATTERN_MATCH_FOUND
+            10 => wakeup.magic_packet = true,          // RECV_MAGIC_PATTERN
+            _ => return None,
+        }
+        Some(wakeup)
+    }
 }
 
 /// Decode `ath11k_wmi_event_wow_wakeup_host` (wmi.c).  The event's optional

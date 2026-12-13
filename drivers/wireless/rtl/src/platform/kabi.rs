@@ -1318,6 +1318,14 @@ pub mod wireless {
         pub fn notify_disconnect(name: &str, reason: u16, local: bool) {
             crate::module_netdev::disconnected(name, reason, local);
         }
+        /// The WoWLAN wake reason (`cfg80211_report_wowlan_wakeup` to
+        /// the family host).
+        pub fn report_wowlan_wakeup(
+            name: &str,
+            wakeup: Option<&narf_wireless::WowlanWakeup>,
+        ) {
+            crate::module_netdev::wowlan_wakeup(name, wakeup);
+        }
     }
     /// `narf_wireless::rfkill`: no rfkill switch reaches a module.
     pub mod rfkill {

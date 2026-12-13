@@ -1118,7 +1118,14 @@ impl<R: Fullmac + 'static> Endpoint for Device<R> {
             if state.station.wowl_armed() {
                 // brcmf_cfg80211_resume: report and clear the wake reason.
                 match state.station.wowl_resume().await {
-                    Ok(wakeup) => *self.wakeup.lock() = wakeup,
+                    Ok(wakeup) => {
+                        *self.wakeup.lock() = wakeup;
+                        // cfg80211_report_wowlan_wakeup (None = NULL).
+                        narf_wireless::nl80211::report_wowlan_wakeup(
+                            &self.name,
+                            wakeup.map(|w| w.cfg80211()).as_ref(),
+                        );
+                    }
                     Err(error) => {
                         *self.wakeup.lock() = None;
                         narf_console::klog!("{}: FullMAC WoWL resume: {:?}\n", self.name, error);

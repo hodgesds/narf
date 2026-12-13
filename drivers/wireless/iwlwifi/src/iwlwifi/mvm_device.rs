@@ -1103,6 +1103,11 @@ impl Device {
             let kept = match self.wait(reply).await {
                 Ok(Outcome::Wowlan(resumed)) => {
                     let keep = resumed.keep;
+                    // cfg80211_report_wowlan_wakeup.
+                    narf_wireless::nl80211::report_wowlan_wakeup(
+                        self.name(),
+                        resumed.report.cfg80211().as_ref(),
+                    );
                     *self.wowlan_wakeup.lock() = Some(resumed.report);
                     // ieee80211_gtk_rekey_notify -> cfg80211_gtk_rekey_notify.
                     if let Some((replay, bssid)) = resumed.rekey_replay.zip(self.connected_bssid())

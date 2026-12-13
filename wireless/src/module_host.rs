@@ -33,7 +33,7 @@
 //! | `MICHAEL_MIC_FAILURE` | source, group, key index | empty |
 //! | `STATION_INFO` / `SURVEY` | the AP station record / survey (`ext::STATION_STATS`) | empty |
 //! | `TX_POWER` | the link's TX power in dBm (`ext::TX_POWER`) | empty |
-//! | `WOWLAN_SUPPORT` / `GTK_REKEY` | `wiphy->wowlan`; a D3 rekey's replay counter (`ext::WOWLAN`) | empty |
+//! | `WOWLAN_SUPPORT` / `GTK_REKEY` / `WOWLAN_WAKEUP` | `wiphy->wowlan`; a D3 rekey's replay counter; the WoWLAN wake reason (`cfg80211_report_wowlan_wakeup`) (`ext::WOWLAN`) | empty |
 //! | `RFKILL` | the radio's hardware kill state (`wiphy_rfkill_set_hw_state`) | empty |
 //! | `SCHED_SCAN_SUPPORT` / `SCHED_SCAN_RESULT` / `SCHED_SCAN_RESULTS` / `SCHED_SCAN_STOPPED` | the scheduled-scan limits; one found BSS; publish them (`cfg80211_sched_scan_results`); the module ended the scan (`ext::SCHED_SCAN`) | empty |
 //!
@@ -803,6 +803,18 @@ impl ModuleWiphy {
             return Err(-107);
         }
         crate::nl80211::notify_gtk_rekey(&self.name, bssid, replay);
+        Ok(())
+    }
+
+    /// `cfg80211_report_wowlan_wakeup` for the shell's netdev.
+    fn report_wowlan_wakeup(
+        &self,
+        wakeup: Option<crate::WowlanWakeup>,
+    ) -> Result<(), i32> {
+        if self.ext & wire::ext::WOWLAN == 0 {
+            return Err(-95);
+        }
+        crate::nl80211::report_wowlan_wakeup(&self.name, wakeup.as_ref());
         Ok(())
     }
 
@@ -2455,6 +2467,7 @@ fn validate(opcode: u32, request: &[u8]) -> Result<(), i32> {
         wire::OP_TX_POWER => wire::decode_power(request, false).map(|_| ()),
         wire::OP_WOWLAN_SUPPORT => wire::decode_wowlan_support(request).map(|_| ()),
         wire::OP_GTK_REKEY => wire::decode_gtk_rekey(request).map(|_| ()),
+        wire::OP_WOWLAN_WAKEUP => wire::decode_wowlan_wakeup(request).map(|_| ()),
         wire::OP_RFKILL => wire::decode_rfkill(request).map(|_| ()),
         wire::OP_SCHED_SCAN_SUPPORT => wire::decode_sched_scan_support(request).map(|_| ()),
         wire::OP_SCHED_SCAN_RESULT => decode_scan_result(request).map(|_| ()),
@@ -2530,6 +2543,9 @@ fn execute(session: &Arc<Session>, opcode: u32, request: &[u8]) -> Result<Vec<u8
         wire::OP_GTK_REKEY => {
             let (bssid, replay) = wire::decode_gtk_rekey(request)?;
             shell.report_gtk_rekey(bssid, replay)?
+        }
+        wire::OP_WOWLAN_WAKEUP => {
+            shell.report_wowlan_wakeup(wire::decode_wowlan_wakeup(request)?)?
         }
         // wiphy_rfkill_set_hw_state: the rfkill core is told and a newly
         // blocked radio's interfaces go down.
