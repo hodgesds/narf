@@ -438,3 +438,79 @@ fn smoke_mbox_dt_parse_pi4() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/platform/bcm2835_mbox", smoke_mbox_dt_parse_pi4);
+
+/// A scripted firmware clock transport: rates by clock id, set
+/// records the request and answers the rate it was given. The
+/// UART rate here is a fixture answer from the scripted
+/// firmware, not a claim about Pi 4 silicon — the provider must
+/// report whatever the firmware says.
+struct ScriptedFirmware {
+    rates: IrqSafeSpinLock<Vec<(ClockId, u32)>>,
+}
+
+impl FirmwareClockTransport for ScriptedFirmware {
+    fn get_clock_rate(&self, clock: ClockId) -> Result<u32, Error> {
+        self.rates
+            .lock()
+            .iter()
+            .find(|(id, _)| *id == clock)
+            .map(|(_, rate)| *rate)
+            .ok_or(Error::FirmwareError)
+    }
+
+    fn set_clock_rate(&self, clock: ClockId, rate_hz: u32) -> Result<u32, Error> {
+        let mut rates = self.rates.lock();
+        if let Some(slot) = rates.iter_mut().find(|(id, _)| *id == clock) {
+            slot.1 = rate_hz;
+        } else {
+            rates.push((clock, rate_hz));
+        }
+        Ok(rate_hz)
+    }
+}
+
+fn smoke_mbox_firmware_clock_provider() -> TestResult {
+    let provider = FirmwareClockProvider::new(ScriptedFirmware {
+        rates: IrqSafeSpinLock::new(alloc::vec![(ClockId::Uart, 54_000_000)]),
+    });
+    let uart = narf_clk::Clock::from_provider(Arc::new(provider), alloc::vec![ClockId::Uart.raw()]);
+    // The provider reports the firmware's answer verbatim; it
+    // neither knows nor hardcodes a Pi UARTCLK.
+    if uart.rate() != Ok(54_000_000) {
+        return TestResult::Fail("firmware clock rate must be the firmware answer");
+    }
+    if uart.prepare_enable().is_err() || !uart.is_enabled() {
+        return TestResult::Fail("firmware clock must prepare/enable");
+    }
+    uart.disable_unprepare();
+    if uart.set_rate(48_000_000) != Ok(48_000_000) || uart.rate() != Ok(48_000_000) {
+        return TestResult::Fail("firmware clock set_rate must reach the transport");
+    }
+    // A specifier that is not a modelled clock id is refused,
+    // not sent to the firmware.
+    let bogus = narf_clk::Clock::from_provider(
+        Arc::new(FirmwareClockProvider::new(ScriptedFirmware {
+            rates: IrqSafeSpinLock::new(Vec::new()),
+        })),
+        alloc::vec![0],
+    );
+    if bogus.rate() != Err(narf_clk::ClockError::InvalidSpecifier) {
+        return TestResult::Fail("unmodelled clock id must be refused");
+    }
+    // A modelled id the firmware does not answer for is a
+    // hardware failure, not an invented rate.
+    let unanswered = narf_clk::Clock::from_provider(
+        Arc::new(FirmwareClockProvider::new(ScriptedFirmware {
+            rates: IrqSafeSpinLock::new(Vec::new()),
+        })),
+        alloc::vec![ClockId::Core.raw()],
+    );
+    if unanswered.rate() != Err(narf_clk::ClockError::Hardware) {
+        return TestResult::Fail("unanswered firmware clock must be Hardware");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/bcm2835_mbox",
+    smoke_mbox_firmware_clock_provider
+);

@@ -23,12 +23,15 @@
 //! the Linux reset sequence.
 //!
 //! What this slice does not do, by design / unresolved:
-//! - Clock rate: `clocks` is parsed and recorded, but there is no
-//!   clock framework to read the core clock rate from (#1052), so
-//!   [`SpiBus::set_freq`] on a DT-probed bus returns
-//!   [`SpiError::FrequencyOutOfRange`] and transfers run at the
-//!   firmware-programmed `CLK` divider. When a core rate is
-//!   known, [`BcmSpi::with_core_clock`] enables `set_freq`.
+//! - Clock rate: the probe resolves `clocks` through the clock
+//!   framework (#1052), prepare/enables it, and when the
+//!   provider states a core rate, [`BcmSpi::with_core_clock`]
+//!   enables [`SpiBus::set_freq`]. On the Pi 4 the provider is
+//!   the CPRMAN, which has no clock provider yet, so resolution
+//!   defers, `set_freq` returns
+//!   [`SpiError::FrequencyOutOfRange`], and transfers run at the
+//!   firmware-programmed `CLK` divider — no core rate is
+//!   invented.
 //! - Interrupts and DMA: parsed/recorded, not bound; transfers
 //!   poll. `cs-gpios` (GPIO chip-selects) are not parsed; only
 //!   the controller's own CS lines (`num-cs`, defaulting to the
@@ -241,6 +244,9 @@ pub struct BcmSpi<R: BcmRegs> {
     num_cs: u32,
     /// Core clock rate when known; gates `set_freq` (module docs).
     core_hz: Option<u32>,
+    /// The resolved core clock, held prepared/enabled for the
+    /// life of the bus; `None` when resolution deferred.
+    clock: Option<narf_clk::Clock>,
     state: IrqSafeSpinLock<State>,
 }
 
@@ -251,6 +257,7 @@ impl<R: BcmRegs> BcmSpi<R> {
             regs,
             num_cs,
             core_hz: None,
+            clock: None,
             state: IrqSafeSpinLock::new(State {
                 mode: SpiMode::Mode0,
                 cs: 0,
@@ -266,6 +273,12 @@ impl<R: BcmRegs> BcmSpi<R> {
         let mut bus = Self::new(name, regs, num_cs);
         bus.core_hz = Some(core_hz);
         bus
+    }
+
+    /// The resolved core clock held by this bus, when the
+    /// probe's clock-framework resolution succeeded.
+    pub fn clock(&self) -> Option<&narf_clk::Clock> {
+        self.clock.as_ref()
     }
 
     /// `bcm2835_spi_reset_hw`: disable interrupts/DMA/transfer,
@@ -445,8 +458,27 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: region.va() is the live mapping just made; the
     // mapping is cache-owned and outlives the registered bus.
     let regs = unsafe { MmioRegs::new(region.va()) };
-    let bus = Arc::new(BcmSpi::new(String::from(path), regs, node.num_cs));
-    crate::registry::register_unique(bus);
+    // Clock framework (#1052): register the tree's fixed clocks,
+    // then resolve this node's core clock. Deferred (the Pi 4
+    // CPRMAN has no provider yet) leaves set_freq gated off and
+    // the firmware CLK divider in place.
+    narf_clk::register_dt_fixed_clocks(blob);
+    let clock = node.clock.and_then(|(phandle, specifier)| {
+        let clock = narf_clk::lookup_recorded(phandle, specifier).ok()?;
+        clock.prepare_enable().ok()?;
+        Some(clock)
+    });
+    let core_hz = clock
+        .as_ref()
+        .and_then(|clock| clock.rate().ok())
+        .filter(|&rate| rate != 0 && rate <= u64::from(u32::MAX))
+        .map(|rate| rate as u32);
+    let mut bus = match core_hz {
+        Some(core_hz) => BcmSpi::with_core_clock(String::from(path), regs, node.num_cs, core_hz),
+        None => BcmSpi::new(String::from(path), regs, node.num_cs),
+    };
+    bus.clock = clock;
+    crate::registry::register_unique(Arc::new(bus));
     Ok(())
 }
 
