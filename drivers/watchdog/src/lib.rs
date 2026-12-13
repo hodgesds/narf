@@ -49,6 +49,7 @@
 
 extern crate alloc;
 
+pub mod bcm2835;
 pub mod class;
 pub mod itco;
 
@@ -67,6 +68,17 @@ pub use class::{
 /// and registers the device when a usable table is present. On
 /// other architectures there is no iTCO block, so nothing registers.
 pub fn register_initcalls() {
+    // The BCM2835 PM watchdog registers its DT match on every
+    // arch; the Stage::Device `probe_all_dt` walk binds it only
+    // where the tree carries the node (Pi). Registration itself
+    // touches no hardware.
+    {
+        use narf_init::{InitResult, Stage};
+        narf_init::register(Stage::Subsys, "watchdog-bcm2835", || {
+            bcm2835::register_dt_driver();
+            InitResult::Ok
+        });
+    }
     #[cfg(target_arch = "x86_64")]
     {
         use narf_init::{InitResult, Stage};

@@ -13,7 +13,15 @@ path = "src/lib.rs"
 
 [dependencies]
 narf-lib          = { path = "../../lib" }
+narf-bus          = { path = "../../bus" }
+narf-console      = { path = "../../console" }
+narf-firmware-fdt = { path = "../../firmware/fdt" }
+narf-init         = { path = "../../init" }
+narf-memory       = { path = "../../memory" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
+
+[features]
+kernel-test = []
 
 [lints]
 workspace = true

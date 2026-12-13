@@ -22,7 +22,7 @@ extern crate alloc;
 // crate's test entries. (Crates that the kernel actually uses by
 // name pick themselves up — these are the test-only ones.)
 extern crate narf_bluetooth as _;
-extern crate narf_drivers_crypto as _;
+extern crate narf_drivers_crypto;
 extern crate narf_drivers_fs_9p as _;
 extern crate narf_drivers_fs_btrfs;
 extern crate narf_drivers_fs_exfat as _;
@@ -3662,6 +3662,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             narf_drivers_platform::register_initcalls();
             narf_drivers_hwmon::register_initcalls();
             narf_drivers_watchdog::register_initcalls();
+            narf_drivers_crypto::register_initcalls();
             // Backlight subsystem: panel registry + single-owner
             // arbitration + /sys/class/backlight. Until #947 nothing
             // called this, so the crate's Stage::Device initcalls

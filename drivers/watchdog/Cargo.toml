@@ -13,6 +13,10 @@ path = "src/lib.rs"
 
 [dependencies]
 narf-lib         = { path = "../../lib" }
+narf-bus         = { path = "../../bus" }
+narf-console     = { path = "../../console" }
+narf-firmware-fdt = { path = "../../firmware/fdt" }
+narf-memory      = { path = "../../memory" }
 narf-acpi        = { path = "../../acpi" }
 narf-arch        = { path = "../../arch" }
 narf-init        = { path = "../../init" }
