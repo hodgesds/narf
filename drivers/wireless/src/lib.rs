@@ -86,9 +86,15 @@ use narf_init::{InitResult, Stage};
 
 /// Async system-PM bridge for the mt76 crate (`mt7921_pci_suspend` /
 /// `mt7921_pci_resume` firmware exchanges run before/after the
-/// interrupt-gated device fan-out).
+/// interrupt-gated device fan-out). Built-in only: with
+/// `mt76-module-only` the radio is owned by mt76.ko, which registers
+/// its own device-PM callback (`narf_register_device_pm`) and quiesces
+/// itself; registering this bridge too would run the built-in hook
+/// against a radio the built-in driver does not own.
+#[cfg(not(feature = "mt76-module-only"))]
 struct Mt76SystemPm;
 
+#[cfg(not(feature = "mt76-module-only"))]
 impl narf_power::system_pm::AsyncSystemPm for Mt76SystemPm {
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
         self.prepare_suspend_target(narf_power::system_pm::SystemSleepState::S3)
@@ -154,6 +160,8 @@ pub fn register_initcalls() {
         #[cfg(feature = "mt76-module-only")]
         {}
         // Actual S0Idle/S3 targets reach the retained mt76 wake owner.
+        // Module-only, mt76.ko's own device-PM callback is the owner.
+        #[cfg(not(feature = "mt76-module-only"))]
         narf_power::system_pm::register_async_system_pm(
             "mt76",
             alloc::sync::Arc::new(Mt76SystemPm),

@@ -2279,9 +2279,19 @@ services come from `src/platform/`: `kernel.rs` re-exports the kernel crates;
     `key_sequence_ap_async` stays unsupported (no wire op).
 - **Parameters.** `.narf_kparams` declares `debug`; `mt76.debug=1` enables
   the routine traces the built-in prints under `mt76.dyndbg=+p`.
-- **Not carried (built-in only).** WoW and system PM; scheduled
-  scan; roaming; CQM, survey and station statistics; power-save control;
-  the association-comeback event; the userspace SME.
+- **System PM.** Probe registers `narf_register_device_pm`; suspend and
+  resume are polled on the module executor (`module_pm.rs`). Suspend is
+  the cold, non-WoW cycle: leave the BSS (locally generated disconnect),
+  stop monitor/AP, then the retained owner's `Session::suspend` PCIe
+  low-power handoff; resume is `Session::resume`, station idle
+  afterwards. While sleeping, scan/connect/mode-change/AP-start/TX are
+  refused and the service pass does no radio work. With
+  `mt76-module-only` the facade does not register the built-in
+  `Mt76SystemPm` bridge; the module callback is the only owner.
+- **Not carried (built-in only).** WoW (not advertised, no wake source
+  armed; suspend never takes the WoW path); scheduled scan; roaming;
+  CQM, survey and station statistics; power-save control; the
+  association-comeback event; the userspace SME.
 - **Private family (retired).** The mt76 copy-mode family (`0x6d74_3736`,
   version 1, `module_host.rs`) is gone: no host answers it, and `mt76.ko`
   runs MCU/WFDMA in-module over the generic `WIFI` host. `module_tests.rs`

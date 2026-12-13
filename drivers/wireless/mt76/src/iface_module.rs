@@ -63,13 +63,23 @@
 //!   state machine stays userspace (hostapd), as built in. P2P GO (9)
 //!   still needs the AP owner plus P2P device/ROC and stays refused; no
 //!   second interface can be created under this wiphy;
+//! - **system PM** — `narf_register_device_pm` (`mt7921/pci_kabi.rs`)
+//!   delivers suspend/resume to [`device_pm`]: the cold, non-WoW cycle
+//!   the built-in netdev runs without a WoWLAN configuration (leave the
+//!   BSS, stop monitor/AP, then the retained owner's
+//!   `Session::suspend` PCIe low-power handoff; resume is
+//!   `Session::resume`, station idle afterwards). While sleeping, scan,
+//!   connect, mode changes, AP start and TX are refused and the service
+//!   pass does no radio work. WoWLAN stays built-in only: it is not
+//!   advertised, no wake source is armed, and suspend never takes the
+//!   WoW path (the wake side fails closed);
 //! - **data** — the service task is the built-in worker pass: mask and
 //!   acknowledge the device sources, one packet step (queued TX, a batch of
 //!   RX), key service, unmask; a peer or firmware loss is reported as
 //!   `DISCONNECTED` with mac80211's reason, and the built-in recovery
 //!   schedule (1 s, 5 s, 30 s) resets the radio.
 //!
-//! Not carried (built-in only): WoW and system PM; scheduled scan; roaming;
+//! Not carried (built-in only): WoW; scheduled scan; roaming;
 //! CQM, survey and station statistics; power-save control; the
 //! association-comeback event; the userspace SME.
 
@@ -233,6 +243,10 @@ pub struct ModuleNetdev {
     teardown_needed: AtomicBool,
     /// Module exit: stop servicing.
     dead: AtomicBool,
+    /// System sleep: the radio is quiesced (`device_pm`); no scan,
+    /// connect, mode change, AP start, TX or service-pass radio work
+    /// until resume (the built-in netdev's `sleeping`).
+    sleeping: AtomicBool,
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     pending_tx: IrqSafeSpinLock<Option<Vec<u8>>>,
     /// A packet step moved frames: run the pass again at once.
@@ -272,6 +286,19 @@ fn log(args: core::fmt::Arguments<'_>) {
     let _ = writeln!(Console, "  mt76.ko: {}", args);
 }
 
+/// A transport failure as the device-PM callback's negative errno.
+/// `-EBUSY` and `-ETIMEDOUT` are the retryable suspend aborts
+/// (`modules/src/module_pm.rs`).
+fn pm_errno(error: Error) -> i32 {
+    match error {
+        Error::Busy => -16,
+        Error::Timeout => -110,
+        Error::Authority => -13,
+        Error::DeviceGone => -19,
+        _ => -5,
+    }
+}
+
 fn wireless_error(error: Error) -> WirelessError {
     match error {
         Error::Bounds => WirelessError::InvalidArgs,
@@ -302,6 +329,81 @@ impl ModuleNetdev {
 
     fn dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
+    }
+
+    fn sleeping(&self) -> bool {
+        self.sleeping.load(Ordering::Acquire)
+    }
+
+    /// The cold, non-WoW system suspend (the built-in
+    /// `prepare_suspend_target` without a WoWLAN configuration):
+    /// cfg80211 leaves the station (locally generated disconnect), the
+    /// monitor capture stops, then the retained owner's
+    /// `Session::suspend` stops any AP/P2P owner and the station vif
+    /// and hands the PCIe function to firmware low power. Returns 0 or
+    /// a negative errno (`-EBUSY`/`-ETIMEDOUT` retryable). A failed
+    /// suspend leaves the netdev awake and usable.
+    async fn system_suspend(&self) -> i32 {
+        let _control = self.control.lock().await;
+        if self.dead() || self.sleeping() {
+            return 0;
+        }
+        if self.monitor_started.load(Ordering::Acquire) {
+            self.close_monitor();
+            if let Err(error) = transport::stop_boot_monitor().await {
+                return pm_errno(error);
+            }
+            self.monitor_started.store(false, Ordering::Release);
+        }
+        let connected = self.link_up();
+        self.sleeping.store(true, Ordering::Release);
+        self.clear_link();
+        self.scan_cache.lock().clear();
+        self.scan_beaconed.lock().clear();
+        self.scan_seen.lock().clear();
+        if connected {
+            let _ = self.report(
+                wifi::OP_DISCONNECTED,
+                &encode_disconnected(wifi::REASON_DEAUTH_LEAVING, true),
+            );
+        }
+        match transport::suspend_boot_radio().await {
+            Ok(()) => {
+                self.clear_ap();
+                self.teardown_needed.store(false, Ordering::Release);
+                self.recovery_attempts.store(0, Ordering::Release);
+                self.recovery_after_ns.store(0, Ordering::Release);
+                log(format_args!("suspended (radio quiesced)"));
+                0
+            }
+            Err(error) => {
+                self.sleeping.store(false, Ordering::Release);
+                pm_errno(error)
+            }
+        }
+    }
+
+    /// System resume (the built-in `resume_from_suspend`): the retained
+    /// owner's `Session::resume`, with its verified-reset fallback. The
+    /// station is idle afterwards; userspace re-scans/reconnects. A
+    /// failed resume keeps the netdev sleeping so a retry can run.
+    async fn system_resume(&self) -> i32 {
+        let _control = self.control.lock().await;
+        if self.dead() || !self.sleeping() {
+            return 0;
+        }
+        match transport::resume_boot_radio(self.mac()).await {
+            Ok(()) => {
+                self.clear_ap();
+                self.sleeping.store(false, Ordering::Release);
+                self.teardown_needed.store(false, Ordering::Release);
+                self.recovery_attempts.store(0, Ordering::Release);
+                self.recovery_after_ns.store(0, Ordering::Release);
+                log(format_args!("resumed"));
+                0
+            }
+            Err(error) => pm_errno(error),
+        }
     }
 
     /// Submit a report to the family host and collect its status (every v2
@@ -426,6 +528,9 @@ impl ModuleNetdev {
     pub async fn scan(&self, req: ScanRequest) -> Result<Vec<ScanBss>, WirelessError> {
         if self.dead() {
             return Err(WirelessError::HardwareError);
+        }
+        if self.sleeping() {
+            return Err(WirelessError::Busy);
         }
         let six = crate::mt7921::six_ghz::qualified(self.radio);
         let mut channels = scan_channels(&req, self.radio.capabilities.phy.bands, six)?;
@@ -566,7 +671,13 @@ impl ModuleNetdev {
     /// join carries the P2P network flag, so the BSS-basic record retargets
     /// to `CONNECTION_P2P_CLIENT` exactly as built in (`p2p_wire::group_bss`).
     pub async fn associate(&self, mut req: AssociateRequest) -> Result<(), WirelessError> {
+        if self.sleeping() {
+            return Err(WirelessError::Busy);
+        }
         let _control = self.control.lock().await;
+        if self.sleeping() {
+            return Err(WirelessError::Busy);
+        }
         let six = validate_join(self.radio, &req)?;
         self.finish_teardown(true).await?;
         if self.link_up() {
@@ -606,6 +717,10 @@ impl ModuleNetdev {
 
     /// The built-in netdev's `disassociate`.
     pub async fn disassociate(&self) -> Result<(), WirelessError> {
+        if self.sleeping() {
+            // Suspend already left the BSS; nothing to tear down.
+            return Ok(());
+        }
         let _control = self.control.lock().await;
         self.finish_teardown(true).await?;
         if !self.link_up() {
@@ -654,6 +769,9 @@ impl ModuleNetdev {
     fn change_iftype(&self, iftype: u32) -> i32 {
         if !matches!(iftype, 2 | 3 | 6 | 8) {
             return -95;
+        }
+        if self.sleeping() {
+            return -16;
         }
         let _control = match self.control.try_lock() {
             Some(guard) => guard,
@@ -707,6 +825,9 @@ impl ModuleNetdev {
         };
         if self.iftype.load(Ordering::Acquire) != 6 {
             return -95;
+        }
+        if self.sleeping() {
+            return -16;
         }
         if self.link_state() & wifi::LINK_UP != 0 || self.monitor_started.load(Ordering::Acquire) {
             return -16;
@@ -962,7 +1083,10 @@ impl ModuleNetdev {
         settings: narf_wireless::ApStartSettings,
     ) {
         let _control = self.control.lock().await;
-        if self.iftype.load(Ordering::Acquire) != 3 || self.ap_started.load(Ordering::Acquire) {
+        if self.sleeping()
+            || self.iftype.load(Ordering::Acquire) != 3
+            || self.ap_started.load(Ordering::Acquire)
+        {
             self.report_ap_result(seq, wifi::EVENT_AP_START, -16, false);
             return;
         }
@@ -1450,6 +1574,17 @@ impl ModuleNetdev {
     /// is raised or the station's next timed work (polled: 1 ms).
     async fn service_pass(&self) {
         let seen = LINE.raised();
+        if self.sleeping() {
+            // The radio is handed to firmware low power: no interrupt
+            // masking, packet, monitor, AP or recovery work until
+            // resume. Sleep the polled period and re-check.
+            RaiseOrSleep {
+                wait: LINE.wait(seen),
+                sleep: platform::time::sleep_ns(POLL_NS),
+            }
+            .await;
+            return;
+        }
         let owned = transport::boot_interrupts_begin().is_ok();
         self.poll_data().await;
         let owned = owned && transport::boot_interrupts_end().is_ok();
@@ -1499,6 +1634,63 @@ impl Future for RaiseOrSleep<'_> {
     }
 }
 
+/// The device PM callback's suspend/resume state (`mt7921/pci_kabi.rs`
+/// registers the callback with `narf_register_device_pm`).
+static PM: crate::module_pm::PolledPm = crate::module_pm::PolledPm::new();
+
+/// `narf_register_device_pm` events for the bound radio. Suspend and
+/// resume run on the executor and are polled
+/// ([`crate::module_pm::PolledPm`], the ath11k contract); each poll
+/// drives the executor so the work runs to completion between the
+/// kernel's calls. Before the netdev is published the retained
+/// transport is suspended/resumed directly, as the built-in
+/// `system_prepare_suspend_for`/`system_resume` do with no active
+/// interface. SHUTDOWN does nothing: the built-in driver registers no
+/// shutdown hook. Unknown events fail closed with `-EINVAL`.
+pub fn device_pm(event: u32, _target: u32) -> i32 {
+    use crate::module_pm::{action, Action, IN_PROGRESS};
+    match action(event) {
+        Action::Suspend | Action::Resume => {
+            let rc = PM.poll(event, || {
+                let spawned = platform::EXEC.spawn(async move {
+                    let rc = match netdev() {
+                        Some(dev) if event == crate::module_pm::event::SUSPEND => {
+                            dev.system_suspend().await
+                        }
+                        Some(dev) => dev.system_resume().await,
+                        None if event == crate::module_pm::event::SUSPEND => {
+                            transport::suspend_boot_radio()
+                                .await
+                                .map_or_else(pm_errno, |()| 0)
+                        }
+                        None => {
+                            use transport::{boot_status, BootStatus, State};
+                            match boot_status() {
+                                BootStatus::Retained(
+                                    State::Suspended(info) | State::WowSuspended { info, .. },
+                                ) => transport::resume_boot_radio(info.capabilities.mac)
+                                    .await
+                                    .map_or_else(pm_errno, |()| 0),
+                                _ => 0,
+                            }
+                        }
+                    };
+                    PM.finish(event, rc);
+                });
+                if spawned.is_err() {
+                    PM.finish(event, -16);
+                }
+            });
+            if rc == IN_PROGRESS {
+                let _ = platform::EXEC.run();
+            }
+            rc
+        }
+        Action::Shutdown => 0,
+        Action::Reject => crate::module_pm::reject_errno(),
+    }
+}
+
 /// Netif TX: the stack hands one Ethernet frame (borrowed for this call).
 extern "C" fn tx_callback(_dev: u64, frame: *const u8, len: usize) -> i32 {
     let Some(dev) = netdev() else {
@@ -1513,6 +1705,9 @@ extern "C" fn tx_callback(_dev: u64, frame: *const u8, len: usize) -> i32 {
     // ordinary AP Ethernet allows bridged source addresses, so the
     // station `transmit_admitted` source-MAC check is skipped in AP mode
     // — the native peer/port/CCMP admission enforces the AP policy.
+    if dev.sleeping() {
+        return ENOBUFS;
+    }
     let ap = dev.iftype.load(Ordering::Acquire) == 3 && dev.ap_started.load(Ordering::Acquire);
     if !ap && (!dev.link_up() || !transmit_admitted(bytes, dev.mac())) {
         return ENOBUFS;
@@ -1979,6 +2174,7 @@ pub fn register(info: RadioInfo) -> Result<(), WirelessError> {
         frequency: AtomicU32::new(0),
         teardown_needed: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        sleeping: AtomicBool::new(false),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         pending_tx: IrqSafeSpinLock::new(None),
         serviced: AtomicBool::new(false),
