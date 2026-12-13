@@ -4198,6 +4198,49 @@ kernel_test_in!(
     smoke_ath11k_mac_open_connect_disconnect
 );
 
+/// A background hw scan must not stall station deferred work for its
+/// whole duration: an ADDBA Request the AP sends mid-scan is answered
+/// (RX BA session started, ADDBA Response transmitted) before the
+/// scan returns, without waiting for the next `poll`. In mac80211
+/// the Block Ack work runs on the iface workqueue while the firmware
+/// scans; here the scan holds the mac, so the scan wait drains it.
+fn smoke_ath11k_mac_scan_drains_addba() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        ensure!(block(m.connect(&open_req())).is_ok(), "open connect");
+        take_sent(&w);
+        w.lock().mgmt.clear();
+        // The AP's ADDBA Request (category 3, action 0, token 5,
+        // capab = policy 1 << 1 | tid 0 << 2 | buf 64 << 6, timeout
+        // 0, SSN 0x123 << 4), delivered as MGMT_RX between the scan's
+        // STARTED and COMPLETED events.
+        let mut addba = frame::mgmt_hdr(frame::stype::ACTION, &OWN, &BSSID, &BSSID);
+        addba.extend_from_slice(&[3, 0, 5]);
+        addba.extend_from_slice(&(1u16 << 1 | 64u16 << 6).to_le_bytes());
+        addba.extend_from_slice(&0u16.to_le_bytes());
+        addba.extend_from_slice(&(0x123u16 << 4).to_le_bytes());
+        set_cfg(&w, |c| c.beacons = vec![(6, 50, addba)]);
+        ensure!(
+            block(m.hw_scan(&[], &[2437], None, false)).is_ok(),
+            "background scan while associated"
+        );
+        let g = w.lock();
+        ensure!(
+            g.ampdu == vec![(true, 0, 64, 0x123)],
+            "RX BA session started during the scan, not after poll"
+        );
+        ensure!(
+            g.mgmt.len() == 1 && g.mgmt[0][24..27] == [3, 1, 5],
+            "ADDBA Response (category 3, action 1, token 5) sent during the scan"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_scan_drains_addba
+);
+
 /// An open station on a MAC built with `mac_cfg` (the fake AP scanned).
 fn open_ap_mac_cfg(mac_cfg: MacConfig) -> (TestMac, Shared) {
     let reg = us_reg(false);
