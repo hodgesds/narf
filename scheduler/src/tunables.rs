@@ -27,11 +27,18 @@
 //!   `ns_to_cycles` is the identity, so the enforced cycles are the raw
 //!   ns count until the scale lands — see [`base_slice_cycles`].
 //!
-//! LINUX-GAP: Linux's default is `sysctl_sched_base_slice` = 0.70 ms scaled
-//! by `1 + ilog2(min(online CPUs, 8))` (`SCHED_TUNABLESCALING_LOG`, 2.8 ms on
-//! eight or more CPUs), verified against torvalds/linux v7.4-rc6
-//! `kernel/sched/fair.c` (`sysctl_sched_base_slice = 700000ULL`). NARF
-//! does not scale (`tunable_scaling` reads 0) and uses a fixed 2.5 ms.
+//! `tunable_scaling` (`sysctl_sched_tunable_scaling`) scales the base
+//! slice by the online CPU count, Linux `get_update_sysctl_factor`
+//! shape: `0` NONE (factor 1, the boot default), `1` LOG
+//! (`1 + ilog2(min(online, 8))`), `2` LINEAR (online count). The
+//! effective slice is clamped to [`MAX_SLICE_NS`]. Linux's own default
+//! is LOG over a 0.70 ms base (2.8 ms on eight or more CPUs); NARF
+//! keeps NONE over its fixed 2.5 ms until written.
+//!
+//! `default_class` is the `SchedClass` a spawn that asks for
+//! `SchedClass::Default` (the unspecified class) actually gets,
+//! written via `sched/classes`. `Realtime` is refused: realtime is
+//! admission-only (`spawn_realtime*`), never a default.
 //!
 //! NOTE: this fair base slice (2.5 ms) is a different value from the EEVDF
 //! virtual-deadline horizon `EEVDF_BASE_SLICE` (`DEFAULT_SLICE_CYCLES / 16`,
@@ -39,7 +46,9 @@
 //! hysteresis, not a run-time slice; in Linux the EEVDF slice *is*
 //! `sysctl_sched_base_slice`.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+use crate::priority::SchedClass;
 
 /// `sysctl_sched_migration_cost`'s default, ns.
 pub const DEFAULT_MIGRATION_COST_NS: u32 = 500_000;
@@ -92,13 +101,14 @@ pub fn set_nr_migrate(n: u32) {
     NR_MIGRATE.store(n, Ordering::Relaxed);
 }
 
-/// `sysctl_sched_base_slice`, ns: the slice a task without a custom slice
-/// runs with.
+/// `sysctl_sched_base_slice`, ns: the effective slice a task without a
+/// custom slice runs with (written value × `tunable_scaling` factor).
 pub fn base_slice_ns() -> u64 {
-    match BASE_SLICE_NS.load(Ordering::Relaxed) {
+    let raw = match BASE_SLICE_NS.load(Ordering::Relaxed) {
         0 => DEFAULT_BASE_SLICE_NS,
         ns => ns,
-    }
+    };
+    raw.saturating_mul(scaling_factor()).min(MAX_SLICE_NS)
 }
 
 /// Set the base slice to `ns` clamped to [`MIN_SLICE_NS`]..=[`MAX_SLICE_NS`];
@@ -132,10 +142,64 @@ pub fn set_base_slice_ns(ns: u64) -> u64 {
 /// unaffected (they use `DEFAULT_SLICE_CYCLES`, not this).
 #[inline]
 pub fn base_slice_cycles() -> u64 {
-    match BASE_SLICE_CYCLES.load(Ordering::Relaxed) {
-        0 => narf_time::ns_to_cycles(DEFAULT_BASE_SLICE_NS).max(1),
-        cycles => cycles,
+    if scaling_factor() == 1 {
+        return match BASE_SLICE_CYCLES.load(Ordering::Relaxed) {
+            0 => narf_time::ns_to_cycles(DEFAULT_BASE_SLICE_NS).max(1),
+            cycles => cycles,
+        };
     }
+    narf_time::ns_to_cycles(base_slice_ns()).max(1)
+}
+
+/// `sysctl_sched_tunable_scaling`: 0 NONE, 1 LOG, 2 LINEAR.
+static TUNABLE_SCALING: AtomicU32 = AtomicU32::new(0);
+/// The class an unspecified (`SchedClass::Default`) spawn gets, as a
+/// `SchedClass::rank`. Never `Realtime` (refused at write).
+static DEFAULT_CLASS: AtomicU8 = AtomicU8::new(SchedClass::Default.rank());
+
+/// `sysctl_sched_tunable_scaling`.
+pub fn tunable_scaling() -> u32 {
+    TUNABLE_SCALING.load(Ordering::Relaxed)
+}
+
+/// Store `sysctl_sched_tunable_scaling`; values past LINEAR are refused
+/// (`false`, no state change), as Linux's `sched_scaling_write` bounds
+/// the write to `SCHED_TUNABLESCALING_END`.
+pub fn set_tunable_scaling(mode: u32) -> bool {
+    if mode > 2 {
+        return false;
+    }
+    TUNABLE_SCALING.store(mode, Ordering::Relaxed);
+    true
+}
+
+/// The factor `tunable_scaling` applies to the base slice at the
+/// current online CPU count (Linux `get_update_sysctl_factor`).
+fn scaling_factor() -> u64 {
+    let online = (narf_lib::smp::online_bitmap().count() as u64).max(1);
+    match tunable_scaling() {
+        1 => 1 + online.min(8).ilog2() as u64,
+        2 => online,
+        _ => 1,
+    }
+}
+
+/// The class a spawn asking for `SchedClass::Default` gets
+/// (`sched/classes`).
+pub fn default_class() -> SchedClass {
+    SchedClass::from_rank(DEFAULT_CLASS.load(Ordering::Relaxed))
+}
+
+/// Set the default class. `Realtime` is refused (`false`, no state
+/// change): realtime service requires explicit admission
+/// (`spawn_realtime*` with a budget authority), so it can never be
+/// what an unspecified spawn silently receives.
+pub fn set_default_class(class: SchedClass) -> bool {
+    if class == SchedClass::Realtime {
+        return false;
+    }
+    DEFAULT_CLASS.store(class.rank(), Ordering::Relaxed);
+    true
 }
 
 /// Put the base slice back to the executor default (smokes).

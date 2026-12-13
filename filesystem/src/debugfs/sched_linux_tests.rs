@@ -104,7 +104,7 @@ kernel_test_in!("filesystem/debugfs_sched", smoke_debugfs_sched_features);
 /// `base_slice_ns` (0644) reads the executor's fair slice and a write
 /// retunes it, as `debugfs_create_u32` + `simple_attr_write` parse it
 /// (base 0, `u32` truncation), clamped to `__setparam_fair`'s 0.1–100 ms;
-/// `tunable_scaling` stays NONE and read-only.
+/// `tunable_scaling` (0644) accepts NONE/LOG/LINEAR, rejects past-LINEAR.
 fn smoke_debugfs_sched_base_slice() -> TestResult {
     use narf_scheduler::tunables;
     let (Some(slice), Some(scaling)) = (knob("base_slice_ns"), knob("tunable_scaling")) else {
@@ -118,7 +118,7 @@ fn smoke_debugfs_sched_base_slice() -> TestResult {
 
 fn base_slice_checks(slice: &Arc<dyn FileOps>, scaling: &Arc<dyn FileOps>) -> TestResult {
     use narf_scheduler::tunables;
-    if slice.stat().mode.perms != 0o644 || scaling.stat().mode.perms != 0o444 {
+    if slice.stat().mode.perms != 0o644 || scaling.stat().mode.perms != 0o644 {
         return TestResult::Fail("modes");
     }
     // The cycles comparison below is vacuous before TSC calibration:
@@ -176,8 +176,22 @@ fn base_slice_checks(slice: &Arc<dyn FileOps>, scaling: &Arc<dyn FileOps>) -> Te
             return TestResult::Fail("base_slice_ns accepted a malformed write");
         }
     }
-    if write(scaling, "1") != Some(Err(FsError::PermissionDenied)) {
-        return TestResult::Fail("tunable_scaling accepted a write");
+    // LOG scales the effective slice by the online count (factor >= 1,
+    // so never below the written base); past LINEAR is EINVAL.
+    if write(slice, "3000000\n") != Some(Ok(8)) {
+        return TestResult::Fail("base_slice_ns rewrite before scaling failed");
+    }
+    if write(scaling, "1\n") != Some(Ok(2)) || read(scaling) != "1\n" {
+        return TestResult::Fail("tunable_scaling LOG write did not stick");
+    }
+    if !(3_000_000..=tunables::MAX_SLICE_NS).contains(&tunables::base_slice_ns()) {
+        return TestResult::Fail("scaled slice outside base..=clamp");
+    }
+    if write(scaling, "3") != Some(Err(FsError::InvalidData)) || read(scaling) != "1\n" {
+        return TestResult::Fail("tunable_scaling accepted past-LINEAR");
+    }
+    if write(scaling, "0\n") != Some(Ok(2)) || read(scaling) != "0\n" {
+        return TestResult::Fail("tunable_scaling NONE restore failed");
     }
     TestResult::Pass
 }

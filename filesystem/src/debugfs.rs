@@ -28,23 +28,26 @@
 //!   option list. Writing one of the four names installs that built-in
 //!   (`scheduling-policies.md` §6; Linux `sched_features` likewise takes a
 //!   name and rejects unknown ones); anything else is `EINVAL`.
-//! - `quantum_unit` (ro) — the installed policy's scheduling unit, same
-//!   bracketed treatment (`[nanos] cycles instructions`).
+//! - `quantum_unit` (rw) — the active scheduling unit, same bracketed
+//!   treatment (`[nanos] cycles instructions`). Writing a unit
+//!   overrides it live, validated as at policy install (hardware that
+//!   cannot honour it is `EINVAL`, no silent downgrade); the next
+//!   policy install re-resolves it from the policy's declaration.
 //! - `steal_strategy` (rw) — the installed `StealStrategy` name, same
 //!   bracketed treatment (`[numa-aware] llc-aware pick2 random`).
 //!   Writing one of the four names installs that built-in live;
 //!   anything else is `EINVAL`.
-//! - `classes` (ro) — the classes the installed policy dispatches, in rank
-//!   order with the class new tasks get bracketed
-//!   (`realtime interactive [default] batch idle` under the class
-//!   scheduler; `(none)` under any other policy, which dispatches no
-//!   `SchedClass`). The bracket is the default class, NOT the highest
-//!   rank: realtime is reached only through explicit admission, as in
-//!   Linux. Kept separate from `policy` so the policy name and the
-//!   class set are never conflated in one read.
-//! - `features`, `base_slice_ns`, `migration_cost_ns`, `nr_migrate` (rw),
-//!   `tunable_scaling` (ro) — the Linux knobs NARF honours, and the real
-//!   value of the one it cannot tune (`sched_linux`).
+//! - `classes` (rw) — the `SchedClass` set in rank order with the
+//!   default class for new tasks bracketed
+//!   (`realtime interactive [default] batch idle`; `(none)` under a
+//!   policy that dispatches no `SchedClass`). Writing a class name
+//!   sets the default an unspecified spawn gets; `realtime` is
+//!   `EINVAL` — realtime is admission-only, as in Linux, never a
+//!   default. The bracket is the default class, NOT the highest rank.
+//!   Kept separate from `policy` so the policy name and the class set
+//!   are never conflated in one read.
+//! - `features`, `base_slice_ns`, `tunable_scaling`, `migration_cost_ns`,
+//!   `nr_migrate` (rw) — the Linux knobs NARF honours (`sched_linux`).
 //!
 //! Drivers build their directories and files with the entry tree
 //! ([`DebugDir`], [`DebugFile`]: Linux `debugfs_create_dir` /
@@ -112,6 +115,17 @@ fn bool_knob_write(buf: &[u8], enable: fn(), disable: fn()) -> Result<(), FsErro
         _ => return Err(FsError::InvalidData),
     }
     Ok(())
+}
+
+/// Trim ASCII whitespace both ends (the choice-knob write shape).
+fn trim_ascii(mut text: &[u8]) -> &[u8] {
+    while text.first().is_some_and(|b| b.is_ascii_whitespace()) {
+        text = &text[1..];
+    }
+    while text.last().is_some_and(|b| b.is_ascii_whitespace()) {
+        text = &text[..text.len() - 1];
+    }
+    text
 }
 
 /// The core executor's `sched/` knob table. Read-only reflectors surface the
@@ -198,7 +212,17 @@ static SCHED_KNOBS: &[SchedKnob] = &[
             };
             bracketed(unit, &["nanos", "cycles", "instructions"])
         },
-        write: None,
+        write: Some(|buf| {
+            let unit = match trim_ascii(buf) {
+                b"nanos" => narf_scheduler::QuantumUnit::Nanos,
+                b"cycles" => narf_scheduler::QuantumUnit::Cycles,
+                b"instructions" => narf_scheduler::QuantumUnit::Instructions,
+                _ => return Err(FsError::InvalidData),
+            };
+            // Validated as at install: hardware that cannot honour
+            // the unit refuses the write, never a silent downgrade.
+            narf_scheduler::set_quantum_unit(unit).map_err(|_| FsError::InvalidData)
+        }),
     },
     SchedKnob {
         name: "steal_strategy",
@@ -249,7 +273,7 @@ static SCHED_KNOBS: &[SchedKnob] = &[
                     if !s.is_empty() {
                         s.push(' ');
                     }
-                    if class == narf_scheduler::SchedClass::default() {
+                    if class == narf_scheduler::tunables::default_class() {
                         s.push('[');
                         s.push_str(class.as_str());
                         s.push(']');
@@ -263,7 +287,21 @@ static SCHED_KNOBS: &[SchedKnob] = &[
                 String::from("(none)\n")
             }
         },
-        write: None,
+        write: Some(|buf| {
+            let class = match trim_ascii(buf) {
+                b"interactive" => narf_scheduler::SchedClass::Interactive,
+                b"default" => narf_scheduler::SchedClass::Default,
+                b"batch" => narf_scheduler::SchedClass::Batch,
+                b"idle" => narf_scheduler::SchedClass::Idle,
+                // `realtime` included: admission-only, never a default.
+                _ => return Err(FsError::InvalidData),
+            };
+            if narf_scheduler::tunables::set_default_class(class) {
+                Ok(())
+            } else {
+                Err(FsError::InvalidData)
+            }
+        }),
     },
     SchedKnob {
         name: "features",
@@ -278,7 +316,7 @@ static SCHED_KNOBS: &[SchedKnob] = &[
     SchedKnob {
         name: "tunable_scaling",
         read: sched_linux::tunable_scaling_read,
-        write: None,
+        write: Some(sched_linux::tunable_scaling_write),
     },
     SchedKnob {
         name: "migration_cost_ns",

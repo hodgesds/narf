@@ -159,10 +159,10 @@ pub(crate) use policy::policy_wants_tick;
 pub use policy::{
     active_quantum_unit, cpu_state, current_scheduler_is_class, current_scheduler_name,
     current_scheduler_quantum_unit, install_builtin_policy, install_scheduler, set_default_policy,
-    ClassScheduler, CpuIdleMeta, CpuLoad, CpuSchedContext, CpuState, CpuStateChange, CurrentTask,
-    DispatchReason, FifoScheduler, FreqHint, PriorityScheduler, QuantumUnit, RunQueue, SchedPolicy,
-    SchedRow, Scheduler, SchedulerError, TaskDequeueReason, TaskEnqueueReason, TaskHandle,
-    TaskMeta, TaskQueueEvent, TaskRuntime, WakeReason,
+    set_quantum_unit, ClassScheduler, CpuIdleMeta, CpuLoad, CpuSchedContext, CpuState,
+    CpuStateChange, CurrentTask, DispatchReason, FifoScheduler, FreqHint, PriorityScheduler,
+    QuantumUnit, RunQueue, SchedPolicy, SchedRow, Scheduler, SchedulerError, TaskDequeueReason,
+    TaskEnqueueReason, TaskHandle, TaskMeta, TaskQueueEvent, TaskRuntime, WakeReason,
 };
 pub use priority::{Priority, SchedClass, SmtSharePolicy, WorkKind};
 pub use stackful::{preempt_count, preempt_disable, PreemptGuard};
@@ -6429,9 +6429,12 @@ where
     );
     // A class label is policy metadata, not authority. The infallible legacy
     // spawn surface cannot prove admission, so an RT request through it is
-    // safely demoted. `spawn_realtime*` is the sole admission path.
-    if spec.class == SchedClass::Realtime {
-        spec.class = SchedClass::Default;
+    // safely demoted. `spawn_realtime*` is the sole admission path. An
+    // unspecified (`Default`) spawn gets the `sched/classes` default class.
+    match spec.class {
+        SchedClass::Realtime => spec.class = SchedClass::Default,
+        SchedClass::Default => spec.class = tunables::default_class(),
+        _ => {}
     }
     spec.affinity = normalize_spawn_affinity(spec.affinity);
     let id = TaskId(NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed));
@@ -6730,8 +6733,12 @@ where
         "scheduler: invalid periodic resource budget"
     );
     spec.work_kind = WorkKind::UserThread;
-    if spec.class == SchedClass::Realtime {
-        spec.class = SchedClass::Default;
+    // As in `spawn_with_spec_in_domain`: RT demotes (admission-only),
+    // unspecified gets the `sched/classes` default class.
+    match spec.class {
+        SchedClass::Realtime => spec.class = SchedClass::Default,
+        SchedClass::Default => spec.class = tunables::default_class(),
+        _ => {}
     }
     spec.affinity = normalize_spawn_affinity(spec.affinity);
     // Run user tasks on their OWN kernel stack via the stackful
