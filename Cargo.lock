@@ -2706,6 +2706,7 @@ dependencies = [
  "narf-drivers-usb-ch341",
  "narf-drivers-usb-cp210x",
  "narf-drivers-usb-ftdi",
+ "narf-drivers-usb-pl2303",
  "narf-drivers-usb-storage",
  "narf-drivers-video",
  "narf-filesystem",
@@ -2741,6 +2742,13 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-usb-ftdi"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+]
+
+[[package]]
+name = "narf-drivers-usb-pl2303"
 version = "7.0.0"
 dependencies = [
  "narf-driver-macros",

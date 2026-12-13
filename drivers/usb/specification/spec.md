@@ -893,6 +893,14 @@ also consult upstream Linux GPL sources.
   values. The module runs the built-in `open_plan` sequence (IFC_ENABLE,
   SET_BAUDRATE 115200, SET_LINE_CTL 8N1, SET_MHS DTR+RTS) on the first
   vendor interface.
+- Feature `pl2303-module-only`: the serial cascade skips the PL2303 family
+  so Prolific parts reach a loadable `pl2303` module's match
+  (`narf-drivers-usb-pl2303`, serial family 2). The PL2303 wire codec
+  (`serial::pl2303`'s request codes, register 0x0404, baud and line-coding
+  encoders, SETUP builders) is re-exported from that crate, and the
+  module replays the built-in open sequence (`serial::port::init_prefix` +
+  `configure_plan` at `LineSettings::default`), so both builds program
+  identical values.
 - Disconnect lifecycle: the supervisor polls connection state each cycle.
   A claimed root port (or bound hub downstream port) that leaves the
   connected set is detached via `attach::detach_slot`: class bindings are
