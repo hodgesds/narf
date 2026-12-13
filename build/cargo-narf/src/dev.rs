@@ -1584,6 +1584,18 @@ pub(crate) struct BuildArgs {
     /// inline shadow check and panics IN the corruptor's frame. x86_64 only.
     #[arg(long, default_value_t = false)]
     kasan: bool,
+
+    /// Build the native profile: maximum optimization for THIS
+    /// machine's CPU (`-C target-cpu=native` behind the kernel
+    /// SIMD guard, plus `[profile.native]` — opt-level 3,
+    /// codegen-units 1; LTO stays off, see Cargo.toml). The
+    /// artifact is not reproducible and may not run on older
+    /// CPUs; release builds never default to it. The target
+    /// `--arch` must match the build host's architecture.
+    /// Conflicts with `--debug` and `--kasan`. Expect much
+    /// longer builds (single codegen unit per crate).
+    #[arg(long, default_value_t = false)]
+    native: bool,
 }
 
 #[derive(Parser, Clone)]
@@ -6157,6 +6169,132 @@ fn kernel_rustflags(root: &Path, arch: Arch) -> Vec<String> {
     f
 }
 
+/// Extra rustflags for `--native`: tune for the build host's CPU
+/// with every optimization that is safe in kernel context.
+///
+/// `-C target-cpu=native` alone is NOT safe here. The x86_64
+/// kernel target is soft-float with SSE/AVX disabled
+/// (`x86_64-unknown-none` target spec), and a native CPU would
+/// re-enable them: the compiler could then auto-vectorize general
+/// kernel code with AVX/AVX-512, clobbering userspace FPU state
+/// on paths that never save it (the kernel SIMD guard does not
+/// exist yet; the soft crypto cfgs in `kernel_rustflags` pin
+/// those crates for the same reason). So native keeps the CPU's
+/// scheduling model, tuning, and integer instruction selection
+/// (BMI/BMI2, LZCNT, POPCNT, MOVBE, ERMS string ops, …) and
+/// explicitly re-disables FP/SIMD codegen. Verified by probe:
+/// a copy/sum fixture compiled with these flags on the pinned
+/// nightly emits zero xmm/ymm/zmm instructions.
+///
+/// aarch64 keeps the baseline NEON/FP the target already allows
+/// (and the `+lse` from `kernel_rustflags` — native on a
+/// Cortex-A72 host still produces an LSE-requiring image, exactly
+/// like a plain build; native does not fix the Pi baseline), and
+/// disables SVE/SVE2, whose register state the kernel does not
+/// save/restore.
+///
+/// `-O3` to the linker (rust-lld) optimizes section layout/
+/// relaxation; `--gc-sections` is already in the base flags.
+/// ICF is deliberately not enabled: folding identical functions
+/// can break function-pointer identity assumptions.
+fn native_rustflags(arch: Arch) -> Vec<String> {
+    let mut f: Vec<String> = ["-C", "target-cpu=native", "-C", "link-arg=-O3"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    match arch {
+        Arch::X86_64 => f.extend([
+            "-C".into(),
+            "target-feature=+soft-float,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-avx512f,-avx512bw,-avx512cd,-avx512dq,-avx512vl,-fma,-f16c"
+                .into(),
+        ]),
+        Arch::Aarch64 => f.extend(["-C".into(), "target-feature=-sve,-sve2".into()]),
+    }
+    f
+}
+
+/// `--native` is only meaningful when the target arch is the
+/// build host's arch: `target-cpu=native` describes the host
+/// CPU, so cross-building with it would tune for the wrong
+/// machine (or fail in rustc). Pure over its inputs so the
+/// rejection is fixture-testable.
+fn validate_native(args: &BuildArgs, host_arch: &str) -> Result<()> {
+    if !args.native {
+        return Ok(());
+    }
+    if args.debug {
+        bail!("--native selects the optimized native profile and conflicts with --debug");
+    }
+    if args.kasan {
+        bail!(
+            "--native conflicts with --kasan (sanitizer instrumentation is not a \
+             native-optimized build)"
+        );
+    }
+    let target_arch = match args.arch {
+        Arch::X86_64 => "x86_64",
+        Arch::Aarch64 => "aarch64",
+    };
+    if host_arch != target_arch {
+        bail!(
+            "--native tunes for the build host CPU ({host_arch}) but --arch is {target_arch}; \
+             build on a {target_arch} host or drop --native"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod native_profile_tests {
+    use super::*;
+
+    fn native_args(arch: Arch) -> BuildArgs {
+        // BuildArgs has no Default; parse through clap like the CLI.
+        let mut args = BuildArgs::parse_from(["cargo-narf", "--native"]);
+        args.arch = arch;
+        args
+    }
+
+    #[test]
+    fn x86_native_keeps_simd_guard() {
+        let flags = native_rustflags(Arch::X86_64).join(" ");
+        assert!(flags.contains("target-cpu=native"));
+        // The soft-float/SIMD guard is the whole point: native
+        // must never re-enable FP/SIMD codegen in the kernel.
+        for guard in ["+soft-float", "-sse2", "-avx", "-avx2", "-avx512f", "-fma"] {
+            assert!(flags.contains(guard), "missing {guard}: {flags}");
+        }
+    }
+
+    #[test]
+    fn aarch64_native_disables_sve_only() {
+        let flags = native_rustflags(Arch::Aarch64).join(" ");
+        assert!(flags.contains("target-cpu=native"));
+        assert!(flags.contains("-sve"));
+        assert!(flags.contains("-sve2"));
+        // Baseline NEON/FP and +lse stay as the base flags set them.
+        assert!(!flags.contains("-neon"));
+        assert!(!flags.contains("-lse"));
+    }
+
+    #[test]
+    fn native_rejects_cross_arch_debug_and_kasan() {
+        assert!(validate_native(&native_args(Arch::X86_64), "x86_64").is_ok());
+        assert!(validate_native(&native_args(Arch::Aarch64), "aarch64").is_ok());
+        assert!(validate_native(&native_args(Arch::Aarch64), "x86_64").is_err());
+        assert!(validate_native(&native_args(Arch::X86_64), "aarch64").is_err());
+        let mut args = native_args(Arch::X86_64);
+        args.debug = true;
+        assert!(validate_native(&args, "x86_64").is_err());
+        let mut args = native_args(Arch::X86_64);
+        args.kasan = true;
+        assert!(validate_native(&args, "x86_64").is_err());
+        // Non-native builds are never rejected here.
+        let plain = BuildArgs::parse_from(["cargo-narf", "--debug"]);
+        assert!(validate_native(&plain, "aarch64").is_ok());
+    }
+}
+
 /// Manifest path of one config `"m"` module crate (design §5.6),
 /// relative to the workspace root. The translator
 /// (`configs::MODULE_CRATES`) is the only `"m"` authority — this
@@ -6457,6 +6595,13 @@ mod config_module_tests {
 }
 
 fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
+    validate_native(args, std::env::consts::ARCH)?;
+    if args.native {
+        println!(
+            "cargo narf: native profile — tuned for this host CPU, not reproducible, \
+             may not run on older CPUs; expect a long build (codegen-units=1)"
+        );
+    }
     let plan = composition_plan(args, root)?;
     let overlay = composition::prepare_overlay(root, &plan)?;
     let trusted_keys = composition::prepare_trusted_keys(root, &plan)?;
@@ -6523,12 +6668,15 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
         // `rustflags` arrays across every config file it finds walking up from
         // the cwd, so a worktree nested under the main checkout would double
         // `-Tbuild/linker/<arch>.ld` and fail the link. See `kernel_rustflags`.
-        cmd.env(
-            "CARGO_ENCODED_RUSTFLAGS",
-            kernel_rustflags(root, args.arch).join("\u{1f}"),
-        );
+        let mut flags = kernel_rustflags(root, args.arch);
+        if args.native {
+            flags.extend(native_rustflags(args.arch));
+        }
+        cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"));
     }
-    if !args.debug {
+    if args.native {
+        cmd.arg("--profile").arg("native");
+    } else if !args.debug {
         cmd.arg("--release");
     }
     let mut features = if args.kasan {
@@ -6584,7 +6732,13 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
         bail!("cargo build failed with status {status}");
     }
 
-    let profile = if args.debug { "debug" } else { "release" };
+    let profile = if args.native {
+        "native"
+    } else if args.debug {
+        "debug"
+    } else {
+        "release"
+    };
     let out = root.join("target").join(args.arch.triple()).join(profile);
 
     // KASLR: fill the relocation table reserved by the linker script.
