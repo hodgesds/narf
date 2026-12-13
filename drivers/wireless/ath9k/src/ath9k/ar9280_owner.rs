@@ -187,7 +187,19 @@ pub(super) fn probe(
         ));
     }
     let mmio = narf_drivers_wireless_ath_core::qualcomm_pci::map_bar_control(&device, &cap, 0)?;
-    bring_up(device, cap, mmio)
+    let result = bring_up(device, cap, mmio);
+    if result.is_ok() {
+        // PCI bus PM behind the synchronous chip suspend (no WoW here).
+        narf_power::pci_pm::register_sync_pci_pm(
+            "ath9k-ar9280",
+            cap,
+            device,
+            pm_suspend,
+            pm_resume,
+            alloc::sync::Arc::new(|| false),
+        );
+    }
+    result
 }
 
 /// Everything after the bus binding reserved the address, parked the
@@ -604,6 +616,8 @@ async fn supervise(owner: Shared) {
 /// `ath_pci_remove`: withdraw, stop and reclaim DMA, then release the
 /// singleton address; an unproven stop keeps it reserved.
 pub(super) fn remove(device: BusDevice, _cap: Cap<BusDeviceCap, Write>) {
+    #[cfg(feature = "builtin")]
+    narf_power::device_pm::unregister_device_pm("ath9k-ar9280");
     let Some(owner) = OWNER.lock().clone() else {
         return;
     };

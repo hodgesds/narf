@@ -948,6 +948,8 @@ fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
 /// the interface, stop and reclaim DMA, and only then release the singleton
 /// address so a later probe can bind. An unproven stop keeps it reserved.
 fn remove(device: BusDevice, _cap: Cap<BusDeviceCap, Write>) {
+    #[cfg(feature = "builtin")]
+    narf_power::device_pm::unregister_device_pm("ath9k");
     let owner = { CONTROLLER.lock().clone() };
     let Some(owner) = owner else {
         return;
@@ -1013,7 +1015,19 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         ));
     }
     let mmio = narf_drivers_wireless_ath_core::qualcomm_pci::map_bar_control(&device, &cap, 0)?;
-    bring_up(device, cap, mmio)
+    let result = bring_up(device, cap, mmio);
+    if result.is_ok() {
+        // PCI bus PM behind the synchronous chip suspend (no WoW here).
+        narf_power::pci_pm::register_sync_pci_pm(
+            "ath9k",
+            cap,
+            device,
+            pm_suspend,
+            pm_resume,
+            alloc::sync::Arc::new(|| false),
+        );
+    }
+    result
 }
 
 /// Everything after the bus binding reserved the address, parked the
@@ -1188,37 +1202,8 @@ pub fn register() {
         });
         narf_bus::register_pci_remove(name, ar5008_owner::remove);
     }
-    narf_power::device_pm::register_device_pm("ath9k", pm_suspend, pm_resume);
-    narf_power::device_pm::register_device_pm(
-        "ath9k-ar9287",
-        ar9287_owner::pm_suspend,
-        ar9287_owner::pm_resume,
-    );
-    narf_power::device_pm::register_device_pm(
-        "ath9k-ar9280",
-        ar9280_owner::pm_suspend,
-        ar9280_owner::pm_resume,
-    );
-    // The AR9300 owner carries the family's only WoW subsystem
-    // (AR9462): freeze/poweroff refuse it and suspend cold, thaw and
-    // restore resume as usual. The other owners have no WoW to arm,
-    // so their freeze = suspend default is already cold.
-    narf_power::device_pm::register_device_pm_hibernation(
-        "ath9k-ar9300",
-        ar9300_owner::pm_suspend,
-        ar9300_owner::pm_resume,
-        narf_power::device_pm::HibernationFns {
-            freeze: ar9300_owner::pm_freeze,
-            thaw: ar9300_owner::pm_resume,
-            poweroff: ar9300_owner::pm_freeze,
-            restore: ar9300_owner::pm_resume,
-        },
-    );
-    narf_power::device_pm::register_device_pm(
-        "ath9k-ar5008",
-        ar5008_owner::pm_suspend,
-        ar5008_owner::pm_resume,
-    );
+    // System PM registers per bound function at probe, behind the PCI
+    // bus PM layer (`register_sync_pci_pm` in each owner's probe).
 }
 
 /// `narf_module_init`: install the kernel DRBG as the protocol code's

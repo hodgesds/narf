@@ -70,7 +70,7 @@ use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::device_pm::{DevicePmError, DevicePmOps};
+use crate::device_pm::{DevicePmError, DevicePmOps, HibernationFns, PmFn};
 
 /// `-EIO`, `-ENODEV`, `-EINVAL`.
 const EIO: i32 = 5;
@@ -901,6 +901,16 @@ impl PciDevPm {
         self.d3cold_allowed.store(allowed, Ordering::Release);
     }
 
+    /// Wake can be signalled from D3cold: the function asserts PME from
+    /// D3cold (`pme_support` bit4) and the platform companion carries a
+    /// valid wake route (`adev->wakeup.flags.valid`, `_PRW`/`_DSW`), so
+    /// arming wake and then removing main power still wakes the system.
+    /// Either half missing means D3cold would swallow the wake event.
+    pub fn wake_from_d3cold_supported(&self) -> bool {
+        self.pci_pme_capable(PciState::D3Cold)
+            && self.platform.as_ref().is_some_and(|p| p.wakeup_valid())
+    }
+
     /// `platform_pci_set_wakeup`.
     fn platform_pci_set_wakeup(&self, enable: bool) -> i32 {
         self.platform.as_ref().map_or(0, |p| p.set_wakeup(enable))
@@ -1236,6 +1246,11 @@ impl PciDevPm {
 pub struct PciSystemPm {
     pci: Arc<PciDevPm>,
     driver: Arc<dyn DevicePmOps>,
+    /// The driver prepared in the async phase ([`AsyncPreparedPm`]) and
+    /// may have left the function in a low-power state of its own; the
+    /// bus layer still owns PME/_DSW and the target D-state, so the
+    /// Linux "state not saved" skip does not apply.
+    async_prepared: bool,
 }
 
 impl fmt::Debug for PciSystemPm {
@@ -1248,7 +1263,18 @@ impl fmt::Debug for PciSystemPm {
 
 impl PciSystemPm {
     pub fn new(pci: Arc<PciDevPm>, driver: Arc<dyn DevicePmOps>) -> Self {
-        Self { pci, driver }
+        Self {
+            pci,
+            driver,
+            async_prepared: false,
+        }
+    }
+    pub fn new_async_prepared(pci: Arc<PciDevPm>, driver: Arc<dyn DevicePmOps>) -> Self {
+        Self {
+            pci,
+            driver,
+            async_prepared: true,
+        }
     }
     pub fn pci(&self) -> &Arc<PciDevPm> {
         &self.pci
@@ -1258,7 +1284,8 @@ impl PciSystemPm {
     /// function in a low-power state of its own choosing: Linux warns ("State
     /// of device not saved") and skips the bus layer (`goto Fixup`).
     fn driver_left_low_power(&self) -> bool {
-        !self.pci.state_saved()
+        !self.async_prepared
+            && !self.pci.state_saved()
             && !matches!(self.pci.current_state(), PciState::D0 | PciState::Unknown)
     }
 }
@@ -1284,7 +1311,7 @@ impl DevicePmOps for PciSystemPm {
     }
     /// `device_may_wakeup(&dev->dev)`.
     fn may_wakeup(&self) -> bool {
-        self.pci.device_may_wakeup()
+        self.pci.device_may_wakeup() || self.driver.may_wakeup()
     }
     /// `pci_pm_suspend`: `skip_bus_pm` cleared, `state_saved` cleared (the
     /// device is runtime-resumed first in Linux), then the driver's
@@ -1409,6 +1436,184 @@ impl DevicePmOps for PciSystemPm {
         pci.pci_pm_default_resume();
         self.driver.restore()
     }
+}
+
+/// Driver callbacks for a function whose firmware quiesce already ran in
+/// the asynchronous system-PM phase ([`crate::system_pm::AsyncSystemPm`]:
+/// prepare before the interrupt-gated fan-out, resume after it), or, for
+/// the synchronous form, in the fan-out itself. The shim never re-stops
+/// firmware: `.suspend` only reconciles wake ownership with the WoW state
+/// the async phase left behind, so the noirq bus layer
+/// (`pci_pm_suspend_noirq_common` -> `pci_prepare_to_sleep`) arms PME and
+/// the platform wake route (`_DSW`/GPE) exactly when WoW is armed, and
+/// enters the target D-state either way. `.resume` runs after
+/// `pci_pm_resume_noirq` restored D0 and config, before the async resume.
+///
+/// D3cold policy (Daniel, 2026-12-13): a WoW-armed function may enter
+/// D3cold where wake from D3cold is supported
+/// ([`PciDevPm::wake_from_d3cold_supported`]: PME from D3cold plus a
+/// valid ACPI `_DSW` wake route); where it is not, the transition is
+/// capped at D3hot (`d3cold_allowed` off) so WoW is never armed into a
+/// state that cannot wake. A cold suspend keeps the platform default.
+pub struct AsyncPreparedPm {
+    cap: Cap<BusDeviceCap, Write>,
+    device: BusDevice,
+    pci: Arc<PciDevPm>,
+    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
+    sync: Option<(PmFn, PmFn, Option<HibernationFns>)>,
+    /// This shim attached the wakeup source (a driver that already ran
+    /// `device_set_wakeup_enable` itself, iwlwifi's `.set_wakeup`, keeps
+    /// ownership and the shim must not clear it on resume).
+    wake_owned: AtomicBool,
+}
+
+impl fmt::Debug for AsyncPreparedPm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncPreparedPm")
+            .field("device", &self.device)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncPreparedPm {
+    fn suspend_inner(
+        &self,
+        wake: bool,
+        hibernation: Option<fn(&HibernationFns) -> PmFn>,
+    ) -> PmResult {
+        if let Some((suspend, _, hib)) = self.sync {
+            let f = match (hibernation, hib) {
+                (Some(pick), Some(h)) => pick(&h),
+                _ => suspend,
+            };
+            f()?;
+        }
+        let wow = wake && (self.wow_armed)();
+        self.pci
+            .set_d3cold_allowed(!wow || self.pci.wake_from_d3cold_supported());
+        // The async phase may already have entered D3hot itself (mt76 /
+        // rtw WoW); refresh `current_state` from PMCSR so the noirq
+        // `pci_prepare_to_sleep` arms PME/_DSW without re-entering D3.
+        self.pci.pci_update_current_state(PciState::Unknown);
+        let owned = wow
+            && !narf_bus::wakeup::device_may_wakeup(&self.device)
+            && narf_bus::wakeup::device_set_wakeup_enable(&self.cap, &self.device, true).is_ok();
+        self.wake_owned.store(owned, Ordering::Release);
+        Ok(())
+    }
+    fn resume_inner(&self, hibernation: Option<fn(&HibernationFns) -> PmFn>) -> PmResult {
+        let result = match self.sync {
+            Some((_, resume, hib)) => match (hibernation, hib) {
+                (Some(pick), Some(h)) => pick(&h)(),
+                _ => resume(),
+            },
+            None => Ok(()),
+        };
+        if self.wake_owned.swap(false, Ordering::AcqRel) {
+            let _ = narf_bus::wakeup::device_set_wakeup_enable(&self.cap, &self.device, false);
+        }
+        result
+    }
+}
+
+impl DevicePmOps for AsyncPreparedPm {
+    fn may_wakeup(&self) -> bool {
+        (self.wow_armed)()
+    }
+    fn suspend(&self) -> PmResult {
+        self.suspend_inner(true, None)
+    }
+    fn resume(&self) -> PmResult {
+        self.resume_inner(None)
+    }
+    /// Freeze never arms WoW (Linux hibernation freeze): quiesce only,
+    /// through the driver's freeze callback where it registered one
+    /// ([`register_sync_pci_pm_hibernation`]).
+    fn freeze(&self) -> PmResult {
+        self.suspend_inner(false, Some(|h| h.freeze))
+    }
+    fn thaw(&self) -> PmResult {
+        self.resume_inner(Some(|h| h.thaw))
+    }
+    fn poweroff(&self) -> PmResult {
+        self.suspend_inner(true, Some(|h| h.poweroff))
+    }
+    fn restore(&self) -> PmResult {
+        self.resume_inner(Some(|h| h.restore))
+    }
+}
+
+/// Register the PCI bus PM layer for a wifi function whose firmware
+/// suspend/resume runs in the async phase. `wow_armed` is read in the
+/// synchronous fan-out, after async prepare completed, so it reports the
+/// state firmware was actually left in. Withdraw with
+/// [`crate::device_pm::unregister_device_pm`].
+pub fn register_async_prepared_pci_pm(
+    name: &str,
+    cap: Cap<BusDeviceCap, Write>,
+    device: BusDevice,
+    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Arc<PciSystemPm> {
+    register_prepared_pci_pm(name, cap, device, wow_armed, None)
+}
+
+/// [`register_async_prepared_pci_pm`] for a driver whose quiesce is itself
+/// synchronous (ath9k): `suspend` runs first inside the fan-out, then wake
+/// ownership is reconciled from `wow_armed`; `resume` runs after the noirq
+/// D0/config restore.
+pub fn register_sync_pci_pm(
+    name: &str,
+    cap: Cap<BusDeviceCap, Write>,
+    device: BusDevice,
+    suspend: PmFn,
+    resume: PmFn,
+    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Arc<PciSystemPm> {
+    register_prepared_pci_pm(name, cap, device, wow_armed, Some((suspend, resume, None)))
+}
+
+/// [`register_sync_pci_pm`] with the driver's own hibernation callbacks
+/// ([`crate::device_pm::register_device_pm_hibernation`]): freeze and
+/// poweroff run `hibernation.freeze` / `.poweroff` instead of `suspend`
+/// (a driver whose freeze must refuse WoW and suspend cold), thaw and
+/// restore run `.thaw` / `.restore` instead of `resume`.
+pub fn register_sync_pci_pm_hibernation(
+    name: &str,
+    cap: Cap<BusDeviceCap, Write>,
+    device: BusDevice,
+    suspend: PmFn,
+    resume: PmFn,
+    hibernation: HibernationFns,
+    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Arc<PciSystemPm> {
+    register_prepared_pci_pm(
+        name,
+        cap,
+        device,
+        wow_armed,
+        Some((suspend, resume, Some(hibernation))),
+    )
+}
+
+fn register_prepared_pci_pm(
+    name: &str,
+    cap: Cap<BusDeviceCap, Write>,
+    device: BusDevice,
+    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
+    sync: Option<(PmFn, PmFn, Option<HibernationFns>)>,
+) -> Arc<PciSystemPm> {
+    let pci = PciDevPm::new(cap, device);
+    let shim = Arc::new(AsyncPreparedPm {
+        cap,
+        device,
+        pci: pci.clone(),
+        wow_armed,
+        sync,
+        wake_owned: AtomicBool::new(false),
+    });
+    let layer = Arc::new(PciSystemPm::new_async_prepared(pci, shim));
+    crate::device_pm::register_device_pm_ops(name, layer.clone());
+    layer
 }
 
 /// `pci_driver.driver.pm`: register `driver`'s callbacks behind the PCI

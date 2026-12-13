@@ -491,7 +491,38 @@ pub(super) fn probe(
         ));
     }
     let mmio = narf_drivers_wireless_ath_core::qualcomm_pci::map_bar_control(&device, &cap, 0)?;
-    bring_up(device, cap, mmio)
+    let result = bring_up(device, cap, mmio);
+    if result.is_ok() {
+        // PCI bus PM behind the synchronous chip suspend; PME/_DSW arm
+        // only when the AR9462 WoW branch actually armed (`wow_sleeping`).
+        // The AR9300 owner carries the family's only WoW subsystem
+        // (AR9462): freeze/poweroff refuse it and suspend cold, thaw and
+        // restore resume as usual.
+        narf_power::pci_pm::register_sync_pci_pm_hibernation(
+            "ath9k-ar9300",
+            cap,
+            device,
+            pm_suspend,
+            pm_resume,
+            narf_power::device_pm::HibernationFns {
+                freeze: pm_freeze,
+                thaw: pm_resume,
+                poweroff: pm_freeze,
+                restore: pm_resume,
+            },
+            alloc::sync::Arc::new(wow_sleeping),
+        );
+    }
+    result
+}
+
+/// `ATH_OP_WOW_ENABLED` of the bound owner, for the PCI bus PM shim.
+#[cfg(feature = "builtin")]
+fn wow_sleeping() -> bool {
+    OWNER
+        .lock()
+        .clone()
+        .is_some_and(|owner| owner.try_lock().is_some_and(|o| o.wow_sleeping))
 }
 
 /// Everything after the bus binding reserved the address, parked the
@@ -1575,6 +1606,8 @@ async fn supervise(owner: Shared) {
 /// `ath_pci_remove`: withdraw, stop and reclaim DMA, then release the
 /// singleton address; an unproven stop keeps it reserved.
 pub(super) fn remove(device: BusDevice, _cap: Cap<BusDeviceCap, Write>) {
+    #[cfg(feature = "builtin")]
+    narf_power::device_pm::unregister_device_pm("ath9k-ar9300");
     let Some(owner) = OWNER.lock().clone() else {
         return;
     };

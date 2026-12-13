@@ -1416,6 +1416,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         });
     }
     *CONTROLLER.lock() = Some(dev);
+    // PCI bus PM: firmware/MHI suspend already ran in the async phase;
+    // the shim arms PME/_DSW only for a WoW-armed radio, and the function
+    // finally leaves D0 on a cold suspend.
+    narf_power::pci_pm::register_async_prepared_pci_pm(
+        "ath11k-pci-pm",
+        cap,
+        device,
+        alloc::sync::Arc::new(super::iface::wow_armed_any),
+    );
     narf_power::system::register_shutdown_hook("ath11k", shutdown_hook);
     match start {
         Some(s) => spawn_mhi_task(s),

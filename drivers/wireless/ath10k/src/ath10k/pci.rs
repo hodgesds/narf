@@ -1161,6 +1161,14 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         domain: narf_drivers::BoundKind::Net.default_domain(),
     });
 
+    // PCI bus PM: firmware suspend/resume already ran in the async
+    // phase; the shim arms PME/_DSW only for a WoW-armed generation.
+    narf_power::pci_pm::register_async_prepared_pci_pm(
+        "ath10k-pci-pm",
+        cap,
+        device,
+        alloc::sync::Arc::new(|| WOW.lock().is_some()),
+    );
     crate::ath10k::platform::spawn(boot_task(device, cap, mmio, hw_rev, revision));
 
     Ok(())

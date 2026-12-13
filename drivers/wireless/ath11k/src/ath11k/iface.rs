@@ -4315,6 +4315,15 @@ impl Ath11kNetdev<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw> {
 /// `rdev_suspend(rdev, NULL)`: the system still suspends, without WoWLAN.
 /// Nothing to arm (`Ok(false)`) is the same cold path. The arming path has
 /// already undone what it programmed before returning an error.
+/// Whether async prepare left any radio WoW-armed (MHI M3), for the PCI
+/// bus PM shim's PME/_DSW gating.
+pub fn wow_armed_any() -> bool {
+    ACTIVE
+        .lock()
+        .iter()
+        .any(|dev| *dev.system_pm.lock() == SystemPmMode::Wowlan)
+}
+
 pub(super) fn wowlan_suspend_falls_back(armed: Result<bool, i32>) -> bool {
     !matches!(armed, Ok(true))
 }
