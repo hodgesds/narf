@@ -1,0 +1,2135 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! KVM_RUN wiring: vendor backend behind [`VcpuBackend`]
+//! (tracker #3436, KVM wiring lane 2).
+//!
+//! What is wired here, against what has merged:
+//!
+//! - **SVM live path** ([`SvmRunBackend`]): memslot registry
+//!   → NPT leaves synced before every entry
+//!   ([`VmSlat::sync`] over `kvm_backend::apply_memslot`,
+//!   pin authority injected, frame/TCB HPAs refused),
+//!   regs/sregs/MSRs synced into the VMCB, pending
+//!   IO/MMIO/hypercall completions consumed from the run
+//!   page, interrupt injection / interrupt-window arming,
+//!   `VMRUN` via `svm::Vcpu::run_once`, exit dispatch via
+//!   `svm::dispatch_exit_with` (multi-slot NPF
+//!   classification), and exit translation into the
+//!   `kvm_run` image ([`crate::vcpu::Exit`]).
+//! - **VMX**: execution is #3545 (open, not on main), so the
+//!   VMX backend is an honest refusal
+//!   ([`VmxRunBackendUnavailable`], `ENOSYS`) plus the exit
+//!   translation written against #3545's `ExitKind` shape
+//!   ([`VmxExitShape`] / [`translate_vmx_exit`]) and the
+//!   EPT half of memslot sync ([`VmSlat`] over `EptCodec`,
+//!   fixture-validated). When #3545 merges, the shape enum
+//!   is replaced by its `ExitKind` and the refusal by a
+//!   `Vcpu::run_once` loop mirroring the SVM one; no ABI
+//!   surface changes.
+//! - **MMIO**: an NPF outside every memslot is decoded from
+//!   the VMCB decode-assist instruction bytes
+//!   ([`decode_mmio_insn`], the common `MOV` forms) into a
+//!   Linux `KVM_EXIT_MMIO` with length and write data; the
+//!   VMM's read data is written back to the destination
+//!   register on the next entry. Anything the decoder does
+//!   not cover (string IO, locked/complex MMIO, no decode
+//!   assists) is `KVM_EXIT_INTERNAL_ERROR` /
+//!   `KVM_INTERNAL_ERROR_EMULATION` — Linux's answer for an
+//!   emulation failure — and faults the vCPU until reset,
+//!   never a fabricated MMIO exit with invented length/data.
+//!
+//! Honest seams that remain outside this module: the
+//! chardev bridge that constructs one backend per VM,
+//! allocates/pins the VMCB/IOPM/MSRPM/HSAVE/SLAT pages,
+//! enables SVM on the CPU, and supplies the memory
+//! manager's pin authority (until then the bridge passes
+//! `NoPinAuthority` and memslot sync refuses every slot —
+//! no guest runs on unpinned memory); per-CPU enablement
+//! and vCPU migration (the backend assumes SVM stays
+//! enabled on the calling CPU and the thread does not
+//! migrate mid-run); multi-vCPU VMs (this backend is one vCPU with its own
+//! SLAT root; sharing a root across vCPUs, and the
+//! shootdowns memslot changes then need, are SMP work);
+//! TSC scaling (a stored `KVM_SET_TSC_KHZ` is refused at
+//! `KVM_RUN` rather than silently unscaled; the offset is
+//! applied); XSAVE areas (caller-supplied, as in
+//! `svm::XsaveAreas`).
+//!
+//! Hardware untested: no guest has run through this wiring
+//! on silicon or nested. The fixtures validate translation,
+//! state sync, memslot sync and completion logic; the live
+//! payload run needs the bridge plus SVM hardware/nesting
+//! and skips by [`svm_payload_skip_reason`] where SVM/NP is
+//! unavailable.
+
+use alloc::vec::Vec;
+
+use narf_arch::x86_64::kvm_backend::{
+    apply_memslot, remove_memslot, select_backend,
+    translate_svm_exit as backend_translate_svm_exit, BackendCaps, BackendError, BackendExit,
+    BackendPolicy, MapError, MemslotDesc, PinAuthority, PinError, PinPolicy,
+    SystemEvent as BackendSystemEvent, Vendor,
+};
+use narf_arch::x86_64::slat::{EptCodec, NptCodec, PagePool, SlatBuilder, SlatCodec, SlatError};
+use narf_arch::x86_64::svm::{
+    self, Dispatch, EventType, Exit as SvmExit, GuestConfig, NptRoot, SvmCaps, Vmcb, VmcbSeg,
+    XsaveAreas,
+};
+use narf_arch::x86_64::vmx::VmxCaps;
+
+use crate::abi::{get_u32, get_u64, put_u32, put_u64, Errno, KvmResult};
+use crate::irq::PendingIrq;
+use crate::memslot::{Memslot, MemslotRegistry};
+use crate::vcpu::{Exit, Regs, Sregs, SystemEvent, Vcpu, VcpuBackend, PIO_DATA_OFFSET};
+
+/// `KVM_INTERNAL_ERROR_EMULATION` (linux/kvm.h,
+/// probe-verified against the system UAPI headers).
+pub const KVM_INTERNAL_ERROR_EMULATION: u32 = 1;
+/// `KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON`.
+pub const KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON: u32 = 4;
+
+/// Bounded internal-exit loop per `KVM_RUN`: CPUID/MSR/CR8
+/// exits are handled inside dispatch and re-enter without
+/// returning to the VMM, but a guest spinning on them must
+/// not hold the host CPU forever. On exhaustion the run
+/// returns `KVM_EXIT_INTR` so the VMM/scheduler regains
+/// control (Linux bounds this with signals/preemption; the
+/// forced-exit flag is the equivalent here, checked by
+/// [`crate::vcpu::Vcpu::run_once`] before entry).
+pub const MAX_INTERNAL_EXITS: u32 = 1024;
+
+fn backend_error_errno(e: BackendError) -> Errno {
+    match e {
+        BackendError::NoBackend | BackendError::SlatUnsupported(_) => Errno::Enodev,
+        BackendError::FirmwareDisabled(_) => Errno::Eperm,
+        BackendError::Ambiguous
+        | BackendError::NestedUnsupported
+        | BackendError::MsrAllowAllUnsupported
+        | BackendError::RootMisaligned(_)
+        | BackendError::EptWbUnsupported => Errno::Einval,
+    }
+}
+
+/// Select the vendor backend for a VM from decoded caps,
+/// enforcing the default policy (nested off, MSR
+/// default-deny). The bridge calls this once per VM; the
+/// answer decides which backend object it constructs.
+pub fn select_vendor(svm: Option<&SvmCaps>, vmx: Option<&VmxCaps>) -> KvmResult<BackendCaps> {
+    BackendPolicy::DEFAULT
+        .validate()
+        .map_err(backend_error_errno)?;
+    select_backend(svm, vmx).map_err(backend_error_errno)
+}
+
+/// Why a live SVM payload run must skip on this CPU, or
+/// `None` if it may run. Pure over the caps snapshot so the
+/// fixture decision is testable without touching hardware
+/// (reading the caps themselves is CPL0 work for the
+/// bridge/kernel-test harness).
+pub fn svm_payload_skip_reason(caps: &SvmCaps) -> Option<&'static str> {
+    if !caps.supported {
+        Some("SVM not advertised")
+    } else if caps.disabled {
+        Some("SVM firmware-disabled (VM_CR.SVMDIS)")
+    } else if !caps.np {
+        Some("nested paging (NP) not advertised")
+    } else if caps.n_asids < 2 {
+        Some("no guest ASID available")
+    } else {
+        None
+    }
+}
+
+// ── Memslot → EPT/NPT live sync ─────────────────────────────
+
+fn map_error_errno(e: MapError) -> Errno {
+    match e {
+        MapError::Pin(PinError::NoAuthority) => Errno::Enosys,
+        MapError::Pin(PinError::FrameMemory(_)) | MapError::ForbiddenHpa(_) => Errno::Eperm,
+        MapError::Pin(PinError::NotMapped(_) | PinError::NotWritable(_)) => Errno::Efault,
+        MapError::Slat(SlatError::OutOfTables) => Errno::Enomem,
+        _ => Errno::Einval,
+    }
+}
+
+fn desc_from(slot: &Memslot) -> MemslotDesc {
+    MemslotDesc {
+        slot: slot.slot,
+        flags: slot.flags,
+        guest_phys_addr: slot.guest_phys_addr,
+        memory_size: slot.memory_size,
+        userspace_addr: slot.userspace_addr,
+    }
+}
+
+/// One VM's second-level tables plus the memslot set
+/// currently installed in them. Generic over the codec so
+/// the SVM (NPT) and VMX (EPT) paths share the sync logic;
+/// the cache byte is the vendor's (`BackendCaps::cache_byte`).
+///
+/// The pin authority is the memory manager's pin path when
+/// the bridge wires it; `NoPinAuthority` refuses every slot,
+/// so a VM with RAM cannot enter the guest until pinning is
+/// real. Note the registry's `PinValidator` token and this
+/// authority are two halves of one future pin path (the
+/// validator records the slot, the authority returns the
+/// HPAs the leaves point at); unifying them is bridge work,
+/// recorded here so nobody mistakes the double record for
+/// double pinning of record.
+pub struct VmSlat<C: SlatCodec, P: PagePool, A: PinAuthority> {
+    builder: SlatBuilder<C>,
+    pool: P,
+    authority: A,
+    forbidden_hpa: Vec<(u64, u64)>,
+    applied: Vec<MemslotDesc>,
+    scratch: Vec<u64>,
+    cache: u8,
+}
+
+impl<C: SlatCodec, P: PagePool, A: PinAuthority> core::fmt::Debug for VmSlat<C, P, A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VmSlat")
+            .field("applied_slots", &self.applied.len())
+            .field("cache", &self.cache)
+            .finish_non_exhaustive()
+    }
+}
+
+/// SVM/NPT instantiation.
+pub type SvmSlat<P, A> = VmSlat<NptCodec, P, A>;
+/// VMX/EPT instantiation (entry path lands with #3545).
+pub type VmxSlat<P, A> = VmSlat<EptCodec, P, A>;
+
+impl<C: SlatCodec, P: PagePool, A: PinAuthority> VmSlat<C, P, A> {
+    pub fn new(
+        mut pool: P,
+        authority: A,
+        cache: u8,
+        forbidden_hpa: Vec<(u64, u64)>,
+    ) -> Result<Self, SlatError> {
+        let builder = SlatBuilder::new(&mut pool)?;
+        Ok(Self {
+            builder,
+            pool,
+            authority,
+            forbidden_hpa,
+            applied: Vec::new(),
+            scratch: Vec::new(),
+            cache,
+        })
+    }
+
+    /// Physical address of the SLAT root table (the NPT
+    /// root for `VMCB.N_CR3`, or the EPT root the EPTP
+    /// encodes via `SlatRoot::encode`).
+    pub fn root_phys(&self) -> u64 {
+        self.builder.root_phys(&self.pool)
+    }
+
+    pub fn applied_len(&self) -> usize {
+        self.applied.len()
+    }
+
+    /// Software walk for fixtures/diagnostics (not a
+    /// hardware translation claim).
+    pub fn lookup(&self, gpa: u64) -> Option<(u64, narf_arch::x86_64::slat::Perms)> {
+        self.builder.lookup(&self.pool, gpa)
+    }
+
+    /// Diff the registry against the applied set and make
+    /// the tables match: removed/replaced slots are unmapped
+    /// (unmap → `tlb_flush` → unpin, the ordering
+    /// `remove_memslot` enforces), new slots are pinned,
+    /// HPA-validated and installed. Returns whether anything
+    /// changed (the caller then arms a TLB flush for the
+    /// next entry).
+    ///
+    /// Sound only while no vCPU of this VM is executing:
+    /// `apply_memslot`'s rollback and the deferred flush
+    /// both assume no guest can cache a leaf being changed.
+    /// On error the applied set still describes exactly what
+    /// is installed, so a later sync retries the remainder.
+    pub fn sync(
+        &mut self,
+        registry: &MemslotRegistry,
+        tlb_flush: &mut dyn FnMut(),
+    ) -> KvmResult<bool> {
+        let desired: Vec<MemslotDesc> = registry.iter().map(desc_from).collect();
+        let mut changed = false;
+        // Removals first: a replaced slot frees its GPA range
+        // before the new mapping installs over it.
+        let mut i = 0;
+        while i < self.applied.len() {
+            if desired.contains(&self.applied[i]) {
+                i += 1;
+                continue;
+            }
+            let desc = self.applied[i];
+            remove_memslot(
+                &mut self.builder,
+                &mut self.pool,
+                &desc,
+                &mut self.authority,
+                tlb_flush,
+            )
+            .map_err(map_error_errno)?;
+            self.applied.remove(i);
+            changed = true;
+        }
+        for desc in &desired {
+            if self.applied.contains(desc) {
+                continue;
+            }
+            let pages = (desc.memory_size / 4096) as usize;
+            if self.scratch.len() < pages {
+                self.scratch.resize(pages, 0);
+            }
+            let policy = PinPolicy {
+                forbidden_hpa: &self.forbidden_hpa,
+            };
+            apply_memslot(
+                &mut self.builder,
+                &mut self.pool,
+                desc,
+                &mut self.authority,
+                &policy,
+                &mut self.scratch,
+                self.cache,
+            )
+            .map_err(map_error_errno)?;
+            self.applied.push(*desc);
+            changed = true;
+        }
+        Ok(changed)
+    }
+}
+
+// ── Exit translation ────────────────────────────────────────
+
+fn internal_error(suberror: u32, data: &[u64]) -> Exit {
+    let mut words = [0u64; 16];
+    let n = data.len().min(16);
+    words[..n].copy_from_slice(&data[..n]);
+    Exit::InternalError {
+        suberror,
+        data: words,
+        ndata: n as u32,
+    }
+}
+
+/// Emulation failure: the guest did something this backend
+/// cannot emulate and the VMM cannot be handed a faithful
+/// device exit for. `data` carries the fault facts for the
+/// VMM log; Linux reserves the data layout per suberror, so
+/// consumers must not parse it beyond diagnostics.
+fn emulation_error(data: &[u64]) -> Exit {
+    internal_error(KVM_INTERNAL_ERROR_EMULATION, data)
+}
+
+/// Translate a vendor-neutral [`BackendExit`] into the
+/// `kvm_run` exit vocabulary. MMIO at this layer has no
+/// instruction decode, so it becomes an emulation error;
+/// the SVM path enriches it via [`translate_svm_exit`]
+/// before calling this for the other variants.
+pub fn exit_from_backend(exit: BackendExit, cpu: u32) -> Exit {
+    match exit {
+        BackendExit::Io {
+            direction_in,
+            size,
+            port,
+            string,
+            rep,
+            value,
+        } => {
+            if string || rep || !matches!(size, 1 | 2 | 4) {
+                // String/repeat IO needs guest-memory access
+                // and an RCX count the dispatch does not
+                // carry; a count=1 exit would silently drop
+                // transfers.
+                return emulation_error(&[u64::from(port), u64::from(size)]);
+            }
+            Exit::Io {
+                direction_in,
+                size,
+                port,
+                count: 1,
+                data: value.to_le_bytes()[..size as usize].to_vec(),
+            }
+        }
+        BackendExit::Mmio {
+            guest_phys_addr,
+            write,
+            ..
+        } => emulation_error(&[guest_phys_addr, u64::from(write)]),
+        BackendExit::Hlt => Exit::Hlt,
+        BackendExit::Shutdown => Exit::Shutdown,
+        BackendExit::FailEntry {
+            hardware_entry_failure_reason,
+        } => Exit::FailEntry {
+            hardware_entry_failure_reason,
+            cpu,
+        },
+        BackendExit::Intr => Exit::Intr,
+        BackendExit::IrqWindowOpen => Exit::IrqWindowOpen,
+        BackendExit::Hypercall {
+            nr,
+            arg0,
+            arg1,
+            arg2,
+        } => Exit::Hypercall {
+            nr,
+            args: [arg0, arg1, arg2, 0, 0, 0],
+            longmode: true,
+        },
+        BackendExit::SystemEvent { event } => Exit::SystemEvent {
+            event: match event {
+                BackendSystemEvent::Shutdown => SystemEvent::Shutdown,
+                BackendSystemEvent::Reset => SystemEvent::Reset,
+                BackendSystemEvent::Crash => SystemEvent::Crash,
+                BackendSystemEvent::Wakeup => SystemEvent::Wakeup,
+                BackendSystemEvent::Suspend => SystemEvent::Suspend,
+            },
+            flags: 0,
+        },
+        BackendExit::InternalError {
+            hardware_exit_reason,
+        } => internal_error(
+            KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON,
+            &[hardware_exit_reason],
+        ),
+        BackendExit::Unknown {
+            hardware_exit_reason,
+        } => Exit::Unknown {
+            hardware_exit_reason,
+        },
+    }
+}
+
+/// Translate an SVM dispatch exit, enriching MMIO with the
+/// decoded instruction when the caller decoded one
+/// (`mmio` from [`decode_mmio_insn`] over the VMCB
+/// decode-assist bytes). A decoded access whose direction
+/// disagrees with the NPF error code is distrusted and
+/// falls back to the emulation error.
+pub fn translate_svm_exit(exit: SvmExit, cpu: u32, mmio: Option<&MmioInsn>) -> Exit {
+    if let SvmExit::Mmio(npf) = exit {
+        if let Some(insn) = mmio {
+            if insn.write == npf.write {
+                return Exit::Mmio {
+                    phys_addr: npf.gpa,
+                    data: insn.data,
+                    len: insn.access_len,
+                    is_write: insn.write,
+                };
+            }
+        }
+        return emulation_error(&[npf.gpa, npf.error_code]);
+    }
+    exit_from_backend(backend_translate_svm_exit(exit), cpu)
+}
+
+// ── MMIO instruction decode ─────────────────────────────────
+
+/// How a completed MMIO read lands in the destination
+/// register (Intel SDM, MOV/MOVZX/MOVSX semantics).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MmioExtend {
+    /// Byte/word destination: upper bits preserved.
+    Preserve,
+    /// MOVZX / 32-bit MOV destination: zero-extended to
+    /// `result_bits`; above 16 bits the write clears the
+    /// rest of the register, at 16 bits it preserves it.
+    Zero { result_bits: u8 },
+    /// MOVSX: sign-extended from the access size to
+    /// `result_bits`, then zero-extended above that.
+    Sign { result_bits: u8 },
+}
+
+/// One decoded MMIO access. `len` is the whole instruction
+/// (RIP advance on completion); `access_len` is the memory
+/// operand size the VMM sees in `KVM_EXIT_MMIO.len`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MmioInsn {
+    pub len: u32,
+    pub access_len: u32,
+    pub write: bool,
+    /// Register operand, encoding index (0=RAX, 1=RCX,
+    /// 2=RDX, 3=RBX, 4=RSP, 5=RBP, 6=RSI, 7=RDI, 8..15).
+    pub reg: u8,
+    /// Write data (little-endian, `access_len` bytes);
+    /// zero for reads.
+    pub data: [u8; 8],
+    pub extend: MmioExtend,
+}
+
+/// Decode the common MMIO instruction forms from
+/// decode-assist bytes: `MOV r/m,r` / `MOV r,r/m`
+/// (88/89/8A/8B), `MOV r/m,imm` (C6/C7 /0), `MOVZX` /
+/// `MOVSX` (0F B6/B7/BE/BF), and moffs `MOV` (A0..A3).
+/// `reg_value` supplies guest register values by encoding
+/// index for write data. Returns `None` for anything else
+/// — the caller reports an emulation error rather than
+/// guessing. Encodings are the Intel SDM opcode/ModRM/SIB
+/// rules; the effective address itself is never computed
+/// (the NPF already supplied the GPA), only the
+/// displacement length matters.
+pub fn decode_mmio_insn(bytes: &[u8], reg_value: &dyn Fn(u8) -> u64) -> Option<MmioInsn> {
+    let mut i = 0usize;
+    let mut operand16 = false;
+    let mut addr32 = false;
+    // Legacy prefixes. LOCK/REP are refused: a locked or
+    // repeated MMIO access is not a plain load/store the
+    // VMM can be handed.
+    loop {
+        match *bytes.get(i)? {
+            0x66 => operand16 = true,
+            0x67 => addr32 = true,
+            0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 => {}
+            0xf0 | 0xf2 | 0xf3 => return None,
+            _ => break,
+        }
+        i += 1;
+        if i > 4 {
+            return None;
+        }
+    }
+    let mut rex = 0u8;
+    if (0x40..=0x4f).contains(bytes.get(i)?) {
+        rex = bytes[i];
+        i += 1;
+    }
+    let rex_w = rex & 0x08 != 0;
+    let rex_r = rex & 0x04 != 0;
+    let opsize: u32 = if rex_w {
+        8
+    } else if operand16 {
+        2
+    } else {
+        4
+    };
+    let opcode = *bytes.get(i)?;
+    i += 1;
+
+    // moffs forms: no ModRM, address follows the opcode.
+    if (0xa0..=0xa3).contains(&opcode) {
+        let addr_len = if addr32 { 4 } else { 8 };
+        let len = (i + addr_len) as u32;
+        if len > 15 || (len as usize) > bytes.len() {
+            return None;
+        }
+        let access_len = if opcode == 0xa0 || opcode == 0xa2 {
+            1
+        } else {
+            opsize
+        };
+        let write = opcode >= 0xa2;
+        let mut data = [0u8; 8];
+        if write {
+            data = reg_value(0).to_le_bytes();
+        }
+        return Some(MmioInsn {
+            len,
+            access_len,
+            write,
+            reg: 0,
+            data,
+            extend: extend_for(access_len),
+        });
+    }
+
+    let (write, access_len, extend, imm_len) = match opcode {
+        0x88 => (true, 1, MmioExtend::Preserve, 0),
+        0x89 => (true, opsize, MmioExtend::Preserve, 0),
+        0x8a => (false, 1, MmioExtend::Preserve, 0),
+        0x8b => (false, opsize, extend_for(opsize), 0),
+        0xc6 => (true, 1, MmioExtend::Preserve, 1),
+        0xc7 => (true, opsize, MmioExtend::Preserve, opsize.min(4)),
+        0x0f => {
+            let op2 = *bytes.get(i)?;
+            i += 1;
+            let result_bits = (opsize * 8) as u8;
+            match op2 {
+                0xb6 => (false, 1, MmioExtend::Zero { result_bits }, 0),
+                0xb7 => (false, 2, MmioExtend::Zero { result_bits }, 0),
+                0xbe => (false, 1, MmioExtend::Sign { result_bits }, 0),
+                0xbf => (false, 2, MmioExtend::Sign { result_bits }, 0),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+
+    let modrm = *bytes.get(i)?;
+    i += 1;
+    let mode = modrm >> 6;
+    if mode == 3 {
+        return None; // register operand: cannot NPF
+    }
+    let reg_field = (modrm >> 3) & 0x7;
+    if imm_len > 0 && reg_field != 0 {
+        return None; // C6/C7 are /0 only
+    }
+    let reg = reg_field | if rex_r { 8 } else { 0 };
+    let rm = modrm & 0x7;
+    let mut disp_len = 0usize;
+    if rm == 4 {
+        // SIB byte follows.
+        let sib = *bytes.get(i)?;
+        i += 1;
+        if mode == 0 && sib & 0x7 == 5 {
+            disp_len = 4;
+        }
+    } else if mode == 0 && rm == 5 {
+        disp_len = 4; // RIP-relative
+    }
+    disp_len += match mode {
+        1 => 1,
+        2 => 4,
+        _ => 0,
+    };
+    let len = (i + disp_len + imm_len as usize) as u32;
+    if len > 15 || (len as usize) > bytes.len() {
+        return None;
+    }
+    let mut data = [0u8; 8];
+    if write {
+        if imm_len > 0 {
+            // Immediate is sign-extended to the access size
+            // for C7 with REX.W (SDM: imm32 sign-extended).
+            let imm_off = i + disp_len;
+            let mut imm = [0u8; 8];
+            imm[..imm_len as usize].copy_from_slice(&bytes[imm_off..imm_off + imm_len as usize]);
+            let value = if imm_len == 4 {
+                i32::from_le_bytes([imm[0], imm[1], imm[2], imm[3]]) as i64 as u64
+            } else {
+                u64::from_le_bytes(imm)
+            };
+            data = value.to_le_bytes();
+        } else {
+            data = reg_value(reg).to_le_bytes();
+        }
+    }
+    Some(MmioInsn {
+        len,
+        access_len,
+        write,
+        reg,
+        data,
+        extend,
+    })
+}
+
+fn extend_for(access_len: u32) -> MmioExtend {
+    match access_len {
+        1 | 2 => MmioExtend::Preserve,
+        _ => MmioExtend::Zero { result_bits: 64 },
+    }
+}
+
+/// Apply a completed MMIO read (`data` from the VMM) to a
+/// register value per the instruction's extension rule.
+pub fn mmio_read_writeback(insn: &MmioInsn, old: u64, data: &[u8; 8]) -> u64 {
+    let raw = u64::from_le_bytes(*data);
+    let mask = if insn.access_len >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (insn.access_len * 8)) - 1
+    };
+    match insn.extend {
+        MmioExtend::Preserve => (old & !mask) | (raw & mask),
+        MmioExtend::Zero { result_bits } => {
+            if result_bits >= 32 {
+                raw & mask
+            } else {
+                let result_mask = (1u64 << result_bits) - 1;
+                (old & !result_mask) | (raw & mask)
+            }
+        }
+        MmioExtend::Sign { result_bits } => {
+            let shift = 64 - insn.access_len * 8;
+            let signed = ((raw & mask) << shift) as i64 >> shift;
+            if result_bits >= 32 {
+                // 32-bit destination zero-extends above it;
+                // 64-bit takes the full sign extension.
+                if result_bits >= 64 {
+                    signed as u64
+                } else {
+                    (signed as u64) & 0xffff_ffff
+                }
+            } else {
+                let result_mask = (1u64 << result_bits) - 1;
+                (old & !result_mask) | ((signed as u64) & result_mask)
+            }
+        }
+    }
+}
+
+// ── Register state sync ─────────────────────────────────────
+
+// kvm_regs word indices (linux/kvm.h order).
+const R_RAX: usize = 0;
+const R_RBX: usize = 1;
+const R_RCX: usize = 2;
+const R_RDX: usize = 3;
+const R_RSI: usize = 4;
+const R_RDI: usize = 5;
+const R_RSP: usize = 6;
+const R_RBP: usize = 7;
+// r8..r15 are words 8..16, rip 16, rflags 17.
+
+/// Guest register value by encoding index (for MMIO write
+/// data): 0=RAX, 1=RCX, 2=RDX, 3=RBX, 4=RSP, 5=RBP,
+/// 6=RSI, 7=RDI, 8..15=R8..R15.
+pub fn guest_reg_value(vmcb: &Vmcb, guest: &svm::GuestRegs, index: u8) -> u64 {
+    match index {
+        0 => vmcb.save.rax,
+        1 => guest.rcx,
+        2 => guest.rdx,
+        3 => guest.rbx,
+        4 => vmcb.save.rsp,
+        5 => guest.rbp,
+        6 => guest.rsi,
+        7 => guest.rdi,
+        8 => guest.r8,
+        9 => guest.r9,
+        10 => guest.r10,
+        11 => guest.r11,
+        12 => guest.r12,
+        13 => guest.r13,
+        14 => guest.r14,
+        _ => guest.r15,
+    }
+}
+
+fn set_guest_reg(vmcb: &mut Vmcb, guest: &mut svm::GuestRegs, index: u8, value: u64) {
+    match index {
+        0 => vmcb.save.rax = value,
+        1 => guest.rcx = value,
+        2 => guest.rdx = value,
+        3 => guest.rbx = value,
+        4 => vmcb.save.rsp = value,
+        5 => guest.rbp = value,
+        6 => guest.rsi = value,
+        7 => guest.rdi = value,
+        8 => guest.r8 = value,
+        9 => guest.r9 = value,
+        10 => guest.r10 = value,
+        11 => guest.r11 = value,
+        12 => guest.r12 = value,
+        13 => guest.r13 = value,
+        14 => guest.r14 = value,
+        _ => guest.r15 = value,
+    }
+}
+
+/// `KVM_SET_REGS` state into the vendor state. RAX/RSP/RIP/
+/// RFLAGS live in the VMCB save area; the rest in
+/// `GuestRegs` (the entry asm swaps them around VMRUN).
+pub fn regs_to_svm(regs: &Regs, vmcb: &mut Vmcb, guest: &mut svm::GuestRegs) {
+    let w = &regs.words;
+    vmcb.save.rax = w[R_RAX];
+    guest.rbx = w[R_RBX];
+    guest.rcx = w[R_RCX];
+    guest.rdx = w[R_RDX];
+    guest.rsi = w[R_RSI];
+    guest.rdi = w[R_RDI];
+    vmcb.save.rsp = w[R_RSP];
+    guest.rbp = w[R_RBP];
+    guest.r8 = w[8];
+    guest.r9 = w[9];
+    guest.r10 = w[10];
+    guest.r11 = w[11];
+    guest.r12 = w[12];
+    guest.r13 = w[13];
+    guest.r14 = w[14];
+    guest.r15 = w[15];
+    vmcb.save.rip = w[16];
+    vmcb.save.rflags = w[17];
+}
+
+/// Vendor state back into `kvm_regs` order after an exit,
+/// so `KVM_GET_REGS` and the run page see post-exit state.
+pub fn regs_from_svm(vmcb: &Vmcb, guest: &svm::GuestRegs) -> Regs {
+    let mut words = [0u64; 18];
+    words[R_RAX] = vmcb.save.rax;
+    words[R_RBX] = guest.rbx;
+    words[R_RCX] = guest.rcx;
+    words[R_RDX] = guest.rdx;
+    words[R_RSI] = guest.rsi;
+    words[R_RDI] = guest.rdi;
+    words[R_RSP] = vmcb.save.rsp;
+    words[R_RBP] = guest.rbp;
+    words[8] = guest.r8;
+    words[9] = guest.r9;
+    words[10] = guest.r10;
+    words[11] = guest.r11;
+    words[12] = guest.r12;
+    words[13] = guest.r13;
+    words[14] = guest.r14;
+    words[15] = guest.r15;
+    words[16] = vmcb.save.rip;
+    words[17] = vmcb.save.rflags;
+    Regs { words }
+}
+
+// kvm_sregs image offsets (probe-verified, see vcpu::Sregs):
+// segments are 24-byte kvm_segment images in cs, ds, es, fs,
+// gs, ss, tr, ldt order; gdt 192, idt 208, cr0 224, cr2 232,
+// cr3 240, cr4 248, cr8 256, efer 264, apic_base 272.
+const SREG_CS: usize = 0;
+const SREG_DS: usize = 24;
+const SREG_ES: usize = 48;
+const SREG_FS: usize = 72;
+const SREG_GS: usize = 96;
+const SREG_SS: usize = 120;
+const SREG_TR: usize = 144;
+const SREG_LDT: usize = 168;
+const SREG_GDT: usize = 192;
+const SREG_IDT: usize = 208;
+const SREG_CR0: usize = 224;
+const SREG_CR2: usize = 232;
+const SREG_CR3: usize = 240;
+const SREG_CR4: usize = 248;
+const SREG_CR8: usize = 256;
+const SREG_EFER: usize = 264;
+
+/// `kvm_segment` → VMCB segment. Attribute packing is APM
+/// Table B-2: type[3:0], S[4], DPL[6:5], P[7], AVL[8],
+/// L[9], D/B[10], G[11]. An unusable segment marshals with
+/// P clear, which is how the CPU sees it.
+fn seg_to_vmcb(image: &[u8], off: usize) -> VmcbSeg {
+    let base = get_u64(image, off);
+    let limit = get_u32(image, off + 8);
+    let selector = u16::from_le_bytes([image[off + 12], image[off + 13]]);
+    let type_ = u16::from(image[off + 14] & 0xf);
+    let present = image[off + 15] != 0 && image[off + 22] == 0;
+    let dpl = u16::from(image[off + 16] & 0x3);
+    let db = u16::from(image[off + 17] & 1);
+    let s = u16::from(image[off + 18] & 1);
+    let l = u16::from(image[off + 19] & 1);
+    let g = u16::from(image[off + 20] & 1);
+    let avl = u16::from(image[off + 21] & 1);
+    VmcbSeg {
+        selector,
+        attrib: type_
+            | (s << 4)
+            | (dpl << 5)
+            | (u16::from(present) << 7)
+            | (avl << 8)
+            | (l << 9)
+            | (db << 10)
+            | (g << 11),
+        limit,
+        base,
+    }
+}
+
+fn seg_from_vmcb(seg: VmcbSeg, image: &mut [u8], off: usize) {
+    put_u64(image, off, seg.base);
+    put_u32(image, off + 8, seg.limit);
+    image[off + 12..off + 14].copy_from_slice(&seg.selector.to_le_bytes());
+    let a = seg.attrib;
+    image[off + 14] = (a & 0xf) as u8;
+    image[off + 15] = u8::from(a & (1 << 7) != 0);
+    image[off + 16] = ((a >> 5) & 0x3) as u8;
+    image[off + 17] = ((a >> 10) & 1) as u8;
+    image[off + 18] = ((a >> 4) & 1) as u8;
+    image[off + 19] = ((a >> 9) & 1) as u8;
+    image[off + 20] = ((a >> 11) & 1) as u8;
+    image[off + 21] = ((a >> 8) & 1) as u8;
+    image[off + 22] = u8::from(a & (1 << 7) == 0);
+    image[off + 23] = 0;
+}
+
+/// `KVM_SET_SREGS` state into the VMCB. EFER.SVME is forced
+/// on in the VMCB (host-owned bit: without it VMMCALL
+/// #UDs instead of exiting as a hypercall; Linux does the
+/// same) and masked back out on sync-out, so the VMM never
+/// sees it flip. `apic_base` has no VMCB home without AVIC
+/// and stays in the sregs image only. CPL comes from the CS
+/// DPL the VMM installed.
+pub fn sregs_to_svm(sregs: &Sregs, vmcb: &mut Vmcb, cr8: &mut u64) {
+    let image = &sregs.image;
+    vmcb.save.cs = seg_to_vmcb(image, SREG_CS);
+    vmcb.save.ds = seg_to_vmcb(image, SREG_DS);
+    vmcb.save.es = seg_to_vmcb(image, SREG_ES);
+    vmcb.save.fs = seg_to_vmcb(image, SREG_FS);
+    vmcb.save.gs = seg_to_vmcb(image, SREG_GS);
+    vmcb.save.ss = seg_to_vmcb(image, SREG_SS);
+    vmcb.save.tr = seg_to_vmcb(image, SREG_TR);
+    vmcb.save.ldtr = seg_to_vmcb(image, SREG_LDT);
+    vmcb.save.gdtr = VmcbSeg {
+        selector: 0,
+        attrib: 0,
+        limit: u32::from(u16::from_le_bytes([
+            image[SREG_GDT + 8],
+            image[SREG_GDT + 9],
+        ])),
+        base: get_u64(image, SREG_GDT),
+    };
+    vmcb.save.idtr = VmcbSeg {
+        selector: 0,
+        attrib: 0,
+        limit: u32::from(u16::from_le_bytes([
+            image[SREG_IDT + 8],
+            image[SREG_IDT + 9],
+        ])),
+        base: get_u64(image, SREG_IDT),
+    };
+    vmcb.save.cr0 = get_u64(image, SREG_CR0);
+    vmcb.save.cr2 = get_u64(image, SREG_CR2);
+    vmcb.save.cr3 = get_u64(image, SREG_CR3);
+    vmcb.save.cr4 = get_u64(image, SREG_CR4);
+    *cr8 = get_u64(image, SREG_CR8) & 0xf;
+    vmcb.save.efer = get_u64(image, SREG_EFER) | svm::EFER_SVME;
+    vmcb.save.cpl = image[SREG_CS + 16] & 0x3;
+    // Everything the sync touched is dirty: clean bits zero
+    // so the CPU reloads it (APM VmcbClean semantics).
+    vmcb.control.clean = 0;
+}
+
+/// VMCB state back into the sregs image after an exit.
+/// `apic_base` and the interrupt bitmap are preserved from
+/// the current image (no VMCB source for either).
+pub fn sregs_from_svm(vmcb: &Vmcb, cr8: u64, current: &Sregs) -> Sregs {
+    let mut image = current.image;
+    seg_from_vmcb(vmcb.save.cs, &mut image, SREG_CS);
+    seg_from_vmcb(vmcb.save.ds, &mut image, SREG_DS);
+    seg_from_vmcb(vmcb.save.es, &mut image, SREG_ES);
+    seg_from_vmcb(vmcb.save.fs, &mut image, SREG_FS);
+    seg_from_vmcb(vmcb.save.gs, &mut image, SREG_GS);
+    seg_from_vmcb(vmcb.save.ss, &mut image, SREG_SS);
+    seg_from_vmcb(vmcb.save.tr, &mut image, SREG_TR);
+    seg_from_vmcb(vmcb.save.ldtr, &mut image, SREG_LDT);
+    let gdtr = vmcb.save.gdtr;
+    put_u64(&mut image, SREG_GDT, gdtr.base);
+    image[SREG_GDT + 8..SREG_GDT + 10].copy_from_slice(&(gdtr.limit as u16).to_le_bytes());
+    let idtr = vmcb.save.idtr;
+    put_u64(&mut image, SREG_IDT, idtr.base);
+    image[SREG_IDT + 8..SREG_IDT + 10].copy_from_slice(&(idtr.limit as u16).to_le_bytes());
+    put_u64(&mut image, SREG_CR0, vmcb.save.cr0);
+    put_u64(&mut image, SREG_CR2, vmcb.save.cr2);
+    put_u64(&mut image, SREG_CR3, vmcb.save.cr3);
+    put_u64(&mut image, SREG_CR4, vmcb.save.cr4);
+    put_u64(&mut image, SREG_CR8, cr8);
+    put_u64(&mut image, SREG_EFER, vmcb.save.efer & !svm::EFER_SVME);
+    Sregs { image }
+}
+
+// Allowlisted MSRs with a VMCB save-area home (Linux
+// asm/msr-index.h numbers; the allowlist itself is
+// vcpu::MSR_ALLOWLIST). Paravirt page MSRs and TSC/APIC
+// base have no save field: the clock/steal production in
+// crate::clock owns the pages, and TSC is offset-based.
+const MSR_SYSENTER_CS: u32 = 0x0000_0174;
+const MSR_SYSENTER_ESP: u32 = 0x0000_0175;
+const MSR_SYSENTER_EIP: u32 = 0x0000_0176;
+const MSR_PAT: u32 = 0x0000_0277;
+const MSR_STAR: u32 = 0xc000_0081;
+const MSR_LSTAR: u32 = 0xc000_0082;
+const MSR_CSTAR: u32 = 0xc000_0083;
+const MSR_SFMASK: u32 = 0xc000_0084;
+const MSR_FS_BASE: u32 = 0xc000_0100;
+const MSR_GS_BASE: u32 = 0xc000_0101;
+const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
+
+/// VMM-set MSRs into the VMCB (only explicitly set values;
+/// see [`crate::vcpu::MsrState::iter`]).
+pub fn msrs_to_svm(vcpu: &Vcpu, vmcb: &mut Vmcb) {
+    for (index, value) in vcpu.msrs.iter() {
+        match index {
+            MSR_STAR => vmcb.save.star = value,
+            MSR_LSTAR => vmcb.save.lstar = value,
+            MSR_CSTAR => vmcb.save.cstar = value,
+            MSR_SFMASK => vmcb.save.sfmask = value,
+            MSR_FS_BASE => vmcb.save.fs.base = value,
+            MSR_GS_BASE => vmcb.save.gs.base = value,
+            MSR_KERNEL_GS_BASE => vmcb.save.kernel_gs_base = value,
+            MSR_SYSENTER_CS => vmcb.save.sysenter_cs = value & 0xffff,
+            MSR_SYSENTER_ESP => vmcb.save.sysenter_esp = value,
+            MSR_SYSENTER_EIP => vmcb.save.sysenter_eip = value,
+            MSR_PAT => vmcb.save.g_pat = value,
+            _ => {}
+        }
+    }
+}
+
+/// Guest-written MSRs back into the vCPU state after an
+/// exit, so `KVM_GET_MSRS` sees what the guest set.
+pub fn msrs_from_svm(vmcb: &Vmcb, vcpu: &mut Vcpu) {
+    let pairs = [
+        (MSR_STAR, vmcb.save.star),
+        (MSR_LSTAR, vmcb.save.lstar),
+        (MSR_CSTAR, vmcb.save.cstar),
+        (MSR_SFMASK, vmcb.save.sfmask),
+        (MSR_FS_BASE, vmcb.save.fs.base),
+        (MSR_GS_BASE, vmcb.save.gs.base),
+        (MSR_KERNEL_GS_BASE, vmcb.save.kernel_gs_base),
+        (MSR_SYSENTER_CS, vmcb.save.sysenter_cs),
+        (MSR_SYSENTER_ESP, vmcb.save.sysenter_esp),
+        (MSR_SYSENTER_EIP, vmcb.save.sysenter_eip),
+        (MSR_PAT, vmcb.save.g_pat),
+    ];
+    for (index, value) in pairs {
+        let _ = vcpu.msrs.set(index, value);
+    }
+}
+
+// ── SVM run backend ─────────────────────────────────────────
+
+/// Completion owed to the guest on the next entry, from
+/// the exit last returned to the VMM.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PendingCompletion {
+    None,
+    /// IO exit returned; consume PIO data (IN) and advance
+    /// RIP via `svm::complete_io`.
+    Io,
+    /// MMIO exit returned; write back read data (if read)
+    /// and advance RIP past the instruction.
+    Mmio(MmioInsn),
+    /// Hypercall exit returned; load `hypercall.ret` from
+    /// the run page into guest RAX.
+    Hypercall,
+}
+
+/// Apply a pending completion from the run page. Pure over
+/// the vendor state so fixtures can drive the exact
+/// post-exit sequence without VMRUN. Returns false when
+/// the completion could not be applied (unknown IO
+/// instruction length) — the caller faults the vCPU rather
+/// than re-entering at a guessed RIP.
+fn complete_pending(
+    pending: PendingCompletion,
+    vmcb: &mut Vmcb,
+    guest: &mut svm::Vcpu,
+    run_area: &[u8],
+) -> bool {
+    match pending {
+        PendingCompletion::None => true,
+        PendingCompletion::Io => {
+            let mut buf = [0u8; 4];
+            buf.copy_from_slice(&run_area[PIO_DATA_OFFSET..PIO_DATA_OFFSET + 4]);
+            svm::complete_io(vmcb, guest, u32::from_le_bytes(buf))
+        }
+        PendingCompletion::Mmio(insn) => {
+            if !insn.write {
+                let mut data = [0u8; 8];
+                // kvm_run.mmio.data at union offset 8.
+                data.copy_from_slice(&run_area[32 + 8..32 + 16]);
+                let old = guest_reg_value(vmcb, &guest.regs, insn.reg);
+                let value = mmio_read_writeback(&insn, old, &data);
+                // RSP as MMIO destination would corrupt the
+                // guest stack pointer the VMM just set; the
+                // decoder accepts it (it is encodable), the
+                // writeback still applies — Linux emulates
+                // it the same way.
+                set_guest_reg(vmcb, &mut guest.regs, insn.reg, value);
+            }
+            vmcb.save.rip = vmcb.save.rip.wrapping_add(u64::from(insn.len));
+            true
+        }
+        PendingCompletion::Hypercall => {
+            // hypercall.ret at union offset 56.
+            vmcb.save.rax = get_u64(run_area, 32 + 56);
+            true
+        }
+    }
+}
+
+/// The SVM `KVM_RUN` backend for one vCPU. Constructed by
+/// the chardev bridge with caller-pinned pages; see the
+/// module header for the seams around it.
+pub struct SvmRunBackend<P: PagePool, A: PinAuthority> {
+    caps: SvmCaps,
+    slat: SvmSlat<P, A>,
+    vmcb: *mut Vmcb,
+    vmcb_pa: u64,
+    host_vmcb_pa: u64,
+    iopm_pa: u64,
+    msrpm_pa: u64,
+    asid: u32,
+    xsave: Option<XsaveAreas>,
+    guest: Option<svm::Vcpu>,
+    built: bool,
+    pending: PendingCompletion,
+    tlb_flush_pending: bool,
+}
+
+impl<P: PagePool, A: PinAuthority> core::fmt::Debug for SvmRunBackend<P, A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SvmRunBackend")
+            .field("asid", &self.asid)
+            .field("built", &self.built)
+            .field("pending", &self.pending)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: PagePool, A: PinAuthority> SvmRunBackend<P, A> {
+    /// # Safety
+    /// CPL0 with SVM enabled on the calling CPU (and it
+    /// stays enabled, on this CPU, for every `run`); `vmcb`
+    /// points at a pinned, exclusively-owned 4 KiB page
+    /// whose physical address is `vmcb_pa`; `host_vmcb_pa`,
+    /// `iopm_pa` (12 KiB, deny-all initialised) and
+    /// `msrpm_pa` (8 KiB, deny-all initialised) are pinned
+    /// physical pages owned for the backend's lifetime; the
+    /// SLAT pool pages and every memslot page the pin
+    /// authority returns stay pinned while installed;
+    /// `xsave` areas, when supplied, meet the
+    /// `svm::XsaveAreas` contract (required for a general
+    /// guest — without them guest vector state is neither
+    /// saved nor isolated).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new(
+        caps: SvmCaps,
+        slat: SvmSlat<P, A>,
+        vmcb: *mut Vmcb,
+        vmcb_pa: u64,
+        host_vmcb_pa: u64,
+        iopm_pa: u64,
+        msrpm_pa: u64,
+        asid: u32,
+        xsave: Option<XsaveAreas>,
+    ) -> KvmResult<Self> {
+        BackendCaps::from_svm(&caps).map_err(backend_error_errno)?;
+        BackendPolicy::DEFAULT
+            .validate()
+            .map_err(backend_error_errno)?;
+        let aligned = |pa: u64| pa != 0 && pa & 0xfff == 0;
+        if vmcb.is_null()
+            || !aligned(vmcb_pa)
+            || !aligned(host_vmcb_pa)
+            || !aligned(iopm_pa)
+            || !aligned(msrpm_pa)
+            || asid == 0
+            || asid >= caps.n_asids
+        {
+            return Err(Errno::Einval);
+        }
+        Ok(Self {
+            caps,
+            slat,
+            vmcb,
+            vmcb_pa,
+            host_vmcb_pa,
+            iopm_pa,
+            msrpm_pa,
+            asid,
+            xsave,
+            guest: None,
+            built: false,
+            pending: PendingCompletion::None,
+            tlb_flush_pending: false,
+        })
+    }
+
+    /// Reset to a never-entered vCPU: the next run rebuilds
+    /// the VMCB from the then-current regs/sregs. The bridge
+    /// calls this on the VMM's reset path (after a shutdown
+    /// or emulation fault, `KVM_RUN` alone does not reset —
+    /// Linux semantics).
+    pub fn reset(&mut self) {
+        self.guest = None;
+        self.built = false;
+        self.pending = PendingCompletion::None;
+        self.tlb_flush_pending = true;
+    }
+
+    pub fn slat(&self) -> &SvmSlat<P, A> {
+        &self.slat
+    }
+}
+
+impl<P: PagePool, A: PinAuthority> VcpuBackend for SvmRunBackend<P, A> {
+    fn run(&mut self, vcpu: &mut Vcpu, memslots: &MemslotRegistry) -> KvmResult<Exit> {
+        if vcpu.tsc.guest_tsc_khz != 0 {
+            // TSC scaling (MSR_TSC_RATIO) is not applied yet
+            // and KVM_CAP_TSC_CONTROL answers 0; refuse
+            // rather than run at the wrong frequency.
+            return Err(Errno::Enosys);
+        }
+        // Terminal states re-report until reset().
+        if let Some(guest) = &self.guest {
+            match guest.state {
+                svm::VcpuState::Shutdown => return Ok(Exit::Shutdown),
+                svm::VcpuState::Faulted => {
+                    return Ok(Exit::FailEntry {
+                        hardware_entry_failure_reason: u64::MAX,
+                        cpu: vcpu.id,
+                    })
+                }
+                _ => {}
+            }
+        }
+        // Memslot → NPT sync before entry. The flush
+        // callback only records intent: the actual
+        // invalidation is the tlb_ctl flush consumed by the
+        // next VMRUN on this CPU, and no guest executes on
+        // this CPU between unpin and that flush. Other CPUs
+        // running this VM are the bridge's shootdown problem
+        // (module header).
+        let mut flush = false;
+        let changed = match self.slat.sync(memslots, &mut || flush = true) {
+            Ok(changed) => changed,
+            Err(e) => {
+                // Removals may already have unmapped leaves;
+                // the next entry must flush regardless.
+                self.tlb_flush_pending = true;
+                return Err(e);
+            }
+        };
+        if changed || flush {
+            self.tlb_flush_pending = true;
+        }
+        let npt = NptRoot::new(self.slat.root_phys()).map_err(|_| Errno::Einval)?;
+
+        // SAFETY: constructor contract — pinned, owned VMCB
+        // page; this backend is the only accessor.
+        let vmcb = unsafe { &mut *self.vmcb };
+        if !self.built {
+            let cfg = GuestConfig {
+                asid: self.asid,
+                entry_rip: vcpu.regs.words[16],
+                entry_rsp: vcpu.regs.words[R_RSP],
+                entry_rax: vcpu.regs.words[R_RAX],
+                cr3_gpa: vcpu.sregs.cr3(),
+                iopm_pa: self.iopm_pa,
+                msrpm_pa: self.msrpm_pa,
+                npt: Some(npt),
+                tsc_offset: vcpu.tsc.offset as u64,
+            };
+            svm::build_vmcb(vmcb, &self.caps, &cfg).map_err(|_| Errno::Einval)?;
+            self.guest = Some(
+                svm::Vcpu::new(self.vmcb_pa, self.host_vmcb_pa, &self.caps, self.xsave)
+                    .map_err(|_| Errno::Einval)?,
+            );
+            self.built = true;
+            self.tlb_flush_pending = true;
+        }
+        let guest = self.guest.as_mut().ok_or(Errno::Einval)?;
+        if guest.state == svm::VcpuState::Halted {
+            // run_once only reaches the backend from HLT when
+            // an interrupt is pending (or forced exit, handled
+            // there); wake so entry proceeds to injection.
+            guest.wake();
+        }
+
+        // State sync-in, then the owed completion on top.
+        regs_to_svm(&vcpu.regs, vmcb, &mut guest.regs);
+        sregs_to_svm(&vcpu.sregs, vmcb, &mut guest.cr8);
+        msrs_to_svm(vcpu, vmcb);
+        vmcb.control.nested_cr3 = npt.pa();
+        vmcb.control.misc_ctl |= svm::misc_ctl::NP_ENABLE;
+        vmcb.control.tsc_offset = vcpu.tsc.offset as u64;
+        if self.tlb_flush_pending {
+            vmcb.control.tlb_ctl = svm::tlb_ctl::FLUSH_ALL_ASID;
+            self.tlb_flush_pending = false;
+        }
+        let pending = core::mem::replace(&mut self.pending, PendingCompletion::None);
+        if !complete_pending(pending, vmcb, guest, &vcpu.run_area) {
+            guest.state = svm::VcpuState::Faulted;
+            return Ok(emulation_error(&[vmcb.save.rip]));
+        }
+
+        // Interrupt injection: one pending vector per entry,
+        // only when the guest can take it; otherwise arm the
+        // interrupt window. NMI is not IF-gated.
+        let if_flag = vmcb.save.rflags & (1 << 9) != 0;
+        let mut injected = false;
+        if let Some(head) = vcpu.pending.first().copied() {
+            let (vector, ty, gated) = match head {
+                PendingIrq::Vector(v) => (v, EventType::ExternalInterrupt, true),
+                PendingIrq::Nmi => (2, EventType::Nmi, false),
+                PendingIrq::Msi { data, .. } => {
+                    ((data & 0xff) as u8, EventType::ExternalInterrupt, true)
+                }
+            };
+            if (!gated || if_flag) && svm::inject_event(vmcb, vector, ty, None) {
+                vcpu.pending.remove(0);
+                injected = true;
+            }
+        }
+        if (!vcpu.pending.is_empty() && !injected) || vcpu.interrupt_window_requested() {
+            svm::request_interrupt_window(vmcb);
+        }
+
+        // Entry loop: internal exits re-enter; exits for the
+        // VMM sync state out and return.
+        for _ in 0..MAX_INTERNAL_EXITS {
+            // SAFETY: constructor contract (SVM enabled on
+            // this CPU, VMCB/IOPM/MSRPM/NPT/memslot pages
+            // pinned and live). A guest that never exits
+            // holds this CPU; the INTR intercept bounds that
+            // to the next host interrupt.
+            unsafe { guest.run_once() };
+            let dispatch =
+                svm::dispatch_exit_with(vmcb, guest, &|gpa| memslots.lookup_gpa(gpa).is_some());
+            let exit = match dispatch {
+                Dispatch::Reenter => continue,
+                Dispatch::Exit(exit) => exit,
+            };
+            // Interrupt window: inject now if we can and
+            // re-enter; otherwise hand the window to the VMM.
+            if exit == SvmExit::InterruptWindow {
+                let if_now = vmcb.save.rflags & (1 << 9) != 0;
+                if if_now {
+                    if let Some(head) = vcpu.pending.first().copied() {
+                        let (vector, ty) = match head {
+                            PendingIrq::Vector(v) => (v, EventType::ExternalInterrupt),
+                            PendingIrq::Nmi => (2, EventType::Nmi),
+                            PendingIrq::Msi { data, .. } => {
+                                ((data & 0xff) as u8, EventType::ExternalInterrupt)
+                            }
+                        };
+                        if svm::inject_event(vmcb, vector, ty, None) {
+                            vcpu.pending.remove(0);
+                            continue;
+                        }
+                    }
+                }
+                sync_out(vcpu, vmcb, guest);
+                return Ok(Exit::IrqWindowOpen);
+            }
+            let mmio = match exit {
+                SvmExit::Mmio(_) if self.caps.decode_assists => {
+                    let bytes = vmcb.control.insn_bytes;
+                    decode_mmio_insn(&bytes, &|index| guest_reg_value(vmcb, &guest.regs, index))
+                }
+                _ => None,
+            };
+            let translated = translate_svm_exit(exit, vcpu.id, mmio.as_ref());
+            self.pending = match (&exit, &translated) {
+                (SvmExit::Io(io), Exit::Io { .. }) if !io.string && !io.rep => {
+                    PendingCompletion::Io
+                }
+                (SvmExit::Mmio(_), Exit::Mmio { .. }) => {
+                    PendingCompletion::Mmio(mmio.expect("decoded MMIO"))
+                }
+                (SvmExit::Hypercall { .. }, Exit::Hypercall { .. }) => PendingCompletion::Hypercall,
+                _ => PendingCompletion::None,
+            };
+            if matches!(translated, Exit::InternalError { .. })
+                && matches!(exit, SvmExit::Io(_) | SvmExit::Mmio(_))
+            {
+                // Emulation failure at an instruction we
+                // cannot skip: re-entry would re-fault
+                // forever. Fault until the VMM resets.
+                guest.state = svm::VcpuState::Faulted;
+            }
+            sync_out(vcpu, vmcb, guest);
+            return Ok(translated);
+        }
+        sync_out(vcpu, vmcb, guest);
+        Ok(Exit::Intr)
+    }
+}
+
+fn sync_out(vcpu: &mut Vcpu, vmcb: &Vmcb, guest: &svm::Vcpu) {
+    vcpu.regs = regs_from_svm(vmcb, &guest.regs);
+    vcpu.sregs = sregs_from_svm(vmcb, guest.cr8, &vcpu.sregs);
+    msrs_from_svm(vmcb, vcpu);
+}
+
+// ── VMX shape (entry lands with #3545) ──────────────────────
+
+/// Mirror of #3545's `vmx_run::ExitKind` fields the KVM
+/// translation needs, plus the guest registers its handler
+/// layer carries. `vmx_run` is not on main yet; when #3545
+/// merges this enum is deleted and
+/// [`translate_vmx_exit`] takes the real `Exit` — the
+/// translation table itself is the deliverable here, so
+/// the merge is a type substitution, not a redesign.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VmxExitShape {
+    Hlt,
+    Io {
+        port: u16,
+        size: u8,
+        input: bool,
+        value: u64,
+        string: bool,
+        rep: bool,
+    },
+    EptViolation {
+        guest_phys: u64,
+        write: bool,
+        insn_fetch: bool,
+    },
+    EptMisconfiguration {
+        guest_phys: u64,
+    },
+    /// Handled inside #3545's run loop (filtered CPUID);
+    /// surfacing here is an emulation failure.
+    Cpuid {
+        leaf: u32,
+        subleaf: u32,
+    },
+    /// Denied by #GP injection inside #3545's run loop.
+    Rdmsr {
+        index: u32,
+    },
+    Wrmsr {
+        index: u32,
+        value: u64,
+    },
+    Vmcall {
+        nr: u64,
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+    },
+    TripleFault,
+    ExternalInterrupt,
+    InterruptWindow,
+    NmiWindow,
+    Exception {
+        vector: u8,
+        error_code: u32,
+    },
+    EntryFailure {
+        basic_reason: u32,
+    },
+    Other {
+        basic_reason: u32,
+    },
+}
+
+/// Translate a VMX exit shape into the `kvm_run`
+/// vocabulary. EPT violations become emulation errors for
+/// now: #3545's exit carries no instruction bytes, and
+/// fetching them from guest RAM needs the memslot HVA
+/// mapping the bridge owns — inventing an MMIO length/data
+/// would be worse than Linux's emulation-failure exit.
+/// The SVM path shows the intended end state once the
+/// bytes are available.
+pub fn translate_vmx_exit(exit: VmxExitShape, cpu: u32) -> Exit {
+    match exit {
+        VmxExitShape::Hlt => Exit::Hlt,
+        VmxExitShape::Io {
+            port,
+            size,
+            input,
+            value,
+            string,
+            rep,
+        } => {
+            if string || rep || !matches!(size, 1 | 2 | 4) {
+                return emulation_error(&[u64::from(port), u64::from(size)]);
+            }
+            Exit::Io {
+                direction_in: input,
+                size,
+                port,
+                count: 1,
+                data: value.to_le_bytes()[..size as usize].to_vec(),
+            }
+        }
+        VmxExitShape::EptViolation {
+            guest_phys, write, ..
+        } => emulation_error(&[guest_phys, u64::from(write)]),
+        VmxExitShape::EptMisconfiguration { guest_phys } => {
+            internal_error(KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON, &[guest_phys])
+        }
+        VmxExitShape::Cpuid { leaf, subleaf } => {
+            emulation_error(&[u64::from(leaf), u64::from(subleaf)])
+        }
+        VmxExitShape::Rdmsr { index } | VmxExitShape::Wrmsr { index, .. } => {
+            emulation_error(&[u64::from(index)])
+        }
+        VmxExitShape::Vmcall {
+            nr,
+            arg0,
+            arg1,
+            arg2,
+        } => Exit::Hypercall {
+            nr,
+            args: [arg0, arg1, arg2, 0, 0, 0],
+            longmode: true,
+        },
+        VmxExitShape::TripleFault => Exit::Shutdown,
+        VmxExitShape::ExternalInterrupt | VmxExitShape::NmiWindow => Exit::Intr,
+        VmxExitShape::InterruptWindow => Exit::IrqWindowOpen,
+        VmxExitShape::Exception { vector, error_code } => Exit::Exception {
+            exception: u32::from(vector),
+            error_code,
+        },
+        VmxExitShape::EntryFailure { basic_reason } => Exit::FailEntry {
+            hardware_entry_failure_reason: u64::from(basic_reason),
+            cpu,
+        },
+        VmxExitShape::Other { basic_reason } => Exit::Unknown {
+            hardware_exit_reason: u64::from(basic_reason),
+        },
+    }
+}
+
+/// VMX backend until #3545 merges: caps are validated (so
+/// selection/reporting is real) and `KVM_RUN` refuses with
+/// `ENOSYS`, which `run_once` marshals as `FAIL_ENTRY`.
+/// Nothing fakes a VMX guest.
+#[derive(Copy, Clone, Debug)]
+pub struct VmxRunBackendUnavailable {
+    caps: BackendCaps,
+}
+
+impl VmxRunBackendUnavailable {
+    pub fn new(caps: &VmxCaps) -> KvmResult<Self> {
+        let caps = BackendCaps::from_vmx(caps).map_err(backend_error_errno)?;
+        BackendPolicy::DEFAULT
+            .validate()
+            .map_err(backend_error_errno)?;
+        Ok(Self { caps })
+    }
+
+    pub fn caps(&self) -> BackendCaps {
+        self.caps
+    }
+
+    pub fn vendor(&self) -> Vendor {
+        self.caps.vendor
+    }
+}
+
+impl VcpuBackend for VmxRunBackendUnavailable {
+    fn run(&mut self, _vcpu: &mut Vcpu, _memslots: &MemslotRegistry) -> KvmResult<Exit> {
+        Err(Errno::Enosys)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::get_u32;
+    use crate::memslot::RangePinValidator;
+    use crate::vcpu::{ExitReason, PIO_DATA_OFFSET};
+    use alloc::vec;
+    use narf_arch::x86_64::kvm_backend::NoPinAuthority;
+    use narf_arch::x86_64::slat::{Perms, ENTRIES_PER_TABLE};
+    use narf_arch::x86_64::svm::{IoDirection, IoExit, NpfExit};
+
+    fn io_exit(direction: IoDirection, size: u8, value: u32) -> SvmExit {
+        SvmExit::Io(IoExit {
+            port: 0x3f8,
+            direction,
+            size,
+            string: false,
+            rep: false,
+            value,
+        })
+    }
+
+    #[test]
+    fn svm_exit_translation_matrix() {
+        assert_eq!(
+            translate_svm_exit(io_exit(IoDirection::Out, 1, b'N' as u32), 0, None),
+            Exit::Io {
+                direction_in: false,
+                size: 1,
+                port: 0x3f8,
+                count: 1,
+                data: vec![b'N'],
+            }
+        );
+        // String IO is an emulation error, never count=1.
+        let mut string_io = io_exit(IoDirection::Out, 1, 0);
+        if let SvmExit::Io(io) = &mut string_io {
+            io.string = true;
+            io.rep = true;
+        }
+        assert!(matches!(
+            translate_svm_exit(string_io, 0, None),
+            Exit::InternalError {
+                suberror: KVM_INTERNAL_ERROR_EMULATION,
+                ..
+            }
+        ));
+        assert_eq!(translate_svm_exit(SvmExit::Hlt, 0, None), Exit::Hlt);
+        assert_eq!(
+            translate_svm_exit(SvmExit::Shutdown, 0, None),
+            Exit::Shutdown
+        );
+        assert_eq!(translate_svm_exit(SvmExit::Intr, 0, None), Exit::Intr);
+        assert_eq!(
+            translate_svm_exit(SvmExit::InterruptWindow, 0, None),
+            Exit::IrqWindowOpen
+        );
+        assert_eq!(
+            translate_svm_exit(
+                SvmExit::Hypercall {
+                    nr: 7,
+                    arg0: 1,
+                    arg1: 2,
+                    arg2: 3
+                },
+                0,
+                None
+            ),
+            Exit::Hypercall {
+                nr: 7,
+                args: [1, 2, 3, 0, 0, 0],
+                longmode: true
+            }
+        );
+        assert_eq!(
+            translate_svm_exit(SvmExit::Init, 0, None),
+            Exit::SystemEvent {
+                event: SystemEvent::Reset,
+                flags: 0
+            }
+        );
+        assert_eq!(
+            translate_svm_exit(SvmExit::InvalidGuestState, 3, None),
+            Exit::FailEntry {
+                hardware_entry_failure_reason: u64::MAX,
+                cpu: 3
+            }
+        );
+        // NPF inside RAM: internal error, never MMIO.
+        let npf = NpfExit {
+            gpa: 0x1000,
+            error_code: 0x7,
+            present: true,
+            write: true,
+            user: true,
+            reserved_bit: false,
+            insn_fetch: false,
+        };
+        assert!(matches!(
+            translate_svm_exit(SvmExit::NpfInMemslot(npf), 0, None),
+            Exit::InternalError {
+                suberror: KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON,
+                ..
+            }
+        ));
+        // MMIO without a decoded instruction: emulation
+        // error; with one: faithful MMIO exit.
+        assert!(matches!(
+            translate_svm_exit(SvmExit::Mmio(npf), 0, None),
+            Exit::InternalError {
+                suberror: KVM_INTERNAL_ERROR_EMULATION,
+                ..
+            }
+        ));
+        let insn = decode_mmio_insn(&[0x89, 0x08], &|_| 0xdead_beef).unwrap();
+        assert_eq!(
+            translate_svm_exit(SvmExit::Mmio(npf), 0, Some(&insn)),
+            Exit::Mmio {
+                phys_addr: 0x1000,
+                data: [0xef, 0xbe, 0xad, 0xde, 0, 0, 0, 0],
+                len: 4,
+                is_write: true,
+            }
+        );
+        // Direction disagreement is distrusted.
+        let read_insn = decode_mmio_insn(&[0x8b, 0x03], &|_| 0).unwrap();
+        assert!(matches!(
+            translate_svm_exit(SvmExit::Mmio(npf), 0, Some(&read_insn)),
+            Exit::InternalError { .. }
+        ));
+    }
+
+    #[test]
+    fn hypercall_and_internal_marshalling_offsets() {
+        let mut vcpu = Vcpu::new(0);
+        vcpu.marshal_exit(&Exit::Hypercall {
+            nr: 9,
+            args: [1, 2, 3, 0, 0, 0],
+            longmode: true,
+        });
+        assert_eq!(get_u32(&vcpu.run_area, 8), ExitReason::Hypercall as u32);
+        assert_eq!(get_u64(&vcpu.run_area, 32), 9);
+        assert_eq!(get_u64(&vcpu.run_area, 40), 1);
+        assert_eq!(get_u64(&vcpu.run_area, 48), 2);
+        assert_eq!(get_u64(&vcpu.run_area, 88), 0); // ret
+        assert_eq!(vcpu.run_area[96], 1); // longmode
+        vcpu.marshal_exit(&emulation_error(&[0x1000, 1]));
+        assert_eq!(get_u32(&vcpu.run_area, 8), ExitReason::InternalError as u32);
+        assert_eq!(get_u32(&vcpu.run_area, 32), KVM_INTERNAL_ERROR_EMULATION);
+        assert_eq!(get_u32(&vcpu.run_area, 36), 2);
+        assert_eq!(get_u64(&vcpu.run_area, 40), 0x1000);
+        vcpu.marshal_exit(&Exit::IrqWindowOpen);
+        assert_eq!(get_u32(&vcpu.run_area, 8), ExitReason::IrqWindowOpen as u32);
+    }
+
+    #[test]
+    fn mmio_decode_forms() {
+        // mov [rax], ecx
+        let insn =
+            decode_mmio_insn(&[0x89, 0x08], &|r| if r == 1 { 0x1122_3344 } else { 0 }).unwrap();
+        assert_eq!(
+            (insn.len, insn.access_len, insn.write, insn.reg),
+            (2, 4, true, 1)
+        );
+        assert_eq!(&insn.data[..4], &[0x44, 0x33, 0x22, 0x11]);
+        // mov eax, [rbx] — read, zero-extends.
+        let insn = decode_mmio_insn(&[0x8b, 0x03], &|_| 0).unwrap();
+        assert_eq!((insn.access_len, insn.write, insn.reg), (4, false, 0));
+        assert_eq!(insn.extend, MmioExtend::Zero { result_bits: 64 });
+        // REX.W mov [r8], rax
+        let insn = decode_mmio_insn(&[0x49, 0x89, 0x00], &|_| 0x0102_0304_0506_0708).unwrap();
+        assert_eq!((insn.len, insn.access_len), (3, 8));
+        assert_eq!(insn.data, 0x0102_0304_0506_0708u64.to_le_bytes());
+        // mov byte [rip+0x10], 0x5a
+        let insn = decode_mmio_insn(&[0xc6, 0x05, 0x10, 0, 0, 0, 0x5a], &|_| 0).unwrap();
+        assert_eq!((insn.len, insn.access_len, insn.data[0]), (7, 1, 0x5a));
+        // movzx eax, byte [rcx]
+        let insn = decode_mmio_insn(&[0x0f, 0xb6, 0x01], &|_| 0).unwrap();
+        assert_eq!(
+            (insn.len, insn.access_len, insn.extend),
+            (3, 1, MmioExtend::Zero { result_bits: 32 })
+        );
+        // movsx rax, word [rdx+8]
+        let insn = decode_mmio_insn(&[0x48, 0x0f, 0xbf, 0x42, 0x08], &|_| 0).unwrap();
+        assert_eq!(
+            (insn.len, insn.access_len, insn.extend),
+            (5, 2, MmioExtend::Sign { result_bits: 64 })
+        );
+        let mut data = [0u8; 8];
+        data[..2].copy_from_slice(&0x8000u16.to_le_bytes());
+        assert_eq!(mmio_read_writeback(&insn, 0, &data), 0xffff_ffff_ffff_8000);
+        // SIB + disp32: mov [rax+rcx*4+0x1000], edx
+        let insn = decode_mmio_insn(&[0x89, 0x94, 0x88, 0x00, 0x10, 0x00, 0x00], &|_| 7).unwrap();
+        assert_eq!(insn.len, 7);
+        // Refusals: register operand, LOCK, unknown opcode,
+        // truncated displacement.
+        assert!(decode_mmio_insn(&[0x89, 0xc8], &|_| 0).is_none());
+        assert!(decode_mmio_insn(&[0xf0, 0x89, 0x08], &|_| 0).is_none());
+        assert!(decode_mmio_insn(&[0x63, 0x03], &|_| 0).is_none());
+        assert!(decode_mmio_insn(&[0x8b, 0x83, 0x00], &|_| 0).is_none());
+    }
+
+    fn fixture_caps() -> SvmCaps {
+        SvmCaps {
+            supported: true,
+            np: true,
+            n_asids: 512,
+            nrip_save: true,
+            decode_assists: true,
+            ..SvmCaps::default()
+        }
+    }
+
+    #[test]
+    fn regs_sregs_msr_sync_roundtrip() {
+        let caps = fixture_caps();
+        let mut vmcb = Vmcb::zeroed();
+        let cfg = GuestConfig {
+            asid: 1,
+            entry_rip: 0x4000,
+            entry_rsp: 0x1_0000,
+            entry_rax: 0,
+            cr3_gpa: 0x1000,
+            iopm_pa: 0x20_0000,
+            msrpm_pa: 0x21_0000,
+            npt: Some(NptRoot::new(0x22_0000).unwrap()),
+            tsc_offset: 0,
+        };
+        svm::build_vmcb(&mut vmcb, &caps, &cfg).unwrap();
+        let mut guest = svm::GuestRegs::default();
+        let mut regs = Regs::default();
+        for (i, w) in regs.words.iter_mut().enumerate() {
+            *w = 0x1000 + i as u64;
+        }
+        regs.words[17] = 0x202;
+        regs_to_svm(&regs, &mut vmcb, &mut guest);
+        assert_eq!(regs_from_svm(&vmcb, &guest), regs);
+
+        // Flat long-mode sregs image, as a VMM installs it.
+        let mut sregs = Sregs::default();
+        let seg = |image: &mut [u8; 312], off: usize, sel: u16, type_: u8, l: u8| {
+            put_u32(image, off + 8, 0xffff_ffff);
+            image[off + 12..off + 14].copy_from_slice(&sel.to_le_bytes());
+            image[off + 14] = type_;
+            image[off + 15] = 1; // present
+            image[off + 17] = 1; // db
+            image[off + 18] = 1; // s
+            image[off + 19] = l;
+            image[off + 20] = 1; // g
+        };
+        seg(&mut sregs.image, SREG_CS, 0x08, 0xb, 1);
+        seg(&mut sregs.image, SREG_DS, 0x10, 0x3, 0);
+        put_u64(&mut sregs.image, SREG_CR0, svm::GUEST_CR0_LONG_MODE);
+        put_u64(&mut sregs.image, SREG_CR3, 0x1000);
+        put_u64(&mut sregs.image, SREG_CR4, svm::GUEST_CR4_LONG_MODE);
+        put_u64(&mut sregs.image, SREG_CR8, 5);
+        put_u64(&mut sregs.image, SREG_EFER, 0xd00);
+        let mut cr8 = 0;
+        sregs_to_svm(&sregs, &mut vmcb, &mut cr8);
+        assert_eq!(cr8, 5);
+        // SVME forced in the VMCB, masked on the way out.
+        assert_ne!({ vmcb.save.efer } & svm::EFER_SVME, 0);
+        let back = sregs_from_svm(&vmcb, cr8, &sregs);
+        assert_eq!(get_u64(&back.image, SREG_EFER), 0xd00);
+        assert_eq!(get_u64(&back.image, SREG_CR3), 0x1000);
+        assert_eq!(back.image[SREG_CS + 19], 1); // CS.L
+        assert_eq!(back.image[SREG_CS + 14], 0xb); // CS type
+
+        let mut vcpu = Vcpu::new(0);
+        vcpu.msrs.set(MSR_LSTAR, 0xffff_8000_1000).unwrap();
+        msrs_to_svm(&vcpu, &mut vmcb);
+        assert_eq!({ vmcb.save.lstar }, 0xffff_8000_1000);
+        vmcb.save.star = 0x23;
+        msrs_from_svm(&vmcb, &mut vcpu);
+        assert_eq!(vcpu.msrs.get(MSR_STAR), Ok(0x23));
+    }
+
+    // Fixture SLAT pool/authority, same shape as the
+    // kvm_backend fixtures.
+    struct FixturePool {
+        tables: Vec<[u64; ENTRIES_PER_TABLE]>,
+        used: usize,
+        base: u64,
+    }
+    impl FixturePool {
+        fn new() -> Self {
+            Self {
+                tables: vec![[0; ENTRIES_PER_TABLE]; 32],
+                used: 0,
+                base: 0x40_0000,
+            }
+        }
+    }
+    impl PagePool for FixturePool {
+        fn alloc(&mut self) -> Option<usize> {
+            if self.used >= self.tables.len() {
+                return None;
+            }
+            let idx = self.used;
+            self.used += 1;
+            self.tables[idx].fill(0);
+            Some(idx)
+        }
+        fn phys(&self, idx: usize) -> u64 {
+            self.base + idx as u64 * 4096
+        }
+        fn resolve(&self, phys: u64) -> Option<usize> {
+            if phys < self.base || phys & 0xfff != 0 {
+                return None;
+            }
+            let idx = ((phys - self.base) / 4096) as usize;
+            (idx < self.used).then_some(idx)
+        }
+        fn table(&self, idx: usize) -> &[u64; ENTRIES_PER_TABLE] {
+            &self.tables[idx]
+        }
+        fn table_mut(&mut self, idx: usize) -> &mut [u64; ENTRIES_PER_TABLE] {
+            &mut self.tables[idx]
+        }
+    }
+
+    struct FixtureAuthority {
+        hva_base: u64,
+        hpa_base: u64,
+        pins: u64,
+        unpins: u64,
+    }
+    impl PinAuthority for FixtureAuthority {
+        fn pin_page(&mut self, hva: u64, _readonly: bool) -> Result<u64, PinError> {
+            self.pins += 1;
+            Ok(self.hpa_base + (hva - self.hva_base))
+        }
+        fn unpin_page(&mut self, _hva: u64) {
+            self.unpins += 1;
+        }
+    }
+
+    fn registry_with(slots: &[(u32, u32, u64, u64, u64)]) -> MemslotRegistry {
+        let validator = RangePinValidator {
+            allowed: vec![(0x1000_0000, 0x2000_0000)],
+            forbidden: vec![],
+        };
+        let mut reg = MemslotRegistry::new();
+        for &(slot, flags, gpa, size, hva) in slots {
+            reg.set(
+                Memslot {
+                    slot,
+                    flags,
+                    guest_phys_addr: gpa,
+                    memory_size: size,
+                    userspace_addr: hva,
+                },
+                &validator,
+            )
+            .unwrap();
+        }
+        reg
+    }
+
+    #[test]
+    fn memslot_sync_npt_and_ept() {
+        for vendor in [Vendor::Svm, Vendor::Vmx] {
+            let cache = match vendor {
+                Vendor::Svm => 0,
+                Vendor::Vmx => narf_arch::x86_64::slat::EPT_CACHE_WB,
+            };
+            let authority = FixtureAuthority {
+                hva_base: 0x1000_0000,
+                hpa_base: 0x80_0000,
+                pins: 0,
+                unpins: 0,
+            };
+            // Two slots with a hole between them, one readonly.
+            let reg = registry_with(&[
+                (0, 0, 0, 0x10_0000, 0x1000_0000),
+                (1, 2, 0x20_0000, 0x10_0000, 0x1010_0000),
+            ]);
+            let mut flushes = 0;
+            match vendor {
+                Vendor::Svm => {
+                    let mut slat =
+                        SvmSlat::new(FixturePool::new(), authority, cache, vec![]).unwrap();
+                    assert!(slat.sync(&reg, &mut || flushes += 1).unwrap());
+                    assert_eq!(slat.applied_len(), 2);
+                    assert_eq!(slat.lookup(0x8000), Some((0x80_8000, Perms::RWX)));
+                    assert_eq!(slat.lookup(0x20_8000), Some((0x90_8000, Perms::RX)));
+                    assert!(slat.lookup(0x18_0000).is_none()); // hole
+                                                               // Idempotent re-sync: no change, no flush.
+                    assert!(!slat.sync(&reg, &mut || flushes += 1).unwrap());
+                    // Delete slot 1: unmap + flush + unpin.
+                    let reg2 = registry_with(&[(0, 0, 0, 0x10_0000, 0x1000_0000)]);
+                    assert!(slat.sync(&reg2, &mut || flushes += 1).unwrap());
+                    assert_eq!(flushes, 1);
+                    assert!(slat.lookup(0x20_8000).is_none());
+                }
+                Vendor::Vmx => {
+                    let mut slat =
+                        VmxSlat::new(FixturePool::new(), authority, cache, vec![]).unwrap();
+                    assert!(slat.sync(&reg, &mut || {}).unwrap());
+                    assert_eq!(slat.lookup(0x8000), Some((0x80_8000, Perms::RWX)));
+                    assert_eq!(slat.lookup(0x20_8000), Some((0x90_8000, Perms::RX)));
+                    // EPTP encodes from the synced root.
+                    let root = narf_arch::x86_64::kvm_backend::SlatRoot::encode(
+                        Vendor::Vmx,
+                        slat.root_phys(),
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(root.vendor(), Vendor::Vmx);
+                    assert_ne!(root.hardware_value() & !0xfff, 0);
+                }
+            }
+        }
+        // No pin authority: honest ENOSYS, nothing installed.
+        let reg = registry_with(&[(0, 0, 0, 0x10_000, 0x1000_0000)]);
+        let mut slat = SvmSlat::new(FixturePool::new(), NoPinAuthority, 0, vec![]).unwrap();
+        assert_eq!(slat.sync(&reg, &mut || {}), Err(Errno::Enosys));
+        assert_eq!(slat.applied_len(), 0);
+        assert!(slat.lookup(0).is_none());
+        // Forbidden HPA range: refused even though the
+        // authority pins it.
+        let authority = FixtureAuthority {
+            hva_base: 0x1000_0000,
+            hpa_base: 0x80_0000,
+            pins: 0,
+            unpins: 0,
+        };
+        let mut slat = SvmSlat::new(
+            FixturePool::new(),
+            authority,
+            0,
+            vec![(0x80_0000, 0x81_0000)],
+        )
+        .unwrap();
+        assert_eq!(slat.sync(&reg, &mut || {}), Err(Errno::Eperm));
+        assert!(slat.lookup(0).is_none());
+    }
+
+    #[test]
+    fn vmx_shape_translation_and_refusal() {
+        assert_eq!(translate_vmx_exit(VmxExitShape::Hlt, 0), Exit::Hlt);
+        assert_eq!(
+            translate_vmx_exit(VmxExitShape::TripleFault, 0),
+            Exit::Shutdown
+        );
+        assert_eq!(
+            translate_vmx_exit(
+                VmxExitShape::Io {
+                    port: 0x3f8,
+                    size: 1,
+                    input: false,
+                    value: b'V' as u64,
+                    string: false,
+                    rep: false,
+                },
+                0
+            ),
+            Exit::Io {
+                direction_in: false,
+                size: 1,
+                port: 0x3f8,
+                count: 1,
+                data: vec![b'V'],
+            }
+        );
+        assert!(matches!(
+            translate_vmx_exit(
+                VmxExitShape::EptViolation {
+                    guest_phys: 0xfee0_0000,
+                    write: true,
+                    insn_fetch: false,
+                },
+                0
+            ),
+            Exit::InternalError {
+                suberror: KVM_INTERNAL_ERROR_EMULATION,
+                ..
+            }
+        ));
+        assert_eq!(
+            translate_vmx_exit(VmxExitShape::EntryFailure { basic_reason: 33 }, 2),
+            Exit::FailEntry {
+                hardware_entry_failure_reason: 33,
+                cpu: 2
+            }
+        );
+        // Entry refuses honestly until #3545 merges.
+        let caps = VmxCaps {
+            supported: true,
+            vmxon_outside_smx: true,
+            ept_supported: true,
+            ..VmxCaps::default()
+        };
+        let mut backend = VmxRunBackendUnavailable::new(&caps).unwrap();
+        assert_eq!(backend.vendor(), Vendor::Vmx);
+        let mut vcpu = Vcpu::new(0);
+        assert_eq!(
+            backend.run(&mut vcpu, &MemslotRegistry::new()),
+            Err(Errno::Enosys)
+        );
+        // Selection: SVM wins when usable; both usable is
+        // ambiguous; neither is ENODEV.
+        let svm_caps = fixture_caps();
+        assert_eq!(
+            select_vendor(Some(&svm_caps), None).unwrap().vendor,
+            Vendor::Svm
+        );
+        assert_eq!(
+            select_vendor(Some(&svm_caps), Some(&caps)),
+            Err(Errno::Einval)
+        );
+        assert_eq!(select_vendor(None, None), Err(Errno::Enodev));
+    }
+
+    #[test]
+    fn payload_skip_decisions() {
+        assert_eq!(svm_payload_skip_reason(&fixture_caps()), None);
+        assert!(svm_payload_skip_reason(&SvmCaps::default()).is_some());
+        let mut caps = fixture_caps();
+        caps.disabled = true;
+        assert!(svm_payload_skip_reason(&caps).is_some());
+        caps = fixture_caps();
+        caps.np = false;
+        assert!(svm_payload_skip_reason(&caps).is_some());
+    }
+
+    /// Scripted payload-shape run through the exact
+    /// post-exit sequence the live loop uses (dispatch →
+    /// translate → marshal → VMM completion), without
+    /// VMRUN: serial OUTs, an IN completion, hypercall
+    /// return, HLT. The live run itself needs SVM hardware
+    /// and the bridge; this pins the wiring around it.
+    #[test]
+    fn scripted_payload_exit_sequence() {
+        let caps = fixture_caps();
+        let mut vmcb = Vmcb::zeroed();
+        let cfg = GuestConfig {
+            asid: 1,
+            entry_rip: 0x4000,
+            entry_rsp: 0x1_0000,
+            entry_rax: 0,
+            cr3_gpa: 0x1000,
+            iopm_pa: 0x20_0000,
+            msrpm_pa: 0x21_0000,
+            npt: Some(NptRoot::new(0x22_0000).unwrap()),
+            tsc_offset: 0,
+        };
+        svm::build_vmcb(&mut vmcb, &caps, &cfg).unwrap();
+        let mut guest = svm::Vcpu::new(0x23_0000, 0x24_0000, &caps, None).unwrap();
+        let mut vcpu = Vcpu::new(0);
+        let in_memslot = |gpa: u64| gpa < 0x10_0000;
+
+        // OUT 0x3f8, 'N' — exit_code for IOIO intercept.
+        vmcb.control.exit_code = 0x7b;
+        vmcb.control.exit_info_1 = (0x3f8 << 16) | (1 << 4);
+        vmcb.save.rax = b'N' as u64;
+        vmcb.control.next_rip = vmcb.save.rip + 1;
+        let dispatch = svm::dispatch_exit_with(&mut vmcb, &mut guest, &in_memslot);
+        let exit = match dispatch {
+            Dispatch::Exit(e) => e,
+            Dispatch::Reenter => panic!("IO must exit"),
+        };
+        let translated = translate_svm_exit(exit, 0, None);
+        vcpu.marshal_exit(&translated);
+        assert_eq!(get_u32(&vcpu.run_area, 8), ExitReason::Io as u32);
+        assert_eq!(vcpu.run_area[PIO_DATA_OFFSET], b'N');
+        // VMM handled the OUT; completion advances RIP.
+        let rip_before = vmcb.save.rip;
+        assert!(complete_pending(
+            PendingCompletion::Io,
+            &mut vmcb,
+            &mut guest,
+            &vcpu.run_area
+        ));
+        assert_eq!({ vmcb.save.rip }, rip_before + 1);
+
+        // IN al, 0x3f8 — VMM supplies 0x41 in the PIO page.
+        vmcb.control.exit_code = 0x7b;
+        vmcb.control.exit_info_1 = (0x3f8 << 16) | (1 << 4) | 1;
+        vmcb.save.rax = 0x1200;
+        vmcb.control.next_rip = vmcb.save.rip + 1;
+        let dispatch = svm::dispatch_exit_with(&mut vmcb, &mut guest, &in_memslot);
+        let exit = match dispatch {
+            Dispatch::Exit(e) => e,
+            Dispatch::Reenter => panic!("IO must exit"),
+        };
+        vcpu.marshal_exit(&translate_svm_exit(exit, 0, None));
+        vcpu.run_area[PIO_DATA_OFFSET] = 0x41;
+        assert!(complete_pending(
+            PendingCompletion::Io,
+            &mut vmcb,
+            &mut guest,
+            &vcpu.run_area
+        ));
+        assert_eq!({ vmcb.save.rax }, 0x1241);
+
+        // Hypercall return lands in RAX.
+        vcpu.marshal_exit(&Exit::Hypercall {
+            nr: 1,
+            args: [0; 6],
+            longmode: true,
+        });
+        crate::abi::put_u64(&mut vcpu.run_area, 32 + 56, 0xcafe);
+        assert!(complete_pending(
+            PendingCompletion::Hypercall,
+            &mut vmcb,
+            &mut guest,
+            &vcpu.run_area
+        ));
+        assert_eq!({ vmcb.save.rax }, 0xcafe);
+
+        // MMIO read completion: mov eax, [rbx]; VMM data
+        // 0x11223344 zero-extends into RAX, RIP advances.
+        let insn = decode_mmio_insn(&[0x8b, 0x03], &|_| 0).unwrap();
+        vmcb.save.rax = u64::MAX;
+        let rip_before = vmcb.save.rip;
+        vcpu.marshal_exit(&Exit::Mmio {
+            phys_addr: 0xfee0_0000,
+            data: [0; 8],
+            len: 4,
+            is_write: false,
+        });
+        vcpu.run_area[40..44].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        assert!(complete_pending(
+            PendingCompletion::Mmio(insn),
+            &mut vmcb,
+            &mut guest,
+            &vcpu.run_area
+        ));
+        assert_eq!({ vmcb.save.rax }, 0x1122_3344);
+        assert_eq!({ vmcb.save.rip }, rip_before + 2);
+    }
+}

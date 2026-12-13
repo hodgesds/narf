@@ -38,6 +38,11 @@ const DEVICE_WINDOW_VIRT: u64 = 0xFFFF_FF80_0000_0000;
 static CONSOLE_PHYS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(PL011_QEMU_VIRT);
 
+/// UARTCLK of the boot console in Hz, 0 when the devicetree states no
+/// rate. Starts at QEMU virt's, matching [`CONSOLE_PHYS`]'s start.
+static CONSOLE_CLOCK_HZ: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(24_000_000);
+
 /// Whether the boot page tables map `base` as Device memory. QEMU virt's
 /// layout maps the first GiB Device; a board the loader put below 1 GiB
 /// (`low_board`, see `frame::aarch64::loaded_low`) has RAM there and its
@@ -52,31 +57,44 @@ pub fn boot_device_window(base: u64, low_board: bool) -> bool {
 
 /// Pick the boot console from the devicetree: the PL011 `/chosen`
 /// `stdout-path` names, or failing that the first enabled one
-/// ([`narf_firmware_fdt::console::stdout_pl011`]), as long as the boot page
-/// tables map it Device ([`boot_device_window`]). Otherwise QEMU virt's
-/// [`PL011_QEMU_VIRT`], which is what NARF always used. Records the choice
-/// for [`parse_raw`] and returns it.
+/// ([`narf_firmware_fdt::console::stdout_pl011_node`]), as long as the boot
+/// page tables map it Device ([`boot_device_window`]). Otherwise QEMU
+/// virt's [`PL011_QEMU_VIRT`], which is what NARF always used. Records
+/// the choice for [`parse_raw`] and returns its base and UARTCLK — the
+/// clock only when the tree states a rate (QEMU virt's 24 MHz on the
+/// fallback base; `None` on the Pi 4, whose tree states none).
 ///
 /// # Safety
 /// As [`locate_dtb`]: called on the boot CPU before the boot identity map is
 /// dropped, with the devicetree the loader passed still in place.
-pub unsafe fn select_console(raw: &RawBootInfo, low_board: bool) -> PhysAddr {
+pub unsafe fn select_console(raw: &RawBootInfo, low_board: bool) -> (PhysAddr, Option<u32>) {
     const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
     // SAFETY: caller contract.
     let blob = unsafe { locate_dtb(raw) }
         // SAFETY: the loader's devicetree, readable through the boot map; the
         // parser checks the magic and caps the size.
         .and_then(|p| unsafe { narf_firmware_fdt::discover(p.raw() as usize, MAX_DTB_SIZE) });
-    let base = blob
-        .and_then(narf_firmware_fdt::console::stdout_pl011)
-        .filter(|&b| boot_device_window(b, low_board))
-        .unwrap_or(PL011_QEMU_VIRT);
+    let node = blob
+        .and_then(narf_firmware_fdt::console::stdout_pl011_node)
+        .filter(|node| boot_device_window(node.base, low_board));
+    let (base, clock_hz) = match node {
+        Some(node) => (node.base, node.clock_hz),
+        None => (PL011_QEMU_VIRT, Some(24_000_000)),
+    };
     CONSOLE_PHYS.store(base, core::sync::atomic::Ordering::Relaxed);
-    PhysAddr::new(base)
+    CONSOLE_CLOCK_HZ.store(clock_hz.unwrap_or(0), core::sync::atomic::Ordering::Relaxed);
+    (PhysAddr::new(base), clock_hz)
 }
 
 fn console_phys() -> u64 {
     CONSOLE_PHYS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+fn console_clock_hz() -> Option<u32> {
+    match CONSOLE_CLOCK_HZ.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        hz => Some(hz),
+    }
 }
 
 /// Drop the part of each `/memory` range below [`RAM_FLOOR`], compacting
@@ -719,6 +737,7 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         // private root, the kernel keeps reaching the UART through
         // this high-VA window.
         uart_virt: VirtAddr::new(DEVICE_WINDOW_VIRT | console_phys()),
+        uart_clock_hz: console_clock_hz(),
         dtb_phys,
         // ACPI-preferred with DT fallback (#3222): the RSDP address
         // the EFI configuration table published, if any. `None` on

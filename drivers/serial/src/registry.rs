@@ -56,13 +56,16 @@ pub struct UartInfo {
     pub base: UartBase,
     /// Register stride (log2). 0 = 1 byte, 2 = 4 bytes (LPSS).
     pub reg_shift: u8,
-    /// Input clock frequency in Hz the probe programmed against.
+    /// Input clock frequency in Hz the probe programmed against;
+    /// 0 when the platform states no rate (a devicetree PL011 whose
+    /// clock provider carries no `clock-frequency`).
     pub clock_hz: u32,
     /// IRQ line (ISA-style), if assigned.
     pub irq: Option<u8>,
     /// Human-readable name (e.g. "COM1").
     pub name: &'static str,
-    /// Baud rate currently programmed.
+    /// Baud rate currently programmed; 0 when the probe did not
+    /// program the port and does not know its rate.
     pub baud: u32,
     /// Which UART hardware family this entry describes — the
     /// handle a consumer rebuilds from it.

@@ -97,17 +97,18 @@ for the kernel being built; and the `.ko` is staged in the initramfs and
 autoloaded at boot via the embedded `modules_load=`, exactly as a
 release-shipped module loads. `"m"` is never a silent `"n"` or `"y"`.
 
-Only eight keys accept `"m"` today — net `aqc1xx`, `e1000`, `i40e`, `igc`,
-`ixgbe` (82599/X540 only; X550/X550EM/E610 stay built-in only), `mlx4`,
-`realtek`, and storage `nvme` — because only those have a dual-build crate
-with a real in-module datapath. `"m"` on any of the other 17 net/storage
-keys is a hard error naming the driver: their module crates are
+Only nine keys accept `"m"` today — net `aqc1xx`, `e1000`, `forcedeth`,
+`i40e`, `igc`, `ixgbe` (82599/X540 only; X550/X550EM/E610 stay
+built-in only), `mlx4`, `realtek`, and storage `nvme` — because only
+those have a dual-build crate with a real in-module datapath. `"m"` on
+any of the other 16 net/storage keys is a hard error naming the
+driver: their module crates are
 registration-only and would refuse every device. GPU keys do not exist yet.
 
 When a driver is `"m"` while its group still has `"y"` siblings, the
 built-in crate does not claim the device: the `*-module-only` feature (or
 its equivalent) is engaged for that driver — `e1000`, `mlx4`, `realtek`
-(RTL8125 only), `nvme`, plus `igc` and `aqc1xx` — so the early-loaded
+(RTL8125 only), `nvme`, plus `igc`, `aqc1xx` and `forcedeth` — so the early-loaded
 `.ko` owns the device. A raw `--features` flag cannot turn an `"m"`
 driver back into a built-in; the module set comes from the TOML only.
 
@@ -269,7 +270,7 @@ The v7.0.0 release ships a loadable-module set of 18 drivers with real
 in-module datapaths, per architecture — wireless ath9k, ath10k, ath11k,
 iwlwifi, mt76, brcm, rtw, rtl; wired e1000, igc, aqc1xx, mlx4, realtek;
 NVMe; USB ftdi and usb-storage; platform thinkpad-led and audio-micmute.
-GPU drivers have no loadable form yet, and 28 registration-only crates
+GPU drivers have no loadable form yet, and 25 registration-only crates
 are excluded — their `.ko` would register device IDs and then refuse
 every device.
 
@@ -283,9 +284,9 @@ config keys yet, so they stay built in and their `.ko` files keep coming
 from a standalone `build-module` step. The aarch64 release image is not
 config-driven — its UEFI image path cannot stage modules yet — so it
 keeps the all-built-in kernel and builds its `.ko` files in the standalone
-step: the same 18 plus `i40e` and `ixgbe` (82599/X540), which are valid
-`"m"` keys that `configs/release.toml` keeps built in on x86_64, so 20
-in all.
+step: the same 18 plus `forcedeth`, `i40e` and `ixgbe` (82599/X540),
+which are valid `"m"` keys that `configs/release.toml` keeps built in
+on x86_64, so 21 in all.
 
 On x86_64, the release EFI image carries the set in its initramfs and
 autoloads it at boot, so the drivers are live before PCI probing. That
@@ -305,7 +306,7 @@ domain rules above still hold. The release set is unsigned and the
 release image is built to permit unsigned modules. The initramfs copies
 are ABI-stamped for the release kernel. Of the packaged and asset copies,
 the 6 config-driven ones are stamped too (they are copied from the image
-build); the 12 from the standalone step on x86_64 — and all 20 on
+build); the 12 from the standalone step on x86_64 — and all 21 on
 aarch64 — are built without a `--kernel-abi` stamp, so whether the
 loader accepts those against the release kernel is first-tag
 verification.

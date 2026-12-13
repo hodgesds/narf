@@ -29,8 +29,13 @@
 //!   forced-exit flag, HLT wait queue), `kvm_run` exit
 //!   marshalling, regs/sregs storage, default-deny MSRs,
 //!   CPUID2 filtering. Execution is behind
-//!   [`vcpu::VcpuBackend`], implemented by the SVM/VMX lanes;
-//!   with no backend, `KVM_RUN` is `ENOSYS` + `FAIL_ENTRY`.
+//!   [`vcpu::VcpuBackend`]; with no backend, `KVM_RUN` is
+//!   `ENOSYS` + `FAIL_ENTRY`.
+//! - `backend` (x86_64): the `KVM_RUN` wiring — SVM live
+//!   path (memslot→NPT sync, state sync, VMRUN loop, exit
+//!   translation incl. decoded MMIO), VMX exit translation
+//!   against #3545's shape with honest `ENOSYS` entry until
+//!   it merges, EPT memslot sync shared with NPT.
 //! - [`irq`]: userspace-irqchip injection path —
 //!   `KVM_INTERRUPT`, irqfd/ioeventfd tables and matching, GSI
 //!   routing types.
@@ -41,20 +46,26 @@
 //!   (misc 10:232), capability-gated open, ioctl marshalling
 //!   plans, fd-creation rollback, run-area mmap validation.
 //!   The devfs `FileOps` adapter lives in
-//!   `filesystem/src/devfs_kvm.rs`.
+//!   `filesystem/src/devfs_kvm.rs` and installs VM/vCPU fds
+//!   reserve-first (`IoctlContext::reserve_fd` +
+//!   `ReservedFd::install` with `INSTALL_O_RDWR`, #3546), so
+//!   `EMFILE` is reported before dispatch creates anything.
 //! - [`abi`]: ioctl numbers, capability ids and the extended
 //!   UAPI structs. Core types (`kvm_regs`/`kvm_sregs`/
 //!   `kvm_run`/memory-region) are owned by
 //!   `compat/linux-kvm-uapi` (#3465) and are marshalled as
 //!   byte buffers here until that merges.
 //!
-//! What is NOT here: VMRUN/VMLAUNCH and exit handling
-//! (sibling lanes; `KVM_RUN` is `ENOSYS` until that wiring
-//! lands), EPT/NPT construction (#3465), in-kernel
-//! irqchip/PIT (P3b), eventfd subsystem hookup, hardware
-//! validation. The devfs node is registered by the
-//! filesystem adapter above, visible only with a selectable
-//! backend. Nothing in this crate has run a guest.
+//! What is NOT here: VMX entry wiring in the backend
+//! (VMLAUNCH lives in #3545; the backend's VMX entry is
+//! honest `ENOSYS` until it is wired through), in-kernel
+//! irqchip/PIT (P3b), the bridge that constructs a backend
+//! per VM, pins its pages and enables the vendor on the
+//! CPU, the memory manager's pin authority, eventfd
+//! subsystem hookup, hardware validation. The devfs node
+//! is registered by the filesystem adapter above, visible
+//! only with a selectable backend. Nothing in this crate
+//! has run a guest on hardware yet.
 
 #![no_std]
 #![deny(missing_debug_implementations)]
@@ -62,6 +73,8 @@
 extern crate alloc;
 
 pub mod abi;
+#[cfg(target_arch = "x86_64")]
+pub mod backend;
 pub mod chardev;
 pub mod clock;
 pub mod host;

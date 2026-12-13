@@ -570,10 +570,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         let mut blocks = inode.blocks;
         let mut block_no = st.block_no;
+        // The old block is released only after the inode slot below no
+        // longer names it. Releasing first (the old order) left a crash
+        // window on a non-journaled volume where `i_file_acl` named a
+        // freed block, or a shared block whose refcount had already been
+        // decremented for a reference this inode still held — the
+        // dangling-xattr state e2fsck reports. Released last, the same
+        // crash leaves at most an allocated block nothing names, a leak
+        // e2fsck reclaims. On a journaled volume all of it is one
+        // transaction either way.
+        let mut release_old = None;
         if in_block.is_empty() {
             if block_no != 0 {
-                self.release_xattr_block(block_no).await?;
                 blocks = blocks.saturating_sub(spb);
+                release_old = Some(block_no);
                 block_no = 0;
             }
         } else if block_no != 0 && st.block_refcount <= 1 {
@@ -586,7 +596,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 return Err(e);
             }
             if block_no != 0 {
-                self.release_xattr_block(block_no).await?;
+                release_old = Some(block_no);
             } else {
                 blocks = blocks.saturating_add(spb);
             }
@@ -607,7 +617,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         st.raw[104..108].copy_from_slice(&(block_no as u32).to_le_bytes());
         st.raw[118..120].copy_from_slice(&((block_no >> 32) as u16).to_le_bytes());
         let _ = metadata_csum::write_inode_checksum(&self.superblock, inode_no, &mut st.raw);
-        self.write_byte_range(st.raw_off, &st.raw).await?;
+        if let Err(e) = self.write_byte_range(st.raw_off, &st.raw).await {
+            // The slot still names the old block; a fresh one is ours to
+            // give back rather than leak.
+            if block_no != 0 && Some(block_no) != release_old && st.block_no != block_no {
+                let _ = self.free_block(block_no).await;
+            }
+            return Err(e);
+        }
         // Keep the cached inode identical to what was just written, as
         // the `write_inode` funnel does (root cache included).
         if inode_no == super::super::EXT2_ROOT_INO {
@@ -615,6 +632,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         if let Some(node) = self.icache_get(inode_no) {
             node.set_cached_inode(inode);
+        }
+        // Only now, with the slot naming the new state, may the old block
+        // go. A failure here leaks it (or leaves a shared refcount one
+        // high); the attribute set itself is already stored.
+        if let Some(old) = release_old {
+            self.release_xattr_block(old).await?;
         }
         Ok(())
     }
@@ -628,11 +651,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if block_no == 0 {
             return Ok(());
         }
-        self.release_xattr_block(block_no).await?;
+        // Clear the slot's pointer before releasing the block, as
+        // `xattr_store` does: a crash between the two then leaks the
+        // block instead of leaving `i_file_acl` naming a freed one.
         raw[104..108].fill(0);
         raw[118..120].fill(0);
         let _ = metadata_csum::write_inode_checksum(&self.superblock, inode_no, &mut raw);
-        self.write_byte_range(raw_off, &raw).await
+        self.write_byte_range(raw_off, &raw).await?;
+        self.release_xattr_block(block_no).await
     }
 
     /// `listxattr`: NUL-separated names, `system.posix_acl_*` included.

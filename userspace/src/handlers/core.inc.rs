@@ -2679,6 +2679,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::NoDevice => 19, // ENODEV
                         narf_filesystem::FsError::Deadlock => 35, // EDEADLK
                         narf_filesystem::FsError::NoLocks => 37,  // ENOLCK
+                        narf_filesystem::FsError::TooManyOpenFiles => 24, // EMFILE
                         narf_filesystem::FsError::OutOfMemory => 12,
                         narf_filesystem::FsError::QuotaExceeded => 122,
                         narf_filesystem::FsError::FileTooLarge => 27, // EFBIG
@@ -5861,6 +5862,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::Interrupted => EINTR,
         narf_filesystem::FsError::Deadlock => EDEADLK,
         narf_filesystem::FsError::NoLocks => ENOLCK,
+        narf_filesystem::FsError::TooManyOpenFiles => EMFILE,
     }
 }
 

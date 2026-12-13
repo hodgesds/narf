@@ -11,5 +11,11 @@ repository.workspace = true
 name = "narf_virt"
 path = "src/lib.rs"
 
+# Vendor execution (SVM today, VMX with #3545) lives in arch;
+# virt owns the ABI and the wiring. x86_64-only: on aarch64
+# the crate builds without a backend and KVM_RUN is ENOSYS.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+narf-arch = { path = "../arch" }
+
 [lints]
 workspace = true

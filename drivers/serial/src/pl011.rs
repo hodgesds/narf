@@ -116,57 +116,123 @@ impl Pl011 {
     }
 }
 
-/// QEMU `virt` PL011 UART0 MMIO base — the machine's only PL011.
-/// Same address the early console uses (`boot::aarch64::
-/// PL011_QEMU_VIRT`; `frame::bare_main` early-inits the console
-/// there). Real ARM boards enumerate their PL011s from the device
-/// tree (#1054); this covers the QEMU target until that lands.
+/// QEMU `virt` PL011 UART0 MMIO base — the machine's only PL011, and
+/// the fallback when the devicetree enumerates none (a DTB-less boot).
+/// Same address the early console falls back to
+/// (`boot::aarch64::PL011_QEMU_VIRT`).
 #[cfg(target_arch = "aarch64")]
 pub const QEMU_VIRT_PL011_BASE: u64 = 0x0900_0000;
 
-/// Registry name for the QEMU virt PL011.
-pub const PL011_NAME: &str = "PL011-0";
+/// QEMU `virt` UARTCLK, for the fallback registration.
+#[cfg(target_arch = "aarch64")]
+const QEMU_VIRT_PL011_CLOCK_HZ: u32 = 24_000_000;
+
+/// Registry names for enumerated PL011s, in devicetree order. The
+/// first is the name H5's `bt-h5=PL011-0` has always bound.
+pub const PL011_NAMES: [&str; 8] = [
+    "PL011-0", "PL011-1", "PL011-2", "PL011-3", "PL011-4", "PL011-5", "PL011-6", "PL011-7",
+];
+
+/// Registry name for the first PL011.
+pub const PL011_NAME: &str = PL011_NAMES[0];
 
 /// Register the PL011 platform driver.
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     narf_init::register(Stage::Subsys, "pl011", || {
         #[cfg(target_arch = "aarch64")]
-        register_qemu_virt_pl011();
+        register_pl011s();
         let _ = writeln!(
             Writer,
             "  serial: ARM PrimeCell PL011 UART driver registered"
         );
-        // Placeholder: parse DeviceTree for `arm,pl011` compatible strings.
         InitResult::Ok
     });
 }
 
-/// Publish the QEMU virt PL011 in the serial registry so H5
-/// (`bt-h5=PL011-0`) and other registry consumers can find it.
+/// Publish every PL011 the devicetree enumerates
+/// (`narf_firmware_fdt::console::pl011_nodes`: enabled `arm,pl011`
+/// nodes, `reg` translated through parent `ranges` — the Pi 4's
+/// uart0 at 0xfe20_1000, not its 0x7e20_1000 bus address) in the
+/// serial registry, so H5 (`bt-h5=PL011-0`) and other registry
+/// consumers can find them. A tree that enumerates none — or no
+/// tree at all — keeps the QEMU `virt` registration this replaced.
 ///
-/// The console already programmed this UART (8N1, 115200 baud
-/// against the 24 MHz UARTCLK) at early init; registration does not
-/// steal it — only an explicit `bt-h5=` opt-in binds it. A second
-/// entry for the same base (e.g. from a future DT enumeration) is
-/// skipped so one physical port never gets two registry entries.
+/// Registration does not steal a port: the console UART keeps its
+/// firmware/console line settings and only an explicit `bt-h5=`
+/// opt-in binds a registry entry. A base already registered is
+/// skipped so one physical port never gets two entries.
 ///
-/// The register window is mapped here (the probe owns the mapping)
+/// The clock is the rate the tree states, or 0 when it states none
+/// (the Pi 4): no rate is invented for a port whose divisors nobody
+/// here programs. Baud is 115200 only for the console UART, whose
+/// line the firmware or the early console set; other ports report
+/// 0 (unknown) rather than a rate nobody programmed.
+///
+/// Each register window is mapped here (the probe owns the mapping)
 /// and the VA published in the entry: consumers rebuild their
 /// handles from `virt`, never from the physical base.
 #[cfg(target_arch = "aarch64")]
-fn register_qemu_virt_pl011() {
+fn register_pl011s() {
+    const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
+    let blob = narf_bus::boot_dtb().and_then(|phys| {
+        // SAFETY: the boot path reserved the DTB in RAM the direct
+        // map covers; `discover` checks the header and bounds the
+        // slice by `totalsize`.
+        unsafe { narf_firmware_fdt::discover(phys.raw() as usize, MAX_DTB_SIZE) }
+    });
+    let mut registered = 0usize;
+    if let Some(blob) = blob {
+        let console = narf_firmware_fdt::console::stdout_pl011(blob);
+        let blank = narf_firmware_fdt::console::Pl011Node {
+            base: 0,
+            size: 0,
+            clock_hz: None,
+        };
+        let mut nodes = [blank; PL011_NAMES.len()];
+        let n = narf_firmware_fdt::console::pl011_nodes(blob, &mut nodes);
+        for (index, node) in nodes[..n].iter().enumerate() {
+            let baud = if Some(node.base) == console {
+                115_200
+            } else {
+                0
+            };
+            if register_pl011(
+                node.base,
+                node.clock_hz.unwrap_or(0),
+                baud,
+                PL011_NAMES[index],
+            ) {
+                registered += 1;
+            }
+        }
+    }
+    if registered == 0 {
+        register_pl011(
+            QEMU_VIRT_PL011_BASE,
+            QEMU_VIRT_PL011_CLOCK_HZ,
+            115_200,
+            PL011_NAME,
+        );
+    }
+}
+
+/// Map and register one PL011. `false` when its base is already
+/// registered or the window cannot be mapped.
+#[cfg(target_arch = "aarch64")]
+fn register_pl011(base_raw: u64, clock_hz: u32, baud: u32, name: &'static str) -> bool {
     use crate::registry::UartFamily;
-    let base = PhysAddr::new(QEMU_VIRT_PL011_BASE);
+    let base = PhysAddr::new(base_raw);
     if crate::registry::uarts()
         .iter()
         .any(|u| u.base == UartBase::Mmio(base))
     {
-        return;
+        return false;
     }
-    // SAFETY: the QEMU virt PL011 is a real device MMIO window; len
-    // covers the register block. Ioremap mappings persist until
-    // explicit iounmap, so the published VA stays valid.
+    // SAFETY: the base is a PL011 register window the devicetree (or
+    // the QEMU virt fallback) describes; len covers the register
+    // block. Ioremap mappings persist until explicit iounmap, so
+    // the published VA stays valid.
     let mapping = match unsafe {
         narf_memory::ioremap::ioremap(
             base.raw(),
@@ -178,9 +244,9 @@ fn register_qemu_virt_pl011() {
         Err(_) => {
             let _ = writeln!(
                 Writer,
-                "  serial-pl011: ioremap of QEMU virt PL011 failed; not registered"
+                "  serial-pl011: ioremap of PL011 at {base_raw:#x} failed; not registered"
             );
-            return;
+            return false;
         }
     };
     crate::registry::register(crate::registry::UartInfo {
@@ -188,17 +254,16 @@ fn register_qemu_virt_pl011() {
         // PL011 offsets are absolute byte offsets; the stride is an
         // 8250 concept and unused by the PL011 handle.
         reg_shift: 0,
-        // QEMU virt UARTCLK; the console programs 13/1 divisors
-        // against it for 115200 baud (`console::aarch64`).
-        clock_hz: 24_000_000,
-        // The virt PL011 IRQ is a GIC SPI, not an ISA-style line;
-        // the byte port is polled and never uses it.
+        clock_hz,
+        // The PL011 IRQ is a GIC SPI, not an ISA-style line; the
+        // byte port is polled and never uses it.
         irq: None,
-        name: PL011_NAME,
-        baud: 115_200,
+        name,
+        baud,
         kind: UartFamily::Pl011,
         virt: Some(mapping.va()),
     });
+    true
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -310,5 +375,24 @@ pub mod tests {
     kernel_test_in!(
         "drivers/serial/pl011",
         smoke_pl011_registry_entry_round_trips_kind
+    );
+
+    /// Enumerated PL011s get distinct registry names in devicetree
+    /// order, and the first keeps the historical `PL011-0` that
+    /// `bt-h5=` binds.
+    fn smoke_pl011_registry_names_are_distinct() -> TestResult {
+        if PL011_NAME != "PL011-0" || PL011_NAMES[0] != PL011_NAME {
+            return TestResult::Fail("first PL011 must keep the PL011-0 name");
+        }
+        for (i, name) in PL011_NAMES.iter().enumerate() {
+            if PL011_NAMES[..i].contains(name) {
+                return TestResult::Fail("PL011 registry names must be distinct");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/serial/pl011",
+        smoke_pl011_registry_names_are_distinct
     );
 }

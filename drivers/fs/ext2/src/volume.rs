@@ -1453,7 +1453,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// [`Self::write_byte_range`] with Force Unit Access on every sector:
     /// for the superblock state changes that must be on media before any
-    /// write that depends on them ([`sb_state`]).
+    /// write that depends on them ([`sb_state`]). The caller reconciles
+    /// the running transaction's copy itself
+    /// ([`Self::patch_running_sb`]): copying `src` over it wholesale
+    /// would roll back the transaction's uncommitted counters.
     pub(crate) async fn write_byte_range_fua(
         &self,
         byte_off: u64,
@@ -1462,9 +1465,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if self.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        // The running transaction's copy of these blocks gets the same
-        // bytes, so its checkpoint does not put the old ones back.
-        self.patch_running(byte_off, src);
         let result = self.write_byte_range_device(byte_off, src, true).await;
         let first_page = byte_off / PAGE_SIZE as u64;
         let end_page = (byte_off + src.len() as u64).div_ceil(PAGE_SIZE as u64);

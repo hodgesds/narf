@@ -95,6 +95,9 @@ pub(crate) struct Jbd {
     /// The last commit's time, so commit times never go backwards (recovery
     /// tells a stale log by an older commit time).
     last_commit_sec: AtomicU64,
+    /// The periodic commit timer has been spawned (once per mount, however
+    /// often the volume remounts read-write).
+    timer_started: AtomicBool,
 }
 
 impl core::fmt::Debug for Jbd {
@@ -126,6 +129,7 @@ impl Jbd {
             limit,
             started_ns: AtomicU64::new(0),
             last_commit_sec: AtomicU64::new(0),
+            timer_started: AtomicBool::new(false),
         }
     }
 
@@ -266,31 +270,33 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(())
     }
 
-    /// A write that goes to the device directly (a superblock state change
-    /// with FUA) also lands in the running copy of the blocks it covers, so
-    /// the checkpoint cannot put back the bytes it replaced.
-    pub(crate) fn patch_running(&self, byte_off: u64, src: &[u8]) {
+    /// Apply a superblock update that has just been written to the device
+    /// with FUA ([`super::sb_state`]) to the running transaction's copy of
+    /// the superblock block, if it has one: the same edit `f`, the same
+    /// `s_wtime`, a fresh `s_checksum` — but the transaction's own
+    /// counters, `s_last_orphan` and feature bits stay, so its checkpoint
+    /// neither puts back the state the FUA write replaced nor loses the
+    /// accounting it has not committed yet.
+    pub(crate) fn patch_running_sb(&self, f: &mut impl FnMut(&mut [u8]), now: u64) {
         let Some(jbd) = self.jbd.as_ref() else {
             return;
         };
         let bs = self.block_size() as u64;
+        let block = 1024 / bs;
+        let at = (1024 % bs) as usize;
         let mut running = jbd.running.lock();
-        if running.is_empty() {
+        let Some(copy) = running.get_mut(&block) else {
             return;
-        }
-        let mut cursor = 0usize;
-        while cursor < src.len() {
-            let abs = byte_off + cursor as u64;
-            let block = abs / bs;
-            let in_block = (abs % bs) as usize;
-            let take = (src.len() - cursor).min(bs as usize - in_block);
-            if let Some(copy) = running.get_mut(&block) {
-                let mut bytes = copy.to_vec();
-                bytes[in_block..in_block + take].copy_from_slice(&src[cursor..cursor + take]);
-                *copy = Arc::from(bytes);
-            }
-            cursor += take;
-        }
+        };
+        let mut bytes = copy.to_vec();
+        f(&mut bytes[at..at + 1024]);
+        bytes[at + 0x30..at + 0x34].copy_from_slice(&(now as u32).to_le_bytes());
+        bytes[at + 0x274] = (now >> 32) as u8;
+        let _ = super::metadata_csum::write_superblock_checksum(
+            &self.superblock,
+            &mut bytes[at..at + 1024],
+        );
+        *copy = Arc::from(bytes);
     }
 
     /// Blocks `start..start + len` were freed in the running transaction:
@@ -479,7 +485,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 .map_err(|_| FsError::InvalidData)?;
         }
         jbd.set_active(true);
-        if timer {
+        if timer && !jbd.timer_started.swap(true, Ordering::AcqRel) {
             self.spawn_commit_timer();
         }
         Ok(())
@@ -526,10 +532,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     let Some(vol) = weak.upgrade() else {
                         return;
                     };
-                    if !vol.journaling() {
-                        return;
-                    }
-                    if vol.journal_aged() {
+                    // A read-only remount does not stop the timer: the
+                    // volume may remount read-write, and the timer is
+                    // spawned only once (above), so it must still be
+                    // here to commit what that mount writes.
+                    if vol.journaling() && vol.journal_aged() {
                         let _update = vol.lock_inode_updates().await;
                         let _ = vol.journal_commit().await;
                     }

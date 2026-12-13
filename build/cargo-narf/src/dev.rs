@@ -5214,6 +5214,7 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
     ("narf-drivers-gpu-intel", "intel_gpu", "Intel GPU"),
     ("narf-drivers-net-realtek", "realtek", "RTL8125 module"),
     ("narf-drivers-net-mlx4", "mlx4", "ConnectX-3 module"),
+    ("narf-drivers-net-forcedeth", "forcedeth", "nForce module"),
     // The whole Atlantic driver (AQC1xx) over the KABI.
     ("narf-drivers-net-aqc1xx", "aqc1xx", "AQC1xx module"),
     // WCN6855 over the KABI.
@@ -5257,6 +5258,7 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-gpu-intel", &["modules/e2e/intel-gpu"]),
     ("narf-drivers-net-realtek", &["modules/e2e/wired"]),
     ("narf-drivers-net-mlx4", &["modules/e2e/wired"]),
+    ("narf-drivers-net-forcedeth", &["modules/e2e/wired"]),
     ("narf-drivers-net-aqc1xx", &["modules/e2e/aqc1xx"]),
     ("narf-drivers-wireless-ath11k", &["modules/e2e/ath11k"]),
     ("narf-drivers-wireless-mt76", &["modules/e2e/mt76"]),

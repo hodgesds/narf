@@ -68,7 +68,29 @@ only), `GET/SET_TSC_KHZ`.
 
 Exit marshalling covers IO (data at PIO page offset 4096),
 MMIO, HLT, SHUTDOWN, FAIL_ENTRY, INTR, SYSTEM_EVENT,
-EXCEPTION, UNKNOWN at Linux `kvm_run` offsets.
+EXCEPTION, HYPERCALL, IRQ_WINDOW_OPEN, INTERNAL_ERROR,
+UNKNOWN at Linux `kvm_run` offsets.
+
+## Backend wiring (`backend.rs`, x86_64)
+
+`VcpuBackend::run` receives the VM's memslot registry.
+The SVM backend syncs registry → NPT leaves before every
+entry (pin authority injected; `NoPinAuthority` refuses
+every slot, frame/TCB HPAs always refused), syncs
+regs/sregs/MSRs into the VMCB, consumes pending
+IO/MMIO/hypercall completions from the run page, injects
+pending interrupts or arms the interrupt window, enters
+via VMRUN, and translates exits (IO, decoded MMIO, HLT,
+SHUTDOWN, FAIL_ENTRY, INTR, SYSTEM_EVENT, HYPERCALL,
+IRQ_WINDOW_OPEN, INTERNAL_ERROR for emulation failures
+such as string IO or undecoded MMIO, UNKNOWN). VMX entry
+is honest `ENOSYS` until #3545 merges; its exit
+translation is written against that PR's `ExitKind`
+shape, and EPT memslot sync shares the NPT code path.
+Hardware untested; the chardev bridge (backend
+construction, page pinning, per-CPU enable) and the
+memory manager's pin authority are the remaining seams
+before a payload can run.
 
 ## vCPU thread model
 
@@ -122,15 +144,16 @@ virtio-ccw ioeventfd → `EINVAL`.
 
 ## Path to first guest
 
-1. #3465 merges (EPT/NPT + core UAPI types); adopt typed
-   structs here, wire memslot registry → EPT/NPT builder.
-2. SVM or VMX execution lane implements `VcpuBackend`
-   (entry/exit, MSR/CPUID intercepts default-deny).
-3. Chardev bridge: devfs node, fd allocation, copy_from/to
-   user, mmap of the run area, HLT wait-queue sleeping,
-   eventfd hookup, memory-manager pin validator.
-4. Minimal VMM (own test program, then firecracker-class)
-   runs the P1 payload; then P3a userspace-irqchip Linux
+1. Done: EPT/NPT + core UAPI types (#3465), SVM execution
+   (#3543), backend/memslot wiring (#3551), `KVM_RUN`
+   backend wiring (this slice). VMX entry is #3545.
+2. Chardev bridge: devfs node, fd allocation (the
+   fd-install primitive), copy_from/to user, mmap of the
+   run area, HLT wait-queue sleeping, eventfd hookup,
+   memory-manager pin authority, per-CPU vendor enable,
+   backend construction per vCPU.
+3. Minimal VMM (#3554 skeleton) runs the payload on SVM
+   hardware/nested; then P3a userspace-irqchip Linux
    guest to initramfs.
 
 ## Decisions owed (Daniel)
