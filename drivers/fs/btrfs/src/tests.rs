@@ -489,6 +489,20 @@ fn writable_sparse(sparse: &[u8]) -> Arc<WritableSparseDevice> {
     })
 }
 
+impl WritableSparseDevice {
+    /// An independent copy of the image as it stands: what a power cut
+    /// would leave on this device while the others move on.
+    fn clone_image(&self) -> Arc<WritableSparseDevice> {
+        Arc::new(WritableSparseDevice {
+            runs: self.runs.clone(),
+            total: self.total,
+            lba_size: self.lba_size,
+            reads: core::sync::atomic::AtomicUsize::new(0),
+            overlay: narf_lib::sync::IrqSafeSpinLock::new(self.overlay.lock().clone()),
+        })
+    }
+}
+
 fn blank_writable(total: u64) -> Arc<WritableSparseDevice> {
     Arc::new(WritableSparseDevice {
         runs: Vec::new(),
@@ -1695,6 +1709,60 @@ fn smoke_btrfs_device_lifecycle() -> TestResult {
 }
 
 kernel_test_in!("drivers/fs/btrfs/lifecycle", smoke_btrfs_device_lifecycle);
+
+/// The crash windows of device replace and remove scan as a set no
+/// committed superblock describes, with the filesystem intact: replace
+/// writes the replacement's superblock (same devid) before zeroing the
+/// source's, and remove commits `num_devices - 1` to the survivors
+/// before zeroing the removed member. Both must mount — the duplicate
+/// devid deduped, the stale excess member dropped — not fail outright.
+fn smoke_btrfs_mount_after_replace_remove_crash_windows() -> TestResult {
+    use narf_filesystem::FsInstance;
+
+    let devices = writable_sparse_devices(FIXTURE_RAID1);
+    // Replace window: two devices, one devid, identical superblocks.
+    let duplicated = alloc::vec![
+        devices[0].clone(),
+        devices[0].clone_image(),
+        devices[1].clone(),
+    ];
+    let vol = match mount_writable_devices(&duplicated) {
+        Ok(vol) if vol.superblock().num_devices == 2 && vol.supports_writes() => vol,
+        _ => return TestResult::Fail("duplicate-devid replace window did not mount writable"),
+    };
+    let payload = match poll_once(vol.root().lookup_async("payload.bin")) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("payload missing after duplicate-devid mount"),
+    };
+    if read_all(&payload, FIXTURE_SPARSE.len() + 1).as_deref() != Some(FIXTURE_SPARSE) {
+        return TestResult::Fail("duplicate-devid mount read wrong payload bytes");
+    }
+
+    // Remove window: the removed member's superblock as it stood before
+    // the removal commit, scanned beside the survivors.
+    let added = blank_writable(devices[0].total);
+    let added_async =
+        narf_block::SyncBlock::new(added.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+    if !matches!(poll_once(vol.add_device(added_async)), Some(Ok(3))) {
+        return TestResult::Fail("device add failed");
+    }
+    let _ = poll_once(vol.sync_to_disk());
+    let stale = added.clone_image();
+    if !matches!(poll_once(vol.remove_device(3)), Some(Ok(()))) {
+        return TestResult::Fail("device remove failed");
+    }
+    let _ = poll_once(vol.sync_to_disk());
+    let with_stale = alloc::vec![devices[0].clone(), devices[1].clone(), stale];
+    match mount_writable_devices(&with_stale) {
+        Ok(vol) if vol.superblock().num_devices == 2 && vol.supports_writes() => TestResult::Pass,
+        _ => TestResult::Fail("stale removed member did not mount writable"),
+    }
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs/lifecycle",
+    smoke_btrfs_mount_after_replace_remove_crash_windows
+);
 
 fn smoke_btrfs_balance_profile_conversion() -> TestResult {
     use narf_filesystem::FsInstance;
