@@ -49,6 +49,11 @@ pub mod battery_charge;
 /// ACPI battery hooks (`battery_hook_register`).
 #[cfg(target_arch = "x86_64")]
 pub mod battery_hook;
+/// VideoCore mailbox + firmware property interface
+/// (`brcm,bcm2835-mbox`, Pi 4): framebuffer and firmware-clock
+/// tags over the property channel. Polling only; no coherent
+/// buffer allocator yet, so consumers supply the bus address.
+pub mod bcm2835_mbox;
 #[cfg(target_arch = "x86_64")]
 pub mod buttons;
 /// EC uses x86 I/O ports (`narf_arch::x86_64::io_port`); not present
@@ -314,6 +319,9 @@ pub fn register_initcalls() {
             InitResult::NotPresent
         }
     });
+    // bcm2835-mbox: claim the VideoCore mailbox node on DT
+    // boards (Pi 4); binds nothing where the node is absent.
+    bcm2835_mbox::register_dt_driver();
     narf_init::register(Stage::Subsys, "acpi-battery", || {
         battery::init();
         InitResult::Ok
