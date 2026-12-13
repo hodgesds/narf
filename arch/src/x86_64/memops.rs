@@ -340,9 +340,7 @@ pub enum Path {
 pub const fn select_copy(len: usize, caps: Caps, guard: bool) -> Path {
     if len < SCALAR_MAX {
         Path::Scalar
-    } else if caps.fsrm {
-        Path::Rep
-    } else if len >= ERMS_COPY_MIN && caps.erms {
+    } else if caps.fsrm || (len >= ERMS_COPY_MIN && caps.erms) {
         Path::Rep
     } else if len >= VECTOR_MIN && guard {
         match caps.widest() {
@@ -358,9 +356,7 @@ pub const fn select_copy(len: usize, caps: Caps, guard: bool) -> Path {
 pub const fn select_set(len: usize, caps: Caps, guard: bool) -> Path {
     if len < SCALAR_MAX {
         Path::Scalar
-    } else if caps.fsrs {
-        Path::Rep
-    } else if len >= ERMS_SET_MIN && caps.erms {
+    } else if caps.fsrs || (len >= ERMS_SET_MIN && caps.erms) {
         Path::Rep
     } else if len >= VECTOR_MIN && guard {
         match caps.widest() {
