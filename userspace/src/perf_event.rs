@@ -312,7 +312,11 @@ fn perf_mux_hrtimer_handler(
     // Another CPU may hold the registry while it waits for this CPU to take
     // a remote-PMU IPI; spinning here with interrupts masked would deadlock.
     let Some(registry) = PERF_EVENT_REGISTRY.try_lock() else {
-        timer.forward(now, PERF_MUX_RETRY_NS);
+        // hrtimer expiry is monotonic-domain; `now` is local_clock, which
+        // drifts against monotonic and must never be compared with it
+        // (time::wall). Forwarding by a local-clock value could push the
+        // retry far out or leave it in the past.
+        timer.forward(narf_time::monotonic_ns(), PERF_MUX_RETRY_NS);
         return HrtimerRestart::Restart;
     };
     // perf_rotate_context rotates only a context marked rotate_necessary, at
@@ -5710,6 +5714,7 @@ fn group_sched_in(
         }
     }
 
+    let leader_was_active = event_active_on_cpu(leader, cpu);
     let now = narf_time::local_clock();
     if !leader.event_sched_in(cpu, None, now) {
         return false;
@@ -5733,7 +5738,16 @@ fn group_sched_in(
     }
     drop(members);
     if failed {
-        group_sched_out(leader, cpu, in_irq);
+        // A member that could not get a counter must not kick an
+        // already-ACTIVE leader off the PMU (Linux group_error only
+        // schedules out what this attempt put on): with the counters
+        // full of leaders, every scheduling pass would otherwise flap
+        // the leader out and back in while the member waits.
+        if leader_was_active {
+            group_sched_out_members(leader, cpu, in_irq);
+        } else {
+            group_sched_out(leader, cpu, in_irq);
+        }
         return false;
     }
     #[cfg(target_arch = "x86_64")]
@@ -5747,6 +5761,13 @@ fn group_sched_in(
 fn group_sched_out(leader: &PerfEventFile, cpu: usize, in_irq: bool) {
     #[cfg(target_arch = "x86_64")]
     leader.topdown_fold(cpu, false);
+    group_sched_out_members(leader, cpu, in_irq);
+    leader.event_sched_out(cpu);
+}
+
+/// Schedule out only `leader`'s members on `cpu`, leaving the leader on
+/// its counter.
+fn group_sched_out_members(leader: &PerfEventFile, cpu: usize, in_irq: bool) {
     let members = leader.group_members.lock();
     for weak in members.iter() {
         let Some(file) = weak.upgrade() else {
@@ -5760,7 +5781,6 @@ fn group_sched_out(leader: &PerfEventFile, cpu: usize, in_irq: bool) {
         }
     }
     drop(members);
-    leader.event_sched_out(cpu);
 }
 
 /// Which context a scheduling pass covers.
@@ -5918,18 +5938,20 @@ fn ctx_sched_pass(
                 let selected = sched::rotated_pass_selects(pass, ordinal, start);
                 ordinal += 1;
                 if selected && group_needs_sched_in(&event, cpu, in_irq) {
-                    merge.visit(|| group_sched_in(&event, cpu, registry, in_irq));
+                    // A waiting leader clears can_add_hw for later
+                    // leaders, but a group whose leader is already
+                    // ACTIVE still gets its member addition tried: the
+                    // member needs one counter, not a rotation slot.
+                    let leader_active = event_active_on_cpu(&event, cpu);
+                    merge.visit_member_addition(leader_active, || {
+                        group_sched_in(&event, cpu, registry, in_irq)
+                    });
                 }
             }
             put(event);
-            // Once can_add_hw clears, the remaining groups all wait for
-            // the next rotation. Release the IRQ reference before leaving.
-            if merge.rotate_necessary {
-                return true;
-            }
         }
     }
-    false
+    merge.rotate_necessary
 }
 
 /// Scheduler PMU context hook. Runs outside scheduler queue locks and brackets
@@ -7703,6 +7725,26 @@ fn group_member_enabled_after_leader_needs_sched_in() -> narf_kernel_test::TestR
     // Leader not ACTIVE: the group needs a pass whatever the members say.
     if !sched::group_needs_sched_in(false, [(true, true)]) {
         return TestResult::Fail("inactive leader did not need sched-in");
+    }
+    // Merge walk: a waiting leader clears can_add_hw, but a later group
+    // whose leader is ACTIVE still gets its member addition tried, and
+    // success does not clear the earlier group's rotation need.
+    let mut merge = sched::FlexibleSchedIn::new();
+    if merge.visit(|| false) || !merge.rotate_necessary {
+        return TestResult::Fail("waiting leader did not mark rotation");
+    }
+    if !merge.visit_member_addition(true, || true) || !merge.rotate_necessary {
+        return TestResult::Fail("member addition blocked behind waiting leader");
+    }
+    // A failed member addition keeps rotation necessary, and an
+    // inactive leader is still gated by can_add_hw.
+    if merge.visit_member_addition(true, || false) || !merge.rotate_necessary {
+        return TestResult::Fail("failed member addition lost rotation");
+    }
+    let mut merge = sched::FlexibleSchedIn::new();
+    let _ = merge.visit(|| false);
+    if merge.visit_member_addition(false, || true) {
+        return TestResult::Fail("inactive leader bypassed can_add_hw");
     }
     TestResult::Pass
 }
