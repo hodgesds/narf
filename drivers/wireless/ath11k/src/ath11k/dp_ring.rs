@@ -3092,8 +3092,9 @@ impl Dp {
                 return Err(dp_err(step::TX_FRAME_LEN, data.len() as u32, errno::EINVAL));
             }
 
-            // dma_map_single → a DMA32 bounce copy.
-            let mut mem = match DmaMem::alloc(data.len().max(4), 4) {
+            // dma_map_single → a DMA32 bounce copy, overwritten in
+            // full below, so no zeroing pass first.
+            let mut mem = match DmaMem::alloc_unzeroed(data.len().max(4), 4) {
                 Ok(m) => m,
                 Err(_) => {
                     self.stats.tx_misc_fail += 1;

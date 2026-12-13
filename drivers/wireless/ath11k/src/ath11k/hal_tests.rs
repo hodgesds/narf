@@ -1171,3 +1171,30 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_dp_ring_sizes_match_linux
 );
+
+fn smoke_ath11k_dma_mem_alloc_zeroes_unzeroed_overwrites() -> TestResult {
+    // Rings rely on alloc zeroing.
+    let zeroed = match DmaMem::alloc(64, 4) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("zeroed alloc"),
+    };
+    let mut buf = [0xffu8; 64];
+    zeroed.read_bytes(0, &mut buf);
+    check!(buf == [0u8; 64], "alloc must zero");
+    // The TX bounce path overwrites in full: every written byte
+    // reads back, including a non-word-multiple tail.
+    let mut bounce = match DmaMem::alloc_unzeroed(61, 4) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("unzeroed alloc"),
+    };
+    let frame: Vec<u8> = (0..61u8).collect();
+    bounce.write_bytes(0, &frame);
+    let mut back = [0u8; 61];
+    bounce.read_bytes(0, &mut back);
+    check!(back == frame[..], "unzeroed bounce overwrite");
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dma_mem_alloc_zeroes_unzeroed_overwrites
+);

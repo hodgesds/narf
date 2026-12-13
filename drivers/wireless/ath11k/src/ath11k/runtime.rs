@@ -2734,7 +2734,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         };
         tx_hdr::tx_h_sequence(&mut frame, &mut vdev.link.seq);
         let frame = &frame[..];
-        let mut mem = DmaMem::alloc(frame.len().max(4), 4).map_err(|_| EIO)?;
+        let mut mem = DmaMem::alloc_unzeroed(frame.len().max(4), 4).map_err(|_| EIO)?;
         mem.write_bytes(0, frame);
         let paddr = mem.paddr();
         let id = self

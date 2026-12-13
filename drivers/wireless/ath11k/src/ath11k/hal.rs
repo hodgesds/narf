@@ -1059,8 +1059,22 @@ pub struct DmaMem {
 }
 
 impl DmaMem {
-    /// `dma_alloc_coherent(len + align)` then align, as Linux does.
+    /// `dma_alloc_coherent(len + align)` then align and zero, as
+    /// Linux does. Rings and descriptor pools rely on the zeroing.
     pub fn alloc(len: usize, align: usize) -> Result<DmaMem, TransportError> {
+        let mem = Self::alloc_unzeroed(len, align)?;
+        mem.zero();
+        Ok(mem)
+    }
+
+    /// [`DmaMem::alloc`] without the zeroing, for a bounce buffer the
+    /// caller immediately overwrites in full before the device sees
+    /// it (the TX data and management-frame copies). Zeroing those
+    /// first is a volatile word store per 4 bytes of every frame,
+    /// immediately overwritten by the copy. The caller must write
+    /// every byte the device will read; bytes past the descriptor's
+    /// length are never read by the device.
+    pub fn alloc_unzeroed(len: usize, align: usize) -> Result<DmaMem, TransportError> {
         let align = align.max(1);
         let total = len + if align > 1 { align } else { 0 };
         let buf = crate::ath11k::platform::dma::alloc_coherent_masked(
@@ -1072,9 +1086,7 @@ impl DmaMem {
         let raw = buf.dma_addr().raw();
         let aligned = (raw + (align as u64 - 1)) & !(align as u64 - 1);
         let off = (aligned - raw) as usize;
-        let mem = DmaMem { buf, off, len };
-        mem.zero();
-        Ok(mem)
+        Ok(DmaMem { buf, off, len })
     }
 
     /// Device address of the (aligned) start.
