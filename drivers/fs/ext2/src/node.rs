@@ -787,7 +787,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// cache. On a journaled volume the running transaction now
     /// references them, so the data must reach the device before it
     /// commits.
-    fn queue_ordered(&self) {
+    pub(crate) fn queue_ordered(&self) {
         use core::sync::atomic::Ordering;
         if self.volume.journaling() && !self.ordered.swap(true, Ordering::AcqRel) {
             self.volume.ordered_add(self.self_weak.clone());
@@ -799,6 +799,28 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     pub(crate) async fn write_ordered_data(&self) {
         self.ordered
             .store(false, core::sync::atomic::Ordering::Release);
+        // An inode whose last link is gone needs no ordered data:
+        // the transaction being committed either deletes it or
+        // records it as an orphan, and a crash leaves orphan
+        // cleanup to truncate it, never a live file pointing at
+        // unwritten blocks. Writing its dirty pages anyway made a
+        // commit during `rm -rf` of a just-written tree write out
+        // the very data being deleted, under `inode_update_lock`,
+        // stalling every other operation behind it. A folio
+        // already in flight is still waited for below: its blocks
+        // may be freed by this commit and reused once it lands, so
+        // the write must finish first. No new folio can start
+        // meanwhile — writeback takes `inode_update_lock` to start
+        // one, and the commit holds it. If the inode is linked
+        // again, `dir_hardlink` queues it afresh, so the link's
+        // transaction orders the data before it can commit.
+        if self
+            .cached_inode()
+            .is_some_and(|inode| inode.links_count == 0)
+        {
+            self.mapping.wait_writeback_range(0, u64::MAX).await;
+            return;
+        }
         let mut wbc = WritebackControl::sync_range(0, u64::MAX);
         // A failed page is recorded on the mapping for `fsync` to report.
         let _ = self.writepages_locked(&mut wbc).await;
