@@ -444,7 +444,10 @@ static ACTIVE_IDENTITY: IrqSafeSpinLock<Option<(u8, u8)>> = IrqSafeSpinLock::new
 /// System-sleep prepare of the published RTL8188EU station, if any
 /// (`system_sleep.rs` fan-out).
 pub(crate) async fn system_park_active() -> Result<(), WirelessError> {
-    match ACTIVE.lock().clone() {
+    // Bind first: a match-scrutinee temporary would hold the
+    // !Send IrqSafeSpinLockGuard across the await.
+    let active = ACTIVE.lock().clone();
+    match active {
         Some(active) => active.system_park().await,
         None => Ok(()),
     }
@@ -453,7 +456,10 @@ pub(crate) async fn system_park_active() -> Result<(), WirelessError> {
 /// bound (a re-enumeration disconnect withdraws it first, and the fresh
 /// probe publishes a new DOWN netdev instead).
 pub(crate) async fn system_resume_active() -> Result<(), WirelessError> {
-    match ACTIVE.lock().clone() {
+    // Bind first: a match-scrutinee temporary would hold the
+    // !Send IrqSafeSpinLockGuard across the await.
+    let active = ACTIVE.lock().clone();
+    match active {
         Some(active) => active.system_resume().await,
         None => Ok(()),
     }
