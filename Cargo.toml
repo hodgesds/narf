@@ -76,6 +76,7 @@ members = [
     "drivers/net/e1000",
     "drivers/net/enic",
     "drivers/net/forcedeth",
+    "drivers/net/genet",
     "drivers/net/i40e",
     "drivers/net/igb",
     "drivers/net/igc",

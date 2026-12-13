@@ -34,6 +34,7 @@ narf-drivers-net-cxgb4     = { path = "cxgb4", optional = true }
 narf-drivers-net-e1000     = { path = "e1000", optional = true }
 narf-drivers-net-enic      = { path = "enic", optional = true }
 narf-drivers-net-forcedeth = { path = "forcedeth", optional = true }
+narf-drivers-net-genet     = { path = "genet", optional = true }
 narf-drivers-net-i40e      = { path = "i40e", optional = true }
 narf-drivers-net-igb       = { path = "igb", optional = true }
 narf-drivers-net-igc       = { path = "igc", optional = true }
@@ -64,6 +65,7 @@ default = [
     "e1000",
     "enic",
     "forcedeth",
+    "genet",
     "i40e",
     "igb",
     "igc",
@@ -108,6 +110,7 @@ vmxnet3-module-only = ["vmxnet3"]
 qemu-static-ipv4 = []
 enic = ["dep:narf-drivers-net-enic"]
 forcedeth = ["dep:narf-drivers-net-forcedeth"]
+genet = ["dep:narf-drivers-net-genet"]
 i40e = ["dep:narf-drivers-net-i40e"]
 igb = ["dep:narf-drivers-net-igb"]
 igc = ["dep:narf-drivers-net-igc"]

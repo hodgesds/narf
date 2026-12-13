@@ -1760,6 +1760,7 @@ dependencies = [
  "narf-drivers-net-e1000",
  "narf-drivers-net-enic",
  "narf-drivers-net-forcedeth",
+ "narf-drivers-net-genet",
  "narf-drivers-net-i40e",
  "narf-drivers-net-igb",
  "narf-drivers-net-igc",
@@ -1966,6 +1967,25 @@ dependencies = [
  "narf-module-rt",
  "narf-net",
  "narf-power",
+ "narf-scheduler",
+ "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-net-genet"
+version = "7.0.0"
+dependencies = [
+ "narf-bus",
+ "narf-console",
+ "narf-driver-macros",
+ "narf-drivers",
+ "narf-drivers-net-core",
+ "narf-firmware-fdt",
+ "narf-io",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-memory",
+ "narf-net",
  "narf-scheduler",
  "narf-time",
 ]
