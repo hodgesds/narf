@@ -4528,6 +4528,20 @@ fn root_item_triple(root_logical: &[u8], id: u64) -> Option<(u64, u64, u8)> {
     ))
 }
 
+/// The `super_roots` slot a commit overwrites: the one after the newest
+/// generation (Linux `find_newest_super_backup` + `backup_super_roots`),
+/// so the four slots always hold the four newest committed generations
+/// and rotation never destroys the newest backup first.
+pub(crate) fn next_backup_slot(gens: &[u64; NUM_BACKUP_ROOTS]) -> usize {
+    let mut newest = 0usize;
+    for i in 1..NUM_BACKUP_ROOTS {
+        if gens[i] > gens[newest] {
+            newest = i;
+        }
+    }
+    (newest + 1) % NUM_BACKUP_ROOTS
+}
+
 /// The superblock fields Linux refreshes on every commit that NARF's raw
 /// superblock rewrite would otherwise leave stale: one rotating
 /// `super_roots` backup slot (`backup_super_roots`) and
@@ -4542,16 +4556,17 @@ fn refresh_super_backups(raw: &mut [u8], root_logical: &[u8], old_gen: u64) -> R
         raw[SUPER_UUID_TREE_GENERATION..SUPER_UUID_TREE_GENERATION + 8]
             .copy_from_slice(&gen.to_le_bytes());
     }
-    // `find_newest_super_backup`: the slot holding the generation being
-    // replaced; the next one is overwritten (slot 0 when none matches).
-    let mut next = 0usize;
-    for i in 0..NUM_BACKUP_ROOTS {
-        let at = SUPER_ROOTS_OFFSET + i * ROOT_BACKUP_SIZE;
-        if le64(raw, at + 8)? == old_gen {
-            next = (i + 1) % NUM_BACKUP_ROOTS;
-            break;
-        }
+    // `find_newest_super_backup`: the slot holding the newest generation;
+    // the next one is overwritten. (In the common case that is the
+    // generation being replaced, written by the commit that produced it.
+    // When no slot holds `old_gen` — a superblock recovered from a mirror
+    // or a backup root — overwriting slot 0 could destroy the newest
+    // backup instead of the oldest.)
+    let mut gens = [0u64; NUM_BACKUP_ROOTS];
+    for (i, gen) in gens.iter_mut().enumerate() {
+        *gen = le64(raw, SUPER_ROOTS_OFFSET + i * ROOT_BACKUP_SIZE + 8)?;
     }
+    let next = next_backup_slot(&gens);
     let at = SUPER_ROOTS_OFFSET + next * ROOT_BACKUP_SIZE;
     let mut b = [0u8; ROOT_BACKUP_SIZE];
     let put = |b: &mut [u8; ROOT_BACKUP_SIZE], off: usize, v: u64| {
