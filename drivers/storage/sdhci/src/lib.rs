@@ -29,6 +29,7 @@ narf_driver! {
 #[cfg(feature = "builtin")]
 fn do_register() {
     sdhci::register_pci_driver();
+    sdhci::dt::register_dt_driver();
 }
 #[cfg(feature = "module")]
 fn do_register() {
