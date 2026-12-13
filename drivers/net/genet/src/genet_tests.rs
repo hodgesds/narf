@@ -254,3 +254,124 @@ fn smoke_genet_mdio_transaction() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/genet", smoke_genet_mdio_transaction);
+
+/// Recording INTRL2 transport: preset status/mask-status per
+/// instance, every write logged in order.
+struct IntrIo {
+    stat: [u32; 2],
+    mask_status: [u32; 2],
+    writes: IrqSafeSpinLock<Vec<(u64, u32)>>,
+}
+
+impl core::fmt::Debug for IntrIo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IntrIo").finish_non_exhaustive()
+    }
+}
+
+impl IntrIo {
+    fn new(stat: [u32; 2], mask_status: [u32; 2]) -> Self {
+        Self {
+            stat,
+            mask_status,
+            writes: IrqSafeSpinLock::new(Vec::new()),
+        }
+    }
+}
+
+impl GenetIo for IntrIo {
+    fn read32(&self, offset: u64) -> u32 {
+        let instance = usize::from(offset >= GENET_INTRL2_1_OFF);
+        match offset - [GENET_INTRL2_0_OFF, GENET_INTRL2_1_OFF][instance] {
+            INTRL2_CPU_STAT => self.stat[instance],
+            INTRL2_CPU_MASK_STATUS => self.mask_status[instance],
+            _ => 0,
+        }
+    }
+    fn write32(&self, offset: u64, value: u32) {
+        self.writes.lock().push((offset, value));
+    }
+}
+
+fn smoke_genet_intrl2_mask_and_isr() -> TestResult {
+    // Register map pinned to Linux bcmgenet.h: INTRL2_0 at
+    // 0x200, INTRL2_1 at 0x240, DMA-done bits 13 (RX) and 16
+    // (TX), and only those two sources are ever armed.
+    if GENET_INTRL2_0_OFF != 0x200
+        || GENET_INTRL2_1_OFF != 0x240
+        || UMAC_IRQ_RXDMA_DONE != 1 << 13
+        || UMAC_IRQ_TXDMA_DONE != 1 << 16
+        || INTRL2_0_ENABLE != (1 << 13) | (1 << 16)
+    {
+        return TestResult::Fail("INTRL2 register/bit map wrong");
+    }
+    // A bit latched while masked never schedules work.
+    if intrl2_status(UMAC_IRQ_RXDMA_DONE, UMAC_IRQ_RXDMA_DONE) != 0
+        || intrl2_status(INTRL2_0_ENABLE, UMAC_IRQ_TXDMA_DONE) != UMAC_IRQ_RXDMA_DONE
+    {
+        return TestResult::Fail("INTRL2 status must mask out masked bits");
+    }
+
+    // Bring-up quiesce: both instances masked all, cleared all,
+    // mask-clear written 0, in Linux bcmgenet_intr_disable order.
+    let io = IntrIo::new([0, 0], [0, 0]);
+    intrl2_disable_all(&io);
+    let want: Vec<(u64, u32)> = [GENET_INTRL2_0_OFF, GENET_INTRL2_1_OFF]
+        .into_iter()
+        .flat_map(|base| {
+            [
+                (base + INTRL2_CPU_MASK_SET, 0xffff_ffff),
+                (base + INTRL2_CPU_CLEAR, 0xffff_ffff),
+                (base + INTRL2_CPU_MASK_CLEAR, 0),
+            ]
+        })
+        .collect();
+    if *io.writes.lock() != want {
+        return TestResult::Fail("INTRL2 disable-all sequence wrong");
+    }
+
+    // Arming drops the stale latch before unmasking exactly the
+    // DMA-done bits, and touches no INTRL2_1 register.
+    let io = IntrIo::new([0, 0], [0xffff_ffff, 0xffff_ffff]);
+    intrl2_0_enable(&io);
+    if *io.writes.lock()
+        != alloc::vec![
+            (GENET_INTRL2_0_OFF + INTRL2_CPU_CLEAR, INTRL2_0_ENABLE),
+            (GENET_INTRL2_0_OFF + INTRL2_CPU_MASK_CLEAR, INTRL2_0_ENABLE),
+        ]
+    {
+        return TestResult::Fail("INTRL2_0 enable sequence wrong");
+    }
+
+    // ISR with both DMA-done bits latched and unmasked: masks
+    // the scheduled sources first (level line quiesced), then
+    // clears the latch, and reports the serviced status.
+    let io = IntrIo::new([INTRL2_0_ENABLE, 0], [!INTRL2_0_ENABLE, 0xffff_ffff]);
+    if intrl2_handle(&io, GENET_INTRL2_0_OFF, INTRL2_0_ENABLE) != INTRL2_0_ENABLE {
+        return TestResult::Fail("INTRL2_0 ISR did not report DMA-done status");
+    }
+    if *io.writes.lock()
+        != alloc::vec![
+            (GENET_INTRL2_0_OFF + INTRL2_CPU_MASK_SET, INTRL2_0_ENABLE),
+            (GENET_INTRL2_0_OFF + INTRL2_CPU_CLEAR, INTRL2_0_ENABLE),
+        ]
+    {
+        return TestResult::Fail("INTRL2_0 ISR must mask then clear");
+    }
+
+    // Spurious delivery (nothing unmasked latched): no writes,
+    // reported as not ours. INTRL2_1 with a latched priority
+    // event: cleared, never masked/unmasked (no source armed).
+    let io = IntrIo::new([UMAC_IRQ_RXDMA_DONE, 1 << 16], [0xffff_ffff, 0]);
+    if intrl2_handle(&io, GENET_INTRL2_0_OFF, INTRL2_0_ENABLE) != 0 || !io.writes.lock().is_empty()
+    {
+        return TestResult::Fail("masked INTRL2_0 latch must be spurious");
+    }
+    if intrl2_handle(&io, GENET_INTRL2_1_OFF, 0) != 1 << 16
+        || *io.writes.lock() != alloc::vec![(GENET_INTRL2_1_OFF + INTRL2_CPU_CLEAR, 1 << 16)]
+    {
+        return TestResult::Fail("INTRL2_1 event must clear without scheduling");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/genet", smoke_genet_intrl2_mask_and_isr);
