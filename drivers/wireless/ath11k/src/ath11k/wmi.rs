@@ -2880,8 +2880,14 @@ pub fn scan_chan_list_channel(c: &ChannelParam) -> [u8; WMI_CHANNEL_SIZE] {
 ///
 /// The list is split so each command fits `max_msg_len` (the WMI
 /// endpoint's `max_msg_len` from the HTC connect response):
-/// `(max_msg_len - 20) / 28` channels per command; every command after
-/// the first carries `WMI_APPEND_TO_EXISTING_CHAN_LIST_FLAG`.
+/// `(max_msg_len - 20) / 28` channels per command, and never more
+/// than the firmware interface's 58 channels per command
+/// (`WMI_MAX_NUM_CHAN_PER_WMI_CMD` in the fw-api headers; Linux
+/// ath11k caps at the same 58, as ath12k already did). A tri-band
+/// regulatory domain enables far more than 58 channels, so the
+/// `max_msg_len` arithmetic alone (72 channels at 2048 bytes)
+/// overruns the firmware limit. Every command after the first
+/// carries `WMI_APPEND_TO_EXISTING_CHAN_LIST_FLAG`.
 ///
 /// Linux quirk reproduced: the `ARRAY_STRUCT` length field is
 /// `28 * n - TLV_HDR_SIZE`, i.e. 4 bytes short of the channels that
@@ -2894,8 +2900,13 @@ pub fn scan_chan_list_cmds(
     chans: &[ChannelParam],
     max_msg_len: u32,
 ) -> Result<Vec<WmiCmd>, WmiError> {
+    /// `WMI_MAX_NUM_CHAN_PER_WMI_CMD` (fw-api): the most channels one
+    /// `WMI_SCAN_CHAN_LIST_CMDID` may carry, however large
+    /// `max_msg_len` is.
+    const WMI_MAX_NUM_CHAN_PER_WMI_CMD: usize = 58;
     let hdr = WMI_SCAN_CHAN_LIST_CMD_SIZE + TLV_HDR_SIZE;
-    let limit = (max_msg_len as usize).saturating_sub(hdr) / WMI_CHANNEL_SIZE;
+    let limit = ((max_msg_len as usize).saturating_sub(hdr) / WMI_CHANNEL_SIZE)
+        .min(WMI_MAX_NUM_CHAN_PER_WMI_CMD);
     if limit == 0 && !chans.is_empty() {
         return Err(WmiError::Invalid("scan chan list: max_msg_len too small"));
     }
