@@ -375,6 +375,7 @@ mod module {
         }
     }
     pub mod console {
+        #[allow(unused_imports)] // Only drivers that format console messages use this alias.
         pub use narf_module_rt::console::Console as Writer;
     }
 
@@ -509,9 +510,12 @@ pub mod network {
     fn lookup(token: u64) -> Option<Arc<Bound>> {
         DEVICES.lock().iter().find(|d| d.token == token).cloned()
     }
+
+    #[allow(dead_code)] // Used by drivers with a module-side detach callback.
     pub fn forget(token: u64) {
         DEVICES.lock().retain(|entry| entry.token != token);
     }
+
     struct Busy<'a>(&'a AtomicBool);
     impl Drop for Busy<'_> {
         fn drop(&mut self) {
