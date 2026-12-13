@@ -825,7 +825,14 @@ mod tests {
             .features
             .iter()
             .any(|f| f.starts_with("narf-drivers-net/")));
-        assert_eq!(resolved.modules.len(), 8);
+        // Every net MODULE_CRATES row selected "m" above resolves
+        // to one module; derive the count from the authority
+        // table, never a second hardcoded number.
+        let expected = MODULE_CRATES
+            .iter()
+            .filter(|(group, _, _)| *group == "net")
+            .count();
+        assert_eq!(resolved.modules.len(), expected);
         // Storage untouched: unspecified keys default "y".
         assert!(resolved.features.contains(&"drivers-storage".to_string()));
     }
