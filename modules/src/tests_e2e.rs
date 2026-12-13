@@ -3261,6 +3261,7 @@ fn e2e_wired_module_images() -> TestResult {
         ),
         // Linux forcedeth `pci_tbl`, every row under one name.
         ("forcedeth", 0x10de, &FORCEDETH_MODULE_MATCHES[..]),
+        ("vmxnet3", 0x15ad, &[(0x07b0, "vmxnet3")][..]),
     ] {
         let Some(initramfs) = narf_initramfs::staged() else {
             return TestResult::Fail("wired module initramfs missing");
