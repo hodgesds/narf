@@ -3796,6 +3796,19 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 narf_init::InitResult::Ok
             });
 
+            // Broadcom STB PCIe host (Pi 4 `brcm,bcm2711-pcie`,
+            // #3565 item 9): register the DT match and probe the
+            // host node at Stage::Device, ahead of pci-probe-all
+            // below, so the functions behind the host bridge (the
+            // Pi 4's USB xHCI) are in the registry when the PCI
+            // walk binds drivers. On DTB-less boots (x86_64, QEMU
+            // -kernel) this is a no-op.
+            narf_init::register(narf_init::Stage::Device, "brcmstb-pcie", || {
+                narf_bus::brcmstb::register_dt_driver();
+                let _ = narf_bus::brcmstb::probe_boot_dt();
+                narf_init::InitResult::Ok
+            });
+
             // PCI probe lives in Stage::Device — it binds every
             // driver registered by Subsys above.
             narf_init::register(narf_init::Stage::Device, "pci-probe-all", || {

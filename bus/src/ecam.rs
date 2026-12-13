@@ -18,6 +18,9 @@
 //!
 //! Segments are mapped once and looked up by a linear scan of at most
 //! [`MAX_SEGMENTS`] entries, which is cheaper than the MMIO access it guards.
+//! A segment may instead be an indexed window (Broadcom STB) whose
+//! ECAM-shaped keys `ptr_for` translates through an index/data register
+//! pair; see [`Indexed`].
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::ioremap::{ioremap, MmioAttrs};
@@ -29,11 +32,36 @@ use narf_memory::PhysAddr;
 /// dereference.
 const MAX_SEGMENTS: usize = 8;
 
+/// An indexed config window (Broadcom STB, `crate::brcmstb`): the
+/// segment's `phys` range is an ECAM-shaped synthetic key space
+/// (`base + bus<<20 | dev<<15 | fn<<12`), not a dereferenceable
+/// window. Root-bus function 0 is the controller register block at
+/// `virt`; downstream functions are reached by programming the
+/// index register and accessing the data window, and only while
+/// the link-status bits in `link_mask` are all set (the access
+/// aborts the CPU with the link down — Linux `brcm_pcie_map_bus`
+/// refuses it the same way).
+///
+/// Serialization caveat: `ptr_for` programs the index register and
+/// returns a pointer the caller dereferences after this lock is
+/// dropped, so two CPUs racing config accesses to different
+/// downstream functions could interleave index and data. Boot and
+/// probe access is BSP-serial; a locked `pci_ops`-style accessor
+/// held across the dereference is the eventual fix.
+#[derive(Copy, Clone)]
+struct Indexed {
+    index_off: u64,
+    data_off: u64,
+    status_off: u64,
+    link_mask: u32,
+}
+
 #[derive(Copy, Clone)]
 struct Segment {
     phys: u64,
     virt: u64,
     len: u64,
+    indexed: Option<Indexed>,
 }
 
 static SEGMENTS: IrqSafeSpinLock<[Option<Segment>; MAX_SEGMENTS]> =
@@ -66,6 +94,55 @@ pub unsafe fn map_segment(base: PhysAddr, len: u64) -> bool {
                 phys: base.raw(),
                 virt: mapping.virt,
                 len,
+                indexed: None,
+            });
+            return true;
+        }
+    }
+    false
+}
+
+/// Register an indexed config window (see [`Indexed`]) over the
+/// ECAM-shaped key space `[base, base + len)`. `va` is the mapped
+/// controller register block; the offsets name its index, data and
+/// link-status registers. Idempotent for an identical registration.
+///
+/// # Safety
+/// `base` must be the controller's physical base (the synthetic
+/// keys are minted from it), `va` its live Device mapping, and the
+/// offsets its documented registers. The mapping must outlive the
+/// registration (in practice, the kernel).
+pub unsafe fn map_indexed_segment(
+    base: PhysAddr,
+    len: u64,
+    va: u64,
+    index_off: u64,
+    data_off: u64,
+    status_off: u64,
+    link_mask: u32,
+) -> bool {
+    if len == 0 || va == 0 {
+        return false;
+    }
+    let indexed = Indexed {
+        index_off,
+        data_off,
+        status_off,
+        link_mask,
+    };
+    let mut g = SEGMENTS.lock();
+    for slot in g.iter().flatten() {
+        if slot.phys == base.raw() && slot.len >= len && slot.indexed.is_some() {
+            return true;
+        }
+    }
+    for slot in g.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(Segment {
+                phys: base.raw(),
+                virt: va,
+                len,
+                indexed: Some(indexed),
             });
             return true;
         }
@@ -94,7 +171,32 @@ pub fn ptr_for(phys: PhysAddr, offset: u64) -> Option<*mut u8> {
     let g = SEGMENTS.lock();
     for slot in g.iter().flatten() {
         if target >= slot.phys && target < slot.phys + slot.len {
-            return Some((slot.virt + (target - slot.phys)) as *mut u8);
+            let off = target - slot.phys;
+            let Some(indexed) = slot.indexed else {
+                return Some((slot.virt + off) as *mut u8);
+            };
+            // Indexed window: decode the ECAM-shaped key.
+            let bus = off >> 20;
+            let devfn = (off >> 12) & 0xff;
+            let reg = off & 0xfff;
+            if bus == 0 {
+                // Root complex registers; only devfn 0 exists.
+                if devfn != 0 {
+                    return None;
+                }
+                return Some((slot.virt + reg) as *mut u8);
+            }
+            // SAFETY: `virt` is the controller mapping the
+            // registration contract guarantees; status/index are
+            // its documented registers.
+            let status = unsafe { narf_arch::mmio::read32(slot.virt + indexed.status_off) };
+            if status & indexed.link_mask != indexed.link_mask {
+                return None;
+            }
+            let index = ((bus as u32) << 20) | ((devfn as u32) << 12);
+            // SAFETY: same register block.
+            unsafe { narf_arch::mmio::write32(slot.virt + indexed.index_off, index) };
+            return Some((slot.virt + indexed.data_off + reg) as *mut u8);
         }
     }
     None
@@ -141,6 +243,7 @@ pub unsafe fn __test_windows(windows: &[(PhysAddr, *mut u8, u64)]) -> TestWindow
             phys: phys.raw(),
             virt: ptr as u64,
             len,
+            indexed: None,
         });
     }
     restore

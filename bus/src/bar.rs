@@ -155,8 +155,17 @@ pub unsafe fn read_bar(device: &BusDevice, idx: u8) -> Result<Bar, BarError> {
         BusKind::Pcie { cfg_phys, .. } => cfg_phys,
         BusKind::VirtioMmio { .. } => return Err(BarError::NotPcie),
     };
-    let bar = read_bar_with(&mut EcamConfig(cfg_phys), idx);
-    if let Ok(b) = &bar {
+    let mut bar = read_bar_with(&mut EcamConfig(cfg_phys), idx);
+    // A BAR value is a PCI bus address; `Bar::phys` is the CPU
+    // address drivers map. They differ inside a translated host
+    // window (BCM2711 outbound). VMD children decode through their
+    // bridge aperture instead and are never pool-translated.
+    if let Ok(b) = &mut bar {
+        if !matches!(b.kind, BarKind::Io)
+            && crate::vmd_domain::domain_for_device(device).is_none()
+        {
+            b.phys = PhysAddr::new(pool_cpu_addr(b.phys.raw()));
+        }
         crate::pci_resources::note_sized_bar(device.addr, idx, b.phys.raw(), b.size);
     }
     bar
@@ -554,13 +563,50 @@ use core::sync::atomic::AtomicU64;
 static MMIO_POOL_BASE: AtomicU64 = AtomicU64::new(0);
 static MMIO_POOL_END: AtomicU64 = AtomicU64::new(0);
 static MMIO_POOL_NEXT: AtomicU64 = AtomicU64::new(0);
+/// PCI bus address corresponding to `MMIO_POOL_BASE`. Equal to it
+/// on identity-window hosts (QEMU virt, x86_64); on the BCM2711
+/// the outbound window maps CPU `0x6_00000000` to PCI
+/// `0xc0000000`, so BARs must be written with PCI addresses while
+/// drivers map CPU addresses (Linux's `pci_resource_start` vs the
+/// BAR contents, split by the host bridge window offset).
+static MMIO_POOL_PCI_BASE: AtomicU64 = AtomicU64::new(0);
 
-/// Initialise the PCIe-MMIO pool. Idempotent — re-init clobbers
-/// the previous range + cursor.
+/// Initialise the PCIe-MMIO pool over an identity window (CPU
+/// address == PCI address). Idempotent — re-init clobbers the
+/// previous range + cursor.
 pub fn init_mmio_pool(base: u64, len: u64) {
-    MMIO_POOL_BASE.store(base, Ordering::Release);
-    MMIO_POOL_END.store(base + len, Ordering::Release);
-    MMIO_POOL_NEXT.store(base, Ordering::Release);
+    init_mmio_pool_window(base, base, len);
+}
+
+/// Initialise the PCIe-MMIO pool over a translated outbound
+/// window: allocations are CPU addresses in `[cpu_base, cpu_base +
+/// len)`, written into BARs as the corresponding PCI addresses
+/// from `pci_base`. Idempotent — re-init clobbers the previous
+/// range + cursor.
+pub fn init_mmio_pool_window(cpu_base: u64, pci_base: u64, len: u64) {
+    MMIO_POOL_PCI_BASE.store(pci_base, Ordering::Release);
+    MMIO_POOL_BASE.store(cpu_base, Ordering::Release);
+    MMIO_POOL_END.store(cpu_base + len, Ordering::Release);
+    MMIO_POOL_NEXT.store(cpu_base, Ordering::Release);
+}
+
+/// PCI address for a CPU address allocated from the pool.
+fn pool_pci_addr(cpu: u64) -> u64 {
+    cpu - MMIO_POOL_BASE.load(Ordering::Relaxed) + MMIO_POOL_PCI_BASE.load(Ordering::Relaxed)
+}
+
+/// CPU address for a BAR value inside the pool's PCI window, or
+/// the value unchanged when it lies outside it (firmware-assigned
+/// BARs, identity windows, no pool).
+fn pool_cpu_addr(pci: u64) -> u64 {
+    let base = MMIO_POOL_BASE.load(Ordering::Relaxed);
+    let pci_base = MMIO_POOL_PCI_BASE.load(Ordering::Relaxed);
+    let len = MMIO_POOL_END.load(Ordering::Relaxed).saturating_sub(base);
+    if base != 0 && pci >= pci_base && pci - pci_base < len {
+        pci - pci_base + base
+    } else {
+        pci
+    }
 }
 
 /// Reserve a `size`-byte window aligned to `align`. Returns the
@@ -661,11 +707,17 @@ pub unsafe fn assign_unprogrammed_bars(device: &BusDevice) -> Result<u32, Assign
         };
         match bar.kind {
             BarKind::Mmio32 { prefetchable: _ } => {
-                // Allocate + write low half.
+                // Allocate + write low half. The pool hands out CPU
+                // addresses; the BAR gets the PCI address (VMD
+                // aperture allocations are already bus addresses).
                 let base = match alloc(bar.size) {
-                    Some(p) => p,
+                    Some(p) if domain.is_some() => p,
+                    Some(p) => pool_pci_addr(p),
                     None => return Err(AssignError::PoolExhausted),
                 };
+                if base > u64::from(u32::MAX) {
+                    return Err(AssignError::PoolExhausted);
+                }
                 let off = BAR0_OFFSET + (idx as u64) * 4;
                 // SAFETY: cfg-space write at validated offset.
                 let original = unsafe { cfg_read32(cfg_phys, off) };
@@ -683,7 +735,8 @@ pub unsafe fn assign_unprogrammed_bars(device: &BusDevice) -> Result<u32, Assign
             }
             BarKind::Mmio64 { prefetchable: _ } => {
                 let base = match alloc(bar.size) {
-                    Some(p) => p,
+                    Some(p) if domain.is_some() => p,
+                    Some(p) => pool_pci_addr(p),
                     None => return Err(AssignError::PoolExhausted),
                 };
                 let off_lo = BAR0_OFFSET + (idx as u64) * 4;
