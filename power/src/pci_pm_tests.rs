@@ -802,7 +802,7 @@ impl Drop for ShimFixture {
     }
 }
 
-fn shim_fixture(slot: u8, pmcsr: u16, pme: u8, wake_valid: bool) -> ShimFixture {
+fn shim_fixture(slot: u8, pmcsr: u16, pme: u16, wake_valid: bool) -> ShimFixture {
     let cap = Cap::<BusDeviceCap, Write>::bootstrap();
     let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
     let model = Arc::new(Model {
