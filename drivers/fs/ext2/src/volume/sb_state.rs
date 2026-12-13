@@ -409,7 +409,22 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return Err(FsError::InvalidData);
         }
         self.read_only.store(false, Ordering::Release);
+        // `__ext4_remount` starts the journal on the way to read-write
+        // (`ext4_load_journal` ran at mount; `jbd2_journal_start_commit`
+        // and the commit timer follow the writable state). A volume
+        // mounted read-only never started it, so without this the
+        // remounted filesystem writes metadata in place, unjournaled:
+        // `setup_super` sees no journal, clears `EXT4_VALID_FS`, and a
+        // power cut leaves torn metadata for e2fsck instead of a log
+        // to replay. This is the usual boot shape (root mounted `ro`,
+        // then remounted `rw`), so it must not depend on how the
+        // volume was first mounted.
+        if let Err(error) = self.journal_start().await {
+            self.read_only.store(true, Ordering::Release);
+            return Err(error);
+        }
         if let Err(error) = self.setup_super().await {
+            self.journal_disable();
             self.read_only.store(true, Ordering::Release);
             return Err(error);
         }

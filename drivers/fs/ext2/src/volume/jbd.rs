@@ -95,6 +95,9 @@ pub(crate) struct Jbd {
     /// The last commit's time, so commit times never go backwards (recovery
     /// tells a stale log by an older commit time).
     last_commit_sec: AtomicU64,
+    /// The periodic commit timer has been spawned (once per mount, however
+    /// often the volume remounts read-write).
+    timer_started: AtomicBool,
 }
 
 impl core::fmt::Debug for Jbd {
@@ -126,6 +129,7 @@ impl Jbd {
             limit,
             started_ns: AtomicU64::new(0),
             last_commit_sec: AtomicU64::new(0),
+            timer_started: AtomicBool::new(false),
         }
     }
 
@@ -479,7 +483,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 .map_err(|_| FsError::InvalidData)?;
         }
         jbd.set_active(true);
-        if timer {
+        if timer && !jbd.timer_started.swap(true, Ordering::AcqRel) {
             self.spawn_commit_timer();
         }
         Ok(())
@@ -526,10 +530,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     let Some(vol) = weak.upgrade() else {
                         return;
                     };
-                    if !vol.journaling() {
-                        return;
-                    }
-                    if vol.journal_aged() {
+                    // A read-only remount does not stop the timer: the
+                    // volume may remount read-write, and the timer is
+                    // spawned only once (above), so it must still be
+                    // here to commit what that mount writes.
+                    if vol.journaling() && vol.journal_aged() {
                         let _update = vol.lock_inode_updates().await;
                         let _ = vol.journal_commit().await;
                     }
