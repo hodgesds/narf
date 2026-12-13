@@ -1766,22 +1766,24 @@ fn peer_assoc_h_he(
     // a placeholder so its 80+80 map reaches index two, as ath11k does.
     a.peer_he_mcs.clear();
     a.peer_he_mcs.push((h.mcs[0] as u32, h.mcs[1] as u32));
-    let tx_mcs = if bw == StaBw::Bw160 && p.def.width == Width::W80P80 && support_80p80 {
+    if bw == StaBw::Bw160 && p.def.width == Width::W80P80 && support_80p80 {
         a.peer_he_mcs.push((h.mcs[2] as u32, h.mcs[3] as u32));
         a.peer_he_mcs.push((h.mcs[4] as u32, h.mcs[5] as u32));
         a.bw_160 = true;
-        h.mcs[5]
     } else if bw == StaBw::Bw160 && support_160 {
         a.peer_he_mcs.push((h.mcs[2] as u32, h.mcs[3] as u32));
         a.bw_160 = true;
-        h.mcs[3]
-    } else {
-        h.mcs[1]
-    };
-    let tx_nss = top(tx_mcs);
-    a.peer_nss = (sta.rx_nss as u32).min(tx_nss);
+    }
+    // `peer_nss` stays `min(sta.rx_nss, max_nss)` from the peer's RX
+    // MCS maps above, as in Linux `ath11k_peer_assoc_h_he`: it is how
+    // many streams the peer can receive, so the peer's TX map must
+    // not recompute it. An AP advertising 2SS RX / 1SS TX would
+    // otherwise cap our uplink at one stream. The 160 MHz NSS-ratio
+    // limit likewise applies to that RX-derived `max_nss` (Linux
+    // derives its 160 MHz TX NSS from `max_nss`, not from the TX
+    // map), matching the VHT path above.
     if bw == StaBw::Bw160 {
-        let nss_160 = nss_160_limit(p.nss_ratio_info, tx_nss).map(|limit| a.peer_nss.min(limit));
+        let nss_160 = nss_160_limit(p.nss_ratio_info, max_nss).map(|limit| a.peer_nss.min(limit));
         if let Some(override_) =
             nss_160.and_then(|nss| nss_wide_override(nss, p.def.width == Width::W80P80))
         {

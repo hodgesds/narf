@@ -3740,6 +3740,38 @@ fn smoke_ath11k_mac_wide_chandef() -> TestResult {
                 && phe160.peer_he_mcs == vec![(0xFFFA, 0xFFFA), (0xFFFA, 0xFFFA)],
             "HE160 peer maps and negotiated two-stream NSS override"
         );
+        // Asymmetric HE maps: the AP receives 2SS (RX maps 0xFFFA)
+        // but transmits 1SS (TX maps 0xFFFE: NSS 0 supported, NSS 1+
+        // not supported). `peer_nss` is the peer's receive stream
+        // count, so it stays 2; deriving it from the TX map would
+        // cap the uplink at one stream.
+        let he160_asym = mac::he::StaHeCap {
+            mcs: [0xFFFA, 0xFFFE, 0xFFFA, 0xFFFE, 0xFFFF, 0xFFFF],
+            ..ap_he.cap.clone()
+        };
+        let ap_he_asym = peer::ApHe {
+            cap: he160_asym,
+            oper_params: 0,
+            six_ghz_cap: None,
+        };
+        let phe160_asym = peer::peer_assoc_prepare(&peer::PeerAssocInput {
+            vdev_id: 0,
+            he: Some(&ap_he_asym),
+            aid: 3,
+            assoc_capability: 0x0011,
+            listen_interval: 5,
+            nss_ratio_info: 2,
+            def: d160,
+            sta: &he_sta,
+            rsn: true,
+            wpa: false,
+        });
+        ensure!(
+            phe160_asym.peer_nss == 2
+                && phe160_asym.peer_bw_rxnss_override == 0x8000_0001
+                && phe160_asym.peer_he_mcs == vec![(0xFFFA, 0xFFFE), (0xFFFA, 0xFFFE)],
+            "HE160 peer_nss from RX map, not the 1SS TX map"
+        );
         let he80p80 = mac::he::StaHeCap {
             has_he: true,
             phy: [
