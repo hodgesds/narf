@@ -54,6 +54,18 @@ pub enum SystemSleepState {
     S5,
 }
 
+impl SystemSleepState {
+    /// Whether a wireless driver may arm Wake-on-WLAN for this target.
+    /// Linux arms WoWLAN on the suspend path (s2idle/S3, cfg80211
+    /// `wiphy_suspend`); hibernation's freeze quiesces the device cold
+    /// and never arms it, and soft power-off is not a sleep target a
+    /// coordinator prepares. Drivers with a WoW branch must refuse it
+    /// when this is false and take their cold suspend instead.
+    pub fn wowlan_allowed(self) -> bool {
+        matches!(self, Self::S0Idle | Self::S3)
+    }
+}
+
 /// A driver phase that must run outside the interrupt-gated
 /// [`crate::device_pm::DevicePmOps`] fan-out.
 ///

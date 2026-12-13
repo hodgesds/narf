@@ -645,6 +645,7 @@ const SUSPEND_MS: u64 = 10_000;
 async fn suspend_owner(
     owner: &Bootstrap,
     timeout_ms: u64,
+    wow_allowed: bool,
 ) -> Result<(), narf_power::device_pm::DevicePmError> {
     let stage = owner.stage.load(Ordering::Acquire);
     if stage == Stage::Terminal as u8 || !owner.running.load(Ordering::Acquire) {
@@ -659,7 +660,8 @@ async fn suspend_owner(
     // `pci_prepare_to_sleep` to D3hot without card-off (as rtw88). Any
     // failure falls through to the cold path; PME/wake enable stays with
     // system PM (iwlwifi.md section 3.80).
-    if stage == Stage::Station as u8 {
+    // Freeze never arms WoWLAN: cold stop only.
+    if wow_allowed && stage == Stage::Station as u8 {
         if let Some(shell) = shell.as_ref() {
             if wow_suspend_owner(owner, shell).await {
                 return Ok(());
@@ -816,7 +818,10 @@ impl Drop for SuspendAttempt {
 /// Async system-PM hook (the interrupt-gated `DevicePmOps` fan-out cannot
 /// await firmware/H2C or the DMA-stop retirement).
 pub(super) struct SystemPm;
-async fn suspend_all(timeout_ms: u64) -> Result<(), narf_power::device_pm::DevicePmError> {
+async fn suspend_all(
+    timeout_ms: u64,
+    wow_allowed: bool,
+) -> Result<(), narf_power::device_pm::DevicePmError> {
     let owners = {
         let mut registry = OWNERS.lock();
         // An unpublished claim may be touching config/reset. Do not enter
@@ -832,7 +837,7 @@ async fn suspend_all(timeout_ms: u64) -> Result<(), narf_power::device_pm::Devic
         armed: true,
     };
     for owner in &attempt.owners {
-        suspend_owner(owner, timeout_ms).await?;
+        suspend_owner(owner, timeout_ms, wow_allowed).await?;
     }
     attempt.armed = false;
     Ok(())
@@ -846,7 +851,15 @@ async fn resume_all() {
 }
 impl narf_power::system_pm::AsyncSystemPm for SystemPm {
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
-        alloc::boxed::Box::pin(suspend_all(SUSPEND_MS))
+        self.prepare_suspend_target(narf_power::system_pm::SystemSleepState::S3)
+    }
+    /// S4 freeze (and S5) refuse WoW and take the cold stop;
+    /// s2idle/S3 unchanged.
+    fn prepare_suspend_target<'a>(
+        &'a self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> narf_power::system_pm::SystemPmFuture<'a> {
+        alloc::boxed::Box::pin(suspend_all(SUSPEND_MS, target.wowlan_allowed()))
     }
     fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
         alloc::boxed::Box::pin(async {
@@ -1230,14 +1243,15 @@ mod tests {
         // No running supervisor: nothing to suspend.
         let idle = fixture(device(), None);
         idle.running.store(false, Ordering::Release);
-        if ready(suspend_owner(&idle, 0)) != Some(Ok(())) || idle.suspended.load(Ordering::Acquire)
+        if ready(suspend_owner(&idle, 0, true)) != Some(Ok(()))
+            || idle.suspended.load(Ordering::Acquire)
         {
             return TestResult::Fail("idle owner suspend did not complete without a request");
         }
         // A supervisor that already parked the retired generation.
         let parked = fixture(device(), None);
         parked.set_stage(Stage::Suspended);
-        if ready(suspend_owner(&parked, 0)) != Some(Ok(()))
+        if ready(suspend_owner(&parked, 0, true)) != Some(Ok(()))
             || !parked.suspended.load(Ordering::Acquire)
         {
             return TestResult::Fail("parked generation did not satisfy suspend");
@@ -1250,7 +1264,7 @@ mod tests {
         // request so the device stays usable.
         let busy = fixture(device(), None);
         busy.set_stage(Stage::Station);
-        if ready(suspend_owner(&busy, 0)) != Some(Err(DevicePmError::Busy))
+        if ready(suspend_owner(&busy, 0, true)) != Some(Err(DevicePmError::Busy))
             || busy.suspended.load(Ordering::Acquire)
         {
             return TestResult::Fail("unretired generation suspended or kept the request");

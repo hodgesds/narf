@@ -4259,17 +4259,23 @@ impl Ath11kNetdev<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw> {
     /// open interface to arm, or a failed arming attempt
     /// ([`wowlan_suspend_falls_back`]) uses the normal cold cycle. The completion state is recorded only after
     /// preparation succeeds so a failed prepare is safe for the power
-    /// coordinator to roll back.
-    async fn system_prepare_suspend(&self) -> Result<(), i32> {
+    /// coordinator to roll back. Target-aware: S4 freeze (and S5)
+    /// refuse WoWLAN and take the cold cycle; s2idle/S3 keep the
+    /// WoWLAN-first policy.
+    async fn system_prepare_suspend_target(
+        &self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> Result<(), i32> {
         {
             let state = self.system_pm.lock();
             if *state != SystemPmMode::Idle {
                 return Err(super::mac::errno::EBUSY);
             }
         }
-        let radio_wowlan = pci_radio_devices(self.shared.radio_id)
-            .iter()
-            .any(|dev| dev.wowlan.lock().is_some());
+        let radio_wowlan = target.wowlan_allowed()
+            && pci_radio_devices(self.shared.radio_id)
+                .iter()
+                .any(|dev| dev.wowlan.lock().is_some());
         let armed = if radio_wowlan {
             self.system_suspend_wowlan().await
         } else {
@@ -4321,8 +4327,15 @@ impl narf_power::system_pm::AsyncSystemPm
     for Ath11kNetdev<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw>
 {
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        self.prepare_suspend_target(narf_power::system_pm::SystemSleepState::S3)
+    }
+
+    fn prepare_suspend_target<'a>(
+        &'a self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> narf_power::system_pm::SystemPmFuture<'a> {
         Box::pin(async move {
-            self.system_prepare_suspend()
+            self.system_prepare_suspend_target(target)
                 .await
                 .map_err(|errno| match errno {
                     // MHI has outstanding client traffic or a concurrent

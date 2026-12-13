@@ -166,3 +166,20 @@ kernel_test_in!(
     "power/system_pm",
     actual_sleep_target_preserves_prepare_resume_order_and_legacy_callbacks
 );
+
+fn wowlan_arms_only_for_suspend_targets_never_freeze() -> TestResult {
+    // Target selection every wireless prepare_suspend_target shares:
+    // s2idle/S3 may arm WoWLAN, S4 freeze and S5 must refuse it.
+    if !SystemSleepState::S0Idle.wowlan_allowed()
+        || !SystemSleepState::S3.wowlan_allowed()
+        || SystemSleepState::S4.wowlan_allowed()
+        || SystemSleepState::S5.wowlan_allowed()
+    {
+        return TestResult::Fail("WoWLAN target selection arms for freeze/power-off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/system_pm",
+    wowlan_arms_only_for_suspend_targets_never_freeze
+);

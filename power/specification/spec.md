@@ -755,6 +755,7 @@ pub trait AsyncSystemPm: Send + Sync {
     fn resume_from_suspend(&self) -> SystemPmFuture<'_>;
 }
 pub enum SystemSleepState { S0Idle, S3, S4, S5 }   // S5: wake routes kept through power-off
+impl SystemSleepState { pub fn wowlan_allowed(self) -> bool; } // S0Idle/S3 only; freeze never arms WoWLAN
 pub fn register_async_system_pm(name: &str, ops: Arc<dyn AsyncSystemPm>);
 pub async fn prepare_async_system_pm_for(target: SystemSleepState) -> AsyncSystemPmTransition;
 pub async fn suspend_async(cap: &Cap<Power, Invoke>) -> Result<(), SuspendError>;

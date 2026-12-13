@@ -134,11 +134,19 @@ struct SystemPm;
 #[cfg(feature = "builtin")]
 impl narf_power::system_pm::AsyncSystemPm for SystemPm {
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
-        alloc::boxed::Box::pin(async {
-            pci::suspend().await.map_err(|error| match error {
-                pm::SuspendError::Busy => narf_power::device_pm::DevicePmError::Busy,
-                _ => narf_power::device_pm::DevicePmError::DriverError,
-            })
+        self.prepare_suspend_target(narf_power::system_pm::SystemSleepState::S3)
+    }
+    fn prepare_suspend_target<'a>(
+        &'a self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> narf_power::system_pm::SystemPmFuture<'a> {
+        alloc::boxed::Box::pin(async move {
+            pci::suspend_target(target)
+                .await
+                .map_err(|error| match error {
+                    pm::SuspendError::Busy => narf_power::device_pm::DevicePmError::Busy,
+                    _ => narf_power::device_pm::DevicePmError::DriverError,
+                })
         })
     }
     fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {

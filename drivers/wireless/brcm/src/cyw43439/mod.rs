@@ -164,7 +164,20 @@ struct SdioSystemPm;
 #[cfg(feature = "builtin")]
 impl narf_power::system_pm::AsyncSystemPm for SdioSystemPm {
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
-        alloc::boxed::Box::pin(async { interface::suspend_sdio().await.map_err(sdio_pm_error) })
+        self.prepare_suspend_target(narf_power::system_pm::SystemSleepState::S3)
+    }
+    /// S4 freeze (and S5) refuse WoWL: the keep-power bus suspend runs
+    /// without arming wake, after the cold link-down. s2idle/S3
+    /// unchanged.
+    fn prepare_suspend_target<'a>(
+        &'a self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> narf_power::system_pm::SystemPmFuture<'a> {
+        alloc::boxed::Box::pin(async move {
+            interface::suspend_sdio_target(target.wowlan_allowed())
+                .await
+                .map_err(sdio_pm_error)
+        })
     }
     fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
         alloc::boxed::Box::pin(async { interface::resume_sdio().await.map_err(sdio_pm_error) })

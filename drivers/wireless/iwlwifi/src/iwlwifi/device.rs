@@ -597,12 +597,22 @@ impl Device {
     /// mac80211 quiesces the station with a deauthentication (the ordinary
     /// disconnect), then `iwl_mld_mac80211_stop` stops the transport.
     pub(super) async fn system_suspend(&self) -> Result<(), WirelessError> {
+        self.system_suspend_target(true).await
+    }
+
+    /// Target-aware [`Self::system_suspend`]: `wow_allowed` false
+    /// (S4 freeze/S5) refuses WoWLAN and takes the cold quiesce/stop.
+    pub(super) async fn system_suspend_target(
+        &self,
+        wow_allowed: bool,
+    ) -> Result<(), WirelessError> {
         if self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
         self.p2p.stop_retained().await?;
         // WoWLAN: an associated station enters D3 (mld_wowlan_device.rs).
-        if self.wowlan_system_suspend().await? {
+        // Freeze never arms it.
+        if wow_allowed && self.wowlan_system_suspend().await? {
             return Ok(());
         }
         if matches!(self.current_iftype(), 3 | 9) {
@@ -3224,7 +3234,18 @@ fn pm_error(error: WirelessError) -> narf_power::device_pm::DevicePmError {
 }
 impl narf_power::system_pm::AsyncSystemPm for SystemPm {
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
-        Box::pin(async move { self.0.system_suspend().await.map_err(pm_error) })
+        self.prepare_suspend_target(narf_power::system_pm::SystemSleepState::S3)
+    }
+    fn prepare_suspend_target<'a>(
+        &'a self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> narf_power::system_pm::SystemPmFuture<'a> {
+        Box::pin(async move {
+            self.0
+                .system_suspend_target(target.wowlan_allowed())
+                .await
+                .map_err(pm_error)
+        })
     }
     fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
         Box::pin(async move { self.0.system_resume().await.map_err(pm_error) })
