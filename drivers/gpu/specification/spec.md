@@ -44,6 +44,14 @@ infrastructure (Phase B).
 
 ## 3. Public interface
 
+Native AMD scheduler fences expose cancellable progress notifications for
+DRM timeline waits, KMS input fences and imported or exported sync files.
+A waiting syncobj subscribes to the current payload under its publication
+lock. Replacement wakes its waiters after lock release. Point-indexed eventfd registrations attach to the published fence.
+Availability signals directly. Completion follows the captured fence across
+reset or replacement. WAIT_ANY arms all pending points. WAIT_ALL can park on
+one missing point at a time. Both retain a bounded retry for foreign fences.
+
 ### Vendor driver feature split
 
 The Intel registration crate builds as a relocatable NARF module with

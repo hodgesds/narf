@@ -1329,6 +1329,18 @@ pub trait IoctlContext: Sync {
     fn restart_after(&self, _repoll_ns: u64) -> bool {
         false
     }
+
+    /// Arm a driver completion hint for this interruptible ioctl restart.
+    /// The hint is optional, its result is advisory, and the original ioctl
+    /// rechecks its condition. Callers retain a bounded timer for lost IRQs
+    /// and providers without a wake source. Dropping the future disarms it.
+    fn restart_on(
+        &self,
+        repoll_ns: u64,
+        _make_hint: &mut dyn FnMut() -> Option<FsFuture<'static, bool>>,
+    ) -> bool {
+        self.restart_after(repoll_ns)
+    }
 }
 
 /// Failure of [`IoctlContext::install_sync_file`].
@@ -1661,6 +1673,12 @@ pub fn readdir_by_name_hash(
 pub trait DrmFence: Send + Sync {
     fn is_signalled(&self) -> bool;
 
+    /// Optional cancellable wake on device progress. A wake (including an
+    /// error or timeout) is a hint to recheck the actual fence status.
+    fn completion_hint(self: Arc<Self>, _deadline_ns: u64) -> Option<FsFuture<'static, bool>> {
+        None
+    }
+
     /// Linux `dma_fence_get_status`: zero while pending, one on successful
     /// completion, or a negative errno on terminal failure. A failed fence
     /// is signalled too: poll/wait wakes, while FILE_INFO preserves the error.
@@ -1735,6 +1753,12 @@ pub struct ReadOptions {
 pub const SYNC_IO_MAX: usize = 64;
 
 pub trait FileOps: Send + Sync {
+    /// Signal an eventfd from a kernel producer, including the overflow
+    /// sentinel reserved to kernel signals. Other file types return false.
+    fn signal_eventfd(&self) -> bool {
+        false
+    }
+
     /// Retained PHC identity for dynamic clock fds; ordinary files have none.
     fn hardware_clock(&self) -> Option<Arc<dyn narf_time::phc::HardwareClock>> {
         None

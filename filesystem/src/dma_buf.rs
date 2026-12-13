@@ -521,7 +521,11 @@ pub fn dma_buf_ioctl(
                 if fence.is_signalled() {
                     continue;
                 }
-                if ctx.restart_after(WAIT_REPOLL_NS) {
+                if ctx.restart_on(WAIT_REPOLL_NS, &mut || {
+                    fence
+                        .clone()
+                        .completion_hint(narf_time::monotonic_ns().saturating_add(WAIT_REPOLL_NS))
+                }) {
                     return Err(FsError::WouldBlock);
                 }
                 // No executor to park on: only an in-kernel caller (the

@@ -827,6 +827,15 @@ impl core::fmt::Debug for JobFence {
     }
 }
 impl crate::drm::syncobj::DmaFence for JobFence {
+    fn completion_hint(
+        self: Arc<Self>,
+        deadline_ns: u64,
+    ) -> Option<narf_filesystem::FsFuture<'static, bool>> {
+        Some(Box::pin(async move {
+            self.engine.wait(self.seq, deadline_ns).await
+        }))
+    }
+
     fn is_signalled(&self) -> bool {
         self.engine.signalled(self.seq)
     }
@@ -883,6 +892,13 @@ impl JobFence {
 }
 /// A job as a reservation fence (implicit sync on shared buffers).
 impl narf_filesystem::DrmFence for JobFence {
+    fn completion_hint(
+        self: Arc<Self>,
+        deadline_ns: u64,
+    ) -> Option<narf_filesystem::FsFuture<'static, bool>> {
+        crate::drm::syncobj::DmaFence::completion_hint(self, deadline_ns)
+    }
+
     fn is_signalled(&self) -> bool {
         self.engine.signalled(self.seq)
     }

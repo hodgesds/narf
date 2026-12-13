@@ -519,6 +519,7 @@ struct Files {
     files: IrqSafeSpinLock<Vec<Arc<dyn FileOps>>>,
     syncs: IrqSafeSpinLock<Vec<Vec<Arc<dyn DrmFence>>>>,
     full: AtomicBool,
+    hint: IrqSafeSpinLock<Option<FsFuture<'static, bool>>>,
 }
 impl Default for Files {
     fn default() -> Self {
@@ -526,10 +527,20 @@ impl Default for Files {
             files: IrqSafeSpinLock::new(Vec::new()),
             syncs: IrqSafeSpinLock::new(Vec::new()),
             full: AtomicBool::new(false),
+            hint: IrqSafeSpinLock::new(None),
         }
     }
 }
 impl IoctlContext for Files {
+    fn restart_on(
+        &self,
+        _: u64,
+        make_hint: &mut dyn FnMut() -> Option<FsFuture<'static, bool>>,
+    ) -> bool {
+        *self.hint.lock() = make_hint();
+        true
+    }
+
     fn read(&self, _: u64, _: &mut [u8]) -> Result<(), FsError> {
         Err(FsError::BadAddress)
     }
@@ -578,6 +589,14 @@ impl IoctlContext for Files {
 /// A file of another type; with a name, an eventfd double recording writes.
 struct Plain(Option<AtomicU32>);
 impl FileOps for Plain {
+    fn signal_eventfd(&self) -> bool {
+        if let Some(count) = &self.0 {
+            count.fetch_add(1, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+
     fn read<'a>(&'a self, _: u64, _: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async { Ok(0) })
     }
@@ -734,6 +753,93 @@ fn sync_syncobj_and_sync_file_fds() -> TestResult {
 }
 kernel_test_in!("drivers/gpu/drm-sync", sync_syncobj_and_sync_file_fds);
 
+/// Missing timeline points wake on attachment even when publication races
+/// arming. Cancellation removes only this waiter. Availability can precede
+/// completion of an imported unsignalled fence.
+fn sync_point_publication_wakes_registered_waiters() -> TestResult {
+    use core::task::{Context, Poll, Waker};
+    struct Count(AtomicU32);
+    impl alloc::task::Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let core = SyncObjCore::new(None);
+    let count = Arc::new(Count(AtomicU32::new(0)));
+    let waker = Waker::from(count.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut attached = core.wait_hint(2, true, u64::MAX);
+    let mut canceled = core.wait_hint(2, false, u64::MAX);
+    let mut raced = core.wait_hint(2, true, u64::MAX);
+    assert!(attached.as_mut().poll(&mut cx).is_pending());
+    assert!(canceled.as_mut().poll(&mut cx).is_pending());
+    drop(canceled);
+    let gate = fence();
+    core.add_point(gate.clone(), 2);
+    assert_eq!(count.0.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        attached.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(true))
+    ));
+    assert!(matches!(
+        raced.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(true))
+    ));
+    assert!(!core.find_fence(2).unwrap().is_signalled());
+    let mut pending = core.wait_hint(2, false, u64::MAX);
+    assert!(pending.as_mut().poll(&mut cx).is_pending());
+    core.replace_fence(None);
+    assert_eq!(count.0.load(Ordering::Relaxed), 2);
+    assert!(pending.as_mut().poll(&mut cx).is_ready());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm-sync",
+    sync_point_publication_wakes_registered_waiters
+);
+
+/// A compositor waiting for either of two timeline points is woken by the
+/// second object even if the first never appears.
+fn sync_wait_any_wakes_for_second_point_through_ioctl() -> TestResult {
+    use core::task::{Context, Waker};
+    let files = Files::default();
+    let table = IrqSafeSpinLock::new(SyncObjTable::new());
+    let handles = {
+        let mut table = table.lock();
+        [table.create(0).unwrap(), table.create(0).unwrap()]
+    };
+    let points = [1, 7];
+    let mut req = timeline_wait_req(
+        &handles,
+        &points,
+        far_future(),
+        so::SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+    );
+    let dispatch = |req: &mut [u8]| {
+        narf_scheduler::block_on_spin(crate::drm::syncobj_ioctl::dispatch(
+            0xca,
+            req.as_mut_ptr() as usize,
+            &table,
+            true,
+            &files,
+        ))
+    };
+    assert_eq!(dispatch(&mut req), Some(Err(FsError::WouldBlock)));
+    let mut hint = files.hint.lock().take().unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(hint.as_mut().poll(&mut cx).is_pending());
+    let source = table.lock().get(handles[1]).unwrap().core().clone();
+    source.add_point(fence(), 7);
+    assert!(hint.as_mut().poll(&mut cx).is_ready());
+    assert_eq!(dispatch(&mut req), Some(Ok(0)));
+    assert_eq!(u32::from_le_bytes(req[32..36].try_into().unwrap()), 1);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm-sync",
+    sync_wait_any_wakes_for_second_point_through_ioctl
+);
+
 /// SYNCOBJ_EVENTFD errnos (`drm_syncobj_eventfd_ioctl`) and its watcher:
 /// WAIT_AVAILABLE signals once the point is attached, otherwise once it
 /// signals; a freed syncobj never signals.
@@ -763,38 +869,52 @@ fn sync_eventfd() -> TestResult {
         return TestResult::Fail("EVENTFD errnos");
     }
     let core = table.lock().get(h).unwrap().core().clone();
+    let ev = Arc::new(Plain(Some(AtomicU32::new(0))));
+    let fd = files.install_file(ev.clone(), true).unwrap();
+    let count = || ev.0.as_ref().unwrap().load(Ordering::SeqCst);
+    let register = |handle, point: u64, available| {
+        let mut r = req(
+            handle,
+            if available {
+                so::SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE
+            } else {
+                0
+            },
+            fd,
+            0,
+        );
+        r[8..16].copy_from_slice(&point.to_le_bytes());
+        ioctl_files(0xcf, &mut r, &table, &files)
+    };
+    assert_eq!(register(h, 2, true), Ok(0));
+    assert_eq!(register(h, 4, true), Ok(0));
+    assert_eq!(register(h, u64::MAX, false), Ok(0));
     let gate = fence();
     core.add_point(gate.clone(), 2);
-    let watch = |available: bool| {
-        let ev = Arc::new(Plain(Some(AtomicU32::new(0))));
-        let file: Arc<dyn FileOps> = ev.clone();
-        let fut = crate::drm::syncobj_ioctl::eventfd_watch(core.clone(), 2, available, file);
-        (ev, fut)
-    };
-    let (ev, fut) = watch(true);
-    narf_scheduler::block_on_spin(fut);
-    if ev.0.as_ref().unwrap().load(Ordering::SeqCst) != 1 {
-        return TestResult::Fail("WAIT_AVAILABLE signals an attached point");
-    }
-    let (ev, fut) = watch(false);
-    let mut fut = core::pin::pin!(fut);
+    assert_eq!(count(), 1);
+    core.replace_fence(None);
+    assert_eq!(count(), 1);
+    core.add_point(gate.clone(), 4);
+    assert_eq!(count(), 2);
+    assert_eq!(register(h, 4, true), Ok(0));
+    assert_eq!(count(), 3);
+    let mut fut = core::pin::pin!(crate::drm::syncobj_ioctl::signal_eventfd(
+        gate.clone(),
+        ev.clone()
+    ));
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-    if fut.as_mut().poll(&mut cx).is_ready() || ev.0.as_ref().unwrap().load(Ordering::SeqCst) != 0 {
-        return TestResult::Fail("an unsignalled point does not signal the eventfd");
-    }
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
     gate.signal();
     narf_scheduler::block_on_spin(fut);
-    if ev.0.as_ref().unwrap().load(Ordering::SeqCst) != 1 {
-        return TestResult::Fail("the point signalled");
-    }
-    // A point that never comes, on a syncobj that is freed: no signal.
-    let lone = SyncObjCore::new(None);
-    let ev = Arc::new(Plain(Some(AtomicU32::new(0))));
-    let fut = crate::drm::syncobj_ioctl::eventfd_watch(lone, 1, true, ev.clone());
-    narf_scheduler::block_on_spin(fut);
-    if ev.0.as_ref().unwrap().load(Ordering::SeqCst) != 0 {
-        return TestResult::Fail("a freed syncobj never signals");
-    }
+    assert_eq!(count(), 4);
+    core.add_point(so::stub(), u64::MAX);
+    assert_eq!(count(), 5);
+    let other = table.lock().create(0).unwrap();
+    assert_eq!(register(other, 9, true), Ok(0));
+    let with_registration = Arc::strong_count(&ev);
+    table.lock().destroy(other).unwrap();
+    assert_eq!(Arc::strong_count(&ev) + 1, with_registration);
+    assert_eq!(count(), 5);
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/drm-sync", sync_eventfd);

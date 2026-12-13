@@ -25,6 +25,13 @@ applications above NARF.
 
 ## 3. Public interface
 
+A pending interruptible DRM ioctl can arm a completion future against the
+stackful caller's waker before parking. The syscall releases the registration
+after wake, timeout or interruption and rechecks the original request.
+A polled sync_file with a native fence shares one completion watch among its
+poll and epoll registrations. It becomes readable after every leaf has
+terminated. Time-based and uninstrumented fences retain bounded deadline checks.
+
 #### Shared L3 cache allocation
 
 A host `CAP_SYS_ADMIN` holder can mount one x86 `resctrl` instance and create

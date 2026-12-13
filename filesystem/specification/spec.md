@@ -43,6 +43,14 @@
 
 ## 3. Public interface
 
+A `DrmFence` may provide a cancellable `completion_hint` with an absolute
+monotonic deadline. `IoctlContext::restart_on` optionally arms a hint before
+an interruptible retry. The caller always samples the actual fence again and
+bounds the park for a backend without interrupt notification or a lost IRQ.
+DMA-buf CPU access waits use this contract for pending reservation fences.
+FileOps::signal_eventfd raises a kernel eventfd notification, saturating at the
+Linux overflow sentinel and publishing readable/error readiness.
+
 The scheduler debugfs choice files (`sched/policy`,
 `sched/quantum_unit`, `sched/steal_strategy`) print the live value
 bracketed first among the fixed option set, Linux block-scheduler style
