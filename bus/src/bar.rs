@@ -161,7 +161,8 @@ pub unsafe fn read_bar(device: &BusDevice, idx: u8) -> Result<Bar, BarError> {
     // window (BCM2711 outbound). VMD children decode through their
     // bridge aperture instead and are never pool-translated.
     if let Ok(b) = &mut bar {
-        if !matches!(b.kind, BarKind::Io) && crate::vmd_domain::domain_for_device(device).is_none() {
+        if !matches!(b.kind, BarKind::Io) && crate::vmd_domain::domain_for_device(device).is_none()
+        {
             b.phys = PhysAddr::new(pool_cpu_addr(b.phys.raw()));
         }
         crate::pci_resources::note_sized_bar(device.addr, idx, b.phys.raw(), b.size);
