@@ -154,6 +154,9 @@ pub(super) struct Owner {
     /// `ATH_OP_WOW_ENABLED`: system suspend left the associated station
     /// armed in WoW sleep instead of retiring it.
     wow_sleeping: bool,
+    /// `EEP_RF_SILENT` decode (`ath9k_hw_fill_cap_info`): the hardware
+    /// RF-kill GPIO, when the EEPROM enables one.
+    rf_kill: Option<ar9003::mac::RfKill>,
 }
 pub(super) type Shared = Arc<Mutex<Owner>>;
 static OWNER: IrqSafeSpinLock<Option<Shared>> = IrqSafeSpinLock::new(None);
@@ -163,12 +166,31 @@ static WOWLAN_SUPPORT: IrqSafeSpinLock<Option<narf_wireless::WowlanSupport>> =
 /// `wiphy->wowlan_config` (`nl80211_set_wowlan`).
 static WOWLAN: IrqSafeSpinLock<Option<narf_wireless::WowlanConfig>> = IrqSafeSpinLock::new(None);
 /// The published netdev's name (the owner itself is netdev-less; the
-/// interface records it), for the wake report at resume.
+/// interface records it), for the wake report at resume and the
+/// hardware rfkill report's wiphy identity.
 static WOW_NETDEV: IrqSafeSpinLock<Option<&'static str>> = IrqSafeSpinLock::new(None);
 
 /// Record the published netdev's name.
 pub(super) fn note_wowlan_netdev(name: &'static str) {
     *WOW_NETDEV.lock() = Some(name);
+}
+
+/// `wiphy_rfkill_set_hw_state` from the RF-silent GPIO
+/// (`ath_is_rfkill_set`), polled by the supervisor and re-read at
+/// resume. The wiphy identity is the netdev name's FNV-1a hash, the
+/// `WirelessNetIface::wiphy_id` default this driver uses.
+#[cfg(feature = "builtin")]
+fn report_rf_kill(o: &Owner) {
+    let (Some(kill), Some(name)) = (o.rf_kill, *WOW_NETDEV.lock()) else {
+        return;
+    };
+    let io = ar9003::antenna::manual::Registers::new(o.mmio, o.cap, o.manual.clone());
+    if let Ok(asserted) = ar9003::mac::rf_kill_asserted(&io, kill) {
+        let wiphy = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        narf_wireless::rfkill::set_hw_blocked(wiphy, asserted);
+    }
 }
 
 fn manual_base(o: &Owner) -> Result<ar9003::antenna::manual::Base, packet::Error> {
@@ -703,6 +725,8 @@ pub(super) fn bring_up(
     )
     .then(|| ar9003::wow::Wow::new(&revision, mci_enabled));
     *WOWLAN_SUPPORT.lock() = wow.map(|_| wowlan_support_for(&revision));
+    // EEP_RF_SILENT: a refused decode leaves no hardware rfkill input.
+    let rf_kill = ar9003::mac::rf_silent(&image[..]).ok().flatten();
     let owner = Arc::new(Mutex::new(Owner {
         mmio,
         device,
@@ -735,6 +759,7 @@ pub(super) fn bring_up(
         wow,
         gen_timers: ar9003::gen_timer::GenTimerTable::default(),
         wow_sleeping: false,
+        rf_kill,
     }));
     *OWNER.lock() = Some(owner.clone());
     #[cfg(feature = "builtin")]
@@ -1506,6 +1531,9 @@ async fn supervise(owner: Shared) {
             if o.suspended {
                 continue;
             }
+            // ath9k_rfkill_poll_work: report the RF-silent GPIO.
+            #[cfg(feature = "builtin")]
+            report_rf_kill(&o);
             match o.station.clone() {
                 Some(station) => station,
                 None => continue,
@@ -1936,6 +1964,9 @@ fn wow_resume(o: &mut Owner) -> Result<(), narf_power::device_pm::DeviceSuspendE
     if let Some(name) = *WOW_NETDEV.lock() {
         narf_wireless::nl80211::report_wowlan_wakeup(name, wakeup.cfg80211().as_ref());
     }
+    // The RF-kill switch may have moved while asleep.
+    #[cfg(feature = "builtin")]
+    report_rf_kill(o);
     Ok(())
 }
 
@@ -1973,6 +2004,10 @@ pub(super) fn pm_resume_work(
             return wow_resume(&mut o).map(|()| None);
         }
         o.suspended = false;
+        // RF-kill switch may have moved while asleep (builtin only:
+        // report_rf_kill is cfg-gated, pm_resume_work is not).
+        #[cfg(feature = "builtin")]
+        report_rf_kill(&o);
     }
     Ok(Some(alloc::boxed::Box::pin(async move {
         match reset(&owner, None, None).await {
