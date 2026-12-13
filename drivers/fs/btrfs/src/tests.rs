@@ -12722,6 +12722,9 @@ struct RecordingDevice {
     inner: Arc<WritableSparseDevice>,
     log: narf_lib::sync::IrqSafeSpinLock<Vec<DevOp>>,
     fail_flush: core::sync::atomic::AtomicBool,
+    /// A copy of the image at each primary-superblock FUA write: the state
+    /// a power cut just after that write would leave behind.
+    super_snapshots: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<WritableSparseDevice>>>,
 }
 
 impl narf_block::BlockDeviceSync for RecordingDevice {
@@ -12740,7 +12743,21 @@ impl narf_block::BlockDeviceSync for RecordingDevice {
     }
     fn write_fua(&self, lba: u64, n: u16, data: &[u8]) -> Result<(), narf_block::BlockIoError> {
         self.log.lock().push(DevOp::WriteFua { lba, n });
-        self.inner.write(lba, n, data)
+        self.inner.write(lba, n, data)?;
+        if lba * 512 == format::SUPERBLOCK_OFFSET {
+            self.super_snapshots
+                .lock()
+                .push(Arc::new(WritableSparseDevice {
+                    runs: self.inner.runs.clone(),
+                    total: self.inner.total,
+                    lba_size: self.inner.lba_size,
+                    reads: core::sync::atomic::AtomicUsize::new(0),
+                    overlay: narf_lib::sync::IrqSafeSpinLock::new(
+                        self.inner.overlay.lock().clone(),
+                    ),
+                }));
+        }
+        Ok(())
     }
     fn flush(&self) -> Result<(), narf_block::BlockIoError> {
         if self.fail_flush.load(core::sync::atomic::Ordering::Acquire) {
@@ -12765,6 +12782,7 @@ fn recording(sparse: &[u8]) -> Arc<RecordingDevice> {
         inner: writable_sparse(sparse),
         log: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
         fail_flush: core::sync::atomic::AtomicBool::new(false),
+        super_snapshots: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
     })
 }
 
@@ -12862,6 +12880,62 @@ fn smoke_btrfs_commit_flush_fua_order() -> TestResult {
 }
 
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_commit_flush_fua_order);
+
+/// Full-quota enable is two commits: publish the quota tree with zero
+/// usage, then recount. A power cut between them must leave the status
+/// INCONSISTENT with a rescan pending (Linux `btrfs_quota_enable`), never
+/// ON with zero counters a later mount would trust as exact. The image
+/// captured at the first commit's superblock write is that cut.
+fn smoke_btrfs_quota_enable_crash_window_is_inconsistent() -> TestResult {
+    const STATUS_ON: u64 = 1;
+    const STATUS_RESCAN: u64 = 1 << 1;
+    const STATUS_INCONSISTENT: u64 = 1 << 2;
+    let dev = recording(FIXTURE_SPARSE);
+    let vol = match mount_recording(&dev) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("fixture did not mount"),
+    };
+    dev.super_snapshots.lock().clear();
+    if !matches!(poll_once(crate::write::quota_enable(&vol)), Some(Ok(()))) {
+        return TestResult::Fail("quota enable failed");
+    }
+    let snapshots = dev.super_snapshots.lock().clone();
+    if snapshots.len() < 2 {
+        return TestResult::Fail("quota enable did not commit twice");
+    }
+    // The first commit's image: quotas on, counters not yet recounted.
+    let crashed = match mount_writable(snapshots[0].clone()) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("quota-enable crash image did not mount"),
+    };
+    match poll_once(crate::write::quota_status(&crashed)) {
+        Some(Ok((flags, progress)))
+            if flags & STATUS_ON != 0
+                && flags & STATUS_INCONSISTENT != 0
+                && flags & STATUS_RESCAN != 0
+                && progress == 0 => {}
+        Some(Ok(_)) => {
+            return TestResult::Fail("quota enable crash window left consistent zero counters")
+        }
+        _ => return TestResult::Fail("no qgroup status in quota-enable crash image"),
+    }
+    // The completed enable recounts and clears both flags.
+    match poll_once(crate::write::quota_status(&vol)) {
+        Some(Ok((flags, _)))
+            if flags & STATUS_ON != 0
+                && flags & STATUS_INCONSISTENT == 0
+                && flags & STATUS_RESCAN == 0 =>
+        {
+            TestResult::Pass
+        }
+        _ => TestResult::Fail("completed quota enable left qgroups inconsistent"),
+    }
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_quota_enable_crash_window_is_inconsistent
+);
 
 /// A failed pre-flush fails the commit before any superblock byte moves,
 /// puts the filesystem in its error state (read-only, as
