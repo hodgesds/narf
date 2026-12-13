@@ -512,6 +512,126 @@ fn smoke_btrfs_directory_orphan_is_evicted() -> TestResult {
 
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_directory_orphan_is_evicted);
 
+/// A directory removed while still open — by `rmdir`, and as a rename's
+/// replaced target — stays an orphan until its handle goes, as a file's
+/// last unlink does (Linux `btrfs_rmdir` / `btrfs_rename`:
+/// `btrfs_orphan_add` before `btrfs_unlink_inode`). Deleting its inode at
+/// once reissued its number to the next create (numbers are max + 1), so
+/// the open handle then named a regular file and a create through it laid
+/// directory entries under that file. The orphan keeps the number, a
+/// create through the stale handle is refused, and the delayed iput
+/// evicts it once the handle is gone.
+fn smoke_btrfs_open_directory_removal_leaves_orphan() -> TestResult {
+    let vol = match mount_writable(writable_sparse(FIXTURE_TALL_SPARSE)) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("open dir orphan fixture did not mount"),
+    };
+    if poll_once(vol.switch_to_subvol(&crate::volume::Subvol::Name("@".into())))
+        .is_none_or(|r| r.is_err())
+    {
+        return TestResult::Fail("subvol @ did not resolve");
+    }
+    let root = vol.root();
+    // rmdir of a directory still open.
+    let gone = match poll_once(root.mkdir("gone")) {
+        Some(Ok(dir)) => dir,
+        _ => return TestResult::Fail("open dir orphan: mkdir failed"),
+    };
+    let gone_ino = gone.ino();
+    if !matches!(poll_once(root.rmdir("gone")), Some(Ok(()))) {
+        return TestResult::Fail("open dir orphan: rmdir failed");
+    }
+    let (fs_root, _) = vol.fs_tree_root();
+    if !matches!(
+        poll_once(btree::find_item(
+            &*vol,
+            fs_root,
+            &crate::orphans::key(gone_ino)
+        )),
+        Some(Ok(Some(_)))
+    ) {
+        return TestResult::Fail("open dir orphan: rmdir left no orphan item");
+    }
+    // Nothing may be created through the stale handle, and the next create
+    // elsewhere must not take the orphan's number.
+    if matches!(poll_once(gone.create("inside")), Some(Ok(_))) {
+        return TestResult::Fail("open dir orphan: create in a removed directory succeeded");
+    }
+    let after = match poll_once(root.create("after")) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("open dir orphan: create after rmdir failed"),
+    };
+    if after.ino() == gone_ino {
+        return TestResult::Fail("open dir orphan: the orphan's inode number was reissued");
+    }
+    drop(after);
+    drop(gone);
+    poll_once(vol.run_delayed_iputs());
+    let (fs_root, _) = vol.fs_tree_root();
+    if !matches!(
+        poll_once(btree::find_item(
+            &*vol,
+            fs_root,
+            &crate::orphans::key(gone_ino)
+        )),
+        Some(Ok(None))
+    ) || !matches!(
+        poll_once(btree::find_item(
+            &*vol,
+            fs_root,
+            &BtrfsKey::new(gone_ino, format::INODE_ITEM_KEY, 0)
+        )),
+        Some(Ok(None))
+    ) {
+        return TestResult::Fail("open dir orphan: the rmdir orphan was not evicted");
+    }
+    // A rename replacing a directory still open leaves the same orphan.
+    let target = match poll_once(root.mkdir("target")) {
+        Some(Ok(dir)) => dir,
+        _ => return TestResult::Fail("open dir orphan: target mkdir failed"),
+    };
+    let target_ino = target.ino();
+    if !matches!(poll_once(root.mkdir("source")), Some(Ok(_)))
+        || !matches!(poll_once(root.rename("source", "target")), Some(Ok(())))
+    {
+        return TestResult::Fail("open dir orphan: rename over a directory failed");
+    }
+    let (fs_root, _) = vol.fs_tree_root();
+    if !matches!(
+        poll_once(btree::find_item(
+            &*vol,
+            fs_root,
+            &crate::orphans::key(target_ino)
+        )),
+        Some(Ok(Some(_)))
+    ) {
+        return TestResult::Fail("open dir orphan: rename left no orphan item");
+    }
+    if matches!(poll_once(target.create("inside")), Some(Ok(_))) {
+        return TestResult::Fail("open dir orphan: create in a replaced directory succeeded");
+    }
+    drop(target);
+    poll_once(vol.run_delayed_iputs());
+    let (fs_root, _) = vol.fs_tree_root();
+    if !matches!(
+        poll_once(btree::find_item(
+            &*vol,
+            fs_root,
+            &crate::orphans::key(target_ino)
+        )),
+        Some(Ok(None))
+    ) || !matches!(poll_once(vol.sync_to_disk()), Some(Ok(())))
+    {
+        return TestResult::Fail("open dir orphan: the rename orphan was not evicted");
+    }
+    TestResult::Pass
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_open_directory_removal_leaves_orphan
+);
+
 /// `fallocate` punches, preallocates and zeroes a bounded number of extents
 /// per step (Linux `btrfs_replace_file_extents`, `btrfs_prealloc_file_range`),
 /// so what one step reserves does not follow the range, and the file reads
