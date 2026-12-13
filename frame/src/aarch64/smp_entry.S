@@ -126,6 +126,23 @@ _ap_start:
 
 .size _ap_start, . - _ap_start
 
+/*
+ * Spin-table entry. Firmware that parks its secondaries in a spin table
+ * (the Raspberry Pi 3 and 4 have no PSCI) jumps here, MMU off, at whatever
+ * EL it parked them in, with no argument: `Documentation/arch/arm64/
+ * booting.rst` defines none. The BSP releases one CPU at a time and waits
+ * for it to come online, so it writes that CPU's logical id to
+ * `ap_spin_logical` before writing the release address, and the id is
+ * read back here and passed on as `_ap_start` expects it in x0.
+ */
+.global _ap_spin_start
+.type _ap_spin_start, @function
+_ap_spin_start:
+    adrp x0, ap_spin_logical
+    ldr  x0, [x0, #:lo12:ap_spin_logical]
+    b    _ap_start
+.size _ap_spin_start, . - _ap_spin_start
+
 /* Per-CPU stack-top table. Populated by Rust (smp::reserve_ap_stacks)
  * before psci::cpu_on is issued for the corresponding AP. One u64
  * (stack-top phys) per CPU; index = logical_id; index 0 (BSP) is
@@ -135,3 +152,10 @@ _ap_start:
 .global AP_STACKS
 AP_STACKS:
     .skip 8 * {max_cpus}    /* MAX_CPUS u64 entries */
+
+/* Logical id of the CPU being released from the spin table (see
+ * `_ap_spin_start`). Written by Rust (`smp::start_aps`) before the release. */
+.align 3
+.global ap_spin_logical
+ap_spin_logical:
+    .quad 0
