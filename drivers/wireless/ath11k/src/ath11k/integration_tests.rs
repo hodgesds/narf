@@ -4150,7 +4150,7 @@ fn smoke_ath11k_txq_queues() -> TestResult {
         t.enqueue(6, 0, q(3));
         let d = t.enqueue(4, 0, q(4));
         ensure!(
-            d.len() == 1 && t.backlog() == 3 && t.stats.overlimit == 1,
+            d.len() == 1 && t.backlog() == 3 && t.stats().overlimit == 1,
             "over fq->limit: a fattest flow head dropped"
         );
         let mut t = TxQueues::with_limits(100, 180);
@@ -4163,7 +4163,7 @@ fn smoke_ath11k_txq_queues() -> TestResult {
             "over memory_limit: dropped until it fits"
         );
         ensure!(
-            t.purge() == 1 && t.is_empty() && t.stats.purged == 1,
+            t.purge() == 1 && t.is_empty() && t.stats().purged == 1,
             "purge"
         );
 
@@ -4197,8 +4197,8 @@ fn smoke_ath11k_txq_queues() -> TestResult {
         ensure!(
             first.eth[15] & 3 == 1
                 && second.eth[15] & 3 == 3
-                && t.stats.codel_ecn_marked == 1
-                && t.stats.codel_dropped == 0,
+                && t.stats().codel_ecn_marked == 1
+                && t.stats().codel_dropped == 0,
             "CoDel marks ECT traffic rather than dropping it"
         );
         Ok(())

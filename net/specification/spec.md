@@ -790,6 +790,12 @@ open/stop callbacks never execute under the capture publication lock.
 
 ### 3.2 Frame rings
 
+`narf_net_queue::QueueReadiness<K>::can_dequeue(&self, key: K) -> bool` is a
+nonblocking readiness query shared by drivers and schedulers. The caller
+chooses the key type and the implementation maps it to its device or transport
+state. The driver reserves credit at submission and owns completion. The
+trait is available to loadable drivers without pulling in the kernel stack.
+
 ```rust
 pub struct Frame {
     pub data:     Cap<DmaBuffer<u8>, _>,  // zero-copy; payload stays in DMA buffer

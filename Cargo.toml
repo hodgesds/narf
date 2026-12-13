@@ -50,6 +50,7 @@ members = [
     "block",
     "crypto",
     "net",
+    "net/queue",
     "wireless",
     "accel",
     "tpm",

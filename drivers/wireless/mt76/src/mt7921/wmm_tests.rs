@@ -981,7 +981,7 @@ fn ipv4(tos: u8) -> Vec<u8> {
 }
 
 fn mt76_wmm_classifies_all_user_priorities_onto_lmac_queues_and_downgrades_acm() -> TestResult {
-    use crate::mt7921::tx_priority::{acm_mask, classify8021d, downgrade, UP_TO_AC};
+    use narf_wireless::wmm::{admission_mask, classify8021d, station_tx_priority};
     // cfg80211_classify8021d RFC 8325 table (DSCP -> UP).
     for (dscp, up) in [
         (0, 0),
@@ -1020,26 +1020,24 @@ fn mt76_wmm_classifies_all_user_priorities_onto_lmac_queues_and_downgrades_acm()
         return TestResult::Fail("IPv6/MPLS/802.21/truncated classification");
     }
     // wmm_acm bits per ACI and ieee80211_downgrade_queue steps.
-    let vo = acm_mask([false, false, false, true]);
-    let vi_vo = acm_mask([false, false, true, true]);
+    let vo = admission_mask([false, false, false, true]);
+    let vi_vo = admission_mask([false, false, true, true]);
     if vo != 0xc0
-        || acm_mask([true, true, false, false]) != 0x0f
-        || downgrade(6, vo) != 5
-        || downgrade(7, vi_vo) != 3
-        || downgrade(0, 0x0f) != 2
-        || downgrade(1, 0xff) != 1
-        || UP_TO_AC != [2, 3, 3, 2, 1, 1, 0, 0]
+        || admission_mask([true, true, false, false]) != 0x0f
+        || station_tx_priority(&ipv4(46 << 2), vo) != 5
+        || station_tx_priority(&ipv4(48 << 2), vi_vo) != 3
+        || station_tx_priority(&ipv4(0), 0x0f) != 2
+        || station_tx_priority(&ipv4(8 << 2), 0xff) != 1
     {
         return TestResult::Fail("ACM downgrade/ieee802_1d_to_ac mapping");
     }
-    // TXD: TID in TXD1[22:20], Q_IDX = 3 - AC in TXD0[31:25].
-    for tid in 0..8u8 {
+    // TXD: TID in TXD1[22:20], native WMM queue in TXD0[31:25].
+    for (tid, queue) in (0..8u8).zip([1, 0, 0, 1, 2, 2, 3, 3]) {
         let txd =
             crate::mt7921::packet_tx::ethernet_tid(&ipv4(0), 0x1000, 1, 1, false, tid).unwrap();
         let w0 = u32::from_le_bytes(txd[..4].try_into().unwrap());
         let w1 = u32::from_le_bytes(txd[4..8].try_into().unwrap());
-        if w0 >> 25 != 3 - u32::from(UP_TO_AC[usize::from(tid)]) || (w1 >> 20) & 7 != u32::from(tid)
-        {
+        if w0 >> 25 != queue || (w1 >> 20) & 7 != u32::from(tid) {
             return TestResult::Fail("native TXD queue/TID for user priority");
         }
     }
