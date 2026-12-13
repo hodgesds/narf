@@ -1648,7 +1648,6 @@ fn poll_once<F: core::future::Future>(fut: &mut core::pin::Pin<Box<F>>) -> Optio
 /// checkpoints a block map whose data has not reached the device.
 fn smoke_ext4_ordered_commit_waits_inflight_data() -> TestResult {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use narf_filesystem::{DirOps, FileOps};
     let mut image = ext3_image(false, 1, 0x8000 | 0o600);
     empty_log(&mut image);
     // Make allocation possible: blocks 0..28 (superblock, descriptors,
