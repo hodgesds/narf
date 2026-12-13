@@ -376,6 +376,38 @@ pub unsafe fn program_msi(
     Ok(addr)
 }
 
+/// Program an explicit MSI message (address + data) into the
+/// function's capability, for a host-bridge-internal MSI
+/// controller whose message is not the arch doorbell
+/// (`brcmstb::compose_msi_msg`, Linux `irq_compose_msi_msg` +
+/// `pci_msi_write_msg`). Does not flip MSI Enable; see [`enable`].
+///
+/// # Safety
+/// Caller owns the device's cfg-space exclusively for the call,
+/// and `addr`/`data` name a live MSI controller vector whose
+/// handler is installed before the endpoint is enabled.
+pub unsafe fn program_msi_message(
+    cfg: &mut MsiConfig,
+    addr: u64,
+    data: u32,
+) -> Result<(), MsiError> {
+    if !cfg.is_64bit && (addr >> 32) != 0 {
+        return Err(MsiError::Unsupported);
+    }
+    // SAFETY: cap_offset is < 0x100 by construction; offsets stay
+    // in the type-0 header, as in `program_msi`.
+    unsafe {
+        cfg_write32(cfg.cfg_phys, cfg.cap_offset + 4, addr as u32);
+        if cfg.is_64bit {
+            cfg_write32(cfg.cfg_phys, cfg.cap_offset + 8, (addr >> 32) as u32);
+            cfg_write16(cfg.cfg_phys, cfg.cap_offset + 0xC, data as u16);
+        } else {
+            cfg_write16(cfg.cfg_phys, cfg.cap_offset + 8, data as u16);
+        }
+    }
+    Ok(())
+}
+
 /// The per-device MSI domain's chip and MSI index of `vector`, for
 /// `/sys/kernel/irq/<n>` and `/proc/interrupts` (Linux
 /// `msi_create_device_irq_domain` names the chip `PCI-MSI-<pci_name>` /

@@ -431,3 +431,134 @@ fn smoke_brcmstb_enumerate_and_bridge() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bus/brcmstb", smoke_brcmstb_enumerate_and_bridge);
+
+fn smoke_brcmstb_msi_controller() -> TestResult {
+    use super::{
+        compose_msi_msg, enable_msi_regs, msi_ack, msi_pending, msi_set_masked, msi_target_addr,
+        Inbound, MsiLayout, INTR2_CPU_BASE, MISC_REVISION, MSI_BAR_CONFIG_HI, MSI_BAR_CONFIG_LO,
+        MSI_DATA_CONFIG, MSI_INTR2_BASE, MSI_INT_CLR, MSI_INT_MASK_CLR, MSI_INT_MASK_SET,
+        MSI_INT_STATUS,
+    };
+    let host = pi4_host();
+    // Pi 4 inbound: PCI 0, 4 GiB viewport -> ends at 4 GiB, not
+    // below it, so Linux picks the >4 GiB target.
+    if msi_target_addr(host.inbound) != 0xf_ffff_fffc {
+        return TestResult::Fail("Pi 4 MSI target must be GT_4GB");
+    }
+    let lt = Inbound {
+        pci_offset: 0,
+        cpu: 0,
+        size: 0x8000_0000,
+        viewport: 0x8000_0000,
+    };
+    let above = Inbound {
+        pci_offset: 0x1_0000_0000,
+        ..lt
+    };
+    if msi_target_addr(lt) != 0x0fff_ffff_fc || msi_target_addr(above) != 0x0fff_ffff_fc {
+        return TestResult::Fail("MSI LT_4GB target selection mismatch");
+    }
+    // Non-legacy (rev >= 0x0303): own INTR2 block, 32 vectors.
+    let mut fake = Fake::new();
+    fake.regs[(MISC_REVISION / 4) as usize] = 0x0303;
+    let layout = enable_msi_regs(&mut fake, &host);
+    let at = |offset: u64| fake.regs[(offset / 4) as usize];
+    if layout != MsiLayout::for_revision(0x0303)
+        || layout.intr_base != MSI_INTR2_BASE
+        || layout.vectors != 32
+        || at(MSI_INTR2_BASE + MSI_INT_MASK_CLR) != u32::MAX
+        || at(MSI_INTR2_BASE + MSI_INT_CLR) != u32::MAX
+        || at(MSI_BAR_CONFIG_LO) != 0xffff_fffd
+        || at(MSI_BAR_CONFIG_HI) != 0xf
+        || at(MSI_DATA_CONFIG) != 0xffe0_6540
+    {
+        return TestResult::Fail("MSI set_regs (non-legacy) mismatch");
+    }
+    if compose_msi_msg(0xf_ffff_fffc, 5) != (0xf_ffff_fffc, 0x6545) {
+        return TestResult::Fail("MSI compose mismatch");
+    }
+    fake.regs[((MSI_INTR2_BASE + MSI_INT_STATUS) / 4) as usize] = (1 << 5) | (1 << 31);
+    if msi_pending(&mut fake, layout) != (1 << 5) | (1u32 << 31) {
+        return TestResult::Fail("MSI pending mismatch");
+    }
+    msi_ack(&mut fake, layout, 5);
+    msi_set_masked(&mut fake, layout, 5, true);
+    msi_set_masked(&mut fake, layout, 6, false);
+    if at(MSI_INTR2_BASE + MSI_INT_CLR) != 1 << 5
+        || at(MSI_INTR2_BASE + MSI_INT_MASK_SET) != 1 << 5
+        || at(MSI_INTR2_BASE + MSI_INT_MASK_CLR) != 1 << 6
+    {
+        return TestResult::Fail("MSI ack/mask mismatch");
+    }
+    // Legacy (rev < 0x0303): 8 vectors in bits 31:24 of INTR2_CPU.
+    let mut legacy = Fake::new();
+    legacy.regs[(MISC_REVISION / 4) as usize] = 0x0302;
+    let layout = enable_msi_regs(&mut legacy, &host);
+    let at = |offset: u64| legacy.regs[(offset / 4) as usize];
+    if layout.intr_base != INTR2_CPU_BASE
+        || layout.vectors != 8
+        || layout.mask() != 0xff00_0000
+        || at(INTR2_CPU_BASE + MSI_INT_MASK_CLR) != 0xff00_0000
+        || at(MSI_DATA_CONFIG) != 0xfff8_6540
+    {
+        return TestResult::Fail("MSI set_regs (legacy) mismatch");
+    }
+    legacy.regs[((INTR2_CPU_BASE + MSI_INT_STATUS) / 4) as usize] = 0x8100_0001;
+    if msi_pending(&mut legacy, layout) != 0x81 {
+        return TestResult::Fail("legacy MSI pending shift mismatch");
+    }
+    msi_ack(&mut legacy, layout, 7);
+    if at(INTR2_CPU_BASE + MSI_INT_CLR) != 1u32 << 31 {
+        return TestResult::Fail("legacy MSI ack shift mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/brcmstb", smoke_brcmstb_msi_controller);
+
+fn smoke_brcmstb_intx_routing() -> TestResult {
+    use super::resolve_intx;
+    // BCM2711 shape: pin A mapped to GIC_SPI 143 level-high,
+    // interrupt-map-mask <0 0 0 7>; pins B-D unmapped in the DT.
+    let one = be(&[1]);
+    let three = be(&[3]);
+    let gic_phandle = be(&[7]);
+    let mask = be(&[0, 0, 0, 7]);
+    let map = be(&[0, 0, 0, 1, 7, 0, 143, 4]);
+    let children = [
+        TreeNode {
+            name: "interrupt-controller@40041000",
+            props: &[
+                ("compatible", b"arm,gic-400\0"),
+                ("interrupt-controller", EMPTY),
+                ("#interrupt-cells", &three[..]),
+                ("phandle", &gic_phandle[..]),
+            ],
+            children: &[],
+        },
+        TreeNode {
+            name: "pcie@7d500000",
+            props: &[
+                ("compatible", b"brcm,bcm2711-pcie\0"),
+                ("device_type", b"pci\0"),
+                ("#interrupt-cells", &one[..]),
+                ("interrupt-map-mask", &mask[..]),
+                ("interrupt-map", &map[..]),
+            ],
+            children: &[],
+        },
+    ];
+    let blob = build_rooted(&[("interrupt-parent", &gic_phandle[..])], &children);
+    // Downstream xHCI 01:00.0 pin A -> INTID 32 + 143, level.
+    if resolve_intx(&blob, 0, 1, 0, 1) != Some((175, true)) {
+        return TestResult::Fail("INTx pin A must resolve to GIC INTID 175");
+    }
+    // Pins B-D have no DT mapping: refuse, do not invent SPIs.
+    if resolve_intx(&blob, 0, 1, 0, 2).is_some()
+        || resolve_intx(&blob, 0, 1, 0, 4).is_some()
+        || resolve_intx(&blob, 0, 1, 0, 0).is_some()
+    {
+        return TestResult::Fail("unmapped INTx pin resolved");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/brcmstb", smoke_brcmstb_intx_routing);
