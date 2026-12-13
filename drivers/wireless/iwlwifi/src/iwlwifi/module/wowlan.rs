@@ -174,6 +174,15 @@ impl Host {
     }
 }
 
+/// `WOWLAN_WAKEUP` (`cfg80211_report_wowlan_wakeup`); `None` is the
+/// NULL report. `None` overall when the record cannot encode.
+pub(super) fn wowlan_wakeup(report: &WakeReport) -> Option<Report> {
+    Some((
+        wire::OP_WOWLAN_WAKEUP,
+        wire::encode_wowlan_wakeup(report.cfg80211().as_ref())?,
+    ))
+}
+
 /// `GTK_REKEY` (`ieee80211_gtk_rekey_notify`).
 pub(super) fn gtk_rekey(bssid: [u8; 6], replay: u64) -> Report {
     (

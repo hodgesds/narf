@@ -804,6 +804,40 @@ pub struct WakeReport {
     pub net_detect: Option<Vec<(Vec<u8>, Vec<u32>)>>,
 }
 
+impl WakeReport {
+    /// The cfg80211 wake report (`cfg80211_report_wowlan_wakeup`);
+    /// `None` is the NULL report for a non-wireless wake. The wake
+    /// packet is 802.3, except an unprotected deauth/disassoc frame,
+    /// which Linux reports as the 802.11 packet with disconnect.
+    pub fn cfg80211(&self) -> Option<narf_wireless::WowlanWakeup> {
+        if self.non_wireless {
+            return None;
+        }
+        Some(narf_wireless::WowlanWakeup {
+            disconnect: self.disconnect || self.unprotected_deauth_disassoc,
+            magic_packet: self.magic_packet,
+            gtk_rekey_failure: self.gtk_rekey_failure,
+            eap_identity_request: self.eap_identity_request,
+            four_way_handshake: self.four_way_handshake,
+            rfkill_release: self.rfkill_release,
+            pattern_idx: self.pattern_index.map(u32::from),
+            packet: self.packet.clone(),
+            packet_80211: self.unprotected_deauth_disassoc,
+            net_detect: self.net_detect.as_ref().map(|matches| {
+                matches
+                    .iter()
+                    .map(
+                        |(ssid, frequencies_mhz)| narf_wireless::WowlanNetDetectMatch {
+                            ssid: ssid.clone(),
+                            frequencies_mhz: frequencies_mhz.clone(),
+                        },
+                    )
+                    .collect()
+            }),
+        })
+    }
+}
+
 /// `iwl_mvm_report_wakeup_reasons` mapping.
 pub(super) fn report(status: &WakeStatus, packet: Vec<u8>) -> WakeReport {
     let reasons = status.reasons;

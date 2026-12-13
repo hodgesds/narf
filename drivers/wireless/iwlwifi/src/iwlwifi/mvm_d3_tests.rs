@@ -645,3 +645,35 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2/wowlan",
     smoke_mvm_d3_net_detect_config_match_info_and_report
 );
+
+/// cfg80211 wake-report mapping: non-wireless is the NULL report;
+/// pattern index, packet and net-detect matches carry through.
+fn smoke_mvm_d3_cfg80211_wakeup_mapping() -> TestResult {
+    let report = WakeReport {
+        pattern_index: Some(2),
+        packet: vec![1, 2, 3],
+        net_detect: Some(vec![(vec![b'a'], vec![2412])]),
+        ..WakeReport::default()
+    };
+    let mapped = report.cfg80211();
+    let null = WakeReport {
+        non_wireless: true,
+        ..WakeReport::default()
+    }
+    .cfg80211();
+    if !mapped.as_ref().is_some_and(|w| {
+        w.pattern_idx == Some(2)
+            && w.packet == [1, 2, 3]
+            && w.net_detect.as_ref().is_some_and(|m| {
+                m.len() == 1 && m[0].ssid == [b'a'] && m[0].frequencies_mhz == [2412]
+            })
+    }) || null.is_some()
+    {
+        return TestResult::Fail("iwlwifi cfg80211 wake mapping");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/wowlan",
+    smoke_mvm_d3_cfg80211_wakeup_mapping
+);

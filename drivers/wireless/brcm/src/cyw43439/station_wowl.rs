@@ -197,6 +197,19 @@ pub struct Wakeup {
     pub wakeind: u32,
 }
 
+impl Wakeup {
+    /// The cfg80211 wake report (`cfg80211_report_wowlan_wakeup`).
+    pub fn cfg80211(&self) -> narf_wireless::WowlanWakeup {
+        narf_wireless::WowlanWakeup {
+            disconnect: self.disconnect,
+            magic_packet: self.magic_packet,
+            gtk_rekey_failure: self.gtk_rekey_failure,
+            pattern_idx: self.pattern.map(u32::from),
+            ..Default::default()
+        }
+    }
+}
+
 /// `brcmf_report_wowl_wakeind`: `None` is the NULL report (a wake for
 /// none of MAGIC/DIS/BCN/RETR/NET/PFN_FOUND, including GTK failure alone,
 /// exactly as Linux nests the GTK check).

@@ -275,6 +275,10 @@ impl<I: Io + 'static> Device<I> {
         };
         let (report, result) = owner.wow_resume(armed).await;
         *self.wakeup.lock() = report;
+        // cfg80211_report_wowlan_wakeup, even when the link is dropped.
+        if let Some(report) = report {
+            narf_wireless::nl80211::report_wowlan_wakeup(&self.name, report.cfg80211().as_ref());
+        }
         if result.is_err()
             || !report.as_ref().is_some_and(super::wow::keeps_link)
             || self.closed()

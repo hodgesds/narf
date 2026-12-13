@@ -23,7 +23,7 @@ use super::super::super::mld_net_detect_d3::{self as nd, NetDetect};
 use super::super::super::mvm_d3 as d3;
 use super::super::super::{scheduled_start, scheduled_wire};
 use super::super::scheduled;
-use super::{Radio, State};
+use super::{wowlan, Radio, State};
 
 impl Radio {
     /// `Device::net_detect_suspend`: `Ok(false)` when the ordinary suspend
@@ -134,6 +134,10 @@ impl Radio {
         state.hardware.clear_rf_policy();
         match result {
             Ok((report, keep)) => {
+                // cfg80211_report_wowlan_wakeup (net-detect results).
+                if let Some((opcode, record)) = wowlan::wowlan_wakeup(&report) {
+                    let _ = self.report(opcode, &record);
+                }
                 self.wowlan.set_wakeup_report(Some(report));
                 if !keep {
                     state.hardware.fail();

@@ -607,3 +607,34 @@ kernel_test_in!(
     "drivers/wireless/ath9k/ar9003/wow",
     smoke_ath9k_wow_mci_enabled_keeps_awake_and_skips_pwr_sav
 );
+
+/// cfg80211 wake-report mapping: user-pattern index and magic carry
+/// through, a disassociate pattern is disconnect, no trigger is the
+/// NULL report.
+fn smoke_ath9k_wow_cfg80211_wakeup_mapping() -> TestResult {
+    let pattern = Wakeup {
+        status: AH_WOW_USER_PATTERN_EN | AH_WOW_MAGIC_PATTERN_EN,
+        pattern_idx: Some(1),
+        ..Wakeup::default()
+    }
+    .cfg80211();
+    let disconnect = Wakeup {
+        status: AH_WOW_USER_PATTERN_EN,
+        disconnect_pattern: true,
+        ..Wakeup::default()
+    }
+    .cfg80211();
+    if !pattern
+        .as_ref()
+        .is_some_and(|w| w.pattern_idx == Some(1) && w.magic_packet && !w.disconnect)
+        || !disconnect.as_ref().is_some_and(|w| w.disconnect)
+        || Wakeup::default().cfg80211().is_some()
+    {
+        return TestResult::Fail("ath9k cfg80211 wake mapping");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/ar9003/wow",
+    smoke_ath9k_wow_cfg80211_wakeup_mapping
+);

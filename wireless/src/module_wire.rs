@@ -27,7 +27,8 @@ use crate::{
     FtmResponderConfig, GtkRekeyMaterial, HeBssColorConfig, HeObssPdConfig, KeyParams,
     MbssidConfig, MgmtTxRequest, NetDetectConfig, NetDetectMatch, NetDetectScanPlan,
     P2pGoPowerSave, RateInfo, SchedScanSupport, StationConfig, StationInfo, StationTxPower,
-    SurveyInfo, UnsolBcastProbeRespConfig, WowlanConfig, WowlanPattern, WowlanSupport,
+    SurveyInfo, UnsolBcastProbeRespConfig, WowlanConfig, WowlanNetDetectMatch, WowlanPattern,
+    WowlanSupport, WowlanWakeup,
 };
 use alloc::vec::Vec;
 
@@ -148,6 +149,10 @@ pub const OP_AP_RESULT: u32 = 0x14;
 /// only events its own frame registrations / control-port admit, exactly as
 /// the built-in AP delivery filters them.
 pub const OP_AP_EVENT: u32 = 0x15;
+/// `cfg80211_report_wowlan_wakeup` after a WoWLAN resume (only with
+/// [`ext::WOWLAN`]): [`encode_wowlan_wakeup`]. A NULL report is the
+/// four-byte all-zero record.
+pub const OP_WOWLAN_WAKEUP: u32 = 0x16;
 
 /// `ieee80211_set_cqm_rssi_config`: `enabled u8 | reserved u8[3] |
 /// threshold_dbm i32 | hysteresis_db u32` (disabled: both zero).
@@ -976,6 +981,134 @@ pub fn decode_gtk_rekey(b: &[u8]) -> Result<([u8; 6], [u8; 8]), i32> {
     let mut replay = [0u8; 8];
     replay.copy_from_slice(&b[8..]);
     Ok((bssid, replay))
+}
+
+/// Encode [`OP_WOWLAN_WAKEUP`]: `present u8 | flags u8 | pattern_present
+/// u8 | packet_80211 u8`, then for a present report `pattern_idx u32 |
+/// packet_len u32 | packet | nd_present u8 | nd_count u16 | reserved u8`
+/// and each net-detect match as `ssid_len u8 | reserved u8[3] |
+/// freq_count u16 | reserved u16 | ssid | freq_count x u32`. Flags:
+/// disconnect, magic packet, GTK rekey failure, EAP identity request,
+/// four-way handshake, rfkill release (bits 0..=5). `None` (the NULL
+/// report) is the four-byte all-zero record; an over-long packet, SSID,
+/// match or frequency list is not encoded.
+pub fn encode_wowlan_wakeup(wakeup: Option<&WowlanWakeup>) -> Option<Vec<u8>> {
+    let Some(wakeup) = wakeup else {
+        return Some(alloc::vec![0; 4]);
+    };
+    if wakeup.packet.len() > 4096
+        || wakeup
+            .net_detect
+            .as_ref()
+            .is_some_and(|matches| matches.len() > 16)
+    {
+        return None;
+    }
+    let flags = u8::from(wakeup.disconnect)
+        | u8::from(wakeup.magic_packet) << 1
+        | u8::from(wakeup.gtk_rekey_failure) << 2
+        | u8::from(wakeup.eap_identity_request) << 3
+        | u8::from(wakeup.four_way_handshake) << 4
+        | u8::from(wakeup.rfkill_release) << 5;
+    let mut out = alloc::vec![
+        1,
+        flags,
+        u8::from(wakeup.pattern_idx.is_some()),
+        u8::from(wakeup.packet_80211),
+    ];
+    out.extend_from_slice(&wakeup.pattern_idx.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&(wakeup.packet.len() as u32).to_le_bytes());
+    out.extend_from_slice(&wakeup.packet);
+    match &wakeup.net_detect {
+        None => out.extend_from_slice(&[0, 0, 0, 0]),
+        Some(matches) => {
+            out.push(1);
+            out.extend_from_slice(&(matches.len() as u16).to_le_bytes());
+            out.push(0);
+            for matched in matches {
+                if matched.ssid.len() > 32 || matched.frequencies_mhz.len() > 64 {
+                    return None;
+                }
+                out.push(matched.ssid.len() as u8);
+                out.extend_from_slice(&[0, 0, 0]);
+                out.extend_from_slice(&(matched.frequencies_mhz.len() as u16).to_le_bytes());
+                out.extend_from_slice(&[0, 0]);
+                out.extend_from_slice(&matched.ssid);
+                for frequency in &matched.frequencies_mhz {
+                    out.extend_from_slice(&frequency.to_le_bytes());
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Decode [`OP_WOWLAN_WAKEUP`], exact-length with every reserved byte
+/// and absent-optional field zero.
+pub fn decode_wowlan_wakeup(b: &[u8]) -> Result<Option<WowlanWakeup>, i32> {
+    if b == [0, 0, 0, 0] {
+        return Ok(None);
+    }
+    if b.len() < 16 || b[0] != 1 || b[1] & !0x3f != 0 || b[2] > 1 || b[3] > 1 {
+        return Err(EINVAL);
+    }
+    let pattern_idx = (b[2] == 1).then(|| u32_at(b, 4));
+    if pattern_idx.is_none() && u32_at(b, 4) != 0 {
+        return Err(EINVAL);
+    }
+    let packet_len = u32_at(b, 8) as usize;
+    if packet_len > 4096 || b.len() < 12 + packet_len + 4 {
+        return Err(EINVAL);
+    }
+    let packet = b[12..12 + packet_len].to_vec();
+    let mut at = 12 + packet_len;
+    let nd_present = b[at];
+    let nd_count = u16::from_le_bytes([b[at + 1], b[at + 2]]) as usize;
+    if nd_present > 1 || b[at + 3] != 0 || (nd_present == 0 && nd_count != 0) || nd_count > 16 {
+        return Err(EINVAL);
+    }
+    at += 4;
+    let mut matches = Vec::new();
+    for _ in 0..nd_count {
+        if b.len() < at + 8 {
+            return Err(EINVAL);
+        }
+        let ssid_len = b[at] as usize;
+        let freq_count = u16::from_le_bytes([b[at + 4], b[at + 5]]) as usize;
+        if ssid_len > 32
+            || freq_count > 64
+            || b[at + 1..at + 4] != [0, 0, 0]
+            || b[at + 6..at + 8] != [0, 0]
+            || b.len() < at + 8 + ssid_len + freq_count * 4
+        {
+            return Err(EINVAL);
+        }
+        let ssid = b[at + 8..at + 8 + ssid_len].to_vec();
+        let mut frequencies_mhz = Vec::new();
+        for index in 0..freq_count {
+            frequencies_mhz.push(u32_at(b, at + 8 + ssid_len + index * 4));
+        }
+        matches.push(WowlanNetDetectMatch {
+            ssid,
+            frequencies_mhz,
+        });
+        at += 8 + ssid_len + freq_count * 4;
+    }
+    if at != b.len() {
+        return Err(EINVAL);
+    }
+    Ok(Some(WowlanWakeup {
+        disconnect: b[1] & 1 != 0,
+        magic_packet: b[1] & 2 != 0,
+        gtk_rekey_failure: b[1] & 4 != 0,
+        eap_identity_request: b[1] & 8 != 0,
+        four_way_handshake: b[1] & 16 != 0,
+        rfkill_release: b[1] & 32 != 0,
+        pattern_idx,
+        packet,
+        packet_80211: b[3] == 1,
+        net_detect: (nd_present == 1).then_some(matches),
+    }))
 }
 
 #[cfg(feature = "kernel-test")]

@@ -328,6 +328,32 @@ pub enum WakeReason {
     /// Any other `REG_MCUTST_WOWLAN` value (Linux: `wakeup_reason` 0).
     Unknown(u8),
 }
+impl WakeReason {
+    /// The cfg80211 wake report (`cfg80211_report_wowlan_wakeup`), in
+    /// the same `FW_WOW_V2_*` mapping the rtw88/rtw89 decoders use for
+    /// these reason codes; `None` is the NULL report. The firmware
+    /// names no pattern index, so a pattern wake reports index 0, as
+    /// Linux's Realtek drivers do.
+    pub fn cfg80211(&self) -> Option<narf_wireless::WowlanWakeup> {
+        let mut wakeup = narf_wireless::WowlanWakeup::default();
+        match self {
+            WakeReason::PtkUpdate => wakeup.four_way_handshake = true,
+            WakeReason::GtkUpdate => wakeup.gtk_rekey_failure = true,
+            WakeReason::Disassoc
+            | WakeReason::Deauth
+            | WakeReason::ApLost
+            | WakeReason::RealWowAckLost => wakeup.disconnect = true,
+            WakeReason::MagicPacket => wakeup.magic_packet = true,
+            WakeReason::UnicastPacket
+            | WakeReason::PatternPacket
+            | WakeReason::RealWowWakePacket => wakeup.pattern_idx = Some(0),
+            WakeReason::Rtd3SsidMatch => wakeup.net_detect = Some(alloc::vec::Vec::new()),
+            WakeReason::Unknown(_) => return None,
+        }
+        Some(wakeup)
+    }
+}
+
 pub fn wake_reason(fw_reason: u8) -> WakeReason {
     match fw_reason {
         0x01 => WakeReason::PtkUpdate,

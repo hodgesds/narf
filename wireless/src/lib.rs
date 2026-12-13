@@ -2284,6 +2284,47 @@ pub struct WowlanConfig {
     pub net_detect: Option<NetDetectConfig>,
 }
 
+/// One `cfg80211_wowlan_nd_match`: a network-detection match that woke
+/// the host, with the centre frequencies it was found on (empty when the
+/// driver cannot report channels).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WowlanNetDetectMatch {
+    pub ssid: Vec<u8>,
+    pub frequencies_mhz: Vec<u32>,
+}
+
+/// `struct cfg80211_wowlan_wakeup`: why a WoWLAN-armed radio woke the
+/// host, as `cfg80211_report_wowlan_wakeup` reports it to userspace
+/// (a `NL80211_CMD_SET_WOWLAN` notification carrying
+/// `NL80211_ATTR_WOWLAN_TRIGGERS`; see `nl80211::report_wowlan_wakeup`).
+/// A `None` report at that entry point is Linux's NULL wakeup: the
+/// device woke but wireless did not cause it (or the reason maps to no
+/// trigger), so the notification carries no triggers attribute.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WowlanWakeup {
+    pub disconnect: bool,
+    pub magic_packet: bool,
+    pub gtk_rekey_failure: bool,
+    pub eap_identity_request: bool,
+    pub four_way_handshake: bool,
+    pub rfkill_release: bool,
+    /// Index of the configured packet pattern that matched
+    /// (`pattern_idx`); `None` is Linux's -1. A driver whose firmware
+    /// reports a pattern wake without an index reports 0, as Linux's
+    /// rtw88/rtw89/brcmfmac do.
+    pub pattern_idx: Option<u32>,
+    /// The wakeup packet, when the firmware retained one.
+    pub packet: Vec<u8>,
+    /// `packet_80211`: the packet is an 802.11 frame (a deauth on a
+    /// disconnect wake); otherwise it is the 802.3 form (magic packet,
+    /// pattern match).
+    pub packet_80211: bool,
+    /// `net_detect`: woke on a network-detection match. `Some` with no
+    /// matches is a net-detect wake whose match information is not
+    /// available.
+    pub net_detect: Option<Vec<WowlanNetDetectMatch>>,
+}
+
 impl core::fmt::Debug for GtkRekeyData {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("GtkRekeyData")

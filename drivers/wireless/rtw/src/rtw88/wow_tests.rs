@@ -664,3 +664,26 @@ kernel_test_in!(
     "drivers/wireless/rtw88/wow",
     smoke_rtw88_wow_security_cam_install_and_clear
 );
+
+/// cfg80211 wake-report mapping: pattern index and net-detect carry
+/// through; an unknown reason is the NULL report.
+fn smoke_rtw88_wow_cfg80211_wakeup_mapping() -> TestResult {
+    let pattern = WakeReport {
+        pattern_index: Some(0),
+        ..WakeReport::default()
+    }
+    .cfg80211();
+    let unknown = WakeReport {
+        unknown: Some(0x7f),
+        ..WakeReport::default()
+    }
+    .cfg80211();
+    if pattern.as_ref().is_none_or(|w| w.pattern_idx != Some(0)) || unknown.is_some() {
+        return TestResult::Fail("rtw88 cfg80211 wake mapping");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/wow",
+    smoke_rtw88_wow_cfg80211_wakeup_mapping
+);

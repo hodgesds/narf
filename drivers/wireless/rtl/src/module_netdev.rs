@@ -102,6 +102,8 @@ mod wifi {
     pub const OP_SCAN_DONE: u32 = 0x03;
     pub const OP_CONNECT_RESULT: u32 = 0x04;
     pub const OP_DISCONNECTED: u32 = 0x05;
+    /// `OP_WOWLAN_WAKEUP` (ext::WOWLAN), `module_wire` record.
+    pub const OP_WOWLAN_WAKEUP: u32 = 0x16;
     pub const EVENT_SCAN_REQUEST: u32 = 0x01;
     pub const EVENT_CONNECT: u32 = 0x02;
     pub const EVENT_DISCONNECT: u32 = 0x03;
@@ -246,6 +248,19 @@ pub(crate) fn disconnected(_name: &str, reason: u16, local: bool) {
             wifi::OP_DISCONNECTED,
             &encode_disconnected(reason, local),
         );
+    }
+}
+
+/// `nl80211::report_wowlan_wakeup`: the WoWLAN wake reason to the host.
+pub(crate) fn wowlan_wakeup(_name: &str, wakeup: Option<&narf_wireless::WowlanWakeup>) {
+    if let Some(netdev) = netdev() {
+        if netdev.usb {
+            log(format_args!("WoWLAN wakeup: {wakeup:?}"));
+            return;
+        }
+        if let Some(record) = narf_wireless::module_wire::encode_wowlan_wakeup(wakeup) {
+            let _ = report(netdev.session, wifi::OP_WOWLAN_WAKEUP, &record);
+        }
     }
 }
 

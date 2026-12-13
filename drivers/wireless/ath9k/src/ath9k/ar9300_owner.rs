@@ -162,6 +162,14 @@ static WOWLAN_SUPPORT: IrqSafeSpinLock<Option<narf_wireless::WowlanSupport>> =
     IrqSafeSpinLock::new(None);
 /// `wiphy->wowlan_config` (`nl80211_set_wowlan`).
 static WOWLAN: IrqSafeSpinLock<Option<narf_wireless::WowlanConfig>> = IrqSafeSpinLock::new(None);
+/// The published netdev's name (the owner itself is netdev-less; the
+/// interface records it), for the wake report at resume.
+static WOW_NETDEV: IrqSafeSpinLock<Option<&'static str>> = IrqSafeSpinLock::new(None);
+
+/// Record the published netdev's name.
+pub(super) fn note_wowlan_netdev(name: &'static str) {
+    *WOW_NETDEV.lock() = Some(name);
+}
 
 fn manual_base(o: &Owner) -> Result<ar9003::antenna::manual::Base, packet::Error> {
     if o.manual.ani_bound() {
@@ -1923,6 +1931,11 @@ fn wow_resume(o: &mut Owner) -> Result<(), narf_power::device_pm::DeviceSuspendE
         "ath9k: AR9462 resume with WoW status {:#x}",
         wakeup.status
     );
+    // cfg80211_report_wowlan_wakeup on the configuring netdev.
+    #[cfg(feature = "builtin")]
+    if let Some(name) = *WOW_NETDEV.lock() {
+        narf_wireless::nl80211::report_wowlan_wakeup(name, wakeup.cfg80211().as_ref());
+    }
     Ok(())
 }
 

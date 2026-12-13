@@ -223,6 +223,15 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Suspended<T> {
         self.resume.put(());
         let result = self.resumed.take().await;
         *self.device.wow.report.lock() = result.as_ref().ok().cloned();
+        // cfg80211_report_wowlan_wakeup: the reason reaches userspace
+        // even when the wake lost the association and the caller
+        // restarts the generation.
+        if let Ok(report) = &result {
+            narf_wireless::nl80211::report_wowlan_wakeup(
+                &self.device.name,
+                report.cfg80211().as_ref(),
+            );
+        }
         let report = result?;
         if report.connection_lost() {
             return Err(Error::Failed);

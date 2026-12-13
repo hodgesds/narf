@@ -196,6 +196,11 @@ impl NativeEnvironment {
         );
         if let Some(device) = self.device.lock().upgrade() {
             *device.lifecycle.wakeup.lock() = Some(reason);
+            // cfg80211_report_wowlan_wakeup.
+            crate::platform::wireless::nl80211::report_wowlan_wakeup(
+                &device.name,
+                reason.cfg80211().as_ref(),
+            );
         }
         let disabled = async {
             mailbox

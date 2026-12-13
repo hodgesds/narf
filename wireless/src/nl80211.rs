@@ -221,6 +221,128 @@ pub fn notify_sched_scan_stopped(name: &str) {
     }
 }
 
+/// `cfg80211_report_wowlan_wakeup` (`ieee80211_report_wowlan_wakeup` for
+/// mac80211 drivers): after a WoWLAN resume, multicast why the radio
+/// woke the host on the "mlme" group. Linux reuses
+/// `NL80211_CMD_SET_WOWLAN` for the notification; the reason rides in
+/// `NL80211_ATTR_WOWLAN_TRIGGERS`, and a `None` report (Linux's NULL
+/// wakeup: wireless did not cause the wake, or the firmware reason maps
+/// to no trigger) omits that attribute entirely.
+pub fn report_wowlan_wakeup(name: &str, wakeup: Option<&crate::WowlanWakeup>) {
+    let Some(index) = narf_net::netlink_route::ifindex_for_name(name) else {
+        return;
+    };
+    let Some(iface) = narf_net::iface::lookup(name) else {
+        return;
+    };
+    let Some(wiphy) = wiphy_for_name(name) else {
+        return;
+    };
+    narf_net::netlink_generic::publish_event(
+        NL80211_FAMILY_ID,
+        19,
+        iface.net_ns_id,
+        GenlReply {
+            command: NL80211_CMD_SET_WOWLAN,
+            attrs: wowlan_wakeup_attrs(wiphy, index, wakeup),
+        },
+    );
+}
+
+/// Attributes of the `cfg80211_report_wowlan_wakeup` notification:
+/// WIPHY and IFINDEX, then the nested triggers (`enum
+/// nl80211_wowlan_triggers`) for a non-NULL report. The wakeup packet
+/// carries its original length beside it, as Linux's
+/// `WAKEUP_PKT_80211`/`WAKEUP_PKT_8023` pair does; net-detect matches
+/// ride in `NET_DETECT_RESULTS`, each with its SSID and the frequencies
+/// it was found on.
+pub fn wowlan_wakeup_attrs(
+    wiphy: u32,
+    ifindex: u32,
+    wakeup: Option<&crate::WowlanWakeup>,
+) -> Vec<u8> {
+    const ATTR_WOWLAN_TRIGGERS: u16 = 117;
+    const TRIG_DISCONNECT: u16 = 2;
+    const TRIG_MAGIC_PKT: u16 = 3;
+    const TRIG_PKT_PATTERN: u16 = 4;
+    const TRIG_GTK_REKEY_FAILURE: u16 = 6;
+    const TRIG_EAP_IDENTITY_REQUEST: u16 = 7;
+    const TRIG_FOUR_WAY_HANDSHAKE: u16 = 8;
+    const TRIG_RFKILL_RELEASE: u16 = 9;
+    const TRIG_WAKEUP_PKT_80211: u16 = 10;
+    const TRIG_WAKEUP_PKT_80211_LEN: u16 = 11;
+    const TRIG_WAKEUP_PKT_8023: u16 = 12;
+    const TRIG_WAKEUP_PKT_8023_LEN: u16 = 13;
+    const TRIG_NET_DETECT_RESULTS: u16 = 18;
+    const ATTR_SCAN_FREQUENCIES: u16 = 44;
+    const ATTR_SSID: u16 = 52;
+    let mut attrs = Vec::new();
+    push_attr(&mut attrs, NL80211_ATTR_WIPHY, &wiphy.to_ne_bytes());
+    push_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
+    let Some(wakeup) = wakeup else {
+        return attrs;
+    };
+    let mut triggers = Vec::new();
+    if wakeup.disconnect {
+        push_attr(&mut triggers, TRIG_DISCONNECT, &[]);
+    }
+    if wakeup.magic_packet {
+        push_attr(&mut triggers, TRIG_MAGIC_PKT, &[]);
+    }
+    if let Some(pattern_idx) = wakeup.pattern_idx {
+        push_attr(&mut triggers, TRIG_PKT_PATTERN, &pattern_idx.to_ne_bytes());
+    }
+    if wakeup.gtk_rekey_failure {
+        push_attr(&mut triggers, TRIG_GTK_REKEY_FAILURE, &[]);
+    }
+    if wakeup.eap_identity_request {
+        push_attr(&mut triggers, TRIG_EAP_IDENTITY_REQUEST, &[]);
+    }
+    if wakeup.four_way_handshake {
+        push_attr(&mut triggers, TRIG_FOUR_WAY_HANDSHAKE, &[]);
+    }
+    if wakeup.rfkill_release {
+        push_attr(&mut triggers, TRIG_RFKILL_RELEASE, &[]);
+    }
+    if !wakeup.packet.is_empty() {
+        let (packet, len) = if wakeup.packet_80211 {
+            (TRIG_WAKEUP_PKT_80211, TRIG_WAKEUP_PKT_80211_LEN)
+        } else {
+            (TRIG_WAKEUP_PKT_8023, TRIG_WAKEUP_PKT_8023_LEN)
+        };
+        push_attr(&mut triggers, packet, &wakeup.packet);
+        push_attr(
+            &mut triggers,
+            len,
+            &(wakeup.packet.len() as u32).to_ne_bytes(),
+        );
+    }
+    if let Some(matches) = &wakeup.net_detect {
+        let mut results = Vec::new();
+        for (index, matched) in matches.iter().enumerate() {
+            let mut one = Vec::new();
+            if !matched.ssid.is_empty() {
+                push_attr(&mut one, ATTR_SSID, &matched.ssid);
+            }
+            if !matched.frequencies_mhz.is_empty() {
+                let mut frequencies = Vec::new();
+                for (at, frequency) in matched.frequencies_mhz.iter().enumerate() {
+                    push_attr(&mut frequencies, at as u16 + 1, &frequency.to_ne_bytes());
+                }
+                push_attr(&mut one, ATTR_SCAN_FREQUENCIES | NLA_F_NESTED, &frequencies);
+            }
+            push_attr(&mut results, (index as u16 + 1) | NLA_F_NESTED, &one);
+        }
+        push_attr(
+            &mut triggers,
+            TRIG_NET_DETECT_RESULTS | NLA_F_NESTED,
+            &results,
+        );
+    }
+    push_attr(&mut attrs, ATTR_WOWLAN_TRIGGERS | NLA_F_NESTED, &triggers);
+    attrs
+}
+
 /// One kernel-log line per `NL80211_CMD_DISCONNECT` emitted (the generic
 /// netlink layer names only the first event of each kind per boot): the
 /// reason, whether the AP sent it (`NL80211_ATTR_DISCONNECTED_BY_AP`) or it
@@ -2172,6 +2294,59 @@ mod tests {
             handle(NL80211_CMD_GET_PROTOCOL_FEATURES, &[], true).unwrap_err(),
             EOPNOTSUPP
         );
+    }
+
+    #[test]
+    fn wowlan_wakeup_attrs_carry_reason_and_pattern_index() {
+        // A NULL report: wiphy/ifindex only, no triggers attribute.
+        let attrs = wowlan_wakeup_attrs(2, 7, None);
+        assert_eq!(
+            find_attr(&attrs, NL80211_ATTR_WIPHY),
+            Some(&2u32.to_ne_bytes()[..])
+        );
+        assert_eq!(
+            find_attr(&attrs, NL80211_ATTR_IFINDEX),
+            Some(&7u32.to_ne_bytes()[..])
+        );
+        assert!(find_attr(&attrs, 117 | NLA_F_NESTED).is_none());
+        // A pattern wake with its packet and a net-detect match.
+        let wakeup = crate::WowlanWakeup {
+            magic_packet: true,
+            pattern_idx: Some(3),
+            packet: alloc::vec![0xff; 6],
+            net_detect: Some(alloc::vec![crate::WowlanNetDetectMatch {
+                ssid: b"home".to_vec(),
+                frequencies_mhz: alloc::vec![2412, 5180],
+            }]),
+            ..Default::default()
+        };
+        let attrs = wowlan_wakeup_attrs(2, 7, Some(&wakeup));
+        let triggers = find_attr(&attrs, 117 | NLA_F_NESTED).expect("triggers nested");
+        assert_eq!(find_attr(triggers, 3), Some(&[][..])); // MAGIC_PKT flag
+        assert_eq!(
+            find_attr(triggers, 4),
+            Some(&3u32.to_ne_bytes()[..]) // PKT_PATTERN index
+        );
+        assert_eq!(find_attr(triggers, 12), Some(&[0xff; 6][..])); // PKT_8023
+        assert_eq!(find_attr(triggers, 13), Some(&6u32.to_ne_bytes()[..]));
+        assert!(find_attr(triggers, 2).is_none()); // no DISCONNECT
+        let results = find_attr(triggers, 18 | NLA_F_NESTED).expect("net-detect results");
+        let one = find_attr(results, 1 | NLA_F_NESTED).expect("first match");
+        assert_eq!(find_attr(one, 52), Some(&b"home"[..])); // SSID
+        let frequencies = find_attr(one, 44 | NLA_F_NESTED).expect("frequencies");
+        assert_eq!(find_attr(frequencies, 2), Some(&5180u32.to_ne_bytes()[..]));
+        // A disconnect wake's deauth is an 802.11 packet.
+        let wakeup = crate::WowlanWakeup {
+            disconnect: true,
+            packet: alloc::vec![0xc0, 0],
+            packet_80211: true,
+            ..Default::default()
+        };
+        let attrs = wowlan_wakeup_attrs(0, 5, Some(&wakeup));
+        let triggers = find_attr(&attrs, 117 | NLA_F_NESTED).expect("triggers nested");
+        assert_eq!(find_attr(triggers, 2), Some(&[][..]));
+        assert_eq!(find_attr(triggers, 10), Some(&[0xc0, 0][..]));
+        assert!(find_attr(triggers, 12).is_none());
     }
 
     #[test]

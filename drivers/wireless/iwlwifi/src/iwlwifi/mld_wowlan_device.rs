@@ -257,6 +257,11 @@ impl Device {
                 return false;
             }
         };
+        // cfg80211_report_wowlan_wakeup, even when the link is lost.
+        narf_wireless::nl80211::report_wowlan_wakeup(
+            self.name(),
+            resumed.report.cfg80211().as_ref(),
+        );
         *self.wowlan.wakeup.lock() = Some(resumed.report);
         if !resumed.keep {
             state.hardware.fail();

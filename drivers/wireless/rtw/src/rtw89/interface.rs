@@ -653,6 +653,13 @@ impl<I: Io + 'static> Device<I> {
                 Some(owner) => {
                     let (report, result) = owner.station_wow_resume(&self.admission).await;
                     *self.wakeup.lock() = report;
+                    // cfg80211_report_wowlan_wakeup, even on link loss.
+                    if let Some(report) = report {
+                        narf_wireless::nl80211::report_wowlan_wakeup(
+                            &self.name,
+                            report.cfg80211().as_ref(),
+                        );
+                    }
                     result.is_ok() && !self.closed() && owner.station_peer().is_some()
                 }
                 None => false,

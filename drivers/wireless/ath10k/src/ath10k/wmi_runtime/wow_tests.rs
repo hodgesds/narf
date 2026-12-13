@@ -399,3 +399,39 @@ kernel_test_in!(
     "drivers/wireless/ath10k/wow",
     smoke_ath10k_wow_nlo_config_layout
 );
+
+/// cfg80211 wake-report mapping (`WakeReport::cfg80211`): magic and
+/// pattern carry the packet without an invented pattern index, NLO is
+/// net-detect, link-loss reasons are disconnect, UNSPECIFIED is the
+/// NULL report.
+fn smoke_ath10k_wow_cfg80211_wakeup_mapping() -> TestResult {
+    let report = |reason| WakeReport {
+        vdev: 0,
+        flag: 0,
+        reason,
+        packet: vec![0xaa, 0xbb],
+    };
+    let magic = report(WakeReport::RECV_MAGIC_PATTERN).cfg80211();
+    let pattern = report(WakeReport::PATTERN_MATCH_FOUND).cfg80211();
+    let nlo = report(WakeReport::NLOD).cfg80211();
+    let lost = report(WakeReport::AP_ASSOC_LOST).cfg80211();
+    if !magic
+        .as_ref()
+        .is_some_and(|w| w.magic_packet && w.packet == [0xaa, 0xbb])
+        || !pattern
+            .as_ref()
+            .is_some_and(|w| w.pattern_idx.is_none() && w.packet == [0xaa, 0xbb])
+        || !nlo
+            .as_ref()
+            .is_some_and(|w| w.net_detect == Some(alloc::vec::Vec::new()))
+        || !lost.as_ref().is_some_and(|w| w.disconnect)
+        || report(u32::MAX).cfg80211().is_some()
+    {
+        return TestResult::Fail("ath10k cfg80211 wake mapping");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/wow",
+    smoke_ath10k_wow_cfg80211_wakeup_mapping
+);
