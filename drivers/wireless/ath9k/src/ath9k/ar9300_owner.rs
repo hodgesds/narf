@@ -522,7 +522,7 @@ fn wow_sleeping() -> bool {
     OWNER
         .lock()
         .clone()
-        .is_some_and(|owner| owner.try_lock().is_ok_and(|o| o.wow_sleeping))
+        .is_some_and(|owner| owner.try_lock().is_some_and(|o| o.wow_sleeping))
 }
 
 /// Everything after the bus binding reserved the address, parked the
