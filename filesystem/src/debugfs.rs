@@ -30,12 +30,17 @@
 //!   name and rejects unknown ones); anything else is `EINVAL`.
 //! - `quantum_unit` (ro) — the installed policy's scheduling unit, same
 //!   bracketed treatment (`[nanos] cycles instructions`).
-//! - `steal_strategy` (ro) — the installed `StealStrategy` name, same
-//!   bracketed treatment (`[numa-aware] llc-aware random`).
+//! - `steal_strategy` (rw) — the installed `StealStrategy` name, same
+//!   bracketed treatment (`[numa-aware] llc-aware pick2 random`).
+//!   Writing one of the four names installs that built-in live;
+//!   anything else is `EINVAL`.
 //! - `classes` (ro) — the classes the installed policy dispatches, in rank
-//!   order (`[realtime] interactive default batch idle` under the class
+//!   order with the class new tasks get bracketed
+//!   (`realtime interactive [default] batch idle` under the class
 //!   scheduler; `(none)` under any other policy, which dispatches no
-//!   `SchedClass`). Kept separate from `policy` so the policy name and the
+//!   `SchedClass`). The bracket is the default class, NOT the highest
+//!   rank: realtime is reached only through explicit admission, as in
+//!   Linux. Kept separate from `policy` so the policy name and the
 //!   class set are never conflated in one read.
 //! - `features`, `base_slice_ns`, `migration_cost_ns`, `nr_migrate` (rw),
 //!   `tunable_scaling` (ro) — the Linux knobs NARF honours, and the real
@@ -68,9 +73,8 @@ type SchedKnobWrite = fn(&[u8]) -> Result<(), FsError>;
 /// One observable/tunable exposed under `sched/`. `read` renders the current
 /// value (freshly, from live kernel state); `write` is `None` for read-only
 /// knobs (the file is then mode 0444 and writes fail EPERM). A writable
-/// knob's `write` reports its own errors (`policy` rejects an unknown name
-/// with `EINVAL`); the boolean flags are infallible and keep a lenient
-/// no-op for unknown values.
+/// knob's `write` reports its own errors (unknown names/values are
+/// `EINVAL`, never a lenient no-op).
 #[derive(Debug)]
 struct SchedKnob {
     name: &'static str,
@@ -97,8 +101,21 @@ fn bracketed(current: &str, options: &[&str]) -> String {
     s
 }
 
+/// A boolean knob write, Linux `debugfs_create_bool` shape
+/// (`kstrtobool`): `1/y/Y/t/T` on, `0/n/N/f/F` off, anything else
+/// `EINVAL` and no state change — never a lenient no-op that reports
+/// success for a value it ignored.
+fn bool_knob_write(buf: &[u8], enable: fn(), disable: fn()) -> Result<(), FsError> {
+    match buf.iter().find(|b| !b.is_ascii_whitespace()) {
+        Some(b'1' | b'y' | b'Y' | b't' | b'T') => enable(),
+        Some(b'0' | b'n' | b'N' | b'f' | b'F') => disable(),
+        _ => return Err(FsError::InvalidData),
+    }
+    Ok(())
+}
+
 /// The core executor's `sched/` knob table. Read-only reflectors surface the
-/// active pluggable policy/strategy; `wake_next` / `wake_preempt` are core
+/// active pluggable policy; `wake_next` / `wake_preempt` are core
 /// feature flags.
 static SCHED_KNOBS: &[SchedKnob] = &[
     SchedKnob {
@@ -111,14 +128,11 @@ static SCHED_KNOBS: &[SchedKnob] = &[
             }
         },
         write: Some(|buf| {
-            if let Some(&b) = buf.iter().find(|b| !b.is_ascii_whitespace()) {
-                match b {
-                    b'1' | b'y' | b'Y' | b't' | b'T' => narf_scheduler::enable_wake_next(),
-                    b'0' | b'n' | b'N' | b'f' | b'F' => narf_scheduler::disable_wake_next(),
-                    _ => {}
-                }
-            }
-            Ok(())
+            bool_knob_write(
+                buf,
+                narf_scheduler::enable_wake_next,
+                narf_scheduler::disable_wake_next,
+            )
         }),
     },
     SchedKnob {
@@ -131,14 +145,11 @@ static SCHED_KNOBS: &[SchedKnob] = &[
             }
         },
         write: Some(|buf| {
-            if let Some(&b) = buf.iter().find(|b| !b.is_ascii_whitespace()) {
-                match b {
-                    b'1' | b'y' | b'Y' | b't' | b'T' => narf_scheduler::enable_wake_preempt(),
-                    b'0' | b'n' | b'N' | b'f' | b'F' => narf_scheduler::disable_wake_preempt(),
-                    _ => {}
-                }
-            }
-            Ok(())
+            bool_knob_write(
+                buf,
+                narf_scheduler::enable_wake_preempt,
+                narf_scheduler::disable_wake_preempt,
+            )
         }),
     },
     SchedKnob {
@@ -193,27 +204,61 @@ static SCHED_KNOBS: &[SchedKnob] = &[
         name: "steal_strategy",
         read: || {
             let name = narf_scheduler::current_steal_strategy_name().unwrap_or("(none)");
-            bracketed(name, &["numa-aware", "llc-aware", "random"])
+            bracketed(name, &["numa-aware", "llc-aware", "pick2", "random"])
         },
-        write: None,
+        // Same contract as `policy`: the trimmed input must name one
+        // built-in exactly; the swap is live on the next steal
+        // snapshot on every CPU.
+        write: Some(|buf| {
+            let mut text = buf;
+            while text.first().is_some_and(|b| b.is_ascii_whitespace()) {
+                text = &text[1..];
+            }
+            while text.last().is_some_and(|b| b.is_ascii_whitespace()) {
+                text = &text[..text.len() - 1];
+            }
+            let name = match text {
+                b"numa-aware" => "numa-aware",
+                b"llc-aware" => "llc-aware",
+                b"pick2" => "pick2",
+                b"random" => "random",
+                _ => return Err(FsError::InvalidData),
+            };
+            narf_scheduler::install_builtin_steal_strategy(name).map_err(|_| FsError::InvalidData)
+        }),
     },
     SchedKnob {
         name: "classes",
         read: || {
             // The classes the installed policy dispatches, highest rank
-            // first. Only the built-in ClassScheduler dispatches
-            // `SchedClass` at all; any other policy reads `(none)`.
+            // first, with the class new tasks get bracketed. Only the
+            // built-in ClassScheduler dispatches `SchedClass` at all;
+            // any other policy reads `(none)`. The bracket must NOT
+            // mark the highest rank: `[realtime] ...` read as "tasks
+            // are realtime by default", when new tasks are `Default`
+            // and realtime requires explicit admission.
             if narf_scheduler::current_scheduler_is_class() {
-                bracketed(
-                    narf_scheduler::SchedClass::Realtime.as_str(),
-                    &[
-                        narf_scheduler::SchedClass::Realtime.as_str(),
-                        narf_scheduler::SchedClass::Interactive.as_str(),
-                        narf_scheduler::SchedClass::Default.as_str(),
-                        narf_scheduler::SchedClass::Batch.as_str(),
-                        narf_scheduler::SchedClass::Idle.as_str(),
-                    ],
-                )
+                let mut s = String::new();
+                for class in [
+                    narf_scheduler::SchedClass::Realtime,
+                    narf_scheduler::SchedClass::Interactive,
+                    narf_scheduler::SchedClass::Default,
+                    narf_scheduler::SchedClass::Batch,
+                    narf_scheduler::SchedClass::Idle,
+                ] {
+                    if !s.is_empty() {
+                        s.push(' ');
+                    }
+                    if class == narf_scheduler::SchedClass::default() {
+                        s.push('[');
+                        s.push_str(class.as_str());
+                        s.push(']');
+                    } else {
+                        s.push_str(class.as_str());
+                    }
+                }
+                s.push('\n');
+                s
             } else {
                 String::from("(none)\n")
             }
@@ -449,10 +494,9 @@ impl FileOps for KnobFile {
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         let result = match self.knob.write {
-            // A writable knob reports its own errors (`policy` rejects an
-            // unknown name with EINVAL); the boolean flags below are
-            // infallible and keep the old lenient no-op for unknown values,
-            // consuming the whole write so a `> file` redirect completes.
+            // A writable knob reports its own errors (unknown names and
+            // values are EINVAL); success consumes the whole write so a
+            // `> file` redirect completes.
             Some(apply) => apply(buf).map(|()| buf.len()),
             None => Err(FsError::PermissionDenied),
         };

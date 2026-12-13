@@ -1436,15 +1436,19 @@ pub(crate) fn policy_wants_tick() -> bool {
     POLICY_WANTS_TICK.load(Ordering::Acquire)
 }
 
-/// Install the default strict-class scheduler if no scheduler is yet
+/// Install the default scheduler if no scheduler is yet
 /// installed. Idempotent — re-calling after an explicit
 /// `install_scheduler` is a no-op. Called from `crate::init`.
 /// Which built-in policy [`install_default_if_unset`] installs at boot. Set
 /// before `narf_scheduler` init via [`set_default_policy`] (e.g. from a
-/// `sched_policy=` boot arg). Staged as `class` (the historical default) while
-/// `eevdf` is validated via the boot arg; the Phase-5 flip changes this initial
-/// value to `POLICY_EEVDF` so the robust eligibility policy is the default.
-static DEFAULT_POLICY: AtomicU8 = AtomicU8::new(POLICY_CLASS);
+/// `sched_policy=` boot arg). `eevdf` is the boot default (the Phase-5
+/// flip, Daniel 2026-12-13, resolving #3137): the eligibility policy is
+/// the normal-task scheduler, as EEVDF is Linux's `SCHED_OTHER` class.
+/// The direct-handoff gate already admits EEVDF alongside class/FIFO
+/// (`policy_allows_direct_handoff`, H3), so the flip does not disable
+/// #3112's pipe sync handoff. `class` remains selectable via boot arg
+/// or the debugfs `sched/policy` knob.
+static DEFAULT_POLICY: AtomicU8 = AtomicU8::new(POLICY_EEVDF);
 const POLICY_EEVDF: u8 = 0;
 const POLICY_CLASS: u8 = 1;
 const POLICY_FIFO: u8 = 2;
