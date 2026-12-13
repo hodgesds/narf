@@ -5741,7 +5741,21 @@ async fn quota_enable_mode<B: BlockDevice + 'static>(
     let mut status = alloc::vec![0u8; if simple { 40 } else { 32 }];
     status[0..8].copy_from_slice(&1u64.to_le_bytes());
     status[8..16].copy_from_slice(&gen.to_le_bytes());
-    let status_flags = QGROUP_STATUS_ON | if simple { QGROUP_STATUS_SIMPLE_MODE } else { 0 };
+    // Full qgroups start inconsistent with a rescan pending, as Linux
+    // `btrfs_quota_enable` leaves them until the rescan completes: this
+    // first commit publishes zero usage, and a crash before the recount
+    // commit below must not leave counters a later mount trusts as exact
+    // (limits would go unenforced and no rescan would ever be scheduled).
+    // The recount commit clears both flags; on a snapshotted filesystem
+    // or a production root it keeps them (`prepare_quota_tree`).
+    // Simple quotas deliberately skip the rescan: pre-enable extents are
+    // uncharged, so zero is exact.
+    let status_flags = QGROUP_STATUS_ON
+        | if simple {
+            QGROUP_STATUS_SIMPLE_MODE
+        } else {
+            QGROUP_STATUS_INCONSISTENT | QGROUP_STATUS_RESCAN
+        };
     status[16..24].copy_from_slice(&status_flags.to_le_bytes());
     if simple {
         status[32..40].copy_from_slice(&gen.to_le_bytes());
