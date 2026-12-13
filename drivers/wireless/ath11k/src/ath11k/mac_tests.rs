@@ -4124,6 +4124,10 @@ fn open_req() -> AssociateRequest {
 /// association.
 fn exp_disconnect(ptk: bool) -> Vec<WmiCmd> {
     let mut v = Vec::new();
+    // ieee80211_recalc_ps_vif on disassociation: firmware power save
+    // is disabled before the vdev goes down, not left armed for the
+    // next association on the same vdev.
+    v.push(sta_powersave_mode_cmd(0, sta_ps_mode::DISABLED));
     if ptk {
         // ath11k_install_key(DISABLE_KEY) keeps key->keylen (mac.c:
         // 4364-4384): 16 for the fixture's CCMP-128 PTK.
@@ -5360,6 +5364,23 @@ fn smoke_ath11k_mac_first_beacon_ps() -> TestResult {
         take_sent(&w);
         ensure!(block(m.connect(&open_req())).is_ok(), "open connect");
         take_sent(&w);
+        // Power save off also means no dynamic SMPS in the
+        // Association Request's HT Capabilities (SM Power Save =
+        // disabled, 3), even though the static config default has
+        // power save on: the runtime toggle is what counts.
+        let assoc = w
+            .lock()
+            .mgmt
+            .iter()
+            .find(|f| f.first() == Some(&0x00))
+            .cloned()
+            .ok_or("association request")?;
+        let ht = assoc
+            .windows(2)
+            .position(|w| w == [0x2d, 26])
+            .ok_or("HT capabilities IE")?;
+        let ht_cap = u16::from_le_bytes([assoc[ht + 2], assoc[ht + 3]]);
+        ensure!((ht_cap >> 2) & 0x3 == 3, "SMPS disabled with power save off");
         w.lock()
             .events
             .push_back(mgmt_rx_event(6, 50, 2437, 0, &beacon_dtim(&BSSID, 0)));
@@ -5369,6 +5390,25 @@ fn smoke_ath11k_mac_first_beacon_ps() -> TestResult {
             "DTIM 0 → 1, no PS when the user disabled it"
         );
         ensure!(m.vif().is_some_and(|v| !v.ps), "still CAM");
+        // Turning power save back on while authorized with a beacon
+        // seen arms it at once; deauthorizing the port disarms it
+        // (ieee80211_recalc_ps_vif), and re-authorizing re-arms it.
+        block(m.set_power_save(true));
+        ensure!(same_cmds(&take_sent(&w), &ps_on()), "power save on arms PS");
+        ensure!(m.vif().is_some_and(|v| v.ps), "PS armed");
+        block(m.ext_set_authorized(false)).unwrap();
+        ensure!(
+            same_cmds(
+                &take_sent(&w),
+                &[sta_powersave_mode_cmd(0, sta_ps_mode::DISABLED)]
+            ),
+            "deauthorize disables firmware PS"
+        );
+        ensure!(m.vif().is_some_and(|v| !v.ps), "CAM after deauthorize");
+        block(m.ext_set_authorized(true)).unwrap();
+        let mut want = vec![peer_set_param_cmd(&BSSID, 0, peer_param::AUTHORIZE, 1)];
+        want.extend(ps_on());
+        ensure!(same_cmds(&take_sent(&w), &want), "re-authorize re-arms PS");
         Ok(())
     })
 }
