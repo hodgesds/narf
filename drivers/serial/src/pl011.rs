@@ -21,10 +21,31 @@
 //!   0x02C: UARTLCR_H — line control (bit 4 FEN, bits 6:5 WLEN = 8 bits)
 //!   0x030: UARTCR   — control (bit 0 UARTEN, bit 8 TXE, bit 9 RXE)
 //!
-//! The handle below only touches DR and FR: the probe / early console
-//! already programmed baud, FIFO and line control, so a byte port is
-//! a polled pipe over an already-programmed UART — the same shape as
-//! `Uart8250BytePort` over the 8250.
+//! The handle below only touches DR and FR for byte I/O: the probe /
+//! early console already programmed baud, FIFO and line control, so a
+//! byte port is a pipe over an already-programmed UART — the same
+//! shape as `Uart8250BytePort` over the 8250. No baud divisor is
+//! programmed here, so the unresolved Pi 4 UARTCLK (48 vs 54 MHz)
+//! cannot garble the line from this driver; the clock framework
+//! (#3665) owns that rate.
+//!
+//! ## Interrupt-driven RX
+//!
+//! The console PL011 (the one `stdout_pl011` selects) is IRQ-fed,
+//! mirroring Linux `pl011_startup` / `pl011_int` and NARF's x86 IRQ 4
+//! path: `IFLS` gets the ARM vendor trigger levels, `IMSC` unmasks
+//! RX + receive-timeout, and the handler drains the FIFO into
+//! `narf_input`'s byte ring (the `ttyS0` input ring) with the same
+//! throttle contract as the 8250 handler — bytes the ring cannot hold
+//! stay in the FIFO, RX sources are masked while throttled, and the
+//! reader's refill unthrottles ([`rx_unthrottle`]).
+//!
+//! Non-console PL011s keep `IMSC` masked: NARF has no per-port tty
+//! for them yet (see `filesystem::console_tty`), and draining one
+//! into the console ring would steal bytes from its polled consumer
+//! (e.g. H5 Bluetooth). TX stays polled: Linux unmasks `TXIM` only
+//! from `pl011_start_tx` when a TX queue exists, and NARF's console
+//! TX is a blocking FIFO write with no queue to feed.
 
 extern crate alloc;
 
@@ -42,6 +63,9 @@ use crate::uart_8250::UartBase;
 pub const REG_DR: usize = 0x000;
 /// Flag register — offset +0x018.
 pub const REG_FR: usize = 0x018;
+/// Interrupt FIFO level select — offset +0x034 (Linux
+/// `UART011_IFLS` in `linux/amba/serial.h`).
+pub const REG_IFLS: usize = 0x034;
 /// Interrupt mask set/clear — offset +0x038 (PL011 TRM register
 /// summary; Linux `UART011_IMSC` in amba-pl011.c).
 pub const REG_IMSC: usize = 0x038;
@@ -56,6 +80,53 @@ pub const REG_ICR: usize = 0x044;
 pub const FR_RXFE: u32 = 1 << 4;
 /// FR: TX FIFO full — must wait before writing DR.
 pub const FR_TXFF: u32 = 1 << 5;
+
+/// IMSC/MIS/ICR share bit positions (Linux `UART011_RXIM` /
+/// `UART011_RXIS` / `UART011_RXIC` and siblings in
+/// `linux/amba/serial.h`): receive.
+pub const IRQ_RX: u32 = 1 << 4;
+/// Transmit (masked here — see the module notes on polled TX).
+pub const IRQ_TX: u32 = 1 << 5;
+/// Receive timeout: FIFO non-empty but below the RX trigger with no
+/// activity — what delivers single typed bytes under a half-full
+/// trigger level.
+pub const IRQ_RT: u32 = 1 << 6;
+
+/// Sources unmasked for interrupt-driven RX: Linux
+/// `pl011_enable_interrupts` sets `im = UART011_RTIM | UART011_RXIM`
+/// when RX DMA is not running. Error sources (FE/PE/BE/OE) stay
+/// masked: the byte ring carries no per-byte error flags for them to
+/// report through, and errored bytes still arrive via RX.
+pub const RX_IRQ_MASK: u32 = IRQ_RX | IRQ_RT;
+
+/// IFLS RX trigger, half full (Linux `UART011_IFLS_RX4_8`, the ARM
+/// vendor value in amba-pl011.c's `vendor_arm`).
+pub const IFLS_RX4_8: u32 = 2 << 3;
+/// IFLS TX trigger, half full (Linux `UART011_IFLS_TX4_8`). Written
+/// with the RX level as Linux writes both, though TXIM stays masked.
+pub const IFLS_TX4_8: u32 = 2;
+
+/// Bytes one RX interrupt may drain into the byte ring: Linux
+/// `AMBA_ISR_PASS_LIMIT`, and the same 256 budget NARF's x86 serial
+/// ISR passes `fill_byte_ring`.
+pub const ISR_RX_BUDGET: usize = 256;
+
+/// ICR value for a MIS snapshot, as Linux `pl011_int` writes it:
+/// everything except TX/RT/RX. Those three are level conditions
+/// cleared by servicing the FIFO, not by ICR; the rest (error and
+/// modem sources) are latched and clear here.
+pub const fn icr_clear_mask(mis: u32) -> u32 {
+    mis & !(IRQ_TX | IRQ_RT | IRQ_RX)
+}
+
+/// Whether the console handler re-unmasks RX sources after a drain:
+/// only when it serviced an RX/RT interrupt and the FIFO is empty.
+/// A non-empty FIFO means the ring throttled (or the budget ran
+/// out); the sources stay masked until the reader refills and calls
+/// [`rx_unthrottle`], so the level line cannot storm.
+pub const fn rx_rearm_after_drain(mis: u32, rx_fifo_empty: bool) -> bool {
+    mis & RX_IRQ_MASK != 0 && rx_fifo_empty
+}
 
 /// Bytes mapped for a PL011 register window. The registers live in
 /// the first 0x34 bytes; one page covers the block and is the
@@ -120,6 +191,64 @@ impl Pl011 {
             }
             Some(narf_arch::mmio::read32(self.base + REG_DR as u64) as u8)
         }
+    }
+
+    /// Masked interrupt status (MIS).
+    pub fn mis(&self) -> u32 {
+        // SAFETY: `base` is a live PL011 mapping (see `from_va`).
+        unsafe { narf_arch::mmio::read32(self.base + REG_MIS as u64) }
+    }
+
+    /// Whether the RX FIFO is empty (FR.RXFE).
+    pub fn rx_fifo_empty(&self) -> bool {
+        // SAFETY: `base` is a live PL011 mapping (see `from_va`).
+        unsafe { narf_arch::mmio::read32(self.base + REG_FR as u64) & FR_RXFE != 0 }
+    }
+
+    /// Clear the latched sources in a MIS snapshot (see
+    /// [`icr_clear_mask`]); a no-op when nothing latched asserted.
+    pub fn clear_irq(&self, mis: u32) {
+        let clear = icr_clear_mask(mis);
+        if clear != 0 {
+            // SAFETY: `base` is a live PL011 mapping; ICR is
+            // write-1-to-clear.
+            unsafe { narf_arch::mmio::write32(self.base + REG_ICR as u64, clear) };
+        }
+    }
+
+    /// Mask the RX/RT sources, preserving any other IMSC bits
+    /// (Linux `pl011_stop_rx`'s RX half, as a read-modify-write of
+    /// the shadow Linux keeps in `uap->im`).
+    pub fn mask_rx_irq(&self) {
+        // SAFETY: `base` is a live PL011 mapping (see `from_va`).
+        unsafe {
+            let imsc = narf_arch::mmio::read32(self.base + REG_IMSC as u64);
+            narf_arch::mmio::write32(self.base + REG_IMSC as u64, imsc & !RX_IRQ_MASK);
+        }
+    }
+
+    /// Unmask the RX/RT sources, preserving any other IMSC bits.
+    /// The unthrottle half of the pair; see [`rx_unthrottle`].
+    pub fn unmask_rx_irq(&self) {
+        // SAFETY: `base` is a live PL011 mapping (see `from_va`).
+        unsafe {
+            let imsc = narf_arch::mmio::read32(self.base + REG_IMSC as u64);
+            narf_arch::mmio::write32(self.base + REG_IMSC as u64, imsc | RX_IRQ_MASK);
+        }
+    }
+
+    /// Arm interrupt-driven RX, in Linux's order: trigger levels
+    /// (`pl011_startup` writes the vendor IFLS), clear any spurious
+    /// RX/RT status, then unmask RX + RT
+    /// (`pl011_enable_interrupts`). Call only once the GIC line is
+    /// bound, so an asserted level always has a handler.
+    pub fn arm_rx_irq(&self) {
+        // SAFETY: `base` is a live PL011 mapping (see `from_va`).
+        unsafe {
+            narf_arch::mmio::write32(self.base + REG_IFLS as u64, IFLS_RX4_8 | IFLS_TX4_8);
+            narf_arch::mmio::write32(self.base + REG_ICR as u64, RX_IRQ_MASK);
+        }
+        self.unmask_rx_irq();
     }
 }
 
@@ -211,7 +340,7 @@ fn register_pl011s() {
                 PL011_NAMES[index],
             ) {
                 registered += 1;
-                bind_pl011_irq(blob, node.base);
+                bind_pl011_irq(blob, node.base, Some(node.base) == console);
             }
         }
     }
@@ -231,31 +360,91 @@ static IRQ_LINES: narf_lib::sync::IrqSafeSpinLock<
     alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>,
 > = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
-/// PL011 IRQ action: clear whatever masked status asserted
-/// (`pl011_int`'s ICR write). The port is polled and `IMSC` is
-/// masked at bind, so this only fires if a later slice unmasks a
-/// source; clearing keeps the level line from storming meanwhile.
+/// VA of the console PL011 whose RX IRQ is armed, or 0. Recorded at
+/// bind so [`rx_unthrottle`] can find the port from the tty refill
+/// path, which knows only the console byte ring.
+#[cfg(target_arch = "aarch64")]
+static CONSOLE_RX_VA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Unthrottle console PL011 RX after the reader refilled the byte
+/// ring: re-unmask RX/RT so bytes still in the FIFO (or arriving
+/// later) interrupt again. The counterpart of the handler leaving
+/// the sources masked when the ring could not hold the FIFO; called
+/// from `filesystem::console_tty`'s refill, the same place the x86
+/// path pulls throttled bytes in. A no-op when no console PL011 RX
+/// IRQ is armed (x86_64, or a DT that bound none).
+pub fn rx_unthrottle() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let va = CONSOLE_RX_VA.load(core::sync::atomic::Ordering::Acquire);
+        if va != 0 {
+            // SAFETY: the VA is the registry's ioremap of the
+            // console PL011, live for the kernel's lifetime.
+            unsafe { Pl011::from_va(va, None) }.unmask_rx_irq();
+        }
+    }
+}
+
+/// PL011 IRQ action for a non-console port: clear whatever latched
+/// status asserted (`pl011_int`'s ICR write). `IMSC` stays masked
+/// for these ports (see the module notes), so this only fires if a
+/// later slice unmasks a source; clearing keeps the level line from
+/// storming meanwhile.
 #[cfg(target_arch = "aarch64")]
 fn pl011_irq(cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
     // SAFETY: cookie is the probe's ioremapped PL011 window, live
     // for the kernel's lifetime.
-    let mis = unsafe { narf_arch::mmio::read32(cookie + REG_MIS as u64) };
+    let uart = unsafe { Pl011::from_va(cookie, None) };
+    let mis = uart.mis();
     if mis == 0 {
         return narf_interrupts::dispatch::IrqStatus::None;
     }
-    // SAFETY: as above; ICR is write-1-to-clear.
-    unsafe { narf_arch::mmio::write32(cookie + REG_ICR as u64, mis) };
+    uart.clear_irq(mis);
+    narf_interrupts::dispatch::IrqStatus::Handled
+}
+
+/// Console PL011 IRQ action (Linux `pl011_int` + `pl011_rx_chars`,
+/// shaped like NARF's x86 serial ISR): drain the RX FIFO into the
+/// console byte ring, up to [`ISR_RX_BUDGET`] bytes.
+///
+/// The RX sources are masked before the drain and re-unmasked only
+/// if the FIFO emptied ([`rx_rearm_after_drain`]). Masking first is
+/// what makes the throttle race-free against the reader's refill on
+/// another CPU: a refill that unmasks mid-handler can only cause a
+/// level re-fire that re-enters here and re-masks, never a masked
+/// port with bytes stranded and no wake. When the ring is full,
+/// `fill_byte_ring` stops pulling and the bytes stay in the FIFO
+/// until refill + [`rx_unthrottle`].
+#[cfg(target_arch = "aarch64")]
+fn pl011_console_irq(cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    // SAFETY: cookie is the probe's ioremapped PL011 window, live
+    // for the kernel's lifetime.
+    let uart = unsafe { Pl011::from_va(cookie, None) };
+    let mis = uart.mis();
+    if mis == 0 {
+        return narf_interrupts::dispatch::IrqStatus::None;
+    }
+    if mis & RX_IRQ_MASK != 0 {
+        uart.mask_rx_irq();
+        narf_input::fill_byte_ring(|| uart.read_byte(), ISR_RX_BUDGET);
+        if rx_rearm_after_drain(mis, uart.rx_fifo_empty()) {
+            uart.unmask_rx_irq();
+        }
+    }
+    uart.clear_irq(mis);
     narf_interrupts::dispatch::IrqStatus::Handled
 }
 
 /// Resolve the PL011 at `base` in `blob` through its
 /// interrupt-parent chain and bind its GIC SPI (Linux
 /// `irq_of_parse_and_map` + `request_irq`). `IMSC` is masked
-/// first — the byte port is polled — so unmasking the GIC line
-/// cannot storm; an IRQ-driven RX slice unmasks sources in `IMSC`
-/// when it lands. Failure is logged, not fatal.
+/// first, so unmasking the GIC line cannot storm before a handler
+/// exists. The console port then arms RX/RT in `IMSC`
+/// ([`Pl011::arm_rx_irq`]); other ports stay masked (see the module
+/// notes). Failure is logged, not fatal: the console keeps its
+/// polled refill path, just without IRQ delivery.
 #[cfg(target_arch = "aarch64")]
-fn bind_pl011_irq(blob: &[u8], base: u64) {
+fn bind_pl011_irq(blob: &[u8], base: u64, is_console: bool) {
     let mut path = None;
     narf_firmware_fdt::walk_with_translation(blob, |node_path, props, cells, tr| {
         if path.is_some()
@@ -295,14 +484,31 @@ fn bind_pl011_irq(blob: &[u8], base: u64) {
         return;
     };
     // SAFETY: `va` is the registry's live ioremap of this PL011;
-    // masking IMSC is the polled port's own source control.
+    // masking IMSC is the port's own source control.
     unsafe { narf_arch::mmio::write32(va + REG_IMSC as u64, 0) };
+    let handler = if is_console {
+        pl011_console_irq
+    } else {
+        pl011_irq
+    };
     // SAFETY: GIC init precedes the Subsys-stage serial initcall;
-    // cookie is the live mapping above and the handler clears ICR.
+    // cookie is the live mapping above and the handler services it.
     match unsafe {
-        narf_interrupts::of_irq::request_of_gic_spi(blob, &path, 0, "pl011", va, pl011_irq, false)
+        narf_interrupts::of_irq::request_of_gic_spi(blob, &path, 0, "pl011", va, handler, false)
     } {
-        Ok(line) => IRQ_LINES.lock().push(line),
+        Ok(line) => {
+            IRQ_LINES.lock().push(line);
+            if is_console {
+                // Publish for `rx_unthrottle` before unmasking, so
+                // a throttle in the very first interrupt already
+                // has its unthrottle path.
+                CONSOLE_RX_VA.store(va, core::sync::atomic::Ordering::Release);
+                // SAFETY: `va` is the registry's live ioremap of
+                // the console PL011, and its GIC line is now bound.
+                unsafe { Pl011::from_va(va, None) }.arm_rx_irq();
+                let _ = writeln!(Writer, "  serial-pl011: console RX IRQ armed (RX+RT)");
+            }
+        }
         Err(e) => {
             let _ = writeln!(Writer, "  serial-pl011: IRQ not bound: {e:?}");
         }
@@ -349,7 +555,7 @@ fn register_pl011(base_raw: u64, clock_hz: u32, baud: u32, name: &'static str) -
         clock_hz,
         // The PL011 IRQ is a GIC SPI, not an ISA-style line; it is
         // bound separately (see `bind_pl011_irq`), not through this
-        // ISA-shaped field. The byte port is polled.
+        // ISA-shaped field.
         irq: None,
         name,
         baud,
@@ -378,13 +584,13 @@ pub mod tests {
     }
     kernel_test_in!("drivers/serial/pl011", smoke_pl011_register_offsets);
 
-    /// Fake PL011 register block: 16 u32 cells (64 bytes) covering
-    /// DR (cell 0) and FR (cell 6, offset 0x18). Leaked-box shape,
-    /// as `drivers/gpio`'s `make_synthetic_mmio`: the block stays
-    /// live for the whole test and the handle's volatile accesses
-    /// are observable without hardware.
-    fn make_fake_regs() -> &'static mut [u32; 16] {
-        let buf: alloc::boxed::Box<[u32; 16]> = alloc::boxed::Box::new([0u32; 16]);
+    /// Fake PL011 register block: 32 u32 cells (128 bytes) covering
+    /// DR (cell 0) through ICR (cell 17, offset 0x44). Leaked-box
+    /// shape, as `drivers/gpio`'s `make_synthetic_mmio`: the block
+    /// stays live for the whole test and the handle's volatile
+    /// accesses are observable without hardware.
+    fn make_fake_regs() -> &'static mut [u32; 32] {
+        let buf: alloc::boxed::Box<[u32; 32]> = alloc::boxed::Box::new([0u32; 32]);
         alloc::boxed::Box::leak(buf)
     }
 
@@ -393,7 +599,7 @@ pub mod tests {
         let base = regs.as_mut_ptr();
         // SAFETY: `regs` is a live RAM-backed register block for the
         // duration of this test; every index below is in-bounds
-        // (< 16). Manipulation uses volatile ops, as
+        // (< 32). Manipulation uses volatile ops, as
         // `drivers/gpio`'s synthetic-MMIO fixtures do, so the
         // handle's volatile accesses observe them in order.
         unsafe {
@@ -468,6 +674,106 @@ pub mod tests {
     kernel_test_in!(
         "drivers/serial/pl011",
         smoke_pl011_registry_entry_round_trips_kind
+    );
+
+    /// IRQ register offsets and source bits match Linux
+    /// `linux/amba/serial.h`: IFLS 0x34, IMSC 0x38, MIS 0x40, ICR
+    /// 0x44; RX bit 4, TX bit 5, RT bit 6; the ARM vendor trigger
+    /// levels are RX4_8 (2<<3) and TX4_8 (2). The armed mask is
+    /// RX+RT only — TX stays masked while TX is polled.
+    fn smoke_pl011_irq_constants() -> TestResult {
+        if REG_IFLS != 0x034 || REG_IMSC != 0x038 || REG_MIS != 0x040 || REG_ICR != 0x044 {
+            return TestResult::Fail("PL011 IRQ register offsets wrong");
+        }
+        if IRQ_RX != (1 << 4) || IRQ_TX != (1 << 5) || IRQ_RT != (1 << 6) {
+            return TestResult::Fail("PL011 IRQ source bits wrong");
+        }
+        if IFLS_RX4_8 != (2 << 3) || IFLS_TX4_8 != 2 {
+            return TestResult::Fail("PL011 IFLS trigger levels wrong");
+        }
+        if RX_IRQ_MASK != IRQ_RX | IRQ_RT || RX_IRQ_MASK & IRQ_TX != 0 {
+            return TestResult::Fail("armed RX mask must be RX+RT, never TX");
+        }
+        if ISR_RX_BUDGET != 256 {
+            return TestResult::Fail("ISR RX budget must match the x86 serial ISR");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/serial/pl011", smoke_pl011_irq_constants);
+
+    /// Arming RX against a fake register block writes the trigger
+    /// levels, clears spurious RX/RT status, and unmasks RX+RT
+    /// while preserving an unrelated IMSC bit; mask/unmask (the
+    /// throttle pair) toggles exactly RX+RT.
+    fn smoke_pl011_arm_mask_unmask_rx_irq() -> TestResult {
+        let regs = make_fake_regs();
+        let base = regs.as_mut_ptr();
+        // SAFETY: `regs` is a live RAM-backed register block for the
+        // duration of this test; every index below is in-bounds
+        // (< 32), manipulated with volatile ops as in the byte
+        // fixture above.
+        unsafe {
+            // A pre-existing unrelated mask bit (TX) must survive
+            // every RX operation.
+            core::ptr::write_volatile(base.add(REG_IMSC / 4), IRQ_TX);
+            let uart = Pl011::from_va(base as u64, None);
+            uart.arm_rx_irq();
+            if core::ptr::read_volatile(base.add(REG_IFLS / 4)) != IFLS_RX4_8 | IFLS_TX4_8 {
+                return TestResult::Fail("arm must write RX4_8|TX4_8 trigger levels");
+            }
+            if core::ptr::read_volatile(base.add(REG_ICR / 4)) != RX_IRQ_MASK {
+                return TestResult::Fail("arm must clear spurious RX/RT status");
+            }
+            if core::ptr::read_volatile(base.add(REG_IMSC / 4)) != IRQ_TX | RX_IRQ_MASK {
+                return TestResult::Fail("arm must unmask RX+RT and preserve TX");
+            }
+            uart.mask_rx_irq();
+            if core::ptr::read_volatile(base.add(REG_IMSC / 4)) != IRQ_TX {
+                return TestResult::Fail("throttle mask must clear only RX+RT");
+            }
+            uart.unmask_rx_irq();
+            if core::ptr::read_volatile(base.add(REG_IMSC / 4)) != IRQ_TX | RX_IRQ_MASK {
+                return TestResult::Fail("unthrottle must restore RX+RT and preserve TX");
+            }
+            // MIS/FR views the handler decides on.
+            core::ptr::write_volatile(base.add(REG_MIS / 4), IRQ_RT);
+            core::ptr::write_volatile(base.add(REG_FR / 4), FR_RXFE);
+            if uart.mis() != IRQ_RT || !uart.rx_fifo_empty() {
+                return TestResult::Fail("mis/rx_fifo_empty must read MIS and FR.RXFE");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/serial/pl011", smoke_pl011_arm_mask_unmask_rx_irq);
+
+    /// The handler's two pure decisions: ICR clears latched
+    /// error/modem sources but never the level TX/RT/RX conditions
+    /// (Linux `pl011_int`), and RX sources re-arm after a drain
+    /// only when an RX/RT interrupt was serviced and the FIFO
+    /// emptied — a throttled FIFO stays masked for refill.
+    fn smoke_pl011_irq_clear_and_rearm_decisions() -> TestResult {
+        // FE (bit 7) and OE (bit 10) are latched error sources.
+        let mis = IRQ_RX | IRQ_TX | IRQ_RT | (1 << 7) | (1 << 10);
+        if icr_clear_mask(mis) != (1 << 7) | (1 << 10) {
+            return TestResult::Fail("ICR must clear only latched sources");
+        }
+        if icr_clear_mask(IRQ_RX | IRQ_RT) != 0 {
+            return TestResult::Fail("ICR must not clear RX/RT level conditions");
+        }
+        if !rx_rearm_after_drain(IRQ_RX, true) || !rx_rearm_after_drain(IRQ_RT, true) {
+            return TestResult::Fail("drained RX/RT interrupt must re-arm");
+        }
+        if rx_rearm_after_drain(IRQ_RX, false) || rx_rearm_after_drain(IRQ_RT, false) {
+            return TestResult::Fail("throttled FIFO must stay masked until refill");
+        }
+        if rx_rearm_after_drain(IRQ_TX, true) || rx_rearm_after_drain(0, true) {
+            return TestResult::Fail("non-RX interrupt must not touch the RX mask");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/serial/pl011",
+        smoke_pl011_irq_clear_and_rearm_decisions
     );
 
     /// Enumerated PL011s get distinct registry names in devicetree
