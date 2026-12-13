@@ -168,8 +168,8 @@ jobs:
   # builds all eight `.ko` outputs on both kernel arches and fails if
   # any build — or the `nm -u` KSYMTAB gate inside `build-module` — fails.
   # The same applies to the fourteen dual-build crates with real
-  # `.ko` datapaths outside wifi (e1000, forcedeth, i40e, igc, ixgbe,
-  # vmxnet3, CP210x, FTDI, CH341, PL2303, USB mass storage, NVMe,
+  # `.ko` datapaths outside wifi (e1000, forcedeth, i40e, igb, igc,
+  # ixgbe, vmxnet3, CP210x, FTDI, CH341, USB mass storage, NVMe,
   # virtio-blk, System76 keyboard), built by the second step below
   # (issue #2860).
   #
@@ -224,8 +224,8 @@ jobs:
           done
 
       # The fourteen dual-build crates with real `.ko` datapaths
-      # outside wifi (issue #2860): e1000 + forcedeth + i40e + igc +
-      # ixgbe + vmxnet3 (net), CP210x + FTDI + CH341 + PL2303 + USB
+      # outside wifi (issue #2860): e1000 + forcedeth + i40e + igb +
+      # igc + ixgbe + vmxnet3 (net), CP210x + FTDI + CH341 + USB
       # mass storage (usb), NVMe and virtio-blk (storage), System76
       # keyboard (platform). Same
       # invocation as the wifi step; the `nm -u` KSYMTAB gate inside
@@ -239,6 +239,7 @@ jobs:
             narf-drivers-net-e1000 \
             narf-drivers-net-forcedeth \
             narf-drivers-net-i40e \
+            narf-drivers-net-igb \
             narf-drivers-net-igc \
             narf-drivers-net-ixgbe \
             narf-drivers-net-vmxnet3 \

@@ -52,6 +52,23 @@ cargo narf test test --arch=x86_64
 cargo narf test test --arch=aarch64
 ```
 
+For a kernel tuned to the build machine itself, add `--native` (the target
+`--arch` must match the host):
+
+```sh
+cargo narf build build --arch=x86_64 --native
+```
+
+Native selects `[profile.native]` (opt-level 3, codegen-units 1; LTO stays
+off — fat LTO OOMs build hosts and thin LTO mis-relocates compiler-builtins
+under `code-model=kernel`) and appends `-C target-cpu=native` behind the
+kernel SIMD guard: scheduling/tuning and integer instructions for the host
+CPU, but FP/SIMD codegen stays disabled on x86_64 (soft-float target; the
+kernel does not save FPU state on general paths) and SVE stays off on
+aarch64. Expect a much longer build. The artifact is not reproducible and
+may not run on older CPUs — never ship it as a release image; release builds
+never default to native.
+
 Use `--features a,b`, `--hw-profile full|minimal|virtio-only|legacy-only`, and
 `--package <crate>` where appropriate. `--kasan` is x86_64-only. The
 interactive Linux userspace and network/application smokes are currently

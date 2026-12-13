@@ -17,6 +17,8 @@ release-managed = true
 # (`modules/MODULE_AUTHORING.md`).
 narf-lib = { path = "../lib", optional = true }
 narf-net = { path = "../net", optional = true }
+narf-net-queue = { path = "../net/queue" }
+narf-net-aqm = { path = "../net/aqm" }
 narf-console = { path = "../console", optional = true }
 narf-bus = { path = "../bus", optional = true }
 narf-crypto = { path = "../crypto", default-features = false }

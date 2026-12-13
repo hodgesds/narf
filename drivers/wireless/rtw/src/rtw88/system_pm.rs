@@ -94,7 +94,7 @@ impl Drop for Attempt {
 }
 pub(super) struct SystemPm;
 impl SystemPm {
-    async fn prepare() -> Result<(), DevicePmError> {
+    async fn prepare(target: narf_power::system_pm::SystemSleepState) -> Result<(), DevicePmError> {
         if SESSION.lock().is_some() {
             return Err(DevicePmError::Busy);
         }
@@ -116,7 +116,11 @@ impl SystemPm {
             *slot = Some(session.clone());
         }
         for (owner, control) in barrier.owners().iter().zip(&session.controls) {
-            let backend = super::system_pm_native::Native::new(owner.clone(), barrier.clone());
+            let backend = super::system_pm_native::Native::new(
+                owner.clone(),
+                barrier.clone(),
+                target.wowlan_allowed(),
+            );
             narf_scheduler::spawn(system_pm_worker::run(backend, control.clone()));
         }
         for (slot, control) in usb.iter().zip(&session.controls[pci..]) {
@@ -185,7 +189,16 @@ impl SystemPm {
 }
 impl AsyncSystemPm for SystemPm {
     fn prepare_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
-        Box::pin(Self::prepare())
+        self.prepare_suspend_target(narf_power::system_pm::SystemSleepState::S3)
+    }
+    /// S4 freeze (and S5) refuse the RTL8822CE WoW branch and park
+    /// cold; the USB station is cold for every target already
+    /// (`usb_recovery.rs`). s2idle/S3 unchanged.
+    fn prepare_suspend_target<'a>(
+        &'a self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> SystemPmFuture<'a> {
+        Box::pin(Self::prepare(target))
     }
     fn resume_from_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
         Box::pin(Self::resume())

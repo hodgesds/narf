@@ -1174,10 +1174,20 @@ pub fn register() {
         ar9280_owner::pm_suspend,
         ar9280_owner::pm_resume,
     );
-    narf_power::device_pm::register_device_pm(
+    // The AR9300 owner carries the family's only WoW subsystem
+    // (AR9462): freeze/poweroff refuse it and suspend cold, thaw and
+    // restore resume as usual. The other owners have no WoW to arm,
+    // so their freeze = suspend default is already cold.
+    narf_power::device_pm::register_device_pm_hibernation(
         "ath9k-ar9300",
         ar9300_owner::pm_suspend,
         ar9300_owner::pm_resume,
+        narf_power::device_pm::HibernationFns {
+            freeze: ar9300_owner::pm_freeze,
+            thaw: ar9300_owner::pm_resume,
+            poweroff: ar9300_owner::pm_freeze,
+            restore: ar9300_owner::pm_resume,
+        },
     );
     narf_power::device_pm::register_device_pm(
         "ath9k-ar5008",

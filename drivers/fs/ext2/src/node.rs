@@ -802,6 +802,18 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let mut wbc = WritebackControl::sync_range(0, u64::MAX);
         // A failed page is recorded on the mapping for `fsync` to report.
         let _ = self.writepages_locked(&mut wbc).await;
+        // `journal_finish_inode_data_buffers` (`filemap_fdatawait`): a
+        // folio already under writeback when the commit started is not
+        // dirty, so the walk above neither writes nor waits for it --
+        // its data write is in flight on another task, unlocked
+        // (`write_planned`). Committing without waiting would let the
+        // checkpoint publish a block map whose data has not reached
+        // the device (the log flush cannot cover a write that has not
+        // completed, or not even been submitted yet), and a power cut
+        // would leave the committed file pointing at stale bytes.
+        // The in-flight writer needs no volume lock to finish, so
+        // waiting here under `inode_update_lock` cannot deadlock it.
+        self.mapping.wait_writeback_range(0, u64::MAX).await;
     }
 
     /// `->writepages` with `inode_update_lock` held by the caller.

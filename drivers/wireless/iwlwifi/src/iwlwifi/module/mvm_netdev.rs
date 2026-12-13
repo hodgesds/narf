@@ -740,7 +740,7 @@ impl Radio {
     /// mac80211 `ieee80211_mgd_quiesce` leaves the BSS with the ordinary
     /// close owner (cfg80211 reports a locally generated disconnect), then
     /// `iwl_mvm_mac_stop` stops the transport (`Operation::Suspend`).
-    async fn system_suspend(&self) -> Result<(), &'static str> {
+    async fn system_suspend(&self, wow_allowed: bool) -> Result<(), &'static str> {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
@@ -755,9 +755,10 @@ impl Radio {
         // `__iwl_mvm_suspend` with a WoWLAN configuration: an associated
         // station enters D3; an idle one (no net-detect here) takes the
         // ordinary quiesce/stop below. A D3 entry failure aborts suspend.
-        if let Some(wake) = self
-            .wowlan
-            .wake(self.connected_bssid())
+        // Freeze never arms WoWLAN or net-detect.
+        if let Some(wake) = wow_allowed
+            .then(|| self.wowlan.wake(self.connected_bssid()))
+            .flatten()
             .filter(|_| self.link_up())
         {
             let mut state = self.state.lock().await;
@@ -786,9 +787,9 @@ impl Radio {
             return Err("MVM WoWLAN suspend did not enter D3");
         }
         // No AP station: `iwl_mvm_netdetect_config` when nd_config is set.
-        if let Some(request) = self
-            .wowlan
-            .wake(None)
+        if let Some(request) = wow_allowed
+            .then(|| self.wowlan.wake(None))
+            .flatten()
             .and_then(|wake| wake.net_detect)
             .filter(|_| !self.link_up() && !self.terminal.load(Ordering::Acquire))
         {
@@ -1560,9 +1561,9 @@ pub(super) fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
 }
 
 /// System suspend of a Gen2 radio: `None` when none is bound.
-pub(super) async fn system_suspend() -> Option<i32> {
+pub(super) async fn system_suspend(wow_allowed: bool) -> Option<i32> {
     let radio = radio()?;
-    Some(match radio.system_suspend().await {
+    Some(match radio.system_suspend(wow_allowed).await {
         Ok(()) => 0,
         Err(error) => {
             netdev::log(format_args!("suspend failed: {error}"));

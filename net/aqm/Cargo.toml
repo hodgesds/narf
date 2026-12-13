@@ -1,0 +1,11 @@
+[package]
+name = "narf-net-aqm"
+description = "Configurable bufferbloat (AQM) policy trait and strategies for network queues."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

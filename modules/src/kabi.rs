@@ -3672,6 +3672,211 @@ kernel_abi! {
         crate::kabi_cpufreq::cpu_current()
     }
 
+    // ── Filesystem driver family (issue #2952, G13 phase 1) ────────
+    //
+    // Filesystem-type registration + block-device consumer exports
+    // for non-root filesystem `.ko` modules. The registry and the
+    // `FsInstance` adapter live in `module_fs.rs`; these exports are
+    // validation + delegation. All arguments are flat C primitives
+    // (no `repr(C)` struct is shared across the boundary — see the
+    // header and `kabi_cpufreq.rs`): the five type callbacks cross
+    // as five flat `usize` addresses, so the signature CRC covers
+    // every one. This is a deliberate deviation from the design
+    // record's `*const NarfFsTypeOps`; see `module_fs.rs`.
+    //
+    // Phase 1 mounts a type and serves superblock operations
+    // (statfs, syncfs, remount, kill) only. Serving paths is the
+    // phase-2 file-ops table; a phase-1 mount's root is empty.
+
+    /// Register a filesystem type for this module (Linux
+    /// `register_filesystem`). `flags` bit 0 = requires a block
+    /// device, bit 1 = always read-only. `mount` and `unmount` are
+    /// required `extern "C" fn` addresses (see `module_fs.rs` for
+    /// the callback contract); `statfs`, `syncfs` and `remount` are
+    /// optional (`0` = not implemented). The name and callbacks are
+    /// copied at registration. Returns `0`, `-EINVAL` for a
+    /// null/empty/malformed name, unknown flag bits, or a null
+    /// required callback, `-EBUSY` when the name is already
+    /// registered — a module type never replaces a built-in.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes. Every non-zero
+    /// callback must be a valid `extern "C" fn` in the module's text
+    /// that stays mapped for as long as the type is registered or
+    /// mounted — unload refuses while a mount is live and removes
+    /// the registration before unmapping the text.
+    #[allow(clippy::too_many_arguments)]
+    requires narf_capabilities::CapKind::FilesystemDriver;
+    fn narf_fs_register(
+        name: *const u8,
+        name_len: usize,
+        flags: u32,
+        mount: usize,
+        unmount: usize,
+        statfs: usize,
+        syncfs: usize,
+        remount: usize,
+    ) -> i32 {
+        if name.is_null() || name_len == 0 || mount == 0 || unmount == 0 {
+            return -22;
+        }
+        // SAFETY: the module promises `name` names `name_len`
+        // readable bytes; the registry copies what it keeps.
+        let name = unsafe { core::slice::from_raw_parts(name, name_len) };
+        // SAFETY: each non-zero address has the documented C
+        // signature, and the type is unregistered (and its mounts
+        // drained) before the module's text is unmapped.
+        let ops = unsafe {
+            crate::module_fs::FsOps {
+                mount: core::mem::transmute::<usize, crate::module_fs::MountFn>(mount),
+                unmount: core::mem::transmute::<usize, crate::module_fs::UnmountFn>(unmount),
+                statfs: (statfs != 0).then(|| {
+                    core::mem::transmute::<usize, crate::module_fs::StatfsFn>(statfs)
+                }),
+                syncfs: (syncfs != 0).then(|| {
+                    core::mem::transmute::<usize, crate::module_fs::SyncfsFn>(syncfs)
+                }),
+                remount: (remount != 0).then(|| {
+                    core::mem::transmute::<usize, crate::module_fs::RemountFn>(remount)
+                }),
+            }
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::module_fs::register(owner, name, flags, ops)
+    }
+
+    /// Unregister this module's filesystem type `name` (Linux
+    /// `unregister_filesystem`). Called from the module's
+    /// `narf_module_exit`, before its text is unmapped. Live mounts
+    /// keep working; new mounts of the name fail `-ENODEV`.
+    /// Returns `0`, `-EINVAL` for a malformed name, `-ENODEV` when
+    /// this module has no such registration.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes.
+    requires narf_capabilities::CapKind::FilesystemDriver;
+    fn narf_fs_unregister(name: *const u8, name_len: usize) -> i32 {
+        if name.is_null() || name_len == 0 {
+            return -22;
+        }
+        // SAFETY: the module promises `name` names `name_len`
+        // readable bytes.
+        let name = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::module_fs::unregister(owner, name)
+    }
+
+    /// Open the block device `name` for this module filesystem
+    /// (Linux `blkdev_get_by_path` from `fill_super`). `flags` bit 0
+    /// = writable (else read-only). Writes the opaque per-owner
+    /// handle to `*out_dev`. Returns `0`, `-EINVAL` for a
+    /// null/empty/malformed name, unknown flag bits, or a null
+    /// `out_dev`, `-ENODEV` for an unknown device, `-EROFS` for a
+    /// writable open of a policy-read-only disk.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes; `out_dev` must
+    /// name writable, aligned `u64` storage.
+    requires narf_capabilities::CapKind::FilesystemDriver;
+    fn narf_fs_blk_open(
+        name: *const u8,
+        name_len: usize,
+        flags: u32,
+        out_dev: *mut u64,
+    ) -> i32 {
+        if name.is_null() || name_len == 0 || out_dev.is_null() || flags & !1 != 0 {
+            return -22;
+        }
+        // SAFETY: the module promises `name` names `name_len`
+        // readable bytes; the registry copies what it keeps.
+        let name = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let owner = crate::kabi_platform::calling_owner();
+        match crate::module_fs::blk_open(owner, name, flags & 1 != 0) {
+            Ok(handle) => {
+                // SAFETY: `out_dev` is non-null (checked above) and
+                // names writable, aligned storage.
+                unsafe { out_dev.write(handle) };
+                0
+            }
+            Err(rc) => rc,
+        }
+    }
+
+    /// Read `count` blocks at `lba` from handle `dev` into module
+    /// memory. `len` must equal `count * lba_size` and be at most
+    /// 1 MiB. Returns `0`, `-EINVAL` for bad arguments or a handle
+    /// this module does not own, `-ENODEV` if the device was
+    /// removed, `-EIO` on a device error.
+    ///
+    /// # Safety
+    /// `dst` must name `len` writable bytes of module memory.
+    requires narf_capabilities::CapKind::FilesystemDriver;
+    fn narf_fs_blk_read(
+        dev: u64,
+        lba: u64,
+        count: u32,
+        dst: *mut u8,
+        len: usize,
+    ) -> i32 {
+        if dst.is_null() {
+            return -22;
+        }
+        let owner = crate::kabi_platform::calling_owner();
+        // SAFETY: `dst` is non-null and the module promises `len`
+        // writable bytes there.
+        unsafe { crate::module_fs::blk_read(owner, dev, lba, count, dst, len) }
+    }
+
+    /// Write `count` blocks at `lba` to handle `dev` from module
+    /// memory. `len` must equal `count * lba_size` and be at most
+    /// 1 MiB. Returns `0`, `-EINVAL` for bad arguments or a foreign
+    /// handle, `-EROFS` through a read-only handle, `-ENODEV` if
+    /// the device was removed, `-EIO` on a device error.
+    ///
+    /// # Safety
+    /// `src` must name `len` readable bytes of module memory.
+    requires narf_capabilities::CapKind::FilesystemDriver;
+    fn narf_fs_blk_write(
+        dev: u64,
+        lba: u64,
+        count: u32,
+        src: *const u8,
+        len: usize,
+    ) -> i32 {
+        if src.is_null() {
+            return -22;
+        }
+        let owner = crate::kabi_platform::calling_owner();
+        // SAFETY: `src` is non-null and the module promises `len`
+        // readable bytes there.
+        unsafe { crate::module_fs::blk_write(owner, dev, lba, count, src, len) }
+    }
+
+    /// Drain handle `dev`'s volatile write cache (Linux
+    /// `blkdev_issue_flush`); a write-through device answers `0`.
+    /// Returns `-EINVAL` for a handle this module does not own.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header).
+    requires narf_capabilities::CapKind::FilesystemDriver;
+    fn narf_fs_blk_flush(dev: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::module_fs::blk_flush(owner, dev)
+    }
+
+    /// Close consumer handle `dev` (Linux `blkdev_put`). Closing an
+    /// unknown, foreign or already-closed handle is `-EINVAL`.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header).
+    requires narf_capabilities::CapKind::FilesystemDriver;
+    fn narf_fs_blk_close(dev: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::module_fs::blk_close(owner, dev)
+    }
+
     // ── Control plane: 64-bit MMIO, ethtool, hwmon, shutdown, OF, INTx ─
     //
     // Additive (aqc1xx.ko). The ethtool and hwmon objects are op channels:
@@ -5239,3 +5444,256 @@ fn smoke_kabi_cpufreq_exports_require_cap() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_cpufreq_exports_require_cap);
+
+/// Filesystem registration is owner-tracked and never replaces: a
+/// duplicate name and a built-in name are both `-EBUSY`, unregister
+/// removes the type from the VFS catalog, and a second unregister is
+/// `-ENODEV`. The mount path runs the module callback through the
+/// gate and the adapter forwards statfs/remount/kill. The test
+/// always unregisters on every exit path — a leaked type would
+/// poison the catalog for the rest of the boot.
+fn smoke_kabi_fs_register_roundtrip() -> TestResult {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static MOUNTS: AtomicUsize = AtomicUsize::new(0);
+    static UNMOUNTS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn mount(
+        _source: *const u8,
+        _source_len: usize,
+        _options: *const u8,
+        _options_len: usize,
+        _uid: u32,
+        _gid: u32,
+        _umask: u16,
+        _read_only: u8,
+        out_instance: *mut u64,
+    ) -> i32 {
+        MOUNTS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the kernel passes a writable `u64` out-slot.
+        unsafe { out_instance.write(42) };
+        0
+    }
+    extern "C" fn unmount(instance: u64) -> i32 {
+        if instance == 42 {
+            UNMOUNTS.fetch_add(1, Ordering::Relaxed);
+            0
+        } else {
+            -22
+        }
+    }
+    extern "C" fn statfs(instance: u64, out: *mut u64) -> i32 {
+        if instance != 42 || out.is_null() {
+            return -22;
+        }
+        // SAFETY: the kernel passes eight writable `u64` slots.
+        let slots = unsafe { core::slice::from_raw_parts_mut(out, 8) };
+        slots[0] = 1024; // block size
+        slots[1] = 100; // blocks
+        slots[2] = 40; // blocks free
+        slots[3] = 40; // blocks available
+        slots[4] = 10; // files
+        slots[5] = 9; // files free
+        slots[6] = 255; // name len
+        slots[7] = 1024; // fragment size
+        0
+    }
+    let name = b"testfs2952";
+    // SAFETY: `name` names its byte length; the callbacks are valid
+    // `extern "C" fn`s in this image, registered under the kernel
+    // owner, so the gate calls them directly.
+    let rc = unsafe {
+        narf_fs_register(
+            name.as_ptr(),
+            name.len(),
+            0,
+            mount as usize,
+            unmount as usize,
+            statfs as usize,
+            0,
+            0,
+        )
+    };
+    if rc != 0 {
+        return TestResult::Fail("narf_fs_register failed");
+    }
+    // SAFETY: as above; a duplicate and a built-in name must refuse.
+    let (dup, builtin, malformed) = unsafe {
+        (
+            narf_fs_register(
+                name.as_ptr(),
+                name.len(),
+                0,
+                mount as usize,
+                unmount as usize,
+                0,
+                0,
+                0,
+            ),
+            narf_fs_register(
+                b"tmpfs".as_ptr(),
+                5,
+                0,
+                mount as usize,
+                unmount as usize,
+                0,
+                0,
+                0,
+            ),
+            narf_fs_register(
+                b"Bad.Name".as_ptr(),
+                8,
+                0,
+                mount as usize,
+                unmount as usize,
+                0,
+                0,
+                0,
+            ),
+        )
+    };
+    if dup != -16 || builtin != -16 || malformed != -22 {
+        // SAFETY: unregistering restores the catalog before failing.
+        unsafe { narf_fs_unregister(name.as_ptr(), name.len()) };
+        return TestResult::Fail("duplicate/built-in/malformed fs registration was not refused");
+    }
+    // Mount through the VFS catalog, as `mount(2)` would.
+    let Some(descriptor) = narf_filesystem::lookup_fstype("testfs2952") else {
+        // SAFETY: as above.
+        unsafe { narf_fs_unregister(name.as_ptr(), name.len()) };
+        return TestResult::Fail("registered module fs type missing from the catalog");
+    };
+    let request = narf_filesystem::MountRequest {
+        fs_type: "testfs2952",
+        source: "none",
+        options: "",
+        uid: 0,
+        gid: 0,
+        umask: 0o022,
+        initial_namespace: false,
+        read_only: false,
+    };
+    let fs = match descriptor.init(&request) {
+        Ok(fs) => fs,
+        Err(_) => {
+            // SAFETY: as above.
+            unsafe { narf_fs_unregister(name.as_ptr(), name.len()) };
+            return TestResult::Fail("mount via registered module fs type failed");
+        }
+    };
+    if MOUNTS.load(Ordering::Relaxed) != 1
+        || fs.name() != "testfs2952"
+        || fs.owner_module() != Some(crate::symbols::KERNEL_MODULE_ID.0)
+        || crate::module_fs::mounts_for_owner(crate::symbols::KERNEL_MODULE_ID.0) != 1
+    {
+        return TestResult::Fail("module fs instance adapter identity is wrong");
+    }
+    // The statfs future completes on first poll (the callback is
+    // synchronous); drive it with a no-op waker.
+    let mut statfs_fut = fs.statfs();
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    let stat = match statfs_fut.as_mut().poll(&mut cx) {
+        core::task::Poll::Ready(Ok(stat)) => stat,
+        _ => return TestResult::Fail("module fs statfs did not complete"),
+    };
+    if stat.block_size != 1024 || stat.blocks != 100 || stat.blocks_free != 40 {
+        return TestResult::Fail("module fs statfs slots were not forwarded");
+    }
+    if fs.reconfigure("").is_ok() {
+        return TestResult::Fail("remount without a remount callback succeeded");
+    }
+    // Unregister while mounted: the name leaves the catalog, the
+    // instance keeps working, and kill still reaches the module.
+    // SAFETY: the type was registered above, same owner.
+    let unreg = unsafe { narf_fs_unregister(name.as_ptr(), name.len()) };
+    if unreg != 0 || narf_filesystem::lookup_fstype("testfs2952").is_some() {
+        return TestResult::Fail("narf_fs_unregister left the type in the catalog");
+    }
+    // SAFETY: no such registration now.
+    let gone = unsafe { narf_fs_unregister(name.as_ptr(), name.len()) };
+    if gone != -19 {
+        return TestResult::Fail("second narf_fs_unregister was not -ENODEV");
+    }
+    // The completed statfs future still borrows `fs`; drop it first
+    // so the instance can be killed and dropped below.
+    drop(statfs_fut);
+    fs.kill_sb();
+    drop(fs);
+    if UNMOUNTS.load(Ordering::Relaxed) != 1
+        || crate::module_fs::mounts_for_owner(crate::symbols::KERNEL_MODULE_ID.0) != 0
+    {
+        return TestResult::Fail("module fs unmount callback did not run exactly once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_fs_register_roundtrip);
+
+/// The block consumer exports reject malformed arguments and
+/// foreign handles, and opening an unknown device is `-ENODEV`.
+fn smoke_kabi_fs_blk_validates_arguments() -> TestResult {
+    let mut handle = 0u64;
+    let mut buf = [0u8; 512];
+    // SAFETY: every pointer is null (to prove rejection) or names
+    // live, correctly sized local storage.
+    let ok = unsafe {
+        narf_fs_blk_open(core::ptr::null(), 4, 0, &mut handle) == -22
+            && narf_fs_blk_open(b"nope2952".as_ptr(), 8, 2, &mut handle) == -22
+            && narf_fs_blk_open(b"nope2952".as_ptr(), 8, 0, core::ptr::null_mut()) == -22
+            && narf_fs_blk_open(b"nope2952".as_ptr(), 8, 0, &mut handle) == -19
+            && narf_fs_blk_read(0xF5F5, 0, 1, core::ptr::null_mut(), 512) == -22
+            && narf_fs_blk_read(0xF5F5, 0, 1, buf.as_mut_ptr(), 512) == -22
+            && narf_fs_blk_write(0xF5F5, 0, 1, buf.as_ptr(), 512) == -22
+            && narf_fs_blk_flush(0xF5F5) == -22
+            && narf_fs_blk_close(0xF5F5) == -22
+    };
+    if !ok {
+        return TestResult::Fail("a filesystem block consumer export accepted a bad argument");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_fs_blk_validates_arguments);
+
+/// The seven filesystem exports resolve only with
+/// `FilesystemDriver` declared.
+fn smoke_kabi_fs_exports_require_cap() -> TestResult {
+    use narf_capabilities::CapKind;
+    register_all();
+    let denied = crate::manifest::Manifest::default();
+    for name in [
+        "narf_fs_register",
+        "narf_fs_unregister",
+        "narf_fs_blk_open",
+        "narf_fs_blk_read",
+        "narf_fs_blk_write",
+        "narf_fs_blk_flush",
+        "narf_fs_blk_close",
+    ] {
+        match crate::symbols::resolve(name, None, &denied) {
+            Err(crate::symbols::ResolveError::CapMissing(CapKind::FilesystemDriver)) => {}
+            _ => {
+                return TestResult::Fail(
+                    "filesystem export resolved without FilesystemDriver cap declaration",
+                );
+            }
+        }
+    }
+    let mut allowed = crate::manifest::Manifest::default();
+    allowed.required_caps.push(crate::manifest::RequiredCap {
+        kind: CapKind::FilesystemDriver,
+        right: <narf_capabilities::Write as narf_capabilities::Rights>::BITS,
+    });
+    for name in [
+        "narf_fs_register",
+        "narf_fs_unregister",
+        "narf_fs_blk_open",
+        "narf_fs_blk_read",
+        "narf_fs_blk_write",
+        "narf_fs_blk_flush",
+        "narf_fs_blk_close",
+    ] {
+        if crate::symbols::resolve(name, None, &allowed).is_err() {
+            return TestResult::Fail("filesystem export stayed hidden with FilesystemDriver cap");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_fs_exports_require_cap);

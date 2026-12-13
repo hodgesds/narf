@@ -2471,21 +2471,33 @@ impl PerfRing {
         if data_len == 0 {
             return;
         }
-        for (i, byte) in bytes.iter().copied().enumerate() {
-            let ring_offset = (head as usize + i) & (data_len - 1);
+        // Chunked per frame: a callchain record is ~1 KiB and the drain
+        // task writes one per sample per CPU; per-byte volatile writes
+        // saturated that single consumer (#3578). The head index release
+        // store in the caller publishes these bytes, so plain copies are
+        // ordered for the reader exactly as Linux's memcpy ring writes are.
+        let mut done = 0usize;
+        while done < bytes.len() {
+            let ring_offset = (head as usize + done) & (data_len - 1);
             let page = 1 + ring_offset / PERF_MMAP_PAGE_BYTES;
             let in_page = ring_offset % PERF_MMAP_PAGE_BYTES;
-            // SAFETY: page and in_page are bounded by the allocated data
-            // frames; the mapping lock gives this writer exclusive access.
+            let chunk = (bytes.len() - done)
+                .min(PERF_MMAP_PAGE_BYTES - in_page)
+                .min(data_len - ring_offset);
+            // SAFETY: page/in_page/chunk are bounded by the allocated data
+            // frames; the mapping lock gives this writer exclusive access,
+            // and the source record does not alias the ring frames.
             unsafe {
-                core::ptr::write_volatile(
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(done),
                     narf_memory::PhysAddr::new(
                         self.frames[page].start_address().raw() + in_page as u64,
                     )
                     .kernel_mut_ptr::<u8>(),
-                    byte,
+                    chunk,
                 );
             }
+            done += chunk;
         }
     }
 }
@@ -3750,51 +3762,69 @@ impl PerfEventFile {
     ) -> bool {
         let (pid, tid) = perf_task_identity(task);
         let sample_type = self.attr.sample_type;
-        let mut payload = Vec::with_capacity(80);
-        let push_u32 = |payload: &mut Vec<u8>, value: u32| {
-            payload.extend_from_slice(&value.to_ne_bytes());
+        // One allocation for header + payload, sized for the callchain /
+        // stack fields up front: the drain task encodes every sample on
+        // every CPU, and the previous payload Vec (grown from 80 bytes)
+        // plus a second record Vec copying it saturated that consumer
+        // under perf top -ag (#3578).
+        let callchain_bytes = if sample_type & PERF_SAMPLE_CALLCHAIN != 0 {
+            8 + 8 * if self.attr.sample_max_stack == 0 {
+                127
+            } else {
+                usize::from(self.attr.sample_max_stack)
+            }
+        } else {
+            0
         };
-        let push_u64 = |payload: &mut Vec<u8>, value: u64| {
-            payload.extend_from_slice(&value.to_ne_bytes());
+        let stack_bytes = if sample_type & PERF_SAMPLE_STACK_USER != 0 {
+            16 + self.attr.sample_stack_user as usize
+        } else {
+            0
+        };
+        let mut record = Vec::with_capacity(88 + callchain_bytes + stack_bytes);
+        // Header placeholder, filled once the size is known.
+        record.extend_from_slice(&[0u8; 8]);
+        let push_u32 = |record: &mut Vec<u8>, value: u32| {
+            record.extend_from_slice(&value.to_ne_bytes());
+        };
+        let push_u64 = |record: &mut Vec<u8>, value: u64| {
+            record.extend_from_slice(&value.to_ne_bytes());
         };
         if sample_type & PERF_SAMPLE_IDENTIFIER != 0 {
-            push_u64(&mut payload, self.id);
+            push_u64(&mut record, self.id);
         }
         if sample_type & PERF_SAMPLE_IP != 0 {
-            push_u64(&mut payload, ip);
+            push_u64(&mut record, ip);
         }
         if sample_type & PERF_SAMPLE_TID != 0 {
-            push_u32(&mut payload, pid);
-            push_u32(&mut payload, tid);
+            push_u32(&mut record, pid);
+            push_u32(&mut record, tid);
         }
         if sample_type & PERF_SAMPLE_TIME != 0 {
-            push_u64(&mut payload, now);
+            push_u64(&mut record, now);
         }
         if sample_type & PERF_SAMPLE_ADDR != 0 {
             // Counting PMUs do not report a sampled data address.
-            push_u64(&mut payload, 0);
+            push_u64(&mut record, 0);
         }
         if sample_type & PERF_SAMPLE_ID != 0 {
-            push_u64(&mut payload, self.id);
+            push_u64(&mut record, self.id);
         }
         if sample_type & PERF_SAMPLE_STREAM_ID != 0 {
-            push_u64(&mut payload, self.id);
+            push_u64(&mut record, self.id);
         }
         if sample_type & PERF_SAMPLE_CPU != 0 {
-            push_u32(&mut payload, source_cpu as u32);
-            push_u32(&mut payload, 0);
+            push_u32(&mut record, source_cpu as u32);
+            push_u32(&mut record, 0);
         }
         if sample_type & PERF_SAMPLE_PERIOD != 0 {
-            push_u64(
-                &mut payload,
-                self.last_sample_period.load(Ordering::Acquire),
-            );
+            push_u64(&mut record, self.last_sample_period.load(Ordering::Acquire));
         }
         // Linux's record order is not sample-bit order: ID/STREAM_ID/CPU/
         // PERIOD precede READ and CALLCHAIN. Otherwise perf interprets a
         // sample period as the callchain length and rejects the record.
         if sample_type & PERF_SAMPLE_READ != 0 {
-            self.append_sample_read(&mut payload);
+            self.append_sample_read(&mut record);
         }
         if sample_type & PERF_SAMPLE_CALLCHAIN != 0 {
             let max_stack = if self.attr.sample_max_stack == 0 {
@@ -3812,64 +3842,64 @@ impl PerfEventFile {
             } else {
                 unwind_user_callchain(ip, user_state, user_stack, max_stack)
             };
-            push_u64(&mut payload, callchain.len() as u64);
+            push_u64(&mut record, callchain.len() as u64);
             for address in callchain {
-                push_u64(&mut payload, address);
+                push_u64(&mut record, address);
             }
         }
         if sample_type & PERF_SAMPLE_RAW != 0 {
-            push_u32(&mut payload, raw.len() as u32);
-            payload.extend_from_slice(raw);
-            while payload.len() & 7 != 0 {
-                payload.push(0);
+            push_u32(&mut record, raw.len() as u32);
+            record.extend_from_slice(raw);
+            while record.len() & 7 != 0 {
+                record.push(0);
             }
         }
         if sample_type & PERF_SAMPLE_REGS_USER != 0 {
             if let Some(state) = user_state {
                 // Native userspace is 64-bit. The trap's internal marker is
                 // not Linux's wire enum: ABI_64 is 2, whereas 1 means ABI_32.
-                push_u64(&mut payload, PERF_SAMPLE_REGS_ABI_64);
+                push_u64(&mut record, PERF_SAMPLE_REGS_ABI_64);
                 for index in 0..64 {
                     if self.attr.sample_regs_user & (1 << index) != 0 {
                         let Some(value) = sampled_user_register(state, index) else {
                             return false;
                         };
-                        push_u64(&mut payload, value);
+                        push_u64(&mut record, value);
                     }
                 }
             } else {
                 // A kernel-context IRQ may have no captured user register
                 // image. Preserve the sample with the Linux NONE tag.
-                push_u64(&mut payload, PERF_SAMPLE_REGS_ABI_NONE);
+                push_u64(&mut record, PERF_SAMPLE_REGS_ABI_NONE);
             }
         }
         if sample_type & PERF_SAMPLE_STACK_USER != 0 {
             let user_stack =
                 &user_stack[..user_stack.len().min(self.attr.sample_stack_user as usize)];
-            push_u64(&mut payload, user_stack.len() as u64);
-            payload.extend_from_slice(user_stack);
-            while payload.len() & 7 != 0 {
-                payload.push(0);
+            push_u64(&mut record, user_stack.len() as u64);
+            record.extend_from_slice(user_stack);
+            while record.len() & 7 != 0 {
+                record.push(0);
             }
             // Linux omits dyn_size entirely when size is zero.
             if !user_stack.is_empty() {
-                push_u64(&mut payload, user_stack.len() as u64);
+                push_u64(&mut record, user_stack.len() as u64);
             }
         }
         if sample_type & PERF_SAMPLE_WEIGHT != 0 {
-            push_u64(&mut payload, 0);
+            push_u64(&mut record, 0);
         }
         if sample_type & PERF_SAMPLE_DATA_SRC != 0 {
-            push_u64(&mut payload, 0);
+            push_u64(&mut record, 0);
         }
         if sample_type & PERF_SAMPLE_TRANSACTION != 0 {
-            push_u64(&mut payload, 0);
+            push_u64(&mut record, 0);
         }
         if sample_type & PERF_SAMPLE_PHYS_ADDR != 0 {
-            push_u64(&mut payload, 0);
+            push_u64(&mut record, 0);
         }
         if sample_type & PERF_SAMPLE_DATA_PAGE_SIZE != 0 {
-            push_u64(&mut payload, 0);
+            push_u64(&mut record, 0);
         }
         if sample_type & PERF_SAMPLE_CODE_PAGE_SIZE != 0 {
             let page_size = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task))
@@ -3878,25 +3908,22 @@ impl PerfEventFile {
                 })
                 .and_then(|space| space.mapped_page_size(narf_memory::VirtAddr::new(ip)))
                 .unwrap_or(0);
-            push_u64(&mut payload, page_size);
+            push_u64(&mut record, page_size);
         }
         if sample_type & PERF_SAMPLE_WEIGHT_STRUCT != 0 {
-            push_u64(&mut payload, 0);
+            push_u64(&mut record, 0);
         }
-        let size = 8usize.saturating_add(payload.len());
-        let Ok(size) = u16::try_from(size) else {
+        let Ok(size) = u16::try_from(record.len()) else {
             return false;
         };
-        let mut record = Vec::with_capacity(size as usize);
-        push_u32(&mut record, PERF_RECORD_SAMPLE);
         let misc = if user_state.is_some() {
             PERF_RECORD_MISC_USER
         } else {
             PERF_RECORD_MISC_KERNEL
         };
-        record.extend_from_slice(&misc.to_ne_bytes());
-        record.extend_from_slice(&size.to_ne_bytes());
-        record.extend_from_slice(&payload);
+        record[0..4].copy_from_slice(&PERF_RECORD_SAMPLE.to_ne_bytes());
+        record[4..6].copy_from_slice(&misc.to_ne_bytes());
+        record[6..8].copy_from_slice(&size.to_ne_bytes());
         self.push_record(&record, RecordIdentity { pid, tid, now })
     }
 
@@ -5469,7 +5496,14 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
         }
     }
     if notify {
-        narf_net::readiness::notify(0);
+        // Targeted wake already ran per event (`pending_irq` ->
+        // `ring.wake_waiters` + `sync_poll`) for every record that crossed
+        // its watermark. The legacy global notify(0) here woke every
+        // poll/epoll waiter system-wide on every drain pass with a
+        // committed sample, regardless of watermark (#3578) — at perf top
+        // rates that is a wakeup storm for unrelated waiters. Only advance
+        // the generation so a poller in the check->register race re-polls.
+        narf_net::readiness::bump_generation();
     }
 }
 
@@ -5491,7 +5525,7 @@ pub(crate) fn sample_from_irq_for_test(task: u64, ip: u64) {
             );
             deliver_sigtrap(&event, task);
             if event.overflow() {
-                narf_net::readiness::notify(0);
+                narf_net::readiness::bump_generation();
             }
         }
     }
@@ -5519,7 +5553,7 @@ pub(crate) fn sample_fd_for_test(fd_num: u32, task: u64, ip: u64) -> bool {
             );
             deliver_sigtrap(event, task);
             if event.overflow() {
-                narf_net::readiness::notify(0);
+                narf_net::readiness::bump_generation();
             }
             return true;
         }

@@ -118,7 +118,7 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "mlx5",
     #[cfg(feature = "ixgbe")]
     "ixgbe",
-    #[cfg(feature = "igb")]
+    #[cfg(all(feature = "igb", not(feature = "igb-module-only")))]
     "igb",
     #[cfg(all(feature = "igc", not(feature = "igc-module-only")))]
     "igc",
@@ -258,7 +258,7 @@ pub fn register_initcalls() {
         narf_drivers_net_ixgbe::register();
         InitResult::Ok
     });
-    #[cfg(feature = "igb")]
+    #[cfg(all(feature = "igb", not(feature = "igb-module-only")))]
     narf_init::register(Stage::Subsys, "igb", || {
         narf_drivers_net_igb::register();
         InitResult::Ok

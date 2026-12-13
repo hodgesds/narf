@@ -82,6 +82,11 @@ struct VolumeDevice<B: BlockDevice> {
     rmw: Mutex<()>,
 }
 
+/// One member device as scanned at mount: the device, the offset of the
+/// superblock copy that decoded, that superblock, and its flags. Mount
+/// member selection keys these by devid.
+type ScannedMember<B> = (Arc<VolumeDevice<B>>, u64, Superblock, u64);
+
 impl<B: BlockDevice> VolumeDevice<B> {
     fn new(
         device: Arc<B>,
@@ -2112,10 +2117,22 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// writable again, refused (`ReadOnly` → EROFS) exactly where a
     /// read-write mount would be, and clear this mount's own read-only
     /// request.
-    pub fn remount_read_write(self: &Arc<Self>) -> Result<(), FsError> {
+    ///
+    /// A core that was read-only skipped orphan recovery at mount
+    /// (`recover_orphans` admits no writes there), so the flip runs it, as
+    /// Linux's remount to read-write runs the recovery a read-only mount
+    /// deferred. Without it the orphan items a crash left behind — and the
+    /// extents they retain — survive every later write until a fresh
+    /// writable mount. A pending tree-log still refuses the flip in
+    /// [`Self::make_writable`]: replaying it is a writable mount's work.
+    pub async fn remount_read_write(self: &Arc<Self>) -> Result<(), FsError> {
+        let was_read_only = self.core_read_only();
         self.make_writable()?;
         self.view_read_only
             .store(false, core::sync::atomic::Ordering::Release);
+        if was_read_only {
+            self.recover_orphans().await?;
+        }
         Ok(())
     }
 
@@ -3687,11 +3704,31 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .first()
             .map(|(_, _, sb, _)| (sb.sectorsize, sb.nodesize, sb.csum_type))
             .ok_or(FsError::InvalidData)?;
-        let mut devices = BTreeMap::new();
-        let mut selected: Option<(u64, u64, Superblock, u64)> = None;
-        let mut min_generation = u64::MAX;
-        let mut max_generation = 0u64;
-        let mut common_superblock: Option<Superblock> = None;
+        // One member per devid, and no more members than the newest
+        // superblock declares. Two crash windows leave a scanned set that
+        // violates both, with every byte of the filesystem intact:
+        //
+        // - device replace writes the replacement's superblock (same
+        //   devid, same generation, copy already flushed) before zeroing
+        //   the source's, so a cut between them scans two devices with
+        //   one devid; a cut during the copy scans the target's stale
+        //   superblock from a previous life at an older generation.
+        // - device remove commits `num_devices - 1` to the survivors
+        //   before zeroing the removed member's superblocks, so a cut
+        //   between them scans one member too many, at an older
+        //   generation.
+        //
+        // Linux resolves both through the dev tree and the dev-replace
+        // item; refusing the mount outright (the old behaviour) made the
+        // filesystem unmountable until an operator wiped a superblock by
+        // hand. Keep, per devid, the newest generation (a tie is the
+        // replace window: identical common superblocks, either copy is
+        // the member; a tie that disagrees is inconsistent and degrades
+        // below), then drop excess members older than the newest
+        // generation (the removed member). Excess at the newest
+        // generation is still refused: nothing on disk says which of
+        // them the filesystem means.
+        let mut members: BTreeMap<u64, ScannedMember<B>> = BTreeMap::new();
         let mut inconsistent_members = false;
         for (member, offset, candidate, flags) in scanned {
             if candidate.fsid != source_fsid {
@@ -3705,13 +3742,56 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             {
                 return Err(FsError::InvalidData);
             }
-            if devices.insert(candidate.devid, member).is_some() {
-                return Err(FsError::InvalidData);
+            let keep_current = match members.get(&candidate.devid) {
+                Some((_, _, current, _)) if current.generation > candidate.generation => true,
+                Some((_, _, current, _)) if current.generation == candidate.generation => {
+                    inconsistent_members |= !same_common_superblock(current, &candidate);
+                    true
+                }
+                _ => false,
+            };
+            if !keep_current {
+                members.insert(candidate.devid, (member, offset, candidate, flags));
             }
+        }
+        let max_generation = members
+            .values()
+            .map(|(_, _, sb, _)| sb.generation)
+            .max()
+            .ok_or(FsError::InvalidData)?;
+        let num_devices = members
+            .values()
+            .filter(|(_, _, sb, _)| sb.generation == max_generation)
+            .map(|(_, _, sb, _)| sb.num_devices)
+            .max()
+            .ok_or(FsError::InvalidData)?;
+        while members.len() as u64 > num_devices {
+            let stale = members
+                .iter()
+                .filter(|(_, (_, _, sb, _))| sb.generation < max_generation)
+                .min_by_key(|(_, (_, _, sb, _))| sb.generation)
+                .map(|(&devid, _)| devid);
+            match stale {
+                Some(devid) => {
+                    members.remove(&devid);
+                }
+                None => return Err(FsError::InvalidData),
+            }
+        }
+        let mut devices = BTreeMap::new();
+        let mut selected: Option<(u64, u64, Superblock, u64)> = None;
+        let mut min_generation = u64::MAX;
+        let mut common_superblock: Option<Superblock> = None;
+        for (devid, (member, offset, candidate, flags)) in members {
+            devices.insert(devid, member);
             min_generation = min_generation.min(candidate.generation);
-            max_generation = max_generation.max(candidate.generation);
             if let Some(common) = &common_superblock {
-                inconsistent_members |= !same_common_superblock(common, &candidate);
+                // Members a generation apart legitimately differ; only a
+                // same-generation disagreement is inconsistency (the
+                // degraded check below already covers the lag).
+                if common.generation == candidate.generation {
+                    inconsistent_members |= !same_common_superblock(common, &candidate);
+                }
             } else {
                 common_superblock = Some(candidate.clone());
             }
@@ -3724,9 +3804,6 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
         let (source_devid, source_offset, superblock, super_flags) =
             selected.ok_or(FsError::InvalidData)?;
-        if devices.len() > superblock.num_devices as usize {
-            return Err(FsError::InvalidData);
-        }
         // A member left behind by an interrupted prior commit is readable from
         // the newest mirrors, but must not participate in a new transaction.
         let degraded = devices.len() < superblock.num_devices as usize

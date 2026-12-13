@@ -1008,6 +1008,16 @@ impl Device {
     /// then `iwl_mvm_mac_stop` stops the transport. Idempotent while
     /// suspended.
     pub(super) async fn system_suspend(&self) -> Result<(), &'static str> {
+        self.system_suspend_target(true).await
+    }
+
+    /// Target-aware [`Self::system_suspend`]: `wow_allowed` false
+    /// (S4 freeze/S5) refuses WoWLAN/net-detect D3 and takes the cold
+    /// quiesce/stop.
+    pub(super) async fn system_suspend_target(
+        &self,
+        wow_allowed: bool,
+    ) -> Result<(), &'static str> {
         if self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -1021,18 +1031,23 @@ impl Device {
         // configuration: an associated station enters D3; an idle one makes
         // `__iwl_mvm_suspend` return 1 (no net-detect) and falls through to
         // the ordinary quiesce/stop below. A D3 entry failure aborts suspend.
-        let wake = self.wowlan_capable.as_ref().and_then(|api| {
-            let config = self.wowlan.lock();
-            let mut wake = super::mvm_d3::Wake::from_config(config.as_ref()?, api).ok()?;
-            wake.rekey = self
-                .rekey_data
-                .lock()
-                .as_ref()
-                .filter(|(bssid, _)| Some(*bssid) == self.connected_bssid())
-                .map(|(_, material)| material.clone());
-            wake.addresses = super::mvm_d3::HostAddresses::of_interface(self.name());
-            Some(wake)
-        });
+        // Freeze never arms WoWLAN or net-detect.
+        let wake = if wow_allowed {
+            self.wowlan_capable.as_ref().and_then(|api| {
+                let config = self.wowlan.lock();
+                let mut wake = super::mvm_d3::Wake::from_config(config.as_ref()?, api).ok()?;
+                wake.rekey = self
+                    .rekey_data
+                    .lock()
+                    .as_ref()
+                    .filter(|(bssid, _)| Some(*bssid) == self.connected_bssid())
+                    .map(|(_, material)| material.clone());
+                wake.addresses = super::mvm_d3::HostAddresses::of_interface(self.name());
+                Some(wake)
+            })
+        } else {
+            None
+        };
         if let Some(wake) = wake {
             if self.link_up() {
                 let reply = self.begin(Operation::WowlanSuspend(wake))?;
@@ -2867,7 +2882,18 @@ fn pm_error(error: &'static str) -> narf_power::device_pm::DevicePmError {
 }
 impl narf_power::system_pm::AsyncSystemPm for SystemPm {
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
-        Box::pin(async move { self.0.system_suspend().await.map_err(pm_error) })
+        self.prepare_suspend_target(narf_power::system_pm::SystemSleepState::S3)
+    }
+    fn prepare_suspend_target<'a>(
+        &'a self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> narf_power::system_pm::SystemPmFuture<'a> {
+        Box::pin(async move {
+            self.0
+                .system_suspend_target(target.wowlan_allowed())
+                .await
+                .map_err(pm_error)
+        })
     }
     fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
         Box::pin(async move { self.0.system_resume().await.map_err(pm_error) })

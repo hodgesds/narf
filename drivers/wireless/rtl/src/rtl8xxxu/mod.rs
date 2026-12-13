@@ -93,6 +93,8 @@ pub mod rx;
 pub mod security_runtime;
 pub mod service_runtime;
 pub mod station_runtime;
+#[cfg(feature = "builtin")]
+mod system_sleep;
 pub mod usb;
 #[cfg(feature = "module")]
 pub mod usb_kabi;
@@ -222,6 +224,9 @@ pub(crate) fn start(
                         power_policy::Calibration::asset_name(factory),
                     );
                 }
+                if !still_bound(&firmware) {
+                    return;
+                }
                 let service = interface::wait_attach(firmware.clone()).await;
                 let _ = writeln!(
                     crate::platform::console::Writer,
@@ -264,6 +269,9 @@ pub(crate) fn start(
             let Ok(admitted) = admitted else {
                 return;
             };
+            if !still_bound(&firmware) {
+                return;
+            }
             // Netdev publication only after admission (RTL8188EU order).
             let (authority, grant) = gen2_radio::Authority::from_8192e(admitted);
             let device = gen2_interface::attach(firmware.clone(), authority, grant).await;
@@ -306,6 +314,9 @@ pub(crate) fn start(
             let Ok(admitted) = admitted else {
                 return;
             };
+            if !still_bound(&firmware) {
+                return;
+            }
             let (authority, grant) = gen2_radio::Authority::from_8723b(admitted);
             let device = gen2_interface::attach(firmware.clone(), authority, grant).await;
             let _ = writeln!(
@@ -329,6 +340,59 @@ pub struct Rtl8xxxuDevice {
 pub static DEVICES: crate::platform::lib::sync::IrqSafeSpinLock<alloc::vec::Vec<Rtl8xxxuDevice>> =
     crate::platform::lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
+/// Whether this exact firmware owner is still the bound one. A USB
+/// disconnect removes its `DEVICES` entry first, so an initialization
+/// or admission task that outlives the disconnect (or a sleep
+/// re-enumeration) refuses to attach/publish the stale function; the
+/// fresh probe's own owner passes.
+pub(crate) fn still_bound(
+    firmware: &alloc::sync::Arc<firmware_transport::Owner<firmware_transport::UsbControl>>,
+) -> bool {
+    DEVICES
+        .lock()
+        .iter()
+        .any(|entry| alloc::sync::Arc::ptr_eq(&entry.firmware, firmware))
+}
+
+/// USB disconnect (`rtl8xxxu_disconnect`): remove the function's
+/// `DEVICES` entry, fail its firmware owner so pending
+/// initialization/admission waits stop, withdraw its published station
+/// (releasing the attach singleton) and unregister the netdev, so a
+/// replug or a sleep re-enumeration probes and attaches fresh.
+/// Idempotent; other controllers/slots are untouched. Synchronous and
+/// panic-free, per the `UsbUnbindFn` contract: the station close is
+/// admission-only, and any in-flight USB work fails against the
+/// reclaimed slot generation.
+#[cfg(feature = "builtin")]
+fn rtl8xxxu_unbind(controller: u8, slot_id: u8) -> Result<(), ()> {
+    let removed = {
+        let mut devices = DEVICES.lock();
+        devices
+            .iter()
+            .position(|entry| {
+                entry.device.controller().id() == controller && entry.device.slot_id() == slot_id
+            })
+            .map(|index| devices.swap_remove(index))
+    };
+    if let Some(entry) = removed {
+        entry
+            .firmware
+            .runtime_failed(firmware_transport::Error::Cancelled);
+    }
+    for name in [
+        interface::withdraw_active(controller, slot_id),
+        gen2_interface::withdraw_active(controller, slot_id),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        narf_wireless::registry::unregister(&name);
+        crate::platform::net::registry().unregister(&name);
+        crate::platform::net::iface::unregister(&name);
+    }
+    Ok(())
+}
+
 /// Entry point registered by `drivers/wireless/src/lib.rs`.
 #[cfg(feature = "builtin")]
 pub fn register() {
@@ -343,11 +407,16 @@ pub fn register() {
         // Linux analogue: `module_usb_driver(rtl8xxxu_driver)` in
         // `drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu_core.c`
         // (~L8068), which calls `usb_register_driver`.
-        let _ = narf_drivers_usb::class_registry::register_class_driver(
+        let _ = narf_drivers_usb::class_registry::register_class_driver_with_unbind(
             "rtl8xxxu",
             RTL8XXXU_USB_IDS,
             rtl8xxxu_probe,
+            rtl8xxxu_unbind,
         );
+        // System sleep: administrative park on prepare, fresh-init wake
+        // (or the re-enumeration re-probe) on resume; no WoWLAN exists
+        // in this family to arm for any target (`system_sleep.rs`).
+        system_sleep::register();
         InitResult::Ok
     });
 }

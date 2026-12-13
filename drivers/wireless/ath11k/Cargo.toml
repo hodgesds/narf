@@ -74,6 +74,7 @@ narf-ipc          = { path = "../../../ipc", optional = true }
 narf-lib          = { path = "../../../lib", optional = true }
 narf-memory       = { path = "../../../memory", optional = true }
 narf-net          = { path = "../../../net", optional = true }
+narf-net-queue    = { path = "../../../net/queue" }
 narf-power        = { path = "../../../power", optional = true }
 narf-scheduler    = { path = "../../../scheduler", optional = true }
 narf-time         = { path = "../../../time", optional = true }

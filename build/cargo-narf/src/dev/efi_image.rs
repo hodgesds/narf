@@ -56,6 +56,10 @@ pub struct Args {
     /// Build with the existing kernel address-sanitizer configuration.
     #[arg(long)]
     kasan: bool,
+    /// Build the native profile (maximum optimization for this
+    /// machine's CPU; see `cargo narf build build --native`).
+    #[arg(long)]
+    native: bool,
     /// Use this exact kernel ELF instead of rebuilding it.
     #[arg(long, value_name = "ELF")]
     prebuilt: Option<PathBuf>,
@@ -102,6 +106,7 @@ impl Args {
             passthrough_devices: Vec::new(),
             initramfs_firmware: self.initramfs_firmware.clone(),
             kasan: self.kasan,
+            native: self.native,
         };
         if self.smoke {
             build.features = without_kernel_test_features(&build.features);

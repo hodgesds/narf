@@ -695,6 +695,55 @@ kernel_test_in!(
     smoke_btrfs_log_superblock_wins_generation_tie
 );
 
+/// Remounting read-write runs the orphan recovery a read-only core
+/// skipped: an orphan item committed before the remount to read-only is
+/// gone after the remount back, and the linked file it named survives.
+fn smoke_btrfs_remount_rw_recovers_orphans() -> TestResult {
+    let dev = writable_sparse(FIXTURE_MANYFILES_SPARSE);
+    let vol = match mount_writable(dev) {
+        Ok(v) if v.supports_writes() => v,
+        _ => return TestResult::Fail("manyfiles fixture did not mount writable"),
+    };
+    let file = match poll_once(vol.root().create("orphan-remount")) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("create failed"),
+    };
+    let ino = file.ino();
+    drop(file);
+    if !matches!(poll_once(vol.sync_to_disk()), Some(Ok(()))) {
+        return TestResult::Fail("could not commit the file");
+    }
+    let stale = [crate::write::Edit::Upsert(
+        crate::orphans::key(ino),
+        Vec::new(),
+    )];
+    if !matches!(
+        poll_once(crate::write::__test_stage_fs_edits(&vol, &stale)),
+        Some(Ok(()))
+    ) || !matches!(poll_once(vol.sync_to_disk()), Some(Ok(())))
+    {
+        return TestResult::Fail("could not commit the orphan item");
+    }
+    if !matches!(poll_once(vol.remount_read_only()), Some(Ok(()))) {
+        return TestResult::Fail("remount read-only failed");
+    }
+    if !matches!(poll_once(vol.remount_read_write()), Some(Ok(()))) {
+        return TestResult::Fail("remount read-write failed");
+    }
+    let (fs_root, _) = vol.fs_tree_root();
+    if !matches!(
+        poll_once(btree::find_item(&*vol, fs_root, &crate::orphans::key(ino))),
+        Some(Ok(None))
+    ) {
+        return TestResult::Fail("the orphan item survived remount read-write");
+    }
+    if poll_once(vol.root().lookup_async("orphan-remount")).is_none_or(|r| r.is_err()) {
+        return TestResult::Fail("the linked file did not survive orphan recovery");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_remount_rw_recovers_orphans);
+
 // ── Finding 5: no chunk growth on a production root; dev size cap ───
 
 fn smoke_btrfs_root_rw_never_grows() -> TestResult {

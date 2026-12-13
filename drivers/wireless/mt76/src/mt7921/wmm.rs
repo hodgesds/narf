@@ -43,7 +43,7 @@ impl Parameters {
         }
         Ok(Some(Self {
             parameter_set_count: parameters.parameter_set_count,
-            acm: super::super::tx_priority::acm_mask(parameters.ac.map(|ac| ac.admission_control)),
+            acm: narf_wireless::wmm::admission_mask(parameters.ac.map(|ac| ac.admission_control)),
             ac: parameters.ac.map(|ac| Ac {
                 cw_min: ac.cw_min(),
                 cw_max: ac.cw_max(),

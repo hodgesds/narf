@@ -18,6 +18,8 @@ pub(super) struct Native {
     /// A system transition changes PCI D-state. IPS keeps D0 and reserves
     /// only its original function; neither path fabricates DMA retirement.
     barrier: Option<Arc<Barrier>>,
+    /// False for S4 freeze/S5: WoW is refused, cold park only.
+    wow_allowed: bool,
 }
 pub(super) enum Parked {
     /// MAC-off (`rtw_core_stop` + `rtw_power_off`), retired original owner.
@@ -47,16 +49,18 @@ pub(super) struct Wow {
     config: SavedPciConfig,
 }
 impl Native {
-    pub(super) fn new(owner: Arc<Rtw88Device>, barrier: Arc<Barrier>) -> Self {
+    pub(super) fn new(owner: Arc<Rtw88Device>, barrier: Arc<Barrier>, wow_allowed: bool) -> Self {
         Self {
             owner,
             barrier: Some(barrier),
+            wow_allowed,
         }
     }
     pub(super) fn idle(owner: Arc<Rtw88Device>) -> Self {
         Self {
             owner,
             barrier: None,
+            wow_allowed: false,
         }
     }
     fn origin(&self) -> Result<Origin, Error> {
@@ -133,7 +137,13 @@ impl super::system_pm_worker::Backend for Native {
                 return Err(Error::Busy);
             }
             let claim = ResetClaim::acquire_system(&owner, barrier).map_err(|_| Error::Busy)?;
-            match self.prepare_wow(interface, claim).await {
+            // Freeze never arms WoWLAN: skip straight to the cold park.
+            let wow = if self.wow_allowed {
+                self.prepare_wow(interface, claim).await
+            } else {
+                Err(claim)
+            };
+            match wow {
                 Ok(parked) => return Ok(parked),
                 Err(claim) => claim,
             }

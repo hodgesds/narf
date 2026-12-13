@@ -15,7 +15,8 @@
 //! 32-bit protected mode. `--mock` runs the same dispatch loop
 //! against `vmm_core::MockBackend` scripted with the payload
 //! exit shape, which is the only mode that can succeed until
-//! `/dev/kvm` is wired (#3544): the real path opens the device,
+//! guest execution is wired behind `KVM_RUN`: the real path
+//! opens the device,
 //! checks the API version, creates the VM/vCPU, registers the
 //! guest-RAM memslot, sets regs/sregs, mmaps `kvm_run`, and
 //! loops on `KVM_RUN` — and fails honestly, with the errno,
@@ -124,8 +125,10 @@ fn ioctl(fd: i32, request: u32, arg: u64) -> i64 {
 
 /// `mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)`
 /// via inline asm (six syscall args; narf-user-runtime exposes
-/// at most four). Returns null on failure.
-fn mmap_shared(fd: i32, len: usize) -> *mut u8 {
+/// at most four). On failure returns the errno, so a missing
+/// run-area backing (`ENODEV` until the frames are wired)
+/// reads as itself, not as a fabricated `ENOMEM`.
+fn mmap_shared(fd: i32, len: usize) -> Result<*mut u8, i64> {
     // SAFETY: fd is a live vCPU fd; hint 0 lets the kernel pick
     // the address; rcx/r11 are clobbered by `syscall` itself.
     let ret = unsafe {
@@ -146,10 +149,12 @@ fn mmap_shared(fd: i32, len: usize) -> *mut u8 {
         ret
     };
     // Linux error returns are -errno in [-4095, -1].
-    if ret == 0 || ret > u64::MAX - 4096 {
-        core::ptr::null_mut()
+    if ret == 0 {
+        Err(12) // ENOMEM: a null success is not a mapping.
+    } else if ret > u64::MAX - 4096 {
+        Err(ret.wrapping_neg() as i64)
     } else {
-        ret as *mut u8
+        Ok(ret as *mut u8)
     }
 }
 
@@ -167,7 +172,18 @@ struct KvmBackend {
 
 impl Backend for KvmBackend {
     fn run(&mut self, run: &mut KvmRun, io_data: &mut [u8; IO_DATA_CAP]) -> Result<(), i32> {
-        let ret = ioctl(self.vcpu_fd, KVM_RUN, 0);
+        // A signal delivered to the VMM thread interrupts
+        // KVM_RUN with EINTR and no exit state; Linux VMMs
+        // re-enter (the immediate_exit flag is how a signal
+        // handler asks for a real exit instead). Retry here
+        // so vmm-core never sees a spurious backend error.
+        let ret = loop {
+            let ret = ioctl(self.vcpu_fd, KVM_RUN, 0);
+            if ret != -4 {
+                // -EINTR
+                break ret;
+            }
+        };
         if ret < 0 {
             return Err((-ret) as i32);
         }
@@ -429,8 +445,9 @@ fn run_real(payload_path: Option<*const u8>) -> i32 {
     // SAFETY: static NUL-terminated path.
     let kvm_fd = unsafe { libc::posix_open(b"/dev/kvm\0".as_ptr() as *const _, libc::O_RDWR, 0) };
     if kvm_fd < 0 {
-        // No device node yet (#3544): the expected failure
-        // today, reported plainly. errno is whatever open set.
+        // No selectable backend (no node), or no CAP_SYS_ADMIN
+        // (capability-gated open): reported plainly with the
+        // errno open set.
         let errno = libc::errno();
         return setup_fail(b"open /dev/kvm", i64::from(errno));
     }
@@ -465,7 +482,7 @@ fn run_real(payload_path: Option<*const u8>) -> i32 {
         )
     };
     if ram_ptr.is_null() || ram_ptr == libc::MAP_FAILED {
-        return setup_fail(b"guest RAM mmap", 12); // ENOMEM
+        return setup_fail(b"guest RAM mmap", i64::from(libc::errno()));
     }
     // SAFETY: ram_ptr is a fresh GUEST_RAM_SIZE mapping.
     let ram = unsafe { core::slice::from_raw_parts_mut(ram_ptr as *mut u8, GUEST_RAM_SIZE) };
@@ -504,10 +521,10 @@ fn run_real(payload_path: Option<*const u8>) -> i32 {
         write_all(2, b"narf-vmm: vcpu mmap size smaller than struct kvm_run\n");
         return 4;
     }
-    let run_page = mmap_shared(vcpu_fd, run_page_len);
-    if run_page.is_null() {
-        return setup_fail(b"kvm_run mmap", 12); // ENOMEM
-    }
+    let run_page = match mmap_shared(vcpu_fd, run_page_len) {
+        Ok(page) => page,
+        Err(errno) => return setup_fail(b"kvm_run mmap", errno),
+    };
 
     let sregs = payload_sregs();
     let ret = ioctl(vcpu_fd, KVM_SET_SREGS, &sregs as *const _ as u64);

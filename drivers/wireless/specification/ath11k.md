@@ -3115,11 +3115,13 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   asynchronous (`set_link_state` sets `IFF_UP` and returns; a failed open
   takes the interface down again, where Linux's `dev_open` fails without
   setting it), because the hook runs in the caller's syscall and the WMI
-  bring-up waits on the device; TX queues match mac80211's per-TID shape:
+  bring-up waits on the device; TX queues use `narf_wireless::txq` with
+  mac80211's per-TID shape:
   a shared 4096-flow table, `fq_tin` new/old deficit round robin, global
   8192-packet / 16-MiB limits and ECN-enabled fq_codel (20-ms target,
   100-ms interval). The netdev ABI carries no private `skb_get_hash`, so
-  the driver derives a stable L2/L3/L4 hash. NARF's one per-vdev TXQ owner
+  the driver derives a stable L2/L3/L4 hash and supplies its hardware queue
+  stop state through `QueueReadiness`. NARF's one per-vdev TXQ owner
   replaces mac80211's separate `txq_info` allocations; AP-client flows
   therefore share the AP vdev's per-TID fq instance. This does not remove a
   WCN6855 nl80211 feature: ath11k does not advertise AQL or airtime-fairness.

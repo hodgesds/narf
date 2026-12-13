@@ -1525,7 +1525,20 @@ async fn writeback_single_inode_locked(
             flags: dirty & !I_DIRTY_PAGES,
         };
         let wrote = ops.write_inode(wbc).await;
-        pending.flags = 0;
+        if let Err(error) = wrote {
+            // The inode was not persisted: keep it dirty (the guard
+            // redirties on drop, and the caller's requeue puts it back
+            // on `b_dirty` for a later pass) and record the error for
+            // the next `fsync`/`syncfs`, as a failed page write is
+            // recorded. Clearing the dirty state here let a background
+            // pass lose a deferred inode (size and block map on a
+            // non-journaled ext volume) and a later `fsync` then
+            // reported success over metadata that never reached the
+            // device.
+            inode.set_error(error);
+        } else {
+            pending.flags = 0;
+        }
         if result.is_ok() {
             result = wrote;
         }

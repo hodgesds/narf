@@ -810,7 +810,7 @@ fn policy_and_pm() -> Result<(), &'static str> {
             .map_err(|_| "AP original pre-PM capture")?
     };
     b.bus.d3_ack(true);
-    ready(Endpoint::suspend(&*b.device))?
+    ready(Endpoint::suspend(&*b.device, true))?
         .map_err(|_| "AP system suspend actual BSS/flow/D3 stop")?;
     // D3 suspend retires the RF link and the AP data/copy owner, but
     // retains DMA by design: Linux `brcmf_pcie_pm_enter_D3` touches

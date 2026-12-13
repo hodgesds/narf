@@ -475,7 +475,7 @@ fn stop_and_pm() -> Result<(), &'static str> {
     b.inject(raw(false), 2);
     let copies = b.copies()?;
     b.bus.d3_ack(true);
-    run(Endpoint::suspend(&*b.device))
+    run(Endpoint::suspend(&*b.device, true))
         .map_err(|_| "monitor actual native filter0 and D3 suspend")?;
     // D3 suspend retires the old capture/token authority and the carrier,
     // but retains DMA by design: Linux `brcmf_pcie_pm_enter_D3` touches

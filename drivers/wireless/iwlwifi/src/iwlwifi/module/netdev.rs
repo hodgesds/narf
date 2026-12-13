@@ -1147,12 +1147,16 @@ impl Radio {
     /// mac80211 quiesces the station with the ordinary disconnect (cfg80211
     /// reports it as locally generated), then `iwl_mld_mac80211_stop`
     /// stops the transport.
-    async fn system_suspend(&self) -> Result<(), WirelessError> {
+    async fn system_suspend(&self, wow_allowed: bool) -> Result<(), WirelessError> {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        // WoWLAN: an associated station enters D3.
-        match self.wowlan_system_suspend().await {
+        // WoWLAN: an associated station enters D3. Freeze never arms it.
+        match if wow_allowed {
+            self.wowlan_system_suspend().await
+        } else {
+            Ok(false)
+        } {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(error) => {
@@ -2648,9 +2652,9 @@ pub(crate) fn publish(
 }
 
 /// System suspend of a Gen3 radio: `None` when none is bound.
-pub(super) async fn system_suspend() -> Option<i32> {
+pub(super) async fn system_suspend(wow_allowed: bool) -> Option<i32> {
     let radio = radio()?;
-    Some(match radio.system_suspend().await {
+    Some(match radio.system_suspend(wow_allowed).await {
         Ok(()) => 0,
         Err(WirelessError::Busy) => EBUSY,
         Err(_) => EIO,

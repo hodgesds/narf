@@ -265,7 +265,7 @@ type PmFuture<'a> = core::pin::Pin<
 trait Endpoint: Send + Sync {
     fn enqueue(&self, bytes: &[u8]) -> Result<(), ()>;
     fn drain(&self) -> bool;
-    fn suspend(&self) -> PmFuture<'_>;
+    fn suspend(&self, wow_allowed: bool) -> PmFuture<'_>;
     fn resume(&self) -> PmFuture<'_>;
     fn wowlan_wakeup(&self) -> Option<super::station::wowl::Wakeup>;
 }
@@ -273,9 +273,14 @@ trait Endpoint: Send + Sync {
 /// Linux `brcmf_cfg80211_suspend` without WoWL (`brcmf_link_down` on a
 /// connected station) followed by the bus `suspend` op.
 pub async fn suspend_pcie() -> Result<(), Error> {
+    suspend_pcie_target(true).await
+}
+/// Target-aware [`suspend_pcie`]: `wow_allowed` false (S4 freeze/S5)
+/// refuses WoWL and takes the cold `brcmf_link_down` path.
+pub async fn suspend_pcie_target(wow_allowed: bool) -> Result<(), Error> {
     let active = ACTIVE_PCIE.lock().clone();
     match active {
-        Some(active) => active.suspend().await,
+        Some(active) => active.suspend(wow_allowed).await,
         None => Ok(()),
     }
 }
@@ -299,9 +304,14 @@ pub async fn resume_pcie() -> Result<(), Error> {
 /// offered, else `brcmf_link_down`), then the bus suspend
 /// (`brcmf_ops_sdio_suspend` keep-power branch, `sdio_pm.rs`).
 pub async fn suspend_sdio() -> Result<(), Error> {
+    suspend_sdio_target(true).await
+}
+/// Target-aware [`suspend_sdio`]: `wow_allowed` false (S4 freeze/S5)
+/// refuses WoWL; the bus keep-power suspend still runs, unarmed.
+pub async fn suspend_sdio_target(wow_allowed: bool) -> Result<(), Error> {
     let active = ACTIVE_SDIO.lock().clone();
     match active {
-        Some(active) => active.suspend().await,
+        Some(active) => active.suspend(wow_allowed).await,
         None => Ok(()),
     }
 }
@@ -1042,7 +1052,7 @@ impl<R: Fullmac + 'static> Endpoint for Device<R> {
             self.deliver_received(self.step())
         }
     }
-    fn suspend(&self) -> PmFuture<'_> {
+    fn suspend(&self, wow_allowed: bool) -> PmFuture<'_> {
         alloc::boxed::Box::pin(async move {
             if self.ap_mode() == 6 {
                 return self.monitor_suspend().await;
@@ -1066,7 +1076,12 @@ impl<R: Fullmac + 'static> Endpoint for Device<R> {
             // brcmf_cfg80211_suspend with a cfg80211_wowlan: configure WoWL
             // and keep the association; a refused programming falls back
             // to the no-WoWL path below (Linux ignores those errors).
-            let wowlan = self.wowlan.lock().clone();
+            // Freeze never arms WoWL: cold link-down below.
+            let wowlan = if wow_allowed {
+                self.wowlan.lock().clone()
+            } else {
+                None
+            };
             if let Some(config) = wowlan.filter(|_| self.wowl.is_some()) {
                 let mut state = self.state.lock().await;
                 state.clear_transmit();

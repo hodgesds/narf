@@ -3,7 +3,7 @@
 # (`cargo narf build efi-image --config release` in release.yml);
 # the aarch64 release image is NOT config-driven
 # (`build_aarch64_uefi_image` bails on any module composition),
-# so it keeps today's all-built-in shape with the fixed 22-crate
+# so it keeps today's all-built-in shape with the fixed 23-crate
 # standalone build-module step.
 #
 # Six keys are "m": those drivers stop being built in and ship as
@@ -11,13 +11,16 @@
 # for the release kernel, staged into the initramfs and autoloaded
 # via `modules_load=`. Everything else is "y" by the D2 default —
 # only the deviations are listed here — and nothing is "n".
-# These six are the valid "m" keys from the lane-1 census (dual-build
-# crates with a real datapath). `forcedeth`, `i40e`, `ixgbe`
-# (82599/X540) and `vmxnet3` have since gained module datapaths and
-# are also valid "m" keys, but stay "y" here until they are
-# validated on hardware and confirmed; the other 12 crates in
-# the release `.ko` set have no config keys in lane 1 and stay
-# built in, with their `.ko` files from the fixed build-module step.
+# These six are the valid "m" keys from the lane-1 census
+# (dual-build crates with a real datapath). `forcedeth`, `i40e`,
+# igb (a single-queue module port), `ixgbe` (82599/X540) and
+# `vmxnet3` have since become valid "m" keys too, but all stay "y"
+# here — igb keeping the full built-in driver until that switch is
+# confirmed like the D1 flag below, ixgbe until it is validated on
+# hardware and confirmed; their `.ko` files ship only in the
+# aarch64 standalone set. The other 12 crates in the release `.ko`
+# set have no config keys in lane 1 and stay built in, with their
+# `.ko` files from the fixed build-module step.
 #
 # D1 FLAG (needs Daniel's explicit confirmation before this lands):
 # the release kernel will no longer contain e1000, igc, aqc1xx,

@@ -10,6 +10,12 @@ use alloc::{collections::VecDeque, vec::Vec};
 pub(super) const HEADER: usize = 64; // 32-byte TXD + 32-byte hardware TXP.
 const TOKEN_LIMIT: u16 = 8192; // Linux MT7921_TOKEN_SIZE; zero is unused here.
 
+/// Native WMM queue index, in reverse order from mac80211's `ieee802_1d_to_ac`.
+pub(super) fn qos_queue(tid: u8) -> u32 {
+    const UP_TO_AC: [u8; 8] = [2, 3, 3, 2, 1, 1, 0, 0];
+    3 - u32::from(UP_TO_AC[usize::from(tid)])
+}
+
 // mt76_tx_status_skb_add: acknowledged packets without a requested HOST
 // status use NO_SKB (1). PID 0 is reserved for NO_ACK, not "no TXS request".
 const PACKET_ID_NO_SKB: u32 = 1;
@@ -190,11 +196,7 @@ pub(super) fn fragment(
         return Err(Error::Bounds);
     }
     let tid = if qos { frame[24] & 7 } else { 0 };
-    let queue = if qos {
-        3 - u32::from(super::tx_priority::UP_TO_AC[usize::from(tid)])
-    } else {
-        0
-    };
+    let queue = if qos { qos_queue(tid) } else { 0 };
     let position = match (more, number) {
         (true, 0) => 1,
         (true, _) => 2,
@@ -325,11 +327,7 @@ fn ethernet_for(
     if tid >= 8 {
         return Err(Error::Bounds);
     }
-    let queue = if qos {
-        3 - u32::from(super::tx_priority::UP_TO_AC[usize::from(tid)])
-    } else {
-        0
-    };
+    let queue = if qos { qos_queue(tid) } else { 0 };
     if !(14..=1514).contains(&frame.len()) {
         return Err(Error::Bounds);
     }
