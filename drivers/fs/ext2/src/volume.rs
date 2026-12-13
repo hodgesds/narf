@@ -1888,13 +1888,25 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.orphans.lock().pop()
     }
 
-    /// Caller holds `inode_update_lock`. Failed releases stay queued so
-    /// a later sync can retry rather than silently leaking their allocation.
+    /// Caller holds `inode_update_lock`, between operations. Failed
+    /// releases stay queued so a later sync can retry rather than
+    /// silently leaking their allocation.
+    ///
+    /// Each release is its own operation, so a transaction that reaches
+    /// its limit is committed between releases, as Linux splits a large
+    /// orphan cleanup across transactions. Draining every queued orphan
+    /// into one transaction first let a mass delete (a dcache sweep
+    /// dropping many unlinked nodes at once) outgrow the whole log:
+    /// the commit then failed with NoSpace, aborted the journal and
+    /// wedged the mount read-only, with the releases never written.
     async fn drain_orphans_locked(&self) -> Result<(), FsError> {
         while let Some((inode_no, cached)) = self.pop_orphan() {
             if let Err(error) = self.release_orphan(inode_no, cached).await {
                 self.queue_orphan(inode_no, cached);
                 return Err(error);
+            }
+            if self.journal_due() {
+                self.journal_commit().await?;
             }
         }
         Ok(())
@@ -1939,12 +1951,25 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// before the operation starts (`add_transaction_credits`).
     pub(crate) async fn lock_inode_updates(&self) -> narf_lib::mutex::MutexGuard<'_, ()> {
         let guard = self.inode_update_lock.lock().await;
+        // Commit a full or aged transaction before draining orphans
+        // into it, not only after: the drain is unbounded work (every
+        // unlinked node a dcache sweep just dropped), and starting it
+        // on a transaction already at its limit is how the drain
+        // outgrows the log. The aged half matters when the commit
+        // timer is starved by a task that releases and retakes this
+        // lock in a tight loop (`rm -rf` barging past the timer's
+        // wakeup): the deleter itself then commits on the interval,
+        // as kjournald2 would, instead of holding one transaction —
+        // and every block it freed — for the whole delete.
+        // A failed commit aborts the journal and makes the volume
+        // read-only; the operation then fails with EROFS.
+        if self.journal_due() || self.journal_aged() {
+            let _ = self.journal_commit().await;
+        }
         // An unrelated mutation can proceed if orphan cleanup fails. Sync
         // instead calls the fallible drain directly and reports the failure.
         let _ = self.drain_orphans_locked().await;
         if self.journal_due() {
-            // A failed commit aborts the journal and makes the volume
-            // read-only; the operation then fails with EROFS.
             let _ = self.journal_commit().await;
         }
         guard

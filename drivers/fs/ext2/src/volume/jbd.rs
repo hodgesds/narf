@@ -57,7 +57,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_block::BlockDevice;
 use narf_filesystem::FsError;
@@ -89,7 +89,7 @@ pub(crate) struct Jbd {
     /// Blocks freed in the running transaction: start → end (exclusive).
     held: IrqSafeSpinLock<BTreeMap<u64, u64>>,
     /// Blocks the running transaction may hold before a commit is due.
-    limit: usize,
+    limit: AtomicUsize,
     /// When the running transaction got its first block (ns), or 0.
     started_ns: AtomicU64,
     /// The last commit's time, so commit times never go backwards (recovery
@@ -106,7 +106,7 @@ impl core::fmt::Debug for Jbd {
             .field("active", &self.active.load(Ordering::Relaxed))
             .field("aborted", &self.aborted.load(Ordering::Relaxed))
             .field("running_blocks", &self.running.lock().len())
-            .field("limit", &self.limit)
+            .field("limit", &self.limit.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -126,7 +126,7 @@ impl Jbd {
             aborted: AtomicBool::new(false),
             running: IrqSafeSpinLock::new(BTreeMap::new()),
             held: IrqSafeSpinLock::new(BTreeMap::new()),
-            limit,
+            limit: AtomicUsize::new(limit),
             started_ns: AtomicU64::new(0),
             last_commit_sec: AtomicU64::new(0),
             timer_started: AtomicBool::new(false),
@@ -315,15 +315,23 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             // committed state still references.
             let mut held = jbd.held.lock();
             let (mut lo, mut hi) = (start, start + len);
-            held.retain(|&s, &mut e| {
-                if s <= hi && lo <= e {
-                    lo = lo.min(s);
-                    hi = hi.max(e);
-                    false
-                } else {
-                    true
+            // Only ranges neighbouring the new one can overlap or touch
+            // it (the map is disjoint and sorted), so merge those and
+            // stop at the first disjoint predecessor. Scanning every
+            // held range per free made a long transaction quadratic:
+            // a mass delete frees one run per file into a held set
+            // that only a commit empties, all under this spinlock.
+            loop {
+                let Some((&s, &e)) = held.range(..=hi).next_back() else {
+                    break;
+                };
+                if lo > e {
+                    break;
                 }
-            });
+                held.remove(&s);
+                lo = lo.min(s);
+                hi = hi.max(e);
+            }
             held.insert(lo, hi);
         }
     }
@@ -343,7 +351,29 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     pub(crate) fn journal_due(&self) -> bool {
         self.jbd
             .as_ref()
-            .is_some_and(|j| j.running.lock().len() >= j.limit)
+            .is_some_and(|j| j.running.lock().len() >= j.limit.load(Ordering::Relaxed))
+    }
+
+    /// Test hook: shrink the transaction limit, so a fixture reaches
+    /// it with a handful of blocks instead of a quarter of a
+    /// minimum-size log.
+    #[doc(hidden)]
+    pub(crate) fn __test_set_transaction_limit(&self, limit: usize) {
+        if let Some(jbd) = self.jbd.as_ref() {
+            jbd.limit.store(limit.max(1), Ordering::Relaxed);
+        }
+    }
+
+    /// Test hook: age the running transaction past the commit
+    /// interval, as if kjournald2's timer had been starved.
+    #[doc(hidden)]
+    pub(crate) fn __test_age_journal(&self) {
+        if let Some(jbd) = self.jbd.as_ref() {
+            let started = now_ns()
+                .saturating_sub((COMMIT_INTERVAL_SECS + 1) * 1_000_000_000)
+                .max(1);
+            jbd.started_ns.store(started, Ordering::Relaxed);
+        }
     }
 
     /// The running transaction is older than the commit interval.
