@@ -21,7 +21,9 @@
 //! 5. ASPM off (`narf_pcie_aspm`);
 //! 6. chip id / revision / bond, and the MT7961 -> MT7920 retag;
 //! 7. driver ownership and the WFSYS reset (`mac::initialize_probe`);
-//! 8. the 1 ms poller becomes the executor's heartbeat, and the same
+//! 8. the 1 ms poller becomes the executor's heartbeat, the device-PM
+//!    callback is registered (`narf_register_device_pm`, so system sleep
+//!    quiesces the module-owned radio), and the same
 //!    `firmware_transport::boot_radio` task the built-in initcall spawns
 //!    downloads the patch and RAM code, initializes the radio and publishes
 //!    the station netdev (`iface_module`).
@@ -59,6 +61,7 @@ mod ffi {
         pub fn narf_bar_len(dev: u64, bar: u64, out_len: *mut u64) -> i32;
         pub fn narf_pcie_aspm(dev: u64, aspmc: u16, out_prev: *mut u16) -> i32;
         pub fn narf_spawn_poller(dev: u64, callback: usize, cookie: u64) -> i32;
+        pub fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32;
         pub fn narf_dma_retain_on_teardown(dev: u64, retain: u32) -> i32;
     }
 }
@@ -190,6 +193,14 @@ pub fn register() {
 extern "C" fn poll(_cookie: u64) -> i32 {
     let _ = platform::EXEC.run();
     0
+}
+
+/// `narf_register_device_pm`'s callback: system suspend/resume for the
+/// module-owned radio (`iface_module::device_pm`). Registered after the
+/// poller and before the radio boots, so a suspend that arrives before
+/// the netdev is published still reaches the retained transport.
+extern "C" fn device_pm_c(_cookie: u64, event: u32, arg: u32) -> i32 {
+    crate::iface_module::device_pm(event, arg)
 }
 
 /// `(vendor, device)` from the function's identity record.
@@ -328,6 +339,16 @@ fn probe_device(dev: u64) -> i32 {
     // retires the poller before unmapping it.
     if unsafe { ffi::narf_spawn_poller(dev, poll as usize, 0) } != 0 {
         return EIO;
+    }
+    // SAFETY: `device_pm_c` is a valid callback of the documented
+    // signature in this image; the kernel retires it with the device
+    // context, before unload unmaps it.
+    let pm = unsafe { ffi::narf_register_device_pm(dev, device_pm_c as usize, 0) };
+    if pm != 0 {
+        let _ = writeln!(
+            platform::Console,
+            "  mt76.ko: no system PM ({pm}); suspend will not save the radio"
+        );
     }
     // The built-in initcall's bring-up task: firmware download, radio
     // initialization, netdev publication, then retry/recovery on failure.

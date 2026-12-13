@@ -65,6 +65,10 @@ pub mod iface;
 /// Station helpers both netdevs share (scan plans, join resolution).
 pub(crate) mod iface_station;
 
+/// The module build's polled device-PM protocol (`module_pm.rs` in the
+/// kernel); always compiled so the kernel tests can pin it.
+pub mod module_pm;
+
 /// The station netdev and wiphy of the module build.
 #[cfg(feature = "module")]
 pub mod iface_module;
