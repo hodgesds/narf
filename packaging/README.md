@@ -205,10 +205,10 @@ From v7.0.0, the release build ships a loadable-module set of 18
 drivers with real in-module datapaths per architecture (wireless
 ath9k/ath10k/ath11k/iwlwifi/mt76/brcm/rtw/rtl, wired e1000/igc/aqc1xx/
 mlx4/realtek, NVMe, USB ftdi/storage, platform thinkpad-led/
-audio-micmute). aarch64 also ships wired forcedeth, i40e, ixgbe and
-vmxnet3,
+audio-micmute). aarch64 also ships wired forcedeth, i40e, igb,
+ixgbe and vmxnet3,
 valid `"m"` keys which `configs/release.toml` keeps built in on x86_64,
-so the aarch64 set is 22. GPU drivers have no loadable form yet, and the
+so the aarch64 set is 23. GPU drivers have no loadable form yet, and the
 registration-only crates are excluded.
 
 Once PR #3134 lands, the set comes from two sources on x86_64: the
@@ -217,19 +217,19 @@ release image is built from `configs/release.toml`, so 6 of the 18
 the image build itself — ABI-stamped for the release kernel, staged
 into the initramfs, autoloaded via `modules_load=` — and the other 12
 keep coming from a standalone `build-module` step. The aarch64 release
-image is not config-driven, so all 22 aarch64 `.ko` files come from
-the standalone step — the 18 plus forcedeth, `i40e`, `ixgbe`
+image is not config-driven, so all 23 aarch64 `.ko` files come from
+the standalone step — the 18 plus forcedeth, `i40e`, `igb`, `ixgbe`
 (82599/X540) and `vmxnet3`, valid `"m"` keys that stay `"y"` in
 `configs/release.toml`, so x86_64 builds them in and ships no
-forcedeth, i40e, ixgbe or vmxnet3 `.ko`. The `"m"` value in a driver
-config is the same mechanism for local/dev builds (on main since PR
-#2537; see the administrator guide's `"m"` section).
+forcedeth, i40e, igb, ixgbe or vmxnet3 `.ko`. The `"m"` value in a
+driver config is the same mechanism for local/dev builds (on main
+since PR #2537; see the administrator guide's `"m"` section).
 
 The kernel job builds the set and uploads `release-modules-x86_64` /
 `release-modules-aarch64`: on x86_64 the artifact is the union of the 6
 config-driven `.ko` files from the image build and the 12 from the
 standalone step, verified to be exactly 18 files before upload; on
-aarch64 all 22 come from the standalone step. The packages job passes
+aarch64 all 23 come from the standalone step. The packages job passes
 them to `build-release.sh --modules-dir`, which stages them under
 `/usr/lib/narf/modules/<version>/` in every package format and fails
 the build if the directory is missing or empty. The publish job
@@ -237,7 +237,7 @@ downloads each arch's set into its own directory and stages it into
 the release assets as flat `<stem>-<arch>.ko` files (for example
 `narf_drivers_nvme-x86_64.ko` and `narf_drivers_nvme-aarch64.ko`, since
 both arches build the same file names; the publish job expects 18
-x86_64 and 22 aarch64 files), covered by the consolidated
+x86_64 and 23 aarch64 files), covered by the consolidated
 `SHA256SUMS`.
 
 The x86_64 release EFI image also carries the set in its initramfs and
@@ -246,7 +246,7 @@ root from NVMe depends on the nvme module autoloading before root
 mount. aarch64 release images carry no initramfs, so the aarch64 set
 ships via packages and release assets only. Of the packaged and asset
 `.ko` files, the 6 config-driven ones are ABI-stamped; the 12 from the
-standalone step on x86_64 — and all 22 on aarch64 — are built without
+standalone step on x86_64 — and all 23 on aarch64 — are built without
 a `--kernel-abi` stamp, so loader acceptance of those against the
 release kernel is first-tag verification.
 
