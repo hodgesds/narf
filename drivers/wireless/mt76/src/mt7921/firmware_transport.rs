@@ -476,6 +476,18 @@ pub enum BootStatus {
 }
 
 /// Inspect without waiting on the boot runner's owner lock.
+/// Sync-readable WoW-armed mirror for the PCI bus PM shim: set when the
+/// async phase leaves the radio `WowSuspended` (self-armed `PciWake` +
+/// D3hot), cleared on resume and on the cold suspend path. A plain
+/// atomic, because `boot_status`'s try-lock could report `Running`
+/// under contention and the shim must never guess cold for a WoW radio.
+pub(super) static WOW_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub fn wow_armed() -> bool {
+    WOW_ARMED.load(core::sync::atomic::Ordering::Acquire)
+}
+
 pub fn boot_status() -> BootStatus {
     match KEY_WORK.try_lock() {
         Some(work) if work.is_none() => {}

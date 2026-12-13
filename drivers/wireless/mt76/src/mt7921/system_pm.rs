@@ -100,6 +100,7 @@ impl<B: Backend> Session<B> {
         match result {
             Ok(()) => {
                 self.events.clear();
+                super::WOW_ARMED.store(false, core::sync::atomic::Ordering::Release);
                 self.state = State::Suspended(info);
                 Ok(())
             }

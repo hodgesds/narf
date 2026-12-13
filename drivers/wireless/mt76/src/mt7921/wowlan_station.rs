@@ -123,6 +123,7 @@ impl<B: Backend> Session<B> {
             association,
             target,
         };
+        super::WOW_ARMED.store(true, core::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -282,6 +283,7 @@ impl<B: Backend> Session<B> {
         if info.capabilities.mac != expected_mac {
             return Err(Error::InvalidIdentity);
         }
+        super::WOW_ARMED.store(false, core::sync::atomic::Ordering::Release);
         self.stage(Stage::Resume);
         self.normalize_wake_bus().await?;
         // Hardware GTK rekey has no Linux CONNAC2 readback. Full verified
