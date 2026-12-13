@@ -122,7 +122,7 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "igb",
     #[cfg(all(feature = "igc", not(feature = "igc-module-only")))]
     "igc",
-    #[cfg(feature = "rtl8139")]
+    #[cfg(all(feature = "rtl8139", not(feature = "rtl8139-module-only")))]
     "rtl8139",
     #[cfg(feature = "atheros")]
     "atheros",
@@ -268,7 +268,7 @@ pub fn register_initcalls() {
         narf_drivers_net_igc::register();
         InitResult::Ok
     });
-    #[cfg(feature = "rtl8139")]
+    #[cfg(all(feature = "rtl8139", not(feature = "rtl8139-module-only")))]
     narf_init::register(Stage::Subsys, "rtl8139", || {
         narf_drivers_net_rtl8139::register();
         InitResult::Ok
