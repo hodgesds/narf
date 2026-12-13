@@ -2474,6 +2474,85 @@ fn smoke_ext2_free_inode_clears_deleted_slot() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_free_inode_clears_deleted_slot);
 
+/// #3588: a newly created inode gets a nonzero, per-inode
+/// `i_generation` (Linux `s_next_generation++`, in-memory only) and an
+/// `i_crtime` stamped at creation; freeing it keeps both on the
+/// deleted slot instead of resetting them to the shared 0.
+fn smoke_ext4_new_inode_generation_and_crtime() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    // 256-byte inodes with `s_want_extra_isize = 32`, so `i_crtime`
+    // (offset 144) fits in a fresh inode.
+    let volume = match poll_once(Ext2Volume::mount(
+        RamBlockDevice::from_image(512, build_ext4_extent_image_sized(b"data", 256)),
+        DomainId::DRIVER_0,
+    )) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("ext4 fixture did not mount"),
+    };
+    let root = crate::EXT2_ROOT_INO;
+    let file_ino = match poll_once(volume.dir_create_regular(root, b"gen-file", 0o644)) {
+        Some(Ok(ino)) => ino,
+        _ => return TestResult::Fail("regular create failed"),
+    };
+    let dir_ino = match poll_once(volume.dir_create_directory(root, b"gen-dir", 0o755)) {
+        Some(Ok(ino)) => ino,
+        _ => return TestResult::Fail("directory create failed"),
+    };
+    let sym_ino = match poll_once(volume.dir_create_symlink(root, b"gen-sym", b"data")) {
+        Some(Ok(ino)) => ino,
+        _ => return TestResult::Fail("symlink create failed"),
+    };
+    let mut generations = [0u32; 3];
+    for (slot, ino) in generations.iter_mut().zip([file_ino, dir_ino, sym_ino]) {
+        let inode = match poll_once(volume.read_inode(ino)) {
+            Some(Ok(inode)) => inode,
+            _ => return TestResult::Fail("created inode did not decode"),
+        };
+        if inode.generation == 0 {
+            return TestResult::Fail("new inode kept generation 0");
+        }
+        // Stamped from the same `now` as ctime at creation. (Not
+        // asserted nonzero: the test wall clock may be unset.)
+        if inode.crtime != inode.ctime {
+            return TestResult::Fail("new inode crtime was not stamped at creation");
+        }
+        *slot = inode.generation;
+    }
+    if generations[0] == generations[1]
+        || generations[1] == generations[2]
+        || generations[0] == generations[2]
+    {
+        return TestResult::Fail("new inodes share a generation");
+    }
+    // Freeing keeps the generation/crtime on the deleted slot.
+    let before = match poll_once(volume.read_inode(file_ino)) {
+        Some(Ok(inode)) => inode,
+        _ => return TestResult::Fail("file inode did not decode before free"),
+    };
+    if !matches!(poll_once(volume.free_inode(file_ino)), Some(Ok(()))) {
+        return TestResult::Fail("free_inode failed");
+    }
+    let deleted = match poll_once(volume.read_inode(file_ino)) {
+        Some(Ok(inode)) => inode,
+        _ => return TestResult::Fail("deleted inode did not decode"),
+    };
+    if deleted.mode != 0 || deleted.dtime == 0 {
+        return TestResult::Fail("deleted slot lost its deleted record");
+    }
+    if deleted.generation != before.generation || deleted.crtime != before.crtime {
+        return TestResult::Fail("deleted slot reset generation/crtime to 0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_new_inode_generation_and_crtime
+);
+
 /// `ExtentLeaf::parse`: an extent is uninitialized only when `ee_len > 32768`
 /// (real length `ee_len - 32768`); `ee_len == 32768` is a MAX-LENGTH
 /// INITIALIZED extent, not a hole. Masking bit 15 wrongly zeroed a 128 MiB
