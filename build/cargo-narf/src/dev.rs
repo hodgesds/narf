@@ -1483,6 +1483,21 @@ pub(crate) struct BuildArgs {
     #[arg(long, value_enum, default_value_t = Arch::X86_64)]
     arch: Arch,
 
+    /// Board / CPU-baseline selection. `generic` (default) is the
+    /// standing per-arch baseline — on aarch64 that includes the
+    /// ARMv8.1 LSE atomics (`+lse`). `raspi4b` is the Raspberry Pi 4
+    /// (BCM2711, Cortex-A72, ARMv8.0): it builds the same
+    /// `aarch64-unknown-none` target WITHOUT `+lse` (explicitly
+    /// `-lse`), so compiler atomics lower to load-exclusive /
+    /// store-exclusive loops and `cfg(target_feature = "lse")`
+    /// fallbacks (the `cas128` LDXP/STXP path, BPF JIT atomics
+    /// running interpreted) are selected. Requires
+    /// `--arch=aarch64`; conflicts with `--native`. This selects
+    /// the CPU baseline only — QEMU machine/DTB selection for
+    /// `raspi4b` boot is tracker #3565's separate work.
+    #[arg(long, value_enum, default_value_t = Board::Generic)]
+    board: Board,
+
     /// Build in debug mode. Default is `--release` (optimized): NARF under
     /// QEMU with software rendering is slow enough that debug builds make
     /// interactive use (KDE, boots) painful, so release is preferred for all
@@ -1762,6 +1777,55 @@ enum Arch {
     X86_64,
     #[value(name = "aarch64")]
     Aarch64,
+}
+
+/// Board / CPU-baseline selection (`--board`). The board axis is
+/// deliberately separate from [`Arch`]: the Pi is the same
+/// `aarch64-unknown-none` target, linker script, and boot path as
+/// generic aarch64 — only the CPU feature baseline differs.
+/// Daniel's call (2026-12-13, tracker #3565): drop `+lse` for the
+/// Pi target; every other aarch64 target is unchanged.
+#[derive(Clone, Copy, ValueEnum, Default, Debug, PartialEq, Eq)]
+enum Board {
+    /// Standing per-arch baseline (aarch64: ARMv8.1 `+lse`).
+    #[default]
+    #[value(name = "generic")]
+    Generic,
+    /// Raspberry Pi 4 (BCM2711, Cortex-A72, ARMv8.0): no LSE.
+    #[value(name = "raspi4b")]
+    Raspi4b,
+}
+
+impl Board {
+    /// The aarch64 LSE target-feature token for this board.
+    /// `raspi4b` spells `-lse` explicitly rather than merely
+    /// omitting `+lse`, so the baseline is pinned: a future
+    /// default-CPU change cannot silently re-enable LSE (and
+    /// `cfg(target_feature = "lse")` stays false, selecting the
+    /// LL/SC fallbacks).
+    fn aarch64_lse_feature(self) -> &'static str {
+        match self {
+            Board::Generic => "target-feature=+lse",
+            Board::Raspi4b => "target-feature=-lse",
+        }
+    }
+}
+
+/// Board/arch/profile combination rules, pure over its inputs so
+/// the rejections are fixture-testable.
+fn validate_board(arch: Arch, board: Board, native: bool, kasan: bool) -> Result<()> {
+    if board == Board::Raspi4b && arch != Arch::Aarch64 {
+        bail!("--board raspi4b is the Cortex-A72 (ARMv8.0) baseline and requires --arch=aarch64");
+    }
+    if board == Board::Raspi4b && native {
+        bail!(
+            "--board raspi4b conflicts with --native: target-cpu=native describes              the build host and could re-enable the LSE atomics the Pi target drops"
+        );
+    }
+    if board == Board::Raspi4b && kasan {
+        bail!("--board raspi4b conflicts with --kasan (x86_64-only)");
+    }
+    Ok(())
 }
 
 fn virtio_gpu_device_arg(backend: GpuBackend) -> String {
@@ -4252,6 +4316,13 @@ pub(crate) struct BuildModuleArgs {
     #[arg(long, value_enum, default_value_t = Arch::X86_64)]
     arch: Arch,
 
+    /// Board / CPU-baseline selection, matching the kernel the
+    /// module will load into: `raspi4b` drops `+lse` exactly as
+    /// the Pi kernel build does, so a `.ko` never carries LSE
+    /// atomics the Cortex-A72 cannot execute. See `BuildArgs`.
+    #[arg(long, value_enum, default_value_t = Board::Generic)]
+    board: Board,
+
     /// Module crate to build.
     #[arg(long, default_value = "narf-test-module")]
     package: String,
@@ -4959,6 +5030,7 @@ SECTIONS
 /// reaches survive. Anything the closure cannot satisfy is left undefined
 /// and caught by the `nm -u` gate below.
 fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
+    validate_board(args.arch, args.board, false, false)?;
     let triple = args.arch.triple();
     let package_manifest = args
         .manifest_path
@@ -4977,7 +5049,15 @@ fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
     // test-module) is unaffected — the override names the same type.
     cargo
         .current_dir(root)
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        // Explicit kernel rustflags for this board, replacing (never
+        // merging) `.cargo/config.toml` — the same set the config
+        // file carries for the generic baseline, and the only way
+        // a `raspi4b` module drops `+lse` with its kernel. See
+        // `kernel_rustflags`.
+        .env(
+            "CARGO_ENCODED_RUSTFLAGS",
+            kernel_rustflags(root, args.arch, args.board).join("\u{1f}"),
+        )
         .env_remove("RUSTFLAGS")
         .arg("rustc");
     if let Some(manifest) = &args.manifest_path {
@@ -5480,6 +5560,8 @@ fn build_module_fixture_inner(
 ) -> Result<Vec<u8>> {
     let ko_args = BuildModuleArgs {
         arch,
+        // Test fixtures load into the generic-baseline kernel.
+        board: Board::Generic,
         package: package.into(),
         manifest_path: None,
         out: None,
@@ -6113,8 +6195,12 @@ mod narf_versions_tests {
 /// build is identical from the main checkout or any nested worktree.
 ///
 /// Keep this in sync with `[build]` + `[target.<triple>]` in
-/// `.cargo/config.toml`.
-fn kernel_rustflags(root: &Path, arch: Arch) -> Vec<String> {
+/// `.cargo/config.toml`. The config file carries the GENERIC
+/// baseline (aarch64 `+lse`); the `raspi4b` board's `-lse` exists
+/// only here, because cargo config has no per-board axis — a Pi
+/// build goes through `cargo narf --board raspi4b`, never raw
+/// cargo against the config file.
+fn kernel_rustflags(root: &Path, arch: Arch, board: Board) -> Vec<String> {
     let mut f = [
         "--remap-path-prefix",
         ".=.",
@@ -6154,7 +6240,10 @@ fn kernel_rustflags(root: &Path, arch: Arch) -> Vec<String> {
             "-C".into(),
             "code-model=small".into(),
             "-C".into(),
-            "target-feature=+lse".into(),
+            // `+lse` on the generic baseline; `-lse` for raspi4b
+            // (Cortex-A72, ARMv8.0 — no LSE atomics). The ONLY
+            // flag the board axis changes.
+            board.aarch64_lse_feature().into(),
             "-C".into(),
             format!(
                 "link-arg=-T{}",
@@ -6187,11 +6276,11 @@ fn kernel_rustflags(root: &Path, arch: Arch) -> Vec<String> {
 /// nightly emits zero xmm/ymm/zmm instructions.
 ///
 /// aarch64 keeps the baseline NEON/FP the target already allows
-/// (and the `+lse` from `kernel_rustflags` — native on a
-/// Cortex-A72 host still produces an LSE-requiring image, exactly
-/// like a plain build; native does not fix the Pi baseline), and
-/// disables SVE/SVE2, whose register state the kernel does not
-/// save/restore.
+/// (and the generic baseline's `+lse` from `kernel_rustflags` —
+/// `--native` conflicts with `--board raspi4b`, so native never
+/// produces the Pi image; the Pi baseline is `--board raspi4b`
+/// alone), and disables SVE/SVE2, whose register state the
+/// kernel does not save/restore.
 ///
 /// `-O3` to the linker (rust-lld) optimizes section layout/
 /// relaxation; `--gc-sections` is already in the base flags.
@@ -6295,6 +6384,73 @@ mod native_profile_tests {
     }
 }
 
+#[cfg(test)]
+mod board_profile_tests {
+    use super::*;
+
+    fn flags(arch: Arch, board: Board) -> Vec<String> {
+        kernel_rustflags(Path::new("/narf"), arch, board)
+    }
+
+    #[test]
+    fn generic_aarch64_keeps_lse() {
+        let f = flags(Arch::Aarch64, Board::Generic).join(" ");
+        assert!(f.contains("target-feature=+lse"), "{f}");
+        assert!(!f.contains("-lse"), "{f}");
+    }
+
+    #[test]
+    fn raspi4b_drops_lse_and_changes_nothing_else() {
+        let generic = flags(Arch::Aarch64, Board::Generic);
+        let pi = flags(Arch::Aarch64, Board::Raspi4b);
+        let pi_joined = pi.join(" ");
+        // Explicit `-lse` pins the ARMv8.0 baseline (and keeps
+        // `cfg(target_feature = "lse")` false for the LL/SC
+        // fallbacks); no `+lse` anywhere.
+        assert!(pi_joined.contains("target-feature=-lse"), "{pi_joined}");
+        assert!(!pi_joined.contains("+lse"), "{pi_joined}");
+        // The board axis changes exactly one flag token: same
+        // target, code model, linker script, and reloc flags.
+        assert_eq!(generic.len(), pi.len());
+        let differing: Vec<_> = generic.iter().zip(&pi).filter(|(g, p)| g != p).collect();
+        assert_eq!(differing.len(), 1, "{differing:?}");
+        assert_eq!(differing[0].0, "target-feature=+lse");
+        assert_eq!(differing[0].1, "target-feature=-lse");
+    }
+
+    #[test]
+    fn x86_64_flags_ignore_board() {
+        // Validation rejects raspi4b+x86_64 before any build; the
+        // flag set itself must not grow an aarch64 feature token.
+        assert_eq!(
+            flags(Arch::X86_64, Board::Generic),
+            flags(Arch::X86_64, Board::Raspi4b)
+        );
+        assert!(!flags(Arch::X86_64, Board::Generic)
+            .join(" ")
+            .contains("lse"));
+    }
+
+    #[test]
+    fn board_validation_rules() {
+        assert!(validate_board(Arch::Aarch64, Board::Raspi4b, false, false).is_ok());
+        assert!(validate_board(Arch::Aarch64, Board::Generic, true, false).is_ok());
+        assert!(validate_board(Arch::X86_64, Board::Generic, false, true).is_ok());
+        // Pi baseline is aarch64-only and never native/kasan.
+        assert!(validate_board(Arch::X86_64, Board::Raspi4b, false, false).is_err());
+        assert!(validate_board(Arch::Aarch64, Board::Raspi4b, true, false).is_err());
+        assert!(validate_board(Arch::Aarch64, Board::Raspi4b, false, true).is_err());
+    }
+
+    #[test]
+    fn board_cli_parsing_defaults_generic() {
+        let plain = BuildArgs::parse_from(["cargo-narf", "--arch=aarch64"]);
+        assert_eq!(plain.board, Board::Generic);
+        let pi = BuildArgs::parse_from(["cargo-narf", "--arch=aarch64", "--board=raspi4b"]);
+        assert_eq!(pi.board, Board::Raspi4b);
+    }
+}
+
 /// Manifest path of one config `"m"` module crate (design §5.6),
 /// relative to the workspace root. The translator
 /// (`configs::MODULE_CRATES`) is the only `"m"` authority — this
@@ -6376,12 +6532,14 @@ fn composition_plan(args: &BuildArgs, root: &Path) -> Result<composition::Plan> 
 fn build_module_args_for_component(
     component: &composition::Component,
     arch: Arch,
+    board: Board,
     plan: &composition::Plan,
     root: &Path,
     abi: u32,
 ) -> BuildModuleArgs {
     BuildModuleArgs {
         arch,
+        board,
         package: component.package.clone(),
         manifest_path: Some(component.manifest.clone()),
         features: component.features.clone(),
@@ -6409,7 +6567,8 @@ fn build_composition_modules(
     for component in plan.modules() {
         // A `.ko` that fails to build fails the whole build loudly
         // here — a config `"m"` module is never silently dropped.
-        let module_args = build_module_args_for_component(component, args.arch, plan, root, abi);
+        let module_args =
+            build_module_args_for_component(component, args.arch, args.board, plan, root, abi);
         build_module(&module_args, root)
             .with_context(|| format!("building composed module package {}", component.package))?;
     }
@@ -6578,8 +6737,14 @@ mod config_module_tests {
             }],
         };
         let component = plan.components.first().expect("one component");
-        let args =
-            build_module_args_for_component(component, Arch::X86_64, &plan, &root, 0x7589_bc24);
+        let args = build_module_args_for_component(
+            component,
+            Arch::X86_64,
+            Board::Generic,
+            &plan,
+            &root,
+            0x7589_bc24,
+        );
         assert_eq!(args.package, "narf-drivers-net-e1000");
         assert_eq!(args.features, vec!["module".to_string()]);
         assert!(args.no_default_features, "the builtin default is dropped");
@@ -6595,6 +6760,7 @@ mod config_module_tests {
 }
 
 fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
+    validate_board(args.arch, args.board, args.native, args.kasan)?;
     validate_native(args, std::env::consts::ARCH)?;
     if args.native {
         println!(
@@ -6636,7 +6802,7 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
         if args.arch.triple() != "x86_64-unknown-none" {
             bail!("--kasan is x86_64-only (kernel-address sanitizer unsupported on aarch64-unknown-none)");
         }
-        let mut flags = kernel_rustflags(root, args.arch);
+        let mut flags = kernel_rustflags(root, args.arch, args.board);
         flags.extend([
             "-Z".into(),
             "sanitizer=kernel-address".into(),
@@ -6668,7 +6834,7 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
         // `rustflags` arrays across every config file it finds walking up from
         // the cwd, so a worktree nested under the main checkout would double
         // `-Tbuild/linker/<arch>.ld` and fail the link. See `kernel_rustflags`.
-        let mut flags = kernel_rustflags(root, args.arch);
+        let mut flags = kernel_rustflags(root, args.arch, args.board);
         if args.native {
             flags.extend(native_rustflags(args.arch));
         }
@@ -7489,6 +7655,7 @@ fn run_boot(args: &BuildArgs, gate_exit: bool, timeout_secs: u64) -> Result<Boot
         let build_fixture = |compress| {
             let ko_args = BuildModuleArgs {
                 arch: args.arch,
+                board: args.board,
                 package: "narf-test-module".into(),
                 manifest_path: None,
                 out: None,
@@ -7515,6 +7682,7 @@ fn run_boot(args: &BuildArgs, gate_exit: bool, timeout_secs: u64) -> Result<Boot
         // `modules/e2e` runtime smoke loads it on both arches.
         let rt_smoke = BuildModuleArgs {
             arch: args.arch,
+            board: args.board,
             package: "narf-module-rt-smoke".into(),
             manifest_path: None,
             out: None,
@@ -16273,6 +16441,7 @@ fn image_cmd(args: &BuildArgs) -> Result<()> {
     let test_module_bytes: Option<Vec<u8>> = {
         let ko_args = BuildModuleArgs {
             arch: args.arch,
+            board: args.board,
             package: "narf-test-module".into(),
             manifest_path: None,
             out: None,

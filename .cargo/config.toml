@@ -59,9 +59,17 @@ rustflags = [
 # ─── aarch64 kernel target ─────────────────────────────────────────
 # MTE and pointer-auth flags are Stage 2+ and gated similarly.
 # +lse enables ARMv8.1 Large System Extensions (CASP, LDADD, …) —
-# required for the 128-bit cap-slot compare-and-swap in arch/asm.rs.
+# the fast path for the 128-bit cap-slot compare-and-swap in
+# arch/asm.rs (which has an LDXP/STXP fallback when LSE is off).
 # QEMU `-cpu max` exposes v8.6+, and every server-class arm64 CPU
-# since Cortex-A75 / Neoverse has LSE. Stage-1/2 don't need it.
+# since Cortex-A75 / Neoverse has LSE.
+#
+# This file carries the GENERIC aarch64 baseline only. The
+# Raspberry Pi 4 target (Cortex-A72, ARMv8.0, no LSE) drops +lse
+# via `cargo narf build build --arch=aarch64 --board=raspi4b`,
+# which passes explicit CARGO_ENCODED_RUSTFLAGS with `-lse`
+# (kernel_rustflags in build/cargo-narf). Raw cargo against this
+# config always builds the +lse baseline — never a Pi image.
 [target.aarch64-unknown-none]
 rustflags = [
     "-C", "relocation-model=static",
