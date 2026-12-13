@@ -468,7 +468,7 @@ static SUSPEND_PINNED: IrqSafeSpinLock<u8> = IrqSafeSpinLock::new(0);
 /// module build carries no WoWLAN, so its suspend is always this cold
 /// path and no wake source is armed.
 pub async fn suspend() -> Result<(), super::pm::SuspendError> {
-    suspend_target(narf_power::system_pm::SystemSleepState::S3).await
+    suspend_inner(true).await
 }
 
 /// Target-aware [`suspend`]: S4 freeze (and S5) refuse WoWLAN and take
@@ -477,6 +477,13 @@ pub async fn suspend() -> Result<(), super::pm::SuspendError> {
 pub async fn suspend_target(
     target: narf_power::system_pm::SystemSleepState,
 ) -> Result<(), super::pm::SuspendError> {
+    suspend_inner(target.wowlan_allowed()).await
+}
+
+/// Shared suspend body. The module build has no `narf_power` and no
+/// WoWLAN, so it reaches only the cold retire/park path below; the
+/// WoWLAN attempt is built-in only.
+async fn suspend_inner(_wow_allowed: bool) -> Result<(), super::pm::SuspendError> {
     let mut session = SESSION.lock().await;
     let facts = super::pm::Facts {
         device: CONTROLLER.lock().is_some(),
@@ -493,7 +500,7 @@ pub async fn suspend_target(
         // mac80211 with a WoWLAN configuration calls `ath10k_wow_op_suspend`
         // first; its failure ("return 1") falls back to the stop below.
         // Freeze never arms WoWLAN: cold retire only.
-        if target.wowlan_allowed() {
+        if _wow_allowed {
             if let Some(device) = super::interface::active_for(&radio.radio) {
                 if let Ok(Some((arming, holder))) = device.wow_suspend() {
                     crate::ath10k::platform::spawn(holder);
