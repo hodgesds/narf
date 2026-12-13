@@ -946,6 +946,14 @@ pub enum FsError {
     /// The device sent more data than the transfer asked for (USB
     /// babble). Linux returns `-EOVERFLOW`. Maps to `EOVERFLOW`.
     Overflow,
+    /// The calling process has no free descriptor below its
+    /// `RLIMIT_NOFILE` — Linux `get_unused_fd_flags` failing with
+    /// `-EMFILE` (`fs/file.c::alloc_fd`). Distinct from
+    /// [`FsError::OutOfMemory`]: a caller retries or sheds load on
+    /// `EMFILE`, and fd-creating ioctls (`KVM_CREATE_VM`,
+    /// `VIDIOC_EXPBUF`) must report it truthfully rather than as
+    /// `ENOMEM`. Maps to `EMFILE`.
+    TooManyOpenFiles,
     /// The object has no data of the kind asked for: an interface with no
     /// driver bound (usbfs `GETDRIVER` / `DISCONNECT`). Linux returns
     /// `-ENODATA`. Maps to `ENODATA`.
@@ -1236,9 +1244,50 @@ pub trait IoctlContext: Sync {
     /// returning its number. `cloexec` requests `O_CLOEXEC`. Only the syscall
     /// layer (which owns the table) can honour this; drivers use it to hand an
     /// fd back from an ioctl — e.g. `VIDIOC_EXPBUF`'s dma-buf export, mirroring
-    /// DRM PRIME. The default is unsupported.
+    /// DRM PRIME. The descriptor is `O_RDONLY`; use
+    /// [`Self::install_file_flags`] when the installed file needs another
+    /// access mode (a KVM VM/vCPU fd is `O_RDWR | O_CLOEXEC` in Linux,
+    /// `anon_inode_getfd` in `virt/kvm/kvm_main.c`). A full table is
+    /// [`FsError::TooManyOpenFiles`] (`EMFILE`), never `ENOMEM`. The default
+    /// is unsupported.
     fn install_file(&self, _file: Arc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
         Err(FsError::Unsupported)
+    }
+    /// Reserve the lowest free descriptor number in the calling process's
+    /// fd table without publishing a file — Linux `get_unused_fd_flags`.
+    /// `cloexec` is the `O_CLOEXEC` the descriptor will carry once
+    /// installed. A full table (lowest free at or past `RLIMIT_NOFILE`)
+    /// is [`FsError::TooManyOpenFiles`] (`EMFILE`).
+    ///
+    /// This is the ordering fd-creating ioctls want: reserve first, so
+    /// `EMFILE` is reported before any object is created; create the
+    /// object; then [`ReservedFd::install`] publishes it at the reserved
+    /// number (`fd_install`). Dropping the reservation without installing
+    /// is `put_unused_fd`: the number is released for lowest-free reuse
+    /// and nothing was ever visible to the caller, so a failure between
+    /// reserve and install (object creation, a copy-out of the number)
+    /// leaves the table exactly as it was. The default is unsupported.
+    fn reserve_fd(&self, _cloexec: bool) -> Result<Box<dyn ReservedFd>, FsError> {
+        Err(FsError::Unsupported)
+    }
+    /// [`Self::install_file`] with the installed descriptor's status
+    /// flags (`F_GETFL`): an access mode ([`INSTALL_O_RDONLY`] /
+    /// [`INSTALL_O_WRONLY`] / [`INSTALL_O_RDWR`]) plus optionally
+    /// [`INSTALL_O_NONBLOCK`] / [`INSTALL_O_APPEND`]. Any other bit is
+    /// `EINVAL` — the flags are kernel-chosen (Linux
+    /// `anon_inode_getfd(name, fops, priv, flags)`), so a stray
+    /// `O_PATH`/`O_CREAT` is a driver bug, not a user error to honour.
+    /// The default composes [`Self::reserve_fd`] + [`ReservedFd::install`],
+    /// so a context that implements only the reservation gets the
+    /// one-step form with the same `EMFILE` and rollback semantics.
+    fn install_file_flags(
+        &self,
+        file: Arc<dyn FileOps>,
+        cloexec: bool,
+        status_flags: u32,
+    ) -> Result<i32, FsError> {
+        validate_install_status_flags(status_flags)?;
+        self.reserve_fd(cloexec)?.install(file, status_flags)
     }
     /// Linux `sync_file_get_fence(fd)` followed by `dma_fence_unwrap`: the
     /// leaf fences of the sync_file open at `fd`, or `None` when `fd` is not
@@ -1289,6 +1338,66 @@ pub enum InstallFdError {
     NoDescriptor,
     /// The `report` callback failed (normally `EFAULT`); nothing was installed.
     Report(FsError),
+}
+
+impl From<InstallFdError> for FsError {
+    fn from(error: InstallFdError) -> Self {
+        match error {
+            InstallFdError::NoDescriptor => FsError::TooManyOpenFiles,
+            InstallFdError::Report(error) => error,
+        }
+    }
+}
+
+/// Status-flag bits a driver may request for a descriptor it installs
+/// through [`IoctlContext::install_file_flags`] / [`ReservedFd::install`].
+/// Values are the generic Linux `O_*` encodings (`asm-generic/fcntl.h`),
+/// the same ones the syscall layer stores in an open file description.
+pub const INSTALL_O_RDONLY: u32 = 0o0;
+/// See [`INSTALL_O_RDONLY`].
+pub const INSTALL_O_WRONLY: u32 = 0o1;
+/// See [`INSTALL_O_RDONLY`]. KVM VM/vCPU fds and most anon-inode fds
+/// that answer ioctls in both directions are installed `O_RDWR`.
+pub const INSTALL_O_RDWR: u32 = 0o2;
+/// Access-mode mask (`O_ACCMODE`).
+pub const INSTALL_O_ACCMODE: u32 = 0o3;
+/// See [`INSTALL_O_RDONLY`].
+pub const INSTALL_O_NONBLOCK: u32 = 0o4000;
+/// See [`INSTALL_O_RDONLY`].
+pub const INSTALL_O_APPEND: u32 = 0o2000;
+
+/// Reject status flags outside the installable set. Access mode 3 is
+/// not a Linux access mode (`O_ACCMODE` values are 0, 1, 2; 3 is the
+/// internal `FMODE_EXEC` encoding on some arches and never a valid
+/// `f_flags` access mode), and creation/path bits (`O_CREAT`,
+/// `O_PATH`, `O_CLOEXEC` — the last is the separate `cloexec`
+/// argument) have no meaning for a file the kernel just minted.
+pub fn validate_install_status_flags(status_flags: u32) -> Result<(), FsError> {
+    const ALLOWED: u32 = INSTALL_O_ACCMODE | INSTALL_O_NONBLOCK | INSTALL_O_APPEND;
+    if status_flags & !ALLOWED != 0 || status_flags & INSTALL_O_ACCMODE == INSTALL_O_ACCMODE {
+        return Err(FsError::InvalidData);
+    }
+    Ok(())
+}
+
+/// A descriptor number reserved by [`IoctlContext::reserve_fd`] (Linux
+/// `get_unused_fd_flags`), not yet published. The number is invisible
+/// to the caller — `get`/`/proc/<pid>/fd`/`fork` do not see it — but
+/// concurrent allocations skip it, so the lowest-free number the
+/// caller eventually receives is the one reserved here.
+///
+/// Dropping without installing is `put_unused_fd`: the number returns
+/// to the free pool and is the next lowest-free candidate again.
+pub trait ReservedFd: Send + core::fmt::Debug {
+    /// The reserved descriptor number, for ioctls that copy it out to
+    /// the caller before `fd_install` (Linux `dma_buf_export_sync_file`
+    /// ordering: reserve, copy out, install only on success).
+    fn fd(&self) -> i32;
+    /// Publish `file` at the reserved number (`fd_install`) with the
+    /// given status flags (see [`IoctlContext::install_file_flags`]),
+    /// returning the number. On error nothing is installed and the
+    /// reservation is released with the guard.
+    fn install(self: Box<Self>, file: Arc<dyn FileOps>, status_flags: u32) -> Result<i32, FsError>;
 }
 
 /// Filesystem-native quota inheritance requested while creating a snapshot.

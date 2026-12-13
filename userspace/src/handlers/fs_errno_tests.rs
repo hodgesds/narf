@@ -7,7 +7,7 @@
 //! EMLINK and ENAMETOOLONG, never the mapper's fallback.
 use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::errno::{EBADMSG, EMLINK, ENAMETOOLONG, EUCLEAN};
+use narf_lib::errno::{EBADMSG, EMFILE, EMLINK, ENAMETOOLONG, EUCLEAN};
 
 fn smoke_fs_integrity_errnos_reach_userspace() -> TestResult {
     let general = [
@@ -15,6 +15,9 @@ fn smoke_fs_integrity_errnos_reach_userspace() -> TestResult {
         (FsError::Corrupted, EUCLEAN),
         (FsError::BadChecksum, EBADMSG),
         (FsError::NameTooLong, ENAMETOOLONG),
+        // A full fd table on an fd-creating ioctl is EMFILE, not the
+        // ENOMEM `install_file` used to collapse it into.
+        (FsError::TooManyOpenFiles, EMFILE),
     ];
     for (error, errno) in general {
         if super::copy_fs_errno(error) != errno {

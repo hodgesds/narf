@@ -979,6 +979,17 @@ pub trait DrmFence: Send + Sync {
 pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
+fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool)
+    -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE)
+fn reserve_fd(&self, cloexec: bool)
+    -> Result<Box<dyn ReservedFd>, FsError>; // get_unused_fd_flags; EMFILE first
+fn install_file_flags(&self, file: Arc<dyn FileOps>, cloexec: bool,
+    status_flags: u32) -> Result<i32, FsError>; // default: reserve + install
+pub trait ReservedFd: Send + Debug {
+    fn fd(&self) -> i32;
+    fn install(self: Box<Self>, file: Arc<dyn FileOps>, status_flags: u32)
+        -> Result<i32, FsError>; // fd_install; drop without = put_unused_fd
+}
 fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>>;
 fn install_sync_file(
     &self,

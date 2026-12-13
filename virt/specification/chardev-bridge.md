@@ -15,15 +15,21 @@ predicate (`filesystem/src/devfs/entries.rs`); `FileOps`
 `userspace/src/fd.rs::install`; `sys_mmap` shared-device
 borrowed-frame path.
 
-Missing primitive: `FileOps::ioctl_user` cannot install a new
-fd (returns `u64`; `IoctlContext` has no install hook), so
-`KVM_CREATE_VM`/`KVM_CREATE_VCPU` cannot complete from a pure
-devfs `FileOps`. Follow-up wiring is one of: (1)
-`IoctlContext::install_anon_fd` over `fd::install`, or (2)
-KVM special-case in `sys_ioctl` (ptmx precedent in `sys_open`).
-Either must honour the rollback contract: if fd install fails
-after dispatch created the VM/vCPU, destroy it — no orphan VMs
-behind a failed ioctl.
+Missing primitive at census: `FileOps::ioctl_user` could not
+install a new fd with reserve/rollback semantics, so
+`KVM_CREATE_VM`/`KVM_CREATE_VCPU` could not complete from a
+pure devfs `FileOps` without risking orphan VMs on `EMFILE`
+(a one-step `IoctlContext::install_file` already existed for
+DRM/V4L2, but installed `O_RDONLY` and collapsed a full table
+to `ENOMEM`). Landed since: `IoctlContext::reserve_fd(cloexec)`
+/ `ReservedFd::install(file, status_flags)` / drop-as-
+`put_unused_fd`, plus one-step `install_file_flags`, over
+`userspace/src/fd.rs::reserve`/`install`; `EMFILE` is
+`FsError::TooManyOpenFiles`. Reserve-first ordering reports
+`EMFILE` before dispatch creates anything; the rollback
+contract (destroy the VM/vCPU if install fails after creation)
+covers failures between reserve and install. KVM fds install
+`O_RDWR | O_CLOEXEC`.
 
 ## Contract pinned by this slice
 
@@ -60,17 +66,17 @@ behind a failed ioctl.
    the module was orphan on main until then.
 3. fd-install primitive (above) + devfs entry + `FileOps`
    adapter in the filesystem/userspace layer; node visible
-   only with a registered backend. Done in the same slice,
-   with a census correction: the fd-install primitive
-   already existed as `IoctlContext::install_file`
-   (implemented by the syscall layer for dma-buf export),
-   so no new hook was needed. The adapter is
-   `filesystem/src/devfs_kvm.rs`: node visible only when
+   only with a registered backend. Done: the devfs slice
+   registered the node and adapter
+   (`filesystem/src/devfs_kvm.rs`: visible only when
    `select_backend` succeeds over the SVM/VMX snapshots,
    open gated on `CAP_SYS_ADMIN` through the filesystem
-   `caller_capable` hook, marshalling per the plans above,
-   install-failure rollback via `KvmHost::destroy_vm` /
-   `destroy_vcpu`.
+   `caller_capable` hook, marshalling per the plans above),
+   initially over the pre-existing one-step `install_file`;
+   the reserve-first primitive then replaced that call, so
+   `EMFILE` precedes creation, the fd is `O_RDWR | O_CLOEXEC`,
+   and install-failure rollback via `KvmHost::destroy_vm` /
+   `destroy_vcpu` covers only the reserve-to-install window.
 4. Minimal VMM runs the P1 payload through real syscalls.
    Still blocked on the execution wiring below; the VMM
    real path (#3554) fails honestly at the first unwired

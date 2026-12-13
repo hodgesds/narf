@@ -35,39 +35,40 @@
 //!   `pin_user_pages` (GUP-style, all-or-nothing),
 //!   `mmu_interval_notifier`, `capable(cap)`, `writable()`.
 //!   Memslot pinning and the capability gate have their hooks.
-//! - fd installation: `userspace/src/fd.rs::install` (lowest
-//!   free fd, `FdEntry` with cloexec) — but only reachable
-//!   from the userspace syscall layer, see the gap below.
+//! - fd installation: `userspace/src/fd.rs::install`/`reserve`
+//!   (lowest free fd, `FdEntry` with cloexec), reachable from a
+//!   driver only through `IoctlContext` — see below.
 //! - `sys_mmap` shared-device path: maps `mmap_frames` frames
 //!   borrowed, never freed on munmap — the right lifetime for
 //!   the `kvm_run` area, which the vCPU owns.
 //!
-//! The one missing primitive, and the reason this module is a
-//! bridge *model* plus wiring contract rather than a wired
-//! node: **`FileOps::ioctl_user` cannot install a new fd.**
-//! It returns `u64`, and `IoctlContext` has no
-//! install-anon-fd hook. `KVM_CREATE_VM` and
-//! `KVM_CREATE_VCPU` return new fds (Linux
-//! `anon_inode_getfd("kvm-vm"/"kvm-vcpu", ...)`), so a pure
-//! devfs `FileOps` cannot complete them. Two honest wirings,
-//! either is a small follow-up once #3544 merges:
+//! The primitive this census found missing — an
+//! install-anon-fd hook on `IoctlContext`, without which
+//! `KVM_CREATE_VM`/`KVM_CREATE_VCPU` (Linux
+//! `anon_inode_getfd("kvm-vm"/"kvm-vcpu", ...)`) cannot complete
+//! from a pure devfs `FileOps` — has since landed, in the
+//! reserve-first form: `IoctlContext::reserve_fd(cloexec)`
+//! (`get_unused_fd_flags`, `EMFILE` as
+//! `FsError::TooManyOpenFiles`), `ReservedFd::install(file,
+//! status_flags)` (`fd_install`; KVM fds install
+//! `INSTALL_O_RDWR` with `cloexec = true`), drop-to-release
+//! (`put_unused_fd`), plus the one-step
+//! `install_file_flags`/`install_file`. The census also missed
+//! that a one-step `install_file` already existed for DRM/V4L2;
+//! what was genuinely absent was the reservation/rollback
+//! composition, the access mode, and a truthful `EMFILE` (it
+//! collapsed to `ENOMEM`). With reserve-first ordering the
+//! [`Bridge::create_fd`] rollback contract is belt-and-braces:
+//! `EMFILE` is reported before dispatch creates anything, and
+//! rollback only covers a failure between reserve and install.
 //!
-//! 1. `IoctlContext::install_anon_fd(ops, cloexec) ->
-//!    Result<u32, FsError>` implemented by the userspace
-//!    layer over `fd::install`, with the rollback contract in
-//!    [`Bridge::create_fd`] (destroy the VM/vCPU if install
-//!    fails, so no orphan VM leaks behind a failed ioctl).
-//! 2. Special-case KVM ioctls in `sys_ioctl` before the
-//!    generic `ioctl_user` call, as ptmx clone-on-open is
-//!    special-cased in `sys_open`.
-//!
-//! This module models everything around that gap — node spec,
-//! open gate, ioctl marshalling plans (including the
-//! variable-length two-phase copies), fd table semantics,
-//! mmap validation — fixture-validated, so the follow-up is
-//! mechanical. Until it lands, dispatch stays unreachable
-//! from userspace and no node is registered: honest absence,
-//! not an `ENOSYS` stub node.
+//! This module is the bridge *model* plus wiring contract; the
+//! wired node is the devfs `FileOps` adapter in
+//! `filesystem/src/devfs_kvm.rs` (registered in
+//! `devfs/entries.rs`, visible only with a selectable backend),
+//! which reserves the fd first, then calls dispatch, then
+//! installs `O_RDWR | O_CLOEXEC` — destroying the VM/vCPU if
+//! install fails, per the rollback contract above.
 
 use alloc::vec::Vec;
 
