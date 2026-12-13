@@ -12,6 +12,7 @@
 
 use alloc::{collections::VecDeque, vec::Vec};
 
+use narf_net_aqm::{Action, BufferbloatPolicy, CodelParams, CodelState, HeadSample, Policy};
 use narf_net_queue::QueueReadiness;
 
 use crate::AccessCategory::{self, Background, BestEffort, Video, Voice};
@@ -53,11 +54,11 @@ pub const FQ_LIMIT: usize = 8192;
 /// `ieee80211_txq_setup_flows`: `fq->memory_limit` for VHT-capable devices.
 pub const FQ_MEMORY_LIMIT: usize = 16 << 20;
 /// mac80211's `cparams.target` in `ieee80211_txq_setup_flows`.
-pub const CODEL_TARGET_MS: u64 = 20;
+pub const CODEL_TARGET_MS: u64 = CodelParams::MAC80211.target_ms;
 /// mac80211's `cparams.interval` in `ieee80211_txq_setup_flows`.
-pub const CODEL_INTERVAL_MS: u64 = 100;
+pub const CODEL_INTERVAL_MS: u64 = CodelParams::MAC80211.interval_ms;
 /// The `codel_should_drop` low-backlog guard (`params->mtu`).
-pub const CODEL_MTU: usize = 1500;
+pub const CODEL_MTU: usize = CodelParams::MAC80211.mtu;
 
 /// Counters corresponding to the fq / CoDel state mac80211 maintains for
 /// TXQs. `codel_dropped` frames are retrievable through
@@ -106,21 +107,12 @@ impl<F: TxPacket> Entry<F> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Codel {
-    first_above_ms: Option<u64>,
-    dropping: bool,
-    drop_next_ms: u64,
-    count: u32,
-    lastcount: u32,
-}
-
 #[derive(Debug)]
 struct Flow<F> {
     queue: VecDeque<Entry<F>>,
     backlog_bytes: usize,
     deficit: i32,
-    codel: Codel,
+    codel: CodelState,
 }
 
 impl<F: TxPacket> Flow<F> {
@@ -129,7 +121,7 @@ impl<F: TxPacket> Flow<F> {
             queue: VecDeque::new(),
             backlog_bytes: 0,
             deficit: 0,
-            codel: Codel::default(),
+            codel: CodelState::default(),
         }
     }
 
@@ -142,8 +134,7 @@ impl<F: TxPacket> Flow<F> {
         let entry = self.queue.pop_front()?;
         self.backlog_bytes = self.backlog_bytes.saturating_sub(entry.len());
         if self.queue.is_empty() {
-            self.codel.dropping = false;
-            self.codel.first_above_ms = None;
+            self.codel.on_empty();
         }
         Some(entry)
     }
@@ -193,6 +184,9 @@ pub struct TxQueues<F> {
     backlog_memory: usize,
     /// CoDel drops that still need requested-status handling in the runtime.
     dropped: VecDeque<F>,
+    /// Bufferbloat strategy for every flow; default is fq_codel with
+    /// mac80211 parameters, as before the policy was configurable.
+    policy: Policy,
     pub stats: TxqStats,
 }
 
@@ -205,6 +199,11 @@ impl<F: TxPacket> Default for TxQueues<F> {
 impl<F: TxPacket> TxQueues<F> {
     /// Create queues with caller-supplied packet and retained-byte limits.
     pub fn with_limits(limit: usize, memory_limit: usize) -> Self {
+        Self::with_policy(limit, memory_limit, Policy::default())
+    }
+
+    /// Create queues with a caller-chosen bufferbloat policy.
+    pub fn with_policy(limit: usize, memory_limit: usize, policy: Policy) -> Self {
         let mut flows = Vec::with_capacity(FQ_FLOW_COUNT);
         for _ in 0..FQ_FLOW_COUNT {
             flows.push(GlobalFlow {
@@ -226,7 +225,33 @@ impl<F: TxPacket> TxQueues<F> {
             backlog_packets: 0,
             backlog_memory: 0,
             dropped: VecDeque::new(),
+            policy,
             stats: TxqStats::default(),
+        }
+    }
+
+    /// The active bufferbloat policy.
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    /// Swap the bufferbloat policy at runtime (the `tc qdisc replace`
+    /// analogue). Queued packets are kept; per-flow AQM history is
+    /// reset so the new strategy starts from a clean control law.
+    pub fn set_policy(&mut self, policy: Policy) {
+        self.policy = policy;
+        self.reset_aqm();
+    }
+
+    /// Discard every flow's AQM history. Call on resume if queued frames
+    /// are retained across suspend; purging on suspend is preferred
+    /// (see `narf_net_aqm` crate docs).
+    pub fn reset_aqm(&mut self) {
+        for global in &mut self.flows {
+            self.policy.reset(&mut global.flow.codel);
+        }
+        for tin in &mut self.tins {
+            self.policy.reset(&mut tin.default_flow.codel);
         }
     }
 
@@ -539,106 +564,35 @@ enum CodelAction {
 }
 
 impl<F: TxPacket> TxQueues<F> {
-    /// Port of the decisions in Linux's `codel_dequeue`. NARF keeps queue
-    /// timestamps in milliseconds; mac80211 sets 20 ms target, 100 ms
-    /// interval, and ECN enabled for TXQs.
+    /// Ask the configured bufferbloat policy about the head packet.
+    /// `Action::MarkOrDrop` resolves here because only the queue can
+    /// attempt the ECN mark on the owned frame.
     fn codel_action(&mut self, tid: u8, id: FlowId, now_ms: u64) -> CodelAction {
+        let policy = self.policy;
         let flow = self.flow_mut(tid, id);
-        let delay = match flow.queue.front() {
-            Some(head) => now_ms.saturating_sub(head.enqueue_ms),
-            None => {
-                flow.codel.dropping = false;
-                return CodelAction::Drop;
-            }
+        let Some(head) = flow.queue.front() else {
+            flow.codel.on_empty();
+            return CodelAction::Drop;
         };
-        let should_drop = if delay < CODEL_TARGET_MS || flow.backlog_bytes <= CODEL_MTU {
-            flow.codel.first_above_ms = None;
-            false
-        } else {
-            match flow.codel.first_above_ms {
-                None => {
-                    flow.codel.first_above_ms = Some(now_ms.saturating_add(CODEL_INTERVAL_MS));
-                    false
+        let sample = HeadSample {
+            now_ms,
+            enqueue_ms: head.enqueue_ms,
+            backlog_bytes: flow.backlog_bytes,
+        };
+        match policy.decide(&mut flow.codel, &sample) {
+            Action::Send => CodelAction::Send { ecn_marked: false },
+            Action::Drop => CodelAction::Drop,
+            Action::MarkOrDrop => {
+                let marked = flow
+                    .queue
+                    .front_mut()
+                    .is_some_and(|entry| entry.frame.mark_congestion());
+                if marked {
+                    CodelAction::Send { ecn_marked: true }
+                } else {
+                    CodelAction::Drop
                 }
-                // `codel_time_after`, rather than `after_eq`: the queue
-                // must remain above target for the whole interval.
-                Some(at) => now_ms > at,
             }
-        };
-
-        if flow.codel.dropping {
-            if !should_drop {
-                flow.codel.dropping = false;
-                return CodelAction::Send { ecn_marked: false };
-            }
-            if now_ms < flow.codel.drop_next_ms {
-                return CodelAction::Send { ecn_marked: false };
-            }
-            flow.codel.count = flow.codel.count.saturating_add(1);
-            flow.codel.drop_next_ms =
-                codel_control_law(flow.codel.drop_next_ms, CODEL_INTERVAL_MS, flow.codel.count);
-            let marked = flow
-                .queue
-                .front_mut()
-                .is_some_and(|entry| entry.frame.mark_congestion());
-            return if marked {
-                CodelAction::Send { ecn_marked: true }
-            } else {
-                CodelAction::Drop
-            };
-        }
-
-        if !should_drop {
-            return CodelAction::Send { ecn_marked: false };
-        }
-
-        // `codel_dequeue` starts (or quickly restarts) the control law at
-        // the first packet above target. Linux's reciprocal-square-root
-        // approximation and this exact integer square root choose the same
-        // monotonically increasing drop cadence.
-        let delta = flow.codel.count.saturating_sub(flow.codel.lastcount);
-        if delta <= 1
-            || now_ms.saturating_sub(flow.codel.drop_next_ms)
-                >= CODEL_INTERVAL_MS.saturating_mul(16)
-        {
-            flow.codel.count = 1;
-        } else {
-            flow.codel.count = delta;
-        }
-        flow.codel.lastcount = flow.codel.count;
-        flow.codel.dropping = true;
-        flow.codel.drop_next_ms = codel_control_law(now_ms, CODEL_INTERVAL_MS, flow.codel.count);
-        let marked = flow
-            .queue
-            .front_mut()
-            .is_some_and(|entry| entry.frame.mark_congestion());
-        if marked {
-            CodelAction::Send { ecn_marked: true }
-        } else {
-            CodelAction::Drop
         }
     }
-}
-
-fn codel_control_law(at_ms: u64, interval_ms: u64, count: u32) -> u64 {
-    at_ms.saturating_add(interval_ms / u64::from(integer_sqrt(count.max(1))))
-}
-
-fn integer_sqrt(n: u32) -> u32 {
-    let mut op = n;
-    let mut res = 0u32;
-    let mut one = 1u32 << 30;
-    while one > op {
-        one >>= 2;
-    }
-    while one != 0 {
-        let trial = res.saturating_add(one);
-        if op >= trial {
-            op = op.saturating_sub(trial);
-            res = res.saturating_add(one << 1);
-        }
-        res >>= 1;
-        one >>= 2;
-    }
-    res.max(1)
 }
