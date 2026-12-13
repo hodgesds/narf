@@ -51,6 +51,7 @@ members = [
     "crypto",
     "net",
     "net/queue",
+    "net/aqm",
     "wireless",
     "accel",
     "tpm",

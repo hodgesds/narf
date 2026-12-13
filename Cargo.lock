@@ -2955,6 +2955,7 @@ dependencies = [
  "narf-memory",
  "narf-module-rt",
  "narf-net",
+ "narf-net-aqm",
  "narf-net-queue",
  "narf-power",
  "narf-scheduler",
@@ -3755,6 +3756,10 @@ dependencies = [
  "narf-scheduler",
  "zeroize",
 ]
+
+[[package]]
+name = "narf-net-aqm"
+version = "7.0.0"
 
 [[package]]
 name = "narf-net-queue"
