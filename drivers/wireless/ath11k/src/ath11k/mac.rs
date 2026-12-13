@@ -11992,7 +11992,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         } else {
             Vec::new()
         };
-        let smps = if self.cfg.powersave && self.own.ht_cap_info & peer::wmi_ht::DYNAMIC_SMPS != 0 {
+        let smps = if self.powersave && self.own.ht_cap_info & peer::wmi_ht::DYNAMIC_SMPS != 0 {
             SmpsMode::Dynamic
         } else {
             SmpsMode::Off
@@ -12809,6 +12809,33 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
     }
 
+    /// `ieee80211_recalc_ps_vif` with `ieee80211_powersave_allowed`
+    /// false (deauthorized, disassociating, or power save turned off)
+    /// → `BSS_CHANGED_PS` -> `ath11k_mac_vif_setup_ps` sends
+    /// `WMI_STA_PS_MODE_DISABLED`. The vdev is only taken down, not
+    /// deleted, on disconnect, so without this the firmware keeps
+    /// the station in power save across the next association: the
+    /// AP buffers unicast (including EAPOL) for TIM/PS-Poll delivery
+    /// until `setup_ps` runs again after authorization.
+    pub(super) async fn disable_ps(&mut self) {
+        let Some(v) = self.vif.clone() else {
+            return;
+        };
+        if !v.ps {
+            return;
+        }
+        let c = sta_powersave_mode_cmd(v.vdev_id, sta_ps_mode::DISABLED);
+        if self
+            .cmd(c, step::STA_PS, 0x100, "sta ps mode")
+            .await
+            .is_ok()
+        {
+            if let Some(v) = self.vif.as_mut() {
+                v.ps = false;
+            }
+        }
+    }
+
     // ── Disconnect ─────────────────────────────────────────────────
 
     async fn send_deauth_frame(&mut self, bssid: [u8; 6], reason: u16) -> Result<(), MacError> {
@@ -12863,6 +12890,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         let vdev_id = v.vdev_id;
         let bssid = l.bss.bssid;
         self.twt_changed(false).await;
+        self.disable_ps().await;
         if tx_deauth && l.assoc {
             let _ = self.send_deauth_frame(bssid, reason).await;
         }

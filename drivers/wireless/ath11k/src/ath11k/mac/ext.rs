@@ -422,6 +422,9 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         } else if l.authorized {
             self.link.as_mut().unwrap().authorized = false;
             self.dp.set_authorized(addr, false);
+            // ieee80211_recalc_ps_vif: powersave is no longer allowed
+            // once the port is unauthorized.
+            self.disable_ps().await;
         }
         Ok(())
     }
@@ -436,17 +439,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         };
         if enabled && !v.ps {
             self.setup_ps().await;
-        } else if !enabled && v.ps {
-            let c = super::sta_powersave_mode_cmd(v.vdev_id, super::sta_ps_mode::DISABLED);
-            if self
-                .cmd(c, step::STA_PS, 0x100, "sta ps mode")
-                .await
-                .is_ok()
-            {
-                if let Some(v) = self.vif.as_mut() {
-                    v.ps = false;
-                }
-            }
+        } else if !enabled {
+            self.disable_ps().await;
         }
     }
 
