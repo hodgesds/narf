@@ -268,50 +268,29 @@ domain and cannot be moved by a module parameter.
 
 ### Release module set (v7.0.0 and later)
 
-The v7.0.0 release ships a loadable-module set of 18 drivers with real
-in-module datapaths, per architecture — wireless ath9k, ath10k, ath11k,
-iwlwifi, mt76, brcm, rtw, rtl; wired e1000, igc, aqc1xx, mlx4, realtek;
-NVMe; USB ftdi and usb-storage; platform thinkpad-led and audio-micmute.
-GPU drivers have no loadable form yet, and 22 registration-only crates
-are excluded — their `.ko` would register device IDs and then refuse
-every device.
+The x86_64 release stages 18 unsigned modules in the EFI initramfs. The
+image build ABI-stamps them for its kernel. It autoloads 16 via
+`modules_load=` before PCI probing.
 
-Once PR #3134 lands, the x86_64 release image is built from
-`configs/release.toml`: six of the 18 — wired e1000, igc, aqc1xx, mlx4,
-realtek, and NVMe — are `"m"` there, so they ship as modules only and
-are no longer built into the x86_64 kernel. Their `.ko` files are built
-by the release image build itself, ABI-stamped for the release kernel,
-staged into the initramfs, and autoloaded at boot. The other 12 have no
-config keys yet, so they stay built in and their `.ko` files keep coming
-from a standalone `build-module` step. The aarch64 release image is not
-config-driven — its UEFI image path cannot stage modules yet — so it
-keeps the all-built-in kernel and builds its `.ko` files in the standalone
-step: the same 18 plus `forcedeth`, `i40e`, `igb`, `ixgbe`
-(82599/X540), `rtl8139` and `vmxnet3`, which are valid `"m"` keys
-that `configs/release.toml` keeps built in on x86_64, so 24 in all.
+- `configs/release.toml` selects e1000, igc, aqc1xx and mlx4 as module-only drivers.
+- The image also stages and autoloads ath9k, ath10k, ath11k, iwlwifi, mt76,
+  brcm, rtw, rtl, ftdi, usb-storage, thinkpad-led and audio-micmute.
+- Realtek and NVMe are built in for RTL8127 and physical NVMe support,
+  including root mount. `packaging/release-modules.toml` stages their
+  narrower module builds with autoload disabled.
 
-On x86_64, the release EFI image carries the set in its initramfs and
-autoloads it at boot, so the drivers are live before PCI probing. That
-includes NVMe: mounting root from NVMe depends on the initramfs
-autoloading the nvme module before root mount. On aarch64, the release
-image carries no initramfs and autoloads nothing; load the modules from
-the installed package instead.
+The aarch64 release EFI image uses built-in drivers. Its packages and
+release assets ship the x86_64 module set plus forcedeth, i40e, igb,
+ixgbe, rtl8139 and vmxnet3, for a total of 24.
 
-Installed packages stage the set under `/usr/lib/narf/modules/<version>/`.
-The same per-architecture `.ko` files are published as flat files with
-the release assets, named `<stem>-<arch>.ko` (for example
-`narf_drivers_nvme-x86_64.ko`) because both arches build the same
-names. Load one by hand from the package directory with the
-syscalls above; the usual rules apply — per-symbol CRCs are checked
-before any module code runs, `depends=` must already be live, and the
-domain rules above still hold. The release set is unsigned and the
-release image is built to permit unsigned modules. The initramfs copies
-are ABI-stamped for the release kernel. Of the packaged and asset copies,
-the 6 config-driven ones are stamped too (they are copied from the image
-build); the 12 from the standalone step on x86_64 — and all 24 on
-aarch64 — are built without a `--kernel-abi` stamp, so whether the
-loader accepts those against the release kernel is first-tag
-verification.
+Packages install modules under `/usr/lib/narf/modules/<version>/`. Release
+assets use the name `<stem>-<arch>.ko`. On x86_64, packages and assets use
+the image build's ABI-stamped copies for the four module-only drivers and
+the optional Realtek and NVMe modules. The other 12 x86_64 modules and all
+24 aarch64 modules use standalone builds without a `--kernel-abi` stamp.
+When loading an optional module on a compatible kernel, per-symbol CRCs
+are checked, dependencies must already be live, and the domain rules above
+apply.
 
 Inspect live state through `/proc/modules`, `/sys/kernel/abi_hash`, and
 `/sys/module/<name>/` (including `refcnt`, `initstate`, dependency holders,

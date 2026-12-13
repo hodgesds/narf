@@ -80,46 +80,17 @@ copy has non-loadable symbol/debug sections stripped.
 
 ## Release kernel modules
 
-From v7.0.0, the release EFI image (x86_64) carries a loadable-module
-set in its initramfs and autoloads it at boot. The set is 18 drivers
-with real in-module datapaths: wireless ath9k, ath10k, ath11k, iwlwifi,
-mt76, brcm, rtw, rtl; wired e1000, igc, aqc1xx, mlx4, realtek; NVMe;
-USB ftdi and usb-storage; platform thinkpad-led and audio-micmute. GPU
-drivers have no loadable form yet.
+The x86_64 release EFI image stages 18 unsigned modules, stamped for the
+release kernel, and autoloads 16 before PCI probing. The release driver preset
+builds e1000, igc, aqc1xx and mlx4 as modules. It builds Realtek and NVMe into
+the kernel so the wider PCI ID tables cover the RTL8127 and physical NVMe
+controllers during boot. The release composition also stages their module
+artifacts with autoload disabled. See the
+[administrator guide](ADMINISTRATOR_GUIDE.md#release-module-set-v700-and-later)
+for the full module set and package layout.
 
-Once PR #3134 lands, the x86_64 release image is built from
-`configs/release.toml`: six of the 18 — wired e1000, igc, aqc1xx, mlx4,
-realtek, and NVMe — are `"m"` there, so they ship as modules only and
-are no longer built into the x86_64 kernel. Their `.ko` files are built
-by the image build itself, ABI-stamped for the release kernel, staged
-into the initramfs, and autoloaded via `modules_load=`. The other 12
-have no config keys yet, so they stay built in and their `.ko` files
-keep coming from a standalone `build-module` step. A `"m"` key in a
-`--config` file is the same mechanism for local/dev builds: it builds
-that driver's `.ko` in the same invocation, ABI-stamped for the kernel
-being built, and stages it for autoload. See the
-[administrator guide](ADMINISTRATOR_GUIDE.md#m-build-a-driver-as-a-loadable-module).
-
-The modules are unsigned — the release image is built with
-`--allow-unsigned-modules` — and the initramfs copies are ABI-stamped
-for the release kernel. The embedded command line gains a
-`modules_load=` list, so the drivers load before PCI probing; mounting
-root from NVMe depends on the nvme module autoloading before root
-mount. aarch64 release images carry no initramfs and autoload no
-modules; the aarch64 release image is not config-driven, so its kernel
-stays all built in and the aarch64 set (those 18 plus forcedeth,
-i40e, igb, ixgbe, rtl8139 and vmxnet3) ships in the packages and
-the release assets only.
-
-The same `.ko` files are published as flat per-architecture files with
-the release assets (named `<stem>-<arch>.ko`, for example
-`narf_drivers_nvme-x86_64.ko`), and installed packages stage them under
-`/usr/lib/narf/modules/<version>/`. Of those packaged and asset copies,
-the 6 config-driven ones are ABI-stamped (copied from the image build);
-the 12 from the standalone step on x86_64 — and all 24 on aarch64 — are
-built without a `--kernel-abi` stamp, so whether the loader accepts
-those against the release kernel is first-tag verification, not yet
-proven.
+The aarch64 release kernel uses built-in drivers. Its 24 modules ship in
+installed packages and as release assets.
 
 ## Boot configuration and firmware
 

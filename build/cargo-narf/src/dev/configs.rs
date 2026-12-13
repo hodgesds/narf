@@ -1038,33 +1038,10 @@ mod tests {
 
     // ── The release config (`configs/release.toml`, design §5.6.1) ──
     //
-    // How the release split is covered by the M3 smokes
-    // (`frame/src/census.rs`, subsystem `frame/census`): a boot built
-    // with `--config release` runs
-    // `smoke_config_module_drivers_not_built_in` — the 6 `"m"` drivers
-    // appear in `modules_load=` and must be absent from the census
-    // snapshot (built-in exclusion, including the group-granular
-    // case) — and `smoke_staged_module_set_equals_loaded` — the
-    // staged set (the 6, from `modules_load=`) must equal the loaded
-    // set exactly, no missing, no extra. Both smokes key off
-    // `modules_load=` only and never read the recorded baseline, so
-    // they evaluate despite its known-stale state; the baseline is
-    // NOT hand-patched here.
-    //
-    // CI GAP (no job invented here): no CI job runs either smoke —
-    // or any boot-smoke — with `--config release`. `ci.yml` contains
-    // no `--config` at all, and no other workflow passes one except
-    // release.yml's own efi-image build, which boots nothing and runs
-    // no kernel-test smokes. What would need to exist: a new step in
-    // ci.yml's `kernel-test` job (x86_64), on the secondary-shard
-    // pattern (`--kernel-tests-only` + `--subsystem`), running
-    // `cargo narf test test --arch=x86_64 --config release
-    // --subsystem frame/census --kernel-tests-only` (`TestArgs`
-    // flattens `BuildArgs`, which carries `--config`, so the
-    // invocation is valid — it simply does not exist yet). Until then
-    // the release split is host-tested only, and the
-    // nvme-autoload-before-root-mount path (§8.1 D1 flag) is first
-    // exercised by the first tag run.
+    // frame/census smokes use modules_load= to check that autoloaded
+    // config drivers have no built-in initcall and all autoloaded modules
+    // are loaded. Staged modules with autoload disabled are outside that
+    // list, which lets the release image ship their built-in drivers.
 
     /// The 12 keyless crates of the release `.ko` set as
     /// `--module-crate` manifest paths (release.yml's x86_64
@@ -1118,34 +1095,21 @@ mod tests {
     }
 
     #[test]
-    fn release_preset_resolves_to_six_modules() {
+    fn release_preset_keeps_realtek_and_nvme_built_in() {
         // The shipped file itself, never a hardcoded copy: this
         // fails if `configs/release.toml` drifts.
         let root = workspace_root();
         let path = root.join("configs/release.toml");
         let config = load_file(&path).expect("configs/release.toml parses");
-        // Exactly 6 of the 12 valid `"m"` keys are `"m"` (`forcedeth`,
-        // `i40e`, `igb`, `ixgbe`, `rtl8139` and `vmxnet3` stay `"y"`);
-        // every other key is `"y"`; nothing is `"n"`. `parse` fills
-        // unspecified keys from `all_yes`, so the maps are complete
-        // — the length checks pin that no key is missing from the
-        // file's effective set.
         assert_eq!(config.net.len(), NET_KEYS.len(), "net keys complete");
         assert_eq!(
             config.storage.len(),
             STORAGE_KEYS.len(),
             "storage keys complete"
         );
-        let module_keys: [(&str, &str); 6] = [
-            ("net", "aqc1xx"),
-            ("net", "e1000"),
-            ("net", "igc"),
-            ("net", "mlx4"),
-            ("net", "realtek"),
-            ("storage", "nvme"),
-        ];
+        let module_keys = ["aqc1xx", "e1000", "igc", "mlx4"];
         for (key, selection) in &config.net {
-            let expected = if module_keys.contains(&("net", *key)) {
+            let expected = if module_keys.contains(key) {
                 Selection::Module
             } else {
                 Selection::Yes
@@ -1153,27 +1117,13 @@ mod tests {
             assert_eq!(*selection, expected, "net key {key:?} selection");
         }
         for (key, selection) in &config.storage {
-            let expected = if module_keys.contains(&("storage", *key)) {
-                Selection::Module
-            } else {
-                Selection::Yes
-            };
-            assert_eq!(*selection, expected, "storage key {key:?} selection");
+            assert_eq!(*selection, Selection::Yes, "storage key {key:?} selection");
         }
-        assert!(
-            !config
-                .net
-                .values()
-                .chain(config.storage.values())
-                .any(|s| *s == Selection::No),
-            "release.toml has no \"n\" key"
-        );
 
         let resolved = resolve("release", &root).expect("configs/release.toml resolves");
         assert_eq!(resolved.source, path);
         assert!(resolved.no_default_features);
-        // The 6, in the translator's stable order (net alphabetical,
-        // then storage).
+        // The module list is in the translator's stable order.
         assert_eq!(
             resolved.modules,
             vec![
@@ -1197,34 +1147,50 @@ mod tests {
                     key: "mlx4",
                     package: "narf-drivers-net-mlx4",
                 },
-                ModuleSelection {
-                    group: "net",
-                    key: "realtek",
-                    package: "narf-drivers-net-realtek",
-                },
-                ModuleSelection {
-                    group: "storage",
-                    key: "nvme",
-                    package: "narf-drivers-nvme",
-                },
             ]
         );
-        // The built-in feature set is exactly `all` minus the 6:
-        // no facade feature for an `"m"` driver, no `drivers-nvme`,
-        // everything else still built in (both group gates stay on).
         let removed = [
             "narf-drivers-net/aqc1xx",
             "narf-drivers-net/e1000",
             "narf-drivers-net/igc",
             "narf-drivers-net/mlx4",
-            "narf-drivers-net/realtek",
-            "drivers-nvme",
         ];
         let expected: Vec<String> = all_features()
             .into_iter()
             .filter(|f| !removed.contains(&f.as_str()))
             .collect();
         assert_eq!(resolved.features, expected);
+    }
+
+    #[test]
+    fn release_composition_stages_realtek_and_nvme_without_autoloading_them() {
+        use crate::dev::{composition, config_module_crates};
+
+        let root = workspace_root();
+        let manifest = root.join("packaging/release-modules.toml");
+        let config_modules = config_module_crates(Some("release"), "narf-frame", &root)
+            .expect("resolve release driver modules");
+        let plan = composition::load(&root, Some(&manifest), &[], &config_modules, true)
+            .expect("load release module composition");
+
+        let optional_modules: Vec<_> = plan
+            .modules()
+            .filter(|component| !component.autoload)
+            .map(|component| component.package.as_str())
+            .collect();
+        assert_eq!(
+            optional_modules,
+            ["narf-drivers-net-realtek", "narf-drivers-nvme"]
+        );
+        assert_eq!(
+            composition::boot_arguments(&plan),
+            [concat!(
+                "modules_load=lib/modules/narf_drivers_net_aqc1xx.ko,",
+                "lib/modules/narf_drivers_net_e1000.ko,",
+                "lib/modules/narf_drivers_net_igc.ko,",
+                "lib/modules/narf_drivers_net_mlx4.ko"
+            )]
+        );
     }
 
     /// The `run:` body of the release.yml step named `name` (kernel
@@ -1266,22 +1232,9 @@ mod tests {
 
     #[test]
     fn release_yml_module_crate_lists_match_keyless_set() {
-        // No tree-supported mechanism exists for asserting on a
-        // workflow file — no host test reads one (a code search for
-        // `release.yml` over `*.rs` is empty; `affected.rs` only
-        // names `.github/workflows/ci.yml` as a change-detection
-        // path string). This follows the established file-reading
-        // precedent in this same test module instead
-        // (`all_matches_default_build` reads `frame/Cargo.toml`,
-        // the preset tests read the shipped `configs/*.toml`):
-        // parse the shipped release.yml and pin its lists.
         let root = workspace_root();
         let text = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
             .expect("read .github/workflows/release.yml");
-        // The 12 valid-`"m"` crates, from the translator's own
-        // authority (`MODULE_CRATES`) — never a second hardcoded
-        // list. `release.toml` selects 6 of them (`forcedeth`, `i40e`,
-        // `igb`, `ixgbe`, `rtl8139` and `vmxnet3` stay `"y"`).
         let module_packages: Vec<&str> = MODULE_CRATES
             .iter()
             .map(|(_, _, package)| *package)
@@ -1291,13 +1244,16 @@ mod tests {
             .map(|(group, key, _)| module_crate_manifest(group, key))
             .collect();
 
-        // x86_64 efi-image: `--config release` supplies its 6, so
-        // the explicit `--module-crate` list holds exactly the 12
-        // keyless crates and none of the 12 valid-`"m"` crates.
+        // Release config and composition supply the six wired and storage
+        // modules. The explicit list supplies the 12 keyless crates.
         let efi = release_yml_step(&text, "Build native EFI image (x86_64)");
         assert!(
             efi.contains("--config release"),
             "x86_64 efi-image must pass --config release"
+        );
+        assert!(
+            efi.contains("--composition packaging/release-modules.toml"),
+            "x86_64 efi-image must stage the optional Realtek and NVMe modules"
         );
         let efi_list = release_yml_list_items(efi);
         assert_eq!(

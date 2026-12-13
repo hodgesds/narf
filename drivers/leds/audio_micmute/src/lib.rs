@@ -33,7 +33,7 @@ narf_driver! {
         license: "GPL-2.0-or-later",
         author: "narf",
         description: "audio-micmute LED trigger (loadable module only)",
-        target_domain: "leds",
+        target_domain: "input",
         required_caps: "PlatformDriver:Write",
     },
     register: do_register,
