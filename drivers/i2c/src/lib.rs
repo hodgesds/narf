@@ -30,6 +30,7 @@ extern crate alloc;
 pub mod acpi;
 pub mod adapter_parent;
 pub mod amd_fch;
+pub mod bcm2835;
 pub mod client;
 pub mod dw;
 pub mod dw_speed;
@@ -261,6 +262,19 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Subsys, "i801-smbus", || {
         i801::register_pci_driver();
         InitResult::Ok
+    });
+    // BCM2835 BSC I2C (#3572): claim the compatible at Subsys;
+    // the Device walk binds enabled DT nodes.
+    narf_init::register(Stage::Subsys, "bcm2835-i2c-dt", || {
+        bcm2835::register_dt_driver();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Device, "bcm2835-i2c", || {
+        if narf_bus::probe_all_dt() == 0 {
+            InitResult::NotPresent
+        } else {
+            InitResult::Ok
+        }
     });
     narf_init::register(Stage::Subsys, "piix4-smbus", || {
         piix4::register_pci_driver();

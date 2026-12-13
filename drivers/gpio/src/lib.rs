@@ -27,6 +27,7 @@
 extern crate alloc;
 
 pub mod amd_fch;
+pub mod bcm2835;
 pub mod intel_pch;
 pub mod registry;
 
@@ -152,6 +153,19 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Device, "amd-fch-gpio", || {
         let n = amd_fch::probe_all();
         if n == 0 {
+            InitResult::NotPresent
+        } else {
+            InitResult::Ok
+        }
+    });
+    // BCM2711/BCM2835 GPIO+pinctrl (#3572): claim the compatible
+    // at Subsys; the Device walk binds enabled DT nodes.
+    narf_init::register(Stage::Subsys, "bcm2835-gpio-dt", || {
+        bcm2835::register_dt_driver();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Device, "bcm2835-gpio", || {
+        if narf_bus::probe_all_dt() == 0 {
             InitResult::NotPresent
         } else {
             InitResult::Ok
