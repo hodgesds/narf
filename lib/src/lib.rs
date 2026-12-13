@@ -25,6 +25,7 @@ pub mod context;
 pub mod cpumask;
 pub mod cputime;
 pub mod crc32;
+pub mod crc32c;
 pub mod deferred_wake;
 pub mod directmap;
 pub mod errno;

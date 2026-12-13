@@ -12,9 +12,6 @@
 
 use super::superblock::Superblock;
 
-/// Reversed Castagnoli polynomial used by CRC32C in reflected form.
-const CRC32C_POLY: u32 = 0x82f6_3b78;
-
 /// Offset of `s_checksum` in the 1024-byte ext4 superblock.
 const SUPERBLOCK_CHECKSUM_OFFSET: usize = 0x3fc;
 
@@ -30,23 +27,14 @@ const INODE_EXTRA_ISIZE_OFFSET: usize = 0x80;
 /// `bg_checksum` in an ext4 group descriptor.
 const GROUP_DESC_CHECKSUM_OFFSET: usize = 0x1e;
 
-/// CRC32C update with the same seed-chaining convention ext4 uses.
+/// CRC32C update with the same seed-chaining convention ext4 uses,
+/// via `narf_lib::crc32c` (hardware-dispatched, portable fallback).
 ///
 /// Callers supply the running state directly: a UUID-derived seed is
 /// `crc32c(!0, uuid)`, while a `csum_seed` filesystem supplies the stored
 /// `s_checksum_seed` value.  There is deliberately no final xor.
-pub fn crc32c(mut state: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
-        state ^= byte as u32;
-        for _ in 0..8 {
-            state = if state & 1 != 0 {
-                (state >> 1) ^ CRC32C_POLY
-            } else {
-                state >> 1
-            };
-        }
-    }
-    state
+pub fn crc32c(state: u32, bytes: &[u8]) -> u32 {
+    narf_lib::crc32c::crc32c(state, bytes)
 }
 
 /// Seed to use for ext4 metadata checksums on `sb`.

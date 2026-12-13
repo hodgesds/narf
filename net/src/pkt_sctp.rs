@@ -217,16 +217,10 @@ pub fn build_data_value(
 /// CRC-32C (Castagnoli) — polynomial 0x1EDC6F41 reversed = 0x82F63B78.
 /// This is the Castagnoli variant used by SCTP and iSCSI; the running
 /// computation is reflected and the output is XORed with 0xFFFFFFFF.
+/// Delegates to `narf_lib::crc32c` (hardware-dispatched, portable
+/// fallback); this wrapper is the standard-form (`!crc32c(!0, ..)`) view.
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for byte in bytes {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-        }
-    }
-    crc ^ 0xFFFF_FFFF
+    !narf_lib::crc32c::crc32c(!0, bytes)
 }
 
 /// Compute the SCTP common-header checksum over the entire packet

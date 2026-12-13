@@ -544,6 +544,24 @@ Polynomial 0x04C11DB7, MSB first, no reflection and no final inversion;
 the caller seeds it (`!0` for CRC-32/MPEG-2). Table driven (one 1 KiB
 `const` table).
 
+CRC-32C (Castagnoli, polynomial 0x1EDC6F41 reflected 0x82F63B78) lives
+alongside it in `crc32c`:
+
+```rust
+pub fn crc32c(seed: u32, data: &[u8]) -> u32;           // lib/crc32c.c crc32c
+pub fn crc32c_portable(seed: u32, data: &[u8]) -> u32;  // slicing-by-8 fallback
+```
+
+Raw running update, no pre/post inversion (standard form is
+`!crc32c(!0, data)`, check value 0xE306_9283 for `"123456789"`).
+`crc32c` dispatches on a probed-once capability check — x86 SSE4.2
+`crc32` (CPUID.01H:ECX bit 20) or aarch64 FEAT_CRC32 `crc32c*`
+(`ID_AA64ISAR0_EL1` bits 19:16) — to the CPU instruction, falling back
+to `crc32c_portable`. Both instructions are GP-register-only, so no
+SIMD guard (`crypto::simd::section`) is needed and any kernel context
+may call it. This is the tree's one CRC32C; btrfs, ext4 metadata
+checksums and SCTP delegate to it.
+
 ### 3.15 CPU masks and CPU ids
 
 Linux `NR_CPUS` / `struct cpumask` / `nr_cpu_ids` (include/linux/cpumask.h).
