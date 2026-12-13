@@ -1777,7 +1777,10 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                 deps,
                 ticket,
             };
-            if self.queues[id].push(job) {
+            let spawn = self.queues[id].try_push(job).inspect_err(|_| {
+                self.jobs.lock().discard_reservation(ticket);
+            })?;
+            if spawn {
                 let Some(this) = CURRENT.lock().as_ref().and_then(alloc::sync::Weak::upgrade)
                 else {
                     self.jobs.lock().fail_queued(ticket, FsError::NoDevice);

@@ -2324,7 +2324,13 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                     pair,
                     tickets,
                 };
-                if self.gang_queue.push(job) {
+                let spawn = self.gang_queue.try_push(job).inspect_err(|_| {
+                    let mut watches = self.watch.lock();
+                    for (ring, ticket) in tickets.iter().enumerate() {
+                        watches[ring].unreserve(*ticket as u32);
+                    }
+                })?;
+                if spawn {
                     let Some(this) = SUBMITTER
                         .lock()
                         .clone()
@@ -2367,7 +2373,10 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 deps,
                 ticket,
             };
-            if self.queues[ring as usize].push(job) {
+            let spawn = self.queues[ring as usize].try_push(job).inspect_err(|_| {
+                self.watch.lock()[ring as usize].unreserve(ticket as u32);
+            })?;
+            if spawn {
                 let Some(this) = SUBMITTER
                     .lock()
                     .clone()

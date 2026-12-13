@@ -807,6 +807,13 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
         self.pending.remove(&ticket);
     }
 
+    /// The software queue rejected the job before its ticket escaped.
+    pub fn discard_reservation(&mut self, ticket: u64) {
+        let job = self.pending.remove(&ticket).expect("reserved ticket");
+        debug_assert!(job.hw.is_none());
+        self.rings[ring_id(ticket)].live -= 1;
+    }
+
     pub fn has_pending(&self, id: usize) -> bool {
         self.rings.get(id).is_some_and(|ring| ring.live != 0)
     }

@@ -684,17 +684,17 @@ impl core::fmt::Debug for QueuedJob {
 /// A ring's scheduler queue (Linux `drm_sched` in miniature): jobs wait
 /// here for their dependencies and their ring's throttle instead of in the
 /// ioctl, so the submitting CPU overlaps the GPU instead of serializing
-/// behind it once per frame. One drainer serves a queue; [`push`](Self::push)
+/// behind it once per frame. One drainer serves a queue; [`try_push`](Self::try_push)
 /// says whether the caller must spawn it, and the drainer stands down
 /// through [`stand_down`](Self::stand_down) only when the queue is
 /// provably empty, so a job enqueued between the last pop and the stand-down
 /// is never left without a drainer.
 #[derive(Debug)]
-pub(crate) struct SubmitQueue {
-    jobs: IrqSafeSpinLock<alloc::collections::VecDeque<QueuedJob>>,
+pub(crate) struct SubmitQueue<T = QueuedJob> {
+    jobs: IrqSafeSpinLock<alloc::collections::VecDeque<T>>,
     draining: core::sync::atomic::AtomicBool,
 }
-impl SubmitQueue {
+impl<T> SubmitQueue<T> {
     pub(crate) const fn new() -> Self {
         Self {
             jobs: IrqSafeSpinLock::new(alloc::collections::VecDeque::new()),
@@ -703,22 +703,25 @@ impl SubmitQueue {
     }
     /// Push `job` on the ring's FIFO; true when no drainer is serving the
     /// queue and the caller must spawn one.
-    pub(crate) fn push(&self, job: QueuedJob) -> bool {
+    pub(crate) fn try_push(&self, job: T) -> Result<bool, FsError> {
         let mut jobs = self.jobs.lock();
+        // A canceled drainer can put its one popped job back while newer
+        // submissions fill the queue. Keep its return slot allocation-free.
+        jobs.try_reserve(2).map_err(|_| FsError::OutOfMemory)?;
         jobs.push_back(job);
-        !self
+        Ok(!self
             .draining
-            .swap(true, core::sync::atomic::Ordering::AcqRel)
+            .swap(true, core::sync::atomic::Ordering::AcqRel))
     }
     /// Pop the head job, if any.
-    pub(crate) fn pop(&self) -> Option<QueuedJob> {
+    pub(crate) fn pop(&self) -> Option<T> {
         self.jobs.lock().pop_front()
     }
     /// Push `job` back to the head of the ring's FIFO, ahead of jobs
     /// queued after it. Only [`RequeueOnDrop`] uses this: a job the
     /// drainer popped but did not serve keeps its place in submission
     /// order.
-    pub(crate) fn push_front(&self, job: QueuedJob) {
+    pub(crate) fn push_front(&self, job: T) {
         self.jobs.lock().push_front(job);
     }
     /// Stand the drainer down; true only when the queue is empty under the
@@ -745,19 +748,19 @@ impl SubmitQueue {
 /// The `draining` flag is untouched: only the queue owner may clear it
 /// (via `stand_down`), and a duplicate drainer would break per-ring FIFO
 /// order.
-pub(crate) struct RequeueOnDrop<'a> {
-    queue: &'a SubmitQueue,
-    job: Option<QueuedJob>,
+pub(crate) struct RequeueOnDrop<'a, T> {
+    queue: &'a SubmitQueue<T>,
+    job: Option<T>,
 }
-impl<'a> RequeueOnDrop<'a> {
-    pub(crate) fn new(queue: &'a SubmitQueue, job: QueuedJob) -> Self {
+impl<'a, T> RequeueOnDrop<'a, T> {
+    pub(crate) fn new(queue: &'a SubmitQueue<T>, job: T) -> Self {
         Self {
             queue,
             job: Some(job),
         }
     }
     /// The job this guard holds, while the drainer serves it.
-    pub(crate) fn job(&self) -> &QueuedJob {
+    pub(crate) fn job(&self) -> &T {
         self.job
             .as_ref()
             .expect("a live guard always holds its job")
@@ -767,13 +770,37 @@ impl<'a> RequeueOnDrop<'a> {
         self.job.take();
     }
 }
-impl Drop for RequeueOnDrop<'_> {
+impl<T> Drop for RequeueOnDrop<'_, T> {
     fn drop(&mut self) {
         if let Some(job) = self.job.take() {
             self.queue.push_front(job);
         }
     }
 }
+
+#[cfg(feature = "kernel-test")]
+fn amdgpu_submit_queue_requeues_after_producers_fill_it() -> narf_kernel_test::TestResult {
+    let q = SubmitQueue::new();
+    assert_eq!(q.try_push(0), Ok(true));
+    let guard = RequeueOnDrop::new(&q, q.pop().unwrap());
+    for i in 1..256 {
+        assert_eq!(q.try_push(i), Ok(false));
+    }
+    let capacity = q.jobs.lock().capacity();
+    drop(guard);
+    assert_eq!(q.jobs.lock().capacity(), capacity);
+    for i in 0..256 {
+        assert_eq!(q.pop(), Some(i));
+    }
+    assert!(q.stand_down());
+    assert_eq!(q.try_push(256), Ok(true));
+    narf_kernel_test::TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "drivers/gpu/amdgpu_cs",
+    amdgpu_submit_queue_requeues_after_producers_fill_it
+);
 
 /// Bound on waiting for a queued job's scheduler-side dependencies before
 /// failing it with `TimedOut`. The ioctl's other waits cap at 5 s, and an

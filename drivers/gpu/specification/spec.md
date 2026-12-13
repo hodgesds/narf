@@ -14497,6 +14497,10 @@ On RDNA2, ring-space and VMID waits recheck writeback on a 1 ms timer
 fallback while keeping their overall deadlines. GFX11 uses its own poll
 interval. The shared software FIFO imposes no hardware queue depth. Each
 backend enforces its engine's ring capacity and in-flight resource limits.
+Single-ring jobs and Navi48 gangs use the same growable FIFO. An enqueue
+allocation failure releases the unexposed reservations and returns
+`OutOfMemory`. Each FIFO leaves room for its drainer to return a popped
+job to the front even when other producers have filled the queue.
 
 On Navi48, the per-ring watch indexes reservations, replay descriptors
 and persistent errors by ticket. Published tickets stay in scheduler

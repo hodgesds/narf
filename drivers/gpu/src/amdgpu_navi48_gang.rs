@@ -77,79 +77,8 @@ impl core::fmt::Debug for QueuedGang {
     }
 }
 
-/// The gang FIFO (Linux's scheduler queue for a gang entity): one
-/// drainer serves it in order, so gangs emit in reservation order on
-/// both rings. Mirrors `amdgpu_cs::SubmitQueue`'s drainer protocol.
-#[derive(Debug)]
-pub(super) struct GangQueue {
-    jobs: narf_lib::sync::IrqSafeSpinLock<alloc::collections::VecDeque<QueuedGang>>,
-    draining: core::sync::atomic::AtomicBool,
-}
-impl GangQueue {
-    pub(super) const fn new() -> Self {
-        Self {
-            jobs: narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::VecDeque::new()),
-            draining: core::sync::atomic::AtomicBool::new(false),
-        }
-    }
-    /// Push `job`; true when no drainer is serving and the caller must
-    /// spawn one.
-    pub(super) fn push(&self, job: QueuedGang) -> bool {
-        let mut jobs = self.jobs.lock();
-        jobs.push_back(job);
-        !self
-            .draining
-            .swap(true, core::sync::atomic::Ordering::AcqRel)
-    }
-    pub(super) fn pop(&self) -> Option<QueuedGang> {
-        self.jobs.lock().pop_front()
-    }
-    fn push_front(&self, job: QueuedGang) {
-        self.jobs.lock().push_front(job);
-    }
-    /// Stand the drainer down; true only when provably empty.
-    pub(super) fn stand_down(&self) -> bool {
-        let jobs = self.jobs.lock();
-        if jobs.is_empty() {
-            self.draining
-                .store(false, core::sync::atomic::Ordering::Release);
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// A popped gang the drainer owns: dropping the drainer future before
-/// emission puts the gang back at the head instead of losing it (and
-/// stranding its reserved tickets). Disarm once emitted or failed.
-pub(super) struct RequeueGangOnDrop<'a> {
-    queue: &'a GangQueue,
-    job: Option<QueuedGang>,
-}
-impl<'a> RequeueGangOnDrop<'a> {
-    pub(super) fn new(queue: &'a GangQueue, job: QueuedGang) -> Self {
-        Self {
-            queue,
-            job: Some(job),
-        }
-    }
-    pub(super) fn job(&self) -> &QueuedGang {
-        self.job
-            .as_ref()
-            .expect("a live guard always holds its gang")
-    }
-    pub(super) fn disarm(mut self) {
-        self.job.take();
-    }
-}
-impl Drop for RequeueGangOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(job) = self.job.take() {
-            self.queue.push_front(job);
-        }
-    }
-}
+/// A dedicated FIFO lets a single drainer acquire both gang engines.
+pub(super) type GangQueue = crate::amdgpu_cs::SubmitQueue<QueuedGang>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Gang {
@@ -262,7 +191,7 @@ impl Submitter {
                 }
                 continue;
             };
-            let guard = RequeueGangOnDrop::new(&self.gang_queue, popped);
+            let guard = crate::amdgpu_cs::RequeueOnDrop::new(&self.gang_queue, popped);
             let job = guard.job();
             let tickets = job.tickets;
             let failed = if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {

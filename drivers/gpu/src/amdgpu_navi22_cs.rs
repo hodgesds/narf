@@ -854,7 +854,10 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 deps,
                 ticket,
             };
-            if self.queues[id].push(job) {
+            let spawn = self.queues[id].try_push(job).inspect_err(|_| {
+                self.jobs.lock().discard_reservation(ticket);
+            })?;
+            if spawn {
                 let Some(this) = CURRENT.lock().as_ref().and_then(Weak::upgrade) else {
                     self.jobs.lock().fail_queued(ticket, FsError::NoDevice);
                     return Err(FsError::NoDevice);
