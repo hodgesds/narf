@@ -393,6 +393,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         journal: &mut Journal,
         blocks: &[(u64, Arc<[u8]>)],
     ) -> Result<(), FsError> {
+        // Serialize against `sb_update`'s direct FUA superblock write
+        // (which takes `allocation_lock`): without this, an `fs_error`
+        // record could read the pre-checkpoint superblock and write
+        // it back over the checkpoint with stale free counts, or be
+        // overwritten by the checkpoint and lost. Lock order is the
+        // operations' own: `inode_update_lock` (held by the caller),
+        // then `allocation_lock`.
+        let _allocation = self.allocation_lock.lock().await;
         let jerr = |e: JournalError| match e {
             JournalError::NoMemory => FsError::OutOfMemory,
             JournalError::Corrupted => FsError::Corrupted,
