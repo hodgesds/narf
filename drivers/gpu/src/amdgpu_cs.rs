@@ -89,6 +89,7 @@ use core::future::Future;
 use core::pin::Pin;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use narf_filesystem::dma_buf::{DmaResvFence, DmaResvSnapshot, DmaResvUsage};
 use narf_filesystem::FsError;
 
 use crate::amdgpu_uapi as uapi;
@@ -175,6 +176,12 @@ pub struct SyncobjPoint {
     pub handle: u32,
     pub flags: u32,
     pub point: u64,
+}
+
+impl Submission {
+    pub(crate) fn aligned_user_fence(&self) -> Option<u64> {
+        self.user_fence_addr.filter(|&address| address % 8 == 0)
+    }
 }
 
 /// `drm_amdgpu_cs_chunk_dep`: a submission named by its context, ring and
@@ -544,8 +551,8 @@ pub trait Submitter: Send + Sync {
     /// return its ticket at once — without waiting for the dependencies
     /// or the ring — as the fence handle `AMDGPU_CS` hands back. The job
     /// is emitted once its dependencies signal and its ring's throttle
-    /// allows; the engine runs one drainer per ring, in queue order, so a
-    /// job never overtakes an earlier job of its ring.
+    /// allows. One worker selects ready context heads on its ring. Jobs
+    /// from the same context share FIFO order on overlapping rings.
     ///
     /// The job reports a hang or its cancellation to `health`, its
     /// context's.
@@ -566,6 +573,11 @@ pub trait Submitter: Send + Sync {
     /// owner (job fences in syncobjs ask this). Memory the job may reach is
     /// released by [`retire`] alone, on true completion.
     fn signalled(&self, ticket: u64) -> bool;
+    /// Whether the job reached hardware or terminated before emission.
+    /// Synchronous submitters have already emitted when they return.
+    fn scheduled(&self, _ticket: u64) -> bool {
+        true
+    }
     /// Whether hardware completion (or an owned reset receipt) permits
     /// memory/PTE retirement. An API error signal alone is insufficient.
     /// Backends which acknowledge failed jobs before hardware stops must
@@ -600,36 +612,10 @@ pub trait Submitter: Send + Sync {
         seq: u64,
         deadline_ns: u64,
     ) -> Pin<Box<dyn Future<Output = Result<bool, FsError>> + Send + '_>>;
-    /// Whether the ring wrote the user fence for job `ticket` itself, so
-    /// `dispatch_async` must not also defer a CPU write on retire. The
-    /// default (`false`) keeps the CPU fallback: submitters that emit the
-    /// ring write override this and record the ticket at emit time.
-    fn user_fence_written(&self, _ticket: u64) -> bool {
+    /// Hardware writeback eligibility for an accepted submission. The ioctl
+    /// can choose its fallback before the worker writes a single packet.
+    fn writes_user_fence(&self, _submission: &Submission) -> bool {
         false
-    }
-}
-
-/// Tickets whose user fence the ring wrote at emit time, so the CPU
-/// fallback in `dispatch_async` stays off. Bounded like the failed-job
-/// ledger: the oldest entries go first, and a ticket is only ever asked
-/// about right after its own submit.
-#[derive(Debug)]
-pub(crate) struct WrittenUserFences(IrqSafeSpinLock<Vec<u64>>);
-/// How many ring-written user-fence tickets are remembered.
-const WRITTEN_KEPT: usize = 64; // linux: n/a (NARF bound)
-impl WrittenUserFences {
-    pub(crate) fn new() -> Self {
-        Self(IrqSafeSpinLock::new(Vec::new()))
-    }
-    pub(crate) fn note(&self, ticket: u64) {
-        let mut written = self.0.lock();
-        if written.len() == WRITTEN_KEPT {
-            written.remove(0);
-        }
-        written.push(ticket);
-    }
-    pub(crate) fn written(&self, ticket: u64) -> bool {
-        self.0.lock().contains(&ticket)
     }
 }
 
@@ -664,6 +650,7 @@ pub(crate) fn submitter(card: u32) -> Option<Arc<dyn Submitter>> {
 /// its context's health, its scheduler-side dependencies, and the ticket
 /// `AMDGPU_CS` already handed back for it.
 pub(crate) struct QueuedJob {
+    pub order: Option<LaneOrder>,
     pub vm: VmState,
     pub submission: Submission,
     pub health: Arc<crate::amdgpu_ctx::Health>,
@@ -681,173 +668,40 @@ impl core::fmt::Debug for QueuedJob {
     }
 }
 
-/// A ring's scheduler queue (Linux `drm_sched` in miniature): jobs wait
-/// here for their dependencies and their ring's throttle instead of in the
-/// ioctl, so the submitting CPU overlaps the GPU instead of serializing
-/// behind it once per frame. One drainer serves a queue; [`try_push`](Self::try_push)
-/// says whether the caller must spawn it, and the drainer stands down
-/// through [`stand_down`](Self::stand_down) only when the queue is
-/// provably empty, so a job enqueued between the last pop and the stand-down
-/// is never left without a drainer.
-#[derive(Debug)]
-pub(crate) struct SubmitQueue<T = QueuedJob> {
-    jobs: IrqSafeSpinLock<alloc::collections::VecDeque<T>>,
-    draining: core::sync::atomic::AtomicBool,
-}
-impl<T> SubmitQueue<T> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            jobs: IrqSafeSpinLock::new(alloc::collections::VecDeque::new()),
-            draining: core::sync::atomic::AtomicBool::new(false),
-        }
-    }
-    /// Push `job` on the ring's FIFO; true when no drainer is serving the
-    /// queue and the caller must spawn one.
-    pub(crate) fn try_push(&self, job: T) -> Result<bool, FsError> {
-        let mut jobs = self.jobs.lock();
-        // A canceled drainer can put its one popped job back while newer
-        // submissions fill the queue. Keep its return slot allocation-free.
-        jobs.try_reserve(2).map_err(|_| FsError::OutOfMemory)?;
-        jobs.push_back(job);
-        Ok(!self
-            .draining
-            .swap(true, core::sync::atomic::Ordering::AcqRel))
-    }
-    /// Pop the head job, if any.
-    pub(crate) fn pop(&self) -> Option<T> {
-        self.jobs.lock().pop_front()
-    }
-    /// Push `job` back to the head of the ring's FIFO, ahead of jobs
-    /// queued after it. Only [`RequeueOnDrop`] uses this: a job the
-    /// drainer popped but did not serve keeps its place in submission
-    /// order.
-    pub(crate) fn push_front(&self, job: T) {
-        self.jobs.lock().push_front(job);
-    }
-    /// Stand the drainer down; true only when the queue is empty under the
-    /// lock. A non-empty queue keeps the drainer, which loops back to pop.
-    pub(crate) fn stand_down(&self) -> bool {
-        let jobs = self.jobs.lock();
-        if jobs.is_empty() {
-            self.draining
-                .store(false, core::sync::atomic::Ordering::Release);
-            true
-        } else {
-            false
-        }
-    }
-}
+#[path = "amdgpu_cs_queue.rs"]
+mod queue;
+pub(crate) use queue::{LaneOrder, LaneTails, SchedJob, SubmitQueue};
 
-/// A job popped from a ring's queue that the drainer owns: if the drainer
-/// future is dropped before the job emits or fails — it parks on a
-/// dependency or a busy backend across awaits, and a caller may drop it
-/// there — the job goes back to the head of its ring's queue instead of
-/// being lost with the future. The next drainer re-serves it in
-/// submission order. Disarm once the job emitted or failed; the ledger
-/// already recorded that outcome, so the job must not run twice.
-/// The `draining` flag is untouched: only the queue owner may clear it
-/// (via `stand_down`), and a duplicate drainer would break per-ring FIFO
-/// order.
-pub(crate) struct RequeueOnDrop<'a, T> {
-    queue: &'a SubmitQueue<T>,
-    job: Option<T>,
-}
-impl<'a, T> RequeueOnDrop<'a, T> {
-    pub(crate) fn new(queue: &'a SubmitQueue<T>, job: T) -> Self {
-        Self {
-            queue,
-            job: Some(job),
-        }
+impl SchedJob for QueuedJob {
+    fn health(&self) -> &Arc<crate::amdgpu_ctx::Health> {
+        &self.health
     }
-    /// The job this guard holds, while the drainer serves it.
-    pub(crate) fn job(&self) -> &T {
-        self.job
-            .as_ref()
-            .expect("a live guard always holds its job")
+    fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
+        &self.deps
     }
-    /// The job emitted or failed: drop the guard without re-queueing.
-    pub(crate) fn disarm(mut self) {
-        self.job.take();
+    fn order(&self) -> Option<&LaneOrder> {
+        self.order.as_ref()
     }
 }
-impl<T> Drop for RequeueOnDrop<'_, T> {
-    fn drop(&mut self) {
-        if let Some(job) = self.job.take() {
-            self.queue.push_front(job);
-        }
-    }
-}
-
-#[cfg(feature = "kernel-test")]
-fn amdgpu_submit_queue_requeues_after_producers_fill_it() -> narf_kernel_test::TestResult {
-    let q = SubmitQueue::new();
-    assert_eq!(q.try_push(0), Ok(true));
-    let guard = RequeueOnDrop::new(&q, q.pop().unwrap());
-    for i in 1..256 {
-        assert_eq!(q.try_push(i), Ok(false));
-    }
-    let capacity = q.jobs.lock().capacity();
-    drop(guard);
-    assert_eq!(q.jobs.lock().capacity(), capacity);
-    for i in 0..256 {
-        assert_eq!(q.pop(), Some(i));
-    }
-    assert!(q.stand_down());
-    assert_eq!(q.try_push(256), Ok(true));
-    narf_kernel_test::TestResult::Pass
-}
-#[cfg(feature = "kernel-test")]
-narf_kernel_test::kernel_test_in!(
-    "drivers/gpu/amdgpu_cs",
-    amdgpu_submit_queue_requeues_after_producers_fill_it
-);
 
 /// Bound on waiting for a queued job's scheduler-side dependencies before
 /// failing it with `TimedOut`. The ioctl's other waits cap at 5 s, and an
-/// unbounded head would stall its whole ring; Linux's scheduler job timeout
+/// unbounded head would stall its context; Linux's scheduler job timeout
 /// bounds the same wait.
 const DEP_WAIT_NS: u64 = 5_000_000_000;
-
-/// Wait until every dependency in `deps` signals, polling at 100 µs.
-/// `TimedOut` past `deadline_ns`, `NoDevice` when the card's placement is
-/// lost (terminal recovery), so a drainer never parks on a dead card or a
-/// fence that never signals. A signalled-with-error fence still unblocks
-/// the dependent, as in Linux: the error belongs to the failed job, whose
-/// own fence reports it.
-pub(crate) async fn wait_deps(
-    card: u32,
-    deps: &[Arc<dyn narf_filesystem::DrmFence>],
-    deadline_ns: u64,
-) -> Result<(), FsError> {
-    loop {
-        if deps.iter().all(|f| f.is_signalled()) {
-            return Ok(());
-        }
-        crate::amdgpu_gem::ensure_placement_live(card)?;
-        if narf_time::monotonic_ns() >= deadline_ns {
-            return Err(FsError::TimedOut);
-        }
-        narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
-    }
-}
 
 /// The deadline a ring's drainer waits for one queued job's dependencies.
 pub(crate) fn dep_deadline() -> u64 {
     narf_time::monotonic_ns().saturating_add(DEP_WAIT_NS)
 }
 
-/// Drop dependencies the per-ring FIFO already orders: a fence of the same
-/// (card, ring) context with an older sequence than `ticket` was queued
-/// ahead of this job on the same ring, so the ring runs it first without
-/// waiting (`DrmFence::context`/`seqno` document the same elision; Linux's
-/// scheduler orders one entity's jobs the same way). Anything else —
-/// another ring, another card, another recovery epoch — still waits.
+/// An earlier job on the same ordered entity is already ahead of this job.
+/// Other entities, gangs and foreign fences retain their dependencies.
 pub(crate) fn elide_ordered_deps(
-    card: u32,
+    context: u64,
     ticket: u64,
     deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
 ) -> Vec<Arc<dyn narf_filesystem::DrmFence>> {
-    let context = u64::from(card) << 32 | (ticket >> 32);
     deps.into_iter()
         .filter(|f| {
             !(f.context() == Some(context)
@@ -962,6 +816,7 @@ pub struct JobFence {
     /// The submitting address space (`VmState::owner`), Linux's scheduler
     /// fence owner (`amdgpu_sync_get_owner`).
     owner: u64,
+    timeline: Option<u64>,
 }
 impl core::fmt::Debug for JobFence {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -993,7 +848,7 @@ impl crate::drm::syncobj::DmaFence for JobFence {
     /// dma-fence from a driver's ring is not CPU-signallable.
     fn signal(&self) {}
     fn context(&self) -> Option<u64> {
-        Some(JobFence::context_of(self.card, (self.seq >> 32) as u32))
+        self.timeline
     }
     fn seqno(&self) -> u64 {
         self.seq
@@ -1007,13 +862,18 @@ impl crate::drm::syncobj::DmaFence for JobFence {
     }
 }
 impl JobFence {
-    /// A ring's fence context: its card and ring, as Linux gives each
-    /// scheduler ring its own context. Tickets of one ring are ordered.
-    fn context_of(card: u32, ring: u32) -> u64 {
-        u64::from(card) << 32 | u64::from(ring)
-    }
     fn new(engine: &Arc<dyn Submitter>, card: u32, seq: u64, owner: u64) -> Arc<Self> {
+        Self::on_timeline(engine, card, seq, owner, None)
+    }
+    pub(crate) fn on_timeline(
+        engine: &Arc<dyn Submitter>,
+        card: u32,
+        seq: u64,
+        owner: u64,
+        timeline: Option<u64>,
+    ) -> Arc<Self> {
         Arc::new(JobFence {
+            timeline,
             engine: engine.clone(),
             card,
             seq,
@@ -1026,11 +886,14 @@ impl narf_filesystem::DrmFence for JobFence {
     fn is_signalled(&self) -> bool {
         self.engine.signalled(self.seq)
     }
+    fn is_submit_ready(&self) -> bool {
+        self.engine.scheduled(self.seq)
+    }
     fn wait(&self, timeout_ms: u64) -> bool {
         crate::drm::syncobj::DmaFence::wait(self, timeout_ms.saturating_mul(1_000_000))
     }
     fn context(&self) -> Option<u64> {
-        Some(JobFence::context_of(self.card, (self.seq >> 32) as u32))
+        self.timeline
     }
     fn seqno(&self) -> u64 {
         self.seq
@@ -1047,12 +910,38 @@ impl narf_filesystem::DrmFence for JobFence {
     }
 }
 
+/// Linux scheduled dependencies observe dispatch before the completion fence.
+struct Scheduled(Arc<JobFence>);
+impl narf_filesystem::DrmFence for Scheduled {
+    fn is_signalled(&self) -> bool {
+        self.0.engine.scheduled(self.0.seq)
+    }
+    fn wait(&self, timeout_ms: u64) -> bool {
+        if self.is_signalled() {
+            return true;
+        }
+        if timeout_ms == 0 {
+            return false;
+        }
+        let deadline = narf_time::Deadline::after_ms(timeout_ms);
+        narf_scheduler::block_on_spin(async {
+            while !self.is_signalled() {
+                if deadline.expired() {
+                    return false;
+                }
+                nap().await;
+            }
+            true
+        })
+    }
+}
+
 /// A job's user fence, written with the job's handle when the job retires.
 ///
 /// Fallback only: the ring writes it on the submit path
 /// (`amdgpu_ring_emit_fence` after the IBs, as in Linux) whenever the fence
 /// BO is mapped in the job's VM and the ring can emit the write — see
-/// `Submission::user_fence_addr` and `Submitter::user_fence_written`. The
+/// `Submission::user_fence_addr` and `Submitter::writes_user_fence`. The
 /// CPU store below runs only for submissions the ring could not write (an
 /// unmapped fence BO, an unaligned slot, a gang or ring without the packet),
 /// and is a no-op once the ring has already written the ticket, so a client
@@ -1207,33 +1096,57 @@ async fn wait_kernel(
     Ok(())
 }
 
-/// Admit a job after kernel DMA on its listed and mapped buffers has retired.
-/// A relocation can publish a new fence whenever we drop placement admission.
-async fn admit_submission(
+struct SubmissionAdmission<'a> {
+    // Drop the guard before the sampled foreign fence references.
+    guard: crate::amdgpu_gem::PlacementGuard,
+    snapshots: Vec<DmaResvSnapshot<'a>>,
+    implicit: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+}
+
+/// Sample foreign fences outside placement admission. Validate every sampled
+/// generation under the card gate before publishing the job's own fences.
+async fn admit_submission<'a>(
     card: u32,
     vm: &VmState,
-    objects: &[&Arc<crate::amdgpu_gem::GemObject>],
+    objects: &[&'a Arc<crate::amdgpu_gem::GemObject>],
     started: u64,
-) -> Result<crate::amdgpu_gem::PlacementGuard, FsError> {
+) -> Result<SubmissionAdmission<'a>, FsError> {
     loop {
-        let placement = crate::amdgpu_gem::lock_placement_live(card).await?;
+        crate::amdgpu_gem::ensure_placement_live(card)?;
         let mut pending = vm.kernel_fences();
-        for object in objects {
-            pending.extend(
-                object
-                    .dma_buf()
-                    .resv
-                    .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel),
-            );
+        let mut snapshots = Vec::with_capacity(objects.len());
+        let mut implicit = Vec::new();
+        for &object in objects {
+            let snapshot = object.dma_buf().resv.snapshot();
+            pending.extend(snapshot.pending(DmaResvUsage::Kernel).cloned());
+            if object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_EXPLICIT_SYNC) == 0 {
+                implicit.extend(
+                    snapshot
+                        .pending(DmaResvUsage::Bookkeep)
+                        .filter(|f| f.owner() != Some(vm.owner()))
+                        .cloned(),
+                );
+            }
+            snapshots.push(snapshot);
         }
         if pending.is_empty() {
-            return Ok(placement);
+            let guard = crate::amdgpu_gem::lock_placement_live(card).await?;
+            if vm.kernel_fences_clear() && snapshots.iter().all(DmaResvSnapshot::is_current) {
+                return Ok(SubmissionAdmission {
+                    guard,
+                    snapshots,
+                    implicit,
+                });
+            }
         }
-        drop(placement);
         if narf_time::monotonic_ns() >= started.saturating_add(5_000_000_000) {
             return Err(FsError::TimedOut);
         }
-        wait_kernel(card, pending, started).await?;
+        if pending.is_empty() {
+            narf_scheduler::yield_now().await;
+        } else {
+            wait_kernel(card, pending, started).await?;
+        }
     }
 }
 
@@ -1377,7 +1290,7 @@ pub async fn dispatch_async(
     }
     // amdgpu_cs_p2_dependencies: each names a context this open owns, a ring
     // the engine runs and a job that ring emitted (EINVAL otherwise). A
-    // scheduled dependency is met by any earlier job of the in-order ring.
+    // scheduled dependency waits only for hardware submission or failure.
     let mut after = Vec::new();
     for d in &submission.dependencies {
         let job = resolve_job(
@@ -1389,8 +1302,13 @@ pub async fn dispatch_async(
             d.handle,
             vm.owner(),
         )?;
-        if let (Some(job), false) = (job, d.scheduled) {
-            after.push(job);
+        if let Some(job) = job {
+            let dep: Arc<dyn narf_filesystem::DrmFence> = if d.scheduled {
+                Arc::new(Scheduled(job))
+            } else {
+                job
+            };
+            after.push(dep);
         }
     }
     // amdgpu_cs_p1_user_fence: a one-page buffer of this open, with the
@@ -1418,10 +1336,7 @@ pub async fn dispatch_async(
     // the failed job's own fence), and the dependent runs, as in Linux.
     // Only the WAIT_FOR_SUBMIT timeline wait above (5 s cap) and the
     // kernel-fence waits below stay in the ioctl.
-    let mut deps: Vec<Arc<dyn narf_filesystem::DrmFence>> = Vec::new();
-    for job in after {
-        deps.push(job as Arc<dyn narf_filesystem::DrmFence>);
-    }
+    let mut deps = after;
     for fence in waits {
         deps.extend(crate::drm::syncobj::to_drm_leaves(&fence));
     }
@@ -1433,29 +1348,22 @@ pub async fn dispatch_async(
         .iter()
         .chain(user_fence.as_ref().map(|(o, _, _)| o))
         .collect();
-    for object in &locked {
-        // Explicit-sync buffers need only the kernel fences checked under
-        // placement admission below. Other foreign fences travel with the job.
-        if object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_EXPLICIT_SYNC) == 0 {
-            deps.extend(
-                object
-                    .dma_buf()
-                    .resv
-                    .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep)
-                    .into_iter()
-                    .filter(|fence| fence.owner() != Some(own)),
-            );
-        }
-    }
     // Hold admission from the final fence check through queue publication,
     // note_job and reservation-fence attachment so a relocator sees the job.
-    let _placement = admit_submission(card, vm, &locked, started).await?;
+    // Retired foreign references may enter their driver on drop. Declare
+    // them before admission so every exit releases the card gate first.
+    let mut retired = Vec::new();
+    retired
+        .try_reserve_exact(locked.len())
+        .map_err(|_| FsError::OutOfMemory)?;
+    let mut admission = admit_submission(card, vm, &locked, started).await?;
+    deps.append(&mut admission.implicit);
     for object in &listed {
         let to_vram = object.preferred_domains() & u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM) != 0;
         if object.system() == to_vram && object.cpu_visible() {
             // Failed promotion preserves the current valid placement. A
             // successful move rewrites every affected VM before this job.
-            match crate::amdgpu_vm::relocate(&_placement, object, to_vram).await {
+            match crate::amdgpu_vm::relocate(&admission.guard, object, to_vram).await {
                 Ok(()) => {}
                 // These refusals leave the source valid and any submitted
                 // move still covered by the real KERNEL-fence wait below.
@@ -1481,29 +1389,35 @@ pub async fn dispatch_async(
     }
     // Queue the job behind its scheduler-side dependencies and return its
     // ticket at once; the ring's drainer emits it once they signal.
+    let last = submission.ibs.last().ok_or(FsError::InvalidData)?;
+    let leader = engine
+        .ring_for(last.ip_type, last.ip_instance, last.ring)
+        .ok_or(FsError::InvalidData)?;
+    let gang = submission.ibs.iter().any(|ib| {
+        ib.ip_type != last.ip_type
+            && engine.ring_for(ib.ip_type, ib.ip_instance, ib.ring) != Some(leader)
+    });
+    let timeline = health.timeline(leader, gang);
+    let receipt = vm.entity_receipt(timeline, &health, &engine)?;
     let seq = engine.submit(vm, &submission, &health, &deps).await?;
     note_issued(card, seq);
     // What this space drops from now on waits for this job.
-    vm.note_job(seq);
-    let job = JobFence::new(&engine, card, seq, own);
-    if let Some(first) = submission.ibs.first() {
-        ctx.jobs.record(
-            submission.ctx_id,
-            (first.ip_type, first.ip_instance, first.ring),
-            job.clone(),
-        );
-    }
+    receipt.record(seq);
+    let job = JobFence::on_timeline(&engine, card, seq, own, Some(timeline));
+    ctx.jobs.record(
+        submission.ctx_id,
+        (last.ip_type, last.ip_instance, last.ring),
+        job.clone(),
+    );
     // amdgpu_cs_submit: the job is each locked buffer's writer.
-    for object in &locked {
-        object.dma_buf().resv.add_fence(
-            job.clone() as Arc<dyn narf_filesystem::DrmFence>,
-            narf_filesystem::dma_buf::DmaResvUsage::Write,
-        );
+    let addition = [(DmaResvFence::new(job.clone()), DmaResvUsage::Write)];
+    for (object, snapshot) in locked.iter().zip(&admission.snapshots) {
+        retired.push(object.dma_buf().resv.add_prepared(snapshot, &addition));
     }
     if let Some((_, object, offset)) = user_fence {
         // The ring already wrote this job's fence at emit time
-        // (`Submitter::user_fence_written`): no CPU store on retire.
-        if !engine.user_fence_written(seq) {
+        // (`Submitter::writes_user_fence`): no CPU store on retire.
+        if !engine.writes_user_fence(&submission) {
             defer_until(
                 card,
                 alloc::vec![seq],

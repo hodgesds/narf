@@ -1035,7 +1035,7 @@ pub mod dma_buf {
     pub fn dma_resv_usage_rw(write: bool) -> DmaResvUsage;
     pub struct DmaResv;        // add_fence(fence, usage), fences(usage), generation()
     pub struct DmaResvFence;   // new(Arc<dyn DrmFence>): immutable identity
-    pub struct DmaResvSnapshot<'a>; // has_fences(usage), is_current()
+    pub struct DmaResvSnapshot<'a>; // has_fences(usage), pending(usage), is_current()
     pub struct DmaResvRetired; // drop after releasing driver admission locks
     // DmaResv::snapshot() polls outside locks; add_prepared(snapshot, batch)
     // publishes without fence callbacks and returns retired references.

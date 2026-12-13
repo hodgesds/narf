@@ -333,8 +333,7 @@ pub struct Submitter {
     /// fence sample never blocks another ring's emit.
     rings: [IrqSafeSpinLock<RingState>; RING_IDS],
     admission: [crate::amdgpu_admission::Queue; RING_IDS],
-    /// Per-ring FIFO of jobs waiting to emit. One drainer per ring serves
-    /// its queue in order; `submit` only enqueues.
+    /// One hardware emitter per ring selects ready context heads.
     queues: [crate::amdgpu_cs::SubmitQueue; RING_IDS],
     jobs: IrqSafeSpinLock<jobs::Jobs<RING_IDS>>,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
@@ -533,23 +532,12 @@ impl Submitter {
             wait_for_progress(observed, deadline_ns).await;
         }
     }
-    /// Serve ring `id`'s queue until it empties: wait for each job's
-    /// dependencies (bounded), emit it, record its hardware fence; a job
-    /// whose dependencies never signal, or whose context died, fails with
-    /// its error and the ring moves on.
+    /// Emit eligible entity heads and record their hardware fences.
     async fn drain(self: Arc<Self>, id: usize) {
         loop {
-            let Some(popped) = self.queues[id].pop() else {
-                if self.queues[id].stand_down() {
-                    return;
-                }
-                continue;
+            let Some((guard, ready)) = self.queues[id].next(self.card).await else {
+                return;
             };
-            // The popped job is owned by this drainer until it emits or
-            // fails: if this future is dropped while parked on a
-            // dependency or a busy backend, the guard puts the job back
-            // at the head of its ring's queue instead of losing it.
-            let guard = crate::amdgpu_cs::RequeueOnDrop::new(&self.queues[id], popped);
             let job = guard.job();
             if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
                 job.health.mark_canceled();
@@ -558,16 +546,14 @@ impl Submitter {
                 guard.disarm();
                 continue;
             }
-            if let Some(error) = job.health.error().or(self.jobs.lock().terminal) {
+            let error = job.health.error().or(self.jobs.lock().terminal);
+            if let Some(error) = error {
                 let ticket = job.ticket;
                 self.jobs.lock().fail_queued(ticket, error);
                 guard.disarm();
                 continue;
             }
-            if let Err(error) =
-                crate::amdgpu_cs::wait_deps(self.card, &job.deps, crate::amdgpu_cs::dep_deadline())
-                    .await
-            {
+            if let Err(error) = ready {
                 let ticket = job.ticket;
                 self.jobs.lock().fail_queued(ticket, error);
                 guard.disarm();
@@ -772,6 +758,10 @@ impl crate::amdgpu_cs::Submitter for Submitter {
     fn max_ibs(&self, ring: u32) -> u32 {
         ring_max_ibs((ring & 15) as usize)
     }
+    fn scheduled(&self, ticket: u64) -> bool {
+        let jobs = self.jobs.lock();
+        jobs.hw(ticket).is_some() || jobs.retired(ticket) || jobs.error(ticket).is_some()
+    }
     fn signalled(&self, ticket: u64) -> bool {
         // A ticket of another recovery epoch was abandoned by that
         // recovery; report done so waiters cannot wedge.
@@ -846,8 +836,13 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 return Err(FsError::InvalidData);
             }
             let ticket = self.jobs.lock().reserve(id, health)?;
-            let deps = crate::amdgpu_cs::elide_ordered_deps(self.card, ticket, deps.to_vec());
+            let deps = crate::amdgpu_cs::elide_ordered_deps(
+                health.timeline((ticket >> 32) as u32, false),
+                ticket,
+                deps.to_vec(),
+            );
             let job = crate::amdgpu_cs::QueuedJob {
+                order: None,
                 vm: vm.clone(),
                 submission: submission.clone(),
                 health: health.clone(),

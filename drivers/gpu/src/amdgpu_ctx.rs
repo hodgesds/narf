@@ -13,11 +13,8 @@
 //! are per-`drm_file` in Linux — `fpriv->ctx_mgr`. A context id from one client
 //! must not name another's.
 //!
-//! LINUX-GAP: there are no scheduler entities behind a context. Linux builds
-//! one `drm_sched_entity` per ring per priority at `amdgpu_ctx_init` and that
-//! is what a submission is queued on; here a context is bookkeeping, and the
-//! priority is recorded and reported back rather than acted on. It becomes real
-//! when there is a ring to queue against.
+//! Native AMD queues schedule ready context heads and preserve FIFO on each
+//! entity. Context priority is currently recorded and reported.
 //!
 //! `QUERY_STATE` / `QUERY_STATE2` report a GPU recovery completed since the
 //! context was created (`amdgpu_navi22_recovery::recoveries`): QUERY_STATE
@@ -88,10 +85,30 @@ pub fn recoveries() -> u64 {
 /// What became of a context's jobs: the engine records a hang here, and
 /// the context's later submissions and queries read it.
 #[derive(Debug)]
-pub struct Health(AtomicU8, u64);
+pub struct Health {
+    status: AtomicU8,
+    epoch: u64,
+    timeline_base: u64,
+    lanes: crate::amdgpu_cs::LaneTails,
+}
+
+// Virtio names a fence by (context << 32 | ring index). Reserve bit 31
+// of the low word for AMD and leave bit 63 clear for sync_file contexts.
+// Each allocation covers all 16 ring IDs in both the single and gang queues.
+static NEXT_ENTITY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 impl Default for Health {
     fn default() -> Self {
-        Self(AtomicU8::new(HEALTHY), recoveries())
+        let base = NEXT_ENTITY
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 1 << 62).then_some(n + 32)
+            })
+            .expect("exhausted AMD fence contexts");
+        Self {
+            status: AtomicU8::new(HEALTHY),
+            epoch: recoveries(),
+            timeline_base: ((base & !0x7fff_ffff) << 1) | (1 << 31) | (base & 0x7fff_ffff),
+            lanes: Default::default(),
+        }
     }
 }
 
@@ -100,28 +117,34 @@ const CANCELED: u8 = 1;
 const GUILTY: u8 = 2;
 
 impl Health {
+    pub(crate) fn timeline(&self, ring: u32, gang: bool) -> u64 {
+        self.timeline_base + u64::from(ring & 15) + 16 * u64::from(gang)
+    }
+    pub(crate) fn lanes(&self) -> &crate::amdgpu_cs::LaneTails {
+        &self.lanes
+    }
     /// Reset generation at context creation, checked again under the GPU
     /// owner lock so a submission waiting through reset cannot use lost VRAM.
     pub(crate) fn reset_epoch(&self) -> u64 {
-        self.1
+        self.epoch
     }
     /// A job of this context hung (`-ETIME`): it is guilty.
     pub fn mark_guilty(&self) {
-        self.0.store(GUILTY, Ordering::Release);
+        self.status.store(GUILTY, Ordering::Release);
     }
 
     /// A job of this context was abandoned behind another's hang
     /// (`-ECANCELED`); guilt, once recorded, stays.
     pub fn mark_canceled(&self) {
-        let _ = self
-            .0
-            .compare_exchange(HEALTHY, CANCELED, Ordering::AcqRel, Ordering::Acquire);
+        let _ =
+            self.status
+                .compare_exchange(HEALTHY, CANCELED, Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// The error the context's jobs ended with, which its next
     /// submission fails with.
     pub fn error(&self) -> Option<FsError> {
-        match self.0.load(Ordering::Acquire) {
+        match self.status.load(Ordering::Acquire) {
             GUILTY => Some(FsError::TimedOut),
             CANCELED => Some(FsError::Canceled),
             _ => None,

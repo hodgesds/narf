@@ -293,29 +293,6 @@ kernel_test_in!(
     cs_job_fence_reports_its_engines_signal_time
 );
 
-/// `WrittenUserFences` remembers only the last 64 ring-written tickets:
-/// the CPU fallback stays off for a just-submitted job, and an old ticket
-/// falls out of the window instead of growing the ledger forever.
-fn cs_written_user_fences_keep_only_the_last_64() -> TestResult {
-    let written = WrittenUserFences::new();
-    for ticket in 0..70u64 {
-        written.note(ticket);
-    }
-    // Seventy notes with room for 64 leave the window [6, 69]: ticket 5 is
-    // the last one evicted, ticket 6 the oldest one retained.
-    if written.written(5) {
-        return TestResult::Fail("an evicted ticket still reads as ring-written");
-    }
-    if !written.written(6) || !written.written(6 + 64 - 1) || !written.written(69) {
-        return TestResult::Fail("a recent ticket does not read as ring-written");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/gpu/amdgpu/fence-wait",
-    cs_written_user_fences_keep_only_the_last_64
-);
-
 /// A submitter whose async `wait` records every call, for the fence-wait
 /// test: signalled state, call count, and the answer it returns.
 struct WaitRecorder {

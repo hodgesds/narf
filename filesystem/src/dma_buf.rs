@@ -199,6 +199,13 @@ impl DmaResvSnapshot<'_> {
             .iter()
             .any(|(entry, done)| !done && entry.usage <= usage)
     }
+    /// Pending fences at the requested usage when this snapshot was sampled.
+    pub fn pending(&self, usage: DmaResvUsage) -> impl Iterator<Item = &Arc<dyn DrmFence>> {
+        self.entries
+            .iter()
+            .filter(move |(entry, done)| !done && entry.usage <= usage)
+            .map(|(entry, _)| &entry.fence.fence)
+    }
     /// Check under the exporter admission lock before CPU access or an
     /// implicit GPU admission. All exporter mutation paths must share it.
     pub fn is_current(&self) -> bool {

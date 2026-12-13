@@ -122,8 +122,8 @@ fn navi4_gang_leader_fence_waits_for_all_members_and_preserves_context_order() -
     completed[1] = 2;
     assert!(!ledger.done(7, |ticket| job_done(completed, ticket)));
     assert!(
-        !ledger.done(8, |ticket| job_done(completed, ticket)),
-        "later leader context cannot hide outstanding READ follower"
+        ledger.done(8, |ticket| job_done(completed, ticket)),
+        "an independent ticket is ready while the gang follower is pending"
     );
     assert!(ledger.done(6, |ticket| job_done(completed, ticket)));
     ledger.retire(|t| job_done(completed, t));
@@ -150,8 +150,10 @@ fn navi4_gang_wrap_and_reverse_leader_keep_follower_lifetimes() -> TestResult {
     let mut completed = [0; RINGS];
     completed[0] = 1;
     completed[1] = 8;
-    assert!(!ledger.done(1, |ticket| job_done(completed, ticket)));
+    assert!(ledger.done(1, |ticket| job_done(completed, ticket)));
+    assert!(!ledger.done(0xffff_fffe, |ticket| job_done(completed, ticket)));
     completed[1] = 9;
+    assert!(ledger.done(0xffff_fffe, |ticket| job_done(completed, ticket)));
     assert!(ledger.done(1, |ticket| job_done(completed, ticket)));
     ledger.retire(|t| job_done(completed, t));
     ledger.reserve().unwrap();
@@ -159,9 +161,9 @@ fn navi4_gang_wrap_and_reverse_leader_keep_follower_lifetimes() -> TestResult {
     completed[0] = 3;
     completed[1] = 12;
     assert!(!ledger.done((1 << 32) | 11, |ticket| job_done(completed, ticket)));
-    assert!(!ledger.done((1 << 32) | 12, |ticket| job_done(completed, ticket)));
-    completed[0] = 4;
     assert!(ledger.done((1 << 32) | 12, |ticket| job_done(completed, ticket)));
+    completed[0] = 4;
+    assert!(ledger.done((1 << 32) | 11, |ticket| job_done(completed, ticket)));
     TestResult::Pass
 }
 kernel_test_in!(

@@ -61,12 +61,24 @@ pub(super) fn plan(engine: &dyn Engine, submission: &Submission) -> Result<Optio
 /// exactly as a single-ring job's ticket is. The drainer waits the
 /// dependencies and emits; the ioctl never waits for ring space.
 pub(super) struct QueuedGang {
+    pub order: crate::amdgpu_cs::LaneOrder,
     pub vm: crate::amdgpu_vm::VmState,
     pub submission: Submission,
     pub health: Arc<Health>,
     pub deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
     pub pair: Pair,
     pub tickets: [u64; 2],
+}
+impl crate::amdgpu_cs::SchedJob for QueuedGang {
+    fn health(&self) -> &Arc<Health> {
+        &self.health
+    }
+    fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
+        &self.deps
+    }
+    fn order(&self) -> Option<&crate::amdgpu_cs::LaneOrder> {
+        Some(&self.order)
+    }
 }
 impl core::fmt::Debug for QueuedGang {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -77,19 +89,15 @@ impl core::fmt::Debug for QueuedGang {
     }
 }
 
-/// A dedicated FIFO lets a single drainer acquire both gang engines.
+/// One gang worker dispatches ready entities acquiring both engines.
 pub(super) type GangQueue = crate::amdgpu_cs::SubmitQueue<QueuedGang>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Gang {
-    tickets: [u64; 2],
-    leader: u64,
-}
+/// Look up the exact follower whose physical completion the leader covers.
 #[derive(Default)]
-pub(super) struct Ledger(Vec<Gang>);
+pub(super) struct Ledger(hashbrown::HashMap<u64, u64, rustc_hash::FxBuildHasher>);
 impl Ledger {
     pub(super) fn new() -> Self {
-        Self(Vec::new())
+        Self::default()
     }
     pub(super) fn busy(&self) -> bool {
         !self.0.is_empty()
@@ -98,45 +106,33 @@ impl Ledger {
         self.0.try_reserve(1).map_err(|_| FsError::OutOfMemory)
     }
     fn push(&mut self, tickets: [u64; 2], leader: usize) {
-        self.0.push(Gang {
-            tickets,
-            leader: tickets[leader],
-        });
-    }
-    /// A later fence of the same public leader context must not subsume an
-    /// unfinished follower: syncobj/dma_resv may elide earlier context fences.
-    fn predecessors(&self, ticket: u64) -> impl Iterator<Item = &Gang> {
-        self.0.iter().filter(move |gang| {
-            gang.leader >> 32 == ticket >> 32
-                && (ticket as u32).wrapping_sub(gang.leader as u32) as i32 >= 0
-        })
+        self.0.insert(tickets[leader], tickets[1 - leader]);
     }
     pub(super) fn done(&self, ticket: u64, retired: impl Fn(u64) -> bool) -> bool {
         retired(ticket)
             && self
-                .predecessors(ticket)
-                .all(|gang| gang.tickets.iter().copied().all(&retired))
+                .0
+                .get(&ticket)
+                .is_none_or(|&follower| retired(follower))
     }
     pub(super) fn error(
         &self,
         ticket: u64,
         error: impl Fn(u64) -> Option<FsError>,
     ) -> Option<FsError> {
-        self.predecessors(ticket)
-            .flat_map(|gang| gang.tickets)
-            .find_map(error)
+        let &follower = self.0.get(&ticket)?;
+        error(ticket).or_else(|| error(follower))
     }
     pub(super) fn preserve_errors(
         &self,
         watches: &mut [crate::amdgpu_ring_watch::RingWatch; RINGS],
     ) {
-        for gang in &self.0 {
-            let error = gang
-                .tickets
+        for (&leader, &follower) in &self.0 {
+            let error = [leader, follower]
                 .iter()
                 .find_map(|&t| watches[(t >> 32) as usize].error(t as u32));
             if let Some(error) = error {
-                watches[(gang.leader >> 32) as usize].fail_ticket(gang.leader as u32, error);
+                watches[(leader >> 32) as usize].fail_ticket(leader as u32, error);
             }
         }
     }
@@ -145,14 +141,13 @@ impl Ledger {
         for watch in watches.iter_mut() {
             watch.stop();
         }
-        for gang in &self.0 {
-            watches[(gang.leader >> 32) as usize]
-                .fail_ticket(gang.leader as u32, FsError::Canceled);
+        for &leader in self.0.keys() {
+            watches[(leader >> 32) as usize].fail_ticket(leader as u32, FsError::Canceled);
         }
     }
     pub(super) fn retire(&mut self, retired: impl Fn(u64) -> bool) {
         self.0
-            .retain(|gang| !gang.tickets.iter().copied().all(&retired));
+            .retain(|&leader, follower| !(retired(leader) && retired(*follower)));
     }
 }
 impl Submitter {
@@ -185,13 +180,9 @@ impl Submitter {
     /// and record any pre-emission failure on both tickets.
     pub(super) async fn drain_gangs(self: Arc<Self>) {
         loop {
-            let Some(popped) = self.gang_queue.pop() else {
-                if self.gang_queue.stand_down() {
-                    return;
-                }
-                continue;
+            let Some((guard, ready)) = self.gang_queue.next(self.card).await else {
+                return;
             };
-            let guard = crate::amdgpu_cs::RequeueOnDrop::new(&self.gang_queue, popped);
             let job = guard.job();
             let tickets = job.tickets;
             let failed = if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
@@ -199,10 +190,7 @@ impl Submitter {
                 Some(FsError::Canceled)
             } else if let Some(error) = job.health.error() {
                 Some(error)
-            } else if let Err(error) =
-                crate::amdgpu_cs::wait_deps(self.card, &job.deps, crate::amdgpu_cs::dep_deadline())
-                    .await
-            {
+            } else if let Err(error) = ready {
                 Some(error)
             } else {
                 // Pair is not Copy (its IB buckets are Vecs); rebuild the
@@ -334,7 +322,7 @@ impl Submitter {
             // leader's ticket is already reserved above, so the packet
             // carries exactly the ticket the ioctl returns.
             if admitted {
-                if let Some(address) = submission.user_fence_addr.filter(|&a| a % 8 == 0) {
+                if let Some(address) = submission.aligned_user_fence() {
                     jobs[pair.leader].user_fence = Some((address, tickets[pair.leader]));
                 }
             }
@@ -385,12 +373,7 @@ impl Submitter {
                 }
             }
             self.gangs.lock().push(tickets, pair.leader);
-            for ticket in tickets {
-                vm.note_job(ticket);
-            }
-            if jobs[pair.leader].user_fence.is_some() {
-                self.written.note(tickets[pair.leader]);
-            }
+            // The leader receipt covers both physical jobs through the gang ledger.
             *self.vmids.lock() = vmids;
             for context in self.contexts[..2].iter() {
                 *context.lock() = entity;

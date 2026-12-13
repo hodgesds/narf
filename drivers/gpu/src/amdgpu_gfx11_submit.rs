@@ -872,13 +872,9 @@ pub struct Navi31Submitter {
     rings: [IrqSafeSpinLock<RingState>; RING_IDS],
     inv_engines: [u32; RING_IDS],
     admission: [crate::amdgpu_admission::Queue; RING_IDS],
-    /// Per-ring FIFO of jobs waiting to emit. One drainer per ring serves
-    /// its queue in order; `submit` only enqueues.
+    /// One hardware emitter per ring selects ready context heads.
     queues: [crate::amdgpu_cs::SubmitQueue; RING_IDS],
     jobs: IrqSafeSpinLock<Jobs<RING_IDS>>,
-    /// Tickets whose user fence the ring wrote at emit time (see
-    /// `amdgpu_cs::WrittenUserFences`).
-    written: crate::amdgpu_cs::WrittenUserFences,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
     /// and the monotonic instant of that sample: `progress()` returns the
     /// cached per-ring sequences without touching the device while neither
@@ -931,8 +927,8 @@ struct Emit<'a> {
     context: u64,
     ibs: &'a [Ib],
     /// Ring-written user fence: the client's fence slot and this ring's
-    /// ticket index (`None`: CPU fallback on retire).
-    user_fence: Option<(u64, u32)>,
+    /// scheduler ticket (`None`: CPU fallback on retire).
+    user_fence: Option<(u64, u64)>,
 }
 
 impl Navi31Submitter {
@@ -974,7 +970,6 @@ impl Navi31Submitter {
             ],
             queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RING_IDS],
             jobs: IrqSafeSpinLock::new(Jobs::new(epoch)),
-            written: crate::amdgpu_cs::WrittenUserFences::new(),
             last_change: core::sync::atomic::AtomicU64::new(0),
             sampled_at: core::sync::atomic::AtomicU64::new(0),
             workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),
@@ -1375,9 +1370,7 @@ impl Navi31Submitter {
             ibs: job.ibs,
             fence,
             seq,
-            user_fence: job
-                .user_fence
-                .map(|(address, index)| (address, (u64::from(index) << 32) | u64::from(seq))),
+            user_fence: job.user_fence,
         };
         let words = encode_cp(&self.layout, &self.hub, &frame)?;
         self.backend.emit(ring, &words)?;
@@ -1385,23 +1378,12 @@ impl Navi31Submitter {
         state.context = job.context;
         Ok(seq)
     }
-    /// Serve ring `id`'s queue until it empties: wait for each job's
-    /// dependencies (bounded), emit it, record its hardware fence; a job
-    /// whose dependencies never signal, or whose context died, fails with
-    /// its error and the ring moves on.
+    /// Emit eligible entity heads and record their hardware fences.
     async fn drain(self: Arc<Self>, id: usize) {
         loop {
-            let Some(popped) = self.queues[id].pop() else {
-                if self.queues[id].stand_down() {
-                    return;
-                }
-                continue;
+            let Some((guard, ready)) = self.queues[id].next(self.card).await else {
+                return;
             };
-            // The popped job is owned by this drainer until it emits or
-            // fails: if this future is dropped while parked on a
-            // dependency or a busy backend, the guard puts the job back
-            // at the head of its ring's queue instead of losing it.
-            let guard = crate::amdgpu_cs::RequeueOnDrop::new(&self.queues[id], popped);
             let job = guard.job();
             if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
                 job.health.mark_canceled();
@@ -1410,16 +1392,14 @@ impl Navi31Submitter {
                 guard.disarm();
                 continue;
             }
-            if let Some(error) = self.jobs.lock().submission_error(&job.health) {
+            let error = self.jobs.lock().submission_error(&job.health);
+            if let Some(error) = error {
                 let ticket = job.ticket;
                 self.jobs.lock().fail_queued(ticket, error);
                 guard.disarm();
                 continue;
             }
-            if let Err(error) =
-                crate::amdgpu_cs::wait_deps(self.card, &job.deps, crate::amdgpu_cs::dep_deadline())
-                    .await
-            {
+            if let Err(error) = ready {
                 let ticket = job.ticket;
                 self.jobs.lock().fail_queued(ticket, error);
                 guard.disarm();
@@ -1483,9 +1463,8 @@ impl Navi31Submitter {
         // slot is 8-byte aligned (a 64-bit RELEASE_MEM needs it);
         // otherwise the CPU fallback writes on retire.
         let user_fence = submission
-            .user_fence_addr
-            .filter(|&address| address % 8 == 0)
-            .map(|address| (address, index));
+            .aligned_user_fence()
+            .map(|address| (address, job.ticket));
         loop {
             let observed = crate::amdgpu_fence_navi22::change_sequence();
             // The admission permit is held only around one emit
@@ -1542,9 +1521,6 @@ impl Navi31Submitter {
                     self.vmids
                         .lock()
                         .commit_with_flush(request, grant, ticket, ticket | (1 << 63));
-                    if user_fence.is_some() {
-                        self.written.note(ticket);
-                    }
                     self.jobs.lock().published(job.ticket, ticket, grant.vmid);
                     break;
                 }
@@ -1692,6 +1668,10 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
             _ => 0,
         }
     }
+    fn scheduled(&self, ticket: u64) -> bool {
+        let jobs = self.jobs.lock();
+        jobs.hw(ticket).is_some() || jobs.retired(ticket) || jobs.error(ticket).is_some()
+    }
     fn signalled(&self, ticket: u64) -> bool {
         // A ticket of another recovery epoch was abandoned by that
         // recovery; report done so waiters cannot wedge.
@@ -1736,8 +1716,8 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
     fn signal_time(&self, ticket: u64) -> Option<u64> {
         self.jobs.lock().signal_time(ticket)
     }
-    fn user_fence_written(&self, ticket: u64) -> bool {
-        self.written.written(ticket)
+    fn writes_user_fence(&self, submission: &crate::amdgpu_cs::Submission) -> bool {
+        submission.aligned_user_fence().is_some()
     }
     fn submit<'a>(
         &'a self,
@@ -1769,8 +1749,13 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                 self.begin_gfx_workload().await;
             }
             let ticket = self.jobs.lock().reserve(id, health)?;
-            let deps = crate::amdgpu_cs::elide_ordered_deps(self.card, ticket, deps.to_vec());
+            let deps = crate::amdgpu_cs::elide_ordered_deps(
+                health.timeline((ticket >> 32) as u32, false),
+                ticket,
+                deps.to_vec(),
+            );
             let job = crate::amdgpu_cs::QueuedJob {
+                order: None,
                 vm: vm.clone(),
                 submission: submission.clone(),
                 health: health.clone(),
@@ -1798,7 +1783,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
             // Wake the platform service loop (and any fence waiter) now
             // instead of at its next idle tick: new work is the event it
             // samples IH/fence state for.
-            crate::amdgpu_fence_navi22::notify_all();
+            crate::amdgpu_fence_navi22::notify_change();
             Ok(ticket)
         })
     }

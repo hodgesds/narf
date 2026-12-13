@@ -508,11 +508,12 @@ fn register_submitter(
                 CLIENT_VMIDS.1,
             )),
             watch: narf_lib::sync::IrqSafeSpinLock::new(watches),
-            queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RINGS],
+            queues: (0..RINGS)
+                .map(|_| crate::amdgpu_cs::SubmitQueue::new())
+                .collect(),
             gangs: narf_lib::sync::IrqSafeSpinLock::new(gangs::Ledger::new()),
             gang_queue: gangs::GangQueue::new(),
             device_recovery: core::sync::atomic::AtomicBool::new(false),
-            written: crate::amdgpu_cs::WrittenUserFences::new(),
             last_change: core::sync::atomic::AtomicU64::new(0),
             sampled_at: core::sync::atomic::AtomicU64::new(0),
         });
@@ -1556,11 +1557,8 @@ struct Submitter {
     /// under it, and splitting it would touch every reset/replay path.
     /// The emit path (OWNER + per-ring contexts) is per-ring.
     watch: narf_lib::sync::IrqSafeSpinLock<[crate::amdgpu_ring_watch::RingWatch; RINGS]>,
-    /// Per-ring FIFO of jobs waiting to emit. One drainer per ring serves
-    /// its queue in order; `submit` only enqueues. Gangs have their own
-    /// FIFO (`gang_queue`): a gang spans two rings, so neither ring's
-    /// drainer can emit it alone.
-    queues: [crate::amdgpu_cs::SubmitQueue; RINGS],
+    /// One hardware emitter per ring selects ready context heads.
+    queues: alloc::boxed::Box<[crate::amdgpu_cs::SubmitQueue]>,
     /// Every unfinished graphics/compute gang and its aggregate leader.
     gangs: narf_lib::sync::IrqSafeSpinLock<gangs::Ledger>,
     /// Gangs waiting to emit, served by one drainer in reservation
@@ -1568,9 +1566,6 @@ struct Submitter {
     gang_queue: gangs::GangQueue,
     /// This generation already asked for whole-device recovery.
     device_recovery: core::sync::atomic::AtomicBool,
-    /// Tickets whose user fence the ring wrote at emit time (see
-    /// `amdgpu_cs::WrittenUserFences`).
-    written: crate::amdgpu_cs::WrittenUserFences,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
     /// and the monotonic instant of that sample: `progress()` returns the
     /// cached per-ring sequences without touching the device while neither
@@ -1987,23 +1982,12 @@ impl Submitter {
                 .then_some(narf_filesystem::FsError::NoDevice)
         })
     }
-    /// Serve ring `ring`'s queue until it empties: wait for each job's
-    /// dependencies (bounded), emit it, record its hardware fence; a job
-    /// whose dependencies never signal, or whose context died, fails with
-    /// its error and the ring moves on.
+    /// Emit eligible entity heads and record their hardware fences.
     async fn drain(self: Arc<Self>, ring: usize) {
         loop {
-            let Some(popped) = self.queues[ring].pop() else {
-                if self.queues[ring].stand_down() {
-                    return;
-                }
-                continue;
+            let Some((guard, ready)) = self.queues[ring].next(self.card).await else {
+                return;
             };
-            // The popped job is owned by this drainer until it emits or
-            // fails: if this future is dropped while parked on a
-            // dependency or a busy backend, the guard puts the job back
-            // at the head of its ring's queue instead of losing it.
-            let guard = crate::amdgpu_cs::RequeueOnDrop::new(&self.queues[ring], popped);
             let job = guard.job();
             if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
                 job.health.mark_canceled();
@@ -2018,10 +2002,7 @@ impl Submitter {
                 guard.disarm();
                 continue;
             }
-            if let Err(error) =
-                crate::amdgpu_cs::wait_deps(self.card, &job.deps, crate::amdgpu_cs::dep_deadline())
-                    .await
-            {
+            if let Err(error) = ready {
                 let ticket = job.ticket;
                 self.fail_queued(ring, ticket, error);
                 guard.disarm();
@@ -2175,7 +2156,7 @@ impl Submitter {
             // writes need it); otherwise the CPU fallback writes on
             // retire. The ticket was reserved at queue time, so the packet
             // carries exactly the ticket the ioctl returns.
-            if let Some(address) = submission.user_fence_addr.filter(|&a| a % 8 == 0) {
+            if let Some(address) = submission.aligned_user_fence() {
                 job.user_fence = Some((address, ticket));
             }
             // SAFETY: OWNER, the granted hub VMID and generic CS's
@@ -2200,9 +2181,6 @@ impl Submitter {
             );
             if let Some(Some(slot)) = slot {
                 self.jpeg_slots.lock()[slot] = Some(ticket);
-            }
-            if job.user_fence.is_some() {
-                self.written.note(ticket);
             }
             self.vmids_for(ring).lock().commit(request, grant, ticket);
             *self.contexts[ring as usize].lock() = entity;
@@ -2244,6 +2222,14 @@ impl crate::amdgpu_cs::Submitter for Submitter {
     }
     fn max_ibs(&self, _ring: u32) -> u32 {
         crate::amdgpu_gfx12_queue::MAX_JOB_IBS as u32
+    }
+    fn scheduled(&self, ticket: u64) -> bool {
+        let scheduled = self
+            .watch
+            .lock()
+            .get((ticket >> 32) as usize)
+            .is_some_and(|watch| watch.scheduled(ticket as u32));
+        scheduled || self.job_error(ticket).is_some()
     }
     fn signalled(&self, ticket: u64) -> bool {
         // Fast path: the cached per-ring sequences (updated from IRQ)
@@ -2315,21 +2301,30 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                     }
                 };
                 let ticket = tickets[leader];
-                let deps = crate::amdgpu_cs::elide_ordered_deps(self.card, ticket, deps.to_vec());
-                let job = gangs::QueuedGang {
-                    vm: vm.clone(),
-                    submission: submission.clone(),
-                    health: health.clone(),
-                    deps,
-                    pair,
-                    tickets,
-                };
-                let spawn = self.gang_queue.try_push(job).inspect_err(|_| {
-                    let mut watches = self.watch.lock();
-                    for (ring, ticket) in tickets.iter().enumerate() {
-                        watches[ring].unreserve(*ticket as u32);
-                    }
-                })?;
+                let deps = crate::amdgpu_cs::elide_ordered_deps(
+                    health.timeline((ticket >> 32) as u32, true),
+                    ticket,
+                    deps.to_vec(),
+                );
+                let spawn = health
+                    .lanes()
+                    .enqueue(3, true, |order| {
+                        self.gang_queue.try_push(gangs::QueuedGang {
+                            order,
+                            vm: vm.clone(),
+                            submission: submission.clone(),
+                            health: health.clone(),
+                            deps,
+                            pair,
+                            tickets,
+                        })
+                    })
+                    .inspect_err(|_| {
+                        let mut watches = self.watch.lock();
+                        for (ring, ticket) in tickets.iter().enumerate() {
+                            watches[ring].unreserve(*ticket as u32);
+                        }
+                    })?;
                 if spawn {
                     let Some(this) = SUBMITTER
                         .lock()
@@ -2365,15 +2360,30 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 let seq = self.watch.lock()[ring as usize].reserve()?;
                 u64::from(ring) << 32 | u64::from(seq)
             };
-            let deps = crate::amdgpu_cs::elide_ordered_deps(self.card, ticket, deps.to_vec());
+            let deps = crate::amdgpu_cs::elide_ordered_deps(
+                health.timeline((ticket >> 32) as u32, false),
+                ticket,
+                deps.to_vec(),
+            );
             let job = crate::amdgpu_cs::QueuedJob {
+                order: None,
                 vm: vm.clone(),
                 submission: submission.clone(),
                 health: health.clone(),
                 deps,
                 ticket,
             };
-            let spawn = self.queues[ring as usize].try_push(job).inspect_err(|_| {
+            let push = if ring < 2 {
+                health.lanes().enqueue(1 << ring, false, |order| {
+                    self.queues[ring as usize].try_push(crate::amdgpu_cs::QueuedJob {
+                        order: Some(order),
+                        ..job
+                    })
+                })
+            } else {
+                self.queues[ring as usize].try_push(job)
+            };
+            let spawn = push.inspect_err(|_| {
                 self.watch.lock()[ring as usize].unreserve(ticket as u32);
             })?;
             if spawn {
@@ -2424,8 +2434,8 @@ impl crate::amdgpu_cs::Submitter for Submitter {
             }
         })
     }
-    fn user_fence_written(&self, ticket: u64) -> bool {
-        self.written.written(ticket)
+    fn writes_user_fence(&self, submission: &crate::amdgpu_cs::Submission) -> bool {
+        submission.aligned_user_fence().is_some()
     }
 }
 

@@ -1552,3 +1552,92 @@ kernel_test_in!(
     "drivers/gpu/gfx11-submit",
     gfx11_late_publication_merges_irq_and_stale_samples
 );
+
+fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    use core::task::{Context, Waker};
+    struct Gate(AtomicBool);
+    impl narf_filesystem::DrmFence for Gate {
+        fn is_signalled(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+        fn wait(&self, _: u64) -> bool {
+            self.is_signalled()
+        }
+    }
+
+    const CARD: u32 = 0x9d31_a401;
+    const VA: u64 = 0xffff_8001_0007_0000;
+    let backend = Arc::new(FixtureBackend::new());
+    let driver = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
+    let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
+    driver.install_preamble(2).unwrap();
+    let a = Arc::new(Health::default());
+    let b = Arc::new(Health::default());
+    let gate = Arc::new(Gate(AtomicBool::new(false)));
+    let first = gfx_submission(7, VA);
+    let mut second = gfx_submission(8, VA);
+    second.user_fence_addr = Some(0xdddd_0000);
+    let engine: Arc<dyn crate::amdgpu_cs::Submitter> = driver.clone();
+    let receipt_a = vm
+        .entity_receipt(a.timeline(0, false), &a, &engine)
+        .unwrap();
+    let receipt_b = vm
+        .entity_receipt(b.timeline(0, false), &b, &engine)
+        .unwrap();
+    let dependency: Arc<dyn narf_filesystem::DrmFence> = gate.clone();
+    let blocked = run(driver.submit(&vm, &first, &a, core::slice::from_ref(&dependency))).unwrap();
+    receipt_a.record(blocked);
+    let independent = run(driver.submit(&vm, &second, &b, &[])).unwrap();
+    receipt_b.record(independent);
+    let predecessor = crate::amdgpu_cs::JobFence::on_timeline(
+        &engine,
+        CARD,
+        blocked,
+        vm.owner(),
+        Some(a.timeline(0, false)),
+    );
+    let dependent = run(driver.submit(
+        &vm,
+        &gfx_submission(9, VA),
+        &Arc::new(Health::default()),
+        &[predecessor],
+    ))
+    .unwrap();
+    let mut worker = core::pin::pin!(driver.clone().drain(0));
+    assert!(worker
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    assert!(!driver.scheduled(blocked) && driver.scheduled(independent));
+    assert!(!driver.retired(independent));
+    let words = backend.last_emitted(Ring::Gfx);
+    assert!(words
+        .windows(8)
+        .any(|p| p[0] == pm4::packet3(pm4::PACKET3_RELEASE_MEM, 6)
+            && p[3] == 0xdddd_0000
+            && p[5] == independent as u32));
+    backend.complete(Ring::Gfx, 1);
+    assert!(driver.retired(independent) && !driver.retired(blocked));
+    let receipts = vm.last_jobs();
+    assert!(receipts.contains(&blocked) && receipts.contains(&independent));
+    gate.0.store(true, Ordering::Release);
+    crate::amdgpu_fence_navi22::notify_all();
+    assert!(worker
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    assert!(driver.scheduled(blocked) && !driver.scheduled(dependent));
+    backend.complete(Ring::Gfx, 2);
+    assert!(driver.retired(blocked));
+    crate::amdgpu_fence_navi22::notify_all();
+    run(worker);
+    backend.complete(Ring::Gfx, 3);
+    assert!(driver.retired(dependent));
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx11-submit",
+    gfx11_ready_context_emits_and_retires_its_own_ticket
+);

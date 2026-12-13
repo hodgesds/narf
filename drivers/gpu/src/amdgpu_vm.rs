@@ -550,6 +550,25 @@ struct MappedObject {
 #[derive(Clone, Debug)]
 pub struct VmState(alloc::sync::Arc<VmInner>);
 
+/// Per-entity lifetime receipt. A later ticket on another context can finish
+/// first, even on the same hardware ring. Keep its predecessor's VM pinned.
+#[derive(Debug)]
+pub(crate) struct EntityReceipt {
+    ticket: core::sync::atomic::AtomicU64,
+    health: alloc::sync::Weak<crate::amdgpu_ctx::Health>,
+    engine: alloc::sync::Weak<dyn crate::amdgpu_cs::Submitter>,
+}
+impl EntityReceipt {
+    pub fn record(&self, ticket: u64) {
+        self.ticket
+            .store(ticket, core::sync::atomic::Ordering::Release);
+    }
+    fn ticket(&self) -> u64 {
+        self.ticket.load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+type EntityReceipts = hashbrown::HashMap<u64, Arc<EntityReceipt>, rustc_hash::FxBuildHasher>;
+
 /// Shared VM state, retained by a relocation transaction while its file closes.
 #[doc(hidden)]
 #[derive(Debug)]
@@ -567,6 +586,7 @@ pub struct VmInner {
     /// none. Memory the GPU may still reach is held until the card's engine
     /// completes all of them.
     last_job: [core::sync::atomic::AtomicU64; RINGS],
+    entities: IrqSafeSpinLock<EntityReceipts>,
     /// This space's PASID, allocated on first use.
     pasid: IrqSafeSpinLock<Option<crate::amdgpu_vmid::PasidHandle>>,
     /// `amdgpu_vm_tlb_seq`: bumped whenever a mapping is removed, so a
@@ -947,6 +967,50 @@ impl VmInner {
         self.last_job[ring].store(ticket, core::sync::atomic::Ordering::Release);
     }
 
+    /// Allocate lifetime tracking before queue admission. On first use of a
+    /// new entity, reclaim closed contexts only after their actual hardware
+    /// fences retired. Backend callbacks run outside the VM lock.
+    pub(crate) fn entity_receipt(
+        &self,
+        timeline: u64,
+        health: &Arc<crate::amdgpu_ctx::Health>,
+        engine: &Arc<dyn crate::amdgpu_cs::Submitter>,
+    ) -> Result<Arc<EntityReceipt>, FsError> {
+        let closed: Vec<_> = {
+            let entities = self.entities.lock();
+            if let Some(receipt) = entities.get(&timeline) {
+                return Ok(receipt.clone());
+            }
+            entities
+                .iter()
+                .filter(|(_, r)| r.health.strong_count() == 0)
+                .map(|(k, r)| (*k, r.clone()))
+                .collect()
+        };
+        let mut closed = closed;
+        closed.retain(|(_, r)| {
+            r.ticket() == 0
+                || r.engine
+                    .upgrade()
+                    .is_some_and(|engine| engine.retired(r.ticket()))
+        });
+        let mut entities = self.entities.lock();
+        for (key, _) in &closed {
+            entities.remove(key);
+        }
+        if let Some(receipt) = entities.get(&timeline) {
+            return Ok(receipt.clone());
+        }
+        entities.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
+        let receipt = Arc::new(EntityReceipt {
+            ticket: core::sync::atomic::AtomicU64::new(0),
+            health: Arc::downgrade(health),
+            engine: Arc::downgrade(engine),
+        });
+        entities.insert(timeline, receipt.clone());
+        Ok(receipt)
+    }
+
     /// This space's PASID — what the IH VMID LUT maps a job's VMID to, so a
     /// fault names its client — allocated on first use.
     pub fn pasid(&self) -> Option<crate::amdgpu_vmid::Pasid> {
@@ -1031,11 +1095,19 @@ impl VmInner {
         pending
     }
 
-    /// The last job submitted in this space on each ring that ran one.
+    /// Validate the unlocked dependency scan under placement admission. Mapping
+    /// changes invalidate clear_at and a new kernel fence advances the epoch.
+    pub(crate) fn kernel_fences_clear(&self) -> bool {
+        let state = self.kernel_fences.lock();
+        state.clear_at == Some(narf_filesystem::dma_buf::DmaResv::kernel_fence_epoch())
+    }
+
+    /// All independent execution timelines which may still use this VM.
     pub fn last_jobs(&self) -> Vec<u64> {
         self.last_job
             .iter()
             .map(|t| t.load(core::sync::atomic::Ordering::Acquire))
+            .chain(self.entities.lock().values().map(|r| r.ticket()))
             .filter(|&t| t != 0)
             .collect()
     }
@@ -1060,6 +1132,7 @@ impl VmInner {
             root: IrqSafeSpinLock::new(None),
             tables: IrqSafeSpinLock::new(0),
             card,
+            entities: IrqSafeSpinLock::new(EntityReceipts::default()),
             last_job: [const { core::sync::atomic::AtomicU64::new(0) }; RINGS],
             pasid: IrqSafeSpinLock::new(None),
             tlb_seq: core::sync::atomic::AtomicU64::new(0),

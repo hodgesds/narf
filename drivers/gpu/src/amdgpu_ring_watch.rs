@@ -39,7 +39,7 @@ struct Failure {
 /// readers may call `progress`; a hung ring stays frozen through reset/replay.
 #[derive(Debug, Default)]
 pub struct RingWatch {
-    /// Published ticket IDs in scheduler order, including across replay.
+    /// Published ticket IDs in hardware emission order, including across replay.
     pending: VecDeque<u32>,
     /// A reservation has no descriptor until emission. The index owns the
     /// descriptor in place while gang publication and reset change its fence.
@@ -134,27 +134,16 @@ impl RingWatch {
             job,
             health,
         });
-        // Gangs and single-ring drainers can emit in different order from
-        // reservation. Append the usual ordered case in constant time.
-        if self
-            .pending
-            .back()
-            .is_none_or(|&last| reached(ticket, last))
-        {
-            if self.pending.is_empty() {
-                self.front_since = now;
-            }
-            self.pending.push_back(ticket);
-        } else {
-            let at = self
-                .pending
-                .partition_point(|&prior| reached(ticket, prior));
-            if at == 0 {
-                self.front_since = now;
-            }
-            self.pending.insert(at, ticket);
+        // Recovery must replay hardware emission order, including when
+        // a ready entity passed an older reservation.
+        if self.pending.is_empty() {
+            self.front_since = now;
         }
+        self.pending.push_back(ticket);
         ticket
+    }
+    pub(crate) fn scheduled(&self, ticket: u32) -> bool {
+        !matches!(self.live.get(&ticket), Some(None))
     }
     pub fn busy(&self) -> bool {
         !self.pending.is_empty()
@@ -657,7 +646,7 @@ mod tests {
         ring_watch_reserved_ticket_waits_for_publication
     );
 
-    fn ring_watch_out_of_order_emission_completes_in_ticket_order() -> TestResult {
+    fn ring_watch_retirement_follows_emission_order() -> TestResult {
         // A gang constituent and a single-ring job reserve in one order
         // and emit in the other: the later ticket's hardware fence
         // passing must not complete the earlier ticket before it runs.
@@ -668,7 +657,8 @@ mod tests {
         // Later ticket emits first (physical 10), earlier second (11).
         w.submitted(later, 10, job(1), health.clone(), 0);
         w.submitted(earlier, 11, job(1), health, 0);
-        if w.progress(10, 1) != 0 {
+        let done = w.progress(10, 1);
+        if !w.retired(done, later) || w.retired(done, earlier) {
             return TestResult::Fail("later emission completed the earlier ticket early");
         }
         if w.progress(11, 2) != later || w.busy() {
@@ -678,7 +668,7 @@ mod tests {
     }
     kernel_test_in!(
         "drivers/gpu/amdgpu_cs",
-        ring_watch_out_of_order_emission_completes_in_ticket_order
+        ring_watch_retirement_follows_emission_order
     );
     fn ring_watch_holes_survive_later_completions_and_reset() -> TestResult {
         let mut w = RingWatch::new();

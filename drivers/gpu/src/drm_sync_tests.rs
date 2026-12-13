@@ -924,6 +924,10 @@ impl crate::amdgpu_cs::Submitter for Engine {
             Ok(ticket)
         })
     }
+    fn scheduled(&self, ticket: u64) -> bool {
+        let ring = (ticket >> 32) as u32;
+        self.issued[self.index(ring)].load(Ordering::SeqCst) >= ticket as u32
+    }
     fn signalled(&self, ticket: u64) -> bool {
         let ring = (ticket >> 32) as u32;
         self.completed[self.index(ring)].load(Ordering::SeqCst) >= ticket as u32
@@ -1523,6 +1527,45 @@ fn sync_bo_list_ioctl() -> TestResult {
 }
 kernel_test_in!("drivers/gpu/drm-sync", sync_bo_list_ioctl);
 
+fn cs_polls_listed_buffer_before_taking_placement_once() -> TestResult {
+    const CARD: u32 = 0x7ffe_0533;
+    struct Probe(AtomicU32);
+    impl narf_filesystem::DrmFence for Probe {
+        fn is_signalled(&self) -> bool {
+            assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
+            self.0.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        fn wait(&self, _: u64) -> bool {
+            self.is_signalled()
+        }
+    }
+    let rig = Rig::new(CARD);
+    let listed = rig.bo(4096);
+    let probe = Arc::new(Probe(AtomicU32::new(0)));
+    rig.gem
+        .object(listed)
+        .unwrap()
+        .dma_buf()
+        .resv
+        .add_fence(probe.clone(), narf_filesystem::dma_buf::DmaResvUsage::Write);
+    let (_entries, body) = bo_handles_chunk(&[listed]);
+    crate::amdgpu_cs::register_submitter(CARD, Engine::new(false));
+    let result = rig.cs(
+        u::AMDGPU_HW_IP_GFX,
+        &[(u::AMDGPU_CHUNK_ID_BO_HANDLES, body)],
+        0,
+    );
+    crate::amdgpu_cs::unregister_submitter(CARD);
+    assert!(result.is_ok());
+    assert_eq!(probe.0.load(Ordering::Relaxed), 1);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm-sync",
+    cs_polls_listed_buffer_before_taking_placement_once
+);
+
 /// Implicit sync as `amdgpu_cs_sync_rings` / `amdgpu_cs_submit`: the job
 /// becomes the writer of every listed buffer and of the user fence buffer,
 /// never of an unlisted one; a fence of the open's own address space does
@@ -1613,12 +1656,10 @@ fn sync_implicit_sync_follows_linux() -> TestResult {
                     return Some("a foreign job waits for the shared buffer's writer");
                 }
                 // The writer's fence travelled with the queued job: its
-                // context is the (card, ring 0) context of the writer's
-                // job fence.
-                if !engine
-                    .last_dep_contexts()
-                    .contains(&Some(u64::from(card) << 32))
-                {
+                // context identifies the writer's ordered graphics entity.
+                if !engine.last_dep_contexts().contains(&Some(
+                    rig.ctx.health(rig.ctx_id).unwrap().timeline(0, false),
+                )) {
                     return Some("the writer fence travels with the foreign job");
                 }
             }
