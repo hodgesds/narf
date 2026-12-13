@@ -7,6 +7,7 @@
 //! Linux behaviour it reproduces (`fs/jbd2/recovery.c`, `fs/jbd2/journal.c`,
 //! `fs/ext4/super.c`).
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
