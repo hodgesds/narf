@@ -62,9 +62,21 @@
 
 use alloc::vec::Vec;
 
-use narf_bus::MmioRegion;
+use crate::platform::{responsive_spin_until, Deadline, MmioRegion};
+
+#[cfg(feature = "module")]
+use crate::platform::DmaBuffer;
+#[cfg(feature = "builtin")]
 use narf_io::{alloc_coherent, DmaBuffer};
+#[cfg(feature = "builtin")]
 use narf_lib::id::DomainId;
+
+fn bus_addr(buffer: &DmaBuffer) -> u64 {
+    #[cfg(feature = "builtin")]
+    return buffer.dma_addr().raw();
+    #[cfg(feature = "module")]
+    buffer.bus_addr()
+}
 
 use super::{BtPcieError, CSR_HBUS_TARG_WRPTR};
 
@@ -277,11 +289,16 @@ pub struct Rings {
 
 impl Rings {
     /// Allocate everything and fill in the context-information block.
-    pub fn alloc() -> Result<Self, BtPcieError> {
+    pub fn alloc(#[cfg(feature = "module")] token: u64) -> Result<Self, BtPcieError> {
+        #[cfg(feature = "builtin")]
+        let alloc =
+            |len| alloc_coherent(len, DomainId::DRIVER_0).map_err(|_| BtPcieError::NoMemory);
+        #[cfg(feature = "module")]
+        let alloc = |len| DmaBuffer::alloc(token, len);
+
         let layout = RingLayout::new();
-        let desc = alloc_coherent(layout.total as usize, DomainId::DRIVER_0)
-            .map_err(|_| BtPcieError::NoMemory)?;
-        if desc.dma_addr().raw() % DMA_ALIGN != 0 {
+        let desc = alloc(layout.total as usize)?;
+        if bus_addr(&desc) % DMA_ALIGN != 0 {
             return Err(BtPcieError::NoMemory);
         }
         // The device reads the whole block; leftover heap bytes would
@@ -295,16 +312,10 @@ impl Rings {
         let mut tx_bufs = Vec::with_capacity(TX_DESCS as usize);
         let mut rx_bufs = Vec::with_capacity(RX_DESCS as usize);
         for _ in 0..TX_DESCS {
-            tx_bufs.push(
-                alloc_coherent(BUFFER_SIZE, DomainId::DRIVER_0)
-                    .map_err(|_| BtPcieError::NoMemory)?,
-            );
+            tx_bufs.push(alloc(BUFFER_SIZE)?);
         }
         for _ in 0..RX_DESCS {
-            rx_bufs.push(
-                alloc_coherent(BUFFER_SIZE, DomainId::DRIVER_0)
-                    .map_err(|_| BtPcieError::NoMemory)?,
-            );
+            rx_bufs.push(alloc(BUFFER_SIZE)?);
         }
 
         let rings = Self {
@@ -319,7 +330,7 @@ impl Rings {
     }
 
     fn phys_at(&self, off: u64) -> u64 {
-        self.desc.dma_addr().raw() + off
+        bus_addr(&self.desc) + off
     }
 
     fn write_u16(&self, off: u64, v: u16) {
@@ -451,13 +462,6 @@ impl Rings {
     /// copy `payload` into it, prefixed by the 4-byte packet type.
     fn prepare_tx(&self, index: u16, pkt_type: u32, payload: &[u8]) {
         let tfd = self.layout.tfds + index as u64 * TFD_BYTES;
-        // Clear the whole descriptor first: the reserved fields must
-        // not carry a previous transmission's bits.
-        for i in 0..TFD_BYTES {
-            // SAFETY: `tfd + i` is inside the descriptor allocation.
-            unsafe { core::ptr::write_volatile(self.desc.cpu_mut_ptr_at::<u8>(tfd + i), 0) };
-        }
-
         let buf = &self.tx_bufs[index as usize];
         let total = HCI_TYPE_LEN + payload.len();
         let type_bytes = pkt_type.to_le_bytes();
@@ -467,16 +471,24 @@ impl Rings {
             unsafe { core::ptr::write_volatile(buf.cpu_mut_ptr_at::<u8>(i as u64), *b) };
         }
 
-        // `type` stays 0; `size` is at byte 1 and `addr` at byte 4.
-        self.write_u16(tfd + 1, total as u16);
-        self.write_u64(tfd + 4, buf.dma_addr().raw());
+        // The packed length and address are unaligned. Write the complete
+        // descriptor before publishing the ring index to the controller.
+        let mut descriptor = [0; TFD_BYTES as usize];
+        descriptor[1..3].copy_from_slice(&(total as u16).to_le_bytes());
+        descriptor[4..12].copy_from_slice(&bus_addr(buf).to_le_bytes());
+        for (i, byte) in descriptor.into_iter().enumerate() {
+            // SAFETY: tfd identifies a complete driver-owned descriptor.
+            unsafe {
+                core::ptr::write_volatile(self.desc.cpu_mut_ptr_at::<u8>(tfd + i as u64), byte)
+            };
+        }
     }
 
     /// Post one packet and ring the TX doorbell.
     ///
     /// # Safety
     /// `csr` must be this controller's mapped BAR0.
-    pub unsafe fn transmit(
+    pub(super) unsafe fn transmit(
         &self,
         csr: &MmioRegion,
         pkt_type: u32,
@@ -502,9 +514,9 @@ impl Rings {
         // The device retires the TFD by advancing the TX completion
         // ring's head. Polled rather than waiting on the MSI-X
         // completion interrupt.
-        let done = narf_scheduler::responsive_spin_until(
+        let done = responsive_spin_until(
             || self.tx_completions_pending(),
-            narf_time::Deadline::after_ms(TX_WAIT_TIMEOUT_MS),
+            Deadline::after_ms(TX_WAIT_TIMEOUT_MS),
         );
         if !done {
             return Err(BtPcieError::TxTimeout);
@@ -527,7 +539,7 @@ impl Rings {
         // `tag` is the low 16 bits; the completion echoes it back so
         // the driver knows which buffer holds the data.
         self.write_u16(frbd, index);
-        self.write_u64(frbd + 8, self.rx_bufs[index as usize].dma_addr().raw());
+        self.write_u64(frbd + 8, bus_addr(&self.rx_bufs[index as usize]));
     }
 
     /// Fill every FRBD before the device is started. The doorbell is
@@ -544,7 +556,7 @@ impl Rings {
     ///
     /// # Safety
     /// `csr` must be this controller's mapped BAR0.
-    pub unsafe fn start_rx(&self, csr: &MmioRegion) {
+    pub(super) unsafe fn start_rx(&self, csr: &MmioRegion) {
         // Every descriptor is armed, so the head wraps back to 0 and
         // the doorbell publishes the full ring.
         self.set_tr_hia(RXQ_NUM, 0);
@@ -565,7 +577,7 @@ impl Rings {
     ///
     /// # Safety
     /// `csr` must be this controller's mapped BAR0.
-    pub unsafe fn rearm_rx(&self, csr: &MmioRegion) {
+    pub(super) unsafe fn rearm_rx(&self, csr: &MmioRegion) {
         for q in 0..NUM_QUEUES {
             self.set_tr_hia(q, 0);
             self.set_tr_tia(q, 0);
@@ -585,7 +597,7 @@ impl Rings {
     ///
     /// # Safety
     /// `csr` must be this controller's mapped BAR0.
-    pub unsafe fn receive(&self, csr: &MmioRegion) -> Option<(u32, Vec<u8>)> {
+    pub(super) unsafe fn receive(&self, csr: &MmioRegion) -> Option<(u32, Vec<u8>)> {
         let cr_tia = self.cr_tia(RXQ_NUM);
         let cr_hia = self.cr_hia(RXQ_NUM);
         if cr_tia == cr_hia || cr_tia >= RX_DESCS {
@@ -598,20 +610,23 @@ impl Rings {
         let urbd1 = self.read_u32(self.layout.urbd1s + cr_tia as u64 * URBD1_BYTES);
         let tag = (urbd1 & 0xFFFF) as u16;
 
-        let payload = if tag < RX_DESCS {
-            self.read_rx_buffer(tag)
-        } else {
-            None
-        };
+        let frbd_head = self.tr_hia(RXQ_NUM);
+        let next_tia = (cr_tia + 1) % RX_DESCS;
+        if tag >= RX_DESCS || frbd_head >= RX_DESCS {
+            // An invalid tag proves no buffer ownership. Retire just
+            // the completion and keep the remaining RX buffers armed.
+            self.set_cr_tia(RXQ_NUM, next_tia);
+            return None;
+        }
+        let payload = self.read_rx_buffer(tag);
 
         // Re-arm the buffer and hand it back regardless of whether
         // the packet decoded: leaving it out would shrink the ring
         // every time a malformed packet arrived.
-        self.prepare_rx(tag.min(RX_DESCS - 1));
-        let next_tia = (cr_tia + 1) % RX_DESCS;
+        self.prepare_rx(tag);
         self.set_cr_tia(RXQ_NUM, next_tia);
 
-        let frbd_next = (self.tr_hia(RXQ_NUM) + 1) % RX_DESCS;
+        let frbd_next = (frbd_head + 1) % RX_DESCS;
         self.set_tr_hia(RXQ_NUM, frbd_next);
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         // SAFETY: caller-asserted mapped CSR window.

@@ -54,6 +54,7 @@ pub mod kabi_ctl;
 pub mod kabi_data;
 pub mod kabi_data_rx;
 pub mod kabi_data_xdp;
+pub mod kabi_hci;
 pub mod kabi_macsec;
 pub mod kabi_net;
 pub mod kabi_pci_firmware;
@@ -366,6 +367,7 @@ fn install_bus_call_gate() {
 fn module_context_retired(owner: u64, token: u64) {
     device_pm::retire(owner, token);
     module_block::retire_token(owner, token);
+    kabi_hci::retire_token(owner, token);
     usb_wifi::retire_token(owner, token);
     kabi_net::retire_token(owner, token);
     kabi_ctl::retire_token(owner, token);

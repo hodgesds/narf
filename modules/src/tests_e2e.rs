@@ -3204,6 +3204,59 @@ fn e2e_iwlwifi_module_registration() -> TestResult {
 }
 kernel_test_in!("modules/e2e/iwlwifi", e2e_iwlwifi_module_registration);
 
+/// Load the real Intel PCIe Bluetooth module, including its firmware,
+/// DMA, power and HCI imports, in a guest with no Intel Bluetooth device.
+fn e2e_btintel_pcie_module_registration() -> TestResult {
+    use narf_bus::driver_match::{__module_thunk_for_test, count};
+    const INTEL: u16 = 0x8086;
+    const IDS: [u16; 6] = [0x4d76, 0xa876, 0xe376, 0xe476, 0xd346, 0x6e74];
+    let Some(initramfs) = narf_initramfs::staged() else {
+        return TestResult::Skip("kernel booted without a test initramfs");
+    };
+    let Some((_, staged)) = initramfs
+        .iter_files()
+        .find(|(name, _)| *name == "lib/modules/test-fixtures/btintel_pcie.ko.lz4")
+    else {
+        return TestResult::Fail("Intel PCIe Bluetooth module fixture absent");
+    };
+    fresh_state(0);
+    let abi = crate::symbols::compute_abi_hash();
+    crate::symbols::set_kernel_abi(abi);
+    let Some(image) = stamp_fixture_abi(staged, abi) else {
+        return TestResult::Fail("Intel PCIe Bluetooth module has no ABI placeholder");
+    };
+    let before = count();
+    let module = match sys_init_module_with_params(&image, "") {
+        Ok(module) => module,
+        Err(_) => return TestResult::Fail("Intel PCIe Bluetooth module failed to load"),
+    };
+    let ok = module.name() == "btintel_pcie"
+        && *module.state.lock() == crate::lifecycle::ModuleState::Live
+        && count() == before + IDS.len()
+        && IDS
+            .iter()
+            .all(|&id| __module_thunk_for_test(INTEL, id).is_some_and(|probe| probe(0, 0) == -19))
+        && __module_thunk_for_test(INTEL, 0xe340).is_none();
+    drop(module);
+    if sys_delete_module("btintel_pcie").is_err()
+        || count() != before
+        || IDS
+            .iter()
+            .any(|&id| __module_thunk_for_test(INTEL, id).is_some())
+    {
+        return TestResult::Fail("Intel PCIe Bluetooth unload left a match");
+    }
+    if ok {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("Intel PCIe Bluetooth module probe registration mismatch")
+    }
+}
+kernel_test_in!(
+    "modules/e2e/btintel-pcie",
+    e2e_btintel_pcie_module_registration
+);
+
 // ── Helper kept around so the test harness sees a use of `String`
 // even on toolchains that elide unused imports during macro expansion.
 #[allow(dead_code)]

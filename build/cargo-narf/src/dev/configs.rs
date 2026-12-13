@@ -1163,7 +1163,7 @@ mod tests {
     }
 
     #[test]
-    fn release_composition_stages_realtek_and_nvme_without_autoloading_them() {
+    fn release_composition_stages_optional_modules_with_autoload_disabled() {
         use crate::dev::{composition, config_module_crates};
 
         let root = workspace_root();
@@ -1180,7 +1180,11 @@ mod tests {
             .collect();
         assert_eq!(
             optional_modules,
-            ["narf-drivers-net-realtek", "narf-drivers-nvme"]
+            [
+                "narf-drivers-net-realtek",
+                "narf-drivers-nvme",
+                "narf-drivers-bluetooth-btintel-pcie",
+            ]
         );
         assert_eq!(
             composition::boot_arguments(&plan),
@@ -1244,8 +1248,8 @@ mod tests {
             .map(|(group, key, _)| module_crate_manifest(group, key))
             .collect();
 
-        // Release config and composition supply the six wired and storage
-        // modules. The explicit list supplies the 12 keyless crates.
+        // Release config and composition supply seven modules. The
+        // explicit list supplies the 12 keyless crates.
         let efi = release_yml_step(&text, "Build native EFI image (x86_64)");
         assert!(
             efi.contains("--config release"),
@@ -1253,7 +1257,7 @@ mod tests {
         );
         assert!(
             efi.contains("--composition packaging/release-modules.toml"),
-            "x86_64 efi-image must stage the optional Realtek and NVMe modules"
+            "x86_64 efi-image must stage the optional release modules"
         );
         let efi_list = release_yml_list_items(efi);
         assert_eq!(
@@ -1339,10 +1343,8 @@ mod tests {
 
     #[test]
     fn release_yml_publish_keeps_per_arch_ko_assets_distinct() {
-        // Both arches build the same `.ko` file names (x86_64 18,
-        // aarch64 24 — `forcedeth`, `i40e`, `igb`, `ixgbe`,
-        // `rtl8139` and `vmxnet3` are built in on x86_64), so the
-        // publish job must not merge `release-modules-x86_64` and
+        // The two sets share many `.ko` file names. The publish
+        // job must not merge `release-modules-x86_64` and
         // `release-modules-aarch64` into one directory (the second
         // download overwrites the first and only one arch ships,
         // issue #3126). Pin the per-arch download dirs and the
@@ -1370,8 +1372,8 @@ mod tests {
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
         assert!(
-            stage.contains("-eq 42"),
-            "staging step must check 42 staged assets (18 x86_64 + 24 aarch64): {stage}"
+            stage.contains("-eq 43"),
+            "staging step must check 43 staged assets (19 x86_64 + 24 aarch64): {stage}"
         );
     }
 }

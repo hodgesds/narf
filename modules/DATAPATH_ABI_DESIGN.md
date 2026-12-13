@@ -1194,3 +1194,24 @@ narf_mmio_write64(dev, bar, off, value) -> i32
   the device context retires; an adapter whose context is gone answers
   `-ENODEV` without calling the module, and the kernel never calls a
   module from inside one of the module's own export calls.
+
+## PCI Bluetooth HCI transport
+
+`narf_hci_register(dev, send, receive)` requires the Bluetooth capability
+and a current PCI Bluetooth device context owned by the calling module.
+Both callbacks are in that module's image and run through the existing
+module call gate. The device token and standard H4 packet type are passed
+separately from a buffer borrowed for the duration of the call. Command,
+ACL and SCO sends return zero or a negative errno. Event, ACL and SCO
+receives return a byte count, zero for an empty queue, or a negative errno.
+The host rejects an out-of-range byte count and keeps the HCI objects on
+the kernel side of the boundary.
+
+Registration schedules the host HCI initialization sequence. The host
+publishes the HCI index only after that sequence succeeds.
+`narf_hci_control(dev, op)` uses operation 0 for status (`-EAGAIN` pending,
+0 ready, `-EIO` failed), 1 and 2 to park and resume the transport during
+system sleep, and 3 to withdraw it. Device retire and module unload also
+withdraw pending and ready transports. A withdrawn transport refuses
+callbacks and loses its HCI index, connections, and pump. Module execution
+references and the PCI context's capability still gate each callback.

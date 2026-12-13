@@ -26,18 +26,23 @@
 extern crate alloc;
 
 use alloc::collections::VecDeque;
+#[cfg(feature = "builtin")]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+#[cfg(feature = "builtin")]
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use crate::platform::Lock;
 
+#[cfg(feature = "builtin")]
 use narf_bluetooth::hci::{Command, Event};
+#[cfg(feature = "builtin")]
 use narf_bluetooth::transport::{HciTransport, TransportError};
 
-use super::rings::{HCI_ACL_PKT, HCI_CMD_PKT, HCI_EVT_PKT, HCI_ISO_PKT, HCI_SCO_PKT};
-use super::{BtIntelPcie, BtPcieError};
+use super::rings::{HCI_ACL_PKT, HCI_EVT_PKT, HCI_ISO_PKT, HCI_SCO_PKT};
+#[cfg(feature = "builtin")]
+use super::{rings::HCI_CMD_PKT, BtIntelPcie, BtPcieError};
 
 /// Most packets of one class held before the transport starts
 /// dropping. Sized for the burst a controller can produce between
@@ -45,6 +50,7 @@ use super::{BtIntelPcie, BtPcieError};
 pub const QUEUE_DEPTH: usize = 64;
 
 /// Map a transport-layer failure onto the HCI transport's vocabulary.
+#[cfg(feature = "builtin")]
 fn map_err(e: BtPcieError) -> TransportError {
     match e {
         // The device stopped retiring descriptors, or was never
@@ -67,9 +73,9 @@ fn map_err(e: BtPcieError) -> TransportError {
 /// about a `(type word, bytes)` pair, and none of it needs DMA.
 #[derive(Debug)]
 pub struct RxQueues {
-    events: IrqSafeSpinLock<VecDeque<Event>>,
-    acl: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
-    sco: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    events: Lock<VecDeque<Vec<u8>>>,
+    acl: Lock<VecDeque<Vec<u8>>>,
+    sco: Lock<VecDeque<Vec<u8>>>,
     dropped: AtomicU64,
     malformed: AtomicU64,
 }
@@ -78,9 +84,9 @@ impl RxQueues {
     /// Empty queues.
     pub fn new() -> Self {
         Self {
-            events: IrqSafeSpinLock::new(VecDeque::new()),
-            acl: IrqSafeSpinLock::new(VecDeque::new()),
-            sco: IrqSafeSpinLock::new(VecDeque::new()),
+            events: Lock::new(VecDeque::new()),
+            acl: Lock::new(VecDeque::new()),
+            sco: Lock::new(VecDeque::new()),
             dropped: AtomicU64::new(0),
             malformed: AtomicU64::new(0),
         }
@@ -112,7 +118,7 @@ impl RxQueues {
     /// The newest packet is the one dropped: the queued ones are
     /// older, and for ACL that means they are earlier in an L2CAP
     /// stream that has a better chance of being useful in order.
-    fn push_bounded<T>(&self, q: &IrqSafeSpinLock<VecDeque<T>>, item: T) {
+    fn push_bounded<T>(&self, q: &Lock<VecDeque<T>>, item: T) {
         let mut q = q.lock();
         if q.len() >= QUEUE_DEPTH {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -128,12 +134,13 @@ impl RxQueues {
     /// ordering between them to get wrong.
     pub fn file(&self, ty: u32, pkt: Vec<u8>) {
         match ty {
-            HCI_EVT_PKT => match Event::decode(&pkt) {
-                Some(e) => self.push_bounded(&self.events, e),
-                None => {
-                    self.malformed.fetch_add(1, Ordering::Relaxed);
-                }
-            },
+            HCI_EVT_PKT
+                if pkt
+                    .get(1)
+                    .is_some_and(|&len| pkt.len() >= 2 + usize::from(len)) =>
+            {
+                self.push_bounded(&self.events, pkt);
+            }
             HCI_ACL_PKT => self.push_bounded(&self.acl, pkt),
             HCI_SCO_PKT | HCI_ISO_PKT => self.push_bounded(&self.sco, pkt),
             _ => {
@@ -142,9 +149,15 @@ impl RxQueues {
         }
     }
 
-    /// Take the oldest queued event.
-    pub fn pop_event(&self) -> Option<Event> {
+    /// Take the oldest queued event body.
+    pub(crate) fn pop_event_bytes(&self) -> Option<Vec<u8>> {
         self.events.lock().pop_front()
+    }
+
+    /// Take the oldest queued event.
+    #[cfg(feature = "builtin")]
+    pub fn pop_event(&self) -> Option<Event> {
+        Event::decode(&self.pop_event_bytes()?)
     }
 
     /// Take the oldest queued ACL packet.
@@ -165,11 +178,13 @@ impl Default for RxQueues {
 }
 
 /// HCI transport over the Intel PCIe DMA rings.
+#[cfg(feature = "builtin")]
 pub struct BtIntelPcieTransport {
     dev: Arc<BtIntelPcie>,
     rx: RxQueues,
 }
 
+#[cfg(feature = "builtin")]
 impl fmt::Debug for BtIntelPcieTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (events, acl, sco) = self.rx.depths();
@@ -183,6 +198,7 @@ impl fmt::Debug for BtIntelPcieTransport {
     }
 }
 
+#[cfg(feature = "builtin")]
 impl BtIntelPcieTransport {
     /// Wrap a controller whose firmware is already running.
     pub fn new(dev: Arc<BtIntelPcie>) -> Self {
@@ -205,6 +221,7 @@ impl BtIntelPcieTransport {
     }
 }
 
+#[cfg(feature = "builtin")]
 impl HciTransport for BtIntelPcieTransport {
     fn send_command(&self, cmd: &Command) -> Result<(), TransportError> {
         // `encode` produces opcode-LE + parameter length + parameters,

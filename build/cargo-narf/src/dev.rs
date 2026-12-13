@@ -5327,6 +5327,11 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
     ("narf-drivers-wireless-rtl", "rtl", "rtl"),
     // Sc / BE20x-BE21x over the KABI.
     ("narf-drivers-wireless-iwlwifi", "iwlwifi", "iwlwifi"),
+    (
+        "narf-drivers-bluetooth-btintel-pcie",
+        "btintel_pcie",
+        "Intel PCIe Bluetooth",
+    ),
 ];
 
 /// Every dual-build driver package whose `.ko` the kernel-test image stages
@@ -5364,6 +5369,10 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-wireless-rtw", &["modules/e2e/rtw88"]),
     ("narf-drivers-wireless-rtl", &["modules/e2e/rtl"]),
     ("narf-drivers-wireless-iwlwifi", &["modules/e2e/iwlwifi"]),
+    (
+        "narf-drivers-bluetooth-btintel-pcie",
+        &["modules/e2e/btintel-pcie"],
+    ),
 ];
 
 /// The kernel-test subtree every driver `.ko` fixture smoke lives under.
@@ -6088,13 +6097,12 @@ mod narf_versions_tests {
 
     #[test]
     fn kernel_abi_hash_matches_golden() {
-        // Golden value, updated in #3311 (7 narf_fs_* exports added;
-        // previously 0x7589_bc24 from #2944). The hash folds the whole
+        // Golden value after adding the module HCI exports. The hash folds the whole
         // `kernel_abi!` table, so any export add/remove/signature change
         // moves it — update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x6d8a_612e
+            0x1cdf_0a6c
         );
     }
 

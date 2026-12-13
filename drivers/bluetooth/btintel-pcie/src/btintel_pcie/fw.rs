@@ -48,7 +48,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::platform::{log, responsive_spin_until, Deadline};
+
+#[cfg(feature = "builtin")]
 use narf_capabilities::{Cap, Read};
+#[cfg(feature = "builtin")]
 use narf_firmware::FirmwareRegistry;
 
 use super::rings::{HCI_CMD_PKT, HCI_EVT_PKT};
@@ -204,6 +208,7 @@ pub const HWID_BZRIW: u8 = 0x22;
 pub const DSBR_EFI_VAR: &str = "UefiCnvCommonDSBR";
 
 /// Vendor GUID for [`DSBR_EFI_VAR`].
+#[cfg(feature = "builtin")]
 pub const DSBR_EFI_GUID: narf_efi::runtime::EfiGuid = narf_efi::runtime::EfiGuid::new(
     0xe65d_8884,
     0xd4af,
@@ -405,6 +410,8 @@ pub enum FwError {
     MalformedVersion,
     /// The firmware registry has no blob under this name.
     FirmwareMissing(String),
+    /// The firmware blob exceeds the module's bounded image allocation.
+    FirmwareTooLarge(usize),
     /// The image is too short to contain its headers.
     ImageTooShort(usize),
     /// The CSS header version word is not one this driver handles.
@@ -851,7 +858,7 @@ impl<'a> Session<'a> {
         self.dev.send_packet(HCI_CMD_PKT, &pkt)?;
 
         let mut outcome: Option<Result<Vec<u8>, FwError>> = None;
-        let done = narf_scheduler::responsive_spin_until(
+        let done = responsive_spin_until(
             || {
                 while let Some((code, ev)) = self.next_event() {
                     match code {
@@ -897,7 +904,7 @@ impl<'a> Session<'a> {
                 }
                 false
             },
-            narf_time::Deadline::after_ms(timeout_ms),
+            Deadline::after_ms(timeout_ms),
         );
 
         match outcome {
@@ -911,7 +918,7 @@ impl<'a> Session<'a> {
 
     /// Drain pending events until `pred` holds or the deadline passes.
     fn wait_until(&mut self, timeout_ms: u64, pred: fn(&Self) -> bool) -> Result<(), FwError> {
-        let ok = narf_scheduler::responsive_spin_until(
+        let ok = responsive_spin_until(
             || {
                 while self.next_event().is_some() {
                     if pred(self) {
@@ -920,7 +927,7 @@ impl<'a> Session<'a> {
                 }
                 pred(self)
             },
-            narf_time::Deadline::after_ms(timeout_ms),
+            Deadline::after_ms(timeout_ms),
         );
         if ok {
             Ok(())
@@ -995,51 +1002,84 @@ impl<'a> Session<'a> {
 
 // ── Orchestration ───────────────────────────────────────────────────
 
+/// Access to firmware verified by the kernel registry and the fixed EFI
+/// DSBR variable. The blob is borrowed only for the duration of the callback.
+pub(crate) trait Source {
+    fn with_blob<T>(
+        &self,
+        name: &str,
+        use_blob: impl FnOnce(&[u8]) -> Result<T, FwError>,
+    ) -> Result<T, FwError>;
+
+    fn dsbr(&self) -> Option<u32>;
+}
+
+#[cfg(feature = "builtin")]
+impl Source for Cap<FirmwareRegistry, Read> {
+    fn with_blob<T>(
+        &self,
+        name: &str,
+        use_blob: impl FnOnce(&[u8]) -> Result<T, FwError>,
+    ) -> Result<T, FwError> {
+        let cap =
+            narf_firmware::open(name, self).map_err(|_| FwError::FirmwareMissing(name.into()))?;
+        let view =
+            narf_firmware::view_of(&cap).map_err(|_| FwError::FirmwareMissing(name.into()))?;
+        use_blob(view.bytes)
+    }
+
+    fn dsbr(&self) -> Option<u32> {
+        // SAFETY: bring-up runs in task context, with runtime services
+        // installed for the life of the kernel.
+        unsafe { narf_efi::runtime::get_variable(DSBR_EFI_VAR, &DSBR_EFI_GUID) }
+            .ok()
+            .as_deref()
+            .and_then(parse_dsbr_variable)
+    }
+}
+
 /// Open a firmware blob and run one download stage against it.
 ///
 /// Returns the boot address the image wants to be started from.
-pub fn download_image(
+fn download_image(
     session: &mut Session<'_>,
-    auth: &Cap<FirmwareRegistry, Read>,
+    source: &impl Source,
     ver: &IntelVersionTlv,
 ) -> Result<u32, FwError> {
     let name = fw_name(ver, "sfi");
-    let cap =
-        narf_firmware::open(&name, auth).map_err(|_| FwError::FirmwareMissing(name.clone()))?;
-    let view = narf_firmware::view_of(&cap).map_err(|_| FwError::FirmwareMissing(name.clone()))?;
-    let image = view.bytes;
+    source.with_blob(&name, |image| {
+        if image.len() < RSA_HEADER_LEN {
+            return Err(FwError::ImageTooShort(image.len()));
+        }
 
-    if image.len() < RSA_HEADER_LEN {
-        return Err(FwError::ImageTooShort(image.len()));
-    }
+        let boot = scan_boot_params(image).ok_or(FwError::NoBootAddress)?;
 
-    let boot = scan_boot_params(image).ok_or(FwError::NoBootAddress)?;
+        let headers = plan_header_fragments(image, ver.hw_variant(), ver.sbe_type)?;
+        let payload = plan_payload_fragments(image, PAYLOAD_OFFSET)?;
 
-    let headers = plan_header_fragments(image, ver.hw_variant(), ver.sbe_type)?;
-    let payload = plan_payload_fragments(image, PAYLOAD_OFFSET)?;
+        log!(
+            "  btintel-pcie: {name} ({} bytes), boot 0x{:08x}, fw {}-{}.{}",
+            image.len(),
+            boot.boot_addr,
+            boot.fw_build_num,
+            boot.fw_build_ww,
+            boot.fw_build_yy
+        );
 
-    narf_console::klog!(
-        "  btintel-pcie: {name} ({} bytes), boot 0x{:08x}, fw {}-{}.{}",
-        image.len(),
-        boot.boot_addr,
-        boot.fw_build_num,
-        boot.fw_build_ww,
-        boot.fw_build_yy
-    );
+        session.secure_send_result = None;
+        for f in headers.iter().chain(payload.iter()) {
+            session.secure_send(f.kind, &image[f.offset..f.offset + f.len])?;
+        }
 
-    session.secure_send_result = None;
-    for f in headers.iter().chain(payload.iter()) {
-        session.secure_send(f.kind, &image[f.offset..f.offset + f.len])?;
-    }
-
-    // The bootloader verifies the whole image only once the last
-    // fragment lands, and reports the verdict as a vendor event.
-    session.wait_until(DOWNLOAD_TIMEOUT_MS, |s| s.secure_send_result.is_some())?;
-    match session.secure_send_result {
-        Some(0) => Ok(boot.boot_addr),
-        Some(r) => Err(FwError::SecureSendFailed(r)),
-        None => Err(FwError::Timeout),
-    }
+        // The bootloader verifies the whole image only once the last
+        // fragment lands, and reports the verdict as a vendor event.
+        session.wait_until(DOWNLOAD_TIMEOUT_MS, |s| s.secure_send_result.is_some())?;
+        match session.secure_send_result {
+            Some(0) => Ok(boot.boot_addr),
+            Some(r) => Err(FwError::SecureSendFailed(r)),
+            None => Err(FwError::Timeout),
+        }
+    })
 }
 
 /// Apply a device-configuration (DDC) file, if one is present.
@@ -1047,24 +1087,23 @@ pub fn download_image(
 /// The controller works without it, so a missing or rejected file is
 /// reported and otherwise ignored — same as `btintel_load_ddc_config`
 /// being called for effect only.
-pub fn load_ddc(
+fn load_ddc(
     session: &mut Session<'_>,
-    auth: &Cap<FirmwareRegistry, Read>,
+    source: &impl Source,
     ver: &IntelVersionTlv,
 ) -> Result<usize, FwError> {
     let name = fw_name(ver, "ddc");
-    let cap =
-        narf_firmware::open(&name, auth).map_err(|_| FwError::FirmwareMissing(name.clone()))?;
-    let view = narf_firmware::view_of(&cap).map_err(|_| FwError::FirmwareMissing(name.clone()))?;
-    let records = plan_ddc_records(view.bytes)?;
-    for r in &records {
-        session.cmd_sync(
-            OP_INTEL_WRITE_DDC,
-            &view.bytes[r.offset..r.offset + r.len],
-            CMD_TIMEOUT_MS,
-        )?;
-    }
-    Ok(records.len())
+    source.with_blob(&name, |image| {
+        let records = plan_ddc_records(image)?;
+        for r in &records {
+            session.cmd_sync(
+                OP_INTEL_WRITE_DDC,
+                &image[r.offset..r.offset + r.len],
+                CMD_TIMEOUT_MS,
+            )?;
+        }
+        Ok(records.len())
+    })
 }
 
 /// Hand the controller its board's BRI drive strength.
@@ -1073,26 +1112,17 @@ pub fn load_ddc(
 /// image combination does not take the command. A platform with no
 /// DSBR variable still gets the command, with the disabled default —
 /// that is what Linux sends when the UEFI read fails.
-pub fn set_dsbr(
+fn set_dsbr(
     session: &mut Session<'_>,
     ver: &IntelVersionTlv,
+    source: &impl Source,
 ) -> Result<Option<[u8; 2]>, FwError> {
     if !dsbr_required(ver.hw_variant(), ver.img_type, cnvx_top_step(ver.cnvi_top)) {
         return Ok(None);
     }
 
-    // SAFETY: EFI runtime services are installed for the life of the
-    // kernel and this runs in a driver bring-up context, not from an
-    // interrupt handler, which is the contract `get_variable` states.
-    let raw = unsafe { narf_efi::runtime::get_variable(DSBR_EFI_VAR, &DSBR_EFI_GUID) };
-    let dsbr = raw
-        .ok()
-        .as_deref()
-        .and_then(parse_dsbr_variable)
-        .unwrap_or(0);
-
-    let params = dsbr_command_params(dsbr);
-    narf_console::klog!(
+    let params = dsbr_command_params(source.dsbr().unwrap_or(0));
+    log!(
         "  btintel-pcie: dsbr enable {:#04x} value {:#04x}",
         params[0],
         params[1]
@@ -1113,10 +1143,7 @@ pub fn set_event_mask(session: &mut Session<'_>) -> Result<(), FwError> {
 /// Mirrors `btintel_bootloader_setup_tlv`: download, boot, re-read the
 /// version, and if the part landed in its intermediate loader, do it
 /// once more to reach the operational image.
-pub fn setup(
-    dev: &BtIntelPcie,
-    auth: &Cap<FirmwareRegistry, Read>,
-) -> Result<IntelVersionTlv, FwError> {
+pub(crate) fn setup(dev: &BtIntelPcie, source: &impl Source) -> Result<IntelVersionTlv, FwError> {
     let mut session = Session::new(dev);
     let mut ver = session.read_version()?;
 
@@ -1129,40 +1156,40 @@ pub fn setup(
     }
 
     if ver.bdaddr_unconfigured() {
-        narf_console::klog!("  btintel-pcie: no device address configured");
+        log!("  btintel-pcie: no device address configured");
     }
 
     // Already operational — nothing to download.
     if ver.img_type != IMG_OP {
-        let boot_addr = download_image(&mut session, auth, &ver)?;
+        let boot_addr = download_image(&mut session, source, &ver)?;
         session.boot(boot_addr)?;
         ver = session.read_version()?;
 
         // The board's BRI drive strength has to reach the controller
         // before the operational image loads; Linux fails setup if
         // this command does.
-        set_dsbr(&mut session, &ver)?;
+        set_dsbr(&mut session, &ver, source)?;
 
         // Parts with an intermediate loader land in the IML first;
         // the operational image is a second download through it.
         if ver.img_type == IMG_IML {
-            let boot_addr = download_image(&mut session, auth, &ver)?;
+            let boot_addr = download_image(&mut session, source, &ver)?;
             session.boot(boot_addr)?;
             ver = session.read_version()?;
         }
     }
 
-    match load_ddc(&mut session, auth, &ver) {
-        Ok(n) => narf_console::klog!("  btintel-pcie: applied {n} DDC record(s)"),
+    match load_ddc(&mut session, source, &ver) {
+        Ok(n) => log!("  btintel-pcie: applied {n} DDC record(s)"),
         Err(FwError::FirmwareMissing(name)) => {
-            narf_console::klog!("  btintel-pcie: no DDC file {name}, continuing")
+            log!("  btintel-pcie: no DDC file {name}, continuing")
         }
-        Err(e) => narf_console::klog!("  btintel-pcie: DDC load failed: {e:?}"),
+        Err(e) => log!("  btintel-pcie: DDC load failed: {e:?}"),
     }
 
     // Informational only; the controller is usable without it.
     if let Err(e) = set_event_mask(&mut session) {
-        narf_console::klog!("  btintel-pcie: set event mask failed: {e:?}");
+        log!("  btintel-pcie: set event mask failed: {e:?}");
     }
 
     Ok(ver)

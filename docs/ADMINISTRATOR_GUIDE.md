@@ -268,7 +268,7 @@ domain and cannot be moved by a module parameter.
 
 ### Release module set (v7.0.0 and later)
 
-The x86_64 release stages 18 unsigned modules in the EFI initramfs. The
+The x86_64 release stages 19 unsigned modules in the EFI initramfs. The
 image build ABI-stamps them for its kernel. It autoloads 16 via
 `modules_load=` before PCI probing.
 
@@ -278,16 +278,19 @@ image build ABI-stamps them for its kernel. It autoloads 16 via
 - Realtek and NVMe are built in for RTL8127 and physical NVMe support,
   including root mount. `packaging/release-modules.toml` stages their
   narrower module builds with autoload disabled.
+- Intel PCIe Bluetooth is built in on x86_64. The same composition
+  stages `btintel_pcie` with autoload disabled.
 
 The aarch64 release EFI image uses built-in drivers. Its packages and
-release assets ship the x86_64 module set plus forcedeth, i40e, igb,
-ixgbe, rtl8139 and vmxnet3, for a total of 24.
+release assets ship 24 modules, including forcedeth, i40e, igb,
+ixgbe, rtl8139 and vmxnet3. Intel PCIe Bluetooth ships for x86_64.
 
 Packages install modules under `/usr/lib/narf/modules/<version>/`. Release
 assets use the name `<stem>-<arch>.ko`. On x86_64, packages and assets use
 the image build's ABI-stamped copies for the four module-only drivers and
-the optional Realtek and NVMe modules. The other 12 x86_64 modules and all
-24 aarch64 modules use standalone builds without a `--kernel-abi` stamp.
+the optional Realtek, NVMe and Intel PCIe Bluetooth modules. The other
+12 x86_64 modules and all 24 aarch64 modules use standalone builds without
+a `--kernel-abi` stamp.
 When loading an optional module on a compatible kernel, per-symbol CRCs
 are checked, dependencies must already be live, and the domain rules above
 apply.

@@ -9,8 +9,8 @@
 #     the driver needs the PCIe bus).
 #   * `module`: built to a loadable `.ko` via `cargo narf build build-module
 #     --package narf-drivers-bluetooth-btintel-pcie --no-default-features
-#     --features module`. Registration-only: the probe thunk returns -ENOSYS;
-#     it registers the driver's PCI ids through `narf_register_pci_driver`.
+#     --features module`. Uses the same controller and firmware logic over
+#     the PCI, firmware and Bluetooth HCI device ABI.
 #
 # Tests gate on a dedicated `kernel-test` feature implying `builtin`.
 
@@ -35,7 +35,9 @@ builtin = [
     "dep:narf-firmware", "dep:narf-init", "dep:narf-io", "dep:narf-lib",
     "dep:narf-power", "dep:narf-scheduler", "dep:narf-time",
 ]
-module = []
+module = ["dep:narf-module-rt"]
+# Allow the loadable driver to claim the devices during boot.
+module-only = []
 kernel-test = ["builtin", "dep:narf-kernel-test", "narf-bluetooth/kernel-test"]
 
 [dependencies]
@@ -51,6 +53,7 @@ narf-firmware     = { path = "../../../firmware", optional = true }
 narf-init         = { path = "../../../init", optional = true }
 narf-io           = { path = "../../../io", optional = true }
 narf-lib          = { path = "../../../lib", optional = true }
+narf-module-rt    = { path = "../../../modules/rt", optional = true }
 narf-power        = { path = "../../../power", optional = true }
 narf-scheduler    = { path = "../../../scheduler", optional = true }
 narf-time         = { path = "../../../time", optional = true }
