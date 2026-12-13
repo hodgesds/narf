@@ -253,7 +253,9 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
                 } else if park_reexecute_on_fd(
                     ctx,
                     endpoint.ops.as_ref(),
-                    narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR,
+                    narf_filesystem::POLL_OUT
+                        | narf_filesystem::POLL_ERR
+                        | narf_filesystem::POLL_HUP,
                 ) {
                     return;
                 } else {
@@ -284,7 +286,9 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
                 } else if park_reexecute_on_fd(
                     ctx,
                     endpoint.ops.as_ref(),
-                    narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR,
+                    narf_filesystem::POLL_OUT
+                        | narf_filesystem::POLL_ERR
+                        | narf_filesystem::POLL_HUP,
                 ) {
                     return;
                 } else {
@@ -294,8 +298,11 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
             }
             Err(narf_filesystem::FsError::WouldBlock) => break,
             Err(narf_filesystem::FsError::BrokenPipe) => {
-                raise_signal_pending(task, 13);
+                // Linux raises SIGPIPE only when nothing was sent
+                // (`unix_stream_sendmsg` `out_pipe`); a successful
+                // prefix returns its count with no signal.
                 if total == 0 {
+                    raise_signal_pending(task, 13);
                     ctx.set_return(errno_ret(EPIPE));
                     return;
                 }

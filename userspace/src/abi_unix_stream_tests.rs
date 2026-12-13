@@ -637,3 +637,114 @@ kernel_test_in!(
     "syscall_abi/unix_stream",
     smoke_abi_unix_stream_wayland_proxy_forwarder
 );
+
+// ── Peer read-side close / reset reporting ──────────────────────────────
+
+const POLLIN: u16 = 0x1;
+const POLLERR: u16 = 0x8;
+const POLLHUP: u16 = 0x10;
+const SHUT_RD: u64 = 0;
+const MSG_NOSIGNAL: u64 = 0x4000;
+const EPIPE_ERR: i64 = -32;
+const ECONNRESET_ERR: i64 = -104;
+
+fn poll_revents(fd: u64, events: u16) -> Result<u16, &'static str> {
+    let mut pfd = [0u8; 8];
+    pfd[0..4].copy_from_slice(&(fd as i32).to_ne_bytes());
+    pfd[4..6].copy_from_slice(&events.to_ne_bytes());
+    let r = call(Syscall::Poll.raw(), a2(pfd.as_mut_ptr() as u64, 1, 0)).ok_or("poll status")?;
+    if r < 0 {
+        return Err("poll failed");
+    }
+    Ok(u16::from_ne_bytes(pfd[6..8].try_into().unwrap()))
+}
+
+fn shutdown(fd: u64, how: u64) -> Result<i64, &'static str> {
+    call(Syscall::SocketShutdown.raw(), a1(fd, how)).ok_or("shutdown status")
+}
+
+fn send_nosignal(fd: u64, buf: &[u8]) -> Result<i64, &'static str> {
+    call(
+        Syscall::SocketSend.raw(),
+        a3(
+            fd,
+            buf.as_ptr() as u64,
+            buf.len() as u64,
+            MSG_DONTWAIT | MSG_NOSIGNAL,
+        ),
+    )
+    .ok_or("send status")
+}
+
+/// A writer parked on EPOLLOUT with a full send ring must wake when the
+/// peer shuts down its read side: Linux `unix_poll` reports the socket
+/// writable-for-error (OUT|HUP) and the next send is EPIPE. Clearing
+/// POLLOUT for a full-but-closed ring stranded the writer forever —
+/// the closed ring never publishes again — so a WebSocket client over
+/// the socket hung until its peer tore the connection down.
+fn smoke_abi_unix_stream_full_writer_wakes_on_peer_shutdown_rd() -> TestResult {
+    with_setup(|| {
+        let (a, b) = stream_pair()?;
+        let filled = sends_until_eagain(a, 4096, 100);
+        let before = pollout(a);
+        let shut = shutdown(b, SHUT_RD);
+        let revents = poll_revents(a, POLLOUT);
+        let next = send_nosignal(a, b"x");
+        close(a);
+        close(b);
+        if filled? == 0 {
+            return Err("send ring never filled (test too weak)");
+        }
+        if before? {
+            return Err("POLLOUT reported with a full send ring");
+        }
+        if shut? != 0 {
+            return Err("shutdown(SHUT_RD) failed");
+        }
+        if revents? & (POLLOUT | POLLHUP) != POLLOUT | POLLHUP {
+            return Err("full writer not woken OUT|HUP by peer shutdown(SHUT_RD)");
+        }
+        if next? != EPIPE_ERR {
+            return Err("send after peer shutdown(SHUT_RD) was not EPIPE");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/unix_stream",
+    smoke_abi_unix_stream_full_writer_wakes_on_peer_shutdown_rd
+);
+
+/// Peer closes with our data unread: Linux `unix_release_sock` latches
+/// ECONNRESET on our socket — poll reports POLLERR, and a recv that
+/// finds its queue empty reports ECONNRESET once (`sock_error`) before
+/// plain EOF.
+fn smoke_abi_unix_stream_close_with_unread_resets() -> TestResult {
+    with_setup(|| {
+        let (a, b) = stream_pair()?;
+        let sent = send(a, b"unread");
+        close(b);
+        let revents = poll_revents(a, POLLIN);
+        let mut buf = [0u8; 16];
+        let first = recv(a, &mut buf, MSG_DONTWAIT);
+        let second = recv(a, &mut buf, MSG_DONTWAIT);
+        close(a);
+        if sent? != 6 {
+            return Err("setup send failed");
+        }
+        if revents? & POLLERR == 0 {
+            return Err("poll did not report POLLERR after peer close with unread data");
+        }
+        if first? != ECONNRESET_ERR {
+            return Err("recv after peer close with unread data was not ECONNRESET");
+        }
+        if second? != 0 {
+            return Err("recv after the one-shot ECONNRESET was not EOF");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/unix_stream",
+    smoke_abi_unix_stream_close_with_unread_resets
+);
