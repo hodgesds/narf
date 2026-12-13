@@ -12049,7 +12049,20 @@ fn smoke_btrfs_mount_options_installed_root() -> TestResult {
         Ok(o) if o.read_only => {}
         _ => return TestResult::Fail("ro must parse"),
     }
+    match parse("fatal_errors=panic") {
+        Ok(o) if o.fatal_errors_panic == Some(true) => {}
+        _ => return TestResult::Fail("fatal_errors=panic must parse"),
+    }
+    match parse("fatal_errors=bug") {
+        Ok(o) if o.fatal_errors_panic == Some(false) => {}
+        _ => return TestResult::Fail("fatal_errors=bug must parse"),
+    }
     for bad in [
+        // ext4's spelling; Linux btrfs refuses it, and accepting it as a
+        // no-op silently dropped a requested panic.
+        "errors=panic",
+        "errors=remount-ro",
+        "fatal_errors=continue",
         "clear_cache",
         "space_cache=v1",
         "space_cache",

@@ -1659,6 +1659,9 @@ pub struct VolCore<B: BlockDevice> {
     log_gen: core::sync::atomic::AtomicU64,
     /// `notreelog`.
     notreelog: core::sync::atomic::AtomicBool,
+    /// `fatal_errors=panic`: panic when a transaction aborts instead of
+    /// continuing read-only.
+    fatal_errors_panic: core::sync::atomic::AtomicBool,
     /// Discard mode (Linux `fs_info->mount_opt` `DISCARD_*`): 0 = off,
     /// 1 = sync, 2 = async. Set at mount (the device default, or an
     /// explicit option) and by remount.
@@ -2143,6 +2146,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             self.core
                 .notreelog
                 .store(notreelog, core::sync::atomic::Ordering::Release);
+        }
+        // `fatal_errors=` is the filesystem's too, with the same
+        // leave-it-alone rule when a remount does not name it.
+        if let Some(panic) = options.fatal_errors_panic {
+            self.core
+                .fatal_errors_panic
+                .store(panic, core::sync::atomic::Ordering::Release);
         }
         // `discard` is the filesystem's too: a mount or remount that does
         // not name it leaves the mode as it is (the mount default, or the
@@ -3790,6 +3800,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             log_full_commit: core::sync::atomic::AtomicU64::new(0),
             log_gen: core::sync::atomic::AtomicU64::new(0),
             notreelog: core::sync::atomic::AtomicBool::new(false),
+            fatal_errors_panic: core::sync::atomic::AtomicBool::new(false),
             discard_mode: core::sync::atomic::AtomicU8::new(0),
             discards: IrqSafeSpinLock::new(crate::discard::DiscardQueue::default()),
             discard_limits: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -4141,6 +4152,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Whether `fsync` may use the tree-log (`notreelog` unset).
     pub(crate) fn treelog_enabled(&self) -> bool {
         !self.notreelog.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether an aborted transaction panics (`fatal_errors=panic`)
+    /// instead of leaving the filesystem read-only.
+    pub(crate) fn fatal_errors_panics(&self) -> bool {
+        self.fatal_errors_panic
+            .load(core::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether `fsync`s of generation `gen` must commit (Linux
@@ -4833,6 +4851,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 job.as_ref().map_or(0, |job| job.gen),
                 self.durable_gen(),
             );
+            if self.fatal_errors_panics() {
+                panic!("btrfs: writing out the commit failed ({error:?}); fatal_errors=panic");
+            }
             return Err(error);
         }
         Ok(())
