@@ -579,7 +579,7 @@ pub struct VmInner {
     /// Kernel work mapped buffers wait on (a clear of fresh VRAM), which
     /// every job in this space waits for: Linux's VM update syncs to its
     /// BOs' KERNEL fences, and each job to the VM update.
-    kernel_fences: KernelFences,
+    kernel_fences: IrqSafeSpinLock<KernelFences>,
 }
 
 impl core::ops::Deref for VmState {
@@ -866,17 +866,24 @@ pub(crate) async fn relocate(
     result
 }
 
-/// [`VmState`]'s kernel fences (`dyn DrmFence` has no `Debug`).
-struct KernelFences(IrqSafeSpinLock<Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>>);
-impl core::ops::Deref for KernelFences {
-    type Target = IrqSafeSpinLock<Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
+/// VM update dependencies and the last complete, empty reservation scan.
+#[derive(Default)]
+struct KernelFences {
+    held: Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>,
+    revision: u64,
+    clear_at: Option<u64>,
+}
+
+impl KernelFences {
+    fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.clear_at = None;
     }
 }
+
 impl core::fmt::Debug for KernelFences {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} kernel fences", self.0.lock().len())
+        write!(f, "{} kernel fences", self.held.len())
     }
 }
 
@@ -963,14 +970,23 @@ impl VmInner {
     /// Make every later job in this space wait for `fences` too.
     pub fn depend_on(&self, fences: Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>) {
         if !fences.is_empty() {
-            self.kernel_fences.lock().extend(fences);
+            let mut state = self.kernel_fences.lock();
+            state.invalidate();
+            state.held.extend(fences);
         }
     }
 
     /// The kernel fences a job here must still wait for, forgetting those
     /// that have signalled.
     pub fn kernel_fences(&self) -> Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>> {
-        let mut held = self.kernel_fences.lock().clone();
+        let epoch = narf_filesystem::dma_buf::DmaResv::kernel_fence_epoch();
+        let (mut held, revision) = {
+            let state = self.kernel_fences.lock();
+            if state.clear_at == Some(epoch) {
+                return Vec::new();
+            }
+            (state.held.clone(), state.revision)
+        };
         // Move fences can be attached after GEM_VA established a mapping.
         // Snapshot BO identities first; never query driver fences under the
         // mappings lock, since progress can retire resources from this VM.
@@ -1000,10 +1016,17 @@ impl VmInner {
         }
         // Sampled unlocked: a driver fence may take its device's locks.
         let (done, pending): (Vec<_>, Vec<_>) = held.into_iter().partition(|f| f.is_signalled());
+        let mut state = self.kernel_fences.lock();
         if !done.is_empty() {
-            self.kernel_fences
-                .lock()
+            state
+                .held
                 .retain(|f| !done.iter().any(|d| alloc::sync::Arc::ptr_eq(d, f)));
+        }
+        // A mapping or VM dependency added while callbacks ran invalidates
+        // this scan. A concurrent reservation publication changes the epoch,
+        // so caching the *starting* epoch cannot hide that fence.
+        if pending.is_empty() && state.revision == revision {
+            state.clear_at = Some(epoch);
         }
         pending
     }
@@ -1041,7 +1064,7 @@ impl VmInner {
             pasid: IrqSafeSpinLock::new(None),
             tlb_seq: core::sync::atomic::AtomicU64::new(0),
             owner: core::sync::atomic::AtomicU64::new(0),
-            kernel_fences: KernelFences(IrqSafeSpinLock::new(Vec::new())),
+            kernel_fences: IrqSafeSpinLock::new(KernelFences::default()),
         }
     }
 
@@ -1179,6 +1202,11 @@ impl VmInner {
             } else {
                 Vec::new()
             };
+            // An already-fenced BO may become visible without any new fence
+            // publication. CLEAR and UNMAP only remove objects or split aliases.
+            if object.is_some() {
+                self.kernel_fences.lock().invalidate();
+            }
             map.insert(mapping.va, Entry { mapping, object });
             removed
         };

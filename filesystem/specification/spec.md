@@ -1361,7 +1361,10 @@ is the compatibility wrapper and panics on failed registration. The existing
 synchronous, allocation-free, no-await relocation contract is unchanged.
 `DmaResv::generation` counts fence additions without allocating or
 sampling driver fences, so a caller that saw no unsignalled fence can later
-prove none was added.
+prove none was added. `DmaResv::kernel_fence_epoch() -> u64` changes on
+each batch that publishes KERNEL work to any reservation, including imports
+and same-context replacement. A consumer can reuse an empty KERNEL-fence
+scan while the epoch sampled before the scan and its buffer set stay current.
 
 `FileOps::sync_io()` marks an object whose small reads and writes are plain
 calls, as every Linux `file_operations` entry is (`eventfd_read`,

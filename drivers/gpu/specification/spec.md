@@ -4935,7 +4935,10 @@ accesses; an epoch change invalidates an unconsumed readback. A reset, timeout
 or device loss never signals unfinished kernel work as complete. Recovery
 publication restarts queued work. CS re-samples live mapped/listed BO KERNEL
 fences under placement admission and after attempted promotion, with bounded
-waits before publishing user work. NO_CPU_ACCESS also rejects forged GEM and
+waits before publishing user work. A VM reuses an empty mapped-fence scan
+until a reservation publishes KERNEL work, a BO mapping is added or replaced,
+or the VM acquires an explicit kernel dependency. Listed BOs are checked
+on every admission. NO_CPU_ACCESS also rejects forged GEM and
 PRIME CPU mappings after a move into GTT. Completed deferred
 holds can be retired while checking progress; `amdgpu_cs::retire` samples
 completion callbacks outside its resource lock, then revalidates tickets.
