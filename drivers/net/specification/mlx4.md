@@ -209,7 +209,9 @@ poll the driver requests another pass to service newly submitted work.
 The HCR waits check GO and the posted toggle, with a 10-second command
 budget capped by the 60-second overall bring-up deadline. Command timeout
 is terminal. Required SET_PORT failures abort initialization. QUERY_PORT
-runs at most once per second after bring-up; cached carrier reflects it.
+runs at most once per second after bring-up. Its last successful carrier and
+speed sample survives transient query errors. A terminal HCR timeout withdraws
+carrier and ends link polling.
 Completed mailboxes are freed; hardware-resident DMA and timed-out mailboxes
 are pinned on every exit, including built-in failure. This trades retained
 memory for avoiding DMA into freed pages. Reset/drain/rebind is open.

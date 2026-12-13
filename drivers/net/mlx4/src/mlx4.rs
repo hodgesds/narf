@@ -1296,21 +1296,17 @@ impl Mlx4Eth {
         Ok(port::decode_query_port(&mb))
     }
     fn refresh_link(&self) -> Result<(), Mlx4Error> {
-        match self.query_port() {
-            Ok(info) => {
-                let mut nic = self.nic_state.lock();
-                nic.link_up = info.link_up;
-                nic.speed_mbps = info.speed_mbps;
-                Ok(())
-            }
-            Err(error) => {
-                self.nic_state.lock().link_up = false;
-                Err(error)
-            }
-        }
+        let info = self.query_port()?;
+        let mut nic = self.nic_state.lock();
+        nic.link_up = info.link_up;
+        nic.speed_mbps = info.speed_mbps;
+        Ok(())
     }
     /// At most one bounded link query per second; permanently stop after HCR timeout.
     pub fn poll_link(&self) {
+        if self.controller_failed.load(Ordering::Acquire) {
+            return;
+        }
         {
             let mut next = self.next_link_poll.lock();
             if next.is_some_and(|d| !d.expired()) {
@@ -1318,7 +1314,13 @@ impl Mlx4Eth {
             }
             *next = Some(narf_time::Deadline::after_ms(1000));
         }
-        let _ = self.refresh_link();
+        // A transient query failure supplies no carrier sample. Only a
+        // terminal command timeout withdraws the last observed link here.
+        if matches!(self.refresh_link(), Err(Mlx4Error::CmdTimeout)) {
+            let mut nic = self.nic_state.lock();
+            nic.link_up = false;
+            nic.speed_mbps = None;
+        }
     }
 
     // ── Datapath: TX ─────────────────────────────────────────────────

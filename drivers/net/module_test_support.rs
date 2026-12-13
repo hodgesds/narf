@@ -16,6 +16,8 @@ use std::{
 pub static CLOCK: AtomicU64 = AtomicU64::new(0);
 pub static STEP: AtomicU64 = AtomicU64::new(100);
 pub static MODEL: LazyLock<Mutex<Model>> = LazyLock::new(|| Mutex::new(Model::default()));
+type MmioReadHook = fn(&mut Model, u64, u64) -> Option<u32>;
+
 #[derive(Default)]
 pub struct Model {
     pub vendor: u16,
@@ -89,6 +91,7 @@ pub struct Model {
     pub wq_cpu: usize,
     pub qp_context: Vec<u8>,
     pub mlx4_page_size_set: bool,
+    pub mlx4_link_down: bool,
     pub icm: BTreeMap<u64, u64>,
     pub mtt_base: u64,
     pub mlx4_reset_done: bool,
@@ -106,7 +109,7 @@ pub struct Model {
     /// write is stored, and before every MMIO read (`Some` overrides the
     /// stored value).
     pub write_hook: Option<fn(&mut Model, u64, u64, u32)>,
-    pub read_hook: Option<fn(&mut Model, u64, u64) -> Option<u32>>,
+    pub read_hook: Option<MmioReadHook>,
     pub pci_ids: Vec<(u16, u16)>,
     pub revision: u8,
     pub dma_bits: Vec<u32>,
@@ -485,7 +488,7 @@ impl Model {
             }
         }
         if op == 0x43 {
-            out[0] = 0x80;
+            out[0] = if self.mlx4_link_down { 0 } else { 0x80 };
             out[0x12..0x18].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
         }
         if op == 0x56 {
@@ -730,7 +733,7 @@ fn read(bar: u64, off: u64) -> u32 {
     assert_eq!(m.power_state, 0, "MMIO read in D3 at {off:x}");
     let read_hook = m.read_hook;
     if let Some(hook) = read_hook {
-        if let Some(value) = hook(&mut *m, bar, off) {
+        if let Some(value) = hook(&mut m, bar, off) {
             return value;
         }
     }
@@ -755,7 +758,7 @@ fn write(bar: u64, off: u64, value: u32, width: usize) {
     m.regs.insert((bar, off), value);
     let write_hook = m.write_hook;
     if let Some(hook) = write_hook {
-        hook(&mut *m, bar, off, value);
+        hook(&mut m, bar, off, value);
         return;
     }
     if m.vendor == 0x10ec {
