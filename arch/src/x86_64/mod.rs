@@ -34,6 +34,7 @@ pub mod io_port;
 pub mod ir;
 pub mod k10temp;
 pub mod kernel_ctx;
+pub mod kernel_fpu;
 pub mod keylocker;
 pub mod kpti;
 pub mod kvm_backend;
