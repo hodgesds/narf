@@ -278,6 +278,17 @@ fn probe_with_policy(
         *controller = Some(dev);
         GENERATION.fetch_add(1, Ordering::AcqRel);
     }
+    // PCI bus PM: firmware suspend already ran in the async phase. WoW
+    // self-arms `PciWake` + D3hot there; the bus layer reconciles in
+    // noirq (save + shared platform wake prepare, no D3 re-entry, PME
+    // left armed) and owns D-state/PME on the cold path, which
+    // previously delegated to a layer that never registered.
+    narf_power::pci_pm::register_async_prepared_pci_pm(
+        "mt76-pci-pm",
+        cap,
+        device,
+        alloc::sync::Arc::new(super::firmware_transport::wow_armed),
+    );
     // A reprobe after the boot-time firmware initcall starts provisioning
     // itself (Linux queues mt7921_init_work from every probe).
     if reprovision {

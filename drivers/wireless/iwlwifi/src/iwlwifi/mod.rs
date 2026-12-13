@@ -1683,6 +1683,16 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         chip.rf_candidates,
     );
 
+    // PCI bus PM: firmware suspend/resume already ran in the async
+    // phase. WoW gating is `device_may_wakeup`, which iwlwifi's own
+    // `.set_wakeup` (SET_WOWLAN) already drives, so the shim arms
+    // PME/_DSW in noirq without taking wakeup-source ownership.
+    narf_power::pci_pm::register_async_prepared_pci_pm(
+        "iwlwifi-pci-pm",
+        cap,
+        device,
+        alloc::sync::Arc::new(move || narf_bus::wakeup::device_may_wakeup(&device)),
+    );
     if let Some(owner) = startup {
         bootstrap::schedule(owner);
     }
