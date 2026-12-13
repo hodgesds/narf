@@ -4987,12 +4987,21 @@ impl SocketFile {
                         narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP,
                     );
                 }
-                if want_out {
-                    ready |= arm_one(
-                        tx.readiness(),
-                        narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP,
-                    );
-                }
+                // Always arm the send ring for ERR|HUP: epoll forces
+                // those bits into every registration, and a peer
+                // read-side close/reset publishes only on this ring.
+                // Arming it only for POLL_OUT interest left an
+                // IN-only waiter deaf to the reset.
+                ready |= arm_one(
+                    tx.readiness(),
+                    narf_filesystem::POLL_ERR
+                        | narf_filesystem::POLL_HUP
+                        | if want_out {
+                            narf_filesystem::POLL_OUT
+                        } else {
+                            0
+                        },
+                );
                 if ready != 0 {
                     if let Some(id) = one_shot_id {
                         rx.readiness().disarm(id);
@@ -5267,15 +5276,22 @@ impl SocketFile {
                 if rx.has_data() || rx.is_closed() {
                     bits |= narf_filesystem::POLL_IN;
                 }
-                if tx.has_space() {
+                // A reader-closed send ring is writable-for-error even
+                // when full: the parked writer must wake for EPIPE /
+                // ECONNRESET instead of waiting on space that a closed
+                // ring will never free.
+                if tx.has_space() || tx.is_closed() {
                     bits |= narf_filesystem::POLL_OUT;
                 }
-                if rx.is_closed() {
+                if rx.is_closed() || tx.reader_closed() {
                     bits |= narf_filesystem::POLL_HUP;
                 }
-                // `tcp_poll`: a non-empty error queue (timestamps) is
-                // EPOLLERR.
-                if self.domain != AF_UNIX && self.has_inet_err() {
+                // `unix_poll`: a pending `sk_err` (peer closed with
+                // unread data) is EPOLLERR. `tcp_poll`: a non-empty
+                // error queue (timestamps) is EPOLLERR.
+                if (self.domain == AF_UNIX && tx.reset_pending())
+                    || (self.domain != AF_UNIX && self.has_inet_err())
+                {
                     bits |= narf_filesystem::POLL_ERR;
                 }
                 bits
@@ -10231,7 +10247,7 @@ impl SocketFile {
                             tx.close();
                         }
                         if how == SHUT_RD || how == SHUT_RDWR {
-                            rx.close();
+                            rx.close_by_reader(false);
                         }
                         drop(state);
                         // Explicit shutdown must wake an infinite-timeout
@@ -12281,10 +12297,10 @@ impl SocketFile {
             }
             return Ok((n, None));
         }
-        let rx = match &*state {
-            SocketState::UnixConnected { rx, .. }
-            | SocketState::InetConnected { rx, .. }
-            | SocketState::Inet6Connected { rx, .. } => rx.clone(),
+        let (rx, tx) = match &*state {
+            SocketState::UnixConnected { rx, tx, .. }
+            | SocketState::InetConnected { rx, tx, .. }
+            | SocketState::Inet6Connected { rx, tx, .. } => (rx.clone(), tx.clone()),
             // Linux `unix_stream_read_generic` (net/unix/af_unix.c): a recv on a
             // never-connected AF_UNIX stream socket (`sk_state != TCP_ESTABLISHED`)
             // returns -EINVAL, NOT -ENOTCONN. INET/INET6 keep ENOTCONN (TCP
@@ -12311,7 +12327,19 @@ impl SocketFile {
         } else {
             rx.read(buf, preserve_cred_boundary)
         };
-        if n == 0 && !buf.is_empty() && !rx.is_closed() {
+        // `unix_stream_read_generic`: with the queue empty, a pending
+        // `sk_err` (peer closed with our data unread) is reported by
+        // `sock_error` — ECONNRESET once — instead of EOF/EAGAIN.
+        // Buffered peer data drains first (n > 0 above), and MSG_PEEK
+        // does not consume the error.
+        if n == 0
+            && !buf.is_empty()
+            && flags & MSG_PEEK == 0
+            && self.domain == AF_UNIX
+            && tx.take_reset()
+        {
+            Err(SockError::Stack(errno::ECONNRESET as i32))
+        } else if n == 0 && !buf.is_empty() && !rx.is_closed() {
             Err(SockError::WouldBlock)
         } else {
             Ok((n, None))
@@ -12714,10 +12742,18 @@ pub struct RingBuf {
     /// [`SocketFile::take_unix_reset`]). Consumed by `SO_ERROR` and by a
     /// blocking stream send woken from its wait.
     ///
-    /// LINUX-GAP: Linux also reports it as POLLERR and from a recv that
-    /// finds its queue empty (`unix_stream_read_generic` → `sock_error`);
-    /// NARF's poll and recv do not consult it yet.
+    /// Reported as POLLERR, from a recv that finds its queue empty
+    /// (`unix_stream_read_generic` → `sock_error`), from SO_ERROR, and
+    /// from a blocking send woken from its wait — once, like `sk_err`.
     reset: AtomicBool,
+    /// The endpoint that READS this ring shut down its read side or
+    /// closed: the writer's poll must report OUT|HUP (and ERR when
+    /// `reset` is latched) even when the ring is full, or a writer
+    /// parked on EPOLLOUT after WouldBlock is stranded forever — the
+    /// closed ring never publishes again. Distinct from `closed`,
+    /// which the writer's own SHUT_WR also sets and which must not
+    /// HUP its own poll.
+    reader_closed: AtomicBool,
     /// Whether the endpoint receiving from this ring currently requests
     /// automatic Unix credentials. The sender samples it at send time, just
     /// like Linux's `unix_maybe_add_creds(sk, other)`.
@@ -12750,6 +12786,7 @@ struct RingSample {
     data: bool,
     space: bool,
     closed: bool,
+    reset: bool,
 }
 
 struct RingInner {
@@ -12892,6 +12929,7 @@ impl RingBuf {
             }),
             closed: AtomicBool::new(false),
             reset: AtomicBool::new(false),
+            reader_closed: AtomicBool::new(false),
             capture_credentials: AtomicBool::new(false),
             owner_task: AtomicU64::new(0),
             // A fresh ring is empty: writable (has space), not readable, not
@@ -12975,20 +13013,28 @@ impl RingBuf {
             data,
             space,
             closed,
+            reset,
         } = sample;
         let readable = data || closed;
+        // A closed ring reports OUT even when full: a writer parked on
+        // EPOLLOUT must wake to discover EPIPE/ECONNRESET. Clearing OUT
+        // for a full-but-closed ring stranded it — no further publish
+        // ever comes from a closed ring.
+        let writable = space || closed;
         let add = (if readable {
             narf_filesystem::POLL_IN
         } else {
             0
-        }) | (if space { narf_filesystem::POLL_OUT } else { 0 })
-            | (if closed { narf_filesystem::POLL_HUP } else { 0 });
+        }) | (if writable { narf_filesystem::POLL_OUT } else { 0 })
+            | (if closed { narf_filesystem::POLL_HUP } else { 0 })
+            | (if reset { narf_filesystem::POLL_ERR } else { 0 });
         let clear = (if readable {
             0
         } else {
             narf_filesystem::POLL_IN
-        }) | (if space { 0 } else { narf_filesystem::POLL_OUT })
-            | (if closed { 0 } else { narf_filesystem::POLL_HUP });
+        }) | (if writable { 0 } else { narf_filesystem::POLL_OUT })
+            | (if closed { 0 } else { narf_filesystem::POLL_HUP })
+            | (if reset { 0 } else { narf_filesystem::POLL_ERR });
         if closed {
             // Every blocked reader/writer must observe EOF/EPIPE, even if no
             // remaining data operation can relay the wake to another waiter.
@@ -13030,6 +13076,7 @@ impl RingBuf {
             data: !g.buf.is_empty() || !g.packets.is_empty(),
             space: g.has_space(),
             closed: self.closed.load(Ordering::Acquire),
+            reset: self.reset.load(Ordering::Acquire),
         }
     }
 
@@ -13441,14 +13488,37 @@ impl RingBuf {
     /// left behind resets the writer (`unix_release_sock`). Latched before
     /// the close publishes POLL_HUP, so a writer woken by it sees the reset.
     fn close_reader(&self) {
-        if self.has_data() {
+        self.close_by_reader(true);
+    }
+
+    /// [`Self::close`] by the reading endpoint. `reset_if_unread` is
+    /// the final-close rule (`unix_release_sock`); an explicit
+    /// `shutdown(SHUT_RD)` latches no reset — the peer's next send is
+    /// EPIPE — but still marks the ring reader-closed so the writer's
+    /// poll reports OUT|HUP even when the ring is full.
+    fn close_by_reader(&self, reset_if_unread: bool) {
+        if reset_if_unread && self.has_data() {
             self.reset.store(true, Ordering::Release);
         }
+        self.reader_closed.store(true, Ordering::Release);
         self.close();
     }
 
+    fn reader_closed(&self) -> bool {
+        self.reader_closed.load(Ordering::Acquire)
+    }
+
+    fn reset_pending(&self) -> bool {
+        self.reset.load(Ordering::Acquire)
+    }
+
     fn take_reset(&self) -> bool {
-        self.reset.swap(false, Ordering::AcqRel)
+        let was = self.reset.swap(false, Ordering::AcqRel);
+        if was {
+            // Clear the latched POLLERR from the readiness cell.
+            self.sync_readiness(narf_filesystem::POLL_ERR);
+        }
+        was
     }
 
     fn close(&self) {
