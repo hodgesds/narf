@@ -51,6 +51,22 @@ pub async fn submit(cap: &Cap<AccelDevice, Compute>, job: ComputeJob) -> Result<
 pub async fn wait(cap: &Cap<AccelDevice, Read>, id: JobId) -> Result<(), AccelError>;
 ```
 
+### 3.3 Intel NPU firmware admission
+
+The built-in x86_64 Intel NPU driver reports PCI identity and buttress telemetry.
+For Lunar Lake (40xx) and Panther Lake or Wildcat Lake (50xx), PCI probe opens the
+firmware from the capability-gated registry. It tries
+`intel/vpu/vpu_<generation>_v1.bin` first and tries the `_v0.0.bin` name if the
+preferred name is absent. Include the vendor file in the initramfs so the registry
+can admit it before PCI probing. The registry applies the build's firmware policy.
+
+`IntelNpu::firmware` reports the chosen name, boot and JSM interface versions, and
+checked NPU virtual ranges for boot parameters, the version page, and runtime
+memory. Header admission rejects truncated images, unsupported formats, and
+overlapping or out-of-window mappings. Telemetry remains available when the
+image is absent or rejected. Device MMU enable, the firmware-ready IPC handshake,
+and compute submission are later stages.
+
 ## 4. P2PDMA Integration
 
 One of NARF's primary innovations is the ability to wire devices together.

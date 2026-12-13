@@ -22,5 +22,8 @@ futures = { version = "0.3", default-features = false }
 narf-kernel-test = { path = "../verification/kernel-test" }
 bitflags = "2.4"
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+narf-firmware = { path = "../firmware" }
+
 [features]
 kernel-test = []

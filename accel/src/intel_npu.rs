@@ -50,26 +50,21 @@
 //!   power, reports the tile fuse configuration, and owns the PLL.
 //!   Everything this module reads lives here.
 //!
-//! ## Scope, and why it stops where it does
-//!
-//! Identification and buttress telemetry only: IP generation, tile
-//! fuse configuration, ready/idle state, platform kind, and the
-//! current PLL frequency.
-//!
-//! Booting the NPU means loading a signed firmware image, standing up
-//! its MMU context, and driving the IPC and job queues. Linux cannot
-//! do it without the blob either — on this very machine it reports
-//! `ivpu_fw_request(): Failed to request firmware: -2` and gives up.
-//! A driver that claimed to bring up the NPU while having nothing to
-//! load onto it would be claiming something it cannot do, so this one
-//! does not: it reports what the buttress says and registers no
-//! [`crate::AccelDeviceTrait`].
+//! Probe reports the NPU's identity and buttress telemetry. It looks up the
+//! matching 40xx or 50xx firmware in the capability-gated registry and
+//! validates the cold-boot layout. Starting the image requires device MMU
+//! setup and an IPC ready handshake. Compute registration follows job-queue
+//! support.
 
 extern crate alloc;
 
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
-use narf_capabilities::{Cap, Write};
+use narf_capabilities::{Cap, CapError, CapOp, Read, Write};
+use narf_firmware::{FirmwareBlob, FirmwareError};
 use narf_lib::sync::IrqSafeSpinLock;
+
+mod firmware;
+pub use firmware::{ApiVersion, FirmwareLayout, FirmwareLayoutError, FirmwareRegion};
 
 // ── PCI device IDs ──────────────────────────────────────────────────
 //
@@ -122,6 +117,65 @@ pub enum IpGen {
     Ip60xx,
     /// A device id outside the table.
     Unknown,
+}
+
+// Linux v7.4-rc6 drivers/accel/ivpu/ivpu_fw.c: fw_names and ivpu_fw_request.
+fn firmware_names(generation: IpGen) -> Result<[&'static str; 2], FirmwareAdmissionError> {
+    match generation {
+        IpGen::Ip40xx => Ok(["intel/vpu/vpu_40xx_v1.bin", "intel/vpu/vpu_40xx_v0.0.bin"]),
+        IpGen::Ip50xx => Ok(["intel/vpu/vpu_50xx_v1.bin", "intel/vpu/vpu_50xx_v0.0.bin"]),
+        _ => Err(FirmwareAdmissionError::UnsupportedGeneration),
+    }
+}
+
+/// Why a firmware layout could not be obtained for a discovered NPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareAdmissionError {
+    UnsupportedGeneration,
+    Registry(FirmwareError),
+    Layout(FirmwareLayoutError),
+}
+
+/// The registry name and checked layout of the firmware selected for this device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntelNpuFirmware {
+    pub name: &'static str,
+    pub layout: FirmwareLayout,
+}
+
+struct InspectFirmware;
+
+impl CapOp<FirmwareBlob, Read> for InspectFirmware {
+    type Output = Result<IntelNpuFirmware, FirmwareAdmissionError>;
+
+    fn execute(self, cap: &Cap<FirmwareBlob, Read>) -> Result<Self::Output, CapError> {
+        Ok(narf_firmware::view_of(cap)
+            .map_err(FirmwareAdmissionError::Registry)
+            .and_then(|view| {
+                let layout =
+                    FirmwareLayout::parse(view.bytes).map_err(FirmwareAdmissionError::Layout)?;
+                Ok(IntelNpuFirmware {
+                    name: view.name,
+                    layout,
+                })
+            }))
+    }
+}
+
+fn inspect_firmware(generation: IpGen) -> Result<IntelNpuFirmware, FirmwareAdmissionError> {
+    let [preferred, legacy] = firmware_names(generation)?;
+    let auth = narf_firmware::trusted_loader_authority()
+        .and_then(|cap| cap.derive::<Read>().ok())
+        .ok_or(FirmwareAdmissionError::Registry(
+            FirmwareError::AuthorityRevoked,
+        ))?;
+    let blob = match narf_firmware::open(preferred, &auth) {
+        Err(FirmwareError::NotFound) => narf_firmware::open(legacy, &auth),
+        result => result,
+    }
+    .map_err(FirmwareAdmissionError::Registry)?;
+    blob.invoke(InspectFirmware)
+        .map_err(|_| FirmwareAdmissionError::Registry(FirmwareError::AuthorityRevoked))?
 }
 
 /// Buttress generation — `ivpu_hw_btrs_gen`. This is *not* the same
@@ -319,6 +373,8 @@ pub struct IntelNpu {
     pub status: u32,
     /// `TILE_FUSE` as read at probe.
     pub tile_fuse: u32,
+    /// The firmware admission result from PCI probe.
+    pub firmware: Result<IntelNpuFirmware, FirmwareAdmissionError>,
 }
 
 // SAFETY: `IntelNpu` has no interior mutability; both MMIO regions
@@ -374,14 +430,16 @@ impl IntelNpu {
             return Err(NpuError::DeviceGone);
         }
 
+        let ip_gen = ip_gen_for(device.id.device);
         Ok(Self {
             regv,
             regb,
             device_id: device.id.device,
-            ip_gen: ip_gen_for(device.id.device),
+            ip_gen,
             btrs_gen,
             status,
             tile_fuse,
+            firmware: inspect_firmware(ip_gen),
         })
     }
 
@@ -523,10 +581,29 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             dev.regv_base(),
             dev.regb_base(),
         );
-        let _ = writeln!(
-            narf_console::Writer,
-            "  intel-npu: no firmware path in tree; NPU left unbooted"
-        );
+        match dev.firmware {
+            Ok(image) => {
+                let layout = image.layout;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  intel-npu: firmware {} admitted (boot {}.{}, JSM {}.{}, runtime {:#x}+{:#x}, entry {:#x})",
+                    image.name,
+                    layout.boot_api.major,
+                    layout.boot_api.minor,
+                    layout.jsm_api.major,
+                    layout.jsm_api.minor,
+                    layout.runtime.address,
+                    layout.runtime.bytes,
+                    layout.entry,
+                );
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  intel-npu: firmware unavailable: {error:?}"
+                );
+            }
+        }
     }
 
     narf_drivers::record_bound(narf_drivers::BoundDriver {
