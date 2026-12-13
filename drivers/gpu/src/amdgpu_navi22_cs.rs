@@ -65,8 +65,7 @@ use crate::amdgpu_cp_navi22::FenceReader;
 use crate::amdgpu_navi22_submit::{Ib, Ring, RingState, VmRef};
 use crate::amdgpu_uapi as uapi;
 
-#[path = "amdgpu_navi22_jobs.rs"]
-mod jobs;
+use crate::amdgpu_jobs as jobs;
 static CURRENT: IrqSafeSpinLock<Option<Weak<Submitter>>> = IrqSafeSpinLock::new(None);
 
 /// How many times every client submission was abandoned (kernel tests).
@@ -262,10 +261,7 @@ pub(crate) fn ring_max_ibs(id: usize) -> u32 {
         0
     }
 }
-/// The ticket ring index of ring `id` in recovery epoch `epoch`.
-pub const fn ring_index(epoch: u64, id: usize) -> u32 {
-    ((epoch as u32 & 0x07ff_ffff) << 4) | id as u32
-}
+pub use crate::amdgpu_jobs::ring_index;
 /// Whether `ticket` completed, given each ring's completed sequence in
 /// `epoch`. Tickets of another epoch were abandoned by a recovery.
 /// `completed` holds the first `N` ring ids' sequences (`RING_IDS` in
@@ -340,7 +336,7 @@ pub struct Submitter {
     /// Per-ring FIFO of jobs waiting to emit. One drainer per ring serves
     /// its queue in order; `submit` only enqueues.
     queues: [crate::amdgpu_cs::SubmitQueue; RING_IDS],
-    jobs: IrqSafeSpinLock<jobs::Jobs>,
+    jobs: IrqSafeSpinLock<jobs::Jobs<RING_IDS>>,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
     /// and the monotonic instant of that sample: `progress()` returns the
     /// cached per-ring sequences without touching the device while neither
@@ -390,7 +386,7 @@ impl Submitter {
         if self.last_change.load(Ordering::Acquire) == changed
             && now.saturating_sub(self.sampled_at.load(Ordering::Acquire)) < SAMPLE_MAX_AGE_NS
         {
-            return self.record_progress(|_| {});
+            return jobs::record_progress(&self.jobs, self.card, |_| {});
         }
         let completed = match self.sample_progress() {
             Some(completed) => completed,
@@ -404,33 +400,13 @@ impl Submitter {
             self.jobs.lock().finish(FsError::Canceled);
             return None;
         }
-        let completed = self.record_progress(|jobs| jobs.observe(completed))?;
+        let completed =
+            jobs::record_progress(&self.jobs, self.card, |jobs| jobs.observe(completed))?;
         self.last_change.store(changed, Ordering::Release);
         self.sampled_at.store(now, Ordering::Release);
         Some(completed)
     }
 
-    fn record_progress(&self, observe: impl FnOnce(&mut jobs::Jobs)) -> Option<[u32; RING_IDS]> {
-        let (completed, sweep) = {
-            let mut jobs = self.jobs.lock();
-            // Unregister can withdraw a reader while a sample is in flight.
-            if jobs.terminal.is_some() {
-                return None;
-            }
-            observe(&mut jobs);
-            (
-                jobs.completed(),
-                jobs.sweep_needed(crate::amdgpu_cs::deferred_registrations()),
-            )
-        };
-        if let Some(snapshot) = sweep {
-            crate::amdgpu_cs::retire(self.card, &|t| self.jobs.lock().retired(t));
-            // Mark only the work actually checked, after releasing its holds.
-            // Concurrent publications and registrations require another sweep.
-            self.jobs.lock().swept(snapshot);
-        }
-        Some(completed)
-    }
     /// One ring's completed sequence, sampled and adopted into the cache.
     /// `None` when the device stopped answering (the ledger is finished
     /// with `NoDevice`) or the submitter is already terminal: the caller
@@ -463,7 +439,7 @@ impl Submitter {
             crate::amdgpu_fence_navi22::notify_all();
             return None;
         };
-        self.record_progress(|jobs| jobs.observe_ring(id, seq))
+        jobs::record_progress(&self.jobs, self.card, |jobs| jobs.observe_ring(id, seq))
             .map(|completed| completed[id])
     }
     fn sample_progress(&self) -> Option<[u32; RING_IDS]> {

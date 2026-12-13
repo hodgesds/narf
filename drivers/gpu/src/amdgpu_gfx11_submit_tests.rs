@@ -1508,13 +1508,11 @@ fn gfx11_workload_idle_watch_rearms_while_gfx_job_pending() -> TestResult {
         return TestResult::Fail("an idle submitter reported a pending GFX job");
     }
     let health = Arc::new(Health::default());
-    let compute = submitter.alloc_ticket(1);
-    submitter.jobs.lock().queued(compute, &health);
+    submitter.jobs.lock().reserve(1, &health).unwrap();
     if submitter.gfx_job_pending() {
         return TestResult::Fail("a compute job held the GFX workload profile");
     }
-    let gfx = submitter.alloc_ticket(0);
-    submitter.jobs.lock().queued(gfx, &health);
+    let gfx = submitter.jobs.lock().reserve(0, &health).unwrap();
     if !submitter.gfx_job_pending() {
         return TestResult::Fail("a pending GFX job did not hold the workload profile");
     }
@@ -1527,4 +1525,30 @@ fn gfx11_workload_idle_watch_rearms_while_gfx_job_pending() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/gfx11-submit",
     gfx11_workload_idle_watch_rearms_while_gfx_job_pending
+);
+
+fn gfx11_late_publication_merges_irq_and_stale_samples() -> TestResult {
+    let backend = Arc::new(FixtureBackend::new());
+    let engine = Navi31Submitter::new(0x9d31_0915, config(Gfx11Die::Navi31), backend.clone());
+    let health = Arc::default();
+    let t = engine.jobs.lock().reserve(0, &health).unwrap();
+    let other = engine.jobs.lock().reserve(1, &health).unwrap();
+    backend.complete(Ring::Gfx, 7);
+    assert_eq!(engine.progress_ring(0), Some(7));
+    assert!(!engine.jobs.lock().retired(t));
+    engine
+        .jobs
+        .lock()
+        .published(t, u64::from(ring_index(engine.epoch, 0)) << 32 | 7, 1);
+    backend.complete(Ring::Gfx, 5);
+    backend.complete(Ring::Compute, 8);
+    assert_eq!(engine.progress(), Some([7, 8]));
+    let jobs = engine.jobs.lock();
+    assert!(jobs.retired(t));
+    assert!(!jobs.retired(other));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx11-submit",
+    gfx11_late_publication_merges_irq_and_stale_samples
 );

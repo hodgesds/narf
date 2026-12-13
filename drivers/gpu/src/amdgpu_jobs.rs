@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! API completion and physical retirement are separate on the native RDNA2
-//! queues. Only observed writebacks can retire memory; reset/loss errors
+//! and GFX11 queues. Only observed writebacks can retire memory; reset/loss errors
 //! wake clients while every unconfirmed resource remains quarantined.
 //!
 //! A job queued behind its dependencies has a scheduler ticket but no
@@ -11,7 +11,9 @@
 //! drainer publishes it, and a job that fails before emission never
 //! retires (its ticket may pass the ring's completion watermark, but it
 //! never ran).
-use super::{ring_index, RING_IDS};
+//! Shared from NARF drivers/gpu/src/amdgpu_navi22_jobs.rs at 339a14c76.
+//! Source: <https://github.com/hodgesds/narf>.
+
 use crate::amdgpu_ctx::Health;
 use crate::amdgpu_fence_navi22::signaled;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
@@ -39,6 +41,7 @@ struct Pending {
 #[derive(Debug, Default)]
 struct RingJobs {
     issued: u32,
+    live: usize,
     wrapped: bool,
     completed: Option<u32>,
     done_ticket: Option<u32>,
@@ -80,7 +83,7 @@ impl<T> History<T> {
 }
 
 #[derive(Debug)]
-pub(super) struct Jobs {
+pub(crate) struct Jobs<const RING_IDS: usize> {
     epoch: u64,
     retirements: u64,
     last_sweep: Option<(u64, u64)>,
@@ -96,12 +99,18 @@ pub(super) struct Jobs {
 }
 
 /// The ticket's ring id (the low four bits of its ring index).
-fn ring_id(ticket: u64) -> usize {
+/// The ticket ring index of ring `id` in recovery epoch `epoch`.
+pub const fn ring_index(epoch: u64, id: usize) -> u32 {
+    ((epoch as u32 & 0x07ff_ffff) << 4) | id as u32
+}
+pub(crate) fn ring_id(ticket: u64) -> usize {
     ((ticket >> 32) as u32 & 15) as usize
 }
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
+    use crate::amdgpu_navi22_cs::RING_IDS;
+    type Jobs = super::Jobs<RING_IDS>;
     use narf_kernel_test::{kernel_test_in, TestResult};
     fn ticket(epoch: u64, ring: usize, seq: u32) -> u64 {
         u64::from(ring_index(epoch, ring)) << 32 | u64::from(seq)
@@ -600,7 +609,7 @@ mod tests {
         rdna2_reset_racing_publication_and_recovery
     );
 }
-impl Jobs {
+impl<const RING_IDS: usize> Jobs<RING_IDS> {
     pub fn new(epoch: u64) -> Self {
         Self {
             epoch,
@@ -648,6 +657,7 @@ impl Jobs {
         if self.terminal.is_some() {
             health.mark_canceled();
         }
+        self.rings[ring_id(ticket)].live += 1;
         self.pending.insert(
             ticket,
             Pending {
@@ -752,6 +762,7 @@ impl Jobs {
                 break;
             }
             ring.emitted.pop_front();
+            ring.live -= 1;
             self.retirements = self.retirements.wrapping_add(1);
             let job = self
                 .pending
@@ -792,9 +803,21 @@ impl Jobs {
             return;
         }
         self.never_emitted.insert(ticket, error);
+        self.rings[ring_id(ticket)].live -= 1;
         self.pending.remove(&ticket);
     }
 
+    pub fn has_pending(&self, id: usize) -> bool {
+        self.rings.get(id).is_some_and(|ring| ring.live != 0)
+    }
+    pub fn submission_error(&self, health: &Health) -> Option<FsError> {
+        match (health.error(), self.terminal) {
+            // Device loss cancels pending contexts, but that bookkeeping
+            // must not hide the device's terminal error on their next job.
+            (Some(FsError::Canceled), Some(FsError::NoDevice)) => Some(FsError::NoDevice),
+            (context, terminal) => context.or(terminal),
+        }
+    }
     pub fn oldest(&self, id: usize) -> Option<(u64, u8)> {
         let &(ticket, _) = self.rings.get(id)?.emitted.front()?;
         Some((ticket, self.pending.get(&ticket)?.vmid))
@@ -900,4 +923,30 @@ impl Jobs {
         }
         self.terminal
     }
+}
+
+pub(crate) fn record_progress<const N: usize>(
+    ledger: &narf_lib::sync::IrqSafeSpinLock<Jobs<N>>,
+    card: u32,
+    observe: impl FnOnce(&mut Jobs<N>),
+) -> Option<[u32; N]> {
+    let (completed, sweep) = {
+        let mut jobs = ledger.lock();
+        // Unregister can withdraw a reader while a sample is in flight.
+        if jobs.terminal.is_some() {
+            return None;
+        }
+        observe(&mut jobs);
+        (
+            jobs.completed(),
+            jobs.sweep_needed(crate::amdgpu_cs::deferred_registrations()),
+        )
+    };
+    if let Some(snapshot) = sweep {
+        crate::amdgpu_cs::retire(card, &|t| ledger.lock().retired(t));
+        // Mark only the work actually checked, after releasing its holds.
+        // Concurrent publications and registrations require another sweep.
+        ledger.lock().swept(snapshot);
+    }
+    Some(completed)
 }

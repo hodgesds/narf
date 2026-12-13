@@ -182,11 +182,11 @@ impl Ledger {
                 && (ticket as u32).wrapping_sub(gang.leader as u32) as i32 >= 0
         })
     }
-    pub(super) fn done(&self, completed: [u32; RINGS], ticket: u64) -> bool {
-        job_done(completed, ticket)
+    pub(super) fn done(&self, ticket: u64, retired: impl Fn(u64) -> bool) -> bool {
+        retired(ticket)
             && self
                 .predecessors(ticket)
-                .all(|gang| gang.tickets.iter().all(|&t| job_done(completed, t)))
+                .all(|gang| gang.tickets.iter().copied().all(&retired))
     }
     pub(super) fn error(
         &self,
@@ -221,14 +221,16 @@ impl Ledger {
                 .fail_ticket(gang.leader as u32, FsError::Canceled);
         }
     }
-    pub(super) fn retire(&mut self, completed: [u32; RINGS]) {
+    pub(super) fn retire(&mut self, retired: impl Fn(u64) -> bool) {
         self.0
-            .retain(|gang| !gang.tickets.iter().all(|&t| job_done(completed, t)));
+            .retain(|gang| !gang.tickets.iter().copied().all(&retired));
     }
 }
 impl Submitter {
     pub(super) fn complete(&self, completed: [u32; RINGS], ticket: u64) -> bool {
-        self.gangs.lock().done(completed, ticket)
+        let gangs = self.gangs.lock();
+        let watches = self.watch.lock();
+        gangs.done(ticket, |t| ticket_retired(&watches, completed, t))
     }
     /// Stop every ledger and persist errors for already-finished leaders.
     /// A failed constituent is never replayed independently of its peer.

@@ -1335,12 +1335,12 @@ async unsafe fn restart(
     RECOVERIES.fetch_add(1, Ordering::AcqRel);
     boot.republish_client_vram();
     publish_clearer(boot);
-    register_submitter(boot, watches);
     if let Some(card) = boot::ColdBoot::drm_card() {
-        // Reset stopped every old job. Late deferred registrations are also
-        // covered by the successor ledger's completed logical sequences.
-        crate::amdgpu_cs::retire(card, &|t| job_done(done, t));
+        // Reset stopped every emitted job. The successor also remembers
+        // which tickets never ran, including outstanding reservations.
+        crate::amdgpu_cs::retire(card, &|t| ticket_retired(&watches, done, t));
     }
+    register_submitter(boot, watches);
     *owner = retained.boot.take();
     retained.armed = false;
     RECOVERY_STATE.store(2, Ordering::Release);
@@ -1606,11 +1606,22 @@ const RINGS: usize = 5;
 const SAMPLE_MAX_AGE_NS: u64 = 100_000_000; // linux: n/a (NARF poll policy)
 /// Whether `ticket` is complete, given each ring's completed sequence
 /// (32-bit sequences wrap).
+#[cfg(feature = "kernel-test")]
 fn job_done(completed: [u32; RINGS], ticket: u64) -> bool {
     let pipe = (ticket >> 32) as usize;
     completed
         .get(pipe)
         .is_some_and(|&c| c.wrapping_sub(ticket as u32) as i32 >= 0)
+}
+fn ticket_retired(
+    watches: &[crate::amdgpu_ring_watch::RingWatch; RINGS],
+    completed: [u32; RINGS],
+    ticket: u64,
+) -> bool {
+    let ring = (ticket >> 32) as usize;
+    watches
+        .get(ring)
+        .is_some_and(|watch| watch.retired(completed[ring], ticket as u32))
 }
 impl Submitter {
     /// Each ring's last translated completed sequence, from the watch
@@ -1655,7 +1666,7 @@ impl Submitter {
                     let mut gangs = self.gangs.lock();
                     let mut watches = self.watch.lock();
                     gangs.preserve_errors(&mut watches);
-                    gangs.retire(completed);
+                    gangs.retire(|t| ticket_retired(&watches, completed, t));
                 }
                 crate::amdgpu_cs::retire(self.card, &|t| self.complete(completed, t));
                 return Some(completed);
@@ -1725,7 +1736,7 @@ impl Submitter {
             let mut gangs = self.gangs.lock();
             let mut watches = self.watch.lock();
             gangs.preserve_errors(&mut watches);
-            gangs.retire(completed);
+            gangs.retire(|t| ticket_retired(&watches, completed, t));
         }
         crate::amdgpu_cs::retire(self.card, &|t| self.complete(completed, t));
         Some(completed)
@@ -1736,11 +1747,14 @@ impl Submitter {
     /// still checks the ledger first, so a terminal error is not masked.
     /// A frozen ring returns its cached sequence without sampling.
     fn progress_ring(&self, ring: usize) -> Option<u32> {
-        {
-            let generation = READ_GENERATION.lock();
-            if *generation != self.generation {
-                return None;
-            }
+        if ring >= RINGS {
+            return None;
+        }
+        // Keep the reader generation pinned through the hardware sample
+        // and its translation, as the full-device progress path does.
+        let generation = READ_GENERATION.lock();
+        if *generation != self.generation {
+            return None;
         }
         if crate::amdgpu_navi48_interrupts::blocked() {
             let mut watches = self.watch.lock();
@@ -1771,21 +1785,28 @@ impl Submitter {
         };
         let Some(raw) = sampled else {
             crate::amdgpu_navi48_interrupts::lose();
+            drop(generation);
             self.stop_all();
             return None;
         };
         let now = narf_time::monotonic_ns();
         let completed = {
             let mut watches = self.watch.lock();
+            if crate::amdgpu_navi48_interrupts::blocked() {
+                for watch in watches.iter_mut() {
+                    watch.freeze();
+                }
+            }
             let mut completed = core::array::from_fn(|i| watches[i].completed());
             completed[ring] = watches[ring].progress(raw, now);
             completed
         };
+        drop(generation);
         {
             let mut gangs = self.gangs.lock();
             let mut watches = self.watch.lock();
             gangs.preserve_errors(&mut watches);
-            gangs.retire(completed);
+            gangs.retire(|t| ticket_retired(&watches, completed, t));
         }
         crate::amdgpu_cs::retire(self.card, &|t| self.complete(completed, t));
         Some(completed[ring])
@@ -2093,7 +2114,7 @@ impl Submitter {
             // for a job that since completed), and a fence sample on
             // this ring must never block another ring's emit.
             let completed = self.progress().ok_or(FsError::NoDevice)?;
-            let done = |t| job_done(completed, t);
+            let done = |t| self.complete(completed, t);
             // A JPEG slot is free once the job whose copy it holds is done.
             let slot = (ring == JPEG_RING).then(|| {
                 self.jpeg_slots

@@ -12,6 +12,9 @@
 use crate::{amdgpu_ctx::Health, amdgpu_gfx12_queue::Job};
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use narf_filesystem::FsError;
+use rustc_hash::FxBuildHasher;
+
+type ByTicket<T> = hashbrown::HashMap<u32, T, FxBuildHasher>;
 
 pub const JOB_TIMEOUT_NS: u64 = 2_000_000_000;
 fn reached(completed: u32, seq: u32) -> bool {
@@ -20,39 +23,44 @@ fn reached(completed: u32, seq: u32) -> bool {
 
 #[derive(Debug)]
 struct Pending {
-    ticket: u32,
     physical: Option<u32>,
     skipped: bool,
     job: Job,
     health: Arc<Health>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Failure {
+    error: FsError,
+    never_emitted: bool,
+}
+
 /// Serialized with queue submission by the platform owner. Synchronous fence
 /// readers may call `progress`; a hung ring stays frozen through reset/replay.
 #[derive(Debug, Default)]
 pub struct RingWatch {
-    pending: VecDeque<Pending>,
-    /// Tickets reserved for jobs queued but not yet emitted. A reserved
-    /// ticket is not pending: it cannot complete, time out, or be
-    /// replayed until [`submitted`](Self::submitted) publishes it.
-    reserved: VecDeque<u32>,
+    /// Published ticket IDs in scheduler order, including across replay.
+    pending: VecDeque<u32>,
+    /// A reservation has no descriptor until emission. The index owns the
+    /// descriptor in place while gang publication and reset change its fence.
+    live: ByTicket<Option<Pending>>,
     issued: u32,
     completed: u32,
     front_since: u64,
     hung: bool,
     /// Errors must survive subsequent recoveries and old dma-fence readers.
-    failed: Vec<(u32, FsError)>,
+    failed: ByTicket<Failure>,
 }
 impl RingWatch {
     pub const fn new() -> Self {
         Self {
             pending: VecDeque::new(),
-            reserved: VecDeque::new(),
+            live: ByTicket::with_hasher(FxBuildHasher),
             issued: 0,
             completed: 0,
             front_since: 0,
             hung: false,
-            failed: Vec::new(),
+            failed: ByTicket::with_hasher(FxBuildHasher),
         }
     }
     pub fn refusing(&self) -> Option<FsError> {
@@ -60,7 +68,12 @@ impl RingWatch {
     }
     pub(crate) fn reserve_errors(&mut self, extra: usize) -> Result<(), FsError> {
         self.failed
-            .try_reserve(self.pending.len() + extra)
+            .try_reserve(
+                self.live
+                    .len()
+                    .checked_add(extra)
+                    .ok_or(FsError::OutOfMemory)?,
+            )
             .map_err(|_| FsError::OutOfMemory)
     }
     /// Reserve a ticket for a job not yet emitted. The ticket is handed
@@ -69,17 +82,19 @@ impl RingWatch {
     /// emits it. Two reservations never share a ticket, so jobs queued
     /// before either emits cannot collide.
     pub(crate) fn reserve(&mut self) -> Result<u32, FsError> {
+        // Preallocate the eventual publication and error slots for every
+        // outstanding reservation before hardware may see the descriptor.
+        let reserved = self.live.len() - self.pending.len();
         self.pending
-            .try_reserve(1)
+            .try_reserve(reserved + 1)
             .map_err(|_| FsError::OutOfMemory)?;
-        self.failed
-            .try_reserve(self.pending.len() + 1)
-            .map_err(|_| FsError::OutOfMemory)?;
-        // The CS ABI reserves handle zero for no job, including GFX ring 0.
+        self.reserve_errors(1)?;
+        self.live.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
         self.issued = self.issued.wrapping_add(1).max(1);
-        // A ticket's prior incarnation has aged out after a full 32-bit wrap.
-        self.failed.retain(|(t, _)| *t != self.issued);
-        self.reserved.push_back(self.issued);
+        if self.failed.contains_key(&self.issued) || self.live.contains_key(&self.issued) {
+            return Err(FsError::Busy);
+        }
+        self.live.insert(self.issued, None);
         Ok(self.issued)
     }
     /// Publish a submitted descriptor and return its stable client ticket.
@@ -93,7 +108,12 @@ impl RingWatch {
     /// Abandon a reservation whose job failed before emission, so the next
     /// publication does not consume its ticket.
     pub(crate) fn unreserve(&mut self, ticket: u32) {
-        self.reserved.retain(|t| *t != ticket);
+        if self.live.get(&ticket).is_some_and(Option::is_none) {
+            self.live.remove(&ticket);
+            if let Some(failure) = self.failed.get_mut(&ticket) {
+                failure.never_emitted = true;
+            }
+        }
     }
     /// Publish a reserved ticket's submitted descriptor and return it.
     /// The ticket must come from [`reserve`](Self::reserve); publishing
@@ -106,33 +126,34 @@ impl RingWatch {
         health: Arc<Health>,
         now: u64,
     ) -> u32 {
-        debug_assert!(self.reserved.contains(&ticket));
-        self.reserved.retain(|t| *t != ticket);
-        // Pending stays in ticket order, not emission order: a gang and a
-        // single-ring job reserve tickets in one order and may emit in
-        // the other, and `progress` completes from the front — an
-        // out-of-order front would let a later ticket's completion retire
-        // an earlier job that has not run yet. Sorted insertion makes
-        // completion conservative: the front's physical fence is the
-        // latest-emitted of the two, so it passes only after both ran.
-        let at = self
+        let slot = self.live.get_mut(&ticket).expect("unreserved submission");
+        assert!(slot.is_none(), "duplicate submission");
+        *slot = Some(Pending {
+            physical: Some(physical),
+            skipped: false,
+            job,
+            health,
+        });
+        // Gangs and single-ring drainers can emit in different order from
+        // reservation. Append the usual ordered case in constant time.
+        if self
             .pending
-            .iter()
-            .position(|p| (p.ticket.wrapping_sub(ticket) as i32) > 0)
-            .unwrap_or(self.pending.len());
-        if at == 0 {
-            self.front_since = now;
+            .back()
+            .is_none_or(|&last| reached(ticket, last))
+        {
+            if self.pending.is_empty() {
+                self.front_since = now;
+            }
+            self.pending.push_back(ticket);
+        } else {
+            let at = self
+                .pending
+                .partition_point(|&prior| reached(ticket, prior));
+            if at == 0 {
+                self.front_since = now;
+            }
+            self.pending.insert(at, ticket);
         }
-        self.pending.insert(
-            at,
-            Pending {
-                ticket,
-                physical: Some(physical),
-                skipped: false,
-                job,
-                health,
-            },
-        );
         ticket
     }
     pub fn busy(&self) -> bool {
@@ -144,7 +165,10 @@ impl RingWatch {
         self.hung = true;
     }
     pub(crate) fn reset_vmid(&self) -> u8 {
-        self.pending.front().map_or(0, |p| p.job.vmid)
+        self.pending
+            .front()
+            .and_then(|t| self.live[t].as_ref())
+            .map_or(0, |p| p.job.vmid)
     }
     /// Late vectors/latches can identify more contexts while reset is in
     /// progress. Apply the complete scope before choosing any replay jobs.
@@ -155,7 +179,7 @@ impl RingWatch {
         hub: crate::amdgpu_navi48_faults::Hub,
     ) {
         assert!(self.hung);
-        for p in &self.pending {
+        for p in self.live.values().flatten() {
             if scope.guilty(p.job.pasid) {
                 p.health.mark_guilty();
             } else if scope.queues & (1 << ring) != 0 || scope.unattributed(hub, p.job.vmid) {
@@ -169,12 +193,16 @@ impl RingWatch {
     pub fn progress(&mut self, physical: u32, now: u64) -> u32 {
         if !self.hung {
             let mut advanced = false;
-            while self
-                .pending
-                .front()
-                .is_some_and(|p| p.skipped || p.physical.is_some_and(|s| reached(physical, s)))
-            {
-                self.completed = self.pending.pop_front().unwrap().ticket;
+            while let Some(&ticket) = self.pending.front() {
+                let p = self.live[&ticket].as_ref().expect("published job");
+                if !p.skipped && !p.physical.is_some_and(|seq| reached(physical, seq)) {
+                    break;
+                }
+                self.pending.pop_front();
+                self.live.remove(&ticket);
+                if reached(ticket, self.completed) {
+                    self.completed = ticket;
+                }
                 advanced = true;
             }
             if advanced {
@@ -186,14 +214,16 @@ impl RingWatch {
     /// The caller already translated physical progress. Freeze retirement
     /// before the first reset write and identify the front job's VMID.
     pub fn check(&mut self, now: u64) -> Option<(u32, u8)> {
-        let p = self.pending.front()?;
+        let ticket = *self.pending.front()?;
+        let p = self.live[&ticket].as_ref()?;
         if self.hung || now.saturating_sub(self.front_since) <= JOB_TIMEOUT_NS {
             return None;
         }
         p.health.mark_guilty();
-        self.failed.push((p.ticket, FsError::TimedOut));
+        let vmid = p.job.vmid;
+        self.fail_ticket(ticket, FsError::TimedOut);
         self.hung = true;
-        Some((p.ticket, p.job.vmid))
+        Some((ticket, vmid))
     }
     /// A successful reset test proved old slots no longer execute. Keep
     /// retirement frozen while replay descriptors are published. Other jobs
@@ -201,19 +231,25 @@ impl RingWatch {
     pub fn replay(&mut self) -> Vec<(u32, Job)> {
         assert!(self.hung);
         let mut replay = Vec::new();
-        for p in &mut self.pending {
+        for &ticket in &self.pending {
+            let p = self
+                .live
+                .get_mut(&ticket)
+                .and_then(Option::as_mut)
+                .expect("published job");
             p.physical = None;
             p.skipped = p.health.error().is_some();
             if p.skipped {
-                if !self.failed.iter().any(|(t, _)| *t == p.ticket) {
-                    self.failed.push((p.ticket, FsError::Canceled));
-                }
+                self.failed.entry(ticket).or_insert(Failure {
+                    error: FsError::Canceled,
+                    never_emitted: false,
+                });
             } else {
                 let mut job = p.job;
                 job.flush = true;
                 job.map_pasid = true;
                 job.ctx_switch = true;
-                replay.push((p.ticket, job));
+                replay.push((ticket, job));
             }
         }
         replay
@@ -221,10 +257,10 @@ impl RingWatch {
     pub fn replayed(&mut self, ticket: u32, physical: u32) {
         assert!(self.hung);
         let p = self
-            .pending
-            .iter_mut()
-            .find(|p| p.ticket == ticket)
-            .unwrap();
+            .live
+            .get_mut(&ticket)
+            .and_then(Option::as_mut)
+            .expect("replayed job");
         assert!(!p.skipped && p.physical.is_none());
         p.physical = Some(physical);
     }
@@ -232,8 +268,9 @@ impl RingWatch {
     /// this point leaves all memory retained and new submissions refused.
     pub fn recovered(&mut self, now: u64) {
         assert!(self
-            .pending
-            .iter()
+            .live
+            .values()
+            .flatten()
             .all(|p| p.skipped || p.physical.is_some()));
         self.front_since = now;
         self.hung = false;
@@ -241,35 +278,56 @@ impl RingWatch {
     /// Terminal to old waiters, without granting permission to retire memory.
     pub(crate) fn stop(&mut self) {
         self.hung = true;
-        for p in &self.pending {
-            p.health.mark_canceled();
-            if !self.failed.iter().any(|(t, _)| *t == p.ticket) {
-                self.failed.push((p.ticket, FsError::Canceled));
-            }
+        for &ticket in &self.pending {
+            self.live[&ticket]
+                .as_ref()
+                .expect("published job")
+                .health
+                .mark_canceled();
+            self.failed.entry(ticket).or_insert(Failure {
+                error: FsError::Canceled,
+                never_emitted: false,
+            });
         }
     }
     /// Persist an aggregate error even if its leader physically completed
     /// before another constituent failed. Capacity is reserved before submit.
     pub(crate) fn fail_ticket(&mut self, ticket: u32, error: FsError) {
-        if !self.failed.iter().any(|(t, _)| *t == ticket) {
-            self.failed.push((ticket, error));
-        }
+        self.failed.entry(ticket).or_insert(Failure {
+            error,
+            never_emitted: false,
+        });
     }
     /// Only after full reset proved old jobs cannot execute. Preserve ticket
     /// numbering and errors across the new hardware's fence sequence zero.
     pub(crate) fn successor(&self) -> Self {
+        let mut failed = self.failed.clone();
+        for (&ticket, job) in &self.live {
+            if job.is_none() {
+                failed
+                    .entry(ticket)
+                    .or_insert(Failure {
+                        error: FsError::Canceled,
+                        never_emitted: true,
+                    })
+                    .never_emitted = true;
+            }
+        }
         Self {
             issued: self.issued,
             completed: self.issued,
-            failed: self.failed.clone(),
+            failed,
             ..Self::new()
         }
     }
     pub fn error(&self, ticket: u32) -> Option<FsError> {
-        self.failed
-            .iter()
-            .find(|(t, _)| *t == ticket)
-            .map(|(_, e)| *e)
+        self.failed.get(&ticket).map(|f| f.error)
+    }
+
+    pub(crate) fn retired(&self, completed: u32, ticket: u32) -> bool {
+        reached(completed, ticket)
+            && !self.live.contains_key(&ticket)
+            && !self.failed.get(&ticket).is_some_and(|f| f.never_emitted)
     }
 }
 
@@ -621,5 +679,37 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/amdgpu_cs",
         ring_watch_out_of_order_emission_completes_in_ticket_order
+    );
+    fn ring_watch_holes_survive_later_completions_and_reset() -> TestResult {
+        let mut w = RingWatch::new();
+        let earlier = w.reserve().unwrap();
+        let failed = w.reserve().unwrap();
+        w.fail_ticket(failed, FsError::TimedOut);
+        w.unreserve(failed);
+        let later = w.reserve().unwrap();
+        w.submitted(later, 11, job(1), Arc::default(), 0);
+        let done = w.progress(11, 1);
+        assert!(w.retired(done, later));
+        assert!(!w.retired(done, earlier) && !w.retired(done, failed));
+        let abandoned = w.reserve().unwrap();
+        w.submitted(earlier, 12, job(1), Arc::default(), 2);
+        let done = w.progress(11, 3);
+        assert!(!w.retired(done, earlier));
+        let done = w.progress(12, 4);
+        assert_eq!(done, later);
+        assert!(w.retired(done, earlier));
+        w.issued = u32::MAX;
+        assert_eq!(w.reserve(), Ok(1));
+        assert_eq!(w.reserve(), Err(FsError::Busy));
+        let next = w.successor();
+        assert!(!next.retired(next.completed(), failed));
+        assert!(!next.retired(next.completed(), abandoned));
+        assert_eq!(next.error(abandoned), Some(FsError::Canceled));
+        assert_eq!(next.error(failed), Some(FsError::TimedOut));
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu_cs",
+        ring_watch_holes_survive_later_completions_and_reset
     );
 }
