@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use alloc::{collections::VecDeque, format, string::String, sync::Arc};
 use narf_capabilities::{Cap, CapError, CapOp, NoopOp, Read};
 use narf_firmware::FirmwareBlob;
-use narf_wireless::wmm::{Ac, Parameters};
+use narf_wireless::wmm::{self, Ac, Parameters};
 
 /// User priority -> WMM ACI (BE=0, BK=1, VI=2, VO=3); `ieee802_1d_to_ac`
 /// expressed in the WMM Parameter element's canonical ACI order.
@@ -233,18 +233,15 @@ impl Profile {
         if w.ac[0] != be {
             return Err(Error::Packet);
         }
-        let mut acm = 0;
-        for (aci, ac) in w.ac.iter().enumerate() {
+        for ac in &w.ac {
             if !(2..=15).contains(&ac.aifsn) || ac.ecw_min > ac.ecw_max || ac.cw_max() > 1023 {
                 return Err(Error::Packet);
             }
-            if ac.admission_control {
-                for up in ACI_TIDS[aci] {
-                    acm |= 1 << up;
-                }
-            }
         }
-        Ok(Self { ac: w.ac, acm })
+        Ok(Self {
+            ac: w.ac,
+            acm: wmm::admission_mask(w.ac.map(|ac| ac.admission_control)),
+        })
     }
     /// `AR_D_LCL_IFS` word per QCU index 0..3.
     pub(super) fn words(&self) -> [u32; 4] {
@@ -258,60 +255,12 @@ impl Profile {
     }
     /// Transmit TID for one 802.3 frame: classification then ACM downgrade.
     pub(super) fn tid(&self, ethernet: &[u8]) -> u8 {
-        downgrade(classify8021d(ethernet), self.acm)
+        wmm::station_tx_priority(ethernet, self.acm)
     }
 }
 /// QCU that carries a QoS DATA MPDU of `tid`.
 pub(super) fn queue(tid: u8) -> u64 {
     ACI_TO_QCU[UP_TO_ACI[usize::from(tid & 7)]]
-}
-
-/// `cfg80211_classify8021d` for an 802.3 frame (RFC 8325 DSCP mapping,
-/// MPLS TC, 802.21). No QoS Map or out-of-band VLAN tag exists natively.
-pub(super) fn classify8021d(ethernet: &[u8]) -> u8 {
-    let Some(ethertype) = ethernet.get(12..14) else {
-        return 0;
-    };
-    let payload = &ethernet[14..];
-    let dscp = match u16::from_be_bytes([ethertype[0], ethertype[1]]) {
-        0x0800 => match payload.get(1) {
-            Some(tos) => tos & 0xfc,
-            None => return 0,
-        },
-        0x86dd => match payload.get(..2) {
-            Some(head) => ((head[0] << 4) | (head[1] >> 4)) & 0xfc,
-            None => return 0,
-        },
-        0x8847 | 0x8848 => match payload.get(..4) {
-            Some(l) => {
-                let entry = u32::from_be_bytes([l[0], l[1], l[2], l[3]]);
-                return ((entry >> 9) & 7) as u8;
-            }
-            None => return 0,
-        },
-        0x8917 => return 7,
-        _ => return 0,
-    };
-    match dscp >> 2 {
-        10 | 12 | 14 | 16 => 0,
-        18 | 20 | 22 => 3,
-        24 | 26 | 28 | 30 => 4,
-        44 | 46 => 6,
-        48 => 7,
-        _ => dscp >> 5,
-    }
-}
-/// `ieee80211_downgrade_queue` without an admitted TSPEC.
-pub(super) fn downgrade(mut up: u8, acm: u8) -> u8 {
-    while acm & (1 << up) != 0 {
-        up = match up {
-            6 | 7 => 5,
-            4 | 5 => 3,
-            0 | 3 => 2,
-            _ => break,
-        };
-    }
-    up
 }
 
 /// Per-TID software queues in front of the single in-flight native owner

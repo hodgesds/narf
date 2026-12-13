@@ -66,6 +66,24 @@ headers and transport source under the repository's GPL-2.0 licensing.
 3. **Zero-Copy Hot Path**: Data frames use the standard `net/spec` Narf-Rings; management frames use a separate `MgmtRing`.
 4. **Documented hardware contracts**: Record the source of firmware wire
    layouts and validate their version before use.
+5. **Multigigabit transmit**. The single-radio qualification floor is
+   2 Gbit/s of sustained payload delivered to receivers on a supported radio
+   and link capable of that rate. In access point mode, the shared datapath
+   must sustain at least 25 Gbit/s of aggregate downlink payload delivered
+   across concurrently active radios on a system with sufficient radio and
+   backhaul capacity. Exercise the normal forwarding path from the backhaul
+   to multiple associated clients. Measure payload at the receivers and
+   report per-interface and aggregate rates over the same interval, along
+   with the workload, hardware and link configuration under the
+   [verification protocol](../../verification/specification/spec.md#8-performance-testing--statistical-protocol).
+6. **Multiple adapters and queues**. The shared datapath must support
+   concurrently active adapters and multiple hardware TX queues per radio.
+   Drivers describe their radio, link and queue layout so the shared path
+   can accommodate new hardware. The queue interface supports transfer of
+   owned frame buffers and batched submission and completion. Queue
+   ownership, credits, completions and backpressure are scoped to the device
+   and hardware queue. A queue waiting on credits must leave independently
+   serviceable queues on the same radio or other adapters runnable.
 
 ## 3. Public Interface
 
@@ -701,6 +719,16 @@ select hardware queues, enforce BE/TSPEC/regulatory/power policy and retain
 native ownership themselves. The fixed station Information IE requests no
 U-APSD or service period. This parser grants no association, radio or TX authority.
 
+`wmm::classify8021d(ethernet) -> u8` maps IPv4/IPv6 DSCP (including RFC 8325
+exceptions), MPLS traffic class and 802.21 to an 802.1D user priority. Unknown
+EtherTypes and short headers yield priority 0. The default mapping takes no
+QoS Map or out-of-band VLAN tag. `wmm::admission_mask([bool; 4]) -> u8`
+translates admission-required flags in canonical ACI order (BE, BK, VI, VO)
+to a mask indexed by user priority. `wmm::station_tx_priority(ethernet, acm)`
+applies that mask for station data without an admitted traffic stream,
+downgrading VO to VI to BE to BK as needed. BK is the terminal fallback.
+Native queue mapping and association admission remain driver responsibilities.
+
 `association::{Bss, JoinPlan, SecurityMode, Phase}` supplies the shared
 legacy SoftMAC management plan extracted from MT76. It validates bounded AP
 IEs, SSID, supported/basic rates and Open or WPA2-PSK/CCMP negotiation, builds
@@ -796,6 +824,23 @@ The iwlwifi MLD implementation owns four Narf-Rings, each with an async TX
 consumer and its negotiated hardware queue. AP admission control may downgrade
 a class; non-WMM links use the best-effort hardware queue. The generic network
 interface's `tx_ring()` remains the BestEffort ring.
+
+`txq::TxQueues<F: TxPacket>` is an opt-in host scheduler owned per interface.
+It accepts owned packets at a caller-supplied monotonic time, enforces packet
+and retained-byte limits, and services WMM categories in VO, VI, BE, BK
+order. Runnable TIDs in a category take turns. Flow deficit round robin
+preserves FIFO within each flow and CoDel uses the packet's congestion-marking
+hook. Enqueue returns packets evicted by the limits. Dequeue returns a TID
+and an owned packet. The driver collects CoDel drops through `take_dropped()`
+after each dequeue pass and completes their ownership. `take_any()` supports
+draining pending packets during interface teardown.
+
+Dequeue consults the public `narf_net_queue::QueueReadiness<u8>` trait before
+removing work from a TID. The implementation maps that TID to device-local
+readiness and keeps descriptor submission, completion and credit ownership
+in the driver. The readiness trait is protocol-independent and can use other
+key types. ath11k uses the shared scheduler for its per-vdev queue and maps
+TIDs through its existing WMM hardware stop-reason mask.
 
 `WirelessNetIface::max_scan_ssids() -> u8` reports the active-scan SSID limit,
 including wildcard entries. The conservative default is zero (passive-only).

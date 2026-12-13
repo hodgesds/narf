@@ -2221,10 +2221,9 @@ impl<B: Backend> Session<B> {
         self.check_station_tx()?;
         // cfg80211_classify8021d + ieee80211_downgrade_queue: QoS stations
         // transmit on the frame's user priority/AC; non-QoS uses TID 0.
-        let tid = self
-            .station
-            .wmm
-            .map_or(0, |wmm| super::super::tx_priority::select(frame, wmm.acm()));
+        let tid = self.station.wmm.map_or(0, |wmm| {
+            narf_wireless::wmm::station_tx_priority(frame, wmm.acm())
+        });
         if self.restart_blocks(tid) {
             return Err(Error::Busy);
         }

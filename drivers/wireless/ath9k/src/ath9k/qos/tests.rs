@@ -82,6 +82,9 @@ const WORDS: [u32; 4] = [
 ];
 
 fn smoke_ar9285_qos_classify_downgrade_and_scheduler_order() -> TestResult {
+    let Ok(mut profile) = Profile::parse(&ht::tests::elements()) else {
+        return TestResult::Fail("WMM profile fixture rejected");
+    };
     let mut frame = vec![0; 40];
     frame[12..14].copy_from_slice(&[8, 0]);
     for (dscp, up) in [
@@ -95,7 +98,7 @@ fn smoke_ar9285_qos_classify_downgrade_and_scheduler_order() -> TestResult {
         (24, 4),
     ] {
         frame[15] = dscp << 2;
-        if classify8021d(&frame) != up {
+        if profile.tid(&frame) != up {
             return TestResult::Fail("IPv4 DSCP did not follow cfg80211_classify8021d");
         }
     }
@@ -112,19 +115,22 @@ fn smoke_ar9285_qos_classify_downgrade_and_scheduler_order() -> TestResult {
     short[12..14].copy_from_slice(&[8, 0]);
     let mut mih = vec![0; 20];
     mih[12..14].copy_from_slice(&[0x89, 0x17]);
-    if classify8021d(&v6) != 6
-        || classify8021d(&mpls) != 5
-        || classify8021d(&arp) != 0
-        || classify8021d(&short) != 0
-        || classify8021d(&mih) != 7
-        || classify8021d(&[0; 4]) != 0
+    if profile.tid(&v6) != 6
+        || profile.tid(&mpls) != 5
+        || profile.tid(&arp) != 0
+        || profile.tid(&short) != 0
+        || profile.tid(&mih) != 7
+        || profile.tid(&[0; 4]) != 0
     {
         return TestResult::Fail("IPv6/MPLS/802.21/short classification");
     }
     // VO and VI require admission: VO -> VI -> BE; BE/BK untouched.
-    let acm = 0xf0;
-    if downgrade(6, acm) != 3 || downgrade(4, acm) != 3 || downgrade(1, acm) != 1 {
-        return TestResult::Fail("ACM downgrade");
+    profile.acm = 0xf0;
+    for (dscp, up) in [(46, 3), (32, 3), (8, 1)] {
+        frame[15] = dscp << 2;
+        if profile.tid(&frame) != up {
+            return TestResult::Fail("ACM downgrade");
+        }
     }
     if (0..8).map(queue).collect::<Vec<_>>() != [0, 3, 3, 0, 1, 1, 2, 2] {
         return TestResult::Fail("TID to QCU mapping");

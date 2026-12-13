@@ -6,7 +6,9 @@
 //! This path carries software CCMP bytes unchanged: the Protected MAC bit
 //! does not select a hardware key. Linux connac2 TXWI does that only when
 //! mac80211 supplied info->control.hw_key. No TXD3_PROTECT/SN_VALID is set.
-use crate::mt7921::{association::LegacyRate, firmware_transport::Error, vif_slots::Vif};
+use crate::mt7921::{
+    association::LegacyRate, firmware_transport::Error, packet_tx, vif_slots::Vif,
+};
 use alloc::{vec, vec::Vec};
 
 pub(super) fn ethernet(
@@ -88,7 +90,7 @@ pub(super) fn descriptor_on(
     }
     let tid = if qos { frame[24] & 15 } else { 0 };
     let queue = if data {
-        3 - u32::from(crate::mt7921::tx_priority::UP_TO_AC[usize::from(tid & 7)])
+        packet_tx::qos_queue(tid & 7)
     } else {
         0x10
     };

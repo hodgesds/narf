@@ -2954,6 +2954,7 @@ dependencies = [
  "narf-memory",
  "narf-module-rt",
  "narf-net",
+ "narf-net-queue",
  "narf-power",
  "narf-scheduler",
  "narf-time",
@@ -3755,6 +3756,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-net-queue"
+version = "7.0.0"
+
+[[package]]
 name = "narf-observability"
 version = "7.0.0"
 dependencies = [
@@ -4110,6 +4115,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-net",
+ "narf-net-queue",
  "narf-scheduler",
  "narf-time",
  "zeroize",
