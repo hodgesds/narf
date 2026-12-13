@@ -108,3 +108,42 @@ kernel_test_in!(
     "drivers/fs/btrfs",
     smoke_btrfs_grow_chunk_over_tall_extent_tree
 );
+
+/// Growth that cannot add a SYSTEM chunk places the new chunk tree in free
+/// space of the existing one, by hand rather than through the allocator.
+/// That placement must withhold everything the allocator withholds — in
+/// particular a freed system block whose TRIM is queued or at the device
+/// (`pinned_ranges`), which is free in the free-space tree: writing the
+/// chunk tree over it would let the TRIM erase live blocks after the
+/// superblock flip names them.
+fn smoke_btrfs_grow_system_run_withholds_pinned_ranges() -> TestResult {
+    let run = crate::write::__test_grow_system_free_run;
+    // A TRIM queued over the head of the first free run: placement starts
+    // after it, not on it.
+    if run(alloc::vec![(0x10_0000, 0x8_0000)], &[(0x10_0000, 0x1_0000)])
+        != Some((0x11_0000, 0x18_0000))
+    {
+        return TestResult::Fail("grow: chunk tree placed over a queued TRIM");
+    }
+    // A withheld range in the middle splits the run; the head survives.
+    if run(alloc::vec![(0x10_0000, 0x8_0000)], &[(0x14_0000, 0x1_0000)])
+        != Some((0x10_0000, 0x14_0000))
+    {
+        return TestResult::Fail("grow: withheld range did not split the free run");
+    }
+    // Every free byte withheld: no placement, rather than a withheld one.
+    if run(
+        alloc::vec![(0x10_0000, 0x1_0000), (0x20_0000, 0x1_0000)],
+        &[(0x10_0000, 0x1_0000), (0x20_0000, 0x1_0000)],
+    )
+    .is_some()
+    {
+        return TestResult::Fail("grow: placed chunk tree in withheld space");
+    }
+    TestResult::Pass
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_grow_system_run_withholds_pinned_ranges
+);

@@ -10836,6 +10836,32 @@ pub(crate) async fn balance_profiles<B: BlockDevice + 'static>(
     grow_or_balance(vol, Some(profiles), evacuate).await
 }
 
+/// The first run of committed free space in an existing SYSTEM chunk that
+/// chunk-tree blocks may be placed in, as `(start, end)`.
+///
+/// `exclusions` is everything the allocator would withhold from that free
+/// space: superblock stripes, ranges a commit freed that a durable
+/// superblock has not released yet, ranges whose TRIM is queued or at the
+/// device, reader-retired ranges, in-flight data, and roots lock-free
+/// readers are walking from. Growth places these blocks by hand rather
+/// than through the allocator, so it has to subtract the same set: a
+/// queued or in-flight TRIM landing after the new chunk tree is written
+/// would erase it, and the superblock flip would then name erased blocks.
+fn grow_system_free_run(free: Vec<(u64, u64)>, exclusions: &[(u64, u64)]) -> Option<(u64, u64)> {
+    crate::allocator::subtract_pinned(free, exclusions)
+        .first()
+        .map(|&(start, len)| (start, start.saturating_add(len)))
+}
+
+/// Test-only: [`grow_system_free_run`].
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __test_grow_system_free_run(
+    free: Vec<(u64, u64)>,
+    exclusions: &[(u64, u64)],
+) -> Option<(u64, u64)> {
+    grow_system_free_run(free, exclusions)
+}
+
 async fn grow_or_balance<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     profiles: Option<BalanceProfiles>,
@@ -11138,11 +11164,14 @@ async fn grow_or_balance<B: BlockDevice + 'static>(
                 free.push((key.objectid, key.offset));
             }
         }
-        // Never place chunk-tree blocks over a superblock copy.
-        let free = crate::allocator::subtract_pinned(free, &vol.super_stripe_exclusions());
-        free.first()
-            .map(|&(s, l)| (s, s.saturating_add(l)))
-            .ok_or(FsError::NoSpace)?
+        // Never place chunk-tree blocks over a superblock copy, or in any
+        // range the allocator withholds: a freed system block whose TRIM
+        // is queued or at the device is free in this tree, and writing the
+        // new chunk tree over it would let that TRIM erase live blocks.
+        let mut exclusions = vol.super_stripe_exclusions();
+        exclusions.extend(vol.pinned_ranges());
+        exclusions.extend(vol.reader_root_ranges());
+        grow_system_free_run(free, &exclusions).ok_or(FsError::NoSpace)?
     };
     let new_limit = meta_chunk.logical + meta_chunk.length;
 
