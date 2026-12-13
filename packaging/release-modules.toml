@@ -4,19 +4,11 @@
 
 version = 1
 
-# Stage these modules as release artifacts. The release kernel uses
-# the built-in drivers for PCI probing.
+# The release image autoloads these modules alongside the preset's modules.
 [[component]]
 manifest = "../drivers/net/realtek"
 mode = "module"
-autoload = false
-
-[[component]]
-manifest = "../drivers/nvme"
-mode = "module"
-autoload = false
 
 [[component]]
 manifest = "../drivers/bluetooth/btintel-pcie"
 mode = "module"
-autoload = false

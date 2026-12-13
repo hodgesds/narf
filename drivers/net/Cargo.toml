@@ -86,6 +86,7 @@ e1000 = ["dep:narf-drivers-net-e1000"]
 # early-loaded e1000.ko can be the device's sole owner.
 e1000-module-only = ["e1000"]
 rtl8125-module-only = ["realtek", "narf-drivers-net-realtek/rtl8125-module-only"]
+rtl8127-module-only = ["realtek", "narf-drivers-net-realtek/rtl8127-module-only"]
 mlx4-module-only = ["mlx4"]
 # Keep the igc implementation linked but leave its PCI ids unclaimed so an
 # early-loaded igc.ko can be the device's sole owner.

@@ -34,6 +34,7 @@ pub mod rtl8125;
 pub mod rtl8126;
 #[cfg(feature = "builtin")]
 pub mod rtl8127;
+mod rtl8127_phy;
 #[cfg(feature = "builtin")]
 pub mod rtl8168;
 
@@ -44,13 +45,14 @@ narf_driver! {
     name: "realtek",
     module: {
         version: "0.1.0",
-        license: "GPL-2.0-or-later",
+        license: "GPL-2.0-only",
         author: "narf",
         description: "Realtek r8169/RTL8125/RTL8126/RTL8127 NIC family",
         target_domain: "net",
         required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
     },
     register: do_register => i32,
+    exit: module_probe::exit,
 }
 
 /// Register every driver in the family. The facade calls this once from its
@@ -61,6 +63,7 @@ fn do_register() -> i32 {
     #[cfg(not(feature = "rtl8125-module-only"))]
     rtl8125::register_pci_driver();
     rtl8126::register_pci_driver();
+    #[cfg(not(feature = "rtl8127-module-only"))]
     rtl8127::register_pci_driver();
     0
 }

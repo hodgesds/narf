@@ -39,17 +39,19 @@ narf_driver! {
         target_domain: "block",
         required_caps: "DmaBuffer:Write,BusDevice:Write,BlockDevice:Write",
     },
-    register: do_register,
+    register: do_register => i32,
+    exit: module_probe::exit,
 }
 
 #[cfg(feature = "builtin")]
-fn do_register() {
+fn do_register() -> i32 {
     imp::register_pci_driver();
+    0
 }
 
 #[cfg(feature = "module")]
-fn do_register() {
-    module_probe::register();
+fn do_register() -> i32 {
+    module_probe::register()
 }
 
 /// Stage::Subsys initcalls for this driver crate.
@@ -58,7 +60,7 @@ pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     #[cfg(not(feature = "nvme-module-only"))]
     narf_init::register(Stage::Subsys, "nvme", || {
-        register();
+        let _ = register();
         InitResult::Ok
     });
     // AER supervisor (#928): spawn once the executor is up, so

@@ -2,14 +2,23 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
 
-//! RTL8125 module: the built-in hardware/PHY code over the device KABI.
+//! RTL8125-family and RTL8127A module using the shared rings and PHY code.
 use crate::{
     platform::{self, ffi, network, BusDevice},
     rtl8125,
 };
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+
+const PCI_IDS: &[(u16, &str)] = &[
+    (0x8125, "rtl8125-module"),
+    (0x3000, "rtl8125b-module"),
+    (0x2502, "rtl8125-oem-module"),
+    (0x8127, "rtl8127-module"),
+];
+
+static DEVICES: platform::Lock<Vec<Arc<Nic>>> = platform::Lock::new(Vec::new());
 struct Nic {
     device: BusDevice,
     controller: Arc<rtl8125::RtlNic>,
@@ -255,7 +264,7 @@ extern "C" fn probe(token: u64, _reserved: u64) -> i32 {
 }
 fn bring_up(token: u64) -> Result<(), i32> {
     let device = BusDevice::from_token(token)?;
-    if device.vendor != 0x10ec || ![0x8125, 0x3000, 0x2502].contains(&device.device) {
+    if device.vendor != 0x10ec || !PCI_IDS.iter().any(|&(id, _)| id == device.device) {
         return Err(-19);
     }
     device.prepare()?;
@@ -272,28 +281,42 @@ fn bring_up(token: u64) -> Result<(), i32> {
             None
         }
     };
-    network::publish(
+    let nic = Arc::new(Nic {
         device,
-        mac,
-        Arc::new(Nic {
-            device,
-            controller,
-            state: AtomicU8::new(0),
-            firmware_deadline: platform::time::Deadline::after_ms(60_000),
-            next_attempt: platform::Lock::new(None),
-            tx_errors: AtomicU32::new(0),
-            irq,
-            servicing: AtomicBool::new(false),
-        }),
-    )
+        controller,
+        state: AtomicU8::new(0),
+        firmware_deadline: platform::time::Deadline::after_ms(60_000),
+        next_attempt: platform::Lock::new(None),
+        tx_errors: AtomicU32::new(0),
+        irq,
+        servicing: AtomicBool::new(false),
+    });
+    // SAFETY: both callbacks use this probe's token and live in the module.
+    let registered = unsafe {
+        platform::result(ffi::narf_pci_register_remove(
+            token,
+            remove as *const () as usize,
+            token,
+        ))
+        .and_then(|()| {
+            platform::result(ffi::narf_pci_register_shutdown(
+                token,
+                shutdown as *const () as usize,
+                token,
+            ))
+        })
+    };
+    if let Err(error) = registered.and_then(|()| network::publish(device, mac, nic.clone())) {
+        network::forget(token);
+        let _ = nic.controller.stop_module();
+        return Err(error);
+    }
+    DEVICES.lock().push(nic);
+    Ok(())
 }
 
 pub fn register() -> i32 {
-    for (id, name) in [
-        (0x8125, b"rtl8125".as_slice()),
-        (0x3000, b"rtl8125b".as_slice()),
-        (0x2502, b"rtl8125-oem".as_slice()),
-    ] {
+    for &(id, name) in PCI_IDS {
         // SAFETY: static match name and callback; kernel owns match lifetime.
         let rc = unsafe {
             ffi::narf_register_pci_driver(
@@ -309,4 +332,30 @@ pub fn register() -> i32 {
         }
     }
     0
+}
+
+extern "C" fn remove(token: u64) -> i32 {
+    let nic = {
+        let mut devices = DEVICES.lock();
+        devices
+            .iter()
+            .position(|nic| nic.device.token == token)
+            .map(|index| devices.swap_remove(index))
+    };
+    network::forget(token);
+    nic.map_or(0, |nic| {
+        nic.controller.stop_module().map_or_else(|rc| rc, |()| 0)
+    })
+}
+
+extern "C" fn shutdown(token: u64, _state: u32) -> i32 {
+    remove(token)
+}
+
+pub fn exit() {
+    let devices = core::mem::take(&mut *DEVICES.lock());
+    for nic in devices {
+        network::forget(nic.device.token);
+        let _ = nic.controller.stop_module();
+    }
 }

@@ -259,19 +259,19 @@ domain and cannot be moved by a module parameter.
 
 ### Release module set (v7.0.0 and later)
 
-The x86_64 release stages 19 unsigned modules in the EFI initramfs. The
-image build ABI-stamps them for its kernel. It autoloads 16 via
-`modules_load=` before PCI probing.
+The x86_64 release stages 20 unsigned modules in the EFI initramfs. The
+image build ABI-stamps them and autoloads them via `modules_load=` before
+PCI probing.
 
-- [configs/release.toml](../configs/release.toml) selects e1000, igc, aqc1xx
-  and mlx4 as module-only drivers.
+- [configs/release.toml](../configs/release.toml) selects aqc1xx, e1000,
+  i40e, igc, mlx4 and NVMe as module-only drivers. `nvme.ko` publishes NVMe
+  disks for root discovery.
 - The image also stages and autoloads ath9k, ath10k, ath11k, iwlwifi, mt76,
   brcm, rtw, rtl, ftdi, usb-storage, thinkpad-led and audio-micmute.
-- Realtek and NVMe are built in for RTL8127 and physical NVMe support,
-  including root mount. `packaging/release-modules.toml` stages their
-  narrower module builds with autoload disabled.
-- Intel PCIe Bluetooth is built in on x86_64. The same composition
-  stages `btintel_pcie` with autoload disabled.
+- [packaging/release-modules.toml](../packaging/release-modules.toml) stages
+  Realtek and Intel PCIe Bluetooth. The release kernel gives the Realtek
+  module the RTL8125 and RTL8127 matches and gives the Intel wireless modules
+  the Wi-Fi and Bluetooth matches. Other Realtek matches use built-in drivers.
 
 The aarch64 release EFI image uses built-in drivers and carries no
 initramfs. Its packages and release assets ship 24 modules, including
@@ -280,10 +280,9 @@ module ships for x86_64.
 
 Packages install modules under `/usr/lib/narf/modules/<version>/`. Release
 assets use the name `<stem>-<arch>.ko`. On x86_64, packages and assets use
-the image build's ABI-stamped copies for the four module-only drivers and
-the optional Realtek, NVMe and Intel PCIe Bluetooth modules. The other
-12 x86_64 modules and all 24 aarch64 modules use standalone builds without
-a `--kernel-abi` stamp.
+the image build's ABI-stamped copies for the six preset drivers, Realtek
+and Intel PCIe Bluetooth. The other 12 x86_64 modules and all 24 aarch64
+modules use standalone builds without a `--kernel-abi` stamp.
 When loading an optional module on a compatible kernel, per-symbol CRCs
 are checked, dependencies must already be live, and the domain rules above
 apply.

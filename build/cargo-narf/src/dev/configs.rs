@@ -1095,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn release_preset_keeps_realtek_and_nvme_built_in() {
+    fn release_preset_builds_storage_and_ethernet_modules() {
         // The shipped file itself, never a hardcoded copy: this
         // fails if `configs/release.toml` drifts.
         let root = workspace_root();
@@ -1107,7 +1107,7 @@ mod tests {
             STORAGE_KEYS.len(),
             "storage keys complete"
         );
-        let module_keys = ["aqc1xx", "e1000", "igc", "mlx4"];
+        let module_keys = ["aqc1xx", "e1000", "i40e", "igc", "mlx4"];
         for (key, selection) in &config.net {
             let expected = if module_keys.contains(key) {
                 Selection::Module
@@ -1117,7 +1117,12 @@ mod tests {
             assert_eq!(*selection, expected, "net key {key:?} selection");
         }
         for (key, selection) in &config.storage {
-            assert_eq!(*selection, Selection::Yes, "storage key {key:?} selection");
+            let expected = if *key == "nvme" {
+                Selection::Module
+            } else {
+                Selection::Yes
+            };
+            assert_eq!(*selection, expected, "storage key {key:?} selection");
         }
 
         let resolved = resolve("release", &root).expect("configs/release.toml resolves");
@@ -1139,6 +1144,11 @@ mod tests {
                 },
                 ModuleSelection {
                     group: "net",
+                    key: "i40e",
+                    package: "narf-drivers-net-i40e",
+                },
+                ModuleSelection {
+                    group: "net",
                     key: "igc",
                     package: "narf-drivers-net-igc",
                 },
@@ -1147,13 +1157,20 @@ mod tests {
                     key: "mlx4",
                     package: "narf-drivers-net-mlx4",
                 },
+                ModuleSelection {
+                    group: "storage",
+                    key: "nvme",
+                    package: "narf-drivers-nvme",
+                },
             ]
         );
         let removed = [
             "narf-drivers-net/aqc1xx",
             "narf-drivers-net/e1000",
+            "narf-drivers-net/i40e",
             "narf-drivers-net/igc",
             "narf-drivers-net/mlx4",
+            "drivers-nvme",
         ];
         let expected: Vec<String> = all_features()
             .into_iter()
@@ -1163,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn release_composition_stages_optional_modules_with_autoload_disabled() {
+    fn release_composition_autoloads_the_preset_and_composed_modules() {
         use crate::dev::{composition, config_module_crates};
 
         let root = workspace_root();
@@ -1173,26 +1190,19 @@ mod tests {
         let plan = composition::load(&root, Some(&manifest), &[], &config_modules, true)
             .expect("load release module composition");
 
-        let optional_modules: Vec<_> = plan
-            .modules()
-            .filter(|component| !component.autoload)
-            .map(|component| component.package.as_str())
-            .collect();
-        assert_eq!(
-            optional_modules,
-            [
-                "narf-drivers-net-realtek",
-                "narf-drivers-nvme",
-                "narf-drivers-bluetooth-btintel-pcie",
-            ]
-        );
+        assert_eq!(plan.modules().count(), 8);
+        assert!(plan.modules().all(|component| component.autoload));
         assert_eq!(
             composition::boot_arguments(&plan),
             [concat!(
-                "modules_load=lib/modules/narf_drivers_net_aqc1xx.ko,",
+                "modules_load=lib/modules/narf_drivers_net_realtek.ko,",
+                "lib/modules/narf_drivers_bluetooth_btintel_pcie.ko,",
+                "lib/modules/narf_drivers_net_aqc1xx.ko,",
                 "lib/modules/narf_drivers_net_e1000.ko,",
+                "lib/modules/narf_drivers_net_i40e.ko,",
                 "lib/modules/narf_drivers_net_igc.ko,",
-                "lib/modules/narf_drivers_net_mlx4.ko"
+                "lib/modules/narf_drivers_net_mlx4.ko,",
+                "lib/modules/narf_drivers_nvme.ko"
             )]
         );
     }
@@ -1248,7 +1258,7 @@ mod tests {
             .map(|(group, key, _)| module_crate_manifest(group, key))
             .collect();
 
-        // Release config and composition supply seven modules. The
+        // Release config and composition supply eight modules. The
         // explicit list supplies the 12 keyless crates.
         let efi = release_yml_step(&text, "Build native EFI image (x86_64)");
         assert!(
@@ -1257,8 +1267,16 @@ mod tests {
         );
         assert!(
             efi.contains("--composition packaging/release-modules.toml"),
-            "x86_64 efi-image must stage the optional release modules"
+            "x86_64 efi-image must stage the composed release modules"
         );
+        for feature in [
+            "narf-drivers-net/rtl8125-module-only",
+            "narf-drivers-net/rtl8127-module-only",
+            "narf-drivers-bluetooth-btintel-pcie/module-only",
+            "narf-drivers-wireless/iwlwifi-module-only",
+        ] {
+            assert!(efi.contains(feature), "release efi-image needs {feature}");
+        }
         let efi_list = release_yml_list_items(efi);
         assert_eq!(
             efi_list.len(),
@@ -1372,8 +1390,8 @@ mod tests {
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
         assert!(
-            stage.contains("-eq 43"),
-            "staging step must check 43 staged assets (19 x86_64 + 24 aarch64): {stage}"
+            stage.contains("-eq 44"),
+            "staging step must check 44 staged assets (20 x86_64 + 24 aarch64): {stage}"
         );
     }
 }

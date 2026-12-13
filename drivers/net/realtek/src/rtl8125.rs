@@ -390,6 +390,8 @@ pub enum ChipKind {
     Rtl8125Cp,
     /// 0x681 / MAC_VER_66. RTL8125BP.
     Rtl8125Bp,
+    /// 0x6c9 / MAC_VER_80. RTL8127A 10GBASE-T.
+    Rtl8127A,
     /// Unknown silicon is rejected before any rings are allocated.
     Unknown(u32),
 }
@@ -411,6 +413,7 @@ pub const fn chip_kind_from_xid(xid: u32) -> ChipKind {
         0x708 => ChipKind::Rtl8125Cp,
         0x681 => ChipKind::Rtl8125Bp,
         0x7c8 => ChipKind::Rtl9151As,
+        0x6c9 => ChipKind::Rtl8127A,
         _ => ChipKind::Unknown(xid),
     }
 }
@@ -1064,7 +1067,11 @@ impl RtlNic {
         let xid = decode_xid(txcfg);
         let chip_kind = chip_kind_from_xid(xid);
         if txcfg == u32::MAX || matches!(chip_kind, ChipKind::Unknown(_)) {
-            return Err(NicError::Other("unknown RTL8125 revision"));
+            return Err(NicError::Other("unknown Realtek revision"));
+        }
+        #[cfg(feature = "module")]
+        if (device.device == 0x8127) != (chip_kind == ChipKind::Rtl8127A) {
+            return Err(NicError::Other("PCI ID and Realtek revision disagree"));
         }
         if chip_kind == ChipKind::Rtl9151As {
             // Linux's extended table currently contains only RTL9151AS.
@@ -1123,7 +1130,7 @@ impl RtlNic {
             chip_kind,
             mtu: IrqSafeSpinLock::new(1500),
             wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
-            policy: IrqSafeSpinLock::new(control::Policy::new(mac)),
+            policy: IrqSafeSpinLock::new(control::Policy::new(mac, chip_kind)),
             counter_dma: Some(alloc_dma(device, 256).map_err(|_| NicError::NoMemory)?),
             link_up,
             suspended: AtomicBool::new(false),
@@ -1304,13 +1311,9 @@ impl RtlNic {
         let policy = *self.policy.lock();
         self.program_receive(policy);
 
-        // 7. Disable RTL8125's interrupt-aggregation block. Off in
-        //    Stage 2 — aggregation hides individual TX completions
-        //    behind a timer that complicates the polled / IRQ-driven
-        //    paths in transmit / receive.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            mmio.write8(REG_INT_CFG0_8125, 0);
+        if chip_kind != ChipKind::Rtl8127A {
+            // SAFETY: startup owns the interrupt configuration register.
+            unsafe { mmio.write8(REG_INT_CFG0_8125, 0) };
         }
 
         // 8. Mask all interrupts at IMR for now. MSI-X bring-up
@@ -1691,6 +1694,7 @@ impl RtlNic {
             }
             ChipKind::Rtl8125Cp => 65,
             ChipKind::Rtl8125Bp => 66,
+            ChipKind::Rtl8127A => 80,
             ChipKind::Unknown(_) => 0,
         }
     }
@@ -2203,6 +2207,7 @@ pub fn firmware_name_for(xid: u32) -> Option<&'static str> {
         0x68b | 0x7c8 => "rtl_nic/rtl9151a-1.fw",
         0x708 => "rtl_nic/rtl8125cp-1.fw",
         0x681 => "rtl_nic/rtl8125bp-2.fw",
+        0x6c9 => crate::rtl8127_phy::FIRMWARE_8127A_1,
         _ => return None,
     })
 }
@@ -2221,6 +2226,7 @@ pub fn phy_table_for(kind: ChipKind) -> (&'static [PhyConfigEntry], &'static [Ph
         }
         ChipKind::Rtl8125Cp => (&[], PHY_TABLE_CP),
         ChipKind::Rtl8125Bp => (&[], PHY_TABLE_BP),
+        ChipKind::Rtl8127A => (&[], crate::rtl8127_phy::PHY_CONFIG_TABLE),
         ChipKind::Unknown(_) => (&[], &[]),
     }
 }
@@ -2300,10 +2306,10 @@ fn configure_phy(
     access.run_firmware(code)?;
     wait_phy_reset(&access)?;
     access.apply_config_table(post)?;
-    // Advertise 10/100 full/half, 1000 full, and 2500 full (rtlgen PHY).
+    // Advertise the copper modes supported by this PHY.
     access.mdio_write(4, (access.mdio_read(4)? & !0x0de0) | 0x0de1)?;
     access.mdio_write(9, (access.mdio_read(9)? & !0x0300) | 0x0200)?;
-    access.phy_ocp_modify(0xa5d4, 0, 1 << 7)?;
+    access.phy_ocp_modify(0xa5d4, 0, control::multigig_advertisement(kind, u32::MAX))?;
     access.advertise_eee(crate::features::eee_lpi_caps(RtlNic::mac_version_for_kind(
         kind,
     )))?;
@@ -2350,7 +2356,9 @@ fn wait_phy_reset(
     }
 }
 
-// MAC_VER_61/63/64/65/66, adapted from Linux r8169_main.c (GPL-2.0).
+// MAC start sequence based on Linux v7.4-rc6, drivers/net/ethernet/realtek/
+// r8169_main.c, rtl_hw_start_8125_common and rtl_hw_start_8127a.
+// NARF adds the VER_80 single-queue path on 2026-12-13.
 // Disable chip ASPM before EPHY; the caller reapplies admitted policy afterwards.
 fn start_mac(mmio: &MmioRegion, kind: ChipKind) -> Result<(), crate::phy_access::PhyError> {
     use crate::phy_access::{PhyAccess, PhyError};
@@ -2358,10 +2366,11 @@ fn start_mac(mmio: &MmioRegion, kind: ChipKind) -> Result<(), crate::phy_access:
     let modify = |addr: u32, clear: u16, set: u16| -> Result<(), PhyError> {
         access.mac_ocp_write(addr, (access.mac_ocp_read(addr)? & !clear) | set)
     };
+    let ver80 = kind == ChipKind::Rtl8127A;
     // SAFETY: probe owns the BAR; widths and offsets follow r8169_main.c.
     unsafe {
         mmio.write8(REG_INT_CFG0_8125, 0);
-        if kind == ChipKind::Rtl8125B {
+        if kind == ChipKind::Rtl8125B || ver80 {
             mmio.write16(REG_INT_CFG1_8125, 0);
         }
         mmio.write32(REG_IMR_8125, 0);
@@ -2373,7 +2382,9 @@ fn start_mac(mmio: &MmioRegion, kind: ChipKind) -> Result<(), crate::phy_access:
         for offset in (0xa00..end).step_by(4) {
             mmio.write32(offset, 0);
         }
-        mmio.write8(0x53, mmio.read8(0x53) & !0x80); // Config2.ClkReqEn
+        if !ver80 {
+            mmio.write8(0x53, mmio.read8(0x53) & !0x80); // Config2.ClkReqEn
+        }
         mmio.write8(0x56, mmio.read8(0x56) & !1); // Config5.ASPM_en
     }
     modify(0xe092, 0x00ff, 0)?;
@@ -2439,6 +2450,10 @@ fn start_mac(mmio: &MmioRegion, kind: ChipKind) -> Result<(), crate::phy_access:
         mmio.write16(0x382, 0x221b);
         mmio.write32(REG_RSS_CTRL_8125, 0);
         mmio.write16(REG_Q_NUM_CTRL_8125, 0);
+        if ver80 {
+            // RTL_DESC_TYPE_CTRL: select legacy RX descriptors on queue zero.
+            mmio.write8(0xd8, mmio.read8(0xd8) & !2);
+        }
     }
     access.mac_ocp_write(0xc140, 0xffff)?;
     access.mac_ocp_write(0xc142, 0xffff)?;
@@ -2450,8 +2465,10 @@ fn start_mac(mmio: &MmioRegion, kind: ChipKind) -> Result<(), crate::phy_access:
         (0xeb58, 1, 0),
         (
             0xe614,
-            0x0700,
-            if kind == ChipKind::Rtl8125B {
+            if ver80 { 0x0f00 } else { 0x0700 },
+            if ver80 {
+                0x0f00
+            } else if kind == ChipKind::Rtl8125B {
                 0x0200
             } else {
                 0x0300
@@ -2472,7 +2489,7 @@ fn start_mac(mmio: &MmioRegion, kind: ChipKind) -> Result<(), crate::phy_access:
         (0xe056, 0x00f0, 0),
         (0xe040, 0x1000, 0),
         (0xea1c, 3, 1),
-        (0xea1c, 4, 0),
+        (0xea1c, if ver80 { 0x0300 } else { 4 }, 0),
         (0xe0c0, 0x4f0f, 0x4403),
         (0xe052, 0x0080, 0x0068),
         (0xd430, 0x0fff, 0x047f),
@@ -3123,5 +3140,30 @@ impl RtlNic {
     }
     pub(crate) fn module_access_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire) || self.mmio.failed()
+    }
+
+    pub(crate) fn stop_module(&self) -> Result<(), i32> {
+        let _control = self.try_control().ok_or(-16)?;
+        let failed = self.failed.swap(true, Ordering::AcqRel);
+        let suspended = {
+            let _io = self.io_gate.lock();
+            self.suspended.swap(true, Ordering::AcqRel)
+        };
+        drop(self.tx.lock());
+        drop(self.rx_head.lock());
+        if suspended {
+            if failed {
+                return Err(-5);
+            }
+        } else {
+            self.stop_hardware().map_err(|_| -5)?;
+        }
+        if self.mmio.failed() {
+            return Err(-5);
+        }
+        // SAFETY: a confirmed reset or completed suspend stopped host DMA.
+        crate::platform::result(unsafe {
+            crate::platform::ffi::narf_dma_retain_on_teardown(self.device_token, 0)
+        })
     }
 }

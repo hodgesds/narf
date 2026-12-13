@@ -6097,12 +6097,12 @@ mod narf_versions_tests {
 
     #[test]
     fn kernel_abi_hash_matches_golden() {
-        // Golden value after adding the module HCI exports. The hash folds the whole
+        // Golden value after adding the PCI class match export. The hash folds the whole
         // `kernel_abi!` table, so any export add/remove/signature change
         // moves it — update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x1cdf_0a6c
+            0xdb11_3da2
         );
     }
 

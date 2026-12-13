@@ -22,6 +22,7 @@ path = "src/lib.rs"
 [features]
 default = ["builtin"]
 rtl8125-module-only = []
+rtl8127-module-only = []
 builtin = [
     "dep:narf-drivers-net-core", "dep:narf-arch", "dep:narf-bus",
     "dep:narf-capabilities", "dep:narf-console", "dep:narf-driver-runtime",
