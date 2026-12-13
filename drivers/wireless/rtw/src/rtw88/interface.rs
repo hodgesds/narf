@@ -222,6 +222,10 @@ impl<I: Io + 'static> Device<I> {
         *self.wakeup.lock() = wakeup;
     }
     /// The last WoW resume's wake reason (`rtw_wow_show_wakeup_reason`).
+    /// WoW firmware currently owns the association (PCI bus PM gating).
+    pub(super) fn wow_armed(&self) -> bool {
+        self.wow_armed.load(Ordering::Acquire)
+    }
     pub(super) fn wakeup(&self) -> Option<super::wow::WakeReport> {
         *self.wakeup.lock()
     }

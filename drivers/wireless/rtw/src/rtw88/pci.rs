@@ -477,6 +477,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         narf_wireless::registry::register(dev.clone());
     }
     claim.publish(dev.clone());
+    // PCI bus PM: firmware suspend already ran in the async phase (WoW
+    // self-enters D3hot); the shim arms PME/_DSW only when WoW is armed
+    // and reconciles the self-entered D3hot without re-entry.
+    narf_power::pci_pm::register_async_prepared_pci_pm(
+        "rtw88-pci-pm",
+        cap,
+        device,
+        alloc::sync::Arc::new(move || interface.as_ref().is_some_and(|iface| iface.wow_armed())),
+    );
 
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from(name_for(did)),

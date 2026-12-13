@@ -946,6 +946,19 @@ pub(super) fn probe(
 fn publish_owner(owner: Arc<Bootstrap>, reservation: Reservation) {
     let device = owner.device;
     reservation.publish(owner.clone());
+    // PCI bus PM: firmware suspend already ran in the async phase (WoW
+    // self-enters D3hot); the shim arms PME/_DSW only when WoW is armed,
+    // and a cold suspend finally leaves D0.
+    let weak = alloc::sync::Arc::downgrade(&owner);
+    narf_power::pci_pm::register_async_prepared_pci_pm(
+        "rtw89-pci-pm",
+        owner.authority,
+        device,
+        alloc::sync::Arc::new(move || {
+            weak.upgrade()
+                .is_some_and(|owner| owner.wow.lock().is_some())
+        }),
+    );
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: String::from("rtw89-rtl8852b"),
         kind: narf_drivers::BoundKind::Net,

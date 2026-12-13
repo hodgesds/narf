@@ -344,6 +344,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     super::native_runtime::start(&mut dev);
     let did = dev.device_id;
     *CONTROLLER.lock() = Some(dev);
+    // PCI bus PM: the D3_INFORM exchange already ran in the async phase;
+    // the shim arms PME/_DSW only when WoWL is armed, and the function
+    // finally leaves D0 instead of staying in D0 through sleep.
+    narf_power::pci_pm::register_async_prepared_pci_pm(
+        "brcmfmac-pci-pm",
+        cap,
+        device,
+        alloc::sync::Arc::new(crate::cyw43439::interface::pcie_wowl_armed),
+    );
 
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from(name_for(did)),
