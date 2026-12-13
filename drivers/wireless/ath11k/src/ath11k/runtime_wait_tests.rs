@@ -114,8 +114,10 @@ kernel_test_in!(
 );
 
 /// Fill two real hardware-shaped REO destination rings from the posted refill
-/// buffers. The later ring must receive the next service turn while the first
-/// remains backlogged, and neither locked step may exceed the aggregate budget.
+/// buffers. Each ring is its own Linux NAPI owner, so one locked step polls
+/// both groups up to their own NAPI_BUDGET (bounded in total by
+/// DP_SERVICE_BUDGET) instead of starving the later ring behind the first
+/// ring's backlog for a whole executor turn.
 fn smoke_ath11k_shared_rx_budget_rotates_between_backlogged_groups() -> TestResult {
     check(|| {
         let deep = DpRingSizes {
@@ -171,32 +173,30 @@ fn smoke_ath11k_shared_rx_budget_rotates_between_backlogged_groups() -> TestResu
         };
         let first = service();
         ensure!(
-            first.rx_data > before.rx_data
-                && first.rx_data - before.rx_data <= runtime::NAPI_BUDGET,
-            "first shared budget was not bounded"
+            first.rx_data - before.rx_data == 2 * runtime::NAPI_BUDGET
+                && first.rx_data - before.rx_data <= runtime::DP_SERVICE_BUDGET,
+            "first step did not poll both RX groups to their own budget"
         );
-        let first_progress = u.dev.chip().reg(REO2SW1_TP);
         ensure!(
-            first_progress != tp_first && u.dev.chip().reg(second_tp) == tp_second,
-            "first turn did not defer the later RX group"
+            u.dev.chip().reg(REO2SW1_TP) != tp_first && u.dev.chip().reg(second_tp) != tp_second,
+            "later RX group starved behind earlier backlog"
+        );
+        ensure!(
+            first.dp_napi_resched > before.dp_napi_resched,
+            "full-budget groups were not retained for repoll"
         );
         let second = service();
         ensure!(
-            second.rx_data > first.rx_data
-                && second.rx_data - first.rx_data <= runtime::NAPI_BUDGET,
-            "second shared budget was not bounded"
-        );
-        ensure!(
-            u.dev.chip().reg(second_tp) != tp_second
-                && u.dev.chip().reg(REO2SW1_TP) == first_progress,
-            "later group starved behind earlier backlog"
+            second.rx_data - first.rx_data == 2 * runtime::NAPI_BUDGET
+                && second.rx_data - first.rx_data <= runtime::DP_SERVICE_BUDGET,
+            "second step did not poll both RX groups to their own budget"
         );
         let mut last = second;
         for _ in 0..8 {
             let next = service();
             ensure!(
-                next.rx_data - last.rx_data <= runtime::NAPI_BUDGET,
-                "subsequent shared RX pass exceeded budget"
+                next.rx_data - last.rx_data <= runtime::DP_SERVICE_BUDGET,
+                "subsequent RX pass exceeded the step bound"
             );
             last = next;
             if last.rx_data == before.rx_data + (batch * 2) as u32 {
@@ -205,7 +205,7 @@ fn smoke_ath11k_shared_rx_budget_rotates_between_backlogged_groups() -> TestResu
         }
         ensure!(
             last.rx_data == before.rx_data + (batch * 2) as u32,
-            "fair deferred RX groups lost packets"
+            "deferred RX groups lost packets"
         );
         ensure!(
             last.rx_queue_full == before.rx_queue_full,
