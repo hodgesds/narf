@@ -6,9 +6,9 @@
 //!
 //! Drives the [`crate::debugfs::DebugFs`] `FsInstance`/`DirOps`/`FileOps`
 //! surface directly (no VFS): the `wake_next` / `wake_preempt` feature flags
-//! and the `policy` / `steal_strategy` selectors round-trip through
-//! write→state→read, and the read-only reflectors (`quantum_unit`,
-//! `classes`) render a value yet reject writes.
+//! and the `policy` / `steal_strategy` / `quantum_unit` / `classes`
+//! selectors round-trip through write→state→read, rejecting unknown
+//! values (and `realtime` as a default class) with `EINVAL`.
 
 extern crate alloc;
 
@@ -106,26 +106,68 @@ fn smoke_debugfs_wake_next_toggle() -> TestResult {
 }
 kernel_test_in!("filesystem/debugfs", smoke_debugfs_wake_next_toggle);
 
-fn smoke_debugfs_reflectors_are_read_only() -> TestResult {
-    for name in ["quantum_unit", "classes"] {
-        let file = match sched_knob(name) {
-            Some(f) => f,
-            None => return TestResult::Fail("reflector knob missing"),
-        };
-        // Renders a newline-terminated value (the active name, or "(none)").
-        let value = read_str(&file);
-        if value.is_empty() || !value.ends_with('\n') {
-            return TestResult::Fail("reflector read did not render a value");
-        }
-        // A read-only knob rejects writes with EPERM.
-        match poll_once(file.write(0, b"x")) {
-            Some(Err(FsError::PermissionDenied)) => {}
-            _ => return TestResult::Fail("read-only reflector accepted a write"),
-        }
+fn smoke_debugfs_quantum_and_classes_writable() -> TestResult {
+    // quantum_unit: 0644, unknown name EINVAL with no state change,
+    // writing the live unit round-trips. (cycles/instructions depend
+    // on hardware validation, so only the live unit is written back.)
+    let Some(unit) = sched_knob("quantum_unit") else {
+        return TestResult::Fail("quantum_unit knob missing");
+    };
+    if unit.stat().mode.perms != 0o644 {
+        return TestResult::Fail("quantum_unit mode is not 0644");
     }
-    TestResult::Pass
+    let live = narf_scheduler::current_scheduler_quantum_unit();
+    let live_name = match live {
+        narf_scheduler::QuantumUnit::Nanos => "nanos",
+        narf_scheduler::QuantumUnit::Cycles => "cycles",
+        narf_scheduler::QuantumUnit::Instructions => "instructions",
+    };
+    match poll_once(unit.write(0, b"parsecs")) {
+        Some(Err(FsError::InvalidData)) => {}
+        _ => return TestResult::Fail("quantum_unit accepted an unknown unit"),
+    }
+    if narf_scheduler::current_scheduler_quantum_unit() != live {
+        return TestResult::Fail("rejected quantum_unit write changed the unit");
+    }
+    match poll_once(unit.write(0, live_name.as_bytes())) {
+        Some(Ok(_)) => {}
+        _ => return TestResult::Fail("quantum_unit write of the live unit failed"),
+    }
+    // classes: 0644, a class name sets the default for new tasks,
+    // `realtime` and unknown names are EINVAL with no state change.
+    let Some(classes) = sched_knob("classes") else {
+        return TestResult::Fail("classes knob missing");
+    };
+    if classes.stat().mode.perms != 0o644 {
+        return TestResult::Fail("classes mode is not 0644");
+    }
+    let saved = narf_scheduler::tunables::default_class();
+    let result = (|| {
+        match poll_once(classes.write(0, b"batch\n")) {
+            Some(Ok(_)) => {}
+            _ => return TestResult::Fail("classes write of batch failed"),
+        }
+        if narf_scheduler::tunables::default_class() != narf_scheduler::SchedClass::Batch {
+            return TestResult::Fail("classes write did not set the default class");
+        }
+        for bad in [&b"realtime"[..], b"urgent"] {
+            match poll_once(classes.write(0, bad)) {
+                Some(Err(FsError::InvalidData)) => {}
+                _ => return TestResult::Fail("classes accepted realtime/unknown"),
+            }
+        }
+        if narf_scheduler::tunables::default_class() != narf_scheduler::SchedClass::Batch {
+            return TestResult::Fail("rejected classes write changed the default");
+        }
+        TestResult::Pass
+    })();
+    narf_scheduler::tunables::set_default_class(saved);
+    result
 }
-kernel_test_in!("filesystem/debugfs", smoke_debugfs_reflectors_are_read_only);
+kernel_test_in!(
+    "filesystem/debugfs",
+    smoke_debugfs_quantum_and_classes_writable
+);
 
 // The `quantum_unit` reflector renders the installed policy's scheduling unit
 // bracketed first among the fixed option set (Linux block-scheduler style).
@@ -351,7 +393,10 @@ fn smoke_debugfs_classes_matches_policy() -> TestResult {
         Some(f) => read_str(&f),
         None => return TestResult::Fail("sched/policy knob missing"),
     };
+    let saved = narf_scheduler::tunables::default_class();
+    narf_scheduler::tunables::set_default_class(narf_scheduler::SchedClass::Default);
     let value = read_str(&file);
+    narf_scheduler::tunables::set_default_class(saved);
     if policy.starts_with("[class]") {
         // Rank order, bracket on the class new tasks get — never on
         // realtime, which requires explicit admission.

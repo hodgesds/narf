@@ -1368,6 +1368,22 @@ pub fn current_scheduler_quantum_unit() -> QuantumUnit {
     active_quantum_unit()
 }
 
+/// Override the active quantum unit live (the debugfs
+/// `sched/quantum_unit` knob). The unit is validated exactly as at
+/// policy install ([`resolve_quantum_unit`]: `Cycles` needs a usable
+/// PMU source, `Instructions` a prepared counter on every online CPU)
+/// and refused, with no state change, when the hardware cannot honour
+/// it — never a silent downgrade. The slice-enforcement path reads
+/// [`active_quantum_unit`] per slice, so the write takes effect on the
+/// next slice on every CPU. The next policy install re-resolves the
+/// unit from the incoming policy's declaration, replacing the
+/// override.
+pub fn set_quantum_unit(unit: QuantumUnit) -> Result<(), SchedulerError> {
+    let resolved = resolve_quantum_unit(unit)?;
+    store_active_quantum_unit(resolved);
+    Ok(())
+}
+
 /// Resolve a policy's declared time base to the enforceable active base,
 /// validating hardware support. `Nanos` is always enforceable. `Cycles` needs
 /// the `pmu` feature and a usable hardware source (wired in a later commit);

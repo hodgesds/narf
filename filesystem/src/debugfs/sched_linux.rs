@@ -14,9 +14,10 @@
 //!   written, the slice its tick / CPL3 preemption enforces
 //!   (`sched_getattr` reports it as `sched_runtime` and
 //!   `sched_rr_get_interval` as the interval).
-//! - `tunable_scaling` (0444) — `sysctl_sched_tunable_scaling`, `0`
-//!   (`SCHED_TUNABLESCALING_NONE`): the slice above does not grow with the
-//!   online CPU count.
+//! - `tunable_scaling` (0644) — `sysctl_sched_tunable_scaling`: `0`
+//!   NONE (boot default), `1` LOG, `2` LINEAR; scales the effective
+//!   base slice by the online CPU count (Linux
+//!   `get_update_sysctl_factor`). Past LINEAR is `EINVAL`.
 //! - `migration_cost_ns` (0644) — `sysctl_sched_migration_cost`, the
 //!   cache-hot window the executor's steal and push paths honour.
 //! - `nr_migrate` (0644) — `sysctl_sched_nr_migrate`, the most tasks one
@@ -28,9 +29,10 @@
 //!
 //! LINUX-GAP: a `base_slice_ns` write is clamped to 0.1–100 ms (the range
 //! `__setparam_fair` allows a custom slice), and the file reads back the
-//! clamped value the executor runs: Linux stores any `u32`. Writable
-//! `tunable_scaling`, `verbose`, `preempt`, `latency_warn_*`, `domains/`,
-//! `debug`, `fair_server/` and `numa_balancing/` are not exposed.
+//! effective (scaled, clamped) value the executor runs: Linux stores
+//! any `u32` and reads back the unscaled base. `verbose`, `preempt`,
+//! `latency_warn_*`, `domains/`, `debug`, `fair_server/` and
+//! `numa_balancing/` are not exposed.
 
 use alloc::string::String;
 
@@ -181,9 +183,20 @@ fn kstrtoull0(buf: &[u8]) -> Result<u64, FsError> {
     }
 }
 
-/// `sched_scaling_show`: `SCHED_TUNABLESCALING_NONE`.
+/// `sched_scaling_show`: the live `sysctl_sched_tunable_scaling`.
 pub(super) fn tunable_scaling_read() -> String {
-    String::from("0\n")
+    alloc::format!("{}\n", narf_scheduler::tunables::tunable_scaling())
+}
+
+/// `sched_scaling_write`: `debugfs_create_u32` parse, bounded to
+/// `SCHED_TUNABLESCALING_END`; past LINEAR is `EINVAL`, no state change.
+pub(super) fn tunable_scaling_write(buf: &[u8]) -> Result<(), FsError> {
+    let mode = attr_write_u32(buf)?;
+    if narf_scheduler::tunables::set_tunable_scaling(mode) {
+        Ok(())
+    } else {
+        Err(FsError::InvalidData)
+    }
 }
 
 #[path = "sched_linux_tests.rs"]
