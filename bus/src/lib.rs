@@ -41,6 +41,7 @@ pub mod acpi_notify;
 pub mod addr;
 pub mod amd_smn;
 pub mod bar;
+pub mod brcmstb;
 pub mod cxl;
 pub mod device;
 pub mod device_link;
@@ -105,8 +106,8 @@ pub mod aarch64;
 
 pub use addr::{BusAddr, PcieAddr};
 pub use bar::{
-    allocate_pci_mmio, assign_unprogrammed_bars, init_mmio_pool, map_bar, map_bar_control,
-    read_bar, AssignError, Bar, BarError, BarKind, MmioRegion, NUM_BARS,
+    allocate_pci_mmio, assign_unprogrammed_bars, init_mmio_pool, init_mmio_pool_window, map_bar,
+    map_bar_control, read_bar, AssignError, Bar, BarError, BarKind, MmioRegion, NUM_BARS,
 };
 pub use device::{BusDevice, BusKind, DeviceId};
 pub use driver_match::{
