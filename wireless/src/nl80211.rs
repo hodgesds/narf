@@ -290,11 +290,7 @@ pub fn wowlan_wakeup_attrs(
         push_attr(&mut triggers, TRIG_MAGIC_PKT, &[]);
     }
     if let Some(pattern_idx) = wakeup.pattern_idx {
-        push_attr(
-            &mut triggers,
-            TRIG_PKT_PATTERN,
-            &pattern_idx.to_ne_bytes(),
-        );
+        push_attr(&mut triggers, TRIG_PKT_PATTERN, &pattern_idx.to_ne_bytes());
     }
     if wakeup.gtk_rekey_failure {
         push_attr(&mut triggers, TRIG_GTK_REKEY_FAILURE, &[]);
@@ -331,19 +327,11 @@ pub fn wowlan_wakeup_attrs(
             if !matched.frequencies_mhz.is_empty() {
                 let mut frequencies = Vec::new();
                 for (at, frequency) in matched.frequencies_mhz.iter().enumerate() {
-                    push_attr(
-                        &mut frequencies,
-                        at as u16 + 1,
-                        &frequency.to_ne_bytes(),
-                    );
+                    push_attr(&mut frequencies, at as u16 + 1, &frequency.to_ne_bytes());
                 }
-                push_attr(
-                    &mut one,
-                    ATTR_SCAN_FREQUENCIES | NLA_F_NESTED,
-                    &frequencies,
-                );
+                push_attr(&mut one, ATTR_SCAN_FREQUENCIES | NLA_F_NESTED, &frequencies);
             }
-            push_attr(&mut results, index as u16 + 1 | NLA_F_NESTED, &one);
+            push_attr(&mut results, (index as u16 + 1) | NLA_F_NESTED, &one);
         }
         push_attr(
             &mut triggers,
@@ -351,11 +339,7 @@ pub fn wowlan_wakeup_attrs(
             &results,
         );
     }
-    push_attr(
-        &mut attrs,
-        ATTR_WOWLAN_TRIGGERS | NLA_F_NESTED,
-        &triggers,
-    );
+    push_attr(&mut attrs, ATTR_WOWLAN_TRIGGERS | NLA_F_NESTED, &triggers);
     attrs
 }
 
@@ -2316,7 +2300,10 @@ mod tests {
     fn wowlan_wakeup_attrs_carry_reason_and_pattern_index() {
         // A NULL report: wiphy/ifindex only, no triggers attribute.
         let attrs = wowlan_wakeup_attrs(2, 7, None);
-        assert_eq!(find_attr(&attrs, NL80211_ATTR_WIPHY), Some(&2u32.to_ne_bytes()[..]));
+        assert_eq!(
+            find_attr(&attrs, NL80211_ATTR_WIPHY),
+            Some(&2u32.to_ne_bytes()[..])
+        );
         assert_eq!(
             find_attr(&attrs, NL80211_ATTR_IFINDEX),
             Some(&7u32.to_ne_bytes()[..])

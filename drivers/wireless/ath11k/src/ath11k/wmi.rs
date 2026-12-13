@@ -5096,13 +5096,13 @@ impl WowWakeup {
     pub fn cfg80211(&self) -> Option<narf_wireless::WowlanWakeup> {
         let mut wakeup = narf_wireless::WowlanWakeup::default();
         match self.reason {
-            0 => wakeup.net_detect = Some(Vec::new()), // NLOD
+            0 => wakeup.net_detect = Some(Vec::new()),  // NLOD
             1 | 3 | 4 | 13 => wakeup.disconnect = true, // AP_ASSOC_LOST/DEAUTH/DISASSOC/CSA
-            5 => wakeup.gtk_rekey_failure = true,      // GTK_HS_ERR
-            6 => wakeup.eap_identity_request = true,   // EAP_REQ
-            7 => wakeup.four_way_handshake = true,     // FOURWAY_HS_RECV
-            9 => {}                                    // PATTERN_MATCH_FOUND
-            10 => wakeup.magic_packet = true,          // RECV_MAGIC_PATTERN
+            5 => wakeup.gtk_rekey_failure = true,       // GTK_HS_ERR
+            6 => wakeup.eap_identity_request = true,    // EAP_REQ
+            7 => wakeup.four_way_handshake = true,      // FOURWAY_HS_RECV
+            9 => {}                                     // PATTERN_MATCH_FOUND
+            10 => wakeup.magic_packet = true,           // RECV_MAGIC_PATTERN
             _ => return None,
         }
         Some(wakeup)

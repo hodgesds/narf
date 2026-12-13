@@ -1320,10 +1320,7 @@ pub mod wireless {
         }
         /// The WoWLAN wake reason (`cfg80211_report_wowlan_wakeup` to
         /// the family host).
-        pub fn report_wowlan_wakeup(
-            name: &str,
-            wakeup: Option<&narf_wireless::WowlanWakeup>,
-        ) {
+        pub fn report_wowlan_wakeup(name: &str, wakeup: Option<&narf_wireless::WowlanWakeup>) {
             crate::module_netdev::wowlan_wakeup(name, wakeup);
         }
     }

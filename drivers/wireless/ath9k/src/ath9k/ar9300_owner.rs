@@ -171,7 +171,6 @@ pub(super) fn note_wowlan_netdev(name: &'static str) {
     *WOW_NETDEV.lock() = Some(name);
 }
 
-
 fn manual_base(o: &Owner) -> Result<ar9003::antenna::manual::Base, packet::Error> {
     if o.manual.ani_bound() {
         return Err(packet::Error::State);

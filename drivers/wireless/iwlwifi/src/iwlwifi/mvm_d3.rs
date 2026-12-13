@@ -826,10 +826,12 @@ impl WakeReport {
             net_detect: self.net_detect.as_ref().map(|matches| {
                 matches
                     .iter()
-                    .map(|(ssid, frequencies_mhz)| narf_wireless::WowlanNetDetectMatch {
-                        ssid: ssid.clone(),
-                        frequencies_mhz: frequencies_mhz.clone(),
-                    })
+                    .map(
+                        |(ssid, frequencies_mhz)| narf_wireless::WowlanNetDetectMatch {
+                            ssid: ssid.clone(),
+                            frequencies_mhz: frequencies_mhz.clone(),
+                        },
+                    )
                     .collect()
             }),
         })

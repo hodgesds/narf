@@ -807,10 +807,7 @@ impl ModuleWiphy {
     }
 
     /// `cfg80211_report_wowlan_wakeup` for the shell's netdev.
-    fn report_wowlan_wakeup(
-        &self,
-        wakeup: Option<crate::WowlanWakeup>,
-    ) -> Result<(), i32> {
+    fn report_wowlan_wakeup(&self, wakeup: Option<crate::WowlanWakeup>) -> Result<(), i32> {
         if self.ext & wire::ext::WOWLAN == 0 {
             return Err(-95);
         }

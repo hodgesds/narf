@@ -415,11 +415,15 @@ fn smoke_ath10k_wow_cfg80211_wakeup_mapping() -> TestResult {
     let pattern = report(WakeReport::PATTERN_MATCH_FOUND).cfg80211();
     let nlo = report(WakeReport::NLOD).cfg80211();
     let lost = report(WakeReport::AP_ASSOC_LOST).cfg80211();
-    if !magic.as_ref().is_some_and(|w| w.magic_packet && w.packet == [0xaa, 0xbb])
+    if !magic
+        .as_ref()
+        .is_some_and(|w| w.magic_packet && w.packet == [0xaa, 0xbb])
         || !pattern
             .as_ref()
             .is_some_and(|w| w.pattern_idx.is_none() && w.packet == [0xaa, 0xbb])
-        || !nlo.as_ref().is_some_and(|w| w.net_detect == Some(alloc::vec::Vec::new()))
+        || !nlo
+            .as_ref()
+            .is_some_and(|w| w.net_detect == Some(alloc::vec::Vec::new()))
         || !lost.as_ref().is_some_and(|w| w.disconnect)
         || report(u32::MAX).cfg80211().is_some()
     {

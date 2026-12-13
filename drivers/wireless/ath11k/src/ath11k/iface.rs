@@ -912,21 +912,12 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
     /// `ath11k_wow_wakeup` (wow.c), once for the physical radio: send
     /// `WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID` and wait 3 s for
     /// `WMI_WOW_WAKEUP_HOST_EVENTID` (`-ETIMEDOUT` without it).
-    async fn wow_wakeup_radio(
-        &self,
-    ) -> Result<super::wmi::WowWakeup, super::mac::MacError> {
+    async fn wow_wakeup_radio(&self) -> Result<super::wmi::WowWakeup, super::mac::MacError> {
         self.shared.clear_wow_control_completions().await;
         self.mac.lock().await.request_wow_wakeup().await?;
-        self.shared
-            .wait_wow_wakeup_complete()
-            .await
-            .ok_or_else(|| {
-                super::mac::MacError::new(
-                    super::mac::step::WOWLAN,
-                    16,
-                    super::mac::errno::ETIMEDOUT,
-                )
-            })
+        self.shared.wait_wow_wakeup_complete().await.ok_or_else(|| {
+            super::mac::MacError::new(super::mac::step::WOWLAN, 16, super::mac::errno::ETIMEDOUT)
+        })
     }
 
     /// Best-effort counterpart to a pre-ACK WoW failure (`ath11k_wow_op_suspend`'s
@@ -1005,10 +996,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             .iter()
             .find(|dev| dev.vdev_id == wakeup.vdev_id)
             .unwrap_or(first);
-        narf_wireless::nl80211::report_wowlan_wakeup(
-            reporter.name,
-            wakeup.cfg80211().as_ref(),
-        );
+        narf_wireless::nl80211::report_wowlan_wakeup(reporter.name, wakeup.cfg80211().as_ref());
         for dev in armed {
             dev.resume_wowlan().await?;
         }

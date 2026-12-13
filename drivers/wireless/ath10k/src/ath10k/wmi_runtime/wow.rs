@@ -577,10 +577,9 @@ impl WakeReport {
         let mut wakeup = narf_wireless::WowlanWakeup::default();
         match self.reason {
             Self::NLOD => wakeup.net_detect = Some(alloc::vec::Vec::new()),
-            Self::AP_ASSOC_LOST
-            | Self::DEAUTH_RECVD
-            | Self::DISASSOC_RECVD
-            | Self::CSA_EVENT => wakeup.disconnect = true,
+            Self::AP_ASSOC_LOST | Self::DEAUTH_RECVD | Self::DISASSOC_RECVD | Self::CSA_EVENT => {
+                wakeup.disconnect = true
+            }
             Self::GTK_HS_ERR => wakeup.gtk_rekey_failure = true,
             Self::EAP_REQ => wakeup.eap_identity_request = true,
             Self::FOURWAY_HS_RECV => wakeup.four_way_handshake = true,
