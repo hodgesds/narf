@@ -25,6 +25,7 @@ use crate::checksum::name_hash;
 use crate::dir::{decode_dir_items, DirEntry as BtrfsDirEntry};
 use crate::format::{self, BtrfsKey};
 use crate::inode::InodeItem;
+use crate::out_of_line::boxed;
 use crate::volume::BtrfsVolume;
 
 /// Linux `STATX_BASIC_STATS` — the fields this driver populates.
@@ -2139,14 +2140,18 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .filter(|o| !o.is_empty() && *o != "ro" && *o != "rw")
             .collect();
         let mut parsed = crate::mount_opts::parse(&rest.join(","))?;
+        // Boxed out of line: the remount sub-futures are large, and built
+        // inline for `mount_wait` (whose `Box::pin` poll LLVM inlines into
+        // the caller) they made this future's poll frame 11,112 bytes, over
+        // the 8 KiB kernel stack-frame budget. See `crate::out_of_line`.
         match want_ro {
             Some(true) if !self.is_read_only() => {
-                narf_filesystem::fs_registry::mount_wait(self.remount_read_only())?;
+                narf_filesystem::fs_registry::mount_wait(boxed!(self.remount_read_only()))?;
             }
             Some(false) if self.is_read_only() => {
                 let this = self.self_weak.upgrade().ok_or(FsError::NotFound)?;
-                narf_filesystem::fs_registry::mount_wait(this.ensure_sharing_checked())?;
-                narf_filesystem::fs_registry::mount_wait(this.remount_read_write())?;
+                narf_filesystem::fs_registry::mount_wait(boxed!(this.ensure_sharing_checked()))?;
+                narf_filesystem::fs_registry::mount_wait(boxed!(this.remount_read_write()))?;
             }
             _ => {}
         }
