@@ -1025,6 +1025,53 @@ fn clamp_period(counter: &PmuCounter, period: u64) -> u64 {
     }
 }
 
+/// The reload period actually stored for a sampled counter: clamped, and
+/// never below [`minimum_sample_period`]. The initial period is not
+/// floored (a short first overflow is a legitimate one-shot phase), but
+/// every reload is, so an explicit tiny period cannot storm PMIs either.
+fn floored_reload_period(counter: &PmuCounter, period: u64) -> u64 {
+    clamp_period(counter, period.max(minimum_sample_period()))
+}
+
+/// Intel overflow bits to acknowledge for a `GLOBAL_STATUS` read: every
+/// GP/fixed/metrics bit that was set, armed or not. A latched bit for an
+/// unarmed slot (left by a paused/released counter that kept counting)
+/// keeps LVT-PC asserting; clearing only the armed subset re-pends the
+/// PMI forever with nothing to service. Linux `handle_pmi_common`
+/// acknowledges the full status it read for the same reason.
+fn intel_overflow_ack(status: u64, gp_slots: u32) -> u64 {
+    let fixed = ((1u64 << MAX_FIXED_COUNTERS) - 1) << 32;
+    status & (u64::from(gp_slots) | fixed | GLOBAL_STATUS_PERF_METRICS_OVF)
+}
+
+/// AMD PerfMonV2 overflow bits to acknowledge for a `GlobalStatus` read:
+/// every GP bit that was set, armed or not (see [`intel_overflow_ack`];
+/// Linux `amd_pmu_v2_handle_irq` clears the full status word it read).
+fn amd_overflow_ack(status: u32, gp_slots: u32) -> u32 {
+    status & gp_slots
+}
+
+/// Clear one slot's latched overflow-status bit on the current CPU, so a
+/// stale bit cannot deliver a PMI the moment interrupt generation is
+/// enabled for the slot. Legacy AMD has no status bank (sign-bit
+/// overflow), so there is nothing to clear there.
+fn clear_slot_overflow_status(counter: &PmuCounter, slot: usize) {
+    match counter.vendor {
+        PmuVendor::Intel => {
+            let ack = if slot >= FIXED_SAMPLE_SLOT_BASE {
+                1u64 << (32 + (slot - FIXED_SAMPLE_SLOT_BASE))
+            } else {
+                1u64 << slot
+            };
+            let _ = wrmsr_or_gp(MSR_IA32_PERF_GLOBAL_OVF_CTRL, ack);
+        }
+        PmuVendor::Amd if amd_perfmon_v2() => {
+            let _ = wrmsr_or_gp(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_CLR, 1u64 << counter.idx);
+        }
+        PmuVendor::Amd => {}
+    }
+}
+
 /// The counter `class` gets on a CPU with `inv` whose GP / fixed / metric
 /// counters `gp_used` / `fixed_used` / `metric_used` are taken — Linux
 /// `__perf_sched_find_counter` for one event after
@@ -1686,20 +1733,37 @@ pub unsafe fn arm_sampling_with_reload(
         return Err(PmuError::UnsupportedEvent);
     }
     let initial_period = clamp_period(counter, initial_period);
-    let reload_period = clamp_period(counter, reload_period);
+    let reload_period = floored_reload_period(counter, reload_period);
     let preload = sample_preload(counter.width, initial_period)?;
     let _ = sample_preload(counter.width, reload_period)?;
-    if let Some(n) = counter.fixed_index() {
-        let _state = CPU_PMU_STATE[cpu].lock();
-        let _ = wrmsr_or_gp(MSR_PERF_FIXED_CTR_BASE + u32::from(n), preload);
-        update_fixed_ctrl(n, 0, INTEL_FIXED_0_ENABLE_PMI);
-    } else {
+    // Resolve the event-select before publishing anything, so an error
+    // leaves the slot exactly as it was.
+    let sel = if counter.fixed_index().is_none() {
         let mut sel = apply_privilege_filter(
             event_to_evtsel(counter.event, counter.vendor)?,
             counter.os,
             counter.usr,
         );
         sel.apic_int = true;
+        Some(sel)
+    } else {
+        None
+    };
+    // Publish the periods and the armed bit BEFORE enabling interrupt
+    // generation, and clear any stale latched overflow for the slot: a
+    // paused/released counter keeps counting and latches its status bit,
+    // and enabling INT first would deliver that PMI while the handler
+    // still sees the slot unarmed (it then has nothing to clear and the
+    // interrupt re-pends forever).
+    SAMPLE_PERIODS[cpu][slot].store(reload_period, Ordering::Release);
+    SAMPLE_LOADED_PERIODS[cpu][slot].store(initial_period, Ordering::Release);
+    SAMPLE_ARMED_MASK[cpu].fetch_or(1 << slot, Ordering::AcqRel);
+    clear_slot_overflow_status(counter, slot);
+    if let Some(n) = counter.fixed_index() {
+        let _state = CPU_PMU_STATE[cpu].lock();
+        let _ = wrmsr_or_gp(MSR_PERF_FIXED_CTR_BASE + u32::from(n), preload);
+        update_fixed_ctrl(n, 0, INTEL_FIXED_0_ENABLE_PMI);
+    } else if let Some(sel) = sel {
         // SAFETY: caller owns this live slot on the current CPU.
         unsafe {
             match counter.vendor {
@@ -1711,9 +1775,6 @@ pub unsafe fn arm_sampling_with_reload(
             program_counter(counter.idx, sel, counter.vendor);
         }
     }
-    SAMPLE_PERIODS[cpu][slot].store(reload_period, Ordering::Release);
-    SAMPLE_LOADED_PERIODS[cpu][slot].store(initial_period, Ordering::Release);
-    SAMPLE_ARMED_MASK[cpu].fetch_or(1 << slot, Ordering::AcqRel);
     Ok(())
 }
 
@@ -1802,6 +1863,7 @@ pub unsafe fn handle_sampling_overflow_slots() -> u32 {
     let armed = SAMPLE_ARMED_MASK[cpu].load(Ordering::Acquire);
     let gp_slots = genmask(u32::from(MAX_GP_COUNTERS)) as u32;
     let mut status = 0;
+    let mut amd_status = 0u32;
     let fired = match backend.vendor {
         PmuVendor::Intel => {
             // SAFETY: architectural perfmon status MSR exists for this backend.
@@ -1817,7 +1879,8 @@ pub unsafe fn handle_sampling_overflow_slots() -> u32 {
         }
         PmuVendor::Amd if amd_perfmon_v2() => {
             // SAFETY: PerfMonV2 enumerates the architectural AMD global bank.
-            (unsafe { rdmsr(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS) } as u32) & armed & gp_slots
+            amd_status = unsafe { rdmsr(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS) } as u32;
+            amd_status & armed & gp_slots
         }
         PmuVendor::Amd => {
             // Legacy AMD PMUs expose overflow through the counter sign bit:
@@ -1836,7 +1899,25 @@ pub unsafe fn handle_sampling_overflow_slots() -> u32 {
         }
     };
     let metrics_ovf = status & GLOBAL_STATUS_PERF_METRICS_OVF;
+    // Acknowledge every status bit read, not only the armed subset: a
+    // latched bit for an unarmed slot keeps LVT-PC asserting, and
+    // returning without clearing it re-pends this PMI forever.
+    let ack = match backend.vendor {
+        PmuVendor::Intel => intel_overflow_ack(status, gp_slots),
+        PmuVendor::Amd if amd_perfmon_v2() => u64::from(amd_overflow_ack(amd_status, gp_slots)),
+        PmuVendor::Amd => 0,
+    };
     if fired == 0 && metrics_ovf == 0 {
+        if ack != 0 {
+            match backend.vendor {
+                PmuVendor::Intel => {
+                    let _ = wrmsr_or_gp(MSR_IA32_PERF_GLOBAL_OVF_CTRL, ack);
+                }
+                PmuVendor::Amd => {
+                    let _ = wrmsr_or_gp(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_CLR, ack);
+                }
+            }
+        }
         return 0;
     }
     let width = backend.counter_width;
@@ -1850,7 +1931,9 @@ pub unsafe fn handle_sampling_overflow_slots() -> u32 {
             SAMPLE_LOADED_PERIODS[cpu][slot].load(Ordering::Acquire),
             Ordering::Release,
         );
-        let mut period = SAMPLE_PERIODS[cpu][slot].load(Ordering::Acquire);
+        let mut period = SAMPLE_PERIODS[cpu][slot]
+            .load(Ordering::Acquire)
+            .max(minimum_sample_period());
         if backend.vendor == PmuVendor::Intel {
             period = period.min(intel_max_period(width, fw));
         }
@@ -1872,14 +1955,12 @@ pub unsafe fn handle_sampling_overflow_slots() -> u32 {
     }
     match backend.vendor {
         PmuVendor::Intel => {
-            let fixed = u64::from(fired >> FIXED_SAMPLE_SLOT_BASE) << INTEL_PMC_IDX_FIXED;
-            let ack = u64::from(fired & gp_slots) | fixed | metrics_ovf;
-            // Clear exactly the overflow flags handled above.
+            // Clear every overflow flag read above, armed or not.
             let _ = wrmsr_or_gp(MSR_IA32_PERF_GLOBAL_OVF_CTRL, ack);
         }
         PmuVendor::Amd if amd_perfmon_v2() => {
             // PerfCntrGlobalStatus is read-only; StatusClr is W1C.
-            let _ = wrmsr_or_gp(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_CLR, u64::from(fired));
+            let _ = wrmsr_or_gp(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_CLR, ack);
         }
         PmuVendor::Amd => {}
     }
@@ -1894,6 +1975,11 @@ pub fn disarm_sampling(counter: &PmuCounter) {
     };
     if counter.cpu as usize == cpu {
         SAMPLE_ARMED_MASK[cpu].fetch_and(!(1 << slot), Ordering::AcqRel);
+        // Drop any latched overflow with the armed bit, so the slot does
+        // not hand a stale status bit to its next allocator. (The counter
+        // may keep counting and re-latch; arm clears again before INT-on
+        // and the PMI handler clears unarmed bits it reads.)
+        clear_slot_overflow_status(counter, slot);
         SAMPLE_PERIODS[cpu][slot].store(0, Ordering::Release);
         SAMPLE_LOADED_PERIODS[cpu][slot].store(0, Ordering::Release);
         SAMPLE_OVERFLOW_PERIODS[cpu][slot].store(0, Ordering::Release);
@@ -3018,6 +3104,40 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("arch/x86_64/pmu", sampling_period_update_has_floor);
+
+    /// A latched overflow bit for an unarmed slot must still be
+    /// acknowledged: clearing only the armed subset leaves LVT-PC
+    /// asserting and the PMI re-pends with nothing to service (the
+    /// perf-top hang shape). The reload floor likewise applies at arm
+    /// time, not only to frequency feedback.
+    fn overflow_ack_clears_unarmed_bits() -> TestResult {
+        let gp_slots = 0xffu32;
+        // GP2 armed+fired, GP5 stale-unarmed, fixed1 stale, metrics set,
+        // plus a bit outside every bank that must not be acknowledged.
+        let status =
+            (1u64 << 2) | (1 << 5) | (1u64 << 33) | GLOBAL_STATUS_PERF_METRICS_OVF | (1u64 << 60);
+        let ack = intel_overflow_ack(status, gp_slots);
+        let want = (1u64 << 2) | (1 << 5) | (1u64 << 33) | GLOBAL_STATUS_PERF_METRICS_OVF;
+        if ack != want {
+            return TestResult::Fail("Intel ack dropped an unarmed overflow bit");
+        }
+        if amd_overflow_ack(0b1010_0100, gp_slots) != 0b1010_0100
+            || amd_overflow_ack(0xffff_ff00, gp_slots) != 0
+        {
+            return TestResult::Fail("AMD ack dropped an unarmed overflow bit");
+        }
+        let amd = PmuCounter {
+            vendor: PmuVendor::Amd,
+            ..counter(CounterKind::Gp, 3, 48)
+        };
+        if floored_reload_period(&amd, 1) != minimum_sample_period()
+            || floored_reload_period(&amd, 50_000) != 50_000
+        {
+            return TestResult::Fail("arm-time reload period below the floor");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("arch/x86_64/pmu", overflow_ack_clears_unarmed_bits);
 
     /// __intel_shared_reg_get_constraints + intel_alt_er: an offcore event
     /// shares its OFFCORE_RSP register with an identical config, moves to
