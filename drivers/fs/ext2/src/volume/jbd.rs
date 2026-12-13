@@ -270,31 +270,33 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(())
     }
 
-    /// A write that goes to the device directly (a superblock state change
-    /// with FUA) also lands in the running copy of the blocks it covers, so
-    /// the checkpoint cannot put back the bytes it replaced.
-    pub(crate) fn patch_running(&self, byte_off: u64, src: &[u8]) {
+    /// Apply a superblock update that has just been written to the device
+    /// with FUA ([`super::sb_state`]) to the running transaction's copy of
+    /// the superblock block, if it has one: the same edit `f`, the same
+    /// `s_wtime`, a fresh `s_checksum` — but the transaction's own
+    /// counters, `s_last_orphan` and feature bits stay, so its checkpoint
+    /// neither puts back the state the FUA write replaced nor loses the
+    /// accounting it has not committed yet.
+    pub(crate) fn patch_running_sb(&self, f: &mut impl FnMut(&mut [u8]), now: u64) {
         let Some(jbd) = self.jbd.as_ref() else {
             return;
         };
         let bs = self.block_size() as u64;
+        let block = 1024 / bs;
+        let at = (1024 % bs) as usize;
         let mut running = jbd.running.lock();
-        if running.is_empty() {
+        let Some(copy) = running.get_mut(&block) else {
             return;
-        }
-        let mut cursor = 0usize;
-        while cursor < src.len() {
-            let abs = byte_off + cursor as u64;
-            let block = abs / bs;
-            let in_block = (abs % bs) as usize;
-            let take = (src.len() - cursor).min(bs as usize - in_block);
-            if let Some(copy) = running.get_mut(&block) {
-                let mut bytes = copy.to_vec();
-                bytes[in_block..in_block + take].copy_from_slice(&src[cursor..cursor + take]);
-                *copy = Arc::from(bytes);
-            }
-            cursor += take;
-        }
+        };
+        let mut bytes = copy.to_vec();
+        f(&mut bytes[at..at + 1024]);
+        bytes[at + 0x30..at + 0x34].copy_from_slice(&(now as u32).to_le_bytes());
+        bytes[at + 0x274] = (now >> 32) as u8;
+        let _ = super::metadata_csum::write_superblock_checksum(
+            &self.superblock,
+            &mut bytes[at..at + 1024],
+        );
+        *copy = Arc::from(bytes);
     }
 
     /// Blocks `start..start + len` were freed in the running transaction:
