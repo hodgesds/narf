@@ -81,9 +81,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             loop {
                 let step = {
                     let Ok(_joined) = view.begin_data_op().await else {
+                        self.end_eviction(tree, ino);
                         return;
                     };
                     if !view.admits_writes() {
+                        self.end_eviction(tree, ino);
                         return;
                     }
                     crate::write::reclaim_orphan_steps(&view, ino, EVICT_STEPS_PER_JOIN).await
@@ -94,9 +96,17 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                         break;
                     }
                     Ok(false) => crate::write::step_break().await,
+                    // One orphan that cannot be evicted (a name or entry
+                    // its eviction must refuse, an error) leaves its
+                    // item for the next pass or mount, as the doc above
+                    // says — it does not abandon every orphan behind
+                    // it. Snapshot order is by inode number, so
+                    // returning here let one bad orphan block the
+                    // reclamation of all later ones on every pass: a
+                    // mass delete then freed nothing past it.
                     Err(_) => {
                         self.end_eviction(tree, ino);
-                        return;
+                        break;
                     }
                 }
             }
@@ -117,24 +127,34 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         let Some(_reaper) = self.try_reaper() else {
             return Ok(());
         };
+        let mut first_error = None;
         for (tree, ino) in self.orphan_snapshot() {
-            if !self.claim_for_eviction(tree, ino) {
-                continue;
-            }
             let view = Self::view_for_tree(self.core(), tree);
             if !view.supports_writes() {
+                continue;
+            }
+            if !self.claim_for_eviction(tree, ino) {
                 continue;
             }
             let reclaimed = crate::write::reclaim_orphan_steps(&view, ino, budget).await;
             match reclaimed {
                 Ok(true) => self.forget_orphan(tree, ino),
                 Ok(false) => self.end_eviction(tree, ino),
+                // As in `run_delayed_iputs`: one orphan's failure does
+                // not abandon the rest. The first error still reaches
+                // the caller (mount recovery, an out-of-space retry)
+                // once every orphan has had its pass.
                 Err(error) => {
                     self.end_eviction(tree, ino);
-                    return Err(error);
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
                 }
             }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }

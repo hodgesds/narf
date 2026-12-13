@@ -752,3 +752,87 @@ fn smoke_btrfs_fallocate_reserves_in_steps() -> TestResult {
 }
 
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_fallocate_reserves_in_steps);
+
+/// One orphan whose eviction must refuse — an unlinked inode that
+/// still holds a directory entry, as a crash or an older kernel can
+/// leave — does not block the orphans behind it. The delayed iputs
+/// walk the orphans in inode-number order and used to return on the
+/// first failure, so every pass stopped at the same inode and a mass
+/// delete freed nothing past it; the bad orphan keeps its item for
+/// the next mount, and the good one is reclaimed.
+fn smoke_btrfs_bad_orphan_does_not_block_reclamation() -> TestResult {
+    use crate::write::Edit;
+    let vol = match mount_writable(writable_sparse(FIXTURE_TALL_SPARSE)) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("bad-orphan fixture did not mount"),
+    };
+    if poll_once(vol.switch_to_subvol(&crate::volume::Subvol::Name("@".into())))
+        .is_none_or(|r| r.is_err())
+    {
+        return TestResult::Fail("subvol @ did not resolve");
+    }
+    let dir = match poll_once(vol.root().mkdir("orphans")) {
+        Some(Ok(dir)) => dir,
+        _ => return TestResult::Fail("bad-orphan: mkdir failed"),
+    };
+    // Created first, so its inode number sorts first among orphans.
+    let Some(bad) = build_pages(&vol, &dir, "bad", 4) else {
+        return TestResult::Fail("bad-orphan: building the bad file failed");
+    };
+    let Some(good) = build_pages(&vol, &dir, "good", 4) else {
+        return TestResult::Fail("bad-orphan: building the good file failed");
+    };
+    let (bad_ino, good_ino) = (bad.ino(), good.ino());
+    if bad_ino >= good_ino {
+        return TestResult::Fail("bad-orphan: inode order does not exercise the walk");
+    }
+    // Both unlinked while open: orphans nothing reclaims yet.
+    for name in ["bad", "good"] {
+        if !matches!(poll_once(dir.unlink(name)), Some(Ok(()))) {
+            return TestResult::Fail("bad-orphan: unlink failed");
+        }
+    }
+    // The bad orphan still holds a directory entry item, which its
+    // eviction must refuse rather than leave pointing at nothing.
+    let entry = Edit::Upsert(
+        BtrfsKey::new(bad_ino, format::DIR_INDEX_KEY, 2),
+        alloc::vec![0u8; 64],
+    );
+    if !matches!(
+        poll_once(crate::write::__test_stage_fs_edits(&vol, &[entry])),
+        Some(Ok(()))
+    ) || !matches!(poll_once(vol.sync_to_disk()), Some(Ok(())))
+    {
+        return TestResult::Fail("bad-orphan: could not build the bad orphan");
+    }
+    drop(bad);
+    drop(good);
+    // The delayed iputs, as the background reaper runs them.
+    poll_once(vol.run_delayed_iputs());
+    let (root, _) = vol.fs_tree_root();
+    let bad_orphan = poll_once(btree::find_item(&*vol, root, &crate::orphans::key(bad_ino)));
+    let good_orphan = poll_once(btree::find_item(
+        &*vol,
+        root,
+        &crate::orphans::key(good_ino),
+    ));
+    if !matches!(bad_orphan, Some(Ok(Some(_)))) {
+        return TestResult::Fail("bad-orphan: the refused orphan lost its item");
+    }
+    if !matches!(good_orphan, Some(Ok(None))) {
+        return TestResult::Fail("bad-orphan: the good orphan was not reclaimed");
+    }
+    // A second pass reaches the same state, and writing goes on.
+    poll_once(vol.run_delayed_iputs());
+    if !matches!(poll_once(dir.create("after")), Some(Ok(_)))
+        || !matches!(poll_once(vol.sync_to_disk()), Some(Ok(())))
+    {
+        return TestResult::Fail("bad-orphan: the filesystem stopped writing");
+    }
+    TestResult::Pass
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_bad_orphan_does_not_block_reclamation
+);
