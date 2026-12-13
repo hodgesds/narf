@@ -7538,6 +7538,7 @@ pub(crate) async fn create_subvolume_with_qgroup<B: BlockDevice + 'static>(
     )
     .await?
     .ok_or(FsError::NotFound)?;
+    require_live_dir_parent(&pinode)?;
     let psize = le64(&pinode, 16)?;
     let ptime_sec = le64(&pinode, 136)? as i64;
     let ptime_nsec = format::le32(&pinode, 144)?;
@@ -7760,6 +7761,7 @@ pub(crate) async fn create_snapshot_with_qgroup<B: BlockDevice + 'static>(
     )
     .await?
     .ok_or(FsError::NotFound)?;
+    require_live_dir_parent(&pinode)?;
     let psize = le64(&pinode, 16)?;
     let ptime_sec = le64(&pinode, 136)? as i64;
     let ptime_nsec = format::le32(&pinode, 144)?;
@@ -8186,6 +8188,20 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
     Ok(())
 }
 
+/// A namespace operation's parent must be a live directory: not a regular
+/// file whose inode number a stale directory handle now names (the number
+/// is reissued once the removed directory is evicted), and not an unlinked
+/// directory orphan, whose entries would resurrect under an inode eviction
+/// is waiting to reclaim (Linux answers both from the VFS: `ENOTDIR` /
+/// `ENOENT` on a deleted directory).
+fn require_live_dir_parent(body: &[u8]) -> Result<(), FsError> {
+    let inode = InodeItem::decode(body)?;
+    if !inode.is_dir() || inode.nlink == 0 {
+        return Err(FsError::InvalidData);
+    }
+    Ok(())
+}
+
 /// What kind of inode [`create_node`] materialises: mode + directory-entry type,
 /// an optional device number (`mknod`), and optional inline content (a symlink
 /// target, stored as one inline `EXTENT_DATA`).
@@ -8345,6 +8361,7 @@ async fn create_node<B: BlockDevice + 'static>(
     )
     .await?
     .ok_or(FsError::NotFound)?;
+    require_live_dir_parent(&pinode)?;
     let psize = le64(&pinode, 16)?;
     // A new inode is stamped "now" and so are its parent's mtime/ctime
     // (`btrfs_create_new_inode`, `btrfs_add_link`). Without a wall clock the
@@ -8918,9 +8935,9 @@ pub(crate) async fn __test_stage_fs_edits<B: BlockDevice + 'static>(
 
 /// On-disk teardown prepared for an existing rename destination.
 ///
-/// A last-link target owns its inode items and is reclaimed completely. A
-/// hardlinked file loses only the overwritten name: its packed `INODE_REF`,
-/// inode link count, data and xattrs otherwise survive.
+/// A last-link target becomes an orphan and is reclaimed at its final
+/// eviction. A hardlinked file loses only the overwritten name: its packed
+/// `INODE_REF`, inode link count, data and xattrs otherwise survive.
 struct RenameTarget {
     ino: u64,
     dir_index_key: BtrfsKey,
@@ -9002,8 +9019,12 @@ async fn prepare_rename_target<B: BlockDevice + 'static>(
     let mut extent_offsets = Vec::new();
     let mut xattr_keys = Vec::new();
     let mut dropped_data = Vec::new();
-    let orphan = last_link && !target_is_dir;
-    let inode_update = if orphan {
+    // A replaced last-link target — file or empty directory — becomes an
+    // orphan until its final eviction, as Linux's rename leaves both
+    // (`btrfs_orphan_add` before `btrfs_unlink_inode`): deleting a still-open
+    // directory's inode here would reissue its number under the open handle.
+    let orphan = last_link;
+    let inode_update = if orphan && !target_is_dir {
         inode_body[8..16].copy_from_slice(&gen.to_le_bytes());
         inode_body[40..44].copy_from_slice(&0u32.to_le_bytes());
         Some(inode_body)
@@ -9040,7 +9061,10 @@ async fn prepare_rename_target<B: BlockDevice + 'static>(
             }
             cursor.advance().await?;
         }
-        None
+        inode_body[8..16].copy_from_slice(&gen.to_le_bytes()); // transid
+        inode_body[16..24].copy_from_slice(&0u64.to_le_bytes()); // size
+        inode_body[40..44].copy_from_slice(&0u32.to_le_bytes()); // nlink
+        Some(inode_body)
     } else {
         inode_body[8..16].copy_from_slice(&gen.to_le_bytes());
         inode_body[40..44].copy_from_slice(&(inode.nlink - 1).to_le_bytes());
@@ -9066,8 +9090,12 @@ async fn prepare_rename_target<B: BlockDevice + 'static>(
 /// Scope (else the noted error): the child must be a directory (`InvalidData`
 /// otherwise — use `unlink`), reached by a single `INODE_REF` and a
 /// a `DIR_ITEM`, and **empty** — any `DIR_ITEM`/`DIR_INDEX` child makes it
-/// `Busy`. Hash-colliding peer names in the parent bucket are preserved. Xattrs
-/// are deleted with the inode; other item types remain unsupported.
+/// `Busy`. Hash-colliding peer names in the parent bucket are preserved. Like
+/// `unlink` of a file's last link (Linux `btrfs_rmdir`: `btrfs_orphan_add`,
+/// then `btrfs_unlink_inode`), the inode stays unlinked under an
+/// `ORPHAN_ITEM` until its final eviction, so a directory still open keeps
+/// its inode number (and its xattrs) instead of the number being reissued
+/// under the open handle; other item types remain unsupported.
 /// btrfs directories carry `nlink == 1`, so the parent's link count is unchanged
 /// (only its `i_size` shrinks).
 pub async fn rmdir_dir<B: BlockDevice + 'static>(
@@ -9114,9 +9142,8 @@ pub async fn rmdir_dir<B: BlockDevice + 'static>(
     }
 
     // The directory must be empty. A DIR_ITEM/DIR_INDEX child means non-empty
-    // (`Busy`). XATTR_ITEMs belong solely to this inode and are removed in the
-    // same transaction; any other per-inode item remains out of scope.
-    let mut xattr_keys = Vec::new();
+    // (`Busy`). XATTR_ITEMs belong solely to this inode and go with its
+    // eviction; any other per-inode item remains out of scope.
     let mut cursor = btree::Cursor::seek(vol, fs_root, &BtrfsKey::new(child_ino, 0, 0)).await?;
     while let Some((k, _)) = cursor.current()? {
         if k.objectid != child_ino {
@@ -9124,7 +9151,7 @@ pub async fn rmdir_dir<B: BlockDevice + 'static>(
         }
         match k.item_type {
             format::INODE_ITEM_KEY | format::INODE_REF_KEY => {}
-            format::XATTR_ITEM_KEY => xattr_keys.push(k),
+            format::XATTR_ITEM_KEY => {}
             format::DIR_ITEM_KEY | format::DIR_INDEX_KEY => return Err(FsError::Busy),
             _ => return Err(FsError::Unsupported),
         }
@@ -9174,49 +9201,35 @@ pub async fn rmdir_dir<B: BlockDevice + 'static>(
         Edit::Delete(BtrfsKey::new(parent_ino, format::DIR_INDEX_KEY, dir_index)),
         Edit::Delete(ref_key),
     ];
-    if RMDIR_LEAVES_ORPHAN.load(core::sync::atomic::Ordering::Acquire) {
-        // What Linux `btrfs_rmdir` commits for a directory still open
-        // (`btrfs_orphan_add`, then `btrfs_unlink_inode`): the inode stays,
-        // unlinked, under an ORPHAN_ITEM, until its eviction.
-        let mut child = btree::find_item(
-            vol,
-            fs_root,
-            &BtrfsKey::new(child_ino, format::INODE_ITEM_KEY, 0),
-        )
-        .await?
-        .ok_or(FsError::NotFound)?;
-        child[8..16].copy_from_slice(&gen.to_le_bytes()); // transid
-        child[16..24].copy_from_slice(&0u64.to_le_bytes()); // size
-        child[40..44].copy_from_slice(&0u32.to_le_bytes()); // nlink
-        edits.push(Edit::Upsert(
-            BtrfsKey::new(child_ino, format::INODE_ITEM_KEY, 0),
-            child,
-        ));
-        edits.push(Edit::Upsert(crate::orphans::key(child_ino), Vec::new()));
-    } else {
-        edits.push(Edit::Delete(BtrfsKey::new(
-            child_ino,
-            format::INODE_ITEM_KEY,
-            0,
-        )));
-        edits.extend(xattr_keys.into_iter().map(Edit::Delete));
-    }
+    // What Linux `btrfs_rmdir` commits (`btrfs_orphan_add`, then
+    // `btrfs_unlink_inode`): the inode stays, unlinked, under an
+    // ORPHAN_ITEM, until its eviction.
+    let mut child = ci_body;
+    child[8..16].copy_from_slice(&gen.to_le_bytes()); // transid
+    child[16..24].copy_from_slice(&0u64.to_le_bytes()); // size
+    child[40..44].copy_from_slice(&0u32.to_le_bytes()); // nlink
+    edits.push(Edit::Upsert(
+        BtrfsKey::new(child_ino, format::INODE_ITEM_KEY, 0),
+        child,
+    ));
+    edits.push(Edit::Upsert(crate::orphans::key(child_ino), Vec::new()));
 
     commit_fs_edits_reclaiming(vol, &edits, Vec::new()).await?;
-    vol.forget_dir_index(vol.fs_tree_id(), child_ino);
+    if !RMDIR_LEAVES_ORPHAN.load(core::sync::atomic::Ordering::Acquire) {
+        vol.note_orphan(vol.fs_tree_id(), child_ino);
+    }
     Ok(())
 }
 
-/// Whether [`rmdir_dir`] leaves the directory as Linux does while it is
-/// still open ([`set_rmdir_leaves_orphan`]).
+/// Whether [`rmdir_dir`] leaves its orphan unevicted in this mount
+/// ([`set_rmdir_leaves_orphan`]).
 static RMDIR_LEAVES_ORPHAN: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// For tests: make `rmdir` commit the state Linux `btrfs_rmdir` leaves on
-/// disk for a directory that is still open — the inode unlinked under an
-/// ORPHAN_ITEM — and stop there, so that a test can unmount and see the next
-/// mount evict it. Nothing evicts it in this mount. Never set on a
-/// production mount.
+/// For tests: make `rmdir` stop at the state Linux `btrfs_rmdir` commits —
+/// the inode unlinked under an ORPHAN_ITEM — without noting it for this
+/// mount's reaper, so that a test can unmount and see the next mount evict
+/// it. Nothing evicts it in this mount. Never set on a production mount.
 pub fn set_rmdir_leaves_orphan(on: bool) {
     RMDIR_LEAVES_ORPHAN.store(on, core::sync::atomic::Ordering::Release);
 }
@@ -9364,6 +9377,8 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
     .await
     .map_err(|e| rename_fail_step("find_parent_inode", old_name, new_name, e))?
     .ok_or(FsError::NotFound)?;
+    require_live_dir_parent(&pinode)
+        .map_err(|e| rename_fail_step("parent_not_live_dir", old_name, new_name, e))?;
     let psize = le64(&pinode, 16)
         .map_err(|e| rename_fail_step("read_parent_size", old_name, new_name, e))?
         as i64;
@@ -9583,6 +9598,7 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
     // parent gains it (net zero on an overwrite, whose equal-length target name is
     // reused). Bump transid + sequence. Build each as an Upsert.
     let bumped_dir_inode = |ino: &mut Vec<u8>, delta: i64| -> Result<(), FsError> {
+        require_live_dir_parent(ino)?;
         let sz = le64(ino, 16)? as i64;
         ino[8..16].copy_from_slice(&gen.to_le_bytes());
         ino[16..24].copy_from_slice(&(sz + delta).max(0).to_le_bytes());
@@ -9766,6 +9782,7 @@ pub async fn link_node<B: BlockDevice + 'static>(
     )
     .await?
     .ok_or(FsError::NotFound)?;
+    require_live_dir_parent(&pinode)?;
     let psize = le64(&pinode, 16)?;
     pinode[8..16].copy_from_slice(&gen.to_le_bytes());
     pinode[16..24].copy_from_slice(&(psize + 2 * new_bytes.len() as u64).to_le_bytes());

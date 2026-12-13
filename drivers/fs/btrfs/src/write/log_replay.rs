@@ -528,10 +528,14 @@ async fn add_name<B: BlockDevice + 'static>(
         entry.location.objectid == ino && entry.location.item_type == format::INODE_ITEM_KEY
     };
     let (fs_root, _) = vol.fs_tree_root();
-    // The parent is gone: there is nowhere to add the name (not an error
-    // in `add_inode_ref` either).
-    if btree::find_item(vol, fs_root, &parent_key).await?.is_none() {
-        return Ok(());
+    // The parent is gone — deleted, or unlinked under an orphan item by a
+    // deletion replayed above: there is nowhere to add the name (not an
+    // error in `add_inode_ref` either), and adding it under the orphan
+    // would leave eviction an entry it must refuse.
+    match btree::find_item(vol, fs_root, &parent_key).await? {
+        None => return Ok(()),
+        Some(parent) if format::le32(&parent, INODE_NLINK)? == 0 => return Ok(()),
+        Some(_) => {}
     }
     // A conflicting name, or a conflicting index: another inode's entry
     // goes first (`drop_one_dir_item`).
