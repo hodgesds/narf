@@ -12,6 +12,8 @@ name = "narf_drivers_gpu"
 path = "src/lib.rs"
 
 [dependencies]
+hashbrown = { version = "0.17.1", default-features = false, optional = true }
+rustc-hash = { version = "2.1.3", default-features = false, optional = true }
 narf-lib             = { path = "../../lib" }
 narf-arch            = { path = "../../arch" }
 narf-capabilities    = { path = "../../capabilities" }
@@ -56,7 +58,7 @@ async-trait        = "0.1"
 # `[drivers.gpu]` keys become valid when the frame forwarding
 # feature and the per-vendor registration gating land).
 default = ["amdgpu", "intel"]
-amdgpu = []
+amdgpu = ["dep:hashbrown", "dep:rustc-hash"]
 intel = []
 # Tests cover the DRM sysfs class bridge, so the
 # kernel-test build must compile those paths.

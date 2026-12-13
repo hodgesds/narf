@@ -1617,6 +1617,7 @@ name = "narf-drivers-gpu"
 version = "7.0.0"
 dependencies = [
  "async-trait",
+ "hashbrown",
  "narf-acpi",
  "narf-arch",
  "narf-block",
@@ -1646,6 +1647,7 @@ dependencies = [
  "narf-scheduler",
  "narf-time",
  "narf-usbpd",
+ "rustc-hash",
 ]
 
 [[package]]

@@ -14484,6 +14484,17 @@ wait. A job that fails before emission never retires and reports its
 error through `WAIT_CS`. A `RingWatch` per ring follows its jobs; a
 ticket is reserved at queue time and published with its hardware fence
 at emission, so two jobs queued before either emits never share a ticket.
+On RDNA2, live scheduler tickets are indexed by their full handle. Each
+ring retires the completed prefix of its hardware emission FIFO. A fence
+read rechecks deferred holds when a ticket has retired or a hold has been
+registered since the last sweep. Writeback
+observations advance monotonically across 32-bit wrap. Publication checks
+the last writeback in case the interrupt arrived first. A failure before
+emission retains its error and blocks physical retirement for the lifetime
+of that submitter, including after bounded diagnostic histories turn over.
+A wrapped ticket allocator returns `Busy` on a still-tracked handle.
+Ring-space and VMID waits recheck writeback after at most a 1 ms timer
+interval while keeping their original overall deadlines.
 The front job's timeout (`JOB_TIMEOUT_NS`, amdgpu's 2 s lockup default)
 counts from when it reached the front, and past it the ring is hung: that
 job's `Submitter::error` is `TimedOut` and its context guilty. The ring

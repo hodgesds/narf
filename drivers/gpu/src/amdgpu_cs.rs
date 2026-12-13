@@ -1053,9 +1053,20 @@ impl Drop for UserFence {
 type Held = Box<dyn core::any::Any + Send + Sync>;
 static DEFERRED: IrqSafeSpinLock<Vec<(u32, Vec<u64>, Held)>> = IrqSafeSpinLock::new(Vec::new());
 
+// A hold can be registered after its ticket completed, including from
+// another CPU. Let native reapers cheaply detect that case on a cache hit.
+static DEFERRED_REGISTRATIONS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn deferred_registrations() -> u64 {
+    DEFERRED_REGISTRATIONS.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Keep `held` until DRM card `card`'s engine completes all of `tickets`.
 pub fn defer_until(card: u32, tickets: Vec<u64>, held: Held) {
-    DEFERRED.lock().push((card, tickets, held));
+    let mut deferred = DEFERRED.lock();
+    deferred.push((card, tickets, held));
+    DEFERRED_REGISTRATIONS.fetch_add(1, core::sync::atomic::Ordering::Release);
 }
 
 /// Free what card `card` deferred for jobs `done` reports complete. A card's
