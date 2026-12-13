@@ -23,7 +23,7 @@ default = ["builtin"]
 # wired: nothing enables this and there is no module probe.
 module = []
 builtin = [
-    "dep:narf-drivers-net-core", "dep:narf-bus", "dep:narf-console",
+    "dep:narf-drivers-net-core", "dep:narf-bus", "dep:narf-console", "dep:narf-interrupts",
     "dep:narf-drivers", "dep:narf-firmware-fdt", "dep:narf-io",
     "dep:narf-kernel-test", "dep:narf-lib", "dep:narf-memory",
     "dep:narf-net", "dep:narf-scheduler", "dep:narf-time",
@@ -36,6 +36,7 @@ narf-bus          = { path = "../../../bus", optional = true }
 narf-console      = { path = "../../../console", optional = true }
 narf-drivers      = { path = "../..", optional = true }
 narf-firmware-fdt = { path = "../../../firmware/fdt", optional = true }
+narf-interrupts   = { path = "../../../interrupts", optional = true }
 narf-io           = { path = "../../../io", optional = true }
 narf-kernel-test  = { path = "../../../verification/kernel-test", optional = true }
 narf-lib          = { path = "../../../lib", optional = true }

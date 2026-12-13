@@ -41,9 +41,13 @@
 //!
 //! Deliberately not in this slice (remainder on #3565):
 //! - The internal MSI controller (`brcm_pcie_enable_msi`,
-//!   `PCIE_MISC_MSI_*`, INTR2) and INTx routing through the node's
-//!   `interrupt-map`. Interrupts are parsed and recorded only;
-//!   downstream drivers poll or use whatever they already use.
+//!   `PCIE_MISC_MSI_*`, INTR2). The node's own interrupt resolves
+//!   through its interrupt-parent chain and is bound to a dispatch
+//!   vector with `IRQF_NO_AUTOEN` (masked until the MSI controller
+//!   slice can quiesce it); downstream INTx routing through the
+//!   node's `interrupt-map` is `of_irq::pci_intx`, fixture-pinned
+//!   on the raspi4b shape. Downstream drivers still poll or use
+//!   whatever they already use.
 //! - SSC (`brcm,enable-ssc` MDIO sequence; parsed, not applied —
 //!   Linux treats SSC failure as non-fatal), clkreq/L1SS policy
 //!   (`brcm_config_clkreq`), ASPM advertisement, link-speed cap
@@ -795,6 +799,21 @@ pub fn enumerate<R: Regs>(regs: &mut R, host: &Host) -> Vec<BusDevice> {
 
 static PROBED: AtomicBool = AtomicBool::new(false);
 
+/// Bound host interrupt line (masked, NO_AUTOEN), kept for the
+/// kernel's lifetime.
+static IRQ_LINES: narf_lib::sync::IrqSafeSpinLock<
+    alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>,
+> = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Deliveries seen if the line is unmasked before the MSI
+/// controller slice lands; the source cannot be cleared here.
+static IRQ_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn pcie_irq(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
+    narf_interrupts::dispatch::IrqStatus::None
+}
+
 /// Register the DT match. The Stage::Device `probe_all_dt` walk
 /// binds the enabled node.
 pub fn register_dt_driver() {
@@ -911,6 +930,24 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), ProbeError> {
     }
     crate::pci_remove::record_host_window(PhysAddr::new(host.reg), host.domain, 0, DOWNSTREAM_BUS);
     crate::append_devices(devices);
+    // Bind the host's own DT interrupt, masked (NO_AUTOEN, see
+    // module docs). Failure is non-fatal: enumeration above is
+    // the datapath either way.
+    // SAFETY: GIC init precedes DT probes; the handler only
+    // counts and the line stays masked.
+    if let Ok(line) = unsafe {
+        narf_interrupts::of_irq::request_of_gic_spi(
+            blob,
+            path,
+            0,
+            "brcmstb-pcie",
+            0,
+            pcie_irq,
+            true,
+        )
+    } {
+        IRQ_LINES.lock().push(line);
+    }
     Ok(())
 }
 
