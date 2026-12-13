@@ -241,6 +241,7 @@ jobs:
             narf-drivers-net-i40e \
             narf-drivers-net-igc \
             narf-drivers-net-ixgbe \
+            narf-drivers-usb-cp210x \
             narf-drivers-usb-ftdi \
             narf-drivers-usb-ch341 \
             narf-drivers-usb-storage \

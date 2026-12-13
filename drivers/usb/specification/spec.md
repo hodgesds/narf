@@ -884,6 +884,15 @@ also consult upstream Linux GPL sources.
   baud divisor, modem-control encoding) is re-exported from that crate, so
   both builds program identical values; the module runs the built-in
   `open_plan` sequence at 115200 8N1.
+- Feature `cp210x-module-only`: the serial cascade skips the CP210x family
+  so Silicon Labs parts reach a loadable `cp210x` module's match
+  (`narf-drivers-usb-cp210x`, family code 3). The CP210x wire codec
+  (`serial::cp210x`'s request codes, line / modem-control encoding,
+  `SET_BAUDRATE` / `IFC_ENABLE` builders) and the CP210x ids in
+  `serial::KNOWN_IDS` come from that crate, so both builds program identical
+  values. The module runs the built-in `open_plan` sequence (IFC_ENABLE,
+  SET_BAUDRATE 115200, SET_LINE_CTL 8N1, SET_MHS DTR+RTS) on the first
+  vendor interface.
 - Disconnect lifecycle: the supervisor polls connection state each cycle.
   A claimed root port (or bound hub downstream port) that leaves the
   connected set is detached via `attach::detach_slot`: class bindings are
