@@ -1722,6 +1722,23 @@ fn smoke_ath11k_wmi_scan_chan_list_golden() -> TestResult {
         }
         Err(_) => return TestResult::Fail("chunked chan list failed"),
     }
+    // The firmware interface allows at most 58 channels per command
+    // (`WMI_MAX_NUM_CHAN_PER_WMI_CMD`), however large max_msg_len is:
+    // at 2048 the byte arithmetic alone would pack 72. A tri-band
+    // list of 99 channels therefore goes out as 58 + 41.
+    let many = [c1; 99];
+    match scan_chan_list_cmds(0, &many, 2048) {
+        Ok(v) => {
+            ensure!(v.len() == 2, "99 chans = 58 + 41, not one 72-chan cmd");
+            ensure!(
+                v[0].buf[4..8] == le(&[58])[..] && v[1].buf[4..8] == le(&[41])[..],
+                "58 then 41 channels"
+            );
+            ensure!(v[0].buf[8..12] == le(&[0])[..], "first: no APPEND");
+            ensure!(v[1].buf[8..12] == le(&[1])[..], "second: APPEND flag");
+        }
+        Err(_) => return TestResult::Fail("58-capped chan list failed"),
+    }
     // Negative: max_msg_len below one channel.
     ensure!(
         scan_chan_list_cmds(0, &chans, 40).is_err(),
