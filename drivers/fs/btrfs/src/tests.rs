@@ -1717,6 +1717,8 @@ kernel_test_in!("drivers/fs/btrfs/lifecycle", smoke_btrfs_device_lifecycle);
 /// before zeroing the removed member. Both must mount — the duplicate
 /// devid deduped, the stale excess member dropped — not fail outright.
 fn smoke_btrfs_mount_after_replace_remove_crash_windows() -> TestResult {
+    use narf_filesystem::FsInstance;
+
     let devices = writable_sparse_devices(FIXTURE_RAID1);
     // Replace window: two devices, one devid, identical superblocks.
     let duplicated = alloc::vec![
@@ -1752,9 +1754,7 @@ fn smoke_btrfs_mount_after_replace_remove_crash_windows() -> TestResult {
     let _ = poll_once(vol.sync_to_disk());
     let with_stale = alloc::vec![devices[0].clone(), devices[1].clone(), stale];
     match mount_writable_devices(&with_stale) {
-        Ok(vol) if vol.superblock().num_devices == 2 && vol.supports_writes() => {
-            TestResult::Pass
-        }
+        Ok(vol) if vol.superblock().num_devices == 2 && vol.supports_writes() => TestResult::Pass,
         _ => TestResult::Fail("stale removed member did not mount writable"),
     }
 }
