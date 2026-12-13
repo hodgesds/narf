@@ -76,11 +76,10 @@
 //! user code; correctness does not depend on it because `XRSTOR`
 //! rewrites the full state.
 //!
-//! Hardware note: the save/restore path reuses the boot-validated
-//! `xsave::fpu_save`/`fpu_restore` pair; the guard itself has not been
-//! exercised on silicon. The pure grant/nesting logic is
-//! fixture-validated and covered by the `arch/kernel_fpu` kernel
-//! smokes.
+//! The outer guard creates a fresh stack image on each entry. It uses
+//! plain `XSAVE` because `XSAVEOPT` may omit unmodified components when
+//! the stack address matches the previous `XRSTOR` source (Intel SDM
+//! Vol. 1 §13.9). Those bytes must be written into the fresh image.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -161,7 +160,7 @@ pub enum Refusal {
 /// How the outermost section preserves the register file.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SaveKind {
-    /// Full enabled-mask `XSAVE`/`XRSTOR` via `xsave::fpu_save`.
+    /// Full enabled-mask `XSAVE`/`XRSTOR` into a fresh stack image.
     Xsave,
     /// Legacy `FXSAVE`/`FXRSTOR` (x87 + SSE only, no-XSAVE CPU).
     Fxsave,
@@ -278,7 +277,8 @@ pub fn with_simd<R>(level: SimdLevel, f: impl FnOnce() -> R) -> Result<R, Refusa
     narf_lib::sync::without_interrupts(|| {
         // SAFETY: MOV from CR0/CR4 is legal at CPL0.
         let (cr0, cr4) = unsafe { (read_cr0(), read_cr4()) };
-        let kind = evaluate(level, cr0, cr4, enabled_mask())?;
+        let mask = enabled_mask();
+        let kind = evaluate(level, cr0, cr4, mask)?;
         let cell = depth_cell();
         let current = cell.load(Ordering::Relaxed);
         let entered = enter_depth(current).ok_or(Refusal::NestedTooDeep)?;
@@ -303,7 +303,7 @@ pub fn with_simd<R>(level: SimdLevel, f: impl FnOnce() -> R) -> Result<R, Refusa
         unsafe {
             clear_task_switched();
             match kind {
-                SaveKind::Xsave => xsave::fpu_save(area.0.as_mut_ptr()),
+                SaveKind::Xsave => xsave::xsave(area.0.as_mut_ptr(), mask),
                 SaveKind::Fxsave => xsave::fxsave(area.0.as_mut_ptr()),
             }
         }
@@ -314,7 +314,7 @@ pub fn with_simd<R>(level: SimdLevel, f: impl FnOnce() -> R) -> Result<R, Refusa
         // this CPU's scheduler and IRQ handlers.
         unsafe {
             match kind {
-                SaveKind::Xsave => xsave::fpu_restore(area.0.as_ptr()),
+                SaveKind::Xsave => xsave::xrstor(area.0.as_ptr(), mask),
                 SaveKind::Fxsave => xsave::fxrstor(area.0.as_ptr()),
             }
             if ts_was_armed {

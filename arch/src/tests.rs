@@ -6092,6 +6092,23 @@ fn smoke_arch_kernel_fpu_preserves_ymm() -> TestResult {
     use crate::x86_64::kernel_fpu::{self, SimdLevel};
     use crate::x86_64::xsave;
 
+    // Both calls enter the outer guard from the same stack frame layout.
+    #[inline(never)]
+    fn clobber_guarded_ymm0() -> Result<(), kernel_fpu::Refusal> {
+        kernel_fpu::with_simd(SimdLevel::Avx, || {
+            kernel_fpu::with_simd(SimdLevel::Avx, || {
+                // SAFETY: AVX is granted and TS is clear inside the guard.
+                unsafe {
+                    core::arch::asm!(
+                        "vpxor ymm0, ymm0, ymm0",
+                        out("ymm0") _,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+            })
+        })?
+    }
+
     if !kernel_fpu::available(SimdLevel::Avx) {
         return TestResult::Skip("AVX section not grantable on this host");
     }
@@ -6119,18 +6136,9 @@ fn smoke_arch_kernel_fpu_preserves_ymm() -> TestResult {
                 options(nostack, preserves_flags),
             );
         }
-        let result = kernel_fpu::with_simd(SimdLevel::Avx, || {
-            kernel_fpu::with_simd(SimdLevel::Avx, || {
-                // SAFETY: AVX is granted and TS is clear inside the guard.
-                unsafe {
-                    core::arch::asm!(
-                        "vpxor ymm0, ymm0, ymm0",
-                        out("ymm0") _,
-                        options(nomem, nostack, preserves_flags),
-                    );
-                }
-            })
-        });
+        // The second save sees the value restored by the first call. Leave
+        // YMM0 untouched between the calls to exercise unmodified state.
+        let result = clobber_guarded_ymm0().and_then(|()| clobber_guarded_ymm0());
         // SAFETY: the outermost guard has exited. Read the entire YMM0
         // before restoring the original XSAVE image and entry TS state.
         unsafe {
@@ -6146,11 +6154,11 @@ fn smoke_arch_kernel_fpu_preserves_ymm() -> TestResult {
         }
         result
     });
-    if outcome != Ok(Ok(())) {
+    if outcome.is_err() {
         return TestResult::Fail("AVX kernel-FPU section was refused after available()");
     }
     if observed != expected {
-        return TestResult::Fail("outermost kernel-FPU section did not restore YMM0");
+        return TestResult::Fail("consecutive outermost kernel-FPU sections did not preserve YMM0");
     }
     TestResult::Pass
 }

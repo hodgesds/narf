@@ -925,6 +925,8 @@ pub mod kernel_fpu {
     /// Run `f` with the FP/SIMD register file free up to `level`,
     /// preserving the interrupted image exactly (full enabled-mask
     /// XSAVE/XRSTOR, FXSAVE tier for SSE without XSAVE).
+    /// Each fresh stack image uses plain XSAVE so repeated calls at the
+    /// same address capture components left untouched since the last restore.
     /// Interrupts are masked for the section; nesting is counted
     /// per CPU and only the outermost section saves/restores;
     /// CR0.TS returns to its entry state.

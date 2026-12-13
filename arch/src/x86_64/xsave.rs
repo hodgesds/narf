@@ -237,8 +237,9 @@ pub unsafe fn enable_default() {
 /// Save the components selected by `mask` into `buf`.
 ///
 /// # Safety
-/// `buf` is at least `caps().area_size_xcr0_xss` bytes, 64-byte
-/// aligned (XSAVE alignment requirement). `mask` ⊆ XCR0 ∪ XSS.
+/// XSAVE is enabled, CR0.TS and CR0.EM are clear, and `mask` is a
+/// subset of XCR0. `buf` is a writable 64-byte-aligned standard-format
+/// XSAVE area large enough for the header and all selected components.
 pub unsafe fn xsave(buf: *mut u8, mask: u64) {
     let lo = mask as u32;
     let hi = (mask >> 32) as u32;
