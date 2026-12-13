@@ -52,6 +52,7 @@
 extern crate alloc;
 
 pub mod amd_fch;
+pub mod bcm2835;
 pub mod cadence;
 pub mod intel_lpss;
 /// Intel PCH SPI *flash* controller — the BIOS-flash hardware
@@ -313,6 +314,19 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Device, "cadence-spi", || {
         let n = cadence::probe_all();
         if n == 0 {
+            InitResult::NotPresent
+        } else {
+            InitResult::Ok
+        }
+    });
+    // BCM2835 SPI (#3572): claim the compatible at Subsys; the
+    // Device walk binds enabled DT nodes.
+    narf_init::register(Stage::Subsys, "bcm2835-spi-dt", || {
+        bcm2835::register_dt_driver();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Device, "bcm2835-spi", || {
+        if narf_bus::probe_all_dt() == 0 {
             InitResult::NotPresent
         } else {
             InitResult::Ok
