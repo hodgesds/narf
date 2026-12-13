@@ -204,7 +204,7 @@ fn smoke_rtw89_wow_cfg80211_wakeup_mapping() -> TestResult {
         ..WakeReport::default()
     }
     .cfg80211();
-    if !pattern.as_ref().is_some_and(|w| w.pattern_idx == Some(3)) || unknown.is_some() {
+    if pattern.as_ref().is_none_or(|w| w.pattern_idx != Some(3)) || unknown.is_some() {
         return TestResult::Fail("rtw89 cfg80211 wake mapping");
     }
     TestResult::Pass
