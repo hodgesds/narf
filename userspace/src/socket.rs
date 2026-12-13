@@ -13025,15 +13025,21 @@ impl RingBuf {
             narf_filesystem::POLL_IN
         } else {
             0
-        }) | (if writable { narf_filesystem::POLL_OUT } else { 0 })
-            | (if closed { narf_filesystem::POLL_HUP } else { 0 })
+        }) | (if writable {
+            narf_filesystem::POLL_OUT
+        } else {
+            0
+        }) | (if closed { narf_filesystem::POLL_HUP } else { 0 })
             | (if reset { narf_filesystem::POLL_ERR } else { 0 });
         let clear = (if readable {
             0
         } else {
             narf_filesystem::POLL_IN
-        }) | (if writable { 0 } else { narf_filesystem::POLL_OUT })
-            | (if closed { 0 } else { narf_filesystem::POLL_HUP })
+        }) | (if writable {
+            0
+        } else {
+            narf_filesystem::POLL_OUT
+        }) | (if closed { 0 } else { narf_filesystem::POLL_HUP })
             | (if reset { 0 } else { narf_filesystem::POLL_ERR });
         if closed {
             // Every blocked reader/writer must observe EOF/EPIPE, even if no
