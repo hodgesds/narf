@@ -12732,13 +12732,17 @@ impl narf_block::BlockDeviceSync for RecordingDevice {
         self.log.lock().push(DevOp::WriteFua { lba, n });
         self.inner.write(lba, n, data)?;
         if lba * 512 == format::SUPERBLOCK_OFFSET {
-            self.super_snapshots.lock().push(Arc::new(WritableSparseDevice {
-                runs: self.inner.runs.clone(),
-                total: self.inner.total,
-                lba_size: self.inner.lba_size,
-                reads: core::sync::atomic::AtomicUsize::new(0),
-                overlay: narf_lib::sync::IrqSafeSpinLock::new(self.inner.overlay.lock().clone()),
-            }));
+            self.super_snapshots
+                .lock()
+                .push(Arc::new(WritableSparseDevice {
+                    runs: self.inner.runs.clone(),
+                    total: self.inner.total,
+                    lba_size: self.inner.lba_size,
+                    reads: core::sync::atomic::AtomicUsize::new(0),
+                    overlay: narf_lib::sync::IrqSafeSpinLock::new(
+                        self.inner.overlay.lock().clone(),
+                    ),
+                }));
         }
         Ok(())
     }
@@ -12898,9 +12902,7 @@ fn smoke_btrfs_quota_enable_crash_window_is_inconsistent() -> TestResult {
                 && flags & STATUS_RESCAN != 0
                 && progress == 0 => {}
         Some(Ok(_)) => {
-            return TestResult::Fail(
-                "quota enable crash window left consistent zero counters",
-            )
+            return TestResult::Fail("quota enable crash window left consistent zero counters")
         }
         _ => return TestResult::Fail("no qgroup status in quota-enable crash image"),
     }
