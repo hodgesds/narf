@@ -909,6 +909,9 @@ fn current() -> Option<Arc<Navi31Submitter>> {
 pub(crate) fn abandon(error: FsError) {
     if let Some(submitter) = current() {
         submitter.jobs.lock().finish(error);
+        for queue in &submitter.queues {
+            queue.close(error);
+        }
     }
 }
 
@@ -1020,6 +1023,9 @@ impl Navi31Submitter {
             let _ = submitter.progress();
             submitter.backend.withdraw();
             submitter.jobs.lock().finish(FsError::NoDevice);
+            for queue in &submitter.queues {
+                queue.close(FsError::NoDevice);
+            }
         }
     }
 
@@ -1762,23 +1768,15 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                 deps,
                 ticket,
             };
-            let spawn = self.queues[id].try_push(job).inspect_err(|_| {
-                self.jobs.lock().discard_reservation(ticket);
-            })?;
-            if spawn {
-                let Some(this) = CURRENT.lock().as_ref().and_then(alloc::sync::Weak::upgrade)
-                else {
-                    self.jobs.lock().fail_queued(ticket, FsError::NoDevice);
-                    return Err(FsError::NoDevice);
-                };
-                if this.epoch != self.epoch {
-                    // A recovery replaced this submitter between the queue
-                    // and the spawn: the new submitter owns a different
-                    // queue, so fail the job here instead of stranding it.
-                    self.jobs.lock().fail_queued(ticket, FsError::NoDevice);
-                    return Err(FsError::NoDevice);
-                }
-                narf_scheduler::spawn(this.drain(id));
+            let worker = self.queues[id]
+                .enqueue(job, || current().filter(|s| s.epoch == self.epoch))
+                .inspect_err(|_| self.jobs.lock().discard_reservation(ticket))?;
+            if let Some(this) = worker {
+                narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
+                    this,
+                    move |s| &s.queues[id],
+                    move |s| s.drain(id),
+                ));
             }
             // Wake the platform service loop (and any fence waiter) now
             // instead of at its next idle tick: new work is the event it

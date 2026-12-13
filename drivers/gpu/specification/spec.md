@@ -14479,7 +14479,10 @@ the exact placement through `defer_until`), never replacing a newer handle of th
 Timeouts (`amdgpu_ring_watch`): `Submitter::submit` takes the submitting
 context's `amdgpu_ctx::Health` and the job's scheduler-side dependencies,
 queues the job on its context's FIFO, and returns its ticket at
-once. One worker per ring emits ready context heads. The admission
+once. The first accepted job starts one executor task for its hardware ring.
+The task emits ready context heads, then parks until an enqueue or withdrawal.
+An idle task holds a weak submitter reference. Navi48 uses the same lifecycle
+for its coordinated gang queue. The admission
 permit is held only around each emit attempt, never across a throttle
 wait. A job that fails before emission never retires and reports its
 error through `WAIT_CS`. A `RingWatch` per ring follows its jobs; a

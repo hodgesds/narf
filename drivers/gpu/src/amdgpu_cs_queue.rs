@@ -76,7 +76,8 @@ struct State<T> {
     heads: VecDeque<usize>,
     spare: VecDeque<Entry<T>>,
     version: u64,
-    draining: bool,
+    worker_started: bool,
+    closed: Option<FsError>,
     parked: Option<Waker>,
 }
 
@@ -96,15 +97,37 @@ impl<T: SchedJob> SubmitQueue<T> {
             heads: VecDeque::new(),
             spare: VecDeque::new(),
             version: 0,
-            draining: false,
+            worker_started: false,
+            closed: None,
             parked: None,
         }))
     }
 
-    pub fn try_push(&self, job: T) -> Result<bool, FsError> {
+    /// Resolve the native owner only for the first activation. Its registry
+    /// lock is independent of the queue lock. Competing first enqueues can
+    /// acquire the same owner, but exactly one publishes the worker.
+    pub fn enqueue<O>(
+        &self,
+        job: T,
+        resolve_owner: impl FnOnce() -> Option<O>,
+    ) -> Result<Option<O>, FsError> {
         let key = Arc::as_ptr(job.health()) as usize;
+        let mut state = self.0.lock();
+        let owner = if state.worker_started {
+            None
+        } else {
+            if let Some(error) = state.closed {
+                return Err(error);
+            }
+            drop(state);
+            let owner = resolve_owner().ok_or(FsError::NoDevice)?;
+            state = self.0.lock();
+            Some(owner)
+        };
         let (spawn, wake) = {
-            let mut state = self.0.lock();
+            if let Some(error) = state.closed {
+                return Err(error);
+            }
             let wake = if let Some(jobs) = state.entities.get_mut(&key) {
                 // The worker can return one claimed head without allocating.
                 jobs.try_reserve(2).map_err(|_| FsError::OutOfMemory)?;
@@ -134,12 +157,30 @@ impl<T: SchedJob> SubmitQueue<T> {
                 state.version = state.version.wrapping_add(1);
                 state.parked.take()
             };
-            (!core::mem::replace(&mut state.draining, true), wake)
+            (!core::mem::replace(&mut state.worker_started, true), wake)
+        };
+        drop(state);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+        Ok(if spawn { owner } else { None })
+    }
+
+    pub fn close(&self, error: FsError) {
+        let wake = {
+            let mut state = self.0.lock();
+            state.closed.get_or_insert(error);
+            state.version = state.version.wrapping_add(1);
+            state.parked.take()
         };
         if let Some(waker) = wake {
             waker.wake();
         }
-        Ok(spawn)
+    }
+
+    #[cfg(feature = "kernel-test")]
+    fn try_push(&self, job: T) -> Result<bool, FsError> {
+        Ok(self.enqueue(job, || Some(()))?.is_some())
     }
 
     fn claim(&self) -> Option<Claim<'_, T>> {
@@ -163,17 +204,19 @@ impl<T: SchedJob> SubmitQueue<T> {
     pub async fn next(&self, card: u32) -> Option<(Claim<'_, T>, Result<(), FsError>)> {
         loop {
             let observed = crate::amdgpu_fence_navi22::change_sequence();
-            let (count, version) = {
+            let (count, version, closed) = {
                 let mut state = self.0.lock();
                 if state.heads.is_empty() {
-                    state.draining = false;
                     state.parked = None;
                     return None;
                 }
-                (state.heads.len(), state.version)
+                (state.heads.len(), state.version, state.closed)
             };
             for _ in 0..count {
                 let mut head = self.claim().expect("single ring worker");
+                if let Some(error) = closed {
+                    return Some((head, Err(error)));
+                }
                 let entry = head.entry.as_mut().expect("claimed job");
                 let job = &entry.job;
                 if job.health().reset_epoch() != crate::amdgpu_ctx::recoveries()
@@ -219,6 +262,55 @@ impl<T: SchedJob> SubmitQueue<T> {
             })
             .await;
         }
+    }
+}
+
+impl<T> Drop for SubmitQueue<T> {
+    fn drop(&mut self) {
+        let wake = self.0.lock().parked.take();
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+}
+
+/// Park the ring worker between bursts. A parked task holds only a weak
+/// owner reference, so exported job fences and device removal retain their
+/// original lifetimes. The queue checks for work and arms its wake under
+/// the same lock as enqueue, including when a job raced the last drain.
+pub(crate) async fn serve_queue<O, T, F: Future<Output = ()>>(
+    first: Arc<O>,
+    queue: impl Fn(&O) -> &SubmitQueue<T>,
+    drain: impl Fn(Arc<O>) -> F,
+) {
+    let owner = Arc::downgrade(&first);
+    drain(first).await;
+    while let Some(engine) = core::future::poll_fn(|cx| {
+        use core::task::Poll;
+        let Some(engine) = owner.upgrade() else {
+            return Poll::Ready(None);
+        };
+        {
+            let mut state = queue(&engine).0.lock();
+            if state.heads.is_empty() {
+                if state.closed.is_some() {
+                    return Poll::Ready(None);
+                }
+                if !state
+                    .parked
+                    .as_ref()
+                    .is_some_and(|w| w.will_wake(cx.waker()))
+                {
+                    state.parked = Some(cx.waker().clone());
+                }
+                return Poll::Pending;
+            }
+        }
+        Poll::Ready(Some(engine))
+    })
+    .await
+    {
+        drain(engine).await;
     }
 }
 
@@ -335,14 +427,106 @@ mod tests {
         let sequence = [emit(&q), emit(&q), emit(&q)];
         assert!(sequence == [1, 4, 2] || sequence == [4, 1, 2]);
         assert!(matches!(poll(&q), Poll::Ready(None)));
-        // An enqueue after worker stand-down elects a fresh worker.
-        assert!(q.try_push(job(5, &a, None)).unwrap());
+        // An enqueue after the queue empties belongs to the same worker.
+        assert!(!q.try_push(job(5, &a, None)).unwrap());
         assert_eq!(emit(&q), 5);
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/gpu/amdgpu_cs",
         amd_ready_entity_passes_blocked_head_and_preserves_fifo
+    );
+
+    struct TestEngine {
+        queue: SubmitQueue<Job>,
+        emitted: core::sync::atomic::AtomicUsize,
+    }
+    impl TestEngine {
+        async fn drain(self: Arc<Self>) {
+            while let Some((job, ready)) = self.queue.next(0xfeed_a411).await {
+                ready.unwrap();
+                self.emitted.fetch_add(1, Ordering::Relaxed);
+                job.disarm();
+            }
+        }
+    }
+
+    struct WakeCount(core::sync::atomic::AtomicUsize);
+    impl alloc::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn amd_idle_worker_wakes_once_per_burst_and_releases_owner() -> TestResult {
+        let engine = Arc::new(TestEngine {
+            queue: SubmitQueue::new(),
+            emitted: core::sync::atomic::AtomicUsize::new(0),
+        });
+        let ctx = Arc::new(Health::default());
+        assert!(matches!(
+            engine
+                .queue
+                .enqueue(job(0, &ctx, None), || None::<Arc<TestEngine>>),
+            Err(FsError::NoDevice)
+        ));
+        let first = engine
+            .queue
+            .enqueue(job(1, &ctx, None), || Some(engine.clone()))
+            .unwrap()
+            .unwrap();
+        let mut task = core::pin::pin!(serve_queue(first, |e| &e.queue, TestEngine::drain));
+        let wakes = Arc::new(WakeCount(core::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(engine.emitted.load(Ordering::Relaxed), 1);
+        assert_eq!(Arc::strong_count(&engine), 1);
+        for seq in 2..5 {
+            assert!(engine
+                .queue
+                .enqueue::<()>(job(seq, &ctx, None), || panic!("second worker"))
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(engine.emitted.load(Ordering::Relaxed), 4);
+        drop(engine);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+        assert!(task.as_mut().poll(&mut cx).is_ready());
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu_cs",
+        amd_idle_worker_wakes_once_per_burst_and_releases_owner
+    );
+
+    fn amd_closed_queue_wakes_blocked_job_and_rejects_new_reservations() -> TestResult {
+        let q = SubmitQueue::new();
+        let ctx = Arc::new(Health::default());
+        let gate = Arc::new(Gate(AtomicBool::new(false)));
+        q.try_push(job(1, &ctx, Some(&gate))).unwrap();
+        let wakes = Arc::new(WakeCount(core::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut next = core::pin::pin!(q.next(0xfeed_a411));
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        q.close(FsError::Canceled);
+        assert!(wakes.0.load(Ordering::Relaxed) > 0);
+        let Poll::Ready(Some((head, Err(FsError::Canceled)))) = next.as_mut().poll(&mut cx) else {
+            return TestResult::Fail("withdrawal stranded a blocked job");
+        };
+        head.disarm();
+        assert!(matches!(
+            q.try_push(job(2, &ctx, None)),
+            Err(FsError::Canceled)
+        ));
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu_cs",
+        amd_closed_queue_wakes_blocked_job_and_rejects_new_reservations
     );
 
     fn amd_claim_can_return_after_concurrent_queue_growth() -> TestResult {

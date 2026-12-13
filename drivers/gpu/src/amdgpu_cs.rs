@@ -670,7 +670,7 @@ impl core::fmt::Debug for QueuedJob {
 
 #[path = "amdgpu_cs_queue.rs"]
 mod queue;
-pub(crate) use queue::{LaneOrder, LaneTails, SchedJob, SubmitQueue};
+pub(crate) use queue::{serve_queue, LaneOrder, LaneTails, SchedJob, SubmitQueue};
 
 impl SchedJob for QueuedJob {
     fn health(&self) -> &Arc<crate::amdgpu_ctx::Health> {

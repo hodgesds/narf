@@ -81,6 +81,9 @@ pub(crate) fn abandon(error: FsError) {
     let current = CURRENT.lock().as_ref().and_then(Weak::upgrade);
     if let Some(current) = current {
         current.jobs.lock().finish(error);
+        for queue in &current.queues {
+            queue.close(error);
+        }
     }
     crate::amdgpu_fence_navi22::notify_all();
 }
@@ -849,22 +852,15 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 deps,
                 ticket,
             };
-            let spawn = self.queues[id].try_push(job).inspect_err(|_| {
-                self.jobs.lock().discard_reservation(ticket);
-            })?;
-            if spawn {
-                let Some(this) = CURRENT.lock().as_ref().and_then(Weak::upgrade) else {
-                    self.jobs.lock().fail_queued(ticket, FsError::NoDevice);
-                    return Err(FsError::NoDevice);
-                };
-                if this.epoch != self.epoch {
-                    // A recovery replaced this submitter between the queue
-                    // and the spawn: the new submitter owns a different
-                    // queue, so fail the job here instead of stranding it.
-                    self.jobs.lock().fail_queued(ticket, FsError::NoDevice);
-                    return Err(FsError::NoDevice);
-                }
-                narf_scheduler::spawn(this.drain(id));
+            let worker = self.queues[id]
+                .enqueue(job, || current(self.epoch))
+                .inspect_err(|_| self.jobs.lock().discard_reservation(ticket))?;
+            if let Some(this) = worker {
+                narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
+                    this,
+                    move |s| &s.queues[id],
+                    move |s| s.drain(id),
+                ));
             }
             Ok(ticket)
         })

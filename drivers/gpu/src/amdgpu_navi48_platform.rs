@@ -1196,6 +1196,10 @@ async unsafe fn quiesce(
     let old_submitter = SUBMITTER.lock().take();
     if let Some(s) = &old_submitter {
         s.stop_all();
+        for queue in s.queues.iter() {
+            queue.close(narf_filesystem::FsError::NoDevice);
+        }
+        s.gang_queue.close(narf_filesystem::FsError::NoDevice);
     }
     if let Some(card) = boot::ColdBoot::drm_card() {
         crate::amdgpu_cs::unregister_submitter(card);
@@ -2279,6 +2283,13 @@ impl crate::amdgpu_cs::Submitter for Submitter {
     > {
         alloc::boxed::Box::pin(async move {
             use narf_filesystem::FsError;
+            let owner = || {
+                SUBMITTER
+                    .lock()
+                    .as_ref()
+                    .filter(|s| s.generation == self.generation)
+                    .cloned()
+            };
             if let Some(pair) = gangs::plan(self, submission)? {
                 // Queue the gang like a single-ring job: reserve both
                 // constituent tickets now, return the leader, and let
@@ -2306,18 +2317,21 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                     ticket,
                     deps.to_vec(),
                 );
-                let spawn = health
+                let worker = health
                     .lanes()
                     .enqueue(3, true, |order| {
-                        self.gang_queue.try_push(gangs::QueuedGang {
-                            order,
-                            vm: vm.clone(),
-                            submission: submission.clone(),
-                            health: health.clone(),
-                            deps,
-                            pair,
-                            tickets,
-                        })
+                        self.gang_queue.enqueue(
+                            gangs::QueuedGang {
+                                order,
+                                vm: vm.clone(),
+                                submission: submission.clone(),
+                                health: health.clone(),
+                                deps,
+                                pair,
+                                tickets,
+                            },
+                            owner,
+                        )
                     })
                     .inspect_err(|_| {
                         let mut watches = self.watch.lock();
@@ -2325,16 +2339,12 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                             watches[ring].unreserve(*ticket as u32);
                         }
                     })?;
-                if spawn {
-                    let Some(this) = SUBMITTER
-                        .lock()
-                        .clone()
-                        .filter(|s| s.generation == self.generation)
-                    else {
-                        self.fail_gang(tickets, FsError::NoDevice);
-                        return Err(FsError::NoDevice);
-                    };
-                    narf_scheduler::spawn(this.drain_gangs());
+                if let Some(this) = worker {
+                    narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
+                        this,
+                        |s| &s.gang_queue,
+                        Self::drain_gangs,
+                    ));
                 }
                 return Ok(ticket);
             }
@@ -2375,27 +2385,27 @@ impl crate::amdgpu_cs::Submitter for Submitter {
             };
             let push = if ring < 2 {
                 health.lanes().enqueue(1 << ring, false, |order| {
-                    self.queues[ring as usize].try_push(crate::amdgpu_cs::QueuedJob {
-                        order: Some(order),
-                        ..job
-                    })
+                    self.queues[ring as usize].enqueue(
+                        crate::amdgpu_cs::QueuedJob {
+                            order: Some(order),
+                            ..job
+                        },
+                        owner,
+                    )
                 })
             } else {
-                self.queues[ring as usize].try_push(job)
+                self.queues[ring as usize].enqueue(job, owner)
             };
-            let spawn = push.inspect_err(|_| {
+            let worker = push.inspect_err(|_| {
                 self.watch.lock()[ring as usize].unreserve(ticket as u32);
             })?;
-            if spawn {
-                let Some(this) = SUBMITTER
-                    .lock()
-                    .clone()
-                    .filter(|s| s.generation == self.generation)
-                else {
-                    self.fail_queued(ring as usize, ticket, FsError::NoDevice);
-                    return Err(FsError::NoDevice);
-                };
-                narf_scheduler::spawn(this.drain(ring as usize));
+            if let Some(this) = worker {
+                let id = ring as usize;
+                narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
+                    this,
+                    move |s| &s.queues[id],
+                    move |s| s.drain(id),
+                ));
             }
             Ok(ticket)
         })
